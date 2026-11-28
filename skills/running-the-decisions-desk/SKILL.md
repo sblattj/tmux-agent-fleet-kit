@@ -26,6 +26,7 @@ One session (the desk, `$FLEET_DECIDE`, default DECIDE) is the only place the hu
 - One store, one id: every call is a `decisions.jsonl` row, and `desk.sh answer` / `elsewhere` close the row and the goal item together, so you never need a second `decision_answer` for the same answer. Old desk ids (from before the one store) still work as aliases. `fleet decisions doctor` lists calls open in one store only, dropped calls and desk items without a row; `fleet decisions doctor --apply` backs both stores up and reconciles them (it never closes a call the desk still has open).
 
 ## Rules of the desk
+- Option letters are fixed when a call opens, in the asker's order; `(rec)` is a flag, never a position. Show and relay a pick as the letter plus its text (`b: retry once`), never a bare letter.
 - One call at a time, few words. Number calls continuously across the session (shown number = fixed offset from the one Q id) instead of renumbering each list. Keep a map of shown number to Q id before mapping "1a2a3a"; a bare "3" followed by text is a free-form answer.
 - "What's the difference", "are they approved", "check how X deploys first" mean look it up (gh, git, the repo's CI file), answer in a few lines, then re-ask the same call. Never answer for the human.
 - Duplicates: ROUTE may forward a call the asker already sent. Match on content and say "already item N"; do not add a second id.
