@@ -289,6 +289,7 @@ def open_cards(include_snoozed=False):
                 "askerOf": {d["id"]: _uniq([d["from"]] + d["relayTo"]) for d in [prim] + dups},
                 "watch": watch_of(prim["id"], prim, meta), "task": (meta.get(prim["id"]) or {}).get("kind")}
         card.update(_rev_fields(prim["id"], rows))
+        card.update(card_claims(prim["id"], card["options"]))
         if prim["id"] in snoozed and not include_snoozed:
             n_snoozed += 1
             continue
@@ -312,6 +313,13 @@ def _rev_rows():
 def _rev_fields(cid, rows):
     """Card fields rev, revSummary, changed, diff, revision for one call (rev 1: rev only)."""
     return mesh._revisions().card_view(rows.get(cid) or {})
+
+
+def card_claims(cid, options):
+    """Card fields for #61: `claims` (stored claims, each with `unsourced`) and `lint` (fleet_mesh.claims_lint)."""
+    row = mesh.get_decision(cid) or {}
+    claims = [dict(c, unsourced=not c.get("source")) for c in row.get("claims") or [] if isinstance(c, dict)]
+    return {"claims": claims, "lint": mesh.claims_lint(options, claims)}
 
 
 def classify(result):
@@ -1492,6 +1500,11 @@ class Tui:
         if c.get("revSummary"):  # issue #60
             r = c.get("revision") or {}
             lines.append("    %s (why: %s)" % (c["revSummary"], r.get("why") or "?"))
+        for k in c.get("claims") or []:
+            lines.append("    %s%s %s  [%s]" % (k["id"], (" (%s)" % ", ".join(k["options"])) if k.get("options") else "",
+                                              k["text"], ("source: " + k["source"]) if k.get("source") else "unsourced"))
+        for x in c.get("lint") or []:
+            lines.append("    ? option %s %s, no claim behind it" % (x["letter"], x["why"]))
         w = c.get("watch")
         if w:
             lines.append("    [%s] %s%s" % (w.get("sourceKind") or "watch", w.get("ref") or "",
