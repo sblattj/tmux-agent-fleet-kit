@@ -217,5 +217,29 @@ class SideWatchTest(unittest.TestCase):
         self.assertEqual(self.inbox(), [])
 
 
+    def test_9_finish_leaves_a_different_run_open(self):
+        """Issue #68: finish() with the old run's identity must not close a row the id now names for a new run."""
+        a = self.child("sleep", "60")
+        sid = self.start(a.pid)
+        row = self.row(sid)
+        old_ident = row.get("nonce") or row.get("startedAt")
+        row.update(nonce="fresh-run")
+        with open(os.path.join(self.state, "sides.jsonl"), "w") as f:
+            f.write(json.dumps(row) + "\n")
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import fleet_side_watch as W; "
+                "print(json.dumps(W.finish(sys.argv[2], 'done', 0, ident=sys.argv[3])))")
+
+        def fin(ident):
+            p = subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "lib"), sid, ident],
+                               capture_output=True, text=True, env=self.env, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)
+        r = fin(old_ident)
+        self.assertEqual((r["status"], r.get("endedAt")), ("running", None))
+        self.assertEqual(fin("fresh-run")["status"], "done")  # control: the matching run still closes
+        a.kill()
+        a.wait()
+
+
 if __name__ == "__main__":
     unittest.main()

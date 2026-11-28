@@ -145,11 +145,14 @@ def message(r):
         helpers, "" if helpers == 1 else "s", r.get("result") or "-", r.get("log") or "-")
 
 
-def finish(id, status, max_children):
-    """Close the row (unless `fleet side end` already did) and fill usage. Returns the row."""
+def finish(id, status, max_children, ident=None):
+    """Close the row (unless `fleet side end` already did) and fill usage. Returns the row. With `ident` (the run's
+    nonce, else startedAt) a row that is a different run now (a store reset reused the id) is left as it is (#68)."""
     side = _side()
 
     def fn(r):
+        if ident is not None and (r.get("nonce") or r.get("startedAt")) != ident:
+            return None
         if not r.get("endedAt"):
             st = status
             if st == "done" and ((r.get("exit") not in (None, 0)) or result_failed(r.get("result"))):
@@ -265,7 +268,10 @@ def _loop(id, row):
             status = "orphan"
             break
         time.sleep(poll)
-    r = finish(id, status, max_kids)
+    r = finish(id, status, max_kids, ident=ident)
+    if (r.get("nonce") or r.get("startedAt")) != ident:  # issue #68: the id was reused between our read and finish
+        mesh.log("side watch %s: the row is a different run now (store reset); leaving it" % id)
+        return 0
     mesh.log("side watch %s: %s" % (id, r.get("status")))
     notify(id)
     return 0
