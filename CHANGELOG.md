@@ -4,6 +4,9 @@
 
 - README: what a second machine needs after a dotfiles pull brings the rules import over (run `install/<cli>.sh --no-desks`; `fleet update` only re-renders a layer that's already installed), and what happens when a script outside the kit regenerates `~/.codex/AGENTS.md` (#57).
 - `test/test_rules_live.sh`: OpenCode runs `--standalone`, so the probe reads the config files as they are now rather than a background service started earlier (#57). Claude's prompt now comes before `--tools` (#55).
+- Claude lanes no longer stall on Claude Code's two install-a-plugin dialogs (#69). `install/claude.sh` sets `lspRecommendationDisabled: true` and `claudeCodeHints.disabled: true` in `~/.claude.json` (both read from the 2.1.332 bundle; settings.json can't hold them), keeping every other key and the hint list. When one still shows, `fleet launch` fails with the dialog's name and its key, and a deferred wake's notice says which dialog is up instead of "no empty prompt". Detection only: no keys are pressed in either dialog.
+- Installer writes (`fc_commit`) now go to a temp file beside the target and are renamed over it, so a reader never sees a half-written `~/.claude.json`; a symlinked target is still written through its link.
+- Tests: the `~/.claude.json` seed under a scratch HOME (keys and mode kept, one backup, a second run unchanged, a missing file, a symlinked file) in `test/test_installs.sh`; both dialogs on launch and resume via `test/stubs/claude-dialog` in `test/test_fleet.sh`; the wake check's naming, with a quoted-text control, in `test/test_wake_splice.py`.
 
 ## v0.11.0 (2026-11-27)
 

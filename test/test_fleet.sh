@@ -216,6 +216,17 @@ t "bypass dialog: FAIL names the Bypass Permissions dialog" bash -c 'printf "%s"
 out=$(dlg DRBYPASS resume 00000000-0000-4000-8000-000000000001); rc=$?
 t "bypass dialog on resume: launch exits 1" test $rc -eq 1
 t "bypass dialog on resume: FAIL names the dialog" bash -c 'printf "%s" "$1" | grep -q "^FAIL .*Bypass Permissions accept dialog"' _ "$out"
+# issue #69: the two install-a-plugin dialogs are named with the ~/.claude.json key that stops them
+out=$(dlg DLSP prompt "$T/prompt.txt"); rc=$?
+t "LSP dialog: launch exits 1" test $rc -eq 1
+t "LSP dialog: FAIL names the LSP plugin recommendation dialog and lspRecommendationDisabled" bash -c 'printf "%s" "$1" | grep -q "^FAIL .*LSP plugin recommendation dialog.*lspRecommendationDisabled=true"' _ "$out" \
+  || printf '    launcher said: %s\n' "$out"
+out=$(dlg DHINT prompt "$T/prompt.txt"); rc=$?
+t "plugin-hint dialog: launch exits 1" test $rc -eq 1
+t "plugin-hint dialog: FAIL names the plugin recommendation dialog and claudeCodeHints.disabled" bash -c 'printf "%s" "$1" | grep -q "^FAIL .*plugin recommendation dialog.*claudeCodeHints.disabled=true" && ! printf "%s" "$1" | grep -q "LSP"' _ "$out" \
+  || printf '    launcher said: %s\n' "$out"
+out=$(dlg DRLSP resume 00000000-0000-4000-8000-000000000005); rc=$?
+t "LSP dialog on resume: FAIL names it, (resume)" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "^FAIL .*LSP plugin recommendation dialog.*(resume)"' _ "$out" "$rc"
 out=$(dlg DNOENV prompt "$T/prompt.txt"); rc=$?
 t "env check: a process really missing the skip var still fails after the retries" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "env check failed: CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"

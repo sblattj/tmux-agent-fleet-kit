@@ -72,6 +72,9 @@ projreal=$(cd "$proj" && pwd -P)
 h=$(newhome claude)
 mkdir -p "$h/.claude"
 printf '# my notes\nkeep this line\n' > "$h/.claude/CLAUDE.md"
+# issue #69: a ~/.claude.json fixture with keys of its own (scratch HOME, never the real file)
+printf '{"numStartups": 7, "theme": "dark", "claudeCodeHints": {"plugin": ["a@m"]}, "projects": {"/x": {"k": 1}}}\n' > "$h/.claude.json"
+chmod 600 "$h/.claude.json"
 export FLEET_HUMAN=Pat FLEET_DECIDE=DESKX FLEET_ROUTE=ORCHX
 out=$(inst "$h" claude.sh --mesh --trust "$proj" --prefix "$h/.local" 2>&1); rc=$?
 eq "claude.sh first run exits 0" "$rc" 0
@@ -100,6 +103,15 @@ eq "claude: bin/tafk symlink (fleet under a second name)" "$(readlink "$h/.local
 eq "claude: bin/fleet-goal symlink target" "$(readlink "$h/.local/bin/fleet-goal")" "$ROOT/bin/fleet-goal"
 check "claude: --mesh ran mcp add with the exact argv" grep -qF "claude mcp add --scope user fleet -- python3 $ROOT/lib/fleet_mesh.py serve" "$STUB_LOG"
 check "claude: --trust wrote hasTrustDialogAccepted" jq -e --arg d "$projreal" '.projects[$d].hasTrustDialogAccepted == true' "$h/.claude.json"
+check "claude: lspRecommendationDisabled seeded true" jq -e '.lspRecommendationDisabled == true' "$h/.claude.json"
+check "claude: claudeCodeHints.disabled seeded true" jq -e '.claudeCodeHints.disabled == true' "$h/.claude.json"
+check "claude: claudeCodeHints.plugin kept" jq -e '.claudeCodeHints.plugin == ["a@m"]' "$h/.claude.json"
+check "claude: other ~/.claude.json keys kept" jq -e '.numStartups == 7 and .theme == "dark" and .projects["/x"].k == 1' "$h/.claude.json"
+eq "claude: ~/.claude.json keeps mode 600" "$(stat -f %Lp "$h/.claude.json")" 600
+eq "claude: one backup of the pre-existing ~/.claude.json" "$(find "$h" -maxdepth 1 -name '.claude.json.fleet-bak.*' | wc -l | tr -d ' ')" 1
+check "claude: the backup is the untouched fixture" bash -c 'jq -e "(.lspRecommendationDisabled == null) and (.claudeCodeHints.disabled == null)" "$(find "$1" -maxdepth 1 -name ".claude.json.fleet-bak.*")"' _ "$h"
+eq "claude: no staging file left beside ~/.claude.json" "$(find "$h" -maxdepth 1 -name '.claude.json.fleet-tmp.*' | wc -l | tr -d ' ')" 0
+cjbefore=$(cksum < "$h/.claude.json")
 bk=$(find "$h/.claude" -name 'CLAUDE.md.fleet-bak.*' | wc -l | tr -d ' ')
 eq "claude: one backup of the pre-existing CLAUDE.md" "$bk" 1
 before=$(cksum < "$md"); fbefore=$(cksum < "$fmd")
@@ -110,6 +122,9 @@ eq "claude: second run leaves AGENTS.fleet.md byte-identical" "$(cksum < "$fmd")
 eq "claude: markers still once after second run" "$(count 'fleet-rules:begin' "$md")" 1
 eq "claude: mcp add ran exactly once across two runs" "$(count 'claude mcp add' "$STUB_LOG")" 1
 eq "claude: no extra backup on second run" "$(find "$h/.claude" -name 'CLAUDE.md.fleet-bak.*' | wc -l | tr -d ' ')" 1
+eq "claude: second run leaves ~/.claude.json byte-identical" "$(cksum < "$h/.claude.json")" "$cjbefore"
+eq "claude: no second ~/.claude.json backup" "$(find "$h" -maxdepth 1 -name '.claude.json.fleet-bak.*' | wc -l | tr -d ' ')" 1
+check "claude: second run says the dialogs are already off" bash -c "printf '%s' \"\$1\" | grep -q 'unchanged: plugin install dialogs off'" _ "$out"
 check "claude: second run reports unchanged" bash -c "printf '%s' \"\$1\" | grep -q unchanged" _ "$out"
 FLEET_DECIDE=DESKY inst "$h" claude.sh --prefix "$h/.local" >/dev/null 2>&1
 eq "claude: changed placeholder replaces the block (markers still once)" "$(count 'fleet-rules:begin' "$md")" 1
@@ -117,6 +132,16 @@ check "claude: re-rendered rules carry the new value" grep -q 'DESKY' "$fmd"
 eq "claude: re-rendered rules dropped the old value" "$(count 'DESKX' "$fmd")" 0
 eq "claude: the import line is unchanged by a new name" "$(blockof "$md")" "@~/.config/fleet/AGENTS.fleet.md"
 check "claude: user text still preserved after replace" grep -q 'keep this line' "$md"
+
+h=$(newhome claude-nojson)
+inst "$h" claude.sh --prefix "$h/.local" >/dev/null 2>&1; rc=$?
+eq "claude: install with no ~/.claude.json exits 0" "$rc" 0
+check "claude: a missing ~/.claude.json is created with both dialog keys" jq -e '. == {"lspRecommendationDisabled": true, "claudeCodeHints": {"disabled": true}}' "$h/.claude.json"
+h=$(newhome claude-link); mkdir -p "$h/dot"
+printf '{"keep": 1}\n' > "$h/dot/claude.json"; ln -s "$h/dot/claude.json" "$h/.claude.json"
+inst "$h" claude.sh --prefix "$h/.local" >/dev/null 2>&1
+check "claude: a symlinked ~/.claude.json stays a symlink" test -L "$h/.claude.json"
+check "claude: the link target got both keys and kept its own" jq -e '.keep == 1 and .lspRecommendationDisabled == true and .claudeCodeHints.disabled == true' "$h/dot/claude.json"
 
 h=$(newhome claude-dry); : > "$STUB_STATE/claude_mcp"
 out=$(inst "$h" claude.sh --dry-run --mesh --trust "$proj" --prefix "$h/.local" 2>&1); rc=$?

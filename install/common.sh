@@ -42,7 +42,17 @@ fc_commit() {
   local bak
   bak=$target.fleet-bak.$(date +%Y%m%d%H%M%S)
   if [ -f "$target" ] && [ ! -e "$bak" ]; then cp -p "$target" "$bak"; fi
-  cat "$tmp" > "$target"
+  if [ -L "$target" ]; then
+    cat "$tmp" > "$target"  # a symlinked file (dotfiles): write through the link, never replace it
+  else
+    # stage next to the target, then rename over it (issue #69): a reader (Claude Code reads ~/.claude.json all
+    # the time) sees the old file or the new one, never a half-written one. cp -p keeps the old mode.
+    local stage
+    stage=$(mktemp "$target.fleet-tmp.XXXXXX")
+    if [ -f "$target" ]; then cp -p "$target" "$stage"; fi
+    cat "$tmp" > "$stage"
+    mv -f "$stage" "$target"
+  fi
   rm -f "$tmp"
   fc_say "wrote: $label ($target)"
 }

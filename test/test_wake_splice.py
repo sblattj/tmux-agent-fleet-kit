@@ -326,6 +326,30 @@ class InputStateTest(unittest.TestCase):
             v = screens[cli + "_empty"]
             self.assertEqual(mesh.input_text(v["screen"], v["cy"]), "", cli)
 
+    def test_claude_install_dialogs_are_named(self):
+        # issue #69: built from the Claude Code 2.1.332 bundle's dialog strings; the cursor sits on the option list
+        lsp = ("LSP plugin recommendation\n Plugin: clangd-lsp\n Install this LSP plugin?\n"
+               "\u276f 1. Yes\n  2. No\n  3. Never for this plugin\n  4. Disable all LSP recommendations\n")
+        st, why = mesh.input_state(lsp, 2, 3)
+        print("RESULT lsp-dialog: %s %r" % (st, why))
+        self.assertEqual(st, "busy")
+        self.assertIn("LSP plugin recommendation dialog", why)
+        self.assertIn("lspRecommendationDisabled=true", why)
+        hint = ("Plugin recommendation\n The make command suggests installing a plugin.\n Would you like to install it?\n"
+                "\u276f 1. Yes, install\n  2. No\n  3. No, and don't show plugin installation hints again\n")
+        st, why = mesh.input_state(hint, 2, 3)
+        print("RESULT hint-dialog: %s %r" % (st, why))
+        self.assertEqual(st, "busy")
+        self.assertIn("claudeCodeHints.disabled=true", why)
+        self.assertNotIn("LSP", why)
+        # controls: another dialog keeps the generic reason, and an empty prompt under a transcript that only
+        # quotes the dialog text is still empty
+        st, why = mesh.input_state("Some other menu\n\u276f 1. Pick me\n", 2, 1)
+        self.assertEqual(st, "busy")
+        self.assertNotIn("~/.claude.json", why)
+        quoted = "the lane said: Install this LSP plugin? showed up\n\u2500" + "\u2500" * 20 + "\n\u276f \n"
+        self.assertEqual(mesh.input_state(quoted, 2, 2)[0], "empty")
+
     def test_claude_colours_a_typed_slash_command(self):
         # captured from a live Claude Code 2.1.330 lane after `/mcp` was typed (2026-11-23): the command is colour 153
         screen = "\u276f\xa0\x1b[38;5;153m/mcp\x1b[39m\n\x1b[38;5;244m" + "\u2500" * 40 + "\n"
