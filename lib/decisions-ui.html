@@ -185,6 +185,7 @@ function card(c) {
   node.appendChild(el("div", { class: "q", text: c.question }));
   if (c.revSummary) node.appendChild(revBlock(c));
   for (const n of claimsBlock(c)) node.appendChild(n);
+  const stb = staleBlock(c); if (stb) node.appendChild(stb);
   if (c.conflict) node.appendChild(el("div", { class: "err", text: c.conflict + "; answer it in the desk pane" }));
   for (const u of c.unchecked || []) node.appendChild(el("div", { class: "unchecked",
     title: "the asker's refute pass did not check this claim (issue #62)", text: "unchecked: " + u }));
@@ -234,6 +235,14 @@ function revBlock(c) {
   for (const o of d.options || []) box.appendChild(diffLine("option " + o.letter, o.diff));
   for (const o of d.claims || []) box.appendChild(diffLine("claim " + o.n, o.diff));
   return box;
+}
+// issue #63: call age, a recheck flag past recheckAfter, and claims whose WATCH ref changed since the call opened
+function staleBlock(c) {
+  const lines = [];
+  if (c.recheck) lines.push(el("div", { class: "err", text: "recheck: open " + (c.age || "?") + ", recheck time " + c.recheckAfter + " passed" }));
+  else if (c.recheckAfter) lines.push(el("div", { class: "src", text: "open " + (c.age || "?") + ", recheck after " + c.recheckAfter }));
+  for (const r of c.stale || []) lines.push(el("div", { class: "err", text: "stale: claim " + r.claim + " ref " + r.ref + " changed (" + r.type + ")" }));
+  return lines.length ? el("div", { class: "stale" }, ...lines) : null;
 }
 
 function calledRow(c) {
