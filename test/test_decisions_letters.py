@@ -151,5 +151,17 @@ class TestRolesDropTheRewrite(unittest.TestCase):
             self.assertIn("`(rec)` is a flag, never a position", f.read())
 
 
+class TestChoiceOfBareLetter(unittest.TestCase):
+    """A bare letter names its option (letters are fixed at open), so a probe 'c' is a nuke, not an own answer."""
+    def test_bare_letter(self):
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import fleet_decisions as fd
+        o = [{"letter": "a", "text": "yes"}, {"letter": "b", "text": "no"}, {"letter": "c", "text": "nuke"}]
+        self.assertEqual([fd.choice_of(x, o, "pick") for x in ("c", "(c)", "c: nuke", "nuke", "b")],
+                         ["nuke", "nuke", "nuke", "nuke", "no"])
+        self.assertEqual(fd.choice_of("no thanks", o, "pick"), "own")
+        self.assertEqual(fd.choice_of("c", o, "own"), "own")
+
+
 if __name__ == "__main__":
     unittest.main()

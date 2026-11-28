@@ -1079,6 +1079,9 @@ def choice_of(answer, options, kind):
     if kind not in ("pick", "desk"):
         return "own"
     a = (answer or "").strip()
+    for o in options:  # issue #59: letters are fixed at open, so a bare letter names its option
+        if o.get("letter") and re.match(r"^\(?%s\)?$" % re.escape(o["letter"]), a, re.I):
+            return mesh._norm(o["text"]).split(" ")[0]
     m = re.match(r"^\(?([a-z])\)?\s*:\s*(.+)$", a, re.I)
     body = mesh._norm(m.group(2) if m else a)
     for o in options:
