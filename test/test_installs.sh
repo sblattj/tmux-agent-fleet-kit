@@ -136,6 +136,7 @@ check "claude: user text still preserved after replace" grep -q 'keep this line'
 h=$(newhome claude-nojson)
 inst "$h" claude.sh --prefix "$h/.local" >/dev/null 2>&1; rc=$?
 eq "claude: install with no ~/.claude.json exits 0" "$rc" 0
+eq "claude: a new file gets the umask mode, not mktemp's 600" "$(stat -f %Lp "$h/.claude/CLAUDE.md")" "$(printf '%o' $(( 0666 & ~0$(umask) )))"
 check "claude: a missing ~/.claude.json is created with both dialog keys" jq -e '. == {"lspRecommendationDisabled": true, "claudeCodeHints": {"disabled": true}}' "$h/.claude.json"
 h=$(newhome claude-link); mkdir -p "$h/dot"
 printf '{"keep": 1}\n' > "$h/dot/claude.json"; ln -s "$h/dot/claude.json" "$h/.claude.json"

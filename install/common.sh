@@ -49,7 +49,8 @@ fc_commit() {
     # the time) sees the old file or the new one, never a half-written one. cp -p keeps the old mode.
     local stage
     stage=$(mktemp "$target.fleet-tmp.XXXXXX")
-    if [ -f "$target" ]; then cp -p "$target" "$stage"; fi
+    if [ -f "$target" ]; then cp -p "$target" "$stage"
+    else chmod "$(printf '%o' $(( 0666 & ~0$(umask) )))" "$stage"; fi  # a new file gets the umask mode, not mktemp's 600
     cat "$tmp" > "$stage"
     mv -f "$stage" "$target"
   fi

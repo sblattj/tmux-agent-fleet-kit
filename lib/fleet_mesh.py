@@ -443,16 +443,19 @@ CLAUDE_INSTALL_DIALOGS = (
     (("Install this LSP plugin?", "Disable all LSP recommendations"),
      "Claude's LSP plugin recommendation dialog (lspRecommendationDisabled=true in ~/.claude.json stops it;"
      " install/claude.sh sets it)"),
-    (("show plugin installation hints again",),
+    (("No, and don't show plugin installation hints again",),
      "Claude's plugin recommendation dialog (claudeCodeHints.disabled=true in ~/.claude.json stops it;"
      " install/claude.sh sets it)"),
 )
 
 
+_DIALOG_ROW = re.compile(r"^[\s\u2502\u276f>]*(?:\d+\.\s+)?(.*?)[\s\u2502]*$")
+
+
 def _install_dialog(lines):
-    text = "\n".join(_plain(screen_cells(ln)) for ln in lines)
+    rows = set(_DIALOG_ROW.match(_plain(screen_cells(ln))).group(1) for ln in lines)  # whole rows, not substrings
     for marks, why in CLAUDE_INSTALL_DIALOGS:
-        if any(m in text for m in marks):
+        if any(m in rows for m in marks):
             return why
     return None
 

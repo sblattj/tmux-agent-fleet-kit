@@ -650,8 +650,11 @@ claude_dialog() {
 claude_dialog_text() { # captured pane text -> the codes above
   if printf '%s' "$1" | grep -q "trust this folder\|one you trust"; then return 2; fi
   if printf '%s' "$1" | grep -q "Yes, I accept"; then return 3; fi
-  if printf '%s' "$1" | grep -q "Install this LSP plugin?\|Disable all LSP recommendations"; then return 4; fi
-  if printf '%s' "$1" | grep -q "show plugin installation hints again"; then return 5; fi
+  # 4 and 5 match only whole dialog rows (an optional border, selector and option number, then the text alone), so
+  # a pane whose history merely quotes these strings in a sentence is not taken for the dialog
+  local pre='^(│|❯|>|[[:space:]])*([0-9]+\.[[:space:]]+)?' post='(│|[[:space:]])*$'
+  if printf '%s\n' "$1" | grep -Eq "${pre}(Install this LSP plugin\?|Disable all LSP recommendations)${post}"; then return 4; fi
+  if printf '%s\n' "$1" | grep -Eq "${pre}No, and don't show plugin installation hints again${post}"; then return 5; fi
   return 1
 }
 claude_dialog_why() { # code -> what the pane is waiting at, and the key that stops it

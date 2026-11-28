@@ -227,6 +227,9 @@ t "plugin-hint dialog: FAIL names the plugin recommendation dialog and claudeCod
   || printf '    launcher said: %s\n' "$out"
 out=$(dlg DRLSP resume 00000000-0000-4000-8000-000000000005); rc=$?
 t "LSP dialog on resume: FAIL names it, (resume)" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "^FAIL .*LSP plugin recommendation dialog.*(resume)"' _ "$out" "$rc"
+out=$(dlg DRQUOTEREG resume 00000000-0000-4000-8000-000000000006); rc=$?
+t "control: a resumed pane that only quotes the dialog strings launches OK" bash -c 'test "$2" -eq 0 && printf "%s" "$1" | grep -q "^OK DRQUOTEREG"' _ "$out" "$rc" \
+  || printf '    launcher said: %s\n' "$out"
 out=$(dlg DNOENV prompt "$T/prompt.txt"); rc=$?
 t "env check: a process really missing the skip var still fails after the retries" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "env check failed: CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"

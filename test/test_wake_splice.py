@@ -349,6 +349,12 @@ class InputStateTest(unittest.TestCase):
         self.assertNotIn("~/.claude.json", why)
         quoted = "the lane said: Install this LSP plugin? showed up\n\u2500" + "\u2500" * 20 + "\n\u276f \n"
         self.assertEqual(mesh.input_state(quoted, 2, 2)[0], "empty")
+        # a menu row under history that only quotes the strings in a sentence keeps a reason without the keys
+        st, why = mesh.input_state("we saw Install this LSP plugin? earlier\n\u276f 1. Pick me\n", 2, 1)
+        self.assertNotIn("~/.claude.json", why)
+        # a bordered dialog (Ink box) is still named
+        boxed = "\u2502 Install this LSP plugin?          \u2502\n\u2502 \u276f 1. Yes \u2502\n"
+        self.assertIn("lspRecommendationDisabled", mesh.input_state(boxed, 4, 1)[1])
 
     def test_claude_colours_a_typed_slash_command(self):
         # captured from a live Claude Code 2.1.330 lane after `/mcp` was typed (2026-11-23): the command is colour 153

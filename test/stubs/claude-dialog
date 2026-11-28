@@ -30,6 +30,10 @@ elif "HINT" in name:
     print("Plugin recommendation\n The make command suggests installing a plugin.\n Would you like to install it?\n"
           " > 1. Yes, install\n   2. No\n   3. No, and don't show plugin installation hints again")
 else:
+    if "QUOTE" in name:
+        # issue #69 control: history that only quotes the dialog strings in a sentence is not a dialog
+        print("earlier: the lane said Install this LSP plugin? showed up, so we chose 4. Disable all LSP recommendations"
+              " and also No, and don't show plugin installation hints again, then went on")
     print("idle")
     if "REG" in name:
         import json
