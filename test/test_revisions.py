@@ -321,7 +321,7 @@ class Wired(unittest.TestCase):
         self.assertEqual(self.rows()[0]["answeredRev"], 2)
         self.assertNotIn("warning", self.log_lines()[-1])
         self.assertNotIn("answeredRev", self.log_lines()[-1])
-        self.assertIn("[answer Q1] a", self.inbox("lane-a"))
+        self.assertIn("[answer Q1] a: cap at 3", self.inbox("lane-a"))  # #59: a bare letter relays with its text
 
     def test_revise_after_answer_is_refused(self):
         self.tool("decision_answer", {"id": "Q1", "answer": "a"})
