@@ -545,13 +545,14 @@ class TestDecisions(MeshBase):
         r = mesh.call_tool("decision_open", {"question": "ship it?", "options": ["yes", "no"], "from": "cx"})
         self.assertFalse(r["isError"], r)
         desk = self.inbox_lines("DECISIONS")
-        self.assertEqual(desk[0]["text"], "[decision Q1 from cx] ship it? options: yes | no")
+        self.assertEqual(desk[0]["text"], "[decision Q1 from cx] ship it? options: a: yes | b: no")
         r2 = mesh.call_tool("decision_open", {"question": "again?", "from": "oc"})
         self.assertIn("Q2", r2["content"][0]["text"])
         rows = self.decision_rows()
         self.assertEqual([x["id"] for x in rows], ["Q1", "Q2"])
         self.assertEqual(rows[0]["status"], "open")
-        self.assertEqual(rows[0]["options"], ["yes", "no"])
+        self.assertEqual(rows[0]["options"], [{"letter": "a", "text": "yes", "rec": False},
+                                              {"letter": "b", "text": "no", "rec": False}])  # #59
 
         os.environ["FLEET_NAME"] = "DECISIONS"
         a = mesh.call_tool("decision_answer", {"id": "Q1", "answer": "yes"})

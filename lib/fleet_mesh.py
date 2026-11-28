@@ -1430,6 +1430,7 @@ def t_decision_answer(args):
     did, answer = args.get("id"), args.get("answer")
     if not did or not answer:
         raise ValueError("`id` and `answer` are required")
+    answer = answer_with_text(get_decision(did), answer)  # issue #59: a bare letter relays with its text
     target = mark_decision(did, answer)
     did = target.get("id") or did  # issue #58: an alias answers the one row, logged under its id
     frm = os.environ.get("FLEET_NAME") or desk_name()
@@ -1525,7 +1526,9 @@ TOOLS = [
     ("peer_inbox", "Read unread messages (advances cursor); all=true returns everything.",
      _schema({"name": _S, "all": {"type": "boolean"}}), t_peer_inbox),
     ("decision_open", "Open a decision and deliver it to the decisions desk.",
-     _schema({"question": _S, "options": {"type": "array", "items": _S}, "from": _S,
+     _schema({"question": _S, "options": {"type": "array", "items": {"anyOf": [_S, {
+                 "type": "object", "properties": {"letter": _S, "text": _S, "rec": {"type": "boolean"},
+                                                  "downside": _S}, "required": ["text"]}]}}, "from": _S,
               "allow": {"type": "array", "items": {"type": "string", "enum": list(ALLOW_TYPES)}},
               "watch": {"type": "object", "description": "WATCH source of the call: sourceKind, source, ref, url "
                         "(http/https only), eid. Other keys are dropped.",

@@ -160,17 +160,17 @@ class Base(unittest.TestCase):
 # ------------------------------------------------------------------ cards
 
 class TestCards(Base):
-    def test_open_calls_are_cards_rec_first_with_downsides_newest_on_top(self):
+    def test_open_calls_are_cards_letters_in_asker_order_rec_flagged_newest_on_top(self):  # issue #59
         st = self.state_json()
         ids = [c["id"] for c in st["open"]]
         self.assertEqual(ids, ["Q2", "Q1"], "newest call on top")
         q1 = st["open"][1]
-        self.assertEqual(q1["options"][0]["text"], "retry once")
-        self.assertTrue(q1["options"][0]["rec"])
-        self.assertEqual(q1["options"][0]["letter"], "a")
-        self.assertEqual(q1["options"][0]["downside"], "hides a real race 1 time in 20")
-        self.assertEqual(q1["options"][1]["text"], "quarantine")
-        self.assertEqual(q1["options"][1]["downside"], "test stops guarding the migration")
+        self.assertEqual((q1["options"][0]["letter"], q1["options"][0]["text"]), ("a", "quarantine"))
+        self.assertFalse(q1["options"][0]["rec"])
+        self.assertEqual(q1["options"][0]["downside"], "test stops guarding the migration")
+        self.assertEqual((q1["options"][1]["letter"], q1["options"][1]["text"]), ("b", "retry once"))
+        self.assertTrue(q1["options"][1]["rec"], "rec is a flag, never moved to (a)")
+        self.assertEqual(q1["options"][1]["downside"], "hides a real race 1 time in 20")
         q2 = st["open"][0]
         self.assertEqual(q2["options"][0]["text"], "alone")
         self.assertTrue(q2["options"][0]["rec"])
@@ -656,12 +656,12 @@ class TestTui(Base):
     def test_plain_tui_pick_own_refresh_and_called(self):
         p = self.fleet("tui", "--plain", stdin="j\nb\no hold it until Monday\nv\nr\nq\n")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        # newest first: Q2, Q1; j moves to Q1, b picks quarantine
-        self.assertEqual(self.answers_in("lane-b"), ["[answer Q1] b: quarantine"])
+        # newest first: Q2, Q1; j moves to Q1, b picks retry once (letters fixed in the asker's order, #59)
+        self.assertEqual(self.answers_in("lane-b"), ["[answer Q1] b: retry once"])
         # the cursor is back on the remaining call, Q2: own answer
         self.assertEqual(self.answers_in("lane-a"), ["[answer Q2] hold it until Monday"])
         self.assertIn("Called (2)", p.stdout)
-        self.assertRegex(p.stdout, r"Q1 .*b: quarantine.*-> lane-b")
+        self.assertRegex(p.stdout, r"Q1 .*b: retry once.*-> lane-b")
         self.assertIn("refresh:", p.stdout)
         self.assertTrue(any("refresh" in m["text"].lower() for m in self.inbox("ORCHESTRATOR")))
 
@@ -902,7 +902,7 @@ class TestFyi(DeskBase):
         mesh._append_line(os.path.join(self.state, "decisions-log.jsonl"),
                           json.dumps(probe_c.log_row("nuke", mesh.now(), "acme/widget", call_id="Q1")))
         called = {r["id"]: r for r in self.state_json()["called"]}
-        self.assertEqual(called["Q1"]["verbatim"], "b: quarantine")
+        self.assertEqual(called["Q1"]["verbatim"], "b: retry once")
 
 
 class LearnBase(DeskBase):

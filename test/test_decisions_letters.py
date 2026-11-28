@@ -116,6 +116,22 @@ class TestRelayCarriesLetterAndText(Letters):
                          "b, but only for the nightly job")
         self.assertEqual(mesh.answer_with_text(None, "b"), "b")
 
+    def test_decision_answer_with_a_bare_letter_relays_its_text(self):
+        os.environ["FLEET_NAME"] = "DECISIONS"
+        r = mesh.call_tool("decision_answer", {"id": "Q1", "answer": "b"})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(self.rows()["Q1"]["answer"], "b: cap at three with jitter")
+        self.assertEqual(self.answers_in("lane-b"), ["[answer Q1] b: cap at three with jitter"])
+
+    def test_decision_open_schema_takes_strings_or_lettered_objects(self):
+        schema = next(t[2] for t in mesh.TOOLS if t[0] == "decision_open")
+        items = schema["properties"]["options"]["items"]["anyOf"]
+        self.assertEqual([i["type"] for i in items], ["string", "object"])
+        r = mesh.call_tool("decision_open", {"from": "lane-c", "question": "Pick a cache?", "options": [
+            {"letter": "a", "text": "none"}, {"letter": "b", "text": "lru", "rec": True}]})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(mesh.rec_option(self.rows()["Q2"]["options"])["text"], "lru")
+
     def test_learn_reads_a_bare_logged_letter_with_its_option_text(self):
         self.assertEqual(learn._with_option_text("Q1", "b", [None]), "b: cap at three with jitter")
         self.assertEqual(learn._with_option_text("Q404", "b", [None]), "b")

@@ -1626,7 +1626,7 @@ def tui_curses(one=False):
                 arg = prompt(scr, "learn this, call id [%s]: " % (rows[0]["id"] if rows else "none")) or None
             elif key == "e":
                 cur = t.current()
-                rec = cur["options"][0]["text"] if cur and cur["options"] else ""
+                rec = (mesh.rec_option(cur["options"]) or {}).get("text", "") if cur else ""  # issue #59: rec is a flag
                 arg = prompt(scr, "edit [%s]: " % rec) or None
                 if not arg:
                     continue
