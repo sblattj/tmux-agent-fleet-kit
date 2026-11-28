@@ -2,13 +2,16 @@
 # desk.sh: record decisions-desk changes in the desk's living goal file, then validate with `fleet-goal check`.
 # Usage:
 #   desk.sh open                                       list open items (id, from, question)
-#   desk.sh add  <id> <from> <question> [relayTo...]   new open call (openCalls[], or the file's legacy openForHuman[])
+#   desk.sh take <id> [relayTo...]                     take a decisions.jsonl call verbatim (same id, question, options)
+#   desk.sh add  <id|-> <from> <question> [relayTo...] goal-only call: also appends a decisions.jsonl row (- = next id)
 #   desk.sh answer <id> <answer> [relayTo...]          close item + append decision D<n> + a line in $FLEET_STATE/decisions-log.jsonl
 #   desk.sh elsewhere <id> <answer-with-source>        answered in another session: close, no decision
 #   desk.sh amend <id> <addendum>                      the human added to an answer already given
 #   desk.sh revise <id> <new question text>            recommendation changed mid-call
 #   desk.sh relayto <id> add|set <session...>          second asker (add), or asker stopped (set ROUTE)
+# Ids: one id per call across decisions.jsonl and the goal file (issue #58); an old desk id (an alias) also works.
 # Env: FLEET_DESK_GOAL  the desk goal file (default: $FLEET_STATE/desk.goal.json)
+#      FLEET_MESH_PY    lib/fleet_mesh.py of the kit (default: next to this repo, else next to `fleet` on PATH)
 #      FLEET_DECISION_EXTRA  JSON object merged into the answer's decisions-log line (default none)
 #      FLEET_GOAL_BIN   the validator (default: fleet-goal on PATH, else ../../bin/fleet-goal next to this repo)
 #      FLEET_STATE      default ${XDG_STATE_HOME:-$HOME/.local/state}/fleet
@@ -21,6 +24,14 @@ elif command -v fleet-goal >/dev/null 2>&1; then v=fleet-goal
 elif [ -x "$here/../../bin/fleet-goal" ]; then v=$here/../../bin/fleet-goal
 else echo "fleet-goal not found: install the kit (install/claude.sh) or set FLEET_GOAL_BIN" >&2; exit 2; fi
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 2; }
+# the one store (issue #58): fleet_mesh.py decision get|mark|append
+mesh_py=${FLEET_MESH_PY:-}
+if [ -z "$mesh_py" ] && [ -f "$here/../../lib/fleet_mesh.py" ]; then mesh_py=$here/../../lib/fleet_mesh.py; fi
+if [ -z "$mesh_py" ] && command -v fleet >/dev/null 2>&1; then
+  fb=$(command -v fleet); while [ -L "$fb" ]; do l=$(readlink "$fb"); case $l in /*) fb=$l;; *) fb=$(dirname "$fb")/$l;; esac; done
+  [ -f "$(dirname "$fb")/../lib/fleet_mesh.py" ] && mesh_py=$(dirname "$fb")/../lib/fleet_mesh.py
+fi
+mesh() { [ -n "$mesh_py" ] || { echo "fleet_mesh.py not found: set FLEET_MESH_PY" >&2; return 2; }; FLEET_STATE=$state python3 "$mesh_py" decision "$@"; }
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 cmd=${1:-open}; shift || true
 
@@ -49,13 +60,32 @@ apply() {
 }
 
 log='| .changelog += [{at:$now,change:$chg,why:$why}] | .lastReconciled=$now'
+# the goal item for an id or one of its aliases -> its id (empty when none)
+gid() { jq -r --arg id "$1" --arg k "$k" '[(.[$k] // [])[]|select(.id==$id or ((.aliases // [])|index($id)))][0].id // empty' "$f"; }
+need_gid() { local g; g=$(gid "$1"); [ -n "$g" ] || { echo "no desk item $1" >&2; exit 1; }; echo "$g"; }
 
 case $cmd in
   open) jq -r --arg k "$k" '(.[$k] // [])[]|select(.status=="open")|"\(.id)\t\(.from // "?")\t\(.question)"' "$f" ;;
+  take) id=$1; shift; rt=$(to_json "$@")
+        row=$(mesh get "$id") || { echo "refused: $id is not a decisions.jsonl call; a goal-only call uses  desk.sh add" >&2; exit 1; }
+        rid=$(jq -r .id <<<"$row")
+        [ -z "$(gid "$rid")" ] || { echo "already on the desk: $rid" >&2; exit 1; }
+        apply --argjson row "$row" --argjson rt "$rt" --arg chg "Took $rid" --arg why "verbatim from decisions.jsonl" \
+          ".[\$k] += [{id:\$row.id,at:(\$row.at // \$now),from:\$row.from,status:\$row.status,question:\$row.question,options:(\$row.options // []),relayTo:(([\$row.from]+\$rt)|map(select(.!=null))|unique)} + (if (\$row.aliases // [])|length>0 then {aliases:\$row.aliases} else {} end)] $log" ;;
   add)  id=$1 from=$2 q=$3; shift 3; rt=$(to_json "$@")
+        if [ "$id" != "-" ] && mesh get "$id" >/dev/null 2>&1; then
+          # the same call under its own id is fine (prefer take); another question under a row id is a mislabel
+          rc=0; mesh same "$id" "$q" || rc=$?
+          [ "$rc" -eq 0 ] || { echo "refused: $id is a different decisions.jsonl call; take it with  desk.sh take $id, or add a new call with  desk.sh add -" >&2; exit 1; }
+          [ -z "$(gid "$id")" ] || { echo "already on the desk: $id" >&2; exit 1; }
+        else
+          req=$(jq -cn --arg id "$id" --arg from "$from" --arg q "$q" '{from:$from,question:$q,origin:"desk"} + (if $id=="-" then {} else {id:$id} end)')
+          id=$(mesh append <<<"$req") || exit 1
+        fi
         apply --arg id "$id" --arg from "$from" --arg q "$q" --argjson rt "$rt" --arg chg "Added $id" --arg why "call from $from" \
-          ".[\$k] += [{id:\$id,at:\$now,from:\$from,status:\"open\",question:\$q,relayTo:\$rt}] $log" ;;
-  answer) id=$1 a=$2; shift 2; rt=$(to_json "$@")
+          ".[\$k] += [{id:\$id,at:\$now,from:\$from,status:\"open\",question:\$q,relayTo:\$rt}] $log"
+        echo "$id" ;;
+  answer) id=$(need_gid "$1") a=$2; shift 2; rt=$(to_json "$@")
         asker=$(jq -r --arg id "$id" --arg k "$k" '(.[$k] // [])[]|select(.id==$id)|.from // empty' "$f" | head -1)
         apply --arg id "$id" --arg a "$a" --argjson rt "$rt" --arg chg "Recorded and relayed $id" --arg why "human typed answer" \
           "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered\"|.answer=\$a|.answeredAt=\$now) | .decisions += [{id:\"D\(.decisions|length+1)\",at:\$now,item:\$id,decision:\$a,answer:\$a,relayedTo:\$rt}] $log" || exit $?
@@ -64,19 +94,22 @@ case $cmd in
         # FLEET_DECISION_EXTRA: optional JSON object merged into the log line (the DECISIONS UI adds via, kind, delivery)
         extra=${FLEET_DECISION_EXTRA:-}; [ -n "$extra" ] || extra='{}'
         jq -cn --arg id "$id" --arg at "$now" --arg asker "$asker" --arg a "$a" --argjson rt "$rt" --argjson x "$extra" \
-          '{id:$id,at:$at,asker:$asker,verbatim:$a,relayedTo:$rt} + $x' >> "$state/decisions-log.jsonl" ;;
-  elsewhere) id=$1 a=$2
+          '{id:$id,at:$at,asker:$asker,verbatim:$a,relayedTo:$rt} + $x' >> "$state/decisions-log.jsonl"
+        # one answer closes both stores (issue #58); a goal-only legacy item with no row is left as it was
+        if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" >/dev/null || echo "WARN decisions.jsonl not marked for $id" >&2; fi ;;
+  elsewhere) id=$(need_gid "$1") a=$2
         apply --arg id "$id" --arg a "$a" --arg chg "$id closed: answered in another session" --arg why "not re-asked" \
-          "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=\$now) $log" ;;
-  amend) id=$1 a=$2
+          "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=\$now) $log" || exit $?
+        if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" answered-elsewhere >/dev/null || echo "WARN decisions.jsonl not marked for $id" >&2; fi ;;
+  amend) id=$(need_gid "$1") a=$2
         apply --arg id "$id" --arg a "$a" --arg chg "Amended $id" --arg why "human added to an earlier answer" \
           "(.[\$k][]|select(.id==\$id)) |= (.answer=((.answer // \"\")+\" | amended: \"+\$a)) | (.decisions[]|select(.item==\$id)) |= (.decision=(.decision+\" | amended: \"+\$a)) $log" ;;
-  revise) id=$1 q=$2
+  revise) id=$(need_gid "$1") q=$2
         apply --arg id "$id" --arg q "$q" --arg chg "Revised $id" --arg why "new facts or call moved the pick" \
           "(.[\$k][]|select(.id==\$id)) |= (.question=\$q) $log" ;;
-  relayto) id=$1 mode=$2; shift 2; rt=$(to_json "$@")
+  relayto) id=$(need_gid "$1") mode=$2; shift 2; rt=$(to_json "$@")
         case $mode in add) expr='.relayTo=((.relayTo//[])+$rt|unique)';; set) expr='.relayTo=$rt';; *) echo "mode must be add|set"; exit 2;; esac
         apply --arg id "$id" --argjson rt "$rt" --arg chg "Relay targets for $id: $mode $*" --arg why "duplicate asker or stopped session" \
           "(.[\$k][]|select(.id==\$id)) |= ($expr) $log" ;;
-  *) sed -n '2,13p' "$0"; exit 2 ;;
+  *) sed -n '2,18p' "$0"; exit 2 ;;
 esac

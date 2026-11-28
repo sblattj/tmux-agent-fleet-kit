@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""fleet decisions doctor: one store and one id per call (issue #58).
+
+decisions.jsonl is the store of record; the desk goal file (openCalls[], or legacy openForHuman[]) holds the desk's
+working copy under the same id. The doctor reads both and lists what breaks that:
+
+  ghost      the desk closed the call, its decisions.jsonl row is still open
+  stale      the row is closed, the desk item is still open
+  dropped    an open row the desk never took
+  twin       a desk item that copies a row under another id (its text says "mesh Q<n>", same asker)
+  unrowed    a desk item with no decisions.jsonl row (a goal-only call from before the one store)
+  dupid      one id used by two desk items
+
+  fleet decisions doctor [--json]    read-only; exit 0 clean, 1 findings
+  fleet decisions doctor --apply     back up both stores and the log to $FLEET_STATE/archive/doctor-<ts>/, then:
+                                     twin -> the desk item takes the row id, its old id goes in `aliases` (both
+                                     stores) and its old text in `short`; unrowed -> a row with the item's own id
+                                     (origin "desk"); ghost -> the row takes the desk answer; stale -> the row
+                                     reopens (its answer kept in earlierAnswers[]), so no open call is lost;
+                                     dropped -> taken verbatim onto the desk.
+                                     dupid is reported only. Runs `fleet-goal check` on the goal file after.
+
+Python 3.8+ stdlib only.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import fleet_mesh as mesh  # noqa: E402
+
+KEYS = ("openCalls", "openForHuman")
+_LABEL = re.compile(r"\bmesh (Q\d+)\b")
+CLOSED = ("answered", "answered-elsewhere")
+
+
+def goal_path():
+    return os.environ.get("FLEET_DESK_GOAL") or os.path.join(mesh.state_dir(), "desk.goal.json")
+
+
+def _load_goal():
+    p = goal_path()
+    if not os.path.exists(p):
+        return None, None
+    with open(p) as f:
+        g = json.load(f)
+    key = next((k for k in KEYS if k in g), KEYS[0])
+    g.setdefault(key, [])
+    return g, key
+
+
+def _lane(name):
+    """A lane name without a trailing -MM-DD date, for asker matching across renamed lanes."""
+    return re.sub(r"-\d{1,2}-\d{1,2}$", "", name or "")
+
+
+def _same_asker(a, b):
+    a, b = _lane(a), _lane(b)
+    return bool(a and b) and (a == b or a.startswith(b) or b.startswith(a))
+
+
+def scan(rows=None, goal=None, key=None):
+    if rows is None:
+        rows = mesh.decisions()
+    if goal is None:
+        goal, key = _load_goal()
+    items = (goal or {}).get(key, []) if goal else []
+    by_id = {r.get("id"): r for r in rows}
+    alias = {a: r.get("id") for r in rows for a in (r.get("aliases") or [])}
+    find = {"ghost": [], "stale": [], "dropped": [], "twin": [], "unrowed": [], "dupid": []}
+    seen, on_desk = {}, set()
+    for it in items:
+        iid = it.get("id")
+        if not iid:
+            continue
+        if iid in seen:
+            find["dupid"].append({"id": iid})
+            continue
+        seen[iid] = it
+        on_desk.add(alias.get(iid, iid))
+        for a in it.get("aliases") or []:
+            on_desk.add(alias.get(a, a))
+    claimed = set(alias.get(i, i) for i in seen)
+    for iid, it in seen.items():
+        rid = alias.get(iid, iid)
+        row = by_id.get(rid)
+        if row is None:
+            m = _LABEL.search((it.get("short") or "") + " " + (it.get("question") or ""))
+            tgt = by_id.get(m.group(1)) if m else None
+            if tgt is not None and m.group(1) not in claimed and _same_asker(tgt.get("from"), it.get("from")):
+                claimed.add(m.group(1))
+                on_desk.add(m.group(1))
+                find["twin"].append({"id": iid, "row": m.group(1), "rowStatus": tgt.get("status"),
+                                     "deskStatus": it.get("status")})
+            else:
+                find["unrowed"].append({"id": iid, "status": it.get("status"),
+                                        "label": m.group(1) if m else None})
+            continue
+        _status_pair(find, rid, row, it)
+    for t in find["twin"]:  # a twin's status pair is checked against its row too
+        _status_pair(find, t["row"], by_id[t["row"]], seen[t["id"]], desk_id=t["id"])
+    if goal is not None:
+        for r in rows:
+            if r.get("status") == "open" and r.get("id") not in on_desk:
+                find["dropped"].append({"id": r.get("id"), "from": r.get("from")})
+    return find
+
+
+def _status_pair(find, rid, row, it, desk_id=None):
+    rs, ds = row.get("status"), it.get("status")
+    if rs == "open" and ds in CLOSED:
+        find["ghost"].append({"id": rid, "desk": desk_id or it.get("id"), "answer": it.get("answer"), "deskStatus": ds})
+    elif rs in CLOSED and ds == "open":
+        find["stale"].append({"id": rid, "desk": desk_id or it.get("id"), "answer": row.get("answer")})
+
+
+def clean(find):
+    return not any(find.values())
+
+
+def backup():
+    st = mesh.state_dir()
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dst = os.path.join(st, "archive", "doctor-%s" % ts)
+    os.makedirs(dst, exist_ok=True)
+    for p in (mesh._decisions_path(), goal_path(), mesh.decisions_log_path()):
+        if os.path.exists(p):
+            shutil.copy2(p, os.path.join(dst, os.path.basename(p)))
+    return dst
+
+
+def _goal_bin():
+    if os.environ.get("FLEET_GOAL_BIN"):
+        return os.environ["FLEET_GOAL_BIN"]
+    return shutil.which("fleet-goal") or os.path.join(os.path.dirname(HERE), "bin", "fleet-goal")
+
+
+def apply():
+    """Reconcile both stores. Returns (backup dir, actions, findings after, goal check output)."""
+    dst = backup()
+    actions = []
+    goal, key = _load_goal()
+
+    def go(rows):
+        find = scan(rows, goal, key)
+        by_id = {r.get("id"): r for r in rows}
+        items = goal.get(key, []) if goal else []
+        idx = {it.get("id"): it for it in items}
+        stamp = mesh.now()
+        for t in find["twin"]:
+            it, row = idx[t["id"]], by_id[t["row"]]
+            old = it["id"]
+            it["aliases"] = sorted(set((it.get("aliases") or []) + [old]))
+            if it.get("question") != row.get("question"):
+                it["short"] = it.get("short") or it.get("question")
+                it["question"] = row.get("question")
+            if row.get("options") and not it.get("options"):
+                it["options"] = row.get("options")
+            it["id"] = row["id"]
+            row["aliases"] = sorted(set((row.get("aliases") or []) + [old]))
+            actions.append("twin %s -> %s (alias kept)" % (old, row["id"]))
+        for u in find["unrowed"]:
+            it = idx[u["id"]]
+            q = it.get("question") or ""
+            rec = {"id": it["id"], "at": it.get("at") or stamp, "from": it.get("from"), "question": q,
+                   "options": it.get("options") or [], "status": it.get("status") or "open",
+                   "answer": it.get("answer"), "answeredAt": it.get("answeredAt"), "origin": "desk",
+                   "migratedAt": stamp}
+            rows.append(rec)
+            by_id[rec["id"]] = rec
+            actions.append("unrowed %s -> row (origin desk, %s)" % (rec["id"], rec["status"]))
+        refind = scan(rows, goal, key)
+        for gh in refind["ghost"]:
+            row = by_id[gh["id"]]
+            row.update({"status": gh["deskStatus"], "answer": gh.get("answer"), "answeredAt": stamp,
+                        "via": "doctor"})
+            actions.append("ghost %s closed from the desk answer" % gh["id"])
+        for sl in refind["stale"]:  # the desk still holds it open: reopen the row, never drop an open call
+            row = by_id[sl["id"]]
+            row.setdefault("earlierAnswers", []).append(
+                {"answer": row.get("answer"), "answeredAt": row.get("answeredAt"), "reopenedAt": stamp})
+            row.update({"status": "open", "answer": None, "answeredAt": None})
+            actions.append("stale %s reopened in decisions.jsonl (the desk still has it open)" % sl["id"])
+        if goal is not None:
+            for dr in refind["dropped"]:
+                row = by_id[dr["id"]]
+                item = {"id": row["id"], "at": row.get("at") or stamp, "from": row.get("from"), "status": "open",
+                        "question": row.get("question"), "options": row.get("options") or [],
+                        "relayTo": [row["from"]] if row.get("from") else []}
+                if row.get("aliases"):
+                    item["aliases"] = row["aliases"]
+                items.append(item)
+                actions.append("dropped %s taken onto the desk" % row["id"])
+        return actions
+
+    mesh._with_decisions(go)
+    out = ""
+    if goal is not None:
+        if actions:
+            goal.setdefault("changelog", []).append(
+                {"at": mesh.now(), "change": "doctor: %d reconciled (one store, one id)" % len(actions),
+                 "why": "issue #58 migration; backup %s" % dst})
+            goal["lastReconciled"] = mesh.now()
+            mesh._atomic_write(goal_path(), json.dumps(goal, indent=2) + "\n")
+        try:
+            p = subprocess.run([_goal_bin(), "check", goal_path()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               universal_newlines=True, timeout=60)
+            out = p.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired) as e:
+            out = "fleet-goal check not run: %s" % e
+    return dst, actions, scan(), out
+
+
+def report(find):
+    lines = []
+    for k in ("ghost", "stale", "dropped", "twin", "unrowed", "dupid"):
+        for f in find[k]:
+            lines.append("%-8s %s" % (k, " ".join("%s=%s" % (a, b) for a, b in f.items() if b is not None)))
+    counts = " ".join("%s=%d" % (k, len(v)) for k, v in find.items())
+    lines.append(("CLEAN " if clean(find) else "NOT CLEAN ") + counts)
+    return "\n".join(lines)
+
+
+def main(args):
+    as_json = "--json" in args
+    if "--apply" in args:
+        dst, actions, find, out = apply()
+        if as_json:
+            print(json.dumps({"backup": dst, "actions": actions, "after": find, "goalCheck": out}, indent=2))
+        else:
+            print("backup %s" % dst)
+            for a in actions:
+                print("  " + a)
+            if out:
+                print(out.split("\n", 1)[0])
+            print(report(find))
+        return 0 if clean(find) else 1
+    find = scan()
+    print(json.dumps(find, indent=2) if as_json else report(find))
+    return 0 if clean(find) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

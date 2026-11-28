@@ -193,7 +193,24 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   (`decide/fyi-forwarded.json`) and logs a `fleet_probe_contract.log_row("fyi-forward", ...)` row. Rows with an `action`
   key are not Called answers.
 - `POST /api/learn {id}` (token and loopback checks as every route; 409 when already learned) = TUI key `l`.
-- A call = a `decisions.jsonl` row and/or a desk goal `openCalls[]` item (or legacy `openForHuman[]`) with the same id; open only while every store
+- Decisions store (issue #58): `decisions.jsonl` is the store of record for every call; the desk goal file holds the
+  desk's working copy under the same id. Ids come from `fleet_mesh.next_decision_id`: 1 + the highest numeric id over
+  every row's `id` and `aliases` (never the line count). `aliases` lists old desk-only ids of the same call;
+  `fleet_mesh.canonical_id`, `get_decision`, `update_decision` (fn under the file lock), `append_decision` and
+  `mark_decision` resolve them, and `decision_answer` logs the row id. `origin: "desk"` marks a goal-only call.
+  `decision_open` builds the row through one cleaner per optional field (`_clean_options`, `_clean_claims`,
+  `_clean_verified`, `_clean_recheck`); a cleaner raises to refuse the call. `fleet_mesh.py decision get <id> |
+  mark <id> <answer> [answered|answered-elsewhere] | append` (JSON row on stdin) is desk.sh's door to the store.
+  `desk.sh take <id>` copies a row verbatim into the goal file (refuses unknown ids and repeats); `desk.sh add <id|->`
+  appends a row with `origin: "desk"` first (refuses an existing row id); `desk.sh answer` and `elsewhere` also mark
+  the row; every desk.sh verb accepts an alias. `fleet decisions doctor [--json]` (exit 0 clean, 1 findings) reports
+  ghost (desk closed, row open), stale (row closed, desk open), dropped (open row not on the desk), twin (desk item
+  labelled `mesh Q<n>` with the same asker, under another id), unrowed (desk item with no row) and dupid; `--apply`
+  copies both stores and the log to `$FLEET_STATE/archive/doctor-<ts>/`, re-keys twins (old id into `aliases` of both,
+  old text into `short`), writes rows for unrowed items under their own ids, closes ghosts from the desk answer,
+  reopens stale rows (answer kept in `earlierAnswers[]`), takes dropped rows onto the desk, then runs `fleet-goal check`.
+- A call = a `decisions.jsonl` row and/or a desk goal `openCalls[]` item (or legacy `openForHuman[]`) with the same id
+  (or one of the row's `aliases`); open only while every store
   that has it says `open`. Open calls with the same normalized question (`fleet_mesh._norm`) form one card: the oldest id
   is primary, the rest are `dupIds`; askers = each id's `from` + `relayTo`, unique, in order. An id whose two stores
   hold different questions (normalized, neither containing the other) is not one call: the card carries `conflict`,

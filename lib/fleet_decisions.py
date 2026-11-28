@@ -19,6 +19,9 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   lines become calls (ROUTE hears only after a yes)
   fleet decisions forward                                         settle task calls answered in the desk pane
   fleet decisions report <id> ok|fail [note]                      the asker says whether it acted on the answer
+  fleet decisions doctor [--apply] [--json]                       one store, one id (issue #58): calls open in one
+                                                                  store only, desk items without a row; --apply
+                                                                  reconciles after a backup (exit 1 = not clean)
   fleet decisions refresh [--json] | refresh choose <id> A|B | refresh confirm <id>
                                                                   ask every lane to re-sync, look for answers given
                                                                   elsewhere; B rows relay only after choose B + confirm
@@ -230,17 +233,27 @@ def all_calls():
                           "rawOptions": d.get("options") or [], "allow": d.get("allow"), "relayTo": [],
                           "mesh": d.get("status"), "goal": None, "answer": d.get("answer"),
                           "watch": clean_watch(d.get("watch"))}
+    alias = {a: d["id"] for d in mesh.decisions() for a in (d.get("aliases") or [])}  # issue #58: old desk ids
     for g in goal_items():
         gid = g.get("id")
         if not gid:
             continue
+        gid = alias.get(gid, gid)
         c = calls.get(gid)
         if c is None:
             q, inline = split_inline(g.get("question") or "")
+            inline = g.get("options") or inline
             c = calls[gid] = {"id": gid, "at": g.get("at"), "from": g.get("from"), "question": q,
                               "rawOptions": inline, "allow": None, "relayTo": [], "mesh": None, "goal": None,
                               "answer": g.get("answer"), "watch": None}
         elif c["mesh"] is not None:
+            if not c["rawOptions"]:  # a desk-added row (#58) keeps its options inline in the question text
+                q, inline = split_inline(g.get("question") or "")
+                inline = g.get("options") or inline
+                if inline:
+                    c["rawOptions"] = inline
+                    if mesh._norm(c["question"]) == mesh._norm(g.get("question") or ""):
+                        c["question"] = q
             gq = mesh._norm(split_inline(g.get("question") or "")[0])
             mq = mesh._norm(c["question"])
             if gq and mq and not (gq == mq or gq in mq or mq in gq):
@@ -1782,6 +1795,9 @@ def main(argv):
                 raise ValueError("usage: report <id> ok|fail [note]")
             print(mesh.t_decision_report({"id": rest[0], "ok": rest[1] == "ok", "note": " ".join(rest[2:])}))
             return 0
+        if cmd == "doctor":
+            import fleet_decisions_doctor as doc
+            return doc.main(rest)
         if cmd == "refresh":
             if rest[:1] == ["choose"]:
                 human_only("approve refresh rows")

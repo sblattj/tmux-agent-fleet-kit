@@ -1,0 +1,254 @@
+"""One store, one id per call (issue #58): desk.sh take/add/answer, alias lookups, the id counter, the doctor.
+
+Every test runs on a temp FLEET_STATE with stub tmux/fleet binaries, so nothing reaches a live fleet.
+Run: python3 -m unittest test/test_decisions_store.py
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
+DECISIONS = os.path.join(ROOT, "lib", "fleet_decisions.py")
+DESK = os.path.join(ROOT, "skills", "running-the-decisions-desk", "desk.sh")
+GOAL = os.path.join(ROOT, "bin", "fleet-goal")
+STUB = "#!/bin/sh\nexit 0\n"
+
+
+class Store(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="storetest-")
+        self.state = os.path.join(self.tmp, "state")
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.state)
+        os.makedirs(self.bin)
+        for b in ("tmux", "codex", "fleet"):
+            p = os.path.join(self.bin, b)
+            with open(p, "w") as f:
+                f.write(STUB)
+            os.chmod(p, 0o755)
+        self.goal = os.path.join(self.state, "desk.goal.json")
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith("FLEET_") and not k.startswith("CLAUDE_CODE_") and k != "CLAUDECODE"}
+        self.env.update({"FLEET_STATE": self.state, "FLEET_DESK_GOAL": self.goal, "FLEET_GOAL_BIN": GOAL,
+                         "FLEET_MESH_PY": MESH, "FLEET_TMUX_SOCKET": "storetest-none", "FLEET_DECIDE": "DECIDE",
+                         "FLEET_ROUTE": "ROUTE", "PATH": self.bin + os.pathsep + os.environ.get("PATH", "")})
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump({}, f)
+        subprocess.run([GOAL, "new", self.goal, "--goal", "Run the decisions desk", "--report-to", "ROUTE"],
+                       env=self.env, check=True, stdout=subprocess.PIPE)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # ---- helpers
+    def run_(self, argv, stdin=None):
+        return subprocess.run(argv, env=self.env, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=60)
+
+    def desk(self, *args):
+        return self.run_(["bash", DESK] + list(args))
+
+    def open_call(self, question, frm="lane-a", options=None):
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "decision_open", "arguments": {"question": question, "from": frm,
+                                                                 "options": options or []}}}
+        init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        p = self.run_(["python3", MESH, "serve"], stdin=json.dumps(init) + "\n" + json.dumps(req) + "\n")
+        last = [json.loads(ln) for ln in p.stdout.splitlines() if ln.strip()][-1]
+        text = last["result"]["content"][0]["text"]
+        self.assertTrue(text.startswith("opened Q"), text)
+        return text.split()[1].rstrip(";")
+
+    def rows(self):
+        path = os.path.join(self.state, "decisions.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(ln) for ln in f if ln.strip()]
+
+    def row(self, did):
+        return next(r for r in self.rows() if r["id"] == did)
+
+    def goal_items(self):
+        with open(self.goal) as f:
+            g = json.load(f)
+        return g.get("openCalls") or g.get("openForHuman") or []
+
+    def write_rows(self, rows):
+        with open(os.path.join(self.state, "decisions.jsonl"), "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+
+    def write_goal_items(self, items, key="openForHuman"):
+        with open(self.goal) as f:
+            g = json.load(f)
+        g.pop("openCalls", None)
+        g[key] = items
+        with open(self.goal, "w") as f:
+            json.dump(g, f, indent=2)
+
+    def doctor(self, *args):
+        return self.run_(["python3", DECISIONS, "doctor"] + list(args))
+
+    # ---- take / add / answer
+    def test_take_copies_verbatim_under_the_same_id(self):
+        cid = self.open_call("Ship the docs fix alone or bundle it?", options=["(a) alone", "(b, rec) bundle"])
+        p = self.desk("take", cid, "ROUTE")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        it = self.goal_items()[0]
+        self.assertEqual(it["id"], cid)
+        self.assertEqual(it["question"], "Ship the docs fix alone or bundle it?")
+        self.assertEqual(it["options"], self.row(cid)["options"])
+        self.assertEqual(it["relayTo"], ["ROUTE", "lane-a"])
+
+    def test_take_refuses_unknown_and_repeat_ids(self):
+        p = self.desk("take", "Q42")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("not a decisions.jsonl call", p.stderr)
+        cid = self.open_call("Retry once or quarantine?")
+        self.assertEqual(self.desk("take", cid).returncode, 0)
+        p = self.desk("take", cid)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("already on the desk", p.stderr)
+
+    def test_answer_closes_both_stores(self):
+        cid = self.open_call("Retry once or quarantine?")
+        self.desk("take", cid)
+        p = self.desk("answer", cid, "a: retry once", "lane-a")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.goal_items()[0]["status"], "answered")
+        r = self.row(cid)
+        self.assertEqual((r["status"], r["answer"]), ("answered", "a: retry once"))
+        p = self.doctor()
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("CLEAN", p.stdout)
+
+    def test_elsewhere_closes_the_row_too(self):
+        cid = self.open_call("Retry once or quarantine?")
+        self.desk("take", cid)
+        self.assertEqual(self.desk("elsewhere", cid, "b (typed in ROUTE)").returncode, 0)
+        self.assertEqual(self.row(cid)["status"], "answered-elsewhere")
+
+    def test_add_appends_a_row_and_refuses_a_row_id(self):
+        cid = self.open_call("Retry once or quarantine?")
+        p = self.desk("add", cid, "ROUTE", "something else")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("different decisions.jsonl call", p.stderr)
+        self.assertEqual(self.desk("add", cid, "lane-a", "retry once or quarantine").returncode, 0)  # same call
+        self.assertEqual(len(self.rows()), 1)
+        p = self.desk("add", "-", "ROUTE", "Goal-only: pause the sweep?")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        new = p.stdout.strip().splitlines()[-1]
+        self.assertEqual(new, "Q2")
+        self.assertEqual(self.row(new)["origin"], "desk")
+        self.assertEqual(self.goal_items()[-1]["id"], new)
+
+    def test_alias_answers_the_one_row(self):
+        self.write_rows([{"id": "Q5", "at": "2026-01-01T00:00:00Z", "from": "lane-a", "question": "Pick one?",
+                          "options": [], "status": "open", "answer": None, "answeredAt": None,
+                          "aliases": ["Q700"]}])
+        self.write_goal_items([{"id": "Q5", "aliases": ["Q700"], "at": "2026-01-01T00:00:00Z", "from": "lane-a",
+                                "status": "open", "question": "Pick one?", "relayTo": []}])
+        p = self.desk("answer", "Q700", "b: the other", "lane-a")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.row("Q5")["status"], "answered")
+        with open(os.path.join(self.state, "decisions-log.jsonl")) as f:
+            self.assertEqual(json.loads(f.read().splitlines()[-1])["id"], "Q5")
+
+    def test_next_id_skips_aliases_and_high_ids(self):
+        self.write_rows([{"id": "Q3", "question": "x", "status": "answered"},
+                         {"id": "Q640", "question": "y", "status": "answered", "origin": "desk"},
+                         {"id": "Q4", "question": "z", "status": "open", "aliases": ["Q700"]}])
+        self.assertEqual(self.open_call("A new call?"), "Q701")
+
+    # ---- doctor
+    def legacy(self):
+        """A pre-#58 pair of stores: one twin per state, a desk-only call and a dropped row."""
+        rows = [
+            {"id": "Q1", "at": "2026-01-01T00:00:00Z", "from": "lane-a-01-02", "question": "Ship alone or bundle?",
+             "options": ["alone", "bundle"], "status": "open", "answer": None, "answeredAt": None},
+            {"id": "Q2", "at": "2026-01-01T00:00:00Z", "from": "lane-b", "question": "Retry or quarantine?",
+             "options": [], "status": "open", "answer": None, "answeredAt": None},
+            {"id": "Q3", "at": "2026-01-01T00:00:00Z", "from": "lane-c", "question": "Pause the sweep?",
+             "options": [], "status": "answered", "answer": "yes, part 1", "answeredAt": "2026-01-01T01:00:00Z"},
+            {"id": "Q4", "at": "2026-01-01T00:00:00Z", "from": "lane-d", "question": "Never taken?",
+             "options": [], "status": "open", "answer": None, "answeredAt": None},
+        ]
+        items = [
+            {"id": "Q700", "at": "2026-01-01T00:00:00Z", "from": "lane-a", "status": "open",
+             "question": "mesh Q1: (a, rec) bundle (b) alone", "relayTo": ["lane-a"]},
+            {"id": "Q701", "at": "2026-01-01T00:00:00Z", "from": "lane-b", "status": "answered",
+             "question": "mesh Q2: retry or quarantine", "answer": "a", "relayTo": []},
+            {"id": "Q702", "at": "2026-01-01T00:00:00Z", "from": "lane-c", "status": "open",
+             "question": "mesh Q3: pause the sweep, parts 2-4 still open", "relayTo": []},
+            {"id": "Q703", "at": "2026-01-01T00:00:00Z", "from": "ROUTE", "status": "answered",
+             "question": "Desk-only call", "answer": "no", "relayTo": []},
+            {"id": "Q704", "at": "2026-01-01T00:00:00Z", "from": "lane-x", "status": "answered",
+             "question": "mesh Q1: mislabeled, other asker", "answer": "b", "relayTo": []},
+        ]
+        self.write_rows(rows)
+        self.write_goal_items(items)
+
+    def test_doctor_reports_each_kind(self):
+        self.legacy()
+        p = self.doctor("--json")
+        self.assertEqual(p.returncode, 1)
+        f = json.loads(p.stdout)
+        self.assertEqual(sorted(t["id"] for t in f["twin"]), ["Q700", "Q701", "Q702"])
+        self.assertEqual(sorted(u["id"] for u in f["unrowed"]), ["Q703", "Q704"])
+        self.assertEqual([g["id"] for g in f["ghost"]], ["Q2"])
+        self.assertEqual([s["id"] for s in f["stale"]], ["Q3"])
+        self.assertEqual([d["id"] for d in f["dropped"]], ["Q4"])
+
+    def test_doctor_apply_migrates_without_losing_open_calls_or_history(self):
+        self.legacy()
+        before_open = {i["id"] for i in self.goal_items() if i["status"] == "open"}
+        p = self.doctor("--apply")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("CLEAN", p.stdout)
+        self.assertIn("\nOK", p.stdout)
+        backups = os.listdir(os.path.join(self.state, "archive"))
+        self.assertEqual(len(backups), 1)
+        self.assertTrue(os.path.exists(os.path.join(self.state, "archive", backups[0], "decisions.jsonl")))
+        items = {i["id"]: i for i in self.goal_items()}
+        # twins re-keyed onto the row id, the old id kept as an alias in both stores, old text kept in short
+        self.assertEqual(items["Q1"]["aliases"], ["Q700"])
+        self.assertEqual(items["Q1"]["question"], "Ship alone or bundle?")
+        self.assertEqual(items["Q1"]["short"], "mesh Q1: (a, rec) bundle (b) alone")
+        self.assertEqual(self.row("Q1")["aliases"], ["Q700"])
+        # ghost: the row takes the desk answer
+        self.assertEqual((self.row("Q2")["status"], self.row("Q2")["answer"]), ("answered", "a"))
+        # stale: the desk still holds it open, so the row reopens and keeps its earlier answer
+        self.assertEqual(self.row("Q3")["status"], "open")
+        self.assertEqual(self.row("Q3")["earlierAnswers"][0]["answer"], "yes, part 1")
+        # desk-only items get rows under their own ids; the mislabeled one is not merged into Q1
+        self.assertEqual(self.row("Q703")["origin"], "desk")
+        self.assertEqual(self.row("Q704")["answer"], "b")
+        # dropped: taken onto the desk verbatim
+        self.assertEqual(items["Q4"]["question"], "Never taken?")
+        # no open call lost: every open desk id before is open after (under its row id)
+        alias = {a: i["id"] for i in items.values() for a in i.get("aliases", [])}
+        after_open = {i["id"] for i in items.values() if i["status"] == "open"}
+        self.assertTrue({alias.get(x, x) for x in before_open} <= after_open)
+        self.assertEqual({r["id"] for r in self.rows() if r["status"] == "open"}, after_open)
+        # the next call continues after the highest id seen, aliases included
+        self.assertEqual(self.open_call("After the migration?"), "Q705")
+        # idempotent
+        p = self.doctor("--apply")
+        self.assertEqual(p.returncode, 0)
+        self.assertNotIn("twin Q", p.stdout)
+
+    def test_ui_sees_one_call_after_migration(self):
+        self.legacy()
+        self.doctor("--apply")
+        p = self.run_(["python3", DECISIONS, "state", "--json"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        ids = sorted(c["id"] for c in json.loads(p.stdout)["open"])
+        self.assertEqual(ids, ["Q1", "Q3", "Q4"])
+
+
+if __name__ == "__main__":
+    unittest.main()

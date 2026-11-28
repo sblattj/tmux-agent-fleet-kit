@@ -289,7 +289,16 @@ class TestPick(Base):
         self.assertEqual(len(self.answers_in("lane-c")), 1)
 
     def test_same_id_different_question_in_two_stores_is_not_merged_or_picked(self):
-        self.run_ok([DESK, "add", "Q1", "lane-c", "A different call that reuses the id Q1? (a) yes (b) no", "lane-c"])
+        q = "A different call that reuses the id Q1? (a) yes (b) no"
+        p = subprocess.run([DESK, "add", "Q1", "lane-c", q, "lane-c"], env=self.env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)  # #58: desk.sh add refuses a row id for another call
+        self.assertIn("different decisions.jsonl call", p.stderr)
+        g = self.goalfile()  # a desk file from before #58 can still hold one: it stays a conflict, never picked
+        g.setdefault("openCalls", []).append({"id": "Q1", "at": "2026-01-01T00:00:00Z", "from": "lane-c",
+                                              "status": "open", "question": q, "relayTo": ["lane-c"]})
+        with open(self.env["FLEET_DESK_GOAL"], "w") as f:
+            json.dump(g, f, indent=2)
         card = [c for c in self.state_json()["open"] if c["id"] == "Q1"][0]
         self.assertTrue(card.get("conflict"), card)
         p = self.fleet("pick", "Q1", "a")

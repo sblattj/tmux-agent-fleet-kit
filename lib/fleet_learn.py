@@ -742,7 +742,8 @@ def _questions():
     out = {}
     for d in mesh._parse_lines(os.path.join(mesh.state_dir(), "decisions.jsonl")):
         if d.get("id") and d.get("question"):
-            out[d["id"]] = d["question"]
+            for i in [d["id"]] + list(d.get("aliases") or []):  # issue #58: log rows may carry an old desk id
+                out[i] = d["question"]
     return out
 
 

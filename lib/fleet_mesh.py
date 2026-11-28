@@ -4,6 +4,7 @@
 Python 3.8+ stdlib only. See INTERFACES.md for the contract.
   fleet_mesh.py serve | send <from> <to> <text> | inbox <name> | roster | mirror (hook JSON on stdin)
                 | wake-later <to> | pane-state <pane> | type <pane> <text> [cli] | stale | version
+                | decision get <id> | decision mark <id> <answer> [status] | decision append < row.json
 """
 import base64
 import datetime
@@ -1261,12 +1262,13 @@ def _open_fields(args, rec):
 
 
 def _clean_options(opts):
-    """decision_open options -> [{letter, text, rec}], letters fixed in the asker's order (issue #59 refines)."""
+    """decision_open options as stored. Issue #59 turns them into [{letter, text, rec}] fixed at open; until then
+    strings are kept as given (readers use option_list, which accepts both)."""
     if opts is None:
         return []
     if not isinstance(opts, list):
         raise ValueError("`options` must be a list")
-    return option_list({"options": opts})
+    return [o if isinstance(o, dict) else str(o) for o in opts]
 
 
 def option_list(row):
@@ -1328,7 +1330,7 @@ def t_decision_open(args):
     rec = append_decision(rec)
     text = "[decision %s from %s] %s" % (rec["id"], asker, q)
     if rec["options"]:
-        text += " options: " + " | ".join(option_text(o) for o in rec["options"])
+        text += " options: " + " | ".join(o if isinstance(o, str) else option_text(o) for o in rec["options"])
     res = deliver(asker, desk_name(), text)
     return "opened %s; %s" % (rec["id"], res)
 
@@ -1342,14 +1344,14 @@ def t_decision_list(args):
     for d in rows:
         line = "%s [%s] from %s: %s" % (d.get("id"), d.get("status"), d.get("from"), d.get("question"))
         if d.get("options"):
-            line += " options: " + " | ".join(option_text(o) for o in option_list(d))
+            line += " options: " + " | ".join(o if isinstance(o, str) else option_text(o) for o in d["options"])
         if d.get("answer"):
             line += " -> " + d["answer"]
         out.append(line)
     return "\n".join(out)
 
 
-def mark_decision(did, answer, extra=None, only_open=False):
+def mark_decision(did, answer, extra=None, only_open=False, status="answered"):
     """Mark decision `did` (alias-aware) answered in decisions.jsonl under its file lock. Returns the updated record.
 
     only_open=True refuses an id that is no longer open (raises AlreadyAnswered), so two front ends racing on the
@@ -1357,7 +1359,7 @@ def mark_decision(did, answer, extra=None, only_open=False):
     def fn(target):
         if only_open and target.get("status") != "open":
             raise AlreadyAnswered("%s is already %s" % (did, target.get("status")))
-        target.update({"status": "answered", "answer": answer, "answeredAt": now()})
+        target.update({"status": status, "answer": answer, "answeredAt": now()})
         if extra:
             target.update(extra)
     return update_decision(did, fn)
@@ -1778,6 +1780,55 @@ def serve():
 
 # ---------------------------------------------------------------- CLI
 
+def decision_cli(args):
+    """desk.sh's door into decisions.jsonl. get <id>: the row as JSON (alias-aware), exit 1 when unknown.
+    mark <id> <answer> [answered|answered-elsewhere]: close an open row (exit 0, prints the row id; "already <status>"
+    when it was closed before; exit 1 when unknown). append: a JSON row on stdin, appended with its id when unused,
+    else the next id; prints the id (exit 1 when the given id is taken)."""
+    verb = args[0] if args else ""
+    try:
+        if verb == "get" and len(args) == 2:
+            r = get_decision(args[1])
+            if r is None:
+                sys.stderr.write("no such decision: %s\n" % args[1])
+                return 1
+            print(json.dumps(r))
+            return 0
+        if verb == "same" and len(args) == 3:  # exit 0 when the row's question is this call (normalized match)
+            r = get_decision(args[1])
+            if r is None:
+                return 1
+            a, b = _norm(r.get("question")), _norm(args[2])
+            return 0 if a and b and (a == b or a in b or b in a) else 3
+        if verb == "mark" and len(args) in (3, 4):
+            st = args[3] if len(args) == 4 else "answered"
+            if st not in ("answered", "answered-elsewhere"):
+                raise ValueError("status must be answered or answered-elsewhere")
+            try:
+                r = mark_decision(args[1], args[2], extra={"via": "desk"}, only_open=True, status=st)
+            except AlreadyAnswered as e:
+                print("already %s" % e)
+                return 0
+            print(r.get("id"))
+            return 0
+        if verb == "append" and len(args) == 1:
+            rec = json.loads(sys.stdin.read() or "{}")
+            if not isinstance(rec, dict) or not rec.get("question"):
+                raise ValueError("append needs a JSON object with a question")
+            rec.setdefault("at", now())
+            rec.setdefault("status", "open")
+            rec.setdefault("answer", None)
+            rec.setdefault("answeredAt", None)
+            rec.setdefault("options", [])
+            print(append_decision(rec)["id"])
+            return 0
+    except ValueError as e:
+        sys.stderr.write("FAIL %s\n" % e)
+        return 1
+    sys.stderr.write("usage: fleet_mesh.py decision get <id> | same <id> <question> | mark <id> <answer> [status] | append < row.json\n")
+    return 2
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     if cmd == "serve":
@@ -1819,11 +1870,14 @@ def main(argv):
         for pid, lane, why in stale_servers():
             print("STALE mesh %s pid %d: %s; restart its CLI's MCP server (or the lane)" % (lane, pid, why))
         return 0
+    if cmd == "decision":  # issue #58: the one store for desk.sh (get <id> | mark <id> <answer> [status] | append)
+        return decision_cli(argv[2:])
     if cmd == "roster":
         print(json.dumps(load_roster(), indent=2, sort_keys=True))
         return 0
     sys.stderr.write("usage: fleet_mesh.py serve | send <from> <to> <text> | inbox <name> | roster | mesh | mirror"
-                     " | wake-later <to> | pane-state <pane> | type <pane> <text> [cli] | stale | version\n")
+                     " | wake-later <to> | pane-state <pane> | type <pane> <text> [cli] | stale | version"
+                     " | decision get|mark|append\n")
     return 2
 
 
