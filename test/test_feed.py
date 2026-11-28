@@ -102,6 +102,7 @@ class WhosaidStub(Stub):
         Stub.__init__(self, token)
         self.lock = threading.Lock()
         self.sessions = {}
+        self.served = {}  # stem -> session reads answered
         self.ignore_cursor = ignore_cursor  # answer every request with the whole session (reset/full)
 
     def authorized(self, headers):
@@ -146,6 +147,8 @@ class WhosaidStub(Stub):
                 new = [e for e in entries if e["n"] > k]
                 top = max([k] + [e["n"] for e in entries])
                 if new or meta["ended"] or time.monotonic() >= deadline:
+                    with self.lock:
+                        self.served[stem] = self.served.get(stem, 0) + 1  # reads answered, for tests that order on it
                     return h._send(200, json.dumps({"ok": True, "stem": stem, "meta": meta, "entries": new,
                                                     "cursor": "%s:n%d" % (stem, top), "reset": False,
                                                     "full": full}))
@@ -430,6 +433,9 @@ class WhosaidTest(Base):
         d = self.config(s.url)
         p = self.poller(d)
         self.assertTrue(wait_for(lambda: self.status(d) == "ok"))
+        # status is ok once the poller follows the session, before its first read; a line added before that read is
+        # backlog (skipped by default), so wait for the first read to be answered
+        self.assertTrue(wait_for(lambda: s.served.get("20261126T100000", 0) >= 1))
         s.add("20261126T100000", "the last thing said on the first call", name="Ann_Example", ended=True)
         self.assertTrue(wait_for(lambda: self.status(d) == "gone"), self.log(d))
         time.sleep(1.0)
