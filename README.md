@@ -513,6 +513,12 @@ bash test/test_remote.sh     # fleet remote: sandboxed sshd/firewall stubs, trip
 bash test/test_bootstrap.sh  # fleet bootstrap / curl|bash: throwaway HOME, stub brew and CLIs, tripwire sudo, root script run in a sandbox
 python3 -m unittest test/test_mesh_stale.py   # stale mesh servers: re-exec in place keeps the stdio session, refuse typed wakes, tick lists them
 python3 -m unittest test/test_decisions.py   # DECISIONS UI: cards, pick relay, badges, refresh A/B, server auth, tmux fallback
+python3 -m unittest test/test_decisions_store.py   # one store, one id (#58): desk take/add, aliases, answer closes both, fleet decisions doctor
+python3 -m unittest test/test_decisions_letters.py   # fixed option letters (#59): asker's order, rec a flag, a bare letter relays with its text
+python3 -m unittest test/test_revisions.py   # versioned revisions (#60): rev N with a diff and a reason, topic guard, answeredRev
+python3 -m unittest test/test_decisions_claims.py   # claims with sources (#61): unsourced marker, options lint
+python3 -m unittest test/test_refute.py   # refute before open (#62): a refuted claim bounces the call back, unchecked claims reach the card
+python3 -m unittest test/test_stale.py   # stale calls (#63): claim refs changed, recheckAfter, card age
 python3 -m unittest test/test_side_guard.py   # side runs: decision calls refused, peer_send only to the parent as <parent>/<id>
 python3 -m unittest test/test_watch_serve.py   # WATCH page: loopback + token (403 without), page action = pane key, same state
 python3 -m unittest test/test_probe.py test/test_probe_roles.py   # DECIDE probes: read verbs, calls, nuke/resume, stats, host allow-list
