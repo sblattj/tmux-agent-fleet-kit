@@ -105,12 +105,14 @@ class TestRefuteBeforeOpen(RefuteBase):
     def test_after_fixing_the_call_it_opens_and_keeps_verified(self):
         self.assertTrue(self.open_call([REFUTED])["isError"])
         fixed = [c for c in CLAIMS if c["id"] != "c2"]
-        r = self.open_call([HELD, dict(UNCHECKED, how="no source to ask")], claims=fixed)
+        # #61 numbers claims by position: with c2 dropped, "nobody else waits on the tag" is c2 now, so name it by text
+        r = self.open_call([HELD, {"claim": "nobody else waits on the tag", "result": "unchecked", "how": "no source to ask"}],
+                           claims=fixed)
         self.assertFalse(r["isError"], r)
         self.assertIn("opened Q1", r["content"][0]["text"], "the refused try must not use up an id")
         rows = self.rows()
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["verified"], [HELD, {"claim": "c3", "result": "unchecked", "how": "no source to ask"}])
+        self.assertEqual(rows[0]["verified"], [HELD, {"claim": "c2", "result": "unchecked", "how": "no source to ask"}])
 
     def test_claim_text_is_accepted_and_stored_as_its_id(self):
         r = self.open_call([{"claim": "the first fix is merged", "how": "git log", "result": "held"}])

@@ -266,7 +266,8 @@ class TestGate(Base):
         self.assertEqual(meta["probeId"], pid)
         self.assertEqual(meta["task"]["eid"], "probe:" + pid)
         dec = [d for d in mesh.decisions() if d["id"] == r["callId"]][0]
-        self.assertEqual(dec["options"], ["yes", "no", "nuke"])
+        self.assertEqual([o["text"] for o in dec["options"]], ["yes", "no", "nuke"])  # #59: stored as lettered dicts
+        self.assertEqual([o["letter"] for o in dec["options"]], ["a", "b", "c"])
         self.assertEqual(dec.get("allow"), ["pick"])
 
 
