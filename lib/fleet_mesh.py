@@ -882,9 +882,10 @@ def fleet_bin():
 
 
 def reopen(to):
-    """Run `fleet reopen <to>` (timeout 180 s). Returns (ok, detail)."""
+    """Run `fleet reopen <to> --for-message` (timeout 180 s): allowed for any sender while the message just written
+    waits unread in <to>'s inbox (issue #64). Returns (ok, detail)."""
     try:
-        p = subprocess.run([fleet_bin(), "reopen", to], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        p = subprocess.run([fleet_bin(), "reopen", to, "--for-message"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=180, universal_newlines=True)
     except subprocess.TimeoutExpired:
         return False, "timeout after 180s"

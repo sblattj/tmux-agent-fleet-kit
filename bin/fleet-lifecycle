@@ -1121,17 +1121,49 @@ cmd_park() {
   echo "OK parked $name goal=$gs resume=${res:-none}"
 }
 
+message_waiting() { # name -> exit 0 when its inbox has an unread line under 600 s old (the message a reopen delivers)
+  python3 - "$STATE" "$1" "${FLEET_NOW:-}" <<'PYM'
+import calendar, json, os, sys, time
+st, name, fixed = sys.argv[1], sys.argv[2], sys.argv[3]
+now = float(fixed) if fixed else time.time()
+try:
+    lines = [l for l in open(os.path.join(st, "inbox", name + ".jsonl")).read().splitlines() if l.strip()]
+except OSError:
+    sys.exit(1)
+try:
+    cur = int(open(os.path.join(st, "inbox", name + ".cursor")).read().strip() or 0)
+except (OSError, ValueError):
+    cur = 0
+for l in lines[cur:]:
+    try:
+        at = calendar.timegm(time.strptime(json.loads(l).get("at") or "", "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, TypeError, AttributeError):
+        continue
+    if 0 <= now - at < 600:
+        sys.exit(0)
+sys.exit(1)
+PYM
+}
+
 cmd_reopen() {
-  local name= fresh=0 cli role dir sid status fb file model keep
+  local name= fresh=0 cli role dir sid status fb file model keep formsg=0
   while [ $# -gt 0 ]; do
     case $1 in
       --fresh) fresh=1; shift ;;
+      --for-message) formsg=1; shift ;;  # a message delivery (fleet send, peer_send) from any sender, issue #64
       -*) die "unknown flag $1" ;;
       *) name=$1; shift ;;
     esac
   done
   [ -n "$name" ] || usage
-  role_guard reopen
+  # A manual reopen is ROUTE's (or the human's). A message-driven one is any sender's, but only while a fresh unread
+  # message waits in the lane's inbox, so --for-message can't stand in for a manual reopen.
+  if [ "$formsg" = 1 ] && [ -n "${FLEET_ROLE:-}" ] && [ "$FLEET_ROLE" != route ]; then
+    message_waiting "$name" || die "role $FLEET_ROLE can't reopen $name: no unread message under 600 s old in its inbox"
+    flog "$name reopen for a message from role $FLEET_ROLE (${FLEET_NAME:-?})"
+  else
+    role_guard reopen
+  fi
   need jq
   has_lane "$name" || die "no lane named $name in the roster"
   status=$(roster_get "$name" status)
@@ -1160,10 +1192,10 @@ cmd_reopen() {
     file=$STATE/handoff/$name.md
     [ -s "$file" ] || cmd_handoff "$name" >/dev/null
     [ -s "$file" ] || die "no handoff for $name"
-    "$fb" launch "$@" "$name" prompt "$file"
+    FLEET_ROLE= "$fb" launch "$@" "$name" prompt "$file"  # the reopen guard above already passed
   else
     [ -n "$sid" ] || die "lane $name has no session id; use: fleet reopen $name --fresh"
-    "$fb" launch "$@" "$name" resume "$sid"
+    FLEET_ROLE= "$fb" launch "$@" "$name" resume "$sid"
   fi
   roster_merge "$name" '{"status":"live","parkedAt":null}'
   flog "$name reopened fresh=$fresh"

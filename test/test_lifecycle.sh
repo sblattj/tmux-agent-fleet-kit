@@ -496,6 +496,32 @@ eq "reopen flips the roster status to live" live "$(jq -r .rc.status "$FLEET_STA
 n=$(wc -l < "$T/fake.log" | tr -d ' ')
 out=$("$LC" reopen rl 2>&1); rc=$?
 t "reopen refuses a live lane and launches nothing" bash -c '[ "$1" != 0 ] && [ "$2" = "$3" ]' _ "$rc" "$n" "$(wc -l < "$T/fake.log" | tr -d ' ')"
+# issue #64: a message-driven reopen (--for-message) works for any sender role while a fresh message waits unread;
+# a manual reopen stays ROUTE-only, and the launch it runs never carries the sender's role
+printf '%s\n' '#!/usr/bin/env bash' "printf '%s role=%s\\n' \"\$*\" \"\${FLEET_ROLE:-}\" >> '$T/fake.log'" > "$T/fakefleet"
+addlane rm claude worker "$(uid 51)" %901 '{"status":"parked"}'
+n=$(wc -l < "$T/fake.log" | tr -d ' ')
+out=$(FLEET_ROLE=decide "$LC" reopen rm 2>&1); rc=$?
+t "#64 manual reopen by role decide is refused" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "role decide can.t reopen"' _ "$rc" "$out"
+out=$(FLEET_ROLE=decide "$LC" reopen rm --for-message 2>&1); rc=$?
+t "#64 --for-message with no waiting message is refused" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "no unread message"' _ "$rc" "$out"
+mkdir -p "$FLEET_STATE/inbox"
+printf '{"id":"m1","at":"%s","from":"DECIDE","to":"rm","text":"[answer Q1] a"}\n' "$(date -u -v-2H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '-2 hour' +%Y-%m-%dT%H:%M:%SZ)" > "$FLEET_STATE/inbox/rm.jsonl"
+out=$(FLEET_ROLE=decide "$LC" reopen rm --for-message 2>&1); rc=$?
+t "#64 an old unread message does not open the gate" bash -c '[ "$1" != 0 ]' _ "$rc"
+eq "#64 refused reopens launched nothing" "$n" "$(wc -l < "$T/fake.log" | tr -d ' ')"
+printf '{"id":"m2","at":"%s","from":"DECIDE","to":"rm","text":"[answer Q2] b"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$FLEET_STATE/inbox/rm.jsonl"
+out=$(FLEET_ROLE=decide FLEET_NAME=DECIDE "$LC" reopen rm --for-message 2>&1); rc=$?
+eq "#64 reopen for a fresh message from role decide succeeds" 0 "$rc"
+eq "#64 its launch runs without the sender's role" "launch --cli claude --model opus --role worker --dir $W --keep-tools all rm resume $(uid 51) role=" "$(tail -1 "$T/fake.log")"
+eq "#64 the lane is live again" live "$(jq -r .rm.status "$FLEET_STATE/roster.json")"
+addlane rm claude worker "$(uid 51)" %901 '{"status":"parked"}'
+printf '1\n' > "$FLEET_STATE/inbox/rm.cursor"; printf '2\n' > "$FLEET_STATE/inbox/rm.cursor"
+out=$(FLEET_ROLE=decide "$LC" reopen rm --for-message 2>&1); rc=$?
+t "#64 a message already read does not open the gate" bash -c '[ "$1" != 0 ]' _ "$rc"
+out=$(FLEET_ROLE=decide bash "$HERE/../bin/fleet" reopen rm 2>&1); rc=$?
+t "#64 bin/fleet still guards a manual reopen" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "role decide can.t reopen"' _ "$rc" "$out"
+printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' \"\$*\" >> '$T/fake.log'" 'exit 0' > "$T/fakefleet"
 addlane rw claude worker "$(uid 51)" %901 '{"status":"parked","keepTools":"Workflow","blockedTools":"ScheduleWakeup,ReportFindings"}'
 "$LC" reopen rw >/dev/null 2>&1
 eq "reopen keeps a lane's recorded keepTools" "launch --cli claude --model opus --role worker --dir $W --keep-tools Workflow rw resume $(uid 51)" "$(tail -1 "$T/fake.log")"

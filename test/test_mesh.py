@@ -477,7 +477,7 @@ class TestReopen(MeshBase):
 
     def test_parked_is_reopened_then_woken(self):
         res = mesh.deliver("alpha", "cx", "wake up")
-        self.assertEqual(calls(self.fleet), [["reopen", "cx"]])
+        self.assertEqual(calls(self.fleet), [["reopen", "cx", "--for-message"]])
         self.assertIn("reopened", res)
         self.assertIn("codex queue", res)
         self.assertEqual(calls(self.codex),
@@ -486,13 +486,13 @@ class TestReopen(MeshBase):
 
     def test_done_is_reopened_too(self):
         res = mesh.deliver("alpha", "cl", "back to work")
-        self.assertEqual(calls(self.fleet), [["reopen", "cl"]])
+        self.assertEqual(calls(self.fleet), [["reopen", "cl", "--for-message"]])
         self.assertIn("reopened", res)
         self.assertTrue(os.path.exists(self.tmux + ".argv"), "wake after reopen did not run")
 
     def test_parked_kiro_is_reopened_then_woken(self):
         res = mesh.deliver("alpha", "ki", "wake kiro")
-        self.assertEqual(calls(self.fleet), [["reopen", "ki"]])
+        self.assertEqual(calls(self.fleet), [["reopen", "ki", "--for-message"]])
         self.assertIn("reopened", res)
         self.assertIn("tmux send-keys", res)
         self.assertEqual(keys(self.tmux), [
@@ -514,7 +514,7 @@ class TestReopen(MeshBase):
         self.assertEqual(mesh.load_roster()["cx"]["status"], "live")
         res = mesh.deliver("alpha", "cx", "two")
         self.assertNotIn("reopened", res)
-        self.assertEqual(calls(self.fleet), [["reopen", "cx"]])
+        self.assertEqual(calls(self.fleet), [["reopen", "cx", "--for-message"]])
 
     def test_failed_reopen_keeps_inbox_and_says_so(self):
         os.environ["FAKE_FLEET_FAIL"] = "1"

@@ -1103,7 +1103,8 @@ case $sub in
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
   tick|park|reopen|cleanup|handoff|forget)
     case $sub in
-      park|reopen|forget) role_guard "$sub" ;;
+      park|forget) role_guard "$sub" ;;
+      reopen) case " $* " in *" --for-message "*) ;; *) role_guard reopen ;; esac ;;  # fleet-lifecycle gates --for-message
       cleanup) case " $* " in *" --apply "*) role_guard cleanup ;; esac ;;
     esac
     [ -f "$BINDIR/fleet-lifecycle" ] || die "fleet-lifecycle missing"
