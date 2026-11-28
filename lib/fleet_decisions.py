@@ -72,7 +72,7 @@ def goal_path():
 
 
 def load_config():
-    cfg = {"port": 7340, "notify": True, "notifyCommand": None, "copyOrchestrator": True,
+    cfg = {"port": 7340, "notify": True, "notifyCommand": None, "copyOrchestrator": False,
            "refreshSources": [{"kind": "jsonl", "path": "$FLEET_STATE/decisions-log.jsonl", "label": "decisions log"}]}
     try:
         with open(state_path("decisions-ui.json")) as f:
@@ -411,7 +411,7 @@ def find_open(cid):
 
 
 def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=None, frontend="web"):
-    """Answer one call: mark it, relay at once to every asker (+ the orchestrator copy), record one log line.
+    """Answer one call: mark it, relay at once to every asker (+ a ROUTE copy only with copyOrchestrator on), record one log line.
 
     Idempotent on the call id: a second pick (any front end) raises AlreadyAnswered and relays nothing."""
     cfg = load_config()
@@ -453,7 +453,7 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
             forwarded, notes = _settle_task(card["id"], tmeta, verbatim, kind, card["options"])
             if forwarded:
                 delivery[orch] = forwarded
-        elif cfg.get("copyOrchestrator", True) and orch not in card["askers"]:
+        elif cfg.get("copyOrchestrator", False) and orch not in card["askers"]:
             delivery[orch] = mesh.deliver(frm, orch, "[DECISIONS UI copy] %s from %s -> %s: %s" % (
                 card["id"], card["from"], ", ".join(card["askers"]), verbatim))
             copied.append(orch)

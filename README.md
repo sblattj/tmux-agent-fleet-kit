@@ -8,14 +8,15 @@ Needs: bash 3.2+, tmux 3.0+, jq, python3 (stdlib only), and the CLI you launch. 
 
 ```
 tmux session "fleet"   (attach from any terminal: fleet attach)
-  window deskA:  ROUTE | DECIDE   ROUTE (left): routes work, owns lifecycle; DECIDE (right): the only place the human answers
+  window deskA:  AUTH  | DECIDE   AUTH (top left): every login and auth problem
+                 ROUTE |          ROUTE (bottom left): routes work, owns lifecycle; DECIDE (the whole right column): the only place the human answers
   window deskB:  WATCH | LEARN    WATCH (left): watches and reports, to DECIDE only; LEARN (right): the ledger of what the fleet decided and did
   window: lane-a  (/goal)         status reports -> ROUTE
   window: lane-b  (/goal)         questions      -> DECIDE
   more lanes, each claude | codex | opencode | kiro | agy
 ```
 
-`fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--no-proof] [--dry-run]` builds the two desk windows, `deskA` (ROUTE left, DECIDE right) and `deskB` (WATCH left, LEARN right), with no separate WATCH or LEARN window; each desk is an LLM lane in desk mode, and WATCH and LEARN start on a read-only "look for work" brief (docs/design/four-desks.md). When it launches WATCH it also opens a small non-LLM pane under it running `fleet watch status` (tagged `@fleet-watch-status`, one per session). It is idempotent: a desk whose pane is live is left alone, so a rerun on a live fleet prints `<D> already live` for each desk and launches nothing; every run also puts window `deskA` at tmux index 0 and `deskB` at 1 (moving or swapping windows, never changing a pane id), and `fleet launch` opens lane windows at index 2 and up; a dead desk is relaunched into its half of its window. It never touches other lanes: a fleet still running the older ORCHESTRATOR and DECISIONS sessions keeps them, with their windows, roster entries and inboxes, and the new desks start beside them under their own names. Names are fixed: there is no alias from the old names to the new ones.
+`fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--no-proof] [--dry-run]` builds the two desk windows, `deskA` (AUTH top left over ROUTE, DECIDE the whole right column) and `deskB` (WATCH left, LEARN right), with no separate WATCH or LEARN window; each desk is an LLM lane in desk mode, and WATCH and LEARN start on a read-only "look for work" brief (docs/design/four-desks.md). When it launches WATCH it also opens a small non-LLM pane under it running `fleet watch status` (tagged `@fleet-watch-status`, one per session). It is idempotent: a desk whose pane is live is left alone, so a rerun on a live fleet prints `<D> already live` for each desk and launches nothing; every run also puts window `deskA` at tmux index 0 and `deskB` at 1 (moving or swapping windows, never changing a pane id), and `fleet launch` opens lane windows at index 2 and up; a dead desk is relaunched into its half of its window. It never touches other lanes: a fleet still running the older ORCHESTRATOR and DECISIONS sessions keeps them, with their windows, roster entries and inboxes, and the new desks start beside them under their own names. Names are fixed: there is no alias from the old names to the new ones.
 
 The desks are the default (issue #9): every installer ends with `fleet desks up --cli <its CLI>` (`--no-desks` skips it), and `fleet launch` of a worker or probe lane brings the desks up first when the roster has no live ROUTE or DECIDE, or fails with `FAIL no desks: ...` and launches nothing (`--no-desks` or `FLEET_NO_DESKS=1` to launch anyway). `fleet tick` flags `WARN desks down: ...` when a desk pane of deskA or deskB is dead or missing.
 
@@ -296,7 +297,7 @@ fleet decisions report Q12 ok "merged"   # the asker says whether it acted on th
 ```
 
 - **Open calls** are cards, newest on top: the recommended option first and marked `rec`, each option's downside, an own-answer box (Enter sends), and `also asked by` when other lanes asked the same thing (relay targets plus open duplicates of the same question). A click greys the card at once; a pick is idempotent on the call id, so a second click, a second tab or the desk pane answering first relays nothing more (HTTP 409, CLI exit 3).
-- **Relay at click time** to every asker, plus a copy to `$FLEET_ROUTE` (`copyOrchestrator`, default on). One log line per pick in `decisions-log.jsonl`: `{id, at, asker, verbatim, relayedTo}` plus `via:"ui"`, `frontend` (web, cli or tui), `kind` (pick, own, edit, refuse, found), `copiedTo` and `delivery` (each target's own `deliver()` result string).
+- **Relay at click time** to every asker, and to the asker only: a copy to `$FLEET_ROUTE` only with `copyOrchestrator` on (default off; ROUTE reads `decisions-log.jsonl`). One log line per pick in `decisions-log.jsonl`: `{id, at, asker, verbatim, relayedTo}` plus `via:"ui"`, `frontend` (web, cli or tui), `kind` (pick, own, edit, refuse, found), `copiedTo` and `delivery` (each target's own `deliver()` result string).
 - **Called list** badges come from those strings: `relayed HH:MM`, `queued (no live lane)`, `reopened`, or `relay FAILED` with a Retry button. Retry wakes the failed or queued targets again without writing a second inbox line. `decision_report {id, ok, note}` (or `fleet decisions report`) adds `acted on` / `act failed`.
 - **New calls** slide in, the tab title shows `(n) DECISIONS`, and a desktop notification (Notify button) focuses the card on click. `notifyCommand` in the config runs on each new call while the server is up (`notify: false` turns both off) with `{title}`, `{body}`, `{url}` and `{id}` filled in; `{url}` deep-links to the card (`...?t=<token>#Q12`).
 - **Refresh all** asks ROUTE to have every live lane re-sync, then looks for answers given elsewhere in `refreshSources`. Results go to an A/B page: keep A (the call stays open) or use B (relay the found answer). B needs a second Confirm click, enforced by the server, and rows nobody approves stay open. A B whose quote is not found verbatim in its named source is dropped and counted as `ungrounded: n`.
@@ -311,7 +312,7 @@ Config `$FLEET_STATE/decisions-ui.json` (all optional):
 
 ```json
 {"port": 7340, "notify": true, "notifyCommand": ["terminal-notifier", "-title", "{title}", "-message", "{body}", "-open", "{url}"],
- "copyOrchestrator": true,
+ "copyOrchestrator": false,
  "refreshSources": [{"kind": "jsonl", "path": "$FLEET_STATE/decisions-log.jsonl", "label": "decisions log"},
                     {"kind": "command", "run": "my-chat-export --since 1d", "label": "chat"},
                     {"kind": "candidates", "run": "my-matcher", "label": "matcher"}]}

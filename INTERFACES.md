@@ -219,7 +219,7 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   `[rec]` marks rec; `(downside: ...)` is split off. Rec options sort first; letters are assigned after sorting.
 - `pick`, under `$FLEET_STATE/.decisions-pick.lock`: `fleet_mesh.mark_decision(id, verbatim, only_open=True)` for every
   mesh id of the card (the commit point; raises `AlreadyAnswered`), then `deliver()` "[answer <id>] <verbatim>" to each
-  asker, plus "[DECISIONS UI copy] ..." to `$FLEET_ROUTE` when `copyOrchestrator` and it is not an asker, then the
+  asker, plus "[DECISIONS UI copy] ..." to `$FLEET_ROUTE` only when `copyOrchestrator` is on (default off: ROUTE reads the log) and it is not an asker, then the
   goal file through `desk.sh answer <id> <verbatim> <askers...>` with `FLEET_DECISION_EXTRA` (a JSON object merged
   into the log line). Ids absent from the goal file get the log line written directly. Ids with no `decisions.jsonl`
   row (goal-file-only calls) are first recorded in `decisions-ui-state.json` `closed`, so a failed `desk.sh answer`
@@ -236,7 +236,7 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
 - `decisions-ui-state.json`: `{snoozed: {id: untilISO}, closed: {id: verbatim}}`. `decisions-refresh.json`: `{at, request, rows:[{id, from,
   question, b:{kind, quote, text, at, source}, choice, state}], ungrounded, errors}`.
 - `decisions-ui.json` (config): `{port: 7340, notify, notifyCommand: [argv with {title} {body} {url} {id}],
-  copyOrchestrator: true, refreshSources: [{kind: jsonl|file|command|candidates, path|run, label}]}`.
+  copyOrchestrator: false, refreshSources: [{kind: jsonl|file|command|candidates, path|run, label}]}`.
 - HTTP: `GET /`, `/refresh`, `/api/state`, `/api/refresh`, `/events` (SSE, `event: state`) need `?t=` or `X-Fleet-Token`;
   `POST /api/pick {id, option|text, kind?, refuse?}`, `/api/retry {id}`, `/api/snooze {id, minutes}`, `/api/refresh`,
   `/api/refresh/choose {id, choice}`, `/api/refresh/confirm {id}` need the `X-Fleet-Token` header (a `?t=` query is not

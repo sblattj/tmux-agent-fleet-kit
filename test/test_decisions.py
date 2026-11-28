@@ -189,7 +189,17 @@ class TestCards(Base):
 # ------------------------------------------------------------------ pick
 
 class TestPick(Base):
+    def test_pick_relays_to_the_askers_only_by_default(self):  # issue #65: ROUTE reads the log, no copy
+        p = self.fleet("pick", "Q2", "a")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.answers_in("lane-a"), ["[answer Q2] a: alone"])
+        self.assertEqual([m for m in self.inbox("ORCHESTRATOR") if "Q2" in m["text"]], [])
+        last = self.log_lines()[-1]
+        self.assertEqual((last["id"], last["relayedTo"], last["copiedTo"]), ("Q2", ["lane-a", "lane-c"], []))
+
     def test_pick_relays_to_every_asker_and_orchestrator_with_via_ui(self):
+        with open(os.path.join(self.state, "decisions-ui.json"), "w") as f:
+            json.dump({"copyOrchestrator": True, "notify": False}, f)  # the ROUTE copy is opt-in (issue #65)
         p = self.fleet("pick", "Q2", "a")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.answers_in("lane-a"), ["[answer Q2] a: alone"])
