@@ -13,6 +13,7 @@ DECIDE calls now live in one store, keep fixed letters and keep their versions.
 - A message to a parked lane reopens it from any role (#64): `fleet reopen NAME --for-message` runs only while an unread inbox line under 10 minutes old waits for that lane, and the relaunch runs with no inherited role. A manual `fleet reopen` stays ROUTE's.
 - The DECISIONS UI relays a pick to the askers only by default; ROUTE reads the decisions log. Set `copyOrchestrator: true` in `decisions-ui.json` for the old copy (#65). README, INTERFACES and the DECIDE role show AUTH top left in deskA, over ROUTE.
 - Tests: the agy frontmatter checks parse with the stdlib instead of PyYAML (#66, #67); `test_explain` clears `FLEET_ROLE`, `test_listen` skips its LAN check on a host that routes its own LAN ip through loopback, and the OpenCode resolver check reads opencode 2.x `debug agents --standalone` (#67).
+- Side runs: a watcher whose run's id was reused by a store reset no longer closes the new run (#68).
 - README: what a second machine needs after a dotfiles pull brings the rules import over (run `install/<cli>.sh --no-desks`; `fleet update` only re-renders a layer that's already installed), and what happens when a script outside the kit regenerates `~/.codex/AGENTS.md` (#57).
 - `test/test_rules_live.sh`: OpenCode runs `--standalone`, so the probe reads the config files as they are now rather than a background service started earlier (#57). Claude's prompt now comes before `--tools` (#55).
 
