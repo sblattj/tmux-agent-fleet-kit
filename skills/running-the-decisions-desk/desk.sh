@@ -72,7 +72,7 @@ case $cmd in
         [ -z "$(gid "$rid")" ] || { echo "already on the desk: $rid" >&2; exit 1; }
         apply --argjson row "$row" --argjson rt "$rt" --arg chg "Took $rid" --arg why "verbatim from decisions.jsonl" \
           ".[\$k] += [{id:\$row.id,at:(\$row.at // \$now),from:\$row.from,status:\$row.status,question:\$row.question,options:(\$row.options // []),relayTo:(([\$row.from]+\$rt)|map(select(.!=null))|unique)} + (if (\$row.aliases // [])|length>0 then {aliases:\$row.aliases} else {} end)] $log" ;;
-  add)  id=$1 from=$2 q=$3; shift 3; rt=$(to_json "$@")
+  add)  id=$1 from=$2 q=$3; shift 3; rt=$(to_json "$@"); given=$id
         if [ "$id" != "-" ] && mesh get "$id" >/dev/null 2>&1; then
           # the same call under its own id is fine (prefer take); another question under a row id is a mislabel
           rc=0; mesh same "$id" "$q" || rc=$?
@@ -83,8 +83,8 @@ case $cmd in
           id=$(mesh append <<<"$req") || exit 1
         fi
         apply --arg id "$id" --arg from "$from" --arg q "$q" --argjson rt "$rt" --arg chg "Added $id" --arg why "call from $from" \
-          ".[\$k] += [{id:\$id,at:\$now,from:\$from,status:\"open\",question:\$q,relayTo:\$rt}] $log"
-        echo "$id" ;;
+          ".[\$k] += [{id:\$id,at:\$now,from:\$from,status:\"open\",question:\$q,relayTo:\$rt}] $log" >/dev/null
+        if [ "$given" = "-" ]; then echo "$id"; else echo OK; fi ;;  # add - prints the id it got
   answer) id=$(need_gid "$1") a=$2; shift 2; rt=$(to_json "$@")
         asker=$(jq -r --arg id "$id" --arg k "$k" '(.[$k] // [])[]|select(.id==$id)|.from // empty' "$f" | head -1)
         apply --arg id "$id" --arg a "$a" --argjson rt "$rt" --arg chg "Recorded and relayed $id" --arg why "human typed answer" \
