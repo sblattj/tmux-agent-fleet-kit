@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.12.0 (2026-11-28)
+
+Claude lanes stop stalling on the LSP and plugin-hint install dialogs (#69), plus the second-machine notes from #57.
 
 - README: what a second machine needs after a dotfiles pull brings the rules import over (run `install/<cli>.sh --no-desks`; `fleet update` only re-renders a layer that's already installed), and what happens when a script outside the kit regenerates `~/.codex/AGENTS.md` (#57).
 - `test/test_rules_live.sh`: OpenCode runs `--standalone`, so the probe reads the config files as they are now rather than a background service started earlier (#57). Claude's prompt now comes before `--tools` (#55).
