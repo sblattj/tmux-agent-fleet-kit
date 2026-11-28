@@ -550,7 +550,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   alone left the verbs on every agent (a live run listed all 8 on fleet-worker). Every agent but `fleet-probe` (each
   `.agent` key plus the built-in `build`, `plan`, `general`) gets `permission["fleet-probe_*"] = "deny"`; a string
   permission becomes `{"*": <it>, "fleet-probe_*": "deny"}`. `test/test_probe_opencode_tools.sh` checks it through
-  `opencode debug agent` (and with `FLEET_PROBE_OC_LIVE=1` through live runs), with the pre-fix config as control.
+  `opencode debug agents --standalone` (1.x: `debug agent`) (and with `FLEET_PROBE_OC_LIVE=1` through live runs), with the pre-fix config as control.
 - `fleet tick`/`fleet cleanup`: a live probe lane silent over 900 s gets `park-stalled`; `cleanup --apply` parks it
   `--no-compact` and marks its probes.jsonl row `stalled` (`fleet-probe stalled --apply`). `FLEET_NOW` fixes the clock for tests.
   The window script exports `FLEET_ROLE=<role>`; the roster entry gets `"role"`.

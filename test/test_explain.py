@@ -59,11 +59,14 @@ class Base(unittest.TestCase):
         os.makedirs(os.environ["FLEET_STATE"])
         self.capture = os.path.join(self.tmp, "request.json")
         os.environ["GRADER_CAPTURE"] = self.capture
+        self.old_role = os.environ.pop("FLEET_ROLE", None)  # the human takes reviews; a lane's role must not leak in
         self.asked = []
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
         os.environ.pop("GRADER_CAPTURE", None)
+        if self.old_role is not None:
+            os.environ["FLEET_ROLE"] = self.old_role
         if self.old is None:
             os.environ.pop("FLEET_STATE", None)
         else:

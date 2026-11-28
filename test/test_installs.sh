@@ -522,8 +522,14 @@ eq "agy: rules have no unreplaced placeholders" "$(count '{{' "$ah/config/rules/
 for r in route decide watch learn auth worker; do
   af=$ah/config/agents/fleet-$r.md
   check "agy: agent fleet-$r frontmatter parses with name fleet-$r, mainAgent, inheritMcp" python3 -c '
-import sys, yaml
-t = open(sys.argv[1]).read(); assert t.startswith("---\n"); fm = yaml.safe_load(t.split("---\n")[1])
+import json, sys  # stdlib only: the frontmatter is flat key: value lines (a quoted string, a bool or a [list])
+t = open(sys.argv[1]).read(); assert t.startswith("---\n")
+def val(v):
+    v = v.strip()
+    if v in ("true", "false"): return v == "true"
+    if v.startswith("[") and v.endswith("]"): return [x.strip().strip("\x27\"") for x in v[1:-1].split(",") if x.strip()]
+    return json.loads(v) if v.startswith("\"") else v
+fm = {k.strip(): val(v) for k, v in (ln.split(":", 1) for ln in t.split("---\n")[1].splitlines() if ln.strip())}
 assert fm["name"] == "fleet-" + sys.argv[2] and fm["mainAgent"] is True and fm["inheritMcp"] is True and fm["subagent"] is False' "$af" "$r"
   check "agy: agent fleet-$r body is roles/$r.md verbatim" python3 -c '
 import sys; t = open(sys.argv[1]).read(); b = open(sys.argv[2]).read(); assert t.endswith(b) and t.count("---\n") >= 2' "$af" "$ROOT/roles/$r.md"

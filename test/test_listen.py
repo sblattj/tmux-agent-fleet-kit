@@ -562,7 +562,7 @@ class PageTest(Base):
             more = json.loads(urllib.request.urlopen(url + "lines.json?before=3&limit=2", timeout=5).read())
             self.assertLessEqual(len(more["lines"]), 2)
             ip = self._lan_ip()
-            if ip:
+            if ip and not self._routes_to_loopback(ip):  # some hosts (VPN clients) route their own LAN ip via lo0
                 with self.assertRaises(OSError):
                     socket.create_connection((ip, page.server.server_address[1]), timeout=2).close()
         finally:
@@ -571,6 +571,20 @@ class PageTest(Base):
     def test_cli_has_no_host_flag(self):
         r = self.run_cli("--source", "stdin", "--page-host", "0.0.0.0", "--plain", stdin="")
         self.assertNotEqual(r.returncode, 0)
+
+    @staticmethod
+    def _routes_to_loopback(ip):
+        """True when a 127.0.0.1-only control listener answers on ip: the check below would prove nothing there."""
+        ctl = socket.socket()
+        try:
+            ctl.bind(("127.0.0.1", 0))
+            ctl.listen(1)
+            socket.create_connection((ip, ctl.getsockname()[1]), timeout=2).close()
+            return True
+        except OSError:
+            return False
+        finally:
+            ctl.close()
 
     @staticmethod
     def _lan_ip():

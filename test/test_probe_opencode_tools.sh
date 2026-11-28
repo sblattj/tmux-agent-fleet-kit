@@ -3,7 +3,7 @@
 # OpenCode 1.19 turns the global tools["fleet-probe_*"]=false into a deny rule that a later global permission
 # ("allow" from --bypass) overrides, last match wins; install/common.sh therefore denies fleet-probe_* in each other
 # agent's own permission. Isolated XDG dirs; the global OpenCode config is only read (provider block, live mode).
-#   bash test/test_probe_opencode_tools.sh            resolver check: `opencode debug agent <a>`, no model call
+#   bash test/test_probe_opencode_tools.sh            resolver check: `opencode debug agents --standalone` (1.x: `debug agent <a>`), no model call
 #   FLEET_PROBE_OC_LIVE=1 bash test/...               also asks fleet-worker, fleet-probe and a pre-fix worker
 #                                                     (control) to list their fleet-probe_* tools: 3 model calls
 set -u
@@ -26,13 +26,24 @@ mkdir -p "$T/old/opencode"
 jq '.agent |= with_entries(.value.permission |= (if type == "object" then del(.["fleet-probe_*"]) else . end))' "$C" > "$T/old/opencode/opencode.json"
 
 verdict() {  # verdict <xdg> <agent>: the action the last matching rule gives tool fleet-probe_probe_gh_get
-  (cd "$T" && "${OCENV[@]}" XDG_CONFIG_HOME="$1" timeout 90 opencode debug agent "$2" 2>/dev/null) | python3 -I -c '
+  # opencode 2.x: `debug agents --standalone` (a private server reading only this XDG config) lists every agent with
+  # permissions[{action, resource, effect}]; 1.x: `debug agent <a>` prints one agent with permission[{permission, pattern, action}]
+  local out
+  out=$(cd "$T" && "${OCENV[@]}" XDG_CONFIG_HOME="$1" timeout 90 opencode debug agents --standalone 2>/dev/null) ||
+    out=$(cd "$T" && "${OCENV[@]}" XDG_CONFIG_HOME="$1" timeout 90 opencode debug agent "$2" 2>/dev/null)
+  printf '%s' "$out" | python3 -I -c '
 import fnmatch, json, sys
-s = sys.stdin.read(); d = json.loads(s[s.find("{"):]); act = "none"
-for r in d.get("permission", []):
-    if r.get("pattern") == "*" and fnmatch.fnmatchcase("fleet-probe_probe_gh_get", r.get("permission", "")):
-        act = r.get("action")
-print(act)'
+name = sys.argv[1]; s = sys.stdin.read(); i = min([j for j in (s.find("{"), s.find("[")) if j >= 0] or [0])
+d = json.loads(s[i:]); act = "none"
+if isinstance(d, list):  # 2.x
+    a = next((x for x in d if x.get("id") == name or x.get("name") == name), {})
+    rules = [(r.get("action"), r.get("resource"), r.get("effect")) for r in a.get("permissions", [])]
+else:  # 1.x
+    rules = [(r.get("permission"), r.get("pattern"), r.get("action")) for r in d.get("permission", [])]
+for tool, res, eff in rules:
+    if res == "*" and fnmatch.fnmatchcase("fleet-probe_probe_gh_get", tool or ""):
+        act = eff
+print(act)' "$2"
 }
 for a in fleet-worker fleet-route fleet-decide fleet-watch fleet-learn build plan general; do
   v=$(verdict "$T/xdg" "$a"); t "resolver: $a denies fleet-probe_* (got $v)" test "$v" = deny
