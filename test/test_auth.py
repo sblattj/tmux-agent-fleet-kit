@@ -1,6 +1,6 @@
 """Tests for the AUTH desk verbs (lib/fleet_auth.py via bin/fleet-auth): role guards, one sign-in at a time, the
 heads-up to DECIDE before `started`, the number to match shown big and logged, unexpected pushes routed to DECIDE,
-freeze/thaw, verdicts that pass only on the human's confirmation, secret refusal, append-only log, trace. Every run
+freeze/thaw, verdicts (a clean end is assumed-expected with no ask, anomalies flagged after the fact), secret refusal, append-only log, trace. Every run
 uses a temp FLEET_STATE and a private tmux socket; the calling lane's FLEET_* vars are dropped so the live fleet is
 never touched."""
 import datetime
@@ -242,7 +242,7 @@ class TestUnexpectedPush(AuthCase):
         self.assertIn("A1 requested by W1", row["near"])
         msg = json.dumps(self.inbox("DECIDE"))
         self.assertIn("AUTH ANOMALY", msg)
-        self.assertIn("no sign-in was open", msg)
+        self.assertIn("no sign-in covers that time", msg)
         self.assertEqual(len(self.status()["anomalies"]), 1)
 
     def test_decide_needs_quote(self):
@@ -275,16 +275,28 @@ class TestVerdicts(AuthCase):
         self.ok("end", rid, "--result", result, role="auth", name="AUTH")
         return rid
 
-    def test_end_ok_is_not_a_pass(self):
-        rid = self.signin()
-        self.assertEqual(self.status()["verdicts"][rid], "ok-unconfirmed")
-        self.assertIn("unconfirmed until the human says the prompts were the announced ones", json.dumps(self.inbox("W1")))
+    def test_end_ok_is_assumed_expected_with_no_ask(self):
+        """#74: a clean end needs no confirmation; nothing asks DECIDE or opens a decision."""
+        self.ok("begin", "--what", "sso", "--for", "W1", role="auth", name="AUTH")
+        decide_before = len(self.inbox("DECIDE"))
+        self.assertEqual(decide_before, 1, "the heads-up before the sign-in stays")
+        rid = [x for x in self.log() if x["event"] == "started"][-1]["id"]
+        out = self.ok("end", rid, "--result", "ok", role="auth", name="AUTH")
+        self.assertEqual(self.status()["verdicts"][rid], "assumed-expected")
+        self.assertEqual(len(self.inbox("DECIDE")), decide_before, "end sends DECIDE nothing")
+        self.assertFalse(os.path.exists(os.path.join(self.st, "decisions.jsonl")), "no decision is opened")
+        lane = json.dumps(self.inbox("W1"))
+        self.assertIn("AUTH %s ok: sso" % rid, lane)
+        self.assertNotIn("unconfirmed", lane + out)
+        self.assertNotIn("confirm", lane + out)
+        st = self.ok("status")
+        self.assertIn("sign-ins: none pending", st)
 
-    def test_pass_only_on_human_as_expected(self):
+    def test_pass_on_human_as_expected_still_works(self):
         rid = self.signin()
         self.refused("confirm", rid, "--as-expected", role="auth")  # AUTH can't confirm its own run
         self.refused("confirm", rid, "--as-expected", role="decide")  # DECIDE needs the human's words
-        self.assertEqual(self.status()["verdicts"][rid], "ok-unconfirmed")
+        self.assertEqual(self.status()["verdicts"][rid], "assumed-expected")
         self.ok("confirm", rid, "--as-expected", "--quote", "only the one I approved", role="decide", name="DECIDE")
         self.assertEqual(self.status()["verdicts"][rid], "pass")
 
@@ -305,6 +317,105 @@ class TestVerdicts(AuthCase):
         self.assertEqual(len(s["anomalies"]), 1)
         self.assertIn("AUTH ANOMALY %s" % rid, json.dumps(self.inbox("DECIDE")))
         self.assertIsNone(s["freeze"], "an anomaly is routed, not an automatic freeze")
+
+
+def _iso(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class TestAnomalyAfterTheFact(AuthCase):
+    """#74: with no confirmation asked, `unexpected-push --at T` is how a sign-in is called out later. It marks the
+    earlier sign-ins whose window covers T, assumed-expected and pass ones included; others keep their verdict."""
+
+    def seed_earlier(self):
+        """Two sign-ins hours ago, written as rows the engine wrote then: A1 at -3h (assumed-expected), A2 at -1h
+        (pass, confirmed by the human). Rows are appended in time order, like the engine's own."""
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        t1, t2 = now - datetime.timedelta(hours=3), now - datetime.timedelta(hours=1)
+        rows = [
+            {"id": "A1", "at": _iso(t1), "event": "started", "by": "AUTH", "for": "W1", "what": "sso", "flow": "password"},
+            {"id": "A1", "at": _iso(t1 + datetime.timedelta(minutes=2)), "event": "ended", "by": "AUTH", "for": "W1",
+             "what": "sso", "result": "ok"},
+            {"id": "A2", "at": _iso(t2), "event": "started", "by": "AUTH", "for": "W2", "what": "git host",
+             "flow": "session"},
+            {"id": "A2", "at": _iso(t2 + datetime.timedelta(minutes=1)), "event": "ended", "by": "AUTH", "for": "W2",
+             "what": "git host", "result": "ok"},
+            {"id": "A2", "at": _iso(t2 + datetime.timedelta(minutes=3)), "event": "confirmed", "by": "human",
+             "for": "W2", "what": "git host", "result": "as-expected"},
+        ]
+        os.makedirs(os.path.join(self.st, "auth"), exist_ok=True)
+        with open(os.path.join(self.st, "auth", "auth-log.jsonl"), "w") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        return t1, t2
+
+    def test_earlier_assumed_expected_signin_marked_by_time(self):
+        t1, _ = self.seed_earlier()
+        self.assertEqual(self.status()["verdicts"], {"A1": "assumed-expected", "A2": "pass"})
+        before = self.log()
+        out = self.ok("unexpected-push", "--at", _iso(t1 + datetime.timedelta(minutes=1)), "--note", "that was weird")
+        self.assertIn("anomaly: A1", out)
+        v = self.status()["verdicts"]
+        self.assertEqual(v["A1"], "anomaly")
+        self.assertEqual(v["A2"], "pass", "a sign-in far from the reported time keeps its verdict")
+        self.assertEqual(self.log()[:len(before)], before, "every earlier row is kept as it was")
+        self.assertEqual(self.log()[-1]["signins"], ["A1"])
+        msg = json.dumps(self.inbox("DECIDE"))
+        self.assertIn("AUTH ANOMALY", msg)
+        self.assertIn("marked as anomaly: A1 (sso for W1)", msg)
+        self.assertIn("sign-ins marked: A1", self.ok("status"))
+
+    def test_earlier_passed_signin_marked_and_slack_window(self):
+        _, t2 = self.seed_earlier()
+        # 4 min after A2 ended: inside the 5 min slack
+        self.ok("unexpected-push", "--at", _iso(t2 + datetime.timedelta(minutes=5)))
+        self.assertEqual(self.status()["verdicts"], {"A1": "assumed-expected", "A2": "anomaly"})
+
+    def test_time_outside_every_window_marks_nothing(self):
+        _, t2 = self.seed_earlier()
+        out = self.ok("unexpected-push", "--at", _iso(t2 + datetime.timedelta(minutes=20)))
+        self.assertNotIn("anomaly:", out)
+        self.assertEqual(self.status()["verdicts"], {"A1": "assumed-expected", "A2": "pass"})
+        self.assertNotIn("signins", self.log()[-1])
+        self.assertIn("no sign-in covers that time", json.dumps(self.inbox("DECIDE")))
+
+    def test_signin_named_directly(self):
+        self.seed_earlier()
+        out = self.ok("unexpected-push", "--signin", "A1", "--quote", "A1 was not me", role="decide", name="DECIDE")
+        self.assertIn("anomaly: A1", out)
+        self.assertEqual(self.status()["verdicts"]["A1"], "anomaly")
+        self.refused("unexpected-push", "--signin", "A9")
+
+    def test_engine_written_signin_marked_later_by_its_started_time(self):
+        """Rows the engine itself wrote: begin, end ok, then unexpected-push --at that started row's time."""
+        self.ok("begin", "--what", "sso", "--for", "W1", role="auth", name="AUTH")
+        self.ok("end", "A1", "--result", "ok", role="auth", name="AUTH")
+        self.assertEqual(self.status()["verdicts"]["A1"], "assumed-expected")
+        at = [r for r in self.log() if r["event"] == "started"][0]["at"]
+        out = self.ok("unexpected-push", "--at", at, role="worker", name="W9")
+        self.assertIn("anomaly: A1", out)
+        self.assertEqual(self.status()["verdicts"]["A1"], "anomaly")
+
+    def test_bare_hhmm_marks_under_the_utc_and_the_local_reading(self):
+        """A bare HH:MM is matched as UTC and as local (the human may read it off their phone), like trace."""
+        self.ok("begin", "--what", "sso", role="auth", name="AUTH")
+        self.ok("end", "A1", "--result", "ok", role="auth", name="AUTH")
+        t = datetime.datetime.strptime(self.log()[0]["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        la = datetime.timezone(datetime.timedelta(hours=-8))  # America/Los_Angeles in November
+        for label, hhmm in (("utc", t.strftime("%H:%M")), ("local", t.astimezone(la).strftime("%H:%M"))):
+            out = self.ok("unexpected-push", "--at", hhmm, TZ="America/Los_Angeles")
+            self.assertIn("anomaly: A1", out, label)
+        # control: a clock time 3 h away from the sign-in under both readings (UTC-8: 8 h apart) marks nothing
+        far = (t + datetime.timedelta(hours=3)).strftime("%H:%M")
+        out = self.ok("unexpected-push", "--at", far, TZ="America/Los_Angeles")
+        self.assertNotIn("anomaly:", out)
+        self.assertNotIn("signins", self.log()[-1])
+
+    def test_flag_while_open_survives_the_end(self):
+        self.ok("begin", "--what", "sso", role="auth", name="AUTH")
+        self.ok("unexpected-push", "--signin", "A1")
+        self.ok("end", "A1", "--result", "ok", role="auth", name="AUTH")
+        self.assertEqual(self.status()["verdicts"]["A1"], "anomaly")
 
 
 class TestSecrets(AuthCase):

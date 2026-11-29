@@ -52,9 +52,21 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    announced is logged with `fleet auth unexpected-push --at <time>` (anyone may run it), with the log rows around
    that moment, and routed to DECIDE as `AUTH ANOMALY ...`. Organizations can force a push or number prompt through
    their own MFA policy whatever the user's default is, so the kit never assumes a method; it only checks that each
-   prompt was announced. A sign-in passes only when the human says the prompts on their phone were the announced
-   ones (`fleet auth confirm A<n> --as-expected`, relayed by DECIDE with `--quote "<their words>"`); `end ok` alone
-   is `ok-unconfirmed`, and a log flag never makes a pass. `--unexpected` makes it `fail` and raises the anomaly.
+   prompt was announced.
+7a. **No confirmation asked; anomalies after the fact (v0.15.0, #74).** Until v0.14.0 a clean `end ok` stayed
+   `ok-unconfirmed` and AUTH asked DECIDE, after every sign-in, whether the prompts on the human's phone were the
+   announced ones. The human turned that down: it asked them all the time, on many fleets across several machines,
+   and every TOTP prompt they had seen was their own or their agents'; if a prompt they can't place ever shows up,
+   they will say so after the fact. So a clean
+   `end ok` is `assumed-expected`: no ask goes through DECIDE and no decision is opened; the heads-up from `begin` is
+   still the one line DECIDE gets. Every log row is kept. The after-the-fact path is `fleet auth unexpected-push --at
+   <time>`: it marks every sign-in whose span (started to ended, widened by `ANOMALY_SLACK_SECS`, 300 s, each side)
+   covers that time as `anomaly`, whatever it showed before (`assumed-expected` and `pass` included), and lists them
+   in the `AUTH ANOMALY` line to DECIDE; `--signin A<n>` names one directly. A bare `HH:MM` there is matched as UTC
+   and as local, the way `trace` reads it, so it can mark a sign-in under either reading; the `AUTH ANOMALY` line
+   names every sign-in it marked (its "around" time and `near` rows stay the UTC reading). A sign-in flagged while still open stays `anomaly` after its end. The
+   human may still run `fleet auth confirm A<n> --as-expected` (`pass`) or `--unexpected` (`fail`, with the anomaly)
+   on their own; nobody asks for it.
 8. **Sign-ins outside AUTH are logged (#71).** Every lane `fleet launch` starts, except AUTH, gets
    `BROWSER` and `GH_BROWSER` = `bin/fleet-browser-guard`. A CLI that tries to open the human's browser for a sign-in runs the guard
    instead: it opens nothing, logs a `breach` row for the lane (`fleet auth breach`), tells AUTH
@@ -82,7 +94,7 @@ Who may run what (`FLEET_ROLE`; unset is the human's own shell):
 | `begin`, `number`, `end` | auth, the human |
 | `unexpected-push`, `expected` | everyone (decide with `--quote`) |
 | `breach` | everyone (the lane BROWSER guard runs it) |
-| `confirm` | the human; decide with `--quote` (the human's typed words) |
+| `confirm` (optional, never asked for) | the human; decide with `--quote` (the human's typed words) |
 | `freeze`, `thaw` | route, decide, the human |
 
 ## Layout: AUTH sits in deskA, top left over ROUTE

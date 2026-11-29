@@ -16,14 +16,15 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         tells DECIDE
   fleet auth end A<n> --result ok|failed|cancelled [--note N]
                                                         AUTH only: log the result, free the slot, tell the asking lane
-  fleet auth unexpected-push [--at TIME] [--note N] [--quote Q]
-                                                        anyone: a push or number prompt that no heads-up announced.
-                                                        Logs `push-unexpected` with the rows near TIME and routes it to
-                                                        DECIDE
+  fleet auth unexpected-push [--at TIME] [--signin A<n>] [--note N] [--quote Q]
+                                                        anyone: a push or number prompt that no heads-up announced,
+                                                        now or after the fact. Logs `push-unexpected` with the rows near
+                                                        TIME, marks every sign-in whose window covers TIME (and
+                                                        --signin) as `anomaly`, and routes it to DECIDE
   fleet auth confirm A<n> --as-expected|--unexpected [--quote Q]
-                                                        the human (or DECIDE relaying their typed words in --quote):
-                                                        were the prompts on their phone only the announced ones? only
-                                                        --as-expected makes an ok sign-in pass
+                                                        optional, the human (or DECIDE relaying their typed words in
+                                                        --quote): --as-expected turns an assumed-expected sign-in into
+                                                        pass, --unexpected makes it fail. Nobody is asked for it
   fleet auth breach [--lane L] [--at T] [--note N] [--url U]
                                                         anyone: a lane started a sign-in outside AUTH (a CLI opened,
                                                         or tried to open, the human's browser). Logs `breach` (url:
@@ -44,7 +45,7 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
 
 Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
-                   ask?, quote?, near?, when?, lane?, url?}. event is requested | started | number-shown | ended |
+                   ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | started | number-shown | ended |
                    confirmed | push-unexpected | breach | expected | slot-broken | freeze | thaw. `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
@@ -60,9 +61,12 @@ Rules the code enforces:
   - the heads-up reaches DECIDE's inbox before the sign-in is logged as started; if it can't be written, nothing
     starts. A push or number prompt during an announced sign-in is expected.
   - a push or prompt no heads-up announced is the anomaly: `unexpected-push` (or the human's `confirm --unexpected`)
-    logs it with the rows around that moment and routes it to DECIDE.
-  - a sign-in passes only when the human confirms the prompts were the announced ones (`confirm --as-expected`),
-    never on a log flag or a script's output; `ended ok` alone shows as "ok-unconfirmed".
+    logs it with the rows around that moment and routes it to DECIDE. It can come later: a sign-in whose window
+    (started - ANOMALY_SLACK_SECS to ended + ANOMALY_SLACK_SECS) covers the reported time, or one named with
+    --signin, shows as "anomaly" from then on, whatever it showed before (#74).
+  - a clean `ended ok` is "assumed-expected" (#74): every prompt so far was the human's or their agents', so nobody is
+    asked to confirm it and no decision is opened. The human's `confirm --as-expected` makes it "pass"; an anomaly
+    reported later overrides both.
   - begin is refused while sign-ins are frozen (`fleet auth freeze`), until `fleet auth thaw`.
   - no secret in any field: a value that looks like a token, key or password (the WATCH secret patterns) is refused.
 """
@@ -91,6 +95,7 @@ FLOWS = ("password", "session")
 SIGNIN_ROLES = ("", "auth")
 HUMAN_ROLES = ("", "decide")  # the human's own shell, or DECIDE relaying the human's typed words (--quote required)
 FREEZE_ROLES = ("", "route", "decide")
+ANOMALY_SLACK_SECS = 300  # a push reported up to 5 min outside a sign-in's started..ended span still points at it
 
 
 class Refused(Exception):
@@ -448,23 +453,53 @@ def end(rid, result, note=""):
     if lane and lane not in ("human", me()):
         try:
             mesh._check_name(lane)
-            res = mesh.deliver(me(), lane, "AUTH %s %s%s: %s%s" % (
-                rid, result, ", unconfirmed until the human says the prompts were the announced ones"
-                if result == "ok" else "", st.get("what"), (" (%s)" % note) if note else ""))
+            res = mesh.deliver(me(), lane, "AUTH %s %s: %s%s" % (
+                rid, result, st.get("what"), (" (%s)" % note) if note else ""))
         except (OSError, ValueError):
             res = None
     return row, res
 
 
-def unexpected(at="", note="", quote="", rid=""):
-    """Anyone: a push or number prompt no heads-up announced. Log it with the rows near that moment, route to DECIDE."""
+def signin_spans(rows):
+    """{sign-in id: (start, end)}: started .. ended (or slot-broken); an open sign-in runs to now."""
+    out = {}
+    for r in rows:
+        rid, ev = r.get("id"), r.get("event")
+        try:
+            t = parse_time(r.get("at"))
+        except (ValueError, TypeError):
+            continue
+        if ev == "started":
+            out[rid] = [t, None]
+        elif ev in ("ended", "slot-broken") and rid in out and out[rid][1] is None:
+            out[rid][1] = t
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return {k: (a, b or now) for k, (a, b) in out.items()}
+
+
+def signins_at(rows, centers):
+    """Sign-in ids whose span, widened by ANOMALY_SLACK_SECS each side, covers any of the instants in centers."""
+    slack = datetime.timedelta(seconds=ANOMALY_SLACK_SECS)
+    return [k for k, (a, b) in signin_spans(rows).items() if any(a - slack <= c <= b + slack for c in centers)]
+
+
+def unexpected(at="", note="", quote="", rid="", signin=""):
+    """Anyone: a push or number prompt no heads-up announced, now or after the fact. Log it with the rows near that
+    moment, mark the sign-ins whose window covers it (and --signin) as anomalies, route it to DECIDE."""
     if role() == "decide" and not quote:
         raise Refused("DECIDE records this only with the human's typed words: --quote \"<their answer>\"")
     note = _clean("note", note)
     quote = _clean("quote", quote)
+    signin = _clean("signin", signin, 16)
     t = parse_time(at) if at else datetime.datetime.now(datetime.timezone.utc)
+    centers = [c for _, c in trace_centers(at)] if at else [t]
     with _Locked():
         rows = read_log()
+        if signin and not any(r.get("id") == signin and r.get("event") == "started" for r in rows):
+            raise Refused("no started sign-in %s in the auth log" % signin)
+        marked = [] if rid else signins_at(rows, centers)
+        if signin and signin not in marked:
+            marked.append(signin)
         near = []
         for r in rows:
             try:
@@ -477,20 +512,31 @@ def unexpected(at="", note="", quote="", rid=""):
                "what": "a push or number prompt no heads-up announced, around %s" % t.astimezone(
                    datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                "near": sorted(set("%s %s by %s" % (r.get("id"), r.get("event"), r.get("by")) for r in near))[:20]}
+        if marked:
+            row["signins"] = marked
         if note:
             row["note"] = note
         if quote:
             row["quote"] = quote
         _append(row)
-    lead = ("sign-in %s was open (%s for %s), so check it was that one" % (slot.get("id"), slot.get("what"),
-                                                                        slot.get("for")) if slot else
-            "no sign-in was open")
+    if marked:
+        lead = "marked as anomaly: %s" % ", ".join(
+            "%s (%s for %s)" % (k, _started(rows, k).get("what"), _started(rows, k).get("for")) for k in marked)
+    elif slot:
+        lead = "sign-in %s was open (%s for %s), so check it was that one" % (slot.get("id"), slot.get("what"),
+                                                                            slot.get("for"))
+    else:
+        lead = "no sign-in covers that time"
     text = ("AUTH ANOMALY %s: a push or number prompt reached the human that no heads-up announced (around %s); %s. "
             "Auth log rows within 10 min: %s. Ask the human whether they approved it; ROUTE or DECIDE can "
             "fleet auth freeze." % (row["id"], t.astimezone(datetime.timezone.utc).strftime("%H:%M:%SZ"), lead,
                                     ", ".join(row["near"]) or "none"))
     res = mesh.deliver(me(), mesh.desk_name(), text)
     return row, res
+
+
+def _started(rows, rid):
+    return next((r for r in rows if r.get("id") == rid and r.get("event") == "started"), {})
 
 
 def _host(url):
@@ -622,9 +668,12 @@ def thaw(quote=""):
 
 
 def verdicts(rows=None):
-    """{sign-in id: pass | fail | ok-unconfirmed | open | broken}: pass needs ended ok AND the human's as-expected."""
+    """{sign-in id: open | broken | assumed-expected | pass | fail | anomaly}. A clean end is assumed-expected (#74);
+    the human's as-expected makes it pass; a later unexpected-push whose time (or --signin) points at it makes it
+    anomaly, whatever it was before."""
     rows = read_log() if rows is None else rows
     out = {}
+    flagged = set()  # an anomaly sticks: a sign-in flagged while still open stays flagged after its end
     for r in rows:
         rid, ev = r.get("id"), r.get("event")
         if ev == "started":
@@ -632,14 +681,19 @@ def verdicts(rows=None):
         elif ev == "slot-broken" and out.get(rid) == "open":
             out[rid] = "broken"
         elif ev == "ended" and rid in out:
-            out[rid] = "ok-unconfirmed" if r.get("result") == "ok" else "fail"
-        elif ev == "push-unexpected" and rid in out:
-            out[rid] = "fail"
+            out[rid] = "assumed-expected" if r.get("result") == "ok" else "fail"
+        elif ev == "push-unexpected":
+            if rid in out:  # confirm --unexpected on that sign-in
+                out[rid] = "fail"
+            flagged.update(r.get("signins") or ())
         elif ev == "confirmed" and rid in out:
             if r.get("result") == "unexpected":
                 out[rid] = "fail"
-            elif out[rid] == "ok-unconfirmed":
+            elif out[rid] == "assumed-expected":
                 out[rid] = "pass"
+    for k in flagged:
+        if k in out:
+            out[k] = "anomaly"
     return out
 
 
@@ -755,6 +809,7 @@ def main(argv=None):
     e.add_argument("--note", default="")
     u = sp.add_parser("unexpected-push", help="a push or number prompt no heads-up announced: log it, tell DECIDE")
     u.add_argument("--at", default="", help="when it reached the phone (ISO or HH:MM; default now)")
+    u.add_argument("--signin", default="", help="the sign-in it belongs to, A<n> (also found from --at)")
     u.add_argument("--note", default="")
     u.add_argument("--quote", default="")
     br = sp.add_parser("breach", help="a sign-in started outside AUTH (a lane's own CLI sign-in): log it, tell AUTH")
@@ -774,7 +829,7 @@ def main(argv=None):
     tr.add_argument("time")
     tr.add_argument("--window", type=int, default=10, help="minutes either side (default 10)")
     tr.add_argument("--json", action="store_true")
-    c = sp.add_parser("confirm", help="the human: were the prompts on your phone only the announced ones?")
+    c = sp.add_parser("confirm", help="optional, the human: --as-expected makes a sign-in pass, --unexpected fails it")
     c.add_argument("id")
     g = c.add_mutually_exclusive_group(required=True)
     g.add_argument("--as-expected", action="store_true")
@@ -817,8 +872,10 @@ def main(argv=None):
             if res:
                 print("told %s: %s" % (row["for"], res))
         elif args.cmd == "unexpected-push":
-            row, res = unexpected(args.at, args.note, args.quote)
-            print("OK %s push-unexpected logged; -> %s: %s" % (row["id"], mesh.desk_name(), res))
+            row, res = unexpected(args.at, args.note, args.quote, signin=args.signin)
+            print("OK %s push-unexpected logged%s; -> %s: %s" % (
+                row["id"], ("; anomaly: %s" % ", ".join(row["signins"])) if row.get("signins") else "",
+                mesh.desk_name(), res))
         elif args.cmd == "breach":
             row, res = breach(args.lane, args.at, args.note, args.url)
             print("OK %s breach logged for lane %s at %s; -> %s: %s" % (row["id"], row["for"], row["when"],
@@ -868,9 +925,11 @@ def main(argv=None):
                     sl["id"], sl["what"], sl["for"], sl["at"], sl.get("flow"))))
                 fr = s["freeze"]
                 print("freeze: %s" % ("none" if not fr else "since %s by %s: %s" % (fr["at"], fr["by"], fr["reason"])))
-                pend = [k for k, v in s["verdicts"].items() if v in ("open", "ok-unconfirmed")]
+                pend = [k for k, v in s["verdicts"].items() if v == "open"]
                 print("sign-ins: %s" % (", ".join("%s %s" % (k, s["verdicts"][k]) for k in pend) or "none pending"))
-                print("anomalies: %d" % len(s["anomalies"]))
+                flag = [k for k, v in s["verdicts"].items() if v == "anomaly"]
+                print("anomalies: %d%s" % (len(s["anomalies"]), ("; sign-ins marked: %s" % ", ".join(flag))
+                                           if flag else ""))
                 print("breaches: %d%s" % (len(s["breaches"]), "".join(
                     "\n  " + fmt(r) for r in s["breaches"][-3:])))
                 print("expected prompts: %d" % len(s["expected"]))

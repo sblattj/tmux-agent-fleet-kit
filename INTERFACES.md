@@ -1173,16 +1173,19 @@ fleet bootstrap ...                                                             
 - `number NN [A<n>]` (auth or unset): prints `MATCH THIS NUMBER (...)` and a 5-row block banner of the digits, logs
   `number-shown` (id, at, for, match), sends DECIDE `AUTH A<n>: match NN now (...)`. Refused with no open sign-in.
 - `end A<n> --result ok|failed|cancelled [--note N]` (auth or unset): logs `ended`, frees the slot, tells the lane.
-  `ok` is `ok-unconfirmed` until the human confirms.
-- `unexpected-push [--at TIME] [--note N] [--quote Q]` (anyone; decide needs `--quote`): logs `push-unexpected` with
-  `near` (the rows within 10 min of TIME) and sends DECIDE `AUTH ANOMALY A<n>: ...`. A push during an announced
-  sign-in is expected and needs no verb.
+  `ok` is `assumed-expected` (v0.15.0, #74): the lane is told `AUTH A<n> ok: <what>`, and nothing goes to DECIDE.
+- `unexpected-push [--at TIME] [--signin A<n>] [--note N] [--quote Q]` (anyone; decide needs `--quote`): logs
+  `push-unexpected` with `near` (the rows within 10 min of TIME) and `signins` (v0.15.0, #74: every sign-in whose
+  started..ended span, widened by 300 s each side, covers TIME under its UTC or local reading, plus `--signin`; an
+  unknown `--signin` is refused) and sends DECIDE `AUTH ANOMALY A<n>: ...; marked as anomaly: A<k> (<what> for
+  <lane>)`, or `no sign-in covers that time`. Prints `OK A<n> push-unexpected logged; anomaly: A<k>; -> ...`. A push
+  during an announced sign-in is expected and needs no verb; this is how the human calls one out later.
 - `bin/fleet-browser-guard [URL]`: the `BROWSER` and `GH_BROWSER` that `fleet launch` exports for every role but
   auth, on every CLI (after the kit's own exports and before `--env`, so `--env BROWSER=...` wins; `FLEET_BROWSER_GUARD=0` skips it). Opens nothing,
   runs `breach --lane $FLEET_NAME --url URL`, prints `fleet: opening a browser is blocked in fleet lanes; sign-ins go
   to AUTH: ...` on stderr, exits 0 (a nonzero exit makes launchers fall through to the default browser).
 - `confirm A<n> --as-expected|--unexpected [--quote Q]` (unset, or role decide with `--quote` carrying the human's
-  typed words). `--unexpected` also runs `unexpected-push` for that sign-in.
+  typed words). Optional since v0.15.0: nobody asks for it. `--unexpected` also runs `unexpected-push` for that sign-in.
 - `breach [--lane L] [--at T] [--note N] [--url U]` (anyone; v0.14.0, #71; `--lane` defaults to `$FLEET_NAME`,
   required): logs `breach` (`lane` and `for` = the lane, `when` = T, `url` = scheme://host[:port] only, never
   userinfo, path or query) and sends AUTH `AUTH BREACH A<n>: lane L started a sign-in outside AUTH ...`. A note or
@@ -1200,7 +1203,9 @@ fleet bootstrap ...                                                             
 - `status` adds `breaches` and `expected` (last 10 each).
 - `freeze --reason R` / `thaw` (route, decide or unset). `log [--json]`, `trace TIME [--window MIN] [--json]`,
   `status [--json]` (slot, freeze, openAsks, verdicts, numbers, anomalies, breaches), `helpers` (anyone).
-- Verdict per sign-in: `open` (started), `broken` (slot broken), `ok-unconfirmed` / `fail` (ended), `pass` (confirmed
-  as expected), `fail` (an unexpected prompt).
+- Verdict per sign-in: `open` (started), `broken` (slot broken), `assumed-expected` / `fail` (ended ok / not ok),
+  `pass` (confirmed as expected), `fail` (`confirm --unexpected`), `anomaly` (named by a later `unexpected-push`;
+  overrides every other verdict). `status` text lists only `open` ones as pending and adds `sign-ins marked: ...` to
+  the anomalies line.
 - `fleet park` refuses a standing desk (roster role route, decide, watch, learn or auth): `FAIL <NAME> is a standing
   desk (role R) and is never parked; to retire it: fleet handoff <NAME>, then fleet stop <NAME>`, exit 1.
