@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.15.0 (2026-11-29)
+
+AUTH stops asking the human to confirm each sign-in; a prompt they can't place is flagged after the fact (#74).
+
+- Fixes #74: a clean `fleet auth end A<n> --result ok` is now `assumed-expected` instead of `ok-unconfirmed`. AUTH no longer asks DECIDE after each sign-in whether the prompts on the human's phone were the announced ones, and no decision is opened. The heads-up line before a sign-in stays, and every auth log row is kept. The lane hears `AUTH A<n> ok: <what>`.
+- `fleet auth unexpected-push --at <time>` is the after-the-fact path: it marks every sign-in whose span (started to ended, plus 5 minutes each side) covers that time as `anomaly`, whatever it showed before (`assumed-expected` and `pass` included), logs them as `signins` on the row and names them in the `AUTH ANOMALY` line to DECIDE. `--signin A<n>` names one directly. A sign-in flagged while still open stays `anomaly` after its end. `status` lists the marked sign-ins.
+- `fleet auth confirm` stays, as an optional step nobody asks for: `--as-expected` makes a sign-in `pass`, `--unexpected` makes it `fail`.
+- AUTH and DECIDE role text (Claude and Codex), the fleet rules, the auth-desk design (rule 7a), INTERFACES and the README say the same.
+- Tests: `test/test_auth.py` covers the assumed-expected verdict with nothing sent to DECIDE and no decision, earlier sign-ins (assumed-expected and passed) marked by time and by id, the slack window, a time outside every window, a bare `HH:MM` under the UTC and the local reading, rows the engine wrote itself, and a flag that survives the sign-in's end (57 tests).
+
 ## v0.14.0 (2026-11-29)
 
 AUTH owns every sign-in: lanes can't open the human's browser, the auth log can say breach and expected, a bare trace time means UTC, and the heads-up wakes DECIDE before the sign-in runs (#71, #72).
