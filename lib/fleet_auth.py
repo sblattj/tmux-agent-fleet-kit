@@ -25,9 +25,11 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         were the prompts on their phone only the announced ones? only
                                                         --as-expected makes an ok sign-in pass
   fleet auth breach [--lane L] [--at T] [--note N] [--url U]
-                                                        anyone: a sign-in started outside AUTH (a lane's own CLI
-                                                        sign-in; the lane BROWSER guard runs this). Logs `breach`
-                                                        (url: scheme and host only), tells AUTH
+                                                        anyone: a lane started a sign-in outside AUTH (a CLI opened,
+                                                        or tried to open, the human's browser). Logs `breach` (url:
+                                                        scheme, host and port only), tells AUTH, which sends ROUTE an
+                                                        AUTH-FIX. bin/fleet-browser-guard, the BROWSER every
+                                                        fleet-launched lane but AUTH gets, runs it for the lane
   fleet auth expected [--at T] [--note N] [--quote Q]   anyone: a prompt the human started on purpose. Logs
                                                         `expected` so trace explains it
   fleet auth log [--last N] [--for LANE] [--json]       the append-only auth log, newest last
@@ -42,7 +44,7 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
 
 Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
-                   ask?, quote?, near?, when?, url?}. event is requested | started | number-shown | ended |
+                   ask?, quote?, near?, when?, lane?, url?}. event is requested | started | number-shown | ended |
                    confirmed | push-unexpected | breach | expected | slot-broken | freeze | thaw. `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
@@ -492,13 +494,19 @@ def unexpected(at="", note="", quote="", rid=""):
 
 
 def _host(url):
-    """scheme://host of a URL, never its path or query (a device code or token can ride there)."""
+    """scheme://host[:port] of a URL, never its userinfo, path or query (a device code or token can ride there)."""
     u = str(url or "").strip()
-    if "://" not in u:
+    if not u:
         return ""
-    scheme, rest = u.split("://", 1)
-    host = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1]
-    return "%s://%s" % (scheme[:10], host[:120])
+    try:
+        import urllib.parse
+        sp = urllib.parse.urlsplit(u)
+        port = sp.port
+    except ValueError:
+        return "(unparsed url)"
+    if not sp.scheme or not sp.hostname:
+        return "(not a url)"
+    return "%s://%s%s" % (sp.scheme[:10], sp.hostname[:120], (":%d" % port) if port else "")
 
 
 def _when(at):
@@ -509,7 +517,9 @@ def _when(at):
 def breach(lane="", at="", note="", url=""):
     """Anyone (the lane BROWSER guard too): a sign-in started outside AUTH. Log a `breach` row, tell AUTH.
     With --url only the scheme and host are kept. A note that looks like a secret is dropped, never the row."""
-    lane = _clean("lane", lane or me(), 80)
+    lane = _clean("lane", lane or os.environ.get("FLEET_NAME", ""), 80)
+    if not lane:
+        raise Refused("--lane is empty (and FLEET_NAME is not set)")
     when = _when(at)
     dropped = False
     try:
@@ -522,7 +532,7 @@ def breach(lane="", at="", note="", url=""):
     with _Locked():
         rows = read_log()
         row = {"id": _next_id(rows), "at": now_iso(), "when": when, "event": "breach", "by": me(), "for": lane,
-               "what": "a sign-in started outside AUTH, in lane %s" % lane}
+               "lane": lane, "what": "a sign-in started outside AUTH, in lane %s" % lane}
         if host:
             row["url"] = host
         if note:
@@ -530,13 +540,14 @@ def breach(lane="", at="", note="", url=""):
         if dropped:
             row["dropped"] = "a field that looked like a secret was left out"
         _append(row)
-    text = ("AUTH BREACH %s: lane %s started a sign-in outside AUTH at %s%s%s. Run it through fleet auth begin, or "
-            "tell the lane to hand it over with fleet auth ask." % (
+    text = ("AUTH BREACH %s: lane %s started a sign-in outside AUTH at %s%s%s. Run it through fleet auth begin if it "
+            "is still needed (or tell the lane to hand it over with fleet auth ask), and send ROUTE an AUTH-FIX for "
+            "the path so the lane hands it over next time." % (
                 row["id"], lane, when, (" (opening %s)" % host) if host else "", (": %s" % note) if note else ""))
     try:
         res = mesh.deliver(me(), auth_name(), text)
-    except (OSError, ValueError) as ex:
-        res = "not delivered: %s" % ex
+    except Exception as ex:  # the row is the record; a missing inbox must not lose it
+        res = "not delivered to %s: %s" % (auth_name(), ex)
     return row, res
 
 
@@ -714,7 +725,7 @@ def helpers():
 # ---------------------------------------------------------------- cli
 
 def fmt(r):
-    bits = ["%s %s %-15s by=%s for=%s" % (r.get("at"), r.get("id"), r.get("event"), r.get("by"), r.get("for")),
+    bits = ["%s %s %-19s by=%s for=%s" % (r.get("at"), r.get("id"), r.get("event"), r.get("by"), r.get("for")),
             "what=%s" % json.dumps(r.get("what"))]
     for k in ("when", "result", "flow", "match", "ask", "url", "why", "note", "quote"):
         if r.get(k):

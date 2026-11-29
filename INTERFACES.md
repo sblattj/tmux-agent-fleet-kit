@@ -1177,14 +1177,17 @@ fleet bootstrap ...                                                             
 - `unexpected-push [--at TIME] [--note N] [--quote Q]` (anyone; decide needs `--quote`): logs `push-unexpected` with
   `near` (the rows within 10 min of TIME) and sends DECIDE `AUTH ANOMALY A<n>: ...`. A push during an announced
   sign-in is expected and needs no verb.
+- `bin/fleet-browser-guard [URL]`: the `BROWSER` and `GH_BROWSER` that `fleet launch` exports for every role but
+  auth, on every CLI (after the kit's own exports and before `--env`, so `--env BROWSER=...` wins; `FLEET_BROWSER_GUARD=0` skips it). Opens nothing,
+  runs `breach --lane $FLEET_NAME --url URL`, prints `fleet: opening a browser is blocked in fleet lanes; sign-ins go
+  to AUTH: ...` on stderr, exits 0 (a nonzero exit makes launchers fall through to the default browser).
 - `confirm A<n> --as-expected|--unexpected [--quote Q]` (unset, or role decide with `--quote` carrying the human's
   typed words). `--unexpected` also runs `unexpected-push` for that sign-in.
-- `breach [--lane L] [--at T] [--note N] [--url U]` (anyone; v0.14.0, #71): logs `breach` (`for` = the lane,
-  `when` = T, `url` = scheme and host only) and sends AUTH `AUTH BREACH A<n>: lane L started a sign-in outside AUTH
-  ...`. A note or host that looks like a secret is dropped (`dropped` on the row), never the row. `fleet launch`
-  exports `BROWSER` and `GH_BROWSER` = `lib/fleet-no-browser` for worker and probe lanes on every CLI (not desk mode,
-  not route, decide, watch, learn or auth); it runs `breach --url`, prints a `fleet auth ask` hint on stderr and
-  exits 0. `--env BROWSER=...` is exported after it and wins.
+- `breach [--lane L] [--at T] [--note N] [--url U]` (anyone; v0.14.0, #71; `--lane` defaults to `$FLEET_NAME`,
+  required): logs `breach` (`lane` and `for` = the lane, `when` = T, `url` = scheme://host[:port] only, never
+  userinfo, path or query) and sends AUTH `AUTH BREACH A<n>: lane L started a sign-in outside AUTH ...`. A note or
+  host that looks like a secret is dropped (`dropped` on the row), never the row; the row is written even when
+  AUTH's inbox can't be, and the output says `not delivered`. `status` counts them (`breaches: N`).
 - `expected [--at T] [--note N] [--quote Q]` (anyone; decide needs `--quote`): logs `expected` (`when` = T), a
   prompt the human started on purpose. Not an anomaly.
 - Times: a bare `HH:MM` is UTC (the log's zone); yesterday's when today's is over an hour ahead. `trace` also
@@ -1196,7 +1199,7 @@ fleet bootstrap ...                                                             
   `OK ... started`. Elsewhere the usual wake applies.
 - `status` adds `breaches` and `expected` (last 10 each).
 - `freeze --reason R` / `thaw` (route, decide or unset). `log [--json]`, `trace TIME [--window MIN] [--json]`,
-  `status [--json]` (slot, freeze, openAsks, verdicts, numbers, anomalies), `helpers` (anyone).
+  `status [--json]` (slot, freeze, openAsks, verdicts, numbers, anomalies, breaches), `helpers` (anyone).
 - Verdict per sign-in: `open` (started), `broken` (slot broken), `ok-unconfirmed` / `fail` (ended), `pass` (confirmed
   as expected), `fail` (an unexpected prompt).
 - `fleet park` refuses a standing desk (roster role route, decide, watch, learn or auth): `FAIL <NAME> is a standing

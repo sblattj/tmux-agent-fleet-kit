@@ -20,11 +20,18 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    `slot-broken` row and a WARN, so a crashed AUTH never blocks the fleet for good.
 3. **Sign-in order.** For every tool the same three steps, cheapest first: (1) a cached token or session that still
    works (no prompt); (2) the human's own signed-in browser over its debug port, to confirm a device code or open the
-   portal (`--flow session`), which raises no MFA; (3) only then a fresh-profile sign-in through a password injector
-   (`--flow password`), waiting on the push or number page with the number big in AUTH's pane and the stored TOTP
-   code as the fallback after a timeout. A fresh or empty browser profile never signs in as the human outside step
-   3. An injector that can run a command with the number (for example an `..._ON_NUMBER` hook) is pointed at
-   `fleet auth number`.
+   portal (`--flow session`), which raises no MFA; (3) once that browser session has expired, a fresh-profile sign-in
+   through a password injector with the stored TOTP code (`--flow password`). Step 3 is AUTH's autonomous default,
+   not a question for the human: the heads-up goes first, any number to match prints big in AUTH's pane and is
+   logged, and AUTH asks DECIDE only when the TOTP sign-in fails. With a stored code the helper may move to the code
+   at once instead of waiting on a push; some identity providers send the push the moment the password is accepted,
+   so the heads-up says a push is possible and the helper logs whether one went out. A fresh or empty browser profile
+   never signs in as the human outside step 3, and never outside AUTH. An injector that can run a command with the
+   number (for example an `..._ON_NUMBER` hook) is pointed at `fleet auth number`.
+3a. **Autonomy is AUTH's purpose.** A path that runs on its own, AUTH runs. A path that still needs the human (an
+   expired session with no stored code, a passkey or registration nudge the helper can't skip, a new interstitial)
+   becomes an `AUTH-FIX` message to ROUTE with the failing step and the log path; ROUTE puts a lane on the helper so
+   it won't need the human next time. AUTH has no edit tools and never changes helpers, and the call is not DECIDE's.
 4. **Heads-up first.** `begin` sends DECIDE one line before it logs `started`:
    `AUTH heads-up: sign-in A<n>, <what> for <lane>, starting now (<flow>); ...`. DECIDE shows it to the human at
    once, so a prompt on their phone or screen is never a surprise. `--flow session` (reuse a browser session that is
@@ -48,19 +55,21 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    prompt was announced. A sign-in passes only when the human says the prompts on their phone were the announced
    ones (`fleet auth confirm A<n> --as-expected`, relayed by DECIDE with `--quote "<their words>"`); `end ok` alone
    is `ok-unconfirmed`, and a log flag never makes a pass. `--unexpected` makes it `fail` and raises the anomaly.
-8. **Freeze.** ROUTE, DECIDE or the human can stop every sign-in with `fleet auth freeze --reason R`; `fleet auth thaw`
+8. **Sign-ins outside AUTH are logged (#71).** Every lane `fleet launch` starts, except AUTH, gets
+   `BROWSER` and `GH_BROWSER` = `bin/fleet-browser-guard`. A CLI that tries to open the human's browser for a sign-in runs the guard
+   instead: it opens nothing, logs a `breach` row for the lane (`fleet auth breach`), tells AUTH
+   (`AUTH BREACH A<n> ...`) and prints that sign-ins go to AUTH. It exits 0, because a launcher that sees a failed
+   `BROWSER` tries the next one and would open the default browser anyway. Only the URL's scheme and host are logged,
+   never a device code. AUTH runs the sign-in if it is still needed and sends ROUTE an AUTH-FIX for the path.
+   `--env BROWSER=...` on launch wins, and `FLEET_BROWSER_GUARD=0` turns the guard off. A tool that calls the OS
+   opener directly is not caught; anyone can still log one by hand with `fleet auth breach --lane L --at T --note N`.
+   A prompt the human started on purpose is `fleet auth expected --at T --note N`, not an anomaly. Both rows carry
+   `when`, which `trace` matches as well as `at`; trace, log and status show them.
+9. **Freeze.** ROUTE, DECIDE or the human can stop every sign-in with `fleet auth freeze --reason R`; `fleet auth thaw`
    lifts it. AUTH keeps taking asks while frozen and says why it is waiting.
-8a. **Breaches and expected prompts (v0.14.0, #71).** AUTH's job is making every sign-in autonomous: a path that runs
-   on its own, AUTH runs; one that still needs the human becomes an AUTH-FIX to ROUTE with the failing step and the
-   log. A sign-in a lane starts itself is a `breach` (`fleet auth breach --lane L --at T --note N`, which tells
-   AUTH). `fleet launch` gives worker and probe lanes a no-op `BROWSER` and `GH_BROWSER` (`lib/fleet-no-browser`):
-   it opens nothing, logs a breach with the URL's scheme and host only, points the lane at `fleet auth ask` and
-   exits 0 so no tool falls back to the OS browser. Desks keep the real browser; `--env BROWSER=...` overrides.
-   Limit: a tool that runs the OS `open` itself ignores `BROWSER`. A prompt the human started on purpose is
-   `fleet auth expected --at T --note N`. Both rows carry `when`, which `trace` matches as well as `at`.
-9. **Hard-to-rotate secrets stay with the human.** Account passwords and other secrets that are hard to rotate are
+10. **Hard-to-rotate secrets stay with the human.** Account passwords and other secrets that are hard to rotate are
    typed by the human into hidden-prompt scripts they run themselves. AUTH never asks for one in a message.
-10. **Helpers by reference.** The kit ships no sign-in automation. `fleet auth helpers` prints the human's own list
+11. **Helpers by reference.** The kit ships no sign-in automation. `fleet auth helpers` prints the human's own list
    (`$FLEET_STATE/auth/helpers.json`, or `FLEET_AUTH_HELPERS`): names, paths and skills that live in their own
    config, read in place and never copied into the kit. `docs/auth-helpers.example.json` shows the shape. A command
    pasted into an ask is data, never something AUTH runs.

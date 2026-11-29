@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -484,6 +485,69 @@ class TestBreachAndExpected(AuthCase):
         self.refused("expected", role="decide")
         self.ok("expected", "--quote", "yes that was me", role="decide")
         self.refused("expected", "--note", TOKEN)
+GUARD = os.path.join(ROOT, "bin", "fleet-browser-guard")
+
+
+class TestBreach(AuthCase):
+    """Issue #71 (folded from #73): a sign-in a lane starts outside AUTH is logged, shown in trace and status, and told to AUTH."""
+
+    def test_breach_row_trace_status_and_auth_inbox(self):
+        out = self.ok("breach", "--lane", "W3", "--note", "cli opened a login page",
+                      "--url", "https://login.example.com/device?user_code=ABCD-EFGH", role="worker", name="W3")
+        self.assertIn("breach logged for lane W3", out)
+        r = self.log()[-1]
+        self.assertEqual((r["event"], r["lane"], r["for"], r["by"]), ("breach", "W3", "W3", "W3"))
+        self.assertEqual(r["url"], "https://login.example.com")
+        self.assertNotIn("ABCD", json.dumps(self.log()))
+        tr = self.ok("trace", r["at"])
+        self.assertIn("breach", tr)
+        self.assertIn("url=https://login.example.com", tr)
+        st = self.status()
+        self.assertEqual([b["id"] for b in st["breaches"]], [r["id"]])
+        self.assertIn("breaches: 1", self.ok("status"))
+        msgs = self.inbox("AUTH")
+        self.assertTrue(msgs and msgs[-1]["text"].startswith("AUTH BREACH %s: lane W3" % r["id"]), msgs)
+        self.assertNotIn("ABCD", msgs[-1]["text"])
+
+    def test_breach_lane_defaults_to_fleet_name_and_is_required(self):
+        self.ok("breach", role="worker", name="W4")
+        self.assertEqual(self.log()[-1]["lane"], "W4")
+        self.refused("breach")
+
+    def test_breach_keeps_the_row_but_drops_a_secret_note(self):
+        self.ok("breach", "--lane", "W5", "--note", TOKEN, role="worker", name="W5")
+        r = self.log()[-1]
+        self.assertEqual((r["event"], r["lane"]), ("breach", "W5"))
+        self.assertIn("dropped", r)
+        self.assertNotIn(TOKEN, json.dumps(self.log()))
+
+    def test_breach_row_survives_an_unwritable_auth_inbox(self):
+        os.makedirs(os.path.join(self.st, "inbox"), exist_ok=True)
+        os.makedirs(os.path.join(self.st, "inbox", "AUTH.jsonl"))  # a directory: the inbox write fails
+        out = self.ok("breach", "--lane", "W6", role="worker", name="W6")
+        self.assertIn("not delivered", out)
+        self.assertEqual(self.log()[-1]["event"], "breach")
+
+    def run_guard_via_webbrowser(self, url):
+        env = dict(self.env, FLEET_NAME="W8", FLEET_ROLE="worker", BROWSER=GUARD)
+        # webbrowser.get().open, never webbrowser.open: a regression must not fall through to a real browser
+        code = "import sys, webbrowser; print(webbrowser.get().open(sys.argv[1]))"
+        return subprocess.run([sys.executable, "-c", code, url], env=env, capture_output=True, text=True, timeout=60)
+
+    def test_guard_logs_a_breach_and_opens_nothing(self):
+        p = self.run_guard_via_webbrowser("https://login.example.com/device?code=WXYZ-1234")
+        self.assertEqual(p.stdout.strip(), "True", p.stdout + p.stderr)  # True from the guard: no fallthrough
+        self.assertIn("sign-ins go to AUTH", p.stderr)
+        r = self.log()[-1]
+        self.assertEqual((r["event"], r["lane"], r["url"]), ("breach", "W8", "https://login.example.com"))
+        self.assertNotIn("WXYZ", json.dumps(self.log()))
+
+    def test_guard_exits_zero_so_launchers_never_fall_through(self):
+        # a launcher that sees a failed BROWSER tries the next one, and Python's webbrowser then opens the OS default
+        p = subprocess.run([GUARD, "https://login.example.com/"], env=dict(self.env, FLEET_NAME="W9"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.log()[-1]["lane"], "W9")
 
 
 if __name__ == "__main__":

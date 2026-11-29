@@ -31,7 +31,7 @@
 #   fleet app urls|serve|notify|tunnel|build|open        Fleet Desk, the Mac app (lib/fleet_app.py, app/desk-ui)
 #   fleet learn add|list|show|confirm|drop|sync|lesson|lessons|session|digest|brief|curate|entity|rebuild|sources|due|quiz|review|proof|snapshot|export|serve ...
 #                                                       LEARN engine: ledger, quizzes, proof of learning (bin/fleet-learn)
-#   fleet auth ask|begin|number|end|unexpected-push|confirm|freeze|thaw|log|trace|status|helpers ...
+#   fleet auth ask|begin|number|end|unexpected-push|breach|confirm|freeze|thaw|log|trace|status|helpers ...
 #                                                       AUTH engine: hand-offs, one sign-in at a time, heads-up to DECIDE,
 #                                                       append-only auth log (bin/fleet-auth)
 #   fleet probe <verb>|stats|nuked|resume ...           DECIDE read-only probes (bin/fleet-probe)
@@ -496,12 +496,6 @@ cmd_launch() {
   [ -z "${KIRO_HOME:-}" ] || extra="$extra KIRO_HOME=$(printf '%q' "$KIRO_HOME")"
   [ -z "${FLEET_AGY_BIN:-}" ] || extra="$extra FLEET_AGY_BIN=$(printf '%q' "$FLEET_AGY_BIN")"
   [ -z "${FLEET_AGY_HOME:-}" ] || extra="$extra FLEET_AGY_HOME=$(printf '%q' "$FLEET_AGY_HOME")"
-  # issue #71: a worker or probe lane gets a no-op browser, so a CLI sign-in there can't open the human's browser; it
-  # logs a breach row and tells AUTH instead. Desks keep the real one. `--env BROWSER=...` still overrides (exported later).
-  case $mode:$role in
-    desk:*) ;;
-    *:worker|*:probe) local q_nb; q_nb=$(printf '%q' "$ROOT/lib/fleet-no-browser"); extra="$extra BROWSER=$q_nb GH_BROWSER=$q_nb" ;;
-  esac
   if [ "$cli" = agy ]; then
     pre=": > $(printf '%q' "$agylog")"   # a fresh log per launch, so the proof never reads a stale conversation id
     if [ -n "$agytype" ]; then
@@ -526,6 +520,15 @@ agy_type &"
   fi
 
   local userexp= i
+  # issue #71: no lane but AUTH opens the human's browser for a sign-in; the guard (BROWSER and GH_BROWSER, since gh
+  # reads GH_BROWSER first) logs a breach row and tells AUTH instead. FLEET_BROWSER_GUARD=0 turns it off; an explicit
+  # --env BROWSER=... or GH_BROWSER=... still wins (it is exported after these lines).
+  if [ "$role" != auth ] && [ "${FLEET_BROWSER_GUARD:-1}" != 0 ]; then
+    local q_bg; q_bg=$(printf '%q' "$ROOT/bin/fleet-browser-guard")
+    userexp="
+export BROWSER=$q_bg
+export GH_BROWSER=$q_bg"
+  fi
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do userexp="$userexp
 export ${ENVK[$i]}=$(printf '%q' "${ENVV[$i]}")"; done
   local body
