@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# fleet-no-browser: the BROWSER (and GH_BROWSER) that `fleet launch` gives worker and probe lanes (refs #71).
+# A CLI sign-in in a lane would open the human's browser with no heads-up and no auth log row. This opens nothing:
+# it logs a `breach` row for the lane (the URL's scheme and host only, never its path or query), tells AUTH, and
+# points the lane at `fleet auth ask`. It always exits 0, so a tool never falls back to the OS default browser.
+# Desks (AUTH above all) keep the real browser. Tools that call the OS `open` directly don't read BROWSER.
+SELF=$0
+while [ -L "$SELF" ]; do
+  _l=$(readlink "$SELF"); case $_l in /*) SELF=$_l ;; *) SELF=$(dirname "$SELF")/$_l ;; esac
+done
+ROOT=$(cd "$(dirname "$SELF")/.." && pwd -P)
+url=${1:-}
+python3 "$ROOT/lib/fleet_auth.py" breach --lane "${FLEET_NAME:-}" --url "$url" \
+  --note "a CLI in this lane tried to open the browser for a sign-in" >/dev/null 2>&1 || true
+printf '%s\n' "fleet: lane ${FLEET_NAME:-?} has no browser; sign-ins are AUTH's. Logged a breach and told AUTH." \
+  "fleet: stop this sign-in and hand it over: fleet auth ask --what \"<what failed>\"" >&2
+exit 0

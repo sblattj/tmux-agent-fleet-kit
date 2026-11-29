@@ -1179,6 +1179,22 @@ fleet bootstrap ...                                                             
   sign-in is expected and needs no verb.
 - `confirm A<n> --as-expected|--unexpected [--quote Q]` (unset, or role decide with `--quote` carrying the human's
   typed words). `--unexpected` also runs `unexpected-push` for that sign-in.
+- `breach [--lane L] [--at T] [--note N] [--url U]` (anyone; v0.14.0, #71): logs `breach` (`for` = the lane,
+  `when` = T, `url` = scheme and host only) and sends AUTH `AUTH BREACH A<n>: lane L started a sign-in outside AUTH
+  ...`. A note or host that looks like a secret is dropped (`dropped` on the row), never the row. `fleet launch`
+  exports `BROWSER` and `GH_BROWSER` = `lib/fleet-no-browser` for worker and probe lanes on every CLI (not desk mode,
+  not route, decide, watch, learn or auth); it runs `breach --url`, prints a `fleet auth ask` hint on stderr and
+  exits 0. `--env BROWSER=...` is exported after it and wins.
+- `expected [--at T] [--note N] [--quote Q]` (anyone; decide needs `--quote`): logs `expected` (`when` = T), a
+  prompt the human started on purpose. Not an anomaly.
+- Times: a bare `HH:MM` is UTC (the log's zone); yesterday's when today's is over an hour ahead. `trace` also
+  searches the same clock time read as local when that differs, matches each row's `at` or `when`, and prints
+  `searched <UTC|local|as given> reading: ... UTC = ... local (<zone>)` per window (text mode; `--json` stays a list).
+- DECIDE wake (#71): `begin` and `number` deliver with the native route. From AUTH's own Claude session (`CLAUDECODE=1`,
+  live Claude DECIDE) the inbox line is `native: pending`, a waker leaves the tmux notice if nothing follows, and
+  the command prints `WAKE-DECIDE before you start: SendMessage to="DECIDE" with exactly this text, now: <text>` before
+  `OK ... started`. Elsewhere the usual wake applies.
+- `status` adds `breaches` and `expected` (last 10 each).
 - `freeze --reason R` / `thaw` (route, decide or unset). `log [--json]`, `trace TIME [--window MIN] [--json]`,
   `status [--json]` (slot, freeze, openAsks, verdicts, numbers, anomalies), `helpers` (anyone).
 - Verdict per sign-in: `open` (started), `broken` (slot broken), `ok-unconfirmed` / `fail` (ended), `pass` (confirmed

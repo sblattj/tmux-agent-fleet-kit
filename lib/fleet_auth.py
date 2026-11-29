@@ -24,9 +24,17 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         the human (or DECIDE relaying their typed words in --quote):
                                                         were the prompts on their phone only the announced ones? only
                                                         --as-expected makes an ok sign-in pass
+  fleet auth breach [--lane L] [--at T] [--note N] [--url U]
+                                                        anyone: a sign-in started outside AUTH (a lane's own CLI
+                                                        sign-in; the lane BROWSER guard runs this). Logs `breach`
+                                                        (url: scheme and host only), tells AUTH
+  fleet auth expected [--at T] [--note N] [--quote Q]   anyone: a prompt the human started on purpose. Logs
+                                                        `expected` so trace explains it
   fleet auth log [--last N] [--for LANE] [--json]       the append-only auth log, newest last
   fleet auth trace TIME [--window MIN] [--json]         rows within MIN minutes (default 10) of TIME: who asked for
-                                                        the sign-in behind a prompt, in one lookup
+                                                        the sign-in behind a prompt, in one lookup. A bare HH:MM is
+                                                        UTC; the same clock time read as local is searched too, and
+                                                        each window is printed in UTC and local
   fleet auth freeze --reason R | fleet auth thaw [--quote Q]
                                                         stop or resume every sign-in (human, ROUTE or DECIDE)
   fleet auth status [--json]                            snapshot: the slot, freeze, open asks, verdicts, last rows
@@ -34,8 +42,9 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
 
 Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
-                   ask?, quote?, near?}. event is requested | started | number-shown | ended | confirmed |
-                   push-unexpected | slot-broken | freeze | thaw. Rows are never rewritten or deleted.
+                   ask?, quote?, near?, when?, url?}. event is requested | started | number-shown | ended |
+                   confirmed | push-unexpected | breach | expected | slot-broken | freeze | thaw. `when` is the
+                   moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
   freeze.json      present while sign-ins are frozen ({at, by, reason})
   helpers.json     optional, written by the human, never by the kit: [{name, ref, use}] pointing at their own local
@@ -132,14 +141,29 @@ def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _is_bare(s):
+    return len(s) <= 5 and ":" in s and "T" not in s
+
+
+def _bare_at(s, tz):
+    """HH:MM as a clock time in tz: today's, or yesterday's when today's is more than an hour ahead (a traced prompt
+    already happened)."""
+    h, m = s.split(":")
+    now = datetime.datetime.now(tz)
+    t = now.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
+    if (t - now).total_seconds() > 3600:
+        t -= datetime.timedelta(days=1)
+    return t
+
+
 def parse_time(s):
-    """ISO time (Z or offset, seconds optional) or HH:MM today in local time -> aware datetime."""
+    """ISO time (Z or offset, seconds optional) or a bare HH:MM -> aware datetime. A bare HH:MM is UTC, the zone every
+    auth log row is written in (an ISO time with no zone is local time, as Python reads it)."""
     s = (s or "").strip()
     if not s:
         raise ValueError("empty time")
-    if len(s) <= 5 and ":" in s:
-        h, m = s.split(":")
-        return datetime.datetime.now().astimezone().replace(hour=int(h), minute=int(m), second=0, microsecond=0)
+    if _is_bare(s):
+        return _bare_at(s, datetime.timezone.utc)
     t = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
     if t.tzinfo is None:
         t = t.astimezone()
@@ -305,6 +329,19 @@ def _match_ok(match):
     return match
 
 
+def _wake_decide(text):
+    """Deliver to DECIDE and wake it, the way peer_send does (#71). DECIDE's pane never gets typed keys, so a CLI
+    delivery alone only left an inbox line and a tmux notice, and the heads-up was read after the sign-in had run.
+    From AUTH's own Claude session the native route is taken: the inbox line is marked native-pending, a detached
+    waker leaves the notice if no SendMessage follows, and the returned hint (WAKE-DECIDE ...) tells AUTH to send the
+    same text with SendMessage now, before the sign-in starts. Other senders keep the usual wake."""
+    res = mesh.deliver(me(), mesh.desk_name(), text, native_ok=True)
+    if "Now call SendMessage" in res:
+        return res, ("WAKE-DECIDE before you start: SendMessage to=\"%s\" with exactly this text, now: %s"
+                     % (mesh.desk_name(), text))
+    return res, ""
+
+
 def begin(what, for_lane="", match="", ask_id="", flow="password"):
     _guard_signin("begin a sign-in")
     what = _clean("what", what)
@@ -340,7 +377,9 @@ def begin(what, for_lane="", match="", ask_id="", flow="password"):
         heads = "AUTH heads-up: sign-in %s, %s for %s, starting now (%s)%s" % (
             rid, what, for_lane, "reuses a signed-in browser session" if flow == "session" else "fresh password sign-in",
             ("; match %s on the prompt" % match) if match else "; any number to match shows in AUTH's pane")
-        res = mesh.deliver(me(), mesh.desk_name(), heads)  # raises before anything starts if the inbox can't be written
+        res, hint = _wake_decide(heads)  # raises before anything starts if the inbox can't be written
+        if hint:
+            notes.append(hint)
         at = now_iso()
         row = {"id": rid, "at": at, "event": "started", "by": me(), "for": for_lane, "what": what, "flow": flow}
         if match:
@@ -373,8 +412,9 @@ def number(match, rid=""):
                "what": st.get("what"), "match": match}
         _append(row)
     try:
-        res = mesh.deliver(me(), mesh.desk_name(), "AUTH %s: match %s now (%s for %s)" % (
-            rid, match, st.get("what"), st.get("for")))
+        res, hint = _wake_decide("AUTH %s: match %s now (%s for %s)" % (rid, match, st.get("what"), st.get("for")))
+        if hint:
+            res = "%s\n%s" % (hint, res)
     except (OSError, ValueError) as ex:  # the number is already on screen and logged; DECIDE's copy is a courtesy
         res = "DECIDE not told: %s" % ex
     return row, res
@@ -449,6 +489,74 @@ def unexpected(at="", note="", quote="", rid=""):
                                     ", ".join(row["near"]) or "none"))
     res = mesh.deliver(me(), mesh.desk_name(), text)
     return row, res
+
+
+def _host(url):
+    """scheme://host of a URL, never its path or query (a device code or token can ride there)."""
+    u = str(url or "").strip()
+    if "://" not in u:
+        return ""
+    scheme, rest = u.split("://", 1)
+    host = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1]
+    return "%s://%s" % (scheme[:10], host[:120])
+
+
+def _when(at):
+    t = parse_time(at) if at else datetime.datetime.now(datetime.timezone.utc)
+    return t.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def breach(lane="", at="", note="", url=""):
+    """Anyone (the lane BROWSER guard too): a sign-in started outside AUTH. Log a `breach` row, tell AUTH.
+    With --url only the scheme and host are kept. A note that looks like a secret is dropped, never the row."""
+    lane = _clean("lane", lane or me(), 80)
+    when = _when(at)
+    dropped = False
+    try:
+        note = _clean("note", note)
+    except Refused:
+        note, dropped = "", True
+    host = _host(url)
+    if host and is_secret(host):
+        host, dropped = "", True
+    with _Locked():
+        rows = read_log()
+        row = {"id": _next_id(rows), "at": now_iso(), "when": when, "event": "breach", "by": me(), "for": lane,
+               "what": "a sign-in started outside AUTH, in lane %s" % lane}
+        if host:
+            row["url"] = host
+        if note:
+            row["note"] = note
+        if dropped:
+            row["dropped"] = "a field that looked like a secret was left out"
+        _append(row)
+    text = ("AUTH BREACH %s: lane %s started a sign-in outside AUTH at %s%s%s. Run it through fleet auth begin, or "
+            "tell the lane to hand it over with fleet auth ask." % (
+                row["id"], lane, when, (" (opening %s)" % host) if host else "", (": %s" % note) if note else ""))
+    try:
+        res = mesh.deliver(me(), auth_name(), text)
+    except (OSError, ValueError) as ex:
+        res = "not delivered: %s" % ex
+    return row, res
+
+
+def expected(at="", note="", quote=""):
+    """A prompt the human started on purpose (their own sign-in to a settings page, say): an `expected` row, so trace
+    explains it instead of calling it an anomaly. Anyone; DECIDE records it only with the human's typed words."""
+    if role() == "decide" and not quote:
+        raise Refused("DECIDE records this only with the human's typed words: --quote \"<their answer>\"")
+    note = _clean("note", note)
+    quote = _clean("quote", quote)
+    when = _when(at)
+    with _Locked():
+        row = {"id": _next_id(read_log()), "at": now_iso(), "when": when, "event": "expected", "by": me(),
+               "for": "human", "what": "a prompt the human started on purpose, around %s" % when}
+        if note:
+            row["note"] = note
+        if quote:
+            row["quote"] = quote
+        _append(row)
+    return row
 
 
 def confirm(rid, unexpected_seen, quote=""):
@@ -530,15 +638,52 @@ def open_asks(rows=None):
     return [r for r in rows if r.get("event") == "requested" and r.get("id") not in served]
 
 
-def trace(t, window_min=10):
-    t = parse_time(t)
+def trace_centers(s):
+    """The instants a trace TIME can mean: a bare HH:MM is UTC first, then the same clock time read as local when
+    that is a different instant (the human may read the time off their phone). An ISO time means one instant."""
+    s = (s or "").strip()
+    if _is_bare(s):
+        out = [("UTC", _bare_at(s, datetime.timezone.utc))]
+        loc = _bare_at(s, datetime.datetime.now().astimezone().tzinfo)
+        if loc != out[0][1]:
+            out.append(("local", loc))
+        return out
+    return [("as given", parse_time(s))]
+
+
+def _row_times(r):
+    """A row's own time, plus `when` (the moment a breach or expected prompt happened, which can be before `at`)."""
     out = []
-    for r in read_log():
+    for k in ("at", "when"):
         try:
-            d = abs((parse_time(r.get("at")) - t).total_seconds())
+            if r.get(k):
+                out.append(parse_time(r.get(k)))
         except (ValueError, TypeError):
             continue
-        if d <= window_min * 60:
+    return out
+
+
+def trace_windows(s, window_min=10):
+    """[(reading, start, end)] for each instant TIME can mean."""
+    w = datetime.timedelta(minutes=window_min)
+    return [(lbl, c - w, c + w) for lbl, c in trace_centers(s)]
+
+
+def fmt_window(lbl, a, b):
+    loc = datetime.datetime.now().astimezone().tzinfo
+    u = datetime.timezone.utc
+    return "%s reading: %s to %s UTC = %s to %s local (%s)" % (
+        lbl, a.astimezone(u).strftime("%Y-%m-%dT%H:%M:%SZ"), b.astimezone(u).strftime("%H:%M:%SZ"),
+        a.astimezone(loc).strftime("%Y-%m-%d %H:%M:%S"), b.astimezone(loc).strftime("%H:%M:%S"),
+        a.astimezone(loc).strftime("%Z"))
+
+
+def trace(t, window_min=10):
+    """Rows whose `at` or `when` falls in any window TIME can mean (see trace_centers)."""
+    wins = trace_windows(t, window_min)
+    out = []
+    for r in read_log():
+        if any(a <= x <= b for x in _row_times(r) for _, a, b in wins):
             out.append(r)
     return out
 
@@ -548,6 +693,8 @@ def snapshot():
     return {"slot": read_slot(), "freeze": read_freeze(), "openAsks": open_asks(rows), "verdicts": verdicts(rows),
             "numbers": [r for r in rows if r.get("event") == "number-shown"][-10:],
             "anomalies": [r for r in rows if r.get("event") == "push-unexpected"][-10:],
+            "breaches": [r for r in rows if r.get("event") == "breach"][-10:],
+            "expected": [r for r in rows if r.get("event") == "expected"][-10:],
             "last": rows[-10:], "rows": len(rows), "log": log_path(), "helpers": helpers_path()}
 
 
@@ -569,7 +716,7 @@ def helpers():
 def fmt(r):
     bits = ["%s %s %-15s by=%s for=%s" % (r.get("at"), r.get("id"), r.get("event"), r.get("by"), r.get("for")),
             "what=%s" % json.dumps(r.get("what"))]
-    for k in ("result", "flow", "match", "ask", "why", "note", "quote"):
+    for k in ("when", "result", "flow", "match", "ask", "url", "why", "note", "quote"):
         if r.get(k):
             bits.append("%s=%s" % (k, json.dumps(r[k]) if k in ("why", "note", "quote") else r[k]))
     return " ".join(bits)
@@ -599,6 +746,15 @@ def main(argv=None):
     u.add_argument("--at", default="", help="when it reached the phone (ISO or HH:MM; default now)")
     u.add_argument("--note", default="")
     u.add_argument("--quote", default="")
+    br = sp.add_parser("breach", help="a sign-in started outside AUTH (a lane's own CLI sign-in): log it, tell AUTH")
+    br.add_argument("--lane", default="", help="the lane that started it (default: this lane)")
+    br.add_argument("--at", default="", help="when it happened (ISO, or HH:MM in UTC; default now)")
+    br.add_argument("--note", default="")
+    br.add_argument("--url", default="", help="the URL it tried to open; only scheme and host are kept")
+    ex = sp.add_parser("expected", help="a prompt the human started on purpose: log it so trace explains it")
+    ex.add_argument("--at", default="", help="when it reached the phone (ISO, or HH:MM in UTC; default now)")
+    ex.add_argument("--note", default="")
+    ex.add_argument("--quote", default="")
     lg = sp.add_parser("log", help="the append-only auth log")
     lg.add_argument("--last", type=int, default=0)
     lg.add_argument("--for", dest="for_lane", default="")
@@ -640,6 +796,9 @@ def main(argv=None):
             row, res = number(args.match, args.id)
             print("\nMATCH THIS NUMBER (%s, %s for %s, %s):\n\n%s\n" % (row["id"], row["what"], row["for"], row["at"],
                                                                        big(row["match"])))
+            if res.startswith("WAKE-DECIDE"):
+                hint, res = res.split("\n", 1)
+                print(hint)
             print("OK %s number-shown %s; -> %s: %s" % (row["id"], row["match"], mesh.desk_name(), res))
         elif args.cmd == "end":
             row, res = end(args.id, args.result, args.note)
@@ -649,6 +808,13 @@ def main(argv=None):
         elif args.cmd == "unexpected-push":
             row, res = unexpected(args.at, args.note, args.quote)
             print("OK %s push-unexpected logged; -> %s: %s" % (row["id"], mesh.desk_name(), res))
+        elif args.cmd == "breach":
+            row, res = breach(args.lane, args.at, args.note, args.url)
+            print("OK %s breach logged for lane %s at %s; -> %s: %s" % (row["id"], row["for"], row["when"],
+                                                                      auth_name(), res))
+        elif args.cmd == "expected":
+            row = expected(args.at, args.note, args.quote)
+            print("OK %s expected prompt logged at %s" % (row["id"], row["when"]))
         elif args.cmd == "confirm":
             row, res = confirm(args.id, args.unexpected, args.quote)
             if args.unexpected:
@@ -676,9 +842,11 @@ def main(argv=None):
             if args.json:
                 print(json.dumps(rows, indent=2))
             else:
+                for w in trace_windows(args.time, args.window):
+                    print("searched " + fmt_window(*w))
                 print("\n".join(fmt(r) for r in rows) if rows else
-                      "(no auth log rows within %d min of %s: that prompt did not come from AUTH)" % (args.window,
-                                                                                                    args.time))
+                      "(no auth log rows within %d min of %s in any window above: that prompt did not come from "
+                      "AUTH)" % (args.window, args.time))
         elif args.cmd == "status":
             s = snapshot()
             if args.json:
@@ -692,6 +860,9 @@ def main(argv=None):
                 pend = [k for k, v in s["verdicts"].items() if v in ("open", "ok-unconfirmed")]
                 print("sign-ins: %s" % (", ".join("%s %s" % (k, s["verdicts"][k]) for k in pend) or "none pending"))
                 print("anomalies: %d" % len(s["anomalies"]))
+                print("breaches: %d%s" % (len(s["breaches"]), "".join(
+                    "\n  " + fmt(r) for r in s["breaches"][-3:])))
+                print("expected prompts: %d" % len(s["expected"]))
                 print("open asks: %d" % len(s["openAsks"]))
                 for r in s["openAsks"]:
                     print("  " + fmt(r))

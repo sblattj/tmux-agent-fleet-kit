@@ -33,7 +33,9 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
 5. **Append-only auth log.** Every ask, begin, number shown, end, confirm, anomaly, freeze and thaw is one JSON line in
    `$FLEET_STATE/auth/auth-log.jsonl`, with an id `A<n>`. Nothing rewrites it. Text that looks like a secret is refused
    before it is written. `fleet auth trace <time>` lists the rows around a moment, so a surprise MFA prompt can be
-   tied to the lane that asked for it.
+   tied to the lane that asked for it. A bare `HH:MM` there is UTC, the log's zone; the same clock time read as local
+   is searched too, and each window is printed in UTC and local (v0.14.0, #71: reading it as local alone gave a
+   false "did not come from AUTH" on a host west of UTC).
 6. **Numbers, big and logged.** The moment a sign-in page shows a number to match, AUTH runs `fleet auth number NN`:
    the number prints as a block banner in AUTH's pane, which sits right beside DECIDE so the human reads it while
    their phone asks for it, and a `number-shown` row (time, sign-in, who asked) goes in the log. Every number shown
@@ -48,6 +50,14 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    is `ok-unconfirmed`, and a log flag never makes a pass. `--unexpected` makes it `fail` and raises the anomaly.
 8. **Freeze.** ROUTE, DECIDE or the human can stop every sign-in with `fleet auth freeze --reason R`; `fleet auth thaw`
    lifts it. AUTH keeps taking asks while frozen and says why it is waiting.
+8a. **Breaches and expected prompts (v0.14.0, #71).** AUTH's job is making every sign-in autonomous: a path that runs
+   on its own, AUTH runs; one that still needs the human becomes an AUTH-FIX to ROUTE with the failing step and the
+   log. A sign-in a lane starts itself is a `breach` (`fleet auth breach --lane L --at T --note N`, which tells
+   AUTH). `fleet launch` gives worker and probe lanes a no-op `BROWSER` and `GH_BROWSER` (`lib/fleet-no-browser`):
+   it opens nothing, logs a breach with the URL's scheme and host only, points the lane at `fleet auth ask` and
+   exits 0 so no tool falls back to the OS browser. Desks keep the real browser; `--env BROWSER=...` overrides.
+   Limit: a tool that runs the OS `open` itself ignores `BROWSER`. A prompt the human started on purpose is
+   `fleet auth expected --at T --note N`. Both rows carry `when`, which `trace` matches as well as `at`.
 9. **Hard-to-rotate secrets stay with the human.** Account passwords and other secrets that are hard to rotate are
    typed by the human into hidden-prompt scripts they run themselves. AUTH never asks for one in a message.
 10. **Helpers by reference.** The kit ships no sign-in automation. `fleet auth helpers` prints the human's own list
@@ -61,7 +71,8 @@ Who may run what (`FLEET_ROLE`; unset is the human's own shell):
 |---|---|
 | `ask`, `log`, `trace`, `status`, `helpers` | everyone |
 | `begin`, `number`, `end` | auth, the human |
-| `unexpected-push` | everyone (decide with `--quote`) |
+| `unexpected-push`, `expected` | everyone (decide with `--quote`) |
+| `breach` | everyone (the lane BROWSER guard runs it) |
 | `confirm` | the human; decide with `--quote` (the human's typed words) |
 | `freeze`, `thaw` | route, decide, the human |
 

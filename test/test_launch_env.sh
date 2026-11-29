@@ -113,4 +113,43 @@ out=$(pr --env KEEP_X=1 DPLAIN prompt "$T/prompt.txt")
 t "control: a key that arrives passes the env proof (fails later, on the transcript)" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared" && ! printf "%s" "$1" | grep -q "env:KEEP_X"' _ "$out" \
   || printf '    launcher said: %s\n' "$out"
 
+# ---- (8) issue #71: worker and probe lanes get the no-op browser; desks keep the real one; --env overrides
+NB=$HERE/../lib/fleet-no-browser
+NBQ=$(printf '%q' "$(cd "$HERE/.." && pwd -P)/lib/fleet-no-browser")
+nbline() { printf '%s\n' "$1" | grep '^export FLEET_NAME='; }
+out=$(dry W1 prompt "$T/prompt.txt")
+t "worker (default role): BROWSER and GH_BROWSER are the no-op browser" bash -c 'printf "%s" "$1" | grep -qF " BROWSER=$2 GH_BROWSER=$2"' _ "$(nbline "$out")" "$NBQ"
+out=$("$FLEET" launch --dry-run --cli codex --dir "$T" W1 prompt "$T/prompt.txt" 2>&1)
+t "a codex worker gets it too (CLI-agnostic export)" bash -c 'printf "%s" "$1" | grep -qF " BROWSER=$2"' _ "$(nbline "$out")" "$NBQ"
+out=$(dry --role probe W1 prompt "$T/prompt.txt")
+t "probe lane: no-op browser" bash -c 'printf "%s" "$1" | grep -qF " BROWSER=$2"' _ "$(nbline "$out")" "$NBQ"
+for r in auth route decide watch learn; do
+  out=$(dry --role $r W1 prompt "$T/prompt.txt")
+  t "role $r keeps the real browser (no BROWSER export)" bash -c '! printf "%s" "$1" | grep -q "BROWSER="' _ "$(nbline "$out")"
+done
+out=$(dry W1 desk)
+t "desk mode keeps the real browser" bash -c '! printf "%s" "$1" | grep -q "BROWSER="' _ "$(nbline "$out")"
+out=$(dry --env BROWSER=/bin/true W1 prompt "$T/prompt.txt")
+t "--env BROWSER=... is exported after the guard (it wins)" bash -c 'printf "%s\n" "$1" | grep -qx "export BROWSER=/bin/true"' _ "$out"
+launch E8 prompt "$T/prompt.txt"
+t "a real worker launch: the CLI process sees BROWSER=no-op" grep -qx "BROWSER=$(cd "$HERE/.." && pwd -P)/lib/fleet-no-browser" "$SENV"
+"$FLEET" stop E8 >/dev/null 2>&1
+launch E8 resume 00000000-0000-4000-8000-0000000000e8
+t "resume: still the no-op browser" grep -qx "GH_BROWSER=$(cd "$HERE/.." && pwd -P)/lib/fleet-no-browser" "$SENV"
+"$FLEET" stop E8 >/dev/null 2>&1
+# the shim itself: opens nothing, logs a breach (host only), tells AUTH, exits 0 even with no writable state
+err=$(FLEET_NAME=W8 FLEET_ROLE=worker "$NB" 'https://login.example.com/device?user_code=QQQQ-ZZZZ' 2>&1 >/dev/null); rc=$?
+t "shim exits 0 and points the lane at fleet auth ask" bash -c 'test "$2" = 0 && printf "%s" "$1" | grep -qF "fleet auth ask"' _ "$err" "$rc"
+t "shim logged a breach row for W8 with the host only" jq -se 'map(select(.event=="breach" and .for=="W8" and .url=="https://login.example.com")) | length == 1' "$FLEET_STATE/auth/auth-log.jsonl"
+t "the URL's query never reaches the auth log" bash -c '! grep -q QQQQ "$1"' _ "$FLEET_STATE/auth/auth-log.jsonl"
+t "AUTH got the breach in its inbox" grep -q "AUTH BREACH" "$FLEET_STATE/inbox/AUTH.jsonl"
+FLEET_STATE=/dev/null/nope FLEET_NAME=W8 "$NB" https://x.example.com >/dev/null 2>&1; rc=$?
+t "shim exits 0 even when the breach can't be written" test "$rc" = 0
+# python webbrowser with BROWSER=shim: reports opened (no fallback to the OS browser) and logs a second breach
+# (webbrowser.get(), never webbrowser.open(): a regression must not open a real browser)
+FLEET_NAME=W8 BROWSER=$NB python3 -I -c 'import sys,webbrowser; sys.exit(0 if webbrowser.get().open("https://y.example.com/a") else 1)' 2>/dev/null; rc=$?
+t "webbrowser.get() with BROWSER=shim returns True" test "$rc" = 0
+for i in $(seq 40); do [ "$(grep -c '"breach"' "$FLEET_STATE/auth/auth-log.jsonl")" -ge 2 ] && break; sleep 0.25; done
+t "webbrowser's call reached the shim (second breach row, y.example.com)" grep -q 'https://y.example.com"' "$FLEET_STATE/auth/auth-log.jsonl"
+
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAILED"; exit 1; }

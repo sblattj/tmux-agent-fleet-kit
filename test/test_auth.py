@@ -364,5 +364,127 @@ class TestTraceAndHelpers(AuthCase):
         self.assertIn("cloud-sso-device-login", out)
 
 
+def _utc(dt):
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class TestWakeDecide(AuthCase):
+    """#71: begin and number wake DECIDE (native route, like peer_send) before they return; DECIDE never gets keys."""
+
+    def live_roster(self):
+        with open(os.path.join(self.st, "roster.json"), "w") as f:
+            json.dump({"AUTH": {"cli": "claude", "role": "auth", "pane": "%901", "status": "running"},
+                       "DECIDE": {"cli": "claude", "role": "decide", "pane": "%902", "status": "running"}}, f)
+
+    def test_begin_from_auth_claude_session_wakes_decide_before_started(self):
+        self.live_roster()
+        out = self.ok("begin", "--what", "sso", "--flow", "session", role="auth", name="AUTH", CLAUDECODE="1",
+                      FLEET_WAKE_SPAWN="0")
+        lines = out.splitlines()
+        wl = [i for i, ln in enumerate(lines) if ln.startswith("WAKE-DECIDE before you start: SendMessage to=\"DECIDE\"")]
+        st = [i for i, ln in enumerate(lines) if ln.startswith("OK A1 started")]
+        self.assertTrue(wl and st and wl[0] < st[0], out)
+        self.assertIn("AUTH heads-up: sign-in A1", lines[wl[0]])
+        ib = self.inbox("DECIDE")
+        self.assertEqual(ib[-1].get("native"), "pending")
+        self.assertIn("AUTH heads-up: sign-in A1", ib[-1]["text"])
+
+    def test_number_wakes_decide_too(self):
+        self.live_roster()
+        self.ok("begin", "--what", "sso", role="auth", name="AUTH", CLAUDECODE="1", FLEET_WAKE_SPAWN="0")
+        out = self.ok("number", "42", role="auth", name="AUTH", CLAUDECODE="1", FLEET_WAKE_SPAWN="0")
+        self.assertIn("WAKE-DECIDE before you start: SendMessage to=\"DECIDE\" with exactly this text, now: AUTH A1: "
+                      "match 42 now", out)
+        self.assertEqual(self.inbox("DECIDE")[-1].get("native"), "pending")
+
+    def test_control_not_a_claude_session_no_hint(self):
+        self.live_roster()
+        out = self.ok("begin", "--what", "sso", role="auth", name="AUTH", CLAUDECODE="", FLEET_WAKE_SPAWN="0",
+                      FLEET_TMUX_SOCKET="authtest-none-%d" % os.getpid())
+        self.assertNotIn("WAKE-DECIDE", out)
+        self.assertNotIn("native", self.inbox("DECIDE")[-1])
+
+
+class TestTraceTimes(AuthCase):
+    """A bare HH:MM is UTC (the log's zone), whatever zone the host is in; the local reading is searched too."""
+
+    def started_at(self):
+        self.ok("begin", "--what", "sso", role="auth", name="AUTH")
+        return datetime.datetime.strptime(self.log()[-1]["at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc)
+
+    def test_bare_hhmm_matches_utc_rows_on_a_host_west_and_east_of_utc(self):
+        t = self.started_at()
+        for tz in ("America/Los_Angeles", "Asia/Tokyo", "UTC"):
+            rows = json.loads(self.ok("trace", t.strftime("%H:%M"), "--json", TZ=tz))
+            self.assertIn("started", [r["event"] for r in rows], tz)
+            out = self.ok("trace", t.strftime("%H:%M"), TZ=tz)
+            self.assertNotIn("did not come from AUTH", out, tz)
+            self.assertIn("UTC reading: ", out)
+            self.assertIn(" UTC = ", out)
+            self.assertIn(" local (", out)
+
+    def test_full_iso_and_local_offset_time_match(self):
+        t = self.started_at()
+        self.assertEqual(len(json.loads(self.ok("trace", _utc(t), "--json", TZ="America/Los_Angeles"))), 1)
+        off = t.astimezone(datetime.timezone(datetime.timedelta(hours=-8))).strftime("%Y-%m-%dT%H:%M:%S-08:00")
+        self.assertEqual(len(json.loads(self.ok("trace", off, "--json", TZ="Asia/Tokyo"))), 1)
+        far = t - datetime.timedelta(hours=3)
+        self.assertEqual(json.loads(self.ok("trace", _utc(far), "--json")), [])
+
+    def test_bare_local_clock_time_found_too_and_both_windows_printed(self):
+        t = self.started_at()
+        la = t.astimezone(datetime.timezone(datetime.timedelta(hours=-8)))  # LA in winter; the test pins TZ
+        out = self.ok("trace", la.strftime("%H:%M"), TZ="America/Los_Angeles")
+        self.assertIn("started", out)
+        self.assertIn("local reading: ", out)
+
+
+class TestBreachAndExpected(AuthCase):
+    def test_breach_row_tells_auth_and_keeps_only_the_host(self):
+        out = self.ok("breach", "--url", "https://device.example.com/activate?user_code=ABCD-EFGH", "--note",
+                      "cli sign-in", role="worker", name="W3")
+        self.assertIn("breach logged for lane W3", out)
+        r = self.log()[-1]
+        self.assertEqual((r["event"], r["for"], r["url"]), ("breach", "W3", "https://device.example.com"))
+        self.assertNotIn("ABCD", read_text(os.path.join(self.st, "auth", "auth-log.jsonl")))
+        self.assertIn("AUTH BREACH %s: lane W3" % r["id"], json.dumps(self.inbox("AUTH")))
+        s = self.status()
+        self.assertEqual(len(s["breaches"]), 1)
+        self.assertEqual(s["anomalies"], [])
+
+    def test_breach_for_another_lane_at_an_earlier_time_is_traced_at_that_time(self):
+        then = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=3)
+        self.ok("breach", "--lane", "W9", "--at", _utc(then), role="route", name="ROUTE")
+        rows = json.loads(self.ok("trace", _utc(then), "--json"))
+        self.assertEqual([(r["event"], r["for"]) for r in rows], [("breach", "W9")])
+        rows = json.loads(self.ok("trace", then.strftime("%H:%M"), "--json", TZ="America/Los_Angeles"))
+        self.assertEqual([r["event"] for r in rows], ["breach"])
+
+    def test_breach_secret_note_dropped_row_kept(self):
+        self.ok("breach", "--note", "pasted " + TOKEN, role="worker", name="W3")
+        r = self.log()[-1]
+        self.assertEqual(r["event"], "breach")
+        self.assertIn("dropped", r)
+        self.assertNotIn(TOKEN, read_text(os.path.join(self.st, "auth", "auth-log.jsonl")))
+
+    def test_expected_prompt_is_traced_and_not_an_anomaly(self):
+        then = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=30)
+        self.ok("expected", "--at", then.strftime("%H:%M"), "--note", "the human signed in to a settings page",
+                role="auth", name="AUTH")
+        r = self.log()[-1]
+        self.assertEqual(r["event"], "expected")
+        out = self.ok("trace", _utc(then))
+        self.assertIn("expected", out)
+        self.assertNotIn("did not come from AUTH", out)
+        s = self.status()
+        self.assertEqual((len(s["expected"]), s["anomalies"]), (1, []))
+
+    def test_expected_from_decide_needs_quote_and_secrets_refused(self):
+        self.refused("expected", role="decide")
+        self.ok("expected", "--quote", "yes that was me", role="decide")
+        self.refused("expected", "--note", TOKEN)
+
+
 if __name__ == "__main__":
     unittest.main()
