@@ -48,6 +48,28 @@ def utc_in(days):
         "%Y-%m-%d %H:%M:%S UTC")
 
 
+def token_windows(t, n=5):
+    """Every n-char run of token t, so a partial mask (prefix + all but the last few, or any middle slice) is caught.
+    Skips runs that are only lowercase letters or one repeated char: the sentinels embed the owner's login and pad
+    with x, and those runs occur legitimately in output."""
+    out = set()
+    for i in range(len(t) - n + 1):
+        w = t[i:i + n]
+        if w.isalpha() and w.islower() or len(set(w)) == 1:
+            continue
+        out.add(w)
+    return out
+
+
+class TokenWindowCase(unittest.TestCase):
+    def test_old_shell_mask_is_caught_and_a_4_char_prefix_is_not(self):
+        t = "ghp_aliceQ7r8S9t0U1v2W3x4Y5z6A7b8C9d0xxx"
+        old = t[:-6] + "******"  # the mask that leaked 34 of 40 chars (#77)
+        self.assertTrue(any(w in old for w in token_windows(t)))
+        self.assertTrue(any(w in "...%s..." % t[17:23] for w in token_windows(t)))
+        self.assertFalse(any(w in "token ghp_****** (40 chars) for alice" for w in token_windows(t)))
+
+
 class FakeAPI(http.server.BaseHTTPRequestHandler):
     """GET /user: the token in api.json answers with its login (and the expiry header when set); any other token
     is a 401; a file named `down` makes every call a 503."""
@@ -205,7 +227,8 @@ class GitHostCase(unittest.TestCase):
         for t in toks:
             for b in blobs:
                 self.assertNotIn(t, b)
-                self.assertNotIn(t[4:20], b)
+                for w in token_windows(t):  # a mask may show the 4-char type prefix, nothing more
+                    self.assertNotIn(w, b, "output or state holds 5+ chars of a token (a leaky mask?)")
 
     # ------------------------------------------------------------ restore
 
