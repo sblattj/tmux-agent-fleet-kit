@@ -6,6 +6,8 @@
 #   - installs no role files: roles are passed per launch (--settings and --append-system-prompt-file
 #     point at roles/<role>.claude.json and roles/<role>.md in this repo)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
+#   - turns off Claude's two install-a-plugin dialogs in ~/.claude.json (lspRecommendationDisabled,
+#     claudeCodeHints.disabled): they take over a lane's prompt, so wakes defer until someone answers (#69)
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli claude`)  --prefix DIR (default $HOME/.local)  --mesh  --trust DIR  --trust-only
 #   --mesh   also register the fleet-mesh MCP server (needed for mixed fleets: Claude lanes reaching Codex/OpenCode)
 #   --trust  mark DIR as trusted in ~/.claude.json (/goal needs a trusted workspace)
@@ -38,6 +40,14 @@ fi
 fc_link_bins
 fc_copy_skills "$HOME/.claude/skills"
 fc_upsert_import "$HOME/.claude/CLAUDE.md"
+
+# issue #69: both keys live in the global config only (settings.json can't hold them). Read from the Claude Code
+# 2.1.332 bundle: the LSP dialog is skipped when `lspRecommendationDisabled === true` (its "Disable all LSP
+# recommendations" choice writes that), and the plugin-hint dialog when `claudeCodeHints?.disabled` (its "No, and
+# don't show plugin installation hints again" choice writes `claudeCodeHints: {...claudeCodeHints, disabled: true}`).
+# Merge-safe: every other key, and claudeCodeHints.plugin, stays; already set means unchanged.
+fc_jq_edit "$HOME/.claude.json" "plugin install dialogs off (lspRecommendationDisabled, claudeCodeHints.disabled)" \
+  '.lspRecommendationDisabled = true | .claudeCodeHints.disabled = true'
 
 if [ "$MESH" = 1 ]; then
   mesh_cmd="$CLAUDE_BIN mcp add --scope user fleet -- python3 $FC_REPO/lib/fleet_mesh.py serve"

@@ -640,12 +640,28 @@ env_check() { # pid -> sets $miss (empty = all checks passed)
   [ -z "$miss" ]
 }
 
-claude_dialog() { # pane -> 2 workspace-trust dialog, 3 Bypass Permissions accept dialog, 1 neither
+# pane -> 2 workspace-trust dialog, 3 Bypass Permissions accept dialog, 4 LSP plugin recommendation, 5 plugin-hint
+# recommendation, 1 none. 4 and 5 (issue #69) are only named, never answered: install/claude.sh turns them off.
+claude_dialog() {
   local txt
   txt=$(tm capture-pane -p -t "$1" 2>/dev/null || true)
-  if printf '%s' "$txt" | grep -q "trust this folder\|one you trust"; then return 2; fi
-  if printf '%s' "$txt" | grep -q "Yes, I accept"; then return 3; fi
+  claude_dialog_text "$txt"
+}
+claude_dialog_text() { # captured pane text -> the codes above
+  if printf '%s' "$1" | grep -q "trust this folder\|one you trust"; then return 2; fi
+  if printf '%s' "$1" | grep -q "Yes, I accept"; then return 3; fi
+  # 4 and 5 match only whole dialog rows (an optional border, selector and option number, then the text alone), so
+  # a pane whose history merely quotes these strings in a sentence is not taken for the dialog
+  local pre='^(│|❯|>|[[:space:]])*([0-9]+\.[[:space:]]+)?' post='(│|[[:space:]])*$'
+  if printf '%s\n' "$1" | grep -Eq "${pre}(Install this LSP plugin\?|Disable all LSP recommendations)${post}"; then return 4; fi
+  if printf '%s\n' "$1" | grep -Eq "${pre}No, and don't show plugin installation hints again${post}"; then return 5; fi
   return 1
+}
+claude_dialog_why() { # code -> what the pane is waiting at, and the key that stops it
+  case $1 in
+    4) echo "Claude's LSP plugin recommendation dialog (\"Install this LSP plugin?\"); answer it in the pane (fleet attach), and stop it for good with lspRecommendationDisabled=true in ~/.claude.json (install/claude.sh sets it)" ;;
+    5) echo "Claude's plugin recommendation dialog (a command's plugin hint); answer it in the pane (fleet attach), and stop it for good with claudeCodeHints.disabled=true in ~/.claude.json (install/claude.sh sets it)" ;;
+  esac
 }
 
 proof_claude() { # name sid pane mode
@@ -659,11 +675,12 @@ proof_claude() { # name sid pane mode
   roster_merge "$name" "$(jq -n --argjson p "$pid" '{pid:$p}')"
   # The first prompt is only submitted past the workspace-trust dialog, and the transcript appears then.
   if [ "$mode" != resume ]; then
-    poll 'f=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] || { claude_dialog "$pane"; case $? in 2) return 2 ;; 3) return 3 ;; esac; false; }' "$PROOF_T" || rc=$?
+    poll 'f=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] || { claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5) return $cdlg ;; esac; false; }' "$PROOF_T" || rc=$?
     case ${rc:-0} in
       0) ;;
       2) die "pid $pid is waiting at Claude's workspace-trust dialog in pane $pane; run: install/claude.sh --trust $(roster_get "$name" dir) --trust-only, then fleet stop $name and relaunch" ;;
       3) die "pid $pid is waiting at Claude's Bypass Permissions accept dialog in pane $pane (seen intermittently even with skipDangerousModePermissionPrompt set); accept it in the pane (fleet attach) or fleet stop $name and relaunch" ;;
+      4|5) die "pid $pid is waiting at $(claude_dialog_why "$rc") in pane $pane" ;;
       *) die "pid $pid started but its transcript never appeared after ${PROOF_T}s (first prompt not submitted); look at pane $pane" ;;
     esac
   else
@@ -671,11 +688,12 @@ proof_claude() { # name sid pane mode
     # workspace-trust and Bypass Permissions dialogs, and wait for Claude's own registration of this process,
     # <claude home>/sessions/<pid>.json with this pid, which is only written once the session is past both dialogs.
     local reg; reg=$(claude_home)/sessions/$pid.json
-    poll 'claude_dialog "$pane"; case $? in 2) return 2 ;; 3) return 3 ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1' "$PROOF_T" || rc=$?
+    poll 'claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1' "$PROOF_T" || rc=$?
     case ${rc:-0} in
       0) ;;
       2) die "pid $pid is waiting at Claude's workspace-trust dialog in pane $pane (resume); run: install/claude.sh --trust $(roster_get "$name" dir) --trust-only, then fleet stop $name and relaunch" ;;
       3) die "pid $pid is waiting at Claude's Bypass Permissions accept dialog in pane $pane (resume); accept it in the pane (fleet attach) or fleet stop $name and relaunch" ;;
+      4|5) die "pid $pid is waiting at $(claude_dialog_why "$rc") in pane $pane (resume)" ;;
       *) die "pid $pid resumed but never registered $reg after ${PROOF_T}s; look at pane $pane" ;;
     esac
   fi

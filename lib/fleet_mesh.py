@@ -452,6 +452,29 @@ def _is_rule(text):
     return len(t) >= 10 and t.count("─") >= 0.6 * len(t)
 
 
+# issue #69: Claude Code's two install-a-plugin dialogs take the prompt's place (strings from the 2.1.332 bundle). Named
+# only when the cursor row is already not an empty prompt, so a transcript that merely quotes them never defers a wake.
+CLAUDE_INSTALL_DIALOGS = (
+    (("Install this LSP plugin?", "Disable all LSP recommendations"),
+     "Claude's LSP plugin recommendation dialog (lspRecommendationDisabled=true in ~/.claude.json stops it;"
+     " install/claude.sh sets it)"),
+    (("No, and don't show plugin installation hints again",),
+     "Claude's plugin recommendation dialog (claudeCodeHints.disabled=true in ~/.claude.json stops it;"
+     " install/claude.sh sets it)"),
+)
+
+
+_DIALOG_ROW = re.compile(r"^[\s\u2502\u276f>]*(?:\d+\.\s+)?(.*?)[\s\u2502]*$")
+
+
+def _install_dialog(lines):
+    rows = set(_DIALOG_ROW.match(_plain(screen_cells(ln))).group(1) for ln in lines)  # whole rows, not substrings
+    for marks, why in CLAUDE_INSTALL_DIALOGS:
+        if any(m in rows for m in marks):
+            return why
+    return None
+
+
 def input_state(screen, cx, cy):
     """Classify a captured screen (`capture-pane -p -e`) with the cursor at (cx, cy).
 
@@ -461,7 +484,12 @@ def input_state(screen, cx, cy):
     if any("-- NORMAL --" in _plain(screen_cells(ln)) for ln in lines[-8:]):
         return "busy", "vim NORMAL mode"
     if not 0 <= cy < len(lines):
-        return "busy", "cursor outside the captured screen"
+        return "busy", _install_dialog(lines) or "cursor outside the captured screen"
+    # a dialog's selected option ("❯ 1. Yes") reads like a prompt with typed text: name an install dialog there
+    if re.match(r"\s*\S\s*\d+\.\s", _plain(screen_cells(lines[cy])) + " "):
+        dlg = _install_dialog(lines)
+        if dlg:
+            return "busy", dlg
     col, left, right = 0, [], []
     for c in screen_cells(lines[cy]):
         (left if col < cx else right).append(c)
@@ -470,7 +498,7 @@ def input_state(screen, cx, cy):
     if lt not in PROMPT_GLYPHS:
         if lt[:1] in PROMPT_GLYPHS:
             return "busy", "typed text in the input"
-        return "busy", "no empty prompt at the cursor (a dialog, a menu or another screen)"
+        return "busy", _install_dialog(lines) or "no empty prompt at the cursor (a dialog, a menu or another screen)"
     if _solid(right):
         return "busy", "typed text in the input"
     for ln in lines[cy + 1:cy + 9]:  # a multi-line draft continues below the cursor row, up to the box's rule
