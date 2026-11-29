@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.14.0 (2026-11-29)
+
+AUTH makes every sign-in autonomous, and a sign-in a lane starts on its own is caught and logged.
 
 - AUTH's purpose is making every sign-in autonomous (#72): once the human's browser session has expired, the fresh-profile injector sign-in with a stored TOTP code is AUTH's default and runs on its own (heads-up, number, auth-log row); AUTH asks DECIDE only if TOTP fails. A path that still needs the human becomes an `AUTH-FIX` to ROUTE with the failing step and the log, and ROUTE puts a lane on the helper. With a stored code a helper may skip waiting on a push; the heads-up says a push is possible. Role text (all CLIs), fleet rules, auth-desk design and the helpers example.
+- Sign-ins outside AUTH (#73): `fleet auth breach --lane L [--at T] [--note N] [--url U]` logs a `signin-outside-auth` row (only the URL's scheme and host) and tells AUTH, which sends ROUTE an AUTH-FIX. `fleet auth trace` and `log` show it and `status` counts it. Every lane `fleet launch` starts, except AUTH, gets `BROWSER=bin/fleet-browser-guard`: a CLI that tries to open the human's browser opens nothing and logs a breach instead. The guard exits 0 so launchers never fall through to the default browser. `--env BROWSER=...` wins and `FLEET_BROWSER_GUARD=0` turns it off.
 
 ## v0.13.0 (2026-11-29)
 
