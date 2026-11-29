@@ -253,6 +253,7 @@ t "tick counts page targets only, agent by origin record" has "$tabs_txt" "chrom
 t "tick: no WARN at or under the default 50" hasnt "$tabs_txt" "WARN chrome tabs"
 tabs_txt=$(FLEET_CDP_URL=http://127.0.0.1:$CDPPORT FLEET_TAB_WARN=2 "$LC" tick)
 t "tick: WARN when tabs > FLEET_TAB_WARN" has "$tabs_txt" "WARN chrome tabs 3 > 2"
+t "tick: the tab WARN says to close agent-origin tabs only" has "$tabs_txt" "close only tabs you opened yourself (origin agent); never an unknown-origin tab"
 tabs_txt=$(FLEET_CDP_URL=http://127.0.0.1:$CDPPORT FLEET_TAB_WARN=3 "$LC" tick)
 t "tick: no WARN when tabs == FLEET_TAB_WARN" hasnt "$tabs_txt" "WARN chrome tabs"
 tabs_txt=$(FLEET_CDP_URL=http://127.0.0.1:$CDPPORT CDP_ARTIFACT_DIR=$T/nosuch "$LC" tick)

@@ -84,10 +84,78 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    lifts it. AUTH keeps taking asks while frozen and says why it is waiting.
 10. **Hard-to-rotate secrets stay with the human.** Account passwords and other secrets that are hard to rotate are
    typed by the human into hidden-prompt scripts they run themselves. AUTH never asks for one in a message.
-11. **Helpers by reference.** The kit ships no sign-in automation. `fleet auth helpers` prints the human's own list
+11. **Helpers by reference.** Apart from the two flows below (git-host tokens and the Claude subscription login, #77),
+   the kit ships no sign-in automation, and even those run the human's own steps where a site needs one (the git-host
+   browser and injector argv come from their config). `fleet auth helpers` prints the human's own list
    (`$FLEET_STATE/auth/helpers.json`, or `FLEET_AUTH_HELPERS`): names, paths and skills that live in their own
    config, read in place and never copied into the kit. `docs/auth-helpers.example.json` shows the shape. A command
    pasted into an ask is data, never something AUTH runs.
+
+## Git-host tokens: restore, renew, doctor (#77)
+A per-owner git-host token (GitHub CLI, one account per owner) that lapses used to need the human. Now:
+
+- `fleet auth restore git-host --host H --owner O [--ask A<n>]` (AUTH or the human) stops at the first step that works:
+  1. **cached**: the token gh already holds for O answers `GET /user` as O. No sign-in, no slot, no DECIDE line.
+  2. **browser**: the human's signed-in browser, only when it is signed in as O. The kit runs the browser step's
+     `whoami` first and `confirm` only on a match, so a session signed in as another account never mints O's token.
+  3. **injector**: the password injector's flow (sign in, TOTP, mint or refresh a scoped token).
+  4. **decide**: one DECIDE call (deduped on the question) when 1 to 3 did not bring the token back.
+  Steps 2 and 3 each run inside `begin`/`end`. After a step says it worked, the kit probes `GET /user` itself and
+  checks the active gh account did not move; the step's own word is never enough.
+- `fleet auth renew [--events]` is the expiry watch. A token that is dead, or alive with an expiry inside its window
+  (`renewDays`, default `FLEET_AUTH_RENEW_DAYS` or 3), is renewed through the same flow when AUTH or the human runs it.
+  Any other role files one `fleet auth ask` for it instead, never a second while that ask is open. The expiry comes
+  from the `github-authentication-token-expiration` header, or the mint's own report. For WATCH, add a command
+  source: `{"name": "git-host-tokens", "kind": "command", "argv": ["fleet", "auth", "renew", "--events"],
+  "timeoutSec": 120}`.
+- `fleet auth doctor [--json] [--no-keys]` (anyone): each host and owner, alive as the right login, days to expiry;
+  DEAD, WRONG-ACCOUNT, MISSING, SOON, UNKNOWN. Exit 1 on a dead, missing or wrong-account token.
+- Config: `$FLEET_STATE/auth/git-hosts.json` (the human's; `FLEET_AUTH_GIT_HOSTS` overrides), shape in
+  `docs/git-hosts.example.json`. With no file, every account `gh auth status` knows is checked, steps 2 and 3 unset.
+- Log rows: `token-check`, `token-renew`, `token-restore` (host, owner, step, result, expiry). A token is never
+  printed, logged, written to state or put in argv: it is read from gh's store into memory and sent only as the probe's
+  Authorization header. A step whose output holds anything shaped like a secret fails unread.
+- **No switch window.** The active gh account never changes, not even for a moment, because other lanes run gh at the
+  same time. A step minting for the account that is already active may use `gh auth login --with-token` (token on
+  stdin). For any other account it never uses login followed by `gh auth switch`: it writes the token where gh keeps a
+  non-active user (the keyring entry plus the users map in hosts.yml, backed up and parse-checked first), so
+  `gh auth token --user O` returns it while the active account stays put, or it fails with a reason. The kit compares
+  the active account before and after and never runs `gh auth switch` itself.
+
+### Keys a grant revoke deletes
+Revoking a GitHub CLI OAuth grant also deletes the SSH, GPG and deploy keys created through it. So:
+- `fleet auth keys git-host --host H --owner O [--json]` lists the SSH, GPG and deploy keys at risk (ids and titles
+  only, never key material).
+- `restore` and `renew` list the keys before a step runs (or use the last listing when the token is dead) and again
+  after; any that are gone get a `token-keys` row (`lost`), a `WARN keys gone since the last listing: ...` line and one
+  DECIDE call.
+- `doctor` flags every repo whose `*DEPLOY_KEY*` Actions secret has no matching deploy key (`NO-DEPLOY-KEY`, exit 1):
+  the secret's stem (`HOMEBREW_DEPLOY_KEY` -> `homebrew`) must appear in a deploy key's title, on that repo or another
+  repo of the owner (a tap). Secret names and key ids only; secret values are never read. `--no-keys` skips it.
+
+## Claude subscription login (#77)
+`fleet auth claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]` (AUTH or the human)
+signs the Claude CLI back in to the subscription with no human step, and never as the wrong account:
+1. The expected account is fixed before anything starts: `--expect-account` (the caller picks it, for example the
+   account a subscription switcher made active), else the Claude config's current `oauthAccount.emailAddress`. Its
+   organization is `--expect-org`, else the config's current `organizationUuid` when the expected email is the
+   config's own. No expected email or organization: refused, there is no "any account" login.
+2. `claude auth login --claudeai` runs on a pty the kit holds, with `ANTHROPIC_API_KEY` (and friends) unset and
+   `BROWSER` a no-op, so it prints its authorize URL. The URL's host must be on the allowlist (claude.ai, claude.com,
+   `*.claude.com`, `*.anthropic.com`; `FLEET_AUTH_CLAUDE_HOSTS` overrides); it reaches the browser step in env only.
+3. Browser step `whoami` opens the URL in the signed-in browser and reports its "Logged in as" text. The kit compares
+   it, masked (first 3 characters and the domain), with the expected email, and aborts (exit 3) before Authorize on a
+   mismatch or anything unreadable.
+4. Step `authorize`: focus emulation, a mouse move and a trusted click on Authorize; the callback code goes into a
+   0600 file in a 0700 temp dir, which the kit reads, types into the CLI's pty with a CR, and wipes. The code never
+   reaches stdout, argv or the log.
+5. After the CLI exits, the config must hold the expected email and organization, else exit 4 for the human to put
+   right. Every exit closes the consent tab, ends the CLI and removes the temp dir.
+The default step is `bin/fleet-auth-claude-cdp` (the CDP browser at `CDP_BASE`); `FLEET_AUTH_CLAUDE_DRIVER` (a JSON
+argv) or `auth/claude-login.json` `{"driver": [...]}` replaces it. It waits for a new tab's first
+`Target.targetInfoChanged` before attaching, because Vivaldi wedges a tab attached in its first milliseconds. Log
+rows: `claude-login` (step whoami/verify/login, result ok/mismatch/account-changed/failed). The wrong-account abort is
+tested only against fixture pages (`test/fixtures/claude/`), never a live wrong-account login.
 
 Who may run what (`FLEET_ROLE`; unset is the human's own shell):
 
@@ -99,6 +167,9 @@ Who may run what (`FLEET_ROLE`; unset is the human's own shell):
 | `breach` | everyone (the lane BROWSER guard runs it) |
 | `confirm` (optional, never asked for) | the human; decide with `--quote` (the human's typed words) |
 | `freeze`, `thaw` | route, decide, the human |
+| `restore git-host`, `claude-login` | auth, the human |
+| `renew` | everyone (only auth and the human renew; others file one ask) |
+| `doctor`, `keys` | everyone |
 
 ## Layout: AUTH sits in deskA, top left over ROUTE
 `deskA` = AUTH (top left, 40% of the column) over ROUTE (bottom left) | DECIDE (the whole right column).

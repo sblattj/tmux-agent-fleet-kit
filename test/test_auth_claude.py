@@ -322,19 +322,22 @@ class CdpFixtureCase(ClaudeLoginCase):
                         FLEET_AUTH_CLAUDE_DRIVER=json.dumps([os.path.join(ROOT, "bin", "fleet-auth-claude-cdp")]),
                         FAKE_CLAUDE_URL=base + "/oauth/authorize?code=true&state=fakestate123", FLEET_AUTH_CDP_WAIT="15")
         self.base = base
+        self.before = {t["id"] for t in self.pages()}
+
+    def pages(self):
+        with urllib.request.urlopen(os.environ["FLEET_TEST_CDP_BASE"].rstrip("/") + "/json/list") as r:
+            return [t for t in json.loads(r.read()) if t.get("type") == "page"]
 
     def fixture_tabs(self):
-        with urllib.request.urlopen(os.environ["FLEET_TEST_CDP_BASE"].rstrip("/") + "/json/list") as r:
-            return [t["id"] for t in json.loads(r.read()) if t.get("url", "").startswith(self.base)]
+        """Tabs this test opened: new since setUp AND on this test's own server. Never any other tab."""
+        return [t["id"] for t in self.pages() if t["id"] not in self.before and t.get("url", "").startswith(self.base)]
 
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
         try:
-            with urllib.request.urlopen(os.environ["FLEET_TEST_CDP_BASE"].rstrip("/") + "/json/list") as r:
-                for t in json.loads(r.read()):
-                    if t.get("url", "").startswith(self.base):
-                        urllib.request.urlopen(os.environ["FLEET_TEST_CDP_BASE"].rstrip("/") + "/json/close/" + t["id"])
+            for tid in self.fixture_tabs():
+                urllib.request.urlopen(os.environ["FLEET_TEST_CDP_BASE"].rstrip("/") + "/json/close/" + tid)
         except OSError:
             pass
         super().tearDown()

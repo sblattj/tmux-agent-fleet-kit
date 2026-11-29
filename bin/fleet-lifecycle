@@ -585,7 +585,7 @@ def print_chrome_tabs():
     n, agent = t
     print("chrome tabs: %d" % n if agent is None else "chrome tabs: %d (agent %d, other %d)" % (n, agent, n - agent))
     if n > warn:
-        print("WARN chrome tabs %d > %d (FLEET_TAB_WARN): close tabs you opened" % (n, warn))
+        print("WARN chrome tabs %d > %d (FLEET_TAB_WARN): close only tabs you opened yourself (origin agent); never an unknown-origin tab" % (n, warn))
 
 
 def desks_line(r):

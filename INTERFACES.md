@@ -636,7 +636,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   of `type` `page` from a read-only `GET $FLEET_CDP_URL/json/list` (default `http://127.0.0.1:9222`, 1.5 s timeout);
   A = pages with a cdp-toolkit origin record `origin-chrome-<targetId>.json` in `$CDP_ARTIFACT_DIR` (default
   `/tmp/cdp-toolkit`), B = the rest. No such directory: just `chrome tabs: N`. N > `FLEET_TAB_WARN` (default 50) adds
-  `WARN chrome tabs N > T (FLEET_TAB_WARN): close tabs you opened`. Chrome unreachable or bad JSON: `chrome tabs:
+  `WARN chrome tabs N > T (FLEET_TAB_WARN): close only tabs you opened yourself (origin agent); never an unknown-origin tab`. Chrome unreachable or bad JSON: `chrome tabs:
   unavailable`, exit status unchanged. Never opens or closes a tab.
 - `fleet park NAME [--no-compact]`: first types `/compact` (guarded: only into an empty, quiet prompt, else it
   refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s) for the CLI's
@@ -1198,6 +1198,38 @@ fleet bootstrap ...                                                             
   AUTH's inbox can't be, and the output says `not delivered`. `status` counts them (`breaches: N`).
 - `expected [--at T] [--note N] [--quote Q]` (anyone; decide needs `--quote`): logs `expected` (`when` = T), a
   prompt the human started on purpose. Not an anomaly.
+- Git-host tokens (#77, `lib/fleet_auth_githost.py`; docs/design/auth-desk.md "Git-host tokens"). Config
+  `auth/git-hosts.json` (`FLEET_AUTH_GIT_HOSTS`): `[{host, owner, renewDays?, api?, browser?: [argv], injector?:
+  [argv]}]`, argv items may use `{host}`, `{owner}`, `{action}` (docs/git-hosts.example.json); no file = every
+  account `gh auth status` knows, steps 2 and 3 unset. State `auth/git-hosts-state.json` (last check, expiry and its
+  source, key-id baseline). A token is never printed, logged, stored or put in argv.
+  - `restore git-host --host H --owner O [--ask A<n>]` (auth or unset): cached -> browser (`whoami` then `confirm`,
+    only when it reports `{"login": O}`) -> injector (`mint`) -> one deduped DECIDE call. Steps 2 and 3 run in
+    `begin`/`end`; after one says `{"ok": true}` the kit probes `GET /user` itself and fails the step if the active gh
+    account moved. Prints `OK <owner> on <host> restored via <step>: alive as <login>, expires <when>`, plus
+    `WARN keys gone since the last listing: ...` when SSH, GPG or deploy keys vanished across the step.
+  - `renew [--events]` (anyone; auth and unset renew, other roles file one `ask` per token while it is open): tokens
+    dead or inside `renewDays` (default `FLEET_AUTH_RENEW_DAYS`, 3). `--events` prints WATCH event lines for a
+    `command` source. Exit 1 when one was not renewed.
+  - `doctor [--json] [--no-keys]` (anyone): per host/owner `DEAD`, `WRONG-ACCOUNT`, `MISSING`, `SOON`, `UNKNOWN` or
+    alive with days left, gh accounts that fail to log in, and per `*DEPLOY_KEY*` Actions secret `ok`,
+    `NO-DEPLOY-KEY` or `UNKNOWN`. Exit 1 on a dead, missing or wrong-account token or a `NO-DEPLOY-KEY`.
+  - `keys git-host --host H --owner O [--json]` (anyone): the SSH, GPG and deploy keys a revoke of the token's grant
+    would delete (ids, titles, the matching secret name; never key material).
+  - Step contract: no shell, stdin closed, `GH_TOKEN` and friends removed, `FLEET_AUTH_STEP_SECS` (600); last stdout
+    line is JSON (`whoami` -> `{"login"}`, `confirm`/`mint` -> `{"ok", "login"?, "expires"?, "reason"?}`); output
+    shaped like a secret fails the step unread. Rows: `token-check`, `token-renew`, `token-restore`, `token-keys`.
+- `claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]` (auth or unset; #77,
+  `lib/fleet_auth_claude.py`): runs `claude auth login --claudeai` on a pty (API keys unset, `BROWSER` a no-op), checks
+  the authorize URL host against the allowlist (`FLEET_AUTH_CLAUDE_HOSTS`), runs the browser step `whoami` and compares
+  its "Logged in as" (masked: first 3 characters and the domain) with the expected account (default the config's
+  `oauthAccount.emailAddress`; its org `--expect-org`, else the config's `organizationUuid` for that same account,
+  else refused), then `authorize` (code via a 0600 file, never stdout), then checks the config holds the expected email
+  and org. Exit 0 ok, 1 refused or a step failed, 3 another account in the browser (nothing authorized), 4 the login
+  landed on another account or org. Prints `OK|FAIL claude login: <reason>`; `--json` adds `rc`. Step: default
+  `bin/fleet-auth-claude-cdp` (`CDP_BASE`), or `FLEET_AUTH_CLAUDE_DRIVER` (JSON argv) / `auth/claude-login.json`
+  `{"driver"}`; actions `whoami`, `authorize`, `close` (every exit after `whoami`). Paths: `FLEET_AUTH_CLAUDE` (the
+  binary), `FLEET_AUTH_CLAUDE_JSON` (the config). Row: `claude-login`.
 - Times: a bare `HH:MM` is UTC (the log's zone); yesterday's when today's is over an hour ahead. `trace` also
   searches the same clock time read as local when that differs, matches each row's `at` or `when`, and prints
   `searched <UTC|local|as given> reading: ... UTC = ... local (<zone>)` per window (text mode; `--json` stays a list).

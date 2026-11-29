@@ -17,10 +17,14 @@ Loaded by lib/fleet_auth.py (bind() hands it that module) for these verbs:
         (renewDays, default FLEET_AUTH_RENEW_DAYS or 3), is renewed through the same flow when run as AUTH or the
         human. Any other role (WATCH, a lane) files one `fleet auth ask` for it instead, never a second while that ask
         is open. --events prints one WATCH event line per token that needs work, for a WATCH `command` source.
-  fleet auth doctor [--json]
+  fleet auth doctor [--json] [--no-keys]
         anyone. Each configured host and owner: does its token answer as that login, days to expiry. Flags DEAD,
-        WRONG-ACCOUNT, MISSING, SOON and UNKNOWN, plus any gh account gh itself fails to log in. Exits 1 when any token
-        is dead, missing or answers as the wrong account.
+        WRONG-ACCOUNT, MISSING, SOON and UNKNOWN, plus any gh account gh itself fails to log in. Unless --no-keys, also
+        each repo whose *DEPLOY_KEY* Actions secret has no deploy key titled like it (NO-DEPLOY-KEY; names and ids
+        only). Exits 1 when any token is dead, missing or answers as the wrong account, or on a NO-DEPLOY-KEY.
+  fleet auth keys git-host --host H --owner O [--json]
+        anyone. The SSH, GPG and deploy keys a revoke of the token's OAuth grant would delete with it. restore and
+        renew list them before a step and again after, and log, WARN and ask DECIDE about any that are gone.
 
 Files under $FLEET_STATE/auth/:
   git-hosts.json        optional, written by the human ($FLEET_AUTH_GIT_HOSTS overrides the path):

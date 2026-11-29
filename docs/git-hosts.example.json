@@ -1,0 +1,16 @@
+[
+  {
+    "host": "github.com",
+    "owner": "<owner login>",
+    "renewDays": 3,
+    "browser": ["<your browser token helper>", "{action}", "--host", "{host}", "--account", "{owner}"],
+    "injector": ["<your password injector's token command>", "{action}", "--host", "{host}", "--account", "{owner}",
+                 "--name", "fleet-{host}-{owner}", "--kind", "classic", "--scopes", "repo,read:org,workflow,gist",
+                 "--expires-days", "30"]
+  },
+  {
+    "host": "github.com",
+    "owner": "<another owner login>",
+    "renewDays": 5
+  }
+]
