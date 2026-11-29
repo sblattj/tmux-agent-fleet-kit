@@ -55,6 +55,10 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         expiry, and every repo whose *DEPLOY_KEY* Actions secret has no
                                                         matching deploy key; exit 1 on a dead, missing or wrong-account
                                                         token or a secret with no deploy key
+  fleet auth claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]
+                                                        AUTH only: sign the Claude CLI in again with no human step, only as
+                                                        the expected account (default: the one ~/.claude.json has now) and
+                                                        its organization (lib/fleet_auth_claude.py)
   fleet auth keys git-host --host H --owner O [--json]  anyone: the SSH, GPG and deploy keys a revoke of the grant behind
                                                         the token would delete with it (ids and titles only)
 
@@ -62,7 +66,7 @@ Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
                    ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | resolved | started | number-shown | ended |
                    confirmed | push-unexpected | breach | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
-                   token-restore (those carry host, owner, step, result, expires; token-keys carries key ids and titles; never a token or key). `when` is the
+                   token-restore | claude-login (those carry host, owner, step, result, expires; token-keys carries key ids and titles; never a token or key). `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
   freeze.json      present while sign-ins are frozen ({at, by, reason})
@@ -107,6 +111,8 @@ def _load(name):
 mesh = _load("fleet_mesh")
 githost = _load("fleet_auth_githost")
 githost.bind(sys.modules[__name__])  # it uses this module's log, lock, begin/end and guards
+claude = _load("fleet_auth_claude")
+claude.bind(sys.modules[__name__])
 SLOT_SECS_DEFAULT = 900
 RESULTS = ("ok", "failed", "cancelled")
 FLOWS = ("password", "session")
@@ -910,6 +916,13 @@ def main(argv=None):
     rn.add_argument("--events", action="store_true", help="print one WATCH event line per token needing work")
     dr = sp.add_parser("doctor", help="each git-host token: answers as the right login? days to expiry")
     dr.add_argument("--no-keys", action="store_true", help="skip the *DEPLOY_KEY* secret vs deploy key check")
+    cl = sp.add_parser("claude-login", help="AUTH only: sign the Claude CLI in again as the expected account, no human step")
+    cl.add_argument("--expect-account", default="",
+                    help="the email the browser must be signed in as (default: the account the Claude config has now)")
+    cl.add_argument("--expect-org", default="",
+                    help="its organization uuid; needed when --expect-account is not the account the config has now")
+    cl.add_argument("--ask", dest="ask_id", default="", help="the ask this login serves, A<n>")
+    cl.add_argument("--json", action="store_true")
     ky = sp.add_parser("keys", help="the SSH, GPG and deploy keys a revoke of the token's grant would delete")
     ky.add_argument("kind", choices=("git-host",))
     ky.add_argument("--host", default="github.com")
@@ -1051,6 +1064,14 @@ def main(argv=None):
             if not res and not args.events:
                 print("(no git-host tokens configured or known to gh: %s)" % githost.config_path())
             return 1 if any(a.startswith("not renewed") for _, _, a in res) else 0
+        elif args.cmd == "claude-login":
+            rc, r = claude.login(ask_id=args.ask_id, expect_account=args.expect_account, expect_org=args.expect_org)
+            if args.json:
+                print(json.dumps(dict(r, rc=rc), sort_keys=True))
+            else:
+                print("%s claude login: %s" % ("OK" if rc == 0 else "FAIL", r.get("reason") or
+                                               "signed in as %s, organization as expected" % r.get("account")))
+            return rc
         elif args.cmd == "keys":
             e = githost.find_entry(args.host, args.owner)
             k = githost.keys_at_risk(e)

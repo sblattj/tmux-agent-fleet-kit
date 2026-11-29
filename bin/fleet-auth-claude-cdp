@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Default browser step for `fleet auth claude-login` (#77): drives the human's signed-in browser over its CDP port
+($CDP_BASE, default http://127.0.0.1:9222). Python stdlib only (a minimal WebSocket client below).
+
+  fleet-auth-claude-cdp whoami     open $FLEET_AUTH_CLAUDE_URL in a new tab, print {"loggedInAs": "<page text>"}
+  fleet-auth-claude-cdp authorize  in that tab: focus emulation, a mouse move, then a trusted click on Authorize;
+                                   wait for the callback page and write its code into $FLEET_AUTH_CODE_FILE (never
+                                   stdout); close the tab; print {"ok": true}
+  fleet-auth-claude-cdp close      close that tab if it is still open (the kit calls this on every exit)
+
+The tab id is kept in $FLEET_AUTH_STEP_DIR/tab between the two calls. The kit compares the account before it ever
+calls authorize; this script never decides that itself."""
+import base64
+import json
+import os
+import re
+import socket
+import struct
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+CDP = (os.environ.get("CDP_BASE") or "http://127.0.0.1:9222").rstrip("/")
+WAIT = float(os.environ.get("FLEET_AUTH_CDP_WAIT") or 45)
+
+
+def out(d):
+    print(json.dumps(d))
+    sys.exit(0 if d.get("ok", True) else 1)
+
+
+def http(path, method="GET"):
+    req = urllib.request.Request(CDP + path, method=method)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode() or "null")
+
+
+class WS:
+    """Just enough RFC 6455 for CDP: masked text frames out, unfragmented or fragmented text frames in."""
+
+    def __init__(self, url):
+        u = urllib.parse.urlsplit(url)
+        self.s = socket.create_connection((u.hostname, u.port or 80), timeout=WAIT)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (
+                            u.path + ("?" + u.query if u.query else ""), u.netloc, key)).encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            c = self.s.recv(1)
+            if not c:
+                raise OSError("websocket closed during handshake")
+            head += c
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise OSError("websocket refused: %s" % head.split(b"\r\n", 1)[0].decode(errors="replace"))
+        self.n = 0
+
+    def _recv(self, n):
+        b = b""
+        while len(b) < n:
+            c = self.s.recv(n - len(b))
+            if not c:
+                raise OSError("websocket closed")
+            b += c
+        return b
+
+    def send(self, obj):
+        data = json.dumps(obj).encode()
+        hdr = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            hdr += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        self.s.sendall(bytes(hdr) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def recv(self):
+        msg = b""
+        while True:
+            b0, b1 = self._recv(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._recv(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._recv(8))[0]
+            if b1 & 0x80:
+                m = self._recv(4)
+                payload = bytes(b ^ m[i % 4] for i, b in enumerate(self._recv(n)))
+            else:
+                payload = self._recv(n)
+            op = b0 & 0x0F
+            if op == 8:
+                raise OSError("websocket closed by the browser")
+            if op in (9, 10):
+                continue
+            msg += payload
+            if b0 & 0x80:
+                return json.loads(msg.decode("utf-8", "replace"))
+
+    def call(self, method, params=None):
+        self.n += 1
+        self.send({"id": self.n, "method": method, "params": params or {}})
+        while True:
+            m = self.recv()
+            if m.get("id") == self.n:
+                if "error" in m:
+                    raise OSError("%s: %s" % (method, m["error"].get("message")))
+                return m.get("result") or {}
+
+    def js(self, expr):
+        r = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True})
+        return (r.get("result") or {}).get("value")
+
+
+def tab_file():
+    return os.path.join(os.environ["FLEET_AUTH_STEP_DIR"], "tab")
+
+
+def connect(tid):
+    for t in http("/json/list"):
+        if t.get("id") == tid:
+            return WS(t["webSocketDebuggerUrl"])
+    raise OSError("the login tab is gone")
+
+
+SETTLE = 2.0
+
+
+def new_tab(url):
+    """Create the tab over the browser socket and attach only after its first Target.targetInfoChanged (cap SETTLE s).
+    Vivaldi wedges a tab that is attached within the first milliseconds after creation: its renderer never answers
+    again (Page.enable, Runtime.evaluate and runIfWaitingForDebugger all time out). cdp-toolkit measured and works
+    around the same thing (createSettledTarget)."""
+    b = WS(http("/json/version")["webSocketDebuggerUrl"])
+    try:
+        b.call("Target.setDiscoverTargets", {"discover": True})
+        b.n += 1
+        b.send({"id": b.n, "method": "Target.createTarget", "params": {"url": url, "background": True}})
+        tid, changed, end = "", set(), time.time() + WAIT
+        while not tid and time.time() < end:  # the event can beat the command's response
+            m = b.recv()
+            if m.get("method") == "Target.targetInfoChanged":
+                changed.add((m.get("params") or {}).get("targetInfo", {}).get("targetId"))
+            elif m.get("id") == b.n:
+                if "error" in m:
+                    raise OSError("Target.createTarget: %s" % m["error"].get("message"))
+                tid = (m.get("result") or {}).get("targetId") or ""
+        if not tid:
+            raise OSError("Target.createTarget returned no targetId")
+        b.s.settimeout(SETTLE)
+        end = time.time() + SETTLE
+        try:
+            while tid not in changed and time.time() < end:
+                m = b.recv()
+                if m.get("method") == "Target.targetInfoChanged":
+                    changed.add((m.get("params") or {}).get("targetInfo", {}).get("targetId"))
+        except (socket.timeout, TimeoutError):
+            pass  # a browser that never sends the event costs at most the cap
+        return tid
+    finally:
+        b.s.close()
+
+
+TEXT = "document.body ? document.body.innerText : ''"
+LOGGED = re.compile(r"(?:logged|signed) in as\s*:?\s*.{0,160}", re.I | re.S)
+CODE_TEXT = re.compile(r"[A-Za-z0-9_-]{20,}#[A-Za-z0-9_-]{8,}")
+
+
+def whoami():
+    url = os.environ.get("FLEET_AUTH_CLAUDE_URL") or ""
+    if not url:
+        out({"ok": False, "reason": "no FLEET_AUTH_CLAUDE_URL"})
+    tid = new_tab(url)
+    with open(tab_file(), "w") as f:
+        f.write(tid)
+    ws = connect(tid)
+    end = time.time() + WAIT
+    while time.time() < end:
+        m = LOGGED.search(ws.js(TEXT) or "")
+        if m:
+            out({"loggedInAs": " ".join(m.group(0).split())[:200]})
+        time.sleep(0.5)
+    out({"loggedInAs": "", "reason": "no 'Logged in as' on the consent page within %ds (signed out?)" % WAIT})
+
+
+BUTTON = r"""(() => {
+  const b = [...document.querySelectorAll('button, [role=button], input[type=submit]')]
+    .find(x => /^\s*(authorize|allow|approve)\s*$/i.test(x.innerText || x.value || ''));
+  if (!b) return null;
+  b.scrollIntoView({block: 'center'});
+  const r = b.getBoundingClientRect();
+  return {x: r.left + r.width / 2, y: r.top + r.height / 2, disabled: !!b.disabled};
+})()"""
+
+
+def authorize():
+    code_file = os.environ.get("FLEET_AUTH_CODE_FILE") or ""
+    if not code_file:
+        out({"ok": False, "reason": "no FLEET_AUTH_CODE_FILE"})
+    with open(tab_file()) as f:
+        tid = f.read().strip()
+    ws = connect(tid)
+    ws.call("Page.bringToFront")
+    try:
+        ws.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    except OSError:
+        pass
+    end = time.time() + WAIT
+    b = None
+    while time.time() < end:
+        b = ws.js(BUTTON)
+        if b and not b["disabled"]:
+            break
+        time.sleep(0.5)
+    if not b or b["disabled"]:
+        out({"ok": False, "reason": "no enabled Authorize button within %ds" % WAIT})
+    x, y = b["x"], b["y"]
+    ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x - 20, "y": y - 8})
+    time.sleep(0.15)
+    ws.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+    time.sleep(0.1)
+    for typ in ("mousePressed", "mouseReleased"):
+        ws.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, "button": "left", "clickCount": 1})
+    code = ""
+    end = time.time() + WAIT
+    while time.time() < end and not code:
+        time.sleep(0.5)
+        try:
+            href = ws.js("location.href") or ""
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
+            if q.get("code") and "/callback" in href:
+                code = q["code"][0] + ("#" + q["state"][0] if q.get("state") else "")
+            else:
+                m = CODE_TEXT.search(ws.js(TEXT) or "")
+                code = m.group(0) if m else ""
+        except OSError:
+            ws = connect(tid)  # the page navigated and dropped the socket
+    if not code:
+        out({"ok": False, "reason": "no callback code within %ds of Authorize" % WAIT})
+    with open(code_file, "w") as f:  # the kit created it 0600
+        f.write(code)
+    code = None
+    try:
+        http("/json/close/" + tid)
+    except Exception:
+        pass
+    out({"ok": True})
+
+
+def close():
+    try:
+        with open(tab_file()) as f:
+            http("/json/close/" + f.read().strip())
+    except Exception:
+        pass
+    out({"ok": True})
+
+
+if __name__ == "__main__":
+    action = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FLEET_AUTH_STEP_ACTION", "")
+    try:
+        {"whoami": whoami, "authorize": authorize, "close": close}[action]()
+    except KeyError:
+        out({"ok": False, "reason": "action must be whoami, authorize or close"})
+    except (OSError, ValueError) as ex:
+        out({"ok": False, "reason": "%s: %s" % (type(ex).__name__, ex)})

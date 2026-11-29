@@ -38,8 +38,14 @@ timeout of FLEET_AUTH_STEP_SECS (default 600). The last non-empty stdout line is
   browser whoami -> {"login": "<account the browser is signed in as>"}
   browser confirm, injector mint -> {"ok": true|false, "login"?, "expires"?, "name"?, "scopes"?, "reason"?}
 The step writes the new token into gh's store itself (or another sink gh reads) and never prints it: a step whose output
-holds anything shaped like a secret is discarded as failed, unread. It must leave the active gh account as it was; the
-kit fails the step if it moved and says how to put it back, and never runs `gh auth switch` itself.
+holds anything shaped like a secret is discarded as failed, unread. The active gh account must never change, not even
+for a moment, because other lanes run gh at the same time. A step writing the token for the account that is already
+active may use `gh auth login --with-token` (the token on stdin), which leaves the active account as it was. For any
+other account it must never use login followed by `gh auth switch` back. It stores the token the way gh stores a
+non-active user (the keyring entry plus the users map in hosts.yml, backed up and parse-checked first), so that
+`gh auth token --user O` returns the new token while the active account stays put. If it can't do that reliably it
+fails with a clear reason. The kit compares the active account before and after, fails the step if it moved, and
+says how to put it back. It never runs `gh auth switch` itself.
 """
 import datetime
 import json

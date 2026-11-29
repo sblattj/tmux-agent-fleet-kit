@@ -1,0 +1,364 @@
+"""Tests for `fleet auth claude-login` (#77, lib/fleet_auth_claude.py via bin/fleet-auth): the account guard before
+Authorize, the organization check after, the code never leaving the kit, and cleanup on every exit path.
+
+Every run has a temp HOME, FLEET_STATE, TMPDIR and Claude config (FLEET_AUTH_CLAUDE_JSON), a fake `claude`
+(FLEET_AUTH_CLAUDE) and a fake browser step (FLEET_AUTH_CLAUDE_DRIVER), so the real claude, the real ~/.claude.json
+and the real browser are never reached. The wrong-account abort is tested only with fixture pages.
+
+CdpFixtureCase drives the real default step (bin/fleet-auth-claude-cdp) against the fixture pages in a real browser,
+only when FLEET_TEST_CDP_BASE names a CDP port; the pages are served from 127.0.0.1 and nothing leaves the machine."""
+import glob
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FA = os.path.join(ROOT, "bin", "fleet-auth")
+FIX = os.path.join(ROOT, "test", "fixtures", "claude")
+CODE = "FAKECODE0123456789abcdefXYZ#fakestate123"
+EMAIL, ORG = "alice@example.com", "0000aaaa-1111-2222-3333-444455556666"
+
+
+def read_jsonl(p):
+    if not os.path.exists(p):
+        return []
+    with open(p) as f:
+        return [json.loads(ln) for ln in f if ln.strip()]
+
+
+def load_kit():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("fa_claude_mod", os.path.join(ROOT, "lib", "fleet_auth.py"))
+    fa = importlib.util.module_from_spec(spec)
+    sys.modules["fa_claude_mod"] = fa
+    spec.loader.exec_module(fa)
+    return fa
+
+
+class ClaudeLoginCase(unittest.TestCase):
+    def setUp(self):
+        self.t = tempfile.mkdtemp(prefix="cltest.")
+        self.d = os.path.join(self.t, "fake")
+        self.tmp = os.path.join(self.t, "tmp")
+        os.makedirs(self.d)
+        os.makedirs(self.tmp)
+        self.cfg = os.path.join(self.t, "home", ".claude.json")
+        os.makedirs(os.path.dirname(self.cfg))
+        self.write_cfg(EMAIL, ORG)
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("FLEET_", "CLAUDE_", "CDP_")) and k not in ("TMUX", "TMUX_PANE")}
+        self.env.update(HOME=os.path.join(self.t, "home"), TMPDIR=self.tmp,
+                        FLEET_STATE=os.path.join(self.t, "state"), FLEET_TMUX_SOCKET="cltest-%d" % os.getpid(),
+                        FLEET_AUTH_CLAUDE=os.path.join(FIX, "fake_claude"), FLEET_AUTH_CLAUDE_JSON=self.cfg,
+                        FLEET_AUTH_CLAUDE_DRIVER=json.dumps([os.path.join(FIX, "fake_driver")]),
+                        FAKE_CLAUDE_DIR=self.d, FAKE_CLAUDE_CODE=CODE,
+                        FAKE_PAGE="Logged in as ali***@example.com Organization: Example Org",
+                        ANTHROPIC_API_KEY="sk-ant-api03-" + "x" * 40)  # must never reach the login
+        self.outs = []
+
+    def tearDown(self):
+        shutil.rmtree(self.t, ignore_errors=True)
+
+    def write_cfg(self, email, org):
+        with open(self.cfg, "w") as f:
+            json.dump({"oauthAccount": {"emailAddress": email, "organizationUuid": org}, "other": 1}, f)
+
+    def run_fa(self, *args, role="auth", name="AUTH", **extra):
+        env = dict(self.env, FLEET_ROLE=role, FLEET_NAME=name)
+        env.update(extra)
+        p = subprocess.run([FA] + list(args), env=env, capture_output=True, text=True, timeout=120)
+        out = p.stdout + p.stderr
+        self.outs.append(out)
+        self.assertNotIn("Traceback", out)
+        return p.returncode, out
+
+    def log(self):
+        return read_jsonl(os.path.join(self.t, "state", "auth", "auth-log.jsonl"))
+
+    def rows(self, event):
+        return [r for r in self.log() if r.get("event") == event]
+
+    def driver_calls(self):
+        return [r["action"] for r in read_jsonl(os.path.join(self.d, "driver.log"))]
+
+    def claude_runs(self):
+        return read_jsonl(os.path.join(self.d, "claude.log"))
+
+    def assert_clean(self):
+        """The code is in no output, log or state file; no code file or step dir is left; no login child runs."""
+        blobs = list(self.outs)
+        for dp, _, fs in os.walk(os.path.join(self.t, "state")):
+            for fn in fs:
+                with open(os.path.join(dp, fn), errors="replace") as f:
+                    blobs.append(f.read())
+        for b in blobs:
+            self.assertNotIn(CODE.split("#")[0], b)
+            self.assertNotIn(EMAIL, b)  # only the masked form is ever logged
+        self.assertEqual(glob.glob(os.path.join(self.tmp, "fleet-claude-login.*")), [])
+        ps = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True).stdout
+        self.assertNotIn(os.path.join(FIX, "fake_claude"), ps)
+
+    # ------------------------------------------------------------ the guard
+
+    def test_signed_in_as_expected_account_logs_in_with_no_human_step(self):
+        rc, out = self.run_fa("claude-login")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("OK claude login: signed in as ali***@example.com, organization as expected", out)
+        self.assertEqual(self.driver_calls(), ["whoami", "authorize", "close"])
+        run = self.claude_runs()[0]
+        self.assertEqual(run["argv"], ["auth", "login", "--claudeai"])
+        self.assertFalse(run["apiKey"])
+        self.assertIn(run["browser"], ("/usr/bin/true", "true"))
+        self.assertTrue(run["tty"])
+        self.assertTrue(all(r["url"] and r["argv"] == [r["action"]] for r in
+                            read_jsonl(os.path.join(self.d, "driver.log"))
+                            if r["action"] != "close"))  # URL in env, never argv
+        self.assertEqual([r["flow"] for r in self.rows("started")], ["session"])
+        self.assertEqual([r["result"] for r in self.rows("ended")], ["ok"])
+        self.assertEqual(self.rows("claude-login")[-1]["result"], "ok")
+        self.assert_clean()
+
+    def test_browser_signed_in_as_another_account_aborts_before_authorize(self):
+        rc, out = self.run_fa("claude-login", FAKE_PAGE_FILE=os.path.join(FIX, "consent-other.html"))
+        self.assertEqual(rc, 3, out)
+        self.assertIn("browser is signed in as bob***@example.com, expected ali***@example.com; nothing authorized",
+                      out)
+        self.assertEqual(self.driver_calls(), ["whoami", "close"])  # Authorize never clicked
+        with open(self.cfg) as f:
+            self.assertEqual(json.load(f)["oauthAccount"], {"emailAddress": EMAIL, "organizationUuid": ORG})
+        self.assertEqual(self.rows("claude-login")[-1]["result"], "mismatch")
+        self.assertEqual([r["result"] for r in self.rows("ended")], ["failed"])
+        self.assert_clean()
+
+    def test_same_prefix_other_domain_is_a_mismatch(self):
+        rc, out = self.run_fa("claude-login", FAKE_PAGE="Logged in as ali***@example.org")
+        self.assertEqual(rc, 3, out)
+        self.assertEqual(self.driver_calls(), ["whoami", "close"])
+
+    def test_signed_out_page_is_a_mismatch(self):
+        rc, out = self.run_fa("claude-login", FAKE_PAGE_FILE=os.path.join(FIX, "signin.html"))
+        self.assertEqual(rc, 3, out)
+        self.assertIn("no readable 'Logged in as'", out)
+        self.assertEqual(self.driver_calls(), ["whoami", "close"])
+        self.assert_clean()
+
+    def test_page_hiding_the_first_characters_is_a_mismatch(self):
+        rc, out = self.run_fa("claude-login", FAKE_PAGE="Logged in as a***@example.com")
+        self.assertEqual(rc, 3, out)
+        self.assertEqual(self.driver_calls(), ["whoami", "close"])
+
+    def test_organization_changed_after_login_fails(self):
+        rc, out = self.run_fa("claude-login", FAKE_CLAUDE_NEW_ORG="9999ffff-0000-0000-0000-000000000000")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("in another organization", out)
+        self.assertEqual(self.rows("claude-login")[-1]["result"], "account-changed")
+        self.assertEqual([r["result"] for r in self.rows("ended")], ["failed"])
+        self.assert_clean()
+
+    def test_email_changed_after_login_fails(self):
+        rc, out = self.run_fa("claude-login", FAKE_CLAUDE_NEW_EMAIL="mallory@example.net")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("as mal***@example.net", out)
+
+    # ------------------------------------------------------------ --expect-account (the caller picks the account)
+
+    BOB, BOB_ORG = "bob@example.com", "bbbb0000-1111-2222-3333-444455556666"
+
+    def test_expected_account_other_than_the_config_logs_in_as_it(self):
+        rc, out = self.run_fa("claude-login", "--expect-account", self.BOB, "--expect-org", self.BOB_ORG,
+                              FAKE_PAGE_FILE=os.path.join(FIX, "consent-other.html"),
+                              FAKE_CLAUDE_NEW_EMAIL=self.BOB, FAKE_CLAUDE_NEW_ORG=self.BOB_ORG)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("signed in as bob***@example.com, organization as expected", out)
+        self.assertEqual(self.driver_calls(), ["whoami", "authorize", "close"])
+
+    def test_expected_account_but_browser_on_the_config_account_aborts(self):
+        rc, out = self.run_fa("claude-login", "--expect-account", self.BOB, "--expect-org", self.BOB_ORG)
+        self.assertEqual(rc, 3, out)
+        self.assertIn("signed in as ali***@example.com, expected bob***@example.com", out)
+        self.assertEqual(self.driver_calls(), ["whoami", "close"])
+        self.assert_clean()
+
+    def test_expected_account_lands_in_another_org_fails(self):
+        rc, out = self.run_fa("claude-login", "--expect-account", self.BOB, "--expect-org", self.BOB_ORG,
+                              FAKE_PAGE_FILE=os.path.join(FIX, "consent-other.html"),
+                              FAKE_CLAUDE_NEW_EMAIL=self.BOB, FAKE_CLAUDE_NEW_ORG=ORG)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("in another organization", out)
+
+    def test_expected_account_with_no_org_refuses_before_anything_starts(self):
+        rc, out = self.run_fa("claude-login", "--expect-account", self.BOB)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("pass --expect-org", out)
+        self.assertEqual(self.claude_runs(), [])
+        self.assertEqual(self.rows("started"), [])
+
+    def test_expected_account_that_is_the_config_one_uses_its_org(self):
+        rc, out = self.run_fa("claude-login", "--expect-account", "Alice@Example.com")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_fa("claude-login", "--expect-account", "Alice@Example.com",
+                              FAKE_CLAUDE_NEW_ORG="9999ffff-0000-0000-0000-000000000000")
+        self.assertEqual(rc, 4, out)
+
+    def test_expected_account_must_be_a_full_address(self):
+        for bad in ("bob", "bob***@example.com", "b\u2022\u2022@example.com"):
+            rc, out = self.run_fa("claude-login", "--expect-account", bad, "--expect-org", self.BOB_ORG)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("must be a full email address", out)
+        self.assertEqual(self.claude_runs(), [])
+
+    def test_no_recorded_account_refuses_before_anything_starts(self):
+        with open(self.cfg, "w") as f:
+            json.dump({"oauthAccount": {"emailAddress": EMAIL}}, f)
+        rc, out = self.run_fa("claude-login")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("refusing", out)
+        self.assertEqual(self.claude_runs(), [])
+        self.assertEqual(self.rows("started"), [])
+
+    def test_only_auth_or_the_human_logs_in(self):
+        rc, out = self.run_fa("claude-login", role="worker", name="W1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("only AUTH runs sign-ins", out)
+        self.assertEqual(self.claude_runs(), [])
+
+    def test_frozen_sign_ins_stop_it(self):
+        rc, out = self.run_fa("freeze", "--reason", "incident", role="route", name="ROUTE")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_fa("claude-login")
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(self.claude_runs(), [])
+
+    def test_authorize_url_off_the_allowlist_is_refused(self):
+        rc, out = self.run_fa("claude-login", FAKE_CLAUDE_URL="https://claude.ai.example.net/oauth/authorize?state=x")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not on the allowlist", out)
+        self.assertEqual(self.driver_calls(), [])
+        self.assert_clean()
+
+    def test_step_that_prints_the_code_is_discarded(self):
+        rc, out = self.run_fa("claude-login", FAKE_DRIVER_MODE="leak")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("looked like a secret", out)
+        self.assert_clean()
+
+    def test_authorize_failure_cleans_up(self):
+        rc, out = self.run_fa("claude-login", FAKE_DRIVER_MODE="fail")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("authorize: no Authorize button", out)
+        self.assert_clean()
+
+    def test_wrong_code_fails(self):
+        rc, out = self.run_fa("claude-login", FAKE_DRIVER_CODE="SOMEOTHERCODE0123456789#zz")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("claude auth login exited 1", out)
+
+    # ------------------------------------------------------------ the kit's own parser on the fixture pages
+
+    def test_parse_logged_in_on_fixture_pages(self):
+        c = load_kit().claude
+
+        def page(fn):
+            with open(os.path.join(FIX, fn)) as f:
+                return re.sub(r"<[^>]+>", " ", f.read())
+        self.assertEqual(c.parse_logged_in(page("consent-match.html")), ("ali", "example.com"))
+        self.assertTrue(c.matches(c.parse_logged_in(page("consent-match.html")), EMAIL))
+        self.assertFalse(c.matches(c.parse_logged_in(page("consent-other.html")), EMAIL))
+        self.assertIsNone(c.parse_logged_in(page("signin.html")))
+        self.assertIsNone(c.parse_logged_in("Logged in as a•••@example.com"))
+        self.assertEqual(c.parse_logged_in("Signed in as: Alice@Example.COM"), ("ali", "example.com"))
+        self.assertFalse(c.matches(None, EMAIL))
+        self.assertFalse(c.matches(("al", "example.com"), "al@example.com"))
+        self.assertEqual(c.mask(EMAIL), "ali***@example.com")
+        self.assertTrue(c.url_ok("https://claude.ai/oauth/authorize?x=1"))
+        self.assertTrue(c.url_ok("https://platform.claude.com/oauth/authorize?x=1"))
+        self.assertFalse(c.url_ok("https://claude.ai.evil.example/oauth/authorize"))
+        self.assertFalse(c.url_ok("http://claude.ai/oauth/authorize"))
+        self.assertFalse(c.url_ok("http://127.0.0.1:9/oauth/authorize"))
+
+
+@unittest.skipUnless(os.environ.get("FLEET_TEST_CDP_BASE"), "set FLEET_TEST_CDP_BASE to a browser's CDP port")
+class CdpFixtureCase(ClaudeLoginCase):
+    """The real default step against fixture consent pages in a real browser."""
+
+    def setUp(self):
+        super().setUp()
+        hits = self.hits = []
+
+        class H(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path.split("?")[0])
+                if self.path.startswith("/oauth/authorize"):
+                    name = "consent-other.html" if "other=1" in self.path else "consent-match.html"
+                elif self.path.startswith("/oauth/code/callback"):
+                    name = None
+                else:
+                    self.send_error(404)
+                    return
+                body = b"<html><body>Authorization code copied</body></html>"
+                if name:
+                    with open(os.path.join(FIX, name), "rb") as f:
+                        body = f.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        self.env.update(CDP_BASE=os.environ["FLEET_TEST_CDP_BASE"], FLEET_AUTH_CLAUDE_HOSTS="127.0.0.1",
+                        FLEET_AUTH_CLAUDE_DRIVER=json.dumps([os.path.join(ROOT, "bin", "fleet-auth-claude-cdp")]),
+                        FAKE_CLAUDE_URL=base + "/oauth/authorize?code=true&state=fakestate123", FLEET_AUTH_CDP_WAIT="15")
+        self.base = base
+
+    def fixture_tabs(self):
+        with urllib.request.urlopen(os.environ["FLEET_TEST_CDP_BASE"].rstrip("/") + "/json/list") as r:
+            return [t["id"] for t in json.loads(r.read()) if t.get("url", "").startswith(self.base)]
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        try:
+            with urllib.request.urlopen(os.environ["FLEET_TEST_CDP_BASE"].rstrip("/") + "/json/list") as r:
+                for t in json.loads(r.read()):
+                    if t.get("url", "").startswith(self.base):
+                        urllib.request.urlopen(os.environ["FLEET_TEST_CDP_BASE"].rstrip("/") + "/json/close/" + t["id"])
+        except OSError:
+            pass
+        super().tearDown()
+
+    def test_real_step_matching_page_clicks_authorize_and_passes_the_code(self):
+        rc, out = self.run_fa("claude-login")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("/oauth/code/callback", self.hits)
+        self.assertEqual(self.fixture_tabs(), [])
+        self.assert_clean()
+
+    def test_real_step_other_account_page_never_clicks_authorize(self):
+        rc, out = self.run_fa("claude-login", FAKE_CLAUDE_URL=self.base + "/oauth/authorize?other=1&state=fakestate123")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("bob***@example.com", out)
+        self.assertNotIn("/oauth/code/callback", self.hits)
+        self.assertEqual(self.fixture_tabs(), [])  # the aborted consent page was closed
+        self.assert_clean()
+
+    # the fake-driver cases above add nothing here
+    for _n in [n for n in dir(ClaudeLoginCase) if n.startswith("test_")]:
+        locals()[_n] = None
+    del _n
+
+
+if __name__ == "__main__":
+    unittest.main()
