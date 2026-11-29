@@ -661,5 +661,53 @@ class TestBreach(AuthCase):
         self.assertEqual(self.log()[-1]["lane"], "W9")
 
 
+class TestResolveAsk(AuthCase):
+    """An ask fixed without a sign-in (a cached token came back, a helper got repaired) closes with resolve, not end."""
+
+    def ask_w1(self):
+        self.ok("ask", "--what", "git host token broken", role="worker", name="W1")
+        return "A1"
+
+    def test_end_refuses_an_ask_but_resolve_closes_it(self):
+        rid = self.ask_w1()
+        self.assertIn("no started sign-in", self.refused("end", rid, "--result", "ok", role="auth", name="AUTH"))
+        out = self.ok("resolve", rid, "--note", "cached token restored by a helper", role="auth", name="AUTH")
+        self.assertIn("OK %s resolved without a sign-in: git host token broken" % rid, out)
+        r = self.log()[-1]
+        self.assertEqual((r["id"], r["event"], r["by"], r["for"]), (rid, "resolved", "AUTH", "W1"))
+        self.assertEqual(r["note"], "cached token restored by a helper")
+        self.assertEqual(self.status()["openAsks"], [])
+        self.assertIn("open asks: 0", self.ok("status"))
+
+    def test_resolve_tells_the_asking_lane_and_not_decide(self):
+        rid = self.ask_w1()
+        self.ok("resolve", rid, "--note", "fixed", role="auth", name="AUTH")
+        self.assertIn("AUTH %s resolved: git host token broken (fixed)" % rid, json.dumps(self.inbox("W1")))
+        self.assertEqual(self.inbox("DECIDE"), [], "no sign-in ran, so DECIDE gets no line")
+        self.assertNotIn(rid, self.status()["verdicts"], "an ask is not a sign-in and gets no verdict")
+
+    def test_resolve_needs_a_note_and_an_open_ask(self):
+        rid = self.ask_w1()
+        rc, out = self.run_fa("resolve", rid, role="auth", name="AUTH")
+        self.assertNotEqual(rc, 0, out)
+        self.refused("resolve", rid, "--note", "  ", role="auth", name="AUTH")
+        self.assertIn("no ask A9", self.refused("resolve", "A9", "--note", "x", role="auth", name="AUTH"))
+        self.ok("resolve", rid, "--note", "fixed", role="auth", name="AUTH")
+        self.assertIn("already resolved", self.refused("resolve", rid, "--note", "again", role="auth", name="AUTH"))
+
+    def test_resolve_refused_for_an_ask_a_sign_in_served(self):
+        rid = self.ask_w1()
+        self.ok("begin", "--what", "token", "--ask", rid, role="auth", name="AUTH")
+        out = self.refused("resolve", rid, "--note", "x", role="auth", name="AUTH")
+        self.assertIn("fleet auth end", out)
+
+    def test_only_auth_or_human_resolves_and_secrets_refused(self):
+        rid = self.ask_w1()
+        self.assertIn("fleet auth ask", self.refused("resolve", rid, "--note", "x", role="worker", name="W2"))
+        self.refused("resolve", rid, "--note", "token " + TOKEN, role="auth", name="AUTH")
+        self.assertNotIn(TOKEN, json.dumps(self.log()))
+        self.ok("resolve", rid, "--note", "the human fixed it", name="")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,9 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         tells DECIDE
   fleet auth end A<n> --result ok|failed|cancelled [--note N]
                                                         AUTH only: log the result, free the slot, tell the asking lane
+  fleet auth resolve A<n> --note N                      AUTH only: close an open ask that was fixed with no sign-in
+                                                        (a cached token came back, a helper was repaired). Logs
+                                                        `resolved`, tells the asking lane; DECIDE gets nothing
   fleet auth unexpected-push [--at TIME] [--signin A<n>] [--note N] [--quote Q]
                                                         anyone: a push or number prompt that no heads-up announced,
                                                         now or after the fact. Logs `push-unexpected` with the rows near
@@ -45,7 +48,7 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
 
 Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
-                   ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | started | number-shown | ended |
+                   ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | resolved | started | number-shown | ended |
                    confirmed | push-unexpected | breach | expected | slot-broken | freeze | thaw. `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
@@ -436,7 +439,10 @@ def end(rid, result, note=""):
         rows = read_log()
         started = [r for r in rows if r.get("id") == rid and r.get("event") == "started"]
         if not started:
-            raise Refused("no started sign-in %s in the auth log" % rid)
+            hint = ""
+            if any(r.get("id") == rid and r.get("event") == "requested" for r in rows):
+                hint = "; %s is an ask: one fixed with no sign-in closes with fleet auth resolve %s --note N" % (rid, rid)
+            raise Refused("no started sign-in %s in the auth log%s" % (rid, hint))
         if any(r.get("id") == rid and r.get("event") == "ended" for r in rows):
             raise Refused("sign-in %s already ended" % rid)
         st = started[-1]
@@ -455,6 +461,39 @@ def end(rid, result, note=""):
             mesh._check_name(lane)
             res = mesh.deliver(me(), lane, "AUTH %s %s: %s%s" % (
                 rid, result, st.get("what"), (" (%s)" % note) if note else ""))
+        except (OSError, ValueError):
+            res = None
+    return row, res
+
+
+def resolve(rid, note):
+    """AUTH: close an open ask that was fixed with no sign-in. A `resolved` row (the ask's id), the asking lane told.
+    No sign-in ran, so DECIDE gets nothing and the ask gets no verdict. An ask a sign-in served closes with end."""
+    _guard_signin("resolve an ask")
+    note = _clean("note", note)
+    if not note:
+        raise Refused("--note is empty: say how it was fixed")
+    with _Locked():
+        rows = read_log()
+        asked = [r for r in rows if r.get("id") == rid and r.get("event") == "requested"]
+        if not asked:
+            raise Refused("no ask %s in the auth log" % rid)
+        if any(r.get("id") == rid and r.get("event") == "resolved" for r in rows):
+            raise Refused("ask %s already resolved" % rid)
+        served = [r.get("id") for r in rows if r.get("event") == "started" and r.get("ask") == rid]
+        if served:
+            raise Refused("ask %s was served by sign-in %s; close that with fleet auth end %s" % (
+                rid, served[-1], served[-1]))
+        a = asked[-1]
+        row = {"id": rid, "at": now_iso(), "event": "resolved", "by": me(), "for": a.get("by"), "what": a.get("what"),
+               "note": note}
+        _append(row)
+    res = None
+    lane = a.get("by") or ""
+    if lane and lane not in ("human", me()):
+        try:
+            mesh._check_name(lane)
+            res = mesh.deliver(me(), lane, "AUTH %s resolved: %s (%s)" % (rid, a.get("what"), note))
         except (OSError, ValueError):
             res = None
     return row, res
@@ -700,6 +739,7 @@ def verdicts(rows=None):
 def open_asks(rows=None):
     rows = read_log() if rows is None else rows
     served = set(r.get("ask") for r in rows if r.get("event") == "started" and r.get("ask"))
+    served.update(r.get("id") for r in rows if r.get("event") == "resolved")
     return [r for r in rows if r.get("event") == "requested" and r.get("id") not in served]
 
 
@@ -807,6 +847,9 @@ def main(argv=None):
     e.add_argument("id")
     e.add_argument("--result", required=True, choices=RESULTS)
     e.add_argument("--note", default="")
+    rs = sp.add_parser("resolve", help="AUTH only: close an open ask fixed with no sign-in, tell the asking lane")
+    rs.add_argument("id")
+    rs.add_argument("--note", required=True, help="how it was fixed")
     u = sp.add_parser("unexpected-push", help="a push or number prompt no heads-up announced: log it, tell DECIDE")
     u.add_argument("--at", default="", help="when it reached the phone (ISO or HH:MM; default now)")
     u.add_argument("--signin", default="", help="the sign-in it belongs to, A<n> (also found from --at)")
@@ -869,6 +912,11 @@ def main(argv=None):
         elif args.cmd == "end":
             row, res = end(args.id, args.result, args.note)
             print("OK %s %s: %s" % (row["id"], row["result"], row["what"]))
+            if res:
+                print("told %s: %s" % (row["for"], res))
+        elif args.cmd == "resolve":
+            row, res = resolve(args.id, args.note)
+            print("OK %s resolved without a sign-in: %s" % (row["id"], row["what"]))
             if res:
                 print("told %s: %s" % (row["for"], res))
         elif args.cmd == "unexpected-push":

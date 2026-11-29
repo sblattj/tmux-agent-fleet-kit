@@ -37,12 +37,15 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    once, so a prompt on their phone or screen is never a surprise. `--flow session` (reuse a browser session that is
    already signed in, for example to confirm a device code) is preferred: it usually raises no MFA prompt at all. A
    fresh password sign-in (`--flow password`, the default) is the fallback.
-5. **Append-only auth log.** Every ask, begin, number shown, end, confirm, anomaly, freeze and thaw is one JSON line in
+5. **Append-only auth log.** Every ask, resolve, begin, number shown, end, confirm, anomaly, freeze and thaw is one JSON line in
    `$FLEET_STATE/auth/auth-log.jsonl`, with an id `A<n>`. Nothing rewrites it. Text that looks like a secret is refused
    before it is written. `fleet auth trace <time>` lists the rows around a moment, so a surprise MFA prompt can be
    tied to the lane that asked for it. A bare `HH:MM` there is UTC, the log's zone; the same clock time read as local
    is searched too, and each window is printed in UTC and local (v0.14.0, #71: reading it as local alone gave a
    false "did not come from AUTH" on a host west of UTC).
+5a. **An ask can close with no sign-in.** When an ask is fixed some other way (a cached token came back, a helper
+   lane repaired the path), AUTH runs `fleet auth resolve A<n> --note N`: a `resolved` row, the asking lane told, the
+   ask gone from `status`. No sign-in ran, so DECIDE gets nothing. `end` stays for sign-ins AUTH began (v0.16.0).
 6. **Numbers, big and logged.** The moment a sign-in page shows a number to match, AUTH runs `fleet auth number NN`:
    the number prints as a block banner in AUTH's pane, which sits right beside DECIDE so the human reads it while
    their phone asks for it, and a `number-shown` row (time, sign-in, who asked) goes in the log. Every number shown

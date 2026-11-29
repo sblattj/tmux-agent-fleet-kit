@@ -1174,6 +1174,11 @@ fleet bootstrap ...                                                             
   `number-shown` (id, at, for, match), sends DECIDE `AUTH A<n>: match NN now (...)`. Refused with no open sign-in.
 - `end A<n> --result ok|failed|cancelled [--note N]` (auth or unset): logs `ended`, frees the slot, tells the lane.
   `ok` is `assumed-expected` (v0.15.0, #74): the lane is told `AUTH A<n> ok: <what>`, and nothing goes to DECIDE.
+  On an ask id it is refused with a pointer to `resolve`.
+- `resolve A<n> --note N` (auth or unset; v0.16.0): closes an open ask fixed with no sign-in. Logs `resolved` (the
+  ask's id, `for` = the asking lane, `note` required), drops it from `openAsks`, tells the lane `AUTH A<n> resolved:
+  <what> (<note>)`. Nothing goes to DECIDE and no verdict is added. Refused for an unknown ask, one already resolved,
+  or one a `begin --ask` served (close that sign-in with `end`). Prints `OK A<n> resolved without a sign-in: <what>`.
 - `unexpected-push [--at TIME] [--signin A<n>] [--note N] [--quote Q]` (anyone; decide needs `--quote`): logs
   `push-unexpected` with `near` (the rows within 10 min of TIME) and `signins` (v0.15.0, #74: every sign-in whose
   started..ended span, widened by 300 s each side, covers TIME under its UTC or local reading, plus `--signin`; an

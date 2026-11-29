@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.16.0 (2026-11-29)
+
+AUTH can close an ask that got fixed without a sign-in (#76).
+
+- Fixes #76: an ask fixed some other way (a cached token came back, a helper lane repaired the path) could not be closed. `fleet auth end A<n>` only knows sign-ins, so it failed with `FAIL no started sign-in A<n>` and the ask stayed under `open asks` forever. New `fleet auth resolve A<n> --note "<how it was fixed>"` (AUTH or the human's shell): logs a `resolved` row with the ask's id, drops it from `openAsks`, and tells the asking lane `AUTH A<n> resolved: <what> (<note>)`. DECIDE gets nothing and no verdict is added, since no sign-in ran. It is refused for an unknown ask, one already resolved, one a `begin --ask` served (close that with `end`), an empty note or a note that looks like a secret.
+- `end` on an ask id now names `resolve` in its refusal.
+- AUTH role text (Claude and Codex), the auth-desk design (rule 5a) and INTERFACES say the same.
+- Tests: `test/test_auth.py` adds 5 (red before the change, 62 green after).
+
 ## v0.15.1 (2026-11-29)
 
 A lane whose goal is met no longer loops on the stop hook over the form of its gate line (#75).
