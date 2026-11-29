@@ -229,8 +229,10 @@ def cmd_condition(args):
     met = ['(1) the output of `%s` with its first line OK, run after the last edit to the goal file' % chk]
     n = 2
     if gates:
-        met.append('(%d) the main session printing the lines %s, one per gates key, each right after the check '
-                   'output it summarizes' % (n, ', '.join('GATE %s PASS' % g for g in gates)))
+        met.append('(%d) one line per gates key (%s) after that OK check output, in any of these forms: the '
+                   'session\'s own text, the output of the check command itself, or the output of any later command '
+                   '(an echo counts); a gate line seen only before that check, or only inside this condition, hook '
+                   'feedback or a peer message, does not count' % (n, ', '.join('GATE %s PASS' % g for g in gates)))
         n += 1
     if report:
         met.append('(%d) a message to %s with the deliverable paths, the gate lines and the openCalls list' % (n, report))

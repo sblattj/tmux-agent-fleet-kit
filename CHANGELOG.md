@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.15.1 (2026-11-29)
+
+A lane whose goal is met no longer loops on the stop hook over the form of its gate line (#75).
+
+- Fixes #75: the `fleet-goal condition` gate criterion said "the main session printing the lines GATE <id> PASS ... each right after the check output it summarizes". The /goal judge read that as one exact form and rejected every form a lane tried: the gate line from the same command as the check, as text after a standalone check, and from a separate echo. It then refused the lane's `GOAL HALT`, so a finished lane kept looping. The criterion now names what counts: one line per gates key after the last OK check output, as the session's own text, in the check command's own output or in any later command's output (an echo counts). A gate line seen only before that check, or only quoted inside the condition, hook feedback or a peer message, does not count.
+- The README, `launching-a-goal-lane` and `running-the-decisions-desk` say the same. The desk skill printed its gate line before the check output; the order is now check first, then gate line.
+- Tests: `test/test_goal.sh` adds 7 wording asserts (red on the v0.15.0 wording, green now). The new opt-in `FLEET_LIVE_GOAL=1 test/test_goal_judge_live.sh` drives the real /goal judge headless: the three forms are met on the first verdict, and an echoed gate line with a failing check is rejected. On a short transcript the v0.15.0 wording also passes the three forms; the loop showed up on long transcripts with repeated hook feedback, which the live probe does not reproduce.
+
 ## v0.15.0 (2026-11-29)
 
 AUTH stops asking the human to confirm each sign-in; a prompt they can't place is flagged after the fact (#74).

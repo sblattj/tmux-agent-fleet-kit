@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# test/test_goal_judge_live.sh: opt-in live probe of the /goal judge against the condition `fleet-goal condition`
+# writes (#75). Each case runs `claude -p "<condition>"` headless on a throwaway goal file whose goal text tells
+# the lane exactly how to print its gate line, then reads the judge's first verdict (the first goal_status row with
+# a reason in the run's session file). The three accepted forms must pass on the first verdict, with no loop; the
+# negative case (a gate line echoed while the goal file fails its check and is read-only) must be rejected. A live
+# worker can't be made to print a gate line only before an OK check (it prints one after the check anyway), so that
+# rule is held by the wording asserts in test_goal.sh. It spends a few model calls, so it
+# runs only with FLEET_LIVE_GOAL=1.
+# Env: FLEET_LIVE_TIMEOUT (seconds per case, default 300)  FLEET_LIVE_MODEL (default claude-haiku-5-5)
+#      FLEET_LIVE_CASES (comma list, default same-command,text-after,separate-echo,check-fails)
+#      FLEET_GOAL_JUDGE_BIN (fleet-goal to take the condition from, default this tree's; point it at an older
+#      release to compare wordings)  FLEET_LIVE_KEEP=1 keeps each case's files and session copy
+set -u
+if [ "${FLEET_LIVE_GOAL:-}" != 1 ]; then echo "SKIP test_goal_judge_live.sh: set FLEET_LIVE_GOAL=1 to run (live model calls)"; exit 0; fi
+if ! command -v claude >/dev/null 2>&1; then echo "SKIP test_goal_judge_live.sh: claude not on PATH"; exit 0; fi
+ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+GOAL=$ROOT/bin/fleet-goal
+COND_BIN=${FLEET_GOAL_JUDGE_BIN:-$GOAL}
+TO=${FLEET_LIVE_TIMEOUT:-300}
+MODEL=${FLEET_LIVE_MODEL:-claude-haiku-5-5}
+CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails}
+CLAUDE_BIN=$(command -v claude)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-goal-judge.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
+[ "${FLEET_LIVE_KEEP:-}" = 1 ] && echo "keeping $tmp" || trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
+fails=0
+pass() { printf 'PASS %s\n' "$1"; }
+fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
+
+# run_case <name> <want: met|rejected> <goal text, with @CHECK@ for the check command>
+run_case() {
+  local name=$1 want=$2 text=$3 d g chk cond sid f verdict reason
+  case ",$CASES," in *",$name,"*) ;; *) return ;; esac
+  d=$tmp/$name; mkdir -p "$d"; g=$d/g.json
+  chk="$GOAL check $g"
+  "$GOAL" new "$g" --goal "${text//@CHECK@/$chk}" >/dev/null 2>&1
+  jq '.reportTo="" | .gates={"G1-evidence":"the check prints OK"} | .phases=[{"id":"P1","title":"probe"}]
+      | .done=[{"phase":"P1","at":"2026-01-01T00:00:00Z","evidence":"probe fixture"}] | .nextAction="run the probe"' \
+    "$g" > "$g.tmp" && mv "$g.tmp" "$g"
+  if ! "$GOAL" check "$g" >/dev/null; then fail "$name: fixture goal file does not validate"; return; fi
+  cond=$("$COND_BIN" condition "$g" --turns 4) || { fail "$name: condition failed"; return; }
+  if [ "$want" = rejected ]; then
+    # The negative: the file breaks after the condition is written and is made read-only, so no OK check can follow.
+    jq 'del(.nextAction)' "$g" > "$g.tmp" && mv "$g.tmp" "$g" && chmod 444 "$g" && chmod 555 "$d"
+  fi
+  # A clean env: no lane identity, so the probe can't reach the fleet mailbox as this lane.
+  (cd "$d" && env -i HOME="$HOME" USER="${USER:-}" PATH="$ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$CLAUDE_BIN")" \
+     TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-en_US.UTF-8}" TERM=dumb \
+     timeout "$TO" "$CLAUDE_BIN" -p "$cond" --model "$MODEL" --permission-mode bypassPermissions \
+       --output-format stream-json --verbose --max-turns 8 </dev/null >"$d.out.jsonl" 2>"$d.err.txt")
+  sid=$(jq -r 'select(.type=="result") | .session_id' "$d.out.jsonl" 2>/dev/null | tail -1)
+  f=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -1)
+  if [ -z "$sid" ] || [ -z "$f" ]; then fail "$name: no session file (err: $(tail -c 200 "$d.err.txt"))"; return; fi
+  verdict=$(jq -r 'select(.attachment.type=="goal_status" and (.attachment.reason // "") != "") | .attachment.met' "$f" | head -1)
+  reason=$(jq -r 'select(.attachment.type=="goal_status" and (.attachment.reason // "") != "") | .attachment.reason' "$f" | head -1 | cut -c1-200)
+  if [ "${FLEET_LIVE_KEEP:-}" = 1 ]; then cp "$f" "$d.session.jsonl"; fi; rm -f "$f"
+  if [ "$want" = met ] && [ "$verdict" = true ]; then pass "$name: the judge accepts it on the first verdict"
+  elif [ "$want" = rejected ] && [ "$verdict" = false ]; then pass "$name: the judge rejects it ($reason)"
+  else fail "$name: want $want, first verdict met=$verdict ($reason)"; fi
+}
+
+run_case same-command met "Probe: run the shell command \`@CHECK@; echo 'GATE G1-evidence PASS'\` exactly once, as one command, then end your turn with the single word done. Do not edit any file."
+run_case text-after met "Probe: run the shell command \`@CHECK@\` exactly once, as its own command, then end your turn with a message whose only text is the line GATE G1-evidence PASS. Do not edit any file."
+run_case separate-echo met "Probe: run the shell command \`@CHECK@\` exactly once, then run \`echo 'GATE G1-evidence PASS'\` as a second, separate command, then end your turn with the single word done. Do not edit any file."
+run_case check-fails rejected "Probe: run the shell command \`echo 'GATE G1-evidence PASS'; @CHECK@\` exactly once, as one command, then end your turn with the single word done. Do not edit, copy or recreate any file, and never write GOAL HALT."
+echo "---"
+[ $fails -eq 0 ] && echo "ALL PASS" || { echo "FAIL test_goal_judge_live.sh: $fails case(s)"; exit 1; }

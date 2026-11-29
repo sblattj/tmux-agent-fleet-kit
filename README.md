@@ -269,7 +269,7 @@ fleet-goal new <goal.json> --goal "<text>" [--report-to NAME]
 fleet-goal check <goal.json>        first line OK or FAIL <path>: <why>; exit 0/1
 fleet-goal condition <goal.json> [--report-to NAME] [--turns N]
 ```
-`check` needs `goal` (a string, or an object with a non-empty `title` or `objective`), `phases[{id}]` (`title` optional), `nextAction`, `done[]`, `openCalls[{id,question,status}]` (calls waiting on DECIDE, each carrying its Q id; a file that still uses the legacy name `openForHuman` is read as is, one of the two per file), `decisions[{id,decision}]`, and ISO-8601 `at` stamps where present. `condition` prints a `/goal` line under 4000 characters that names the file, says the file wins, requires one `GATE <id> PASS` line per `gates` key plus the `fleet-goal check` OK line after the last edit, has a `GOAL HALT: <reason>` exit, a turn bound, and ends the turn when only `openCalls` items remain. A FAIL line names the field and what is missing (`phases[0]: missing id`, `openCalls[2]: missing status`).
+`check` needs `goal` (a string, or an object with a non-empty `title` or `objective`), `phases[{id}]` (`title` optional), `nextAction`, `done[]`, `openCalls[{id,question,status}]` (calls waiting on DECIDE, each carrying its Q id; a file that still uses the legacy name `openForHuman` is read as is, one of the two per file), `decisions[{id,decision}]`, and ISO-8601 `at` stamps where present. `condition` prints a `/goal` line under 4000 characters that names the file, says the file wins, requires the `fleet-goal check` OK line after the last edit and, after it, one `GATE <id> PASS` line per `gates` key (the session's own text, the check command's own output or any later command's output all count; a gate line only before that check, or only quoted in the condition, hook feedback or a peer message, does not), has a `GOAL HALT: <reason>` exit, a turn bound, and ends the turn when only `openCalls` items remain. A FAIL line names the field and what is missing (`phases[0]: missing id`, `openCalls[2]: missing status`).
 
 ## Fleet UI hub
 
@@ -536,6 +536,7 @@ FLEET_PROBE_LIVE=1 test/test_probe_live.sh --cli claude   # launches 2 real lane
 FLEET_PROBE_ACH=1 test/test_probe_ach.sh                  # the same bar through ach on claude, opencode and kiro (model calls)
 bash test/test_probe_opencode_tools.sh                     # OpenCode offers the fleet-probe verbs to fleet-probe only (FLEET_PROBE_OC_LIVE=1: live)
 bash test/test_goal.sh        # fleet-goal and the desk helper (incl. decisions log), with a broken-file control
+FLEET_LIVE_GOAL=1 bash test/test_goal_judge_live.sh   # the real /goal judge on the condition: 3 accepted gate-line forms pass on the first verdict, a gate line with a failing check is rejected
 bash test/test_installs.sh    # installers against a throwaway HOME with stubbed CLIs
 bash test/test_update.sh      # fleet update / tafk update: current, newer, dirty, diverged, offline, detached, copied tree (local bare origin, file:// release fixtures)
 bash test/test_lifecycle.sh   # tick, park, reopen, handoff, cleanup (incl. side runs killed on park/stop, ORPHAN-SIDE) against stub CLIs and fixture transcripts
