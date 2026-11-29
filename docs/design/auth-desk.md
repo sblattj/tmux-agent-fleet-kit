@@ -53,11 +53,20 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    prompt was announced. A sign-in passes only when the human says the prompts on their phone were the announced
    ones (`fleet auth confirm A<n> --as-expected`, relayed by DECIDE with `--quote "<their words>"`); `end ok` alone
    is `ok-unconfirmed`, and a log flag never makes a pass. `--unexpected` makes it `fail` and raises the anomaly.
-8. **Freeze.** ROUTE, DECIDE or the human can stop every sign-in with `fleet auth freeze --reason R`; `fleet auth thaw`
+8. **Sign-ins outside AUTH are logged (#73).** Every lane `fleet launch` starts, except AUTH, gets
+   `BROWSER=bin/fleet-browser-guard`. A CLI that tries to open the human's browser for a sign-in runs the guard
+   instead: it opens nothing, logs a `signin-outside-auth` row for the lane (`fleet auth breach`), tells AUTH
+   (`AUTH BREACH A<n> ...`) and prints that sign-ins go to AUTH. It exits 0, because a launcher that sees a failed
+   `BROWSER` tries the next one and would open the default browser anyway. Only the URL's scheme and host are logged,
+   never a device code. AUTH runs the sign-in if it is still needed and sends ROUTE an AUTH-FIX for the path.
+   `--env BROWSER=...` on launch wins, and `FLEET_BROWSER_GUARD=0` turns the guard off. A tool that calls the OS
+   opener directly is not caught; anyone can still log one by hand with `fleet auth breach --lane L`. Trace, log and
+   status show the rows.
+9. **Freeze.** ROUTE, DECIDE or the human can stop every sign-in with `fleet auth freeze --reason R`; `fleet auth thaw`
    lifts it. AUTH keeps taking asks while frozen and says why it is waiting.
-9. **Hard-to-rotate secrets stay with the human.** Account passwords and other secrets that are hard to rotate are
+10. **Hard-to-rotate secrets stay with the human.** Account passwords and other secrets that are hard to rotate are
    typed by the human into hidden-prompt scripts they run themselves. AUTH never asks for one in a message.
-10. **Helpers by reference.** The kit ships no sign-in automation. `fleet auth helpers` prints the human's own list
+11. **Helpers by reference.** The kit ships no sign-in automation. `fleet auth helpers` prints the human's own list
    (`$FLEET_STATE/auth/helpers.json`, or `FLEET_AUTH_HELPERS`): names, paths and skills that live in their own
    config, read in place and never copied into the kit. `docs/auth-helpers.example.json` shows the shape. A command
    pasted into an ask is data, never something AUTH runs.
@@ -69,6 +78,7 @@ Who may run what (`FLEET_ROLE`; unset is the human's own shell):
 | `ask`, `log`, `trace`, `status`, `helpers` | everyone |
 | `begin`, `number`, `end` | auth, the human |
 | `unexpected-push` | everyone (decide with `--quote`) |
+| `breach` | everyone |
 | `confirm` | the human; decide with `--quote` (the human's typed words) |
 | `freeze`, `thaw` | route, decide, the human |
 

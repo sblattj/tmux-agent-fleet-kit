@@ -20,6 +20,12 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         anyone: a push or number prompt that no heads-up announced.
                                                         Logs `push-unexpected` with the rows near TIME and routes it to
                                                         DECIDE
+  fleet auth breach --lane L [--at TIME] [--note N] [--url U]
+                                                        anyone: a lane started a sign-in outside AUTH (a CLI opened, or
+                                                        tried to open, the human's browser). Logs `signin-outside-auth`
+                                                        (only the URL's scheme and host are kept) and tells AUTH, which
+                                                        sends ROUTE an AUTH-FIX. bin/fleet-browser-guard, the BROWSER
+                                                        every fleet-launched lane but AUTH gets, calls it for the lane
   fleet auth confirm A<n> --as-expected|--unexpected [--quote Q]
                                                         the human (or DECIDE relaying their typed words in --quote):
                                                         were the prompts on their phone only the announced ones? only
@@ -34,8 +40,8 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
 
 Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
-                   ask?, quote?, near?}. event is requested | started | number-shown | ended | confirmed |
-                   push-unexpected | slot-broken | freeze | thaw. Rows are never rewritten or deleted.
+                   ask?, quote?, near?, lane?, url?}. event is requested | started | number-shown | ended | confirmed |
+                   push-unexpected | signin-outside-auth | slot-broken | freeze | thaw. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
   freeze.json      present while sign-ins are frozen ({at, by, reason})
   helpers.json     optional, written by the human, never by the kit: [{name, ref, use}] pointing at their own local
@@ -451,6 +457,51 @@ def unexpected(at="", note="", quote="", rid=""):
     return row, res
 
 
+def _url_origin(url):
+    """scheme://host[:port] only: a sign-in URL's path and query can carry a device code or token, never logged."""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    try:
+        import urllib.parse
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "(unparsed url)"
+    if not u.scheme or not u.hostname:
+        return "(not a url)"
+    host = u.hostname + ((":%d" % u.port) if u.port else "")
+    return "%s://%s" % (u.scheme, host)
+
+
+def breach(lane, at="", note="", url=""):
+    """Anyone: lane L started a sign-in outside AUTH. Log `signin-outside-auth`, tell AUTH (which sends ROUTE an
+    AUTH-FIX). The row is written even when AUTH's inbox can't be reached; that failure is returned, not raised."""
+    lane = _clean("lane", lane, 80)
+    if not lane:
+        raise Refused("--lane is empty")
+    note = _clean("note", note)
+    origin = _clean("url", _url_origin(url), 200)
+    t = parse_time(at) if at else datetime.datetime.now(datetime.timezone.utc)
+    when = t.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with _Locked():
+        rows = read_log()
+        row = {"id": _next_id(rows), "at": now_iso(), "event": "signin-outside-auth", "by": me(), "for": lane,
+               "lane": lane, "what": "a sign-in started outside AUTH in lane %s, around %s" % (lane, when)}
+        if note:
+            row["note"] = note
+        if origin:
+            row["url"] = origin
+        _append(row)
+    text = ("AUTH BREACH %s: lane %s started a sign-in outside AUTH around %s%s%s. Run that sign-in through AUTH if "
+            "it is still needed, and send ROUTE an AUTH-FIX for the path so the lane hands it over next time." % (
+                row["id"], lane, when, (" (%s)" % origin) if origin else "", ("; note: %s" % note) if note else ""))
+    try:
+        res = mesh.deliver(me(), auth_name(), text)
+    except Exception as ex:  # the row is the record; a missing inbox must not lose it
+        res = "not delivered to %s: %s" % (auth_name(), ex)
+    return row, res
+
+
 def confirm(rid, unexpected_seen, quote=""):
     _guard_human("confirm which prompts reached their phone", quote)
     quote = _clean("quote", quote)
@@ -548,6 +599,7 @@ def snapshot():
     return {"slot": read_slot(), "freeze": read_freeze(), "openAsks": open_asks(rows), "verdicts": verdicts(rows),
             "numbers": [r for r in rows if r.get("event") == "number-shown"][-10:],
             "anomalies": [r for r in rows if r.get("event") == "push-unexpected"][-10:],
+            "breaches": [r for r in rows if r.get("event") == "signin-outside-auth"][-10:],
             "last": rows[-10:], "rows": len(rows), "log": log_path(), "helpers": helpers_path()}
 
 
@@ -567,9 +619,9 @@ def helpers():
 # ---------------------------------------------------------------- cli
 
 def fmt(r):
-    bits = ["%s %s %-15s by=%s for=%s" % (r.get("at"), r.get("id"), r.get("event"), r.get("by"), r.get("for")),
+    bits = ["%s %s %-19s by=%s for=%s" % (r.get("at"), r.get("id"), r.get("event"), r.get("by"), r.get("for")),
             "what=%s" % json.dumps(r.get("what"))]
-    for k in ("result", "flow", "match", "ask", "why", "note", "quote"):
+    for k in ("result", "flow", "match", "ask", "url", "why", "note", "quote"):
         if r.get(k):
             bits.append("%s=%s" % (k, json.dumps(r[k]) if k in ("why", "note", "quote") else r[k]))
     return " ".join(bits)
@@ -599,6 +651,11 @@ def main(argv=None):
     u.add_argument("--at", default="", help="when it reached the phone (ISO or HH:MM; default now)")
     u.add_argument("--note", default="")
     u.add_argument("--quote", default="")
+    br = sp.add_parser("breach", help="a lane started a sign-in outside AUTH: log it, tell AUTH")
+    br.add_argument("--lane", default="", help="the lane (default $FLEET_NAME)")
+    br.add_argument("--at", default="", help="when (ISO or HH:MM; default now)")
+    br.add_argument("--note", default="")
+    br.add_argument("--url", default="", help="the sign-in URL; only its scheme and host are logged")
     lg = sp.add_parser("log", help="the append-only auth log")
     lg.add_argument("--last", type=int, default=0)
     lg.add_argument("--for", dest="for_lane", default="")
@@ -649,6 +706,9 @@ def main(argv=None):
         elif args.cmd == "unexpected-push":
             row, res = unexpected(args.at, args.note, args.quote)
             print("OK %s push-unexpected logged; -> %s: %s" % (row["id"], mesh.desk_name(), res))
+        elif args.cmd == "breach":
+            row, res = breach(args.lane or os.environ.get("FLEET_NAME", ""), args.at, args.note, args.url)
+            print("OK %s signin-outside-auth logged for %s; -> %s: %s" % (row["id"], row["lane"], auth_name(), res))
         elif args.cmd == "confirm":
             row, res = confirm(args.id, args.unexpected, args.quote)
             if args.unexpected:
@@ -692,6 +752,7 @@ def main(argv=None):
                 pend = [k for k, v in s["verdicts"].items() if v in ("open", "ok-unconfirmed")]
                 print("sign-ins: %s" % (", ".join("%s %s" % (k, s["verdicts"][k]) for k in pend) or "none pending"))
                 print("anomalies: %d" % len(s["anomalies"]))
+                print("sign-ins outside AUTH: %d" % len(s["breaches"]))
                 print("open asks: %d" % len(s["openAsks"]))
                 for r in s["openAsks"]:
                     print("  " + fmt(r))

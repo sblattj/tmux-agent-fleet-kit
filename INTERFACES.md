@@ -1177,10 +1177,18 @@ fleet bootstrap ...                                                             
 - `unexpected-push [--at TIME] [--note N] [--quote Q]` (anyone; decide needs `--quote`): logs `push-unexpected` with
   `near` (the rows within 10 min of TIME) and sends DECIDE `AUTH ANOMALY A<n>: ...`. A push during an announced
   sign-in is expected and needs no verb.
+- `breach [--lane L] [--at TIME] [--note N] [--url U]` (anyone; `--lane` defaults to `$FLEET_NAME`, required): logs
+  `signin-outside-auth` (`lane`, `for` = the lane, `url` = scheme://host only, never path or query) and sends AUTH
+  `AUTH BREACH A<n>: lane L started a sign-in outside AUTH ...`. The row is written even when AUTH's inbox can't be,
+  and the output says `not delivered`. `status` counts them (`breaches`, `sign-ins outside AUTH: N`) (#73).
+- `bin/fleet-browser-guard [URL]`: the `BROWSER` that `fleet launch` exports for every role but auth (after the
+  kit's own exports and before `--env`, so `--env BROWSER=...` wins; `FLEET_BROWSER_GUARD=0` skips it). Opens nothing,
+  runs `breach --lane $FLEET_NAME --url URL`, prints `fleet: opening a browser is blocked in fleet lanes; sign-ins go
+  to AUTH: ...` on stderr, exits 0 (a nonzero exit makes launchers fall through to the default browser).
 - `confirm A<n> --as-expected|--unexpected [--quote Q]` (unset, or role decide with `--quote` carrying the human's
   typed words). `--unexpected` also runs `unexpected-push` for that sign-in.
 - `freeze --reason R` / `thaw` (route, decide or unset). `log [--json]`, `trace TIME [--window MIN] [--json]`,
-  `status [--json]` (slot, freeze, openAsks, verdicts, numbers, anomalies), `helpers` (anyone).
+  `status [--json]` (slot, freeze, openAsks, verdicts, numbers, anomalies, breaches), `helpers` (anyone).
 - Verdict per sign-in: `open` (started), `broken` (slot broken), `ok-unconfirmed` / `fail` (ended), `pass` (confirmed
   as expected), `fail` (an unexpected prompt).
 - `fleet park` refuses a standing desk (roster role route, decide, watch, learn or auth): `FAIL <NAME> is a standing

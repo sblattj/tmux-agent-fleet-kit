@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# fleet-browser-guard: the BROWSER every lane `fleet launch` starts gets, except the AUTH desk (issue #73).
+# A CLI that tries to open the human's browser for a sign-in calls this instead: it opens nothing, logs a
+# `signin-outside-auth` row for the lane (fleet auth breach, which tells AUTH) and exits 0. It must exit 0: a launcher
+# that sees a failed BROWSER tries the next one, and Python's webbrowser then opens the OS default browser anyway.
+# The sign-in goes to AUTH: fleet auth ask --what "...".
+set -u
+SELF=$0
+while [ -L "$SELF" ]; do
+  _l=$(readlink "$SELF"); case $_l in /*) SELF=$_l ;; *) SELF=$(dirname "$SELF")/$_l ;; esac
+done
+ROOT=$(cd "$(dirname "$SELF")/.." && pwd -P)
+lane=${FLEET_NAME:-unknown}
+url=${1:-}
+caller=$(ps -o comm= -p "$PPID" 2>/dev/null | sed 's#.*/##' | tr -cd 'A-Za-z0-9._-' | cut -c1-40)
+python3 "$ROOT/lib/fleet_auth.py" breach --lane "$lane" --url "$url" \
+  --note "a CLI${caller:+ ($caller)} tried to open a browser; fleet-browser-guard blocked it" >/dev/null 2>&1 \
+  || printf 'fleet-browser-guard: could not write the auth log row\n' >&2
+printf 'fleet: opening a browser is blocked in fleet lanes; sign-ins go to AUTH: fleet auth ask --what "<what failed>"\n' >&2
+exit 0

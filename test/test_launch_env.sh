@@ -113,4 +113,20 @@ out=$(pr --env KEEP_X=1 DPLAIN prompt "$T/prompt.txt")
 t "control: a key that arrives passes the env proof (fails later, on the transcript)" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared" && ! printf "%s" "$1" | grep -q "env:KEEP_X"' _ "$out" \
   || printf '    launcher said: %s\n' "$out"
 
+# ---- (8) issue #73: every lane but AUTH gets BROWSER=bin/fleet-browser-guard; --env BROWSER wins; opt-out
+GUARD=$(cd "$HERE/../bin" && pwd -P)/fleet-browser-guard
+out=$(dry W1 prompt "$T/prompt.txt")
+t "browser guard: a worker lane exports BROWSER=fleet-browser-guard" bash -c 'printf "%s\n" "$1" | grep -qxF "export BROWSER=$2"' _ "$out" "$GUARD" \
+  || printf '    launcher said: %s\n' "$(printf '%s\n' "$out" | grep BROWSER)"
+out=$(dry --role auth W1 prompt "$T/prompt.txt")
+t "browser guard: the AUTH role gets no BROWSER export" bash -c '! printf "%s\n" "$1" | grep -q "^export BROWSER="' _ "$out"
+out=$(dry --env BROWSER=/bin/echo W1 prompt "$T/prompt.txt")
+t "browser guard: an explicit --env BROWSER is exported after the guard, so it wins" \
+  bash -c 'printf "%s\n" "$1" | grep "^export BROWSER=" | tail -1 | grep -qx "export BROWSER=/bin/echo"' _ "$out"
+out=$(FLEET_BROWSER_GUARD=0 dry W1 prompt "$T/prompt.txt")
+t "browser guard: FLEET_BROWSER_GUARD=0 turns it off" bash -c '! printf "%s\n" "$1" | grep -q "^export BROWSER="' _ "$out"
+launch BG1 prompt "$T/prompt.txt"
+t "browser guard: the launched CLI process sees BROWSER=fleet-browser-guard" grep -qxF "BROWSER=$GUARD" "$SENV"
+"$FLEET" stop BG1 >/dev/null 2>&1
+
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAILED"; exit 1; }

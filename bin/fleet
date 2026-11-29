@@ -31,7 +31,7 @@
 #   fleet app urls|serve|notify|tunnel|build|open        Fleet Desk, the Mac app (lib/fleet_app.py, app/desk-ui)
 #   fleet learn add|list|show|confirm|drop|sync|lesson|lessons|session|digest|brief|curate|entity|rebuild|sources|due|quiz|review|proof|snapshot|export|serve ...
 #                                                       LEARN engine: ledger, quizzes, proof of learning (bin/fleet-learn)
-#   fleet auth ask|begin|number|end|unexpected-push|confirm|freeze|thaw|log|trace|status|helpers ...
+#   fleet auth ask|begin|number|end|unexpected-push|breach|confirm|freeze|thaw|log|trace|status|helpers ...
 #                                                       AUTH engine: hand-offs, one sign-in at a time, heads-up to DECIDE,
 #                                                       append-only auth log (bin/fleet-auth)
 #   fleet probe <verb>|stats|nuked|resume ...           DECIDE read-only probes (bin/fleet-probe)
@@ -520,6 +520,12 @@ agy_type &"
   fi
 
   local userexp= i
+  # issue #73: no lane but AUTH opens the human's browser for a sign-in; the guard logs a breach row instead.
+  # FLEET_BROWSER_GUARD=0 turns it off; an explicit --env BROWSER=... still wins (it is exported after this line).
+  if [ "$role" != auth ] && [ "${FLEET_BROWSER_GUARD:-1}" != 0 ]; then
+    userexp="
+export BROWSER=$(printf '%q' "$ROOT/bin/fleet-browser-guard")"
+  fi
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do userexp="$userexp
 export ${ENVK[$i]}=$(printf '%q' "${ENVV[$i]}")"; done
   local body
