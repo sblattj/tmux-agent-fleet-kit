@@ -45,11 +45,16 @@ for tool, res, eff in rules:
         act = eff
 print(act)' "$2"
 }
+verdict_retry() {  # an opencode run that dies under load prints nothing; retry it, never pass on a missing verdict
+  local v="" n
+  for n in 1 2 3; do v=$(verdict "$@" 2>/dev/null); [ -n "$v" ] && break; done
+  printf '%s' "$v"
+}
 for a in fleet-worker fleet-route fleet-decide fleet-watch fleet-learn build plan general; do
-  v=$(verdict "$T/xdg" "$a"); t "resolver: $a denies fleet-probe_* (got $v)" test "$v" = deny
+  v=$(verdict_retry "$T/xdg" "$a"); t "resolver: $a denies fleet-probe_* (got $v)" test "$v" = deny
 done
-v=$(verdict "$T/xdg" fleet-probe); t "resolver: control: fleet-probe allows its verbs (got $v)" test "$v" = allow
-v=$(verdict "$T/old" fleet-worker); t "resolver: control: the pre-fix worker allows them (got $v)" test "$v" = allow
+v=$(verdict_retry "$T/xdg" fleet-probe); t "resolver: control: fleet-probe allows its verbs (got $v)" test "$v" = allow
+v=$(verdict_retry "$T/old" fleet-worker); t "resolver: control: the pre-fix worker allows them (got $v)" test "$v" = allow
 
 if [ "${FLEET_PROBE_OC_LIVE:-}" = 1 ]; then
   g=$HOME/.config/opencode/opencode.json
