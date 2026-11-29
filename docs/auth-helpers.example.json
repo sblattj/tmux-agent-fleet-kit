@@ -12,7 +12,7 @@
   {
     "name": "cloud-sso-device-login",
     "ref": "~/.scripts/cloud-sso-device-login-with-totp",
-    "use": "step 3 only: fresh-profile sign-in through the password injector; point its number hook at `fleet auth number`"
+    "use": "step 3, the default once the browser session has expired: fresh-profile sign-in through the password injector with the stored TOTP code, run by AUTH on its own; point its number hook at `fleet auth number`"
   },
   {
     "name": "stopping-keychain-dialog-storms",

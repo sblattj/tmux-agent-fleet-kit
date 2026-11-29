@@ -20,11 +20,18 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    `slot-broken` row and a WARN, so a crashed AUTH never blocks the fleet for good.
 3. **Sign-in order.** For every tool the same three steps, cheapest first: (1) a cached token or session that still
    works (no prompt); (2) the human's own signed-in browser over its debug port, to confirm a device code or open the
-   portal (`--flow session`), which raises no MFA; (3) only then a fresh-profile sign-in through a password injector
-   (`--flow password`), waiting on the push or number page with the number big in AUTH's pane and the stored TOTP
-   code as the fallback after a timeout. A fresh or empty browser profile never signs in as the human outside step
-   3. An injector that can run a command with the number (for example an `..._ON_NUMBER` hook) is pointed at
-   `fleet auth number`.
+   portal (`--flow session`), which raises no MFA; (3) once that browser session has expired, a fresh-profile sign-in
+   through a password injector with the stored TOTP code (`--flow password`). Step 3 is AUTH's autonomous default,
+   not a question for the human: the heads-up goes first, any number to match prints big in AUTH's pane and is
+   logged, and AUTH asks DECIDE only when the TOTP sign-in fails. With a stored code the helper may move to the code
+   at once instead of waiting on a push; some identity providers send the push the moment the password is accepted,
+   so the heads-up says a push is possible and the helper logs whether one went out. A fresh or empty browser profile
+   never signs in as the human outside step 3, and never outside AUTH. An injector that can run a command with the
+   number (for example an `..._ON_NUMBER` hook) is pointed at `fleet auth number`.
+3a. **Autonomy is AUTH's purpose.** A path that runs on its own, AUTH runs. A path that still needs the human (an
+   expired session with no stored code, a passkey or registration nudge the helper can't skip, a new interstitial)
+   becomes an `AUTH-FIX` message to ROUTE with the failing step and the log path; ROUTE puts a lane on the helper so
+   it won't need the human next time. AUTH has no edit tools and never changes helpers, and the call is not DECIDE's.
 4. **Heads-up first.** `begin` sends DECIDE one line before it logs `started`:
    `AUTH heads-up: sign-in A<n>, <what> for <lane>, starting now (<flow>); ...`. DECIDE shows it to the human at
    once, so a prompt on their phone or screen is never a surprise. `--flow session` (reuse a browser session that is

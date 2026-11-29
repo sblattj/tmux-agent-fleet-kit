@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- AUTH's purpose is making every sign-in autonomous (#72): once the human's browser session has expired, the fresh-profile injector sign-in with a stored TOTP code is AUTH's default and runs on its own (heads-up, number, auth-log row); AUTH asks DECIDE only if TOTP fails. A path that still needs the human becomes an `AUTH-FIX` to ROUTE with the failing step and the log, and ROUTE puts a lane on the helper. With a stored code a helper may skip waiting on a push; the heads-up says a push is possible. Role text (all CLIs), fleet rules, auth-desk design and the helpers example.
+
 ## v0.13.0 (2026-11-29)
 
 DECIDE calls now live in one store, keep fixed letters and keep their versions.
