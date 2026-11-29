@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.12.0 (2026-11-27)
+## v0.12.0 (2026-11-29)
 
 DECIDE calls now live in one store, keep fixed letters and keep their versions.
 
