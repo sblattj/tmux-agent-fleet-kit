@@ -216,8 +216,22 @@ def read_cursor(name):
         return 0
 
 
+def _delivered(rec, done):
+    """Issue #70: a line that already reached the lane by native SendMessage (a mirrored copy, or a peer_send line
+    the mirror hook linked) is read: it never counts as unread, needs no wake and leaves no notice."""
+    return rec.get("via") == "native" or (rec.get("native") == "pending" and rec.get("id") in done)
+
+
 def unread_count(name):
-    return max(0, len(_read_lines(_inbox_path(name))) - read_cursor(name))
+    done, n = _native_confirmed(name), 0
+    for ln in _read_lines(_inbox_path(name))[read_cursor(name):]:
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            rec = {}
+        if not _delivered(rec, done):
+            n += 1
+    return n
 
 
 def read_inbox(name, all_msgs=False):
@@ -793,9 +807,9 @@ def _wake_needed(to):
             rec = json.loads(ln)
         except ValueError:
             rec = {}
+        if _delivered(rec, done):
+            continue
         if rec.get("native") == "pending":
-            if rec.get("id") in done:
-                continue
             if time.time() - _parse_ts(rec.get("at")) < grace:
                 wait = True
                 continue
@@ -816,6 +830,22 @@ def notice(to, entry, frm, n, why):
     """The non-typing fallback: a display-message on every attached client, and @fleet_unread on the pane."""
     pane = entry.get("pane")
     msg = "[fleet] %s has %d unread (latest from %s); wake not typed: %s" % (to, n, frm or "?", why)
+    if n <= 0:
+        log("notice %s: nothing unread, no notice" % to)
+        return
+    last = _noticed_path(to)
+    try:
+        with open(last) as f:
+            same = f.read().strip() == str(n)
+    except OSError:
+        same = False
+    if same:  # issue #70: one notice per unread count, not one per message
+        log("notice %s: already shown for %d unread, not repeated" % (to, n))
+        return
+    try:
+        _atomic_write(last, "%d\n" % n)
+    except OSError as e:
+        log("notice %s: %s" % (to, e))
     for c in (_tmux_out("list-clients", "-F", "#{client_name}") or "").splitlines():
         if c:
             _run(_tmux_argv("display-message", "-c", c, "-d", "15000", msg))
@@ -824,7 +854,15 @@ def notice(to, entry, frm, n, why):
     log("notice %s: %s" % (to, msg))
 
 
+def _noticed_path(name):
+    return os.path.join(state_dir(), "inbox", "%s.noticed" % name)
+
+
 def clear_notice(name):
+    try:
+        os.remove(_noticed_path(name))
+    except OSError:
+        pass
     pane = (load_roster().get(name) or {}).get("pane")
     if pane:
         _run(_tmux_argv("set-option", "-p", "-u", "-t", pane, "@fleet_unread"))

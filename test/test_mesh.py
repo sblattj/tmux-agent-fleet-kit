@@ -448,6 +448,39 @@ class TestMirror(MeshBase):
         mesh.deliver("alpha", "cx", "mesh body")
         self.assertNotIn("native copy", mesh.t_peer_inbox({"name": "cx"}))  # control
 
+    def test_native_delivered_lines_are_read(self):
+        """Issue #70: a mirrored copy and a linked peer_send line already reached the lane; neither is unread."""
+        mesh.mirror(self.hook("cl"))
+        ts = mesh.now()
+        pend = {"id": "%s-cl-2" % ts, "at": ts, "from": "alpha", "to": "cl", "text": "pending body", "native": "pending"}
+        with open(os.path.join(self.state, "inbox", "cl.jsonl"), "a") as f:
+            f.write(json.dumps(pend) + "\n")
+        self.assertEqual(mesh.unread_count("cl"), 1)  # control: the pending line is unread until linked
+        self.assertEqual(mesh.mirror(self.hook("cl", "pending body")), "linked alpha -> cl %s" % pend["id"])
+        self.assertEqual(mesh.unread_count("cl"), 0)
+        self.assertEqual(mesh._wake_needed("cl")[0], 0)
+        out = mesh.t_peer_inbox({"name": "cl"})  # the inbox is still the record
+        self.assertIn("(native copy): native body", out)
+        self.assertIn("pending body", out)
+
+    def test_notice_once_per_unread_count(self):
+        """Issue #70: the same unread count leaves one notice, not one per message; reading clears it."""
+        entry = {"pane": "%9", "role": "decide"}
+
+        def shown():
+            return len([c for c in calls(self.tmux) if "set-option" in c and "-u" not in c]) \
+                if os.path.exists(self.tmux + ".argv") else 0
+        mesh.notice("cl", entry, "alpha", 2, "test")
+        mesh.notice("cl", entry, "alpha", 2, "test")
+        self.assertEqual(shown(), 1)
+        mesh.notice("cl", entry, "alpha", 3, "test")
+        self.assertEqual(shown(), 2)
+        mesh.notice("cl", entry, "alpha", 0, "test")
+        self.assertEqual(shown(), 2)
+        mesh.clear_notice("cl")
+        mesh.notice("cl", entry, "alpha", 3, "test")
+        self.assertEqual(shown(), 3)
+
     def test_cli_mirror_always_exits_zero(self):
         env = dict(os.environ)
         for stdin in (json.dumps(self.hook("cl")), "not json", "[]"):

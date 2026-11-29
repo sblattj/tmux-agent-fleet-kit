@@ -405,6 +405,7 @@ still goes native: the result tells the sender that its `SendMessage` is the onl
 SendMessage linked, the waker leaves the notice below instead of the typed fallback. Every other path (CLI `fleet
 send`, Codex or OpenCode senders, engine rewakes) leaves that notice at once and returns `typed wake deferred (role
 decide never gets typed keys ...)`. The inbox line is written first either way.
+A line that already reached the lane natively (a `via: native` mirrored copy, or a `peer_send` line the mirror hook linked in `inbox/<name>.native`) counts as read: it is left out of the unread count, the wake count and any notice, and `peer_inbox` still returns it (issue #70). The notice shows once per unread count (`inbox/<name>.noticed`); reading the inbox clears it.
 
 **Typed wakes (claude, kiro, agy).** `type_wake()` never types into text a human is writing. Before typing:
 1. No attached client whose current pane is the target sent a key in the last `FLEET_WAKE_QUIET` seconds
