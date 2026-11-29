@@ -1,0 +1,557 @@
+"""Tests for the git-host token flow (#77, lib/fleet_auth_githost.py via bin/fleet-auth): restore steps 1 to 4, the
+renew watch, the doctor, the auth log rows, and that no token is ever printed, logged or stored by the kit.
+
+Every run uses a temp FLEET_STATE, a private tmux socket, a fake gh (test/fixtures/githost/fake_gh), a fake GitHub API
+on 127.0.0.1 (FLEET_AUTH_GIT_API) and fake browser / injector steps (fake_step). Tokens are sentinels shaped like PATs.
+The calling lane's FLEET_* and GH_* vars are dropped, and FLEET_ROLE is set per call, so the live fleet and the real gh
+store are never touched."""
+import datetime
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FA = os.path.join(ROOT, "bin", "fleet-auth")
+FIX = os.path.join(ROOT, "test", "fixtures", "githost")
+STEP = os.path.join(FIX, "fake_step")
+HOST = "github.com"
+
+
+def read_jsonl(p):
+    if not os.path.exists(p):
+        return []
+    with open(p) as f:
+        return [json.loads(ln) for ln in f if ln.strip()]
+
+
+def rj(p, default=None):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def wj(p, v):
+    with open(p, "w") as f:
+        json.dump(v, f)
+
+
+def utc_in(days):
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=days)).strftime(
+        "%Y-%m-%d %H:%M:%S UTC")
+
+
+class FakeAPI(http.server.BaseHTTPRequestHandler):
+    """GET /user: the token in api.json answers with its login (and the expiry header when set); any other token
+    is a 401; a file named `down` makes every call a 503."""
+    gh_dir = None
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        d = self.server.gh_dir
+        if os.path.exists(os.path.join(d, "down")):
+            self.send_response(503)
+            self.end_headers()
+            return
+        auth = self.headers.get("Authorization") or ""
+        tok = auth.split(" ", 1)[1] if " " in auth else ""
+        m = rj(os.path.join(d, "api.json"), {})
+        path, _, query = self.path.partition("?")
+        routes = rj(os.path.join(d, "routes.json"), {})
+        if tok in m and m[tok]["login"] and path in routes:  # list endpoints for the key checks; one page
+            body = routes[path] if "page=1" in query or "page=" not in query else (
+                {"total_count": 0, "secrets": []} if isinstance(routes[path], dict) else [])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+            return
+        if path != "/user" or tok not in m:
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b'{"message":"Bad credentials"}')
+            return
+        body = json.dumps({"login": m[tok]["login"]}).encode()
+        self.send_response(200)
+        if m[tok].get("expires"):
+            self.send_header("github-authentication-token-expiration", m[tok]["expires"])
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class GitHostCase(unittest.TestCase):
+    def setUp(self):
+        self.st = tempfile.mkdtemp(prefix="ghtest.")
+        self.gh = os.path.join(self.st, "gh")
+        for d in ("tokens", "active"):
+            os.makedirs(os.path.join(self.gh, d))
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAPI)
+        self.srv.gh_dir = self.gh
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("FLEET_", "GH_", "GITHUB_")) and k not in ("TMUX", "TMUX_PANE")}
+        self.env.update(FLEET_STATE=os.path.join(self.st, "state"), FLEET_TMUX_SOCKET="ghtest-%d" % os.getpid(),
+                        FLEET_AUTH_GH=os.path.join(FIX, "fake_gh"), FAKE_GH_DIR=self.gh,
+                        FLEET_AUTH_GIT_API="http://127.0.0.1:%d" % self.srv.server_address[1])
+        self.tokens = []
+        self.outs = []
+        self.active("bob")
+        self.token("bob")  # the active account, as on a real Mac
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        shutil.rmtree(self.st, ignore_errors=True)
+
+    # ------------------------------------------------------------ fixtures
+
+    def active(self, login):
+        with open(os.path.join(self.gh, "active", HOST), "w") as f:
+            f.write(login)
+
+    def token(self, owner, alive=True, login=None, expires=None):
+        tok = "ghp_%s%s" % (owner, "Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0")[:40]
+        tok = (tok + "x" * 40)[:40]
+        self.tokens.append(tok)
+        with open(os.path.join(self.gh, "tokens", "%s__%s" % (HOST, owner)), "w") as f:
+            f.write(tok)
+        p = os.path.join(self.gh, "api.json")
+        m = rj(p, {})
+        if alive:
+            m[tok] = {"login": login or owner, "expires": expires}
+        else:
+            m.pop(tok, None)
+        wj(p, m)
+        return tok
+
+    def routes(self, deploy_title="HOMEBREW_DEPLOY_KEY 2026-11-29", secret="HOMEBREW_DEPLOY_KEY"):
+        """alice owns repo alice/tool holding Actions secret <secret>, one SSH key, one GPG key, one deploy key."""
+        r = {"/user/keys": [{"id": 11, "title": "laptop", "key": "ssh-ed25519 AAAAPUBLICONLY"}],
+             "/user/gpg_keys": [{"id": 22, "key_id": "ABCDEF0123456789"}],
+             "/user/repos": [{"full_name": "alice/tool"}, {"full_name": "alice/site"}],
+             "/repos/alice/tool/actions/secrets": {"total_count": 2, "secrets": [{"name": secret}, {"name": "OTHER"}]},
+             "/repos/alice/site/actions/secrets": {"total_count": 0, "secrets": []},
+             "/repos/alice/tool/keys": [{"id": 33, "title": deploy_title, "key": "ssh-ed25519 AAAAPUBLICONLY2"}]
+             if deploy_title else []}
+        wj(os.path.join(self.gh, "routes.json"), r)
+
+    def config(self, *entries):
+        os.makedirs(os.path.join(self.st, "state", "auth"), exist_ok=True)
+        with open(os.path.join(self.st, "state", "auth", "git-hosts.json"), "w") as f:
+            json.dump(list(entries), f)
+
+    def entry(self, owner="alice", browser=False, injector=True, **kw):
+        e = {"host": HOST, "owner": owner}
+        if browser:
+            e["browser"] = [STEP, "browser", "{action}", "{host}", "{owner}"]
+        if injector:
+            e["injector"] = [STEP, "injector", "{action}", "{host}", "{owner}"]
+        e.update(kw)
+        return e
+
+    def run_fa(self, *args, role="auth", name="AUTH", **extra):
+        env = dict(self.env, FLEET_ROLE=role, FLEET_NAME=name)
+        env.update(extra)
+        p = subprocess.run([FA] + list(args), env=env, capture_output=True, text=True, timeout=60)
+        out = p.stdout + p.stderr
+        self.outs.append(out)
+        self.assertNotIn("Traceback", out)
+        return p.returncode, out
+
+    def log(self):
+        return read_jsonl(os.path.join(self.st, "state", "auth", "auth-log.jsonl"))
+
+    def rows(self, event):
+        return [r for r in self.log() if r.get("event") == event]
+
+    def steps(self):
+        p = os.path.join(self.gh, "steps.log")
+        if not os.path.exists(p):
+            return []
+        with open(p) as f:
+            return f.read().splitlines()
+
+    def gh_calls(self):
+        with open(os.path.join(self.gh, "calls.log")) as f:
+            return f.read().splitlines()
+
+    def decisions(self):
+        return read_jsonl(os.path.join(self.st, "state", "decisions.jsonl"))
+
+    def assert_no_token_anywhere(self):
+        """No sentinel or minted token in any output, nor in any file the kit wrote (the fake gh store and the fake
+        API map are the sinks and are skipped)."""
+        p = os.path.join(self.gh, "minted.log")
+        toks = list(self.tokens)
+        if os.path.exists(p):
+            with open(p) as f:
+                toks += f.read().split()
+        self.assertTrue(toks)
+        blobs = list(self.outs)
+        for dp, _, fs in os.walk(os.path.join(self.st, "state")):
+            for fn in fs:
+                with open(os.path.join(dp, fn), errors="replace") as f:
+                    blobs.append(f.read())
+        for t in toks:
+            for b in blobs:
+                self.assertNotIn(t, b)
+                self.assertNotIn(t[4:20], b)
+
+    # ------------------------------------------------------------ restore
+
+    def test_dead_token_restored_by_injector_with_no_human_step(self):
+        self.token("alice", alive=False)  # killed: the API answers 401
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--host", HOST, "--owner", "alice")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("restored via injector", out)
+        rc, out = self.run_fa("doctor")
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"OK\s+alice on github.com")
+        self.assertEqual(self.steps(), ["injector mint github.com alice"])
+        ev = [r["event"] for r in self.log()]
+        self.assertIn("started", ev)
+        self.assertEqual([r["result"] for r in self.rows("ended")], ["ok"])
+        r = self.rows("token-restore")[-1]
+        self.assertEqual((r["host"], r["owner"], r["step"], r["result"]), (HOST, "alice", "injector", "ok"))
+        self.assertTrue(r["expires"].endswith("Z"))
+        self.assertEqual(self.rows("token-check")[0]["result"], "dead")
+        self.assertEqual(self.decisions(), [])  # no DECIDE call: no human step
+        self.assert_no_token_anywhere()
+
+    def test_cached_token_alive_is_step_one_with_no_sign_in(self):
+        self.token("alice")
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("via cached", out)
+        self.assertEqual(self.steps(), [])
+        self.assertEqual(self.rows("started"), [])
+        self.assertFalse(os.path.exists(os.path.join(self.st, "state", "inbox", "DECIDE.jsonl")))
+        self.assertEqual(self.rows("token-restore")[-1]["step"], "cached")
+        self.assert_no_token_anywhere()
+
+    def test_browser_signed_in_as_other_account_never_confirms(self):
+        self.token("alice", alive=False)
+        self.config(self.entry(browser=True))
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", FAKE_BROWSER_LOGIN="bob")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.steps(), ["browser whoami github.com alice", "injector mint github.com alice"])
+        sk = self.rows("token-restore")[0]
+        self.assertEqual((sk["step"], sk["result"]), ("browser", "skipped"))
+        self.assertIn("signed in as bob", sk["note"])
+        self.assertEqual([r["flow"] for r in self.rows("started")], ["password"])  # no browser sign-in began
+        self.assert_no_token_anywhere()
+
+    def test_browser_signed_in_as_owner_restores_in_session(self):
+        self.token("alice", alive=False)
+        self.config(self.entry(browser=True))
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", FAKE_BROWSER_LOGIN="alice")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("via browser", out)
+        self.assertEqual(self.steps(), ["browser whoami github.com alice", "browser confirm github.com alice"])
+        self.assertEqual([r["flow"] for r in self.rows("started")], ["session"])
+
+    def test_unknown_probe_mints_nothing(self):
+        self.token("alice")
+        open(os.path.join(self.gh, "down"), "w").close()  # 503: a blip, not a dead token
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("nothing minted", out)
+        self.assertEqual(self.steps(), [])
+        self.assertEqual(self.rows("started"), [])
+        rc, out = self.run_fa("doctor")
+        self.assertEqual(rc, 0, out)  # unknown is flagged, not dead
+        self.assertIn("UNKNOWN", out)
+
+    def test_all_steps_fail_opens_one_decide_call(self):
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        for _ in range(2):
+            rc, out = self.run_fa("restore", "git-host", "--owner", "alice", FAKE_STEP_MODE="fail")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("DECIDE call Q", out)
+        ds = self.decisions()
+        self.assertEqual(len(ds), 1, ds)
+        self.assertIn("alice on github.com", ds[0]["question"])
+        self.assertEqual([r["result"] for r in self.rows("ended")], ["failed", "failed"])
+        self.assertEqual([r["step"] for r in self.rows("token-restore")], ["injector", "decide"] * 2)
+        self.assert_no_token_anywhere()
+
+    def test_step_that_moves_the_active_account_fails_and_kit_never_switches(self):
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", FAKE_STEP_MODE="switch")
+        self.assertEqual(rc, 1, out)
+        r = [x for x in self.rows("token-restore") if x["step"] == "injector"][0]
+        self.assertEqual(r["result"], "failed")
+        self.assertIn("moved the active gh account", r["note"])
+        self.assertIn("--user bob", r["note"])
+        self.assertFalse(any(c.startswith("auth switch") for c in self.gh_calls()))
+        self.assertFalse(any("--show-token" in c for c in self.gh_calls()))
+
+    def test_step_that_prints_the_token_is_discarded(self):
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", FAKE_STEP_MODE="leak")
+        self.assertEqual(rc, 1, out)
+        r = [x for x in self.rows("token-restore") if x["step"] == "injector"][0]
+        self.assertIn("looked like a secret", r["note"])
+        self.assert_no_token_anywhere()
+
+    def test_step_that_prints_a_gh_oauth_shaped_token_is_discarded(self):
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", FAKE_STEP_MODE="leak", FAKE_LEAK_PREFIX="gho_")
+        self.assertEqual(rc, 1, out)
+        r = [x for x in self.rows("token-restore") if x["step"] == "injector"][0]
+        self.assertIn("looked like a secret", r["note"])
+        self.assert_no_token_anywhere()
+
+    def test_step_that_says_ok_but_wrote_nothing_fails_the_probe(self):
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", FAKE_STEP_MODE="noverify")
+        self.assertEqual(rc, 1, out)
+        r = [x for x in self.rows("token-restore") if x["step"] == "injector"][0]
+        self.assertIn("GET /user is dead", r["note"])
+
+    def test_only_auth_or_the_human_restores(self):
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", role="worker", name="W1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("only AUTH runs sign-ins", out)
+        self.assertEqual(self.steps(), [])
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", role="", name="")
+        self.assertEqual(rc, 0, out)
+
+    # ------------------------------------------------------------ renew watch
+
+    def test_token_near_expiry_renewed_by_watch_before_it_fails(self):
+        self.token("alice", expires=utc_in(1))  # works today, lapses tomorrow
+        self.token("carol", expires=utc_in(20))  # far from its window
+        self.config(self.entry(renewDays=3), self.entry("carol"))
+        before = rj(os.path.join(self.gh, "api.json"))
+        rc, out = self.run_fa("renew")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("github.com/alice", out)
+        self.assertIn("renewed via injector", out)
+        self.assertEqual(self.steps(), ["injector mint github.com alice"])  # carol untouched
+        r = self.rows("token-renew")[-1]
+        self.assertEqual((r["owner"], r["step"], r["result"]), ("alice", "injector", "ok"))
+        st = rj(os.path.join(self.st, "state", "auth", "git-hosts-state.json"))
+        self.assertGreater(st["%s/alice" % HOST]["expires"],
+                           datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")[:8] + "99")
+        self.assertEqual(len(rj(os.path.join(self.gh, "api.json"))), len(before) + 1)
+        self.assert_no_token_anywhere()
+
+    def test_renew_that_does_not_move_the_expiry_fails(self):
+        self.token("alice", expires=utc_in(1))
+        self.config(self.entry())
+        rc, out = self.run_fa("renew", FAKE_MINT_DAYS="0.5")
+        self.assertEqual(rc, 1, out)
+        r = [x for x in self.rows("token-renew") if x["step"] == "injector"][0]
+        self.assertIn("expiry did not move", r["note"])
+
+    def test_renew_as_watch_asks_auth_once(self):
+        self.token("alice", expires=utc_in(1))
+        self.config(self.entry())
+        for _ in range(2):
+            rc, out = self.run_fa("renew", role="watch", name="WATCH")
+            self.assertEqual(rc, 0, out)
+        asks = self.rows("requested")
+        self.assertEqual(len(asks), 1, asks)
+        self.assertIn("git-host token for alice on github.com", asks[0]["what"])
+        self.assertIn("ask already open", out)
+        self.assertEqual(self.steps(), [])
+        self.assertEqual(self.rows("started"), [])
+
+    def test_renew_events_are_watch_event_lines(self):
+        self.token("alice", expires=utc_in(1))
+        self.token("carol")
+        self.config(self.entry(), self.entry("carol"))
+        rc, out = self.run_fa("renew", "--events", role="watch", name="WATCH")
+        self.assertEqual(rc, 0, out)
+        lines = [json.loads(x) for x in out.splitlines() if x.strip()]
+        self.assertEqual(len(lines), 1, out)
+        self.assertEqual((lines[0]["type"], lines[0]["ref"]), ("auth.token-expiring", "github.com/alice"))
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import fleet_watch_contract as C
+        ev = dict(lines[0], eid="x", source="auth-tokens", sourceKind="command")
+        self.assertEqual(C.validate_event(ev), [])
+        self.assertEqual(self.steps(), [])
+
+    def test_no_expiry_is_never_due(self):
+        self.token("alice")
+        self.config(self.entry())
+        rc, out = self.run_fa("renew")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("expires never: ok", out)
+        self.assertEqual(self.steps(), [])
+
+    # ------------------------------------------------------------ doctor
+
+    def test_doctor_flags_dead_and_wrong_account(self):
+        self.token("alice", alive=False)
+        self.token("dave", login="bob")  # dave's stored token answers as another account
+        self.token("carol", expires=utc_in(2))
+        self.token("erin", expires=utc_in(40))
+        self.config(self.entry(), self.entry("dave"), self.entry("carol"), self.entry("erin"))
+        rc, out = self.run_fa("doctor", role="watch", name="WATCH")
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"DEAD\s+alice on github.com")
+        self.assertRegex(out, r"WRONG-ACCOUNT\s+dave on github.com\s+answers as bob")
+        self.assertRegex(out, r"SOON\s+carol on github.com\s+expires \S+ \([12]\.\dd\)")
+        self.assertRegex(out, r"OK\s+erin on github.com\s+expires")
+        res = {r["owner"]: r["result"] for r in self.rows("token-check")}
+        self.assertEqual(res, {"alice": "dead", "dave": "wrong-account", "carol": "alive", "erin": "alive"})
+        rc, js = self.run_fa("doctor", "--json")
+        self.assertEqual(json.loads(js)["rc"], 1)
+        self.assert_no_token_anywhere()
+
+    def test_doctor_healthy_exits_zero_and_missing_exits_one(self):
+        self.token("alice")
+        self.config(self.entry())
+        rc, out = self.run_fa("doctor")
+        self.assertEqual(rc, 0, out)
+        self.config(self.entry(), self.entry("frank"))  # gh holds no token for frank
+        rc, out = self.run_fa("doctor")
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"MISSING\s+frank on github.com")
+
+    def test_doctor_without_config_uses_gh_accounts_and_flags_failed_login(self):
+        self.token("alice")
+        self.token("bob", alive=False)
+        rc, out = self.run_fa("doctor")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("from gh auth status", out)
+        self.assertRegex(out, r"OK\s+alice")
+        self.assertRegex(out, r"DEAD\s+bob")
+        # configured list without bob, but gh itself fails to log bob in: still flagged
+        wj(os.path.join(self.gh, "status.json"), {"%s__bob" % HOST: "error"})
+        self.config(self.entry())
+        rc, out = self.run_fa("doctor")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("bob on github.com: gh auth status says error", out)
+
+    # ------------------------------------------------------------ keys a grant revoke takes with it
+
+    def test_doctor_flags_deploy_key_secret_with_no_deploy_key(self):
+        self.token("alice")
+        self.routes(deploy_title="")  # the deploy key died with a revoked grant; the secret is still there
+        self.config(self.entry())
+        rc, out = self.run_fa("doctor")
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"NO-DEPLOY-KEY\s+alice/tool: Actions secret HOMEBREW_DEPLOY_KEY has no deploy key")
+        self.assertNotIn("OTHER", out)
+        self.assertNotIn("alice/site", out)
+        r = self.rows("token-keys")[-1]
+        self.assertEqual((r["step"], r["result"]), ("doctor", "no-deploy-key"))
+        rc, out = self.run_fa("doctor", "--no-keys")
+        self.assertEqual(rc, 0, out)
+
+    def test_doctor_matching_deploy_key_is_ok(self):
+        self.token("alice")
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("doctor")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ok  alice/tool: secret HOMEBREW_DEPLOY_KEY -> deploy key 33", out)
+        r = rj(os.path.join(self.gh, "routes.json"))  # the key on another repo the secret pushes to (a tap)
+        r["/repos/alice/tool/keys"] = []
+        r["/repos/alice/site/keys"] = [{"id": 44, "title": "homebrew deploy key"}]
+        wj(os.path.join(self.gh, "routes.json"), r)
+        rc, out = self.run_fa("doctor")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("-> deploy key alice/site#44", out)
+        self.routes(deploy_title="some other key")  # a key that is not the secret's
+        rc, out = self.run_fa("doctor")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("(keys: 33 some other key)", out)
+
+    def test_keys_lists_what_a_grant_revoke_deletes_without_key_material(self):
+        self.token("alice")
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("keys", "git-host", "--owner", "alice", role="worker", name="W1")
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"ssh\s+11\s+laptop")
+        self.assertRegex(out, r"gpg\s+22\s+ABCDEF0123456789")
+        self.assertRegex(out, r"deploy\s+alice/tool#33\s+HOMEBREW_DEPLOY_KEY 2026-11-29\s+\(secret HOMEBREW_DEPLOY_KEY\)")
+        self.assertNotIn("AAAA", out)
+        self.token("alice", alive=False)
+        rc, out = self.run_fa("keys", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 1, out)
+
+    def test_renew_lists_keys_first_and_flags_keys_the_new_grant_dropped(self):
+        self.token("alice", expires=utc_in(1))
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("renew", FAKE_STEP_REVOKE="1")  # the mint revoked the old grant: keys went with it
+        self.assertEqual(rc, 0, out)
+        ks = self.rows("token-keys")
+        self.assertEqual([(r["step"], r["result"]) for r in ks], [("before", "listed"), ("injector", "lost")])
+        self.assertIn("also deletes the keys made through it", ks[0]["note"])
+        self.assertIn("deploy [alice/tool#33 HOMEBREW_DEPLOY_KEY 2026-11-29]", ks[0]["note"])
+        self.assertIn("deploy:alice/tool:33", ks[1]["note"])
+        self.assertIn("ssh:11", ks[1]["note"])
+        before_ix = [r["id"] for r in self.log()].index(ks[0]["id"])
+        started_ix = [r["event"] for r in self.log()].index("started")
+        self.assertLess(before_ix, started_ix)  # listed before the sign-in began
+        ds = self.decisions()
+        self.assertEqual(len(ds), 1, ds)
+        self.assertIn("are gone after the token renew", ds[0]["question"])
+        self.assertNotIn("AAAA", json.dumps(self.log()))
+        self.assert_no_token_anywhere()
+
+    def test_restore_of_dead_token_compares_to_the_last_listing(self):
+        self.token("alice")
+        self.routes()
+        self.config(self.entry())
+        self.assertEqual(self.run_fa("doctor")[0], 0)  # the listing that becomes the baseline
+        self.token("alice", alive=False)  # grant revoked elsewhere; its keys died with it
+        self.routes(deploy_title="")
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARN keys gone since the last listing: deploy:alice/tool:33", out)
+        self.assertEqual(len(self.decisions()), 1)
+
+    def test_renew_with_keys_unchanged_opens_nothing(self):
+        self.token("alice", expires=utc_in(1))
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("renew")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([r["result"] for r in self.rows("token-keys")], ["listed"])
+        self.assertEqual(self.decisions(), [])
+
+    def test_expiry_header_formats(self):
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fa_mod", os.path.join(ROOT, "lib", "fleet_auth.py"))
+        fa = importlib.util.module_from_spec(spec)
+        sys.modules["fa_mod"] = fa
+        spec.loader.exec_module(fa)
+        fa.githost.bind(fa)
+        p = fa.githost.parse_expiry
+        self.assertEqual(p("2026-12-29 12:00:00 UTC"), "2026-12-29T12:00:00Z")
+        self.assertEqual(p("2026-12-29 04:00:00 -0800"), "2026-12-29T12:00:00Z")
+        self.assertEqual(p("2026-12-29T12:00:00Z"), "2026-12-29T12:00:00Z")
+        self.assertEqual(p(""), "")
+        self.assertEqual(p("soon"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

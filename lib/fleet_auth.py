@@ -45,11 +45,24 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         stop or resume every sign-in (human, ROUTE or DECIDE)
   fleet auth status [--json]                            snapshot: the slot, freeze, open asks, verdicts, last rows
   fleet auth helpers                                    the human's own sign-in helpers, by reference only
+  fleet auth restore git-host --host H --owner O [--ask A<n>]
+                                                        AUTH only: bring a per-owner git-host token back: (1) the cached
+                                                        token, (2) the browser if signed in as O, (3) the password
+                                                        injector, (4) a DECIDE call. Steps 2 and 3 run in begin/end
+  fleet auth renew [--events]                           anyone: the expiry watch. AUTH renews a token inside its window;
+                                                        any other role files one ask (lib/fleet_auth_githost.py, #77)
+  fleet auth doctor [--json] [--no-keys]                anyone: each host/owner token, alive as the right login, days to
+                                                        expiry, and every repo whose *DEPLOY_KEY* Actions secret has no
+                                                        matching deploy key; exit 1 on a dead, missing or wrong-account
+                                                        token or a secret with no deploy key
+  fleet auth keys git-host --host H --owner O [--json]  anyone: the SSH, GPG and deploy keys a revoke of the grant behind
+                                                        the token would delete with it (ids and titles only)
 
 Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
                    ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | resolved | started | number-shown | ended |
-                   confirmed | push-unexpected | breach | expected | slot-broken | freeze | thaw. `when` is the
+                   confirmed | push-unexpected | breach | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
+                   token-restore (those carry host, owner, step, result, expires; token-keys carries key ids and titles; never a token or key). `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
   freeze.json      present while sign-ins are frozen ({at, by, reason})
@@ -92,6 +105,8 @@ def _load(name):
 
 
 mesh = _load("fleet_mesh")
+githost = _load("fleet_auth_githost")
+githost.bind(sys.modules[__name__])  # it uses this module's log, lock, begin/end and guards
 SLOT_SECS_DEFAULT = 900
 RESULTS = ("ok", "failed", "cancelled")
 FLOWS = ("password", "session")
@@ -821,7 +836,8 @@ def helpers():
 def fmt(r):
     bits = ["%s %s %-19s by=%s for=%s" % (r.get("at"), r.get("id"), r.get("event"), r.get("by"), r.get("for")),
             "what=%s" % json.dumps(r.get("what"))]
-    for k in ("when", "result", "flow", "match", "ask", "url", "why", "note", "quote"):
+    for k in ("when", "host", "owner", "step", "result", "login", "expires", "sign_in", "flow", "match", "ask", "url",
+              "why", "note", "quote"):
         if r.get(k):
             bits.append("%s=%s" % (k, json.dumps(r[k]) if k in ("why", "note", "quote") else r[k]))
     return " ".join(bits)
@@ -885,6 +901,21 @@ def main(argv=None):
     st = sp.add_parser("status", help="the slot, freeze, open asks, verdicts, last rows")
     st.add_argument("--json", action="store_true")
     sp.add_parser("helpers", help="the human's own sign-in helpers, by reference")
+    ro = sp.add_parser("restore", help="AUTH only: bring a per-owner git-host token back, steps 1 to 4")
+    ro.add_argument("kind", choices=("git-host",))
+    ro.add_argument("--host", default="github.com")
+    ro.add_argument("--owner", required=True)
+    ro.add_argument("--ask", dest="ask_id", default="", help="the ask this restore serves, A<n>")
+    rn = sp.add_parser("renew", help="the expiry watch: renew tokens inside their window (AUTH), or ask AUTH once")
+    rn.add_argument("--events", action="store_true", help="print one WATCH event line per token needing work")
+    dr = sp.add_parser("doctor", help="each git-host token: answers as the right login? days to expiry")
+    dr.add_argument("--no-keys", action="store_true", help="skip the *DEPLOY_KEY* secret vs deploy key check")
+    ky = sp.add_parser("keys", help="the SSH, GPG and deploy keys a revoke of the token's grant would delete")
+    ky.add_argument("kind", choices=("git-host",))
+    ky.add_argument("--host", default="github.com")
+    ky.add_argument("--owner", required=True)
+    ky.add_argument("--json", action="store_true")
+    dr.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "ask":
@@ -993,6 +1024,85 @@ def main(argv=None):
             else:
                 for h in hs:
                     print("%s\t%s\t%s" % (h["name"], h["ref"], h["use"]))
+        elif args.cmd == "restore":
+            ok, step, r = githost.restore(githost.find_entry(args.host, args.owner), ask_id=args.ask_id)
+            if ok:
+                print("OK %s on %s restored via %s: alive as %s, expires %s" % (
+                    args.owner, args.host, step, r.get("login"), r.get("expires") or "never"))
+                if r.get("lostKeys"):
+                    print("WARN keys gone since the last listing: %s (DECIDE call opened)" % ", ".join(r["lostKeys"]))
+            elif step == "decide":
+                print("FAIL %s on %s not restored (%s); DECIDE call %s" % (
+                    args.owner, args.host, "; ".join(r["tried"]) or r["result"], r.get("decision") or "not opened"))
+                return 1
+            else:
+                print("FAIL %s on %s: probe %s (%s); nothing minted" % (args.owner, args.host, r["result"],
+                                                                       r.get("reason")))
+                return 2
+        elif args.cmd == "renew":
+            res = githost.renew(args.events)
+            for e, p, action in res:
+                if args.events:
+                    if action == "event":
+                        print(githost.event_line(e, p))
+                    continue
+                print("%s/%s: %s, expires %s: %s" % (e["host"], e["owner"], p.get("result"),
+                                                     p.get("expires") or "never", action))
+            if not res and not args.events:
+                print("(no git-host tokens configured or known to gh: %s)" % githost.config_path())
+            return 1 if any(a.startswith("not renewed") for _, _, a in res) else 0
+        elif args.cmd == "keys":
+            e = githost.find_entry(args.host, args.owner)
+            k = githost.keys_at_risk(e)
+            if args.json:
+                print(json.dumps(k, indent=2))
+                return 0 if k is not None else 1
+            if k is None:
+                print("FAIL %s on %s: the token does not answer, keys can't be listed" % (args.owner, args.host))
+                return 1
+            print("keys a revoke of the grant behind %s's token on %s also deletes (if made through it):" % (
+                args.owner, args.host))
+            for x in k["ssh"]:
+                print("  ssh     %s  %s" % (x["id"], x["title"]))
+            for x in k["gpg"]:
+                print("  gpg     %s  %s" % (x["id"], x["keyId"]))
+            for x in k["deploy"]:
+                print("  deploy  %s#%s  %s  (secret %s)" % (x["repo"], x["id"], x["title"], x["secret"]))
+            if not (k["ssh"] or k["gpg"] or k["deploy"]):
+                print("  (none)")
+            return 0
+        elif args.cmd == "doctor":
+            rc, rows, extra, src = githost.doctor(keys=not args.no_keys)
+            if args.json:
+                print(json.dumps({"tokens": rows, "ghFailed": extra, "source": src, "rc": rc}, indent=2))
+                return rc
+            print("git-host tokens (from %s):" % src)
+            for r in rows:
+                bits = [r["flag"], "%s on %s" % (r["owner"], r["host"])]
+                if r["login"] and r["result"] == "wrong-account":
+                    bits.append("answers as %s" % r["login"])
+                bits.append("expires %s (%sd)" % (r["expires"], r["days"]) if r["expires"] else "no expiry")
+                if r["reason"]:
+                    bits.append(r["reason"])
+                bits.append("steps: %s" % (", ".join(["cached"] + r["steps"] + ["decide"])))
+                print("  " + "  ".join(bits))
+                for d in r["deployKeys"]:
+                    if d["match"] is None:
+                        print("    NO-DEPLOY-KEY  %s: Actions secret %s has no deploy key titled like it (keys: %s)" % (
+                            d["repo"], d["secret"], ", ".join("%s %s" % (k["id"], k["title"]) for k in d["keys"])
+                            or "none"))
+                    elif d["match"] == "unknown":
+                        print("    UNKNOWN  %s: secret %s, deploy keys not readable" % (d["repo"], d["secret"]))
+                    else:
+                        print("    ok  %s: secret %s -> deploy key %s" % (d["repo"], d["secret"], d["match"]))
+            for a in extra:
+                print("  DEAD  %s on %s: gh auth status says %s (failed to log in)" % (a["login"], a["host"],
+                                                                                         a["state"]))
+            if not rows and not extra:
+                print("  (none: list them in %s)" % githost.config_path())
+            if rc:
+                print("restore: fleet auth restore git-host --host H --owner O (AUTH runs it; others: fleet auth ask)")
+            return rc
         else:
             ap.print_help()
             return 2

@@ -1,0 +1,666 @@
+"""fleet auth git-host tokens (#77): restore a per-owner git-host token, renew it before it lapses, doctor every one.
+
+Loaded by lib/fleet_auth.py (bind() hands it that module) for these verbs:
+
+  fleet auth restore git-host --host H --owner O [--ask A<n>]
+        AUTH or the human. Walks the order, stopping at the first step that works:
+          1. cached: the token gh holds for O on H answers GET /user as O. No sign-in, no slot, no DECIDE line.
+          2. browser: the human's signed-in browser, only when it is signed in as O. The kit asks the browser step
+             `whoami` first and runs `confirm` only on a match, so a session signed in as another account never
+             mints a token for O.
+          3. injector: the password injector's flow (sign in, TOTP, mint or refresh a scoped token).
+          4. decide: a DECIDE call (deduped on the question), only when 1 to 3 did not bring the token back.
+        Steps 2 and 3 each run inside `begin`/`end` like every other sign-in. After a step says it worked the kit probes
+        GET /user itself and checks the active gh account did not move; the step's own word is never enough.
+  fleet auth renew [--events]
+        anyone. Checks every configured token. One that is dead, or alive with an expiry inside its renew window
+        (renewDays, default FLEET_AUTH_RENEW_DAYS or 3), is renewed through the same flow when run as AUTH or the
+        human. Any other role (WATCH, a lane) files one `fleet auth ask` for it instead, never a second while that ask
+        is open. --events prints one WATCH event line per token that needs work, for a WATCH `command` source.
+  fleet auth doctor [--json]
+        anyone. Each configured host and owner: does its token answer as that login, days to expiry. Flags DEAD,
+        WRONG-ACCOUNT, MISSING, SOON and UNKNOWN, plus any gh account gh itself fails to log in. Exits 1 when any token
+        is dead, missing or answers as the wrong account.
+
+Files under $FLEET_STATE/auth/:
+  git-hosts.json        optional, written by the human ($FLEET_AUTH_GIT_HOSTS overrides the path):
+                        [{"host", "owner", "renewDays"?, "api"?, "browser"?: [argv], "injector"?: [argv]}]. argv items
+                        may use {host}, {owner} and {action}. With no file, every account `gh auth status` knows is
+                        checked, with steps 2 and 3 unset.
+  git-hosts-state.json  per host/owner: the last check, and the expiry with where it came from (the
+                        github-authentication-token-expiration header, or the mint's own report).
+Every check, renew and restore writes an auth log row (token-check, token-renew, token-restore) with host, owner, step,
+result and expiry. A token is never printed, logged, written to a state file or put in argv: it is read from gh's own
+store into memory and sent only as the Authorization header of the probe.
+
+Step command contract (steps 2 and 3): run without a shell, stdin closed, GH_TOKEN and friends removed from its env, a
+timeout of FLEET_AUTH_STEP_SECS (default 600). The last non-empty stdout line is one JSON object:
+  browser whoami -> {"login": "<account the browser is signed in as>"}
+  browser confirm, injector mint -> {"ok": true|false, "login"?, "expires"?, "name"?, "scopes"?, "reason"?}
+The step writes the new token into gh's store itself (or another sink gh reads) and never prints it: a step whose output
+holds anything shaped like a secret is discarded as failed, unread. It must leave the active gh account as it was; the
+kit fails the step if it moved and says how to put it back, and never runs `gh auth switch` itself.
+"""
+import datetime
+import json
+import os
+import re
+import subprocess
+import urllib.error
+import urllib.request
+
+A = None  # lib/fleet_auth.py, set by bind()
+
+RENEW_DAYS_DEFAULT = 3.0
+STEP_SECS_DEFAULT = 600
+PROBE_SECS = 20
+TOKEN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+EXPIRY_HEADER = "github-authentication-token-expiration"
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+BAD = ("dead", "missing", "wrong-account")  # doctor exits 1 on any of these
+
+
+def bind(mod):
+    global A
+    A = mod
+
+
+# ---------------------------------------------------------------- paths / config
+
+def config_path():
+    return os.environ.get("FLEET_AUTH_GIT_HOSTS") or os.path.join(A.auth_dir(), "git-hosts.json")
+
+
+def state_path():
+    return os.path.join(A.auth_dir(), "git-hosts-state.json")
+
+
+def gh_bin():
+    return os.environ.get("FLEET_AUTH_GH") or "gh"
+
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
+def step_secs():
+    return max(1, int(_env_float("FLEET_AUTH_STEP_SECS", STEP_SECS_DEFAULT)))
+
+
+def _name(field, v):
+    v = str(v or "").strip()
+    if not _NAME.match(v):
+        raise A.Refused("%s %r is not a host or account name" % (field, v))
+    return v
+
+
+def api_base(entry):
+    """The REST base for a host: the entry's api, else $FLEET_AUTH_GIT_API (tests point it at a fake host), else
+    api.github.com for github.com and https://HOST/api/v3 for a GitHub Enterprise host."""
+    b = entry.get("api") or os.environ.get("FLEET_AUTH_GIT_API")
+    if b:
+        return str(b).rstrip("/")
+    if entry["host"] == "github.com":
+        return "https://api.github.com"
+    return "https://%s/api/v3" % entry["host"]
+
+
+def _entry(d):
+    if not isinstance(d, dict):
+        raise A.Refused("%s: every entry is an object {host, owner, ...}" % config_path())
+    e = {"host": _name("host", d.get("host") or "github.com"), "owner": _name("owner", d.get("owner"))}
+    try:
+        e["renewDays"] = float(d.get("renewDays", _env_float("FLEET_AUTH_RENEW_DAYS", RENEW_DAYS_DEFAULT)))
+    except (TypeError, ValueError):
+        raise A.Refused("%s: renewDays for %s must be a number" % (config_path(), e["owner"]))
+    for k in ("browser", "injector"):
+        v = d.get(k)
+        if v is not None and not (isinstance(v, list) and v and all(isinstance(x, str) for x in v)):
+            raise A.Refused("%s: %s for %s must be an argv list of strings" % (config_path(), k, e["owner"]))
+        if v:
+            e[k] = v
+    if d.get("api"):
+        e["api"] = str(d["api"])
+    return e
+
+
+def entries():
+    """(entries, source): the configured host/owner list, or every account gh knows when there is no config."""
+    p = config_path()
+    try:
+        with open(p) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return [_entry({"host": a["host"], "owner": a["login"]}) for a in gh_accounts()], "gh auth status"
+    except ValueError as ex:
+        raise A.Refused("%s is not valid JSON: %s" % (p, ex))
+    if not isinstance(data, list):
+        raise A.Refused("%s must be a JSON list of {host, owner, ...}" % p)
+    return [_entry(d) for d in data], p
+
+
+def find_entry(host, owner):
+    host, owner = _name("--host", host), _name("--owner", owner)
+    es, _ = entries()
+    for e in es:
+        if e["host"] == host and e["owner"].lower() == owner.lower():
+            return e
+    return _entry({"host": host, "owner": owner})
+
+
+def read_state():
+    return A._read_json(state_path()) or {}
+
+
+def _key(e):
+    return "%s/%s" % (e["host"], e["owner"])
+
+
+def _save_state(e, **kw):
+    with A._Locked():
+        s = read_state()
+        cur = s.get(_key(e)) or {}
+        cur.update({k: v for k, v in kw.items() if v is not None})
+        s[_key(e)] = cur
+        A._write_json(state_path(), s)
+    return cur
+
+
+# ---------------------------------------------------------------- gh and the probe (the token stays in memory)
+
+def _clean_env():
+    env = dict(os.environ)
+    for k in TOKEN_ENV:
+        env.pop(k, None)  # gh must read its own store for that account, not a token this shell happens to carry
+    return env
+
+
+def gh_accounts():
+    """[{host, login, state, active}] from `gh auth status --json hosts` (no token in it). [] if gh can't say."""
+    try:
+        p = subprocess.run([gh_bin(), "auth", "status", "--json", "hosts"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_clean_env(), timeout=PROBE_SECS,
+                           universal_newlines=True)
+        data = json.loads(p.stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for host, accts in (data.get("hosts") or {}).items():
+        for a in accts or []:
+            if isinstance(a, dict) and a.get("login"):
+                out.append({"host": a.get("host") or host, "login": a["login"], "state": a.get("state") or "",
+                            "active": bool(a.get("active"))})
+    return out
+
+
+def active_login(host):
+    for a in gh_accounts():
+        if a["host"] == host and a["active"]:
+            return a["login"]
+    return "(none)"
+
+
+def _read_token(e):
+    try:
+        p = subprocess.run([gh_bin(), "auth", "token", "--hostname", e["host"], "--user", e["owner"]],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           env=_clean_env(), timeout=PROBE_SECS, universal_newlines=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    tok = (p.stdout or "").strip()
+    return tok if p.returncode == 0 and tok and "\n" not in tok else None
+
+
+def parse_expiry(s):
+    """The token-expiration header ("2026-12-29 12:00:00 UTC" or "... -0800") or an ISO time -> ISO UTC, or ""."""
+    s = " ".join(str(s or "").split())
+    if not s:
+        return ""
+    t = None
+    for fmt in ("%Y-%m-%d %H:%M:%S %z", "%Y-%m-%d %H:%M %z"):
+        try:
+            t = datetime.datetime.strptime(re.sub(r" (UTC|GMT)$", " +0000", s), fmt)
+            break
+        except ValueError:
+            pass
+    if t is None:
+        try:
+            t = A.parse_time(s)
+        except (ValueError, TypeError):
+            return ""
+    return t.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def days_left(iso):
+    if not iso:
+        return None
+    try:
+        return round((A.parse_time(iso) - datetime.datetime.now(datetime.timezone.utc)).total_seconds() / 86400, 1)
+    except (ValueError, TypeError):
+        return None
+
+
+def _get(e, path, tok):
+    """(status, json body, headers) for GET {api}{path} with the token as the Authorization header. status 0 = no
+    answer. The token is only ever in this header."""
+    req = urllib.request.Request(api_base(e) + path, headers={
+        "Authorization": "token " + tok, "Accept": "application/vnd.github+json", "User-Agent": "fleet-auth"})
+    try:
+        with urllib.request.urlopen(req, timeout=PROBE_SECS) as r:
+            return r.status, json.loads(r.read().decode("utf-8", "replace") or "null"), r.headers
+    except urllib.error.HTTPError as ex:
+        return ex.code, None, ex.headers
+    except (urllib.error.URLError, OSError, ValueError) as ex:
+        return 0, type(ex).__name__, {}
+
+
+def probe(e):
+    """{result: alive | wrong-account | dead | missing | unknown, login?, expires?, reason?}. Only a 401 is dead: a
+    timeout, a 5xx or a rate limit is unknown, so a network blip never starts a sign-in."""
+    tok = _read_token(e)
+    if not tok:
+        return {"result": "missing", "reason": "gh holds no token for %s on %s" % (e["owner"], e["host"])}
+    code, body, hdr = _get(e, "/user", tok)
+    tok = None
+    if code == 401:
+        return {"result": "dead", "reason": "HTTP 401 from GET /user"}
+    if code == 0:
+        return {"result": "unknown", "reason": "no answer from %s (%s)" % (api_base(e), body)}
+    if code != 200 or not isinstance(body, dict):
+        return {"result": "unknown", "reason": "HTTP %d from GET /user" % code}
+    exp = parse_expiry(hdr.get(EXPIRY_HEADER))
+    login = str(body.get("login") or "")
+    out = {"result": "alive" if login.lower() == e["owner"].lower() else "wrong-account", "login": login}
+    if exp:
+        out["expires"] = exp
+        out["expiresFrom"] = "header"
+    return out
+
+
+# ---------------------------------------------------------------- keys a grant revoke would take with it
+
+def _pages(e, path, tok):
+    """Every item of a paged list endpoint, or None when it does not answer 200 (no scope, no admin, no answer)."""
+    out, page = [], 1
+    while page <= 20:
+        code, body, _ = _get(e, "%s%sper_page=100&page=%d" % (path, "&" if "?" in path else "?", page), tok)
+        if code != 200:
+            return None
+        items = body.get("secrets") if isinstance(body, dict) else body
+        if not isinstance(items, list):
+            return None
+        out += items
+        if len(items) < 100:
+            return out
+        page += 1
+    return out
+
+
+def _norm(s):
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def deploy_key_secrets(e, tok, repos=None):
+    """[{repo, secret, keys: [{id, title}], match: id or None}] for every repo holding an Actions secret named like
+    *DEPLOY_KEY*. A deploy key matches when its title holds the secret's stem (HOMEBREW_DEPLOY_KEY -> homebrew; a bare
+    DEPLOY_KEY matches any key), first on the secret's own repo, then on any other repo the account owns (the key often
+    sits on the repo the workflow pushes to). Repos whose secrets or keys can't be read are listed with match "unknown"."""
+    if repos is None:
+        repos = e.get("repos")
+    if repos is None:
+        got = _pages(e, "/user/repos?affiliation=owner", tok)
+        repos = [r.get("full_name") for r in got or [] if isinstance(r, dict) and r.get("full_name")]
+
+    def one(repo):
+        secs = _pages(e, "/repos/%s/actions/secrets" % repo, tok)
+        if secs is None:
+            return []
+        names = [s.get("name") for s in secs if isinstance(s, dict) and "DEPLOYKEY" in _norm(s.get("name")).upper()]
+        if not names:
+            return []
+        keys = _pages(e, "/repos/%s/keys" % repo, tok)
+        rows = []
+        for n in names:
+            if keys is None:
+                rows.append({"repo": repo, "secret": n, "keys": [], "match": "unknown"})
+                continue
+            stem = _norm(n).replace("deploykey", "")
+            ks = [{"id": k.get("id"), "title": str(k.get("title") or "")[:80]} for k in keys if isinstance(k, dict)]
+            m = [k["id"] for k in ks if stem in _norm(k["title"])]
+            rows.append({"repo": repo, "secret": n, "keys": ks, "match": m[0] if m else None})
+        return rows
+
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        rows = [r for rs in ex.map(one, repos) for r in rs]
+        if any(r["match"] is None for r in rows):  # the key often sits on the repo the secret pushes to (a tap)
+            def keys_of(repo):
+                ks = _pages(e, "/repos/%s/keys" % repo, tok) or []
+                return [(repo, k.get("id"), str(k.get("title") or "")[:80]) for k in ks if isinstance(k, dict)]
+            allk = [k for ks in ex.map(keys_of, repos) for k in ks]
+            for r in rows:
+                if r["match"] is None:
+                    stem = _norm(r["secret"]).replace("deploykey", "")
+                    m = ["%s#%s" % (repo, i) for repo, i, t in allk if repo != r["repo"] and stem in _norm(t)]
+                    if m:
+                        r["match"] = m[0]
+    return rows
+
+
+def keys_at_risk(e, repos=None):
+    """The SSH keys, GPG keys and deploy keys (on repos with a *DEPLOY_KEY* secret) the token's account holds: what a
+    revoke of the OAuth grant behind the token can delete with it. Ids, titles and names only, never key material.
+    None when the token does not answer."""
+    tok = _read_token(e)
+    if not tok:
+        return None
+    ssh = _pages(e, "/user/keys", tok)
+    gpg = _pages(e, "/user/gpg_keys", tok)
+    dep = deploy_key_secrets(e, tok, repos)
+    tok = None
+    if ssh is None and gpg is None and not dep:
+        return None
+    return {"ssh": [{"id": k.get("id"), "title": str(k.get("title") or "")[:80]} for k in ssh or []],
+            "gpg": [{"id": k.get("id"), "keyId": str(k.get("key_id") or "")[:40]} for k in gpg or []],
+            "deploy": [{"repo": d["repo"], "id": k["id"], "title": k["title"], "secret": d["secret"]}
+                       for d in dep for k in d["keys"]],
+            "secrets": dep, "unreadable": {"ssh": ssh is None, "gpg": gpg is None}}
+
+
+def key_ids(k):
+    if not k:
+        return set()
+    return (set("ssh:%s" % x["id"] for x in k["ssh"]) | set("gpg:%s" % x["id"] for x in k["gpg"])
+            | set("deploy:%s:%s" % (x["repo"], x["id"]) for x in k["deploy"]))
+
+
+def keys_summary(k):
+    if not k:
+        return "keys: could not list"
+    return "ssh [%s]; gpg [%s]; deploy [%s]" % (
+        ", ".join("%s %s" % (x["id"], x["title"]) for x in k["ssh"]),
+        ", ".join("%s %s" % (x["id"], x["keyId"]) for x in k["gpg"]),
+        ", ".join("%s#%s %s" % (x["repo"], x["id"], x["title"]) for x in k["deploy"]))
+
+
+# ---------------------------------------------------------------- log rows
+
+def _log(event, e, **kw):
+    with A._Locked():
+        row = {"id": A._next_id(A.read_log()), "at": A.now_iso(), "event": event, "by": A.me(), "for": A.me(),
+               "what": "git-host token for %s on %s" % (e["owner"], e["host"]), "host": e["host"],
+               "owner": e["owner"]}
+        for k, v in kw.items():
+            if v not in (None, ""):
+                try:
+                    row[k] = A._clean(k, v) if isinstance(v, str) else v
+                except A.Refused:
+                    row[k] = "[withheld: looked like a secret]"
+        A._append(row)
+    return row
+
+
+def check(e):
+    """Probe one token, keep its expiry, log a token-check row. The expiry header wins; with none, an expiry the
+    mint reported earlier is kept."""
+    p = probe(e)
+    st = read_state().get(_key(e)) or {}
+    if not p.get("expires") and st.get("expires") and p["result"] == "alive":
+        p["expires"], p["expiresFrom"] = st["expires"], st.get("expiresFrom") or "mint"
+    p["days"] = days_left(p.get("expires"))
+    _save_state(e, checkedAt=A.now_iso(), result=p["result"], login=p.get("login"), expires=p.get("expires"),
+                expiresFrom=p.get("expiresFrom"))
+    _log("token-check", e, result=p["result"], login=p.get("login"), expires=p.get("expires"), note=p.get("reason"))
+    return p
+
+
+def due(e, p):
+    """Needs work: dead, missing or the wrong account, or alive with an expiry inside renewDays. No expiry is never
+    due (a keyring OAuth grant has none)."""
+    if p["result"] in BAD:
+        return True
+    return p["result"] == "alive" and p.get("days") is not None and p["days"] <= e["renewDays"]
+
+
+# ---------------------------------------------------------------- steps 2 and 3
+
+def _argv(tmpl, e, action):
+    return [os.path.expanduser(a.replace("{host}", e["host"]).replace("{owner}", e["owner"])
+                               .replace("{action}", action)) for a in tmpl]
+
+
+def run_step(tmpl, e, action):
+    """Run a step command; return its cleaned JSON result. Output shaped like a secret is discarded unread."""
+    env = _clean_env()
+    env.update(FLEET_AUTH_STEP_HOST=e["host"], FLEET_AUTH_STEP_OWNER=e["owner"], FLEET_AUTH_STEP_ACTION=action)
+    try:
+        p = subprocess.run(_argv(tmpl, e, action), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=env, timeout=step_secs(), universal_newlines=True)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": "%s timed out after %ds" % (action, step_secs())}
+    except OSError as ex:
+        return {"ok": False, "reason": "%s could not run (%s)" % (action, ex.strerror or type(ex).__name__)}
+    lines = [ln for ln in ((p.stdout or "") + "\n" + (p.stderr or "")).splitlines() if ln.strip()]
+    if any(A.is_secret(ln) for ln in lines):
+        return {"ok": False, "reason": "%s output looked like a secret; discarded unread" % action}
+    out_lines = [ln for ln in (p.stdout or "").splitlines() if ln.strip()]
+    try:
+        res = json.loads(out_lines[-1]) if out_lines else None
+    except ValueError:
+        res = None
+    if not isinstance(res, dict):
+        return {"ok": False, "reason": "%s exit %d with no JSON result line" % (action, p.returncode)}
+    out = {"ok": bool(res.get("ok", action == "whoami")) and p.returncode == 0}
+    for k in ("login", "expires", "name", "scopes", "reason"):
+        if res.get(k):
+            try:
+                out[k] = A._clean(k, res[k], 120)
+            except A.Refused:
+                return {"ok": False, "reason": "%s %s looked like a secret; discarded" % (action, k)}
+    if out.get("expires"):
+        out["expires"] = parse_expiry(out["expires"])
+    return out
+
+
+def _decide_call(e, mode, why):
+    """Step 4: one DECIDE call per host/owner while it is open."""
+    q = "AUTH: the %s token for %s on %s could not be %s by steps 1 to 3 (%s). Make a new one by hand?" % (
+        e["host"], e["owner"], e["host"], "renewed" if mode == "renew" else "restored", why)
+    q = A._clean("question", q, 400)
+    head = q.split(" could not ")[0]
+    for d in A.mesh.decisions():
+        if d.get("status") == "open" and str(d.get("question") or "").startswith(head):
+            return d.get("id"), "already open"
+    res = A.mesh.t_decision_open({"question": q, "from": A.me(), "options": [
+        "I'll make a new token for %s by hand and tell AUTH" % e["owner"], "Leave it for now"]})
+    m = re.match(r"opened (Q\d+)", res)
+    return (m.group(1) if m else ""), res
+
+
+def restore(e, mode="restore", ask_id=""):
+    """Steps 1 to 4 for one host/owner. mode renew skips the cached step's early exit (the token works but is about
+    to lapse). Returns (ok, step, result dict); every attempt is logged."""
+    A._guard_signin("%s a git-host token" % mode)
+    event = "token-renew" if mode == "renew" else "token-restore"
+    p = check(e)
+    if p["result"] == "unknown":
+        _log(event, e, step="cached", result="unknown", note="probe gave no answer, nothing minted: %s" % p.get("reason"))
+        return False, "cached", p
+    if p["result"] == "alive" and mode != "renew":
+        _log(event, e, step="cached", result="ok", login=p.get("login"), expires=p.get("expires"))
+        return True, "cached", p
+    old_exp = p.get("expires") if p["result"] == "alive" else ""
+    known = _keys_before(e, p, event)
+    tried = []
+    for step, flow, action in (("browser", "session", "confirm"), ("injector", "password", "mint")):
+        tmpl = e.get(step)
+        if not tmpl:
+            tried.append("%s not configured" % step)
+            continue
+        if step == "browser":  # the account check comes before anything is confirmed
+            w = run_step(tmpl, e, "whoami")
+            if (w.get("login") or "").lower() != e["owner"].lower():
+                why = ("browser signed in as %s, not %s" % (w["login"], e["owner"])) if w.get("login") else (
+                    "browser whoami: %s" % (w.get("reason") or "no login"))
+                _log(event, e, step="browser", result="skipped", note=why)
+                tried.append(why)
+                continue
+        before = active_login(e["host"])
+        row, _, _ = A.begin("%s %s" % (mode, row_what(e)), ask_id=ask_id, flow=flow)
+        r = run_step(tmpl, e, action)
+        after = active_login(e["host"])
+        v = probe(e) if r.get("ok") else {"result": "not probed"}
+        exp = v.get("expires") or r.get("expires") or ""
+        why = ""
+        if not r.get("ok"):
+            why = "%s: %s" % (step, r.get("reason") or "failed")
+        elif after != before:
+            why = ("%s moved the active gh account on %s from %s to %s; put it back with gh auth switch --hostname %s "
+                   "--user %s" % (step, e["host"], before, after, e["host"], before))
+        elif v["result"] != "alive":
+            why = "%s said ok but GET /user is %s%s" % (step, v["result"], (" as %s" % v["login"]) if v.get("login")
+                                                         else "")
+        elif mode == "renew" and old_exp and not (exp and exp > old_exp):
+            why = "%s said ok but the expiry did not move past %s" % (step, old_exp)
+        A.end(row["id"], "failed" if why else "ok", note=why or ("%s, expires %s" % (step, exp or "never")))
+        if why:
+            _log(event, e, step=step, result="failed", sign_in=row["id"], note=why)
+            tried.append(why)
+            continue
+        _save_state(e, checkedAt=A.now_iso(), result="alive", login=v.get("login"), expires=exp or None,
+                    expiresFrom=(v.get("expiresFrom") or "mint") if exp else None)
+        res = {"result": "alive", "login": v.get("login"), "expires": exp, "days": days_left(exp)}
+        _log(event, e, step=step, result="ok", sign_in=row["id"], login=v.get("login"), expires=exp,
+             note=" ".join(x for x in (r.get("name"), r.get("scopes")) if x))
+        lost = _keys_after(e, known, step, mode)
+        if lost:
+            res["lostKeys"] = lost
+        return True, step, res
+    qid, res = _decide_call(e, mode, "; ".join(tried) or p["result"])
+    _log(event, e, step="decide", result="called", note="%s: %s" % (qid or "no call", "; ".join(tried)))
+    return False, "decide", {"result": p["result"], "decision": qid, "tried": tried, "res": res}
+
+
+def keys_watched():
+    return os.environ.get("FLEET_AUTH_KEYS", "1") != "0"
+
+
+def _keys_before(e, p, event):
+    """Before a step that may replace the OAuth grant behind the token: list the keys a revoke of that grant deletes
+    with it, log them as a warning, keep their ids. A dead token can't list, so the ids from the last listing (renew,
+    doctor) are the baseline. Returns the baseline id set."""
+    if not keys_watched():
+        return set()
+    k = keys_at_risk(e) if p["result"] == "alive" else None
+    if k is not None:
+        _save_state(e, keys=sorted(key_ids(k)), keysAt=A.now_iso())
+        _log("token-keys", e, step="before", result="listed",
+             note="revoking the grant behind this token also deletes the keys made through it; %s" % keys_summary(k))
+        return key_ids(k)
+    return set((read_state().get(_key(e)) or {}).get("keys") or [])
+
+
+def _keys_after(e, known, step, mode):
+    """After a step brought the token back: list again, and flag every baseline key that is gone (a deploy key that
+    died with a revoked grant breaks the workflow holding its secret). Opens one DECIDE call for lost keys."""
+    if not keys_watched():
+        return []
+    k = keys_at_risk(e)
+    if k is None:
+        return []
+    _save_state(e, keys=sorted(key_ids(k)), keysAt=A.now_iso())
+    lost = sorted(known - key_ids(k))
+    if not lost:
+        return []
+    _log("token-keys", e, step=step, result="lost", note="gone after the %s: %s" % (mode, ", ".join(lost)))
+    q = A._clean("question", "AUTH: %d key(s) for %s on %s are gone after the token %s (%s). Re-add them (a deploy "
+                 "key also needs its *DEPLOY_KEY* secret updated)?" % (len(lost), e["owner"], e["host"], mode,
+                                                                       ", ".join(lost)), 400)
+    head = q.split(" are gone ")[0]
+    if not any(d.get("status") == "open" and str(d.get("question") or "").startswith(head) for d in A.mesh.decisions()):
+        A.mesh.t_decision_open({"question": q, "from": A.me(), "options": [
+            "I'll re-add the keys and their secrets", "Leave them gone"]})
+    return lost
+
+
+def row_what(e):
+    return "git-host token for %s on %s" % (e["owner"], e["host"])
+
+
+# ---------------------------------------------------------------- renew watch, doctor
+
+def _ask_open(e):
+    tag = row_what(e)
+    return any(tag in str(r.get("what") or "") for r in A.open_asks())
+
+
+def renew(events=False):
+    """[(entry, check, action)]: renew what is due as AUTH or the human; any other role files one ask per token."""
+    es, _ = entries()
+    out = []
+    for e in es:
+        p = check(e)
+        if not due(e, p):
+            out.append((e, p, "ok"))
+            continue
+        why = p["result"] if p["result"] != "alive" else "expires in %sd" % p["days"]
+        if events:
+            out.append((e, p, "event"))
+        elif A.role() in A.SIGNIN_ROLES:
+            ok, step, r = restore(e, "renew" if p["result"] == "alive" else "restore")
+            out.append((e, r, "%s via %s" % ("renewed" if ok else "not renewed", step)))
+        elif _ask_open(e):
+            out.append((e, p, "ask already open"))
+        else:
+            row, _ = A.ask("renew %s (%s): fleet auth restore git-host --host %s --owner %s" % (
+                row_what(e), why, e["host"], e["owner"]), "the renew watch found it")
+            out.append((e, p, "asked AUTH %s" % row["id"]))
+    return out
+
+
+def event_line(e, p):
+    typ = "auth.token-%s" % ("expiring" if p["result"] == "alive" else p["result"])
+    return json.dumps({"at": A.now_iso(), "type": typ, "ref": _key(e), "kind": "ask",
+                       "title": "%s is %s" % (row_what(e), p["result"] if p["result"] != "alive" else
+                                               "expiring in %sd" % p["days"]),
+                       "fields": {"host": e["host"], "owner": e["owner"], "result": p["result"],
+                                  "expires": p.get("expires") or ""}}, sort_keys=True)
+
+
+def doctor(keys=True):
+    """(rc, rows, extra, src): one row per configured token, plus gh accounts gh itself fails to log in. With keys,
+    each live token's repos are checked for a *DEPLOY_KEY* Actions secret with no matching deploy key."""
+    keys = keys and keys_watched()
+    es, src = entries()
+    rows = []
+    for e in es:
+        p = check(e)
+        flag = {"alive": "OK", "dead": "DEAD", "missing": "MISSING", "wrong-account": "WRONG-ACCOUNT",
+                "unknown": "UNKNOWN"}[p["result"]]
+        if p["result"] == "alive" and p.get("days") is not None and p["days"] <= e["renewDays"]:
+            flag = "SOON"
+        row = {"host": e["host"], "owner": e["owner"], "flag": flag, "result": p["result"],
+               "login": p.get("login") or "", "expires": p.get("expires") or "", "days": p.get("days"),
+               "renewDays": e["renewDays"], "reason": p.get("reason") or "",
+               "steps": [k for k in ("browser", "injector") if e.get(k)], "deployKeys": []}
+        if keys and p["result"] == "alive":
+            k = keys_at_risk(e)
+            if k is not None:  # also the baseline a later restore compares against
+                _save_state(e, keys=sorted(key_ids(k)), keysAt=A.now_iso())
+                row["deployKeys"] = k["secrets"]
+            for d in row["deployKeys"]:
+                if d["match"] is None:
+                    _log("token-keys", e, step="doctor", result="no-deploy-key",
+                         note="%s holds Actions secret %s but no deploy key titled like it (keys: %s)" % (
+                             d["repo"], d["secret"], ", ".join("%s %s" % (k["id"], k["title"]) for k in d["keys"])
+                             or "none"))
+        rows.append(row)
+    known = set((e["host"], e["owner"].lower()) for e in es)
+    extra = [a for a in gh_accounts() if a["state"] and a["state"] != "success"
+             and (a["host"], a["login"].lower()) not in known]
+    rc = 1 if (any(r["result"] in BAD for r in rows) or extra
+               or any(d["match"] is None for r in rows for d in r["deployKeys"])) else 0
+    return rc, rows, extra, src
