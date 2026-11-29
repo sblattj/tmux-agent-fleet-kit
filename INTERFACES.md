@@ -1210,7 +1210,7 @@ fleet bootstrap ...                                                             
     `WARN keys gone since the last listing: ...` when SSH, GPG or deploy keys vanished across the step.
   - `renew [--events]` (anyone; auth and unset renew, other roles file one `ask` per token while it is open): tokens
     dead or inside `renewDays` (default `FLEET_AUTH_RENEW_DAYS`, 3). `--events` prints WATCH event lines for a
-    `command` source. Exit 1 when one was not renewed.
+    `command` source. Exit 1 when a renew it ran failed; a token handed to AUTH as an ask exits 0.
   - `doctor [--json] [--no-keys]` (anyone): per host/owner `DEAD`, `WRONG-ACCOUNT`, `MISSING`, `SOON`, `UNKNOWN` or
     alive with days left, gh accounts that fail to log in, and per `*DEPLOY_KEY*` Actions secret `ok`,
     `NO-DEPLOY-KEY` or `UNKNOWN`. Exit 1 on a dead, missing or wrong-account token or a `NO-DEPLOY-KEY`.
