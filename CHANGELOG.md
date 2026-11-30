@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.17.0 (2026-11-29)
+
+AUTH brings lapsed git-host tokens back on its own, rotates a leaked one in the safe order, checks every token and deploy-key secret, and signs the Claude CLI back in to the subscription after DECIDE's call.
+
+Refs #77 (it stays open: the live "restore with no human step" check runs after the password injector's token command ships).
+
+### Added
+
+- `fleet auth restore git-host --host H --owner O [--ask A<n>]` (AUTH or the human): cached token, then the human's browser only when it is signed in as O, then the password injector, then one DECIDE call. The kit checks the result itself (`GET /user` as O). It never runs `gh auth switch`, and a step that moves the active gh account fails.
+- `fleet auth renew [--events]`: the expiry watch, usable as a WATCH `command` source. AUTH renews; any other role files one ask per token. Exit 1 when a renew it ran failed.
+- `fleet auth doctor [--no-keys]`: OK, DEAD, WRONG-ACCOUNT, MISSING, SOON or UNKNOWN per token, plus `NO-DEPLOY-KEY` for a `*DEPLOY_KEY*` Actions secret with no matching deploy key (names and ids only).
+- `fleet auth rotate git-host --host H --owner O [--whole-grant] [--ask A<n>]`: replaces a leaked token. GitHub's `credentials/revoke` on a gh OAuth token (`gho_`) revokes the whole grant: every gh token on every machine, a newly minted one too, and the keys made through it. So a `gho_` token is never revoked as one token; without `--whole-grant` nothing is revoked or minted, one DECIDE call opens and the exit is 3 (one token only is `gh auth refresh`). Otherwise the old token is revoked first and must answer 401, the new one is minted after, and lost keys get a WARN and a DECIDE call to re-add them in the GitHub web session, where keys survive a grant revoke.
+- `fleet auth keys git-host`: the SSH, GPG and deploy keys a grant revoke would delete. Restore, renew and rotate compare them before and after.
+- `fleet auth claude-login [--expect-account EMAIL [--expect-org UUID]]`: reads the consent page's "Logged in as" and aborts before Authorize when it is another account (exit 3), then checks the email and org after login (exit 4). The code goes through a 0600 file, never stdout or argv.
+
+### Fixed
+
+- `fleet auth end` writes the served ask id on its `ended` row, and `fleet auth resolve A<n>` on an ask an ended sign-in already served prints `OK A<n> already closed by A<m> ended <result>` and exits 0 instead of failing.
+- Token masks show at most the 4-char type prefix; every git-host test checks all output and state for any 5-char run of a token.
+- The tab warning in `fleet-lifecycle` says to close only agent-origin tabs, and the CDP fixture tests close only tabs they opened.
+
+### Docs and tests
+
+- The auth-desk design, INTERFACES, the README and the AUTH role text (Claude and Codex) say the same; `docs/git-hosts.example.json` is the config template.
+- Tests: `test/test_auth_githost.py` and `test/test_auth_claude.py` are new, and `test/test_auth.py` gains one. The three files run 119 tests: 51 failures and 2 errors on v0.16.0, all green here (2 skipped).
+
 ## v0.16.0 (2026-11-29)
 
 AUTH can close an ask that got fixed without a sign-in (#76).
