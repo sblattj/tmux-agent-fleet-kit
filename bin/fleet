@@ -22,7 +22,7 @@
 #                                                       viewer can see it, block art otherwise (mosh), always a text line;
 #                                                       FLEET_GFX=auto|kitty|symbols|text; never sets a tmux option (bin/fleet-show)
 #   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--no-proof] [--dry-run]
-#                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN) (bin/fleet-desks)
+#                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
 #   fleet tick|park|reopen|cleanup|handoff|forget ...   lifecycle, handled by bin/fleet-lifecycle
 #   fleet watch run|check|status|stats|serve|webhook ...  WATCH engine: poll sources, route events to DECIDE/LEARN (bin/fleet-watch)
 #   fleet ui serve|url [--port P] [--tab T]             one loopback page for every desk: /decide /learn /watch /route,
@@ -35,6 +35,11 @@
 #                                                       AUTH engine: hand-offs, one sign-in at a time, heads-up to DECIDE,
 #                                                       append-only auth log (bin/fleet-auth)
 #   fleet probe <verb>|stats|nuked|resume ...           DECIDE read-only probes (bin/fleet-probe)
+#   fleet browse claim|release|leases|sweep|reap|relaunch|fg|port ...
+#                                                       BROWSE desk tools: advisory tab-lease records on top of cdp-toolkit
+#                                                       claim_page/release_page (never a gate), lease loss on park/stop,
+#                                                       agent-tab reaping, the one-relauncher lock, one foreground job at a
+#                                                       time (lib/fleet_browse.py)
 #   fleet side start|end|ls|show|adopt-ach ...          side runs: a lane's child runs outside tmux (lib/fleet_side.py)
 #   fleet feed start URL --token-file PATH [...]|ls|stop N|status N
 #                                                       follow a remote call transcript into a local file for fleet listen (lib/fleet_feed.py)
@@ -64,7 +69,7 @@
 #                                 open as a pane on that side of NAME's pane instead of a new window
 #   --split-right-of NAME         same as --split right --of NAME
 #   --size PCT                    with a split: the new pane's share of NAME's pane, 1-99 percent
-#   --role route|decide|watch|learn|auth|worker|probe
+#   --role route|decide|watch|learn|auth|browse|worker|probe
 #                                 role context + deny list (default worker; desk mode defaults to decide)
 #                                 the old names orchestrator, desk and listener are refused in every mode (renamed route, decide, watch)
 #                                 except in resume mode, which fleet reopen uses for live pre-desks lanes;
@@ -298,7 +303,7 @@ cmd_launch() {
     desk) die "role desk is renamed decide (--role decide)" ;;
     listener) die "role listener is renamed watch (--role watch)" ;;
   esac
-  case $role in route|decide|watch|learn|auth|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|worker|probe)" ;; esac
+  case $role in route|decide|watch|learn|auth|browse|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|worker|probe)" ;; esac
   if [ "$role" = probe ]; then # fail closed: a probe lane must drop Bash and writes (docs/design/four-desks.md 2.5)
     local why
     why=$(python3 "$ROOT/lib/fleet_probe.py" can-host "$cli" 2>&1) || die "role probe refused on --cli $cli: ${why#NO }"
@@ -469,7 +474,7 @@ cmd_launch() {
     claude)
       exports="export $SKIPVAR=1 FLEET_MESH=$(printf '%q' "$ROOT/lib/fleet_mesh.py")"  # role hooks: mirror SendMessage, add skill add-ons (#82)
       # issue #5: a standing desk never hands its session to a background job on exit (that job would keep the name)
-      case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1" ;; esac
+      case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth|*:browse) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1" ;; esac
       if [ "$resume" = 1 ]; then
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny$rflags --resume $sid"
       else
@@ -1041,6 +1046,8 @@ cmd_stop() {
   tm kill-pane -t "$pane" || die "could not kill pane $pane"
   flog "$name stopped pane=$pane"
   echo "OK stopped $name pane=$pane"
+  # issue #84: a stopped lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the stop
+  python3 "$ROOT/lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
 }
 
 # ---- allow-passthrough (v0.8.1): on by default for the whole fleet server, so `fleet show` draws real images
@@ -1134,6 +1141,7 @@ case $sub in
   remote) exec bash "$BINDIR/fleet-remote" "$@" ;;  # phone/tablet attach over ssh+mosh on a private overlay
   bootstrap) role_guard bootstrap; exec bash "$ROOT/bootstrap.sh" "$@" ;;  # new computer: packages, CLIs, ssh PATH, desks, root script (issue #40)
   side) exec python3 "$ROOT/lib/fleet_side.py" "$@" ;;  # side runs: start|end|ls|show (+ later subcommands)
+  browse) exec python3 "$ROOT/lib/fleet_browse.py" "$@" ;;  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
   tick|park|reopen|cleanup|handoff|forget)
     case $sub in

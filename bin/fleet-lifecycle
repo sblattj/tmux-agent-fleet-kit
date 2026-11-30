@@ -17,14 +17,17 @@
 # Columns: TIER = the lane's roster model (or -); LAST-ACTIVE = age of the newest of tmux window_activity,
 # the claude sessions/<pid>.json statusUpdatedAt, roster lastActive; UNREAD = unread/young (young = under 3600 s old).
 # After the table, text tick prints `chrome tabs: N (agent A, other B)` (read-only GET FLEET_CDP_URL/json/list,
-# type page; agent = a cdp-toolkit origin record exists; just N when CDP_ARTIFACT_DIR is absent), a WARN line when
+# type page; agent = a cdp-toolkit origin record exists; just N when CDP_ARTIFACT_DIR is absent), then on the same line
+# `; leases: LANE N, ..., unlabelled M` (fleet browse records plus cdp-toolkit leases labelled with a lane name, issue
+# #84); just before it, `browse: LANE (why) lost N lease(s): ...` for each parked, stopped or forgotten lane that still
+# held one (fleet browse sweep: records move to BROWSE's reap list; never closes a tab), a WARN line when
 # N > FLEET_TAB_WARN, and `chrome tabs: unavailable` when Chrome can't be read. Before it, `WARN desks down: deskA (ROUTE
 # dead, DECIDE missing); run fleet desks up` when a desk of deskA or deskB has a dead or missing pane. --json output is unchanged.
 # Then one `STALE mesh <lane> pid N: <why>` line per fleet-mesh server of this kit running older code than lib/fleet_mesh.py
 # on disk (issue #31; FLEET_TICK_NO_MESH_SCAN=1 skips the ps scan).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
-# replaced by the four desks): `fleet forget` it; - = nothing. Only workers are parked: route/decide/watch/learn/auth never are,
+# replaced by the four desks): `fleet forget` it; - = nothing. Only workers are parked: route/decide/watch/learn/auth/browse never are,
 # and `fleet park` refuses a standing desk (retire one with `fleet handoff NAME` then `fleet stop NAME`).
 # Stopped-since time, in order: roster goalStoppedAt (epoch secs or ISO), the transcript record's timestamp
 # (claude), the goals db row's updated_at else db mtime (codex), session time.updated (opencode), else file mtime.
@@ -573,6 +576,31 @@ def chrome_tabs():
     return len(ids), agent
 
 
+def browse_lib():
+    """lib/fleet_browse (issue #84), or None when FLEET_KIT_LIB is unset."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return None
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_browse
+    except ImportError:
+        return None
+    return fleet_browse
+
+
+def browse_sweep():
+    """Issue #84: a parked, stopped or forgotten lane loses its tab leases at the next tick (a line for each)."""
+    fb = browse_lib()
+    if not fb:
+        return
+    try:
+        fb.sweep()
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN browse sweep: %s" % e)
+
+
 def print_chrome_tabs():
     try:
         warn = int(os.environ.get("FLEET_TAB_WARN", "50"))
@@ -583,18 +611,23 @@ def print_chrome_tabs():
         print("chrome tabs: unavailable")
         return
     n, agent = t
-    print("chrome tabs: %d" % n if agent is None else "chrome tabs: %d (agent %d, other %d)" % (n, agent, n - agent))
+    line = "chrome tabs: %d" % n if agent is None else "chrome tabs: %d (agent %d, other %d)" % (n, agent, n - agent)
+    fb = browse_lib()
+    ls = fb.leases_summary() if fb else ""
+    if ls and not (agent is None and ls == "leases: none"):  # no cdp-toolkit dir and no records: just the count
+        line += "; " + ls
+    print(line)
     if n > warn:
         print("WARN chrome tabs %d > %d (FLEET_TAB_WARN): close only tabs you opened yourself (origin agent); never an unknown-origin tab" % (n, warn))
 
 
 def desks_line(r):
-    """'WARN desks down: ...' when window deskA (AUTH over ROUTE | DECIDE) or deskB (WATCH|LEARN) has a dead or missing desk pane
+    """'WARN desks down: ...' when window deskA (AUTH over ROUTE | DECIDE) or deskB (WATCH|LEARN, BROWSE under LEARN) has a dead or missing desk pane
     (issue #9: lanes report to ROUTE and ask DECIDE, so a fleet without them runs unanswered), else ''."""
     rc, out = tm("list-panes", "-a", "-F", "#{pane_id} #{pane_dead}")
     live = set(ln.split()[0] for ln in (out.splitlines() if rc == 0 else []) if ln.endswith(" 0"))
     bad = []
-    for win, desks in (("deskA", ("ROUTE", "DECIDE", "AUTH")), ("deskB", ("WATCH", "LEARN"))):
+    for win, desks in (("deskA", ("ROUTE", "DECIDE", "AUTH")), ("deskB", ("WATCH", "LEARN", "BROWSE"))):
         why = []
         for d in desks:
             e = r.get(d) if isinstance(r.get(d), dict) else None
@@ -624,6 +657,7 @@ def cmd_tick(args):
             print(dl)
         for ln in stale_mesh_lines():
             print(ln)
+        browse_sweep()
         print_chrome_tabs()
         return
     rows = [("NAME", "CLI", "ROLE", "TIER", "LAST-ACTIVE", "GOAL", "UNREAD", "ACTION")]
@@ -642,6 +676,7 @@ def cmd_tick(args):
         print(dl)
     for ln in stale_mesh_lines():
         print(ln)
+    browse_sweep()
     print_chrome_tabs()
 
 
@@ -1077,7 +1112,7 @@ cmd_park() {
   need jq; need python3
   has_lane "$name" || die "no lane named $name in the roster"
   case $(roster_get "$name" role) in  # standing desks are never parked (fleet-rules); a desk retires by handoff + stop
-    route|decide|watch|learn|auth) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name" ;;
+    route|decide|watch|learn|auth|browse) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name" ;;
   esac
   case $(roster_get "$name" status) in parked|archived) echo "OK $name already $(roster_get "$name" status)"; return 0 ;; esac
   pane=$(roster_get "$name" pane); cli=$(roster_get "$name" cli); pid=$(roster_get "$name" pid)
@@ -1119,6 +1154,8 @@ cmd_park() {
     '{status:"parked",parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + (if $c then {compactedAt:$c} else {} end)')"
   flog "$name parked pane=$pane goal=$gs"
   echo "OK parked $name goal=$gs resume=${res:-none}"
+  # issue #84: a parked lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the park
+  python3 "$HERE/../lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
 }
 
 message_waiting() { # name -> exit 0 when its inbox has an unread line under 600 s old (the message a reopen delivers)

@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""fleet browse: tab-lease bookkeeping, lease cleanup, the browser-relaunch lock and foreground jobs (issue #84).
+
+  fleet browse claim <targetId|lease-token> [--lane NAME] [--note TEXT]
+        record that lane NAME (default $FLEET_NAME) holds a tab. Advisory bookkeeping, never a gate: the lease
+        itself comes from cdp-toolkit's claim_page in the lane's own MCP server (label: the lane name); the
+        `cdp` CLI refuses claim_page, so this command records it and checks the lease file, and never mints one
+  fleet browse release <targetId|lease-token|--all> [--lane NAME]
+        drop the record and give the cdp-toolkit lease back with release_page (only while its record still
+        carries the token's nonce and its holder is alive)
+  fleet browse leases [--json]       leases per lane: fleet records plus cdp-toolkit leases labelled with a lane name
+  fleet browse sweep [--quiet]       a parked, stopped or forgotten lane loses its leases (fleet tick and park run it);
+                                     their tabs go on the reap list. Never closes a tab
+  fleet browse reap [--dry-run]      BROWSE's job: close the reap list's tabs and the gone lanes' tabs, by target id,
+                                     only when cdp-toolkit's origin record says agent. An unknown-origin tab is never closed
+  fleet browse relaunch [--ttl S] [--wait S]
+        the debug port is down: one lane relaunches (FLEET_BROWSER_RELAUNCH, a shell command), every other lane
+        that arrives meanwhile waits for the port instead of relaunching too. A lock older than --ttl is taken over
+  fleet browse fg [--wait S] [--ttl S] -- CMD [ARGS...]
+        run a foreground job (activate, print, window capture) one at a time; the front tab from before the job
+        is activated again afterwards
+  fleet browse port                  exit 0 when the debug port answers
+
+Env: FLEET_STATE, FLEET_CDP_URL (http://127.0.0.1:9222), CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, cdp-toolkit's lease and
+origin records), FLEET_CDP_CLI (a command that stands in for `fleet-cdp-toolkit cli`; tests), FLEET_BROWSER_RELAUNCH,
+FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET.
+"""
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.environ.get("FLEET_STATE") or os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "fleet")
+BDIR = os.path.join(STATE, "browse")
+LEDGER = os.path.join(BDIR, "leases.json")
+REAP = os.path.join(BDIR, "reap.jsonl")
+SWEPT = os.path.join(BDIR, "swept.json")  # lane:target:nonce of dead-holder leases already handed to the reap list
+TOKEN_RE = re.compile(r"^(chrome@[A-Za-z0-9_]+|chrome|firefox):(.+):([0-9a-f]{24})$")
+GONE_STATUS = ("parked", "done", "archived")
+
+
+def cdp_url():
+    return os.environ.get("FLEET_CDP_URL", "http://127.0.0.1:9222").rstrip("/")
+
+
+def art_dir():
+    return os.environ.get("CDP_ARTIFACT_DIR", "/tmp/cdp-toolkit")
+
+
+def safe_id(i):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", i)
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def die(msg, rc=1):
+    print("FAIL " + msg, file=sys.stderr)
+    sys.exit(rc)
+
+
+# ------------------------------------------------------------------ state
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def save_ledger(d):
+    os.makedirs(BDIR, exist_ok=True)
+    tmp = "%s.%d.tmp" % (LEDGER, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=1, sort_keys=True)
+    os.replace(tmp, LEDGER)
+
+
+def roster():
+    return load_json(os.path.join(STATE, "roster.json"), {})
+
+
+def live_panes():
+    sock = os.environ.get("FLEET_TMUX_SOCKET") or ""
+    cmd = ["tmux"] + (["-L", sock] if sock else []) + ["list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"]
+    try:
+        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True).stdout
+    except OSError:
+        return set()
+    return set(ln.split()[0] for ln in out.splitlines() if ln.endswith(" 0"))
+
+
+def gone_lanes(names, r=None, panes=None):
+    """name -> why, for lanes that are parked, done, archived, stopped (pane dead) or not in the roster at all."""
+    r = roster() if r is None else r
+    panes = live_panes() if panes is None else panes
+    out = {}
+    for n in names:
+        e = r.get(n)
+        if not isinstance(e, dict):
+            out[n] = "not in the roster"
+        elif e.get("status") in GONE_STATUS:
+            out[n] = e["status"]
+        elif not e.get("pane") or e.get("pane") not in panes:
+            out[n] = "stopped (pane %s dead)" % (e.get("pane") or "-")
+    return out
+
+
+# ------------------------------------------------------------------ cdp-toolkit records
+def parse_token(s):
+    m = TOKEN_RE.match(s or "")
+    return (m.group(1), m.group(2), m.group(3)) if m else None
+
+
+def read_record(kind, backend, target):
+    p = os.path.join(art_dir(), "%s-%s-%s.json" % (kind, backend, safe_id(target)))
+    rec = load_json(p, {})
+    return rec or None
+
+
+def cdp_leases():
+    """Every cdp-toolkit lease record (lease-<backend>-<id>.json), parsed; unparseable files are skipped."""
+    out = []
+    d = art_dir()
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for fn in sorted(names):
+        m = re.match(r"^lease-(chrome@[A-Za-z0-9_]+|chrome|firefox)-(.+)\.json$", fn)
+        if not m:
+            continue
+        rec = load_json(os.path.join(d, fn), {})
+        if isinstance(rec.get("nonce"), str) and isinstance(rec.get("pid"), int):
+            rec.setdefault("backend", m.group(1))
+            rec.setdefault("targetId", m.group(2))
+            out.append(rec)
+    return out
+
+
+def cdp_origins():
+    out = []
+    d = art_dir()
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for fn in sorted(names):
+        m = re.match(r"^origin-(chrome@[A-Za-z0-9_]+|chrome|firefox)-(.+)\.json$", fn)
+        if m:
+            rec = load_json(os.path.join(d, fn), {})
+            rec.setdefault("backend", m.group(1))
+            rec.setdefault("targetId", m.group(2))
+            out.append(rec)
+    return out
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def cdp_cli():
+    """The cdp CLI at the kit's one pin (bin/fleet-cdp-toolkit, issue #79); FLEET_CDP_CLI stands in for tests."""
+    o = os.environ.get("FLEET_CDP_CLI")
+    if o:
+        return shlex.split(o)
+    return [os.path.join(HERE, "..", "bin", "fleet-cdp-toolkit"), "cli"]
+
+
+def run_cdp(*args):
+    try:
+        p = subprocess.run(cdp_cli() + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, timeout=120)
+        return p.returncode, p.stdout.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, str(e)
+
+
+def release_token(token):
+    """Give a lease back through cdp-toolkit's release_page, only while the record still holds this token's nonce.
+    Returns (released, why)."""
+    t = parse_token(token)
+    if not t:
+        return False, "not a lease token"
+    rec = read_record("lease", t[0], t[1])
+    if not rec:
+        return False, "no lease record (already released or reclaimed)"
+    if rec.get("nonce") != t[2]:
+        return False, "the lease was reclaimed by '%s'; that holder keeps it" % rec.get("label", "?")
+    rc, out = run_cdp("release_page", "--lease", token)
+    if rc != 0:
+        return False, "release_page failed: %s" % (out.splitlines()[-1] if out else "rc %d" % rc)
+    return True, "released"
+
+
+def mint_from_record(rec):
+    # The token grammar cdp-toolkit's release_page accepts (backend:targetId:nonce); used only to hand back a lease
+    # whose holder is a gone lane, never to act on a live lane's tab.
+    return "%s:%s:%s" % (rec.get("backend", "chrome"), rec.get("targetId"), rec.get("nonce"))
+
+
+# ------------------------------------------------------------------ CDP HTTP
+def http(path, timeout=1.5, method="GET"):
+    req = urllib.request.Request(cdp_url() + path, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def port_up():
+    try:
+        http("/json/version", timeout=1.0)
+        return True
+    except Exception:
+        return False
+
+
+def pages():
+    try:
+        d = json.loads(http("/json/list"))
+    except Exception:
+        return None
+    return [t for t in d if isinstance(t, dict) and t.get("type") == "page"]
+
+
+# ------------------------------------------------------------------ claim / release / leases
+def lane_arg(a):
+    lane = None
+    if "--lane" in a:
+        i = a.index("--lane")
+        if i + 1 >= len(a):
+            die("--lane needs a name", 2)
+        lane = a[i + 1]
+        del a[i:i + 2]
+    lane = lane or os.environ.get("FLEET_NAME")
+    if not lane:
+        die("no lane: pass --lane NAME or set FLEET_NAME", 2)
+    return lane
+
+
+def cmd_claim(a):
+    lane = lane_arg(a)
+    note = ""
+    if "--note" in a:
+        i = a.index("--note")
+        note = a[i + 1] if i + 1 < len(a) else ""
+        del a[i:i + 2]
+    if len(a) != 1:
+        die("usage: fleet browse claim <targetId|lease-token> [--lane NAME] [--note TEXT]", 2)
+    arg = a[0]
+    t = parse_token(arg)
+    backend, target, token = (t[0], t[1], arg) if t else ("chrome", arg, None)
+    led = load_json(LEDGER, {})
+    for other, rows in led.items():
+        if other != lane and any(x.get("target") == target for x in rows):
+            say("WARN %s already has %s on record; recorded for %s too (advisory, nothing is blocked)" % (other, target, lane))
+    rows = [x for x in led.get(lane, []) if x.get("target") != target]
+    rows.append({"target": target, "backend": backend, "lease": token, "at": now_iso(), "note": note})
+    led[lane] = rows
+    save_ledger(led)
+    rec = read_record("lease", backend, target)
+    if token and rec and rec.get("nonce") == t[2]:
+        held = "cdp-toolkit lease held by '%s'" % rec.get("label", "?")
+    elif token and rec:
+        held = "WARN the cdp-toolkit lease now belongs to '%s', not this token" % rec.get("label", "?")
+    elif rec:
+        held = "cdp-toolkit lease held by '%s' (no token on record)" % rec.get("label", "?")
+    else:
+        held = "no cdp-toolkit lease on it (claim it with claim_page, label %s, for a real lease)" % lane
+    say("OK %s claims %s; %s" % (lane, target, held))
+
+
+def cmd_release(a):
+    lane = lane_arg(a)
+    if len(a) != 1:
+        die("usage: fleet browse release <targetId|lease-token|--all> [--lane NAME]", 2)
+    led = load_json(LEDGER, {})
+    rows = led.get(lane, [])
+    if a[0] == "--all":
+        drop, keep = rows, []
+    else:
+        t = parse_token(a[0])
+        target = t[1] if t else a[0]
+        drop = [x for x in rows if x.get("target") == target] or [{"target": target, "lease": a[0] if t else None}]
+        keep = [x for x in rows if x.get("target") != target]
+    if keep:
+        led[lane] = keep
+    else:
+        led.pop(lane, None)
+    save_ledger(led)
+    for x in drop:
+        why = "no lease token on record"
+        if x.get("lease"):
+            _, why = release_token(x["lease"])
+        say("OK %s released %s (%s)" % (lane, x.get("target"), why))
+
+
+def lease_table(r=None):
+    """lane -> {'fleet': [targets], 'cdp': [targets]}, plus '?' for cdp leases whose label is no roster lane."""
+    r = roster() if r is None else r
+    led = load_json(LEDGER, {})
+    out = {}
+    for lane, rows in led.items():
+        out.setdefault(lane, {"fleet": [], "cdp": []})["fleet"] = [x.get("target") for x in rows]
+    for rec in cdp_leases():
+        if not pid_alive(rec.get("pid")):
+            continue  # dead holder: stale by cdp-toolkit's dead-pid rule, held by nobody
+        lab = rec.get("label") or ""
+        key = lab if lab in r or lab in led else "?"
+        out.setdefault(key, {"fleet": [], "cdp": []})["cdp"].append(rec.get("targetId"))
+    return out
+
+
+def leases_summary(r=None):
+    """'leases: A 2, B 1, unlabelled 3' for fleet tick (a tab counted once per lane), or 'leases: none'."""
+    tab = lease_table(r)
+    parts = []
+    for lane in sorted(k for k in tab if k != "?"):
+        n = len(set(tab[lane]["fleet"]) | set(tab[lane]["cdp"]))
+        if n:
+            parts.append("%s %d" % (lane, n))
+    if tab.get("?", {}).get("cdp"):
+        parts.append("unlabelled %d" % len(tab["?"]["cdp"]))
+    return "leases: " + (", ".join(parts) if parts else "none")
+
+
+def cmd_leases(a):
+    tab = lease_table()
+    if "--json" in a:
+        print(json.dumps(tab, indent=1, sort_keys=True))
+        return
+    if not tab:
+        say("(no leases)")
+        return
+    for lane in sorted(tab):
+        say("%s fleet=%s cdp=%s" % (lane, ",".join(tab[lane]["fleet"]) or "-", ",".join(tab[lane]["cdp"]) or "-"))
+
+
+# ------------------------------------------------------------------ sweep / reap
+def append_reap(rows):
+    if not rows:
+        return
+    os.makedirs(BDIR, exist_ok=True)
+    with open(REAP, "a") as f:
+        for x in rows:
+            f.write(json.dumps(x, sort_keys=True) + "\n")
+
+
+def sweep(only=None, quiet=False):
+    """A parked, stopped or forgotten lane loses its leases: its fleet records move to the reap list and each
+    cdp-toolkit lease it held (by token, or labelled with its name) is given back while its holder lives (a dead
+    holder's lease is already stale, cdp-toolkit's dead-pid rule, so the record is left for cdp-toolkit to reclaim).
+    `only`: sweep just this lane (fleet park NAME). Returns the lines it printed."""
+    led = load_json(LEDGER, {})
+    recs = cdp_leases()
+    names = set(led) | set(rec.get("label") or "" for rec in recs)
+    names.discard("")
+    r = roster()
+    if only:
+        names = set([only]) & names
+        gone = (gone_lanes([only], r) or {only: "parked or stopped"}) if names else {}
+    else:
+        # a cdp lease whose label is not a roster lane is not ours to judge: only roster lanes and ledger lanes
+        names = set(n for n in names if n in led or n in r)
+        gone = gone_lanes(sorted(names), r)
+    lines, reap = [], []
+    present = set("%s:%s:%s" % (rec.get("label"), rec.get("targetId"), rec.get("nonce")) for rec in recs)
+    swept = set(load_json(SWEPT, [])) & present  # forget leases cdp-toolkit has since dropped or reclaimed
+    for lane, why in sorted(gone.items()):
+        n_rel = 0
+        targets = []
+        for x in led.pop(lane, []):
+            targets.append(x.get("target"))
+            if x.get("lease"):
+                rec = read_record("lease", parse_token(x["lease"])[0], x.get("target")) if parse_token(x["lease"]) else None
+                if rec and pid_alive(rec.get("pid")):
+                    ok, _ = release_token(x["lease"])
+                    n_rel += ok
+        for rec in recs:  # a lease labelled with the lane: its holder died with the lane (dead-pid stale); reap its tab
+            key = "%s:%s:%s" % (lane, rec.get("targetId"), rec.get("nonce"))
+            if rec.get("label") == lane and not pid_alive(rec.get("pid")) and key not in swept:
+                targets.append(rec.get("targetId"))
+                swept.add(key)
+        targets = sorted(set(t for t in targets if t))
+        if not targets:
+            continue
+        for t in targets:
+            reap.append({"lane": lane, "target": t, "why": why, "at": now_iso()})
+        lines.append("browse: %s (%s) lost %d lease(s): %s; BROWSE reaps its agent tabs (fleet browse reap)"
+                     % (lane, why, len(targets), " ".join(targets)))
+    if gone:
+        save_ledger(led)
+        append_reap(reap)
+    if gone or os.path.exists(SWEPT):
+        os.makedirs(BDIR, exist_ok=True)
+        with open(SWEPT, "w") as f:
+            json.dump(sorted(swept), f)
+    if not quiet:
+        for ln in lines:
+            say(ln)
+    return lines
+
+
+def cmd_sweep(a):
+    only = None
+    if "--lane" in a:
+        i = a.index("--lane")
+        only = a[i + 1] if i + 1 < len(a) else die("--lane needs a name", 2)
+    sweep(only=only, quiet="--quiet" in a)
+
+
+def cmd_reap(a):
+    dry = "--dry-run" in a
+    pg = pages()
+    if pg is None:
+        die("the debug port at %s does not answer; fleet browse relaunch first" % cdp_url())
+    live = {p.get("id"): p for p in pg}
+    queued = []
+    try:
+        with open(REAP) as f:
+            queued = [json.loads(ln) for ln in f if ln.strip()]
+    except (OSError, ValueError):
+        queued = []
+    # tabs a gone lane opened but never claimed: origin records labelled with that lane's name
+    origins = cdp_origins()
+    r = roster()
+    labels = sorted(set(o.get("label") or "" for o in origins) & set(r))
+    gone = gone_lanes(labels, r)
+    for o in origins:
+        if o.get("label") in gone:
+            queued.append({"lane": o["label"], "target": o.get("targetId"), "why": gone[o["label"]]})
+    seen, keep, closed, kept = set(), [], 0, 0
+    for q in queued:
+        t = q.get("target")
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        if t not in live:
+            say("gone %s (%s): the tab is already closed" % (t, q.get("lane")))
+            continue
+        org = read_record("origin", "chrome", t)
+        if not org:
+            say("kept %s (%s): no agent origin record, never closed" % (t, q.get("lane")))
+            kept += 1
+            continue
+        if dry:
+            say("would close %s (%s, origin agent, label %s)" % (t, q.get("lane"), org.get("label", "?")))
+            keep.append(q)
+            continue
+        args = ["close_page", "--target", t]
+        lease = read_record("lease", "chrome", t)
+        if lease and not pid_alive(lease.get("pid")):
+            args += ["--lease", mint_from_record(lease)]
+        rc, out = run_cdp(*args)
+        if rc == 0:
+            closed += 1
+            say("closed %s (%s, origin agent)" % (t, q.get("lane")))
+        else:
+            keep.append(q)
+            say("WARN could not close %s (%s): %s" % (t, q.get("lane"), out.splitlines()[-1] if out else "rc %d" % rc))
+    if not dry:
+        os.makedirs(BDIR, exist_ok=True)
+        with open(REAP, "w") as f:
+            for q in keep:
+                f.write(json.dumps(q, sort_keys=True) + "\n")
+    say("OK reap: closed %d, kept %d unknown-origin, %d left to retry" % (closed, kept, len(keep)))
+
+
+# ------------------------------------------------------------------ locks
+def opt(a, flag, default):
+    if flag in a:
+        i = a.index(flag)
+        try:
+            v = float(a[i + 1])
+        except (IndexError, ValueError):
+            die("%s needs a number of seconds" % flag, 2)
+        del a[i:i + 2]
+        return v
+    return default
+
+
+def env_secs(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+class Lock:
+    """mkdir lock with an owner file and a TTL. A lock older than its TTL is taken over by renaming it aside first
+    (rename is atomic, so of two waiters only one moves the stale lock and only one mkdir can win after it)."""
+
+    def __init__(self, name, ttl):
+        self.path = os.path.join(BDIR, name + ".lock")
+        self.ttl = ttl
+        self.me = "%s pid %d on %s" % (os.environ.get("FLEET_NAME") or "?", os.getpid(), socket.gethostname())
+
+    def _place(self):
+        """Build the lock dir with its owner file aside, then rename it into place: a reader never sees a lock
+        without an owner, and rename onto a lock that holds an owner file fails, so only one taker wins."""
+        tmp = "%s.new.%d.%d" % (self.path, os.getpid(), int(time.time() * 1e6))
+        os.mkdir(tmp)
+        with open(os.path.join(tmp, "owner"), "w") as f:
+            f.write("%s\n%f\n" % (self.me, time.time()))
+        try:
+            os.rename(tmp, self.path)
+            return True
+        except OSError:
+            subprocess.run(["rm", "-rf", tmp], check=False)
+            return False
+
+    def try_take(self):
+        os.makedirs(BDIR, exist_ok=True)
+        if not os.path.isdir(self.path) and self._place():
+            return True
+        if not self.stale():
+            return False
+        aside = "%s.stale.%d.%d" % (self.path, os.getpid(), int(time.time() * 1e6))
+        try:
+            os.rename(self.path, aside)
+        except OSError:
+            return False  # another waiter moved it first
+        subprocess.run(["rm", "-rf", aside], check=False)
+        return self._place()
+
+    def stale(self):
+        try:
+            with open(os.path.join(self.path, "owner")) as f:
+                at = float(f.read().split("\n")[1])
+        except (OSError, ValueError, IndexError):
+            try:
+                at = os.stat(self.path).st_mtime
+            except OSError:
+                return False
+        return time.time() - at > self.ttl
+
+    def holder(self):
+        try:
+            with open(os.path.join(self.path, "owner")) as f:
+                return f.readline().strip()
+        except OSError:
+            return "?"
+
+    def release(self):
+        subprocess.run(["rm", "-rf", self.path], check=False)
+
+
+def wait_port(secs):
+    end = time.time() + secs
+    while time.time() < end:
+        if port_up():
+            return True
+        time.sleep(0.25)
+    return port_up()
+
+
+def cmd_relaunch(a):
+    ttl = opt(a, "--ttl", env_secs("FLEET_BROWSE_LOCK_TTL", 120))
+    wait = opt(a, "--wait", env_secs("FLEET_BROWSE_WAIT", 60))
+    if port_up():
+        say("OK port up at %s; nothing to relaunch" % cdp_url())
+        return
+    cmd = os.environ.get("FLEET_BROWSER_RELAUNCH")
+    lock = Lock("relaunch", ttl)
+    end = time.time() + wait
+    while True:
+        if lock.try_take():
+            try:
+                if port_up():  # the lane before us relaunched and let go just now: no second relaunch
+                    say("OK port up at %s; another lane relaunched it" % cdp_url())
+                    return
+                if not cmd:
+                    die("the debug port at %s is down and FLEET_BROWSER_RELAUNCH is not set" % cdp_url())
+                say("relaunching the browser (this lane holds the relaunch lock)")
+                subprocess.Popen(["/bin/sh", "-c", cmd], stdin=subprocess.DEVNULL, start_new_session=True)
+                if wait_port(max(1.0, end - time.time())):
+                    say("OK relaunched; port up at %s" % cdp_url())
+                    return
+                die("relaunched, but the port at %s did not come up within %gs" % (cdp_url(), wait))
+            finally:
+                lock.release()
+        who = lock.holder()
+        say("waiting: %s is relaunching the browser" % who)
+        while time.time() < end and os.path.isdir(lock.path) and not lock.stale():
+            if port_up():
+                say("OK port up at %s after %s's relaunch" % (cdp_url(), who))
+                return
+            time.sleep(0.25)
+        if port_up():
+            say("OK port up at %s after %s's relaunch" % (cdp_url(), who))
+            return
+        if time.time() >= end:
+            die("the port at %s is still down after %gs (relaunch lock: %s)" % (cdp_url(), wait, lock.holder()))
+        # the lock went away (or went stale) with the port still down: try for it ourselves
+
+
+def cmd_fg(a):
+    ttl = opt(a, "--ttl", env_secs("FLEET_BROWSE_LOCK_TTL", 120))
+    wait = opt(a, "--wait", env_secs("FLEET_BROWSE_WAIT", 60))
+    if "--" in a:
+        a = a[a.index("--") + 1:]
+    if not a:
+        die("usage: fleet browse fg [--wait S] [--ttl S] -- CMD [ARGS...]", 2)
+    lock = Lock("fg", ttl)
+    end = time.time() + wait
+    while not lock.try_take():
+        if time.time() >= end:
+            die("another foreground job holds the browser (%s) after %gs" % (lock.holder(), wait))
+        time.sleep(0.2)
+    try:
+        pg = pages() or []
+        front = pg[0].get("id") if pg else None  # /json/list lists the most recently focused page first
+        rc = subprocess.run(a).returncode
+        if front:
+            try:
+                http("/json/activate/" + front)
+                say("OK foreground job done (rc %d); front tab %s restored" % (rc, front))
+            except Exception as e:
+                say("WARN foreground job done (rc %d); could not restore front tab %s: %s" % (rc, front, e))
+        else:
+            say("OK foreground job done (rc %d); no front tab to restore" % rc)
+    finally:
+        lock.release()
+    sys.exit(rc)
+
+
+def cmd_port(a):
+    if port_up():
+        say("OK port up at %s" % cdp_url())
+        return
+    say("DOWN port at %s does not answer (fleet browse relaunch)" % cdp_url())
+    sys.exit(1)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    cmds = {"claim": cmd_claim, "release": cmd_release, "leases": cmd_leases, "sweep": cmd_sweep,
+            "reap": cmd_reap, "relaunch": cmd_relaunch, "fg": cmd_fg, "port": cmd_port}
+    f = cmds.get(argv[0])
+    if not f:
+        die("unknown verb %s (claim|release|leases|sweep|reap|relaunch|fg|port)" % argv[0], 2)
+    f(list(argv[1:]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
