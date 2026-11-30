@@ -334,7 +334,7 @@ cmd_launch() {
       text=$(read_arg "$arg") ;;
     desk)
       if [ -n "$arg" ]; then text=$(read_arg "$arg")
-      else text="You are $name, the standing decisions desk for $HUMAN. Load the running-the-decisions-desk skill and run it; its desk.sh is always: fleet decisions desk VERB, never a copy. Never set a /goal."; fi
+      else text="You are $name, the standing decisions desk for $HUMAN. Load the running-the-decisions-desk skill (fleet:running-the-decisions-desk in Claude Code) and run it; its desk.sh is always: fleet decisions desk VERB, never a copy. Never set a /goal."; fi
       case $text in "/goal"*) die "desk sessions never start with /goal (a standing desk cannot meet one)" ;; esac ;;
     resume)
       [ -n "$arg" ] || die "resume needs a session id"
@@ -439,6 +439,10 @@ cmd_launch() {
         rflags="$rflags --tools Read,Grep,Glob,WebFetch --strict-mcp-config --mcp-config $(printf '%q' "$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" --arg p "$ROOT/lib/fleet_probe.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$p,"serve"]}}}')")"
       else
         rflags="$rflags --mcp-config $(printf '%q' "$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]}}}')")"
+        # issue #79: the kit as a plugin, in place from this checkout, so the lane has the fleet:<name> skills with no
+        # install. It replaces an installed copy of the plugin for this session, and claude keeps ONE mesh server
+        # (the --mcp-config one, same command line), so the tools stay mcp__fleet__*. Probe gets no plugin (above).
+        rflags="$rflags --plugin-dir $(printf '%q' "$ROOT")"
       fi ;;
     codex)
       if [ -f "${CODEX_HOME:-$HOME/.codex}/fleet-$role.config.toml" ]; then rflags=" -p fleet-$role"

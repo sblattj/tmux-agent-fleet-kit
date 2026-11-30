@@ -19,13 +19,8 @@ command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required for this test"; exi
 stubs=$tmp/stubs; mkdir -p "$stubs"
 export STUB_LOG=$tmp/argv.log STUB_STATE=$tmp/stubstate
 mkdir -p "$STUB_STATE"; : > "$STUB_LOG"
-cat > "$stubs/claude" <<'EOF'
-#!/usr/bin/env bash
-echo "claude $*" >> "$STUB_LOG"
-if [ "${1:-}" = mcp ] && [ "${2:-}" = list ]; then cat "$STUB_STATE/claude_mcp" 2>/dev/null; exit 0; fi
-if [ "${1:-}" = mcp ] && [ "${2:-}" = add ]; then echo "fleet: python3 serve - connected" >> "$STUB_STATE/claude_mcp"; exit 0; fi
-exit 0
-EOF
+export FLEET_CDP_INSTALL=0  # test_plugin.sh covers the cdp-toolkit step
+cp "$ROOT/test/stubs/claude-plugin" "$stubs/claude"  # logs argv; plugin and mcp subcommands write what the real CLI writes
 cat > "$stubs/codex" <<'EOF'
 #!/usr/bin/env bash
 echo "codex $*" >> "$STUB_LOG"
@@ -93,11 +88,12 @@ check "claude: placeholder HUMAN substituted" grep -q 'Pat' "$fmd"
 check "claude: placeholder DESK substituted" grep -q 'DESKX' "$fmd"
 check "claude: placeholder ORCHESTRATOR substituted" grep -q 'ORCHX' "$fmd"
 eq "claude: no unreplaced {{ placeholders" "$(cat "$md" "$fmd" | grep -c '{{')" 0
-for s in running-the-decisions-desk launching-a-goal-lane checking-a-peer-before-relaying retiring-the-fleet-into-handoffs; do
-  check "claude: skill $s/SKILL.md copied" test -f "$h/.claude/skills/$s/SKILL.md"
-done
-check "claude: desk.sh copied and executable" test -x "$h/.claude/skills/running-the-decisions-desk/desk.sh"
-check "claude: roster.sh copied and executable" test -x "$h/.claude/skills/retiring-the-fleet-into-handoffs/roster.sh"
+# issue #79: the kit is the Claude Code plugin fleet@fleet-kit, loaded from this checkout; no skill is copied
+check "claude: ran claude plugin marketplace add <this kit>" grep -qxF "claude plugin marketplace add $ROOT" "$STUB_LOG"
+check "claude: ran claude plugin install fleet@fleet-kit --scope user" grep -qxF "claude plugin install fleet@fleet-kit --scope user" "$STUB_LOG"
+check "claude: settings.json marketplace fleet-kit is this kit's dir" jq -e --arg r "$ROOT" '.extraKnownMarketplaces["fleet-kit"].source == {source: "directory", path: $r}' "$h/.claude/settings.json"
+check "claude: settings.json enables fleet@fleet-kit" jq -e '.enabledPlugins["fleet@fleet-kit"] == true' "$h/.claude/settings.json"
+eq "claude: no skill copied into ~/.claude/skills" "$(nfiles "$h/.claude/skills")" 0
 eq "claude: bin/fleet symlink target" "$(readlink "$h/.local/bin/fleet")" "$ROOT/bin/fleet"
 eq "claude: bin/tafk symlink (fleet under a second name)" "$(readlink "$h/.local/bin/tafk")" "$ROOT/bin/tafk"
 eq "claude: bin/fleet-goal symlink target" "$(readlink "$h/.local/bin/fleet-goal")" "$ROOT/bin/fleet-goal"
@@ -121,6 +117,8 @@ eq "claude: second run leaves CLAUDE.md byte-identical" "$(cksum < "$md")" "$bef
 eq "claude: second run leaves AGENTS.fleet.md byte-identical" "$(cksum < "$fmd")" "$fbefore"
 eq "claude: markers still once after second run" "$(count 'fleet-rules:begin' "$md")" 1
 eq "claude: mcp add ran exactly once across two runs" "$(count 'claude mcp add' "$STUB_LOG")" 1
+eq "claude: plugin install ran exactly once across two runs" "$(count 'claude plugin install' "$STUB_LOG")" 1
+check "claude: second run says the plugin is unchanged" bash -c "printf '%s' \"\$1\" | grep -q 'unchanged: plugin fleet@fleet-kit'" _ "$out"
 eq "claude: no extra backup on second run" "$(find "$h/.claude" -name 'CLAUDE.md.fleet-bak.*' | wc -l | tr -d ' ')" 1
 eq "claude: second run leaves ~/.claude.json byte-identical" "$(cksum < "$h/.claude.json")" "$cjbefore"
 eq "claude: no second ~/.claude.json backup" "$(find "$h" -maxdepth 1 -name '.claude.json.fleet-bak.*' | wc -l | tr -d ' ')" 1
@@ -211,7 +209,8 @@ check "opencode: agent fleet-probe denies bash and edit, all other tools off" jq
 check "opencode: control: agent fleet-worker does not deny bash" jq -e '.agent["fleet-worker"].tools.bash != false' "$cdir/opencode.json"
 # the global tools deny is overridden by permission "allow" (last match wins), so each agent but fleet-probe denies
 # fleet-probe_* in its own permission; a live opencode 1.19 run showed the worker offered all 8 verbs without it
-check "opencode: every fleet agent but fleet-probe denies fleet-probe_* itself" jq -e '[.agent | to_entries[] | select(.key | startswith("fleet-")) | select(.key != "fleet-probe") | .value.permission["fleet-probe_*"]] | length == 6 and all(. == "deny")' "$cdir/opencode.json"
+nroles=$(ls "$ROOT"/roles/*.opencode.json | grep -vc '/probe\.opencode\.json$')  # every role but probe (7 with BROWSE, #84)
+check "opencode: every fleet agent but fleet-probe denies fleet-probe_* itself" jq -e --argjson n "$nroles" '[.agent | to_entries[] | select(.key | startswith("fleet-")) | select(.key != "fleet-probe") | .value.permission["fleet-probe_*"]] | length == $n and $n >= 7 and all(. == "deny")' "$cdir/opencode.json"
 check "opencode: built-in build, plan and general deny fleet-probe_*" jq -e '[.agent.build, .agent.plan, .agent.general | .permission["fleet-probe_*"]] == ["deny","deny","deny"]' "$cdir/opencode.json"
 check "opencode: control: agent fleet-probe does not deny its own verbs" jq -e '.agent["fleet-probe"].permission | has("fleet-probe_*") | not' "$cdir/opencode.json"
 check "opencode: the worker keeps its bash deny map next to the probe deny" jq -e '.agent["fleet-worker"].permission.bash["fleet park*"] == "deny"' "$cdir/opencode.json"

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# stub claude for the install tests (issue #79): the plugin subcommands do what the real CLI does to settings.json
+# (`plugin marketplace add <dir>` writes extraKnownMarketplaces.fleet-kit, `plugin install fleet@fleet-kit` writes
+# enabledPlugins), `plugin list --json` reads them back with the real field names (id, enabled, readFromFolder),
+# `plugin uninstall` and `plugin marketplace remove` take them out. Every call is logged to $STUB_LOG when set.
+# `mcp list` / `mcp add` keep the old test_installs behavior ($STUB_STATE/claude_mcp). Anything else exits 0.
+[ -n "${STUB_LOG:-}" ] && echo "claude $*" >> "$STUB_LOG"
+S=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json
+edit() { mkdir -p "$(dirname "$S")"; [ -s "$S" ] || echo '{}' > "$S"; local t; t=$(jq "$@" "$S") && printf '%s\n' "$t" > "$S"; }
+case "${1:-} ${2:-} ${3:-}" in
+  "plugin marketplace add") edit --arg p "${4:?}" '.extraKnownMarketplaces["fleet-kit"] = {source: {source: "directory", path: $p}}' ;;
+  "plugin marketplace remove") edit 'del(.extraKnownMarketplaces["fleet-kit"]) | del(.enabledPlugins["fleet@fleet-kit"])' ;;
+  "plugin install "*) edit '.enabledPlugins["fleet@fleet-kit"] = true' ;;
+  "plugin uninstall "*) edit 'del(.enabledPlugins["fleet@fleet-kit"])' ;;
+  "plugin list "*)
+    if [ -s "$S" ]; then
+      jq '[if .enabledPlugins["fleet@fleet-kit"] != null then {id: "fleet@fleet-kit", scope: "user",
+        enabled: .enabledPlugins["fleet@fleet-kit"], readFromFolder: .extraKnownMarketplaces["fleet-kit"].source.path}
+        else empty end]' "$S"
+    else echo '[]'; fi ;;
+  "mcp list "*) cat "${STUB_STATE:-/nonexistent}/claude_mcp" 2>/dev/null ;;
+  "mcp add "*) [ -n "${STUB_STATE:-}" ] && echo "fleet: python3 serve - connected" >> "$STUB_STATE/claude_mcp" ;;
+esac
+exit 0

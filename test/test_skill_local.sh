@@ -81,7 +81,7 @@ git init -q --bare -b main "$tmp/origin.git"; g "$src" remote add origin "$tmp/o
 KIT=$tmp/kit; git clone -q "$tmp/origin.git" "$KIT" 2>/dev/null
 echo 0.2.0 > "$src/VERSION"; g "$src" commit -q -am c2; g "$src" tag -a v0.2.0 -m v0.2.0; g "$src" push -q origin main v0.2.0
 stubs=$tmp/stubs; mkdir -p "$stubs"; printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/claude"; chmod +x "$stubs/claude"
-export PATH="$stubs:$PATH"
+export PATH="$stubs:$PATH" FLEET_CDP_INSTALL=0
 snap() { (cd "$A" && find . -print0 | sort -z | xargs -0 shasum 2>/dev/null; find . | sort) | shasum; }
 before=$(snap)
 bash "$KIT/install/claude.sh" --prefix "$HOME/.local" --no-desks >/dev/null 2>&1; eq "install/claude.sh: exit 0" "$?" 0

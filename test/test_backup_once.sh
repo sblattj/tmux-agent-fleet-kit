@@ -15,7 +15,7 @@ eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (want '$3' got '$2')"; 
 command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required"; exit 1; }
 REALDATE=$(command -v date)
 stubs=$tmp/stubs; mkdir -p "$stubs"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/claude"; chmod +x "$stubs/claude"
+cp "$SRC/test/stubs/claude-plugin" "$stubs/claude"; export FLEET_CDP_INSTALL=0
 # date: +%Y%m%d%H%M%S answers from a counter file (ticking: +1 per call; FLEET_TEST_CLOCK=still: never moves)
 cat > "$stubs/date" <<EOF
 #!/usr/bin/env bash

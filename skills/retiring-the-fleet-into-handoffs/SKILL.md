@@ -21,9 +21,9 @@ Retirement is the whole-fleet case. Day to day ROUTE parks single lanes (`fleet 
    Lanes that run workers: let the workers finish and report first.
 4. **As replies land:** check the roster, verify any surprising claim with one call (`gh pr view`, `git log`), and fold corrections into the main handoff under `## Corrections found during retirement`. Then:
    ```bash
-   ~/.claude/skills/retiring-the-fleet-into-handoffs/roster.sh <handoff dir>/peers <old-name> <old-name> ...
+   bash <this skill's directory>/roster.sh <handoff dir>/peers <old-name> <old-name> ...
    ```
-   It lists every handoff with its `Was:` line and names retirees that have not filed.
+   (the directory this SKILL.md is in: `skills/retiring-the-fleet-into-handoffs/` in the kit checkout, which is also where the Claude Code plugin loads it from). It lists every handoff with its `Was:` line and names retirees that have not filed.
 5. **`## First thing` for the next ROUTE session:** list the peers folder; wait for, never stop, any lane still finishing; then start one session per handoff file, named after the file, with the prompt "You are <new-name>. Read <handoff dir>/peers/<new-name>.md and continue that work; report to ROUTE":
    ```bash
    fleet launch --cli <cli> <new-name> prompt "You are <new-name>. Read <path> and continue that work; report to ROUTE"

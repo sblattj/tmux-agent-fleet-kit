@@ -16,7 +16,7 @@ hasnt() { case $2 in *"$3"*) fail "$1 (found '$3')" ;; *) pass "$1" ;; esac; }
 g() { git -C "$1" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "${@:2}" >/dev/null 2>&1; }
 command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required"; exit 1; }
 stubs=$tmp/stubs; mkdir -p "$stubs"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/claude"; chmod +x "$stubs/claude"
+cp "$SRC/test/stubs/claude-plugin" "$stubs/claude"; export FLEET_CDP_INSTALL=0
 LINE='@~/.config/fleet/AGENTS.fleet.md'
 run() { local h=$1 what=$2; shift 2
   HOME=$h XDG_CONFIG_HOME=$h/.config FLEET_STATE=$h/state PATH="$stubs:$PATH" bash "$SRC/install/$what" "$@" 2>&1; }
@@ -87,9 +87,10 @@ has "plain symlink: suggests a new CLAUDE.local.md" "$out" "@~/.claude/CLAUDE.lo
 h=$tmp/h3; mkdir -p "$h/.claude"; printf '# tracked\n' > "$h/.claude/CLAUDE.md"
 g "$h/.claude" init -q -b main; g "$h/.claude" add -A; g "$h/.claude" commit -q -m init
 out=$(install "$h"); r=$?
-eq "git tree: install stops before any write (the #81 guard)" "$r" 1
+eq "git tree: install exit 0 (claude skills come from the plugin now, so no skills-dir guard; issue #79)" "$r" 0
 eq "git tree: CLAUDE.md unchanged" "$(cat "$h/.claude/CLAUDE.md")" "# tracked"
-eq "git tree: the repo is clean" "$(git -C "$h/.claude" status --porcelain | wc -l | tr -d ' ')" 0
+eq "git tree: the repo is clean (no settings.json written, no skills copied)" "$(git -C "$h/.claude" status --porcelain | wc -l | tr -d ' ')" 0
+has "git tree: WARN says the plugin install did not run" "$out" "not running claude plugin install"
 # a block that got there earlier (an install before this fix): uninstall leaves it, and says what to remove
 printf '# tracked\n<!-- fleet-rules:begin -->\n%s\n<!-- fleet-rules:end -->\n' "$LINE" > "$h/.claude/CLAUDE.md"; g "$h/.claude" commit -qam old
 orig=$(cat "$h/.claude/CLAUDE.md")

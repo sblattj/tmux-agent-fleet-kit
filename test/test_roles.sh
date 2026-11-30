@@ -168,7 +168,12 @@ for r in $ROLES; do
   t "dry-run claude --role $r exports FLEET_MESH=<abs>/lib/fleet_mesh.py" has "$out" "FLEET_MESH=$ROOT/lib/fleet_mesh.py"
   t "dry-run claude --role $r passes the fleet MCP per launch" has "$out" "--mcp-config"
   t "dry-run claude --role $r MCP config runs <abs>/lib/fleet_mesh.py serve" bash -c 'printf "%s" "$1" | grep -- "--mcp-config" | grep -qF "$2"' _ "$out" "$ROOT/lib/fleet_mesh.py"
+  # issue #79: the kit loads as the fleet plugin in place, so fleet:<name> skills need no install
+  t "dry-run claude --role $r loads the kit as a plugin (--plugin-dir <abs kit>)" has "$out" "--plugin-dir $ROOT"
 done
+out=$(dry --cli claude --role probe --dir "$T" N1 prompt "$T/prompt.txt")
+t "dry-run claude --role probe is a probe launch (--strict-mcp-config)" has "$out" "--strict-mcp-config"
+t "dry-run claude --role probe loads no plugin (no --plugin-dir; its allowlist stays exact)" bash -c '! printf "%s" "$1" | grep -q -- "--plugin-dir"' _ "$out"
 out=$(dry --cli claude --dir "$T" N1 resume 11111111-2222-3333-4444-555555555555)
 t "dry-run claude resume also passes the fleet MCP" bash -c 'printf "%s" "$1" | grep -- "--resume" | grep -- "--mcp-config" | grep -qF "$2"' _ "$out" "$ROOT/lib/fleet_mesh.py"
 out=$(dry --cli claude --dir "$T" N1 prompt "$T/prompt.txt")

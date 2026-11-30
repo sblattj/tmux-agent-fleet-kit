@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Skill",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -n \"${FLEET_MESH:-}\" ] || python3 \"${CLAUDE_PLUGIN_ROOT}/lib/fleet_skill_local.py\" local --hook; exit 0"
+          }
+        ]
+      }
+    ]
+  }
+}

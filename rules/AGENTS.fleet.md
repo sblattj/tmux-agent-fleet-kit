@@ -43,4 +43,4 @@ Placeholders: {{HUMAN}} is the person who answers calls, {{DECIDE}} is the decis
 
 ### Reporting
 - Send {{ROUTE}} a short status at each phase exit, with the deliverable paths and the gate lines.
-- Before relaying a go-ahead, check that the work is not already done (`checking-a-peer-before-relaying` skill).
+- Before relaying a go-ahead, check that the work is not already done (`checking-a-peer-before-relaying` skill, `fleet:checking-a-peer-before-relaying` in Claude Code).

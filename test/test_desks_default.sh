@@ -35,7 +35,7 @@ printf '#!/usr/bin/env bash\necho "$*" >> %q\nexit ${FAKE_RC:-0}\n' "$FLOG" > "$
 inst() { # script args... : scratch HOME, scratch socket and state, fake fleet; FLEET_NO_DESKS dropped
   local s=$1; shift
   ( unset CODEX_HOME KIRO_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME FLEET_NO_DESKS
-    export HOME=$IH FLEET_BIN=$FAKE FLEET_TMUX_SOCKET=$(sock inst-$$) FLEET_TMUX_SESSION=isess FLEET_STATE=$T/istate
+    export HOME=$IH FLEET_BIN=$FAKE FLEET_CLAUDE_BIN=$ROOT/test/stubs/claude-plugin FLEET_CDP_INSTALL=0 FLEET_TMUX_SOCKET=$(sock inst-$$) FLEET_TMUX_SESSION=isess FLEET_STATE=$T/istate
     bash "$ROOT/install/$s" --prefix "$IH/.local" "$@" ) 2>&1
 }
 : > "$FLOG"; out=$(inst claude.sh); rc=$?

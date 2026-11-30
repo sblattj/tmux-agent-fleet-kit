@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test_doctor.sh: `fleet doctor install` (issue #83) against a scratch kit with two release tags and a scratch HOME
-# installed by the real install/claude.sh. One PASS/FAIL line per assertion; exits 1 on any FAIL. Never touches the
+# installed by the real install/claude.sh and install/agy.sh. One PASS/FAIL line per assertion; exits 1 on any FAIL. Never touches the
 # real HOME. Also checks the one-desk.sh entry point (`fleet decisions desk`, `desk-path`).
 set -u
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -28,12 +28,15 @@ eq "scratch kit has two release tags" "$(git -C "$KIT" tag | tr '\n' ' ')" "v0.1
 # ---- a scratch HOME installed by the real installer (stub claude on PATH)
 H=$tmp/home; mkdir -p "$H/.claude"
 stubs=$tmp/stubs; mkdir -p "$stubs"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/claude"; chmod +x "$stubs/claude"
+cp "$SRC/test/stubs/claude-plugin" "$stubs/claude"
 export HOME=$H PATH="$stubs:$PATH" FLEET_STATE=$tmp/state XDG_CONFIG_HOME=$H/.config FLEET_PREFIX=$H/.local
-unset FLEET_CONFIG_DIR FLEET_DESK_GOAL FLEET_AGY_HOME FLEET_HUMAN FLEET_DECIDE FLEET_ROUTE XDG_STATE_HOME
+export FLEET_CDP_INSTALL=0 FLEET_AGY_HOME=$H/.gemini FLEET_AGY_BIN=/nonexistent
+unset FLEET_CONFIG_DIR FLEET_DESK_GOAL FLEET_HUMAN FLEET_DECIDE FLEET_ROUTE XDG_STATE_HOME CLAUDE_CONFIG_DIR
 mkdir -p "$FLEET_STATE"
 bash "$KIT/install/claude.sh" --prefix "$H/.local" --no-desks > "$tmp/install.log" 2>&1 \
   && pass "install/claude.sh ran in the scratch HOME" || { fail "install/claude.sh ran (see below)"; cat "$tmp/install.log"; }
+bash "$KIT/install/agy.sh" --prefix "$H/.local" --no-desks > "$tmp/install-agy.log" 2>&1 \
+  && pass "install/agy.sh ran in the scratch HOME" || { fail "install/agy.sh ran (see below)"; cat "$tmp/install-agy.log"; }
 
 doc() { "$KIT/bin/fleet" doctor install --json > "$tmp/doc.json" 2> "$tmp/doc.err"; echo $? > "$tmp/doc.rc"; }
 v() { jq -r --arg k "$1" --arg n "$2" '[.items[] | select(.kind == $k and .name == $n) | .verdict] | join(",")' "$tmp/doc.json"; }
@@ -41,7 +44,9 @@ rc() { cat "$tmp/doc.rc"; }
 
 # ---- a fresh install is clean, except the desk goal file the installer does not make
 doc
-eq "fresh install: skills copied" "$(v skill 'claude skill running-the-decisions-desk')" copied
+eq "fresh install: the claude plugin is ok (settings keys point at this kit)" "$(v plugin 'claude plugin fleet@fleet-kit')" ok
+eq "fresh install: no claude skill item (the plugin serves them)" "$(jq -r '[.items[] | select(.kind == "skill" and (.name | startswith("claude ")))] | length' "$tmp/doc.json")" 0
+eq "fresh install: agy skills copied" "$(v skill 'agy skill running-the-decisions-desk')" copied
 eq "fresh install: rules copied (doctor re-render == fc_render_rules)" "$(v rules AGENTS.fleet.md)" copied
 eq "fresh install: CLAUDE.md import ok" "$(v import 'CLAUDE.md fleet rules import')" ok
 eq "fresh install: bin fleet linked" "$(v bin fleet)" linked
@@ -55,7 +60,8 @@ eq "fresh install plus goal file: exit 0 (clean)" "$(rc)" 0
 eq "clean: findings 0" "$(jq -r .findings "$tmp/doc.json")" 0
 
 # ---- issue #83's own case: a desk.sh that drifted from the kit, and a forked desk skill with its own desk.sh
-S=$H/.claude/skills
+# (agy still copies the skills, so the release-history verdicts are checked there; issue #79)
+S=$H/.gemini/config/skills
 rm -rf "$S/checking-a-peer-before-relaying"; ln -s "$KIT/skills/checking-a-peer-before-relaying" "$S/checking-a-peer-before-relaying"
 rm -rf "$S/launching-a-goal-lane"; mkdir -p "$S/launching-a-goal-lane"
 git -C "$KIT" archive v0.1.0 skills/launching-a-goal-lane | tar -xf - -C "$tmp" && cp -R "$tmp/skills/launching-a-goal-lane/." "$S/launching-a-goal-lane/"
@@ -63,26 +69,35 @@ printf '# a local edit\n' >> "$S/running-the-decisions-desk/desk.sh"
 rm -rf "$S/retiring-the-fleet-into-handoffs"
 mkdir -p "$S/running-the-decisions-desk-fork"; printf '#!/bin/sh\necho fork\n' > "$S/running-the-decisions-desk-fork/desk.sh"
 printf 'extra\n' >> "$H/.config/fleet/AGENTS.fleet.md"
+# claude: an install from before the plugin left a copy and a link in ~/.claude/skills, plus a forked desk skill
+C=$H/.claude/skills; mkdir -p "$C"; cp -R "$KIT/skills/launching-a-goal-lane" "$C/"
+ln -s "$KIT/skills/checking-a-peer-before-relaying" "$C/checking-a-peer-before-relaying"
+mkdir -p "$C/my-desk-fork"; printf '#!/bin/sh\necho fork\n' > "$C/my-desk-fork/desk.sh"
 before=$(cd "$H" && find . -print0 | sort -z | xargs -0 shasum 2>/dev/null | shasum)
 before_ls=$(cd "$H" && find . | sort | shasum)
 doc
 after=$(cd "$H" && find . -print0 | sort -z | xargs -0 shasum 2>/dev/null | shasum)
 after_ls=$(cd "$H" && find . | sort | shasum)
-eq "linked skill" "$(v skill 'claude skill checking-a-peer-before-relaying')" linked
-eq "copy identical to this kit" "$(v skill 'claude skill refuting-claims-before-opening-a-call')" copied
-eq "copy of the v0.1.0 skill: stale" "$(v skill 'claude skill launching-a-goal-lane')" stale
-eq "stale names the release" "$(jq -r '.items[] | select(.name == "claude skill launching-a-goal-lane") | .detail' "$tmp/doc.json")" "identical to the v0.1.0 release"
-eq "drifted desk.sh: the desk skill is edited" "$(v skill 'claude skill running-the-decisions-desk')" edited
-eq "removed skill: missing" "$(v skill 'claude skill retiring-the-fleet-into-handoffs')" missing
-eq "forked desk skill: foreign desk.sh" "$(v desk.sh 'claude skill running-the-decisions-desk-fork')" foreign
+eq "linked skill" "$(v skill 'agy skill checking-a-peer-before-relaying')" linked
+eq "copy identical to this kit" "$(v skill 'agy skill refuting-claims-before-opening-a-call')" copied
+eq "copy of the v0.1.0 skill: stale" "$(v skill 'agy skill launching-a-goal-lane')" stale
+eq "stale names the release" "$(jq -r '.items[] | select(.name == "agy skill launching-a-goal-lane") | .detail' "$tmp/doc.json")" "identical to the v0.1.0 release"
+eq "drifted desk.sh: the desk skill is edited" "$(v skill 'agy skill running-the-decisions-desk')" edited
+eq "removed skill: missing" "$(v skill 'agy skill retiring-the-fleet-into-handoffs')" missing
+eq "forked desk skill: foreign desk.sh" "$(v desk.sh 'agy skill running-the-decisions-desk-fork')" foreign
 eq "edited rules: edited" "$(v rules AGENTS.fleet.md)" edited
+eq "claude: an old copy in ~/.claude/skills is stale" "$(v skill 'claude skill launching-a-goal-lane')" stale
+eq "claude: an old link into this kit is stale (it loads next to fleet:<name>)" "$(v skill 'claude skill checking-a-peer-before-relaying')" stale
+eq "claude: the stale copy's fix removes it" "$(jq -r '.items[] | select(.name == "claude skill launching-a-goal-lane") | .fix' "$tmp/doc.json")" "rm -rf $C/launching-a-goal-lane"
+eq "claude: a skill the old install never copied is not reported" "$(v skill 'claude skill retiring-the-fleet-into-handoffs')" ""
+eq "claude: a forked desk skill is still a foreign desk.sh" "$(v desk.sh 'claude skill my-desk-fork')" foreign
 eq "findings: exit 1" "$(rc)" 1
-eq "findings count (edited, stale, missing, foreign desk.sh, rules)" "$(jq -r .findings "$tmp/doc.json")" 5
+eq "findings count (agy: edited, stale, missing, foreign desk.sh; rules; claude: 2 stale, foreign desk.sh)" "$(jq -r .findings "$tmp/doc.json")" 8
 eq "every finding names a fix" "$(jq -r '[.items[] | select(.finding and (.fix == null or .fix == ""))] | length' "$tmp/doc.json")" 0
 eq "read-only: HOME file contents unchanged" "$after" "$before"
 eq "read-only: HOME file list unchanged" "$after_ls" "$before_ls"
 "$KIT/bin/fleet" doctor install > "$tmp/doc.txt" 2>&1
-if grep -q '^foreign  desk.sh' "$tmp/doc.txt" && grep -q 'doctor install: 5 finding(s)' "$tmp/doc.txt"; then
+if grep -q '^foreign  desk.sh' "$tmp/doc.txt" && grep -q 'doctor install: 8 finding(s)' "$tmp/doc.txt"; then
   pass "text output names the foreign desk.sh and the count"; else fail "text output (got: $(tail -1 "$tmp/doc.txt"))"; fi
 
 # ---- rules rendered by an older release: stale by header
@@ -93,11 +108,21 @@ eq "rules with an older header: stale" "$(v rules AGENTS.fleet.md)" stale
 # ---- a copied kit (no .git): no release history, so an older copy reads as edited, with a note
 NOGIT=$tmp/nogit; mkdir -p "$NOGIT"; (cd "$KIT" && tar -cf - --exclude .git .) | (cd "$NOGIT" && tar -xf -)
 "$NOGIT/bin/fleet" doctor install --json > "$tmp/doc.json" 2>/dev/null
-eq "no .git: the v0.1.0 copy is edited" "$(v skill 'claude skill launching-a-goal-lane')" edited
-case $(jq -r '.items[] | select(.name == "claude skill launching-a-goal-lane") | .detail' "$tmp/doc.json") in
+eq "no .git: the v0.1.0 copy is edited" "$(v skill 'agy skill launching-a-goal-lane')" edited
+case $(jq -r '.items[] | select(.name == "agy skill launching-a-goal-lane") | .detail' "$tmp/doc.json") in
   *"no release history"*) pass "no .git: the detail says there is no release history" ;;
   *) fail "no .git: detail lacks the no-history note" ;;
 esac
+
+# ---- the plugin settings: another checkout, then not enabled, then absent
+cp "$H/.claude/settings.json" "$tmp/settings.keep"
+jq '.extraKnownMarketplaces["fleet-kit"].source.path = "/elsewhere/kit"' "$tmp/settings.keep" > "$H/.claude/settings.json"; doc
+eq "plugin from another checkout: foreign" "$(v plugin 'claude plugin fleet@fleet-kit')" foreign
+jq '.enabledPlugins["fleet@fleet-kit"] = false' "$tmp/settings.keep" > "$H/.claude/settings.json"; doc
+eq "plugin disabled: missing, fix enables it" "$(jq -r '.items[] | select(.kind == "plugin") | "\(.verdict) \(.fix)"' "$tmp/doc.json")" "missing claude plugin enable fleet@fleet-kit"
+echo '{}' > "$H/.claude/settings.json"; doc
+eq "no plugin keys: missing, fix is the install" "$(jq -r '.items[] | select(.kind == "plugin") | "\(.verdict) \(.fix)"' "$tmp/doc.json")" "missing fleet install claude"
+cp "$tmp/settings.keep" "$H/.claude/settings.json"
 
 # ---- usage
 "$KIT/bin/fleet" doctor bogus > "$tmp/u.txt" 2>&1; r=$?

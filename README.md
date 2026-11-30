@@ -34,7 +34,8 @@ The desks are the default (issue #9): every installer ends with `fleet desks up 
 - `bin/fleet-goal` creates, validates and turns a living goal file into a `/goal` condition.
 - `lib/fleet_mesh.py` is a stdlib-only stdio MCP server (`peer_list`, `peer_send`, `peer_inbox`, `decision_open`, `decision_list`, `decision_answer`) for CLIs without native messaging.
 - `rules/AGENTS.fleet.md` holds the fleet operating rules. They're a layer on top of your home instructions, the way a subclass extends a base class (see [The rules layer](#the-rules-layer-agentsfleetmd)).
-- `skills/` has four Claude Code skills: running the decisions desk, launching a goal lane, checking a peer before relaying, retiring the fleet into handoffs.
+- `skills/` has five skills: running the decisions desk, launching a goal lane, checking a peer before relaying, refuting claims before opening a call, retiring the fleet into handoffs.
+- `.claude-plugin/`, `.mcp.json` and `hooks/hooks.json` make this checkout the Claude Code plugin `fleet` (marketplace `fleet-kit`): the skills load as `fleet:<name>`, with the fleet-mesh and pinned cdp-toolkit MCP servers and the skill add-on hook (#79).
 
 ## The rules layer (AGENTS.fleet.md)
 
@@ -68,16 +69,26 @@ Common first steps: clone the repo, then run the installer for your CLI. Every i
 
 ### Claude Code
 ```bash
-install/claude.sh --trust ~/work/project          # skills, one @ import of the fleet rules in ~/.claude/CLAUDE.md, bin symlinks, then fleet desks up
+install/claude.sh --trust ~/work/project          # the fleet plugin (skills as fleet:<name>), the cdp-toolkit pin, one @ import of the fleet rules in ~/.claude/CLAUDE.md, bin symlinks, then fleet desks up
 install/claude.sh --mesh                          # optional: registers fleet-mesh user-wide; fleet launch already passes it per lane (--mcp-config)
-install/claude.sh --link                          # symlink the skills to this checkout instead of copying them, so fleet update moves them (#81)
+install/claude.sh --no-cdp-toolkit                # skip installing the pinned cdp-toolkit (bin/fleet-cdp-toolkit falls back to a download per run)
 fleet desks up --dir ~/work/project              # the six desks (the installer already ran it; rerun for another --dir): deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN over BROWSE)
 fleet-goal new /tmp/lane-a.goal.json --goal "..." --report-to ROUTE
 fleet-goal condition /tmp/lane-a.goal.json --report-to ROUTE > /tmp/lane-a.cond.txt
 fleet launch --cli claude lane-a goal /tmp/lane-a.cond.txt
 ```
 
-`--link` turns each `~/.claude/skills/<name>` into a symlink to `skills/<name>` in this checkout. A link that already points here is left as is, a symlink to anything else (a fork in your dotfiles, say) is left alone with a warning, and a copied dir is moved to `$FLEET_STATE/install-backups/<ts>/` before it becomes a link. If `~/.claude` (or the dir holding it) is inside a git work tree, the installer stops before any write, exits 1, names the repo and prints the `.gitignore` lines that keep the kit's skills out of it. `--allow-git-dir` writes anyway, and `--gitignore` also appends those lines to that repo's `.gitignore`. `--dry-run` prints the same plan. `~/.claude.json` is not part of this check.
+Claude Code skills come from the plugin, so nothing is copied into `~/.claude/skills`: the installer runs `claude plugin marketplace add <this checkout>` and `claude plugin install fleet@fleet-kit --scope user`, and the plugin reads `skills/` straight from this checkout, so `fleet update` moves them. A rerun sees the plugin and runs nothing. Each `claude` call is bounded by `FLEET_CLAUDE_CALL_TIMEOUT` (default 60 seconds); a failed or timed-out call, or no `claude` on PATH, is a WARN with the command to run by hand, and the rest of the install goes on. If the plugin already loads from another checkout, or is disabled, the installer says so and leaves it. `--link` has no effect for Claude Code (it still applies to Antigravity).
+
+If `~/.claude/settings.json` is a symlink or sits inside a git work tree (a dotfiles repo), the installer does not run `claude plugin install`, which would write it. It prints the two keys to add to that file instead, then picks them up on the next run:
+
+```json
+{"extraKnownMarketplaces": {"fleet-kit": {"source": {"source": "directory", "path": "<this checkout>"}}}, "enabledPlugins": {"fleet@fleet-kit": true}}
+```
+
+`--allow-git-dir` runs the install anyway. Kit skills an older install copied or linked into `~/.claude/skills` still load, under their plain names, next to the `fleet:` ones: the installer and `fleet doctor install` name each one with the `rm` that removes it, and never delete them. Fleet lanes load the plugin per launch (`--plugin-dir`, with the mesh from `--mcp-config`, so lane tools stay `mcp__fleet__*`); a probe lane loads none. To remove the plugin: `claude plugin uninstall fleet@fleet-kit && claude plugin marketplace remove fleet-kit`.
+
+The installer also installs the one pinned cdp-toolkit (`bin/fleet-cdp-toolkit install`, see `deps/cdp-toolkit.json`) unless you pass `--no-cdp-toolkit` or set `FLEET_CDP_INSTALL=0`.
 
 `~/.claude/CLAUDE.md` gets the same care. If it is a symlink (into a dotfiles repo, say) or sits inside a git work tree, the installer leaves it alone: no write and no backup file. It prints a WARN that names the repo, the file to edit and the one line to add (`@~/.config/fleet/AGENTS.fleet.md`). It also suggests a `*.local.md` the file already imports, or `~/.claude/CLAUDE.local.md`, to keep the line out of the repo. Once you have added the line by hand, the installer and `fleet doctor install` both see it. `fleet rules refresh` never edits CLAUDE.md, and `fleet uninstall` follows the same rule, printing the lines to remove. `--allow-git-dir` lets either one edit the file, with no backup next to it (git holds the old copy).
 
@@ -108,6 +119,8 @@ The installer always sets `chat.disableTrustAllConfirmation` to `true` (lanes al
 install/agy.sh --trust ~/work/project             # rules, fleet MCP, role agents, skills, all under ${FLEET_AGY_HOME:-~/.gemini}/config
 fleet launch --cli agy lane-e goal /tmp/lane-e.cond.txt
 ```
+`install/agy.sh --link` makes each `config/skills/<name>` a symlink to `skills/<name>` in this checkout, so `fleet update` moves them (#81). A link that already points here is left as is, a symlink to anything else (a fork in your dotfiles, say) is left alone with a warning, and a copied dir is moved to `$FLEET_STATE/install-backups/<ts>/` before it becomes a link. If the skills dir (or a dir holding it) is inside a git work tree, the installer stops before any write, exits 1, names the repo and prints the `.gitignore` lines that keep the kit's skills out of it. `--allow-git-dir` writes anyway, and `--gitignore` also appends those lines to that repo's `.gitignore`. `--dry-run` prints the same plan.
+
 The installer writes `config/rules/fleet-rules.md` (`trigger: always_on`), `config/mcp_config.json` (`mcpServers.fleet` via `agy mcp add`, jq when agy is not on PATH or `FLEET_AGY_HOME` is not `$HOME/.gemini`), `config/agents/fleet-<role>.md` and `config/skills/<name>/`; `--trust DIR` adds DIR to `antigravity-cli/settings.json` `trustedWorkspaces`. Nothing global turns permissions off: each lane gets `--dangerously-skip-permissions` plus a per-lane `--settings` file (`$FLEET_STATE/launch/<name>.agy-settings.json`: tool permission always-proceed, the lane dir trusted, the role's deny rules). agy always reads `$HOME/.gemini`; `FLEET_AGY_HOME` only tells the kit where that is. Sign in and finish agy's first-run screens once by hand before launching lanes (agy records that in `antigravity-cli/cache/onboarding.json`): the launcher fails loud on a trust dialog, the onboarding screens or a sign-in wait, and fleet-mesh never types a wake into an agy pane showing one of them, because Enter there would answer for you (the Terms of Service screen has a data-sharing opt-in pre-checked).
 
 ### Updating (`tafk update`)
@@ -125,9 +138,10 @@ tafk update                                       # move to the latest release, 
 - **Links:** afterwards the symlinks in `${FLEET_PREFIX:-~/.local}/bin` that already point into this kit are refreshed, and `tafk` is added beside a `fleet` link that points here. Links that point anywhere else are left alone. It never reruns an installer and never touches tmux, so live desks and lanes keep running; they pick up the new code on their next `fleet` call.
 - Every network call is bounded by `FLEET_UPDATE_TIMEOUT` (default 20 seconds). `fleet version` prints the kit's version (`git describe`, else `VERSION`).
 
-`fleet update` never touches the skills the installers copied. To see what is out of date, run `fleet doctor install` (add `--json` for a machine-readable list). It's read-only, and it prints one line per installed piece:
+`fleet update` never touches skills an installer copied (Antigravity, or Claude Code before the plugin). To see what is out of date, run `fleet doctor install` (add `--json` for a machine-readable list). It's read-only, and it prints one line per installed piece:
 
-- **Skills.** Each kit skill in `~/.claude/skills`, and in the Antigravity config skills dir when there is one, is `linked`, `copied` (same as this kit), `stale` (the same as an older `vX.Y.Z` release, which the line names), `edited` or `missing`. A copied kit with no `.git` has no older releases to compare against, so an old copy there reads as `edited`, with a note saying so.
+- **Plugin.** `fleet@fleet-kit` in `~/.claude/settings.json` is `ok` (enabled, from this checkout), `missing` (not installed, or disabled) or `foreign` (from another checkout). Kit skills left in `~/.claude/skills` by an older install are `stale`, with the `rm` that removes them.
+- **Skills.** Each kit skill in the Antigravity config skills dir, when there is one, is `linked`, `copied` (same as this kit), `stale` (the same as an older `vX.Y.Z` release, which the line names), `edited` or `missing`. A copied kit with no `.git` has no older releases to compare against, so an old copy there reads as `edited`, with a note saying so.
 - **Foreign desk.sh.** Any other skill dir with a `desk.sh` of its own is flagged `foreign`: a session that loads that skill runs a different desk helper than the DECISIONS page.
 - **Rules.** The rendered `AGENTS.fleet.md` is compared with a fresh render that uses your `rules.env`. The `~/.claude/CLAUDE.md` import line is checked too.
 - **Bins and MCP.** The `fleet`, `fleet-goal` and `tafk` links, and the `fleet` MCP entry in `~/.claude.json` (optional: lanes get it from `fleet launch`).
@@ -141,8 +155,8 @@ Try anything first with `fleet launch --dry-run ...` (prints the window script, 
 
 To tune a skill on one host without forking it, write `${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md` (for example `~/.config/fleet/skills/running-the-decisions-desk.local.md`). It is read on top of the skill, and where the two conflict the add-on wins. `fleet skills local <name>` prints it (or nothing, when there is none) and `fleet skills path <name>` prints where it goes.
 
-- Every kit `SKILL.md` has a line that tells the agent to run `fleet skills local <name>`, so this works for copied, linked and plugin skills, in any CLI.
-- Fleet Claude lanes also get it from a `PostToolUse` hook on the `Skill` tool in each role's settings (`fleet skills local --hook`). The hook sees every skill load, so a skill from another package gets its add-on too: a plugin skill `pkg:name` reads `pkg:name.local.md`, else `name.local.md`.
+- Every kit `SKILL.md` has a line that tells the agent to run `fleet skills local <name>`, so this works for copied, linked and plugin skills (`fleet:<name>`), in any CLI.
+- Claude Code sessions outside the fleet get it from the plugin's own `PostToolUse` hook (it does nothing inside a lane). Fleet Claude lanes get it from a `PostToolUse` hook on the `Skill` tool in each role's settings (`fleet skills local --hook`). The hook sees every skill load, so a skill from another package gets its add-on too: a plugin skill `pkg:name` reads `pkg:name.local.md`, else `name.local.md`.
 - With no add-on, nothing is printed and nothing changes. Installers, `fleet update` and `fleet uninstall` never write or delete anything under that dir.
 
 ## Roles
@@ -567,7 +581,8 @@ bash test/test_probe_opencode_tools.sh                     # OpenCode offers the
 bash test/test_goal.sh        # fleet-goal and the desk helper (incl. decisions log), with a broken-file control
 FLEET_LIVE_GOAL=1 bash test/test_goal_judge_live.sh   # the real /goal judge on the condition: 3 accepted gate-line forms pass on the first verdict, a gate line with a failing check is rejected
 bash test/test_installs.sh    # installers against a throwaway HOME with stubbed CLIs
-bash test/test_link.sh        # install --link, the git-tracked ~/.claude guard (--allow-git-dir, --gitignore), backups outside the repo, fleet update moving linked skills
+bash test/test_link.sh        # install --link (Antigravity), the git-tracked skills-dir guard (--allow-git-dir, --gitignore), backups outside the repo, fleet update moving linked skills
+bash test/test_plugin.sh      # the fleet plugin files, install/claude.sh's plugin step (managed settings.json, old skill copies, no or hung claude), the cdp pin step, skill names (FLEET_LIVE_PLUGIN=1: claude plugin validate and a live init)
 bash test/test_skill_local.sh # skill add-ons: fleet skills local/path, the role hook, FLEET_CONFIG_DIR, installs and update never touch them (FLEET_LIVE_SKILL_LOCAL=1: one live claude -p check)
 bash test/test_cdp_pin.sh     # the one cdp-toolkit pin (deps/cdp-toolkit.json) and bin/fleet-cdp-toolkit (FLEET_LIVE_CDP_PIN=1: checks the registry, installs it into a scratch dir and runs it)
 bash test/test_backup_once.sh # one backup per file per install run, whatever the clock does (stub date)

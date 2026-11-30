@@ -1,0 +1,6 @@
+{
+  "mcpServers": {
+    "fleet": { "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/lib/fleet_mesh.py", "serve"] },
+    "cdp-toolkit": { "command": "${CLAUDE_PLUGIN_ROOT}/bin/fleet-cdp-toolkit", "args": ["mcp"] }
+  }
+}

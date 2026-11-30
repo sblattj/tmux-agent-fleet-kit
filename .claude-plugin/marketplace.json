@@ -1,0 +1,8 @@
+{
+  "name": "fleet-kit",
+  "description": "Local marketplace for the tmux agent fleet kit checkout (install/claude.sh adds it)",
+  "owner": { "name": "tmux-agent-fleet-kit" },
+  "plugins": [
+    { "name": "fleet", "source": "./", "description": "the fleet skills, mesh MCP server and hooks" }
+  ]
+}

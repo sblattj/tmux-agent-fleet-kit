@@ -4,12 +4,15 @@
 #   - rules/fleet-rules.md       the fleet rules, rendered from the kit's rules/AGENTS.fleet.md (agy loads global rules/*.md with trigger: always_on)
 #   - mcp_config.json            .mcpServers.fleet = python3 <repo>/lib/fleet_mesh.py serve (via agy mcp add, else jq)
 #   - agents/fleet-<role>.md     roles/<role>.agy.md frontmatter + roles/<role>.md as the system prompt
-#   - skills/<name>/             a copy of each skills/<name>/ (SKILL.md with name/description frontmatter)
+#   - skills/<name>/             a copy of each skills/<name>/ (SKILL.md with name/description frontmatter); --link
+#                                symlinks them into this checkout instead; a config dir inside a git repo needs
+#                                --allow-git-dir or --gitignore (issue #81)
 #   - with --trust DIR: DIR added to antigravity-cli/settings.json trustedWorkspaces (lanes also trust per launch)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
 # Permissions: nothing global. fleet launch runs each lane with --dangerously-skip-permissions and a per-lane
 # --settings (toolPermission always-proceed, the lane dir trusted, roles/<role>.agy.json deny rules).
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli agy`)  --prefix DIR (default $HOME/.local)  --trust DIR
+#   --link  --allow-git-dir  --gitignore
 # Env: FLEET_AGY_HOME (default $HOME/.gemini); FLEET_AGY_BIN (agy); FLEET_ROLES_DIR overrides the roles dir.
 # Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
 set -eu
@@ -18,7 +21,7 @@ set -eu
 while [ $# -gt 0 ]; do
   if fc_common_flag "$@"; then shift "$FC_SHIFT"; continue; fi
   case $1 in
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -28,6 +31,7 @@ AH=${FLEET_AGY_HOME:-$HOME/.gemini}
 CFG=$AH/config
 AGY=${FLEET_AGY_BIN:-agy}
 
+fc_guard_skills "$CFG/skills"  # issue #81: before any write (agy still copies, or with --link links, the skills)
 fc_link_bins
 
 # rules: a file of our own (never upsert into config/AGENTS.md or GEMINI.md, which other tools may generate)

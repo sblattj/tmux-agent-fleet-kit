@@ -8,10 +8,12 @@ One line per kit file the installers place, with a verdict:
   edited    a copy that matches neither this kit nor any release
   missing   not installed
   foreign   a symlink, file or MCP entry that points at something else, or a desk.sh that is not the kit's
-  ok        present and current (the CLAUDE.md import, the desk goal file)
+  ok        present and current (the CLAUDE.md import, the desk goal file, the Claude Code plugin)
   optional  not installed and not required (the fleet MCP entry: install --mesh)
-Items: the kit skills in each installed CLI's skills dir (~/.claude/skills; the Antigravity config skills dir),
-any other desk.sh under those dirs, the rendered rules (AGENTS.fleet.md), the ~/.claude/CLAUDE.md import, the bin
+Items: the Claude Code plugin `fleet` (issue #79: the settings keys in ~/.claude/settings.json that make claude load
+it from this checkout; the kit skills are fleet:<name>), any old kit skill copy or link left in ~/.claude/skills
+(stale: the plugin serves it now), the kit skills in the Antigravity config skills dir, any other desk.sh under
+those dirs, the rendered rules (AGENTS.fleet.md), the ~/.claude/CLAUDE.md import, the bin
 links, the fleet MCP entry in ~/.claude.json, and the desk goal file the DECISIONS page and `fleet decisions desk`
 use. Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
 Env: FLEET_PREFIX (~/.local)  FLEET_CONFIG_DIR / XDG_CONFIG_HOME  FLEET_STATE  FLEET_DESK_GOAL  FLEET_AGY_HOME (~/.gemini)
@@ -148,8 +150,6 @@ def item(kind, name, path, verdict, fix=None, detail=None):
 def skill_targets():
     """(cli, skills dir, install command) for each CLI whose config dir exists here."""
     t = []
-    if os.path.isdir(os.path.join(home(), ".claude")):
-        t.append(("claude", os.path.join(home(), ".claude", "skills"), "fleet install claude"))
     agy = os.path.join(os.environ.get("FLEET_AGY_HOME") or os.path.join(home(), ".gemini"), "config")
     if os.path.isdir(agy):
         t.append(("agy", os.path.join(agy, "skills"), "fleet install agy"))
@@ -189,6 +189,63 @@ def check_skills():
                                       "diff -r %s %s, keep your changes elsewhere, then %s" % (src, dst, inst), why))
         items.extend(check_foreign_desks(cli, sdir, kit))
     return items
+
+
+PLUGIN_ID, MARKETPLACE = "fleet@fleet-kit", "fleet-kit"
+
+
+def check_plugin():
+    """issue #79: claude loads the kit as the plugin fleet@fleet-kit, from the marketplace dir in settings.json.
+    The settings keys are the whole install (claude installs and loads the plugin from them at start)."""
+    cdir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home(), ".claude")
+    if not os.path.isdir(cdir):
+        return []
+    sp = os.path.join(cdir, "settings.json")
+    label = "claude plugin %s" % PLUGIN_ID
+    try:
+        with open(sp) as f:
+            st = json.load(f)
+    except FileNotFoundError:
+        st = {}
+    except (OSError, ValueError):
+        return [item("plugin", label, sp, "foreign", None, "~/.claude/settings.json is not plain JSON")]
+    src = (((st.get("extraKnownMarketplaces") or {}).get(MARKETPLACE) or {}).get("source") or {})
+    on = (st.get("enabledPlugins") or {}).get(PLUGIN_ID)
+    path = src.get("path") if src.get("source") == "directory" else None
+    if not src and not on:
+        return [item("plugin", label, sp, "missing", "fleet install claude",
+                     "the fleet skills (fleet:<name>) and the plugin's MCP servers do not load in your own sessions; "
+                     "lanes still get them (fleet launch passes --plugin-dir)")]
+    if not path or os.path.realpath(path) != ROOT:
+        return [item("plugin", label, sp, "foreign",
+                     "claude plugin marketplace remove %s && fleet install claude" % MARKETPLACE,
+                     "marketplace %s is %s, not this kit" % (MARKETPLACE, path or json.dumps(src)))]
+    if on is not True:
+        return [item("plugin", label, sp, "missing", "claude plugin enable %s" % PLUGIN_ID,
+                     "the marketplace points at this kit but the plugin is not enabled")]
+    return [item("plugin", label, sp, "ok", detail="loads from %s" % ROOT)]
+
+
+def check_old_claude_skills():
+    """Kit skills an install before the plugin copied or linked into ~/.claude/skills: they still load, under the
+    bare name, next to fleet:<name>, and a copy never updates."""
+    sdir = os.path.join(home(), ".claude", "skills")
+    if not os.path.isdir(sdir):
+        return []
+    kit = sorted(n for n in os.listdir(KIT_SKILLS) if os.path.isdir(os.path.join(KIT_SKILLS, n)))
+    out = []
+    for n in kit:
+        src, dst = os.path.join(KIT_SKILLS, n), os.path.join(sdir, n)
+        label = "claude skill %s" % n
+        if os.path.islink(dst) and os.path.realpath(dst) == os.path.realpath(src):
+            out.append(item("skill", label, dst, "stale", "rm %s" % shlex.quote(dst),
+                            "an old link to this kit: the plugin serves it as fleet:%s, so it loads twice" % n))
+        elif os.path.islink(dst):
+            continue  # the user's own skill under that name: not the kit's to judge
+        elif os.path.exists(dst):
+            out.append(item("skill", label, dst, "stale", "rm -rf %s" % shlex.quote(dst),
+                            "an old copy: the plugin serves it as fleet:%s; this copy never updates" % n))
+    return out + check_foreign_desks("claude", sdir, kit)
 
 
 def check_foreign_desks(cli, sdir, kit):
@@ -317,7 +374,7 @@ def check_mcp():
     except (OSError, ValueError):
         return [item("mcp", "fleet MCP entry", cj, "foreign", None, "~/.claude.json is not plain JSON")]
     if not srv:
-        return [item("mcp", "fleet MCP entry", cj, "optional", None, "not registered user-wide; lanes get it from fleet launch (--mcp-config). Add it for plain sessions: fleet install claude --mesh")]
+        return [item("mcp", "fleet MCP entry", cj, "optional", None, "not registered user-wide; the fleet plugin serves it (plugin:fleet:fleet) and lanes get it from fleet launch (--mcp-config). A user-wide entry: fleet install claude --mesh")]
     want = os.path.join(ROOT, "lib", "fleet_mesh.py")
     args = [os.path.realpath(a) if os.path.isabs(a) else a for a in (srv.get("args") or [])]
     if os.path.realpath(want) in args:
@@ -340,7 +397,7 @@ def check_desk_goal():
 
 
 def doctor():
-    return check_skills() + check_rules() + check_bins() + check_mcp() + check_desk_goal()
+    return check_plugin() + check_old_claude_skills() + check_skills() + check_rules() + check_bins() + check_mcp() + check_desk_goal()
 
 
 def main(argv):
