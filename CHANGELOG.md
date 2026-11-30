@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.19.0 (2026-11-30)
+
+A probe lane can no longer start without the `probes.jsonl` row its read and report verbs need, and WATCH now asks DECIDE for a probe when a live call names a PR, ticket, build or repo.
+
+Fixes #86.
+
+### Added
+
+- `fleet probe hear [--config F] [--plain]` reads a live call on stdin (`whosaid live follow --agent` events, or any line `fleet listen` parses). A final line that names a repo target sends DECIDE one `PROBE-ASK <owner/repo> "<line>" (<speaker>, <clock>)`. Targets come from a github.com URL, an `owner/repo#N` ref, a `probe.aliases` word (a ticket prefix, so `WID` also matches `WID-42`, or a nickname), or `aliases.default` for a bare `PR 12` / `build 3401`. There is one ask per target per call, at most `probe.maxPerCall` (5) per call, and `probe.minGapSec` (60) between asks. A dropped target is noted once and not queued. Secret lines are never sent, and `probe.enabled: false` turns it off. `fleet listen` runs the same filter on its routable lines (#86).
+- `fleet decisions intake` takes `PROBE-ASK` lines and runs `fleet probe start <owner/repo> --what 'heard on the call (...): "<line>"'`. Busy and nuked repos are not started, a bad target is skipped, and the JSON result lists them under `probes` (#86).
+
+### Fixed
+
+- `fleet launch --role probe <name>` refuses to launch unless `<name>` is a queued or running probe in `probes.jsonl` (`fleet_probe.py launch-check`). Before, the lane started and then failed at its first `read` or `report` with `no probe <name>`. The error names `fleet probe start <owner/repo>` (#86).
+
 ## v0.18.0 (2026-11-29)
 
 The kit is now a Claude Code plugin: its skills load as `fleet:<name>` from the checkout, so `fleet update` moves them and nothing is copied into `~/.claude/skills`. Installs leave a dotfiles-managed `CLAUDE.md` or `settings.json` alone and print the line or keys to add instead. A new BROWSE desk owns the browser, and `fleet doctor install` says what is out of date.
