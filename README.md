@@ -159,6 +159,27 @@ To tune a skill on one host without forking it, write `${FLEET_CONFIG_DIR:-~/.co
 - Claude Code sessions outside the fleet get it from the plugin's own `PostToolUse` hook (it does nothing inside a lane). Fleet Claude lanes get it from a `PostToolUse` hook on the `Skill` tool in each role's settings (`fleet skills local --hook`). The hook sees every skill load, so a skill from another package gets its add-on too: a plugin skill `pkg:name` reads `pkg:name.local.md`, else `name.local.md`.
 - With no add-on, nothing is printed and nothing changes. Installers, `fleet update` and `fleet uninstall` never write or delete anything under that dir.
 
+## Direct MCP servers per role (no gateway)
+
+A lane can get the MCP servers its role needs straight from `fleet launch`, over stdio, the way every lane already gets the fleet mesh. No shared HTTP gateway or bridge sits in between, so a gateway outage never takes a backend away from a lane. Write `${FLEET_CONFIG_DIR:-~/.config/fleet}/mcp.json` (`//` comment lines allowed):
+
+```json
+{
+  "servers": {
+    "password-injector": {"command": "~/.bun/bin/bun", "args": ["~/src/injector/src/mcp.ts"], "env": {"CDP_BASE": "http://127.0.0.1:9222"}},
+    "gworkspace": {"command": "~/.local/bin/workspace-mcp", "args": ["--single-user"], "env": {"WORKSPACE_MCP_CREDENTIALS_DIR": "${HOME}/.google_workspace_mcp/credentials"}}
+  },
+  "roles": {"auth": ["password-injector"], "worker": ["password-injector", "gworkspace"], "*": []}
+}
+```
+
+- `roles.<role>` is that role's list, a role with no key gets `roles["*"]`, and with no `roles` nothing is attached. The probe role never gets these servers.
+- `~` at the start of a value and `${VAR}` anywhere are expanded at launch. A missing server, a command that isn't executable or bad JSON refuses the launch with a `FAIL` line.
+- How each CLI gets them: claude through the lane's one `--mcp-config` (beside `fleet`), codex through `-c mcp_servers.<name>.*`, opencode through `OPENCODE_CONFIG_CONTENT` (`type: local`). kiro and agy only get a warning, so list the servers in their own MCP config.
+- A server keeps its name, so its tools keep theirs (`mcp__<name>__<tool>` in Claude Code). It replaces a same-named server from the user's own CLI config for that lane only.
+- Per launch: `--mcp a,b` adds servers, `--mcp-only a,b|none` replaces the role's list, and `--no-mcp` attaches none. The choice is saved in `launch/<name>.launch.json`, and `fleet reopen` and resume reapply it. The role lists themselves are re-read from `mcp.json`.
+- `fleet mcp ls` prints each role's list. `fleet mcp check [NAME..|--role R] [--call NAME:TOOL:JSON]` starts each server over stdio, runs `initialize` and `tools/list` and the one call, and prints `OK <name> tools=N` or `FAIL <name> <reason>`. Any role may run `fleet mcp`, because it is not lane lifecycle.
+
 ## Roles
 
 `fleet launch --role route|decide|watch|learn|auth|browse|worker|probe` (default `worker`; `desk` mode defaults to `decide`). The role is exported as `FLEET_ROLE` in the lane's window and stored in the roster. The old names `orchestrator`, `desk` and `listener` are refused at launch in every mode, resume included (`FAIL role desk is renamed decide`); their files were removed once the pre-rename sessions retired. `probe` is DECIDE's read-only probe lane (docs/design/four-desks.md 2.5): no shell, no writes, only the `fleet-probe` read verbs over a throwaway shallow clone. It launches only on a CLI whose live lockdown test (`FLEET_PROBE_LIVE=1 test/test_probe_live.sh --cli <cli>`) proved the probe can't run a shell command or write a file while a worker on the same CLI can: today that is claude, opencode and kiro (live runs 2026-11-22: Claude Code 2.1.330 15/0, OpenCode 1.19.0 17/0, kiro-cli 3.5.0 17/0); codex and agy are refused outright (`FAIL role probe refused on --cli codex`), because they can't drop their shell tool on a proven path; a missing `fleet-probe` profile fails the launch instead of launching without it. The six standing roles and `desk` mode launch Claude with `CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1` (shown in `--dry-run`), so a desk that exits never hands its session to a background job that keeps its name. A name is taken when the roster has a live pane for it, a `claude` process has `-n NAME` in argv, or (issue #5) a live pid's `~/.claude/sessions/<pid>.json` has `name` NAME (`FLEET_CLAUDE_HOME` overrides the dir); the launch FAILs `already live (pid N, ...)`. The last two checks are skipped with `--no-proof`.
@@ -584,6 +605,7 @@ bash test/test_installs.sh    # installers against a throwaway HOME with stubbed
 bash test/test_link.sh        # install --link (Antigravity), the git-tracked skills-dir guard (--allow-git-dir, --gitignore), backups outside the repo, fleet update moving linked skills
 bash test/test_plugin.sh      # the fleet plugin files, install/claude.sh's plugin step (managed settings.json, old skill copies, no or hung claude), the cdp pin step, skill names (FLEET_LIVE_PLUGIN=1: claude plugin validate and a live init)
 bash test/test_skill_local.sh # skill add-ons: fleet skills local/path, the role hook, FLEET_CONFIG_DIR, installs and update never touch them (FLEET_LIVE_SKILL_LOCAL=1: one live claude -p check)
+bash test/test_mcp_direct.sh  # direct MCP per role: mcp.json, claude --mcp-config / codex -c / opencode OPENCODE_CONFIG_CONTENT, --mcp/--mcp-only/--no-mcp, launch record, fleet mcp ls/check against a fake stdio server
 bash test/test_cdp_pin.sh     # the one cdp-toolkit pin (deps/cdp-toolkit.json) and bin/fleet-cdp-toolkit (FLEET_LIVE_CDP_PIN=1: checks the registry, installs it into a scratch dir and runs it)
 bash test/test_backup_once.sh # one backup per file per install run, whatever the clock does (stub date)
 bash test/test_claude_md.sh   # a symlinked or git-tracked ~/.claude/CLAUDE.md: no write, no backup, the line to add (install, refresh, uninstall, doctor)

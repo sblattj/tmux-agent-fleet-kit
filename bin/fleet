@@ -59,6 +59,9 @@
 #                                                       the desk goal file). Exit 1 with findings (lib/fleet_doctor.py)
 #   fleet skills local <name>                           print the skill's local add-on, ${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md,
 #                                                       or nothing (issue #82); `local --hook` is the PostToolUse Skill hook; `path <name>`
+#   fleet mcp ls|check|path|resolve [...]               direct MCP servers per role from mcp.json (lib/fleet_mcp_direct.py):
+#                                                       ls = each role's list; check [NAME..|--role R] [--call NAME:TOOL:JSON]
+#                                                       starts each over stdio (initialize, tools/list, the call): OK/FAIL lines
 #   fleet version                                       this kit's version (git describe, else the VERSION file)
 #
 # launch opts:
@@ -91,6 +94,13 @@
 #                                 it prints KEY=VALUE lines to export ('#' and blank lines skipped), --env wins on a
 #                                 clash, and a nonzero exit refuses the launch.
 #                                 FLEET_STRIP_EXTRA="VAR1 VAR2": appended to the window script's unset line.
+#   --mcp LIST                    comma list of servers from mcp.json to attach on top of the role's list (repeatable)
+#   --mcp-only LIST|none          attach exactly these servers from mcp.json instead of the role's list
+#   --no-mcp                      attach no direct servers (same as --mcp-only none)
+#                                 Direct MCP (issue #87): ${FLEET_CONFIG_DIR:-~/.config/fleet}/mcp.json maps each role to
+#                                 stdio servers the lane gets with no gateway in between (claude: --mcp-config, codex:
+#                                 -c mcp_servers.*, opencode: OPENCODE_CONFIG_CONTENT; kiro/agy: a warning, not attached).
+#                                 The choice is stored in launch/<name>.launch.json; a resume reapplies it. See `fleet mcp`.
 #   --dry-run                     print the window script, prompt and tmux command; touch nothing
 #   --no-proof                    skip the pid / goal / session waits (tests with stub CLIs); roster is still written
 #   --no-desks                    launch even when the roster has no live ROUTE or DECIDE (env twin FLEET_NO_DESKS=1).
@@ -256,6 +266,7 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 # ---------------------------------------------------------------- launch
 cmd_launch() {
   local cli=claude model= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
+  local mcpadd= mcponly= mcpset=0
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
@@ -268,6 +279,9 @@ cmd_launch() {
       --role) [ $# -ge 2 ] || usage; role=$2; shift 2 ;;
       --keep-tools) [ $# -ge 2 ] || usage; keep=$2; shift 2 ;;
       --env) [ $# -ge 2 ] || usage; envs+=("$2"); shift 2 ;;
+      --mcp) [ $# -ge 2 ] || usage; mcpadd=${mcpadd:+$mcpadd,}$2; mcpset=1; shift 2 ;;
+      --mcp-only) [ $# -ge 2 ] || usage; mcponly=$2; mcpset=1; shift 2 ;;
+      --no-mcp) mcponly=none; mcpset=1; shift ;;
       --dry-run) dry=1; shift ;;
       --no-proof) noproof=1; shift ;;
       --no-desks) nodesks=1; shift ;;
@@ -388,6 +402,23 @@ cmd_launch() {
     done <<< "$hout"
   fi
   for e in ${envs[@]+"${envs[@]}"}; do env_add "$e" "--env"; done
+  # issue #87: direct MCP servers from ${FLEET_CONFIG_DIR:-~/.config/fleet}/mcp.json, per role, no gateway. A resume with
+  # no --mcp/--mcp-only/--no-mcp reapplies the launch record's choice; the role list itself is re-read from mcp.json.
+  if [ "$resume" = 1 ] && [ "$mcpset" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
+    mcpadd=$(jq -r '.mcp.add // ""' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
+    mcponly=$(jq -r '.mcp.only // ""' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
+  fi
+  local mcpargs=(--role "$role") mcpnames= mcperr
+  [ -z "$mcpadd" ] || mcpargs+=(--add "$mcpadd")
+  [ -z "$mcponly" ] || mcpargs+=(--only "$mcponly")
+  if [ "$role" != probe ]; then
+    mcpnames=$(python3 "$ROOT/lib/fleet_mcp_direct.py" names "${mcpargs[@]}" 2>&1) || die "direct MCP (mcp.json): ${mcpnames#FAIL }"
+    if [ -n "$mcpnames" ]; then
+      case $cli in kiro|agy) printf 'warn: direct MCP servers (%s) are not attached on --cli %s: add them to its own MCP config\n' "$mcpnames" "$cli" >&2; mcpnames= ;; esac
+    fi
+  elif [ -n "$mcpadd" ] || { [ -n "$mcponly" ] && [ "$mcponly" != none ]; }; then
+    die "role probe never gets direct MCP servers (its MCP surface is fixed)"
+  fi
   local strip=$STRIP
   for k in ${FLEET_STRIP_EXTRA:-}; do
     valid_env_name "$k" || die "FLEET_STRIP_EXTRA: not an env var name: $k"
@@ -440,7 +471,12 @@ cmd_launch() {
       if [ "$role" = probe ]; then # built-ins cut to read tools; MCP: only the mesh inbox and the fleet-probe verbs
         rflags="$rflags --tools Read,Grep,Glob,WebFetch --strict-mcp-config --mcp-config $(printf '%q' "$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" --arg p "$ROOT/lib/fleet_probe.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$p,"serve"]}}}')")"
       else
-        rflags="$rflags --mcp-config $(printf '%q' "$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]}}}')")"
+        local mcpj
+        mcpj=$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]}}}')
+        if [ -n "$mcpnames" ]; then # issue #87: the role's direct servers join the mesh in the one --mcp-config
+          mcpj=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli claude "${mcpargs[@]}" --base "$mcpj" 2>&1) || die "direct MCP: ${mcpj#FAIL }"
+        fi
+        rflags="$rflags --mcp-config $(printf '%q' "$mcpj")"
         # issue #79: the kit as a plugin, in place from this checkout, so the lane has the fleet:<name> skills with no
         # install. It replaces an installed copy of the plugin for this session, and claude keeps ONE mesh server
         # (the --mcp-config one, same command line), so the tools stay mcp__fleet__*. Probe gets no plugin (above).
@@ -449,7 +485,11 @@ cmd_launch() {
     codex)
       if [ -f "${CODEX_HOME:-$HOME/.codex}/fleet-$role.config.toml" ]; then rflags=" -p fleet-$role"
       elif [ "$role" = probe ]; then die "codex profile fleet-probe not installed (run install/codex.sh); a probe lane never launches without its allowlist"
-      else printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "${CODEX_HOME:-$HOME/.codex}" "$role" "$role" >&2; fi ;;
+      else printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "${CODEX_HOME:-$HOME/.codex}" "$role" "$role" >&2; fi
+      if [ -n "$mcpnames" ]; then # issue #87: -c mcp_servers.<name>.* overrides, one per key
+        local citem
+        while IFS= read -r -d '' citem; do rflags="$rflags $(printf '%q' "$citem")"; done < <(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex "${mcpargs[@]}"; printf '\0')
+      fi ;;
     opencode)
       if jq -e --arg a "fleet-$role" '.agent[$a] != null' "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json" >/dev/null 2>&1; then rflags=" --agent fleet-$role"
       elif [ "$role" = probe ]; then die "opencode agent fleet-probe not installed (run install/opencode.sh); a probe lane never launches without its allowlist"
@@ -506,6 +546,11 @@ cmd_launch() {
       if [ "$resume" = 1 ]; then cmd="$cmd --conversation $sid"
       elif [ -z "$agytype" ]; then cmd="$cmd -i \"\$(cat $q_txt)\""; fi ;;
   esac
+  if [ "$cli" = opencode ] && [ -n "$mcpnames" ]; then # issue #87: opencode merges OPENCODE_CONFIG_CONTENT over its config
+    local occ
+    occ=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli opencode "${mcpargs[@]}" 2>&1) || die "direct MCP: ${occ#FAIL }"
+    exports="export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
+  fi
   [ -z "$SOCKET" ] || extra="$extra FLEET_TMUX_SOCKET=$(printf '%q' "$SOCKET")"
   [ -z "${FLEET_CODEX_BIN:-}" ] || extra="$extra FLEET_CODEX_BIN=$(printf '%q' "$FLEET_CODEX_BIN")"
   [ -z "${FLEET_KIRO_BIN:-}" ] || extra="$extra FLEET_KIRO_BIN=$(printf '%q' "$FLEET_KIRO_BIN")"
@@ -626,8 +671,9 @@ EOF
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
   jq -n --arg name "$name" --arg mode "$mode" --arg cli "$cli" --arg sid "$sid" --arg script "$sh" --arg pane "$pane" --arg at "$at" \
-    --argjson env "$envj" \
-    '{name:$name,cli:$cli,mode:$mode,pane:$pane,sessionId:$sid,script:$script,at:$at,env:$env}' > "$ldir/$name.launch.json"
+    --argjson env "$envj" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
+    '{name:$name,cli:$cli,mode:$mode,pane:$pane,sessionId:$sid,script:$script,at:$at,env:$env,
+      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}}' > "$ldir/$name.launch.json"
 
   local goal=n/a
   if [ "$mode" = goal ]; then goal=unverified; fi
@@ -1133,6 +1179,7 @@ case $sub in
   decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ask|find|report|refresh|desk
   doctor) exec python3 "$ROOT/lib/fleet_doctor.py" "$@" ;;  # fleet doctor install [--json] (issue #83), read-only
   skills) exec python3 "$ROOT/lib/fleet_skill_local.py" "$@" ;;  # fleet skills local|path <name> (issue #82), read-only
+  mcp) exec python3 "$ROOT/lib/fleet_mcp_direct.py" "$@" ;;  # fleet mcp ls|check|path|resolve (issue #87), read-only
   app) exec python3 "$ROOT/lib/fleet_app.py" "$@" ;;
   ui) exec python3 "$ROOT/lib/fleet_ui.py" "$@" ;;  # the hub: one port, one token, a tab per desk + ROUTE board  # Fleet Desk (Mac app): urls|serve|notify|tunnel|build|open
   send)

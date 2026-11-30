@@ -1222,6 +1222,12 @@ cmd_reopen() {
   local kv
   if [ -s "$STATE/launch/$name.launch.json" ]; then
     while IFS= read -r -d '' kv; do set -- "$@" --env "$kv"; done < <(jq -j '(.env // {}) | to_entries[] | "\(.key)=\(.value)\u0000"' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
+    # issue #87: the lane's direct MCP choice (--mcp / --mcp-only), reapplied on --fresh too
+    local madd monly
+    madd=$(jq -r '.mcp.add // ""' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
+    monly=$(jq -r '.mcp.only // ""' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
+    [ -z "$madd" ] || set -- "$@" --mcp "$madd"
+    [ -z "$monly" ] || set -- "$@" --mcp-only "$monly"
   fi
   fb=${FLEET_BIN:-$HERE/fleet}
   [ -n "$dir" ] || die "lane $name has no dir in the roster"

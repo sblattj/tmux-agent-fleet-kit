@@ -504,6 +504,21 @@ fleet skills local --hook    PostToolUse hook (matcher Skill): stdin hook JSON; 
 ```
 Name lookup: the exact skill name, then the part after the last `:`. A name with `/`, `\\`, `.` or `..` is refused. Add-ons over 64 KB are truncated. Role hook command (roles/{route,decide,watch,learn,auth,worker}.claude.json): `[ -z "${FLEET_MESH:-}" ] || python3 "${FLEET_MESH%/*}/fleet_skill_local.py" local --hook; exit 0`. The probe role has no hook. Nothing in the kit writes under `<config>/skills/`.
 
+## lib/fleet_mcp_direct.py (`fleet mcp ...`, direct MCP servers per role, issue #87)
+
+```
+fleet mcp path                                   ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/mcp.json
+fleet mcp ls [--json]                            each role's resolved server list
+fleet mcp resolve --role R [--add L] [--only L|none]   {name: {command, args, env?}} after expansion and checks
+fleet mcp names   --role R [--add L] [--only L|none]   comma list
+fleet mcp render  --cli claude|codex|opencode --role R [--add L] [--only L] [--base JSON]
+fleet mcp check [NAME ..] [--role R] [--call NAME:TOOL:JSON]... [--timeout S] [--json]
+```
+- Config: `{"servers": {name: {"command", "args"?: [str], "env"?: {NAME: str}}}, "roles": {role|"*": [name]}}`. Names match `[A-Za-z0-9_.-]+`. `fleet` and `fleet-probe` are reserved. Roles are `route|decide|watch|learn|auth|browse|worker|probe|*`. No file means no servers.
+- Errors print `FAIL <reason>` to stderr and exit 2. `check` exits 1 when any server FAILs.
+- `fleet launch`: `--mcp L` (repeatable, adds), `--mcp-only L|none`, `--no-mcp`. claude: `--mcp-config {"mcpServers": {fleet, ...attached}}`. codex: `-c mcp_servers.<n>.command=<toml str>`, `.args=[...]`, `.env={K="v"}`. opencode: `export OPENCODE_CONFIG_CONTENT={"mcp": {n: {type: local, command: [cmd, ...args], environment?, enabled: true}}}`. kiro and agy: stderr `warn: direct MCP servers (...) are not attached on --cli X`. probe: nothing, and `--mcp`/`--mcp-only` die.
+- `launch/<name>.launch.json` gains `mcp: {add, only, attached: [names]}`. A resume with no `--mcp*` flag reapplies `add`/`only`, and `fleet reopen` passes them as `--mcp`/`--mcp-only`.
+
 ## deps/cdp-toolkit.json and bin/fleet-cdp-toolkit (the one cdp-toolkit pin, issue #79 / D5)
 
 - `deps/cdp-toolkit.json`: `{package, version (x.y.z, never a range or tag), published (ISO UTC, the registry's time[version]), integrity (dist.integrity), min_age_days (>= 7)}`. The only kit file that names a cdp-toolkit version; `test/test_cdp_pin.sh` fails on any other.

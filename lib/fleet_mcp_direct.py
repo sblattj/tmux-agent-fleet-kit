@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""fleet_mcp_direct: per-role MCP servers a lane gets straight from fleet launch, no gateway in between.
+
+A shared MCP gateway (one HTTP facade in front of many backends) is one more process that can be down while
+the backend itself is fine. This file lets fleet launch hand each lane the stdio servers its role needs, the
+way the kit already hands every lane the fleet mesh server.
+
+Config: ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/mcp.json ("//" comment lines allowed)
+
+  {
+    "servers": {
+      "<name>": {"command": "/abs/or/~/path", "args": ["..."], "env": {"KEY": "value"}}
+    },
+    "roles": {
+      "auth":   ["<name>"],
+      "worker": ["<name>", "<name>"],
+      "*":      []
+    }
+  }
+
+  - roles[<role>] is that role's list; a role with no key gets roles["*"]; no roles key at all = nothing.
+  - "~" at the start of command/args/env values and ${VAR} anywhere in them are expanded at launch.
+  - A server keeps its name, so its tools keep their names (mcp__<name>__<tool> in Claude Code). A server
+    attached here replaces a same-named one from the user's own CLI config for that lane (Claude Code: the
+    --mcp-config entry wins; codex: the -c override wins; opencode: OPENCODE_CONFIG_CONTENT is merged last).
+  - The probe role never gets these: its MCP surface is fixed (fleet_probe.py).
+
+Usage:
+  fleet_mcp_direct.py path
+  fleet_mcp_direct.py resolve --role R [--add a,b] [--only a,b|none]          JSON {name: spec} for the lane
+  fleet_mcp_direct.py render --cli claude|codex|opencode --role R [--add ..] [--only ..] [--base JSON]
+        claude:   the --mcp-config JSON ({"mcpServers": base + attached})
+        codex:    NUL-separated argv items (-c, key=value, ...) for the codex command line
+        opencode: the OPENCODE_CONFIG_CONTENT JSON ({"mcp": {...}}), empty when nothing is attached
+  fleet_mcp_direct.py names --role R [--add ..] [--only ..]                   comma list of attached names
+  fleet_mcp_direct.py ls [--json]                                             every role's resolved list
+  fleet_mcp_direct.py check [NAME ...] [--role R] [--call NAME:TOOL:JSON] [--timeout S] [--json]
+        start each server over stdio, initialize, tools/list (and the one --call); one line per server:
+        "OK <name> tools=<n>" or "FAIL <name> <reason>"; exit 1 on any FAIL
+Errors print "FAIL <reason>" to stderr and exit 2.
+"""
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+ROLES = ("route", "decide", "watch", "learn", "auth", "browse", "worker", "probe")
+NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class ConfigError(Exception):
+    pass
+
+
+def config_dir():
+    d = os.environ.get("FLEET_CONFIG_DIR")
+    if d:
+        return d
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "fleet")
+
+
+def config_path():
+    return os.path.join(config_dir(), "mcp.json")
+
+
+def load(path=None):
+    path = path or config_path()
+    if not os.path.exists(path):
+        return {"servers": {}, "roles": {}}
+    with open(path) as f:
+        text = "".join(l for l in f if not l.lstrip().startswith("//"))
+    try:
+        cfg = json.loads(text) if text.strip() else {}
+    except ValueError as e:
+        raise ConfigError("%s: not JSON (%s)" % (path, e))
+    if not isinstance(cfg, dict):
+        raise ConfigError("%s: top level must be an object" % path)
+    servers = cfg.get("servers", {})
+    roles = cfg.get("roles", {})
+    if not isinstance(servers, dict) or not isinstance(roles, dict):
+        raise ConfigError("%s: servers and roles must be objects" % path)
+    for n, s in servers.items():
+        if not NAME_RE.match(n):
+            raise ConfigError("%s: server name %r must match [A-Za-z0-9_.-]+" % (path, n))
+        if n == "fleet" or n == "fleet-probe":
+            raise ConfigError("%s: server name %r is the kit's own; pick another" % (path, n))
+        if not isinstance(s, dict) or not isinstance(s.get("command"), str) or not s["command"]:
+            raise ConfigError("%s: server %s needs a command string" % (path, n))
+        if not isinstance(s.get("args", []), list) or not all(isinstance(a, str) for a in s.get("args", [])):
+            raise ConfigError("%s: server %s args must be a list of strings" % (path, n))
+        env = s.get("env", {})
+        if not isinstance(env, dict) or not all(ENV_RE.match(k) and isinstance(v, str) for k, v in env.items()):
+            raise ConfigError("%s: server %s env must map env names to strings" % (path, n))
+    for r, lst in roles.items():
+        if r != "*" and r not in ROLES:
+            raise ConfigError("%s: unknown role %r in roles (%s or *)" % (path, r, "|".join(ROLES)))
+        if not isinstance(lst, list) or not all(isinstance(x, str) for x in lst):
+            raise ConfigError("%s: roles.%s must be a list of server names" % (path, r))
+        for x in lst:
+            if x not in servers:
+                raise ConfigError("%s: roles.%s names server %s, which servers does not define" % (path, r, x))
+    return {"servers": servers, "roles": roles}
+
+
+def _expand(v):
+    v = os.path.expandvars(v)
+    if v == "~" or v.startswith("~/"):
+        v = os.path.expanduser(v)
+    return v
+
+
+def expand_spec(spec):
+    out = {"command": _expand(spec["command"]), "args": [_expand(a) for a in spec.get("args", [])]}
+    env = {k: _expand(v) for k, v in spec.get("env", {}).items()}
+    if env:
+        out["env"] = env
+    return out
+
+
+def _split(s):
+    return [x for x in (s or "").split(",") if x]
+
+
+def resolve(cfg, role, add="", only=None):
+    """Ordered {name: expanded spec} for one lane. only='none' attaches nothing; only=list replaces the role list."""
+    if role == "probe":
+        return {}
+    if only is not None:
+        names = [] if only == "none" else _split(only)
+    else:
+        roles = cfg["roles"]
+        names = list(roles.get(role, roles.get("*", [])))
+    for n in _split(add):
+        if n not in names:
+            names.append(n)
+    out = {}
+    for n in names:
+        if n not in cfg["servers"]:
+            raise ConfigError("server %s is not defined in %s" % (n, config_path()))
+        spec = expand_spec(cfg["servers"][n])
+        cmd = spec["command"]
+        if os.sep in cmd:
+            if not (os.path.isfile(cmd) and os.access(cmd, os.X_OK)):
+                raise ConfigError("server %s: command is not an executable file: %s" % (n, cmd))
+        elif not _which(cmd):
+            raise ConfigError("server %s: command not on PATH: %s" % (n, cmd))
+        out[n] = spec
+    return out
+
+
+def _which(cmd):
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d, cmd)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def _toml_str(s):
+    return json.dumps(s)  # a JSON string is a valid TOML basic string (escapes \" \\ \n \uXXXX)
+
+
+def render(cli, servers, base=None):
+    if cli == "claude":
+        m = dict((base or {}).get("mcpServers", {}))
+        for n, s in servers.items():
+            m[n] = dict(s)
+        return json.dumps({"mcpServers": m}, separators=(",", ":"))
+    if cli == "codex":
+        items = []
+        for n, s in servers.items():
+            items += ["-c", "mcp_servers.%s.command=%s" % (n, _toml_str(s["command"]))]
+            items += ["-c", "mcp_servers.%s.args=[%s]" % (n, ",".join(_toml_str(a) for a in s["args"]))]
+            if s.get("env"):
+                items += ["-c", "mcp_servers.%s.env={%s}" % (
+                    n, ",".join("%s=%s" % (k, _toml_str(v)) for k, v in s["env"].items()))]
+        return "\0".join(items)
+    if cli == "opencode":
+        if not servers:
+            return ""
+        mcp = {}
+        for n, s in servers.items():
+            e = {"type": "local", "command": [s["command"]] + s["args"], "enabled": True}
+            if s.get("env"):
+                e["environment"] = s["env"]
+            mcp[n] = e
+        return json.dumps({"mcp": mcp}, separators=(",", ":"))
+    raise ConfigError("render: no direct MCP form for --cli %s (claude|codex|opencode)" % cli)
+
+
+# ---------------------------------------------------------------- check: stdio initialize + tools/list
+def _rpc(proc, buf, msg, want_id, deadline):
+    proc.stdin.write((json.dumps(msg) + "\n").encode())
+    proc.stdin.flush()
+    if want_id is None:
+        return None, buf
+    fd = proc.stdout.fileno()
+    while True:
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(o, dict) and o.get("id") == want_id:
+                return o, buf
+        left = deadline - time.time()
+        if left <= 0:
+            raise TimeoutError("no answer to %s" % msg.get("method"))
+        r, _, _ = select.select([fd], [], [], left)
+        if not r:
+            continue
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            raise EOFError("server exited during %s" % msg.get("method"))
+        buf += chunk
+
+
+def probe(name, spec, call=None, timeout=60.0):
+    """-> dict(name, ok, tools, reason?, call?)"""
+    env = dict(os.environ)
+    env.update(spec.get("env", {}))
+    res = {"name": name, "ok": False, "tools": 0}
+    try:
+        proc = subprocess.Popen([spec["command"]] + spec["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=env)
+    except OSError as e:
+        res["reason"] = "spawn: %s" % e
+        return res
+    deadline = time.time() + timeout
+    buf = b""
+    try:
+        r, buf = _rpc(proc, buf, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "fleet-mcp-check", "version": "1"}}}, 1, deadline)
+        if "result" not in r:
+            res["reason"] = "initialize: %s" % json.dumps(r.get("error"))[:200]
+            return res
+        res["server"] = (r["result"].get("serverInfo") or {}).get("name", "")
+        _rpc(proc, buf, {"jsonrpc": "2.0", "method": "notifications/initialized"}, None, deadline)
+        r, buf = _rpc(proc, buf, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, 2, deadline)
+        if "result" not in r:
+            res["reason"] = "tools/list: %s" % json.dumps(r.get("error"))[:200]
+            return res
+        names = [t.get("name") for t in r["result"].get("tools", [])]
+        res["tools"] = len(names)
+        res["ok"] = True
+        if call:
+            tool, args = call
+            if tool not in names:
+                res["ok"] = False
+                res["reason"] = "tool %s not listed" % tool
+                return res
+            r, buf = _rpc(proc, buf, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                      "params": {"name": tool, "arguments": args}}, 3, deadline)
+            if "result" not in r or r["result"].get("isError"):
+                res["ok"] = False
+                res["reason"] = "tools/call %s: %s" % (tool, json.dumps(r.get("error") or r.get("result"))[:300])
+            else:
+                text = "".join(c.get("text", "") for c in r["result"].get("content", []) if isinstance(c, dict))
+                res["call"] = {"tool": tool, "bytes": len(text)}
+        return res
+    except (TimeoutError, EOFError, OSError, ValueError) as e:
+        res["reason"] = str(e)
+        return res
+    finally:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- cli
+def _opt(argv, flag, default=None):
+    if flag in argv:
+        i = argv.index(flag)
+        if i + 1 >= len(argv):
+            raise ConfigError("%s needs a value" % flag)
+        v = argv[i + 1]
+        del argv[i:i + 2]
+        return v
+    return default
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    verb, argv = argv[0], list(argv[1:])
+    try:
+        if verb == "path":
+            print(config_path())
+            return 0
+        cfg = load()
+        if verb in ("resolve", "render", "names"):
+            role = _opt(argv, "--role", "worker")
+            add = _opt(argv, "--add", "")
+            only = _opt(argv, "--only", None)
+            cli = _opt(argv, "--cli", None)
+            base = _opt(argv, "--base", None)
+            servers = resolve(cfg, role, add, only)
+            if verb == "resolve":
+                print(json.dumps(servers, indent=2))
+            elif verb == "names":
+                print(",".join(servers))
+            else:
+                if not cli:
+                    raise ConfigError("render needs --cli")
+                sys.stdout.write(render(cli, servers, json.loads(base) if base else None))
+            return 0
+        if verb == "ls":
+            as_json = "--json" in argv
+            rows = {}
+            for r in ROLES:
+                try:
+                    rows[r] = list(resolve(cfg, r))
+                except ConfigError as e:
+                    rows[r] = "FAIL %s" % e
+            if as_json:
+                print(json.dumps({"config": config_path(), "servers": sorted(cfg["servers"]), "roles": rows}, indent=2))
+            else:
+                print("config %s%s" % (config_path(), "" if os.path.exists(config_path()) else " (missing: no direct MCP servers)"))
+                for r in ROLES:
+                    v = rows[r]
+                    print("%-7s %s" % (r, v if isinstance(v, str) else (", ".join(v) or "-")))
+            return 0
+        if verb == "check":
+            as_json = "--json" in argv
+            if as_json:
+                argv.remove("--json")
+            role = _opt(argv, "--role", None)
+            timeout = float(_opt(argv, "--timeout", "60"))
+            calls = {}
+            while "--call" in argv:
+                c = _opt(argv, "--call")
+                parts = c.split(":", 2)
+                if len(parts) < 2:
+                    raise ConfigError("--call wants NAME:TOOL[:JSON]: %s" % c)
+                try:
+                    calls[parts[0]] = (parts[1], json.loads(parts[2]) if len(parts) == 3 and parts[2] else {})
+                except ValueError as e:
+                    raise ConfigError("--call %s: arguments are not JSON (%s)" % (c, e))
+            if role:
+                servers = resolve(cfg, role)
+            else:
+                servers = resolve(cfg, "worker", only=",".join(argv or list(cfg["servers"])) or "none")
+            fails = 0
+            out = []
+            for n, s in servers.items():
+                r = probe(n, s, calls.get(n), timeout)
+                out.append(r)
+                if not r["ok"]:
+                    fails += 1
+                if not as_json:
+                    if r["ok"]:
+                        extra = " call=%s bytes=%d" % (r["call"]["tool"], r["call"]["bytes"]) if r.get("call") else ""
+                        print("OK %s tools=%d%s" % (n, r["tools"], extra))
+                    else:
+                        print("FAIL %s %s" % (n, r.get("reason", "")))
+            if as_json:
+                print(json.dumps(out, indent=2))
+            if not servers and not as_json:
+                print("no direct MCP servers to check (%s)" % config_path())
+            return 1 if fails else 0
+        raise ConfigError("unknown verb %s (path|resolve|render|names|ls|check)" % verb)
+    except ConfigError as e:
+        sys.stderr.write("FAIL %s\n" % e)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
