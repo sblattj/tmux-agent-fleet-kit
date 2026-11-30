@@ -13,6 +13,8 @@ export FLEET_CLAUDE_BIN=$HERE/stubs/claude
 export FLEET_CODEX_BIN=$HERE/stubs/codex
 export FLEET_OPENCODE_BIN=$HERE/stubs/opencode
 export FLEET_DIR=$T
+export FLEET_CONFIG_DIR=$T/config  # issue #103: never the host's rules.env (a host in lanes scope changed every role-file check)
+unset FLEET_RULES_SCOPE
 export FLEET_NO_DESKS=1  # issue #9: lanes here launch into a scratch fleet with no desks on purpose; desks tests opt back in
 unset FLEET_ROLE
 mkdir -p "$FLEET_STATE"
