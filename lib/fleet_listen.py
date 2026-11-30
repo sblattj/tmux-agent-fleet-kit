@@ -38,6 +38,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("fleet_mesh", os.path.join(HERE, "fleet_mesh.py"))
 mesh = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mesh)
+_spec = importlib.util.spec_from_file_location("fleet_probe_hear", os.path.join(HERE, "fleet_probe_hear.py"))
+probe_hear = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(probe_hear)
 
 KINDS = ("ASK", "ACTION", "SAY", "DECIDED", "NOTE")
 QUOTED = ("ASK", "ACTION", "DECIDED")  # must quote the transcript verbatim to be sent
@@ -86,6 +89,7 @@ def load_config(raw=None):
     c["facts"] = list(c.get("facts") or [])
     c["factFiles"] = list(c.get("factFiles") or [])
     c["glossary"] = dict(c.get("glossary") or {})
+    c["probe"] = probe_hear.config(c.get("probe"))  # issue #86: a line naming a PR/ticket/build/repo -> PROBE-ASK
     c.setdefault("batchSec", 5)
     c.setdefault("title", "call")
     c.setdefault("name", "WATCH")
@@ -450,6 +454,8 @@ class Listener:
         self.started = time.time()
         self.page_url = None
         self.classifier = make_classifier(cfg)
+        self.probe = probe_hear.ProbeAsks(cfg["probe"], self._probe_send, self._probe_note, is_secret=is_secret)
+        self.probe_asks = []
         self.watchers = [Watcher(w, self) for w in cfg["watchers"]]
         for w in self.watchers:
             w.start()
@@ -533,6 +539,8 @@ class Listener:
             routable = self._routable(u)
             if routable:
                 self.pending.append(u)
+                for line in self.probe.hear(u["text"], u["speaker"], u["clock"]):
+                    self._note_on(u, "PROBE-ASK  sent to %s (%s)" % (self.cfg["route"]["asks"], line.split()[1]))
         for w in self.watchers:
             w.on_utterance(u)
         self.classify()
@@ -632,6 +640,18 @@ class Listener:
                 continue
             self.seen.add(key)
             self._route(kind, text, f, u, it["uncertain"])
+
+    def _probe_send(self, line):
+        """One PROBE-ASK to DECIDE (issue #86); a failed send is a status, never a crash."""
+        try:
+            mesh.deliver(self.name, self.cfg["route"]["asks"], line)
+            self.probe_asks.append(line)
+        except Exception as e:
+            self.set_status("probe", "probe ask to %s failed: %s" % (self.cfg["route"]["asks"], e))
+
+    def _probe_note(self, text):
+        with self.lock:
+            self._add_note(text)
 
     def _note_on(self, u, note):
         u["entry"]["notes"].append(note)

@@ -687,6 +687,7 @@ fleet listen [--source file|stdin|command|replay|teams-transcript ARG] [--speake
 | A question the fleet can answer now | SAY THIS box | from `facts` or `factFiles` in the config, with the source |
 | A decision made on the call | ROUTE + `decisions-log.jsonl` | `kind: decided-on-call`, `confirmed: false`; never closes a desk call |
 | Unsure (hedged) | ROUTE | marked `uncertain` |
+| A line naming a PR, ticket, build or repo | DECIDE, as `PROBE-ASK <owner/repo> "<line>" (who, clock)` | intake runs `fleet probe start`; one per repo per call, at most 5 per call, 60 s apart (`probe` config); off with `probe.enabled: false` |
 | A spoken or pasted secret | nowhere | the pane says one appeared; the text is dropped before any classifier sees it |
 | Anything else | nowhere | no message |
 
@@ -713,6 +714,7 @@ Config, `$FLEET_STATE/listener.json` (or `--config`; `//` comment lines allowed)
   "facts": [{"match": ["p95"], "say": "p95 went from 840 ms to 310 ms", "source": "lane-a, 11:40"}],
   "factFiles": ["~/notes/lane-reports/*.md"],
   "glossary": {"p95": "the time 95 of every 100 requests finish under"},
+  "probe": {"aliases": {"WID": "acme/widget", "default": "acme/docs"}, "maxPerCall": 5, "minGapSec": 60},
   "watchers": [{"name": "numbers", "trigger": "on keyword p95", "run": "my-numbers-lookup", "routeTo": "say"},
                {"name": "recap", "trigger": "every 30s", "run": "my-recap", "routeTo": "say"}]
 }

@@ -1,0 +1,16 @@
+{"event": "call_started", "session": "2026-01-05-0900", "cursor": "c0", "started": "2026-01-05T09:00:00Z", "clock": "09:00:00"}
+{"event": "utterance", "session": "2026-01-05-0900", "cursor": "c1", "t": 1.0, "end": 4.0, "clock": "09:00:01", "speaker": "Alice_Example", "text": "morning, let's start with the release notes"}
+{"event": "utterance", "session": "2026-01-05-0900", "cursor": "c2", "t": 70.0, "end": 75.0, "clock": "09:01:10", "speaker": "Bob_Example", "text": "the flaky test is in https://github.com/acme/widget/pull/12 and it failed again"}
+{"event": "for_me", "session": "2026-01-05-0900", "cursor": "c3", "why": "named", "t": 70.0, "end": 75.0, "clock": "09:01:10", "speaker": "Bob_Example", "voice": "v2", "text": "the flaky test is in https://github.com/acme/gizmo/pull/3 too", "before": []}
+{"event": "utterance", "session": "2026-01-05-0900", "cursor": "c4", "t": 80.0, "end": 84.0, "clock": "09:01:20", "speaker": "Alice_Example", "text": "yeah acme/widget#12 again, same as last week"}
+{"event": "alive", "session": "2026-01-05-0900", "cursor": "c4", "at": 1767603700.0}
+{"event": "utterance", "session": "2026-01-05-0900", "cursor": "c5", "t": 150.0, "end": 156.0, "clock": "09:02:30", "speaker": "Bob_Example", "text": "WID-42 is the ticket for the date picker"}
+{"event": "utterance", "session": "2026-01-05-0900", "cursor": "c6", "t": 160.0, "end": 163.0, "clock": "09:02:40", "speaker": "Alice_Example", "text": "and ZZZ-9 is someone else's board"}
+{"event": "utterance", "session": "2026-01-05-0900", "cursor": "c7", "t": 230.0, "end": 236.0, "clock": "09:03:50", "speaker": "Bob_Example", "text": "build 3401 on the docs site went red after lunch"}
+{"event": "utterance", "session": "2026-01-05-0900", "cursor": "c8", "t": 240.0, "end": 244.0, "clock": "09:04:00", "speaker": "Alice_Example", "text": "the key is sk-test-FAKE0123456789abcdefFAKE0123 for acme/secretrepo#1"}
+{"event": "utterance", "session": "2026-01-05-0900", "cursor": "c9", "t": 300.0, "end": 305.0, "clock": "09:05:00", "speaker": "Bob_Example", "text": "the widget repo needs a look and so does the gadget one"}
+{"event": "decision", "session": "2026-01-05-0900", "cursor": "c10", "id": "d1", "status": "agreed", "topic": "t1", "topicLabel": "tests", "visit": 1, "t": 310.0, "clock": "09:05:10", "speaker": "Alice_Example", "text": "ship acme/decided#5 tomorrow", "proposal": {}, "yes": {}}
+{"event": "call_ended", "session": "2026-01-05-0900", "cursor": "c11", "voices": [], "utterances": 8}
+{"event": "call_started", "session": "2026-01-05-1400", "cursor": "c0", "started": "2026-01-05T14:00:00Z", "clock": "14:00:00"}
+{"event": "utterance", "session": "2026-01-05-1400", "cursor": "c1", "t": 1.0, "end": 4.0, "clock": "14:00:01", "speaker": "Carol_Example", "text": "back to acme/widget#12, it is still flaky"}
+{"event": "call_ended", "session": "2026-01-05-1400", "cursor": "c2", "voices": [], "utterances": 1}

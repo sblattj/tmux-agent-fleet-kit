@@ -23,6 +23,10 @@ Python 3.8+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths
   fleet_probe.py snapshot                   JSON state for a later web page
   fleet_probe.py can-host <cli>             exit 0 if the CLI can host a probe lane (drops Bash), else 1 + reason
   fleet_probe.py check                      validate probes.json
+  fleet_probe.py hear [--config F] [--plain]  WATCH: live call lines on stdin (whosaid live follow --agent); a line
+                                            naming a PR, ticket, build or repo sends DECIDE a PROBE-ASK (issue #86)
+  fleet_probe.py launch-check <id>          exit 0 if <id> is a queued or running probe (bin/fleet's gate for
+                                            `fleet launch --role probe`, issue #86), else 1 + how to register one
 env: FLEET_STATE  FLEET_NAME (a lane's probe id)  FLEET_ROLE  FLEET_BIN (fleet, for tick and park)
      FLEET_PROBE_GIT_BASE (https://github.com/)  FLEET_PROBE_GH_API (https://api.github.com)
      FLEET_PROBE_DEPTH (50)  FLEET_PROBE_NOW (epoch seconds; tests)  FLEET_CLAUDE_HOME (~/.claude)  CODEX_HOME
@@ -634,6 +638,19 @@ def refresh_tokens(pid):
 
 # ---------------------------------------------------------------- DECIDE side
 
+def launch_check(pid):
+    """bin/fleet's gate for `fleet launch --role probe <pid>` (issue #86): the lane name must be a queued or running
+    probe in probes.jsonl, the row `fleet probe start` writes, or every read verb and report fails later."""
+    r = row(pid)
+    if not r:
+        raise ValueError("no probe %s in probes.jsonl; register one with `fleet probe start <owner/repo>` (DECIDE) "
+                         "and launch the id its PROBE-REQUEST names" % pid)
+    if r.get("status") not in ("queued", "running"):
+        raise ValueError("probe %s is %s; start a new one with `fleet probe start %s`"
+                         % (pid, r.get("status"), r.get("target") or "<owner/repo>"))
+    return r
+
+
 def _next_id(rs):
     n = len(rs) + 1
     ids = set(r.get("id") for r in rs)
@@ -1095,6 +1112,15 @@ def main(argv):
             print(("OK %s can host a probe lane: %s" if ok else "NO %s can't host a probe lane: %s")
                   % (rest[0] if rest else "?", why))
             return 0 if ok else 1
+        if cmd == "hear":  # WATCH: call lines on stdin -> PROBE-ASK lines to DECIDE (issue #86)
+            import fleet_probe_hear
+            return fleet_probe_hear.main(rest)
+        if cmd == "launch-check":
+            if len(rest) != 1:
+                return usage()
+            r = launch_check(rest[0])
+            print("OK probe %s is %s (%s)" % (rest[0], r.get("status"), r.get("target")))
+            return 0
         if cmd == "start":
             o, pos = _opts(rest, ("cli", "what", "eid"))
             if len(pos) != 1:

@@ -307,6 +307,8 @@ cmd_launch() {
   if [ "$role" = probe ]; then # fail closed: a probe lane must drop Bash and writes (docs/design/four-desks.md 2.5)
     local why
     why=$(python3 "$ROOT/lib/fleet_probe.py" can-host "$cli" 2>&1) || die "role probe refused on --cli $cli: ${why#NO }"
+    # issue #86: the probe verbs key on the lane name's probes.jsonl row; refuse at launch, not at the first read
+    why=$(python3 "$ROOT/lib/fleet_probe.py" launch-check "$name" 2>&1) || die "role probe needs a registered probe: ${why#FAIL }"
   fi
 
   [ -n "$dir" ] || dir=${FLEET_DIR:-$PWD}

@@ -18,7 +18,8 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions find "<text>"                                   past answered calls matching the text
   fleet decisions learn [<id>]                                    learn this: one LEARN row with the human's words
   fleet decisions intake ["<WATCH lines>"|-]                      DECIDE: FYI lines to ROUTE alone; TASK-CANDIDATE
-                                                                  lines become calls (ROUTE hears only after a yes)
+                                                                  lines become calls (ROUTE hears only after a yes);
+                                                                  PROBE-ASK lines start a read-only probe (#86)
   fleet decisions forward                                         settle task calls answered in the desk pane
   fleet decisions report <id> ok|fail [note]                      the asker says whether it acted on the answer
   fleet decisions desk <verb> [args...]                         the desk helper (issue #83): runs the kit's own
@@ -979,6 +980,7 @@ _URL_OK = re.compile(r"^https?://[^\s\"'<>\\]+$", re.I)
 _EID_OK = re.compile(r"^[A-Za-z0-9][^\s\"]{0,279}$")
 _TASK_LINE = re.compile(r'^TASK-CANDIDATE\s+(\S+)\s+(\S+)\s+"(.*)"\s+(\S+)\s*$')
 _FYI_LINE = re.compile(r"^FYI\s+(\d+)\s+events?:\s*(.*?)\s*$")
+_PROBE_ASK_LINE = re.compile(r'^PROBE-ASK\s+(\S+)\s+"(.*)"(?:\s+\(([^()]*)\))?\s*$')  # issue #86, fleet_probe_hear
 
 
 def clean_watch(w):
@@ -1179,9 +1181,11 @@ def intake(text):
 
     FYI <n> events: <eid>...      -> ROUTE at once, alone (mesh only), one decidedBy decide:probe log row
     TASK-CANDIDATE <eid> <ref> "<quote>" <url>  -> a call for the human; ROUTE gets nothing until a yes
+    PROBE-ASK <owner/repo> "<line>" (<who>, <clock>)  -> `fleet probe start <owner/repo> --what <line>` (issue #86):
+        a read-only probe whose report comes back as a yes / no / nuke call; busy and nuked targets are not started
     Each eid is handled once. Unknown lines are skipped and listed."""
     import fleet_probe_contract as probe_c
-    out = {"fyi": [], "calls": [], "skipped": [], "settled": forward_answered()}
+    out = {"fyi": [], "calls": [], "probes": [], "skipped": [], "settled": forward_answered()}
     desk, orch = mesh.desk_name(), mesh.orch_name()
     os.makedirs(decide_dir(), exist_ok=True)
     lk = open(os.path.join(decide_dir(), ".intake.lock"), "a+")  # one intake at a time: two wakes must not open
@@ -1220,6 +1224,18 @@ def _intake_lines(text, out, desk, orch, probe_c):
             register_call(cid, "task-candidate", watch=w, task={"eid": eid, "ref": ref, "quote": quote,
                                                                  "url": w.get("url")})
             out["calls"].append(cid)
+            continue
+        m = _PROBE_ASK_LINE.match(line)
+        if m:
+            import fleet_probe
+            target, quote, who = m.groups()
+            what = 'heard on the call%s: "%s"' % (" (%s)" % who if who else "", quote)
+            try:
+                pid, res = fleet_probe.start(target, what=what)
+            except (ValueError, PermissionError) as e:
+                out["skipped"].append("PROBE-ASK %s (%s)" % (target, e))
+                continue
+            out["probes"].append({"target": target, "id": pid, "result": res.split("\n")[0][:200]})
             continue
         m = _FYI_LINE.match(line)
         if m:

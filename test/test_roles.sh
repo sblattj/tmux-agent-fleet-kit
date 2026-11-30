@@ -171,7 +171,15 @@ for r in $ROLES; do
   # issue #79: the kit loads as the fleet plugin in place, so fleet:<name> skills need no install
   t "dry-run claude --role $r loads the kit as a plugin (--plugin-dir <abs kit>)" has "$out" "--plugin-dir $ROOT"
 done
-out=$(dry --cli claude --role probe --dir "$T" N1 prompt "$T/prompt.txt")
+# issue #86: a probe lane needs the row `fleet probe start` writes; launch refuses a name with none (it used to launch
+# and then fail at its first read or report). PROBE_ID is a probe DECIDE queued, as on ROUTE's PROBE-REQUEST path.
+PROBE_ID=$(FLEET_ROLE=decide "$ROOT/bin/fleet-probe" start acme/widget --what "roles test" 2>/dev/null | awk '/^PROBE-REQUEST/{print $2}')
+t "fleet probe start registered a probe for the launch tests (id $PROBE_ID)" test -n "$PROBE_ID"
+out=$(dry --cli claude --role probe --dir "$T" N9 prompt hi); rc=$?
+t "#86: --role probe with no registered probe N9 fails at launch (exit 1, names fleet probe start)" bash -c 'test "$1" = 1 && printf "%s" "$2" | grep -q "^FAIL role probe needs a registered probe: no probe N9" && printf "%s" "$2" | grep -qF "fleet probe start"' _ "$rc" "$out"
+out=$(dry --cli claude --role probe --dir "$T" N9 resume 11111111-2222-3333-4444-555555555555); rc=$?
+t "#86: resume mode refuses an unregistered probe too (exit 1)" bash -c 'test "$1" = 1 && printf "%s" "$2" | grep -q "^FAIL role probe needs a registered probe"' _ "$rc" "$out"
+out=$(dry --cli claude --role probe --dir "$T" "$PROBE_ID" prompt "$T/prompt.txt")
 t "dry-run claude --role probe is a probe launch (--strict-mcp-config)" has "$out" "--strict-mcp-config"
 t "dry-run claude --role probe loads no plugin (no --plugin-dir; its allowlist stays exact)" bash -c '! printf "%s" "$1" | grep -q -- "--plugin-dir"' _ "$out"
 out=$(dry --cli claude --dir "$T" N1 resume 11111111-2222-3333-4444-555555555555)
@@ -303,15 +311,19 @@ for p in orchestrator:route desk:decide listener:watch; do
 done
 out=$(dry --cli claude --role route --dir "$T" N1 resume 11111111-2222-3333-4444-555555555555); rc=$?
 t "control: resume mode takes --role route" bash -c 'test "$1" = 0 && printf "%s" "$2" | grep -q "FLEET_ROLE=route "' _ "$rc" "$out"
-out=$(dry --cli claude --role probe --dir "$T" N1 prompt hi); rc=$?
+out=$(dry --cli claude --role probe --dir "$T" "$PROBE_ID" prompt hi); rc=$?
 t "--role probe on claude: read tools only, strict MCP with fleet-probe, probe settings" bash -c 'test "$1" = 0 && printf "%s" "$2" | grep -qF -- "--tools Read,Grep,Glob,WebFetch --strict-mcp-config" && printf "%s" "$2" | grep -qF fleet_probe.py && printf "%s" "$2" | grep -qF roles/probe.claude.json && printf "%s" "$2" | grep -q "FLEET_ROLE=probe "' _ "$rc" "$out"
+DONE_ID=$(FLEET_ROLE=decide "$ROOT/bin/fleet-probe" start acme/gadget --what "roles test" 2>/dev/null | awk '/^PROBE-REQUEST/{print $2}')
+FLEET_ROLE=decide "$ROOT/bin/fleet-probe" report --id "$DONE_ID" --nothing >/dev/null 2>&1
+out=$(dry --cli claude --role probe --dir "$T" "$DONE_ID" prompt hi); rc=$?
+t "#86: a probe that already reported ($DONE_ID, done) is refused at launch (exit 1)" bash -c 'test "$1" = 1 && printf "%s" "$2" | grep -q "^FAIL role probe needs a registered probe: probe $3 is done"' _ "$rc" "$out" "$DONE_ID"
 out=$(dry --cli claude --role worker --dir "$T" N1 prompt hi)
 t "control: a claude worker keeps its tools (no --tools cut, no strict MCP, no fleet-probe)" bash -c '! printf "%s" "$1" | grep -qF -- "--strict-mcp-config" && ! printf "%s" "$1" | grep -qF fleet_probe.py' _ "$out"
 for c in codex agy; do
   out=$(dry --cli $c --role probe --dir "$T" N1 prompt hi); rc=$?
   t "--role probe refused on --cli $c (exit 1, fails closed)" bash -c 'test "$1" = 1 && printf "%s" "$2" | grep -q "^FAIL role probe refused on --cli $3"' _ "$rc" "$out" "$c"
 done
-out=$(XDG_CONFIG_HOME=$T/xdg-empty dry --cli opencode --role probe --dir "$T" N1 prompt hi); rc=$?
+out=$(XDG_CONFIG_HOME=$T/xdg-empty dry --cli opencode --role probe --dir "$T" "$PROBE_ID" prompt hi); rc=$?
 t "--role probe on opencode with no fleet-probe agent fails closed (exit 1, no warn-and-launch)" bash -c 'test "$1" = 1 && printf "%s" "$2" | grep -q "^FAIL opencode agent fleet-probe not installed"' _ "$rc" "$out"
 out=$(XDG_CONFIG_HOME=$T/xdg-empty dry --cli opencode --role watch --dir "$T" N1 prompt hi); rc=$?
 t "control: --role watch on opencode with no agent still warns and launches" bash -c 'test "$1" = 0 && printf "%s" "$2" | grep -q "warn: opencode agent fleet-watch not installed"' _ "$rc" "$out"

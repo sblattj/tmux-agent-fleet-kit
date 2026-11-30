@@ -175,6 +175,8 @@ fleet decisions retry <id> | snooze <id> [minutes] | state [--json] | find "<tex
 fleet decisions ask "<q>" [--options a,b] [--allow ...] [--wait] [--timeout 30m] [--new]   exit 0 picked, 1 refused/own/changes, 2 no answer
 fleet decisions refresh [--json] | refresh choose <id> A|B | refresh confirm <id>   confirm needs a prior "choose B"
 fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK lines -> task calls / fyi forward / stale list / asker ping (role decide or none; exit 4 otherwise)
+                                         PROBE-ASK <o/r> "<line>" (<who>, <clock>) -> fleet probe start <o/r> --what 'heard on the call (...): "<line>"'; JSON key probes[{target,id,result}]
+fleet probe hear [--config F] [--plain]  stdin: call lines (whosaid live follow --agent events, or fleet listen lines) -> PROBE-ASK lines to $FLEET_DECIDE (#86)
 fleet decisions forward                  forward each task call the desk answered yes with decision_answer (log row by == $FLEET_DECIDE), once
 fleet decisions learn [<id>]             one LEARN row with the human's verbatim answer (newest answered call by default); exit 3 if already learned
 ```
@@ -595,6 +597,10 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - Wake line (claude, kiro, agy panes): `[fleet] message from X: run peer_inbox to read it`; a mesh=no lane gets
   ` (no peer_inbox tool? read $FLEET_STATE/inbox/<to>.jsonl)` appended, the absolute path of its inbox.
   `fleet reopen` resumes through `fleet launch`, so a reopened claude lane gets `--mcp-config` with the fleet mesh.
+- `--role probe` (issue #86): `bin/fleet` also runs `lib/fleet_probe.py launch-check <name>` and dies unless `<name>`
+  is a queued or running row in `probes.jsonl` (`FAIL role probe needs a registered probe: no probe <name> in
+  probes.jsonl; register one with ``fleet probe start <owner/repo>`` (DECIDE) ...`), so a probe lane never starts
+  without the row its read and report verbs need. ROUTE's `PROBE-REQUEST <id>` path passes a registered id.
 - `--role probe` (phase 4): `bin/fleet` asks `lib/fleet_probe.py can-host <cli>` and dies on a NO
   (`FAIL role probe refused on --cli <cli>: ...`). Allowed hosts are `PROBE_ALLOWED`: a CLI joins
   only after `FLEET_PROBE_LIVE=1 test/test_probe_live.sh --cli <cli>` proves the probe can't run a shell command or
@@ -835,7 +841,8 @@ is drawn and served (at draw time) as well as to routing.
 - Config `$FLEET_STATE/listener.json` keys: `source{kind,path|run,speed}`, `speakers[]`, `me`, `speakerAliases{}`,
   `route{actions}` (default `$FLEET_ROUTE`; asks always go to `$FLEET_DECIDE` via `decision_open`), `classifier{kind: rules|command, run,
   timeoutSec 10, maxTokens 300, minIntervalSec 5, tailChars 1800, rulesFile}`, `facts[{match[],say,source}]`,
-  `factFiles[]` (globs), `glossary{}`, `watchers[{name,trigger,run,routeTo,timeoutSec}]`, `batchSec` (5), `title`.
+  `factFiles[]` (globs), `glossary{}`, `watchers[{name,trigger,run,routeTo,timeoutSec}]`, `batchSec` (5), `title`,
+  `probe{enabled true, aliases{}, maxPerCall 5, minGapSec 60}` (issue #86, `lib/fleet_probe_hear.py`).
 - Classifier/watcher contract: stdin one JSON `{"utterances":[{clock,speaker,text}],"utterance","tail","speakers",
   "me","maxTokens","labels"}` (+ `"watcher"` for watchers); stdout lines `KIND: text [| key: value]... [| uncertain]`,
   KIND in `ASK ACTION SAY DECIDED NOTE`; anything else is counted as ignored. Non-zero exit or timeout = status-bar
@@ -845,7 +852,13 @@ is drawn and served (at draw time) as well as to routing.
   `deliver(<name>, route.actions, text)` per batch window, lines `ACTION "<quote>" (<speaker>, <clock>) owner: <x>[, due: <y>]`,
   `DECIDED "<quote>" (...) decided-on-call; ...`, `<KIND>, marked uncertain: "<quote>" (...)`. DECIDED also appends
   `{"id": null, "at", "asker": <speaker>, "verbatim": <quote>, "relayedTo": [<route.actions>], "kind":
-  "decided-on-call", "confirmed": false, "from", "clock"}` to `decisions-log.jsonl`. Nothing else is written.
+  "decided-on-call", "confirmed": false, "from", "clock"}` to `decisions-log.jsonl`. A final routable line naming a
+  repo target -> one `deliver(<name>, $FLEET_DECIDE, 'PROBE-ASK <o/r> "<line>" (<speaker>, <clock>)')` (issue #86):
+  targets from a github.com URL, an `o/r#N` ref, a `probe.aliases` word (ticket prefix `WID` also matches `WID-42`,
+  nickname), or `aliases.default` for a bare `PR 12` / `build 3401` / `#12` when nothing else matched. One ask per
+  target per call, at most `maxPerCall` per call, `minGapSec` between asks; a dropped target is one pane note and is
+  not queued. Secret lines are never sent. `fleet probe hear` runs the same filter on a `whosaid live follow --agent`
+  stream (a `call_started` / `call_ended` event starts a new call; only `utterance` events count). Nothing else is written.
 - Never routed: non-final lines, speakers outside the filter (the `me` speaker is always classified, but its own ASKs
   are dropped), items whose quote is not a substring of a final transcript line (whitespace and case folded),
   repeats of a routed `(kind, quote)`, and any line or item matching the secret patterns (provider key prefixes,

@@ -126,8 +126,11 @@ t "worker (default role): BROWSER and GH_BROWSER are the guard" bash -c 'printf 
 out=$("$FLEET" launch --dry-run --cli codex --dir "$T" W1 prompt "$T/prompt.txt" 2>&1)
 t "a codex worker gets it too (CLI-agnostic export)" bash -c 'printf "%s
 " "$1" | grep -qxF "export BROWSER=$2"' _ "$out" "$NBQ"
+# issue #86: a probe lane launches only under a registered probe id
+PID86=$(FLEET_ROLE=decide "$HERE/../bin/fleet-probe" start acme/widget --what "launch env test" 2>/dev/null | awk '/PROBE-REQUEST/ {print $2; exit}')
 for r in probe route decide watch learn; do
-  out=$(dry --role $r W1 prompt "$T/prompt.txt")
+  nm=W1; [ "$r" = probe ] && nm=$PID86
+  out=$(dry --role $r "$nm" prompt "$T/prompt.txt")
   t "role $r gets the guard" bash -c 'printf "%s
 " "$1" | grep -qxF "export BROWSER=$2"' _ "$out" "$NBQ"
 done
