@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.25.0 (2026-11-30)
+
+Four macOS and multi-session fixes. Lane windows reach every tmux session that mirrors the desks, `fleet cleanup` retires finished worker lanes, side runs work on a Python without `os.waitid`, and lanes carry a custom CA bundle. Also a test cleanup fix.
+
+### Added
+
+- `fleet launch` links each new lane window into every other tmux session that links the fleet session's `deskA` window, without moving focus there. Sessions that do not mirror the desks are untouched; `FLEET_LINK_DESK_SESSIONS=0` turns it off. A failed link prints a `WARN` and the launch still succeeds. `--split` lanes are not linked (their pane lives in an existing window). (#96)
+- `fleet cleanup` section `(7) STALE`: worker lanes that are parked or done, whose pane is gone, whose goal is stopped, achieved or absent, and that have been silent longer than `FLEET_STALE_SECS` (default 86400). Desks and other roles are never listed. `--apply` forgets each row like `fleet forget`, after the roster archive it already writes. (#97)
+- `fleet launch` passes the CA bundle variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `UV_NATIVE_TLS`, `UV_SYSTEM_CERTS`) into the lane: from the launching shell, else from `FLEET_ENV_FILE` (default `~/.config/fleet/env`, read as `KEY=VALUE` lines, never sourced, only those keys). `--env` and `FLEET_PRELAUNCH_HOOK` win. The values are not stored in `launch.json`, so a resume or reopen gets current ones. `FLEET_NO_CA_ENV=1` turns it off. (#99)
+
+### Fixed
+
+- Side runs on a Python without `os.waitid` (the macOS system `python3` 3.9): the supervisor now uses `os.waitid` when present, else libc `waitid` through ctypes on macOS, else `os.waitpid`. Before, the run raised `AttributeError` and was never marked finished. (#98)
+- `test/test_fleet.sh` no longer leaves lane wrappers and stub CLIs running after it exits, so a rerun within 5 minutes passes section 7 again. (#100)
+
+### Known issues
+
+- Enabling the fleet plugin in a Claude Code session that is already running can leave that session's `cdp-toolkit` MCP server failing with `ENOENT`; a new session is fine. (#95)
+
 ## v0.24.0 (2026-11-30)
 
 A rules scope. Until now the fleet rules (`AGENTS.fleet.md`) were installed into each CLI's home config, so every session on the machine loaded them, fleet lane or not. `lanes` scope keeps them out of plain sessions and gives them to fleet lanes only, with the role prompt.
