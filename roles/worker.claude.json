@@ -1,18 +1,22 @@
 {
   "permissions": {
     "deny": [
-      "Bash(fleet launch:*)",
-      "Bash(tafk launch:*)",
-      "Bash(fleet park:*)",
-      "Bash(tafk park:*)",
-      "Bash(fleet stop:*)",
-      "Bash(tafk stop:*)",
-      "Bash(fleet reopen:*)",
-      "Bash(tafk reopen:*)",
       "AskUserQuestion"
     ]
   },
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] || exec python3 \"${FLEET_MESH%/*}/fleet_role_guard.py\" hook worker",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "SendMessage",

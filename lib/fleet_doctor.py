@@ -10,11 +10,15 @@ One line per kit file the installers place, with a verdict:
   foreign   a symlink, file or MCP entry that points at something else, or a desk.sh that is not the kit's
   ok        present and current (the CLAUDE.md import, the desk goal file, the Claude Code plugin)
   optional  not installed and not required (the fleet MCP entry: install --mesh)
+  blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
+            Claude's rm safety prompt (issue #88: any deny/ask rule on Bash, Edit or Read, a PermissionRequest
+            hook, or blockReadsOutsideWorkingDirectories)
 Items: the Claude Code plugin `fleet` (issue #79: the settings keys in ~/.claude/settings.json that make claude load
 it from this checkout; the kit skills are fleet:<name>), any old kit skill copy or link left in ~/.claude/skills
 (stale: the plugin serves it now), the kit skills in the Antigravity config skills dir, any other desk.sh under
 those dirs, the rendered rules (AGENTS.fleet.md), the ~/.claude/CLAUDE.md import, the bin
-links, the fleet MCP entry in ~/.claude.json, and the desk goal file the DECISIONS page and `fleet decisions desk`
+links, the fleet MCP entry in ~/.claude.json, the Claude user and managed settings that lanes inherit (rm waiver,
+issue #88), and the desk goal file the DECISIONS page and `fleet decisions desk`
 use. Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
 Env: FLEET_PREFIX (~/.local)  FLEET_CONFIG_DIR / XDG_CONFIG_HOME  FLEET_STATE  FLEET_DESK_GOAL  FLEET_AGY_HOME (~/.gemini)
 """
@@ -29,7 +33,7 @@ ROOT = os.path.realpath(os.path.dirname(HERE))
 KIT_SKILLS = os.path.join(ROOT, "skills")
 KIT_DESK = os.path.join(KIT_SKILLS, "running-the-decisions-desk", "desk.sh")
 IGNORE = {".DS_Store", "__pycache__"}
-FINDINGS = {"stale", "edited", "missing", "foreign"}
+FINDINGS = {"stale", "edited", "missing", "foreign", "blocks"}
 
 
 def home():
@@ -384,6 +388,29 @@ def check_mcp():
                  "runs %s, not this kit" % " ".join([srv.get("command") or ""] + (srv.get("args") or [])))]
 
 
+def check_rm_waiver():
+    """issue #88: lanes inherit the user and managed Claude settings; one Bash/Edit/Read deny or ask rule there turns
+    off CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS's dangerous-rm waiver in every lane."""
+    sys.path.insert(0, HERE)
+    import fleet_role_guard
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home(), ".claude")
+    paths = [os.path.join(cfg, "settings.json"), os.path.join(cfg, "settings.local.json"),
+             os.environ.get("FLEET_CLAUDE_MANAGED_SETTINGS")
+             or "/Library/Application Support/ClaudeCode/managed-settings.json"]
+    out = []
+    for p in paths:
+        if not os.path.isfile(p):
+            continue
+        bad = fleet_role_guard.waiver_breakers(p)
+        if bad:
+            out.append(item("rm-waiver", "Claude settings keep the dangerous-rm waiver", p, "blocks",
+                            "remove these from %s (enforce them with a PreToolUse hook that only denies)" % tilde(p),
+                            "; ".join(bad)))
+        else:
+            out.append(item("rm-waiver", "Claude settings keep the dangerous-rm waiver", p, "ok"))
+    return out
+
+
 def check_desk_goal():
     st = os.environ.get("FLEET_STATE") or os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.join(home(), ".local", "state"), "fleet")
@@ -397,7 +424,7 @@ def check_desk_goal():
 
 
 def doctor():
-    return check_plugin() + check_old_claude_skills() + check_skills() + check_rules() + check_bins() + check_mcp() + check_desk_goal()
+    return check_plugin() + check_old_claude_skills() + check_skills() + check_rules() + check_bins() + check_mcp() + check_rm_waiver() + check_desk_goal()
 
 
 def main(argv):

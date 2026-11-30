@@ -148,5 +148,17 @@ if grep -q 'skills/running-the-decisions-desk/desk.sh` after install' "$KIT/skil
 if jq -r '.permissions.deny[]' "$KIT/roles/decide.claude.json" | grep -qE 'fleet decisions|fleet:\*|^Bash$'; then
   fail "decide role denies fleet decisions"; else pass "decide role does not deny fleet decisions desk"; fi
 
+# issue #88: a Bash/Edit/Read deny or ask rule in the user's Claude settings turns off the dangerous-rm waiver in
+# every lane; doctor names it (verdict blocks, a finding) and passes a clean file (control)
+mkdir -p "$tmp/w88/bad" "$tmp/w88/good"
+printf '%s\n' '{"permissions":{"deny":["Bash(rm -rf:*)"]}}' > "$tmp/w88/bad/settings.json"
+printf '%s\n' '{"permissions":{"deny":["AskUserQuestion"]}}' > "$tmp/w88/good/settings.json"
+o=$(CLAUDE_CONFIG_DIR=$tmp/w88/bad FLEET_CLAUDE_MANAGED_SETTINGS=$tmp/w88/none python3 "$KIT/lib/fleet_doctor.py" install --json)
+if printf '%s' "$o" | jq -e '[.items[]|select(.kind=="rm-waiver" and .verdict=="blocks" and .finding and (.detail|test("Bash\\(rm -rf")))]|length==1' >/dev/null; then
+  pass "doctor flags a settings Bash deny as blocks (rm waiver off)"; else fail "doctor missed a settings Bash deny"; fi
+o=$(CLAUDE_CONFIG_DIR=$tmp/w88/good FLEET_CLAUDE_MANAGED_SETTINGS=$tmp/w88/none python3 "$KIT/lib/fleet_doctor.py" install --json)
+if printf '%s' "$o" | jq -e '[.items[]|select(.kind=="rm-waiver")]|map(.verdict)==["ok"]' >/dev/null; then
+  pass "control: doctor passes a settings file whose only deny is AskUserQuestion"; else fail "doctor flagged a clean settings file"; fi
+
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAIL"
 [ "$fails" = 0 ]

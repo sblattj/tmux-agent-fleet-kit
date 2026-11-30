@@ -41,18 +41,55 @@ for r in $ROLES; do
   t "$r.md has no em dash" bash -c '! grep -q "$(printf "\342\200\224")" "$1"' _ "$ROOT/roles/$r.md"
 done
 
-# ---- claude.json: exact deny lists
+# ---- claude.json + guard.json (issue #88): the role fences live in roles/<role>.guard.json, enforced by the
+# deny-only PreToolUse hook lib/fleet_role_guard.py. The --settings file keeps only rules that match no Bash, Edit
+# or Read tool, because any such deny/ask rule turns off Claude's dangerous-rm waiver (the lane then stops on the
+# rm safety prompt). The guard lists are the old --settings lists minus AskUserQuestion.
 want_orch='["Edit","Write","NotebookEdit","Bash(git commit:*)","Bash(git push:*)","AskUserQuestion"]'
 want_desk='["Edit","Write","NotebookEdit","Bash(fleet launch:*)","Bash(tafk launch:*)","Bash(fleet park:*)","Bash(tafk park:*)","Bash(fleet stop:*)","Bash(tafk stop:*)","Bash(fleet reopen:*)","Bash(tafk reopen:*)","Bash(git commit:*)","Bash(git push:*)","AskUserQuestion"]'
 want_work='["Bash(fleet launch:*)","Bash(tafk launch:*)","Bash(fleet park:*)","Bash(tafk park:*)","Bash(fleet stop:*)","Bash(tafk stop:*)","Bash(fleet reopen:*)","Bash(tafk reopen:*)","AskUserQuestion"]'
+G="$ROOT/lib/fleet_role_guard.py"
 for r in $ROLES; do
   case $r in route) w=$want_orch ;; decide|watch|learn|auth|browse) w=$want_desk ;; worker) w=$want_work ;; esac
   t "$r.claude.json parses with only permissions.deny and hooks" jq -e '(keys == ["hooks","permissions"]) and (.permissions|keys == ["deny"])' "$ROOT/roles/$r.claude.json"
-  t "$r.claude.json mirrors SendMessage via \$FLEET_MESH mirror (PostToolUse, exit 0)" jq -e '(.hooks|keys == ["PostToolUse"]) and (.hooks.PostToolUse|length == 2) and (.hooks.PostToolUse[0].matcher == "SendMessage") and (.hooks.PostToolUse[0].hooks[0].command|test("python3 \"\\$FLEET_MESH\" mirror") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json settings deny is only AskUserQuestion (#88)" jq -e '.permissions.deny == ["AskUserQuestion"]' "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json has no rule that turns off the dangerous-rm waiver (#88)" python3 "$G" check "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json runs the role guard (PreToolUse, Bash and edit tools, role $r, #88)" jq -e --arg r "$r" '(.hooks.PreToolUse|length == 1) and (.hooks.PreToolUse[0].matcher == "Bash|Edit|Write|NotebookEdit|MultiEdit") and (.hooks.PreToolUse[0].hooks[0].command|test("fleet_role_guard.py\" hook " + $r + "$"))' "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json mirrors SendMessage via \$FLEET_MESH mirror (PostToolUse, exit 0)" jq -e '(.hooks|keys == ["PostToolUse","PreToolUse"]) and (.hooks.PostToolUse|length == 2) and (.hooks.PostToolUse[0].matcher == "SendMessage") and (.hooks.PostToolUse[0].hooks[0].command|test("python3 \"\\$FLEET_MESH\" mirror") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json adds skill add-ons via fleet_skill_local.py --hook (PostToolUse Skill, exit 0, issue #82)" jq -e '(.hooks.PostToolUse[1].matcher == "Skill") and (.hooks.PostToolUse[1].hooks[0].command|test("fleet_skill_local.py\" local --hook") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
-  t "$r.claude.json deny list is exact" jq -e --argjson w "$w" '.permissions.deny == $w' "$ROOT/roles/$r.claude.json"
-  t "control: $r deny list != a perturbed list" bash -c '! jq -e --argjson w "$1" ".permissions.deny == (\$w + [\"X\"])" "$2" >/dev/null' _ "$w" "$ROOT/roles/$r.claude.json"
+  t "$r.guard.json deny list is exact (the old --settings list minus AskUserQuestion)" jq -e --argjson w "$w" '.deny == ($w - ["AskUserQuestion"])' "$ROOT/roles/$r.guard.json"
+  t "control: $r guard list != a perturbed list" bash -c '! jq -e --argjson w "$1" ".deny == (\$w + [\"X\"])" "$2" >/dev/null' _ "$w" "$ROOT/roles/$r.guard.json"
 done
+t "control: the waiver check flags a Bash deny in a settings file" bash -c 'printf "%s" "{\"permissions\":{\"deny\":[\"Bash(fleet launch:*)\"]}}" > "$2/w.json"; ! python3 "$1" check "$2/w.json"' _ "$G" "$T"
+t "control: the waiver check flags an Edit ask and a PermissionRequest hook" bash -c 'printf "%s" "{\"permissions\":{\"ask\":[\"Edit\"]},\"hooks\":{\"PermissionRequest\":[{}]}}" > "$2/w2.json"; test "$(python3 "$1" check "$2/w2.json" | wc -l | tr -d " ")" = 2' _ "$G" "$T"
+
+# ---- the guard's decisions match the old rules (#88): each line is role|tool|command|deny-or-allow
+while IFS='|' read -r gr gt gc gw; do
+  [ -n "$gr" ] || continue
+  t "guard $gr $gt [$gc] -> $gw" bash -c 'case "$(python3 "$1" match "$2" "$3" "$4")" in "$5"*) exit 0 ;; *) exit 1 ;; esac' _ "$G" "$gr" "$gt" "$gc" "$gw"
+done <<'GUARD'
+worker|Bash|fleet launch x goal c.txt|deny
+worker|Bash|cd /tmp && tafk park foo|deny
+worker|Bash|FOO=1 /usr/local/bin/fleet stop x|deny
+worker|Bash|env -u GH_TOKEN fleet reopen x|deny
+worker|Bash|ls $(fleet park x)|deny
+worker|Bash|fleet ls|allow
+worker|Bash|echo "fleet launch is ROUTE's"|allow
+worker|Bash|for v in GH_TOKEN GITHUB_TOKEN; do print -r -- "$v: ${(P)v:+set}"; done; env -u GH_TOKEN gh api user|allow
+worker|Edit||allow
+worker|Bash|git commit -m x|allow
+route|Bash|fleet launch x goal c|allow
+route|Bash|git -C /tmp/x commit -m y|deny
+route|Edit||deny
+auth|Write||deny
+auth|Bash|git push origin main|deny
+decide|NotebookEdit||deny
+decide|Bash|gh api user|allow
+GUARD
+hookout=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"fleet park X"}}' | python3 "$G" hook worker)
+t "guard hook prints a PreToolUse deny decision (never ask)" bash -c 'printf "%s" "$1" | jq -e ".hookSpecificOutput.hookEventName == \"PreToolUse\" and .hookSpecificOutput.permissionDecision == \"deny\""' _ "$hookout"
+t "guard hook prints nothing for an allowed call" test -z "$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"fleet ls"}}' | python3 "$G" hook worker)"
+t "control: the guard hook output check sees an ask" bash -c '! printf "%s" "{\"hookSpecificOutput\":{\"permissionDecision\":\"ask\"}}" | jq -e ".hookSpecificOutput.permissionDecision == \"deny\""'
 
 # ---- tafk twins (v0.9.0): tafk is fleet under a second name, so every deny on a `fleet <verb>` has the same
 # deny on `tafk <verb>` in all four formats (claude Bash(...), kiro shell match, opencode bash key, agy command(...)).
@@ -66,7 +103,7 @@ for f in "$ROOT"/roles/*.json; do
   grep -q 'fleet \(launch\|park\|stop\|reopen\)' "$f" || continue
   nt=$((nt + 1)); t "$(basename "$f") has a tafk twin for every fleet launch/park/stop/reopen deny" twins_ok "$f"
 done
-t "tafk twin check covered 24 role files (claude, kiro, opencode, agy x decide, watch, learn, auth, browse, worker)" test "$nt" = 24
+t "tafk twin check covered 24 role files (guard, kiro, opencode, agy x decide, watch, learn, auth, browse, worker)" test "$nt" = 24
 t "control: a worker.kiro.json without its tafk park rule fails the twin check" bash -c 'jq '"'"'.permissions.rules|=map(select((.match//[])|index("tafk park*")|not))'"'"' "$1" > "$2/k.json" || exit 1; '"$(declare -f twins_ok)"'; ! twins_ok "$2/k.json"' _ "$ROOT/roles/worker.kiro.json" "${TMPDIR:-/tmp}"
 t "control: an opencode file without its tafk stop key fails the twin check" bash -c 'jq '"'"'del(.permission.bash["tafk stop*"])'"'"' "$1" > "$2/o.json"; '"$(declare -f twins_ok)"'; ! twins_ok "$2/o.json"' _ "$ROOT/roles/worker.opencode.json" "${TMPDIR:-/tmp}"
 t "route and probe role files deny no tafk verb (they deny no fleet verb either)" bash -c '! grep -l "tafk " "$@"' _ "$ROOT"/roles/route.*.json "$ROOT"/roles/probe.*.json
@@ -284,9 +321,9 @@ for r in route decide watch learn auth browse; do
 done
 for r in $OLD_ROLES; do t "retired: no roles/$r.* files" bash -c '! ls "$1"/roles/"$2".* >/dev/null 2>&1' _ "$ROOT" "$r"; done
 t "control: the retired-file check sees an existing role" bash -c 'ls "$1"/roles/route.* >/dev/null 2>&1' _ "$ROOT"
-t "route deny list is the old orchestrator list (claude, literal)" jq -e --argjson w "$want_orch" '.permissions.deny == $w' "$ROOT/roles/route.claude.json"
-t "decide deny list is the old desk list (claude, literal)" jq -e --argjson w "$want_desk" '.permissions.deny == $w' "$ROOT/roles/decide.claude.json"
-t "learn deny list present (claude): Edit, Write, fleet launch, git push" jq -e '.permissions.deny as $d | ["Edit","Write","Bash(fleet launch:*)","Bash(git push:*)"] | all(. as $x | $d | index($x))' "$ROOT/roles/learn.claude.json"
+t "route deny list is the old orchestrator list (claude guard, literal)" jq -e --argjson w "$want_orch" '.deny == ($w - ["AskUserQuestion"])' "$ROOT/roles/route.guard.json"
+t "decide deny list is the old desk list (claude guard, literal)" jq -e --argjson w "$want_desk" '.deny == ($w - ["AskUserQuestion"])' "$ROOT/roles/decide.guard.json"
+t "learn deny list present (claude guard): Edit, Write, fleet launch, git push" jq -e '.deny as $d | ["Edit","Write","Bash(fleet launch:*)","Bash(git push:*)"] | all(. as $x | $d | index($x))' "$ROOT/roles/learn.guard.json"
 t "learn deny list present (kiro): fs_write ** and fleet launch*" jq -e '([.permissions.rules[]|select(.capability=="fs_write" and .effect=="deny")]|length==1) and ([.permissions.rules[].match[]]|index("fleet launch*")!=null)' "$ROOT/roles/learn.kiro.json"
 t "learn deny list present (opencode): no write/edit, bash denies fleet launch and git push" jq -e '.tools.write==false and .tools.edit==false and .permission.bash["fleet launch*"]=="deny" and .permission.bash["git push*"]=="deny"' "$ROOT/roles/learn.opencode.json"
 for r in route decide watch learn auth browse; do

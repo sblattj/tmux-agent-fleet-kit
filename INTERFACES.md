@@ -641,8 +641,10 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - `fleet tick`/`fleet cleanup`: a live probe lane silent over 900 s gets `park-stalled`; `cleanup --apply` parks it
   `--no-compact` and marks its probes.jsonl row `stalled` (`fleet-probe stalled --apply`). `FLEET_NOW` fixes the clock for tests.
   The window script exports `FLEET_ROLE=<role>`; the roster entry gets `"role"`.
-- Files: `roles/<role>.md` (role context), `roles/<role>.claude.json` (a Claude `--settings` file with
-  `permissions.deny` only: allow rules do nothing in bypass mode), `roles/<role>.codex.toml` (Codex profile body:
+- Files: `roles/<role>.md` (role context), `roles/<role>.claude.json` (a Claude `--settings` file: `permissions.deny` is only
+  `AskUserQuestion`, plus the role guard `PreToolUse` hook and the `PostToolUse` hooks), `roles/<role>.guard.json`
+  (issue #88: `{"deny": [...]}` in Claude rule syntax, the role's Bash/Edit/Write/NotebookEdit fences, enforced by
+  `lib/fleet_role_guard.py hook <role>`, which answers only `deny` or nothing), `roles/<role>.codex.toml` (Codex profile body:
   `developer_instructions` from the role file, `[mcp_servers.fleet] enabled_tools` list),
   `roles/<role>.opencode.json` (an OpenCode v1 agent object: `prompt`, `tools`, `permission`),
   `roles/<role>.kiro.json` (a Kiro V3 agent: `tools`, `includeMcpJson`, `permissions.rules` with capability `shell`, effect `deny`),
