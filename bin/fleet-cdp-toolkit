@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# fleet-cdp-toolkit: run cdp-toolkit at the ONE version this kit pins (deps/cdp-toolkit.json, issue #79 / D5).
+# Everything in the kit that starts cdp-toolkit goes through here: the plugin's .mcp.json, the BROWSE desk, docs.
+#   fleet-cdp-toolkit version        print the pinned version
+#   fleet-cdp-toolkit spec           print package@version (for npx / npm i)
+#   fleet-cdp-toolkit check          exit 0 when the pin is at least min_age_days old (by its "published"), else 1
+#   fleet-cdp-toolkit mcp [args...]  exec the MCP server (stdio by default): npx -y <package>@<version> args...
+#   fleet-cdp-toolkit cli [args...]  exec the cdp CLI: npx -y -p <package>@<version> cdp args...
+# Env: FLEET_CDP_PIN (another pin file; tests), FLEET_NOW (ISO UTC clock for check; tests).
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd -P)
+PIN=${FLEET_CDP_PIN:-$here/../deps/cdp-toolkit.json}
+[ -f "$PIN" ] || { echo "FAIL fleet-cdp-toolkit: no pin file at $PIN" >&2; exit 2; }
+read_pin() {
+  python3 - "$PIN" "$1" <<'PY'
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+pkg, ver = d.get("package", ""), d.get("version", "")
+if not re.fullmatch(r"[a-z0-9@/._-]+", pkg) or not re.fullmatch(r"\d+\.\d+\.\d+", ver):
+    sys.exit("FAIL fleet-cdp-toolkit: bad package/version in pin file")
+what = sys.argv[2]
+if what == "version": print(ver)
+elif what == "spec": print(pkg + "@" + ver)
+elif what == "check":
+    import datetime, os
+    pub = datetime.datetime.fromisoformat(d["published"].replace("Z", "+00:00"))
+    now = os.environ.get("FLEET_NOW")
+    now = datetime.datetime.fromisoformat(now.replace("Z", "+00:00")) if now else datetime.datetime.now(datetime.timezone.utc)
+    age = (now - pub).total_seconds() / 86400
+    need = float(d.get("min_age_days", 7))
+    if age < need:
+        print("FAIL %s@%s is %.1f days old, the pin needs at least %g" % (pkg, ver, age, need)); sys.exit(1)
+    print("OK %s@%s is %.1f days old (needs %g)" % (pkg, ver, age, need))
+PY
+}
+case ${1:-} in
+  version|spec|check) read_pin "$1" ;;
+  mcp) shift; spec=$(read_pin spec); exec npx -y "$spec" "$@" ;;
+  cli) shift; spec=$(read_pin spec); exec npx -y -p "$spec" cdp "$@" ;;
+  -h|--help) sed -n '2,10p' "$0" ;;
+  *) sed -n '2,10p' "$0" >&2; exit 2 ;;
+esac

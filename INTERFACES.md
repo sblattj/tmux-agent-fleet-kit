@@ -493,6 +493,11 @@ fleet skills local --hook    PostToolUse hook (matcher Skill): stdin hook JSON; 
 ```
 Name lookup: the exact skill name, then the part after the last `:`. A name with `/`, `\\`, `.` or `..` is refused. Add-ons over 64 KB are truncated. Role hook command (roles/{route,decide,watch,learn,auth,worker}.claude.json): `[ -z "${FLEET_MESH:-}" ] || python3 "${FLEET_MESH%/*}/fleet_skill_local.py" local --hook; exit 0`. The probe role has no hook. Nothing in the kit writes under `<config>/skills/`.
 
+## deps/cdp-toolkit.json and bin/fleet-cdp-toolkit (the one cdp-toolkit pin, issue #79 / D5)
+
+- `deps/cdp-toolkit.json`: `{package, version (x.y.z, never a range or tag), published (ISO UTC, the registry's time[version]), integrity (dist.integrity), min_age_days (>= 7)}`. The only kit file that names a cdp-toolkit version; `test/test_cdp_pin.sh` fails on any other.
+- `bin/fleet-cdp-toolkit version|spec|check|mcp [args]|cli [args]`: `mcp` execs `npx -y <package>@<version> args` (stdio MCP server), `cli` execs `npx -y -p <package>@<version> cdp args`. `check` exits 1 while the pin is younger than `min_age_days`. Env `FLEET_CDP_PIN`, `FLEET_NOW` (tests). Every kit caller (plugin `.mcp.json`, the BROWSE desk) starts cdp-toolkit through it.
+
 ## bin/fleet-update (`fleet update`, `tafk update`, v0.9.0)
 
 ```
