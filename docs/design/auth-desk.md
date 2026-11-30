@@ -45,7 +45,9 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    false "did not come from AUTH" on a host west of UTC).
 5a. **An ask can close with no sign-in.** When an ask is fixed some other way (a cached token came back, a helper
    lane repaired the path), AUTH runs `fleet auth resolve A<n> --note N`: a `resolved` row, the asking lane told, the
-   ask gone from `status`. No sign-in ran, so DECIDE gets nothing. `end` stays for sign-ins AUTH began (v0.16.0).
+   ask gone from `status`. No sign-in ran, so DECIDE gets nothing. `end` stays for sign-ins AUTH began (v0.16.0); its `ended` row carries
+   the served ask id, and `resolve` on an ask an ended sign-in served answers "already closed by A<m> ended <result>"
+   (exit 0, nothing written).
 6. **Numbers, big and logged.** The moment a sign-in page shows a number to match, AUTH runs `fleet auth number NN`:
    the number prints as a block banner in AUTH's pane, which sits right beside DECIDE so the human reads it while
    their phone asks for it, and a `number-shown` row (time, sign-in, who asked) goes in the log. Every number shown

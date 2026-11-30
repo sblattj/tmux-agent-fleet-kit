@@ -473,6 +473,8 @@ def end(rid, result, note=""):
         st = started[-1]
         row = {"id": rid, "at": now_iso(), "event": "ended", "by": me(), "for": st.get("for"), "what": st.get("what"),
                "result": result}
+        if st.get("ask"):
+            row["ask"] = st["ask"]  # the ask this sign-in served, so the ended row alone closes it
         if note:
             row["note"] = note
         _append(row)
@@ -493,7 +495,8 @@ def end(rid, result, note=""):
 
 def resolve(rid, note):
     """AUTH: close an open ask that was fixed with no sign-in. A `resolved` row (the ask's id), the asking lane told.
-    No sign-in ran, so DECIDE gets nothing and the ask gets no verdict. An ask a sign-in served closes with end."""
+    No sign-in ran, so DECIDE gets nothing and the ask gets no verdict. An ask a sign-in served closes with end; once
+    that sign-in has ended, resolve says "already closed by A<n> ended <result>" and writes nothing (exit 0)."""
     _guard_signin("resolve an ask")
     note = _clean("note", note)
     if not note:
@@ -507,7 +510,11 @@ def resolve(rid, note):
             raise Refused("ask %s already resolved" % rid)
         served = [r.get("id") for r in rows if r.get("event") == "started" and r.get("ask") == rid]
         if served:
-            raise Refused("ask %s was served by sign-in %s; close that with fleet auth end %s" % (
+            ended = [r for r in rows if r.get("event") == "ended" and r.get("id") in served]
+            if ended:  # already closed: say by what, write nothing, tell nobody again
+                d = ended[-1]
+                return dict(d, id=rid, event="already-closed", by_signin=d.get("id")), None
+            raise Refused("ask %s was served by sign-in %s, still open; close that with fleet auth end %s" % (
                 rid, served[-1], served[-1]))
         a = asked[-1]
         row = {"id": rid, "at": now_iso(), "event": "resolved", "by": me(), "for": a.get("by"), "what": a.get("what"),
@@ -973,6 +980,10 @@ def main(argv=None):
                 print("told %s: %s" % (row["for"], res))
         elif args.cmd == "resolve":
             row, res = resolve(args.id, args.note)
+            if row["event"] == "already-closed":
+                print("OK %s already closed by %s ended %s: %s" % (row["id"], row["by_signin"], row.get("result"),
+                                                                   row["what"]))
+                return 0
             print("OK %s resolved without a sign-in: %s" % (row["id"], row["what"]))
             if res:
                 print("told %s: %s" % (row["for"], res))

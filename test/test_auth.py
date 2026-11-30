@@ -701,6 +701,21 @@ class TestResolveAsk(AuthCase):
         out = self.refused("resolve", rid, "--note", "x", role="auth", name="AUTH")
         self.assertIn("fleet auth end", out)
 
+    def test_resolve_of_an_ask_an_ended_sign_in_served_says_already_closed(self):
+        # the live case: ask A1 served by sign-in A2 (begin --ask A1), A2 ended ok, then resolve A1
+        rid = self.ask_w1()
+        self.ok("begin", "--what", "token", "--ask", rid, role="auth", name="AUTH")
+        self.ok("end", "A2", "--result", "ok", role="auth", name="AUTH")
+        ended = self.log()[-1]
+        self.assertEqual((ended["id"], ended["event"], ended.get("ask")), ("A2", "ended", rid))
+        n = len(self.log())
+        inbox = len(self.inbox("W1"))
+        out = self.ok("resolve", rid, "--note", "x", role="auth", name="AUTH")
+        self.assertIn("OK %s already closed by A2 ended ok" % rid, out)
+        self.assertEqual(len(self.log()), n, "nothing written")
+        self.assertEqual(len(self.inbox("W1")), inbox, "the asking lane was told once, by end")
+        self.assertEqual(self.status()["openAsks"], [])
+
     def test_only_auth_or_human_resolves_and_secrets_refused(self):
         rid = self.ask_w1()
         self.assertIn("fleet auth ask", self.refused("resolve", rid, "--note", "x", role="worker", name="W2"))
