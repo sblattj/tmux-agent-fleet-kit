@@ -168,4 +168,44 @@ t "webbrowser.get() with BROWSER=guard returns True" test "$rc" = 0
 for i in $(seq 40); do [ "$(grep -c '"breach"' "$FLEET_STATE/auth/auth-log.jsonl")" -ge 2 ] && break; sleep 0.25; done
 t "webbrowser's call reached the guard (second breach row, y.example.com)" grep -q 'https://y.example.com"' "$FLEET_STATE/auth/auth-log.jsonl"
 
+# ---- (9) issue #99: CA bundle variables from the shell, else FLEET_ENV_FILE; --env and the hook win; never stored
+CAVARS="SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS UV_NATIVE_TLS UV_SYSTEM_CERTS"
+for v in $CAVARS; do unset "$v"; done
+cat > "$T/fleet-env" <<'EOF9'
+# a comment
+
+SSL_CERT_FILE=/tmp/x/file-ca.pem
+REQUESTS_CA_BUNDLE="/tmp/x/quoted ca.pem"
+CURL_CA_BUNDLE='/tmp/x/single.pem'
+NODE_EXTRA_CA_CERTS=/tmp/x/node.pem
+NOT_A_CA_KEY=leak
+export_me=nope
+EOF9
+export FLEET_ENV_FILE=$T/fleet-env
+launch C1 prompt "$T/prompt.txt"
+t "CA file value: SSL_CERT_FILE reaches the lane" grep -qx 'SSL_CERT_FILE=/tmp/x/file-ca.pem' "$SENV"
+t "CA file value: double quotes stripped, space kept" grep -qx 'REQUESTS_CA_BUNDLE=/tmp/x/quoted ca.pem' "$SENV"
+t "CA file value: single quotes stripped" grep -qx 'CURL_CA_BUNDLE=/tmp/x/single.pem' "$SENV"
+t "CA file: a non-CA key (NOT_A_CA_KEY) is ignored" bash -c '! grep -q "^NOT_A_CA_KEY=" "$1"' _ "$SENV"
+t "CA file: a CA key absent from the file is not exported" bash -c '! grep -q "^SSL_CERT_DIR=" "$1"' _ "$SENV"
+t "CA values are not in launch/C1.launch.json" jq -e '(.env // {}) == {}' "$FLEET_STATE/launch/C1.launch.json"
+"$FLEET" stop C1 >/dev/null 2>&1
+SSL_CERT_FILE=/tmp/x/shell-ca.pem launch C2 prompt "$T/prompt.txt"
+t "shell value wins over the file" grep -qx 'SSL_CERT_FILE=/tmp/x/shell-ca.pem' "$SENV"
+t "shell-set key does not hide the file's other keys" grep -qx 'NODE_EXTRA_CA_CERTS=/tmp/x/node.pem' "$SENV"
+"$FLEET" stop C2 >/dev/null 2>&1
+SSL_CERT_FILE=/tmp/x/shell-ca.pem launch --env SSL_CERT_FILE=/tmp/x/env-ca.pem C3 prompt "$T/prompt.txt"
+t "--env wins over shell and file" grep -qx 'SSL_CERT_FILE=/tmp/x/env-ca.pem' "$SENV"
+t "--env CA key is stored, the file's keys are not" jq -e '.env == {"SSL_CERT_FILE":"/tmp/x/env-ca.pem"}' "$FLEET_STATE/launch/C3.launch.json"
+"$FLEET" stop C3 >/dev/null 2>&1
+FLEET_PRELAUNCH_HOOK='echo NODE_EXTRA_CA_CERTS=/tmp/x/hook.pem' launch C4 prompt "$T/prompt.txt"
+t "FLEET_PRELAUNCH_HOOK wins over the file" grep -qx 'NODE_EXTRA_CA_CERTS=/tmp/x/hook.pem' "$SENV"
+"$FLEET" stop C4 >/dev/null 2>&1
+FLEET_NO_CA_ENV=1 SSL_CERT_DIR=/tmp/x/dir launch C5 prompt "$T/prompt.txt"
+t "FLEET_NO_CA_ENV=1: no CA variable reaches the lane (shell or file)" bash -c '! grep -q "^\(SSL_CERT_FILE\|SSL_CERT_DIR\|REQUESTS_CA_BUNDLE\|NODE_EXTRA_CA_CERTS\)=" "$1"' _ "$SENV"
+"$FLEET" stop C5 >/dev/null 2>&1
+out=$(FLEET_ENV_FILE=$T/none dry W1 prompt "$T/prompt.txt")
+t "no env file and no shell value: no CA export line" bash -c '! printf "%s\n" "$1" | grep -q "^export \(SSL_\|REQUESTS_\|CURL_\|NODE_EXTRA\|UV_\)"' _ "$out"
+unset FLEET_ENV_FILE
+
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAILED"; exit 1; }

@@ -96,6 +96,11 @@
 #                                 (an executable path gets them as args; other text runs in bash -c with $1 $2 $3);
 #                                 it prints KEY=VALUE lines to export ('#' and blank lines skipped), --env wins on a
 #                                 clash, and a nonzero exit refuses the launch.
+#                                 CA variables (issue #99): SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE
+#                                 NODE_EXTRA_CA_CERTS UV_NATIVE_TLS UV_SYSTEM_CERTS are exported into the lane from the launching
+#                                 shell when set there, else from FLEET_ENV_FILE (default ${FLEET_CONFIG_DIR:-~/.config/fleet}/env,
+#                                 KEY=VALUE lines, optional quotes, only these keys, never sourced). --env and the hook win;
+#                                 not stored in launch.json (a resume or reopen reads current values). FLEET_NO_CA_ENV=1 turns it off.
 #                                 FLEET_STRIP_EXTRA="VAR1 VAR2": appended to the window script's unset line.
 #   --mcp LIST                    comma list of servers from mcp.json to attach on top of the role's list (repeatable)
 #   --mcp-only LIST|none          attach exactly these servers from mcp.json instead of the role's list
@@ -413,6 +418,28 @@ cmd_launch() {
     done <<< "$hout"
   fi
   for e in ${envs[@]+"${envs[@]}"}; do env_add "$e" "--env"; done
+  # issue #99: CA bundle variables from the launching shell, else from FLEET_ENV_FILE (KEY=VALUE lines, read as text, never
+  # sourced; only these keys). Kept in CAK/CAV, not ENVK, so launch.json never stores them; --env and the hook win.
+  local CAK=() CAV=() ck cv cl chit ci
+  if [ "${FLEET_NO_CA_ENV:-0}" != 1 ]; then
+    local cafile=${FLEET_ENV_FILE:-$FLEET_CONFIG_DIR/env}
+    for ck in SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS UV_NATIVE_TLS UV_SYSTEM_CERTS; do
+      for ci in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$ci]}" = "$ck" ] && continue 2; done
+      if [ -n "${!ck+x}" ]; then cv=${!ck}
+      elif [ -f "$cafile" ]; then
+        cv=; chit=0
+        while IFS= read -r cl || [ -n "$cl" ]; do
+          cl=${cl#"${cl%%[![:space:]]*}"}
+          case $cl in "$ck="*) ;; *) continue ;; esac
+          cv=${cl#*=}; chit=1
+          case $cv in \"*\") cv=${cv#\"}; cv=${cv%\"} ;; \'*\') cv=${cv#\'}; cv=${cv%\'} ;; esac
+        done < "$cafile"
+        [ "$chit" = 1 ] || continue
+      else continue
+      fi
+      CAK+=("$ck"); CAV+=("$cv")
+    done
+  fi
   # issue #87: direct MCP servers from ${FLEET_CONFIG_DIR:-~/.config/fleet}/mcp.json, per role, no gateway. A resume with
   # no --mcp/--mcp-only/--no-mcp reapplies the launch record's choice; the role list itself is re-read from mcp.json.
   if [ "$resume" = 1 ] && [ "$mcpset" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
@@ -614,6 +641,8 @@ agy_type &"
 export BROWSER=$q_bg
 export GH_BROWSER=$q_bg"
   fi
+  for i in ${CAK[@]+"${!CAK[@]}"}; do userexp="$userexp
+export ${CAK[$i]}=$(printf '%q' "${CAV[$i]}")"; done
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do userexp="$userexp
 export ${ENVK[$i]}=$(printf '%q' "${ENVV[$i]}")"; done
   local body
