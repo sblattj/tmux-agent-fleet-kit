@@ -590,6 +590,31 @@ out=$(FLEET_ROLE=listener "$LC" cleanup --apply 2>&1); rc=$?
 t "role guard: a listener cannot cleanup --apply" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "role listener can.t cleanup"' _ "$rc" "$out"
 kill "$GPID" 2>/dev/null
 
+# ---- cleanup (7) STALE (#97): finished worker rows whose pane is gone and that went quiet are forgotten
+reset_state
+cfix claude-achieved "$(uid 71)"; cfix claude-active "$(uid 72)"; cfix claude-achieved "$(uid 73)"; cfix claude-achieved "$(uid 74)"; cfix claude-achieved "$(uid 75)"
+OLD=$(iso_ago 200000); NEW=$(iso_ago 600)
+addlane stale1 claude worker "$(uid 71)" %9998 "{\"status\":\"parked\",\"lastActive\":\"$OLD\"}"
+addlane fresh1 claude worker "$(uid 73)" %9997 "{\"status\":\"parked\",\"lastActive\":\"$NEW\"}"
+addlane running1 claude worker "$(uid 72)" %9996 "{\"status\":\"parked\",\"lastActive\":\"$OLD\"}"
+addlane deskold claude decide "$(uid 74)" %9995 "{\"status\":\"parked\",\"lastActive\":\"$OLD\"}"
+ps1=$(mkwin live2); addlane live2 claude worker "$(uid 75)" "$ps1" "{\"lastActive\":\"$OLD\"}"
+mkdir -p "$FLEET_STATE/inbox"; : > "$FLEET_STATE/inbox/stale1.jsonl"
+cp "$FLEET_STATE/roster.json" "$T/roster.stale.before"
+dry=$("$LC" cleanup 2>&1)
+t "cleanup (7) dry run lists the stale parked worker" has "$dry" "STALE stale1 status=parked"
+t "cleanup (7) control: a fresh parked worker is not listed" hasnt "$dry" "STALE fresh1"
+t "cleanup (7) control: a parked worker whose goal is still running is not listed" hasnt "$dry" "STALE running1"
+t "cleanup (7) control: a parked desk is never listed" hasnt "$dry" "STALE deskold"
+t "cleanup (7) control: a live lane is not listed" hasnt "$dry" "STALE live2"
+t "cleanup (7) dry run leaves the roster byte-identical" cmp -s "$T/roster.stale.before" "$FLEET_STATE/roster.json"
+t "cleanup (7) dry run created no archive" test ! -d "$FLEET_STATE/archive"
+"$LC" cleanup --apply >/dev/null 2>&1
+eq "cleanup (7) --apply forgot the stale row" null "$(jq -r '.stale1 // "null"' "$FLEET_STATE/roster.json")"
+eq "cleanup (7) --apply kept every other row" "deskold fresh1 live2 running1" "$(jq -r 'keys|join(" ")' "$FLEET_STATE/roster.json")"
+t "cleanup (7) --apply left an archived roster copy that still holds the row" bash -c 'jq -e ".stale1" "$(ls "$1"/archive/roster-*.json | head -1)" >/dev/null' _ "$FLEET_STATE"
+t "cleanup (7) --apply archived the forgotten row like fleet forget" bash -c 'ls "$1"/archive/forgotten/stale1-*/roster-entry.json >/dev/null' _ "$FLEET_STATE"
+
 # ---- exact session targeting: a session whose name only STARTS with the fleet session name is never touched
 tm new-session -d -s "nosuch-$$decoy" -n prefixwin "sleep 300"
 t "control: an unpinned tmux target prefix-matches the decoy session" bash -c 'tmux -L "$1" list-panes -s -t "nosuch-$2" -F "#W" 2>/dev/null | grep -qx prefixwin' _ "$FLEET_TMUX_SOCKET" "$$"
