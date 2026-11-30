@@ -1,0 +1,53 @@
+# BROWSE desk (issue #84)
+
+BROWSE is the sixth standing desk. It owns the shared browser: its tabs, the advisory tab leases, foreground jobs
+and the debug port. Role files: `roles/browse.*`. Verbs: `fleet browse` (lib/fleet_browse.py, INTERFACES.md).
+
+## Decided
+
+- D1 BROWSE owns tabs, leases, foreground jobs and the port.
+- D2 Lanes use cdp-toolkit directly. The coordination desks (ROUTE, DECIDE, LEARN, WATCH) hand browser tasks to
+  BROWSE with `peer_send` and get the result back the same way. AUTH signs in itself.
+- D3 `fleet browse claim|release` is advisory and never a gate: a lane that never claims is never blocked, and a
+  claim of a tab another lane recorded is a WARN.
+- D4 A parked or stopped lane loses its lease, at the next `fleet tick` or on `fleet park`/`fleet stop`. BROWSE
+  closes only agent-origin tabs (cdp-toolkit's origin records), by target id, never by URL or title.
+- D5 The cdp-toolkit pin and its install are #79 (`deps/cdp-toolkit.json`, `bin/fleet-cdp-toolkit`); `fleet browse`
+  calls `fleet-cdp-toolkit cli` and never names a version.
+- D6/D7 No site recipes in the kit: they stay local to the human.
+- D8 Any lane may relaunch the browser. A lock with a TTL lets one relaunch while the others wait for the port; a
+  stale lock is taken over.
+
+## Layout
+
+BROWSE sits under LEARN in window deskB, 40% of the right column:
+
+```
+deskB:  WATCH        | LEARN
+        WATCH-status | BROWSE
+```
+
+A third desk window would move the first lane off window index 2. BROWSE is read less than AUTH, so it shares a
+column instead. `fleet desks up` adds BROWSE under a live LEARN on a fleet from before #84 without touching the other
+panes. After any deskB launch, `fleet desks up` re-tidies the window (WATCH left, LEARN over BROWSE
+right) by pane id, so a relaunched LEARN or BROWSE lands back in its cell; a deskB with extra panes is left alone.
+
+## Lease cleanup
+
+The sweep (`fleet browse sweep`, run by tick, park and stop) only drops fleet records and releases tokens whose
+holder is alive. It never closes a tab and never releases a cdp-toolkit lease it did not record (a label-only
+lease is left to cdp-toolkit's own stale rules). Gone lanes' tabs are queued in `reap.jsonl`; `fleet browse reap`,
+BROWSE's job, closes the ones with an agent origin record and keeps the rest.
+
+## Relaunch lock
+
+`$FLEET_STATE/browse/relaunch.lock/` is built aside with its owner file and renamed into place, so a reader never
+sees a lock without an owner and only one taker wins. The holder re-probes the port first (another lane may have
+just brought it back), runs `FLEET_BROWSER_RELAUNCH`, waits for the port and removes the lock. A lock older than
+its TTL is renamed aside and taken over.
+
+## Foreground jobs
+
+`fleet browse fg -- CMD` takes `fg.lock`, remembers the first page in `/json/list` as the front tab, runs CMD and
+activates that tab again. That `/json/list` puts the most recently focused page first is UNVERIFIED on every
+browser; the tests prove the restore against a stub.

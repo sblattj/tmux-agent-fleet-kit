@@ -201,6 +201,8 @@ Why there:
 - DECIDE is the desk the human reads most, so it keeps the full height. ROUTE reports to the human less, so it
   gives up the top of its column.
 - deskB already holds three panes (WATCH, its status pane, LEARN); a fourth would make every pane there too small.
+  (BROWSE later took that fourth pane under LEARN, #84: it is read less than AUTH, and a third window would
+  still move lanes off index 2. See docs/design/browse-desk.md.)
 - A third desk window would push the first lane off window index 2, which the kit and its users count on.
 
 `fleet desks up` adds AUTH to a fleet that has the four older desks without touching their panes: AUTH is split

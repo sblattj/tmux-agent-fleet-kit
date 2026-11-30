@@ -499,6 +499,36 @@ Name lookup: the exact skill name, then the part after the last `:`. A name with
 - `deps/cdp-toolkit.json`: `{package, version (x.y.z, never a range or tag), published (ISO UTC, the registry's time[version]), integrity (dist.integrity), min_age_days (>= 7)}`. The only kit file that names a cdp-toolkit version; `test/test_cdp_pin.sh` fails on any other.
 - `bin/fleet-cdp-toolkit version|spec|check|install|path|mcp [args]|cli [args]`: `install` puts the pinned version once into `$FLEET_CDP_HOME/<version>` (default `${FLEET_PREFIX:-$HOME/.local}/lib/fleet-cdp-toolkit/<version>`, `bun add --exact` when bun is on PATH, else `npm install`); a second run with the pin already there prints `unchanged:` and does nothing. `path` prints the installed package dir, exit 1 when the pinned version is not installed. `mcp` (stdio MCP server, bin `cdp-toolkit`) and `cli` (bin `cdp`) run the INSTALLED copy with bun (else node), so no call downloads anything. Only when the pinned version is not installed do they fall back to `bunx --bun -p <spec> <bin>` / `npx -y -p <spec> <bin>`, with a note on stderr. `check` exits 1 while the pin is younger than `min_age_days`. Env `FLEET_CDP_PIN`, `FLEET_NOW` (tests), `FLEET_CDP_HOME`, `FLEET_CDP_RUNTIME` (`bun`|`node`). Every kit caller (plugin `.mcp.json`, the BROWSE desk) starts cdp-toolkit through it.
 
+## fleet browse (lib/fleet_browse.py, issue #84; docs/design/browse-desk.md)
+State: `$FLEET_STATE/browse/` (`leases.json` lane -> [{target, backend, lease, at, note}], `reap.jsonl`, `swept.json`,
+`relaunch.lock/`, `fg.lock/`). cdp-toolkit leases are read from `${CDP_ARTIFACT_DIR:-/tmp/cdp-toolkit}/lease-*.json`
+and origin records from `origin-*.json`; the kit never writes either. cdp calls go through `FLEET_CDP_CLI` (a
+command line) or `bin/fleet-cdp-toolkit cli`. The CDP base is `FLEET_CDP_URL` (default `http://127.0.0.1:9222`).
+- `fleet browse claim <token|target> [--lane N] [--note T]`: records the tab for the lane (`FLEET_NAME` by default; no
+  lane exits 2). A `backend:targetId:nonce` token is the lease from cdp-toolkit's `claim_page`; a bare target id gets
+  an advisory record and a hint. Another lane's record is a WARN, never a refusal.
+- `fleet browse release <token|target> [--lane N]` / `release --all --lane N`: drops the record and, for a token whose
+  nonce still matches the lease file, runs `release_page --lease <token>`; a lease reclaimed by another holder is
+  left alone.
+- `fleet browse leases [--json]`: per lane, fleet records and cdp-toolkit leases held by a live pid.
+- `fleet browse sweep [--lane N]` (run by `fleet tick`, `fleet park` and `fleet stop`): a lane that is parked, done,
+  archived, gone from the roster or whose pane is dead loses its fleet records (`browse: LANE (why) lost N
+  lease(s): ...`); a token with a live holder is released through `release_page`; a dead holder's lease is left to
+  cdp-toolkit's dead-pid rule. Label-only cdp leases are never released by the sweep. It never closes a tab.
+- `fleet browse reap [--dry-run]` (BROWSE): closes the queued tabs of gone lanes that have an agent origin record, by
+  target id (`close_page --target`); a tab with no origin record is `kept ... never closed`.
+  Ends `OK reap: closed N, kept M unknown-origin, K left to retry`.
+- `fleet browse relaunch [--ttl S] [--wait S]`: port up prints `nothing to relaunch`. Else one caller takes the
+  mkdir lock (TTL `FLEET_BROWSE_LOCK_TTL`, default 120; a stale lock is renamed aside and taken over), re-probes
+  the port, runs `FLEET_BROWSER_RELAUNCH` and waits for the port (`OK relaunched; port up at URL`); the others print
+  `waiting: <holder> is relaunching the browser` and exit 0 once the port is up, or 1 after `--wait`
+  (`FLEET_BROWSE_WAIT`, default 60).
+- `fleet browse fg [--wait S] [--ttl S] -- CMD...`: one foreground job at a time (lock `fg.lock`); remembers the first
+  page in `/json/list`, runs CMD, then `GET /json/activate/<that id>`; exits with CMD's code.
+- `fleet browse port`: exit 0 when the CDP port answers, else `DOWN` and exit 1.
+- `fleet tick` appends `; leases: LANE N, ..., unlabelled N` (or `; leases: none` when the origin count is shown) to
+  its `chrome tabs:` line.
+
 ## bin/fleet-update (`fleet update`, `tafk update`, v0.9.0)
 
 ```
@@ -540,7 +570,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 ## v2 addendum (roles, lifecycle, routing)
 
 ### Roles
-- `fleet launch --role route|decide|watch|learn|auth|worker` (default `worker`; `desk` mode defaults to role `decide`).
+- `fleet launch --role route|decide|watch|learn|auth|browse|worker` (default `worker`; `desk` mode defaults to role `decide`).
   `--role orchestrator|desk|listener` exits 1 with `FAIL role <old> is renamed <new>` in every mode, `resume`
   included, so `fleet reopen` of a lane whose roster role is an old name is refused. `fleet tick` gives such a row
   the action `forget` once its pane is dead (a live one shows `-`); they are not standing desks.
@@ -610,14 +640,14 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 
 ### fleet desks up (bin/fleet-desks)
 - `fleet desks up [--cli C] [--model M] [--dir D] [--no-proof] [--dry-run]`, role-guarded like launch.
-  Builds two split windows, all five desks in desk mode: `deskA` = AUTH (role auth, top left, split above ROUTE at
-  40% of the column; docs/design/auth-desk.md) over ROUTE (role route, bottom left) | DECIDE (role decide, split right of ROUTE, the whole right column), `deskB` = WATCH (role watch, left) | LEARN (role learn, split right of WATCH). No separate
+  Builds two split windows, all six desks in desk mode: `deskA` = AUTH (role auth, top left, split above ROUTE at
+  40% of the column; docs/design/auth-desk.md) over ROUTE (role route, bottom left) | DECIDE (role decide, split right of ROUTE, the whole right column), `deskB` = WATCH (role watch, left) | LEARN (role learn, split right of WATCH), BROWSE (role browse, split below LEARN at 40% of the column; issue #84). No separate
   WATCH or LEARN window. Every desk pane is tagged `@fleet-desk <role>`. WATCH and LEARN get a read-only "look for
   work" first prompt. Drops the `home` window when it created the session. `--dry-run` prints
   `window deskA: ROUTE (left) | DECIDE (right)` and `window deskB: WATCH (left) | LEARN (right)` before the launches it
-  would run, plus `window deskA: AUTH (above ROUTE)`. Last line:
-  `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N`.
-- Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all five are live
+  would run, plus `window deskA: AUTH (above ROUTE)` and `window deskB: BROWSE (below LEARN)`. A fleet from before BROWSE gets it split under its live LEARN; with no live LEARN it prints `no live LEARN: BROWSE not launched`. After a run that launched any deskB desk, the window is re-tidied by pane id to WATCH (and its status pane) left | LEARN over BROWSE (40%) right, printing `OK deskB layout: WATCH | LEARN over BROWSE`; a deskB with extra panes, or a desk in another window, gets a WARN and is left alone. Last line:
+  `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N / BROWSE=%N`.
+- Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all six are live
   nothing changes (no launch, rename or tag). A dead right desk is relaunched split right of the live left one; a dead
   left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB` only
   when something in it was launched.

@@ -545,8 +545,8 @@ fc_install_agy_roles() {
   if [ "$found" = 0 ]; then fc_say "no role agents found in $FC_ROLES_DIR (roles/*.agy.md); skipping"; fi
 }
 
-# Last step of every installer (issue #9): bring the five desks up, windows deskA (AUTH over ROUTE | DECIDE) and deskB
-# (WATCH | LEARN), with this CLI. Idempotent (live desks are left alone). --no-desks or FLEET_NO_DESKS=1 skips it;
+# Last step of every installer (issue #9): bring the six desks up, windows deskA (AUTH over ROUTE | DECIDE) and deskB
+# (WATCH | LEARN over BROWSE), with this CLI. Idempotent (live desks are left alone). --no-desks or FLEET_NO_DESKS=1 skips it;
 # --dry-run prints the command. Uses this repo's bin/fleet (FLEET_BIN overrides), not whatever `fleet` is on PATH.
 fc_desks_up() { # cli
   local cli=$1 fb=${FLEET_BIN:-$FC_REPO/bin/fleet}
