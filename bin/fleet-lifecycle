@@ -10,7 +10,9 @@
 #                                     with --keep-sides left alive as status=orphan
 #   fleet reopen NAME [--fresh] [--no-proof]   parked/done lane back: resume the same id, or --fresh from handoff/NAME.md;
 #                                     --no-proof is passed to fleet launch (tests with stub CLIs)
-#   fleet cleanup [--apply] [--kill-orphans]   dry run by default; --apply archives the roster, parks, marks
+#   fleet cleanup [--apply] [--kill-orphans]   dry run by default; --apply archives the roster, parks, marks, and
+#                                     forgets (7) STALE rows: parked/done workers, pane gone, goal stopped/achieved/none,
+#                                     silent over FLEET_STALE_SECS (default 86400); desks and other roles never
 #   fleet handoff NAME                write $FLEET_STATE/handoff/NAME.md (first line "Was: NAME") from the transcript
 #   fleet restore [--dry-run] [--no-proof]   bring a fleet back after a mass death (every lane SIGTERMed at once): write the
 #                                     missing or stale handoffs of dead desks, fleet desks up --resume --handoff (each
@@ -143,6 +145,7 @@ STOP_AFTER = 600
 PROBE_STALL = 900  # Q105: a probe lane with no output for 15 min is parked (lib/fleet_probe_contract.py STALL_SEC)
 RETIRED_ROLES = ("orchestrator", "desk", "listener")  # renamed route, decide, watch in v0.2.0
 QUIET = int(os.environ.get("FLEET_QUIET_SECS", "7200"))
+STALE = int(os.environ.get("FLEET_STALE_SECS", "86400"))  # cleanup (7): a finished worker row this old is forgotten
 
 
 def tm(*a):
@@ -704,6 +707,17 @@ def cmd_scan(args):
              and f["goalState"] == "none" and f["lastActive"] and NOW - f["lastActive"] > QUIET]
     dead = [{"name": f["name"], "pane": f["pane"]} for f in fs if f["status"] == "live" and not f["paneAlive"]]
     stalled = [f for f in fs if f["action"] == "park-stalled"]
+    # (7) a finished worker row: parked or done, pane gone, goal stopped/achieved/none, silent longer than STALE.
+    # No timestamp at all (neither lastActive nor parkedAt) can't be proven old, so it is never listed.
+    stale = []
+    for f in fs:
+        if f["role"] != "worker" or f["status"] not in ("parked", "done") or f["paneAlive"]:
+            continue
+        if f["goalState"] not in ("stopped", "achieved", "none"):
+            continue
+        last = max(f["lastActive"], to_epoch(r[f["name"]].get("parkedAt")))
+        if last and NOW - last > STALE:
+            stale.append({"name": f["name"], "status": f["status"], "age": age(last)})
     live_panes = set(f["pane"] for f in fs if f["status"] == "live" and f["paneAlive"])
     names = set(r.keys())
     orphans = []
@@ -774,7 +788,8 @@ def cmd_scan(args):
         procs.append({"pid": pid, "lane": nm, "args": "(session file %s, name %s)" % (sf, nm)})
     print(json.dumps({"quiet": [{"name": f["name"], "age": age(f["lastActive"])} for f in quiet],
                       "orphanWindows": orphans, "deadLanes": dead, "orphanProcs": procs,
-                      "stalledProbes": [{"name": f["name"], "age": age(f["lastActive"])} for f in stalled]}))
+                      "stalledProbes": [{"name": f["name"], "age": age(f["lastActive"])} for f in stalled],
+                      "stale": stale}))
 
 
 # ---------------------------------------------------------------- handoff
@@ -1483,6 +1498,8 @@ cmd_cleanup() {
   echo "(6) side runs whose parent is parked, done or gone, or whose pid outlived its bound:"
   dead=$(printf '%s' "$scan" | jq -r '[.deadLanes[].name] | join(",")')
   python3 "$HERE/../lib/fleet_side.py" orphans --dead "$dead" || echo "WARN could not list side runs" >&2
+  echo "(7) stale worker rows (parked or done, pane gone, goal finished or none) silent > ${FLEET_STALE_SECS:-86400}s:"
+  printf '%s' "$scan" | jq -r '.stale[] | "  STALE \(.name) status=\(.status) idle=\(.age)"'
   if [ "$apply" = 0 ]; then
     echo "dry run: nothing changed (pass --apply; add --kill-orphans to kill (2), (4) and (6))"
     return 0
@@ -1504,6 +1521,9 @@ cmd_cleanup() {
     roster_merge "$n" "$(jq -n --arg at "$(now)" --arg r "$(resume_cmd "$n")" '{status:"parked",parkedAt:$at,resume:$r}')"
     flog "$n marked parked by cleanup (pane gone)"
     echo "OK marked $n parked"
+  done
+  for n in $(printf '%s' "$scan" | jq -r '.stale[].name'); do
+    ( cmd_forget "$n" ) || echo "WARN could not forget stale $n" >&2
   done
   if [ "$kill" = 1 ]; then
     for i in $(printf '%s' "$scan" | jq -r '.orphanWindows[].window'); do
