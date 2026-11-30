@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.20.0 (2026-11-30)
+
+`fleet launch` now gives each lane the MCP servers its role needs directly, over stdio, so a lane no longer depends on a shared MCP gateway or bridge that can be down while the backend itself is fine.
+
+Fixes #87.
+
+### Added
+
+- Direct MCP servers per role: `${FLEET_CONFIG_DIR:-~/.config/fleet}/mcp.json` lists `servers` (`command`, `args`, `env`; `~` and `${VAR}` expanded) and `roles` (a role's list, or `*`). claude lanes get them in their one `--mcp-config` beside `fleet`, codex lanes through `-c mcp_servers.<name>.*`, opencode lanes through `OPENCODE_CONFIG_CONTENT`. kiro and agy lanes get a warning, and the probe role never gets them. A server keeps its name, so its tools keep theirs, and it replaces a same-named server from the user's own CLI config for that lane only (#87).
+- `fleet launch --mcp LIST`, `--mcp-only LIST|none` and `--no-mcp` change the list for one launch. The choice is kept in `launch/<name>.launch.json` (`mcp: {add, only, attached}`), and `fleet reopen` and resume reapply it. A config naming an undefined server, or a command that isn't executable, refuses the launch with a `FAIL` line (#87).
+- `fleet mcp ls|check|path|resolve`: `check` starts each server over stdio, runs `initialize` and `tools/list` and an optional `--call NAME:TOOL:JSON`, and prints `OK <name> tools=N` or `FAIL <name> <reason>`. Any role may run it (#87).
+
 ## v0.19.0 (2026-11-30)
 
 A probe lane can no longer start without the `probes.jsonl` row its read and report verbs need, and WATCH now asks DECIDE for a probe when a live call names a PR, ticket, build or repo.
