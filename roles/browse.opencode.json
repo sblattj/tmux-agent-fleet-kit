@@ -1,0 +1,23 @@
+{
+  "description": "Fleet BROWSE desk: owns the shared browser, its tabs, leases, foreground jobs and the port",
+  "mode": "primary",
+  "prompt": "{file:./roles/browse.md}",
+  "tools": {
+    "write": false,
+    "edit": false
+  },
+  "permission": {
+    "bash": {
+      "fleet launch*": "deny",
+      "tafk launch*": "deny",
+      "fleet park*": "deny",
+      "tafk park*": "deny",
+      "fleet stop*": "deny",
+      "tafk stop*": "deny",
+      "fleet reopen*": "deny",
+      "tafk reopen*": "deny",
+      "git commit*": "deny",
+      "git push*": "deny"
+    }
+  }
+}

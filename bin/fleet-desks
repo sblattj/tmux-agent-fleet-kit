@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fleet-desks: bring up the five standing desks in two split windows (docs/design/four-desks.md section 5.1,
+# fleet-desks: bring up the six standing desks in two split windows (docs/design/four-desks.md section 5.1,
 # docs/design/auth-desk.md). Dispatched as `fleet desks`.
 #
 #   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--no-proof] [--dry-run]
@@ -13,8 +13,10 @@
 #           plus a non-LLM pane under WATCH running `fleet watch status` (tagged @fleet-watch-status 1). It opens
 #           only with a WATCH desk this run launched, once per session (a live one is left alone), so a fleet whose
 #           desks are all live already is not touched.
+#           BROWSE (role browse, issue #84) sits under LEARN, 40% of the right column: it owns the shared browser's
+#           tabs, leases, foreground jobs and port. A fleet from before BROWSE gets it split under its live LEARN.
 # Every desk pane is tagged @fleet-desk <role>. Idempotent: a desk whose roster pane is live is left alone, so a rerun
-# on a live fleet prints '<D> already live' five times and launches nothing; a fleet from before AUTH gets AUTH split
+# on a live fleet prints '<D> already live' six times and launches nothing; a fleet from before AUTH gets AUTH split
 # above its live ROUTE and deskA tidied (no pane id changes). Every run (live desks too) then puts
 # window deskA at tmux index 0 and deskB at 1: a window already there swaps to the desk's old index, and no pane or
 # window id changes. Lanes open at index 2 and up (fleet launch). A dead desk is relaunched into its
@@ -82,13 +84,14 @@ lopts=(--cli "$cli" --dir "$dir")
 
 run() { if [ "$dry" = 1 ]; then printf 'would run:'; printf ' %q' "$@"; printf '\n'; else "$@"; fi; }
 
-created=0 watch_launched=0 deska_launched=0
+created=0 watch_launched=0 deska_launched=0 deskb_launched=0
 if ! tm has-session -t "=$SESSION" 2>/dev/null; then created=1; fi
 
 brief_ROUTE="You are ROUTE, the standing routing desk for $HUMAN. Follow your role file: route work, own the lane lifecycle, never edit files. Never set a /goal."
 brief_DECIDE="You are DECIDE, the standing decisions desk for $HUMAN. Load the running-the-decisions-desk skill and run it; its desk.sh is always: fleet decisions desk VERB, never a copy. Never set a /goal."
 brief_WATCH="You are WATCH, a standing desk for $HUMAN. Follow your role file. Look for work, read-only: peer_list for lanes that look stuck or quiet, peer_inbox for events nobody picked up. Report each finding to DECIDE in one short message (peer_send, or decision_open for an ask). Never edit files, never message ROUTE. Never set a /goal."
 brief_AUTH="You are AUTH, the standing auth desk for $HUMAN. Follow your role file: you own every login and auth problem and are the only session that runs interactive sign-ins, each through fleet auth begin/end. Start with fleet auth status and peer_inbox. Never edit files. Never set a /goal."
+brief_BROWSE="You are BROWSE, the standing browser desk for $HUMAN. Follow your role file: the coordination desks hand you browser tasks with peer_send and you send the result back; you close only agent-origin tabs. Start with fleet browse leases and peer_inbox. Never edit files. Never set a /goal."
 brief_LEARN="You are LEARN, a standing desk for $HUMAN. Follow your role file. Look for work, read-only: read $STATE/decisions-log.jsonl and finished lanes' goal files and list what you would card, each with its source and a verbatim quote, in your pane of window deskB. Never edit files. Never set a /goal."
 
 handoff_for() { # desk -> its predecessor's handoff file in --handoff DIR, or nothing
@@ -110,7 +113,7 @@ launch_desk() { # desk [extra fleet launch args...]
   fi
   run "$FLEET" launch "${lopts[@]}" --role "$r" "$@" "$d" desk "$text"
   [ "$d" != WATCH ] || watch_launched=1
-  case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; esac
+  case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|BROWSE) deskb_launched=1 ;; esac
   [ "$dry" = 1 ] || tm set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r"
 }
 
@@ -130,6 +133,14 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   else launch_desk "$r" --split-right-of "$l"; changed=1
   fi
   [ "$dry" = 1 ] || [ "$changed" = 0 ] || tm rename-window -t "$(roster_get "$l" pane)" "$w"
+}
+
+below() { # window bottom top: the bottom desk split under the top one (BROWSE under LEARN, 40% of the column)
+  local w=$1 bt=$2 t=$3
+  [ "$dry" = 0 ] || echo "window $w: $bt (below $t)"
+  if live "$bt"; then echo "$bt already live (pane $(roster_get "$bt" pane))"; return 0; fi
+  if [ "$dry" = 0 ] && ! live "$t"; then echo "no live $t: $bt not launched"; return 0; fi
+  launch_desk "$bt" --split below --of "$t" --size 40
 }
 
 above() { # window top bottom: the top desk split above the bottom one (AUTH above ROUTE, 40% of the column)
@@ -169,6 +180,39 @@ tidy_deska() { # after a deskA repair: AUTH (40%) over ROUTE left, DECIDE full h
   body="${W}x${H},0,0{${lw}x${H},0,0[${lw}x${ah},0,0,${want[0]#%},${lw}x${rh},0,$((ah + 1)),${want[1]#%}],${rw}x${H},$((lw + 1)),0,${want[2]#%}}"
   tm select-layout -t "$wid" "$(layout_csum "$body"),$body" || { echo "WARN deskA: tmux refused the layout; left as is"; return 0; }
   echo "OK deskA layout: AUTH over ROUTE | DECIDE"
+}
+
+tidy_deskb() { # after a deskB launch: WATCH (and its status pane, if any) left | LEARN over BROWSE (40%) right
+  local wid want=() n i cur W H lw rw bh lh sp sh wh left right body
+  [ "$deskb_launched" = 1 ] || return 0
+  if [ "$dry" = 1 ]; then echo "window deskB: tidy layout WATCH | LEARN over BROWSE (after a launch)"; return 0; fi
+  for d in WATCH LEARN BROWSE; do live "$d" || return 0; done
+  wid=$(tm display-message -p -t "$(roster_get WATCH pane)" '#{window_id}')
+  for d in LEARN BROWSE; do
+    [ "$(tm display-message -p -t "$(roster_get "$d" pane)" '#{window_id}')" = "$wid" ] || { echo "WARN deskB: $d is not in WATCH's window; layout left alone"; return 0; }
+  done
+  sp=$(tm list-panes -t "$wid" -F '#{pane_id} #{@fleet-watch-status}' | awk '$2==1 {print $1; exit}')
+  n=$(tm list-panes -t "$wid" -F x | wc -l | tr -d ' ')
+  [ "$n" = $(( 3 + (${#sp} > 0) )) ] || { echo "WARN deskB has panes beyond its desks; layout left alone"; return 0; }
+  want=("$(roster_get WATCH pane)"); [ -z "$sp" ] || want+=("$sp"); want+=("$(roster_get LEARN pane)" "$(roster_get BROWSE pane)")
+  for i in "${!want[@]}"; do  # a custom layout fills its cells in pane order
+    cur=$(tm list-panes -t "$wid" -F '#{pane_id}' | sed -n "$((i+1))p")
+    [ "$cur" = "${want[$i]}" ] || tm swap-pane -d -s "${want[$i]}" -t "$cur"
+  done
+  W=$(tm display-message -p -t "$wid" '#{window_width}'); H=$(tm display-message -p -t "$wid" '#{window_height}')
+  lw=$(( (W - 1) / 2 )); rw=$(( W - 1 - lw ))
+  bh=$(( (H - 1) * 40 / 100 )); [ "$bh" -ge 1 ] || bh=1; lh=$(( H - 1 - bh ))
+  if [ -n "$sp" ]; then
+    sh=12; [ "$sh" -lt $(( H - 2 )) ] || sh=$(( (H - 1) / 2 )); wh=$(( H - 1 - sh ))
+    left="${lw}x${H},0,0[${lw}x${wh},0,0,${want[0]#%},${lw}x${sh},0,$((wh + 1)),${want[1]#%}]"
+    right="${rw}x${H},$((lw + 1)),0[${rw}x${lh},$((lw + 1)),0,${want[2]#%},${rw}x${bh},$((lw + 1)),$((lh + 1)),${want[3]#%}]"
+  else
+    left="${lw}x${H},0,0,${want[0]#%}"
+    right="${rw}x${H},$((lw + 1)),0[${rw}x${lh},$((lw + 1)),0,${want[1]#%},${rw}x${bh},$((lw + 1)),$((lh + 1)),${want[2]#%}]"
+  fi
+  body="${W}x${H},0,0{${left},${right}}"
+  tm select-layout -t "$wid" "$(layout_csum "$body"),$body" || { echo "WARN deskB: tmux refused the layout; left as is"; return 0; }
+  echo "OK deskB layout: WATCH | LEARN over BROWSE"
 }
 
 status_pane() { # the WATCH window's non-LLM pane: `fleet watch status`, split under the WATCH desk
@@ -216,6 +260,8 @@ pair deskA ROUTE DECIDE AUTH
 above deskA AUTH ROUTE
 tidy_deska
 pair deskB WATCH LEARN
+below deskB BROWSE LEARN
+tidy_deskb
 status_pane
 passthrough_desks
 
@@ -229,4 +275,4 @@ active=
 slot deskA ROUTE 0
 slot deskB WATCH 1
 [ -z "$active" ] || tm select-window -t "$active" 2>/dev/null || true
-[ "$dry" = 1 ] || echo "OK desks up: deskA AUTH=$(roster_get AUTH pane) / ROUTE=$(roster_get ROUTE pane) | DECIDE=$(roster_get DECIDE pane), deskB WATCH=$(roster_get WATCH pane) | LEARN=$(roster_get LEARN pane)"
+[ "$dry" = 1 ] || echo "OK desks up: deskA AUTH=$(roster_get AUTH pane) / ROUTE=$(roster_get ROUTE pane) | DECIDE=$(roster_get DECIDE pane), deskB WATCH=$(roster_get WATCH pane) | LEARN=$(roster_get LEARN pane) / BROWSE=$(roster_get BROWSE pane)"

@@ -18,6 +18,7 @@ You are WATCH (the old `listener` role, renamed). You watch feeds and report the
 - Never write to a source system: no comment, label, transition or review.
 - Keep every message under a few lines; DECIDE asks if it wants more.
 - A login or auth failure of your own goes to AUTH (`fleet auth ask`), never an interactive sign-in.
+- A browser task (a page to read, a screenshot, a form to check): hand it to BROWSE with `peer_send` and keep working; BROWSE sends the result back. Never drive the browser yourself.
 """
 
 [mcp_servers.fleet]
