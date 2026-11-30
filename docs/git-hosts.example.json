@@ -3,14 +3,14 @@
     "host": "github.com",
     "owner": "<owner login>",
     "renewDays": 3,
-    "browser": ["<your browser token helper>", "{action}", "--host", "{host}", "--account", "{owner}"],
-    "injector": ["<your password injector's token command>", "{action}", "--host", "{host}", "--account", "{owner}",
-                 "--name", "fleet-{host}-{owner}", "--kind", "classic", "--scopes", "repo,read:org,workflow,gist",
-                 "--expires-days", "30"]
+    "browser": ["fleet-auth-githost", "{action}", "--host", "{host}", "--owner", "{owner}"],
+    "injector": ["fleet-auth-githost", "{action}", "--host", "{host}", "--owner", "{owner}", "--fresh-profile",
+                 "--name", "github-{owner}", "--injector-mcp", "<the injector's MCP server command, e.g. bun <path>/src/mcp.ts>"]
   },
   {
     "host": "github.com",
     "owner": "<another owner login>",
-    "renewDays": 5
+    "renewDays": 5,
+    "browser": ["<your own browser token helper>", "{action}", "--host", "{host}", "--account", "{owner}"]
   }
 ]

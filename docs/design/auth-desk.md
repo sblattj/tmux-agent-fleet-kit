@@ -114,6 +114,26 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
   DEAD, WRONG-ACCOUNT, MISSING, SOON, UNKNOWN. Exit 1 on a dead, missing or wrong-account token.
 - Config: `$FLEET_STATE/auth/git-hosts.json` (the human's; `FLEET_AUTH_GIT_HOSTS` overrides), shape in
   `docs/git-hosts.example.json`. With no file, every account `gh auth status` knows is checked, steps 2 and 3 unset.
+- **The kit's own step for GitHub (#89):** `bin/fleet-auth-githost`, usable as both the browser and the injector
+  step. Both mint through GitHub's OAuth device flow with gh's own public client id, so the token is a normal gh
+  token with the scopes asked for (`--scopes`, default `repo read:org gist workflow`).
+  - `whoami` reads the `user-login` meta of github.com in the human's CDP browser (`CDP_BASE`).
+  - `confirm` approves a fresh device code in that browser: it types the code, clicks Continue, then Authorize. It
+    fails with a reason when the browser is signed in as anyone else, or when GitHub asks to confirm the password.
+  - `mint --fresh-profile --name github-{owner} --injector-mcp CMD` starts a throwaway headless profile of a
+    Chromium-family browser (`--browser`, `FLEET_AUTH_FRESH_BROWSER`, `--headed`). It runs the password injector's
+    MCP server as a child on stdio, pointed at that profile, and signs in with the injector's `login` on entry
+    `github-{owner}` and then `fill_totp`. An emailed device code uses `fill_email_code`, and a passkey nudge is
+    skipped. It then approves the device code there, and kills the browser and deletes the profile afterwards.
+    Without a stored TOTP seed it fails with that reason.
+  - The step probes the new token with `GET /user` (it must answer as O) and stores it without moving the active
+    account (see "No switch window"). It prints only its JSON result: never the token, never the device code.
+  - `check` resolves what a mode needs and runs nothing. `check --fresh-profile --probe-entry` also starts the
+    injector (no browser) and asks `list_credentials` for the `--name` entry: metadata only, never a password or seed.
+    It fails when the entry is missing or signs in as another account, and warns when the entry has no TOTP seed.
+- `fleet auth restore git-host --host H --owner O --dry-run` (any role) resolves every step and runs none. It runs
+  no probe, takes no slot, writes no log row and opens no DECIDE call. It prints one line per step (`resolved`,
+  `missing` or `not configured`) and exits 1 unless every step resolved.
 - Log rows: `token-check`, `token-renew`, `token-restore` (host, owner, step, result, expiry). A token is never
   printed, logged, written to state or put in argv: it is read from gh's store into memory and sent only as the probe's
   Authorization header. A step whose output holds anything shaped like a secret fails unread.

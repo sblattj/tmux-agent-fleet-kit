@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+"""Fake macOS `security` for test_auth_githost_step.py: `security -i` reads commands on stdin. Only
+`add-generic-password -U -s "gh:H" -a "U" -l L -w "TOKEN"` is served: it writes $FAKE_GH_DIR/tokens/H__U, where the
+fake gh reads it. argv is appended to calls.log as `security <argv>` (tests assert the token is never in argv).
+FAKE_SECURITY_FAIL=1 exits 1."""
+import os
+import shlex
+import sys
+
+D = os.environ["FAKE_GH_DIR"]
+with open(os.path.join(D, "calls.log"), "a") as f:
+    f.write("security " + " ".join(sys.argv[1:]) + "\n")
+if os.environ.get("FAKE_SECURITY_FAIL") or sys.argv[1:] != ["-i"]:
+    sys.exit(1)
+for ln in sys.stdin:
+    a = shlex.split(ln)
+    if not a or a[0] != "add-generic-password":
+        continue
+    o = {a[i]: a[i + 1] for i in range(1, len(a) - 1) if a[i].startswith("-") and a[i] != "-U"}
+    with open(os.path.join(D, "tokens", "%s__%s" % (o["-s"][3:], o["-a"])), "w") as f:
+        f.write(o["-w"])

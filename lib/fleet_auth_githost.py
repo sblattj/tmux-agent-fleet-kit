@@ -59,6 +59,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -558,6 +559,39 @@ def restore(e, mode="restore", ask_id="", baseline=None):
     qid, res = _decide_call(e, mode, "; ".join(tried) or p["result"])
     _log(event, e, step="decide", result="called", note="%s: %s" % (qid or "no call", "; ".join(tried)))
     return False, "decide", {"result": p["result"], "decision": qid, "tried": tried, "res": res}
+
+
+def _resolve_exe(cmd, env):
+    if os.path.isabs(cmd):
+        return cmd if os.path.isfile(cmd) and os.access(cmd, os.X_OK) else ""
+    return shutil.which(cmd, path=env.get("PATH")) or ""
+
+
+def dry_run(e):
+    """What restore would do for e, resolved and nothing run: no step, no probe, no slot, no heads-up, no DECIDE
+    call, no log row. Returns (all_resolved, rows); each row is {step, status, detail} with status resolved,
+    missing or not configured. Any role may run it."""
+    env = _clean_env()
+    rows = []
+    gh = _resolve_exe(gh_bin(), env)
+    known = any(a["host"] == e["host"] and a["login"].lower() == e["owner"].lower() for a in (gh_accounts() or []))
+    rows.append({"step": "cached", "status": "resolved" if gh else "missing",
+                 "detail": ("gh %s; %s %s in gh's account list" % (gh, e["owner"], "is" if known else "is not"))
+                 if gh else "gh (%s) not found" % gh_bin()})
+    for step, actions in (("browser", ("whoami", "confirm")), ("injector", ("mint",))):
+        tmpl = e.get(step)
+        if not tmpl:
+            rows.append({"step": step, "status": "not configured", "detail": "no %s argv for %s in %s" % (
+                step, e["owner"], config_path())})
+            continue
+        argvs = [_argv(tmpl, e, a) for a in actions]
+        exe = _resolve_exe(argvs[0][0], env)
+        rows.append({"step": step, "status": "resolved" if exe else "missing",
+                     "detail": "; ".join("%s: %s" % (a, " ".join([exe or v[0]] + v[1:]))
+                                         for a, v in zip(actions, argvs)) if exe
+                     else "%s not found on PATH" % argvs[0][0]})
+    rows.append({"step": "decide", "status": "resolved", "detail": "a DECIDE call if steps 1 to 3 all fail"})
+    return all(r["status"] == "resolved" for r in rows), rows
 
 
 # ---------------------------------------------------------------- rotate: revoke first, mint after

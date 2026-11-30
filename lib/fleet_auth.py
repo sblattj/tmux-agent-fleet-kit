@@ -45,7 +45,7 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         stop or resume every sign-in (human, ROUTE or DECIDE)
   fleet auth status [--json]                            snapshot: the slot, freeze, open asks, verdicts, last rows
   fleet auth helpers                                    the human's own sign-in helpers, by reference only
-  fleet auth restore git-host --host H --owner O [--ask A<n>]
+  fleet auth restore git-host --host H --owner O [--ask A<n>] [--dry-run]
                                                         AUTH only: bring a per-owner git-host token back: (1) the cached
                                                         token, (2) the browser if signed in as O, (3) the password
                                                         injector, (4) a DECIDE call. Steps 2 and 3 run in begin/end
@@ -923,6 +923,7 @@ def main(argv=None):
     ro.add_argument("--host", default="github.com")
     ro.add_argument("--owner", required=True)
     ro.add_argument("--ask", dest="ask_id", default="", help="the ask this restore serves, A<n>")
+    ro.add_argument("--dry-run", action="store_true", help="resolve every step and run none (any role)")
     rt = sp.add_parser("rotate", help="AUTH only: replace a leaked git-host token: keys listed, old revoked first, "
                                       "new minted after")
     rt.add_argument("kind", choices=("git-host",))
@@ -1061,6 +1062,13 @@ def main(argv=None):
             else:
                 for h in hs:
                     print("%s\t%s\t%s" % (h["name"], h["ref"], h["use"]))
+        elif args.cmd == "restore" and args.dry_run:
+            ok, rows = githost.dry_run(githost.find_entry(args.host, args.owner))
+            for r in rows:
+                print("%-8s %-14s %s" % (r["step"], r["status"], r["detail"]))
+            print("%s %s on %s: %s" % ("OK" if ok else "FAIL", args.owner, args.host,
+                                       "every step resolved" if ok else "not every step resolved"))
+            return 0 if ok else 1
         elif args.cmd == "restore":
             ok, step, r = githost.restore(githost.find_entry(args.host, args.owner), ask_id=args.ask_id)
             if ok:

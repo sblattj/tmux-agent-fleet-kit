@@ -1,0 +1,438 @@
+"""Tests for bin/fleet-auth-githost (#89), the default browser and injector step of `fleet auth restore git-host`.
+
+The device flow runs against a fake GitHub (device code, token endpoint and GET /user on 127.0.0.1, through
+FLEET_AUTH_GIT_WEB and FLEET_AUTH_GIT_API), a fake page (FakeTab: the github pages the step reads, as a state machine),
+the fake gh (test/fixtures/githost/fake_gh), a fake keychain tool (fake_security) and a fake injector MCP server on
+stdio (fake_injector_mcp). No browser is started, no real gh store or keychain is touched, and nothing signs in."""
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import types
+import unittest
+import urllib.parse
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "bin", "fleet-auth-githost")
+FIX = os.path.join(ROOT, "test", "fixtures", "githost")
+HOST = "github.com"
+USER_CODE = "WXYZ-1234"
+
+
+def load_step():
+    loader = importlib.machinery.SourceFileLoader("fleet_auth_githost_step", BIN)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+S = load_step()
+
+
+def rj(p, default=None):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+class FakeGitHub(http.server.BaseHTTPRequestHandler):
+    """POST /login/device/code, POST /login/oauth/access_token (pending until the page approved), GET /user."""
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        srv = self.server
+        n = int(self.headers.get("Content-Length") or 0)
+        form = dict(urllib.parse.parse_qsl(self.rfile.read(n).decode()))
+        if self.path == "/login/device/code":
+            srv.scopes = form.get("scope")
+            srv.client_id = form.get("client_id")
+            return self._json(200, {"device_code": "dev-1", "user_code": USER_CODE, "interval": 1, "expires_in": 30,
+                                    "verification_uri": "https://github.com/login/device"})
+        if self.path == "/login/oauth/access_token":
+            srv.polls += 1
+            if form.get("device_code") != "dev-1":
+                return self._json(200, {"error": "incorrect_device_code"})
+            if not srv.approved:
+                return self._json(200, {"error": "authorization_pending"})
+            p = os.path.join(srv.gh_dir, "api.json")
+            m = rj(p, {})
+            m[srv.token] = {"login": srv.token_login}
+            with open(p, "w") as f:
+                json.dump(m, f)
+            return self._json(200, {"access_token": srv.token, "token_type": "bearer", "scope": srv.scopes})
+        self._json(404, {})
+
+    def do_GET(self):
+        tok = (self.headers.get("Authorization") or "").replace("token ", "", 1)
+        m = rj(os.path.join(self.server.gh_dir, "api.json"), {})
+        if self.path != "/user" or tok not in m:
+            return self._json(401, {"message": "Bad credentials"})
+        self._json(200, {"login": m[tok]["login"]})
+
+
+class FakeTab:
+    """The github pages the step reads, as a state machine. `kind` is what STATE_JS would say; clicks and typed
+    characters are recorded. Transitions: device-code --continue--> authorize --authorize--> done (approves the
+    device code on the fake GitHub); otp --verify--> home (signed in); nudge --ask me later--> home."""
+
+    BUTTONS = {"device-code": ["continue"], "authorize": ["authorize github", "authorize"], "otp": ["verify"],
+               "nudge": ["ask me later"], "sudo": ["confirm"]}
+
+    def __init__(self, gh, login="alice", device_kind="device-code"):
+        self.id = "T1"
+        self.gh = gh
+        self.login = login
+        self.signed_in = True
+        self.kind = "unknown"
+        self.path = "/"
+        self.device_kind = device_kind
+        self.typed = []
+        self.clicked = []
+        self.after_otp = "home"
+        self._pending = None
+        self.stale = []  # states shown before the real one: a new tab's about:blank, a page still up after a click
+
+    def goto(self, url):
+        self.path = urllib.parse.urlsplit(url).path
+        if self.path == "/login/device":
+            self.kind = self.device_kind
+        elif self.path == "/login":
+            self.kind, self.signed_in = "signin", False
+        elif self.path == "/sessions/two-factor/app":
+            self.kind = "otp"
+        else:
+            self.kind = "home"
+
+    def js(self, expr):
+        tag = re.match(r"/\*fleet:([a-z-]+)\*/", expr).group(1)
+        if tag == "state":
+            if self.stale:
+                return self.stale.pop(0)
+            shown = self.signed_in and self.kind not in ("signin", "otp", "webauthn", "email-code")
+            return {"path": self.path, "login": self.login if shown else "",
+                    "kind": "unknown" if self.kind == "home" else self.kind}
+        if tag == "click":
+            texts = json.loads(expr[expr.rindex("})(") + 3:-1])
+            for t in texts:
+                if t in self.BUTTONS.get(self.kind, []):
+                    self._pending = t
+                    return {"x": 10, "y": 10}
+            return None
+        if tag == "focus-code":
+            return 8 if self.kind == "device-code" else 0
+        if tag == "code-len":
+            return len("".join(self.typed))
+        if tag == "set-code":
+            return True
+        if tag in ("ready", "ua"):
+            return "complete" if tag == "ready" else "Chrome"
+        raise AssertionError("unexpected page expression %s" % tag)
+
+    def call(self, method, params=None):
+        if method == "Input.insertText":
+            self.typed.append(params["text"])
+        return {}
+
+    def click_at(self, x, y):
+        before = self.js("/*fleet:state*/")
+        self.stale = [before, before]
+        t, self._pending = self._pending, None
+        self.clicked.append(t)
+        if self.kind == "device-code" and t == "continue":
+            self.kind = "authorize"
+        elif self.kind == "authorize" and t.startswith("authorize"):
+            self.kind = "done"
+            self.gh.approved = True
+        elif self.kind == "otp" and t == "verify":
+            self.signed_in = True
+            self.kind = self.after_otp
+        elif self.kind == "nudge":
+            self.kind = "home"
+
+
+class FakeInjector:
+    """Stands in for the injector MCP client inside sign_in: login lands on the 2FA page, fill_totp fills it."""
+
+    def __init__(self, tab, fail=None, login_lands="otp"):
+        self.tab, self.fail, self.lands, self.calls = tab, fail, login_lands, []
+
+    def tool(self, name, args):
+        self.calls.append((name, args))
+        if name == self.fail:
+            return {"filled": False, "reason": "no_totp_seed"}
+        if name == "login":
+            self.tab.kind = self.lands
+        return {"filled": True}
+
+
+class StepCase(unittest.TestCase):
+    def setUp(self):
+        self.st = tempfile.mkdtemp(prefix="ghstep.")
+        self.gh = os.path.join(self.st, "gh")
+        for d in ("tokens", "active"):
+            os.makedirs(os.path.join(self.gh, d))
+        self.cfg = os.path.join(self.st, "ghconfig")
+        os.makedirs(self.cfg)
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
+        self.srv.gh_dir, self.srv.approved, self.srv.polls = self.gh, False, 0
+        self.srv.token = "gho_" + "N3wT0k3nF0rT3st1ng" + "A1b2C3d4E5f6G7h8i9"
+        self.srv.token_login = "alice"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "GH_", "GITHUB_"))}
+        env.update(FLEET_AUTH_GH=os.path.join(FIX, "fake_gh"), FAKE_GH_DIR=self.gh, GH_CONFIG_DIR=self.cfg,
+                   FLEET_AUTH_GIT_API=base, FLEET_AUTH_GIT_WEB=base, FLEET_AUTH_GITHOST_WAIT="3",
+                   FLEET_AUTH_SECURITY=os.path.join(FIX, "fake_security"))
+        self.env = env
+        p = mock.patch.dict(os.environ, env, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.old = self.hold("bob", "ghp_" + "0ldB0bT0k3nXXXXXXXXXXXXXXXXXXXXXXXXXXXX"[:36])
+        self.set_active("bob")
+        self.hosts(["bob"])
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        shutil.rmtree(self.st, ignore_errors=True)
+
+    def hold(self, login, tok):
+        with open(os.path.join(self.gh, "tokens", "%s__%s" % (HOST, login)), "w") as f:
+            f.write(tok)
+        p = os.path.join(self.gh, "api.json")
+        m = rj(p, {})
+        m[tok] = {"login": login}
+        with open(p, "w") as f:
+            json.dump(m, f)
+        return tok
+
+    def set_active(self, login):
+        with open(os.path.join(self.gh, "active", HOST), "w") as f:
+            f.write(login)
+
+    def hosts(self, users, active="bob"):
+        with open(os.path.join(self.cfg, "hosts.yml"), "w") as f:
+            f.write("%s:\n    git_protocol: https\n    users:\n%s    user: %s\n" % (
+                HOST, "".join("        %s:\n" % u for u in users), active))
+
+    def held(self, login):
+        try:
+            with open(os.path.join(self.gh, "tokens", "%s__%s" % (HOST, login))) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def calls(self):
+        try:
+            with open(os.path.join(self.gh, "calls.log")) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def active(self):
+        with open(os.path.join(self.gh, "active", HOST)) as f:
+            return f.read().strip()
+
+    # ------------------------------------------------------------ the device flow and gh's store
+
+    def test_device_flow_for_the_active_account_uses_gh_login_with_token_on_stdin(self):
+        self.set_active("alice")
+        self.hold("alice", "ghp_" + "0ldAl1c3T0k3nXXXXXXXXXXXXXXXXXXXXXXXXXX"[:36])
+        tab = FakeTab(self.srv)
+        r = S.device_flow(tab, HOST, "alice", S.DEFAULT_SCOPES)
+        self.assertEqual(r, {"ok": True, "login": "alice", "scopes": "repo,read:org,gist,workflow"})
+        self.assertEqual("".join(tab.typed), USER_CODE.replace("-", ""), "the user code went into the page")
+        self.assertEqual(tab.clicked, ["continue", "authorize github"])
+        self.assertEqual(self.srv.scopes, S.DEFAULT_SCOPES)
+        self.assertEqual(self.srv.client_id, S.GH_CLIENT_ID)
+        self.assertEqual(self.held("alice"), self.srv.token)
+        self.assertEqual(self.active(), "alice")
+        self.assertIn("auth login --hostname github.com --git-protocol https --with-token", self.calls())
+        self.assertNotIn("security", self.calls())
+        self.assertNotIn(self.srv.token, self.calls(), "the token reached argv")
+
+    def test_device_flow_for_another_account_writes_the_keychain_on_stdin_and_never_moves_the_active_one(self):
+        tab = FakeTab(self.srv)
+        r = S.device_flow(tab, HOST, "alice", "repo read:org")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.active(), "bob")
+        self.assertEqual(self.held("alice"), self.srv.token)
+        self.assertEqual(self.held("bob"), self.old, "the active account's token was touched")
+        calls = self.calls()
+        self.assertIn("security -i\n", calls)
+        self.assertNotIn("auth switch", calls)
+        self.assertNotIn("auth login", calls)
+        self.assertNotIn(self.srv.token, calls, "the token reached argv")
+        with open(os.path.join(self.cfg, "hosts.yml")) as f:
+            y = f.read()
+        self.assertIn("        alice:\n", y)
+        self.assertIn("    user: bob\n", y)
+        self.assertTrue(os.path.exists(os.path.join(self.cfg, "hosts.yml.fleet-bak")))
+        self.assertFalse(S.ensure_user_in_hosts(HOST, "alice"), "a second add changed hosts.yml again")
+
+    def test_a_failed_keychain_write_fails_the_step(self):
+        os.environ["FAKE_SECURITY_FAIL"] = "1"
+        with self.assertRaisesRegex(S.StepError, "keychain write exited 1"):
+            S.device_flow(FakeTab(self.srv), HOST, "alice", "repo")
+        self.assertEqual(self.held("alice"), "")
+        self.assertEqual(self.active(), "bob")
+
+    def test_page_signed_in_as_another_account_types_no_code(self):
+        tab = FakeTab(self.srv, login="mallory")
+        with self.assertRaisesRegex(S.StepError, "signed in as mallory, not alice"):
+            S.device_flow(tab, HOST, "alice", "repo")
+        self.assertEqual(tab.typed, [])
+        self.assertEqual(self.srv.polls, 0)
+
+    def test_sudo_page_fails_confirm_without_a_password_filler(self):
+        tab = FakeTab(self.srv, device_kind="sudo")
+        with self.assertRaisesRegex(S.StepError, "confirm the password"):
+            S.device_flow(tab, HOST, "alice", "repo")
+        self.assertEqual(tab.typed, [])
+
+    def test_token_that_answers_as_someone_else_is_discarded_unstored(self):
+        self.srv.token_login = "mallory"
+        with self.assertRaisesRegex(S.StepError, "answers as mallory, not alice; discarded"):
+            S.device_flow(FakeTab(self.srv), HOST, "alice", "repo")
+        self.assertEqual(self.held("alice"), "")
+        self.assertNotIn("security", self.calls())
+
+    # ------------------------------------------------------------ the fresh-profile sign-in
+
+    def opts(self, **kw):
+        return types.SimpleNamespace(**dict(dict(host=HOST, owner="alice", name="github-alice"), **kw))
+
+    def test_sign_in_uses_the_named_injector_entry_then_totp(self):
+        tab = FakeTab(self.srv)
+        inj = FakeInjector(tab)
+        S.sign_in(tab, inj, self.opts())
+        self.assertEqual([c[0] for c in inj.calls], ["login", "fill_totp"])
+        for _, a in inj.calls:
+            self.assertEqual((a["tabId"], a["domain"], a["name"]), ("T1", HOST, "github-alice"))
+        self.assertEqual(tab.clicked, ["verify"])
+
+    def test_a_new_tabs_blank_page_is_never_read_as_signed_out(self):
+        tab = FakeTab(self.srv)
+        tab.goto("https://github.com/")
+        tab.stale = [{"path": "blank", "login": "", "kind": "unknown", "blank": True}] * 3
+        s = S.wait_until(tab, lambda s: True)
+        self.assertEqual(s["login"], "alice")
+
+    def test_a_page_still_up_after_a_click_is_not_read_as_the_next_one(self):
+        tab = FakeTab(self.srv)
+        inj = FakeInjector(tab)
+        S.sign_in(tab, inj, self.opts())  # FakeTab shows the otp page twice more after Verify
+        self.assertEqual([c[0] for c in inj.calls], ["login", "fill_totp"], "fill_totp ran twice on a stale page")
+
+    def test_sign_in_without_a_totp_seed_fails_with_the_reason(self):
+        tab = FakeTab(self.srv)
+        with self.assertRaisesRegex(S.StepError, "fill_totp on github-alice: no_totp_seed .is the TOTP seed stored"):
+            S.sign_in(tab, FakeInjector(tab, fail="fill_totp"), self.opts())
+
+    def test_sign_in_skips_a_passkey_nudge(self):
+        tab = FakeTab(self.srv)
+        tab.after_otp = "nudge"
+        S.sign_in(tab, FakeInjector(tab), self.opts())
+        self.assertEqual(tab.clicked, ["verify", "ask me later"])
+
+    def test_sign_in_as_the_wrong_account_fails(self):
+        tab = FakeTab(self.srv, login="mallory")
+        with self.assertRaisesRegex(S.StepError, "signed in as mallory, not alice"):
+            S.sign_in(tab, FakeInjector(tab), self.opts())
+
+    def test_injector_client_speaks_mcp_stdio_to_the_fresh_browser_without_gh_tokens(self):
+        log = os.path.join(self.st, "inj.log")
+        os.environ.update(FAKE_INJ_LOG=log, GH_TOKEN="ghp_shouldnotleak")
+        inj = S.Injector([os.path.join(FIX, "fake_injector_mcp")], "http://127.0.0.1:9555")
+        try:
+            r = inj.tool("login", {"tabId": "T9", "domain": HOST, "name": "github-alice", "submit": True})
+        finally:
+            inj.close()
+        self.assertEqual(r, {"filled": True})
+        with open(log) as f:
+            rows = [json.loads(x) for x in f]
+        self.assertEqual(rows, [{"tool": "login", "args": {"tabId": "T9", "domain": HOST, "name": "github-alice",
+                                                            "submit": True},
+                                 "cdp": "http://127.0.0.1:9555", "ghToken": False}])
+
+    # ------------------------------------------------------------ the command line
+
+    def run_bin(self, *args, **extra):
+        env = dict(self.env, **extra)
+        p = subprocess.run([sys.executable, BIN] + list(args), env=env, capture_output=True, text=True, timeout=60)
+        last = [ln for ln in p.stdout.splitlines() if ln.strip()][-1]
+        return p.returncode, json.loads(last), p.stdout + p.stderr
+
+    def test_check_resolves_the_fresh_profile_mint_and_runs_nothing(self):
+        inj = os.path.join(FIX, "fake_injector_mcp")
+        rc, r, out = self.run_bin("check", "--owner", "alice", "--fresh-profile", "--name", "github-alice",
+                                  "--injector-mcp", inj, FLEET_AUTH_FRESH_BROWSER=os.path.join(FIX, "fake_step"),
+                                  FAKE_INJ_LOG=os.path.join(self.st, "inj.log"))
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((r["injector"], r["entry"]), (inj, "github-alice"))
+        self.assertFalse(os.path.exists(os.path.join(self.st, "inj.log")), "check started the injector")
+
+    def test_check_probe_entry_reads_metadata_and_flags_a_missing_seed_or_entry(self):
+        inj, log = os.path.join(FIX, "fake_injector_mcp"), os.path.join(self.st, "inj.log")
+        base = ("check", "--owner", "alice", "--fresh-profile", "--injector-mcp", inj, "--probe-entry")
+        kw = dict(FLEET_AUTH_FRESH_BROWSER=os.path.join(FIX, "fake_step"), FAKE_INJ_LOG=log,
+                  FAKE_INJ_ENTRIES="github-alice=alice,github-bob=bob:totp,github-eve=mallory:totp")
+        rc, r, out = self.run_bin(*base, "--name", "github-alice", **kw)
+        self.assertEqual((rc, r["ok"], r["entryFound"], r["hasTotp"]), (0, True, True, False), out)
+        self.assertIn("no TOTP seed", r["warn"])
+        rc, r, out = self.run_bin(*base[:2], "bob", *base[3:], "--name", "github-bob", **kw)
+        self.assertEqual((rc, r["ok"], r["hasTotp"]), (0, True, True), out)
+        self.assertNotIn("warn", r)
+        rc, r, out = self.run_bin(*base, "--name", "github-nope", **kw)
+        self.assertEqual((rc, r["ok"], r["entryFound"]), (1, False, False), out)
+        rc, r, out = self.run_bin(*base, "--name", "github-eve", **kw)
+        self.assertEqual((rc, r["ok"]), (1, False), out)
+        self.assertIn("signs in as mallory", r["reason"])
+        calls = [json.loads(x) for x in open(log)]
+        self.assertEqual({c["tool"] for c in calls}, {"list_credentials"}, "the probe called a filling tool")
+        self.assertTrue(all(c["cdp"] == "http://127.0.0.1:1" for c in calls))
+
+    def test_check_without_an_injector_command_is_not_ok(self):
+        rc, r, out = self.run_bin("check", "--owner", "alice", "--fresh-profile", "--name", "github-alice",
+                                  FLEET_AUTH_FRESH_BROWSER=os.path.join(FIX, "fake_step"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("no injector command", r["reason"])
+
+    def test_mint_refuses_a_non_login_owner_and_a_non_fresh_profile(self):
+        rc, r, _ = self.run_bin("mint", "--owner", "../x", "--fresh-profile")
+        self.assertEqual((rc, r["ok"]), (1, False))
+        self.assertIn("not a GitHub login", r["reason"])
+        rc, r, _ = self.run_bin("mint", "--owner", "alice")
+        self.assertEqual((rc, r["ok"]), (1, False))
+        self.assertIn("fresh profile only", r["reason"])
+
+    def test_whoami_without_a_cdp_browser_reports_no_login(self):
+        rc, r, out = self.run_bin("whoami", "--owner", "alice", "--cdp", "http://127.0.0.1:9")
+        self.assertEqual(rc, 1, out)
+        self.assertFalse(r.get("login"))
+        self.assertIn("reason", r)
+
+
+if __name__ == "__main__":
+    unittest.main()

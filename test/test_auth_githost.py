@@ -216,6 +216,8 @@ class GitHostCase(unittest.TestCase):
             e["browser"] = [STEP, "browser", "{action}", "{host}", "{owner}"]
         if injector:
             e["injector"] = [STEP, "injector", "{action}", "{host}", "{owner}"]
+        if kw.pop("injector_missing", False):
+            e["injector"] = ["/nonexistent/fleet-step", "{action}"]
         e.update(kw)
         return e
 
@@ -397,6 +399,38 @@ class GitHostCase(unittest.TestCase):
         self.assertEqual(self.steps(), [])
         rc, out = self.run_fa("restore", "git-host", "--owner", "alice", role="", name="")
         self.assertEqual(rc, 0, out)
+
+    def test_dry_run_resolves_every_step_and_runs_none_from_any_role(self):
+        self.token("alice", alive=False)
+        self.config(self.entry(browser=True, injector=True))
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", "--dry-run", role="worker", name="W1")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("OK alice on github.com: every step resolved", out)
+        for step in ("cached", "browser", "injector", "decide"):
+            self.assertRegex(out, r"(?m)^%s\s+resolved " % step)
+        self.assertIn("mint: %s injector mint github.com alice" % STEP, out)
+        self.assertIn("confirm: %s browser confirm github.com alice" % STEP, out)
+        self.assertEqual(self.steps(), [], "a dry run ran a step")
+        self.assertEqual(self.log(), [], "a dry run wrote an auth-log row")
+        self.assertEqual(self.decisions(), [])
+        self.assertFalse([c for c in self.gh_calls() if c.startswith("auth token")], "a dry run read a token")
+        self.assert_no_token_anywhere()
+
+    def test_dry_run_of_an_unconfigured_owner_says_so_and_fails(self):
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--owner", "carol", "--dry-run", role="worker", name="W1")
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^browser\s+not configured ")
+        self.assertRegex(out, r"(?m)^injector\s+not configured ")
+        self.assertIn("FAIL carol on github.com: not every step resolved", out)
+        self.assertEqual(self.log(), [])
+
+    def test_dry_run_flags_a_step_whose_command_is_missing(self):
+        self.config(self.entry(browser=True, injector=False, injector_missing=True))
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", "--dry-run")
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^injector\s+missing\s+/nonexistent/fleet-step not found")
+        self.assertRegex(out, r"(?m)^browser\s+resolved ")
 
     # ------------------------------------------------------------ renew watch
 

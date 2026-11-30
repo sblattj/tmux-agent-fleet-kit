@@ -1,0 +1,905 @@
+#!/usr/bin/env python3
+"""Default browser and injector step for `fleet auth restore git-host` (#89). Python stdlib only.
+
+  fleet-auth-githost whoami  [--owner O] [--host H] [--cdp BASE]
+        the account the human's CDP browser is signed in to on H as (github's user-login meta): {"login": "..."}
+  fleet-auth-githost confirm [--owner O] [--host H] [--cdp BASE] [--scopes S]
+        step 2: GitHub's OAuth device flow (gh's own client id), the code approved in the human's CDP browser. Refuses
+        when that browser is not signed in as O. A sudo (confirm password) page fails the step: the kit moves on.
+  fleet-auth-githost mint --fresh-profile --name ENTRY --injector-mcp "CMD ARGS" [--browser PATH] [--headed] ...
+        step 3: a throwaway browser profile, signed in by the password injector's MCP server over stdio (`login` on
+        entry ENTRY, then `fill_totp`), then the same device flow there. The profile is deleted afterwards.
+  fleet-auth-githost check [the same flags]
+        resolves what the step needs (the browser, the injector command, gh, the keychain tool) and runs nothing.
+
+Contract (lib/fleet_auth_githost.py): the last stdout line is one JSON object; the token is never printed, logged,
+written to a file or put in argv. It goes from GitHub's token endpoint into memory, is probed with GET /user (it must
+answer as O), then into gh's store without moving the active account:
+  - O is the active gh account: `gh auth login --hostname H --with-token` (the token on stdin).
+  - any other account: the macOS keychain entry gh reads (service gh:H, account O) through `security -i` with the
+    command on stdin, and O added to the users map in gh's hosts.yml (backed up first) when it is missing.
+  Afterwards `gh auth token --user O` must return the new token and the active account must be unchanged.
+The device user code is never printed either (it is typed into the page, nothing else).
+
+Env: CDP_BASE (default http://127.0.0.1:9222), FLEET_AUTH_STEP_HOST/OWNER/ACTION (set by the kit), FLEET_AUTH_GH,
+FLEET_AUTH_GIT_API and FLEET_AUTH_GIT_WEB (tests point them at fakes), FLEET_AUTH_SECURITY (the keychain tool),
+FLEET_AUTH_INJECTOR_MCP, FLEET_AUTH_FRESH_BROWSER, FLEET_AUTH_GH_CLIENT_ID, FLEET_AUTH_GITHOST_WAIT (page waits, s)."""
+import argparse
+import base64
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+GH_CLIENT_ID = "178c6fc778ccc68e1d6a"  # gh's own public OAuth app (cli/cli internal/authflow)
+DEFAULT_SCOPES = "repo read:org gist workflow"
+BROWSERS = ("/Applications/Helium.app/Contents/MacOS/Helium",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
+            "google-chrome", "chromium", "chromium-browser")
+TOKEN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
+def wait_secs():
+    try:
+        return max(1.0, float(os.environ.get("FLEET_AUTH_GITHOST_WAIT") or 45))
+    except ValueError:
+        return 45.0
+
+
+class StepError(Exception):
+    pass
+
+
+def out(d):
+    print(json.dumps(d))
+    sys.exit(0 if d.get("ok", True) else 1)
+
+
+def log(msg):
+    sys.stderr.write("fleet-auth-githost: %s\n" % msg)
+
+
+# ---------------------------------------------------------------- hosts
+
+def web_base(host):
+    return (os.environ.get("FLEET_AUTH_GIT_WEB") or "https://%s" % host).rstrip("/")
+
+
+def api_base(host):
+    b = os.environ.get("FLEET_AUTH_GIT_API")
+    if b:
+        return b.rstrip("/")
+    return "https://api.github.com" if host == "github.com" else "https://%s/api/v3" % host
+
+
+def post_form(url, fields):
+    req = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode(), method="POST", headers={
+        "Accept": "application/json", "User-Agent": "fleet-auth", "Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as ex:
+        try:
+            return json.loads(ex.read().decode("utf-8", "replace") or "{}")
+        except ValueError:
+            return {"error": "http_%d" % ex.code}
+    except (urllib.error.URLError, OSError, ValueError) as ex:
+        return {"error": "no answer (%s)" % type(ex).__name__}
+
+
+def user_login(host, tok):
+    req = urllib.request.Request(api_base(host) + "/user", headers={
+        "Authorization": "token " + tok, "Accept": "application/vnd.github+json", "User-Agent": "fleet-auth"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return str((json.loads(r.read().decode() or "{}") or {}).get("login") or "")
+    except (urllib.error.URLError, OSError, ValueError):
+        return ""
+
+
+# ---------------------------------------------------------------- a minimal CDP client (RFC 6455 text frames)
+
+def cdp_http(base, path, method="GET"):
+    req = urllib.request.Request(base + path, method=method)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode() or "null")
+
+
+class WS:
+    def __init__(self, url):
+        u = urllib.parse.urlsplit(url)
+        self.s = socket.create_connection((u.hostname, u.port or 80), timeout=wait_secs())
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                        "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (
+                            u.path + ("?" + u.query if u.query else ""), u.netloc, key)).encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            c = self.s.recv(1)
+            if not c:
+                raise OSError("websocket closed during handshake")
+            head += c
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise OSError("websocket refused")
+        self.n = 0
+
+    def _recv(self, n):
+        b = b""
+        while len(b) < n:
+            c = self.s.recv(n - len(b))
+            if not c:
+                raise OSError("websocket closed")
+            b += c
+        return b
+
+    def send(self, obj):
+        data = json.dumps(obj).encode()
+        hdr = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            hdr += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        self.s.sendall(bytes(hdr) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def recv(self):
+        msg = b""
+        while True:
+            b0, b1 = self._recv(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._recv(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._recv(8))[0]
+            if b1 & 0x80:
+                m = self._recv(4)
+                payload = bytes(b ^ m[i % 4] for i, b in enumerate(self._recv(n)))
+            else:
+                payload = self._recv(n)
+            op = b0 & 0x0F
+            if op == 8:
+                raise OSError("websocket closed by the browser")
+            if op in (9, 10):
+                continue
+            msg += payload
+            if b0 & 0x80:
+                return json.loads(msg.decode("utf-8", "replace"))
+
+    def call(self, method, params=None):
+        self.n += 1
+        self.send({"id": self.n, "method": method, "params": params or {}})
+        while True:
+            m = self.recv()
+            if m.get("id") == self.n:
+                if "error" in m:
+                    raise OSError("%s: %s" % (method, m["error"].get("message")))
+                return m.get("result") or {}
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+class Tab:
+    """One tab this step opened (and closes). Every page expression starts with a /*fleet:NAME*/ marker."""
+
+    def __init__(self, base, url):
+        self.base = base
+        t = cdp_http(base, "/json/new?" + urllib.parse.quote(url, safe=":/?=&"), "PUT")
+        self.id = t["id"]
+        self.ws = None
+        self._connect()
+
+    def _connect(self):
+        self.ws and self.ws.close()
+        for t in cdp_http(self.base, "/json/list"):
+            if t.get("id") == self.id:
+                self.ws = WS(t["webSocketDebuggerUrl"])
+                return
+        raise StepError("the step's tab is gone")
+
+    def call(self, method, params=None):
+        try:
+            return self.ws.call(method, params)
+        except OSError:
+            self._connect()  # a navigation can drop the socket
+            return self.ws.call(method, params)
+
+    def js(self, expr):
+        r = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
+        return (r.get("result") or {}).get("value")
+
+    def goto(self, url):
+        self.call("Page.navigate", {"url": url})
+
+    def click_at(self, x, y):
+        self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        for typ in ("mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, "button": "left", "clickCount": 1})
+
+    def close(self):
+        self.ws and self.ws.close()
+        try:
+            cdp_http(self.base, "/json/close/" + self.id)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- what a github page is (no input values are read)
+
+STATE_JS = r"""/*fleet:state*/(() => {
+  const m = document.querySelector('meta[name="user-login"]');
+  const txt = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ');
+  const vis = e => !!(e && e.offsetParent !== null);
+  const q = s => [...document.querySelectorAll(s)].filter(vis);
+  const p = location.pathname;
+  let kind = 'unknown';
+  if (q('input[name^="user-code-"], input[name="user_code"], #user-code-0').length) kind = 'device-code';
+  else if (q('input[name="authorize"], button[name="authorize"]').length || /authorize/i.test(q('button[type=submit], input[type=submit]').map(b => b.innerText || b.value).join(' '))) kind = 'authorize';
+  else if (/congratulations|you're all set|device (is )?(now )?connected/i.test(txt)) kind = 'done';
+  else if (/(code|device).{0,40}(invalid|expired|not valid)|activation failed/i.test(txt)) kind = 'bad-code';
+  else if (p.startsWith('/sessions/two-factor/webauthn') || /use (your )?(passkey|security key)/i.test(txt) && !q('#app_totp, input[autocomplete="one-time-code"]').length && p.startsWith('/sessions/two-factor')) kind = 'webauthn';
+  else if (p.startsWith('/sessions/verified-device')) kind = 'email-code';
+  else if (q('#app_totp, input[name="app_otp"], input[autocomplete="one-time-code"]').length) kind = 'otp';
+  else if (q('#sudo_password, input[name="sudo_password"]').length || (/confirm (access|your password)/i.test(txt) && q('input[type=password]').length)) kind = 'sudo';
+  else if (/incorrect username or password/i.test(txt)) kind = 'bad-password';
+  else if (q('input[type=password]').length && q('input[name="login"], #login_field').length) kind = 'signin';
+  else if (/passkey/i.test(txt) && /(ask me later|not now|skip)/i.test(txt)) kind = 'nudge';
+  return {path: p, login: m ? (m.content || '') : '', kind: kind, blank: !/^https?:$/.test(location.protocol)};
+})()"""
+
+CLICK_JS = r"""/*fleet:click*/((texts) => {
+  const vis = e => !!(e && e.offsetParent !== null);
+  const label = e => ((e.innerText || e.value || '') + '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const all = [...document.querySelectorAll('button, input[type=submit], a, [role=button]')].filter(vis);
+  for (const t of texts) {
+    const b = all.find(e => label(e) === t || label(e).startsWith(t + ' '));
+    if (b && !b.disabled) {
+      b.scrollIntoView({block: 'center'});
+      const r = b.getBoundingClientRect();
+      return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+    }
+  }
+  return null;
+})(%s)"""
+
+FOCUS_CODE_JS = r"""/*fleet:focus-code*/(() => {
+  const one = document.querySelector('input[name="user_code"]');
+  const many = [...document.querySelectorAll('input[name^="user-code-"]')];
+  const first = one || many[0] || document.querySelector('#user-code-0');
+  if (!first) return 0;
+  (many.length ? many : [first]).forEach(i => { i.value = ''; });
+  first.focus();
+  return many.length || 1;
+})()"""
+
+CODE_FILLED_JS = r"""/*fleet:code-len*/(() => {
+  const one = document.querySelector('input[name="user_code"]');
+  const v = one ? one.value : [...document.querySelectorAll('input[name^="user-code-"]')].map(i => i.value).join('');
+  return v.replace(/[^A-Za-z0-9]/g, '').length;
+})()"""
+
+SET_CODE_JS = r"""/*fleet:set-code*/((c) => {
+  const one = document.querySelector('input[name="user_code"]');
+  const fire = i => { i.dispatchEvent(new Event('input', {bubbles: true})); i.dispatchEvent(new Event('change', {bubbles: true})); };
+  if (one) { one.value = c; fire(one); return true; }
+  const many = [...document.querySelectorAll('input[name^="user-code-"]')];
+  const chars = c.replace(/-/g, '').split('');
+  many.forEach((i, k) => { i.value = chars[k] || ''; fire(i); });
+  return many.length > 0;
+})(%s)"""
+
+NUDGE_LINKS = ["ask me later", "not now", "skip for now", "skip", "remind me later"]
+
+
+def page_state(tab):
+    try:
+        s = tab.js(STATE_JS)
+    except (OSError, StepError):
+        return None
+    return s if isinstance(s, dict) and not s.get("blank") else None
+
+
+def wait_until(tab, pred, secs=None):
+    """Poll the page until pred(state) holds. Returns the state, or a timeout state carrying the last one seen."""
+    end = time.time() + (secs or wait_secs())
+    last = None
+    while time.time() < end:
+        s = page_state(tab)
+        if s:
+            last = s
+            if pred(s):
+                return s
+        time.sleep(0.5)
+    return {"kind": "timeout", "path": (last or {}).get("path", ""), "login": (last or {}).get("login", ""),
+            "last": (last or {}).get("kind", "")}
+
+
+def wait_kind(tab, kinds, secs=None, also=None):
+    """Poll the page until its kind is in kinds (or any of `also`, returned too). Returns the state; None on timeout."""
+    end = time.time() + (secs or wait_secs())
+    want = set(kinds) | set(also or ())
+    last = None
+    while time.time() < end:
+        s = page_state(tab)
+        if s:
+            last = s
+            if s["kind"] in want:
+                return s
+        time.sleep(0.5)
+    return {"kind": "timeout", "path": (last or {}).get("path", ""), "login": (last or {}).get("login", ""),
+            "last": (last or {}).get("kind", "")}
+
+
+def click(tab, texts):
+    pt = tab.js(CLICK_JS % json.dumps([t.lower() for t in texts]))
+    if not pt:
+        return False
+    tab.click_at(pt["x"], pt["y"])
+    return True
+
+
+# ---------------------------------------------------------------- browsers
+
+def find_browser(explicit=""):
+    for c in ([explicit] if explicit else []) + [os.environ.get("FLEET_AUTH_FRESH_BROWSER") or ""] + list(BROWSERS):
+        if not c:
+            continue
+        p = c if os.path.isabs(c) else shutil.which(c)
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return ""
+
+
+class FreshBrowser:
+    """A throwaway profile on a free debug port. Killed and deleted on close."""
+
+    def __init__(self, binary, headed=False):
+        self.dir = tempfile.mkdtemp(prefix="fleet-githost-profile-")
+        args = [binary, "--user-data-dir=" + self.dir, "--remote-debugging-port=0", "--no-first-run",
+                "--no-default-browser-check", "--disable-sync", "--password-store=basic", "about:blank"]
+        if not headed:
+            args.insert(1, "--headless=new")
+        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True)
+        port_file = os.path.join(self.dir, "DevToolsActivePort")
+        end = time.time() + 30
+        self.base = ""
+        while time.time() < end and self.proc.poll() is None:
+            try:
+                with open(port_file) as f:
+                    port = f.read().split()[0]
+                self.base = "http://127.0.0.1:%s" % port
+                cdp_http(self.base, "/json/version")
+                break
+            except (OSError, IndexError, ValueError):
+                self.base = ""
+                time.sleep(0.3)
+        if not self.base:
+            self.close()
+            raise StepError("the fresh browser did not open a debug port (%s)" % os.path.basename(binary))
+
+    def close(self):
+        try:
+            os.killpg(self.proc.pid, 15)
+            self.proc.wait(10)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(self.proc.pid, 9)
+            except OSError:
+                pass
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- the password injector over MCP stdio
+
+class Injector:
+    """The injector's MCP server as a child on stdio, pointed at one browser (CDP_BASE). Only its gated tools are
+    called; their answers carry {filled, reason} and never a credential."""
+
+    def __init__(self, argv, cdp_base):
+        env = {k: v for k, v in os.environ.items() if k not in TOKEN_ENV and k not in ("CDP_ENDPOINTS", "APINJ_CONFIRM")}
+        env["CDP_BASE"] = cdp_base
+        try:
+            self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      env=env, universal_newlines=True, bufsize=1)
+        except OSError as ex:
+            raise StepError("the injector command could not run (%s)" % (ex.strerror or type(ex).__name__))
+        self.n = 0
+        self.lines = []
+        self.cv = threading.Condition()
+        threading.Thread(target=self._reader, daemon=True).start()
+        self.rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                "clientInfo": {"name": "fleet-auth-githost", "version": "1"}})
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _reader(self):
+        for ln in self.p.stdout:
+            with self.cv:
+                self.lines.append(ln)
+                self.cv.notify_all()
+        with self.cv:
+            self.lines.append(None)
+            self.cv.notify_all()
+
+    def _send(self, obj):
+        try:
+            self.p.stdin.write(json.dumps(obj) + "\n")
+            self.p.stdin.flush()
+        except OSError:
+            raise StepError("the injector exited")
+
+    def rpc(self, method, params, secs=90):
+        self.n += 1
+        rid = self.n
+        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        end = time.time() + secs
+        with self.cv:
+            while True:
+                while self.lines:
+                    ln = self.lines.pop(0)
+                    if ln is None:
+                        raise StepError("the injector exited during %s" % method)
+                    try:
+                        m = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if m.get("id") == rid:
+                        if "error" in m:
+                            raise StepError("injector %s: %s" % (method, (m["error"] or {}).get("message")))
+                        return m.get("result") or {}
+                left = end - time.time()
+                if left <= 0:
+                    raise StepError("the injector did not answer %s within %ds" % (method, secs))
+                self.cv.wait(left)
+
+    def tool(self, name, args):
+        r = self.rpc("tools/call", {"name": name, "arguments": args})
+        txt = "".join(c.get("text", "") for c in r.get("content") or [] if isinstance(c, dict))
+        try:
+            res = json.loads(txt)
+        except ValueError:
+            res = {"filled": False, "reason": "unparsed answer"}
+        if r.get("isError") and "reason" not in res:
+            res["reason"] = "tool error"
+        return res if isinstance(res, dict) else {"filled": False, "reason": "unparsed answer"}
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(5)
+        except (OSError, subprocess.TimeoutExpired):
+            self.p.kill()
+            self.p.wait(5)
+        try:
+            self.p.stdout.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- gh's store
+
+def gh_bin():
+    return os.environ.get("FLEET_AUTH_GH") or "gh"
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items() if k not in TOKEN_ENV}
+
+
+def gh_accounts(host):
+    try:
+        p = subprocess.run([gh_bin(), "auth", "status", "--json", "hosts"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=clean_env(), timeout=20,
+                           universal_newlines=True)
+        data = json.loads(p.stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return [a for a in (data.get("hosts") or {}).get(host) or [] if isinstance(a, dict)]
+
+
+def gh_active(host):
+    for a in gh_accounts(host) or []:
+        if a.get("active"):
+            return a.get("login") or ""
+    return ""
+
+
+def gh_token(host, owner):
+    try:
+        p = subprocess.run([gh_bin(), "auth", "token", "--hostname", host, "--user", owner], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=clean_env(), timeout=20,
+                           universal_newlines=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (p.stdout or "").strip() if p.returncode == 0 else ""
+
+
+def gh_config_dir():
+    d = os.environ.get("GH_CONFIG_DIR")
+    if d:
+        return d
+    x = os.environ.get("XDG_CONFIG_HOME")
+    return os.path.join(x, "gh") if x else os.path.expanduser("~/.config/gh")
+
+
+def security_bin():
+    return os.environ.get("FLEET_AUTH_SECURITY") or "/usr/bin/security"
+
+
+SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_]{20,255}$")
+
+
+def ensure_user_in_hosts(host, owner):
+    """Add `owner:` to the users map of host in gh's hosts.yml (a backup first) when it is missing."""
+    p = os.path.join(gh_config_dir(), "hosts.yml")
+    try:
+        with open(p) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        raise StepError("gh has no hosts.yml for %s (log one account in first)" % host)
+    hi = next((i for i, ln in enumerate(lines) if ln.rstrip() == "%s:" % host), None)
+    if hi is None:
+        raise StepError("hosts.yml has no %s block" % host)
+    end = next((i for i in range(hi + 1, len(lines)) if lines[i] and not lines[i][0].isspace()), len(lines))
+    ui = next((i for i in range(hi + 1, end) if lines[i].strip() == "users:"), None)
+    if ui is None:
+        raise StepError("hosts.yml has no users map for %s (gh older than 2.40?)" % host)
+    ind_u = len(lines[ui]) - len(lines[ui].lstrip())
+    j = ui + 1
+    names = []
+    while j < end and lines[j].strip() and len(lines[j]) - len(lines[j].lstrip()) > ind_u:
+        if len(lines[j]) - len(lines[j].lstrip()) == ind_u + 4:
+            names.append(lines[j].strip().rstrip(":"))
+        j += 1
+    if owner in names:
+        return False
+    shutil.copy2(p, p + ".fleet-bak")
+    lines.insert(j, " " * (ind_u + 4) + owner + ":")
+    tmp = p + ".fleet-tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, p)
+    return True
+
+
+def store_token(host, owner, tok):
+    """Put tok where gh reads it for owner, never moving the active account. Raises StepError with the reason."""
+    before = gh_active(host)
+    if not before:
+        raise StepError("gh has no active account on %s; log one in first" % host)
+    if before.lower() == owner.lower():
+        p = subprocess.run([gh_bin(), "auth", "login", "--hostname", host, "--git-protocol", "https", "--with-token"],
+                           input=tok + "\n", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=clean_env(),
+                           timeout=60, universal_newlines=True)
+        if p.returncode != 0:
+            raise StepError("gh auth login --with-token exited %d" % p.returncode)
+    else:
+        if sys.platform != "darwin" and not os.environ.get("FLEET_AUTH_SECURITY"):
+            raise StepError("storing a token for a non-active gh account is only done through the macOS keychain")
+        if not SAFE_TOKEN.match(tok):
+            raise StepError("the minted token has an unexpected shape; not stored")
+        cmd = 'add-generic-password -U -s "gh:%s" -a "%s" -l "gh:%s" -w "%s"\n' % (host, owner, host, tok)
+        try:
+            p = subprocess.run([security_bin(), "-i"], input=cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               env=clean_env(), timeout=60, universal_newlines=True)
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            raise StepError("the keychain write did not run (%s)" % type(ex).__name__)
+        cmd = None
+        if p.returncode != 0:
+            raise StepError("the keychain write exited %d" % p.returncode)
+        ensure_user_in_hosts(host, owner)
+    after = gh_active(host)
+    if after != before:
+        raise StepError("the active gh account moved from %s to %s; put it back with gh auth switch --hostname %s "
+                        "--user %s" % (before, after, host, before))
+    if gh_token(host, owner) != tok:
+        raise StepError("gh auth token --user %s does not return the new token after the write" % owner)
+
+
+# ---------------------------------------------------------------- the device flow
+
+def device_flow(tab, host, owner, scopes, sudo=None):
+    """Ask GitHub for a device code, approve it in tab (already signed in as owner), poll for the token, probe it,
+    store it. sudo: a callable that answers a confirm-password page (mint), or None to fail on one (confirm)."""
+    web = web_base(host)
+    cid = os.environ.get("FLEET_AUTH_GH_CLIENT_ID") or GH_CLIENT_ID
+    dc = post_form(web + "/login/device/code", {"client_id": cid, "scope": scopes})
+    if not dc.get("device_code") or not dc.get("user_code"):
+        raise StepError("GitHub gave no device code (%s)" % (dc.get("error") or "no answer"))
+    code, device, interval = dc["user_code"], dc["device_code"], max(1, int(dc.get("interval") or 5))
+    expires = time.time() + int(dc.get("expires_in") or 900)
+    tab.goto(web + "/login/device")
+    s = wait_kind(tab, ("device-code", "authorize"), also=("sudo", "signin", "webauthn"))
+    if s["kind"] == "sudo":
+        if not sudo:
+            raise StepError("GitHub asked to confirm the password before the device page")
+        sudo(tab)
+        s = wait_kind(tab, ("device-code", "authorize"))
+    if s["kind"] in ("signin", "webauthn"):
+        raise StepError("the browser is not signed in to %s (the device page asked for a sign-in)" % host)
+    if (s.get("login") or "").lower() != owner.lower():
+        raise StepError("the device page is signed in as %s, not %s" % (s.get("login") or "nobody", owner))
+    if s["kind"] == "device-code":
+        n = tab.js(FOCUS_CODE_JS)
+        if not n:
+            raise StepError("no code field on the device page")
+        for ch in code.replace("-", "") if n > 1 else code:
+            tab.call("Input.insertText", {"text": ch})
+            time.sleep(0.05)
+        if (tab.js(CODE_FILLED_JS) or 0) < len(code.replace("-", "")):
+            tab.js(SET_CODE_JS % json.dumps(code))
+        code = None
+        if not click(tab, ["continue", "submit"]):
+            raise StepError("no Continue button on the device page")
+        s = wait_kind(tab, ("authorize", "done"), also=("bad-code", "sudo"))
+        if s["kind"] == "sudo":
+            if not sudo:
+                raise StepError("GitHub asked to confirm the password (sudo mode) on the device page")
+            sudo(tab)
+            s = wait_kind(tab, ("authorize", "done"), also=("bad-code",))
+        if s["kind"] == "bad-code":
+            raise StepError("GitHub refused the device code")
+    if s["kind"] == "authorize":
+        if not click(tab, ["authorize github", "authorize github cli", "authorize"]):
+            raise StepError("no Authorize button on the authorize page")
+        s = wait_kind(tab, ("done",), also=("sudo", "bad-code"))
+        if s["kind"] == "sudo":
+            if not sudo:
+                raise StepError("GitHub asked to confirm the password (sudo mode) before authorizing")
+            sudo(tab)
+            s = wait_kind(tab, ("done",), also=("bad-code",))
+    if s["kind"] != "done":
+        raise StepError("the device approval did not finish (page %s, %s)" % (s.get("path"), s.get("last") or s["kind"]))
+    tok = ""
+    while time.time() < expires and not tok:
+        r = post_form(web + "/login/oauth/access_token", {
+            "client_id": cid, "device_code": device, "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+        if r.get("access_token"):
+            tok = r["access_token"]
+            break
+        err = r.get("error") or ""
+        if err == "slow_down":
+            interval += 5
+        elif err != "authorization_pending":
+            raise StepError("the token endpoint said %s" % (err or "nothing"))
+        time.sleep(interval)
+    if not tok:
+        raise StepError("the device code expired before GitHub issued a token")
+    login = user_login(host, tok)
+    if login.lower() != owner.lower():
+        tok = None
+        raise StepError("the new token answers as %s, not %s; discarded" % (login or "nobody", owner))
+    store_token(host, owner, tok)
+    tok = None
+    return {"ok": True, "login": login, "scopes": scopes.replace(" ", ",")}
+
+
+# ---------------------------------------------------------------- actions
+
+def a_whoami(o):
+    tab = Tab(o.cdp, web_base(o.host) + "/")
+    try:
+        s = wait_until(tab, lambda s: s.get("login") or tab.js("/*fleet:ready*/document.readyState") == "complete")
+        if s["kind"] == "timeout":
+            return {"login": "", "reason": "github did not load within %ds" % wait_secs()}
+        if s.get("login"):
+            return {"login": s["login"]}
+        return {"login": "", "reason": "the browser is not signed in to %s" % o.host}
+    finally:
+        tab.close()
+
+
+def a_confirm(o):
+    w = a_whoami(o)
+    if (w.get("login") or "").lower() != o.owner.lower():
+        return {"ok": False, "reason": "browser signed in as %s, not %s" % (w.get("login") or "nobody", o.owner)}
+    tab = Tab(o.cdp, "about:blank")
+    try:
+        return device_flow(tab, o.host, o.owner, o.scopes)
+    finally:
+        tab.close()
+
+
+def injector_argv(o):
+    raw = o.injector_mcp or os.environ.get("FLEET_AUTH_INJECTOR_MCP") or ""
+    argv = shlex.split(raw)
+    if not argv:
+        raise StepError("no injector command (--injector-mcp or FLEET_AUTH_INJECTOR_MCP)")
+    exe = argv[0] if os.path.isabs(argv[0]) else shutil.which(argv[0])
+    if not exe or not os.access(exe, os.X_OK):
+        raise StepError("injector command %s not found" % argv[0])
+    return [exe] + [os.path.expanduser(a) for a in argv[1:]]
+
+
+def sign_in(tab, inj, o):
+    """Drive github's sign-in in the fresh profile with the injector's gated fills until the page says owner."""
+    web = web_base(o.host)
+    tab.goto(web + "/login")
+    s = wait_kind(tab, ("signin",))
+    if s["kind"] != "signin":
+        raise StepError("no sign-in form at %s/login" % web)
+    r = inj.tool("login", {"tabId": tab.id, "domain": o.host, "name": o.name, "submit": True})
+    if not r.get("filled"):
+        raise StepError("injector login on %s: %s" % (o.name, r.get("reason") or "not filled"))
+    tried = set()
+    stops = ("otp", "webauthn", "email-code", "bad-password", "nudge", "sudo")
+    prev = (s.get("path"), s.get("kind"))
+    end = time.time() + 4 * wait_secs()
+    while time.time() < end:
+        # the page that was acted on stays up for a moment: wait for it to change first
+        wait_until(tab, lambda s: (s.get("path"), s.get("kind")) != prev)
+        s = wait_until(tab, lambda s: s["kind"] in stops or (s.get("login") and s["kind"] not in (
+            "signin", "otp", "webauthn", "email-code", "nudge")))
+        login = s.get("login") or ""
+        k = s["kind"]
+        if login and k not in stops:
+            if login.lower() != o.owner.lower():
+                raise StepError("the fresh profile signed in as %s, not %s" % (login, o.owner))
+            return
+        if k == "timeout":
+            raise StepError("sign-in stalled at %s (%s)" % (s.get("path"), s.get("last")))
+        prev = (s.get("path"), k)
+        if k in tried and k != "nudge":
+            raise StepError("sign-in came back to the %s page at %s" % (k, s.get("path")))
+        tried.add(k)
+        if k == "bad-password":
+            raise StepError("github said the stored password for %s is wrong" % o.name)
+        if k == "webauthn":
+            tab.goto(web + "/sessions/two-factor/app")
+        elif k == "otp":
+            r = inj.tool("fill_totp", {"tabId": tab.id, "domain": o.host, "name": o.name})
+            if not r.get("filled"):
+                raise StepError("injector fill_totp on %s: %s (is the TOTP seed stored?)" % (
+                    o.name, r.get("reason") or "not filled"))
+            time.sleep(1.0)
+            click(tab, ["verify"])
+        elif k == "email-code":
+            r = inj.tool("fill_email_code", {"tabId": tab.id, "domain": o.host, "name": o.name})
+            if not r.get("filled"):
+                raise StepError("github asked for an emailed device code and the injector could not fill it (%s)" %
+                                (r.get("reason") or "not filled"))
+            time.sleep(1.0)
+            click(tab, ["verify"])
+        elif k == "nudge":
+            if not click(tab, NUDGE_LINKS):
+                raise StepError("a passkey nudge at %s offered no way to skip it" % s.get("path"))
+        elif k == "sudo":
+            sudo_fill(inj, o)(tab)
+    raise StepError("sign-in did not finish within %ds" % (4 * wait_secs()))
+
+
+def sudo_fill(inj, o):
+    def run(tab):
+        r = inj.tool("fill_credential", {"tabId": tab.id, "domain": o.host, "name": o.name, "field": "password"})
+        if not r.get("filled"):
+            raise StepError("injector could not fill the confirm-password page: %s" % (r.get("reason") or "not filled"))
+        if not click(tab, ["confirm", "verify"]):
+            raise StepError("no Confirm button on the confirm-password page")
+    return run
+
+
+def a_mint(o):
+    if not o.fresh_profile:
+        raise StepError("mint runs in a fresh profile only (--fresh-profile)")
+    if not o.name:
+        raise StepError("mint needs --name, the injector entry (e.g. github-{owner})")
+    argv = injector_argv(o)
+    binary = find_browser(o.browser)
+    if not binary:
+        raise StepError("no Chromium-family browser found for the fresh profile (--browser)")
+    br = FreshBrowser(binary, headed=o.headed)
+    inj = tab = None
+    try:
+        tab = Tab(br.base, "about:blank")
+        ua = (tab.js("/*fleet:ua*/navigator.userAgent") or "").replace("HeadlessChrome", "Chrome")
+        if ua:
+            tab.call("Network.setUserAgentOverride", {"userAgent": ua})
+        inj = Injector(argv, br.base)
+        sign_in(tab, inj, o)
+        return device_flow(tab, o.host, o.owner, o.scopes, sudo=sudo_fill(inj, o))
+    finally:
+        inj and inj.close()
+        tab and tab.close()
+        br.close()
+
+
+def probe_entry(o):
+    """--probe-entry: start the injector and ask for the entry's metadata only (list_credentials: origin, username,
+    backend, has_totp; never a password or seed). No browser is started; the injector gets a dead CDP_BASE."""
+    inj = Injector(injector_argv(o), "http://127.0.0.1:1")
+    try:
+        r = inj.tool("list_credentials", {"domain": o.host, "name": o.name})
+    finally:
+        inj.close()
+    c = [x for x in r.get("credentials") or [] if isinstance(x, dict)]
+    if not c:
+        return {"ok": False, "entryFound": False,
+                "reason": "the injector has no entry %s for %s (%s)" % (o.name, o.host, r.get("reason") or "none listed")}
+    out = {"entryFound": True, "hasTotp": bool(c[0].get("has_totp")), "backend": c[0].get("backend") or ""}
+    if c[0].get("username") and c[0]["username"].lower() != o.owner.lower():
+        out.update(ok=False, reason="entry %s signs in as %s, not %s" % (o.name, c[0]["username"], o.owner))
+    elif not out["hasTotp"]:
+        out["warn"] = "entry %s has no TOTP seed: a sign-in that asks for a code will stop there" % o.name
+    return out
+
+
+def a_check(o):
+    """Resolve, run nothing: what this step would use. ok when everything for the configured mode resolves."""
+    res = {"ok": True, "gh": shutil.which(gh_bin()) or (gh_bin() if os.path.isfile(gh_bin()) else "")}
+    if not res["gh"]:
+        res.update(ok=False, reason="gh not found")
+    if o.fresh_profile:
+        res["browser"] = find_browser(o.browser)
+        try:
+            res["injector"] = injector_argv(o)[0]
+        except StepError as ex:
+            res.update(ok=False, reason=str(ex))
+        if not res["browser"]:
+            res.update(ok=False, reason="no browser for the fresh profile")
+        if not o.name:
+            res.update(ok=False, reason="no --name injector entry")
+        res["entry"] = o.name
+        if o.probe_entry and res["ok"]:
+            res.update(probe_entry(o))
+    else:
+        try:
+            cdp_http(o.cdp, "/json/version")
+            res["cdp"] = o.cdp
+        except Exception as ex:
+            res.update(ok=False, reason="no CDP browser at %s (%s)" % (o.cdp, type(ex).__name__))
+    res["keychain"] = security_bin() if os.path.exists(security_bin()) else ""
+    return res
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="fleet-auth-githost")
+    ap.add_argument("action", nargs="?", default=os.environ.get("FLEET_AUTH_STEP_ACTION", ""),
+                    choices=("whoami", "confirm", "mint", "check"))
+    ap.add_argument("--host", default=os.environ.get("FLEET_AUTH_STEP_HOST") or "github.com")
+    ap.add_argument("--owner", default=os.environ.get("FLEET_AUTH_STEP_OWNER") or "")
+    ap.add_argument("--cdp", default=(os.environ.get("CDP_BASE") or "http://127.0.0.1:9222").rstrip("/"))
+    ap.add_argument("--scopes", default=DEFAULT_SCOPES)
+    ap.add_argument("--fresh-profile", action="store_true")
+    ap.add_argument("--browser", default="")
+    ap.add_argument("--headed", action="store_true")
+    ap.add_argument("--injector-mcp", default="")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--probe-entry", action="store_true",
+                    help="check only: start the injector and confirm the --name entry exists (metadata, no secret)")
+    o = ap.parse_args(argv)
+    o.scopes = " ".join(o.scopes.replace(",", " ").split())
+    if o.action != "check" and not re.match(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$", o.owner):
+        out({"ok": False, "reason": "--owner is not a GitHub login"})
+    try:
+        r = {"whoami": a_whoami, "confirm": a_confirm, "mint": a_mint, "check": a_check}[o.action](o)
+    except StepError as ex:
+        r = {"ok": False, "reason": str(ex)}
+    except (OSError, ValueError, KeyError) as ex:
+        r = {"ok": False, "reason": "%s: %s" % (type(ex).__name__, ex)}
+    if o.action == "whoami" and "ok" not in r:
+        print(json.dumps(r))
+        sys.exit(0)
+    out(r)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

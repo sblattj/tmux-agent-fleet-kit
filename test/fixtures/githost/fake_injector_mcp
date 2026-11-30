@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Fake password-injector MCP server on stdio for test_auth_githost_step.py. Answers initialize and tools/call; each
+call is appended to $FAKE_INJ_LOG as JSON {tool, args, cdp, ghToken}. FAKE_INJ_FAIL=<tool> answers that tool
+{filled:false, reason:"no_totp_seed"}. Never prints a credential (it has none)."""
+import json
+import os
+import sys
+
+log = os.environ.get("FAKE_INJ_LOG")
+for ln in sys.stdin:
+    try:
+        m = json.loads(ln)
+    except ValueError:
+        continue
+    if "id" not in m:
+        continue
+    if m.get("method") == "initialize":
+        res = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "0"}}
+    elif m.get("method") == "tools/call":
+        name = m["params"]["name"]
+        args = m["params"].get("arguments") or {}
+        if log:
+            with open(log, "a") as f:
+                f.write(json.dumps({"tool": name, "args": args, "cdp": os.environ.get("CDP_BASE"),
+                                    "ghToken": bool(os.environ.get("GH_TOKEN"))}) + "\n")
+        body = {"filled": False, "reason": "no_totp_seed"} if os.environ.get("FAKE_INJ_FAIL") == name else {"filled": True}
+        if name == "list_credentials":  # FAKE_INJ_ENTRIES: name=username:totp,... (metadata only, like the real one)
+            ents = dict(x.split("=", 1) for x in (os.environ.get("FAKE_INJ_ENTRIES") or "").split(",") if "=" in x)
+            e = ents.get(args.get("name") or "")
+            body = {"credentials": [] if e is None else [{"origin": "https://" + args.get("domain", ""),
+                    "username": e.split(":")[0], "backend": "keychain", "has_totp": e.endswith(":totp")}]}
+        res = {"content": [{"type": "text", "text": json.dumps(body)}]}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": res}) + "\n")
+    sys.stdout.flush()

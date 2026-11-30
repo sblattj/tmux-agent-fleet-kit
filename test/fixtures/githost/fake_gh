@@ -4,7 +4,9 @@
   active/<host>           the active login on that host
   status.json             optional {"<host>__<user>": "<state>"} overrides (default success)
   calls.log               every argv, one per line (tests assert no `auth switch`, no --show-token)
-Only `auth token --hostname H --user U` and `auth status --json hosts` are served; anything else exits 2."""
+Served: `auth token --hostname H --user U`, `auth status --json hosts`, and `auth login --hostname H --with-token`
+(the token on stdin; the account is the login api.json maps it to, and it becomes the active one, as gh does). Anything
+else exits 2."""
 import json
 import os
 import sys
@@ -41,6 +43,21 @@ if args[:2] == ["auth", "status"] and "--json" in args:
         hosts.setdefault(host, []).append({"host": host, "login": user, "active": user == act,
                                            "state": states.get(n, "success"), "tokenSource": "keyring"})
     print(json.dumps({"hosts": hosts}))
+    sys.exit(0)
+if args[:2] == ["auth", "login"] and "--with-token" in args:
+    tok = sys.stdin.read().strip()
+    host = opt("--hostname") or "github.com"
+    try:
+        who = (json.load(open(os.path.join(D, "api.json"))).get(tok) or {}).get("login")
+    except (OSError, ValueError):
+        who = None
+    if not who:
+        sys.stderr.write("error validating token\n")
+        sys.exit(1)
+    with open(os.path.join(D, "tokens", "%s__%s" % (host, who)), "w") as f:
+        f.write(tok)
+    with open(os.path.join(D, "active", host), "w") as f:
+        f.write(who)
     sys.exit(0)
 sys.stderr.write("fake gh: unsupported %s\n" % " ".join(args))
 sys.exit(2)

@@ -1300,6 +1300,15 @@ fleet bootstrap ...                                                             
   [argv]}]`, argv items may use `{host}`, `{owner}`, `{action}` (docs/git-hosts.example.json); no file = every
   account `gh auth status` knows, steps 2 and 3 unset. State `auth/git-hosts-state.json` (last check, expiry and its
   source, key-id baseline). A token is never printed, logged, stored or put in argv.
+  - `restore git-host --host H --owner O --dry-run` (any role, #89): one line per step, `<step> <resolved|missing|not
+    configured> <detail>` (the resolved argv per action), then `OK|FAIL <owner> on <host>: ...`; exit 1 unless
+    every step resolved. Runs no step and no probe, reads no token, takes no slot, writes no row, opens no call.
+  - `bin/fleet-auth-githost whoami|confirm|mint|check` (#89): the kit's default browser and injector step for
+    GitHub (docs/design/auth-desk.md). Flags `--host`, `--owner`, `--cdp`, `--scopes`, `--fresh-profile`, `--name`,
+    `--injector-mcp`, `--browser`, `--headed`, `--probe-entry` (check only: start the injector and confirm the entry,
+    reporting `entryFound`, `hasTotp`, `backend`). The last stdout line is the step's JSON result. Env:
+    `FLEET_AUTH_GIT_WEB`, `FLEET_AUTH_GIT_API`, `FLEET_AUTH_GH`, `FLEET_AUTH_SECURITY`, `FLEET_AUTH_INJECTOR_MCP`,
+    `FLEET_AUTH_FRESH_BROWSER`, `FLEET_AUTH_GH_CLIENT_ID`, `FLEET_AUTH_GITHOST_WAIT`.
   - `restore git-host --host H --owner O [--ask A<n>]` (auth or unset): cached -> browser (`whoami` then `confirm`,
     only when it reports `{"login": O}`) -> injector (`mint`) -> one deduped DECIDE call. Steps 2 and 3 run in
     `begin`/`end`; after one says `{"ok": true}` the kit probes `GET /user` itself and fails the step if the active gh
