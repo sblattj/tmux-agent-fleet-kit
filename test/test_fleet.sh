@@ -409,5 +409,43 @@ t "agy sign-in wait: launch exits 1 with FAIL naming sign-in" bash -c 'test "$2"
   || printf '    launcher said: %s\n' "$out"
 t "control: the failed agy launches recorded no session_id" bash -c 'test "$(jq -r ".ATRUST.session_id, .ANOAUTH.session_id" "$1" | sort -u)" = null' _ "$R"
 
+# ---- (10) mirror sessions (issue #96): a session that links the fleet's deskA gets each new lane window linked in;
+# a session that does not link deskA is left alone; FLEET_LINK_DESK_SESSIONS=0 links nothing; a failed link warns
+tm new-window -d -t "=$FLEET_TMUX_SESSION:" -n deskA -c "$T" 'sleep 300'
+tm new-session -d -s mirror96 -n m -c "$T" 'sleep 300'
+tm link-window -d -s "=$FLEET_TMUX_SESSION:deskA" -t "=mirror96:"
+tm new-session -d -s plain96 -n p -c "$T" 'sleep 300'
+lanewin() { # lane name -> its window id in the fleet session (exact pane match from the roster)
+  local p; p=$(jq -r --arg n "$1" '.[$n].pane // empty' "$R")
+  [ -n "$p" ] && tm list-panes -s -t "=$FLEET_TMUX_SESSION" -F '#{pane_id} #{window_id}' | awk -v p="$p" '$1==p {print $2; exit}'
+}
+inwins() { tm list-windows -t "=$1" -F '#{window_id}' | grep -qx -- "$2"; } # session window-id
+t "control: mirror96 links the fleet's deskA window" bash -c 'tmux -L "$1" list-windows -t =mirror96 -F "#{window_name}" | grep -qx deskA' _ "$FLEET_TMUX_SOCKET"
+
+out=$("$FLEET" launch --no-proof --dir "$T" LNK96A prompt "$T/prompt.txt" 2>&1); rc=$?
+t "launch LNK96A with a mirror session exits 0 and prints only the OK line" bash -c 'test "$2" -eq 0 && test "$(printf "%s\n" "$1" | wc -l | tr -d " ")" = 1 && printf "%s" "$1" | grep -q "^OK LNK96A "' _ "$out" "$rc" \
+  || printf '    launcher said: %s\n' "$out"
+wa=$(lanewin LNK96A)
+t "control: LNK96A has a window in the fleet session" bash -c 'test -n "$1"' _ "$wa"
+t "LNK96A window is linked into the session that links deskA" inwins mirror96 "$wa"
+t "LNK96A window is absent from the session that does not link deskA" bash -c '! tmux -L "$1" list-windows -t =plain96 -F "#{window_id}" | grep -qx -- "$2"' _ "$FLEET_TMUX_SOCKET" "$wa"
+t "the link did not move mirror96's focus (its active window is still m)" bash -c 'test "$(tmux -L "$1" list-windows -t =mirror96 -F "#{window_active} #{window_name}" | awk "\$1==1 {print \$2}")" = m' _ "$FLEET_TMUX_SOCKET"
+
+out=$(FLEET_LINK_DESK_SESSIONS=0 "$FLEET" launch --no-proof --dir "$T" LNK96B prompt "$T/prompt.txt" 2>&1); rc=$?
+t "FLEET_LINK_DESK_SESSIONS=0: launch LNK96B exits 0" test $rc -eq 0 || printf '    launcher said: %s\n' "$out"
+wb=$(lanewin LNK96B)
+t "control: LNK96B has a window in the fleet session" bash -c 'test -n "$1"' _ "$wb"
+t "FLEET_LINK_DESK_SESSIONS=0: LNK96B absent from the mirror session" bash -c '! tmux -L "$1" list-windows -t =mirror96 -F "#{window_id}" | grep -qx -- "$2"' _ "$FLEET_TMUX_SOCKET" "$wb"
+t "FLEET_LINK_DESK_SESSIONS=0: LNK96B absent from the plain session" bash -c '! tmux -L "$1" list-windows -t =plain96 -F "#{window_id}" | grep -qx -- "$2"' _ "$FLEET_TMUX_SOCKET" "$wb"
+
+# a tmux whose link-window fails: the launch still succeeds, with a WARN on stderr
+mkdir -p "$T/tmuxshim"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do [ "$a" = link-window ] && { echo "shim: link-window refused" >&2; exit 1; }; done\nexec %q "$@"\n' "$(command -v tmux)" > "$T/tmuxshim/tmux"
+chmod +x "$T/tmuxshim/tmux"
+err=$(PATH="$T/tmuxshim:$PATH" "$FLEET" launch --no-proof --dir "$T" LNK96C prompt "$T/prompt.txt" 2>&1 >/dev/null); rc=$?
+t "a failed link: launch LNK96C still exits 0" test $rc -eq 0 || printf '    launcher said: %s\n' "$err"
+t "a failed link: stderr has a WARN naming the mirror session" bash -c 'printf "%s" "$1" | grep -q "^WARN could not link lane window @[0-9]* into tmux session mirror96"' _ "$err"
+t "a failed link: no FAIL line" bash -c '! printf "%s" "$1" | grep -q "^FAIL"' _ "$err"
+
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi

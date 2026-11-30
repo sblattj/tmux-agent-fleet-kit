@@ -39,6 +39,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_CHAFA_BIN | `chafa` | chafa binary `fleet show` runs (tests point it at a stub); missing means text only |
 | FLEET_SHOW_COLORS | `full` | chafa color mode for `fleet show` block art |
 | FLEET_DESK_PASSTHROUGH | `1` | unset or `1`: `fleet launch` and `fleet desks up` run `set-option -g allow-passthrough on` on the fleet server (every pane, live desks too); never `off`, never `-u`, never `all`. Anything else (`0` to opt out): no passthrough call, the v0.8.0 behavior |
+| FLEET_LINK_DESK_SESSIONS | `1` | `fleet launch` links each new lane window (`link-window -d`) into every other tmux session that links the fleet session's `deskA` window, so a mirror session sees new lanes (issue #96); a failed link is a WARN, never a failed launch. `0` turns it off |
 
 ## State layout ($FLEET_STATE)
 
