@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.23.0 (2026-11-30)
 
 `fleet restore` (`tafk restore`) brings a fleet back after a mass death. Before, that took a hand-written recovery script. Also: `fleet stop` now ends a CLI that ignored the pane's SIGHUP, and every lane's window script leaves a `fleet.log` line when it is signalled.
 
