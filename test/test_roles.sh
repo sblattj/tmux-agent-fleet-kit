@@ -48,7 +48,8 @@ want_work='["Bash(fleet launch:*)","Bash(tafk launch:*)","Bash(fleet park:*)","B
 for r in $ROLES; do
   case $r in route) w=$want_orch ;; decide|watch|learn|auth) w=$want_desk ;; worker) w=$want_work ;; esac
   t "$r.claude.json parses with only permissions.deny and hooks" jq -e '(keys == ["hooks","permissions"]) and (.permissions|keys == ["deny"])' "$ROOT/roles/$r.claude.json"
-  t "$r.claude.json mirrors SendMessage via \$FLEET_MESH mirror (PostToolUse, exit 0)" jq -e '(.hooks|keys == ["PostToolUse"]) and (.hooks.PostToolUse|length == 1) and (.hooks.PostToolUse[0].matcher == "SendMessage") and (.hooks.PostToolUse[0].hooks[0].command|test("python3 \"\\$FLEET_MESH\" mirror") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json mirrors SendMessage via \$FLEET_MESH mirror (PostToolUse, exit 0)" jq -e '(.hooks|keys == ["PostToolUse"]) and (.hooks.PostToolUse|length == 2) and (.hooks.PostToolUse[0].matcher == "SendMessage") and (.hooks.PostToolUse[0].hooks[0].command|test("python3 \"\\$FLEET_MESH\" mirror") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json adds skill add-ons via fleet_skill_local.py --hook (PostToolUse Skill, exit 0, issue #82)" jq -e '(.hooks.PostToolUse[1].matcher == "Skill") and (.hooks.PostToolUse[1].hooks[0].command|test("fleet_skill_local.py\" local --hook") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json deny list is exact" jq -e --argjson w "$w" '.permissions.deny == $w' "$ROOT/roles/$r.claude.json"
   t "control: $r deny list != a perturbed list" bash -c '! jq -e --argjson w "$1" ".permissions.deny == (\$w + [\"X\"])" "$2" >/dev/null' _ "$w" "$ROOT/roles/$r.claude.json"
 done

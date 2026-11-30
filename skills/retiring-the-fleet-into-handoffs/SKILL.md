@@ -5,6 +5,8 @@ description: "Retire ROUTE and every live lane without stopping anyone mid-work:
 
 # retiring-the-fleet-into-handoffs
 
+Local add-on: if `fleet skills local retiring-the-fleet-into-handoffs` prints text, follow it as part of this skill; where it conflicts with this file, the add-on wins. Fleet lanes get it from a hook, so run it only when no "Local add-on for the retiring-the-fleet-into-handoffs skill" text is already in context.
+
 Hands the whole fleet to fresh sessions: one main handoff for the next ROUTE session plus one handoff per lane, named after its successor. Handoff folder: `${FLEET_HANDOFF_DIR:-$HOME/.local/state/fleet/handoff}` (main file at its top, lane files in `peers/`).
 
 ## Lifecycle first

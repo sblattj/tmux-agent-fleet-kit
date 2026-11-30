@@ -5,6 +5,8 @@ description: "Run the decisions desk: take lane calls into the desk goal file, d
 
 # running-the-decisions-desk
 
+Local add-on: if `fleet skills local running-the-decisions-desk` prints text, follow it as part of this skill; where it conflicts with this file, the add-on wins. Fleet lanes get it from a hook, so run it only when no "Local add-on for the running-the-decisions-desk skill" text is already in context.
+
 One session (the desk, `$FLEET_DECIDE`, default DECIDE) is the only place the human (`$FLEET_HUMAN`) answers calls. This is its loop: intake, ask, map, relay, record. The desk never runs `/goal`, never edits repos and never launches, parks or reopens lanes: new work, scope and launch/park requests go through ROUTE. The desk is a standing role and is never parked.
 
 ## Setup

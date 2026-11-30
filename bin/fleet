@@ -52,6 +52,8 @@
 #   fleet doctor install [--json]                       read-only: how this kit is installed here (skills linked, copied,
 #                                                       stale, edited or missing; foreign desk.sh; rules; bins; MCP;
 #                                                       the desk goal file). Exit 1 with findings (lib/fleet_doctor.py)
+#   fleet skills local <name>                           print the skill's local add-on, ${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md,
+#                                                       or nothing (issue #82); `local --hook` is the PostToolUse Skill hook; `path <name>`
 #   fleet version                                       this kit's version (git describe, else the VERSION file)
 #
 # launch opts:
@@ -465,7 +467,7 @@ cmd_launch() {
   fi
   case $cli in
     claude)
-      exports="export $SKIPVAR=1 FLEET_MESH=$(printf '%q' "$ROOT/lib/fleet_mesh.py")"  # role hook mirrors SendMessage
+      exports="export $SKIPVAR=1 FLEET_MESH=$(printf '%q' "$ROOT/lib/fleet_mesh.py")"  # role hooks: mirror SendMessage, add skill add-ons (#82)
       # issue #5: a standing desk never hands its session to a background job on exit (that job would keep the name)
       case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1" ;; esac
       if [ "$resume" = 1 ]; then
@@ -1117,6 +1119,7 @@ case $sub in
   stop) cmd_stop "$@" ;;
   decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ask|find|report|refresh|desk
   doctor) exec python3 "$ROOT/lib/fleet_doctor.py" "$@" ;;  # fleet doctor install [--json] (issue #83), read-only
+  skills) exec python3 "$ROOT/lib/fleet_skill_local.py" "$@" ;;  # fleet skills local|path <name> (issue #82), read-only
   app) exec python3 "$ROOT/lib/fleet_app.py" "$@" ;;
   ui) exec python3 "$ROOT/lib/fleet_ui.py" "$@" ;;  # the hub: one port, one token, a tab per desk + ROUTE board  # Fleet Desk (Mac app): urls|serve|notify|tunnel|build|open
   send)

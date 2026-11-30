@@ -484,6 +484,15 @@ fleet doctor install [--json]   read-only; exit 0 clean, 1 findings, 2 bad usage
 - `--link`: each kit skill dir is installed as a symlink to `ROOT/skills/<name>`. An existing link into ROOT is `unchanged`; a symlink elsewhere is left alone with a WARN (copy mode does the same and never copies through it); a copied dir is moved to `$FLEET_STATE/install-backups/<YYYYmmddHHMMSS>/<name>` and then linked. If that backup dir would sit in the same git work tree as the skill, exit 1 and replace nothing.
 - Guard (`fc_guard_skills`, run first in install/claude.sh): when the skills dir is inside a git work tree, print `<dir>/<skill>` lines relative to the repo top and exit 1 before any write (bin links, `~/.claude.json` included), `--dry-run` too. `--allow-git-dir` continues; `--gitignore` (implies it) appends the missing lines to `<repo>/.gitignore` with no backup file in the repo. `~/.claude.json` is not checked.
 
+## lib/fleet_skill_local.py (`fleet skills ...`, issue #82)
+
+```
+fleet skills local <name>    print the add-on with a precedence header, or nothing; exit 0
+fleet skills path <name>     print ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/skills/<name>.local.md
+fleet skills local --hook    PostToolUse hook (matcher Skill): stdin hook JSON; prints {"hookSpecificOutput":{"hookEventName","additionalContext"}} or nothing; always exit 0
+```
+Name lookup: the exact skill name, then the part after the last `:`. A name with `/`, `\\`, `.` or `..` is refused. Add-ons over 64 KB are truncated. Role hook command (roles/{route,decide,watch,learn,auth,worker}.claude.json): `[ -z "${FLEET_MESH:-}" ] || python3 "${FLEET_MESH%/*}/fleet_skill_local.py" local --hook; exit 0`. The probe role has no hook. Nothing in the kit writes under `<config>/skills/`.
+
 ## bin/fleet-update (`fleet update`, `tafk update`, v0.9.0)
 
 ```

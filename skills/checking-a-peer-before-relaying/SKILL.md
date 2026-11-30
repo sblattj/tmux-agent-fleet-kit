@@ -5,6 +5,8 @@ description: "Before relaying a go-ahead or request to another lane, check that 
 
 # checking-a-peer-before-relaying
 
+Local add-on: if `fleet skills local checking-a-peer-before-relaying` prints text, follow it as part of this skill; where it conflicts with this file, the add-on wins. Fleet lanes get it from a hook, so run it only when no "Local add-on for the checking-a-peer-before-relaying skill" text is already in context.
+
 Stale relays waste a round trip ("take the PR out of draft" when it already is). Check first, then send.
 
 ## Do this

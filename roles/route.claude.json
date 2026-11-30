@@ -20,6 +20,16 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "matcher": "Skill",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] || python3 \"${FLEET_MESH%/*}/fleet_skill_local.py\" local --hook; exit 0",
+            "timeout": 10
+          }
+        ]
       }
     ]
   }

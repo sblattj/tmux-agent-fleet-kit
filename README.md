@@ -132,6 +132,14 @@ Each finding names the file and the command that fixes it. Exit 0 means nothing 
 
 Try anything first with `fleet launch --dry-run ...` (prints the window script, first prompt and tmux command, touches nothing).
 
+## Local add-ons for skills
+
+To tune a skill on one host without forking it, write `${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md` (for example `~/.config/fleet/skills/running-the-decisions-desk.local.md`). It is read on top of the skill, and where the two conflict the add-on wins. `fleet skills local <name>` prints it (or nothing, when there is none) and `fleet skills path <name>` prints where it goes.
+
+- Every kit `SKILL.md` has a line that tells the agent to run `fleet skills local <name>`, so this works for copied, linked and plugin skills, in any CLI.
+- Fleet Claude lanes also get it from a `PostToolUse` hook on the `Skill` tool in each role's settings (`fleet skills local --hook`). The hook sees every skill load, so a skill from another package gets its add-on too: a plugin skill `pkg:name` reads `pkg:name.local.md`, else `name.local.md`.
+- With no add-on, nothing is printed and nothing changes. Installers, `fleet update` and `fleet uninstall` never write or delete anything under that dir.
+
 ## Roles
 
 `fleet launch --role route|decide|watch|learn|auth|worker|probe` (default `worker`; `desk` mode defaults to `decide`). The role is exported as `FLEET_ROLE` in the lane's window and stored in the roster. The old names `orchestrator`, `desk` and `listener` are refused at launch in every mode, resume included (`FAIL role desk is renamed decide`); their files were removed once the pre-rename sessions retired. `probe` is DECIDE's read-only probe lane (docs/design/four-desks.md 2.5): no shell, no writes, only the `fleet-probe` read verbs over a throwaway shallow clone. It launches only on a CLI whose live lockdown test (`FLEET_PROBE_LIVE=1 test/test_probe_live.sh --cli <cli>`) proved the probe can't run a shell command or write a file while a worker on the same CLI can: today that is claude, opencode and kiro (live runs 2026-11-22: Claude Code 2.1.330 15/0, OpenCode 1.19.0 17/0, kiro-cli 3.5.0 17/0); codex and agy are refused outright (`FAIL role probe refused on --cli codex`), because they can't drop their shell tool on a proven path; a missing `fleet-probe` profile fails the launch instead of launching without it. The five standing roles and `desk` mode launch Claude with `CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1` (shown in `--dry-run`), so a desk that exits never hands its session to a background job that keeps its name. A name is taken when the roster has a live pane for it, a `claude` process has `-n NAME` in argv, or (issue #5) a live pid's `~/.claude/sessions/<pid>.json` has `name` NAME (`FLEET_CLAUDE_HOME` overrides the dir); the launch FAILs `already live (pid N, ...)`. The last two checks are skipped with `--no-proof`.
@@ -554,6 +562,7 @@ bash test/test_goal.sh        # fleet-goal and the desk helper (incl. decisions 
 FLEET_LIVE_GOAL=1 bash test/test_goal_judge_live.sh   # the real /goal judge on the condition: 3 accepted gate-line forms pass on the first verdict, a gate line with a failing check is rejected
 bash test/test_installs.sh    # installers against a throwaway HOME with stubbed CLIs
 bash test/test_link.sh        # install --link, the git-tracked ~/.claude guard (--allow-git-dir, --gitignore), backups outside the repo, fleet update moving linked skills
+bash test/test_skill_local.sh # skill add-ons: fleet skills local/path, the role hook, FLEET_CONFIG_DIR, installs and update never touch them (FLEET_LIVE_SKILL_LOCAL=1: one live claude -p check)
 bash test/test_doctor.sh      # fleet doctor install: linked, copied, stale (older tag), edited, missing, foreign desk.sh, rules, read-only; the one desk.sh entry point
 bash test/test_update.sh      # fleet update / tafk update: current, newer, dirty, diverged, offline, detached, copied tree (local bare origin, file:// release fixtures)
 bash test/test_lifecycle.sh   # tick, park, reopen, handoff, cleanup (incl. side runs killed on park/stop, ORPHAN-SIDE) against stub CLIs and fixture transcripts

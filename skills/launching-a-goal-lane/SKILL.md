@@ -5,6 +5,8 @@ description: "Start a new lane (any CLI) inside an active goal locked to a livin
 
 # launching-a-goal-lane
 
+Local add-on: if `fleet skills local launching-a-goal-lane` prints text, follow it as part of this skill; where it conflicts with this file, the add-on wins. Fleet lanes get it from a hook, so run it only when no "Local add-on for the launching-a-goal-lane skill" text is already in context.
+
 ROUTE owns launching: other roles ask it (`fleet launch` is refused for any `FLEET_ROLE` other than route). Default role is `worker`; pick one with `--role route|decide|watch|learn|worker`.
 
 Every lane starts inside a goal whose condition points at a living goal JSON. The goal file is the state; the condition just binds the session to it.

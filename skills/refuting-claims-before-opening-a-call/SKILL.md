@@ -5,6 +5,8 @@ description: "Before decision_open on a call that asserts facts, have one read-o
 
 # refuting-claims-before-opening-a-call
 
+Local add-on: if `fleet skills local refuting-claims-before-opening-a-call` prints text, follow it as part of this skill; where it conflicts with this file, the add-on wins. Fleet lanes get it from a hook, so run it only when no "Local add-on for the refuting-claims-before-opening-a-call skill" text is already in context.
+
 A call that rests on a false premise wastes the human's answer. You have the context and the sources, so check your own claims before the call goes out, not a day later.
 
 ## When
