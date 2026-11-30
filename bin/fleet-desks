@@ -2,7 +2,7 @@
 # fleet-desks: bring up the six standing desks in two split windows (docs/design/four-desks.md section 5.1,
 # docs/design/auth-desk.md). Dispatched as `fleet desks`.
 #
-#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--no-proof] [--dry-run]
+#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--no-proof] [--dry-run]
 #
 # Builds two split windows in the fleet session, each desk an LLM lane (mode desk, never parked):
 #   deskA   AUTH (left top, role auth, 40%) over ROUTE (left bottom, role route) | DECIDE (whole right, role decide)
@@ -33,6 +33,11 @@
 # SID, with the desk's roster cli and model) instead of starting a new session, so it keeps its context. A desk with no
 # session id, or a claude desk whose transcript is gone, starts fresh as without --resume (on its handoff when
 # --handoff has one). A desk already live is left alone.
+# --only D[,D...] (issue #101): only the named desks (ROUTE, DECIDE, AUTH, WATCH, LEARN, BROWSE; any case) may be
+# launched; every other dead or missing desk is left down ('<D> not in --only: left down'). Placement is unchanged, and
+# a named desk whose pair partner is down (and not launched by this run) opens in its own window. Live desks are still
+# left alone, so restarting one desk is `fleet stop D && fleet desks up --only D --resume`; a fleet that runs fewer
+# than six desks keeps its shape. An unknown name FAILs before anything runs.
 # FLEET_DESK_PASSTHROUGH (default 1, v0.8.1; issue #41): unset or 1, every run (live desks too) runs
 # `tmux set-option -g allow-passthrough on` on the fleet server, so every pane it holds (desks, the WATCH status
 # pane, lanes) can draw real images with `fleet show`. Never off, never -u, never `all`. Any other value (0 to opt
@@ -57,7 +62,7 @@ live() { pane_alive "$(roster_get "$1" pane)"; } # name -> 0 when its roster pan
 
 [ "${1:-}" = up ] || usage
 shift
-cli=claude model= dir= noproof=0 dry=0 hdir= resume=0
+cli=claude model= dir= noproof=0 dry=0 hdir= resume=0 only=
 while [ $# -gt 0 ]; do
   case $1 in
     --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
@@ -66,6 +71,7 @@ while [ $# -gt 0 ]; do
     --handoff) [ $# -ge 2 ] || usage; hdir=$2; shift 2 ;;
     --no-proof) noproof=1; shift ;;
     --resume) resume=1; shift ;;
+    --only) [ $# -ge 2 ] || usage; only=$2; shift 2 ;;
     --dry-run) dry=1; shift ;;
     -h|--help) usage ;;
     *) die "unknown argument $1" ;;
@@ -74,6 +80,15 @@ done
 command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
 command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
 [ -n "$dir" ] || dir=${FLEET_DIR:-$PWD}
+only_set=
+if [ -n "$only" ]; then
+  for d in $(printf '%s' "$only" | tr a-z A-Z | tr ',' ' '); do
+    case $d in ROUTE|DECIDE|AUTH|WATCH|LEARN|BROWSE) only_set="$only_set $d " ;;
+      *) die "--only: unknown desk $d (desks: ROUTE DECIDE AUTH WATCH LEARN BROWSE)" ;; esac
+  done
+  [ -n "$only_set" ] || die "--only: no desk named"
+fi
+wanted() { [ -z "$only_set" ] || case $only_set in *" $1 "*) return 0 ;; *) return 1 ;; esac; } # desk -> 0 when this run may launch it
 [ -d "$dir" ] || die "directory does not exist: $dir"
 if [ -n "$hdir" ]; then
   [ -d "$hdir" ] || die "--handoff: not a directory: $hdir"
@@ -146,28 +161,49 @@ launch_desk() { # desk [extra fleet launch args...]
   [ "$dry" = 1 ] || tm set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r"
 }
 
+watch_column() { # WATCH reopened beside a WATCH status pane that outlived it: move WATCH back on top of the left column
+  local wp sp
+  [ "$dry" = 0 ] || return 0
+  wp=$(roster_get WATCH pane)
+  sp=$(tm list-panes -t "$wp" -F '#{pane_id} #{pane_dead} #{@fleet-watch-status}' 2>/dev/null | awk '$2==0 && $3==1 {print $1; exit}')
+  [ -n "$sp" ] || return 0
+  if tm join-pane -d -v -b -s "$wp" -t "$sp" 2>/dev/null; then
+    tm resize-pane -t "$sp" -y 12 2>/dev/null || true
+    echo "OK WATCH back above its status pane $sp"
+  else echo "WARN could not move WATCH above its status pane $sp; layout left as is"
+  fi
+}
+
 pair() { # window left right [above-left]: one split window, left desk | right desk (a live above-left desk keeps the column)
-  local w=$1 l=$2 r=$3 changed=0
+  local w=$1 l=$2 r=$3 changed=0 lup=0 d
   [ "$dry" = 0 ] || echo "window $w: $l (left) | $r (right)"
-  if live "$l"; then echo "$l already live (pane $(roster_get "$l" pane))"
+  if live "$l"; then echo "$l already live (pane $(roster_get "$l" pane))"; lup=1
+  elif ! wanted "$l"; then echo "$l not in --only: left down"
   elif [ -n "${4:-}" ] && live "$4"; then  # the above-left desk is live: keep the column, open under it
-    launch_desk "$l" --split below --of "$4"; changed=1
+    launch_desk "$l" --split below --of "$4"; changed=1 lup=1
   elif live "$r"; then  # half-dead pair: open the left desk beside the live right one, then swap it to the left
     launch_desk "$l" --split-right-of "$r"
     [ "$dry" = 1 ] || tm swap-pane -d -s "$(roster_get "$l" pane)" -t "$(roster_get "$r" pane)"
-    changed=1
-  else launch_desk "$l"; changed=1
+    [ "$l" != WATCH ] || watch_column
+    changed=1 lup=1
+  else launch_desk "$l"; changed=1 lup=1
   fi
   if live "$r"; then echo "$r already live (pane $(roster_get "$r" pane))"
+  elif ! wanted "$r"; then echo "$r not in --only: left down"
+  elif [ "$lup" = 0 ]; then launch_desk "$r"; changed=1  # its left partner stays down (--only): its own window
   else launch_desk "$r" --split-right-of "$l"; changed=1
   fi
-  [ "$dry" = 1 ] || [ "$changed" = 0 ] || tm rename-window -t "$(roster_get "$l" pane)" "$w"
+  [ "$dry" = 0 ] && [ "$changed" = 1 ] || return 0
+  for d in "$l" "$r"; do
+    if live "$d"; then tm rename-window -t "$(roster_get "$d" pane)" "$w"; return 0; fi
+  done
 }
 
 below() { # window bottom top: the bottom desk split under the top one (BROWSE under LEARN, 40% of the column)
   local w=$1 bt=$2 t=$3
   [ "$dry" = 0 ] || echo "window $w: $bt (below $t)"
   if live "$bt"; then echo "$bt already live (pane $(roster_get "$bt" pane))"; return 0; fi
+  if ! wanted "$bt"; then echo "$bt not in --only: left down"; return 0; fi
   if [ "$dry" = 0 ] && ! live "$t"; then echo "no live $t: $bt not launched"; return 0; fi
   launch_desk "$bt" --split below --of "$t" --size 40
 }
@@ -176,6 +212,7 @@ above() { # window top bottom: the top desk split above the bottom one (AUTH abo
   local w=$1 t=$2 b=$3
   [ "$dry" = 0 ] || echo "window $w: $t (above $b)"
   if live "$t"; then echo "$t already live (pane $(roster_get "$t" pane))"; return 0; fi
+  if ! wanted "$t"; then echo "$t not in --only: left down"; return 0; fi
   if [ "$dry" = 0 ] && ! live "$b"; then echo "no live $b: $t not launched"; return 0; fi
   launch_desk "$t" --split above --of "$b" --size 40
 }
@@ -263,10 +300,12 @@ status_pane() { # the WATCH window's non-LLM pane: `fleet watch status`, split u
   echo "OK WATCH status pane $sp"
 }
 
-slot() { # window left-desk index: move the desk window to that tmux window index; pane and window ids never change
-  local w=$1 d=$2 idx=$3 wid cur occ
+slot() { # window index desk...: move the window of the first live desk named to that tmux window index (a window
+  # whose left desk is down, --only, is found by its other desks); pane and window ids never change
+  local w=$1 idx=$2 d= x wid cur occ; shift 2
   if [ "$dry" = 1 ]; then echo "window $w: placed at index $idx"; return 0; fi
-  pane_alive "$(roster_get "$d" pane)" || { echo "no live $d: window $w not placed"; return 0; }
+  for x in "$@"; do if live "$x"; then d=$x; break; fi; done
+  [ -n "$d" ] || { echo "no live $*: window $w not placed"; return 0; }
   wid=$(tm display-message -p -t "$(roster_get "$d" pane)" '#{window_id}')
   cur=$(tm display-message -p -t "$wid" '#{window_index}')
   [ "$cur" != "$idx" ] || { echo "window $w already at index $idx"; return 0; }
@@ -301,7 +340,7 @@ if [ "$created" = 1 ] && [ "$dry" = 0 ]; then tm kill-window -t "=$SESSION:home"
 # current window stays current (swap-window moves focus even with -d, so select it back)
 active=
 [ "$dry" = 1 ] || active=$(tm display-message -p -t "=$SESSION:" '#{window_id}' 2>/dev/null || true)
-slot deskA ROUTE 0
-slot deskB WATCH 1
+slot deskA 0 ROUTE DECIDE AUTH
+slot deskB 1 WATCH LEARN BROWSE
 [ -z "$active" ] || tm select-window -t "$active" 2>/dev/null || true
 [ "$dry" = 1 ] || echo "OK desks up: deskA AUTH=$(roster_get AUTH pane) / ROUTE=$(roster_get ROUTE pane) | DECIDE=$(roster_get DECIDE pane), deskB WATCH=$(roster_get WATCH pane) | LEARN=$(roster_get LEARN pane) / BROWSE=$(roster_get BROWSE pane)"

@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+# stub opencode for test_opencode_resume.sh: serve the two routes fleet's opencode proof reads, on --port.
+#   GET /session       the list: only ses_NEWEST, in the lane's dir (real opencode caps it at the newest 100
+#                      sessions across every dir, so an old resumed session is often missing from it)
+#   GET /session/<id>  200 {"id": id} for ses_NEWEST, the -s session and every id in OC_STUB_KNOWN; else 404
+# argv is recorded to $FLEET_STATE/oc-argv/<port>. A tmux pane does not inherit the test's env, so the test bakes
+# FLEET_STATE and OC_STUB_KNOWN into a wrapper that execs this file.
+import http.server, json, os, sys
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+given = args[args.index("-s") + 1] if "-s" in args else None
+lane_dir = args[-1] if args and not args[-1].startswith("-") else os.getcwd()
+os.makedirs(os.path.join(os.environ["FLEET_STATE"], "oc-argv"), exist_ok=True)
+with open(os.path.join(os.environ["FLEET_STATE"], "oc-argv", str(port)), "w") as fh:
+    fh.write("\n".join(args) + "\n")
+known = {"ses_NEWEST"} | set(filter(None, os.environ.get("OC_STUB_KNOWN", "").split(",")))
+newest = [{"id": "ses_NEWEST", "directory": lane_dir, "time": {"created": 9999999999999}}]
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def reply(self, code, body):
+        b = json.dumps(body).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        if self.path == "/session":
+            return self.reply(200, newest)
+        if self.path.startswith("/session/"):
+            sid = self.path[len("/session/"):]
+            return self.reply(200, {"id": sid}) if sid in known else self.reply(404, {"name": "NotFoundError"})
+        self.reply(404, {})
+
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()

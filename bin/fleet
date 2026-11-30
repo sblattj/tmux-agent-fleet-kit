@@ -21,7 +21,7 @@
 #   fleet show IMAGE [--text SUMMARY]                  draw an image in this pane: real image (Kitty placeholders) when every
 #                                                       viewer can see it, block art otherwise (mosh), always a text line;
 #                                                       FLEET_GFX=auto|kitty|symbols|text; never sets a tmux option (bin/fleet-show)
-#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--no-proof] [--dry-run]
+#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--no-proof] [--dry-run]
 #                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
 #   fleet tick|park|reopen|cleanup|handoff|forget|restore ...   lifecycle, handled by bin/fleet-lifecycle
 #                                                       (fleet restore [--dry-run]: a fleet back after a mass death)
@@ -722,10 +722,13 @@ EOF
   panepid=$(tm display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)
   at=$(now)
 
-  roster_merge "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$mode" --arg role "$role" --arg pane "$pane" \
+  # a resume keeps the row's earlier mode (a desk stays mode desk in fleet ls) and stamps resumedAt (issue #102)
+  local rmode=$mode rprev
+  if [ "$mode" = resume ]; then rprev=$(roster_get "$name" mode); [ -z "$rprev" ] || [ "$rprev" = resume ] || rmode=$rprev; fi
+  roster_merge "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" \
-    --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),pid:$pid,at:$at,keepTools:$kept,blockedTools:$blocked}')"
+    --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
+    '{name:$name,cli:$cli,mode:$mode,role:$role,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked}')"
   flog "$name launched cli=$cli mode=$mode pane=$pane"
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
@@ -741,7 +744,7 @@ EOF
     case $cli in
       claude) proof_claude "$name" "$sid" "$pane" "$mode" ;;
       codex) proof_codex "$name" "$pane" "$dir" "$mode" "$marker" ;;
-      opencode) proof_opencode "$name" "$port" "$dir" "$mode" ;;
+      opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" ;;
       agy) proof_agy "$name" "$pane" "$mode" "$sid" "$agylog" ;;
     esac
@@ -890,11 +893,21 @@ proof_codex() { # name pane dir mode marker
   fi
 }
 
-proof_opencode() { # name port dir mode
-  local name=$1 port=$2 dir=$3 mode=$4 sid=
+proof_opencode() { # name port dir mode [resume-sid]
+  local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} sid=
   need curl
-  poll 'sid=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -r --arg d "$dir" "[.[]|select(.directory==\$d)]|sort_by(.time.created)|last|.id // empty" 2>/dev/null || true); [ -n "$sid" ]' "$(min 60 "$PROOF_T")" \
-    || die "no opencode session for $name on port $port after $(min 60 "$PROOF_T")s"
+  if [ "$mode" = resume ] && [ -n "$want" ]; then
+    # issue #102: a resume keeps the session id it was given (opencode -s <sid>). The newest session in the lane's
+    # dir is the wrong answer here: lanes sharing a dir (four desks in ~/dev) all got the same newest one. So wait
+    # until this lane's server answers GET /session/<sid> with that session, and never replace it. (The /session list
+    # holds only the newest 100 sessions across every dir, so an old desk session is often not in it.)
+    poll 'curl -fsS --max-time 3 "http://127.0.0.1:$port/session/$want" 2>/dev/null | jq -e --arg i "$want" ".id==\$i" >/dev/null 2>&1' "$(min 60 "$PROOF_T")" \
+      || die "opencode on port $port never served session $want for $name (resume) after $(min 60 "$PROOF_T")s"
+    sid=$want
+  else
+    poll 'sid=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -r --arg d "$dir" "[.[]|select(.directory==\$d)]|sort_by(.time.created)|last|.id // empty" 2>/dev/null || true); [ -n "$sid" ]' "$(min 60 "$PROOF_T")" \
+      || die "no opencode session for $name on port $port after $(min 60 "$PROOF_T")s"
+  fi
   roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
   if [ "$mode" = goal ]; then
     poll 'curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -e --arg i "$sid" "[.[]|select(.id==\$i)]|first|((.metadata.goal.state // \"\")==\"active\" or ((.title // \"\")|startswith(\"▶\")))" >/dev/null 2>&1' "$PROOF_T" \
