@@ -564,6 +564,7 @@ bash test/test_installs.sh    # installers against a throwaway HOME with stubbed
 bash test/test_link.sh        # install --link, the git-tracked ~/.claude guard (--allow-git-dir, --gitignore), backups outside the repo, fleet update moving linked skills
 bash test/test_skill_local.sh # skill add-ons: fleet skills local/path, the role hook, FLEET_CONFIG_DIR, installs and update never touch them (FLEET_LIVE_SKILL_LOCAL=1: one live claude -p check)
 bash test/test_cdp_pin.sh     # the one cdp-toolkit pin (deps/cdp-toolkit.json) and bin/fleet-cdp-toolkit (FLEET_LIVE_CDP_PIN=1: checks the registry, installs it into a scratch dir and runs it)
+bash test/test_backup_once.sh # one backup per file per install run, whatever the clock does (stub date)
 bash test/test_doctor.sh      # fleet doctor install: linked, copied, stale (older tag), edited, missing, foreign desk.sh, rules, read-only; the one desk.sh entry point
 bash test/test_update.sh      # fleet update / tafk update: current, newer, dirty, diverged, offline, detached, copied tree (local bare origin, file:// release fixtures)
 bash test/test_lifecycle.sh   # tick, park, reopen, handoff, cleanup (incl. side runs killed on park/stop, ORPHAN-SIDE) against stub CLIs and fixture transcripts
@@ -592,7 +593,7 @@ python3 -m unittest test/test_watch_webhook.py   # WATCH webhook receiver: signa
 ## Limits
 
 - Needs tmux; no Windows support. macOS: test suites plus live lanes proven (bash 3.2, tmux, Claude Code 2.1.327, Codex 0.166.0, OpenCode 1.19.0, kiro-cli 3.5.0). Linux: every test suite passes on Ubuntu (bash 5.3, tmux 3.6); live CLI lanes on Linux are UNVERIFIED.
-- Installers edit JSON with jq, so a JSONC `opencode.json` (comments) is refused with a message instead of being rewritten. Existing files are backed up as `<file>.fleet-bak.<timestamp>` before any change.
+- Installers edit JSON with jq, so a JSONC `opencode.json` (comments) is refused with a message instead of being rewritten. Existing files are backed up once per install run, as `<file>.fleet-bak.<timestamp>-<pid>`, before their first change.
 - Proofs the launcher runs (pid/env check, goal active) depend on CLI internals (session transcripts, a sqlite file, the OpenCode HTTP API) that can change between versions; `--no-proof` skips them.
 - The OpenCode goal and compact plugins are cloned as-is at their pinned tags (the compact plugin has no dependencies); whether it needs a build or install step on your machine is UNVERIFIED here. If the plugin dir already holds an install from the plugin's own installer (a `package.json`, no `.git`), the installer reuses it and never clones over it; a non-empty dir with neither fails loud.
 - Claude trust pre-seeding (`install/claude.sh --trust DIR --trust-only`) is PROVEN on Claude Code 2.1.327: lanes stuck at the trust dialog launched cleanly after it. The launcher fails loud (`FAIL ... workspace-trust dialog`) if a pane still sits at that dialog.

@@ -12,6 +12,10 @@ FC_HUMAN=${FLEET_HUMAN:-the human}
 FC_DESK=${FLEET_DECIDE:-DECIDE}
 FC_ORCH=${FLEET_ROUTE:-ROUTE}
 FC_TMP=""
+# one id per install run (a child installer inherits it): every backup this run makes carries it, so each file is
+# backed up once, before its first edit, even when the run crosses a second boundary, and two runs in the same second
+# never share a backup name (the pid tells them apart).
+if [ -z "${FC_RUN_ID:-}" ]; then FC_RUN_ID=$(date +%Y%m%d%H%M%S)-$$; export FC_RUN_ID; fi
 FC_LINK=0       # --link: symlink kit skill dirs instead of copying them (issue #81)
 FC_ALLOW_GIT=0  # --allow-git-dir: write into a dir inside a git work tree anyway (issues #81, #80)
 FC_GITIGNORE=0  # --gitignore: append the kit's paths to that repo's .gitignore (implies --allow-git-dir)
@@ -42,9 +46,9 @@ fc_commit() {
     fc_say "would write: $label ($target)"; rm -f "$tmp"; return 0
   fi
   mkdir -p "$(dirname "$target")"
-  # one backup per second: several edits to one file in a run keep the pre-run copy, not an intermediate one
+  # one backup per run: several edits to one file in a run keep the pre-run copy, not an intermediate one
   local bak
-  bak=$target.fleet-bak.$(date +%Y%m%d%H%M%S)
+  bak=$target.fleet-bak.$FC_RUN_ID
   if [ "$FC_NO_BAK" != 1 ] && [ -f "$target" ] && [ ! -e "$bak" ]; then cp -p "$target" "$bak"; fi
   if [ -L "$target" ]; then
     cat "$tmp" > "$target"  # a symlinked file (dotfiles): write through the link, never replace it
@@ -265,7 +269,7 @@ fc_link_skill() {
     return 0
   fi
   if [ -e "$dst" ]; then
-    bdir=$(fc_state_dir)/install-backups/$(date +%Y%m%d%H%M%S)
+    bdir=$(fc_state_dir)/install-backups/$FC_RUN_ID
     local broot droot
     broot=$(fc_git_root "$bdir"); droot=$(fc_git_root "$dst")
     if [ -n "$broot" ] && [ "$broot" = "$droot" ]; then
@@ -365,7 +369,7 @@ fc_retire_role_files() {
     f=$dir/fleet-$r$suffix
     [ -e "$f" ] || continue
     if [ "$FC_DRY" = 1 ]; then fc_say "would retire: stale $label fleet-$r ($f)"; continue; fi
-    mv "$f" "$f.fleet-bak.$(date +%Y%m%d%H%M%S)"
+    mv "$f" "$f.fleet-bak.$FC_RUN_ID"
     fc_say "retired: stale $label fleet-$r ($f, renamed in v0.2.0)"
   done
 }
