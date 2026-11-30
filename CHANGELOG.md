@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.24.0 (2026-11-30)
 
 A rules scope. Until now the fleet rules (`AGENTS.fleet.md`) were installed into each CLI's home config, so every session on the machine loaded them, fleet lane or not. `lanes` scope keeps them out of plain sessions and gives them to fleet lanes only, with the role prompt.
 
