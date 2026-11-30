@@ -479,6 +479,11 @@ fleet doctor install [--json]   read-only; exit 0 clean, 1 findings, 2 bad usage
 ```
 `--json`: `{kit, version, ok, findings, items[]}`, item `{kind, name, path, verdict, finding, fix, detail}`. `kind` is skill | desk.sh | rules | import | bin | mcp | desk-goal. `verdict` is linked | copied | stale | edited | missing | foreign | ok | optional; `finding` is true for stale, edited, missing and foreign. A skill copy is `stale` when its blob set equals `skills/<name>/` at a `vX.Y.Z` tag of this checkout (`git ls-tree` against `git hash-object`, which writes nothing). Skills dirs: `~/.claude/skills` when `~/.claude` exists, and `${FLEET_AGY_HOME:-~/.gemini}/config/skills` when that config dir exists. Rules: `$FLEET_CONFIG_DIR/AGENTS.fleet.md` against an in-memory render of `rules/AGENTS.fleet.md` with `rules.env`, the same text `fc_render_rules` writes (tested). Bins: `${FLEET_PREFIX:-~/.local}/bin`. Goal: `$FLEET_DESK_GOAL`, else `$FLEET_STATE/desk.goal.json`.
 
+## install/common.sh flags (`--link`, `--allow-git-dir`, `--gitignore`, issue #81)
+
+- `--link`: each kit skill dir is installed as a symlink to `ROOT/skills/<name>`. An existing link into ROOT is `unchanged`; a symlink elsewhere is left alone with a WARN (copy mode does the same and never copies through it); a copied dir is moved to `$FLEET_STATE/install-backups/<YYYYmmddHHMMSS>/<name>` and then linked. If that backup dir would sit in the same git work tree as the skill, exit 1 and replace nothing.
+- Guard (`fc_guard_skills`, run first in install/claude.sh): when the skills dir is inside a git work tree, print `<dir>/<skill>` lines relative to the repo top and exit 1 before any write (bin links, `~/.claude.json` included), `--dry-run` too. `--allow-git-dir` continues; `--gitignore` (implies it) appends the missing lines to `<repo>/.gitignore` with no backup file in the repo. `~/.claude.json` is not checked.
+
 ## bin/fleet-update (`fleet update`, `tafk update`, v0.9.0)
 
 ```

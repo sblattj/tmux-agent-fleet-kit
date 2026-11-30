@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # install/claude.sh: install the fleet kit for Claude Code.
-#   - copies skills/* to ~/.claude/skills/
+#   - copies skills/* to ~/.claude/skills/ (--link: symlinks each skill dir to this checkout instead, so
+#     `fleet update` moves them with no reinstall; a copied dir is moved to a backup under $FLEET_STATE first)
 #   - renders rules/AGENTS.fleet.md to ~/.config/fleet/AGENTS.fleet.md and puts one @ import of it in
 #     ~/.claude/CLAUDE.md (between the fleet-rules markers; an old inline block is replaced in place)
 #   - installs no role files: roles are passed per launch (--settings and --append-system-prompt-file
@@ -12,6 +13,9 @@
 #   --mesh   also register the fleet-mesh MCP server (needed for mixed fleets: Claude lanes reaching Codex/OpenCode)
 #   --trust  mark DIR as trusted in ~/.claude.json (/goal needs a trusted workspace)
 #   --trust-only  with --trust: only mark the dir trusted, install nothing else
+#   --link   symlink the skills instead of copying them (issue #81)
+#   --allow-git-dir  write into ~/.claude even when it sits inside a git work tree (otherwise: exit 1, nothing
+#            written, and the .gitignore lines are printed); --gitignore also appends those lines to its .gitignore
 # Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
@@ -22,7 +26,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     --mesh) MESH=1; shift ;;
     --trust-only) TRUST_ONLY=1; shift ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -37,6 +41,7 @@ if [ "$TRUST_ONLY" = 1 ]; then
   fc_say "done: trusted $dir"; exit 0
 fi
 
+fc_guard_skills "$HOME/.claude/skills"  # issue #81: before any write
 fc_link_bins
 fc_copy_skills "$HOME/.claude/skills"
 fc_upsert_import "$HOME/.claude/CLAUDE.md"

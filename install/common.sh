@@ -12,6 +12,10 @@ FC_HUMAN=${FLEET_HUMAN:-the human}
 FC_DESK=${FLEET_DECIDE:-DECIDE}
 FC_ORCH=${FLEET_ROUTE:-ROUTE}
 FC_TMP=""
+FC_LINK=0       # --link: symlink kit skill dirs instead of copying them (issue #81)
+FC_ALLOW_GIT=0  # --allow-git-dir: write into a dir inside a git work tree anyway (issues #81, #80)
+FC_GITIGNORE=0  # --gitignore: append the kit's paths to that repo's .gitignore (implies --allow-git-dir)
+FC_NO_BAK=0     # set for one fc_commit call that must not leave a backup next to its target
 # Role files (roles/<role>.codex.toml, roles/<role>.opencode.json); override for tests.
 FC_ROLES_DIR=${FLEET_ROLES_DIR:-$FC_REPO/roles}
 
@@ -41,7 +45,7 @@ fc_commit() {
   # one backup per second: several edits to one file in a run keep the pre-run copy, not an intermediate one
   local bak
   bak=$target.fleet-bak.$(date +%Y%m%d%H%M%S)
-  if [ -f "$target" ] && [ ! -e "$bak" ]; then cp -p "$target" "$bak"; fi
+  if [ "$FC_NO_BAK" != 1 ] && [ -f "$target" ] && [ ! -e "$bak" ]; then cp -p "$target" "$bak"; fi
   if [ -L "$target" ]; then
     cat "$tmp" > "$target"  # a symlinked file (dotfiles): write through the link, never replace it
   else
@@ -195,13 +199,104 @@ fc_jq_edit() {
   fc_commit "$out" "$target" "$label"
 }
 
-# Copy every skills/<name>/ into $1/<name>/.
+# fc_phys <path>: the physical path of <path>, resolving its nearest existing parent (the rest may not exist yet).
+fc_phys() {
+  local p=$1 rest=""
+  while [ ! -d "$p" ] && [ "$p" != / ] && [ "$p" != . ]; do rest=/$(basename "$p")$rest; p=$(dirname "$p"); done
+  printf '%s%s' "$(cd "$p" && pwd -P)" "$rest"
+}
+
+# fc_git_root <path>: the top of the git work tree that holds <path> (or would hold it); empty when none or no git.
+fc_git_root() {
+  command -v git >/dev/null 2>&1 || return 0
+  local p
+  p=$(fc_phys "$1")
+  while [ ! -d "$p" ] && [ "$p" != / ]; do p=$(dirname "$p"); done
+  git -C "$p" rev-parse --show-toplevel 2>/dev/null </dev/null || true
+}
+
+# fc_gitignore_add <repo root> <lines file>: append the lines the repo's .gitignore lacks (no backup in the repo).
+fc_gitignore_add() {
+  local root=$1 lines=$2 gi out l add=""
+  gi=$root/.gitignore
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    if [ -f "$gi" ] && grep -qxF -- "$l" "$gi"; then continue; fi
+    add="$add$l
+"
+  done < "$lines"
+  if [ -z "$add" ]; then fc_say "unchanged: $gi already ignores the kit's paths"; return 0; fi
+  fc_mktemp; out=$FC_TMP
+  { [ ! -f "$gi" ] || cat "$gi"; printf '# tmux-agent-fleet-kit (fleet install)\n%s' "$add"; } > "$out"
+  FC_NO_BAK=1 fc_commit "$out" "$gi" ".gitignore lines for the kit's paths"
+}
+
+# fc_guard_skills <dest>: issue #81. Call before any write. When <dest> sits inside a git work tree, print the
+# .gitignore lines for the kit's skill paths; without --allow-git-dir (or --gitignore) stop with exit 1 so
+# nothing is written; with --gitignore append the lines to that repo's .gitignore.
+fc_guard_skills() {
+  local dest=$1 root pd rel d lines
+  root=$(fc_git_root "$dest"); [ -n "$root" ] || return 0
+  pd=$(fc_phys "$dest"); rel=${pd#"$root"/}
+  fc_mktemp; lines=$FC_TMP
+  for d in "$FC_REPO"/skills/*/; do [ -d "$d" ] && printf '%s/%s\n' "$rel" "$(basename "$d")" >> "$lines"; done
+  printf '%s is inside the git repo %s. These .gitignore lines keep the kit'"'"'s skills out of it:\n' "$dest" "$root" >&2
+  sed 's/^/  /' "$lines" >&2
+  if [ "$FC_ALLOW_GIT" != 1 ]; then
+    rm -f "$lines"
+    fc_die "refusing to write kit skills into the git repo $root (nothing written). Rerun with --allow-git-dir to write anyway, --gitignore to also append the lines above, or --link to link instead of copy"
+  fi
+  if [ "$FC_GITIGNORE" = 1 ]; then fc_gitignore_add "$root" "$lines"; fi
+  rm -f "$lines"
+}
+
+fc_state_dir() { printf '%s' "${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}"; }
+
+# fc_link_skill <kit skill dir> <dest>: issue #81 (--link). A link into this kit stays; a copied dir moves to a
+# backup outside any git repo it sits in, then becomes a link; a symlink to anything else is left alone.
+fc_link_skill() {
+  local src=$1 dst=$2 n bdir
+  n=$(basename "$dst")
+  if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
+    fc_say "unchanged: skill $n ($dst -> $src)"; return 0
+  fi
+  if [ -L "$dst" ]; then
+    fc_warn "$dst is a symlink to $(readlink "$dst"), not this kit; leaving it alone (remove it and rerun to link)"
+    return 0
+  fi
+  if [ -e "$dst" ]; then
+    bdir=$(fc_state_dir)/install-backups/$(date +%Y%m%d%H%M%S)
+    local broot droot
+    broot=$(fc_git_root "$bdir"); droot=$(fc_git_root "$dst")
+    if [ -n "$broot" ] && [ "$broot" = "$droot" ]; then
+      fc_die "the backup dir $bdir is inside the same git repo as $dst ($droot); set FLEET_STATE outside it and rerun (nothing replaced)"
+    fi
+    if [ "$FC_DRY" = 1 ]; then
+      fc_say "would move: copied skill $n ($dst) -> $bdir/$n, then link $dst -> $src"; return 0
+    fi
+    mkdir -p "$bdir"
+    mv "$dst" "$bdir/$n"
+    ln -s "$src" "$dst"
+    fc_say "linked: skill $n -> $src (the old copy is at $bdir/$n)"
+    return 0
+  fi
+  if [ "$FC_DRY" = 1 ]; then fc_say "would link: skill $n $dst -> $src"; return 0; fi
+  mkdir -p "$(dirname "$dst")"
+  ln -s "$src" "$dst"
+  fc_say "linked: skill $n $dst -> $src"
+}
+
+# Copy every skills/<name>/ into $1/<name>/ (--link: symlink it instead, issue #81).
 fc_copy_skills() {
   local dest=$1 d n
   for d in "$FC_REPO"/skills/*/; do
     [ -d "$d" ] || continue
     n=$(basename "$d")
-    if [ -d "$dest/$n" ] && diff -rq "$d" "$dest/$n" >/dev/null 2>&1; then
+    if [ "$FC_LINK" = 1 ]; then fc_link_skill "${d%/}" "$dest/$n"; continue; fi
+    if [ -L "$dest/$n" ] && [ "$(fc_phys "$dest/$n")" != "$(fc_phys "${d%/}")" ]; then
+      # never copy through a link into someone else's tree (a dotfiles fork of the skill, say)
+      fc_warn "$dest/$n is a symlink to $(readlink "$dest/$n"), not this kit; leaving it alone"
+    elif [ -d "$dest/$n" ] && diff -rq "$d" "$dest/$n" >/dev/null 2>&1; then
       fc_say "unchanged: skill $n ($dest/$n)"
     elif [ "$FC_DRY" = 1 ]; then
       fc_say "would copy: skill $n -> $dest/$n"
@@ -245,6 +340,9 @@ fc_common_flag() {
     --prefix) [ $# -ge 2 ] || fc_die "--prefix needs a directory"; FC_PREFIX=$2; FC_SHIFT=2 ;;
     --trust) [ $# -ge 2 ] || fc_die "--trust needs a directory"; FC_TRUST=$2; FC_SHIFT=2 ;;
     --no-desks) FC_DESKS=0; FC_SHIFT=1 ;;
+    --link) FC_LINK=1; FC_SHIFT=1 ;;
+    --allow-git-dir) FC_ALLOW_GIT=1; FC_SHIFT=1 ;;
+    --gitignore) FC_GITIGNORE=1; FC_ALLOW_GIT=1; FC_SHIFT=1 ;;
     *) return 1 ;;
   esac
   return 0

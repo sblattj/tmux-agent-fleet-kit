@@ -67,11 +67,14 @@ Common first steps: clone the repo, then run the installer for your CLI. Every i
 ```bash
 install/claude.sh --trust ~/work/project          # skills, one @ import of the fleet rules in ~/.claude/CLAUDE.md, bin symlinks, then fleet desks up
 install/claude.sh --mesh                          # optional: registers fleet-mesh user-wide; fleet launch already passes it per lane (--mcp-config)
+install/claude.sh --link                          # symlink the skills to this checkout instead of copying them, so fleet update moves them (#81)
 fleet desks up --dir ~/work/project              # the five desks (the installer already ran it; rerun for another --dir): deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN)
 fleet-goal new /tmp/lane-a.goal.json --goal "..." --report-to ROUTE
 fleet-goal condition /tmp/lane-a.goal.json --report-to ROUTE > /tmp/lane-a.cond.txt
 fleet launch --cli claude lane-a goal /tmp/lane-a.cond.txt
 ```
+
+`--link` turns each `~/.claude/skills/<name>` into a symlink to `skills/<name>` in this checkout. A link that already points here is left as is, a symlink to anything else (a fork in your dotfiles, say) is left alone with a warning, and a copied dir is moved to `$FLEET_STATE/install-backups/<ts>/` before it becomes a link. If `~/.claude` (or the dir holding it) is inside a git work tree, the installer stops before any write, exits 1, names the repo and prints the `.gitignore` lines that keep the kit's skills out of it. `--allow-git-dir` writes anyway, and `--gitignore` also appends those lines to that repo's `.gitignore`. `--dry-run` prints the same plan. `~/.claude.json` is not part of this check.
 
 ### Codex CLI
 ```bash
@@ -550,6 +553,7 @@ bash test/test_probe_opencode_tools.sh                     # OpenCode offers the
 bash test/test_goal.sh        # fleet-goal and the desk helper (incl. decisions log), with a broken-file control
 FLEET_LIVE_GOAL=1 bash test/test_goal_judge_live.sh   # the real /goal judge on the condition: 3 accepted gate-line forms pass on the first verdict, a gate line with a failing check is rejected
 bash test/test_installs.sh    # installers against a throwaway HOME with stubbed CLIs
+bash test/test_link.sh        # install --link, the git-tracked ~/.claude guard (--allow-git-dir, --gitignore), backups outside the repo, fleet update moving linked skills
 bash test/test_doctor.sh      # fleet doctor install: linked, copied, stale (older tag), edited, missing, foreign desk.sh, rules, read-only; the one desk.sh entry point
 bash test/test_update.sh      # fleet update / tafk update: current, newer, dirty, diverged, offline, detached, copied tree (local bare origin, file:// release fixtures)
 bash test/test_lifecycle.sh   # tick, park, reopen, handoff, cleanup (incl. side runs killed on park/stop, ORPHAN-SIDE) against stub CLIs and fixture transcripts
