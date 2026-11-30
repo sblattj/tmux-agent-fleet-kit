@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+A rules scope. Until now the fleet rules (`AGENTS.fleet.md`) were installed into each CLI's home config, so every session on the machine loaded them, fleet lane or not. `lanes` scope keeps them out of plain sessions and gives them to fleet lanes only, with the role prompt.
+
+### Added
+
+- `--rules-scope global|lanes` on every installer and on `fleet rules refresh`; `fleet rules scope` prints it. The scope is saved in `rules.env` (`FLEET_RULES_SCOPE`, which the environment can also set), so later installs and `fleet update` keep it. `global` is the default and behaves as before. Fixes #94.
+- In `lanes` scope:
+  - Claude Code: no `~/.claude/CLAUDE.md` import; an existing import or older inline block is taken out (a symlinked or git-tracked CLAUDE.md gets a WARN naming what to remove). `fleet launch` writes `launch/<name>.role.md`, the role text followed by the rendered rules, and passes that one file to `--append-system-prompt-file`, since Claude keeps only the last of two such flags. Workers, desks, reopens and `fleet restore` all launch through it. A missing rendered file gives a warning and the role text alone.
+  - Codex: no block in `$CODEX_HOME/AGENTS.md`; the rules are appended to `developer_instructions` in each `fleet-<role>.config.toml` profile (a launch-time `-c developer_instructions=` would replace the profile's text). The edited profile is checked with `tomllib` where Python has it.
+  - OpenCode: no `instructions` entry; each `fleet-<role>` agent's prompt points at `~/.config/fleet/lanes/<role>.md` (role text, then the rules).
+  - Kiro and Antigravity: no global steering copy or rule file; the rules follow the role text in each `fleet-<role>` agent. Only lanes started as those agents are covered; a plain Kiro or agy session in a lane window gets no rules in `lanes` scope.
+- `fleet rules refresh --rules-scope lanes|global` moves an installed layer between the scopes and re-renders the role prompts where they are installed. Back to `global` restores the Claude import, the Codex block and the OpenCode entry; rerun `install/kiro.sh` or `install/agy.sh` for their global files. A global-only install's role files are left alone by refresh and uninstall.
+- `fleet uninstall` in `lanes` scope also takes the rules back out of the role prompts and removes `~/.config/fleet/lanes/`.
+- `fleet doctor install`: in `lanes` scope the import row is `ok` with no import, and `stale` when CLAUDE.md, or a file it imports one level down, still loads the fleet rules.
+- `test/test_rules_scope.sh`.
+
 ## v0.23.0 (2026-11-30)
 
 `fleet restore` (`tafk restore`) brings a fleet back after a mass death. Before, that took a hand-written recovery script. Also: `fleet stop` now ends a CLI that ignored the pane's SIGHUP, and every lane's window script leaves a `fleet.log` line when it is signalled.

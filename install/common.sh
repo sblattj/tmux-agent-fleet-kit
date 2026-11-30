@@ -72,9 +72,26 @@ fc_esc() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
 # The kit's rules layer (issue #55): rules/AGENTS.fleet.md, rendered once per install to $FC_FLEET_MD (outside the
 # repo, placeholders filled), extends the home AGENTS.md. Claude imports it with one @ line, OpenCode lists it in
 # opencode.json instructions, Codex (no include) gets it merged into its AGENTS.md block, Kiro gets a steering copy.
+# That is the global scope; in lanes scope (issue #94) only the fleet role prompts carry it (see fc_lane_prompt).
 FC_FLEET_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
 FC_FLEET_MD=$FC_FLEET_DIR/AGENTS.fleet.md
 FC_RULES_SRC=$FC_REPO/rules/AGENTS.fleet.md
+FC_LANES_DIR=$FC_FLEET_DIR/lanes  # lanes scope: OpenCode agents' rendered prompts (role text + rules)
+
+# issue #94: the rules scope. global (the default): each CLI's home config loads the rules, so every session on the
+# machine sees them. lanes: no home config is touched; only fleet lanes get the rules, through their role prompt
+# (Claude per launch, Codex in the role profile, OpenCode, Kiro and agy in the fleet agent). FLEET_RULES_SCOPE or
+# --rules-scope win over the scope saved in rules.env.
+fc_saved_scope() {
+  [ -f "$FC_FLEET_DIR/rules.env" ] || return 0
+  sed -n 's/^FLEET_RULES_SCOPE=//p' "$FC_FLEET_DIR/rules.env" | tail -1
+}
+FC_RULES_SCOPE=${FLEET_RULES_SCOPE:-$(fc_saved_scope)}
+FC_RULES_SCOPE=${FC_RULES_SCOPE:-global}
+fc_check_scope() {
+  case $1 in global|lanes) ;; *) fc_die "rules scope must be global or lanes (got: $1)" ;; esac
+}
+fc_check_scope "$FC_RULES_SCOPE"
 
 # Render rules/AGENTS.fleet.md with the placeholder values into a temp file ($FC_TMP), no markers.
 fc_render_rules() {
@@ -98,7 +115,7 @@ fc_write_fleet_md() {
   fc_render_rules
   fc_commit "$FC_TMP" "$FC_FLEET_MD" "AGENTS.fleet.md (the fleet rules layer)"
   fc_mktemp
-  printf 'FLEET_HUMAN=%q\nFLEET_DECIDE=%q\nFLEET_ROUTE=%q\n' "$FC_HUMAN" "$FC_DESK" "$FC_ORCH" > "$FC_TMP"
+  printf 'FLEET_HUMAN=%q\nFLEET_DECIDE=%q\nFLEET_ROUTE=%q\nFLEET_RULES_SCOPE=%s\n' "$FC_HUMAN" "$FC_DESK" "$FC_ORCH" "$FC_RULES_SCOPE" > "$FC_TMP"
   fc_commit "$FC_TMP" "$FC_FLEET_DIR/rules.env" "fleet rules placeholder values"
 }
 
@@ -137,6 +154,30 @@ fc_upsert_block() {
 fc_upsert_rules() {
   fc_render_rules
   fc_upsert_block "$1" "$FC_TMP"
+}
+
+# fc_lane_prompt <roles/<role>.md>: the prompt text a fleet agent gets, into $FC_TMP. In lanes scope (issue #94) the
+# rendered rules follow the role text; in global scope it is the role text alone (the home config has the rules).
+fc_lane_prompt() {
+  local r
+  if [ "$FC_RULES_SCOPE" != lanes ]; then fc_mktemp; cat "$1" > "$FC_TMP"; return 0; fi
+  fc_render_rules; r=$FC_TMP
+  fc_mktemp
+  { cat "$1"; printf '\n'; cat "$r"; } > "$FC_TMP"
+  rm -f "$r"
+}
+
+# fc_claude_rules <CLAUDE.md>: the Claude side of the scope. global: the @ import (fc_claude_import); lanes: the
+# rendered file only, and any fleet import or block taken out (fc_claude_unimport), since fleet launch passes the
+# rules with the role prompt.
+fc_claude_rules() {
+  if [ "$FC_RULES_SCOPE" = lanes ]; then
+    fc_write_fleet_md
+    fc_claude_unimport "$1"
+    fc_say "rules scope lanes: Claude lanes get the rules per launch (--append-system-prompt-file), not from $1"
+  else
+    fc_claude_import "$1"
+  fi
 }
 
 # Import: one @ line inside the markers pointing at the rendered AGENTS.fleet.md (Claude Code). An old inline
@@ -232,9 +273,21 @@ fc_rm() {
 fc_opencode_rules() {
   local conf=$1
   fc_write_fleet_md
-  fc_jq_edit "$conf/opencode.json" "AGENTS.fleet.md in opencode.json instructions" --arg f "$FC_FLEET_MD" \
-    '.instructions = (((.instructions // []) | map(select(. != $f))) + [$f])'
+  if [ "$FC_RULES_SCOPE" = lanes ]; then  # issue #94: the fleet agents' prompts carry the rules instead
+    fc_opencode_unlist "$conf/opencode.json"
+  else
+    fc_jq_edit "$conf/opencode.json" "AGENTS.fleet.md in opencode.json instructions" --arg f "$FC_FLEET_MD" \
+      '.instructions = (((.instructions // []) | map(select(. != $f))) + [$f])'
+  fi
   fc_remove_block "$conf/AGENTS.md"
+}
+
+# fc_opencode_unlist <opencode.json>: take the rendered AGENTS.fleet.md out of its instructions, when it is there.
+fc_opencode_unlist() {
+  if [ -f "$1" ] && jq -e --arg f "$FC_FLEET_MD" '(.instructions // []) | index($f) != null' "$1" >/dev/null 2>&1; then
+    fc_jq_edit "$1" "AGENTS.fleet.md out of opencode.json instructions" --arg f "$FC_FLEET_MD" \
+      '.instructions |= map(select(. != $f)) | if .instructions == [] then del(.instructions) else . end'
+  fi
 }
 
 # Remove the fleet-rules block from $1 (and the blank line the append put before it). No block: unchanged.
@@ -419,6 +472,7 @@ fc_common_flag() {
     --link) FC_LINK=1; FC_SHIFT=1 ;;
     --allow-git-dir) FC_ALLOW_GIT=1; FC_SHIFT=1 ;;
     --gitignore) FC_GITIGNORE=1; FC_ALLOW_GIT=1; FC_SHIFT=1 ;;
+    --rules-scope) [ $# -ge 2 ] || fc_die "--rules-scope needs global or lanes"; fc_check_scope "$2"; FC_RULES_SCOPE=$2; FC_SHIFT=2 ;;
     *) return 1 ;;
   esac
   return 0
@@ -448,16 +502,55 @@ fc_retire_role_files() {
 
 # Write $CODEX_HOME/fleet-<role>.config.toml from each roles/<role>.codex.toml. Idempotent.
 fc_install_codex_roles() {
-  local home=${CODEX_HOME:-$HOME/.codex} f role found=0
+  local home=${CODEX_HOME:-$HOME/.codex} f role found=0 t
   fc_retire_role_files "$home" .config.toml "codex role profile"
   for f in "$FC_ROLES_DIR"/*.codex.toml; do
     [ -f "$f" ] || continue
     found=1
     role=$(basename "$f" .codex.toml)
-    fc_mktemp; cp "$f" "$FC_TMP"
-    fc_commit "$FC_TMP" "$home/fleet-$role.config.toml" "codex role profile fleet-$role"
+    fc_mktemp; t=$FC_TMP; cp "$f" "$t"
+    if [ "$FC_RULES_SCOPE" = lanes ]; then fc_codex_add_rules "$t" || fc_die "$f: no developer_instructions = \"\"\"...\"\"\" to add the fleet rules to"; fi
+    fc_commit "$t" "$home/fleet-$role.config.toml" "codex role profile fleet-$role"
   done
   if [ "$found" = 0 ]; then fc_say "no role profiles found in $FC_ROLES_DIR (roles/*.codex.toml); skipping"; fi
+}
+
+# fc_codex_add_rules <profile.toml>: issue #94, lanes scope. Append the rendered rules to the profile's
+# developer_instructions (a TOML multi-line basic string), in place. A launch-time -c developer_instructions= would
+# replace the profile's text, so the rules live in the profile. Backslashes and triple quotes are escaped.
+fc_codex_add_rules() {
+  local toml=$1 r out
+  fc_render_rules; r=$FC_TMP
+  fc_mktemp; out=$FC_TMP
+  python3 - "$toml" "$r" > "$out" <<'PY' || { rm -f "$r" "$out"; return 1; }
+import re, sys
+try:
+    import tomllib  # python 3.11+; without it the edit is made unchecked
+except ImportError:
+    tomllib = None
+src = open(sys.argv[1]).read()
+rules = open(sys.argv[2]).read()
+# the span of the developer_instructions value: a multi-line """...""" or a one-line "..." basic string
+m = re.search(r'^developer_instructions\s*=\s*("""(?:[^"\\]|\\.|"(?!""))*"""|"(?:[^"\\\n]|\\.)*")', src, re.M | re.S)
+if not m:
+    sys.exit(1)
+if tomllib:
+    old = tomllib.loads(src).get("developer_instructions")
+else:  # unescape the basic string by hand: strip the quotes and the first newline, undo \\ and \"
+    v = m.group(1)
+    old = (v[3:-3].removeprefix("\n") if v.startswith('"""') else v[1:-1])
+    old = re.sub(r'\\(.)', lambda x: {"n": "\n", "t": "\t"}.get(x.group(1), x.group(1)), old)
+if not isinstance(old, str):
+    sys.exit(1)
+want = old.rstrip("\n") + "\n\n" + rules.rstrip("\n") + "\n"
+esc = want.replace("\\", "\\\\").replace('"', '\\"')
+out = src[:m.start(1)] + '"""\n' + esc + '"""' + src[m.end(1):]
+if tomllib and tomllib.loads(out).get("developer_instructions") != want:
+    sys.exit(1)
+sys.stdout.write(out)
+PY
+  rm -f "$r"
+  cat "$out" > "$toml"; rm -f "$out"
 }
 
 # Merge each roles/<role>.opencode.json into .agent["fleet-<role>"] of $1 (opencode.json), rewriting
@@ -465,7 +558,7 @@ fc_install_codex_roles() {
 # (FC_RETIRED_ROLES), and fails when any {file:...} it writes, or any left on a fleet-* agent, is missing:
 # OpenCode rejects the whole config over one bad {file:} path, so every lane on it would exit 1.
 fc_install_opencode_roles() {
-  local target=$1 f role found=0 ref missing old
+  local target=$1 f role found=0 ref missing old pdir
   old=$(for r in $FC_RETIRED_ROLES; do printf '"fleet-%s",' "$r"; done); old="[${old%,}]"
   if [ -f "$target" ] && jq -e --argjson o "$old" '(.agent // {}) | keys | any(. as $k | $o | index($k))' "$target" >/dev/null 2>&1; then
     fc_jq_edit "$target" "retired opencode agents $(jq -r --argjson o "$old" '[(.agent // {}) | keys[] | select(. as $k | $o | index($k))] | join(", ")' "$target")" \
@@ -476,10 +569,16 @@ fc_install_opencode_roles() {
     found=1
     role=$(basename "$f" .opencode.json)
     jq -e . "$f" >/dev/null 2>&1 || fc_die "$f is not valid JSON"
+    pdir=$FC_ROLES_DIR
+    [ "$FC_RULES_SCOPE" != lanes ] || pdir=$FC_LANES_DIR  # issue #94: a rendered copy, role text + rules
     for ref in $(jq -r '.. | strings | scan("\\{file:\\./roles/([^}]+)\\}") | .[0]' "$f"); do
       [ -f "$FC_ROLES_DIR/$ref" ] || fc_die "$f points at {file:./roles/$ref}, but $FC_ROLES_DIR/$ref does not exist"
+      if [ "$FC_RULES_SCOPE" = lanes ]; then
+        fc_lane_prompt "$FC_ROLES_DIR/$ref"
+        fc_commit "$FC_TMP" "$FC_LANES_DIR/$ref" "opencode lane prompt $ref (role text + fleet rules)"
+      fi
     done
-    fc_jq_edit "$target" "opencode agent fleet-$role" --arg r "fleet-$role" --arg d "$FC_ROLES_DIR" \
+    fc_jq_edit "$target" "opencode agent fleet-$role" --arg r "fleet-$role" --arg d "$pdir" \
       --slurpfile a "$f" \
       '.agent[$r] = ($a[0] | walk(if type == "string" then (split("{file:./roles/") | join("{file:" + $d + "/")) else . end))'
   done
@@ -509,7 +608,7 @@ $missing"
 # fleet-probe sets includeMcpJson false, so it gets its servers here: the mesh (inbox) and the read-only
 # fleet-probe verbs (docs/design/four-desks.md 2.5).
 fc_install_kiro_roles() {
-  local dir=$1 f role found=0
+  local dir=$1 f role found=0 p
   fc_retire_role_files "$dir" .json "kiro agent"
   for f in "$FC_ROLES_DIR"/*.kiro.json; do
     [ -f "$f" ] || continue
@@ -517,11 +616,13 @@ fc_install_kiro_roles() {
     role=$(basename "$f" .kiro.json)
     jq -e . "$f" >/dev/null 2>&1 || fc_die "$f is not valid JSON"
     [ -f "$FC_ROLES_DIR/$role.md" ] || fc_die "missing $FC_ROLES_DIR/$role.md (prompt text for kiro agent fleet-$role)"
+    fc_lane_prompt "$FC_ROLES_DIR/$role.md"; p=$FC_TMP  # issue #94: + the rules in lanes scope
     fc_jq_edit "$dir/fleet-$role.json" "kiro agent fleet-$role" --arg n "fleet-$role" \
-      --rawfile p "$FC_ROLES_DIR/$role.md" --slurpfile a "$f" \
+      --rawfile p "$p" --slurpfile a "$f" \
       --arg m "$FC_REPO/lib/fleet_mesh.py" --arg q "$FC_REPO/lib/fleet_probe.py" \
       '$a[0] | .name = $n | .prompt = $p
        | if $n == "fleet-probe" then .mcpServers = {fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$q,"serve"]}} else . end'
+    rm -f "$p"
   done
   if [ "$found" = 0 ]; then fc_say "no role agents found in $FC_ROLES_DIR (roles/*.kiro.json); skipping"; fi
 }
@@ -530,7 +631,7 @@ fc_install_kiro_roles() {
 # inheritMcp) followed by the text of roles/<role>.md as the agent's system prompt. Idempotent.
 # The deny rules are not here: fleet launch passes roles/<role>.agy.json as the lane's --settings.
 fc_install_agy_roles() {
-  local dir=$1 f role found=0
+  local dir=$1 f role found=0 p
   fc_retire_role_files "$dir" .md "agy agent"
   for f in "$FC_ROLES_DIR"/*.agy.md; do
     [ -f "$f" ] || continue
@@ -538,8 +639,10 @@ fc_install_agy_roles() {
     role=$(basename "$f" .agy.md)
     [ -f "$FC_ROLES_DIR/$role.md" ] || fc_die "missing $FC_ROLES_DIR/$role.md (prompt text for agy agent fleet-$role)"
     head -1 "$f" | grep -qx -- '---' || fc_die "$f does not start with a --- frontmatter line"
+    fc_lane_prompt "$FC_ROLES_DIR/$role.md"; p=$FC_TMP  # issue #94: + the rules in lanes scope
     fc_mktemp
-    { cat "$f"; printf '\n'; cat "$FC_ROLES_DIR/$role.md"; } > "$FC_TMP"
+    { cat "$f"; printf '\n'; cat "$p"; } > "$FC_TMP"
+    rm -f "$p"
     fc_commit "$FC_TMP" "$dir/fleet-$role.md" "agy agent fleet-$role"
   done
   if [ "$found" = 0 ]; then fc_say "no role agents found in $FC_ROLES_DIR (roles/*.agy.md); skipping"; fi

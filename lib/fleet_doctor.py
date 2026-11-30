@@ -290,6 +290,44 @@ def rules_values(cfg):
     return vals
 
 
+def rules_scope(cfg):
+    """Issue #94: global (each CLI's home config loads the rules) or lanes (only fleet lanes, with the role prompt)."""
+    s = os.environ.get("FLEET_RULES_SCOPE") or ""
+    if not s:
+        try:
+            with open(os.path.join(cfg, "rules.env")) as f:
+                for line in f:
+                    k, _, v = line.strip().partition("=")
+                    if k == "FLEET_RULES_SCOPE" and v:
+                        s = " ".join(shlex.split(v))
+        except OSError:
+            pass
+    return s or "global"
+
+
+def claude_md_chain(cm):
+    """CLAUDE.md and the files it imports directly (one level of @ lines): [(path, text)]."""
+    out = []
+    try:
+        with open(cm) as f:
+            text = f.read()
+    except OSError:
+        return out
+    out.append((cm, text))
+    for l in text.splitlines():
+        l = l.strip()
+        if l.startswith("@") and len(l) > 1 and " " not in l:
+            p = os.path.expanduser(l[1:])
+            if not os.path.isabs(p):
+                p = os.path.join(os.path.dirname(os.path.realpath(cm)), p)
+            try:
+                with open(p) as f:
+                    out.append((p, f.read()))
+            except OSError:
+                pass
+    return out
+
+
 def render_rules(cfg):
     """The same text fc_render_rules (install/common.sh) writes, rendered in memory."""
     with open(os.path.join(ROOT, "rules", "AGENTS.fleet.md")) as f:
@@ -321,7 +359,20 @@ def check_rules():
             else:
                 items.append(item("rules", "AGENTS.fleet.md", md, "edited",
                                   "fleet rules refresh (edit rules/AGENTS.fleet.md in the kit, not this copy)"))
-    if os.path.isdir(os.path.join(home(), ".claude")):
+    if os.path.isdir(os.path.join(home(), ".claude")) and rules_scope(cfg) == "lanes":
+        # issue #94: no home import wanted; fleet launch passes the rules with each lane's role prompt
+        cm = os.path.join(home(), ".claude", "CLAUDE.md")
+        line = "@" + tilde(md)
+        left = [p for p, t in claude_md_chain(cm)
+                if "<!-- fleet-rules:begin -->" in t or line in [l.strip() for l in t.splitlines()]]
+        if left:
+            items.append(item("import", "CLAUDE.md fleet rules import", left[0], "stale",
+                              "remove the fleet-rules block or the line %s from %s" % (line, os.path.realpath(left[0])),
+                              "rules scope is lanes, but a home Claude file still loads the fleet rules"))
+        else:
+            items.append(item("import", "CLAUDE.md fleet rules import", cm, "ok",
+                              detail="rules scope lanes: fleet launch passes the rules per lane"))
+    elif os.path.isdir(os.path.join(home(), ".claude")):
         cm = os.path.join(home(), ".claude", "CLAUDE.md")
         line = "@" + tilde(md)
         text = ""

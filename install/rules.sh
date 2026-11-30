@@ -3,32 +3,43 @@
 #   refresh    re-render ~/.config/fleet/AGENTS.fleet.md from this kit with the names saved at install
 #              (rules.env), and refresh the copies that are merged rather than imported: the Codex block, the
 #              Kiro steering file and the Antigravity rule, each only where it is already installed
+#              Then the role prompts that carry the rules in lanes scope (issue #94) are re-rendered where they
+#              are installed: the Codex role profiles, the OpenCode fleet agents, the Kiro and agy fleet agents.
+#              --rules-scope lanes|global saves a new scope and moves the rules: lanes takes out the home-config
+#              copies (Claude import, Codex block, OpenCode instructions entry, Kiro steering, agy rule); global
+#              puts back the ones that refresh can (Codex block, OpenCode entry, Claude import) and says which
+#              installer to rerun for the rest
 #   uninstall  take the layer out: the Claude @ import and the Codex and OpenCode blocks (with their markers),
 #              the OpenCode instructions entry, the Kiro steering file, the Antigravity rule, then the rendered
 #              file and rules.env. The user's own text around a block is kept. Only the rules layer: skills,
-#              role agents, MCP entries and bin links stay.
+#              role agents, MCP entries and bin links stay (their prompts are re-rendered without the rules)
 #   path       print where the rendered file lives
+#   scope      print the rules scope (global or lanes)
 # Flags: --dry-run (print, change nothing)  --cli LIST (comma list of claude,codex,opencode,kiro,agy; default all)
 #        --allow-git-dir (edit ~/.claude/CLAUDE.md even when it is a symlink or inside a git repo; issue #80)
+#        --rules-scope global|lanes (refresh only: save and apply a new scope; issue #94)
 set -eu
 cmd=${1:-}; [ $# -gt 0 ] && shift
 FLEET_CONFIG_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
 # the names the layer was installed with win over defaults; an explicit FLEET_* in the env wins over both
 if [ -f "$FLEET_CONFIG_DIR/rules.env" ]; then
-  _h=${FLEET_HUMAN-} _d=${FLEET_DECIDE-} _r=${FLEET_ROUTE-}
+  _h=${FLEET_HUMAN-} _d=${FLEET_DECIDE-} _r=${FLEET_ROUTE-} _s=${FLEET_RULES_SCOPE-}
   # shellcheck disable=SC1091
   . "$FLEET_CONFIG_DIR/rules.env"
   [ -z "$_h" ] || FLEET_HUMAN=$_h; [ -z "$_d" ] || FLEET_DECIDE=$_d; [ -z "$_r" ] || FLEET_ROUTE=$_r
+  [ -z "$_s" ] || FLEET_RULES_SCOPE=$_s
 fi
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
 CLIS=claude,codex,opencode,kiro,agy
+OLD_SCOPE=$FC_RULES_SCOPE NEW_SCOPE=
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) FC_DRY=1; shift ;;
     --allow-git-dir) FC_ALLOW_GIT=1; shift ;;
     --cli) [ $# -ge 2 ] || fc_die "--cli needs a list"; CLIS=$2; shift 2 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    --rules-scope) [ $# -ge 2 ] || fc_die "--rules-scope needs global or lanes"; fc_check_scope "$2"; NEW_SCOPE=$2; shift 2 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -41,6 +52,27 @@ KIRO_STEER=${KIRO_HOME:-$HOME/.kiro}/steering/AGENTS.fleet.md
 AGY_RULE=${FLEET_AGY_HOME:-$HOME/.gemini}/config/rules/fleet-rules.md
 
 has_block() { [ -f "$1" ] && grep -q 'fleet-rules:begin' "$1"; }
+CODEX_HOME_DIR=${CODEX_HOME:-$HOME/.codex}
+KIRO_AGENTS=${KIRO_HOME:-$HOME/.kiro}/agents
+AGY_AGENTS=${FLEET_AGY_HOME:-$HOME/.gemini}/config/agents
+some() { local f; for f in "$@"; do [ -e "$f" ] && return 0; done; return 1; }
+oc_agents() { [ -f "$OC/opencode.json" ] && jq -e '(.agent // {}) | keys | any(startswith("fleet-"))' "$OC/opencode.json" >/dev/null 2>&1; }
+
+# issue #94: the role prompts that carry the rules in lanes scope, re-rendered where a CLI's fleet roles are installed
+# (in global scope this writes them without the rules, so a move back to global cleans them up)
+roles_refresh() {
+  # only when lanes scope is involved (now or before): a global-only install keeps its role files untouched
+  [ "$FC_RULES_SCOPE" = lanes ] || [ "$OLD_SCOPE" = lanes ] || return 0
+  if want codex && some "$CODEX_HOME_DIR"/fleet-*.config.toml; then fc_install_codex_roles; fi
+  if want opencode && oc_agents; then fc_install_opencode_roles "$OC/opencode.json"; fi
+  if want kiro && some "$KIRO_AGENTS"/fleet-*.json; then fc_install_kiro_roles "$KIRO_AGENTS"; fi
+  if want agy && some "$AGY_AGENTS"/fleet-*.md; then fc_install_agy_roles "$AGY_AGENTS"; fi
+  if [ "$FC_RULES_SCOPE" != lanes ] && [ -d "$FC_LANES_DIR" ] && { want opencode || ! oc_agents; }; then fc_rm_dir "$FC_LANES_DIR"; fi
+}
+fc_rm_dir() {
+  if [ "$FC_DRY" = 1 ]; then fc_say "would remove: lanes-scope prompts ($1)"; return 0; fi
+  rm -rf "$1"; fc_say "removed: lanes-scope prompts ($1)"
+}
 
 agy_render() {
   local r
@@ -53,28 +85,47 @@ agy_render() {
 
 case $cmd in
   path) printf '%s\n' "$FC_FLEET_MD" ;;
+  scope) printf '%s\n' "$FC_RULES_SCOPE" ;;
   refresh)
-    if [ ! -f "$FC_FLEET_MD" ] && ! has_block "$CODEX_MD" && [ ! -f "$KIRO_STEER" ] && [ ! -f "$AGY_RULE" ]; then
-      fc_say "no fleet rules layer installed; nothing to refresh (run an installer)"; exit 0
+    if [ -z "$NEW_SCOPE" ] && [ ! -f "$FC_FLEET_MD" ] && ! has_block "$CODEX_MD" && [ ! -f "$KIRO_STEER" ] && [ ! -f "$AGY_RULE" ]; then
+      fc_say "no fleet rules layer installed; nothing to refresh (run an installer, or: fleet rules refresh --rules-scope lanes)"; exit 0
     fi
+    [ -z "$NEW_SCOPE" ] || FC_RULES_SCOPE=$NEW_SCOPE
     fc_write_fleet_md
-    if want codex && has_block "$CODEX_MD"; then fc_upsert_rules "$CODEX_MD"; fi
-    if want kiro && [ -f "$KIRO_STEER" ]; then fc_render_rules; fc_commit "$FC_TMP" "$KIRO_STEER" "fleet rules (Kiro steering)"; fi
-    if want agy && [ -f "$AGY_RULE" ]; then agy_render; fi
-    fc_say "done: fleet rules refreshed ($FC_FLEET_MD)"
+    if [ "$FC_RULES_SCOPE" = lanes ]; then
+      # issue #94: no home config keeps a copy; each fleet lane gets the rules with its role prompt
+      if want claude; then fc_claude_unimport "$CLAUDE_MD"; fi
+      if want codex; then fc_remove_block "$CODEX_MD"; fi
+      if want opencode; then fc_opencode_unlist "$OC/opencode.json"; fi
+      if want kiro; then fc_rm "$KIRO_STEER" "fleet rules (Kiro steering; rules scope lanes)"; fi
+      if want agy; then fc_rm "$AGY_RULE" "fleet rules (agy global rule; rules scope lanes)"; fi
+    else
+      if [ "$OLD_SCOPE" = lanes ]; then  # back to global: put back what refresh can
+        if want claude; then fc_claude_import "$CLAUDE_MD"; fi
+        if want codex && some "$CODEX_HOME_DIR"/fleet-*.config.toml; then fc_upsert_rules "$CODEX_MD"; fi
+        if want opencode && oc_agents; then fc_opencode_rules "$OC"; fi
+        if { want kiro && some "$KIRO_AGENTS"/fleet-*.json; } || { want agy && some "$AGY_AGENTS"/fleet-*.md; }; then
+          fc_say "note: rerun install/kiro.sh or install/agy.sh to put their global rule files back"
+        fi
+      else
+        if want codex && has_block "$CODEX_MD"; then fc_upsert_rules "$CODEX_MD"; fi
+        if want kiro && [ -f "$KIRO_STEER" ]; then fc_render_rules; fc_commit "$FC_TMP" "$KIRO_STEER" "fleet rules (Kiro steering)"; fi
+        if want agy && [ -f "$AGY_RULE" ]; then agy_render; fi
+      fi
+    fi
+    roles_refresh
+    fc_say "done: fleet rules refreshed ($FC_FLEET_MD, scope $FC_RULES_SCOPE)"
     ;;
   uninstall)
     if want claude; then fc_claude_unimport "$CLAUDE_MD"; fi  # issue #80: same rule as the install
     if want codex; then fc_remove_block "$CODEX_MD"; fi
     if want opencode; then
       fc_remove_block "$OC/AGENTS.md"
-      if [ -f "$OC/opencode.json" ] && jq -e --arg f "$FC_FLEET_MD" '(.instructions // []) | index($f) != null' "$OC/opencode.json" >/dev/null 2>&1; then
-        fc_jq_edit "$OC/opencode.json" "AGENTS.fleet.md out of opencode.json instructions" --arg f "$FC_FLEET_MD" \
-          '.instructions |= map(select(. != $f)) | if .instructions == [] then del(.instructions) else . end'
-      fi
+      fc_opencode_unlist "$OC/opencode.json"
     fi
     if want kiro; then fc_rm "$KIRO_STEER" "fleet rules (Kiro steering)"; fi
     if want agy; then fc_rm "$AGY_RULE" "fleet rules (agy global rule)"; fi
+    FC_RULES_SCOPE=global roles_refresh  # issue #94: role prompts lose the rules they carried in lanes scope
     if [ "$CLIS" = claude,codex,opencode,kiro,agy ]; then
       fc_rm "$FC_FLEET_MD" "AGENTS.fleet.md"
       fc_rm "$FLEET_CONFIG_DIR/rules.env" "fleet rules placeholder values"
@@ -83,5 +134,5 @@ case $cmd in
     fi
     fc_say "done: fleet rules layer removed ($CLIS)"
     ;;
-  *) fc_die "usage: fleet rules refresh|uninstall|path [--dry-run] [--cli LIST]" ;;
+  *) fc_die "usage: fleet rules refresh|uninstall|path|scope [--dry-run] [--cli LIST] [--rules-scope global|lanes]" ;;
 esac

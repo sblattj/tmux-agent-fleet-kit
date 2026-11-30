@@ -35,12 +35,17 @@ fc_guard_skills "$CFG/skills"  # issue #81: before any write (agy still copies, 
 fc_link_bins
 
 # rules: a file of our own (never upsert into config/AGENTS.md or GEMINI.md, which other tools may generate)
-fc_render_rules
-rules=$FC_TMP
-fc_mktemp
-{ printf -- '---\ntrigger: always_on\n---\n'; cat "$rules"; } > "$FC_TMP"
-rm -f "$rules"
-fc_commit "$FC_TMP" "$CFG/rules/fleet-rules.md" "fleet rules (agy global rule)"
+if [ "$FC_RULES_SCOPE" = lanes ]; then  # issue #94: the fleet agents carry the rules (fc_install_agy_roles)
+  fc_write_fleet_md
+  fc_rm "$CFG/rules/fleet-rules.md" "fleet rules (agy global rule; rules scope lanes)"
+else
+  fc_render_rules
+  rules=$FC_TMP
+  fc_mktemp
+  { printf -- '---\ntrigger: always_on\n---\n'; cat "$rules"; } > "$FC_TMP"
+  rm -f "$rules"
+  fc_commit "$FC_TMP" "$CFG/rules/fleet-rules.md" "fleet rules (agy global rule)"
+fi
 
 mesh_path="$FC_REPO/lib/fleet_mesh.py"
 mcp_ok() { jq -e --arg m "$mesh_path" '.mcpServers.fleet.command == "python3" and .mcpServers.fleet.args == [$m, "serve"]' "$CFG/mcp_config.json" >/dev/null 2>&1; }

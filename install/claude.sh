@@ -11,7 +11,9 @@
 #     skips it, and the plugin's cdp-toolkit server then downloads the pinned version on each start)
 #   - renders rules/AGENTS.fleet.md to ~/.config/fleet/AGENTS.fleet.md and puts one @ import of it in
 #     ~/.claude/CLAUDE.md (between the fleet-rules markers; an old inline block is replaced in place). A CLAUDE.md
-#     that is a symlink or sits in a git repo (dotfiles) is not touched: a WARN prints the line to add (issue #80)
+#     that is a symlink or sits in a git repo (dotfiles) is not touched: a WARN prints the line to add (issue #80).
+#     --rules-scope lanes (issue #94): no import; an existing fleet import is taken out (same symlink/git rule), and
+#     fleet launch passes the rules with each lane's role prompt, so only fleet lanes see them
 #   - installs no role files: roles are passed per launch (--settings and --append-system-prompt-file
 #     point at roles/<role>.claude.json and roles/<role>.md in this repo; lanes also get --plugin-dir <checkout>)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
@@ -24,6 +26,7 @@
 #   --no-cdp-toolkit  skip installing the pinned cdp-toolkit
 #   --allow-git-dir  let the installer edit a symlinked or git-tracked CLAUDE.md (without a backup in the repo), and
 #            run `claude plugin install` even when ~/.claude/settings.json is symlinked or git-tracked
+#   --rules-scope global|lanes  where the fleet rules load (default: the scope saved in rules.env, else global)
 #   --link   has no effect here any more: the plugin loads the skills from the checkout (agy still uses it)
 # Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
 set -eu
@@ -36,7 +39,7 @@ while [ $# -gt 0 ]; do
     --mesh) MESH=1; shift ;;
     --trust-only) TRUST_ONLY=1; shift ;;
     --no-cdp-toolkit) CDP=0; shift ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -131,7 +134,7 @@ if [ "$CDP" = 1 ]; then
   elif out=$("$FC_REPO/bin/fleet-cdp-toolkit" install 2>&1); then fc_say "$(printf '%s\n' "$out" | tail -1)"
   else fc_warn "fleet-cdp-toolkit install failed (the plugin's cdp-toolkit server downloads the pin on each start until it works): $(printf '%s\n' "$out" | tail -1)"; fi
 fi
-fc_claude_import "$HOME/.claude/CLAUDE.md"  # issue #80: a symlinked or git-tracked CLAUDE.md is left alone
+fc_claude_rules "$HOME/.claude/CLAUDE.md"  # issue #80: a symlinked or git-tracked CLAUDE.md is left alone; #94: lanes scope
 
 # issue #69: both keys live in the global config only (settings.json can't hold them). Read from the Claude Code
 # 2.1.332 bundle: the LSP dialog is skipped when `lspRecommendationDisabled === true` (its "Disable all LSP

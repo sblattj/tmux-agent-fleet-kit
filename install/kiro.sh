@@ -35,8 +35,12 @@ fc_jq_edit "$KH/settings/mcp.json" "fleet MCP in kiro mcp.json" --arg m "$mesh_p
 fc_install_kiro_roles "$KH/agents"
 
 fc_write_fleet_md
-fc_render_rules
-fc_commit "$FC_TMP" "$KH/steering/AGENTS.fleet.md" "fleet rules (Kiro steering)"
+if [ "$FC_RULES_SCOPE" = lanes ]; then  # issue #94: the fleet agents' inline prompts carry the rules
+  fc_rm "$KH/steering/AGENTS.fleet.md" "fleet rules (Kiro steering; rules scope lanes)"
+else
+  fc_render_rules
+  fc_commit "$FC_TMP" "$KH/steering/AGENTS.fleet.md" "fleet rules (Kiro steering)"
+fi
 if [ -f "$KH/steering/fleet-rules.md" ] && grep -q 'fleet-rules:begin' "$KH/steering/fleet-rules.md"; then
   fc_rm "$KH/steering/fleet-rules.md" "old fleet rules steering file"
 fi

@@ -53,7 +53,9 @@
 #                                                       release tarball; then refreshes the bin links and re-renders
 #                                                       the rules layer (bin/fleet-update)
 #   fleet install CLI [flags]                           run install/CLI.sh (claude|codex|opencode|kiro|agy)
-#   fleet rules refresh|uninstall|path [--dry-run] [--cli LIST]  the AGENTS.fleet.md rules layer (install/rules.sh)
+#   fleet rules refresh|uninstall|path|scope [--dry-run] [--cli LIST] [--rules-scope global|lanes]
+#                                                       the AGENTS.fleet.md rules layer (install/rules.sh); scope lanes
+#                                                       (issue #94): only fleet lanes load the rules, with the role prompt
 #   fleet uninstall [--dry-run] [--cli LIST]            same as fleet rules uninstall
 #   fleet doctor install [--json]                       read-only: how this kit is installed here (skills linked, copied,
 #                                                       stale, edited or missing; foreign desk.sh; rules; bins; MCP;
@@ -141,6 +143,14 @@ ROOT=$(cd "$BINDIR/.." && pwd -P)
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+FLEET_CONFIG_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
+# issue #94: where the fleet rules load. global (default): each CLI's home config; lanes: only fleet lanes, per launch.
+# FLEET_RULES_SCOPE wins over the scope saved in rules.env (fleet rules refresh --rules-scope lanes|global).
+rules_scope() {
+  local s=${FLEET_RULES_SCOPE:-}
+  if [ -z "$s" ] && [ -f "$FLEET_CONFIG_DIR/rules.env" ]; then s=$(sed -n 's/^FLEET_RULES_SCOPE=//p' "$FLEET_CONFIG_DIR/rules.env" | tail -1); fi
+  printf '%s' "${s:-global}"
+}
 tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
 LANE_MIN_INDEX=2 # tmux window indexes 0 and 1 are kept for deskA and deskB (bin/fleet-desks)
 lane_index() { # the first window index from LANE_MIN_INDEX that no window in $SESSION uses
@@ -467,7 +477,20 @@ cmd_launch() {
   case $cli in
     claude)
       [ -f "$rdir/$role.claude.json" ] || die "role file missing: $rdir/$role.claude.json"
-      rflags=" --settings $(printf '%q' "$rdir/$role.claude.json") --append-system-prompt-file $(printf '%q' "$rdir/$role.md")"
+      local rprompt=$rdir/$role.md
+      if [ "$(rules_scope)" = lanes ]; then
+        # issue #94: rules scope lanes. No home CLAUDE.md imports the fleet rules, so the lane gets them here, after
+        # its role text, in ONE file: claude keeps only the last --append-system-prompt-file when it is given twice.
+        # Rebuilt on every launch and resume, so a kit update or a rules refresh reaches the next start.
+        local fmd=$FLEET_CONFIG_DIR/AGENTS.fleet.md
+        if [ -f "$fmd" ]; then
+          rprompt=$ldir/$name.role.md
+          if [ "$dry" = 0 ]; then mkdir -p "$ldir"; { cat "$rdir/$role.md"; printf '\n'; cat "$fmd"; } > "$rprompt"; fi
+        else
+          printf 'warn: rules scope is lanes but %s is missing; %s starts without the fleet rules (run: fleet rules refresh --rules-scope lanes)\n' "$fmd" "$name" >&2
+        fi
+      fi
+      rflags=" --settings $(printf '%q' "$rdir/$role.claude.json") --append-system-prompt-file $(printf '%q' "$rprompt")"
       # fleet-mesh per launch: peer_inbox is every lane's mailbox; nothing is written to the user's Claude config
       if [ "$role" = probe ]; then # built-ins cut to read tools; MCP: only the mesh inbox and the fleet-probe verbs
         rflags="$rflags --tools Read,Grep,Glob,WebFetch --strict-mcp-config --mcp-config $(printf '%q' "$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" --arg p "$ROOT/lib/fleet_probe.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$p,"serve"]}}}')")"
@@ -1266,7 +1289,7 @@ case $sub in
     case $c in claude|codex|opencode|kiro|agy) ;; *) die "usage: fleet install claude|codex|opencode|kiro|agy [--dry-run] [--no-desks] ..." ;; esac
     shift; exec bash "$ROOT/install/$c.sh" "$@" ;;
   uninstall) exec bash "$ROOT/install/rules.sh" uninstall "$@" ;;  # take the rules layer out (AGENTS.fleet.md, issue #55)
-  rules) exec bash "$ROOT/install/rules.sh" "$@" ;;  # refresh|uninstall|path
+  rules) exec bash "$ROOT/install/rules.sh" "$@" ;;  # refresh|uninstall|path|scope
   version|--version)
     v=$(git -C "$ROOT" describe --tags --match 'v[0-9]*' 2>/dev/null || true)
     [ -n "$v" ] || { [ -f "$ROOT/VERSION" ] && v=v$(tr -d ' \n' < "$ROOT/VERSION"); }

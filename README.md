@@ -61,6 +61,26 @@ bash install/<cli>.sh --no-desks   # claude, codex, opencode, kiro or agy; --no-
 
 `fleet update` is enough only where the layer was installed before (v0.11.0 or later): it re-renders what's there and prints `no fleet rules layer installed` otherwise. On a machine that last installed an older kit, run the installers.
 
+### Rules scope: every session, or fleet lanes only
+
+The table above is the `global` scope, the default: every session of that CLI on the machine loads the fleet rules, fleet lane or not. To keep them out of your plain sessions, switch to the `lanes` scope:
+
+```bash
+fleet rules refresh --rules-scope lanes    # or pass --rules-scope lanes to any installer; fleet rules scope prints it
+```
+
+The scope is saved in `rules.env` (`FLEET_RULES_SCOPE`, which the environment can also set), so later installs and `fleet update` keep it. In `lanes` scope no home config carries the rules, and each fleet lane gets them with its role prompt instead:
+
+| CLI | lanes scope |
+|---|---|
+| Claude Code | no `CLAUDE.md` import (an existing import or older inline block is taken out; a symlinked or git-tracked file gets a WARN naming what to remove). `fleet launch` writes `$FLEET_STATE/launch/<name>.role.md`, the role text followed by the rendered rules, and passes that one file to `--append-system-prompt-file` (Claude keeps only the last of two such flags). Desks, workers and resumes all go through it. |
+| Codex | no block in `$CODEX_HOME/AGENTS.md`; the rules are appended to `developer_instructions` in each `fleet-<role>.config.toml` profile (a launch-time `-c developer_instructions=` would replace the profile's text) |
+| OpenCode | no `instructions` entry; each `fleet-<role>` agent's prompt points at `~/.config/fleet/lanes/<role>.md`, the role text followed by the rules |
+| Kiro | no steering copy; the rules follow the role text in each `fleet-<role>` agent's inline prompt |
+| Antigravity | no global rule file; the rules follow the role text in each `fleet-<role>` agent |
+
+Kiro and Antigravity lanes are covered only when they start as the kit's `fleet-<role>` agents; a plain Kiro or agy session started inside a lane window does not get the rules in `lanes` scope. `fleet rules refresh --rules-scope global` moves back: it restores the Claude import, the Codex block and the OpenCode entry and re-renders the role prompts without the rules; rerun `install/kiro.sh` or `install/agy.sh` for their global files. A running lane keeps the prompt it started with until it restarts. In `lanes` scope `fleet doctor install` says so on the import row and flags a fleet import left in `CLAUDE.md` (or a file it imports) in `lanes` scope.
+
 If a script outside the kit regenerates a CLI's home rules file (for example a dotfiles step that rebuilds `~/.codex/AGENTS.md` from your own AGENTS.md), the merged Codex block goes with it. Rerun `bash install/codex.sh --no-desks`, or have that script carry the `<!-- fleet-rules:begin/end -->` block over. The live probe catches this: Codex fails it until the block is back.
 
 ## Quick start
@@ -90,7 +110,7 @@ If `~/.claude/settings.json` is a symlink or sits inside a git work tree (a dotf
 
 The installer also installs the one pinned cdp-toolkit (`bin/fleet-cdp-toolkit install`, see `deps/cdp-toolkit.json`) unless you pass `--no-cdp-toolkit` or set `FLEET_CDP_INSTALL=0`.
 
-`~/.claude/CLAUDE.md` gets the same care. If it is a symlink (into a dotfiles repo, say) or sits inside a git work tree, the installer leaves it alone: no write and no backup file. It prints a WARN that names the repo, the file to edit and the one line to add (`@~/.config/fleet/AGENTS.fleet.md`). It also suggests a `*.local.md` the file already imports, or `~/.claude/CLAUDE.local.md`, to keep the line out of the repo. Once you have added the line by hand, the installer and `fleet doctor install` both see it. `fleet rules refresh` never edits CLAUDE.md, and `fleet uninstall` follows the same rule, printing the lines to remove. `--allow-git-dir` lets either one edit the file, with no backup next to it (git holds the old copy).
+`~/.claude/CLAUDE.md` gets the same care. If it is a symlink (into a dotfiles repo, say) or sits inside a git work tree, the installer leaves it alone: no write and no backup file. It prints a WARN that names the repo, the file to edit and the one line to add (`@~/.config/fleet/AGENTS.fleet.md`). It also suggests a `*.local.md` the file already imports, or `~/.claude/CLAUDE.local.md`, to keep the line out of the repo. Once you have added the line by hand, the installer and `fleet doctor install` both see it. A plain `fleet rules refresh` never edits CLAUDE.md. `fleet rules refresh --rules-scope lanes|global` and `fleet uninstall` follow the same rule, printing the lines to add or remove. `--allow-git-dir` lets either one edit the file, with no backup next to it (git holds the old copy).
 
 ### Codex CLI
 ```bash
@@ -143,7 +163,7 @@ tafk update                                       # move to the latest release, 
 - **Plugin.** `fleet@fleet-kit` in `~/.claude/settings.json` is `ok` (enabled, from this checkout), `missing` (not installed, or disabled) or `foreign` (from another checkout). Kit skills left in `~/.claude/skills` by an older install are `stale`, with the `rm` that removes them.
 - **Skills.** Each kit skill in the Antigravity config skills dir, when there is one, is `linked`, `copied` (same as this kit), `stale` (the same as an older `vX.Y.Z` release, which the line names), `edited` or `missing`. A copied kit with no `.git` has no older releases to compare against, so an old copy there reads as `edited`, with a note saying so.
 - **Foreign desk.sh.** Any other skill dir with a `desk.sh` of its own is flagged `foreign`: a session that loads that skill runs a different desk helper than the DECISIONS page.
-- **Rules.** The rendered `AGENTS.fleet.md` is compared with a fresh render that uses your `rules.env`. The `~/.claude/CLAUDE.md` import line is checked too.
+- **Rules.** The rendered `AGENTS.fleet.md` is compared with a fresh render that uses your `rules.env`. The `~/.claude/CLAUDE.md` import line is checked too; in `lanes` scope the check is the reverse, and a fleet import left in CLAUDE.md or a file it imports is `stale`.
 - **Bins and MCP.** The `fleet`, `fleet-goal` and `tafk` links, and the `fleet` MCP entry in `~/.claude.json` (optional: lanes get it from `fleet launch`).
 - **Desk goal file.** The desk goal file the page and the desk share.
 
@@ -604,6 +624,7 @@ bash test/test_probe_opencode_tools.sh                     # OpenCode offers the
 bash test/test_goal.sh        # fleet-goal and the desk helper (incl. decisions log), with a broken-file control
 FLEET_LIVE_GOAL=1 bash test/test_goal_judge_live.sh   # the real /goal judge on the condition: 3 accepted gate-line forms pass on the first verdict, a gate line with a failing check is rejected
 bash test/test_installs.sh    # installers against a throwaway HOME with stubbed CLIs
+bash test/test_rules_scope.sh # rules scope lanes: no home config loads the rules; Claude worker and desk launches, Codex profiles, OpenCode, Kiro and agy agents carry them; refresh back and forth; doctor; uninstall
 bash test/test_link.sh        # install --link (Antigravity), the git-tracked skills-dir guard (--allow-git-dir, --gitignore), backups outside the repo, fleet update moving linked skills
 bash test/test_plugin.sh      # the fleet plugin files, install/claude.sh's plugin step (managed settings.json, old skill copies, no or hung claude), the cdp pin step, skill names (FLEET_LIVE_PLUGIN=1: claude plugin validate and a live init)
 bash test/test_skill_local.sh # skill add-ons: fleet skills local/path, the role hook, FLEET_CONFIG_DIR, installs and update never touch them (FLEET_LIVE_SKILL_LOCAL=1: one live claude -p check)

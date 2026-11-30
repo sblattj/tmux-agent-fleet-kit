@@ -27,7 +27,11 @@ STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
 
 fc_link_bins
 fc_write_fleet_md
-fc_upsert_rules "$CXH/AGENTS.md"  # Codex has no include: the rendered rules are merged into the block
+if [ "$FC_RULES_SCOPE" = lanes ]; then  # issue #94: the role profiles carry the rules (fc_install_codex_roles)
+  fc_remove_block "$CXH/AGENTS.md"
+else
+  fc_upsert_rules "$CXH/AGENTS.md"  # Codex has no include: the rendered rules are merged into the block
+fi
 fc_install_codex_roles
 
 add_cmd="$CODEX_BIN mcp add fleet --env FLEET_STATE=$STATE -- python3 $FC_REPO/lib/fleet_mesh.py serve"
