@@ -4,9 +4,15 @@
 #   fleet-cdp-toolkit version        print the pinned version
 #   fleet-cdp-toolkit spec           print package@version (for npx / npm i)
 #   fleet-cdp-toolkit check          exit 0 when the pin is at least min_age_days old (by its "published"), else 1
-#   fleet-cdp-toolkit mcp [args...]  exec the MCP server (stdio by default): npx -y <package>@<version> args...
-#   fleet-cdp-toolkit cli [args...]  exec the cdp CLI: npx -y -p <package>@<version> cdp args...
-# Env: FLEET_CDP_PIN (another pin file; tests), FLEET_NOW (ISO UTC clock for check; tests).
+#   fleet-cdp-toolkit install        install the pinned version once into $FLEET_CDP_HOME/<version> (bun add, else
+#                                    npm install); a second run with the same version does nothing
+#   fleet-cdp-toolkit path           print the installed copy's dir, exit 1 when the pinned version is not installed
+#   fleet-cdp-toolkit mcp [args...]  exec the MCP server (stdio by default)
+#   fleet-cdp-toolkit cli [args...]  exec the cdp CLI
+# mcp and cli run the INSTALLED copy (no download per call), with bun when it is on PATH, else node. Only when the
+# pinned version is not installed do they fall back to `bunx`/`npx -y <package>@<version>`, with a note on stderr.
+# Env: FLEET_CDP_PIN (another pin file; tests), FLEET_NOW (ISO UTC clock for check; tests),
+#   FLEET_CDP_HOME (default ${FLEET_PREFIX:-$HOME/.local}/lib/fleet-cdp-toolkit), FLEET_CDP_RUNTIME (bun|node).
 set -euo pipefail
 here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd -P)
 PIN=${FLEET_CDP_PIN:-$here/../deps/cdp-toolkit.json}
@@ -33,10 +39,47 @@ elif what == "check":
     print("OK %s@%s is %.1f days old (needs %g)" % (pkg, ver, age, need))
 PY
 }
+CDP_HOME=${FLEET_CDP_HOME:-${FLEET_PREFIX:-$HOME/.local}/lib/fleet-cdp-toolkit}
+runtime() {
+  case ${FLEET_CDP_RUNTIME:-} in bun|node) echo "$FLEET_CDP_RUNTIME"; return ;; esac
+  if command -v bun >/dev/null 2>&1; then echo bun; else echo node; fi
+}
+# the installed copy for the pinned version: prints its package dir, exit 1 when absent or another version
+installed() {
+  local spec pkg ver dir
+  spec=$(read_pin spec); pkg=${spec%@*}; ver=${spec##*@}
+  dir=$CDP_HOME/$ver/node_modules/$pkg
+  [ -f "$dir/package.json" ] || return 1
+  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version",""))' "$dir/package.json" 2>/dev/null)" = "$ver" ] || return 1
+  printf '%s' "$dir"
+}
+# run one of the package's bins (by bin name) from the installed copy, else download-and-run with a note
+run_bin() {
+  local name=$1 dir rel spec rt; shift
+  spec=$(read_pin spec); rt=$(runtime)
+  if dir=$(installed); then
+    rel=$(python3 -c 'import json,sys; b=json.load(open(sys.argv[1])).get("bin",{}); print(b.get(sys.argv[2],"") if isinstance(b,dict) else "")' "$dir/package.json" "$name")
+    [ -n "$rel" ] && [ -f "$dir/$rel" ] || { echo "FAIL fleet-cdp-toolkit: $spec has no bin $name" >&2; exit 2; }
+    exec "$rt" "$dir/$rel" "$@"
+  fi
+  echo "fleet-cdp-toolkit: $spec is not installed under $CDP_HOME (run: fleet-cdp-toolkit install); downloading for this run" >&2
+  if [ "$rt" = bun ]; then exec bunx --bun -p "$spec" "$name" "$@"; fi
+  exec npx -y -p "$spec" "$name" "$@"
+}
 case ${1:-} in
   version|spec|check) read_pin "$1" ;;
-  mcp) shift; spec=$(read_pin spec); exec npx -y "$spec" "$@" ;;
-  cli) shift; spec=$(read_pin spec); exec npx -y -p "$spec" cdp "$@" ;;
-  -h|--help) sed -n '2,10p' "$0" ;;
-  *) sed -n '2,10p' "$0" >&2; exit 2 ;;
+  path) installed && echo ;;
+  install)
+    spec=$(read_pin spec); ver=${spec##*@}
+    if dir=$(installed); then echo "unchanged: $spec is installed at $dir"; exit 0; fi
+    mkdir -p "$CDP_HOME/$ver"
+    [ -f "$CDP_HOME/$ver/package.json" ] || printf '{"name":"fleet-cdp-toolkit-%s","private":true}\n' "$ver" > "$CDP_HOME/$ver/package.json"
+    if [ "$(runtime)" = bun ]; then (cd "$CDP_HOME/$ver" && bun add --exact "$spec" >&2)
+    else npm install --prefix "$CDP_HOME/$ver" --save-exact --no-fund --no-audit "$spec" >&2; fi
+    dir=$(installed) || { echo "FAIL fleet-cdp-toolkit: $spec did not install under $CDP_HOME/$ver" >&2; exit 1; }
+    echo "installed: $spec at $dir" ;;
+  mcp) shift; run_bin cdp-toolkit "$@" ;;
+  cli) shift; run_bin cdp "$@" ;;
+  -h|--help) sed -n '2,17p' "$0" ;;
+  *) sed -n '2,17p' "$0" >&2; exit 2 ;;
 esac
