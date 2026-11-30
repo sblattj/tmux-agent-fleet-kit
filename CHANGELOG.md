@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.22.0 (2026-11-30)
+
+`fleet auth restore git-host` can now bring a lapsed GitHub CLI login back with no human step. Before, it failed with "browser not configured; injector not configured", because the kit shipped no GitHub step command.
+
+Fixes #89.
+
+### Added
+
+- `bin/fleet-auth-githost`: a default browser and injector step for GitHub. `whoami` reads the account the human's CDP browser is signed in as. `confirm` approves a GitHub OAuth device code (gh's own client id) in that browser, only when it is signed in as the owner. `mint --fresh-profile --name github-{owner} --injector-mcp CMD` signs a throwaway headless profile in through the password injector's MCP server on stdio (`login`, then `fill_totp`), approves the device code there, and deletes the profile. The new token is probed with `GET /user` and stored without moving the active gh account: `gh auth login --with-token` on stdin for the active account, otherwise the keychain entry gh reads (written through `security -i` on stdin) plus the users map in hosts.yml, backed up first. The token and the device code are never printed. `check --probe-entry` confirms the injector entry exists for the owner and says whether it has a TOTP seed, reading metadata only (#89).
+- `fleet auth restore git-host --dry-run` (any role): resolves every step and prints it, and runs nothing (#89).
+- `docs/git-hosts.example.json` now shows the kit's own step.
+
+### Fixed
+
+- On a gh without `auth status --json` (gh 2.72 and older), the kit saw no gh accounts. Its check that a step did not move the active gh account compared "(none)" with "(none)" and could never fail, and with no `git-hosts.json` no account was checked at all. The kit now falls back to the plain text of `gh auth status`, reading only the "Logged in to H account U" and "Active account" lines and never a token line (#89).
+
 ## v0.21.0 (2026-11-30)
 
 A Claude lane in bypass mode no longer stops on Claude Code's rm safety prompt ("can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal", auto-blocked after 2 minutes) for a command such as a zsh `${(P)v}` loop or `rm -rf $(...)`.
