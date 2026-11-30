@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.21.0 (2026-11-30)
+
+A Claude lane in bypass mode no longer stops on Claude Code's rm safety prompt ("can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal", auto-blocked after 2 minutes) for a command such as a zsh `${(P)v}` loop or `rm -rf $(...)`.
+
+Fixes #88.
+
+### Fixed
+
+- The role fences for Claude lanes (no `fleet launch|park|stop|reopen` outside ROUTE, no Edit/Write and no `git commit|push` on the desks) were `permissions.deny` rules in `roles/<role>.claude.json`. In Claude Code 2.1.332, any deny or ask rule on Bash, Edit or Read turns off the dangerous-rm waiver that `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1` gives bypass mode, so every lane and desk could stop on the prompt. The fences now live in `roles/<role>.guard.json` and are enforced by `lib/fleet_role_guard.py`, a PreToolUse hook that only ever answers `deny` (a hook `ask` turns the waiver off too). `permissions.deny` keeps only `AskUserQuestion`. The probe role is unchanged, since its `--tools` list has no Bash. A lane started from the launcher's own script ran the `${(P)v}` command and `rm -rf $(echo dir)` with no prompt, and a desk was still denied Write (#88).
+
+### Added
+
+- `fleet_role_guard.py match <role> <tool> [<command>]` prints the guard's decision for one call, and `check <settings.json>...` lists the rules in Claude settings files that turn the waiver off (#88).
+- `fleet doctor install` checks the user and managed Claude settings that lanes inherit, and reports a rule that turns the waiver off as `blocks`, a finding (#88).
+
+### Upgrade
+
+- Running Claude lanes keep the old role file until they are relaunched or reopened. At startup, Claude prints "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS has no effect on dangerous rm commands" while the waiver is off.
+
 ## v0.20.0 (2026-11-30)
 
 `fleet launch` now gives each lane the MCP servers its role needs directly, over stdio, so a lane no longer depends on a shared MCP gateway or bridge that can be down while the backend itself is fine.
