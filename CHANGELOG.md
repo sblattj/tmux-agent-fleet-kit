@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.18.0 (2026-11-29)
+
+The kit is now a Claude Code plugin: its skills load as `fleet:<name>` from the checkout, so `fleet update` moves them and nothing is copied into `~/.claude/skills`. Installs leave a dotfiles-managed `CLAUDE.md` or `settings.json` alone and print the line or keys to add instead. A new BROWSE desk owns the browser, and `fleet doctor install` says what is out of date.
+
+Fixes #79, #80, #81, #82, #83, #84, #85.
+
+### Added
+
+- The Claude Code plugin `fleet` (marketplace `fleet-kit`): `.claude-plugin/`, `.mcp.json` (the fleet mesh and the pinned cdp-toolkit) and `hooks/hooks.json` (the skill add-on hook, outside lanes only). `install/claude.sh` runs `claude plugin marketplace add` and `claude plugin install fleet@fleet-kit`, each bounded by `FLEET_CLAUDE_CALL_TIMEOUT`. When `~/.claude/settings.json` is a symlink or sits in a git repo, it prints the two keys to add instead. It reports kit skills an older install left in `~/.claude/skills` and never deletes them. Lanes load the plugin with `--plugin-dir`. Skill invocations in the kit name `fleet:<name>` for Claude Code (#79).
+- One cdp-toolkit pin, `deps/cdp-toolkit.json` (3.7.0), and `bin/fleet-cdp-toolkit` (`version`, `spec`, `check`, `install`, `path`, `mcp`, `cli`). It installs the pin once and runs that installed copy. The Claude installer installs the pin unless given `--no-cdp-toolkit` or `FLEET_CDP_INSTALL=0` (#79).
+- `fleet doctor install [--json]` (read-only) reports each kit piece as linked, copied, stale (it names the older release), edited, missing or foreign. It covers the plugin, skills, a forked `desk.sh`, the rules render and import, bins, MCP and the desk goal file. The desk runs the one kit `desk.sh` through `fleet decisions desk <verb>` (#83).
+- `--link` installs skills as symlinks to the checkout (Antigravity; Claude Code uses the plugin). A git-tracked skills dir stops the installer before any write unless `--allow-git-dir` is given, and `--gitignore` appends the ignore lines (#81).
+- Per-skill local add-ons at `${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md`, read on top of the skill (the add-on wins). `fleet skills local|path` and a `PostToolUse` Skill hook read them (#82).
+- BROWSE, a sixth standing desk (deskB, under LEARN) that does the desks' browser tasks. `fleet browse` adds advisory claim and release over cdp-toolkit leases, a lease sweep on tick, park and stop, a reap of agent-made tabs, a relaunch lock with a TTL, and foreground jobs (#84).
+
+### Fixed
+
+- A `~/.claude/CLAUDE.md` that is a symlink or sits in a git work tree is never written by install, `fleet rules refresh` or uninstall. A WARN names the repo, the one `@` line to add and a `*.local.md`, and `--allow-git-dir` writes with no backup (#80).
+- An install backs each file up once, before its first edit, even when the run crosses a second boundary, and two runs in one second never share a backup (#85).
+
 ## v0.17.0 (2026-11-29)
 
 AUTH brings lapsed git-host tokens back on its own, rotates a leaked one in the safe order, checks every token and deploy-key secret, and signs the Claude CLI back in to the subscription after DECIDE's call.
