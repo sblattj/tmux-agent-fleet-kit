@@ -17,7 +17,26 @@ export FLEET_DIR=$T
 export FLEET_NO_DESKS=1  # issue #9: lanes here launch into a scratch fleet with no desks on purpose; desks tests opt back in
 export FLEET_CONFIG_DIR=$T/config  # issue #87: never read the host's mcp.json (direct MCP servers per role)
 mkdir -p "$FLEET_STATE"
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; rm -rf "$T"; }
+# issue #100: lane wrappers (launch/<name>.sh) outlive the server's SIGHUP since v0.23.0, and the stub CLI under
+# each sleeps 300 s; left running, they fail the next run's resume checks. run_procs lists every process whose
+# command line names this run's temp dir, plus all their descendants.
+run_procs() {
+  local all p kids
+  all=$(pgrep -f -- "$T/" 2>/dev/null | grep -vx "$$")
+  for p in $all; do
+    kids=$(pgrep -P "$p" 2>/dev/null)
+    while [ -n "$kids" ]; do all="$all $kids"; kids=$(for k in $kids; do pgrep -P "$k" 2>/dev/null; done); done
+  done
+  printf '%s\n' $all | grep . | sort -u
+}
+reap_run_procs() {
+  local pids; pids=$(run_procs)
+  [ -n "$pids" ] || return 0
+  kill -TERM $pids 2>/dev/null; sleep 1
+  pids=$(run_procs); [ -n "$pids" ] && kill -KILL $pids 2>/dev/null
+  return 0
+}
+cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs; rm -rf "$T"; }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
 
@@ -446,6 +465,12 @@ err=$(PATH="$T/tmuxshim:$PATH" "$FLEET" launch --no-proof --dir "$T" LNK96C prom
 t "a failed link: launch LNK96C still exits 0" test $rc -eq 0 || printf '    launcher said: %s\n' "$err"
 t "a failed link: stderr has a WARN naming the mirror session" bash -c 'printf "%s" "$1" | grep -q "^WARN could not link lane window @[0-9]* into tmux session mirror96"' _ "$err"
 t "a failed link: no FAIL line" bash -c '! printf "%s" "$1" | grep -q "^FAIL"' _ "$err"
+
+# ---- (11) issue #100: the cleanup leaves no process of this run behind
+tm kill-server >/dev/null 2>&1
+t "#100 control: lane processes outlive the tmux server" test -n "$(run_procs)"
+reap_run_procs
+t "#100: no process naming this run's temp dir is left after the reap" test -z "$(run_procs)"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi
