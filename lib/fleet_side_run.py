@@ -14,6 +14,7 @@ pid at the child, then waits. On exit it reads the status with WNOWAIT (the chil
 sees the pid gone before the exit code is in the row. A SIGTERM/SIGINT/SIGHUP to the supervisor goes to the child's
 process group.
 """
+import errno
 import json
 import os
 import signal
@@ -75,6 +76,77 @@ def _record(sid, code):
     side.update(sid, fill)
 
 
+def _load_darwin_waitid():
+    """libc waitid via ctypes for a Python without os.waitid (macOS system Python 3.9). None when unavailable.
+
+    Constants and layout from the macOS SDK: sys/wait.h (P_PID = 1, WEXITED 0x4, WNOWAIT 0x20) and
+    sys/signal.h (CLD_EXITED 1; struct __siginfo: si_signo, si_errno, si_code, pid_t si_pid, uid_t si_uid,
+    int si_status, void *si_addr, union sigval, long si_band, unsigned long __pad[7]).
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+
+        class SigInfo(ctypes.Structure):
+            _fields_ = [("si_signo", ctypes.c_int), ("si_errno", ctypes.c_int), ("si_code", ctypes.c_int),
+                        ("si_pid", ctypes.c_int), ("si_uid", ctypes.c_uint), ("si_status", ctypes.c_int),
+                        ("si_addr", ctypes.c_void_p), ("si_value", ctypes.c_void_p), ("si_band", ctypes.c_long),
+                        ("pad", ctypes.c_ulong * 7)]
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.waitid
+        fn.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.POINTER(SigInfo), ctypes.c_int]
+        fn.restype = ctypes.c_int
+    except (ImportError, OSError, AttributeError):
+        return None
+    p_pid, wexited, wnowait, cld_exited = 1, 0x4, 0x20, 1
+
+    def call(pid):
+        info = SigInfo()
+        if fn(p_pid, pid, ctypes.byref(info), wexited | wnowait) != 0:
+            err = ctypes.get_errno()
+            if err == errno.EINTR:
+                raise InterruptedError()
+            if err == errno.ECHILD:
+                raise ChildProcessError()
+            raise OSError(err, os.strerror(err))
+        return info.si_code == cld_exited, info.si_status
+    return call
+
+
+def wait_exit(pid):
+    """Wait for child `pid` to end. Returns (code, reaped): code is the exit status, or -signal for a signal death
+    (-SIGKILL when the child is already gone). reaped is False when the child is still a zombie (waitid with
+    WNOWAIT), so the caller can record first and reap after; True on the plain waitpid fallback."""
+    if hasattr(os, "waitid"):
+        def probe(pid):
+            info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            return info.si_code == os.CLD_EXITED, info.si_status
+    else:
+        probe = _load_darwin_waitid()
+    if probe is not None:
+        while True:
+            try:
+                exited, status = probe(pid)
+                return (status if exited else -status), False
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                return -signal.SIGKILL, False
+    while True:
+        try:
+            _, st = os.waitpid(pid, 0)
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return -signal.SIGKILL, True
+        if os.WIFEXITED(st):
+            return os.WEXITSTATUS(st), True
+        if os.WIFSIGNALED(st):
+            return -os.WTERMSIG(st), True
+        # stopped/continued report: keep waiting for the end
+
+
 def supervise():
     """Child of the CLI, in its own session. stdin: one JSON line {id, parent, log, result, cmd}; stdout: the pid."""
     req = json.loads(sys.stdin.readline() or "null")
@@ -119,28 +191,15 @@ def supervise():
     fd = os.open(os.devnull, os.O_RDWR)
     for n in (0, 1, 2):
         os.dup2(fd, n)
-    while True:
-        try:
-            info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
-            break
-        except InterruptedError:
-            continue
-        except ChildProcessError:
-            info = None
-            break
-    if info is None:
-        code = -signal.SIGKILL
-    elif info.si_code == os.CLD_EXITED:
-        code = info.si_status
-    else:
-        code = -info.si_status
+    code, reaped = wait_exit(pid)
     try:
         _record(sid, code)
     finally:
-        try:
-            os.waitpid(pid, 0)
-        except ChildProcessError:
-            pass
+        if not reaped:
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
     return 0
 
 

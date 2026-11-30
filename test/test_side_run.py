@@ -11,10 +11,12 @@ import shutil
 import subprocess
 import tempfile
 import time
+import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FLEET = os.path.join(ROOT, "bin", "fleet")
+sys.path.insert(0, os.path.join(ROOT, "lib"))
 HAS_WATCHER = os.path.exists(os.path.join(ROOT, "lib", "fleet_side_watch.py"))
 
 
@@ -229,6 +231,57 @@ class SideRunTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("FAIL no command", r.stderr)
         self.assertEqual(self._rows(), [])
+
+
+class WaitExitTest(unittest.TestCase):
+    """wait_exit() (issue #98): exit code, or -signal, on each way of waiting for the child."""
+
+    CASES = (("exit 0", 0), ("exit 3", 3), ("kill -TERM $$; sleep 5", -15))
+
+    def _check(self, expect_reaped):
+        import fleet_side_run as sr
+        for script, want in self.CASES:
+            child = subprocess.Popen(["sh", "-c", script])
+            code, reaped = sr.wait_exit(child.pid)
+            self.assertEqual((script, code, reaped), (script, want, expect_reaped))
+            if not reaped:  # still a zombie: the caller reaps after recording
+                os.waitpid(child.pid, 0)
+            child.returncode = 0  # already reaped here
+
+    def test_waitid_present(self):
+        if not hasattr(os, "waitid"):
+            self.skipTest("this Python has no os.waitid")
+        self._check(False)
+
+    def test_ctypes_path_without_os_waitid(self):
+        if sys.platform != "darwin":
+            self.skipTest("ctypes waitid path is macOS only")
+        import fleet_side_run as sr
+        if sr._load_darwin_waitid() is None:
+            self.fail("ctypes waitid did not load")
+        saved = getattr(os, "waitid", None)
+        if saved is not None:
+            delattr(os, "waitid")
+        try:
+            self.assertFalse(hasattr(os, "waitid"))
+            self._check(False)
+        finally:
+            if saved is not None:
+                os.waitid = saved
+
+    def test_waitpid_fallback(self):
+        import fleet_side_run as sr
+        saved = getattr(os, "waitid", None)
+        loader = sr._load_darwin_waitid
+        if saved is not None:
+            delattr(os, "waitid")
+        sr._load_darwin_waitid = lambda: None
+        try:
+            self._check(True)
+        finally:
+            sr._load_darwin_waitid = loader
+            if saved is not None:
+                os.waitid = saved
 
 
 if __name__ == "__main__":
