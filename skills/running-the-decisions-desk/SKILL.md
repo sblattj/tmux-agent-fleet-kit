@@ -9,7 +9,7 @@ One session (the desk, `$FLEET_DECIDE`, default DECIDE) is the only place the hu
 
 ## Setup
 - Desk goal file: `export FLEET_DESK_GOAL=<path>` (default `$FLEET_STATE/desk.goal.json`). Create it once: `fleet-goal new "$FLEET_DESK_GOAL" --goal "Run the decisions desk" --report-to ROUTE`.
-- The helper is `desk.sh` next to this file (`~/.claude/skills/running-the-decisions-desk/desk.sh` after install). It validates with `fleet-goal check` after every edit; set `FLEET_GOAL_BIN` if `fleet-goal` is not on PATH.
+- The helper is the kit's own `desk.sh`: run it as `fleet decisions desk <verb> ...` (every `desk.sh <verb>` below means that). It is the same file the DECISIONS page runs, on the same desk goal file, so the page and the desk never run two versions. Never run a `desk.sh` copied under a skills dir; `fleet decisions desk-path` prints the one to use, and `fleet doctor install` flags any other. It validates with `fleet-goal check` after every edit; set `FLEET_GOAL_BIN` if `fleet-goal` is not on PATH.
 
 ## Do this
 - Intake a lane call: `desk.sh take Q<n>` with the id `decision_open` gave it. It copies the call verbatim (same id, question, options) and refuses an id that isn't in `decisions.jsonl`. Never re-add a mesh call under a new id or rewrite its text or options; your own shorthand goes in the item's `short` field. A call that never went through `decision_open` (ROUTE relayed it in words): `desk.sh add - <from-session> "<question>" <from-session>`, which appends a `decisions.jsonl` row and prints the id it got.

@@ -8,7 +8,7 @@
 #   fleet launch [opts] <name> resume <session-id>      resume a saved session under the same name
 #   fleet ls                                            roster and liveness, one line per lane
 #   fleet attach                                        tmux attach to the fleet session
-#   fleet decisions serve|tui|pick|ask|find|report|refresh   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
+#   fleet decisions serve|tui|pick|ask|find|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
 #   fleet layout                                        print the tmux window/pane map
 #   fleet status-label [FORMAT|--reset]                 the fleet session's status-left: save FORMAT to $FLEET_STATE/status-label and apply it
 #                                                       (session scope, length auto-sized); --reset unsets it; no argument shows saved and live;
@@ -49,6 +49,9 @@
 #   fleet install CLI [flags]                           run install/CLI.sh (claude|codex|opencode|kiro|agy)
 #   fleet rules refresh|uninstall|path [--dry-run] [--cli LIST]  the AGENTS.fleet.md rules layer (install/rules.sh)
 #   fleet uninstall [--dry-run] [--cli LIST]            same as fleet rules uninstall
+#   fleet doctor install [--json]                       read-only: how this kit is installed here (skills linked, copied,
+#                                                       stale, edited or missing; foreign desk.sh; rules; bins; MCP;
+#                                                       the desk goal file). Exit 1 with findings (lib/fleet_doctor.py)
 #   fleet version                                       this kit's version (git describe, else the VERSION file)
 #
 # launch opts:
@@ -324,7 +327,7 @@ cmd_launch() {
       text=$(read_arg "$arg") ;;
     desk)
       if [ -n "$arg" ]; then text=$(read_arg "$arg")
-      else text="You are $name, the standing decisions desk for $HUMAN. Load the running-the-decisions-desk skill and run it. Never set a /goal."; fi
+      else text="You are $name, the standing decisions desk for $HUMAN. Load the running-the-decisions-desk skill and run it; its desk.sh is always: fleet decisions desk VERB, never a copy. Never set a /goal."; fi
       case $text in "/goal"*) die "desk sessions never start with /goal (a standing desk cannot meet one)" ;; esac ;;
     resume)
       [ -n "$arg" ] || die "resume needs a session id"
@@ -1112,7 +1115,8 @@ case $sub in
   layout) cmd_layout ;;
   status-label) cmd_status_label "$@" ;;
   stop) cmd_stop "$@" ;;
-  decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ask|find|report|refresh
+  decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ask|find|report|refresh|desk
+  doctor) exec python3 "$ROOT/lib/fleet_doctor.py" "$@" ;;  # fleet doctor install [--json] (issue #83), read-only
   app) exec python3 "$ROOT/lib/fleet_app.py" "$@" ;;
   ui) exec python3 "$ROOT/lib/fleet_ui.py" "$@" ;;  # the hub: one port, one token, a tab per desk + ROUTE board  # Fleet Desk (Mac app): urls|serve|notify|tunnel|build|open
   send)

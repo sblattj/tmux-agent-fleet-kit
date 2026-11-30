@@ -117,6 +117,16 @@ tafk update                                       # move to the latest release, 
 - **Links:** afterwards the symlinks in `${FLEET_PREFIX:-~/.local}/bin` that already point into this kit are refreshed, and `tafk` is added beside a `fleet` link that points here. Links that point anywhere else are left alone. It never reruns an installer and never touches tmux, so live desks and lanes keep running; they pick up the new code on their next `fleet` call.
 - Every network call is bounded by `FLEET_UPDATE_TIMEOUT` (default 20 seconds). `fleet version` prints the kit's version (`git describe`, else `VERSION`).
 
+`fleet update` never touches the skills the installers copied. To see what is out of date, run `fleet doctor install` (add `--json` for a machine-readable list). It's read-only, and it prints one line per installed piece:
+
+- **Skills.** Each kit skill in `~/.claude/skills`, and in the Antigravity config skills dir when there is one, is `linked`, `copied` (same as this kit), `stale` (the same as an older `vX.Y.Z` release, which the line names), `edited` or `missing`. A copied kit with no `.git` has no older releases to compare against, so an old copy there reads as `edited`, with a note saying so.
+- **Foreign desk.sh.** Any other skill dir with a `desk.sh` of its own is flagged `foreign`: a session that loads that skill runs a different desk helper than the DECISIONS page.
+- **Rules.** The rendered `AGENTS.fleet.md` is compared with a fresh render that uses your `rules.env`. The `~/.claude/CLAUDE.md` import line is checked too.
+- **Bins and MCP.** The `fleet`, `fleet-goal` and `tafk` links, and the `fleet` MCP entry in `~/.claude.json` (optional: lanes get it from `fleet launch`).
+- **Desk goal file.** The desk goal file the page and the desk share.
+
+Each finding names the file and the command that fixes it. Exit 0 means nothing needs fixing, 1 means there are findings.
+
 Try anything first with `fleet launch --dry-run ...` (prints the window script, first prompt and tmux command, touches nothing).
 
 ## Roles
@@ -215,7 +225,7 @@ ROUTE keeps the fleet small by parking lanes that are finished and bringing them
 ## Routing
 
 - Messages go through `fleet send` / `peer_send` (fleet-mesh). Delivery always appends to the target's inbox, then wakes the lane. When the target is parked or done, delivery first runs `fleet reopen <to>` (timeout 180 s, `$FLEET_BIN` or `bin/fleet`), re-reads the roster, and wakes as usual; the result says `reopened`. A failed reopen still leaves the inbox line and says so.
-- Decision answers go straight to the asker, not through ROUTE (the DECISIONS UI also sends ROUTE a copy; see below). Each answer (from `decision_answer` or `desk.sh answer`) is appended to `$FLEET_STATE/decisions-log.jsonl` as `{id, at, asker, verbatim, relayedTo}` (`decision_answer` adds `by`, the answering lane's `FLEET_NAME`), which ROUTE reads.
+- Decision answers go straight to the asker, not through ROUTE (the DECISIONS UI also sends ROUTE a copy; see below). Each answer (from `decision_answer` or `fleet decisions desk answer`) is appended to `$FLEET_STATE/decisions-log.jsonl` as `{id, at, asker, verbatim, relayedTo}` (`decision_answer` adds `by`, the answering lane's `FLEET_NAME`), which ROUTE reads.
 - New work, scope changes and launch or park requests go through ROUTE.
 
 ## Per-CLI matrix
@@ -540,6 +550,7 @@ bash test/test_probe_opencode_tools.sh                     # OpenCode offers the
 bash test/test_goal.sh        # fleet-goal and the desk helper (incl. decisions log), with a broken-file control
 FLEET_LIVE_GOAL=1 bash test/test_goal_judge_live.sh   # the real /goal judge on the condition: 3 accepted gate-line forms pass on the first verdict, a gate line with a failing check is rejected
 bash test/test_installs.sh    # installers against a throwaway HOME with stubbed CLIs
+bash test/test_doctor.sh      # fleet doctor install: linked, copied, stale (older tag), edited, missing, foreign desk.sh, rules, read-only; the one desk.sh entry point
 bash test/test_update.sh      # fleet update / tafk update: current, newer, dirty, diverged, offline, detached, copied tree (local bare origin, file:// release fixtures)
 bash test/test_lifecycle.sh   # tick, park, reopen, handoff, cleanup (incl. side runs killed on park/stop, ORPHAN-SIDE) against stub CLIs and fixture transcripts
 bash test/test_fleet.sh       # fleet launch (dry run + stub CLIs on a private tmux socket); run with FLEET_* unset

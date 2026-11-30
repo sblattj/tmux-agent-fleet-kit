@@ -470,7 +470,14 @@ fleet-goal condition <goal.json> [--report-to NAME] [--turns N]  prints a /goal 
 fleet-goal check <goal.json>     first line `OK` or `FAIL <path>: <why>`; exit 0/1
 ```
 `check` accepts `goal` as a string or an object with `title`/`objective`, phases with only an `id`, and the open-calls list as `openCalls` or the legacy `openForHuman` (one per file).
-Desk helper `skills/running-the-decisions-desk/desk.sh` uses `fleet-goal check` and field `openCalls`; on a file that already has `openForHuman` it reads and writes that key instead (never migrated in place, so readers that know only the legacy name keep working). `lib/fleet_decisions.py` reads the same way.
+Desk helper `skills/running-the-decisions-desk/desk.sh`, run as `fleet decisions desk <verb> [args]` (issue #83: the same file `lib/fleet_decisions.py` runs as `DESK_SH`, with `FLEET_DESK_GOAL` set from the page's `goal_path()`; `fleet decisions desk-path` prints it; never run a copy under a skills dir), uses `fleet-goal check` and field `openCalls`; on a file that already has `openForHuman` it reads and writes that key instead (never migrated in place, so readers that know only the legacy name keep working). `lib/fleet_decisions.py` reads the same way.
+
+## lib/fleet_doctor.py (`fleet doctor install`, issue #83)
+
+```
+fleet doctor install [--json]   read-only; exit 0 clean, 1 findings, 2 bad usage
+```
+`--json`: `{kit, version, ok, findings, items[]}`, item `{kind, name, path, verdict, finding, fix, detail}`. `kind` is skill | desk.sh | rules | import | bin | mcp | desk-goal. `verdict` is linked | copied | stale | edited | missing | foreign | ok | optional; `finding` is true for stale, edited, missing and foreign. A skill copy is `stale` when its blob set equals `skills/<name>/` at a `vX.Y.Z` tag of this checkout (`git ls-tree` against `git hash-object`, which writes nothing). Skills dirs: `~/.claude/skills` when `~/.claude` exists, and `${FLEET_AGY_HOME:-~/.gemini}/config/skills` when that config dir exists. Rules: `$FLEET_CONFIG_DIR/AGENTS.fleet.md` against an in-memory render of `rules/AGENTS.fleet.md` with `rules.env`, the same text `fc_render_rules` writes (tested). Bins: `${FLEET_PREFIX:-~/.local}/bin`. Goal: `$FLEET_DESK_GOAL`, else `$FLEET_STATE/desk.goal.json`.
 
 ## bin/fleet-update (`fleet update`, `tafk update`, v0.9.0)
 

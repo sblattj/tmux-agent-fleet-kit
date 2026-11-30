@@ -21,6 +21,10 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   lines become calls (ROUTE hears only after a yes)
   fleet decisions forward                                         settle task calls answered in the desk pane
   fleet decisions report <id> ok|fail [note]                      the asker says whether it acted on the answer
+  fleet decisions desk <verb> [args...]                         the desk helper (issue #83): runs the kit's own
+                                                                  skills/running-the-decisions-desk/desk.sh, the
+                                                                  same file this page runs; never an installed copy
+  fleet decisions desk-path                                       print that desk.sh path
   fleet decisions doctor [--apply] [--json]                       one store, one id (issue #58): calls open in one
                                                                   store only, desk items without a row; --apply
                                                                   reconciles after a backup (exit 1 = not clean)
@@ -1864,6 +1868,13 @@ def main(argv):
         sys.stdout.write(__doc__.split("\n\n", 1)[1])
         return 0 if args else 2
     cmd, rest = args[0], args[1:]
+    if cmd == "desk-path":  # issue #83: the one desk.sh the page and the desk both run
+        print(DESK_SH)
+        return 0
+    if cmd == "desk":  # issue #83: the desk runs this file, not a copy under a skills dir; same goal file as the page
+        env = dict(os.environ)
+        env["FLEET_DESK_GOAL"] = goal_path()
+        os.execvpe("bash", ["bash", DESK_SH] + rest, env)
     try:
         if cmd == "serve":
             port, bind, op = None, "127.0.0.1", False
