@@ -142,7 +142,9 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
   stdin). For any other account it never uses login followed by `gh auth switch`: it writes the token where gh keeps a
   non-active user (the keyring entry plus the users map in hosts.yml, backed up and parse-checked first), so
   `gh auth token --user O` returns it while the active account stays put, or it fails with a reason. The kit compares
-  the active account before and after and never runs `gh auth switch` itself.
+  the active account before and after and never runs `gh auth switch` itself. It reads the accounts from
+  `gh auth status --json hosts`, or from the plain text of `gh auth status` on a gh too old for `--json` (2.72 and
+  older), and in that case reads no token line.
 
 ### Rotating a leaked token: revoke first, mint after
 `fleet auth rotate git-host --host H --owner O [--whole-grant] [--ask A<n>]` (AUTH or the human) replaces a token that

@@ -505,14 +505,47 @@ def clean_env():
     return {k: v for k, v in os.environ.items() if k not in TOKEN_ENV}
 
 
+STATUS_LINE = re.compile(r"^\s*\S+\s+(Logged in to|Failed to log in to|Timeout trying to log in to)\s+(\S+)\s+account\s+(\S+)")
+ACTIVE_LINE = re.compile(r"^\s*-\s*Active account:\s*(true|false)\s*$")
+
+
+def parse_status_text(text):
+    """[{host, login, state, active}] from plain `gh auth status` (gh before `--json`, e.g. 2.72). Only the
+    "Logged in to H account U" and "Active account:" lines are read; token lines are skipped unread."""
+    out = []
+    for ln in (text or "").splitlines():
+        if re.match(r"^\s*-\s*Token", ln):
+            continue
+        m = STATUS_LINE.match(ln)
+        if m:
+            out.append({"host": m.group(2), "login": m.group(3), "active": False,
+                        "state": {"Logged in to": "success", "Failed to log in to": "error"}.get(m.group(1), "timeout")})
+            continue
+        m = ACTIVE_LINE.match(ln)
+        if m and out:
+            out[-1]["active"] = m.group(1) == "true"
+    return out
+
+
 def gh_accounts(host):
+    """The accounts gh holds for host: `gh auth status --json hosts`, or its plain text on a gh too old for --json."""
     try:
         p = subprocess.run([gh_bin(), "auth", "status", "--json", "hosts"], stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=clean_env(), timeout=20,
                            universal_newlines=True)
-        data = json.loads(p.stdout or "{}")
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        data = json.loads(p.stdout or "{}") if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
         return None
+    except ValueError:
+        data = None
+    if data is None:
+        try:
+            p = subprocess.run([gh_bin(), "auth", "status", "--hostname", host], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=clean_env(), timeout=30,
+                               universal_newlines=True)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return [a for a in parse_status_text(p.stdout) if a["host"] == host]
     return [a for a in (data.get("hosts") or {}).get(host) or [] if isinstance(a, dict)]
 
 

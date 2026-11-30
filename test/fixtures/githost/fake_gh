@@ -28,6 +28,32 @@ if args[:2] == ["auth", "token"]:
         sys.exit(1)
     sys.stdout.write(open(p).read().strip() + "\n")
     sys.exit(0)
+OLD = bool(os.environ.get("FAKE_GH_NO_JSON"))  # act like gh 2.72: no `auth status --json`, plain text only
+if OLD and args[:2] == ["auth", "status"] and "--json" in args:
+    sys.stderr.write("unknown flag: --json\n")
+    sys.exit(1)
+if OLD and args[:2] == ["auth", "status"]:
+    act_dir = os.path.join(D, "active")
+    hosts = {}
+    for n in sorted(os.listdir(os.path.join(D, "tokens"))):
+        host, user = n.split("__", 1)
+        hosts.setdefault(host, []).append((user, open(os.path.join(D, "tokens", n)).read().strip()))
+    for host, users in hosts.items():
+        if opt("--hostname") and host != opt("--hostname"):
+            continue
+        try:
+            act = open(os.path.join(act_dir, host)).read().strip()
+        except OSError:
+            act = ""
+        print(host)
+        for user, tok in users:
+            print("  \u2713 Logged in to %s account %s (keyring)" % (host, user))
+            print("  - Active account: %s" % ("true" if user == act else "false"))
+            print("  - Git operations protocol: https")
+            print("  - Token: %s%s" % (tok[:4], "*" * (len(tok) - 4)))
+            print("  - Token scopes: 'gist', 'read:org', 'repo'")
+            print()
+    sys.exit(0)
 if args[:2] == ["auth", "status"] and "--json" in args:
     try:
         states = json.load(open(os.path.join(D, "status.json")))

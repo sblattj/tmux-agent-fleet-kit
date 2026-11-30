@@ -290,6 +290,24 @@ class StepCase(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.cfg, "hosts.yml.fleet-bak")))
         self.assertFalse(S.ensure_user_in_hosts(HOST, "alice"), "a second add changed hosts.yml again")
 
+    def test_gh_without_status_json_still_finds_the_active_account(self):
+        os.environ["FAKE_GH_NO_JSON"] = "1"
+        self.assertEqual(S.gh_active(HOST), "bob")
+        r = S.device_flow(FakeTab(self.srv), HOST, "alice", "repo")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((self.active(), self.held("alice")), ("bob", self.srv.token))
+        self.assertIn("auth status --hostname github.com\n", self.calls())
+
+    def test_status_text_parser_reads_logins_and_active_and_skips_token_lines(self):
+        txt = ("github.com\n  \u2713 Logged in to github.com account alice (keyring)\n  - Active account: false\n"
+               "  - Token: gho_************\n\n  X Failed to log in to github.com account bob (keyring)\n"
+               "  - Active account: true\n  - Token: ghp_SHOULDNOTBEREAD\n\n"
+               "  X Timeout trying to log in to github.com account carol_x (keyring)\n  - Active account: false\n")
+        self.assertEqual(S.parse_status_text(txt), [
+            {"host": HOST, "login": "alice", "active": False, "state": "success"},
+            {"host": HOST, "login": "bob", "active": True, "state": "error"},
+            {"host": HOST, "login": "carol_x", "active": False, "state": "timeout"}])
+
     def test_a_failed_keychain_write_fails_the_step(self):
         os.environ["FAKE_SECURITY_FAIL"] = "1"
         with self.assertRaisesRegex(S.StepError, "keychain write exited 1"):

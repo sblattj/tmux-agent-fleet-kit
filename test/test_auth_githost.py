@@ -364,6 +364,25 @@ class GitHostCase(unittest.TestCase):
         self.assertFalse(any(c.startswith("auth switch") for c in self.gh_calls()))
         self.assertFalse(any("--show-token" in c for c in self.gh_calls()))
 
+    def test_gh_without_status_json_still_sees_the_active_account_move(self):
+        """gh 2.72 has no `auth status --json`: the kit reads the plain text, so the guard is not blind there."""
+        self.token("alice", alive=False)
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", FAKE_STEP_MODE="switch", FAKE_GH_NO_JSON="1")
+        self.assertEqual(rc, 1, out)
+        r = [x for x in self.rows("token-restore") if x["step"] == "injector"][0]
+        self.assertIn("moved the active gh account on github.com from bob to alice", r["note"])
+        self.assertTrue(any(c == "auth status" for c in self.gh_calls()), "the plain-text fallback never ran")
+        self.assert_no_token_anywhere()
+
+    def test_dry_run_on_gh_without_status_json_lists_the_account(self):
+        self.token("alice")
+        self.config(self.entry())
+        rc, out = self.run_fa("restore", "git-host", "--owner", "alice", "--dry-run", FAKE_GH_NO_JSON="1")
+        self.assertIn("alice is in gh's account list", out)
+        rc, out = self.run_fa("restore", "git-host", "--owner", "carol", "--dry-run", FAKE_GH_NO_JSON="1")
+        self.assertIn("carol is not in gh's account list", out)
+
     def test_step_that_prints_the_token_is_discarded(self):
         self.token("alice", alive=False)
         self.config(self.entry())
