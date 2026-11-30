@@ -41,7 +41,7 @@ Install renders `rules/AGENTS.fleet.md` once, with your desk names filled in, to
 
 | CLI | How it loads the rules |
 |---|---|
-| Claude Code | one line in `~/.claude/CLAUDE.md`, `@~/.config/fleet/AGENTS.fleet.md`, inside `<!-- fleet-rules:begin/end -->` markers placed after your own imports |
+| Claude Code | one line in `~/.claude/CLAUDE.md`, `@~/.config/fleet/AGENTS.fleet.md`, inside `<!-- fleet-rules:begin/end -->` markers placed after your own imports (a symlinked or git-tracked CLAUDE.md is not edited: the installer prints the line for you to add) |
 | OpenCode | the file's path in `opencode.json` `instructions` (your own entries stay first) |
 | Codex | no include exists, so the rendered text is merged into `$CODEX_HOME/AGENTS.md` between the markers |
 | Kiro | a copy at `steering/AGENTS.fleet.md` (Kiro loads every global steering `*.md`) |
@@ -75,6 +75,8 @@ fleet launch --cli claude lane-a goal /tmp/lane-a.cond.txt
 ```
 
 `--link` turns each `~/.claude/skills/<name>` into a symlink to `skills/<name>` in this checkout. A link that already points here is left as is, a symlink to anything else (a fork in your dotfiles, say) is left alone with a warning, and a copied dir is moved to `$FLEET_STATE/install-backups/<ts>/` before it becomes a link. If `~/.claude` (or the dir holding it) is inside a git work tree, the installer stops before any write, exits 1, names the repo and prints the `.gitignore` lines that keep the kit's skills out of it. `--allow-git-dir` writes anyway, and `--gitignore` also appends those lines to that repo's `.gitignore`. `--dry-run` prints the same plan. `~/.claude.json` is not part of this check.
+
+`~/.claude/CLAUDE.md` gets the same care. If it is a symlink (into a dotfiles repo, say) or sits inside a git work tree, the installer leaves it alone: no write and no backup file. It prints a WARN that names the repo, the file to edit and the one line to add (`@~/.config/fleet/AGENTS.fleet.md`). It also suggests a `*.local.md` the file already imports, or `~/.claude/CLAUDE.local.md`, to keep the line out of the repo. Once you have added the line by hand, the installer and `fleet doctor install` both see it. `fleet rules refresh` never edits CLAUDE.md, and `fleet uninstall` follows the same rule, printing the lines to remove. `--allow-git-dir` lets either one edit the file, with no backup next to it (git holds the old copy).
 
 ### Codex CLI
 ```bash
@@ -565,6 +567,7 @@ bash test/test_link.sh        # install --link, the git-tracked ~/.claude guard 
 bash test/test_skill_local.sh # skill add-ons: fleet skills local/path, the role hook, FLEET_CONFIG_DIR, installs and update never touch them (FLEET_LIVE_SKILL_LOCAL=1: one live claude -p check)
 bash test/test_cdp_pin.sh     # the one cdp-toolkit pin (deps/cdp-toolkit.json) and bin/fleet-cdp-toolkit (FLEET_LIVE_CDP_PIN=1: checks the registry, installs it into a scratch dir and runs it)
 bash test/test_backup_once.sh # one backup per file per install run, whatever the clock does (stub date)
+bash test/test_claude_md.sh   # a symlinked or git-tracked ~/.claude/CLAUDE.md: no write, no backup, the line to add (install, refresh, uninstall, doctor)
 bash test/test_doctor.sh      # fleet doctor install: linked, copied, stale (older tag), edited, missing, foreign desk.sh, rules, read-only; the one desk.sh entry point
 bash test/test_update.sh      # fleet update / tafk update: current, newer, dirty, diverged, offline, detached, copied tree (local bare origin, file:// release fixtures)
 bash test/test_lifecycle.sh   # tick, park, reopen, handoff, cleanup (incl. side runs killed on park/stop, ORPHAN-SIDE) against stub CLIs and fixture transcripts

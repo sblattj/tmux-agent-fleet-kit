@@ -80,6 +80,19 @@ def git(*args, inp=None):
     return p.stdout if p.returncode == 0 else None
 
 
+def git_root(path):
+    """The top of the git work tree holding path (its nearest existing dir), or "" (issue #80)."""
+    d = path
+    while d and not os.path.isdir(d):
+        d = os.path.dirname(d)
+    try:
+        p = subprocess.run(["git", "-C", d or "/", "rev-parse", "--show-toplevel"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
 _TAGS = None
 
 
@@ -254,7 +267,16 @@ def check_rules():
         if os.path.isfile(cm):
             with open(cm) as f:
                 text = f.read()
-        if "<!-- fleet-rules:begin -->" not in text:
+        # issue #80: a symlinked or git-tracked CLAUDE.md is the user's to edit; the one line may sit there bare
+        managed = os.path.islink(cm) or git_root(os.path.realpath(cm)) != ""
+        bare = line in [l.strip() for l in text.splitlines()]
+        if "<!-- fleet-rules:begin -->" not in text and bare:
+            items.append(item("import", "CLAUDE.md fleet rules import", cm, "ok", detail=line + " (added by hand)"))
+        elif "<!-- fleet-rules:begin -->" not in text and managed:
+            items.append(item("import", "CLAUDE.md fleet rules import", cm, "missing",
+                              "add the line %s to %s (the installer leaves a symlinked or git-tracked CLAUDE.md alone)"
+                              % (line, os.path.realpath(cm))))
+        elif "<!-- fleet-rules:begin -->" not in text:
             items.append(item("import", "CLAUDE.md fleet rules import", cm, "missing", "fleet install claude"))
         else:
             block = text.split("<!-- fleet-rules:begin -->", 1)[1].split("<!-- fleet-rules:end -->", 1)[0]

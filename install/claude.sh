@@ -3,7 +3,8 @@
 #   - copies skills/* to ~/.claude/skills/ (--link: symlinks each skill dir to this checkout instead, so
 #     `fleet update` moves them with no reinstall; a copied dir is moved to a backup under $FLEET_STATE first)
 #   - renders rules/AGENTS.fleet.md to ~/.config/fleet/AGENTS.fleet.md and puts one @ import of it in
-#     ~/.claude/CLAUDE.md (between the fleet-rules markers; an old inline block is replaced in place)
+#     ~/.claude/CLAUDE.md (between the fleet-rules markers; an old inline block is replaced in place). A CLAUDE.md
+#     that is a symlink or sits in a git repo (dotfiles) is not touched: a WARN prints the line to add (issue #80)
 #   - installs no role files: roles are passed per launch (--settings and --append-system-prompt-file
 #     point at roles/<role>.claude.json and roles/<role>.md in this repo)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
@@ -15,7 +16,8 @@
 #   --trust-only  with --trust: only mark the dir trusted, install nothing else
 #   --link   symlink the skills instead of copying them (issue #81)
 #   --allow-git-dir  write into ~/.claude even when it sits inside a git work tree (otherwise: exit 1, nothing
-#            written, and the .gitignore lines are printed); --gitignore also appends those lines to its .gitignore
+#            written, and the .gitignore lines are printed); --gitignore also appends those lines to its .gitignore.
+#            It also lets the installer edit a symlinked or git-tracked CLAUDE.md (without a backup in the repo)
 # Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
@@ -26,7 +28,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     --mesh) MESH=1; shift ;;
     --trust-only) TRUST_ONLY=1; shift ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -44,7 +46,7 @@ fi
 fc_guard_skills "$HOME/.claude/skills"  # issue #81: before any write
 fc_link_bins
 fc_copy_skills "$HOME/.claude/skills"
-fc_upsert_import "$HOME/.claude/CLAUDE.md"
+fc_claude_import "$HOME/.claude/CLAUDE.md"  # issue #80: a symlinked or git-tracked CLAUDE.md is left alone
 
 # issue #69: both keys live in the global config only (settings.json can't hold them). Read from the Claude Code
 # 2.1.332 bundle: the LSP dialog is skipped when `lspRecommendationDisabled === true` (its "Disable all LSP

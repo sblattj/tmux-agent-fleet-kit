@@ -148,6 +148,78 @@ fc_upsert_import() {
   fc_upsert_block "$1" "$FC_TMP"
 }
 
+# fc_link_target <symlink>: the file a chain of symlinks ends at (physical path; the last hop may not exist).
+fc_link_target() {
+  local f=$1 d t n=0
+  while [ -L "$f" ] && [ "$n" -lt 40 ]; do
+    d=$(cd "$(dirname "$f")" && pwd -P); t=$(readlink "$f")
+    case $t in /*) f=$t ;; *) f=$d/$t ;; esac
+    n=$((n + 1))
+  done
+  fc_phys "$f"
+}
+
+# fc_md_managed <file>: issue #80. Exit 0 when <file> belongs to something else: it is a symlink, or it sits inside a
+# git work tree (a dotfiles repo). Sets FC_MD_WHY (what it is), FC_MD_ROOT (the repo, or empty) and FC_MD_SRC (the
+# file to edit by hand: the link's physical target, else the file itself).
+fc_md_managed() {
+  local f=$1
+  FC_MD_WHY="" FC_MD_ROOT="" FC_MD_SRC=$f
+  if [ -L "$f" ]; then FC_MD_SRC=$(fc_link_target "$f"); FC_MD_WHY="a symlink to $FC_MD_SRC"; fi
+  FC_MD_ROOT=$(fc_git_root "$FC_MD_SRC")
+  if [ -n "$FC_MD_ROOT" ]; then FC_MD_WHY="${FC_MD_WHY:+$FC_MD_WHY, }inside the git repo $FC_MD_ROOT"; fi
+  [ -n "$FC_MD_WHY" ]
+}
+
+# fc_md_local_hint <file>: the *.local.md the user's file already imports (first @...local.md line), or empty.
+fc_md_local_hint() {
+  [ -f "$1" ] || return 0
+  sed -n 's/^[[:space:]]*@\([^[:space:]]*\.local\.md\)[[:space:]]*$/\1/p' "$1" | head -1
+}
+
+# fc_claude_import <CLAUDE.md>: issue #80. The one @ import of the rendered rules, unless CLAUDE.md is managed
+# (symlink or git): then nothing is written and no backup is made; a WARN names the repo, the exact line to add and
+# a *.local.md to put it in. --allow-git-dir writes anyway (without a backup inside the repo: git holds the old file).
+fc_claude_import() {
+  local md=$1 line hint
+  fc_write_fleet_md
+  line="@$(fc_tilde "$FC_FLEET_MD")"
+  if ! fc_md_managed "$md"; then fc_upsert_import "$md"; return 0; fi
+  if [ "$FC_ALLOW_GIT" = 1 ]; then
+    fc_warn "$md is $FC_MD_WHY; writing the import anyway (--allow-git-dir)"
+    FC_NO_BAK=1 fc_upsert_import "$md"; return 0
+  fi
+  if [ -f "$md" ] && grep -qxF -- "$line" "$md"; then fc_say "unchanged: $md already imports $line ($FC_MD_WHY)"; return 0; fi
+  hint=$(fc_md_local_hint "$md")
+  fc_warn "not touching $md: it is $FC_MD_WHY (nothing written, no backup)."
+  fc_warn "  add this one line to $FC_MD_SRC${FC_MD_ROOT:+ in the repo $FC_MD_ROOT}:"
+  fc_warn "    $line"
+  if [ -n "$hint" ]; then
+    fc_warn "  or, to keep it out of the repo, add it to $hint, which $md already imports"
+  else
+    fc_warn "  or, to keep it out of the repo, add it to ~/.claude/CLAUDE.local.md and import that once: @~/.claude/CLAUDE.local.md"
+  fi
+  fc_warn "  or rerun with --allow-git-dir to let the installer write it"
+}
+
+# fc_claude_unimport <CLAUDE.md>: issue #80. Take the fleet block out, under the same rule as fc_claude_import.
+fc_claude_unimport() {
+  local md=$1 line
+  line="@$(fc_tilde "$FC_FLEET_MD")"
+  if ! fc_md_managed "$md"; then fc_remove_block "$md"; return 0; fi
+  if [ "$FC_ALLOW_GIT" = 1 ]; then
+    fc_warn "$md is $FC_MD_WHY; removing the fleet block anyway (--allow-git-dir)"
+    FC_NO_BAK=1 fc_remove_block "$md"; return 0
+  fi
+  if [ ! -f "$md" ] || { ! grep -q 'fleet-rules:begin' "$md" && ! grep -qxF -- "$line" "$md"; }; then
+    fc_say "unchanged: no fleet import in $md"; return 0
+  fi
+  fc_warn "not touching $md: it is $FC_MD_WHY (nothing written, no backup)."
+  fc_warn "  remove the fleet-rules markers and this line from $FC_MD_SRC${FC_MD_ROOT:+ in the repo $FC_MD_ROOT}:"
+  fc_warn "    $line"
+  fc_warn "  or rerun with --allow-git-dir to let the uninstaller do it"
+}
+
 # Remove file $1 (label $2) when it exists; honors --dry-run.
 fc_rm() {
   [ -e "$1" ] || [ -L "$1" ] || return 0

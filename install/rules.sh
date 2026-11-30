@@ -9,6 +9,7 @@
 #              role agents, MCP entries and bin links stay.
 #   path       print where the rendered file lives
 # Flags: --dry-run (print, change nothing)  --cli LIST (comma list of claude,codex,opencode,kiro,agy; default all)
+#        --allow-git-dir (edit ~/.claude/CLAUDE.md even when it is a symlink or inside a git repo; issue #80)
 set -eu
 cmd=${1:-}; [ $# -gt 0 ] && shift
 FLEET_CONFIG_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
@@ -25,8 +26,9 @@ CLIS=claude,codex,opencode,kiro,agy
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) FC_DRY=1; shift ;;
+    --allow-git-dir) FC_ALLOW_GIT=1; shift ;;
     --cli) [ $# -ge 2 ] || fc_die "--cli needs a list"; CLIS=$2; shift 2 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -62,7 +64,7 @@ case $cmd in
     fc_say "done: fleet rules refreshed ($FC_FLEET_MD)"
     ;;
   uninstall)
-    if want claude; then fc_remove_block "$CLAUDE_MD"; fi
+    if want claude; then fc_claude_unimport "$CLAUDE_MD"; fi  # issue #80: same rule as the install
     if want codex; then fc_remove_block "$CODEX_MD"; fi
     if want opencode; then
       fc_remove_block "$OC/AGENTS.md"
