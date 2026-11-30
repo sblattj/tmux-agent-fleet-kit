@@ -10,7 +10,9 @@
     "Bash(fleet stop:*)",
     "Bash(tafk stop:*)",
     "Bash(fleet reopen:*)",
+    "Bash(fleet restore:*)",
     "Bash(tafk reopen:*)",
+    "Bash(tafk restore:*)",
     "Bash(git commit:*)",
     "Bash(git push:*)"
   ]

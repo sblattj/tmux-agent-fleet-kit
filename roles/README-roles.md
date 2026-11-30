@@ -23,7 +23,7 @@ against a real OpenCode install; JSON has no comments, so the caveat lives here.
 to the config, so the installer should rewrite it to an absolute path.
 
 Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings, except tools named in the goal's `keepTools` or `--keep-tools`. Only route, or an unset `FLEET_ROLE`
-(the human's own shell), may launch, park, stop or reopen lanes.
+(the human's own shell), may launch, park, stop, reopen or restore lanes.
 
 ## Note for the `watch` role (WATCH desk; replaces `listener`)
 

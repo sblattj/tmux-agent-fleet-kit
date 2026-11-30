@@ -15,7 +15,9 @@
       "fleet stop*": "deny",
       "tafk stop*": "deny",
       "fleet reopen*": "deny",
-      "tafk reopen*": "deny"
+      "fleet restore*": "deny",
+      "tafk reopen*": "deny",
+      "tafk restore*": "deny"
     }
   }
 }

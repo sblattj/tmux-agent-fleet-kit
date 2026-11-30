@@ -8,9 +8,19 @@
 #                                     an unconfirmed compact refuses to park (--no-compact skips the compact);
 #                                     before the pane goes, NAME's running side runs are killed (status=killed), or
 #                                     with --keep-sides left alive as status=orphan
-#   fleet reopen NAME [--fresh]       parked/done lane back: resume the same id, or --fresh from handoff/NAME.md
+#   fleet reopen NAME [--fresh] [--no-proof]   parked/done lane back: resume the same id, or --fresh from handoff/NAME.md;
+#                                     --no-proof is passed to fleet launch (tests with stub CLIs)
 #   fleet cleanup [--apply] [--kill-orphans]   dry run by default; --apply archives the roster, parks, marks
 #   fleet handoff NAME                write $FLEET_STATE/handoff/NAME.md (first line "Was: NAME") from the transcript
+#   fleet restore [--dry-run] [--no-proof]   bring a fleet back after a mass death (every lane SIGTERMed at once): write the
+#                                     missing or stale handoffs of dead desks, fleet desks up --resume --handoff (each
+#                                     desk resumes its own session id; one with no session starts fresh on its
+#                                     handoff), then each live worker whose goal is active and whose pane is
+#                                     dead is parked and reopened on its own session id. Parked, achieved, stopped and
+#                                     live lanes are left alone; a live pane whose recorded pid is gone is only
+#                                     reported. Idempotent (a roster restorePending marker finishes a half-done lane on
+#                                     a rerun); --dry-run prints the plan and writes nothing; ends with fleet ls;
+#                                     --no-proof goes to desks up and each reopen (tests with stub CLIs)
 #   fleet forget NAME [--force]       archive the roster row, inbox and cursor under archive/forgotten/NAME-<ts>/
 #                                     and drop the row; refuses a lane whose pane is alive unless --force
 #
@@ -1065,9 +1075,93 @@ def cmd_compactcount(args):
     print(compact_count(load_roster().get(args[0]) or {}))
 
 
+DESK_ROLES = ("route", "decide", "watch", "learn", "auth", "browse")
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (ValueError, TypeError, ProcessLookupError):
+        return False
+    except PermissionError:
+        return True
+
+
+def last_exit_lines():
+    """name -> the newest fleet.log line that says how its lane ended (wrapper signal, exit, stop, park)."""
+    out = {}
+    try:
+        lines = open(os.path.join(STATE, "log", "fleet.log"), errors="replace").read().splitlines()
+    except OSError:
+        return out
+    for l in lines:
+        p = l.split(" ", 3)
+        if len(p) < 3:
+            continue
+        rest = " ".join(p[2:])
+        if (rest.startswith("wrapper got SIG") or rest.startswith("exited rc=") or rest.startswith("stopped")
+                or rest.startswith("parked") or rest.startswith("started ")):
+            out[p[1]] = l
+    return out
+
+
+def cmd_restoreplan(args):
+    """One JSON object per roster row: what fleet restore does with it (action) and why (reason)."""
+    r = load_roster()
+    rc, out = tm("list-panes", "-a", "-F", "#{pane_id} #{pane_dead}")
+    act = {l.split()[0] for l in out.splitlines() if l.split()[1:] == ["0"]}  # remain-on-exit keeps dead panes listed
+    ends = last_exit_lines()
+    for name in sorted(r):
+        e = r[name] or {}
+        pane = e.get("pane") or ""
+        role = e.get("role") or "worker"
+        status = e.get("status") or "live"
+        alive = pane in act
+        # a pane id alone can lie (a restarted tmux server hands out %0, %1 ... again), but parking or relaunching
+        # over a live pane would kill it, so a live pane whose recorded CLI pid is gone is only reported
+        suspect = alive and bool(e.get("pid")) and not pid_alive(e.get("pid"))
+        gs, _ = goal_state(e)
+        pend = bool(e.get("restorePending"))
+        hf = os.path.join(STATE, "handoff", name + ".md")
+        if suspect:
+            action, why = "skip", "pane %s is live but its recorded pid %s is gone: check it by hand" % (pane, e.get("pid"))
+        elif role in DESK_ROLES:
+            if alive:
+                action, why = "skip", "desk live"
+            else:
+                action, why = "desk", "desk pane dead"
+        elif alive:
+            action, why = ("clear", "live again; restore marker cleared") if pend else ("skip", "live")
+        elif pend and status in ("parked", "done"):
+            action, why = "reopen", "parked by an earlier restore that did not finish"
+        elif status != "live":
+            action, why = "skip", "status " + status
+        elif role != "worker":
+            action, why = "skip", "role " + role
+        elif gs == "active":
+            action, why = "restore", "goal active, pane dead"
+        else:
+            action, why = "skip", "goal " + gs
+        need_handoff = False
+        if action == "desk":
+            # a handoff written before the desk's last words would hand on stale state: regenerate when missing or
+            # older than its transcript (claude); other CLIs only when missing
+            tf = claude_file(e.get("session_id")) if e.get("cli") == "claude" else None
+            if not os.path.isfile(hf) or os.path.getsize(hf) == 0:
+                need_handoff = True
+            elif tf and os.path.getmtime(tf) > os.path.getmtime(hf):
+                need_handoff = True
+        print(json.dumps({"name": name, "role": role, "status": status, "cli": e.get("cli"),
+                          "model": e.get("model") or "", "dir": e.get("dir") or "", "pane": pane,
+                          "alive": alive, "goalState": gs, "session_id": e.get("session_id"),
+                          "action": action, "reason": why, "handoff": need_handoff,
+                          "lastLog": ends.get(name, "")}))
+
+
 if __name__ == "__main__":
     {"tick": cmd_tick, "facts": cmd_facts, "scan": cmd_scan, "handoff": cmd_handoff,
-     "compactcount": cmd_compactcount}[sys.argv[1]](sys.argv[2:])
+     "compactcount": cmd_compactcount, "restoreplan": cmd_restoreplan}[sys.argv[1]](sys.argv[2:])
 PY
 
 pyh() { FLEET_KIT_LIB=$HERE/../lib python3 -I -c "$PYLIB" "$@"; }
@@ -1183,11 +1277,12 @@ PYM
 }
 
 cmd_reopen() {
-  local name= fresh=0 cli role dir sid status fb file model keep formsg=0
+  local name= fresh=0 cli role dir sid status fb file model keep formsg=0 noproof=
   while [ $# -gt 0 ]; do
     case $1 in
       --fresh) fresh=1; shift ;;
       --for-message) formsg=1; shift ;;  # a message delivery (fleet send, peer_send) from any sender, issue #64
+      --no-proof) noproof=--no-proof; shift ;;  # passed to fleet launch (tests with stub CLIs)
       -*) die "unknown flag $1" ;;
       *) name=$1; shift ;;
     esac
@@ -1211,6 +1306,7 @@ cmd_reopen() {
   set -- --cli "$cli"
   [ -z "$model" ] || set -- "$@" --model "$model"   # keep the lane's model; fleet launch would default claude to opus
   set -- "$@" --role "$role" --dir "$dir"
+  [ -z "$noproof" ] || set -- "$@" --no-proof
   # Keep the lane's tool set: a lane launched before the worker tool block has no blockedTools
   # in the roster and had every tool, so it keeps all of them.
   if [ "$(jq -r --arg n "$name" '.[$n] | has("blockedTools")' "$ROSTER" 2>/dev/null)" = true ]; then
@@ -1242,6 +1338,92 @@ cmd_reopen() {
   fi
   roster_merge "$name" '{"status":"live","parkedAt":null}'
   flog "$name reopened fresh=$fresh"
+}
+
+cmd_restore() {
+  local dry=0 np= plan fb n failed= desks ref dcli dmodel ddir rc
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --dry-run) dry=1; shift ;;
+      --no-proof) np=--no-proof; shift ;;  # passed to desks up and reopen (tests with stub CLIs)
+      *) die "unknown argument $1 (usage: fleet restore [--dry-run] [--no-proof])" ;;
+    esac
+  done
+  role_guard restore
+  # park, reopen and handoff run as their own processes: inside an if, bash turns errexit off, so a failed
+  # launch inside an in-process cmd_reopen would still mark the lane live
+  need jq; need python3
+  fb=${FLEET_BIN:-$HERE/fleet}
+  [ -s "$ROSTER" ] || { echo "(no lanes) nothing to restore"; return 0; }
+  plan=$(pyh restoreplan) || die "could not read $ROSTER to plan a restore"
+  [ "$dry" = 1 ] && echo "DRY RUN: nothing below is run or written"
+  echo "== plan (one line per roster row: name, action, why)"
+  printf '%s\n' "$plan" | jq -r '"\(.name)  \(.action)  \(.reason)" + (if .action != "skip" then "  [last log: \(if .lastLog == "" then "none" else .lastLog end)]" else "" end)'
+
+  echo "== handoffs (dead desks whose handoff is missing or older than the transcript)"
+  for n in $(printf '%s\n' "$plan" | jq -r 'select(.handoff) | .name'); do
+    if [ "$dry" = 1 ]; then echo "would run: fleet handoff $n"
+    else bash "$HERE/fleet-lifecycle" handoff "$n" || echo "WARN no handoff for $n; it starts on its plain brief"
+    fi
+  done
+
+  echo "== desks"
+  desks=$(printf '%s\n' "$plan" | jq -r 'select(.action == "desk") | .name' | tr '\n' ' ')
+  if [ -z "${desks// /}" ]; then
+    echo "every desk is live"
+  else
+    # the desks come back with the CLI, model and dir they ran with (ROUTE's row first), not the caller's, and each
+    # resumes its own session id (Q31b); the handoffs are the fallback for a desk with no session left to resume
+    ref=$(printf '%s\n' "$plan" | jq -s -c '([.[] | select(.name == "ROUTE")] + [.[] | select(.action == "desk")])[0]')
+    dcli=$(printf '%s' "$ref" | jq -r '.cli // "claude"'); dmodel=$(printf '%s' "$ref" | jq -r '.model // ""')
+    ddir=$(printf '%s' "$ref" | jq -r '.dir // ""')
+    set -- desks up --resume --handoff "$STATE/handoff" --cli "$dcli"
+    [ -z "$dmodel" ] || set -- "$@" --model "$dmodel"
+    [ -z "$ddir" ] || set -- "$@" --dir "$ddir"
+    [ -z "$np" ] || set -- "$@" "$np"
+    if [ "$dry" = 1 ]; then
+      echo "dead desks: $desks"
+      printf 'would run: fleet'; printf ' %q' "$@"; printf '\n'
+    else
+      mkdir -p "$STATE/handoff"
+      rc=0; FLEET_ROLE= "$fb" "$@" || rc=$?
+      if [ "$rc" != 0 ]; then
+        echo "FAIL desks up (rc=$rc): lanes not restored, since every reopen needs live desks"
+        "$fb" ls || true
+        flog "restore stopped: desks up failed rc=$rc"
+        die "restore incomplete: desks did not come up; fix that and rerun fleet restore (it is safe to rerun)"
+      fi
+    fi
+  fi
+
+  echo "== lanes (live worker, goal active, pane dead: park, then reopen on its own session id)"
+  for n in $(printf '%s\n' "$plan" | jq -r 'select(.action == "restore" or .action == "reopen" or .action == "clear") | .name'); do
+    case $(printf '%s\n' "$plan" | jq -r --arg n "$n" 'select(.name == $n) | .action') in
+      restore)
+        if [ "$dry" = 1 ]; then echo "would run: fleet park $n --no-compact; fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
+        # the marker makes a rerun finish a lane whose park worked but whose reopen did not
+        roster_merge "$n" '{"restorePending":true}'
+        if FLEET_ROLE= bash "$HERE/fleet-lifecycle" park "$n" --no-compact && FLEET_ROLE= bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
+          roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
+        else echo "FAIL $n not restored"; failed="$failed $n"
+        fi ;;
+      reopen)
+        if [ "$dry" = 1 ]; then echo "would run: fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
+        if FLEET_ROLE= bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
+          roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
+        else echo "FAIL $n not restored"; failed="$failed $n"
+        fi ;;
+      clear)
+        if [ "$dry" = 1 ]; then echo "would clear the restore marker of live $n"; else roster_merge "$n" '{"restorePending":null}'; fi ;;
+    esac
+  done
+
+  echo "== now"
+  "$fb" ls || true
+  [ "$dry" = 1 ] && return 0
+  flog "restore done${failed:+ failed:$failed}"
+  [ -z "$failed" ] || die "restore incomplete:$failed; rerun fleet restore (it retries what is left)"
+  echo "OK restore done"
 }
 
 cmd_forget() {
@@ -1343,6 +1525,7 @@ case $sub in
   cleanup) cmd_cleanup "$@" ;;
   handoff) cmd_handoff "$@" ;;
   forget) cmd_forget "$@" ;;
+  restore) cmd_restore "$@" ;;
   -h|--help|help) usage ;;
   *) usage ;;
 esac

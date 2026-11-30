@@ -8,7 +8,9 @@
       "command(fleet stop)",
       "command(tafk stop)",
       "command(fleet reopen)",
-      "command(tafk reopen)"
+      "command(fleet restore)",
+      "command(tafk reopen)",
+      "command(tafk restore)"
     ]
   }
 }

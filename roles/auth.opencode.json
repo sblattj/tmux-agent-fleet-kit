@@ -15,7 +15,9 @@
       "fleet stop*": "deny",
       "tafk stop*": "deny",
       "fleet reopen*": "deny",
+      "fleet restore*": "deny",
       "tafk reopen*": "deny",
+      "tafk restore*": "deny",
       "git commit*": "deny",
       "git push*": "deny"
     }

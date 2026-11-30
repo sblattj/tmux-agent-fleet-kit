@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+`fleet restore` (`tafk restore`) brings a fleet back after a mass death. Before, that took a hand-written recovery script. Also: `fleet stop` now ends a CLI that ignored the pane's SIGHUP, and every lane's window script leaves a `fleet.log` line when it is signalled.
+
+### Added
+
+- `fleet restore [--dry-run] [--no-proof]` (ROUTE or the human only), in this order:
+  - Writes missing or stale handoffs for the dead desks.
+  - Runs `fleet desks up --resume --handoff`. Each desk comes back with its own cli, model and dir and resumes its own session id. A desk with no session left to resume starts fresh on its handoff.
+  - Parks (`--no-compact`) and reopens each worker that was live with an active goal and now has a dead pane. It resumes on its own session id.
+  - Leaves parked, done, achieved, stopped and live lanes alone.
+  - Only reports a live pane whose recorded pid is gone, and never touches it.
+  - Shows each planned lane's last `fleet.log` line.
+  - `--dry-run` writes nothing.
+  - Safe to rerun: a `restorePending` roster marker finishes a lane that was parked but not reopened.
+  - Ends with `fleet ls` and exits nonzero if anything is left undone.
+  - Fixes #90.
+- The launch wrapper traps TERM and HUP and logs `NAME wrapper got SIGTERM` or `NAME wrapper got SIGHUP`. A lane killed together with its CLI (for example by a stray `pkill`) now leaves a line. Fixes #91.
+- `fleet reopen --no-proof` is passed through to `fleet launch` (tests with stub CLIs).
+- `restore` (`fleet restore`, `tafk restore`) is added to every non-ROUTE role's deny lists and role text.
+- `fleet desks up --resume`: each dead desk resumes its own roster session id, using its roster cli and model, instead of starting a new session. A desk with no session id, or a Claude desk whose transcript is gone, starts fresh as before. Part of #90.
+- `test/test_restore.sh`.
+
+### Fixed
+
+- `fleet stop` on a lane whose CLI ignored SIGHUP left that CLI alive. One example is Claude at its workspace-trust dialog. The next launch under that name then failed with "already live".
+  - `fleet stop` now records the pane's process tree and the roster pid before killing the pane.
+  - After `FLEET_STOP_WAIT` (5 s) it sends SIGTERM, then SIGKILL, to any of those pids that is still running the same command line. Fixes #92.
+
 ## v0.22.0 (2026-11-30)
 
 `fleet auth restore git-host` can now bring a lapsed GitHub CLI login back with no human step. Before, it failed with "browser not configured; injector not configured", because the kit shipped no GitHub step command.

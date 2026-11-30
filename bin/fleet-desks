@@ -2,7 +2,7 @@
 # fleet-desks: bring up the six standing desks in two split windows (docs/design/four-desks.md section 5.1,
 # docs/design/auth-desk.md). Dispatched as `fleet desks`.
 #
-#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--no-proof] [--dry-run]
+#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--no-proof] [--dry-run]
 #
 # Builds two split windows in the fleet session, each desk an LLM lane (mode desk, never parked):
 #   deskA   AUTH (left top, role auth, 40%) over ROUTE (left bottom, role route) | DECIDE (whole right, role decide)
@@ -29,6 +29,10 @@
 # WATCH <- LISTENER.md); its brief names the file and tells it to read it first. A desk already live is left alone.
 # Refused while a pre-kit ORCHESTRATOR, DECISIONS or LISTENER still has a live pane in the roster: retire it into a
 # handoff first, so two decision desks never answer at once. A desk with no file in DIR starts on its plain brief.
+# --resume (fleet restore): each dead desk this run launches resumes its own roster session id (fleet launch NAME resume
+# SID, with the desk's roster cli and model) instead of starting a new session, so it keeps its context. A desk with no
+# session id, or a claude desk whose transcript is gone, starts fresh as without --resume (on its handoff when
+# --handoff has one). A desk already live is left alone.
 # FLEET_DESK_PASSTHROUGH (default 1, v0.8.1; issue #41): unset or 1, every run (live desks too) runs
 # `tmux set-option -g allow-passthrough on` on the fleet server, so every pane it holds (desks, the WATCH status
 # pane, lanes) can draw real images with `fleet show`. Never off, never -u, never `all`. Any other value (0 to opt
@@ -53,7 +57,7 @@ live() { pane_alive "$(roster_get "$1" pane)"; } # name -> 0 when its roster pan
 
 [ "${1:-}" = up ] || usage
 shift
-cli=claude model= dir= noproof=0 dry=0 hdir=
+cli=claude model= dir= noproof=0 dry=0 hdir= resume=0
 while [ $# -gt 0 ]; do
   case $1 in
     --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
@@ -61,6 +65,7 @@ while [ $# -gt 0 ]; do
     --dir) [ $# -ge 2 ] || usage; dir=$2; shift 2 ;;
     --handoff) [ $# -ge 2 ] || usage; hdir=$2; shift 2 ;;
     --no-proof) noproof=1; shift ;;
+    --resume) resume=1; shift ;;
     --dry-run) dry=1; shift ;;
     -h|--help) usage ;;
     *) die "unknown argument $1" ;;
@@ -103,9 +108,33 @@ handoff_for() { # desk -> its predecessor's handoff file in --handoff DIR, or no
   done
 }
 
+resumable() { # desk -> its roster session id when it can be resumed (claude: the transcript still exists), else nothing
+  local d=$1 sid c
+  sid=$(roster_get "$d" session_id); c=$(roster_get "$d" cli)
+  [ -n "$sid" ] || return 0
+  if [ "${c:-claude}" = claude ]; then
+    compgen -G "${FLEET_CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}/projects/*/$sid.jsonl" >/dev/null || return 0
+  fi
+  printf '%s' "$sid"
+}
+
 launch_desk() { # desk [extra fleet launch args...]
-  local d=$1 r b text hf; shift
+  local d=$1 r b text hf sid dcli dmodel; shift
   r=$(printf '%s' "$d" | tr A-Z a-z); b=brief_$d; text=${!b}
+  if [ "$resume" = 1 ]; then
+    sid=$(resumable "$d")
+    if [ -n "$sid" ]; then
+      dcli=$(roster_get "$d" cli); dmodel=$(roster_get "$d" model)
+      echo "$d resumes its own session $sid"
+      # --no-desks: the desks are what this run brings up, so a resumed desk must not ask for them first
+      run "$FLEET" launch "${lopts[@]}" ${dcli:+--cli "$dcli"} ${dmodel:+--model "$dmodel"} --no-desks --role "$r" "$@" "$d" resume "$sid"
+      [ "$d" != WATCH ] || watch_launched=1
+      case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|BROWSE) deskb_launched=1 ;; esac
+      [ "$dry" = 1 ] || tm set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r"
+      return 0
+    fi
+    echo "$d has no session to resume; it starts a new one"
+  fi
   hf=$(handoff_for "$d")
   if [ -n "$hf" ]; then
     text="$text Your predecessor's handoff is $hf: read it first and carry on from it (open items, routes, pending answers)."

@@ -8,7 +8,9 @@
       "command(fleet stop)",
       "command(tafk stop)",
       "command(fleet reopen)",
+      "command(fleet restore)",
       "command(tafk reopen)",
+      "command(tafk restore)",
       "write_file(*)",
       "command(git commit)",
       "command(git push)"

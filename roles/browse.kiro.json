@@ -52,14 +52,16 @@
       {
         "capability": "shell",
         "match": [
-          "fleet reopen*"
+          "fleet reopen*",
+          "fleet restore*"
         ],
         "effect": "deny"
       },
       {
         "capability": "shell",
         "match": [
-          "tafk reopen*"
+          "tafk reopen*",
+          "tafk restore*"
         ],
         "effect": "deny"
       },

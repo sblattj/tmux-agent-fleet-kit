@@ -666,11 +666,32 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   route and decide/watch/learn deny `write_file(*)`, `command(git commit)`, `command(git push)` and their agent files list no
   write or edit tools. PROVEN a `command(fleet stop)` deny blocked `fleet stop nothing` under `--dangerously-skip-permissions`; whether `write_file(*)` also
   covers edit tools and artifacts, and whether `sh -c` wrappers are caught: UNVERIFIED.
-- Role guard: `fleet launch|park|stop|reopen|cleanup --apply` refuse with `FAIL role <r> can't <verb>` when
+- Role guard: `fleet launch|park|stop|reopen|restore|cleanup --apply` refuse with `FAIL role <r> can't <verb>` when
   `FLEET_ROLE` is set and is not `route` (also `fleet desks`; `orchestrator` is refused like any other role). Unset `FLEET_ROLE` (the human's own shell) is allowed.
 
+### fleet restore (bin/fleet-lifecycle)
+- `fleet restore [--dry-run] [--no-proof]`, role-guarded like park. Plan (one line per roster row, `NAME  ACTION  WHY`,
+  plus `[last log: ...]` for rows it acts on), from `fleet-lifecycle restoreplan` (one JSON object per row:
+  name, role, status, cli, model, dir, pane, alive, goalState, session_id, action, reason, handoff, lastLog).
+  Actions: `desk` (desk pane dead), `restore` (worker, status live, goal active, pane dead: park --no-compact then
+  reopen on its own session id), `reopen` (status parked/done with `restorePending`), `clear` (live again, marker
+  dropped), `skip` (everything else; a live pane whose recorded pid is gone is a skip with a check-by-hand reason).
+- Order: handoffs for dead desks (missing, or older than the Claude transcript), then `fleet desks up --resume --handoff
+  $FLEET_STATE/handoff --cli/--model/--dir` from ROUTE's row (a failure stops before any lane), then the lanes, each
+  park and reopen in its own process. Roster field `restorePending` (bool) is set before park, removed after reopen.
+- Ends with `fleet ls`; `OK restore done` and exit 0, or `FAIL restore incomplete: <names>` and exit 1. `--dry-run`
+  writes nothing (no handoff, roster or log write). fleet.log: `restore done[ failed: ...]`.
+- Launch wrapper lines (fleet.log): `NAME wrapper got SIGTERM` (exit 143), `NAME wrapper got SIGHUP` (exit 129),
+  written once the CLI has exited.
+- `fleet stop NAME`: after killing the pane, waits `FLEET_STOP_WAIT` (default 5 s), then TERM, 2 s, KILL to any pid of
+  the pane's recorded process tree (and the roster pid) still alive with the same args; prints
+  `OK stopped NAME pane=%N (ended leftover pid P...)`, logs `stopped pane=%N leftover=P...`.
+
 ### fleet desks up (bin/fleet-desks)
-- `fleet desks up [--cli C] [--model M] [--dir D] [--no-proof] [--dry-run]`, role-guarded like launch.
+- `fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--no-proof] [--dry-run]`, role-guarded like launch.
+  `--resume`: a dead desk with a roster session id (claude: transcript present) is launched `NAME resume SID --no-desks`
+  with its roster cli and model and prints `NAME resumes its own session SID`; otherwise it prints `NAME has no session to
+  resume; it starts a new one` and launches as usual.
   Builds two split windows, all six desks in desk mode: `deskA` = AUTH (role auth, top left, split above ROUTE at
   40% of the column; docs/design/auth-desk.md) over ROUTE (role route, bottom left) | DECIDE (role decide, split right of ROUTE, the whole right column), `deskB` = WATCH (role watch, left) | LEARN (role learn, split right of WATCH), BROWSE (role browse, split below LEARN at 40% of the column; issue #84). No separate
   WATCH or LEARN window. Every desk pane is tagged `@fleet-desk <role>`. WATCH and LEARN get a read-only "look for
