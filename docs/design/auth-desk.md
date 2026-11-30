@@ -122,6 +122,21 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
   `gh auth token --user O` returns it while the active account stays put, or it fails with a reason. The kit compares
   the active account before and after and never runs `gh auth switch` itself.
 
+### Rotating a leaked token: revoke first, mint after
+`fleet auth rotate git-host --host H --owner O [--whole-grant] [--ask A<n>]` (AUTH or the human) replaces a token that
+must not live on. Measured twice in a live fleet: GitHub's `POST /credentials/revoke` on a gh OAuth token (`gho_`,
+`ghu_`) revokes the WHOLE grant, every token from it on every machine (the newly minted one too, since gh's logins share
+one grant) and the deploy and SSH keys added through it. So:
+- A gh OAuth token is never revoked as if it were one token. Without `--whole-grant` the kit revokes nothing, mints
+  nothing, and opens one DECIDE call naming the keys that would go. One token only is `gh auth refresh` (run through
+  the browser step), with no revoke.
+- `--whole-grant` (after DECIDE's call) and personal access tokens (`ghp_`, `github_pat_`, revocable alone): list the
+  keys, revoke the old token first, wait until it answers 401, then mint through steps 2 and 3, probe, and flag the
+  keys that are gone. A revoke that fails or does not take mints nothing.
+- Re-add lost deploy keys through the GitHub web session, not through gh: keys added there survive a grant revoke.
+- A step never revokes; only `rotate` does. Rows: `token-rotate` (step revoke/browser/injector, result ok, refused,
+  failed).
+
 ### Keys a grant revoke deletes
 Revoking a GitHub CLI OAuth grant also deletes the SSH, GPG and deploy keys created through it. So:
 - `fleet auth keys git-host --host H --owner O [--json]` lists the SSH, GPG and deploy keys at risk (ids and titles
@@ -167,7 +182,7 @@ Who may run what (`FLEET_ROLE`; unset is the human's own shell):
 | `breach` | everyone (the lane BROWSER guard runs it) |
 | `confirm` (optional, never asked for) | the human; decide with `--quote` (the human's typed words) |
 | `freeze`, `thaw` | route, decide, the human |
-| `restore git-host`, `claude-login` | auth, the human |
+| `restore git-host`, `rotate git-host`, `claude-login` | auth, the human |
 | `renew` | everyone (only auth and the human renew; others file one ask) |
 | `doctor`, `keys` | everyone |
 

@@ -22,6 +22,10 @@ Loaded by lib/fleet_auth.py (bind() hands it that module) for these verbs:
         WRONG-ACCOUNT, MISSING, SOON and UNKNOWN, plus any gh account gh itself fails to log in. Unless --no-keys, also
         each repo whose *DEPLOY_KEY* Actions secret has no deploy key titled like it (NO-DEPLOY-KEY; names and ids
         only). Exits 1 when any token is dead, missing or answers as the wrong account, or on a NO-DEPLOY-KEY.
+  fleet auth rotate git-host --host H --owner O [--whole-grant] [--ask A<n>]
+        AUTH or the human. Replace a leaked token: list keys, revoke the old token first, mint after, flag lost keys.
+        A gh OAuth token (gho_, ghu_) is never revoked as one token (GitHub revokes the whole grant); without
+        --whole-grant it opens a DECIDE call and touches nothing.
   fleet auth keys git-host --host H --owner O [--json]
         anyone. The SSH, GPG and deploy keys a revoke of the token's OAuth grant would delete with it. restore and
         renew list them before a step and again after, and log, WARN and ask DECIDE about any that are gone.
@@ -56,6 +60,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -490,9 +495,10 @@ def _decide_call(e, mode, why):
     return (m.group(1) if m else ""), res
 
 
-def restore(e, mode="restore", ask_id=""):
+def restore(e, mode="restore", ask_id="", baseline=None):
     """Steps 1 to 4 for one host/owner. mode renew skips the cached step's early exit (the token works but is about
-    to lapse). Returns (ok, step, result dict); every attempt is logged."""
+    to lapse). baseline: key ids listed before (rotate lists them while the old token still works). Returns (ok, step,
+    result dict); every attempt is logged."""
     A._guard_signin("%s a git-host token" % mode)
     event = "token-renew" if mode == "renew" else "token-restore"
     p = check(e)
@@ -503,7 +509,7 @@ def restore(e, mode="restore", ask_id=""):
         _log(event, e, step="cached", result="ok", login=p.get("login"), expires=p.get("expires"))
         return True, "cached", p
     old_exp = p.get("expires") if p["result"] == "alive" else ""
-    known = _keys_before(e, p, event)
+    known = baseline if baseline is not None else _keys_before(e, p, event)
     tried = []
     for step, flow, action in (("browser", "session", "confirm"), ("injector", "password", "mint")):
         tmpl = e.get(step)
@@ -554,6 +560,107 @@ def restore(e, mode="restore", ask_id=""):
     return False, "decide", {"result": p["result"], "decision": qid, "tried": tried, "res": res}
 
 
+# ---------------------------------------------------------------- rotate: revoke first, mint after
+
+GRANT_PREFIXES = ("gho_", "ghu_")  # OAuth / user-to-server tokens: revoking one revokes the whole grant
+PAT_PREFIXES = ("ghp_", "github_pat_")
+
+
+def token_kind(tok):
+    """grant (an OAuth app token: GitHub's credentials/revoke on it revokes the WHOLE grant, every token from it on
+    every machine and the keys made through it), pat (a personal access token, revocable alone) or unknown."""
+    tok = tok or ""
+    if tok.startswith(GRANT_PREFIXES):
+        return "grant"
+    if tok.startswith(PAT_PREFIXES):
+        return "pat"
+    return "unknown"
+
+
+def _revoke(e, tok):
+    """POST {api}/credentials/revoke {"credentials": [tok]}: GitHub's revoke for a leaked credential (no auth header).
+    The token is only ever in this request body. Returns the HTTP status (0 = no answer)."""
+    req = urllib.request.Request(api_base(e) + "/credentials/revoke", method="POST",
+                                 data=json.dumps({"credentials": [tok]}).encode(),
+                                 headers={"Accept": "application/vnd.github+json", "User-Agent": "fleet-auth",
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=PROBE_SECS) as r:
+            return r.status
+    except urllib.error.HTTPError as ex:
+        return ex.code
+    except (urllib.error.URLError, OSError):
+        return 0
+
+
+def _decide_grant(e, summary):
+    q = A._clean("question", "AUTH: rotating the gh OAuth token for %s on %s revokes its WHOLE grant: every gh token "
+                 "from that grant on every machine, and the keys made through it (%s). For one token use gh auth refresh "
+                 "--hostname %s instead. Revoke the grant?" % (e["owner"], e["host"], summary, e["host"]), 400)
+    head = q.split(" revokes its ")[0]
+    for d in A.mesh.decisions():
+        if d.get("status") == "open" and str(d.get("question") or "").startswith(head):
+            return d.get("id")
+    res = A.mesh.t_decision_open({"question": q, "from": A.me(), "options": [
+        "Revoke the whole grant: AUTH runs fleet auth rotate git-host --whole-grant, then re-adds the keys",
+        "One token only: AUTH runs gh auth refresh through the browser step; no revoke",
+        "Keep the token; no rotation"]})
+    m = re.match(r"opened (Q\d+)", res)
+    return m.group(1) if m else ""
+
+
+def rotate(e, whole_grant=False, ask_id=""):
+    """Replace a token that must not live on (leaked): list the keys, revoke the old token FIRST, then mint the new
+    one through steps 2 and 3 (a revoke after the mint would kill the new token too when both share a grant), probe it,
+    and flag the keys that are gone. A gh OAuth token (gho_, ghu_) is never revoked as if it were one token: without
+    whole_grant (DECIDE's call) the kit revokes nothing and opens one DECIDE call naming what the grant revoke takes.
+    Returns (ok, step, result)."""
+    A._guard_signin("rotate a git-host token")
+    tok = _read_token(e)
+    if not tok:
+        _log("token-rotate", e, step="revoke", result="failed", note="gh holds no token to rotate")
+        return False, "revoke", {"result": "missing", "reason": "gh holds no token for %s on %s" % (e["owner"], e["host"])}
+    kind = token_kind(tok)
+    p = check(e)
+    known = _keys_before(e, p, "token-rotate")
+    summary = "%d key id(s) listed: %s" % (len(known), ", ".join(sorted(known)) or "none") if keys_watched() else \
+        "keys not listed"
+    if kind != "pat" and not whole_grant:
+        tok = None
+        qid = _decide_grant(e, summary)
+        _log("token-rotate", e, step="revoke", result="refused", kind=kind,
+             note="%s token: a revoke takes the whole grant; nothing revoked or minted; DECIDE %s" % (kind, qid))
+        return False, "refused", {"result": p["result"], "kind": kind, "decision": qid,
+                                  "reason": "a %s token can't be revoked alone (the whole grant goes); DECIDE call %s"
+                                            % (kind, qid or "not opened")}
+    code = _revoke(e, tok)
+    if code not in (200, 202, 204):
+        tok = None
+        _log("token-rotate", e, step="revoke", result="failed", kind=kind, note="credentials/revoke HTTP %d" % code)
+        return False, "revoke", {"result": p["result"], "kind": kind,
+                                 "reason": "credentials/revoke answered HTTP %d; nothing minted" % code}
+    dead = False
+    for _ in range(int(_env_float("FLEET_AUTH_REVOKE_WAIT", 10))):  # GitHub revokes within seconds, not at once
+        if _get(e, "/user", tok)[0] == 401:
+            dead = True
+            break
+        time.sleep(1)
+    if not dead:
+        tok = None
+        _log("token-rotate", e, step="revoke", result="failed", kind=kind, note="old token still answers after revoke")
+        return False, "revoke", {"result": "alive", "kind": kind,
+                                 "reason": "the old token still answers after the revoke; nothing minted"}
+    _log("token-rotate", e, step="revoke", result="ok", kind=kind,
+         note="whole grant revoked" if kind != "pat" else "old token revoked")
+    ok, step, r = restore(e, "restore", ask_id=ask_id, baseline=known)
+    new = _read_token(e)
+    if ok and new == tok:
+        ok, r = False, dict(r, reason="the token gh holds is still the revoked one")
+    tok = new = None
+    _log("token-rotate", e, step=step, result="ok" if ok else "failed", note=r.get("reason") or r.get("expires"))
+    return ok, step, r
+
+
 def keys_watched():
     return os.environ.get("FLEET_AUTH_KEYS", "1") != "0"
 
@@ -587,12 +694,13 @@ def _keys_after(e, known, step, mode):
         return []
     _log("token-keys", e, step=step, result="lost", note="gone after the %s: %s" % (mode, ", ".join(lost)))
     q = A._clean("question", "AUTH: %d key(s) for %s on %s are gone after the token %s (%s). Re-add them (a deploy "
-                 "key also needs its *DEPLOY_KEY* secret updated)?" % (len(lost), e["owner"], e["host"], mode,
+                 "key also needs its *DEPLOY_KEY* secret updated; add them in the GitHub web session, not through gh: those survive a "
+                 "grant revoke)?" % (len(lost), e["owner"], e["host"], mode,
                                                                        ", ".join(lost)), 400)
     head = q.split(" are gone ")[0]
     if not any(d.get("status") == "open" and str(d.get("question") or "").startswith(head) for d in A.mesh.decisions()):
         A.mesh.t_decision_open({"question": q, "from": A.me(), "options": [
-            "I'll re-add the keys and their secrets", "Leave them gone"]})
+            "I'll re-add the keys in the GitHub web session and update their secrets", "Leave them gone"]})
     return lost
 
 

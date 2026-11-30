@@ -1208,6 +1208,12 @@ fleet bootstrap ...                                                             
     `begin`/`end`; after one says `{"ok": true}` the kit probes `GET /user` itself and fails the step if the active gh
     account moved. Prints `OK <owner> on <host> restored via <step>: alive as <login>, expires <when>`, plus
     `WARN keys gone since the last listing: ...` when SSH, GPG or deploy keys vanished across the step.
+  - `rotate git-host --host H --owner O [--whole-grant] [--ask A<n>]` (auth or unset): replace a leaked token. A gh
+    OAuth token (`gho_`, `ghu_`): without `--whole-grant`, nothing is revoked or minted and one DECIDE call opens
+    (exit 3), because `credentials/revoke` on it takes the whole grant and the keys made through it. Otherwise: keys
+    listed, `POST {api}/credentials/revoke` first, the old token must answer 401 (`FLEET_AUTH_REVOKE_WAIT` s, 10), then
+    steps 2 and 3 mint, the kit probes, and lost keys get the WARN and a DECIDE call (re-add them in the web session).
+    Exit 0 ok, 1 failed (a failed revoke mints nothing), 3 refused. Row: `token-rotate`.
   - `renew [--events]` (anyone; auth and unset renew, other roles file one `ask` per token while it is open): tokens
     dead or inside `renewDays` (default `FLEET_AUTH_RENEW_DAYS`, 3). `--events` prints WATCH event lines for a
     `command` source. Exit 1 when a renew it ran failed; a token handed to AUTH as an ask exits 0.
@@ -1218,7 +1224,8 @@ fleet bootstrap ...                                                             
     would delete (ids, titles, the matching secret name; never key material).
   - Step contract: no shell, stdin closed, `GH_TOKEN` and friends removed, `FLEET_AUTH_STEP_SECS` (600); last stdout
     line is JSON (`whoami` -> `{"login"}`, `confirm`/`mint` -> `{"ok", "login"?, "expires"?, "reason"?}`); output
-    shaped like a secret fails the step unread. Rows: `token-check`, `token-renew`, `token-restore`, `token-keys`.
+    shaped like a secret fails the step unread. A step never revokes. Rows: `token-check`, `token-renew`,
+    `token-restore`, `token-rotate`, `token-keys`.
 - `claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]` (auth or unset; #77,
   `lib/fleet_auth_claude.py`): runs `claude auth login --claudeai` on a pty (API keys unset, `BROWSER` a no-op), checks
   the authorize URL host against the allowlist (`FLEET_AUTH_CLAUDE_HOSTS`), runs the browser step `whoami` and compares

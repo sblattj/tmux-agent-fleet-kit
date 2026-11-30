@@ -111,6 +111,44 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+    def do_POST(self):
+        """POST /credentials/revoke, as GitHub does it: a PAT dies alone; a gho_/ghu_ token takes its WHOLE grant with
+        it (every token sharing its grant, and the SSH and deploy keys made through it). A file revoke_status overrides
+        the answer (nothing revoked). Each call is appended to steps.log as `revoke <pat|grant|unknown>`."""
+        d = self.server.gh_dir
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            creds = json.loads(self.rfile.read(n).decode() or "{}").get("credentials") or []
+        except ValueError:
+            creds = []
+        if self.path != "/credentials/revoke":
+            self.send_response(404)
+            self.end_headers()
+            return
+        forced = os.path.join(d, "revoke_status")
+        m = rj(os.path.join(d, "api.json"), {})
+        for tok in creds:
+            kind = "grant" if tok.startswith(("gho_", "ghu_")) else "pat" if tok.startswith("ghp_") else "unknown"
+            with open(os.path.join(d, "steps.log"), "a") as f:
+                f.write("revoke %s\n" % kind)
+            if os.path.exists(forced):
+                continue
+            grant = (m.get(tok) or {}).get("grant")
+            for t in list(m):
+                if t == tok or (kind == "grant" and grant and m[t].get("grant") == grant):
+                    m.pop(t)
+            if kind == "grant":
+                r = rj(os.path.join(d, "routes.json"), {})
+                for k in list(r):
+                    if k == "/user/keys" or (k.startswith("/repos/") and k.endswith("/keys")):
+                        r[k] = []
+                wj(os.path.join(d, "routes.json"), r)
+        wj(os.path.join(d, "api.json"), m)
+        code = int(rj(forced, 202))
+        self.send_response(code)
+        self.end_headers()
+
+
 class GitHostCase(unittest.TestCase):
     def setUp(self):
         self.st = tempfile.mkdtemp(prefix="ghtest.")
@@ -141,8 +179,8 @@ class GitHostCase(unittest.TestCase):
         with open(os.path.join(self.gh, "active", HOST), "w") as f:
             f.write(login)
 
-    def token(self, owner, alive=True, login=None, expires=None):
-        tok = "ghp_%s%s" % (owner, "Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0")[:40]
+    def token(self, owner, alive=True, login=None, expires=None, prefix="ghp_", grant=None):
+        tok = "%s%s%s" % (prefix, owner, "Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0")[:40]
         tok = (tok + "x" * 40)[:40]
         self.tokens.append(tok)
         with open(os.path.join(self.gh, "tokens", "%s__%s" % (HOST, owner)), "w") as f:
@@ -150,7 +188,7 @@ class GitHostCase(unittest.TestCase):
         p = os.path.join(self.gh, "api.json")
         m = rj(p, {})
         if alive:
-            m[tok] = {"login": login or owner, "expires": expires}
+            m[tok] = {"login": login or owner, "expires": expires, "grant": grant}
         else:
             m.pop(tok, None)
         wj(p, m)
@@ -559,6 +597,96 @@ class GitHostCase(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual([r["result"] for r in self.rows("token-keys")], ["listed"])
         self.assertEqual(self.decisions(), [])
+
+    # ------------------------------------------------------------ rotate (revoke first, mint after)
+
+    def api_has(self, tok):
+        return tok in rj(os.path.join(self.gh, "api.json"), {})
+
+    def test_rotate_oauth_token_never_revokes_it_as_one_token(self):
+        old = self.token("alice", prefix="gho_", grant="g1")
+        other_mac = self.token("zed", prefix="gho_", grant="g1", login="alice")  # the same grant on a second machine
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("rotate", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("can't be revoked alone (the whole grant goes)", out)
+        self.assertIn("nothing revoked or minted", out)
+        self.assertEqual(self.steps(), [])  # no credentials/revoke call, no mint
+        self.assertTrue(self.api_has(old) and self.api_has(other_mac))
+        ds = self.decisions()
+        self.assertEqual(len(ds), 1, ds)
+        self.assertIn("revokes its WHOLE grant", ds[0]["question"])
+        self.assertIn("gh auth refresh --hostname github.com", ds[0]["question"])
+        self.assertIn("deploy:alice/tool:33", ds[0]["question"])
+        self.assertEqual([r["result"] for r in self.rows("token-rotate")], ["refused"])
+        self.assertEqual(self.run_fa("rotate", "git-host", "--owner", "alice")[0], 3)
+        self.assertEqual(len(self.decisions()), 1)  # deduped while open
+        self.assert_no_token_anywhere()
+
+    def test_rotate_pat_revokes_the_old_token_first_then_mints(self):
+        old = self.token("alice")
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("rotate", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("rotated: old token revoked first, new one via injector", out)
+        self.assertEqual(self.steps(), ["revoke pat", "injector mint github.com alice"])
+        self.assertFalse(self.api_has(old))
+        self.assertRegex(self.run_fa("doctor", "--no-keys")[1], r"OK\s+alice on github.com")
+        self.assertEqual([(r["step"], r["result"]) for r in self.rows("token-rotate")],
+                         [("revoke", "ok"), ("injector", "ok")])
+        self.assertEqual(self.decisions(), [])  # a PAT revoke leaves the keys alone
+        self.assert_no_token_anywhere()
+
+    def test_rotate_whole_grant_mints_after_the_revoke_and_flags_the_lost_keys(self):
+        old = self.token("alice", prefix="gho_", grant="g1")
+        other_mac = self.token("zed", prefix="gho_", grant="g1", login="alice")
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("rotate", "git-host", "--owner", "alice", "--whole-grant", FAKE_MINT_GRANT="g1")
+        self.assertEqual(rc, 0, out)
+        # the revoke comes first, so the grant revoke cannot take the new token with it
+        self.assertEqual(self.steps(), ["revoke grant", "injector mint github.com alice"])
+        self.assertFalse(self.api_has(old) or self.api_has(other_mac))
+        self.assertRegex(self.run_fa("doctor", "--no-keys")[1], r"OK\s+alice on github.com")
+        self.assertIn("WARN keys gone since the last listing: deploy:alice/tool:33", out)
+        self.assertIn("ssh:11", out)
+        ds = self.decisions()
+        self.assertEqual(len(ds), 1, ds)
+        self.assertIn("in the GitHub web session, not through gh", ds[0]["question"])
+        self.assert_no_token_anywhere()
+
+    def test_rotate_whose_revoke_fails_mints_nothing(self):
+        old = self.token("alice")
+        self.config(self.entry())
+        with open(os.path.join(self.gh, "revoke_status"), "w") as f:
+            f.write("422")
+        rc, out = self.run_fa("rotate", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("credentials/revoke answered HTTP 422; nothing minted", out)
+        self.assertEqual(self.steps(), ["revoke pat"])
+        self.assertTrue(self.api_has(old))
+        self.assert_no_token_anywhere()
+
+    def test_rotate_where_the_old_token_survives_the_revoke_mints_nothing(self):
+        self.token("alice")
+        self.config(self.entry())
+        with open(os.path.join(self.gh, "revoke_status"), "w") as f:
+            f.write("202")  # GitHub says accepted but the token keeps answering
+        rc, out = self.run_fa("rotate", "git-host", "--owner", "alice", FLEET_AUTH_REVOKE_WAIT="2")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("still answers after the revoke; nothing minted", out)
+        self.assertEqual(self.steps(), ["revoke pat"])
+
+    def test_only_auth_or_the_human_rotates(self):
+        old = self.token("alice")
+        self.config(self.entry())
+        rc, out = self.run_fa("rotate", "git-host", "--owner", "alice", role="worker", name="W1")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("only AUTH runs sign-ins", out)
+        self.assertEqual(self.steps(), [])
+        self.assertTrue(self.api_has(old))
 
     def test_expiry_header_formats(self):
         sys.path.insert(0, os.path.join(ROOT, "lib"))

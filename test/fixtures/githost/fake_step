@@ -3,7 +3,7 @@
 whoami answers $FAKE_BROWSER_LOGIN. confirm and mint write a fresh sentinel token into the fake gh store and the fake
 API's token map ($FAKE_GH_DIR/api.json, expiring $FAKE_MINT_DAYS days out, default 30), then print the metadata line.
 $FAKE_STEP_MODE: ok (default) | fail | leak (prints the token) | switch (moves the active account) | noverify (says ok,
-writes nothing) | bad (no JSON). Every call is appended to $FAKE_GH_DIR/steps.log."""
+writes nothing) | bad (no JSON). $FAKE_MINT_GRANT mints a gho_ token in that grant, as gh's own login does. Every call is appended to $FAKE_GH_DIR/steps.log."""
 import datetime
 import json
 import os
@@ -24,7 +24,8 @@ if mode == "fail":
 if mode == "bad":
     print("something went sideways")
     sys.exit(0)
-tok = os.environ.get("FAKE_LEAK_PREFIX", "ghp_") + uuid.uuid4().hex + "ZZ"
+grant = os.environ.get("FAKE_MINT_GRANT")  # a gh OAuth mint: a gho_ token in that (shared) grant
+tok = ("gho_" if grant else os.environ.get("FAKE_LEAK_PREFIX", "ghp_")) + uuid.uuid4().hex + "ZZ"
 exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=float(os.environ.get("FAKE_MINT_DAYS", "30"))))
 exp_h = exp.strftime("%Y-%m-%d %H:%M:%S UTC")
 if mode != "noverify":
@@ -35,7 +36,7 @@ if mode != "noverify":
     if os.path.exists(p):
         with open(p) as f:
             m = json.load(f)
-    m[tok] = {"login": owner, "expires": exp_h}
+    m[tok] = {"login": owner, "expires": exp_h, "grant": grant}
     with open(p, "w") as f:
         json.dump(m, f)
     with open(os.path.join(D, "minted.log"), "a") as f:

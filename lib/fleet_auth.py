@@ -49,6 +49,10 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         AUTH only: bring a per-owner git-host token back: (1) the cached
                                                         token, (2) the browser if signed in as O, (3) the password
                                                         injector, (4) a DECIDE call. Steps 2 and 3 run in begin/end
+  fleet auth rotate git-host --host H --owner O [--whole-grant] [--ask A<n>]
+                                                        AUTH only: replace a leaked token: list keys, revoke the old one
+                                                        first, mint after, flag lost keys. A gh OAuth token is never
+                                                        revoked alone: without --whole-grant it opens a DECIDE call
   fleet auth renew [--events]                           anyone: the expiry watch. AUTH renews a token inside its window;
                                                         any other role files one ask (lib/fleet_auth_githost.py, #77)
   fleet auth doctor [--json] [--no-keys]                anyone: each host/owner token, alive as the right login, days to
@@ -66,7 +70,7 @@ Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
                    ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | resolved | started | number-shown | ended |
                    confirmed | push-unexpected | breach | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
-                   token-restore | claude-login (those carry host, owner, step, result, expires; token-keys carries key ids and titles; never a token or key). `when` is the
+                   token-restore | token-rotate | claude-login (those carry host, owner, step, result, expires; token-keys carries key ids and titles; never a token or key). `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
   freeze.json      present while sign-ins are frozen ({at, by, reason})
@@ -912,6 +916,15 @@ def main(argv=None):
     ro.add_argument("--host", default="github.com")
     ro.add_argument("--owner", required=True)
     ro.add_argument("--ask", dest="ask_id", default="", help="the ask this restore serves, A<n>")
+    rt = sp.add_parser("rotate", help="AUTH only: replace a leaked git-host token: keys listed, old revoked first, "
+                                      "new minted after")
+    rt.add_argument("kind", choices=("git-host",))
+    rt.add_argument("--host", default="github.com")
+    rt.add_argument("--owner", required=True)
+    rt.add_argument("--whole-grant", action="store_true",
+                    help="a gh OAuth token: revoke its whole grant (every token from it, the keys made through it); "
+                         "only after DECIDE's call")
+    rt.add_argument("--ask", dest="ask_id", default="", help="the ask this rotation serves, A<n>")
     rn = sp.add_parser("renew", help="the expiry watch: renew tokens inside their window (AUTH), or ask AUTH once")
     rn.add_argument("--events", action="store_true", help="print one WATCH event line per token needing work")
     dr = sp.add_parser("doctor", help="each git-host token: answers as the right login? days to expiry")
@@ -1052,6 +1065,21 @@ def main(argv=None):
                 print("FAIL %s on %s: probe %s (%s); nothing minted" % (args.owner, args.host, r["result"],
                                                                        r.get("reason")))
                 return 2
+        elif args.cmd == "rotate":
+            ok, step, r = githost.rotate(githost.find_entry(args.host, args.owner), whole_grant=args.whole_grant,
+                                         ask_id=args.ask_id)
+            if ok:
+                print("OK %s on %s rotated: old token revoked first, new one via %s: alive as %s, expires %s" % (
+                    args.owner, args.host, step, r.get("login"), r.get("expires") or "never"))
+                if r.get("lostKeys"):
+                    print("WARN keys gone since the last listing: %s (DECIDE call opened)" % ", ".join(r["lostKeys"]))
+                return 0
+            if step == "refused":
+                print("FAIL %s on %s not rotated: %s; nothing revoked or minted" % (args.owner, args.host, r["reason"]))
+                return 3
+            print("FAIL %s on %s not rotated (%s step): %s" % (args.owner, args.host, step,
+                                                              r.get("reason") or "; ".join(r.get("tried") or [])))
+            return 1
         elif args.cmd == "renew":
             res = githost.renew(args.events)
             for e, p, action in res:
