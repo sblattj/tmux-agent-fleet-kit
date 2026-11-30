@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.26.0 (2026-11-30)
+
+Restart named desks only, and OpenCode resumes keep their own session.
+
+### Added
+
+- `fleet desks up --only D[,D...]` launches only the named desks (any case) and leaves every other dead or missing desk down (`<D> not in --only: left down`). A named desk goes back beside its live partner as in a full run (a dead WATCH returns to the left of LEARN, above its WATCH status pane if that outlived it); one whose partner is down opens in its own window. With `--resume`, `fleet stop D && fleet desks up --only D --resume` restarts one desk on its own session. An unknown name fails before anything runs. (#101)
+
+### Fixed
+
+- An OpenCode lane launched with `resume <sid>` recorded the newest session in its directory instead of `<sid>`, so desks resumed in one directory all got the same wrong session id in the roster. A resume now keeps the given id and waits until the lane's server serves that session (`GET /session/<sid>`; the `/session` list holds only the newest 100 sessions), failing the launch if it never does. (#102)
+- A resume no longer overwrites the roster row's mode with `resume`: a resumed desk stays `mode desk` in `fleet ls`, and the row gets `resumedAt`. Desk protection was never affected (it is by role). (#102)
+- `test/test_roles.sh` no longer reads the host's fleet config, so it passes on a machine whose saved rules scope is `lanes`. (#103)
+
 ## v0.25.0 (2026-11-30)
 
 Four macOS and multi-session fixes. Lane windows reach every tmux session that mirrors the desks, `fleet cleanup` retires finished worker lanes, side runs work on a Python without `os.waitid`, and lanes carry a custom CA bundle. Also a test cleanup fix.
