@@ -976,6 +976,10 @@ def _stale_intake(line, out, desk):
 WATCH_KEYS = ("sourceKind", "source", "ref", "url", "eid")
 TASK_KINDS = ("task-candidate", "probe")  # call kinds whose yes forwards a TASK to ROUTE
 TASK_OPTIONS = ["yes: start a writing lane", "learn only", "no: drop"]
+PROBE_OPTION = "probe: read-only look at %s"  # issue #118: a 4th option, only when the candidate names a repo
+_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$")  # fleet_probe._TARGET
+_GH_URL = re.compile(r"^https?://github\.com/([A-Za-z0-9][A-Za-z0-9._-]{0,99})/([A-Za-z0-9._-]{1,100}?)(?:\.git)?(?:[/?#]|$)",
+                     re.I)
 _URL_OK = re.compile(r"^https?://[^\s\"'<>\\]+$", re.I)
 _EID_OK = re.compile(r"^[A-Za-z0-9][^\s\"]{0,279}$")
 _TASK_LINE = re.compile(r'^TASK-CANDIDATE\s+(\S+)\s+(\S+)\s+"(.*)"\s+(\S+)\s*$')
@@ -1097,6 +1101,34 @@ def choice_of(answer, options, kind):
     return "own"
 
 
+def repo_of(ref, url):
+    """The owner/repo a task candidate names (its ref, else a github.com url), or None. Only a repo can be probed."""
+    base = re.sub(r"#\d+$", "", ref or "")  # owner/repo#12 names owner/repo
+    if base and _REPO.match(base) and ".." not in base:
+        return base
+    m = _GH_URL.match(url or "")
+    if m and ".." not in m.group(2):
+        return "%s/%s" % (m.group(1), m.group(2))
+    return None
+
+
+def _start_probe(cid, tmeta):
+    """A "probe" pick on a task candidate (issue #118): queue the read-only probe through fleet_probe.start, which
+    writes the probes.jsonl row `fleet launch --role probe` checks and sends ROUTE the one PROBE-REQUEST. No TASK."""
+    target = tmeta.get("target")
+    if not target:
+        return {}, ["probe picked but call %s names no repo; nothing started" % cid]
+    t = tmeta.get("task") or {}
+    try:
+        import fleet_probe
+        pid, res = fleet_probe.start(target, what='asked at %s: "%s"' % (cid, t.get("quote") or ""), eid=t.get("eid"))
+    except (ImportError, ValueError, PermissionError) as e:
+        return {}, ["probe for %s not started: %s" % (target, e)]
+    first = (res or "").split("\n")[0]
+    notes = [] if first.startswith("PROBE-REQUEST") else [first[:200]]  # BUSY / NUKED: no new row, no new request
+    return {"probeId": pid, "probeResult": first[:200]}, notes
+
+
 def _task_text(cid, t):
     return 'TASK %s %s "%s" %s by human:%s' % (t["eid"], t.get("ref") or "-", (t.get("quote") or "").replace('"', "'"),
                                                t.get("url") or "-", cid)
@@ -1128,6 +1160,10 @@ def _settle_task(cid, tmeta, verbatim, kind, options):
     if choice == "yes":
         res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), _task_text(cid, tmeta["task"]))
         fields.update({"forwardedAt": mesh.now(), "forwardResult": res})
+    elif choice == "probe" and tmeta.get("kind") == "task-candidate":
+        got, n = _start_probe(cid, tmeta)
+        fields.update(got)
+        notes.extend(n)
     elif choice == "learn" and tmeta.get("kind") == "task-candidate":
         try:
             fields["lid"] = _learn_outside(cid, tmeta)["lid"]
@@ -1218,11 +1254,14 @@ def _intake_lines(text, out, desk, orch, probe_c):
                              "source": ev.get("source") or (parts[1] if len(parts) > 1 else ""),
                              "ref": ev.get("ref") or ref, "url": ev.get("url") or url, "eid": eid}) or {}
             q = '%s %s: start a writing lane? "%s"' % (w.get("source") or w.get("sourceKind") or "watch", ref, quote)
-            res = mesh.t_decision_open({"from": desk, "question": q, "options": TASK_OPTIONS,
+            repo = repo_of(ref, w.get("url") or url)
+            opts = TASK_OPTIONS + ([PROBE_OPTION % repo] if repo else [])
+            res = mesh.t_decision_open({"from": desk, "question": q, "options": opts,
                                         "allow": ["pick", "snooze", "refuse"], "watch": w})
             cid = re.match(r"opened (Q\d+)", res).group(1)
+            extra = {"target": repo} if repo else {}
             register_call(cid, "task-candidate", watch=w, task={"eid": eid, "ref": ref, "quote": quote,
-                                                                 "url": w.get("url")})
+                                                                 "url": w.get("url")}, **extra)
             out["calls"].append(cid)
             continue
         m = _PROBE_ASK_LINE.match(line)

@@ -194,7 +194,11 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
 - Task calls (kind task-candidate or probe) offer `yes: start a writing lane | learn only | no: drop`. Inside the pick
   lock, a yes delivers `TASK <eid> <ref> "<quote>" <url|-> by human:<Qn>` from `$FLEET_DECIDE` to `$FLEET_ROUTE`, once per
   call (`settledAt` in calls.json); task calls get no "[DECISIONS UI copy]". "learn only" on a task candidate sends the
-  event to LEARN (`add_learn_item`). A probe call also calls `fleet_probe.on_pick(cid, choice, meta)`; its errors are
+  event to LEARN (`add_learn_item`). A task candidate whose ref (`owner/repo`, `owner/repo#N`) or github.com url names a
+  repo gets a 4th option, `probe: read-only look at <owner/repo>` (issue #118; `fleet_decisions.repo_of`, target stored in
+  calls.json): picking it runs `fleet_probe.start(<repo>, what, eid)`, which writes the queued probes.jsonl row
+  `fleet launch --role probe` checks and sends ROUTE the one `PROBE-REQUEST`; no TASK, and a repo with a probe already
+  queued or running gets no second row (calls.json `probeId` names the running one). A probe call also calls `fleet_probe.on_pick(cid, choice, meta)`; its errors are
   logged and noted, never raised. A task call answered outside a pick forwards (via `fleet decisions forward`) only when
   its log row's `by` is `$FLEET_DECIDE`; anything else is reported `unverified` and sends nothing.
 - Stale calls (issue #63): cards carry `age` (open for, e.g. `27h`), `ageSec`, `recheckAfter`, `recheck` (true past

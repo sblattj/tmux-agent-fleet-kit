@@ -681,6 +681,8 @@ EID1 = "github:acme-gh:acme/widget#12:2026-11-20T10:00:00Z:opened"
 EID2 = "jira:acme-jira:PROJ-1:2026-11-20T11:00:00Z:created"
 TC1 = 'TASK-CANDIDATE %s acme/widget#12 "flaky upload test, can someone fix it" https://github.example.com/acme/widget/issues/12' % EID1
 TC2 = 'TASK-CANDIDATE %s PROJ-1 "add a retry cap" https://jira.example.com/browse/PROJ-1' % EID2
+EID3 = "github:acme-gh:acme/widget#13:2026-11-20T12:00:00Z:opened"
+TC3 = 'TASK-CANDIDATE %s acme/widget#13 "where is the upload size set" https://github.example.com/acme/widget/issues/13' % EID3
 
 
 def load_decisions():
@@ -774,7 +776,10 @@ class TestTaskGate(DeskBase):
         self.assertEqual(c3["task"], "task-candidate")
         self.assertEqual(c3["watch"]["sourceKind"], "github")
         self.assertEqual(c3["watch"]["url"], "https://github.example.com/acme/widget/issues/12")
-        self.assertEqual([o["text"] for o in c3["options"]], ["yes: start a writing lane", "learn only", "no: drop"])
+        self.assertEqual([o["text"] for o in c3["options"]], ["yes: start a writing lane", "learn only", "no: drop",
+                                                              "probe: read-only look at acme/widget"])
+        self.assertEqual([o["text"] for o in self.card("Q4")["options"]],
+                         ["yes: start a writing lane", "learn only", "no: drop"], "control: no repo, no probe option")
         # control: "no" is a pick too, and still sends ROUTE nothing
         self.run_ok([FLEET, "decisions", "pick", "Q4", "c"])
         self.assertEqual(self.task_lines(), [])
@@ -791,6 +796,53 @@ class TestTaskGate(DeskBase):
         called = {r["id"]: r for r in self.state_json()["called"]}
         self.assertEqual(called["Q3"]["forwarded"], "ORCHESTRATOR")
         self.assertIsNone(called["Q4"]["forwarded"])
+
+    def probe_rows(self):
+        p = os.path.join(self.state, "decide", "probes.jsonl")
+        return [json.loads(x) for x in open(p)] if os.path.exists(p) else []
+
+    def test_probe_pick_registers_a_probe_row_route_can_launch(self):
+        # issue #118: a yes on a read-only candidate had no probes.jsonl row, so `fleet launch --role probe` refused it
+        self.intake(TC1 + "\n" + TC2 + "\n" + TC3)
+        self.assertEqual(self.probe_rows(), [], "opening the call starts nothing")
+        self.run_ok([FLEET, "decisions", "pick", "Q3", "d"])
+        rows = self.probe_rows()
+        self.assertEqual(len(rows), 1, rows)
+        r = rows[0]
+        self.assertEqual((r["target"], r["status"], r["eid"]), ("acme/widget", "queued", EID1))
+        self.assertIn("flaky upload test", r["what"])
+        self.assertEqual(self.meta()["Q3"]["probeId"], r["id"])
+        self.assertEqual(self.meta()["Q3"]["choice"], "probe")
+        reqs = self.route_mentions("PROBE-REQUEST")
+        self.assertEqual(len(reqs), 1, reqs)
+        self.assertTrue(reqs[0].startswith("PROBE-REQUEST %s acme/widget " % r["id"]))
+        self.assertEqual(self.task_lines(), [], "a probe pick sends no TASK")
+        chk = subprocess.run(["python3", os.path.join(ROOT, "lib", "fleet_probe.py"), "launch-check", r["id"]],
+                             capture_output=True, text=True, env=os.environ.copy())
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        chk = subprocess.run(["python3", os.path.join(ROOT, "lib", "fleet_probe.py"), "launch-check", "probe-99"],
+                             capture_output=True, text=True, env=os.environ.copy())
+        self.assertNotEqual(chk.returncode, 0, "control: an unregistered name is still refused")
+        # a second candidate on the same repo: the running probe covers it, no second row or request
+        self.run_ok([FLEET, "decisions", "pick", "Q5", "d"])
+        self.assertEqual(len(self.probe_rows()), 1)
+        self.assertEqual(len(self.route_mentions("PROBE-REQUEST")), 1)
+        self.assertEqual(self.meta()["Q5"]["probeId"], r["id"])
+
+    def test_yes_on_a_repo_candidate_still_forwards_a_task_and_no_probe(self):
+        self.intake(TC1)
+        self.run_ok([FLEET, "decisions", "pick", "Q3", "a"])
+        self.assertEqual(len(self.task_lines()), 1)
+        self.assertEqual(self.probe_rows(), [])
+
+    def test_repo_of(self):
+        d = load_decisions()
+        self.assertEqual(d.repo_of("acme/widget#12", None), "acme/widget")
+        self.assertEqual(d.repo_of("x", "https://github.com/acme/widget/pull/3"), "acme/widget")
+        self.assertEqual(d.repo_of("x", "https://github.com/acme/widget.git"), "acme/widget")
+        for ref, url in (("PROJ-1", "https://jira.example.com/browse/PROJ-1"), ("topic-slug", None),
+                         ("a/../b", None), ("x", "https://example.com/acme/widget")):
+            self.assertIsNone(d.repo_of(ref, url), (ref, url))
 
     def test_refuse_or_own_words_never_forward(self):
         self.intake(TC1)
