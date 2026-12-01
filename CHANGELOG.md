@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.37.0 (2026-12-01)
+
+WATCH's and LEARN's automated work can be turned off and back on without stopping the desks: `fleet auto off|on|status`, with `--for` to turn it back on by itself.
 
 ### Added
 
