@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.45.1 (2026-12-01)
+
+### Fixed
+
+- Every role but OUTBOX now denies `fleet outbox approve` and `fleet outbox send` (and the `tafk` twins) in its role files: the Claude guard (`roles/<role>.guard.json`), kiro, opencode and agy. Before, only the CLI's `FLEET_ROLE` check in `lib/fleet_outbox.py` stopped a lane from approving or sending a message to a person; now a lane is stopped before the CLI runs. OUTBOX keeps both verbs, every role keeps `fleet outbox add`, `ls` and `show`, probe already denies all shell, and codex profiles still rely on the CLI check. Claude lanes read the guard live, so the fence applies to running lanes once the kit checkout is updated; Kiro, OpenCode and agy lanes get it on reinstall. `test/test_roles.sh` covers every role and format with OUTBOX and `outbox add` as controls. (#163)
+
 ## v0.45.0 (2026-12-01)
 
 ### Added
