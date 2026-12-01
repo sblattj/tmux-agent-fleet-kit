@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.10 (2026-12-01)
+
+### Fixed
+
+- `fleet desks restart DESK` now restarts a desk that keeps a background task running, such as WATCH with its live-call Monitor. Claude Code writes session status `shell` for an idle session with a background task, and the runner accepted only `idle`, so every such restart ended `FAIL ... still busy after 900s (claude session status shell): nothing stopped`. `shell` now counts as idle. The screen, input-box and dialog guards still apply, and `waiting` or any other status stays busy. The stop ends the pane's whole process tree, background task included; the log says so, and the desk's outcome line tells it to re-arm any standing Monitor or watch. No desk needs a restart for the fix: the runner is a fresh process on every `fleet desks restart`. (#204)
+
 ## v0.47.9 (2026-12-01)
 
 ### Fixed
