@@ -199,12 +199,27 @@ class WS:
 
 
 class Tab:
-    """One tab this step opened (and closes). Every page expression starts with a /*fleet:NAME*/ marker."""
+    """One tab this step opened (and closes). Every page expression starts with a /*fleet:NAME*/ marker.
+
+    It is a hidden target (Target.createTarget hidden: true, over the browser socket, kept open for the tab's life):
+    no tab in the human's tab strip, and never hibernated. A plain background tab (/json/new) is one some browsers
+    unload until it is shown (Vivaldi does), and an unloaded tab never answers Runtime.evaluate (#110). A browser
+    that refuses hidden targets gets the /json/new tab as before."""
 
     def __init__(self, base, url):
         self.base = base
-        t = cdp_http(base, "/json/new?" + urllib.parse.quote(url, safe=":/?=&"), "PUT")
-        self.id = t["id"]
+        self.browser = None
+        self.id = ""
+        try:
+            self.browser = WS(cdp_http(base, "/json/version")["webSocketDebuggerUrl"])
+            self.id = self.browser.call("Target.createTarget", {"url": url, "background": True, "hidden": True})[
+                "targetId"]
+        except (OSError, KeyError, TypeError, ValueError):
+            self.browser and self.browser.close()
+            self.browser = None
+        if not self.id:
+            t = cdp_http(base, "/json/new?" + urllib.parse.quote(url, safe=":/?=&"), "PUT")
+            self.id = t["id"]
         self.ws = None
         self._connect()
 
@@ -213,12 +228,17 @@ class Tab:
         for t in cdp_http(self.base, "/json/list"):
             if t.get("id") == self.id:
                 self.ws = WS(t["webSocketDebuggerUrl"])
+                if self.browser:  # a hidden target has a 0x0 viewport: clicks land nowhere without one (per session)
+                    self.ws.call("Emulation.setDeviceMetricsOverride",
+                                 {"width": 1280, "height": 900, "deviceScaleFactor": 1, "mobile": False})
                 return
         raise StepError("the step's tab is gone")
 
     def call(self, method, params=None):
         try:
             return self.ws.call(method, params)
+        except socket.timeout:
+            raise  # the page did not answer: a reconnect and a resend would only wait as long again
         except OSError:
             self._connect()  # a navigation can drop the socket
             return self.ws.call(method, params)
@@ -238,9 +258,14 @@ class Tab:
     def close(self):
         self.ws and self.ws.close()
         try:
-            cdp_http(self.base, "/json/close/" + self.id)
+            if self.browser:
+                self.browser.call("Target.closeTarget", {"targetId": self.id})
+            else:
+                cdp_http(self.base, "/json/close/" + self.id)
         except Exception:
             pass
+        finally:
+            self.browser and self.browser.close()
 
 
 # ---------------------------------------------------------------- what a github page is (no input values are read)

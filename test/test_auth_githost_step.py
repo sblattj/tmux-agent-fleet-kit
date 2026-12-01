@@ -452,5 +452,78 @@ class StepCase(unittest.TestCase):
         self.assertIn("reason", r)
 
 
+class FakeWS:
+    """A CDP socket: records every call; `answers` maps a method to a result, or to an exception to raise."""
+
+    def __init__(self, url, log, answers):
+        self.url, self.log, self.answers = url, log, answers
+
+    def call(self, method, params=None):
+        self.log.append((self.url, method, params))
+        a = self.answers.get(method, {})
+        if isinstance(a, BaseException):
+            raise a
+        return a
+
+    def close(self):
+        self.log.append((self.url, "close", None))
+
+
+class TabCase(unittest.TestCase):
+    """Tab (#110): a hidden target over the browser socket (a background tab from /json/new is one Vivaldi
+    hibernates, and it never answers), a viewport on it (clicks land nowhere at 0x0), /json/new only as the fallback."""
+
+    def setUp(self):
+        self.log, self.http, self.answers = [], [], {"Target.createTarget": {"targetId": "H1"}}
+
+        def cdp_http(base, path, method="GET"):
+            self.http.append((method, path))
+            if path == "/json/version":
+                return {"webSocketDebuggerUrl": "ws://b/browser"}
+            if path.startswith("/json/new"):
+                return {"id": "N1"}
+            if path == "/json/list":
+                return [{"id": i, "webSocketDebuggerUrl": "ws://b/page/" + i} for i in ("H1", "N1")]
+            return None
+
+        p1 = mock.patch.object(S, "cdp_http", cdp_http)
+        p2 = mock.patch.object(S, "WS", lambda url: FakeWS(url, self.log, self.answers))
+        p1.start(), p2.start()
+        self.addCleanup(p1.stop), self.addCleanup(p2.stop)
+
+    def calls(self, url):
+        return [(m, p) for u, m, p in self.log if u == url]
+
+    def test_hidden_target_with_viewport_closed_over_the_browser_socket(self):
+        tab = S.Tab("http://b", "https://github.com/")
+        self.assertEqual(tab.id, "H1")
+        made = self.calls("ws://b/browser")[0]
+        self.assertEqual(made, ("Target.createTarget", {"url": "https://github.com/", "background": True,
+                                                        "hidden": True}))
+        self.assertFalse([p for m, p in self.http if p.startswith("/json/new")])
+        self.assertEqual(self.calls("ws://b/page/H1")[0][0], "Emulation.setDeviceMetricsOverride")
+        tab.close()
+        self.assertIn(("Target.closeTarget", {"targetId": "H1"}), self.calls("ws://b/browser"))
+        self.assertEqual(self.calls("ws://b/browser")[-1][0], "close")
+        self.assertFalse([p for m, p in self.http if p.startswith("/json/close")])
+
+    def test_falls_back_to_json_new_when_hidden_targets_are_refused(self):
+        self.answers["Target.createTarget"] = OSError("Target.createTarget: hidden not supported")
+        tab = S.Tab("http://b", "about:blank")
+        self.assertEqual(tab.id, "N1")
+        self.assertNotIn("Emulation.setDeviceMetricsOverride", [m for m, _ in self.calls("ws://b/page/N1")])
+        tab.close()
+        self.assertIn(("GET", "/json/close/N1"), self.http)
+
+    def test_a_page_that_does_not_answer_is_not_resent(self):
+        tab = S.Tab("http://b", "https://github.com/")
+        self.answers["Runtime.evaluate"] = S.socket.timeout("timed out")
+        with self.assertRaises(OSError):
+            tab.js("/*fleet:ready*/1")
+        self.assertEqual([m for m, _ in self.calls("ws://b/page/H1")].count("Runtime.evaluate"), 1)
+        self.assertEqual(self.http.count(("GET", "/json/list")), 1)  # no reconnect
+        tab.close()
+
+
 if __name__ == "__main__":
     unittest.main()

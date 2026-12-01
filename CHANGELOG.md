@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `fleet-auth-githost` opens its page as a hidden target (`Target.createTarget` with `hidden: true`) with a 1280x900 viewport, instead of a `/json/new` background tab. Vivaldi hibernates background tabs, so `whoami` never got an answer and failed with "github did not load within 45s". A page that times out is no longer resent on a fresh socket, so it fails in one wait, not two. A browser that refuses hidden targets still gets the `/json/new` tab. (#110)
+
 ## v0.28.1 (2026-11-30)
 
 Sessions started in the checkout keep their cdp-toolkit, `fleet browse fg` brings back the right tab, and the test suites clean up after themselves.
