@@ -1,0 +1,10 @@
+/* Composer and tell-ROUTE extras (base rules live in styles/app.css). Owner: fe-compose. */
+.composer textarea:disabled { opacity: 0.5; cursor: not-allowed; }
+.composer textarea[aria-busy="true"] { border-color: var(--accent); }
+.composer-note { margin-bottom: 4px; }
+.tell-route { margin-top: 6px; }
+.tell-route input { background: var(--bg-raised); color: var(--fg); border: 1px solid var(--border);
+                    border-radius: var(--radius); padding: 6px 8px; font: inherit; }
+.tell-route button { min-height: 32px; }
+.tell-route-note { font-size: var(--text-sm); }
+.tell-route-error { color: var(--err); }

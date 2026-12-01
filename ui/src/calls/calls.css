@@ -1,0 +1,11 @@
+/* Call card extras (base rules live in styles/app.css). Owner: fe-compose. */
+.call-option { background: var(--bg-pane); color: var(--fg); border: 1px solid var(--border);
+               border-radius: var(--radius); padding: 4px 10px; font: inherit; cursor: pointer; }
+.call-option:hover:not(:disabled) { border-color: var(--accent); }
+.call-option-rec { border-color: var(--ok); font-weight: 600; }
+.call-option:disabled { opacity: 0.6; cursor: wait; }
+.call-freeform { display: flex; gap: 6px; margin-top: 6px; }
+.call-freeform input { flex: 1; background: var(--bg-pane); color: var(--fg); border: 1px solid var(--border);
+                       border-radius: var(--radius); padding: 6px 8px; font: inherit; }
+.call-note { margin-top: 4px; font-size: var(--text-sm); }
+.call-note-error { color: var(--err); }
