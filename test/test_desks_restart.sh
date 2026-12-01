@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Tests for issue #161: fleet desks restart DESK. A desk restarts itself from its own pane (or ROUTE restarts one): the
+# runner sits in a detached fleet-bg window, waits for the desk to go idle, stops it, resumes the SAME session with
+# desks up --only D --resume, checks ROLE-CURRENT, logs to a tailable file and messages the desk and ROUTE.
+# Private tmux server, temp FLEET_STATE and FLEET_CLAUDE_HOME, a stub claude that runs command files in its own pane.
+# DESKS_RESTART_TEST_FLEET: run against an older tree for a red run. Exit 1 on any FAIL.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+FLEET=${DESKS_RESTART_TEST_FLEET:-$HERE/../bin/fleet}
+T=$(mktemp -d "${TMPDIR:-/tmp}/drtest.XXXXXX")
+export FLEET_TMUX_SOCKET=drtest-$$
+export FLEET_TMUX_SESSION=drs
+export FLEET_STATE=$T/state
+export FLEET_CLAUDE_HOME=$T/claude
+export FLEET_SIDE_WATCH_SPAWN=0
+export FLEET_CDP_URL=http://127.0.0.1:1
+export CDP_ARTIFACT_DIR=$T/cdp
+export FLEET_STOP_WAIT=1
+export FLEET_BG_SESSION=drbg
+unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_NO_DESKS
+W=$T/work
+mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$W" "$T/bin" "$T/cmd"
+. "$(dirname "$0")/reap_run_procs.sh"
+cleanup() {
+  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1
+  reap_run_procs "$T"; rm -rf "${T:?}"
+}
+trap cleanup EXIT
+tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
+
+FAILS=0
+t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi; }
+eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
+has() { printf '%s' "$1" | grep -qF -- "$2"; }
+until_ok() { local n=$1; shift; while [ "$n" -gt 0 ]; do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; n=$((n-1)); done; return 1; }
+
+ctl=$(FAILS=0; eq "inner" a b; echo "inner_fails=$FAILS")
+t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
+
+# stub claude: record argv per lane name, show a prompt, and run $T/cmd/<name> files inside its own pane (the way a
+# desk's Bash tool runs a command in the desk's process tree)
+cat > "$T/bin/claude" <<EOS
+#!/usr/bin/env bash
+n=; prev=
+for a in "\$@"; do [ "\$prev" = -n ] && n=\$a; prev=\$a; done
+mkdir -p "$T/argv"; printf '%s\n' "\$@" > "$T/argv/\$n"
+printf '> '
+while :; do
+  f="$T/cmd/\$n"
+  if [ -f "\$f" ]; then mv "\$f" "\$f.run"; bash "\$f.run"; fi
+  sleep 0.2
+done
+EOS
+chmod +x "$T/bin/claude"
+export FLEET_CLAUDE_BIN=$T/bin/claude
+R=$FLEET_STATE/roster.json
+pane() { jq -r --arg n "$1" '.[$n].pane // ""' "$R" 2>/dev/null; }
+sid() { jq -r --arg n "$1" '.[$n].session_id // ""' "$R"; }
+live() { local p; p=$(pane "$1"); [ -n "$p" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$p 0"; }
+gone() { ! tm list-panes -a -F '#{pane_id}' 2>/dev/null | grep -qx "$1"; }
+argsid() { awk 'p {print; exit} $0=="--resume" {p=1}' "$T/argv/$1" 2>/dev/null; }
+status() { printf '{"pid":1,"sessionId":"%s","status":"%s"}\n' "$(sid "$1")" "$2" > "$FLEET_CLAUDE_HOME/sessions/$1.json"; }
+LOG=$FLEET_STATE/log/desk-restart-DECIDE.log
+
+out=$("$FLEET" desks up --no-proof --dir "$W" --only route,decide 2>&1); rc=$?
+t "setup: desks up --only route,decide exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+t "setup: DECIDE is live" live DECIDE
+for d in ROUTE DECIDE; do
+  printf '{"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$(sid $d).jsonl"
+done
+dsid=$(sid DECIDE); oldp=$(pane DECIDE)
+
+# ---- (1) who may restart: a worker no, a desk on another desk no
+out=$(FLEET_ROLE=worker FLEET_NAME=w1 "$FLEET" desks restart DECIDE --no-proof 2>&1); rc=$?
+t "a worker is refused" test $rc -ne 0
+t "it says who may restart" has "$out" "a desk restarts only itself"
+out=$(FLEET_ROLE=decide FLEET_NAME=DECIDE "$FLEET" desks restart ROUTE --no-proof 2>&1); rc=$?
+t "DECIDE restarting ROUTE is refused" test $rc -ne 0
+out=$(FLEET_ROLE=decide FLEET_NAME=DECIDE "$FLEET" desks restart NOPE 2>&1); rc=$?
+t "an unknown desk is refused" has "$out" "unknown desk NOPE"
+out=$(FLEET_ROLE=decide FLEET_NAME=DECIDE "$FLEET" desks restart decide --dry-run 2>&1); rc=$?
+t "--dry-run as DECIDE on itself exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+t "--dry-run names the resume" has "$out" "desks up --only DECIDE --resume --reopen DECIDE (session $dsid)"
+t "--dry-run stopped nothing" test "$(pane DECIDE)" = "$oldp"
+
+# ---- (2) the acceptance case: DECIDE, busy in a turn, runs the restart from its own pane
+status DECIDE busy
+cat > "$T/cmd/DECIDE" <<EOS
+export FLEET_TMUX_SOCKET=$FLEET_TMUX_SOCKET FLEET_TMUX_SESSION=$FLEET_TMUX_SESSION FLEET_STATE=$FLEET_STATE
+export FLEET_CLAUDE_HOME=$FLEET_CLAUDE_HOME FLEET_CLAUDE_BIN=$FLEET_CLAUDE_BIN FLEET_SIDE_WATCH_SPAWN=0
+export FLEET_CDP_URL=$FLEET_CDP_URL CDP_ARTIFACT_DIR=$CDP_ARTIFACT_DIR FLEET_STOP_WAIT=1 FLEET_BG_SESSION=$FLEET_BG_SESSION
+export FLEET_ROLE=decide FLEET_NAME=DECIDE
+"$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 60 > "$T/self.out" 2>&1
+echo \$? > "$T/self.rc"
+EOS
+t "the command returns at once in DECIDE's pane" until_ok 40 test -s "$T/self.rc"
+eq "it exits 0" 0 "$(cat "$T/self.rc" 2>/dev/null)"
+so=$(cat "$T/self.out" 2>/dev/null)
+t "it says the restart is queued in the bg session" has "$so" "queued in tmux session drbg"
+t "it tells DECIDE to end its turn" has "$so" "end your turn now"
+t "the runner is a window in the bg session, not a child of DECIDE's pane" until_ok 20 bash -c 'tmux -L "$1" list-windows -t =drbg -F "#{window_name}" | grep -qx desk-restart-DECIDE' _ "$FLEET_TMUX_SOCKET"
+t "the log is tailable and says it waits for idle" until_ok 20 grep -q "waiting for DECIDE to go idle" "$LOG"
+sleep 1.5
+t "while the turn runs, DECIDE is not stopped" test "$(pane DECIDE)" = "$oldp"
+t "a second restart while one is pending is refused" bash -c '! FLEET_ROLE=decide FLEET_NAME=DECIDE "$1" desks restart DECIDE --no-proof 2>&1 | grep -q queued' _ "$FLEET"
+status DECIDE idle
+t "after the turn ends, DECIDE's old pane is gone" until_ok 60 gone "$oldp"
+t "the log ends OK restarted" until_ok 60 grep -q "OK restarted DECIDE" "$LOG"
+t "DECIDE is live on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$oldp"
+t "DECIDE's new pane is live" live DECIDE
+eq "DECIDE resumed its own session (roster)" "$dsid" "$(sid DECIDE)"
+eq "DECIDE resumed its own session (claude argv --resume)" "$dsid" "$(argsid DECIDE)"
+t "the log has ROLE-CURRENT ok" grep -q "^.* ROLE-CURRENT ok DECIDE role decide" "$LOG"
+t "DECIDE's inbox has one outcome line" until_ok 20 bash -c 'test "$(grep -c "desk restart of DECIDE done" "$1" 2>/dev/null)" = 1' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
+t "ROUTE's inbox has one outcome line" until_ok 20 bash -c 'test "$(grep -c "desk restart of DECIDE done" "$1" 2>/dev/null)" = 1' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+t "the bg window closed after the run" until_ok 20 bash -c '! tmux -L "$1" list-windows -a -F "#{window_name}" | grep -qx desk-restart-DECIDE' _ "$FLEET_TMUX_SOCKET"
+t "the lock is released" test ! -e "$FLEET_STATE/locks/desk-restart-DECIDE"
+t "ROUTE was left alone" live ROUTE
+
+# ---- (3) bounded: ROUTE restarts DECIDE, which never goes idle: FAIL after the timeout, nothing stopped
+status DECIDE busy; p2=$(pane DECIDE)
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 2 --wait 2>&1); rc=$?
+t "a busy desk past --timeout exits 1" test $rc -eq 1
+t "it says still busy and nothing stopped" has "$out" "still busy after 2s (claude session status busy): nothing stopped"
+eq "DECIDE kept its pane" "$p2" "$(pane DECIDE)"
+t "ROUTE's inbox has the FAILED line" grep -q "desk restart of DECIDE FAILED" "$FLEET_STATE/inbox/ROUTE.jsonl"
+
+# ---- (4) ROLE-CURRENT catches a stale role prompt (control: the check can fail)
+status DECIDE idle
+# a fake kit whose roles/decide.md differs: the relaunch still uses the real kit's role file, so the fake check FAILs
+FK=$T/kit; mkdir -p "$FK/bin" "$FK/roles"; cp "$HERE/../bin/fleet-desks-restart" "$FK/bin/"
+printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$HERE/../bin/fleet" > "$FK/bin/fleet"; chmod +x "$FK/bin/fleet"
+ln -s "$HERE/../lib" "$FK/lib"; printf 'an older role text\n' > "$FK/roles/decide.md"
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE bash "$FK/bin/fleet-desks-restart" DECIDE --no-proof --poll 0.2 --wait 2>&1); rc=$?
+t "control: a role prompt that is not the kit's current text fails ROLE-CURRENT" has "$out" "ROLE-CURRENT FAIL"
+t "control: that run exits 1" test $rc -eq 1
+
+echo "---"
+if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAIL"; exit 1; fi

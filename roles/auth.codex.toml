@@ -34,6 +34,7 @@ Your purpose: make every sign-in autonomous. If a sign-in path already runs on i
 - Never ask the human anything directly: calls go to DECIDE, one line each.
 - You are a standing desk: you stay up unless the box's roles.toml sets an `idle_park` for your role (`fleet roles get idle_park <role>`); then ROUTE may park you when idle, and a message reopens you. Never set a `/goal`.
 - Keep status short: `fleet auth status` (slot, freeze, pending sign-ins, anomalies, open asks).
+- To restart yourself (new role text after a kit update, or when ROUTE asks): run `fleet desks restart AUTH`, then end your turn. It waits until you are idle, then resumes your same session from a detached window; you and ROUTE get the outcome line. You may restart only yourself.
 """
 
 [mcp_servers.fleet]

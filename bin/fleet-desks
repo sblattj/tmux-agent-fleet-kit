@@ -7,6 +7,9 @@
 #                        (roles.toml idle_park|cost mode idle_park|idle-parked): a message reopens it`),
 #                        and WATCH/LEARN `auto: on|off (...)`
 #                        (issue #142, `fleet auto`). Read-only, so any lane may run it.
+#   fleet desks restart DESK [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]
+#                        restart one desk on its own session once it is idle, from a detached fleet-bg window; a desk
+#                        may run it on itself, ROUTE on any desk (issue #161, bin/fleet-desks-restart)
 #
 # Builds two split windows in the fleet session, each desk an LLM lane (mode desk, never parked):
 #   deskA   AUTH (left top, role auth, 40%) over ROUTE (left bottom, role route) | DECIDE (whole right, role decide)
@@ -117,6 +120,7 @@ parked_by_design() { # desk idle_park-value -> 0 when the desk is parked on purp
   [ -n "$2" ] && [ "$2" != off ]
 }
 
+if [ "${1:-}" = restart ]; then shift; exec bash "$BINDIR/fleet-desks-restart" "$@"; fi  # issue #161
 if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN automation state
   fdesks=$(file_desks)
   for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE OUTBOX; do

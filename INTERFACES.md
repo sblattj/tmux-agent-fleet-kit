@@ -902,6 +902,26 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   only once launched or named in roles.toml `desks`); WATCH and LEARN add
   `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
 
+### fleet desks restart (bin/fleet-desks-restart, issue #161)
+- `fleet desks restart DESK [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]`. bin/fleet skips the
+  lane role guard for it; the verb guards itself: FLEET_ROLE unset or `route` may name any desk, a desk only itself
+  (FLEET_NAME = DESK and FLEET_ROLE = its role). Else `FAIL role R (NAME) can't restart DESK: ...`, exit 1.
+- Refused before anything is queued (exit 1): an unknown desk, no roster row, no roster `session_id`, a claude desk
+  whose `<sid>.jsonl` is gone, a restart of the same desk pending (lock `$FLEET_STATE/locks/desk-restart-DESK`, held by
+  a live runner pid).
+- Default: writes `$FLEET_STATE/launch/desk-restart-DESK.sh` (the caller's FLEET_*, CLI and PATH env minus FLEET_ROLE
+  and FLEET_NAME), opens it as window `desk-restart-DESK` in tmux session `$FLEET_BG_SESSION` (default `fleet-bg`,
+  created when missing) and prints `OK restart of DESK queued in tmux session fleet-bg ...`, exit 0.
+- Runner: waits for two idle reads `--poll` (default 3) seconds apart: the Claude `sessions/*.json` naming the
+  session id has `status` `idle` (no file: skipped) and the pane shows no `esc to interrupt`. Past `--timeout` (default
+  900): `FAIL DESK still busy after Ns (why): nothing stopped`, exit 1. Then `fleet stop` DESK (a dead pane skips it)
+  and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof]`, both without FLEET_ROLE.
+  Checks: a new live pane, the same `session_id`, and for claude `ROLE-CURRENT ok|FAIL`: the launch script was
+  rewritten by this run and its `--append-system-prompt-file` starts with the kit's `roles/<role>.md` (other CLIs:
+  `ROLE-CURRENT skip`). Last log line on success: `OK restarted DESK: pane %A -> %B, same session SID, Ns`.
+- Log: `$FLEET_STATE/log/desk-restart-DESK.log` (truncated per run). One mesh message from `desk-restart` to DESK and
+  ROUTE (once when DESK is ROUTE): `desk restart of DESK done: ...` or `desk restart of DESK FAILED: ...`.
+
 ### fleet auto (lib/fleet_auto.py, issue #142)
 - `fleet auto status [watch|learn|all] [--json]`, `fleet auto off [watch|learn|all] [--for D] [--why TEXT]`,
   `fleet auto on [watch|learn|all]`. The desk defaults to `all`. Text: `WATCH auto: on`, `LEARN auto: off (since 14:02,

@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# fleet-desks-restart: restart one standing desk on its own session, detached from the caller (issue #161).
+# Dispatched as `fleet desks restart`.
+#
+#   fleet desks restart <DESK> [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]
+#
+# Who: a desk on itself (FLEET_NAME is DESK and FLEET_ROLE its role), or ROUTE or the human (FLEET_ROLE unset) on
+# any desk. Everyone else is refused. DESK is ROUTE, DECIDE, AUTH, WATCH, LEARN or BROWSE (any case).
+# What: queues a runner in a tmux window of the fleet-bg session (never a child of the caller's pane, so it outlives
+# the stop of the caller's own desk) and returns at once. The runner
+#   1. waits until DESK is idle: no turn running (its Claude session status is idle, when the session file is there)
+#      and no "esc to interrupt" on its screen, on two reads in a row --poll SECS apart (default 3). A desk that runs
+#      this on itself finishes its turn first. Past --timeout SECS (default 900) it stops waiting, stops nothing, and
+#      reports FAIL.
+#   2. stops DESK (as fleet stop does) and runs `fleet desks up --only DESK --resume --reopen DESK`, so DESK resumes
+#      its own roster session id in its own window and place (an idle-parked desk is brought back too).
+#   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT: the role prompt file the new launch
+#      script hands claude starts with the kit's current roles/<role>.md (other CLIs take their role from an installed
+#      profile: ROLE-CURRENT skip).
+#   4. logs every step to $FLEET_STATE/log/desk-restart-<DESK>.log (tail -f it) and sends one line with the outcome to
+#      DESK's inbox and to ROUTE's (once when DESK is ROUTE).
+# Refused before anything is queued: an unknown desk, a desk with no roster session id, a claude desk whose transcript
+# is gone (it could not resume the same session), and a restart of the same desk already pending.
+# --wait runs the runner in the foreground (the human, tests); --dry-run prints the plan; --no-proof is passed to
+# fleet desks up (stub CLIs in tests).
+# ---
+set -euo pipefail
+
+STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
+SOCKET=${FLEET_TMUX_SOCKET:-}
+SESSION=${FLEET_TMUX_SESSION:-fleet}
+BG=${FLEET_BG_SESSION:-fleet-bg}
+ROSTER=$STATE/roster.json
+BINDIR=$(cd "$(dirname "$0")" && pwd -P)
+ROOT=$(cd "$BINDIR/.." && pwd -P)
+FLEET=$BINDIR/fleet
+CHOME=${FLEET_CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+
+usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
+die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
+tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
+roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
+pane_alive() { [ -n "${1:-}" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$1 0"; }
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+run_mode=0
+if [ "${1:-}" = _run ]; then run_mode=1; shift; fi
+desk= timeout=900 poll=3 noproof=0 wait=0 dry=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --timeout) [ $# -ge 2 ] || usage; timeout=$2; shift 2 ;;
+    --poll) [ $# -ge 2 ] || usage; poll=$2; shift 2 ;;
+    --no-proof) noproof=1; shift ;;
+    --wait) wait=1; shift ;;
+    --dry-run) dry=1; shift ;;
+    -h|--help) usage ;;
+    -*) die "unknown argument $1" ;;
+    *) [ -z "$desk" ] || die "one desk at a time (got $desk and $1)"; desk=$(printf '%s' "$1" | tr a-z A-Z); shift ;;
+  esac
+done
+[ -n "$desk" ] || usage
+case $desk in ROUTE|DECIDE|AUTH|WATCH|LEARN|BROWSE) ;; *) die "unknown desk $desk (desks: ROUTE DECIDE AUTH WATCH LEARN BROWSE)" ;; esac
+case $timeout in ''|*[!0-9]*) die "--timeout takes whole seconds" ;; esac
+case $poll in ''|*[!0-9.]*) die "--poll takes seconds" ;; esac
+role=$(printf '%s' "$desk" | tr A-Z a-z)
+LOG=$STATE/log/desk-restart-$desk.log
+LOCK=$STATE/locks/desk-restart-$desk
+WIN=desk-restart-$desk
+command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
+command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
+
+# ------------------------------------------------------------------ the runner (in the fleet-bg window, or --wait)
+log() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" | tee -a "$LOG"; }
+tell() { # one outcome line to DESK's inbox and ROUTE's (never fails the runner)
+  local to sent=
+  for to in "$desk" ROUTE; do
+    case " $sent " in *" $to "*) continue ;; esac; sent="$sent $to"
+    python3 "$ROOT/lib/fleet_mesh.py" send desk-restart "$to" "$1" >/dev/null 2>&1 || log "WARN could not message $to"
+  done
+}
+claude_status() { # session id -> busy|idle|... from Claude's sessions/*.json, or nothing when no file names it
+  local f s
+  for f in "$CHOME"/sessions/*.json; do
+    [ -f "$f" ] || continue
+    s=$(jq -r --arg s "$1" 'select(.sessionId == $s) | .status // empty' "$f" 2>/dev/null || true)
+    [ -z "$s" ] || { printf '%s' "$s"; return 0; }
+  done
+}
+idle_now() { # pane sid -> 0 when no turn is running; prints why not
+  local st
+  st=$(claude_status "$2")
+  if [ -n "$st" ] && [ "$st" != idle ]; then echo "claude session status $st"; return 1; fi
+  if tm capture-pane -p -t "$1" 2>/dev/null | grep -qi 'esc to interrupt'; then echo "esc to interrupt on screen"; return 1; fi
+  return 0
+}
+role_current() { # -> prints ROLE-CURRENT ok|FAIL|skip ...; 1 on FAIL
+  local sh=$STATE/launch/$desk.sh rf want cli
+  cli=$(roster_get "$desk" cli); cli=${cli:-claude}
+  if [ "$cli" != claude ]; then echo "ROLE-CURRENT skip ($cli takes its role from its installed profile)"; return 0; fi
+  want=$ROOT/roles/$role.md
+  [ -f "$sh" ] || { echo "ROLE-CURRENT FAIL no launch script $sh"; return 1; }
+  [ "$sh" -nt "$LOCK/started" ] || { echo "ROLE-CURRENT FAIL launch script $sh was not rewritten by this restart"; return 1; }
+  rf=$(grep -o -- "--append-system-prompt-file [^ ]*" "$sh" | head -1 | cut -d' ' -f2-)
+  rf=$(eval "printf '%s' $rf")  # the script holds it %q-quoted
+  [ -n "$rf" ] && [ -f "$rf" ] || { echo "ROLE-CURRENT FAIL no role prompt file in $sh"; return 1; }
+  if [ "$(head -c "$(wc -c < "$want" | tr -d ' ')" "$rf" | shasum | cut -d' ' -f1)" = "$(shasum < "$want" | cut -d' ' -f1)" ]; then
+    echo "ROLE-CURRENT ok $desk role $role ($(shasum < "$want" | cut -c1-12) from $want)"
+  else
+    echo "ROLE-CURRENT FAIL $rf does not start with the current $want"; return 1
+  fi
+}
+runner() {
+  local pane sid start dl ok=0 why up rc dir rc_line newp newsid
+  trap 'rm -rf "${LOCK:?}"' EXIT
+  pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
+  log "restart $desk: session $sid, pane ${pane:-none}, timeout ${timeout}s, runner pid $$"
+  start=$(date +%s); dl=$((start + timeout))
+  if pane_alive "$pane"; then
+    log "waiting for $desk to go idle (no turn running, two reads ${poll}s apart)"
+    while :; do
+      if why=$(idle_now "$pane" "$sid"); then ok=$((ok + 1)); else ok=0; fi
+      [ "$ok" -lt 2 ] || break
+      if [ "$(date +%s)" -ge "$dl" ]; then
+        log "FAIL $desk still busy after ${timeout}s ($why): nothing stopped"
+        tell "desk restart of $desk FAILED: still busy after ${timeout}s ($why); nothing was stopped. Log: $LOG"
+        return 1
+      fi
+      sleep "$poll"
+    done
+    log "$desk is idle after $(( $(date +%s) - start ))s; stopping pane $pane"
+    env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || { log "FAIL could not stop $desk"; tell "desk restart of $desk FAILED: stop failed. Log: $LOG"; return 1; }
+  else
+    log "$desk has no live pane: starting it"
+  fi
+  up=(desks up --only "$desk" --resume --reopen "$desk")
+  [ -z "$dir" ] || [ ! -d "$dir" ] || up+=(--dir "$dir")
+  [ "$noproof" = 0 ] || up+=(--no-proof)
+  log "running fleet ${up[*]}"
+  set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${up[@]}" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
+  newp=$(roster_get "$desk" pane); newsid=$(roster_get "$desk" session_id)
+  if [ "$rc" != 0 ] || ! pane_alive "$newp" || [ "$newp" = "$pane" ]; then
+    log "FAIL $desk did not come back (desks up exit $rc, pane ${newp:-none})"
+    tell "desk restart of $desk FAILED: desks up exit $rc, pane ${newp:-none}. Log: $LOG"
+    return 1
+  fi
+  if [ "$newsid" != "$sid" ]; then
+    log "FAIL $desk came back on session $newsid, not its own $sid"
+    tell "desk restart of $desk FAILED: new session $newsid instead of $sid. Log: $LOG"
+    return 1
+  fi
+  set +e; rc_line=$(role_current); rc=$?; set -e
+  log "$rc_line"
+  if [ "$rc" != 0 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line. Log: $LOG"; return 1; fi
+  tell "desk restart of $desk done: pane $pane -> $newp, same session $sid, ${rc_line%% (*}. Log: $LOG"
+  log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s"
+}
+if [ "$run_mode" = 1 ]; then runner; exit $?; fi
+
+# ------------------------------------------------------------------ the front end (the caller's pane)
+me=${FLEET_NAME:-}; myrole=${FLEET_ROLE:-}
+case $myrole in
+  ''|route) ;;
+  *) [ "$(printf '%s' "$me" | tr a-z A-Z)" = "$desk" ] && [ "$myrole" = "$role" ] \
+       || die "role $myrole ($me) can't restart $desk: a desk restarts only itself; ROUTE or the human restart any desk" ;;
+esac
+[ -s "$ROSTER" ] && [ -n "$(roster_get "$desk" name)$(roster_get "$desk" pane)" ] || die "no desk named $desk in the roster ($ROSTER)"
+sid=$(roster_get "$desk" session_id); cli=$(roster_get "$desk" cli)
+[ -n "$sid" ] || die "$desk has no session id in the roster: it can't resume the same session (use fleet desks up)"
+if [ "${cli:-claude}" = claude ] && ! compgen -G "$CHOME/projects/*/$sid.jsonl" >/dev/null; then
+  die "$desk's transcript $sid.jsonl is gone from $CHOME/projects: it can't resume the same session"
+fi
+pargs=(--timeout "$timeout" --poll "$poll"); [ "$noproof" = 0 ] || pargs+=(--no-proof)
+if [ "$dry" = 1 ]; then
+  echo "would wait for $desk (pane $(roster_get "$desk" pane)) to go idle, up to ${timeout}s"
+  echo "would run: fleet stop $desk"
+  echo "would run: fleet desks up --only $desk --resume --reopen $desk (session $sid)"
+  echo "would check ROLE-CURRENT against $ROOT/roles/$role.md, log to $LOG, and message $desk and ROUTE"
+  [ "$wait" = 1 ] && echo "in the foreground (--wait)" || echo "in tmux window $BG:$WIN, detached from this pane"
+  exit 0
+fi
+mkdir -p "$STATE/locks" "$STATE/log" "$STATE/launch"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  op=$(cat "$LOCK/pid" 2>/dev/null || true)
+  if [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then die "a restart of $desk is already pending (runner pid $op, log $LOG)"; fi
+  rm -rf "${LOCK:?}"; mkdir "$LOCK" || die "could not take the lock $LOCK"
+fi
+touch "$LOCK/started"; sleep 1  # the relaunched launch script must be newer than this stamp (ROLE-CURRENT)
+: > "$LOG"
+if [ "$wait" = 1 ]; then echo $$ > "$LOCK/pid"; runner; exit $?; fi
+
+# the runner's env: only the fleet's own and the CLIs' settings, never the caller's role or name (the runner acts as
+# the restart verb, not as the desk it is about to stop)
+rs=$STATE/launch/desk-restart-$desk.sh
+{
+  echo '#!/usr/bin/env bash'
+  while IFS= read -r v; do
+    case $v in FLEET_ROLE|FLEET_NAME) continue ;; esac
+    printf 'export %s=%q\n' "$v" "${!v}"
+  done < <(compgen -e | grep -E '^(FLEET_|CLAUDE_|CODEX_|KIRO_|AGY_|XDG_|PATH$|HOME$|TMPDIR$|LANG$|LC_|USER$|SHELL$)' || true)
+  printf 'echo $$ > %q\n' "$LOCK/pid"
+  printf 'exec bash %q _run %s\n' "$BINDIR/fleet-desks-restart" "$(printf '%q ' "$desk" "${pargs[@]}")"
+} > "$rs"
+chmod 700 "$rs"
+if tm has-session -t "=$BG" 2>/dev/null; then
+  bp=$(tm new-window -d -P -F '#{pane_id}' -t "=$BG:" -n "$WIN" "bash $(printf %q "$rs")") || { rm -rf "${LOCK:?}"; die "could not open a window in tmux session $BG"; }
+else
+  bp=$(tm new-session -d -P -F '#{pane_id}' -s "$BG" -n "$WIN" "bash $(printf %q "$rs")") || { rm -rf "${LOCK:?}"; die "could not start tmux session $BG"; }
+fi
+echo "OK restart of $desk queued in tmux session $BG (window $WIN, pane $bp), detached from this pane"
+echo "It waits for $desk to go idle (up to ${timeout}s), then stops it and resumes session $sid; $desk and ROUTE get the outcome."
+echo "Log: $LOG (tail -f it)"
+if [ "$(printf '%s' "$me" | tr a-z A-Z)" = "$desk" ]; then echo "You are $desk: end your turn now so the restart can start."; fi
