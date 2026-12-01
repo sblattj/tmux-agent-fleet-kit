@@ -173,6 +173,11 @@ if contains "$out" "Q1"; then fail "desk open no longer lists answered Q1"; else
 has "desk open still lists Q2" "$out" "Q2"
 "$DESK" amend Q1 "and tag it" >/dev/null 2>&1
 expect "desk amend extends the decision" jq -e '.decisions[0].decision | contains("amended: and tag it")' "$d"
+# issue #207: ROUTE reads only the log, so the amend appends a row there: the whole amended answer, the addendum apart
+expect "desk amend appends a decisions-log line marked amend" jq -es 'length == 3 and .[2].id == "Q1" and .[2].amend == true and .[2].amended == "and tag it" and .[2].verbatim == "yes, ship it | amended: and tag it" and .[2].asker == "lane-a" and .[2].relayedTo == ["lane-a","ORCHESTRATOR"] and (.[2].at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T"))' "$dlog"
+expect "desk amend leaves the answer line as it was" jq -es '.[0].verbatim == "yes, ship it" and (.[0].amend | not)' "$dlog"
+"$DESK" amend Q3 "but only for a day" ROUTE >/dev/null 2>&1
+expect "desk amend with relay targets logs them" jq -es 'length == 4 and .[3].id == "Q3" and .[3].relayedTo == ["ROUTE"] and .[3].verbatim == "no, hold | amended: but only for a day"' "$dlog"
 out=$("$DESK" elsewhere Q2 "no (typed in ORCHESTRATOR)" 2>&1)
 [ "$out" = "OK" ] && expect "desk elsewhere closes Q2" jq -e '.openCalls[1].status == "answered-elsewhere"' "$d" || fail "desk elsewhere (out=$out)"
 out=$("$GOAL" check "$d" 2>&1)

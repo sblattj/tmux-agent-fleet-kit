@@ -366,6 +366,33 @@ class Wired(unittest.TestCase):
         self.run_ok([DESK, "amend", "Q1", "and tag it"])
         self.assertIn("amended: and tag it", self.goal_item()[0]["answer"])
 
+    def test_desk_amend_logs_a_row_every_reader_parses(self):
+        # issue #207: ROUTE reads only decisions-log.jsonl; an amend that stays in the goal file is invisible to it
+        self.run_ok([DESK, "answer", "Q1", "a", "lane-a"],
+                    env={"FLEET_DECISION_EXTRA": json.dumps({"by": "DECISIONS", "kind": "pick", "via": "ui"})})
+        self.assertEqual(len(self.log_lines()), 1)
+        self.run_ok([DESK, "amend", "Q1", "and tag the release"])
+        lines = self.log_lines()
+        self.assertEqual(len(lines), 2, "the amend appends one log row")
+        am = lines[1]
+        self.assertEqual((am["id"], am["asker"], am["relayedTo"]), ("Q1", "lane-a", ["lane-a"]))
+        self.assertIs(am["amend"], True)
+        self.assertEqual(am["amended"], "and tag the release")
+        self.assertEqual(am["verbatim"], "a | amended: and tag the release")
+        self.assertEqual((am["by"], am["kind"], am["via"]), ("DECISIONS", "pick", "ui"), "answer row fields carry over")
+        self.assertNotIn("amend", lines[0])
+        # readers that keep the last row per id see the whole amended answer, not the addendum alone
+        self.assertEqual(self.dec.latest_log()["Q1"]["verbatim"], "a | amended: and tag the release")
+        called = [c for c in self.dec.called_list() if c["id"] == "Q1"]
+        self.assertEqual((called[0]["verbatim"], called[0]["kind"]), ("a | amended: and tag the release", "pick"))
+        hits = [h for h in self.mesh.find_decisions(Q) if h["id"] == "Q1"]
+        self.assertEqual(hits[0]["verbatim"], "a | amended: and tag the release")
+        ui = _load("fleet_ui", os.path.join(LIB, "fleet_ui.py"))
+        self.assertEqual([r["verbatim"] for r in ui.route_state()["log"] if r["id"] == "Q1"],
+                         ["a | amended: and tag the release", "a"])
+        wr = _load("fleet_watch_repos", os.path.join(LIB, "fleet_watch_repos.py"))
+        self.assertEqual(wr._authentic({"id": "Q1"}), (True, "DECISIONS"), "WATCH still sees the desk's answer")
+
     # ---- UI cards and pick
     def test_card_shows_rev_and_diff(self):
         self.dec.revise("Q1", question=Q_REWORD, why="jitter", by="lane-a")

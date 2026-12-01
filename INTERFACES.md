@@ -1095,6 +1095,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   then deliver. Result text says `reopened`.
 - Shared decisions log `$FLEET_STATE/decisions-log.jsonl`, append-only: `{"id","at","asker","verbatim","relayedTo"}`.
   `decision_answer` appends to it and delivers only to the asker (no ROUTE message). desk.sh `answer` appends too.
+  desk.sh `amend` appends a row with `"amend": true`, `verbatim` = the whole amended answer (`<answer> | amended:
+  <addendum>`) and `amended` = the human's added words; `by`, `kind` and `via` carry over from the answer row. Readers
+  that keep the last row per id see the amended answer (#207).
 - Installers: codex.sh writes `$CODEX_HOME/fleet-<role>.config.toml` from roles/*.codex.toml and
   `$CODEX_HOME/rules/fleet-outbox.rules` from roles/codex-outbox-deny.rules plus `host_executable()` lines for the kit's
   `bin/fleet` and `bin/tafk` (checkout and prefix links): codex execpolicy `forbidden` for `fleet|tafk outbox approve|send`
