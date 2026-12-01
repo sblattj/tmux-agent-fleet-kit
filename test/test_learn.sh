@@ -35,7 +35,7 @@ case $FLEET_STATE in "$tmp"/*) ;; *) echo "FAIL refusing to run outside a temp F
 # ================================================================ help and wiring
 out=$(fl -h 2>&1); rc=$?
 rc_is "fleet-learn -h exits 0" $rc 0
-for v in add list show confirm drop sync lesson lessons session digest brief curate entity rebuild sources due quiz review proof snapshot export serve; do has "-h lists fleet learn $v" "$out" "fleet learn $v"; done
+for v in add list show confirm drop bump sync lesson lessons session digest brief curate entity rebuild sources due quiz review proof snapshot export serve; do has "-h lists fleet learn $v" "$out" "fleet learn $v"; done
 fl >/dev/null 2>&1; rc=$?
 rc_is "bare fleet-learn is a usage error (exit 2)" $rc 2
 mkdir -p "$tmp/prefix/bin" && ln -s "$FL" "$tmp/prefix/bin/fleet-learn"

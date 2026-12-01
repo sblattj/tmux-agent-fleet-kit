@@ -253,6 +253,15 @@ The launcher warns once and launches without the role when the Codex profile, Op
   auto rows, `fleet learn examples` lists the manual cards as few-shot examples for LEARN, and an optional
   `learn.json` `autoPrompt` command (bounded by `timeoutSec`, off by default) writes questions for untitled auto rows
   from those examples.
+- Focus the quiz on a set. `fleet learn due`, `fleet learn quiz` and `fleet learn export` take `--topic T`,
+  `--tag T`, `--lid L` (or a range `L3-L9`) and `--cid C`; the last three repeat. Kinds combine with AND, values of one
+  kind with OR: `fleet learn quiz --tag prep --tag demo --topic widget`. `--include-not-due` (due and quiz) also serves
+  the focused cards that are not due yet, for a set the human needs before a meeting; the review still schedules them,
+  and a row's lesson must still be seen first.
+- Priority inside a stack. `fleet learn bump L7 --priority 5 [--until 2026-03-01T09:00:00Z]` (LEARN or the human)
+  writes a new version of the row to the ledger, shown in `fleet learn show L7`, and never edits `cards.jsonl`; `add`
+  takes `--priority N` (default 0). Inside each stack a higher priority serves first, then the usual order; after
+  `--until` the row serves as priority 0 again, and `--priority 0` clears it. A rebuild does not keep a bump.
 - `fleet learn session [--topic T]` is the lesson for T, a quiz on T's cards only, and one result line (with no
   `--topic`, the first lesson waiting: the manual stack first); a first
   exposure is never graded as learned. `fleet learn digest [--since ISO|Nd|Nh]` teaches the rows newer than the last
@@ -650,6 +659,7 @@ python3 -m unittest test/test_contracts.py   # four-desks contracts (WATCH, prob
 bash test/test_learn.sh       # fleet learn: ledger, sync, quiz, 24 h proof with an injected clock, export
 bash test/test_learn_lesson.sh   # teach before test: lesson, session, digest, brief, seen gate, guard, rebuild
 bash test/test_learn_stacks.sh   # two card stacks: manual first, newest request on top, rebuild keeps them, autoPrompt
+bash test/test_learn_focus.sh    # focus due/quiz/export by tag, row or card, --include-not-due, bump priority and --until
 python3 -m unittest test/test_learn_sources.py   # whosaid + linear adapters on fakes, sources.json refs-only, rebuild from sources
 python3 -m unittest test.test_fsrs test.test_explain   # FSRS against py-fsrs reference values; explain back grader
 python3 -m unittest test/test_app.py   # Fleet Desk: human-only verbs, deduped notifications, serve, tunnel (same port, Host check), app vs pane parity

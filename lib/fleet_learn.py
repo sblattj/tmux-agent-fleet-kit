@@ -4,11 +4,12 @@
 Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR by the human aside).
 
   fleet learn add --kind K --origin fleet|outside --source TYPE:REF --quote TEXT [--status confirmed|heard]
-                  [--title T] [--what W] [--why Y] [--topic T] [--tag T ...] [--teach] [--manual]
+                  [--title T] [--what W] [--why Y] [--topic T] [--tag T ...] [--teach] [--manual] [--priority N]
                                                    add a ledger row; prints "OK added L<n>". A route-done, goal or
                                                    decisions-log row with no question --title that is fleet plumbing or holds
                                                    no answer prints "SKIP ..." and adds nothing (--teach keeps it).
-                                                   --manual puts it on the manual stack (a card the human asked for)
+                                                   --manual puts it on the manual stack (a card the human asked for);
+                                                   --priority N (default 0) serves it ahead of lower rows in its stack
   fleet learn stack [L<n>|L<a>-L<b> ... --manual|--auto] [--json]   list the manual stack, or move rows between
                                                    stacks. Manual cards serve first, the newest request on top;
                                                    rebuild keeps them (manual.jsonl)
@@ -21,6 +22,9 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
   fleet learn show <lid> [--json]                  one row, its history and its cards
   fleet learn confirm <lid> --source TYPE:REF --quote TEXT   heard -> confirmed (needs another source and its quote)
   fleet learn drop <lid> --reason TEXT             retire a row and its cards (e.g. answer not in its quote)
+  fleet learn bump <lid> --priority N [--until ISO]   set a row's serve priority (LEARN or the human): a ledger
+                                                   history row, never a cards.jsonl edit. Higher serves first inside
+                                                   its stack; after --until it serves as 0 again; 0 clears it
   fleet learn sync [--goal FILE --lane NAME] [--json]   decisions-log.jsonl, WATCH LEARN-ITEMs, achieved goal files,
                                                    then make cards; a missing log or events file is not an error
   fleet learn lesson [--topic T] [--max N] [--preview] [--json]   teach unseen rows: terms, then each row in context,
@@ -37,15 +41,22 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
   fleet learn rebuild [--json]                     regenerate every derived file from the sources; keeps only
                                                    reviews.jsonl and seen.jsonl (LEARN or the human)
   fleet learn sources [--resolve]                  check sources.json (or watch.json) sources, references only
-  fleet learn due [--topic T] [--json]             cards due now (--topic: a ticket, PR, release or topic name)
-  fleet learn quiz [--topic T] [--max N]           terminal quiz over due cards (reads answers on stdin; q quits)
+  fleet learn due [--topic T] [--tag T ...] [--lid L ...] [--cid C ...] [--include-not-due] [--json]
+                                                   cards due now (--topic: a ticket, PR, release or topic name).
+                                                   --tag/--lid/--cid repeat: AND across kinds, OR within one;
+                                                   --include-not-due adds the focused cards not due yet (a row's
+                                                   lesson must still be seen first)
+  fleet learn quiz [--topic T] [--tag T ...] [--lid L ...] [--cid C ...] [--include-not-due] [--max N]
+                                                   terminal quiz over due cards (reads answers on stdin; q quits)
   fleet learn review <cid> --answer TEXT [--rating again|hard|good|easy]   grade one answer (the quiz's verb)
   fleet learn proof [--rebuild] [--check [--diff]]   per-row proof; --check exits 1 if proof.json != a rebuild
                                                    and names each row that differs (missing, extra, or changed
                                                    with its field names) plus a count; --diff adds each row's
                                                    proof.json and rebuild JSON
   fleet learn snapshot                             snapshot() as JSON
-  fleet learn export [--to DIR]                    markdown, one file per topic (default $FLEET_STATE/learn/export)
+  fleet learn export [--to DIR] [--topic T] [--tag T ...] [--lid L ...] [--cid C ...]
+                                                   markdown, one file per topic (default $FLEET_STATE/learn/export);
+                                                   the filters focus it like due and quiz
   fleet learn serve [--port P] [--bind 127.0.0.1] [--open]   the phase 7 page: bin/fleet sends it to the `fleet ui serve`
                                                              hub's /learn/ tab (Q700); `python3 lib/fleet_learn.py serve` runs
                                                              the standalone page (lib/fleet_learn_serve.py)
@@ -324,9 +335,12 @@ def _next_id(prefix, rows, key):
 
 
 def add_item(kind, origin, quote, source, title="", what="", why="", status="confirmed", links=None, tags=None,
-             topic=None, by="manual", supersedes=None, now=None, edges=None, stack="auto", record=True):
+             topic=None, by="manual", supersedes=None, now=None, edges=None, stack="auto", record=True, priority=0,
+             priority_until=None):
     """Append a new ledger row and return it. Refuses a row with no quote, no source, or a bad origin/kind/status.
-    stack "manual" marks a card the human asked for (served first); every other row is "auto"."""
+    stack "manual" marks a card the human asked for (served first); every other row is "auto". priority (default 0)
+    sorts the row ahead of lower ones inside its stack (see bump())."""
+    priority, priority_until = _check_priority(priority, priority_until)
     _need(quote, "quote (verbatim from the source)")
     _check_source(source)
     if origin not in ORIGINS:
@@ -348,6 +362,10 @@ def add_item(kind, origin, quote, source, title="", what="", why="", status="con
                "by": by, "confirmedBy": None, "stack": stack}
         if stack == "manual":
             row["stackAt"] = row["at"]
+        if priority:
+            row["priority"] = priority
+            if priority_until:
+                row["priorityUntil"] = priority_until
         if edges:
             row["edges"] = {k: [str(x) for x in v] for k, v in edges.items() if k in EDGES and isinstance(v, list)}
         _append("ledger.jsonl", row)
@@ -388,7 +406,8 @@ def supersede(lid, quote, source, by="sync", now=None):
     new = add_item(old["kind"], old["origin"], quote, source, title=old.get("title"), what=old.get("what"),
                    why=old.get("why"), status="confirmed" if old.get("status") == "confirmed" else "heard",
                    links=old.get("links"), tags=old.get("tags"), topic=old.get("topic"), by=by, supersedes=lid,
-                   now=now, stack=stack_of(old))
+                   now=now, stack=stack_of(old), priority=old.get("priority") or 0,
+                   priority_until=old.get("priorityUntil"))
     _append("ledger.jsonl", dict(old, at=_iso(_now(now)), status="superseded", supersededBy=new["lid"], by=by))
     _retire_cards(lid)
     return new
@@ -425,6 +444,85 @@ def curate(lid, what=None, why=None, part_of=None, now=None):
         _append("ledger.jsonl", new)
     refresh_entities()
     return new
+
+
+def _check_priority(priority, until):
+    """-> (int priority, normalized ISO until or None). Refuses a non-integer priority or an unparsable until."""
+    if isinstance(priority, bool):
+        raise Refused("priority must be an integer, got %r" % (priority,))
+    try:
+        p = int(priority or 0)
+    except (TypeError, ValueError):
+        raise Refused("priority must be an integer, got %r" % (priority,))
+    if until in (None, ""):
+        return p, None
+    t = _parse_ts(until) if isinstance(until, str) else None
+    if t is None:
+        raise Refused("--until must be an ISO-8601 UTC time like 2026-03-01T09:00:00Z, got %r" % (until,))
+    return p, _iso(t)
+
+
+def priority_of(r, now=None):
+    """A row's effective priority: its priority (missing = 0) until priorityUntil passes, then 0."""
+    try:
+        p = int((r or {}).get("priority") or 0)
+    except (TypeError, ValueError):
+        return 0
+    u = _parse_ts((r or {}).get("priorityUntil"))
+    if p and u is not None and _now(now) >= u:
+        return 0
+    return p
+
+
+def bump(lid, priority, until=None, now=None):
+    """LEARN or the human sets a row's serve priority: a new version of the row on the ledger (a history row, like
+    confirm and drop), never an edit of cards.jsonl. Higher serves first inside the row's stack; after `until` the
+    row sorts as priority 0 again. priority 0 clears it. The row's `at` and `by` stay as they were (card prompts and
+    the digest window read them); bumpedAt records when. Not kept through a rebuild (like curate). -> the new row."""
+    learn_or_human("bump a row's priority")
+    p, u = _check_priority(priority, until)
+    at = _iso(_now(now))
+    with _Lock():
+        r = item(lid)
+        if r.get("status") not in LIVE:
+            raise Refused("%s is %s; only a live row can be bumped" % (lid, r.get("status")))
+        new = dict(r, bumpedAt=at)
+        new.pop("priority", None)
+        new.pop("priorityUntil", None)
+        if p:
+            new["priority"] = p
+            if u:
+                new["priorityUntil"] = u
+        _append("ledger.jsonl", new)
+    return new
+
+
+def _history_event(prev, h):
+    """What one ledger version of a row did, for `fleet learn show`."""
+    if prev is None:
+        return "added"
+    if h.get("status") != prev.get("status"):
+        return h.get("status") or "?"
+    if (h.get("priority"), h.get("priorityUntil"), h.get("bumpedAt")) != \
+            (prev.get("priority"), prev.get("priorityUntil"), prev.get("bumpedAt")):
+        return "bump"
+    if stack_of(h) != stack_of(prev):
+        return "stack %s" % stack_of(h)
+    return h.get("by") or "update"
+
+
+def history_lines(lid):
+    out, prev = [], None
+    for h in history(lid):
+        ev = _history_event(prev, h)
+        if ev == "bump":
+            p = int(h.get("priority") or 0)
+            extra = "priority %d%s" % (p, " until %s" % h["priorityUntil"] if p and h.get("priorityUntil") else "")
+            out.append("  %s bump %s" % (h.get("bumpedAt") or h.get("at"), extra))
+        else:
+            out.append("  %s %s (%s, by %s)" % (h.get("at"), ev, h.get("status"), h.get("by")))
+        prev = h
+    return out
 
 
 DERIVED_BY = ("sync", "watch", "source")
@@ -517,10 +615,13 @@ def _ts_num(s):
     return dt.timestamp() if dt else 0.0
 
 
-def serve_order(rows=None):
+def serve_order(rows=None, now=None):
     """A sort key for rows: manual first (newest request, then lid), then auto rows near a manual topic or work
-    subject, then the other auto rows. Callers append their own tie-breaks (due, at, cid)."""
+    subject, then the other auto rows. Inside each stack a higher effective priority (priority_of(), set by add
+    --priority or bump) serves first; with every priority 0 the order is the one above. Callers append their own
+    tie-breaks (due, at, cid)."""
     rows = items() if rows is None else rows
+    now = _now(now)
     groups, msubj = {}, set()
     for r in rows:
         if stack_of(r) != "manual":
@@ -531,9 +632,9 @@ def serve_order(rows=None):
 
     def key(r):
         if stack_of(r) == "manual":
-            return (0, -groups.get(topic_of(r).lower(), 0.0), _idnum(r["lid"]))
+            return (0, -priority_of(r, now), -groups.get(topic_of(r).lower(), 0.0), _idnum(r["lid"]))
         near = topic_of(r).lower() in groups or bool(msubj and _row_subjects(r) & msubj)
-        return (1, 0 if near else 1, 0)
+        return (1, -priority_of(r, now), 0 if near else 1, 0)
     return key
 
 
@@ -1314,18 +1415,48 @@ def _idnum(i):
     return int(i[1:]) if isinstance(i, str) and i[1:].isdigit() else -1
 
 
-def due(now=None, topic=None):
+def _focus_sets(tags=None, lids=None, cids=None):
+    """Normalize the repeatable focus filters: tags (case-insensitive), lids (L<n> or ranges), cids (C<n>)."""
+    tg = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
+    ls = set(parse_lids(lids)) if lids else set()
+    cs = set()
+    for a in cids or []:
+        for part in str(a).split(","):
+            part = part.strip()
+            if not CID_RE.match(part):
+                raise Refused("bad card id %r (want C<n>)" % part)
+            cs.add(part)
+    return tg, ls, cs
+
+
+def focus(r, topic=None, tags=None, lids=None):
+    """A row passes the focus filters: AND across kinds (topic, tags, lids), OR within a kind. tags and lids are
+    sets from _focus_sets(); an empty filter passes everything."""
+    if topic is not None and not on_topic(r, topic):
+        return False
+    if tags and not tags & {str(t).strip().lower() for t in (r.get("tags") or [])}:
+        return False
+    if lids and r["lid"] not in lids:
+        return False
+    return True
+
+
+def due(now=None, topic=None, tags=None, lids=None, cids=None, include_not_due=False):
     """Cards due now: the manual stack first (newest request first, then row order), then auto cards near a manual
-    topic, then the rest, each oldest due first; topic narrows to rows on_topic() (a ticket, PR, release or topic
-    name, or an entity whose subtree holds the row). Teach-first: a card is due only after its row's lesson was seen."""
+    topic, then the rest, each by priority then oldest due first; topic narrows to rows on_topic() (a ticket, PR,
+    release or topic name, or an entity whose subtree holds the row). tags, lids and cids (lists) focus further:
+    AND across kinds, OR within one. include_not_due also serves the focused cards that are not due yet (a review
+    still schedules them honestly). Teach-first: a card is served only after its row's lesson was seen."""
     now = _now(now)
+    tg, ls, cs = _focus_sets(tags, lids, cids)
     seen_l = seen_lids()
     rows = items()
     by_lid = {r["lid"]: r for r in rows if r.get("status") == "confirmed"
-              and (topic is None or on_topic(r, topic)) and r["lid"] in seen_l}
+              and focus(r, topic, tg, ls) and r["lid"] in seen_l}
     out = [c for c in _cards() if not c.get("retired") and c.get("lid") in by_lid
-           and (_parse_ts((c.get("sched") or {}).get("due")) or now) <= now]
-    sk = serve_order(rows)
+           and (not cs or c.get("cid") in cs)
+           and (include_not_due or (_parse_ts((c.get("sched") or {}).get("due")) or now) <= now)]
+    sk = serve_order(rows, now)
     out.sort(key=lambda c: sk(by_lid[c["lid"]]) + ((c.get("sched") or {}).get("due") or "", _idnum(c["cid"])))
     return out
 
@@ -1799,14 +1930,21 @@ def _md_row(r, pf):
     return "\n".join(lines)
 
 
-def export(to=None):
+def export(to=None, topic=None, tags=None, lids=None, cids=None):
+    """Markdown, one file per topic. topic, tags, lids and cids focus it the way they focus due() and quiz (AND
+    across kinds, OR within one; a cid selects its row), so a focused export holds the rows a focused quiz draws
+    from. No filter = every live row."""
+    tg, ls, cs = _focus_sets(tags, lids, cids)
     d = os.path.abspath(os.path.expanduser(to or os.path.join(learn_dir(), "export")))
     if os.environ.get("FLEET_ROLE") == "learn" and not _inside(d, learn_dir()):
         raise Refused("role learn may export only under %s, not %s" % (learn_dir(), d))
+    card_lids = {c.get("lid") for c in _cards() if c.get("cid") in cs} if cs else None
     os.makedirs(d, exist_ok=True)
     pf = rebuild_proof()
     groups = {}
     for r in items():
+        if not focus(r, topic, tg, ls) or (card_lids is not None and r["lid"] not in card_lids):
+            continue
         groups.setdefault(r.get("topic") or "topic", []).append(r)
     written = []
     for topic, rs in sorted(groups.items()):
@@ -1831,9 +1969,11 @@ def _where(c):
     return "%s:%s" % (s.get("type"), s.get("ref"))
 
 
-def quiz(inp=None, out=None, max_cards=30, now=None, topic=None):
+def quiz(inp=None, out=None, max_cards=30, now=None, topic=None, tags=None, lids=None, cids=None,
+         include_not_due=False):
     """Deterministic terminal quiz over due cards; reads one line per answer. Returns the review rows.
-    The prompt never names the source; the source quote and where it came from show after grading."""
+    The prompt never names the source; the source quote and where it came from show after grading.
+    topic, tags, lids, cids and include_not_due focus the cards as in due()."""
     human_only("take the quiz")
     inp, out = inp or sys.stdin, out or sys.stdout
     done = []
@@ -1846,11 +1986,18 @@ def quiz(inp=None, out=None, max_cards=30, now=None, topic=None):
             raise EOFError
         return ln.rstrip("\n")
 
-    cards_due = due(now, topic=topic)[:max_cards]
+    cards_due = due(now, topic=topic, tags=tags, lids=lids, cids=cids, include_not_due=include_not_due)[:max_cards]
+    focus_txt = "".join(" %s %s" % (k, ",".join(v)) for k, v in (("tag", tags), ("row", lids), ("card", cids)) if v)
     if not cards_due:
-        out.write("nothing due%s. %s\n" % (" on topic %s" % topic if topic else "", _status_line(now)))
+        out.write("nothing due%s%s. %s\n" % (" on topic %s" % topic if topic else "", focus_txt and " for" + focus_txt,
+                                            _status_line(now)))
         return done
-    out.write("%d card(s) due. Answer, or q to stop.\n" % len(cards_due))
+    if include_not_due:
+        tnow = _now(now)
+        early = sum(1 for c in cards_due if (_parse_ts((c.get("sched") or {}).get("due")) or tnow) > tnow)
+        out.write("%d card(s), %d not due yet. Answer, or q to stop.\n" % (len(cards_due), early))
+    else:
+        out.write("%d card(s) due. Answer, or q to stop.\n" % len(cards_due))
     try:
         for c in cards_due:
             t0 = time.time()
@@ -1936,6 +2083,7 @@ def _parser():
     a.add_argument("--tag", action="append", default=[])
     a.add_argument("--teach", action="store_true")
     a.add_argument("--manual", action="store_true")
+    a.add_argument("--priority", type=int, default=0)
     st = sp.add_parser("stack")
     st.add_argument("lids", nargs="*")
     g = st.add_mutually_exclusive_group()
@@ -1964,16 +2112,27 @@ def _parser():
     dr = sp.add_parser("drop")
     dr.add_argument("lid")
     dr.add_argument("--reason", required=True)
+    bp = sp.add_parser("bump")  # issue #106
+    bp.add_argument("lid")
+    bp.add_argument("--priority", type=int, required=True)
+    bp.add_argument("--until")
     sy = sp.add_parser("sync")
     sy.add_argument("--goal")
     sy.add_argument("--lane")
     sy.add_argument("--json", action="store_true")
     du = sp.add_parser("due")
     du.add_argument("--json", action="store_true")
-    du.add_argument("--topic")
     qz = sp.add_parser("quiz")
     qz.add_argument("--max", type=int, default=30)
-    qz.add_argument("--topic")
+    ex = sp.add_parser("export")
+    ex.add_argument("--to")
+    for f in (du, qz, ex):  # issue #106: focus filters, AND across kinds, OR within one
+        f.add_argument("--topic")
+        f.add_argument("--tag", action="append", default=[])
+        f.add_argument("--lid", action="append", default=[])
+        f.add_argument("--cid", action="append", default=[])
+    for f in (du, qz):
+        f.add_argument("--include-not-due", dest="include_not_due", action="store_true")
     rv = sp.add_parser("review")
     rv.add_argument("cid")
     rv.add_argument("--answer", default="")
@@ -1983,8 +2142,6 @@ def _parser():
     pr.add_argument("--check", action="store_true")
     pr.add_argument("--diff", action="store_true")
     sp.add_parser("snapshot")
-    ex = sp.add_parser("export")
-    ex.add_argument("--to")
     le = sp.add_parser("lesson")
     le.add_argument("--topic")
     le.add_argument("--max", type=int, default=8)
@@ -2056,6 +2213,7 @@ def main(argv=None):
             subj = subjects(args.quote)
             r = add_item(args.kind, args.origin, args.quote, src, title=args.title, what=args.what, why=args.why,
                          status=args.status, tags=args.tag, stack="manual" if args.manual else "auto",
+                         priority=args.priority,
                          topic=args.topic or (subj[0] if subj and src.get("type") in FILTERED_SOURCES else None))
             make_cards()
             print("OK added %s (%s, %s%s)" % (r["lid"], r["origin"], r["status"], ", manual" if args.manual else ""))
@@ -2109,9 +2267,16 @@ def main(argv=None):
                 print(json.dumps(dict(r, history=history(args.lid), cards=cs), indent=1, sort_keys=True))
             else:
                 print(_md_row(r, rebuild_proof()).rstrip())
+                if r.get("priority"):
+                    eff = priority_of(r)
+                    print("- priority: %d%s%s" % (r["priority"], " until %s" % r["priorityUntil"]
+                                                  if r.get("priorityUntil") else "",
+                                                  " (expired, serves as 0)" if eff != r["priority"] else ""))
                 print("history: %d row(s); cards: %s" % (len(history(args.lid)),
                                                          ", ".join("%s %s" % (c["cid"], c["format"]) for c in cs)
                                                          or "none"))
+                for ln in history_lines(args.lid):
+                    print(ln)
         elif args.cmd == "confirm":
             confirm(args.lid, parse_source(args.source), args.quote)
             make_cards()
@@ -2119,6 +2284,10 @@ def main(argv=None):
         elif args.cmd == "drop":
             drop(args.lid, args.reason)
             print("OK dropped %s" % args.lid)
+        elif args.cmd == "bump":
+            r = bump(args.lid, args.priority, until=args.until)
+            print("OK bumped %s to priority %d%s" % (args.lid, r.get("priority") or 0, " until %s" % r["priorityUntil"]
+                                                     if r.get("priorityUntil") else ""))
         elif args.cmd == "sync":
             if args.goal or args.lane:
                 if not (args.goal and args.lane):
@@ -2150,15 +2319,23 @@ def main(argv=None):
                     why = (srcs.get("drainStopped") or {}).get(name) or "stopped at the drain bound"
                     print("sources: PARTIAL %s: %s; the next sync reads on" % (name, why))
         elif args.cmd == "due":
-            ds = due(topic=args.topic)
+            ds = due(topic=args.topic, tags=args.tag, lids=args.lid, cids=args.cid,
+                     include_not_due=args.include_not_due)
             if args.json:
                 print(json.dumps(ds, indent=1, sort_keys=True))
             else:
+                tnow = _now()
+                early = 0
                 for c in ds:
-                    print("%-5s %-5s %-7s %-7s %s" % (c["cid"], c["lid"], c["format"], c.get("origin"), c["prompt"]))
-                print("%d due" % len(ds))
+                    d = (c.get("sched") or {}).get("due")
+                    later = (_parse_ts(d) or tnow) > tnow
+                    early += later
+                    print("%-5s %-5s %-7s %-7s %s%s" % (c["cid"], c["lid"], c["format"], c.get("origin"), c["prompt"],
+                                                       "  [not due until %s]" % d if later else ""))
+                print("%d due" % (len(ds) - early) + (", %d not due yet" % early if args.include_not_due else ""))
         elif args.cmd == "quiz":
-            quiz(max_cards=args.max, topic=args.topic)
+            quiz(max_cards=args.max, topic=args.topic, tags=args.tag, lids=args.lid, cids=args.cid,
+                 include_not_due=args.include_not_due)
         elif args.cmd == "review":
             r = review(args.cid, args.answer, rating=args.rating)
             print("OK %s %s (%s)" % (args.cid, r["grade"], r["gradedBy"]))
@@ -2188,7 +2365,7 @@ def main(argv=None):
         elif args.cmd == "snapshot":
             print(json.dumps(snapshot(), indent=1, sort_keys=True))
         elif args.cmd == "export":
-            for w in export(args.to):
+            for w in export(args.to, topic=args.topic, tags=args.tag, lids=args.lid, cids=args.cid):
                 print("OK wrote %s" % w)
         elif args.cmd == "lesson":
             if args.json:

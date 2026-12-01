@@ -25,7 +25,8 @@ cards SHALL follow in place, cid and schedule kept. Moving rows is LEARN's or th
 ### Requirement: Manual cards are served first, the newest request on top
 Lessons and due cards SHALL be ordered: manual rows grouped by topic, the topic with the newest `stackAt` first, rows
 in lid order; then auto rows sharing a topic or work subject with a manual row; then the other auto rows. A topic
-with rows on both stacks SHALL be listed as two lessons, the manual one on its own.
+with rows on both stacks SHALL be listed as two lessons, the manual one on its own. Inside each stack a row's
+effective priority (learn-focus) SHALL sort first, higher ahead; with every priority 0 the order is the one above.
 
 #### Scenario: A manual card ahead of earlier-due auto cards
 - **WHEN** two auto cards came due a day before one manual card

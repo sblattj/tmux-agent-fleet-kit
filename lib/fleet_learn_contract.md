@@ -55,6 +55,9 @@ refused with `Refused`. `export(to=DIR)` is the one exception: the human may exp
 | `confirmedBy` | `{source, quote}` when a heard row was confirmed |
 | `stack` | `auto` (sync, sources, rebuild, a plain `add`) or `manual` (a card the human asked for: `add --manual`, `stack --manual`). Missing = `auto`. Manual rows are always teachable |
 | `stackAt` | manual rows only: when the human asked for it (the request time that orders the manual stack) |
+| `priority` | integer serve priority inside the row's stack (`add --priority N`, `bump`). Missing = 0; stored only when non-zero |
+| `priorityUntil` | optional ISO-8601 UTC time; at or after it the row serves as priority 0 again |
+| `bumpedAt` | when the last `bump` wrote this row version (a bump keeps the row's `at` and `by`) |
 
 ## Two stacks (manual ahead of auto)
 
@@ -63,6 +66,16 @@ grouped by topic, the topic with the newest `stackAt` first (the batch just aske
 in lid order inside it; then auto rows that share a topic or a work subject with a manual row (the topic signal);
 then every other auto row, oldest first (lessons) or oldest due first (due). A topic with rows on both stacks is
 listed once per stack, so the manual batch is taught on its own. Moving a row to manual again re-stamps `stackAt`.
+
+Priority (issue #106) sorts inside each stack, ahead of the order above: a higher effective priority (`priority_of()`:
+`priority`, or 0 once `priorityUntil` has passed) serves first, so a bumped auto row moves ahead of other auto rows but
+never ahead of a manual row. With every priority 0 the order is exactly the one above. `bump()` writes a new version of
+the row to the ledger (a history row, like confirm and drop), never an edit of `cards.jsonl`; like `curate`, a rebuild
+does not keep it.
+
+Focus (issue #106): `due()`, the quiz and `export()` take `topic`, `tags`, `lids` and `cids`: AND across kinds, OR
+within one (tags match case-insensitively; a cid selects its row for export). `include_not_due` (due and quiz) also
+serves focused cards that are not due yet; the review still schedules them, and teach-first still holds.
 
 Manual cards guide auto ones. `examples()` (`fleet learn examples`) lists the manual stack as few-shot examples
 (prompt and quote), newest request first, for LEARN to title new auto rows the way the human asks. learn.json
@@ -147,7 +160,9 @@ drop(lid, *, reason) -> dict     # a manual row's drop is recorded in manual.jso
 set_stack(lids, stack, now=None) -> list   # auto|manual, a new row version per changed lid + a manual.jsonl record;
                                 # LEARN or the human. add_item(..., stack="manual") makes a manual row directly
 stack_of(row) -> "auto"|"manual"
-serve_order(rows=None) -> key fn  # the two-stack sort key lessons and due() use
+serve_order(rows=None, now=None) -> key fn  # the two-stack sort key lessons and due() use; priority first in a stack
+bump(lid, priority, until=None, now=None) -> dict   # LEARN or the human; a new row version with priority/priorityUntil
+priority_of(row, now=None) -> int   # the effective priority (0 after priorityUntil)
 examples(topic=None, max_n=20) -> list   # [{lid, topic, kind, prompt, quote}] from the manual stack
 items(*, origin=None, status=None, include_retired=False) -> list   # latest row per lid
 item(lid) -> dict
@@ -157,7 +172,7 @@ make_cards(now=None, formats=None) -> list   # new cards for rows without them; 
                                 # "cardFormats", else recall/source/choice. explain (answer = row what) and apply
                                 # (answer = row why) are made only when asked for and only if the row has that field
 reviews(lid=None) -> list       # reviews.jsonl rows, oldest first (score history for the phase 7 page)
-due(now=None) -> list           # cards due
+due(now=None, topic=None, tags=None, lids=None, cids=None, include_not_due=False) -> list   # cards due (focused)
 review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail=None, latencyMs=None) -> dict
                                 # grades, appends reviews.jsonl, updates sched + proof. The TUI and the phase 7
                                 # page both call this, so a page answer and a TUI answer end in the same state.
@@ -171,7 +186,7 @@ use_scheduler(fn)               # fn(sched: dict, rating: str, now: datetime) ->
                                 # (tests); use_scheduler(None) goes back to learn.json
 rebuild_proof() -> dict
 snapshot(now=None) -> dict      # below; read-only, for the phase 7 page and status lines
-export(to=None) -> list[str]
+export(to=None, topic=None, tags=None, lids=None, cids=None) -> list[str]
 ```
 
 ## snapshot() shape
