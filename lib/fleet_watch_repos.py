@@ -232,10 +232,11 @@ def _load_ask(state):
 
 
 def _authentic(row):
-    """(ok, by): the human gave this answer: a `fleet decisions pick` (its row carries `via`) or the desk's own
-    decision_answer (its log row's `by` is the desk)."""
+    """(ok, by): the human gave this answer: a `fleet decisions pick` or the UI (human_only-gated; its row carries
+    `via` such as "ui"), or the desk's own decision_answer (its log row's `by` is the desk). `via: "desk"` alone
+    proves nothing: `fleet mesh mark` stamps it for any caller, so that case needs the desk's log row."""
     import fleet_mesh as mesh
-    if row.get("via"):
+    if row.get("via") and row.get("via") != "desk" and row.get("answerKind"):
         return True, "human via %s" % row["via"]
     by = None
     for rec in mesh._parse_lines(mesh.decisions_log_path()):
@@ -253,26 +254,30 @@ def _choice(row):
 
 
 def apply_answer(state, pending, row):
-    """Copy what the answer names into the accepted list. Returns the outcome text."""
+    """Copy what the answer names into the accepted list. Returns (by, outcome, left): `by` is None when the answer
+    was not the human's; `left` is the offered difference the answer did not take (a pick of 2 of 10 leaves 8),
+    which counts as answered too, so WATCH does not re-ask it until the suggestion moves."""
     ok, by = _authentic(row)
     if not ok:
-        return None, "answered by %s, not the human: nothing written" % (by or "an unrecorded sender")
+        return None, "answered by %s, not the human: nothing written" % (by or "an unrecorded sender"), None
     choice = _choice(row)
     answer = row.get("answer") or ""
-    applied = 0
+    applied, left = 0, []
     for d in pending.get("changes") or []:
+        add = drp = []
         if choice == "accept":
             add, drp = d["add"], d["drop"]
         elif choice == "own" and not d.get("private"):
             named = {m.group(2): m.group(1) for m in _TOKEN.finditer(answer)}
             add = [r for r in d["add"] if r in named and named[r] != "-"]
             drp = [r for r in d["drop"] if r in named and named[r] != "+"]
-        else:
-            continue
         if add or drp:
             change(state, d["account"], add=add, drop=drp, by=by, how="call", call_id=row.get("id"), answer=answer)
             applied += 1
-    return by, "%s (%s): %s" % (choice, by, "applied" if applied else "nothing changed")
+        rest = dict(d, add=[r for r in d["add"] if r not in add], drop=[r for r in d["drop"] if r not in drp])
+        if rest["add"] or rest["drop"]:
+            left.append(rest)
+    return by, "%s (%s): %s" % (choice, by, "applied" if applied else "nothing changed"), left
 
 
 def reconcile(state=None, cfg=None, may_ask=True):
@@ -293,11 +298,11 @@ def reconcile(state=None, cfg=None, may_ask=True):
             elif row.get("status") == "open":
                 return None  # one call at a time
             else:
-                by, said = apply_answer(state, pend, row)
+                by, said, left = apply_answer(state, pend, row)
                 ask.pop("pending")
                 ask.update(lastCallId=pend.get("callId"), lastOutcome=said)
-                if by:  # only the human's answer settles this difference
-                    ask["lastSig"] = pend.get("sig")
+                if by:  # only the human's answer settles it: what he saw and did not take is not asked again
+                    ask["lastSig"] = signature(left)
                 said = "%s %s" % (pend.get("callId"), said)
             A._write_private(p, ask)
         diffs = differences(state, cfg)
@@ -389,10 +394,7 @@ def main(argv=None):
             if a.json:
                 print(json.dumps(doc if (a.all or not doc) else A._public_doc(doc), sort_keys=True))
             else:
-                lines = A.render(doc, a.all)
-                if doc:
-                    lines[0] = "suggested " + lines[0] + " (no effect until accepted)"
-                print("\n".join(lines))
+                print("\n".join(A.render(doc, a.all)))
         elif a.cmd == "accepted":
             if a.json:
                 print(json.dumps({"accepted": load_accepted(), "problemRepos": problem_repos()}, sort_keys=True))

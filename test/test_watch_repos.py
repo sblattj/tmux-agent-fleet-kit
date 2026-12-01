@@ -145,6 +145,23 @@ class SplitTest(Base):
         gh = GH(C.source_cfg_with_me(SENTINEL_CFG, src), {}, {})
         self.assertEqual(gh.accept_webhook({"x-github-event": "pull_request"}, json.dumps(hook).encode()), [])
 
+    def test_notifications_of_an_unaccepted_repo_are_dropped(self):
+        A.refresh(self.st, FakeRun(), default_http())
+        import fleet_watch_repos as R
+        R.accept(["octo-dev/kit"], by="human-test", state=self.st)
+        src = SENTINEL_CFG["sources"][0]
+        gh = GH(C.source_cfg_with_me(SENTINEL_CFG, src), {"token": "ghp_fakeTok000000000000000000000000000"}, {})
+        gh.me_names = {"octo-dev"}
+
+        def note(repo):
+            return {"id": repo, "reason": "review_requested", "updated_at": NOW, "repository": {"full_name": repo},
+                    "subject": {"title": "t", "type": "Issue", "url": "https://api.github.com/repos/%s/issues/1" % repo}}
+        body = json.dumps([note("octo-dev/kit"), note("octo-dev/tool")]).encode()
+        gh.http = lambda m, u, h, t: (200, {}, body)
+        evs, _ = gh._poll_notifications({}, 10)
+        self.assertNotIn("octo-dev/tool", repr([getattr(e, "__dict__", e) for e in evs]))
+        self.assertIn("octo-dev/kit", repr([getattr(e, "__dict__", e) for e in evs]), "control: an accepted repo's notification maps")
+
     def test_literal_list_is_already_accepted(self):
         plain = {"sources": [{"name": "github", "kind": "github", "repos": ["lab/shared"]}]}
         calls = self.poll(plain)
@@ -199,6 +216,32 @@ class AskTest(Base):
         self.answer_as(mesh.desk_name(), self.calls_from_watch()[0]["id"], "+octo-dev/kit +evil/repo")
         self.loop()
         self.assertEqual(self.accepted(), ["octo-dev/kit"], "only offered repos are taken")
+        self.loop()
+        self.assertEqual(len(self.calls_from_watch()), 1, "what he saw and did not take is not asked again")
+        os.environ["FLEET_ACTIVE_NOW"] = "2026-12-03T12:00:00Z"  # control: a moved suggestion asks again
+        from test_watch_active import FakeHTTP, TOKENS, contrib
+        A.refresh(self.st, FakeRun(), FakeHTTP({TOKENS["octo-dev"]: contrib(
+            commits=[("octo-dev/kit", 5), ("octo-dev/new", 9)], login="octo-dev")}))
+        self.loop()
+        self.assertEqual(len(self.calls_from_watch()), 2)
+
+    def test_a_desk_mark_by_anyone_is_not_the_humans_answer(self):
+        A.refresh(self.st, FakeRun(), default_http())
+        self.loop()
+        import fleet_mesh as mesh  # `fleet mesh mark` stamps via=desk for any caller
+        mesh.mark_decision(self.calls_from_watch()[0]["id"], "a", extra={"via": "desk"}, only_open=True,
+                           status="answered")
+        self.loop()
+        self.assertEqual(self.accepted(), [])
+
+    def test_cost_mode_holds_the_ask(self):
+        A.refresh(self.st, FakeRun(), default_http())
+        os.environ["FLEET_COST_MODE"] = "on"
+        self.loop()
+        self.assertEqual(self.calls_from_watch(), [])
+        os.environ.pop("FLEET_COST_MODE")  # control
+        self.loop()
+        self.assertEqual(len(self.calls_from_watch()), 1)
 
     def test_an_answer_not_given_by_the_desk_writes_nothing(self):
         A.refresh(self.st, FakeRun(), default_http())

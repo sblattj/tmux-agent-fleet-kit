@@ -857,7 +857,10 @@ same thing) instead of a list. WATCH keeps a SUGGESTED list of the repos where y
 only the repos you ACCEPTED. When the suggestion moves, the poll loop opens one DECIDE call, "Update the watched
 repos? octo-dev: +a/b -c/d", with accept all, pick (type `+owner/repo -owner/repo`) and keep as is. Your answer is
 the only thing that copies repos over; WATCH asks once per difference and never repeats it, and with nothing accepted
-yet it makes no GitHub call at all. A literal `"repos": [...]` list is yours already and is polled as written.
+yet it makes no GitHub call at all; its notifications are limited to accepted repos too. A pick of some repos settles
+the rest of that offer: WATCH asks again only when the suggestion moves. While WATCH auto is off nothing is asked or
+applied; an answer given meanwhile is applied on the first scheduled pass after auto is back on. A literal
+`"repos": [...]` list is yours already and is polled as written.
 
 ```
 fleet watch active init              # starter watch.json: GitHub (per account) + whosaid ($WHOSAID_WORKSPACE), then a refresh

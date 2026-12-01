@@ -1,4 +1,5 @@
-"""WATCH active repos (issue #149): the GitHub repos WATCH polls, derived from where the developer is active.
+"""WATCH suggested repos (issues #149, #166): GitHub repos ranked by where the developer is active. WATCH polls one
+only after the human accepts it (fleet_watch_repos.py).
 
   fleet watch active refresh [--json]        derive the ranked list now (always runs, auto off or cost mode on too)
   fleet watch active show [--all] [--json]   print it; a private account's repo names are withheld unless --all
@@ -385,6 +386,7 @@ def resolve_source_cfg(src, state=None):
         return src
     out = dict(src)
     out["repos"] = fleet_watch_repos.accepted_for(state, src.get("account"))
+    out["acceptedOnly"] = True  # notifications too: only accepted repos (#166)
     if not out["repos"]:
         out["noneAccepted"] = True
     return out
@@ -474,7 +476,7 @@ def init(state=None, run=None, http=None, force=False, workspace=None):
             _write_private(cp, cur)
             lines.append("whosaid: cursor seeded at the newest meeting, so only new meetings are routed")
     doc = refresh(st, run, http)
-    lines.append("active repos: " + summary(doc))
+    lines.append("suggested repos (no effect until accepted): " + summary(doc))
     return lines
 
 
@@ -490,7 +492,7 @@ def summary(doc):
 def render(doc, show_private=False):
     if not doc:
         return ["no active repo list yet: run `fleet watch active refresh`"]
-    out = ["active repos (window %sd, cap %s, at %s)" % (doc.get("windowDays"), doc.get("cap"), doc.get("at"))]
+    out = ["suggested repos, polled once accepted (window %sd, cap %s, at %s)" % (doc.get("windowDays"), doc.get("cap"), doc.get("at"))]
     accts = sorted((doc.get("accounts") or {}).items(), key=lambda kv: kv[0] != doc.get("default"))
     for login, a in accts:
         repos = a.get("repos") or []

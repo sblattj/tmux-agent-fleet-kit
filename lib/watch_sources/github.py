@@ -105,6 +105,7 @@ class GitHubSource(Source):
         # reaching here would otherwise be split into one-letter repo names
         self.bad_repos = isinstance(repos, str)
         self.none_accepted = bool(cfg.get("noneAccepted"))  # #166: watch nothing until the human accepts a repo
+        self.accepted_only = bool(cfg.get("acceptedOnly"))  # #166: a sentinel source: notifications of accepted repos
         self.repos = [] if self.bad_repos else list(repos)
         self.max_events = int(cfg.get("maxEventsPerPoll") or DEFAULTS["maxEventsPerPoll"])
         self.quote_chars = int(cfg.get("quoteChars") or DEFAULTS["quoteChars"])
@@ -286,6 +287,8 @@ class GitHubSource(Source):
         out = []
         for n in self._json_list(url, body)[:budget]:
             repo = (n.get("repository") or {}).get("full_name")
+            if self.accepted_only and repo not in self.repos:
+                continue  # #166: a repo the human has not accepted stays unwatched, notifications included
             if repo in self.repos and n.get("reason") in EVENTS_COVER:
                 continue  # the repo's own event feed already carries this one; one ask, not two
             ev = self.map_notification(n)
