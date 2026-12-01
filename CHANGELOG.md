@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.48.3 (2026-12-01)
+
+### Fixed
+
+- `test/test_mesh_stale.py` no longer flakes under parallel suite load with `no reply from the mesh server within 15s`. Its reader did `select()` on the server's stdout and then `readline()` on the buffered file object. When both replies of the re-exec test's two-request write were already in the pipe, the first `readline()` buffered both, and the second read waited out its bound for a line it already had. Load only made that likely, and a longer bound did not help. The reader now reads the raw fd into its own buffer. Server stderr is kept in the test's temp dir and its tail is shown on a no-reply failure. A new `TestReader` covers two replies in one chunk. With an injected 1 s pause after each send, the re-exec test failed 20 of 20 runs on main and passes 20 of 20 with the fix. Test-only: no server code changed. (#186)
+
 ## v0.48.2 (2026-12-01)
 
 ### Fixed

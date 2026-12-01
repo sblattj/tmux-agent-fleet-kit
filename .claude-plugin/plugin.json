@@ -1,6 +1,6 @@
 {
   "name": "fleet",
-  "version": "0.48.2",
+  "version": "0.48.3",
   "description": "tmux agent fleet kit: the fleet skills (fleet:<name>), the fleet mesh MCP server, the pinned cdp-toolkit MCP server and the skill add-on hook, loaded in place from this checkout",
   "author": {
     "name": "tmux-agent-fleet-kit"
