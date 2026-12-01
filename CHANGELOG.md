@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.7 (2026-12-01)
+
+### Fixed
+
+- `fleet desks restart DESK` no longer stops a desk it can't bring back. Before stopping, the runner checks that no other process of this fleet holds the desk's name outside the desk's own pane (`lib/fleet_name_holder.py --all --exclude-tree --claude-home`); if one does, nothing is stopped and the FAIL names its pid and command line. A relaunch that fails `already live` (the stopped CLI still exiting) is retried once after `FLEET_RESTART_RETRY_WAIT` seconds (default 5); if it still fails, the outcome line carries the launcher's FAIL line, the holder, and the `fleet desks up --only DESK --resume` to run. `fleet launch`'s `no desks` FAIL now includes the FAIL line `fleet desks up` printed. No desk needs a restart for the fix. (#180)
+
 ## v0.47.6 (2026-12-01)
 
 ### Fixed
