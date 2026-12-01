@@ -18,9 +18,9 @@
   <div id="err"></div>
 </div>
 <script>
-  // The shell calls this through window.eval when the hub never answers.
-  window.fleetUiError = function (text) {
-    document.getElementById("msg").textContent = "The fleet hub did not answer.";
+  // The shell calls this through window.eval when it can't find the kit or the hub never answers.
+  window.fleetUiError = function (text, title) {
+    document.getElementById("msg").textContent = title || "The fleet hub did not answer.";
     var e = document.getElementById("err");
     e.textContent = text;
     e.style.display = "block";
