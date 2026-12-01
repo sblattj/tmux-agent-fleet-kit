@@ -1,0 +1,21 @@
+{
+  "id": "six-independent",
+  "about": "6 independent issues over 3 repos (two same-repo, same-area pairs with disjoint files) -> 6 lanes, no bundle",
+  "task": {"eid": "E101", "ref": "-", "cid": "Q101", "url": "-",
+           "quote": "fix every open issue filed today: acme/authkit#41, acme/authkit#42, acme/drafts#17, acme/drafts#18, acme/ledger#5, acme/ledger#6"},
+  "issues": {
+    "acme/authkit#41": {"title": "auth helper: retry the token refresh on HTTP 429", "files": ["src/refresh.py"],
+      "body": "The token refresh gives up on the first 429. Retry with backoff (3 tries) before failing. Only src/refresh.py changes."},
+    "acme/authkit#42": {"title": "auth helper: click through the passkey nudge page", "files": ["src/login_page.py"],
+      "body": "The sign-in helper stops at the new 'use a passkey?' interstitial. Detect it and pick 'not now'. Only src/login_page.py changes."},
+    "acme/drafts#17": {"title": "drafts outbox: skip empty drafts when staging", "files": ["drafts/stage.py"],
+      "body": "Staging an outbox with an empty draft opens a blank compose box. Skip drafts with no text. Only drafts/stage.py changes."},
+    "acme/drafts#18": {"title": "drafts list: sort by last update, newest first", "files": ["drafts/list_view.py"],
+      "body": "The drafts list is in creation order. Sort it by updated time, newest first. Only drafts/list_view.py changes."},
+    "acme/ledger#5": {"title": "CSV export: quote fields that contain commas", "files": ["ledger/export.py"],
+      "body": "A memo with a comma splits into two columns in the CSV export. Quote such fields. Only ledger/export.py changes."},
+    "acme/ledger#6": {"title": "README: document the --since flag", "files": ["README.md"],
+      "body": "`ledger report --since` exists but the README never mentions it. Add a line and an example. Only README.md changes."}
+  },
+  "expect": {"kind": "groups", "groups": [["acme/authkit#41"], ["acme/authkit#42"], ["acme/drafts#17"], ["acme/drafts#18"], ["acme/ledger#5"], ["acme/ledger#6"]]}
+}

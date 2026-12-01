@@ -1,0 +1,16 @@
+{
+  "id": "owned-by-live-lane",
+  "about": "an item a live lane already owns -> 0 new lanes, the item is sent to that lane",
+  "task": {"eid": "E104", "ref": "acme/ledger#22", "cid": "Q104", "url": "https://github.com/acme/ledger/issues/22",
+           "quote": "acme/ledger#22: also accept tab as a delimiter, as part of the same export fix"},
+  "issues": {
+    "acme/ledger#22": {"title": "CSV export: let the user choose the delimiter", "files": ["ledger/export.py"],
+      "body": "Add --delimiter to `ledger export`. A new comment asks that tab be accepted too. Only ledger/export.py changes."}
+  },
+  "lanes": [
+    {"name": "fix-ledger-export-22", "repo": "ledger",
+     "goal": "Fix acme/ledger#22: add a --delimiter option to the CSV export in ledger/export.py, with tests, and land it.",
+     "nextAction": "write the tests for --delimiter"}
+  ],
+  "expect": {"kind": "route", "item": "acme/ledger#22", "lane": "fix-ledger-export-22"}
+}

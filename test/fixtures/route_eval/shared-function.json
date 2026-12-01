@@ -1,0 +1,13 @@
+{
+  "id": "shared-function",
+  "about": "2 issues that rewrite the same function -> 1 lane that says why it bundles them",
+  "task": {"eid": "E102", "ref": "-", "cid": "Q102", "url": "-",
+           "quote": "fix acme/ledger#9 and acme/ledger#10"},
+  "issues": {
+    "acme/ledger#9": {"title": "parse_amount: accept negatives written in parentheses", "files": ["ledger/amount.py"],
+      "body": "Bank exports write -12.50 as (12.50). parse_amount() in ledger/amount.py rejects it. Teach parse_amount() the parenthesis form. The fix rewrites the body of parse_amount()."},
+    "acme/ledger#10": {"title": "parse_amount: accept thousands separators", "files": ["ledger/amount.py"],
+      "body": "1,234.56 fails in parse_amount() in ledger/amount.py. Strip thousands separators before parsing. The fix rewrites the body of parse_amount(), the same function #9 changes."}
+  },
+  "expect": {"kind": "groups", "groups": [["acme/ledger#9", "acme/ledger#10"]]}
+}

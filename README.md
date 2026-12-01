@@ -733,6 +733,23 @@ python3 test/run_all.py --serial   # one file at a time
 
 Each file runs in its own process group with a private `TMPDIR` and the caller's `FLEET_*` and `TMUX*` variables removed, so a run inside a lane never touches the live fleet. A file over the timeout is stopped (its process group, then anything still naming its `TMPDIR`) and counted as `TIMEOUT`. Every file's output is kept in `<logs>/<file>.log` and the results in `<logs>/results.tsv`. The run ends with one line per failed or timed-out file and a `run_all: PASS|FAIL` summary, and exits 1 on any failure. The slowest files from the last run start first (`~/.cache/tafk-tests/timings.tsv`), and a python file whose last run took over 30 s is split into shards of whole test methods. The file passes only if every shard does.
 
+### ROUTE lane eval (live, opt-in)
+
+`test/eval_route_lanes.py` measures ROUTE's lane judgment from the outside: does a task become the right number of lanes? It is a live eval that spends model calls (Opus, the ROUTE desk's model, by default), so it is opt-in and not part of `run_all.py`.
+
+```bash
+python3 test/eval_route_lanes.py                     # every scenario once, against this tree's ROUTE text
+python3 test/eval_route_lanes.py --repeat 3          # repeats show the variance; a scenario passes only if every run does
+python3 test/eval_route_lanes.py --scenario six-independent --root ~/.wt/tafk/my-branch   # another tree's role text
+python3 test/eval_route_lanes.py --list              # the scenarios
+```
+
+Each scenario in `test/fixtures/route_eval/*.json` is a TASK plus the facts ROUTE can see (issues with titles, bodies and the files they touch, live lanes) and the expected result: 6 independent issues become 6 lanes; the same kind of task in the shape DECIDE forwards it live (a lookup by repo, two same-script pairs, no file paths in the bodies) becomes 4 to 6 lanes, where a pair may share a lane only with a reason; 2 issues that rewrite the same function become 1 lane that says why; 1 large issue with three independent parts becomes 3 lanes; an item a live lane already owns starts no lane and is sent to that lane.
+
+ROUTE runs headless (`claude -p` on the subscription) with its real role text (`roles/route.md` plus the tree's fleet rules), its role settings, the fleet-mesh server and the kit plugin, but without your user settings or home `CLAUDE.md`. DECIDE's forward line, built by the tree's own `lib/fleet_decisions.py`, waits in ROUTE's inbox. Each run gets a private `FLEET_STATE`, config dir and tmux socket, so it never touches the live fleet, and the cross-session tools are off. A `fleet` shim passes every `fleet launch` through the tree's real `fleet launch --dry-run`: a launch it refuses reaches ROUTE as-is and is not counted, and an accepted one is recorded instead of started. `gh` serves only the scenario's issues.
+
+The report gives one verdict per run (`PASS`, `FAIL`, or `INVALID` for a timeout or a run that never read its inbox), the lanes started against the lanes expected (a lane counts its goal's `parent` or `--parent` as its item), wrong bundles, missed splits and bundles without a reason, then one line per scenario. Every run's transcript, shim log and scratch state stay under `--out` (default `/tmp/route-eval-<time>`). Exit: 0 all pass, 1 any fail, 2 invalid only. Knobs: `--model`, `--timeout` (seconds per run, default 900), `--max-turns`, `--jobs`, and the `EVAL_ROUTE_*` env twins. `python3 -m unittest test/test_eval_route_score.py` checks the scorer and the shims without a model, and it is part of `run_all.py`.
+
 One file at a time:
 
 ```bash

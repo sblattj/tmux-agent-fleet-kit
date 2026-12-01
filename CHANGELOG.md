@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `test/eval_route_lanes.py`: a live, opt-in eval of how many lanes ROUTE starts per task. It runs ROUTE headless with its real role text against scripted scenarios (6 independent issues, 6 issues with two same-script pairs in the shape DECIDE forwards them, 2 issues on one function, 1 large issue with three parts, an item a live lane owns) in a private fleet state and tmux socket. Every `fleet launch` goes through the real launcher's `--dry-run` and is recorded instead of started. It scores lanes started against expected, wrong bundles, missed splits and bundles without a reason, with repeats for variance. The scorer and shims are tested without a model (`test/test_eval_route_score.py`). (#153)
+
 ## v0.48.4 (2026-12-01)
 
 ### Fixed
