@@ -55,4 +55,6 @@
 .pane-toggle button.on { background: var(--bg-raised); color: var(--fg); }
 .pane-above { flex: 0 1 auto; max-height: 50%; overflow: auto; padding: 8px 10px; border-bottom: 1px solid var(--border); }
 .pane-body { flex: 1; min-height: 0; overflow: auto; padding: 6px 10px; }
+/* DECIDE: the call cards scroll inside their own box so the chat under them keeps at least half the pane. */
+.pane-above + .pane-body { min-height: 50%; }
 .pane-empty { opacity: 0.7; }
