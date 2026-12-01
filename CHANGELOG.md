@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.33.0 (2026-12-01)
+
+WATCH's live-call Monitor gets re-armed mid-call: `fleet watch live-nudge` names the call's age in each nudge and re-nudges WATCH while the transcript grows and its Monitor heartbeat (`fleet watch live-nudge tee` / `ack`) has gone quiet.
 
 ### Fixed
 
