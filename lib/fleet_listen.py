@@ -454,8 +454,10 @@ class Listener:
         self.started = time.time()
         self.page_url = None
         self.classifier = make_classifier(cfg)
+        self.replay = False  # #166: a replayed recording is never a live call, so it starts no problem probe
         self.probe = probe_hear.ProbeAsks(cfg["probe"], self._probe_send, self._probe_note, is_secret=is_secret,
-                                          problem=self._probe_problem)
+                                          problem=self._probe_problem,
+                                          live=lambda: not self.replay and probe_hear.live_call_active())
         self.probe_asks = []
         self.watchers = [Watcher(w, self) for w in cfg["watchers"]]
         for w in self.watchers:
@@ -1329,6 +1331,7 @@ def main(argv):
                        capture_output=True)
     q = queue.Queue()
     lis = Listener(cfg, emit=(lambda s: print(s, flush=True)) if a.plain else None)
+    lis.replay = kind == "replay"
     src = Source(kind, arg, q, speed=speed, poll=a.poll, aliases=cfg["speakerAliases"])
     page = None
     if a.page:

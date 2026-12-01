@@ -842,7 +842,8 @@ fleet watch stats [--json]                                      counts per kind,
 fleet watch snapshot [--compact]                                snapshot() JSON
 fleet watch poll-now|pause|resume NAME, fleet watch release-held   the pane's verbs (shared with `fleet watch serve`)
 fleet watch live-nudge hook|ensure|run [--once]|ack|tee|status     keep WATCH on the live call across resumes (below)
-fleet watch active refresh|show [--all]|init [--force]|status   GitHub repos ranked by your own activity (#149)
+fleet watch active refresh|show [--all]|init [--force]|status   GitHub repos ranked by your own activity: the suggestion (#149)
+fleet watch repos suggested|accepted|accept R..|drop R..|ask    the accepted repos WATCH polls; only you change them (#166)
 fleet watch webhook serve [--config F] [--bind A] [--port N]    optional loopback webhook receiver (7349)
 fleet watch serve --open             # the hub's WATCH tab, http://127.0.0.1:7343/watch/?t=<token>: sources, counts, recent events; poll now, pause, resume, release held asks
 ```
@@ -851,14 +852,20 @@ Run `fleet watch status` as the WATCH window's non-LLM pane, and `fleet watch ru
 or a launchd/systemd job; it sleeps until the next source is due (at most 60 s per sleep). Credentials in
 `$FLEET_STATE/watch.json` are `env:`, `keychain:` or `cmd:` references only; `fleet watch check` exits 1 on a literal.
 
-**Watching the repos you work in (#149).** A `github` source can take `"repos": "active"` instead of a list. WATCH
-then polls the repos where you are actually active, and keeps that list fresh:
+**Watching the repos you work in (#149, #166).** A `github` source can take `"repos": "accepted"` (or `"active"`, the
+same thing) instead of a list. WATCH keeps a SUGGESTED list of the repos where you are actually active, but it polls
+only the repos you ACCEPTED. When the suggestion moves, the poll loop opens one DECIDE call, "Update the watched
+repos? octo-dev: +a/b -c/d", with accept all, pick (type `+owner/repo -owner/repo`) and keep as is. Your answer is
+the only thing that copies repos over; WATCH asks once per difference and never repeats it, and with nothing accepted
+yet it makes no GitHub call at all. A literal `"repos": [...]` list is yours already and is polled as written.
 
 ```
 fleet watch active init              # starter watch.json: GitHub (per account) + whosaid ($WHOSAID_WORKSPACE), then a refresh
 fleet watch active refresh           # rank now
 fleet watch active show [--all]      # the ranked list; --all includes a private account's repo names
 fleet watch active status            # identities used, list age, next refresh
+fleet watch repos accepted           # what WATCH polls, the open ask, and the problem-probe repos
+fleet watch repos accept a/b c/d     # accept in your own shell (an agent role is refused); drop works the same way
 ```
 
 Identities are the gh accounts signed in on the box (`gh auth status`) and `git config --global user.email`. The
@@ -866,7 +873,9 @@ active gh account is always used; another signed-in account only when `$FLEET_ST
 untracked) lists it. Each account gets one GraphQL `contributionsCollection` call over the window (commits, PRs
 opened, PRs reviewed per repo, private repos included where the token can see them), plus a commit search per extra
 email. score = commits + 3 x PRs + 2 x reviews; archived and excluded repos drop out; the top `cap` per account stay.
-The list lives in `$FLEET_STATE/watch/active-repos.json` (0600), never in a tracked file.
+The suggestion lives in `$FLEET_STATE/watch/suggested.json` and the accepted list in `watch/accepted-repos.json` (both
+0600), never in a tracked file. Upgrading from #149: the old `watch/active-repos.json` becomes the first suggestion and
+nothing is polled until you answer the call.
 
 ```
 // $FLEET_STATE/watch/active-config.json (optional; every key has a default)
@@ -879,8 +888,9 @@ A private account is watched like any other, but `show`, `status`, `init` and th
 count. Its source reads it with `"account": "<login>"` and its own `cmd:gh auth token --user <login>` reference.
 The scheduled loop (`fleet watch run`) refreshes a missing list or one older than `refreshHours`, but never while
 WATCH auto is off or cost mode is on (#147, checked on its own since `FLEET_COST_MODE=on` leaves auto alone);
-`fleet watch active refresh` always runs. With no list yet, a `"repos": "active"` poll fails with a message naming
-the refresh command, and the old list stays when a refresh fails. `init` seeds the whosaid cursor at the newest
+`fleet watch active refresh` always runs. With nothing accepted, a sentinel source polls nothing (no error), and the
+old suggestion stays when a refresh fails. Cost mode also holds the repo call. Problem probes run only during an
+active whosaid call (#166), and `fleet watch repos accepted` says when none of their repos are set. `init` seeds the whosaid cursor at the newest
 meeting, so the backlog is not routed to DECIDE.
 
 **Turning the automation off (#142).** WATCH and LEARN do work on their own: scheduled polls, probes, timer nudges,

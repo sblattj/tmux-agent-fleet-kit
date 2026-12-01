@@ -20,10 +20,12 @@ plus a REST commit search per email (at most PAGES pages each; it is attributed 
 numbers, so a verified email is not counted twice). score = commits*w.commits + prs*w.prs + reviews*w.reviews.
 Archived and excluded repos are dropped; the top `cap` per account are kept (ties by name).
 
-The list: $FLEET_STATE/watch/active-repos.json (0600), never a tracked file:
+The list is the SUGGESTION (#166): $FLEET_STATE/watch/suggested.json (0600), never a tracked file; a kit upgraded from
+#149 reads its old watch/active-repos.json until the next refresh writes suggested.json:
   {"at", "windowDays", "cap", "default": LOGIN, "accounts": {LOGIN: {"private", "restricted", "repos": [
    {"repo", "score", "commits", "prs", "reviews"}]}}}
-A github source opts in with "repos": "active" (plus "account": LOGIN for a non-default account);
+It is never polled as is. A github source with "repos": "accepted" (alias "active", plus "account": LOGIN for a
+non-default account) polls the ACCEPTED list (fleet_watch_repos.py), which only the human writes;
 fleet_watch_contract.source_cfg_with_me resolves it for WATCH, LEARN and the webhook receiver alike.
 
 Refresh schedule: `fleet watch run` (the scheduled loop) calls scheduled_refresh() before each poll. It refreshes
@@ -98,7 +100,8 @@ def state_dir(state=None):
 
 def paths(state=None):
     w = os.path.join(state_dir(state), "watch")
-    return {"dir": w, "config": os.path.join(w, "active-config.json"), "list": os.path.join(w, "active-repos.json")}
+    return {"dir": w, "config": os.path.join(w, "active-config.json"), "list": os.path.join(w, "suggested.json"),
+            "legacy": os.path.join(w, "active-repos.json")}  # #166: the #149 file, read as the first suggestion
 
 
 def _read_json(p):
@@ -351,8 +354,13 @@ def refresh(state=None, run=None, http=None, at=None):
 
 
 def load_list(state=None):
-    d = _read_json(paths(state)["list"])
-    return d if d and isinstance(d.get("accounts"), dict) else None
+    """The suggested list (#166), else a kit upgraded from #149's watch/active-repos.json, else None."""
+    p = paths(state)
+    for f in (p["list"], p["legacy"]):
+        d = _read_json(f)
+        if d and isinstance(d.get("accounts"), dict):
+            return d
+    return None
 
 
 def repos_for(state=None, account=None):
@@ -369,15 +377,16 @@ def repos_for(state=None, account=None):
 
 
 def resolve_source_cfg(src, state=None):
-    """A github source entry with "repos": "active" -> a copy whose repos is the derived list. With no list yet,
-    repos is [] and "activeMissing" is set, so the poll fails with a clear message while a webhook still maps."""
-    if not (isinstance(src, dict) and src.get("kind") == "github" and src.get("repos") == SENTINEL):
+    """A github source entry with "repos": "accepted" (or "active", the #149 alias) -> a copy whose repos is the
+    ACCEPTED list for its account (#166), never the suggestion. With none accepted, repos is [] and "noneAccepted"
+    is set: the source makes no HTTP call and maps no webhook until the human accepts a repo."""
+    import fleet_watch_repos
+    if not (isinstance(src, dict) and src.get("kind") == "github" and src.get("repos") in fleet_watch_repos.SENTINELS):
         return src
     out = dict(src)
-    repos = repos_for(state, src.get("account"))
-    out["repos"] = repos or []
-    if repos is None:
-        out["activeMissing"] = True
+    out["repos"] = fleet_watch_repos.accepted_for(state, src.get("account"))
+    if not out["repos"]:
+        out["noneAccepted"] = True
     return out
 
 

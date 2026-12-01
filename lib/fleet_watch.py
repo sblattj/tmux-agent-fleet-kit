@@ -58,6 +58,7 @@ import fleet_watch_creds as creds_mod  # noqa: E402
 import fleet_watch_rate as rate  # noqa: E402
 import fleet_auto  # noqa: E402  (issue #142: the WATCH/LEARN automation switch)
 import fleet_watch_active  # noqa: E402  (issue #149: repos from the developer's activity)
+import fleet_watch_repos  # noqa: E402  (issue #166: suggested vs accepted repos)
 
 
 def _load(name):
@@ -1121,7 +1122,15 @@ def run_loop(eng, state, a):
         if not a.once:  # #149: the derived GitHub repo list, refreshed when stale (skips in cost mode)
             ran, why = fleet_watch_active.scheduled_refresh(state)
             if ran or why.startswith("refresh failed"):
-                print("fleet watch: active repos " + why)
+                print("fleet watch: suggested repos " + why)
+            import fleet_cost_mode  # #166: settle an answered repo call; ask DECIDE when the suggestion moved
+            try:
+                cost = fleet_cost_mode.is_on()
+            except Exception:
+                cost = False
+            said = fleet_watch_repos.reconcile(state, getattr(eng, "cfg", None), may_ask=not cost)
+            if said:
+                print("fleet watch: repos " + said)
         try:
             res = eng.run_once(force=a.force, only=a.source or None)
         except RouteRefused as e:

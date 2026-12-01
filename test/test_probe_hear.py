@@ -46,7 +46,9 @@ class Base(unittest.TestCase):
         self.state = os.path.join(self.tmp, "state")
         os.makedirs(self.state)
         self.env = {"FLEET_STATE": self.state, "FLEET_NAME": "WATCH", "FLEET_DECIDE": "DECISIONS",
-                    "FLEET_ROUTE": "ORCHESTRATOR", "FLEET_TMUX_SOCKET": "probehear-none", "FLEET_ROLE": ""}
+                    "FLEET_ROUTE": "ORCHESTRATOR", "FLEET_TMUX_SOCKET": "probehear-none", "FLEET_ROLE": "",
+                    # #166: problem probes need an active call; never read the real machine's live transcripts
+                    "FLEET_LIVE_GLOB": os.path.join(self.tmp, "live", "*.jsonl")}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
 
@@ -230,6 +232,9 @@ class ListenProblemTest(Base):
     """Issue #144 through `fleet listen`'s real Listener: a problem line sends ROUTE one PROBE-REQUEST and notes it."""
 
     def listen(self, path=PFX):
+        os.makedirs(os.path.join(self.tmp, "live"), exist_ok=True)  # #166: a live whosaid call is growing
+        with open(os.path.join(self.tmp, "live", "call.jsonl"), "w") as f:
+            f.write(json.dumps({"meta": {"started": 1770026400.0}}) + "\n")
         L = load("fleet_listen")
         lis = L.Listener(L.load_config({"probe": {"problemRepos": ["acme/platform"], "minGapSec": 0}, "batchSec": 0}))
         old = os.environ.get("FLEET_ROLE")
@@ -460,7 +465,8 @@ class ProblemFilterTest(Base):
     def pa(self, **cfg):
         c = {"aliases": ALIASES, "problemRepos": ["acme/platform"]}
         c.update(cfg)
-        return self.H.ProbeAsks(c, self.sent.append, self.notes.append, now=lambda: self.t[0], problem=self.start)
+        return self.H.ProbeAsks(c, self.sent.append, self.notes.append, now=lambda: self.t[0], problem=self.start,
+                                live=lambda: True)  # #166: these lines are heard during an active call
 
     def test_problem_kinds_and_noise(self):
         k = self.H.problem_kind

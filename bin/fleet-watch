@@ -16,9 +16,12 @@
 #   fleet watch live-nudge hook|ensure|run|ack|tee|status                 keep WATCH on the live call across resumes (#134):
 #                                                                   SessionStart arm text; a tmux watcher that sends WATCH a
 #                                                                   LIVE-CALL message + wake per new live transcript file
-#   fleet watch active refresh|show [--all]|init [--force]|status   GitHub repos ranked by the developer's own
-#                                                                   activity, kept in $FLEET_STATE/watch (#149); a github
-#                                                                   source opts in with "repos": "active"
+#   fleet watch active refresh|show [--all]|init [--force]|status   the SUGGESTED GitHub repos, ranked by the developer's
+#                                                                   own activity, in $FLEET_STATE/watch (#149); no effect
+#                                                                   until accepted (#166)
+#   fleet watch repos suggested|accepted|accept R..|drop R..|ask    the ACCEPTED list a "repos": "accepted" (alias
+#                                                                   "active") source polls; only the human writes it,
+#                                                                   by answering WATCH's DECIDE call or in their shell (#166)
 #   fleet watch webhook serve [--config F] [--bind 127.0.0.1|::1] [--port N]   loopback webhook receiver (7349)
 # ---
 set -euo pipefail
@@ -31,6 +34,7 @@ case ${1:-} in
     [ -f "$LIB/fleet_watch_serve.py" ] || { echo "fleet watch serve: not installed (lib/fleet_watch_serve.py is missing)" >&2; exit 2; }
     exec python3 "$LIB/fleet_watch_serve.py" "$@" ;;
   active) shift; exec python3 "$LIB/fleet_watch_active.py" "$@" ;;  # issue #149
+  repos) shift; exec python3 "$LIB/fleet_watch_repos.py" "$@" ;;  # issue #166
   live-nudge) shift; exec python3 "$LIB/fleet_live_nudge.py" "$@" ;;  # issue #134
   webhook)  # webhook.py's __main__ hands off to the canonical watch_sources.webhook (one VERIFIERS registry)
     shift

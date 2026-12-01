@@ -25,7 +25,9 @@ slowdown, "we don't know why") starts one read-only problem probe through `fleet
 registers the probe row and sends ROUTE one PROBE-REQUEST (the only line WATCH ever sends ROUTE). The probe looks
 for likely causes and fixes across the candidate repos (probe.problemRepos, then aliases.default), and its findings
 come back to DECIDE as a call whose options are its solutions, plus no and nuke. No candidate repo: not probed,
-noted. Problem probes stop while `fleet auto status` says WATCH is off (#142).
+noted. Problem probes stop while `fleet auto status` says WATCH is off (#142), and start only during an active whosaid
+call (#166): between call_started and call_ended on the stream, else while a live transcript ($FLEET_LIVE_GLOB, see
+fleet_live_nudge) is still growing and its meta does not say ended. An explicit call_ended wins; unknown is not live.
 
 Filter, per call: one ask per target and one problem probe per problem (dedup); at most probe.maxPerCall asks (default 5); at least probe.minGapSec
 seconds between asks (default 60). A target dropped by the cap or the gap is noted once and not queued for later.
@@ -162,10 +164,11 @@ class ProbeAsks:
     problem(text, speaker, clock, statement, candidates) starts one problem probe and returns the line it sent
     (issue #144); None (the default) turns problem detection off for this caller."""
 
-    def __init__(self, cfg, send, note=None, now=time.time, is_secret=None, problem=None):
+    def __init__(self, cfg, send, note=None, now=time.time, is_secret=None, problem=None, live=None):
         self.cfg = config(cfg)
         self.send = send
         self.problem = problem
+        self.live = live or live_call_active  # #166: problem probes only during an active whosaid call
         self.note = note or (lambda s: None)
         self.now = now
         self.is_secret = is_secret or (lambda s: False)
@@ -223,6 +226,12 @@ class ProbeAsks:
         short = " ".join(text.split())[:60]
         cands = problem_candidates(self.cfg)
         why = None if cands else "no repo to search: set probe.problemRepos or aliases.default"
+        if not why:
+            try:
+                live = bool(self.live())
+            except Exception:
+                live = False
+            why = None if live else "no active whosaid call"
         why = why or self._gate()
         if why:
             self.note('problem probe for "%s" not sent (%s)' % (short, why))
@@ -237,6 +246,28 @@ class ProbeAsks:
         self.asked["problem:%d" % len(self.problems)] = clock
         self.last = self.now()
         return [line]
+
+
+def live_call_active(now=None):
+    """Issue #166: a whosaid call is active when a live transcript ($FLEET_LIVE_GLOB, else live-nudge.json's glob,
+    else ~/Recordings/.live/*.jsonl) was written within GROW seconds and its meta line does not say ended. Any doubt
+    (no file, unreadable, no fleet_live_nudge) is not live."""
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fleet_live_nudge", os.path.join(LIB, "fleet_live_nudge.py"))
+        ln = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ln)
+        import glob as _glob
+        t = time.time() if now is None else now
+        for p in _glob.glob(ln.live_glob()):
+            try:
+                if os.path.isfile(p) and t - os.path.getmtime(p) <= ln.grow_secs() and not ln.meta(p).get("ended"):
+                    return True
+            except OSError:
+                continue
+    except Exception:
+        return False
+    return False
 
 
 def start_problem(text, speaker, clock, statement, candidates, cli="claude"):
@@ -271,9 +302,15 @@ def read_cfg(path):
     return json.loads(text) if text.strip() else {}
 
 
-def run(stream, cfg, send, note, is_secret, parse, problem=None):
-    """Drive ProbeAsks from a line stream. Returns the count of asks and problem probes sent."""
-    pa = ProbeAsks(cfg, send, note, is_secret=is_secret, problem=problem)
+def run(stream, cfg, send, note, is_secret, parse, problem=None, live=None):
+    """Drive ProbeAsks from a line stream. Returns the count of asks and problem probes sent.
+    Issue #166: the stream's own call events say whether a call is active (call_started or an utterance event of a
+    session that has not ended: yes; call_ended: no); with no event seen yet, `live` (default live_call_active) does."""
+    seen = {"live": None}
+    ended_sessions = set()
+    fallback = live or live_call_active
+    pa = ProbeAsks(cfg, send, note, is_secret=is_secret, problem=problem,
+                   live=lambda: seen["live"] if seen["live"] is not None else fallback())
     n = ended = 0
     for raw in stream:
         line = raw.strip()
@@ -289,14 +326,20 @@ def run(stream, cfg, send, note, is_secret, parse, problem=None):
                 ev = d.get("event")
                 if ev == "call_started":
                     pa.new_call(d.get("session") or "call-%d" % ended)
+                    seen["live"] = True
+                    ended_sessions.discard(d.get("session"))
                     continue
                 if ev == "call_ended":
+                    seen["live"] = False
+                    ended_sessions.add(d.get("session"))
                     ended += 1
                     pa.new_call("ended-%d" % ended)  # a next call starts clean even if it reuses no session id
                     continue
                 if ev != "utterance":
                     continue  # for_me, decision, topic_revisit repeat an utterance's text; alive is a heartbeat
                 call = d.get("session") or None
+                if call and call not in ended_sessions:
+                    seen["live"] = True  # a follower resumed mid-call sees utterances without call_started
         u = parse(line)
         if not u or not u.get("final", True):
             continue

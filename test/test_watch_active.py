@@ -92,7 +92,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.st = tempfile.mkdtemp()
         self.env = {k: os.environ.get(k) for k in ("FLEET_STATE", "FLEET_ACTIVE_NOW", "FLEET_AUTO_NOW",
-                                                   "FLEET_COST_MODE", "FLEET_GH", "WHOSAID_WORKSPACE")}
+                                                   "FLEET_COST_MODE", "FLEET_GH", "WHOSAID_WORKSPACE", "FLEET_ROLE")}
         os.environ["FLEET_STATE"] = self.st
         os.environ["FLEET_ACTIVE_NOW"] = NOW
         os.environ["FLEET_AUTO_NOW"] = NOW
@@ -235,30 +235,37 @@ class ListFile(Base):
 
 
 class SourceResolution(Base):
-    def test_sentinel_resolves_in_source_cfg_with_me(self):
+    def test_sentinel_resolves_to_the_accepted_list_not_the_suggestion(self):
+        import fleet_watch_repos as R
         A.refresh(self.st, FakeRun(), default_http())
         cfg = {"sources": [{"name": "github", "kind": "github", "repos": "active"}]}
         out = C.source_cfg_with_me(cfg, cfg["sources"][0])
-        self.assertEqual(out["repos"], ["octo-dev/kit", "octo-dev/tool", "lab/shared"])
+        self.assertEqual(out["repos"], [])  # #166: a suggestion alone is never polled
+        self.assertTrue(out["noneAccepted"])
+        os.environ.pop("FLEET_ROLE", None)  # the human's shell (a lane's role would be refused)
+        R.accept(["lab/shared"], by="test", state=self.st)
+        for sentinel in ("active", "accepted"):
+            src = {"name": "github", "kind": "github", "repos": sentinel}
+            self.assertEqual(C.source_cfg_with_me({"sources": [src]}, src)["repos"], ["lab/shared"])
         plain = {"name": "g2", "kind": "github", "repos": ["a/b"]}
         self.assertEqual(C.source_cfg_with_me({"sources": [plain]}, plain)["repos"], ["a/b"])  # control
 
-    def test_missing_list_fails_the_poll_clearly(self):
+    def test_nothing_accepted_polls_nothing_and_does_not_fail(self):
         src = {"name": "github", "kind": "github", "repos": "active"}
         out = C.source_cfg_with_me({"sources": [src]}, src)
         self.assertEqual(out["repos"], [])
-        gh = C.load_source("github")(out, {}, {})
-        with self.assertRaises(C.SourceError) as cm:
-            gh.poll(None)
-        self.assertIn("fleet watch active refresh", str(cm.exception))
+        gh = C.load_source("github")(out, {"token": "ghp_fake"}, {})
+        gh.http = lambda *a: self.fail("no HTTP call with nothing accepted")
+        self.assertEqual(gh.poll(None)[0], [])
 
     def test_a_bare_string_never_becomes_letters(self):
         with self.assertRaises(C.SourceError):
             C.load_source("github")({"name": "g", "repos": "active"}, {}, {}).poll(None)
 
     def test_validate(self):
-        ok = {"sources": [{"name": "github", "kind": "github", "repos": "active"}]}
-        self.assertEqual(C.validate_config(ok), [])
+        for sentinel in ("active", "accepted"):
+            ok = {"sources": [{"name": "github", "kind": "github", "repos": sentinel}]}
+            self.assertEqual(C.validate_config(ok), [])
         bad = {"sources": [{"name": "github", "kind": "github", "repos": "everything"}]}
         self.assertTrue(any("repos" in e for e in C.validate_config(bad)))
 

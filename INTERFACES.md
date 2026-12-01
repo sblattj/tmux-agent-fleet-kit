@@ -73,10 +73,19 @@ register-renew.json    {"at": ISO, "rc": N} of the last roles.toml register_rene
 cost-mode.json         {"on", "since", "by", "autoPrior"} of `fleet cost-mode` (issue #147); cost-spend.json caches the spend source 60 s
 auto.json              {"watch"|"learn": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
                        entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
-watch/active-repos.json  {"at", "windowDays", "cap", "default", "accounts": {LOGIN: {"private", "restricted", "repos": [{"repo",
-                       "score", "commits", "prs", "reviews"}]}}} (0600, issue #149, lib/fleet_watch_active.py); a github source
-                       with "repos": "active" reads it. watch/active-config.json: the optional local config (accounts, emails,
-                       windowDays, cap, refreshHours, exclude, weights)
+watch/suggested.json   {"at", "windowDays", "cap", "default", "accounts": {LOGIN: {"private", "restricted", "repos": [{"repo",
+                       "score", "commits", "prs", "reviews"}]}}} (0600, issues #149/#166, lib/fleet_watch_active.py): the
+                       SUGGESTED repos; no effect until accepted. A kit upgraded from #149 reads watch/active-repos.json as the
+                       first suggestion. watch/active-config.json: the optional local config (accounts, emails, windowDays,
+                       cap, refreshHours, exclude, weights)
+watch/accepted-repos.json  {"default", "accounts": {LOGIN: ["owner/repo", ...]}, "at", "by"} (0600, issue #166,
+                       lib/fleet_watch_repos.py): the ACCEPTED repos, the only ones a github source with "repos": "accepted"
+                       (alias "active") polls; none accepted = no HTTP call and no webhook mapped. Written only by the human:
+                       an answer to WATCH's repo call, or `fleet watch repos accept|drop` in their own shell
+watch/repos-ask.json   {"pending": {"callId", "sig", "changes"}, "lastSig", "lastCallId", "lastOutcome"}: WATCH's one open
+                       "Update the watched repos?" call; a difference already answered is not asked again
+watch/repos-log.jsonl  one row per accepted-list change {"at", "by", "how": "call"|"cli", "account", "added", "dropped",
+                       "callId"?, "answer"?}; a private account logs counts only
 pr-loops.json          {"loops": {"<owner/repo>#<n>": {key, as, lane, state, next, reasons, actions, updated, ...}}} (issue #115)
 pr-loops/<lane>.*      a PR loop lane's goal file (.goal.json) and launch condition (.cond.txt)
 ```
