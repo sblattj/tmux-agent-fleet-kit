@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **One lane per independent item is now checked, not just advised.** In #139 it was guidance only, and ROUTE still put two issues in one lane without saying why.
+  - **Launch check.** The launcher now refuses a new worker lane whose goal statement or prompt names two or more issue or PR references (`#N`, `owner/repo#N`, an issue, PR or merge-request URL). The refusal reads `FAIL bundle: <name> names N items (...)`. To bundle on purpose, pass `--bundle-reason "<shared files or fixed order>"` or set the goal's `bundleReason`. The check also runs on `--dry-run`. Resumes and handoff relaunches are not checked.
+  - **Records.** The items and the reason go into the roster and into a new `$FLEET_STATE/routing-log.jsonl`, together with the goal's rating (`complexity`) and `parent`.
+  - **ROUTE splits big items.** It rates each item 1 to 10 and splits anything above 5 into sub-lanes, each with its own goal and the shared parent ref. `fleet-goal new` takes `--complexity`, `--parent` and `--bundle-reason`.
+  - **TASK forward.** Its second line now starts with `Items: N (...): expect N lanes or more`.
+  - **`fleet ls` and `fleet tick`.** `fleet ls` shows `items=N bundle="R"` or `items=N BUNDLED-NO-REASON`. `fleet tick` prints a `bundled:` line for each live lane whose goal names several items and gives no reason.
+  - **Restart.** ROUTE needs a restart to load the new role text. DECIDE's TASK forward picks up the new line on its next `fleet decisions` call. (#152)
+
 ## v0.41.3 (2026-12-01)
 
 ### Fixed
