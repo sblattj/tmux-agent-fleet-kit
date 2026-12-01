@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.28.0 (2026-11-30)
+
+AUTH can renew an HTTP MCP server's OAuth grant without the CLI's interactive menu.
+
+### Added
+
+- `fleet auth mcp-login SERVER [--cli claude|opencode] [--ask A<n>] [--json]` (AUTH or the human) runs the CLI's own MCP login (`claude mcp login` or `opencode mcp auth`) on a pty the kit holds, with `BROWSER` and `open` shadowed so it prints the authorize URL. The URL goes into a 0600 file for a per-provider consent hook the human registers in `auth/helpers.json` (`"mcp"`, `"hook"`, optional `"cli"`, `"login"`, `"hosts"`, `"answers"`, `"success"`, `"verify"`); the kit ships no provider hook. Paste-back CLIs get the redirect URL typed in from a 0600 file. Exit 3 is a wrong-account mismatch reported by the hook, exit 4 a failed verify call. Every exit closes the hook's tab, kills the CLI's whole process group and removes the temp dir; the URL never reaches argv, env, stdout or the log. (#108)
+
+### Fixed
+
+- `test_auth_githost.py`'s renew check failed whenever the renewal landed in the same calendar month; it now compares with a real date. (#109)
+
 ## v0.27.0 (2026-11-30)
 
 Fresh OpenCode launches record their own session, LEARN can focus and reorder the quiz, and WATCH follows the newest call transcript.
