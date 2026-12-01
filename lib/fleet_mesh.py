@@ -537,6 +537,21 @@ def input_text(screen, cy, every=False):
     return text[1:].strip() if text[:1] in PROMPT_GLYPHS else text
 
 
+def pane_gone(pane):
+    """True only when tmux answers list-panes and `pane` is not among them (a lane `fleet stop` killed). Unknown
+    (no pane, tmux fails or lists nothing) is False, so a lane is never reopened on a guess."""
+    if not pane:
+        return False
+    out = _tmux_out("list-panes", "-a", "-F", "#{pane_id}")
+    ids = (out or "").split()
+    return bool(ids) and pane not in ids
+
+
+def stopped(entry):
+    """issue #131: a live (or status-less) row whose pane tmux no longer lists: fleet stop kills the pane, not the row."""
+    return bool(entry) and entry.get("status") in (None, "", "live") and pane_gone(entry.get("pane"))
+
+
 def _tmux_out(*args):
     try:
         p = subprocess.run(_tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
@@ -1150,7 +1165,8 @@ def deliver(frm, to, text, native_ok=False):
     the calling agent, so a Claude -> Claude send may ask it to follow up with SendMessage instead of typing into the
     target (native_route). CLI sends and the WATCH, probe and DECISIONS engines never do.
 
-    A parked or done target is reopened first (`fleet reopen <to>`), then woken as usual. A retired desk name
+    A parked or done target, or a stopped one (live row, pane gone, issue #131), is reopened first
+    (`fleet reopen <to>`), then woken as usual. A retired desk name
     (RETIRED_DESKS) is delivered to its successor unless a roster lane still has that name."""
     _check_name(to)
     mapped = live_name(to)
@@ -1162,7 +1178,8 @@ def deliver(frm, to, text, native_ok=False):
     rec = {"id": msg_id, "at": ts, "from": frm, "to": to, "text": text}
     roster = load_roster()
     entry = roster.get(to)
-    native = (native_ok or _MCP_CALL[0]) and native_route(frm, to, entry, roster)
+    is_stopped = stopped(entry)
+    native = (native_ok or _MCP_CALL[0]) and not is_stopped and native_route(frm, to, entry, roster)
     if native:
         rec["native"] = "pending"
     _append_line(_inbox_path(to), json.dumps(rec))
@@ -1185,7 +1202,7 @@ def deliver(frm, to, text, native_ok=False):
         log("deliver %s -> %s queued (no live lane)" % (frm, to))
         return "queued (no live lane): %s -> %s" % (frm, to)
     prefix = ""
-    if entry.get("status") in ("parked", "done"):
+    if entry.get("status") in ("parked", "done") or is_stopped:
         r_ok, r_detail = reopen(to)
         log("deliver %s -> %s reopen ok=%s %s" % (frm, to, r_ok, r_detail))
         if not r_ok:

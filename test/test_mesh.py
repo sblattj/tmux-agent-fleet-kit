@@ -33,6 +33,7 @@ case "$3" in
     if [ "$6" = "-l" ]; then printf '\342\235\257 %s\n' "$7" > "$0.typed"; elif [ "$6" = "Enter" ]; then rm -f "$0.typed"; fi ;;
   set-buffer) printf '%s' "$7" > "$0.buf" ;;
   paste-buffer) { printf '\342\235\257 '; cat "$0.buf"; printf '\n'; } > "$0.typed"; rm -f "$0.buf" ;;
+  list-panes) if [ -f "$0.panes" ]; then cat "$0.panes"; fi ;;
 esac
 """
 
@@ -248,7 +249,9 @@ class TestDelivery(MeshBase):
     def test_send_agy(self):
         res = mesh.deliver("alpha", "ag", "agy secret body")
         self.assertTrue(os.path.exists(self.tmux + ".argv"), "control: fake tmux never ran")
-        self.assertEqual(calls(self.tmux)[0], ["-L", "testsock", "capture-pane", "-p", "-t", "%5"])
+        # the first call after the #131 stopped-lane probe (list-panes) is the read before typing
+        self.assertEqual([c for c in calls(self.tmux) if "list-panes" not in c][0],
+                         ["-L", "testsock", "capture-pane", "-p", "-t", "%5"])
         self.assertEqual(keys(self.tmux), [
             ["-L", "testsock", "send-keys", "-t", "%5", "-l",
              self.note("alpha", "ag")],
@@ -566,6 +569,52 @@ class TestReopen(MeshBase):
     def test_default_fleet_bin_is_repo_bin_fleet(self):
         del os.environ["FLEET_BIN"]
         self.assertEqual(mesh.fleet_bin(), os.path.join(ROOT, "bin", "fleet"))
+
+    def panes(self, *ids):
+        with open(self.tmux + ".panes", "w") as f:
+            f.write("".join(i + "\n" for i in ids))
+
+    def test_stopped_is_reopened_then_woken(self):
+        # issue #131: fleet stop killed oc's pane (%2) but left its row live
+        self.panes("%1", "%3", "%9")
+        res = mesh.deliver("alpha", "oc", "back")
+        self.assertEqual(calls(self.fleet), [["reopen", "oc", "--for-message"]])
+        self.assertIn("reopened", res)
+        self.assertEqual(len(self.srv.posts), 1)
+        self.assertEqual(self.inbox_lines("oc")[0]["text"], "back")
+
+    def test_live_row_with_listed_pane_is_not_reopened(self):
+        self.panes("%1", "%2", "%3")
+        res = mesh.deliver("alpha", "oc", "hi")
+        self.assertFalse(os.path.exists(self.fleet + ".argv"), "control: a lane whose pane is listed is live")
+        self.assertNotIn("reopened", res)
+
+    def test_unknown_pane_list_is_not_a_stop(self):
+        # tmux lists nothing (no .panes file): unknown, so no reopen on a guess
+        res = mesh.deliver("alpha", "oc", "hi")
+        self.assertFalse(os.path.exists(self.fleet + ".argv"))
+        self.assertNotIn("reopened", res)
+
+    def test_stopped_claude_skips_native_route(self):
+        self.roster["cl"]["status"] = "live"
+        self.roster["nat"] = {"name": "nat", "cli": "claude", "mode": "prompt", "pane": "%7", "session_id": "u-7"}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        self._saved.setdefault("FLEET_NAME", os.environ.get("FLEET_NAME"))
+        os.environ["CLAUDECODE"] = "1"
+        os.environ["FLEET_NAME"] = "nat"
+        self.panes("%7", "%9")
+        res = mesh.deliver("nat", "cl", "resume", native_ok=True)
+        self.assertEqual(calls(self.fleet), [["reopen", "cl", "--for-message"]])
+        self.assertIn("reopened", res)
+        self.assertNotIn("SendMessage", res)
+        self.assertNotIn("native", self.inbox_lines("cl")[0])
+        # control: same sender, the pane listed again -> the native route as before, no reopen
+        os.remove(self.fleet + ".argv")
+        self.panes("%3", "%7")
+        res = mesh.deliver("nat", "cl", "again", native_ok=True)
+        self.assertIn("SendMessage", res)
+        self.assertFalse(os.path.exists(self.fleet + ".argv"))
 
     def test_peer_send_tool_reopens(self):
         r = mesh.call_tool("peer_send", {"to": "cx", "text": "via tool"})

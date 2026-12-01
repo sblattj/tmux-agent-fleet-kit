@@ -334,7 +334,7 @@ fleet pr-loop wake acme/widget#12 --why "new comment"
 
 ## Routing
 
-- Messages go through `fleet send` / `peer_send` (fleet-mesh). Delivery always appends to the target's inbox, then wakes the lane. When the target is parked or done, delivery first runs `fleet reopen <to>` (timeout 180 s, `$FLEET_BIN` or `bin/fleet`), re-reads the roster, and wakes as usual; the result says `reopened`. A failed reopen still leaves the inbox line and says so.
+- Messages go through `fleet send` / `peer_send` (fleet-mesh). Delivery always appends to the target's inbox, then wakes the lane. When the target is parked, done or stopped (a `live` row whose pane tmux no longer lists, as a stop leaves it), delivery first runs `fleet reopen <to>` (timeout 180 s, `$FLEET_BIN` or `bin/fleet`), re-reads the roster, and wakes as usual; the result says `reopened`. A failed reopen still leaves the inbox line and says so.
 - Decision answers go straight to the asker, not through ROUTE (the DECISIONS UI also sends ROUTE a copy; see below). Each answer (from `decision_answer` or `fleet decisions desk answer`) is appended to `$FLEET_STATE/decisions-log.jsonl` as `{id, at, asker, verbatim, relayedTo}` (`decision_answer` adds `by`, the answering lane's `FLEET_NAME`), which ROUTE reads.
 - New work, scope changes and launch or park requests go through ROUTE.
 

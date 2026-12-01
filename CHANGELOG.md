@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `fleet reopen NAME` accepts a stopped lane. `fleet stop` kills the pane but leaves the roster row `live`, and reopen refused it ("is live, only parked or done lanes reopen"), so a fleet-wide restart had to resume each lane by hand with `fleet launch ... resume <id>` and lost its role, tools and env. A `live` row whose pane is gone now reopens on its session id like a parked lane; a lane whose pane is alive is still refused. Fixes #129
+- A message to a stopped lane (`fleet send`, `peer_send`) reopens it like a parked one. Delivery asks tmux for its panes; a `live` row whose pane is not listed runs `fleet reopen <to> --for-message`, then wakes, and a Claude to Claude send to it skips the native route. When tmux can't answer or lists the pane, nothing changes. Fixes #131
+
+### Docs
+
+- `retiring-the-fleet-into-handoffs` skill: a variant for swapping the Claude account and resuming every desk and lane on its own session id, and three gotchas from running it: a resume brings back neither `/goal` nor scheduled jobs (nudge each lane to re-read its goal file and re-arm them), desks without file-write tools send their handoff as a message, and `fleet handoff NAME` writes `handoff/NAME.md`, not `peers/`. (#129)
+
 ## v0.30.2 (2026-11-30)
 
 The cdp-toolkit MCP starts when node comes only from fnm or when PATH holds an old node: the wrapper now finds a bun or node that cdp-toolkit supports.
@@ -8,13 +19,7 @@ The cdp-toolkit MCP starts when node comes only from fnm or when PATH holds an o
 
 - `bin/fleet-cdp-toolkit` now picks a runtime cdp-toolkit's engines accept. It used bun if bun was on PATH, else a bare `node` with no version check, so the cdp-toolkit MCP failed when PATH held node 20, or held no node at all because node came only from fnm (fnm adds node to PATH only in interactive shells). It now takes bun >=1.1 from PATH, else the first node >=22 from PATH, fnm (default alias, then newest), nvm or Homebrew (`node`, then `node@NN`), and puts that runtime's dir first on PATH so `npx` and `npm` match it. When none qualifies it exits 1 with one line naming the versions it found and the one it needs. It never installs a runtime. `test/test_cdp_runtime.sh` covers each case with stub runtimes under `env -i`. The pin stays at cdp-toolkit 3.7.0: 3.11.1 is younger than the pin's `min_age_days` of 7. Fixes #127
 
-### Fixed
-
-- `fleet reopen NAME` accepts a stopped lane. `fleet stop` kills the pane but leaves the roster row `live`, and reopen refused it ("is live, only parked or done lanes reopen"), so a fleet-wide restart had to resume each lane by hand with `fleet launch ... resume <id>` and lost its role, tools and env. A `live` row whose pane is gone now reopens on its session id like a parked lane; a lane whose pane is alive is still refused. Fixes #129
-
 ### Docs
-
-- `retiring-the-fleet-into-handoffs` skill: a variant for swapping the Claude account and resuming every desk and lane on its own session id, and three gotchas from running it: a resume brings back neither `/goal` nor scheduled jobs (nudge each lane to re-read its goal file and re-arm them), desks without file-write tools send their handoff as a message, and `fleet handoff NAME` writes `handoff/NAME.md`, not `peers/`. (#129)
 
 - `running-the-decisions-desk` skill: two desk rules from running it. The human's own new-work ask typed into DECIDE is logged as a task call (`TASK-CANDIDATE` intake, then pick `a`), so the writer lane ROUTE launches carries a `by human:Qn`. Waking a lane that `peer_send` just reopened: check `fleet ls` shows it alive, send one SendMessage with new text, never resend identical text. (#126)
 
