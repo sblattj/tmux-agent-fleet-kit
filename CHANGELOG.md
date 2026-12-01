@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.8 (2026-12-01)
+
+### Fixed
+
+- `test/test_auth_claude.py` no longer fails when its shards run at once (`test/run_all.py -j3`). `assert_clean` matched `fake_claude` in the machine-wide process list, so it saw another shard's live `fake_claude`. The fixture now logs its pid in the test's own `FAKE_CLAUDE_DIR`, and `assert_clean` checks only those pids. Product code is unchanged: `fleet auth claude-login` already signals only its own login child. No desk needs a restart for the fix. (#198)
+
 ## v0.47.7 (2026-12-01)
 
 ### Fixed
