@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.47.9 (2026-12-01)
+
+### Fixed
+
+- The kit's served pages (`fleet ui serve`, `fleet decisions serve`, `fleet watch serve`, `fleet learn serve`, the listen page and the WATCH webhook) no longer abort at shutdown on CPython 3.13+ with `Fatal Python error: _enter_buffered_busy: could not acquire lock for <_io.BufferedWriter name='<stderr>'> at interpreter shutdown, possibly due to daemon threads`. On macOS each abort was a "Python quit unexpectedly" dialog, mostly during test runs.
+  - The new `lib/fleet_httpd.Server` joins its handler threads (bounded) on close.
+  - `handle_error` stays quiet when a client hangs up or the server is closing.
+  - `fleet_mesh.stderr_write` writes from non-main threads with `os.write`, so a handler never holds the stderr buffer lock.
+  - DECIDE's `/events` stream ends when the server closes.
+  - `test/ui_harness.py` and `test/test_ui_auto.py` log the server's stderr to a file, not to a pipe nobody reads.
+  - New `test/test_serve_shutdown.py`.
+  - A running page picks up the fix when it restarts; nothing else needs a restart. (#201)
+
 ## v0.47.8 (2026-12-01)
 
 ### Fixed
