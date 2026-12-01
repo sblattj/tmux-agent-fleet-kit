@@ -113,6 +113,8 @@ class FakeTab:
         self.stale = []  # states shown before the real one: a new tab's about:blank, a page still up after a click
         self.picker_who = login  # the "Signed in as" row of the device account picker (device_kind select-account)
         self.after_code = "authorize"  # where Continue on the code page lands ("failure": GitHub's failure page)
+        self.authorize_disabled = 0  # polls the Authorize button stays disabled (GitHub's clickjacking delay)
+        self.authorize_label = "Authorize github"
 
     def goto(self, url):
         self.path = urllib.parse.urlsplit(url).path
@@ -154,6 +156,20 @@ class FakeTab:
             if self.kind == "select-account" and self.picker_who.lower() == owner.lower():
                 return {"who": self.picker_who, "x": 20, "y": 20}
             return {"who": self.picker_who}
+        if tag == "authorize":
+            if self.kind != "authorize":
+                return {"labels": []}
+            labels = ["Cancel"]
+            if self.authorize_disabled:
+                self.authorize_disabled -= 1
+                return {"labels": labels + [self.authorize_label + " (disabled)"], "disabled": True}
+            if not self.authorize_label.lower().startswith("authorize"):
+                return {"labels": labels + [self.authorize_label]}
+            self._pending = self.authorize_label.lower()
+            return {"labels": labels + [self.authorize_label], "action": "/login/device/authorize", "x": 30, "y": 30}
+        if tag == "trace":
+            return {"url": "https://github.example" + self.path, "reason": "", "text": "page " + self.kind,
+                    "buttons": ["Continue"], "forms": ["post " + self.path]}
         if tag in ("ready", "ua"):
             return "complete" if tag == "ready" else "Chrome"
         raise AssertionError("unexpected page expression %s" % tag)
@@ -212,6 +228,40 @@ class CodeFieldCase(unittest.TestCase):
         self.assertEqual(r["focus"], 8)
         self.assertTrue(r["set"])
         self.assertEqual(r["values"], ["A", "B", "C", "D", "-", "E", "F", "G", "H"])
+
+
+AUTHORIZE_DOM_JS = r"""
+const mk = (text, extra) => Object.assign({innerText: text, value: '', name: '', disabled: false, offsetParent: {},
+  form: {getAttribute: () => '/login/device/authorize'}, getAttribute: () => null, scrollIntoView() {},
+  getBoundingClientRect: () => ({left: 100, top: 200, width: 80, height: 30})}, extra || {});
+const out = [];
+for (const set of JSON.parse(process.env.SETS)) {
+  const btns = set.map(([t, d]) => mk(t, {disabled: d}));
+  globalThis.document = {querySelectorAll: () => btns};
+  out.push(eval(process.env.AUTH_JS));
+}
+console.log(JSON.stringify(out));
+"""
+
+
+class AuthorizeButtonCase(unittest.TestCase):
+    """AUTHORIZE_JS against a stub page: a disabled Authorize is not clickable yet, an enabled one is, other labels
+    are reported but never clicked."""
+
+    def test_authorize_js_waits_for_enabled_and_reports_labels(self):
+        js = shutil.which("node") or shutil.which("bun")
+        if not js:
+            self.skipTest("no node or bun to run the page expressions")
+        sets = [[["Cancel", False], ["Authorize github", True]],
+                [["Cancel", False], ["Authorize github", False]],
+                [["Cancel", False], ["Grant access", False]]]
+        env = dict(os.environ, AUTH_JS=S.AUTHORIZE_JS, SETS=json.dumps(sets))
+        out = subprocess.run([js, "-e", AUTHORIZE_DOM_JS], capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        disabled, enabled, other = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(disabled, {"labels": ["Cancel", "Authorize github (disabled)"], "disabled": True})
+        self.assertEqual((enabled["x"], enabled["y"], enabled["action"]), (140, 215, "/login/device/authorize"))
+        self.assertEqual(other, {"labels": ["Cancel", "Grant access"]})
 
 
 class FakeInjector:
@@ -390,6 +440,36 @@ class StepCase(unittest.TestCase):
                                                  r"\"Uh oh, we couldn't find anything Please make sure you entered"):
             S.device_flow(tab, HOST, "alice", "repo")
         self.assertEqual(self.held("alice"), "")
+
+    def test_authorize_waits_for_github_to_enable_the_button(self):
+        tab = FakeTab(self.srv)
+        tab.authorize_disabled = 3
+        r = S.device_flow(tab, HOST, "alice", "repo")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(tab.authorize_disabled, 0)
+        self.assertEqual(self.held("alice"), self.srv.token)
+
+    def test_no_enabled_authorize_button_names_the_buttons_it_saw(self):
+        tab = FakeTab(self.srv)
+        tab.authorize_label = "Grant access"
+        with self.assertRaisesRegex(S.StepError, r"no enabled Authorize button .* \(buttons: Cancel, Grant access\)"):
+            S.device_flow(tab, HOST, "alice", "repo")
+        self.assertEqual(self.srv.polls, 0)
+        self.assertEqual(self.held("alice"), "")
+
+    def test_trace_writes_one_line_per_page_without_the_code(self):
+        out = os.path.join(tempfile.mkdtemp(), "trace.jsonl")
+        os.environ["FLEET_AUTH_GITHOST_TRACE"] = out
+        try:
+            tab = FakeTab(self.srv, device_kind="select-account")
+            self.assertTrue(S.device_flow(tab, HOST, "alice", "repo")["ok"])
+        finally:
+            os.environ.pop("FLEET_AUTH_GITHOST_TRACE", None)
+        rows = [json.loads(l) for l in open(out)]
+        self.assertEqual([r["kind"] for r in rows if not r["note"]], ["select-account", "device-code", "authorize", "done"])
+        self.assertTrue(any(r["note"].startswith("clicking authorize") for r in rows))
+        self.assertNotIn(USER_CODE.replace("-", ""), open(out).read().replace("-", ""))
+        self.assertNotIn(self.srv.token, open(out).read())
 
     def test_sudo_page_fails_confirm_without_a_password_filler(self):
         tab = FakeTab(self.srv, device_kind="sudo")

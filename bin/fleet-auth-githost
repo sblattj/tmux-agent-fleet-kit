@@ -23,7 +23,9 @@ The device user code is never printed either (it is typed into the page, nothing
 
 Env: CDP_BASE (default http://127.0.0.1:9222), FLEET_AUTH_STEP_HOST/OWNER/ACTION (set by the kit), FLEET_AUTH_GH,
 FLEET_AUTH_GIT_API and FLEET_AUTH_GIT_WEB (tests point them at fakes), FLEET_AUTH_SECURITY (the keychain tool),
-FLEET_AUTH_INJECTOR_MCP, FLEET_AUTH_FRESH_BROWSER, FLEET_AUTH_GH_CLIENT_ID, FLEET_AUTH_GITHOST_WAIT (page waits, s)."""
+FLEET_AUTH_INJECTOR_MCP, FLEET_AUTH_FRESH_BROWSER, FLEET_AUTH_GH_CLIENT_ID, FLEET_AUTH_GITHOST_WAIT (page waits, s),
+FLEET_AUTH_GITHOST_TRACE (a file: one JSON line per page the step sees, path + reason + visible text, button labels and
+form actions; never input values, the code or a token)."""
 import argparse
 import base64
 import json
@@ -357,7 +359,60 @@ PICK_ACCOUNT_JS = r"""/*fleet:pick-account*/((owner) => {
   return {who: who, x: r.left + r.width / 2, y: r.top + r.height / 2};
 })(%s)"""
 
+# The device flow's authorize page (/login/device/confirmation). GitHub renders its Authorize button disabled and enables
+# it after a short delay (clickjacking guard), so the click waits for an enabled one. Only a submit whose label starts
+# with "authorize" is used; the labels seen go into the error when none becomes clickable.
+AUTHORIZE_JS = r"""/*fleet:authorize*/(() => {
+  const vis = e => !!(e && e.offsetParent !== null);
+  const label = e => ((e.innerText || e.value || '') + '').replace(/\s+/g, ' ').trim();
+  const subs = [...document.querySelectorAll('button, input[type=submit]')].filter(vis);
+  const labels = subs.map(e => label(e) + (e.disabled ? ' (disabled)' : '')).filter(Boolean).slice(0, 12);
+  const b = subs.find(e => /^authorize\b/i.test(label(e)) || (e.name === 'authorize' && e.value !== '0'));
+  if (!b) return {labels: labels};
+  if (b.disabled || b.getAttribute('aria-disabled') === 'true') return {labels: labels, disabled: true};
+  b.scrollIntoView({block: 'center'});
+  const r = b.getBoundingClientRect();
+  return {labels: labels, action: (b.form && b.form.getAttribute('action')) || '', x: r.left + r.width / 2, y: r.top + r.height / 2};
+})()"""
+
+# What a traced page looks like (FLEET_AUTH_GITHOST_TRACE): no input values, only visible text, labels and form actions.
+TRACE_JS = r"""/*fleet:trace*/(() => {
+  const vis = e => !!(e && e.offsetParent !== null);
+  const label = e => ((e.innerText || e.value || '') + '').replace(/\s+/g, ' ').trim();
+  return {url: location.origin + location.pathname, reason: new URLSearchParams(location.search).get('reason') || '',
+    text: (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 600),
+    buttons: [...document.querySelectorAll('button, input[type=submit], [role=button]')].filter(vis)
+      .map(e => label(e) + (e.disabled ? ' (disabled)' : '')).filter(Boolean).slice(0, 20),
+    forms: [...document.forms].map(f => (f.method || 'get') + ' ' + (f.getAttribute('action') || ''))};
+})()"""
+
 NUDGE_LINKS = ["ask me later", "not now", "skip for now", "skip", "remind me later"]
+
+
+_traced = {}
+
+
+def trace(tab, s, note=""):
+    """One JSON line per new page (or note) to FLEET_AUTH_GITHOST_TRACE, when set. Never raises."""
+    path = os.environ.get("FLEET_AUTH_GITHOST_TRACE")
+    if not path or not isinstance(s, dict):
+        return
+    key = (s.get("path"), s.get("kind"), note)
+    if not note:
+        if _traced.get(id(tab)) == key:
+            return
+        _traced[id(tab)] = key
+    try:
+        page = tab.js(TRACE_JS) or {}
+    except Exception:  # noqa: BLE001 - tracing must never change the step's outcome
+        page = {}
+    row = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": s.get("kind"), "login": s.get("login"), "note": note}
+    row.update(page if isinstance(page, dict) else {})
+    try:
+        with open(path, "a") as f:
+            f.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
 
 
 def page_state(tab):
@@ -365,6 +420,8 @@ def page_state(tab):
         s = tab.js(STATE_JS)
     except (OSError, StepError):
         return None
+    if isinstance(s, dict) and not s.get("blank"):
+        trace(tab, s)
     return s if isinstance(s, dict) and not s.get("blank") else None
 
 
@@ -715,6 +772,21 @@ def pick_account(tab, owner, s, kinds, also=()):
     return wait_kind(tab, kinds, also=tuple(also))
 
 
+def authorize(tab):
+    """Click the Authorize button once GitHub enables it; fail with the labels seen when none does in time."""
+    end = time.time() + wait_secs()
+    pt = {}
+    while time.time() < end:
+        pt = tab.js(AUTHORIZE_JS) or {}
+        if "x" in pt:
+            trace(tab, page_state(tab) or {}, "clicking authorize (form %s)" % (pt.get("action") or "?"))
+            tab.click_at(pt["x"], pt["y"])
+            return
+        time.sleep(0.5)
+    raise StepError("no enabled Authorize button on the authorize page within %ds (buttons: %s)"
+                    % (wait_secs(), ", ".join(pt.get("labels") or []) or "none"))
+
+
 def device_flow(tab, host, owner, scopes, sudo=None):
     """Ask GitHub for a device code, approve it in tab (already signed in as owner), poll for the token, probe it,
     store it. sudo: a callable that answers a confirm-password page (mint), or None to fail on one (confirm)."""
@@ -759,8 +831,7 @@ def device_flow(tab, host, owner, scopes, sudo=None):
         if s["kind"] == "bad-code":
             raise StepError("GitHub refused the device code")
     if s["kind"] == "authorize":
-        if not click(tab, ["authorize github", "authorize github cli", "authorize"]):
-            raise StepError("no Authorize button on the authorize page")
+        authorize(tab)
         s = wait_kind(tab, ("done",), also=("sudo", "bad-code"))
         if s["kind"] == "sudo":
             if not sudo:
