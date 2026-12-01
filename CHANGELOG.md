@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.44.1 (2026-12-01)
+
+### Fixed
+
+- Picking `nuke` on a problem probe's solution call nuked only the first candidate repo; the rest kept being probed for the next problem heard on a call. The call now stores the probe's candidate repos, and `nuke` nukes every one of them (one nuke log row each, same call id). A target probe's nuke is unchanged. DECIDE's role text says so; a running DECIDE picks it up on restart (the code fix needs none). (#162)
+
 ## v0.44.0 (2026-12-01)
 
 ### Added
