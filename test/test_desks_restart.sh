@@ -36,6 +36,10 @@ until_ok() { local n=$1; shift; while [ "$n" -gt 0 ]; do "$@" >/dev/null 2>&1 &&
 
 ctl=$(FAILS=0; eq "inner" a b; echo "inner_fails=$FAILS")
 t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
+# the name-holder check (#180) stays on under --no-proof, and --help says so
+hlp=$("$FLEET" desks restart --help 2>&1 || true)
+t "--help: the name-holder check runs under --no-proof too" bash -c 'printf "%s" "$1" | grep -q "This check runs under --no-proof too" && printf "%s" "$1" | grep -q "never the step 1b name-holder check"' _ "$hlp" \
+  || printf '    help said: %s\n' "$hlp"
 
 # stub claude: record argv per lane name, show a prompt, and run $T/cmd/<name> files inside its own pane (the way a
 # desk's Bash tool runs a command in the desk's process tree)

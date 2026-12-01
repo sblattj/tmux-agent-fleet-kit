@@ -19,6 +19,8 @@
 #   1b. (issue #180) checks that no other live process of this fleet holds DESK's name outside DESK's pane (a claude
 #      with `-n DESK`, or a sessions/<pid>.json named DESK; lib/fleet_name_holder.py). If one does, the relaunch would
 #      FAIL "already live" and leave DESK down, so it stops nothing and reports FAIL with that pid and its argv.
+#      This check runs under --no-proof too, unlike fleet launch, which skips its own name check under --no-proof:
+#      a restart stops a live desk, so it keeps the safer side (a held name stops nothing).
 #   2. stops DESK (as fleet stop does) and runs `fleet desks up --only DESK --resume --reopen DESK`, so DESK resumes
 #      its own roster session id in its own window and place (an idle-parked desk is brought back too).
 #   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT: the role text the relaunch runs on
@@ -31,7 +33,7 @@
 # Refused before anything is queued: an unknown desk, a desk with no roster session id, a claude desk whose transcript
 # is gone (it could not resume the same session), and a restart of the same desk already pending.
 # --wait runs the runner in the foreground (the human, tests); --dry-run prints the plan; --no-proof is passed to
-# fleet desks up (stub CLIs in tests).
+# fleet desks up (stub CLIs in tests) and skips only the relaunch's proofs, never the step 1b name-holder check.
 # ---
 set -euo pipefail
 
