@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.40.0 (2026-12-01)
 
 A probe lane can now use read-only MCP servers, such as whosaid's meeting search for team context, through a per-server tool allowlist in `mcp.json`.
 
