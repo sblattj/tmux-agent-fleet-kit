@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.1 (2026-12-01)
+
+### Fixed
+
+- Codex lanes were fenced from `fleet outbox approve` and `fleet outbox send` only by the CLI's `FLEET_ROLE` check, since codex role profiles carry no deny list, and a codex lane that ran `env -u FLEET_ROLE ...` passed as the human's own shell. `install/codex.sh` now writes `$CODEX_HOME/rules/fleet-outbox.rules`, a codex execpolicy rule that forbids both verbs and their `tafk` twins, absolute paths to the kit's `bin/fleet` and `bin/tafk` included (proven on codex-cli 0.166.0 under `--dangerously-bypass-approvals-and-sandbox`). Codex loads rules per `CODEX_HOME`, not per profile, and a forbidden match beats any allow, so `fleet launch` refuses a codex OUTBOX lane while the file is installed: run OUTBOX on claude, opencode, kiro or agy. The rule misses a nested `bash -lc '...'` and an `env ...` prefix, so the CLI check now fails closed too: an empty `FLEET_ROLE` with `CODEX_THREAD_ID` or `CODEX_SESSION_ID` set is refused. Codex lanes get the rule on the next `install/codex.sh`; the CLI check applies once the kit checkout is updated. (#175)
+
 ## v0.47.0 (2026-12-01)
 
 ### Changed
