@@ -234,7 +234,9 @@ def scan(now=None):
     cur = [(m, p) for m, p in fresh if p in seen and p not in [q for _, q in new]]
     if cur:
         m, p = cur[-1]
-        quiet = t - max(heartbeat(), nudged.get(p, 0.0))
+        if p not in nudged:  # announced by an older watcher (or before a restart): start the window now, never at 0
+            nudged[p] = t
+        quiet = t - max(heartbeat(), nudged[p])
         if t - m <= grow_secs() and not meta(p).get("ended") and quiet >= renudge_secs():
             if live is None:
                 live = target_live(to)
@@ -250,7 +252,7 @@ def scan(now=None):
                 done.append((p, res))
     if new or gone:
         mesh._atomic_write(_seen_path(), json.dumps(seen, indent=2, sort_keys=True) + "\n")
-    if new or renudged or len(nudged) != len(load_nudged()):
+    if new or renudged or nudged != load_nudged():
         mesh._atomic_write(_nudged_path(), json.dumps(nudged, indent=2, sort_keys=True) + "\n")
     return done
 

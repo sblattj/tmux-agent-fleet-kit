@@ -234,6 +234,30 @@ class TestLiveNudge(unittest.TestCase):
         self.assertTrue(os.path.exists(hb))
         self.assertLess(time.time() - os.path.getmtime(hb), 30)
 
+    def test_a_file_announced_before_a_restart_gets_no_instant_renudge_issue_136(self):
+        self.env.update(FLEET_LIVE_RENUDGE_SECS="2")
+        path = self.write_live("call-restart.jsonl")
+        os.makedirs(os.path.join(self.state, "live-nudge"), exist_ok=True)
+        with open(os.path.join(self.state, "live-nudge", "seen.json"), "w") as f:
+            json.dump({path: "2026-12-01T15:01:00Z"}, f)  # an older watcher announced it; no nudged.json, no heartbeat
+        self.nudge("run", "--once")
+        self.assertEqual(self.inbox(), [], "no re-nudge on first sight after a restart")
+        time.sleep(2.2)
+        os.utime(path)
+        self.nudge("run", "--once")
+        texts = [x["text"] for x in self.inbox()]
+        self.assertEqual(len(texts), 1, texts)
+        self.assertIn("for 0 min", texts[0])
+
+    def test_watch_role_guard_lets_watch_ack_and_tee_issue_136(self):
+        guard = os.path.join(ROOT, "lib", "fleet_role_guard.py")
+        for tool in ("Bash", "Monitor"):
+            for cmd in ("fleet watch live-nudge ack",
+                        "whosaid live follow --agent --cursor-file /tmp/c | fleet watch live-nudge tee"):
+                out = subprocess.run([sys.executable, guard, "match", "watch", tool, cmd], stdout=subprocess.PIPE,
+                                     universal_newlines=True, timeout=30).stdout.strip()
+                self.assertEqual(out, "allow", (tool, cmd))
+
 
 if __name__ == "__main__":
     unittest.main()
