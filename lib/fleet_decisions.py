@@ -1131,9 +1131,14 @@ def _start_probe(cid, tmeta):
     return {"probeId": pid, "probeResult": first[:200]}, notes
 
 
+LANES_HINT = ("Lanes: one lane per independent item in this task (each bug, ticket or PR). Bundle items into one lane"
+              " only when they share files or must land in order, and say why in the launch note. (issue #139)")
+
+
 def _task_text(cid, t):
-    return 'TASK %s %s "%s" %s by human:%s' % (t["eid"], t.get("ref") or "-", (t.get("quote") or "").replace('"', "'"),
-                                               t.get("url") or "-", cid)
+    return 'TASK %s %s "%s" %s by human:%s\n%s' % (t["eid"], t.get("ref") or "-",
+                                                   (t.get("quote") or "").replace('"', "'"), t.get("url") or "-", cid,
+                                                   LANES_HINT)
 
 
 def _probe_hook(cid, choice, meta):

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- One lane per independent work item is the default. The rules layer (`AGENTS.fleet.md`), ROUTE's role text and the `running-the-decisions-desk` skill now say so: each bug, ticket or PR gets its own lane, and items are bundled only when they share files or must land in order, with the reason written down. A cap on live lanes queues the extra items as their own lanes. Every `TASK` that DECIDE forwards carries a second line with this hint; the first line is unchanged. (#139)
+
 ## v0.34.0 (2026-12-01)
 
 ### Fixed

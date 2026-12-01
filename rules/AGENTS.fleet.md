@@ -29,6 +29,7 @@ Placeholders: {{HUMAN}} is the person who answers calls, {{DECIDE}} is the decis
 - Rotatable tokens are piped, never printed or put in argv. Hard-to-rotate passwords stay with {{HUMAN}}, typed into hidden-prompt scripts they run themselves.
 
 ### Lane lifecycle
+- One lane per independent work item by default: each bug, ticket or PR gets its own lane, so one slow item never holds up the rest and each can be parked on its own. Bundle items into one lane only when they share files or must land in order, and say why in the goal file or launch note. A cap on live lanes queues the extra items as their own lanes waiting to start; it never folds them into one lane.
 - {{ROUTE}} parks a worker lane when its goal is achieved, or its goal has been stopped for more than 10 minutes. A pr-loop lane is not parked while its PR waits on us (`fleet tick` shows `keep-pr-loop`). An unread inbox message younger than 1 hour blocks a park. A goal-less worker is parked or kept only by {{ROUTE}}'s decision.
 - A parked lane keeps its roster entry and its session. `fleet reopen NAME` resumes the same session id by default. Start from a handoff instead (`--fresh`) only with a reason: the context is too big, the transcript is missing, or it is stale. If no handoff file exists, `fleet handoff NAME` generates one from the transcript.
 - A message to a parked lane (`fleet send`, `peer_send`) reopens it automatically, then delivers. A failed reopen still leaves the message in the inbox.

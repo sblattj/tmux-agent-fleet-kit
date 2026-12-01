@@ -243,7 +243,7 @@ class TestGate(Base):
         tasks = [t for t in inbox("ROUTE") if t.startswith("TASK")]
         self.assertEqual(len(tasks), 1, tasks)
         self.assertTrue(tasks[0].startswith("TASK probe:%s acme/widget " % pid), tasks[0])
-        self.assertTrue(tasks[0].endswith("by human:%s" % r["callId"]), tasks[0])
+        self.assertTrue(tasks[0].split("\n")[0].endswith("by human:%s" % r["callId"]), tasks[0])
 
     def test_control_no_and_nuke_send_no_task(self):
         _, r1 = self.probe(found=True, pick="no")

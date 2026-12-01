@@ -692,6 +692,9 @@ def load_decisions():
 
 class DeskBase(Base):
     def task_lines(self, name="ORCHESTRATOR"):
+        return [m["text"].split("\n")[0] for m in self.inbox(name) if m["text"].startswith("TASK ")]
+
+    def task_msgs(self, name="ORCHESTRATOR"):
         return [m["text"] for m in self.inbox(name) if m["text"].startswith("TASK ")]
 
     def route_mentions(self, needle, name="ORCHESTRATOR"):
@@ -790,6 +793,11 @@ class TestTaskGate(DeskBase):
             'TASK %s acme/widget#12 "flaky upload test, can someone fix it" '
             'https://github.example.com/acme/widget/issues/12 by human:Q3' % EID1])
         self.assertEqual(self.inbox("ORCHESTRATOR")[-1]["from"], "DECISIONS")
+        # issue #139: the TASK suggests one lane per independent item, on a line of its own after the TASK line
+        msg = self.task_msgs()[0].split("\n")
+        self.assertEqual(len(msg), 2, msg)
+        self.assertIn("one lane per independent item", msg[1])
+        self.assertIn("share files or must land in order", msg[1])
         p = self.fleet("pick", "Q3", "a")
         self.assertEqual(p.returncode, 3, "second pick is already answered")
         self.assertEqual(len(self.task_lines()), 1, "and forwards nothing more")
@@ -1100,3 +1108,16 @@ class TestDeskPage(DeskServerBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOneLanePerItemRule(unittest.TestCase):
+    """issue #139: the rules layer, ROUTE's role text and the DECIDE skill default to one lane per independent item."""
+
+    def test_rule_text_is_in_rules_route_and_skill(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for rel in ("rules/AGENTS.fleet.md", "roles/route.md", "roles/route.codex.toml",
+                    "skills/running-the-decisions-desk/SKILL.md"):
+            with open(os.path.join(root, rel)) as f:
+                text = f.read()
+            self.assertIn("one lane per independent", text.lower(), rel)
+            self.assertIn("share files or must land in order", text, rel)
