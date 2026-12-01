@@ -14,6 +14,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_TMUX_SESSION | `fleet` | tmux session every window is created in (created detached if missing) |
 | FLEET_TMUX_SOCKET | empty | if set, every tmux call gets `-L $FLEET_TMUX_SOCKET` (tests use a private server) |
 | FLEET_STATE | `${XDG_STATE_HOME:-$HOME/.local/state}/fleet` | roster, inboxes, launch scripts |
+| FLEET_ROLES_FILE | `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/roles.toml` | the box's per-role settings (issue #143); a missing file means the kit defaults (tests point it at a nonexistent path) |
 | FLEET_STATUS_LABEL | empty | tmux format for the fleet session's `status-left`; overrides `$FLEET_STATE/status-label` (issue #44); empty means use the file, and with no file the kit sets no status option |
 | FLEET_UPDATE_TIMEOUT | `20` | seconds per network call of `fleet update` (git ls-remote / fetch, curl) |
 | FLEET_UPDATE_REPO | `sblattj/tmux-agent-fleet-kit` | the GitHub repo a copied tree updates from |
@@ -61,6 +62,9 @@ inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
 log/fleet.log          one line per launch/exit/delivery
+wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [due tokens last woken for]} (issue #143,
+                       lib/fleet_tick_hooks.py)
+register-renew.json    {"at": ISO, "rc": N} of the last roles.toml register_renew run; output in logs/register-renew.log
 auto.json              {"watch"|"learn": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
                        entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
 pr-loops.json          {"loops": {"<owner/repo>#<n>": {key, as, lane, state, next, reasons, actions, updated, ...}}} (issue #115)
@@ -571,8 +575,10 @@ Desk helper `skills/running-the-decisions-desk/desk.sh`, run as `fleet decisions
 
 ```
 fleet doctor install [--json]   read-only; exit 0 clean, 1 findings, 2 bad usage
+fleet doctor roles [--json]     roles.toml (issue #143): the check, then the resolved table; exit 0 valid or absent, 1 invalid
 ```
-`--json`: `{kit, version, ok, findings, items[]}`, item `{kind, name, path, verdict, finding, fix, detail}`. `kind` is plugin | skill | desk.sh | rules | import | bin | mcp | desk-goal. `verdict` is linked | copied | stale | edited | missing | foreign | ok | optional; `finding` is true for stale, edited, missing and foreign. A skill copy is `stale` when its blob set equals `skills/<name>/` at a `vX.Y.Z` tag of this checkout (`git ls-tree` against `git hash-object`, which writes nothing). Plugin (#79): `fleet@fleet-kit` in `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` (`enabledPlugins`, `extraKnownMarketplaces.fleet-kit.source.path`) is ok | missing (absent or disabled) | foreign (another path). A kit skill copied or linked into `~/.claude/skills` by an older install is `stale` (name `claude skill <name>`, fix the `rm`); a symlink elsewhere is skipped. Skills dir: `${FLEET_AGY_HOME:-~/.gemini}/config/skills` when that config dir exists. Rules: `$FLEET_CONFIG_DIR/AGENTS.fleet.md` against an in-memory render of `rules/AGENTS.fleet.md` with `rules.env`, the same text `fc_render_rules` writes (tested). Bins: `${FLEET_PREFIX:-~/.local}/bin`. Goal: `$FLEET_DESK_GOAL`, else `$FLEET_STATE/desk.goal.json`.
+`doctor install` adds one item, kind `roles`: verdict `ok` (absent: the kit defaults apply, or valid) or `invalid` (a finding; `detail` is the `PATH:LINE: key K: why` line, fix `fleet roles check`). `doctor roles --json` is `fleet roles show --json` plus `ok` and `check` (the check lines); while the file is invalid the table shows the kit defaults that apply.
+`--json`: `{kit, version, ok, findings, items[]}`, item `{kind, name, path, verdict, finding, fix, detail}`. `kind` is plugin | skill | desk.sh | rules | import | bin | mcp | desk-goal | roles. `verdict` is linked | copied | stale | edited | missing | foreign | ok | optional | invalid; `finding` is true for stale, edited, missing, foreign and invalid. A skill copy is `stale` when its blob set equals `skills/<name>/` at a `vX.Y.Z` tag of this checkout (`git ls-tree` against `git hash-object`, which writes nothing). Plugin (#79): `fleet@fleet-kit` in `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` (`enabledPlugins`, `extraKnownMarketplaces.fleet-kit.source.path`) is ok | missing (absent or disabled) | foreign (another path). A kit skill copied or linked into `~/.claude/skills` by an older install is `stale` (name `claude skill <name>`, fix the `rm`); a symlink elsewhere is skipped. Skills dir: `${FLEET_AGY_HOME:-~/.gemini}/config/skills` when that config dir exists. Rules: `$FLEET_CONFIG_DIR/AGENTS.fleet.md` against an in-memory render of `rules/AGENTS.fleet.md` with `rules.env`, the same text `fc_render_rules` writes (tested). Bins: `${FLEET_PREFIX:-~/.local}/bin`. Goal: `$FLEET_DESK_GOAL`, else `$FLEET_STATE/desk.goal.json`.
 
 ## The Claude Code plugin (issue #79)
 
@@ -850,6 +856,29 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - A malformed `auto.json`, a wrong-shaped entry or a bad `$FLEET_AUTO_NOW` reads as on (fail open). The gated loops
   re-read the state each pass. `$FLEET_WATCH_MAX_LOOPS` bounds `fleet watch run`'s loop (tests). While WATCH is off the
   live-nudge watcher marks nothing seen, so a call still under 15 minutes old gets its nudge once auto is back on.
+
+### roles.toml (lib/fleet_roles.py, issue #143)
+- File: `$FLEET_ROLES_FILE`, else `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/roles.toml`. A TOML
+  subset: `[table]`, `key = value`, `"strings"` (JSON escapes) or `'literal'`, integers, booleans, one-line string
+  lists (trailing comma allowed), `#` comments outside quotes. Roles: route decide auth watch learn browse worker.
+- Top level: `desks` (list of ROUTE DECIDE AUTH WATCH LEARN BROWSE, no repeats, must hold ROUTE and DECIDE),
+  `cost_tag` (`[A-Za-z0-9._:/#-]+`). Tables: `[model]` (role or `default` = model name; Claude lanes only),
+  `[wake]` (role or `default` = `event` | `cron:<D>` | `expiry`, expiry for auth only), `[idle_park]` (auth watch
+  learn browse or `default` = `<D>` | `off`; route, decide and worker are refused), `[register_renew]` (`every` D and
+  `run` CMD required, `timeout` D optional). D is `<N>m|h|d`, N >= 1. Anything else is an error.
+- Resolution: CLI flag > file > kit. Kit: model `opus` for claude and nothing for other CLIs, desks all six,
+  idle_park `off`, wake / cost_tag / register_renew unset. A file that fails the check is ignored whole: one stderr
+  line `fleet: PATH: line N: key K: why; using the kit defaults (fleet roles check)`, then the kit values.
+- CLI: `fleet roles path | show [--json] | get SETTING [ROLE] [--cli C] [--source] | check [--json]`. `get` prints the
+  value (lists space-joined, register_renew as JSON, unset as an empty line); `--source` adds TAB `file|kit`. `check`
+  prints `PATH: valid`, `PATH: absent (the kit defaults apply)` or `PATH:LINE: key K: why`, exit 1 on the last.
+- Python: `fleet_roles.resolve(setting, role=None, cli="claude") -> (value, "file"|"kit")`,
+  `idle_park_secs(role) -> int|None`, `duration_secs("30m") -> 1800`, `load()`, `show()`, `check()`, `PARKABLE`.
+- Readers: `fleet launch` (model, cost_tag), `fleet desks up` (model per desk, desks, wake text in a fresh desk's
+  brief), `fleet tick` (idle_park in the action column; wake and register_renew in lib/fleet_tick_hooks.py after the
+  table, skipped with `--no-hooks`), `fleet park` (a desk with idle_park set may be parked), `fleet doctor`.
+- No scheduler: the tick hooks run only when someone runs `fleet tick` (ROUTE, every few turns). `$FLEET_NOW`
+  (epoch seconds) is the tick's clock, hooks included.
 
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`

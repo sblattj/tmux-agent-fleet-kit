@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fleet-lifecycle: tick / park / reopen / cleanup / handoff for fleet lanes. `fleet` dispatches here.
 #
-#   fleet tick [--json]               read-only table: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION; running
+#   fleet tick [--json] [--no-hooks]  read-only table: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION; running
 #                                     side runs as "  -> S1 ..." lines under their lane (ORPHAN when it is parked/gone)
 #   fleet park NAME [--no-compact] [--keep-sides] [--force]   type /compact and wait for the CLI's own compact record in the transcript,
 #                                     then stop the CLI, kill its pane, roster status=parked + resume command;
@@ -39,14 +39,18 @@
 # dead, DECIDE missing); run fleet desks up` when a desk of deskA or deskB has a dead or missing pane. --json output is unchanged.
 # Then one `STALE mesh <lane> pid N: <why>` line per fleet-mesh server of this kit running older code than lib/fleet_mesh.py
 # on disk (issue #31; FLEET_TICK_NO_MESH_SCAN=1 skips the ps scan).
+# After the table, roles.toml hooks (issue #143, lib/fleet_tick_hooks.py; none without a file): `WAKE NAME (cron:30m, idle 41m)`,
+# `WAKE AUTH (expiry, N git-host token(s))`, `RENEW ran|failed (rc=N ...)`; stderr under --json; --no-hooks skips them.
 # Then `WARN unread: DECIDE has N unread ask(s), oldest Xm (from F); over FLEET_DECIDE_UNREAD_MIN=10` per no-type lane
 # (FLEET_NO_TYPE_ROLES) whose oldest unread ask is past the limit; ROUTE also gets one DECIDE-UNREAD line per oldest
 # ask (issue #119; FLEET_TICK_NO_UNREAD=1 skips it).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
 # tick or cleanup, and fleet park refuses it without --force); orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
-# replaced by the four desks): `fleet forget` it; - = nothing. Only workers are parked: route/decide/watch/learn/auth/browse never are,
-# and `fleet park` refuses a standing desk (retire one with `fleet handoff NAME` then `fleet stop NAME`).
+# replaced by the four desks): `fleet forget` it; - = nothing. Workers are parked by goal state; route and decide never are.
+# A watch/learn/auth/browse desk is parked (action park, `fleet park NAME`) only when roles.toml sets idle_park for its role
+# (issue #143), it is live and idle that long, and no unread inbox line is under 3600 s old; a message reopens it. Without
+# idle_park, `fleet park` refuses a standing desk (retire one with `fleet handoff NAME` then `fleet stop NAME`).
 # Stopped-since time, in order: roster goalStoppedAt (epoch secs or ISO), the transcript record's timestamp
 # (claude), the goals db row's updated_at else db mtime (codex), session time.updated (opencode), else file mtime.
 # kiro (Kiro CLI): transcript ${KIRO_HOME:-~/.kiro}/sessions/*/<sid>/{session.json,messages.jsonl}; goal = the
@@ -597,6 +601,24 @@ def pr_loop_waiting(name):
         return None
 
 
+def desk_idle_park_secs(role):
+    """Issue #143: seconds a standing desk of this role may sit idle before it is parked (roles.toml idle_park), or
+    None. Only auth, watch, learn and browse can be set; ROUTE (runs the tick) and DECIDE (where the human answers)
+    are never parked. No file, `off` and any error read as None, so today's behavior holds."""
+    if role not in ("auth", "watch", "learn", "browse"):
+        return None
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return None
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_roles
+        return fleet_roles.idle_park_secs(role)
+    except Exception:
+        return None
+
+
 def facts(name, e, act):
     pane = e.get("pane") or ""
     alive = pane in act
@@ -621,6 +643,9 @@ def facts(name, e, act):
             action = "park"
         if action == "park" and pr_loop_waiting(name):
             action = "keep-pr-loop"             # a loop lane is not parked while its PR waits on us (#115)
+    elif status == "live" and alive and young == 0 and last and desk_idle_park_secs(role) \
+            and NOW - last >= desk_idle_park_secs(role):
+        action = "park"                         # issue #143: a desk idle past its roles.toml idle_park, nothing unread
     elif status == "live" and role == "probe" and alive and last and NOW - last > PROBE_STALL:
         action = "park-stalled"
     elif role in RETIRED_ROLES and not alive:  # the four desks replaced these; a live one is left alone, as
@@ -736,7 +761,28 @@ def desks_line(r):
     return ("WARN desks down: %s; run fleet desks up" % "; ".join(bad)) if bad else ""
 
 
+def tick_hooks(args):
+    """Issue #143: the roles.toml hooks (wake cron:D, wake expiry, register_renew) after the table; lib/fleet_tick_hooks.py.
+    Their lines go to stdout, or to stderr under --json so stdout stays pure JSON; --no-hooks skips them. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or "--no-hooks" in args:
+        return
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_tick_hooks
+        err = "--json" in args
+        fleet_tick_hooks.run(all_facts, lambda ln: print(ln, file=sys.stderr if err else sys.stdout))
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN tick hooks: %s" % e, file=sys.stderr)
+
+
 def cmd_tick(args):
+    cmd_tick_table(args)
+    tick_hooks(args)
+
+
+def cmd_tick_table(args):
     fs = all_facts()
     if "--json" in args:
         print(json.dumps(fs, indent=1))
@@ -876,6 +922,8 @@ def cmd_scan(args):
     print(json.dumps({"quiet": [{"name": f["name"], "age": age(f["lastActive"])} for f in quiet],
                       "orphanWindows": orphans, "deadLanes": dead, "orphanProcs": procs,
                       "stalledProbes": [{"name": f["name"], "age": age(f["lastActive"])} for f in stalled],
+                      "idleDesks": [{"name": f["name"], "age": age(f["lastActive"])} for f in fs
+                                    if f["action"] == "park" and f["role"] != "worker"],
                       "stale": stale}))
 
 
@@ -1294,7 +1342,7 @@ cmd_handoff() {
 }
 
 cmd_park() {
-  local name= compact=1 keep= force=0 prl pane cli pid panepid clipid= facts gs last res args before after= cjson=null
+  local name= compact=1 keep= force=0 v prl pane cli pid panepid clipid= facts gs last res args before after= cjson=null
   while [ $# -gt 0 ]; do
     case $1 in
       --no-compact) compact=0; shift ;;
@@ -1308,8 +1356,13 @@ cmd_park() {
   role_guard park
   need jq; need python3
   has_lane "$name" || die "no lane named $name in the roster"
-  case $(roster_get "$name" role) in  # standing desks are never parked (fleet-rules); a desk retires by handoff + stop
-    route|decide|watch|learn|auth|browse) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name" ;;
+  case $(roster_get "$name" role) in  # standing desks are never parked (fleet-rules) unless roles.toml sets idle_park for the role (#143)
+    route|decide) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name" ;;
+    watch|learn|auth|browse)
+      v=$(python3 "$HERE/../lib/fleet_roles.py" get idle_park "$(roster_get "$name" role)" 2>/dev/null || true)
+      case $v in
+        ''|off) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name (set idle_park in roles.toml to let it idle-park)" ;;
+      esac ;;
   esac
   case $(roster_get "$name" status) in parked|archived) echo "OK $name already $(roster_get "$name" status)"; return 0 ;; esac
   if [ "$force" = 0 ]; then  # issue #115: a loop lane is not parked while its PR waits on us
@@ -1460,7 +1513,7 @@ cmd_reopen() {
 }
 
 cmd_restore() {
-  local dry=0 np= plan fb n failed= desks ref dcli dmodel ddir rc
+  local dry=0 np= plan fb n failed= desks ref dcli ddir rc
   while [ $# -gt 0 ]; do
     case $1 in
       --dry-run) dry=1; shift ;;
@@ -1494,10 +1547,11 @@ cmd_restore() {
     # the desks come back with the CLI, model and dir they ran with (ROUTE's row first), not the caller's, and each
     # resumes its own session id (Q31b); the handoffs are the fallback for a desk with no session left to resume
     ref=$(printf '%s\n' "$plan" | jq -s -c '([.[] | select(.name == "ROUTE")] + [.[] | select(.action == "desk")])[0]')
-    dcli=$(printf '%s' "$ref" | jq -r '.cli // "claude"'); dmodel=$(printf '%s' "$ref" | jq -r '.model // ""')
+    dcli=$(printf '%s' "$ref" | jq -r '.cli // "claude"')
     ddir=$(printf '%s' "$ref" | jq -r '.dir // ""')
+    # no --model (issue #143): a resumed desk keeps its own roster model (bin/fleet-desks launch_desk) and a fresh one
+    # follows roles.toml, where ROUTE's row model would flatten every desk to ROUTE's
     set -- desks up --resume --handoff "$STATE/handoff" --cli "$dcli"
-    [ -z "$dmodel" ] || set -- "$@" --model "$dmodel"
     [ -z "$ddir" ] || set -- "$@" --dir "$ddir"
     [ -z "$np" ] || set -- "$@" "$np"
     if [ "$dry" = 1 ]; then
@@ -1599,6 +1653,8 @@ cmd_cleanup() {
   printf '%s' "$scan" | jq -r '.orphanProcs[] | "  ORPHAN-PROC pid=\(.pid) lane=\(.lane) \(.args)"'
   echo "(5) probe lanes with no output for 15 min (Q105):"
   printf '%s' "$scan" | jq -r '.stalledProbes[] | "  STALLED-PROBE \(.name) idle=\(.age)"'
+  echo "(5b) standing desks idle past their roles.toml idle_park (issue #143):"
+  printf '%s' "$scan" | jq -r '.idleDesks[] | "  IDLE-DESK \(.name) idle=\(.age)"'
   echo "(6) side runs whose parent is parked, done or gone, or whose pid outlived its bound:"
   dead=$(printf '%s' "$scan" | jq -r '[.deadLanes[].name] | join(",")')
   python3 "$HERE/../lib/fleet_side.py" orphans --dead "$dead" || echo "WARN could not list side runs" >&2
@@ -1617,6 +1673,9 @@ cmd_cleanup() {
   done
   for n in $(printf '%s' "$scan" | jq -r '.stalledProbes[].name'); do
     ( cmd_park "$n" --no-compact ) || echo "WARN could not park stalled probe $n" >&2
+  done
+  for n in $(printf '%s' "$scan" | jq -r '.idleDesks[].name'); do
+    ( cmd_park "$n" ) || echo "WARN could not park idle desk $n" >&2
   done
   if [ "$(printf '%s' "$scan" | jq '.stalledProbes|length')" != 0 ] && [ -x "$HERE/fleet-probe" ]; then
     "$HERE/fleet-probe" stalled --apply || echo "WARN fleet probe stalled --apply failed" >&2  # marks probes.jsonl rows

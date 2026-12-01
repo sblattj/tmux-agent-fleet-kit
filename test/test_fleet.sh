@@ -428,6 +428,7 @@ inwins() { tm list-windows -t "=$1" -F '#{window_id}' | grep -qx -- "$2"; } # se
 t "control: mirror96 links the fleet's deskA window" bash -c 'tmux -L "$1" list-windows -t =mirror96 -F "#{window_name}" | grep -qx deskA' _ "$FLEET_TMUX_SOCKET"
 
 out=$("$FLEET" launch --no-proof --dir "$T" LNK96A prompt "$T/prompt.txt" 2>&1); rc=$?
+out=$(printf "%s\n" "$out" | grep -v "^fleet: model .* is the kit default")  # #143: the no-roles.toml model notice is expected
 t "launch LNK96A with a mirror session exits 0 and prints only the OK line" bash -c 'test "$2" -eq 0 && test "$(printf "%s\n" "$1" | wc -l | tr -d " ")" = 1 && printf "%s" "$1" | grep -q "^OK LNK96A "' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"
 wa=$(lanewin LNK96A)

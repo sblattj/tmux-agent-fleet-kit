@@ -24,6 +24,7 @@
 #   fleet auto on|off|status [watch|learn|all] [--for D]   WATCH/LEARN automated ticks (lib/fleet_auto.py, #142)
 #   fleet roles show|get|check|path                     the box's per-role settings, roles.toml (lib/fleet_roles.py, #143)
 #   fleet desks status   each desk live/down + WATCH/LEARN auto (any role)
+#   (desks up --model: the default comes from roles.toml [model], then opus)
 #   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--no-proof] [--dry-run]
 #                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
 #   fleet tick|park|reopen|cleanup|handoff|forget|restore ...   lifecycle, handled by bin/fleet-lifecycle
@@ -85,7 +86,8 @@
 #
 # launch opts:
 #   --cli claude|codex|opencode|kiro|agy  which CLI (default claude; agy = Antigravity CLI)
-#   --model M                     model (claude default: opus; others: the CLI default)
+#   --model M                     model (claude default: roles.toml [model] for the role, then opus; others: the CLI default)
+#   --cost-tag T                  FLEET_COST_TAG and OTEL fleet.cost_tag (else a goal-mode worker's goal costTag, else roles.toml cost_tag)
 #   --dir D                       working dir (default $FLEET_DIR, else $PWD)
 #   --split right|left|above|below --of NAME
 #                                 open as a pane on that side of NAME's pane instead of a new window
@@ -306,7 +308,7 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 # ---------------------------------------------------------------- launch
 cmd_launch() {
   local cli=claude model= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local mcpadd= mcponly= mcpset=0
+  local mcpadd= mcponly= mcpset=0 costtag=
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
@@ -319,6 +321,7 @@ cmd_launch() {
       --role) [ $# -ge 2 ] || usage; role=$2; shift 2 ;;
       --keep-tools) [ $# -ge 2 ] || usage; keep=$2; shift 2 ;;
       --env) [ $# -ge 2 ] || usage; envs+=("$2"); shift 2 ;;
+      --cost-tag) [ $# -ge 2 ] || usage; costtag=$2; shift 2 ;;
       --mcp) [ $# -ge 2 ] || usage; mcpadd=${mcpadd:+$mcpadd,}$2; mcpset=1; shift 2 ;;
       --mcp-only) [ $# -ge 2 ] || usage; mcponly=$2; mcpset=1; shift 2 ;;
       --no-mcp) mcponly=none; mcpset=1; shift ;;
@@ -368,7 +371,18 @@ cmd_launch() {
   [ -n "$dir" ] || dir=${FLEET_DIR:-$PWD}
   [ -d "$dir" ] || die "directory does not exist: $dir"
   dir=$(cd "$dir" && pwd -P)
-  if [ -z "$model" ] && [ "$cli" = claude ]; then model=opus; fi
+  # issue #143: --model beats roles.toml [model], which beats the kit default (opus, claude only)
+  if [ -z "$model" ]; then
+    local mrow msrc
+    mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" --source || true)
+    model=${mrow%%$'\t'*}; msrc=
+    case $mrow in *$'\t'*) msrc=${mrow#*$'\t'} ;; esac
+    if [ -n "$model" ] && [ "$cli" = claude ] && [ "$msrc" = kit ]; then
+      printf 'fleet: model %s is the kit default for role %s (set [model] in roles.toml: %s)\n' "$model" "$role" \
+        "$(python3 "$ROOT/lib/fleet_roles.py" path)" >&2
+    fi
+  fi
+  case $costtag in *[[:space:],=]*) die "--cost-tag must not contain spaces, commas or =: $costtag" ;; esac
 
   local sid= text= resume=0
   case $mode in
@@ -458,6 +472,19 @@ cmd_launch() {
       CAK+=("$ck"); CAV+=("$cv")
     done
   fi
+  # issue #143: cost tag. --cost-tag, else a goal-mode worker's goal file costTag, else a non-worker role's roles.toml
+  # cost_tag, else (resume only) the launch record's costTag. Nothing found means no export (today's behavior).
+  if [ -z "$costtag" ] && [ "$mode" = goal ] && [ "$role" = worker ]; then
+    local gpath
+    gpath=$(printf '%s' "$text" | sed -n 's|^/goal Work the living goal file \(/[^ ]*\.json\)\. Read it.*|\1|p' | head -1)
+    [ -z "$gpath" ] || costtag=$(jq -r 'if (.costTag|type)=="string" then .costTag else empty end' "$gpath" 2>/dev/null || true)
+  elif [ -z "$costtag" ] && [ "$role" != worker ]; then
+    costtag=$(python3 "$ROOT/lib/fleet_roles.py" get cost_tag "$role" || true)
+  fi
+  if [ -z "$costtag" ] && [ "$resume" = 1 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
+    costtag=$(jq -r '.costTag // ""' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
+  fi
+  case $costtag in *[[:space:],=]*) costtag= ;; esac
   # issue #87: direct MCP servers from ${FLEET_CONFIG_DIR:-~/.config/fleet}/mcp.json, per role, no gateway. A resume with
   # no --mcp/--mcp-only/--no-mcp reapplies the launch record's choice; the role list itself is re-read from mcp.json.
   if [ "$resume" = 1 ] && [ "$mcpset" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
@@ -663,6 +690,13 @@ export GH_BROWSER=$q_bg"
 export ${CAK[$i]}=$(printf '%q' "${CAV[$i]}")"; done
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do userexp="$userexp
 export ${ENVK[$i]}=$(printf '%q' "${ENVV[$i]}")"; done
+  if [ -n "$costtag" ]; then # issue #143: FLEET_COST_TAG, and fleet.cost_tag joined onto any OTEL attributes the lane has
+    local otel=${OTEL_RESOURCE_ATTRIBUTES:-}
+    for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != OTEL_RESOURCE_ATTRIBUTES ] || otel=${ENVV[$i]}; done
+    userexp="$userexp
+export FLEET_COST_TAG=$(printf '%q' "$costtag")
+export OTEL_RESOURCE_ATTRIBUTES=$(printf '%q' "${otel:+$otel,}fleet.cost_tag=$costtag")"
+  fi
   local body
   body=$(cat <<EOF
 #!/usr/bin/env bash
@@ -744,16 +778,16 @@ EOF
   local rmode=$mode rprev
   if [ "$mode" = resume ]; then rprev=$(roster_get "$name" mode); [ -z "$rprev" ] || [ "$rprev" = resume ] || rmode=$rprev; fi
   roster_merge "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
-    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" \
+    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked}')"
+    '{name:$name,cli:$cli,mode:$mode,role:$role,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end)')"
   flog "$name launched cli=$cli mode=$mode pane=$pane"
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
   jq -n --arg name "$name" --arg mode "$mode" --arg cli "$cli" --arg sid "$sid" --arg script "$sh" --arg pane "$pane" --arg at "$at" \
-    --argjson env "$envj" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
+    --argjson env "$envj" --arg ctag "$costtag" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
     '{name:$name,cli:$cli,mode:$mode,pane:$pane,sessionId:$sid,script:$script,at:$at,env:$env,
-      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}}' > "$ldir/$name.launch.json"
+      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end)' > "$ldir/$name.launch.json"
 
   local goal=n/a
   if [ "$mode" = goal ]; then goal=unverified; fi

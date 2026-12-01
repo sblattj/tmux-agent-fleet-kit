@@ -1,0 +1,272 @@
+"""Hooks that ride on `fleet tick` (issue #143): the roles.toml settings that need something to run on a clock.
+
+The kit has no scheduler. `fleet tick` runs whenever ROUTE runs it, "every few turns" (roles/route.md), so every
+interval here is a floor, not an exact period: a `cron:30m` wake fires on the first tick at least 30 minutes after
+the last one, and a register_renew with every = "30m" runs on the first tick that finds the last run 30 minutes old.
+Nothing wakes a lane while ROUTE is not ticking.
+
+  wake cron:D    a live desk lane (route decide auth watch learn browse) whose resolved wake is cron:D gets a mesh
+                 message when it has been idle at least D AND the last wake this hook sent it is at least D old
+                 (last wakes: $FLEET_STATE/wake.json {NAME: iso}). Idle = the lane's `lastActive` from
+                 bin/fleet-lifecycle facts() (newest of the roster lastActive, tmux pane activity, claude busy time),
+                 the same number the tick table prints as LAST-ACTIVE; 0 (never) counts as idle.
+  wake expiry    auth only. At most once an hour (wake.json "_expiry_checked") `fleet auth renew --events` runs
+                 in a subprocess (timeout 60 s); each event line is a git-host token near its renew window. AUTH is
+                 woken once per due-token set (wake.json "_expiry_set" holds the refs last announced; an empty
+                 result clears it). With no git-host entries the command prints nothing and nothing happens.
+  register_renew {every, run, timeout?}: when $FLEET_STATE/register-renew.json {"at": iso, "rc": N} is missing or at
+                 least `every` old, run `sh -c RUN` (timeout default 60 s; the live lanes as JSON
+                 [{name, role, cli, session_id}] on stdin, FLEET_STATE in env, stdout and stderr appended to
+                 $FLEET_STATE/logs/register-renew.log). A failure or a timeout is recorded (rc 124 on timeout) and
+                 reported, and never fails the tick.
+
+No roles.toml (or one that fails `fleet roles check`, or one with none of these settings) means nothing runs, nothing
+prints and no state file is written. Clock: FLEET_NOW (epoch seconds), as bin/fleet-lifecycle.
+
+Test seams (env): FLEET_TICK_HOOKS_SEND (a command run as `CMD FROM TO TEXT`, replaces `fleet_mesh.py send`),
+FLEET_TICK_HOOKS_RENEW (an executable replacing `fleet_auth.py renew --events`), FLEET_TICK_HOOKS_EXPIRY_TIMEOUT
+and FLEET_REGISTER_RENEW_TIMEOUT (seconds; roles.toml durations start at 1m).
+"""
+import calendar
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import fleet_roles  # noqa: E402
+
+DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse")
+WAKE_TEXT = "WAKE (roles.toml wake %s): run your standing duties now, then go back to waiting for messages."
+EXPIRY_TEXT = ("WAKE (roles.toml wake expiry): %d git-host token(s) near their renew window; run fleet auth renew.")
+EXPIRY_EVERY = 3600
+EXPIRY_TIMEOUT = 60
+SEND_TIMEOUT = 30
+RENEW_TIMEOUT = 60
+
+
+# ---- small helpers ---------------------------------------------------------------------------------------------
+
+def _now():
+    return float(os.environ.get("FLEET_NOW") or time.time())
+
+
+def _state():
+    return os.environ["FLEET_STATE"]
+
+
+def _iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def _epoch(s):
+    try:
+        return calendar.timegm(time.strptime(str(s), "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, TypeError):
+        return None
+
+
+def _age(secs):
+    s = max(0, int(secs))
+    if s < 120:
+        return "%ds" % s
+    if s < 7200:
+        return "%dm" % (s // 60)
+    if s < 172800:
+        return "%dh" % (s // 3600)
+    return "%dd" % (s // 86400)
+
+
+def _read_json(path, default):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path, doc):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(doc, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def _float_env(name, default):
+    try:
+        v = float(os.environ.get(name) or "")
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+def _run(argv_or_cmd, timeout, shell=False, stdin_text=None, out_file=None):
+    """(rc, stdout) with a hard bound: the child gets its own process group, killed whole on timeout (rc 124).
+    out_file: append stdout+stderr there instead of capturing them."""
+    sink = open(out_file, "ab") if out_file else subprocess.PIPE
+    try:
+        p = subprocess.Popen(argv_or_cmd, shell=shell, stdin=subprocess.PIPE, stdout=sink,
+                             stderr=subprocess.STDOUT if out_file else subprocess.PIPE,
+                             universal_newlines=not out_file, start_new_session=True)
+        try:
+            data = stdin_text.encode() if (out_file and stdin_text is not None) else stdin_text
+            out, _ = p.communicate(data, timeout=timeout)
+            return p.returncode, out or ""
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.communicate(timeout=5)
+            except Exception:
+                pass
+            return 124, ""
+    except OSError as e:
+        return 127, str(e)
+    finally:
+        if out_file:
+            sink.close()
+
+
+def _send(frm, to, text):
+    """(ok, detail): the mesh send, so the line lands in the inbox and wakes the pane (lib/fleet_mesh.py deliver)."""
+    seam = os.environ.get("FLEET_TICK_HOOKS_SEND")
+    argv = ([seam] if seam else [sys.executable, os.path.join(HERE, "fleet_mesh.py"), "send"]) + [frm, to, text]
+    rc, out = _run(argv, SEND_TIMEOUT)
+    return rc == 0, "rc=%d" % rc
+
+
+# ---- wake cron:D -----------------------------------------------------------------------------------------------
+
+def _cron_wakes(lanes, settings, now, wake, emit):
+    frm = os.environ.get("FLEET_NAME") or "fleet-tick"
+    for f in lanes:
+        role = f.get("role")
+        if f.get("status") != "live" or not f.get("paneAlive") or role not in DESK_ROLES:
+            continue
+        v, _ = fleet_roles.resolve("wake", role, settings=settings)
+        if not (isinstance(v, str) and v.startswith("cron:")):
+            continue
+        d = fleet_roles.duration_secs(v[5:])
+        if not d:
+            continue
+        name = f["name"]
+        idle = now - (f.get("lastActive") or 0)
+        last = _epoch(wake.get(name))
+        if idle < d or (last is not None and now - last < d):
+            continue
+        ok, detail = _send(frm, name, WAKE_TEXT % v)
+        if ok:
+            wake[name] = _iso(now)
+            _write_json(os.path.join(_state(), "wake.json"), wake)
+            emit("WAKE %s (%s, idle %s)" % (name, v, _age(idle)))
+        else:
+            emit("WAKE %s failed (%s)" % (name, detail))
+
+
+# ---- wake expiry (auth) ----------------------------------------------------------------------------------------
+
+def _expiry_wake(lanes, settings, now, wake, emit):
+    auth = [f for f in lanes if f.get("role") == "auth" and f.get("status") == "live" and f.get("paneAlive")]
+    if not auth:
+        return
+    v, _ = fleet_roles.resolve("wake", "auth", settings=settings)
+    if v != "expiry":
+        return
+    last = _epoch(wake.get("_expiry_checked"))
+    if last is not None and 0 <= now - last < EXPIRY_EVERY:
+        return
+    wake["_expiry_checked"] = _iso(now)
+    _write_json(os.path.join(_state(), "wake.json"), wake)
+    cmd = os.environ.get("FLEET_TICK_HOOKS_RENEW")
+    argv = [cmd] if cmd else [sys.executable, os.path.join(HERE, "fleet_auth.py"), "renew", "--events"]
+    rc, out = _run(argv, _float_env("FLEET_TICK_HOOKS_EXPIRY_TIMEOUT", EXPIRY_TIMEOUT))
+    if rc != 0:
+        return  # a slow or broken check says nothing; the next hour tries again
+    refs = []
+    for ln in out.splitlines():
+        try:
+            ev = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            refs.append(str(ev.get("ref") or ev.get("title") or ln))
+    refs = sorted(set(refs))
+    if refs == (wake.get("_expiry_set") or []):
+        return
+    if not refs:
+        wake.pop("_expiry_set", None)
+        _write_json(os.path.join(_state(), "wake.json"), wake)
+        return
+    name = auth[0]["name"]
+    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, EXPIRY_TEXT % len(refs))
+    if ok:
+        wake["_expiry_set"] = refs
+        _write_json(os.path.join(_state(), "wake.json"), wake)
+        emit("WAKE %s (expiry, %d git-host token(s))" % (name, len(refs)))
+    else:
+        emit("WAKE %s failed (%s)" % (name, detail))
+
+
+# ---- register_renew --------------------------------------------------------------------------------------------
+
+def register_timeout(conf):
+    env = _float_env("FLEET_REGISTER_RENEW_TIMEOUT", 0)
+    if env:
+        return env
+    return fleet_roles.duration_secs(conf.get("timeout")) or RENEW_TIMEOUT
+
+
+def _register_renew(lanes, conf, now, emit):
+    every = fleet_roles.duration_secs(conf.get("every"))
+    if not every:
+        return
+    path = os.path.join(_state(), "register-renew.json")
+    rec = _read_json(path, {})
+    last = _epoch(rec.get("at"))
+    if last is not None and 0 <= now - last < every:
+        return
+    live = [{"name": f["name"], "role": f.get("role"), "cli": f.get("cli"), "session_id": f.get("session_id")}
+            for f in lanes if f.get("status") == "live"]
+    log = os.path.join(_state(), "logs", "register-renew.log")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    rc, _ = _run(conf["run"], register_timeout(conf), shell=True, stdin_text=json.dumps(live), out_file=log)
+    if rc == 124:
+        with open(log, "a") as f:
+            f.write("[%s] register_renew timed out after %ss and was killed\n" % (_iso(now), register_timeout(conf)))
+    _write_json(path, {"at": _iso(now), "rc": rc})
+    if rc == 0:
+        emit("RENEW ran (rc=0, next in %s)" % conf["every"])
+    else:
+        emit("RENEW failed (rc=%d, see %s)" % (rc, log))
+
+
+# ---- entry point -----------------------------------------------------------------------------------------------
+
+def run(facts_fn, emit):
+    """Run the due hooks. facts_fn() returns the tick's lane facts (only called once a hook is configured); emit(line)
+    prints one result line. Never raises: a broken hook is one line, not a failed tick."""
+    try:
+        settings = fleet_roles.load()[0]
+        wakes = [fleet_roles.resolve("wake", r, settings=settings)[0] for r in DESK_ROLES]
+        wants_wake = any(isinstance(v, str) and (v.startswith("cron:") or v == "expiry") for v in wakes)
+        conf = settings.get("register_renew")
+        if not wants_wake and not conf:
+            return
+        now = _now()
+        lanes = [f for f in facts_fn() if isinstance(f, dict)]
+        wake = _read_json(os.path.join(_state(), "wake.json"), {})
+        if wants_wake:
+            _cron_wakes(lanes, settings, now, wake, emit)
+            _expiry_wake(lanes, settings, now, wake, emit)
+        if conf:
+            _register_renew(lanes, conf, now, emit)
+    except Exception as e:  # noqa: BLE001
+        emit("WARN tick hooks: %s: %s" % (type(e).__name__, e))

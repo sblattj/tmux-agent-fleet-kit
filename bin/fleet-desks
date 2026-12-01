@@ -41,6 +41,18 @@
 # a named desk whose pair partner is down (and not launched by this run) opens in its own window. Live desks are still
 # left alone, so restarting one desk is `fleet stop D && fleet desks up --only D --resume`; a fleet that runs fewer
 # than six desks keeps its shape. An unknown name FAILs before anything runs.
+# roles.toml (issue #143, `fleet roles`; the file is $FLEET_ROLES_FILE, else $FLEET_CONFIG_DIR/roles.toml):
+#   model   with no --model flag and --cli claude, each desk this run launches fresh gets its own `--model` from
+#           [model] (role line, else default, else the kit's opus), so --dry-run shows each desk's model. --model beats
+#           the file for every desk. With no model line anywhere it prints ONE line first: `models: kit default opus for
+#           every desk (roles.toml: PATH)`. A resumed desk keeps its roster model.
+#   desks   `desks = [...]` restricts the desks this run may start, the same set as --only ('<D> not in roles.toml
+#           desks: left down'); --only beats it. Missing desks leave their pair's window with the desks that are there
+#           (deskA with AUTH ROUTE DECIDE keeps its layout; deskB with WATCH alone gets its status pane, no tidy); the
+#           live-nudge step runs only for a wanted or live WATCH. `fleet desks status` says 'not in roles.toml desks'.
+#   wake    [wake] role = event|cron:<d>|expiry appends one sentence to that desk's launch brief (nothing when unset). It
+#           reaches a FRESH desk only: a resumed desk keeps its session's brief. WATCH with wake=event also gets no
+#           live-nudge watcher (it is a timer nudge). A file that fails `fleet roles check` is ignored with one warning.
 # FLEET_DESK_PASSTHROUGH (default 1, v0.8.1; issue #41): unset or 1, every run (live desks too) runs
 # `tmux set-option -g allow-passthrough on` on the fleet server, so every pane it holds (desks, the WATCH status
 # pane, lanes) can draw real images with `fleet show`. Never off, never -u, never `all`. Any other value (0 to opt
@@ -62,11 +74,21 @@ tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
 pane_alive() { [ -n "${1:-}" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$1 0"; }
 live() { pane_alive "$(roster_get "$1" pane)"; } # name -> 0 when its roster pane is a live tmux pane
+ROLES_PY=$BINDIR/../lib/fleet_roles.py
+file_desks() { # roles.toml desks list (upper case, space-joined) when the file sets one, else nothing
+  local out v src
+  out=$(python3 "$ROLES_PY" get desks --source 2>/dev/null) || return 0
+  v=${out%%$'\t'*}; src=${out#*$'\t'}
+  [ "$src" = file ] && printf '%s' "$v" || true
+}
 
 if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN automation state
+  fdesks=$(file_desks)
   for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE; do
     p=$(roster_get "$d" pane)
-    if pane_alive "$p"; then st="live (pane $p)"; elif [ -n "$p" ]; then st="down"; else st="not launched"; fi
+    if pane_alive "$p"; then st="live (pane $p)"; elif [ -n "$p" ]; then st="down"
+    elif [ -n "$fdesks" ] && case " $fdesks " in *" $d "*) false ;; *) true ;; esac; then st="not in roles.toml desks"
+    else st="not launched"; fi
     case $d in
       WATCH|LEARN) au=$(FLEET_STATE="$STATE" python3 "$BINDIR/../lib/fleet_auto.py" status "$(printf %s "$d" | tr A-Z a-z)" --json \
                       | jq -r '.desks[0].text' 2>/dev/null || echo "auto: ?")
@@ -104,6 +126,11 @@ if [ -n "$only" ]; then
   done
   [ -n "$only_set" ] || die "--only: no desk named"
 fi
+only_src=--only
+if [ -z "$only_set" ]; then # issue #143: roles.toml desks is the default for --only (the flag wins)
+  for d in $(file_desks); do only_set="$only_set $d "; done
+  [ -z "$only_set" ] || only_src="roles.toml desks"
+fi
 wanted() { [ -z "$only_set" ] || case $only_set in *" $1 "*) return 0 ;; *) return 1 ;; esac; } # desk -> 0 when this run may launch it
 [ -d "$dir" ] || die "directory does not exist: $dir"
 if [ -n "$hdir" ]; then
@@ -117,6 +144,17 @@ fi
 lopts=(--cli "$cli" --dir "$dir")
 [ -z "$model" ] || lopts+=(--model "$model")
 [ "$noproof" = 0 ] || lopts+=(--no-proof)
+
+# issue #143: one read of roles.toml (one warning when the file fails its check, then the kit defaults)
+rolesjson=$(python3 "$ROLES_PY" show --json) || rolesjson=
+role_val() { # role setting -> the resolved value, or nothing
+  [ -n "$rolesjson" ] || return 0
+  printf '%s' "$rolesjson" | jq -r --arg r "$1" --arg k "$2" '.roles[] | select(.role == $r) | .[$k].value // empty' 2>/dev/null || true
+}
+if [ -z "$model" ] && [ "$cli" = claude ] && [ -n "$rolesjson" ] \
+   && [ "$(printf '%s' "$rolesjson" | jq -r '[.roles[] | select(.role != "worker") | .model.source] | all(. == "kit")' 2>/dev/null)" = true ]; then
+  echo "models: kit default opus for every desk (roles.toml: $(printf '%s' "$rolesjson" | jq -r .path))"
+fi
 
 run() { if [ "$dry" = 1 ]; then printf 'would run:'; printf ' %q' "$@"; printf '\n'; else "$@"; fi; }
 
@@ -150,7 +188,7 @@ resumable() { # desk -> its roster session id when it can be resumed (claude: th
 }
 
 launch_desk() { # desk [extra fleet launch args...]
-  local d=$1 r b text hf sid dcli dmodel; shift
+  local d=$1 r b text hf sid dcli dmodel wk dm; shift
   r=$(printf '%s' "$d" | tr A-Z a-z); b=brief_$d; text=${!b}
   if [ "$resume" = 1 ]; then
     sid=$(resumable "$d")
@@ -166,12 +204,22 @@ launch_desk() { # desk [extra fleet launch args...]
     fi
     echo "$d has no session to resume; it starts a new one"
   fi
+  # roles.toml wake sentence (issue #143): it is part of the brief, so only a FRESH desk gets it; a resumed desk
+  # (branch above) keeps the brief its session already holds
+  wk=$(role_val "$r" wake)
+  case $wk in
+    event) text="$text Wake (roles.toml): event. Act on inbox messages and wakes only; do not arm recurring timers, loops or Monitors on your own." ;;
+    cron:*) text="$text Wake (roles.toml): $wk. fleet tick sends you a WAKE message after ${wk#cron:} idle; between wakes act on inbox messages only and arm no timers of your own." ;;
+    expiry) text="$text Wake (roles.toml): expiry. fleet tick wakes you before a git-host token reaches its renew window; otherwise act on inbox messages only." ;;
+  esac
+  # per-desk model: the --model flag (in lopts) beats the file; only a claude desk has a roles.toml model
+  dm=; if [ -z "$model" ] && [ "$cli" = claude ]; then dm=$(role_val "$r" model); fi
   hf=$(handoff_for "$d")
   if [ -n "$hf" ]; then
     text="$text Your predecessor's handoff is $hf: read it first and carry on from it (open items, routes, pending answers)."
     echo "$d picks up handoff $hf"
   fi
-  run "$FLEET" launch "${lopts[@]}" --role "$r" "$@" "$d" desk "$text"
+  run "$FLEET" launch "${lopts[@]}" ${dm:+--model "$dm"} --role "$r" "$@" "$d" desk "$text"
   [ "$d" != WATCH ] || watch_launched=1
   case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|BROWSE) deskb_launched=1 ;; esac
   [ "$dry" = 1 ] || tm set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r"
@@ -194,7 +242,7 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   local w=$1 l=$2 r=$3 changed=0 lup=0 d
   [ "$dry" = 0 ] || echo "window $w: $l (left) | $r (right)"
   if live "$l"; then echo "$l already live (pane $(roster_get "$l" pane))"; lup=1
-  elif ! wanted "$l"; then echo "$l not in --only: left down"
+  elif ! wanted "$l"; then echo "$l not in $only_src: left down"
   elif [ -n "${4:-}" ] && live "$4"; then  # the above-left desk is live: keep the column, open under it
     launch_desk "$l" --split below --of "$4"; changed=1 lup=1
   elif live "$r"; then  # half-dead pair: open the left desk beside the live right one, then swap it to the left
@@ -205,7 +253,7 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   else launch_desk "$l"; changed=1 lup=1
   fi
   if live "$r"; then echo "$r already live (pane $(roster_get "$r" pane))"
-  elif ! wanted "$r"; then echo "$r not in --only: left down"
+  elif ! wanted "$r"; then echo "$r not in $only_src: left down"
   elif [ "$lup" = 0 ]; then launch_desk "$r"; changed=1  # its left partner stays down (--only): its own window
   else launch_desk "$r" --split-right-of "$l"; changed=1
   fi
@@ -219,7 +267,7 @@ below() { # window bottom top: the bottom desk split under the top one (BROWSE u
   local w=$1 bt=$2 t=$3
   [ "$dry" = 0 ] || echo "window $w: $bt (below $t)"
   if live "$bt"; then echo "$bt already live (pane $(roster_get "$bt" pane))"; return 0; fi
-  if ! wanted "$bt"; then echo "$bt not in --only: left down"; return 0; fi
+  if ! wanted "$bt"; then echo "$bt not in $only_src: left down"; return 0; fi
   if [ "$dry" = 0 ] && ! live "$t"; then echo "no live $t: $bt not launched"; return 0; fi
   launch_desk "$bt" --split below --of "$t" --size 40
 }
@@ -228,7 +276,7 @@ above() { # window top bottom: the top desk split above the bottom one (AUTH abo
   local w=$1 t=$2 b=$3
   [ "$dry" = 0 ] || echo "window $w: $t (above $b)"
   if live "$t"; then echo "$t already live (pane $(roster_get "$t" pane))"; return 0; fi
-  if ! wanted "$t"; then echo "$t not in --only: left down"; return 0; fi
+  if ! wanted "$t"; then echo "$t not in $only_src: left down"; return 0; fi
   if [ "$dry" = 0 ] && ! live "$b"; then echo "no live $b: $t not launched"; return 0; fi
   launch_desk "$t" --split above --of "$b" --size 40
 }
@@ -245,6 +293,9 @@ layout_csum() { # tmux's layout checksum (layout_checksum in layout-custom.c)
 tidy_deska() { # after a deskA repair: AUTH (40%) over ROUTE left, DECIDE full height right
   local wid want i cur W H lw rw ah rh body
   [ "$deska_launched" = 1 ] || return 0
+  # a desk the file or --only leaves out (and that is not live) means no 3-pane layout to tidy: the splits already
+  # put the desks that are there side by side
+  for d in ROUTE DECIDE AUTH; do wanted "$d" || live "$d" || return 0; done
   if [ "$dry" = 1 ]; then echo "window deskA: tidy layout AUTH over ROUTE | DECIDE (after a launch)"; return 0; fi
   for d in ROUTE DECIDE AUTH; do live "$d" || return 0; done
   wid=$(tm display-message -p -t "$(roster_get ROUTE pane)" '#{window_id}')
@@ -267,6 +318,7 @@ tidy_deska() { # after a deskA repair: AUTH (40%) over ROUTE left, DECIDE full h
 tidy_deskb() { # after a deskB launch: WATCH (and its status pane, if any) left | LEARN over BROWSE (40%) right
   local wid want=() n i cur W H lw rw bh lh sp sh wh left right body
   [ "$deskb_launched" = 1 ] || return 0
+  for d in WATCH LEARN BROWSE; do wanted "$d" || live "$d" || return 0; done # as in tidy_deska
   if [ "$dry" = 1 ]; then echo "window deskB: tidy layout WATCH | LEARN over BROWSE (after a launch)"; return 0; fi
   for d in WATCH LEARN BROWSE; do live "$d" || return 0; done
   wid=$(tm display-message -p -t "$(roster_get WATCH pane)" '#{window_id}')
@@ -317,6 +369,9 @@ status_pane() { # the WATCH window's non-LLM pane: `fleet watch status`, split u
 }
 
 live_nudge() { # issue #134: the non-LLM watcher that sends WATCH a LIVE-CALL message + wake per new live transcript
+  # issue #143: not for a WATCH the file or --only leaves out (and that is not live), nor with wake = event (a timer nudge)
+  wanted WATCH || live WATCH || return 0
+  [ "$(role_val watch wake)" != event ] || { echo "WATCH wake is event (roles.toml): live-nudge watcher not started"; return 0; }
   live WATCH || [ "$dry" = 1 ] || { echo "no live WATCH desk: live-nudge watcher not started"; return 0; }
   if [ "$dry" = 1 ]; then printf 'would run: %q watch live-nudge ensure\n' "$FLEET"; return 0; fi
   FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION "$FLEET" watch live-nudge ensure || echo "WARN live-nudge watcher not started"

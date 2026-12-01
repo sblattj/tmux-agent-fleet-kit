@@ -1,0 +1,176 @@
+"""Issue #143: the box's per-role settings file, roles.toml (lib/fleet_roles.py), and `fleet doctor roles`.
+
+No file means the kit defaults (today's behavior); a file beats the kit; a bad file fails `fleet roles check` and
+`fleet doctor roles` with the line and key, and is ignored whole (kit defaults) everywhere else. The parser runs on
+python 3.8+ without tomllib, so this file also runs the core under /usr/bin/python3 when it is there.
+The launch, desks, idle_park and tick wiring are in test_roles_launch.sh, test_roles_desks.sh,
+test_roles_idle_park.sh and test_roles_tick_hooks.py.
+
+Run: python3 -m unittest test/test_roles_settings.py
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FLEET = os.path.join(ROOT, "bin", "fleet")
+ROLES = os.path.join(ROOT, "lib", "fleet_roles.py")
+
+GOOD = """# acme box
+desks = ["ROUTE", "DECIDE", "AUTH", "WATCH",]   # trailing comma is fine
+cost_tag = "acme-ops"
+
+[model]
+default = "sonnet"
+route = "opus"   # a comment after a value
+
+[wake]
+watch = "event"
+auth = "expiry"
+learn = "cron:30m"
+
+[idle_park]
+auth = "15m"
+watch = "off"
+
+[register_renew]
+every = "30m"
+run = "acme-register --renew # not a comment"
+"""
+
+BAD = [  # (text, line, key) the check must name
+    ('[model]\nauth = sonnet\n', 2, "model.auth"),
+    ('[idle_park]\nroute = "15m"\n', 2, "idle_park.route"),
+    ('[idle_park]\nworker = "15m"\n', 2, "idle_park.worker"),
+    ('[idle_park]\nauth = "soon"\n', 2, "idle_park.auth"),
+    ('[wake]\nwatch = "expiry"\n', 2, "wake.watch"),
+    ('[wake]\nauth = "cron:fast"\n', 2, "wake.auth"),
+    ('desks = ["ROUTE", "AUTH"]\n', 1, "desks"),
+    ('desks = ["ROUTE", "DECIDE", "GARDEN"]\n', 1, "desks"),
+    ('\n\n[colors]\n', 3, "[colors]"),
+    ('[model]\nchef = "sonnet"\n', 2, "model.chef"),
+    ('modle = "x"\n', 1, "modle"),
+    ('[register_renew]\nevery = "30m"\n', 2, "register_renew"),
+    ('[model]\nauth = "a"\nauth = "b"\n', 3, "model.auth"),
+    ('cost_tag = "two words"\n', 1, "cost_tag"),
+]
+
+
+class TestRolesSettings(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="fleet-roles-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.file = os.path.join(self.dir, "roles.toml")
+
+    def write(self, text):
+        with open(self.file, "w") as f:
+            f.write(text)
+
+    def run_(self, *args, py="python3", script=FLEET):
+        e = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}
+        e.update({"FLEET_ROLES_FILE": self.file, "FLEET_STATE": self.dir, "FLEET_TMUX_SOCKET": "roles-test-none"})
+        cmd = [script, *args] if script == FLEET else [py, script, *args]
+        return subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=60)
+
+    def get(self, *args):
+        p = self.run_("roles", "get", *args, "--source")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return tuple(p.stdout.rstrip("\n").split("\t"))
+
+    def test_no_file_is_the_kit_defaults(self):
+        self.assertFalse(os.path.exists(self.file))
+        self.assertEqual(self.get("model", "route"), ("opus", "kit"))
+        self.assertEqual(self.get("model", "worker"), ("opus", "kit"))
+        self.assertEqual(self.get("model", "auth", "--cli", "codex"), ("", "kit"))  # other CLIs keep their default
+        self.assertEqual(self.get("idle_park", "auth"), ("off", "kit"))
+        self.assertEqual(self.get("wake", "watch"), ("", "kit"))
+        self.assertEqual(self.get("cost_tag"), ("", "kit"))
+        self.assertEqual(self.get("register_renew"), ("", "kit"))
+        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH WATCH LEARN BROWSE", "kit"))
+        p = self.run_("roles", "check")
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("the kit defaults apply", p.stdout)
+        self.assertEqual(p.stderr, "")
+
+    def test_the_file_beats_the_kit(self):
+        self.write(GOOD)
+        self.assertEqual(self.get("model", "route"), ("opus", "file"))
+        self.assertEqual(self.get("model", "auth"), ("sonnet", "file"))  # default line
+        self.assertEqual(self.get("model", "worker"), ("sonnet", "file"))
+        self.assertEqual(self.get("model", "auth", "--cli", "codex"), ("", "kit"))  # [model] is Claude's
+        self.assertEqual(self.get("idle_park", "auth"), ("15m", "file"))
+        self.assertEqual(self.get("idle_park", "watch"), ("off", "file"))
+        self.assertEqual(self.get("idle_park", "learn"), ("off", "kit"))
+        self.assertEqual(self.get("wake", "auth"), ("expiry", "file"))
+        self.assertEqual(self.get("wake", "learn"), ("cron:30m", "file"))
+        self.assertEqual(self.get("wake", "route"), ("", "kit"))
+        self.assertEqual(self.get("cost_tag"), ("acme-ops", "file"))
+        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH WATCH", "file"))
+        rr = json.loads(self.get("register_renew")[0])
+        self.assertEqual(rr, {"every": "30m", "run": "acme-register --renew # not a comment"})
+        p = self.run_("roles", "check")
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "%s: valid" % self.file))
+
+    def test_a_bad_file_names_the_line_and_key(self):
+        for text, line, key in BAD:
+            self.write(text)
+            p = self.run_("roles", "check")
+            self.assertEqual(p.returncode, 1, text)
+            self.assertIn("%s:%d: key %s:" % (self.file, line, key), p.stdout, text)
+
+    def test_a_bad_file_is_ignored_whole_with_one_warning(self):
+        self.write('[model]\nworker = "sonnet"\n[idle_park]\nroute = "15m"\n')
+        p = self.run_("roles", "get", "model", "worker", "--source")
+        self.assertEqual(p.stdout, "opus\tkit\n")  # the good worker line is not half-applied
+        self.assertEqual(p.stderr.count("\n"), 1)
+        self.assertIn("line 4: key idle_park.route", p.stderr)
+        self.assertIn("using the kit defaults", p.stderr)
+
+    def test_doctor_roles_validates_and_prints_the_resolved_table(self):
+        self.write(GOOD)
+        p = self.run_("doctor", "roles")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("auth    sonnet (file)", p.stdout)
+        self.assertIn("route   opus (file)", p.stdout)
+        self.assertIn("doctor roles: clean", p.stdout)
+        j = json.loads(self.run_("doctor", "roles", "--json").stdout)
+        self.assertTrue(j["ok"])
+        auth = [r for r in j["roles"] if r["role"] == "auth"][0]
+        self.assertEqual(auth["idle_park"], {"value": "15m", "source": "file"})
+        self.write('[idle_park]\nauth = "15m"\ndecide = "1h"\n')
+        p = self.run_("doctor", "roles")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("invalid  %s:3: key idle_park.decide:" % self.file, p.stdout)
+        self.assertNotIn("fleet: %s" % self.file, p.stderr)  # said once, on stdout
+        self.assertIn("auth    opus (kit)", p.stdout)  # what applies while it is bad
+        p = self.run_("doctor", "install", "--json")
+        roles = [i for i in json.loads(p.stdout)["items"] if i["kind"] == "roles"][0]
+        self.assertEqual((roles["verdict"], roles["finding"]), ("invalid", True))
+        self.assertIn(":3: key idle_park.decide", roles["detail"])
+
+    def test_doctor_install_lists_an_absent_file_as_ok(self):
+        p = self.run_("doctor", "install", "--json")
+        roles = [i for i in json.loads(p.stdout)["items"] if i["kind"] == "roles"][0]
+        self.assertEqual((roles["verdict"], roles["finding"]), ("ok", False))
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/python3"), "no system python3")
+    def test_the_parser_runs_without_tomllib(self):
+        """The box's /usr/bin/python3 may be 3.9 (no tomllib): the same file resolves the same way there."""
+        self.write(GOOD)
+        for py in ("/usr/bin/python3", "python3"):
+            p = self.run_("show", "--json", py=py, script=ROLES)
+            self.assertEqual(p.returncode, 0, (py, p.stderr))
+            j = json.loads(p.stdout)
+            self.assertEqual(j["desks"]["value"], ["ROUTE", "DECIDE", "AUTH", "WATCH"], py)
+            self.assertEqual(j["register_renew"]["value"]["run"], "acme-register --renew # not a comment", py)
+            self.write(BAD[0][0])
+            p = self.run_("check", py=py, script=ROLES)
+            self.assertIn(":2: key model.auth:", p.stdout, py)
+            self.write(GOOD)
+
+
+if __name__ == "__main__":
+    unittest.main()

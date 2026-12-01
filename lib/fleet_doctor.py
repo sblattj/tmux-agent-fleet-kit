@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """fleet doctor install [--json]: how this kit is installed on this host (issue #83). Read-only: writes nothing.
+fleet doctor roles [--json]: validate the box's roles.toml (issue #143): exit 1 with `roles.toml:LINE: key K: why`,
+then the resolved setting per role and where it came from (file or kit). `doctor install` lists it as one item.
 
 One line per kit file the installers place, with a verdict:
   linked    a symlink into this kit checkout (always current)
@@ -10,6 +12,7 @@ One line per kit file the installers place, with a verdict:
   foreign   a symlink, file or MCP entry that points at something else, or a desk.sh that is not the kit's
   ok        present and current (the CLAUDE.md import, the desk goal file, the Claude Code plugin)
   optional  not installed and not required (the fleet MCP entry: install --mesh)
+  invalid   a roles.toml that fails `fleet roles check` (issue #143; it is ignored until fixed)
   blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
             Claude's rm safety prompt (issue #88: any deny/ask rule on Bash, Edit or Read, a PermissionRequest
             hook, or blockReadsOutsideWorkingDirectories)
@@ -18,8 +21,8 @@ it from this checkout; the kit skills are fleet:<name>), any old kit skill copy 
 (stale: the plugin serves it now), the kit skills in the Antigravity config skills dir, any other desk.sh under
 those dirs, the rendered rules (AGENTS.fleet.md), the ~/.claude/CLAUDE.md import, the bin
 links, the fleet MCP entry in ~/.claude.json, the Claude user and managed settings that lanes inherit (rm waiver,
-issue #88), and the desk goal file the DECISIONS page and `fleet decisions desk`
-use. Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
+issue #88), the desk goal file the DECISIONS page and `fleet decisions desk`
+use, and roles.toml (invalid: it fails `fleet roles check`). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
 Env: FLEET_PREFIX (~/.local)  FLEET_CONFIG_DIR / XDG_CONFIG_HOME  FLEET_STATE  FLEET_DESK_GOAL  FLEET_AGY_HOME (~/.gemini)
 """
 import json
@@ -33,7 +36,7 @@ ROOT = os.path.realpath(os.path.dirname(HERE))
 KIT_SKILLS = os.path.join(ROOT, "skills")
 KIT_DESK = os.path.join(KIT_SKILLS, "running-the-decisions-desk", "desk.sh")
 IGNORE = {".DS_Store", "__pycache__"}
-FINDINGS = {"stale", "edited", "missing", "foreign", "blocks"}
+FINDINGS = {"stale", "edited", "missing", "foreign", "blocks", "invalid"}
 
 
 def home():
@@ -474,8 +477,47 @@ def check_desk_goal():
                  "invisible to the page")]
 
 
+def check_roles():
+    """Issue #143: the box's roles.toml. No file is ok (the kit defaults); a file that fails the check is invalid."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_roles
+    ok, lines = fleet_roles.check()
+    p = fleet_roles.path()
+    if not os.path.exists(p):
+        return [item("roles", "roles.toml", p, "ok", detail="absent: the kit defaults apply")]
+    if ok:
+        return [item("roles", "roles.toml", p, "ok")]
+    return [item("roles", "roles.toml", p, "invalid", "fleet roles check  (then fix the line it names)", lines[0])]
+
+
 def doctor():
-    return check_plugin() + check_old_claude_skills() + check_skills() + check_rules() + check_bins() + check_mcp() + check_rm_waiver() + check_desk_goal()
+    return check_plugin() + check_old_claude_skills() + check_skills() + check_rules() + check_bins() + check_mcp() + check_rm_waiver() + check_desk_goal() + check_roles()
+
+
+def roles_main(rest):
+    """fleet doctor roles [--json]: validate roles.toml and print the resolved setting per role (issue #143)."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_roles
+    bad = [a for a in rest if a != "--json"]
+    if bad:
+        sys.stderr.write("fleet doctor roles: unknown argument %s\n" % bad[0])
+        return 2
+    fleet_roles._WARNED.append(1)  # the check line below says it once
+    ok, lines = fleet_roles.check()
+    if "--json" in rest:
+        out = fleet_roles.show(settings={} if not ok else None)
+        out.update({"ok": ok, "check": lines})
+        print(json.dumps(out, indent=2))
+        return 0 if ok else 1
+    for ln in lines:
+        print(("invalid  " if not ok else "") + ln)
+    if not ok:
+        print("doctor roles: the file above is ignored (kit defaults) until it passes; resolved now:")
+    fleet_roles.main(["show"])
+    print("doctor roles: %s" % ("clean" if ok else "1 finding"))
+    return 0 if ok else 1
 
 
 def main(argv):
@@ -483,8 +525,10 @@ def main(argv):
     if not args or args[0] in ("-h", "--help", "help"):
         sys.stdout.write(__doc__)
         return 0 if args else 2
+    if args[0] == "roles":
+        return roles_main(args[1:])
     if args[0] != "install":
-        sys.stderr.write("usage: fleet doctor install [--json]\n")
+        sys.stderr.write("usage: fleet doctor install|roles [--json]\n")
         return 2
     rest = args[1:]
     bad = [a for a in rest if a != "--json"]

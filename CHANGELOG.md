@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Each box can tune its desks and lanes in one file, `~/.config/fleet/roles.toml`, instead of the kit's hard-coded defaults. With no file, everything works as before.
+
+### Added
+
+- The model, wake mode, idle parking, cost tag, a registration-renew hook and the list of desks were all hard-coded. A per-box `roles.toml` now sets each per role, and a CLI flag still beats the file. `[model]` sets each Claude lane's model (the kit default stays Opus; with no flag and no file `fleet launch` says so in one stderr line), and `fleet desks up --dry-run` shows each desk's own `--model`. `desks` picks which desks `fleet desks up` starts (`--only` beats it; ROUTE and DECIDE are required). `[idle_park]` lets `fleet tick` mark an idle AUTH, WATCH, LEARN or BROWSE desk for parking and the park command accept it; ROUTE and DECIDE are never parked, and a message reopens a parked desk like any lane. `[wake]` puts `event`, `cron:D` or `expiry` (AUTH) into a fresh desk's brief, and `fleet tick` sends the WAKE messages for `cron:D` and for git-host tokens near their renew window. `cost_tag` exports `FLEET_COST_TAG` and `fleet.cost_tag` in `OTEL_RESOURCE_ATTRIBUTES` for desks; a worker takes `costTag` from its goal file, and `fleet launch --cost-tag` beats both. `[register_renew]` runs a command from `fleet tick` every N minutes, bounded by a timeout. New commands: `fleet roles show|get|check|path` and `fleet doctor roles`, which fails with `roles.toml:LINE: key K: why` on a bad file; `fleet doctor install` lists the file too. A bad file is ignored whole, with one warning, everywhere else. The kit has no scheduler: the tick hooks run when ROUTE runs `fleet tick`. (#143)
+
+### Fixed
+
+- `fleet restore` passed ROUTE's model to every desk it started fresh. Each desk now keeps its own roster model, or its `roles.toml` model when it starts fresh. (#143)
+
 ## v0.37.0 (2026-12-01)
 
 WATCH's and LEARN's automated work can be turned off and back on without stopping the desks: `fleet auto off|on|status`, with `--for` to turn it back on by itself.

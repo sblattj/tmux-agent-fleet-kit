@@ -288,6 +288,48 @@ The launcher warns once and launches without the role when the Codex profile, Op
 - `fleet learn snapshot` gives counts per origin, never one blended total. `fleet learn export` writes one
   markdown file per topic.
 
+## Per-role settings (roles.toml)
+
+One file per box tunes the desks and lanes instead of the kit's hard-coded defaults (issue #143): `~/.config/fleet/roles.toml` (`$FLEET_CONFIG_DIR/roles.toml`, or `$FLEET_ROLES_FILE`). The launcher, `fleet desks up` and `fleet tick` read it. **No file means today's behavior**, everything below is optional, and the order is always: a CLI flag beats the file, the file beats the kit default.
+
+```toml
+# ~/.config/fleet/roles.toml on an acme box
+desks = ["ROUTE", "DECIDE", "AUTH", "WATCH"]   # what `fleet desks up` starts; ROUTE and DECIDE are required
+cost_tag = "acme-ops"                          # desks only; a worker's tag comes from its goal file's costTag
+
+[model]            # Claude lanes only; other CLIs keep their own default
+default = "sonnet"
+route = "opus"
+decide = "opus"
+
+[wake]             # event | cron:<D> | expiry (auth only)
+watch = "event"
+learn = "cron:30m"
+auth = "expiry"
+
+[idle_park]        # auth, watch, learn, browse; a duration or "off". ROUTE and DECIDE are never parked
+auth = "15m"
+watch = "off"
+
+[register_renew]   # a hook fleet tick runs every N
+every = "30m"
+run = "acme-register --renew"
+timeout = "2m"
+```
+
+| Setting | Kit default (no file) | What the file changes | Where |
+|---|---|---|---|
+| `model` | `opus` for every Claude lane; other CLIs pass no model | the `--model` of a Claude lane per role (`default` for the rest). With no flag and no file, `fleet launch` prints one stderr line saying the model came from the kit default, and `fleet desks up` prints one `models:` line | `bin/fleet` (launch), `bin/fleet-desks` (each desk's own `--model`, shown by `--dry-run`); `fleet restore` no longer passes ROUTE's model to every desk |
+| `desks` | all six | the desks `fleet desks up` starts; `--only` beats it; `fleet desks status` marks the rest `not in roles.toml desks` | `bin/fleet-desks` |
+| `idle_park` | `off`: a desk is never parked | `fleet tick` shows `park` for a live auth, watch, learn or browse desk idle that long with no unread message under 1 hour old, and `fleet park` accepts it (`fleet cleanup` lists it as `IDLE-DESK`, `--apply` parks it); a message reopens it like any parked lane | `bin/fleet-lifecycle` |
+| `wake` | none: a desk acts on messages | `event`: the desk's brief says to act on messages only and arm no timers (WATCH also skips the live-nudge watcher). `cron:D`: `fleet tick` sends the desk a WAKE message once it has been idle D, at most every D. `expiry`: `fleet tick` checks git-host tokens (`fleet auth renew --events`, at most hourly) and wakes AUTH when one is near its renew window | `bin/fleet-desks` (brief), `lib/fleet_tick_hooks.py` |
+| `cost_tag` | none | `FLEET_COST_TAG` and `fleet.cost_tag=<tag>` in `OTEL_RESOURCE_ATTRIBUTES` for every desk launch. A worker takes `costTag` from its goal file, and `fleet launch --cost-tag T` beats both. The tag is kept in the roster, so a resume keeps it | `bin/fleet` |
+| `register_renew` | none | `fleet tick` runs `run` with `sh -c` when `every` has passed since the last run, bounded by `timeout` (default 60 s), with the live lanes as JSON on stdin; output goes to `$FLEET_STATE/logs/register-renew.log`, and a failure never fails the tick | `lib/fleet_tick_hooks.py` |
+
+The kit has no scheduler: `wake` and `register_renew` run only when ROUTE runs `fleet tick` (every few turns, by its role file), so a `cron:30m` wake fires on the first tick after 30 minutes, not on the minute. `fleet tick --no-hooks` skips both.
+
+`fleet roles show [--json]` prints the resolved setting per role and where it came from (`file` or `kit`), `fleet roles get SETTING [ROLE] [--source]` prints one, and `fleet roles check` (or `fleet doctor roles`, which also prints the table) validates the file and fails with `roles.toml:LINE: key KEY: why` on a typo, an unknown key, a bad duration, `idle_park` for ROUTE, DECIDE or a worker, `expiry` for a desk other than AUTH, or a `desks` list without ROUTE and DECIDE. `fleet doctor install` lists it as one item (`invalid` is a finding). A launch, `fleet desks up` or tick that finds a bad file warns once on stderr and uses the kit defaults for every setting; it never half-applies a file. The parser is a small TOML subset (tables, strings, integers, booleans, one-line string lists, comments) that runs on python 3.8+ without `tomllib`.
+
 ## Lifecycle
 
 ROUTE keeps the fleet small by parking lanes that are finished and bringing them back when needed. `fleet tick` (read-only) shows who is due.
@@ -301,7 +343,7 @@ ROUTE keeps the fleet small by parking lanes that are finished and bringing them
 | PARKED | compacted, then CLI stopped (C-c twice, SIGTERM after `FLEET_PARK_WAIT`), window gone, entry and session kept, resume command saved | `parked` |
 | DONE / archived | finished for good; kept in the roster file and in `archive/roster-<ts>.json` copies | `done` / `archived` |
 
-- **Park** a worker when its goal is achieved, or its goal was stopped for more than 10 minutes. Never park route, decide, watch, learn or auth (or a roster entry still carrying a retired role); `fleet park` refuses a standing desk outright. A worker with no goal is parked only by the orchestrator's decision. An unread inbox message younger than 1 hour blocks a park.
+- **Park** a worker when its goal is achieved, or its goal was stopped for more than 10 minutes. Never park route or decide (or a roster entry still carrying a retired role). auth, watch, learn and browse are parked only when the box's `roles.toml` sets their `idle_park` ([Per-role settings](#per-role-settings-rolestoml)); with no file or `off`, `fleet park` refuses a standing desk outright, as before. A worker with no goal is parked only by the orchestrator's decision. An unread inbox message younger than 1 hour blocks a park.
 - **Compact before park.** `fleet park` types `/compact` into the lane and waits (up to `FLEET_COMPACT_WAIT`, 600 s) for the CLI's own record of a finished compaction: a `compact_boundary` line in the Claude transcript, a `compacted` line in the Codex rollout, a completed `summary` message in the OpenCode session, a `tombstone` line with `kind` `summarization` in the Kiro session's `messages.jsonl`, a `SYSTEM` `CHECKPOINT` row starting `# Resuming from a compaction` in the agy conversation's `transcript_full.jsonl` (PROVEN agy writes it on `/compact`). Only then does it stop the CLI, so a reopen resumes the compacted context. If no record appears, or the transcript can't be read, it refuses to park and leaves the lane running; `fleet park NAME --no-compact` parks without compacting. The roster keeps `compactedAt` next to `parkedAt`. PROVEN on Claude, Codex, OpenCode and Kiro, and for agy by the kit's live proof run (`fleet park` compacted, then `fleet send` reopened the same conversation id and the lane answered on it): after a compacted park, `fleet send` reopened the same session id and the lane named the word it had written before the compact.
 - **Reopen** (`fleet reopen NAME`) resumes the same session id by default. `--fresh` starts a new lane from a handoff, and is for a reason only: context too big, transcript missing, or stale. If `$FLEET_STATE/handoff/NAME.md` is absent it is generated from the transcript (`fleet handoff NAME`).
 - **Cleanup** (`fleet cleanup`, dry run) reports goal-less workers quiet for more than 2 hours, tmux windows with no roster lane, roster entries whose pane or pid is gone, and CLI processes naming a lane with no pane (by argv, or a live Claude process whose `sessions/<pid>.json` carries the lane's name). `--apply` parks and marks the first and third and archives the roster first; `--kill-orphans` is needed to kill the others. Section (6) lists side runs (`ORPHAN-SIDE S3 parent=L pid=1234 age=41m bound=30m why=parked`) whose parent is parked, done or gone, or that outlived their bound; `--apply --kill-orphans` kills them. Section (7) lists `STALE` worker rows: status parked or done, pane gone, goal stopped, achieved or absent, and silent for more than `FLEET_STALE_SECS` (default 86400); desks and other roles are never listed, and `--apply` forgets each one like `fleet forget` (archived under `archive/forgotten/`). `fleet park` and `fleet stop` kill the lane's running side runs first (`--keep-sides` leaves them alive as `orphan`).
