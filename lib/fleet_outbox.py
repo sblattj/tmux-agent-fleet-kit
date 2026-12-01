@@ -324,11 +324,19 @@ def _launch_envs(pids):
     """{pid: launch env text} for these pids: /proc/<pid>/environ on Linux (exact), else ps -E (command words, then
     the env). Command words that look like NAME=x can only add refusals, never a grant."""
     out, rest = {}, []
+    procfs = os.path.isdir("/proc/self")
     for pid in pids:
         try:
             with open("/proc/%d/environ" % pid, "rb") as f:
                 out[pid] = " ".join(kv.decode("utf-8", "replace").replace(" ", "_") for kv in f.read().split(b"\0"))
+        except PermissionError:
+            if procfs:  # another user's process (init, sshd): no lane, and no env we may read
+                out[pid] = ""
+            else:
+                rest.append(pid)
         except OSError:
+            if procfs:  # it vanished while we traced it: fail closed like _chain
+                raise OSError("pid %d vanished while reading its environment" % pid)
             rest.append(pid)
     if rest:
         for ln in _ps(["-wwE", "-o", "pid=,command=", "-p", ",".join(str(p) for p in rest)]).splitlines():
