@@ -276,6 +276,39 @@ class TestSubjectRecheck(TtlBase):
         self.assertIn("answered while STALE", self.answers_in("pr-acme-widget-12")[0])
 
 
+class TestFreeText(TtlBase):
+    """Own words and edits are gated like the post they stand for; a hold in words still goes through."""
+    def test_own_words_on_a_moved_pr_are_refused(self):
+        cid = self.open_pr_call()
+        self.pr(HEAD2)
+        for words in ("yes post it", "go ahead"):
+            res = self.answer(cid, words)
+            self.assertTrue(res["isError"], (words, res))
+            self.assertIn("subject moved", self.text(res))
+        self.assertEqual(self.rows()[cid]["status"], "open")
+
+    def test_cli_text_and_edit_are_refused_on_a_moved_pr(self):
+        cid = self.open_pr_call()
+        self.pr(HEAD2)
+        for flag in ("--text", "--edit"):
+            p = self.fleet("pick", cid, flag, "post it, with the nit about naming")
+            self.assertNotEqual(p.returncode, 0, flag)
+            self.assertIn("subject moved", p.stdout + p.stderr)
+        self.assertEqual(self.answers_in("pr-acme-widget-12"), [])
+
+    def test_a_bare_yes_on_a_stale_external_call_is_refused(self):
+        cid = self.open_pr_call(subject=False, hours=5)
+        res = self.answer(cid, "yes")
+        self.assertTrue(res["isError"], res)
+        self.assertIn("STALE", self.text(res))
+
+    def test_a_hold_in_words_goes_through(self):
+        cid = self.open_pr_call()
+        self.pr(HEAD2)
+        res = self.answer(cid, "hold off until I look")
+        self.assertFalse(res["isError"], res)
+
+
 # ------------------------------------------------------------------ refresh: who refreshes, and what it resets
 
 class TestRefresh(TtlBase):
@@ -302,6 +335,20 @@ class TestRefresh(TtlBase):
         self.assertEqual(len(told), 1)
         self.assertIn("subject acme/widget#12 @ def5678", told[0])
         self.assertFalse(self.answer(cid, "a")["isError"])
+
+    def test_a_lane_without_the_tool_refreshes_from_the_shell(self):
+        cid = self.open_pr_call(hours=5)
+        self.pr(HEAD2)
+        self.assertTrue(self.answer(cid, "a")["isError"])
+        ask = [m["text"] for m in self.inbox("pr-acme-widget-12") if m["text"].startswith("[refresh %s]" % cid)][0]
+        self.assertIn("fleet decisions refresh-call %s" % cid, ask)
+        env = dict(self.env, FLEET_NAME="pr-acme-widget-12", FLEET_ROLE="worker")
+        p = self.sh([TD.FLEET, "decisions", "refresh-call", cid, "--note", "re-reviewed def5678"], env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.rows()[cid]["subject"]["headSha"], HEAD2)
+        self.assertFalse(self.answer(cid, "a")["isError"])
+        other = self.sh([TD.FLEET, "decisions", "refresh-call", cid], env=dict(env, FLEET_NAME="lane-c"))
+        self.assertNotEqual(other.returncode, 0)
 
     def test_only_the_asker_or_desk_refreshes(self):
         cid = self.open_pr_call()

@@ -221,8 +221,9 @@ def ask_revise_text(hit):
 
 def recheck_text(call):
     return ("[DECIDE] %s is still open and its recheck time (%s, %s) has passed. Re-check what the call rests on: "
-            "if nothing moved, call decision_refresh on %s; if anything moved, call decision_revise on %s." % (
-                call["id"], due_iso(call), age_text(call), call["id"], call["id"]))
+            "if nothing moved, call decision_refresh on %s (or run `fleet decisions refresh-call %s --note ...`); if "
+            "anything moved, call decision_revise on %s (or `fleet decisions revise %s ... --why ...`)." % (
+                call["id"], due_iso(call), age_text(call), call["id"], call["id"], call["id"], call["id"]))
 
 
 # ---------------------------------------------------------------- call TTL (issue #140)

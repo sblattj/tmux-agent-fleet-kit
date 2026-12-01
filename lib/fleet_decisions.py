@@ -13,6 +13,10 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   new rev of an open call (old text kept, same topic)
   fleet decisions snooze <id> [minutes]                           hide a call for N minutes (default 30)
   fleet decisions state [--json]                                  open cards and the Called list
+  fleet decisions ll [--json] [--width N]                         every open call in one table: age (STALE, ttl,
+                                                                  last refresh), options, rec, tradeoffs (#141)
+  fleet decisions refresh-call <id> [--note N] [--ttl D]          the asker: the call still holds (decision_refresh,
+                                                                  #140); restarts its TTL, re-pins its subject
   fleet decisions ask "<q>" [--options a,b] [--allow pick,own] [--wait] [--timeout 30m] [--new]
                                                                   exit 0 picked, 1 refused / own answer, 2 no answer yet
   fleet decisions find "<text>"                                   past answered calls matching the text
@@ -2073,6 +2077,21 @@ def main(argv):
             human_only("retry relays")
             res = retry(rest[0])
             print("%s %s: %s" % (res["id"], res["status"], json.dumps(res["delivery"])))
+            return 0
+        if cmd == "ll":  # issue #141: every open call in one table (read-only, any role)
+            import fleet_calls_table
+            return fleet_calls_table.main(rest)
+        if cmd == "refresh-call":  # issue #140: decision_refresh from a shell (a lane started before the tool existed)
+            if not rest:
+                raise ValueError("usage: refresh-call <id> [--note N] [--ttl D] [--recheck-after T] [--by NAME]")
+            args, i = {"id": rest[0]}, 1
+            flags = {"--note": "note", "--ttl": "ttl", "--recheck-after": "recheckAfter", "--by": "from"}
+            while i < len(rest):
+                if rest[i] not in flags or i + 1 >= len(rest):
+                    raise ValueError("refresh-call: unknown or empty flag %s" % rest[i])
+                args[flags[rest[i]]] = rest[i + 1]
+                i += 2
+            print(mesh.t_decision_refresh(args))
             return 0
         if cmd == "revise":  # issue #60: the one revise path; desk.sh revise calls this
             if not rest:

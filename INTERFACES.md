@@ -201,6 +201,16 @@ fleet decisions pick <id> <letter|--text T|--edit T|--refuse [why]>   exit 0 rel
 fleet decisions retry <id> | snooze <id> [minutes] | state [--json] | find "<text>" | report <id> ok|fail [note]
 fleet decisions ask "<q>" [--options a,b] [--allow ...] [--wait] [--timeout 30m] [--new]   exit 0 picked, 1 refused/own/changes, 2 no answer
 fleet decisions refresh [--json] | refresh choose <id> A|B | refresh confirm <id>   confirm needs a prior "choose B"
+fleet decisions ll [--json] [--width N]   read-only, any role (#141): open calls (latest row per id, status open) oldest
+                                         first; columns id | age | asker | question | options | rec | tradeoff. age = age,
+                                         STALE, "ttl Xh", "refr <ago>"|"not refr" (#140); options keep the asker's letters,
+                                         "(rec)" where it sits; rec = letter or "no rec"; tradeoff = the option's downside or
+                                         "downside: not given". Width: --width, else $COLUMNS, else the terminal; no line is
+                                         longer. Empty: "No open calls.". --json: {"calls":[{id, at, asker, question,
+                                         options[{letter,text,rec,downside,tradeoff}], rec, age, ageText, openedAt,
+                                         refreshedAt, refreshedAgo, ttl, stale, dueAt, subject}]}
+fleet decisions refresh-call <id> [--note N] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
+                                         decision_refresh (#140), for a lane whose session predates the tool
 fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK lines -> task calls / fyi forward / stale list / asker ping (role decide or none; exit 4 otherwise)
                                          PROBE-ASK <o/r> "<line>" (<who>, <clock>) -> fleet probe start <o/r> --what 'heard on the call (...): "<line>"'; JSON key probes[{target,id,result}]
 fleet probe hear [--config F] [--plain]  stdin: call lines (whosaid live follow --agent events, or fleet listen lines) -> PROBE-ASK lines to $FLEET_DECIDE (#86)

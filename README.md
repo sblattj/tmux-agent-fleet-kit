@@ -433,6 +433,7 @@ fleet decisions serve --open          # the hub's DECIDE tab, http://127.0.0.1:7
 fleet decisions tui                   # terminal fallback; j/k move, a/b/c pick, o own answer, r refresh all, v called list, ? help
 fleet decisions pick Q12 a            # or --text "own words" | --edit "changed rec" | --refuse "why"
 fleet decisions ask "Ship it?" --options "yes (rec),no" --wait --timeout 30m   # from a lane: exit 0 picked, 1 refused or own answer, 2 no answer
+fleet decisions ll                    # every open call in one table: age (STALE, ttl, last refresh), options, rec, tradeoffs; --json
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
 fleet decisions report Q12 ok "merged"   # the asker says whether it acted on the answer
 ```
@@ -677,6 +678,7 @@ python3 -m unittest test/test_decisions_claims.py   # claims with sources (#61):
 python3 -m unittest test/test_refute.py   # refute before open (#62): a refuted claim bounces the call back, unchecked claims reach the card
 python3 -m unittest test/test_stale.py   # stale calls (#63): claim refs changed, recheckAfter, card age
 python3 -m unittest test/test_call_ttl.py   # call TTL, age on every surface, PR re-check before a post (#140)
+python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call in one table (#141)
 python3 -m unittest test/test_side_guard.py   # side runs: decision calls refused, peer_send only to the parent as <parent>/<id>
 python3 -m unittest test/test_watch_serve.py   # WATCH page: loopback + token (403 without), page action = pane key, same state
 python3 -m unittest test/test_probe.py test/test_probe_roles.py   # DECIDE probes: read verbs, calls, nuke/resume, stats, host allow-list

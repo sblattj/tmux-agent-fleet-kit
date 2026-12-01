@@ -1985,8 +1985,8 @@ def pick_check(row, answer, kind="pick", read=None):
     """Issue #140: the gate before a pick is marked or relayed (decision_answer, fleet decisions pick, the UI, and
     the desk's `desk.sh check` before a pane relay). Returns a note ('' when nothing to add); raises Refused.
 
-    Only irreversible picks are gated (an option that posts or changes something outside the fleet, or own text on a
-    call with a pinned subject); a refusal (kind refuse) never is. A pinned subject is re-read: if it moved or can't
+    Only irreversible picks are gated (an option that posts or changes something outside the fleet, or own words on
+    an external call unless they read as a hold); a refusal (kind refuse) never is. A pinned subject is re-read: if it moved or can't
     be read the pick is refused. With no subject, a call past its TTL refuses an irreversible pick. A reversible pick
     on a stale call goes through with the age in the note."""
     if kind == "refuse" or not row:
@@ -1994,6 +1994,8 @@ def pick_check(row, answer, kind="pick", read=None):
     st = _stale()
     opt = _picked_option(row, answer)
     irrev = st.option_irreversible(opt if opt is not None else answer, row)
+    if opt is None and not irrev and st.call_kind(row) == "external" and not st._SAFE.match(answer or ""):
+        irrev = True  # own words ("yes", "go ahead") on a call whose options post: treat as the post
     info = st.age_info(row)
     did = row.get("id")
     if not irrev:
@@ -2022,9 +2024,10 @@ def ask_refresh(row, why, frm=None):
     if not asker:
         return "no asker"
     return deliver(frm or os.environ.get("FLEET_NAME") or desk_name(), asker,
-                   "[refresh %s] %s. Re-check the subject: decision_refresh %s if the call still holds, "
-                   "decision_revise %s if anything moved; the human sees the updated call." % (
-                       row.get("id"), why, row.get("id"), row.get("id")))
+                   "[refresh %s] %s. Re-check the subject: decision_refresh %s if the call still holds (no such "
+                   "tool yet? run `fleet decisions refresh-call %s --note ...`), decision_revise %s if anything "
+                   "moved; the human sees the updated call." % (
+                       row.get("id"), why, row.get("id"), row.get("id"), row.get("id")))
 
 
 def t_decision_refresh(args):
