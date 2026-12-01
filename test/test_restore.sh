@@ -43,7 +43,7 @@ cat > "$T/bin/claude" <<EOF
 #!/usr/bin/env bash
 n=; prev=
 for a in "\$@"; do [ "\$prev" = -n ] && n=\$a; prev=\$a; done
-mkdir -p "$T/argv"; printf '%s\n' "\$@" > "$T/argv/\$n"
+mkdir -p "$T/argv"; printf '%s\n' "\$@" > "$T/argv/\$n"; pwd -P > "$T/argv/\$n.cwd"
 echo "pid \$\$ \$PPID" >> "$T/argv/\$n.pids"
 printf '> '
 sleep 600
@@ -80,6 +80,18 @@ goalfix "$(sid ACT)" active; goalfix "$(sid PARKD)" active; goalfix "$(sid DONEG
 before_ACT=$(sid ACT); before_PARKD=$(sid PARKD); before_DONEG=$(sid DONEG); before_LIVE=$(sid LIVE)
 t "every worker has a session id" test -n "$before_ACT" -a -n "$before_PARKD" -a -n "$before_DONEG" -a -n "$before_LIVE"
 eq "ACT started on --session-id its roster id" "$before_ACT" "$(argsid ACT)"
+# issue #120: every desk and lane launch path hands claude the kit as --plugin-dir <kit root>, so the plugin's MCP
+# servers come from plugin.json with CLAUDE_PLUGIN_ROOT set. Checked here for fresh launches (desks up, fleet launch),
+# after restore for the resume paths (desks up --resume, reopen), and in (4b) for a reopen by fleet send.
+KIT=$(cd "$(dirname "$FLEET")/.." && pwd -P)
+plugdir() { awk 'p {print; exit} $0=="--plugin-dir" {p=1}' "$T/argv/$1" 2>/dev/null; }
+plugcheck() { # path-label lane...
+  local how=$1 n; shift
+  for n in "$@"; do eq "#120 $how: $n's claude got --plugin-dir <kit root>" "$KIT" "$(plugdir "$n")"; done
+}
+plugcheck "fresh (desks up / fleet launch)" $DESKS ACT
+t "#120: the kit root has no .mcp.json (a session whose cwd is the checkout would load it as a project config, #113)" \
+  test ! -e "$KIT/.mcp.json"
 # five desks have a transcript, so they resume their own session (and get a handoff written as the fallback); BROWSE
 # has none, so it is the control that starts a new session
 for n in ROUTE DECIDE WATCH LEARN AUTH; do
@@ -157,6 +169,21 @@ eq "control: BROWSE's new CLI was started with --session-id" "--session-id" "$(a
 t "control: BROWSE got a new session id" test "$dsid_BROWSE" != "$(sid BROWSE)"
 t "restore ended with fleet ls" bash -c 'printf "%s\n" "$1" | grep -q "^== now"' _ "$out"
 t "fleet.log has restore done" grep -q "restore done$" "$FLEET_STATE/log/fleet.log"
+plugcheck "resume (desks up --resume)" ROUTE DECIDE WATCH LEARN AUTH
+plugcheck "resume (reopen)" ACT
+
+# ---- (4b) issue #120: a message to a parked lane reopens it (fleet send -> fleet reopen --for-message -> fleet launch
+# resume), and that claude gets the kit as --plugin-dir too
+victims=$(panepids ACT); printf '%s\n' $victims >> "$T/pids"
+p=$(pane ACT); kill -TERM $victims 2>/dev/null; waitgone "$p"
+jq '.ACT.status = "parked"' "$R" > "$R.t" && mv "$R.t" "$R"
+rm -f "$T/argv/ACT"
+out7=$(FLEET_NAME=ROUTE "$FLEET" send ACT "wake up" 2>&1); rc=$?
+t "#120 fleet send to a parked lane exits 0" test $rc -eq 0 || printf '    %s\n' "$out7"
+for i in $(seq 1 50); do [ -s "$T/argv/ACT" ] && break; sleep 0.2; done
+eq "#120 fleet send reopened ACT with --resume" "--resume" "$(argmode ACT)"
+eq "#120 fleet send reopened ACT on its own session id" "$before_ACT" "$(argsid ACT)"
+plugcheck "resume (fleet send reopen)" ACT
 
 # ---- (5) idempotent: a second run changes nothing
 r0=$(jq -S 'map_values(del(.at))' "$R")
