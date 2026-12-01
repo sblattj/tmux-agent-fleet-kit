@@ -59,6 +59,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_mesh as mesh  # noqa: E402
 import fleet_stale as stale  # noqa: E402  issue #63: claim refs that changed, recheck times
+import fleet_watch_contract as WC  # noqa: E402  issue #193: the TASK-CANDIDATE form WATCH sends
 
 ROOT = os.path.dirname(HERE)
 DESK_SH = os.path.join(ROOT, "skills", "running-the-decisions-desk", "desk.sh")
@@ -1007,10 +1008,10 @@ def _stale_intake(line, out, desk):
     lp = _stale_paths()["pinged"]
     key = stale.recheck_key(r)
     if row.get("status") != "open" or stale.due_iso(row) != r["recheckAfter"]:  # #140: the effective due time
-        out["skipped"].append("%s (no longer open or recheck time changed)" % line[:80])
+        _skip(out, "%s (no longer open or recheck time changed)" % line[:80], "no longer open or recheck time changed")
         return True
     if key in {stale.recheck_key(x) for x in stale.read_jsonl(lp)}:
-        out["skipped"].append("%s (already pinged)" % line[:80])
+        _skip(out, "%s (already pinged)" % line[:80], "already pinged")
         return True
     asker = row.get("from")
     res = mesh.deliver(desk, asker, stale.recheck_text(row)) if asker else "no asker"
@@ -1038,6 +1039,35 @@ _GH_URL = re.compile(r"^https?://github\.com/([A-Za-z0-9][A-Za-z0-9._-]{0,99})/(
 _URL_OK = re.compile(r"^https?://[^\s\"'<>\\]+$", re.I)
 _EID_OK = re.compile(r"^[A-Za-z0-9][^\s\"]{0,279}$")
 _TASK_LINE = re.compile(r'^TASK-CANDIDATE\s+(\S+)\s+(\S+)\s+"(.*)"\s+(\S+)\s*$')
+TASK_FORM = WC.TASK_FORM  # issue #193: the one form intake accepts (built by WC.task_candidate_line)
+INTAKE_FORMS = (TASK_FORM, "FYI <n> events: <eid> ...", "FYI <free text>",
+                'PROBE-ASK <owner/repo> "<line>" (<who>, <clock>)', "STALE ... / RECHECK ... (from fleet decisions stale)")
+
+
+def _task_form_problem(line):
+    """Why a line that starts like a TASK-CANDIDATE does not parse (issue #193), in words a desk can act on."""
+    if line.count('"') < 2:
+        return 'the quote is not in double quotes (a prose candidate? put the words inside "<quote>")'
+    head = line[:line.index('"')].split()[1:]
+    tail = line[line.rindex('"') + 1:].split()
+    if len(head) < 2:
+        return "<eid> and <ref> must both come before the quote"
+    if len(head) > 2:
+        return "more than <eid> <ref> before the quote (the words go inside the quote)"
+    if not tail:
+        return "no <url> after the quote (use - when there is none)"
+    if len(tail) > 1:
+        return "more than one word after the quote (only the <url> goes there)"
+    return "does not match the TASK-CANDIDATE form"
+
+
+def _skip(out, text, why, expected=None):
+    """List a skipped line in out["skipped"] (unchanged text) and say why in out["why"] (issue #193)."""
+    out["skipped"].append(text)
+    hint = {"line": text, "why": why}
+    if expected:
+        hint["expected"] = expected
+    out.setdefault("why", []).append(hint)
 _FYI_LINE = re.compile(r"^FYI\s+(\d+)\s+events?:\s*(.*?)\s*$")
 _FYI_TEXT = re.compile(r"^FYI\b[\s:,.-]*(\S.*)$", re.I)  # issue #135: any other FYI line (free text, `FYI WATCH: ...`)
 _PROBE_ASK_LINE = re.compile(r'^PROBE-ASK\s+(\S+)\s+"(.*)"(?:\s+\(([^()]*)\))?\s*$')  # issue #86, fleet_probe_hear
@@ -1338,7 +1368,8 @@ def intake(text):
     TASK-CANDIDATE <eid> <ref> "<quote>" <url>  -> a call for the human; ROUTE gets nothing until a yes
     PROBE-ASK <owner/repo> "<line>" (<who>, <clock>)  -> `fleet probe start <owner/repo> --what <line>` (issue #86):
         a read-only probe whose report comes back as a yes / no / nuke call; busy and nuked targets are not started
-    Each eid is handled once. Unknown lines are skipped and listed."""
+    Each eid is handled once. Unknown lines are skipped and listed; out["why"] says why for each skipped line and,
+    for a line in the wrong form, the form intake expects (issue #193; also printed to stderr by the CLI)."""
     import fleet_probe_contract as probe_c
     out = {"fyi": [], "calls": [], "probes": [], "skipped": [], "settled": forward_answered()}
     desk, orch = mesh.desk_name(), mesh.orch_name()
@@ -1361,11 +1392,12 @@ def _intake_lines(text, out, desk, orch, probe_c):
         if m:
             eid, ref, quote, url = m.groups()
             if not _EID_OK.match(eid):
-                out["skipped"].append(line[:120])
+                _skip(out, line[:120], "the <eid> must start with a letter or digit, at most 280 characters",
+                      TASK_FORM)
                 continue
             dup = [c for c, mm in calls_meta().items() if (mm.get("task") or {}).get("eid") == eid]
             if dup:
-                out["skipped"].append("%s (already %s)" % (eid, dup[0]))
+                _skip(out, "%s (already %s)" % (eid, dup[0]), "already a call: %s" % dup[0])
                 continue
             ev = watch_event(eid) or {}
             parts = eid.split(":")
@@ -1391,7 +1423,7 @@ def _intake_lines(text, out, desk, orch, probe_c):
             try:
                 pid, res = fleet_probe.start(target, what=what)
             except (ValueError, PermissionError) as e:
-                out["skipped"].append("PROBE-ASK %s (%s)" % (target, e))
+                _skip(out, "PROBE-ASK %s (%s)" % (target, e), str(e))
                 continue
             out["probes"].append({"target": target, "id": pid, "result": res.split("\n")[0][:200]})
             continue
@@ -1401,7 +1433,7 @@ def _intake_lines(text, out, desk, orch, probe_c):
             eids = [e for e in m.group(2).split() if _EID_OK.match(e)]
             fresh = [e for e in eids if e not in seen]
             if not fresh:
-                out["skipped"].append("FYI (all %d already forwarded)" % len(eids))
+                _skip(out, "FYI (all %d already forwarded)" % len(eids), "already forwarded")
                 continue
             msg = "FYI %d events: %s decidedBy: decide:probe" % (len(fresh), " ".join(fresh))
             res = mesh.deliver(desk, orch, msg)
@@ -1422,7 +1454,10 @@ def _intake_lines(text, out, desk, orch, probe_c):
             continue
         if _stale_intake(line, out, desk):
             continue
-        out["skipped"].append(line[:120])
+        if re.match(r"^TASK[-_ ]?CANDIDATE\b", line, re.I):
+            _skip(out, line[:120], _task_form_problem(line), TASK_FORM)
+        else:
+            _skip(out, line[:120], "not a line intake knows", list(INTAKE_FORMS))
 
 
 def _fyi_text(line, out, desk, orch, probe_c):
@@ -1431,7 +1466,7 @@ def _fyi_text(line, out, desk, orch, probe_c):
     key = "text:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
     seen = _forwarded_fyi()
     if key in seen:
-        out["skipped"].append("FYI (already forwarded): %s" % text[:100])
+        _skip(out, "FYI (already forwarded): %s" % text[:100], "already forwarded")
         return
     msg = "%s decidedBy: decide:probe" % text
     res = mesh.deliver(desk, orch, msg)
@@ -2124,7 +2159,13 @@ def main(argv):
         if cmd == "intake":
             human_only("take in WATCH items")
             text = sys.stdin.read() if (not rest or rest == ["-"]) else " ".join(rest)
-            _print(intake(text), as_json=True)
+            res = intake(text)
+            _print(res, as_json=True)
+            for h in res.get("why") or []:  # issue #193: never a silent skip
+                exp = h.get("expected")
+                exp = (" | ".join(exp) if isinstance(exp, list) else exp) if exp else ""
+                sys.stderr.write("intake skipped: %s\n  why: %s\n%s" % (
+                    h["line"], h["why"], "  expected: %s\n" % exp if exp else ""))
             return 0
         if cmd == "forward":
             human_only("forward answered task calls")

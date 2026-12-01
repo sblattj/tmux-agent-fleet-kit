@@ -905,6 +905,49 @@ class TestTaskGate(DeskBase):
         p = self.intake(TC1, env={"FLEET_ROLE": "decide"})
         self.assertEqual(p.returncode, 0, "control: DECIDE can")
 
+    def test_prose_candidate_gets_why_and_form_and_a_well_formed_one_is_accepted_issue_193(self):
+        wc = _load("fleet_watch_contract", os.path.join(ROOT, "lib", "fleet_watch_contract.py"))
+        form = 'TASK-CANDIDATE <eid> <ref> "<quote>" <url>'
+        prose = "TASK-CANDIDATE someone on the call asked us to fix the retry cap in the upload job"
+        # the builder WATCH uses: a quote with double quotes and a line break, no url, still makes one parsable line
+        good = wc.task_candidate_line("whosaid:standup:2251-retry-cap", "acme/widget",
+                                      'fix the "retry" cap\nin the upload job', "")
+        self.assertEqual(good, "TASK-CANDIDATE whosaid:standup:2251-retry-cap acme/widget "
+                               "\"fix the 'retry' cap in the upload job\" -")
+        before = len(self.rows())
+        p = self.intake(prose + "\n" + good)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        res = json.loads(p.stdout)
+        self.assertEqual(res["skipped"], [prose], "the prose line is still listed as skipped")
+        self.assertEqual(len(res["why"]), 1, res)
+        self.assertEqual(res["why"][0]["expected"], form)
+        self.assertIn("not in double quotes", res["why"][0]["why"])
+        self.assertIn("intake skipped: " + prose, p.stderr)
+        self.assertIn("expected: " + form, p.stderr)
+        self.assertEqual(len(res["calls"]), 1, "the well-formed candidate opens a call")
+        self.assertEqual(len(self.rows()), before + 1)
+        self.assertIn("fix the 'retry' cap in the upload job", self.rows()[res["calls"][0]]["question"])
+        # each wrong shape says what is wrong
+        shapes = {'TASK-CANDIDATE e1 acme/widget "fix it"': "no <url> after the quote",
+                  'TASK-CANDIDATE e2 acme/widget please "fix it" -': "more than <eid> <ref> before the quote",
+                  'TASK-CANDIDATE e3 "fix it" -': "<eid> and <ref> must both come before the quote",
+                  'TASK-CANDIDATE e4 acme/widget "fix it" see https://x.example': "more than one word after the quote",
+                  'task candidate e5 acme/widget fix it': "not in double quotes"}
+        res = json.loads(self.intake("\n".join(shapes)).stdout)
+        self.assertEqual(res["calls"], [])
+        self.assertEqual([(h["line"], h["expected"]) for h in res["why"]], [(k, form) for k in shapes])
+        for h, want in zip(res["why"], shapes.values()):
+            self.assertIn(want, h["why"], h)
+        # control: a line that is not a candidate at all lists every form intake knows
+        res = json.loads(self.intake("hello desk").stdout)
+        self.assertEqual(res["why"][0]["why"], "not a line intake knows")
+        self.assertIn(form, res["why"][0]["expected"])
+        # a duplicate says it is already a call, with no form (the form was right)
+        res = json.loads(self.intake(good).stdout)
+        self.assertEqual(res["calls"], [])
+        self.assertIn("already a call", res["why"][0]["why"])
+        self.assertNotIn("expected", res["why"][0])
+
     def test_probe_call_yes_forwards_and_every_choice_reaches_the_probe_hook(self):
         import sys
         import types

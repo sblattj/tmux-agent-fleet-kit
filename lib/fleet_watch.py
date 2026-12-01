@@ -798,7 +798,7 @@ class Engine:
                 else:
                     _open_decision(ask_question(ev), ev)
             elif ev.kind == C.KIND_TASK:
-                tasks.append('TASK-CANDIDATE %s %s "%s" %s' % (ev.eid, ev.ref, ev.quote or ev.title, ev.url))
+                tasks.append(C.task_candidate_line(ev.eid, ev.ref, ev.quote or ev.title, ev.url))  # #193
             else:
                 fyis.append(ev.eid)
             if ev.is_learn_item(min_score):

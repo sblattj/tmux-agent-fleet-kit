@@ -239,7 +239,7 @@ fleet decisions ll [--json] [--width N]   read-only, any role (#141): open calls
                                          left out and named in the footer. No tty: width from the tmux pane, else 100.
 fleet decisions refresh-call <id> [--note N] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
                                          decision_refresh (#140), for a lane whose session predates the tool
-fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK lines -> task calls / fyi forward / stale list / asker ping (role decide or none; exit 4 otherwise)
+fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK lines -> task calls / fyi forward / stale list / asker ping (role decide or none; exit 4 otherwise); each skipped line gets a reason in `why` (and on stderr), and a wrong-shape line the expected form, e.g. `TASK-CANDIDATE <eid> <ref> "<quote>" <url>` (#193)
                                          PROBE-ASK <o/r> "<line>" (<who>, <clock>) -> fleet probe start <o/r> --what 'heard on the call (...): "<line>"'; JSON key probes[{target,id,result}]
 fleet probe hear [--config F] [--plain]  stdin: call lines (whosaid live follow --agent events, or fleet listen lines) -> PROBE-ASK lines to $FLEET_DECIDE (#86)
                                          a problem line with no target -> fleet probe start <cands> --problem: one

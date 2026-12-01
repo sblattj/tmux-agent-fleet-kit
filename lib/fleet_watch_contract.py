@@ -80,6 +80,19 @@ def state_paths(state):
 
 
 # --- Event -----------------------------------------------------------------------------------------------------------
+TASK_FORM = 'TASK-CANDIDATE <eid> <ref> "<quote>" <url>'  # the one form `fleet decisions intake` accepts
+
+
+def task_candidate_line(eid, ref, quote, url):
+    """The one TASK-CANDIDATE form intake accepts (issue #193). WATCH builds every candidate with this: the quote
+    loses its double quotes and line breaks, and an empty ref or url becomes "-", so the line always parses."""
+    eid = "".join(str(eid or "").split()).replace('"', "") or "-"
+    ref = "".join(str(ref or "").split()).replace('"', "") or "-"
+    quote = " ".join(str(quote or "").replace('"', "'").split()) or "-"
+    url = "".join(str(url or "").split()).replace('"', "") or "-"
+    return 'TASK-CANDIDATE %s %s "%s" %s' % (eid, ref, quote, url)
+
+
 def make_eid(source_kind, instance, ref, updated_at, change_kind):
     """Dedupe key `kind:instance:ref:updatedAt:changeKind`; hashed (kind:sha256) when longer than EID_MAX chars."""
     eid = ":".join(str(p) for p in (source_kind, instance, ref, updated_at, change_kind))
