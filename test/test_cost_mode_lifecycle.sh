@@ -4,7 +4,8 @@
 #      the stamp, so a desk the cost mode idle-parked stays parked by design after the mode goes off (or after the user
 #      drops idle_park from roles.toml): no `WARN desks down`, restore and desks up leave it down, a reopen brings it
 #      back. A row without the stamp (legacy) keeps the old rule (parked AND idle_park set now).
-#  (2) reopen passes the roster model as --model only for modelSource flag or a legacy row; otherwise the launcher
+#  (2) reopen passes the roster model as --model only for modelSource flag or a legacy row whose model differs from
+#      the mode-off lookup; otherwise the launcher
 #      resolves it again (cost mode on: sonnet; off: opus). Same for desks up --resume and the desk --fresh path.
 #  (3) with the mode on, a plain reopen of a claude lane whose last main-thread assistant usage (input + cache read +
 #      cache creation) is over cost_fresh_context_tokens reopens --fresh from a handoff; everything else resumes.
@@ -194,16 +195,17 @@ mode_on
 SM=$(uid 82); mkt "$SM" "$(asst 100 1000 100)"
 addlane M1 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"opus","modelSource":"kit"}'
 addlane M2 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"opus","modelSource":"flag"}'
-addlane M3 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"opus"}'
+addlane M3 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"haiku"}'
+addlane M5 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"opus"}'
 addlane M4 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"opus","modelSource":"cost-mode"}'
-for n in M1 M4; do
+for n in M1 M4 M5; do
   : > "$T/fake.log"; out=$(reopen "$n")
   t "(2) $n (modelSource $(rget $n modelSource)): no --model, the launcher resolves it" bash -c 'printf "%s" "$1" | grep -q " $2 resume " && ! printf "%s" "$1" | grep -q -- "--model"' _ "$(lastfake)" "$n" \
     || printf '    %s\n' "$(lastfake)" "$out"
 done
-for n in M2 M3; do
+for x in M2:opus M3:haiku; do n=${x%%:*}
   : > "$T/fake.log"; out=$(reopen "$n")
-  t "(2) $n (modelSource $(rget $n modelSource)): keeps --model opus" bash -c 'printf "%s" "$1" | grep -q -- "--model opus .* $2 resume "' _ "$(lastfake)" "$n" \
+  t "(2) $n (modelSource $(rget $n modelSource), model ${x#*:}): keeps --model ${x#*:}" bash -c 'printf "%s" "$1" | grep -q -- "--model $3 .* $2 resume "' _ "$(lastfake)" "$n" "${x#*:}" \
     || printf '    %s\n' "$(lastfake)"
 done
 # desk --fresh path
@@ -225,7 +227,11 @@ out=$(up_dry --resume --only AUTH)
 t "(2) desks up --resume, modelSource flag: resume line keeps --model opus" bash -c 'printf "%s\n" "$1" | grep -q "^would run: .*--model opus .* AUTH resume "' _ "$out"
 rdel AUTH modelSource
 out=$(up_dry --resume --only AUTH)
-t "(2) desks up --resume, legacy row: resume line keeps --model opus" bash -c 'printf "%s\n" "$1" | grep -q "^would run: .*--model opus .* AUTH resume "' _ "$out"
+t "(2) desks up --resume, legacy row opus (the mode-off lookup): resume line has no --model" bash -c 'l=$(printf "%s\n" "$1" | grep "^would run: .* launch .* AUTH resume "); [ -n "$l" ] && ! printf "%s" "$l" | grep -q -- "--model"' _ "$out"
+rset AUTH '{"model":"haiku"}'
+out=$(up_dry --resume --only AUTH)
+t "(2) desks up --resume, legacy row haiku: resume line keeps --model haiku" bash -c 'printf "%s\n" "$1" | grep -q "^would run: .*--model haiku .* AUTH resume "' _ "$out"
+rset AUTH '{"model":"opus"}'
 
 # real launches through bin/fleet with the stub claude: mode on -> sonnet, flag -> kept, mode off -> opus
 SR=$(uid 83); mkt "$SR" "$(asst 100 1000 100)"

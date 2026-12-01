@@ -252,17 +252,19 @@ rlpane=$(mkwin rl)   # a live pane: reopen must refuse it
 addlane rl claude worker "$(uid 51)" "$rlpane" '{"status":"live"}'
 addlane rs claude worker "$(uid 51)" %999 '{"status":"live"}'   # issue #129: fleet stop left the row live, pane gone
 "$LC" reopen rc >/dev/null 2>&1
-eq "reopen claude runs fleet launch ... resume <id>" "launch --cli claude --model opus --role worker --dir $W --keep-tools all rc resume $(uid 51)" "$(tail -1 "$T/fake.log")"
+# issue #147: these are legacy rows (no modelSource) on claude's mode-off model (opus), so reopen passes no --model and
+# fleet launch resolves it again; the codex, kiro and agy rows' opus differs from their (empty) lookup and is kept
+eq "reopen claude runs fleet launch ... resume <id>" "launch --cli claude --role worker --dir $W --keep-tools all rc resume $(uid 51)" "$(tail -1 "$T/fake.log")"
 # issue #4: the --env set of the lane's last launch record is passed again on reopen, resume and --fresh
 addlane re claude worker "$(uid 52)" %901 '{"status":"parked"}'
 mkdir -p "$FLEET_STATE/launch" "$FLEET_STATE/handoff"
 printf '%s\n' '{"name":"re","env":{"A":"1","B":"x y"}}' > "$FLEET_STATE/launch/re.launch.json"
 "$LC" reopen re >/dev/null 2>&1
-eq "reopen passes the stored --env set (resume)" "launch --cli claude --model opus --role worker --dir $W --keep-tools all --env A=1 --env B=x y re resume $(uid 52)" "$(tail -1 "$T/fake.log")"
+eq "reopen passes the stored --env set (resume)" "launch --cli claude --role worker --dir $W --keep-tools all --env A=1 --env B=x y re resume $(uid 52)" "$(tail -1 "$T/fake.log")"
 printf 'Was: re\n' > "$FLEET_STATE/handoff/re.md"
 addlane re claude worker "$(uid 52)" %901 '{"status":"parked"}'   # the reopen above flipped it to live
 "$LC" reopen re --fresh >/dev/null 2>&1
-eq "reopen --fresh passes the stored --env set" "launch --cli claude --model opus --role worker --dir $W --keep-tools all --env A=1 --env B=x y re prompt $FLEET_STATE/handoff/re.md" "$(tail -1 "$T/fake.log")"
+eq "reopen --fresh passes the stored --env set" "launch --cli claude --role worker --dir $W --keep-tools all --env A=1 --env B=x y re prompt $FLEET_STATE/handoff/re.md" "$(tail -1 "$T/fake.log")"
 "$LC" reopen rx >/dev/null 2>&1
 eq "reopen codex keeps the role and resumes the thread" "launch --cli codex --model opus --role route --dir $W --keep-tools all rx resume cx-r" "$(tail -1 "$T/fake.log")"
 addlane rk kiro worker sess_rk %901 '{"status":"parked"}'
@@ -281,7 +283,7 @@ t "reopen refuses a live lane and launches nothing" bash -c '[ "$1" != 0 ] && [ 
 t "#129 the refusal names a live pane" bash -c 'printf "%s" "$1" | grep -q "its pane is alive"' _ "$out"
 out=$("$LC" reopen rs 2>&1); rc=$?
 eq "#129 reopen of a stopped lane (live row, pane gone) exits 0" 0 "$rc"
-eq "#129 reopen of a stopped lane resumes its session id" "launch --cli claude --model opus --role worker --dir $W --keep-tools all rs resume $(uid 51)" "$(tail -1 "$T/fake.log")"
+eq "#129 reopen of a stopped lane resumes its session id" "launch --cli claude --role worker --dir $W --keep-tools all rs resume $(uid 51)" "$(tail -1 "$T/fake.log")"
 eq "#129 reopen of a stopped lane keeps the row live" live "$(jq -r .rs.status "$FLEET_STATE/roster.json")"
 addlane ry claude worker "$(uid 51)" %999 '{"status":"archived"}'
 n=$(wc -l < "$T/fake.log" | tr -d ' ')
@@ -304,7 +306,7 @@ eq "#64 refused reopens launched nothing" "$n" "$(wc -l < "$T/fake.log" | tr -d 
 printf '{"id":"m2","at":"%s","from":"DECIDE","to":"rm","text":"[answer Q2] b"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$FLEET_STATE/inbox/rm.jsonl"
 out=$(FLEET_ROLE=decide FLEET_NAME=DECIDE "$LC" reopen rm --for-message 2>&1); rc=$?
 eq "#64 reopen for a fresh message from role decide succeeds" 0 "$rc"
-eq "#64 its launch runs without the sender's role" "launch --cli claude --model opus --role worker --dir $W --keep-tools all rm resume $(uid 51) role=" "$(tail -1 "$T/fake.log")"
+eq "#64 its launch runs without the sender's role" "launch --cli claude --role worker --dir $W --keep-tools all rm resume $(uid 51) role=" "$(tail -1 "$T/fake.log")"
 eq "#64 the lane is live again" live "$(jq -r .rm.status "$FLEET_STATE/roster.json")"
 addlane rm claude worker "$(uid 51)" %901 '{"status":"parked"}'
 printf '1\n' > "$FLEET_STATE/inbox/rm.cursor"; printf '2\n' > "$FLEET_STATE/inbox/rm.cursor"
@@ -315,15 +317,15 @@ t "#64 bin/fleet still guards a manual reopen" bash -c '[ "$1" != 0 ] && printf 
 printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' \"\$*\" >> '$T/fake.log'" 'exit 0' > "$T/fakefleet"
 addlane rw claude worker "$(uid 51)" %901 '{"status":"parked","keepTools":"Workflow","blockedTools":"ScheduleWakeup,ReportFindings"}'
 "$LC" reopen rw >/dev/null 2>&1
-eq "reopen keeps a lane's recorded keepTools" "launch --cli claude --model opus --role worker --dir $W --keep-tools Workflow rw resume $(uid 51)" "$(tail -1 "$T/fake.log")"
+eq "reopen keeps a lane's recorded keepTools" "launch --cli claude --role worker --dir $W --keep-tools Workflow rw resume $(uid 51)" "$(tail -1 "$T/fake.log")"
 addlane rb claude worker "$(uid 51)" %901 '{"status":"parked","keepTools":"","blockedTools":"Workflow,ScheduleWakeup,ReportFindings"}'
 "$LC" reopen rb >/dev/null 2>&1
-eq "reopen of a lane launched with the full worker block passes no --keep-tools" "launch --cli claude --model opus --role worker --dir $W rb resume $(uid 51)" "$(tail -1 "$T/fake.log")"
+eq "reopen of a lane launched with the full worker block passes no --keep-tools" "launch --cli claude --role worker --dir $W rb resume $(uid 51)" "$(tail -1 "$T/fake.log")"
 roster_set() { jq --arg n "$1" '.[$n].status="parked"' "$FLEET_STATE/roster.json" > "$T/r.tmp" && mv "$T/r.tmp" "$FLEET_STATE/roster.json"; }
 roster_set rc
 rm -f "$FLEET_STATE/handoff/rc.md"
 "$LC" reopen rc --fresh >/dev/null 2>&1
-eq "reopen --fresh launches with prompt <handoff file>" "launch --cli claude --model opus --role worker --dir $W --keep-tools all rc prompt $FLEET_STATE/handoff/rc.md" "$(tail -1 "$T/fake.log")"
+eq "reopen --fresh launches with prompt <handoff file>" "launch --cli claude --role worker --dir $W --keep-tools all rc prompt $FLEET_STATE/handoff/rc.md" "$(tail -1 "$T/fake.log")"
 eq "reopen --fresh generated the missing handoff (Was: rc)" "Was: rc" "$(head -1 "$FLEET_STATE/handoff/rc.md" 2>/dev/null)"
 roster_set rc
 out=$(FLEET_ROLE=desk "$LC" reopen rc 2>&1); rc=$?

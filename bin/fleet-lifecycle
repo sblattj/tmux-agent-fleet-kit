@@ -16,8 +16,9 @@
 #   fleet reopen NAME [--fresh] [--yes] [--no-proof]   parked/done lane back: resume the same id, or --fresh from
 #                                     handoff/NAME.md; --no-proof is passed to fleet launch (tests with stub CLIs).
 #                                     The roster model is kept only for a lane launched with --model (modelSource flag,
-#                                     or a row from before modelSource); otherwise fleet launch resolves it again, so
-#                                     roles.toml and the cost mode apply (issue #147). Cost mode on: a claude lane
+#                                     or a row from before modelSource whose model differs from the mode-off lookup);
+#                                     otherwise fleet launch resolves it again, so roles.toml and the cost mode apply
+#                                     (issue #147). Cost mode on: a claude lane (not a worker whose goal is active)
 #                                     whose last turn's context (input + cache read + cache creation tokens, after the
 #                                     last compact) is over cost_fresh_context_tokens reopens fresh from its handoff
 #                                     (written when missing or older than the transcript): `reopen NAME fresh: context N
@@ -1627,6 +1628,25 @@ reopen_fresh_past_threshold() { # name sid -> 0 (and one line) when the cost mod
   return 0
 }
 
+legacy_model() { # name role cli model -> the model a legacy roster row (no modelSource) keeps on a relaunch: its own
+  # when it differs from the mode-off lookup (roles.toml, else the kit default; a worker's goalFile passed too), so a
+  # hand-picked --model survives; nothing when they match, so fleet launch resolves it again and stamps the real source
+  # (a legacy opus row under the cost mode gets sonnet instead of being pinned as flag). A failed lookup keeps it.
+  local name=$1 role=$2 cli=$3 model=$4 g= off
+  [ -n "$model" ] || return 0
+  [ "$role" != worker ] || g=$(roster_get "$name" goalFile)
+  off=$(FLEET_COST_MODE=off python3 "$HERE/../lib/fleet_roles.py" get model "$role" --cli "${cli:-claude}" ${g:+--goal "$g"} 2>/dev/null) \
+    || { printf '%s' "$model"; return 0; }
+  [ "$model" = "$off" ] || printf '%s' "$model"
+}
+
+goal_active() { # name -> 0 when the lane's goal is active now: the state park and tick read (goal_state: the
+  # transcript, else the roster goalState park wrote). A stopped lane, never parked, has no roster goalState, and a
+  # roster goalState left from an earlier park can be stale, so the transcript decides when there is one
+  local name=$1
+  [ "$(pyh facts "$name" 2>/dev/null | jq -r '.goalState // ""' 2>/dev/null)" = active ]
+}
+
 cmd_reopen() {
   local name= fresh=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout
   while [ $# -gt 0 ]; do
@@ -1672,14 +1692,18 @@ cmd_reopen() {
   fi
   cli=$(roster_get "$name" cli); role=$(roster_get "$name" role); role=${role:-worker}
   dir=$(roster_get "$name" dir); sid=$(roster_get "$name" session_id)
-  # issue #147: keep the lane's model only when it was chosen with --model (modelSource flag) or the row predates
-  # modelSource; a model from roles.toml, the cost-mode preset or the kit default is resolved again by fleet launch,
-  # so the cost mode (on or off) and roles.toml edits reach a reopened lane
+  # issue #147: keep the lane's model only when it was chosen with --model (modelSource flag), or for a row from
+  # before modelSource only when it differs from the mode-off lookup (legacy_model); a model from roles.toml, the
+  # cost-mode preset or the kit default is resolved again by fleet launch, so the cost mode (on or off) and roles.toml
+  # edits reach a reopened lane
   model=$(roster_get "$name" model); msrc=$(roster_get "$name" modelSource)
-  case $msrc in ''|flag) ;; *) model= ;; esac
+  case $msrc in flag) ;; '') model=$(legacy_model "$name" "$role" "$cli" "$model") ;; *) model= ;; esac
   # issue #147 lever (d): with the cost mode on, a plain reopen of a claude lane past cost_fresh_context_tokens
-  # starts fresh from its handoff instead of resuming the whole transcript; any failure here resumes as before
-  if [ "$fresh" = 0 ] && [ "$cli" = claude ]; then reopen_fresh_past_threshold "$name" "$sid" && fresh=1; fi
+  # starts fresh from its handoff instead of resuming the whole transcript; any failure here resumes as before.
+  # A worker whose goal is active resumes: a fresh start is a plain prompt and would drop its /goal
+  if [ "$fresh" = 0 ] && [ "$cli" = claude ] && ! { [ "$role" = worker ] && goal_active "$name"; }; then
+    reopen_fresh_past_threshold "$name" "$sid" && fresh=1
+  fi
   set -- --cli "$cli"
   [ -z "$model" ] || set -- "$@" --model "$model"   # an explicit --model lane keeps it (fleet launch resolves the rest)
   set -- "$@" --role "$role" --dir "$dir"

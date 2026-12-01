@@ -227,5 +227,12 @@ EMPTY=$T/empty-state; mkdir -p "$EMPTY"
 t "no lanes, mode off: just (no lanes)" eq "$(FLEET_STATE=$EMPTY FLEET_COST_MODE=off "$FLEET" ls 2>&1)" '(no lanes)'
 t "no lanes, mode on: (no lanes) then the footer" eq "$(FLEET_STATE=$EMPTY FLEET_COST_MODE=on "$FLEET" ls 2>&1 | tr '\n' '|')" '(no lanes)|cost mode: on (FLEET_COST_MODE=on), spend 150% of cap|'
 
+# a relaunch (reopen, desks up --resume) on the kit default stays quiet, as in v0.38.0 (which passed --model opus)
+export FLEET_ROLES_FILE=$NOFILE
+FLEET_COST_MODE=off dry claude --role worker QUIET resume "$SID"
+t "relaunch on the kit default prints no kit-default note" hasnt "$ERR" "is the kit default"
+FLEET_COST_MODE=off dry claude --role worker QUIET prompt "$T/prompt.txt"
+t "a new launch on the kit default still prints the note" has "$ERR" "is the kit default"
+
 echo "FAILS=$FAILS"
 [ "$FAILS" = 0 ]

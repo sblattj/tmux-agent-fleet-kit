@@ -367,7 +367,9 @@ def status_lines(st):
         if a["priorKnown"]:
             lines.append("%s before: %s; now: %s" % (desk.upper(), a["priorText"], a["now"]["text"]))
         else:
-            lines.append("%s now: %s (FLEET_COST_MODE leaves auto alone)" % (desk.upper(), a["now"]["text"]))
+            why = ("FLEET_COST_MODE leaves auto alone" if st["source"] == "env"
+                   else "no saved state from fleet cost-mode on")
+            lines.append("%s now: %s (%s)" % (desk.upper(), a["now"]["text"], why))
     for ln in st["lanes"]:
         lines.append("lane %s (%s) runs %s; cost mode picks %s (applies at its next launch or reopen%s)"
                      % (ln["name"], ln["role"], ln["model"] or "-", ln["wants"],

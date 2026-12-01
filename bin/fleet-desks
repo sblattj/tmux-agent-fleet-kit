@@ -48,8 +48,8 @@
 #           [model] (role line, else default, else the kit's opus), so --dry-run shows each desk's model. --model beats
 #           the file for every desk. With no model line anywhere it prints ONE line first: `models: kit default opus for
 #           every desk (roles.toml: PATH)`. A resumed desk keeps its roster model only when that model came from
-#           --model (roster modelSource flag) or the row predates modelSource; otherwise fleet launch resolves it again
-#           (roles.toml, then the cost-mode preset; issue #147).
+#           --model (roster modelSource flag), or the row predates modelSource and its model differs from the mode-off
+#           lookup; otherwise fleet launch resolves it again (roles.toml, then the cost-mode preset; issue #147).
 #   desks   `desks = [...]` restricts the desks this run may start, the same set as --only ('<D> not in roles.toml
 #           desks: left down'); --only beats it. Missing desks leave their pair's window with the desks that are there
 #           (deskA with AUTH ROUTE DECIDE keeps its layout; deskB with WATCH alone gets its status pane, no tidy); the
@@ -247,9 +247,14 @@ launch_desk() { # desk [extra fleet launch args...]
     sid=$(resumable "$d")
     if [ -n "$sid" ]; then
       dcli=$(roster_get "$d" cli); dmodel=$(roster_get "$d" model)
-      # issue #147: only an explicit --model desk (modelSource flag) or a row from before modelSource keeps its model;
-      # otherwise fleet launch resolves it again (roles.toml, the cost mode)
-      case $(roster_get "$d" modelSource) in ''|flag) ;; *) dmodel= ;; esac
+      # issue #147: only an explicit --model desk (modelSource flag) keeps its model, and a row from before modelSource
+      # only when its model differs from the mode-off lookup (a legacy opus desk would otherwise be pinned as flag
+      # under the cost mode); otherwise fleet launch resolves it again (roles.toml, the cost mode)
+      case $(roster_get "$d" modelSource) in
+        flag) ;;
+        '') if [ -n "$dmodel" ] && [ "$dmodel" = "$(FLEET_COST_MODE=off python3 "$BINDIR/../lib/fleet_roles.py" get model "$r" --cli "${dcli:-$cli}" 2>/dev/null || echo "<lookup failed>")" ]; then dmodel=; fi ;;
+        *) dmodel= ;;
+      esac
       echo "$d resumes its own session $sid"
       # --no-desks: the desks are what this run brings up, so a resumed desk must not ask for them first
       run "$FLEET" launch "${lopts[@]}" ${dcli:+--cli "$dcli"} ${dmodel:+--model "$dmodel"} --no-desks --role "$r" "$@" "$d" resume "$sid"

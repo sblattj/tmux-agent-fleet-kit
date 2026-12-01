@@ -460,7 +460,7 @@ cmd_launch() {
       printf 'fleet: could not resolve the model for role %s from roles.toml (fleet roles get exit %s); falling back to opus\n' \
         "$role" "$mrc" >&2
       model=opus modelsrc=kit
-    elif [ -n "$model" ] && [ "$cli" = claude ] && [ "$msrc" = kit ]; then
+    elif [ -n "$model" ] && [ "$cli" = claude ] && [ "$msrc" = kit ] && [ "$relaunch" = 0 ]; then  # a reopen stays quiet, as in v0.38.0
       printf 'fleet: model %s is the kit default for role %s (set [model] in roles.toml: %s)\n' "$model" "$role" \
         "$(python3 "$ROOT/lib/fleet_roles.py" path)" >&2
     elif [ "$msrc" = cost-mode ] && [ "$mode" = goal ] && [ -n "$gpath" ] && [ -f "$gpath" ] \

@@ -909,15 +909,18 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   and `fleet pr-loop start|sweep --yes`. Clock: `$FLEET_COST_NOW`, else `$FLEET_AUTO_NOW`.
 - Launch: roster `modelSource` (`flag|file|cost-mode|kit`) and `goalFile` (goal-mode workers); with the mode on a
   claude launch script exports `CLAUDE_CODE_DISABLE_ARTIFACT=1` before the `--env` exports. `fleet reopen` passes the roster
-  model as `--model` only when `modelSource` is `flag` or missing (legacy row), so the mode reaches a reopened lane.
+  model as `--model` (and `fleet desks up --resume` keeps it) only when `modelSource` is `flag`, or the row has no
+  `modelSource` (launched before v0.39.0) and its model differs from the mode-off lookup; otherwise launch resolves it
+  again, so the mode reaches a reopened lane. A relaunch prints no kit-default model note.
 - Park: a standing desk parked by `fleet park` or `fleet cleanup --apply` gets roster `idleParked: true` (reopen writes
   false); desks status, desks up, restore and the tick's desks line treat a stamped desk as parked by design whatever
   idle_park says now. Rows without the stamp keep the #143 rule.
 - Fresh reopen: with the mode on, a reopen of a claude lane whose last assistant `usage` (`input_tokens` +
   `cache_read_input_tokens` + `cache_creation_input_tokens`, 0 after a later compact boundary) is over
   `cost_fresh_context_tokens` reopens `--fresh` from `$FLEET_STATE/handoff/NAME.md` (rewritten when older than the
-  transcript): `reopen NAME fresh: context N tokens > cost mode threshold M (handoff PATH)`.
-- `fleet ls` prints `cost mode: on (since HH:MM by NAME)[, spend P% of cap | , spend unknown]` after the lanes while on.
+  transcript): `reopen NAME fresh: context N tokens > cost mode threshold M (handoff PATH)`. A worker whose goal is
+  active (transcript, else roster `goalState`) always resumes, since a fresh start would drop its goal.
+- `fleet ls` prints `cost mode: on (since HH:MM by NAME)[, spend P% of cap | , spend unknown]` after the lanes while on (`MM-DD HH:MM` when not today).
 
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`
