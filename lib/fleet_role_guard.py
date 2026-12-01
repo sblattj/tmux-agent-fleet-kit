@@ -34,7 +34,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 # NotebookEdit and MultiEdit are checked too because Claude maps file-edit rules onto the Edit tool.
 WAIVER_TOOLS = ("Bash", "Edit", "Read", "Write", "NotebookEdit", "MultiEdit")
 RULE = re.compile(r"^([A-Za-z0-9_]+)(?:\((.*)\))?$", re.S)
-SPLIT = re.compile(r"\|\||&&|[;|&\n]|\$\(|`|\(|\)|\{|\}")
+SEPARATORS = ("||", "&&", ";", "|", "&", "\n", "(", ")", "{", "}")
 
 
 def guard_file(role):
@@ -86,8 +86,75 @@ def program_words(ws):
     return out
 
 
+def _sub_end(s, i, closer):
+    """The substitution body starting at s[i] and the index just past it: a backtick body ends at the next
+    unescaped backtick, a $( body at its matching ) (single-quoted text inside it is skipped). -> (body, end)."""
+    j, depth = i, 1
+    while j < len(s):
+        c = s[j]
+        if c == "\\":
+            j += 2
+            continue
+        if closer == "`":
+            if c == "`":
+                return s[i:j], j + 1
+        elif c == "'":
+            k = s.find("'", j + 1)
+            j = len(s) if k < 0 else k + 1
+            continue
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return s[i:j], j + 1
+        j += 1
+    return s[i:], len(s)
+
+
+def segments(command):
+    """Split a shell command into simple-command strings, reading quotes the way the shell does (issue #132).
+
+    Separators (; | & || && newline ( ) { }) split only outside quotes. Single-quoted text is literal: a backtick
+    or $( inside it is not substitution. A backtick or $( outside single quotes (unquoted or inside double quotes)
+    is a command of its own: its body is split the same way and the outer command keeps no trace of it."""
+    s, out, buf, i, dq = command or "", [], [], 0, False
+    while i < len(s):
+        c = s[i]
+        if c == "\\":
+            buf.append(s[i:i + 2])
+            i += 2
+            continue
+        if c == "'" and not dq:
+            k = s.find("'", i + 1)
+            k = len(s) if k < 0 else k + 1
+            buf.append(s[i:k])
+            i = k
+            continue
+        if c == "`" or s.startswith("$(", i):
+            body, i = _sub_end(s, i + (1 if c == "`" else 2), "`" if c == "`" else ")")
+            out.extend(segments(body))
+            continue
+        if c == '"':
+            dq = not dq
+            buf.append(c)
+            i += 1
+            continue
+        if not dq:
+            sep = next((x for x in SEPARATORS if s.startswith(x, i)), None)
+            if sep:
+                out.append("".join(buf))
+                buf = []
+                i += len(sep)
+                continue
+        buf.append(c)
+        i += 1
+    out.append("".join(buf))
+    return out
+
+
 def simple_commands(command):
-    for seg in SPLIT.split(command or ""):
+    for seg in segments(command):
         ws = program_words(words(seg.strip()))
         if ws:
             yield " ".join(ws)

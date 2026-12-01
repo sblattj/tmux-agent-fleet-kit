@@ -91,6 +91,17 @@ route|Bash|git -C /tmp/x commit -m y|deny
 route|Edit||deny
 auth|Write||deny
 auth|Bash|git push origin main|deny
+learn|Bash|fleet learn add --kind k --origin fleet --source x:y --quote 'run `fleet restore X` to bring it back'|allow
+learn|Bash|fleet learn add --quote 'see $(fleet stop x) here'|allow
+worker|Bash|echo 'a;fleet stop x'|allow
+worker|Bash|echo \`fleet stop x\`|allow
+learn|Bash|echo `fleet restore x`|deny
+learn|Bash|echo $(fleet stop x)|deny
+learn|Bash|echo "$(fleet stop x)"|deny
+learn|Bash|echo "a `fleet park y` b"|deny
+learn|Bash|x=$(echo 'a)b'; fleet launch z)|deny
+worker|Bash|echo a;fleet stop x|deny
+worker|Bash|echo "it's `fleet stop x`"|deny
 decide|NotebookEdit||deny
 decide|Bash|gh api user|allow
 GUARD

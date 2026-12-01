@@ -562,6 +562,21 @@ v = sv._public(c)
 assert "source" not in v and "grounding" not in v, v
 PY
 
+# ================================================================ add --quote-file / --quote -
+# a quote with shell syntax never passes through a command line
+qtext='run `fleet restore X` then $(fleet stop Y), it'"'"'s "quoted"'
+printf '%s\n' "$qtext" > "$tmp/q.txt"
+out=$(fl add --kind decision --origin fleet --source manual:qf --quote-file "$tmp/q.txt" --teach 2>&1); rc=$?
+rc_is "add --quote-file exits 0" $rc 0
+expect "add --quote-file stores the file text verbatim (one trailing newline dropped)" jq -se --arg q "$qtext" 'map(select(.source.ref=="qf")) | length == 1 and .[0].quote == $q' "$LED"
+out=$(printf '%s\n' "$qtext" | fl add --kind decision --origin fleet --source manual:qs --quote - --teach 2>&1); rc=$?
+rc_is "add --quote - (stdin) exits 0" $rc 0
+expect "add --quote - stores stdin verbatim" jq -se --arg q "$qtext" 'map(select(.source.ref=="qs")) | length == 1 and .[0].quote == $q' "$LED"
+fl add --kind decision --origin fleet --source manual:x --quote q --quote-file "$tmp/q.txt" >/dev/null 2>&1; rc=$?
+rc_is "control: --quote with --quote-file is a usage error (2)" $rc 2
+out=$(fl add --kind decision --origin fleet --source manual:x --quote-file "$tmp/nope.txt" 2>&1); rc=$?
+rc_is "control: a missing --quote-file exits 1" $rc 1
+
 echo "---"
 if [ $fails -gt 0 ]; then echo "FAIL test_learn.sh: $fails failing assertion(s)"; exit 1; fi
 echo "PASS test_learn.sh: all assertions"

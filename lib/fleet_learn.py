@@ -3,7 +3,8 @@
 
 Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR by the human aside).
 
-  fleet learn add --kind K --origin fleet|outside --source TYPE:REF --quote TEXT [--status confirmed|heard]
+  fleet learn add --kind K --origin fleet|outside --source TYPE:REF --quote TEXT|--quote -|--quote-file PATH
+                  [--status confirmed|heard]
                   [--title T] [--what W] [--why Y] [--topic T] [--tag T ...] [--teach] [--manual] [--priority N]
                                                    add a ledger row; prints "OK added L<n>". A route-done, goal or
                                                    decisions-log row with no question --title that is fleet plumbing or holds
@@ -2069,6 +2070,19 @@ def _one_line(r):
                                           text[:60] + ("..." if len(text) > 60 else ""))
 
 
+def read_quote(quote, quote_file):
+    """--quote TEXT, --quote - (stdin) or --quote-file PATH (- is stdin): a quote that holds shell syntax (backticks,
+    $( ), quotes) never has to pass through a command line. One trailing newline from a file or stdin is dropped."""
+    if quote_file is None and quote != "-":
+        return quote
+    if quote_file in (None, "-"):
+        text = sys.stdin.read()
+    else:
+        with open(quote_file, encoding="utf-8") as f:
+            text = f.read()
+    return text[:-1] if text.endswith("\n") else text
+
+
 def _parser():
     p = _Parser(prog="fleet learn")
     sp = p.add_subparsers(dest="cmd")
@@ -2076,7 +2090,9 @@ def _parser():
     a.add_argument("--kind", required=True)
     a.add_argument("--origin", required=True)
     a.add_argument("--source", required=True)
-    a.add_argument("--quote", required=True)
+    q = a.add_mutually_exclusive_group(required=True)
+    q.add_argument("--quote")
+    q.add_argument("--quote-file")
     a.add_argument("--status", default="confirmed")
     for f in ("title", "what", "why", "topic"):
         a.add_argument("--" + f, default="")
@@ -2200,6 +2216,7 @@ def main(argv=None):
         import fleet_learn_lesson as les
     try:
         if args.cmd == "add":
+            args.quote = read_quote(args.quote, args.quote_file)
             if args.status not in LIVE:
                 raise Refused("status must be confirmed or heard, got %r" % args.status)
             src = parse_source(args.source)
