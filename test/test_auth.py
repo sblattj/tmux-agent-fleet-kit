@@ -712,7 +712,10 @@ class TestResolveAsk(AuthCase):
         inbox = len(self.inbox("W1"))
         out = self.ok("resolve", rid, "--note", "x", role="auth", name="AUTH")
         self.assertIn("OK %s already closed by A2 ended ok" % rid, out)
-        self.assertEqual(len(self.log()), n, "nothing written")
+        self.assertIn("--note logged as a note row", out)
+        self.assertEqual(len(self.log()), n + 1, "one row: the --note, never dropped")
+        r = self.log()[-1]
+        self.assertEqual((r["id"], r["event"], r["note"], r["closedBy"], r["by"]), (rid, "note", "x", "A2", "AUTH"))
         self.assertEqual(len(self.inbox("W1")), inbox, "the asking lane was told once, by end")
         self.assertEqual(self.status()["openAsks"], [])
 
@@ -722,6 +725,116 @@ class TestResolveAsk(AuthCase):
         self.refused("resolve", rid, "--note", "token " + TOKEN, role="auth", name="AUTH")
         self.assertNotIn(TOKEN, json.dumps(self.log()))
         self.ok("resolve", rid, "--note", "the human fixed it", name="")
+
+
+class TestNote(AuthCase):
+    """A correction to a closed ask or sign-in: `fleet auth note A<n> --note N`, an append-only row with that id.
+    Before, `resolve` on an ask a sign-in had closed printed "already closed" and dropped its --note."""
+
+    def closed_ask(self):
+        self.ok("ask", "--what", "git host token broken", role="worker", name="W1")
+        self.ok("begin", "--what", "token", "--ask", "A1", role="auth", name="AUTH")
+        self.ok("end", "A2", "--result", "ok", role="auth", name="AUTH")
+
+    def test_note_on_a_closed_ask_and_on_a_sign_in(self):
+        self.closed_ask()
+        before = self.log()
+        v = self.status()["verdicts"]
+        out = self.ok("note", "A1", "--note", "the token was for the wrong owner; redone in A3", role="auth",
+                      name="AUTH")
+        self.assertIn("OK A1 note logged on requested", out)
+        self.ok("note", "A2", "--note", "landed on the second account", role="auth", name="AUTH")
+        rows = self.log()
+        self.assertEqual(rows[:len(before)], before, "earlier rows untouched")
+        a, b = rows[-2:]
+        self.assertEqual((a["id"], a["event"], a["on"], a["for"], a["what"]),
+                         ("A1", "note", "requested", "W1", "git host token broken"))
+        self.assertEqual((b["id"], b["event"], b["on"], b["note"]), ("A2", "note", "started", "landed on the second account"))
+        self.assertEqual(self.status()["verdicts"], v, "a note changes no verdict")
+        self.assertEqual(self.status()["openAsks"], [])
+        self.assertIn('note="landed on the second account"', self.ok("log", "--last", "1"))
+        self.ok("ask", "--what", "next", role="worker", name="W1")
+        self.assertEqual(self.log()[-1]["id"], "A3", "a note takes no new id")
+
+    def test_note_needs_a_known_id_and_a_note_and_refuses_secrets(self):
+        self.closed_ask()
+        n = len(self.log())
+        self.assertIn("no row A9", self.refused("note", "A9", "--note", "x", role="auth", name="AUTH"))
+        self.refused("note", "A1", "--note", "  ", role="auth", name="AUTH")
+        out = self.refused("note", "A1", "--note", "new token " + TOKEN, role="auth", name="AUTH")
+        self.assertIn("looks like a secret", out)
+        self.refused("note", "A1", "--note", "x", role="decide", name="DECIDE")
+        self.assertEqual(len(self.log()), n, "nothing written")
+        self.assertNotIn(TOKEN, json.dumps(self.log()))
+        self.ok("note", "A1", "--note", "x", "--quote", "that one was mine", role="decide", name="DECIDE")
+
+    def test_resolve_on_a_closed_ask_refuses_a_secret_note(self):
+        self.closed_ask()
+        n = len(self.log())
+        self.refused("resolve", "A1", "--note", "token " + TOKEN, role="auth", name="AUTH")
+        self.assertEqual(len(self.log()), n)
+
+
+class TestSigninScopedPush(AuthCase):
+    """`unexpected-push --signin A<n>` with no --at marks only A<n>. Before, the default --at (now) also marked any
+    sign-in that ended within the slack window, so a clean one minutes earlier became an anomaly too."""
+
+    def test_named_signin_only_even_when_another_ended_minutes_ago(self):
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        t1, t2 = now - datetime.timedelta(hours=3), now - datetime.timedelta(minutes=3)
+        rows = [
+            {"id": "A1", "at": _iso(t1), "event": "started", "by": "AUTH", "for": "W1", "what": "sso", "flow": "password"},
+            {"id": "A1", "at": _iso(t1 + datetime.timedelta(minutes=2)), "event": "ended", "by": "AUTH", "for": "W1",
+             "what": "sso", "result": "ok"},
+            {"id": "A2", "at": _iso(t2), "event": "started", "by": "AUTH", "for": "W2", "what": "git host",
+             "flow": "session"},
+            {"id": "A2", "at": _iso(t2 + datetime.timedelta(minutes=1)), "event": "ended", "by": "AUTH", "for": "W2",
+             "what": "git host", "result": "ok"},
+        ]
+        os.makedirs(os.path.join(self.st, "auth"), exist_ok=True)
+        with open(os.path.join(self.st, "auth", "auth-log.jsonl"), "w") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        out = self.ok("unexpected-push", "--signin", "A1", "--note", "that prompt was A1's")
+        self.assertIn("anomaly: A1;", out)
+        self.assertNotIn("A2", out.split("anomaly:")[1].split(";")[0])
+        self.assertEqual(self.status()["verdicts"], {"A1": "anomaly", "A2": "assumed-expected"})
+        self.assertEqual(self.log()[-1]["signins"], ["A1"])
+        # control: with no --signin, the default --at (now) still finds the sign-in that just ended
+        out = self.ok("unexpected-push")
+        self.assertIn("anomaly: A2", out)
+
+
+class TestWrongAccount(AuthCase):
+    """A sign-in found later to have landed on the wrong account: `fleet auth wrong-account A<n> --note N`."""
+
+    def test_wrong_account_row_verdict_and_lane_told(self):
+        self.ok("begin", "--what", "git host token", "--for", "W1", role="auth", name="AUTH")
+        self.ok("end", "A1", "--result", "ok", role="auth", name="AUTH")
+        d = len(self.inbox("DECIDE"))
+        out = self.ok("wrong-account", "A1", "--note", "OAuth landed on the second login", role="auth", name="AUTH")
+        self.assertIn("OK A1 wrong-account: git host token for W1", out)
+        r = self.log()[-1]
+        self.assertEqual((r["id"], r["event"], r["for"], r["note"]),
+                         ("A1", "wrong-account", "W1", "OAuth landed on the second login"))
+        self.assertEqual(self.status()["verdicts"]["A1"], "wrong-account")
+        self.assertIn("wrong account: A1", self.ok("status"))
+        self.assertIn("AUTH A1 wrong-account", json.dumps(self.inbox("W1")))
+        self.assertEqual(len(self.inbox("DECIDE")), d, "no phone prompt was involved, so no ANOMALY line")
+        self.assertNotIn("push-unexpected", [x["event"] for x in self.log()])
+        self.ok("confirm", "A1", "--as-expected")
+        self.assertEqual(self.status()["verdicts"]["A1"], "wrong-account", "a later confirm can't clear it")
+        self.ok("unexpected-push", "--signin", "A1")
+        self.assertEqual(self.status()["verdicts"]["A1"], "anomaly", "an anomaly still wins")
+
+    def test_wrong_account_guards(self):
+        self.ok("begin", "--what", "sso", role="auth", name="AUTH")
+        self.assertIn("fleet auth ask", self.refused("wrong-account", "A1", "--note", "x", role="worker", name="W1"))
+        self.assertIn("no started sign-in A9", self.refused("wrong-account", "A9", "--note", "x", role="auth",
+                                                             name="AUTH"))
+        self.refused("wrong-account", "A1", "--note", " ", role="auth", name="AUTH")
+        self.refused("wrong-account", "A1", "--note", TOKEN, role="auth", name="AUTH")
+        self.assertNotIn("wrong-account", [x["event"] for x in self.log()])
 
 
 if __name__ == "__main__":

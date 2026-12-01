@@ -18,12 +18,21 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         AUTH only: log the result, free the slot, tell the asking lane
   fleet auth resolve A<n> --note N                      AUTH only: close an open ask that was fixed with no sign-in
                                                         (a cached token came back, a helper was repaired). Logs
-                                                        `resolved`, tells the asking lane; DECIDE gets nothing
+                                                        `resolved`, tells the asking lane; DECIDE gets nothing. On an
+                                                        ask a sign-in already closed, the --note is logged as a `note`
+                                                        row instead (never dropped)
+  fleet auth note A<n> --note N [--quote Q]             anyone: add a correction or a later finding to any row id (an
+                                                        ask, a sign-in, a push). Logs a `note` row with that id; the
+                                                        rows it annotates are never rewritten. No verdict changes
   fleet auth unexpected-push [--at TIME] [--signin A<n>] [--note N] [--quote Q]
                                                         anyone: a push or number prompt that no heads-up announced,
                                                         now or after the fact. Logs `push-unexpected` with the rows near
-                                                        TIME, marks every sign-in whose window covers TIME (and
-                                                        --signin) as `anomaly`, and routes it to DECIDE
+                                                        TIME and routes it to DECIDE. With --signin only that sign-in
+                                                        is marked `anomaly`; without it, every sign-in whose window
+                                                        covers TIME (default now)
+  fleet auth wrong-account A<n> --note N                AUTH only: a sign-in found after the fact to have landed on the
+                                                        wrong account (no phone prompt involved). Logs `wrong-account`,
+                                                        its verdict becomes `wrong-account`, the lane it served is told
   fleet auth confirm A<n> --as-expected|--unexpected [--quote Q]
                                                         optional, the human (or DECIDE relaying their typed words in
                                                         --quote): --as-expected turns an assumed-expected sign-in into
@@ -76,7 +85,7 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
 Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
                    ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | resolved | started | number-shown | ended |
-                   confirmed | push-unexpected | breach | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
+                   confirmed | push-unexpected | wrong-account | note | breach | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
                    token-restore | token-rotate | claude-login | mcp-login (those carry host, owner, step, result, expires; token-keys carries key ids and titles; never a token or key). `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
@@ -94,8 +103,9 @@ Rules the code enforces:
     starts. A push or number prompt during an announced sign-in is expected.
   - a push or prompt no heads-up announced is the anomaly: `unexpected-push` (or the human's `confirm --unexpected`)
     logs it with the rows around that moment and routes it to DECIDE. It can come later: a sign-in whose window
-    (started - ANOMALY_SLACK_SECS to ended + ANOMALY_SLACK_SECS) covers the reported time, or one named with
-    --signin, shows as "anomaly" from then on, whatever it showed before (#74).
+    (started - ANOMALY_SLACK_SECS to ended + ANOMALY_SLACK_SECS) covers the reported time, or the one named with
+    --signin (then only that one), shows as "anomaly" from then on, whatever it showed before (#74).
+  - nothing given is dropped: a --note on a closed ask becomes a `note` row; `note` corrects any row after the fact.
   - a clean `ended ok` is "assumed-expected" (#74): every prompt so far was the human's or their agents', so nobody is
     asked to confirm it and no decision is opened. The human's `confirm --as-expected` makes it "pass"; an anomaly
     reported later overrides both.
@@ -506,7 +516,8 @@ def end(rid, result, note=""):
 def resolve(rid, note):
     """AUTH: close an open ask that was fixed with no sign-in. A `resolved` row (the ask's id), the asking lane told.
     No sign-in ran, so DECIDE gets nothing and the ask gets no verdict. An ask a sign-in served closes with end; once
-    that sign-in has ended, resolve says "already closed by A<n> ended <result>" and writes nothing (exit 0)."""
+    that sign-in has ended, resolve says "already closed by A<n> ended <result>", logs the --note as a `note` row on
+    the ask (never dropped) and tells nobody again (exit 0)."""
     _guard_signin("resolve an ask")
     note = _clean("note", note)
     if not note:
@@ -521,8 +532,9 @@ def resolve(rid, note):
         served = [r.get("id") for r in rows if r.get("event") == "started" and r.get("ask") == rid]
         if served:
             ended = [r for r in rows if r.get("event") == "ended" and r.get("id") in served]
-            if ended:  # already closed: say by what, write nothing, tell nobody again
+            if ended:  # already closed: say by what, keep the note as a `note` row, tell nobody again
                 d = ended[-1]
+                _append(_note_row(rows, rid, note, closed_by=d.get("id")))
                 return dict(d, id=rid, event="already-closed", by_signin=d.get("id")), None
             raise Refused("ask %s was served by sign-in %s, still open; close that with fleet auth end %s" % (
                 rid, served[-1], served[-1]))
@@ -536,6 +548,65 @@ def resolve(rid, note):
         try:
             mesh._check_name(lane)
             res = mesh.deliver(me(), lane, "AUTH %s resolved: %s (%s)" % (rid, a.get("what"), note))
+        except (OSError, ValueError):
+            res = None
+    return row, res
+
+
+def _note_row(rows, rid, note, quote="", closed_by=""):
+    """A `note` row on id rid: it copies for/what from the row it annotates (the first row with that id)."""
+    base = next((r for r in rows if r.get("id") == rid), {})
+    row = {"id": rid, "at": now_iso(), "event": "note", "by": me(), "for": base.get("for"), "what": base.get("what"),
+           "note": note, "on": base.get("event")}
+    if closed_by:
+        row["closedBy"] = closed_by
+    if quote:
+        row["quote"] = quote
+    return row
+
+
+def note(rid, text, quote=""):
+    """Anyone: a correction or a later finding on any row id (an ask, a sign-in, a push). An append-only `note` row
+    with that id; the annotated rows are never rewritten, and no verdict or open ask changes."""
+    if role() == "decide" and not quote:
+        raise Refused("DECIDE records this only with the human's typed words: --quote \"<their answer>\"")
+    rid = _clean("id", rid, 16)
+    text = _clean("note", text)
+    quote = _clean("quote", quote)
+    if not text:
+        raise Refused("--note is empty: say what to add")
+    with _Locked():
+        rows = read_log()
+        if not any(r.get("id") == rid for r in rows):
+            raise Refused("no row %s in the auth log" % rid)
+        row = _note_row(rows, rid, text, quote)
+        _append(row)
+    return row
+
+
+def wrong_account(rid, text):
+    """AUTH: a sign-in that landed on the wrong account, found after the fact (an OAuth grant went to another login).
+    No phone prompt is involved, so this is not unexpected-push: a `wrong-account` row on the sign-in, its verdict
+    becomes wrong-account (an anomaly still wins), and the lane it served is told not to trust what it got."""
+    _guard_signin("mark a sign-in as wrong-account")
+    text = _clean("note", text)
+    if not text:
+        raise Refused("--note is empty: say which account it landed on and how it was found")
+    with _Locked():
+        rows = read_log()
+        st = _started(rows, rid)
+        if not st:
+            raise Refused("no started sign-in %s in the auth log" % rid)
+        row = {"id": rid, "at": now_iso(), "event": "wrong-account", "by": me(), "for": st.get("for"),
+               "what": st.get("what"), "note": text}
+        _append(row)
+    res = None
+    lane = st.get("for") or ""
+    if lane and lane not in ("human", me()):
+        try:
+            mesh._check_name(lane)
+            res = mesh.deliver(me(), lane, "AUTH %s wrong-account: %s landed on the wrong account (%s); do not use "
+                                           "what it gave you, AUTH signs in again" % (rid, st.get("what"), text))
         except (OSError, ValueError):
             res = None
     return row, res
@@ -578,9 +649,12 @@ def unexpected(at="", note="", quote="", rid="", signin=""):
         rows = read_log()
         if signin and not any(r.get("id") == signin and r.get("event") == "started" for r in rows):
             raise Refused("no started sign-in %s in the auth log" % signin)
-        marked = [] if rid else signins_at(rows, centers)
-        if signin and signin not in marked:
-            marked.append(signin)
+        if rid:
+            marked = []  # confirm --unexpected: that sign-in's own `fail` covers it
+        elif signin:
+            marked = [signin]  # named: only that one, never every sign-in the default --at (now) happens to cover
+        else:
+            marked = signins_at(rows, centers)
         near = []
         for r in rows:
             try:
@@ -749,12 +823,13 @@ def thaw(quote=""):
 
 
 def verdicts(rows=None):
-    """{sign-in id: open | broken | assumed-expected | pass | fail | anomaly}. A clean end is assumed-expected (#74);
-    the human's as-expected makes it pass; a later unexpected-push whose time (or --signin) points at it makes it
-    anomaly, whatever it was before."""
+    """{sign-in id: open | broken | assumed-expected | pass | fail | wrong-account | anomaly}. A clean end is
+    assumed-expected (#74); the human's as-expected makes it pass; a later wrong-account row makes it wrong-account;
+    a later unexpected-push whose time (or --signin) points at it makes it anomaly, whatever it was before."""
     rows = read_log() if rows is None else rows
     out = {}
     flagged = set()  # an anomaly sticks: a sign-in flagged while still open stays flagged after its end
+    wrong = set()  # so does a wrong account: a later end or confirm can't clear it
     for r in rows:
         rid, ev = r.get("id"), r.get("event")
         if ev == "started":
@@ -767,11 +842,15 @@ def verdicts(rows=None):
             if rid in out:  # confirm --unexpected on that sign-in
                 out[rid] = "fail"
             flagged.update(r.get("signins") or ())
+        elif ev == "wrong-account" and rid in out:
+            wrong.add(rid)
         elif ev == "confirmed" and rid in out:
             if r.get("result") == "unexpected":
                 out[rid] = "fail"
             elif out[rid] == "assumed-expected":
                 out[rid] = "pass"
+    for k in wrong:
+        out[k] = "wrong-account"
     for k in flagged:
         if k in out:
             out[k] = "anomaly"
@@ -842,6 +921,8 @@ def snapshot():
             "anomalies": [r for r in rows if r.get("event") == "push-unexpected"][-10:],
             "breaches": [r for r in rows if r.get("event") == "breach"][-10:],
             "expected": [r for r in rows if r.get("event") == "expected"][-10:],
+            "wrongAccount": [r for r in rows if r.get("event") == "wrong-account"][-10:],
+            "notes": [r for r in rows if r.get("event") == "note"][-10:],
             "last": rows[-10:], "rows": len(rows), "log": log_path(), "helpers": helpers_path()}
 
 
@@ -863,7 +944,7 @@ def helpers():
 def fmt(r):
     bits = ["%s %s %-19s by=%s for=%s" % (r.get("at"), r.get("id"), r.get("event"), r.get("by"), r.get("for")),
             "what=%s" % json.dumps(r.get("what"))]
-    for k in ("when", "server", "host", "owner", "step", "result", "login", "expires", "sign_in", "flow", "match", "ask", "url",
+    for k in ("on", "closedBy", "when", "server", "host", "owner", "step", "result", "login", "expires", "sign_in", "flow", "match", "ask", "url",
               "why", "note", "quote"):
         if r.get(k):
             bits.append("%s=%s" % (k, json.dumps(r[k]) if k in ("why", "note", "quote") else r[k]))
@@ -893,9 +974,16 @@ def main(argv=None):
     rs = sp.add_parser("resolve", help="AUTH only: close an open ask fixed with no sign-in, tell the asking lane")
     rs.add_argument("id")
     rs.add_argument("--note", required=True, help="how it was fixed")
+    nt = sp.add_parser("note", help="add a correction or later finding to any auth log row id; append-only")
+    nt.add_argument("id")
+    nt.add_argument("--note", required=True)
+    nt.add_argument("--quote", default="")
+    wa = sp.add_parser("wrong-account", help="AUTH only: a sign-in that landed on the wrong account, found later")
+    wa.add_argument("id")
+    wa.add_argument("--note", required=True, help="which account it landed on and how it was found")
     u = sp.add_parser("unexpected-push", help="a push or number prompt no heads-up announced: log it, tell DECIDE")
     u.add_argument("--at", default="", help="when it reached the phone (ISO or HH:MM; default now)")
-    u.add_argument("--signin", default="", help="the sign-in it belongs to, A<n> (also found from --at)")
+    u.add_argument("--signin", default="", help="the sign-in it belongs to, A<n>: only that one is marked")
     u.add_argument("--note", default="")
     u.add_argument("--quote", default="")
     br = sp.add_parser("breach", help="a sign-in started outside AUTH (a lane's own CLI sign-in): log it, tell AUTH")
@@ -998,10 +1086,19 @@ def main(argv=None):
         elif args.cmd == "resolve":
             row, res = resolve(args.id, args.note)
             if row["event"] == "already-closed":
-                print("OK %s already closed by %s ended %s: %s" % (row["id"], row["by_signin"], row.get("result"),
-                                                                   row["what"]))
+                print("OK %s already closed by %s ended %s: %s; --note logged as a note row" % (
+                    row["id"], row["by_signin"], row.get("result"), row["what"]))
                 return 0
             print("OK %s resolved without a sign-in: %s" % (row["id"], row["what"]))
+            if res:
+                print("told %s: %s" % (row["for"], res))
+        elif args.cmd == "note":
+            row = note(args.id, args.note, args.quote)
+            print("OK %s note logged on %s %s: %s" % (row["id"], row.get("on"), json.dumps(row.get("what")),
+                                                      row["note"]))
+        elif args.cmd == "wrong-account":
+            row, res = wrong_account(args.id, args.note)
+            print("OK %s wrong-account: %s for %s" % (row["id"], row["what"], row["for"]))
             if res:
                 print("told %s: %s" % (row["for"], res))
         elif args.cmd == "unexpected-push":
@@ -1066,6 +1163,9 @@ def main(argv=None):
                 print("breaches: %d%s" % (len(s["breaches"]), "".join(
                     "\n  " + fmt(r) for r in s["breaches"][-3:])))
                 print("expected prompts: %d" % len(s["expected"]))
+                wa = [k for k, v in s["verdicts"].items() if v == "wrong-account"]
+                if wa:
+                    print("wrong account: %s" % ", ".join(wa))
                 print("open asks: %d" % len(s["openAsks"]))
                 for r in s["openAsks"]:
                     print("  " + fmt(r))

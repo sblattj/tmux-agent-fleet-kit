@@ -1329,12 +1329,21 @@ fleet bootstrap ...                                                             
   ask's id, `for` = the asking lane, `note` required), drops it from `openAsks`, tells the lane `AUTH A<n> resolved:
   <what> (<note>)`. Nothing goes to DECIDE and no verdict is added. Refused for an unknown ask, one already resolved,
   or one a still-open `begin --ask` sign-in served (close that sign-in with `end`). Prints `OK A<n> resolved without a
-  sign-in: <what>`. An ask an ended sign-in already served prints `OK A<n> already closed by A<m> ended <result>: <what>`,
-  writes nothing and exits 0; `end` copies the served ask id onto its `ended` row (`ask`).
+  sign-in: <what>`. An ask an ended sign-in already served prints `OK A<n> already closed by A<m> ended <result>: <what>; --note
+  logged as a note row`, appends that `note` row (`closedBy` = A<m>) and exits 0, telling nobody again (v0.28.2, #121:
+  it used to write nothing and drop the note); `end` copies the served ask id onto its `ended` row (`ask`).
+- `note A<n> --note N [--quote Q]` (anyone; decide needs `--quote`; v0.28.2, #121): appends a `note` row with that id
+  (`on` = the event of the first row with that id, `for` and `what` copied from it). Works on any id: an ask, a
+  sign-in, a push. Changes no verdict and no open ask, takes no new id. Refused for an unknown id, an empty note, or
+  text that looks like a secret. Prints `OK A<n> note logged on <event> "<what>": <note>`.
+- `wrong-account A<n> --note N` (auth or unset; v0.28.2, #122): a sign-in found after the fact to have landed on the
+  wrong account. Logs `wrong-account` on that sign-in, its verdict becomes `wrong-account`, and the lane it served is
+  told `AUTH A<n> wrong-account: ...; do not use what it gave you, AUTH signs in again`. No line to DECIDE (no prompt
+  was involved). Refused for an id with no `started` row, an empty note, or a secret-looking one.
 - `unexpected-push [--at TIME] [--signin A<n>] [--note N] [--quote Q]` (anyone; decide needs `--quote`): logs
   `push-unexpected` with `near` (the rows within 10 min of TIME) and `signins` (v0.15.0, #74: every sign-in whose
-  started..ended span, widened by 300 s each side, covers TIME under its UTC or local reading, plus `--signin`; an
-  unknown `--signin` is refused) and sends DECIDE `AUTH ANOMALY A<n>: ...; marked as anomaly: A<k> (<what> for
+  started..ended span, widened by 300 s each side, covers TIME under its UTC or local reading; with `--signin`, only
+  that sign-in, v0.28.2, #122; an unknown `--signin` is refused) and sends DECIDE `AUTH ANOMALY A<n>: ...; marked as anomaly: A<k> (<what> for
   <lane>)`, or `no sign-in covers that time`. Prints `OK A<n> push-unexpected logged; anomaly: A<k>; -> ...`. A push
   during an announced sign-in is expected and needs no verb; this is how the human calls one out later.
 - `bin/fleet-browser-guard [URL]`: the `BROWSER` and `GH_BROWSER` that `fleet launch` exports for every role but
@@ -1409,8 +1418,10 @@ fleet bootstrap ...                                                             
 - `freeze --reason R` / `thaw` (route, decide or unset). `log [--json]`, `trace TIME [--window MIN] [--json]`,
   `status [--json]` (slot, freeze, openAsks, verdicts, numbers, anomalies, breaches), `helpers` (anyone).
 - Verdict per sign-in: `open` (started), `broken` (slot broken), `assumed-expected` / `fail` (ended ok / not ok),
-  `pass` (confirmed as expected), `fail` (`confirm --unexpected`), `anomaly` (named by a later `unexpected-push`;
-  overrides every other verdict). `status` text lists only `open` ones as pending and adds `sign-ins marked: ...` to
+  `pass` (confirmed as expected), `fail` (`confirm --unexpected`), `wrong-account` (a later `wrong-account` row;
+  sticks through a later end or confirm), `anomaly` (named by a later `unexpected-push`; overrides every other
+  verdict). `status --json` adds `wrongAccount` and `notes` (last 10 each); `status` text adds a `wrong account:`
+  line when any sign-in has that verdict. `status` text lists only `open` ones as pending and adds `sign-ins marked: ...` to
   the anomalies line.
 - `fleet park` refuses a standing desk (roster role route, decide, watch, learn or auth): `FAIL <NAME> is a standing
   desk (role R) and is never parked; to retire it: fleet handoff <NAME>, then fleet stop <NAME>`, exit 1.

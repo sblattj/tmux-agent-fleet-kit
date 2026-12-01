@@ -47,7 +47,12 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    lane repaired the path), AUTH runs `fleet auth resolve A<n> --note N`: a `resolved` row, the asking lane told, the
    ask gone from `status`. No sign-in ran, so DECIDE gets nothing. `end` stays for sign-ins AUTH began (v0.16.0); its `ended` row carries
    the served ask id, and `resolve` on an ask an ended sign-in served answers "already closed by A<m> ended <result>"
-   (exit 0, nothing written).
+   (exit 0) and logs its `--note` as a `note` row rather than dropping it (v0.28.2, #121).
+5b. **Corrections are rows too (v0.28.2, #121, #122).** `fleet auth note A<n> --note N` appends a `note` row to any id
+   (an ask, a sign-in, a push) when something is learned after it closed; nothing given is ever dropped, and no row is
+   rewritten. A sign-in later found to have landed on the wrong account is `fleet auth wrong-account A<n> --note N`:
+   its verdict becomes `wrong-account` and the lane it served is told. It is its own verb, not a kind of
+   `unexpected-push`, because no phone prompt, time window or DECIDE ANOMALY line is involved.
 6. **Numbers, big and logged.** The moment a sign-in page shows a number to match, AUTH runs `fleet auth number NN`:
    the number prints as a block banner in AUTH's pane, which sits right beside DECIDE so the human reads it while
    their phone asks for it, and a `number-shown` row (time, sign-in, who asked) goes in the log. Every number shown
@@ -67,7 +72,8 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    still the one line DECIDE gets. Every log row is kept. The after-the-fact path is `fleet auth unexpected-push --at
    <time>`: it marks every sign-in whose span (started to ended, widened by `ANOMALY_SLACK_SECS`, 300 s, each side)
    covers that time as `anomaly`, whatever it showed before (`assumed-expected` and `pass` included), and lists them
-   in the `AUTH ANOMALY` line to DECIDE; `--signin A<n>` names one directly. A bare `HH:MM` there is matched as UTC
+   in the `AUTH ANOMALY` line to DECIDE; `--signin A<n>` names one directly, and then only that one is marked (v0.28.2,
+   #122: the default `--at`, now, used to mark a sign-in that had ended minutes earlier as well). A bare `HH:MM` there is matched as UTC
    and as local, the way `trace` reads it, so it can mark a sign-in under either reading; the `AUTH ANOMALY` line
    names every sign-in it marked (its "around" time and `near` rows stay the UTC reading). A sign-in flagged while still open stays `anomaly` after its end. The
    human may still run `fleet auth confirm A<n> --as-expected` (`pass`) or `--unexpected` (`fail`, with the anomaly)
@@ -228,7 +234,8 @@ Who may run what (`FLEET_ROLE`; unset is the human's own shell):
 |---|---|
 | `ask`, `log`, `trace`, `status`, `helpers` | everyone |
 | `begin`, `number`, `end` | auth, the human |
-| `unexpected-push`, `expected` | everyone (decide with `--quote`) |
+| `unexpected-push`, `expected`, `note` | everyone (decide with `--quote`) |
+| `wrong-account` | auth, the human |
 | `breach` | everyone (the lane BROWSER guard runs it) |
 | `confirm` (optional, never asked for) | the human; decide with `--quote` (the human's typed words) |
 | `freeze`, `thaw` | route, decide, the human |
