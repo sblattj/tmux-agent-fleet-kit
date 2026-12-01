@@ -6,10 +6,16 @@
 
 - `fleet reopen NAME` accepts a stopped lane. `fleet stop` kills the pane but leaves the roster row `live`, and reopen refused it ("is live, only parked or done lanes reopen"), so a fleet-wide restart had to resume each lane by hand with `fleet launch ... resume <id>` and lost its role, tools and env. A `live` row whose pane is gone now reopens on its session id like a parked lane; a lane whose pane is alive is still refused. Fixes #129
 - A message to a stopped lane (`fleet send`, `peer_send`) reopens it like a parked one. Delivery asks tmux for its panes; a `live` row whose pane is not listed runs `fleet reopen <to> --for-message`, then wakes, and a Claude to Claude send to it skips the native route. When tmux can't answer or lists the pane, nothing changes. Fixes #131
+- The role guard read shell quoting wrong: a backtick or `$(` inside single quotes (or escaped) counted as command substitution, so `fleet learn add --quote '... `fleet restore X` ...'` was denied as `Bash(fleet restore:*)`. Separators now split only outside quotes and single-quoted text is literal; unquoted and double-quoted substitutions are still checked. Fixes #132
+
+### Added
+
+- `fleet learn add --quote-file PATH` and `--quote -` (stdin), so a quote full of shell syntax never passes through a command line. Fixes #132
 
 ### Docs
 
 - `retiring-the-fleet-into-handoffs` skill: a variant for swapping the Claude account and resuming every desk and lane on its own session id, and three gotchas from running it: a resume brings back neither `/goal` nor scheduled jobs (nudge each lane to re-read its goal file and re-arm them), desks without file-write tools send their handoff as a message, and `fleet handoff NAME` writes `handoff/NAME.md`, not `peers/`. (#129)
+- `running-the-decisions-desk` skill: three more desk rules. A held task call that comes back for a real pick is re-asked as a fresh task call (`<old-eid>-reask`), since pick, amend and forward all refuse the settled one. `queued (no live lane)` from `decision_answer` or `peer_send` means the asker is off the roster: send ROUTE the answer and item text. A number already shown for a call keeps it across later lists. (#133)
 
 ## v0.30.2 (2026-11-30)
 
