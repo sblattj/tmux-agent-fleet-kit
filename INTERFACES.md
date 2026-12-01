@@ -925,8 +925,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   session id has `status` `idle` (no file: skipped), the pane shows no `esc to interrupt`, and `fleet_mesh.py
   restart-idle PANE` says `idle` (issue #171: else `busy <why>`, exit 1, for unsent text in the input box (`typed text
   in the input`, `more input lines below the prompt`, a draft under vim NORMAL mode), keys from an attached client in
-  the last FLEET_WAKE_QUIET seconds, copy mode, or an unreadable pane; a dialog or other screen is not a draft; the
-  box's text is never printed, logged or sent). Past `--timeout` (default 900): `FAIL DESK still busy after Ns (why):
+  the last FLEET_WAKE_QUIET seconds, copy mode, an unreadable pane, or (issue #179, fail closed) any screen that is not an empty prompt: a dialog, a
+  menu, a question picker, an unrecognized screen (`no empty prompt at the cursor (...)`); vim NORMAL mode with an
+  empty box is idle; the box's text is never printed, logged or sent). Past `--timeout` (default 900): `FAIL DESK still busy after Ns (why):
   nothing stopped`, exit 1. Then `fleet stop` DESK (a dead pane skips it)
   and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof]`, both without FLEET_ROLE.
   Checks: a new live pane, the same `session_id`, and for claude `ROLE-CURRENT ok|FAIL`: the launch script was

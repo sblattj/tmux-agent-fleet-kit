@@ -163,6 +163,66 @@ out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof
 t "with the box empty the restart goes through" test $rc -eq 0 || printf '    %s\n' "$out"
 t "DECIDE is on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p3"
 
+# ---- (3c) issue #179: no turn running, no draft, but DECIDE shows a dialog (a permission prompt) instead of an empty
+# prompt. Not idle (fail closed): the runner waits, gives up at --timeout with nothing stopped, says why, and the
+# dialog is still there. Once the dialog is answered and the prompt is empty, the restart goes through.
+status DECIDE idle; p4=$(pane DECIDE)
+t "setup: DECIDE's new pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$p4"
+cat > "$T/cmd/DECIDE" <<'EOS'
+printf '\033[2J\033[H'
+printf '╭──────────────────────────────────╮\n'
+printf '│ Bash command                     │\n'
+printf '│ Do you want to proceed?          │\n'
+printf '│ ❯ 1. Yes                         │\n'
+printf '│   2. No, and tell Claude why     │\n'
+printf '╰──────────────────────────────────╯\n\n'
+EOS
+t "setup: DECIDE shows the dialog" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "Do you want to proceed"' _ "$FLEET_TMUX_SOCKET" "$p4"
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 2 --wait 2>&1); rc=$?
+t "a desk showing a dialog past --timeout exits 1" test $rc -eq 1 || printf '    %s\n' "$out"
+t "it says there is no empty prompt and nothing stopped" has "$out" "still busy after 2s (no empty prompt at the cursor"
+t "the log has the FAIL line" grep -q "FAIL DECIDE still busy after 2s (no empty prompt at the cursor.*nothing stopped" "$LOG"
+eq "DECIDE kept its pane" "$p4" "$(pane DECIDE)"
+t "the dialog is still on DECIDE's screen" bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "Do you want to proceed"' _ "$FLEET_TMUX_SOCKET" "$p4"
+t "ROUTE's inbox names the dialog reason" bash -c 'grep "desk restart of DECIDE FAILED" "$1" | grep -q "no empty prompt at the cursor"' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+t "DECIDE's inbox names the dialog reason" bash -c 'grep "desk restart of DECIDE FAILED" "$1" | grep -q "no empty prompt at the cursor"' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
+# the screen-level check: an unrecognized screen is busy; vim NORMAL mode with an empty box is idle, with a draft busy
+scr() { FLEET_TMUX_SOCKET= python3 "$HERE/../lib/fleet_mesh.py" restart-idle-screen "$@"; }
+ml=$(scr 2>&1 <<'EOS'
+some desk output
+╭──────────────────────────────────╮
+│ Which one?                       │
+│ ❯ 1. Option A                    │
+│   2. Option B                    │
+╰──────────────────────────────────╯
+EOS
+); rc=$?
+t "a question picker on screen is not idle" test $rc -eq 1 || printf '    %s\n' "$ml"
+ml=$(scr 2 2 2>&1 <<'EOS'
+some desk output
+────────────────────────────────────
+>
+────────────────────────────────────
+  -- NORMAL --
+EOS
+); rc=$?
+t "vim NORMAL mode with an empty box is idle" test $rc -eq 0 || printf '    %s\n' "$ml"
+ml=$(scr 4 2 2>&1 <<'EOS'
+some desk output
+────────────────────────────────────
+> a draft in normal mode
+────────────────────────────────────
+  -- NORMAL --
+EOS
+); rc=$?
+t "vim NORMAL mode with a draft is not idle" test $rc -eq 1 || printf '    %s\n' "$ml"
+# the dialog is answered: an empty prompt again, and the restart goes through
+printf 'printf "\\033[2J\\033[H> "\n' > "$T/cmd/DECIDE"
+t "setup: the dialog is gone" until_ok 20 bash -c '! tmux -L "$1" capture-pane -p -t "$2" | grep -q "Do you want to proceed"' _ "$FLEET_TMUX_SOCKET" "$p4"
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
+t "with an empty prompt again the restart goes through" test $rc -eq 0 || printf '    %s\n' "$out"
+t "DECIDE is on a new pane after the dialog" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p4"
+
 # ---- (4) ROLE-CURRENT catches a stale role prompt (control: the check can fail)
 status DECIDE idle
 # a fake kit whose roles/decide.md differs: the relaunch still uses the real kit's role file, so the fake check FAILs

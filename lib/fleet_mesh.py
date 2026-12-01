@@ -641,10 +641,25 @@ def draft_reason(screen, cx, cy):
     return None
 
 
+def restart_reason(screen, cx, cy):
+    """issue #179: why a captured screen is not idle enough for fleet desks restart, or None when it is. Fails closed:
+    a draft (issue #171) and every screen input_state does not read as an empty prompt (a permission prompt, a menu, a
+    question picker, an unrecognized screen) are busy. vim NORMAL mode is the one carve-out: with the footer set aside
+    an empty box is idle, a draft stays busy. Never returns the screen's text."""
+    lines = screen.split("\n")
+    if any("-- NORMAL --" in _plain(screen_cells(ln)) for ln in lines[-8:]):  # set the footer aside, not the box
+        screen = "\n".join("" if "-- NORMAL --" in _plain(screen_cells(ln)) else ln for ln in lines)
+    why = draft_reason(screen, cx, cy)
+    if why:
+        return why
+    state, why = input_state(screen, cx, cy)
+    return None if state == "empty" else why
+
+
 def restart_idle(pane):
     """issue #171 (fleet desks restart): (idle, why). Not idle while the human is at the pane: keys from an attached
     client in the last FLEET_WAKE_QUIET seconds, copy mode, or unsent text in the input box. Fails closed: a pane
-    tmux can't read is not idle. The box's text is never read out, only the reason."""
+    tmux can't read, a dialog, a menu or any screen that is not an empty prompt (issue #179) is not idle. The box's text is never read out, only the reason."""
     if human_active(pane):
         return False, "keys from an attached client in the last %ss" % os.environ.get("FLEET_WAKE_QUIET", "3")
     got = _read_screen(pane)
@@ -653,8 +668,8 @@ def restart_idle(pane):
     screen, cx, cy, in_mode = got
     if in_mode:
         return False, "pane is in copy mode"
-    why = draft_reason(screen, cx, cy)
-    return (False, why) if why else (True, "input box empty")
+    why = restart_reason(screen, cx, cy)
+    return (False, why) if why else (True, "empty prompt")
 
 
 def _claude_settings_paths():
@@ -2962,11 +2977,14 @@ def main(argv):
         ok, why = restart_idle(argv[2])
         print("%s %s" % ("idle" if ok else "busy", why))
         return 0 if ok else 1
-    if cmd == "restart-idle-screen" and len(argv) == 2:  # the same check on a screen from stdin, cursor at its end
-        lines = sys.stdin.read().rstrip("\n").split("\n")
+    if cmd == "restart-idle-screen" and len(argv) in (2, 4):  # the same check on a screen from stdin; cursor CX CY,
+        lines = sys.stdin.read().rstrip("\n").split("\n")      # or by default at the end of its last non-blank row
         cy = max(i for i, ln in enumerate(lines) if ln.strip()) if any(ln.strip() for ln in lines) else 0
-        why = draft_reason("\n".join(lines), len(lines[cy].rstrip()) + 1, cy)
-        print("busy %s" % why if why else "idle input box empty")
+        cx = len(lines[cy].rstrip()) + 1
+        if len(argv) == 4:
+            cx, cy = int(argv[2]), int(argv[3])
+        why = restart_reason("\n".join(lines), cx, cy)
+        print("busy %s" % why if why else "idle empty prompt")
         return 1 if why else 0
     if cmd == "type" and len(argv) in (4, 5):  # guarded type + Enter (fleet park's /compact): 0 sent, 1 failed, 3 busy
         ok, why = type_wake(argv[2], argv[3], argv[4] if len(argv) == 5 and argv[4] else None)

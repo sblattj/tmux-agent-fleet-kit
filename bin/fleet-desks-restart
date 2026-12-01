@@ -11,7 +11,8 @@
 #   1. waits until DESK is idle: no turn running (its Claude session status is idle, when the session file is there)
 #      and no "esc to interrupt" on its screen, and nobody mid-input: no unsent text in its input box, no keys from an
 #      attached client a moment ago, no copy mode (issue #171: a restart would drop the human's half-typed text; it is
-#      never submitted or quoted, only the reason is logged), on two reads in a row --poll SECS apart (default 3). A
+#      never submitted or quoted, only the reason is logged), and an empty prompt on screen: a dialog, a menu, a
+#      question picker or any unrecognized screen is busy (issue #179, fail closed), on two reads in a row --poll SECS apart (default 3). A
 #      desk that runs this on itself finishes its turn first. Past --timeout SECS (default 900) it stops waiting, stops
 #      nothing, and reports FAIL with the reason (e.g. "typed text in the input").
 #   2. stops DESK (as fleet stop does) and runs `fleet desks up --only DESK --resume --reopen DESK`, so DESK resumes
@@ -94,7 +95,7 @@ idle_now() { # pane sid -> 0 when no turn is running; prints why not
   if [ -n "$st" ] && [ "$st" != idle ]; then echo "claude session status $st"; return 1; fi
   if tm capture-pane -p -t "$1" 2>/dev/null | grep -qi 'esc to interrupt'; then echo "esc to interrupt on screen"; return 1; fi
   # issue #171: the human's unsent text in the input box (or keys from them a moment ago) is not idle; a restart would
-  # drop it. Only the reason is printed, never the text.
+  # drop it. issue #179: nor is a dialog or any screen that is not an empty prompt (fail closed). Only the reason is printed, never the text.
   local box
   box=$(python3 "$ROOT/lib/fleet_mesh.py" restart-idle "$1" 2>/dev/null) && return 0
   case $box in busy\ *) echo "${box#busy }" ;; *) echo "input box unreadable" ;; esac
