@@ -37,6 +37,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_watch_contract as contract  # noqa: E402
+import fleet_httpd  # noqa: E402
+from fleet_mesh import stderr_write  # noqa: E402
 
 HTML = os.path.join(HERE, "watch-ui.html")
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
@@ -74,8 +76,7 @@ def role_guard(verb):
 
 
 def _log(msg):
-    sys.stderr.write("watch-ui %s\n" % msg)
-    sys.stderr.flush()
+    stderr_write("watch-ui %s\n" % msg)  # handler threads call this: never hold the stderr lock (issue #201)
 
 
 def get_state(watch, state):
@@ -204,7 +205,7 @@ def serve(port, bind, open_page, out=sys.stdout):
     state = state_dir()
     token = secrets.token_urlsafe(24)
     port = DEFAULT_PORT if port is None else port
-    srv_cls = http.server.ThreadingHTTPServer
+    srv_cls = fleet_httpd.Server  # joins its handler threads on close (issue #201)
     if bind == "::1":
         class V6(srv_cls):
             address_family = socket.AF_INET6

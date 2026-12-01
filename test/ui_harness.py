@@ -65,8 +65,11 @@ class Hub(object):
         self.env, self.state = env, state
 
     def __enter__(self):
+        # stderr goes to a file, not a pipe nobody reads: the hub logs every request there, and a full pipe parks a
+        # handler thread mid-write (issue #201)
+        self.err = tempfile.TemporaryFile()
         self.proc = subprocess.Popen([sys.executable, os.path.join(LIB, "fleet_ui.py"), "serve", "--port", "0"],
-                                     env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                     env=self.env, stdout=subprocess.PIPE, stderr=self.err)
         # Poll until the URL file parses (port and token), bounded: under parallel load the hub can take many
         # seconds to start, and a file that merely exists may not hold the URL yet.
         urlfile = os.path.join(self.state, "ui.url")
@@ -76,7 +79,8 @@ class Hub(object):
             if got:
                 break
             if self.proc.poll() is not None:
-                raise RuntimeError("hub exited: %s" % self.proc.stderr.read().decode())
+                self.err.seek(0)
+                raise RuntimeError("hub exited: %s" % self.err.read().decode())
             if time.time() > end:
                 self.__exit__()
                 raise RuntimeError("hub wrote no URL to %s within %ds" % (urlfile, HUB_START_SECS))
@@ -91,7 +95,7 @@ class Hub(object):
         except subprocess.TimeoutExpired:
             self.proc.kill()
         self.proc.stdout.close()
-        self.proc.stderr.close()
+        self.err.close()
 
     def request(self, method, path, body=None, headers=None, token=True):
         c = http.client.HTTPConnection(self.host, self.port, timeout=60)  # a hang guard; loaded hubs are slow

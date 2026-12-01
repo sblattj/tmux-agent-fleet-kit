@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import urllib.parse
@@ -90,8 +91,9 @@ class Page(object):
         self.env, self.state, self.script, self.urlfile = env, state, script, urlfile
 
     def __enter__(self):
+        self.err = tempfile.TemporaryFile()  # a file, not a pipe nobody reads: the server logs every request (issue #201)
         self.proc = subprocess.Popen([sys.executable, os.path.join(LIB, self.script), "--port", "0"], env=self.env,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                     stdout=subprocess.PIPE, stderr=self.err)
         path = None
         end = time.time() + 10
         while time.time() < end:
@@ -101,7 +103,8 @@ class Page(object):
             if path:
                 break
             if self.proc.poll() is not None:
-                raise RuntimeError("server exited: %s" % self.proc.stderr.read().decode())
+                self.err.seek(0)
+                raise RuntimeError("server exited: %s" % self.err.read().decode())
             time.sleep(0.05)
         time.sleep(0.1)
         with open(path) as f:
@@ -117,7 +120,7 @@ class Page(object):
         except subprocess.TimeoutExpired:
             self.proc.kill()
         self.proc.stdout.close()
-        self.proc.stderr.close()
+        self.err.close()
 
     def call(self, method, path, body=None, token=True):
         c = http.client.HTTPConnection(self.host, self.port, timeout=10)

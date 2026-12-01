@@ -66,13 +66,38 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def log(msg):
-    line = "%s %s" % (now(), msg)
+def stderr_write(text):
+    """Write text to stderr, safely from any thread.
+
+    The main thread uses sys.stderr as usual. Any other thread writes the bytes straight to fd 2 with os.write,
+    so it never holds the sys.stderr buffer lock. A daemon thread (an HTTP handler, a poller) that holds that
+    lock when the interpreter finalizes makes CPython 3.13+ abort with "could not acquire lock for
+    <_io.BufferedWriter name='<stderr>'> at interpreter shutdown, possibly due to daemon threads" (issue #201).
+    """
+    import threading
+    if threading.current_thread() is not threading.main_thread():
+        try:
+            fd = sys.stderr.fileno()
+        except (AttributeError, OSError, ValueError):  # a StringIO in tests, or no stderr at all
+            fd = None
+        if fd is not None:
+            data = text.encode("utf-8", "replace")
+            try:
+                while data:
+                    data = data[os.write(fd, data):]
+            except OSError:
+                pass
+            return
     try:
-        sys.stderr.write("fleet-mesh: %s\n" % msg)
+        sys.stderr.write(text)
         sys.stderr.flush()
     except Exception:
         pass
+
+
+def log(msg):
+    line = "%s %s" % (now(), msg)
+    stderr_write("fleet-mesh: %s\n" % msg)
     try:
         d = os.path.join(state_dir(), "log")
         os.makedirs(d, exist_ok=True)

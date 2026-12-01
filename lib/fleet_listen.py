@@ -942,7 +942,10 @@ class Page:
             def log_message(self, *a):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), H)
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import fleet_httpd
+        self.server = fleet_httpd.Server(("127.0.0.1", self.port), H)  # joins its handlers on close (issue #201)
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()

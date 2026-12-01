@@ -53,6 +53,8 @@ if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
 import fleet_watch_contract as C  # noqa: E402
+import fleet_httpd  # noqa: E402
+from fleet_mesh import stderr_write  # noqa: E402
 
 DEFAULT_BIND = "127.0.0.1"
 DEFAULT_PORT = C.WEBHOOK_PORT  # reserved set: 7340 decisions, 7341 learn, 7342 watch page, 7349 this receiver
@@ -429,7 +431,7 @@ class Receiver:
         self.port = port if port is not None else first.get("port", DEFAULT_PORT)
         self.state = state or state_dir()
         self.resolver = resolver
-        self.log = log or (lambda line: sys.stderr.write(line + "\n"))
+        self.log = log or (lambda line: stderr_write(line + "\n"))  # called from handler threads (issue #201)
         self.srv = None
 
     def handle(self, method, path, headers, body):
@@ -467,7 +469,7 @@ class Receiver:
         rx = self
         fam = socket.AF_INET6 if ":" in self.bind else socket.AF_INET
 
-        class Srv(http.server.ThreadingHTTPServer):
+        class Srv(fleet_httpd.Server):  # joins its handler threads on close (issue #201)
             address_family = fam
             daemon_threads = True
 

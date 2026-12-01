@@ -58,6 +58,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_mesh as mesh  # noqa: E402
+import fleet_httpd  # noqa: E402
 import fleet_stale as stale  # noqa: E402  issue #63: claim refs that changed, recheck times
 import fleet_watch_contract as WC  # noqa: E402  issue #193: the TASK-CANDIDATE form WATCH sends
 
@@ -1590,6 +1591,11 @@ class Hub:
         self.known = None
         self.payload = "{}"
 
+    def wake(self):
+        """Wake every SSE handler parked on cond, so a closing server can join it."""
+        with self.cond:
+            self.cond.notify_all()
+
     def files(self):
         return [mesh._decisions_path(), mesh.decisions_log_path(), mesh.reports_path(), goal_path(),
                 state_path("decisions-ui-state.json"), state_path("decisions-refresh.json"),
@@ -1707,11 +1713,13 @@ def make_handler(token, hub, allowed_hosts):
             self.close_connection = True
             seen = -1
             try:
-                while True:
+                while not getattr(self.server, "closing", False):
                     with hub.cond:
                         if hub.version == seen:
                             hub.cond.wait(15)
                         v, payload = hub.version, hub.payload
+                    if getattr(self.server, "closing", False):  # the server is stopping: let server_close join us
+                        return
                     if v != seen:
                         self.wfile.write(("event: state\ndata: %s\n\n" % payload).encode("utf-8"))
                         seen = v
@@ -1774,7 +1782,7 @@ def serve(port, bind, open_page):
     cfg = load_config()
     token = secrets.token_urlsafe(24)
     port = cfg.get("port", 7340) if port is None else port
-    srv_cls = http.server.ThreadingHTTPServer
+    srv_cls = fleet_httpd.Server  # joins its handler threads on close (issue #201)
     if bind == "::1":
         import socket
 
@@ -1808,6 +1816,7 @@ def serve(port, bind, open_page):
     sys.stdout.write("DECISIONS UI: %s\n" % url)
     sys.stdout.flush()
     stop = threading.Event()
+    srv.on_close.append(hub.wake)
     hub.tick()
     threading.Thread(target=hub.loop, args=(stop,), daemon=True).start()
     if open_page:

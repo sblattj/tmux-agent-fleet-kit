@@ -51,6 +51,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_mesh as mesh  # noqa: E402
+import fleet_httpd  # noqa: E402
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 KIT = os.path.dirname(HERE)
@@ -398,7 +399,7 @@ def serve(port, bind, open_page, tab=None, out=sys.stdout):
     if port is None:
         port = configured_port()
     token = secrets.token_urlsafe(24)
-    srv_cls = http.server.ThreadingHTTPServer
+    srv_cls = fleet_httpd.Server  # joins its handler threads on close (issue #201)
     if bind == "::1":
         class V6(srv_cls):
             address_family = socket.AF_INET6
@@ -438,6 +439,7 @@ def serve(port, bind, open_page, tab=None, out=sys.stdout):
         out.write(banner(url, tab))
         out.flush()
         if dhub is not None:
+            srv.on_close.append(dhub.wake)
             dhub.tick()
             threading.Thread(target=dhub.loop, args=(stop,), daemon=True).start()
         if open_page:

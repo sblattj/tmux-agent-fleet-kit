@@ -36,6 +36,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import fleet_mesh as mesh  # noqa: E402
+import fleet_httpd  # noqa: E402
 import fleet_learn as fl  # noqa: E402
 
 HTML = os.path.join(HERE, "learn-ui.html")
@@ -341,7 +342,7 @@ def serve(port, bind, open_page):
     if port is None:
         port = _config_port() or DEFAULT_PORT
     token = secrets.token_urlsafe(24)
-    srv_cls = http.server.ThreadingHTTPServer
+    srv_cls = fleet_httpd.Server  # joins its handler threads on close (issue #201)
     if bind == "::1":
         import socket
 
