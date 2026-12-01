@@ -35,6 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 WAIVER_TOOLS = ("Bash", "Edit", "Read", "Write", "NotebookEdit", "MultiEdit")
 RULE = re.compile(r"^([A-Za-z0-9_]+)(?:\((.*)\))?$", re.S)
 SEPARATORS = ("||", "&&", ";", "|", "&", "\n", "(", ")", "{", "}")
+NAIVE_SPLIT = re.compile(r"\|\||&&|[;|&\n]|\$\(|`|\(|\)|\{|\}")
 
 
 def guard_file(role):
@@ -86,9 +87,16 @@ def program_words(ws):
     return out
 
 
+def _naive(s):
+    """The pre-#132 split: every separator, backtick and $( splits, quoted or not. Used where the scanner cannot
+    be sure how the shell reads the text (an unterminated quote, a heredoc body), so the guard fails closed."""
+    return NAIVE_SPLIT.split(s)
+
+
 def _sub_end(s, i, closer):
     """The substitution body starting at s[i] and the index just past it: a backtick body ends at the next
-    unescaped backtick, a $( body at its matching ) (single-quoted text inside it is skipped). -> (body, end)."""
+    unescaped backtick, a $( body at its matching ) (single-quoted text inside it is skipped).
+    -> (body, end), or (None, None) when the body never closes."""
     j, depth = i, 1
     while j < len(s):
         c = s[j]
@@ -100,7 +108,9 @@ def _sub_end(s, i, closer):
                 return s[i:j], j + 1
         elif c == "'":
             k = s.find("'", j + 1)
-            j = len(s) if k < 0 else k + 1
+            if k < 0:
+                return None, None
+            j = k + 1
             continue
         elif c == "(":
             depth += 1
@@ -109,16 +119,38 @@ def _sub_end(s, i, closer):
             if not depth:
                 return s[i:j], j + 1
         j += 1
-    return s[i:], len(s)
+    return None, None
 
 
-def segments(command):
-    """Split a shell command into simple-command strings, reading quotes the way the shell does (issue #132).
+def _ansi_c_end(s, i):
+    """Index just past the $'...' string whose body starts at s[i] (a backslash escapes the next character,
+    so \\' does not end it), or None when it never closes."""
+    while i < len(s):
+        if s[i] == "\\":
+            i += 2
+            continue
+        if s[i] == "'":
+            return i + 1
+        i += 1
+    return None
 
-    Separators (; | & || && newline ( ) { }) split only outside quotes. Single-quoted text is literal: a backtick
-    or $( inside it is not substitution. A backtick or $( outside single quotes (unquoted or inside double quotes)
-    is a command of its own: its body is split the same way and the outer command keeps no trace of it."""
-    s, out, buf, i, dq = command or "", [], [], 0, False
+
+def _heredoc_word(s, i):
+    """After a << at s[i-2:i]: -> (delimiter, strip_tabs, end index), or None when no delimiter word follows."""
+    strip = s.startswith("-", i)
+    j = i + (1 if strip else 0)
+    while j < len(s) and s[j] in " \t":
+        j += 1
+    k = j
+    while k < len(s) and s[k] not in " \t\n;|&()<>":
+        k += 1
+    word = s[j:k].replace("'", "").replace('"', "").replace("\\", "")
+    return (word, strip, k) if word else None
+
+
+def _scan(s):
+    """-> list of simple-command strings, or None when a quote, $'...' string or substitution never closes."""
+    out, buf, i, dq, pending = [], [], 0, False, []
     while i < len(s):
         c = s[i]
         if c == "\\":
@@ -127,30 +159,83 @@ def segments(command):
             continue
         if c == "'" and not dq:
             k = s.find("'", i + 1)
-            k = len(s) if k < 0 else k + 1
+            if k < 0:
+                return None
+            buf.append(s[i:k + 1])
+            i = k + 1
+            continue
+        if s.startswith("$'", i) and not dq:
+            k = _ansi_c_end(s, i + 2)
+            if k is None:
+                return None
             buf.append(s[i:k])
             i = k
             continue
         if c == "`" or s.startswith("$(", i):
-            body, i = _sub_end(s, i + (1 if c == "`" else 2), "`" if c == "`" else ")")
-            out.extend(segments(body))
+            body, end = _sub_end(s, i + (1 if c == "`" else 2), "`" if c == "`" else ")")
+            if body is None:
+                return None
+            sub = _scan(body)
+            if sub is None:
+                return None
+            out.extend(sub)
+            i = end
             continue
         if c == '"':
             dq = not dq
             buf.append(c)
             i += 1
             continue
+        if not dq and c == "#" and (i == 0 or s[i - 1] in " \t\n;|&()"):
+            k = s.find("\n", i)
+            i = len(s) if k < 0 else k
+            continue
+        if not dq and s.startswith("<<", i) and not s.startswith("<<<", i):
+            hd = _heredoc_word(s, i + 2)
+            if hd:
+                pending.append(hd[:2])
+                buf.append(s[i:hd[2]])
+                i = hd[2]
+                continue
         if not dq:
             sep = next((x for x in SEPARATORS if s.startswith(x, i)), None)
             if sep:
                 out.append("".join(buf))
                 buf = []
                 i += len(sep)
+                if sep == "\n" and pending:
+                    for delim, strip in pending:
+                        body = []
+                        while i < len(s):
+                            e = s.find("\n", i)
+                            e = len(s) if e < 0 else e
+                            line = s[i:e]
+                            i = e + 1
+                            if (line.lstrip("\t") if strip else line) == delim:
+                                break
+                            body.append(line)
+                        out.extend(_naive("\n".join(body)))
+                    pending = []
                 continue
         buf.append(c)
         i += 1
+    if dq:
+        return None
     out.append("".join(buf))
     return out
+
+
+def segments(command):
+    """Split a shell command into simple-command strings, reading quotes the way the shell does (issue #132).
+
+    Separators (; | & || && newline ( ) { }) split only outside quotes. Single-quoted and $'...' text is literal: a
+    backtick or $( inside it is not substitution. A backtick or $( outside single quotes (unquoted or inside double
+    quotes) is a command of its own: its body is split the same way. A # at the start of a word starts a comment.
+    Heredoc bodies, and any command with a quote or substitution that never closes, get the strict pre-#132 split,
+    so text the scanner cannot place is checked as commands (fail closed)."""
+    s = command or ""
+    out = _scan(s)
+    return _naive(s) if out is None else out
 
 
 def simple_commands(command):

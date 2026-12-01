@@ -102,9 +102,30 @@ learn|Bash|echo "a `fleet park y` b"|deny
 learn|Bash|x=$(echo 'a)b'; fleet launch z)|deny
 worker|Bash|echo a;fleet stop x|deny
 worker|Bash|echo "it's `fleet stop x`"|deny
+worker|Bash|echo $'\'' ; fleet stop x #'|deny
+worker|Bash|echo ${#x}; fleet stop x|deny
+worker|Bash|echo `abc ; fleet stop x|deny
+worker|Bash|echo "abc ; fleet stop x|deny
+worker|Bash|echo hi # fleet stop x|allow
+worker|Bash|echo $'fleet stop x'|allow
 decide|NotebookEdit||deny
 decide|Bash|gh api user|allow
 GUARD
+# ---- multi-line guard cases (#132): text the quote scanner could misplace must not hide a real command. Each
+# command is name|command|want with \n and \t expanded by printf %b.
+while IFS='|' read -r gn gc gw; do
+  [ -n "$gn" ] || continue
+  gc=$(printf '%b' "$gc")
+  t "guard worker Bash ($gn) -> $gw" bash -c 'case "$(python3 "$1" match worker Bash "$2")" in "$3"*) exit 0 ;; *) exit 1 ;; esac' _ "$G" "$gc" "$gw"
+done <<'GUARD2'
+apostrophe in a comment, real command next line|echo hi # don't\nfleet stop x|deny
+unterminated single quote fails closed|echo 'abc\nfleet stop x|deny
+heredoc body with a lone quote|cat <<EOF\nit's\nEOF\nfleet stop x|deny
+quoted heredoc body with a lone quote|cat <<'EOF'\nit's\nEOF\nfleet stop x|deny
+<<- heredoc with a tab-indented terminator|cat <<-EOF\n\tit's\n\tEOF\nfleet stop x|deny
+substitution in an unquoted heredoc body|cat <<EOF\n$(fleet stop x)\nEOF|deny
+heredoc body line is still checked (as before #132)|cat <<'EOF'\nfleet stop x\nEOF|deny
+GUARD2
 hookout=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"fleet park X"}}' | python3 "$G" hook worker)
 t "guard hook prints a PreToolUse deny decision (never ask)" bash -c 'printf "%s" "$1" | jq -e ".hookSpecificOutput.hookEventName == \"PreToolUse\" and .hookSpecificOutput.permissionDecision == \"deny\""' _ "$hookout"
 t "guard hook prints nothing for an allowed call" test -z "$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"fleet ls"}}' | python3 "$G" hook worker)"

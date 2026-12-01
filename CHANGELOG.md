@@ -6,7 +6,7 @@
 
 - `fleet reopen NAME` accepts a stopped lane. `fleet stop` kills the pane but leaves the roster row `live`, and reopen refused it ("is live, only parked or done lanes reopen"), so a fleet-wide restart had to resume each lane by hand with `fleet launch ... resume <id>` and lost its role, tools and env. A `live` row whose pane is gone now reopens on its session id like a parked lane; a lane whose pane is alive is still refused. Fixes #129
 - A message to a stopped lane (`fleet send`, `peer_send`) reopens it like a parked one. Delivery asks tmux for its panes; a `live` row whose pane is not listed runs `fleet reopen <to> --for-message`, then wakes, and a Claude to Claude send to it skips the native route. When tmux can't answer or lists the pane, nothing changes. Fixes #131
-- The role guard read shell quoting wrong: a backtick or `$(` inside single quotes (or escaped) counted as command substitution, so `fleet learn add --quote '... `fleet restore X` ...'` was denied as `Bash(fleet restore:*)`. Separators now split only outside quotes and single-quoted text is literal; unquoted and double-quoted substitutions are still checked. Fixes #132
+- The role guard read shell quoting wrong: a backtick or `$(` inside single quotes (or escaped) counted as command substitution, so `fleet learn add --quote '... `fleet restore X` ...'` was denied as `Bash(fleet restore:*)`. Separators now split only outside quotes and single-quoted text is literal; unquoted and double-quoted substitutions are still checked. It fails closed: a heredoc body, or a command whose quote or substitution never closes, gets the old strict split, and `$'...'` strings and `#` comments are read as the shell reads them, so a stray `'` cannot hide a real command. Fixes #132
 
 ### Added
 
