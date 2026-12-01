@@ -2,8 +2,9 @@
 # fleet-desks: bring up the six standing desks in two split windows (docs/design/four-desks.md section 5.1,
 # docs/design/auth-desk.md). Dispatched as `fleet desks`.
 #
-#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--no-proof] [--dry-run]
-#   fleet desks status   one line per desk: live or down (its roster pane), and WATCH/LEARN `auto: on|off (...)`
+#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--no-proof] [--dry-run]
+#   fleet desks status   one line per desk: live or down (its roster pane; parked when roles.toml idle_park parked it),
+#                        and WATCH/LEARN `auto: on|off (...)`
 #                        (issue #142, `fleet auto`). Read-only, so any lane may run it.
 #
 # Builds two split windows in the fleet session, each desk an LLM lane (mode desk, never parked):
@@ -50,6 +51,13 @@
 #           desks: left down'); --only beats it. Missing desks leave their pair's window with the desks that are there
 #           (deskA with AUTH ROUTE DECIDE keeps its layout; deskB with WATCH alone gets its status pane, no tidy); the
 #           live-nudge step runs only for a wanted or live WATCH. `fleet desks status` says 'not in roles.toml desks'.
+#   idle_park a desk whose roster status is parked while [idle_park] sets its role (not off) was parked on purpose
+#           (`fleet tick` action park): every run, --resume included, leaves it down with '<D> parked (roles.toml
+#           idle_park): a message reopens it', since a fresh launch would replace the parked session and `fleet
+#           restore` (which runs desks up --resume) must not wake it either. Its pair's window keeps the desks that are
+#           there (no tidy, as for a desk the file leaves out). --reopen D lifts that for D only: `fleet reopen D` of a
+#           desk runs `fleet desks up --only D --reopen D` (with --resume unless --fresh) so D comes back into its own
+#           window and place.
 #   wake    [wake] role = event|cron:<d>|expiry appends one sentence to that desk's launch brief (nothing when unset). It
 #           reaches a FRESH desk only: a resumed desk keeps its session's brief. WATCH with wake=event also gets no
 #           live-nudge watcher (it is a timer nudge). A file that fails `fleet roles check` is ignored with one warning.
@@ -86,7 +94,11 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN 
   fdesks=$(file_desks)
   for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE; do
     p=$(roster_get "$d" pane)
-    if pane_alive "$p"; then st="live (pane $p)"; elif [ -n "$p" ]; then st="down"
+    if pane_alive "$p"; then st="live (pane $p)"
+    elif [ "$(roster_get "$d" status)" = parked ] && case $d in AUTH|WATCH|LEARN|BROWSE) true ;; *) false ;; esac \
+         && case $(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" 2>/dev/null) in ''|off) false ;; *) true ;; esac
+    then st="parked (roles.toml idle_park): a message reopens it"  # issue #143
+    elif [ -n "$p" ]; then st="down"
     elif [ -n "$fdesks" ] && case " $fdesks " in *" $d "*) false ;; *) true ;; esac; then st="not in roles.toml desks"
     else st="not launched"; fi
     case $d in
@@ -100,7 +112,7 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN 
 fi
 [ "${1:-}" = up ] || usage
 shift
-cli=claude model= dir= noproof=0 dry=0 hdir= resume=0 only=
+cli=claude model= dir= noproof=0 dry=0 hdir= resume=0 only= reopen=
 while [ $# -gt 0 ]; do
   case $1 in
     --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
@@ -110,6 +122,7 @@ while [ $# -gt 0 ]; do
     --no-proof) noproof=1; shift ;;
     --resume) resume=1; shift ;;
     --only) [ $# -ge 2 ] || usage; only=$2; shift 2 ;;
+    --reopen) [ $# -ge 2 ] || usage; reopen=$(printf '%s' "$2" | tr a-z A-Z); shift 2 ;;  # fleet reopen of desk D
     --dry-run) dry=1; shift ;;
     -h|--help) usage ;;
     *) die "unknown argument $1" ;;
@@ -155,6 +168,18 @@ if [ -z "$model" ] && [ "$cli" = claude ] && [ -n "$rolesjson" ] \
    && [ "$(printf '%s' "$rolesjson" | jq -r '[.roles[] | select(.role != "worker") | .model.source] | all(. == "kit")' 2>/dev/null)" = true ]; then
   echo "models: kit default opus for every desk (roles.toml: $(printf '%s' "$rolesjson" | jq -r .path))"
 fi
+
+idle_parked() { # desk -> 0 when roles.toml idle_park parked it on purpose (issue #143): roster status parked, and
+  # [idle_park] sets its role (not off); never the desk --reopen names (fleet reopen is bringing that one back)
+  local v
+  [ "$1" != "$reopen" ] || return 1
+  case $1 in AUTH|WATCH|LEARN|BROWSE) ;; *) return 1 ;; esac
+  [ "$(roster_get "$1" status)" = parked ] || return 1
+  v=$(role_val "$(printf '%s' "$1" | tr A-Z a-z)" idle_park)
+  [ -n "$v" ] && [ "$v" != off ]
+}
+up_ok() { wanted "$1" && ! idle_parked "$1"; } # desk -> 0 when this run may bring it up
+parked_msg() { echo "$1 parked (roles.toml idle_park): a message reopens it"; }
 
 run() { if [ "$dry" = 1 ]; then printf 'would run:'; printf ' %q' "$@"; printf '\n'; else "$@"; fi; }
 
@@ -242,6 +267,7 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   local w=$1 l=$2 r=$3 changed=0 lup=0 d
   [ "$dry" = 0 ] || echo "window $w: $l (left) | $r (right)"
   if live "$l"; then echo "$l already live (pane $(roster_get "$l" pane))"; lup=1
+  elif idle_parked "$l"; then parked_msg "$l"
   elif ! wanted "$l"; then echo "$l not in $only_src: left down"
   elif [ -n "${4:-}" ] && live "$4"; then  # the above-left desk is live: keep the column, open under it
     launch_desk "$l" --split below --of "$4"; changed=1 lup=1
@@ -253,6 +279,7 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   else launch_desk "$l"; changed=1 lup=1
   fi
   if live "$r"; then echo "$r already live (pane $(roster_get "$r" pane))"
+  elif idle_parked "$r"; then parked_msg "$r"
   elif ! wanted "$r"; then echo "$r not in $only_src: left down"
   elif [ "$lup" = 0 ]; then launch_desk "$r"; changed=1  # its left partner stays down (--only): its own window
   else launch_desk "$r" --split-right-of "$l"; changed=1
@@ -267,6 +294,7 @@ below() { # window bottom top: the bottom desk split under the top one (BROWSE u
   local w=$1 bt=$2 t=$3
   [ "$dry" = 0 ] || echo "window $w: $bt (below $t)"
   if live "$bt"; then echo "$bt already live (pane $(roster_get "$bt" pane))"; return 0; fi
+  if idle_parked "$bt"; then parked_msg "$bt"; return 0; fi
   if ! wanted "$bt"; then echo "$bt not in $only_src: left down"; return 0; fi
   if [ "$dry" = 0 ] && ! live "$t"; then echo "no live $t: $bt not launched"; return 0; fi
   launch_desk "$bt" --split below --of "$t" --size 40
@@ -276,6 +304,7 @@ above() { # window top bottom: the top desk split above the bottom one (AUTH abo
   local w=$1 t=$2 b=$3
   [ "$dry" = 0 ] || echo "window $w: $t (above $b)"
   if live "$t"; then echo "$t already live (pane $(roster_get "$t" pane))"; return 0; fi
+  if idle_parked "$t"; then parked_msg "$t"; return 0; fi
   if ! wanted "$t"; then echo "$t not in $only_src: left down"; return 0; fi
   if [ "$dry" = 0 ] && ! live "$b"; then echo "no live $b: $t not launched"; return 0; fi
   launch_desk "$t" --split above --of "$b" --size 40
@@ -293,9 +322,9 @@ layout_csum() { # tmux's layout checksum (layout_checksum in layout-custom.c)
 tidy_deska() { # after a deskA repair: AUTH (40%) over ROUTE left, DECIDE full height right
   local wid want i cur W H lw rw ah rh body
   [ "$deska_launched" = 1 ] || return 0
-  # a desk the file or --only leaves out (and that is not live) means no 3-pane layout to tidy: the splits already
-  # put the desks that are there side by side
-  for d in ROUTE DECIDE AUTH; do wanted "$d" || live "$d" || return 0; done
+  # a desk the file or --only leaves out, or one idle-parked (and that is not live), means no 3-pane layout to tidy:
+  # the splits already put the desks that are there side by side
+  for d in ROUTE DECIDE AUTH; do up_ok "$d" || live "$d" || return 0; done
   if [ "$dry" = 1 ]; then echo "window deskA: tidy layout AUTH over ROUTE | DECIDE (after a launch)"; return 0; fi
   for d in ROUTE DECIDE AUTH; do live "$d" || return 0; done
   wid=$(tm display-message -p -t "$(roster_get ROUTE pane)" '#{window_id}')
@@ -318,7 +347,7 @@ tidy_deska() { # after a deskA repair: AUTH (40%) over ROUTE left, DECIDE full h
 tidy_deskb() { # after a deskB launch: WATCH (and its status pane, if any) left | LEARN over BROWSE (40%) right
   local wid want=() n i cur W H lw rw bh lh sp sh wh left right body
   [ "$deskb_launched" = 1 ] || return 0
-  for d in WATCH LEARN BROWSE; do wanted "$d" || live "$d" || return 0; done # as in tidy_deska
+  for d in WATCH LEARN BROWSE; do up_ok "$d" || live "$d" || return 0; done # as in tidy_deska
   if [ "$dry" = 1 ]; then echo "window deskB: tidy layout WATCH | LEARN over BROWSE (after a launch)"; return 0; fi
   for d in WATCH LEARN BROWSE; do live "$d" || return 0; done
   wid=$(tm display-message -p -t "$(roster_get WATCH pane)" '#{window_id}')
@@ -369,8 +398,9 @@ status_pane() { # the WATCH window's non-LLM pane: `fleet watch status`, split u
 }
 
 live_nudge() { # issue #134: the non-LLM watcher that sends WATCH a LIVE-CALL message + wake per new live transcript
-  # issue #143: not for a WATCH the file or --only leaves out (and that is not live), nor with wake = event (a timer nudge)
-  wanted WATCH || live WATCH || return 0
+  # issue #143: not for a WATCH the file or --only leaves out or that idle_park parked (and that is not live), nor with
+  # wake = event (a timer nudge)
+  up_ok WATCH || live WATCH || return 0
   [ "$(role_val watch wake)" != event ] || { echo "WATCH wake is event (roles.toml): live-nudge watcher not started"; return 0; }
   live WATCH || [ "$dry" = 1 ] || { echo "no live WATCH desk: live-nudge watcher not started"; return 0; }
   if [ "$dry" = 1 ]; then printf 'would run: %q watch live-nudge ensure\n' "$FLEET"; return 0; fi
@@ -421,4 +451,5 @@ active=
 slot deskA 0 ROUTE DECIDE AUTH
 slot deskB 1 WATCH LEARN BROWSE
 [ -z "$active" ] || tm select-window -t "$active" 2>/dev/null || true
-[ "$dry" = 1 ] || echo "OK desks up: deskA AUTH=$(roster_get AUTH pane) / ROUTE=$(roster_get ROUTE pane) | DECIDE=$(roster_get DECIDE pane), deskB WATCH=$(roster_get WATCH pane) | LEARN=$(roster_get LEARN pane) / BROWSE=$(roster_get BROWSE pane)"
+pn() { if idle_parked "$1"; then printf parked; else roster_get "$1" pane; fi; } # an idle-parked desk's pane id is stale
+[ "$dry" = 1 ] || echo "OK desks up: deskA AUTH=$(pn AUTH) / ROUTE=$(pn ROUTE) | DECIDE=$(pn DECIDE), deskB WATCH=$(pn WATCH) | LEARN=$(pn LEARN) / BROWSE=$(pn BROWSE)"

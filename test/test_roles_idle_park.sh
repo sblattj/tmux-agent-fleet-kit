@@ -126,6 +126,10 @@ chmod +x "$T/fakefleet"
 export FLEET_BIN=$T/fakefleet
 out=$("$LC" reopen AUTH --for-message 2>&1); rc=$?
 eq "reopen AUTH --for-message exits 0 (no role refusal for a desk)" 0 "$rc"
+# a desk reopens through fleet desks up (its own desk window; test_roles_parked_desks.sh proves the placement). This
+# fake fleet launches nothing, so reopen falls back to the plain launch with a WARN: both calls are checked here
+eq "reopen AUTH first asks fleet desks up to resume it in its window" "desks up --only AUTH --reopen AUTH --cli claude --dir $W --resume" "$(head -1 "$T/fake.log")"
+t "reopen AUTH warns when desks up brought no pane back" has "$out" "WARN fleet desks up did not bring AUTH back into its desk window"
 eq "reopen AUTH resumes its session as role auth with its roster model" "launch --cli claude --model sonnet --role auth --dir $W --keep-tools all AUTH resume $(uid 81)" "$(tail -1 "$T/fake.log")"
 eq "reopen AUTH flips the roster status to live" live "$(jq -r .AUTH.status "$FLEET_STATE/roster.json")"
 unset FLEET_BIN

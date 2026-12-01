@@ -72,6 +72,33 @@ t "broken file: the launch still succeeds with opus" has "$OUT" '--model opus'
 t "broken file: the roles warning is on stderr" has "$ERR" 'roles.toml'
 t "broken file: the kit notice still shows" has "$ERR" 'kit default'
 
+printf '\377\376[model]\nworker = "sonnet"\n' > "$FILE"  # not UTF-8: a bad file like any other (warn, kit defaults)
+t "non-UTF-8 file: fleet roles get gives the kit default" bash -c 'test "$(python3 "$1/lib/fleet_roles.py" get model worker --cli claude --source 2>/dev/null)" = "opus	kit"' _ "$HERE/.."
+dry claude W1 prompt "$T/prompt.txt"; rc=$?
+t "non-UTF-8 file: the launch still succeeds" test "$rc" = 0
+t "non-UTF-8 file: a claude lane gets --model opus" has "$OUT" '--model opus'
+t "non-UTF-8 file: the roles warning is on stderr" has "$ERR" "can't read"
+dry codex C1 prompt "$T/prompt.txt"
+t "non-UTF-8 file: a codex lane still gets no -m" hasnt "$OUT" ' -m '
+# the same with a valid file: a python3 shim makes only `fleet_roles.py get model` fail (exit 3), then print nothing (exit 0)
+printf '[model]\nworker = "sonnet"\n' > "$FILE"
+REALPY=$(command -v python3)
+mkdir -p "$T/shim"
+for mode in fail silent; do
+  cat > "$T/shim/python3" <<SHIM
+#!/usr/bin/env bash
+case " \$* " in *fleet_roles.py\ get\ model\ *) [ $mode = fail ] && exit 3; exit 0 ;; esac
+exec "$REALPY" "\$@"
+SHIM
+  chmod +x "$T/shim/python3"
+  PATH="$T/shim:$PATH" dry claude W1 prompt "$T/prompt.txt"; rc=$?
+  t "valid file, resolver $mode: the launch still succeeds" test "$rc" = 0
+  t "valid file, resolver $mode: a claude lane falls back to --model opus" has "$OUT" '--model opus'
+  t "valid file, resolver $mode: stderr says so" has "$ERR" 'falling back to opus'
+done
+dry claude W1 prompt "$T/prompt.txt"
+t "valid file, no shim (control): the file's sonnet" has "$OUT" '--model sonnet'
+
 # ---- cost_tag
 printf 'cost_tag = "acme-ops"\n' > "$FILE"
 dry claude --role route R1 prompt "$T/prompt.txt"
@@ -83,8 +110,8 @@ dry claude --role route --env 'OTEL_RESOURCE_ATTRIBUTES=a=b' R1 prompt "$T/promp
 t "an --env OTEL value is comma-joined, and not overridden by a later line" otel_is "$OUT" 'a=b,fleet.cost_tag=acme-ops'
 
 dry claude W1 prompt "$T/prompt.txt"
-t "worker + file cost_tag, no goal tag: no FLEET_COST_TAG" hasnt "$OUT" 'FLEET_COST_TAG'
-t "worker + file cost_tag, no goal tag: no OTEL attribute" hasnt "$OUT" 'OTEL_RESOURCE_ATTRIBUTES'
+t "worker + file cost_tag, no goal tag: no FLEET_COST_TAG" hasnt "$OUT" 'export FLEET_COST_TAG'
+t "worker + file cost_tag, no goal tag: no OTEL attribute" hasnt "$OUT" 'export OTEL_RESOURCE_ATTRIBUTES'
 
 mkgoal() { # file [costTag]: a valid goal file and its condition text in $T/cond-<base>.txt
   "$GOALBIN" new "$1" --goal "ship the widget" >/dev/null
@@ -97,21 +124,36 @@ dry claude G1 goal "$T/cond-g-tag.json.txt"
 t "worker in goal mode: the goal file's costTag is exported" bash -c 'printf "%s\n" "$1" | grep -qx "export FLEET_COST_TAG=widget-team"' _ "$OUT"
 t "worker in goal mode: the OTEL attribute carries it, not the file's" bash -c 'printf "%s\n" "$1" | grep -qx "export OTEL_RESOURCE_ATTRIBUTES=fleet.cost_tag=widget-team"' _ "$OUT"
 dry claude G1 goal "$T/cond-g-none.json.txt"
-t "worker in goal mode, goal has no costTag: no tag even with the file's cost_tag" hasnt "$OUT" 'FLEET_COST_TAG'
+t "worker in goal mode, goal has no costTag: no tag even with the file's cost_tag" hasnt "$OUT" 'export FLEET_COST_TAG'
 dry claude --cost-tag flag-tag G1 goal "$T/cond-g-tag.json.txt"
 t "--cost-tag beats the goal file's costTag" bash -c 'printf "%s\n" "$1" | grep -qx "export FLEET_COST_TAG=flag-tag"' _ "$OUT"
 dry claude --cost-tag flag-tag --role route R1 prompt "$T/prompt.txt"
 t "--cost-tag beats the file's cost_tag" bash -c 'printf "%s\n" "$1" | grep -qx "export FLEET_COST_TAG=flag-tag"' _ "$OUT"
 rm -f "$T/g-tag.json"
 dry claude G1 goal "$T/cond-g-tag.json.txt"; rc=$?
-t "a missing goal file is no tag and no failure" bash -c 'test "$2" = 0 && ! printf "%s" "$1" | grep -q FLEET_COST_TAG' _ "$OUT" "$rc"
+t "a missing goal file is no tag and no failure" bash -c 'test "$2" = 0 && ! printf "%s" "$1" | grep -q "export FLEET_COST_TAG"' _ "$OUT" "$rc"
 dry claude --cost-tag 'two words' W1 prompt "$T/prompt.txt"
 t "--cost-tag with a space is refused" has "$OUT$ERR" 'cost-tag'
 
 export FLEET_ROLES_FILE=$NOFILE
 dry claude --role route R1 prompt "$T/prompt.txt"
-t "no file, no flag: a desk role gets no FLEET_COST_TAG" hasnt "$OUT" 'FLEET_COST_TAG'
-t "no file, no flag: no OTEL attribute" hasnt "$OUT" 'OTEL_RESOURCE_ATTRIBUTES'
+t "no file, no flag: a desk role gets no FLEET_COST_TAG" hasnt "$OUT" 'export FLEET_COST_TAG'
+t "no file, no flag: no OTEL attribute" hasnt "$OUT" 'export OTEL_RESOURCE_ATTRIBUTES'
+
+# item 3: a tagged launching shell (a desk with its own cost_tag) never doubles fleet.cost_tag
+one_tag() { # script-text: the OTEL export holds exactly one fleet.cost_tag= entry
+  [ "$(printf '%s\n' "$1" | grep '^export OTEL_RESOURCE_ATTRIBUTES=' | tail -1 | grep -o 'fleet\.cost_tag=' | wc -l | tr -d ' ')" = 1 ]
+}
+OTEL_RESOURCE_ATTRIBUTES='service.name=acme,fleet.cost_tag=acme-ops' FLEET_COST_TAG=acme-ops dry claude --cost-tag widget-1 W1 prompt "$T/prompt.txt"
+t "tagged shell + --cost-tag: the parent's fleet.cost_tag is replaced" otel_is "$OUT" 'service.name=acme,fleet.cost_tag=widget-1'
+t "tagged shell + --cost-tag: exactly one fleet.cost_tag" one_tag "$OUT"
+t "tagged shell + --cost-tag: FLEET_COST_TAG is the lane's own" bash -c 'printf "%s\n" "$1" | grep -qx "export FLEET_COST_TAG=widget-1"' _ "$OUT"
+OTEL_RESOURCE_ATTRIBUTES='fleet.cost_tag=acme-ops' dry claude --cost-tag widget-1 W1 prompt "$T/prompt.txt"
+t "a tag-only parent value: just the lane's tag" otel_is "$OUT" 'fleet.cost_tag=widget-1'
+OTEL_RESOURCE_ATTRIBUTES='a=b,fleet.cost_tag=acme-ops,fleet.cost_tag_extra=x' dry claude --cost-tag widget-1 W1 prompt "$T/prompt.txt"
+t "a tag in the middle goes, a look-alike key stays" otel_is "$OUT" 'a=b,fleet.cost_tag_extra=x,fleet.cost_tag=widget-1'
+dry claude --cost-tag widget-1 --env 'OTEL_RESOURCE_ATTRIBUTES=a=b,fleet.cost_tag=acme-ops' W1 prompt "$T/prompt.txt"
+t "an --env OTEL value with a tag: replaced, not doubled" otel_is "$OUT" 'a=b,fleet.cost_tag=widget-1'
 
 # ---- fleet-goal validate accepts an optional string costTag
 mkgoal "$T/g-ok.json" widget-team
@@ -132,6 +174,15 @@ for i in $(seq 40); do [ -s "$FLEET_STATE/stub-claude.env" ] && break; sleep 0.2
 t "the lane's real env has FLEET_COST_TAG" grep -qx 'FLEET_COST_TAG=acme-ops' "$FLEET_STATE/stub-claude.env"
 t "the lane's real env has the OTEL attribute" grep -qx 'OTEL_RESOURCE_ATTRIBUTES=fleet.cost_tag=acme-ops' "$FLEET_STATE/stub-claude.env"
 export FLEET_ROLES_FILE=$NOFILE
+tmux -L "$FLEET_TMUX_SOCKET" set-environment -g OTEL_RESOURCE_ATTRIBUTES 'service.name=acme,fleet.cost_tag=acme-ops'
+tmux -L "$FLEET_TMUX_SOCKET" set-environment -g FLEET_COST_TAG acme-ops
+rm -f "$FLEET_STATE/stub-claude.env"
+OTEL_RESOURCE_ATTRIBUTES='service.name=acme,fleet.cost_tag=acme-ops' FLEET_COST_TAG=acme-ops \
+  "$FLEET" launch --no-proof --cli claude --dir "$T" --role route R3 prompt "$T/prompt.txt" >/dev/null 2>&1
+for i in $(seq 40); do [ -s "$FLEET_STATE/stub-claude.env" ] && break; sleep 0.25; done
+t "untagged lane from a tagged env: its env really reached the stub" grep -q '^FLEET_NAME=R3$' "$FLEET_STATE/stub-claude.env"
+t "untagged lane from a tagged env: no inherited FLEET_COST_TAG" bash -c '! grep -q "^FLEET_COST_TAG=" "$1"' _ "$FLEET_STATE/stub-claude.env"
+t "untagged lane from a tagged env: the parent's fleet.cost_tag is stripped, the rest kept" grep -qx 'OTEL_RESOURCE_ATTRIBUTES=service.name=acme' "$FLEET_STATE/stub-claude.env"
 dry claude --role route R2 resume "$UUID"
 t "a resume with no other source keeps the stored costTag" bash -c 'printf "%s\n" "$1" | grep -qx "export FLEET_COST_TAG=acme-ops"' _ "$OUT"
 

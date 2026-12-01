@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # fleet-lifecycle: tick / park / reopen / cleanup / handoff for fleet lanes. `fleet` dispatches here.
 #
-#   fleet tick [--json] [--no-hooks]  read-only table: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION; running
-#                                     side runs as "  -> S1 ..." lines under their lane (ORPHAN when it is parked/gone)
+#   fleet tick [--json] [--no-hooks]  table: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION; running
+#                                     side runs as "  -> S1 ..." lines under their lane (ORPHAN when it is parked/gone).
+#                                     Read-only with no roles.toml; with one, the wake and register_renew hooks run
+#                                     after the table (they send WAKE messages and run the renew command; issue #143),
+#                                     and --no-hooks skips them
 #   fleet park NAME [--no-compact] [--keep-sides] [--force]   type /compact and wait for the CLI's own compact record in the transcript,
 #                                     then stop the CLI, kill its pane, roster status=parked + resume command;
 #                                     an unconfirmed compact refuses to park (--no-compact skips the compact);
@@ -11,7 +14,11 @@
 #                                     whose PR waits on us ($FLEET_STATE/pr-loops.json, issue #115) is refused
 #                                     unless --force (restore passes it: its park is followed by a reopen)
 #   fleet reopen NAME [--fresh] [--no-proof]   parked/done lane back: resume the same id, or --fresh from handoff/NAME.md;
-#                                     --no-proof is passed to fleet launch (tests with stub CLIs)
+#                                     --no-proof is passed to fleet launch (tests with stub CLIs). A standing desk
+#                                     (ROUTE DECIDE AUTH WATCH LEARN BROWSE under its own name) comes back through
+#                                     `fleet desks up --only NAME --reopen NAME [--resume]`, into its own window
+#                                     (deskA/deskB) and place; when that brings no new pane (its window partner is down)
+#                                     it warns and falls back to the plain launch, a window of its own (issue #143)
 #   fleet cleanup [--apply] [--kill-orphans]   dry run by default; --apply archives the roster, parks, marks, and
 #                                     forgets (7) STALE rows: parked/done workers, pane gone, goal stopped/achieved/none,
 #                                     silent over FLEET_STALE_SECS (default 86400); desks and other roles never
@@ -21,7 +28,9 @@
 #                                     desk resumes its own session id; one with no session starts fresh on its
 #                                     handoff), then each live worker whose goal is active and whose pane is
 #                                     dead is parked and reopened on its own session id. Parked, achieved, stopped and
-#                                     live lanes are left alone; a live pane whose recorded pid is gone is only
+#                                     live lanes are left alone, and so are a desk parked by roles.toml idle_park (a
+#                                     message reopens it) and a desk the roles.toml desks list leaves out (issue #143,
+#                                     plan skip); a live pane whose recorded pid is gone is only
 #                                     reported. Idempotent (a roster restorePending marker finishes a half-done lane on
 #                                     a rerun); --dry-run prints the plan and writes nothing; ends with fleet ls;
 #                                     --no-proof goes to desks up and each reopen (tests with stub CLIs)
@@ -37,6 +46,8 @@
 # held one (fleet browse sweep: records move to BROWSE's reap list; never closes a tab), a WARN line when
 # N > FLEET_TAB_WARN, and `chrome tabs: unavailable` when Chrome can't be read. Before it, `WARN desks down: deskA (ROUTE
 # dead, DECIDE missing); run fleet desks up` when a desk of deskA or deskB has a dead or missing pane. --json output is unchanged.
+# With a roles.toml (issue #143) a desk its desks list leaves out, and a parked desk whose role has idle_park set (not
+# off), are down on purpose and not counted; a parked desk with no idle_park still counts as missing.
 # Then one `STALE mesh <lane> pid N: <why>` line per fleet-mesh server of this kit running older code than lib/fleet_mesh.py
 # on disk (issue #31; FLEET_TICK_NO_MESH_SCAN=1 skips the ps scan).
 # After the table, roles.toml hooks (issue #143, lib/fleet_tick_hooks.py; none without a file): `WAKE NAME (cron:30m, idle 41m)`,
@@ -619,6 +630,29 @@ def desk_idle_park_secs(role):
         return None
 
 
+def roles_file_desks():
+    """Issue #143: the roles.toml desks list (upper-case names) when the file sets one, else None (no file, no
+    desks line, a file that fails its check, any error: every desk counts, today's behavior)."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return None
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_roles
+        v, src = fleet_roles.resolve("desks")
+        return set(str(d).upper() for d in v) if src == "file" and v else None
+    except Exception:
+        return None
+
+
+def desk_parked_by_design(e):
+    """Issue #143: a desk row that is parked (roster status parked) while roles.toml sets idle_park for its role, so
+    it is down on purpose and a message reopens it. A parked desk with no idle_park is not."""
+    e = e if isinstance(e, dict) else {}
+    return e.get("status") == "parked" and desk_idle_park_secs(e.get("role") or "") is not None
+
+
 def facts(name, e, act):
     pane = e.get("pane") or ""
     alive = pane in act
@@ -747,10 +781,14 @@ def desks_line(r):
     rc, out = tm("list-panes", "-a", "-F", "#{pane_id} #{pane_dead}")
     live = set(ln.split()[0] for ln in (out.splitlines() if rc == 0 else []) if ln.endswith(" 0"))
     bad = []
+    fdesks = roles_file_desks()
     for win, desks in (("deskA", ("ROUTE", "DECIDE", "AUTH")), ("deskB", ("WATCH", "LEARN", "BROWSE"))):
         why = []
         for d in desks:
             e = r.get(d) if isinstance(r.get(d), dict) else None
+            # issue #143: a desk roles.toml leaves out of desks, or one idle-parked by roles.toml idle_park, is down on purpose
+            if (fdesks is not None and d not in fdesks) or desk_parked_by_design(e):
+                continue
             pane = (e or {}).get("pane") or ""
             if not pane or (e or {}).get("status") in ("parked", "done"):
                 why.append("%s missing" % d)
@@ -1262,6 +1300,7 @@ def cmd_restoreplan(args):
     rc, out = tm("list-panes", "-a", "-F", "#{pane_id} #{pane_dead}")
     act = {l.split()[0] for l in out.splitlines() if l.split()[1:] == ["0"]}  # remain-on-exit keeps dead panes listed
     ends = last_exit_lines()
+    fdesks = roles_file_desks()
     for name in sorted(r):
         e = r[name] or {}
         pane = e.get("pane") or ""
@@ -1279,6 +1318,10 @@ def cmd_restoreplan(args):
         elif role in DESK_ROLES:
             if alive:
                 action, why = "skip", "desk live"
+            elif fdesks is not None and name.upper() not in fdesks:  # issue #143: the file runs fewer desks
+                action, why = "skip", "not in roles.toml desks"
+            elif desk_parked_by_design(e):  # issue #143: desks up leaves it parked too
+                action, why = "skip", "desk parked (roles.toml idle_park); a message reopens it"
             else:
                 action, why = "desk", "desk pane dead"
         elif alive:
@@ -1441,6 +1484,39 @@ sys.exit(1)
 PYM
 }
 
+reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when fleet desks up brought desk NAME back into its
+  # own window (deskA/deskB, the place fleet desks up gives it), 1 when the caller should fall back to a plain launch
+  # (issue #143: a plain `fleet launch NAME resume SID` opens a stray window). Only the six standing desks under their
+  # own names. --resume resumes the roster session id (a claude desk whose transcript is gone starts fresh on its
+  # brief, as in fleet restore); --fresh starts on $STATE/handoff/NAME.md with the roster model. A desks up that
+  # fails, or exits 0 without a new live pane for NAME (its window partner is down: `no live ROUTE: AUTH not
+  # launched`), falls back with a WARN.
+  local name=$1 role=$2 fresh=$3 cli=$4 dir=$5 model=$6 np=$7 fb=$8 old new file rc=0
+  case $name:$role in ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse) ;; *) return 1 ;; esac
+  old=$(roster_get "$name" pane)
+  set -- desks up --only "$name" --reopen "$name" --cli "${cli:-claude}" --dir "$dir"
+  if [ "$fresh" = 1 ]; then
+    file=$STATE/handoff/$name.md
+    [ -s "$file" ] || cmd_handoff "$name" >/dev/null
+    [ -s "$file" ] || die "no handoff for $name"
+    set -- "$@" --handoff "$STATE/handoff"
+    [ -z "$model" ] || set -- "$@" --model "$model"   # keep the lane's model, as the plain launch below does
+  else
+    set -- "$@" --resume
+  fi
+  [ -z "$np" ] || set -- "$@" "$np"
+  FLEET_ROLE= "$fb" "$@" || rc=$?  # the reopen guard in cmd_reopen already passed; fleet desks has a role guard
+  new=$(roster_get "$name" pane)
+  if [ -n "$new" ] && [ "$new" != "$old" ] && pane_alive "$new"; then
+    # it launched: a failure after that (the launch proof) fails the reopen as a failed plain launch would
+    [ "$rc" = 0 ] || die "fleet desks up reopened $name in pane $new but exited rc=$rc"
+    return 0
+  fi
+  echo "WARN fleet desks up did not bring $name back into its desk window (rc=$rc); launching it on its own" >&2
+  flog "$name reopen: desks up rc=$rc gave no new pane; plain launch"
+  return 1
+}
+
 cmd_reopen() {
   local name= fresh=0 cli role dir sid status fb file model keep formsg=0 noproof=
   while [ $# -gt 0 ]; do
@@ -1499,6 +1575,11 @@ cmd_reopen() {
   fi
   fb=${FLEET_BIN:-$HERE/fleet}
   [ -n "$dir" ] || die "lane $name has no dir in the roster"
+  if reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb"; then
+    roster_merge "$name" '{"status":"live","parkedAt":null}'
+    flog "$name reopened fresh=$fresh (fleet desks up, its desk window)"
+    return 0
+  fi
   if [ "$fresh" = 1 ]; then
     file=$STATE/handoff/$name.md
     [ -s "$file" ] || cmd_handoff "$name" >/dev/null

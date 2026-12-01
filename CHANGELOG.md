@@ -10,6 +10,8 @@ Each box can tune its desks and lanes in one file, `~/.config/fleet/roles.toml`,
 
 ### Fixed
 
+- A desk parked under its `idle_park` stays parked by design: `fleet tick` no longer reports it (or a desk the file leaves out) in `WARN desks down`, `fleet desks up` and `fleet restore` leave it down instead of starting a second copy, and reopening it (by hand or by a message) brings it back into its own desk window through `fleet desks up --only D --reopen D`. AUTH's `expiry` wake reaches a parked AUTH, since the message reopens it. (#143)
+- The roles.toml hooks take a lock, so two ticks at once never send a wake twice, and the probe's own `fleet tick --json` passes `--no-hooks`. A lane carries only its own cost tag, never one inherited from a tagged desk's shell. A claude lane whose model lookup fails still launches on Opus, and a roles.toml that is not UTF-8 is treated as a bad file (warning, kit defaults) instead of crashing. (#143)
 - `fleet restore` passed ROUTE's model to every desk it started fresh. Each desk now keeps its own roster model, or its `roles.toml` model when it starts fresh. (#143)
 
 ## v0.37.0 (2026-12-01)

@@ -778,9 +778,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   name, role, status, cli, model, dir, pane, alive, goalState, session_id, action, reason, handoff, lastLog).
   Actions: `desk` (desk pane dead), `restore` (worker, status live, goal active, pane dead: park --no-compact then
   reopen on its own session id), `reopen` (status parked/done with `restorePending`), `clear` (live again, marker
-  dropped), `skip` (everything else; a live pane whose recorded pid is gone is a skip with a check-by-hand reason).
+  dropped), `skip` (everything else, including a desk outside roles.toml `desks` and a desk parked under its `idle_park`; a live pane whose recorded pid is gone is a skip with a check-by-hand reason).
 - Order: handoffs for dead desks (missing, or older than the Claude transcript), then `fleet desks up --resume --handoff
-  $FLEET_STATE/handoff --cli/--model/--dir` from ROUTE's row (a failure stops before any lane), then the lanes, each
+  $FLEET_STATE/handoff --cli/--dir` from ROUTE's row (no `--model`: each desk keeps its own, issue #143) (a failure stops before any lane), then the lanes, each
   park and reopen in its own process. Roster field `restorePending` (bool) is set before park, removed after reopen.
 - Ends with `fleet ls`; `OK restore done` and exit 0, or `FAIL restore incomplete: <names>` and exit 1. `--dry-run`
   writes nothing (no handoff, roster or log write). fleet.log: `restore done[ failed: ...]`.
@@ -791,7 +791,11 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `OK stopped NAME pane=%N (ended leftover pid P...)`, logs `stopped pane=%N leftover=P...`.
 
 ### fleet desks up (bin/fleet-desks)
-- `fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--no-proof] [--dry-run]`, role-guarded like launch.
+- `fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--no-proof] [--dry-run]`, role-guarded like launch.
+  A desk whose roster status is parked and whose role has roles.toml `idle_park` set is left down (`<D> parked (roles.toml
+  idle_park): a message reopens it`), with or without `--resume`; `--reopen D` lifts that for D only. `fleet reopen D` of a
+  desk runs `fleet desks up --only D --reopen D` (with `--resume`, or `--handoff` and the roster model under `--fresh`),
+  so the desk comes back into its own window; if that opens no pane, reopen falls back to a plain launch (issue #143).
   `--resume`: a dead desk with a roster session id (claude: transcript present) is launched `NAME resume SID --no-desks`
   with its roster cli and model and prints `NAME resumes its own session SID`; otherwise it prints `NAME has no session to
   resume; it starts a new one` and launches as usual.
@@ -1695,5 +1699,7 @@ fleet bootstrap ...                                                             
   verdict). `status --json` adds `wrongAccount` and `notes` (last 10 each); `status` text adds a `wrong account:`
   line when any sign-in has that verdict. `status` text lists only `open` ones as pending and adds `sign-ins marked: ...` to
   the anomalies line.
-- `fleet park` refuses a standing desk (roster role route, decide, watch, learn or auth): `FAIL <NAME> is a standing
-  desk (role R) and is never parked; to retire it: fleet handoff <NAME>, then fleet stop <NAME>`, exit 1.
+- `fleet park` refuses a standing desk (roster role route or decide; watch, learn, auth or browse unless roles.toml sets
+  `idle_park` for the role, issue #143): `FAIL <NAME> is a standing desk (role R) and is never parked; to retire it:
+  fleet handoff <NAME>, then fleet stop <NAME>` (plus ` (set idle_park in roles.toml to let it idle-park)` for the
+  last four), exit 1.

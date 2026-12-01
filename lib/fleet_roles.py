@@ -271,7 +271,7 @@ def load(warn=True):
             text = f.read()
     except FileNotFoundError:
         return {}, p, None
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:  # not UTF-8 is a bad file too: warn, kit defaults
         err = "can't read: %s" % e
     else:
         try:
@@ -354,7 +354,7 @@ def check():
             validate(parse(f.read()))
     except RolesError as e:
         return False, ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why)]
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         return False, ["%s: can't read: %s" % (p, e)]
     return True, ["%s: valid" % p]
 

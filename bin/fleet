@@ -25,7 +25,7 @@
 #   fleet roles show|get|check|path                     the box's per-role settings, roles.toml (lib/fleet_roles.py, #143)
 #   fleet desks status   each desk live/down + WATCH/LEARN auto (any role)
 #   (desks up --model: the default comes from roles.toml [model], then opus)
-#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--no-proof] [--dry-run]
+#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--reopen D] [--no-proof] [--dry-run]
 #                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
 #   fleet tick|park|reopen|cleanup|handoff|forget|restore ...   lifecycle, handled by bin/fleet-lifecycle
 #                                                       (fleet restore [--dry-run]: a fleet back after a mass death)
@@ -86,8 +86,9 @@
 #
 # launch opts:
 #   --cli claude|codex|opencode|kiro|agy  which CLI (default claude; agy = Antigravity CLI)
-#   --model M                     model (claude default: roles.toml [model] for the role, then opus; others: the CLI default)
-#   --cost-tag T                  FLEET_COST_TAG and OTEL fleet.cost_tag (else a goal-mode worker's goal costTag, else roles.toml cost_tag)
+#   --model M                     model (claude default: roles.toml [model] for the role, then opus, also when that lookup fails; others: the CLI default)
+#   --cost-tag T                  FLEET_COST_TAG and OTEL fleet.cost_tag (else a goal-mode worker's goal costTag, else roles.toml cost_tag);
+#                                 only the lane's own: an inherited FLEET_COST_TAG or fleet.cost_tag is dropped, never doubled
 #   --dir D                       working dir (default $FLEET_DIR, else $PWD)
 #   --split right|left|above|below --of NAME
 #                                 open as a pane on that side of NAME's pane instead of a new window
@@ -148,6 +149,7 @@
 set -euo pipefail
 
 SKIPVAR=CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS
+COST_TAG_SED='s/(^|,)fleet\.cost_tag=[^,]*//g; s/^,//'  # issue #143: drop fleet.cost_tag=... from an OTEL list
 STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH"
 
 SESSION=${FLEET_TMUX_SESSION:-fleet}
@@ -373,11 +375,16 @@ cmd_launch() {
   dir=$(cd "$dir" && pwd -P)
   # issue #143: --model beats roles.toml [model], which beats the kit default (opus, claude only)
   if [ -z "$model" ]; then
-    local mrow msrc
-    mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" --source || true)
+    local mrow msrc mrc=0
+    mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" --source) || mrc=$?
+    [ "$mrc" = 0 ] || mrow=
     model=${mrow%%$'\t'*}; msrc=
     case $mrow in *$'\t'*) msrc=${mrow#*$'\t'} ;; esac
-    if [ -n "$model" ] && [ "$cli" = claude ] && [ "$msrc" = kit ]; then
+    if [ -z "$model" ] && [ "$cli" = claude ]; then # the resolver failed or printed nothing: never launch claude bare
+      printf 'fleet: could not resolve the model for role %s from roles.toml (fleet roles get exit %s); falling back to opus\n' \
+        "$role" "$mrc" >&2
+      model=opus
+    elif [ -n "$model" ] && [ "$cli" = claude ] && [ "$msrc" = kit ]; then
       printf 'fleet: model %s is the kit default for role %s (set [model] in roles.toml: %s)\n' "$model" "$role" \
         "$(python3 "$ROOT/lib/fleet_roles.py" path)" >&2
     fi
@@ -690,12 +697,22 @@ export GH_BROWSER=$q_bg"
 export ${CAK[$i]}=$(printf '%q' "${CAV[$i]}")"; done
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do userexp="$userexp
 export ${ENVK[$i]}=$(printf '%q' "${ENVV[$i]}")"; done
-  if [ -n "$costtag" ]; then # issue #143: FLEET_COST_TAG, and fleet.cost_tag joined onto any OTEL attributes the lane has
+  # issue #143: a lane's cost tag is only its own. A tagged launching shell (a desk with a cost_tag launching a worker)
+  # must not pass its fleet.cost_tag down: with a tag, the parent's entry is dropped before the lane's is appended (one
+  # fleet.cost_tag, never two); without one, the script drops an inherited FLEET_COST_TAG and fleet.cost_tag at run time
+  # (the lane's env comes from the tmux server, not this shell), before any --env line, which still wins.
+  if [ -n "$costtag" ]; then # FLEET_COST_TAG, and fleet.cost_tag joined onto any OTEL attributes the lane has
     local otel=${OTEL_RESOURCE_ATTRIBUTES:-}
     for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != OTEL_RESOURCE_ATTRIBUTES ] || otel=${ENVV[$i]}; done
+    otel=$(printf '%s' "$otel" | sed -E "$COST_TAG_SED")
     userexp="$userexp
 export FLEET_COST_TAG=$(printf '%q' "$costtag")
 export OTEL_RESOURCE_ATTRIBUTES=$(printf '%q' "${otel:+$otel,}fleet.cost_tag=$costtag")"
+  else
+    userexp="
+unset FLEET_COST_TAG
+[ -z \"\${OTEL_RESOURCE_ATTRIBUTES:-}\" ] || OTEL_RESOURCE_ATTRIBUTES=\$(printf '%s' \"\$OTEL_RESOURCE_ATTRIBUTES\" | sed -E '$COST_TAG_SED')
+[ -n \"\${OTEL_RESOURCE_ATTRIBUTES:-}\" ] || unset OTEL_RESOURCE_ATTRIBUTES$userexp"
   fi
   local body
   body=$(cat <<EOF

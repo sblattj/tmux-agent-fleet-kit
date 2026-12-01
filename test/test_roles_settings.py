@@ -129,6 +129,18 @@ class TestRolesSettings(unittest.TestCase):
         self.assertIn("line 4: key idle_park.route", p.stderr)
         self.assertIn("using the kit defaults", p.stderr)
 
+    def test_a_file_that_is_not_utf8_is_a_bad_file_not_a_crash(self):
+        with open(self.file, "wb") as f:
+            f.write(b'[model]\nworker = "sonnet"\ncost_tag = "acme\xff"\n')
+        p = self.run_("roles", "get", "model", "worker", "--source")
+        self.assertEqual((p.returncode, p.stdout), (0, "opus\tkit\n"), p.stderr)
+        self.assertIn("can't read", p.stderr)
+        self.assertIn("using the kit defaults", p.stderr)
+        p = self.run_("roles", "check")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("%s: can't read" % self.file, p.stdout)
+        self.assertNotIn("Traceback", p.stderr)
+
     def test_doctor_roles_validates_and_prints_the_resolved_table(self):
         self.write(GOOD)
         p = self.run_("doctor", "roles")

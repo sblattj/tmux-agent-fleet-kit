@@ -10,7 +10,8 @@ Nothing wakes a lane while ROUTE is not ticking.
                  (last wakes: $FLEET_STATE/wake.json {NAME: iso}). Idle = the lane's `lastActive` from
                  bin/fleet-lifecycle facts() (newest of the roster lastActive, tmux pane activity, claude busy time),
                  the same number the tick table prints as LAST-ACTIVE; 0 (never) counts as idle.
-  wake expiry    auth only. At most once an hour (wake.json "_expiry_checked") `fleet auth renew --events` runs
+  wake expiry    auth only; a live AUTH (pane alive), else a parked one: the mesh send reopens a parked lane on
+                 delivery (lib/fleet_mesh.py deliver), so idle_park.auth pairs with wake.auth = "expiry". At most once an hour (wake.json "_expiry_checked") `fleet auth renew --events` runs
                  in a subprocess (timeout 60 s); each event line is a git-host token near its renew window. AUTH is
                  woken once per due-token set (wake.json "_expiry_set" holds the refs last announced; an empty
                  result clears it). With no git-host entries the command prints nothing and nothing happens.
@@ -20,6 +21,9 @@ Nothing wakes a lane while ROUTE is not ticking.
                  $FLEET_STATE/logs/register-renew.log). A failure or a timeout is recorded (rc 124 on timeout) and
                  reported, and never fails the tick.
 
+Two ticks at once: the hooks hold an exclusive non-blocking flock on $FLEET_STATE/tick-hooks.lock; a tick that finds it
+held skips the hooks quietly (its table still prints), so a wake is never sent twice and register_renew never runs twice.
+
 No roles.toml (or one that fails `fleet roles check`, or one with none of these settings) means nothing runs, nothing
 prints and no state file is written. Clock: FLEET_NOW (epoch seconds), as bin/fleet-lifecycle.
 
@@ -28,6 +32,7 @@ FLEET_TICK_HOOKS_RENEW (an executable replacing `fleet_auth.py renew --events`),
 and FLEET_REGISTER_RENEW_TIMEOUT (seconds; roles.toml durations start at 1m).
 """
 import calendar
+import fcntl
 import json
 import os
 import signal
@@ -45,6 +50,7 @@ EXPIRY_TEXT = ("WAKE (roles.toml wake expiry): %d git-host token(s) near their r
 EXPIRY_EVERY = 3600
 EXPIRY_TIMEOUT = 60
 SEND_TIMEOUT = 30
+REOPEN_SEND_TIMEOUT = 240  # a send to a parked lane runs `fleet reopen --for-message` first, which the mesh bounds at 180 s
 RENEW_TIMEOUT = 60
 
 
@@ -135,11 +141,11 @@ def _run(argv_or_cmd, timeout, shell=False, stdin_text=None, out_file=None):
             sink.close()
 
 
-def _send(frm, to, text):
+def _send(frm, to, text, timeout=SEND_TIMEOUT):
     """(ok, detail): the mesh send, so the line lands in the inbox and wakes the pane (lib/fleet_mesh.py deliver)."""
     seam = os.environ.get("FLEET_TICK_HOOKS_SEND")
     argv = ([seam] if seam else [sys.executable, os.path.join(HERE, "fleet_mesh.py"), "send"]) + [frm, to, text]
-    rc, out = _run(argv, SEND_TIMEOUT)
+    rc, out = _run(argv, timeout)
     return rc == 0, "rc=%d" % rc
 
 
@@ -174,7 +180,10 @@ def _cron_wakes(lanes, settings, now, wake, emit):
 # ---- wake expiry (auth) ----------------------------------------------------------------------------------------
 
 def _expiry_wake(lanes, settings, now, wake, emit):
-    auth = [f for f in lanes if f.get("role") == "auth" and f.get("status") == "live" and f.get("paneAlive")]
+    # a live AUTH first; else a parked one, which the mesh send reopens (deliver -> reopen --for-message). A stopped
+    # AUTH (live row, pane gone) is left alone, as the cron wakes leave it.
+    auth = ([f for f in lanes if f.get("role") == "auth" and f.get("status") == "live" and f.get("paneAlive")]
+            + [f for f in lanes if f.get("role") == "auth" and f.get("status") == "parked"])
     if not auth:
         return
     v, _ = fleet_roles.resolve("wake", "auth", settings=settings)
@@ -206,7 +215,8 @@ def _expiry_wake(lanes, settings, now, wake, emit):
         _write_json(os.path.join(_state(), "wake.json"), wake)
         return
     name = auth[0]["name"]
-    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, EXPIRY_TEXT % len(refs))
+    timeout = REOPEN_SEND_TIMEOUT if auth[0].get("status") == "parked" else SEND_TIMEOUT
+    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, EXPIRY_TEXT % len(refs), timeout)
     if ok:
         wake["_expiry_set"] = refs
         _write_json(os.path.join(_state(), "wake.json"), wake)
@@ -260,13 +270,31 @@ def run(facts_fn, emit):
         conf = settings.get("register_renew")
         if not wants_wake and not conf:
             return
-        now = _now()
-        lanes = [f for f in facts_fn() if isinstance(f, dict)]
-        wake = _read_json(os.path.join(_state(), "wake.json"), {})
-        if wants_wake:
-            _cron_wakes(lanes, settings, now, wake, emit)
-            _expiry_wake(lanes, settings, now, wake, emit)
-        if conf:
-            _register_renew(lanes, conf, now, emit)
+        lock = _lock()
+        if lock is None:
+            return  # another tick is running the hooks right now
+        try:
+            now = _now()
+            lanes = [f for f in facts_fn() if isinstance(f, dict)]
+            wake = _read_json(os.path.join(_state(), "wake.json"), {})  # read under the lock
+            if wants_wake:
+                _cron_wakes(lanes, settings, now, wake, emit)
+                _expiry_wake(lanes, settings, now, wake, emit)
+            if conf:
+                _register_renew(lanes, conf, now, emit)
+        finally:
+            lock.close()  # closing the fd drops the flock
     except Exception as e:  # noqa: BLE001
         emit("WARN tick hooks: %s: %s" % (type(e).__name__, e))
+
+
+def _lock():
+    """The open lock file holding LOCK_EX on $FLEET_STATE/tick-hooks.lock, or None when another tick holds it."""
+    os.makedirs(_state(), exist_ok=True)
+    f = open(os.path.join(_state(), "tick-hooks.lock"), "a")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, IOError):
+        f.close()
+        return None
+    return f

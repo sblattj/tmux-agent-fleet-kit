@@ -991,10 +991,11 @@ def fyi(text, target="-"):
 # ---------------------------------------------------------------- stall park (Q105)
 
 def lane_activity():
-    """name -> {lastActive, status, paneAlive} from `fleet tick --json` (read-only); {} when it can't run."""
+    """name -> {lastActive, status, paneAlive} from `fleet tick --json --no-hooks` (read-only: --no-hooks leaves the
+    roles.toml tick hooks, which send wakes and run register_renew, to ROUTE's own tick); {} when it can't run."""
     fb = mesh.fleet_bin()
     try:
-        p = subprocess.run([fb, "tick", "--json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        p = subprocess.run([fb, "tick", "--json", "--no-hooks"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            universal_newlines=True, timeout=60)
         data = json.loads(p.stdout or "[]")
     except (OSError, ValueError, subprocess.TimeoutExpired):

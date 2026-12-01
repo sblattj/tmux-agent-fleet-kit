@@ -200,6 +200,81 @@ class TestExpiry(HookBase):
         self.assertEqual(self.sent(), [])
 
 
+    def test_parked_auth_gets_the_expiry_wake(self):
+        # roles.toml's own example pairs idle_park.auth with wake.auth = "expiry": a parked AUTH must still hear it
+        self.write_roles('[wake]\nauth = "expiry"\n[idle_park]\nauth = "15m"\n')
+        out = self.run_hooks([mk("auth", last_ago=7200, status="parked", alive=False)])
+        self.assertEqual(out, ["WAKE AUTH (expiry, 1 git-host token(s))"])
+        self.assertEqual([s.split("|")[1] for s in self.sent()], ["AUTH"])
+
+    def test_live_auth_is_preferred_over_a_parked_one(self):
+        lanes = [mk("auth", status="parked", alive=False, name="AUTH-OLD"), mk("auth", last_ago=60)]
+        self.run_hooks(lanes)
+        self.assertEqual([s.split("|")[1] for s in self.sent()], ["AUTH"])
+
+    def test_stopped_auth_is_still_skipped(self):
+        self.assertEqual(self.run_hooks([mk("auth", last_ago=60, alive=False)]), [])
+        self.assertEqual(self.renew_calls(), 0)
+
+
+class TestLock(HookBase):
+    """Two concurrent ticks must not double-send a wake or double-run register_renew."""
+
+    def test_held_lock_skips_the_hooks_quietly_then_runs_once_released(self):
+        import fcntl
+        self.write_roles('[wake]\nwatch = "cron:30m"\n')
+        lanes = [mk("watch", last_ago=3600)]
+        lk = open(os.path.join(self.state, "tick-hooks.lock"), "a")
+        self.addCleanup(lk.close)
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(self.run_hooks(lanes), [])
+        self.assertEqual(self.sent(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "wake.json")))
+        fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+        self.assertEqual(self.run_hooks(lanes), ["WAKE WATCH (cron:30m, idle 60m)"])
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_held_lock_skips_register_renew(self):
+        import fcntl
+        mark = os.path.join(self.td, "ran")
+        self.write_roles('[register_renew]\nevery = "30m"\nrun = "touch %s"\n' % mark)
+        lk = open(os.path.join(self.state, "tick-hooks.lock"), "a")
+        self.addCleanup(lk.close)
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(self.run_hooks([]), [])
+        self.assertFalse(os.path.exists(mark))
+        fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+        self.run_hooks([])
+        self.assertTrue(os.path.exists(mark))
+
+
+class TestProbeTickIsReadOnly(unittest.TestCase):
+    """lib/fleet_probe.py lane_activity reads `fleet tick --json`; it must never run the hooks (--no-hooks)."""
+
+    def test_lane_activity_passes_no_hooks(self):
+        td = tempfile.mkdtemp(prefix="tick-hooks-probe-")
+        self.addCleanup(shutil.rmtree, td, True)
+        argv = os.path.join(td, "argv")
+        fb = os.path.join(td, "fleet")
+        with open(fb, "w") as f:
+            f.write('#!/bin/sh\nprintf "%%s\\n" "$@" > %s\necho "[]"\n' % argv)
+        os.chmod(fb, 0o755)
+        old = {k: os.environ.get(k) for k in ("FLEET_BIN", "FLEET_STATE")}
+        os.environ["FLEET_BIN"] = fb
+        os.environ["FLEET_STATE"] = td
+        try:
+            import fleet_probe
+            self.assertEqual(fleet_probe.lane_activity(), {})
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        with open(argv) as f:
+            self.assertEqual(f.read().split(), ["tick", "--json", "--no-hooks"])
+
+
 class TestRegisterRenew(HookBase):
     def setUp(self):
         HookBase.setUp(self)
@@ -344,6 +419,44 @@ class TestTickEndToEnd(unittest.TestCase):
             self.assertEqual(f.read().count("fleet-tick|WATCH"), 2)  # the --json run and this one
         rc, again, err = self.tick()
         self.assertNotIn("WAKE", again)  # inside D: nothing more
+
+
+    def test_expiry_wake_reaches_a_parked_auth_through_the_real_mesh_send(self):
+        """No FLEET_TICK_HOOKS_SEND: the real `fleet_mesh.py send` runs, finds AUTH parked and runs
+        `<FLEET_BIN> reopen AUTH --for-message` (lib/fleet_mesh.py reopen); FLEET_BIN is a fake that records argv."""
+        self.env.pop("FLEET_TICK_HOOKS_SEND")
+        with open(os.path.join(self.state, "roster.json")) as f:
+            roster = json.load(f)
+        roster["AUTH"] = {"name": "AUTH", "cli": "claude", "role": "auth", "pane": None, "status": "parked",
+                          "mode": "prompt", "session_id": None, "dir": self.td, "model": "opus", "pid": None,
+                          "at": "2026-01-01T00:00:00Z", "lastActive": "2026-01-01T00:00:00Z",
+                          "parkedAt": "2026-01-01T00:00:00Z"}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(roster, f)
+        with open(self.env["FLEET_ROLES_FILE"], "w") as f:
+            f.write('[wake]\nauth = "expiry"\n[idle_park]\nauth = "15m"\n')
+        ev = json.dumps({"type": "auth.token-expiring", "ref": "githost:github.com/acme", "title": "acme token"})
+        renew = os.path.join(self.td, "renew.sh")
+        with open(renew, "w") as f:
+            f.write("#!/bin/sh\necho '%s'\n" % ev)
+        os.chmod(renew, 0o755)
+        self.env["FLEET_TICK_HOOKS_RENEW"] = renew
+        reopened = os.path.join(self.td, "fake-fleet.argv")
+        fb = os.path.join(self.td, "fake-fleet")
+        with open(fb, "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> %s\n' % reopened)
+        os.chmod(fb, 0o755)
+        self.env["FLEET_BIN"] = fb
+        rc, out, err = self.tick()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("WAKE AUTH (expiry, 1 git-host token(s))", out)
+        with open(reopened) as f:
+            self.assertIn("reopen AUTH --for-message", f.read().splitlines())
+        with open(os.path.join(self.state, "inbox", "AUTH.jsonl")) as f:
+            lines = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["from"], "fleet-tick")
+        self.assertTrue(lines[0]["text"].startswith("WAKE (roles.toml wake expiry): 1 git-host token(s)"), lines)
 
 
 if __name__ == "__main__":
