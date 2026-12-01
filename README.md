@@ -835,6 +835,7 @@ fleet watch stats [--json]                                      counts per kind,
 fleet watch snapshot [--compact]                                snapshot() JSON
 fleet watch poll-now|pause|resume NAME, fleet watch release-held   the pane's verbs (shared with `fleet watch serve`)
 fleet watch live-nudge hook|ensure|run [--once]|ack|tee|status     keep WATCH on the live call across resumes (below)
+fleet watch active refresh|show [--all]|init [--force]|status   GitHub repos ranked by your own activity (#149)
 fleet watch webhook serve [--config F] [--bind A] [--port N]    optional loopback webhook receiver (7349)
 fleet watch serve --open             # the hub's WATCH tab, http://127.0.0.1:7343/watch/?t=<token>: sources, counts, recent events; poll now, pause, resume, release held asks
 ```
@@ -842,6 +843,38 @@ fleet watch serve --open             # the hub's WATCH tab, http://127.0.0.1:734
 Run `fleet watch status` as the WATCH window's non-LLM pane, and `fleet watch run` (the poll loop) in its own pane
 or a launchd/systemd job; it sleeps until the next source is due (at most 60 s per sleep). Credentials in
 `$FLEET_STATE/watch.json` are `env:`, `keychain:` or `cmd:` references only; `fleet watch check` exits 1 on a literal.
+
+**Watching the repos you work in (#149).** A `github` source can take `"repos": "active"` instead of a list. WATCH
+then polls the repos where you are actually active, and keeps that list fresh:
+
+```
+fleet watch active init              # starter watch.json: GitHub (per account) + whosaid ($WHOSAID_WORKSPACE), then a refresh
+fleet watch active refresh           # rank now
+fleet watch active show [--all]      # the ranked list; --all includes a private account's repo names
+fleet watch active status            # identities used, list age, next refresh
+```
+
+Identities are the gh accounts signed in on the box (`gh auth status`) and `git config --global user.email`. The
+active gh account is always used; another signed-in account only when `$FLEET_STATE/watch/active-config.json` (local,
+untracked) lists it. Each account gets one GraphQL `contributionsCollection` call over the window (commits, PRs
+opened, PRs reviewed per repo, private repos included where the token can see them), plus a commit search per extra
+email. score = commits + 3 x PRs + 2 x reviews; archived and excluded repos drop out; the top `cap` per account stay.
+The list lives in `$FLEET_STATE/watch/active-repos.json` (0600), never in a tracked file.
+
+```
+// $FLEET_STATE/watch/active-config.json (optional; every key has a default)
+{"accounts": [{"login": "second-account", "private": true}], "emails": ["me@example.com"],
+ "windowDays": 30, "cap": 10, "refreshHours": 24, "exclude": ["owner/noisy-repo"],
+ "weights": {"commits": 1, "prs": 3, "reviews": 2}}
+```
+
+A private account is watched like any other, but `show`, `status`, `init` and the loop's log print only its repo
+count. Its source reads it with `"account": "<login>"` and its own `cmd:gh auth token --user <login>` reference.
+The scheduled loop (`fleet watch run`) refreshes a missing list or one older than `refreshHours`, but never while
+WATCH auto is off or cost mode is on (#147, checked on its own since `FLEET_COST_MODE=on` leaves auto alone);
+`fleet watch active refresh` always runs. With no list yet, a `"repos": "active"` poll fails with a message naming
+the refresh command, and the old list stays when a refresh fails. `init` seeds the whosaid cursor at the newest
+meeting, so the backlog is not routed to DECIDE.
 
 **Turning the automation off (#142).** WATCH and LEARN do work on their own: scheduled polls, probes, timer nudges,
 LEARN's sync. To quiet that without stopping the desks:

@@ -14,6 +14,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_TMUX_SESSION | `fleet` | tmux session every window is created in (created detached if missing) |
 | FLEET_TMUX_SOCKET | empty | if set, every tmux call gets `-L $FLEET_TMUX_SOCKET` (tests use a private server) |
 | FLEET_STATE | `${XDG_STATE_HOME:-$HOME/.local/state}/fleet` | roster, inboxes, launch scripts |
+| FLEET_GH | `gh` | the gh binary `fleet watch active` asks for identities and tokens (issue #149) |
 | FLEET_COST_MODE | empty | `on` or `off` beats `$FLEET_STATE/cost-mode.json` (issue #147) |
 | FLEET_ROLES_FILE | `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/roles.toml` | the box's per-role settings (issue #143); a missing file means the kit defaults (tests point it at a nonexistent path) |
 | FLEET_STATUS_LABEL | empty | tmux format for the fleet session's `status-left`; overrides `$FLEET_STATE/status-label` (issue #44); empty means use the file, and with no file the kit sets no status option |
@@ -69,6 +70,10 @@ register-renew.json    {"at": ISO, "rc": N} of the last roles.toml register_rene
 cost-mode.json         {"on", "since", "by", "autoPrior"} of `fleet cost-mode` (issue #147); cost-spend.json caches the spend source 60 s
 auto.json              {"watch"|"learn": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
                        entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
+watch/active-repos.json  {"at", "windowDays", "cap", "default", "accounts": {LOGIN: {"private", "restricted", "repos": [{"repo",
+                       "score", "commits", "prs", "reviews"}]}}} (0600, issue #149, lib/fleet_watch_active.py); a github source
+                       with "repos": "active" reads it. watch/active-config.json: the optional local config (accounts, emails,
+                       windowDays, cap, refreshHours, exclude, weights)
 pr-loops.json          {"loops": {"<owner/repo>#<n>": {key, as, lane, state, next, reasons, actions, updated, ...}}} (issue #115)
 pr-loops/<lane>.*      a PR loop lane's goal file (.goal.json) and launch condition (.cond.txt)
 ```

@@ -266,6 +266,9 @@ def me_for_source(cfg, src):
 def source_cfg_with_me(cfg, src):
     """The cfg a Source is constructed with: a copy of its entry plus the injected "me"."""
     out = dict(src)
+    if out.get("kind") == "github" and out.get("repos") == "active":  # #149: the derived list in $FLEET_STATE
+        import fleet_watch_active
+        out = fleet_watch_active.resolve_source_cfg(out)
     out["me"] = me_for_source(cfg, src)
     return out
 
@@ -410,6 +413,10 @@ def validate_config(cfg):
             for req in SOURCE_REQUIRED[k]:
                 if req not in s:
                     errs.append("%s needs %s for kind %s" % (where, req, k))
+            if k == "github" and "repos" in s and s["repos"] != "active" and not isinstance(s["repos"], list):
+                errs.append("%s.repos must be a list or \"active\" (#149)" % where)
+            if "account" in s and not isinstance(s["account"], str):
+                errs.append("%s.account must be a string" % where)
         if "pollSec" in s and (not isinstance(s["pollSec"], int) or s["pollSec"] < POLL_FLOOR_SEC):
             errs.append("%s.pollSec must be an int >= %d" % (where, POLL_FLOOR_SEC))
         for key in SECRET_KEYS:

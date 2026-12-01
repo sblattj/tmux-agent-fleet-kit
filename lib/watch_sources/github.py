@@ -16,7 +16,8 @@ eid: make_eid("github", <source name>, ref, <object timestamp or id>, <change ki
 payload carries too (issue/PR created_at, closed_at, merged_at; comment, review and release ids; push head SHA),
 never from the events-API id, so accept_webhook plus the next poll dedupe to one event.
 
-cfg keys: repos (required), name, api (default https://api.github.com), notifications (default: on when a token is
+cfg keys: repos (required: a list, or "active" for the list fleet_watch_active.py derives, #149; the engine
+resolves it and sets activeMissing when no list exists yet), account (with "active"), name, api (default https://api.github.com), notifications (default: on when a token is
 present), backfill (default false: the first poll primes the cursor and emits nothing), maxEventsPerPoll,
 me ({"id": login, "names": [...]}, or a login string; injected by the engine, see LANDER-NOTES-fd-p2-github.md).
 creds: {"token": ...} optional (unauthenticated works for public repos at 60 req/h). Webhooks: no creds here.
@@ -98,7 +99,12 @@ class GitHubSource(Source):
         super().__init__(cfg, creds, state)
         self.name = cfg.get("name") or "github"
         self.api = (cfg.get("api") or API).rstrip("/")
-        self.repos = list(cfg.get("repos") or [])
+        repos = cfg.get("repos") or []
+        # "repos": "active" is resolved by the engine (source_cfg_with_me, #149); a bare string reaching here would
+        # otherwise be split into one-letter repo names
+        self.bad_repos = isinstance(repos, str)
+        self.active_missing = bool(cfg.get("activeMissing"))
+        self.repos = [] if self.bad_repos else list(repos)
         self.max_events = int(cfg.get("maxEventsPerPoll") or DEFAULTS["maxEventsPerPoll"])
         self.quote_chars = int(cfg.get("quoteChars") or DEFAULTS["quoteChars"])
         me = cfg.get("me")
@@ -166,6 +172,10 @@ class GitHubSource(Source):
 
     # --- poll --------------------------------------------------------------------------------------------------------
     def poll(self, cursor):
+        if self.active_missing:
+            raise SourceError("github: no active repo list yet; run `fleet watch active refresh`")
+        if self.bad_repos:
+            raise SourceError("github: repos must be a list, or \"active\" resolved by the engine")
         cur = json.loads(json.dumps(cursor)) if isinstance(cursor, dict) else {}
         repos_cur = cur.setdefault("repos", {})
         events, interval, errors, budget = [], None, [], self.max_events

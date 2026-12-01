@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- WATCH can watch the GitHub repos you actually work in. A `github` source takes `"repos": "active"`, and `fleet watch active refresh|show|init|status` ranks repos from the signed-in gh accounts' own activity (commits, PRs opened and PRs reviewed over a window, plus a commit search per `git config` email) with a cap, stored in `$FLEET_STATE/watch/active-repos.json`, never in tracked files. The `fleet watch run` loop refreshes it when stale, except while WATCH auto is off or cost mode is on. Extra accounts and emails come only from the untracked `$FLEET_STATE/watch/active-config.json`; an account marked private there is watched, but only its repo count is printed. `init` writes a starter `watch.json` with GitHub plus whosaid (from `$WHOSAID_WORKSPACE`) and seeds the whosaid cursor at the newest meeting. (#149)
+
+### Fixed
+
+- A `github` source whose `repos` was a string split it into one-letter repo names and polled them; `fleet watch check` now fails anything but a list or `"active"`, and the source refuses to poll. (#149)
 ## v0.40.0 (2026-12-01)
 
 A probe lane can now use read-only MCP servers, such as whosaid's meeting search for team context, through a per-server tool allowlist in `mcp.json`.
