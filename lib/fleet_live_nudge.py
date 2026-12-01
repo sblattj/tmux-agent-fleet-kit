@@ -12,12 +12,21 @@ WATCH desk that relies on one alone misses calls. Two pieces close that gap; nei
   fleet watch live-nudge run [--once] [--poll S]
                                   poll the live transcript glob; a new file (not announced before, modified within
                                   FRESH seconds) sends WATCH one LIVE-CALL message through the mesh (inbox + wake)
-  fleet watch live-nudge status   the glob, the target, the pid and the announced files
+  fleet watch live-nudge ack      refresh the heartbeat: WATCH runs it when it arms its live-call Monitor
+  fleet watch live-nudge tee      pass stdin to stdout line by line, refreshing the heartbeat on each line; WATCH
+                                  pipes its Monitor through it (`whosaid live follow ... | fleet watch live-nudge tee`)
+  fleet watch live-nudge status   the glob, the target, the pid, the heartbeat and the announced files
+
+Re-arm (issue #136): a Monitor stops after 30 to 60 minutes. While the newest announced transcript is still growing
+(modified within GROW seconds, $FLEET_LIVE_GROW_SECS, default 180, and its meta line does not say ended) and neither
+the heartbeat nor the last nudge is newer than RENUDGE seconds ($FLEET_LIVE_RENUDGE_SECS, default 600), WATCH gets a
+"LIVE-CALL re-arm" message, at most once per RENUDGE seconds. A healthy Monitor piped through `tee` keeps the
+heartbeat fresh while lines arrive, so it is never nagged; a quiet call stops growing, so neither is it.
 
 Config: $FLEET_LIVE_GLOB, else "glob" in $FLEET_STATE/live-nudge.json, else ~/Recordings/.live/*.jsonl (where
 `whosaid live` writes). Target: $FLEET_LIVE_TO, else "to" in that file, else WATCH. FRESH: $FLEET_LIVE_FRESH_SECS
 (default 900), so a restart neither re-fires on old calls nor misses one in progress.
-State: $FLEET_STATE/live-nudge/{seen.json, run.pid, run.lock}; log lines go to the mesh log.
+State: $FLEET_STATE/live-nudge/{seen.json, nudged.json, heartbeat, run.pid, run.lock}; log lines go to the mesh log.
 While WATCH is stopped or parked (an account swap in progress) a new file stays pending and is announced once WATCH
 is live again: the watcher never reopens a desk. Python 3.8+ stdlib only.
 """
@@ -41,9 +50,11 @@ FROM = "live-nudge"
 DEFAULT_GLOB = "~/Recordings/.live/*.jsonl"
 FRESH = 900
 POLL = 5
+GROW = 180
+RENUDGE = 600
 ARM = ("[fleet] WATCH session %s: arm the live-call watch now, before anything else. Follow the newest live transcript"
-       " (your live-call Monitor, `whosaid live follow --agent --cursor-file <f>`), and re-arm it whenever it ends (a"
-       " Monitor stops after 60 minutes, and a resume does not bring it back). The kit's live-nudge watcher also"
+       " (your live-call Monitor, `whosaid live follow --agent --cursor-file <f> | fleet watch live-nudge tee`), and re-arm"
+       " it whenever it ends (a Monitor stops after 30 to 60 minutes, and a resume does not bring it back). The kit's live-nudge watcher also"
        " messages you (LIVE-CALL) when a new live transcript appears.")
 
 
@@ -65,11 +76,23 @@ def target():
     return mesh._check_name(os.environ.get("FLEET_LIVE_TO") or _cfg().get("to") or "WATCH")
 
 
-def fresh_secs():
+def _secs(var, default):
     try:
-        return float(os.environ.get("FLEET_LIVE_FRESH_SECS") or FRESH)
+        return float(os.environ.get(var) or default)
     except ValueError:
-        return FRESH
+        return default
+
+
+def fresh_secs():
+    return _secs("FLEET_LIVE_FRESH_SECS", FRESH)
+
+
+def grow_secs():
+    return _secs("FLEET_LIVE_GROW_SECS", GROW)
+
+
+def renudge_secs():
+    return _secs("FLEET_LIVE_RENUDGE_SECS", RENUDGE)
 
 
 def _dir():
@@ -89,6 +112,68 @@ def load_seen():
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _hb_path():
+    return os.path.join(_dir(), "heartbeat")
+
+
+def _nudged_path():
+    return os.path.join(_dir(), "nudged.json")
+
+
+def heartbeat():
+    """Epoch of the last ack or tee line, 0 when none."""
+    try:
+        return os.path.getmtime(_hb_path())
+    except OSError:
+        return 0.0
+
+
+def ack():
+    with open(_hb_path(), "a"):
+        pass
+    os.utime(_hb_path())
+
+
+def load_nudged():
+    try:
+        with open(_nudged_path()) as f:
+            d = json.load(f)
+        return {k: float(v) for k, v in d.items()} if isinstance(d, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def meta(path):
+    """The transcript's first-line meta dict (`whosaid live` writes {"meta": {"started", "ended", ...}}), else {}."""
+    try:
+        with open(path) as f:
+            d = json.loads(f.readline() or "{}")
+        m = d.get("meta") if isinstance(d, dict) else None
+        return m if isinstance(m, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def started_at(path):
+    m = meta(path)
+    try:
+        if m.get("started"):
+            return float(m["started"])
+    except (TypeError, ValueError):
+        pass
+    st = os.stat(path)
+    return float(getattr(st, "st_birthtime", 0) or st.st_mtime)
+
+
+def age_text(path, now=None):
+    now = time.time() if now is None else now
+    try:
+        mins = max(0, int((now - started_at(path)) // 60))
+    except OSError:
+        return "call age unknown"
+    return "call started just now" if mins < 1 else "call started %d min ago" % mins
 
 
 def fresh_files(now=None):
@@ -122,20 +207,51 @@ def scan(now=None):
     gone = [p for p in seen if p not in globbed]
     for p in gone:
         del seen[p]
-    new = [(m, p) for m, p in fresh_files(now) if p not in seen]
+    nudged = load_nudged()
+    for p in [p for p in nudged if p not in globbed]:
+        del nudged[p]
+    t = time.time() if now is None else now
+    fresh = fresh_files(now)
+    new = [(m, p) for m, p in fresh if p not in seen]
     done = []
-    if new and not target_live(to):
-        done = [(p, "pending: %s is not live" % to) for _, p in new]
-        new = []
+    live = None
+    if new:
+        live = target_live(to)
+        if not live:
+            done = [(p, "pending: %s is not live" % to) for _, p in new]
+            new = []
     for m, p in new:
-        msg = ("LIVE-CALL new live transcript: %s. Arm the live-call watch on it now (your first standing duty):"
-               " follow it with your live-call Monitor until the call ends." % p)
+        msg = ("LIVE-CALL new live transcript: %s (%s). Arm the live-call watch on it now (your first standing duty):"
+               " follow it with your live-call Monitor piped through `fleet watch live-nudge tee` until the call"
+               " ends." % (p, age_text(p, t)))
         res = mesh.deliver(FROM, to, msg)
         seen[p] = mesh.now()
+        nudged[p] = t
         mesh.log("live-nudge: %s -> %s: %s" % (os.path.basename(p), to, res.split("\n")[0][:160]))
         done.append((p, res))
+    # re-arm: the newest announced transcript still grows and nothing (ack, tee line, nudge) is newer than RENUDGE
+    renudged = False
+    cur = [(m, p) for m, p in fresh if p in seen and p not in [q for _, q in new]]
+    if cur:
+        m, p = cur[-1]
+        quiet = t - max(heartbeat(), nudged.get(p, 0.0))
+        if t - m <= grow_secs() and not meta(p).get("ended") and quiet >= renudge_secs():
+            if live is None:
+                live = target_live(to)
+            if live:
+                msg = ("LIVE-CALL re-arm: %s is still growing (%s) and nothing has acked the live-call watch for %d"
+                       " min. If your live-call Monitor ended (they stop after 30 to 60 minutes), re-arm it now, piped"
+                       " through `fleet watch live-nudge tee`; or run `fleet watch live-nudge ack` if it is still"
+                       " running." % (p, age_text(p, t), int(quiet // 60)))
+                res = mesh.deliver(FROM, to, msg)
+                nudged[p] = t
+                renudged = True
+                mesh.log("live-nudge: re-arm %s -> %s: %s" % (os.path.basename(p), to, res.split("\n")[0][:160]))
+                done.append((p, res))
     if new or gone:
         mesh._atomic_write(_seen_path(), json.dumps(seen, indent=2, sort_keys=True) + "\n")
+    if new or renudged or len(nudged) != len(load_nudged()):
+        mesh._atomic_write(_nudged_path(), json.dumps(nudged, indent=2, sort_keys=True) + "\n")
     return done
 
 
@@ -235,6 +351,8 @@ def main(argv):
     sp.add_parser("ensure")
     sp.add_parser("hook")
     sp.add_parser("status")
+    sp.add_parser("ack")
+    sp.add_parser("tee")
     a = ap.parse_args(argv)
     if a.cmd == "run":
         return run(a.once, a.poll)
@@ -248,8 +366,26 @@ def main(argv):
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
                                                      "additionalContext": ARM % "start"}}))
         return 0
+    if a.cmd == "ack":
+        ack()
+        print("live-nudge: heartbeat refreshed")
+        return 0
+    if a.cmd == "tee":
+        last = 0.0
+        for line in sys.stdin:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            if time.time() - last >= 5:  # one touch per 5s is plenty for a 600s re-arm window
+                try:
+                    ack()
+                except OSError:
+                    pass
+                last = time.time()
+        return 0
     if a.cmd == "status":
-        print("glob %s\nto %s\nrunning %s (pid %s)" % (live_glob(), target(), running(), _pid()))
+        hb = heartbeat()
+        print("glob %s\nto %s\nrunning %s (pid %s)\nheartbeat %s" % (
+            live_glob(), target(), running(), _pid(), "%ds ago" % (time.time() - hb) if hb else "never"))
         for p, at in sorted(load_seen().items()):
             print("announced %s %s" % (at, p))
         return 0

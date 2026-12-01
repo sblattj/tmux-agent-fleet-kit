@@ -101,7 +101,7 @@ class TestLiveNudge(unittest.TestCase):
         lines = self.inbox()
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0]["from"], "live-nudge")
-        self.assertTrue(lines[0]["text"].startswith("LIVE-CALL new live transcript: %s." % path), lines[0]["text"])
+        self.assertTrue(lines[0]["text"].startswith("LIVE-CALL new live transcript: %s (call started" % path), lines[0]["text"])
         typed = [c for c in keys(self.tmux) if "%5" in c]
         self.assertTrue(typed, "WATCH was not woken: %r" % keys(self.tmux))
         self.assertEqual(calls(self.fleet) if os.path.exists(self.fleet + ".argv") else [], [], "no reopen")
@@ -130,7 +130,7 @@ class TestLiveNudge(unittest.TestCase):
         self.nudge("run", "--once")
         texts = [x["text"] for x in self.inbox()]
         self.assertEqual(len(texts), 1)
-        self.assertTrue(texts[0].startswith("LIVE-CALL new live transcript: %s." % path), texts[0])
+        self.assertTrue(texts[0].startswith("LIVE-CALL new live transcript: %s (call started" % path), texts[0])
 
     def test_a_second_run_while_one_holds_the_lock_exits(self):
         import fcntl
@@ -154,6 +154,85 @@ class TestLiveNudge(unittest.TestCase):
         self.env["FLEET_LIVE_TO"] = "bad name!"
         out = json.loads(self.nudge("hook", stdin="not json"))
         self.assertIn("arm the live-call watch now", out["hookSpecificOutput"]["additionalContext"])
+
+    def write_live(self, name, started=None, ended=False, age=0):
+        p = os.path.join(self.live, name)
+        meta = {"meta": {"started": started if started is not None else time.time(), "ended": ended,
+                         "updated": time.time()}}
+        with open(p, "w") as f:
+            f.write(json.dumps(meta) + "\n" + '{"clock":"09:00:01","name":"A","text":"hello"}\n')
+        if age:
+            t = time.time() - age
+            os.utime(p, (t, t))
+        return p
+
+    def test_new_file_reaches_watch_within_60s_in_the_normal_loop_issue_136(self):
+        proc = subprocess.Popen([sys.executable, NUDGE, "run", "--poll", "1"], env=self.env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(1.5)  # the watcher is up and has scanned an empty dir
+            t0 = time.time()
+            path = self.write_live("call-new.jsonl")
+            while time.time() - t0 < 60 and not self.inbox():
+                time.sleep(0.2)
+            took = time.time() - t0
+        finally:
+            proc.terminate()
+            proc.wait(10)
+        lines = self.inbox()
+        self.assertEqual(len(lines), 1, "no nudge within 60s")
+        self.assertLess(took, 60)
+        self.assertTrue(lines[0]["text"].startswith("LIVE-CALL new live transcript: %s" % path), lines[0]["text"])
+
+    def test_nudge_names_the_call_age_issue_136(self):
+        self.write_live("call-old-start.jsonl", started=time.time() - 36 * 60)
+        self.nudge("run", "--once")
+        text = self.inbox()[0]["text"]
+        self.assertIn("call started 36 min ago", text)
+
+    def test_renudge_while_growing_without_ack_issue_136(self):
+        self.env.update(FLEET_LIVE_RENUDGE_SECS="2", FLEET_LIVE_GROW_SECS="120")
+        path = self.write_live("call-long.jsonl")
+        self.nudge("run", "--once")
+        self.assertEqual(len(self.inbox()), 1)
+        self.nudge("run", "--once")  # inside the window: no re-nudge
+        self.assertEqual(len(self.inbox()), 1)
+        time.sleep(2.2)
+        os.utime(path)  # still growing, no ack: the Monitor may have expired
+        self.nudge("run", "--once")
+        texts = [x["text"] for x in self.inbox()]
+        self.assertEqual(len(texts), 2, texts)
+        self.assertTrue(texts[1].startswith("LIVE-CALL re-arm: %s is still growing" % path), texts[1])
+        self.assertIn("fleet watch live-nudge ack", texts[1])
+        # an ack (or the tee heartbeat) holds the next re-nudge off
+        time.sleep(2.2)
+        self.nudge("ack")
+        os.utime(path)
+        self.nudge("run", "--once")
+        self.assertEqual(len(self.inbox()), 2, "acked: no re-nudge")
+        # the call stopped growing: no re-nudge even with a stale ack
+        time.sleep(2.2)
+        t = time.time() - 600
+        os.utime(path, (t, t))
+        self.nudge("run", "--once")
+        self.assertEqual(len(self.inbox()), 2, "not growing: no re-nudge")
+
+    def test_no_renudge_once_the_transcript_says_ended_issue_136(self):
+        self.env.update(FLEET_LIVE_RENUDGE_SECS="1")
+        path = self.write_live("call-end.jsonl")
+        self.nudge("run", "--once")
+        time.sleep(1.2)
+        self.write_live("call-end.jsonl", ended=True)
+        self.nudge("run", "--once")
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertTrue(os.path.exists(path))
+
+    def test_tee_passes_lines_through_and_refreshes_the_heartbeat_issue_136(self):
+        hb = os.path.join(self.state, "live-nudge", "heartbeat")
+        out = self.nudge("tee", stdin="a\nb\n")
+        self.assertEqual(out, "a\nb\n")
+        self.assertTrue(os.path.exists(hb))
+        self.assertLess(time.time() - os.path.getmtime(hb), 30)
 
 
 if __name__ == "__main__":

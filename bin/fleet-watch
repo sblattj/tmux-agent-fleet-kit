@@ -12,7 +12,7 @@
 #   fleet watch poll-now|pause|resume NAME, fleet watch release-held   the pane's verbs
 #   fleet watch serve ...                                           web page: bin/fleet sends it to the fleet ui hub's
 #                                                                   /watch/ tab (Q700); this path runs the standalone page
-#   fleet watch live-nudge hook|ensure|run|status                 keep WATCH on the live call across resumes (#134):
+#   fleet watch live-nudge hook|ensure|run|ack|tee|status                 keep WATCH on the live call across resumes (#134):
 #                                                                   SessionStart arm text; a tmux watcher that sends WATCH a
 #                                                                   LIVE-CALL message + wake per new live transcript file
 #   fleet watch webhook serve [--config F] [--bind 127.0.0.1|::1] [--port N]   loopback webhook receiver (7349)

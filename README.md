@@ -761,7 +761,7 @@ fleet watch status [--once] [--interval S]                      terminal status 
 fleet watch stats [--json]                                      counts per kind, dropped per rule
 fleet watch snapshot [--compact]                                snapshot() JSON
 fleet watch poll-now|pause|resume NAME, fleet watch release-held   the pane's verbs (shared with `fleet watch serve`)
-fleet watch live-nudge hook|ensure|run [--once]|status         keep WATCH on the live call across resumes (below)
+fleet watch live-nudge hook|ensure|run [--once]|ack|tee|status     keep WATCH on the live call across resumes (below)
 fleet watch webhook serve [--config F] [--bind A] [--port N]    optional loopback webhook receiver (7349)
 fleet watch serve --open             # the hub's WATCH tab, http://127.0.0.1:7343/watch/?t=<token>: sources, counts, recent events; poll now, pause, resume, release held asks
 ```
@@ -777,7 +777,12 @@ and names the newest live transcript. It also runs `ensure`, which starts `fleet
 session (`<fleet session>-bg`, so the fleet's windows and `fleet cleanup` never see it); `fleet desks up` ensures it
 too. The watcher polls `$FLEET_LIVE_GLOB` (else `"glob"` in `$FLEET_STATE/live-nudge.json`, else
 `~/Recordings/.live/*.jsonl`), and each new file modified in the last 15 minutes sends WATCH one `LIVE-CALL <path>`
-message with a wake. While WATCH is stopped or parked, the file waits: the watcher never reopens a desk.
+message with a wake, naming the call's age (from the transcript's `meta.started`). While WATCH is stopped or parked,
+the file waits: the watcher never reopens a desk. A Monitor also stops mid-call, so WATCH pipes it through
+`fleet watch live-nudge tee`, which refreshes a heartbeat on each line (`fleet watch live-nudge ack` refreshes it by
+hand). While the newest transcript still grows (modified within `$FLEET_LIVE_GROW_SECS`, default 180, and not marked
+ended) and neither the heartbeat nor the last nudge is newer than `$FLEET_LIVE_RENUDGE_SECS` (default 600), WATCH gets
+a `LIVE-CALL re-arm` message, at most once per that window (#136).
 
 The `call` source's dir mode (`dir` + `glob`, `staleSecs`) follows the newest transcript. A `groupOnly` guard (on by
 default) skips 1:1 transcripts unless `<file>.allow` sits next to them, `cdpPorts` adds a `cause` to

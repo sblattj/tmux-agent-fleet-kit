@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- WATCH's live-call Monitor could stop mid-call (they last 30 to 60 minutes) and nothing re-armed it, and a nudge didn't say how old the call was. `fleet watch live-nudge` now names the call's age in each nudge, and re-nudges WATCH (`LIVE-CALL re-arm`) while the newest live transcript still grows and its heartbeat is older than `$FLEET_LIVE_RENUDGE_SECS` (default 600), at most once per window. WATCH keeps the heartbeat fresh by piping its Monitor through the new `fleet watch live-nudge tee`, or by hand with `fleet watch live-nudge ack`. A test proves a new live transcript reaches WATCH within 60 seconds in the watcher's normal loop. (#136)
+
 ## v0.32.0 (2026-12-01)
 
 WATCH keeps its live-call watch across a resume or an account swap: a SessionStart hook tells it to arm the watch, and a new non-LLM watcher, `fleet watch live-nudge`, messages and wakes WATCH when a new live transcript appears. `fleet decisions intake` now forwards free-text FYI lines to ROUTE instead of dropping them.
