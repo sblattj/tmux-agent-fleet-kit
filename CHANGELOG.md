@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.31.0 (2026-12-01)
+
+The whole test suite runs in about a minute instead of about 19 with `python3 test/run_all.py`, a side run's watcher no longer quits without telling its parent when it reads the store mid-rewrite, `fleet watch serve` always removes its URL file on SIGTERM, and the fleet rules gain a shell-safety rule for `rm -rf`.
 
 ### Fixed
 
