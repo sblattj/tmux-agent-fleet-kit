@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- WATCH lost its live-call watch on a resume: the Monitor and its waiter died with the old process, nothing re-armed them, and a Monitor also stops after 60 minutes. WATCH now has a `SessionStart` hook (startup, resume) that tells it to arm the live-call watch and names the newest live transcript, and a non-LLM watcher, `fleet watch live-nudge run`, in its own tmux session (`<fleet session>-bg`), started by that hook and by `fleet desks up`. Each new live transcript (`$FLEET_LIVE_GLOB`, default `~/Recordings/.live/*.jsonl`) sends WATCH one `LIVE-CALL` message plus a wake; while WATCH is stopped or parked the file waits, and the watcher never reopens a desk. The live-call watch is now the first standing duty in WATCH's desk brief and role file. (#134)
 - `fleet decisions intake` dropped every FYI line except `FYI <n> events: <eid>...`, including the WATCH engine's own `FYI WATCH: source ... failed` and `FYI WATCH: a secret appeared` notes, under `skipped` with `fyi: []`. A free-text FYI line now goes to ROUTE alone with a `fyi-forward` log row, once per distinct text. (#135)
 
 ## v0.31.0 (2026-12-01)

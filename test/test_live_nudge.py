@@ -1,0 +1,160 @@
+"""fleet watch live-nudge (issue #134): a resumed WATCH is told to arm the live-call watch, and a new live transcript
+file reaches WATCH's inbox and wakes it, without a Monitor. Runs the module the way the hook and its tmux window do
+(subprocesses), against a temp FLEET_STATE and a fake tmux; never the real fleet, WATCH or recordings dir."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NUDGE = os.path.join(ROOT, "lib", "fleet_live_nudge.py")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_mesh import FAKE_TMUX, FLEET_FAKE, calls, keys  # noqa: E402
+
+TMUX = FAKE_TMUX.replace("  list-panes)", "  new-window|new-session) printf '%%77\\n' ;;\n"
+                         "  has-session) if [ -f \"$0.nobg\" ]; then exit 1; fi ;;\n  list-panes)", 1)
+assert TMUX != FAKE_TMUX
+
+
+class TestLiveNudge(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="livenudge-")
+        self.state = os.path.join(self.tmp, "state")
+        self.live = os.path.join(self.tmp, "rec", ".live")
+        self.bin = os.path.join(self.tmp, "bin")
+        for d in (self.state, self.live, self.bin):
+            os.makedirs(d)
+        self.tmux = os.path.join(self.bin, "tmux")
+        self.fleet = os.path.join(self.bin, "fleet")
+        for p, body in ((self.tmux, TMUX), (self.fleet, FLEET_FAKE)):
+            with open(p, "w") as f:
+                f.write(body)
+            os.chmod(p, 0o755)
+        self.env = dict(os.environ, FLEET_STATE=self.state, FLEET_TMUX_SOCKET="testsock", FLEET_TMUX_SESSION="fleet",
+                        FLEET_LIVE_GLOB=os.path.join(self.live, "*.jsonl"), FLEET_BIN=self.fleet,
+                        FLEET_CLAUDE_JSON=os.path.join(self.tmp, "claude.json"),
+                        CODEX_HOME=os.path.join(self.tmp, "codex"), KIRO_HOME=os.path.join(self.tmp, "kiro"),
+                        FLEET_AGY_HOME=os.path.join(self.tmp, "agy"), XDG_CONFIG_HOME=os.path.join(self.tmp, "xdg"),
+                        FLEET_WAKE_SPAWN="0", FLEET_WAKE_QUIET="0", CLAUDECODE="",
+                        PATH=self.bin + os.pathsep + os.environ.get("PATH", ""))
+        self.env.pop("FLEET_LIVE_TO", None)
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump({"WATCH": {"name": "WATCH", "cli": "claude", "mode": "desk", "pane": "%5", "status": "live",
+                                 "session_id": "u-watch", "port": None}}, f)
+        self.panes("%1\n%5\n")
+        open(self.tmux + ".nobg", "w").close()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def panes(self, text):
+        with open(self.tmux + ".panes", "w") as f:
+            f.write(text)
+
+    def nudge(self, *args, stdin=""):
+        p = subprocess.run([sys.executable, NUDGE] + list(args), input=stdin, env=self.env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def inbox(self):
+        p = os.path.join(self.state, "inbox", "WATCH.jsonl")
+        if not os.path.exists(p):
+            return []
+        with open(p) as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def new_live(self, name, age=0):
+        p = os.path.join(self.live, name)
+        with open(p, "w") as f:
+            f.write('{"clock":"09:00:01","name":"A","text":"hello"}\n')
+        if age:
+            t = time.time() - age
+            os.utime(p, (t, t))
+        return p
+
+    def tmux_calls(self):
+        return calls(self.tmux) if os.path.exists(self.tmux + ".argv") else []
+
+    def test_simulated_resume_then_new_live_file_wakes_watch(self):
+        # 1. the resume: WATCH's SessionStart hook prints the arm text and starts the watcher window
+        out = json.loads(self.nudge("hook", stdin=json.dumps({"hook_event_name": "SessionStart", "source": "resume"})))
+        ctx = out["hookSpecificOutput"]
+        self.assertEqual(ctx["hookEventName"], "SessionStart")
+        self.assertIn("WATCH session resume: arm the live-call watch now", ctx["additionalContext"])
+        self.assertIn("started in tmux session fleet-bg (pane %77)", ctx["additionalContext"])
+        nw = [c for c in self.tmux_calls() if "new-session" in c or "new-window" in c]
+        self.assertEqual(len(nw), 1)
+        self.assertEqual(nw[0][2:9], ["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "fleet-bg"],
+                         "its own session, never a window of the fleet session")
+        self.assertTrue(nw[0][-1].endswith("fleet_live_nudge.py run"), nw[0][-1])
+        # control: nothing in WATCH's inbox yet, no keys typed
+        self.assertEqual(self.inbox(), [])
+        self.assertEqual(keys(self.tmux), [])
+        # 2. a call starts: a new live transcript appears; one watcher pass (what the window runs)
+        path = self.new_live("call-0901.jsonl")
+        self.nudge("run", "--once")
+        lines = self.inbox()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["from"], "live-nudge")
+        self.assertTrue(lines[0]["text"].startswith("LIVE-CALL new live transcript: %s." % path), lines[0]["text"])
+        typed = [c for c in keys(self.tmux) if "%5" in c]
+        self.assertTrue(typed, "WATCH was not woken: %r" % keys(self.tmux))
+        self.assertEqual(calls(self.fleet) if os.path.exists(self.fleet + ".argv") else [], [], "no reopen")
+        # 3. the same file again: announced once
+        self.nudge("run", "--once")
+        self.assertEqual(len(self.inbox()), 1)
+
+    def test_hook_on_startup_names_the_fresh_transcript_and_does_not_double_start(self):
+        path = self.new_live("call-a.jsonl")
+        out = json.loads(self.nudge("hook", stdin='{"source":"startup"}'))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("WATCH session startup", out)
+        self.assertIn("Newest live transcript: %s." % path, out)
+
+    def test_old_file_is_not_announced(self):
+        self.new_live("yesterday.jsonl", age=4000)
+        self.nudge("run", "--once")
+        self.assertEqual(self.inbox(), [])
+
+    def test_stopped_watch_keeps_the_file_pending_and_is_never_reopened(self):
+        self.panes("%1\n")  # WATCH's pane is gone: fleet stop during an account swap
+        path = self.new_live("call-b.jsonl")
+        self.nudge("run", "--once")
+        self.assertEqual(self.inbox(), [], "nothing delivered while WATCH is down")
+        self.assertFalse(os.path.exists(self.fleet + ".argv"), "the watcher must not reopen WATCH")
+        self.panes("%1\n%5\n")  # WATCH is back (desks up --resume)
+        self.nudge("run", "--once")
+        texts = [x["text"] for x in self.inbox()]
+        self.assertEqual(len(texts), 1)
+        self.assertTrue(texts[0].startswith("LIVE-CALL new live transcript: %s." % path), texts[0])
+
+    def test_a_second_run_while_one_holds_the_lock_exits(self):
+        import fcntl
+        os.makedirs(os.path.join(self.state, "live-nudge"), exist_ok=True)
+        lk = open(os.path.join(self.state, "live-nudge", "run.lock"), "a+")
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+        try:
+            self.assertIn("another watcher already runs", self.nudge("run", "--once"))
+            self.assertIn("already running", self.nudge("ensure"))
+            self.assertEqual([c for c in self.tmux_calls() if "new-window" in c or "new-session" in c], [])
+        finally:
+            lk.close()
+
+    def test_ensure_adds_a_window_when_the_bg_session_exists(self):
+        os.remove(self.tmux + ".nobg")
+        self.assertIn("started in tmux session fleet-bg", self.nudge("ensure"))
+        nw = [c for c in self.tmux_calls() if "new-window" in c]
+        self.assertEqual(nw[0][2:10], ["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=fleet-bg:", "-n"])
+
+    def test_hook_never_fails_loud(self):
+        self.env["FLEET_LIVE_TO"] = "bad name!"
+        out = json.loads(self.nudge("hook", stdin="not json"))
+        self.assertIn("arm the live-call watch now", out["hookSpecificOutput"]["additionalContext"])
+
+
+if __name__ == "__main__":
+    unittest.main()

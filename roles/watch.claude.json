@@ -38,6 +38,18 @@
           }
         ]
       }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] && exit 0; exec python3 \"${FLEET_MESH%/*}/fleet_live_nudge.py\" hook",
+            "timeout": 20
+          }
+        ]
+      }
     ]
   }
 }

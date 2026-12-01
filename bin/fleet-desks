@@ -12,7 +12,8 @@
 #   deskB   WATCH (left, role watch) | LEARN (right, role learn); WATCH and LEARN get a read-only look-for-work brief
 #           plus a non-LLM pane under WATCH running `fleet watch status` (tagged @fleet-watch-status 1). It opens
 #           only with a WATCH desk this run launched, once per session (a live one is left alone), so a fleet whose
-#           desks are all live already is not touched.
+#           desks are all live already is not touched. With a live WATCH, every run also makes sure the live-nudge
+#           watcher runs (`fleet watch live-nudge ensure`, its own tmux window, issue #134).
 #           BROWSE (role browse, issue #84) sits under LEARN, 40% of the right column: it owns the shared browser's
 #           tabs, leases, foreground jobs and port. A fleet from before BROWSE gets it split under its live LEARN.
 # Every desk pane is tagged @fleet-desk <role>. Idempotent: a desk whose roster pane is live is left alone, so a rerun
@@ -109,7 +110,7 @@ if ! tm has-session -t "=$SESSION" 2>/dev/null; then created=1; fi
 
 brief_ROUTE="You are ROUTE, the standing routing desk for $HUMAN. Follow your role file: route work, own the lane lifecycle, never edit files. Never set a /goal."
 brief_DECIDE="You are DECIDE, the standing decisions desk for $HUMAN. Load the running-the-decisions-desk skill (fleet:running-the-decisions-desk in Claude Code) and run it; its desk.sh is always: fleet decisions desk VERB, never a copy. Never set a /goal."
-brief_WATCH="You are WATCH, a standing desk for $HUMAN. Follow your role file. Look for work, read-only: peer_list for lanes that look stuck or quiet, peer_inbox for events nobody picked up. Report each finding to DECIDE in one short message (peer_send, or decision_open for an ask). Never edit files, never message ROUTE. Never set a /goal."
+brief_WATCH="You are WATCH, a standing desk for $HUMAN. Follow your role file. First standing duty: the live-call watch. Arm your live-call Monitor on the newest live transcript now, and again whenever it ends (a Monitor stops after 60 minutes and does not survive a resume); a LIVE-CALL message from live-nudge means a new call started. Look for work, read-only: peer_list for lanes that look stuck or quiet, peer_inbox for events nobody picked up. Report each finding to DECIDE in one short message (peer_send, or decision_open for an ask). Never edit files, never message ROUTE. Never set a /goal."
 brief_AUTH="You are AUTH, the standing auth desk for $HUMAN. Follow your role file: you own every login and auth problem and are the only session that runs interactive sign-ins, each through fleet auth begin/end. Start with fleet auth status and peer_inbox. Never edit files. Never set a /goal."
 brief_BROWSE="You are BROWSE, the standing browser desk for $HUMAN. Follow your role file: the coordination desks hand you browser tasks with peer_send and you send the result back; you close only agent-origin tabs. Start with fleet browse leases and peer_inbox. Never edit files. Never set a /goal."
 brief_LEARN="You are LEARN, a standing desk for $HUMAN. Follow your role file. Look for work, read-only: read $STATE/decisions-log.jsonl and finished lanes' goal files and list what you would card, each with its source and a verbatim quote, in your pane of window deskB. Never edit files. Never set a /goal."
@@ -300,6 +301,12 @@ status_pane() { # the WATCH window's non-LLM pane: `fleet watch status`, split u
   echo "OK WATCH status pane $sp"
 }
 
+live_nudge() { # issue #134: the non-LLM watcher that sends WATCH a LIVE-CALL message + wake per new live transcript
+  live WATCH || [ "$dry" = 1 ] || { echo "no live WATCH desk: live-nudge watcher not started"; return 0; }
+  if [ "$dry" = 1 ]; then printf 'would run: %q watch live-nudge ensure\n' "$FLEET"; return 0; fi
+  FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION "$FLEET" watch live-nudge ensure || echo "WARN live-nudge watcher not started"
+}
+
 slot() { # window index desk...: move the window of the first live desk named to that tmux window index (a window
   # whose left desk is down, --only, is found by its other desks); pane and window ids never change
   local w=$1 idx=$2 d= x wid cur occ; shift 2
@@ -331,6 +338,7 @@ pair deskB WATCH LEARN
 below deskB BROWSE LEARN
 tidy_deskb
 status_pane
+live_nudge
 passthrough_desks
 
 # fleet launch opened the session with a `home` window; drop it once deskA and deskB exist
