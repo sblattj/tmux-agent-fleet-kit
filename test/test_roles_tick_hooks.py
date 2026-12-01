@@ -184,6 +184,15 @@ class TestExpiry(HookBase):
         out = self.run_hooks([mk("auth", last_ago=60)], now=NOW + 3600)
         self.assertEqual(out, ["WAKE AUTH (expiry, 2 git-host token(s))"])
 
+    def test_keys_are_counted_apart_from_tokens(self):
+        with open(self.renew_out, "a") as f:
+            f.write(json.dumps({"at": "2027-01-15T08:00:00Z", "type": "auth.key-expiring", "ref": "key:speech-api",
+                                "kind": "ask", "title": "API key 'speech-api' is expiring in 5d"}) + "\n")
+        out = self.run_hooks([mk("auth", last_ago=60)])
+        self.assertEqual(out, ["WAKE AUTH (expiry, 1 git-host token(s) and 1 key(s))"])
+        self.assertEqual(self.sent(), ["fleet-tick|AUTH|WAKE (roles.toml wake expiry): 1 git-host token(s) and 1 "
+                                       "key(s) near their renew window; run fleet auth renew."])
+
     def test_only_when_wake_is_expiry(self):
         self.write_roles('[wake]\nauth = "event"\n')
         self.assertEqual(self.run_hooks([mk("auth", last_ago=60)]), [])

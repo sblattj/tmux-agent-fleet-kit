@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.46.0 (2026-12-01)
+
+### Added
+
+- `fleet auth renew` watches API keys that are not git-host tokens. A registry, `$FLEET_STATE/auth/keys.json`, kept with `fleet auth key set|rm|list`, holds each key's name, expiry, lead time (`--lead-days`, default `FLEET_AUTH_KEY_LEAD_DAYS` or 14), a renew hint, where its value is stored (by name) and the owning lane. Names and dates only: any field shaped like a secret is refused and nothing is written, and a hand-written unknown field such as `value` refuses the whole file. `renew` now lists every key after the tokens. A key inside its lead time or past expiry is due: AUTH and the human get a `due` line with the hint and the `key set` to run after renewing; any other role files one `fleet auth ask` per key while that ask is open. `--events` prints `auth.key-expiring` / `auth.key-expired` lines, so the roles.toml `wake.auth = "expiry"` tick wakes AUTH for keys too (`N key(s)` in the wake text). `fleet auth doctor` lists the keys (`OK`, `SOON`, `EXPIRED`). Tests in `test/test_auth_keys.py` and `test/test_roles_tick_hooks.py`; all 16 fail on the previous code. (#158)
+
 ## v0.45.1 (2026-12-01)
 
 ### Fixed

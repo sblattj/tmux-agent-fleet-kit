@@ -65,7 +65,13 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         first, mint after, flag lost keys. A gh OAuth token is never
                                                         revoked alone: without --whole-grant it opens a DECIDE call
   fleet auth renew [--events]                           anyone: the expiry watch. AUTH renews a token inside its window;
-                                                        any other role files one ask (lib/fleet_auth_githost.py, #77)
+                                                        any other role files one ask (lib/fleet_auth_githost.py, #77).
+                                                        Then every registered API key: one inside its lead time is due
+                                                        (AUTH gets the hint, others file one ask; #158)
+  fleet auth key set NAME --expires DATE [--lead-days N] [--renew HINT] [--store REF] [--owner LANE] [--note N]
+  fleet auth key rm NAME | fleet auth key list [--json]
+                                                        anyone: the registry of non-git API keys (names and dates only,
+                                                        a field shaped like a secret is refused; lib/fleet_auth_keys.py)
   fleet auth doctor [--json] [--no-keys]                anyone: each host/owner token, alive as the right login, days to
                                                         expiry, and every repo whose *DEPLOY_KEY* Actions secret has no
                                                         matching deploy key; exit 1 on a dead, missing or wrong-account
@@ -93,6 +99,8 @@ Files, all under $FLEET_STATE/auth/:
   helpers.json     optional, written by the human, never by the kit: [{name, ref, use}] pointing at their own local
                    scripts and skills ($FLEET_AUTH_HELPERS overrides the path). The kit ships no helper content.
                    An entry with "mcp": SERVER and a "hook" argv is the browser half of `fleet auth mcp-login SERVER`.
+  keys.json        `fleet auth key set|rm` keeps it ($FLEET_AUTH_KEYS overrides the path): [{name, expiresAt, leadDays?,
+                   renew?, store?, owner?, note?, updatedAt?, by?}]. Never a key's value; an unknown field is refused.
 
 Rules the code enforces:
   - begin, number and end run only as role auth or in the human's own shell (no FLEET_ROLE); every other role is
@@ -135,6 +143,8 @@ githost = _load("fleet_auth_githost")
 githost.bind(sys.modules[__name__])  # it uses this module's log, lock, begin/end and guards
 claude = _load("fleet_auth_claude")
 claude.bind(sys.modules[__name__])
+keys = _load("fleet_auth_keys")
+keys.bind(sys.modules[__name__])
 mcp = _load("fleet_auth_mcp")
 mcp.bind(sys.modules[__name__], claude)
 SLOT_SECS_DEFAULT = 900
@@ -1033,6 +1043,21 @@ def main(argv=None):
     rt.add_argument("--ask", dest="ask_id", default="", help="the ask this rotation serves, A<n>")
     rn = sp.add_parser("renew", help="the expiry watch: renew tokens inside their window (AUTH), or ask AUTH once")
     rn.add_argument("--events", action="store_true", help="print one WATCH event line per token needing work")
+    ky = sp.add_parser("key", help="the registry of non-git API keys and their expiry dates (names and dates only)")
+    ksp = ky.add_subparsers(dest="key_cmd")
+    ks = ksp.add_parser("set", help="add a key or update it in place")
+    ks.add_argument("name")
+    ks.add_argument("--expires", required=True, help="ISO date or datetime (2027-03-01 or 2027-03-01T21:18Z)")
+    ks.add_argument("--lead-days", type=float, default=None,
+                    help="days before expiry the watch asks AUTH (default FLEET_AUTH_KEY_LEAD_DAYS or 14)")
+    ks.add_argument("--renew", default=None, help="how it is renewed: a console, a helper command (never the value)")
+    ks.add_argument("--store", default=None, help="where the value lives, by name (a keychain item, a secret entry)")
+    ks.add_argument("--owner", default=None, help="the lane that owns the key")
+    ks.add_argument("--note", default=None)
+    kr = ksp.add_parser("rm", help="drop a key from the registry")
+    kr.add_argument("name")
+    kl = ksp.add_parser("list", help="each key: expiry, days left, lead time, OK / SOON / EXPIRED")
+    kl.add_argument("--json", action="store_true")
     dr = sp.add_parser("doctor", help="each git-host token: answers as the right login? days to expiry")
     dr.add_argument("--no-keys", action="store_true", help="skip the *DEPLOY_KEY* secret vs deploy key check")
     cl = sp.add_parser("claude-login", help="AUTH only: sign the Claude CLI in again as the expected account, no human step")
@@ -1218,6 +1243,7 @@ def main(argv=None):
             return 1
         elif args.cmd == "renew":
             res = githost.renew(args.events)
+            kres = keys.renew(args.events)
             for e, p, action in res:
                 if args.events:
                     if action == "event":
@@ -1227,7 +1253,38 @@ def main(argv=None):
                                                      p.get("expires") or "never", action))
             if not res and not args.events:
                 print("(no git-host tokens configured or known to gh: %s)" % githost.config_path())
+            for ks_, action in kres:
+                if args.events:
+                    if action == "event":
+                        print(keys.event_line(ks_))
+                    continue
+                print(keys.line(ks_, action))
+            if not kres and not args.events:
+                print("(no API keys registered: %s)" % keys.path())
             return 1 if any(a.startswith("not renewed") for _, _, a in res) else 0
+        elif args.cmd == "key":
+            if args.key_cmd == "set":
+                e, updated = keys.set_key(args.name, args.expires, lead=args.lead_days, renew=args.renew,
+                                          store=args.store, owner=args.owner, note=args.note)
+                print("OK key %s %s: %s" % (e["name"], "updated" if updated else "added",
+                                            keys.line(keys.status(e), "registered")))
+                return 0
+            if args.key_cmd == "rm":
+                keys.rm_key(args.name)
+                print("OK key %s removed" % args.name)
+                return 0
+            if args.key_cmd == "list":
+                ss = [keys.status(e) for e in keys.entries()]
+                if args.json:
+                    print(json.dumps(ss, indent=2))
+                    return 0
+                for k in ss:
+                    print(keys.doctor_line(k).strip())
+                if not ss:
+                    print("(no API keys registered: %s)" % keys.path())
+                return 0
+            ky.print_help()
+            return 2
         elif args.cmd == "claude-login":
             rc, r = claude.login(ask_id=args.ask_id, expect_account=args.expect_account, expect_org=args.expect_org)
             if args.json:
@@ -1276,8 +1333,10 @@ def main(argv=None):
             return 0
         elif args.cmd == "doctor":
             rc, rows, extra, src = githost.doctor(keys=not args.no_keys)
+            krows = [keys.status(e) for e in keys.entries()]
             if args.json:
-                print(json.dumps({"tokens": rows, "ghFailed": extra, "source": src, "rc": rc}, indent=2))
+                print(json.dumps({"tokens": rows, "ghFailed": extra, "source": src, "keys": krows, "rc": rc},
+                                 indent=2))
                 return rc
             print("git-host tokens (from %s):" % src)
             for r in rows:
@@ -1303,6 +1362,10 @@ def main(argv=None):
                                                                                          a["state"]))
             if not rows and not extra:
                 print("  (none: list them in %s)" % githost.config_path())
+            if krows:
+                print("API keys (from %s):" % keys.path())
+                for k in krows:
+                    print(keys.doctor_line(k))
             if rc:
                 print("restore: fleet auth restore git-host --host H --owner O (AUTH runs it; others: fleet auth ask)")
             return rc

@@ -12,7 +12,8 @@ Nothing wakes a lane while ROUTE is not ticking.
                  the same number the tick table prints as LAST-ACTIVE; 0 (never) counts as idle.
   wake expiry    auth only; a live AUTH (pane alive), else a parked one: the mesh send reopens a parked lane on
                  delivery (lib/fleet_mesh.py deliver), so idle_park.auth pairs with wake.auth = "expiry". At most once an hour (wake.json "_expiry_checked") `fleet auth renew --events` runs
-                 in a subprocess (timeout 60 s); each event line is a git-host token near its renew window. AUTH is
+                 in a subprocess (timeout 60 s); each event line is a git-host token near its renew window, or a registered API
+                 key (#158, type auth.key-*) inside its lead time. AUTH is
                  woken once per due-token set (wake.json "_expiry_set" holds the refs last announced; an empty
                  result clears it). With no git-host entries the command prints nothing and nothing happens.
   register_renew {every, run, timeout?}: when $FLEET_STATE/register-renew.json {"at": iso, "rc": N} is missing or at
@@ -49,7 +50,7 @@ import fleet_roles  # noqa: E402
 DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "outbox")
 # the first %s is where the wake came from: "roles.toml", or "cost mode" when the cost-mode preset set it (issue #147)
 WAKE_TEXT = "WAKE (%s wake %s): run your standing duties now, then go back to waiting for messages."
-EXPIRY_TEXT = ("WAKE (%s wake expiry): %d git-host token(s) near their renew window; run fleet auth renew.")
+EXPIRY_TEXT = ("WAKE (%s wake expiry): %s near their renew window; run fleet auth renew.")
 EXPIRY_EVERY = 3600
 EXPIRY_TIMEOUT = 60
 SEND_TIMEOUT = 30
@@ -154,6 +155,12 @@ def _send(frm, to, text, timeout=SEND_TIMEOUT):
 
 # ---- wake cron:D -----------------------------------------------------------------------------------------------
 
+def _expiry_what(tokens, keys):
+    """'1 git-host token(s)', '1 key(s)' or '1 git-host token(s) and 1 key(s)'."""
+    parts = (["%d git-host token(s)" % tokens] if tokens or not keys else []) + (["%d key(s)" % keys] if keys else [])
+    return " and ".join(parts)
+
+
 def _src_word(src):
     """Issue #147: the words a message uses for where a setting came from."""
     return "cost mode" if src == "cost-mode" else "roles.toml"
@@ -207,14 +214,17 @@ def _expiry_wake(lanes, settings, now, wake, emit):
     rc, out = _run(argv, _float_env("FLEET_TICK_HOOKS_EXPIRY_TIMEOUT", EXPIRY_TIMEOUT))
     if rc != 0:
         return  # a slow or broken check says nothing; the next hour tries again
-    refs = []
+    refs, key_refs = [], set()
     for ln in out.splitlines():
         try:
             ev = json.loads(ln)
         except ValueError:
             continue
         if isinstance(ev, dict):
-            refs.append(str(ev.get("ref") or ev.get("title") or ln))
+            ref = str(ev.get("ref") or ev.get("title") or ln)
+            refs.append(ref)
+            if str(ev.get("type") or "").startswith("auth.key-"):  # a registered API key (#158), not a token
+                key_refs.add(ref)
     refs = sorted(set(refs))
     if refs == (wake.get("_expiry_set") or []):
         return
@@ -224,11 +234,12 @@ def _expiry_wake(lanes, settings, now, wake, emit):
         return
     name = auth[0]["name"]
     timeout = REOPEN_SEND_TIMEOUT if auth[0].get("status") == "parked" else SEND_TIMEOUT
-    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, EXPIRY_TEXT % (_src_word(src), len(refs)), timeout)
+    what = _expiry_what(len(refs) - len(key_refs), len(key_refs))
+    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, EXPIRY_TEXT % (_src_word(src), what), timeout)
     if ok:
         wake["_expiry_set"] = refs
         _write_json(os.path.join(_state(), "wake.json"), wake)
-        emit("WAKE %s (expiry, %d git-host token(s))" % (name, len(refs)))
+        emit("WAKE %s (expiry, %s)" % (name, what))
     else:
         emit("WAKE %s failed (%s)" % (name, detail))
 

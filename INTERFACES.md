@@ -1778,7 +1778,10 @@ fleet bootstrap ...                                                             
     Exit 0 ok, 1 failed (a failed revoke mints nothing), 3 refused. Row: `token-rotate`.
   - `renew [--events]` (anyone; auth and unset renew, other roles file one `ask` per token while it is open): tokens
     dead or inside `renewDays` (default `FLEET_AUTH_RENEW_DAYS`, 3). `--events` prints WATCH event lines for a
-    `command` source. Exit 1 when a renew it ran failed; a token handed to AUTH as an ask exits 0.
+    `command` source. Exit 1 when a renew it ran failed; a token handed to AUTH as an ask exits 0. After the tokens
+    it prints one `key/<name>: expires <iso> (<d>d, lead <L>d): <action>` line per registered API key (below).
+  - `doctor` also lists every registered API key (`OK`, `SOON`, `EXPIRED`; `--json` adds `keys`); keys never change
+    its exit code.
   - `doctor [--json] [--no-keys]` (anyone): per host/owner `DEAD`, `WRONG-ACCOUNT`, `MISSING`, `SOON`, `UNKNOWN` or
     alive with days left, gh accounts that fail to log in, and per `*DEPLOY_KEY*` Actions secret `ok`,
     `NO-DEPLOY-KEY` or `UNKNOWN`. Exit 1 on a dead, missing or wrong-account token or a `NO-DEPLOY-KEY`.
@@ -1796,6 +1799,19 @@ fleet bootstrap ...                                                             
     line is JSON (`whoami` -> `{"login"}`, `confirm`/`mint` -> `{"ok", "login"?, "expires"?, "reason"?}`); output
     shaped like a secret fails the step unread. A step never revokes. Rows: `token-check`, `token-renew`,
     `token-restore`, `token-rotate`, `token-keys`.
+- Non-git API keys (#158, `lib/fleet_auth_keys.py`). Registry `auth/keys.json` (`FLEET_AUTH_KEYS`): `[{name,
+  expiresAt, leadDays?, renew?, store?, owner?, note?, updatedAt?, by?}]`; names and dates only. `store` names where
+  the value lives (a keychain item), `renew` says how it is renewed, `owner` is the owning lane. Every text field goes
+  through the secret check (refused, nothing written), and an unknown field (say `value`) refuses the whole file.
+  - `key set NAME --expires DATE [--lead-days N] [--renew HINT] [--store REF] [--owner LANE] [--note N]` (anyone):
+    add, or update in place keeping the fields not given. DATE is ISO; a bare date is 00:00 UTC. Prints `OK key NAME
+    added|updated: ...`. `key rm NAME` (exit 1 when absent). `key list [--json]`: `FLAG NAME expires ISO (Dd, lead
+    Ld)`, FLAG `OK`, `SOON` (days <= lead) or `EXPIRED`.
+  - `renew`: a key is due inside `leadDays` (default `FLEET_AUTH_KEY_LEAD_DAYS`, 14) or past expiry. The kit never
+    renews a key. Auth and unset get `due, renew: <hint>; then fleet auth key set NAME --expires <new date>`; any other
+    role files one `ask` (`renew API key 'NAME' (...)`, with the hint, store and owner) while it is open, so a resolved
+    ask whose expiry was not moved is asked again. `--events`: `auth.key-expiring` / `auth.key-expired`, `ref`
+    `key:NAME`; the roles.toml expiry wake counts them as `N key(s)`. Keys never change renew's exit code.
 - `claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]` (auth or unset; #77,
   `lib/fleet_auth_claude.py`): runs `claude auth login --claudeai` on a pty (API keys unset, `BROWSER` a no-op), checks
   the authorize URL host against the allowlist (`FLEET_AUTH_CLAUDE_HOSTS`), runs the browser step `whoami` and compares
