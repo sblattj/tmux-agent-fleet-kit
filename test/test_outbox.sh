@@ -183,6 +183,7 @@ eq "sync never reverts a message already sent" sent "$(state m1)"
 # ---- (9) sync, whosaid format (drafts list --json): states and sent message ids map onto the ledger
 cat > "$T/list.json" <<'EOF'
 [{"id": "w1", "to": "pat", "topic": "dns", "state": "verified, changed since staged", "content_hash": "aaaa", "staged_hash": "bbbb"},
+ {"id": "w4", "to": "lou", "topic": "q", "state": "staged", "content_hash": "cccc", "staged_hash": "cccc", "replied_since_staged": true},
  {"id": "w2", "to": "kim", "topic": "notes", "state": "sent", "sent_message": {"at": "x", "mid": "mid-9", "folder": "f"}},
  {"id": "w3", "to": "kim", "topic": "draft", "state": "drafting"}]
 EOF
@@ -195,6 +196,8 @@ eq "whosaid sent is sent" sent "$(state w2)"
 eq "whosaid sent_message.mid is the message id" mid-9 "$(jq -r .w2.messageId "$L")"
 eq "whosaid drafting is drafted" drafted "$(state w3)"
 eq "whosaid to is the chat" pat "$(jq -r .w1.chat "$L")"
+eq "whosaid content_hash is the ledger hash an approval binds to" cccc "$(jq -r .w4.sha "$L")"
+t "whosaid replied_since_staged is flagged" bash -c 'printf "%s\n" "$1" | grep "^w4 " | grep -q replied-since-staged' _ "$(ob ll)"
 
 # ---- (10) stage runs the adapter's stage command with the id; a failing stage leaves the state alone
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$1" >> "%s/staged.log"\n' "$T" > "$T/bin/fake-stage"; chmod +x "$T/bin/fake-stage"

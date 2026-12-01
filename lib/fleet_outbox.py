@@ -295,7 +295,7 @@ def normalize(fmt, raw):
                  "state": "sent" if st.startswith("sent") or st.startswith("edit") else WHOSAID_STATE.get(st, "drafted"),
                  "messageId": (sm.get("mid") or sm.get("message_id")) if isinstance(sm, dict) else sm,
                  "from": (r.get("owner") or {}).get("lane") or (r.get("owner") or {}).get("sessionId"),
-                 "updatedAt": r.get("updated_at")}
+                 "updatedAt": r.get("updated_at"), "replied": r.get("replied_since_staged")}
             if st == "verified, changed since staged":
                 m["flag"] = "changed-since-staged"
         else:
