@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.47.5 (2026-12-01)
+
+### Fixed
+
+- `fleet decisions intake` no longer skips a line silently. Each skipped line also gets an entry in the new `why` list (`line`, `why`, and for a wrong shape `expected`), and the CLI prints the same on stderr; `skipped` keeps its text. A line that starts like a task candidate but is prose, has no url, or has extra words outside the quote is named as such, with the one accepted form `TASK-CANDIDATE <eid> <ref> "<quote>" <url>`; any other unknown line lists every form intake knows. (#193)
+- WATCH always sends that form. `roles/watch.md` (and `roles/watch.codex.toml`) state it with an example for a live-call candidate, and the feed run builds each line with `fleet_watch_contract.task_candidate_line`, which strips double quotes and line breaks from the quote and fills an empty ref or url with `-`. Re-run the role install (or restart the WATCH desk) to pick up the new role text. (#193)
+
 ## v0.47.4 (2026-12-01)
 
 ### Fixed
