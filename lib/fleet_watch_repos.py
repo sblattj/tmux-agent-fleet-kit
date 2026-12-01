@@ -3,7 +3,8 @@ only the human writes. WATCH polls and maps webhooks for accepted repos only.
 
   fleet watch repos suggested [--all] [--json]           the suggestion (#149's ranking); a private account's names
                                                            are withheld unless --all
-  fleet watch repos accepted [--json]                    what WATCH polls, plus the problem-probe repos
+  fleet watch repos accepted [--json]                    what WATCH polls, plus the problem-probe repos (#181: a
+                                                         subset of the accepted repos)
   fleet watch repos accept <owner/repo...> [--account L]  the human accepts repos (refused for agent roles)
   fleet watch repos drop <owner/repo...> [--account L]    the human drops repos (refused for agent roles)
   fleet watch repos ask                                  one reconcile pass now: apply an answered call, or open one
@@ -334,8 +335,31 @@ def _watch_cfg(state=None):
 
 
 # --- output ----------------------------------------------------------------------------------------------------
+def all_accepted(state=None, private=False):
+    """Every repo the human accepted (#181): each account's list in accepted-repos.json (the default account first),
+    plus the literal "repos" lists of watch.json github sources (typed by the human, so accepted as written). A
+    private account's repos are left out unless `private`: their names would go into probe lines, rows and briefs,
+    and #166 keeps them out of calls and logs. Deduped, case kept."""
+    acc = load_accepted(state)
+    dflt = str(acc.get("default") or "").lower()
+    out = []
+    for login, repos in sorted(acc["accounts"].items(), key=lambda kv: (kv[0].lower() != dflt, kv[0].lower())):
+        if private or not _private(state, login):
+            out += repos
+    for s in (_watch_cfg(state) or {}).get("sources") or []:
+        if isinstance(s, dict) and s.get("kind") == "github" and isinstance(s.get("repos"), list):
+            out += [r for r in s["repos"] if valid_repo(r)]
+    seen, res = set(), []
+    for r in out:
+        if r.lower() not in seen:
+            seen.add(r.lower())
+            res.append(r)
+    return res
+
+
 def problem_repos(state=None):
-    """The accepted problem-probe repos (listener.json probe.problemRepos, then aliases.default)."""
+    """The problem-probe candidates (#181): the accepted repos, narrowed to listener.json probe.problemRepos when set
+    (it never adds an unaccepted repo; aliases.default adds none). The same rule fleet probe hear applies."""
     p = os.path.join(A.state_dir(state), "listener.json")
     try:
         with open(p) as f:
@@ -343,16 +367,20 @@ def problem_repos(state=None):
     except (OSError, ValueError):
         raw = {}
     pr = (raw.get("probe") or {}) if isinstance(raw, dict) else {}
-    out = [r for r in list(pr.get("problemRepos") or []) + [(pr.get("aliases") or {}).get("default")] if valid_repo(r)]
-    return list(dict.fromkeys(out))
+    narrow = [r for r in list(pr.get("problemRepos") or []) if valid_repo(r)]
+    acc = {}
+    for r in all_accepted(state):
+        acc.setdefault(r.lower(), r)
+    keys = list(dict.fromkeys(r.lower() for r in narrow)) if narrow else list(acc)
+    return [acc[k] for k in keys if k in acc]
 
 
 def problem_line(state=None):
     rs = problem_repos(state)
     if rs:
         return "problem probes: %d accepted repo(s), during a live whosaid call only" % len(rs)
-    return ("problem probes: idle, no accepted repos (set probe.problemRepos or probe.aliases.default in "
-            "listener.json)")
+    return ("problem probes: idle, no accepted repo to search (accept repos with `fleet watch repos accept`; "
+            "probe.problemRepos in listener.json only narrows that list)")
 
 
 def render_accepted(state=None):

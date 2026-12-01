@@ -23,9 +23,10 @@ Mentions (a line may name several):
 Problems (issue #144): a line that names no target but states a problem (a failure, a timeout, a regression, a
 slowdown, "we don't know why") starts one read-only problem probe through `fleet probe start --problem`: WATCH
 registers the probe row and sends ROUTE one PROBE-REQUEST (the only line WATCH ever sends ROUTE). The probe looks
-for likely causes and fixes across the candidate repos (probe.problemRepos, then aliases.default), and its findings
-come back to DECIDE as a call whose options are its solutions, plus no and nuke. No candidate repo: not probed,
-noted. Problem probes stop while `fleet auto status` says WATCH is off (#142), and start only during an active whosaid
+for likely causes and fixes across the candidate repos, and its findings come back to DECIDE as a call whose options
+are its solutions, plus no and nuke. The candidates are the repos the human accepted (#181: watch/accepted-repos.json
+plus literal watch.json github repos lists, read at each problem; a private account's repos are left out), narrowed to probe.problemRepos when that is set;
+problemRepos never adds an unaccepted repo and aliases.default adds none. Nothing accepted: not probed, noted. Problem probes stop while `fleet auto status` says WATCH is off (#142), and start only during an active whosaid
 call (#166): between call_started and call_ended on the stream, else while a live transcript ($FLEET_LIVE_GLOB, see
 fleet_live_nudge) is still growing and its meta does not say ended. An explicit call_ended wins; unknown is not live.
 
@@ -108,13 +109,30 @@ def same_problem(a, b):
     return len(wa & wb) / float(min(len(wa), len(wb))) >= 0.5
 
 
-def problem_candidates(cfg):
-    """Repos a problem with no target in it is probed across: probe.problemRepos, then aliases.default."""
-    out = []
-    for r in list(cfg.get("problemRepos") or []) + [cfg.get("aliases", {}).get("default")]:
-        if r and valid_target(r) and r not in out:
-            out.append(r)
-    return out
+def problem_candidates(cfg, accepted):
+    """Repos a problem with no target in it is probed across (#181): the repos the human accepted, narrowed to
+    probe.problemRepos when that is set. problemRepos never adds an unaccepted repo and aliases.default adds nothing;
+    nothing accepted means no candidate. Matching ignores case; the accepted spelling is kept."""
+    acc = {}
+    for r in accepted or []:
+        if isinstance(r, str) and valid_target(r):
+            acc.setdefault(r.lower(), r)
+    narrow = [r.lower() for r in cfg.get("problemRepos") or [] if valid_target(r)]
+    keys = list(dict.fromkeys(narrow)) if narrow else list(acc)
+    return [acc[k] for k in keys if k in acc]
+
+
+def accepted_repos(state=None):
+    """Every repo the human accepted (fleet_watch_repos.all_accepted); [] on any doubt, so a probe never runs on an
+    unread list."""
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fleet_watch_repos", os.path.join(LIB, "fleet_watch_repos.py"))
+        wr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wr)
+        return wr.all_accepted(state)
+    except Exception:
+        return []
 
 
 def problem_statement(kind, text):
@@ -164,10 +182,11 @@ class ProbeAsks:
     problem(text, speaker, clock, statement, candidates) starts one problem probe and returns the line it sent
     (issue #144); None (the default) turns problem detection off for this caller."""
 
-    def __init__(self, cfg, send, note=None, now=time.time, is_secret=None, problem=None, live=None):
+    def __init__(self, cfg, send, note=None, now=time.time, is_secret=None, problem=None, live=None, accepted=None):
         self.cfg = config(cfg)
         self.send = send
         self.problem = problem
+        self.accepted = accepted or accepted_repos  # #181: read at each problem, so an accept or drop applies at once
         self.live = live or live_call_active  # #166: problem probes only during an active whosaid call
         self.note = note or (lambda s: None)
         self.now = now
@@ -224,8 +243,12 @@ class ProbeAsks:
             return []
         self.problems.append(text)
         short = " ".join(text.split())[:60]
-        cands = problem_candidates(self.cfg)
-        why = None if cands else "no repo to search: set probe.problemRepos or aliases.default"
+        try:
+            cands = problem_candidates(self.cfg, self.accepted())
+        except Exception:
+            cands = []
+        why = None if cands else ("no accepted repo to search: the human accepts repos with `fleet watch repos "
+                                  "accept`; probe.problemRepos only narrows that list")
         if not why:
             try:
                 live = bool(self.live())
@@ -302,7 +325,7 @@ def read_cfg(path):
     return json.loads(text) if text.strip() else {}
 
 
-def run(stream, cfg, send, note, is_secret, parse, problem=None, live=None):
+def run(stream, cfg, send, note, is_secret, parse, problem=None, live=None, accepted=None):
     """Drive ProbeAsks from a line stream. Returns the count of asks and problem probes sent.
     Issue #166: the stream's own call events say whether a call is active (call_started or an utterance event of a
     session that has not ended: yes; call_ended: no); with no event seen yet, `live` (default live_call_active) does."""
@@ -310,7 +333,8 @@ def run(stream, cfg, send, note, is_secret, parse, problem=None, live=None):
     ended_sessions = set()
     fallback = live or live_call_active
     pa = ProbeAsks(cfg, send, note, is_secret=is_secret, problem=problem,
-                   live=lambda: seen["live"] if seen["live"] is not None else fallback())
+                   live=lambda: seen["live"] if seen["live"] is not None else fallback(),
+                   accepted=accepted)
     n = ended = 0
     for raw in stream:
         line = raw.strip()

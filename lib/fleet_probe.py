@@ -890,10 +890,18 @@ def start_problem(candidates, statement, text, speaker="", clock="", cli="claude
         check_target(c)
         if c not in cands:
             cands.append(c)
-    nk = nuked()
-    live = [c for c in cands if c not in nk]
     if not cands:
         raise ValueError("a problem probe needs at least one candidate repo")
+    if role() == "watch":  # #181: WATCH probes only repos the human accepted (private accounts' repos excluded)
+        import fleet_probe_hear as H0
+        acc = set(r.lower() for r in H0.accepted_repos())
+        out = [c for c in cands if c.lower() not in acc]
+        cands = [c for c in cands if c.lower() in acc]
+        if not cands:
+            return None, ("NOT ACCEPTED %s: WATCH probes only repos the human accepted (`fleet watch repos accept`)"
+                          % ", ".join(out))
+    nk = nuked()
+    live = [c for c in cands if c not in nk]
     if not live:
         return None, "NUKED %s: not probed until `fleet probe resume`" % ", ".join(cands)
     ok, why = can_host(cli)
@@ -1408,7 +1416,7 @@ def main(argv):
                 pid, line = start_problem(pos, o["problem"], o.get("heard") or o["problem"], o.get("speaker") or "",
                                           o.get("clock") or "", cli=o.get("cli") or "claude")
                 print(line)
-                return 3 if line.startswith("NUKED") else 0
+                return 3 if line.startswith(("NUKED", "NOT ACCEPTED")) else 0
             if len(pos) != 1:
                 return usage()
             pid, line = start(pos[0], cli=o.get("cli") or "claude", what=o.get("what") or "", eid=o.get("eid"))

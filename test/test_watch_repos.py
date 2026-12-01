@@ -292,7 +292,8 @@ class LiveGateTest(Base):
             started.append(text)
             return "PROBE-REQUEST probe-%d %s" % (len(started), cands[0])
         H.run(lines, {"problemRepos": ["acme/platform"], "minGapSec": 0}, lambda s: None, lambda s: None,
-              L.is_secret, lambda line: L.parse_utterance(line, {}), problem=problem)
+              L.is_secret, lambda line: L.parse_utterance(line, {}), problem=problem,
+              accepted=lambda: ["acme/platform"])  # #181: candidates come from the accepted list
         return started
 
     def ev(self, event, **kw):
@@ -325,6 +326,7 @@ class LiveGateTest(Base):
         lis = L.Listener(L.load_config({"probe": {"problemRepos": ["acme/platform"], "minGapSec": 0},
                                         "batchSec": 0}))
         got = []
+        lis.probe.accepted = lambda: ["acme/platform"]  # #181: so only the live gate can stop it
         lis.probe.problem = lambda *a: (got.append(a[0]), "PROBE-REQUEST probe-1 acme/platform")[1]
         lis.feed(L.parse_utterance(json.dumps({"clock": "10:00:20", "speaker": "Bob_Example", "text": self.PROBLEM})))
         lis.flush()

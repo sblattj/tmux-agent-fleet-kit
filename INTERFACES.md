@@ -244,7 +244,8 @@ fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK
 fleet probe hear [--config F] [--plain]  stdin: call lines (whosaid live follow --agent events, or fleet listen lines) -> PROBE-ASK lines to $FLEET_DECIDE (#86)
                                          a problem line with no target -> fleet probe start <cands> --problem: one
                                          PROBE-REQUEST + PROBLEM "<line>" (<who>, <clock>) candidates=a,b to ROUTE (#144);
-                                         config probe.problems (default true), probe.problemRepos [owner/repo]
+                                         config probe.problems (default true), probe.problemRepos [owner/repo];
+                                         candidates = the accepted repos, narrowed by problemRepos; none accepted, no probe (#181)
 fleet probe start <o/r>... --problem TEXT [--heard L --speaker S --clock C]  role watch|decide; refused while WATCH auto is off
 fleet probe report <id> ... --solutions JSON  up to 3 {fix, quotes, cost}: the call's options become fix 1..N, no, nuke;
                                          a fix N pick forwards one TASK probe:<id> <repo> "fix N for <problem>: <fix>" ... by human:<Qn>

@@ -279,6 +279,12 @@ class TestSolutionCall(Base):
             {"fix": "split the slow integration suite", "quotes": ["integration: 41m"], "cost": "a day, low risk"},
             {"fix": "cache the dependency install", "quotes": ["npm ci took 9m"], "cost": "an hour"}]
 
+    def setUp(self):
+        super().setUp()
+        os.makedirs(os.path.join(self.state, "watch"), exist_ok=True)  # #181: WATCH probes only accepted repos
+        with open(os.path.join(self.state, "watch", "accepted-repos.json"), "w") as f:
+            json.dump({"default": "acme", "accounts": {"acme": ["acme/platform", "acme/widget"]}}, f)
+
     def solution_probe(self, pick=None, sols=None):
         self.as_role("watch", "WATCH")
         pid, line = P.start_problem(["acme/platform"], "timeout: the nightly build has timed out twice",
