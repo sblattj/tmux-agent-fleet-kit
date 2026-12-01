@@ -9,11 +9,13 @@ Config: ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/mcp.json ("//" 
 
   {
     "servers": {
-      "<name>": {"command": "/abs/or/~/path", "args": ["..."], "env": {"KEY": "value"}}
+      "<name>": {"command": "/abs/or/~/path", "args": ["..."], "env": {"KEY": "value"},
+                 "tools": ["tool_a", "tool_b"]}
     },
     "roles": {
       "auth":   ["<name>"],
       "worker": ["<name>", "<name>"],
+      "probe":  ["<name with a tools list>"],
       "*":      []
     }
   }
@@ -23,7 +25,13 @@ Config: ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/mcp.json ("//" 
   - A server keeps its name, so its tools keep their names (mcp__<name>__<tool> in Claude Code). A server
     attached here replaces a same-named one from the user's own CLI config for that lane (Claude Code: the
     --mcp-config entry wins; codex: the -c override wins; opencode: OPENCODE_CONFIG_CONTENT is merged last).
-  - The probe role never gets these: its MCP surface is fixed (fleet_probe.py).
+  - "tools" (optional) is the server's tool allowlist: the lane talks to lib/fleet_mcp_filter.py, which starts the
+    real server, hides every other tool from tools/list and refuses a tools/call for it. That is the enforcement,
+    since lanes run with permission prompts off and Claude Code's --tools only cuts built-ins.
+  - The probe role gets only roles["probe"] (never "*"), and every server in it must have a "tools" list; a
+    gateway tool that runs other tools by name (any name ending in call_tool) is refused in a probe's list, so a
+    probe can't reach a write tool through it. Only claude probes attach them (the launcher drops them, with a
+    warning, for an opencode or kiro probe, whose agent allowlists hold only fleet and fleet-probe).
 
 Usage:
   fleet_mcp_direct.py path
@@ -92,6 +100,10 @@ def load(path=None):
             raise ConfigError("%s: server %s needs a command string" % (path, n))
         if not isinstance(s.get("args", []), list) or not all(isinstance(a, str) for a in s.get("args", [])):
             raise ConfigError("%s: server %s args must be a list of strings" % (path, n))
+        tools = s.get("tools")
+        if tools is not None and (not isinstance(tools, list) or not tools
+                                  or not all(isinstance(t, str) and NAME_RE.match(t) for t in tools)):
+            raise ConfigError("%s: server %s tools must be a non-empty list of tool names" % (path, n))
         env = s.get("env", {})
         if not isinstance(env, dict) or not all(ENV_RE.match(k) and isinstance(v, str) for k, v in env.items()):
             raise ConfigError("%s: server %s env must map env names to strings" % (path, n))
@@ -121,16 +133,28 @@ def expand_spec(spec):
     return out
 
 
+FILTER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_mcp_filter.py")
+
+
+def wrap_filter(name, spec, tools):
+    """The lane starts the allowlist proxy, which starts the real server (same env)."""
+    out = {"command": "python3",
+           "args": [FILTER, "--allow", ",".join(tools), "--name", name, "--", spec["command"]] + spec["args"]}
+    if spec.get("env"):
+        out["env"] = spec["env"]
+    return out
+
+
 def _split(s):
     return [x for x in (s or "").split(",") if x]
 
 
 def resolve(cfg, role, add="", only=None):
     """Ordered {name: expanded spec} for one lane. only='none' attaches nothing; only=list replaces the role list."""
-    if role == "probe":
-        return {}
     if only is not None:
         names = [] if only == "none" else _split(only)
+    elif role == "probe":
+        names = list(cfg["roles"].get("probe", []))  # never "*": a probe gets only what is named for it
     else:
         roles = cfg["roles"]
         names = list(roles.get(role, roles.get("*", [])))
@@ -148,7 +172,15 @@ def resolve(cfg, role, add="", only=None):
                 raise ConfigError("server %s: command is not an executable file: %s" % (n, cmd))
         elif not _which(cmd):
             raise ConfigError("server %s: command not on PATH: %s" % (n, cmd))
-        out[n] = spec
+        tools = cfg["servers"][n].get("tools")
+        if role == "probe":
+            if not tools:
+                raise ConfigError("server %s has no tools allowlist, so role probe can't have it (add \"tools\": [...])" % n)
+            gw = [t for t in tools if t.endswith("call_tool")]
+            if gw:
+                raise ConfigError("server %s: role probe can't allow gateway tool %s (it runs any tool by name)"
+                                  % (n, ", ".join(gw)))
+        out[n] = wrap_filter(n, spec, tools) if tools else spec
     return out
 
 

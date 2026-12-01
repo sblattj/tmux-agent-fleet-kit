@@ -551,13 +551,14 @@ cmd_launch() {
   local mcpargs=(--role "$role") mcpnames= mcperr
   [ -z "$mcpadd" ] || mcpargs+=(--add "$mcpadd")
   [ -z "$mcponly" ] || mcpargs+=(--only "$mcponly")
-  if [ "$role" != probe ]; then
-    mcpnames=$(python3 "$ROOT/lib/fleet_mcp_direct.py" names "${mcpargs[@]}" 2>&1) || die "direct MCP (mcp.json): ${mcpnames#FAIL }"
-    if [ -n "$mcpnames" ]; then
-      case $cli in kiro|agy) printf 'warn: direct MCP servers (%s) are not attached on --cli %s: add them to its own MCP config\n' "$mcpnames" "$cli" >&2; mcpnames= ;; esac
+  # A probe gets only roles.probe servers, each behind its tools allowlist proxy (fleet_mcp_direct.py refuses one
+  # without a list, or one that allows a call_tool gateway).
+  mcpnames=$(python3 "$ROOT/lib/fleet_mcp_direct.py" names "${mcpargs[@]}" 2>&1) || die "direct MCP (mcp.json): ${mcpnames#FAIL }"
+  if [ -n "$mcpnames" ]; then
+    if [ "$role" = probe ] && [ "$cli" != claude ]; then
+      printf 'warn: direct MCP servers (%s) are not attached to a --cli %s probe: its agent allowlist holds only fleet and fleet-probe (claude probes only)\n' "$mcpnames" "$cli" >&2; mcpnames=
     fi
-  elif [ -n "$mcpadd" ] || { [ -n "$mcponly" ] && [ "$mcponly" != none ]; }; then
-    die "role probe never gets direct MCP servers (its MCP surface is fixed)"
+    case $cli in kiro|agy) [ -z "$mcpnames" ] || printf 'warn: direct MCP servers (%s) are not attached on --cli %s: add them to its own MCP config\n' "$mcpnames" "$cli" >&2; mcpnames= ;; esac
   fi
   local strip=$STRIP
   for k in ${FLEET_STRIP_EXTRA:-}; do
@@ -621,8 +622,14 @@ cmd_launch() {
       fi
       rflags=" --settings $(printf '%q' "$rdir/$role.claude.json") --append-system-prompt-file $(printf '%q' "$rprompt")"
       # fleet-mesh per launch: peer_inbox is every lane's mailbox; nothing is written to the user's Claude config
-      if [ "$role" = probe ]; then # built-ins cut to read tools; MCP: only the mesh inbox and the fleet-probe verbs
-        rflags="$rflags --tools Read,Grep,Glob,WebFetch --strict-mcp-config --mcp-config $(printf '%q' "$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" --arg p "$ROOT/lib/fleet_probe.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$p,"serve"]}}}')")"
+      if [ "$role" = probe ]; then # built-ins cut to read tools; MCP: the mesh inbox, the fleet-probe verbs, and
+        # roles.probe servers from mcp.json, each behind its tools allowlist proxy (lib/fleet_mcp_filter.py)
+        local pmcp
+        pmcp=$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" --arg p "$ROOT/lib/fleet_probe.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$p,"serve"]}}}')
+        if [ -n "$mcpnames" ]; then
+          pmcp=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli claude "${mcpargs[@]}" --base "$pmcp" 2>&1) || die "direct MCP: ${pmcp#FAIL }"
+        fi
+        rflags="$rflags --tools Read,Grep,Glob,WebFetch --strict-mcp-config --mcp-config $(printf '%q' "$pmcp")"
       else
         local mcpj
         mcpj=$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]}}}')

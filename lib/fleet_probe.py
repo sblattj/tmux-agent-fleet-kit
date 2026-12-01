@@ -68,10 +68,11 @@ DEFAULT_EVERY = 3600
 CHOICES = C.CHOICES
 
 # Which CLIs can host a probe lane: the CLI must drop its shell tool, its write/edit tools, and every MCP server but
-# fleet (mesh) and fleet-probe. Default refuse. `fleet launch --role probe` asks `can-host` (LANDER-NOTES patch).
+# fleet (mesh), fleet-probe and the mcp.json roles.probe servers behind their tools allowlist proxy. Default refuse. `fleet launch --role probe` asks `can-host` (LANDER-NOTES patch).
 PROBE_HOSTS = {
     "claude": (True, "--tools Read,Grep,Glob,WebFetch (built-ins; MCP unaffected), --strict-mcp-config with only "
-                     "fleet and fleet-probe, settings deny Bash/Edit/Write/NotebookEdit"),
+                     "fleet, fleet-probe and mcp.json roles.probe servers behind their tools allowlist proxy "
+                     "(lib/fleet_mcp_filter.py), settings deny Bash/Edit/Write/NotebookEdit"),
     "opencode": (True, "agent tools: '*' false, then read/grep/glob/list/webfetch and fleet*/fleet-probe* true; "
                        "permission bash/edit deny (live-proven on OpenCode 1.19.0)"),
     "kiro": (True, "agent tools allowlist fs_read/grep/glob/web_fetch/@fleet/@fleet-probe, deny shell * and "

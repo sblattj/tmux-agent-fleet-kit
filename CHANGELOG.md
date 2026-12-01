@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+A probe lane can now use read-only MCP servers, such as whosaid's meeting search for team context, through a per-server tool allowlist in `mcp.json`.
+
+### Added
+
+- Probes got only the `fleet` and `fleet-probe` MCP servers, so they had no team context, and attaching a whole server would have handed them its write tools too: probes run with permission prompts off, and Claude Code's `--tools` only filters built-ins. A server in `mcp.json` can now carry `"tools": [...]`, its allowlist. The lane then talks to `lib/fleet_mcp_filter.py`, a stdio proxy that starts the real server, drops every other tool from `tools/list` and answers any other `tools/call` itself with `isError` (`fleet: tool T is not allowed for this lane`), so the server never sees it. It works for every role. (#148)
+- The probe role gets the servers in `roles.probe` (never `*`). Each needs a `tools` list, and a gateway tool that runs other tools by name (any name ending in `call_tool`) is refused in a probe's list, so a write tool can't be reached through it; either mistake fails the launch with a `FAIL` line. A claude probe gets them in its `--mcp-config` beside `fleet` and `fleet-probe`, still under `--strict-mcp-config` and `--tools Read,Grep,Glob,WebFetch`. An opencode or kiro probe gets a warning and none, because its agent allowlist holds only the kit's servers. `--mcp`, `--mcp-only` and `--no-mcp` now work for probes, within the same rules. If a server hides some tools behind its gateway, turn on its full tool listing in the server's `env`. (#148)
+- `test/test_probe_mcp_allowlist.sh`: a probe can call a fake whosaid-shaped server's `whosaid_search` but not `whosaid_draft_stage` or `whosaid_set_status`, directly or through `whosaid_call_tool`, and the server's call log shows only the search; an unfiltered control shows both refused calls would have run. It also covers the fail-closed config cases, the claude probe's dry-run argv, and the opencode and kiro probes' warning with nothing attached. README shows a whosaid entry with its six read tools. (#148)
+
 ## v0.39.0 (2026-12-01)
 
 ### Added
