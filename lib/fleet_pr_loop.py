@@ -1,0 +1,855 @@
+#!/usr/bin/env python3
+"""fleet pr-loop: PR loops as a first-class fleet loop (issue #115).
+
+A PR loop is a standing worker lane per pull request that loops until nothing on the PR waits on us. It does the
+read-only work (re-review, verify a claimed fix at its sha, draft the exact reply / stamp / resolve) and opens one
+DECIDE call per post with the draft attached; it never posts, approves or resolves on the code host by itself.
+
+  fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run]
+        register the loop and launch its lane through the goal-lane path (fleet-goal new + condition, then
+        fleet launch --cli C <lane> goal <condition file>). An existing live or parked loop is not launched twice.
+        Only ROUTE or the human's shell (bin/fleet role_guard).
+  fleet pr-loop sweep [FILE|-] [--as reviewer|author] [--cli C] [--dir D] [--no-proof] [--ticket-re RE]
+        read PR snapshots (JSONL, one per PR), evaluate each, start a loop for every PR that waits on us and has no
+        loop; wake a parked one. One line per PR: START | LIVE | WAKE | SKIP | FAIL. No prompt, no rollup to DECIDE.
+  fleet pr-loop eval [FILE|-] [--as reviewer|author] [--ticket-re RE] [--json]
+        the waiting-on-us predicate on one snapshot: state, reasons, next action. Exit 0 on valid input.
+  fleet pr-loop ls [--json]          one line per loop: key as lane state "next action" updated
+  fleet pr-loop update <repo>#<n> [FILE|-] [--ticket-re RE]
+        the loop lane records its latest snapshot evaluation (state, reasons, next) in the registry
+  fleet pr-loop wake <repo>#<n> [--why TEXT]
+        message the loop lane through `fleet send` (which reopens a parked lane first)
+  fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--ticket-re RE]
+        a snapshot from GitHub through `gh api` (read-only)
+  fleet pr-loop lane-state <lane>    internal (fleet-lifecycle park guard): "<state> <key>" of the lane's loop
+
+States: waiting-on-us | waiting-on-them | done. Registry: $FLEET_STATE/pr-loops.json (flock + tmp/rename).
+Snapshot schema: INTERFACES.md "PR loops". Env: FLEET_PR_LOOP_TICKET_RE (default [A-Z][A-Z0-9]+-\\d+|#\\d+),
+FLEET_BIN (the fleet command; default bin/fleet next to this lib).
+Python 3.8+ stdlib only.
+"""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATES = ("waiting-on-us", "waiting-on-them", "done")
+ROLES = ("reviewer", "author")
+CLIS = ("claude", "codex", "opencode")
+TICKET_RE = r"[A-Z][A-Z0-9]+-\d+|#\d+"
+KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#(\d+)$")
+FIX_RE = re.compile(r"\b(fixed|fixes|addressed|implemented|resolved|done|pushed|updated)\b", re.I)
+SHA_RE = re.compile(r"\b([0-9a-f]{7,40})\b")
+GOAL_TURNS = 300
+WAITING = "waiting-on-us"
+
+
+# ---------------------------------------------------------------- paths, time, keys
+
+def state_dir():
+    s = os.environ.get("FLEET_STATE")
+    if s:
+        return s
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "fleet")
+
+
+def registry_path():
+    return os.path.join(state_dir(), "pr-loops.json")
+
+
+def loop_dir():
+    return os.path.join(state_dir(), "pr-loops")
+
+
+def fleet_bin():
+    return os.environ.get("FLEET_BIN") or os.path.join(ROOT, "bin", "fleet")
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_key(key):
+    m = KEY_RE.match(key or "")
+    if not m:
+        raise ValueError("a PR key is <owner/repo>#<number>, got %r" % key)
+    return m.group(1), int(m.group(2))
+
+
+def lane_for(key, taken=None):
+    """prl-<repo>-<n>, sanitized to [a-z0-9-]; prl-<owner>-<repo>-<n> when another key already holds that name."""
+    repo, n = parse_key(key)
+    parts = repo.split("/")
+
+    def clean(s):
+        return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]", "-", s.lower())).strip("-")
+    lane = "prl-%s-%d" % (clean(parts[-1]), n)
+    if taken and taken.get(lane) not in (None, key):
+        lane = "prl-%s-%d" % (clean("-".join(parts)), n)
+    return lane
+
+
+# ---------------------------------------------------------------- ownership
+
+def _ids(snap):
+    return {str(i).casefold() for i in ((snap.get("me") or {}).get("ids") or []) if i}
+
+
+def _is_me(who, ids):
+    return bool(who) and str(who).casefold() in ids
+
+
+def ticket_re():
+    return os.environ.get("FLEET_PR_LOOP_TICKET_RE") or TICKET_RE
+
+
+def ticket_id(snap, regex=None):
+    """The ticket id: snapshot ticket.id, else the first match of the ticket regex in the PR title, then branch."""
+    t = snap.get("ticket") or {}
+    if t.get("id"):
+        return str(t["id"])
+    pr = snap.get("pr") or {}
+    rx = re.compile(regex or ticket_re())
+    for text in (pr.get("title"), pr.get("branch")):
+        m = rx.search(text or "")
+        if m:
+            return m.group(0)
+    return None
+
+
+def ownership(snap, regex=None):
+    """author: PR author is us, OR the ticket named in the PR (title/branch) is assigned to us (bot-opened PRs);
+    else reviewer when we are in pr.reviewers; else None."""
+    ids = _ids(snap)
+    pr = snap.get("pr") or {}
+    if _is_me(pr.get("author"), ids):
+        return "author"
+    t = snap.get("ticket") or {}
+    who = t.get("assignee")
+    who = who if isinstance(who, list) else [who]
+    tid = ticket_id(snap, regex)
+    if tid and any(_is_me(w, ids) for w in who):
+        return "author"
+    mine = {str(x).casefold() for x in ((snap.get("me") or {}).get("tickets") or [])}
+    if tid and tid.casefold() in mine:
+        return "author"
+    if any(_is_me(r, ids) for r in pr.get("reviewers") or []):
+        return "reviewer"
+    return None
+
+
+# ---------------------------------------------------------------- the waiting-on-us predicate
+
+def _short(sha):
+    return (sha or "")[:12] or "the head"
+
+
+def _thread_status(th, ids):
+    """None when the thread waits on nobody we care about, else (code, last comment, fix-claim-sha-or-'')."""
+    if th.get("resolved"):
+        return None
+    cs = sorted((c for c in th.get("comments") or [] if isinstance(c, dict)), key=lambda c: str(c.get("at") or ""))
+    if not cs:
+        return None
+    last = cs[-1]
+    if _is_me(last.get("author"), ids):
+        return None
+    ours = {str(c.get("id")) for c in cs[:-1] if _is_me(c.get("author"), ids) and c.get("id") is not None}
+    rt = last.get("replyTo")
+    reply = any(_is_me(c.get("author"), ids) for c in cs[:-1]) or (rt is not None and (
+        str(rt) in ours or _is_me(rt, ids)))
+    body = str(last.get("body") or "")
+    fix = None
+    if reply and FIX_RE.search(body):
+        m = SHA_RE.search(body)
+        fix = m.group(1) if m else ""
+    return ("reply-to-us" if reply else "thread-theirs"), last, fix
+
+
+def evaluate(snap, as_=None, regex=None):
+    """Snapshot -> {key, as, state, reasons [{code, text}], next, actions [..], headSha, branch, url}.
+    Each action is one item: one DECIDE call when it ends in a post."""
+    pr = snap.get("pr") or {}
+    ids = _ids(snap)
+    role = as_ or ownership(snap, regex)
+    head = pr.get("headSha") or ""
+    out = {"key": pr.get("key"), "as": role, "url": pr.get("url") or "", "branch": pr.get("branch") or "",
+           "headSha": head, "ticket": ticket_id(snap, regex)}
+    reasons, actions = [], []
+
+    def why(code, text):
+        reasons.append({"code": code, "text": text})
+
+    st = (pr.get("state") or "open").lower()
+    if st in ("merged", "declined", "closed"):
+        code = "merged" if st == "merged" else "declined"
+        why(code, "the PR is %s: nothing waits on us" % code)
+        out.update(state="done", reasons=reasons, actions=[], next="nothing: the PR is %s; end the loop" % code)
+        return out
+    if role is None:
+        why("not-ours", "not our PR: we are neither its author (nor its ticket's assignee) nor a reviewer")
+        out.update(state="waiting-on-them", reasons=reasons, actions=[], next="nothing: not our PR")
+        return out
+
+    tasks = [t for t in snap.get("tasks") or [] if isinstance(t, dict) and t.get("open")]
+    for t in tasks:
+        why("open-task", "open task: %s" % (t.get("text") or "(no text)"))
+    replies, theirs, fixes = [], [], []
+    for th in snap.get("threads") or []:
+        if not isinstance(th, dict):
+            continue
+        r = _thread_status(th, ids)
+        if not r:
+            continue
+        code, last, fix = r
+        tid = str(th.get("id") or "?")
+        if code == "reply-to-us":
+            replies.append(tid)
+            why(code, "thread %s: %s replied to our comment and it is unresolved" % (tid, last.get("author")))
+        else:
+            theirs.append(tid)
+            why(code, "thread %s: open, last word is %s's" % (tid, last.get("author")))
+        if fix is not None:
+            fixes.append((tid, fix))
+            why("fix-claimed", "thread %s: %s claims a fix%s" % (tid, last.get("author"), " in " + fix if fix else ""))
+
+    if role == "reviewer":
+        last_rev = snap.get("lastReviewedSha")
+        stamp = snap.get("myStamp")
+        if last_rev and head and last_rev != head:
+            why("new-commits", "commits since our last review: %s -> %s" % (_short(last_rev), _short(head)))
+        if not stamp:
+            why("no-stamp", "no stamp from us (approve or needs-work)%s" % (
+                "" if last_rev else "; never reviewed"))
+        elif head and stamp.get("sha") and stamp.get("sha") != head:
+            why("stale-stamp", "our %s stamp is on %s, the head is %s" % (
+                stamp.get("value") or "stamp", _short(stamp.get("sha")), _short(head)))
+        codes = {r["code"] for r in reasons}
+        if codes & {"reply-to-us", "fix-claimed", "new-commits", "no-stamp", "stale-stamp"}:
+            # one review pass = one item = one DECIDE call: re-review, verify claimed fixes, stamp + resolve together
+            text = "re-review %s" % _short(head)
+            if fixes:
+                text += " (verify the fix claimed%s on thread %s)" % (
+                    "".join(" in " + f for _t, f in fixes if f), ", ".join(t for t, _f in fixes))
+            if replies:
+                text += " and draft stamp + resolve %s as one DECIDE call" % ", ".join(replies)
+            else:
+                text += " and draft a stamp (approve or needs-work) as one DECIDE call"
+            actions.append(text)
+        for tid in theirs:
+            actions.append("reply on thread %s: read it at %s and draft the reply (one DECIDE call)" % (
+                tid, _short(head)))
+        if tasks:
+            actions.append("check the %d open task(s) at %s and draft their tick or a comment (one DECIDE call)" % (
+                len(tasks), _short(head)))
+    else:
+        build = (pr.get("build") or "unknown").lower()
+        if build == "failing":
+            why("build-failing", "our PR's build is failing at %s" % _short(head))
+            actions.append("fix the failing build at %s: find the cause, draft the fix, and ask DECIDE before "
+                           "pushing it" % _short(head))
+        if (pr.get("reviewState") or "").lower() in ("needs-work", "changes-requested", "changes_requested"):
+            why("needs-work", "a needs-work review is on our PR")
+            actions.append("address the needs-work review: draft the change and the reply (one DECIDE call)")
+        for tid in replies + theirs:
+            actions.append("reply on thread %s: draft the reply%s (one DECIDE call)" % (
+                tid, " and the resolve" if tid in replies else ""))
+        if tasks:
+            actions.append("do the %d open task(s), then draft their tick (one DECIDE call)" % len(tasks))
+
+    if reasons:
+        out.update(state=WAITING, reasons=reasons, actions=actions, next=actions[0] if actions else "look at it")
+    else:
+        why("waiting-on-them", "every thread's last word is ours%s" % (
+            " and our stamp is current" if role == "reviewer" else ""))
+        out.update(state="waiting-on-them", reasons=reasons, actions=[],
+                   next="wait for a pr-loop wake (new commit, comment or reply)")
+    return out
+
+
+def eval_lines(ev):
+    lines = ["%s as=%s state=%s" % (ev.get("key"), ev.get("as") or "none", ev["state"])]
+    for r in ev["reasons"]:
+        lines.append("  reason %s: %s" % (r["code"], r["text"]))
+    lines.append("  next: %s" % ev["next"])
+    for a in ev.get("actions", [])[1:]:
+        lines.append("  then: %s" % a)
+    return lines
+
+
+# ---------------------------------------------------------------- registry
+
+@contextlib.contextmanager
+def _locked():
+    os.makedirs(state_dir(), exist_ok=True)
+    with open(os.path.join(state_dir(), "pr-loops.json.lock"), "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _read():
+    try:
+        with open(registry_path()) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    if not isinstance(d.get("loops"), dict):
+        d["loops"] = {}
+    d.setdefault("version", 1)
+    return d
+
+
+def _write(d):
+    p = registry_path()
+    fd, tmp = tempfile.mkstemp(prefix=".pr-loops.", suffix=".tmp", dir=os.path.dirname(p))
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(d, f, indent=1, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def load_registry():
+    return _read()
+
+
+def edit_registry(fn):
+    """Read-modify-write under an exclusive flock; fn(d) mutates d. Returns fn's result."""
+    with _locked():
+        d = _read()
+        res = fn(d)
+        _write(d)
+        return res
+
+
+def put_loop(entry):
+    entry = dict(entry)
+    entry.setdefault("updated", now_iso())
+
+    def f(d):
+        cur = d["loops"].get(entry["key"]) or {}
+        cur.update(entry)
+        d["loops"][entry["key"]] = cur
+        return cur
+    return edit_registry(f)
+
+
+def lane_waiting(lane):
+    """The key of a loop owned by lane whose state is waiting-on-us, else None (the park guard)."""
+    for k, e in sorted(_read()["loops"].items()):
+        if isinstance(e, dict) and e.get("lane") == lane and e.get("state") == WAITING:
+            return k
+    return None
+
+
+def loops_for_event(ref, url=""):
+    """Keys of loops (not done) an event names: its ref is the key (owner/repo#n), or <owner/repo>@<loop branch>
+    (a push), or its url starts with the loop's PR url. Read-only, never raises on a bad registry."""
+    ref, url = ref or "", url or ""
+    hits = []
+    for k, e in sorted(_read()["loops"].items()):
+        if not isinstance(e, dict) or e.get("state") == "done" or not e.get("lane"):
+            continue
+        try:
+            repo, _n = parse_key(k)
+        except ValueError:
+            continue
+        pu = (e.get("url") or "").rstrip("/")
+        if ref.casefold() == k.casefold() or (
+                e.get("branch") and ref.casefold() == ("%s@%s" % (repo, e["branch"])).casefold()) or (
+                pu and url and (url == pu or url.startswith(pu + "/") or url.startswith(pu + "#"))):
+            hits.append(k)
+    return hits
+
+
+def _roster():
+    try:
+        with open(os.path.join(state_dir(), "roster.json")) as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def lane_status(lane):
+    e = _roster().get(lane)
+    return (e.get("status") or "live") if isinstance(e, dict) else None
+
+
+def _apply_eval(entry, ev):
+    entry.update({"state": ev["state"], "reasons": ev["reasons"], "next": ev["next"], "actions": ev["actions"],
+                  "updated": now_iso()})
+    for k in ("headSha", "branch", "url", "ticket"):
+        if ev.get(k):
+            entry[k] = ev[k]
+    return entry
+
+
+# ---------------------------------------------------------------- the loop lane's goal
+
+def goal_doc(key, role, lane, url=""):
+    """The living goal JSON for a loop lane (fleet-goal schema). The gate id names the exit, so its PASS line can
+    only honestly be printed once `fleet pr-loop eval` says done."""
+    repo, n = parse_key(key)
+    gh = "fleet pr-loop snapshot github %s > SNAP.json" % key
+    return {
+        "goal": ("PR loop for %s as %s (%s). Keep this PR moving until `fleet pr-loop eval SNAP.json` says done "
+                 "(merged or declined). This is a standing loop: it is never achieved while the state is "
+                 "waiting-on-us or waiting-on-them." % (key, role, url or "url in the snapshot")),
+        "phases": [
+            {"id": "P1-snapshot", "title": "Refresh the snapshot: `%s` on GitHub, else fill the host-neutral schema "
+             "(INTERFACES.md, PR loops) from the code host's CLI into SNAP.json" % gh},
+            {"id": "P2-eval", "title": "Run `fleet pr-loop eval SNAP.json`, then `fleet pr-loop update %s SNAP.json`"
+             % key},
+            {"id": "P3-work", "title": "For each action, do the read-only work: re-review the head sha, verify a "
+             "claimed fix at that sha, read the thread; then draft the exact post (approve, needs work, reply, "
+             "resolve)"},
+            {"id": "P4-decide", "title": "Open exactly ONE DECIDE call per item (decision_open) with the draft "
+             "text attached; record it in openCalls; post on the code host only after the human's answer"},
+            {"id": "P5-wait", "title": "When the state is waiting-on-them, or only openCalls remain, say so once and "
+             "end the turn; a `fleet pr-loop wake %s` message (new commit, comment or reply) starts the next pass"
+             % key},
+        ],
+        "gates": {
+            "G1-pr-loop-eval-done": "the last `fleet pr-loop eval` on a fresh snapshot printed state=done; never "
+                                    "while waiting-on-us or waiting-on-them",
+        },
+        "mustNot": [
+            "never post, comment, approve, request changes, resolve or push on the code host without the human's "
+            "answer to a DECIDE call",
+            "never batch several posts into one DECIDE call, and never send DECIDE a rollup or a report instead of "
+            "the call",
+            "never answer 'are there todo items?' from task checkboxes alone: use `fleet pr-loop eval`",
+            "never treat the goal as achieved while the state is waiting-on-us",
+        ],
+        "nextAction": "P1-snapshot: refresh the snapshot of %s/pull/%d, evaluate it, and record it with "
+                      "`fleet pr-loop update %s`." % (repo, n, key),
+        "prLoop": {"key": key, "as": role, "lane": lane, "url": url},
+    }
+
+
+def _run(argv, **kw):
+    return subprocess.run(argv, capture_output=True, text=True, **kw)
+
+
+def _write_goal(key, role, lane, url):
+    """Create (or reuse) the goal file and the condition file. Returns (goal path, condition path)."""
+    os.makedirs(loop_dir(), exist_ok=True)
+    goal = os.path.join(loop_dir(), lane + ".goal.json")
+    cond = os.path.join(loop_dir(), lane + ".cond.txt")
+    fg = os.path.join(ROOT, "bin", "fleet-goal")
+    doc = goal_doc(key, role, lane, url)
+    if not os.path.exists(goal):
+        r = _run(["bash", fg, "new", goal, "--goal", doc["goal"], "--report-to", "ROUTE"])
+        if r.returncode != 0:
+            raise RuntimeError("fleet-goal new: %s" % (r.stderr.strip() or r.stdout.strip()))
+        with open(goal) as f:
+            d = json.load(f)
+        for k in ("phases", "gates", "mustNot", "nextAction", "prLoop"):
+            d[k] = doc[k]
+        d["changelog"].append({"at": now_iso(), "change": "pr-loop goal", "why": "fleet pr-loop start %s" % key})
+        fd, tmp = tempfile.mkstemp(prefix=".goal.", dir=loop_dir())
+        with os.fdopen(fd, "w") as f:
+            json.dump(d, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, goal)
+    r = _run(["bash", fg, "check", goal])
+    if r.returncode != 0:
+        raise RuntimeError("fleet-goal check: %s" % r.stdout.strip())
+    r = _run(["bash", fg, "condition", goal, "--report-to", "ROUTE", "--turns", str(GOAL_TURNS)])
+    if r.returncode != 0:
+        raise RuntimeError("fleet-goal condition: %s" % (r.stdout.strip() or r.stderr.strip()))
+    with open(cond, "w") as f:
+        f.write(r.stdout.strip() + "\n")
+    return goal, cond
+
+
+def launch_argv(lane, cli, cond, dir_=None, no_proof=False):
+    a = [fleet_bin(), "launch", "--cli", cli, "--role", "worker"]
+    if dir_:
+        a += ["--dir", dir_]
+    if no_proof:
+        a.append("--no-proof")
+    return a + [lane, "goal", cond]
+
+
+def _guard(verb):
+    role = os.environ.get("FLEET_ROLE") or ""
+    if role not in ("", "route"):
+        raise PermissionError("role %s can't pr-loop %s" % (role, verb))
+
+
+def start(key, role, cli="claude", dir_=None, no_proof=False, dry_run=False, ev=None, out=print):
+    """Register and launch a loop. Returns (verb, lane): START, LIVE (exists, not relaunched), DRY. Raises on
+    failure; a failed launch registers nothing."""
+    parse_key(key)
+    if role not in ROLES:
+        raise ValueError("--as must be reviewer or author")
+    if cli not in CLIS:
+        raise ValueError("--cli must be claude, codex or opencode")
+    reg = _read()
+    cur = reg["loops"].get(key)
+    taken = {e.get("lane"): k for k, e in reg["loops"].items() if isinstance(e, dict)}
+    lane = (cur or {}).get("lane") or lane_for(key, taken)
+    status = lane_status(lane)
+    if cur and cur.get("state") != "done" and status in ("live", "parked"):
+        return ("LIVE" if status == "live" else "PARKED"), lane
+    url = (ev or {}).get("url") or (cur or {}).get("url") or ""
+    if dry_run:
+        out("would run: fleet-goal new %s/%s.goal.json --goal <pr-loop goal for %s> --report-to ROUTE" % (
+            loop_dir(), lane, key))
+        out("would run: fleet-goal condition %s/%s.goal.json --report-to ROUTE --turns %d" % (
+            loop_dir(), lane, GOAL_TURNS))
+        out("would run: %s" % " ".join(["fleet"] + launch_argv(lane, cli, "%s/%s.cond.txt" % (
+            loop_dir(), lane), dir_, no_proof)[1:]))
+        out("goal: %s" % goal_doc(key, role, lane, url)["goal"])
+        return "DRY", lane
+    _guard("start")
+    _goal, cond = _write_goal(key, role, lane, url)
+    r = _run(launch_argv(lane, cli, cond, dir_, no_proof), stdin=subprocess.DEVNULL, timeout=900)
+    if r.returncode != 0:
+        raise RuntimeError("fleet launch %s: %s" % (lane, (r.stderr.strip() or r.stdout.strip())[-400:]))
+    entry = {"key": key, "as": role, "lane": lane, "cli": cli, "goal": _goal, "createdAt": now_iso(),
+             "state": WAITING, "next": "refresh the snapshot and run one loop pass",
+             "reasons": [{"code": "started", "text": "loop started; first pass pending"}], "actions": []}
+    if ev:
+        _apply_eval(entry, ev)
+        if ev["state"] != WAITING:  # started by hand on a quiet PR: still run the first pass before parking
+            entry["state"] = WAITING
+    put_loop(entry)
+    return "START", lane
+
+
+def wake(key, why=""):
+    e = _read()["loops"].get(key)
+    if not e or not e.get("lane"):
+        raise KeyError("no pr-loop for %s (fleet pr-loop ls)" % key)
+    text = "PR-LOOP WAKE %s%s: refresh the snapshot and run one loop pass (fleet pr-loop eval / update)." % (
+        key, " (%s)" % why if why else "")
+    r = _run([fleet_bin(), "send", e["lane"], text], stdin=subprocess.DEVNULL, timeout=300)
+    if r.returncode != 0:
+        raise RuntimeError("fleet send %s: %s" % (e["lane"], (r.stderr.strip() or r.stdout.strip())[-300:]))
+    return e["lane"], (r.stdout.strip() or "sent")
+
+
+# ---------------------------------------------------------------- snapshots in
+
+def read_snaps(src, many):
+    text = sys.stdin.read() if src in (None, "-") else open(src).read()
+    text = text.strip()
+    if not text:
+        return []
+    if not many:
+        return [json.loads(text)]
+    try:
+        one = json.loads(text)
+        return one if isinstance(one, list) else [one]
+    except ValueError:
+        return [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+
+
+def check_snap(s):
+    if not isinstance(s, dict) or not isinstance(s.get("pr"), dict):
+        raise ValueError("a snapshot is an object with a pr object")
+    parse_key(s["pr"].get("key"))
+    st = (s["pr"].get("state") or "open").lower()
+    if st not in ("open", "merged", "declined", "closed"):
+        raise ValueError("pr.state must be open, merged or declined, got %r" % st)
+    return s
+
+
+# ---------------------------------------------------------------- GitHub producer (gh api, read-only)
+
+GQL = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+url state merged title body headRefName headRefOid author{login}
+reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
+reviews(last:100){nodes{state author{login} commit{oid} submittedAt}}
+reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{login} createdAt body replyTo{databaseId}}}}}
+comments(last:100){nodes{databaseId author{login} createdAt body}}
+commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}}"""
+
+
+def _gh(args):
+    r = _run(["gh"] + args, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError("gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or r.stdout.strip())[-300:]))
+    return r.stdout
+
+
+def _login(o):
+    return ((o or {}).get("login") or (o or {}).get("slug") or "") if isinstance(o, dict) else ""
+
+
+def snapshot_github(key, me=None, regex=None):
+    repo, n = parse_key(key)
+    owner, name = repo.split("/", 1)
+    if not me:
+        me = _gh(["api", "user", "--jq", ".login"]).strip()
+    d = json.loads(_gh(["api", "graphql", "-f", "query=" + GQL, "-f", "o=" + owner, "-f", "r=" + name,
+                        "-F", "n=%d" % n]))
+    p = ((d.get("data") or {}).get("repository") or {}).get("pullRequest")
+    if not p:
+        raise RuntimeError("gh api graphql: no pull request %s" % key)
+    ids = {me.casefold()}
+    st = "merged" if p.get("merged") or p.get("state") == "MERGED" else (
+        "declined" if p.get("state") == "CLOSED" else "open")
+    reviews = sorted((r for r in (p.get("reviews") or {}).get("nodes") or [] if r),
+                     key=lambda r: r.get("submittedAt") or "")
+    latest = {}
+    for r in reviews:
+        who = _login(r.get("author"))
+        if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[who] = r["state"]
+    states = set(latest.values())
+    review_state = "needs-work" if "CHANGES_REQUESTED" in states else ("approved" if "APPROVED" in states
+                                                                        else "pending")
+    mine = [r for r in reviews if _login(r.get("author")).casefold() in ids]
+    stamps = [r for r in mine if r.get("state") in ("APPROVED", "CHANGES_REQUESTED")]
+    my_stamp = None
+    if stamps and latest.get(_login(stamps[-1].get("author"))) != "DISMISSED":
+        s = stamps[-1]
+        my_stamp = {"value": "approved" if s["state"] == "APPROVED" else "needs-work",
+                    "sha": (s.get("commit") or {}).get("oid")}
+    reviewers = []
+    for rr in (p.get("reviewRequests") or {}).get("nodes") or []:
+        who = _login((rr or {}).get("requestedReviewer"))
+        if who and who not in reviewers:
+            reviewers.append(who)
+    for r in reviews:
+        who = _login(r.get("author"))
+        if who and who not in reviewers and who != _login(p.get("author")):
+            reviewers.append(who)
+    threads = []
+    for t in (p.get("reviewThreads") or {}).get("nodes") or []:
+        cs = []
+        for c in (t.get("comments") or {}).get("nodes") or []:
+            item = {"id": str(c.get("databaseId")), "author": _login(c.get("author")), "at": c.get("createdAt"),
+                    "body": c.get("body") or ""}
+            if c.get("replyTo"):
+                item["replyTo"] = str(c["replyTo"].get("databaseId"))
+            cs.append(item)
+        threads.append({"id": t.get("id"), "resolved": bool(t.get("isResolved")), "comments": cs})
+    conv = [{"id": str(c.get("databaseId")), "author": _login(c.get("author")), "at": c.get("createdAt"),
+             "body": c.get("body") or ""} for c in (p.get("comments") or {}).get("nodes") or [] if c]
+    if any(c["author"].casefold() in ids for c in conv):
+        # the conversation tab counts as one thread once we have spoken in it: a later comment is a reply to us
+        threads.append({"id": "conversation", "resolved": False, "comments": conv})
+    commits = (p.get("commits") or {}).get("nodes") or []
+    roll = (((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("state") if commits else None
+    build = {"SUCCESS": "passing", "FAILURE": "failing", "ERROR": "failing"}.get(roll or "", "unknown")
+    tasks = [{"open": m.group(1) == " ", "text": m.group(2).strip()}
+             for m in re.finditer(r"^\s*[-*] \[( |x|X)\] (.*)$", p.get("body") or "", re.M)]
+    snap = {"pr": {"key": key, "url": p.get("url") or "", "state": st, "author": _login(p.get("author")),
+                   "title": p.get("title") or "", "branch": p.get("headRefName") or "", "reviewers": reviewers,
+                   "build": build, "reviewState": review_state, "headSha": p.get("headRefOid") or ""},
+            "me": {"ids": [me]}, "threads": threads, "tasks": tasks,
+            "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp}
+    tid = ticket_id(snap, regex)
+    if tid and tid.startswith("#"):
+        try:
+            iss = json.loads(_gh(["api", "repos/%s/issues/%s" % (repo, tid[1:])]))
+            snap["ticket"] = {"id": tid, "assignee": [_login(a) for a in iss.get("assignees") or []]}
+        except (RuntimeError, ValueError):
+            pass
+    return snap
+
+
+# ---------------------------------------------------------------- CLI
+
+def _die(msg, code=1):
+    sys.stderr.write("FAIL %s\n" % msg)
+    sys.exit(code)
+
+
+def cmd_eval(a):
+    try:
+        s = check_snap(read_snaps(a.file, False)[0])
+    except (ValueError, IndexError, OSError) as e:
+        _die("eval: %s" % e, 2)
+    ev = evaluate(s, a.as_, a.ticket_re)
+    print(json.dumps(ev, indent=1) if a.json else "\n".join(eval_lines(ev)))
+
+
+def cmd_update(a):
+    try:
+        parse_key(a.key)
+        s = check_snap(read_snaps(a.file, False)[0])
+    except (ValueError, IndexError, OSError) as e:
+        _die("update: %s" % e, 2)
+    if s["pr"]["key"] != a.key:
+        _die("update: the snapshot is for %s, not %s" % (s["pr"]["key"], a.key), 2)
+
+    def f(d):
+        e = d["loops"].get(a.key)
+        if not e:
+            return None
+        ev = evaluate(s, e.get("as"), a.ticket_re)
+        _apply_eval(e, ev)
+        return ev
+    ev = edit_registry(f)
+    if ev is None:
+        _die("no pr-loop for %s (fleet pr-loop start)" % a.key)
+    print("OK updated %s state=%s next: %s" % (a.key, ev["state"], ev["next"]))
+
+
+def cmd_ls(a):
+    loops = [e for _k, e in sorted(_read()["loops"].items()) if isinstance(e, dict)]
+    if a.json:
+        print(json.dumps(loops, indent=1))
+        return
+    if not loops:
+        print("no pr-loops")
+        return
+    print("KEY AS LANE STATE NEXT UPDATED")
+    for e in loops:
+        print("%s %s %s %s %s %s" % (e.get("key"), e.get("as") or "-", e.get("lane") or "-", e.get("state") or "-",
+                                     json.dumps(e.get("next") or "-"), e.get("updated") or "-"))
+
+
+def cmd_start(a):
+    try:
+        verb, lane = start(a.key, a.as_, a.cli, a.dir, a.no_proof, a.dry_run)
+    except PermissionError as e:
+        _die(str(e))
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+        _die("pr-loop start %s: %s" % (a.key, e))
+    if verb == "DRY":
+        return
+    print({"START": "OK started %s lane=%s", "LIVE": "OK loop %s exists, lane %s is live: not launched again",
+           "PARKED": "OK loop %s exists, lane %s is parked: not launched again (fleet pr-loop wake reopens it)"}[verb]
+          % (a.key, lane))
+
+
+def cmd_sweep(a):
+    try:
+        snaps = [check_snap(s) for s in read_snaps(a.file, True)]
+    except (ValueError, OSError) as e:
+        _die("sweep: %s" % e, 2)
+    fails = 0
+    for s in snaps:
+        ev = evaluate(s, a.as_, a.ticket_re)
+        key = ev["key"]
+        reg = _read()["loops"]
+        cur = reg.get(key)
+        if ev["as"] is None:
+            print("SKIP %s not-ours" % key)
+            continue
+        if ev["state"] != WAITING:
+            if cur:
+                edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
+            print("SKIP %s %s as=%s next=%s" % (key, ev["state"], ev["as"], json.dumps(ev["next"])))
+            continue
+        try:
+            verb, lane = start(key, ev["as"], a.cli, a.dir, a.no_proof, False, ev=ev)
+            if verb != "START":
+                was = (cur or {}).get("state")
+                edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
+                if verb == "PARKED" or was != WAITING:
+                    wake(key, "sweep: " + ev["next"])
+                    verb = "WAKE"
+            print("%s %s lane=%s as=%s state=%s next=%s" % (verb, key, lane, ev["as"], ev["state"],
+                                                            json.dumps(ev["next"])))
+        except PermissionError as e:
+            _die(str(e))
+        except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+            fails += 1
+            print("FAIL %s %s" % (key, e))
+    sys.exit(1 if fails else 0)
+
+
+def cmd_wake(a):
+    try:
+        lane, res = wake(a.key, a.why)
+    except (KeyError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+        _die("pr-loop wake %s: %s" % (a.key, e.args[0] if e.args else e))
+    print("OK woke %s lane=%s: %s" % (a.key, lane, res))
+
+
+def cmd_snapshot(a):
+    if a.host != "github":
+        _die("snapshot: only the github producer ships; fill the schema by hand for other hosts", 2)
+    try:
+        print(json.dumps(snapshot_github(a.key, a.me, a.ticket_re)))  # one line: appends to JSONL
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+        _die("snapshot: %s" % e)
+
+
+def cmd_lane_state(a):
+    k = lane_waiting(a.lane)
+    if k:
+        print("%s %s" % (WAITING, k))
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="fleet pr-loop", description="PR loops (issue #115)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p, as_=True, tre=True):
+        if as_:
+            p.add_argument("--as", dest="as_", choices=ROLES)
+        if tre:
+            p.add_argument("--ticket-re")
+    p = sub.add_parser("start")
+    p.add_argument("key")
+    p.add_argument("--as", dest="as_", choices=ROLES, required=True)
+    p.add_argument("--cli", default="claude", choices=CLIS)
+    p.add_argument("--dir")
+    p.add_argument("--no-proof", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_start)
+    p = sub.add_parser("sweep")
+    p.add_argument("file", nargs="?", default="-")
+    common(p)
+    p.add_argument("--cli", default="claude", choices=CLIS)
+    p.add_argument("--dir")
+    p.add_argument("--no-proof", action="store_true")
+    p.set_defaults(fn=cmd_sweep)
+    p = sub.add_parser("eval")
+    p.add_argument("file", nargs="?", default="-")
+    common(p)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_eval)
+    p = sub.add_parser("ls")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ls)
+    p = sub.add_parser("update")
+    p.add_argument("key")
+    p.add_argument("file", nargs="?", default="-")
+    common(p, as_=False)
+    p.set_defaults(fn=cmd_update)
+    p = sub.add_parser("wake")
+    p.add_argument("key")
+    p.add_argument("--why", default="")
+    p.set_defaults(fn=cmd_wake)
+    p = sub.add_parser("snapshot")
+    p.add_argument("host")
+    p.add_argument("key")
+    p.add_argument("--me")
+    common(p, as_=False)
+    p.set_defaults(fn=cmd_snapshot)
+    p = sub.add_parser("lane-state")
+    p.add_argument("lane")
+    p.set_defaults(fn=cmd_lane_state)
+    a = ap.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

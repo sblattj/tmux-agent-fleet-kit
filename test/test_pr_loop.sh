@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# End-to-end tests for `fleet pr-loop` (issue #115): sweep -> one standing loop lane per PR that waits on us, with no
+# prompt; idempotent starts; the role guard; wake through `fleet send`; the park guard in fleet tick / fleet park;
+# one real `fleet launch` of a loop lane with the stub claude CLI. Private tmux server, temp state and homes, a
+# stub `fleet` (FLEET_BIN) for the launches it counts. Exit 1 on any FAIL.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+FLEET=$HERE/../bin/fleet
+T=$(mktemp -d "${TMPDIR:-/tmp}/prltest.XXXXXX")
+export FLEET_TMUX_SOCKET=prltest-$$
+export FLEET_TMUX_SESSION=prls
+export FLEET_STATE=$T/state
+export FLEET_CLAUDE_HOME=$T/claude
+export CODEX_HOME=$T/codex
+export KIRO_HOME=$T/kiro
+export FLEET_AGY_HOME=$T/agy
+export FLEET_CDP_URL=http://127.0.0.1:1
+export CDP_ARTIFACT_DIR=$T/cdp
+export FLEET_TICK_NO_MESH_SCAN=1
+export FLEET_SIDE_WATCH_SPAWN=0
+unset FLEET_ROLE FLEET_NAME FLEET_BIN TMUX FLEET_PR_LOOP_TICKET_RE
+W=$T/work
+mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$CODEX_HOME" "$KIRO_HOME" "$W"
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+cleanup() {
+  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1
+  reap_run_procs "$T"; rm -rf "$T"
+}
+trap cleanup EXIT
+tmux -L "$FLEET_TMUX_SOCKET" -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -n home -c "$T" || { echo "FAIL could not start private tmux"; exit 1; }
+
+FAILS=0
+t() { local label=$1; shift
+  if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi; }
+eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
+has() { printf '%s' "$1" | grep -qF -- "$2"; }
+hasnt() { ! printf '%s' "$1" | grep -qF -- "$2"; }
+
+ctl=$(FAILS=0; t "inner" false; echo "inner_fails=$FAILS")
+t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
+
+HEAD=c0ffee1234567890c0ffee1234567890c0ffee12
+OLD=abad1dea00000000abad1dea00000000abad1dea
+snap() { # key author reviewers-json state threads-json tasks-json stamp-json lastReviewed [ticket-json]
+  jq -cn --arg k "$1" --arg a "$2" --argjson rv "$3" --arg st "$4" --argjson th "$5" --argjson tk "$6" \
+    --argjson stamp "$7" --arg lr "$8" --argjson ticket "${9:-null}" --arg h "$HEAD" \
+    '{pr:{key:$k,url:("https://example.invalid/"+($k|sub("#";"/pull/"))),state:$st,author:$a,title:("Change "+$k),
+      branch:"feature/x",reviewers:$rv,build:"passing",reviewState:"pending",headSha:$h},
+      me:{ids:["me-example"]},threads:$th,tasks:$tk,lastReviewedSha:(if $lr=="" then null else $lr end),myStamp:$stamp}
+     + (if $ticket then {ticket:$ticket} else {} end)'
+}
+QUIET_THREAD='[{"id":"T1","resolved":false,"comments":[{"author":"dev-example","at":"2026-11-20T10:00:00Z","body":"q"},{"author":"me-example","at":"2026-11-20T11:00:00Z","body":"a"}]}]'
+FIXED_THREAD='[{"id":"T7","resolved":false,"comments":[{"id":"c1","author":"me-example","at":"2026-11-20T09:00:00Z","body":"blocking"},{"id":"c2","author":"dev-example","at":"2026-11-21T09:00:00Z","body":"fixed in f1e2d3c4b5a6","replyTo":"c1"}]}]'
+STAMP_HEAD="{\"value\":\"approved\",\"sha\":\"$HEAD\"}"
+STAMP_OLD="{\"value\":\"needs-work\",\"sha\":\"$OLD\"}"
+
+# ================================================================ 1. sweep: N pending -> N loop lanes, no prompt
+export FLEET_BIN=$HERE/fixtures/pr-loop/fakefleet
+{
+  snap acme/widget#1 dev-example '["me-example"]' open "$FIXED_THREAD" '[]' "$STAMP_OLD" "$OLD"   # fix claimed
+  snap acme/widget#2 dev-example '["me-example"]' open '[]' '[]' null ""                         # never reviewed
+  snap acme/gadget#3 build-bot '["other-example"]' open '[{"id":"T9","resolved":false,"comments":[{"author":"other-example","at":"2026-11-20T10:00:00Z","body":"rename?"}]}]' '[{"open":false}]' null "" '{"id":"PROJ-123","assignee":"me-example"}'  # bot PR on our ticket
+  snap acme/widget#4 dev-example '["me-example"]' open "$QUIET_THREAD" '[{"open":false}]' "$STAMP_HEAD" "$HEAD"   # waits on them
+  snap acme/widget#5 dev-example '["me-example"]' merged '[]' '[{"open":true}]' null ""            # done
+  snap acme/widget#6 dev-example '["other-example"]' open '[]' '[{"open":true}]' null ""           # not ours
+} > "$T/sweep.jsonl"
+out=$("$FLEET" pr-loop sweep "$T/sweep.jsonl" --dir "$W" < /dev/null 2>&1); rc=$?
+printf '%s\n' "$out" | sed 's/^/    /'
+eq "sweep exits 0" 0 "$rc"
+eq "sweep prints one line per PR" 6 "$(printf '%s\n' "$out" | grep -c .)"
+eq "3 pending PRs -> 3 START lines" 3 "$(printf '%s\n' "$out" | grep -c '^START ')"
+eq "3 pending PRs -> 3 fleet launch calls" 3 "$(grep -c '^launch ' "$FLEET_STATE/fake.log")"
+t "launch uses the goal-lane path: --cli claude <lane> goal <condition file>" grep -qE '^launch --cli claude .*prl-widget-1 goal /.*prl-widget-1\.cond\.txt role=$' "$FLEET_STATE/fake.log"
+t "the bot-opened PR on our ticket runs as author" bash -c 'printf "%s" "$1" | grep -q "^START acme/gadget#3 .*as=author"' _ "$out"
+t "the fixed-in-sha PR runs as reviewer with a re-review + stamp + resolve next action" bash -c 'printf "%s" "$1" | grep "^START acme/widget#1 " | grep -q "re-review.*stamp.*resolve"' _ "$out"
+t "waiting-on-them PR is skipped" bash -c 'printf "%s" "$1" | grep -q "^SKIP acme/widget#4 .*waiting-on-them"' _ "$out"
+t "merged PR is skipped as done" bash -c 'printf "%s" "$1" | grep -q "^SKIP acme/widget#5 .*done"' _ "$out"
+t "a PR that is not ours is skipped" bash -c 'printf "%s" "$1" | grep -q "^SKIP acme/widget#6 .*not-ours"' _ "$out"
+t "nothing was sent to DECIDE (no rollup)" bash -c '! grep -q "send DECIDE" "$1/fake.log" && [ ! -e "$1/inbox/DECIDE.jsonl" ]' _ "$FLEET_STATE"
+eq "registry holds 3 loops" 3 "$(jq '.loops|length' "$FLEET_STATE/pr-loops.json")"
+eq "a started loop is waiting-on-us in the registry (park guard sees it at once)" waiting-on-us "$(jq -r '.loops["acme/widget#2"].state' "$FLEET_STATE/pr-loops.json")"
+g=$FLEET_STATE/pr-loops/prl-widget-1.goal.json
+t "the loop goal file validates (fleet-goal check)" "$HERE/../bin/fleet-goal" check "$g"
+t "the goal names the eval/update/wake loop and the one-DECIDE-call gate" bash -c 'for w in "fleet pr-loop eval" "fleet pr-loop update" decision_open "pr-loop wake" waiting-on-us; do grep -qF "$w" "$1" || exit 1; done' _ "$g"
+t "the condition file passes the real launcher's goal lint (dry run)" env -u FLEET_BIN "$FLEET" launch --dry-run --no-desks --dir "$W" lintcheck goal "$FLEET_STATE/pr-loops/prl-widget-1.cond.txt"
+
+# idempotent: a second sweep launches nothing
+out=$("$FLEET" pr-loop sweep "$T/sweep.jsonl" --dir "$W" < /dev/null 2>&1)
+eq "a second sweep launches nothing more" 3 "$(grep -c '^launch ' "$FLEET_STATE/fake.log")"
+t "a second sweep reports the live loops" bash -c 'printf "%s" "$1" | grep -q "^LIVE acme/widget#1 "' _ "$out"
+out=$("$FLEET" pr-loop start acme/widget#1 --as reviewer --dir "$W" 2>&1); rc=$?
+eq "start on a live loop exits 0" 0 "$rc"
+eq "start on a live loop launches nothing" 3 "$(grep -c '^launch ' "$FLEET_STATE/fake.log")"
+# a parked loop is woken (fleet send reopens it), not relaunched
+jq '.["prl-widget-2"].status="parked"' "$FLEET_STATE/roster.json" > "$T/r" && mv "$T/r" "$FLEET_STATE/roster.json"
+out=$("$FLEET" pr-loop sweep "$T/sweep.jsonl" --dir "$W" < /dev/null 2>&1)
+t "a parked loop whose PR waits on us is woken by the sweep" bash -c 'printf "%s" "$1" | grep -q "^WAKE acme/widget#2 " && grep -q "^send prl-widget-2 " "$2/fake.log"' _ "$out" "$FLEET_STATE"
+eq "and not relaunched" 3 "$(grep -c '^launch ' "$FLEET_STATE/fake.log")"
+# a failed launch leaves nothing that blocks a retry
+out=$(FAKE_LAUNCH_FAIL=1 "$FLEET" pr-loop start acme/widget#40 --as reviewer --dir "$W" 2>&1); rc=$?
+t "a failed launch exits non-zero with FAIL" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q FAIL' _ "$rc" "$out"
+eq "a failed launch registers no loop" null "$(jq -r '.loops["acme/widget#40"]' "$FLEET_STATE/pr-loops.json")"
+t "a retry after a failed launch launches" "$FLEET" pr-loop start acme/widget#40 --as reviewer --dir "$W"
+
+# dry run writes nothing
+n0=$(grep -c '^launch ' "$FLEET_STATE/fake.log")
+out=$("$FLEET" pr-loop start acme/widget#41 --as author --dry-run 2>&1); rc=$?
+eq "start --dry-run exits 0" 0 "$rc"
+t "start --dry-run prints the launch it would run" bash -c 'printf "%s" "$1" | grep -q "would run: .*launch --cli claude .*prl-widget-41 goal"' _ "$out"
+eq "start --dry-run launches nothing" "$n0" "$(grep -c '^launch ' "$FLEET_STATE/fake.log")"
+t "start --dry-run writes no goal file" test ! -e "$FLEET_STATE/pr-loops/prl-widget-41.goal.json"
+
+# ================================================================ 2. role guard
+out=$(FLEET_ROLE=worker "$FLEET" pr-loop start acme/widget#50 --as reviewer 2>&1); rc=$?
+t "a worker can't start a loop" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "role worker can.t"' _ "$rc" "$out"
+out=$(FLEET_ROLE=decide "$FLEET" pr-loop sweep "$T/sweep.jsonl" 2>&1); rc=$?
+t "DECIDE can't sweep" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "role decide can.t"' _ "$rc" "$out"
+t "ROUTE can start a loop" env FLEET_ROLE=route "$FLEET" pr-loop start acme/widget#51 --as reviewer --dir "$W"
+snap acme/widget#1 dev-example '["me-example"]' open "$QUIET_THREAD" '[]' "$STAMP_HEAD" "$HEAD" > "$T/one.json"
+t "the loop lane (worker) can update its loop" env FLEET_ROLE=worker "$FLEET" pr-loop update acme/widget#1 "$T/one.json"
+eq "update recorded waiting-on-them" waiting-on-them "$(jq -r '.loops["acme/widget#1"].state' "$FLEET_STATE/pr-loops.json")"
+t "a worker can eval" env FLEET_ROLE=worker "$FLEET" pr-loop eval "$T/one.json"
+
+# ================================================================ 3. ls and wake
+out=$("$FLEET" pr-loop ls 2>&1)
+t "ls has one line per loop with key, as, lane, state" bash -c 'printf "%s" "$1" | grep "acme/widget#1 " | grep -q "reviewer.*prl-widget-1.*waiting-on-them"' _ "$out"
+t "ls shows the author loop" bash -c 'printf "%s" "$1" | grep "acme/gadget#3 " | grep -q "author.*prl-gadget-3.*waiting-on-us"' _ "$out"
+: > "$FLEET_STATE/fake.log"
+out=$(FLEET_ROLE=watch "$FLEET" pr-loop wake acme/widget#1 --why "new comment" 2>&1); rc=$?
+eq "wake exits 0" 0 "$rc"
+t "wake goes through fleet send to the loop lane" grep -qE '^send prl-widget-1 PR-LOOP WAKE acme/widget#1.*new comment' "$FLEET_STATE/fake.log"
+out=$("$FLEET" pr-loop wake acme/widget#999 2>&1); rc=$?
+t "wake of an unknown loop fails loud" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q FAIL' _ "$rc" "$out"
+
+# ================================================================ 4. park guard
+unset FLEET_BIN
+uid() { printf '00000000-0000-4000-8000-%012d' "$1"; }
+cp "$HERE/fixtures/lifecycle/claude-achieved.jsonl" "$FLEET_CLAUDE_HOME/projects/slug/$(uid 1).jsonl"
+cp "$HERE/fixtures/lifecycle/claude-achieved.jsonl" "$FLEET_CLAUDE_HOME/projects/slug/$(uid 2).jsonl"
+jq --arg s1 "$(uid 1)" --arg s2 "$(uid 2)" --arg d "$W" \
+  '.["prl-widget-2"] = {name:"prl-widget-2",cli:"claude",role:"worker",mode:"goal",status:"live",pane:"%901",session_id:$s1,dir:$d,model:"opus",at:"2026-01-01T00:00:00Z"}
+ | .["plain"] = {name:"plain",cli:"claude",role:"worker",mode:"goal",status:"live",pane:"%901",session_id:$s2,dir:$d,model:"opus",at:"2026-01-01T00:00:00Z"}' \
+  "$FLEET_STATE/roster.json" > "$T/r" && mv "$T/r" "$FLEET_STATE/roster.json"
+act() { "$FLEET" tick --json | jq -r --arg n "$1" '.[]|select(.name==$n)|.action'; }
+eq "control: a plain worker with an achieved goal -> park" park "$(act plain)"
+eq "a loop lane whose PR waits on us is never park" keep-pr-loop "$(act prl-widget-2)"
+out=$("$FLEET" park prl-widget-2 --no-compact 2>&1); rc=$?
+t "fleet park refuses a loop lane whose PR waits on us" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "waits on us"' _ "$rc" "$out"
+eq "the refused lane is still live" live "$(jq -r '.["prl-widget-2"].status' "$FLEET_STATE/roster.json")"
+snap acme/widget#2 dev-example '["me-example"]' open "$QUIET_THREAD" '[]' "$STAMP_HEAD" "$HEAD" > "$T/two.json"
+"$FLEET" pr-loop update acme/widget#2 "$T/two.json" >/dev/null
+eq "once the PR waits on them the loop lane may park" park "$(act prl-widget-2)"
+jq '.loops["acme/widget#2"].state="waiting-on-us"' "$FLEET_STATE/pr-loops.json" > "$T/p" && mv "$T/p" "$FLEET_STATE/pr-loops.json"
+out=$("$FLEET" park prl-widget-2 --no-compact --force 2>&1); rc=$?
+eq "fleet park --force parks it anyway" 0 "$rc"
+eq "the forced lane is parked" parked "$(jq -r '.["prl-widget-2"].status' "$FLEET_STATE/roster.json")"
+
+# ================================================================ 5. one real launch of a loop lane (stub claude)
+export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_NO_DESKS=1
+out=$("$FLEET" pr-loop start acme/real#7 --as reviewer --dir "$W" --no-proof 2>&1); rc=$?
+printf '%s\n' "$out" | sed 's/^/    /'
+eq "a real start exits 0" 0 "$rc"
+eq "the real launch wrote a goal-mode roster row" goal "$(jq -r '.["prl-real-7"].mode' "$FLEET_STATE/roster.json")"
+t "the lane's window exists on the private server" bash -c 'tmux -L "$1" list-windows -t "$2" -F "#{window_name}" | grep -qx prl-real-7' _ "$FLEET_TMUX_SOCKET" "$FLEET_TMUX_SESSION"
+
+echo "---"
+if [ "$FAILS" -eq 0 ]; then echo "ALL PASS test_pr_loop.sh"; exit 0; fi
+echo "$FAILS FAIL(S) test_pr_loop.sh"; exit 1

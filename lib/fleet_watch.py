@@ -548,7 +548,9 @@ class Engine:
         finally:
             seen.close()
         self._route(routed, min_score, hold, result)
-        self._stale(result.pop("_stale_pool", []), now, result)
+        pool = result.pop("_stale_pool", [])
+        self._stale(pool, now, result)
+        self._wake_pr_loops(pool, result)
         if not quiet:
             ids = release_held(self.state, now=now, _locked_already=True)
             if ids:
@@ -753,6 +755,32 @@ class Engine:
         result["stale"], result["recheck"] = len(hits), len(due)
         if lines:
             _send(mesh.desk_name(), "\n".join(lines))
+
+    def _wake_pr_loops(self, pool, result):
+        """Issue #115: an event on a PR that has a registered loop (ref = its key, a push to its branch, or its url)
+        also wakes the loop lane, once per loop per run, through _send (mesh.deliver reopens a parked lane). Uses the
+        whole deduped pool, so a comment the filters drop still wakes the loop. Best effort: DECIDE routing above is
+        unchanged and nothing here can fail the run."""
+        try:
+            prl = _load("fleet_pr_loop")
+            woke = {}
+            for ev in pool:
+                for key in prl.loops_for_event(ev.ref, ev.url):
+                    woke.setdefault(key, ev)
+            loops = prl.load_registry()["loops"]
+            n = 0
+            for key, ev in sorted(woke.items()):
+                lane = loops[key]["lane"]
+                try:
+                    _send(lane, "PR-LOOP WAKE %s (%s by %s, %s): refresh the snapshot and run one loop pass "
+                                "(fleet pr-loop eval / update)." % (key, ev.type, ev.actor or "?", ev.eid))
+                    n += 1
+                except Exception as e:  # noqa: BLE001  one lane's failure never stops the others or the run
+                    wlog(self.state, "pr-loop wake %s failed: %s" % (lane, type(e).__name__))
+            if n:
+                result["prLoopWakes"] = n
+        except Exception as e:  # noqa: BLE001
+            wlog(self.state, "pr-loop wake skipped: %s" % type(e).__name__)
 
     def _route(self, routed, min_score, hold, result):
         desk = mesh.desk_name()

@@ -3,11 +3,13 @@
 #
 #   fleet tick [--json]               read-only table: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION; running
 #                                     side runs as "  -> S1 ..." lines under their lane (ORPHAN when it is parked/gone)
-#   fleet park NAME [--no-compact] [--keep-sides]   type /compact and wait for the CLI's own compact record in the transcript,
+#   fleet park NAME [--no-compact] [--keep-sides] [--force]   type /compact and wait for the CLI's own compact record in the transcript,
 #                                     then stop the CLI, kill its pane, roster status=parked + resume command;
 #                                     an unconfirmed compact refuses to park (--no-compact skips the compact);
 #                                     before the pane goes, NAME's running side runs are killed (status=killed), or
-#                                     with --keep-sides left alive as status=orphan
+#                                     with --keep-sides left alive as status=orphan; a lane that owns a pr-loop
+#                                     whose PR waits on us ($FLEET_STATE/pr-loops.json, issue #115) is refused
+#                                     unless --force (restore passes it: its park is followed by a reopen)
 #   fleet reopen NAME [--fresh] [--no-proof]   parked/done lane back: resume the same id, or --fresh from handoff/NAME.md;
 #                                     --no-proof is passed to fleet launch (tests with stub CLIs)
 #   fleet cleanup [--apply] [--kill-orphans]   dry run by default; --apply archives the roster, parks, marks, and
@@ -41,7 +43,8 @@
 # (FLEET_NO_TYPE_ROLES) whose oldest unread ask is past the limit; ROUTE also gets one DECIDE-UNREAD line per oldest
 # ask (issue #119; FLEET_TICK_NO_UNREAD=1 skips it).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
-# orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
+# keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
+# tick or cleanup, and fleet park refuses it without --force); orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
 # replaced by the four desks): `fleet forget` it; - = nothing. Only workers are parked: route/decide/watch/learn/auth/browse never are,
 # and `fleet park` refuses a standing desk (retire one with `fleet handoff NAME` then `fleet stop NAME`).
 # Stopped-since time, in order: roster goalStoppedAt (epoch secs or ISO), the transcript record's timestamp
@@ -534,6 +537,21 @@ def sides_by_parent():
     return _SIDES
 
 
+def pr_loop_waiting(name):
+    """Issue #115: the key of a pr-loop this lane owns whose registry state is waiting-on-us, else None. Needs
+    FLEET_KIT_LIB; any error reads as None (the guard never breaks tick)."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return None
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_pr_loop
+        return fleet_pr_loop.lane_waiting(name)
+    except Exception:
+        return None
+
+
 def facts(name, e, act):
     pane = e.get("pane") or ""
     alive = pane in act
@@ -556,6 +574,8 @@ def facts(name, e, act):
             action = "orchestrator-decides"
         elif (gs == "achieved" or (gs == "stopped" and NOW - since > STOP_AFTER)) and young == 0:
             action = "park"
+        if action == "park" and pr_loop_waiting(name):
+            action = "keep-pr-loop"             # a loop lane is not parked while its PR waits on us (#115)
     elif status == "live" and role == "probe" and alive and last and NOW - last > PROBE_STALL:
         action = "park-stalled"
     elif role in RETIRED_ROLES and not alive:  # the four desks replaced these; a live one is left alone, as
@@ -725,7 +745,8 @@ def cmd_scan(args):
     act = pane_activity()
     fs = [facts(n, r[n], act) for n in sorted(r) if isinstance(r[n], dict)]
     quiet = [f for f in fs if f["status"] == "live" and f["role"] == "worker" and f["paneAlive"]
-             and f["goalState"] == "none" and f["lastActive"] and NOW - f["lastActive"] > QUIET]
+             and f["goalState"] == "none" and f["lastActive"] and NOW - f["lastActive"] > QUIET
+             and not pr_loop_waiting(f["name"])]
     dead = [{"name": f["name"], "pane": f["pane"]} for f in fs if f["status"] == "live" and not f["paneAlive"]]
     stalled = [f for f in fs if f["action"] == "park-stalled"]
     # (7) a finished worker row: parked or done, pane gone, goal stopped/achieved/none, silent longer than STALE.
@@ -1228,11 +1249,12 @@ cmd_handoff() {
 }
 
 cmd_park() {
-  local name= compact=1 keep= pane cli pid panepid clipid= facts gs last res args before after= cjson=null
+  local name= compact=1 keep= force=0 prl pane cli pid panepid clipid= facts gs last res args before after= cjson=null
   while [ $# -gt 0 ]; do
     case $1 in
       --no-compact) compact=0; shift ;;
       --keep-sides) keep=--keep-sides; shift ;;
+      --force) force=1; shift ;;
       -*) die "unknown flag $1" ;;
       *) name=$1; shift ;;
     esac
@@ -1245,6 +1267,10 @@ cmd_park() {
     route|decide|watch|learn|auth|browse) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name" ;;
   esac
   case $(roster_get "$name" status) in parked|archived) echo "OK $name already $(roster_get "$name" status)"; return 0 ;; esac
+  if [ "$force" = 0 ]; then  # issue #115: a loop lane is not parked while its PR waits on us
+    prl=$(python3 "$HERE/../lib/fleet_pr_loop.py" lane-state "$name" 2>/dev/null || true)
+    [ -z "$prl" ] || die "$name owns pr-loop ${prl#* } whose PR waits on us; not parked (fleet park $name --force parks it anyway)"
+  fi
   pane=$(roster_get "$name" pane); cli=$(roster_get "$name" cli); pid=$(roster_get "$name" pid)
   facts=$(pyh facts "$name")
   gs=$(printf '%s' "$facts" | jq -r .goalState); last=$(printf '%s' "$facts" | jq -r .lastActive)
@@ -1439,7 +1465,7 @@ cmd_restore() {
         if [ "$dry" = 1 ]; then echo "would run: fleet park $n --no-compact; fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
         # the marker makes a rerun finish a lane whose park worked but whose reopen did not
         roster_merge "$n" '{"restorePending":true}'
-        if FLEET_ROLE= bash "$HERE/fleet-lifecycle" park "$n" --no-compact && FLEET_ROLE= bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
+        if FLEET_ROLE= bash "$HERE/fleet-lifecycle" park "$n" --no-compact --force && FLEET_ROLE= bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
           roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
         else echo "FAIL $n not restored"; failed="$failed $n"
         fi ;;

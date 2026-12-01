@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# stub `fleet` for test/test_pr_loop.sh: log argv (and FLEET_ROLE) to $FLEET_STATE/fake.log; a `launch` writes a live
+# roster row for its lane (the arg before the mode word), like the real launcher does, so idempotency is real
+printf '%s role=%s\n' "$*" "${FLEET_ROLE:-}" >> "$FLEET_STATE/fake.log"
+if [ "${1:-}" = launch ]; then
+  [ -z "${FAKE_LAUNCH_FAIL:-}" ] || { echo "FAIL stub launch refused" >&2; exit 1; }
+  prev= lane=
+  for a in "$@"; do
+    if [ "$a" = goal ] && [ -n "$prev" ]; then lane=$prev; fi
+    prev=$a
+  done
+  [ -n "$lane" ] || exit 2
+  r=$FLEET_STATE/roster.json
+  [ -s "$r" ] || printf '{}\n' > "$r"
+  t=$(mktemp "$FLEET_STATE/.r.XXXXXX")
+  jq --arg n "$lane" '.[$n] = {name:$n, cli:"claude", role:"worker", mode:"goal", status:"live", pane:"%999"}' "$r" > "$t" && mv "$t" "$r"
+fi
+exit 0

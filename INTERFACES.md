@@ -61,6 +61,8 @@ inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
 log/fleet.log          one line per launch/exit/delivery
+pr-loops.json          {"loops": {"<owner/repo>#<n>": {key, as, lane, state, next, reasons, actions, updated, ...}}} (issue #115)
+pr-loops/<lane>.*      a PR loop lane's goal file (.goal.json) and launch condition (.cond.txt)
 ```
 Writers update roster.json atomically (write temp file in the same dir, then `mv`).
 
@@ -774,14 +776,16 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   No goal ever set -> `none`.
 - `fleet tick [--json]`: read-only. Prints one row per lane: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION,
   where ACTION is `park` when: role is worker (never a desk, nor a roster entry with a retired role) AND (goal achieved OR goal stopped
-  > 600 s) AND no unread inbox line younger than 3600 s. Goal `none` workers: ACTION `orchestrator-decides`.
+  > 600 s) AND no unread inbox line younger than 3600 s. Goal `none` workers: ACTION `orchestrator-decides`. A worker
+  that would be `park` but owns a pr-loop in state `waiting-on-us` gets ACTION `keep-pr-loop` (issue #115).
   After the table (text mode only; `--json` is unchanged) tick prints `chrome tabs: N (agent A, other B)`: N = targets
   of `type` `page` from a read-only `GET $FLEET_CDP_URL/json/list` (default `http://127.0.0.1:9222`, 1.5 s timeout);
   A = pages with a cdp-toolkit origin record `origin-chrome-<targetId>.json` in `$CDP_ARTIFACT_DIR` (default
   `/tmp/cdp-toolkit`), B = the rest. No such directory: just `chrome tabs: N`. N > `FLEET_TAB_WARN` (default 50) adds
   `WARN chrome tabs N > T (FLEET_TAB_WARN): close only tabs you opened yourself (origin agent); never an unknown-origin tab`. Chrome unreachable or bad JSON: `chrome tabs:
   unavailable`, exit status unchanged. Never opens or closes a tab.
-- `fleet park NAME [--no-compact]`: first types `/compact` (guarded: only into an empty, quiet prompt, else it
+- `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
+  (`fleet pr-loop lane-state`). It first types `/compact` (guarded: only into an empty, quiet prompt, else it
   refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s) for the CLI's
   finished-compaction record (claude `compact_boundary`, codex `compacted`, opencode completed `summary` message, kiro `tombstone` line with `kind` `summarization` in messages.jsonl, agy a
   `SYSTEM` `CHECKPOINT` row starting `# Resuming from a compaction` in transcript_full.jsonl, PROVEN written by `/compact` on 1.5.13),
@@ -937,6 +941,134 @@ is drawn and served (at draw time) as well as to routing.
   private key headers, JWTs, `password|token|api key is|:|= <value>`, long mixed-case-and-digit strings).
 - Page routes: `/` (HTML), `/state.json` (`say`, `routed`, `marks`, `explainer`, `counts`, last 50 `lines`),
   `/lines.json?before=N&limit=M` (load more).
+
+## fleet pr-loop (lib/fleet_pr_loop.py, issue #115)
+
+A PR loop is a standing goal lane per PR that keeps one PR moving: it evaluates the PR, asks DECIDE once per item,
+acts on the human's answer, and waits for a wake when the PR waits on the other side. `fleet pr-loop ...` execs
+`python3 lib/fleet_pr_loop.py ...` (stdlib only) with `FLEET_STATE` set. `start` and `sweep` launch lanes, so the same
+role guard as `fleet launch` applies (ROUTE or the human: `FLEET_ROLE` empty or `route`, else `FAIL role R can't
+pr-loop start`); `eval`, `ls`, `update`, `wake`, `snapshot` and `lane-state` run from any lane.
+
+### Commands
+
+```
+fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run]
+fleet pr-loop sweep [FILE|-] [--as R] [--cli C] [--dir D] [--no-proof]
+fleet pr-loop eval [FILE|-] [--as R] [--json]
+fleet pr-loop ls [--json]
+fleet pr-loop update <repo>#<n> [FILE|-]
+fleet pr-loop wake <repo>#<n> [--why TEXT]
+fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN]
+fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>` or nothing; used by fleet park)
+```
+
+- Key: `<owner/repo>#<n>` (`acme/widget#12`). Lane: `prl-<repo>-<n>`, where `<repo>` is the last path part, lowercased,
+  every run of characters outside `[a-z0-9]` turned into `-` (`Acme/My.Widget_x#7` -> `prl-my-widget-x-7`); when
+  another loop already holds that name the lane is `prl-<owner>-<repo>-<n>`. `--ticket-re RX` (sweep, eval, update,
+  snapshot) overrides the ticket regex for one call.
+- `start`: refuses an unknown role or CLI. A loop whose registry state is not `done` and whose lane is `live` or
+  `parked` in the roster prints `LIVE <key> lane=<lane>` / `PARKED ...` and launches nothing (idempotent). Otherwise it
+  writes the goal file `$FLEET_STATE/pr-loops/<lane>.goal.json` with `bin/fleet-goal new ... --report-to ROUTE` (an
+  existing goal file is reused), checks it with `fleet-goal check`, writes `fleet-goal condition --turns 300` to
+  `$FLEET_STATE/pr-loops/<lane>.cond.txt`, then runs `fleet launch --cli <cli> --role worker [--dir D] [--no-proof]
+  <lane> goal <cond>` (`$FLEET_BIN` or `bin/fleet`). Only after the launch succeeds is the loop registered, with state
+  `waiting-on-us` (the first pass is still due, so the park guard holds from the start); a failed launch registers
+  nothing and prints `FAIL`. `--dry-run` prints `would run: ...` for each step and writes nothing. `--as` is
+  required here; `sweep` derives it.
+- `sweep`: one snapshot per JSON line (or one JSON array). Per PR it prints exactly one line and never prompts or
+  writes to DECIDE: `START <key> lane=<lane> as=<role> state=waiting-on-us next="..."`, `LIVE <key> lane=<lane> ...` (a
+  live loop already working the PR), `WAKE <key> lane=<lane> ...` (a parked loop, or a live one whose last recorded
+  state was not waiting-on-us: woken through `fleet send`, never relaunched),
+  `SKIP <key> waiting-on-them|done as=<role> next="..."`, `SKIP <key> not-ours`, or `FAIL <key> <why>`. The role is
+  derived per PR (ownership below) unless `--as` is given. Exit 1 when any line is FAIL.
+- `eval`: the predicate below on one snapshot. Text: `<key> as=<role> state=<state>`, then `  reason <code>: <text>`
+  per reason, `  next: <action>`, `  then: <action>` per further action. `--json`: one object,
+  `{key, as, url, branch, headSha, ticket, state, reasons:[{code,text}], next, actions:[...]}`. Exit 0 on valid input,
+  2 on invalid JSON or a snapshot that fails the schema check.
+- `ls`: header `KEY AS LANE STATE NEXT UPDATED`, then one line per loop (`next` JSON-quoted), or `no pr-loops`.
+  `--json`: a list of the registry entries.
+- `update`: evaluates the snapshot (as the loop's recorded role) and records `state`, `reasons`, `next`, `actions`,
+  `updated` (and `headSha`, `branch`, `url`, `ticket` when known) in the registry. An unregistered key or a snapshot for
+  another PR fails. Prints `OK updated <key> state=<state> next: <action>`.
+- `wake`: `fleet send <lane> "PR-LOOP WAKE <key> (<why>): refresh the snapshot and run one loop pass ..."`; delivery
+  reopens a parked lane (lib/fleet_mesh.py). Unknown key: `FAIL`.
+
+### Snapshot schema (host-neutral, one JSON object per PR)
+
+```
+{"pr": {"key": "acme/widget#12",         required; <owner/repo>#<n>
+        "url": "...", "state": "open|merged|declined|closed",   default open
+        "author": "login", "title": "...", "branch": "head branch",
+        "reviewers": ["login", ...],     requested or past reviewers
+        "build": "passing|failing|unknown",
+        "reviewState": "approved|needs-work|pending",
+        "headSha": "full sha"},
+ "me": {"ids": ["login", ...],           our identities on this host (compared case-insensitively)
+        "tickets": ["PROJ-123", ...]},   optional: tickets assigned to us
+ "ticket": {"id": "PROJ-123", "assignee": "login" | ["login", ...]},   optional
+ "threads": [{"id": "T7", "resolved": false,
+              "comments": [{"id": "c1", "author": "login", "at": "ISO-8601", "body": "...",
+                            "replyTo": "c0"}]}],    id and replyTo optional; comments are ordered by `at`
+ "tasks": [{"open": true, "text": "..."}],         e.g. PR description checkboxes
+ "lastReviewedSha": "sha of our last review" | null,
+ "myStamp": {"value": "approved|needs-work", "sha": "sha it was given on"} | null}
+```
+
+Any host can produce it; the kit ships a GitHub producer. `fleet pr-loop snapshot github <owner/repo>#<n>` prints one JSON line (so snapshots append into a JSONL file)
+from `gh api
+user --jq .login` (unless `--me LOGIN`) and one `gh api graphql` query (url, state, merged, title, body, head ref and
+oid, author, review requests, the last 100 reviews, review threads with comments, the last 100 conversation comments,
+the head commit's `statusCheckRollup`), read-only. Mapping: MERGED -> merged, CLOSED -> declined; review threads ->
+threads; the conversation tab becomes thread `conversation` once we have commented there; rollup SUCCESS -> passing,
+FAILURE/ERROR -> failing; `- [ ]`/`- [x]` lines in the body -> tasks; our latest APPROVED or CHANGES_REQUESTED review ->
+`myStamp`, our latest review's commit -> `lastReviewedSha`. A `#N` ticket reads the issue's assignees with `gh api
+repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
+
+### Ownership
+
+- **author**: `pr.author` is in `me.ids`; or the PR names a ticket that `ticket.assignee` (in `me.ids`) or
+  `me.tickets` says is ours. That covers a bot-opened PR on our ticket. The ticket id is `ticket.id`, else the first
+  match of the ticket regex in `pr.title`, then `pr.branch`. The regex is `[A-Z][A-Z0-9]+-\d+|#\d+`, overridden by
+  `FLEET_PR_LOOP_TICKET_RE`.
+- **reviewer**: otherwise, when a `pr.reviewers` entry is in `me.ids`.
+- neither: not ours (`SKIP <key> not-ours`; eval says `waiting-on-them` with reason `not-ours`).
+
+### The predicate (states are exactly `waiting-on-us`, `waiting-on-them`, `done`)
+
+- `done`: `pr.state` merged (reason `merged`) or declined/closed (reason `declined`).
+- A thread waits on us when it is unresolved and its last comment (by `at`) is not ours: reason `reply-to-us` when we
+  spoke earlier in it or the comment's `replyTo` is ours, else `thread-theirs`. A last comment matching
+  `\b(fixed|fixes|addressed|implemented|resolved|done|pushed|updated)\b` adds `fix-claimed` (with the sha it names, if any).
+- Open tasks: reason `open-task` each (a checkbox alone never closes an item: the lane checks the code).
+- Reviewer: `new-commits` (head differs from `lastReviewedSha`), `no-stamp`, `stale-stamp` (stamp sha is not the head).
+  Any of reply-to-us, fix-claimed, new-commits, no-stamp or stale-stamp collapses into ONE action: `re-review <sha12>
+  (verify the fix claimed in <sha> on thread <T>) and draft stamp + resolve <T> as one DECIDE call`. A thread-theirs
+  gets its own reply action; open tasks get one check action.
+- Author: `build-failing` (fix, ask DECIDE before pushing), `needs-work` (address it), a reply action per waiting
+  thread, one action for the open tasks.
+- Any reason -> `waiting-on-us`, `next` = the first action. No reason -> `waiting-on-them` (reason `waiting-on-them`),
+  `next` = `wait for a pr-loop wake (new commit, comment or reply)`.
+
+### Registry and goal
+
+- `$FLEET_STATE/pr-loops.json`: `{"loops": {"<key>": {key, as, lane, cli, goal, createdAt, state, reasons, next,
+  actions, updated, url, branch, headSha, ticket}}}`. Every write is a read-modify-write under an exclusive `flock` on
+  `pr-loops.json.lock`, written to a temp file in the same dir and `os.replace`d (concurrent updates lose nothing).
+- The goal (fleet-goal schema) loops: snapshot -> `fleet pr-loop eval` -> one DECIDE call per item through
+  `decision_open` -> act on the answer -> `fleet pr-loop update` -> wait for a `PR-LOOP WAKE`. `mustNot`: never post,
+  push, approve or resolve without the human's DECIDE answer; never batch or roll items up; never call a task done from
+  its checkbox alone; never mark the goal achieved while eval says `waiting-on-us`. Its one gate,
+  `G1-pr-loop-eval-done`, passes only when `fleet pr-loop eval` prints state `done`.
+- Park guard: `fleet tick` shows ACTION `keep-pr-loop` (not `park`) for a worker that owns a loop in state
+  `waiting-on-us`; `fleet cleanup --apply` skips it; `fleet park NAME` refuses it (`FAIL NAME owns pr-loop KEY whose PR
+  waits on us; not parked (fleet park NAME --force parks it anyway)`) unless `--force`. `fleet restore` passes `--force`
+  (its park is followed by a reopen).
+- WATCH wake: after each `fleet watch run` pass, every deduped event (routed or dropped by the filter) whose ref is a
+  loop's key, `<owner/repo>@<loop branch>` (a push), or whose url is under the loop's PR url, sends one
+  `PR-LOOP WAKE <key> (<type> by <actor>, <id>)` to the loop lane through the `fleet send` path (first event per loop
+  per pass; never to ROUTE; done loops are skipped). Best effort: an error is logged to the watch log and never changes
+  DECIDE routing. The pass's JSON result carries `prLoopWakes` when any were sent.
 
 ## fleet feed (lib/fleet_feed.py)
 

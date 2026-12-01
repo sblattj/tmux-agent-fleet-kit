@@ -1,0 +1,462 @@
+"""Tests for PR loops (issue #115): lib/fleet_pr_loop.py (the waiting-on-us predicate, ownership, the registry, the
+GitHub snapshot producer) and the WATCH wake of a loop lane (lib/fleet_watch.py).
+Every positive check has a control that must differ. Every test uses a temp FLEET_STATE.
+Run: python3 -m unittest test.test_pr_loop
+"""
+import copy
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LIB = os.path.join(ROOT, "lib")
+FLEET = os.path.join(ROOT, "bin", "fleet")
+if LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
+import fleet_pr_loop as P  # noqa: E402
+
+ME = "me-example"
+HEAD = "c0ffee1234567890c0ffee1234567890c0ffee12"
+OLD = "abad1dea00000000abad1dea00000000abad1dea"
+FIX = "f1e2d3c4b5a6"
+
+
+def base_snap(**kw):
+    """An open PR by someone else, us as reviewer, our stamp current, every thread's last word ours: waiting-on-them."""
+    s = {
+        "pr": {"key": "acme/widget#12", "url": "https://example.invalid/acme/widget/pull/12", "state": "open",
+               "author": "dev-example", "title": "Add the widget cache", "branch": "feature/cache",
+               "reviewers": [ME, "other-example"], "build": "passing", "reviewState": "pending", "headSha": HEAD},
+        "me": {"ids": [ME]},
+        "threads": [{"id": "T1", "resolved": False, "comments": [
+            {"author": "dev-example", "at": "2026-11-20T10:00:00Z", "body": "why a cache here?"},
+            {"author": ME, "at": "2026-11-20T11:00:00Z", "body": "a cache keeps the lookups cheap"}]}],
+        "tasks": [{"open": False, "text": "update docs"}],
+        "lastReviewedSha": HEAD,
+        "myStamp": {"value": "needs-work", "sha": HEAD},
+    }
+    for k, v in kw.items():
+        s[k] = v
+    return s
+
+
+def codes(ev):
+    return [r["code"] for r in ev["reasons"]]
+
+
+class TestPredicate(unittest.TestCase):
+    def test_control_all_quiet_is_waiting_on_them(self):
+        ev = P.evaluate(base_snap())
+        self.assertEqual(ev["as"], "reviewer")
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+        self.assertEqual(ev["actions"], [])
+
+    def test_fixed_in_sha_reply_to_our_blocking_thread(self):
+        """Acceptance: a "fixed in <sha>" reply to our blocking comment -> waiting-on-us with ONE next action that
+        re-reviews the head, verifies the fix and drafts stamp + resolve (a single DECIDE call)."""
+        s = base_snap(lastReviewedSha=OLD, myStamp={"value": "needs-work", "sha": OLD})
+        s["pr"]["headSha"] = HEAD
+        s["threads"] = [{"id": "T7", "resolved": False, "comments": [
+            {"id": "c1", "author": ME, "at": "2026-11-20T09:00:00Z", "body": "blocking: this leaks the handle"},
+            {"id": "c2", "author": "dev-example", "at": "2026-11-21T09:00:00Z", "body": "fixed in %s" % FIX,
+             "replyTo": "c1"}]}]
+        ev = P.evaluate(s)
+        self.assertEqual(ev["state"], "waiting-on-us")
+        self.assertIn("reply-to-us", codes(ev))
+        self.assertIn("fix-claimed", codes(ev))
+        self.assertIn("new-commits", codes(ev))
+        self.assertEqual(len(ev["actions"]), 1, ev["actions"])  # one item -> one DECIDE call
+        nxt = ev["next"]
+        for word in ("re-review", HEAD[:12], FIX, "stamp", "resolve", "T7", "one DECIDE call"):
+            self.assertIn(word, nxt)
+        # control: the same thread with our word last waits on them
+        s2 = copy.deepcopy(s)
+        s2["threads"][0]["comments"].append({"author": ME, "at": "2026-11-22T09:00:00Z", "body": "thanks"})
+        s2["lastReviewedSha"] = HEAD
+        s2["myStamp"] = {"value": "approved", "sha": HEAD}
+        self.assertEqual(P.evaluate(s2)["state"], "waiting-on-them")
+
+    def test_tasks_closed_but_open_thread_with_their_last_word(self):
+        """Acceptance: "are there todo items?" uses the predicate, never task checkboxes alone."""
+        s = base_snap()
+        s["threads"] = [{"id": "T2", "resolved": False, "comments": [
+            {"author": "other-example", "at": "2026-11-20T10:00:00Z", "body": "should this be async?"}]}]
+        s["tasks"] = [{"open": False}, {"open": False}]
+        ev = P.evaluate(s)
+        self.assertEqual(ev["state"], "waiting-on-us")
+        self.assertIn("thread-theirs", codes(ev))
+        self.assertTrue(any("T2" in a for a in ev["actions"]))
+        # control: resolving the thread leaves nothing waiting on us
+        s["threads"][0]["resolved"] = True
+        self.assertEqual(P.evaluate(s)["state"], "waiting-on-them")
+
+    def test_comments_ordered_by_time_not_array(self):
+        s = base_snap()
+        s["threads"] = [{"id": "T3", "resolved": False, "comments": [
+            {"author": ME, "at": "2026-11-21T10:00:00Z", "body": "done, thanks"},
+            {"author": "dev-example", "at": "2026-11-20T10:00:00Z", "body": "please look"}]}]
+        self.assertEqual(P.evaluate(s)["state"], "waiting-on-them")
+        s["threads"][0]["comments"][0]["at"] = "2026-11-19T10:00:00Z"
+        self.assertEqual(P.evaluate(s)["state"], "waiting-on-us")
+
+    def test_open_task(self):
+        s = base_snap(tasks=[{"open": True, "text": "add a test"}])
+        ev = P.evaluate(s)
+        self.assertEqual(ev["state"], "waiting-on-us")
+        self.assertIn("open-task", codes(ev))
+
+    def test_reviewer_never_stamped(self):
+        s = base_snap(myStamp=None, lastReviewedSha=None)
+        ev = P.evaluate(s)
+        self.assertEqual(ev["state"], "waiting-on-us")
+        self.assertIn("no-stamp", codes(ev))
+        self.assertIn("re-review", ev["next"])
+        # a comment-only review (lastReviewedSha set, no stamp) is still unstamped
+        s = base_snap(myStamp=None, lastReviewedSha=HEAD)
+        self.assertIn("no-stamp", codes(P.evaluate(s)))
+
+    def test_commits_since_last_review(self):
+        s = base_snap(lastReviewedSha=OLD, myStamp={"value": "approved", "sha": HEAD})
+        ev = P.evaluate(s)
+        self.assertEqual(ev["state"], "waiting-on-us")
+        self.assertIn("new-commits", codes(ev))
+
+    def test_author_failing_build_and_needs_work(self):
+        s = base_snap(myStamp=None, lastReviewedSha=None)
+        s["pr"]["author"] = ME
+        s["pr"]["reviewers"] = ["other-example"]
+        ev = P.evaluate(s)
+        self.assertEqual(ev["as"], "author")
+        self.assertEqual(ev["state"], "waiting-on-them", ev)  # stamp rules are reviewer-only
+        s["pr"]["build"] = "failing"
+        ev = P.evaluate(s)
+        self.assertEqual(ev["state"], "waiting-on-us")
+        self.assertIn("build-failing", codes(ev))
+        s["pr"]["build"] = "passing"
+        s["pr"]["reviewState"] = "needs-work"
+        ev = P.evaluate(s)
+        self.assertIn("needs-work", codes(ev))
+        self.assertEqual(ev["state"], "waiting-on-us")
+
+    def test_merged_and_declined_are_done(self):
+        for st in ("merged", "declined"):
+            s = base_snap(tasks=[{"open": True}])
+            s["pr"]["state"] = st
+            ev = P.evaluate(s)
+            self.assertEqual(ev["state"], "done", st)
+            self.assertIn(st, codes(ev))
+
+    def test_reasons_carry_code_and_text(self):
+        ev = P.evaluate(base_snap(tasks=[{"open": True}]))
+        for r in ev["reasons"]:
+            self.assertTrue(r["code"] and r["text"], r)
+
+    def test_states_are_exactly_three(self):
+        self.assertEqual(set(P.STATES), {"waiting-on-us", "waiting-on-them", "done"})
+
+
+class TestOwnership(unittest.TestCase):
+    def bot_pr(self):
+        s = base_snap(myStamp=None, lastReviewedSha=None)
+        s["pr"].update({"author": "build-bot[bot]", "title": "PROJ-123: bump the parser", "branch": "bot/PROJ-123",
+                        "reviewers": ["other-example"]})
+        return s
+
+    def test_bot_opened_pr_with_ticket_assigned_to_me_is_authored(self):
+        """Acceptance: bot-opened PRs on our tickets count as authored."""
+        s = self.bot_pr()
+        s["ticket"] = {"id": "PROJ-123", "assignee": ME}
+        self.assertEqual(P.ownership(s), "author")
+        self.assertEqual(P.evaluate(s)["as"], "author")
+        # control: the same PR on someone else's ticket is not ours
+        s["ticket"] = {"id": "PROJ-123", "assignee": "other-example"}
+        self.assertIsNone(P.ownership(s))
+
+    def test_ticket_id_parsed_from_title_or_branch(self):
+        s = self.bot_pr()
+        s["ticket"] = {"assignee": [ME]}  # no id: parsed from the title
+        self.assertEqual(P.ticket_id(s), "PROJ-123")
+        self.assertEqual(P.ownership(s), "author")
+        s = self.bot_pr()
+        s["pr"]["title"] = "bump the parser"
+        self.assertEqual(P.ticket_id(s), "PROJ-123")  # from the branch
+        s["me"]["tickets"] = ["PROJ-123"]  # the producer knows our assigned tickets
+        self.assertEqual(P.ownership(s), "author")
+        s["me"]["tickets"] = ["PROJ-999"]
+        self.assertIsNone(P.ownership(s))
+        s = self.bot_pr()
+        s["pr"]["title"], s["pr"]["branch"] = "fix the parser (#45)", "bot/parser"
+        self.assertEqual(P.ticket_id(s), "#45")
+        self.assertEqual(P.ticket_id(s, r"ZZ-\d+"), None)  # configurable regex
+
+    def test_reviewer_when_listed(self):
+        s = base_snap()
+        self.assertEqual(P.ownership(s), "reviewer")
+        s["pr"]["reviewers"] = ["other-example"]
+        self.assertIsNone(P.ownership(s))
+        ev = P.evaluate(s)
+        self.assertEqual(ev["as"], None)
+        self.assertIn("not-ours", codes(ev))
+
+    def test_ids_match_case_insensitively(self):
+        s = base_snap()
+        s["pr"]["author"] = ME.upper()
+        self.assertEqual(P.ownership(s), "author")
+
+
+class StateCase(unittest.TestCase):
+    def setUp(self):
+        self.state = tempfile.mkdtemp(prefix="prloop-test-")
+        self.saved = {k: os.environ.get(k) for k in ("FLEET_STATE", "FLEET_ROLE", "FLEET_BIN", "FLEET_NAME")}
+        os.environ["FLEET_STATE"] = self.state
+        for k in ("FLEET_ROLE", "FLEET_BIN", "FLEET_NAME"):
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.state, ignore_errors=True)
+
+    def env(self, **kw):
+        e = dict(os.environ)
+        for k in ("FLEET_ROLE", "FLEET_BIN", "FLEET_NAME", "FLEET_DECIDE", "FLEET_ROUTE", "FLEET_LEARN", "TMUX"):
+            e.pop(k, None)
+        e["FLEET_STATE"] = self.state
+        e.update(kw)
+        return e
+
+    def fleet(self, *args, stdin=None, **kw):
+        return subprocess.run([FLEET, "pr-loop"] + list(args), env=self.env(**kw), input=stdin, capture_output=True,
+                              text=True, timeout=60)
+
+
+class TestRegistryAndCli(StateCase):
+    def test_eval_cli_text_and_json(self):
+        r = self.fleet("eval", "-", stdin=json.dumps(base_snap(tasks=[{"open": True}])))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("waiting-on-us", r.stdout)
+        self.assertIn("open-task", r.stdout)
+        self.assertIn("next:", r.stdout)
+        r = self.fleet("eval", "--json", "-", stdin=json.dumps(base_snap()))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["state"], "waiting-on-them")
+
+    def test_registry_path_and_atomic_update(self):
+        self.assertEqual(P.registry_path(), os.path.join(self.state, "pr-loops.json"))
+        P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-us",
+                    "next": "x"})
+        d = json.load(open(P.registry_path()))
+        self.assertEqual(d["loops"]["acme/widget#12"]["lane"], "prl-widget-12")
+        self.assertEqual([f for f in os.listdir(self.state) if f.startswith(".pr-loops")], [])  # no tmp left over
+
+    def test_update_records_state(self):
+        P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-us",
+                    "next": "x"})
+        r = self.fleet("update", "acme/widget#12", "-", stdin=json.dumps(base_snap()), FLEET_ROLE="worker")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        e = P.load_registry()["loops"]["acme/widget#12"]
+        self.assertEqual(e["state"], "waiting-on-them")
+        self.assertTrue(e["updated"])
+        self.assertEqual(e["headSha"], HEAD)
+        # control: an unknown key is refused
+        r = self.fleet("update", "acme/widget#99", "-", stdin=json.dumps(base_snap()))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_concurrent_updates_lose_nothing(self):
+        n = 12
+        for i in range(n):
+            P.put_loop({"key": "acme/widget#%d" % i, "as": "reviewer", "lane": "prl-widget-%d" % i,
+                        "state": "waiting-on-us", "next": "x"})
+        procs = []
+        for i in range(n):
+            s = base_snap()
+            s["pr"]["key"] = "acme/widget#%d" % i
+            procs.append(subprocess.Popen([FLEET, "pr-loop", "update", "acme/widget#%d" % i, "-"], env=self.env(),
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                          text=True))
+            procs[-1].stdin.write(json.dumps(s))
+            procs[-1].stdin.close()
+        for p in procs:
+            self.assertEqual(p.wait(timeout=60), 0, p.stderr.read())
+        loops = P.load_registry()["loops"]
+        self.assertEqual(sorted(e["state"] for e in loops.values()), ["waiting-on-them"] * n)
+
+    def test_lane_names(self):
+        self.assertEqual(P.lane_for("acme/widget#12"), "prl-widget-12")
+        self.assertEqual(P.lane_for("Acme/My.Widget_x#7"), "prl-my-widget-x-7")
+        with self.assertRaises(ValueError):
+            P.parse_key("widget12")
+
+    def test_lane_waiting_for_park_guard(self):
+        P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-us",
+                    "next": "x"})
+        self.assertEqual(P.lane_waiting("prl-widget-12"), "acme/widget#12")
+        self.assertIsNone(P.lane_waiting("someone-else"))
+        P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-them",
+                    "next": "x"})
+        self.assertIsNone(P.lane_waiting("prl-widget-12"))
+
+    def test_ls(self):
+        P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-us",
+                    "next": "re-review abc", "updated": "2026-11-30T00:00:00Z"})
+        r = self.fleet("ls")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = [ln for ln in r.stdout.splitlines() if "acme/widget#12" in ln][0]
+        for part in ("reviewer", "prl-widget-12", "waiting-on-us", "re-review abc", "2026-11-30T00:00:00Z"):
+            self.assertIn(part, line)
+        js = json.loads(self.fleet("ls", "--json").stdout)
+        self.assertEqual(js[0]["key"], "acme/widget#12")
+
+    def test_goal_never_achieved_while_waiting(self):
+        g = P.goal_doc("acme/widget#12", "reviewer", "prl-widget-12", "https://example.invalid/acme/widget/pull/12")
+        gate_ids = list(g["gates"])
+        self.assertTrue(any("done" in k for k in gate_ids), gate_ids)
+        text = json.dumps(g)
+        for word in ("fleet pr-loop eval", "fleet pr-loop update", "decision_open", "waiting-on-us", "pr-loop wake"):
+            self.assertIn(word, text)
+        self.assertIn("never", " ".join(g["mustNot"]).lower())
+
+
+def write_exe(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+GQL = {"data": {"repository": {"pullRequest": {
+    "url": "https://github.com/acme/widget/pull/12", "state": "OPEN", "merged": False,
+    "title": "PROJ-123 add the cache", "body": "- [x] code\n- [ ] docs\n", "headRefName": "feature/cache",
+    "headRefOid": HEAD, "author": {"login": "dev-example"},
+    "reviewRequests": {"nodes": [{"requestedReviewer": {"login": "other-example"}}]},
+    "reviews": {"nodes": [
+        {"state": "COMMENTED", "author": {"login": ME}, "commit": {"oid": OLD}, "submittedAt": "2026-11-20T09:00:00Z"},
+        {"state": "CHANGES_REQUESTED", "author": {"login": ME}, "commit": {"oid": OLD},
+         "submittedAt": "2026-11-20T09:01:00Z"},
+        {"state": "APPROVED", "author": {"login": "other-example"}, "commit": {"oid": HEAD},
+         "submittedAt": "2026-11-21T09:00:00Z"}]},
+    "reviewThreads": {"nodes": [
+        {"id": "PRRT_1", "isResolved": False, "comments": {"nodes": [
+            {"databaseId": 11, "author": {"login": ME}, "createdAt": "2026-11-20T09:00:00Z", "body": "blocking",
+             "replyTo": None},
+            {"databaseId": 12, "author": {"login": "dev-example"}, "createdAt": "2026-11-21T08:00:00Z",
+             "body": "fixed in %s" % FIX, "replyTo": {"databaseId": 11}}]}},
+        {"id": "PRRT_2", "isResolved": True, "comments": {"nodes": [
+            {"databaseId": 13, "author": {"login": "dev-example"}, "createdAt": "2026-11-20T09:00:00Z",
+             "body": "note", "replyTo": None}]}}]},
+    "comments": {"nodes": []},
+    "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"state": "FAILURE"}}}]}}}}}
+
+
+class TestGithubProducer(StateCase):
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.state, "bin")
+        os.makedirs(self.bin)
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(GQL, f)
+        write_exe(os.path.join(self.bin, "gh"), "\n".join([
+            "#!/usr/bin/env bash",
+            'printf "%s\\n" "$*" >> "$FLEET_STATE/gh.log"',
+            'case "$*" in',
+            '  *"api user"*) echo %s ;;' % ME,
+            '  *"api graphql"*) cat "$FLEET_STATE/gql.json" ;;',
+            '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;',
+            "esac", ""]))
+
+    def test_snapshot_github_maps_the_schema(self):
+        path = self.bin + os.pathsep + os.environ.get("PATH", "")
+        r = self.fleet("snapshot", "github", "acme/widget#12", PATH=path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads(r.stdout)
+        self.assertEqual(s["pr"]["key"], "acme/widget#12")
+        self.assertEqual(s["pr"]["state"], "open")
+        self.assertEqual(s["pr"]["build"], "failing")
+        self.assertEqual(s["pr"]["headSha"], HEAD)
+        self.assertEqual(s["pr"]["branch"], "feature/cache")
+        self.assertEqual(s["pr"]["reviewState"], "needs-work")
+        self.assertIn(ME, s["pr"]["reviewers"])  # reviewed counts as a reviewer even with no open request
+        self.assertIn("other-example", s["pr"]["reviewers"])
+        self.assertEqual(s["me"]["ids"], [ME])
+        self.assertEqual(s["myStamp"], {"value": "needs-work", "sha": OLD})
+        self.assertEqual(s["lastReviewedSha"], OLD)
+        self.assertEqual([t["open"] for t in s["tasks"]], [False, True])
+        self.assertEqual([t["resolved"] for t in s["threads"]], [False, True])
+        self.assertEqual(s["threads"][0]["comments"][1]["replyTo"], "11")
+        ev = P.evaluate(s)
+        self.assertEqual(ev["as"], "reviewer")
+        self.assertEqual(ev["state"], "waiting-on-us")
+        self.assertIn("fix-claimed", codes(ev))
+        # control: --me overrides the gh user lookup
+        r = self.fleet("snapshot", "github", "acme/widget#12", "--me", "dev-example", PATH=path)
+        self.assertEqual(json.loads(r.stdout)["me"]["ids"], ["dev-example"])
+
+    def test_snapshot_merged(self):
+        g = copy.deepcopy(GQL)
+        g["data"]["repository"]["pullRequest"].update({"state": "MERGED", "merged": True})
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(g, f)
+        r = self.fleet("snapshot", "github", "acme/widget#12", "--me", ME,
+                       PATH=self.bin + os.pathsep + os.environ.get("PATH", ""))
+        self.assertEqual(json.loads(r.stdout)["pr"]["state"], "merged")
+
+
+class TestWatchWake(StateCase):
+    def run_watch(self, events):
+        path = os.path.join(self.state, "events.jsonl")
+        with open(path, "w") as f:
+            for e in events:
+                f.write(json.dumps(e) + "\n")
+        cfg = {"me": {"names": ["Human_Example"], "ids": {"replay": "human-example"}}, "defaults": {"pollSec": 900},
+               "sources": [{"name": "replay", "kind": "command", "argv": ["cat", path], "timeoutSec": 10}],
+               "filters": [{"kind": "fyi", "when": {"type": ["issue.comment"]}}], "learn": {"minScore": 3}}
+        with open(os.path.join(self.state, "watch.json"), "w") as f:
+            json.dump(cfg, f)
+        r = subprocess.run([FLEET, "watch", "run", "--once", "--json"], env=self.env(), capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def inbox(self, name):
+        p = os.path.join(self.state, "inbox", name + ".jsonl")
+        return [json.loads(ln) for ln in open(p) if ln.strip()] if os.path.exists(p) else []
+
+    def ev(self, n, ref, type_="pr.comment", url=""):
+        return {"actor": "dev-example", "at": "2026-11-20T10:0%d:00Z" % n, "eid": "command:fx:%s:%d" % (ref, n),
+                "fields": {}, "quote": "fixed in %s" % FIX, "ref": ref, "tags": [], "title": "t", "type": type_,
+                "url": url}
+
+    def test_event_on_a_loop_pr_wakes_its_lane_and_decide_routing_is_unchanged(self):
+        P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-them",
+                    "next": "x", "branch": "feature/cache"})
+        P.put_loop({"key": "acme/widget#13", "as": "reviewer", "lane": "prl-widget-13", "state": "done",
+                    "next": "x"})
+        self.run_watch([self.ev(1, "acme/widget#12"),  # dropped by the filters, still a change on the PR
+                        self.ev(2, "acme/widget#13"),  # loop done: no wake
+                        self.ev(3, "PROJ-7", "issue.comment"),  # routed to DECIDE as before
+                        self.ev(4, "acme/widget@feature/cache", "push")])  # a push to the loop's branch
+        woke = self.inbox("prl-widget-12")
+        self.assertEqual(len(woke), 1, woke)  # one wake per loop per run
+        self.assertEqual(woke[0]["from"], "WATCH")
+        self.assertIn("acme/widget#12", woke[0]["text"])
+        self.assertEqual(self.inbox("prl-widget-13"), [])  # control: a done loop is not woken
+        decide = self.inbox("DECIDE")
+        self.assertTrue(any(m["text"].startswith("FYI 1 events:") for m in decide), decide)
+        self.assertFalse(any("PR-LOOP" in m["text"] for m in decide))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "inbox", "ROUTE.jsonl")))
+
+    def test_no_registry_no_wake(self):
+        self.run_watch([self.ev(1, "acme/widget#12")])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "inbox", "prl-widget-12.jsonl")))
+
+
+if __name__ == "__main__":
+    unittest.main()

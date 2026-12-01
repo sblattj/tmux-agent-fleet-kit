@@ -44,6 +44,17 @@
 #   fleet side start|end|ls|show|adopt-ach ...          side runs: a lane's child runs outside tmux (lib/fleet_side.py)
 #   fleet feed start URL --token-file PATH [...]|ls|stop N|status N
 #                                                       follow a remote call transcript into a local file for fleet listen (lib/fleet_feed.py)
+#   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run]
+#                                                       a standing loop lane per PR (issue #115): registers the loop and launches
+#                                                       its goal lane (fleet-goal new/condition + fleet launch ... goal); an
+#                                                       existing loop is not launched twice; ROUTE or the human only
+#   fleet pr-loop sweep [FILE|-] [--as R] [--cli C]     PR snapshots (JSONL) -> start a loop for every PR waiting on us, wake a
+#                                                       parked one; one line per PR, no prompt, no rollup to DECIDE
+#   fleet pr-loop eval [FILE|-] [--json]                the waiting-on-us predicate: state, reasons, next action
+#   fleet pr-loop ls [--json]                           one line per loop: key as lane state next updated
+#   fleet pr-loop update <repo>#<n> [FILE|-]            the loop lane records its latest evaluation in $FLEET_STATE/pr-loops.json
+#   fleet pr-loop wake <repo>#<n> [--why TEXT]          fleet send to the loop lane (reopens a parked one)
+#   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN]   a snapshot from GitHub via gh api (lib/fleet_pr_loop.py)
 #   fleet remote setup|status|qr|off ...                attach from a phone over ssh+mosh on ZeroTier/Tailscale (bin/fleet-remote)
 #   fleet bootstrap [--dry-run] [--verify] [--no-desks] [--cli C] [--pubkey KEY|FILE]
 #                                                       new computer: brew tools, CLI installers, ssh PATH, desks; writes the root steps
@@ -1399,6 +1410,9 @@ case $sub in
   side) exec python3 "$ROOT/lib/fleet_side.py" "$@" ;;  # side runs: start|end|ls|show (+ later subcommands)
   browse) exec python3 "$ROOT/lib/fleet_browse.py" "$@" ;;  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
+  pr-loop) # PR loops (issue #115): start/sweep launch lanes, so only ROUTE or the human; eval/ls/update/wake/snapshot: any lane
+    case ${1:-} in start|sweep) role_guard "pr-loop $1" ;; esac
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_loop.py" "$@" ;;
   tick|park|reopen|cleanup|handoff|forget|restore)
     case $sub in
       park|forget|restore) role_guard "$sub" ;;

@@ -309,6 +309,29 @@ ROUTE keeps the fleet small by parking lanes that are finished and bringing them
 - **Restore** (`fleet restore`, `tafk restore`) brings a fleet back after a mass death, such as every lane SIGTERMed at once by one bad `pkill`. In order, it: (1) writes the handoff of each dead desk whose `handoff/NAME.md` is missing or older than its Claude transcript; (2) runs `fleet desks up --resume --handoff $FLEET_STATE/handoff` with the cli, model and dir from ROUTE's roster row, so each desk resumes its own session id; a desk with no session left to resume starts a new one on its handoff; (3) parks (`--no-compact`) and reopens each worker whose status is live, whose goal is active and whose pane is dead, so it resumes its own session id. Parked, done, achieved, stopped and live lanes are left alone. A live pane whose recorded CLI pid is gone (a restarted tmux server hands out old pane ids again) is reported, never touched. Each lane line in the plan carries its last `fleet.log` line, so you can see how it ended: `wrapper got SIGTERM`, `wrapper got SIGHUP`, `exited rc=`, `stopped` or `parked`. `--dry-run` prints the plan and writes nothing. The command is safe to rerun: a roster `restorePending` marker lets a rerun finish a lane that was parked but not reopened. It ends with `fleet ls` and exits nonzero when anything was left undone. Only ROUTE (or the human) runs it.
 - **Forget** (`fleet forget NAME`) archives one roster row with its inbox and cursor under `$FLEET_STATE/archive/forgotten/` and drops it, for a lane that is gone for good (a retired desk such as ORCHESTRATOR or DECISIONS, which `fleet tick` marks `forget` once its pane is dead). It refuses a lane whose pane is alive unless `--force`.
 
+## PR loops
+
+`fleet pr-loop` keeps each PR that waits on you moving in its own standing goal lane (issue #115). A sweep reads PR
+snapshots (one JSON per line, any host; `fleet pr-loop snapshot github owner/repo#12` builds one with `gh api`) and
+starts a loop lane `prl-<repo>-<n>` for each PR that waits on us and has none:
+
+```bash
+fleet pr-loop snapshot github acme/widget#12 >> /tmp/snaps.jsonl   # one JSON line per PR
+fleet pr-loop sweep /tmp/snaps.jsonl     # START acme/widget#12 lane=prl-widget-12 as=reviewer state=waiting-on-us next="re-review ..."
+fleet pr-loop start acme/widget#12 --as reviewer --cli claude   # one PR by hand; a live loop is never launched twice
+fleet pr-loop snapshot github acme/widget#12 | fleet pr-loop eval   # state, reasons, next action (no side effects)
+fleet pr-loop ls                         # KEY AS LANE STATE NEXT UPDATED
+fleet pr-loop wake acme/widget#12 --why "new comment"
+```
+
+- A PR is `waiting-on-us`, `waiting-on-them` or `done`. You are its author when you opened it or its ticket (from the
+  title or branch) is yours, so a bot-opened PR on your ticket counts; else its reviewer when you are listed.
+- The loop lane evaluates, asks DECIDE once per item, never posts without your answer, records each pass with
+  `fleet pr-loop update`, and waits for a wake. Its goal is achieved only when the PR is done.
+- Only ROUTE (or you) runs `start` and `sweep`. A loop lane whose PR waits on us is never parked: `fleet tick` shows
+  `keep-pr-loop`, and `fleet park` refuses it without `--force`. WATCH wakes the loop lane on any event for its PR.
+- Details: INTERFACES.md, "fleet pr-loop".
+
 ## Routing
 
 - Messages go through `fleet send` / `peer_send` (fleet-mesh). Delivery always appends to the target's inbox, then wakes the lane. When the target is parked or done, delivery first runs `fleet reopen <to>` (timeout 180 s, `$FLEET_BIN` or `bin/fleet`), re-reads the roster, and wakes as usual; the result says `reopened`. A failed reopen still leaves the inbox line and says so.
@@ -670,6 +693,8 @@ python3 -m unittest test/test_side.py   # side runs: fleet side start|end|ls|sho
 python3 -m unittest test/test_side_mcp.py   # side runs over MCP: side_start|end|list via fleet_mesh.py serve, refusals as isError
 python3 -m unittest test/test_side_watch.py   # side runs: watcher marks done/timeout/failed, kills past the bound, one parent message
 python3 -m unittest test/test_side_run.py   # fleet side run -- CMD: detached, no tty, env contract, exit + tokens recorded
+python3 -m unittest test.test_pr_loop   # PR loops: waiting-on-us predicate, ownership, registry, GitHub producer on a stub gh, WATCH wake
+bash test/test_pr_loop.sh     # PR loops end to end: sweep, idempotent start, role guard, wake, park guard, a real goal-lane start
 python3 -m unittest test/test_watch_ado.py test/test_watch_gitlab.py test/test_watch_confluence.py test/test_watch_github.py test/test_watch_jira.py test/test_watch_bitbucket.py   # WATCH adapters on recorded fixtures
 python3 -m unittest test/test_watch_webhook.py   # WATCH webhook receiver: signatures, loopback-only bind, spool, webhook+poll dedupe
 ```
