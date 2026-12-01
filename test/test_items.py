@@ -75,6 +75,11 @@ class Check(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout), {"items": ["o/r#5"], "bundleReason": None, "complexity": 3,
                                                 "parent": "o/r#5"})
 
+    def test_sub_lane_without_a_ref_in_its_statement_takes_its_parent(self):
+        r = self.run_check("--goal", self.goal(goal="add the rotate CLI verb", parent="https://github.com/O/R/issues/50"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["items"], ["o/r#50"])
+
     def test_only_the_goal_statement_counts(self):
         r = self.run_check("--goal", self.goal(goal="fix #1", phases=[{"id": "P1", "title": "after #2 and #3"}]))
         self.assertEqual(r.returncode, 0, r.stderr)

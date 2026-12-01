@@ -100,6 +100,8 @@ def assess(goal=None, text=None, reason=''):
         cx = d.get('complexity')
         cx = cx if isinstance(cx, int) and not isinstance(cx, bool) else None
         parent = _str(d.get('parent')) or None
+        if not items and parent:  # a split sub-lane works part of its parent item: that is its one item
+            items = refs(parent) or [parent]
     else:
         items, reason, cx, parent = refs(text or ''), _str(reason), None, None
     return {'items': items, 'bundleReason': reason or None, 'complexity': cx, 'parent': parent}

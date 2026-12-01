@@ -1772,7 +1772,7 @@ fleet bootstrap ...                                                             
 - `lib/fleet_items.py` finds a goal's work-item refs: issue/PR URLs (`/issues/N`, `/pull/N`, `/-/merge_requests/N`),
   `owner/repo#N` and bare `#N` (folded into an `owner/repo#N` with the same number). Anchors (`#issuecomment-1`, `#L10`)
   are not refs. Only the goal statement counts (the string, or an object goal's title and objective); a prompt launch
-  counts the prompt.
+  counts the prompt. A goal whose statement names no ref but has `parent` (a split sub-lane) has the parent as its item.
 - A new worker launch (goal or prompt mode, not a resume or handoff relaunch) naming 2+ refs fails with
   `FAIL bundle: <name> names N items (...)` unless `--bundle-reason R` or the goal's `bundleReason` is set. The check
   runs before `--dry-run` prints anything.
