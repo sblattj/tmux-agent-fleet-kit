@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `fleet-auth-githost confirm|mint --scopes S` sent S as-is, so a `git-hosts.json` entry with its own list (say `repo read:org gist workflow delete_repo`) minted a token without `read:public_key` / `read:gpg_key`, and `fleet auth keys git-host` reported the missing scope after every mint. Every device flow now adds the key scopes the list lacks (a wider `write:` or `admin:` scope for the same keys counts): `--scopes "repo delete_repo"` requests `repo delete_repo read:public_key read:gpg_key`. `test/test_auth_githost_step.py` runs that case through `main` against the fake GitHub; on the previous code it requested `repo delete_repo`. (#145)
+
 ## v0.41.1 (2026-12-01)
 
 ### Fixed

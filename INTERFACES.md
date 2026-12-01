@@ -1696,7 +1696,7 @@ fleet bootstrap ...                                                             
     configured> <detail>` (the resolved argv per action), then `OK|FAIL <owner> on <host>: ...`; exit 1 unless
     every step resolved. Runs no step and no probe, reads no token, takes no slot, writes no row, opens no call.
   - `bin/fleet-auth-githost whoami|confirm|mint|check` (#89): the kit's default browser and injector step for
-    GitHub (docs/design/auth-desk.md). Flags `--host`, `--owner`, `--cdp`, `--scopes`, `--fresh-profile`, `--name`,
+    GitHub (docs/design/auth-desk.md). Flags `--host`, `--owner`, `--cdp`, `--scopes` (always plus `read:public_key read:gpg_key` when missing, #145), `--fresh-profile`, `--name`,
     `--injector-mcp`, `--browser`, `--headed`, `--probe-entry` (check only: start the injector and confirm the entry,
     reporting `entryFound`, `hasTotp`, `backend`). The last stdout line is the step's JSON result. Env:
     `FLEET_AUTH_GIT_WEB`, `FLEET_AUTH_GIT_API`, `FLEET_AUTH_GH`, `FLEET_AUTH_SECURITY`, `FLEET_AUTH_INJECTOR_MCP`,

@@ -122,7 +122,7 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
   `docs/git-hosts.example.json`. With no file, every account `gh auth status` knows is checked, steps 2 and 3 unset.
 - **The kit's own step for GitHub (#89):** `bin/fleet-auth-githost`, usable as both the browser and the injector
   step. Both mint through GitHub's OAuth device flow with gh's own public client id, so the token is a normal gh
-  token with the scopes asked for (`--scopes`, default `repo read:org gist workflow read:public_key read:gpg_key`; the last two let `fleet auth keys` list SSH and GPG keys, #137).
+  token with the scopes asked for (`--scopes`, default `repo read:org gist workflow read:public_key read:gpg_key`; the last two let `fleet auth keys` list SSH and GPG keys, #137). An explicit `--scopes` replaces the default list, but the step always adds `read:public_key` and `read:gpg_key` when the list lacks them (or a wider `write:`/`admin:` scope for the same keys), so a custom list such as `repo delete_repo` still mints a token `fleet auth keys` can use (#145).
   - `whoami` reads the `user-login` meta of github.com in the human's CDP browser (`CDP_BASE`).
   - `confirm` approves a fresh device code in that browser: it types the code, clicks Continue, then Authorize. It
     fails with a reason when the browser is signed in as anyone else, or when GitHub asks to confirm the password.

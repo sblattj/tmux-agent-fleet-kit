@@ -197,6 +197,9 @@ class FakeTab:
             self.enable_on = None
         return {}
 
+    def close(self):
+        pass
+
     def click_at(self, x, y):
         before = self.js("/*fleet:state*/")
         self.stale = [before, before]
@@ -430,6 +433,27 @@ class StepCase(unittest.TestCase):
         self.assertIn("auth login --hostname github.com --git-protocol https --with-token", self.calls())
         self.assertNotIn("security", self.calls())
         self.assertNotIn(self.srv.token, self.calls(), "the token reached argv")
+
+    def test_an_explicit_scopes_list_still_requests_the_key_scopes(self):
+        # #145: `confirm|mint --scopes "repo delete_repo"` used to send exactly that, so `fleet auth keys` then found
+        # the new token short of read:public_key and read:gpg_key. Run through main, the way git-hosts.json calls it.
+        tab = FakeTab(self.srv)
+        with mock.patch.object(S, "a_whoami", return_value={"login": "alice"}), \
+                mock.patch.object(S, "Tab", return_value=tab), \
+                mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as so, \
+                self.assertRaises(SystemExit) as ex:
+            S.main(["confirm", "--owner", "alice", "--scopes", "repo delete_repo"])
+        self.assertEqual(ex.exception.code, 0, so.getvalue())
+        self.assertEqual(self.srv.scopes, "repo delete_repo read:public_key read:gpg_key")
+        self.assertEqual(json.loads(so.getvalue().splitlines()[-1])["scopes"],
+                         "repo,delete_repo,read:public_key,read:gpg_key")
+        self.assertEqual(self.held("alice"), self.srv.token)
+
+    def test_key_scopes_are_added_once_and_a_wider_scope_counts(self):
+        self.assertEqual(S.with_key_scopes(S.DEFAULT_SCOPES), S.DEFAULT_SCOPES)
+        self.assertEqual(S.with_key_scopes("repo,read:gpg_key"), "repo read:gpg_key read:public_key")
+        self.assertEqual(S.with_key_scopes("repo admin:public_key write:gpg_key"), "repo admin:public_key write:gpg_key")
+        self.assertEqual(S.with_key_scopes(""), "read:public_key read:gpg_key")
 
     def test_device_flow_for_another_account_writes_the_keychain_on_stdin_and_never_moves_the_active_one(self):
         tab = FakeTab(self.srv)

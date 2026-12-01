@@ -4,6 +4,8 @@
   fleet-auth-githost whoami  [--owner O] [--host H] [--cdp BASE]
         the account the human's CDP browser is signed in to on H as (github's user-login meta): {"login": "..."}
   fleet-auth-githost confirm [--owner O] [--host H] [--cdp BASE] [--scopes S]
+        (S replaces the default list, but read:public_key and read:gpg_key are always added when S lacks them: the
+        scopes `fleet auth keys` needs, #145)
         step 2: GitHub's OAuth device flow (gh's own client id), the code approved in the human's CDP browser. Refuses
         when that browser is not signed in as O. A sudo (confirm password) page fails the step: the kit moves on.
   fleet-auth-githost mint --fresh-profile --name ENTRY --injector-mcp "CMD ARGS" [--browser PATH] [--headed] ...
@@ -49,12 +51,26 @@ import urllib.request
 
 GH_CLIENT_ID = "178c6fc778ccc68e1d6a"  # gh's own public OAuth app (cli/cli internal/authflow)
 DEFAULT_SCOPES = "repo read:org gist workflow read:public_key read:gpg_key"  # the key scopes: fleet auth keys (#137)
+# The scopes `fleet auth keys` needs to list SSH and GPG keys, each with the wider scopes that already include it. Every
+# device flow asks for them, whatever --scopes lists, so a custom list can't mint a token short of them (#145).
+KEY_SCOPES = (("read:public_key", ("write:public_key", "admin:public_key")),
+              ("read:gpg_key", ("write:gpg_key", "admin:gpg_key")))
 BROWSERS = ("/Applications/Helium.app/Contents/MacOS/Helium",
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
             "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
             "google-chrome", "chromium", "chromium-browser")
 TOKEN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+
+
+def with_key_scopes(scopes):
+    """scopes (space-separated) plus each key scope it lacks, in order: "repo delete_repo" ->
+    "repo delete_repo read:public_key read:gpg_key". A wider scope that includes a key scope counts as having it."""
+    have = scopes.replace(",", " ").split()
+    for need, wider in KEY_SCOPES:
+        if need not in have and not any(w in have for w in wider):
+            have.append(need)
+    return " ".join(have)
 
 
 def wait_secs():
@@ -902,6 +918,7 @@ def device_flow(tab, host, owner, scopes, sudo=None):
     """Ask GitHub for a device code, approve it in tab (already signed in as owner), poll for the token, probe it,
     store it. sudo: a callable that answers a confirm-password page (mint), or None to fail on one (confirm)."""
     web = web_base(host)
+    scopes = with_key_scopes(scopes)
     cid = os.environ.get("FLEET_AUTH_GH_CLIENT_ID") or GH_CLIENT_ID
     dc = post_form(web + "/login/device/code", {"client_id": cid, "scope": scopes})
     if not dc.get("device_code") or not dc.get("user_code"):
@@ -1166,7 +1183,8 @@ def main(argv):
     ap.add_argument("--host", default=os.environ.get("FLEET_AUTH_STEP_HOST") or "github.com")
     ap.add_argument("--owner", default=os.environ.get("FLEET_AUTH_STEP_OWNER") or "")
     ap.add_argument("--cdp", default=(os.environ.get("CDP_BASE") or "http://127.0.0.1:9222").rstrip("/"))
-    ap.add_argument("--scopes", default=DEFAULT_SCOPES)
+    ap.add_argument("--scopes", default=DEFAULT_SCOPES,
+                    help="the token's scopes; read:public_key and read:gpg_key are always added (#145)")
     ap.add_argument("--fresh-profile", action="store_true")
     ap.add_argument("--browser", default="")
     ap.add_argument("--headed", action="store_true")
