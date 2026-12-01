@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.2 (2026-12-01)
+
+### Fixed
+
+- `fleet desks restart` no longer counts a desk showing a dialog as idle. Since #171 the idle check looked only for a typed draft, so a permission prompt, a menu, a question picker or any screen it did not recognize passed as idle, and a restart could stop the desk and drop what the dialog was waiting on. The check now fails closed like the wake guard: anything that is not an empty prompt keeps the desk busy (`no empty prompt at the cursor (...)`), with the same `--timeout`, `FAIL ... still busy after Ns (why): nothing stopped` log line and messages to the desk and ROUTE. vim NORMAL mode with an empty box stays idle; a draft under NORMAL mode stays busy. `fleet_mesh.py restart-idle-screen` takes an optional `CX CY` cursor. New section (3c) in `test/test_desks_restart.sh`, 10 checks red on the code before the fix. No desk needs a restart for the fix. (#179)
+
 ## v0.47.1 (2026-12-01)
 
 ### Fixed
