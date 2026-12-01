@@ -148,6 +148,21 @@ class TestLl(TD.Base):
         self.assertEqual(d["Q368"]["rec"], "b")
         self.assertEqual(self.col(self.ll("--width", "120"), "Q368", 5), "b")
 
+    def test_a_call_the_desk_already_closed_is_left_out(self):
+        with open(self.goal) as f:
+            g = json.load(f)
+        key = "openCalls" if "openCalls" in g else "openForHuman"
+        g[key].append({"id": "Q365", "status": "answered", "answer": "365b", "from": "lane-a"})
+        with open(self.goal, "w") as f:
+            json.dump(g, f)
+        out = self.ll("--width", "80")
+        self.assertNotRegex(out, r"(?m)^Q365 ")
+        self.assertIn("already closed on the desk", out)
+        self.assertIn("Q365", out.splitlines()[-1] + out.splitlines()[-2])
+        d = json.loads(self.ll("--json"))
+        self.assertEqual([c["id"] for c in d["calls"]], ["Q364", "Q367"])
+        self.assertEqual(d["closedOnDesk"], ["Q365"])
+
     def test_no_open_calls(self):
         with open(os.path.join(self.state, "decisions.jsonl"), "w") as f:
             f.write(json.dumps(rows()[3]) + "\n")

@@ -6,7 +6,8 @@ One row per open decisions.jsonl call, oldest first:
 - options: the asker's letters, `(rec)` where the rec sits; rec: its letter, or `no rec`.
 - tradeoff: each option's downside on the option's own line; `downside: not given` when the asker gave none.
 The table fits the width (--width, else $COLUMNS, else the terminal): cells wrap, no line is longer.
-`--json` prints {"calls": [...]} with the same fields, for scripts and the desk.
+`--json` prints {"calls": [...], "closedOnDesk": [...]} with the same fields, for scripts and the desk.
+A call whose store row is open but the desk goal file closed (a doctor "ghost") is left out and named in the footer.
 """
 import json
 import os
@@ -71,8 +72,19 @@ def call_entry(row):
             "stale": info["stale"], "dueAt": info["dueAt"], "subject": mesh.subject_text(row.get("subject")) or None}
 
 
+def closed_on_desk():
+    """Ids whose store row is still open but the desk goal file already closed (the doctor's "ghost"s). They are not
+    waiting on the human, so `ll` leaves them out and names them; `fleet decisions doctor --apply` closes the rows."""
+    try:
+        import fleet_decisions_doctor as doctor
+        return [g["id"] for g in doctor.scan()["ghost"]]
+    except Exception:  # no or unreadable desk goal file: the store alone decides
+        return []
+
+
 def calls():
-    return [call_entry(r) for r in open_rows()]
+    hide = set(closed_on_desk())
+    return [call_entry(r) for r in open_rows() if r.get("id") not in hide], sorted(hide)
 
 
 def _wrap(text, width):
@@ -129,9 +141,11 @@ def _grid(cells, w):
     return out
 
 
-def render(entries, width):
+def render(entries, width, hidden=()):
+    tail = ("%d more open in the store but already closed on the desk, left out (%s): fleet decisions doctor --apply"
+            % (len(hidden), " ".join(hidden))) if hidden else ""
     if not entries:
-        return "No open calls."
+        return "\n".join(textwrap.wrap("No open calls." + (" " + tail if tail else ""), width))
     w = _widths(entries, width)
     rule = "-+-".join("-" * x for x in w)
     out = _grid([[h] for h in HEAD], w) + [rule]
@@ -144,11 +158,25 @@ def render(entries, width):
                % (len(entries), "" if len(entries) == 1 else "s",
                   ("; %d STALE (past its TTL: its asker refreshes it before an irreversible pick)" % stale_n)
                   if stale_n else "", eg))
+    if tail:
+        out.append(tail)
     return "\n".join(textwrap.fill(ln, width) if len(ln) > width else ln for ln in out)
 
 
 def term_width():
-    return max(40, shutil.get_terminal_size((100, 24)).columns)
+    """$COLUMNS, else the terminal, else (run from an agent's Bash tool, no tty) the tmux pane's width, else 100."""
+    if os.environ.get("COLUMNS", "").isdigit():
+        return max(40, int(os.environ["COLUMNS"]))
+    size = shutil.get_terminal_size((0, 0)).columns
+    if not size and os.environ.get("TMUX_PANE"):
+        import subprocess
+        try:
+            p = subprocess.run(["tmux", "display", "-p", "-t", os.environ["TMUX_PANE"], "#{pane_width}"],
+                               capture_output=True, text=True, timeout=3)
+            size = int(p.stdout.strip() or 0)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            size = 0
+    return max(40, size or 100)
 
 
 def main(args):
@@ -163,11 +191,11 @@ def main(args):
             i += 2
         else:
             raise ValueError("usage: ll [--json] [--width N]")
-    entries = calls()
+    entries, hidden = calls()
     if as_json:
-        print(json.dumps({"calls": entries}, indent=1))
+        print(json.dumps({"calls": entries, "closedOnDesk": hidden}, indent=1))
     else:
-        print(render(entries, width or term_width()))
+        print(render(entries, width or term_width(), hidden))
     return 0
 
 

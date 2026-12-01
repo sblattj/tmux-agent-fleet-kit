@@ -208,7 +208,9 @@ fleet decisions ll [--json] [--width N]   read-only, any role (#141): open calls
                                          "downside: not given". Width: --width, else $COLUMNS, else the terminal; no line is
                                          longer. Empty: "No open calls.". --json: {"calls":[{id, at, asker, question,
                                          options[{letter,text,rec,downside,tradeoff}], rec, age, ageText, openedAt,
-                                         refreshedAt, refreshedAgo, ttl, stale, dueAt, subject}]}
+                                         refreshedAt, refreshedAgo, ttl, stale, dueAt, subject}], "closedOnDesk":[ids]}.
+                                         A row open in the store but closed in the desk goal file (a doctor "ghost") is
+                                         left out and named in the footer. No tty: width from the tmux pane, else 100.
 fleet decisions refresh-call <id> [--note N] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
                                          decision_refresh (#140), for a lane whose session predates the tool
 fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK lines -> task calls / fyi forward / stale list / asker ping (role decide or none; exit 4 otherwise)
