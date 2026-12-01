@@ -1,6 +1,6 @@
 // Tool calls and thinking in the timeline: a WorkGroup collapses a run of consecutive tool and thinking messages,
 // with a one-line row per entry. A click on a row expands it to the input, the output or the diffs.
-import { useState, type JSX } from "react";
+import { useMemo, useState, type JSX } from "react";
 import type { Message, Tool } from "../api/types";
 import { DiffCountBadge, DiffView } from "./DiffView";
 import { countDiffs, preview } from "./model";
@@ -25,8 +25,9 @@ function inputText(tool: Tool): string | null {
 export function ToolRow(p: { message: Message }): JSX.Element | null {
   const [open, setOpen] = useState(false);
   const tool = p.message.tool;
+  const diffs = tool?.diffs;
+  const counts = useMemo(() => (diffs && diffs.length ? countDiffs(diffs) : null), [diffs]);
   if (!tool) return null;
-  const counts = tool.diffs.length ? countDiffs(tool.diffs) : null;
   const input = open ? inputText(tool) : null;
   return (
     <li className={`tool-row tool-${tool.status}`} data-id={p.message.id} data-status={tool.status}>

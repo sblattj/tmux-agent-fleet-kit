@@ -24,6 +24,8 @@ function patchTool(m: Message, p: Patch): Message {
  * appended (a message whose id is already present replaces it in place). Patches update earlier tool rows.
  */
 export function applyPage(prev: Timeline, page: TranscriptPage, fresh: boolean): Timeline {
+  // An idle poll (nothing new) keeps the same object, so React skips the re-render.
+  if (!fresh && !page.messages.length && !page.patches.length) return prev;
   const pending = fresh ? new Map<string, Patch>() : new Map(prev.pending);
   let list: Message[];
   if (fresh) {
