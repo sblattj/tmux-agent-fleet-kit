@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.30.2 (2026-11-30)
+
+The cdp-toolkit MCP starts when node comes only from fnm or when PATH holds an old node: the wrapper now finds a bun or node that cdp-toolkit supports.
 
 ### Fixed
 
