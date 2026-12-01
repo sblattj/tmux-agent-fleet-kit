@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `fleet decisions intake` dropped every FYI line except `FYI <n> events: <eid>...`, including the WATCH engine's own `FYI WATCH: source ... failed` and `FYI WATCH: a secret appeared` notes, under `skipped` with `fyi: []`. A free-text FYI line now goes to ROUTE alone with a `fyi-forward` log row, once per distinct text. (#135)
+
 ## v0.31.0 (2026-12-01)
 
 The whole test suite runs in about a minute instead of about 19 with `python3 test/run_all.py`, a side run's watcher no longer quits without telling its parent when it reads the store mid-rewrite, `fleet watch serve` always removes its URL file on SIGTERM, and the fleet rules gain a shell-safety rule for `rm -rf`.

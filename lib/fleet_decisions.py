@@ -36,6 +36,7 @@ Config: $FLEET_STATE/decisions-ui.json  {port, notify, notifyCommand, copyOrches
 """
 import datetime
 import fcntl
+import hashlib
 import hmac
 import http.server
 import json
@@ -984,6 +985,7 @@ _URL_OK = re.compile(r"^https?://[^\s\"'<>\\]+$", re.I)
 _EID_OK = re.compile(r"^[A-Za-z0-9][^\s\"]{0,279}$")
 _TASK_LINE = re.compile(r'^TASK-CANDIDATE\s+(\S+)\s+(\S+)\s+"(.*)"\s+(\S+)\s*$')
 _FYI_LINE = re.compile(r"^FYI\s+(\d+)\s+events?:\s*(.*?)\s*$")
+_FYI_TEXT = re.compile(r"^FYI\b[\s:,.-]*(\S.*)$", re.I)  # issue #135: any other FYI line (free text, `FYI WATCH: ...`)
 _PROBE_ASK_LINE = re.compile(r'^PROBE-ASK\s+(\S+)\s+"(.*)"(?:\s+\(([^()]*)\))?\s*$')  # issue #86, fleet_probe_hear
 
 
@@ -1216,6 +1218,7 @@ def intake(text):
     """DECIDE's handling of WATCH inbox lines (3.7).
 
     FYI <n> events: <eid>...      -> ROUTE at once, alone (mesh only), one decidedBy decide:probe log row
+    FYI <free text>               -> the same, once per distinct text (issue #135; `FYI WATCH: source x failed ...`)
     TASK-CANDIDATE <eid> <ref> "<quote>" <url>  -> a call for the human; ROUTE gets nothing until a yes
     PROBE-ASK <owner/repo> "<line>" (<who>, <clock>)  -> `fleet probe start <owner/repo> --what <line>` (issue #86):
         a read-only probe whose report comes back as a yes / no / nuke call; busy and nuked targets are not started
@@ -1297,9 +1300,34 @@ def _intake_lines(text, out, desk, orch, probe_c):
                                json.dumps(seen, indent=2, sort_keys=True) + "\n")
             out["fyi"].append({"eids": fresh, "result": res})
             continue
+        m = _FYI_TEXT.match(line)
+        if m:
+            _fyi_text(line, out, desk, orch, probe_c)
+            continue
         if _stale_intake(line, out, desk):
             continue
         out["skipped"].append(line[:120])
+
+
+def _fyi_text(line, out, desk, orch, probe_c):
+    """A free-text FYI line (issue #135): forwarded to ROUTE verbatim, alone, once per distinct text."""
+    text = " ".join(line.split())[:600]
+    key = "text:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    seen = _forwarded_fyi()
+    if key in seen:
+        out["skipped"].append("FYI (already forwarded): %s" % text[:100])
+        return
+    msg = "%s decidedBy: decide:probe" % text
+    res = mesh.deliver(desk, orch, msg)
+    row = probe_c.log_row("fyi-forward", mesh.now(), "watch", verbatim=msg, relayed_to=[orch])
+    row.update({"fyiKey": key, "delivery": {orch: res}})
+    errs = probe_c.validate_log_row(row)
+    if errs:
+        raise ValueError("fyi-forward row invalid: %s" % "; ".join(errs))
+    mesh._append_line(mesh.decisions_log_path(), json.dumps(row))
+    seen[key] = row["at"]
+    mesh._atomic_write(os.path.join(decide_dir(), "fyi-forwarded.json"), json.dumps(seen, indent=2, sort_keys=True) + "\n")
+    out["fyi"].append({"text": text, "result": res})
 
 
 # ---- learn this (2.4): one LEARN ledger row with the human's verbatim words, through fleet_learn's API

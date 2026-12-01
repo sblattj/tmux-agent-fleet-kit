@@ -948,6 +948,26 @@ class TestFyi(DeskBase):
         self.intake("FYI 1 events: %s" % EID1)
         self.assertEqual(len(self.route_mentions("FYI")), 1)
 
+    def test_free_text_fyi_goes_to_route_once_issue_135(self):
+        probe_c = _load("fleet_probe_contract", PROBE_C)
+        fail = "FYI WATCH: source gh failed 3 times in a row (timeout); quiet until it recovers"
+        free = "FYI the nightly build is green again"
+        self.assertEqual(self.route_mentions("FYI"), [], "control: nothing before intake")
+        res = json.loads(self.intake(fail + "\n" + free + "\nnot an fyi line").stdout)
+        self.assertEqual([f.get("text") for f in res["fyi"]], [fail, free])
+        self.assertEqual(res["skipped"], ["not an fyi line"])
+        self.assertEqual(self.route_mentions("FYI"), [fail + " decidedBy: decide:probe", free + " decidedBy: decide:probe"])
+        rows = [r for r in self.log_lines() if r.get("action") == "fyi-forward"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([probe_c.validate_log_row(r) for r in rows], [[], []])
+        self.assertEqual(self.task_lines(), [], "an fyi is never a TASK")
+        self.assertEqual(self.rows().keys(), {"Q1", "Q2"}, "an fyi opens no call")
+        # the same text again: not forwarded twice; the events form still works beside it
+        res = json.loads(self.intake(fail + "\nFYI 1 events: %s" % EID1).stdout)
+        self.assertEqual(len(res["fyi"]), 1)
+        self.assertEqual(res["skipped"][0][:30], "FYI (already forwarded): FYI W")
+        self.assertEqual(len(self.route_mentions("FYI")), 3)
+
     def test_probe_action_rows_do_not_overwrite_an_answer_in_called(self):
         self.run_ok([FLEET, "decisions", "pick", "Q1", "b"])
         probe_c = _load("fleet_probe_contract", PROBE_C)
