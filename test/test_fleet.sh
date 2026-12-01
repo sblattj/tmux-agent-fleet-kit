@@ -31,6 +31,11 @@ t() { # label cmd...
   if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi
 }
 has() { printf '%s' "$1" | grep -qF -- "$2"; }
+release_panes() { # lane... : close the panes of lanes whose checks are done. Each holds a pty (macOS caps them at
+  # kern.tty.ptmx_max, shared by every parallel test and the live fleet); the processes are reaped by cleanup.
+  local n p; for n in "$@"; do p=$(jq -r --arg n "$n" '.[$n].pane // empty' "$FLEET_STATE/roster.json" 2>/dev/null)
+    [ -z "$p" ] || tm kill-pane -t "$p" >/dev/null 2>&1; done; return 0
+}
 
 # ---- control: the harness really reports a failing check
 ctl=$(FAILS=0; t "inner" false; echo "inner_fails=$FAILS")
@@ -250,6 +255,20 @@ t "resume that never registers sessions/<pid>.json FAILs, no OK" bash -c 'test "
 out=$(dlg DRREG resume 00000000-0000-4000-8000-000000000004); rc=$?
 t "control: resume with no dialog that registers launches OK" bash -c 'test "$2" -eq 0 && printf "%s" "$1" | grep -q "^OK DRREG"' _ "$out" "$rc"
 t "control: the registration it waited for names the lane's pid" bash -c 'jq -e --argjson p "$(jq .DRREG.pid "$1/roster.json")" ".pid == \$p" "$1/claude-home/sessions/$(jq .DRREG.pid "$1/roster.json").json"' _ "$FLEET_STATE"
+# issue #187: the pid proof must only take a process from the lane's own pane. A decoy outside the pane with the same
+# -n NAME and session id in its argv (a parallel test run, a second fleet, an orphan) started first; on main pgrep
+# took the decoy, waited for a registration it never writes, and failed.
+DSID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+python3 -c 'import time; time.sleep(120)' -n DREGDECOY --resume "$DSID" "$T/decoy" &
+DECOY=$!
+for i in $(seq 1 100); do pgrep -f -- "-n DREGDECOY .*$DSID" >/dev/null && break; sleep 0.1; done
+t "control: the decoy with the lane's -n NAME and session id is running" bash -c 'pgrep -f -- "-n DREGDECOY .*$1" | grep -qx "$2"' _ "$DSID" "$DECOY"
+out=$(dlg DREGDECOY resume "$DSID"); rc=$?
+t "#187: a same-argv process outside the pane is not taken for the lane (launch OK)" bash -c 'test "$2" -eq 0 && printf "%s" "$1" | grep -q "^OK DREGDECOY"' _ "$out" "$rc" \
+  || printf '    launcher said: %s\n' "$out"
+t "#187: the roster pid is the pane's process, not the decoy" bash -c 'p=$(jq .DREGDECOY.pid "$1/roster.json"); test "$p" != "$2" && test -s "$1/claude-home/sessions/$p.json"' _ "$FLEET_STATE" "$DECOY"
+kill "$DECOY" 2>/dev/null; wait "$DECOY" 2>/dev/null
+release_panes DTRUST DBYPASS DRBYPASS DLSP DHINT DRLSP DRQUOTEREG DNOENV DPLAIN DRTRUST DRPLAIN DRREG DREGDECOY
 
 # ---- (8) kiro: scratch KIRO_HOME, python stub that writes leases/sessions like kiro-cli 3.5 (test/stubs/kiro)
 export KIRO_HOME=$T/kh FLEET_KIRO_BIN=$HERE/stubs/kiro
@@ -352,6 +371,7 @@ t "control setup was real: a child lease held by a KCHILDONLY pane descendant ex
 t "fleet stop K1 succeeds" "$FLEET" stop K1
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -e "$KIRO_HOME/session-leases/$k1sid.lease" ] || break; sleep 0.5; done
 t "stopping K1 removes its lease (stub cleanup like real Kiro)" test ! -e "$KIRO_HOME/session-leases/$k1sid.lease"
+release_panes KTRUSTALL KCHILDONLY
 
 # ---- (9) agy: scratch FLEET_AGY_HOME, python stub that writes the log and brain transcript like agy 1.5.13 (test/stubs/agy)
 export FLEET_AGY_HOME=$T/ah FLEET_AGY_BIN=$HERE/stubs/agy
@@ -413,6 +433,7 @@ out=$(FLEET_PROOF_TIMEOUT=5 "$FLEET" launch --cli agy --dir "$T" ANOAUTH prompt 
 t "agy sign-in wait: launch exits 1 with FAIL naming sign-in" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "^FAIL agy is waiting for sign-in"' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"
 t "control: the failed agy launches recorded no session_id" bash -c 'test "$(jq -r ".ATRUST.session_id, .ANOAUTH.session_id" "$1" | sort -u)" = null' _ "$R"
+release_panes ATRUST ANOAUTH
 
 # ---- (10) mirror sessions (issue #96): a session that links the fleet's deskA gets each new lane window linked in;
 # a session that does not link deskA is left alone; FLEET_LINK_DESK_SESSIONS=0 links nothing; a failed link warns

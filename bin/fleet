@@ -921,7 +921,7 @@ EOF
 
   if [ "$noproof" = 0 ]; then
     case $cli in
-      claude) proof_claude "$name" "$sid" "$pane" "$mode" ;;
+      claude) proof_claude "$name" "$sid" "$pane" "$mode" "${panepid:-}" ;;
       codex) proof_codex "$name" "$pane" "$dir" "$mode" "$marker" ;;
       opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" ;;
@@ -976,9 +976,26 @@ claude_dialog_why() { # code -> what the pane is waiting at, and the key that st
   esac
 }
 
-proof_claude() { # name sid pane mode
-  local name=$1 sid=$2 pane=$3 mode=$4 pid= miss= rc=0
-  poll 'pid=$(pgrep -f -- "-n $name .*$sid" 2>/dev/null | head -1 || true); [ -n "$pid" ]' "$PROOF_T" \
+pid_in_tree() { # pid root -> 0 when pid is root or one of its descendants (walks the ppid chain up)
+  local p=$1 n=0
+  while [ -n "$p" ] && [ "$p" -gt 1 ] && [ "$n" -lt 64 ]; do
+    [ "$p" = "$2" ] && return 0
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' '); n=$((n + 1))
+  done
+  return 1
+}
+claude_pid() { # name sid pane_pid -> the claude process for this lane, only from the pane's own process tree
+  # issue #187: pgrep -f is machine-wide. Another process with the same -n NAME and session id in its argv (a second
+  # fleet, a test run in parallel, an orphan from an earlier launch) must never be taken for this lane's process.
+  local c
+  for c in $(pgrep -f -- "-n $1 .*$2" 2>/dev/null || true); do
+    if [ -z "$3" ] || pid_in_tree "$c" "$3"; then echo "$c"; return 0; fi
+  done
+  return 1
+}
+proof_claude() { # name sid pane mode pane_pid
+  local name=$1 sid=$2 pane=$3 mode=$4 panepid=${5:-} pid= miss= rc=0
+  poll 'pid=$(claude_pid "$name" "$sid" "$panepid" || true); [ -n "$pid" ]' "$PROOF_T" \
     || die "no claude process for $name ($sid) after ${PROOF_T}s; script $STATE/launch/$name.sh; pane $pane"
   # macOS ps can show a just-started process's args before its env (seen once in ~30 test runs),
   # so re-read until every check passes or the proof timeout ends.
