@@ -5,8 +5,9 @@ import type { JSX, ReactNode } from "react";
 
 const SAFE_URL = /^(https?:|mailto:)/i;
 
-// One pass over the line: `code`, **bold**, *italic* / _italic_, [label](url), bare http(s) URLs.
-const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*\s][^*]*)\*|\b_([^_\s][^_]*)_\b|\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+// One pass over the line: `code`, **bold**, *italic* / _italic_ (a * after a word char, / or . is literal, as in
+// src/*.ts), [label](url), bare http(s) URLs.
+const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*([^*]+)\*\*|__([^_]+)__|(?<![\w/.*\\])\*([^*\s](?:[^*]*[^*\s])?)\*(?![\w*])|\b_([^_\s](?:[^_]*[^_\s])?)_\b|\[([^\]]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
 
 export function renderInline(text: string, keyBase = "i"): ReactNode[] {
   const out: ReactNode[] = [];

@@ -257,6 +257,14 @@ describe("Markdown", () => {
     expect(container.textContent).toContain("[bad](javascript:alert(1))");
   });
 
+  test("stars around spaced globs stay literal", () => {
+    const { container } = render(<Markdown text={"edit src/*.tsx and src/*.ts files"} />);
+    expect(container.querySelector("em")).toBeNull();
+    expect(container.textContent).toBe("edit src/*.tsx and src/*.ts files");
+    const { container: c2 } = render(<Markdown text={"an *italic* word"} />);
+    expect(c2.querySelector("em")?.textContent).toBe("italic");
+  });
+
   test("a block quote and an ordered list", () => {
     const { container } = render(<Markdown text={"> quoted\n> more\n\n1. a\n2. b"} />);
     expect(container.querySelector("blockquote")?.textContent).toContain("quoted");
