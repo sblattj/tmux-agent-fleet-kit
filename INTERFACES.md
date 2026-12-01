@@ -1023,13 +1023,15 @@ bound:  killed (process group) after timeoutSec. A model behind the command need
 
 ```
 fleet watch run [--once] [--force] [--source NAME] [--json]   poll due sources; route to DECIDE and LEARN, never ROUTE
-fleet watch check [--config PATH] [--resolve]                   validate watch.json; exit 1 on a literal credential
+fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential; --live: call sources, route and transcript liveness
 fleet watch status [--once] [--interval S]                      terminal status pane (j/k select, p poll, z pause, r resume, h release held, q quit)
 fleet watch stats [--json]                                      counts per kind, dropped per rule
 fleet watch snapshot [--compact]                                snapshot() JSON
 fleet watch poll-now|pause|resume NAME, fleet watch release-held   the pane's verbs (shared with `fleet watch serve`)
 fleet watch webhook serve [--config F] [--bind A] [--port N]    optional loopback webhook receiver (7349)
 ```
+
+`--live` (call sources only, read-only): prints the active transcript, whether it advanced within `staleSecs` (120 s when unset), and each `cdpPorts` route (down, up, call page open) plus the live route. Details: docs/watch-call-capture.md.
 
 State files are listed in docs/design/four-desks.md section 6. Rate: `ratePerMin` (default 30, per source or in
 `defaults`) feeds a per-source token bucket around `urllib.request.urlopen`; a wait over 5 s defers the poll, and

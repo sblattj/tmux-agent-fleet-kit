@@ -1,0 +1,10 @@
+{
+  "sources": [
+    {"name": "call", "kind": "call",
+     "dir": "~/calls", "glob": "*.md", "pollSec": 60,
+     "staleSecs": 120,
+     "groupOnly": true,
+     "cdpPorts": {"browser": 9222, "meeting-app": 9333},
+     "callUrlPattern": "(?i)\\b(meet|meeting|meetings|call|calls)\\b"}
+  ]
+}

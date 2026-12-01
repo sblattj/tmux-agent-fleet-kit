@@ -1002,6 +1002,10 @@ def cmd_check(a):
     path = a.config or _config_path(state_dir())
     cfg = _load_cfg_or_die(path)
     errs = C.validate_config(cfg) + rate.config_errors(cfg)
+    calls = [s for s in (cfg.get("sources") or []) if isinstance(s, dict) and s.get("kind") == "call"] \
+        if isinstance(cfg, dict) and isinstance(cfg.get("sources"), list) else []
+    for s in calls:
+        errs += C.load_source("call").config_errors(s)
     rows = creds_mod.check_refs(cfg, resolve=a.resolve) if isinstance(cfg, dict) else []
     for e in errs:
         print("FAIL %s" % e)
@@ -1011,8 +1015,33 @@ def cmd_check(a):
         elif not any(note == e for e in errs):
             print("FAIL %s: %s" % (where, note))
     bad = bool(errs) or any(not ok for _, ok, _ in rows)
+    if getattr(a, "live", False):
+        for s in calls:
+            if not C.load_source("call").config_errors(s):
+                _print_live(s)
     print("fleet watch check: %s (%s)" % ("FAIL" if bad else "ok", path))
     return 1 if bad else 0
+
+
+def _print_live(s):
+    """`check --live`, per call source: the active transcript, whether it advances, which route is live. Read-only."""
+    name = s.get("name") or "call"
+    info = C.load_source("call")(s, {}, {}).live()
+    if info.get("error"):
+        print("live %s: cannot read transcript: %s" % (name, info["error"]))
+    elif not info["transcript"]:
+        print("live %s: no transcript found" % name)
+    else:
+        print("live %s: transcript %s %s (last write %ss ago)%s" % (
+            name, info["transcript"], "advancing" if info["advancing"] else "NOT advancing", info["ageSecs"],
+            "; group status %s" % info["group"] if info["group"] else ""))
+    for label, r in info["routes"].items():
+        print("live %s: route %s (port %d): %s" % (
+            name, label, r["port"], "down" if not r["up"] else "up, call page open" if r["callPage"] else "up, no call page"))
+    if not info["routes"]:
+        print("live %s: no cdpPorts configured, so no route is probed" % name)
+    else:
+        print("live %s: live route: %s" % (name, info["liveRoute"] or "none"))
 
 
 def cmd_run(a):
@@ -1101,6 +1130,8 @@ def main(argv=None):
     c = sp.add_parser("check", help="validate watch.json; exit 1 on a literal credential or any error")
     c.add_argument("--config")
     c.add_argument("--resolve", action="store_true", help="also resolve each reference (never prints a value)")
+    c.add_argument("--live", action="store_true",
+                   help="per call source: the active transcript, whether it advances, which cdpPorts route is live")
     s = sp.add_parser("status", help="terminal status pane")
     s.add_argument("--once", action="store_true", help="print one frame and exit")
     s.add_argument("--interval", type=float, default=5.0)

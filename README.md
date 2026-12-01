@@ -694,7 +694,7 @@ python3 -m unittest test/test_watch_webhook.py   # WATCH webhook receiver: signa
 
 ```
 fleet watch run [--once] [--force] [--source NAME] [--json]   poll due sources; route to DECIDE and LEARN, never ROUTE
-fleet watch check [--config PATH] [--resolve]                   validate watch.json; exit 1 on a literal credential
+fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential; --live: call sources, route and transcript liveness
 fleet watch status [--once] [--interval S]                      terminal status pane (j/k select, p poll, z pause, r resume, h release held, q quit)
 fleet watch stats [--json]                                      counts per kind, dropped per rule
 fleet watch snapshot [--compact]                                snapshot() JSON
@@ -706,6 +706,11 @@ fleet watch serve --open             # the hub's WATCH tab, http://127.0.0.1:734
 Run `fleet watch status` as the WATCH window's non-LLM pane, and `fleet watch run` (the poll loop) in its own pane
 or a launchd/systemd job; it sleeps until the next source is due (at most 60 s per sleep). Credentials in
 `$FLEET_STATE/watch.json` are `env:`, `keychain:` or `cmd:` references only; `fleet watch check` exits 1 on a literal.
+
+The `call` source's dir mode (`dir` + `glob`, `staleSecs`) follows the newest transcript. A `groupOnly` guard (on by
+default) skips 1:1 transcripts unless `<file>.allow` sits next to them, `cdpPorts` adds a `cause` to
+`capture_stalled`, and `fleet watch check --live` names the live capture route. The no-admin capture profile, the
+header format and a config template: `docs/watch-call-capture.md`, `docs/watch-call-capture.example.json`.
 
 GitHub without a token: every request spends one of 60 per hour (a 304 too), so `pollSec` 900 fits about 15 quiet
 repos. Past ~10 repos, add a read-only token: `"auth": {"type": "bearer", "token": "cmd:gh auth token"}`.
