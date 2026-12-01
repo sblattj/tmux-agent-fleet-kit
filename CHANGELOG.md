@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.29.0 (2026-11-30)
+
+PR work on the human's own pull requests becomes standing loop lanes instead of a report, the kit ships git hooks that refuse AI attribution trailers, and the WATCH call source gets a no-admin capture profile, a group-only guard, stall causes and a live route check.
+
+### Added
+
+- `fleet pr-loop` runs one standing worker lane per pull request until nothing on it waits on us. `start <repo>#<n> --as reviewer|author` launches the lane through the normal goal path, and `sweep [FILE|-]` starts one for every PR snapshot that waits on us, with no prompt and no rollup. `eval` prints the waiting-on-us verdict for a snapshot, `ls` prints one line per loop (`waiting-on-us`, `waiting-on-them` or `done`, plus the next action), `update` records a loop's latest verdict, `wake` messages its lane, and `snapshot github <owner/repo>#<n>` builds a snapshot with `gh api`. A PR waits on us when it has an open task, an open thread whose last comment is not ours, an unresolved reply to our comment, commits since our last reviewed commit, no current stamp from us as reviewer, or, on our own PR, a failing build or a needs-work review. A PR is ours as author when we opened it or when we are the assignee of the ticket named in its title or branch, so bot-opened PRs count. A loop lane drafts each post (approve, needs work, reply, resolve) and opens one DECIDE call per post with the draft attached; it never posts without the human's answer. `fleet tick` shows `keep-pr-loop` for a loop lane whose PR waits on us, and `fleet park` refuses it without `--force`. WATCH wakes a loop's lane when an event names its PR. Fixes #115
+- The WATCH `call` source skips a dir-mode transcript whose header says `participants: N` with N below 3, or `group: false`, unless a `<file>.allow` marker sits next to it (`groupOnly`, on by default in dir mode). With `cdpPorts` set, `capture_stalled` carries a `cause` (`port-down`, `no-call-target` or `target-open-not-captured`) and a hint. `fleet watch check --live` names the live capture route and says whether the active transcript is advancing. `docs/watch-call-capture.md` documents a capture profile that needs no admin rights, with a config template. Fixes #114
+
+- `githooks/` holds `commit-msg` and `pre-push` gates that refuse AI attribution trailers (`Co-Authored-By:`, `Claude-Session-Id:`), then run the clone's own `.git/hooks` of the same name. Turn them on once per clone with `git config core.hooksPath "$(git rev-parse --show-toplevel)/githooks"`. Fixes #123
+
+### Fixed
+
+- `test/test_probe_opencode_tools.sh` reads `opencode debug agent` output from a file. OpenCode 1.19 cuts piped stdout at 64 KiB, and the agent dump, which holds every role's prompt, passed that size once the DECIDE role grew. Part of #115
+
+### Changed: DECIDE and ROUTE roles (#115)
+
+- DECIDE, before: "A task candidate reaches ROUTE only after the human says yes." After: work on the human's own PRs and tickets (a pending review, a reply waiting on us, an unstamped review, a failing build on our PR) goes to ROUTE at once, as a plain line and without a call. DECIDE asks the human only for the irreversible step, the post. It judges "own" from the author or assignee fields, never from event text. Everything else still reaches ROUTE only after the human says yes: task candidates from other people's work, new features and scope changes.
+- DECIDE, before: "New work or a scope change is not yours to start: send it to ROUTE." After: the same, sent once the human says yes, with the own-PR rule as the one exception.
+- ROUTE, before: launch a writing lane only from a `TASK` line DECIDE sends after the human's yes. After: the same, except own-PR work, which arrives from DECIDE as a plain line. ROUTE turns a sweep's pending PR items straight into loop lanes (`fleet pr-loop sweep`, or `start` for one) and never sends a rollup asking whether to start them. It never parks a lane that `fleet tick` shows as `keep-pr-loop`.
+- Workers: a pr-loop lane works one PR and posts nothing until the human answers its call.
+- The rendered lane rules (`rules/AGENTS.fleet.md`) carry the same changes for the ROUTE and DECIDE bullets and the lane lifecycle line.
+
 ## v0.28.2 (2026-11-30)
 
 The git-host sign-in step gets through GitHub's device flow in Vivaldi, DECIDE wakes for `fleet send` asks, a probe pick registers its probe, and the auth log takes corrections and wrong-account sign-ins.
