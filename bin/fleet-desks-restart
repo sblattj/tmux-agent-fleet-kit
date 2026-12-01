@@ -8,7 +8,8 @@
 # any desk. Everyone else is refused. DESK is ROUTE, DECIDE, AUTH, WATCH, LEARN or BROWSE (any case).
 # What: queues a runner in a tmux window of the fleet-bg session (never a child of the caller's pane, so it outlives
 # the stop of the caller's own desk) and returns at once. The runner
-#   1. waits until DESK is idle: no turn running (its Claude session status is idle, when the session file is there)
+#   1. waits until DESK is idle: no turn running (its Claude session status is idle, or shell: idle with a background
+#      task such as a standing Monitor, which stops with it and the desk is told to re-arm, #204; when the file is there)
 #      and no "esc to interrupt" on its screen, and nobody mid-input: no unsent text in its input box, no keys from an
 #      attached client a moment ago, no copy mode (issue #171: a restart would drop the human's half-typed text; it is
 #      never submitted or quoted, only the reason is logged), and an empty prompt on screen: a dialog, a menu, a
@@ -94,15 +95,19 @@ claude_status() { # session id -> busy|idle|... from Claude's sessions/*.json, o
     [ -z "$s" ] || { printf '%s' "$s"; return 0; }
   done
 }
-idle_now() { # pane sid -> 0 when no turn is running; prints why not
-  local st
+idle_now() { # pane sid -> 0 when no turn is running (prints "background task running" when one is, #204); prints why not
+  local st bg=
   st=$(claude_status "$2")
-  if [ -n "$st" ] && [ "$st" != idle ]; then echo "claude session status $st"; return 1; fi
+  # issue #204: Claude Code writes `shell` for an idle session with a background task still running (a standing
+  # Monitor or a background shell; 2.1.334 derives it as idle + background, and its own idle test is idle||shell).
+  # No turn is running, so it is idle here; the screen and input-box guards below still apply. `waiting` and any
+  # other status stay busy (fail closed).
+  case $st in ''|idle) ;; shell) bg=1 ;; *) echo "claude session status $st"; return 1 ;; esac
   if tm capture-pane -p -t "$1" 2>/dev/null | grep -qi 'esc to interrupt'; then echo "esc to interrupt on screen"; return 1; fi
   # issue #171: the human's unsent text in the input box (or keys from them a moment ago) is not idle; a restart would
   # drop it. issue #179: nor is a dialog or any screen that is not an empty prompt (fail closed). Only the reason is printed, never the text.
   local box
-  box=$(python3 "$ROOT/lib/fleet_mesh.py" restart-idle "$1" 2>/dev/null) && return 0
+  box=$(python3 "$ROOT/lib/fleet_mesh.py" restart-idle "$1" 2>/dev/null) && { [ -z "$bg" ] || echo "background task running"; return 0; }
   case $box in busy\ *) echo "${box#busy }" ;; *) echo "input box unreadable" ;; esac
   return 1
 }
@@ -144,7 +149,7 @@ role_current() { # -> prints ROLE-CURRENT ok|FAIL|unverified ...; 1 on FAIL, 2 w
   fi
 }
 runner() {
-  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held
+  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm=
   trap 'rm -rf "${LOCK:?}"' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
   log "restart $desk: session $sid, pane ${pane:-none}, timeout ${timeout}s, runner pid $$"
@@ -153,6 +158,7 @@ runner() {
     log "waiting for $desk to go idle (no turn running, two reads ${poll}s apart)"
     while :; do
       if why=$(idle_now "$pane" "$sid"); then ok=$((ok + 1)); else ok=0; fi
+      case $why in *"background task running"*) bgseen=1 ;; *) bgseen= ;; esac
       [ "$ok" -lt 2 ] || break
       if [ "$(date +%s)" -ge "$dl" ]; then
         log "FAIL $desk still busy after ${timeout}s ($why): nothing stopped"
@@ -169,7 +175,14 @@ runner() {
       tell "desk restart of $desk FAILED: the name $desk is held by pid $(printf '%s' "$held" | head -1 | tr '\t' ' ') outside its pane, so a relaunch would fail; nothing was stopped. Stop that process, then restart again. Log: $LOG"
       return 1
     fi
-    log "$desk is idle after $(( $(date +%s) - start ))s; stopping pane $pane"
+    if [ -n "$bgseen" ]; then
+      # issue #204: a background task (a standing Monitor, a background shell) dies with the stop; the stop reaps the
+      # pane's whole process tree, so nothing keeps running unread. The desk re-arms it once it is back.
+      log "$desk is idle after $(( $(date +%s) - start ))s (claude session status shell: a background task is running and stops with it); stopping pane $pane"
+      rearm="; its background task (a Monitor or background shell, Claude session status shell) stopped with the old pane: re-arm any standing Monitor or watch now"
+    else
+      log "$desk is idle after $(( $(date +%s) - start ))s; stopping pane $pane"
+    fi
     env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || { log "FAIL could not stop $desk"; tell "desk restart of $desk FAILED: stop failed. Log: $LOG"; return 1; }
   else
     log "$desk has no live pane: starting it"
@@ -206,13 +219,13 @@ runner() {
   fi
   set +e; rc_line=$(role_current); rc=$?; set -e
   log "$rc_line"
-  if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line. Log: $LOG"; return 1; fi
+  if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line$rearm. Log: $LOG"; return 1; fi
   if [ "$rc" = 2 ]; then  # issue #172: back, but its role text could not be checked: say so, never plain done
-    tell "desk restart of $desk done, but its role is NOT verified: pane $pane -> $newp, same session $sid, $rc_line. Log: $LOG"
+    tell "desk restart of $desk done, but its role is NOT verified: pane $pane -> $newp, same session $sid, $rc_line$rearm. Log: $LOG"
     log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s; ROLE-CURRENT unverified"
     return 0
   fi
-  tell "desk restart of $desk done: pane $pane -> $newp, same session $sid, ${rc_line%% (*}. Log: $LOG"
+  tell "desk restart of $desk done: pane $pane -> $newp, same session $sid, ${rc_line%% (*}$rearm. Log: $LOG"
   log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s"
 }
 if [ "$run_mode" = 1 ]; then runner; exit $?; fi
