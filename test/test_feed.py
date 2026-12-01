@@ -36,7 +36,9 @@ L = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(L)
 
 
-def wait_for(pred, secs=10.0, step=0.05):
+def wait_for(pred, secs=30.0, step=0.05):
+    """Poll pred until it is truthy or secs pass. The bound is a ceiling, not a wait: a loaded machine (run_all.py with a
+    load average of 60) can take many seconds to schedule the poller, and a passing run returns as soon as pred holds."""
     end = time.monotonic() + secs
     while time.monotonic() < end:
         v = pred()
@@ -107,6 +109,10 @@ class WhosaidStub(Stub):
         # longest a read is held before its empty answer (the client asks for up to 25 s). A real server may answer a long
         # poll early; tests that flip `down` or `cut` set it low so the flip is seen on the next poll, not 25 s later.
         self.hold_cap = 30.0
+
+    def reads(self, stem):
+        """Session reads asked for so far (counted when the request arrives, before it is answered)."""
+        return sum(1 for r in list(self.requests) if r.startswith("/sessions/%s" % stem))
 
     def authorized(self, headers):
         return headers.get("Authorization", "") == "Bearer %s" % self.token
@@ -269,6 +275,13 @@ class Base(unittest.TestCase):
         with open(p) as f:
             return [json.loads(ln) for ln in f if ln.strip()]
 
+    def saved(self, d):
+        try:
+            with open(os.path.join(d, "state.json")) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
     def utts(self, d):
         return [r for r in self.rows(d) if "text" in r]
 
@@ -330,6 +343,9 @@ class WhosaidTest(Base):
         d = self.config(s.url)
         p = self.poller(d)
         self.assertTrue(wait_for(lambda: self.status(d) == "ok"), self.log(d))
+        # "ok" is written on the sessions list, before the first session read skips the backlog: a line added before
+        # that read is backlog. Wait for the read, so the new lines come after it.
+        self.assertTrue(wait_for(lambda: s.served.get("20261126T100000", 0) >= 1), self.log(d))
         s.add("20261126T100000", "can you check the deploy before noon today", name="Bob_Example")
         s.add("20261126T100000", "ok yeah")  # filler, under 12 characters
         s.add("20261126T100000", "the speaker has not been named yet here")  # who=them, no name
@@ -392,12 +408,16 @@ class WhosaidTest(Base):
         d = self.config(s.url, batch=2.5)
         p = self.poller(d)
         self.assertTrue(wait_for(lambda: self.status(d) == "ok"))
-        time.sleep(0.3)
+        # Add the lines while a long poll is held that began right after a flush: past the first read (it skips the
+        # backlog) and one empty long poll (its 2.5 s answer flushes, so the interval restarts), with the next read
+        # asked for and not yet answered. Then the lines come back at once and must wait out the interval.
+        self.assertTrue(wait_for(lambda: s.served.get(stem, 0) >= 2 and s.reads(stem) > s.served.get(stem, 0)),
+                        self.log(d))
         t0 = time.monotonic()
         s.add(stem, "batched line number one here", "batched line number two here", name="Ann_Example")
         time.sleep(0.8)
         self.assertEqual(self.utts(d), [], "a line was flushed before the batch interval")
-        self.assertTrue(wait_for(lambda: len(self.utts(d)) == 2, secs=8), self.rows(d))
+        self.assertTrue(wait_for(lambda: len(self.utts(d)) == 2), self.rows(d))
         self.assertGreater(time.monotonic() - t0, 1.0)
         self.assertIn("2 line(s)", self.log(d))  # one append for the batch
         self.stop(p)
@@ -691,8 +711,9 @@ class RealWhosaidTest(Base):
             url = "http://127.0.0.1:%d" % srv.server_address[1]
             d = self.config(url)
             p = self.poller(d)
-            self.assertTrue(wait_for(lambda: self.status(d) == "ok", secs=15), self.log(d))
-            time.sleep(0.5)
+            self.assertTrue(wait_for(lambda: self.status(d) == "ok"), self.log(d))
+            # the first session read skips the backlog and saves a cursor; lines written before it would be backlog
+            self.assertTrue(wait_for(lambda: (self.saved(d) or {}).get("cursor")), self.log(d))
             entries.append({"n": 2, "t": 2.0, "clock": "10:00:02", "who": "them", "name": "Bob_Example",
                             "text": "can you take the rollback plan"})
             entries.append({"n": 3, "t": 3.0, "clock": "10:00:03", "who": "me", "text": "sure"})
