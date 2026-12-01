@@ -1,27 +1,264 @@
 #!/usr/bin/env python3
-"""screen, input, keys and tell (docs/ui/api-v1.md, refs #124). Owner: build lane api-input. Scaffold stub: every function in
-STUBS answers 501 until the lane implements it and drops it from STUBS. Keep the signatures (lib/fleet_ui_api.py).
-Python 3.8+ stdlib only. Read state only through ctx (ctx.state, ctx.projects, ctx.mesh)."""
+"""screen, input, keys and tell (docs/ui/api-v1.md, refs #124). Owner: build lane api-input.
 
-STUBS = ("screen", "type_input", "keys", "tell")
+  screen(ctx, name, lines)          GET  /api/v1/lanes/<name>/screen   capture-pane -e -J plus the size and cursor
+  type_input(ctx, name, text, submit) POST /api/v1/lanes/<name>/input  typed into the pane as the human
+  keys(ctx, name, keys)             POST /api/v1/lanes/<name>/keys     raw-terminal keystrokes from an allowlist
+  tell(ctx, lane, text)             POST /api/v1/tell                  a mesh message from the human to ROUTE
 
+/input is the human's own input, so FLEET_NO_TYPE_ROLES does not apply (it types into DECIDE's pane, Q339), but it
+never types over the human's keys: it takes the pane lock, refuses a pane whose input box is not empty, and presses
+Enter only once the box reads back exactly the text. Python 3.8+ stdlib only. Lanes come from ctx's roster."""
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+
+from fleet_ui_api import ApiError
+
+STUBS = ()
+
+KEY_NAMES = ("Enter", "Escape", "Tab", "BSpace", "Up", "Down", "Left", "Right", "PageUp", "PageDown", "Home", "End",
+             "C-c", "C-d", "C-l", "C-u", "C-r", "Space")
+MAX_LITERAL = 512
+MAX_TEXT = 32 * 1024
+LOCK_WAIT = 2.0  # seconds /input and /keys wait for another writer's pane lock before answering 409 busy
+READBACK_SEC = 2.0  # seconds to wait for the box to read back the typed text
+TRIES = 3  # attempts when the box ends up holding a fragment of our own text (keys eaten)
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_buf_n = [0]
+_buf_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------- lanes and panes
+
+def _roster(ctx):
+    try:
+        with open(ctx.path("roster.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _entry(ctx, name):
+    """The roster entry for name: 404 no_lane when there is none, 422 not_live unless it is live, 404 no_pane when
+    it has no pane id."""
+    e = _roster(ctx).get(name)
+    if not isinstance(e, dict):
+        raise ApiError(404, "no_lane", "no lane named %s in the roster" % name)
+    if e.get("status") != "live":
+        raise ApiError(422, "not_live", "%s is %s, not live" % (name, e.get("status") or "not live"))
+    if not e.get("pane"):
+        raise ApiError(404, "no_pane", "%s has no tmux pane in the roster" % name)
+    return e
+
+
+def _tmux(ctx, *args):
+    """(ok, stdout) for one tmux call (no shell, 15 s timeout)."""
+    import subprocess
+    try:
+        p = subprocess.run(ctx.mesh._tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+                           universal_newlines=True)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return False, str(e)
+    return p.returncode == 0, (p.stdout if p.returncode == 0 else (p.stderr or p.stdout or "").strip()[:200])
+
+
+def _pane_info(ctx, pane):
+    """(cols, rows, cursor_x, cursor_y) of pane, or None when tmux has no such pane."""
+    ok, out = _tmux(ctx, "display-message", "-p", "-t", pane,
+                    "#{pane_id}\t#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}")
+    if not ok:
+        return None
+    parts = out.strip("\n").split("\t")
+    try:
+        if parts[0] != pane:
+            return None
+        return int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
+    except (IndexError, ValueError):
+        return None
+
+
+def _live_pane(ctx, name):
+    e = _entry(ctx, name)
+    pane = e["pane"]
+    if _pane_info(ctx, pane) is None:
+        raise ApiError(404, "no_pane", "pane %s of %s is gone" % (pane, name))
+    return e, pane
+
+
+def _now():
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------- GET /screen
 
 def screen(ctx, name, lines):
-    """(200, {"lane", "pane", "cols", "rows", "cursor", "text", "at"}) per api-v1.md "Raw terminal"."""
-    raise NotImplementedError
+    """(200, {"lane", "pane", "rev", "cols", "rows", "cursor", "text", "at"}) per api-v1.md "Raw terminal". rev covers
+    the screen, size and cursor (not `at`), so an unchanged screen answers 304."""
+    e = _entry(ctx, name)
+    pane = e["pane"]
+    lines = max(1, min(2000, int(lines or 200)))
+    ok, text = _tmux(ctx, "capture-pane", "-p", "-e", "-J", "-t", pane, "-S", "-%d" % lines)
+    info = _pane_info(ctx, pane) if ok else None
+    if info is None:
+        raise ApiError(404, "no_pane", "pane %s of %s is gone" % (pane, name))
+    if text.endswith("\n"):
+        text = text[:-1]
+    cols, rows, cx, cy = info
+    body = {"lane": name, "pane": pane, "cols": cols, "rows": rows, "cursor": {"x": cx, "y": cy}, "text": text}
+    body["rev"] = hashlib.sha1(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    body["at"] = _now()
+    return 200, body
+
+
+# ---------------------------------------------------------------- POST /input
+
+def _buffer_name():
+    with _buf_lock:
+        _buf_n[0] += 1
+        return "fleet-ui-%d-%d" % (os.getpid(), _buf_n[0])
+
+
+def _send_text(ctx, pane, text, paste):
+    """A bracketed paste (Claude panes) or send-keys -l (every other CLI). (ok, detail)."""
+    if paste:
+        buf = _buffer_name()
+        ok, out = _tmux(ctx, "set-buffer", "-b", buf, "--", text)
+        if not ok:
+            return False, out
+        ok, out = _tmux(ctx, "paste-buffer", "-p", "-d", "-b", buf, "-t", pane)
+        return ok, ("ok" if ok else out)
+    ok, out = _tmux(ctx, "send-keys", "-t", pane, "-l", "--", text)
+    return ok, ("ok" if ok else out)
+
+
+def _readback(ctx, pane, want):
+    """What the box reads once it equals want (squashed), or the last thing it read when READBACK_SEC runs out."""
+    m = ctx.mesh
+    end = time.time() + READBACK_SEC
+    while True:
+        got, _, _ = m._box(pane, want)
+        if got is not None and m._squash(got) == want:
+            return got
+        if time.time() > end:
+            return got
+        time.sleep(0.05)
 
 
 def type_input(ctx, name, text, submit):
-    """(200, {"ok": True, "detail"}) or ApiError 409 busy / 404 / 422 / 400, per api-v1.md "Input".
-    fleet_ui_calls.answer calls this with the decide desk's name."""
-    raise NotImplementedError
+    """(200, {"ok": True, "detail": "typed"}) or ApiError 409 busy / 404 no_lane|no_pane / 422 not_live / 400 empty,
+    per api-v1.md "Input". fleet_ui_calls.answer calls this with the decide desk's name."""
+    if text is None or not text.strip():
+        raise ApiError(400, "empty", "nothing to type")
+    if len(text) > MAX_TEXT:
+        raise ApiError(400, "too_long", "text over %d characters" % MAX_TEXT)
+    e, pane = _live_pane(ctx, name)
+    m = ctx.mesh
+    paste = e.get("cli") == "claude"
+    want = m._squash(text)
+    with m._PaneLock(pane, wait=LOCK_WAIT) as got_lock:
+        if not got_lock:
+            raise ApiError(409, "busy", "another write is typing into %s's pane; try again" % name)
+        for attempt in range(1, TRIES + 1):
+            busy, why = m.pane_busy(pane)
+            if busy:
+                raise ApiError(409, "busy", "%s's input is not empty (%s); nothing typed" % (name, why))
+            ok, detail = _send_text(ctx, pane, text, paste)
+            if not ok:
+                raise ApiError(502, "tmux_failed", "could not type into %s: %s" % (pane, detail))
+            got = _readback(ctx, pane, want)
+            if got is not None and m._squash(got) == want:
+                if submit:
+                    ok, detail = _tmux(ctx, "send-keys", "-t", pane, "Enter")
+                    if not ok:
+                        raise ApiError(502, "tmux_failed", "typed, but Enter failed: %s" % detail)
+                return 200, {"ok": True, "detail": "typed"}
+            if got is None or (m._squash(got) and not m._ours(got, want)):
+                # the box holds something we did not type: a human key landed at the same moment. Leave it be.
+                raise ApiError(409, "busy", "typed, but %s's input then read %r, not the text alone; Enter not sent"
+                               % (name, (got or "")[:80]))
+            m.log("ui input %s: attempt %d left %r in the input (keys eaten); clearing it" % (pane, attempt, got))
+            if not m._clear_ours(pane, want):
+                raise ApiError(409, "busy", "typed, but %s's input read %r and could not be cleared; Enter not sent"
+                               % (name, (got or "")[:80]))
+    raise ApiError(409, "busy", "%s's input ate part of the text %d times; input cleared, nothing sent" % (name, TRIES))
+
+
+# ---------------------------------------------------------------- POST /keys
+
+def _check_keys(keys):
+    """The keys as [("key", name) | ("literal", text)], or ApiError 400 bad_key. Checks every item before any sends."""
+    if not isinstance(keys, list) or not keys:
+        raise ApiError(400, "bad_key", "keys must be a non-empty list")
+    if len(keys) > 256:
+        raise ApiError(400, "bad_key", "at most 256 keys per request")
+    out = []
+    for k in keys:
+        if isinstance(k, str) and k in KEY_NAMES:
+            out.append(("key", k))
+        elif isinstance(k, dict) and set(k) == {"literal"} and isinstance(k["literal"], str) \
+                and 0 < len(k["literal"]) <= MAX_LITERAL:
+            out.append(("literal", k["literal"]))
+        else:
+            raise ApiError(400, "bad_key", "not an allowed key: %s (allowed: %s, or {\"literal\": <1..%d chars>})"
+                           % (json.dumps(k)[:80], " ".join(KEY_NAMES), MAX_LITERAL))
+    return out
 
 
 def keys(ctx, name, keys):
-    """(200, {"ok": True}) or ApiError 400 bad_key, per api-v1.md "POST .../keys"."""
-    raise NotImplementedError
+    """(200, {"ok": True}) or ApiError 400 bad_key, per api-v1.md "POST .../keys". No box check: raw keys, as typed."""
+    items = _check_keys(keys)
+    _, pane = _live_pane(ctx, name)
+    with ctx.mesh._PaneLock(pane, wait=LOCK_WAIT) as got_lock:
+        if not got_lock:
+            raise ApiError(409, "busy", "another write is typing into %s's pane; try again" % name)
+        i = 0
+        while i < len(items):
+            kind, val = items[i]
+            if kind == "literal":
+                ok, detail = _tmux(ctx, "send-keys", "-t", pane, "-l", "--", val)
+                i += 1
+            else:
+                run = []
+                while i < len(items) and items[i][0] == "key":
+                    run.append(items[i][1])
+                    i += 1
+                ok, detail = _tmux(ctx, "send-keys", "-t", pane, *run)
+            if not ok:
+                raise ApiError(502, "tmux_failed", "send-keys to %s failed: %s" % (pane, detail))
+    return 200, {"ok": True}
+
+
+# ---------------------------------------------------------------- POST /tell
+
+def route_name(ctx):
+    """The ROUTE desk: the roster entry with role route, live first, then the newest `at`; else $FLEET_ROUTE/ROUTE."""
+    best = None
+    for n, e in _roster(ctx).items():
+        if not isinstance(e, dict) or e.get("role") != "route":
+            continue
+        key = (e.get("status") == "live", e.get("at") or "")
+        if best is None or key > best[0]:
+            best = (key, e.get("name") or n)
+    return best[1] if best else ctx.mesh.orch_name()
 
 
 def tell(ctx, lane, text):
     """(200, {"ok": True, "detail"}): a mesh message from the human to ROUTE, per api-v1.md "Tell ROUTE"."""
-    raise NotImplementedError
+    if text is None or not text.strip():
+        raise ApiError(400, "empty", "nothing to tell")
+    if len(text) > MAX_TEXT:
+        raise ApiError(400, "too_long", "text over %d characters" % MAX_TEXT)
+    if lane is not None and (not isinstance(lane, str) or not _NAME.match(lane)):
+        raise ApiError(400, "bad_body", "lane must be a lane name or null")
+    if os.path.realpath(ctx.state) != os.path.realpath(ctx.mesh.state_dir()):
+        # fleet_mesh.deliver writes to $FLEET_STATE; never let a ctx on one state dir write another's inbox
+        raise ApiError(500, "state_mismatch", "the request's state dir is not fleet_mesh's ($FLEET_STATE)")
+    tag = "[ui, about %s]" % lane if lane else "[ui]"
+    detail = ctx.mesh.deliver("human", route_name(ctx), "%s %s" % (tag, text.strip()))
+    return 200, {"ok": True, "detail": detail}
