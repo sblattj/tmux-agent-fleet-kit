@@ -1,8 +1,9 @@
-// Mount point state: the tab list (CMD, MTR, LRN, then one per worker lane), polling of lanes, calls and auth at
-// the api-v1.md intervals, and the active tab. Owner: lead (fe-shell wires the tab bar lanes and the shortcuts).
+// Mount point state: the tab list (CMD, MTR, LRN, then one per worker lane), polling of lanes, calls, auth and the
+// /health handshake at the api-v1.md intervals, and the active tab. Owner: lead (fe-shell wires the tab bar lanes and the shortcuts).
 import { useEffect, useMemo, useState, type JSX } from "react";
 import { poll, type Api } from "./api/client";
-import type { AuthState, Call, LanesState, TabSpec } from "./api/types";
+import type { AuthState, Call, Health, LanesState, TabSpec } from "./api/types";
+import { FeaturesContext, HEALTH_MS, HubTooOld, featureSet } from "./api/features";
 import { AuthBanner } from "./shell/AuthBanner";
 import { TabBar } from "./shell/TabBar";
 import { Workspace } from "./shell/Workspace";
@@ -34,17 +35,21 @@ export function App(p: { api: Api }): JSX.Element {
   const [calls, setCalls] = useState<Call[]>([]);
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [active, setActive] = useState("cmd");
+  const [health, setHealth] = useState<Health | null>(null);
 
   useEffect(() => {
     const stops = [
       poll(() => p.api.lanes(), LANES_MS, setLanes),
       poll(() => p.api.calls(), CALLS_MS, (c) => setCalls(c.calls)),
       poll(() => p.api.auth(), AUTH_MS, setAuth),
+      // The handshake: a restarted hub may bring other features, so keep asking.
+      poll(() => p.api.health(), HEALTH_MS, setHealth),
     ];
     return () => stops.forEach((s) => s());
   }, [p.api]);
 
   const tabs = useMemo(() => buildTabs(lanes), [lanes]);
+  const features = useMemo(() => featureSet(health), [health]);
   const tab = tabs.find((t) => t.id === active) ?? tabs[0]!;
 
   useEffect(() => {
@@ -60,7 +65,9 @@ export function App(p: { api: Api }): JSX.Element {
   }, [tabs]);
 
   return (
+    <FeaturesContext.Provider value={features}>
     <div className="app">
+      <HubTooOld health={health} />
       <AuthBanner auth={auth} />
       <TabBar tabs={tabs} active={tab.id} onPick={setActive} lanes={lanes?.lanes} />
       {lanes ? (
@@ -69,5 +76,6 @@ export function App(p: { api: Api }): JSX.Element {
         <div className="ws muted">Loading lanes...</div>
       )}
     </div>
+    </FeaturesContext.Provider>
   );
 }

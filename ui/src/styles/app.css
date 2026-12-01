@@ -46,3 +46,5 @@ body { background: var(--bg); color: var(--fg); font: var(--text-md)/1.45 var(--
 .call-card p { margin: 4px 0; }
 .call-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .call-options button { min-height: 36px; }
+
+.hub-too-old { padding: 10px 24px; background: var(--err); color: var(--bg); font-weight: 700; }

@@ -8,10 +8,14 @@ import { Composer } from "../compose/Composer";
 import { TellRoute } from "../compose/TellRoute";
 import { CallCards } from "../calls/CallCards";
 import { Pane } from "./Pane";
+import { useFeature } from "../api/features";
 import { AUTH_PANE_SHARE } from "./status";
 import "./shell.css";
 
 export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: Call[]; api: Api }): JSX.Element {
+  const canAnswer = useFeature("answer");
+  const canInput = useFeature("input");
+  const canTell = useFeature("tell");
   const find = (name: string | null | undefined) => (name ? p.lanes.lanes.find((l) => l.name === name) : undefined);
   const desk = (slot: DeskSlot, className: string, extra: { above?: JSX.Element; style?: CSSProperties } = {}) => (
     <Pane lane={find(p.lanes.desks[slot])} slot={slot} api={p.api} className={className} {...extra} />
@@ -26,7 +30,7 @@ export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: Call[]; a
           </div>
           <div className="col col-right">
             {desk("decide", "pane-grow pane-decide", {
-              above: p.calls.length ? <CallCards calls={p.calls} api={p.api} /> : undefined,
+              above: p.calls.length && canAnswer ? <CallCards calls={p.calls} api={p.api} /> : undefined,
             })}
           </div>
         </div>
@@ -50,8 +54,8 @@ export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: Call[]; a
       return (
         <div className="ws ws-lane" data-layout="lane">
           <Pane lane={lane} api={p.api} className="pane-grow" />
-          <Composer lane={lane.name} api={p.api} disabled={lane.status !== "live"} />
-          <TellRoute lane={lane.name} api={p.api} />
+          {canInput && <Composer lane={lane.name} api={p.api} disabled={lane.status !== "live"} />}
+          {canTell && <TellRoute lane={lane.name} api={p.api} />}
         </div>
       );
     }

@@ -9,6 +9,7 @@ import type { Api } from "../api/client";
 import { poll } from "../api/client";
 import { ApiError, type Screen } from "../api/types";
 import { dataToKeys } from "./keys";
+import { useFeature } from "../api/features";
 
 /** Poll interval while the view is active (api-v1: the open tab's screen every 0.5 s in raw mode). */
 export const SCREEN_POLL_MS = 500;
@@ -43,8 +44,10 @@ export function TerminalView(p: { lane: string; api: Api; active: boolean }): JS
   const [error, setError] = useState<string | null>(null);
 
   // Latest props for the long-lived xterm callbacks.
-  const target = useRef({ lane: p.lane, api: p.api });
-  target.current = { lane: p.lane, api: p.api };
+  // Without /keys on the hub the terminal is read-only: keystrokes are dropped, not sent into a 501.
+  const canKeys = useFeature("keys");
+  const target = useRef({ lane: p.lane, api: p.api, canKeys });
+  target.current = { lane: p.lane, api: p.api, canKeys };
 
   // One xterm per mounted view.
   useEffect(() => {
@@ -66,8 +69,8 @@ export function TerminalView(p: { lane: string; api: Api; active: boolean }): JS
     let queue: Promise<unknown> = Promise.resolve();
     const sub = t.onData((data) => {
       const keys = dataToKeys(data);
-      if (keys.length === 0) return;
-      const { lane, api } = target.current;
+      const { lane, api, canKeys: send } = target.current;
+      if (keys.length === 0 || !send) return;
       queue = queue.then(() =>
         api.keys(lane, keys).then(
           () => setError(null),

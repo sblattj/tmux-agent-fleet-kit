@@ -8,10 +8,15 @@ import { ChatView } from "../chat/ChatView";
 import { TerminalView } from "../terminal/TerminalView";
 import { StatusDot } from "./StatusDot";
 import { RawToggle, initialView } from "../terminal/RawToggle";
+import { useFeature } from "../api/features";
 import "./shell.css";
 
 function Body(p: { lane: Lane; api: Api; above?: ReactNode; className?: string; style?: CSSProperties }): JSX.Element {
-  const [view, setView] = useState<LaneView>(() => initialView(p.lane));
+  const [picked, setView] = useState<LaneView>(() => initialView(p.lane));
+  const hasChat = useFeature("transcript");
+  const hasTerm = useFeature("screen");
+  // A view whose endpoint the hub does not serve falls back to the other; the toggle shows only when both exist.
+  const view: LaneView = picked === "chat" && !hasChat ? "terminal" : picked === "terminal" && !hasTerm ? "chat" : picked;
   const l = p.lane;
   return (
     <section className={"pane " + (p.className ?? "")} style={p.style} data-lane={l.name} aria-label={`${l.name} pane`}>
@@ -24,7 +29,7 @@ function Body(p: { lane: Lane; api: Api; above?: ReactNode; className?: string; 
           <span className="pane-activity">{l.status === "live" ? l.activity : l.status}</span>
         </span>
         <span className="pane-toggle-slot">
-          <RawToggle view={view} onChange={setView} />
+          {hasChat && hasTerm && <RawToggle view={view} onChange={setView} />}
         </span>
       </header>
       {p.above && <div className="pane-above">{p.above}</div>}
