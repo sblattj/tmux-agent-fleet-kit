@@ -677,8 +677,10 @@ State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, s
   approval}. `OK approval AID for ID (sha ...): W`.
 - `send ID`: `FAIL send is off` unless `send.enabled` is JSON `true`; same role check; needs an unused approval whose
   hash is the current one (else `... ask the human again`). Spends the approval, runs `send.command` (`{id}`,
-  `{approval}`, `{approval_file}`), takes `messageId` from its JSON output: `OK sent ID (message MID) on approval AID`.
-  A failing command logs `send-failed` and the approval stays spent.
+  `{approval}`, `{approval_file}`), takes `messageId`|`message_id`|`mid` from its last stdout line as JSON:
+  `OK sent ID (message MID) on approval AID`. An exit code listed in `send.unconfirmed_exit` (whosaid: 3) marks it sent
+  with flag `send-unconfirmed` and prints `WARN unconfirmed: sent ...`; any other failure logs `send-failed`. Either
+  way the approval stays spent.
 - `log [--json]`, `config`. Env: FLEET_OUTBOX_TIMEOUT (adapter, 120 s), FLEET_NOW (tests).
 
 ## fleet browse (lib/fleet_browse.py, issue #84; docs/design/browse-desk.md)
@@ -896,8 +898,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 
 ### fleet desks status (bin/fleet-desks, issue #142)
 - `fleet desks status`: read-only, any role (bin/fleet skips the role guard for it). One line per desk, ROUTE DECIDE
-  AUTH WATCH LEARN BROWSE OUTBOX: `live (pane %N)`, `down` (roster pane gone) or `not launched` (OUTBOX: `not launched
-  (opt-in: roles.toml desks or --only OUTBOX)`); WATCH and LEARN add
+  AUTH WATCH LEARN BROWSE: `live (pane %N)`, `down` (roster pane gone) or `not launched` (OUTBOX, opt-in, gets a line
+  only once launched or named in roles.toml `desks`); WATCH and LEARN add
   `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
 
 ### fleet auto (lib/fleet_auto.py, issue #142)

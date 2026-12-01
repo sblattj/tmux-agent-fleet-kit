@@ -19,7 +19,7 @@ export FLEET_DESK_PASSTHROUGH=0
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_NO_DESKS FLEET_OUTBOX_CONFIG FLEET_ROLES_FILE FLEET_COST_MODE
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$FLEET_CLAUDE_HOME/projects/slug" "$W" "$T/bin"
-. "$HERE/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "${T:?}"; }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
@@ -126,7 +126,8 @@ t "it says ask the human again" has "$out" "ask the human again"
 t "the fake send command still never ran" test ! -e "$T/sent.log"
 out=$(FLEET_ROLE=outbox FLEET_NAME=OUTBOX "$FLEET" outbox approve m1 --words "yes, send m1" --by human --decision Q9 2>&1); rc=$?
 eq "approve the current text exits 0" 0 "$rc"
-ap=$(ls "$FLEET_STATE"/outbox/approvals/*.json | tail -1)
+aid=$(printf '%s' "$out" | sed -n 's/^OK approval \(ap-[0-9a-f]*\) .*/\1/p')
+ap=$FLEET_STATE/outbox/approvals/$aid.json
 t "the approval file carries id, hash, words, by, decision_id, at (whosaid --approval-file)" \
   jq -e --arg h "$(jq -r .m1.sha "$L")" '.id=="m1" and .hash==$h and .words=="yes, send m1" and .by=="human" and .decision_id=="Q9" and (.at|type=="string")' "$ap"
 out=$(FLEET_ROLE=outbox "$FLEET" outbox send m1 2>&1); rc=$?
@@ -156,6 +157,35 @@ out=$(FLEET_ROLE=outbox "$FLEET" outbox send m4 2>&1); rc=$?
 eq "a retry after a failed send needs a new approval (exit 1)" 1 "$rc"
 t "the log has a send-failed row" jq -se 'map(select(.event=="send-failed" and .id=="m4")) | length == 1' "$LOGF"
 ob drop m4 >/dev/null
+
+# whosaid's send output: log lines, then a JSON last line; exit 3 = pressed send but unconfirmed (sent, never retried)
+cat > "$T/bin/fake-send2" <<EOS
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/sent2.log"
+echo "checking compose box"
+echo '{"ok": true, "sent": true, "id": "'"\$1"'", "mid": "mid-77x"}'
+[ -f "$T/send-unconfirmed" ] && exit 3
+exit 0
+EOS
+chmod +x "$T/bin/fake-send2"
+printf '{"send": {"enabled": true, "command": ["%s", "{id}"], "unconfirmed_exit": [3]}}\n' "$T/bin/fake-send2" > "$CFG"
+printf 'fourth message\n' > "$T/m9.txt"; ob add m9 --chat ann --text-file "$T/m9.txt" >/dev/null; ob verify m9 >/dev/null
+FLEET_ROLE=outbox "$FLEET" outbox approve m9 --words "send" >/dev/null 2>&1
+out=$(FLEET_ROLE=outbox "$FLEET" outbox send m9 2>&1); rc=$?
+eq "send with a JSON last line exits 0" 0 "$rc"
+eq "the message id comes from the JSON last line" mid-77x "$(jq -r .m9.messageId "$L")"
+printf 'fifth message\n' > "$T/m10.txt"; ob add m10 --chat bo --text-file "$T/m10.txt" >/dev/null; ob verify m10 >/dev/null
+FLEET_ROLE=outbox "$FLEET" outbox approve m10 --words "send" >/dev/null 2>&1
+: > "$T/send-unconfirmed"
+out=$(FLEET_ROLE=outbox "$FLEET" outbox send m10 2>&1); rc=$?
+eq "an unconfirmed send (exit 3) exits 0" 0 "$rc"
+t "it warns unconfirmed" has "$out" "WARN unconfirmed: sent m10"
+eq "an unconfirmed send is marked sent, never retried" sent "$(state m10)"
+t "and flagged send-unconfirmed" bash -c 'jq -e ".m10.flag==\"send-unconfirmed\"" "$1"' _ "$L"
+printf '{"send": {"enabled": true, "command": ["x"], "unconfirmed_exit": ["3"]}}\n' > "$CFG"
+out=$(ob config); rc=$?
+eq "a non-integer unconfirmed_exit is a config error" 1 "$rc"
+rm -f "$T/send-unconfirmed"
 
 # ---- (8) sync, fleet format: sent marked, compose text no draft owns flagged, replies since staging flagged
 printf 'hello sam\n' > "$T/m5.txt"; ob add m5 --chat sam --text-file "$T/m5.txt" >/dev/null; ob verify m5 >/dev/null; ob stage m5 >/dev/null
@@ -221,7 +251,8 @@ t "control: the body file does hold the text (the grep can see it)" grep -qF "ze
 
 # ---- (12) fleet desks: OUTBOX is opt-in, and sits under DECIDE once named
 out=$("$FLEET" desks status 2>&1)
-t "desks status: OUTBOX not launched (opt-in)" bash -c 'printf "%s\n" "$1" | grep "^OUTBOX" | grep -q "opt-in"' _ "$out"
+t "desks status: no OUTBOX line while it is opt-in and never launched" bash -c '! printf "%s\n" "$1" | grep -q "^OUTBOX"' _ "$out"
+t "control: desks status lists BROWSE" bash -c 'printf "%s\n" "$1" | grep -q "^BROWSE"' _ "$out"
 out=$("$FLEET" desks up --dry-run --no-proof --dir "$W" 2>&1); rc=$?
 eq "desks up --dry-run exits 0" 0 "$rc"
 t "a plain desks up leaves OUTBOX down (opt-in)" has "$out" "OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down"

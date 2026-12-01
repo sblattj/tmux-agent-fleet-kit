@@ -121,13 +121,14 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN 
   fdesks=$(file_desks)
   for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE OUTBOX; do
     p=$(roster_get "$d" pane)
+    # issue #151: OUTBOX is opt-in, so it gets a line only once launched or named in roles.toml desks
+    if [ "$d" = OUTBOX ] && [ -z "$p" ] && case " $fdesks " in *" OUTBOX "*) false ;; *) true ;; esac; then continue; fi
     ipr=; case $d in AUTH|WATCH|LEARN|BROWSE|OUTBOX) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
     ipv=${ipr%%$'\t'*}; ips=; case $ipr in *$'\t'*) ips=${ipr#*$'\t'} ;; esac
     if pane_alive "$p"; then st="live (pane $p)"
     elif parked_by_design "$d" "$ipv"; then st="parked ($(park_label "$d" "$ipv" "$ips")): a message reopens it"  # issue #143/#147
     elif [ -n "$p" ]; then st="down"
     elif [ -n "$fdesks" ] && case " $fdesks " in *" $d "*) false ;; *) true ;; esac; then st="not in roles.toml desks"
-    elif [ "$d" = OUTBOX ] && [ -z "$fdesks" ]; then st="not launched (opt-in: roles.toml desks or --only OUTBOX)"  # issue #151
     else st="not launched"; fi
     case $d in
       WATCH|LEARN) au=$(FLEET_STATE="$STATE" python3 "$BINDIR/../lib/fleet_auto.py" status "$(printf %s "$d" | tr A-Z a-z)" --json \

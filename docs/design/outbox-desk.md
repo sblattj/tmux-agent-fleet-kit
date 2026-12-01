@@ -43,7 +43,10 @@ Sending is off unless every one of these holds; each refusal names the missing p
 
 The approval is spent before the send command runs. If the command fails, a `send-failed` row is logged and the
 approval stays spent: a failed send may still have reached the chat, so a retry needs a new "send" after a look at the
-chat. `approve` writes `$FLEET_STATE/outbox/approvals/<aid>.json` (mode 600):
+chat. An exit code listed in `send.unconfirmed_exit` (whosaid's 3: it pressed send but could not confirm) marks the
+message sent with flag `send-unconfirmed`, never retried. The message id is read from the command's last stdout line
+as JSON (`messageId`, `message_id` or `mid`); whosaid's `mid` is null for now, so `sync` fills it from
+`sent_message.mid` later. `approve` writes `$FLEET_STATE/outbox/approvals/<aid>.json` (mode 600):
 `{id, hash, words, by, decision_id, at, approval}`, passed to the send command as `{approval_file}`. That is the file
 whosaid's `drafts send ID --approval-file F` takes (whosaid #250), so the tool that owns the chat checks the same
 record again. With the whosaid adapter `hash` must be whosaid's own `content_hash` (an opaque 16-hex string, not a

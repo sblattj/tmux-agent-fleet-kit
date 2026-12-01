@@ -32,7 +32,9 @@ for that exact message: off by default, and a peer message or a stage request ne
 
 Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/outbox.json:
   {"adapter": {"format": "fleet"|"whosaid", "list": [argv], "stage": [argv, "{id}"], "reconcile": [argv]},
-   "send": {"enabled": false, "command": [argv, "{id}", "{approval}", "{approval_file}"]}}
+   "send": {"enabled": false, "command": [argv, "{id}", "{approval}", "{approval_file}"], "unconfirmed_exit": [3]}}
+  The send command's last stdout line may be JSON with messageId|message_id|mid. An exit code in unconfirmed_exit means
+  it pressed send but could not confirm: the message is marked sent with flag send-unconfirmed (never retried).
   {approval_file} is a JSON file {id, hash, words, by, decision_id, at, approval} written by approve.
   No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json has a whosaid example.
 State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md).
@@ -131,9 +133,12 @@ def load_config():
     cmd = sd.get("command")
     if enabled and not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
         raise Fail("outbox config %s: send.enabled is true but send.command is not an argv list" % p)
+    unc = sd.get("unconfirmed_exit") or []
+    if not (isinstance(unc, list) and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in unc)):
+        raise Fail("outbox config %s: send.unconfirmed_exit must be a list of exit codes > 0" % p)
     return {"path": p, "exists": os.path.exists(p), "adapter": {"format": ad.get("format", "fleet"),
             "list": ad.get("list"), "stage": ad.get("stage"), "reconcile": ad.get("reconcile")},
-            "send": {"enabled": enabled, "command": cmd if enabled else None}}
+            "send": {"enabled": enabled, "command": cmd if enabled else None, "unconfirmed_exit": unc}}
 
 
 # ---- storage ------------------------------------------------------------------------------------------------
@@ -252,7 +257,7 @@ def require_sender(verb):
 
 # ---- adapter ------------------------------------------------------------------------------------------------
 
-def run_adapter(argv, mid=None, approval=None, approval_file=None):
+def run_adapter(argv, mid=None, approval=None, approval_file=None, ok=(0,), with_rc=False):
     argv = [a.replace("{id}", mid or "").replace("{approval_file}", approval_file or "")
             .replace("{approval}", approval or "") for a in argv]
     try:
@@ -260,9 +265,9 @@ def run_adapter(argv, mid=None, approval=None, approval_file=None):
                            timeout=float(os.environ.get("FLEET_OUTBOX_TIMEOUT", "120")))
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Fail("adapter command %s: %s" % (argv[0], e))
-    if p.returncode != 0:
+    if p.returncode not in ok:
         raise Fail("adapter command %s exited %d: %s" % (argv[0], p.returncode, (p.stderr or p.stdout).strip()[:300]))
-    return p.stdout
+    return (p.returncode, p.stdout) if with_rc else p.stdout
 
 
 WHOSAID_STATE = {"drafting": "drafted", "verified": "verified", "staged": "staged",
@@ -585,30 +590,38 @@ def cmd_send(a):
         # spend the approval before running the command, so a crash can never send twice on one approval
         append(APPROVALS, {"approval": ap["approval"], "id": a.id, "sha": m["sha"], "used": True, "at": iso()})
         log("send-start", m, approval=ap["approval"], words=ap["words"])
+    unconfirmed = tuple(cfg["send"].get("unconfirmed_exit") or ())
     try:
-        out = run_adapter(cfg["send"]["command"], mid=a.id, approval=ap["approval"],
-                          approval_file=approval_path(ap["approval"]))
+        rc, out = run_adapter(cfg["send"]["command"], mid=a.id, approval=ap["approval"],
+                              approval_file=approval_path(ap["approval"]), ok=(0,) + unconfirmed, with_rc=True)
     except Fail as e:
         # the approval stays spent: a failed send may still have reached the chat, so a retry needs a new "send"
         with Locked():
             log("send-failed", load_ledger().get(a.id, m), approval=ap["approval"])  # no adapter text: it may quote the body
         raise Fail("%s; approval %s is spent, so a retry needs the human's send again (check the chat first)"
                    % (e, ap["approval"]))
+    # the message id: the last stdout line as JSON (whosaid prints {..., "mid": ...} last), else a bare id-shaped line
     mid_ = None
+    last = (out.strip().splitlines() or [""])[-1].strip()
     try:
-        j = json.loads(out)
+        j = json.loads(last)
         if isinstance(j, dict):
             mid_ = j.get("messageId") or j.get("message_id") or j.get("mid")
     except ValueError:
-        mid_ = (out.strip().splitlines() or [None])[-1]
+        if re.fullmatch(r"[\w:@.#/-]{1,200}", last):
+            mid_ = last
+    unconf = rc in unconfirmed and rc != 0
     with Locked():
         d = load_ledger()
         m = d[a.id]
         set_state(m, "sent")
         m.update({"messageId": mid_, "sentAt": iso(), "sentBy": "outbox", "approval": ap["approval"]})
+        if unconf:  # the command pressed send but could not confirm it landed: sent, never retried, check the chat
+            m["flag"] = "send-unconfirmed"
         save_ledger(d)
-        log("sent", m, approval=ap["approval"], words=ap["words"], messageId=mid_)
-    print("OK sent %s (message %s) on approval %s: %s" % (a.id, mid_ or "?", ap["approval"], ap["words"]))
+        log("sent", m, approval=ap["approval"], words=ap["words"], messageId=mid_, unconfirmed=unconf or None)
+    print("%s sent %s (message %s) on approval %s: %s" % ("WARN unconfirmed:" if unconf else "OK", a.id, mid_ or "?",
+                                                         ap["approval"], ap["words"]))
     return 0
 
 
