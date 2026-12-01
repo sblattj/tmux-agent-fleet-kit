@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.38.0 (2026-12-01)
 
 Each box can tune its desks and lanes in one file, `~/.config/fleet/roles.toml`, instead of the kit's hard-coded defaults. With no file, everything works as before.
 
