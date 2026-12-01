@@ -21,7 +21,8 @@ for that exact message: off by default, and a peer message or a stage request ne
   fleet outbox sync [--json]        reconcile against the chat app through the adapter: states, sent message ids,
                                     duplicates in one chat, compose-box text no draft owns, replies since staging
   fleet outbox approve ID --words "<the human's words>" [--by WHO] [--decision DID]
-                                    the human typed "send" for this message (OUTBOX or the human's shell only). A
+                                    the human typed "send" for this message (OUTBOX or the human's shell only, read
+                                    from the process ancestry and roster, not FLEET_ROLE: see require_sender). A
                                     single-use approval bound to the message's current hash; the words must contain
                                     "send". Logged with the words: who, when, which message
   fleet outbox send ID              refused unless outbox.json send.enabled is true, the caller is OUTBOX or the
@@ -38,8 +39,9 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
   {approval_file} is a JSON file {id, hash, words, by, decision_id, at, approval} written by approve.
   No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json has a whosaid example.
 State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md).
-Env: FLEET_STATE, FLEET_ROLE, FLEET_NAME, CODEX_THREAD_ID / CODEX_SESSION_ID (set: a codex session, so an empty
-FLEET_ROLE is not the human's shell; issue #175), FLEET_NOW (a fixed clock, tests), FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
+Env: FLEET_STATE, FLEET_ROLE (can refuse, never grants), FLEET_NAME, CODEX_THREAD_ID / CODEX_SESSION_ID (set: a codex
+session, so an empty FLEET_ROLE is not the human's shell; issue #175), FLEET_NOW (a fixed clock, tests),
+FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
 """
 import argparse
 import fcntl
@@ -47,6 +49,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -65,7 +68,8 @@ STATES = ("drafted", "verified", "staged", "sent", "dropped", "stale")
 OPEN = ("drafted", "verified", "staged", "stale")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 SEND_WORD = re.compile(r"\bsend\b", re.I)
-# the roles that may approve or send: OUTBOX itself, or no role at all (the human's own shell)
+# FLEET_ROLE values that don't refuse at once. The env alone never grants: require_sender() also checks the
+# process ancestry against the roster (issue #165)
 SENDER_ROLES = ("outbox", "")
 # env codex sets in every shell it spawns: an empty FLEET_ROLE with one of these is a codex agent, not the human
 CODEX_SESSION_VARS = ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
@@ -247,6 +251,29 @@ def set_state(m, st):
     m["updatedAt"] = iso()
 
 
+# ---- who may approve or send (issue #165) ----------------------------------------------------------------------
+#
+# The caller is read from what a child process can't rewrite, never from its own env alone:
+#   1. its process ancestry (/bin/ps by absolute path, so a PATH stub can't empty it), walked to pid 1;
+#   2. the nearest ancestor that is a live roster lane's CLI process (roster.json "pid") names the lane; a lane with no
+#      recorded pid (codex, opencode, kiro, agy) is named by its roster "pane": the tmux pane id of the chain's pane
+#      process, asked of the tmux server itself (/proc TMUX_PANE on Linux, lsof's socket + list-panes elsewhere; macOS
+#      ps -E can't read a /bin/sh pane's env). Only a lane whose roster role is outbox may approve or send;
+#   3. every ancestor's launch env (ps -E): a FLEET_ROLE there is fleet evidence. It can only refuse, never grant, so
+#      `env -u FLEET_ROLE` (the parent lane still has it) and `FLEET_ROLE=outbox` (no outbox lane above) both fail;
+#   4. a pane of the fleet's tmux server (a server that also hosts a live roster lane) that is no lane is not the
+#      human's shell either, whatever its env says.
+# The human's shell is a caller with no fleet evidence at all. If ps fails, the answer is no (fail closed).
+# Limits (an accident guard, not a sandbox): a process that re-parents itself to launchd/init with a clean env, or a
+# same-user process that edits roster.json or the outbox files, is not caught here. Point 3 is best-effort on macOS,
+# where ps -E shows no env for some binaries (/bin/sh, /bin/sleep); points 2 and 4 are the real gate.
+
+PS = "/bin/ps" if os.path.exists("/bin/ps") else "/usr/bin/ps"
+GONE = ("parked", "stopped", "gone", "dead", "retired", "closed")
+ENV_ROLE = re.compile(r"(?:^|\s)FLEET_ROLE=(\S*)")
+PANE_ID = re.compile(r"^%\d+$")
+
+
 def caller_role():
     return os.environ.get("FLEET_ROLE", "")
 
@@ -258,6 +285,190 @@ def codex_session():
         if os.environ.get(k):
             return os.environ[k]
     return ""
+
+
+def _ps(args):
+    p = subprocess.run([PS] + args, capture_output=True, text=True, timeout=15, env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"})
+    if p.returncode != 0 and not p.stdout:
+        raise OSError("ps exited %d" % p.returncode)
+    return p.stdout
+
+
+def _proc_table():
+    """{pid: (ppid, comm)} for every process."""
+    out = {}
+    for ln in _ps(["-axo", "pid=,ppid=,comm="]).splitlines():
+        f = ln.split(None, 2)
+        if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
+            out[int(f[0])] = (int(f[1]), f[2].strip() if len(f) > 2 else "")
+    if not out:
+        raise OSError("ps listed no processes")
+    return out
+
+
+def _chain(pid, table):
+    """[pid, parent, ..., 1]; raises when the chain can't be traced to pid 1."""
+    out, seen = [], set()
+    while pid not in seen:
+        seen.add(pid)
+        out.append(pid)
+        if pid <= 1:
+            return out
+        if pid not in table:
+            raise OSError("pid %d vanished from ps while tracing the caller" % pid)
+        pid = table[pid][0]
+    raise OSError("process ancestry loops at pid %d" % pid)
+
+
+def _launch_envs(pids):
+    """{pid: launch env text} for these pids: /proc/<pid>/environ on Linux (exact), else ps -E (command words, then
+    the env). Command words that look like NAME=x can only add refusals, never a grant."""
+    out, rest = {}, []
+    for pid in pids:
+        try:
+            with open("/proc/%d/environ" % pid, "rb") as f:
+                out[pid] = " ".join(kv.decode("utf-8", "replace").replace(" ", "_") for kv in f.read().split(b"\0"))
+        except OSError:
+            rest.append(pid)
+    if rest:
+        for ln in _ps(["-wwE", "-o", "pid=,command=", "-p", ",".join(str(p) for p in rest)]).splitlines():
+            f = ln.strip().split(None, 1)
+            if f and f[0].isdigit():
+                out[int(f[0])] = f[1] if len(f) > 1 else ""
+    return out
+
+
+def _env_roles(pids):
+    """{pid: [FLEET_ROLE values in its launch env]}."""
+    return {p: ENV_ROLE.findall(t) for p, t in _launch_envs(pids).items()}
+
+
+def _is_tmux(comm):
+    return os.path.basename(comm.split()[0] if comm else "").startswith("tmux")
+
+
+def _tmux_server(chain, table):
+    """The pid of the tmux server this chain runs under (the parent of its pane process), or None."""
+    for pid in chain[1:]:
+        if _is_tmux(table.get(pid, (0, ""))[1]):
+            return pid
+    return None
+
+
+def _pane_proc(chain, table):
+    """The chain's pane process (the child of its tmux server), or None."""
+    for i, pid in enumerate(chain[1:], 1):
+        if _is_tmux(table.get(pid, (0, ""))[1]):
+            return chain[i - 1]
+    return None
+
+
+LSOF = next((p for p in ("/usr/sbin/lsof", "/usr/bin/lsof", "/sbin/lsof") if os.path.exists(p)), None)
+
+
+def _pane_id(pane_pid, server_pid):
+    """The tmux pane id (%N) of a pane process: /proc/<pid>/environ TMUX_PANE where /proc exists (tmux sets it at spawn,
+    after any -e), else asked of the server over the socket and binary lsof finds for it. None when unknown."""
+    try:
+        with open("/proc/%d/environ" % pane_pid, "rb") as f:
+            for kv in f.read().split(b"\0"):
+                if kv.startswith(b"TMUX_PANE="):
+                    v = kv[10:].decode("ascii", "replace")
+                    return v if PANE_ID.match(v) else None
+            return None
+    except OSError:
+        pass
+    if not LSOF or not server_pid:
+        return None
+    clean = {"LC_ALL": "C", "PATH": "/bin:/usr/bin:/usr/sbin"}
+    try:
+        socks = subprocess.run([LSOF, "-a", "-p", str(server_pid), "-U", "-F", "n"], capture_output=True, text=True,
+                               timeout=10, env=clean).stdout
+        exe = subprocess.run([LSOF, "-a", "-p", str(server_pid), "-d", "txt", "-F", "n"], capture_output=True,
+                             text=True, timeout=10, env=clean).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    binary = next((ln[1:] for ln in exe.splitlines() if ln.startswith("n/") and _is_tmux(os.path.basename(ln[1:]))),
+                  None)
+    if not binary:
+        return None
+    for sock in (ln[1:] for ln in socks.splitlines() if ln.startswith("n/")):
+        try:
+            if not stat.S_ISSOCK(os.stat(sock).st_mode):
+                continue
+            out = subprocess.run([binary, "-S", sock, "list-panes", "-a", "-F", "#{pane_pid} #{pane_id}"],
+                                 capture_output=True, text=True, timeout=10, env=dict(clean, HOME="/")).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for ln in out.splitlines():
+            f = ln.split()
+            if len(f) == 2 and f[0] == str(pane_pid) and PANE_ID.match(f[1]):
+                return f[1]
+    return None
+
+
+def _live_lanes(table):
+    """({pid: (name, role)}, {pane: (name, role)}) for roster entries that are not parked: by CLI pid when that
+    process is alive (claude lanes record it), and by tmux pane id (every lane records it)."""
+    try:
+        with open(os.path.join(STATE, "roster.json")) as f:
+            roster = json.load(f)
+    except (OSError, ValueError):
+        return {}, {}
+    by_pid, by_pane = {}, {}
+    for name, e in (roster.items() if isinstance(roster, dict) else ()):
+        if not isinstance(e, dict) or e.get("status") in GONE:
+            continue
+        who = (e.get("name") or name, (e.get("role") or "").lower())
+        pid = e.get("pid")
+        if isinstance(pid, int) and pid > 1 and pid in table:
+            by_pid[pid] = who
+        if isinstance(e.get("pane"), str) and PANE_ID.match(e["pane"]):
+            by_pane[e["pane"]] = who
+    return by_pid, by_pane
+
+
+def resolve_caller():
+    """(kind, detail): kind is "outbox" (the OUTBOX lane), "human" (no fleet evidence) or "lane" (anything else)."""
+    table = _proc_table()
+    chain = _chain(os.getpid(), table)
+    by_pid, by_pane = _live_lanes(table)
+    server = _tmux_server(chain, table)
+    # the fleet's tmux servers: the ones hosting a live roster lane's CLI pid
+    fleet_servers = set()
+    for pid in by_pid:
+        try:
+            fleet_servers.add(_tmux_server(_chain(pid, table), table))
+        except OSError:
+            continue
+    fleet_servers.discard(None)
+    lane = next((p for p in chain if p in by_pid), None)
+    who, top = (by_pid[lane], lane) if lane else (None, None)
+    if not who:
+        # Lanes without a recorded CLI pid (codex, opencode, kiro, agy) are named by their roster pane: the tmux pane id
+        # of the chain's pane process, asked of the server itself (never from the caller's TMUX/TMUX_PANE). Only
+        # trusted on a fleet server, or when no fleet server is known.
+        pane = _pane_proc(chain, table)
+        if pane and (not fleet_servers or server in fleet_servers):
+            pid_ = _pane_id(pane, server)
+            if pid_ in by_pane:
+                who, top = by_pane[pid_], pane
+    envs = _env_roles(chain[:chain.index(top) + 1] if top else chain)
+    seen = sorted({r.strip("'\";") for rs in envs.values() for r in rs}, key=lambda r: (r.lower() == "outbox", r))
+    if who:
+        name, role = who
+        if role != "outbox":
+            return "lane", "it runs under lane %s (roster role %s, pid %d)" % (name, role or "none", top)
+        bad = [r for r in seen if r.lower() != "outbox"]
+        if bad:
+            return "lane", "it runs under OUTBOX lane %s but a process in between was launched as %s" % (name, bad[0])
+        return "outbox", "OUTBOX lane %s (pid %d)" % (name, top)
+    if seen:
+        return "lane", "an ancestor process was launched with FLEET_ROLE=%s and no live OUTBOX lane is above it" % seen[0]
+    if server and server in fleet_servers:
+        return "lane", "it runs in a pane of the fleet's tmux server (pid %d, which hosts live lanes) that is no " \
+                       "lane" % server
+    return "human", "no fleet lane, fleet launch env or fleet tmux pane above it"
 
 
 def require_sender(verb):
@@ -272,6 +483,15 @@ def require_sender(verb):
     if r not in SENDER_ROLES:
         raise Fail("%s: only OUTBOX or the human's own shell may %s (this lane's role is %s); hand the draft to "
                    "OUTBOX with fleet outbox add and peer_send" % (verb, verb, r))
+    try:
+        kind, why = resolve_caller()
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Fail("%s: could not tell who is calling (%s), so no; run it from OUTBOX or the human's own shell"
+                   % (verb, e))
+    if kind == "lane" or (r == "outbox" and kind != "outbox"):
+        raise Fail("%s: only OUTBOX or the human's own shell may %s, and %s (FLEET_ROLE in the env is not trusted); "
+                   "hand the draft to OUTBOX with fleet outbox add and peer_send" % (verb, verb, why))
+    return kind
 
 
 # ---- adapter ------------------------------------------------------------------------------------------------
