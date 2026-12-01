@@ -1,44 +1,73 @@
 // Open DECIDE calls as cards: one button per option, (rec) marked, and a free-form box. POST /calls/<id>/answer.
-// Owner: fe-compose.
+// The UI never writes the decisions log: the hub types the answer into DECIDE's pane (Q339). Owner: fe-compose.
 import { useState, type JSX } from "react";
 import type { Api } from "../api/client";
 import type { AnswerBody, Call } from "../api/types";
+import { errorNote } from "../compose/errorNote";
+import "./calls.css";
 
 function Card(p: { call: Call; api: Api }): JSX.Element {
   const [text, setText] = useState("");
-  const [note, setNote] = useState<string | null>(null);
+  const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
+  const [pending, setPending] = useState(false);
   const answer = async (body: AnswerBody) => {
+    if (pending) return;
+    setPending(true);
     try {
       const r = await p.api.answer(p.call.id, body);
-      setNote(r.typed ? `typed ${r.typed}` : (r.detail ?? "sent"));
-      setText("");
+      setNote({ text: r.typed ? `typed ${r.typed}` : (r.detail ?? "sent"), error: false });
+      if ("text" in body) setText("");
     } catch (e) {
-      setNote(String(e));
+      setNote({ text: errorNote(e), error: true });
+    } finally {
+      setPending(false);
     }
   };
   return (
-    <article className="call-card">
+    <article className="call-card" aria-label={`call ${p.call.id}`}>
       <header>
         <strong>{p.call.id}</strong> <span className="muted">from {p.call.from}</span>
       </header>
       <p>{p.call.question}</p>
       <div className="call-options">
         {p.call.options.map((o) => (
-          <button key={o.letter} type="button" onClick={() => void answer({ letter: o.letter })}>
+          // "(rec)" comes from the rec flag, never the position (#59).
+          <button
+            key={o.letter}
+            type="button"
+            className={o.rec ? "call-option call-option-rec" : "call-option"}
+            data-rec={o.rec ? "true" : undefined}
+            disabled={pending}
+            title={o.downside ? `downside: ${o.downside}` : undefined}
+            onClick={() => void answer({ letter: o.letter })}
+          >
             {o.letter}) {o.text}
             {o.rec ? " (rec)" : ""}
           </button>
         ))}
       </div>
       <form
+        className="call-freeform"
         onSubmit={(e) => {
           e.preventDefault();
           if (text.trim()) void answer({ text });
         }}
       >
-        <input value={text} placeholder="free-form answer" onChange={(e) => setText(e.target.value)} />
+        <input
+          value={text}
+          aria-label={`free-form answer to ${p.call.id}`}
+          placeholder="free-form answer"
+          onChange={(e) => setText(e.target.value)}
+        />
+        <button type="submit" disabled={pending || !text.trim()}>
+          Answer
+        </button>
       </form>
-      {note && <div className="muted">{note}</div>}
+      {note && (
+        <div className={note.error ? "call-note call-note-error" : "call-note muted"} role="status">
+          {note.text}
+        </div>
+      )}
     </article>
   );
 }
@@ -46,6 +75,7 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
 export function CallCards(p: { calls: Call[]; api: Api }): JSX.Element {
   return (
     <div className="call-cards">
+      {p.calls.length === 0 && <div className="muted">No open calls.</div>}
       {p.calls.map((c) => (
         <Card key={c.id} call={c} api={p.api} />
       ))}
