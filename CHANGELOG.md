@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.45.0 (2026-12-01)
+
+### Added
+
+- `fleet desks restart <DESK>`: a desk restarts itself, or ROUTE (or the human) restarts any desk, with no command to paste. The runner sits in a window of the `fleet-bg` tmux session, not the caller's pane, so a desk can run it on itself and it outlives the stop. It waits until the desk is idle (Claude session status `idle`, no `esc to interrupt`, two reads in a row), stops it, resumes the same roster session with `fleet desks up --only D --resume --reopen D`, and checks a new live pane, the same session id and ROLE-CURRENT (the new launch's role prompt starts with the kit's `roles/<role>.md`). Every step goes to `$FLEET_STATE/log/desk-restart-<D>.log`, and the desk and ROUTE each get one outcome line. `--timeout` (default 900s) bounds the idle wait; past it nothing is stopped. A worker, or a desk naming another desk, is refused. Role text: ROUTE and every desk learn the verb; a running desk picks it up on its next restart, which it can now do itself. (#161)
+
 ## v0.44.1 (2026-12-01)
 
 ### Fixed
