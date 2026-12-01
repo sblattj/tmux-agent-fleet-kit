@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.30.0 (2026-11-30)
+
+The fleet gets a desktop UI: `fleet ui` opens one window with big clickable tabs for the desks and every live lane, a chat view of each lane's transcript, DECIDE's open calls as one-click cards, and the AUTH sign-in number over everything.
 
 ### Added
 
