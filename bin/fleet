@@ -949,7 +949,17 @@ env_check() { # pid -> sets $miss (empty = all checks passed) and $envskip (non-
     if [ -n "$args" ] && [ "$env" = "$args" ]; then
       comm=$(ps -o comm= -p "$1" 2>/dev/null || true); comm=${comm##*/}; comm=${comm#-}
       case $comm in
-        bash|sh|zsh|dash|ksh) envskip="env not readable for script process ($comm, pid $1)" ;;
+        bash|sh|zsh|dash|ksh)
+          # a wrapper shell about to exec the real CLI looks the same for a moment: skip only if it still is one, with
+          # its env still hidden, a second later; else re-read (the poll) as the process it became
+          sleep 1
+          local comm2; comm2=$(ps -o comm= -p "$1" 2>/dev/null || true); comm2=${comm2##*/}; comm2=${comm2#-}
+          env=$(ps eww -o command= -p "$1" 2>/dev/null || true); args=$(ps ww -o command= -p "$1" 2>/dev/null || true)
+          if [ "$comm2" = "$comm" ] && [ -n "$args" ] && [ "$env" = "$args" ]; then
+            envskip="env not readable for script process ($comm, pid $1)"
+          else
+            miss="$miss env-unreadable"; return 1
+          fi ;;
         *) miss="$miss env-unreadable" ;;
       esac
     fi
