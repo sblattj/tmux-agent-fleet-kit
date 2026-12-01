@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""fleet app (lib/fleet_app.py), the text side of Fleet Desk (app/desk-ui): human-only verbs, deduped notifications,
-live desk URLs, the phone tunnel (same port, 127.0.0.1 only, Host check intact), and Q698 parity for the app.
-No cargo, no network: the Rust source is read as text."""
+"""fleet app (lib/fleet_app.py), the text side of the Fleet UI app (ui/src-tauri, which took over Fleet Desk, #124):
+human-only verbs, deduped notifications, live desk URLs, the phone tunnel (same port, 127.0.0.1 only, Host check
+intact), build and open on the new app, and Q698 parity for the app. No cargo, no network: the Rust source is read
+as text, and build and open run with subprocess mocked."""
 import http.client
 import json
 import os
@@ -18,9 +19,10 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
 FLEET = os.path.join(ROOT, "bin", "fleet")
-MAIN_RS = os.path.join(ROOT, "app", "desk-ui", "src-tauri", "src", "main.rs")
-CONF = os.path.join(ROOT, "app", "desk-ui", "src-tauri", "tauri.conf.json")
-SHELL = os.path.join(ROOT, "app", "desk-ui", "shell", "index.html")
+TAURI = os.path.join(ROOT, "ui", "src-tauri")
+MAIN_RS = os.path.join(TAURI, "src", "main.rs")
+CONF = os.path.join(TAURI, "tauri.conf.json")
+LOADER = os.path.join(TAURI, "loader", "index.html")
 sys.path.insert(0, LIB)
 import fleet_app as fa  # noqa: E402
 
@@ -236,35 +238,116 @@ class TestServeAndTunnel(Base):
         self.assertIsNone(rows["learn"]["url"])
 
 
+class TestBuildAndOpen(unittest.TestCase):
+    """`fleet app build|open` build and open the new app (ui/src-tauri), the same one `fleet ui` opens."""
+
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        os.environ.pop("FLEET_ROLE", None)
+        self.tmp = tempfile.mkdtemp(prefix="apptest-build-")
+        os.environ["CARGO_TARGET_DIR"] = self.tmp
+
+    def tearDown(self):
+        self.env.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_desk_ui_is_retired(self):
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "app", "desk-ui")))
+        self.assertEqual(fa.APP_DIR, TAURI)
+        self.assertTrue(os.path.isfile(MAIN_RS))
+
+    def test_build_runs_the_fleet_ui_build(self):
+        calls = []
+
+        def fake_call(argv, cwd=None, env=None):
+            calls.append((argv[1:], cwd, env.get("CARGO_TARGET_DIR")))
+            return 0
+        with mock.patch("shutil.which", return_value="/bin/bun"), \
+                mock.patch.object(fa.fleet_ui.subprocess, "call", side_effect=fake_call):
+            self.assertEqual(fa.main(["build"]), 0)
+        self.assertEqual([c[0] for c in calls],
+                         [["install", "--frozen-lockfile"], ["run", "build"], ["run", "tauri", "build"]])
+        self.assertEqual({c[1] for c in calls}, {os.path.join(ROOT, "ui")})
+        self.assertEqual({c[2] for c in calls}, {self.tmp})  # the target dir stays outside the repo
+
+    def test_build_refuses_a_role(self):
+        os.environ["FLEET_ROLE"] = "worker"
+        with mock.patch.object(fa.fleet_ui.subprocess, "call") as call:
+            self.assertEqual(fa.main(["build"]), 4)
+        call.assert_not_called()
+
+    def test_open_needs_a_built_app(self):
+        with mock.patch.object(fa.subprocess, "Popen") as popen:
+            self.assertEqual(fa.main(["open"]), 1)
+        popen.assert_not_called()
+
+    def test_open_opens_the_new_app(self):
+        bundle = os.path.join(self.tmp, "release", "bundle", "macos", "Fleet UI.app")
+        os.makedirs(bundle)
+        self.assertEqual(fa.app_path(), bundle)
+        self.assertEqual(fa.app_path(), fa.fleet_ui.app_path())  # the one `fleet ui` opens
+        os.environ["FLEET_OPEN_CMD"] = "open -g"
+        with mock.patch.object(fa.subprocess, "Popen") as popen:
+            self.assertEqual(fa.main(["open"]), 0)
+        self.assertEqual(popen.call_args[0][0], ["open", "-g", bundle])
+
+
 class TestAppParity(unittest.TestCase):
-    """Q698 for Fleet Desk: the app is a superset of the pane. Every app action runs a `fleet app` verb, every desk
-    in its menu has a pane command, and the app ships no copy of a desk page."""
+    """Q698 for the Fleet UI app: the app is a superset of the pane. Every app action runs a `fleet app` or
+    `fleet ui` verb, every desk in its menu has a pane command, and the app ships no copy of a desk page."""
 
     def setUp(self):
         self.rs = open(MAIN_RS).read()
+        self.code = self.rs.split("#[cfg(test)]", 1)[0]
 
     def test_every_tauri_command_maps_to_a_verb(self):
-        handler = re.search(r"generate_handler!\[([^\]]*)\]", self.rs).group(1)
-        cmds = sorted(x.strip() for x in handler.split(",") if x.strip())
+        handler = re.search(r"generate_handler!\[([^\]]*)\]", self.code)
+        cmds = sorted(x.strip() for x in handler.group(1).split(",") if x.strip()) if handler else []
+        self.assertEqual(len(re.findall(r"#\[tauri::command\]", self.code)), len(cmds))
         self.assertEqual(cmds, sorted(fa.COMMANDS))
         for verbs in fa.COMMANDS.values():
             for v in verbs.split("|"):
                 self.assertIn(v, fa.VERBS)
 
     def test_rust_runs_only_known_verbs(self):
-        lits = re.findall(r'fleet_app\(&\[\s*(?:if [^{]+\{\s*"(\w+)"\s*\}\s*else\s*\{\s*"(\w+)"\s*\}|"(\w+)")', self.rs)
+        lits = re.findall(r'fleet_app\(&\[\s*(?:if [^{]+\{\s*"(\w+)"\s*\}\s*else\s*\{\s*"(\w+)"\s*\}|"(\w+)")', self.code)
         used = {v for t in lits for v in t if v}
-        self.assertTrue(used, "no fleet_app(...) calls found in main.rs")
+        self.assertEqual(used, {"notify", "urls", "serve"})
         self.assertLessEqual(used, set(fa.VERBS))
-        self.assertIn("notify", used)
+        ui = set(re.findall(r'fleet_ui\(&\[\s*"(\w+)"', self.code))
+        self.assertEqual(ui, set(fa.UI_VERBS))
+        # every python3 run goes through kit_cmd, which drops FLEET_ROLE
+        self.assertEqual(self.code.count('Command::new("python3")'), 1)
+        self.assertIn('env_remove("FLEET_ROLE")', self.code)
+        scripts = set(re.findall(r'kit_cmd\("(\w+\.py)"', self.code))
+        self.assertEqual(scripts, {"fleet_ui.py", "fleet_app.py"})
 
-    def test_menu_is_the_desk_list(self):
-        self.assertIn("desk_list(false)", self.rs.split("fn menu(", 1)[1].split("\nfn ", 1)[0])
+    def test_notifications_come_from_fleet_app_notify(self):
+        loop = self.code.split("fn notify_loop(", 1)[1].split("\nfn ", 1)[0]
+        self.assertIn('fleet_app(&["notify", "--json"])', loop)
+        self.assertIn("notification()", loop)
+        self.assertIn("tauri_plugin_notification::init()", self.code)
+
+    def test_menu_shortcuts(self):
+        body = self.code.split("fn menu(", 1)[1].split("\nfn ", 1)[0]
+        self.assertIn("desk_list(false)", body)  # the Desks menu is the desk list fleet_app.py prints
+        self.assertIn('"CmdOrCtrl+0"', body)  # Cmd-0: the Fleet UI (<hub>/app/)
+        self.assertIn("for n in 1..=9u8", body)  # Cmd-1..9: forwarded to the client's tab shortcuts
+        self.assertIn('format!("CmdOrCtrl+{}", n)', body)
+        self.assertIn('format!("CmdOrCtrl+Alt+{}", d.key)', body)  # desk pages never take Cmd-<digit>
         keys = [d["key"] for d in fa.DESKS]
         self.assertEqual(len(keys), len(set(keys)))
         for d in fa.DESKS:
             self.assertIn(d["server"], fa.SERVERS)
             self.assertTrue(d["pane"].startswith("fleet "), d)
+            self.assertRegex(d["key"], r"^[1-9]$")
+
+    def test_tab_key_forward_is_pinned(self):
+        # the exact event fe-shell handles; main.rs has Rust unit tests on the same string
+        tests = self.rs.split("#[cfg(test)]", 1)[1]
+        self.assertIn('fn tab_key_shape_mac()', tests)
+        self.assertIn('metaKey: true, \\\n             ctrlKey: false', tests)
 
     def test_every_desk_has_a_pane_command(self):
         env = scrubbed_env({"FLEET_STATE": tempfile.mkdtemp(prefix="apptest-help-")})
@@ -288,25 +371,29 @@ class TestAppParity(unittest.TestCase):
 
     def test_no_fork_of_a_desk_page(self):
         conf = json.load(open(CONF))
-        self.assertEqual(conf["build"]["frontendDist"], "../shell")
+        self.assertEqual(conf["build"]["frontendDist"], "./loader")
         app_files = []
-        for dp, _, fs in os.walk(os.path.join(ROOT, "app")):
-            app_files += [os.path.join(dp, f) for f in fs]
+        for dp, dirs, fs in os.walk(TAURI):
+            dirs[:] = [x for x in dirs if x not in ("gen", "target")]
+            app_files += [os.path.join(dp, f) for f in fs if f.endswith((".html", ".js", ".rs"))]
+        self.assertIn(LOADER, app_files)
+        self.assertIn(MAIN_RS, app_files)
         pages = [open(os.path.join(LIB, p)).read() for p in os.listdir(LIB) if p.endswith("-ui.html")]
+        self.assertTrue(pages)
         for f in app_files:
-            if f.endswith((".html", ".js")):
-                body = open(f).read()
-                for page in pages:
-                    # no 3 consecutive lines of a desk page in the app
-                    lines = [l for l in page.splitlines() if len(l.strip()) > 30]
-                    for i in range(len(lines) - 2):
-                        self.assertNotIn("\n".join(lines[i:i + 3]), body, f)
+            body = open(f).read()
+            for page in pages:
+                # no 3 consecutive lines of a desk page in the app
+                lines = [l for l in page.splitlines() if len(l.strip()) > 30]
+                for i in range(len(lines) - 2):
+                    self.assertNotIn("\n".join(lines[i:i + 3]), body, f)
 
     def test_remote_pages_get_no_ipc(self):
-        cap = json.load(open(os.path.join(ROOT, "app", "desk-ui", "src-tauri", "capabilities", "default.json")))
+        cap = json.load(open(os.path.join(TAURI, "capabilities", "default.json")))
         self.assertTrue(cap.get("local"))
         self.assertNotIn("remote", cap)
         self.assertEqual(cap["windows"], ["main"])
+        self.assertFalse(json.load(open(CONF))["app"].get("withGlobalTauri"))
 
 
 if __name__ == "__main__":

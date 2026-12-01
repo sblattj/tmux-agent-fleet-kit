@@ -468,23 +468,27 @@ state (tested: reviews, card schedules, `proof.json` and the snapshot compared, 
   answering cards would fake proof of learning.
 - **Port**: `--port`, else `servePort` in `$FLEET_STATE/learn/learn.json`, else 7341.
 
-## Fleet Desk (Mac app)
+## Fleet Desk (now the Fleet UI app)
 
-The desk pages (DECISIONS, LEARN with its Lesson tab, WATCH, and the ROUTE board) in their own window, with a Dock icon and native notifications. It is a Tauri v2 shell in `app/desk-ui`: it forks none of the pages. It runs `fleet app` verbs and points its window at the tab you pick on the one `fleet ui serve` hub address, so every app action has a pane command (Q698: the UI is a superset of the pane, the pane keeps the full text for mosh).
+Fleet Desk, the Mac app that put the desk pages in their own window, is retired: the Fleet UI app in `ui/src-tauri` (Tauri 2) does what it did (#124). The app bundles no client and forks none of the pages. It finds the hub (`fleet ui url --json`), starts it when it is not answering (`fleet ui serve`), and opens its one window on `<hub>/app/`. Its notifications and its Desks menu still run `fleet app` verbs, so every app action has a pane command (Q698: the UI is a superset of the pane, the pane keeps the full text for mosh).
 
 ```bash
-fleet app build    # unsigned local Fleet Desk.app (bunx @tauri-apps/cli, Rust via cargo); never signed, notarized or published
-fleet app open     # opens it in the background
+fleet app build    # the same as fleet ui build: bun install, bun run build and the Tauri build in ui/; unsigned, never notarized or published
+fleet app open     # opens the built app in the background (fleet ui also opens it, or the browser when it is not built)
 ```
+
+The Cargo target dir is `~/.cache/fleet-ui/target` (`CARGO_TARGET_DIR` overrides it), outside the repo. A `Fleet Desk.app` left in `~/.cache/fleet-desk` from before is no longer used; delete it.
 
 | In the app | In the pane |
 | --- | --- |
-| Home page, Desks menu (Cmd-1 Decisions, Cmd-2 Learn, Cmd-3 Lesson, Cmd-4 Watch, Cmd-5 Route, Cmd-0 Home, Cmd-R reload) | `fleet app urls`, then `fleet decisions tui`, `fleet learn lessons` / `quiz`, `fleet learn lesson`, `fleet watch status`, `fleet ls` |
-| Starts the hub when it is not answering | `fleet app serve` (detached; log in `$FLEET_STATE/app-ui.log`) |
+| The window at start, View menu Fleet UI (Cmd-0) | `fleet ui` (the hub's `/app/` page in the browser) |
+| View menu Tab 1 to Tab 9 (Cmd-1..9): the UI's own tab shortcuts, Cmd-R reload | the same keys in the browser |
+| Desks menu (Cmd-Option-1 Decisions, Cmd-Option-2 Learn, Cmd-Option-3 Lesson, Cmd-Option-4 Watch, Cmd-Option-5 Route) | `fleet app urls`, then `fleet decisions tui`, `fleet learn lessons` / `quiz`, `fleet learn lesson`, `fleet watch status`, `fleet ls` |
+| Starts the hub when it is not answering | `fleet ui serve`, or `fleet app serve` (detached; log in `$FLEET_STATE/app-ui.log`) |
 | A native notification per new DECIDE call and per topic with new lessons waiting | `fleet app notify` (`--dry-run` shows without recording) |
-| The phone tunnel on the home page | `fleet app tunnel [user@host]` |
+| (not in the app) | `fleet app tunnel [user@host]`: the phone tunnel |
 
-Notifications are deduped in `$FLEET_STATE/app-notified.json`: calls key on the call id, lessons on each lesson id, so a restart never re-fires and a topic fires again only for a lesson not notified before. More than 4 new items in one poll (every 20 s) become one summary. When `decisions-ui.json` sets `notifyCommand` and the hub is up, its DECIDE tab already notifies calls, so the app stays quiet on calls. macOS asks once to allow Fleet Desk notifications; until you allow them, banners are dropped (the calls and lessons stay on their pages and in the pane), and the running app needs one relaunch after you click Allow before banners show. Every `fleet app` verb is the human's (any `FLEET_ROLE` is refused: the URLs carry the page tokens). Port: `$FLEET_STATE/app.json` `{"ports": {"ui": N}}`, else 7343. The menu is the desk list `fleet app urls` prints, so the Route entry needs no app rebuild. The app finds the kit through `FLEET_KIT_ROOT`, else the checkout it was built from, and drops `FLEET_ROLE` when it runs `fleet app`.
+On Windows and Linux the shortcuts are Ctrl instead of Cmd (Ctrl-Alt for the desks). Notifications are deduped in `$FLEET_STATE/app-notified.json`: calls key on the call id, lessons on each lesson id, so a restart never re-fires and a topic fires again only for a lesson not notified before. More than 4 new items in one poll (every 20 s) become one summary. `FLEET_UI_NOTIFY=0` turns the app's poll off. When `decisions-ui.json` sets `notifyCommand` and the hub is up, its DECIDE tab already notifies calls, so the app stays quiet on calls. macOS asks once to allow Fleet UI notifications; until you allow them, banners are dropped (the calls and lessons stay on their pages and in the pane), and the running app needs one relaunch after you click Allow before banners show. Every `fleet app` verb is the human's (any `FLEET_ROLE` is refused: the URLs carry the page tokens). Port: `$FLEET_STATE/app.json` `{"ports": {"ui": N}}`, else 7343. The Desks menu is the desk list `fleet app urls` prints, so a new desk needs no app rebuild. The app finds the kit through `FLEET_KIT_ROOT`, else the checkout it was built from, and drops `FLEET_ROLE` when it runs `fleet ui` or `fleet app`.
 
 **From the phone.** The hub binds 127.0.0.1 only, and that stays. Forward the same port number over ssh (the hub checks the Host header against `127.0.0.1:<its port>`, so another local port gets 403), bound to 127.0.0.1 on the phone too:
 
