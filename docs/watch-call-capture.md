@@ -86,5 +86,6 @@ live call: live route: meeting-app
 - Each route is `down`, `up, no call page` or `up, call page open`. The live route is the first with a call page,
   else `none`.
 - With no `cdpPorts`, it says so and probes nothing.
+- `pollSec` has a 60 s floor, like every WATCH source; a lower value fails the check. Set `staleSecs` above it.
 - A bad `cdpPorts`, `callUrlPattern` or `groupOnly` fails the check (exit 1). Liveness itself never changes the exit
   code.
