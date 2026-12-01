@@ -100,15 +100,18 @@ def main(argv):
         save(d)
         return 0
     if cmd == "send-keys":
-        rest, skip, literal = [], False, "-l" in args
+        rest, skip, literal, opts = [], False, "-l" in args, True
         for i, a in enumerate(args):
             if skip:
                 skip = False
                 continue
-            if a == "-t":
+            if opts and a == "--":  # tmux ends its options here
+                opts = False
+                continue
+            if opts and a == "-t":
                 skip = True
                 continue
-            if a in ("-l",):
+            if opts and a in ("-l",):
                 continue
             rest.append(a)
         for k in rest:
