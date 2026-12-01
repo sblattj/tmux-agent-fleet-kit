@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.30.3 (2026-12-01)
+
+The role guard reads shell quoting (a backtick or `$(` inside single quotes is text, not a command), `fleet learn add` takes its quote from a file or stdin, a stopped lane reopens on `fleet reopen` or a message, and the decisions-desk skill gains three rules.
 
 ### Fixed
 
