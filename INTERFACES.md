@@ -1700,7 +1700,9 @@ fleet bootstrap ...                                                             
     `--injector-mcp`, `--browser`, `--headed`, `--probe-entry` (check only: start the injector and confirm the entry,
     reporting `entryFound`, `hasTotp`, `backend`). The last stdout line is the step's JSON result. Env:
     `FLEET_AUTH_GIT_WEB`, `FLEET_AUTH_GIT_API`, `FLEET_AUTH_GH`, `FLEET_AUTH_SECURITY`, `FLEET_AUTH_INJECTOR_MCP`,
-    `FLEET_AUTH_FRESH_BROWSER`, `FLEET_AUTH_GH_CLIENT_ID`, `FLEET_AUTH_GITHOST_WAIT`.
+    `FLEET_AUTH_FRESH_BROWSER`, `FLEET_AUTH_GH_CLIENT_ID`, `FLEET_AUTH_GITHOST_WAIT`, `FLEET_AUTH_GITHOST_MOBILE`
+    (sudo "Confirm access" page only), `FLEET_AUTH_GITHOST_MOBILE_WAIT`. `mint` with an entry that has no TOTP seed
+    signs in with GitHub Mobile (#146).
   - `restore git-host --host H --owner O [--ask A<n>]` (auth or unset): cached -> browser (`whoami` then `confirm`,
     only when it reports `{"login": O}`) -> injector (`mint`) -> one deduped DECIDE call. Steps 2 and 3 run in
     `begin`/`end`; after one says `{"ok": true}` the kit probes `GET /user` itself and fails the step if the active gh

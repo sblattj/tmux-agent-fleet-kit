@@ -131,12 +131,18 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
     MCP server as a child on stdio, pointed at that profile, and signs in with the injector's `login` on entry
     `github-{owner}` and then `fill_totp`. An emailed device code uses `fill_email_code`, and a passkey nudge is
     skipped. It then approves the device code there, and kills the browser and deletes the profile afterwards.
-    Without a stored TOTP seed it fails with that reason.
+    It reads the entry's metadata once first (`list_credentials` -> `has_totp`, never the seed). Without a seed the
+    login 2FA page (code, passkey or GitHub Mobile) is answered with GitHub Mobile (#146): one push, the number shown
+    through `fleet auth number`, a wait of `FLEET_AUTH_GITHOST_MOBILE_WAIT` seconds (default 120). A denied or
+    timed-out push fails with an AUTH-FIX hint (store a TOTP seed for the entry, or approve faster / raise the wait).
+    The number never goes into the trace file, a log line or the error. `FLEET_AUTH_GITHOST_MOBILE=1` still gates
+    only the sudo "Confirm access" page after Authorize.
   - The step probes the new token with `GET /user` (it must answer as O) and stores it without moving the active
     account (see "No switch window"). It prints only its JSON result: never the token, never the device code.
   - `check` resolves what a mode needs and runs nothing. `check --fresh-profile --probe-entry` also starts the
     injector (no browser) and asks `list_credentials` for the `--name` entry: metadata only, never a password or seed.
-    It fails when the entry is missing or signs in as another account, and warns when the entry has no TOTP seed.
+    It fails when the entry is missing or signs in as another account, and warns when the entry has no TOTP seed
+    (mint then signs in with GitHub Mobile).
 - `fleet auth restore git-host --host H --owner O --dry-run` (any role) resolves every step and runs none. It runs
   no probe, takes no slot, writes no log row and opens no DECIDE call. It prints one line per step (`resolved`,
   `missing` or `not configured`) and exits 1 unless every step resolved.

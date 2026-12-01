@@ -10,7 +10,10 @@
         when that browser is not signed in as O. A sudo (confirm password) page fails the step: the kit moves on.
   fleet-auth-githost mint --fresh-profile --name ENTRY --injector-mcp "CMD ARGS" [--browser PATH] [--headed] ...
         step 3: a throwaway browser profile, signed in by the password injector's MCP server over stdio (`login` on
-        entry ENTRY, then `fill_totp`), then the same device flow there. The profile is deleted afterwards.
+        entry ENTRY, then `fill_totp`), then the same device flow there. The profile is deleted afterwards. When the
+        entry has no TOTP seed (`list_credentials` -> has_totp, read once; never the seed), the login 2FA page is
+        answered with GitHub Mobile instead (#146): one push, the number through `fleet auth number`, a wait of
+        FLEET_AUTH_GITHOST_MOBILE_WAIT seconds for the approval.
   fleet-auth-githost check [the same flags]
         resolves what the step needs (the browser, the injector command, gh, the keychain tool) and runs nothing.
 
@@ -29,8 +32,9 @@ FLEET_AUTH_INJECTOR_MCP, FLEET_AUTH_FRESH_BROWSER, FLEET_AUTH_GH_CLIENT_ID, FLEE
 FLEET_AUTH_GITHOST_MOBILE=1 (only AUTH sets it, for a run it announced: on GitHub's "Confirm access" page the step
 presses "Use GitHub Mobile", which sends the human ONE push; it hands the number GitHub shows to `fleet auth number`
 and waits FLEET_AUTH_GITHOST_MOBILE_WAIT seconds, default 120, for the approval. Unset, that page fails the step and
-nothing is pressed), FLEET_AUTH_GITHOST_TRACE (a file: one JSON line per page the step sees, path + reason + visible text, button labels and
-form actions; never input values, the code or a token)."""
+nothing is pressed. The login 2FA page does not need it: there GitHub Mobile follows the entry's missing seed),
+FLEET_AUTH_GITHOST_TRACE (a file: one JSON line per page the step sees, path + reason + visible text, button labels
+and form actions; never input values, the code, a token or the GitHub Mobile number)."""
 import argparse
 import base64
 import json
@@ -309,6 +313,9 @@ STATE_JS = r"""/*fleet:state*/(() => {
   else if (q('input[name="authorize"], button[name="authorize"]').length || /authorize/i.test(q('button[type=submit], input[type=submit]').map(b => b.innerText || b.value).join(' '))) kind = 'authorize';
   else if (/congratulations|you're all set|device (is )?(now )?connected/i.test(txt)) kind = 'done';
   else if (/(code|device).{0,40}(invalid|expired|not valid)|activation failed/i.test(txt)) kind = 'bad-code';
+  else if (p.startsWith('/sessions/two-factor/mobile') || (p.startsWith('/sessions/two-factor') && !p.startsWith('/sessions/two-factor/webauthn') &&
+           /github mobile/i.test(txt) && /(sent|send|approve|request).{0,80}github mobile|github mobile.{0,80}(digits|number|request)/i.test(txt) &&
+           !q('#app_totp, input[name="app_otp"], input[autocomplete="one-time-code"]').length)) kind = 'mobile';
   else if (p.startsWith('/sessions/two-factor/webauthn') || /use (your )?(passkey|security key)/i.test(txt) && !q('#app_totp, input[autocomplete="one-time-code"]').length && p.startsWith('/sessions/two-factor')) kind = 'webauthn';
   else if (p.startsWith('/sessions/verified-device')) kind = 'email-code';
   else if (q('#app_totp, input[name="app_otp"], input[autocomplete="one-time-code"]').length) kind = 'otp';
@@ -407,8 +414,13 @@ AUTHORIZE_JS = r"""/*fleet:authorize*/(() => {
 TRACE_JS = r"""/*fleet:trace*/(() => {
   const vis = e => !!(e && e.offsetParent !== null);
   const label = e => ((e.innerText || e.value || '') + '').replace(/\s+/g, ' ').trim();
+  // a GitHub Mobile number (2 or 3 digits, alone in a visible element) never reaches the trace
+  const nums = [...new Set([...document.querySelectorAll('body *')].filter(e => vis(e) && !e.children.length)
+    .map(e => (e.innerText || '').trim()).filter(t => /^\d{2,3}$/.test(t)))];
+  let text = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim();
+  for (const n of nums) text = text.replace(new RegExp('\\b' + n + '\\b', 'g'), '##');
   return {url: location.origin + location.pathname, reason: new URLSearchParams(location.search).get('reason') || '',
-    text: (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 600),
+    text: text.slice(0, 600),
     buttons: [...document.querySelectorAll('button, input[type=submit], [role=button]')].filter(vis)
       .map(e => label(e) + (e.disabled ? ' (disabled)' : '')).filter(Boolean).slice(0, 20),
     forms: [...document.forms].map(f => (f.method || 'get') + ' ' + (f.getAttribute('action') || ''))};
@@ -426,6 +438,8 @@ AUTHORIZE_DIAG_JS = r"""/*fleet:authorize-diag*/new Promise(done => {
   new IntersectionObserver(es => { o.io = es[0].isIntersecting; done(o); }).observe(b);
   setTimeout(() => done(o), 1000);
 })"""
+
+MOBILE_NUMBER = re.compile(r"(?<![\d#])\d{2,3}(?![\d#])")
 
 NUDGE_LINKS = ["ask me later", "not now", "skip for now", "skip", "remind me later"]
 
@@ -449,6 +463,8 @@ def trace(tab, s, note=""):
         page = {}
     row = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": s.get("kind"), "login": s.get("login"), "note": note}
     row.update(page if isinstance(page, dict) else {})
+    if s.get("kind") == "mobile" or re.search(r"github mobile", str(row.get("text") or ""), re.I):
+        row["text"] = MOBILE_NUMBER.sub("##", str(row.get("text") or ""))  # never the number to pick
     try:
         with open(path, "a") as f:
             f.write(json.dumps(row) + "\n")
@@ -877,7 +893,7 @@ def mobile_wait_secs():
 
 def show_number(n):
     """The number GitHub Mobile asks the human to pick: AUTH's `fleet auth number` (logged, big, told to DECIDE)."""
-    log("GitHub Mobile: pick %s on the phone" % n)
+    log("GitHub Mobile: the number to pick goes to fleet auth number")  # never the number itself
     fleet = os.environ.get("FLEET_AUTH_FLEET") or shutil.which("fleet") or "fleet"
     try:
         subprocess.run([fleet, "auth", "number", n], stdin=subprocess.DEVNULL, stdout=sys.stderr,
@@ -897,6 +913,13 @@ def confirm_access(tab, s):
     if not click(tab, ["use github mobile"]):
         raise StepError("the confirm-access page has no Use GitHub Mobile button")
     trace(tab, page_state(tab) or {}, "pressed use github mobile")
+    return wait_mobile(tab, lambda st: st.get("kind") in ("done", "authorize", "bad-code"))
+
+
+def wait_mobile(tab, approved, hint=""):
+    """Poll a GitHub Mobile page (one push already sent): hand each new number to `fleet auth number`, return the
+    first state `approved` accepts. A denied or expired push, or no approval within FLEET_AUTH_GITHOST_MOBILE_WAIT
+    seconds, fails with `hint` appended. The number is never put in an error, a log line or the trace."""
     end, shown = time.time() + mobile_wait_secs(), ""
     while time.time() < end:
         m = tab.js(MOBILE_JS) or {}
@@ -904,14 +927,34 @@ def confirm_access(tab, s):
             shown = m["number"]
             show_number(shown)
         st = page_state(tab) or {}
-        if st.get("kind") in ("done", "authorize", "bad-code"):
+        if approved(st):
             trace(tab, st, "github mobile approved")
             return st
         if m.get("failed"):
-            raise StepError("GitHub Mobile approval was denied or expired")
+            raise StepError("GitHub Mobile approval was denied or expired" + hint)
         time.sleep(1)
-    raise StepError("no GitHub Mobile approval within %ds%s" % (
-        mobile_wait_secs(), "" if shown else " (no number seen on the page)"))
+    raise StepError("no GitHub Mobile approval within %ds%s%s" % (
+        mobile_wait_secs(), "" if shown else " (no number seen on the page)", hint))
+
+
+TWO_FACTOR = ("otp", "webauthn", "mobile", "email-code")
+
+
+def login_mobile(tab, s, o):
+    """The login 2FA page (otp, passkey or GitHub Mobile) for an entry with no TOTP seed (#146): switch to GitHub
+    Mobile unless GitHub is already there (that page has sent its push), show the number, wait for the approval.
+    Returns the state after the approval (signed in, or a nudge the sign-in loop skips)."""
+    hint = ("; AUTH-FIX: store a TOTP seed for injector entry %s (the sign-in then uses fill_totp), or approve the "
+            "push faster / raise FLEET_AUTH_GITHOST_MOBILE_WAIT (now %ds)" % (o.name, mobile_wait_secs()))
+    if s["kind"] != "mobile":
+        if not click(tab, ["use github mobile", "github mobile"]):
+            tab.goto(web_base(o.host) + "/sessions/two-factor/mobile")
+        s = wait_kind(tab, ("mobile",))
+        if s["kind"] != "mobile":
+            raise StepError("GitHub offered no GitHub Mobile sign-in at %s (page %s)%s" % (
+                s.get("path") or "?", s.get("last") or s["kind"], hint))
+    trace(tab, s, "github mobile at login")
+    return wait_mobile(tab, lambda st: st.get("kind") not in TWO_FACTOR, hint)
 
 
 def device_flow(tab, host, owner, scopes, sudo=None):
@@ -1036,8 +1079,9 @@ def injector_argv(o):
     return [exe] + [os.path.expanduser(a) for a in argv[1:]]
 
 
-def sign_in(tab, inj, o):
-    """Drive github's sign-in in the fresh profile with the injector's gated fills until the page says owner."""
+def sign_in(tab, inj, o, has_totp=True):
+    """Drive github's sign-in in the fresh profile with the injector's gated fills until the page says owner.
+    has_totp: the entry holds a TOTP seed (fill_totp answers the 2FA page); without one, GitHub Mobile does (#146)."""
     web = web_base(o.host)
     tab.goto(web + "/login")
     s = wait_kind(tab, ("signin",))
@@ -1047,14 +1091,14 @@ def sign_in(tab, inj, o):
     if not r.get("filled"):
         raise StepError("injector login on %s: %s" % (o.name, r.get("reason") or "not filled"))
     tried = set()
-    stops = ("otp", "webauthn", "email-code", "bad-password", "nudge", "sudo")
+    stops = ("otp", "webauthn", "mobile", "email-code", "bad-password", "nudge", "sudo")
     prev = (s.get("path"), s.get("kind"))
     end = time.time() + 4 * wait_secs()
     while time.time() < end:
         # the page that was acted on stays up for a moment: wait for it to change first
         wait_until(tab, lambda s: (s.get("path"), s.get("kind")) != prev)
         s = wait_until(tab, lambda s: s["kind"] in stops or (s.get("login") and s["kind"] not in (
-            "signin", "otp", "webauthn", "email-code", "nudge")))
+            "signin", "otp", "webauthn", "mobile", "email-code", "nudge")))
         login = s.get("login") or ""
         k = s["kind"]
         if login and k not in stops:
@@ -1069,7 +1113,15 @@ def sign_in(tab, inj, o):
         tried.add(k)
         if k == "bad-password":
             raise StepError("github said the stored password for %s is wrong" % o.name)
-        if k == "webauthn":
+        if k in ("otp", "webauthn", "mobile") and not has_totp:
+            s = login_mobile(tab, s, o)
+            tried.update(("otp", "webauthn", "mobile"))
+            prev = (s.get("path"), s["kind"])
+            if s["kind"] == "nudge":
+                if not click(tab, NUDGE_LINKS):
+                    raise StepError("a passkey nudge at %s offered no way to skip it" % s.get("path"))
+            continue
+        if k in ("webauthn", "mobile"):
             tab.goto(web + "/sessions/two-factor/app")
         elif k == "otp":
             r = inj.tool("fill_totp", {"tabId": tab.id, "domain": o.host, "name": o.name})
@@ -1120,12 +1172,25 @@ def a_mint(o):
         if ua:
             tab.call("Network.setUserAgentOverride", {"userAgent": ua})
         inj = Injector(argv, br.base)
-        sign_in(tab, inj, o)
+        sign_in(tab, inj, o, has_totp=entry_has_totp(inj, o))
         return device_flow(tab, o.host, o.owner, o.scopes, sudo=sudo_fill(inj, o))
     finally:
         inj and inj.close()
         tab and tab.close()
         br.close()
+
+
+def entry_has_totp(inj, o):
+    """The entry's metadata, once (list_credentials -> has_totp; never the seed). An injector that does not say keeps
+    the TOTP path, as before #146."""
+    try:
+        r = inj.tool("list_credentials", {"domain": o.host, "name": o.name})
+    except StepError:
+        return True
+    c = [x for x in r.get("credentials") or [] if isinstance(x, dict)]
+    if not c or "has_totp" not in c[0]:
+        return True
+    return bool(c[0]["has_totp"])
 
 
 def probe_entry(o):
@@ -1144,7 +1209,8 @@ def probe_entry(o):
     if c[0].get("username") and c[0]["username"].lower() != o.owner.lower():
         out.update(ok=False, reason="entry %s signs in as %s, not %s" % (o.name, c[0]["username"], o.owner))
     elif not out["hasTotp"]:
-        out["warn"] = "entry %s has no TOTP seed: a sign-in that asks for a code will stop there" % o.name
+        out["warn"] = ("entry %s has no TOTP seed: mint answers the login 2FA page with GitHub Mobile (one push, the "
+                       "number through fleet auth number)" % o.name)
     return out
 
 

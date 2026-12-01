@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `fleet-auth-githost mint` stopped at the login 2FA page when the injector entry had no TOTP seed (`fill_totp` failed, "is the TOTP seed stored?"), so the human signed in by hand every time. `mint` now reads the entry's metadata once (`list_credentials` -> `has_totp`, never the seed). Without a seed, the login 2FA page (code, passkey or GitHub Mobile) is answered with GitHub Mobile: one push, the number handed to `fleet auth number`, and a wait of `FLEET_AUTH_GITHOST_MOBILE_WAIT` seconds (default 120), through the same poll loop as the sudo "Confirm access" page. With a seed, the `fill_totp` path is unchanged. GitHub's login Mobile page has its own page kind now; before, a two-factor page that mentioned a passkey read as `webauthn`. A denied or timed-out push fails with an AUTH-FIX hint: store a TOTP seed for the entry, or approve faster / raise the wait. The number never goes into the trace file (it is blanked on the page and again in the row), a log line or the error. `FLEET_AUTH_GITHOST_MOBILE=1` still gates only the sudo page. Tests in `test/test_auth_githost_step.py` cover no seed (Mobile chosen from the code page, the passkey page or GitHub's own Mobile page, number shown once, one push), seed present (`login` then `fill_totp`), a timeout and a denial (AUTH-FIX, no number), and the trace. (#146)
+
 ## v0.41.2 (2026-12-01)
 
 ### Fixed

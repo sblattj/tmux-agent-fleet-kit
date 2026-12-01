@@ -5,6 +5,7 @@ FLEET_AUTH_GIT_WEB and FLEET_AUTH_GIT_API), a fake page (FakeTab: the github pag
 the fake gh (test/fixtures/githost/fake_gh), a fake keychain tool (fake_security) and a fake injector MCP server on
 stdio (fake_injector_mcp). No browser is started, no real gh store or keychain is touched, and nothing signs in."""
 import http.server
+import io
 import importlib.machinery
 import importlib.util
 import json
@@ -95,7 +96,8 @@ class FakeTab:
     characters are recorded. Transitions: device-code --continue--> authorize --authorize--> done (approves the
     device code on the fake GitHub); otp --verify--> home (signed in); nudge --ask me later--> home."""
 
-    BUTTONS = {"device-code": ["continue"], "authorize": ["authorize github", "authorize"], "otp": ["verify"],
+    BUTTONS = {"device-code": ["continue"], "authorize": ["authorize github", "authorize"],
+               "otp": ["verify", "use github mobile"], "webauthn": ["use github mobile"],
                "nudge": ["ask me later"], "sudo": ["confirm"], "sudo-choice": ["use github mobile"]}
 
     def __init__(self, gh, login="alice", device_kind="device-code"):
@@ -130,6 +132,8 @@ class FakeTab:
             self.kind, self.signed_in = "signin", False
         elif self.path == "/sessions/two-factor/app":
             self.kind = "otp"
+        elif self.path == "/sessions/two-factor/mobile":  # GitHub sends the push when the page loads
+            self.kind, self.pushes = "mobile", self.pushes + 1
         else:
             self.kind = "home"
 
@@ -138,7 +142,7 @@ class FakeTab:
         if tag == "state":
             if self.stale:
                 return self.stale.pop(0)
-            shown = self.signed_in and self.kind not in ("signin", "otp", "webauthn", "email-code")
+            shown = self.signed_in and self.kind not in ("signin", "otp", "webauthn", "mobile", "email-code")
             if self.kind == "failure":
                 return {"path": "/login/device/failure", "login": self.login, "kind": "unknown", "reason": "not_found",
                         "text": "Uh oh, we couldn't find anything Please make sure you entered the user code correctly."}
@@ -174,14 +178,20 @@ class FakeTab:
             self._pending = self.authorize_label.lower()
             return {"labels": labels + [self.authorize_label], "action": "/login/device/authorize", "x": 30, "y": 30}
         if tag == "mobile":
-            if self.kind != "mobile-wait":
+            if self.kind not in ("mobile-wait", "mobile"):
                 return {"number": "", "failed": False}
             self.mobile_polls -= 1
+            if self.mobile_polls <= 0 and self.mobile == "approve" and self.kind == "mobile":
+                self.signed_in, self.kind = True, self.after_otp  # the login 2FA page: signed in
+                return {"number": "42", "failed": False}
             if self.mobile_polls <= 0 and self.mobile == "approve":
                 self.kind, self.gh.approved = "done", True
             return {"number": "42", "failed": self.mobile_polls <= 0 and self.mobile == "deny"}
         if tag == "trace":
-            return {"url": "https://github.example" + self.path, "reason": "", "text": "page " + self.kind,
+            text = "page " + self.kind
+            if self.kind in ("mobile", "mobile-wait"):
+                text += " GitHub Mobile: we sent a sign-in request, pick 42 on your phone"
+            return {"url": "https://github.example" + self.path, "reason": "", "text": text,
                     "buttons": ["Continue"], "forms": ["post " + self.path]}
         if tag in ("ready", "ua"):
             return "complete" if tag == "ready" else "Chrome"
@@ -217,6 +227,8 @@ class FakeTab:
             self.gh.approved = True
         elif self.kind == "sudo-choice" and t == "use github mobile":
             self.kind, self.pushes = "mobile-wait", self.pushes + 1
+        elif self.kind in ("otp", "webauthn") and t == "use github mobile":
+            self.path, self.kind, self.pushes = "/sessions/two-factor/mobile", "mobile", self.pushes + 1
         elif self.kind == "otp" and t == "verify":
             self.signed_in = True
             self.kind = self.after_otp
@@ -327,24 +339,77 @@ class ConfirmAccessPageCase(unittest.TestCase):
             "buttons": ["Use passkey", "Use GitHub Mobile", "Use your password"],
             "forms": ["/login/device/authorize", "/sessions/sudo/mobile_poll"]}), "sudo-choice")
 
+    def test_the_login_github_mobile_page_is_mobile_not_webauthn(self):
+        # #146: before, a two-factor page that mentions a passkey read as webauthn
+        self.assertEqual(self.kind({
+            "path": "/sessions/two-factor/mobile",
+            "text": "Skip to content Two-factor authentication GitHub Mobile We sent you a sign-in request on your "
+                    "GitHub Mobile app. Enter the digits shown below 42 Having problems? Use passkey Use authenticator app",
+            "buttons": ["Use passkey", "Use authenticator app"], "forms": []}), "mobile")
+        self.assertEqual(self.kind({
+            "path": "/sessions/two-factor",
+            "text": "Skip to content Two-factor authentication We sent a sign-in request to your GitHub Mobile app. "
+                    "Use your passkey instead",
+            "buttons": ["Use passkey"], "forms": []}), "mobile")
+
+    def test_the_passkey_page_stays_webauthn(self):
+        self.assertEqual(self.kind({
+            "path": "/sessions/two-factor/webauthn",
+            "text": "Skip to content Passkey Use your passkey to confirm Use GitHub Mobile",
+            "buttons": ["Use passkey", "Use GitHub Mobile"], "forms": []}), "webauthn")
+
     def test_a_passkey_nudge_stays_a_nudge(self):
         self.assertEqual(self.kind({
             "path": "/", "text": "Skip to content Add a passkey to your account Ask me later",
             "buttons": ["Add a passkey", "Ask me later"], "forms": []}), "nudge")
 
 
+# A GitHub Mobile page for TRACE_JS: the number sits alone in a leaf element, as GitHub draws it.
+TRACE_DOM_JS = r"""
+const leaf = (t, kids) => ({innerText: t, offsetParent: {}, children: kids || []});
+const els = [leaf('Two-factor authentication'), leaf('We sent a request to GitHub Mobile, pick the number'), leaf('42'),
+  leaf('Use passkey')];
+globalThis.location = {origin: 'https://github.com', pathname: '/sessions/two-factor/mobile', search: ''};
+globalThis.URLSearchParams = URLSearchParams;
+globalThis.document = {body: {innerText: els.map(e => e.innerText).join('\n') + '\nRetry in 142 s'},
+  querySelectorAll: s => s === 'body *' ? els : [], forms: []};
+console.log(JSON.stringify(eval(process.env.TRACE_JS)));
+"""
+
+
+class TracePageCase(unittest.TestCase):
+    def test_trace_js_blanks_the_mobile_number(self):
+        js = shutil.which("node") or shutil.which("bun")
+        if not js:
+            self.skipTest("no node or bun to run the page expressions")
+        out = subprocess.run([js, "-e", TRACE_DOM_JS], capture_output=True, text=True, timeout=30,
+                             env=dict(os.environ, TRACE_JS=S.TRACE_JS))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        text = json.loads(out.stdout.strip().splitlines()[-1])["text"]
+        self.assertIn("pick the number ##", text)
+        self.assertNotRegex(text, r"\b42\b")
+        self.assertIn("142", text)  # only the standalone number is blanked
+
+
 class FakeInjector:
     """Stands in for the injector MCP client inside sign_in: login lands on the 2FA page, fill_totp fills it."""
 
-    def __init__(self, tab, fail=None, login_lands="otp"):
-        self.tab, self.fail, self.lands, self.calls = tab, fail, login_lands, []
+    def __init__(self, tab, fail=None, login_lands="otp", has_totp=True):
+        self.tab, self.fail, self.lands, self.calls, self.has_totp = tab, fail, login_lands, [], has_totp
 
     def tool(self, name, args):
         self.calls.append((name, args))
+        if name == "list_credentials":  # metadata only, like the real one
+            return {"credentials": [{"origin": "https://github.com", "username": "alice", "backend": "keychain",
+                                     "has_totp": self.has_totp}]}
         if name == self.fail:
             return {"filled": False, "reason": "no_totp_seed"}
         if name == "login":
             self.tab.kind = self.lands
+            self.tab.path = {"otp": "/sessions/two-factor/app", "webauthn": "/sessions/two-factor/webauthn",
+                             "mobile": "/sessions/two-factor/mobile"}.get(self.lands, self.tab.path)
+            if self.lands == "mobile":  # GitHub's default 2FA method is Mobile: the push went with the page
+                self.tab.pushes += 1
         return {"filled": True}
 
 
@@ -666,6 +731,110 @@ class StepCase(unittest.TestCase):
         tab = FakeTab(self.srv)
         with self.assertRaisesRegex(S.StepError, "fill_totp on github-alice: no_totp_seed .is the TOTP seed stored"):
             S.sign_in(tab, FakeInjector(tab, fail="fill_totp"), self.opts())
+
+    # ------------------------------------------------------------ #146: GitHub Mobile at login when there is no seed
+
+    def mint_sign_in(self, tab, inj):
+        """What a_mint does: the entry's metadata once, then the sign-in."""
+        S.sign_in(tab, inj, self.opts(), has_totp=S.entry_has_totp(inj, self.opts()))
+
+    def test_no_seed_signs_in_with_github_mobile_and_shows_the_number_once(self):
+        flog = self.fake_fleet()
+        tab = FakeTab(self.srv)
+        inj = FakeInjector(tab, fail="fill_totp", has_totp=False)
+        self.mint_sign_in(tab, inj)
+        self.assertEqual([c[0] for c in inj.calls], ["list_credentials", "login"], "fill_totp ran without a seed")
+        self.assertEqual(tab.pushes, 1)
+        self.assertEqual(tab.clicked, ["use github mobile"])
+        with open(flog) as fh:
+            self.assertEqual(fh.read().splitlines(), ["auth number 42"])  # once, though the page showed it twice
+        self.assertNotIn("password", json.dumps([c[1] for c in inj.calls if c[0] == "list_credentials"]))
+
+    def test_no_seed_on_the_passkey_page_switches_to_github_mobile(self):
+        flog = self.fake_fleet()
+        tab = FakeTab(self.srv)
+        inj = FakeInjector(tab, login_lands="webauthn", has_totp=False)
+        self.mint_sign_in(tab, inj)
+        self.assertEqual((tab.pushes, tab.clicked), (1, ["use github mobile"]))
+        with open(flog) as fh:
+            self.assertEqual(fh.read().splitlines(), ["auth number 42"])
+
+    def test_no_seed_on_githubs_own_mobile_page_presses_nothing_and_sends_no_second_push(self):
+        flog = self.fake_fleet()
+        tab = FakeTab(self.srv)
+        inj = FakeInjector(tab, login_lands="mobile", has_totp=False)
+        self.mint_sign_in(tab, inj)
+        self.assertEqual((tab.pushes, tab.clicked), (1, []))
+        with open(flog) as fh:
+            self.assertEqual(fh.read().splitlines(), ["auth number 42"])
+
+    def test_no_seed_then_a_passkey_nudge_is_still_skipped(self):
+        self.fake_fleet()
+        tab = FakeTab(self.srv)
+        tab.after_otp = "nudge"
+        self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
+        self.assertEqual(tab.clicked, ["use github mobile", "ask me later"])
+
+    def test_seed_present_keeps_login_then_fill_totp(self):
+        flog = self.fake_fleet()
+        tab = FakeTab(self.srv)
+        inj = FakeInjector(tab, has_totp=True)
+        self.mint_sign_in(tab, inj)
+        self.assertEqual([c[0] for c in inj.calls], ["list_credentials", "login", "fill_totp"])
+        self.assertEqual((tab.pushes, tab.clicked), (0, ["verify"]))
+        self.assertFalse(os.path.exists(flog))
+
+    def test_seed_present_on_githubs_mobile_page_goes_to_the_code_page(self):
+        tab = FakeTab(self.srv)
+        inj = FakeInjector(tab, login_lands="mobile", has_totp=True)
+        self.mint_sign_in(tab, inj)
+        self.assertEqual([c[0] for c in inj.calls], ["list_credentials", "login", "fill_totp"])
+
+    def test_an_injector_that_does_not_report_has_totp_keeps_the_totp_path(self):
+        class Old(FakeInjector):
+            def tool(self, name, args):
+                return {"credentials": [{"username": "alice"}]} if name == "list_credentials" else super().tool(name, args)
+        tab = FakeTab(self.srv)
+        self.assertTrue(S.entry_has_totp(Old(tab), self.opts()))
+        self.assertFalse(S.entry_has_totp(FakeInjector(tab, has_totp=False), self.opts()))
+
+    def test_mobile_timeout_at_login_fails_naming_auth_fix_without_the_number(self):
+        self.fake_fleet()
+        tab = FakeTab(self.srv)
+        tab.mobile = "never"
+        with mock.patch.object(S, "mobile_wait_secs", return_value=2):
+            with self.assertRaises(S.StepError) as cm:
+                self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
+        msg = str(cm.exception)
+        self.assertRegex(msg, r"no GitHub Mobile approval within 2s; AUTH-FIX: store a TOTP seed for injector entry "
+                              r"github-alice .*FLEET_AUTH_GITHOST_MOBILE_WAIT")
+        self.assertNotIn("42", msg)
+        self.assertEqual(tab.pushes, 1)
+
+    def test_mobile_denied_at_login_fails_naming_auth_fix(self):
+        self.fake_fleet()
+        tab = FakeTab(self.srv)
+        tab.mobile = "deny"
+        with self.assertRaisesRegex(S.StepError, r"denied or expired; AUTH-FIX: store a TOTP seed"):
+            self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
+        self.assertEqual(tab.pushes, 1)
+
+    def test_the_mobile_number_never_reaches_the_trace_or_the_log(self):
+        self.fake_fleet()
+        out = os.path.join(self.st, "trace.jsonl")
+        os.environ["FLEET_AUTH_GITHOST_TRACE"] = out
+        err = io.StringIO()
+        try:
+            tab = FakeTab(self.srv)
+            with mock.patch.object(sys, "stderr", err):
+                self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
+        finally:
+            os.environ.pop("FLEET_AUTH_GITHOST_TRACE", None)
+        with open(out) as fh:
+            text = fh.read()
+        self.assertIn("mobile", text)  # the page was traced
+        self.assertNotRegex(text, r"\b42\b")
+        self.assertNotRegex(err.getvalue(), r"\b42\b")
 
     def test_sign_in_skips_a_passkey_nudge(self):
         tab = FakeTab(self.srv)
