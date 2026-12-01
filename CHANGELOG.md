@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.46.3 (2026-12-01)
+
+### Fixed
+
+- The launch name check (`a claude named NAME is already live (pid N)`) no longer matches processes outside this fleet. It ran `pgrep -f "claude .*-n NAME"` machine-wide over the joined command line, so a parallel test run's stub `claude -n WATCH` (its own `FLEET_STATE` and tmux server) blocked `fleet desks up --only WATCH`. A lane whose prompt merely mentioned `claude -n DECIDE` blocked `fleet desks restart DECIDE` and a lane launch the same way. Now `-n NAME` must be two whole argv elements after the `claude` element, and a holder is skipped when it provably belongs to another fleet: its own `FLEET_STATE` env, or an ancestor lane wrapper `<state>/launch/<lane>.sh` under another state dir. A holder with no such evidence still counts. The issue #5 `sessions/<pid>.json` check is scoped the same way. New `lib/fleet_name_holder.py`, test `test/test_live_check_scope.sh`. No desk needs a restart for the fix. (#167)
+
 ## v0.46.2 (2026-12-01)
 
 ### Fixed
