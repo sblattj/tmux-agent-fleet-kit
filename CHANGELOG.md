@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.28.1 (2026-11-30)
+
+Sessions started in the checkout keep their cdp-toolkit, `fleet browse fg` brings back the right tab, and the test suites clean up after themselves.
+
+### Fixed
+
+- The plugin's MCP servers moved from the repo-root `.mcp.json` into `.claude-plugin/plugin.json`. Claude Code also read that root file as the project config of any session whose cwd is the checkout (desks and lanes `cd` there). With `CLAUDE_PLUGIN_ROOT` unset in that scope, the project `fleet` and `cdp-toolkit` servers failed to spawn, and the broken `cdp-toolkit` shadowed a working user-scope one, fresh and on resume. (#113)
+- `fleet browse fg` restores the tab that was visible and focused before the job, asked over each page socket, instead of the first entry of `/json/list`, which is a tab an agent just opened in the background. (#111)
+- `fleet browse fg --help` (or `-h`) prints usage and exits 0 instead of running `--help` as the command. A command that cannot run is a `FAIL cannot run` line with exit 127 or 126, not a traceback. (#112)
+- The 21 test suites that kill a private tmux server also reap their run's lane wrappers, stub CLIs and the stubs' `sleep 300`, through the shared `test/reap_run_procs.sh`. `test/test_reap_lint.sh` keeps it that way. (#110)
+
 ## v0.28.0 (2026-11-30)
 
 AUTH can renew an HTTP MCP server's OAuth grant without the CLI's interactive menu.
