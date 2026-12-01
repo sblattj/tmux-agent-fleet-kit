@@ -37,7 +37,7 @@ The desks are the default (issue #9): every installer ends with `fleet desks up 
 - `lib/fleet_mesh.py` is a stdlib-only stdio MCP server (`peer_list`, `peer_send`, `peer_inbox`, `decision_open`, `decision_list`, `decision_answer`) for CLIs without native messaging.
 - `rules/AGENTS.fleet.md` holds the fleet operating rules. They're a layer on top of your home instructions, the way a subclass extends a base class (see [The rules layer](#the-rules-layer-agentsfleetmd)).
 - `skills/` has five skills: running the decisions desk, launching a goal lane, checking a peer before relaying, refuting claims before opening a call, retiring the fleet into handoffs.
-- `.claude-plugin/`, `.mcp.json` and `hooks/hooks.json` make this checkout the Claude Code plugin `fleet` (marketplace `fleet-kit`): the skills load as `fleet:<name>`, with the fleet-mesh and pinned cdp-toolkit MCP servers and the skill add-on hook (#79).
+- `.claude-plugin/` (its `plugin.json` carries the MCP servers) and `hooks/hooks.json` make this checkout the Claude Code plugin `fleet` (marketplace `fleet-kit`): the skills load as `fleet:<name>`, with the fleet-mesh and pinned cdp-toolkit MCP servers and the skill add-on hook (#79).
 
 ## The rules layer (AGENTS.fleet.md)
 

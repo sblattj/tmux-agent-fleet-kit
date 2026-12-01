@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # fleet-cdp-toolkit: run cdp-toolkit at the ONE version this kit pins (deps/cdp-toolkit.json, issue #79 / D5).
-# Everything in the kit that starts cdp-toolkit goes through here: the plugin's .mcp.json, the BROWSE desk, docs.
+# Everything in the kit that starts cdp-toolkit goes through here: the plugin's plugin.json mcpServers, the BROWSE desk, docs.
 #   fleet-cdp-toolkit version        print the pinned version
 #   fleet-cdp-toolkit spec           print package@version (for npx / npm i)
 #   fleet-cdp-toolkit check          exit 0 when the pin is at least min_age_days old (by its "published"), else 1

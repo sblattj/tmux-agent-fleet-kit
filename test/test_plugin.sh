@@ -27,8 +27,12 @@ eq "plugin.json: name fleet (skills load as fleet:<name>)" "$(jq -r .name "$P")"
 eq "plugin.json: version is the kit's VERSION" "$(jq -r .version "$P")" "$(tr -d '[:space:]' < "$SRC/VERSION")"
 eq "marketplace.json: name fleet-kit" "$(jq -r .name "$M")" fleet-kit
 eq "marketplace.json: one plugin, fleet, from the repo root" "$(jq -c '[.plugins[] | {name, source}]' "$M")" '[{"name":"fleet","source":"./"}]'
-eq ".mcp.json: the mesh server runs this checkout's fleet_mesh.py" "$(jq -c '.mcpServers.fleet' "$SRC/.mcp.json")" '{"command":"python3","args":["${CLAUDE_PLUGIN_ROOT}/lib/fleet_mesh.py","serve"]}'
-eq ".mcp.json: cdp-toolkit goes through the pin wrapper" "$(jq -c '.mcpServers["cdp-toolkit"]' "$SRC/.mcp.json")" '{"command":"${CLAUDE_PLUGIN_ROOT}/bin/fleet-cdp-toolkit","args":["mcp"]}'
+eq "plugin.json mcpServers: the mesh server runs this checkout's fleet_mesh.py" "$(jq -c '.mcpServers.fleet' "$P")" '{"command":"python3","args":["${CLAUDE_PLUGIN_ROOT}/lib/fleet_mesh.py","serve"]}'
+eq "plugin.json mcpServers: cdp-toolkit goes through the pin wrapper" "$(jq -c '.mcpServers["cdp-toolkit"]' "$P")" '{"command":"${CLAUDE_PLUGIN_ROOT}/bin/fleet-cdp-toolkit","args":["mcp"]}'
+# issue #113: no .mcp.json at the repo root. Claude Code also reads it as the PROJECT config of any session whose cwd
+# is this checkout (BROWSE and lanes cd here), where CLAUDE_PLUGIN_ROOT is unset: the spawn of /bin/fleet-cdp-toolkit
+# fails, and the broken project cdp-toolkit shadows a working user-scope one of the same name.
+eq "#113: no .mcp.json at the repo root (the servers live in plugin.json)" "$([ -e "$SRC/.mcp.json" ] && echo present || echo absent)" absent
 HC=$(jq -r '.hooks.PostToolUse[] | select(.matcher == "Skill") | .hooks[0].command' "$SRC/hooks/hooks.json")
 has "hooks.json: a PostToolUse Skill hook runs fleet_skill_local" "$HC" 'lib/fleet_skill_local.py" local --hook'
 n=0; for d in "$SRC"/skills/*/; do [ -f "$d/SKILL.md" ] && n=$((n + 1)); done
@@ -153,6 +157,22 @@ if [ "${FLEET_LIVE_PLUGIN:-0}" = 1 ]; then
   eq "live: init has every kit skill as fleet:<name>" "$(jq -r '[.skills[] | select(startswith("fleet:"))] | length' "$tmp/init.json")" "$(ls -d "$SRC"/skills/*/ | wc -l | tr -d ' ')"
   has "live: fleet:running-the-decisions-desk is loaded" "$(jq -r '.skills | join(" ")' "$tmp/init.json")" "fleet:running-the-decisions-desk"
   has "live: the plugin's mesh server is listed" "$(jq -r '[.mcp_servers[].name] | join(" ")' "$tmp/init.json")" "plugin:fleet:fleet"
+  has "live: the plugin's cdp-toolkit server is listed" "$(jq -r '[.mcp_servers[].name] | join(" ")' "$tmp/init.json")" "plugin:fleet:cdp-toolkit"
+  # issue #113: a session whose cwd IS the checkout (BROWSE, lanes), fresh and then resumed, gets no project-scope copy
+  # of the plugin's servers (it failed to spawn with CLAUDE_PLUGIN_ROOT unset) and no failed server at all
+  for mode in fresh resume; do
+    ra=(); [ "$mode" = resume ] && ra=(--resume "$(jq -r .session_id "$tmp/init-cwd.json")")
+    ( cd "$SRC" && HOME=$REAL_HOME CLAUDE_CONFIG_DIR=$cfg FLEET_STATE=$tmp/live-state perl -e 'alarm 120; exec @ARGV' \
+        "$REAL_CLAUDE" -p --max-turns 1 --output-format stream-json --verbose --dangerously-skip-permissions \
+        --plugin-dir "$SRC" ${ra[@]+"${ra[@]}"} -- "x" </dev/null 2>/dev/null ) \
+      | jq -c 'select(.type == "system" and .subtype == "init")' | head -1 > "$tmp/init-$mode.json"
+    [ "$mode" = fresh ] && cp "$tmp/init-fresh.json" "$tmp/init-cwd.json"
+    eq "#113 live ($mode, cwd = checkout): no project-scope cdp-toolkit or fleet server" \
+      "$(jq -r '[.mcp_servers[] | select(.name == "cdp-toolkit" or .name == "fleet")] | length' "$tmp/init-$mode.json")" 0
+    eq "#113 live ($mode, cwd = checkout): no MCP server failed" \
+      "$(jq -r '[.mcp_servers[] | select(.status == "failed") | .name] | join(" ")' "$tmp/init-$mode.json")" ""
+    has "#113 live ($mode, cwd = checkout): the plugin's cdp-toolkit is listed" "$(jq -r '[.mcp_servers[].name] | join(" ")' "$tmp/init-$mode.json")" "plugin:fleet:cdp-toolkit"
+  done
 fi
 
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAIL"
