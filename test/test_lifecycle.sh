@@ -14,7 +14,10 @@ export FLEET_CLAUDE_HOME=$T/claude
 export CODEX_HOME=$T/codex
 export KIRO_HOME=$T/kiro
 export FLEET_AGY_HOME=$T/agy
-unset FLEET_ROLE FLEET_NAME FLEET_AGY_BIN TMUX FLEET_BIN FLEET_QUIET_SECS FLEET_PARK_WAIT FLEET_TAB_WARN
+unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_QUIET_SECS FLEET_PARK_WAIT FLEET_TAB_WARN
+# issue #125: park checks the lane's CLI binary resolves before it stops anything; never depend on the host's CLIs
+export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_CODEX_BIN=$HERE/stubs/codex FLEET_OPENCODE_BIN=$HERE/stubs/opencode
+export FLEET_KIRO_BIN=$HERE/stubs/kiro FLEET_AGY_BIN=$HERE/stubs/agy
 # never read the real Chrome: a closed port by default, a stub server in the chrome tabs section
 export FLEET_CDP_URL=http://127.0.0.1:1
 export CDP_ARTIFACT_DIR=$T/cdp
@@ -95,7 +98,18 @@ sess = [
  {"id": "ses_ob", "directory": "/work", "title": "b", "time": {"created": 2, "updated": 1000}, "metadata": {"goal": {"state": "active"}}},
  {"id": "ses_oc", "directory": "/work", "title": "c", "time": {"created": 3, "updated": 1000}, "metadata": {"goal": {"state": "paused"}}},
  {"id": "ses_od", "directory": "/work", "title": "d", "time": {"created": 4, "updated": 1000}, "metadata": {}},
+ # the goal plugin's real shape (issue #125): no session metadata, the goal status is the title's leading icon
+ {"id": "ses_ti", "directory": "/work", "title": "\u25b6 Goal: ship it", "time": {"created": 5, "updated": 1000}, "metadata": None},
+ {"id": "ses_td", "directory": "/work", "title": "\u2713 Goal: ship it", "time": {"created": 6, "updated": 1000}, "metadata": None},
+ {"id": "ses_tp", "directory": "/work", "title": "\u23f8 Goal: ship it", "time": {"created": 7, "updated": 1000}, "metadata": None},
+ {"id": "ses_tb", "directory": "/work", "title": "\u26d4 Goal: ship it", "time": {"created": 8, "updated": 1000}, "metadata": None},
+ {"id": "ses_tn", "directory": "/work", "title": "plain title", "time": {"created": 9, "updated": 1000}, "metadata": None},
+ {"id": "ses_oe", "directory": "/work", "title": "e", "time": {"created": 10, "updated": 1000}, "metadata": {"goal": {"state": "completed"}}},
+ # a title that only mentions an icon later on is no goal
+ {"id": "ses_tm", "directory": "/work", "title": "why \u25b6 shows", "time": {"created": 11, "updated": 1000}, "metadata": None},
 ]
+# an old session: GET /session/<id> serves it, the newest-100 /session list does not hold it
+old = {"id": "ses_old", "directory": "/work", "title": "\u25b6 Goal: old", "time": {"created": 0, "updated": 1000}, "metadata": None}
 msgs = [{"info": {"role": "user"}, "parts": [{"type": "text", "text": "Add dark mode"}]},
         {"info": {"role": "assistant"}, "parts": [{"type": "text", "text": "Dark mode added."},
                                                   {"type": "tool", "state": {"input": {"filePath": "/work/ui.css"}}}]}]
@@ -109,6 +123,12 @@ class H(http.server.BaseHTTPRequestHandler):
             body = msgs + ([{"info": {"role": "assistant", "summary": True, "mode": "compaction", "time": {"completed": 5}}, "parts": []}] if done else [])
         elif self.path.startswith("/session/") and self.path.endswith("/message"):
             body = msgs
+        elif self.path.startswith("/session/") and self.path.count("/") == 2:
+            sid = self.path.split("/")[2]
+            hit = [x for x in sess + [old] if x["id"] == sid]
+            if not hit:
+                self.send_response(404); self.end_headers(); return
+            body = hit[0]
         else:
             self.send_response(404); self.end_headers(); return
         b = json.dumps(body).encode()
@@ -146,6 +166,12 @@ eq "claude achieved"  achieved "$(field cA goalState)"
 eq "claude active"    active   "$(field cB goalState)"
 eq "claude stopped (Goal paused)" stopped "$(field cC goalState)"
 eq "claude none"      none     "$(field cD goalState)"
+# issue #125: only a real goal marker counts, never a tool result or a user line that quotes "Goal set:"
+cfix claude-quoted-marker "$(uid 5)"; cfix claude-localcmd-active "$(uid 6)"; cfix claude-localcmd-cleared "$(uid 7)"
+addlane cE claude worker "$(uid 5)" %901 '{"mode":"prompt"}'; addlane cF claude worker "$(uid 6)" %901; addlane cG claude worker "$(uid 7)" %901
+eq "claude prompt lane whose tool result quotes Goal set: -> none" none "$(field cE goalState)"
+eq "claude /goal command output (local-command-stdout) -> active" active "$(field cF goalState)"
+eq "claude Goal cleared command output -> stopped (a quoted Goal set: after it changes nothing)" stopped "$(field cG goalState)"
 eq "codex complete -> achieved" achieved "$(field xA goalState)"
 eq "codex active"     active   "$(field xB goalState)"
 eq "codex paused -> stopped" stopped "$(field xC goalState)"
@@ -156,6 +182,16 @@ eq "opencode complete -> achieved" achieved "$(field oa goalState)"
 eq "opencode active"  active   "$(field ob goalState)"
 eq "opencode paused -> stopped" stopped "$(field oc goalState)"
 eq "opencode no goal -> none" none "$(field od goalState)"
+# issue #125: the plugin writes no session metadata; the title's leading icon is the goal state (the proof's rule)
+for s in ti td tp tb tn oe tm old; do addlane "t$s" opencode worker "ses_$s" %901 "{\"port\":$OCPORT}"; done
+eq "opencode title play icon, null metadata -> active" active "$(field tti goalState)"
+eq "opencode title check icon -> achieved" achieved "$(field ttd goalState)"
+eq "opencode title pause icon (paused) -> stopped" stopped "$(field ttp goalState)"
+eq "opencode title blocked icon (blocked) -> stopped" stopped "$(field ttb goalState)"
+eq "opencode plain title, null metadata -> none" none "$(field ttn goalState)"
+eq "opencode metadata completed (the plugin's word) -> achieved" achieved "$(field toe goalState)"
+eq "opencode icon not at the start -> none" none "$(field ttm goalState)"
+eq "opencode session outside the /session list, title play icon -> active (GET /session/<id>)" active "$(field told goalState)"
 kfix kiro-goal-achieved sess_ka >/dev/null; kfix kiro-goal-active sess_kb >/dev/null; kfix kiro-goal-failed sess_kc >/dev/null
 kfix kiro-none sess_kd nosession >/dev/null
 touch -t 202601020000 "$KIRO_HOME"/sessions/*/sess_kd/messages.jsonl
@@ -340,6 +376,30 @@ out=$("$LC" park opk 2>&1); rc=$?
 eq "opencode park exits 0 after the summary message completes" 0 "$rc"
 eq "opencode lane parked" parked "$(jq -r .opk.status "$FLEET_STATE/roster.json")"
 t "opencode park says it compacted" has "$out" "OK compacted opk"
+# issue #125: park records the goal state the plugin shows (title icon), not none
+pane=$(mkwin opt)
+addlane opt opencode worker ses_ti "$pane" "{\"port\":$OCPORT}"
+out=$("$LC" park opt --no-compact 2>&1); rc=$?
+eq "opencode park (title play icon) exits 0" 0 "$rc"
+eq "opencode park writes the real goal state (active) into the roster" active "$(jq -r .opt.goalState "$FLEET_STATE/roster.json")"
+t "opencode park prints goal=active" has "$out" "goal=active"
+# issue #125: a park whose lane could not be reopened (no opencode binary) fails before it stops anything
+PB=$T/pathbin; mkdir -p "$PB" "$T/nohome"
+for b in tmux jq python3 curl; do ln -sf "$(command -v "$b")" "$PB/$b"; done
+nb_path=$PB:/usr/bin:/bin
+t "control: the scrubbed PATH has no opencode" env PATH="$nb_path" bash -c '! command -v opencode'
+pane=$(mkwin onb)
+addlane onb opencode worker ses_ti "$pane" "{\"port\":$OCPORT}"
+out=$(env -u FLEET_OPENCODE_BIN HOME="$T/nohome" PATH="$nb_path" "$LC" park onb --no-compact 2>&1); rc=$?
+neq "park with no opencode binary exits nonzero" 0 "$rc"
+t "park with no opencode binary names the binary" has "$out" "opencode binary not found"
+t "park with no opencode binary leaves the pane alive" bash -c 'tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx -- "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
+neq "park with no opencode binary leaves the lane unparked" parked "$(jq -r .onb.status "$FLEET_STATE/roster.json")"
+# the standard install dir (~/.opencode/bin, the official installer's) is found without PATH or FLEET_OPENCODE_BIN
+mkdir -p "$T/ochome/.opencode/bin"; cp "$HERE/stubs/opencode" "$T/ochome/.opencode/bin/opencode"
+out=$(env -u FLEET_OPENCODE_BIN HOME="$T/ochome" PATH="$nb_path" "$LC" park onb --no-compact 2>&1); rc=$?
+eq "park finds opencode in ~/.opencode/bin off PATH" 0 "$rc"
+eq "the recorded resume command uses the resolved binary" "$T/ochome/.opencode/bin/opencode -s ses_ti $W" "$(jq -r .onb.resume "$FLEET_STATE/roster.json")"
 # kiro: tombstone(kind=summarization) in messages.jsonl
 KD=$(kfix kiro-goal-achieved sess_kpk); KF=$KD/messages.jsonl
 before_n=$(grep -c tombstone "$KF")
@@ -353,7 +413,7 @@ t "kiro park says it compacted" has "$out" "OK compacted kpk"
 eq "kiro lane parked" parked "$(jq -r .kpk.status "$FLEET_STATE/roster.json")"
 t "kiro park records compactedAt" test -n "$(jq -r '.kpk.compactedAt // empty' "$FLEET_STATE/roster.json")"
 t "kiro park records parkedAt" test -n "$(jq -r '.kpk.parkedAt // empty' "$FLEET_STATE/roster.json")"
-eq "kiro park records the resume command with --resume-id" "kiro-cli chat --agent-engine v3 --trust-all-tools --trust-workspace --resume-id sess_kpk" "$(jq -r .kpk.resume "$FLEET_STATE/roster.json")"
+eq "kiro park records the resume command with --resume-id" "$HERE/stubs/kiro chat --agent-engine v3 --trust-all-tools --trust-workspace --resume-id sess_kpk" "$(jq -r .kpk.resume "$FLEET_STATE/roster.json")"
 eq "kiro park records goalState" achieved "$(jq -r .kpk.goalState "$FLEET_STATE/roster.json")"
 t "kiro park killed the stub window" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
 # CONTROL: a kiro lane that never compacts must refuse to park
@@ -383,7 +443,7 @@ t "agy park typed /compact into the lane" grep -qx /compact "$AF.typed"
 eq "agy transcript gained exactly one compaction CHECKPOINT" 1 "$(grep -c 'Resuming from a compaction' "$AF")"
 t "agy park says it compacted" has "$out" "OK compacted apk"
 eq "agy lane parked" parked "$(jq -r .apk.status "$FLEET_STATE/roster.json")"
-eq "agy park records the resume command with --conversation" "agy --dangerously-skip-permissions --conversation $(uid 66)" "$(jq -r .apk.resume "$FLEET_STATE/roster.json")"
+eq "agy park records the resume command with --conversation" "$HERE/stubs/agy --dangerously-skip-permissions --conversation $(uid 66)" "$(jq -r .apk.resume "$FLEET_STATE/roster.json")"
 eq "agy park records goalState" achieved "$(jq -r .apk.goalState "$FLEET_STATE/roster.json")"
 t "agy park killed the stub window" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
 # CONTROL: an agy lane whose transcript only gains a typed /compact USER_INPUT (no CHECKPOINT) must refuse to park

@@ -158,6 +158,7 @@ while [ -L "$SELF" ]; do
 done
 BINDIR=$(cd "$(dirname "$SELF")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
+. "$ROOT/lib/fleet_cli_bin.sh"  # fleet_cli_bin: FLEET_<CLI>_BIN, PATH, then the standard install dirs (issue #125)
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
@@ -404,14 +405,8 @@ cmd_launch() {
 
   # binary
   local bin binvar
-  case $cli in
-    claude) binvar=${FLEET_CLAUDE_BIN:-claude} ;;
-    codex) binvar=${FLEET_CODEX_BIN:-codex} ;;
-    opencode) binvar=${FLEET_OPENCODE_BIN:-opencode} ;;
-    kiro) binvar=${FLEET_KIRO_BIN:-kiro-cli} ;;
-    agy) binvar=${FLEET_AGY_BIN:-agy} ;;
-  esac
-  bin=$(command -v "$binvar" 2>/dev/null || true)
+  binvar=$(fleet_cli_binvar "$cli")
+  bin=$(fleet_cli_bin "$cli" || true)
   if [ -z "$bin" ]; then
     [ "$dry" = 1 ] || die "$cli binary not found: $binvar (set FLEET_$(printf '%s' "$cli" | tr a-z A-Z)_BIN)"
     bin=$binvar

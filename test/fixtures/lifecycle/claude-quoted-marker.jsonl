@@ -1,0 +1,4 @@
+{"type":"user","timestamp":"2026-01-01T10:00:00.000Z","message":{"role":"user","content":"Read the launcher and explain the goal proof"}}
+{"type":"assistant","timestamp":"2026-01-01T10:00:30.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"grep -n 'Goal set' bin/fleet"}}]}}
+{"type":"user","timestamp":"2026-01-01T10:01:00.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"853:    poll 'grep -q \"Goal set:\" \"$f\"' \"$PROOF_T\""}]},"toolUseResult":{"stdout":"853:    poll 'grep -q \"Goal set:\" \"$f\"'"}}
+{"type":"user","timestamp":"2026-01-01T10:02:00.000Z","message":{"role":"user","content":"the launcher waits for Goal set: in the transcript, right?"}}

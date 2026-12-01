@@ -73,6 +73,9 @@ COMPACT_WAIT=${FLEET_COMPACT_WAIT:-600}
 export FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION FLEET_TMUX_SOCKET=$SOCKET
 export FLEET_CLAUDE_HOME=${FLEET_CLAUDE_HOME:-$HOME/.claude} CODEX_HOME=${CODEX_HOME:-$HOME/.codex}
 HERE=$(cd "$(dirname "$0")" && pwd -P)
+. "$HERE/../lib/fleet_cli_bin.sh"  # issue #125: FLEET_<CLI>_BIN, PATH, then the standard install dirs
+# the python helpers run `opencode export`: hand them the resolved binary, so a shell without it on PATH still works
+if [ -z "${FLEET_OPENCODE_BIN:-}" ] && _ocb=$(fleet_cli_bin opencode); then export FLEET_OPENCODE_BIN=$_ocb; fi
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
@@ -122,15 +125,17 @@ role_guard() { # verb
 }
 
 resume_cmd() { # name -> native command that resumes the lane's session
-  local cli sid dir
+  local cli sid dir b
   cli=$(roster_get "$1" cli); sid=$(roster_get "$1" session_id); dir=$(roster_get "$1" dir)
   [ -n "$sid" ] || return 0
+  # issue #125: the resolved binary path, so the command also runs from a shell without the CLI on PATH
+  b=$(fleet_cli_bin "$cli" || fleet_cli_binvar "$cli")
   case $cli in
-    claude) printf '%s --resume %s -n %s' "${FLEET_CLAUDE_BIN:-claude}" "$sid" "$1" ;;
-    codex) printf '%s resume %s' "${FLEET_CODEX_BIN:-codex}" "$sid" ;;
-    opencode) printf '%s -s %s %s' "${FLEET_OPENCODE_BIN:-opencode}" "$sid" "$dir" ;;
-    kiro) printf '%s chat --agent-engine v3 --trust-all-tools --trust-workspace --resume-id %s' "${FLEET_KIRO_BIN:-kiro-cli}" "$sid" ;;
-    agy) printf '%s --dangerously-skip-permissions --conversation %s' "${FLEET_AGY_BIN:-agy}" "$sid" ;;
+    claude) printf '%s --resume %s -n %s' "$b" "$sid" "$1" ;;
+    codex) printf '%s resume %s' "$b" "$sid" ;;
+    opencode) printf '%s -s %s %s' "$b" "$sid" "$dir" ;;
+    kiro) printf '%s chat --agent-engine v3 --trust-all-tools --trust-workspace --resume-id %s' "$b" "$sid" ;;
+    agy) printf '%s --dangerously-skip-permissions --conversation %s' "$b" "$sid" ;;
   esac
 }
 
@@ -240,12 +245,27 @@ def claude_goal(sid):
                 continue
             if r.get("type") == "assistant":
                 continue
-            txt = "\n".join(strings(r))
-            if "Goal set:" in txt:
+            txt = claude_marker(r)
+            if txt is None:
+                continue
+            if txt.startswith("Goal set:"):
                 state = "active"
-            elif re.search(r"Goal (cleared|paused)", txt) and state != "none":
+            elif re.match(r"Goal (cleared|paused)", txt) and state != "none":
                 state, since = "stopped", (ts or mt)
     return state, since or mt
+
+
+def claude_marker(r):
+    """The text a goal marker can start: a system row's content, or /goal's command output in a user row.
+    Issue #125: never a tool result or a chat line, which may quote "Goal set:" (a lane reading kit source did)."""
+    if r.get("type") == "system":
+        c = r.get("content")
+        return c.strip() if isinstance(c, str) else None
+    m = r.get("message")
+    c = m.get("content") if r.get("type") == "user" and isinstance(m, dict) else None
+    if isinstance(c, str) and c.lstrip().startswith("<local-command-stdout>"):
+        return c.lstrip()[len("<local-command-stdout>"):].strip()
+    return None
 
 
 def codex_goal(sid):
@@ -272,22 +292,47 @@ def http_json(url, timeout=3):
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
-def opencode_goal(e):
-    port, sid = e.get("port"), e.get("session_id")
-    if not port or not sid:
-        return None
+# issue #125: the goal plugin's session-title icons (play, check, pause, no-entry), the state it shows in the TUI.
+# The plugin's session metadata is dropped by OpenCode (null on real lanes), so the icon comes first, as in the
+# launch proof (proof_opencode in bin/fleet).
+OC_TITLE_ICONS = (("\u25b6", "active"), ("\u2713", "achieved"), ("\u23f8", "stopped"), ("\u26d4", "stopped"))
+
+
+def opencode_session(port, sid):
+    """The session object: GET /session/<id> first (the /session list holds only the newest 100), then the list."""
+    try:
+        s = http_json("http://127.0.0.1:%s/session/%s" % (port, sid))
+        if isinstance(s, dict) and s.get("id") == sid:
+            return s
+    except Exception:
+        pass
     try:
         data = http_json("http://127.0.0.1:%s/session" % port)
     except Exception:
         return None
     for s in data if isinstance(data, list) else []:
-        if s.get("id") == sid:
-            g = ((s.get("metadata") or {}).get("goal") or {}).get("state")
-            if not g:
-                return "none", 0
-            state = "active" if g == "active" else ("achieved" if g in ("complete", "achieved") else "stopped")
-            return state, to_epoch((s.get("time") or {}).get("updated"))
+        if isinstance(s, dict) and s.get("id") == sid:
+            return s
     return None
+
+
+def opencode_goal(e):
+    port, sid = e.get("port"), e.get("session_id")
+    if not port or not sid:
+        return None
+    s = opencode_session(port, sid)
+    if s is None:
+        return None
+    since = to_epoch((s.get("time") or {}).get("updated"))
+    title = s.get("title") if isinstance(s.get("title"), str) else ""
+    for icon, state in OC_TITLE_ICONS:
+        if title.startswith(icon):
+            return state, since
+    g = (((s.get("metadata") or {}).get("goal") or {}) if isinstance(s.get("metadata"), dict) else {}).get("state")
+    if not g:
+        return "none", 0
+    state = "active" if g == "active" else ("achieved" if g in ("complete", "completed", "achieved") else "stopped")
+    return state, since
 
 
 def kiro_dir(sid):
@@ -1272,6 +1317,11 @@ cmd_park() {
     [ -z "$prl" ] || die "$name owns pr-loop ${prl#* } whose PR waits on us; not parked (fleet park $name --force parks it anyway)"
   fi
   pane=$(roster_get "$name" pane); cli=$(roster_get "$name" cli); pid=$(roster_get "$name" pid)
+  # issue #125: a lane is only stopped if it can be reopened. Check the CLI binary resolves first, so a shell without
+  # it (no PATH entry, no FLEET_<CLI>_BIN) fails here with nothing changed, never after the lane is down
+  if pane_alive "$pane" && [ -n "$cli" ] && ! fleet_cli_bin "$cli" >/dev/null; then
+    die "$cli binary not found: $(fleet_cli_binvar "$cli") (set FLEET_$(printf '%s' "$cli" | tr a-z A-Z)_BIN); $name not parked, since fleet reopen could not start it again"
+  fi
   facts=$(pyh facts "$name")
   gs=$(printf '%s' "$facts" | jq -r .goalState); last=$(printf '%s' "$facts" | jq -r .lastActive)
   if pane_alive "$pane" && [ "$compact" = 1 ]; then

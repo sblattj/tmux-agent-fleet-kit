@@ -22,7 +22,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_HUMAN | `the human` | who answers DECIDE calls |
 | FLEET_DECIDE / FLEET_ROUTE | `DECIDE` / `ROUTE` | desk lane names; a send to the retired `DECISIONS` / `ORCHESTRATOR` goes to `DECIDE` / `ROUTE` when the roster has the new desk and no lane under the old name |
 | FLEET_NAME | set by the launcher inside each window | the lane's own name (fleet_mesh.py reads it as the sender) |
-| FLEET_CLAUDE_BIN / FLEET_CODEX_BIN / FLEET_OPENCODE_BIN | `claude` / `codex` / `opencode` on PATH | binaries (tests point them at stubs) |
+| FLEET_CLAUDE_BIN / FLEET_CODEX_BIN / FLEET_OPENCODE_BIN | `claude` / `codex` / `opencode` on PATH | binaries (tests point them at stubs). Resolution (`lib/fleet_cli_bin.sh`, all five CLIs): the variable (a name or a path), then PATH, then, for a bare name only, `~/.<cli>/bin/<name>` and `~/.local/bin/<name>`. Park refuses a live lane whose binary does not resolve (exit 1, nothing changed) and records the resolved absolute path in `resume` (issue #125) |
 | FLEET_KIRO_BIN | `kiro-cli` | Kiro binary (tests point it at a stub) |
 | KIRO_HOME | `~/.kiro` | Kiro's global dir (sessions, leases, agents, settings, steering); passed to kiro lanes when set; read by install/kiro.sh and bin/fleet-lifecycle |
 | FLEET_KIRO_GOAL_MAX | `20` | kiro goal mode rewrites `/goal ` to `/goal --max N `; positive integer (Kiro's own default is 5, DOC) |
@@ -779,11 +779,17 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`
-  (`active|stopped|achieved|none`), `goalStoppedAt`, `lastActive` (epoch secs), `summary`, `openItems`, `resume`.
+  (`active|stopped|achieved|none`, read from the lane's CLI at park time; `mode` stays the launch mode and is kept
+  across resumes, so a prompt-mode lane can hold any `goalState`), `goalStoppedAt`, `lastActive` (epoch secs), `summary`, `openItems`, `resume`.
 - Goal state per CLI: claude = transcript jsonl records `{"type":"attachment","attachment":{"type":"goal_status","met":bool,...}}`
-  (PROVEN on 2.1.327): last one `met:true` -> achieved; a `Goal set:` line with no later met:true -> active, unless a
-  later `Goal cleared` / `Goal paused` text appears -> stopped (those two strings are from the docs, UNVERIFIED in jsonl); codex = `thread_goals.status` (active -> active; complete -> achieved; else stopped);
-  opencode = `GET /session` `.metadata.goal.state` (active -> active; complete|achieved -> achieved; else stopped);
+  (PROVEN on 2.1.327): last one `met:true` -> achieved; a `Goal set:` marker with no later met:true -> active, unless a
+  later `Goal cleared` / `Goal paused` marker appears -> stopped (those two strings are from the docs, UNVERIFIED in jsonl).
+  A marker is a `system` row's content or a user row whose string content starts with `<local-command-stdout>`; the
+  same text quoted in a tool result or chat is ignored (issue #125); codex = `thread_goals.status` (active -> active; complete -> achieved; else stopped);
+  opencode = `GET /session/<id>` (falling back to the `GET /session` list): the title's leading icon first, the same
+  rule as the launch proof (`▶` -> active, `✓` -> achieved, `⏸` / `⛔` -> stopped), else `.metadata.goal.state`
+  (active -> active; complete|completed|achieved -> achieved; other -> stopped); no icon and no metadata goal -> none.
+  The goal plugin's metadata write is dropped on real lanes (`metadata` null), so the title is the usual source (issue #125);
   kiro = the `goal` workflow markers in messages.jsonl (`_kiro/workflow/run_start` -> active; `run_complete` with status
   `completed` -> achieved; any other status -> stopped; a goal stopped at max iterations: UNVERIFIED, never observed);
   agy = `transcript_full.jsonl` rows: a `USER_INPUT` with `/goal is a [Slash Command]` metadata -> active; a later
