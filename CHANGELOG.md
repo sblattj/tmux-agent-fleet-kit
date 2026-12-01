@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.36.0 (2026-12-01)
 
 A DECIDE call now has a default TTL and shows its age everywhere, and a pick that would post on a PR re-checks the PR first. `fleet decisions ll` lists every open call in one table.
 
