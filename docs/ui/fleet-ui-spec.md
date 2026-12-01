@@ -124,7 +124,10 @@ T3 Code patterns used as reference only (no code or assets copied):
   `FLEET_UI_CLAUDE_PROJECTS` at a temp copy of `test/fixtures/ui/claude-projects/`, puts `test/stubs/tmux-ui` first on
   `PATH`, and drops every `FLEET_*`, `TMUX*` and `CLAUDE_CODE_*` variable (the hub refuses any `FLEET_ROLE`, so
   builder lanes, which run as workers, can still run it). `Hub()` starts `lib/fleet_ui.py serve --port 0` on that env
-  and gives `get(path)` and `post(path, body)` with the token.
+  and gives `get(path)` and `post(path, body)` with the token. It polls until `ui.url` holds a whole URL (port and
+  token), bounded at 90 s, so a hub started under heavy parallel load is waited for, not misread; the hub writes that
+  file atomically (temp file, then rename). A test that needs a built client sets `FLEET_UI_DIST` to a fake build in
+  its own temp dir, never the checkout's shared `ui/dist`.
 - The stub tmux answers `capture-pane` and `display-message` from `$FLEET_UI_TMUX_FIXTURE` (a JSON map of pane id to
   screen lines, size and cursor). It records `send-keys`, `set-buffer` and `paste-buffer` to `$FLEET_UI_TMUX_LOG`
   (JSON lines), and applies pasted or literal text to the pane's input row, so the box checks see it. `list-panes -a`

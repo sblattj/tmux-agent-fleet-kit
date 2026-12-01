@@ -3,7 +3,6 @@
 Builder lanes add their own test/test_ui_<area>.py. Every check runs on the fixture state (test/ui_harness.py), never
 the live fleet. Run: python3 -m unittest test.test_ui_app -v"""
 import os
-import shutil
 import subprocess
 import sys
 import unittest
@@ -51,7 +50,7 @@ class TestApi(UiCase):
     def test_bad_json_is_400(self):
         with self.hub() as h:
             import http.client
-            c = http.client.HTTPConnection(h.host, h.port, timeout=5)
+            c = http.client.HTTPConnection(h.host, h.port, timeout=60)
             c.request("POST", "/api/v1/tell", body=b"{nope", headers={
                 "Host": "%s:%d" % (h.host, h.port), "X-Fleet-Token": h.token, "Content-Length": "5"})
             r = c.getresponse()
@@ -67,20 +66,16 @@ class TestApi(UiCase):
 class TestApp(UiCase):
     def setUp(self):
         UiCase.setUp(self)
-        import fleet_ui
-        self.dist = fleet_ui.UI_DIST
-        self.made = not os.path.exists(self.dist)
-        if self.made:  # a fake build, so this test never needs bun
-            os.makedirs(os.path.join(self.dist, "assets"))
-            with open(os.path.join(self.dist, "index.html"), "w") as f:
-                f.write('<!doctype html><html><head><title>Fleet UI</title></head><body></body></html>')
-            with open(os.path.join(self.dist, "assets", "app.js"), "w") as f:
-                f.write("console.log(1)")
-
-    def tearDown(self):
-        if self.made:
-            shutil.rmtree(self.dist, ignore_errors=True)
-        UiCase.tearDown(self)
+        # A fake build in this test's own temp dir (FLEET_UI_DIST), so the test never needs bun and never writes the
+        # checkout's shared ui/dist, which another run (or test_ui_e2e) may be reading at the same time.
+        self.dist = os.path.join(self.tmp, "dist")
+        os.makedirs(os.path.join(self.dist, "assets"))
+        with open(os.path.join(self.dist, "index.html"), "w") as f:
+            f.write('<!doctype html><html><head><title>Fleet UI</title></head><body></body></html>')
+        with open(os.path.join(self.dist, "assets", "app.js"), "w") as f:
+            f.write("console.log(1)")
+        self.env["FLEET_UI_DIST"] = self.dist
+        os.environ["FLEET_UI_DIST"] = self.dist
 
     def test_index_injects_token_and_assets_need_none(self):
         with self.hub() as h:
@@ -161,12 +156,23 @@ class TestCli(UiCase):
     def test_bare_fleet_ui_refuses_lane_roles_and_opens_for_the_human(self):
         env = dict(self.env, FLEET_ROLE="worker")
         p = subprocess.run([os.path.join(ROOT, "bin", "fleet"), "ui"], env=env, capture_output=True, text=True,
-                           timeout=30)
+                           timeout=120)
         self.assertEqual(p.returncode, 4, p.stderr)
+        # `open` starts the hub on the configured port (default 7343, shared with the human's hub and every other
+        # run of this test): give this run its own free one, the way test_app.py does.
+        import json
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        with open(os.path.join(self.state, "app.json"), "w") as f:
+            json.dump({"ports": {"ui": port}}, f)
         p = subprocess.run([sys.executable, os.path.join(LIB, "fleet_ui.py"), "open", "--browser"], env=self.env,
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=120)
         try:
-            self.assertEqual(p.returncode, 0, p.stderr)
+            log = os.path.join(self.state, "ui-serve.log")  # the hub's own error, before tearDown deletes it
+            hub_log = open(log, encoding="utf-8", errors="replace").read()[-2000:] if os.path.exists(log) else ""
+            self.assertEqual(p.returncode, 0, p.stderr + hub_log)
             self.assertIn("OK fleet ui", p.stdout)
         finally:
             import signal

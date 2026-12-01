@@ -40,6 +40,26 @@ def clean_env(extra=None):
     return env
 
 
+HUB_START_SECS = 90  # a bound on the poll below, not a wait: a quiet machine starts the hub in well under 1 s
+
+
+def _read_hub_url(urlfile):
+    """(url, host, port, token) once the hub's URL file holds a whole URL, else None."""
+    import urllib.parse
+    try:
+        with open(urlfile) as f:
+            url = f.read().strip()
+    except OSError:
+        return None
+    u = urllib.parse.urlsplit(url)
+    token = (urllib.parse.parse_qs(u.query).get("t") or [""])[0]
+    try:
+        port = u.port
+    except ValueError:
+        return None
+    return (url, u.hostname, port, token) if u.hostname and port and token else None
+
+
 class Hub(object):
     def __init__(self, env, state):
         self.env, self.state = env, state
@@ -47,19 +67,21 @@ class Hub(object):
     def __enter__(self):
         self.proc = subprocess.Popen([sys.executable, os.path.join(LIB, "fleet_ui.py"), "serve", "--port", "0"],
                                      env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # Poll until the URL file parses (port and token), bounded: under parallel load the hub can take many
+        # seconds to start, and a file that merely exists may not hold the URL yet.
         urlfile = os.path.join(self.state, "ui.url")
-        end = time.time() + 10
-        while time.time() < end and not os.path.exists(urlfile):
+        end = time.time() + HUB_START_SECS
+        while True:
+            got = _read_hub_url(urlfile)
+            if got:
+                break
             if self.proc.poll() is not None:
                 raise RuntimeError("hub exited: %s" % self.proc.stderr.read().decode())
+            if time.time() > end:
+                self.__exit__()
+                raise RuntimeError("hub wrote no URL to %s within %ds" % (urlfile, HUB_START_SECS))
             time.sleep(0.05)
-        with open(urlfile) as f:
-            url = f.read().strip()
-        import urllib.parse
-        u = urllib.parse.urlsplit(url)
-        self.host, self.port = u.hostname, u.port
-        self.token = urllib.parse.parse_qs(u.query)["t"][0]
-        self.url = url
+        self.url, self.host, self.port, self.token = got
         return self
 
     def __exit__(self, *a):
@@ -72,7 +94,7 @@ class Hub(object):
         self.proc.stderr.close()
 
     def request(self, method, path, body=None, headers=None, token=True):
-        c = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        c = http.client.HTTPConnection(self.host, self.port, timeout=60)  # a hang guard; loaded hubs are slow
         h = {"Host": "%s:%d" % (self.host, self.port)}
         if token:
             h["X-Fleet-Token"] = self.token

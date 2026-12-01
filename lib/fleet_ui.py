@@ -55,7 +55,7 @@ import fleet_mesh as mesh  # noqa: E402
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 KIT = os.path.dirname(HERE)
 UI_DIR = os.path.join(KIT, "ui")
-UI_DIST = os.path.join(UI_DIR, "dist")
+UI_DIST = os.environ.get("FLEET_UI_DIST") or os.path.join(UI_DIR, "dist")  # a test points the hub at its own build
 APP_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
            "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
 STATIC_TYPES = {".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png",
@@ -428,9 +428,11 @@ def serve(port, bind, open_page, tab=None, out=sys.stdout):
     signal.signal(signal.SIGTERM, _term)
     urlfile = _state(URL_FILE)
     os.makedirs(os.path.dirname(urlfile), exist_ok=True)
-    fd_ = os.open(urlfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = "%s.%d.tmp" % (urlfile, os.getpid())  # write then rename: a reader never sees a half-written file
+    fd_ = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd_, "w") as f:
         f.write(url + "\n")
+    os.replace(tmp, urlfile)
     stop = threading.Event()
     try:  # everything after the URL file is written runs inside this, so any SIGTERM removes the file
         out.write(banner(url, tab))
@@ -486,21 +488,36 @@ def app_path():
 
 
 def ensure_hub(timeout=10.0):
-    """The hub URL: the running one, else start `fleet ui serve` detached and wait for it to answer."""
+    """The hub URL: the running one, else start `fleet ui serve` detached and wait for it to answer. A hub that exits
+    (its port taken, say) fails at once with its own last log line, not after the whole wait."""
     import time
     url = read_url()
     if alive(url):
         return url
-    log = open(_state("ui-serve.log"), "ab")
-    subprocess.Popen([sys.executable, os.path.realpath(__file__), "serve"], stdout=log, stderr=log,
-                     stdin=subprocess.DEVNULL, start_new_session=True)
+    logpath = _state("ui-serve.log")
+    log = open(logpath, "ab")
+    proc = subprocess.Popen([sys.executable, os.path.realpath(__file__), "serve"], stdout=log, stderr=log,
+                            stdin=subprocess.DEVNULL, start_new_session=True)
+    log.close()
     end = time.time() + timeout
     while time.time() < end:
         url = read_url()
         if alive(url):
             return url
+        if proc.poll() is not None:
+            raise ValueError("the hub exited (%s); see %s" % (_last_line(logpath) or "rc %d" % proc.returncode,
+                                                             logpath))
         time.sleep(0.2)
-    raise ValueError("the hub did not answer within %ds; see %s" % (timeout, _state("ui-serve.log")))
+    raise ValueError("the hub did not answer within %ds; see %s" % (timeout, logpath))
+
+
+def _last_line(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+    except OSError:
+        return ""
+    return lines[-1] if lines else ""
 
 
 def app_url(base):
