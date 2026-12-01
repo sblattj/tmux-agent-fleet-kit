@@ -1411,7 +1411,14 @@ cmd_reopen() {
   need jq
   has_lane "$name" || die "no lane named $name in the roster"
   status=$(roster_get "$name" status)
-  case ${status:-live} in parked|done) ;; *) die "lane $name is ${status:-live}, only parked or done lanes reopen" ;; esac
+  # issue #129: fleet stop kills the pane but leaves the row live; a live row whose pane is gone is a stopped lane
+  case ${status:-live} in
+    parked|done) ;;
+    live)
+      pane_alive "$(roster_get "$name" pane)" && die "lane $name is live (its pane is alive), only parked, done or stopped lanes reopen"
+      flog "$name reopen of a stopped lane (status live, pane gone)" ;;
+    *) die "lane $name is $status, only parked, done or stopped lanes reopen" ;;
+  esac
   cli=$(roster_get "$name" cli); role=$(roster_get "$name" role); role=${role:-worker}
   dir=$(roster_get "$name" dir); sid=$(roster_get "$name" session_id)
   model=$(roster_get "$name" model)

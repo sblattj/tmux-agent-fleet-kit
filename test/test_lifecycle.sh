@@ -530,7 +530,9 @@ cfix claude-achieved "$(uid 51)"
 addlane rc claude worker "$(uid 51)" %901 '{"status":"parked"}'
 addlane rx codex route cx-r %901 '{"status":"parked"}'
 addlane ro opencode worker ses_oa %901 '{"status":"done","model":null}'
-addlane rl claude worker "$(uid 51)" %901 '{"status":"live"}'
+rlpane=$(mkwin rl)   # a live pane: reopen must refuse it
+addlane rl claude worker "$(uid 51)" "$rlpane" '{"status":"live"}'
+addlane rs claude worker "$(uid 51)" %999 '{"status":"live"}'   # issue #129: fleet stop left the row live, pane gone
 "$LC" reopen rc >/dev/null 2>&1
 eq "reopen claude runs fleet launch ... resume <id>" "launch --cli claude --model opus --role worker --dir $W --keep-tools all rc resume $(uid 51)" "$(tail -1 "$T/fake.log")"
 # issue #4: the --env set of the lane's last launch record is passed again on reopen, resume and --fresh
@@ -558,6 +560,15 @@ eq "reopen flips the roster status to live" live "$(jq -r .rc.status "$FLEET_STA
 n=$(wc -l < "$T/fake.log" | tr -d ' ')
 out=$("$LC" reopen rl 2>&1); rc=$?
 t "reopen refuses a live lane and launches nothing" bash -c '[ "$1" != 0 ] && [ "$2" = "$3" ]' _ "$rc" "$n" "$(wc -l < "$T/fake.log" | tr -d ' ')"
+t "#129 the refusal names a live pane" bash -c 'printf "%s" "$1" | grep -q "its pane is alive"' _ "$out"
+out=$("$LC" reopen rs 2>&1); rc=$?
+eq "#129 reopen of a stopped lane (live row, pane gone) exits 0" 0 "$rc"
+eq "#129 reopen of a stopped lane resumes its session id" "launch --cli claude --model opus --role worker --dir $W --keep-tools all rs resume $(uid 51)" "$(tail -1 "$T/fake.log")"
+eq "#129 reopen of a stopped lane keeps the row live" live "$(jq -r .rs.status "$FLEET_STATE/roster.json")"
+addlane ry claude worker "$(uid 51)" %999 '{"status":"archived"}'
+n=$(wc -l < "$T/fake.log" | tr -d ' ')
+out=$("$LC" reopen ry 2>&1); rc=$?
+t "#129 an archived lane is still refused" bash -c '[ "$1" != 0 ] && [ "$2" = "$3" ]' _ "$rc" "$n" "$(wc -l < "$T/fake.log" | tr -d ' ')"
 # issue #64: a message-driven reopen (--for-message) works for any sender role while a fresh message waits unread;
 # a manual reopen stays ROUTE-only, and the launch it runs never carries the sender's role
 printf '%s\n' '#!/usr/bin/env bash' "printf '%s role=%s\\n' \"\$*\" \"\${FLEET_ROLE:-}\" >> '$T/fake.log'" > "$T/fakefleet"
