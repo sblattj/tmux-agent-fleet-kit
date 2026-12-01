@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.47.0 (2026-12-01)
+
+### Changed
+
+- WATCH no longer starts watching repos on its own. The #149 ranking is now only a SUGGESTION (`$FLEET_STATE/watch/suggested.json`). A `github` source with `"repos": "accepted"` (or `"active"`, kept as an alias) polls only the ACCEPTED list (`watch/accepted-repos.json`), and only the human writes that list. With nothing accepted, the source makes no GitHub call at all and maps no webhook. Its notifications are limited to accepted repos. A literal `"repos": [...]` list is polled as written. Upgrading: the old `watch/active-repos.json` becomes the first suggestion, and nothing is polled until it is accepted. (#166)
+- When the suggestion differs from the accepted list, the scheduled `fleet watch run` loop opens one DECIDE call: "Update the watched repos? +a -b". The options are accept all, pick (type `+owner/repo -owner/repo`) and keep as is.
+  - Only one call is open at a time.
+  - An answered difference is not asked again until the suggestion moves. That includes the part a pick did not take.
+  - Cost mode holds the ask, and WATCH auto off holds both the ask and the apply.
+  - Only the human's answer copies repos over: `fleet decisions pick` or the UI, or the desk's own answer. Each change is logged in `watch/repos-log.jsonl`.
+  - For a private account, the call and the log show counts only. (#166)
+- Problem probes start only during an active whosaid call. On the stream, that means between `call_started` and `call_ended`. Otherwise a live transcript has to be still growing with no `ended` in its meta. A `fleet listen` replay never counts. (#166)
+
+### Added
+
+- `fleet watch repos suggested|accepted|accept|drop|ask`. `accept` and `drop` refuse agent roles. `accepted` also shows the open ask and the problem-probe repos. (#166)
+- Restart needed: `fleet watch run` (the WATCH poll loop), `fleet listen`, any running `fleet watch webhook serve`, and the WATCH desk for its role text. Until they restart, the old code keeps polling the derived list. (#166)
+
 ## v0.46.3 (2026-12-01)
 
 ### Fixed
