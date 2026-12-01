@@ -31,6 +31,9 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_WAKE_BACKOFF | `2` | first retry gap of a deferred wake, in seconds; doubles, capped at 30 |
 | FLEET_WAKE_QUIET | `3` | a pane that got keys from an attached client this many seconds ago counts as busy; `0` turns the check off |
 | FLEET_NO_TYPE_ROLES | `decide` | roles (comma or space separated, roster `role`) whose pane never gets typed keys: native `SendMessage` or a tmux notice only (issue #34); empty allows typing everywhere |
+| FLEET_DECIDE_UNREAD_MIN | `10` | minutes an ask may sit unread in a no-type lane's inbox before `fleet tick` prints `WARN unread: ...` and ROUTE gets one `DECIDE-UNREAD` line (issue #119); fractions allowed |
+| FLEET_REWAKE_MAX | `82800` | seconds DECIDE's inbox doorbell (`fleet_mesh.py rewake`) waits before one quiet re-arm wake; under its hook `timeout` (86400), since a timed-out hook dies silently (issue #119) |
+| FLEET_TICK_NO_UNREAD | unset | `1`: `fleet tick` skips the unread alarm |
 | FLEET_NATIVE_GRACE | `120` | seconds a Claude to Claude `peer_send` waits for the sender's `SendMessage` before the typed fallback |
 | FLEET_NATIVE | `1` | `0` turns the Claude to Claude native route off (every Claude target gets the guarded typed wake) |
 | FLEET_WAKE_SPAWN | `1` | `0` never starts a detached waker (unit tests); a busy pane then just keeps its unread message |
@@ -417,6 +420,23 @@ still goes native: the result tells the sender that its `SendMessage` is the onl
 SendMessage linked, the waker leaves the notice below instead of the typed fallback. Every other path (CLI `fleet
 send`, Codex or OpenCode senders, engine rewakes) leaves that notice at once and returns `typed wake deferred (role
 decide never gets typed keys ...)`. The inbox line is written first either way.
+**The no-type doorbell and alarm (issue #119).** Those notices reached a human only if they looked at tmux, so an idle
+DECIDE never read WATCH's `fleet send` lines. `roles/decide.claude.json` runs `fleet_mesh.py rewake` (name from
+`FLEET_NAME`) as a SessionStart and a Stop hook with `asyncRewake: true` and `timeout: 86400`. It waits while the desk
+is idle; when an inbox line needs a wake (unread past `max(cursor, woken)`, not self-sent, not delivered natively,
+outside the native grace) it records the wake (`wake/<name>.woken`) and exits 2 with `[fleet] DECIDE has N unread inbox
+message(s), latest from X. Run peer_inbox ...`, which Claude Code shows as a system reminder and answers with a turn.
+No keys are typed, and half-typed input stays put (PROVEN 2.1.332 in an interactive session; Claude Code kills a hook
+at its timeout with no wake, so before `FLEET_REWAKE_MAX` it exits 2 once with a `re-arm` line that needs no action).
+`wake/<name>.rewake.pid` names the live waiter; a newer one (the next Stop) takes over and the old one exits 0. A headless run (`CLAUDE_CODE_ENTRYPOINT` starting `sdk`,
+as under `claude -p`) exits 0 at once: a waiter would hold the run open. Any
+error exits 0 (fail open: a broken doorbell must not burn turns). The Codex DECIDE role file has no such hook.
+The alarm does not depend on the desk's session (a desk started before v0.19.1 lacks the hook until resumed): every
+delivery to a no-type lane starts a detached `fleet_mesh.py unread-watch <name>` (one per lane, flock), which sleeps
+until the oldest unread ask (same filter, against the read cursor) passes `FLEET_DECIDE_UNREAD_MIN` minutes and then
+sends ROUTE `DECIDE-UNREAD DECIDE has N unread ask(s), oldest Xm (from F); ...` from `fleet`, once per oldest line
+(`wake/<name>.unread-alerted`). `fleet tick` runs `fleet_mesh.py unread-tick`: the same check for every live no-type
+lane, a `WARN unread: ...` line, and the same once-only ROUTE message.
 A line that already reached the lane natively (a `via: native` mirrored copy, or a `peer_send` line the mirror hook linked in `inbox/<name>.native`) counts as read: it is left out of the unread count, the wake count and any notice, and `peer_inbox` still returns it (issue #70). The notice shows once per unread count (`inbox/<name>.noticed`); reading the inbox clears it.
 
 **Typed wakes (claude, kiro, agy).** `type_wake()` never types into text a human is writing. Before typing:

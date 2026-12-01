@@ -37,6 +37,9 @@
 # dead, DECIDE missing); run fleet desks up` when a desk of deskA or deskB has a dead or missing pane. --json output is unchanged.
 # Then one `STALE mesh <lane> pid N: <why>` line per fleet-mesh server of this kit running older code than lib/fleet_mesh.py
 # on disk (issue #31; FLEET_TICK_NO_MESH_SCAN=1 skips the ps scan).
+# Then `WARN unread: DECIDE has N unread ask(s), oldest Xm (from F); over FLEET_DECIDE_UNREAD_MIN=10` per no-type lane
+# (FLEET_NO_TYPE_ROLES) whose oldest unread ask is past the limit; ROUTE also gets one DECIDE-UNREAD line per oldest
+# ask (issue #119; FLEET_TICK_NO_UNREAD=1 skips it).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
 # replaced by the four desks): `fleet forget` it; - = nothing. Only workers are parked: route/decide/watch/learn/auth/browse never are,
@@ -506,6 +509,20 @@ def stale_mesh_lines():
     return [ln for ln in out.splitlines() if ln.startswith("STALE mesh ")]
 
 
+def unread_lines():
+    """Issue #119: 'WARN unread: DECIDE has N unread ask(s), oldest Xm ...' per no-type lane (fleet_mesh.py unread-tick,
+    which also tells ROUTE once per oldest line). FLEET_TICK_NO_UNREAD=1 skips it."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or os.environ.get("FLEET_TICK_NO_UNREAD") == "1":
+        return []
+    try:
+        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_mesh.py"), "unread-tick"], capture_output=True,
+                             text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [ln for ln in out.splitlines() if ln.startswith("WARN unread: ")]
+
+
 _SIDES = None
 
 
@@ -670,6 +687,8 @@ def cmd_tick(args):
             print(dl)
         for ln in stale_mesh_lines():
             print(ln)
+        for ln in unread_lines():
+            print(ln)
         browse_sweep()
         print_chrome_tabs()
         return
@@ -688,6 +707,8 @@ def cmd_tick(args):
     if dl:
         print(dl)
     for ln in stale_mesh_lines():
+        print(ln)
+    for ln in unread_lines():
         print(ln)
     browse_sweep()
     print_chrome_tabs()

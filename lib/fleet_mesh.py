@@ -942,6 +942,187 @@ def wake_later(to):
         lk.close()
 
 
+# ---------------------------------------------------------------- the no-type desk's doorbell and its alarm (issue #119)
+#
+# DECIDE's pane never gets typed keys (#34), so a `fleet send` (WATCH's TASK-CANDIDATE lines, `fleet decisions
+# intake`) used to leave only a tmux notice, and an idle DECIDE never read them. Two fixes:
+#
+# 1. The doorbell: roles/decide.claude.json runs `fleet_mesh.py rewake` as a Claude Code SessionStart and Stop hook
+#    with `asyncRewake: true`. It waits in the background while DECIDE is idle; when a line needs a wake it exits 2,
+#    and Claude Code starts a turn with the hook's stderr as a system reminder. Nothing is typed into the pane, and
+#    text the human has half typed stays in the input box (PROVEN 2.1.332, an interactive session in tmux). A hook
+#    that reaches its `timeout` is killed silently (also proven), so the waiter re-arms itself with one quiet wake
+#    before REWAKE_MAX. A newer waiter for the same lane takes over (pid file); the older one exits 0. Any error exits
+#    0: a broken doorbell must not burn turns.
+# 2. The alarm: unread asks older than FLEET_DECIDE_UNREAD_MIN minutes (default 10) for a no-type lane are a
+#    `WARN unread` line in `fleet tick` and one `DECIDE-UNREAD` message to ROUTE per oldest line (a detached
+#    `unread-watch` started by deliver, plus tick). Lines the lane sent itself and lines that reached it by native
+#    SendMessage are not asks (#70).
+
+REWAKE_MAX = 82800  # seconds a rewake waiter waits before a quiet re-arm wake (its hook timeout is 86400)
+UNREAD_MIN = 10  # minutes an ask may sit unread in a no-type lane's inbox before ROUTE hears about it
+
+
+def _rewake_pid_path(to):
+    return os.path.join(state_dir(), "wake", "%s.rewake.pid" % to)
+
+
+def _rewake_owner(to):
+    try:
+        with open(_rewake_pid_path(to)) as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _rewake_lines(to):
+    """(need, wait, frm): like _wake_needed, minus lines the lane sent to itself."""
+    lines = _read_lines(_inbox_path(to))[max(read_cursor(to), _woken(to)):]
+    done, grace = _native_confirmed(to), _env_float("FLEET_NATIVE_GRACE", NATIVE_GRACE)
+    need, wait, frm = 0, False, None
+    for ln in lines:
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            rec = {}
+        if _delivered(rec, done) or rec.get("from") == to:
+            continue
+        if rec.get("native") == "pending" and time.time() - _parse_ts(rec.get("at")) < grace:
+            wait = True
+            continue
+        need += 1
+        frm = rec.get("from") or frm
+    return need, wait, frm
+
+
+def rewake(to):
+    """The asyncRewake hook body. Returns (exit code, stderr text): 2 wakes the session with the text, 0 is silent."""
+    if not to:
+        return 0, ""
+    _check_name(to)
+    me = os.getpid()
+    try:
+        _atomic_write(_rewake_pid_path(to), "%d\n" % me)
+    except OSError:
+        os.makedirs(os.path.dirname(_rewake_pid_path(to)), exist_ok=True)
+        _atomic_write(_rewake_pid_path(to), "%d\n" % me)
+    start, poll = time.time(), _env_float("FLEET_REWAKE_POLL", 2)
+    bound = _env_float("FLEET_REWAKE_MAX", REWAKE_MAX)
+    while True:
+        if _rewake_owner(to) != me:
+            return 0, ""  # a newer waiter took over
+        need, _wait, frm = _rewake_lines(to)
+        if need:
+            mark_woken(to)
+            log("rewake %s: %d unread, woke the session (no keys typed)" % (to, need))
+            return 2, ("[fleet] %s has %d unread inbox message(s), latest from %s. Run peer_inbox and handle them"
+                       " (TASK-CANDIDATE / FYI lines: `fleet decisions intake`)." % (to, need, frm or "?"))
+        if time.time() - start > bound:
+            log("rewake %s: re-arm after %ds" % (to, bound))
+            return 2, ("[fleet] inbox doorbell re-arm for %s: nothing new. No action needed; end the turn." % to)
+        time.sleep(poll)
+
+
+def unread_asks(to):
+    """Unread inbox records of `to` that are asks: not read (cursor), not delivered natively, not self-sent."""
+    done, out = _native_confirmed(to), []
+    for ln in _read_lines(_inbox_path(to))[read_cursor(to):]:
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if _delivered(rec, done) or rec.get("from") == to:
+            continue
+        out.append(rec)
+    return out
+
+
+def unread_limit():
+    return 60 * _env_float("FLEET_DECIDE_UNREAD_MIN", UNREAD_MIN)
+
+
+def stale_unread(to, at=None):
+    """(n, oldest record, age secs) when the oldest unread ask of `to` is older than the limit, else None."""
+    asks = unread_asks(to)
+    if not asks:
+        return None
+    oldest = min(asks, key=lambda r: _parse_ts(r.get("at")))
+    age = (time.time() if at is None else at) - _parse_ts(oldest.get("at"))
+    return (len(asks), oldest, age) if age >= unread_limit() else None
+
+
+def unread_line(to, st):
+    n, rec, age = st
+    return ("WARN unread: %s has %d unread ask(s), oldest %dm (from %s); over FLEET_DECIDE_UNREAD_MIN=%g"
+            % (to, n, age // 60, rec.get("from") or "?", unread_limit() / 60))
+
+
+def _alerted_path(to):
+    return os.path.join(state_dir(), "wake", "%s.unread-alerted" % to)
+
+
+def alert_unread(to, st=None):
+    """Send ROUTE one DECIDE-UNREAD line for the current oldest unread ask of `to` (once per oldest line id)."""
+    st = st or stale_unread(to)
+    if not st:
+        return None
+    oid = st[1].get("id") or st[1].get("at") or "?"
+    try:
+        with open(_alerted_path(to)) as f:
+            if f.read().strip() == oid:
+                return None
+    except OSError:
+        pass
+    route = live_name(os.environ.get("FLEET_ROUTE", "ROUTE"))
+    if route == to:
+        return None
+    os.makedirs(os.path.dirname(_alerted_path(to)), exist_ok=True)
+    _atomic_write(_alerted_path(to), oid + "\n")
+    text = ("DECIDE-UNREAD %s; it has not run peer_inbox. Tell the human to look at %s, or resume %s so it loads the"
+            " inbox doorbell hook (issue #119)." % (unread_line(to, st)[len("WARN unread: "):], to, to))
+    log("alert_unread %s -> %s: %s" % (to, route, oid))
+    return deliver("fleet", route, text)
+
+
+def spawn_unread_watch(to):
+    if os.environ.get("FLEET_WAKE_SPAWN", "1") == "0":
+        return False
+    try:
+        d = os.path.join(state_dir(), "log")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "unread-watch.log"), "a") as errf:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "unread-watch", to], stdin=subprocess.DEVNULL,
+                             stdout=errf, stderr=errf, start_new_session=True, close_fds=True)
+        return True
+    except OSError as e:
+        log("spawn_unread_watch %s failed: %s" % (to, e))
+        return False
+
+
+def unread_watch(to):
+    """Detached: wait until the oldest unread ask of `to` passes the limit, then alert ROUTE once; one per lane."""
+    _check_name(to)
+    path = os.path.join(state_dir(), "wake", "%s.unread.lock" % to)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lk = open(path, "a")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return "another unread-watch holds %s" % to
+    try:
+        while True:
+            asks = unread_asks(to)
+            if not asks:
+                return "nothing unread"
+            left = unread_limit() - (time.time() - min(_parse_ts(r.get("at")) for r in asks))
+            if left <= 0:
+                r = alert_unread(to)
+                return "alerted" if r else "already alerted"
+            time.sleep(min(max(left, 1), _env_float("FLEET_UNREAD_POLL", 30)))
+    finally:
+        lk.close()
+
+
 def fleet_bin():
     return os.environ.get("FLEET_BIN") or os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet")
@@ -985,6 +1166,8 @@ def deliver(frm, to, text, native_ok=False):
     if native:
         rec["native"] = "pending"
     _append_line(_inbox_path(to), json.dumps(rec))
+    if no_type(entry) and frm != to:  # issue #119: ROUTE hears when this ask sits unread past the limit
+        spawn_unread_watch(to)
     if native:
         spawn_waker(to)  # safety net: a typed wake after the grace, once the input is empty, if no SendMessage came
         log("deliver %s -> %s native pending (no typed wake)" % (frm, to))
@@ -2267,6 +2450,32 @@ def main(argv):
             payload = {}
         print(mirror(payload if isinstance(payload, dict) else {}))
         return 0
+    if cmd == "rewake":  # issue #119: asyncRewake hook (SessionStart, Stop) of a no-type desk; never fails loud
+        try:
+            sys.stdin.read()
+        except (OSError, ValueError):
+            pass
+        if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
+            return 0  # claude -p / SDK (entrypoint sdk-cli, ...): nobody to wake, and a waiter would hold the run open
+        try:
+            code, text = rewake(argv[2] if len(argv) > 2 else os.environ.get("FLEET_NAME", ""))
+        except Exception as e:  # fail open: a broken doorbell must not wake the session
+            log("rewake error: %s" % e)
+            return 0
+        if text:
+            sys.stderr.write(text + "\n")
+        return code
+    if cmd == "unread-watch" and len(argv) == 3:  # issue #119: detached alarm (spawn_unread_watch)
+        print(unread_watch(argv[2]))
+        return 0
+    if cmd == "unread-tick":  # issue #119 (fleet tick): a WARN unread line per no-type lane over the limit, ROUTE told once
+        for name, e in sorted(load_roster().items()):
+            if isinstance(e, dict) and no_type(e) and e.get("status") not in ("parked", "done"):
+                st = stale_unread(name)
+                if st:
+                    print(unread_line(name, st))
+                    alert_unread(name, st)
+        return 0
     if cmd == "wake-later" and len(argv) == 3:  # detached deferred waker (spawn_waker)
         print(wake_later(argv[2]))
         return 0
@@ -2295,7 +2504,7 @@ def main(argv):
         print(json.dumps(load_roster(), indent=2, sort_keys=True))
         return 0
     sys.stderr.write("usage: fleet_mesh.py serve | send <from> <to> <text> | inbox <name> | roster | mesh | mirror"
-                     " | wake-later <to> | pane-state <pane> | type <pane> <text> [cli] | stale | version"
+                     " | wake-later <to> | rewake [<name>] | unread-watch <to> | unread-tick | pane-state <pane> | type <pane> <text> [cli] | stale | version"
                      " | decision get|mark|append\n")
     return 2
 
