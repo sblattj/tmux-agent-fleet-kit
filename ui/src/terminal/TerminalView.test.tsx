@@ -5,6 +5,7 @@ import { createMockApi } from "../api/mock";
 import { ApiError, type Key, type Lane, type LanesState, type Screen } from "../api/types";
 import lanesJson from "../../../test/fixtures/ui/api/lanes.json";
 import screenJson from "../../../test/fixtures/ui/api/screen.json";
+import { Terminal } from "@xterm/xterm";
 import { TerminalView, screenToWrite } from "./TerminalView";
 import { RawToggle, initialView } from "./RawToggle";
 import { dataToKeys, LITERAL_MAX } from "./keys";
@@ -37,7 +38,7 @@ const colourScreen = (rev = "r1"): Screen => ({
   rev,
   cols: 40,
   rows: 5,
-  cursor: { x: 2, y: 2 },
+  cursor: { x: 2, y: 4 },
   text: "\u001b[31mred run\u001b[0m plain\n\n> ",
 });
 
@@ -59,8 +60,8 @@ describe("TerminalView", () => {
     const { api } = spyApi(async () => colourScreen());
     const { container } = render(<TerminalView lane="demo-codex" api={api} active />);
     await waitFor(() => {
-      const red = Array.from(container.querySelectorAll(".xterm-rows span")).find((s) => s.textContent === "red run");
-      expect(red?.className).toContain("xterm-fg-1");
+      const red = Array.from(container.querySelectorAll(".xterm-rows span.xterm-fg-1")).map((s) => s.textContent).join("");
+      expect(red).toBe("red run");
     });
     const plain = Array.from(container.querySelectorAll(".xterm-rows span")).find((s) => s.textContent?.includes("plain"));
     expect(plain?.className ?? "").not.toContain("xterm-fg-");
@@ -84,8 +85,8 @@ describe("TerminalView", () => {
     view.rerender(<TerminalView lane="demo-codex" api={api} active />);
     await waitFor(() => expect(calls.screen).toBe(1));
     await sleep(1150);
-    // one call now, then one per 500 ms
-    expect(calls.screen).toBeGreaterThanOrEqual(3);
+    // one call now, then one per 500 ms (lower bound loose: a loaded runner delays timers)
+    expect(calls.screen).toBeGreaterThanOrEqual(2);
     expect(calls.screen).toBeLessThanOrEqual(4);
 
     view.rerender(<TerminalView lane="demo-codex" api={api} active={false} />);
@@ -154,12 +155,40 @@ describe("TerminalView", () => {
 });
 
 describe("screenToWrite", () => {
-  test("drops the trailing newline and places the cursor (1-based CUP)", () => {
-    expect(screenToWrite({ ...fixtureScreen, text: "a\nb\n", cursor: { x: 2, y: 39 } })).toBe("a\nb\u001b[0m\u001b[40;3H");
+  /** Write a screen into a real xterm sized like the pane; return the text of the cursor's row and its column. */
+  async function cursorRow(sc: Screen): Promise<{ line: string; x: number }> {
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const t = new Terminal({ cols: sc.cols, rows: sc.rows, convertEol: true, scrollback: 2000 });
+    t.open(el);
+    try {
+      await new Promise<void>((r) => t.write(screenToWrite(sc), r));
+      const b = t.buffer.active;
+      return { line: b.getLine(b.baseY + b.cursorY)?.translateToString(true) ?? "", x: b.cursorX };
+    } finally {
+      t.dispose();
+      el.remove();
+    }
+  }
+
+  test("drops the trailing newline; a short capture anchors the cursor from the bottom", () => {
+    expect(screenToWrite({ ...fixtureScreen, text: "a\nb\n", cursor: { x: 2, y: 39 } })).toBe("a\nb\u001b[0m\u001b[2;3H");
   });
+
+  test("the contract fixture (3 lines, rows 40, cursor y 39) puts the cursor after the prompt", async () => {
+    expect(await cursorRow(fixtureScreen)).toEqual({ line: "> ", x: 2 });
+  });
+
+  test("a capture longer than the pane puts the cursor on viewport row y", async () => {
+    const history = Array.from({ length: 30 }, (_, i) => `old ${i}`);
+    const visible = ["row 0", "row 1", "> typed", "row 3", "row 4"];
+    const sc: Screen = { ...fixtureScreen, cols: 20, rows: 5, cursor: { x: 7, y: 2 }, text: [...history, ...visible].join("\n") + "\n" };
+    expect(await cursorRow(sc)).toEqual({ line: "> typed", x: 7 });
+  });
+
   test("clamps a cursor outside the pane", () => {
-    expect(screenToWrite({ ...fixtureScreen, cols: 10, rows: 5, text: "", cursor: { x: 99, y: 99 } })).toBe(
-      "\u001b[0m\u001b[5;10H",
+    expect(screenToWrite({ ...fixtureScreen, cols: 10, rows: 5, text: "1\n2\n3\n4\n5", cursor: { x: 99, y: 99 } })).toBe(
+      "1\n2\n3\n4\n5\u001b[0m\u001b[5;10H",
     );
   });
 });

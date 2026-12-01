@@ -16,13 +16,18 @@ export const SCREEN_POLL_MS = 500;
 /**
  * What to write into a freshly reset terminal for one /screen reply: the captured text without its trailing newline
  * (a trailing newline would scroll the last row away), then the cursor placed with CUP. The cursor is relative to
- * the pane's visible rows, which are the last `rows` lines of the capture, the same rows xterm's viewport shows.
+ * the pane's visible rows, and the capture ends on the pane's last row, so the cursor is anchored from the bottom:
+ * with at least `rows` lines that is xterm's viewport row y; a shorter capture (a stub or fixture pane) is drawn
+ * from the top, so the cursor row moves up by the missing lines.
  */
 export function screenToWrite(s: Screen): string {
   const text = s.text.endsWith("\n") ? s.text.slice(0, -1) : s.text;
-  const y = Math.max(0, Math.min(s.rows - 1, s.cursor.y));
+  const rows = Math.max(1, s.rows);
+  const y = Math.max(0, Math.min(rows - 1, s.cursor.y));
   const x = Math.max(0, Math.min(s.cols - 1, s.cursor.x));
-  return text + `\x1b[0m\x1b[${y + 1};${x + 1}H`;
+  const lines = text.split("\n").length;
+  const row = lines >= rows ? y : Math.max(0, y - (rows - lines));
+  return text + `\x1b[0m\x1b[${row + 1};${x + 1}H`;
 }
 
 /** Ctrl/Cmd+digit belongs to the tab bar (Cmd/Ctrl+1..9); xterm would turn some into control bytes (Ctrl+3 = ESC). */
