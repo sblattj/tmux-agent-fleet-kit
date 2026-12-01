@@ -1,0 +1,101 @@
+# Runs the kit's full test suite (python3 test/run_all.py) on macOS and Linux for every push and pull request.
+#
+# - Tools the tests use are installed, then checked: a missing one fails the job here instead of letting the tests
+#   that need it skip.
+# - run_all.py keeps its per-file timeout. Logs of every file that did not pass go up as the artifact
+#   test-logs-<os>.
+# - CI=true (set by GitHub Actions) makes tests that need what a runner lacks (a real claude/codex, a GUI, the
+#   macOS keychain, launchd) skip with a reason. Every SKIP line and skipped unittest is listed in the job summary.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    name: suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tmux jq zsh sqlite3
+
+      - name: Install tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tmux jq actionlint
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Check tools
+        run: |
+          set -euo pipefail
+          for t in bash python3 tmux jq zsh git perl node bun; do
+            command -v "$t" >/dev/null || { echo "::error::$t is not installed"; exit 1; }
+          done
+          bash --version | head -1; python3 --version; tmux -V; jq --version; zsh --version
+          node --version; bun --version; git --version
+          git config --global user.name "tafk ci"
+          git config --global user.email "ci@example.invalid"
+          git config --global init.defaultBranch main
+
+      - name: Test suite
+        env:
+          OUT: ${{ runner.temp }}/tafk-tests
+        run: python3 test/run_all.py -o "$OUT"
+
+      - name: Skips
+        if: always()
+        env:
+          OUT: ${{ runner.temp }}/tafk-tests
+        run: |
+          [ -d "$OUT" ] || exit 0
+          {
+            echo "### Skips on ${{ matrix.os }}"
+            echo '```'
+            grep -H -E '^SKIP|skipped ' "$OUT"/*.log | sed "s#^$OUT/##" || echo "(none)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect logs of failing files
+        if: failure()
+        env:
+          OUT: ${{ runner.temp }}/tafk-tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/failed"
+          [ -f "$OUT/results.tsv" ] || { cp "$OUT"/*.log "$RUNNER_TEMP/failed/" 2>/dev/null || true; exit 0; }
+          cp "$OUT/results.tsv" "$RUNNER_TEMP/failed/"
+          awk -F'\t' '$2 != "PASS" {print $1}' "$OUT/results.tsv" | while read -r f; do
+            cp "$OUT/$f".log "$OUT/$f".*.log "$RUNNER_TEMP/failed/" 2>/dev/null || true
+          done
+          ls -l "$RUNNER_TEMP/failed"
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: test-logs-${{ matrix.os }}
+          path: ${{ runner.temp }}/failed/
+          if-no-files-found: warn
+          retention-days: 14
