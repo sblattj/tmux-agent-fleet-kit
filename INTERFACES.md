@@ -680,8 +680,12 @@ State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, s
   line,messageId,replied}], compose:[{chat,sha,line}]}`) or `whosaid` (`drafts list --json`: to, content_hash,
   staged_hash, sent_message.mid). A sent message never goes back; compose text no staged draft owns is a
   `compose:<chat>` row, dropped when the box is empty. Last line `OK outbox sync: N change(s), M adapter message(s)`.
-- `approve ID --words W [--by WHO] [--decision DID]`: only `FLEET_ROLE` outbox or unset (`FAIL ... only OUTBOX or the
-  human's own shell may approve`; every other role's role files also deny `approve` and `send`, #163); W must match `\bsend\b`; the message must be verified or staged with a hash. Writes
+- `approve ID --words W [--by WHO] [--decision DID]`: only the OUTBOX lane or the human's own shell, read from the
+  caller's process ancestry, not `FLEET_ROLE` (#165): a live roster lane above it (by CLI pid, else by its roster `pane` id, asked of the tmux server) with role other
+  than outbox, a
+  `FLEET_ROLE` in an ancestor's launch env with no OUTBOX lane above, or a non-lane pane of the fleet's tmux server
+  all refuse (`FAIL approve: only OUTBOX or the human's own shell may approve, and <why> (FLEET_ROLE in the env is not
+  trusted)`); `FLEET_ROLE` set to another role still refuses at once; a `ps` failure refuses; every other role's role files also deny `approve` and `send`, #163; W must match `\bsend\b`; the message must be verified or staged with a hash. Writes
   a single-use approval bound to the current hash and `approvals/<aid>.json` = {id, hash, words, by, decision_id, at,
   approval}. `OK approval AID for ID (sha ...): W`.
 - `send ID`: `FAIL send is off` unless `send.enabled` is JSON `true`; same role check; needs an unused approval whose

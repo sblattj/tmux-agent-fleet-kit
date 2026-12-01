@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `fleet outbox approve|send` no longer trust `FLEET_ROLE` from the env, so a lane can't pass as the human's shell by unsetting it or as OUTBOX by setting it. The caller is read from its process ancestry: the nearest live roster lane above it, by CLI pid or, for lanes with no recorded pid (codex, opencode, kiro, agy), by its roster `pane` id asked of the tmux server (only roster role `outbox` passes), `FLEET_ROLE` in any ancestor's launch env (`ps -E`, refuses only), and the fleet's tmux server (a pane there that is no lane is not the human). A `ps` failure refuses. `test/test_outbox_role_trust.sh` runs each bypass under a real detached parent (`test/fleet_as.py`) and is red on v0.45.1. (#165)
+
 ## v0.47.0 (2026-12-01)
 
 ### Changed
