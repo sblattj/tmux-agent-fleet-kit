@@ -18,7 +18,8 @@ unset FLEET_RULES_SCOPE
 export FLEET_NO_DESKS=1  # issue #9: lanes here launch into a scratch fleet with no desks on purpose; desks tests opt back in
 unset FLEET_ROLE
 mkdir -p "$FLEET_STATE"
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; rm -rf "$T"; }
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 
 FAILS=0
@@ -701,6 +702,13 @@ for r in watch learn route decide worker; do
   t "install/kiro.sh wrote agents/fleet-$r.json (name fleet-$r)" jq -e --arg n "fleet-$r" '.name==$n' "$IH/.kiro/agents/fleet-$r.json"
   t "install/opencode.sh merged agent fleet-$r" jq -e --arg r "fleet-$r" '.agent[$r].prompt | endswith("/roles/" + ($r|ltrimstr("fleet-")) + ".md}")' "$IH/.config/opencode/opencode.json"
 done
+
+# ---- issue #110: the cleanup leaves no lane wrapper, stub CLI or its sleep behind
+for s in "$FLEET_TMUX_SOCKET" desks-$$ byhand-$$ nodesks-$$ beside-$$; do tmux -L "$s" kill-server >/dev/null 2>&1; done
+t "#110 control: this run's lane wrappers and stub CLIs outlive the tmux servers" test -n "$(run_procs "$T")"
+t "#110 control: a stub's sleep is among them" bash -c 'for p in $1; do [ "$(ps -o comm= -p "$p" 2>/dev/null)" = sleep ] && exit 0; done; exit 1' _ "$(run_procs "$T")"
+reap_run_procs "$T"
+t "#110: no process of this run (wrapper, stub or sleep) is left after the reap" test -z "$(run_procs "$T")"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi

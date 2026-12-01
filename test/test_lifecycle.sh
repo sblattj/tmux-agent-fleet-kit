@@ -21,10 +21,11 @@ export CDP_ARTIFACT_DIR=$T/cdp
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$CODEX_HOME/sessions/2026/11/18" "$KIRO_HOME/sessions" "$W"
 SRVPID=
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() {
   [ -z "$SRVPID" ] || kill "$SRVPID" 2>/dev/null
   tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1
-  rm -rf "$T"
+  reap_run_procs "$T"; rm -rf "$T"
 }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }

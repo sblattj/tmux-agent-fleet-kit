@@ -15,7 +15,8 @@ FLEET=$ROOT/bin/fleet
 SHIM=$ROOT/lib/fleet-show-shim/tmux
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetshow.XXXXXX")
 S=show-$$ D1=showdesk1-$$ D2=showdesk2-$$ D3=showlaunch3-$$ D4=showlaunch4-$$
-cleanup() { for s in $S $D1 $D2 $D3 $D4; do tmux -L "$s" kill-server >/dev/null 2>&1; done; rm -rf "$T"; }
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+cleanup() { for s in $S $D1 $D2 $D3 $D4; do tmux -L "$s" kill-server >/dev/null 2>&1; done; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 
 FAILS=0

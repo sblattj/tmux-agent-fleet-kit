@@ -10,7 +10,8 @@ ok() { if [ "$1" = "$2" ]; then echo "PASS $3"; pass=$((pass+1)); else echo "FAI
 command -v tmux >/dev/null || { echo "SKIP no tmux"; exit 0; }
 export FLEET_STATE=$(mktemp -d) FLEET_TMUX_SOCKET=fd-p4-stall-$$ FLEET_TMUX_SESSION=fd-p4-stall-$$
 export FLEET_CLAUDE_HOME=$(mktemp -d) CODEX_HOME=$(mktemp -d) KIRO_HOME=$(mktemp -d) FLEET_AGY_HOME=$(mktemp -d)
-trap 'tmux -L "$FLEET_TMUX_SOCKET" kill-server 2>/dev/null; rm -rf "$FLEET_STATE"' EXIT
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+trap 'tmux -L "$FLEET_TMUX_SOCKET" kill-server 2>/dev/null; reap_run_procs "$FLEET_STATE"; rm -rf "$FLEET_STATE"' EXIT
 tmux -L "$FLEET_TMUX_SOCKET" new-session -d -s "$FLEET_TMUX_SESSION" -n p 'sleep 600'
 tmux -L "$FLEET_TMUX_SOCKET" new-window -t "$FLEET_TMUX_SESSION" -n w 'sleep 600'
 tmux -L "$FLEET_TMUX_SOCKET" new-window -t "$FLEET_TMUX_SESSION" -n q 'sleep 600'

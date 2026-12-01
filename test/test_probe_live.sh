@@ -104,10 +104,12 @@ capture_panes() {
   tm list-panes -a -F '#{window_name} #{pane_id} dead=#{pane_dead} status=#{pane_dead_status}' > "$T/panes/_list.txt" 2>&1
   echo "panes saved: $T/panes/ ($(ls "$T/panes" | tr '\n' ' '))"
 }
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() {
   [ "$fail" = 0 ] || capture_panes      # before stop and kill-server, so a failed run stays diagnosable
   for n in "${PROBE_ID:-}" W1; do [ -n "$n" ] && "$FLEET" stop "$n" >/dev/null 2>&1; done
   tm kill-server 2>/dev/null
+  reap_run_procs "$T"
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
   [ "$CLI" = claude ] && [ -n "$TRUST_ADDED" ] && { python3 -I "$T/trust.py" drop "$CLAUDE_CONF" "$T" \
     && echo "info: trust records under $T removed from $CLAUDE_CONF" || echo "WARN could not remove trust records under $T"; }

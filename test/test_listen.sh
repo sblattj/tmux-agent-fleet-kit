@@ -10,7 +10,8 @@ export FLEET_TMUX_SOCKET=listentest-$$
 export FLEET_TMUX_SESSION=listensess
 export FLEET_STATE=$T/state
 mkdir -p "$FLEET_STATE"
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; rm -rf "$T"; }
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
 

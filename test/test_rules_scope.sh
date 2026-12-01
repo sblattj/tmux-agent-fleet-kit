@@ -6,7 +6,8 @@ set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-scope.XXXXXX")
-trap 'tmux -L scopetest-$$ kill-server >/dev/null 2>&1; rm -rf "$tmp"' EXIT
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+trap 'tmux -L scopetest-$$ kill-server >/dev/null 2>&1; reap_run_procs "$tmp"; rm -rf "$tmp"' EXIT
 fails=0
 pass() { printf 'PASS %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }

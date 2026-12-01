@@ -11,7 +11,8 @@ export FLEET_STATE=$T/state FLEET_TMUX_SOCKET=$SOCK FLEET_TMUX_SESSION=forgettes
 unset FLEET_ROLE FLEET_NAME
 # fleet ls mesh=: keep every CLI config lookup inside the temp dir
 export FLEET_CLAUDE_JSON=$T/claude.json CODEX_HOME=$T/codex KIRO_HOME=$T/kiro FLEET_AGY_HOME=$T/agy XDG_CONFIG_HOME=$T/xdg
-trap 'tmux -L "$SOCK" kill-server 2>/dev/null; rm -rf "$T"' EXIT
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+trap 'tmux -L "$SOCK" kill-server 2>/dev/null; reap_run_procs "$T"; rm -rf "$T"' EXIT
 fails=0
 t() { local l=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $l"; else echo "FAIL $l"; fails=$((fails + 1)); fi; }
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (want '$3' got '$2')"; fails=$((fails + 1)); fi; }

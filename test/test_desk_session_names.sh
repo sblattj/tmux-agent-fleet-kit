@@ -17,7 +17,8 @@ export FLEET_CLAUDE_HOME=$T/claude-home
 export FLEET_PROOF_TIMEOUT=3
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/sessions"
 HOLDER=
-cleanup() { [ -z "$HOLDER" ] || kill "$HOLDER" 2>/dev/null; tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; rm -rf "$T"; }
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+cleanup() { [ -z "$HOLDER" ] || kill "$HOLDER" 2>/dev/null; tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
 

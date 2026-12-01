@@ -14,7 +14,8 @@ export FLEET_TMUX_SOCKET=fleetmcp-$$ FLEET_TMUX_SESSION=mcpsess
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_CODEX_BIN=$HERE/stubs/codex FLEET_OPENCODE_BIN=$HERE/stubs/opencode
 export FLEET_KIRO_BIN=$HERE/stubs/kiro FLEET_CLAUDE_HOME=$T/claude-home
 mkdir -p "$HOME" "$FLEET_STATE" "$XDG_CONFIG_HOME/fleet"
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; rm -rf "$T"; }
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 fails=0
 pass() { printf 'PASS %s\n' "$1"; }

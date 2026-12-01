@@ -17,11 +17,11 @@ export FLEET_STOP_WAIT=1
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_NO_DESKS
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$W" "$T/bin"
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() {
   local p
   tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1
-  for p in $(pgrep -f -- "$T/" 2>/dev/null); do [ "$p" = $$ ] || kill -KILL "$p" 2>/dev/null; done
-  rm -rf "$T"
+  reap_run_procs "$T"; rm -rf "$T"
 }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }

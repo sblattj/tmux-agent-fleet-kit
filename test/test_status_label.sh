@@ -10,7 +10,8 @@ ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/statuslabel.XXXXXX")
 SOCK=kit44test-$$
-cleanup() { tmux -L "$SOCK" kill-server >/dev/null 2>&1; rm -rf "$T"; }
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+cleanup() { tmux -L "$SOCK" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_DIR=$T
 S=$T/state; SESS=lblsess

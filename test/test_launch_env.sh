@@ -16,7 +16,8 @@ export FLEET_CLAUDE_HOME=$T/claude-home
 # a parent-shell-only var: the tmux server started by the first launch inherits it, so a lane gets it unless stripped
 export HELPER_MARK_X=1
 mkdir -p "$FLEET_STATE"
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; rm -rf "$T"; }
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 
 FAILS=0

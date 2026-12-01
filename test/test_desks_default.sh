@@ -11,7 +11,8 @@ FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/deskdefault.XXXXXX")
 SOCKS="inst-$$ launch-$$ nodesk-$$ fail-$$ tick-$$ hand-$$"  # every private tmux socket this test uses
 sock() { printf '%s' "$1"; }
-cleanup() { for s in $SOCKS; do tmux -L "$s" kill-server >/dev/null 2>&1; done; rm -rf "$T"; }
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+cleanup() { for s in $SOCKS; do tmux -L "$s" kill-server >/dev/null 2>&1; done; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_DIR=$T
 
