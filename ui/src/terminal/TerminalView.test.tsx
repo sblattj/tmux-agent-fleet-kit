@@ -111,7 +111,7 @@ describe("TerminalView", () => {
     render(<TerminalView lane="demo-gone" api={api} active />);
     await screen.findByText("pane gone");
     missing = false;
-    await waitFor(() => expect(screen.queryByText("pane gone")).toBeNull(), { timeout: 3000 });
+    await waitFor(() => expect(screen.queryByText("pane gone") === null).toBe(true), { timeout: 3000 });
   }, 10000);
 
   test("Ctrl+C sends C-c", async () => {

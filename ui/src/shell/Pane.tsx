@@ -7,8 +7,7 @@ import type { Lane, LaneView } from "../api/types";
 import { ChatView } from "../chat/ChatView";
 import { TerminalView } from "../terminal/TerminalView";
 import { StatusDot } from "./StatusDot";
-// fe-term ships RawToggle and initialView in ../terminal/; swap this import when it lands.
-import { RawToggle, initialView } from "./rawToggleStandIn";
+import { RawToggle, initialView } from "../terminal/RawToggle";
 import "./shell.css";
 
 function Body(p: { lane: Lane; api: Api; above?: ReactNode; className?: string; style?: CSSProperties }): JSX.Element {

@@ -221,7 +221,7 @@ describe("auth banner", () => {
       expect(alert.textContent).toContain("for demo-api");
     }
     state = { ...state, banner: null };
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull(), { timeout: 3000 });
+    await waitFor(() => expect(screen.queryByRole("alert") === null).toBe(true), { timeout: 3000 });
   });
 
   test("the number is drawn about 96 px; no banner without one", () => {
