@@ -44,13 +44,14 @@
 #   fleet side start|end|ls|show|adopt-ach ...          side runs: a lane's child runs outside tmux (lib/fleet_side.py)
 #   fleet feed start URL --token-file PATH [...]|ls|stop N|status N
 #                                                       follow a remote call transcript into a local file for fleet listen (lib/fleet_feed.py)
-#   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run]
+#   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run] [FILE|-]
 #                                                       a standing loop lane per PR (issue #115): registers the loop and launches
 #                                                       its goal lane (fleet-goal new/condition + fleet launch ... goal); an
-#                                                       existing loop is not launched twice; ROUTE or the human only
+#                                                       existing loop is not launched twice; a snapshot (FILE|-) lets it
+#                                                       derive --as; ROUTE or the human only
 #   fleet pr-loop sweep [FILE|-] [--as R] [--cli C]     PR snapshots (JSONL) -> start a loop for every PR waiting on us, wake a
 #                                                       parked one; one line per PR, no prompt, no rollup to DECIDE
-#   fleet pr-loop eval [FILE|-] [--json]                the waiting-on-us predicate: state, reasons, next action
+#   fleet pr-loop eval [FILE|-] [--json]                the waiting-on-us predicate per snapshot (JSON or JSONL): state, reasons, next
 #   fleet pr-loop ls [--json]                           one line per loop: key as lane state next updated
 #   fleet pr-loop update <repo>#<n> [FILE|-]            the loop lane records its latest evaluation in $FLEET_STATE/pr-loops.json
 #   fleet pr-loop wake <repo>#<n> [--why TEXT]          fleet send to the loop lane (reopens a parked one)

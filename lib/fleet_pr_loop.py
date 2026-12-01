@@ -679,22 +679,32 @@ def _die(msg, code=1):
 
 
 def cmd_eval(a):
+    """One snapshot, or the same JSONL (or JSON list) a sweep reads: one block per snapshot. --json prints one object
+    for one snapshot, else a list."""
     try:
-        s = check_snap(read_snaps(a.file, False)[0])
-    except (ValueError, IndexError, OSError) as e:
+        snaps = [check_snap(x) for x in read_snaps(a.file, True)]
+        if not snaps:
+            raise ValueError("no snapshot on input")
+    except (ValueError, OSError) as e:
         _die("eval: %s" % e, 2)
-    ev = evaluate(s, a.as_, a.ticket_re)
-    print(json.dumps(ev, indent=1) if a.json else "\n".join(eval_lines(ev)))
+    evs = [evaluate(x, a.as_, a.ticket_re) for x in snaps]
+    if a.json:
+        print(json.dumps(evs[0] if len(evs) == 1 else evs, indent=1))
+    else:
+        print("\n".join(ln for ev in evs for ln in eval_lines(ev)))
 
 
 def cmd_update(a):
     try:
         parse_key(a.key)
-        s = check_snap(read_snaps(a.file, False)[0])
-    except (ValueError, IndexError, OSError) as e:
+        snaps = [check_snap(x) for x in read_snaps(a.file, True)]
+    except (ValueError, OSError) as e:
         _die("update: %s" % e, 2)
-    if s["pr"]["key"] != a.key:
-        _die("update: the snapshot is for %s, not %s" % (s["pr"]["key"], a.key), 2)
+    mine = [x for x in snaps if x["pr"]["key"] == a.key]
+    if not mine:
+        _die("update: no snapshot for %s on input (got %s)" % (
+            a.key, ", ".join(x["pr"]["key"] for x in snaps) or "none"), 2)
+    s = mine[-1]
 
     def f(d):
         e = d["loops"].get(a.key)
@@ -724,8 +734,22 @@ def cmd_ls(a):
 
 
 def cmd_start(a):
+    ev = None
+    if a.file is not None:  # a snapshot seeds the entry and, with --as absent, the role
+        try:
+            mine = [x for x in (check_snap(y) for y in read_snaps(a.file, True)) if x["pr"]["key"] == a.key]
+        except (ValueError, OSError) as e:
+            _die("start: %s" % e, 2)
+        if not mine:
+            _die("start: no snapshot for %s on input" % a.key, 2)
+        ev = evaluate(mine[-1], a.as_, a.ticket_re)
+        if ev["as"] is None:
+            _die("start: %s is not ours (neither its author, its ticket's assignee, nor a reviewer); pass --as to "
+                 "start it anyway" % a.key)
+    elif not a.as_:
+        _die("start: --as reviewer|author is required without a snapshot (FILE or -)", 2)
     try:
-        verb, lane = start(a.key, a.as_, a.cli, a.dir, a.no_proof, a.dry_run)
+        verb, lane = start(a.key, a.as_ or ev["as"], a.cli, a.dir, a.no_proof, a.dry_run, ev=ev)
     except PermissionError as e:
         _die(str(e))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
@@ -808,7 +832,8 @@ def main(argv):
             p.add_argument("--ticket-re")
     p = sub.add_parser("start")
     p.add_argument("key")
-    p.add_argument("--as", dest="as_", choices=ROLES, required=True)
+    p.add_argument("file", nargs="?", default=None)
+    common(p)
     p.add_argument("--cli", default="claude", choices=CLIS)
     p.add_argument("--dir")
     p.add_argument("--no-proof", action="store_true")

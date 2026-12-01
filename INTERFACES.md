@@ -953,7 +953,7 @@ pr-loop start`); `eval`, `ls`, `update`, `wake`, `snapshot` and `lane-state` run
 ### Commands
 
 ```
-fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run]
+fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run] [FILE|-]
 fleet pr-loop sweep [FILE|-] [--as R] [--cli C] [--dir D] [--no-proof]
 fleet pr-loop eval [FILE|-] [--as R] [--json]
 fleet pr-loop ls [--json]
@@ -968,29 +968,33 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
   another loop already holds that name the lane is `prl-<owner>-<repo>-<n>`. `--ticket-re RX` (sweep, eval, update,
   snapshot) overrides the ticket regex for one call.
 - `start`: refuses an unknown role or CLI. A loop whose registry state is not `done` and whose lane is `live` or
-  `parked` in the roster prints `LIVE <key> lane=<lane>` / `PARKED ...` and launches nothing (idempotent). Otherwise it
+  `parked` in the roster prints `OK loop <key> exists, lane <lane> is live: not launched again` (or `is parked: ...
+  (fleet pr-loop wake reopens it)`) and launches nothing (idempotent); a fresh start prints `OK started <key>
+  lane=<lane>`. Otherwise it
   writes the goal file `$FLEET_STATE/pr-loops/<lane>.goal.json` with `bin/fleet-goal new ... --report-to ROUTE` (an
   existing goal file is reused), checks it with `fleet-goal check`, writes `fleet-goal condition --turns 300` to
   `$FLEET_STATE/pr-loops/<lane>.cond.txt`, then runs `fleet launch --cli <cli> --role worker [--dir D] [--no-proof]
   <lane> goal <cond>` (`$FLEET_BIN` or `bin/fleet`). Only after the launch succeeds is the loop registered, with state
   `waiting-on-us` (the first pass is still due, so the park guard holds from the start); a failed launch registers
-  nothing and prints `FAIL`. `--dry-run` prints `would run: ...` for each step and writes nothing. `--as` is
-  required here; `sweep` derives it.
+  nothing and prints `FAIL`. `--dry-run` prints `would run: ...` for each step and writes nothing. A snapshot
+  (FILE or `-`; the entry whose key matches) seeds the entry (url, branch, head, reasons) and, with `--as` absent, the
+  role (ownership below); a PR that is not ours is refused unless `--as` is given. Without a snapshot `--as` is
+  required.
 - `sweep`: one snapshot per JSON line (or one JSON array). Per PR it prints exactly one line and never prompts or
   writes to DECIDE: `START <key> lane=<lane> as=<role> state=waiting-on-us next="..."`, `LIVE <key> lane=<lane> ...` (a
   live loop already working the PR), `WAKE <key> lane=<lane> ...` (a parked loop, or a live one whose last recorded
   state was not waiting-on-us: woken through `fleet send`, never relaunched),
   `SKIP <key> waiting-on-them|done as=<role> next="..."`, `SKIP <key> not-ours`, or `FAIL <key> <why>`. The role is
   derived per PR (ownership below) unless `--as` is given. Exit 1 when any line is FAIL.
-- `eval`: the predicate below on one snapshot. Text: `<key> as=<role> state=<state>`, then `  reason <code>: <text>`
-  per reason, `  next: <action>`, `  then: <action>` per further action. `--json`: one object,
+- `eval`: the predicate below on each snapshot (one object, a JSON list, or the JSONL a sweep reads). Text: `<key> as=<role> state=<state>`, then `  reason <code>: <text>`
+  per reason, `  next: <action>`, `  then: <action>` per further action. `--json`: one object for one snapshot, a list for several,
   `{key, as, url, branch, headSha, ticket, state, reasons:[{code,text}], next, actions:[...]}`. Exit 0 on valid input,
   2 on invalid JSON or a snapshot that fails the schema check.
 - `ls`: header `KEY AS LANE STATE NEXT UPDATED`, then one line per loop (`next` JSON-quoted), or `no pr-loops`.
   `--json`: a list of the registry entries.
-- `update`: evaluates the snapshot (as the loop's recorded role) and records `state`, `reasons`, `next`, `actions`,
+- `update`: evaluates the snapshot whose key matches (one object or JSONL; as the loop's recorded role) and records `state`, `reasons`, `next`, `actions`,
   `updated` (and `headSha`, `branch`, `url`, `ticket` when known) in the registry. An unregistered key or a snapshot for
-  another PR fails. Prints `OK updated <key> state=<state> next: <action>`.
+  no snapshot for the key fails (exit 2). Prints `OK updated <key> state=<state> next: <action>`.
 - `wake`: `fleet send <lane> "PR-LOOP WAKE <key> (<why>): refresh the snapshot and run one loop pass ..."`; delivery
   reopens a parked lane (lib/fleet_mesh.py). Unknown key: `FAIL`.
 
@@ -1057,8 +1061,9 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   `pr-loops.json.lock`, written to a temp file in the same dir and `os.replace`d (concurrent updates lose nothing).
 - The goal (fleet-goal schema) loops: snapshot -> `fleet pr-loop eval` -> one DECIDE call per item through
   `decision_open` -> act on the answer -> `fleet pr-loop update` -> wait for a `PR-LOOP WAKE`. `mustNot`: never post,
-  push, approve or resolve without the human's DECIDE answer; never batch or roll items up; never call a task done from
-  its checkbox alone; never mark the goal achieved while eval says `waiting-on-us`. Its one gate,
+  comment, approve, request changes, resolve or push without the human's answer to a DECIDE call; never batch several
+  posts into one DECIDE call or send DECIDE a rollup; never answer "are there todo items?" from task checkboxes alone
+  (use `fleet pr-loop eval`); never treat the goal as achieved while the state is `waiting-on-us`. Its one gate,
   `G1-pr-loop-eval-done`, passes only when `fleet pr-loop eval` prints state `done`.
 - Park guard: `fleet tick` shows ACTION `keep-pr-loop` (not `park`) for a worker that owns a loop in state
   `waiting-on-us`; `fleet cleanup --apply` skips it; `fleet park NAME` refuses it (`FAIL NAME owns pr-loop KEY whose PR

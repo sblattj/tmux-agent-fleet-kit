@@ -250,6 +250,58 @@ class TestRegistryAndCli(StateCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["state"], "waiting-on-them")
 
+    def two_line_jsonl(self):
+        a = base_snap(tasks=[{"open": True, "text": "fix the docs"}])
+        b = base_snap()
+        b["pr"]["key"] = "acme/widget#13"
+        return json.dumps(a) + "\n" + json.dumps(b) + "\n"
+
+    def test_eval_reads_the_jsonl_a_sweep_reads(self):
+        """eval [FILE|-] takes the same JSONL as sweep: one block per snapshot, exit 0."""
+        r = self.fleet("eval", "-", stdin=self.two_line_jsonl())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("acme/widget#12 as=reviewer state=waiting-on-us", r.stdout)
+        self.assertIn("acme/widget#13 as=reviewer state=waiting-on-them", r.stdout)
+        r = self.fleet("eval", "--json", "-", stdin=self.two_line_jsonl())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([e["state"] for e in json.loads(r.stdout)], ["waiting-on-us", "waiting-on-them"])
+        # control: one snapshot still gives one object, and bad JSON is exit 2
+        r = self.fleet("eval", "--json", "-", stdin=json.dumps(base_snap()))
+        self.assertIsInstance(json.loads(r.stdout), dict)
+        self.assertEqual(self.fleet("eval", "-", stdin="{nope").returncode, 2)
+
+    def test_update_picks_its_key_from_jsonl(self):
+        P.put_loop({"key": "acme/widget#13", "as": "reviewer", "lane": "prl-widget-13", "state": "waiting-on-us",
+                    "next": "x"})
+        r = self.fleet("update", "acme/widget#13", "-", stdin=self.two_line_jsonl())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(P.load_registry()["loops"]["acme/widget#13"]["state"], "waiting-on-them")
+        # control: a key no snapshot names is refused
+        P.put_loop({"key": "acme/widget#14", "as": "reviewer", "lane": "prl-widget-14", "state": "waiting-on-us",
+                    "next": "x"})
+        self.assertNotEqual(self.fleet("update", "acme/widget#14", "-", stdin=self.two_line_jsonl()).returncode, 0)
+
+    def test_start_derives_as_from_a_snapshot(self):
+        """With --as absent, start derives the role from the snapshot (a bot PR on our ticket -> author)."""
+        fake = os.path.join(ROOT, "test", "fixtures", "pr-loop", "fakefleet")
+        s = base_snap(myStamp=None, lastReviewedSha=None)
+        s["pr"].update({"author": "build-bot[bot]", "title": "PROJ-123: bump", "reviewers": []})
+        s["ticket"] = {"id": "PROJ-123", "assignee": [ME]}
+        r = self.fleet("start", "acme/widget#12", "-", stdin=json.dumps(s), FLEET_BIN=fake)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        e = P.load_registry()["loops"]["acme/widget#12"]
+        self.assertEqual((e["as"], e["lane"], e["state"]), ("author", "prl-widget-12", "waiting-on-us"))
+        # controls: no --as and no snapshot is refused; a PR that is not ours is refused and launches nothing
+        r = self.fleet("start", "acme/widget#20", FLEET_BIN=fake)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--as", r.stderr)
+        s["ticket"] = {"id": "PROJ-123", "assignee": ["other-example"]}
+        s["pr"]["key"] = "acme/widget#21"
+        r = self.fleet("start", "acme/widget#21", "-", stdin=json.dumps(s), FLEET_BIN=fake)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not ours", r.stderr)
+        self.assertNotIn("acme/widget#21", P.load_registry()["loops"])
+
     def test_registry_path_and_atomic_update(self):
         self.assertEqual(P.registry_path(), os.path.join(self.state, "pr-loops.json"))
         P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-us",
