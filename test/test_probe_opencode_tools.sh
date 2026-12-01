@@ -28,10 +28,12 @@ jq '.agent |= with_entries(.value.permission |= (if type == "object" then del(.[
 verdict() {  # verdict <xdg> <agent>: the action the last matching rule gives tool fleet-probe_probe_gh_get
   # opencode 2.x: `debug agents --standalone` (a private server reading only this XDG config) lists every agent with
   # permissions[{action, resource, effect}]; 1.x: `debug agent <a>` prints one agent with permission[{permission, pattern, action}]
-  local out
-  out=$(cd "$T" && "${OCENV[@]}" XDG_CONFIG_HOME="$1" timeout 90 opencode debug agents --standalone 2>/dev/null) ||
-    out=$(cd "$T" && "${OCENV[@]}" XDG_CONFIG_HOME="$1" timeout 90 opencode debug agent "$2" 2>/dev/null)
-  printf '%s' "$out" | python3 -I -c '
+  # Write to a file, never a pipe: opencode 1.19 cuts piped stdout at 65536 bytes (the agent dump holds every role's
+  # prompt, so it grows with the role text), and a cut dump parses as no verdict at all.
+  local out="$T/verdict-$2.json"
+  (cd "$T" && "${OCENV[@]}" XDG_CONFIG_HOME="$1" timeout 90 opencode debug agents --standalone > "$out" 2>/dev/null) ||
+    (cd "$T" && "${OCENV[@]}" XDG_CONFIG_HOME="$1" timeout 90 opencode debug agent "$2" > "$out" 2>/dev/null)
+  python3 -I -c '
 import fnmatch, json, sys
 name = sys.argv[1]; s = sys.stdin.read(); i = min([j for j in (s.find("{"), s.find("[")) if j >= 0] or [0])
 d = json.loads(s[i:]); act = "none"
@@ -43,7 +45,7 @@ else:  # 1.x
 for tool, res, eff in rules:
     if res == "*" and fnmatch.fnmatchcase("fleet-probe_probe_gh_get", tool or ""):
         act = eff
-print(act)' "$2"
+print(act)' "$2" < "$out"
 }
 verdict_retry() {  # an opencode run that dies under load prints nothing; retry it, never pass on a missing verdict
   local v="" n
