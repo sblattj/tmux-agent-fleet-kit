@@ -1210,6 +1210,40 @@ def _task_text(cid, t):
                                                       cid, _items_line(t), LANES_HINT)
 
 
+def picked_fix(answer, options, kind):
+    """Issue #144: the solution number a `fix N: ...` pick names (by letter or text), or None."""
+    if kind not in ("pick", "desk"):
+        return None
+    a = (answer or "").strip()
+    hit = None
+    for o in options:
+        if o.get("letter") and re.match(r"^\(?%s\)?$" % re.escape(o["letter"]), a, re.I):
+            hit = o
+            break
+    if hit is None:
+        m = re.match(r"^\(?([a-z])\)?\s*:\s*(.+)$", a, re.I)
+        body = mesh._norm(m.group(2) if m else a)
+        for o in options:
+            t = mesh._norm(o["text"])
+            if body and (body == t or body == " ".join(t.split(" ")[:2])):
+                hit = o
+                break
+    m = re.match(r"^fix (\d+)\b", mesh._norm((hit or {}).get("text") or ""))
+    return int(m.group(1)) if m else None
+
+
+def _solution_task(cid, tmeta, n):
+    """The TASK a solution pick forwards: solution n's fix, with the problem it fixes, as the quote."""
+    sols = tmeta.get("solutions") or []
+    if not (1 <= n <= len(sols)):
+        return None
+    t = dict(tmeta.get("task") or {})
+    fix = sols[n - 1].get("fix") or ""
+    prob = tmeta.get("problem") or ""
+    t["quote"] = ("fix %d for %s: %s" % (n, prob, fix)) if prob else ("fix %d: %s" % (n, fix))
+    return t
+
+
 def _probe_hook(cid, choice, meta):
     try:
         import fleet_probe
@@ -1236,6 +1270,14 @@ def _settle_task(cid, tmeta, verbatim, kind, options):
     if choice == "yes":
         res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), _task_text(cid, tmeta["task"]))
         fields.update({"forwardedAt": mesh.now(), "forwardResult": res})
+    elif choice == "fix" and tmeta.get("solutions"):  # issue #144: a picked solution is the human's yes to it
+        n = picked_fix(verbatim, options, kind)
+        task = _solution_task(cid, tmeta, n) if n else None
+        if task:
+            res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), _task_text(cid, task))
+            fields.update({"forwardedAt": mesh.now(), "forwardResult": res, "fix": n})
+        else:
+            notes.append("fix picked on %s but no solution matched it: nothing forwarded" % cid)
     elif choice == "probe" and tmeta.get("kind") == "task-candidate":
         got, n = _start_probe(cid, tmeta)
         fields.update(got)

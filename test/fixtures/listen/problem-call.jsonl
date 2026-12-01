@@ -1,0 +1,9 @@
+{"event": "call_started", "session": "2026-02-02-1000", "cursor": "c0", "started": "2026-02-02T10:00:00Z", "clock": "10:00:00"}
+{"event": "utterance", "session": "2026-02-02-1000", "cursor": "c1", "t": 1.0, "end": 4.0, "clock": "10:00:01", "speaker": "Alice_Example", "text": "morning, quick round of updates"}
+{"event": "utterance", "session": "2026-02-02-1000", "cursor": "c2", "t": 20.0, "end": 26.0, "clock": "10:00:20", "speaker": "Bob_Example", "text": "the nightly build has timed out twice this week"}
+{"event": "for_me", "session": "2026-02-02-1000", "cursor": "c3", "why": "named", "t": 20.0, "end": 26.0, "clock": "10:00:20", "speaker": "Bob_Example", "voice": "v2", "text": "the nightly build has timed out twice this week", "before": []}
+{"event": "utterance", "session": "2026-02-02-1000", "cursor": "c4", "t": 40.0, "end": 44.0, "clock": "10:00:40", "speaker": "Alice_Example", "text": "yeah the nightly build timed out again last night"}
+{"event": "utterance", "session": "2026-02-02-1000", "cursor": "c5", "t": 60.0, "end": 63.0, "clock": "10:01:00", "speaker": "Carol_Example", "text": "let's take a break after the demo"}
+{"event": "utterance", "session": "2026-02-02-1000", "cursor": "c6", "t": 80.0, "end": 86.0, "clock": "10:01:20", "speaker": "Carol_Example", "text": "the key sk-test-FAKE0123456789abcdefFAKE0123 keeps failing on login"}
+{"event": "alive", "session": "2026-02-02-1000", "cursor": "c6", "at": 1770026500.0}
+{"event": "call_ended", "session": "2026-02-02-1000", "cursor": "c7", "voices": [], "utterances": 5}

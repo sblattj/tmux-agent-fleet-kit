@@ -141,6 +141,49 @@ class TestProbeRoleFiles(unittest.TestCase):
                 self.assertNotIn(t.lower(), s.lower(), f)
 
 
+class TestProblemProbeRouting(unittest.TestCase):
+    """Issue #144: WATCH -> ROUTE carries a problem probe's PROBE-REQUEST and nothing else; a finding is never work
+    until the human picks a fix at DECIDE. Every CLI reads the same text: the md (claude, opencode, and kiro and agy at
+    install) and codex.toml's developer_instructions, which must equal it."""
+
+    def bodies(self, role):
+        body, _, _ = codex_toml(role + ".codex.toml")
+        md = text(role + ".md")
+        self.assertEqual(body.rstrip("\n"), md.rstrip("\n"), role)
+        self.assertEqual(j(role + ".opencode.json")["prompt"], "{file:./roles/%s.md}" % role)
+        return md
+
+    def test_watch_sends_route_only_the_problem_probe_request(self):
+        md = self.bodies("watch")
+        line = [ln for ln in md.splitlines() if ln.startswith("- Never message ROUTE")][0]
+        self.assertIn("`PROBE-REQUEST` of a read-only problem probe", line)
+        self.assertIn("nothing else ever goes from WATCH to ROUTE", line)
+        self.assertIn("never launch, park, stop, reopen or restore a lane", line)
+        self.assertIn("it is never work until the human picks one", md)
+        self.assertIn("Turn each feed event into one short message to DECIDE", md)  # task candidates still go to DECIDE
+
+    def test_route_launches_probe_requests_from_watch_but_work_only_from_a_task(self):
+        md = self.bodies("route")
+        self.assertIn("from DECIDE, or from WATCH for a problem heard on a live call", md)
+        self.assertIn("A probe's finding is never work. Launch a writer only from a `TASK` line that DECIDE sends after "
+                      "the human says yes.", md)
+        self.assertIn("never straight from WATCH (a WATCH `PROBE-REQUEST` is a read-only probe, not work)", md)
+
+    def test_decide_forwards_one_task_per_fix_pick(self):
+        md = self.bodies("decide")
+        self.assertIn("a `fix N` pick forwards exactly one `TASK ... by human:<Qn>` carrying that fix; no and nuke "
+                      "forward none", md)
+
+    def test_probe_role_offers_solutions_and_keeps_its_allowlist(self):
+        md = self.bodies("probe")
+        self.assertIn("up to three `solutions`, each `{fix, quotes, cost}`", md)
+        self.assertTrue(claude_blocks_writes(j("probe.claude.json")))  # unchanged read-only allowlist
+
+    def test_control_a_role_without_the_rule_fails(self):
+        self.assertNotIn("PROBE-REQUEST", text("worker.md"))
+        self.assertNotIn("nothing else ever goes from WATCH to ROUTE", text("decide.md"))
+
+
 class TestLaunchGuard(unittest.TestCase):
     """bin/fleet's probe launch guard (LANDER-NOTES patch 1) shells out to `fleet probe can-host <cli>`."""
 

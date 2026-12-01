@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- WATCH turns a problem heard on a live call (a timeout, slowdown, regression, failure or unknown cause, with no PR, ticket or repo named) into one read-only problem probe across `probe.problemRepos` (then `aliases.default`). `fleet probe hear` and `fleet listen` register it and send ROUTE its `PROBE-REQUEST`; that is the only thing WATCH ever sends ROUTE. The #86 caps, dedup (per problem per call), secret filter and `enabled` switch hold; `probe.problems: false` or WATCH auto off turns it off. The probe reports up to three solutions (`probe_report` `solutions`), DECIDE shows them as `fix 1..3` with their quotes and cost, then no and nuke, and a fix pick forwards exactly one `TASK ... by human:<Qn>`. A finding is still never work until the human picks. Roles: watch, route, decide and probe (md and codex.toml). (#144)
+
 ## v0.42.0 (2026-12-01)
 
 ### Added

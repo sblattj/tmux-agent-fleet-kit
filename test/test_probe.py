@@ -271,6 +271,101 @@ class TestGate(Base):
         self.assertEqual(dec.get("allow"), ["pick"])
 
 
+class TestSolutionCall(Base):
+    """Issue #144: a problem probe's solutions come back as one call: fix 1..N, no, nuke. A fix pick forwards exactly
+    one TASK ... by human:<Qn> carrying that fix; no and nuke forward none."""
+
+    SOLS = [{"fix": "raise the nightly job timeout to 90 min", "quotes": ["timeout-minutes: 45"], "cost": "small"},
+            {"fix": "split the slow integration suite", "quotes": ["integration: 41m"], "cost": "a day, low risk"},
+            {"fix": "cache the dependency install", "quotes": ["npm ci took 9m"], "cost": "an hour"}]
+
+    def solution_probe(self, pick=None, sols=None):
+        self.as_role("watch", "WATCH")
+        pid, line = P.start_problem(["acme/platform"], "timeout: the nightly build has timed out twice",
+                                    "the nightly build has timed out twice", "Bob_Example", "10:00:20")
+        self.assertTrue(line.startswith("PROBE-REQUEST "), line)
+        self.as_role("probe", pid)
+        r, note = P.report(pid, True, "the nightly job hits its 45 min limit", ["timeout-minutes: 45"], None,
+                           self.SOLS if sols is None else sols)
+        self.assertEqual(note, "")
+        self.as_role("decide")
+        if pick:
+            D.pick(r["callId"], option=pick)
+        return pid, r
+
+    def tasks(self):
+        return [t for t in inbox("ROUTE") if t.startswith("TASK")]
+
+    def test_call_options_are_the_solutions_then_no_and_nuke(self):
+        _, r = self.solution_probe()
+        dec = [d for d in mesh.decisions() if d["id"] == r["callId"]][0]
+        self.assertEqual([o["text"] for o in dec["options"]], [
+            "fix 1: raise the nightly job timeout to 90 min", "fix 2: split the slow integration suite",
+            "fix 3: cache the dependency install", "no", "nuke"])
+        self.assertEqual([o.get("downside") for o in dec["options"][:3]], ["small", "a day, low risk", "an hour"])
+        for q in ('"timeout-minutes: 45"', '"integration: 41m"', '"npm ci took 9m"',
+                  '"the nightly build has timed out twice", Bob_Example 10:00:20'):
+            self.assertIn(q, dec["question"])
+        self.assertEqual(D.calls_meta()[r["callId"]]["choices"], ["fix 1", "fix 2", "fix 3", "no", "nuke"])
+        self.assertEqual(self.tasks(), [], "no TASK before a pick")
+
+    def test_a_fix_pick_sends_exactly_one_task_with_that_fix(self):
+        pid, r = self.solution_probe(pick="b")
+        tasks = self.tasks()
+        self.assertEqual(len(tasks), 1, tasks)
+        first = tasks[0].split("\n")[0]
+        self.assertTrue(first.startswith('TASK probe:%s acme/platform "fix 2 for timeout: the nightly build has timed '
+                                         'out twice: split the slow integration suite" ' % pid), first)
+        self.assertTrue(first.endswith("by human:%s" % r["callId"]), first)
+        self.assertEqual(D.calls_meta()[r["callId"]]["fix"], 2)
+
+    def test_a_desk_pane_answer_forwards_its_fix_once(self):
+        _, r1 = self.solution_probe()
+        os.environ["FLEET_NAME"] = mesh.desk_name()
+        try:
+            mesh.call_tool("decision_answer", {"id": r1["callId"], "answer": "c: fix 3: cache the dependency install"})
+        finally:
+            os.environ.pop("FLEET_NAME")
+        self.assertEqual(self.tasks(), [], "decision_answer alone does not forward")
+        D.forward_answered()
+        D.forward_answered()
+        self.assertEqual(len(self.tasks()), 1, self.tasks())
+        self.assertIn(": cache the dependency install", self.tasks()[0])
+        self.assertTrue(self.tasks()[0].split("\n")[0].endswith("by human:%s" % r1["callId"]))
+
+    def test_control_own_words_that_say_fix_forward_nothing(self):
+        _, r = self.solution_probe()
+        os.environ["FLEET_NAME"] = mesh.desk_name()
+        try:
+            mesh.call_tool("decision_answer", {"id": r["callId"], "answer": "fix it after the release"})
+        finally:
+            os.environ.pop("FLEET_NAME")
+        D.forward_answered()
+        self.assertEqual(self.tasks(), [])
+
+    def test_control_no_and_nuke_send_no_task(self):
+        self.solution_probe(pick="d")  # no
+        self.solution_probe(pick="e")  # nuke
+        self.assertEqual(self.tasks(), [])
+        self.assertIn("acme/platform", P.nuked())
+
+    def test_found_without_solutions_keeps_yes_no_nuke(self):
+        _, r = self.solution_probe(sols=[])
+        dec = [d for d in mesh.decisions() if d["id"] == r["callId"]][0]
+        self.assertEqual([o["text"] for o in dec["options"]], ["yes", "no", "nuke"])
+
+    def test_solutions_are_capped_and_cleaned(self):
+        many = [{"fix": 'say "hi" %d' % i, "quotes": ["q"] * 9, "cost": ""} for i in range(6)] + [{"fix": ""}, "x"]
+        out = P.clean_solutions(many)
+        self.assertEqual(len(out), 3)
+        self.assertEqual(out[0], {"fix": "say 'hi' 0", "quotes": ["q", "q", "q"], "cost": "not given"})
+
+    def test_probe_report_tool_takes_solutions(self):
+        spec = [t for t in P.MCP_TOOLS if t[0] == "probe_report"][0]
+        self.assertIn("solutions", spec[2]["properties"])
+        self.assertEqual(spec[2]["properties"]["solutions"]["maxItems"], 3)
+
+
 class TestNoAndNuke(Base):
     def test_ten_noes_then_the_next_finding_still_asks(self):
         for _ in range(10):

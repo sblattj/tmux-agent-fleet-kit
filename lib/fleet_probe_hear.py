@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""fleet probe hear: WATCH asks DECIDE for a probe when a live call names a PR, ticket, build or repo (issue #86).
+"""fleet probe hear: WATCH asks for a probe when a live call names a PR, ticket, build or repo (issue #86), or
+describes a problem (issue #144).
 
   whosaid live follow --agent --cursor-file F | fleet probe hear [--config FILE] [--plain]
 
@@ -19,13 +20,20 @@ Mentions (a line may name several):
   alias         a word in probe.aliases (case-insensitive): a ticket prefix ("WID" also matches WID-42),
                 a repo nickname ("widget"); "default" is the repo for a bare "PR 12", "build 3401", "#12"
   An unmapped ticket, or a bare number with no default, is not probed.
-Filter, per call: one ask per target (dedup); at most probe.maxPerCall asks (default 5); at least probe.minGapSec
+Problems (issue #144): a line that names no target but states a problem (a failure, a timeout, a regression, a
+slowdown, "we don't know why") starts one read-only problem probe through `fleet probe start --problem`: WATCH
+registers the probe row and sends ROUTE one PROBE-REQUEST (the only line WATCH ever sends ROUTE). The probe looks
+for likely causes and fixes across the candidate repos (probe.problemRepos, then aliases.default), and its findings
+come back to DECIDE as a call whose options are its solutions, plus no and nuke. No candidate repo: not probed,
+noted. Problem probes stop while `fleet auto status` says WATCH is off (#142).
+
+Filter, per call: one ask per target and one problem probe per problem (dedup); at most probe.maxPerCall asks (default 5); at least probe.minGapSec
 seconds between asks (default 60). A target dropped by the cap or the gap is noted once and not queued for later.
 Lines that look like secrets are never sent. It only sends a message: nothing is written to a source system.
 
 Config: the "probe" object of listener.json ($FLEET_STATE/listener.json, or --config FILE):
   {"probe": {"enabled": true, "aliases": {"WID": "acme/widget", "default": "acme/widget"},
-             "maxPerCall": 5, "minGapSec": 60}}
+             "problemRepos": ["acme/platform"], "problems": true, "maxPerCall": 5, "minGapSec": 60}}
 """
 import argparse
 import json
@@ -46,7 +54,24 @@ R_URL = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,3
 R_REF = re.compile(r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9._-]{0,99})/([A-Za-z0-9._-]{1,100})#(\d+)\b")
 R_BARE = re.compile(r"\b(?:pr|pull request|merge request|mr|build|run|pipeline|issue|ticket)\s*#?\s*(\d+)\b|(?<![\w/])#(\d+)\b",
                     re.I)
-DEFAULTS = {"enabled": True, "aliases": {}, "maxPerCall": 5, "minGapSec": 60}
+DEFAULTS = {"enabled": True, "aliases": {}, "maxPerCall": 5, "minGapSec": 60, "problems": True, "problemRepos": []}
+
+# Issue #144: a problem statement on the call. Each pattern names the kind of problem it is.
+PROBLEM_PATTERNS = [
+    ("timeout", r"\btim(?:ed|es|ing)\s+out\b|\btimeouts?\b"),
+    ("slowdown", r"\b(?:got|gets|getting|is|are|was|were|became|been|so|really|very|too)\s+(?:\w+\s+)?(?:slow|slower|sluggish)\b"
+                 r"|\bslow(?:ed|s|ing)\s+down\b|\bslowness\b|\blatency\s+(?:spike|jump|went\s+up)"),
+    ("regression", r"\bregress(?:ed|ion|ions|es)?\b|\bstopped\s+working\b|\bsince\s+the\s+last\s+(?:deploy|release|update)"),
+    ("failure", r"\b(?:fail(?:s|ed|ing|ure|ures)?|crash(?:ed|es|ing)?|broke|broken|erroring|errors?\s+out|went\s+red"
+                r"|is\s+red|flaky|flak(?:ing|es)|hangs?|hanging|hung|stuck|outage|is\s+down|went\s+down|leak(?:s|ing)?)\b"
+                r"|\b(?:isn't|is\s+not|doesn't|does\s+not|don't|not)\s+work(?:ing)?\b"),
+    ("unknown cause", r"\b(?:don't|do\s+not|no\s+one|nobody)\s+(?:\w+\s+)?knows?\s+why\b|\bno\s+idea\s+why\b"
+                      r"|\bnot\s+sure\s+why\b"),
+]
+_PROBLEM_RE = [(k, re.compile(p, re.I)) for k, p in PROBLEM_PATTERNS]
+_STOP = set("""a an the and or but so to of in on at for with from by is are was were be been it its this that these
+those we our us i you he she they them my your yeah yes no ok okay just again still also too very really some any
+has have had do does did not this week today yesterday night last time times twice once after before since""".split())
 
 
 def config(raw):
@@ -56,7 +81,42 @@ def config(raw):
     c["aliases"] = {str(k): str(v) for k, v in dict(c.get("aliases") or {}).items() if valid_target(str(v))}
     c["maxPerCall"] = int(c.get("maxPerCall", 5))
     c["minGapSec"] = float(c.get("minGapSec", 60))
+    c["problems"] = bool(c.get("problems", True))
+    c["problemRepos"] = [str(r) for r in list(c.get("problemRepos") or []) if valid_target(str(r))]
     return c
+
+
+def problem_kind(text):
+    """The kind of problem a line states ("timeout", "slowdown", "regression", "failure", "unknown cause"), or None."""
+    for kind, rx in _PROBLEM_RE:
+        if rx.search(text or ""):
+            return kind
+    return None
+
+
+def _words(text):
+    return set(w for w in re.findall(r"[a-z0-9][a-z0-9_-]*", (text or "").lower()) if w not in _STOP and len(w) > 2)
+
+
+def same_problem(a, b):
+    """Two lines state the same problem when they share most of their content words (dedup per problem per call)."""
+    wa, wb = _words(a), _words(b)
+    if not wa or not wb:
+        return False
+    return len(wa & wb) / float(min(len(wa), len(wb))) >= 0.5
+
+
+def problem_candidates(cfg):
+    """Repos a problem with no target in it is probed across: probe.problemRepos, then aliases.default."""
+    out = []
+    for r in list(cfg.get("problemRepos") or []) + [cfg.get("aliases", {}).get("default")]:
+        if r and valid_target(r) and r not in out:
+            out.append(r)
+    return out
+
+
+def problem_statement(kind, text):
+    return "%s: %s" % (kind, " ".join(text.replace('"', "'").split())[:160])
 
 
 def valid_target(t):
@@ -98,11 +158,14 @@ def ask_line(target, text, speaker, clock):
 
 
 class ProbeAsks:
-    """Per-call filter and sender. send(line) delivers one line to DECIDE; note(text) shows a pane note."""
+    """Per-call filter and sender. send(line) delivers one line to DECIDE; note(text) shows a pane note.
+    problem(text, speaker, clock, statement, candidates) starts one problem probe and returns the line it sent
+    (issue #144); None (the default) turns problem detection off for this caller."""
 
-    def __init__(self, cfg, send, note=None, now=time.time, is_secret=None):
+    def __init__(self, cfg, send, note=None, now=time.time, is_secret=None, problem=None):
         self.cfg = config(cfg)
         self.send = send
+        self.problem = problem
         self.note = note or (lambda s: None)
         self.now = now
         self.is_secret = is_secret or (lambda s: False)
@@ -113,6 +176,7 @@ class ProbeAsks:
         self.asked = {}  # target -> clock of the ask
         self.dropped = set()
         self.last = None
+        self.problems = []  # the first line of each problem probed (or dropped) this call
 
     def hear(self, text, speaker="", clock="", call_id=None):
         """One final line of the call. Returns the PROBE-ASK lines sent for it."""
@@ -121,14 +185,13 @@ class ProbeAsks:
         if not self.cfg["enabled"] or not text or self.is_secret(text):
             return []
         sent = []
-        for target in mentions(text, self.cfg["aliases"]):
+        targets = mentions(text, self.cfg["aliases"])
+        if not targets:
+            return self._hear_problem(text, speaker, clock)
+        for target in targets:
             if target in self.asked:
                 continue  # dedup: one ask per target per call
-            why = None
-            if len(self.asked) >= self.cfg["maxPerCall"]:
-                why = "the cap of %d probe asks this call" % self.cfg["maxPerCall"]
-            elif self.last is not None and self.now() - self.last < self.cfg["minGapSec"]:
-                why = "the %gs gap between probe asks" % self.cfg["minGapSec"]
+            why = self._gate()
             if why:
                 if target not in self.dropped:
                     self.dropped.add(target)
@@ -140,6 +203,51 @@ class ProbeAsks:
             self.last = self.now()
             sent.append(line)
         return sent
+
+    def _gate(self):
+        if len(self.asked) >= self.cfg["maxPerCall"]:
+            return "the cap of %d probe asks this call" % self.cfg["maxPerCall"]
+        if self.last is not None and self.now() - self.last < self.cfg["minGapSec"]:
+            return "the %gs gap between probe asks" % self.cfg["minGapSec"]
+        return None
+
+    def _hear_problem(self, text, speaker, clock):
+        """Issue #144: a line with no target that states a problem starts one problem probe. Same cap, gap and
+        dedup as target asks; a dropped problem is noted once and not queued."""
+        if self.problem is None or not self.cfg["problems"]:
+            return []
+        kind = problem_kind(text)
+        if not kind or any(same_problem(text, p) for p in self.problems):
+            return []
+        self.problems.append(text)
+        short = " ".join(text.split())[:60]
+        cands = problem_candidates(self.cfg)
+        why = None if cands else "no repo to search: set probe.problemRepos or aliases.default"
+        why = why or self._gate()
+        if why:
+            self.note('problem probe for "%s" not sent (%s)' % (short, why))
+            return []
+        try:
+            line = self.problem(text, speaker, clock, problem_statement(kind, text), cands)
+        except Exception as e:  # a refused start (auto off, nuked, busy) is a note, never a crash of the watch
+            self.note('problem probe for "%s" not started: %s' % (short, e))
+            return []
+        if not line:
+            return []
+        self.asked["problem:%d" % len(self.problems)] = clock
+        self.last = self.now()
+        return [line]
+
+
+def start_problem(text, speaker, clock, statement, candidates, cli="claude"):
+    """Register one problem probe (fleet_probe.start_problem) and return the PROBE-REQUEST it sent ROUTE, or raise
+    with why it didn't start (WATCH auto off, nuked, busy)."""
+    import fleet_probe
+    pid, res = fleet_probe.start_problem(candidates, statement, text, speaker=speaker, clock=clock, cli=cli)
+    first = (res or "").split("\n")[0]
+    if not first.startswith("PROBE-REQUEST"):
+        raise ValueError(first[:200] or "not started")
+    return res
 
 
 # ---------------------------------------------------------------- CLI: fleet probe hear
@@ -163,9 +271,9 @@ def read_cfg(path):
     return json.loads(text) if text.strip() else {}
 
 
-def run(stream, cfg, send, note, is_secret, parse):
-    """Drive ProbeAsks from a line stream. Returns the count of asks sent."""
-    pa = ProbeAsks(cfg, send, note, is_secret=is_secret)
+def run(stream, cfg, send, note, is_secret, parse, problem=None):
+    """Drive ProbeAsks from a line stream. Returns the count of asks and problem probes sent."""
+    pa = ProbeAsks(cfg, send, note, is_secret=is_secret, problem=problem)
     n = ended = 0
     for raw in stream:
         line = raw.strip()
@@ -220,8 +328,14 @@ def main(argv):
         if a.plain:
             print("NOTE " + s, flush=True)
 
+    def problem(text, speaker, clock, statement, candidates):
+        line = start_problem(text, speaker, clock, statement, candidates)
+        if a.plain and line:
+            print(line, flush=True)
+        return line
+
     n = run(sys.stdin, (raw or {}).get("probe") or {}, send, note, L.is_secret,
-            lambda line: L.parse_utterance(line, aliases))
+            lambda line: L.parse_utterance(line, aliases), problem=problem)
     if a.plain:
         print("DONE %d probe asks" % n, flush=True)
     return 0

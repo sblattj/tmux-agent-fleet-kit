@@ -454,7 +454,8 @@ class Listener:
         self.started = time.time()
         self.page_url = None
         self.classifier = make_classifier(cfg)
-        self.probe = probe_hear.ProbeAsks(cfg["probe"], self._probe_send, self._probe_note, is_secret=is_secret)
+        self.probe = probe_hear.ProbeAsks(cfg["probe"], self._probe_send, self._probe_note, is_secret=is_secret,
+                                          problem=self._probe_problem)
         self.probe_asks = []
         self.watchers = [Watcher(w, self) for w in cfg["watchers"]]
         for w in self.watchers:
@@ -540,7 +541,10 @@ class Listener:
             if routable:
                 self.pending.append(u)
                 for line in self.probe.hear(u["text"], u["speaker"], u["clock"]):
-                    self._note_on(u, "PROBE-ASK  sent to %s (%s)" % (self.cfg["route"]["asks"], line.split()[1]))
+                    if line.startswith("PROBE-REQUEST"):  # issue #144: a problem probe, sent to ROUTE
+                        self._note_on(u, "PROBLEM PROBE  sent to ROUTE (%s)" % line.split()[1])
+                    else:
+                        self._note_on(u, "PROBE-ASK  sent to %s (%s)" % (self.cfg["route"]["asks"], line.split()[1]))
         for w in self.watchers:
             w.on_utterance(u)
         self.classify()
@@ -648,6 +652,12 @@ class Listener:
             self.probe_asks.append(line)
         except Exception as e:
             self.set_status("probe", "probe ask to %s failed: %s" % (self.cfg["route"]["asks"], e))
+
+    def _probe_problem(self, text, speaker, clock, statement, candidates):
+        """Issue #144: one problem probe (WATCH registers it and sends ROUTE the PROBE-REQUEST); raises when refused."""
+        line = probe_hear.start_problem(text, speaker, clock, statement, candidates)
+        self.probe_asks.append(line)
+        return line
 
     def _probe_note(self, text):
         with self.lock:

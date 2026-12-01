@@ -1,4 +1,6 @@
 """Tests for issue #86 part 2: WATCH asks DECIDE for a probe when a live call names a PR, ticket, build or repo.
+Issue #144: a line that states a problem with no target starts one read-only problem probe; WATCH sends ROUTE its
+PROBE-REQUEST (ProblemHearTest, ProblemFilterTest).
 
 lib/fleet_probe_hear.py (fleet probe hear), its hook in lib/fleet_listen.py, and the PROBE-ASK line in
 lib/fleet_decisions.py intake. Stdlib unittest, temp FLEET_STATE, invented fixture text only.
@@ -18,6 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
 FLEET = os.path.join(ROOT, "bin", "fleet")
 FX = os.path.join(ROOT, "test", "fixtures", "listen", "probe-call.jsonl")
+PFX = os.path.join(ROOT, "test", "fixtures", "listen", "problem-call.jsonl")  # issue #144: a spoken problem, no repo
 sys.path.insert(0, LIB)
 
 ALIASES = {"WID": "acme/datepicker", "widget": "acme/widget", "gadget": "acme/gadget", "default": "acme/docs"}
@@ -68,6 +71,12 @@ class Base(unittest.TestCase):
         e["FLEET_ROLE"] = "watch"
         return subprocess.run([FLEET, "probe", "hear", "--config", self.write_cfg(probe), "--plain"] + list(extra),
                               input=data, capture_output=True, text=True, timeout=60, env=e)
+
+    def route_msgs(self):
+        return [m for m in read_jsonl(os.path.join(self.state, "inbox", "ORCHESTRATOR.jsonl"))]
+
+    def probe_rows(self):
+        return read_jsonl(os.path.join(self.state, "decide", "probes.jsonl"))
 
     def desk_asks(self):
         return [m["text"] for m in read_jsonl(os.path.join(self.state, "inbox", "DECISIONS.jsonl"))
@@ -256,6 +265,201 @@ class IntakeTest(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["probes"], [])
         self.assertTrue(any("not-a-repo" in s for s in json.loads(r.stdout)["skipped"]))
+
+
+class ProblemHearTest(Base):
+    """Issue #144 acceptance: a spoken problem with no repo, PR or alias sends exactly one problem probe request."""
+
+    CFG = {"problemRepos": ["acme/platform"], "minGapSec": 0}
+
+    def test_fixture_problem_sends_one_probe_request_to_route(self):
+        r = self.hear_cli(self.CFG, path=PFX)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        msgs = self.route_msgs()
+        self.assertEqual(len(msgs), 1, msgs)
+        m = msgs[0]
+        self.assertEqual(m["from"], "WATCH")
+        first, second = m["text"].split("\n")
+        self.assertRegex(first, r"^PROBE-REQUEST probe-1 acme/platform \S+probe-1\.md cli=claude dir=\S+$")
+        self.assertEqual(second, 'PROBLEM "the nightly build has timed out twice this week" (Bob_Example, 10:00:20) '
+                                 'candidates=acme/platform')
+        self.assertEqual(self.desk_asks(), [], "a problem probe goes to ROUTE, not DECIDE")
+        rows = self.probe_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["kind"], rows[0]["status"], rows[0]["target"], rows[0]["startedBy"]),
+                         ("problem", "queued", "acme/platform", "watch"))
+        self.assertEqual(rows[0]["heard"], {"text": "the nightly build has timed out twice this week",
+                                            "speaker": "Bob_Example", "clock": "10:00:20"})
+        self.assertEqual(rows[0]["what"], "timeout: the nightly build has timed out twice this week")
+        with open(os.path.join(self.state, "decide", "probe-briefs", "probe-1.md")) as f:
+            brief = f.read()
+        self.assertIn("Find likely causes and fixes for this problem.", brief)
+        self.assertIn("up to 3 solutions", brief)
+        self.assertIn("You cannot write, and you must not try", brief)
+        self.assertIn("DONE 1 probe asks", r.stdout)
+
+    def test_only_probe_requests_go_from_watch_to_route(self):
+        self.hear_cli({"problemRepos": ["acme/platform"], "aliases": ALIASES, "minGapSec": 0}, path=PFX)
+        self.hear_cli({"aliases": ALIASES, "minGapSec": 0})  # target asks: DECIDE only
+        texts = [m["text"] for m in self.route_msgs() if m["from"] == "WATCH"]
+        self.assertTrue(texts)
+        self.assertEqual([t for t in texts if not t.startswith("PROBE-REQUEST ")], [])
+        self.assertFalse([t for t in texts if t.startswith("TASK")])
+        self.assertEqual(len(self.desk_asks()), 5, "the #86 target asks are unchanged")
+
+    def test_launch_check_accepts_the_problem_row(self):
+        self.hear_cli(self.CFG, path=PFX)
+        e = dict(os.environ)
+        r = subprocess.run([FLEET, "probe", "launch-check", "probe-1"], capture_output=True, text=True, timeout=60,
+                           env=e)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("acme/platform", r.stdout)
+
+    def test_no_candidate_repo_is_noted_not_sent(self):
+        r = self.hear_cli({"minGapSec": 0}, path=PFX)
+        self.assertEqual(self.route_msgs(), [])
+        self.assertIn("no repo to search", r.stdout)
+
+    def test_problems_off_and_enabled_off_send_nothing(self):
+        for cfg in ({"problemRepos": ["acme/platform"], "problems": False},
+                    {"problemRepos": ["acme/platform"], "enabled": False}):
+            self.hear_cli(cfg, path=PFX)
+            self.assertEqual(self.route_msgs(), [], cfg)
+            self.assertEqual(self.probe_rows(), [], cfg)
+
+    def test_watch_auto_off_starts_no_problem_probe(self):
+        with open(os.path.join(self.state, "auto.json"), "w") as f:
+            json.dump({"watch": {"on": False, "by": "test"}}, f)
+        r = self.hear_cli(self.CFG, path=PFX)
+        self.assertEqual(self.route_msgs(), [])
+        self.assertEqual(self.probe_rows(), [])
+        self.assertIn("not started", r.stdout)
+
+    def test_nuked_candidate_is_refused(self):
+        e = dict(os.environ)
+        e["FLEET_ROLE"] = "decide"
+        subprocess.run([FLEET, "probe", "nuke", "acme/platform"], capture_output=True, text=True, timeout=60, env=e)
+        r = self.hear_cli(self.CFG, path=PFX)
+        self.assertEqual(self.route_msgs(), [])
+        self.assertIn("NUKED acme/platform", r.stdout)
+        self.assertEqual(self.probe_rows(), [])
+
+    def test_a_nuked_candidate_is_dropped_from_the_list(self):
+        e = dict(os.environ)
+        e["FLEET_ROLE"] = "decide"
+        subprocess.run([FLEET, "probe", "nuke", "acme/platform"], capture_output=True, text=True, timeout=60, env=e)
+        self.hear_cli({"problemRepos": ["acme/platform", "acme/infra"], "minGapSec": 0}, path=PFX)
+        rows = self.probe_rows()
+        self.assertEqual((rows[0]["target"], rows[0]["candidates"]), ("acme/infra", ["acme/infra"]))
+
+    def test_same_problem_from_a_second_listener_is_busy(self):
+        self.hear_cli(self.CFG, path=PFX)
+        r = self.hear_cli(self.CFG, path=PFX)  # fleet listen and fleet probe hear both on one call
+        self.assertEqual(len(self.route_msgs()), 1)
+        self.assertIn("BUSY", r.stdout)
+
+    def test_secret_line_is_never_sent(self):
+        self.hear_cli(self.CFG, path=PFX)
+        blob = json.dumps(self.route_msgs()) + json.dumps(self.probe_rows())
+        self.assertNotIn("FAKE0123", blob)
+        self.assertNotIn("keeps failing", blob)
+
+    def test_a_decide_or_watch_role_may_start_one_but_not_a_worker(self):
+        e = dict(os.environ)
+        e["FLEET_ROLE"] = "worker"
+        r = subprocess.run([FLEET, "probe", "start", "acme/platform", "--problem", "failure: login is broken"],
+                           capture_output=True, text=True, timeout=60, env=e)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("can't start problem probes", r.stdout + r.stderr)
+        e["FLEET_ROLE"] = "watch"
+        r = subprocess.run([FLEET, "probe", "start", "acme/platform", "--problem", "failure: login is broken"],
+                           capture_output=True, text=True, timeout=60, env=e)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.startswith("PROBE-REQUEST probe-1 acme/platform"), r.stdout)
+        e["FLEET_ROLE"] = "watch"  # a watch role still can't start a plain target probe
+        r = subprocess.run([FLEET, "probe", "start", "acme/platform"], capture_output=True, text=True, timeout=60, env=e)
+        self.assertNotEqual(r.returncode, 0)
+
+
+class ProblemFilterTest(Base):
+    """The #86 filters on problem lines: dedup per problem per call, maxPerCall, minGapSec (shared with target asks)."""
+
+    def setUp(self):
+        super().setUp()
+        self.H = load("fleet_probe_hear")
+        self.t = [1000.0]
+        self.sent, self.notes, self.started = [], [], []
+
+    def start(self, text, speaker, clock, statement, cands):
+        self.started.append((text, speaker, clock, statement, cands))
+        return "PROBE-REQUEST probe-%d %s" % (len(self.started), cands[0])
+
+    def pa(self, **cfg):
+        c = {"aliases": ALIASES, "problemRepos": ["acme/platform"]}
+        c.update(cfg)
+        return self.H.ProbeAsks(c, self.sent.append, self.notes.append, now=lambda: self.t[0], problem=self.start)
+
+    def test_problem_kinds_and_noise(self):
+        k = self.H.problem_kind
+        self.assertEqual(k("the nightly build has timed out twice this week"), "timeout")
+        self.assertEqual(k("sign-in got slow after the last deploy"), "slowdown")
+        self.assertEqual(k("checkout stopped working on Monday"), "regression")
+        self.assertEqual(k("the upload page crashed for two people"), "failure")
+        self.assertEqual(k("we don't really know why the queue backs up"), "unknown cause")
+        for calm in ("let's take a break after the demo", "morning, quick round of updates", "ship it tomorrow",
+                     "the release notes look good", "slow down, let me catch up on the slides"):
+            self.assertIsNone(k(calm), calm)
+
+    def test_dedup_per_problem_per_call(self):
+        p = self.pa(minGapSec=0)
+        p.hear("the nightly build has timed out twice this week", "A", "10:00:00")
+        p.hear("yeah the nightly build timed out again last night", "B", "10:00:30")
+        p.hear("and sign-in got slow after the last deploy", "C", "10:01:00")
+        self.assertEqual([x[3].split(":")[0] for x in self.started], ["timeout", "slowdown"])
+        p.hear("the nightly build has timed out twice this week", "A", "11:00:00", call_id="next-call")
+        self.assertEqual(len(self.started), 3, "a new call probes again")
+
+    def test_line_with_a_target_is_a_target_ask_not_a_problem(self):
+        p = self.pa(minGapSec=0)
+        p.hear("acme/widget#12 timed out again", "A", "10:00:00")
+        self.assertEqual(self.started, [])
+        self.assertEqual([x.split()[1] for x in self.sent], ["acme/widget"])
+
+    def test_max_per_call_is_shared_with_target_asks(self):
+        p = self.pa(minGapSec=0, maxPerCall=1)
+        p.hear("look at acme/widget#1", "A", "10:00:00")
+        p.hear("the nightly build has timed out twice", "A", "10:00:10")
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.notes, ['problem probe for "the nightly build has timed out twice" not sent '
+                                      '(the cap of 1 probe asks this call)'])
+
+    def test_min_gap_between_probes(self):
+        p = self.pa(minGapSec=60)
+        p.hear("the nightly build has timed out twice", "A", "10:00:00")
+        self.t[0] += 10
+        p.hear("sign-in got slow after the last deploy", "B", "10:00:10")
+        self.assertEqual(len(self.started), 1)
+        self.assertIn("the 60s gap between probe asks", self.notes[0])
+        self.t[0] += 120
+        p.hear("sign-in got slow after the last deploy", "B", "10:02:10")
+        self.assertEqual(len(self.started), 1, "a dropped problem is not queued or retried this call")
+
+    def test_secret_problem_line_dropped(self):
+        p = self.H.ProbeAsks({"problemRepos": ["acme/platform"], "minGapSec": 0}, self.sent.append,
+                             self.notes.append, is_secret=lambda s: "sk-" in s, problem=self.start)
+        p.hear("the key sk-test-FAKE0123 keeps failing", "A", "10:00:00")
+        self.assertEqual(self.started, [])
+
+    def test_no_problem_callback_means_no_problem_probes(self):
+        p = self.H.ProbeAsks({"problemRepos": ["acme/platform"], "minGapSec": 0}, self.sent.append,
+                             self.notes.append)
+        self.assertEqual(p.hear("the nightly build has timed out twice", "A", "10:00:00"), [])
+
+    def test_candidates_come_from_problem_repos_then_default(self):
+        c = self.H.problem_candidates
+        self.assertEqual(c(self.H.config({"problemRepos": ["acme/a", "bad repo"], "aliases": {"default": "acme/d"}})),
+                         ["acme/a", "acme/d"])
+        self.assertEqual(c(self.H.config({})), [])
 
 
 if __name__ == "__main__":

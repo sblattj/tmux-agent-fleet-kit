@@ -233,6 +233,12 @@ fleet decisions refresh-call <id> [--note N] [--ttl D] [--recheck-after T] [--by
 fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK lines -> task calls / fyi forward / stale list / asker ping (role decide or none; exit 4 otherwise)
                                          PROBE-ASK <o/r> "<line>" (<who>, <clock>) -> fleet probe start <o/r> --what 'heard on the call (...): "<line>"'; JSON key probes[{target,id,result}]
 fleet probe hear [--config F] [--plain]  stdin: call lines (whosaid live follow --agent events, or fleet listen lines) -> PROBE-ASK lines to $FLEET_DECIDE (#86)
+                                         a problem line with no target -> fleet probe start <cands> --problem: one
+                                         PROBE-REQUEST + PROBLEM "<line>" (<who>, <clock>) candidates=a,b to ROUTE (#144);
+                                         config probe.problems (default true), probe.problemRepos [owner/repo]
+fleet probe start <o/r>... --problem TEXT [--heard L --speaker S --clock C]  role watch|decide; refused while WATCH auto is off
+fleet probe report <id> ... --solutions JSON  up to 3 {fix, quotes, cost}: the call's options become fix 1..N, no, nuke;
+                                         a fix N pick forwards one TASK probe:<id> <repo> "fix N for <problem>: <fix>" ... by human:<Qn>
 fleet decisions forward                  forward each task call the desk answered yes with decision_answer (log row by == $FLEET_DECIDE), once
 fleet decisions learn [<id>]             one LEARN row with the human's verbatim answer (newest answered call by default); exit 3 if already learned
 ```
