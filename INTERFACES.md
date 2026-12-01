@@ -123,6 +123,10 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   `-h -b` (left), `-v` (below), `-v -b` (above), plus `-l PCT%` for `--size PCT`. `--split-right-of X` is
   `--split right --of X`. Create the session
   with `tmux new-session -d -s <session>` if `has-session` fails. Nothing else: no terminal-emulator calls.
+- Any other new-window or split-window failure (e.g. `fork failed: Device not configured` when the machine's pty pool
+  runs dry under load) is retried with backoff (0.2, 0.5, 1, then 2 s) for `FLEET_PANE_RETRY` seconds (default 30).
+  If it still fails, `FAIL tmux new-window failed (index N): <tmux's error>` (or `split-window`) carries tmux's own
+  text (#190).
 - The window script (bash) unsets CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT
   CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT
   CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH, exports FLEET_NAME=<name> FLEET_STATE, logs start/exit.
@@ -905,7 +909,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   Prints `OK window deskA moved to index 0`, `window deskA already at index 0`, or under `--dry-run`
   `window deskA: placed at index 0` (same for deskB at 1).
 - `fleet launch` (no `--split`) opens the lane window at the first free index from 2 (`new-window -t =SESSION:N`,
-  retried up to 5 times if another launch took N first), so a lane never takes 0 or 1, desks up or not.
+  retried up to 5 times if another launch took N first, i.e. tmux says `index N in use`), so a lane never takes 0 or 1,
+  desks up or not.
 - Beside a running fleet: other lanes, including pre-rename ORCHESTRATOR and DECISIONS sessions, keep their windows,
   panes, roster entries and inboxes; nothing is typed into them and no alias map is written.
 - WATCH status pane: when the run launched the WATCH desk, a non-LLM pane split under it (`split-window -v -l 12`)
@@ -914,6 +919,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   A run that did not launch WATCH adds none (`WATCH desk not launched by this run: no WATCH status pane`), so a fleet
   whose desks are all live is untouched. `--dry-run` prints `window deskB: WATCH status pane under WATCH` and the
   `would run: tmux split-window ...` line.
+  The split is retried for `FLEET_PANE_RETRY` seconds (30); one that still fails prints `WARN no WATCH status pane:
+  tmux split-window failed: <tmux's error>` and desks up goes on (#190).
 
 ### fleet desks status (bin/fleet-desks, issue #142)
 - `fleet desks status`: read-only, any role (bin/fleet skips the role guard for it). One line per desk, ROUTE DECIDE
