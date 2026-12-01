@@ -1291,6 +1291,8 @@ fleet pr-loop ls [--json]
 fleet pr-loop update <repo>#<n> [FILE|-]
 fleet pr-loop wake <repo>#<n> [--why TEXT]
 fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN]
+fleet pr-loop snapshot bitbucket|gitlab <repo path>#<n> [--config F] [--host-name N]
+fleet pr-loop discover [--config F] [--out FILE] [--json] [--ticket-re RX]
 fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>` or nothing; used by fleet park)
 ```
 
@@ -1338,7 +1340,8 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
         "reviewers": ["login", ...],     requested or past reviewers
         "build": "passing|failing|unknown",
         "reviewState": "approved|needs-work|pending",
-        "headSha": "full sha"},
+        "headSha": "full sha",
+        "host": "github|bitbucket|gitlab"},     optional, default github; the loop's goal refreshes with `snapshot <host>`
  "me": {"ids": ["login", ...],           our identities on this host (compared case-insensitively)
         "tickets": ["PROJ-123", ...]},   optional: tickets assigned to us
  "ticket": {"id": "PROJ-123", "assignee": "login" | ["login", ...]},   optional
@@ -1406,6 +1409,53 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   per pass; never to ROUTE; done loops are skipped). Best effort: an error is logged to the watch log and never changes
   DECIDE routing. The pass's JSON result carries `prLoopWakes` when any were sent.
 
+
+### Own-work sweep (lib/fleet_pr_hosts.py, issue #206)
+
+WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET requests and `gh api -X GET` only.
+
+- Config: the `prSweep` block of watch.json (a watch.json may hold only `prSweep`, no `sources`), or a file that is
+  the bare block (`--config`):
+
+```
+"prSweep": {"everyMin": 15,                                   default 15; WATCH runs the sweep when due
+  "hosts": [{"kind": "github", "name": "gh", "me": "login"},  me optional (else `gh api user`)
+            {"kind": "bitbucket", "name": "bb", "api": "https://api.bitbucket.org/2.0",   api optional
+             "repos": ["workspace/repo", ...] | "accepted",   "accepted": fleet watch repos accepted list
+             "auth": {"type": "basic", "user": "<name>", "token": "env:BB_TOKEN"}},    or bearer; refs only
+            {"kind": "gitlab", "name": "gl", "api": "https://gitlab.com/api/v4",      api optional (self-managed)
+             "auth": {"type": "bearer", "token": "keychain:gitlab-token"}}],          read_api scope
+  "tickets": [{"kind": "github"},                              is:issue is:open assignee:@me
+              {"kind": "jira", "api": "https://<site>.atlassian.net", "auth": {...}, "jql": "..."}]}
+```
+
+  `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, a credential outside `auth`.
+- Discovery: GitHub runs three searches (`is:pr is:open author:@me`, `review-requested:@me`, `reviewed-by:@me`).
+  Bitbucket Cloud lists each repo's open PRs with `q=state="OPEN" AND (author.uuid="U" OR reviewers.uuid="U")`, U
+  from `GET /user`; `next` links to another origin are refused, so the token stays on the configured host. GitLab
+  needs no repo list: `GET /merge_requests?scope=all&state=opened` once with `author_id=U` and once with
+  `reviewer_id=U`; the key is the MR's `references.full` (`group/sub/project#<iid>`).
+- GitLab snapshot: the MR (`detailed_merge_status: requested_changes` = needs-work), `/approvals` (approved_by = the
+  stamps; an error there is ignored), `/discussions` (system notes skipped; a resolvable discussion is one thread
+  whose later notes reply to its first; general comments form one `conversation` thread once we spoke there), the
+  head pipeline (success = passing, failed or canceled = failing). As on Bitbucket, a stamp's sha is the head.
+- Bitbucket snapshot: comments grouped into threads by their root (`resolution` = resolved, `parent` = replyTo,
+  deleted comments skipped), `/statuses` (any FAILED or STOPPED = failing, all SUCCESSFUL = passing), `/tasks`,
+  participants for reviewState and myStamp. Bitbucket keeps no commit on a vote, so `myStamp.sha` and
+  `lastReviewedSha` are the current head.
+- `discover`: writes every snapshot to `$FLEET_STATE/pr-sweep/sweep-<utc>.jsonl` (newest 20 kept; `--out` to choose)
+  and prints `PENDING <key> host=<h> as=<role> next="<action>" <url>` per PR waiting on us, `QUIET <key> host=<h>
+  as=<role> state=<state>` for the rest, one `TASK-CANDIDATE ticket:<ref> <ref> "<title>" <url>` per assigned ticket,
+  `ERROR <host> <why>` per failure, then `OK <n> PRs, <m> pending, <k> tickets, <e> errors; snapshots in <file>
+  (fleet pr-loop sweep <file>)`. Exit 1 on any error; one host's failure never stops the others.
+- WATCH (`fleet watch run`, step `prSweep`, state `$FLEET_STATE/watch/pr-sweep.json`): when due it runs `discover`
+  and sends DECIDE one `PR-SWEEP <n> pending: <key>(as=<role>,host=<host>) ... file=<snapshots>` line for PRs that
+  are new or changed (a new role, head or next action), one TASK-CANDIDATE per new ticket, and one `FYI WATCH: pr
+  sweep host <name> failed: <why>` per distinct failure. Run result: `prSweep: {prs, pending, sent, tickets, errors,
+  file}`, `"skipped"` when not due, `"failed"` when the sweep raised. WATCH never sends to ROUTE and never posts.
+- DECIDE: `fleet decisions intake` forwards a PR-SWEEP line to ROUTE at once, once per file, with no call (`PR-SWEEP
+  ... -> run \`fleet pr-loop sweep <file>\` decidedBy: decide:probe`, log row action `pr-sweep-forward`). ROUTE runs
+  `fleet pr-loop sweep <file>`; each loop lane asks the human before any post.
 ## fleet feed (lib/fleet_feed.py)
 
 `fleet feed ...` execs `python3 lib/fleet_feed.py ...` (stdlib only, issue #37).

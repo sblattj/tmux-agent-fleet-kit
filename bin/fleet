@@ -71,7 +71,7 @@
 #   fleet pr-loop update <repo>#<n> [FILE|-]            the loop lane records its latest evaluation in $FLEET_STATE/pr-loops.json
 #   fleet pr-loop wake <repo>#<n> [--why TEXT]          fleet send to the loop lane (reopens a parked one)
 #   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN]   a snapshot from GitHub via gh api (lib/fleet_pr_loop.py)
-#   fleet pr-loop snapshot bitbucket <ws/repo>#<n>      the same from Bitbucket Cloud (host entry from watch.json prSweep)
+#   fleet pr-loop snapshot bitbucket|gitlab <path>#<n>  the same from Bitbucket Cloud or GitLab (host entry from watch.json prSweep)
 #   fleet pr-loop discover [--config F] [--out F]       WATCH's sweep (#206): my review requests, authored PRs and tickets
 #   fleet who-opened <pr-url | owner/repo#N> [--json] which lane session opened (or linked) that PR: lane, session id and
 #                                                       transcript path, from the private ledger $FLEET_STATE/pr-ledger.jsonl

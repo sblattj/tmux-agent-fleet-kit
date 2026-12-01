@@ -18,8 +18,11 @@ Kinds:
              workspace/slug, or "accepted" for the human-accepted list) and an `auth` block of credential refs
              (env:, keychain:, cmd:, resolved by fleet_watch_creds; values only ever go into the Authorization header).
              Per repo one list call: q=state="OPEN" AND (author.uuid="U" OR reviewers.uuid="U").
-GitLab is not covered yet: its merge requests carry approvals and discussions on separate endpoints with their own
-resolution model; the adapter shape fits, but it needs its own mapping and tests (issue #206).
+  gitlab     GitLab REST v4 (api default https://gitlab.com/api/v4; self-managed: https://<host>/api/v4). No repo
+             list: one global call each for scope=all&state=opened&author_id=U and &reviewer_id=U, U from GET /user.
+             Snapshot: the MR, /discussions (system notes skipped; resolvable discussions are threads, general
+             comments one "conversation" thread once we spoke there), /approvals, the head pipeline. Auth: a bearer
+             token reference (a personal or project access token with read_api).
 
 Ticket kinds (sweep_tickets): github (is:issue is:open assignee:@me through gh) and jira (JQL
 assignee = currentUser() AND resolution = Unresolved over REST, same auth block shape).
@@ -46,7 +49,7 @@ HTTP_TIMEOUT = 30
 MAX_PAGES = 10
 PAGELEN = 50
 USER_AGENT = "fleet-pr-sweep"
-PR_KINDS = ("github", "bitbucket")
+PR_KINDS = ("github", "bitbucket", "gitlab")
 TICKET_KINDS = ("github", "jira")
 
 
@@ -253,13 +256,118 @@ class BitbucketHost:
                 "lastReviewedSha": last_rev, "myStamp": my_stamp}
 
 
-HOSTS = {"github": GithubHost, "bitbucket": BitbucketHost}
+# ---------------------------------------------------------------- GitLab (REST v4)
+
+_TASK_BOX = re.compile(r"^\s*[-*] \[( |x|X)\] (.*)$", re.M)
+
+
+class GitlabHost:
+    kind = "gitlab"
+    API = "https://gitlab.com/api/v4"
+
+    def __init__(self, cfg, env=None, state=None):
+        self.cfg = cfg
+        self.http = _Http(cfg.get("api") or self.API, cfg.get("auth"), env)
+        self.uid = None
+
+    def _list(self, path, params=None):
+        """GitLab pages by ?page=N (no next link in the body): stop at a short page or MAX_PAGES."""
+        out = []
+        for page in range(1, MAX_PAGES + 1):
+            d = self.http.get(path, dict(params or {}, per_page=100, page=page))
+            rows = [v for v in d if isinstance(v, dict)] if isinstance(d, list) else []
+            out.extend(rows)
+            if len(rows) < 100:
+                break
+        return out
+
+    def me(self):
+        u = self.http.get("/user") or {}
+        if not u.get("username") or u.get("id") is None:
+            raise HostError("GET /user: no username")
+        self.uid = u["id"]
+        return [u["username"], str(u["id"])]
+
+    def discover(self, ids):
+        uid = self.uid if self.uid is not None else (ids[1] if len(ids) > 1 else None)
+        if uid is None:
+            raise HostError("gitlab: no user id")
+        keys = []
+        for who in ("author_id", "reviewer_id"):
+            for mr in self._list("/merge_requests", {"state": "opened", "scope": "all", who: uid}):
+                full = (mr.get("references") or {}).get("full") or ""
+                path, _, iid = full.rpartition("!")
+                if path and iid.isdigit():
+                    k = "%s#%d" % (path, int(iid))
+                    if k not in keys:
+                        keys.append(k)
+        return keys
+
+    def snapshot(self, key, ids):
+        prl = _prl()
+        repo, n = prl.parse_key(key)
+        base = "/projects/%s/merge_requests/%d" % (urllib.parse.quote(repo, safe=""), n)
+        p = self.http.get(base) or {}
+        idset = {str(i).casefold() for i in ids}
+        state = {"opened": "open", "merged": "merged"}.get(p.get("state") or "opened", "declined")
+        head = p.get("sha") or ""
+        author = (p.get("author") or {}).get("username") or ""
+        reviewers = []
+        for r in p.get("reviewers") or []:
+            who = (r or {}).get("username")
+            if who and who not in reviewers and who != author:
+                reviewers.append(who)
+        try:
+            ap = self.http.get(base + "/approvals") or {}
+        except HostError:
+            ap = {}  # approvals can be off on a plan or project; the MR still evaluates
+        approvers = [((a or {}).get("user") or {}).get("username") or "" for a in ap.get("approved_by") or []]
+        for who in approvers:
+            if who and who not in reviewers and who != author:
+                reviewers.append(who)
+        changes = (p.get("detailed_merge_status") == "requested_changes")
+        review_state = "needs-work" if changes else ("approved" if approvers else "pending")
+        my_stamp = {"value": "approved", "sha": head} if any(a.casefold() in idset for a in approvers if a) else None
+        threads, conv, spoke = [], [], False
+        for d in self._list(base + "/discussions"):
+            notes = [x for x in d.get("notes") or [] if isinstance(x, dict) and not x.get("system")]
+            if not notes:
+                continue
+            items = []
+            for i, x in enumerate(notes):
+                who = (x.get("author") or {}).get("username") or ""
+                spoke = spoke or who.casefold() in idset
+                item = {"id": str(x.get("id")), "author": who, "at": x.get("created_at"), "body": x.get("body") or ""}
+                if i and not d.get("individual_note"):
+                    item["replyTo"] = str(notes[0].get("id"))  # a discussion is one thread under its first note
+                items.append(item)
+            if d.get("individual_note") or not notes[0].get("resolvable"):
+                conv.extend(items)
+            else:
+                threads.append({"id": str(d.get("id")), "resolved": all(x.get("resolved") for x in notes
+                                                                         if x.get("resolvable")),
+                                "comments": items})
+        if conv and any(c["author"].casefold() in idset for c in conv):
+            threads.append({"id": "conversation", "resolved": False,
+                            "comments": sorted(conv, key=lambda c: str(c.get("at") or ""))})
+        pipe = ((p.get("head_pipeline") or {}).get("status") or "").lower()
+        build = "passing" if pipe == "success" else ("failing" if pipe in ("failed", "canceled") else "unknown")
+        tasks = [{"open": m.group(1) == " ", "text": m.group(2).strip()}
+                 for m in _TASK_BOX.finditer(p.get("description") or "")]
+        return {"pr": {"key": key, "host": self.kind, "url": p.get("web_url") or "", "state": state,
+                       "author": author, "title": p.get("title") or "", "branch": p.get("source_branch") or "",
+                       "reviewers": reviewers, "build": build, "reviewState": review_state, "headSha": head},
+                "me": {"ids": list(ids)}, "threads": threads, "tasks": tasks,
+                "lastReviewedSha": head if (spoke or my_stamp) else None, "myStamp": my_stamp}
+
+
+HOSTS = {"github": GithubHost, "bitbucket": BitbucketHost, "gitlab": GitlabHost}
 
 
 def host_for(cfg, env=None, state=None):
     kind = (cfg or {}).get("kind")
     if kind not in HOSTS:
-        raise HostError("no PR host kind %r (github, bitbucket; gitlab is not covered yet)" % kind)
+        raise HostError("no PR host kind %r (github, bitbucket, gitlab)" % kind)
     return HOSTS[kind](cfg, env, state)
 
 

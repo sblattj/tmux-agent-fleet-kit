@@ -421,6 +421,21 @@ fleet pr-loop start acme/widget#12 --as reviewer --cli claude   # one PR by hand
 fleet pr-loop snapshot github acme/widget#12 | fleet pr-loop eval   # state, reasons, next action (no side effects)
 fleet pr-loop ls                         # KEY AS LANE STATE NEXT UPDATED
 fleet pr-loop wake acme/widget#12 --why "new comment"
+fleet pr-loop discover                   # PENDING / TASK-CANDIDATE lines from the prSweep hosts in watch.json
+```
+
+- WATCH sweeps your own work (issue #206): with a `prSweep` block in watch.json it finds, every `everyMin` minutes,
+  the PRs that request your review and the PRs you opened, on GitHub (`gh`), Bitbucket Cloud and GitLab, plus the tickets
+  assigned to you (GitHub issues, Jira). New pending PRs go to DECIDE as one `PR-SWEEP` line that DECIDE forwards to
+  ROUTE, which starts the loop lanes with `fleet pr-loop sweep <file>`; each new ticket is a TASK-CANDIDATE call.
+  WATCH never posts or merges.
+
+```json
+"prSweep": {"everyMin": 15,
+  "hosts": [{"kind": "github"},
+            {"kind": "bitbucket", "repos": ["workspace/repo"],
+             "auth": {"type": "basic", "user": "me", "token": "keychain:bitbucket-token"}}],
+  "tickets": [{"kind": "github"}]}
 ```
 
 - A PR is `waiting-on-us`, `waiting-on-them` or `done`. You are its author when you opened it or its ticket (from the
@@ -854,6 +869,7 @@ python3 -m unittest test/test_side_mcp.py   # side runs over MCP: side_start|end
 python3 -m unittest test/test_side_watch.py   # side runs: watcher marks done/timeout/failed, kills past the bound, one parent message
 python3 -m unittest test/test_side_run.py   # fleet side run -- CMD: detached, no tty, env contract, exit + tokens recorded
 python3 -m unittest test.test_pr_loop   # PR loops: waiting-on-us predicate, ownership, registry, GitHub producer on a stub gh, WATCH wake
+python3 -m unittest test.test_pr_sweep  # WATCH's own-work sweep on a stub gh and a stub Bitbucket server: review request, authored PR, tickets, intake forward
 bash test/test_pr_loop.sh     # PR loops end to end: sweep, idempotent start, role guard, wake, park guard, a real goal-lane start
 python3 -m unittest test/test_watch_ado.py test/test_watch_gitlab.py test/test_watch_confluence.py test/test_watch_github.py test/test_watch_jira.py test/test_watch_bitbucket.py   # WATCH adapters on recorded fixtures
 python3 -m unittest test/test_watch_webhook.py   # WATCH webhook receiver: signatures, loopback-only bind, spool, webhook+poll dedupe

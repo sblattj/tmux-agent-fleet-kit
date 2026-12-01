@@ -63,6 +63,25 @@ BB = {
 }
 
 
+# GitLab: grp/sub/svc!3 asks for my review (nested group path); a reviewer note on it is not mine to answer yet
+GL_MR = "/api/v4/projects/grp%2Fsub%2Fsvc/merge_requests/3"
+GL = {
+    "/api/v4/user": {"id": 42, "username": "human-example"},
+    "/api/v4/merge_requests?author_id": [],
+    "/api/v4/merge_requests?reviewer_id": [{"iid": 3, "references": {"full": "grp/sub/svc!3"}}],
+    GL_MR: {"iid": 3, "state": "opened", "title": "Bump the client", "sha": "d" * 40,
+            "author": {"username": "dev-example"}, "reviewers": [{"username": "human-example"}],
+            "web_url": "https://gitlab.example/grp/sub/svc/-/merge_requests/3", "source_branch": "bump",
+            "detailed_merge_status": "mergeable", "head_pipeline": {"status": "success"},
+            "description": "- [x] tests\n- [ ] changelog"},
+    GL_MR + "/approvals": {"approved_by": []},
+    GL_MR + "/discussions": [
+        {"id": "d1", "individual_note": True, "notes": [{"id": 9, "system": True, "body": "requested review",
+                                                         "author": {"username": "dev-example"}}]}],
+}
+BB.update(GL)
+
+
 def read(path):
     with open(path) as f:
         return f.read()
@@ -85,7 +104,13 @@ class _BB(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         u = urllib.parse.urlsplit(self.path)
         _BB.seen.append((u.path, self.headers.get("Authorization") or ""))
-        body = self.routes.get(u.path)
+        q = urllib.parse.parse_qs(u.query)
+        if u.path == "/api/v4/merge_requests":  # GitLab's one global list: which filter is the route
+            body = self.routes.get(u.path + ("?author_id" if "author_id" in q else "?reviewer_id"))
+        elif u.path.startswith("/api/v4/") and q.get("page", ["1"]) != ["1"]:
+            body = []  # GitLab pages: everything fits on page 1
+        else:
+            body = self.routes.get(u.path)
         if body is None:
             self.send_response(404)
             self.end_headers()
@@ -259,6 +284,47 @@ class TestWatchSweep(SweepCase):
         self.assertEqual(_BB.seen, [])
 
 
+class TestGitlab(SweepCase):
+    def gl_cfg(self):
+        return self.sweep_cfg(hosts=[{"kind": "gitlab", "name": "gl", "api": self.api.replace("/2.0", "/api/v4"),
+                                      "auth": {"type": "bearer", "token": "env:BB_TEST_TOKEN"}}], tickets=[])
+
+    def test_watch_reports_a_gitlab_review_request(self):
+        self.write_watch(self.gl_cfg())
+        r = self.run_watch()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(json.loads(r.stdout)["prSweep"]["errors"], 0, r.stdout)
+        self.assertIn("grp/sub/svc#3(as=reviewer,host=gitlab)", self.texts("DECIDE"))
+        self.assertTrue(all(a == "Bearer tok-example" for p, a in _BB.seen if p.startswith("/api/v4/")), _BB.seen)
+
+    def test_snapshot_gitlab_maps_the_schema(self):
+        cfg = os.path.join(self.state, "ps.json")
+        with open(cfg, "w") as f:
+            json.dump(self.gl_cfg(), f)
+        snap = lambda: subprocess.run([FLEET, "pr-loop", "snapshot", "gitlab", "grp/sub/svc#3", "--config", cfg],
+                                      env=self.env(), capture_output=True, text=True, timeout=60)
+        r = snap()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        s = json.loads(r.stdout)
+        self.assertEqual((s["pr"]["host"], s["pr"]["build"], s["pr"]["reviewers"], s["threads"]),
+                         ("gitlab", "passing", ["human-example"], []))  # the system note is not a thread
+        self.assertEqual([t["open"] for t in s["tasks"]], [False, True])
+        import fleet_pr_loop as P
+        ev = P.evaluate(s)
+        self.assertEqual((ev["as"], ev["state"]), ("reviewer", "waiting-on-us"), ev)
+        first = {x["code"] for x in ev["reasons"]}
+        self.assertIn("open-task", first)
+        self.assertGreater(len(first), 1, ev)  # a review is owed too, not only the task
+        # control: once I approved the head, only the open task is left
+        BB[GL_MR + "/approvals"] = {"approved_by": [{"user": {"username": "human-example"}}]}
+        try:
+            s = json.loads(snap().stdout)
+        finally:
+            BB[GL_MR + "/approvals"] = {"approved_by": []}
+        self.assertEqual(s["myStamp"], {"value": "approved", "sha": "d" * 40})
+        self.assertEqual({x["code"] for x in P.evaluate(s)["reasons"]}, {"open-task"}, P.evaluate(s))
+
+
 class TestIntakeForward(SweepCase):
     def test_decide_intake_forwards_pr_sweep_to_route_once(self):
         line = "PR-SWEEP 1 pending: ws/app#7(as=author,host=bitbucket) file=/tmp/sweep-x.jsonl"
@@ -319,8 +385,9 @@ class TestConfig(unittest.TestCase):
     def test_prsweep_validation(self):
         import fleet_watch_contract as C
         self.assertEqual(C.pr_sweep_errors({"hosts": [{"kind": "github"}]}), [])
-        errs = C.pr_sweep_errors({"hosts": [{"kind": "gitlab"}]})
-        self.assertTrue(any("gitlab is not covered yet" in e for e in errs), errs)
+        self.assertEqual(C.pr_sweep_errors({"hosts": [{"kind": "gitlab"}]}), [])
+        errs = C.pr_sweep_errors({"hosts": [{"kind": "gitea"}]})
+        self.assertTrue(any("is not one of github, bitbucket, gitlab" in e for e in errs), errs)
         errs = C.pr_sweep_errors({"hosts": [{"kind": "bitbucket", "token": "x"}]})
         self.assertTrue(any("repos" in e for e in errs), errs)
         self.assertTrue(any("outside an auth block" in e for e in errs), errs)

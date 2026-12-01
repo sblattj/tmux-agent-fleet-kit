@@ -488,7 +488,7 @@ def validate_config(cfg):
     return errs
 
 
-PR_SWEEP_HOSTS = ("github", "bitbucket")
+PR_SWEEP_HOSTS = ("github", "bitbucket", "gitlab")
 PR_SWEEP_TICKETS = ("github", "jira")
 
 
@@ -514,9 +514,7 @@ def pr_sweep_errors(ps):
                 errs.append("%s is not an object" % where)
                 continue
             if h.get("kind") not in kinds:
-                errs.append("%s.kind %r is not one of %s%s" % (where, h.get("kind"), ", ".join(kinds),
-                                                               " (gitlab is not covered yet)" if group == "hosts"
-                                                               else ""))
+                errs.append("%s.kind %r is not one of %s" % (where, h.get("kind"), ", ".join(kinds)))
             if h.get("kind") == "bitbucket" and not (isinstance(h.get("repos"), list) or
                                                      h.get("repos") in ("accepted", "active")):
                 errs.append("%s.repos must be a list of workspace/repo, or \"accepted\"" % where)

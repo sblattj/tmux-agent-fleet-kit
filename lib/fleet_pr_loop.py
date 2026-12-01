@@ -21,11 +21,11 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         message the loop lane through `fleet send` (which reopens a parked lane first)
   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--ticket-re RE]
         a snapshot from GitHub through `gh api` (read-only)
-  fleet pr-loop snapshot bitbucket <workspace/repo>#<n> [--me ID] [--config F] [--host-name N]
+  fleet pr-loop snapshot bitbucket|gitlab <repo path>#<n> [--me ID] [--config F] [--host-name N]
         the same from Bitbucket Cloud, with the host entry (api, auth refs) from watch.json prSweep.hosts
   fleet pr-loop discover [--config F] [--out F] [--json] [--ticket-re RE]
         WATCH's sweep (issue #206): every open PR where the human is the author or a reviewer on each prSweep host
-        (github, bitbucket), snapshotted into one JSONL file; one PENDING line per PR that waits on us, one
+        (github, bitbucket, gitlab), snapshotted into one JSONL file; one PENDING line per PR that waits on us, one
         TASK-CANDIDATE line per assigned ticket. Read-only. ROUTE starts the loops: fleet pr-loop sweep <file>.
   fleet pr-loop lane-state <lane>    internal (fleet-lifecycle park guard): "<state> <key>" of the lane's loop
 
@@ -55,7 +55,7 @@ FIX_RE = re.compile(r"\b(fixed|fixes|addressed|implemented|resolved|done|pushed|
 SHA_RE = re.compile(r"\b([0-9a-f]{7,40})\b")
 GOAL_TURNS = 300
 WAITING = "waiting-on-us"
-SNAPSHOT_HOSTS = ("github", "bitbucket")
+SNAPSHOT_HOSTS = ("github", "bitbucket", "gitlab")
 
 
 # ---------------------------------------------------------------- paths, time, keys
