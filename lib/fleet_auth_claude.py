@@ -184,10 +184,12 @@ def _step(argv, action, env_extra):
 class _Login:
     """`claude auth login --claudeai` on a pty the kit owns. Its output is read, never echoed."""
 
-    def __init__(self):
+    def __init__(self, argv=None, env_extra=None):
+        argv = argv or [claude_bin(), "auth", "login", "--claudeai"]
         env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
         env["BROWSER"] = "/usr/bin/true" if os.path.exists("/usr/bin/true") else "true"
         env["COLUMNS"], env["LINES"] = "4000", "50"  # one long line: the URL never wraps
+        env.update(env_extra or {})
         self.buf = ""
         self.pid, self.fd = pty.fork()
         if self.pid == 0:  # child
@@ -196,7 +198,7 @@ class _Login:
             except OSError:
                 pass
             try:
-                os.execvpe(claude_bin(), [claude_bin(), "auth", "login", "--claudeai"], env)
+                os.execvpe(argv[0], argv, env)
             finally:
                 os._exit(127)
         try:

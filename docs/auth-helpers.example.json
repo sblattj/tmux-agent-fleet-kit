@@ -18,5 +18,21 @@
     "name": "stopping-keychain-dialog-storms",
     "ref": "skill:stopping-keychain-dialog-storms",
     "use": "a storm of keychain 'not found' dialogs from a CLI looking up a missing item"
+  },
+  {
+    "name": "acme-mcp-consent",
+    "ref": "~/bin/acme-mcp-consent",
+    "use": "`fleet auth mcp-login acme`: the browser half for the placeholder provider acme (account check, consent quirks, Accept)",
+    "mcp": "acme",
+    "hook": [
+      "~/bin/acme-mcp-consent"
+    ],
+    "cli": "claude",
+    "hosts": [
+      "auth.acme.example"
+    ],
+    "verify": [
+      "~/bin/acme-mcp-read-one"
+    ]
   }
 ]

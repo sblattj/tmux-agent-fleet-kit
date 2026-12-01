@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Fake per-provider consent hook for test_auth_mcp.py: fake_hook <consent|close>. Every call goes to
+$FAKE_MCP_DIR/hook.log with: action, argv, the URL file's mode, whether the URL file held the URL, and whether the URL
+reached argv or any env value. consent marks $FAKE_MCP_DIR/consented (the browser reaching the CLI's callback).
+$FAKE_HOOK_MODE: ok | fail | mismatch | leak (prints the URL) | paste (writes $FAKE_MCP_REDIRECT to the redirect file)."""
+import json
+import os
+import stat
+import sys
+
+D = os.environ["FAKE_MCP_DIR"]
+action = sys.argv[-1]
+uf = os.environ.get("FLEET_AUTH_MCP_URL_FILE", "")
+url, mode600 = "", None
+if uf and os.path.exists(uf):
+    mode600 = stat.S_IMODE(os.stat(uf).st_mode) == 0o600
+    with open(uf) as f:
+        url = f.read()
+in_env = bool(url) and any(url in v for v in os.environ.values())
+in_argv = bool(url) and any(url in a for a in sys.argv)
+with open(os.path.join(D, "hook.log"), "a") as f:
+    f.write(json.dumps({"action": action, "argv": sys.argv[1:], "mode600": mode600, "hasUrl": "authorize?" in url,
+                        "urlInEnv": in_env, "urlInArgv": in_argv,
+                        "server": os.environ.get("FLEET_AUTH_MCP_SERVER")}) + "\n")
+if action == "close":
+    print(json.dumps({"ok": True}))
+    sys.exit(0)
+mode = os.environ.get("FAKE_HOOK_MODE", "ok")
+if mode == "fail":
+    print(json.dumps({"ok": False, "reason": "no Accept button on the consent page"}))
+    sys.exit(1)
+if mode == "mismatch":
+    print(json.dumps({"ok": False, "mismatch": True, "reason": "page signed in as bob***@example.com"}))
+    sys.exit(1)
+if mode == "leak":
+    print("opening " + url)
+if mode == "paste":
+    with open(os.environ["FLEET_AUTH_MCP_REDIRECT_FILE"], "w") as f:
+        f.write(os.environ["FAKE_MCP_REDIRECT"])
+open(os.path.join(D, "consented"), "w").close()
+print(json.dumps({"ok": True}))

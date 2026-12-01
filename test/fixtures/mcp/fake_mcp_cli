@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Fake `claude mcp login NAME` / `opencode mcp auth NAME` for test_auth_mcp.py. Installed under either name.
+State in $FAKE_MCP_DIR:
+  cli.log    one JSON line per run: argv, BROWSER, whether stdin is a tty, where `open` resolves on PATH
+  cli.pid    this process's pid; grandchild.pid the pid of a sleeper (SIGHUP ignored) it leaves when $FAKE_MCP_GRANDCHILD=1
+$FAKE_MCP_MODE:
+  listen (default)  print a localhost line and the authorize URL, wait for $FAKE_MCP_DIR/consented (the browser hitting
+                    the callback), print $FAKE_MCP_SUCCESS (default "Authentication successful!"), exit 0
+  reauth            first ask "Re-authenticate? (y/n)" and exit 1 unless the answer is y, then as listen
+  paste             print the URL and "Paste the redirect URL:", exit 0 only when the line equals $FAKE_MCP_REDIRECT
+  nourl             print no URL and sleep
+  silent            as listen but print no success text
+  fail              as listen but exit 2 after consent
+  hang              print the URL and never exit"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+D = os.environ["FAKE_MCP_DIR"]
+mode = os.environ.get("FAKE_MCP_MODE", "listen")
+with open(os.path.join(D, "cli.log"), "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "name": os.path.basename(sys.argv[0]),
+                        "browser": os.environ.get("BROWSER"), "tty": os.isatty(0),
+                        "open": shutil.which("open") or ""}) + "\n")
+with open(os.path.join(D, "cli.pid"), "w") as f:
+    f.write(str(os.getpid()))
+if os.environ.get("FAKE_MCP_GRANDCHILD"):
+    # ignores SIGHUP, like a script(1) wrapper that outlives the pty closing: only a kill of the group stops it
+    g = subprocess.Popen(["sleep", "300"], preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+    with open(os.path.join(D, "grandchild.pid"), "w") as f:
+        f.write(str(g.pid))
+URL = os.environ.get("FAKE_MCP_URL") or ("https://auth.acme.example/authorize?response_type=code&client_id=fake-client"
+                                         "&state=fakestate999&redirect_uri=http%3A%2F%2Flocalhost%3A19876%2Fcallback")
+
+
+def say(s):
+    sys.stdout.write(s.replace("\n", "\r\n"))
+    sys.stdout.flush()
+
+
+if mode == "nourl":
+    say("Starting OAuth flow...\n")
+    time.sleep(300)
+    sys.exit(1)
+if mode == "reauth":
+    say("acme already has valid credentials. Re-authenticate? (y/n) ")
+    if sys.stdin.readline().strip() != "y":
+        say("\nCancelled\n")
+        sys.exit(1)
+say("Callback server listening on http://localhost:19876/callback\n")
+say("Authorize in your browser:\n%s\n" % URL)
+if mode == "paste":
+    say("Paste the redirect URL: ")
+    line = sys.stdin.readline().strip()
+    sys.exit(0 if line == os.environ.get("FAKE_MCP_REDIRECT") else 1)
+say("Waiting for authorization...\n")
+if mode == "hang":
+    time.sleep(300)
+mark = os.path.join(D, "consented")
+for _ in range(600):
+    if os.path.exists(mark):
+        break
+    time.sleep(0.1)
+else:
+    sys.exit(1)
+if mode == "fail":
+    say("Authentication failed\n")
+    sys.exit(2)
+if mode != "silent":
+    say(os.environ.get("FAKE_MCP_SUCCESS", "Authentication successful!") + "\n")
+sys.exit(0)

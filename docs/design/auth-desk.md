@@ -196,6 +196,32 @@ argv) or `auth/claude-login.json` `{"driver": [...]}` replaces it. It waits for 
 rows: `claude-login` (step whoami/verify/login, result ok/mismatch/account-changed/failed). The wrong-account abort is
 tested only against fixture pages (`test/fixtures/claude/`), never a live wrong-account login.
 
+## MCP server login (#108)
+`fleet auth mcp-login SERVER [--cli claude|opencode] [--ask A<n>] [--json]` (AUTH or the human) renews an HTTP MCP
+server's OAuth grant with no human step, where the only built-in fix was the CLI's interactive MCP menu. The kit owns
+the generic half; the browser half is a per-provider hook the human writes, because every consent page differs.
+1. The hook comes from `auth/helpers.json`: the entry whose `"mcp"` is SERVER, with a `"hook"` argv. No entry, no
+   login; it is refused before the slot is taken. The kit ships no provider hook.
+2. The CLI's own login verb runs on a pty the kit holds: `claude mcp login SERVER` (default) or
+   `opencode mcp auth SERVER` (`"cli": "opencode"` or `--cli`), or the entry's `"login"` argv. `BROWSER` is a no-op
+   and `open`/`xdg-open` are shadowed on PATH, so it prints the authorize URL (the first non-localhost URL with
+   `client_id=` or `response_type=`) instead of opening the human's browser. The URL must be https, and on the
+   entry's `"hosts"` list when it has one.
+3. The URL goes into a 0600 file in a 0700 temp dir; `hook consent` gets its path in `FLEET_AUTH_MCP_URL_FILE`, never
+   the URL itself, and drives the consent page (check the account, provider quirks, Accept), so the browser lands on
+   the CLI's localhost callback. A CLI that asks for the redirect URL instead (`claude mcp login --no-browser`): the
+   hook writes it to `FLEET_AUTH_MCP_REDIRECT_FILE` and the kit types it into the pty, then wipes the file. A hook
+   that finds the browser on another account returns `{"ok": false, "mismatch": true}` (exit 3, nothing consented).
+4. The CLI must exit 0 within `FLEET_AUTH_MCP_SECS` (default 180), with its success text when it has one: opencode
+   prints "Authentication successful" and exits 0 on its errors too. Prompts are answered from the entry's
+   `"answers"` (`[[regex, text]]`); opencode's "Re-authenticate?" gets `y` by default.
+5. The entry's optional `"verify"` argv (one read call through the server) must exit 0, else exit 4.
+Every exit runs `hook close` once consent started, kills the CLI's whole process group (a `script(1)` wrapper
+outlives a TERM to its child and the pty closing; never `pkill -f`), wipes the URL and redirect files and removes the
+temp dir. The URL never reaches argv, env, stdout or the log; hook output holding it is discarded. Log rows:
+`mcp-login` (server, step url/consent/cli/verify, result ok/mismatch/verify-failed/failed). Tests:
+`test/test_auth_mcp.py` with a fake CLI and hook (`test/fixtures/mcp/`).
+
 Who may run what (`FLEET_ROLE`; unset is the human's own shell):
 
 | Verb | Allowed |
@@ -206,7 +232,7 @@ Who may run what (`FLEET_ROLE`; unset is the human's own shell):
 | `breach` | everyone (the lane BROWSER guard runs it) |
 | `confirm` (optional, never asked for) | the human; decide with `--quote` (the human's typed words) |
 | `freeze`, `thaw` | route, decide, the human |
-| `restore git-host`, `rotate git-host`, `claude-login` | auth, the human |
+| `restore git-host`, `rotate git-host`, `claude-login`, `mcp-login` | auth, the human |
 | `renew` | everyone (only auth and the human renew; others file one ask) |
 | `doctor`, `keys` | everyone |
 

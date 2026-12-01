@@ -63,6 +63,11 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
                                                         AUTH only: sign the Claude CLI in again with no human step, only as
                                                         the expected account (default: the one ~/.claude.json has now) and
                                                         its organization (lib/fleet_auth_claude.py)
+  fleet auth mcp-login SERVER [--cli claude|opencode] [--ask A<n>] [--json]
+                                                        AUTH only: renew an HTTP MCP server's OAuth grant with no human
+                                                        step: the CLI's own login on a kit-held pty, the authorize URL
+                                                        in a 0600 file for the human's per-provider hook (helpers.json,
+                                                        "mcp": SERVER), then wait and verify (lib/fleet_auth_mcp.py)
   fleet auth keys git-host --host H --owner O [--json]  anyone: the SSH, GPG and deploy keys a revoke of the grant behind
                                                         the token would delete with it (ids and titles only)
 
@@ -70,12 +75,13 @@ Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
                    ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | resolved | started | number-shown | ended |
                    confirmed | push-unexpected | breach | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
-                   token-restore | token-rotate | claude-login (those carry host, owner, step, result, expires; token-keys carries key ids and titles; never a token or key). `when` is the
+                   token-restore | token-rotate | claude-login | mcp-login (those carry host, owner, step, result, expires; token-keys carries key ids and titles; never a token or key). `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
   freeze.json      present while sign-ins are frozen ({at, by, reason})
   helpers.json     optional, written by the human, never by the kit: [{name, ref, use}] pointing at their own local
                    scripts and skills ($FLEET_AUTH_HELPERS overrides the path). The kit ships no helper content.
+                   An entry with "mcp": SERVER and a "hook" argv is the browser half of `fleet auth mcp-login SERVER`.
 
 Rules the code enforces:
   - begin, number and end run only as role auth or in the human's own shell (no FLEET_ROLE); every other role is
@@ -117,6 +123,8 @@ githost = _load("fleet_auth_githost")
 githost.bind(sys.modules[__name__])  # it uses this module's log, lock, begin/end and guards
 claude = _load("fleet_auth_claude")
 claude.bind(sys.modules[__name__])
+mcp = _load("fleet_auth_mcp")
+mcp.bind(sys.modules[__name__], claude)
 SLOT_SECS_DEFAULT = 900
 RESULTS = ("ok", "failed", "cancelled")
 FLOWS = ("password", "session")
@@ -844,8 +852,8 @@ def helpers():
         return p, None
     if not isinstance(data, list):
         raise Refused("%s must be a JSON list of {name, ref, use}" % p)
-    return p, [{"name": str(h.get("name", "")), "ref": str(h.get("ref", "")), "use": str(h.get("use", ""))}
-               for h in data if isinstance(h, dict)]
+    return p, [{"name": str(h.get("name", "")), "ref": str(h.get("ref", "")), "use": str(h.get("use", "")),
+                "mcp": str(h.get("mcp") or "")} for h in data if isinstance(h, dict)]
 
 
 # ---------------------------------------------------------------- cli
@@ -853,7 +861,7 @@ def helpers():
 def fmt(r):
     bits = ["%s %s %-19s by=%s for=%s" % (r.get("at"), r.get("id"), r.get("event"), r.get("by"), r.get("for")),
             "what=%s" % json.dumps(r.get("what"))]
-    for k in ("when", "host", "owner", "step", "result", "login", "expires", "sign_in", "flow", "match", "ask", "url",
+    for k in ("when", "server", "host", "owner", "step", "result", "login", "expires", "sign_in", "flow", "match", "ask", "url",
               "why", "note", "quote"):
         if r.get(k):
             bits.append("%s=%s" % (k, json.dumps(r[k]) if k in ("why", "note", "quote") else r[k]))
@@ -944,6 +952,12 @@ def main(argv=None):
                     help="its organization uuid; needed when --expect-account is not the account the config has now")
     cl.add_argument("--ask", dest="ask_id", default="", help="the ask this login serves, A<n>")
     cl.add_argument("--json", action="store_true")
+    ml = sp.add_parser("mcp-login", help="AUTH only: renew an HTTP MCP server's OAuth grant, no human step")
+    ml.add_argument("server", help="the MCP server's name, as the CLI knows it")
+    ml.add_argument("--cli", default="", choices=("", "claude", "opencode"),
+                    help="whose login verb to run (default: the helpers.json entry's cli, else claude)")
+    ml.add_argument("--ask", dest="ask_id", default="", help="the ask this login serves, A<n>")
+    ml.add_argument("--json", action="store_true")
     ky = sp.add_parser("keys", help="the SSH, GPG and deploy keys a revoke of the token's grant would delete")
     ky.add_argument("kind", choices=("git-host",))
     ky.add_argument("--host", default="github.com")
@@ -1061,7 +1075,8 @@ def main(argv=None):
                       "[{\"name\", \"ref\", \"use\"}])" % p)
             else:
                 for h in hs:
-                    print("%s\t%s\t%s" % (h["name"], h["ref"], h["use"]))
+                    print("%s\t%s\t%s%s" % (h["name"], h["ref"], h["use"],
+                                              "\t(mcp-login hook for %s)" % h["mcp"] if h["mcp"] else ""))
         elif args.cmd == "restore" and args.dry_run:
             ok, rows = githost.dry_run(githost.find_entry(args.host, args.owner))
             for r in rows:
@@ -1118,6 +1133,14 @@ def main(argv=None):
             else:
                 print("%s claude login: %s" % ("OK" if rc == 0 else "FAIL", r.get("reason") or
                                                "signed in as %s, organization as expected" % r.get("account")))
+            return rc
+        elif args.cmd == "mcp-login":
+            rc, r = mcp.login(args.server, ask_id=args.ask_id, cli_name=args.cli)
+            if args.json:
+                print(json.dumps(dict(r, rc=rc), sort_keys=True))
+            else:
+                print("%s mcp login %s: %s" % ("OK" if rc == 0 else "FAIL", args.server, r.get("reason") or
+                                               ("renewed and verified" if r.get("verified") else "renewed")))
             return rc
         elif args.cmd == "keys":
             e = githost.find_entry(args.host, args.owner)
