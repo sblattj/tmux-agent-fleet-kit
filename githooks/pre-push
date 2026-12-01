@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Refuse pushing any new commit whose message carries an AI attribution trailer (Co-Authored-By,
+# Claude-Session-Id). Catches what commit-msg cannot: rebases, cherry-picks, --no-verify (#123).
+# Published history is never rewritten, so only commits the remote does not have yet are checked.
+# Then runs the clone's own .git/hooks/pre-push (for example an identity guard) with the same input.
+set -u
+remote=$1
+zero=0000000000000000000000000000000000000000
+pattern='^[[:space:]]*(co-authored-by|claude-session-id)[[:space:]]*:'
+input=$(cat)
+bad=0
+while read -r lref lsha rref rsha; do
+  [ -n "${lsha:-}" ] || continue
+  [ "$lsha" = "$zero" ] && continue                      # a delete
+  [ "$(git cat-file -t "$lsha" 2>/dev/null)" = commit ] || lsha=$(git rev-parse -q --verify "$lsha^{commit}" 2>/dev/null) || continue
+  if [ "$rsha" != "$zero" ] && git cat-file -e "$rsha^{commit}" 2>/dev/null; then
+    shas=$(git rev-list "$lsha" --not "$rsha" --remotes="$remote")
+  else
+    shas=$(git rev-list "$lsha" --not --remotes="$remote")
+  fi
+  for sha in $shas; do
+    hits=$(git log -1 --format=%B "$sha" | grep -iE "$pattern" || true)
+    if [ -n "$hits" ]; then
+      echo "REFUSED (pre-push): $(git log -1 --format='%h %s' "$sha" | cut -c1-90) on $rref carries:" >&2
+      printf '%s\n' "$hits" | sed 's/^/    /' >&2
+      bad=1
+    fi
+  done
+done <<EOF
+$input
+EOF
+if [ "$bad" = 1 ]; then
+  echo "This public repo takes no AI attribution trailer. Reword those commits before pushing (they are not published yet)." >&2
+  exit 1
+fi
+own="$(git rev-parse --git-common-dir)/hooks/pre-push"
+if [ -x "$own" ]; then printf '%s\n' "$input" | "$own" "$@"; exit $?; fi
+exit 0

@@ -844,6 +844,11 @@ Every change to the kit starts as an issue on this repo, and the commit that lan
 account ids, hostnames, URLs or local paths; describe the problem and the change in the kit's own terms. A change
 that landed without one gets a backfilled issue, closed with a link to its commit.
 
+Commits carry no AI attribution trailer (`Co-Authored-By:`, `Claude-Session-Id:`). Turn on the repo's git hooks
+once per clone with `git config core.hooksPath "$(git rev-parse --show-toplevel)/githooks"`: `commit-msg` refuses a
+message with one, `pre-push` refuses pushing a new commit with one (rebases and `--no-verify` included), and both then
+run the clone's own `.git/hooks` of the same name. The `no-ai-trailers` workflow checks the same thing after a push.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

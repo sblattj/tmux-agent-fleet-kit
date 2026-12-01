@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Refuse a commit message that carries an AI attribution trailer (Co-Authored-By, Claude-Session-Id).
+# This is a public repo: its commits carry none (#123). Turn the hooks on once per clone with
+#   git config core.hooksPath githooks
+# Then runs the clone's own .git/hooks/commit-msg, if any.
+set -u
+msg=${1:?commit-msg: no message file}
+pattern='^[[:space:]]*(co-authored-by|claude-session-id)[[:space:]]*:'
+# git strips '#' comment lines after this hook runs, so ignore them here too.
+hits=$(grep -v '^#' "$msg" | grep -iE "$pattern" || true)
+if [ -n "$hits" ]; then
+  echo "REFUSED (commit-msg): this public repo takes no AI attribution trailer. Remove:" >&2
+  printf '%s\n' "$hits" | sed 's/^/    /' >&2
+  exit 1
+fi
+own="$(git rev-parse --git-common-dir)/hooks/commit-msg"
+if [ -x "$own" ]; then exec "$own" "$@"; fi
+exit 0

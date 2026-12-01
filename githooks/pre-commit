@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# core.hooksPath githooks replaces .git/hooks, so pass pre-commit through to the clone's own hook
+# (for example an identity guard) when there is one (#123).
+own="$(git rev-parse --git-common-dir)/hooks/pre-commit"
+if [ -x "$own" ]; then exec "$own" "$@"; fi
+exit 0
