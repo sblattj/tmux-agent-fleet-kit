@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.11 (2026-12-01)
+
+### Fixed
+
+- `fleet learn serve` now stops on SIGTERM (kill, tmux kill-pane) through the same clean close as the other served pages: `server_close()` joins the handler threads (#201), `$FLEET_STATE/learn-ui.url` is removed and it exits 0. Before, it had no SIGTERM handler, so the default action killed it (exit -15) and left a stale `learn-ui.url` pointing at a dead port. `test/test_serve_shutdown.py` now covers the LEARN page too. A running LEARN page picks up the fix when it restarts. (#209)
+
 ## v0.47.10 (2026-12-01)
 
 ### Fixed
