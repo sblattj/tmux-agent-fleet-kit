@@ -1,11 +1,12 @@
 // Mount point state: the tab list (CMD, MTR, LRN, then one per worker lane), polling of lanes, calls and auth at
-// the api-v1.md intervals, and the active tab. Owner: lead.
+// the api-v1.md intervals, and the active tab. Owner: lead (fe-shell wires the tab bar lanes and the shortcuts).
 import { useEffect, useMemo, useState, type JSX } from "react";
 import { poll, type Api } from "./api/client";
 import type { AuthState, Call, LanesState, TabSpec } from "./api/types";
 import { AuthBanner } from "./shell/AuthBanner";
 import { TabBar } from "./shell/TabBar";
 import { Workspace } from "./shell/Workspace";
+import { tabIndexForKey } from "./shell/status";
 
 export const LANES_MS = 1500;
 export const CALLS_MS = 1500;
@@ -48,11 +49,10 @@ export function App(p: { api: Api }): JSX.Element {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
-      const n = Number(e.key);
-      if (n >= 1 && n <= 9 && tabs[n - 1]) {
+      const i = tabIndexForKey(e);
+      if (i !== null && tabs[i]) {
         e.preventDefault();
-        setActive(tabs[n - 1]!.id);
+        setActive(tabs[i]!.id);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -62,7 +62,7 @@ export function App(p: { api: Api }): JSX.Element {
   return (
     <div className="app">
       <AuthBanner auth={auth} />
-      <TabBar tabs={tabs} active={tab.id} onPick={setActive} />
+      <TabBar tabs={tabs} active={tab.id} onPick={setActive} lanes={lanes?.lanes} />
       {lanes ? (
         <Workspace tab={tab} lanes={lanes} calls={calls} api={p.api} />
       ) : (
