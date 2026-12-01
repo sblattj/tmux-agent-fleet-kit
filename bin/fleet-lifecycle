@@ -851,6 +851,21 @@ def tick_hooks(args):
         print("WARN tick hooks: %s" % e, file=sys.stderr)
 
 
+def bundle_lines(fs):
+    """issue #152: one line per live worker lane whose current goal names 2+ issue/PR refs with no bundle reason."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return []
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_items
+        live = set(f["name"] for f in fs if f.get("status") == "live" and f.get("paneAlive"))
+        return fleet_items.tick_lines(load_roster(), live)
+    except Exception as e:  # bookkeeping: never breaks the tick
+        return ["WARN bundle check: %s" % e]
+
+
 def cmd_tick(args):
     cmd_tick_table(args)
     tick_hooks(args)
@@ -891,6 +906,8 @@ def cmd_tick_table(args):
     dl = desks_line(load_roster())
     if dl:
         print(dl)
+    for ln in bundle_lines(fs):
+        print(ln)
     for ln in stale_mesh_lines():
         print(ln)
     for ln in unread_lines():

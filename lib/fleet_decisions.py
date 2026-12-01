@@ -1186,13 +1186,28 @@ def _start_probe(cid, tmeta):
 
 
 LANES_HINT = ("Lanes: one lane per independent item in this task (each bug, ticket or PR). Bundle items into one lane"
-              " only when they share files or must land in order, and say why in the launch note. (issue #139)")
+              " only when they share files or must land in order, and say why with --bundle-reason (the launcher refuses"
+              " a multi-ref lane without one). (issues #139, #152)")
+
+
+def _items_line(t):
+    """issue #152: line 2 of a TASK opens with the item count, so a 6-item TASK visibly expects 6 or more lanes."""
+    try:
+        import fleet_items
+        items = fleet_items.refs(" ".join(str(t.get(k) or "") for k in ("ref", "quote", "url")))
+    except ImportError:
+        items = []
+    if not items:
+        return "Items: 1 (no issue or PR refs found; count the independent items yourself): expect a lane per item."
+    n = len(items)
+    return "Items: %d (%s): expect %d lane%s or more, one per item; split any item rated above 5 into sub-lanes." % (
+        n, ", ".join(items), n, "" if n == 1 else "s")
 
 
 def _task_text(cid, t):
-    return 'TASK %s %s "%s" %s by human:%s\n%s' % (t["eid"], t.get("ref") or "-",
-                                                   (t.get("quote") or "").replace('"', "'"), t.get("url") or "-", cid,
-                                                   LANES_HINT)
+    return 'TASK %s %s "%s" %s by human:%s\n%s %s' % (t["eid"], t.get("ref") or "-",
+                                                      (t.get("quote") or "").replace('"', "'"), t.get("url") or "-",
+                                                      cid, _items_line(t), LANES_HINT)
 
 
 def _probe_hook(cid, choice, meta):

@@ -6,7 +6,9 @@
 #   fleet launch [opts] <name> prompt <text|file>       plain first prompt
 #   fleet launch [opts] <name> desk   [text|file]       standing decisions desk (never a /goal)
 #   fleet launch [opts] <name> resume <session-id>      resume a saved session under the same name
-#   fleet ls                                            roster and liveness, one line per lane
+#   fleet ls                                            roster and liveness, one line per lane; a lane whose goal names
+#                                                       2+ issue/PR refs adds items=N bundle="<reason>" or
+#                                                       items=N BUNDLED-NO-REASON (issue #152)
 #   fleet attach                                        tmux attach to the fleet session
 #   fleet decisions serve|tui|pick|ask|find|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
 #   fleet layout                                        print the tmux window/pane map
@@ -94,6 +96,10 @@
 #   --yes                         launch past the cost-mode spend guard (cost_cap reached today); a resume, a fresh reopen from the
 #                                 lane's handoff, a desk launch and a dry run are not guarded. Cost mode on also exports
 #                                 CLAUDE_CODE_DISABLE_ARTIFACT=1 in a claude lane (--env CLAUDE_CODE_DISABLE_ARTIFACT=0 wins)
+#   --bundle-reason R             a worker goal (its goal statement) or prompt that names 2+ issue/PR refs (#N, owner/repo#N, an
+#                                 issue or PR URL) is refused without it, dry runs too, unless the goal JSON has bundleReason;
+#                                 relaunches are not checked. Items and reason go to the roster and
+#                                 $FLEET_STATE/routing-log.jsonl with the goal's complexity and parent (issue #152)
 #   --cost-tag T                  FLEET_COST_TAG and OTEL fleet.cost_tag (else a goal-mode worker's goal costTag, else roles.toml cost_tag);
 #                                 only the lane's own: an inherited FLEET_COST_TAG or fleet.cost_tag is dropped, never doubled
 #   --dir D                       working dir (default $FLEET_DIR, else $PWD)
@@ -321,7 +327,7 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 # ---------------------------------------------------------------- launch
 cmd_launch() {
   local cli=claude model= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0
+  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 bundlereason= bundleset=0
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
@@ -335,6 +341,7 @@ cmd_launch() {
       --keep-tools) [ $# -ge 2 ] || usage; keep=$2; shift 2 ;;
       --env) [ $# -ge 2 ] || usage; envs+=("$2"); shift 2 ;;
       --cost-tag) [ $# -ge 2 ] || usage; costtag=$2; shift 2 ;;
+      --bundle-reason) [ $# -ge 2 ] || usage; bundlereason=$2; bundleset=1; shift 2 ;;
       --mcp) [ $# -ge 2 ] || usage; mcpadd=${mcpadd:+$mcpadd,}$2; mcpset=1; shift 2 ;;
       --mcp-only) [ $# -ge 2 ] || usage; mcponly=$2; mcpset=1; shift 2 ;;
       --no-mcp) mcponly=none; mcpset=1; shift ;;
@@ -434,6 +441,21 @@ cmd_launch() {
   # so a reopen under cost mode keeps the complexity's model instead of falling to the no-goal sonnet
   mgoal=$gpath
   if [ -z "$mgoal" ] && [ "$relaunch" = 1 ] && [ "$role" = worker ]; then mgoal=$(roster_get "$name" goalFile); fi
+  # issue #152: one lane per independent item. A new worker launch (goal or prompt, not a relaunch) whose goal statement
+  # or prompt names 2+ issue/PR refs is refused without --bundle-reason (or the goal JSON's bundleReason), dry runs too.
+  local items= itemsjson=
+  if [ "$bundleset" = 1 ] && [ -z "${bundlereason//[[:space:]]/}" ]; then die "--bundle-reason needs the reason (shared files or fixed order)"; fi
+  if [ "$role" = worker ] && [ "$relaunch" = 0 ] && { [ "$mode" = goal ] || [ "$mode" = prompt ]; }; then
+    local itf=() irc=0 ierr
+    ierr=$(mktemp "${TMPDIR:-/tmp}/fleet-items-err.XXXXXX")
+    if [ "$mode" = goal ] && [ -n "$gpath" ]; then itf=(--goal "$gpath")
+    else itf=(--text "$(mktemp "${TMPDIR:-/tmp}/fleet-items.XXXXXX")"); printf '%s' "$text" > "${itf[1]}"
+      [ "$mode" = prompt ] || itf=(--condition "${itf[1]}"); fi
+    itemsjson=$(python3 "$ROOT/lib/fleet_items.py" check "${itf[@]}" --name "$name" ${bundlereason:+--bundle-reason "$bundlereason"} 2>"$ierr") || irc=$?
+    case ${itf[0]} in --text|--condition) rm -f "${itf[1]}" ;; esac
+    items=$(sed -n 's/^FAIL //p' "$ierr" | head -1); rm -f "$ierr"
+    [ "$irc" = 0 ] || die "${items:-bundle check failed (exit $irc)}"
+  fi
   # issue #143: --model beats roles.toml [model], which beats the cost-mode preset (#147), which beats the kit default
   # (opus, claude only). The roster's modelSource says which: flag, file, cost-mode or kit (#147).
   local mrow= msrc= mrc=0 modelsrc=kit
@@ -860,6 +882,10 @@ EOF
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
     --arg msrc "$modelsrc" --arg gfile "$gpath" \
     '{name:$name,cli:$cli,mode:$mode,role:$role,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $gfile=="" then {} else {goalFile:$gfile} end)')"
+  if [ -n "$itemsjson" ]; then # issue #152: the items and bundle reason in the roster and the routing log
+    roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
+    python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2
+  fi
   flog "$name launched cli=$cli mode=$mode pane=$pane"
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
@@ -1312,8 +1338,10 @@ proof_agy() { # name pane mode resume-sid log
 # ---------------------------------------------------------------- other commands
 cmd_ls() {
   [ -s "$ROSTER" ] || { echo "(no lanes)"; cost_ls_line; return 0; }
-  local names n pane alive meshes mesh sides
+  local names n pane alive meshes mesh sides itags itag
   names=$(jq -r 'keys[]' "$ROSTER")
+  # issue #152: items=N bundle="<reason>" (or BUNDLED-NO-REASON) for a lane whose goal names 2+ issue/PR refs
+  itags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_items.py" ls 2>/dev/null || true)
   # mesh=yes: the lane has the fleet MCP (peer_inbox); no: it reads $FLEET_STATE/inbox/<name>.jsonl by hand
   meshes=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_mesh.py" mesh 2>/dev/null || true)
   # side runs (issue #17): "<parent>\t  -> S1 ..." per running run, printed under the parent's line
@@ -1322,8 +1350,9 @@ cmd_ls() {
     pane=$(roster_get "$n" pane)
     if pane_alive "$pane"; then alive=alive; else alive=dead; fi
     mesh=$(printf '%s\n' "$meshes" | awk -v n="$n" '$1 == n {print $2; exit}')
-    printf '%s cli=%s mode=%s pane=%s %s mesh=%s session=%s\n' "$n" "$(roster_get "$n" cli)" "$(roster_get "$n" mode)" \
-      "${pane:--}" "$alive" "${mesh:-?}" "$(roster_get "$n" session_id)"
+    itag=$(printf '%s\n' "$itags" | awk -F '\t' -v n="$n" '$1 == n {print $2; exit}')
+    printf '%s cli=%s mode=%s pane=%s %s mesh=%s session=%s%s\n' "$n" "$(roster_get "$n" cli)" "$(roster_get "$n" mode)" \
+      "${pane:--}" "$alive" "${mesh:-?}" "$(roster_get "$n" session_id)" "${itag:+ $itag}"
     printf '%s\n' "$sides" | awk -F '\t' -v n="$n" '$1 == n {print $2}'
   done
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_side.py" roster --gone 2>/dev/null || true

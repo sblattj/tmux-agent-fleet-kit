@@ -87,7 +87,8 @@ Writers update roster.json atomically (write temp file in the same dir, then `mv
 ```
 fleet launch [--cli claude|codex|opencode|kiro|agy] [--role R] [--model M] [--dir D] [--split right|left|above|below --of NAME [--size PCT] | --split-right-of NAME] [--dry-run] [--no-proof] [--yes]
              <name> goal <condition.txt> | prompt <text|file> | desk [text|file] | resume <session-id>
-fleet ls                      roster + liveness (pane alive?) + mesh=yes|no, one line per lane
+fleet ls                      roster + liveness (pane alive?) + mesh=yes|no, one line per lane; items=N bundle="R" or
+                              items=N BUNDLED-NO-REASON when the goal names 2+ issue/PR refs (issue #152)
 fleet attach                  tmux attach -t $FLEET_TMUX_SESSION
 fleet layout                  print the tmux window/pane map
 fleet stop <name>             kill that pane (asks nothing; used by tests and retire)
@@ -1765,3 +1766,21 @@ fleet bootstrap ...                                                             
   `idle_park` for the role, issue #143): `FAIL <NAME> is a standing desk (role R) and is never parked; to retire it:
   fleet handoff <NAME>, then fleet stop <NAME>` (plus ` (set idle_park in roles.toml to let it idle-park)` for the
   last four), exit 1.
+
+## Work items per lane (issue #152)
+
+- `lib/fleet_items.py` finds a goal's work-item refs: issue/PR URLs (`/issues/N`, `/pull/N`, `/-/merge_requests/N`),
+  `owner/repo#N` and bare `#N` (folded into an `owner/repo#N` with the same number). Anchors (`#issuecomment-1`, `#L10`)
+  are not refs. Only the goal statement counts (the string, or an object goal's title and objective); a prompt launch
+  counts the prompt.
+- A new worker launch (goal or prompt mode, not a resume or handoff relaunch) naming 2+ refs fails with
+  `FAIL bundle: <name> names N items (...)` unless `--bundle-reason R` or the goal's `bundleReason` is set. The check
+  runs before `--dry-run` prints anything.
+- The roster row gets `items` and `bundleReason`; `$FLEET_STATE/routing-log.jsonl` gets one row per checked launch:
+  `{at, name, items, itemCount, bundleReason, complexity, parent, split}`, `split` being `whole`, `sub-lane of REF` or
+  `needs split (rated N > 5)`.
+- Goal JSON: optional `parent` (the shared parent ref of a split sub-lane) and `bundleReason`, both non-empty strings;
+  `fleet-goal new` takes `--complexity N`, `--parent REF` and `--bundle-reason R`.
+- `fleet tick` prints `bundled: <name> goal names N items (...) with no bundle reason; ...` for a live worker lane whose
+  current goal file names 2+ refs with no reason (a goal edited after launch, or a lane started before #152).
+- A forwarded `TASK`'s second line starts `Items: N (refs): expect N lanes or more, ...`.
