@@ -195,11 +195,14 @@ def renew(events=False):
         elif _ask_open(e):
             out.append((s, "ask already open"))
         else:
-            bits = ["renew %s (%s, expiry %s): %s; %s" % (row_what(e), why, s["expiresAt"], hint, _after(e))]
-            if s["store"]:
-                bits.append("stored in %s" % s["store"])
+            # the auth log cuts `what` at 300 chars: the step that stops the re-asks, the owner and the store go
+            # first, the free-text hint last (#176)
+            bits = ["renew %s (%s, expiry %s), %s" % (row_what(e), why, s["expiresAt"], _after(e))]
             if s["owner"]:
                 bits.append("owner %s" % s["owner"])
+            if s["store"]:
+                bits.append("stored in %s" % s["store"])
+            bits.append("how: %s" % hint)
             row, _ = A.ask("; ".join(bits), "the renew watch found it")
             out.append((s, "asked AUTH %s" % row["id"]))
     return out

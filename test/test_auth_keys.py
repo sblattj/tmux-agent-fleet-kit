@@ -163,6 +163,32 @@ class KeyExpiryCase(unittest.TestCase):
         self.assertIn("ask already open", out)
         self.assertRegex(out, r"key/maps-api: .*: ok")
 
+    def test_a_long_hint_never_cuts_the_key_set_step_or_the_owner(self):
+        hint = "open the vendor console in the browser that holds the session, " * 5  # well over 300 chars
+        self.add("speech-api", 5, "--renew", hint.strip(), "--owner", "AUTH", "--store", "keychain speech-api-key")
+        rc, out = self.run_fa("renew", role="watch", name="WATCH")
+        self.assertEqual(rc, 0, out)
+        what = self.asks()[0]["what"]
+        self.assertIn("fleet auth key set speech-api --expires", what)
+        self.assertIn("owner AUTH", what)
+        self.assertIn("keychain speech-api-key", what)
+
+    def test_a_broken_registry_keeps_the_token_pass_and_the_events_exit(self):
+        with open(self.keys_path(), "w") as f:
+            f.write("{not json")
+        rc, out = self.run_fa("renew", "--events", role="watch", name="WATCH")
+        self.assertEqual(rc, 0, out)  # the tick reads a non-zero exit as "say nothing", tokens included
+        self.assertIn("keys.json", out)
+        rc, out = self.run_fa("renew", role="watch", name="WATCH")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("(no git-host tokens configured", out)  # the token pass still printed
+        self.assertIn("FAIL keys:", out)
+        rc, out = self.run_fa("doctor", "--no-keys")
+        self.assertIn("git-host tokens", out)
+        self.assertIn("FAIL keys:", out)
+        rc, out = self.run_fa("doctor", "--no-keys", "--json")
+        self.assertIn("keys.json", json.loads(out)["keysError"])
+
     def test_renew_as_auth_prints_due_with_the_hint_and_files_no_ask(self):
         self.add("speech-api", 5, "--renew", "mint a new key in the vendor console")
         rc, out = self.run_fa("renew", role="auth", name="AUTH")

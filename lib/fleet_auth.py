@@ -1243,7 +1243,10 @@ def main(argv=None):
             return 1
         elif args.cmd == "renew":
             res = githost.renew(args.events)
-            kres = keys.renew(args.events)
+            try:  # a broken key registry never hides the token pass or fails the tick's --events read (#176)
+                kres, kerr = keys.renew(args.events), ""
+            except Refused as ex:
+                kres, kerr = [], str(ex)
             for e, p, action in res:
                 if args.events:
                     if action == "event":
@@ -1259,8 +1262,12 @@ def main(argv=None):
                         print(keys.event_line(ks_))
                     continue
                 print(keys.line(ks_, action))
-            if not kres and not args.events:
+            if kerr:
+                print("FAIL keys: %s" % kerr, file=sys.stderr if args.events else sys.stdout)
+            elif not kres and not args.events:
                 print("(no API keys registered: %s)" % keys.path())
+            if kerr and not args.events:
+                return 1
             return 1 if any(a.startswith("not renewed") for _, _, a in res) else 0
         elif args.cmd == "key":
             if args.key_cmd == "set":
@@ -1333,10 +1340,15 @@ def main(argv=None):
             return 0
         elif args.cmd == "doctor":
             rc, rows, extra, src = githost.doctor(keys=not args.no_keys)
-            krows = [keys.status(e) for e in keys.entries()]
+            try:
+                krows, kerr = [keys.status(e) for e in keys.entries()], ""
+            except Refused as ex:
+                krows, kerr = [], str(ex)
             if args.json:
-                print(json.dumps({"tokens": rows, "ghFailed": extra, "source": src, "keys": krows, "rc": rc},
-                                 indent=2))
+                d = {"tokens": rows, "ghFailed": extra, "source": src, "keys": krows, "rc": rc}
+                if kerr:
+                    d["keysError"] = kerr
+                print(json.dumps(d, indent=2))
                 return rc
             print("git-host tokens (from %s):" % src)
             for r in rows:
@@ -1362,6 +1374,8 @@ def main(argv=None):
                                                                                          a["state"]))
             if not rows and not extra:
                 print("  (none: list them in %s)" % githost.config_path())
+            if kerr:
+                print("FAIL keys: %s" % kerr)
             if krows:
                 print("API keys (from %s):" % keys.path())
                 for k in krows:

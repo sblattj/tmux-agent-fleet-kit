@@ -1809,8 +1809,10 @@ fleet bootstrap ...                                                             
     Ld)`, FLAG `OK`, `SOON` (days <= lead) or `EXPIRED`.
   - `renew`: a key is due inside `leadDays` (default `FLEET_AUTH_KEY_LEAD_DAYS`, 14) or past expiry. The kit never
     renews a key. Auth and unset get `due, renew: <hint>; then fleet auth key set NAME --expires <new date>`; any other
-    role files one `ask` (`renew API key 'NAME' (...)`, with the hint, store and owner) while it is open, so a resolved
-    ask whose expiry was not moved is asked again. `--events`: `auth.key-expiring` / `auth.key-expired`, `ref`
+    role files one `ask` (`renew API key 'NAME' (...), then fleet auth key set ...; owner ...; stored in ...; how:
+    <hint>`, the hint last so the 300-char cut never drops the step, #176) while it is open, so a resolved ask whose
+    expiry was not moved is asked again. A broken registry is one `FAIL keys: ...` line (stderr under `--events`):
+    the token lines still print, `--events` still exits 0, plain `renew` exits 1, `doctor --json` adds `keysError`. `--events`: `auth.key-expiring` / `auth.key-expired`, `ref`
     `key:NAME`; the roles.toml expiry wake counts them as `N key(s)`. Keys never change renew's exit code.
 - `claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]` (auth or unset; #77,
   `lib/fleet_auth_claude.py`): runs `claude auth login --claudeai` on a pty (API keys unset, `BROWSER` a no-op), checks

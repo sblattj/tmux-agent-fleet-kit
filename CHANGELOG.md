@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.46.1 (2026-12-01)
+
+### Fixed
+
+- The ask a due API key files put the renew hint first, and the auth log cuts `what` at 300 chars, so a long hint dropped the `fleet auth key set NAME --expires` step, the owner and the store. The step, owner and store now come first and the hint last (`how: ...`). A broken `keys.json` (bad JSON, an unknown field) no longer takes the git-host pass down with it: `renew` prints the token lines and one `FAIL keys: ...` line, `renew --events` still exits 0 so the tick's hourly token wake keeps working, and `doctor` prints the tokens plus the FAIL line (`keysError` in `--json`). Two tests in `test/test_auth_keys.py`, both red on v0.46.0. (#176)
+
 ## v0.46.0 (2026-12-01)
 
 ### Added
