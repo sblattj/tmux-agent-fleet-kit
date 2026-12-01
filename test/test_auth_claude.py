@@ -103,8 +103,11 @@ class ClaudeLoginCase(unittest.TestCase):
             self.assertNotIn(CODE.split("#")[0], b)
             self.assertNotIn(EMAIL, b)  # only the masked form is ever logged
         self.assertEqual(glob.glob(os.path.join(self.tmp, "fleet-claude-login.*")), [])
-        ps = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True).stdout
-        self.assertNotIn(os.path.join(FIX, "fake_claude"), ps)
+        # Only this test's own login children (pids fake_claude logged in this test's FAKE_CLAUDE_DIR): shards of
+        # this file run at once, so a machine-wide `ps` name match would see another shard's fake_claude.
+        for run in self.claude_runs():
+            ps = subprocess.run(["ps", "-p", str(run["pid"]), "-o", "command="], capture_output=True, text=True).stdout
+            self.assertNotIn(os.path.join(FIX, "fake_claude"), ps, "login child %d still runs" % run["pid"])
 
     # ------------------------------------------------------------ the guard
 
