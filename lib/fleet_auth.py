@@ -48,7 +48,9 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
   fleet auth restore git-host --host H --owner O [--ask A<n>] [--dry-run]
                                                         AUTH only: bring a per-owner git-host token back: (1) the cached
                                                         token, (2) the browser if signed in as O, (3) the password
-                                                        injector, (4) a DECIDE call. Steps 2 and 3 run in begin/end
+                                                        injector, (4) a DECIDE call. Steps 2 and 3 run in a begin/end
+                                                        slot restore takes itself, so never run it inside your own
+                                                        `fleet auth begin` (it is refused while the slot is held)
   fleet auth rotate git-host --host H --owner O [--whole-grant] [--ask A<n>]
                                                         AUTH only: replace a leaked token: list keys, revoke the old one
                                                         first, mint after, flag lost keys. A gh OAuth token is never

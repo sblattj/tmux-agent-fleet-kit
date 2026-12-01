@@ -111,6 +111,7 @@ class FakeTab:
         self.after_otp = "home"
         self._pending = None
         self.stale = []  # states shown before the real one: a new tab's about:blank, a page still up after a click
+        self.picker_who = login  # the "Signed in as" row of the device account picker (device_kind select-account)
 
     def goto(self, url):
         self.path = urllib.parse.urlsplit(url).path
@@ -144,6 +145,11 @@ class FakeTab:
             return len("".join(self.typed))
         if tag == "set-code":
             return True
+        if tag == "pick-account":
+            owner = json.loads(expr[expr.rindex("})(") + 3:-1])
+            if self.kind == "select-account" and self.picker_who.lower() == owner.lower():
+                return {"who": self.picker_who, "x": 20, "y": 20}
+            return {"who": self.picker_who}
         if tag in ("ready", "ua"):
             return "complete" if tag == "ready" else "Chrome"
         raise AssertionError("unexpected page expression %s" % tag)
@@ -158,7 +164,10 @@ class FakeTab:
         self.stale = [before, before]
         t, self._pending = self._pending, None
         self.clicked.append(t)
-        if self.kind == "device-code" and t == "continue":
+        if self.kind == "select-account":
+            self.clicked[-1] = "continue as %s" % self.picker_who
+            self.kind = "device-code"
+        elif self.kind == "device-code" and t == "continue":
             self.kind = "authorize"
         elif self.kind == "authorize" and t.startswith("authorize"):
             self.kind = "done"
@@ -321,6 +330,23 @@ class StepCase(unittest.TestCase):
             S.device_flow(tab, HOST, "alice", "repo")
         self.assertEqual(tab.typed, [])
         self.assertEqual(self.srv.polls, 0)
+
+    def test_device_account_picker_continues_only_as_the_owner(self):
+        tab = FakeTab(self.srv, device_kind="select-account")
+        r = S.device_flow(tab, HOST, "alice", "repo")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(tab.clicked[0], "continue as alice")
+        self.assertEqual(self.held("alice"), self.srv.token)
+
+    def test_device_account_picker_on_another_account_picks_nothing(self):
+        for who in ("mallory", "alice2", "alic"):
+            tab = FakeTab(self.srv, device_kind="select-account")
+            tab.picker_who = who
+            with self.assertRaisesRegex(S.StepError, "picker is signed in as %s, not alice; not picking" % who):
+                S.device_flow(tab, HOST, "alice", "repo")
+            self.assertEqual((tab.clicked, tab.typed), ([], []))
+        self.assertEqual(self.srv.polls, 0)
+        self.assertEqual(self.held("alice"), "")
 
     def test_sudo_page_fails_confirm_without_a_password_filler(self):
         tab = FakeTab(self.srv, device_kind="sudo")

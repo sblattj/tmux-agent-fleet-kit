@@ -277,7 +277,8 @@ STATE_JS = r"""/*fleet:state*/(() => {
   const q = s => [...document.querySelectorAll(s)].filter(vis);
   const p = location.pathname;
   let kind = 'unknown';
-  if (q('input[name^="user-code-"], input[name="user_code"], #user-code-0').length) kind = 'device-code';
+  if (p.startsWith('/login/device/select_account') && q('form[action="/login/device/select_account"] [type=submit], form[action="/login/device/select_account"] button').length) kind = 'select-account';
+  else if (q('input[name^="user-code-"], input[name="user_code"], #user-code-0').length) kind = 'device-code';
   else if (q('input[name="authorize"], button[name="authorize"]').length || /authorize/i.test(q('button[type=submit], input[type=submit]').map(b => b.innerText || b.value).join(' '))) kind = 'authorize';
   else if (/congratulations|you're all set|device (is )?(now )?connected/i.test(txt)) kind = 'done';
   else if (/(code|device).{0,40}(invalid|expired|not valid)|activation failed/i.test(txt)) kind = 'bad-code';
@@ -330,6 +331,26 @@ SET_CODE_JS = r"""/*fleet:set-code*/((c) => {
   const chars = c.replace(/-/g, '').split('');
   many.forEach((i, k) => { i.value = chars[k] || ''; fire(i); });
   return many.length > 0;
+})(%s)"""
+
+# The device flow's account picker (/login/device/select_account, shown when the browser holds several accounts).
+# Only the row "Signed in as <login>" with its own Continue form (posting to /login/device/select_account) is ever
+# used, and only when <login> is exactly the owner. The other rows post to /switch_account and are never touched.
+PICK_ACCOUNT_JS = r"""/*fleet:pick-account*/((owner) => {
+  const f = [...document.forms].find(f => f.getAttribute('action') === '/login/device/select_account');
+  if (!f) return {who: ''};
+  let row = f, who = '';
+  for (let i = 0; i < 6 && row.parentElement && !who; i++) {
+    row = row.parentElement;
+    const m = row.innerText.replace(/\s+/g, ' ').trim().match(/^signed in as (\S+)$/i);
+    if (m) who = m[1];
+  }
+  if (!who || who.toLowerCase() !== owner.toLowerCase()) return {who: who};
+  const b = f.querySelector('button[type=submit], input[type=submit], button');
+  if (!b || b.disabled) return {who: who};
+  b.scrollIntoView({block: 'center'});
+  const r = b.getBoundingClientRect();
+  return {who: who, x: r.left + r.width / 2, y: r.top + r.height / 2};
 })(%s)"""
 
 NUDGE_LINKS = ["ask me later", "not now", "skip for now", "skip", "remind me later"]
@@ -675,6 +696,19 @@ def store_token(host, owner, tok):
 
 # ---------------------------------------------------------------- the device flow
 
+def pick_account(tab, owner, s, kinds, also=()):
+    """On the device flow's account picker, continue as owner (only if the signed-in row is exactly owner), then wait
+    for kinds again. Any other page state is returned as it is."""
+    if s["kind"] != "select-account":
+        return s
+    pt = tab.js(PICK_ACCOUNT_JS % json.dumps(owner)) or {}
+    if "x" not in pt:
+        raise StepError("the device account picker is signed in as %s, not %s; not picking another account"
+                        % (pt.get("who") or "nobody", owner))
+    tab.click_at(pt["x"], pt["y"])
+    return wait_kind(tab, kinds, also=tuple(also))
+
+
 def device_flow(tab, host, owner, scopes, sudo=None):
     """Ask GitHub for a device code, approve it in tab (already signed in as owner), poll for the token, probe it,
     store it. sudo: a callable that answers a confirm-password page (mint), or None to fail on one (confirm)."""
@@ -686,7 +720,8 @@ def device_flow(tab, host, owner, scopes, sudo=None):
     code, device, interval = dc["user_code"], dc["device_code"], max(1, int(dc.get("interval") or 5))
     expires = time.time() + int(dc.get("expires_in") or 900)
     tab.goto(web + "/login/device")
-    s = wait_kind(tab, ("device-code", "authorize"), also=("sudo", "signin", "webauthn"))
+    s = wait_kind(tab, ("device-code", "authorize"), also=("sudo", "signin", "webauthn", "select-account"))
+    s = pick_account(tab, owner, s, ("device-code", "authorize"), ("sudo", "signin", "webauthn"))
     if s["kind"] == "sudo":
         if not sudo:
             raise StepError("GitHub asked to confirm the password before the device page")
@@ -708,7 +743,8 @@ def device_flow(tab, host, owner, scopes, sudo=None):
         code = None
         if not click(tab, ["continue", "submit"]):
             raise StepError("no Continue button on the device page")
-        s = wait_kind(tab, ("authorize", "done"), also=("bad-code", "sudo"))
+        s = wait_kind(tab, ("authorize", "done"), also=("bad-code", "sudo", "select-account"))
+        s = pick_account(tab, owner, s, ("authorize", "done"), ("bad-code", "sudo"))
         if s["kind"] == "sudo":
             if not sudo:
                 raise StepError("GitHub asked to confirm the password (sudo mode) on the device page")
