@@ -1,0 +1,17 @@
+/* Raw terminal view (fe-term). xterm.js draws the rows; this frames it and the status overlays. */
+.terminal { position: relative; height: 100%; min-height: 0; overflow: auto; background: #000; padding: 4px; }
+.terminal-host { height: 100%; }
+.terminal-gone,
+.terminal-error {
+  position: absolute; left: 50%; top: var(--gap); transform: translateX(-50%);
+  padding: 6px 12px; border-radius: var(--radius); font: var(--text-md) var(--font-ui);
+  background: var(--bg-raised); border: 1px solid var(--border);
+}
+.terminal-gone { color: var(--fg-muted); }
+.terminal-error { color: var(--err); }
+.raw-toggle { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+.raw-toggle button {
+  font: var(--text-sm) var(--font-ui); color: var(--fg-muted); background: transparent; border: 0;
+  padding: 4px 10px; cursor: pointer;
+}
+.raw-toggle button[aria-pressed="true"] { color: var(--fg); background: var(--bg-raised); }
