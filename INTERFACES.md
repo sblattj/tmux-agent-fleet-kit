@@ -554,8 +554,12 @@ command line) or `bin/fleet-cdp-toolkit cli`. The CDP base is `FLEET_CDP_URL` (d
   the port, runs `FLEET_BROWSER_RELAUNCH` and waits for the port (`OK relaunched; port up at URL`); the others print
   `waiting: <holder> is relaunching the browser` and exit 0 once the port is up, or 1 after `--wait`
   (`FLEET_BROWSE_WAIT`, default 60).
-- `fleet browse fg [--wait S] [--ttl S] -- CMD...`: one foreground job at a time (lock `fg.lock`); remembers the first
-  page in `/json/list`, runs CMD, then `GET /json/activate/<that id>`; exits with CMD's code.
+- `fleet browse fg [--wait S] [--ttl S] -- CMD...`: one foreground job at a time (lock `fg.lock`); remembers the front
+  tab, runs CMD, then `GET /json/activate/<that id>`; exits with CMD's code. The front tab (#111) is the first page, in
+  `/json/list` order among the first `FLEET_BROWSE_FRONT_PROBE` (20), whose `Runtime.evaluate` over its own page
+  socket says `document.visibilityState == "visible"` and `document.hasFocus()`; else the first visible one; else the
+  first page listed. `-h`/`--help` before the command prints usage and exits 0; a command that cannot run is a
+  `FAIL cannot run` line with exit 127 (not found) or 126 (#112).
 - `fleet browse port`: exit 0 when the CDP port answers, else `DOWN` and exit 1.
 - `fleet tick` appends `; leases: LANE N, ..., unlabelled N` (or `; leases: none` when the origin count is shown) to
   its `chrome tabs:` line.

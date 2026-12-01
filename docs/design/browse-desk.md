@@ -48,6 +48,10 @@ its TTL is renamed aside and taken over.
 
 ## Foreground jobs
 
-`fleet browse fg -- CMD` takes `fg.lock`, remembers the first page in `/json/list` as the front tab, runs CMD and
-activates that tab again. That `/json/list` puts the most recently focused page first is UNVERIFIED on every
-browser; the tests prove the restore against a stub.
+`fleet browse fg -- CMD` takes `fg.lock`, finds the front tab, runs CMD and activates that tab again. `/json/list`
+lists a tab an agent just opened in the background first, so the first entry is not the front tab (#111). fg asks
+each page in list order (the first 20, `FLEET_BROWSE_FRONT_PROBE`) for `document.visibilityState` and
+`document.hasFocus()` over its page socket: the first visible and focused page wins, else the first visible one (the
+browser is not frontmost, or several windows), else the first page listed. Measured on a Chromium-based browser
+with 172 tabs: the front tab answered visible and focused, every background tab hidden. The tests prove the restore
+against a stub that lists a new background tab first.

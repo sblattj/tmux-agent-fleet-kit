@@ -32,24 +32,43 @@ hasnt() { ! printf '%s' "$1" | grep -qF -- "$2"; }
 
 # ---- stubs: CDP HTTP (json/version, json/list from pages.json, json/activate/<id> logged + moved to front)
 cat > "$T/cdpsrv.py" <<'PY'
-import http.server, json, os, sys
+import base64, hashlib, http.server, json, os, socketserver, struct, sys
 port, d = int(sys.argv[1]), sys.argv[2]
 P = os.path.join(d, "pages.json")
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send(self, body):
         b = body.encode(); self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def page_ws(self, page):  # a page socket: answers Runtime.evaluate with [visibilityState, hasFocus()] from pages.json
+        acc = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.send_response(101); self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", acc); self.end_headers(); self.wfile.flush()
+        r = self.rfile; b0, b1 = r.read(2); n = b1 & 0x7F
+        if n == 126: n = struct.unpack(">H", r.read(2))[0]
+        m = r.read(4); req = json.loads(bytes(c ^ m[i % 4] for i, c in enumerate(r.read(n))))
+        open(os.path.join(d, "probe.log"), "a").write(page["id"] + "\n")
+        v = [page.get("vis", "hidden"), bool(page.get("focus"))]
+        out = json.dumps({"id": req["id"], "result": {"result": {"type": "object", "value": v}}}).encode()
+        self.wfile.write(bytes([0x81]) + (bytes([len(out)]) if len(out) < 126 else bytes([126]) + struct.pack(">H", len(out))) + out)
+        self.wfile.flush(); self.close_connection = True
     def do_GET(self):
         pages = json.load(open(P)) if os.path.exists(P) else []
         if self.path == "/json/version": return self.send('{"Browser":"stub"}')
-        if self.path == "/json/list": return self.send(json.dumps(pages))
+        if self.path == "/json/list":
+            return self.send(json.dumps([dict(p, webSocketDebuggerUrl="ws://127.0.0.1:%d/devtools/page/%s" % (port, p["id"])) for p in pages]))
+        if self.path.startswith("/devtools/page/"):
+            i = self.path.rsplit("/", 1)[1]
+            for p in pages:
+                if p["id"] == i: return self.page_ws(p)
+            self.send_response(404); self.end_headers(); return
         if self.path.startswith("/json/activate/"):
             i = self.path.rsplit("/", 1)[1]
             open(os.path.join(d, "activate.log"), "a").write(i + "\n")
             pages.sort(key=lambda p: p.get("id") != i); json.dump(pages, open(P, "w"))
             return self.send("Target activated")
         self.send_response(404); self.end_headers()
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer): daemon_threads = True
+S(("127.0.0.1", port), H).serve_forever()
 PY
 # the cdp CLI stand-in: release_page unlinks the lease file when the token's nonce matches (cdp-toolkit's
 # releaseLease); close_page drops the page from pages.json. Every call is logged.
@@ -226,6 +245,37 @@ t "fg: each job restored the front tab it found (TC first)" bash -c 'grep -q "fr
 t "fg: TC is the front tab again at the end" jq -e '.[0].id=="TC"' "$T/srv/pages.json"
 t "fg: activate log ends with TC" bash -c 'test "$(tail -n 1 "$1")" = TC' _ "$T/srv/activate.log"
 t "fg: the job's exit code is passed through" bash -c '"$1" browse fg -- sh -c "exit 3"; [ $? = 3 ]' _ "$FLEET"
+
+# issue #111: /json/list lists a tab an agent just opened in the background FIRST; fg restores the tab that was
+# visible and focused (TF), not the newest one (TN). Stub pages carry vis/focus; the page socket answers with them.
+python3 -c 'import json,sys; json.dump([{"id":"TN","type":"page","url":"about:blank"},{"id":"TV","type":"page","url":"about:blank","vis":"visible"},{"id":"TF","type":"page","url":"about:blank","vis":"visible","focus":True},{"id":"TX","type":"page","url":"about:blank"}], open(sys.argv[1],"w"))' "$T/srv/pages.json"
+: > "$T/srv/activate.log"; : > "$T/srv/probe.log"
+t "#111 control: /json/list lists the newest tab TN first, ahead of the focused tab TF" bash -c 'curl -s "$1/json/list" | jq -e ".[0].id==\"TN\" and .[2].id==\"TF\""' _ "$FLEET_CDP_URL"
+o=$("$FLEET" browse fg -- sh -c "curl -s $FLEET_CDP_URL/json/activate/TX >/dev/null" 2>&1)
+t "#111: fg asked the pages in list order (TN first)" bash -c 'test "$(head -n 1 "$1")" = TN' _ "$T/srv/probe.log"
+t "#111: fg restores the focused visible tab TF, not the newest tab TN" has "$o" "front tab TF restored"
+t "#111: the last activate is TF" bash -c 'test "$(tail -n 1 "$1")" = TF' _ "$T/srv/activate.log"
+python3 -c 'import json,sys; json.dump([{"id":"TN","type":"page","url":"about:blank"},{"id":"TV","type":"page","url":"about:blank","vis":"visible"},{"id":"TX","type":"page","url":"about:blank"}], open(sys.argv[1],"w"))' "$T/srv/pages.json"
+o=$("$FLEET" browse fg -- true 2>&1)
+t "#111: with no focused tab (browser not frontmost) the first visible tab TV comes back" has "$o" "front tab TV restored"
+pages TN TX
+o=$("$FLEET" browse fg -- true 2>&1)
+t "#111: with no visible tab fg falls back to the first listed tab" has "$o" "front tab TN restored"
+
+# issue #112: fg --help prints usage (exit 0) instead of running --help; a missing command is a FAIL line, rc 127
+o=$("$FLEET" browse fg --help 2>&1); rc=$?
+t "#112: fg --help exits 0" test "$rc" = 0
+t "#112: fg --help prints the usage line" has "$o" "usage: fleet browse fg"
+t "#112: fg --help has no traceback" hasnt "$o" "Traceback"
+o=$("$FLEET" browse fg -h 2>&1)
+t "#112: fg -h prints the usage line" has "$o" "usage: fleet browse fg"
+o=$("$FLEET" browse fg -- sh -c 'printf "%s\n" "$@"' _ -h 2>&1)
+t "#112: -h after -- belongs to the job, not to fg" has "$o" "-h"
+o=$("$FLEET" browse fg -- /nonexistent/fleet-no-such-cmd 2>&1); rc=$?
+t "#112: a missing command exits 127" test "$rc" = 127
+t "#112: a missing command prints a FAIL line" has "$o" "FAIL cannot run /nonexistent/fleet-no-such-cmd"
+t "#112: a missing command has no traceback" hasnt "$o" "Traceback"
+t "#112: the fg lock is released after a missing command" "$FLEET" browse fg --wait 1 -- true
 
 # ---- port
 t "port: up" "$FLEET" browse port

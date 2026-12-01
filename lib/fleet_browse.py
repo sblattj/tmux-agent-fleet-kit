@@ -18,21 +18,25 @@
         that arrives meanwhile waits for the port instead of relaunching too. A lock older than --ttl is taken over
   fleet browse fg [--wait S] [--ttl S] -- CMD [ARGS...]
         run a foreground job (activate, print, window capture) one at a time; the front tab from before the job
-        is activated again afterwards
+        is activated again afterwards. The front tab is the one whose page is visible (focused first), not the
+        first entry of /json/list, which lists a tab an agent just opened in the background first (#111)
   fleet browse port                  exit 0 when the debug port answers
 
 Env: FLEET_STATE, FLEET_CDP_URL (http://127.0.0.1:9222), CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, cdp-toolkit's lease and
 origin records), FLEET_CDP_CLI (a command that stands in for `fleet-cdp-toolkit cli`; tests), FLEET_BROWSER_RELAUNCH,
-FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET.
+FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_FRONT_PROBE (tabs probed for the front one, 20), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET.
 """
+import base64
 import json
 import os
 import re
 import shlex
 import socket
+import struct
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -239,6 +243,90 @@ def pages():
     except Exception:
         return None
     return [t for t in d if isinstance(t, dict) and t.get("type") == "page"]
+
+
+def page_eval(ws_url, expr, timeout=1.5):
+    """One Runtime.evaluate over a page's own websocket (just enough RFC 6455 for CDP), value or an exception."""
+    u = urllib.parse.urlsplit(ws_url)
+    s = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                   % (u.path + ("?" + u.query if u.query else ""), u.netloc, key)).encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            c = s.recv(1)
+            if not c:
+                raise OSError("websocket closed during handshake")
+            head += c
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise OSError("websocket refused")
+
+        def recv(n):
+            b = b""
+            while len(b) < n:
+                c = s.recv(n - len(b))
+                if not c:
+                    raise OSError("websocket closed")
+                b += c
+            return b
+        data = json.dumps({"id": 1, "method": "Runtime.evaluate",
+                           "params": {"expression": expr, "returnByValue": True}}).encode()
+        n = len(data)
+        hdr = bytes([0x81]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack(">H", n))
+        mask = os.urandom(4)
+        s.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        msg = b""
+        while True:
+            b0, b1 = recv(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", recv(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", recv(8))[0]
+            m = recv(4) if b1 & 0x80 else None
+            payload = recv(n)
+            if m:
+                payload = bytes(b ^ m[i % 4] for i, b in enumerate(payload))
+            if b0 & 0x0F == 8:
+                raise OSError("websocket closed by the browser")
+            if b0 & 0x0F in (9, 10):
+                continue
+            msg += payload
+            if b0 & 0x80:
+                r = json.loads(msg.decode("utf-8", "replace"))
+                msg = b""
+                if r.get("id") == 1:
+                    return ((r.get("result") or {}).get("result") or {}).get("value")
+    finally:
+        s.close()
+
+
+def front_tab(pg):
+    """The tab the human sees before a foreground job (#111). /json/list lists a tab an agent just opened in the
+    background FIRST, so pages()[0] is not the front tab. Ask each page (first FLEET_BROWSE_FRONT_PROBE, in list
+    order) whether its document is visible and focused: the first focused visible page wins, else the first visible
+    one (another window, or the browser is not frontmost), else pages()[0] as before."""
+    try:
+        cap = int(os.environ.get("FLEET_BROWSE_FRONT_PROBE") or 20)
+    except ValueError:
+        cap = 20
+    visible = None
+    for t in pg[:max(cap, 0)]:
+        u = t.get("webSocketDebuggerUrl")
+        if not u:
+            continue
+        try:
+            v = page_eval(u, "[document.visibilityState, document.hasFocus()]")
+        except Exception:
+            continue
+        if isinstance(v, list) and v and v[0] == "visible":
+            if len(v) > 1 and v[1] is True:
+                return t.get("id")
+            visible = visible or t.get("id")
+    return visible or (pg[0].get("id") if pg else None)
 
 
 # ------------------------------------------------------------------ claim / release / leases
@@ -612,13 +700,20 @@ def cmd_relaunch(a):
         # the lock went away (or went stale) with the port still down: try for it ourselves
 
 
+FG_USAGE = "usage: fleet browse fg [--wait S] [--ttl S] -- CMD [ARGS...]"
+
+
 def cmd_fg(a):
     ttl = opt(a, "--ttl", env_secs("FLEET_BROWSE_LOCK_TTL", 120))
     wait = opt(a, "--wait", env_secs("FLEET_BROWSE_WAIT", 60))
+    if a[:1] and a[0] in ("-h", "--help"):  # #112: --help used to run as the job's command (FileNotFoundError)
+        print(FG_USAGE)
+        print("  run CMD as the one foreground browser job; the front tab from before it is activated again after")
+        return 0
     if "--" in a:
         a = a[a.index("--") + 1:]
     if not a:
-        die("usage: fleet browse fg [--wait S] [--ttl S] -- CMD [ARGS...]", 2)
+        die(FG_USAGE, 2)
     lock = Lock("fg", ttl)
     end = time.time() + wait
     while not lock.try_take():
@@ -626,9 +721,12 @@ def cmd_fg(a):
             die("another foreground job holds the browser (%s) after %gs" % (lock.holder(), wait))
         time.sleep(0.2)
     try:
-        pg = pages() or []
-        front = pg[0].get("id") if pg else None  # /json/list lists the most recently focused page first
-        rc = subprocess.run(a).returncode
+        front = front_tab(pages() or [])
+        try:
+            rc = subprocess.run(a).returncode
+        except OSError as e:  # #112: a command that is not there (or not runnable) is a FAIL line, not a traceback
+            print("FAIL cannot run %s: %s" % (a[0], e.strerror or e), file=sys.stderr)
+            rc = 127 if isinstance(e, FileNotFoundError) else 126
         if front:
             try:
                 http("/json/activate/" + front)
