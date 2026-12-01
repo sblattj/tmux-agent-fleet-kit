@@ -17,9 +17,11 @@
 #      nothing, and reports FAIL with the reason (e.g. "typed text in the input").
 #   2. stops DESK (as fleet stop does) and runs `fleet desks up --only DESK --resume --reopen DESK`, so DESK resumes
 #      its own roster session id in its own window and place (an idle-parked desk is brought back too).
-#   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT: the role prompt file the new launch
-#      script hands claude starts with the kit's current roles/<role>.md (other CLIs take their role from an installed
-#      profile: ROLE-CURRENT skip).
+#   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT: the role text the relaunch runs on
+#      starts with the kit's current roles/<role>.md. claude: the role prompt file the new launch script hands it.
+#      codex, kiro, agy, opencode (issue #172): the launch script passes the role (-p / --agent fleet-<role>) and the
+#      CLI's role install holds the current text (lib/fleet_role_text.py); stale or missing is FAIL, naming the file
+#      and the install/<cli>.sh to run. Any other CLI: ROLE-CURRENT unverified, said in the log and the outcome lines.
 #   4. logs every step to $FLEET_STATE/log/desk-restart-<DESK>.log (tail -f it) and sends one line with the outcome to
 #      DESK's inbox and to ROUTE's (once when DESK is ROUTE).
 # Refused before anything is queued: an unknown desk, a desk with no roster session id, a claude desk whose transcript
@@ -101,20 +103,35 @@ idle_now() { # pane sid -> 0 when no turn is running; prints why not
   case $box in busy\ *) echo "${box#busy }" ;; *) echo "input box unreadable" ;; esac
   return 1
 }
-role_current() { # -> prints ROLE-CURRENT ok|FAIL|skip ...; 1 on FAIL
-  local sh=$STATE/launch/$desk.sh rf want cli
+role_current() { # -> prints ROLE-CURRENT ok|FAIL|unverified ...; 1 on FAIL, 2 when unverified (issue #172)
+  local sh=$STATE/launch/$desk.sh rf want cli n src got flag tf hint=
   cli=$(roster_get "$desk" cli); cli=${cli:-claude}
-  if [ "$cli" != claude ]; then echo "ROLE-CURRENT skip ($cli takes its role from its installed profile)"; return 0; fi
   want=$ROOT/roles/$role.md
+  case $cli in claude|codex|kiro|agy|opencode) ;; *) echo "ROLE-CURRENT unverified ($cli: no known role install to check)"; return 2 ;; esac
+  [ -f "$want" ] || { echo "ROLE-CURRENT unverified ($cli: the kit has no $want)"; return 2; }
   [ -f "$sh" ] || { echo "ROLE-CURRENT FAIL no launch script $sh"; return 1; }
   [ "$sh" -nt "$LOCK/started" ] || { echo "ROLE-CURRENT FAIL launch script $sh was not rewritten by this restart"; return 1; }
-  rf=$(grep -o -- "--append-system-prompt-file [^ ]*" "$sh" | head -1 | cut -d' ' -f2-)
-  rf=$(eval "printf '%s' $rf")  # the script holds it %q-quoted
-  [ -n "$rf" ] && [ -f "$rf" ] || { echo "ROLE-CURRENT FAIL no role prompt file in $sh"; return 1; }
-  if [ "$(head -c "$(wc -c < "$want" | tr -d ' ')" "$rf" | shasum | cut -d' ' -f1)" = "$(shasum < "$want" | cut -d' ' -f1)" ]; then
-    echo "ROLE-CURRENT ok $desk role $role ($(shasum < "$want" | cut -c1-12) from $want)"
+  n=$(wc -c < "$want" | tr -d ' ')
+  if [ "$cli" = claude ]; then
+    rf=$(grep -o -- "--append-system-prompt-file [^ ]*" "$sh" | head -1 | cut -d' ' -f2-)
+    rf=$(eval "printf '%s' $rf")  # the script holds it %q-quoted
+    [ -n "$rf" ] && [ -f "$rf" ] || { echo "ROLE-CURRENT FAIL no role prompt file in $sh"; return 1; }
+    src=$rf; got=$(head -c "$n" "$rf" | shasum | cut -d' ' -f1)
   else
-    echo "ROLE-CURRENT FAIL $rf does not start with the current $want"; return 1
+    hint="; run install/$cli.sh"
+    # the relaunch must pass the role: fleet launch only warns, and goes on without it, when it is not installed
+    case $cli in codex) flag="-p fleet-$role" ;; *) flag="--agent fleet-$role" ;; esac
+    grep -qE -- "(^| )$flag( |\$)" "$sh" || { echo "ROLE-CURRENT FAIL $sh launches $cli without its role ($flag)$hint"; return 1; }
+    tf=$(mktemp "${TMPDIR:-/tmp}/role-current.XXXXXX")
+    if ! python3 "$ROOT/lib/fleet_role_text.py" "$cli" "$role" > "$tf" 2> "$tf.err"; then
+      echo "ROLE-CURRENT FAIL $(head -1 "$tf.err")$hint"; rm -f "$tf" "$tf.err"; return 1
+    fi
+    src=$(head -1 "$tf"); got=$(tail -n +2 "$tf" | head -c "$n" | shasum | cut -d' ' -f1); rm -f "$tf" "$tf.err"
+  fi
+  if [ "$got" = "$(shasum < "$want" | cut -d' ' -f1)" ]; then
+    echo "ROLE-CURRENT ok $desk role $role on $cli ($(shasum < "$want" | cut -c1-12) from $want)"
+  else
+    echo "ROLE-CURRENT FAIL $src does not start with the current $want$hint"; return 1
   fi
 }
 runner() {
@@ -158,7 +175,12 @@ runner() {
   fi
   set +e; rc_line=$(role_current); rc=$?; set -e
   log "$rc_line"
-  if [ "$rc" != 0 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line. Log: $LOG"; return 1; fi
+  if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line. Log: $LOG"; return 1; fi
+  if [ "$rc" = 2 ]; then  # issue #172: back, but its role text could not be checked: say so, never plain done
+    tell "desk restart of $desk done, but its role is NOT verified: pane $pane -> $newp, same session $sid, $rc_line. Log: $LOG"
+    log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s; ROLE-CURRENT unverified"
+    return 0
+  fi
   tell "desk restart of $desk done: pane $pane -> $newp, same session $sid, ${rc_line%% (*}. Log: $LOG"
   log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s"
 }
@@ -182,7 +204,7 @@ if [ "$dry" = 1 ]; then
   echo "would wait for $desk (pane $(roster_get "$desk" pane)) to go idle, up to ${timeout}s"
   echo "would run: fleet stop $desk"
   echo "would run: fleet desks up --only $desk --resume --reopen $desk (session $sid)"
-  echo "would check ROLE-CURRENT against $ROOT/roles/$role.md, log to $LOG, and message $desk and ROUTE"
+  echo "would check ROLE-CURRENT (the ${cli:-claude} role install) against $ROOT/roles/$role.md, log to $LOG, and message $desk and ROUTE"
   [ "$wait" = 1 ] && echo "in the foreground (--wait)" || echo "in tmux window $BG:$WIN, detached from this pane"
   exit 0
 fi
