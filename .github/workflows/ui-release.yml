@@ -1,0 +1,236 @@
+# Fleet UI app builds (the ui-v* release line, separate from the kit's v* releases).
+#
+# - A ui-v* tag push checks the tag against ui/VERSION, tauri.conf.json, ui/package.json and Cargo.toml, builds
+#   unsigned Tauri bundles on macOS (arm64 and x64), Windows and Linux, then creates the GitHub Release with them.
+# - workflow_dispatch is a dry run: the same checks and builds, artifacts kept on the run for 7 days, no release.
+# - Only GITHUB_TOKEN is used. Nothing here touches the kit's v* tags or releases, and the ui release never takes
+#   the repo's "Latest" badge (--latest=false).
+# Procedure and troubleshooting: docs/ui/release.md.
+name: ui-release
+
+on:
+  push:
+    tags: ['ui-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Tag equals ui/VERSION, tauri.conf.json, package.json and Cargo.toml
+        id: v
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = tag ]; then
+            bash test/test_ui_version.sh --check --tag "$REF_NAME"
+          else
+            bash test/test_ui_version.sh --check
+          fi
+          echo "version=$(tr -d '[:space:]' < ui/VERSION)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    name: build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - label: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - label: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,rpm,appimage
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      LABEL: ${{ matrix.label }}
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential file libwebkit2gtk-4.1-dev \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Rust target (build output stays outside the checkout)
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/fleet-ui-target" >> "$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+          rustc --version
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install the Tauri CLI (ui/package.json, frozen lockfile)
+        working-directory: ui
+        run: bun install --frozen-lockfile
+
+      - name: Windows icon (tauri-build needs an .ico for the exe resource)
+        if: runner.os == 'Windows'
+        working-directory: ui
+        run: |
+          set -euo pipefail
+          tmp=$(cygpath -m "$RUNNER_TEMP")
+          extra=()
+          if ! ls src-tauri/icons/*.ico >/dev/null 2>&1; then
+            bun run tauri icon src-tauri/icons/icon.png --output "$tmp/icons"
+            cp "$tmp/icons/icon.ico" src-tauri/icons/icon.ico
+            extra=(--config "$tmp/tauri.windows.json")
+            python3 - "$tmp/tauri.windows.json" <<'PY'
+          import json, sys
+          conf = json.load(open("src-tauri/tauri.conf.json"))
+          icons = list(conf.get("bundle", {}).get("icon", [])) + ["icons/icon.ico"]
+          json.dump({"bundle": {"icon": icons}}, open(sys.argv[1], "w"))
+          PY
+          fi
+          echo "TAURI_EXTRA=${extra[*]:-}" >> "$GITHUB_ENV"
+
+      - name: Build (unsigned)
+        working-directory: ui
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          bun run tauri build --ci --target "$TARGET" --bundles "${{ matrix.bundles }}" ${TAURI_EXTRA:-}
+
+      - name: Collect bundles
+        run: |
+          set -euo pipefail
+          tdir=$CARGO_TARGET_DIR tmp=$RUNNER_TEMP
+          if command -v cygpath >/dev/null 2>&1; then tdir=$(cygpath -m "$tdir"); tmp=$(cygpath -m "$tmp"); fi
+          src="$tdir/$TARGET/release/bundle"
+          out="$tmp/out"
+          mkdir -p "$out"
+          base="fleet-ui-$VERSION-$LABEL"
+          n=0
+          take() { # source file, destination name
+            cp "$1" "$out/$2"; echo "  $2 <- ${1#"$src"/}"; n=$((n + 1))
+          }
+          shopt -s nullglob
+          for f in "$src"/dmg/*.dmg;           do take "$f" "$base.dmg"; done
+          for d in "$src"/macos/*.app; do
+            tar -C "$(dirname "$d")" -czf "$out/$base.app.tar.gz" "$(basename "$d")"
+            echo "  $base.app.tar.gz <- macos/$(basename "$d")"; n=$((n + 1))
+          done
+          for f in "$src"/nsis/*.exe;          do take "$f" "$base-setup.exe"; done
+          for f in "$src"/msi/*.msi;           do take "$f" "$base.msi"; done
+          for f in "$src"/deb/*.deb;           do take "$f" "$base.deb"; done
+          for f in "$src"/rpm/*.rpm;           do take "$f" "$base.rpm"; done
+          for f in "$src"/appimage/*.AppImage; do take "$f" "$base.AppImage"; done
+          want=$(tr ',' '\n' <<<"${{ matrix.bundles }}" | grep -c .)
+          echo "collected $n file(s), want $want"
+          if [ "$n" -ne "$want" ]; then
+            echo "::error::expected $want bundle(s) for ${{ matrix.bundles }}, found $n under $src"
+            find "$src" -maxdepth 2 || true
+            exit 1
+          fi
+          ls -l "$out"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fleet-ui-${{ matrix.label }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: [version, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/ui-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: fleet-ui-*
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          (cd "$dist" && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          prev=$(git tag --list 'ui-v*' --sort=-v:refname | grep -vx "$TAG" | head -n1 || true)
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            echo "Fleet UI $VERSION, the desktop app for the fleet hub's web client."
+            echo
+            echo "The app is a thin window: it starts or finds the hub from your kit checkout (\`fleet ui\`) and opens"
+            echo "its \`/app/\` page. The hub itself ships in the kit's \`v*\` releases."
+            echo
+            echo "Builds are unsigned. See [docs/ui/release.md](https://github.com/$REPO/blob/$TAG/docs/ui/release.md)"
+            echo "for how to open them on each OS. \`SHA256SUMS\` lists every file's checksum."
+            echo
+            echo "| OS | File |"
+            echo "|---|---|"
+            echo "| macOS, Apple silicon | \`fleet-ui-$VERSION-macos-arm64.dmg\` (or \`.app.tar.gz\`) |"
+            echo "| macOS, Intel | \`fleet-ui-$VERSION-macos-x64.dmg\` (or \`.app.tar.gz\`) |"
+            echo "| Windows x64 | \`fleet-ui-$VERSION-windows-x64-setup.exe\` or \`.msi\` |"
+            echo "| Linux x64 | \`fleet-ui-$VERSION-linux-x64.AppImage\`, \`.deb\` or \`.rpm\` |"
+            echo
+            if [ -n "$prev" ]; then
+              echo "Changes to \`ui/\` since $prev:"
+              git log --format='- %s' "$prev..$TAG" -- ui/
+            else
+              echo "First release of the app line."
+            fi
+          } > "$notes"
+          cat "$notes"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            echo "release $TAG exists (a re-run): replacing its assets"
+            gh release upload "$TAG" -R "$REPO" --clobber "$dist"/*
+          else
+            gh release create "$TAG" -R "$REPO" --verify-tag --latest=false \
+              --title "Fleet UI $VERSION" --notes-file "$notes" "$dist"/*
+          fi
+          gh release view "$TAG" -R "$REPO" --json tagName,isDraft,isPrerelease,assets \
+            --jq '"\(.tagName) draft=\(.isDraft) prerelease=\(.isPrerelease) assets=\(.assets | length)"'
