@@ -5,7 +5,7 @@ interval here is a floor, not an exact period: a `cron:30m` wake fires on the fi
 the last one, and a register_renew with every = "30m" runs on the first tick that finds the last run 30 minutes old.
 Nothing wakes a lane while ROUTE is not ticking.
 
-  wake cron:D    a live desk lane (route decide auth watch learn browse) whose resolved wake is cron:D gets a mesh
+  wake cron:D    a live desk lane (route decide auth watch learn browse outbox) whose resolved wake is cron:D gets a mesh
                  message when it has been idle at least D AND the last wake this hook sent it is at least D old
                  (last wakes: $FLEET_STATE/wake.json {NAME: iso}). Idle = the lane's `lastActive` from
                  bin/fleet-lifecycle facts() (newest of the roster lastActive, tmux pane activity, claude busy time),
@@ -46,7 +46,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_roles  # noqa: E402
 
-DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse")
+DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "outbox")
 # the first %s is where the wake came from: "roles.toml", or "cost mode" when the cost-mode preset set it (issue #147)
 WAKE_TEXT = "WAKE (%s wake %s): run your standing duties now, then go back to waiting for messages."
 EXPIRY_TEXT = ("WAKE (%s wake expiry): %d git-host token(s) near their renew window; run fleet auth renew.")

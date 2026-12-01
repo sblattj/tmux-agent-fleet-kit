@@ -26,7 +26,7 @@
 #                                     resume. An explicit reopen runs the spend guard: at cost_cap it fails with
 #                                     `FAIL spend N of cap M today (cost mode): pass --yes to launch anyway` unless
 #                                     --yes (a --for-message reopen and fleet restore are never gated). A standing desk
-#                                     (ROUTE DECIDE AUTH WATCH LEARN BROWSE under its own name) comes back through
+#                                     (ROUTE DECIDE AUTH WATCH LEARN BROWSE OUTBOX under its own name) comes back through
 #                                     `fleet desks up --only NAME --reopen NAME [--resume]`, into its own window
 #                                     (deskA/deskB) and place; when that brings no new pane (its window partner is down)
 #                                     it warns and falls back to the plain launch, a window of its own (issue #143)
@@ -627,9 +627,9 @@ def pr_loop_waiting(name):
 
 def desk_idle_park_secs(role):
     """Issue #143: seconds a standing desk of this role may sit idle before it is parked (roles.toml idle_park), or
-    None. Only auth, watch, learn and browse can be set; ROUTE (runs the tick) and DECIDE (where the human answers)
+    None. Only auth, watch, learn, browse and outbox can be set; ROUTE (runs the tick) and DECIDE (where the human answers)
     are never parked. No file, `off` and any error read as None, so today's behavior holds."""
-    if role not in ("auth", "watch", "learn", "browse"):
+    if role not in ("auth", "watch", "learn", "browse", "outbox"):
         return None
     lib = os.environ.get("FLEET_KIT_LIB")
     if not lib:
@@ -666,7 +666,7 @@ def desk_parked_by_design(e):
     roles.toml. A legacy row with no stamp keeps the #143 rule: parked while idle_park is set now."""
     e = e if isinstance(e, dict) else {}
     role = e.get("role") or ""
-    if e.get("status") != "parked" or role not in ("auth", "watch", "learn", "browse"):
+    if e.get("status") != "parked" or role not in ("auth", "watch", "learn", "browse", "outbox"):
         return False
     if "idleParked" in e:
         return e.get("idleParked") is True
@@ -818,12 +818,16 @@ def desks_line(r):
     live = set(ln.split()[0] for ln in (out.splitlines() if rc == 0 else []) if ln.endswith(" 0"))
     bad = []
     fdesks = roles_file_desks()
-    for win, desks in (("deskA", ("ROUTE", "DECIDE", "AUTH")), ("deskB", ("WATCH", "LEARN", "BROWSE"))):
+    for win, desks in (("deskA", ("ROUTE", "DECIDE", "AUTH", "OUTBOX")), ("deskB", ("WATCH", "LEARN", "BROWSE"))):
         why = []
         for d in desks:
             e = r.get(d) if isinstance(r.get(d), dict) else None
             # issue #143: a desk roles.toml leaves out of desks, or one idle-parked by roles.toml idle_park, is down on purpose
             if (fdesks is not None and d not in fdesks) or desk_parked_by_design(e):
+                continue
+            # issue #151: OUTBOX is opt-in (roles.toml desks or desks up --only OUTBOX): unless the file lists it,
+            # one never started or stopped on purpose is not down
+            if d == "OUTBOX" and (fdesks is None or d not in fdesks) and (e is None or e.get("status") in ("parked", "done")):
                 continue
             pane = (e or {}).get("pane") or ""
             if not pane or (e or {}).get("status") in ("parked", "done"):
@@ -1363,7 +1367,7 @@ def cmd_ctxtokens(args):
     print(n)
 
 
-DESK_ROLES = ("route", "decide", "watch", "learn", "auth", "browse")
+DESK_ROLES = ("route", "decide", "watch", "learn", "auth", "browse", "outbox")
 
 
 def pid_alive(pid):
@@ -1420,6 +1424,8 @@ def cmd_restoreplan(args):
                 action, why = "skip", "desk live"
             elif fdesks is not None and name.upper() not in fdesks:  # issue #143: the file runs fewer desks
                 action, why = "skip", "not in roles.toml desks"
+            elif fdesks is None and name == "OUTBOX":  # issue #151: opt-in; desks up --resume would leave it down
+                action, why = "skip", "OUTBOX is opt-in: not in roles.toml desks (fleet reopen OUTBOX brings it back)"
             elif desk_parked_by_design(e):  # issue #143: desks up leaves it parked too
                 action, why = "skip", "desk parked (%s); a message reopens it" % idle_park_label(role)
             else:
@@ -1501,7 +1507,7 @@ cmd_park() {
   has_lane "$name" || die "no lane named $name in the roster"
   case $(roster_get "$name" role) in  # standing desks are never parked (fleet-rules) unless roles.toml sets idle_park for the role (#143)
     route|decide) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name" ;;
-    watch|learn|auth|browse)
+    watch|learn|auth|browse|outbox)
       v=$(python3 "$HERE/../lib/fleet_roles.py" get idle_park "$(roster_get "$name" role)" 2>/dev/null || true)
       case $v in
         ''|off) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name (set idle_park in roles.toml to let it idle-park)" ;;
@@ -1555,7 +1561,7 @@ cmd_park() {
   # issue #147: a standing desk only gets this far with idle_park set, so it is parked by design; the stamp keeps it so
   # after the cost mode goes off or idle_park leaves roles.toml (desks up, restore and tick key on it). Workers: none
   local idp=false
-  case $(roster_get "$name" role) in watch|learn|auth|browse) idp=true ;; esac
+  case $(roster_get "$name" role) in watch|learn|auth|browse|outbox) idp=true ;; esac
   roster_merge "$name" "$(jq -n --arg at "$(now)" --arg r "$res" --arg gs "$gs" --argjson last "${last:-0}" --argjson c "$cjson" --argjson idp "$idp" \
     '{status:"parked",parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end)')"
   flog "$name parked pane=$pane goal=$gs"
@@ -1597,7 +1603,7 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
   # fails, or exits 0 without a new live pane for NAME (its window partner is down: `no live ROUTE: AUTH not
   # launched`), falls back with a WARN.
   local name=$1 role=$2 fresh=$3 cli=$4 dir=$5 model=$6 np=$7 fb=$8 old new file rc=0
-  case $name:$role in ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse) ;; *) return 1 ;; esac
+  case $name:$role in ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|OUTBOX:outbox) ;; *) return 1 ;; esac
   old=$(roster_get "$name" pane)
   set -- desks up --only "$name" --reopen "$name" --cli "${cli:-claude}" --dir "$dir"
   if [ "$fresh" = 1 ]; then
@@ -1746,7 +1752,7 @@ cmd_reopen() {
   fb=${FLEET_BIN:-$HERE/fleet}
   [ -n "$dir" ] || die "lane $name has no dir in the roster"
   local live='{"status":"live","parkedAt":null}'
-  case $role in route|decide|watch|learn|auth|browse) live='{"status":"live","parkedAt":null,"idleParked":false}' ;; esac
+  case $role in route|decide|watch|learn|auth|browse|outbox) live='{"status":"live","parkedAt":null,"idleParked":false}' ;; esac
   if reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb"; then
     roster_merge "$name" "$live"
     flog "$name reopened fresh=$fresh (fleet desks up, its desk window)"
@@ -1940,7 +1946,7 @@ cmd_cleanup() {
     drole=$(roster_get "$n" role); idp=
     case $drole in
       route|decide) idp=false ;;
-      watch|learn|auth|browse)
+      watch|learn|auth|browse|outbox)
         case $(python3 "$HERE/../lib/fleet_roles.py" get idle_park "$drole" 2>/dev/null || true) in ''|off) idp=false ;; *) idp=true ;; esac ;;
     esac
     roster_merge "$n" "$(jq -n --arg at "$(now)" --arg r "$(resume_cmd "$n")" --arg idp "$idp" \

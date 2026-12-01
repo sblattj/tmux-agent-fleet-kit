@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fleet-desks: bring up the six standing desks in two split windows (docs/design/four-desks.md section 5.1,
+# fleet-desks: bring up the standing desks in two split windows (docs/design/four-desks.md section 5.1,
 # docs/design/auth-desk.md). Dispatched as `fleet desks`.
 #
 #   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--no-proof] [--dry-run]
@@ -10,6 +10,9 @@
 #
 # Builds two split windows in the fleet session, each desk an LLM lane (mode desk, never parked):
 #   deskA   AUTH (left top, role auth, 40%) over ROUTE (left bottom, role route) | DECIDE (whole right, role decide)
+#           OUTBOX (role outbox, issue #151) is opt-in: it comes up only when roles.toml desks lists it or --only names
+#           it (a plain run prints 'OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down'), and then sits
+#           under DECIDE, 40% of the right column: it owns every outbound message to people, draft to staged to sent.
 #           DECIDE keeps the whole right column because it's the desk the human reads most; AUTH sits beside it so
 #           the heads-up and the number to match are side by side, and the human runs hidden-prompt scripts in
 #           AUTH's pane. deskB already holds three panes, and a third window would move lanes off index 2.
@@ -38,7 +41,7 @@
 # SID, with the desk's roster cli and model) instead of starting a new session, so it keeps its context. A desk with no
 # session id, or a claude desk whose transcript is gone, starts fresh as without --resume (on its handoff when
 # --handoff has one). A desk already live is left alone.
-# --only D[,D...] (issue #101): only the named desks (ROUTE, DECIDE, AUTH, WATCH, LEARN, BROWSE; any case) may be
+# --only D[,D...] (issue #101): only the named desks (ROUTE, DECIDE, AUTH, WATCH, LEARN, BROWSE, OUTBOX; any case) may be
 # launched; every other dead or missing desk is left down ('<D> not in --only: left down'). Placement is unchanged, and
 # a named desk whose pair partner is down (and not launched by this run) opens in its own window. Live desks are still
 # left alone, so restarting one desk is `fleet stop D && fleet desks up --only D --resume`; a fleet that runs fewer
@@ -107,7 +110,7 @@ park_label() { # desk idle_park-value idle_park-source -> what parked it, for it
 parked_by_design() { # desk idle_park-value -> 0 when the desk is parked on purpose: roster status parked, an idle-parkable
   # role, and the idleParked stamp true; a legacy row (no stamp) when idle_park is set now (not off), the #143 rule
   local st
-  case $1 in AUTH|WATCH|LEARN|BROWSE) ;; *) return 1 ;; esac
+  case $1 in AUTH|WATCH|LEARN|BROWSE|OUTBOX) ;; *) return 1 ;; esac
   [ "$(roster_get "$1" status)" = parked ] || return 1
   st=$(stamp "$1")
   case $st in true) return 0 ;; false) return 1 ;; esac
@@ -116,14 +119,15 @@ parked_by_design() { # desk idle_park-value -> 0 when the desk is parked on purp
 
 if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN automation state
   fdesks=$(file_desks)
-  for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE; do
+  for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE OUTBOX; do
     p=$(roster_get "$d" pane)
-    ipr=; case $d in AUTH|WATCH|LEARN|BROWSE) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
+    ipr=; case $d in AUTH|WATCH|LEARN|BROWSE|OUTBOX) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
     ipv=${ipr%%$'\t'*}; ips=; case $ipr in *$'\t'*) ips=${ipr#*$'\t'} ;; esac
     if pane_alive "$p"; then st="live (pane $p)"
     elif parked_by_design "$d" "$ipv"; then st="parked ($(park_label "$d" "$ipv" "$ips")): a message reopens it"  # issue #143/#147
     elif [ -n "$p" ]; then st="down"
     elif [ -n "$fdesks" ] && case " $fdesks " in *" $d "*) false ;; *) true ;; esac; then st="not in roles.toml desks"
+    elif [ "$d" = OUTBOX ] && [ -z "$fdesks" ]; then st="not launched (opt-in: roles.toml desks or --only OUTBOX)"  # issue #151
     else st="not launched"; fi
     case $d in
       WATCH|LEARN) au=$(FLEET_STATE="$STATE" python3 "$BINDIR/../lib/fleet_auto.py" status "$(printf %s "$d" | tr A-Z a-z)" --json \
@@ -158,8 +162,8 @@ command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
 only_set=
 if [ -n "$only" ]; then
   for d in $(printf '%s' "$only" | tr a-z A-Z | tr ',' ' '); do
-    case $d in ROUTE|DECIDE|AUTH|WATCH|LEARN|BROWSE) only_set="$only_set $d " ;;
-      *) die "--only: unknown desk $d (desks: ROUTE DECIDE AUTH WATCH LEARN BROWSE)" ;; esac
+    case $d in ROUTE|DECIDE|AUTH|WATCH|LEARN|BROWSE|OUTBOX) only_set="$only_set $d " ;;
+      *) die "--only: unknown desk $d (desks: ROUTE DECIDE AUTH WATCH LEARN BROWSE OUTBOX)" ;; esac
   done
   [ -n "$only_set" ] || die "--only: no desk named"
 fi
@@ -168,7 +172,13 @@ if [ -z "$only_set" ]; then # issue #143: roles.toml desks is the default for --
   for d in $(file_desks); do only_set="$only_set $d "; done
   [ -z "$only_set" ] || only_src="roles.toml desks"
 fi
-wanted() { [ -z "$only_set" ] || case $only_set in *" $1 "*) return 0 ;; *) return 1 ;; esac; } # desk -> 0 when this run may launch it
+wanted() { # desk -> 0 when this run may launch it; OUTBOX (issue #151) is opt-in: only when --only or roles.toml desks names it
+  if [ -z "$only_set" ]; then [ "$1" != OUTBOX ]; else case $only_set in *" $1 "*) return 0 ;; *) return 1 ;; esac; fi
+}
+left_down() { # desk -> the line for a desk this run may not launch
+  if [ "$1" = OUTBOX ] && [ -z "$only_set" ]; then echo "OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down"
+  else echo "$1 not in $only_src: left down"; fi
+}
 [ -d "$dir" ] || die "directory does not exist: $dir"
 if [ -n "$hdir" ]; then
   [ -d "$hdir" ] || die "--handoff: not a directory: $hdir"
@@ -219,6 +229,7 @@ brief_DECIDE="You are DECIDE, the standing decisions desk for $HUMAN. Load the r
 brief_WATCH="You are WATCH, a standing desk for $HUMAN. Follow your role file. First standing duty: the live-call watch. Arm your live-call Monitor on the newest live transcript now, and again whenever it ends piped through \`fleet watch live-nudge tee\` (a Monitor stops after 30 to 60 minutes and does not survive a resume); a LIVE-CALL message from live-nudge means a new call started, and LIVE-CALL re-arm means your Monitor went quiet mid-call: re-arm it. Look for work, read-only: peer_list for lanes that look stuck or quiet, peer_inbox for events nobody picked up. Report each finding to DECIDE in one short message (peer_send, or decision_open for an ask). Never edit files, never message ROUTE. Never set a /goal."
 brief_AUTH="You are AUTH, the standing auth desk for $HUMAN. Follow your role file: you own every login and auth problem and are the only session that runs interactive sign-ins, each through fleet auth begin/end. Start with fleet auth status and peer_inbox. Never edit files. Never set a /goal."
 brief_BROWSE="You are BROWSE, the standing browser desk for $HUMAN. Follow your role file: the coordination desks hand you browser tasks with peer_send and you send the result back; you close only agent-origin tabs. Start with fleet browse leases and peer_inbox. Never edit files. Never set a /goal."
+brief_OUTBOX="You are OUTBOX, the standing outbound-message desk for $HUMAN. Follow your role file: lanes hand you drafts with fleet outbox add and peer_send; you keep one list (fleet outbox ll, fleet outbox sync) and walk it with $HUMAN one message at a time. Agents never send: a send needs $HUMAN's own typed send for that message, recorded with fleet outbox approve, and send stays off unless outbox.json turns it on. Start with fleet outbox sync, fleet outbox ll and peer_inbox. Never edit files. Never set a /goal."
 brief_LEARN="You are LEARN, a standing desk for $HUMAN. Follow your role file. Look for work, read-only: read $STATE/decisions-log.jsonl and finished lanes' goal files and list what you would card, each with its source and a verbatim quote, in your pane of window deskB. Never edit files. Never set a /goal."
 
 handoff_for() { # desk -> its predecessor's handoff file in --handoff DIR, or nothing
@@ -259,7 +270,7 @@ launch_desk() { # desk [extra fleet launch args...]
       # --no-desks: the desks are what this run brings up, so a resumed desk must not ask for them first
       run "$FLEET" launch "${lopts[@]}" ${dcli:+--cli "$dcli"} ${dmodel:+--model "$dmodel"} --no-desks --role "$r" "$@" "$d" resume "$sid"
       [ "$d" != WATCH ] || watch_launched=1
-      case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|BROWSE) deskb_launched=1 ;; esac
+      case $d in ROUTE|DECIDE|AUTH|OUTBOX) deska_launched=1 ;; WATCH|LEARN|BROWSE) deskb_launched=1 ;; esac
       [ "$dry" = 1 ] || tm set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r"
       return 0
     fi
@@ -282,7 +293,7 @@ launch_desk() { # desk [extra fleet launch args...]
   fi
   run "$FLEET" launch "${lopts[@]}" ${dm:+--model "$dm"} --role "$r" "$@" "$d" desk "$text"
   [ "$d" != WATCH ] || watch_launched=1
-  case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|BROWSE) deskb_launched=1 ;; esac
+  case $d in ROUTE|DECIDE|AUTH|OUTBOX) deska_launched=1 ;; WATCH|LEARN|BROWSE) deskb_launched=1 ;; esac
   [ "$dry" = 1 ] || tm set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r"
 }
 
@@ -304,7 +315,7 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   [ "$dry" = 0 ] || echo "window $w: $l (left) | $r (right)"
   if live "$l"; then echo "$l already live (pane $(roster_get "$l" pane))"; lup=1
   elif idle_parked "$l"; then parked_msg "$l"
-  elif ! wanted "$l"; then echo "$l not in $only_src: left down"
+  elif ! wanted "$l"; then left_down "$l"
   elif [ -n "${4:-}" ] && live "$4"; then  # the above-left desk is live: keep the column, open under it
     launch_desk "$l" --split below --of "$4"; changed=1 lup=1
   elif live "$r"; then  # half-dead pair: open the left desk beside the live right one, then swap it to the left
@@ -316,7 +327,7 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   fi
   if live "$r"; then echo "$r already live (pane $(roster_get "$r" pane))"
   elif idle_parked "$r"; then parked_msg "$r"
-  elif ! wanted "$r"; then echo "$r not in $only_src: left down"
+  elif ! wanted "$r"; then left_down "$r"
   elif [ "$lup" = 0 ]; then launch_desk "$r"; changed=1  # its left partner stays down (--only): its own window
   else launch_desk "$r" --split-right-of "$l"; changed=1
   fi
@@ -326,12 +337,12 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   done
 }
 
-below() { # window bottom top: the bottom desk split under the top one (BROWSE under LEARN, 40% of the column)
+below() { # window bottom top: the bottom desk split under the top one (BROWSE under LEARN, OUTBOX under DECIDE; 40%)
   local w=$1 bt=$2 t=$3
   [ "$dry" = 0 ] || echo "window $w: $bt (below $t)"
   if live "$bt"; then echo "$bt already live (pane $(roster_get "$bt" pane))"; return 0; fi
   if idle_parked "$bt"; then parked_msg "$bt"; return 0; fi
-  if ! wanted "$bt"; then echo "$bt not in $only_src: left down"; return 0; fi
+  if ! wanted "$bt"; then left_down "$bt"; return 0; fi
   if [ "$dry" = 0 ] && ! live "$t"; then echo "no live $t: $bt not launched"; return 0; fi
   launch_desk "$bt" --split below --of "$t" --size 40
 }
@@ -341,7 +352,7 @@ above() { # window top bottom: the top desk split above the bottom one (AUTH abo
   [ "$dry" = 0 ] || echo "window $w: $t (above $b)"
   if live "$t"; then echo "$t already live (pane $(roster_get "$t" pane))"; return 0; fi
   if idle_parked "$t"; then parked_msg "$t"; return 0; fi
-  if ! wanted "$t"; then echo "$t not in $only_src: left down"; return 0; fi
+  if ! wanted "$t"; then left_down "$t"; return 0; fi
   if [ "$dry" = 0 ] && ! live "$b"; then echo "no live $b: $t not launched"; return 0; fi
   launch_desk "$t" --split above --of "$b" --size 40
 }
@@ -355,8 +366,8 @@ layout_csum() { # tmux's layout checksum (layout_checksum in layout-custom.c)
   printf '%04x' "$c"
 }
 
-tidy_deska() { # after a deskA repair: AUTH (40%) over ROUTE left, DECIDE full height right
-  local wid want i cur W H lw rw ah rh body
+tidy_deska() { # after a deskA repair: AUTH (40%) over ROUTE left, DECIDE full height right (OUTBOX under it, 40%)
+  local wid want i cur W H lw rw ah rh oh dh body right ob= n
   [ "$deska_launched" = 1 ] || return 0
   # a desk the file or --only leaves out, or one idle-parked (and that is not live), means no 3-pane layout to tidy:
   # the splits already put the desks that are there side by side
@@ -367,17 +378,25 @@ tidy_deska() { # after a deskA repair: AUTH (40%) over ROUTE left, DECIDE full h
   for d in DECIDE AUTH; do
     [ "$(tm display-message -p -t "$(roster_get "$d" pane)" '#{window_id}')" = "$wid" ] || { echo "WARN deskA: $d is not in ROUTE's window; layout left alone"; return 0; }
   done
-  [ "$(tm list-panes -t "$wid" -F x | wc -l | tr -d ' ')" = 3 ] || { echo "WARN deskA has panes beyond its three desks; layout left alone"; return 0; }
-  want=("$(roster_get AUTH pane)" "$(roster_get ROUTE pane)" "$(roster_get DECIDE pane)")
-  for i in 0 1 2; do  # a custom layout fills its cells in pane order: AUTH, ROUTE, DECIDE
+  # issue #151: a live OUTBOX in this window takes the lower 40% of the right column
+  if live OUTBOX && [ "$(tm display-message -p -t "$(roster_get OUTBOX pane)" '#{window_id}')" = "$wid" ]; then ob=$(roster_get OUTBOX pane); fi
+  n=3; [ -z "$ob" ] || n=4
+  [ "$(tm list-panes -t "$wid" -F x | wc -l | tr -d ' ')" = "$n" ] || { echo "WARN deskA has panes beyond its desks; layout left alone"; return 0; }
+  want=("$(roster_get AUTH pane)" "$(roster_get ROUTE pane)" "$(roster_get DECIDE pane)"); [ -z "$ob" ] || want+=("$ob")
+  for i in "${!want[@]}"; do  # a custom layout fills its cells in pane order: AUTH, ROUTE, DECIDE[, OUTBOX]
     cur=$(tm list-panes -t "$wid" -F '#{pane_id}' | sed -n "$((i+1))p")
     [ "$cur" = "${want[$i]}" ] || tm swap-pane -d -s "${want[$i]}" -t "$cur"
   done
   W=$(tm display-message -p -t "$wid" '#{window_width}'); H=$(tm display-message -p -t "$wid" '#{window_height}')
   lw=$(( (W - 1) / 2 )); rw=$(( W - 1 - lw )); ah=$(( (H - 1) * 40 / 100 )); [ "$ah" -ge 1 ] || ah=1; rh=$(( H - 1 - ah ))
-  body="${W}x${H},0,0{${lw}x${H},0,0[${lw}x${ah},0,0,${want[0]#%},${lw}x${rh},0,$((ah + 1)),${want[1]#%}],${rw}x${H},$((lw + 1)),0,${want[2]#%}}"
+  if [ -n "$ob" ]; then
+    oh=$ah; dh=$(( H - 1 - oh ))
+    right="${rw}x${H},$((lw + 1)),0[${rw}x${dh},$((lw + 1)),0,${want[2]#%},${rw}x${oh},$((lw + 1)),$((dh + 1)),${want[3]#%}]"
+  else right="${rw}x${H},$((lw + 1)),0,${want[2]#%}"
+  fi
+  body="${W}x${H},0,0{${lw}x${H},0,0[${lw}x${ah},0,0,${want[0]#%},${lw}x${rh},0,$((ah + 1)),${want[1]#%}],${right}}"
   tm select-layout -t "$wid" "$(layout_csum "$body"),$body" || { echo "WARN deskA: tmux refused the layout; left as is"; return 0; }
-  echo "OK deskA layout: AUTH over ROUTE | DECIDE"
+  if [ -n "$ob" ]; then echo "OK deskA layout: AUTH over ROUTE | DECIDE over OUTBOX"; else echo "OK deskA layout: AUTH over ROUTE | DECIDE"; fi
 }
 
 tidy_deskb() { # after a deskB launch: WATCH (and its status pane, if any) left | LEARN over BROWSE (40%) right
@@ -469,6 +488,7 @@ passthrough_desks() { # FLEET_DESK_PASSTHROUGH unset or 1 (default): allow-passt
 
 pair deskA ROUTE DECIDE AUTH
 above deskA AUTH ROUTE
+below deskA OUTBOX DECIDE
 tidy_deska
 pair deskB WATCH LEARN
 below deskB BROWSE LEARN
@@ -484,8 +504,9 @@ if [ "$created" = 1 ] && [ "$dry" = 0 ]; then tm kill-window -t "=$SESSION:home"
 # current window stays current (swap-window moves focus even with -d, so select it back)
 active=
 [ "$dry" = 1 ] || active=$(tm display-message -p -t "=$SESSION:" '#{window_id}' 2>/dev/null || true)
-slot deskA 0 ROUTE DECIDE AUTH
+slot deskA 0 ROUTE DECIDE AUTH OUTBOX
 slot deskB 1 WATCH LEARN BROWSE
 [ -z "$active" ] || tm select-window -t "$active" 2>/dev/null || true
 pn() { if idle_parked "$1"; then printf parked; else roster_get "$1" pane; fi; } # an idle-parked desk's pane id is stale
-[ "$dry" = 1 ] || echo "OK desks up: deskA AUTH=$(pn AUTH) / ROUTE=$(pn ROUTE) | DECIDE=$(pn DECIDE), deskB WATCH=$(pn WATCH) | LEARN=$(pn LEARN) / BROWSE=$(pn BROWSE)"
+ob=; if live OUTBOX || idle_parked OUTBOX; then ob=" / OUTBOX=$(pn OUTBOX)"; fi  # issue #151: opt-in, shown once it runs
+[ "$dry" = 1 ] || echo "OK desks up: deskA AUTH=$(pn AUTH) / ROUTE=$(pn ROUTE) | DECIDE=$(pn DECIDE)$ob, deskB WATCH=$(pn WATCH) | LEARN=$(pn LEARN) / BROWSE=$(pn BROWSE)"

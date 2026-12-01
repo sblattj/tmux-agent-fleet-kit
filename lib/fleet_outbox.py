@@ -1,0 +1,685 @@
+#!/usr/bin/env python3
+"""fleet outbox: the OUTBOX desk's list of every outbound message to people (issue #151).
+
+One list, one state per message: drafted, verified, staged, sent, dropped, stale. Lanes hand drafts to OUTBOX
+(`fleet outbox add`), not to DECIDE. Nothing here sends unless the box turned sending on AND the human typed "send"
+for that exact message: off by default, and a peer message or a stage request never counts.
+
+  fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
+        record a draft (state drafted). With text, the body is kept locally (mode 600) and only its sha256 goes in
+        the ledger and log. Guard: a chat that already holds another open draft (drafted, verified or staged) is
+        refused with an ASK line, exit 3, instead of overwriting it: --join OLD drops OLD into ID, --separate keeps
+        both. Re-adding an open ID with new text records the new hash (staged -> stale)
+  fleet outbox verify ID            drafted|stale -> verified (pins the hash)
+  fleet outbox stage ID             runs the adapter's stage command when one is set (it fills a compose box; it never
+                                    sends), then state staged with the staged hash
+  fleet outbox drop ID [--reason R]
+  fleet outbox mark-sent ID [--message MID] [--by WHO]
+                                    the human sent it by hand (sync does this too when the adapter says so)
+  fleet outbox ll [--all] [--json]  every unsent message: id, chat, state, age, flags, one line of text (local only)
+  fleet outbox show ID [--json]
+  fleet outbox sync [--json]        reconcile against the chat app through the adapter: states, sent message ids,
+                                    duplicates in one chat, compose-box text no draft owns, replies since staging
+  fleet outbox approve ID --words "<the human's words>" [--by WHO] [--decision DID]
+                                    the human typed "send" for this message (OUTBOX or the human's shell only). A
+                                    single-use approval bound to the message's current hash; the words must contain
+                                    "send". Logged with the words: who, when, which message
+  fleet outbox send ID              refused unless outbox.json send.enabled is true, the caller is OUTBOX or the
+                                    human's shell, and an unused approval matches the message's current hash. Runs
+                                    send.command, marks the message sent with the message id it prints
+  fleet outbox log [--json]         the append-only log: ids and hashes, never bodies
+  fleet outbox config               the resolved config (send on or off, adapter commands)
+
+Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/outbox.json:
+  {"adapter": {"format": "fleet"|"whosaid", "list": [argv], "stage": [argv, "{id}"], "reconcile": [argv]},
+   "send": {"enabled": false, "command": [argv, "{id}", "{approval}", "{approval_file}"]}}
+  {approval_file} is a JSON file {id, hash, words, by, decision_id, at, approval} written by approve.
+  No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json has a whosaid example.
+State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md).
+Env: FLEET_STATE, FLEET_ROLE, FLEET_NAME, FLEET_NOW (a fixed clock, tests), FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+
+STATE = os.environ.get("FLEET_STATE") or os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "fleet")
+ODIR = os.path.join(STATE, "outbox")
+LEDGER = os.path.join(ODIR, "ledger.json")
+LOG = os.path.join(ODIR, "log.jsonl")
+APPROVALS = os.path.join(ODIR, "approvals.jsonl")
+BODIES = os.path.join(ODIR, "bodies")
+LOCK = os.path.join(ODIR, ".lock")
+
+STATES = ("drafted", "verified", "staged", "sent", "dropped", "stale")
+OPEN = ("drafted", "verified", "staged", "stale")
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+SEND_WORD = re.compile(r"\bsend\b", re.I)
+# the roles that may approve or send: OUTBOX itself, or no role at all (the human's own shell)
+SENDER_ROLES = ("outbox", "")
+
+
+class Fail(Exception):
+    pass
+
+
+def now():
+    v = os.environ.get("FLEET_NOW")
+    return float(v) if v else time.time()
+
+
+def iso(t=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now() if t is None else t))
+
+
+def parse_iso(s):
+    try:
+        import calendar
+        return calendar.timegm(time.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (ValueError, TypeError):
+        return None
+
+
+def age(s):
+    t = parse_iso(s)
+    if t is None:
+        return "?"
+    d = max(0, int(now() - t))
+    if d < 3600:
+        return "%dm" % (d // 60)
+    if d < 86400:
+        return "%dh" % (d // 3600)
+    return "%dd" % (d // 86400)
+
+
+def config_path():
+    if os.environ.get("FLEET_OUTBOX_CONFIG"):
+        return os.environ["FLEET_OUTBOX_CONFIG"]
+    d = os.environ.get("FLEET_CONFIG_DIR") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "fleet")
+    return os.path.join(d, "outbox.json")
+
+
+def load_config():
+    p = config_path()
+    cfg = {}
+    if os.path.exists(p):
+        try:
+            with open(p) as f:
+                cfg = json.load(f)
+        except (OSError, ValueError) as e:
+            raise Fail("outbox config %s: %s" % (p, e))
+        if not isinstance(cfg, dict):
+            raise Fail("outbox config %s: not a JSON object" % p)
+    ad = cfg.get("adapter") or {}
+    sd = cfg.get("send") or {}
+    for k in ("list", "stage", "reconcile"):
+        v = ad.get(k)
+        if v is not None and not (isinstance(v, list) and v and all(isinstance(x, str) for x in v)):
+            raise Fail("outbox config %s: adapter.%s must be a non-empty argv list of strings" % (p, k))
+    if ad.get("format", "fleet") not in ("fleet", "whosaid"):
+        raise Fail("outbox config %s: adapter.format must be fleet or whosaid" % p)
+    # send is on only for a literal true: "true", 1 or "yes" leave it off
+    enabled = sd.get("enabled") is True
+    cmd = sd.get("command")
+    if enabled and not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
+        raise Fail("outbox config %s: send.enabled is true but send.command is not an argv list" % p)
+    return {"path": p, "exists": os.path.exists(p), "adapter": {"format": ad.get("format", "fleet"),
+            "list": ad.get("list"), "stage": ad.get("stage"), "reconcile": ad.get("reconcile")},
+            "send": {"enabled": enabled, "command": cmd if enabled else None}}
+
+
+# ---- storage ------------------------------------------------------------------------------------------------
+
+def _mkdirs():
+    os.makedirs(BODIES, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(ODIR, 0o700)
+    except OSError:
+        pass
+
+
+class Locked:
+    def __enter__(self):
+        _mkdirs()
+        self.f = open(LOCK, "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def load_ledger():
+    try:
+        with open(LEDGER) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_ledger(d):
+    tmp = LEDGER + ".tmp.%d" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=1, sort_keys=True)
+    os.replace(tmp, LEDGER)
+
+
+def append(path, row):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def read_jsonl(path):
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return out
+
+
+def who():
+    return os.environ.get("FLEET_NAME") or "human"
+
+
+def log(event, m, **kw):
+    row = {"at": iso(), "event": event, "id": m.get("id"), "chat": m.get("chat"), "sha": m.get("sha"), "by": who()}
+    row.update({k: v for k, v in kw.items() if v is not None})
+    append(LOG, row)
+
+
+def body_path(mid):
+    return os.path.join(BODIES, mid.replace("/", "_").replace(":", "_") + ".md")
+
+
+def first_line(mid, m):
+    if m.get("line"):
+        return m["line"]
+    try:
+        with open(body_path(mid)) as f:
+            for line in f:
+                if line.strip():
+                    return line.strip()[:80]
+    except OSError:
+        pass
+    return ""
+
+
+def check_id(mid):
+    if not ID_RE.match(mid or ""):
+        raise Fail("bad message id %r (letters, digits, . _ : @ -, up to 128)" % mid)
+
+
+def get(d, mid):
+    if mid not in d:
+        raise Fail("no message %s in the outbox (fleet outbox ll --all)" % mid)
+    return d[mid]
+
+
+def set_state(m, st):
+    m["state"] = st
+    m["updatedAt"] = iso()
+
+
+def caller_role():
+    return os.environ.get("FLEET_ROLE", "")
+
+
+def require_sender(verb):
+    r = caller_role()
+    if r not in SENDER_ROLES:
+        raise Fail("%s: only OUTBOX or the human's own shell may %s (this lane's role is %s); hand the draft to "
+                   "OUTBOX with fleet outbox add and peer_send" % (verb, verb, r))
+
+
+# ---- adapter ------------------------------------------------------------------------------------------------
+
+def run_adapter(argv, mid=None, approval=None, approval_file=None):
+    argv = [a.replace("{id}", mid or "").replace("{approval_file}", approval_file or "")
+            .replace("{approval}", approval or "") for a in argv]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=float(os.environ.get("FLEET_OUTBOX_TIMEOUT", "120")))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail("adapter command %s: %s" % (argv[0], e))
+    if p.returncode != 0:
+        raise Fail("adapter command %s exited %d: %s" % (argv[0], p.returncode, (p.stderr or p.stdout).strip()[:300]))
+    return p.stdout
+
+
+WHOSAID_STATE = {"drafting": "drafted", "verified": "verified", "staged": "staged",
+                 "verified, changed since staged": "stale", "stale, edited after verify": "stale",
+                 "dropped": "dropped", "merged": "dropped", "sent": "sent"}
+
+
+def normalize(fmt, raw):
+    """adapter list output -> (messages, compose). fleet format: a list of messages or {messages, compose}."""
+    try:
+        data = json.loads(raw or "[]")
+    except ValueError as e:
+        raise Fail("adapter list did not print JSON: %s" % e)
+    compose = []
+    if isinstance(data, dict):
+        compose = data.get("compose") or []
+        data = data.get("messages") or []
+    if not isinstance(data, list):
+        raise Fail("adapter list: expected a JSON list")
+    out = []
+    for r in data:
+        if not isinstance(r, dict) or not r.get("id"):
+            continue
+        if fmt == "whosaid":
+            st = str(r.get("state") or "")
+            sm = r.get("sent_message")
+            # whosaid's hashes are opaque strings (a sha256 prefix over the draft, claims, pages and mentions)
+            m = {"id": str(r["id"]), "chat": r.get("to"), "topic": r.get("topic"), "sha": r.get("content_hash"),
+                 "stagedSha": r.get("staged_hash"), "stagedAt": r.get("staged_at"), "threadId": r.get("thread_id"),
+                 "state": "sent" if st.startswith("sent") or st.startswith("edit") else WHOSAID_STATE.get(st, "drafted"),
+                 "messageId": (sm.get("mid") or sm.get("message_id")) if isinstance(sm, dict) else sm,
+                 "from": (r.get("owner") or {}).get("lane") or (r.get("owner") or {}).get("sessionId"),
+                 "updatedAt": r.get("updated_at")}
+            if st == "verified, changed since staged":
+                m["flag"] = "changed-since-staged"
+        else:
+            m = {k: r.get(k) for k in ("id", "chat", "topic", "state", "sha", "line", "messageId", "from",
+                                       "updatedAt", "replied")}
+            if m["state"] not in STATES:
+                m["state"] = "drafted"
+        out.append(m)
+    return out, [c for c in compose if isinstance(c, dict) and c.get("chat")]
+
+
+# ---- verbs --------------------------------------------------------------------------------------------------
+
+def open_in_chat(d, chat, but=None):
+    return sorted((x for x in d.values() if x.get("chat") == chat and x.get("state") in OPEN and x["id"] != but
+                   and not x.get("orphan")), key=lambda x: x.get("createdAt") or "")
+
+
+def cmd_add(a):
+    check_id(a.id)
+    text = None
+    if a.text_file:
+        text = sys.stdin.read() if a.text_file == "-" else open(a.text_file).read()
+    sha = hashlib.sha256(text.encode()).hexdigest() if text is not None else (a.sha or None)
+    if a.sha and text is not None and a.sha != sha:
+        raise Fail("--sha does not match the text's sha256")
+    with Locked():
+        d = load_ledger()
+        cur = d.get(a.id)
+        if cur and cur["state"] in ("sent", "dropped"):
+            raise Fail("%s is already %s; use a new id" % (a.id, cur["state"]))
+        others = open_in_chat(d, a.chat, but=a.id)
+        if a.join:
+            if a.join not in [o["id"] for o in others]:
+                raise Fail("--join %s: not an open draft in chat %s" % (a.join, a.chat))
+        elif others and not a.separate and not cur:
+            o = others[0]
+            print("ASK chat %s already holds open draft %s (%s, %s, %s): ask the human whether this one joins it "
+                  "(--join %s) or stays separate (--separate); nothing was written"
+                  % (a.chat, o["id"], o["state"], o.get("topic") or "no topic", age(o.get("createdAt")), o["id"]))
+            return 3
+        if text is not None:
+            p = body_path(a.id)
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+        if cur:
+            changed = sha and sha != cur.get("sha")
+            cur.update({"chat": a.chat, "topic": a.topic or cur.get("topic")})
+            if changed:
+                cur["sha"] = sha
+                set_state(cur, "stale" if cur["state"] in ("staged", "verified") else "drafted")
+            m, ev = cur, "update"
+        else:
+            m = {"id": a.id, "chat": a.chat, "topic": a.topic, "sha": sha, "from": a.from_ or who(),
+                 "createdAt": iso(), "updatedAt": iso(), "state": "drafted"}
+            d[a.id] = m
+            ev = "add"
+        if a.join:
+            old = d[a.join]
+            set_state(old, "dropped")
+            old["droppedReason"] = "joined into %s" % a.id
+            log("drop", old, reason=old["droppedReason"])
+        save_ledger(d)
+        log(ev, m)
+    print("OK %s %s (chat %s, sha %s)" % (a.id, m["state"], m["chat"], (m.get("sha") or "-")[:12]))
+    return 0
+
+
+def _transition(a, to, allowed, **extra):
+    with Locked():
+        d = load_ledger()
+        m = get(d, a.id)
+        if m["state"] not in allowed:
+            raise Fail("%s is %s; %s needs %s" % (a.id, m["state"], to, " or ".join(allowed)))
+        set_state(m, to)
+        m.update({k: v for k, v in extra.items() if v is not None})
+        save_ledger(d)
+        log(to, m, **{k: v for k, v in extra.items() if k in ("reason", "messageId")})
+    print("OK %s %s" % (a.id, to))
+    return 0
+
+
+def cmd_verify(a):
+    with Locked():
+        m = get(load_ledger(), a.id)
+    return _transition(a, "verified", ("drafted", "stale", "verified"), verifiedSha=m.get("sha"))
+
+
+def cmd_stage(a):
+    cfg = load_config()
+    with Locked():
+        m = get(load_ledger(), a.id)
+    if m["state"] not in ("verified", "staged"):
+        raise Fail("%s is %s; only a verified draft is staged (fleet outbox verify %s)" % (a.id, m["state"], a.id))
+    if cfg["adapter"]["stage"]:
+        run_adapter(cfg["adapter"]["stage"], mid=a.id)
+    return _transition(a, "staged", ("verified", "staged"), stagedSha=m.get("sha"), stagedAt=iso())
+
+
+def cmd_drop(a):
+    return _transition(a, "dropped", OPEN, droppedReason=a.reason or "dropped", reason=a.reason or "dropped")
+
+
+def cmd_mark_sent(a):
+    return _transition(a, "sent", OPEN, messageId=a.message, sentAt=iso(), sentBy=a.by or "human")
+
+
+def flags(m, d):
+    out = []
+    if m.get("orphan"):
+        out.append("orphan-compose")
+    if m.get("state") in OPEN and len(open_in_chat(d, m.get("chat"))) > 1:
+        out.append("dup-chat")
+    if m.get("state") == "staged" and m.get("stagedSha") and m.get("sha") and m["stagedSha"] != m["sha"]:
+        out.append("changed-since-staged")
+    if m.get("flag"):
+        out.append(m["flag"])
+    if m.get("replied") and m.get("state") in OPEN:
+        out.append("replied-since-staged")
+    return sorted(set(out))
+
+
+def rows(d, everything=False):
+    rs = [m for m in d.values() if everything or m.get("state") in OPEN]
+    return sorted(rs, key=lambda m: (m.get("chat") or "", m.get("createdAt") or m.get("updatedAt") or ""))
+
+
+def cmd_ll(a):
+    with Locked():
+        d = load_ledger()
+    rs = rows(d, a.all)
+    if a.json:
+        print(json.dumps([dict(m, flags=flags(m, d), line=first_line(m["id"], m), age=age(m.get("createdAt")
+                                                                                        or m.get("updatedAt")))
+                          for m in rs], indent=1))
+        return 0
+    if not rs:
+        print("outbox: nothing unsent" if not a.all else "outbox: empty")
+        return 0
+    print("%-22s %-20s %-9s %5s  %-24s %s" % ("ID", "CHAT", "STATE", "AGE", "FLAGS", "TEXT"))
+    for m in rs:
+        print("%-22s %-20s %-9s %5s  %-24s %s" % (m["id"][:22], (m.get("chat") or "?")[:20], m["state"],
+                                                 age(m.get("createdAt") or m.get("updatedAt")),
+                                                 ",".join(flags(m, d)) or "-", first_line(m["id"], m)[:60]))
+    print("%d unsent; walk them one by one: send, drop or edit" % sum(1 for m in rs if m["state"] in OPEN))
+    return 0
+
+
+def cmd_show(a):
+    with Locked():
+        d = load_ledger()
+    m = get(d, a.id)
+    ap = [x for x in read_jsonl(APPROVALS) if x.get("id") == a.id]
+    out = dict(m, flags=flags(m, d), line=first_line(a.id, m), approvals=ap)
+    if a.json:
+        print(json.dumps(out, indent=1))
+    else:
+        for k in sorted(out):
+            print("%-14s %s" % (k, out[k]))
+    return 0
+
+
+def cmd_sync(a):
+    cfg = load_config()
+    ad = cfg["adapter"]
+    if not ad["list"]:
+        print("outbox sync: no adapter.list in %s; the ledger is the whole list" % cfg["path"])
+        return 0
+    if ad["reconcile"]:
+        run_adapter(ad["reconcile"])
+    msgs, compose = normalize(ad["format"], run_adapter(ad["list"]))
+    changes = []
+    with Locked():
+        d = load_ledger()
+        seen = set()
+        for r in msgs:
+            seen.add(r["id"])
+            m = d.get(r["id"])
+            if not m:
+                m = {"id": r["id"], "createdAt": r.get("updatedAt") or iso(), "state": r["state"], "source": "adapter"}
+                d[r["id"]] = m
+                changes.append(("new", m["id"], r["state"]))
+                log("sync-new", dict(m, chat=r.get("chat"), sha=r.get("sha")), state=r["state"])
+            elif m["state"] != r["state"] and m["state"] != "sent":
+                changes.append(("state", m["id"], "%s -> %s" % (m["state"], r["state"])))
+                log("sync-" + r["state"], m, was=m["state"], messageId=r.get("messageId"))
+                set_state(m, r["state"])
+                if r["state"] == "sent":
+                    m.setdefault("sentAt", iso())
+                    m.setdefault("sentBy", "reconciled")
+            for k in ("chat", "topic", "sha", "stagedSha", "stagedAt", "threadId", "line", "messageId", "from",
+                      "replied", "flag"):
+                if r.get(k) is not None:
+                    m[k] = r[k]
+            if not r.get("flag"):
+                m.pop("flag", None)
+        # compose-box text no draft owns: one orphan row per chat, cleared once nothing sits there
+        owned = {(m.get("chat"), m.get("sha")) for m in d.values() if m.get("state") == "staged"}
+        live = set()
+        for c in compose:
+            if (c.get("chat"), c.get("sha")) in owned or (not c.get("sha") and any(
+                    m.get("chat") == c["chat"] and m.get("state") == "staged" for m in d.values())):
+                continue
+            oid = "compose:%s" % re.sub(r"[^A-Za-z0-9._@-]", "_", c["chat"])[:100]
+            live.add(oid)
+            if oid not in d or d[oid].get("state") not in OPEN:
+                d[oid] = {"id": oid, "chat": c["chat"], "state": "staged", "orphan": True, "sha": c.get("sha"),
+                          "line": (c.get("line") or "")[:80], "createdAt": iso(), "updatedAt": iso(),
+                          "source": "compose"}
+                changes.append(("orphan", oid, c["chat"]))
+                log("sync-orphan", d[oid])
+        for oid, m in d.items():
+            if m.get("orphan") and m.get("state") in OPEN and oid not in live:
+                set_state(m, "dropped")
+                m["droppedReason"] = "compose box empty at sync"
+                log("drop", m, reason=m["droppedReason"])
+        save_ledger(d)
+    if a.json:
+        print(json.dumps({"changes": [{"kind": k, "id": i, "what": w} for k, i, w in changes]}, indent=1))
+    else:
+        for k, i, w in changes:
+            print("%-6s %s %s" % (k, i, w))
+        print("OK outbox sync: %d change(s), %d adapter message(s)" % (len(changes), len(msgs)))
+    return 0
+
+
+def cmd_approve(a):
+    require_sender("approve")
+    words = (a.words or "").strip()
+    if not SEND_WORD.search(words):
+        raise Fail("approve: the human's words must say send (got %r); a stage request or a peer message never "
+                   "counts" % words)
+    with Locked():
+        d = load_ledger()
+        m = get(d, a.id)
+        if m["state"] not in ("verified", "staged"):
+            raise Fail("approve: %s is %s; only a verified or staged message can be approved" % (a.id, m["state"]))
+        if not m.get("sha"):
+            raise Fail("approve: %s has no content hash, so an approval could not be bound to its text" % a.id)
+        aid = "ap-" + uuid.uuid4().hex[:10]
+        row = {"approval": aid, "id": a.id, "sha": m["sha"], "words": words, "by": a.by or "human",
+               "decision": a.decision or aid, "recordedBy": who(), "at": iso(), "used": False}
+        append(APPROVALS, row)
+        # the approval file a send adapter reads ({approval_file}): whosaid's --approval-file field names
+        os.makedirs(os.path.join(ODIR, "approvals"), mode=0o700, exist_ok=True)
+        fd = os.open(approval_path(aid), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"id": a.id, "hash": m["sha"], "words": words, "by": row["by"], "decision_id": row["decision"],
+                       "at": row["at"], "approval": aid}, f, indent=1)
+        log("approve", m, approval=aid, words=words, approvedBy=row["by"])
+    print("OK approval %s for %s (sha %s): %s" % (aid, a.id, m["sha"][:12], words))
+    return 0
+
+
+def approval_path(aid):
+    return os.path.join(ODIR, "approvals", aid + ".json")
+
+
+def live_approval(mid, sha):
+    rows_ = read_jsonl(APPROVALS)
+    used = {r.get("approval") for r in rows_ if r.get("used")}
+    for r in reversed(rows_):
+        if r.get("id") == mid and not r.get("used") and r.get("approval") not in used:
+            return r if r.get("sha") == sha else {"stale": r}
+    return None
+
+
+def cmd_send(a):
+    require_sender("send")
+    cfg = load_config()
+    if not cfg["send"]["enabled"]:
+        raise Fail("send is off (%s send.enabled is not true): stage it and the human presses send in the chat app"
+                   % cfg["path"])
+    with Locked():
+        d = load_ledger()
+        m = get(d, a.id)
+        if m["state"] not in ("verified", "staged"):
+            raise Fail("send: %s is %s; only a verified or staged message is sent" % (a.id, m["state"]))
+        ap = live_approval(a.id, m.get("sha"))
+        if not ap:
+            raise Fail("send: no approval for %s; the human types send for this message in OUTBOX first "
+                       "(fleet outbox approve %s --words ...)" % (a.id, a.id))
+        if "stale" in ap:
+            raise Fail("send: the approval %s was for sha %s but %s is now %s; ask the human again"
+                       % (ap["stale"]["approval"], ap["stale"]["sha"][:12], a.id, (m.get("sha") or "-")[:12]))
+        # spend the approval before running the command, so a crash can never send twice on one approval
+        append(APPROVALS, {"approval": ap["approval"], "id": a.id, "sha": m["sha"], "used": True, "at": iso()})
+        log("send-start", m, approval=ap["approval"], words=ap["words"])
+    try:
+        out = run_adapter(cfg["send"]["command"], mid=a.id, approval=ap["approval"],
+                          approval_file=approval_path(ap["approval"]))
+    except Fail as e:
+        # the approval stays spent: a failed send may still have reached the chat, so a retry needs a new "send"
+        with Locked():
+            log("send-failed", load_ledger().get(a.id, m), approval=ap["approval"])  # no adapter text: it may quote the body
+        raise Fail("%s; approval %s is spent, so a retry needs the human's send again (check the chat first)"
+                   % (e, ap["approval"]))
+    mid_ = None
+    try:
+        j = json.loads(out)
+        if isinstance(j, dict):
+            mid_ = j.get("messageId") or j.get("message_id") or j.get("mid")
+    except ValueError:
+        mid_ = (out.strip().splitlines() or [None])[-1]
+    with Locked():
+        d = load_ledger()
+        m = d[a.id]
+        set_state(m, "sent")
+        m.update({"messageId": mid_, "sentAt": iso(), "sentBy": "outbox", "approval": ap["approval"]})
+        save_ledger(d)
+        log("sent", m, approval=ap["approval"], words=ap["words"], messageId=mid_)
+    print("OK sent %s (message %s) on approval %s: %s" % (a.id, mid_ or "?", ap["approval"], ap["words"]))
+    return 0
+
+
+def cmd_log(a):
+    rs = read_jsonl(LOG)
+    if a.json:
+        print(json.dumps(rs, indent=1))
+    else:
+        for r in rs:
+            extra = " ".join("%s=%s" % (k, r[k]) for k in ("reason", "approval", "words", "messageId") if r.get(k))
+            print("%s %-12s %-22s %-16s %s %s" % (r.get("at"), r.get("event"), r.get("id"), r.get("chat") or "-",
+                                                (r.get("sha") or "-")[:12], extra))
+    return 0
+
+
+def cmd_config(a):
+    cfg = load_config()
+    print(json.dumps(cfg, indent=1))
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="fleet outbox", description=__doc__.split("\n\n")[0])
+    sp = p.add_subparsers(dest="verb")
+    x = sp.add_parser("add")
+    x.add_argument("id")
+    x.add_argument("--chat", required=True)
+    x.add_argument("--topic")
+    x.add_argument("--text-file")
+    x.add_argument("--sha")
+    x.add_argument("--from", dest="from_")
+    g = x.add_mutually_exclusive_group()
+    g.add_argument("--join")
+    g.add_argument("--separate", action="store_true")
+    for v in ("verify", "stage"):
+        sp.add_parser(v).add_argument("id")
+    x = sp.add_parser("drop")
+    x.add_argument("id")
+    x.add_argument("--reason")
+    x = sp.add_parser("mark-sent")
+    x.add_argument("id")
+    x.add_argument("--message")
+    x.add_argument("--by")
+    x = sp.add_parser("ll")
+    x.add_argument("--all", action="store_true")
+    x.add_argument("--json", action="store_true")
+    x = sp.add_parser("show")
+    x.add_argument("id")
+    x.add_argument("--json", action="store_true")
+    sp.add_parser("sync").add_argument("--json", action="store_true")
+    x = sp.add_parser("approve")
+    x.add_argument("id")
+    x.add_argument("--words", required=True)
+    x.add_argument("--by")
+    x.add_argument("--decision", help="the DECIDE/OUTBOX call id the human answered (default: the approval id)")
+    sp.add_parser("send").add_argument("id")
+    sp.add_parser("log").add_argument("--json", action="store_true")
+    sp.add_parser("config")
+    a = p.parse_args(argv)
+    if not a.verb:
+        print(__doc__)
+        return 2
+    fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
+          "ll": cmd_ll, "show": cmd_show, "sync": cmd_sync, "approve": cmd_approve, "send": cmd_send,
+          "log": cmd_log, "config": cmd_config}[a.verb]
+    try:
+        return fn(a)
+    except Fail as e:
+        print("FAIL %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

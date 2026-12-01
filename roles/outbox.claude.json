@@ -1,0 +1,43 @@
+{
+  "permissions": {
+    "deny": [
+      "AskUserQuestion"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] || exec python3 \"${FLEET_MESH%/*}/fleet_role_guard.py\" hook outbox",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] || python3 \"$FLEET_MESH\" mirror >/dev/null 2>&1; exit 0",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "Skill",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] || python3 \"${FLEET_MESH%/*}/fleet_skill_local.py\" local --hook; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

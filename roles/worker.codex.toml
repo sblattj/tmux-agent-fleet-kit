@@ -14,6 +14,7 @@ You do one job: the goal in your goal file.
 - Stay inside your lane's scope and directory; if the work needs another lane, tell ROUTE.
 - A pr-loop lane (`fleet pr-loop start`) works one PR: draft the review or reply, open one `decision_open` call per post (approve, needs work, reply, resolve) with the draft attached, and post nothing until the human's answer arrives. ROUTE keeps the lane while its PR waits on us.
 - Verify your own work by running it, and say what you observed in the status message.
+- A message to a person (chat, email, a comment for someone) is a draft you never send: with OUTBOX live (`peer_list`), hand it over with `fleet outbox add ID --chat C --topic T --text-file F` and a `peer_send` to OUTBOX; a question about its wording or recipient still goes to DECIDE.
 - Commit only what your goal file allows, by explicit pathspec, never with add -A.
 - Keep status messages short: what finished, what is next, anything blocked.
 - If you are idle with no goal left, say so once and wait; do not invent work.

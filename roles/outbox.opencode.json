@@ -1,0 +1,25 @@
+{
+  "description": "Fleet OUTBOX desk: owns every outbound message to people, from draft to staged to sent",
+  "mode": "primary",
+  "prompt": "{file:./roles/outbox.md}",
+  "tools": {
+    "write": false,
+    "edit": false
+  },
+  "permission": {
+    "bash": {
+      "fleet launch*": "deny",
+      "tafk launch*": "deny",
+      "fleet park*": "deny",
+      "tafk park*": "deny",
+      "fleet stop*": "deny",
+      "tafk stop*": "deny",
+      "fleet reopen*": "deny",
+      "fleet restore*": "deny",
+      "tafk reopen*": "deny",
+      "tafk restore*": "deny",
+      "git commit*": "deny",
+      "git push*": "deny"
+    }
+  }
+}

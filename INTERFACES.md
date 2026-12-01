@@ -654,6 +654,33 @@ fleet mcp check [NAME ..] [--role R] [--call NAME:TOOL:JSON]... [--timeout S] [-
 - `deps/cdp-toolkit.json`: `{package, version (x.y.z, never a range or tag), published (ISO UTC, the registry's time[version]), integrity (dist.integrity), min_age_days (>= 7)}`. The only kit file that names a cdp-toolkit version; `test/test_cdp_pin.sh` fails on any other.
 - `bin/fleet-cdp-toolkit version|spec|check|install|path|mcp [args]|cli [args]`: `install` puts the pinned version once into `$FLEET_CDP_HOME/<version>` (default `${FLEET_PREFIX:-$HOME/.local}/lib/fleet-cdp-toolkit/<version>`, `bun add --exact` when bun is on PATH, else `npm install`); a second run with the pin already there prints `unchanged:` and does nothing. `path` prints the installed package dir, exit 1 when the pinned version is not installed. `mcp` (stdio MCP server, bin `cdp-toolkit`) and `cli` (bin `cdp`) run the INSTALLED copy, so no call downloads anything. The runtime must meet cdp-toolkit's engines (#127): bun from PATH when it is >=1.1, else the first node >=22 from PATH, then fnm (`$FNM_DIR`, `$XDG_DATA_HOME/fnm`, `~/Library/Application Support/fnm`, `~/.fnm`: the `default` alias, then the newest install), nvm (`$NVM_DIR`, newest), Homebrew (`/opt/homebrew`, `/usr/local`: `bin/node`, then `opt/node@NN` newest). fnm puts node on PATH only in interactive shells, so a tmux or MCP spawn often has none. The picked runtime's dir goes first on PATH, so `npx`, `npm` and `bunx` are its siblings. None qualifies: one `FAIL` line on stderr naming each version found and the one needed, exit 1. It never installs a runtime. Only when the pinned version is not installed do they fall back to `bunx --bun -p <spec> <bin>` / `npx -y -p <spec> <bin>`, with a note on stderr. `check` exits 1 while the pin is younger than `min_age_days`. Env `FLEET_CDP_PIN`, `FLEET_NOW` (tests), `FLEET_CDP_HOME`, `FLEET_CDP_RUNTIME` (`bun`|`node`: only that runtime), `FLEET_CDP_BREW_PREFIXES` (tests). Every kit caller (plugin `.mcp.json`, the BROWSE desk) starts cdp-toolkit through it.
 
+## fleet outbox (lib/fleet_outbox.py, issue #151; docs/design/outbox-desk.md)
+State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, state, sha, stagedSha, messageId, flag,
+...}, `log.jsonl` (append-only, ids and hashes, never text), `approvals.jsonl`, `approvals/<aid>.json` (600),
+`bodies/<id>.md` (600). States: drafted, verified, staged, sent, dropped, stale. Config: `$FLEET_OUTBOX_CONFIG`, else
+`${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json` (`docs/outbox.example.json`); no file = no adapter and send off.
+- `fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]`:
+  `OK ID drafted (chat C ...)`. A chat holding another open draft: `ASK chat C already holds open draft OLD ...` on
+  stdout, exit 3, nothing written. `--join OLD` drops OLD (`droppedReason: joined into ID`); `--separate` keeps both
+  (`dup-chat`). New text on a staged ID: state stale.
+- `verify ID` (drafted|stale -> verified), `stage ID` (runs `adapter.stage` with `{id}` when set; a failing command
+  leaves the state, exit 1), `drop ID [--reason R]`, `mark-sent ID [--message MID] [--by WHO]`, `show ID [--json]`.
+- `ll [--all] [--json]`: header `ID CHAT STATE AGE FLAGS TEXT`, unsent rows (`--all`: sent and dropped too), last line
+  `N unsent; ...`. Flags: dup-chat, orphan-compose, changed-since-staged, replied-since-staged.
+- `sync [--json]`: runs `adapter.reconcile`, then `adapter.list`, format `fleet` (`{messages:[{id,chat,topic,state,sha,
+  line,messageId,replied}], compose:[{chat,sha,line}]}`) or `whosaid` (`drafts list --json`: to, content_hash,
+  staged_hash, sent_message.mid). A sent message never goes back; compose text no staged draft owns is a
+  `compose:<chat>` row, dropped when the box is empty. Last line `OK outbox sync: N change(s), M adapter message(s)`.
+- `approve ID --words W [--by WHO] [--decision DID]`: only `FLEET_ROLE` outbox or unset (`FAIL ... only OUTBOX or the
+  human's own shell may approve`); W must match `\bsend\b`; the message must be verified or staged with a hash. Writes
+  a single-use approval bound to the current hash and `approvals/<aid>.json` = {id, hash, words, by, decision_id, at,
+  approval}. `OK approval AID for ID (sha ...): W`.
+- `send ID`: `FAIL send is off` unless `send.enabled` is JSON `true`; same role check; needs an unused approval whose
+  hash is the current one (else `... ask the human again`). Spends the approval, runs `send.command` (`{id}`,
+  `{approval}`, `{approval_file}`), takes `messageId` from its JSON output: `OK sent ID (message MID) on approval AID`.
+  A failing command logs `send-failed` and the approval stays spent.
+- `log [--json]`, `config`. Env: FLEET_OUTBOX_TIMEOUT (adapter, 120 s), FLEET_NOW (tests).
+
 ## fleet browse (lib/fleet_browse.py, issue #84; docs/design/browse-desk.md)
 State: `$FLEET_STATE/browse/` (`leases.json` lane -> [{target, backend, lease, at, note}], `reap.jsonl`, `swept.json`,
 `relaunch.lock/`, `fg.lock/`). cdp-toolkit leases are read from `${CDP_ARTIFACT_DIR:-/tmp/cdp-toolkit}/lease-*.json`
@@ -837,6 +864,10 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `window deskA: ROUTE (left) | DECIDE (right)` and `window deskB: WATCH (left) | LEARN (right)` before the launches it
   would run, plus `window deskA: AUTH (above ROUTE)` and `window deskB: BROWSE (below LEARN)`. A fleet from before BROWSE gets it split under its live LEARN; with no live LEARN it prints `no live LEARN: BROWSE not launched`. After a run that launched any deskB desk, the window is re-tidied by pane id to WATCH (and its status pane) left | LEARN over BROWSE (40%) right, printing `OK deskB layout: WATCH | LEARN over BROWSE`; a deskB with extra panes, or a desk in another window, gets a WARN and is left alone. Last line:
   `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N / BROWSE=%N`.
+  OUTBOX (role outbox, issue #151) is opt-in: it is launched only when `roles.toml` `desks` names it or `--only OUTBOX`
+  does; otherwise every run prints `OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down`. When wanted it is split
+  below DECIDE at 40% of the right column (`--dry-run`: `window deskA: OUTBOX (below DECIDE)`), deskA is tidied to
+  `OK deskA layout: AUTH over ROUTE | DECIDE over OUTBOX`, and the last line gains ` / OUTBOX=%N` after DECIDE.
 - Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all six are live
   nothing changes (no launch, rename or tag). A dead right desk is relaunched split right of the live left one; a dead
   left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB` only
@@ -865,7 +896,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 
 ### fleet desks status (bin/fleet-desks, issue #142)
 - `fleet desks status`: read-only, any role (bin/fleet skips the role guard for it). One line per desk, ROUTE DECIDE
-  AUTH WATCH LEARN BROWSE: `live (pane %N)`, `down` (roster pane gone) or `not launched`; WATCH and LEARN add
+  AUTH WATCH LEARN BROWSE OUTBOX: `live (pane %N)`, `down` (roster pane gone) or `not launched` (OUTBOX: `not launched
+  (opt-in: roles.toml desks or --only OUTBOX)`); WATCH and LEARN add
   `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
 
 ### fleet auto (lib/fleet_auto.py, issue #142)
@@ -895,8 +927,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 ### roles.toml (lib/fleet_roles.py, issue #143)
 - File: `$FLEET_ROLES_FILE`, else `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/roles.toml`. A TOML
   subset: `[table]`, `key = value`, `"strings"` (JSON escapes) or `'literal'`, integers, booleans, one-line string
-  lists (trailing comma allowed), `#` comments outside quotes. Roles: route decide auth watch learn browse worker.
-- Top level: `desks` (list of ROUTE DECIDE AUTH WATCH LEARN BROWSE, no repeats, must hold ROUTE and DECIDE),
+  lists (trailing comma allowed), `#` comments outside quotes. Roles: route decide auth watch learn browse outbox worker.
+- Top level: `desks` (list of ROUTE DECIDE AUTH WATCH LEARN BROWSE OUTBOX, no repeats, must hold ROUTE and DECIDE;
+  with no file the default is every desk but OUTBOX, which is opt-in),
   `cost_tag` (`[A-Za-z0-9._:/#-]+`). Tables: `[model]` (role or `default` = model name; Claude lanes only),
   `[wake]` (role or `default` = `event` | `cron:<D>` | `expiry`, expiry for auth only), `[idle_park]` (auth watch
   learn browse or `default` = `<D>` | `off`; route, decide and worker are refused), `[register_renew]` (`every` D and

@@ -1,0 +1,12 @@
+{
+  "adapter": {
+    "format": "whosaid",
+    "list": ["whosaid", "drafts", "list", "--all", "--json"],
+    "stage": ["whosaid", "drafts", "stage", "{id}"],
+    "reconcile": ["whosaid", "drafts", "mark-sent", "--check"]
+  },
+  "send": {
+    "enabled": false,
+    "command": ["whosaid", "drafts", "send", "{id}", "--approval-file", "{approval_file}"]
+  }
+}

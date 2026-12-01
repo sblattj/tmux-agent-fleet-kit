@@ -55,7 +55,7 @@ import subprocess
 import sys
 import time
 
-ROLES = ("route", "decide", "watch", "learn", "auth", "browse", "worker", "probe")
+ROLES = ("route", "decide", "watch", "learn", "auth", "browse", "outbox", "worker", "probe")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 

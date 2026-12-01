@@ -649,7 +649,7 @@ fc_install_agy_roles() {
 }
 
 # Last step of every installer (issue #9): bring the six desks up, windows deskA (AUTH over ROUTE | DECIDE) and deskB
-# (WATCH | LEARN over BROWSE), with this CLI. Idempotent (live desks are left alone). --no-desks or FLEET_NO_DESKS=1 skips it;
+# (WATCH | LEARN over BROWSE), with this CLI. OUTBOX (#151) is opt-in and stays down unless roles.toml desks names it. Idempotent (live desks are left alone). --no-desks or FLEET_NO_DESKS=1 skips it;
 # --dry-run prints the command. Uses this repo's bin/fleet (FLEET_BIN overrides), not whatever `fleet` is on PATH.
 fc_desks_up() { # cli
   local cli=$1 fb=${FLEET_BIN:-$FC_REPO/bin/fleet}
