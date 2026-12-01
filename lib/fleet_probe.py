@@ -970,9 +970,10 @@ def _decision_id(res):
     return m.group(1) if m else None
 
 
-def register(cid, target, pid, quote, url, solutions=None, problem=None):
+def register(cid, target, pid, quote, url, solutions=None, problem=None, candidates=None):
     """Register the call with fd-decide-ui's sidecar so a pick reaches on_pick and a yes forwards the TASK there.
-    A solution call (issue #144) stores its solutions: a pick of `fix N` forwards solution N as the TASK."""
+    A solution call (issue #144) stores its solutions: a pick of `fix N` forwards solution N as the TASK. A problem
+    probe's call also stores its candidate repos, so a nuke covers every one of them (issue #162)."""
     import fleet_decisions as D
     reg = getattr(D, "register_call", None)
     if reg is None:
@@ -980,11 +981,12 @@ def register(cid, target, pid, quote, url, solutions=None, problem=None):
     task = {"eid": "probe:%s" % pid, "ref": target, "quote": quote}
     if url:
         task["url"] = url
+    extra = {"candidates": list(candidates)} if candidates else {}
     if solutions:
         choices = ["fix %d" % (i + 1) for i in range(len(solutions))] + ["no", "nuke"]
         return reg(cid, "probe", task=task, target=target, probeId=pid, choices=choices, solutions=solutions,
-                   problem=problem)
-    return reg(cid, "probe", task=task, target=target, probeId=pid, choices=list(CHOICES))
+                   problem=problem, **extra)
+    return reg(cid, "probe", task=task, target=target, probeId=pid, choices=list(CHOICES), **extra)
 
 
 def clean_solutions(raw):
@@ -1059,7 +1061,7 @@ def report(pid, found, summary="", quotes=None, url=None, solutions=None):
             raise RuntimeError("decision_open gave no id: %s" % res)
         try:
             register(cid, target, pid, quotes[0] if quotes else summary, url, solutions=sols or None,
-                     problem=r.get("what") if sols else None)
+                     problem=r.get("what") if sols else None, candidates=r.get("candidates"))
         except Exception as e:  # the call stands; without the sidecar a pick can't forward, so say so loudly
             note = "register_call failed: %s" % e
             mesh.log("probe %s: %s" % (pid, note))
@@ -1082,11 +1084,17 @@ def report(pid, found, summary="", quotes=None, url=None, solutions=None):
 
 def on_pick(cid, choice, meta):
     """fd-decide-ui calls this under its pick lock for kind "probe" calls. It must not send anything (the TASK on
-    yes is fd-decide-ui's). nuke -> probes-nuked.json + a nuke log row; yes/no/own/refuse -> nothing here, and a
-    "no" never suppresses later asks about the target."""
+    yes is fd-decide-ui's). nuke -> probes-nuked.json + a nuke log row per target (a problem probe's call: every
+    candidate repo it covered, issue #162); yes/no/own/refuse -> nothing here, and a "no" never suppresses later asks
+    about the target."""
     target = (meta or {}).get("target") or (meta or {}).get("ref") or ((meta or {}).get("task") or {}).get("ref")
-    if choice == "nuke" and target:
-        return nuke(target, call_id=cid, verbatim="nuke", via_pick=True)
+    if choice == "nuke":
+        targets = []
+        for t in [target] + list((meta or {}).get("candidates") or []):
+            if t and t not in targets:
+                targets.append(t)
+        if targets:
+            return "; ".join(nuke(t, call_id=cid, verbatim="nuke", via_pick=True) for t in targets)
     return "probe call %s: %s (no probe state change)" % (cid, choice)
 
 

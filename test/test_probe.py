@@ -349,6 +349,32 @@ class TestSolutionCall(Base):
         self.assertEqual(self.tasks(), [])
         self.assertIn("acme/platform", P.nuked())
 
+    def test_nuke_covers_every_candidate_repo(self):
+        """Issue #162: nuke on a problem probe's call nukes every candidate the probe covered, not only the first."""
+        self.as_role("watch", "WATCH")
+        pid, _ = P.start_problem(["acme/platform", "acme/widget"], "timeout: the nightly build has timed out twice",
+                                 "the nightly build has timed out twice", "Bob_Example", "10:00:20")
+        self.as_role("probe", pid)
+        r, _ = P.report(pid, True, "the nightly job hits its 45 min limit", ["timeout-minutes: 45"], None, self.SOLS)
+        self.as_role("decide")
+        D.pick(r["callId"], option="e")  # nuke
+        self.assertEqual(sorted(P.nuked()), ["acme/platform", "acme/widget"])
+        rows = [(x["target"], x.get("id")) for x in logrows() if x.get("action") == "nuke"]
+        self.assertEqual(sorted(rows), [("acme/platform", r["callId"]), ("acme/widget", r["callId"])])
+        self.assertEqual(self.tasks(), [])
+
+    def test_control_nuke_skips_a_candidate_dropped_as_already_nuked(self):
+        P.nuke("acme/widget")
+        self.as_role("watch", "WATCH")
+        pid, _ = P.start_problem(["acme/platform", "acme/widget"], "timeout: the nightly build has timed out twice",
+                                 "the nightly build has timed out twice", "Bob_Example", "10:00:20")
+        self.as_role("probe", pid)
+        r, _ = P.report(pid, True, "the nightly job hits its 45 min limit", ["timeout-minutes: 45"], None, self.SOLS)
+        self.as_role("decide")
+        D.pick(r["callId"], option="e")
+        self.assertEqual(sorted(P.nuked()), ["acme/platform", "acme/widget"])
+        self.assertIsNone(P.nuked()["acme/widget"].get("callId"), "the earlier nuke row is kept, not overwritten")
+
     def test_found_without_solutions_keeps_yes_no_nuke(self):
         _, r = self.solution_probe(sols=[])
         dec = [d for d in mesh.decisions() if d["id"] == r["callId"]][0]

@@ -958,7 +958,7 @@ fleet listen [--source file|stdin|command|replay|teams-transcript ARG] [--speake
 | A decision made on the call | ROUTE + `decisions-log.jsonl` | `kind: decided-on-call`, `confirmed: false`; never closes a desk call |
 | Unsure (hedged) | ROUTE | marked `uncertain` |
 | A line naming a PR, ticket, build or repo | DECIDE, as `PROBE-ASK <owner/repo> "<line>" (who, clock)` | intake runs `fleet probe start`; one per repo per call, at most 5 per call, 60 s apart (`probe` config); off with `probe.enabled: false` |
-| A line stating a problem with no target (timeout, slowdown, regression, failure, unknown cause) | ROUTE, as one `PROBE-REQUEST` (plus a `PROBLEM "<line>" (who, clock)` data line) for a read-only problem probe over `probe.problemRepos`, then `aliases.default` | the probe reports up to 3 solutions; DECIDE shows them as `fix 1..3`, no, nuke, and a fix pick forwards one `TASK ... by human:<Qn>`; same caps and dedup per problem; off with `probe.problems: false` or WATCH auto off (#144) |
+| A line stating a problem with no target (timeout, slowdown, regression, failure, unknown cause) | ROUTE, as one `PROBE-REQUEST` (plus a `PROBLEM "<line>" (who, clock)` data line) for a read-only problem probe over `probe.problemRepos`, then `aliases.default` | the probe reports up to 3 solutions; DECIDE shows them as `fix 1..3`, no, nuke (every candidate repo, #162), and a fix pick forwards one `TASK ... by human:<Qn>`; same caps and dedup per problem; off with `probe.problems: false` or WATCH auto off (#144) |
 | A spoken or pasted secret | nowhere | the pane says one appeared; the text is dropped before any classifier sees it |
 | Anything else | nowhere | no message |
 
