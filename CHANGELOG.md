@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.27.0 (2026-11-30)
+
+Fresh OpenCode launches record their own session, LEARN can focus and reorder the quiz, and WATCH follows the newest call transcript.
+
+### Added
+
+- `fleet learn due`, `quiz` and `export` take `--tag`, `--lid` (ranges like `L1-L3`) and `--cid`, each repeatable, alongside `--topic`. Kinds combine with AND, values of one kind with OR. `due` and `quiz` take `--include-not-due` to serve cards in the set that are not due yet; teach-first still applies and grading still goes through `review`. (#106)
+- `fleet learn bump <lid> --priority N [--until ISO]` and `add --priority N` (default 0). Inside each stack a higher priority serves first; after `--until` the row serves as priority 0 again. A bump is a ledger history row shown by `show <lid>`, never an edit of `cards.jsonl`. LEARN or the human can bump; `quiz` stays human-only. (#106)
+- The WATCH `call` source takes `dir` plus `glob` (default `*.md`) and follows the newest matching transcript, with a per-file cursor so nothing replays when a file advances again. Unread lines of the previous file are read before switching. `staleSecs` (off by default) emits one `capture_stalled` event per stalled file and re-arms when it grows or a newer file appears. `file` and `listener` configs and old integer cursors work as before. (#107)
+
+### Fixed
+
+- A fresh OpenCode launch (`goal` or `prompt`) recorded the newest session in its directory, which on a shared directory could be another lane's, so wakes and reopens hit that lane. It now records only a top-level session created after the launch started that no other live lane holds, preferring the one the lane's own server reports in `GET /session/status`. Both fresh and resume launches refuse an id another live lane already holds, naming both lanes. (#104)
+- `fleet learn proof --check` now names each row that differs (missing, extra, or changed with field names) and a count; `--diff` prints each row's stored and rebuilt JSON. Exit codes are unchanged. (#105)
+
 ## v0.26.0 (2026-11-30)
 
 Restart named desks only, and OpenCode resumes keep their own session.
