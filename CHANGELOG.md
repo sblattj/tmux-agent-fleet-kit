@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.30.1 (2026-11-30)
+
+Tick and park now report the real goal state for OpenCode and Claude lanes, and park no longer strands a lane whose CLI can't be found.
+
+### Fixed
+
+- OpenCode lanes showed `goal=none` in tick and park. The goal plugin's metadata write is dropped on real lanes, so the reader now takes the session title's leading icon first, the same rule as the launch proof: `▶` active, `✓` achieved, `⏸` or `⛔` stopped. Metadata is the fallback, and its `completed` now maps to achieved. The reader asks `GET /session/<id>` before the session list, which holds only the newest 100. Fixes #125
+- Claude lanes launched in prompt mode could park as `goal=active` when a tool result quoted the text `Goal set:`. Only real goal markers count now: a `system` row, or a `<local-command-stdout>` command output. Fixes #125
+- Park refuses a live lane whose CLI binary does not resolve, exits nonzero and changes nothing, so a later reopen can't fail on a missing binary. Binary lookup (`lib/fleet_cli_bin.sh`, every CLI) tries `FLEET_<CLI>_BIN`, then PATH, then `~/.<cli>/bin` and `~/.local/bin`, and the recorded resume command uses the resolved absolute path. Fixes #125
+
 ## v0.30.0 (2026-11-30)
 
 The fleet gets a desktop UI: `fleet ui` opens one window with big clickable tabs for the desks and every live lane, a chat view of each lane's transcript, DECIDE's open calls as one-click cards, and the AUTH sign-in number over everything.
