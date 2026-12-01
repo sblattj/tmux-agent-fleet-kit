@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A probe lane couldn't read private repos or tracker items. A probe has no shell, so the CLIs' own sign-ins never apply; with no `probe.auth` in `watch.json`, every `gh-get` went out anonymous and a private repo's 404 looked like "nothing found", and the throwaway clone carried no credential at all. Now an anonymous 401/403/404 (and an anonymous clone failure) says no probe.auth is configured; `probe.authByOwner.<owner>` picks the token by the probe target's owner (falling back to `probe.auth`); the clone sends the probe token through git's environment config, never argv; and a new GET-only verb, `ado-get` (`probe_ado_get`), reads Azure DevOps work items and PRs under `probe.ado` org and project (default: the `az devops` defaults) with its own `probe.ado.auth` reference. Without a `watch.json`, the probe reads the same `probe` block from `$FLEET_STATE/probe.json`, so a probe-only setup needs no watch sources. Which credential a probe gets stays the operator's config; the default stays anonymous. (#138)
+
 ## v0.33.0 (2026-12-01)
 
 WATCH's live-call Monitor gets re-armed mid-call: `fleet watch live-nudge` names the call's age in each nudge and re-nudges WATCH while the transcript grows and its Monitor heartbeat (`fleet watch live-nudge tee` / `ack`) has gone quiet.

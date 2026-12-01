@@ -6,7 +6,7 @@ Python 3.8+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths
   fleet_probe.py serve                      stdio MCP server a probe lane loads as `fleet-probe`: the read verbs
                                             plus probe_report, nothing else (a probe lane has no Bash)
   fleet_probe.py <read verb> --id ID [...]  the same verbs from a shell: git-log git-show git-diff git-blame
-                                            gh-get ci-status read
+                                            gh-get ci-status read ado-get
   fleet_probe.py start <target> [--cli C] [--what TEXT] [--eid E]
                                             DECIDE: queue a probe and send ROUTE one PROBE-REQUEST line
   fleet_probe.py due [--start]              DECIDE: probes.json targets due now (everySec), not nuked, not running
@@ -29,6 +29,10 @@ Python 3.8+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths
                                             `fleet launch --role probe`, issue #86), else 1 + how to register one
 env: FLEET_STATE  FLEET_NAME (a lane's probe id)  FLEET_ROLE  FLEET_BIN (fleet, for tick and park)
      FLEET_PROBE_GIT_BASE (https://github.com/)  FLEET_PROBE_GH_API (https://api.github.com)
+     FLEET_PROBE_ADO_API (https://dev.azure.com)  AZURE_CONFIG_DIR (~/.azure; the az devops defaults for ado-get)
+watch.json (or, without one, $FLEET_STATE/probe.json holding only {"probe": ...}) probe: auth (GitHub token reference), authByOwner {owner: auth} (picked by the probe target's owner),
+     ado {org, project, auth} (org and project default to the az devops defaults). References only: env:, keychain:,
+     cmd:. A probe never reads GH_TOKEN or a CLI's own sign-in; it gets only what is configured here (issue #138).
      FLEET_PROBE_DEPTH (50)  FLEET_PROBE_NOW (epoch seconds; tests)  FLEET_CLAUDE_HOME (~/.claude)  CODEX_HOME
 """
 import datetime
@@ -276,13 +280,28 @@ def scratch(pid):
     return os.path.join(paths()["scratch"], pid)
 
 
-def git_env():
+def git_env(target=None):
+    """The clone's env. GH_TOKEN and GITHUB_TOKEN never pass. With a target whose owner has a probe token
+    (probe.authByOwner, else probe.auth; issue #138), the token goes in as git's environment config
+    (GIT_CONFIG_COUNT/KEY/VALUE, an http extraheader for https://github.com/), never in argv."""
     e = dict(os.environ)
     e.update({"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
               "GIT_PAGER": "cat", "PAGER": "cat", "GIT_ASKPASS": "", "SSH_ASKPASS": ""})
     for k in ("GH_TOKEN", "GITHUB_TOKEN"):  # the probe never gets the human's token
         e.pop(k, None)
+    for k in [k for k in e if k == "GIT_CONFIG_COUNT" or k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+        del e[k]
+    tok = probe_token(_owner(target)) if target else None
+    if tok:
+        import base64
+        e.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                  "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " +
+                  base64.b64encode(("x-access-token:" + tok).encode()).decode()})
     return e
+
+
+def _owner(target):
+    return target.split("/", 1)[0] if isinstance(target, str) and "/" in target else None
 
 
 def clone_dir(pid):
@@ -303,13 +322,19 @@ def clone_dir(pid):
     if base.startswith("/"):
         argv.insert(2, "--no-local")  # a plain path base (tests): still a real, shallow-capable clone
         argv[-2] = "file://" + url
+    env = git_env(r["target"])
     try:
         p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-                           timeout=CLONE_TIMEOUT, env=git_env())
+                           timeout=CLONE_TIMEOUT, env=env)
     except subprocess.TimeoutExpired:
         raise RuntimeError("clone timed out after %ds" % CLONE_TIMEOUT)
     if p.returncode != 0:
-        raise RuntimeError("clone failed: %s" % (p.stderr or "").strip()[:300])
+        err = (p.stderr or "").strip()
+        if env.get("GIT_CONFIG_VALUE_0"):
+            err = err.replace(env["GIT_CONFIG_VALUE_0"], "[token]")
+        elif "could not read Username" in err:
+            err += " (no probe.auth configured for this owner: the clone is anonymous)"
+        raise RuntimeError("clone failed: %s" % err[:400])
     return repo
 
 
@@ -431,9 +456,11 @@ def _watch_cfg():
     except ImportError:
         return None
     p = os.path.join(state(), "watch.json")
-    if not os.path.exists(p):
-        return None
-    return W.load_config(p)
+    cfg = W.load_config(p) if os.path.exists(p) else None
+    if cfg and isinstance(cfg, dict) and cfg.get("probe"):
+        return cfg
+    q = os.path.join(state(), "probe.json")  # a probe-only config {"probe": {...}}: no watch sources needed (#138)
+    return W.load_config(q) if os.path.exists(q) else cfg
 
 
 def resolve_ref(ref):
@@ -457,22 +484,36 @@ def resolve_ref(ref):
     return v
 
 
-def probe_token():
-    """The read-scoped token from watch.json probe.auth, or None (anonymous). Never GH_TOKEN or the human's token."""
-    cfg = _watch_cfg()
-    auth = ((cfg or {}).get("probe") or {}).get("auth")
+def _probe_cfg():
+    return ((_watch_cfg() or {}).get("probe") or {})
+
+
+def _auth_token(auth, where):
+    """Resolve one probe auth block (a reference, never a literal) to its token, or None for none/unset."""
     if not auth or auth.get("type") == "none":
         return None
     import fleet_watch_contract as W
-    errs = W.auth_errors(auth, "probe")
+    errs = W.auth_errors(auth, where)
     if errs:
         raise RuntimeError("; ".join(errs))
     if auth.get("type", "bearer") not in ("bearer", "pat"):
-        raise RuntimeError("probe.auth.type must be bearer or pat for GitHub")
+        raise RuntimeError("%s.type must be bearer or pat" % where)
     ref = auth.get("token")
     if not ref:
-        raise RuntimeError("probe.auth has no token reference")
+        raise RuntimeError("%s has no token reference" % where)
     return resolve_ref(ref)
+
+
+def probe_token(owner=None):
+    """The probe's GitHub token for `owner`: watch.json probe.authByOwner[owner], else probe.auth, else None
+    (anonymous). Only what the operator configured there: never GH_TOKEN or a CLI's own sign-in (issue #138)."""
+    cfg = _probe_cfg()
+    by = cfg.get("authByOwner") or {}
+    if owner and isinstance(by, dict):
+        for k, a in by.items():  # GitHub owners are case-insensitive
+            if a and k.lower() == owner.lower():
+                return _auth_token(a, "probe.authByOwner.%s" % k)
+    return _auth_token(cfg.get("auth"), "probe.auth")
 
 
 _GHPATH = re.compile(r"^/[A-Za-z0-9._~/%?=&,:+@-]{0,400}$")
@@ -493,13 +534,8 @@ class _NoRedirectToOtherHost(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def gh_get(path):
-    if not isinstance(path, str) or not _GHPATH.match(path) or path.startswith("//") or ".." in path:
-        raise ValueError("gh-get path must be an API path like /repos/acme/widget/issues")
-    url = gh_api_base() + path
-    req = urllib.request.Request(url, method="GET", headers={
-        "Accept": "application/vnd.github+json", "User-Agent": "fleet-probe", "X-GitHub-Api-Version": "2022-11-28"})
-    tok = probe_token()
+def _http_get(url, headers, tok):
+    req = urllib.request.Request(url, method="GET", headers=headers)
     if tok:
         req.add_header("Authorization", "Bearer " + tok)
     opener = urllib.request.build_opener(_NoRedirectToOtherHost)
@@ -514,8 +550,89 @@ def gh_get(path):
     return status, cap(text, HTTP_CAP)
 
 
+def gh_get(path, owner=None):
+    if not isinstance(path, str) or not _GHPATH.match(path) or path.startswith("//") or ".." in path:
+        raise ValueError("gh-get path must be an API path like /repos/acme/widget/issues")
+    tok = probe_token(owner)
+    status, text = _http_get(gh_api_base() + path, {
+        "Accept": "application/vnd.github+json", "User-Agent": "fleet-probe", "X-GitHub-Api-Version": "2022-11-28"},
+        tok)
+    if not tok and status in (401, 403, 404):
+        text = ("(no probe.auth configured for %s: this was an anonymous request, and a private repo answers 404)\n"
+                % (owner or "this owner")) + text
+    return status, text
+
+
+def _row_owner(pid):
+    return _owner((row(pid) or {}).get("target"))
+
+
 def v_gh_get(pid, a):
-    status, text = gh_get(a.get("path") or "")
+    status, text = gh_get(a.get("path") or "", _row_owner(pid))
+    return "HTTP %d\n%s" % (status, text)
+
+
+# ---------------------------------------------------------------- Azure DevOps (issue #138)
+
+_ADOPATH = re.compile(r"^/_apis/[A-Za-z0-9._~/%?=&,:+@$-]{0,400}$")
+ADO_API_VERSION = "7.1"
+
+
+def ado_api_base():
+    b = (os.environ.get("FLEET_PROBE_ADO_API") or "https://dev.azure.com").rstrip("/")
+    u = urllib.parse.urlparse(b)
+    if u.scheme == "https" or (u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost")):
+        return b
+    raise ValueError("FLEET_PROBE_ADO_API must be https (or loopback http)")
+
+
+def _az_devops_defaults():
+    """organization and project from the az devops defaults ($AZURE_CONFIG_DIR or ~/.azure, azuredevops/config)."""
+    import configparser
+    d = os.environ.get("AZURE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".azure")
+    cp = configparser.ConfigParser()
+    try:
+        cp.read(os.path.join(d, "azuredevops", "config"))
+    except configparser.Error:
+        return {}
+    if not cp.has_section("defaults"):
+        return {}
+    org = (cp.get("defaults", "organization", fallback="") or "").strip().rstrip("/")
+    for pre in ("https://dev.azure.com/", "http://dev.azure.com/"):
+        if org.startswith(pre):
+            org = org[len(pre):]
+    return {"org": org, "project": (cp.get("defaults", "project", fallback="") or "").strip()}
+
+
+def ado_target():
+    cfg = _probe_cfg().get("ado") or {}
+    dflt = _az_devops_defaults()
+    org = cfg.get("org") or dflt.get("org")
+    project = cfg.get("project") or dflt.get("project")
+    if not org or not re.match(r"^[A-Za-z0-9._-]{1,100}$", org):
+        raise ValueError("ado-get needs probe.ado.org in watch.json (or an az devops default organization)")
+    if not project or len(project) > 100 or "/" in project or ".." in project:
+        raise ValueError("ado-get needs probe.ado.project in watch.json (or an az devops default project)")
+    return org, project, cfg.get("auth")
+
+
+def ado_get(path):
+    if not isinstance(path, str) or not _ADOPATH.match(path) or ".." in path or "//" in path:
+        raise ValueError("ado-get path must be an API path like /_apis/wit/workitems/42")
+    org, project, auth = ado_target()
+    if "api-version=" not in path:
+        path += ("&" if "?" in path else "?") + "api-version=" + ADO_API_VERSION
+    url = "%s/%s/%s%s" % (ado_api_base(), urllib.parse.quote(org, safe=""), urllib.parse.quote(project, safe=""),
+                          path)
+    tok = _auth_token(auth, "probe.ado.auth")
+    status, text = _http_get(url, {"Accept": "application/json", "User-Agent": "fleet-probe"}, tok)
+    if not tok and status in (203, 302, 401, 403, 404):
+        text = "(no probe.ado.auth configured: this was an anonymous request)\n" + text
+    return status, text
+
+
+def v_ado_get(pid, a):
+    status, text = ado_get(a.get("path") or "")
     return "HTTP %d\n%s" % (status, text)
 
 
@@ -524,14 +641,14 @@ def v_ci_status(pid, a):
     t = check_target(a.get("target") or r.get("target") or "")
     ref = check_ref(a.get("ref") or "main")
     out = []
-    s1, runs = gh_get("/repos/%s/commits/%s/check-runs?per_page=50" % (t, urllib.parse.quote(ref, safe="")))
+    s1, runs = gh_get("/repos/%s/commits/%s/check-runs?per_page=50" % (t, urllib.parse.quote(ref, safe="")), _owner(t))
     out.append("check-runs HTTP %d" % s1)
     try:
         for cr in (json.loads(runs).get("check_runs") or []):
             out.append("  %s: %s %s" % (cr.get("name"), cr.get("status"), cr.get("conclusion") or ""))
     except ValueError:
         out.append("  (not JSON)")
-    s2, st = gh_get("/repos/%s/commits/%s/status" % (t, urllib.parse.quote(ref, safe="")))
+    s2, st = gh_get("/repos/%s/commits/%s/status" % (t, urllib.parse.quote(ref, safe="")), _owner(t))
     out.append("status HTTP %d" % s2)
     try:
         d = json.loads(st)
@@ -544,7 +661,7 @@ def v_ci_status(pid, a):
 
 
 VERBS = {"git-log": v_git_log, "git-show": v_git_show, "git-diff": v_git_diff, "git-blame": v_git_blame,
-         "gh-get": v_gh_get, "ci-status": v_ci_status, "read": v_read}
+         "gh-get": v_gh_get, "ci-status": v_ci_status, "read": v_read, "ado-get": v_ado_get}
 assert tuple(VERBS) == C.READ_VERBS
 
 
@@ -996,6 +1113,8 @@ MCP_TOOLS = [
     ("probe_ci_status", "CI check runs and combined status for a ref of the target repo.", _schema({"ref": _S}),
      "ci-status"),
     ("probe_read", "Read a file (or list a directory) in the clone, by relative path.", _schema({"path": _S}), "read"),
+    ("probe_ado_get", "Azure DevOps REST GET under the configured org and project, e.g. /_apis/wit/workitems/42 or"
+     " /_apis/git/repositories/<repo>/pullrequests/7.", _schema({"path": _S}, ["path"]), "ado-get"),
     ("probe_report", "Finish this probe, once: found work or not, a one-line summary, verbatim quotes.",
      _schema({"found": {"type": "boolean"}, "summary": _S, "quotes": {"type": "array", "items": _S}, "url": _S},
              ["found"]), None),

@@ -448,6 +448,19 @@ def validate_config(cfg):
             errs.append("probe must be an object")
         else:
             errs.extend(auth_errors(probe.get("auth"), "probe"))
+            by = probe.get("authByOwner")  # issue #138
+            if by is not None:
+                if not isinstance(by, dict):
+                    errs.append("probe.authByOwner must be an object {owner: auth}")
+                else:
+                    for owner, a in by.items():
+                        errs.extend(auth_errors(a, "probe.authByOwner.%s" % owner))
+            ado = probe.get("ado")
+            if ado is not None:
+                if not isinstance(ado, dict):
+                    errs.append("probe.ado must be an object {org, project, auth}")
+                else:
+                    errs.extend(auth_errors(ado.get("auth"), "probe.ado"))
     return errs
 
 

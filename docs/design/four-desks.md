@@ -198,7 +198,7 @@ write), so the `probe` role uses three layers:
 | Layer | What | Stops |
 |---|---|---|
 | tool allowlist | no Bash, no Edit/Write/NotebookEdit; only Read/Grep/Glob, WebFetch, and a stdlib `fleet probe` tool with fixed read verbs (`git log/show/diff/blame`, GitHub GET via WATCH's adapter, CI status, file read) | the agent cannot run an arbitrary command |
-| read-only credentials | `fleet probe` resolves a separate read-scoped token (`probe.auth` in `watch.json`, same reference rules as 3.3); the probe never gets the human's write token | a write the server would refuse anyway |
+| read-only credentials | `fleet probe` resolves a separate read-scoped token (`probe.auth` in `watch.json`, or `probe.authByOwner.<owner>` for the probe target's owner, and `probe.ado.auth` for `ado-get`; same reference rules as 3.3; issue #138); a `cmd:` reference to a broader token the operator already holds is the operator's choice, and then the guard is the probe's GET-only verbs, which only the probe's MCP server process runs; the probe never gets the human's write token | a write the server would refuse anyway |
 | throwaway checkout | probes read a fresh `git clone --depth` under `$FLEET_STATE/decide/probes/<id>/`, deleted after; never the human's worktrees | a stray local change |
 
 Per CLI: Claude Code `--tools` with the allowlist (UNVERIFIED flag name on the pinned version); OpenCode agent config

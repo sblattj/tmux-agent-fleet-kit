@@ -403,6 +403,19 @@ class _GH(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._rec()
+        if "/_apis/anon302" in self.path:
+            self.send_response(302)
+            self.send_header("Location", "https://signin.example.com/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if "/private" in self.path and not self.headers.get("Authorization"):
+            body = b'{"message":"Not Found","status":"404"}'
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         body = b'{"items":[{"title":"PROJ-1 crash on start"}]}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -542,6 +555,157 @@ class TestGhGet(Base):
         out = P.run_verb("ci-status", self.pid, {"ref": "main"})
         self.assertIn("check-runs HTTP 200", out)
         self.assertEqual([s[0] for s in _GH.seen], ["GET", "GET"])
+
+
+class TestProbeAuthIssue138(Base):
+    """issue #138: a probe could not read private repos or tracker items."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = http.server.HTTPServer(("127.0.0.1", 0), _GH)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+
+    def setUp(self):
+        super().setUp()
+        _GH.seen = []
+        self.base = "http://127.0.0.1:%d" % self.srv.server_port
+        os.environ["FLEET_PROBE_GH_API"] = self.base
+        os.environ["FLEET_PROBE_ADO_API"] = self.base
+        os.environ["AZURE_CONFIG_DIR"] = os.path.join(self.tmp, "azure")
+
+    def watch(self, probe):
+        mesh._atomic_write(os.path.join(self.state, "watch.json"), json.dumps({"sources": [], "probe": probe}))
+
+    def lane(self, target):
+        self.as_role("decide")
+        pid, _ = P.start(target)
+        self.as_role("probe", pid)
+        return pid
+
+    def test_anonymous_not_found_says_no_probe_auth(self):
+        pid = self.lane("acme/private")
+        out = P.run_verb("gh-get", pid, {"path": "/repos/acme/private"})
+        self.assertIn("HTTP 404", out)
+        self.assertIn("no probe.auth configured", out)
+        self.assertNotIn("no probe.auth", P.run_verb("gh-get", pid, {"path": "/repos/acme/widget"}))  # control: a 200
+
+    def test_auth_by_owner_picks_the_targets_owner_else_probe_auth(self):
+        os.environ.update(ACME_READ="acme-read-1", DEFAULT_READ="default-read-2")
+        self.watch({"auth": {"type": "bearer", "token": "env:DEFAULT_READ"},
+                    "authByOwner": {"acme": {"type": "bearer", "token": "env:ACME_READ"}}})
+        P.run_verb("gh-get", self.lane("acme/widget"), {"path": "/search/issues?q=repo:acme/widget"})
+        P.run_verb("gh-get", self.lane("other/thing"), {"path": "/repos/other/thing"})
+        self.assertEqual([x[2] for x in _GH.seen], ["Bearer acme-read-1", "Bearer default-read-2"])
+
+    def test_auth_by_owner_literal_refused(self):
+        self.watch({"authByOwner": {"acme": {"type": "bearer", "token": "ghp_literal"}}})
+        with self.assertRaises(RuntimeError):
+            P.run_verb("gh-get", self.lane("acme/widget"), {"path": "/repos/acme/widget"})
+        self.assertEqual(_GH.seen, [])
+
+    def test_clone_env_carries_the_probe_token_in_git_config_env_never_argv(self):
+        os.environ.update(ACME_READ="acme-read-1", GH_TOKEN="human-write-token")
+        self.watch({"authByOwner": {"acme": {"type": "bearer", "token": "env:ACME_READ"}}})
+        e = P.git_env("acme/widget")
+        self.assertNotIn("GH_TOKEN", e)
+        n = int(e["GIT_CONFIG_COUNT"])
+        cfg = {e["GIT_CONFIG_KEY_%d" % i]: e["GIT_CONFIG_VALUE_%d" % i] for i in range(n)}
+        import base64
+        want = "AUTHORIZATION: basic " + base64.b64encode(b"x-access-token:acme-read-1").decode()
+        self.assertEqual(cfg.get("http.https://github.com/.extraheader"), want)
+        self.assertNotIn("GIT_CONFIG_COUNT", P.git_env("other/thing"))  # control: no token, no header
+        self.assertNotIn("GIT_CONFIG_COUNT", P.git_env())
+
+    def test_ado_get_reads_a_work_item_get_only_with_its_own_token(self):
+        os.environ["ADO_READ"] = "ado-read-3"
+        self.watch({"ado": {"org": "acme-org", "project": "Widget Team",
+                            "auth": {"type": "bearer", "token": "env:ADO_READ"}}})
+        pid = self.lane("acme/widget")
+        out = P.run_verb("ado-get", pid, {"path": "/_apis/wit/workitems/42"})
+        self.assertIn("HTTP 200", out)
+        self.assertEqual(_GH.seen, [("GET", "/acme-org/Widget%20Team/_apis/wit/workitems/42?api-version=7.1",
+                                     "Bearer ado-read-3")])
+        P.run_verb("ado-get", pid, {"path": "/_apis/git/repositories/widget/pullrequests/7?api-version=7.0"})
+        self.assertEqual(_GH.seen[-1][1], "/acme-org/Widget%20Team/_apis/git/repositories/widget/pullrequests/7"
+                                          "?api-version=7.0")
+        with open(os.path.join(self.state, "decide", "probe.log")) as f:
+            self.assertNotIn("ado-read-3", f.read())
+
+    def test_ado_get_takes_org_and_project_from_the_az_devops_defaults(self):
+        d = os.path.join(self.tmp, "azure", "azuredevops")
+        os.makedirs(d)
+        with open(os.path.join(d, "config"), "w") as f:
+            f.write("[defaults]\norganization = https://dev.azure.com/acme-org\nproject = Widget\n")
+        self.watch({"ado": {"auth": {"type": "bearer", "token": "env:ADO_READ"}}})
+        os.environ["ADO_READ"] = "ado-read-3"
+        P.run_verb("ado-get", self.lane("acme/widget"), {"path": "/_apis/wit/workitems/42"})
+        self.assertEqual(_GH.seen[-1][1], "/acme-org/Widget/_apis/wit/workitems/42?api-version=7.1")
+
+    def test_ado_get_refuses_bad_paths_and_a_missing_org(self):
+        pid = self.lane("acme/widget")
+        with self.assertRaises(ValueError):
+            P.run_verb("ado-get", pid, {"path": "/_apis/wit/workitems/42"})  # no org anywhere
+        self.watch({"ado": {"org": "acme-org", "project": "Widget"}})
+        for p in ("_apis/x", "/other/_apis/x", "//evil.example.com/_apis", "/_apis/../x", "/_apis/a b"):
+            with self.assertRaises(ValueError, msg=p):
+                P.run_verb("ado-get", pid, {"path": p})
+        self.assertEqual(_GH.seen, [])
+
+    def test_ado_api_base_must_be_https_or_loopback(self):
+        os.environ["FLEET_PROBE_ADO_API"] = "http://ado.example.com"
+        with self.assertRaises(ValueError):
+            P.ado_api_base()
+        os.environ.pop("FLEET_PROBE_ADO_API")
+        self.assertEqual(P.ado_api_base(), "https://dev.azure.com")
+
+    def test_watch_json_validation_flags_literal_owner_and_ado_tokens(self):
+        import fleet_watch_contract as W
+        errs = W.validate_config({"sources": [], "probe": {
+            "authByOwner": {"acme": {"type": "bearer", "token": "ghp_literal"}},
+            "ado": {"org": "acme-org", "auth": {"type": "bearer", "token": "literal-ado"}}}})
+        joined = "; ".join(errs)
+        self.assertIn("probe.authByOwner.acme.auth.token holds a literal value", joined)
+        self.assertIn("probe.ado.auth.token holds a literal value", joined)
+        self.assertNotIn("ghp_literal", joined)
+        ok = W.validate_config({"sources": [], "probe": {
+            "authByOwner": {"acme": {"type": "bearer", "token": "cmd:/usr/bin/true"}},
+            "ado": {"org": "acme-org", "auth": {"type": "bearer", "token": "keychain:probe-ado"}}}})
+        self.assertFalse([e for e in ok if "probe" in e], ok)
+
+    def test_probe_json_serves_when_there_is_no_watch_json(self):
+        os.environ["ACME_READ"] = "acme-read-1"
+        mesh._atomic_write(os.path.join(self.state, "probe.json"), json.dumps(
+            {"probe": {"authByOwner": {"acme": {"type": "bearer", "token": "env:ACME_READ"}}}}))
+        P.run_verb("gh-get", self.lane("acme/widget"), {"path": "/repos/acme/widget"})
+        self.assertEqual(_GH.seen[-1][2], "Bearer acme-read-1")
+
+    def test_probe_json_serves_when_watch_json_has_no_probe_block(self):
+        os.environ["ACME_READ"] = "acme-read-1"
+        mesh._atomic_write(os.path.join(self.state, "watch.json"), json.dumps({"sources": [{"name": "x"}]}))
+        mesh._atomic_write(os.path.join(self.state, "probe.json"), json.dumps(
+            {"probe": {"authByOwner": {"acme": {"type": "bearer", "token": "env:ACME_READ"}}}}))
+        P.run_verb("gh-get", self.lane("acme/widget"), {"path": "/repos/acme/widget"})
+        self.assertEqual(_GH.seen[-1][2], "Bearer acme-read-1")
+
+    def test_auth_by_owner_matches_the_owner_case_insensitively(self):
+        os.environ["ACME_READ"] = "acme-read-1"
+        self.watch({"authByOwner": {"Acme": {"type": "bearer", "token": "env:ACME_READ"}}})
+        P.run_verb("gh-get", self.lane("acme/widget"), {"path": "/repos/acme/widget"})
+        self.assertEqual(_GH.seen[-1][2], "Bearer acme-read-1")
+
+    def test_anonymous_ado_redirect_says_no_ado_auth(self):
+        self.watch({"ado": {"org": "acme-org", "project": "Widget"}})
+        out = P.run_verb("ado-get", self.lane("acme/widget"), {"path": "/_apis/anon302"})
+        self.assertIn("HTTP 302", out)
+        self.assertIn("no probe.ado.auth configured", out)
+
+    def test_the_probe_tools_list_ado_get(self):
+        self.assertIn("ado-get", C.READ_VERBS)
+        self.assertIn("probe_ado_get", [t[0] for t in P.MCP_TOOLS])
 
 
 class TestMcp(Base):

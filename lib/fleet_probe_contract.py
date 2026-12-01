@@ -14,7 +14,7 @@ DECIDED_BY_PROBE = "decide:probe"
 CHOICES = ("yes", "no", "nuke")  # every "found X, start a lane?" call offers these three (Q106)
 
 # the only verbs `fleet probe` runs (tool allowlist layer); none can write
-READ_VERBS = ("git-log", "git-show", "git-diff", "git-blame", "gh-get", "ci-status", "read")
+READ_VERBS = ("git-log", "git-show", "git-diff", "git-blame", "gh-get", "ci-status", "read", "ado-get")
 STAT_VERBS = ("stats", "nuked", "resume")
 
 PROBE_STATUS = ("queued", "running", "done", "stalled", "failed")
