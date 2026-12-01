@@ -41,6 +41,12 @@ describe("applyPage", () => {
   });
 });
 
+test("an idle page keeps the same timeline object (no re-render)", () => {
+  const t = applyPage(emptyTimeline(), page([text("a")]), true);
+  expect(applyPage(t, page([]), false)).toBe(t);
+  expect(applyPage(t, page([]), true)).not.toBe(t);
+});
+
 describe("groupTimeline", () => {
   test("consecutive tool and thinking entries collapse into one work group", () => {
     const items = groupTimeline([text("u"), thinking("th"), tool("t1"), tool("t2"), text("a"), tool("t3")]);
