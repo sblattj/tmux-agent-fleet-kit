@@ -913,8 +913,12 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   and FLEET_NAME), opens it as window `desk-restart-DESK` in tmux session `$FLEET_BG_SESSION` (default `fleet-bg`,
   created when missing) and prints `OK restart of DESK queued in tmux session fleet-bg ...`, exit 0.
 - Runner: waits for two idle reads `--poll` (default 3) seconds apart: the Claude `sessions/*.json` naming the
-  session id has `status` `idle` (no file: skipped) and the pane shows no `esc to interrupt`. Past `--timeout` (default
-  900): `FAIL DESK still busy after Ns (why): nothing stopped`, exit 1. Then `fleet stop` DESK (a dead pane skips it)
+  session id has `status` `idle` (no file: skipped), the pane shows no `esc to interrupt`, and `fleet_mesh.py
+  restart-idle PANE` says `idle` (issue #171: else `busy <why>`, exit 1, for unsent text in the input box (`typed text
+  in the input`, `more input lines below the prompt`, a draft under vim NORMAL mode), keys from an attached client in
+  the last FLEET_WAKE_QUIET seconds, copy mode, or an unreadable pane; a dialog or other screen is not a draft; the
+  box's text is never printed, logged or sent). Past `--timeout` (default 900): `FAIL DESK still busy after Ns (why):
+  nothing stopped`, exit 1. Then `fleet stop` DESK (a dead pane skips it)
   and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof]`, both without FLEET_ROLE.
   Checks: a new live pane, the same `session_id`, and for claude `ROLE-CURRENT ok|FAIL`: the launch script was
   rewritten by this run and its `--append-system-prompt-file` starts with the kit's `roles/<role>.md` (other CLIs:

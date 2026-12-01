@@ -3,7 +3,7 @@
 
 Python 3.8+ stdlib only. See INTERFACES.md for the contract.
   fleet_mesh.py serve | send <from> <to> <text> | inbox <name> | roster | mirror (hook JSON on stdin)
-                | wake-later <to> | pane-state <pane> | type <pane> <text> [cli] | stale | version
+                | wake-later <to> | pane-state <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version
                 | decision get <id> | decision mark <id> <answer> [status] | decision append < row.json
 """
 import base64
@@ -627,6 +627,34 @@ def pane_busy(pane):
     # commands (`[fleet] mes` eaten up to the `s`, issue #38), but a Claude pane gets its wake as one bracketed paste,
     # which lands verbatim in NORMAL mode too, and Enter submits from NORMAL mode (both measured on 2.1.332).
     return state != "empty", why
+
+
+def draft_reason(screen, cx, cy):
+    """issue #171: why a captured screen's input box holds text the human typed and has not sent, or None.
+    Only a draft counts here (typed text, a multi-line draft with the cursor on any of its rows, a draft under vim
+    NORMAL mode); a dialog or another screen is not a draft. Never returns the text itself."""
+    _, why = input_state(screen, cx, cy)
+    if why in ("typed text in the input", "more input lines below the prompt"):
+        return why
+    if _squash(input_text(screen, cy)):
+        return "typed text in the input"
+    return None
+
+
+def restart_idle(pane):
+    """issue #171 (fleet desks restart): (idle, why). Not idle while the human is at the pane: keys from an attached
+    client in the last FLEET_WAKE_QUIET seconds, copy mode, or unsent text in the input box. Fails closed: a pane
+    tmux can't read is not idle. The box's text is never read out, only the reason."""
+    if human_active(pane):
+        return False, "keys from an attached client in the last %ss" % os.environ.get("FLEET_WAKE_QUIET", "3")
+    got = _read_screen(pane)
+    if got is None or got[0] is None:
+        return False, "could not read pane %s" % pane
+    screen, cx, cy, in_mode = got
+    if in_mode:
+        return False, "pane is in copy mode"
+    why = draft_reason(screen, cx, cy)
+    return (False, why) if why else (True, "input box empty")
 
 
 def _claude_settings_paths():
@@ -2930,6 +2958,16 @@ def main(argv):
         busy, why = pane_busy(argv[2])
         print("%s %s" % ("busy" if busy else "empty", why))
         return 1 if busy else 0
+    if cmd == "restart-idle" and len(argv) == 3:  # issue #171: "idle <why>" (exit 0) or "busy <why>" (exit 1)
+        ok, why = restart_idle(argv[2])
+        print("%s %s" % ("idle" if ok else "busy", why))
+        return 0 if ok else 1
+    if cmd == "restart-idle-screen" and len(argv) == 2:  # the same check on a screen from stdin, cursor at its end
+        lines = sys.stdin.read().rstrip("\n").split("\n")
+        cy = max(i for i, ln in enumerate(lines) if ln.strip()) if any(ln.strip() for ln in lines) else 0
+        why = draft_reason("\n".join(lines), len(lines[cy].rstrip()) + 1, cy)
+        print("busy %s" % why if why else "idle input box empty")
+        return 1 if why else 0
     if cmd == "type" and len(argv) in (4, 5):  # guarded type + Enter (fleet park's /compact): 0 sent, 1 failed, 3 busy
         ok, why = type_wake(argv[2], argv[3], argv[4] if len(argv) == 5 and argv[4] else None)
         print("%s %s" % ({True: "sent", False: "failed", None: "busy"}[ok], why))
@@ -2951,7 +2989,7 @@ def main(argv):
         print(json.dumps(load_roster(), indent=2, sort_keys=True))
         return 0
     sys.stderr.write("usage: fleet_mesh.py serve | send <from> <to> <text> | inbox <name> | roster | mesh | mirror"
-                     " | wake-later <to> | rewake [<name>] | unread-watch <to> | unread-tick | pane-state <pane> | type <pane> <text> [cli] | stale | version"
+                     " | wake-later <to> | rewake [<name>] | unread-watch <to> | unread-tick | pane-state <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version"
                      " | decision get|mark|append\n")
     return 2
 

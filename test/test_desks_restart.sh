@@ -125,6 +125,44 @@ t "it says still busy and nothing stopped" has "$out" "still busy after 2s (clau
 eq "DECIDE kept its pane" "$p2" "$(pane DECIDE)"
 t "ROUTE's inbox has the FAILED line" grep -q "desk restart of DECIDE FAILED" "$FLEET_STATE/inbox/ROUTE.jsonl"
 
+# ---- (3b) issue #171: no turn running, but the human's half-typed text sits in DECIDE's input box. Not idle: the
+# runner waits, gives up at --timeout with nothing stopped, says why without quoting the text, and leaves it there.
+status DECIDE idle; p3=$(pane DECIDE)
+DRAFT=halftyped-draft-$$
+tm send-keys -t "$p3" -l "$DRAFT"
+t "setup: the draft shows in DECIDE's input box" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "> $3"' _ "$FLEET_TMUX_SOCKET" "$p3" "$DRAFT"
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 2 --wait 2>&1); rc=$?
+t "a desk with text in its input box past --timeout exits 1" test $rc -eq 1 || printf '    %s\n' "$out"
+t "it says the input box holds text and nothing stopped" has "$out" "still busy after 2s (typed text in the input): nothing stopped"
+eq "DECIDE kept its pane" "$p3" "$(pane DECIDE)"
+t "the draft is still in DECIDE's input box" bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "> $3"' _ "$FLEET_TMUX_SOCKET" "$p3" "$DRAFT"
+t "ROUTE's inbox names the input-box reason" bash -c 'grep "desk restart of DECIDE FAILED" "$1" | grep -q "typed text in the input"' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+eq "the draft's text is never quoted in the log" 0 "$(grep -c "$DRAFT" "$LOG")"
+eq "the draft's text is never quoted in ROUTE's inbox" 0 "$(grep -c "$DRAFT" "$FLEET_STATE/inbox/ROUTE.jsonl")"
+eq "the draft's text is never quoted in DECIDE's inbox" 0 "$(grep -c "$DRAFT" "$FLEET_STATE/inbox/DECIDE.jsonl")"
+# a multi-line draft with the cursor on its second row (the prompt glyph is a row above the cursor)
+ml=$(FLEET_TMUX_SOCKET= python3 "$HERE/../lib/fleet_mesh.py" restart-idle-screen 2>&1 <<'EOS'
+some desk output
+
+> first line of a draft
+  and its second line
+EOS
+); rc=$?
+t "a multi-line draft with the cursor on row two is not idle" test $rc -eq 1 || printf '    %s\n' "$ml"
+ml=$(FLEET_TMUX_SOCKET= python3 "$HERE/../lib/fleet_mesh.py" restart-idle-screen 2>&1 <<'EOS'
+some desk output
+
+>
+EOS
+); rc=$?
+t "control: an empty prompt is idle" test $rc -eq 0 || printf '    %s\n' "$ml"
+# the human clears the box: the restart goes through
+tm send-keys -t "$p3" C-u
+t "setup: the box is empty again" until_ok 20 bash -c '! tmux -L "$1" capture-pane -p -t "$2" | grep -q "$3"' _ "$FLEET_TMUX_SOCKET" "$p3" "$DRAFT"
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
+t "with the box empty the restart goes through" test $rc -eq 0 || printf '    %s\n' "$out"
+t "DECIDE is on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p3"
+
 # ---- (4) ROLE-CURRENT catches a stale role prompt (control: the check can fail)
 status DECIDE idle
 # a fake kit whose roles/decide.md differs: the relaunch still uses the real kit's role file, so the fake check FAILs
