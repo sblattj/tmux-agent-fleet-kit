@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Fleet UI (#124): `fleet ui` opens one window on the whole fleet, as the Tauri 2 app in `ui/src-tauri` or `<hub>/app/` in any browser. CMD shows AUTH over ROUTE with DECIDE and its call cards on the right, MTR shows WATCH and BROWSE, LRN shows LEARN, and each live worker lane gets a tab with a status dot and an unread pill. Panes toggle between a chat view of the Claude transcript (collapsible tool calls, diffs) and the raw tmux pane. The composer types into a lane only when its input box is empty, a call card types the short answer (`901a`) into DECIDE's pane, and "tell ROUTE" sends ROUTE a mesh message. The UI never launches, parks or stops a lane and never writes the decisions or auth logs. `fleet ui build` builds the client and the app; the hub serves the API at `/api/v1` (`docs/ui/api-v1.md`) and the client at `/app/`. User guide: `docs/ui/README.md`. `test/test_ui_e2e.py` checks every GET against its contract example, the built client's assets, and answer, input and tell through the stub tmux, with an optional headless-browser tier for screenshots and the DECIDE layout. Refs #124
+
 ## v0.29.0 (2026-11-30)
 
 PR work on the human's own pull requests becomes standing loop lanes instead of a report, the kit ships git hooks that refuse AI attribution trailers, and the WATCH call source gets a no-admin capture profile, a group-only guard, stall causes and a live route check.

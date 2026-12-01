@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Fleet UI end to end (docs/ui/lanes.md, wave 2, ui-e2e; refs #124), on the fixture harness (test/ui_harness.py):
+a temp FLEET_STATE, the stub tmux, never the live fleet.
+
+Always on (stdlib only):
+  - /api/v1/health lists all nine features.
+  - Every GET endpoint's live output matches its contract example (test/fixtures/ui/api/*.json, ui_shape.NULLABLE).
+  - The built ui/dist loads from /app/ with every asset 200 (skipped while ui/dist is not built: `fleet ui build`,
+    or `cd ui && bun run build`).
+  - Answering a call, typing into a lane and tell ROUTE all work over HTTP through the stub tmux.
+
+Browser tier (local only, skipped unless FLEET_UI_E2E_BROWSER names a Chromium-family binary, so CI skips it):
+  a headless test instance with its own --user-data-dir and a free debugging port, stopped on exit. It loads /app/,
+  screenshots CMD, MTR, LRN and one lane tab, checks that DECIDE's chat keeps at least half its pane under several
+  open call cards (pixel heights printed), then answers a call, types into a lane and tells ROUTE through the page.
+  Never point it at the browser you browse with.
+
+    FLEET_UI_E2E_BROWSER=/path/to/chromium FLEET_UI_E2E_SHOTS=/tmp/fleet-ui-shots \\
+      python3 -m unittest test.test_ui_e2e -v
+
+Run: python3 -m unittest test.test_ui_e2e -v"""
+import atexit
+import base64
+import html.parser
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ui_harness import LIB, UiCase, example  # noqa: E402
+from ui_shape import NULLABLE, assert_shape  # noqa: E402
+
+if LIB not in sys.path:
+    sys.path.insert(0, LIB)
+import fleet_ui  # noqa: E402
+
+# Read at import: UiCase.setUp clears os.environ and drops every FLEET_* name.
+BROWSER = os.environ.get("FLEET_UI_E2E_BROWSER", "")
+SHOTS = os.environ.get("FLEET_UI_E2E_SHOTS", "")
+FEATURES = ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell"]
+
+
+def dist_built():
+    """ui/dist holds a real Vite build (a module script under /app/assets/), not test_ui_app's fake one."""
+    idx = os.path.join(fleet_ui.UI_DIST, "index.html")
+    if not os.path.exists(idx):
+        return False
+    with open(idx, encoding="utf-8") as f:
+        return 'type="module"' in f.read()
+
+
+class _Assets(html.parser.HTMLParser):
+    def __init__(self):
+        html.parser.HTMLParser.__init__(self)
+        self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        url = a.get("src") if tag == "script" else a.get("href") if tag == "link" else None
+        if url:
+            self.urls.append(url)
+
+
+class Base(UiCase):
+    def inbox(self, name):
+        path = os.path.join(self.state, "inbox", name + ".jsonl")
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(ln) for ln in f if ln.strip()]
+
+    def frozen(self):
+        """The files the UI must never write (Q339): the decisions store, its log and the auth log."""
+        out = {}
+        for rel in ("decisions.jsonl", "decisions-log.jsonl", os.path.join("auth", "auth-log.jsonl")):
+            p = os.path.join(self.state, rel)
+            if os.path.exists(p):
+                with open(p, "rb") as f:
+                    out[rel] = f.read()
+        return out
+
+
+class TestContract(Base):
+    def test_health_lists_all_nine_features(self):
+        with self.hub() as h:
+            code, body, _ = h.get("/api/v1/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(sorted(body["features"]), sorted(FEATURES))
+        self.assertEqual(sorted(example("health")["features"]), sorted(FEATURES))
+        assert_shape(self, body, example("health"), NULLABLE["health"])
+
+    def test_every_get_matches_its_contract_example(self):
+        gets = {"health": "/api/v1/health", "lanes": "/api/v1/lanes", "calls": "/api/v1/calls",
+                "auth": "/api/v1/auth", "transcript": "/api/v1/lanes/demo-api/transcript",
+                "screen": "/api/v1/lanes/ROUTE/screen"}
+        with self.hub() as h:
+            for name, path in sorted(gets.items()):
+                with self.subTest(endpoint=name):
+                    code, body, headers = h.get(path)
+                    self.assertEqual(code, 200, "%s %s" % (path, body))
+                    assert_shape(self, body, example(name), NULLABLE[name])
+                    if "rev" in body:  # every GET with a rev sends it as the ETag and honours If-None-Match
+                        self.assertEqual(headers.get("ETag"), '"%s"' % body["rev"])
+                        code, _, _ = h.get(path, headers={"If-None-Match": headers["ETag"]})
+                        self.assertEqual(code, 304, path)
+
+    def test_lanes_and_calls_carry_the_fixture(self):
+        with self.hub() as h:
+            _, lanes, _ = h.get("/api/v1/lanes")
+            _, calls, _ = h.get("/api/v1/calls")
+        self.assertEqual(lanes["desks"]["decide"], "DECIDE")
+        names = [l["name"] for l in lanes["lanes"]]
+        self.assertNotIn("demo-parked", names)
+        self.assertEqual([c["id"] for c in calls["calls"]], ["Q901", "Q902"])
+
+
+@unittest.skipUnless(dist_built(), "ui/dist is not built (cd ui && bun install && bun run build)")
+class TestAppLoads(Base):
+    def test_built_index_and_every_asset_are_200(self):
+        with self.hub() as h:
+            code, page, hdr = h.get("/app/?t=" + h.token, token=False)
+            self.assertEqual(code, 200)
+            self.assertIn(('<meta name="fleet-token" content="%s">' % h.token).encode(), page)
+            p = _Assets()
+            p.feed(page.decode("utf-8"))
+            self.assertTrue([u for u in p.urls if u.endswith(".js")], p.urls)
+            self.assertTrue([u for u in p.urls if u.endswith(".css")], p.urls)
+            for url in p.urls:
+                with self.subTest(asset=url):
+                    self.assertTrue(url.startswith("/app/assets/"), url)
+                    code, body, hdr = h.get(url, token=False)
+                    self.assertEqual(code, 200, url)
+                    self.assertTrue(len(body) > 0, url)
+            names = sorted(os.listdir(os.path.join(fleet_ui.UI_DIST, "assets")))
+            for n in names:  # every built file, not only the ones the index names
+                code, _, _ = h.get("/app/assets/" + n, token=False)
+                self.assertEqual(code, 200, n)
+
+
+class TestWritesThroughTheStub(Base):
+    def test_answer_a_call_types_into_decide(self):
+        before = self.frozen()
+        with self.hub() as h:
+            code, body, _ = h.post("/api/v1/calls/Q901/answer", {"letter": "a"})
+            self.assertEqual(code, 200, body)
+            self.assertEqual(body["typed"], "901a")
+            code, body, _ = h.post("/api/v1/calls/Q902/answer", {"text": "mint, a bit darker"})
+            self.assertEqual(code, 200, body)
+            self.assertEqual(body["typed"], "Q902: mint, a bit darker")
+        lines = self.panes()["%3"]["lines"]
+        self.assertIn("> 901a", lines)
+        self.assertIn("> Q902: mint, a bit darker", lines)
+        self.assertEqual(self.frozen(), before)  # DECIDE records answers; the UI never writes the log
+
+    def test_type_into_a_lane(self):
+        with self.hub() as h:
+            code, body, _ = h.post("/api/v1/lanes/demo-api/input", {"text": "run the tests", "submit": True})
+            self.assertEqual((code, body), (200, {"ok": True, "detail": "typed"}))
+            code, body, _ = h.post("/api/v1/lanes/demo-docs/input", {"text": "x", "submit": True})
+            self.assertEqual((code, body["error"]), (409, "busy"))  # the human's half-typed text is never typed over
+        self.assertIn("> run the tests", self.panes()["%7"]["lines"])
+        self.assertEqual(self.panes()["%8"]["lines"][-1], " ❯ half typed by the human")
+
+    def test_tell_route(self):
+        before = len(self.inbox("ROUTE"))
+        with self.hub() as h:
+            code, body, _ = h.post("/api/v1/tell", {"lane": "demo-api", "text": "the api lane looks stuck"})
+        self.assertEqual(code, 200, body)
+        after = self.inbox("ROUTE")
+        self.assertEqual(len(after), before + 1)
+        self.assertEqual((after[-1]["from"], after[-1]["text"]), ("human", "[ui, about demo-api] the api lane looks stuck"))
+
+    def test_the_api_has_no_launch_park_or_stop(self):
+        """Q341: the UI never launches, parks or stops a lane; those paths do not exist."""
+        with self.hub() as h:
+            for verb in ("launch", "park", "stop", "reopen"):
+                code, _, _ = h.post("/api/v1/lanes/demo-api/" + verb, {})
+                self.assertEqual(code, 404, verb)
+
+
+# ---- browser tier ---------------------------------------------------------------------------------------------------
+
+class Cdp(object):
+    """A minimal CDP client over a stdlib websocket (client frames masked, server frames unmasked, no fragmentation)."""
+
+    def __init__(self, ws_url):
+        import urllib.parse
+        u = urllib.parse.urlsplit(ws_url)
+        self.sock = socket.create_connection((u.hostname, u.port), timeout=30)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                           % (u.path, u.hostname, u.port, key)).encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(1)
+            if not chunk:
+                raise RuntimeError("websocket handshake closed")
+            head += chunk
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise RuntimeError("websocket handshake: %r" % head[:80])
+        self.n = 0
+        self.events = []
+
+    def _recv(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise RuntimeError("websocket closed")
+            buf += chunk
+        return buf
+
+    def _send(self, text):
+        data = text.encode("utf-8")
+        hdr = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr += struct.pack(">H", n)
+        else:
+            hdr.append(0x80 | 127)
+            hdr += struct.pack(">Q", n)
+        mask = os.urandom(4)
+        self.sock.sendall(bytes(hdr) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def _read(self):
+        b0, b1 = self._recv(2)
+        n = b1 & 0x7F
+        if n == 126:
+            n = struct.unpack(">H", self._recv(2))[0]
+        elif n == 127:
+            n = struct.unpack(">Q", self._recv(8))[0]
+        payload = self._recv(n)
+        return b0 & 0x0F, payload
+
+    def call(self, method, params=None):
+        self.n += 1
+        mid = self.n
+        self._send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        while True:
+            op, payload = self._read()
+            if op != 1:
+                continue
+            msg = json.loads(payload.decode("utf-8"))
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError("%s: %s" % (method, msg["error"]))
+                return msg.get("result", {})
+            if "method" in msg:
+                self.events.append(msg)
+
+    def eval(self, expr):
+        r = self.call("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
+        if "exceptionDetails" in r:
+            raise RuntimeError("eval %r: %s" % (expr[:60], r["exceptionDetails"]))
+        return r["result"].get("value")
+
+    def wait(self, expr, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.eval(expr):
+                return True
+            time.sleep(0.1)
+        raise AssertionError("timed out waiting for: %s" % expr)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class Browser(object):
+    """A headless test instance: its own temp profile, a free debugging port, killed on exit (and at interpreter exit,
+    in case a test dies mid-way)."""
+
+    def __init__(self, binary, width=1440, height=900):
+        self.profile = tempfile.mkdtemp(prefix="fleet-ui-e2e-profile-")
+        self.proc = subprocess.Popen(
+            [binary, "--headless=new", "--remote-debugging-port=0", "--user-data-dir=" + self.profile,
+             "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
+             "--disable-background-networking", "--window-size=%d,%d" % (width, height), "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        atexit.register(self.stop)
+        portfile = os.path.join(self.profile, "DevToolsActivePort")
+        end = time.time() + 20
+        while time.time() < end and not os.path.exists(portfile):
+            if self.proc.poll() is not None:
+                raise RuntimeError("test browser exited %s" % self.proc.returncode)
+            time.sleep(0.1)
+        time.sleep(0.2)
+        with open(portfile) as f:
+            self.port = int(f.readline().strip())
+        with urllib.request.urlopen("http://127.0.0.1:%d/json/list" % self.port, timeout=10) as r:
+            pages = [p for p in json.loads(r.read().decode()) if p.get("type") == "page"]
+        self.cdp = Cdp(pages[0]["webSocketDebuggerUrl"])
+        self.cdp.call("Page.enable")
+        self.cdp.call("Runtime.enable")
+        self.cdp.call("Log.enable")
+        self.cdp.call("Emulation.setDeviceMetricsOverride",
+                      {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+
+    def goto(self, url):
+        self.cdp.call("Page.navigate", {"url": url})
+        self.cdp.wait("document.readyState === 'complete'")
+
+    def shot(self, path):
+        data = self.cdp.call("Page.captureScreenshot", {"format": "png"})["data"]
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(data))
+        return path
+
+    def click(self, selector):
+        ok = self.cdp.eval("(() => { const e = document.querySelector(%s); if (!e) return false; e.click(); "
+                           "return true; })()" % json.dumps(selector))
+        if not ok:
+            raise AssertionError("no element: " + selector)
+
+    def type_into(self, selector, text, enter=False):
+        self.cdp.eval("document.querySelector(%s).focus()" % json.dumps(selector))
+        self.cdp.call("Input.insertText", {"text": text})
+        if enter:
+            for t in ("keyDown", "keyUp"):
+                self.cdp.call("Input.dispatchKeyEvent", {"type": t, "key": "Enter", "code": "Enter",
+                                                         "windowsVirtualKeyCode": 13, "text": "\r" if t == "keyDown" else ""})
+
+    def errors(self):
+        """Console errors, uncaught exceptions and CSP violations seen so far."""
+        out = []
+        for e in self.cdp.events:
+            m, p = e.get("method"), e.get("params", {})
+            if m == "Runtime.exceptionThrown":
+                out.append("exception: %s" % p.get("exceptionDetails", {}).get("text"))
+            elif m == "Runtime.consoleAPICalled" and p.get("type") == "error":
+                out.append("console: %s" % [a.get("value") for a in p.get("args", [])])
+            elif m == "Log.entryAdded" and p.get("entry", {}).get("level") == "error":
+                out.append("log: %s" % p["entry"].get("text"))
+        return out
+
+    def stop(self):
+        try:
+            self.cdp.close()
+        except AttributeError:
+            pass
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(5)
+        shutil.rmtree(self.profile, ignore_errors=True)
+
+
+MEASURE_DECIDE = """(() => {
+    const pane = document.querySelector('.pane-decide');
+    const above = pane.querySelector('.pane-above');
+    const body = pane.querySelector('.pane-body');
+    const h = (e) => e.getBoundingClientRect().height;
+    return {pane: h(pane), cards: h(above), body: h(body), cardsScroll: above.scrollHeight,
+            cardsClient: above.clientHeight, cardCount: pane.querySelectorAll('.call-card').length};
+})()"""
+EXTRA_CALLS = 5  # open calls added to the temp decisions store, so the cards overflow their box
+
+
+@unittest.skipUnless(BROWSER and os.path.exists(BROWSER), "set FLEET_UI_E2E_BROWSER to a Chromium-family binary "
+                                                           "(local only; never the browser you browse with)")
+@unittest.skipUnless(dist_built(), "ui/dist is not built (cd ui && bun install && bun run build)")
+class TestBrowser(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.shots = SHOTS or os.path.join(self.tmp, "shots")
+        os.makedirs(self.shots, exist_ok=True)
+        rows = []
+        for i in range(EXTRA_CALLS):
+            n = 910 + i
+            rows.append({"id": "Q%d" % n, "from": "demo-api", "origin": "lane", "at": "2026-11-30T19:2%d:00Z" % i,
+                         "status": "open", "answer": None, "answeredAt": None, "options": [],
+                         "question": "Extra call %d for the layout check: which retry budget? (a, rec) three tries "
+                                     "(b) five tries (c) no retry" % (i + 1)})
+        with open(os.path.join(self.state, "decisions.jsonl"), "a", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        self.browser = Browser(BROWSER)
+        self.addCleanup(self.browser.stop)
+
+    def pick(self, tab):
+        self.browser.click('[role=tab][data-tab="%s"]' % tab)
+        self.browser.cdp.wait('document.querySelector(\'[role=tab][data-tab="%s"]\').getAttribute("aria-selected")'
+                              ' === "true"' % tab)
+        time.sleep(1.2)  # one poll round, so the panes have their transcript and screen
+
+    def test_tabs_layout_and_writes_through_the_page(self):
+        b = self.browser
+        before = self.frozen()
+        route_before = len(self.inbox("ROUTE"))
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            b.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
+            b.cdp.wait("document.querySelectorAll('.call-card').length === %d" % (2 + EXTRA_CALLS))
+            tabs = b.cdp.eval("[...document.querySelectorAll('[role=tab]')].map(t => t.dataset.tab)")
+            self.assertEqual(tabs[:3], ["cmd", "mtr", "lrn"])
+            self.assertIn("lane:demo-api", tabs)
+            self.assertNotIn("lane:demo-parked", tabs)
+
+            # screenshots of each fixed tab plus one lane tab
+            shots = {}
+            for tab, name in (("cmd", "cmd"), ("mtr", "mtr"), ("lrn", "lrn"), ("lane:demo-api", "lane-demo-api")):
+                self.pick(tab)
+                shots[name] = b.shot(os.path.join(self.shots, "fleet-ui-%s.png" % name))
+            for name, path in sorted(shots.items()):
+                self.assertGreater(os.path.getsize(path), 5000, name)
+                print("SHOT %s %s" % (name, path))
+
+            # CMD: DECIDE's chat keeps at least half the pane under the call cards, at two window heights
+            self.pick("cmd")
+            for width, height in ((1440, 900), (1280, 720)):
+                b.cdp.call("Emulation.setDeviceMetricsOverride",
+                           {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+                time.sleep(0.3)
+                m = b.cdp.eval(MEASURE_DECIDE)
+                print("DECIDE pane px at %dx%d: pane=%.0f cards=%.0f (scroll %d > client %d) chat=%.0f, %d call cards"
+                      % (width, height, m["pane"], m["cards"], m["cardsScroll"], m["cardsClient"], m["body"],
+                         m["cardCount"]))
+                self.assertEqual(m["cardCount"], 2 + EXTRA_CALLS)
+                self.assertGreater(m["cardsScroll"], m["cardsClient"], "the cards must overflow their box")
+                self.assertGreaterEqual(m["body"], m["pane"] / 2.0, m)
+                path = b.shot(os.path.join(self.shots, "fleet-ui-cmd-%d-calls-%dx%d.png" % (2 + EXTRA_CALLS, width,
+                                                                                             height)))
+                print("SHOT cmd-%d-calls-%dx%d %s" % (2 + EXTRA_CALLS, width, height, path))
+            b.cdp.call("Emulation.setDeviceMetricsOverride",
+                       {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+
+            # writes through the page: a call card button, the lane composer, the tell-ROUTE box
+            b.click('[aria-label="call Q901"] .call-option-rec')
+            b.cdp.wait("document.querySelectorAll('.call-card').length > 0")
+            self.wait_for(lambda: "> 901a" in self.panes()["%3"]["lines"], "901a typed into DECIDE's pane")
+
+            self.pick("lane:demo-api")
+            b.type_into('textarea[aria-label="message to demo-api"]', "please run the tests", enter=True)
+            self.wait_for(lambda: "> please run the tests" in self.panes()["%7"]["lines"], "text typed into demo-api")
+
+            b.type_into('input[aria-label="tell ROUTE"]', "demo-api needs a look")
+            b.click("form.tell-route button[type=submit]")
+            self.wait_for(lambda: len(self.inbox("ROUTE")) == route_before + 1, "one line in ROUTE's inbox")
+            self.assertEqual(self.inbox("ROUTE")[-1]["text"], "[ui, about demo-api] demo-api needs a look")
+            b.cdp.wait("document.querySelector('input[aria-label=\"tell ROUTE\"]').value === ''")  # cleared on success
+            b.shot(os.path.join(self.shots, "fleet-ui-lane-demo-api-after-writes.png"))
+            errs = b.errors()
+        self.assertEqual(errs, [], "console errors or CSP violations in the page")
+        self.assertEqual(self.frozen(), before)
+
+    def test_sign_in_banner_covers_every_tab(self):
+        b = self.browser
+        self.env["FLEET_UI_BANNER_SEC"] = str(10 ** 9)  # the fixture's number-shown row is old; keep it showing
+        with self.hub() as h:
+            b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+            for tab in ("cmd", "lane:demo-api"):
+                b.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
+                self.pick(tab)
+                b.cdp.wait("(document.querySelector('.auth-banner-match') || {}).textContent === '54'")
+            path = b.shot(os.path.join(self.shots, "fleet-ui-auth-banner.png"))
+            print("SHOT auth-banner %s" % path)
+
+    def wait_for(self, pred, what, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            if pred():
+                return
+            time.sleep(0.1)
+        self.fail("timed out: " + what)
+
+
+if __name__ == "__main__":
+    unittest.main()

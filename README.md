@@ -393,6 +393,23 @@ fleet-goal condition <goal.json> [--report-to NAME] [--turns N]
 ```
 `check` needs `goal` (a string, or an object with a non-empty `title` or `objective`), `phases[{id}]` (`title` optional), `nextAction`, `done[]`, `openCalls[{id,question,status}]` (calls waiting on DECIDE, each carrying its Q id; a file that still uses the legacy name `openForHuman` is read as is, one of the two per file), `decisions[{id,decision}]`, and ISO-8601 `at` stamps where present. `condition` prints a `/goal` line under 4000 characters that names the file, says the file wins, requires the `fleet-goal check` OK line after the last edit and, after it, one `GATE <id> PASS` line per `gates` key (the session's own text, the check command's own output or any later command's output all count; a gate line only before that check, or only quoted in the condition, hook feedback or a peer message, does not), has a `GOAL HALT: <reason>` exit, a turn bound, and ends the turn when only `openCalls` items remain. A FAIL line names the field and what is missing (`phases[0]: missing id`, `openCalls[2]: missing status`).
 
+## Fleet UI
+
+One window for the whole fleet (#124): a chat view of every lane's transcript with collapsible tool calls and diffs, a raw terminal toggle per pane, DECIDE's open calls as cards with one button per option, and AUTH's sign-in number in big type over every tab. It is a client of the hub below, so it runs as the desktop app (Tauri 2, in `ui/src-tauri`) or in any browser.
+
+```bash
+fleet ui              # start the hub if needed, then open the built app, else <hub>/app/ in the browser
+fleet ui --browser    # the browser client even when the app is built
+fleet ui build        # bun install + bun run build in ui/, then the Tauri app (target dir ~/.cache/fleet-ui/target)
+```
+
+- **Tabs**: CMD (AUTH short over ROUTE, DECIDE as the full right column with the call cards above its chat), MTR (WATCH and BROWSE), LRN (LEARN), then one tab per live worker lane with a status dot and an unread pill. Cmd/Ctrl+1..9 switch tabs.
+- **Chat or Terminal**: every pane has the toggle. Claude lanes open in Chat; Codex and OpenCode lanes open in Terminal.
+- **Writes are the human's own keys**: the composer types into the lane's pane only when its input box is empty, a call card types the short answer (`901a`) into DECIDE's pane, and "tell ROUTE" sends ROUTE a mesh message. The UI never launches, parks or stops a lane (Q341) and never writes the decisions log or the auth log (Q339).
+- Human only: inside a lane (`FLEET_ROLE` set) `fleet ui` exits 4. Prebuilt apps ship on `ui-v*` releases ([docs/ui/release.md](docs/ui/release.md)).
+
+User guide: [docs/ui/README.md](docs/ui/README.md). API: [docs/ui/api-v1.md](docs/ui/api-v1.md). Tests: `python3 -m unittest test.test_ui_e2e -v`.
+
 ## Fleet UI hub
 
 One loopback page for every desk, on one port with one token (Q700). Each desk page is a tab, mounted from the page's own handler, plus a read-only ROUTE board:

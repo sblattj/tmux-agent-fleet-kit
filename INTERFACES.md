@@ -162,6 +162,22 @@ fleet decisions serve | fleet learn serve | fleet watch serve [args]    aliases 
     answers ("<WORD> UI: <tab url>", exit 0), else `fleet ui serve --tab <tab> [args]`
 ```
 
+```
+fleet ui [open] [--browser]   start the hub when it is not answering (detached, log $FLEET_STATE/ui-serve.log), then open
+    the built app (~/.cache/fleet-ui/target or $CARGO_TARGET_DIR), else <hub>/app/?t=TOKEN in the browser;
+    stdout "OK fleet ui: app <path>" or "OK fleet ui: browser on the hub's /app/ page"
+fleet ui build                bun install --frozen-lockfile, bun run build, bun run tauri build in ui/; "OK fleet ui build: ..."
+    exit 4 for any FLEET_ROLE (human only), 1 on a failure ("FAIL <reason>" on stderr)
+```
+
+- `/app/` serves `ui/dist/index.html` with the token as `<meta name="fleet-token">` (403 without `?t=`, 503 when not
+  built); `/app/assets/*` is build output, served without the token, Host check applied.
+- `/api/v1/*` is the Fleet UI JSON API, contract in `docs/ui/api-v1.md` with examples in `test/fixtures/ui/api/`:
+  GET `health`, `lanes`, `lanes/<n>/transcript`, `lanes/<n>/screen`, `calls`, `auth`; POST `lanes/<n>/input`,
+  `lanes/<n>/keys`, `calls/<id>/answer`, `tell`. Token in `X-Fleet-Token` (GET also `?t=`), `ETag`/`304` on every
+  GET with a `rev`, errors `{"error", "detail"}`. No route launches, parks or stops a lane or writes the decisions or
+  auth logs.
+
 - One port, one token. Mounts: `/decide/*`, `/learn/*`, `/watch/*` run that page's own `make_handler` class with the
   prefix stripped (so every route below is reachable as `/<tab><route>`); `/route/` (HTML) and `/route/api/state`
   (`{lanes: [{name, role, cli, status, pane, goal, dir}], log: [{id, at, asker, verbatim, by}]}`, newest 30 first) are
