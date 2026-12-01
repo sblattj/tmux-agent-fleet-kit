@@ -50,6 +50,19 @@ class TestAuth(UiCase):
         self.assertIsNone(body["banner"])
         self.assertIsNone(body["signin"])
 
+    def test_slot_broken_ends_the_sign_in_like_ended(self):
+        self._append({"at": "2026-11-30T19:36:30Z", "by": "AUTH", "event": "slot-broken", "id": "A7"})
+        with at(40):
+            _, body = fleet_ui_authbanner.auth(self.ctx())
+        self.assertIsNone(body["banner"])
+        self.assertIsNone(body["signin"])
+
+    def test_slot_broken_for_another_id_keeps_the_sign_in(self):
+        self._append({"at": "2026-11-30T19:36:30Z", "by": "AUTH", "event": "slot-broken", "id": "A6"})
+        with at(40):
+            _, body = fleet_ui_authbanner.auth(self.ctx())
+        self.assertEqual((body["banner"]["id"], body["signin"]["id"]), ("A7", "A7"))
+
     def test_ended_for_another_id_keeps_the_banner(self):
         self._append({"at": "2026-11-30T19:22:00Z", "by": "AUTH", "event": "ended", "id": "A6", "result": "ok"})
         with at(40):

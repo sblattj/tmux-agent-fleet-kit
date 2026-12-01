@@ -2,9 +2,9 @@
 """GET /api/v1/auth (docs/ui/api-v1.md, refs #124). Owner: build lane api-calls-auth.
 
 Reads $FLEET_STATE/auth/auth-log.jsonl (through ctx.state) and never writes it (Q341):
-  banner    the newest number-shown row whose sign-in has no later ended row and is younger than FLEET_UI_BANNER_SEC
-            (default 300), else null
-  signin    the newest started row with no later ended row, else null
+  banner    the newest number-shown row whose sign-in has no later ended (or slot-broken) row and is younger than
+            FLEET_UI_BANNER_SEC (default 300), else null
+  signin    the newest started row with no later ended (or slot-broken) row, else null
   openAsks  the count of open asks (fleet_auth.open_asks over the same rows)
 Python 3.8+ stdlib only."""
 import datetime
@@ -17,6 +17,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 STUBS = ()
+ENDS = ("ended", "slot-broken")  # a broken slot ends its sign-in, as in fleet_auth (sign-in spans and statuses)
 BANNER_SEC_DEFAULT = 300
 
 
@@ -59,7 +60,7 @@ def read_rows(ctx):
 
 
 def _ended_after(rows, i, rid):
-    return any(r.get("event") == "ended" and r.get("id") == rid for r in rows[i + 1:])
+    return any(r.get("event") in ENDS and r.get("id") == rid for r in rows[i + 1:])
 
 
 def _started(rows, i, rid):

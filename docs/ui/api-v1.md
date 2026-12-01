@@ -171,9 +171,9 @@ letter is not one of the call's options.
 ```
 
 - `banner` is the newest `number-shown` row in `auth/auth-log.jsonl` when its sign-in is still in progress: there is
-  no later `ended` row for the same id, and it is younger than `FLEET_UI_BANNER_SEC` (default 300). Otherwise it is
+  no later `ended` or `slot-broken` row for the same id, and it is younger than `FLEET_UI_BANNER_SEC` (default 300). Otherwise it is
   `null`. The client draws it big over every tab until it turns `null`.
-- `signin` is the sign-in in progress (`started` with no later `ended`), or `null`. `openAsks` counts open asks
+- `signin` is the sign-in in progress (`started` with no later `ended` or `slot-broken`), or `null`. `openAsks` counts open asks
   (`fleet_auth.open_asks`).
 
 ## Tell ROUTE
