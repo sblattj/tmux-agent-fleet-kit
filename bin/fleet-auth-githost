@@ -289,7 +289,9 @@ STATE_JS = r"""/*fleet:state*/(() => {
   else if (/incorrect username or password/i.test(txt)) kind = 'bad-password';
   else if (q('input[type=password]').length && q('input[name="login"], #login_field').length) kind = 'signin';
   else if (/passkey/i.test(txt) && /(ask me later|not now|skip)/i.test(txt)) kind = 'nudge';
-  return {path: p, login: m ? (m.content || '') : '', kind: kind, blank: !/^https?:$/.test(location.protocol)};
+  return {path: p, login: m ? (m.content || '') : '', kind: kind, blank: !/^https?:$/.test(location.protocol),
+          reason: new URLSearchParams(location.search).get('reason') || '',
+          text: kind === 'unknown' ? txt.replace(/^\s*skip to content\s*/i, '').trim().slice(0, 300) : ''};
 })()"""
 
 CLICK_JS = r"""/*fleet:click*/((texts) => {
@@ -309,7 +311,9 @@ CLICK_JS = r"""/*fleet:click*/((texts) => {
 
 FOCUS_CODE_JS = r"""/*fleet:focus-code*/(() => {
   const one = document.querySelector('input[name="user_code"]');
-  const many = [...document.querySelectorAll('input[name^="user-code-"]')];
+  // The dash between the halves is its own read-only, hidden input holding "-": it is never cleared or typed into,
+  // or the form posts the code without it and GitHub answers /login/device/failure?reason=not_found.
+  const many = [...document.querySelectorAll('input[name^="user-code-"]')].filter(i => !i.readOnly && !i.disabled && i.offsetParent !== null);
   const first = one || many[0] || document.querySelector('#user-code-0');
   if (!first) return 0;
   (many.length ? many : [first]).forEach(i => { i.value = ''; });
@@ -327,7 +331,7 @@ SET_CODE_JS = r"""/*fleet:set-code*/((c) => {
   const one = document.querySelector('input[name="user_code"]');
   const fire = i => { i.dispatchEvent(new Event('input', {bubbles: true})); i.dispatchEvent(new Event('change', {bubbles: true})); };
   if (one) { one.value = c; fire(one); return true; }
-  const many = [...document.querySelectorAll('input[name^="user-code-"]')];
+  const many = [...document.querySelectorAll('input[name^="user-code-"]')].filter(i => !i.readOnly && !i.disabled && i.offsetParent !== null);
   const chars = c.replace(/-/g, '').split('');
   many.forEach((i, k) => { i.value = chars[k] || ''; fire(i); });
   return many.length > 0;
@@ -376,7 +380,8 @@ def wait_until(tab, pred, secs=None):
                 return s
         time.sleep(0.5)
     return {"kind": "timeout", "path": (last or {}).get("path", ""), "login": (last or {}).get("login", ""),
-            "last": (last or {}).get("kind", "")}
+            "last": (last or {}).get("kind", ""), "reason": (last or {}).get("reason", ""),
+            "text": (last or {}).get("text", "")}
 
 
 def wait_kind(tab, kinds, secs=None, also=None):
@@ -392,7 +397,8 @@ def wait_kind(tab, kinds, secs=None, also=None):
                 return s
         time.sleep(0.5)
     return {"kind": "timeout", "path": (last or {}).get("path", ""), "login": (last or {}).get("login", ""),
-            "last": (last or {}).get("kind", "")}
+            "last": (last or {}).get("kind", ""), "reason": (last or {}).get("reason", ""),
+            "text": (last or {}).get("text", "")}
 
 
 def click(tab, texts):
@@ -762,7 +768,9 @@ def device_flow(tab, host, owner, scopes, sudo=None):
             sudo(tab)
             s = wait_kind(tab, ("done",), also=("bad-code",))
     if s["kind"] != "done":
-        raise StepError("the device approval did not finish (page %s, %s)" % (s.get("path"), s.get("last") or s["kind"]))
+        raise StepError("the device approval did not finish (page %s, %s)%s" % (
+            (s.get("path") or "") + ("?reason=" + s["reason"] if s.get("reason") else ""), s.get("last") or s["kind"],
+            ': "%s"' % s["text"] if s.get("text") else ""))
     tok = ""
     while time.time() < expires and not tok:
         r = post_form(web + "/login/oauth/access_token", {

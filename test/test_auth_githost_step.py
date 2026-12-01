@@ -112,6 +112,7 @@ class FakeTab:
         self._pending = None
         self.stale = []  # states shown before the real one: a new tab's about:blank, a page still up after a click
         self.picker_who = login  # the "Signed in as" row of the device account picker (device_kind select-account)
+        self.after_code = "authorize"  # where Continue on the code page lands ("failure": GitHub's failure page)
 
     def goto(self, url):
         self.path = urllib.parse.urlsplit(url).path
@@ -130,6 +131,9 @@ class FakeTab:
             if self.stale:
                 return self.stale.pop(0)
             shown = self.signed_in and self.kind not in ("signin", "otp", "webauthn", "email-code")
+            if self.kind == "failure":
+                return {"path": "/login/device/failure", "login": self.login, "kind": "unknown", "reason": "not_found",
+                        "text": "Uh oh, we couldn't find anything Please make sure you entered the user code correctly."}
             return {"path": self.path, "login": self.login if shown else "",
                     "kind": "unknown" if self.kind == "home" else self.kind}
         if tag == "click":
@@ -168,7 +172,7 @@ class FakeTab:
             self.clicked[-1] = "continue as %s" % self.picker_who
             self.kind = "device-code"
         elif self.kind == "device-code" and t == "continue":
-            self.kind = "authorize"
+            self.kind = self.after_code
         elif self.kind == "authorize" and t.startswith("authorize"):
             self.kind = "done"
             self.gh.approved = True
@@ -177,6 +181,37 @@ class FakeTab:
             self.kind = self.after_otp
         elif self.kind == "nudge":
             self.kind = "home"
+
+
+CODE_DOM_JS = r"""
+const inputs = Array.from({length: 9}, (_, k) => ({name: 'user-code-' + k, readOnly: k === 4, disabled: false,
+  offsetParent: k === 4 ? null : {}, value: k === 4 ? '-' : 'x', focus() {}, dispatchEvent() {}}));
+globalThis.document = {
+  querySelector: s => s.includes('"user_code"') ? null : (s === '#user-code-0' ? inputs[0] : null),
+  querySelectorAll: s => s.includes('user-code-') ? inputs : []};
+const r = {focus: eval(process.env.FOCUS_JS)};
+for (const i of inputs) if (!i.readOnly) i.value = '';
+r.set = eval(process.env.SET_JS);
+r.values = inputs.map(i => i.value);
+console.log(JSON.stringify(r));
+"""
+
+
+class CodeFieldCase(unittest.TestCase):
+    """The device page splits the code into 8 one-letter inputs around a read-only, hidden one holding the dash.
+    Clearing or filling that one posts the code without its dash, and GitHub answers failure?reason=not_found."""
+
+    def test_the_dash_input_is_never_cleared_or_filled(self):
+        js = shutil.which("node") or shutil.which("bun")
+        if not js:
+            self.skipTest("no node or bun to run the page expressions")
+        env = dict(os.environ, FOCUS_JS=S.FOCUS_CODE_JS, SET_JS=S.SET_CODE_JS % json.dumps("ABCD-EFGH"))
+        out = subprocess.run([js, "-e", CODE_DOM_JS], capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        r = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(r["focus"], 8)
+        self.assertTrue(r["set"])
+        self.assertEqual(r["values"], ["A", "B", "C", "D", "-", "E", "F", "G", "H"])
 
 
 class FakeInjector:
@@ -346,6 +381,14 @@ class StepCase(unittest.TestCase):
                 S.device_flow(tab, HOST, "alice", "repo")
             self.assertEqual((tab.clicked, tab.typed), ([], []))
         self.assertEqual(self.srv.polls, 0)
+        self.assertEqual(self.held("alice"), "")
+
+    def test_an_unknown_page_puts_its_reason_and_text_in_the_error(self):
+        tab = FakeTab(self.srv)
+        tab.after_code = "failure"
+        with self.assertRaisesRegex(S.StepError, r"page /login/device/failure\?reason=not_found, unknown\): "
+                                                 r"\"Uh oh, we couldn't find anything Please make sure you entered"):
+            S.device_flow(tab, HOST, "alice", "repo")
         self.assertEqual(self.held("alice"), "")
 
     def test_sudo_page_fails_confirm_without_a_password_filler(self):

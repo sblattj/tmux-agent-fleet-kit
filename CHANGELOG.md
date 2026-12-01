@@ -6,6 +6,7 @@
 
 - `fleet-auth-githost` opens its page as a hidden target (`Target.createTarget` with `hidden: true`) with a 1280x900 viewport, instead of a `/json/new` background tab. Vivaldi hibernates background tabs, so `whoami` never got an answer and failed with "github did not load within 45s". A page that times out is no longer resent on a fresh socket, so it fails in one wait, not two. A browser that refuses hidden targets still gets the `/json/new` tab. (#110)
 - `fleet-auth-githost confirm` handles GitHub's device account picker (`/login/device/select_account`, shown when the browser holds several accounts): it presses Continue only when the picker's "Signed in as" row is exactly the owner, never another row, and otherwise fails with the login it saw. (#110)
+- `fleet-auth-githost confirm` no longer clears the device page's read-only dash input between the two halves of the code. The form posted the code without its dash, so GitHub answered `/login/device/failure?reason=not_found` for a correct code. A step that stops on a page it does not know now puts the page's `reason` and the first 300 characters of its visible text in the error (never input values). (#110)
 - `fleet auth restore` help says it takes the sign-in slot itself, so it is refused inside your own `fleet auth begin`. (#110)
 
 ## v0.28.1 (2026-11-30)
