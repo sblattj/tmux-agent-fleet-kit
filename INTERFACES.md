@@ -111,8 +111,13 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   If the folder is untrusted Codex shows "Trust this folder?"; the launcher fails loud with the fix
   (`install/codex.sh --trust <dir>`), it never presses Enter for you.
 - opencode: pick a free port (python3 socket bind 0), `opencode --port <p> [-m <m>] --prompt "$(cat <txt>)" <dir>`
-  (resume: `opencode --port <p> -s <id> <dir>`). Session id: poll `GET http://127.0.0.1:<p>/session` (<= 60 s) for a
-  session whose `directory` is the real path of dir, newest `time.created`. Goal proof (goal mode): that session's
+  (resume: `opencode --port <p> -s <id> <dir>`). Session id: a resume keeps the `<id>` it was given once
+  `GET /session/<id>` serves it (#102). A fresh launch (#104) polls `GET http://127.0.0.1:<p>/session` (<= 60 s) for a
+  session this launch created: a root session (no `parentID`) whose `directory` is the real path of dir, with
+  `time.created` (ms) at or after the launch start, that no other live roster row holds, newest first. A root session
+  in the dir that the lane's own `GET /session/status` names wins over those (lanes share one session store, so the
+  newest session in the dir can be another lane's). Either way, a session id another live roster row already holds fails the launch,
+  naming both lanes, and is not kept in the roster. Goal proof (goal mode): that session's
   `.metadata.goal.state == "active"` or its title starts with `▶`, wait <= 90 s.
 - kiro: `kiro-cli chat --agent-engine v3 --trust-all-tools --trust-workspace [--agent fleet-<role>] [--model <m>] "$(cat <txt>)"`
   (resume: `... --resume-id sess_<uuid>`, no prompt). Goal mode: the first prompt's leading `/goal ` becomes

@@ -1,20 +1,68 @@
 #!/usr/bin/env python3
-# stub opencode for test_opencode_resume.sh: serve the two routes fleet's opencode proof reads, on --port.
-#   GET /session       the list: only ses_NEWEST, in the lane's dir (real opencode caps it at the newest 100
-#                      sessions across every dir, so an old resumed session is often missing from it)
-#   GET /session/<id>  200 {"id": id} for ses_NEWEST, the -s session and every id in OC_STUB_KNOWN; else 404
-# argv is recorded to $FLEET_STATE/oc-argv/<port>. A tmux pane does not inherit the test's env, so the test bakes
+# stub opencode for test_opencode_resume.sh and test_opencode_fresh.sh: serve the routes fleet's opencode proof
+# reads, on --port. One shared store, like real opencode lanes sharing a session store:
+#   GET /session         the list, all in the lane's dir:
+#                          ses_NEWEST  root, created far in the future (newer than anything; the "newest" trap)
+#                          ses_PRE     root, created 60 s before this server started (an older session)
+#                        and, on a fresh launch (no -s), after OC_STUB_DELAY seconds (default 1):
+#                          ses_MINE<port>   root, created then: the session this lane made (title "▶ goal" when
+#                                           the --prompt starts with /goal, like the goal plugin's marker)
+#                          ses_CHILD<port>  child of ses_MINE<port> (parentID), created a bit later
+#                          ses_RIVAL<port>  root, created later still, only when OC_STUB_RIVAL=1 (another server's)
+#                        (real opencode caps the list at the newest 100 sessions across every dir, so an old resumed
+#                        session is often missing from it)
+#   GET /session/status  {"ses_MINE<port>": {"type": "busy"}} once it exists; {} when OC_STUB_STATUS=0; names
+#                        OC_STUB_STATUS_ID instead when that is set
+#   GET /session/<id>    200 {"id": id} for every listed id and every id in OC_STUB_KNOWN; else 404
+# OC_STUB_NOMINE=1: a fresh launch never makes its own session. Settings come from the env, overridden per launch by
+# $FLEET_STATE/oc-stub.json ({"OC_STUB_STATUS": "0", ...}) read at start.
+# argv is recorded to $FLEET_STATE/oc-argv/<port>. A tmux pane does not inherit the test's env, so the tests bake
 # FLEET_STATE and OC_STUB_KNOWN into a wrapper that execs this file.
-import http.server, json, os, sys
+import http.server, json, os, sys, threading, time
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1])
 given = args[args.index("-s") + 1] if "-s" in args else None
+prompt = args[args.index("--prompt") + 1] if "--prompt" in args else ""
 lane_dir = args[-1] if args and not args[-1].startswith("-") else os.getcwd()
-os.makedirs(os.path.join(os.environ["FLEET_STATE"], "oc-argv"), exist_ok=True)
-with open(os.path.join(os.environ["FLEET_STATE"], "oc-argv", str(port)), "w") as fh:
+state = os.environ["FLEET_STATE"]
+os.makedirs(os.path.join(state, "oc-argv"), exist_ok=True)
+with open(os.path.join(state, "oc-argv", str(port)), "w") as fh:
     fh.write("\n".join(args) + "\n")
-known = {"ses_NEWEST"} | set(filter(None, os.environ.get("OC_STUB_KNOWN", "").split(",")))
-newest = [{"id": "ses_NEWEST", "directory": lane_dir, "time": {"created": 9999999999999}}]
+cfg = dict(os.environ)
+try:
+    with open(os.path.join(state, "oc-stub.json")) as fh:
+        cfg.update({k: str(v) for k, v in json.load(fh).items()})
+except (OSError, ValueError):
+    pass
+started = int(time.time() * 1000)
+known = set(filter(None, cfg.get("OC_STUB_KNOWN", "").split(",")))
+sessions = [
+    {"id": "ses_NEWEST", "directory": lane_dir, "time": {"created": 9999999999999}},
+    {"id": "ses_PRE", "directory": lane_dir, "time": {"created": started - 60000}},
+]
+status = {}
+lock = threading.Lock()
+
+def make_own():
+    time.sleep(float(cfg.get("OC_STUB_DELAY", "1")))
+    now = int(time.time() * 1000)
+    mine = "ses_MINE%d" % port
+    own = {"id": mine, "directory": lane_dir, "time": {"created": now}}
+    if prompt.startswith("/goal "):
+        own["title"] = "▶ goal"  # the goal plugin marks a session with an active goal this way
+    new = [own,
+           {"id": "ses_CHILD%d" % port, "parentID": mine, "directory": lane_dir, "time": {"created": now + 5}}]
+    if cfg.get("OC_STUB_RIVAL") == "1":
+        new.append({"id": "ses_RIVAL%d" % port, "directory": lane_dir, "time": {"created": now + 10}})
+    with lock:
+        sessions.extend(new)
+        if cfg.get("OC_STUB_STATUS_ID"):
+            status[cfg["OC_STUB_STATUS_ID"]] = {"type": "busy"}
+        elif cfg.get("OC_STUB_STATUS", "1") != "0":
+            status[mine] = {"type": "busy"}
+
+if given is None and cfg.get("OC_STUB_NOMINE") != "1":
+    threading.Thread(target=make_own, daemon=True).start()
 
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -24,11 +72,15 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
-        if self.path == "/session":
-            return self.reply(200, newest)
-        if self.path.startswith("/session/"):
-            sid = self.path[len("/session/"):]
-            return self.reply(200, {"id": sid}) if sid in known else self.reply(404, {"name": "NotFoundError"})
+        with lock:
+            if self.path == "/session":
+                return self.reply(200, list(sessions))
+            if self.path == "/session/status":
+                return self.reply(200, dict(status))
+            if self.path.startswith("/session/"):
+                sid = self.path[len("/session/"):]
+                ok = sid in known or any(s["id"] == sid for s in sessions)
+                return self.reply(200, {"id": sid}) if ok else self.reply(404, {"name": "NotFoundError"})
         self.reply(404, {})
 
 http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()

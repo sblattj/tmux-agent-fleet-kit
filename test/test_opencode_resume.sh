@@ -38,7 +38,8 @@ eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2
 ctl=$(FAILS=0; eq "inner" a b; echo "inner_fails=$FAILS")
 t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
 
-# the stub's store: ses_NEWEST (the newest session in every lane's dir) plus the two old desk sessions
+# the stub's store: ses_NEWEST (the newest session in every lane's dir), ses_PRE, the two old desk sessions, and on a
+# fresh launch the session the lane makes, ses_MINE<port>
 printf '#!/usr/bin/env bash\nexport FLEET_STATE=%q OC_STUB_KNOWN=ses_OLDA,ses_OLDB\nexec python3 %q "$@"\n' \
   "$FLEET_STATE" "$HERE/stubs/opencode-server" > "$T/bin/opencode"
 chmod +x "$T/bin/opencode"
@@ -46,11 +47,14 @@ export FLEET_OPENCODE_BIN=$T/bin/opencode
 R=$FLEET_STATE/roster.json
 sid() { jq -r --arg n "$1" '.[$n].session_id // ""' "$R"; }
 
-# ---- (1) control: a NEW opencode lane still records the newest session in its dir (the proof's normal path)
+# ---- (1) control: a NEW opencode lane records the session it created, not the newest in its dir (issue #104;
+# ses_NEWEST belongs to OTHER, a live lane; test_opencode_fresh.sh covers the fresh path in full)
+jq -n --arg p "$(tm display-message -p -t "=$FLEET_TMUX_SESSION:home" '#{pane_id}')" \
+  '{OTHER: {name:"OTHER", cli:"opencode", mode:"prompt", pane:$p, session_id:"ses_NEWEST"}}' > "$R"
 printf 'work on it\n' > "$T/prompt.txt"
 out=$("$FLEET" launch --cli opencode --dir "$W" NEWL prompt "$T/prompt.txt" 2>&1); rc=$?
 t "new opencode lane launches with its proof (exit 0)" test $rc -eq 0 || printf '    %s\n' "$out"
-eq "a new lane records the newest session in its dir" ses_NEWEST "$(sid NEWL)"
+eq "a new lane records the session it created" "ses_MINE$(jq -r .NEWL.port "$R")" "$(sid NEWL)"
 
 # ---- (2) two lanes resumed in the SAME dir: each keeps the session it was given
 # DESKA was a desk before (roster mode desk, pane long gone); DESKB has no row: the mode control

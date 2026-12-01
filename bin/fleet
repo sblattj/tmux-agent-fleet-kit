@@ -149,6 +149,11 @@ ROOT=$(cd "$BINDIR/.." && pwd -P)
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+now_ms() { # ms epoch, floored (never rounded up, so "created at or after it" holds for anything made later)
+  if [ -n "${EPOCHREALTIME:-}" ]; then local e=${EPOCHREALTIME/[.,]/}; printf '%s\n' "${e:0:13}"
+  elif command -v python3 >/dev/null 2>&1; then python3 -c 'import time;print(int(time.time()*1000))'
+  else printf '%s\n' "$(( $(date +%s) * 1000 ))"; fi
+}
 FLEET_CONFIG_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
 # issue #94: where the fleet rules load. global (default): each CLI's home config; lanes: only fleet lanes, per launch.
 # FLEET_RULES_SCOPE wins over the scope saved in rules.env (fleet rules refresh --rules-scope lanes|global).
@@ -705,7 +710,8 @@ EOF
   fi
   status_label_apply || true  # saved or env label (issue #44); no label means no tmux option call
   passthrough_apply  # allow-passthrough on, server-wide, unless FLEET_DESK_PASSTHROUGH is set to anything but 1
-  local pane
+  local pane t0ms=0
+  [ "$cli" != opencode ] || t0ms=$(now_ms)  # issue #104: a fresh opencode lane's own session is created after this
   if [ -n "$split" ]; then
     pane=$(tm split-window -d $splitflags -P -F '#{pane_id}' -t "$splitpane" -c "$dir" "bash $q_sh") || die "tmux split-window failed"
   else
@@ -744,7 +750,7 @@ EOF
     case $cli in
       claude) proof_claude "$name" "$sid" "$pane" "$mode" ;;
       codex) proof_codex "$name" "$pane" "$dir" "$mode" "$marker" ;;
-      opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" ;;
+      opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" ;;
       agy) proof_agy "$name" "$pane" "$mode" "$sid" "$agylog" ;;
     esac
@@ -893,8 +899,47 @@ proof_codex() { # name pane dir mode marker
   fi
 }
 
-proof_opencode() { # name port dir mode [resume-sid]
-  local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} sid=
+live_sid_holders() { # self sid -> names (one per line) of OTHER roster rows holding sid whose pane is live
+  local panes
+  [ -s "$ROSTER" ] && [ -n "$2" ] || return 0
+  panes=$(tm list-panes -a -F '#{pane_id}' 2>/dev/null || true)
+  jq -r --arg me "$1" --arg s "$2" --arg p "$panes" '($p|split("\n")|map(select(.!=""))) as $live
+    | to_entries[] | select(.key!=$me and (.value.session_id // "")==$s and ((.value.pane // "") as $q | $live | any(.==$q))) | .key' \
+    "$ROSTER" 2>/dev/null || true
+}
+
+live_held_sids() { # self -> JSON array of the session ids OTHER roster rows with a live pane hold
+  local panes
+  [ -s "$ROSTER" ] || { printf '[]\n'; return 0; }
+  panes=$(tm list-panes -a -F '#{pane_id}' 2>/dev/null || true)
+  jq -c --arg me "$1" --arg p "$panes" '($p|split("\n")|map(select(.!=""))) as $live
+    | [to_entries[] | select(.key!=$me and (.value.session_id // "")!="" and ((.value.pane // "") as $q | $live | any(.==$q))) | .value.session_id]' \
+    "$ROSTER" 2>/dev/null || printf '[]\n'
+}
+
+opencode_fresh_sid() { # name port dir start-ms -> the session this launch created, or nothing (issue #104)
+  # Lanes share one session store, so GET /session lists every lane's sessions in the dir. Only a root session (no
+  # parentID) in the dir, created at or after the launch start, that no other live roster row holds, counts. Before
+  # that, a root session in the dir that the lane's own server names in GET /session/status (in memory, this server
+  # only) wins outright, held or not: if another live lane holds it, the guard in proof_opencode fails the launch
+  # rather than silently picking some other session. (The /session/status shape is parsed loosely: a map keyed by
+  # session id, or a list of {id}; anything else means no preference.)
+  local name=$1 port=$2 dir=$3 start=$4 list st held
+  list=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null) || return 0
+  st=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/session/status" 2>/dev/null \
+    | jq -c '(if type=="object" and (.data|type)=="object" then .data else . end)
+      | if type=="object" then keys elif type=="array" then map(.id // .sessionID // empty) else [] end' 2>/dev/null) || st=
+  [ -n "$st" ] || st='[]'
+  held=$(live_held_sids "$name")
+  jq -r --arg d "$dir" --argjson t "${start:-0}" --argjson st "$st" --argjson held "$held" '
+    [.[] | select(.directory==$d and (.parentID // null)==null)] | sort_by(.time.created)
+    | ((map(select(.id as $i | $st | any(.==$i))) | last)
+       // (map(select((.time.created // 0) >= $t and (.id as $i | $held | any(.==$i) | not))) | last))
+    | .id // empty' <<< "$list" 2>/dev/null || true
+}
+
+proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms]
+  local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} start=${6:-0} sid= holders
   need curl
   if [ "$mode" = resume ] && [ -n "$want" ]; then
     # issue #102: a resume keeps the session id it was given (opencode -s <sid>). The newest session in the lane's
@@ -905,8 +950,23 @@ proof_opencode() { # name port dir mode [resume-sid]
       || die "opencode on port $port never served session $want for $name (resume) after $(min 60 "$PROOF_T")s"
     sid=$want
   else
-    poll 'sid=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -r --arg d "$dir" "[.[]|select(.directory==\$d)]|sort_by(.time.created)|last|.id // empty" 2>/dev/null || true); [ -n "$sid" ]' "$(min 60 "$PROOF_T")" \
-      || die "no opencode session for $name on port $port after $(min 60 "$PROOF_T")s"
+    # issue #104: a fresh launch records only a session it created (opencode_fresh_sid), never the newest in the dir
+    if ! poll 'sid=$(opencode_fresh_sid "$name" "$port" "$dir" "$start"); [ -n "$sid" ]' "$(min 60 "$PROOF_T")"; then
+      local taken
+      taken=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -r --arg d "$dir" --argjson t "${start:-0}" \
+        '[.[] | select(.directory==$d and (.parentID // null)==null and (.time.created // 0) >= $t) | .id] | .[]' 2>/dev/null || true)
+      for sid in $taken; do
+        holders=$(live_sid_holders "$name" "$sid" | paste -sd, -)
+        [ -z "$holders" ] || die "no new opencode session for $name on port $port after $(min 60 "$PROOF_T")s; the only candidate $sid is held by live lane $holders"
+      done
+      die "no opencode session for $name on port $port after $(min 60 "$PROOF_T")s"
+    fi
+  fi
+  # never let two live lanes share a session id: refuse, and drop the id from this lane's row (launch wrote it there)
+  holders=$(live_sid_holders "$name" "$sid" | paste -sd, -)
+  if [ -n "$holders" ]; then
+    roster_merge "$name" '{"session_id":null}'
+    die "opencode session $sid for $name is already held by live lane $holders; refusing to share it"
   fi
   roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
   if [ "$mode" = goal ]; then
