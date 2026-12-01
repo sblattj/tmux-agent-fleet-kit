@@ -28,6 +28,7 @@ import http.server
 import json
 import os
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -362,23 +363,33 @@ def serve(port, bind, open_page):
     url = "http://%s:%d/?t=%s" % ("[::1]" if bind == "::1" else "127.0.0.1", real, token)
     urlfile = os.path.join(mesh.state_dir(), "learn-ui.url")
     os.makedirs(os.path.dirname(urlfile), exist_ok=True)
-    fd = os.open(urlfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(url + "\n")
-    sys.stdout.write("LEARN UI: %s\n" % url)
-    sys.stdout.flush()
-    if open_page:
-        opener = ["open", "-g", url] if sys.platform == "darwin" else ["xdg-open", url]
-        try:
-            subprocess.Popen(opener, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError as e:
-            sys.stderr.write("could not open a browser (%s); the URL is above\n" % e)
+
+    def _term(signum, frame):  # SIGTERM (kill, tmux kill-pane) cleans up like Ctrl-C: the URL file goes away
+        raise KeyboardInterrupt
+    # installed before the URL file is written and announced, as in `fleet watch serve`: a TERM sent as soon as the
+    # URL shows up still takes the clean close (server_close joins the handler threads, issue #201)
+    signal.signal(signal.SIGTERM, _term)
     try:
+        fd = os.open(urlfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(url + "\n")
+        sys.stdout.write("LEARN UI: %s\n" % url)
+        sys.stdout.flush()
+        if open_page:
+            opener = ["open", "-g", url] if sys.platform == "darwin" else ["xdg-open", url]
+            try:
+                subprocess.Popen(opener, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                sys.stderr.write("could not open a browser (%s); the URL is above\n" % e)
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         srv.server_close()
+        try:
+            os.remove(urlfile)
+        except OSError:
+            pass
     return 0
 
 

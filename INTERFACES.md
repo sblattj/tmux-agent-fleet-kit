@@ -357,7 +357,7 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
     python3 lib/fleet_learn.py serve [--port P] [--bind 127.0.0.1|::1|localhost] [--open]   first stdout line: "LEARN UI: http://127.0.0.1:P/?t=TOKEN"
 
 - Exit 1 on a non-loopback `--bind` or a port in use (one line, no traceback); exit 4 when `FLEET_ROLE` is set.
-- Writes only `$FLEET_STATE/learn-ui.url` (0600). Every `learn/` write goes through `fleet_learn.review()`.
+- Writes only `$FLEET_STATE/learn-ui.url` (0600), removed on exit (SIGTERM included, through the same clean close as the other pages). Every `learn/` write goes through `fleet_learn.review()`.
 - HTTP: `GET /` and `GET /api/state` need `?t=` or `X-Fleet-Token`. `/api/state` =
   `{snapshot: fleet_learn.snapshot(), history: [{topic, origin, points: [{day, reviews, passes, score}]}],
   quiz: [{cid, lid, format, origin, prompt, source, options (choice only)}]}`; quiz items never carry `answer` or

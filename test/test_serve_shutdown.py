@@ -40,6 +40,8 @@ SERVERS = {  # name -> argv after the interpreter; each prints its URL on stdout
     "ui": [os.path.join(LIB, "fleet_ui.py"), "serve", "--port", "0"],
     "decisions": [os.path.join(LIB, "fleet_decisions.py"), "serve", "--port", "0"],
     "watch": [os.path.join(LIB, "fleet_watch_serve.py"), "serve", "--port", "0"],
+    # the standalone LEARN page through its module entry point (fleet_learn.main -> fleet_learn_serve)
+    "learn": [os.path.join(LIB, "fleet_learn.py"), "serve", "--port", "0"],
 }
 FATAL = re.compile(rb"Fatal Python error: [^\n]*")
 
@@ -56,7 +58,8 @@ class Served(object):
 
     def __init__(self, tmp, name):
         self.r, w = os.pipe()
-        self.p = subprocess.Popen([sys.executable] + SERVERS[name], env=scrubbed_env(os.path.join(tmp, name)),
+        self.state = os.path.join(tmp, name)
+        self.p = subprocess.Popen([sys.executable] + SERVERS[name], env=scrubbed_env(self.state),
                                   stdout=subprocess.PIPE, stderr=w, stdin=subprocess.DEVNULL)
         os.close(w)
         line = self.p.stdout.readline().decode("utf-8", "replace")
@@ -133,6 +136,9 @@ class TestStuckHandler(Base):
     def test_watch_page(self):
         self.check("watch")
 
+    def test_learn_page(self):
+        self.check("learn")
+
 
 class TestCleanStop(Base):
     """Control: with stderr read as it comes, every server already stops cleanly on SIGTERM."""
@@ -149,6 +155,29 @@ class TestCleanStop(Base):
                 rc = s.drain(20)
                 self.assertIsNone(FATAL.search(s.err), s.err[-500:])
                 self.assertEqual(rc, 0, s.err[-500:])
+
+    def test_learn_sigterm_runs_the_clean_close(self):
+        """SIGTERM to `fleet learn serve` takes the same close path as its siblings: exit 0, URL file removed, port free.
+
+        Before the fix it had no SIGTERM handler, so the default action killed it (exit -15): no server_close, no
+        handler join, and a stale learn-ui.url pointing at a dead port."""
+        s = self.start("learn")
+        urlfile = os.path.join(s.state, "learn-ui.url")
+        self.assertTrue(os.path.exists(urlfile), "precondition: learn serve wrote %s" % urlfile)
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=5)
+        c.request("GET", "/nope", headers={"Host": "127.0.0.1:%d" % s.port})
+        c.getresponse().read()
+        c.close()
+        s.p.send_signal(signal.SIGTERM)
+        rc = s.drain(20)
+        self.assertIsNone(FATAL.search(s.err), s.err[-500:])
+        self.assertEqual(rc, 0, "learn serve exited %s on SIGTERM (want 0, the clean close)" % rc)
+        self.assertFalse(os.path.exists(urlfile), "learn-ui.url left behind after SIGTERM")
+        b = socket.socket()
+        try:
+            b.bind(("127.0.0.1", s.port))  # released: the closed listener no longer holds it
+        finally:
+            b.close()
 
     def test_open_event_stream_does_not_hold_shutdown(self):
         """A DECISIONS page left open (its /events stream parked on a 15 s wait) must not stall the stop."""
