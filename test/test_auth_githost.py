@@ -466,8 +466,11 @@ class GitHostCase(unittest.TestCase):
         r = self.rows("token-renew")[-1]
         self.assertEqual((r["owner"], r["step"], r["result"]), ("alice", "injector", "ok"))
         st = rj(os.path.join(self.st, "state", "auth", "git-hosts-state.json"))
+        # the fake mints 30 days; the old token lapsed in 1. Compare with a date, not "this month, day 99", which
+        # fails whenever the renewal lands in the same calendar month (#109)
         self.assertGreater(st["%s/alice" % HOST]["expires"],
-                           datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")[:8] + "99")
+                           (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=20))
+                           .strftime("%Y-%m-%dT%H:%M:%SZ"))
         self.assertEqual(len(rj(os.path.join(self.gh, "api.json"))), len(before) + 1)
         self.assert_no_token_anywhere()
 
