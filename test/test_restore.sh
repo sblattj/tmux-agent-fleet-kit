@@ -178,7 +178,8 @@ victims=$(panepids ACT); printf '%s\n' $victims >> "$T/pids"
 p=$(pane ACT); kill -TERM $victims 2>/dev/null; waitgone "$p"
 jq '.ACT.status = "parked"' "$R" > "$R.t" && mv "$R.t" "$R"
 rm -f "$T/argv/ACT"
-out7=$(FLEET_NAME=ROUTE "$FLEET" send ACT "wake up" 2>&1); rc=$?
+# the reopen behind send runs a proofed launch of a stub that never passes the env check; it only has to end
+out7=$(FLEET_PROOF_TIMEOUT=3 FLEET_NAME=ROUTE "$FLEET" send ACT "wake up" 2>&1); rc=$?
 t "#120 fleet send to a parked lane exits 0" test $rc -eq 0 || printf '    %s\n' "$out7"
 for i in $(seq 1 50); do [ -s "$T/argv/ACT" ] && break; sleep 0.2; done
 eq "#120 fleet send reopened ACT with --resume" "--resume" "$(argmode ACT)"

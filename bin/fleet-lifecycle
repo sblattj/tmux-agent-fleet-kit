@@ -108,13 +108,13 @@ roster_merge() {
   fi
 }
 
-poll() {
-  local cmd=$1 secs=$2 end
+poll() { # "<shell command>" seconds [step]: run it every step seconds (default 0.2) until it succeeds or time is up
+  local cmd=$1 secs=$2 step=${3:-0.2} end
   end=$(( $(date +%s) + secs ))
   while :; do
     if eval "$cmd"; then return 0; fi
     [ "$(date +%s)" -lt "$end" ] || return 1
-    sleep 1
+    sleep "$step"
   done
 }
 
@@ -1333,7 +1333,7 @@ cmd_park() {
     res=$(python3 "$HERE/../lib/fleet_mesh.py" type "$pane" /compact "$cli" 2>&1) \
       || die "can't type /compact into $name (${res:-no detail}); not parked, try again once its input box is clear (fleet park $name --no-compact parks without the compact)"
     flog "$name compact requested (finished compactions before: $before)"
-    poll 'after=$(pyh compactcount "$name"); [ "$after" -gt "$before" ] 2>/dev/null' "$COMPACT_WAIT" \
+    poll 'after=$(pyh compactcount "$name"); [ "$after" -gt "$before" ] 2>/dev/null' "$COMPACT_WAIT" 1 \
       || die "compact of $name not confirmed in its transcript after ${COMPACT_WAIT}s; not parked (fleet park $name --no-compact parks without it)"
     cjson=$(jq -n --arg t "$(now)" '$t')
     flog "$name compacted (finished compactions: $after)"

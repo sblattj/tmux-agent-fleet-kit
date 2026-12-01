@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Tests for bin/fleet-lifecycle park: claude, codex and opencode lanes, the kill fallback and the role guard. Private tmux server, temp state/claude/codex/kiro homes, fake fleet binary.
+# Never touches the default tmux server, ~/.claude, ~/.codex or ~/.kiro. Exit 1 on any FAIL.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+LC=$HERE/../bin/fleet-lifecycle
+FIX=$HERE/fixtures/lifecycle
+T=$(mktemp -d "${TMPDIR:-/tmp}/lctest.XXXXXX")
+export FLEET_TMUX_SOCKET=lctest-$$
+export FLEET_SIDE_WATCH_SPAWN=0  # park/cleanup checks drive sides.jsonl themselves; the watcher has its own suite
+export FLEET_TMUX_SESSION=lcs
+export FLEET_STATE=$T/state
+export FLEET_CLAUDE_HOME=$T/claude
+export CODEX_HOME=$T/codex
+export KIRO_HOME=$T/kiro
+export FLEET_AGY_HOME=$T/agy
+unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_QUIET_SECS FLEET_PARK_WAIT FLEET_TAB_WARN
+# issue #125: park checks the lane's CLI binary resolves before it stops anything; never depend on the host's CLIs
+export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_CODEX_BIN=$HERE/stubs/codex FLEET_OPENCODE_BIN=$HERE/stubs/opencode
+export FLEET_KIRO_BIN=$HERE/stubs/kiro FLEET_AGY_BIN=$HERE/stubs/agy
+# never read the real Chrome: a closed port by default, a stub server in the chrome tabs section
+export FLEET_CDP_URL=http://127.0.0.1:1
+export CDP_ARTIFACT_DIR=$T/cdp
+W=$T/work
+mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$CODEX_HOME/sessions/2026/11/18" "$KIRO_HOME/sessions" "$W"
+SRVPID=
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
+cleanup() {
+  [ -z "$SRVPID" ] || kill "$SRVPID" 2>/dev/null
+  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1
+  reap_run_procs "$T"; rm -rf "$T"
+}
+trap cleanup EXIT
+tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
+tmux -L "$FLEET_TMUX_SOCKET" -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -n home -c "$T" || { echo "FAIL could not start private tmux"; exit 1; }
+
+. "$HERE/lifecycle_common.sh"  # helpers, fake opencode server and codex goals db shared by the test_lifecycle*.sh files
+
+# ================================================================ 3. park
+reset_state
+cfix claude-achieved "$(uid 31)"
+CF=$FLEET_CLAUDE_HOME/projects/slug/$(uid 31).jsonl
+pane=$(mkwin pk "python3 $HERE/stubs/compactor claude $CF")
+addlane pk claude worker "$(uid 31)" "$pane"
+t "park setup: stub window is alive" bash -c 'tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
+out=$("$LC" park pk 2>&1); rc=$?
+eq "park exits 0" 0 "$rc"
+t "park killed the stub window" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
+eq "park sets status parked" parked "$(jq -r .pk.status "$FLEET_STATE/roster.json")"
+t "park records parkedAt" test -n "$(jq -r '.pk.parkedAt // empty' "$FLEET_STATE/roster.json")"
+t "park records a resume command with the session id" has "$(jq -r .pk.resume "$FLEET_STATE/roster.json")" "--resume $(uid 31)"
+eq "park records goalState" achieved "$(jq -r .pk.goalState "$FLEET_STATE/roster.json")"
+t "park prints OK" has "$out" "OK parked pk"
+t "park typed /compact into the lane" grep -qx /compact "$CF.typed"
+t "park waited for the compact record (transcript has compact_boundary)" grep -q compact_boundary "$CF"
+t "park says it compacted" has "$out" "OK compacted pk"
+t "park records compactedAt" test -n "$(jq -r '.pk.compactedAt // empty' "$FLEET_STATE/roster.json")"
+t "compact finished before the park was recorded (boundary ts <= compactedAt <= parkedAt)" python3 -c '
+import json,sys
+b=[json.loads(l) for l in open(sys.argv[1]) if "compact_boundary" in l][-1]["timestamp"]
+e=json.load(open(sys.argv[2]))["pk"]
+assert b <= e["compactedAt"] <= e["parkedAt"], (b, e)' "$CF" "$FLEET_STATE/roster.json"
+# a lane that never compacts: park refuses, the pane stays, status unchanged
+cfix claude-achieved "$(uid 32)"
+CF2=$FLEET_CLAUDE_HOME/projects/slug/$(uid 32).jsonl
+pane=$(mkwin nc "python3 $HERE/stubs/compactor never $CF2")
+addlane nc claude worker "$(uid 32)" "$pane"
+out=$(FLEET_COMPACT_WAIT=3 "$LC" park nc 2>&1); rc=$?
+t "park refuses when the compact is never confirmed" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "compact of nc not confirmed"' _ "$rc" "$out"
+t "refused park left the pane alive" bash -c 'tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
+eq "refused park left the status unparked" live "$(jq -r '.nc.status // "live"' "$FLEET_STATE/roster.json")"
+out=$("$LC" park nc --no-compact 2>&1); rc=$?
+eq "park --no-compact parks it" parked "$(jq -r .nc.status "$FLEET_STATE/roster.json")"
+t "park --no-compact records no compactedAt" test -z "$(jq -r '.nc.compactedAt // empty' "$FLEET_STATE/roster.json")"
+eq "park --no-compact typed /compact once only (from the refused run)" 1 "$(grep -cx /compact "$CF2.typed")"
+# someone is typing in the lane's box: park never splices /compact into it (Q158), refuses, and leaves the text
+cfix claude-achieved "$(uid 34)"
+CF3=$FLEET_CLAUDE_HOME/projects/slug/$(uid 34).jsonl
+pane=$(mkwin ty "python3 $HERE/stubs/compactor claude $CF3")
+addlane ty claude worker "$(uid 34)" "$pane"
+poll_box() { for _ in $(seq 1 50); do tm capture-pane -p -t "$pane" | grep -Eq "^> ?$1\$" && return 0; sleep 0.1; done; return 1; }
+t "typed-box setup: stub prompt drawn" poll_box ""
+tm send-keys -t "$pane" -l "good morni"
+t "typed-box setup: the human's text shows" poll_box "good morni"
+out=$("$LC" park ty 2>&1); rc=$?
+t "park refuses while the box holds typed text" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "can.t type /compact into ty (busy"' _ "$rc" "$out"
+t "refused park typed nothing into the box" poll_box "good morni"
+t "refused park submitted nothing" test ! -s "$CF3.typed"
+eq "refused park left ty unparked" live "$(jq -r '.ty.status // "live"' "$FLEET_STATE/roster.json")"
+tm send-keys -t "$pane" C-u
+out=$("$LC" park ty 2>&1); rc=$?
+eq "control: with the box cleared, park compacts and parks" "0 parked" "$rc $(jq -r .ty.status "$FLEET_STATE/roster.json")"
+t "control: the cleared box got /compact" grep -qx /compact "$CF3.typed"
+# transcript missing: refuse rather than park blind
+pane=$(mkwin nt "python3 $HERE/stubs/compactor never $T/nt")
+addlane nt claude worker "$(uid 33)" "$pane"
+out=$("$LC" park nt 2>&1); rc=$?
+t "park refuses when the transcript can't be found" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "transcript of nt"' _ "$rc" "$out"
+t "park with no transcript typed nothing" test ! -e "$T/nt.typed"
+
+# ---- codex and opencode
+# codex: compacted record in the rollout
+RO=$CODEX_HOME/sessions/2026/11/18/rollout-2026-11-18T09-00-00-cx-pk.jsonl
+sed 's/CODEX_SID/cx-pk/' "$FIX/codex-rollout.jsonl" > "$RO"
+pane=$(mkwin cpk "python3 $HERE/stubs/compactor codex $RO")
+addlane cpk codex worker cx-pk "$pane"
+out=$("$LC" park cpk 2>&1); rc=$?
+eq "codex park exits 0 after the compacted record" 0 "$rc"
+t "codex rollout gained a compacted record" grep -q '"type": "compacted"' "$RO"
+eq "codex lane parked" parked "$(jq -r .cpk.status "$FLEET_STATE/roster.json")"
+# opencode: completed summary message from the server
+pane=$(mkwin opk "python3 $HERE/stubs/compactor touch $T/oc_port.compacted")
+addlane opk opencode worker ses_ocomp "$pane" "{\"port\":$OCPORT}"
+out=$("$LC" park opk 2>&1); rc=$?
+eq "opencode park exits 0 after the summary message completes" 0 "$rc"
+eq "opencode lane parked" parked "$(jq -r .opk.status "$FLEET_STATE/roster.json")"
+t "opencode park says it compacted" has "$out" "OK compacted opk"
+# issue #125: park records the goal state the plugin shows (title icon), not none
+pane=$(mkwin opt)
+addlane opt opencode worker ses_ti "$pane" "{\"port\":$OCPORT}"
+out=$("$LC" park opt --no-compact 2>&1); rc=$?
+eq "opencode park (title play icon) exits 0" 0 "$rc"
+eq "opencode park writes the real goal state (active) into the roster" active "$(jq -r .opt.goalState "$FLEET_STATE/roster.json")"
+t "opencode park prints goal=active" has "$out" "goal=active"
+# issue #125: a park whose lane could not be reopened (no opencode binary) fails before it stops anything
+PB=$T/pathbin; mkdir -p "$PB" "$T/nohome"
+for b in tmux jq python3 curl; do ln -sf "$(command -v "$b")" "$PB/$b"; done
+nb_path=$PB:/usr/bin:/bin
+t "control: the scrubbed PATH has no opencode" env PATH="$nb_path" bash -c '! command -v opencode'
+pane=$(mkwin onb)
+addlane onb opencode worker ses_ti "$pane" "{\"port\":$OCPORT}"
+out=$(env -u FLEET_OPENCODE_BIN HOME="$T/nohome" PATH="$nb_path" "$LC" park onb --no-compact 2>&1); rc=$?
+neq "park with no opencode binary exits nonzero" 0 "$rc"
+t "park with no opencode binary names the binary" has "$out" "opencode binary not found"
+t "park with no opencode binary leaves the pane alive" bash -c 'tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx -- "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
+neq "park with no opencode binary leaves the lane unparked" parked "$(jq -r .onb.status "$FLEET_STATE/roster.json")"
+# the standard install dir (~/.opencode/bin, the official installer's) is found without PATH or FLEET_OPENCODE_BIN
+mkdir -p "$T/ochome/.opencode/bin"; cp "$HERE/stubs/opencode" "$T/ochome/.opencode/bin/opencode"
+out=$(env -u FLEET_OPENCODE_BIN HOME="$T/ochome" PATH="$nb_path" "$LC" park onb --no-compact 2>&1); rc=$?
+eq "park finds opencode in ~/.opencode/bin off PATH" 0 "$rc"
+eq "the recorded resume command uses the resolved binary" "$T/ochome/.opencode/bin/opencode -s ses_ti $W" "$(jq -r .onb.resume "$FLEET_STATE/roster.json")"
+
+# stubborn process: ignores C-c, so park must fall through to the kill path
+pane=$(mkwin stub "bash -c 'trap \"\" INT; sleep 300'")
+addlane stub claude worker "$(uid 31)" "$pane"
+FLEET_PARK_WAIT=2 "$LC" park stub --no-compact >/dev/null 2>&1
+t "park falls back to kill-pane for a process that ignores C-c" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
+eq "stubborn lane is parked too" parked "$(jq -r .stub.status "$FLEET_STATE/roster.json")"
+out=$(FLEET_ROLE=worker "$LC" park pk 2>&1); rc=$?
+t "role guard: a worker cannot park" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "role worker can.t park"' _ "$rc" "$out"
+
+echo "---"
+if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi

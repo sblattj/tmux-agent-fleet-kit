@@ -104,6 +104,9 @@ class WhosaidStub(Stub):
         self.sessions = {}
         self.served = {}  # stem -> session reads answered
         self.ignore_cursor = ignore_cursor  # answer every request with the whole session (reset/full)
+        # longest a read is held before its empty answer (the client asks for up to 25 s). A real server may answer a long
+        # poll early; tests that flip `down` or `cut` set it low so the flip is seen on the next poll, not 25 s later.
+        self.hold_cap = 30.0
 
     def authorized(self, headers):
         return headers.get("Authorization", "") == "Bearer %s" % self.token
@@ -133,7 +136,7 @@ class WhosaidStub(Stub):
         if len(parts) == 2 and parts[0] == "sessions":
             stem = parts[1]
             cursor = (q.get("cursor") or [None])[0]
-            wait = min(float((q.get("wait") or ["0"])[0]), 30.0)
+            wait = min(float((q.get("wait") or ["0"])[0]), self.hold_cap)
             deadline = time.monotonic() + wait
             while True:
                 with self.lock:
@@ -401,6 +404,7 @@ class WhosaidTest(Base):
 
     def test_stalled_once_then_ok_again(self):
         s = self.stub(WhosaidStub)
+        s.hold_cap = 1.0
         s.add("20261126T100000", "backlog line, skipped by default")
         d = self.config(s.url)
         p = self.poller(d)
@@ -449,6 +453,7 @@ class WhosaidTest(Base):
 
     def test_a_cut_connection_is_a_failed_poll_not_a_dead_feed(self):
         s = self.stub(WhosaidStub)
+        s.hold_cap = 1.0
         orig = s.handle
         s.cut = False
 

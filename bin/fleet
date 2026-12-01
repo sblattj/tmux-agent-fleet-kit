@@ -222,14 +222,15 @@ free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0)
 
 read_arg() { if [ -f "$1" ]; then cat "$1"; else printf '%s' "$1"; fi; }
 
-# poll "<shell command>" seconds : run the command every second until it succeeds or time runs out
+# poll "<shell command>" seconds [step] : run the command every step seconds (default 0.2) until it succeeds or
+# time runs out
 poll() {
-  local cmd=$1 secs=$2 end
+  local cmd=$1 secs=$2 step=${3:-0.2} end
   end=$(( $(date +%s) + secs ))
   while :; do
     if eval "$cmd"; then return 0; fi
     [ "$(date +%s)" -lt "$end" ] || return 1
-    sleep 1
+    sleep "$step"
   done
 }
 
@@ -1241,21 +1242,31 @@ same_proc() { # pid args -> 0 while that pid is alive and still runs the same co
   now=$(ps -p "$1" -o args= 2>/dev/null || true)
   [ -n "$now" ] && [ "$now" = "$2" ]
 }
+reap_left() { # "pid<TAB>args" lines -> sets $left to the pids still running the same command
+  local p a
+  left=
+  while IFS=$'\t' read -r p a; do [ -n "$p" ] && [ -n "$a" ] && same_proc "$p" "$a" && left="$left $p"; true; done <<< "$1"
+}
 reap_procs() { # "pid<TAB>args" lines -> waits FLEET_STOP_WAIT (5 s), then TERM, then KILL each survivor; prints them
-  local procs=$1 p a left= end
+  # Checked every 0.2 s, so a lane that exits on its own (or on TERM) is seen at once instead of on the next second.
+  local procs=$1 p a left= end i termed
   [ -n "$procs" ] || return 0
   end=$(( $(date +%s) + ${FLEET_STOP_WAIT:-5} ))
   while :; do
-    left=
-    while IFS=$'\t' read -r p a; do [ -n "$p" ] && [ -n "$a" ] && same_proc "$p" "$a" && left="$left $p"; true; done <<< "$procs"
+    reap_left "$procs"
     [ -n "$left" ] && [ "$(date +%s)" -lt "$end" ] || break
-    sleep 1
+    sleep 0.2
   done
   [ -n "$left" ] || return 0
   while IFS=$'\t' read -r p a; do
     case " $left " in *" $p "*) same_proc "$p" "$a" && kill -TERM "$p" 2>/dev/null ;; esac; true
   done <<< "$procs"
-  sleep 2
+  termed=$left
+  for (( i = 0; i < 10; i++ )); do  # up to 2 s for TERM to land, then KILL whoever is left
+    sleep 0.2
+    reap_left "$procs"; [ -n "$left" ] || break
+  done
+  left=$termed
   while IFS=$'\t' read -r p a; do
     case " $left " in *" $p "*) same_proc "$p" "$a" && kill -KILL "$p" 2>/dev/null ;; esac; true
   done <<< "$procs"

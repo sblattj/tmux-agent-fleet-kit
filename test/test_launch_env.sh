@@ -13,6 +13,7 @@ export FLEET_CLAUDE_BIN=$HERE/stubs/claude
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
 export FLEET_CLAUDE_HOME=$T/claude-home
+export FLEET_STOP_WAIT=1  # the stub CLIs never exit on their own: a 1 s grace before TERM, as in test_restore.sh
 # a parent-shell-only var: the tmux server started by the first launch inherits it, so a lane gets it unless stripped
 export HELPER_MARK_X=1
 mkdir -p "$FLEET_STATE"
@@ -110,7 +111,7 @@ pr() { FLEET_CLAUDE_BIN=$HERE/stubs/claude-dialog FLEET_PROOF_TIMEOUT=4 "$FLEET"
 out=$(pr --env DROPME_X=1 DENVDROP prompt "$T/prompt.txt"); rc=$?
 t "env proof: a dropped --env key FAILs naming env:DROPME_X" bash -c 'test "$2" = 1 && printf "%s" "$1" | grep -q "^FAIL .*env check failed:.* env:DROPME_X"' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"
-out=$(pr --env KEEP_X=1 DPLAIN prompt "$T/prompt.txt")
+out=$(pr --env KEEP_X=1 EPLAIN prompt "$T/prompt.txt")
 t "control: a key that arrives passes the env proof (fails later, on the transcript)" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared" && ! printf "%s" "$1" | grep -q "env:KEEP_X"' _ "$out" \
   || printf '    launcher said: %s\n' "$out"
 

@@ -648,6 +648,18 @@ On mosh, `fleet show` in auto mode picks block art even with passthrough on, and
 
 ## Tests
 
+Run the whole suite with the parallel runner (about a minute on an 18-core Mac, against about 19 minutes one file at a time):
+
+```bash
+python3 test/run_all.py            # every test/test_*.sh and test_*.py, -j <CPU count, at most 16>, 900 s per file
+python3 test/run_all.py -j 4 -t 300 test_fleet test_roles   # fewer at once, a shorter timeout, only these files
+python3 test/run_all.py --serial   # one file at a time
+```
+
+Each file runs in its own process group with a private `TMPDIR` and the caller's `FLEET_*` and `TMUX*` variables removed, so a run inside a lane never touches the live fleet. A file over the timeout is stopped (its process group, then anything still naming its `TMPDIR`) and counted as `TIMEOUT`. Every file's output is kept in `<logs>/<file>.log` and the results in `<logs>/results.tsv`. The run ends with one line per failed or timed-out file and a `run_all: PASS|FAIL` summary, and exits 1 on any failure. The slowest files from the last run start first (`~/.cache/tafk-tests/timings.tsv`), and a python file whose last run took over 30 s is split into shards of whole test methods. The file passes only if every shard does.
+
+One file at a time:
+
 ```bash
 python3 -m unittest test/test_listen.py # WATCH UI: parsing, routing, secrets, classifier contract, sources, page
 python3 -m unittest test/test_feed.py   # fleet feed: whosaid and ?from=N servers, resume, filler, batching, status notes, token never leaks
@@ -695,7 +707,10 @@ bash test/test_backup_once.sh # one backup per file per install run, whatever th
 bash test/test_claude_md.sh   # a symlinked or git-tracked ~/.claude/CLAUDE.md: no write, no backup, the line to add (install, refresh, uninstall, doctor)
 bash test/test_doctor.sh      # fleet doctor install: linked, copied, stale (older tag), edited, missing, foreign desk.sh, rules, read-only; the one desk.sh entry point
 bash test/test_update.sh      # fleet update / tafk update: current, newer, dirty, diverged, offline, detached, copied tree (local bare origin, file:// release fixtures)
-bash test/test_lifecycle.sh   # tick, park, reopen, handoff, cleanup (incl. side runs killed on park/stop, ORPHAN-SIDE) against stub CLIs and fixture transcripts
+bash test/test_lifecycle.sh   # goal state per CLI, tick (incl. chrome tabs), handoff, reopen, cleanup against stub CLIs and fixture transcripts
+bash test/test_lifecycle_park.sh            # park for claude, codex and opencode lanes, the stubborn kill path, the role guard
+bash test/test_lifecycle_park_kiro_agy.sh   # park for kiro and agy lanes
+bash test/test_lifecycle_sides.sh           # side runs follow the parent: killed on park, --keep-sides, ORPHAN-SIDE, cleanup --kill-orphans, listed under the parent
 bash test/test_fleet.sh       # fleet launch (dry run + stub CLIs on a private tmux socket); run with FLEET_* unset
 bash test/test_roles.sh       # role files and launch wiring; run with FLEET_* unset
 bash test/test_launch_env.sh  # fleet launch --env, FLEET_STRIP_EXTRA, FLEET_PRELAUNCH_HOOK, env proof (issue #4)

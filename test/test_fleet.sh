@@ -16,6 +16,7 @@ export FLEET_OPENCODE_BIN=$HERE/stubs/opencode
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1  # issue #9: lanes here launch into a scratch fleet with no desks on purpose; desks tests opt back in
 export FLEET_CONFIG_DIR=$T/config  # issue #87: never read the host's mcp.json (direct MCP servers per role)
+export FLEET_STOP_WAIT=1  # the stub CLIs never exit on their own: a 1 s grace before TERM, as in test_restore.sh
 mkdir -p "$FLEET_STATE"
 # issue #100: lane wrappers (launch/<name>.sh) outlive the server's SIGHUP since v0.23.0, and the stub CLI under
 # each sleeps 300 s; left running, they fail the next run's resume checks. The helper is shared since #110.
@@ -209,7 +210,8 @@ t "a stopped name can launch again" "$FLEET" launch --no-proof --dir "$T" A prom
 
 # ---- (7) startup dialogs fail loud (proof path, dialog stub, no transcript ever appears)
 chmod +x "$HERE/stubs/claude-dialog"
-dlg() { FLEET_CLAUDE_BIN=$HERE/stubs/claude-dialog FLEET_CLAUDE_HOME=$FLEET_STATE/claude-home FLEET_PROOF_TIMEOUT=10 "$FLEET" launch --dir "$T" "$@" 2>&1; }
+dlg() { FLEET_CLAUDE_BIN=$HERE/stubs/claude-dialog FLEET_CLAUDE_HOME=$FLEET_STATE/claude-home FLEET_PROOF_TIMEOUT=${DLG_T:-10} "$FLEET" launch --dir "$T" "$@" 2>&1; }
+# DNOENV, DPLAIN and DRPLAIN can only end by waiting out the whole proof timeout, so they get a shorter one
 out=$(dlg DTRUST prompt "$T/prompt.txt"); rc=$?
 t "trust dialog: launch exits 1" test $rc -eq 1
 t "trust dialog: FAIL names the workspace-trust dialog" bash -c 'printf "%s" "$1" | grep -q "^FAIL .*workspace-trust dialog"' _ "$out" \
@@ -234,16 +236,16 @@ t "LSP dialog on resume: FAIL names it, (resume)" bash -c 'test "$2" -eq 1 && pr
 out=$(dlg DRQUOTEREG resume 00000000-0000-4000-8000-000000000006); rc=$?
 t "control: a resumed pane that only quotes the dialog strings launches OK" bash -c 'test "$2" -eq 0 && printf "%s" "$1" | grep -q "^OK DRQUOTEREG"' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"
-out=$(dlg DNOENV prompt "$T/prompt.txt"); rc=$?
+out=$(DLG_T=4 dlg DNOENV prompt "$T/prompt.txt"); rc=$?
 t "env check: a process really missing the skip var still fails after the retries" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "env check failed: CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"
-out=$(dlg DPLAIN prompt "$T/prompt.txt"); rc=$?
+out=$(DLG_T=4 dlg DPLAIN prompt "$T/prompt.txt"); rc=$?
 t "control: no dialog still fails (no transcript) but names neither dialog" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "transcript never appeared" && ! printf "%s" "$1" | grep -q "dialog"' _ "$out" "$rc"
 # resume (issue #8): the trust dialog fails loud like a fresh launch, and OK waits for Claude's sessions/<pid>.json
 out=$(dlg DRTRUST resume 00000000-0000-4000-8000-000000000003); rc=$?
 t "trust dialog on resume: launch exits 1" test $rc -eq 1
 t "trust dialog on resume: FAIL names the workspace-trust dialog, no OK" bash -c 'printf "%s" "$1" | grep -q "^FAIL .*workspace-trust dialog .*(resume)" && ! printf "%s" "$1" | grep -q "^OK "' _ "$out"
-out=$(dlg DRPLAIN resume 00000000-0000-4000-8000-000000000002); rc=$?
+out=$(DLG_T=4 dlg DRPLAIN resume 00000000-0000-4000-8000-000000000002); rc=$?
 t "resume that never registers sessions/<pid>.json FAILs, no OK" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "^FAIL .*never registered .*/sessions/[0-9]*\.json" && ! printf "%s" "$1" | grep -q "^OK "' _ "$out" "$rc"
 out=$(dlg DRREG resume 00000000-0000-4000-8000-000000000004); rc=$?
 t "control: resume with no dialog that registers launches OK" bash -c 'test "$2" -eq 0 && printf "%s" "$1" | grep -q "^OK DRREG"' _ "$out" "$rc"
