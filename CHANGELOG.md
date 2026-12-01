@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.28.2 (2026-11-30)
+
+The git-host sign-in step gets through GitHub's device flow in Vivaldi, DECIDE wakes for `fleet send` asks, a probe pick registers its probe, and the auth log takes corrections and wrong-account sign-ins.
 
 ### Fixed
 
@@ -16,6 +18,10 @@
 - Tests: `test/test_decisions.py` TaskGate adds the probe pick (row queued with the candidate's eid, one PROBE-REQUEST, no TASK, `launch-check` passes, an unregistered name still refused, same-repo second pick reuses the row), a yes on a repo candidate still forwards one TASK and starts no probe, and `repo_of` with controls; 3 of them fail on v0.28.1.
 - Fixes #119: WATCH's `TASK-CANDIDATE` lines sat unread in DECIDE's inbox, because `fleet send` never types into DECIDE's pane (#34) and the tmux notice it leaves only helps a human looking at tmux. Two fixes. (1) The doorbell: DECIDE's role file runs `fleet_mesh.py rewake` as a SessionStart and Stop hook with Claude Code's `asyncRewake`. It waits in the background while the desk is idle; when an ask lands it exits 2, and Claude Code starts a turn with `[fleet] DECIDE has N unread inbox message(s) ... Run peer_inbox`. No keys are typed. PROVEN on 2.1.332 in an interactive session with the real role file: a `fleet send WATCH DECIDE ...` started a turn, text half typed in the input box stayed there unsent, and the Stop hook re-armed a new waiter. Claude Code kills a hook at its timeout without a wake (also proven), so the waiter re-arms itself with one quiet wake a day. Self-sent lines and lines that reached DECIDE by native SendMessage never ring. A headless run (`claude -p`, entrypoint `sdk-*`) gets no waiter: one held `claude -p` with the decide role file open until it was killed. (2) The alarm: an ask unread for more than `FLEET_DECIDE_UNREAD_MIN` minutes (default 10) is a `WARN unread: ...` line in `fleet tick`, and ROUTE gets one `DECIDE-UNREAD` message per oldest ask, from a detached watcher every delivery to DECIDE starts, so it works even for a desk still on the old role file.
 - Tests: new `test/test_decide_doorbell.py` (17: rings with a reminder, no second ring for a rung line, quiet re-arm, self-sent and native lines never ring, the native grace, takeover by a newer waiter, no waiter for a headless run, fail open, the role file hooks and their command under sh, the stale limit and its setting, once-per-oldest ROUTE alert, the detached watch from deliver, `unread-tick` and the `fleet tick` line, each with a control); 16 of them fail on v0.28.1.
+- `fleet auth note A<n> --note N [--quote Q]` appends a `note` row to any ask, sign-in or push in the auth log, linked by `on` to the event it annotates. It changes no verdict and no open ask, takes no new id, and refuses secret-looking text like the rest of the engine. `fleet auth resolve` on an ask a sign-in already closed now logs its `--note` as a `note` row (with `closedBy`) instead of dropping it. (#121)
+- `fleet auth unexpected-push --signin A<n>` marks only that sign-in. Before, the default `--at` (now) also matched any sign-in that ended within the slack window, so a clean sign-in became an anomaly next to the named one. (#122)
+- `fleet auth wrong-account A<n> --note N` (AUTH or the human) records a sign-in that landed on the wrong account. Its verdict becomes `wrong-account`, which a later `confirm` cannot clear, and the lane it served is told not to use what it got. DECIDE gets no ANOMALY line, since no phone prompt was involved. (#122)
+- Tests: `test/test_restore.sh` checks that every launch path hands the CLI the kit as `--plugin-dir`: a fresh `desks up` and lane launch, `desks up --resume`, a reopen, and a reopen started by `fleet send` to a parked lane, plus that the kit root has no `.mcp.json`. A desk started before v0.28.1 keeps its broken cdp-toolkit through a resume and needs a restart. (#120)
 
 ## v0.28.1 (2026-11-30)
 
