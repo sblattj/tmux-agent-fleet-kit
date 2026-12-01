@@ -1,0 +1,1 @@
+{"ok": true, "api": 1, "hub": "fleet-ui", "kit": "0.29.0", "features": ["lanes", "transcript", "screen", "input", "keys", "calls", "answer", "auth", "tell"]}

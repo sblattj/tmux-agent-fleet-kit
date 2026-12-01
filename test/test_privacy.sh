@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # test_privacy.sh: the repo must carry no personal data. Any hit = FAIL, exit 1.
+# Build output (node_modules, dist, target: gitignored, never committed) is skipped.
 # FLEET_PRIVACY_TERMS: pipe-separated extra terms (person names, account handles, hostnames, private
 # tool names, machine-specific ports), default empty. Keep that list outside the repo.
 set -u
@@ -11,7 +12,7 @@ emdash=$(printf '\342\200\224')
 scan() { # label, fixed-string pattern (case-insensitive when $3 = i)
   local label=$1 pat=$2 ci=${3:-} hits flags=-rInF
   [ "$ci" = i ] && flags=-rInFi
-  hits=$(cd "$ROOT" && grep $flags --exclude-dir=.git --exclude=.git --exclude="$(basename "$self")" -e "$pat" . 2>/dev/null | grep -v "^\./$self:" || true)
+  hits=$(cd "$ROOT" && grep $flags --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=target --exclude=.git --exclude="$(basename "$self")" -e "$pat" . 2>/dev/null | grep -v "^\./$self:" || true)
   if [ -n "$hits" ]; then
     printf 'FAIL privacy: %s\n' "$label"
     printf '%s\n' "$hits" | sed 's/^/    /'

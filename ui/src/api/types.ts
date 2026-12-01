@@ -1,0 +1,199 @@
+// The TypeScript mirror of every shape in docs/ui/api-v1.md. The fixtures in test/fixtures/ui/api/*.json are
+// examples of these types; a contract change edits both, through the lead.
+
+/** GET /api/v1/health */
+export interface Health {
+  ok: boolean;
+  api: number;
+  hub: string;
+  kit: string;
+  features: string[];
+}
+
+export type DeskSlot = "auth" | "route" | "decide" | "watch" | "browse" | "learn";
+export type LaneStatus = "live" | "parked" | "gone";
+export type LaneActivity = "working" | "waiting" | "idle" | "unknown";
+export type LaneView = "chat" | "terminal";
+
+export interface Lane {
+  name: string;
+  role: string;
+  cli: string;
+  status: LaneStatus;
+  activity: LaneActivity;
+  unread: number;
+  pane: string | null;
+  view: LaneView;
+  sessionId: string | null;
+  /** home directory shown as ~ */
+  dir: string | null;
+  at: string;
+  /** newest timestamp in the lane's transcript */
+  lastAt: string | null;
+}
+
+/** GET /api/v1/lanes */
+export interface LanesState {
+  rev: string;
+  /** desk slot -> roster name filling it, or null */
+  desks: Record<DeskSlot, string | null>;
+  lanes: Lane[];
+}
+
+export interface Diff {
+  path: string;
+  /** null for Write (a new file) */
+  old: string | null;
+  new: string;
+}
+
+export type ToolStatus = "ok" | "error" | "running";
+
+export interface Tool {
+  name: string;
+  /** one line: file path, command, pattern or description */
+  summary: string;
+  input: Record<string, unknown>;
+  status: ToolStatus;
+  result?: string | null;
+  truncated?: boolean;
+  diffs: Diff[];
+}
+
+export type MessageRole = "user" | "assistant";
+export type MessageKind = "text" | "thinking" | "tool" | "notice";
+
+export interface Message {
+  id: string;
+  at: string;
+  role: MessageRole;
+  kind: MessageKind;
+  /** text, thinking and notice messages */
+  text?: string;
+  /** tool messages */
+  tool?: Tool;
+  truncated?: boolean;
+}
+
+/** A tool_result whose tool_use was in an earlier page. */
+export interface Patch {
+  id: string;
+  status: ToolStatus;
+  result: string | null;
+  truncated?: boolean;
+}
+
+/** GET /api/v1/lanes/<name>/transcript */
+export interface TranscriptPage {
+  lane: string;
+  sessionId: string | null;
+  source: string | null;
+  /** "<sessionId>:<byte offset>" */
+  cursor: string | null;
+  reset: boolean;
+  messages: Message[];
+  patches: Patch[];
+}
+
+/** GET /api/v1/lanes/<name>/screen */
+export interface Screen {
+  lane: string;
+  pane: string;
+  rev: string;
+  cols: number;
+  rows: number;
+  cursor: { x: number; y: number };
+  /** ANSI text from tmux capture-pane -e */
+  text: string;
+  at: string;
+}
+
+export interface CallOption {
+  letter: string;
+  text: string;
+  rec: boolean;
+  downside: string | null;
+}
+
+export interface Call {
+  id: string;
+  num: string;
+  from: string;
+  at: string;
+  question: string;
+  options: CallOption[];
+}
+
+/** GET /api/v1/calls */
+export interface CallsState {
+  rev: string;
+  decide: string | null;
+  calls: Call[];
+}
+
+export interface Banner {
+  id: string;
+  /** the number to match, drawn big */
+  match: string;
+  for: string;
+  what: string;
+  at: string;
+}
+
+export interface SignIn {
+  id: string;
+  for: string;
+  what: string;
+  at: string;
+}
+
+/** GET /api/v1/auth */
+export interface AuthState {
+  rev: string;
+  banner: Banner | null;
+  openAsks: number;
+  signin: SignIn | null;
+}
+
+/** POST /input, /keys, /tell, /calls/<id>/answer */
+export interface InputResult {
+  ok: boolean;
+  detail?: string;
+  /** /answer only: what was typed into DECIDE's pane */
+  typed?: string;
+}
+
+export type Key =
+  | "Enter" | "Escape" | "Tab" | "BSpace" | "Up" | "Down" | "Left" | "Right" | "PageUp" | "PageDown" | "Home"
+  | "End" | "C-c" | "C-d" | "C-l" | "C-u" | "C-r" | "Space"
+  | { literal: string };
+
+export type AnswerBody = { letter: string } | { text: string };
+
+/** Every 4xx/5xx body: {"error": "<code>", "detail": "<human sentence>"} */
+export interface ApiErrorBody {
+  error: string;
+  detail?: string;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly error: string;
+  readonly detail: string | undefined;
+
+  constructor(status: number, error: string, detail?: string) {
+    super(detail ? `${error}: ${detail}` : error);
+    this.name = "ApiError";
+    this.status = status;
+    this.error = error;
+    this.detail = detail;
+  }
+}
+
+/** One tab in the bar: the fixed CMD, MTR and LRN tabs, then one per worker lane. */
+export interface TabSpec {
+  id: string;
+  kind: "cmd" | "mtr" | "lrn" | "lane";
+  label: string;
+  lane?: string;
+}

@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Stub tmux for the fleet UI tests (docs/ui/fleet-ui-spec.md, "Test harness"). Never talks to a real tmux server.
+
+State: $FLEET_UI_TMUX_FIXTURE, a JSON map pane id -> {"lines": [...], "cols", "rows", "cursor": [x, y]}; this stub
+rewrites it as text lands in a pane. Every call is appended to $FLEET_UI_TMUX_LOG as one JSON line {"argv": [...]}.
+Handled: capture-pane, display-message -p, list-panes -a, list-clients, send-keys [-l], set-buffer, paste-buffer.
+Text typed or pasted is appended to the cursor row (the input box); Enter submits it: the row is moved up into the
+screen as "> <text>" and the box is emptied. A pane missing from the fixture answers like tmux: exit 1."""
+import json
+import os
+import sys
+
+
+def load():
+    with open(os.environ["FLEET_UI_TMUX_FIXTURE"], encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save(d):
+    p = os.environ["FLEET_UI_TMUX_FIXTURE"]
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(p + ".tmp", p)
+
+
+def bufdir():
+    return os.environ["FLEET_UI_TMUX_FIXTURE"] + ".buffers"
+
+
+def opt(args, flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+def type_text(pane, text):
+    x, y = pane["cursor"]
+    pane["lines"][y] = pane["lines"][y] + text
+    pane["cursor"] = [x + len(text), y]
+
+
+def enter(pane):
+    x, y = pane["cursor"]
+    row = pane["lines"][y]
+    prompt = row[:3] if row[1:2] in ("❯", "›", ">") else ""
+    typed = row[len(prompt):]
+    pane["lines"][y] = "> " + typed
+    pane["lines"].append(prompt)
+    pane["cursor"] = [len(prompt), y + 1]
+
+
+def fmt(f, pid, p):
+    vals = {"pane_id": pid, "cursor_x": str(p["cursor"][0]), "cursor_y": str(p["cursor"][1]), "pane_in_mode": "0",
+            "pane_width": str(p.get("cols", 100)), "pane_height": str(p.get("rows", 40)), "pane_dead": "0"}
+    for k, v in vals.items():
+        f = f.replace("#{%s}" % k, v)
+    return f
+
+
+def main(argv):
+    if argv[:1] == ["-L"]:
+        argv = argv[2:]
+    log = os.environ.get("FLEET_UI_TMUX_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"argv": argv}, ensure_ascii=False) + "\n")
+    if not argv:
+        return 1
+    cmd, args = argv[0], argv[1:]
+    d = load()
+    if cmd in ("list-panes",):
+        f = args[args.index("-F") + 1] if "-F" in args else "#{pane_id}"
+        sys.stdout.write("".join(fmt(f, pid, p) + "\n" for pid, p in d.items()))
+        return 0
+    if cmd == "list-clients":
+        return 0
+    if cmd == "set-buffer":
+        name = opt(args, "-b") or "default"
+        text = args[-1]
+        os.makedirs(bufdir(), exist_ok=True)
+        with open(os.path.join(bufdir(), name), "w", encoding="utf-8") as f:
+            f.write(text)
+        return 0
+    target = opt(args, "-t")
+    pane = d.get(target)
+    if pane is None:
+        sys.stderr.write("can't find pane: %s\n" % target)
+        return 1
+    if cmd in ("capture-pane", "capturep"):
+        sys.stdout.write("\n".join(pane["lines"]) + "\n")
+        return 0
+    if cmd in ("display-message", "display"):
+        sys.stdout.write(fmt(args[-1], target, pane) + "\n")
+        return 0
+    if cmd == "paste-buffer":
+        name = opt(args, "-b") or "default"
+        p = os.path.join(bufdir(), name)
+        with open(p, encoding="utf-8") as f:
+            type_text(pane, f.read())
+        if "-d" in args:
+            os.remove(p)
+        save(d)
+        return 0
+    if cmd == "send-keys":
+        rest, skip, literal = [], False, "-l" in args
+        for i, a in enumerate(args):
+            if skip:
+                skip = False
+                continue
+            if a == "-t":
+                skip = True
+                continue
+            if a in ("-l",):
+                continue
+            rest.append(a)
+        for k in rest:
+            if literal:
+                type_text(pane, k)
+            elif k == "Enter":
+                enter(pane)
+            elif k in ("C-a", "C-k", "C-u"):
+                x, y = pane["cursor"]
+                row = pane["lines"][y]
+                keep = row[:3] if row[1:2] in ("❯", "›", ">") else ""
+                pane["lines"][y] = keep
+                pane["cursor"] = [len(keep), y]
+        save(d)
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

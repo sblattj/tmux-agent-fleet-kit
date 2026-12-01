@@ -1,0 +1,3 @@
+{"at": "2026-11-30T19:20:00Z", "by": "demo-api", "event": "requested", "id": "A7", "what": "demo gh token expired"}
+{"at": "2026-11-30T19:21:00Z", "by": "AUTH", "event": "started", "id": "A7", "for": "demo-api", "what": "gh device login", "flow": "device"}
+{"at": "2026-11-30T19:21:30Z", "by": "AUTH", "event": "number-shown", "id": "A7", "for": "demo-api", "match": "54"}

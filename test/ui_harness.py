@@ -1,0 +1,143 @@
+"""Fleet UI test harness (docs/ui/fleet-ui-spec.md, "Test harness", refs #124).
+
+Every test gets a temp copy of test/fixtures/ui/state as FLEET_STATE, a temp copy of test/fixtures/ui/claude-projects
+as FLEET_UI_CLAUDE_PROJECTS, and the stub tmux (test/stubs/tmux-ui) first on PATH, reading a temp copy of
+test/fixtures/ui/tmux-panes.json. Every FLEET_*, TMUX* and CLAUDE_CODE_* variable is dropped, so a worker lane can run
+the human-only hub against the fixture and never against the live fleet.
+
+    class T(UiCase):                      # unittest.TestCase with self.env, self.state, self.projects, self.tmux_log
+        def test_x(self):
+            with self.hub() as h:         # lib/fleet_ui.py serve --port 0 on that env
+                code, body, headers = h.get("/api/v1/lanes")
+                code, body, headers = h.post("/api/v1/lanes/demo-api/input", {"text": "hi"})
+    ctx = self.ctx()                      # a fleet_ui_api.Ctx on the fixture, for calling a module function directly
+    self.panes() / self.tmux_calls()      # the stub's pane state and the tmux calls made so far
+"""
+import contextlib
+import http.client
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LIB = os.path.join(ROOT, "lib")
+FIX = os.path.join(ROOT, "test", "fixtures", "ui")
+STUB = os.path.join(ROOT, "test", "stubs", "tmux-ui")
+if LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
+
+def clean_env(extra=None):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("FLEET_") and not k.startswith("TMUX") and not k.startswith("CLAUDE_CODE_")
+           and k != "CLAUDECODE"}
+    env.update(extra or {})
+    return env
+
+
+class Hub(object):
+    def __init__(self, env, state):
+        self.env, self.state = env, state
+
+    def __enter__(self):
+        self.proc = subprocess.Popen([sys.executable, os.path.join(LIB, "fleet_ui.py"), "serve", "--port", "0"],
+                                     env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        urlfile = os.path.join(self.state, "ui.url")
+        end = time.time() + 10
+        while time.time() < end and not os.path.exists(urlfile):
+            if self.proc.poll() is not None:
+                raise RuntimeError("hub exited: %s" % self.proc.stderr.read().decode())
+            time.sleep(0.05)
+        with open(urlfile) as f:
+            url = f.read().strip()
+        import urllib.parse
+        u = urllib.parse.urlsplit(url)
+        self.host, self.port = u.hostname, u.port
+        self.token = urllib.parse.parse_qs(u.query)["t"][0]
+        self.url = url
+        return self
+
+    def __exit__(self, *a):
+        self.proc.terminate()
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        self.proc.stdout.close()
+        self.proc.stderr.close()
+
+    def request(self, method, path, body=None, headers=None, token=True):
+        c = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        h = {"Host": "%s:%d" % (self.host, self.port)}
+        if token:
+            h["X-Fleet-Token"] = self.token
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            h["Content-Type"] = "application/json"
+        h.update(headers or {})
+        c.request(method, path, body=data, headers=h)
+        r = c.getresponse()
+        raw = r.read()
+        c.close()
+        ctype = r.getheader("Content-Type") or ""
+        out = json.loads(raw.decode("utf-8")) if raw and ctype.startswith("application/json") else raw
+        return r.status, out, dict(r.getheaders())
+
+    def get(self, path, **kw):
+        return self.request("GET", path, **kw)
+
+    def post(self, path, body, **kw):
+        return self.request("POST", path, body=body, **kw)
+
+
+class UiCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fleet-ui-test-")
+        self.state = os.path.join(self.tmp, "state")
+        self.projects = os.path.join(self.tmp, "claude-projects")
+        shutil.copytree(os.path.join(FIX, "state"), self.state)
+        shutil.copytree(os.path.join(FIX, "claude-projects"), self.projects)
+        self.panes_file = os.path.join(self.tmp, "tmux-panes.json")
+        shutil.copy(os.path.join(FIX, "tmux-panes.json"), self.panes_file)
+        self.tmux_log = os.path.join(self.tmp, "tmux.log")
+        self.env = clean_env({"FLEET_STATE": self.state, "FLEET_UI_CLAUDE_PROJECTS": self.projects,
+                              "FLEET_UI_TMUX_FIXTURE": self.panes_file, "FLEET_UI_TMUX_LOG": self.tmux_log,
+                              "FLEET_WAKE_QUIET": "0", "FLEET_OPEN_CMD": "true", "HOME": self.tmp,
+                              "PATH": STUB + os.pathsep + os.environ.get("PATH", "")})
+        self._saved = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(self.env)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._saved)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def hub(self):
+        return Hub(self.env, self.state)
+
+    def ctx(self):
+        import fleet_ui_api
+        return fleet_ui_api.Ctx(self.state, self.projects)
+
+    def panes(self):
+        with open(self.panes_file, encoding="utf-8") as f:
+            return json.load(f)
+
+    def tmux_calls(self):
+        if not os.path.exists(self.tmux_log):
+            return []
+        with open(self.tmux_log, encoding="utf-8") as f:
+            return [json.loads(ln)["argv"] for ln in f if ln.strip()]
+
+
+def example(name):
+    """A contract example response, test/fixtures/ui/api/<name>.json."""
+    with open(os.path.join(FIX, "api", name + ".json"), encoding="utf-8") as f:
+        return json.load(f)
