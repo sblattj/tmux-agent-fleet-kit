@@ -22,6 +22,7 @@
 #                                                       viewer can see it, block art otherwise (mosh), always a text line;
 #                                                       FLEET_GFX=auto|kitty|symbols|text; never sets a tmux option (bin/fleet-show)
 #   fleet auto on|off|status [watch|learn|all] [--for D]   WATCH/LEARN automated ticks (lib/fleet_auto.py, #142)
+#   fleet roles show|get|check|path                     the box's per-role settings, roles.toml (lib/fleet_roles.py, #143)
 #   fleet desks status   each desk live/down + WATCH/LEARN auto (any role)
 #   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--no-proof] [--dry-run]
 #                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
@@ -1413,6 +1414,7 @@ case $sub in
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
   desks) [ "${1:-}" = status ] || role_guard desks; exec bash "$BINDIR/fleet-desks" "$@" ;;
   auto) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_auto.py" "$@" ;;  # issue #142: WATCH/LEARN automation on|off|status [--for D]
+  roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check
   watch|learn|probe|auth) # desk engines (docs/design/four-desks.md sections 2.5, 3, 4; docs/design/auth-desk.md)
     [ -f "$BINDIR/fleet-$sub" ] || die "fleet-$sub missing"
     exec bash "$BINDIR/fleet-$sub" "$@" ;;

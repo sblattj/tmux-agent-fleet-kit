@@ -84,6 +84,8 @@ def save_times(new):
 def clean_env():
     env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k not in ("TMUX", "TMUX_PANE")}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # issue #143: never read the box's own roles.toml (a test that wants one sets FLEET_ROLES_FILE)
+    env["FLEET_ROLES_FILE"] = os.path.join(tempfile.gettempdir(), "tafk-tests-no-roles", "roles.toml")
     return env
 
 
