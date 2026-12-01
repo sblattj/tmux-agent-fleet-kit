@@ -515,6 +515,23 @@ fc_install_codex_roles() {
   if [ "$found" = 0 ]; then fc_say "no role profiles found in $FC_ROLES_DIR (roles/*.codex.toml); skipping"; fi
 }
 
+# Write $CODEX_HOME/rules/fleet-outbox.rules from roles/codex-outbox-deny.rules (issue #175): codex profiles carry no
+# deny list, so a codex execpolicy rule forbids `fleet|tafk outbox approve|send`. host_executable() lines name the
+# kit's bin/fleet and bin/tafk (checkout and $FC_PREFIX/bin links), so an absolute path to either matches too. The
+# rule is global to this CODEX_HOME (codex has no per-profile rules), which is why a codex OUTBOX lane is refused.
+fc_install_codex_outbox_rules() {
+  local home=${CODEX_HOME:-$HOME/.codex} src=$FC_ROLES_DIR/codex-outbox-deny.rules t b
+  if [ ! -f "$src" ]; then fc_say "no codex outbox rules in $FC_ROLES_DIR (codex-outbox-deny.rules); skipping"; return 0; fi
+  fc_mktemp; t=$FC_TMP
+  {
+    cat "$src"
+    for b in fleet tafk; do
+      printf 'host_executable(name = "%s", paths = ["%s", "%s"])\n' "$b" "$FC_REPO/bin/$b" "$FC_PREFIX/bin/$b"
+    done
+  } > "$t"
+  fc_commit "$t" "$home/rules/fleet-outbox.rules" "codex execpolicy rules fleet-outbox (outbox approve/send)"
+}
+
 # fc_codex_add_rules <profile.toml>: issue #94, lanes scope. Append the rendered rules to the profile's
 # developer_instructions (a TOML multi-line basic string), in place. A launch-time -c developer_instructions= would
 # replace the profile's text, so the rules live in the profile. Backslashes and triple quotes are escaped.

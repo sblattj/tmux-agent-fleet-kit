@@ -5,6 +5,7 @@
 #   - makes sure FLEET_NAME is forwarded to the server (env_vars = ["FLEET_NAME"] in $CODEX_HOME/config.toml)
 #   - writes ${CODEX_HOME:-~/.codex}/fleet-<role>.config.toml from roles/<role>.codex.toml (prints
 #     `no role profiles found` when none exist); FLEET_ROLES_DIR overrides the roles directory
+#   - writes ${CODEX_HOME:-~/.codex}/rules/fleet-outbox.rules (issue #175: forbids outbox approve/send in codex sessions)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli codex`)  --prefix DIR (default $HOME/.local)  --trust DIR
 #   --trust  append [projects."DIR"] trust_level = "trusted" to $CODEX_HOME/config.toml (Codex asks otherwise)
@@ -15,7 +16,7 @@ set -eu
 while [ $# -gt 0 ]; do
   if fc_common_flag "$@"; then shift "$FC_SHIFT"; continue; fi
   case $1 in
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -33,6 +34,7 @@ else
   fc_upsert_rules "$CXH/AGENTS.md"  # Codex has no include: the rendered rules are merged into the block
 fi
 fc_install_codex_roles
+fc_install_codex_outbox_rules
 
 add_cmd="$CODEX_BIN mcp add fleet --env FLEET_STATE=$STATE -- python3 $FC_REPO/lib/fleet_mesh.py serve"
 if command -v "$CODEX_BIN" >/dev/null 2>&1; then

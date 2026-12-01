@@ -15,6 +15,7 @@ count() { local n; n=$(grep -F -c -- "$1" "$2" 2>/dev/null || true); printf '%s'
 nfiles() { find "$1" -mindepth 1 2>/dev/null | wc -l | tr -d ' '; }
 
 command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required for this test"; exit 1; }
+REAL_CODEX=$(command -v codex 2>/dev/null || true)  # before the stubs: the real codex checks the #175 rules file
 
 # ---- stubs: log argv, fake just enough state
 stubs=$tmp/stubs; mkdir -p "$stubs"
@@ -166,6 +167,25 @@ eq "codex: trust header once" "$(count "[projects.\"$projreal\"]" "$cfg")" 1
 check "codex: trust_level trusted written" grep -q 'trust_level = "trusted"' "$cfg"
 eq "codex: bin/fleet symlink" "$(readlink "$h/.local/bin/fleet")" "$ROOT/bin/fleet"
 eq "codex: bin/tafk symlink (fleet under a second name)" "$(readlink "$h/.local/bin/tafk")" "$ROOT/bin/tafk"
+# issue #175: codex profiles have no deny list; an execpolicy rule in $CODEX_HOME/rules fences outbox approve/send
+xr=$h/.codex/rules/fleet-outbox.rules
+check "#175 codex: rules/fleet-outbox.rules written" test -f "$xr"
+check "#175 codex: the rules name the kit's bin/fleet and the prefix link as host executables" grep -qF "host_executable(name = \"fleet\", paths = [\"$ROOT/bin/fleet\", \"$h/.local/bin/fleet\"])" "$xr"
+check "#175 codex: the rules name bin/tafk too" grep -qF "host_executable(name = \"tafk\", paths = [\"$ROOT/bin/tafk\", \"$h/.local/bin/tafk\"])" "$xr"
+if [ -n "$REAL_CODEX" ]; then # the real codex parses the file and gives the decision a lane's tool call would get
+  xdec() { "$REAL_CODEX" execpolicy check --resolve-host-executables -r "$xr" -- "$@" 2>/dev/null | jq -r '.decision // "none"'; }
+  for v in approve send; do
+    eq "#175 codex execpolicy: fleet outbox $v is forbidden" "$(xdec fleet outbox "$v" m1)" forbidden
+    eq "#175 codex execpolicy: tafk outbox $v is forbidden" "$(xdec tafk outbox "$v" m1)" forbidden
+    eq "#175 codex execpolicy: $ROOT/bin/fleet outbox $v is forbidden" "$(xdec "$ROOT/bin/fleet" outbox "$v" m1)" forbidden
+    eq "#175 codex execpolicy: the prefix bin/tafk outbox $v is forbidden" "$(xdec "$h/.local/bin/tafk" outbox "$v" m1)" forbidden
+  done
+  eq "#175 codex execpolicy control: fleet outbox add is not matched" "$(xdec fleet outbox add m1 --chat c)" none
+  eq "#175 codex execpolicy control: fleet outbox ls is not matched" "$(xdec fleet outbox ls)" none
+  eq "#175 codex execpolicy control: fleet send (peer message) is not matched" "$(xdec fleet send ROUTE hi)" none
+else
+  echo "SKIP #175 codex execpolicy checks (no codex on PATH)"
+fi
 before=$(cksum < "$cfg")
 inst "$h" codex.sh --trust "$proj" --prefix "$h/.local" >/dev/null 2>&1; rc=$?
 eq "codex.sh second run exits 0" "$rc" 0

@@ -38,6 +38,14 @@ Sending is off unless every one of these holds; each refusal names the missing p
    are refused for both `approve` and `send`.
    A second layer (#163): every role but OUTBOX denies `fleet outbox approve` and `fleet outbox send` (and the `tafk`
    twins) in its guard, kiro, opencode and agy role files, so a lane is stopped before the CLI runs at all.
+   Codex (#175): codex profiles have no deny list and codex loads execpolicy rules per `CODEX_HOME`, not per profile, so
+   `install/codex.sh` writes `$CODEX_HOME/rules/fleet-outbox.rules`, which forbids both verbs (and the `tafk` twins,
+   absolute paths to the kit's `bin/fleet` and `bin/tafk` included) in every codex session; a forbidden match beats any
+   allow, so OUTBOX cannot run on codex while it is installed and `fleet launch` refuses a codex OUTBOX lane. PROVEN on
+   codex-cli 0.166.0 under `--dangerously-bypass-approvals-and-sandbox`: the plain command, `cd x && ...` and an
+   absolute path are refused; a nested `bash -lc '...'` and an `env ...` prefix are not. For those, the CLI check fails
+   closed: an empty `FLEET_ROLE` with `CODEX_THREAD_ID` or `CODEX_SESSION_ID` set (codex sets both in every shell it
+   spawns) is a codex lane that dropped its role, not the human's shell, and is refused.
 3. An approval exists for this message: `fleet outbox approve ID --words "<the human's words>"`, recorded only from the
    human's own typed answer. The words must hold the word `send` (`resend`, `stage it` and the like are refused). The
    approval is bound to the message's current sha256 and is single use.
