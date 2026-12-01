@@ -123,6 +123,30 @@ def _parse_lines(path):
     return out
 
 
+def _parse_lines_locked(path):
+    """_parse_lines under a shared flock on the file itself. For a store that a writer truncates and rewrites in
+    place under LOCK_EX (fleet_side, fleet_probe _flock_rw): an unlocked read can land between the truncate and the
+    write and see no rows at all."""
+    try:
+        f = open(path)
+    except FileNotFoundError:
+        return []
+    with f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+        try:
+            text = f.read()
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    out = []
+    for ln in text.split("\n"):
+        if ln.strip():
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                continue
+    return out
+
+
 def load_roster():
     try:
         with open(os.path.join(state_dir(), "roster.json")) as f:

@@ -156,6 +156,37 @@ class SideTest(unittest.TestCase):
             else:
                 os.environ["FLEET_STATE"] = old
 
+    def test_reads_never_lose_rows_while_a_writer_rewrites_the_store(self):
+        # Writers truncate and rewrite sides.jsonl in place under LOCK_EX; an unlocked read in between saw no rows,
+        # and a watcher took its run for gone and never told the parent. Before the fix about 1 read in 3 lost it.
+        old = os.environ.get("FLEET_STATE")
+        os.environ["FLEET_STATE"] = self.state
+        try:
+            import fleet_side as side
+            ids = [side.start(parent="L", host="codex", pid=self.child.pid, bound="5m")["id"] for _ in range(20)]
+            code = ("import sys, time\nsys.path.insert(0, sys.argv[1])\nimport fleet_side as side\n"
+                    "ids = sys.argv[2:]\nend = time.time() + 2\ni = 0\n"
+                    "while time.time() < end:\n"
+                    "    side.update(ids[i % len(ids)], lambda r: dict(r, n=r.get('n', 0) + 1))\n    i += 1\n"
+                    "print(i)\n")
+            w = subprocess.Popen([sys.executable, "-c", code, os.path.join(ROOT, "lib")] + ids, env=self.env,
+                                 stdout=subprocess.PIPE, text=True)
+            reads = lost = 0
+            while w.poll() is None:
+                reads += 1
+                if side.get(ids[10]) is None or len(side.rows(parent="L")) != 20:
+                    lost += 1
+            writes = int(w.stdout.read().strip() or 0)
+            self.assertEqual(w.returncode, 0)
+            self.assertGreater(writes, 100, "the writer must really rewrite the store while we read")
+            self.assertGreater(reads, 100)
+            self.assertEqual(lost, 0, "%d of %d reads lost rows during %d rewrites" % (lost, reads, writes))
+        finally:
+            if old is None:
+                os.environ.pop("FLEET_STATE", None)
+            else:
+                os.environ["FLEET_STATE"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

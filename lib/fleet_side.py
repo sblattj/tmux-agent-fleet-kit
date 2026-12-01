@@ -179,7 +179,7 @@ def end(id, status="done", exit=None):
 
 
 def rows(parent=None):
-    out = mesh._parse_lines(path())
+    out = mesh._parse_lines_locked(path())  # the writer rewrites in place; see _parse_lines_locked
     return [r for r in out if parent is None or r.get("parent") == parent]
 
 

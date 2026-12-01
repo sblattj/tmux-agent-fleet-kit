@@ -199,7 +199,7 @@ def _json_rw(path, fn):
 
 
 def rows():
-    return mesh._parse_lines(paths()["rows"])
+    return mesh._parse_lines_locked(paths()["rows"])  # _flock_rw rewrites in place; an unlocked read can see none
 
 
 def row(pid):
