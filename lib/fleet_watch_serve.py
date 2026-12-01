@@ -210,19 +210,21 @@ def serve(port, bind, open_page, out=sys.stdout):
     url = "http://%s:%d/?t=%s" % ("[::1]" if bind == "::1" else "127.0.0.1", real_port, token)
     urlfile = os.path.join(state, URL_FILE)
     os.makedirs(state, exist_ok=True)
-    fd = os.open(urlfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(url + "\n")
-    out.write("WATCH UI: %s\n" % url)
-    out.flush()
-    if open_page:
-        opener = os.environ.get("FLEET_OPEN_CMD") or ("open -g" if sys.platform == "darwin" else "xdg-open")
-        subprocess.Popen(shlex.split(opener) + [url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _term(signum, frame):  # SIGTERM (kill, tmux kill-pane) cleans up like Ctrl-C: the URL file goes away
         raise KeyboardInterrupt
+    # installed before the URL file is written and announced: a TERM sent as soon as the URL shows up must still
+    # remove the file
     signal.signal(signal.SIGTERM, _term)
     try:
+        fd = os.open(urlfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(url + "\n")
+        out.write("WATCH UI: %s\n" % url)
+        out.flush()
+        if open_page:
+            opener = os.environ.get("FLEET_OPEN_CMD") or ("open -g" if sys.platform == "darwin" else "xdg-open")
+            subprocess.Popen(shlex.split(opener) + [url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         srv.serve_forever()
     except KeyboardInterrupt:
         pass

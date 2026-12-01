@@ -560,6 +560,9 @@ class CliTest(Base):
         self.outputs.append(ps.stdout)
         d = self.fdir()
         self.assertTrue(wait_for(lambda: self.status(d) == "ok"), self.log(d))
+        # "ok" is written on the sessions list, before the first session read skips the backlog: a line added before
+        # that read is backlog. Wait for the read, so the new line comes after it.
+        self.assertTrue(wait_for(lambda: s.served.get("20261126T100000", 0) >= 1), self.log(d))
         s.add("20261126T100000", "a line mirrored through the side run", name="Ann_Example")
         self.assertTrue(wait_for(lambda: len(self.utts(d)) == 1), self.rows(d))
         again = self.fleet("feed", "start", s.url, "--token-file", self.tokfile, "--name", "call")

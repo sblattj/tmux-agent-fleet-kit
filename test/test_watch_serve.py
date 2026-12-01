@@ -269,7 +269,7 @@ class TestServer(Base):
         with open(p) as f:
             self.assertIn(self.s.token, f.read())
         self.s.stop()
-        self.assertFalse(os.path.exists(p), "SIGTERM removes the URL file")
+        self.assertFalse(os.path.exists(p), "SIGTERM removes the URL file (server rc=%s)" % self.s.p.returncode)
 
     def test_port_in_use_is_a_one_line_error(self):
         p = run_serve(self, "--port", str(self.s.port))
