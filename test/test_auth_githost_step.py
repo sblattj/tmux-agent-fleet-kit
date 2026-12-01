@@ -826,12 +826,18 @@ class StepCase(unittest.TestCase):
         err = io.StringIO()
         try:
             tab = FakeTab(self.srv)
-            with mock.patch.object(sys, "stderr", err):
+            with mock.patch.object(sys, "stderr", err), \
+                    mock.patch.object(S.time, "strftime", return_value="2026-12-01T15:42:42"):
                 self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
         finally:
             os.environ.pop("FLEET_AUTH_GITHOST_TRACE", None)
         with open(out) as fh:
-            text = fh.read()
+            rows = [json.loads(line) for line in fh]
+        # The clock is pinned to :42 so a stray match on the row's own timestamp fails every run, not 1 in 30.
+        # Check the stamp is only a stamp, then look for the number everywhere else in the row.
+        for row in rows:
+            self.assertRegex(row.pop("at"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$")
+        text = json.dumps(rows)
         self.assertIn("mobile", text)  # the page was traced
         self.assertNotRegex(text, r"\b42\b")
         self.assertNotRegex(err.getvalue(), r"\b42\b")
