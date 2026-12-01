@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.47.3 (2026-12-01)
+
+### Changed
+
+- Problem probes now search only repos the human accepted. The candidate list is the accepted list (`watch/accepted-repos.json`, default account first, plus literal `"repos": [...]` lists in `watch.json`), read again at each problem so an accept or drop applies at once. `probe.problemRepos` in `listener.json` now only narrows that list and never adds an unaccepted repo; `probe.aliases.default` adds nothing to problem candidates. A private account's repos are left out, so their names never reach a PROBE-REQUEST, probe row or brief. With nothing accepted, no problem probe runs (noted as "no accepted repo to search"), and `fleet watch repos accepted` says problem probes are idle. Upgrading: a setup that set `problemRepos` or `aliases.default` but accepted nothing now runs no problem probes until repos are accepted. (#181)
+- `fleet probe start ... --problem` from the WATCH role drops unaccepted candidates and refuses with `NOT ACCEPTED` (exit 3) when none is left. DECIDE's own starts are unchanged. (#181)
+- Restart needed: WATCH's `fleet probe hear`, `fleet listen`, and the WATCH desk for its role text. Until then the old code keeps probing `problemRepos`. (#181)
+
 ## v0.47.2 (2026-12-01)
 
 ### Fixed
