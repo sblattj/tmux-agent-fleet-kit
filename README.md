@@ -387,6 +387,27 @@ ROUTE keeps the fleet small by parking lanes that are finished and bringing them
 - **Restore** (`fleet restore`, `tafk restore`) brings a fleet back after a mass death, such as every lane SIGTERMed at once by one bad `pkill`. In order, it: (1) writes the handoff of each dead desk whose `handoff/NAME.md` is missing or older than its Claude transcript; (2) runs `fleet desks up --resume --handoff $FLEET_STATE/handoff` with the cli and dir from ROUTE's roster row, so each desk resumes its own session id and keeps its own model; a desk with no session left to resume starts a new one on its handoff; (3) parks (`--no-compact`) and reopens each worker whose status is live, whose goal is active and whose pane is dead, so it resumes its own session id. Parked, done, achieved, stopped and live lanes are left alone, and so are desks a `roles.toml` leaves out or has idle-parked. A live pane whose recorded CLI pid is gone (a restarted tmux server hands out old pane ids again) is reported, never touched. Each lane line in the plan carries its last `fleet.log` line, so you can see how it ended: `wrapper got SIGTERM`, `wrapper got SIGHUP`, `exited rc=`, `stopped` or `parked`. `--dry-run` prints the plan and writes nothing. The command is safe to rerun: a roster `restorePending` marker lets a rerun finish a lane that was parked but not reopened. It ends with `fleet ls` and exits nonzero when anything was left undone. Only ROUTE (or the human) runs it.
 - **Forget** (`fleet forget NAME`) archives one roster row with its inbox and cursor under `$FLEET_STATE/archive/forgotten/` and drops it, for a lane that is gone for good (a retired desk such as ORCHESTRATOR or DECISIONS, which `fleet tick` marks `forget` once its pane is dead). It refuses a lane whose pane is alive unless `--force`.
 
+## Who opened this PR
+
+`fleet who-opened` traces a PR to the lane session and transcript behind it, from a private ledger on this box
+(`$FLEET_STATE/pr-ledger.jsonl`, mode 0600, never pushed), so no session id has to go into a public commit or PR
+(issue #213):
+
+```bash
+fleet who-opened acme/widgets#42         # or the PR URL
+# acme/widgets#42  https://github.com/acme/widgets/pull/42
+# opened by: lane fix-42 (claude)  session 1111...  [hook 2026-01-02T03:04:05Z]
+#   transcript: ~/.claude/projects/<project>/1111....jsonl
+fleet pr-ledger backfill                 # read Claude Code's pr-link transcript records now (fleet tick does it daily)
+fleet pr-ledger record https://github.com/acme/widgets/pull/43   # from a codex, opencode, kiro or agy lane
+```
+
+- Claude lanes record a row on `gh pr create` (or `glab mr create`) through the role PostToolUse Bash hook. A lane picks
+  up the hook on its next launch or reopen.
+- Codex, OpenCode, Kiro and agy lanes have no hook: run `fleet pr-ledger record URL` after opening a PR.
+- The backfill covers every Claude Code session on the box, lane or not, from its `pr-link` transcript records. Claude
+  Code writes one whenever a session links a PR, so a backfill row reads "linked by"; a hook row ranks above it.
+
 ## PR loops
 
 `fleet pr-loop` keeps each PR that waits on you moving in its own standing goal lane (issue #115). A sweep reads PR

@@ -872,9 +872,26 @@ def bundle_lines(fs):
         return ["WARN bundle check: %s" % e]
 
 
+def pr_ledger_tick(args):
+    """Issue #213: the PR ledger's daily backfill (lib/fleet_pr_ledger.py tick), outside the roles.toml gate. Bounded by
+    FLEET_PR_LEDGER_BUDGET; a line only on news (stderr under --json); --no-hooks skips it. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or "--no-hooks" in args:
+        return
+    try:
+        budget = float(os.environ.get("FLEET_PR_LEDGER_BUDGET") or 20)
+        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_pr_ledger.py"), "tick"], capture_output=True,
+                             text=True, timeout=budget + 30)
+        for ln in (out.stdout + out.stderr).splitlines():
+            print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN pr-ledger tick: %s" % e, file=sys.stderr)
+
+
 def cmd_tick(args):
     cmd_tick_table(args)
     tick_hooks(args)
+    pr_ledger_tick(args)
 
 
 def cmd_tick_table(args):

@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# test_pr_ledger.sh: issue #213, the private PR ledger and `fleet who-opened`.
+# A scratch FLEET_STATE and a fake Claude projects dir (made-up repos, lanes and session ids only):
+# - backfill reads a pr-link record from a fake transcript, adds one row, and who-opened finds it (lane, session, transcript)
+# - the role PostToolUse Bash hook, run with the exact command string from roles/worker.claude.json, records a row from
+#   a stubbed `gh pr create`; a hook row outranks a backfill row for the same PR
+# - incremental scan, the daily tick floor, manual record for a no-hook CLI, ledger mode 0600, not-found exit 1
+set -u
+SRC=$(cd "$(dirname "$0")/.." && pwd -P)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-pr-ledger.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
+trap 'rm -rf "$tmp"' EXIT
+fails=0
+pass() { printf 'PASS %s\n' "$1"; }
+fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
+eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (want '$3' got '$2')"; fi; }
+has() { case $2 in *"$3"*) pass "$1" ;; *) fail "$1 (no '$3' in: $(printf '%s' "$2" | head -5))" ;; esac; }
+hasnt() { case $2 in *"$3"*) fail "$1 (found '$3')" ;; *) pass "$1" ;; esac; }
+command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required"; exit 1; }
+F=$SRC/bin/fleet
+export HOME=$tmp/home FLEET_STATE=$tmp/state FLEET_CLAUDE_PROJECTS=$tmp/projects
+unset FLEET_NAME FLEET_MESH CLAUDE_CONFIG_DIR FLEET_PR_LEDGER FLEET_PR_LEDGER_EVERY FLEET_NOW
+mkdir -p "$HOME" "$FLEET_STATE" "$FLEET_CLAUDE_PROJECTS/-tmp-acme"
+L=$FLEET_STATE/pr-ledger.jsonl
+S1=11111111-2222-4333-8444-555555555555
+S2=22222222-3333-4444-8555-666666666666
+S3=33333333-4444-4555-8666-777777777777
+T1=$FLEET_CLAUDE_PROJECTS/-tmp-acme/$S1.jsonl
+printf '{"demo-lane":{"name":"demo-lane","cli":"claude","role":"worker","session_id":"%s"},"cx-lane":{"name":"cx-lane","cli":"codex","role":"worker","session_id":"%s"}}\n' "$S1" "$S3" > "$FLEET_STATE/roster.json"
+prlink() { printf '{"type":"pr-link","sessionId":"%s","prNumber":%s,"prUrl":"https://github.com/%s/pull/%s","prRepository":"%s","timestamp":"%s"}\n' "$1" "$3" "$2" "$3" "$2" "$4"; }
+{
+  printf '{"type":"user","sessionId":"%s","message":{"role":"user","content":"open the PR"}}\n' "$S1"
+  prlink "$S1" acme/widgets 42 2026-01-02T03:04:05.000Z
+  prlink "$S1" acme/widgets 42 2026-01-02T03:09:00.000Z
+} > "$T1"
+
+# ---- backfill + who-opened (the issue's acceptance case)
+out=$("$F" pr-ledger backfill 2>&1); r=$?
+eq "backfill exits 0" "$r" 0
+has "backfill adds one row" "$out" "1 new row(s)"
+eq "ledger has one row" "$(wc -l < "$L" | tr -d ' ')" 1
+eq "ledger row: lane from the roster" "$(jq -r .lane "$L")" demo-lane
+eq "ledger row: earliest timestamp" "$(jq -r .at "$L")" 2026-01-02T03:04:05.000Z
+eq "ledger row: source backfill" "$(jq -r .source "$L")" backfill
+eq "ledger is mode 600" "$(stat -f %Lp "$L" 2>/dev/null || stat -c %a "$L")" 600
+out=$("$F" who-opened acme/widgets#42); r=$?
+eq "who-opened owner/repo#N exits 0" "$r" 0
+has "who-opened prints the lane" "$out" "lane demo-lane (claude)"
+has "who-opened prints the session id" "$out" "session $S1"
+has "who-opened prints the transcript path" "$out" "transcript: $T1"
+out=$("$F" who-opened https://GitHub.com/Acme/Widgets/pull/42/files)
+has "who-opened takes a PR URL (any case, /files tail)" "$out" "session $S1"
+eq "who-opened --json: one row" "$("$F" who-opened acme/widgets#42 --json | jq -r '.[0].session_id')" "$S1"
+
+# ---- incremental: nothing new, then a new link from another session (not a lane) shows as also linked
+out=$("$F" pr-ledger backfill)
+has "second backfill: no new rows" "$out" "0 new row(s), 0 of 1"
+mkdir -p "$FLEET_CLAUDE_PROJECTS/-tmp-other"
+prlink "$S2" acme/widgets 42 2026-01-03T00:00:00.000Z > "$FLEET_CLAUDE_PROJECTS/-tmp-other/$S2.jsonl"
+printf 'partial line with no newline "type":"pr-link"' >> "$T1"
+out=$("$F" pr-ledger backfill)
+has "third backfill: the new session's row" "$out" "1 new row(s)"
+out=$("$F" who-opened acme/widgets#42)
+has "earliest link stays first" "$(printf '%s\n' "$out" | sed -n 2p)" "session $S1"
+has "the later session is also linked" "$out" "also linked: lane - (claude)  session $S2"
+
+# ---- the hook: exact role-file command, stubbed gh pr create
+HOOKCMD=$(jq -r '.hooks.PostToolUse[] | select(.matcher == "Bash") | .hooks[0].command' "$SRC/roles/worker.claude.json")
+has "worker role file has the Bash PostToolUse hook" "$HOOKCMD" "fleet_pr_ledger.py\" hook"
+for role in auth browse decide learn listen outbox route watch; do
+  eq "role $role has the same hook" "$(jq -r '.hooks.PostToolUse[] | select(.matcher == "Bash") | .hooks[0].command' "$SRC/roles/$role.claude.json")" "$HOOKCMD"
+done
+mkdir -p "$tmp/bin"
+printf '#!/bin/sh\n[ "$1 $2" = "pr create" ] && { echo "Creating pull request for feature/x into main in acme/gadgets"; echo; echo "https://github.com/acme/gadgets/pull/5"; }\n' > "$tmp/bin/gh"
+chmod +x "$tmp/bin/gh"
+GHCMD='export GH_TOKEN=x; gh pr create --fill --title "t"'
+ghout=$(PATH="$tmp/bin:$PATH" sh -c "$GHCMD")
+hookjson() { jq -cn --arg c "$1" --arg o "$2" --arg s "$S2" --arg t "$tmp/projects/-tmp-other/$S2.jsonl" \
+  '{hook_event_name:"PostToolUse",session_id:$s,transcript_path:$t,tool_name:"Bash",tool_input:{command:$c},tool_response:{stdout:$o,stderr:"",interrupted:false,isImage:false}}'; }
+rolehook() { FLEET_MESH=$SRC/lib/fleet_mesh.py FLEET_NAME=hook-lane sh -c "$HOOKCMD"; }
+out=$(hookjson "$GHCMD" "$ghout" | rolehook 2>&1); r=$?
+eq "hook exits 0" "$r" 0
+eq "hook prints nothing" "$out" ""
+row=$(jq -c 'select(.repo == "acme/gadgets")' "$L")
+eq "hook row: lane from FLEET_NAME" "$(printf '%s' "$row" | jq -r .lane)" hook-lane
+eq "hook row: session from the hook JSON" "$(printf '%s' "$row" | jq -r .session_id)" "$S2"
+eq "hook row: transcript from the hook JSON" "$(printf '%s' "$row" | jq -r .transcript)" "$tmp/projects/-tmp-other/$S2.jsonl"
+eq "hook row: source hook, cli claude" "$(printf '%s' "$row" | jq -r '.source + " " + .cli')" "hook claude"
+eq "hook row: number 5" "$(printf '%s' "$row" | jq -r .number)" 5
+n0=$(wc -l < "$L" | tr -d ' ')
+hookjson "$GHCMD" "$ghout" | rolehook
+eq "same hook twice: no duplicate row" "$(wc -l < "$L" | tr -d ' ')" "$n0"
+hookjson "gh pr view 5" "https://github.com/acme/gadgets/pull/6" | rolehook
+hookjson "echo pr create" "https://github.com/acme/gadgets/pull/7" | rolehook
+eq "a command that is not gh pr create records nothing" "$(wc -l < "$L" | tr -d ' ')" "$n0"
+eq "no FLEET_MESH (not a lane): no-op, exit 0" "$(hookjson "$GHCMD" "https://github.com/acme/gadgets/pull/8" | env -u FLEET_MESH sh -c "$HOOKCMD"; echo "rc=$?")" "rc=0"
+eq "bad JSON on stdin: exit 0" "$(printf 'not json pr create' | FLEET_MESH=$SRC/lib/fleet_mesh.py sh -c "$HOOKCMD"; echo "rc=$?")" "rc=0"
+eq "no stray rows from the no-ops" "$(wc -l < "$L" | tr -d ' ')" "$n0"
+# a backfill link from an earlier session for the same PR: the hook row still ranks first
+prlink "$S1" acme/gadgets 5 2025-12-31T00:00:00.000Z >> "$T1.tmp"; printf '\n' >> "$T1"; cat "$T1.tmp" >> "$T1"; rm -f "$T1.tmp"
+"$F" pr-ledger backfill >/dev/null
+out=$("$F" who-opened acme/gadgets#5)
+has "hook row ranks first" "$(printf '%s\n' "$out" | sed -n 2p)" "opened by: lane hook-lane (claude)  session $S2  [hook"
+has "the backfill link is listed after it" "$out" "also linked: lane demo-lane (claude)  session $S1"
+
+# ---- manual record for a lane with no hook (codex)
+out=$(FLEET_NAME=cx-lane "$F" pr-ledger record https://github.com/acme/tools/pull/3)
+has "record prints the row" "$out" "recorded acme/tools#3 lane=cx-lane session=$S3"
+out=$("$F" who-opened acme/tools#3)
+has "who-opened finds the manual row" "$out" "opened by: lane cx-lane (codex)  session $S3  [manual"
+
+# ---- not found, bad ref
+out=$("$F" who-opened acme/nothing#1); r=$?
+eq "not found: exit 1" "$r" 1
+has "not found: says so" "$out" "not in the PR ledger"
+"$F" who-opened not-a-ref >/dev/null 2>&1; eq "bad ref: exit 2" "$?" 2
+
+# ---- tick: once a day after a complete scan; FLEET_PR_LEDGER=off skips
+eq "tick right after a complete scan: nothing" "$("$F" pr-ledger tick 2>&1)" ""
+mkdir -p "$FLEET_CLAUDE_PROJECTS/-tmp-late"
+prlink "$S3" acme/late 9 2026-02-01T00:00:00.000Z > "$FLEET_CLAUDE_PROJECTS/-tmp-late/$S3.jsonl"
+eq "tick inside the day: still nothing" "$("$F" pr-ledger tick 2>&1)" ""
+later=$(( $(date +%s) + 2 * 86400 ))
+eq "FLEET_PR_LEDGER=off: nothing" "$(FLEET_NOW=$later FLEET_PR_LEDGER=off "$F" pr-ledger tick 2>&1)" ""
+has "tick a day later: picks up the new link" "$(FLEET_NOW=$later "$F" pr-ledger tick 2>&1)" "pr-ledger: backfill +1 row(s)"
+eq "tick again right after: nothing" "$(FLEET_NOW=$later "$F" pr-ledger tick 2>&1)" ""
+# fleet tick itself runs it (no lanes in this roster are live; the table still prints)
+prlink "$S3" acme/late 10 2026-02-02T00:00:00.000Z >> "$FLEET_CLAUDE_PROJECTS/-tmp-late/$S3.jsonl"
+much=$(( later + 2 * 86400 ))
+out=$(FLEET_NOW=$much FLEET_TMUX_SOCKET=fleet-test-pr-ledger-$$ "$F" tick 2>&1)
+has "fleet tick runs the daily backfill" "$out" "pr-ledger: backfill +1 row(s)"
+out=$(FLEET_NOW=$((much + 3 * 86400)) FLEET_TMUX_SOCKET=fleet-test-pr-ledger-$$ "$F" tick --no-hooks 2>&1)
+hasnt "fleet tick --no-hooks skips it" "$out" "pr-ledger"
+
+# ---- privacy: nothing here pushes the ledger, and it lives only under FLEET_STATE
+eq "pr-ledger path is under FLEET_STATE" "$("$F" pr-ledger path)" "$L"
+
+[ "$fails" = 0 ] && echo "ALL PASS" || { echo "$fails FAILED"; exit 1; }

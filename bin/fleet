@@ -71,6 +71,13 @@
 #   fleet pr-loop update <repo>#<n> [FILE|-]            the loop lane records its latest evaluation in $FLEET_STATE/pr-loops.json
 #   fleet pr-loop wake <repo>#<n> [--why TEXT]          fleet send to the loop lane (reopens a parked one)
 #   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN]   a snapshot from GitHub via gh api (lib/fleet_pr_loop.py)
+#   fleet who-opened <pr-url | owner/repo#N> [--json] which lane session opened (or linked) that PR: lane, session id and
+#                                                       transcript path, from the private ledger $FLEET_STATE/pr-ledger.jsonl
+#                                                       (never pushed; lib/fleet_pr_ledger.py, issue #213)
+#   fleet pr-ledger backfill|record|ls|path ...         the PR ledger: backfill reads Claude Code's pr-link transcript records
+#                                                       (fleet tick runs it once a day); record URL adds a row for a lane
+#                                                       with no hook (codex, opencode, kiro, agy); claude lanes record on
+#                                                       `gh pr create` through the role PostToolUse Bash hook
 #   fleet remote setup|status|qr|off ...                attach from a phone over ssh+mosh on ZeroTier/Tailscale (bin/fleet-remote)
 #   fleet bootstrap [--dry-run] [--verify] [--no-desks] [--cli C] [--pubkey KEY|FILE]
 #                                                       new computer: brew tools, CLI installers, ssh PATH, desks; writes the root steps
@@ -1662,6 +1669,8 @@ case $sub in
   side) exec python3 "$ROOT/lib/fleet_side.py" "$@" ;;  # side runs: start|end|ls|show (+ later subcommands)
   browse) exec python3 "$ROOT/lib/fleet_browse.py" "$@" ;;
   outbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_outbox.py" "$@" ;;  # OUTBOX (issue #151): add|verify|stage|drop|mark-sent|ll|show|sync|approve|send|log|config  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
+  who-opened) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" who-opened "$@" ;;  # issue #213: PR -> lane session, read-only
+  pr-ledger) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" "$@" ;;  # issue #213: hook|record|backfill|tick|ls|path
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
   pr-loop) # PR loops (issue #115): start/sweep launch lanes, so only ROUTE or the human; eval/ls/update/wake/snapshot: any lane
     case ${1:-} in start|sweep) role_guard "pr-loop $1" ;; esac

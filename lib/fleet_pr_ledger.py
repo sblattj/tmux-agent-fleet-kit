@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""The PR ledger (issue #213): which lane session opened (or linked) each PR, kept on this box only.
+
+    fleet who-opened <pr-url | owner/repo#N | host/owner/repo#N> [--json]
+    fleet pr-ledger hook                       Claude Code PostToolUse Bash hook body (stdin: the hook JSON)
+    fleet pr-ledger record <pr-url> [--lane NAME] [--cli C] [--session ID] [--transcript PATH]
+    fleet pr-ledger backfill [--projects DIR] [--budget SECS] [--json]
+    fleet pr-ledger tick                       the daily backfill `fleet tick` runs (prints a line only on news)
+    fleet pr-ledger path | ls [--json]
+
+The ledger is $FLEET_STATE/pr-ledger.jsonl (mode 0600), one JSON row per (PR, session, source):
+    {"at", "host", "repo", "number", "url", "lane", "cli", "session_id", "transcript", "source"}
+It is private and local: nothing here pushes it, and it never goes into a repo. Rows let a PR be traced to the agent
+session and transcript behind it without writing a session id into any public commit or PR text.
+
+Sources, strongest first:
+  hook      a claude lane's `gh pr create` (or `glab mr create`) printed the PR URL (roles/<role>.claude.json,
+            PostToolUse matcher Bash); session id and transcript path come from the hook JSON, the lane from FLEET_NAME
+  manual    `fleet pr-ledger record URL`: for codex, opencode, kiro and agy lanes, which have no hook; the lane is
+            FLEET_NAME (or --lane) and the session id comes from the roster (or --session)
+  backfill  Claude Code's own transcript records, {"type":"pr-link","sessionId","prNumber","prUrl","prRepository",
+            "timestamp"} in <projects>/<project>/<sessionId>.jsonl. Claude Code writes one whenever a session links a PR,
+            which is usually the session that opened it but not always (a review session can link it too), so a backfill
+            row says "linked", and who-opened ranks hook and manual rows first, then the earliest link.
+
+Backfill is incremental: $FLEET_STATE/pr-ledger-scan.json keeps a byte offset per transcript file, only complete
+lines are read, a line is parsed only when its raw bytes hold "type":"pr-link", and a run stops at its time budget
+(the next run continues). A file that shrank is read again from the start. The lane of a backfill row is the roster
+entry ($FLEET_STATE/roster.json, then archive/roster-*.json) with that session id, else empty.
+
+Projects dir: --projects, else FLEET_CLAUDE_PROJECTS, else $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects.
+Tick: at most once per FLEET_PR_LEDGER_EVERY seconds (default 86400) after the last complete scan, budget
+FLEET_PR_LEDGER_BUDGET seconds (default 20); FLEET_PR_LEDGER=off turns it off. Clock: FLEET_NOW (epoch seconds).
+"""
+import calendar
+import fcntl
+import glob
+import json
+import os
+import re
+import sys
+import time
+
+PR_LINK = b'"type":"pr-link"'
+# github style owner/repo/pull/N, gitlab group/sub/repo/-/merge_requests/N, bitbucket owner/repo/pull-requests/N
+URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+(?::\d+)?)/((?:[\w.-]+/)+?[\w.-]+?)(?:/-)?/(?:pull|pulls|merge_requests|pull-requests)/(\d+)")
+REF_RE = re.compile(r"^(?:([A-Za-z0-9.-]+\.[A-Za-z]{2,})/)?([\w.-]+(?:/[\w.-]+)+)#(\d+)$")
+CREATE_RE = re.compile(r"\b(?:gh\s+pr\s+create|glab\s+mr\s+create)\b")
+RANK = {"hook": 0, "manual": 1, "backfill": 2}
+
+
+# ---- paths and small helpers -----------------------------------------------------------------------------------
+
+def state_dir():
+    return os.environ.get("FLEET_STATE") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "fleet")
+
+
+def ledger_path():
+    return os.path.join(state_dir(), "pr-ledger.jsonl")
+
+
+def cursor_path():
+    return os.path.join(state_dir(), "pr-ledger-scan.json")
+
+
+def projects_dir(arg=None):
+    if arg:
+        return arg
+    if os.environ.get("FLEET_CLAUDE_PROJECTS"):
+        return os.environ["FLEET_CLAUDE_PROJECTS"]
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        return os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects")
+    return os.path.expanduser("~/.claude/projects")
+
+
+def now():
+    return float(os.environ.get("FLEET_NOW") or time.time())
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def parse_url(text):
+    """First PR URL in text -> (host, repo, number, url) with host lowercased, else None."""
+    m = URL_RE.search(text or "")
+    if not m:
+        return None
+    return pr_tuple(m.group(1), m.group(2), m.group(3), m.group(0))
+
+
+def pr_tuple(host, repo, number, url=None):
+    host = host.lower()
+    repo = repo.strip("/")
+    n = int(number)
+    if not url:
+        url = "https://%s/%s/pull/%d" % (host, repo, n)
+    else:  # lowercase the host, drop a /files tail or query: the PR page itself
+        url = re.sub(r"^(https?://)[^/]+", lambda m: m.group(1) + host, url, count=1)
+    return host, repo, n, url
+
+
+def all_urls(text):
+    seen, out = set(), []
+    for m in URL_RE.finditer(text or ""):
+        t = pr_tuple(m.group(1), m.group(2), m.group(3), m.group(0))
+        k = key(t[0], t[1], t[2])
+        if k not in seen:
+            seen.add(k)
+            out.append(t)
+    return out
+
+
+def parse_ref(ref):
+    """A PR URL, owner/repo#N or host/owner/repo#N -> (host, repo, number); host defaults to github.com."""
+    ref = (ref or "").strip()
+    t = parse_url(ref)
+    if t:
+        return t[:3]
+    m = REF_RE.match(ref)
+    if not m:
+        return None
+    return (m.group(1) or "github.com").lower(), m.group(2), int(m.group(3))
+
+
+def key(host, repo, number):
+    return (host.lower(), repo.lower(), int(number))
+
+
+# ---- ledger I/O ------------------------------------------------------------------------------------------------
+
+class Locked:
+    """Exclusive lock on $FLEET_STATE/pr-ledger.lock (blocking unless nonblock; .ok False when it was held)."""
+
+    def __init__(self, nonblock=False):
+        self.nonblock = nonblock
+        self.ok = False
+        self.fd = None
+
+    def __enter__(self):
+        os.makedirs(state_dir(), exist_ok=True)
+        self.fd = os.open(os.path.join(state_dir(), "pr-ledger.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if self.nonblock else 0))
+            self.ok = True
+        except OSError:
+            self.ok = False
+        return self
+
+    def __exit__(self, *a):
+        if self.fd is not None:
+            os.close(self.fd)
+
+
+def read_rows():
+    rows = []
+    try:
+        with open(ledger_path()) as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and d.get("repo") and d.get("number") is not None:
+                    rows.append(d)
+    except OSError:
+        pass
+    return rows
+
+
+def row_id(r):
+    return key(r.get("host") or "github.com", r["repo"], r["number"]) + (r.get("session_id") or "", r.get("source") or "")
+
+
+def append_rows(rows):
+    """Append rows not already in the ledger (same PR, session and source). Caller holds the lock. Returns the count."""
+    have = set(row_id(r) for r in read_rows())
+    new = []
+    for r in rows:
+        rid = row_id(r)
+        if rid in have:
+            continue
+        have.add(rid)
+        new.append(r)
+    if not new:
+        return 0
+    p = ledger_path()
+    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a") as f:
+        for r in new:
+            f.write(json.dumps(r, sort_keys=True) + "\n")
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return len(new)
+
+
+def make_row(t, lane, cli, session_id, transcript, source, at):
+    host, repo, n, url = t
+    return {"at": at, "host": host, "repo": repo, "number": n, "url": url, "lane": lane or "", "cli": cli or "",
+            "session_id": session_id or "", "transcript": transcript or "", "source": source}
+
+
+# ---- roster ----------------------------------------------------------------------------------------------------
+
+def roster_entries():
+    """Roster entries, live roster first then archived ones (newest archive first)."""
+    st = state_dir()
+    files = [os.path.join(st, "roster.json")] + sorted(glob.glob(os.path.join(st, "archive", "roster-*.json")), reverse=True)
+    out = []
+    for p in files:
+        try:
+            with open(p) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict):
+            for name, e in d.items():
+                if isinstance(e, dict):
+                    out.append((e.get("name") or name, e))
+    return out
+
+
+def lane_by_session():
+    m = {}
+    for name, e in roster_entries():
+        sid = e.get("session_id")
+        if sid and sid not in m:
+            m[sid] = (name, e.get("cli") or "")
+    return m
+
+
+def lane_entry(name):
+    for n, e in roster_entries():
+        if n == name:
+            return e
+    return {}
+
+
+# ---- hook ------------------------------------------------------------------------------------------------------
+
+def cmd_hook(_args):
+    """PostToolUse Bash hook: a `gh pr create` whose output holds a PR URL becomes a hook row. Never fails, prints nothing."""
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return 0
+    if not isinstance(data, dict) or data.get("tool_name") != "Bash":
+        return 0
+    cmd = (data.get("tool_input") or {}).get("command") or ""
+    if not CREATE_RE.search(cmd):
+        return 0
+    resp = data.get("tool_response")
+    if isinstance(resp, dict):
+        out = "%s\n%s" % (resp.get("stdout") or "", resp.get("stderr") or "")
+    else:
+        out = resp if isinstance(resp, str) else json.dumps(resp or "")
+    urls = all_urls(out)
+    if not urls:
+        return 0
+    lane = os.environ.get("FLEET_NAME") or ""
+    rows = [make_row(t, lane, "claude", data.get("session_id"), data.get("transcript_path"), "hook", iso(now()))
+            for t in urls]
+    with Locked():
+        append_rows(rows)
+    return 0
+
+
+# ---- record (manual, any CLI) ----------------------------------------------------------------------------------
+
+def opt(args, name, default=None):
+    if name in args:
+        i = args.index(name)
+        if i + 1 < len(args):
+            v = args[i + 1]
+            del args[i:i + 2]
+            return v
+        die("%s needs a value" % name)
+    return default
+
+
+def die(msg, rc=2):
+    print("FAIL %s" % msg, file=sys.stderr)
+    sys.exit(rc)
+
+
+def cmd_record(args):
+    args = list(args)
+    lane = opt(args, "--lane", os.environ.get("FLEET_NAME") or "")
+    cli = opt(args, "--cli")
+    sid = opt(args, "--session")
+    tr = opt(args, "--transcript")
+    if len(args) != 1:
+        die("usage: fleet pr-ledger record <pr-url> [--lane NAME] [--cli C] [--session ID] [--transcript PATH]")
+    t = parse_url(args[0])
+    if not t:
+        die("not a PR URL: %s" % args[0])
+    e = lane_entry(lane) if lane else {}
+    cli = cli or e.get("cli") or ""
+    sid = sid or e.get("session_id") or ""
+    if not tr and sid and cli == "claude":
+        tr = find_transcript(sid) or ""
+    r = make_row(t, lane, cli, sid, tr, "manual", iso(now()))
+    with Locked():
+        n = append_rows([r])
+    print("recorded %s#%d lane=%s session=%s%s" % (t[1], t[2], lane or "-", sid or "-", "" if n else " (already there)"))
+    return 0
+
+
+# ---- backfill --------------------------------------------------------------------------------------------------
+
+def load_cursor():
+    try:
+        with open(cursor_path()) as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            d.setdefault("files", {})
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"files": {}}
+
+
+def save_cursor(c):
+    p = cursor_path()
+    tmp = p + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(c, f)
+    os.replace(tmp, p)
+
+
+def transcripts(pdir):
+    return sorted(glob.glob(os.path.join(glob.escape(pdir), "*", "*.jsonl")))
+
+
+def find_transcript(sid, pdir=None):
+    hits = glob.glob(os.path.join(glob.escape(projects_dir(pdir)), "*", glob.escape(sid) + ".jsonl"))
+    return sorted(hits)[0] if hits else None
+
+
+def scan_file(path, off):
+    """Read complete lines from byte off; return (new_off, [pr-link dicts])."""
+    found = []
+    with open(path, "rb") as f:
+        f.seek(off)
+        buf = f.read()
+    end = buf.rfind(b"\n")
+    if end < 0:
+        return off, found
+    for line in buf[:end].split(b"\n"):
+        if PR_LINK not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("type") == "pr-link":
+            found.append(d)
+    return off + end + 1, found
+
+
+def backfill(pdir=None, budget=None):
+    """One incremental pass under the lock. Returns {"files", "scanned", "rows", "complete"}; None when another run holds it."""
+    pdir = projects_dir(pdir)
+    t0 = time.monotonic()
+    with Locked(nonblock=True) as lk:
+        if not lk.ok:
+            return None
+        cur = load_cursor()
+        files = transcripts(pdir)
+        lanes = lane_by_session()
+        earliest = {}
+        scanned, complete = 0, True
+        for p in files:
+            if budget is not None and time.monotonic() - t0 > budget:
+                complete = False
+                break
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            c = cur["files"].get(p) or {}
+            off = c.get("off", 0)
+            if st.st_size < off or c.get("ino") not in (None, st.st_ino):
+                off = 0  # rewritten or replaced: read it again from the start
+            if st.st_size == off:
+                continue
+            try:
+                new_off, recs = scan_file(p, off)
+            except OSError:
+                continue
+            scanned += 1
+            cur["files"][p] = {"off": new_off, "ino": st.st_ino}
+            sid_file = os.path.basename(p)[:-len(".jsonl")]
+            for d in recs:
+                t = parse_url(d.get("prUrl") or "")
+                if not t and d.get("prRepository") and d.get("prNumber") is not None:
+                    t = pr_tuple("github.com", d["prRepository"], d["prNumber"])
+                if not t:
+                    continue
+                sid = d.get("sessionId") or sid_file
+                k = key(t[0], t[1], t[2]) + (sid,)
+                at = d.get("timestamp") or ""
+                if k not in earliest or (at and at < earliest[k][1]):
+                    earliest[k] = (t, at, sid, p)
+        rows = []
+        for t, at, sid, p in earliest.values():
+            lane, cli = lanes.get(sid, ("", "claude"))
+            rows.append(make_row(t, lane, cli or "claude", sid, p, "backfill", at))
+        rows.sort(key=lambda r: r["at"])
+        n = append_rows(rows)
+        if complete:
+            cur["at"] = iso(now())
+        save_cursor(cur)
+    return {"files": len(files), "scanned": scanned, "rows": n, "complete": complete}
+
+
+def cmd_backfill(args):
+    args = list(args)
+    pdir = opt(args, "--projects")
+    b = opt(args, "--budget")
+    as_json = "--json" in args
+    res = backfill(pdir, float(b) if b else None)
+    if res is None:
+        print("pr-ledger: another backfill holds the lock; try again", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(res))
+    else:
+        print("pr-ledger backfill: %d new row(s), %d of %d transcript file(s) read, %s" % (
+            res["rows"], res["scanned"], res["files"], "complete" if res["complete"] else "partial (run again to continue)"))
+    return 0
+
+
+def cmd_tick(_args):
+    """Called by `fleet tick`: one backfill a day (a partial scan continues on the next tick). Never fails."""
+    try:
+        if (os.environ.get("FLEET_PR_LEDGER") or "").lower() in ("off", "0", "no"):
+            return 0
+        every = float(os.environ.get("FLEET_PR_LEDGER_EVERY") or 86400)
+        budget = float(os.environ.get("FLEET_PR_LEDGER_BUDGET") or 20)
+        last = load_cursor().get("at")
+        if last:
+            try:
+                last_t = calendar.timegm(time.strptime(last, "%Y-%m-%dT%H:%M:%SZ"))
+            except ValueError:
+                last_t = 0
+            if now() - last_t < every:
+                return 0
+        if not os.path.isdir(projects_dir()):
+            return 0
+        res = backfill(None, budget)
+        if res and (res["rows"] or not res["complete"]):
+            print("pr-ledger: backfill +%d row(s)%s" % (res["rows"], "" if res["complete"] else ", partial (continues next tick)"))
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN pr-ledger tick: %s" % e, file=sys.stderr)
+    return 0
+
+
+# ---- who-opened ------------------------------------------------------------------------------------------------
+
+def matches(ref):
+    host, repo, n = ref
+    k = key(host, repo, n)
+    rows = [r for r in read_rows() if key(r.get("host") or "github.com", r["repo"], r["number"]) == k]
+    rows.sort(key=lambda r: (RANK.get(r.get("source"), 9), r.get("at") or ""))
+    out, seen = [], set()
+    for r in rows:  # one line per session: its strongest row
+        s = r.get("session_id") or ("<%s>" % len(out))
+        if s in seen:
+            continue
+        seen.add(s)
+        if not r.get("transcript") and r.get("session_id") and (r.get("cli") or "claude") == "claude":
+            r["transcript"] = find_transcript(r["session_id"]) or ""
+        out.append(r)
+    return out
+
+
+def cmd_who_opened(args):
+    args = list(args)
+    as_json = "--json" in args
+    args = [a for a in args if a != "--json"]
+    if len(args) != 1:
+        die("usage: fleet who-opened <pr-url | owner/repo#N | host/owner/repo#N> [--json]")
+    ref = parse_ref(args[0])
+    if not ref:
+        die("not a PR reference: %s (want a PR URL or owner/repo#N)" % args[0])
+    rows = matches(ref)
+    if not rows and os.path.isdir(projects_dir()):
+        backfill(None, float(os.environ.get("FLEET_PR_LEDGER_BUDGET") or 60))  # catch up once before saying no
+        rows = matches(ref)
+    if as_json:
+        print(json.dumps(rows))
+        return 0 if rows else 1
+    name = "%s#%d" % (ref[1], ref[2])
+    if not rows:
+        print("%s: not in the PR ledger (%s)" % (name, ledger_path()))
+        return 1
+    top = rows[0]
+    verb = "linked by" if top.get("source") == "backfill" else "opened by"
+    print("%s  %s" % (name, top.get("url")))
+    for i, r in enumerate(rows):
+        head = verb if i == 0 else "also linked"
+        print("%s: lane %s (%s)  session %s  [%s %s]" % (
+            head, r.get("lane") or "-", r.get("cli") or "-", r.get("session_id") or "-", r.get("source"), r.get("at") or "-"))
+        print("  transcript: %s" % (r.get("transcript") or "-"))
+    return 0
+
+
+def cmd_ls(args):
+    rows = read_rows()
+    if "--json" in args:
+        print(json.dumps(rows))
+        return 0
+    for r in rows:
+        print("%s  %s#%s  %s  lane=%s cli=%s session=%s" % (
+            r.get("at") or "-", r["repo"], r["number"], r.get("source"), r.get("lane") or "-", r.get("cli") or "-",
+            r.get("session_id") or "-"))
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    table = {"who-opened": cmd_who_opened, "hook": cmd_hook, "record": cmd_record, "backfill": cmd_backfill,
+             "tick": cmd_tick, "ls": cmd_ls}
+    if cmd == "path":
+        print(ledger_path())
+        return 0
+    if cmd not in table:
+        die("unknown pr-ledger command: %s (who-opened|hook|record|backfill|tick|ls|path)" % cmd)
+    return table[cmd](rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

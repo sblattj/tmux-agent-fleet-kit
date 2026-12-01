@@ -88,6 +88,11 @@ watch/repos-log.jsonl  one row per accepted-list change {"at", "by", "how": "cal
                        "callId"?, "answer"?}; a private account logs counts only
 pr-loops.json          {"loops": {"<owner/repo>#<n>": {key, as, lane, state, next, reasons, actions, updated, ...}}} (issue #115)
 pr-loops/<lane>.*      a PR loop lane's goal file (.goal.json) and launch condition (.cond.txt)
+pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (PR, session, source): {"at", "host", "repo",
+                       "number", "url", "lane", "cli", "session_id", "transcript", "source": "hook"|"manual"|"backfill"}.
+                       Private and local: never pushed, never in a repo. `fleet who-opened` reads it
+pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino"}}, "at": last complete scan}
+pr-ledger.lock         flock for ledger writes and backfill runs
 ```
 Writers update roster.json atomically (write temp file in the same dir, then `mv`).
 
@@ -1078,6 +1083,29 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `/tmp/cdp-toolkit`), B = the rest. No such directory: just `chrome tabs: N`. N > `FLEET_TAB_WARN` (default 50) adds
   `WARN chrome tabs N > T (FLEET_TAB_WARN): close only tabs you opened yourself (origin agent); never an unknown-origin tab`. Chrome unreachable or bad JSON: `chrome tabs:
   unavailable`, exit status unchanged. Never opens or closes a tab.
+  After that (text and `--json`; lines to stderr under `--json`; `--no-hooks` skips it) tick runs the PR ledger's
+  backfill (`fleet pr-ledger tick`, issue #213) when the last complete scan is at least `FLEET_PR_LEDGER_EVERY` seconds
+  old (default 86400), bounded by `FLEET_PR_LEDGER_BUDGET` seconds (default 20; a partial scan continues next tick).
+  It prints `pr-ledger: backfill +N row(s)[, partial (continues next tick)]` only on news. `FLEET_PR_LEDGER=off` skips it.
+  Outside the roles.toml gate: it runs with no roles.toml.
+- `fleet who-opened <pr-url | owner/repo#N | host/owner/repo#N> [--json]` (issue #213): read-only. Prints
+  `owner/repo#N  URL`, then `opened by:` (a hook or manual row) or `linked by:` (backfill only) with lane, CLI, session
+  id, source and time, and the transcript path; every other session that linked the PR follows as `also linked:`. Rank:
+  hook, manual, backfill, then earliest. A PR missing from the ledger triggers one incremental backfill first; still
+  missing: `not in the PR ledger`, exit 1. Bad ref: exit 2. Host defaults to github.com; URLs may carry `/files` or a query.
+- `fleet pr-ledger hook|record|backfill|tick|ls|path` (issue #213, lib/fleet_pr_ledger.py):
+  - `hook`: the PostToolUse Bash hook in every `roles/<role>.claude.json` except probe. The shell guard passes only hook
+    JSON holding `pr create` or `mr create`; the Python side records a row (source hook, cli claude, session id and
+    transcript path from the hook JSON, lane `$FLEET_NAME`) for each PR URL in the tool output when the command runs
+    `gh pr create` or `glab mr create`. No `$FLEET_MESH` (not a lane): a no-op. Always exit 0, prints nothing.
+  - `record URL [--lane NAME] [--cli C] [--session ID] [--transcript PATH]`: a manual row for a lane with no hook
+    (codex, opencode, kiro, agy); lane defaults to `$FLEET_NAME`, CLI and session id to its roster entry.
+  - `backfill [--projects DIR] [--budget SECS] [--json]`: reads Claude Code's `{"type":"pr-link", "sessionId",
+    "prNumber", "prUrl", "prRepository", "timestamp"}` transcript records from `DIR/*/*.jsonl` (DIR: `--projects`, else
+    `FLEET_CLAUDE_PROJECTS`, else `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`), from each file's saved byte
+    offset, complete lines only. One row per (PR, session) at the earliest link; lane and CLI from the roster
+    (`roster.json`, then `archive/roster-*.json`) by session id. Claude Code writes pr-link when a session links a PR, so
+    a review session can link one it did not open: these rows say "linked".
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
   (`fleet pr-loop lane-state`). It first types `/compact` (guarded: only into an empty, quiet prompt, else it
   refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s) for the CLI's
