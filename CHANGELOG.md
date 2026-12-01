@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `fleet cost-mode on|off|status` (issue #147): one switch over the roles.toml settings that picks cheaper models (Sonnet for desks, the probe and workers, Opus for a worker whose goal `complexity` is at or above `cost_worker_top_model_min_complexity`), event wakes, a 15 minute idle park for AUTH, WATCH, LEARN and BROWSE, and turns WATCH and LEARN auto off through the `fleet auto` store. roles.toml and CLI flags still win. `off` restores exactly what was there, including a manual `fleet auto` state, and keeps a change made by hand while the mode was on. Status shows each value the mode sets and where the winning value came from, the auto state before and now, and running lanes on another model. `FLEET_COST_MODE=on|off` beats the saved state. (#147)
+- With the mode on: Claude lanes launch with `CLAUDE_CODE_DISABLE_ARTIFACT=1` (`--env ...=0` opts back in), a reopen past `cost_fresh_context_tokens` starts fresh from the lane's handoff, and an optional spend cap (`cost_cap`, `cost_source`) warns from 80% and makes an explicit launch or reopen need `--yes` from 100%. Messages, restore and desks up are never blocked. `fleet ls` shows a cost mode line. (#147)
+- Goal files accept an optional `complexity` (1 to 10). (#147)
+
+### Changed
+
+- A reopened lane resolves its model again unless it was launched with an explicit `--model`, so roles.toml edits and the cost mode reach it; the roster records `modelSource`. A desk parked under `idle_park` is stamped `idleParked`, so it stays parked by design even after the setting is removed or the cost mode is turned off. (#147)
+
 ## v0.38.0 (2026-12-01)
 
 Each box can tune its desks and lanes in one file, `~/.config/fleet/roles.toml`, instead of the kit's hard-coded defaults. With no file, everything works as before.

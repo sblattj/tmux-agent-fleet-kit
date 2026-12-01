@@ -14,6 +14,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_TMUX_SESSION | `fleet` | tmux session every window is created in (created detached if missing) |
 | FLEET_TMUX_SOCKET | empty | if set, every tmux call gets `-L $FLEET_TMUX_SOCKET` (tests use a private server) |
 | FLEET_STATE | `${XDG_STATE_HOME:-$HOME/.local/state}/fleet` | roster, inboxes, launch scripts |
+| FLEET_COST_MODE | empty | `on` or `off` beats `$FLEET_STATE/cost-mode.json` (issue #147) |
 | FLEET_ROLES_FILE | `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/roles.toml` | the box's per-role settings (issue #143); a missing file means the kit defaults (tests point it at a nonexistent path) |
 | FLEET_STATUS_LABEL | empty | tmux format for the fleet session's `status-left`; overrides `$FLEET_STATE/status-label` (issue #44); empty means use the file, and with no file the kit sets no status option |
 | FLEET_UPDATE_TIMEOUT | `20` | seconds per network call of `fleet update` (git ls-remote / fetch, curl) |
@@ -65,6 +66,7 @@ log/fleet.log          one line per launch/exit/delivery
 wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [due tokens last woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
 register-renew.json    {"at": ISO, "rc": N} of the last roles.toml register_renew run; output in logs/register-renew.log
+cost-mode.json         {"on", "since", "by", "autoPrior"} of `fleet cost-mode` (issue #147); cost-spend.json caches the spend source 60 s
 auto.json              {"watch"|"learn": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
                        entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
 pr-loops.json          {"loops": {"<owner/repo>#<n>": {key, as, lane, state, next, reasons, actions, updated, ...}}} (issue #115)
@@ -75,7 +77,7 @@ Writers update roster.json atomically (write temp file in the same dir, then `mv
 ## bin/fleet
 
 ```
-fleet launch [--cli claude|codex|opencode|kiro|agy] [--role R] [--model M] [--dir D] [--split right|left|above|below --of NAME [--size PCT] | --split-right-of NAME] [--dry-run] [--no-proof]
+fleet launch [--cli claude|codex|opencode|kiro|agy] [--role R] [--model M] [--dir D] [--split right|left|above|below --of NAME [--size PCT] | --split-right-of NAME] [--dry-run] [--no-proof] [--yes]
              <name> goal <condition.txt> | prompt <text|file> | desk [text|file] | resume <session-id>
 fleet ls                      roster + liveness (pane alive?) + mesh=yes|no, one line per lane
 fleet attach                  tmux attach -t $FLEET_TMUX_SESSION
@@ -870,7 +872,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `[wake]` (role or `default` = `event` | `cron:<D>` | `expiry`, expiry for auth only), `[idle_park]` (auth watch
   learn browse or `default` = `<D>` | `off`; route, decide and worker are refused), `[register_renew]` (`every` D and
   `run` CMD required, `timeout` D optional). D is `<N>m|h|d`, N >= 1. Anything else is an error.
-- Resolution: CLI flag > file > kit. Kit: model `opus` for claude and nothing for other CLIs, desks all six,
+- Resolution: CLI flag > file > cost-mode preset (issue #147, see Cost mode) > kit. Kit: model `opus` for claude and nothing for other CLIs, desks all six,
   idle_park `off`, wake / cost_tag / register_renew unset. A file that fails the check is ignored whole: one stderr
   line `fleet: PATH: line N: key K: why; using the kit defaults (fleet roles check)`, then the kit values.
 - CLI: `fleet roles path | show [--json] | get SETTING [ROLE] [--cli C] [--source] | check [--json]`. `get` prints the
@@ -883,6 +885,39 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   table, skipped with `--no-hooks`), `fleet park` (a desk with idle_park set may be parked), `fleet doctor`.
 - No scheduler: the tick hooks run only when someone runs `fleet tick` (ROUTE, every few turns). `$FLEET_NOW`
   (epoch seconds) is the tick's clock, hooks included.
+
+### Cost mode (lib/fleet_cost_mode.py, issue #147)
+- `fleet cost-mode on | off | status [--json]` (also `python3 lib/fleet_cost_mode.py ... | is-on | ls-line | guard
+  [--yes]`). State `$FLEET_STATE/cost-mode.json` `{"on", "since", "by", "autoPrior": {"watch"|"learn": entry|null}}`;
+  `FLEET_COST_MODE=on|off` beats it (env on with no state: the preset applies, auto is untouched). Each flip appends a
+  `kind: cost-mode` row to decisions-log.jsonl. `on` twice keeps the first `autoPrior`.
+- Preset (`fleet_roles.COST_PRESET`, applied in `fleet_roles.explain`, the one choke point for `resolve`, `show`,
+  `idle_park_secs` and the tick hooks): model `sonnet` for route decide auth watch learn browse probe worker (Claude
+  only; a worker goal `complexity` >= `cost_worker_top_model_min_complexity` gets `opus`), wake `event` (auth
+  `expiry`), idle_park `15m` for auth watch learn browse. Resolution: CLI flag > roles.toml > cost-mode > kit; source
+  `cost-mode`.
+- Auto: `on` saves the watch and learn auto.json entries, then `fleet_auto.set_auto(desk, False, by="cost-mode")`.
+  `off` calls `fleet_auto.restore_entry(desk, prior)` for each desk whose entry is still `by: cost-mode`; an entry
+  changed by hand meanwhile is kept (`WATCH auto kept: ...`).
+- New roles.toml top-level keys: `cost_worker_top_model_min_complexity` (int 1..10, kit 4), `cost_fresh_context_tokens`
+  (int >= 1000, kit 120000), `cost_cap` (number > 0), `cost_source` (command).
+- Spend: `sh -c cost_source`, 10 s bound (`$FLEET_COST_SOURCE_TIMEOUT`), line 1 a number, then `<lane> <number>`
+  lines; cached 60 s in `$FLEET_STATE/cost-spend.json`. `guard` writes only to stderr: nothing under 80%, `WARN spend N
+  of cap M today (P%, cost mode)` from 80%, `FAIL spend N of cap M today (cost mode): pass --yes to launch anyway`
+  (exit 1) from 100%; mode off, no cap or a failing source exit 0. Callers: an explicit `fleet launch` (not a resume, a
+  desk launch or `--dry-run`) and an explicit `fleet reopen` (not `--for-message`, not restore's reopens), both with `--yes`,
+  and `fleet pr-loop start|sweep --yes`. Clock: `$FLEET_COST_NOW`, else `$FLEET_AUTO_NOW`.
+- Launch: roster `modelSource` (`flag|file|cost-mode|kit`) and `goalFile` (goal-mode workers); with the mode on a
+  claude launch script exports `CLAUDE_CODE_DISABLE_ARTIFACT=1` before the `--env` exports. `fleet reopen` passes the roster
+  model as `--model` only when `modelSource` is `flag` or missing (legacy row), so the mode reaches a reopened lane.
+- Park: a standing desk parked by `fleet park` or `fleet cleanup --apply` gets roster `idleParked: true` (reopen writes
+  false); desks status, desks up, restore and the tick's desks line treat a stamped desk as parked by design whatever
+  idle_park says now. Rows without the stamp keep the #143 rule.
+- Fresh reopen: with the mode on, a reopen of a claude lane whose last assistant `usage` (`input_tokens` +
+  `cache_read_input_tokens` + `cache_creation_input_tokens`, 0 after a later compact boundary) is over
+  `cost_fresh_context_tokens` reopens `--fresh` from `$FLEET_STATE/handoff/NAME.md` (rewritten when older than the
+  transcript): `reopen NAME fresh: context N tokens > cost mode threshold M (handoff PATH)`.
+- `fleet ls` prints `cost mode: on (since HH:MM by NAME)[, spend P% of cap | , spend unknown]` after the lanes while on.
 
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`
@@ -920,7 +955,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `SYSTEM` `CHECKPOINT` row starting `# Resuming from a compaction` in transcript_full.jsonl, PROVEN written by `/compact` on 1.5.13),
   refusing to park when it never appears or the transcript is unreadable; roster gets `compactedAt`. Then it stops the CLI cleanly (claude/codex: send `C-c` twice then wait <= 20 s for the pid to exit,
   then `kill`; opencode, kiro and agy: same; Kiro exits ~1 s, PROVEN; agy exits on the double `C-c`, PROVEN), `tmux kill-window`/`kill-pane`, sets status parked, parkedAt, resume command.
-- `fleet reopen NAME`: for parked/done entries: default resume the same id
+- `fleet reopen NAME [--fresh] [--yes]`: for parked/done entries: default resume the same id
   (claude `--resume <id>` with the same name; codex `codex resume <id>`; opencode `-s <id>`; kiro `kiro-cli chat --agent-engine v3 --trust-all-tools --trust-workspace --resume-id <id>`; agy `agy --dangerously-skip-permissions --conversation <uuid>`, PROVEN it resumes the conversation) via `fleet launch ... resume`.
   `--fresh` instead starts a new lane from `$FLEET_STATE/handoff/NAME.md`; if that file is missing, generate it first
   with `fleet handoff NAME` from the transcript (claude jsonl, codex rollout jsonl, opencode `GET /session/<id>/message`
@@ -1082,7 +1117,7 @@ pr-loop start`); `eval`, `ls`, `update`, `wake`, `snapshot` and `lane-state` run
 ### Commands
 
 ```
-fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run] [FILE|-]
+fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--yes] [--dry-run] [FILE|-]
 fleet pr-loop sweep [FILE|-] [--as R] [--cli C] [--dir D] [--no-proof]
 fleet pr-loop eval [FILE|-] [--as R] [--json]
 fleet pr-loop ls [--json]
