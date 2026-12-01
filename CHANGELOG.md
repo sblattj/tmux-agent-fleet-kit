@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.48.4 (2026-12-01)
+
+### Fixed
+
+- `test/test_auth_githost_step.py` no longer flakes in `test_the_mobile_number_never_reaches_the_trace_or_the_log`. The test looked for the GitHub Mobile number `42` with `\b42\b` over the raw trace file, and every trace row starts with an `"at"` stamp in `%H:%M:%S`. A row written at minute or second :42 matched, so the test failed about 1 run in 30 even though the number had been blanked to `##`. The test now pins the trace clock to `15:42:42`, checks that each `at` field is only a timestamp, and looks for the number in the rest of the row. With the pin, the old assertion fails every run; with the redaction turned off, the new one still catches the leak. Test-only: no code in `bin/` changed. (#220)
+
 ## v0.48.3 (2026-12-01)
 
 ### Fixed
