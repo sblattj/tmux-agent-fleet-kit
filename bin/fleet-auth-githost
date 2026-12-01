@@ -24,7 +24,10 @@ The device user code is never printed either (it is typed into the page, nothing
 Env: CDP_BASE (default http://127.0.0.1:9222), FLEET_AUTH_STEP_HOST/OWNER/ACTION (set by the kit), FLEET_AUTH_GH,
 FLEET_AUTH_GIT_API and FLEET_AUTH_GIT_WEB (tests point them at fakes), FLEET_AUTH_SECURITY (the keychain tool),
 FLEET_AUTH_INJECTOR_MCP, FLEET_AUTH_FRESH_BROWSER, FLEET_AUTH_GH_CLIENT_ID, FLEET_AUTH_GITHOST_WAIT (page waits, s),
-FLEET_AUTH_GITHOST_TRACE (a file: one JSON line per page the step sees, path + reason + visible text, button labels and
+FLEET_AUTH_GITHOST_MOBILE=1 (only AUTH sets it, for a run it announced: on GitHub's "Confirm access" page the step
+presses "Use GitHub Mobile", which sends the human ONE push; it hands the number GitHub shows to `fleet auth number`
+and waits FLEET_AUTH_GITHOST_MOBILE_WAIT seconds, default 120, for the approval. Unset, that page fails the step and
+nothing is pressed), FLEET_AUTH_GITHOST_TRACE (a file: one JSON line per page the step sees, path + reason + visible text, button labels and
 form actions; never input values, the code or a token)."""
 import argparse
 import base64
@@ -205,7 +208,7 @@ class Tab:
 
     It is a hidden target (Target.createTarget hidden: true, over the browser socket, kept open for the tab's life):
     no tab in the human's tab strip, and never hibernated. A plain background tab (/json/new) is one some browsers
-    unload until it is shown (Vivaldi does), and an unloaded tab never answers Runtime.evaluate (#110). A browser
+    unload until it is shown (Vivaldi does), and an unloaded tab never answers Runtime.evaluate (#116). A browser
     that refuses hidden targets gets the /json/new tab as before."""
 
     def __init__(self, base, url):
@@ -294,6 +297,8 @@ STATE_JS = r"""/*fleet:state*/(() => {
   else if (p.startsWith('/sessions/verified-device')) kind = 'email-code';
   else if (q('#app_totp, input[name="app_otp"], input[autocomplete="one-time-code"]').length) kind = 'otp';
   else if (q('#sudo_password, input[name="sudo_password"]').length || (/confirm (access|your password)/i.test(txt) && q('input[type=password]').length)) kind = 'sudo';
+  else if (/confirm access/i.test(txt) && (document.querySelector('form[action^="/sessions/sudo"]') ||
+           q('button, input[type=submit]').some(b => /use github mobile/i.test(b.innerText || b.value || '')))) kind = 'sudo-choice';
   else if (/incorrect username or password/i.test(txt)) kind = 'bad-password';
   else if (q('input[type=password]').length && q('input[name="login"], #login_field').length) kind = 'signin';
   else if (/passkey/i.test(txt) && /(ask me later|not now|skip)/i.test(txt)) kind = 'nudge';
@@ -836,6 +841,63 @@ def authorize(tab):
                     % (total, ", ".join(pt.get("labels") or []) or "none", ", ".join(AUTHORIZE_RUNGS)))
 
 
+# GitHub Mobile on a "Confirm access" page: the number the page asks the human to pick on the phone (2 or 3 digits, on
+# its own in a visible element), and whether GitHub said the push was denied or expired.
+MOBILE_JS = r"""/*fleet:mobile*/(() => {
+  const vis = e => !!(e && e.offsetParent !== null);
+  const n = [...document.querySelectorAll('body *')].filter(e => vis(e) && !e.children.length)
+    .map(e => (e.innerText || '').trim()).find(t => /^\d{2,3}$/.test(t)) || '';
+  const txt = (document.body ? document.body.innerText : '');
+  return {number: n, failed: /(request|push|authentication).{0,40}(denied|rejected|expired|timed out)|could not (be )?verif/i.test(txt)};
+})()"""
+
+
+def mobile_wait_secs():
+    try:
+        return max(10, int(float(os.environ.get("FLEET_AUTH_GITHOST_MOBILE_WAIT") or 120)))
+    except ValueError:
+        return 120
+
+
+def show_number(n):
+    """The number GitHub Mobile asks the human to pick: AUTH's `fleet auth number` (logged, big, told to DECIDE)."""
+    log("GitHub Mobile: pick %s on the phone" % n)
+    fleet = os.environ.get("FLEET_AUTH_FLEET") or shutil.which("fleet") or "fleet"
+    try:
+        subprocess.run([fleet, "auth", "number", n], stdin=subprocess.DEVNULL, stdout=sys.stderr,
+                       stderr=sys.stderr, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        log("fleet auth number failed: %s" % ex)
+
+
+def confirm_access(tab, s):
+    """GitHub's sudo "Confirm access" choice page (passkey / GitHub Mobile / password). Only with
+    FLEET_AUTH_GITHOST_MOBILE=1: press "Use GitHub Mobile" (one push), show the number, wait for the approval.
+    Returns the next page's state. Never answers the passkey or password options."""
+    if os.environ.get("FLEET_AUTH_GITHOST_MOBILE") != "1":
+        raise StepError("GitHub asked to confirm access (sudo: passkey, GitHub Mobile or password) at %s; nothing "
+                        "pressed. An AUTH-announced run with FLEET_AUTH_GITHOST_MOBILE=1 sends one GitHub Mobile push"
+                        % (s.get("path") or "?"))
+    if not click(tab, ["use github mobile"]):
+        raise StepError("the confirm-access page has no Use GitHub Mobile button")
+    trace(tab, page_state(tab) or {}, "pressed use github mobile")
+    end, shown = time.time() + mobile_wait_secs(), ""
+    while time.time() < end:
+        m = tab.js(MOBILE_JS) or {}
+        if m.get("number") and m["number"] != shown:
+            shown = m["number"]
+            show_number(shown)
+        st = page_state(tab) or {}
+        if st.get("kind") in ("done", "authorize", "bad-code"):
+            trace(tab, st, "github mobile approved")
+            return st
+        if m.get("failed"):
+            raise StepError("GitHub Mobile approval was denied or expired")
+        time.sleep(1)
+    raise StepError("no GitHub Mobile approval within %ds%s" % (
+        mobile_wait_secs(), "" if shown else " (no number seen on the page)"))
+
+
 def device_flow(tab, host, owner, scopes, sudo=None):
     """Ask GitHub for a device code, approve it in tab (already signed in as owner), poll for the token, probe it,
     store it. sudo: a callable that answers a confirm-password page (mint), or None to fail on one (confirm)."""
@@ -881,7 +943,12 @@ def device_flow(tab, host, owner, scopes, sudo=None):
             raise StepError("GitHub refused the device code")
     if s["kind"] == "authorize":
         authorize(tab)
-        s = wait_kind(tab, ("done",), also=("sudo", "bad-code"))
+        s = wait_kind(tab, ("done",), also=("sudo", "bad-code", "sudo-choice"))
+        if s["kind"] == "sudo-choice":
+            s = confirm_access(tab, s)
+            if s["kind"] == "authorize":  # GitHub can come back to the confirmation page after sudo
+                authorize(tab)
+                s = wait_kind(tab, ("done",), also=("bad-code",))
         if s["kind"] == "sudo":
             if not sudo:
                 raise StepError("GitHub asked to confirm the password (sudo mode) before authorizing")

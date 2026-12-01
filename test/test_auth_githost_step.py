@@ -96,7 +96,7 @@ class FakeTab:
     device code on the fake GitHub); otp --verify--> home (signed in); nudge --ask me later--> home."""
 
     BUTTONS = {"device-code": ["continue"], "authorize": ["authorize github", "authorize"], "otp": ["verify"],
-               "nudge": ["ask me later"], "sudo": ["confirm"]}
+               "nudge": ["ask me later"], "sudo": ["confirm"], "sudo-choice": ["use github mobile"]}
 
     def __init__(self, gh, login="alice", device_kind="device-code"):
         self.id = "T1"
@@ -117,6 +117,10 @@ class FakeTab:
         self.authorize_label = "Authorize github"
         self.enable_on = None  # "hover" | "lifecycle": the Authorize button stays disabled until that rung
         self.cdp = []  # every Tab.call method, in order
+        self.sudo_after_authorize = False  # Authorize lands on GitHub's "Confirm access" choice page
+        self.mobile = "approve"  # what the phone does with the push: approve | deny | never
+        self.mobile_polls = 2  # mobile page polls before the phone answers
+        self.pushes = 0
 
     def goto(self, url):
         self.path = urllib.parse.urlsplit(url).path
@@ -169,6 +173,13 @@ class FakeTab:
                 return {"labels": labels + [self.authorize_label]}
             self._pending = self.authorize_label.lower()
             return {"labels": labels + [self.authorize_label], "action": "/login/device/authorize", "x": 30, "y": 30}
+        if tag == "mobile":
+            if self.kind != "mobile-wait":
+                return {"number": "", "failed": False}
+            self.mobile_polls -= 1
+            if self.mobile_polls <= 0 and self.mobile == "approve":
+                self.kind, self.gh.approved = "done", True
+            return {"number": "42", "failed": self.mobile_polls <= 0 and self.mobile == "deny"}
         if tag == "trace":
             return {"url": "https://github.example" + self.path, "reason": "", "text": "page " + self.kind,
                     "buttons": ["Continue"], "forms": ["post " + self.path]}
@@ -196,9 +207,13 @@ class FakeTab:
             self.kind = "device-code"
         elif self.kind == "device-code" and t == "continue":
             self.kind = self.after_code
+        elif self.kind == "authorize" and t.startswith("authorize") and self.sudo_after_authorize:
+            self.kind = "sudo-choice"
         elif self.kind == "authorize" and t.startswith("authorize"):
             self.kind = "done"
             self.gh.approved = True
+        elif self.kind == "sudo-choice" and t == "use github mobile":
+            self.kind, self.pushes = "mobile-wait", self.pushes + 1
         elif self.kind == "otp" and t == "verify":
             self.signed_in = True
             self.kind = self.after_otp
@@ -270,6 +285,49 @@ class AuthorizeButtonCase(unittest.TestCase):
                                     "hx": 140, "hy": 215})
         self.assertEqual((enabled["x"], enabled["y"], enabled["action"]), (140, 215, "/login/device/authorize"))
         self.assertEqual(other, {"labels": ["Cancel", "Grant access"]})
+
+
+# GitHub's sudo "Confirm access" page as the trace saw it (labels and form actions only), and a passkey nudge page.
+CONFIRM_DOM_JS = r"""
+const page = JSON.parse(process.env.PAGE);
+const el = (tag, o) => Object.assign({tagName: tag, offsetParent: {}, children: [], getAttribute: k => o[k]}, o);
+const buttons = page.buttons.map(t => el('BUTTON', {innerText: t}));
+const forms = page.forms.map(a => el('FORM', {action: a}));
+globalThis.location = {pathname: page.path, protocol: 'https:', search: ''};
+globalThis.URLSearchParams = URLSearchParams;
+globalThis.document = {
+  body: {innerText: page.text},
+  querySelector: s => s.startsWith('meta') ? {content: 'alice'} :
+    (s.startsWith('form[action^="/sessions/sudo"]') ? forms.find(f => f.action.startsWith('/sessions/sudo')) || null : null),
+  querySelectorAll: s => /^button, input\[type=submit\]$/.test(s) ? buttons : [],
+};
+console.log(JSON.stringify(eval(process.env.STATE_JS).kind));
+"""
+
+
+class ConfirmAccessPageCase(unittest.TestCase):
+    """STATE_JS: GitHub's sudo "Confirm access" page is sudo-choice, never the passkey nudge the kit would skip."""
+
+    def kind(self, page):
+        js = shutil.which("node") or shutil.which("bun")
+        if not js:
+            self.skipTest("no node or bun to run the page expressions")
+        env = dict(os.environ, STATE_JS=S.STATE_JS, PAGE=json.dumps(page))
+        out = subprocess.run([js, "-e", CONFIRM_DOM_JS], capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def test_confirm_access_is_sudo_choice(self):
+        self.assertEqual(self.kind({
+            "path": "/login/device/authorize",
+            "text": "Skip to content Confirm access Signed in as alice Use passkey Use GitHub Mobile Use your password",
+            "buttons": ["Use passkey", "Use GitHub Mobile", "Use your password"],
+            "forms": ["/login/device/authorize", "/sessions/sudo/mobile_poll"]}), "sudo-choice")
+
+    def test_a_passkey_nudge_stays_a_nudge(self):
+        self.assertEqual(self.kind({
+            "path": "/", "text": "Skip to content Add a passkey to your account Ask me later",
+            "buttons": ["Add a passkey", "Ask me later"], "forms": []}), "nudge")
 
 
 class FakeInjector:
@@ -478,6 +536,46 @@ class StepCase(unittest.TestCase):
         self.assertNotIn("authorize github", tab.clicked)
         self.assertEqual(self.srv.polls, 0)
 
+    def fake_fleet(self):
+        f = os.path.join(self.st, "fleet")
+        with open(f, "w") as fh:
+            fh.write('#!/bin/sh\necho "$@" >> "%s.log"\n' % f)
+        os.chmod(f, 0o755)
+        os.environ["FLEET_AUTH_FLEET"] = f
+        return f + ".log"
+
+    def test_confirm_access_without_the_mobile_flag_presses_nothing(self):
+        flog = self.fake_fleet()
+        tab = FakeTab(self.srv)
+        tab.sudo_after_authorize = True
+        with self.assertRaisesRegex(S.StepError, r"confirm access .*nothing pressed.*FLEET_AUTH_GITHOST_MOBILE=1"):
+            S.device_flow(tab, HOST, "alice", "repo")
+        self.assertEqual(tab.pushes, 0)
+        self.assertNotIn("use github mobile", tab.clicked)
+        self.assertFalse(os.path.exists(flog))
+        self.assertEqual(self.srv.polls, 0)
+
+    def test_confirm_access_with_the_mobile_flag_sends_one_push_and_shows_the_number(self):
+        flog = self.fake_fleet()
+        os.environ["FLEET_AUTH_GITHOST_MOBILE"] = "1"
+        tab = FakeTab(self.srv)
+        tab.sudo_after_authorize = True
+        r = S.device_flow(tab, HOST, "alice", "repo")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(tab.pushes, 1)
+        with open(flog) as fh:
+            self.assertEqual(fh.read().splitlines(), ["auth number 42"])  # once, though the page showed it twice
+
+    def test_a_denied_mobile_push_fails_the_step(self):
+        self.fake_fleet()
+        os.environ["FLEET_AUTH_GITHOST_MOBILE"] = "1"
+        tab = FakeTab(self.srv)
+        tab.sudo_after_authorize, tab.mobile = True, "deny"
+        with self.assertRaisesRegex(S.StepError, "denied or expired"):
+            S.device_flow(tab, HOST, "alice", "repo")
+        self.assertEqual(tab.pushes, 1)
+        self.assertEqual(self.srv.polls, 0)
+
     def test_no_enabled_authorize_button_names_the_buttons_it_saw(self):
         tab = FakeTab(self.srv)
         tab.authorize_label = "Grant access"
@@ -648,7 +746,7 @@ class FakeWS:
 
 
 class TabCase(unittest.TestCase):
-    """Tab (#110): a hidden target over the browser socket (a background tab from /json/new is one Vivaldi
+    """Tab (#116): a hidden target over the browser socket (a background tab from /json/new is one Vivaldi
     hibernates, and it never answers), a viewport on it (clicks land nowhere at 0x0), /json/new only as the fallback."""
 
     def setUp(self):
