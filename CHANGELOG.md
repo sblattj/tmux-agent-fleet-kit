@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A side run's watcher could quit without telling its parent lane. `fleet_side._flock_rw` truncates and rewrites `sides.jsonl` in place under an exclusive lock, but `side.get()` read it with no lock, so a read between the truncate and the write saw no rows, and the watcher took its run for gone and exited. Reads of `sides.jsonl` and of the probe rows file (same pattern in `fleet_probe`) now take a shared lock on the file. A new `test_side.py` check rewrites the store from a second process while reading: the old code lost rows in about half the reads, the new one in none. (#128)
+- `fleet watch serve` installed its SIGTERM handler only after writing and printing the URL file, so a TERM in between (a `tmux kill-pane` right after start) left `watch-ui.url` behind. The handler now goes in first, and the write sits inside the `try`/`finally` that removes the file. (#128)
+
+### Changed
+
+- The whole test suite runs in about a minute instead of about 19. `python3 test/run_all.py` runs every `test/test_*.sh` and `test_*.py` in parallel (`-j`, default the CPU count up to 16), each file in its own process group with a private `TMPDIR` and the caller's `FLEET_*` and `TMUX*` variables removed. A file over the per-file timeout (`-t`, default 900 s) is stopped with everything still naming its `TMPDIR`. Each file's output is kept in `<logs>/<file>.log` and the results in `results.tsv`, the run ends with one line per failed or timed-out file and a `run_all: PASS|FAIL` summary, and it exits 1 on any failure. The slowest files from the last run start first, and a python file whose last run took over 30 s is split into shards of whole test methods. No check was dropped, skipped or loosened: per-test pass/fail matches the old serial run. Fixes #128
+- `poll()` in `bin/fleet` and `bin/fleet-lifecycle` checks its condition every 0.2 s instead of every second, and `reap_procs` polls for a TERMed process to exit instead of sleeping 2 s. The compact wait still polls every second, since each check reads the whole transcript.
+- Tests that waited out fixed timeouts now wait on a bounded condition or a shorter timeout: stub CLIs that never exit get `FLEET_STOP_WAIT=1` in `test_fleet.sh` and `test_launch_env.sh`, proof-timeout cases that can only end by timing out get 3 to 4 s, and `test_feed.py`'s stall tests hold for 1 s, not 25. `test_lifecycle.sh` is split into four files over a shared `lifecycle_common.sh`, so they can run at once. Two tests that raced under parallel load now wait for the real event: `test_feed.py` waits for the first session read before adding a line, and `test_launch_env.sh` uses its own lane name, so the launcher's host-wide process check never sees another file's lane.
+
+### Docs
+
+- Fleet rules, "Shell safety": never `rm -rf` a path built from a bare variable. Claude Code stops on a dangerous-rm prompt that bypass mode can't skip, so the lane stalls. Write `"${VAR:?}"` or a literal path, and put the rule in every seat brief. Fixes #130
+- README "Tests" and `AGENTS.md` point at `test/run_all.py`.
+
 ## v0.30.3 (2026-12-01)
 
 The role guard reads shell quoting (a backtick or `$(` inside single quotes is text, not a command), `fleet learn add` takes its quote from a file or stdin, a stopped lane reopens on `fleet reopen` or a message, and the decisions-desk skill gains three rules.
