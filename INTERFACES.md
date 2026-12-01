@@ -929,9 +929,16 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   box's text is never printed, logged or sent). Past `--timeout` (default 900): `FAIL DESK still busy after Ns (why):
   nothing stopped`, exit 1. Then `fleet stop` DESK (a dead pane skips it)
   and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof]`, both without FLEET_ROLE.
-  Checks: a new live pane, the same `session_id`, and for claude `ROLE-CURRENT ok|FAIL`: the launch script was
-  rewritten by this run and its `--append-system-prompt-file` starts with the kit's `roles/<role>.md` (other CLIs:
-  `ROLE-CURRENT skip`). Last log line on success: `OK restarted DESK: pane %A -> %B, same session SID, Ns`.
+  Checks: a new live pane, the same `session_id`, and `ROLE-CURRENT ok|FAIL|unverified`: the launch script was
+  rewritten by this run, and the role text the relaunch runs on starts with the kit's `roles/<role>.md`. claude: the
+  script's `--append-system-prompt-file`. codex, kiro, agy, opencode (issue #172): the script passes the role
+  (`-p fleet-<role>`, else `--agent fleet-<role>`) and `lib/fleet_role_text.py CLI ROLE` reads the text from that
+  CLI's role install (codex `$CODEX_HOME/fleet-<role>.config.toml` `developer_instructions`; kiro
+  `$KIRO_HOME/agents/fleet-<role>.json` `.prompt`; agy `$FLEET_AGY_HOME/config/agents/fleet-<role>.md` after the kit's
+  `roles/<role>.agy.md` frontmatter; opencode `$XDG_CONFIG_HOME/opencode/opencode.json` `.agent["fleet-<role>"].prompt`
+  or its `{file:}`). Stale, missing or not passed: `ROLE-CURRENT FAIL <file> ...; run install/<cli>.sh`, exit 1. Any
+  other CLI: `ROLE-CURRENT unverified (...)`, exit 0, outcome line `done, but its role is NOT verified`.
+  Last log line on success: `OK restarted DESK: pane %A -> %B, same session SID, Ns`.
 - Log: `$FLEET_STATE/log/desk-restart-DESK.log` (truncated per run). One mesh message from `desk-restart` to DESK and
   ROUTE (once when DESK is ROUTE): `desk restart of DESK done: ...` or `desk restart of DESK FAILED: ...`.
 
