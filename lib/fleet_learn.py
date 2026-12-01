@@ -40,7 +40,10 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
   fleet learn due [--topic T] [--json]             cards due now (--topic: a ticket, PR, release or topic name)
   fleet learn quiz [--topic T] [--max N]           terminal quiz over due cards (reads answers on stdin; q quits)
   fleet learn review <cid> --answer TEXT [--rating again|hard|good|easy]   grade one answer (the quiz's verb)
-  fleet learn proof [--rebuild] [--check]          per-row proof; --check exits 1 if proof.json != a rebuild
+  fleet learn proof [--rebuild] [--check [--diff]]   per-row proof; --check exits 1 if proof.json != a rebuild
+                                                   and names each row that differs (missing, extra, or changed
+                                                   with its field names) plus a count; --diff adds each row's
+                                                   proof.json and rebuild JSON
   fleet learn snapshot                             snapshot() as JSON
   fleet learn export [--to DIR]                    markdown, one file per topic (default $FLEET_STATE/learn/export)
   fleet learn serve [--port P] [--bind 127.0.0.1] [--open]   the phase 7 page: bin/fleet sends it to the `fleet ui serve`
@@ -1506,6 +1509,41 @@ def proof():
     return _read_json("proof.json", {})
 
 
+def proof_diff(cached=None, rebuilt=None):
+    """Rows where proof.json (cached) and a rebuild differ: [{lid, change: missing|extra|changed, fields, before,
+    after}] in lid order. missing = in the rebuild but not in proof.json; extra = in proof.json only; changed lists
+    the top-level fields whose values differ."""
+    cached = proof() if cached is None else cached
+    rebuilt = rebuild_proof() if rebuilt is None else rebuilt
+    if not isinstance(cached, dict):
+        cached = {}
+
+    def order(k):
+        k = str(k)
+        return (0, int(k[1:]), k) if k[1:].isdigit() else (1, 0, k)
+
+    out = []
+    for lid in sorted(set(cached) | set(rebuilt), key=order):
+        before, after = cached.get(lid), rebuilt.get(lid)
+        if before == after:
+            continue
+        if lid not in cached:
+            change, fields = "missing", []
+        elif lid not in rebuilt:
+            change, fields = "extra", []
+        else:
+            change = "changed"
+            b = before if isinstance(before, dict) else {}
+            a = after if isinstance(after, dict) else {}
+            fields = sorted(f for f in set(b) | set(a) if b.get(f, _MISSING) != a.get(f, _MISSING)) \
+                if isinstance(before, dict) and isinstance(after, dict) else ["(row)"]
+        out.append({"lid": lid, "change": change, "fields": fields, "before": before, "after": after})
+    return out
+
+
+_MISSING = object()
+
+
 # ---------------------------------------------------------------- grounding (Q696: verbatim by default)
 
 def _cfg_lesson():
@@ -1943,6 +1981,7 @@ def _parser():
     pr = sp.add_parser("proof")
     pr.add_argument("--rebuild", action="store_true")
     pr.add_argument("--check", action="store_true")
+    pr.add_argument("--diff", action="store_true")
     sp.add_parser("snapshot")
     ex = sp.add_parser("export")
     ex.add_argument("--to")
@@ -2124,11 +2163,26 @@ def main(argv=None):
             r = review(args.cid, args.answer, rating=args.rating)
             print("OK %s %s (%s)" % (args.cid, r["grade"], r["gradedBy"]))
         elif args.cmd == "proof":
-            if args.check:
-                same = proof() == rebuild_proof()
-                print("OK proof.json matches a rebuild from reviews.jsonl" if same
-                      else "FAIL proof.json differs from a rebuild")
-                return 0 if same else 1
+            if args.check or args.diff:
+                diffs = proof_diff()
+                if not diffs:
+                    print("OK proof.json matches a rebuild from reviews.jsonl")
+                    return 0
+                print("FAIL proof.json differs from a rebuild")
+                for d in diffs:
+                    if d["change"] == "missing":
+                        print("  %s missing from proof.json (a rebuild has it)" % d["lid"])
+                    elif d["change"] == "extra":
+                        print("  %s extra in proof.json (a rebuild drops it)" % d["lid"])
+                    else:
+                        print("  %s changed: %s" % (d["lid"], ", ".join(d["fields"])))
+                    if args.diff:
+                        print("    proof.json: %s" % json.dumps(d["before"], sort_keys=True))
+                        print("    rebuild:    %s" % json.dumps(d["after"], sort_keys=True))
+                n = {k: sum(1 for d in diffs if d["change"] == k) for k in ("missing", "extra", "changed")}
+                print("%d row(s) differ: %d missing, %d extra, %d changed" % (
+                    len(diffs), n["missing"], n["extra"], n["changed"]))
+                return 1
             pf = write_proof() if args.rebuild else proof()
             print(json.dumps(pf, indent=1, sort_keys=True))
         elif args.cmd == "snapshot":

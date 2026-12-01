@@ -273,7 +273,9 @@ The launcher warns once and launches without the role when the Codex profile, Op
   invented) and source check (paste a verbatim line) on FSRS intervals (`"scheduler": "fixed"` in `learn/learn.json` keeps 1/3/7/21 days). Explain back and
   apply cards are graded by an optional `command` grader in `learn.json`, else self-graded.
 - An item is learned only with a recall pass and a checkable pass, the latest at least 24 h after first exposure
-  (the lesson seen, else the first review), and no fail since. `fleet learn proof --check` rebuilds proof.json from reviews.jsonl and compares.
+  (the lesson seen, else the first review), and no fail since. `fleet learn proof --check` rebuilds proof.json from reviews.jsonl and compares;
+  on a mismatch it exits 1 and names each row that differs (missing, extra, or changed with the field names) plus a
+  count, and `--diff` adds each row's proof.json and rebuilt JSON.
 - `fleet learn snapshot` gives counts per origin, never one blended total. `fleet learn export` writes one
   markdown file per topic.
 

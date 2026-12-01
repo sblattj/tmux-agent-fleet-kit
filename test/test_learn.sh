@@ -215,9 +215,30 @@ expect "ACCEPT phase3: proof.json rebuilt from reviews.jsonl equals the cached o
 cp "$S4/learn/proof.json" "$tmp/proof.bak"
 python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])); p["L1"]["learned"]=not p["L1"]["learned"]; json.dump(p,open(sys.argv[1],"w"))' "$S4/learn/proof.json"
 expect_not "  control: a tampered proof.json fails the check" jqs "$S4" proof --check
+# issue #105: the FAIL names each row that differs and the changed fields, plus a count; --diff adds the JSON
+out=$(jqs "$S4" proof --check 2>&1); rc=$?
+rc_is "#105 proof --check on one edited row exits 1" $rc 1
+has "#105 the FAIL names the edited row and its field" "$out" "L1 changed: learned"
+has "#105 the FAIL ends with a count" "$out" "1 row(s) differ: 0 missing, 0 extra, 1 changed"
+hasnt "#105 --check alone prints no row JSON" "$out" "proof.json: {"
+out=$(jqs "$S4" proof --check --diff 2>&1); rc=$?
+rc_is "#105 proof --check --diff still exits 1" $rc 1
+has "#105 --diff prints the cached row" "$out" "proof.json: {"
+has "#105 --diff prints the rebuilt row" "$out" "rebuild:    {"
+python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])); p["L9"]={"learned":False}; json.dump(p,open(sys.argv[1],"w"))' "$S4/learn/proof.json"
+out=$(jqs "$S4" proof --check 2>&1)
+has "#105 a row only in proof.json is named extra" "$out" "L9 extra in proof.json"
+python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])); del p["L1"]; json.dump(p,open(sys.argv[1],"w"))' "$S4/learn/proof.json"
+out=$(jqs "$S4" proof --check 2>&1)
+has "#105 a row the rebuild has but proof.json lacks is named missing" "$out" "L1 missing from proof.json"
+has "#105 the count splits missing and extra" "$out" "2 row(s) differ: 1 missing, 1 extra, 0 changed"
 rm "$S4/learn/proof.json"
 jqs "$S4" proof --rebuild >/dev/null
 expect "  rebuild from reviews.jsonl alone restores the same proof" bash -c 'diff <(jq -S . "$1") <(jq -S . "$2")' _ "$tmp/proof.bak" "$S4/learn/proof.json"
+out=$(jqs "$S4" proof --check 2>&1); rc=$?
+rc_is "#105 a matching proof --check exits 0" $rc 0
+has "#105 a matching proof prints the OK line" "$out" "OK proof.json matches a rebuild from reviews.jsonl"
+hasnt "#105 a matching proof prints no count" "$out" "differ:"
 
 # ================================================================ quiz TUI (stdin-driven)
 S7=$tmp/s7
