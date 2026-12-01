@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.4 (2026-12-01)
+
+### Fixed
+
+- `fleet desks restart <DESK>` checks ROLE-CURRENT on every CLI, not only claude. A codex, kiro, agy or opencode desk used to log `ROLE-CURRENT skip` and report done, so a desk relaunched on stale role text after a kit update went unnoticed. Now the relaunch must pass the role (`-p fleet-<role>` / `--agent fleet-<role>`) and the role text in that CLI's role install (codex profile `developer_instructions`, kiro agent `.prompt`, agy agent body after the kit's frontmatter, opencode agent prompt or its `{file:}`, read by the new `lib/fleet_role_text.py`) must start with the kit's current `roles/<role>.md`; stale, missing or not passed is `ROLE-CURRENT FAIL`, naming the file and the `install/<cli>.sh` to rerun, and the restart reports FAILED. A CLI with no known role install is reported per desk as `unverified`, never as plain done. (#172)
+
 ## v0.47.3 (2026-12-01)
 
 ### Changed
