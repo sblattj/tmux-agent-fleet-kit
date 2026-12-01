@@ -50,6 +50,7 @@
   .b-relayed { color:var(--rec); } .b-queued { color:var(--warn); } .b-reopened { color:var(--info); }
   .b-failed { color:var(--bad); } .b-acted { color:var(--rec); } .b-actfail { color:var(--bad); }
   .b-src { color:var(--info); text-transform:lowercase; } .b-task { color:var(--warn); }
+  .b-from { color:var(--dim); }
   .src a { color:var(--info); } .src { font-size:13px; } .unchecked { font-size:13px; color:var(--warn); }
   .empty { color:var(--dim); padding:20px 0; }
   .ab { display:grid; grid-template-columns: 1fr 1fr; gap:10px; }
@@ -133,6 +134,10 @@ function srcBadge(w) {
   return el("span", { class: "badge b-src", "data-src": w.sourceKind || "watch", text: w.sourceKind || "watch",
                       title: w.source ? "WATCH source " + w.source : "WATCH source" });
 }
+// Where the call came from (Q385): the server's own text, "from probe" / "from listen"; nothing for old rows.
+function fromBadge(c) {
+  return c.sourceTag ? el("span", { class: "badge b-from", text: c.sourceTag }) : null;
+}
 function srcLink(w) {
   if (!w || !w.ref) return null;
   const u = safeUrl(w.url);
@@ -177,7 +182,7 @@ function card(c) {
     }
   };
   node.appendChild(el("div", { class: "top" },
-    el("span", { class: "id", text: c.id }), srcBadge(c.watch), el("span", { text: "from " + c.from }), el("span", { text: c.ago }),
+    el("span", { class: "id", text: c.id }), srcBadge(c.watch), el("span", { text: "from " + c.from }), fromBadge(c), el("span", { text: c.ago }),
     c.task ? el("span", { class: "badge b-task", text: "task: a yes forwards it to ROUTE" }) : null,
     c.alsoAskedBy.length ? el("span", { class: "also", text: "also asked by " + c.alsoAskedBy.join(", ") }) : null,
     c.dupIds.length ? el("span", { text: "(dups: " + c.dupIds.join(", ") + ")" }) : null));
@@ -261,7 +266,8 @@ function calledRow(c) {
         try { const r = await api("/api/learn", { id: c.id }); ev.target.textContent = "in LEARN " + r.lid; }
         catch (e) { ev.target.textContent = "Learn this"; ev.target.title = e.message;
                     if (!/already/.test(e.message)) ev.target.disabled = false; } } });
-  return el("tr", {}, el("td", {}, el("b", { text: c.id }), c.watch ? document.createTextNode(" ") : null, srcBadge(c.watch),
+  return el("tr", {}, el("td", {}, el("b", { text: c.id }), c.sourceTag ? document.createTextNode(" ") : null, fromBadge(c),
+      c.watch ? document.createTextNode(" ") : null, srcBadge(c.watch),
       c.watch && c.watch.ref ? document.createTextNode(" ") : null, srcLink(c.watch),
       document.createTextNode(" " + (c.question || ""))),
     el("td", { class: "quote", text: c.verbatim || "" }), el("td", { text: (c.relayedTo || []).join(", ") + (c.forwarded ? " (TASK -> " + c.forwarded + ")" : "") }),

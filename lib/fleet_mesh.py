@@ -1772,7 +1772,29 @@ def _open_fields(args, rec):
         if not isinstance(ext, bool):
             raise ValueError("`external` must be true or false")
         rec["external"] = ext
+    rec["source"] = _clean_source(args.get("source")) or rec.get("from")
     return rec
+
+
+SOURCE_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,39}$")
+
+
+def _clean_source(v):
+    """Where a call came from (Q385): probe, listen, watch, a lane name or human. One short word; empty = the asker."""
+    if v is None or v == "":
+        return None
+    if not isinstance(v, str) or not SOURCE_OK.match(v.strip()):
+        raise ValueError("`source` must be one short word: probe, listen, watch, human or a lane name (got %r)" % (v,))
+    return v.strip()
+
+
+def source_tag(row):
+    """The short visible tag for a call's source: "from probe". Empty for a row without one (rows from before the
+    field) and for a source that is just the asker, whose name every view already shows."""
+    src = (row or {}).get("source")
+    if not isinstance(src, str) or not src.strip() or src == (row or {}).get("from"):
+        return ""
+    return "from " + src.strip()
 
 
 def _clean_options(opts):
@@ -2322,7 +2344,8 @@ def t_decision_open(args):
     if watch:
         rec["watch"] = watch
     rec = append_decision(rec)
-    text = "[decision %s from %s] %s" % (rec["id"], asker, q)
+    tag = source_tag(rec)
+    text = "[decision %s from %s%s] %s" % (rec["id"], asker, (" (" + tag + ")") if tag else "", q)
     if rec["options"]:
         text += " options: " + " | ".join(o if isinstance(o, str) else option_text(o) for o in rec["options"])
     text += claims_segment(rec.get("claims"))
@@ -2557,6 +2580,9 @@ TOOLS = [
               "watch": {"type": "object", "description": "WATCH source of the call: sourceKind, source, ref, url "
                         "(http/https only), eid. Other keys are dropped.",
                         "properties": {k: _S for k in WATCH_KEYS}},
+              "source": {"type": "string", "description": "optional: where this call came from, shown as a "
+                         "'from <source>' tag on every view: probe, listen, watch, human or a lane name. Default: "
+                         "the asker"},
               "claims": CLAIMS_SCHEMA,
               "verified": {"type": "array", "description": "Your own refute pass over this call's claims, run before "
                            "opening (issue #62): claim is a claim id (c1) or its text, how the command or quote that "

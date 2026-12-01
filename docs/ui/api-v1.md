@@ -148,12 +148,14 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
    "options": [{"letter": "a", "text": "build on that split", "rec": true, "downside": null},
                {"letter": "b", "text": "Tauri calls tmux directly", "rec": false, "downside": null}],
    "openedAt": "2026-12-01T03:31:22Z", "refreshedAt": null, "ageText": "asked 3h ago, not refreshed", "stale": false,
-   "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null}]}
+   "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null, "sourceTag": null}]}
 ```
 
 Issue #140: `openedAt`, `refreshedAt` (null until the asker refreshes), `ageText` (`asked 3h ago, not refreshed`, or
 `STALE: asked 5h ago, not refreshed, ttl 2h` past the TTL), `stale`, `ttl` (2h external, 24h local, or the asker's),
 `dueAt`, and `subject` (`acme/widget#12 @ abc1234 (open)`, the PR an irreversible pick re-checks, else null).
+`sourceTag` (Q385): where the call came from, `from probe`, `from listen`, `from watch`, `from human` or `from <lane>`
+(`fleet_mesh.source_tag`); null for rows without a `source` and when the source is the asker itself.
 
 The open rows of `decisions.jsonl` (`status: "open"`), oldest first. `options` comes from the stored `options`, or
 from the question text when it is empty (`fleet_decisions.split_inline`, then `fleet_mesh.parse_option`). In that

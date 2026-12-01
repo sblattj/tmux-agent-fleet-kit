@@ -438,7 +438,8 @@ def _open_decision(question, ev=None, options=None):
     desk = mesh.desk_name()
     if desk in _forbidden():
         raise RouteRefused("WATCH never addresses %s" % desk)
-    args = {"from": WATCH_NAME, "question": question, "options": list(options or ASK_OPTIONS), "allow": ASK_ALLOW}
+    args = {"from": WATCH_NAME, "question": question, "options": list(options or ASK_OPTIONS), "allow": ASK_ALLOW,
+            "source": "watch"}
     if ev is not None:
         args["watch"] = watch_meta(ev)
     res = mesh.t_decision_open(args)
@@ -891,7 +892,7 @@ def release_held(state, now=None, _locked_already=False):
         ids = []
         for h in held:
             args = {"from": WATCH_NAME, "question": "(held for quiet hours) " + h["question"],
-                    "options": ASK_OPTIONS, "allow": ASK_ALLOW}
+                    "options": ASK_OPTIONS, "allow": ASK_ALLOW, "source": "watch"}
             if h.get("watch"):
                 args["watch"] = h["watch"]
             m = re.match(r"opened (Q\d+)", mesh.t_decision_open(args) or "")

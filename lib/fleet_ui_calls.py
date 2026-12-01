@@ -94,7 +94,8 @@ def _card(row):
     return {"id": cid, "num": _num(cid), "from": row.get("from"), "at": row.get("at"), "question": question,
             "options": opts, "openedAt": info["openedAt"], "refreshedAt": info["refreshedAt"],
             "ageText": info["text"], "stale": info["stale"], "ttl": info["ttl"], "dueAt": info["dueAt"],
-            "subject": fleet_mesh.subject_text(row.get("subject")) or None}
+            "subject": fleet_mesh.subject_text(row.get("subject")) or None,
+            "sourceTag": fleet_mesh.source_tag(row) or None}
 
 
 def open_rows(ctx):

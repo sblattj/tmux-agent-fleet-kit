@@ -312,7 +312,7 @@ def reconcile(state=None, cfg=None, may_ask=True):
             return said
         frm = os.environ.get("FLEET_NAME") or "WATCH"
         res = mesh.t_decision_open({"from": frm, "question": question(diffs), "options": OPTIONS,
-                                    "allow": ["pick", "own", "snooze", "refuse"]})
+                                    "allow": ["pick", "own", "snooze", "refuse"], "source": "watch"})
         m = re.match(r"opened (Q\d+)", res or "")
         if not m:
             return "ask not opened: %s" % (res or "")[:160]

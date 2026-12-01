@@ -2,6 +2,7 @@
 
 One row per open decisions.jsonl call, oldest first:
   id | age | asker | question | options | rec | tradeoff
+- asker: the lane that asked, then the call's source tag on its own line ("from probe", "from listen"; Q385).
 - age: how long ago it was asked, STALE past its TTL, the TTL, and the last refresh (issue #140).
 - options: the asker's letters, `(rec)` where the rec sits; rec: its letter, or `no rec`.
 - tradeoff: each option's downside on the option's own line; `downside: not given` when the asker gave none.
@@ -64,7 +65,7 @@ def call_entry(row):
     question, opts = _options(row)
     info = stale.age_info(dict(row, status=row.get("status") or "open"))
     rec = next((o["letter"] for o in opts if o["rec"]), None)
-    return {"id": row.get("id"), "at": row.get("at"), "asker": row.get("from"),
+    return {"id": row.get("id"), "at": row.get("at"), "asker": row.get("from"), "sourceTag": mesh.source_tag(row),
             "question": re.sub(r"\s+", " ", question).strip(),
             "options": [dict(o, tradeoff=o.get("downside") or NOT_GIVEN) for o in opts], "rec": rec,
             "age": info["age"], "ageText": info["text"], "openedAt": info["openedAt"],
@@ -95,7 +96,8 @@ def _widths(entries, width):
     """Column widths that sum (with separators) to at most `width`; the three text columns share what is left."""
     idw = max([len(HEAD[0])] + [len(str(e["id"])) for e in entries])
     agew = 8  # "not refr", "refr 10m", "ttl 24h", "STALE"
-    askw = max(len(HEAD[2]), min(max([len(str(e["asker"] or "?")) for e in entries] or [5]), 14, max(8, width // 10)))
+    askw = max(len(HEAD[2]), min(max([len(str(e["asker"] or "?")) for e in entries]
+                                     + [len(e.get("sourceTag") or "") for e in entries] or [5]), 14, max(8, width // 10)))
     recw = 6  # "no rec"
     left = width - len(SEP) * (len(HEAD) - 1) - idw - agew - askw - recw
     q = max(6, left * 4 // 11)
@@ -127,7 +129,8 @@ def _row_lines(e, w):
     if len(qlines) > cap:
         qlines = qlines[:cap]
         qlines[-1] = qlines[-1][:max(0, w[3] - 3)].rstrip() + "..."
-    cells = [_wrap(e["id"], w[0]), _age_cell(e), _wrap(e["asker"] or "?", w[2]), qlines,
+    asker = _wrap(e["asker"] or "?", w[2]) + (_wrap(e["sourceTag"], w[2]) if e.get("sourceTag") else [])
+    cells = [_wrap(e["id"], w[0]), _age_cell(e), asker, qlines,
              olines or ["(no options)"], [e["rec"] or "no rec"], tlines or [""]]
     return _grid(cells, w)
 

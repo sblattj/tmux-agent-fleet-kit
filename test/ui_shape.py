@@ -59,7 +59,8 @@ NULLABLE = {
     "lanes": ("lanes[].pane", "lanes[].sessionId", "lanes[].lastAt", "lanes[].dir"),
     "transcript": ("sessionId", "source", "cursor", "messages[].tool.result", "messages[].text", "patches[].result"),
     "screen": (),
-    "calls": ("calls[].options[].downside", "calls[].from", "calls[].refreshedAt", "calls[].dueAt", "calls[].subject"),
+    "calls": ("calls[].options[].downside", "calls[].from", "calls[].refreshedAt", "calls[].dueAt", "calls[].subject",
+              "calls[].sourceTag"),
     "auth": ("banner", "signin"),
     "auto": ("desks[].since", "desks[].until", "desks[].by", "desks[].why"),
 }

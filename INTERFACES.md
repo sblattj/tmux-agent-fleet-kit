@@ -284,7 +284,12 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   `fleet_mesh.canonical_id`, `get_decision`, `update_decision` (fn under the file lock), `append_decision` and
   `mark_decision` resolve them, and `decision_answer` logs the row id. `origin: "desk"` marks a goal-only call.
   `decision_open` builds the row through one cleaner per optional field (`_clean_options`, `_clean_claims`,
-  `_clean_verified`, `_clean_recheck`); a cleaner raises to refuse the call. `fleet_mesh.py decision get <id> |
+  `_clean_verified`, `_clean_recheck`, `_clean_source`); a cleaner raises to refuse the call. `source` (Q385) is where
+  the call came from, one short word: `probe` (fleet_probe), `listen` (LISTEN's heard asks), `watch` (WATCH asks,
+  TASK-CANDIDATE intake, watch-repos), `human` (`fleet decisions ask` from a shell with no `FLEET_NAME` or `FLEET_ROLE`, or
+  `--source`) or a lane name; left out it is the asker. `fleet_mesh.source_tag(row)` is the one visible text, `from
+  <source>`, empty for rows without one and when it equals `from`; `ll` (asker cell), the TUI card, the page badge,
+  `/api/v1/calls` and the delivered `[decision Qn from X (from probe)]` line all print it. `fleet_mesh.py decision get <id> |
   mark <id> <answer> [answered|answered-elsewhere] | append` (JSON row on stdin) is desk.sh's door to the store.
   `desk.sh take <id>` copies a row verbatim into the goal file (refuses unknown ids and repeats); `desk.sh add <id|->`
   appends a row with `origin: "desk"` first (refuses an existing row id); `desk.sh answer` and `elsewhere` also mark

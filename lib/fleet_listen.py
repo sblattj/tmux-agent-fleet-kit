@@ -692,7 +692,7 @@ class Listener:
             q = "Heard on the call: %s asked \"%s\" (%s). WATCH reading, check before answering." % (
                 u["speaker"], quote, u["clock"] or "time unknown")
             try:
-                res = mesh.t_decision_open({"from": self.name, "question": q, "options": opts})
+                res = mesh.t_decision_open({"from": self.name, "question": q, "options": opts, "source": "listen"})
                 ref = res.split()[1].rstrip(";") if res.startswith("opened ") else "?"
             except Exception as e:  # never let a routing failure kill the pane
                 self.set_status("route", "decision_open failed: %s" % e)

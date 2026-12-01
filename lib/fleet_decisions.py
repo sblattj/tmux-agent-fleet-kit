@@ -234,7 +234,7 @@ def all_calls():
         calls[d["id"]] = {"id": d["id"], "at": d.get("at"), "from": d.get("from"), "question": d.get("question") or "",
                           "rawOptions": d.get("options") or [], "allow": d.get("allow"), "relayTo": [],
                           "mesh": d.get("status"), "goal": None, "answer": d.get("answer"),
-                          "watch": clean_watch(d.get("watch"))}
+                          "watch": clean_watch(d.get("watch")), "source": d.get("source")}
     alias = {a: d["id"] for d in mesh.decisions() for a in (d.get("aliases") or [])}  # issue #58: old desk ids
     for g in goal_items():
         gid = g.get("id")
@@ -247,7 +247,7 @@ def all_calls():
             inline = g.get("options") or inline
             c = calls[gid] = {"id": gid, "at": g.get("at"), "from": g.get("from"), "question": q,
                               "rawOptions": inline, "allow": None, "relayTo": [], "mesh": None, "goal": None,
-                              "answer": g.get("answer"), "watch": None}
+                              "answer": g.get("answer"), "watch": None, "source": g.get("source")}
         elif c["mesh"] is not None:
             if not c["rawOptions"]:  # a desk-added row (#58) keeps its options inline in the question text
                 q, inline = split_inline(g.get("question") or "")
@@ -306,7 +306,8 @@ def open_cards(include_snoozed=False):
                 "alsoAskedBy": [a for a in askers if a != prim["from"]], "dupIds": [d["id"] for d in dups],
                 "conflict": prim.get("conflict"),
                 "askerOf": {d["id"]: _uniq([d["from"]] + d["relayTo"]) for d in [prim] + dups},
-                "watch": watch_of(prim["id"], prim, meta), "task": (meta.get(prim["id"]) or {}).get("kind")}
+                "watch": watch_of(prim["id"], prim, meta), "task": (meta.get(prim["id"]) or {}).get("kind"),
+                "sourceTag": mesh.source_tag(prim)}
         card.update(_rev_fields(prim["id"], rows))
         card.update(card_claims(prim["id"], card["options"]))
         card["unchecked"] = card_unchecked(prim["id"])  # issue #62
@@ -385,7 +386,7 @@ def called_list():
                     "acted": (None if not rep else ("acted on" if rep.get("ok") else "act failed")),
                     "actedNote": rep.get("note") if rep else None, "source": ln.get("source"),
                     "watch": watch_of(cid, c, meta), "task": (meta.get(cid) or {}).get("kind"),
-                    "forwarded": ln.get("forwarded"), "learned": learned.get(cid)})
+                    "forwarded": ln.get("forwarded"), "learned": learned.get(cid), "sourceTag": mesh.source_tag(c)})
     out.sort(key=lambda r: (r.get("at") or "", _idnum(r["id"])), reverse=True)
     return out
 
@@ -707,7 +708,7 @@ def parse_duration(s):
     return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
 
 
-def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout):
+def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, source=None):
     mesh.side_refuse("open")  # a side run asks through its parent lane, never the desk (issue #12)
     if not force_new:
         for h in find(question):
@@ -716,7 +717,12 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout):
                 raw = (all_calls().get(h["id"]) or {}).get("rawOptions") or options
                 out.write('answered before: %s at %s: "%s"\n' % (h["id"], h.get("at"), h.get("verbatim")))
                 return answer_code(h.get("verbatim"), ln.get("kind"), raw)
-    args = {"question": question, "options": options, "from": os.environ.get("FLEET_NAME")}
+    # the human's own shell: no lane name, no role (Q385: the call is asked by and tagged "human")
+    human = not os.environ.get("FLEET_ROLE") and not os.environ.get("FLEET_NAME")
+    args = {"question": question, "options": options, "from": os.environ.get("FLEET_NAME") or ("human" if human else None)}
+    src = source or ("human" if human else None)
+    if src:
+        args["source"] = src
     if allow:
         args["allow"] = allow
     res = mesh.t_decision_open(args)
@@ -1409,7 +1415,7 @@ def _intake_lines(text, out, desk, orch, probe_c):
             repo = repo_of(ref, w.get("url") or url)
             opts = TASK_OPTIONS + ([PROBE_OPTION % repo] if repo else [])
             res = mesh.t_decision_open({"from": desk, "question": q, "options": opts,
-                                        "allow": ["pick", "snooze", "refuse"], "watch": w})
+                                        "allow": ["pick", "snooze", "refuse"], "watch": w, "source": "watch"})
             cid = re.match(r"opened (Q\d+)", res).group(1)
             extra = {"target": repo} if repo else {}
             register_call(cid, "task-candidate", watch=w, task={"eid": eid, "ref": ref, "quote": quote,
@@ -1856,9 +1862,10 @@ class Tui:
         return open_cards()[0]
 
     def render_card(self, c, sel):
-        lines = ["%s %s  from %s  %s%s" % (">" if sel else " ", c["id"], c["from"], c["ago"],
-                                          ("   also asked by: " + ", ".join(c["alsoAskedBy"])) if c["alsoAskedBy"]
-                                          else "")]
+        lines = ["%s %s  from %s%s  %s%s" % (">" if sel else " ", c["id"], c["from"],
+                                            ("  [%s]" % c["sourceTag"]) if c.get("sourceTag") else "", c["ago"],
+                                            ("   also asked by: " + ", ".join(c["alsoAskedBy"])) if c["alsoAskedBy"]
+                                            else "")]
         lines.append("    " + c["question"])
         if c.get("revSummary"):  # issue #60
             r = c.get("revision") or {}
@@ -1897,8 +1904,9 @@ class Tui:
         for r in rows:
             b = {"relayed": "relayed %s" % r["time"], "queued": "queued (no live lane)", "reopened": "reopened",
                  "failed": "relay FAILED [t retry]"}[r["badge"]]
-            lines.append('  %s%s  "%s"  -> %s  %s%s%s%s' % (
-                r["id"], ("  [%s]" % (r["watch"].get("sourceKind") or "watch")) if r.get("watch") else "",
+            lines.append('  %s%s%s  "%s"  -> %s  %s%s%s%s' % (
+                r["id"], ("  [%s]" % r["sourceTag"]) if r.get("sourceTag") else "",
+                ("  [%s]" % (r["watch"].get("sourceKind") or "watch")) if r.get("watch") else "",
                 r["verbatim"], ", ".join(r["relayedTo"]) or "?", b, ("  " + r["acted"]) if r["acted"] else "",
                 ("  TASK -> %s" % r["forwarded"]) if r.get("forwarded") else "",
                 ("  learned %s" % r["learned"]) if r.get("learned") else ""))
@@ -2233,8 +2241,8 @@ def main(argv):
             return 0
         if cmd == "ask":
             if not rest:
-                raise ValueError("usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m]")
-            q, opts, allow, wait, timeout, new = rest[0], [], None, False, 1800.0, False
+                raise ValueError("usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S]")
+            q, opts, allow, wait, timeout, new, src = rest[0], [], None, False, 1800.0, False, None
             i = 1
             while i < len(rest):
                 f = rest[i]
@@ -2253,9 +2261,12 @@ def main(argv):
                 elif f == "--new":
                     new = True
                     i += 1
+                elif f == "--source" and i + 1 < len(rest):
+                    src = rest[i + 1]
+                    i += 2
                 else:
                     raise ValueError("unknown ask flag %s" % f)
-            return ask(q, opts, allow, wait, timeout, new)
+            return ask(q, opts, allow, wait, timeout, new, source=src)
         if cmd == "report":
             if len(rest) < 2 or rest[1] not in ("ok", "fail"):
                 raise ValueError("usage: report <id> ok|fail [note]")

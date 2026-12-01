@@ -1063,7 +1063,7 @@ def report(pid, found, summary="", quotes=None, url=None, solutions=None):
                 q += " Quotes: " + " / ".join('"%s"' % x for x in quotes)
             opts = list(CHOICES)
         res = mesh.t_decision_open({"question": q, "options": opts, "allow": ["pick"],
-                                    "from": mesh.desk_name()})
+                                    "from": mesh.desk_name(), "source": "probe"})
         cid = _decision_id(res)
         if not cid:
             raise RuntimeError("decision_open gave no id: %s" % res)

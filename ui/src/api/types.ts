@@ -122,6 +122,8 @@ export interface Call {
   at: string;
   question: string;
   options: CallOption[];
+  /** Q385: where the call came from ("from probe", "from listen"); null for old rows and lane-opened calls */
+  sourceTag?: string | null;
   /** #140: when it opened and was last refreshed, and the one-line age ("asked 3h ago, not refreshed", "STALE: ...") */
   openedAt?: string;
   refreshedAt?: string | null;

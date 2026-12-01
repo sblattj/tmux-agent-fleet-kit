@@ -38,6 +38,16 @@ describe("CallCards on the contract fixture", () => {
     expect(within(card("Q902")).queryByText(/STALE/)).toBeNull();
   });
 
+  test("Q385: a call's source tag shows next to its asker; an old row without one shows nothing new", () => {
+    const { api } = recordingApi();
+    const probe: Call = { ...calls[0], id: "Q20", num: "20", from: "DECIDE", sourceTag: "from probe" };
+    const listen: Call = { ...calls[0], id: "Q21", num: "21", from: "LISTEN", sourceTag: "from listen" };
+    render(<CallCards calls={[probe, listen, ...calls]} api={api} />);
+    expect(within(card("Q20")).getByText(/\[from probe\]/)).toBeTruthy();
+    expect(within(card("Q21")).getByText(/\[from listen\]/)).toBeTruthy();
+    expect(card("Q901").querySelector(".call-source")).toBeNull();
+  });
+
   test("(rec) follows the flag, not the position", () => {
     const { api } = recordingApi();
     const c: Call = {
