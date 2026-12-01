@@ -50,7 +50,7 @@
 #   fleet side start|end|ls|show|adopt-ach ...          side runs: a lane's child runs outside tmux (lib/fleet_side.py)
 #   fleet feed start URL --token-file PATH [...]|ls|stop N|status N
 #                                                       follow a remote call transcript into a local file for fleet listen (lib/fleet_feed.py)
-#   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run] [FILE|-]
+#   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--yes] [--dry-run] [FILE|-]
 #                                                       a standing loop lane per PR (issue #115): registers the loop and launches
 #                                                       its goal lane (fleet-goal new/condition + fleet launch ... goal); an
 #                                                       existing loop is not launched twice; a snapshot (FILE|-) lets it
@@ -87,7 +87,13 @@
 #
 # launch opts:
 #   --cli claude|codex|opencode|kiro|agy  which CLI (default claude; agy = Antigravity CLI)
-#   --model M                     model (claude default: roles.toml [model] for the role, then opus, also when that lookup fails; others: the CLI default)
+#   --model M                     model (claude default: roles.toml [model] for the role, then the cost-mode preset, then opus, also when
+#                                 that lookup fails; others: the CLI default). Under cost mode a goal-mode worker gets opus when its goal
+#                                 complexity is at least roles.toml cost_worker_top_model_min_complexity (4), else sonnet. The roster
+#                                 records modelSource: flag, file, cost-mode or kit (issue #147)
+#   --yes                         launch past the cost-mode spend guard (cost_cap reached today); a resume, a fresh reopen from the
+#                                 lane's handoff, a desk launch and a dry run are not guarded. Cost mode on also exports
+#                                 CLAUDE_CODE_DISABLE_ARTIFACT=1 in a claude lane (--env CLAUDE_CODE_DISABLE_ARTIFACT=0 wins)
 #   --cost-tag T                  FLEET_COST_TAG and OTEL fleet.cost_tag (else a goal-mode worker's goal costTag, else roles.toml cost_tag);
 #                                 only the lane's own: an inherited FLEET_COST_TAG or fleet.cost_tag is dropped, never doubled
 #   --dir D                       working dir (default $FLEET_DIR, else $PWD)
@@ -297,6 +303,10 @@ env_add() { # KEY=VALUE source : append to ENVK/ENVV (a later KEY replaces an ea
   ENVK+=("$k"); ENVV+=("$v")
 }
 
+goal_path_of() { # condition text -> the goal JSON path fleet-goal condition names, or nothing
+  printf '%s' "$1" | sed -n 's|^/goal Work the living goal file \(/[^ ]*\.json\)\. Read it.*|\1|p' | head -1
+}
+
 desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has no live pane, or FAIL with the hint
   local d=$1 np=$2 dr=$3 a
   if pane_alive "$(roster_get ROUTE pane)" && pane_alive "$(roster_get DECIDE pane)"; then return 0; fi
@@ -311,11 +321,11 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 # ---------------------------------------------------------------- launch
 cmd_launch() {
   local cli=claude model= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local mcpadd= mcponly= mcpset=0 costtag=
+  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
-      --model) [ $# -ge 2 ] || usage; model=$2; shift 2 ;;
+      --model) [ $# -ge 2 ] || usage; model=$2; modelflag=1; shift 2 ;;
       --dir) [ $# -ge 2 ] || usage; dir=$2; shift 2 ;;
       --split-right-of) [ $# -ge 2 ] || usage; split=$2; splitdir=${splitdir:-right}; shift 2 ;;
       --split) [ $# -ge 2 ] || usage; splitdir=$2; shift 2 ;;
@@ -331,6 +341,7 @@ cmd_launch() {
       --dry-run) dry=1; shift ;;
       --no-proof) noproof=1; shift ;;
       --no-desks) nodesks=1; shift ;;
+      --yes) yes=1; shift ;;
       -h|--help) usage ;;
       -*) die "unknown flag $1" ;;
       *) break ;;
@@ -374,22 +385,6 @@ cmd_launch() {
   [ -n "$dir" ] || dir=${FLEET_DIR:-$PWD}
   [ -d "$dir" ] || die "directory does not exist: $dir"
   dir=$(cd "$dir" && pwd -P)
-  # issue #143: --model beats roles.toml [model], which beats the kit default (opus, claude only)
-  if [ -z "$model" ]; then
-    local mrow msrc mrc=0
-    mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" --source) || mrc=$?
-    [ "$mrc" = 0 ] || mrow=
-    model=${mrow%%$'\t'*}; msrc=
-    case $mrow in *$'\t'*) msrc=${mrow#*$'\t'} ;; esac
-    if [ -z "$model" ] && [ "$cli" = claude ]; then # the resolver failed or printed nothing: never launch claude bare
-      printf 'fleet: could not resolve the model for role %s from roles.toml (fleet roles get exit %s); falling back to opus\n' \
-        "$role" "$mrc" >&2
-      model=opus
-    elif [ -n "$model" ] && [ "$cli" = claude ] && [ "$msrc" = kit ]; then
-      printf 'fleet: model %s is the kit default for role %s (set [model] in roles.toml: %s)\n' "$model" "$role" \
-        "$(python3 "$ROOT/lib/fleet_roles.py" path)" >&2
-    fi
-  fi
   case $costtag in *[[:space:],=]*) die "--cost-tag must not contain spaces, commas or =: $costtag" ;; esac
 
   local sid= text= resume=0
@@ -428,6 +423,62 @@ cmd_launch() {
       sid=$arg; resume=1 ;;
     *) usage ;;
   esac
+
+  # issue #147: a goal-mode worker's goal file (from the condition fleet-goal writes): its costTag and, under cost
+  # mode, its complexity. A relaunch is a resume or a fresh start from the lane's own handoff (fleet reopen,
+  # fleet restore, fleet desks up); it and a desk launch are not explicit launches for the spend guard.
+  local gpath= relaunch=0 mgoal=
+  if [ "$mode" = goal ] && [ "$role" = worker ]; then gpath=$(goal_path_of "$text"); fi
+  if [ "$mode" = resume ] || { [ "$mode" = prompt ] && [ "$arg" = "$STATE/handoff/$name.md" ]; }; then relaunch=1; fi
+  # the model lookup's goal: this launch's, else (a worker's relaunch) the goalFile its goal launch left in the roster,
+  # so a reopen under cost mode keeps the complexity's model instead of falling to the no-goal sonnet
+  mgoal=$gpath
+  if [ -z "$mgoal" ] && [ "$relaunch" = 1 ] && [ "$role" = worker ]; then mgoal=$(roster_get "$name" goalFile); fi
+  # issue #143: --model beats roles.toml [model], which beats the cost-mode preset (#147), which beats the kit default
+  # (opus, claude only). The roster's modelSource says which: flag, file, cost-mode or kit (#147).
+  local mrow= msrc= mrc=0 modelsrc=kit
+  if [ "$modelflag" = 0 ]; then
+    mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" ${mgoal:+--goal "$mgoal"} --source) || mrc=$?
+  elif [ "$relaunch" = 1 ] || [ "$mode" = desk ]; then # only to name the source of a relayed --model (below), quietly
+    mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" ${mgoal:+--goal "$mgoal"} --source 2>/dev/null) || mrc=$?
+  fi
+  [ "$mrc" = 0 ] || mrow=
+  case $mrow in *$'\t'*) msrc=${mrow#*$'\t'} ;; esac
+  if [ "$modelflag" = 1 ]; then
+    modelsrc=flag
+    # fleet reopen, restore and desks up pass the row's (or roles.toml's) model as --model: a relaunch keeps the row's
+    # source, and a relaunch or desk launch whose --model is what the lookup gives takes the lookup's source
+    if [ "$relaunch" = 1 ] && [ "$model" = "$(roster_get "$name" model)" ] && [ -n "$(roster_get "$name" modelSource)" ]; then
+      modelsrc=$(roster_get "$name" modelSource)
+    elif { [ "$relaunch" = 1 ] || [ "$mode" = desk ]; } && [ -n "$msrc" ] && [ "$model" = "${mrow%%$'\t'*}" ]; then
+      modelsrc=$msrc
+    fi
+  else
+    model=${mrow%%$'\t'*}
+    [ -z "$msrc" ] || modelsrc=$msrc
+    if [ -z "$model" ] && [ "$cli" = claude ]; then # the resolver failed or printed nothing: never launch claude bare
+      printf 'fleet: could not resolve the model for role %s from roles.toml (fleet roles get exit %s); falling back to opus\n' \
+        "$role" "$mrc" >&2
+      model=opus modelsrc=kit
+    elif [ -n "$model" ] && [ "$cli" = claude ] && [ "$msrc" = kit ]; then
+      printf 'fleet: model %s is the kit default for role %s (set [model] in roles.toml: %s)\n' "$model" "$role" \
+        "$(python3 "$ROOT/lib/fleet_roles.py" path)" >&2
+    elif [ "$msrc" = cost-mode ] && [ "$mode" = goal ] && [ -n "$gpath" ] && [ -f "$gpath" ] \
+         && ! jq -e '(.complexity | type) == "number"' "$gpath" >/dev/null 2>&1; then
+      printf 'note: goal has no complexity; cost mode picks sonnet (set complexity 1-10 for opus at >= %s)\n' \
+        "$(python3 "$ROOT/lib/fleet_roles.py" get cost_worker_top_model_min_complexity 2>/dev/null || echo 4)" >&2
+    fi
+  fi
+
+  # issue #147: the cost-mode spend guard. An explicit launch (not a relaunch, a desk launch or a dry run) past
+  # cost_cap needs --yes; the guard's lines go to stderr as they are, and only its FAIL refuses (a crash does not).
+  if [ "$dry" = 0 ] && [ "$relaunch" = 0 ] && [ "$mode" != desk ]; then
+    local gout grc=0
+    if [ "$yes" = 1 ]; then gout=$(python3 "$ROOT/lib/fleet_cost_mode.py" guard --yes 2>&1 >/dev/null) || grc=$?
+    else gout=$(python3 "$ROOT/lib/fleet_cost_mode.py" guard 2>&1 >/dev/null) || grc=$?; fi
+    [ -z "$gout" ] || printf '%s\n' "$gout" >&2
+    if [ "$grc" = 1 ] && printf '%s\n' "$gout" | grep -q '^FAIL spend '; then exit 1; fi
+  fi
 
   # binary
   local bin binvar
@@ -483,8 +534,6 @@ cmd_launch() {
   # issue #143: cost tag. --cost-tag, else a goal-mode worker's goal file costTag, else a non-worker role's roles.toml
   # cost_tag, else (resume only) the launch record's costTag. Nothing found means no export (today's behavior).
   if [ -z "$costtag" ] && [ "$mode" = goal ] && [ "$role" = worker ]; then
-    local gpath
-    gpath=$(printf '%s' "$text" | sed -n 's|^/goal Work the living goal file \(/[^ ]*\.json\)\. Read it.*|\1|p' | head -1)
     [ -z "$gpath" ] || costtag=$(jq -r 'if (.costTag|type)=="string" then .costTag else empty end' "$gpath" 2>/dev/null || true)
   elif [ -z "$costtag" ] && [ "$role" != worker ]; then
     costtag=$(python3 "$ROOT/lib/fleet_roles.py" get cost_tag "$role" || true)
@@ -625,6 +674,10 @@ cmd_launch() {
       exports="export $SKIPVAR=1 FLEET_MESH=$(printf '%q' "$ROOT/lib/fleet_mesh.py")"  # role hooks: mirror SendMessage, add skill add-ons (#82)
       # issue #5: a standing desk never hands its session to a background job on exit (that job would keep the name)
       case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth|*:browse) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1" ;; esac
+      # issue #147: cost mode drops the Artifact tool's schema (about 12-16k tokens a session). Here, before the --env
+      # lines, so --env CLAUDE_CODE_DISABLE_ARTIFACT=0 opts a lane back in; never in launch.json, so a reopen after
+      # the mode is off goes without it. Mode off: not exported.
+      if python3 "$ROOT/lib/fleet_cost_mode.py" is-on 2>/dev/null; then exports="$exports CLAUDE_CODE_DISABLE_ARTIFACT=1"; fi
       if [ "$resume" = 1 ]; then
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny$rflags --resume $sid"
       else
@@ -798,7 +851,8 @@ EOF
   roster_merge "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end)')"
+    --arg msrc "$modelsrc" --arg gfile "$gpath" \
+    '{name:$name,cli:$cli,mode:$mode,role:$role,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $gfile=="" then {} else {goalFile:$gfile} end)')"
   flog "$name launched cli=$cli mode=$mode pane=$pane"
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
@@ -1250,7 +1304,7 @@ proof_agy() { # name pane mode resume-sid log
 
 # ---------------------------------------------------------------- other commands
 cmd_ls() {
-  [ -s "$ROSTER" ] || { echo "(no lanes)"; return 0; }
+  [ -s "$ROSTER" ] || { echo "(no lanes)"; cost_ls_line; return 0; }
   local names n pane alive meshes mesh sides
   names=$(jq -r 'keys[]' "$ROSTER")
   # mesh=yes: the lane has the fleet MCP (peer_inbox); no: it reads $FLEET_STATE/inbox/<name>.jsonl by hand
@@ -1266,6 +1320,10 @@ cmd_ls() {
     printf '%s\n' "$sides" | awk -F '\t' -v n="$n" '$1 == n {print $2}'
   done
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_side.py" roster --gone 2>/dev/null || true
+  cost_ls_line
+}
+cost_ls_line() { # issue #147: the cost-mode footer of fleet ls (`cost mode: on (...)`); the mode off prints nothing
+  FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_cost_mode.py" ls-line 2>/dev/null || true
 }
 
 cmd_attach() { tm attach -t "=$SESSION"; }

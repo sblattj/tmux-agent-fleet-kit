@@ -96,6 +96,12 @@ t "AUTH's pane is gone" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | 
 
 # ---- (1) tick's desks-down line
 eq "(1) idle_park AUTH parked: no desks-down warning" "" "$(tickw)"
+# issue #147: fleet park stamped idleParked true, so AUTH stays parked by design with the file gone or idle_park off
+# (test_cost_mode_lifecycle.sh covers that in full). The controls below are about a row from before the stamp (the
+# #143 rule: parked AND idle_park set now), so drop the stamp for the rest of this file
+eq "(1) park stamped AUTH idleParked true" true "$(rget AUTH idleParked)"
+eq "(1) stamped AUTH, no file: still no desks-down warning" "" "$(FLEET_ROLES_FILE=$NOFILE tickw)"
+jq '.AUTH |= del(.idleParked)' "$R" > "$R.t" && mv "$R.t" "$R"
 eq "(1) no file: today's warning for the parked AUTH" "WARN desks down: deskA (AUTH missing); run fleet desks up" \
   "$(FLEET_ROLES_FILE=$NOFILE tickw)"
 wfile "$T/off.toml" '[idle_park]

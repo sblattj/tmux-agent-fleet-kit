@@ -32,6 +32,19 @@ expect "new has all required keys" jq -e 'has("goal") and has("phases") and has(
 jq '.keepTools=["Workflow"]' "$g" > "$g.kt" && expect "check accepts keepTools [Workflow]" "$GOAL" check "$g.kt"
 jq '.keepTools=["Bogus"]' "$g" > "$g.kt" && expect_not "check refuses an unknown keepTools entry" "$GOAL" check "$g.kt"
 jq '.keepTools="Workflow"' "$g" > "$g.kt" && expect_not "check refuses a non-list keepTools" "$GOAL" check "$g.kt"
+# issue #147: optional integer complexity 1..10 (cost mode: a worker goal this complex gets the top model)
+for c in 1 4 10; do
+  jq ".complexity=$c" "$g" > "$g.kt" && expect "check accepts complexity $c" "$GOAL" check "$g.kt"
+done
+for c in 0 11 4.5 '"5"' true null -1; do
+  jq ".complexity=$c" "$g" > "$g.kt"
+  out=$("$GOAL" check "$g.kt" 2>&1); rc=$?
+  if [ $rc -ne 0 ] && contains "$out" "FAIL $g.kt: complexity: must be a whole number from 1 to 10"; then
+    pass "check refuses complexity $c and names the key"
+  else
+    fail "check refuses complexity $c and names the key (rc=$rc out=$out)"
+  fi
+done
 rm -f "$g.kt"
 
 # --- condition lint

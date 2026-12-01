@@ -484,12 +484,14 @@ def _write_goal(key, role, lane, url):
     return goal, cond
 
 
-def launch_argv(lane, cli, cond, dir_=None, no_proof=False):
+def launch_argv(lane, cli, cond, dir_=None, no_proof=False, yes=False):
     a = [fleet_bin(), "launch", "--cli", cli, "--role", "worker"]
     if dir_:
         a += ["--dir", dir_]
     if no_proof:
         a.append("--no-proof")
+    if yes:  # issue #147: past the cost-mode spend cap a launch needs --yes
+        a.append("--yes")
     return a + [lane, "goal", cond]
 
 
@@ -499,7 +501,7 @@ def _guard(verb):
         raise PermissionError("role %s can't pr-loop %s" % (role, verb))
 
 
-def start(key, role, cli="claude", dir_=None, no_proof=False, dry_run=False, ev=None, out=print):
+def start(key, role, cli="claude", dir_=None, no_proof=False, dry_run=False, ev=None, out=print, yes=False):
     """Register and launch a loop. Returns (verb, lane): START, LIVE (exists, not relaunched), DRY. Raises on
     failure; a failed launch registers nothing."""
     parse_key(key)
@@ -521,12 +523,12 @@ def start(key, role, cli="claude", dir_=None, no_proof=False, dry_run=False, ev=
         out("would run: fleet-goal condition %s/%s.goal.json --report-to ROUTE --turns %d" % (
             loop_dir(), lane, GOAL_TURNS))
         out("would run: %s" % " ".join(["fleet"] + launch_argv(lane, cli, "%s/%s.cond.txt" % (
-            loop_dir(), lane), dir_, no_proof)[1:]))
+            loop_dir(), lane), dir_, no_proof, yes)[1:]))
         out("goal: %s" % goal_doc(key, role, lane, url)["goal"])
         return "DRY", lane
     _guard("start")
     _goal, cond = _write_goal(key, role, lane, url)
-    r = _run(launch_argv(lane, cli, cond, dir_, no_proof), stdin=subprocess.DEVNULL, timeout=900)
+    r = _run(launch_argv(lane, cli, cond, dir_, no_proof, yes), stdin=subprocess.DEVNULL, timeout=900)
     if r.returncode != 0:
         raise RuntimeError("fleet launch %s: %s" % (lane, (r.stderr.strip() or r.stdout.strip())[-400:]))
     entry = {"key": key, "as": role, "lane": lane, "cli": cli, "goal": _goal, "createdAt": now_iso(),
@@ -752,7 +754,7 @@ def cmd_start(a):
     elif not a.as_:
         _die("start: --as reviewer|author is required without a snapshot (FILE or -)", 2)
     try:
-        verb, lane = start(a.key, a.as_ or ev["as"], a.cli, a.dir, a.no_proof, a.dry_run, ev=ev)
+        verb, lane = start(a.key, a.as_ or ev["as"], a.cli, a.dir, a.no_proof, a.dry_run, ev=ev, yes=a.yes)
     except PermissionError as e:
         _die(str(e))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
@@ -784,7 +786,7 @@ def cmd_sweep(a):
             print("SKIP %s %s as=%s next=%s" % (key, ev["state"], ev["as"], json.dumps(ev["next"])))
             continue
         try:
-            verb, lane = start(key, ev["as"], a.cli, a.dir, a.no_proof, False, ev=ev)
+            verb, lane = start(key, ev["as"], a.cli, a.dir, a.no_proof, False, ev=ev, yes=a.yes)
             if verb != "START":
                 was = (cur or {}).get("state")
                 edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
@@ -840,6 +842,7 @@ def main(argv):
     p.add_argument("--cli", default="claude", choices=CLIS)
     p.add_argument("--dir")
     p.add_argument("--no-proof", action="store_true")
+    p.add_argument("--yes", action="store_true", help="launch past the cost-mode spend cap (issue #147)")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_start)
     p = sub.add_parser("sweep")
@@ -848,6 +851,7 @@ def main(argv):
     p.add_argument("--cli", default="claude", choices=CLIS)
     p.add_argument("--dir")
     p.add_argument("--no-proof", action="store_true")
+    p.add_argument("--yes", action="store_true", help="launch past the cost-mode spend cap (issue #147)")
     p.set_defaults(fn=cmd_sweep)
     p = sub.add_parser("eval")
     p.add_argument("file", nargs="?", default="-")

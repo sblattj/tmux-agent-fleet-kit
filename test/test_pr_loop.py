@@ -510,5 +510,20 @@ class TestWatchWake(StateCase):
         self.assertFalse(os.path.exists(os.path.join(self.state, "inbox", "prl-widget-12.jsonl")))
 
 
+class TestSpendCapYes(unittest.TestCase):
+    """Issue #147: past the cost-mode spend cap a launch needs --yes; pr-loop start/sweep pass it through."""
+
+    def test_yes_is_passed_to_the_launch_only_when_asked(self):
+        self.assertNotIn("--yes", P.launch_argv("PR-acme-widget-7", "claude", "/tmp/c.txt"))
+        a = P.launch_argv("PR-acme-widget-7", "claude", "/tmp/c.txt", yes=True)
+        self.assertEqual(a[-4:], ["--yes", "PR-acme-widget-7", "goal", "/tmp/c.txt"])
+
+    def test_start_and_sweep_accept_yes(self):
+        for verb in ("start", "sweep"):
+            r = subprocess.run([sys.executable, os.path.join(LIB, "fleet_pr_loop.py"), verb, "--help"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertIn("--yes", r.stdout, verb)
+
+
 if __name__ == "__main__":
     unittest.main()

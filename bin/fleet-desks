@@ -3,7 +3,8 @@
 # docs/design/auth-desk.md). Dispatched as `fleet desks`.
 #
 #   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--no-proof] [--dry-run]
-#   fleet desks status   one line per desk: live or down (its roster pane; parked when roles.toml idle_park parked it),
+#   fleet desks status   one line per desk: live or down (its roster pane; parked when it was idle-parked: `parked
+#                        (roles.toml idle_park|cost mode idle_park|idle-parked): a message reopens it`),
 #                        and WATCH/LEARN `auto: on|off (...)`
 #                        (issue #142, `fleet auto`). Read-only, so any lane may run it.
 #
@@ -46,19 +47,25 @@
 #   model   with no --model flag and --cli claude, each desk this run launches fresh gets its own `--model` from
 #           [model] (role line, else default, else the kit's opus), so --dry-run shows each desk's model. --model beats
 #           the file for every desk. With no model line anywhere it prints ONE line first: `models: kit default opus for
-#           every desk (roles.toml: PATH)`. A resumed desk keeps its roster model.
+#           every desk (roles.toml: PATH)`. A resumed desk keeps its roster model only when that model came from
+#           --model (roster modelSource flag) or the row predates modelSource; otherwise fleet launch resolves it again
+#           (roles.toml, then the cost-mode preset; issue #147).
 #   desks   `desks = [...]` restricts the desks this run may start, the same set as --only ('<D> not in roles.toml
 #           desks: left down'); --only beats it. Missing desks leave their pair's window with the desks that are there
 #           (deskA with AUTH ROUTE DECIDE keeps its layout; deskB with WATCH alone gets its status pane, no tidy); the
 #           live-nudge step runs only for a wanted or live WATCH. `fleet desks status` says 'not in roles.toml desks'.
-#   idle_park a desk whose roster status is parked while [idle_park] sets its role (not off) was parked on purpose
-#           (`fleet tick` action park): every run, --resume included, leaves it down with '<D> parked (roles.toml
-#           idle_park): a message reopens it', since a fresh launch would replace the parked session and `fleet
+#   idle_park a desk whose roster status is parked and whose roster idleParked stamp is true (fleet park writes it;
+#           issue #147: it holds after the cost mode goes off or idle_park leaves roles.toml), or a row with no stamp
+#           while idle_park sets its role now (not off), was parked on purpose (`fleet tick` action park): every run,
+#           --resume included, leaves it down with '<D> parked (roles.toml idle_park): a message reopens it' ("cost
+#           mode idle_park" when the cost-mode preset sets it now, "idle-parked" when nothing does any more), since a
+#           fresh launch would replace the parked session and `fleet
 #           restore` (which runs desks up --resume) must not wake it either. Its pair's window keeps the desks that are
 #           there (no tidy, as for a desk the file leaves out). --reopen D lifts that for D only: `fleet reopen D` of a
 #           desk runs `fleet desks up --only D --reopen D` (with --resume unless --fresh) so D comes back into its own
 #           window and place.
-#   wake    [wake] role = event|cron:<d>|expiry appends one sentence to that desk's launch brief (nothing when unset). It
+#   wake    [wake] role = event|cron:<d>|expiry appends one sentence to that desk's launch brief (nothing when unset;
+#           `Wake (roles.toml): ...`, or `Wake (cost mode): ...` when the cost-mode preset set it, issue #147). It
 #           reaches a FRESH desk only: a resumed desk keeps its session's brief. WATCH with wake=event also gets no
 #           live-nudge watcher (it is a timer nudge). A file that fails `fleet roles check` is ignored with one warning.
 # FLEET_DESK_PASSTHROUGH (default 1, v0.8.1; issue #41): unset or 1, every run (live desks too) runs
@@ -90,14 +97,31 @@ file_desks() { # roles.toml desks list (upper case, space-joined) when the file 
   [ "$src" = file ] && printf '%s' "$v" || true
 }
 
+stamp() { # desk -> "true"/"false" from its roster idleParked stamp (issue #147), or nothing for a row without one
+  [ -s "$ROSTER" ] || return 0
+  jq -r --arg n "$1" '.[$n] // {} | if has("idleParked") then (.idleParked == true | tostring) else empty end' "$ROSTER" 2>/dev/null || true
+}
+park_label() { # desk idle_park-value idle_park-source -> what parked it, for its messages (issue #147)
+  case $2 in ''|off) echo idle-parked ;; *) if [ "$3" = cost-mode ]; then echo "cost mode idle_park"; else echo "roles.toml idle_park"; fi ;; esac
+}
+parked_by_design() { # desk idle_park-value -> 0 when the desk is parked on purpose: roster status parked, an idle-parkable
+  # role, and the idleParked stamp true; a legacy row (no stamp) when idle_park is set now (not off), the #143 rule
+  local st
+  case $1 in AUTH|WATCH|LEARN|BROWSE) ;; *) return 1 ;; esac
+  [ "$(roster_get "$1" status)" = parked ] || return 1
+  st=$(stamp "$1")
+  case $st in true) return 0 ;; false) return 1 ;; esac
+  [ -n "$2" ] && [ "$2" != off ]
+}
+
 if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN automation state
   fdesks=$(file_desks)
   for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE; do
     p=$(roster_get "$d" pane)
+    ipr=; case $d in AUTH|WATCH|LEARN|BROWSE) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
+    ipv=${ipr%%$'\t'*}; ips=; case $ipr in *$'\t'*) ips=${ipr#*$'\t'} ;; esac
     if pane_alive "$p"; then st="live (pane $p)"
-    elif [ "$(roster_get "$d" status)" = parked ] && case $d in AUTH|WATCH|LEARN|BROWSE) true ;; *) false ;; esac \
-         && case $(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" 2>/dev/null) in ''|off) false ;; *) true ;; esac
-    then st="parked (roles.toml idle_park): a message reopens it"  # issue #143
+    elif parked_by_design "$d" "$ipv"; then st="parked ($(park_label "$d" "$ipv" "$ips")): a message reopens it"  # issue #143/#147
     elif [ -n "$p" ]; then st="down"
     elif [ -n "$fdesks" ] && case " $fdesks " in *" $d "*) false ;; *) true ;; esac; then st="not in roles.toml desks"
     else st="not launched"; fi
@@ -169,17 +193,21 @@ if [ -z "$model" ] && [ "$cli" = claude ] && [ -n "$rolesjson" ] \
   echo "models: kit default opus for every desk (roles.toml: $(printf '%s' "$rolesjson" | jq -r .path))"
 fi
 
-idle_parked() { # desk -> 0 when roles.toml idle_park parked it on purpose (issue #143): roster status parked, and
-  # [idle_park] sets its role (not off); never the desk --reopen names (fleet reopen is bringing that one back)
-  local v
+role_src() { # role setting -> where the resolved value came from (file, cost-mode, kit), or nothing
+  [ -n "$rolesjson" ] || return 0
+  printf '%s' "$rolesjson" | jq -r --arg r "$1" --arg k "$2" '.roles[] | select(.role == $r) | .[$k].source // empty' 2>/dev/null || true
+}
+src_word() { if [ "$1" = cost-mode ]; then printf 'cost mode'; else printf 'roles.toml'; fi; } # issue #147 wording
+idle_parked() { # desk -> 0 when it was idle-parked on purpose (issue #143/#147, parked_by_design: the roster idleParked
+  # stamp, or for a row without one, idle_park set now); never the desk --reopen names (fleet reopen is bringing it back)
   [ "$1" != "$reopen" ] || return 1
-  case $1 in AUTH|WATCH|LEARN|BROWSE) ;; *) return 1 ;; esac
-  [ "$(roster_get "$1" status)" = parked ] || return 1
-  v=$(role_val "$(printf '%s' "$1" | tr A-Z a-z)" idle_park)
-  [ -n "$v" ] && [ "$v" != off ]
+  parked_by_design "$1" "$(role_val "$(printf '%s' "$1" | tr A-Z a-z)" idle_park)"
 }
 up_ok() { wanted "$1" && ! idle_parked "$1"; } # desk -> 0 when this run may bring it up
-parked_msg() { echo "$1 parked (roles.toml idle_park): a message reopens it"; }
+parked_msg() {
+  local r; r=$(printf '%s' "$1" | tr A-Z a-z)
+  echo "$1 parked ($(park_label "$1" "$(role_val "$r" idle_park)" "$(role_src "$r" idle_park)")): a message reopens it"
+}
 
 run() { if [ "$dry" = 1 ]; then printf 'would run:'; printf ' %q' "$@"; printf '\n'; else "$@"; fi; }
 
@@ -213,12 +241,15 @@ resumable() { # desk -> its roster session id when it can be resumed (claude: th
 }
 
 launch_desk() { # desk [extra fleet launch args...]
-  local d=$1 r b text hf sid dcli dmodel wk dm; shift
+  local d=$1 r b text hf sid dcli dmodel wk ws dm; shift
   r=$(printf '%s' "$d" | tr A-Z a-z); b=brief_$d; text=${!b}
   if [ "$resume" = 1 ]; then
     sid=$(resumable "$d")
     if [ -n "$sid" ]; then
       dcli=$(roster_get "$d" cli); dmodel=$(roster_get "$d" model)
+      # issue #147: only an explicit --model desk (modelSource flag) or a row from before modelSource keeps its model;
+      # otherwise fleet launch resolves it again (roles.toml, the cost mode)
+      case $(roster_get "$d" modelSource) in ''|flag) ;; *) dmodel= ;; esac
       echo "$d resumes its own session $sid"
       # --no-desks: the desks are what this run brings up, so a resumed desk must not ask for them first
       run "$FLEET" launch "${lopts[@]}" ${dcli:+--cli "$dcli"} ${dmodel:+--model "$dmodel"} --no-desks --role "$r" "$@" "$d" resume "$sid"
@@ -231,11 +262,11 @@ launch_desk() { # desk [extra fleet launch args...]
   fi
   # roles.toml wake sentence (issue #143): it is part of the brief, so only a FRESH desk gets it; a resumed desk
   # (branch above) keeps the brief its session already holds
-  wk=$(role_val "$r" wake)
+  wk=$(role_val "$r" wake); ws=$(src_word "$(role_src "$r" wake)")  # issue #147: "cost mode" when the preset set it
   case $wk in
-    event) text="$text Wake (roles.toml): event. Act on inbox messages and wakes only; do not arm recurring timers, loops or Monitors on your own." ;;
-    cron:*) text="$text Wake (roles.toml): $wk. fleet tick sends you a WAKE message after ${wk#cron:} idle; between wakes act on inbox messages only and arm no timers of your own." ;;
-    expiry) text="$text Wake (roles.toml): expiry. fleet tick wakes you before a git-host token reaches its renew window; otherwise act on inbox messages only." ;;
+    event) text="$text Wake ($ws): event. Act on inbox messages and wakes only; do not arm recurring timers, loops or Monitors on your own." ;;
+    cron:*) text="$text Wake ($ws): $wk. fleet tick sends you a WAKE message after ${wk#cron:} idle; between wakes act on inbox messages only and arm no timers of your own." ;;
+    expiry) text="$text Wake ($ws): expiry. fleet tick wakes you before a git-host token reaches its renew window; otherwise act on inbox messages only." ;;
   esac
   # per-desk model: the --model flag (in lopts) beats the file; only a claude desk has a roles.toml model
   dm=; if [ -z "$model" ] && [ "$cli" = claude ]; then dm=$(role_val "$r" model); fi
@@ -401,7 +432,7 @@ live_nudge() { # issue #134: the non-LLM watcher that sends WATCH a LIVE-CALL me
   # issue #143: not for a WATCH the file or --only leaves out or that idle_park parked (and that is not live), nor with
   # wake = event (a timer nudge)
   up_ok WATCH || live WATCH || return 0
-  [ "$(role_val watch wake)" != event ] || { echo "WATCH wake is event (roles.toml): live-nudge watcher not started"; return 0; }
+  [ "$(role_val watch wake)" != event ] || { echo "WATCH wake is event ($(src_word "$(role_src watch wake)")): live-nudge watcher not started"; return 0; }
   live WATCH || [ "$dry" = 1 ] || { echo "no live WATCH desk: live-nudge watcher not started"; return 0; }
   if [ "$dry" = 1 ]; then printf 'would run: %q watch live-nudge ensure\n' "$FLEET"; return 0; fi
   FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION "$FLEET" watch live-nudge ensure || echo "WARN live-nudge watcher not started"

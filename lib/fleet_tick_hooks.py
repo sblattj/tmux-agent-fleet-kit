@@ -47,8 +47,9 @@ sys.path.insert(0, HERE)
 import fleet_roles  # noqa: E402
 
 DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse")
-WAKE_TEXT = "WAKE (roles.toml wake %s): run your standing duties now, then go back to waiting for messages."
-EXPIRY_TEXT = ("WAKE (roles.toml wake expiry): %d git-host token(s) near their renew window; run fleet auth renew.")
+# the first %s is where the wake came from: "roles.toml", or "cost mode" when the cost-mode preset set it (issue #147)
+WAKE_TEXT = "WAKE (%s wake %s): run your standing duties now, then go back to waiting for messages."
+EXPIRY_TEXT = ("WAKE (%s wake expiry): %d git-host token(s) near their renew window; run fleet auth renew.")
 EXPIRY_EVERY = 3600
 EXPIRY_TIMEOUT = 60
 SEND_TIMEOUT = 30
@@ -153,13 +154,18 @@ def _send(frm, to, text, timeout=SEND_TIMEOUT):
 
 # ---- wake cron:D -----------------------------------------------------------------------------------------------
 
+def _src_word(src):
+    """Issue #147: the words a message uses for where a setting came from."""
+    return "cost mode" if src == "cost-mode" else "roles.toml"
+
+
 def _cron_wakes(lanes, settings, now, wake, emit):
     frm = os.environ.get("FLEET_NAME") or "fleet-tick"
     for f in lanes:
         role = f.get("role")
         if f.get("status") != "live" or not f.get("paneAlive") or role not in DESK_ROLES:
             continue
-        v, _ = fleet_roles.resolve("wake", role, settings=settings)
+        v, src = fleet_roles.resolve("wake", role, settings=settings)
         if not (isinstance(v, str) and v.startswith("cron:")):
             continue
         d = fleet_roles.duration_secs(v[5:])
@@ -170,7 +176,7 @@ def _cron_wakes(lanes, settings, now, wake, emit):
         last = _epoch(wake.get(name))
         if idle < d or (last is not None and now - last < d):
             continue
-        ok, detail = _send(frm, name, WAKE_TEXT % v)
+        ok, detail = _send(frm, name, WAKE_TEXT % (_src_word(src), v))
         if ok:
             wake[name] = _iso(now)
             _write_json(os.path.join(_state(), "wake.json"), wake)
@@ -188,7 +194,7 @@ def _expiry_wake(lanes, settings, now, wake, emit):
             + [f for f in lanes if f.get("role") == "auth" and f.get("status") == "parked"])
     if not auth:
         return
-    v, _ = fleet_roles.resolve("wake", "auth", settings=settings)
+    v, src = fleet_roles.resolve("wake", "auth", settings=settings)
     if v != "expiry":
         return
     last = _epoch(wake.get("_expiry_checked"))
@@ -218,7 +224,7 @@ def _expiry_wake(lanes, settings, now, wake, emit):
         return
     name = auth[0]["name"]
     timeout = REOPEN_SEND_TIMEOUT if auth[0].get("status") == "parked" else SEND_TIMEOUT
-    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, EXPIRY_TEXT % len(refs), timeout)
+    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, EXPIRY_TEXT % (_src_word(src), len(refs)), timeout)
     if ok:
         wake["_expiry_set"] = refs
         _write_json(os.path.join(_state(), "wake.json"), wake)
