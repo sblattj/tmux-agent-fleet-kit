@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Docs
+
+- `running-the-decisions-desk` skill: two desk rules from running it. The human's own new-work ask typed into DECIDE is logged as a task call (`TASK-CANDIDATE` intake, then pick `a`), so the writer lane ROUTE launches carries a `by human:Qn`. Waking a lane that `peer_send` just reopened: check `fleet ls` shows it alive, send one SendMessage with new text, never resend identical text. (#126)
+
 ## v0.30.1 (2026-11-30)
 
 Tick and park now report the real goal state for OpenCode and Claude lanes, and park no longer strands a lane whose CLI can't be found.
