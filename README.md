@@ -679,6 +679,7 @@ python3 -m unittest test/test_refute.py   # refute before open (#62): a refuted 
 python3 -m unittest test/test_stale.py   # stale calls (#63): claim refs changed, recheckAfter, card age
 python3 -m unittest test/test_call_ttl.py   # call TTL, age on every surface, PR re-check before a post (#140)
 python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call in one table (#141)
+python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_learn.py test/test_ui_auto.py   # `fleet auto`: WATCH/LEARN automation on|off, --for, gates, page toggle (#142)
 python3 -m unittest test/test_side_guard.py   # side runs: decision calls refused, peer_send only to the parent as <parent>/<id>
 python3 -m unittest test/test_watch_serve.py   # WATCH page: loopback + token (403 without), page action = pane key, same state
 python3 -m unittest test/test_probe.py test/test_probe_roles.py   # DECIDE probes: read verbs, calls, nuke/resume, stats, host allow-list
@@ -772,6 +773,21 @@ fleet watch serve --open             # the hub's WATCH tab, http://127.0.0.1:734
 Run `fleet watch status` as the WATCH window's non-LLM pane, and `fleet watch run` (the poll loop) in its own pane
 or a launchd/systemd job; it sleeps until the next source is due (at most 60 s per sleep). Credentials in
 `$FLEET_STATE/watch.json` are `env:`, `keychain:` or `cmd:` references only; `fleet watch check` exits 1 on a literal.
+
+**Turning the automation off (#142).** WATCH and LEARN do work on their own: scheduled polls, probes, timer nudges,
+LEARN's sync. To quiet that without stopping the desks:
+
+```
+fleet auto off [watch|learn|all] [--for 2h] [--why TEXT]   stop the automated ticks; --for turns them back on by itself
+fleet auto on [watch|learn|all]                            back on now
+fleet auto status [--json]                                 WATCH auto: off (since 14:02, back on at 16:02)
+fleet desks status                                         each desk live or down, plus WATCH/LEARN auto
+```
+
+It is on by default and stored in `$FLEET_STATE/auto.json`, so it survives a desk restart. While off, the scheduled
+path prints why it skipped; explicit commands still run (`fleet watch run --once`, `fleet watch poll-now NAME`,
+`fleet probe start`, `fleet learn sync --force`), and the desks keep reading their inboxes. Each flip writes a row
+to the decisions log, so ROUTE sees it. The fleet ui page and the `fleet watch status` pane (`a`) toggle it too.
 
 **The live-call watch survives a resume (#134).** A Claude Code Monitor dies with its session (a resume, an account
 swap) and stops after 60 minutes, so WATCH gets two non-LLM helpers. Its `SessionStart` hook (startup and resume,

@@ -3,6 +3,8 @@
 import type { Api } from "./client";
 import type {
   AuthState,
+  AutoDesk,
+  AutoState,
   CallsState,
   Health,
   InputResult,
@@ -16,6 +18,7 @@ import transcriptJson from "../../../test/fixtures/ui/api/transcript.json";
 import screenJson from "../../../test/fixtures/ui/api/screen.json";
 import callsJson from "../../../test/fixtures/ui/api/calls.json";
 import authJson from "../../../test/fixtures/ui/api/auth.json";
+import autoJson from "../../../test/fixtures/ui/api/auto.json";
 
 // JSON imports widen literal unions to string; the fixtures are the contract's examples, so cast through unknown.
 const health = healthJson as unknown as Health;
@@ -24,6 +27,7 @@ const transcript = transcriptJson as unknown as TranscriptPage;
 const screen = screenJson as unknown as Screen;
 const calls = callsJson as unknown as CallsState;
 const auth = authJson as unknown as AuthState;
+const auto = autoJson as unknown as AutoState;
 
 /** A deep copy, so a caller that mutates a result never changes the fixture. */
 function copy<T>(v: T): T {
@@ -37,6 +41,8 @@ export function isMockMode(search: string = globalThis.location?.search ?? "", t
 export function createMockApi(): Api {
   const ok = (detail: string, extra: Partial<InputResult> = {}): Promise<InputResult> =>
     Promise.resolve({ ok: true, detail, ...extra });
+  // The switch is the one mock write that changes what a read returns, so the toggle can be tried in mock mode.
+  const switches: AutoDesk[] = copy(auto.desks);
   return {
     health: async () => copy(health),
     lanes: async () => copy(lanes),
@@ -61,5 +67,16 @@ export function createMockApi(): Api {
     },
     auth: async () => copy(auth),
     tell: () => ok("delivered"),
+    auto: async () => ({ desks: copy(switches) }),
+    setAuto: async (body) => {
+      const hit = switches.filter((d) => body.desk === "all" || d.desk === body.desk);
+      for (const d of hit) {
+        d.on = body.on;
+        d.since = body.on ? null : "2026-12-01T14:02:00Z";
+        d.until = null;
+        d.text = body.on ? "auto: on" : "auto: off (since 14:02" + (body.for ? ", back on in " + body.for : "") + ")";
+      }
+      return { desks: copy(hit) };
+    },
   };
 }

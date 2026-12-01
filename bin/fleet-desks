@@ -3,6 +3,8 @@
 # docs/design/auth-desk.md). Dispatched as `fleet desks`.
 #
 #   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--no-proof] [--dry-run]
+#   fleet desks status   one line per desk: live or down (its roster pane), and WATCH/LEARN `auto: on|off (...)`
+#                        (issue #142, `fleet auto`). Read-only, so any lane may run it.
 #
 # Builds two split windows in the fleet session, each desk an LLM lane (mode desk, never parked):
 #   deskA   AUTH (left top, role auth, 40%) over ROUTE (left bottom, role route) | DECIDE (whole right, role decide)
@@ -61,6 +63,19 @@ roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[
 pane_alive() { [ -n "${1:-}" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$1 0"; }
 live() { pane_alive "$(roster_get "$1" pane)"; } # name -> 0 when its roster pane is a live tmux pane
 
+if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN automation state
+  for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE; do
+    p=$(roster_get "$d" pane)
+    if pane_alive "$p"; then st="live (pane $p)"; elif [ -n "$p" ]; then st="down"; else st="not launched"; fi
+    case $d in
+      WATCH|LEARN) au=$(FLEET_STATE="$STATE" python3 "$BINDIR/../lib/fleet_auto.py" status "$(printf %s "$d" | tr A-Z a-z)" --json \
+                      | jq -r '.desks[0].text' 2>/dev/null || echo "auto: ?")
+                   printf '%-7s %s, %s\n' "$d" "$st" "$au" ;;
+      *) printf '%-7s %s\n' "$d" "$st" ;;
+    esac
+  done
+  exit 0
+fi
 [ "${1:-}" = up ] || usage
 shift
 cli=claude model= dir= noproof=0 dry=0 hdir= resume=0 only=

@@ -190,3 +190,30 @@ This sends ROUTE a mesh message from the human: `fleet_mesh.deliver("human", <ro
 <text>")`. The inbox line is written first and the wake follows, the same as `fleet send`. The response is
 `{"ok": true, "detail": "<deliver's detail>"}`. `lane` may be null for a general note. The UI has no other way to
 change a lane (Q341).
+
+## Auto switch (WATCH and LEARN automation, issue #142)
+
+### `GET /api/v1/auto`
+
+```json
+{"rev": "b2", "desks": [
+  {"desk": "watch", "on": false, "since": "2026-12-01T14:02:00Z", "until": "2026-12-01T16:02:00Z", "by": "ui", "why": null,
+   "text": "auto: off (since 14:02, back on at 16:02)"},
+  {"desk": "learn", "on": true, "since": null, "until": null, "by": null, "why": null, "text": "auto: on"}]}
+```
+
+Each entry is `fleet_auto.state(desk)`: the switch behind `fleet auto on|off|status`, kept in `$FLEET_STATE/auto.json`.
+No file means both desks are on. `text` is the line the page shows; its clock times are in the hub's local time zone.
+`since`, `until`, `by` and `why` are `null` while the desk is on. A past `until` reads as on.
+
+### `POST /api/v1/auto` with body `{"desk": "watch", "on": false, "for": "2h"}`
+
+`desk` is `watch`, `learn` or `all`. `on` is a boolean. `for` is optional, only with `"on": false`, and is a duration
+(`30m`, `2h`, `1d`) after which automation turns itself back on. The response is `{"desks": [...]}` with the new state of
+each desk the call named. The flip is recorded by `"ui"` and appended to the decisions log, as `fleet auto` does. It
+takes the same token, Host and Origin checks as every POST. `400 {"error":"bad_body"}` for an unknown desk, a
+non-boolean `on`, a bad `for`, or `for` with `"on": true`. Listed in `/health` features as `auto`.
+
+The standalone WATCH and LEARN pages answer the same shapes on their own origin at `GET`/`POST /api/auto` (through the
+hub, under `/watch/` and `/learn/`). There `desk` is fixed to the page's own desk: leave it out, and a body naming the
+other desk is a 400 `{"error": "<reason>"}`. The response lists that one desk.

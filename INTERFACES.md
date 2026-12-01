@@ -61,6 +61,8 @@ inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
 log/fleet.log          one line per launch/exit/delivery
+auto.json              {"watch"|"learn": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
+                       entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
 pr-loops.json          {"loops": {"<owner/repo>#<n>": {key, as, lane, state, next, reasons, actions, updated, ...}}} (issue #115)
 pr-loops/<lane>.*      a PR loop lane's goal file (.goal.json) and launch condition (.cond.txt)
 ```
@@ -819,6 +821,28 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   A run that did not launch WATCH adds none (`WATCH desk not launched by this run: no WATCH status pane`), so a fleet
   whose desks are all live is untouched. `--dry-run` prints `window deskB: WATCH status pane under WATCH` and the
   `would run: tmux split-window ...` line.
+
+### fleet desks status (bin/fleet-desks, issue #142)
+- `fleet desks status`: read-only, any role (bin/fleet skips the role guard for it). One line per desk, ROUTE DECIDE
+  AUTH WATCH LEARN BROWSE: `live (pane %N)`, `down` (roster pane gone) or `not launched`; WATCH and LEARN add
+  `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
+
+### fleet auto (lib/fleet_auto.py, issue #142)
+- `fleet auto status [watch|learn|all] [--json]`, `fleet auto off [watch|learn|all] [--for D] [--why TEXT]`,
+  `fleet auto on [watch|learn|all]`. The desk defaults to `all`. Text: `WATCH auto: on`, `LEARN auto: off (since 14:02,
+  back on at 16:02)` (local time; another day adds `MM-DD`). `--json`: `{"desks": [{"desk","on","since","until","by",
+  "why","text"}]}`. Exit 2 on an unknown desk, verb or option, a bad `--for` (`fleet_stale.parse_duration`: 30m, 2h,
+  1d) or `on --for`; nothing is written then.
+- State: `$FLEET_STATE/auto.json` (State layout). Read per call, never cached, so a restarted desk sees it. `--for` sets
+  `until`; at or past it the desk reads as on, and the next write drops the entry. `$FLEET_AUTO_NOW` (ISO) overrides
+  the clock for tests.
+- Each flip appends `{"kind": "auto", "at", "by", "desk", "on", "until", "text"}` to `decisions-log.jsonl` (no `id`,
+  no `verbatim`, so LEARN sync skips it). `by` = `$FLEET_NAME`, else `human` (`ui` from the page).
+- Python API for the gates: `fleet_auto.is_on(desk)`, `state(desk)`, `why_skipped(desk, what)` (the one line a skipped
+  path prints), `set_auto(which, on, for_=None, why=None, by=None)`.
+- Off stops: WATCH = the scheduled `fleet watch run` loop, `fleet probe due --start`, the live-nudge watcher's timer
+  nudges; LEARN = `fleet learn sync` without `--force`, and WATCH's LEARN-ITEM hand-offs. Not stopped: `fleet watch run
+  --once`, `fleet watch poll-now NAME`, `fleet probe start`, `fleet learn sync --force`, hand-sent messages, the desks.
 
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`

@@ -2,7 +2,8 @@
 # fleet-probe: DECIDE's read-only probes (docs/design/four-desks.md section 2.5). Dispatched as `fleet probe`.
 #
 #   fleet probe start <owner/repo> [--cli C] [--what TEXT]   queue a probe; ROUTE gets one PROBE-REQUEST line
-#   fleet probe due [--start]                  probes.json targets due now (everySec), not nuked, not running
+#   fleet probe due [--start]                  probes.json targets due now (everySec), not nuked, not running;
+#                                              --start starts none while `fleet auto off watch` (#142), `start` still works
 #   fleet probe nuked [--json]                 list nuked targets (no more probes or asks until resumed)
 #   fleet probe nuke <target> | resume <target>   stop / restart probing a target (each one a log row)
 #   fleet probe stalled [--apply]              probes with no output for 15 min; --apply (ROUTE) parks them

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- There was no way to quiet WATCH's and LEARN's automated work without stopping the desks. `fleet auto off [watch|learn|all] [--for 2h] [--why TEXT]` now stops it, `fleet auto on` brings it back, and `fleet auto status [--json]` shows `auto: on` or `auto: off (since 14:02, back on at 16:02)` per desk. Automation is on by default: with no `$FLEET_STATE/auto.json` everything runs as before. The flag lives on disk, so it survives a desk restart, and `--for` turns it back on by itself. Off stops WATCH's scheduled `fleet watch run` loop, `fleet probe due --start` and the live-nudge watcher's timer nudges, and LEARN's own `fleet learn sync` runs and WATCH's LEARN-ITEM hand-offs. Explicit commands still run: `fleet watch run --once`, `fleet watch poll-now NAME`, `fleet probe start` and `fleet learn sync --force`. The desks stay up and keep reading their inboxes. Each flip writes a `{"kind": "auto"}` row to the decisions log for ROUTE (LEARN sync skips it). The state shows in `fleet watch status` and its snapshot, the LEARN snapshot, the new `fleet desks status` (any role may run it), and the fleet ui page, which gets a toggle (`GET/POST /api/v1/auto`); the `fleet watch status` pane toggles it with `a`. (#142)
+
 ## v0.36.1 (2026-12-01)
 
 `fleet auth keys git-host` tells a dead token from a live one that lacks the key scopes, names the missing scope and how to add it, and a key kind the token can't list is no longer reported as lost.

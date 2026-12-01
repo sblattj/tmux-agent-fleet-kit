@@ -9,7 +9,8 @@ Python 3.8+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths
                                             gh-get ci-status read ado-get
   fleet_probe.py start <target> [--cli C] [--what TEXT] [--eid E]
                                             DECIDE: queue a probe and send ROUTE one PROBE-REQUEST line
-  fleet_probe.py due [--start]              DECIDE: probes.json targets due now (everySec), not nuked, not running
+  fleet_probe.py due [--start]              DECIDE: probes.json targets due now (everySec), not nuked, not running;
+                                            --start starts none while `fleet auto off watch` (#142); `start` still works
   fleet_probe.py report --id ID --found|--nothing [--summary S] [--quote Q ...] [--url U]
                                             close a probe (the lane uses the probe_report tool instead)
   fleet_probe.py fyi <text> [--target T]    DECIDE: pass an fyi to ROUTE alone (mesh only), logged decide:probe
@@ -54,6 +55,7 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 import fleet_mesh as mesh  # noqa: E402
+import fleet_auto  # noqa: E402  (issue #142: the WATCH automation switch)
 import fleet_probe_contract as C  # noqa: E402
 
 OUT_CAP = 64 * 1024  # bytes of verb output returned to the lane
@@ -860,6 +862,8 @@ def due(start_them=False, cli="claude"):
             continue
         out.append(x)
     if start_them:
+        if not fleet_auto.is_on("watch"):  # #142: scheduled probe starts stop while WATCH auto is off; `fleet probe start` still works
+            return []
         return [start(x["target"], cli=x.get("cli") or cli, what=x.get("what") or "") for x in out]
     return out
 
@@ -1249,6 +1253,9 @@ def main(argv):
             return 3 if line.startswith("NUKED") else 0
         if cmd == "due":
             o, _ = _opts(rest, ("cli",), bools=("start", "json"))
+            if o.get("start") and not fleet_auto.is_on("watch"):
+                print(fleet_auto.why_skipped("watch", "probe due --start"))
+                return 0
             res = due(bool(o.get("start")), cli=o.get("cli") or "claude")
             if o.get("start"):
                 for _pid, line in res:

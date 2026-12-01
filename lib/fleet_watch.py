@@ -28,7 +28,7 @@ Verbs shared by the status pane and `fleet watch serve` (same function, same sta
   poll_now(state, name)          cursors.json[name].nextPollAt = now
   pause(state, name), resume(state, name)   cursors.json[name].paused
   release_held(state, now=None)  held.jsonl -> one decision_open per held ask; returns the Q ids
-  pane_key(state, key, selected) p poll_now, z pause, r resume, h release_held
+  pane_key(state, key, selected) p poll_now, z pause, r resume, h release_held, a auto on/off (#142)
 
 Python 3.8+ stdlib only.
 """
@@ -56,6 +56,7 @@ if LIB not in sys.path:
 import fleet_watch_contract as C  # noqa: E402
 import fleet_watch_creds as creds_mod  # noqa: E402
 import fleet_watch_rate as rate  # noqa: E402
+import fleet_auto  # noqa: E402  (issue #142: the WATCH/LEARN automation switch)
 
 
 def _load(name):
@@ -806,7 +807,12 @@ class Engine:
             _send(desk, "\n".join(tasks))
         if fyis:
             _send(desk, "FYI %d events: %s" % (len(fyis), " ".join(fyis)))
-        if learn:
+        if learn and not fleet_auto.is_on("learn"):
+            # LEARN automation is off (#142): skip the wake only. Nothing is lost, because `fleet learn sync` reads
+            # these items from watch/events.jsonl (fleet_learn._sync_watch), which _run_once already wrote.
+            wlog(self.state, "learn-item hand-off skipped: LEARN %s (%d item(s) stay in events.jsonl for `fleet learn sync`)"
+                 % (fleet_auto.state("learn")["text"], len(learn)))
+        elif learn:
             _send(C.LEARN if not os.environ.get("FLEET_LEARN") else os.environ["FLEET_LEARN"], "\n".join(learn))
 
 
@@ -903,6 +909,10 @@ def pane_key(state, key, selected):
         return pause(state, selected)
     if key == "r" and selected:
         return resume(state, selected)
+    if key == "a":
+        now_on = fleet_auto.is_on("watch")
+        st = fleet_auto.set_auto("watch", not now_on, by=os.environ.get("FLEET_NAME") or "human")[0]
+        return "WATCH %s" % st["text"]
     if key == "h":
         ids = release_held(state)
         return "released %d held asks: %s" % (len(ids), " ".join(ids)) if ids else "nothing held"
@@ -932,6 +942,7 @@ def snapshot(state, now=None):
         snap["counts"][k] = int(st.get(k, 0))
     snap["counts"]["dropped"] = dict(st.get("dropped") or {})
     snap["recent"] = [e for e in _tail_jsonl(p["events"], RECENT_MAX) if not C.validate_event(e)]
+    snap["auto"] = fleet_auto.state("watch")  # #142: the scheduled-automation switch
     return snap
 
 
@@ -970,8 +981,11 @@ def render(snap, selected=None, width=100, msg=""):
     for e in snap["recent"][-10:]:
         out.append(_fit("  %-14s %-14s %-14s %s \"%s\"" % (e["kind"], _one(e["source"]), _one(e["ref"]), _one(e["type"]),
                                                            _one(e.get("quote") or e.get("title"))), width))
+    if snap.get("auto"):
+        out.append("")
+        out.append("  WATCH %s" % snap["auto"]["text"])
     out.append("")
-    out.append("  j/k select  p poll now  z pause  r resume  h release held  q quit" + ("   " + msg if msg else ""))
+    out.append("  j/k select  p poll now  z pause  r resume  h release held  a auto on/off  q quit" + ("   " + msg if msg else ""))
     return "\n".join(out)
 
 
@@ -1082,7 +1096,27 @@ def cmd_run(a):
             sys.stderr.write("fleet watch: %s\n" % e)
         return 1
     eng = Engine(state, cfg)
+    return run_loop(eng, state, a)
+
+
+def run_loop(eng, state, a):
+    """The scheduled path (no --once) polls only while WATCH automation is on (#142); --once always polls.
+    $FLEET_WATCH_MAX_LOOPS bounds the iterations (tests)."""
+    max_loops = int(os.environ.get("FLEET_WATCH_MAX_LOOPS") or 0)
+    loops, said = 0, None
     while True:
+        loops += 1
+        if not a.once and not fleet_auto.is_on("watch"):
+            period = fleet_auto.state("watch")["since"]
+            if said != period:  # once per off period
+                print("fleet watch: " + fleet_auto.why_skipped("watch", "scheduled poll"))
+                sys.stdout.flush()
+                said = period
+            if max_loops and loops >= max_loops:
+                return 0
+            time.sleep(60)
+            continue
+        said = None
         try:
             res = eng.run_once(force=a.force, only=a.source or None)
         except RouteRefused as e:
@@ -1096,7 +1130,7 @@ def cmd_run(a):
                      res[C.LEARN_ITEM], res["held"], ",".join(res["failed"]) or "none")
                   + ("; deferred %s (rate limit)" % ",".join(res["deferred"]) if res.get("deferred") else ""))
         sys.stdout.flush()
-        if a.once:
+        if a.once or (max_loops and loops >= max_loops):
             return 0
         a.force = False
         cur = _read_json(paths(state)["cursors"], {})

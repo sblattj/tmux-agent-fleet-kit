@@ -15,6 +15,8 @@ GET takes the token as ?t= or the X-Fleet-Token header; POST takes the header on
 checks Host, and refuses a cross-origin Origin. Only the human serves it: a lane role (FLEET_ROLE set) is refused
 (exit 4, as in `fleet decisions serve`), since a lane answering quiz cards would fake proof of learning.
 
+Also GET/POST /api/auto: LEARN's automation switch (issue #142), the text line and toggle at the top of the page.
+
 Port: --port, else learn.json {"servePort": N}, else 7341 (decisions serve uses 7340). Python 3.8+ stdlib only.
 """
 import argparse
@@ -261,6 +263,9 @@ def make_handler(token, allowed_hosts):
                     return self._send(200, page, "text/html")
                 if path == "/api/state":
                     return self._send(200, state())
+                if path == "/api/auto":  # issue #142: LEARN's automation switch (fleet_ui_auto, via fleet_auto)
+                    import fleet_ui_auto
+                    return self._send(200, fleet_ui_auto.states(["learn"]))
                 q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 if path == "/api/lessons":
                     return self._send(200, lessons_state(topic=(q.get("topic") or [None])[0]))
@@ -288,6 +293,12 @@ def make_handler(token, allowed_hosts):
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/auto":  # issue #142: flip LEARN's automation, by "ui"
+                import fleet_ui_auto
+                try:
+                    return self._send(200, fleet_ui_auto.flip(body, only="learn"))
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
             try:
                 if path == "/api/review":
                     res = answer(body.get("cid"), body.get("answer"), rating=body.get("rating"),

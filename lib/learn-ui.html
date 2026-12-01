@@ -57,6 +57,9 @@
 <header>
   <h1>LEARN</h1>
   <span class="meta" id="meta">loading</span>
+  <span class="meta" id="autotext" title="issue #142: the one switch for this desk's automated work"></span>
+  <select id="autofor" aria-label="turn off for" title="how long to turn automation off"><option value="">until I turn it on</option><option value="30m">30m</option><option value="2h">2h</option><option value="1d">1d</option></select>
+  <button id="autotoggle" disabled>Turn off</button>
   <span class="sp"></span>
   <button id="reload">Reload</button>
 </header>
@@ -409,6 +412,27 @@ async function load() {
 }
 document.getElementById("reload").addEventListener("click", () => load());
 load();
+
+// The automation switch (issue #142): the text line fleet_auto prints, and a toggle. The server pins the desk.
+let AUTO_ON = true;
+function renderAuto(r) {
+  const st = (r.desks || [])[0];
+  if (!st) return;
+  AUTO_ON = st.on;
+  document.getElementById("autotext").textContent = st.text;
+  document.getElementById("autotext").className = "meta " + (st.on ? "" : "warn");
+  const b = document.getElementById("autotoggle");
+  b.disabled = false; b.textContent = st.on ? "Turn off" : "Turn on";
+  document.getElementById("autofor").style.display = st.on ? "" : "none";
+}
+async function loadAuto() { try { renderAuto(await api("/api/auto")); } catch (e) { document.getElementById("autotext").textContent = "auto: " + e.message; } }
+document.getElementById("autotoggle").addEventListener("click", async () => {
+  const body = { on: !AUTO_ON }, f = document.getElementById("autofor").value;
+  if (AUTO_ON && f) body.for = f;
+  try { renderAuto(await api("/api/auto", body)); } catch (e) { document.getElementById("autotext").textContent = "auto: " + e.message; }
+});
+loadAuto();
+setInterval(loadAuto, 10000);
 </script>
 </body>
 </html>

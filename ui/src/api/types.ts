@@ -165,6 +165,31 @@ export interface AuthState {
   signin: SignIn | null;
 }
 
+/** One desk's automation switch (fleet_auto.state): issue #142 */
+export interface AutoDesk {
+  desk: "watch" | "learn";
+  on: boolean;
+  since: string | null;
+  until: string | null;
+  by: string | null;
+  why: string | null;
+  /** "auto: on", or "auto: off (since 14:02, back on at 16:02)" */
+  text: string;
+}
+
+/** GET /api/v1/auto, and the body of POST /api/v1/auto (without rev) */
+export interface AutoState {
+  rev?: string;
+  desks: AutoDesk[];
+}
+
+/** POST /api/v1/auto body: `for` only with on=false */
+export interface AutoBody {
+  desk: "watch" | "learn" | "all";
+  on: boolean;
+  for?: string;
+}
+
 /** POST /input, /keys, /tell, /calls/<id>/answer */
 export interface InputResult {
   ok: boolean;

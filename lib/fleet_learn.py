@@ -26,8 +26,9 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
   fleet learn bump <lid> --priority N [--until ISO]   set a row's serve priority (LEARN or the human): a ledger
                                                    history row, never a cards.jsonl edit. Higher serves first inside
                                                    its stack; after --until it serves as 0 again; 0 clears it
-  fleet learn sync [--goal FILE --lane NAME] [--json]   decisions-log.jsonl, WATCH LEARN-ITEMs, achieved goal files,
-                                                   then make cards; a missing log or events file is not an error
+  fleet learn sync [--goal FILE --lane NAME] [--json] [--force]   decisions-log.jsonl, WATCH LEARN-ITEMs, achieved goal files,
+                                                   then make cards; a missing log or events file is not an error.
+                                                   While `fleet auto off learn` it changes nothing and says so; --force runs it
   fleet learn lesson [--topic T] [--max N] [--preview] [--json]   teach unseen rows: terms, then each row in context,
                                                    every line a verbatim quote and its source; records them seen
                                                    (the human only; --preview records nothing). Teach before test:
@@ -79,6 +80,7 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import fleet_mesh as mesh  # noqa: E402
+import fleet_auto  # noqa: E402
 
 ORIGINS = ("fleet", "outside")
 KINDS = ("decision", "change", "closed", "doc", "done")  # Q694: "done" was "lesson" (a goal done line), no compat
@@ -1904,7 +1906,7 @@ def snapshot(now=None):
                      "origin": c.get("origin"), "stack": c.get("stack", "auto")} for c in ds],
             "heard": [{"lid": r["lid"], "quote": r["quote"], "source": r.get("source")} for r in rows
                       if r["status"] == "heard"],
-            "recent": recent}
+            "recent": recent, "auto": fleet_auto.state("learn")}
 
 
 def _slug(s):
@@ -2045,9 +2047,10 @@ def quiz(inp=None, out=None, max_cards=30, now=None, topic=None, tags=None, lids
 
 def _status_line(now=None):
     s = snapshot(now)
-    return "; ".join("%s: %d of %d learned, %d due, %d heard only" % (
+    line = "; ".join("%s: %d of %d learned, %d due, %d heard only" % (
         o, s["byOrigin"][o]["learned"], s["byOrigin"][o]["items"], s["byOrigin"][o]["due"], s["byOrigin"][o]["heard"])
         for o in ORIGINS)
+    return line if s["auto"]["on"] else "%s; LEARN %s" % (line, s["auto"]["text"])
 
 
 # ---------------------------------------------------------------- cli
@@ -2136,6 +2139,7 @@ def _parser():
     sy.add_argument("--goal")
     sy.add_argument("--lane")
     sy.add_argument("--json", action="store_true")
+    sy.add_argument("--force", action="store_true")  # issue #142: run even while `fleet auto off learn`
     du = sp.add_parser("due")
     du.add_argument("--json", action="store_true")
     qz = sp.add_parser("quiz")
@@ -2305,6 +2309,13 @@ def main(argv=None):
             r = bump(args.lid, args.priority, until=args.until)
             print("OK bumped %s to priority %d%s" % (args.lid, r.get("priority") or 0, " until %s" % r["priorityUntil"]
                                                      if r.get("priorityUntil") else ""))
+        elif args.cmd == "sync" and not args.force and not fleet_auto.is_on("learn"):
+            # issue #142: sync is LEARN's own source mining; off means it changes nothing (explicit: --force)
+            if args.json:
+                print(json.dumps({"skipped": "auto off", "auto": fleet_auto.state("learn")}, sort_keys=True))
+            else:
+                print(fleet_auto.why_skipped("learn", "sync"))
+                print("`fleet learn sync --force` runs it anyway")
         elif args.cmd == "sync":
             if args.goal or args.lane:
                 if not (args.goal and args.lane):

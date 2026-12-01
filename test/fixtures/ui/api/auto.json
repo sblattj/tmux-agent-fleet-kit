@@ -1,0 +1,3 @@
+{"rev": "b2", "desks": [
+  {"desk": "watch", "on": false, "since": "2026-12-01T14:02:00Z", "until": "2026-12-01T16:02:00Z", "by": "ui", "why": null, "text": "auto: off (since 14:02, back on at 16:02)"},
+  {"desk": "learn", "on": true, "since": null, "until": null, "by": null, "why": null, "text": "auto: on"}]}

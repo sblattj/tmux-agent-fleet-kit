@@ -45,6 +45,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("fleet_mesh", os.path.join(HERE, "fleet_mesh.py"))
 mesh = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mesh)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import fleet_auto  # noqa: E402  (issue #142: the WATCH automation switch)
 
 FROM = "live-nudge"
 DEFAULT_GLOB = "~/Recordings/.live/*.jsonl"
@@ -199,8 +202,30 @@ def target_live(to):
     return out is not None and e["pane"] in out.split()
 
 
+def auto_gate():
+    """False while `fleet auto off watch` (#142): the timer-driven nudges (new call, re-arm) are not sent. The skip is
+    logged once per off period (marker file holds the period's `since`). hook, ack, tee and status never call this."""
+    marker = os.path.join(_dir(), "auto-skip")
+    st = fleet_auto.state("watch")
+    if st["on"]:
+        if os.path.exists(marker):
+            os.remove(marker)
+        return True
+    period = str(st["since"])
+    try:
+        said = open(marker).read().strip()
+    except OSError:
+        said = None
+    if said != period:
+        mesh.log("live-nudge: auto off, timer nudges to %s skipped (%s)" % (target(), st["text"]))
+        mesh._atomic_write(marker, period + "\n")
+    return False
+
+
 def scan(now=None):
     """One pass. Returns a list of (path, result) for files announced this pass ('pending' rows when WATCH is down)."""
+    if not auto_gate():
+        return []
     to = target()
     seen = load_seen()
     globbed = set(glob.glob(live_glob()))

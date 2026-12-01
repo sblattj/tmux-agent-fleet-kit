@@ -15,6 +15,8 @@ keeps its function signature. A function named in its module's STUBS tuple raise
   fleet_ui_calls.calls(ctx)                                  GET  /api/v1/calls
   fleet_ui_calls.answer(ctx, cid, letter, text)              POST /api/v1/calls/<id>/answer
   fleet_ui_authbanner.auth(ctx)                              GET  /api/v1/auth
+  fleet_ui_auto.auto(ctx)                                    GET  /api/v1/auto
+  fleet_ui_auto.set_auto(ctx, body)                          POST /api/v1/auto
 
 Each function returns (status, body dict). ApiError(status, code, detail) is the way to refuse. ctx is a Ctx: the
 state dir and helpers, so tests and modules never read the live fleet by accident. Python 3.8+ stdlib only.
@@ -83,6 +85,8 @@ ROUTES = [
     ("POST", r"/calls/(Q\d+)/answer", "answer", "fleet_ui_calls", "answer",
      lambda m, q, b: (m.group(1), b.get("letter"), b.get("text"))),
     ("GET", r"/auth", "auth", "fleet_ui_authbanner", "auth", lambda m, q, b: ()),
+    ("GET", r"/auto", "auto", "fleet_ui_auto", "auto", lambda m, q, b: ()),
+    ("POST", r"/auto", "auto", "fleet_ui_auto", "set_auto", lambda m, q, b: (b,)),
 ]
 _COMPILED = [(meth, re.compile("^" + rx + "/?$"), feat, mod, fn, args) for meth, rx, feat, mod, fn, args in ROUTES]
 
@@ -109,7 +113,7 @@ def features():
             m = _mod(mod)
         except ImportError:
             continue
-        if hasattr(m, fn) and fn not in getattr(m, "STUBS", ()):
+        if hasattr(m, fn) and fn not in getattr(m, "STUBS", ()) and feat not in out:
             out.append(feat)
     return out
 

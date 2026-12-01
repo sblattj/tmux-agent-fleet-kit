@@ -7,6 +7,7 @@ import type { Call, DeskSlot, LanesState, TabSpec } from "../api/types";
 import { Composer } from "../compose/Composer";
 import { TellRoute } from "../compose/TellRoute";
 import { CallCards } from "../calls/CallCards";
+import { AutoSwitch } from "./AutoSwitch";
 import { Pane } from "./Pane";
 import { useFeature } from "../api/features";
 import { AUTH_PANE_SHARE } from "./status";
@@ -38,14 +39,14 @@ export function Workspace(p: { tab: TabSpec; lanes: LanesState; calls: Call[]; a
     case "mtr":
       return (
         <div className="ws ws-mtr" data-layout="mtr">
-          {desk("watch", "pane-grow pane-watch")}
+          {desk("watch", "pane-grow pane-watch", { above: <AutoSwitch desk="watch" api={p.api} /> })}
           {desk("browse", "pane-grow pane-browse")}
         </div>
       );
     case "lrn":
       return (
         <div className="ws ws-lrn" data-layout="lrn">
-          {desk("learn", "pane-grow pane-learn")}
+          {desk("learn", "pane-grow pane-learn", { above: <AutoSwitch desk="learn" api={p.api} /> })}
         </div>
       );
     case "lane": {

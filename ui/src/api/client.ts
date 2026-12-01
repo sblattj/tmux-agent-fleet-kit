@@ -4,6 +4,8 @@ import {
   ApiError,
   type AnswerBody,
   type AuthState,
+  type AutoBody,
+  type AutoState,
   type CallsState,
   type Health,
   type InputResult,
@@ -24,6 +26,8 @@ export interface Api {
   answer(id: string, body: AnswerBody): Promise<InputResult>;
   auth(): Promise<AuthState>;
   tell(lane: string | null, text: string): Promise<InputResult>;
+  auto(): Promise<AutoState>;
+  setAuto(body: AutoBody): Promise<AutoState>;
 }
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -89,6 +93,8 @@ export function createApi(base: string, token: string, fetchFn: FetchLike = (i, 
     answer: (id, body) => post(`/calls/${enc(id)}/answer`, body),
     auth: () => get("/auth"),
     tell: (lane, text) => post("/tell", { lane, text }),
+    auto: () => get("/auto"),
+    setAuto: (body) => post("/auto", body),
   };
 }
 

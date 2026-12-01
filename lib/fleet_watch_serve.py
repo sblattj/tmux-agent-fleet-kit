@@ -16,6 +16,8 @@ HTTP (every request needs the token; a GET may carry it as ?t=, a POST only as t
   POST /api/pause     {"source": name}   fleet_watch.pause         (pane key z)
   POST /api/resume    {"source": name}   fleet_watch.resume        (pane key r)
   POST /api/release   {}                 fleet_watch.release_held  (pane key h)
+  GET  /api/auto      {"desks": [WATCH's fleet_auto state]}      (issue #142; fleet_ui_auto)
+  POST /api/auto      {"on": bool, "for": "2h"?}                 flips WATCH's automation, by "ui"
 """
 import argparse
 import hmac
@@ -148,6 +150,9 @@ def make_handler(token, watch, state, allowed_hosts):
                 return self._send(403, {"error": "forbidden"})
             if path == "/":
                 return self._send(200, page, "text/html")
+            if path == "/api/auto":
+                import fleet_ui_auto
+                return self._send(200, fleet_ui_auto.states(["watch"]))
             if path == "/api/state":
                 try:
                     return self._send(200, get_state(watch, state))
@@ -162,7 +167,7 @@ def make_handler(token, watch, state, allowed_hosts):
                     origin and origin != "http://%s" % self.headers.get("Host")):
                 return self._send(403, {"error": "forbidden"})
             path = urllib.parse.urlsplit(self.path).path
-            if path not in VERBS:
+            if path not in VERBS and path != "/api/auto":
                 return self._send(404, {"error": "not found"})
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -171,6 +176,12 @@ def make_handler(token, watch, state, allowed_hosts):
                     raise ValueError("body must be a JSON object")
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
+            if path == "/api/auto":
+                import fleet_ui_auto
+                try:
+                    return self._send(200, fleet_ui_auto.flip(body, only="watch"))
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
             try:
                 res = act(watch, state, path, body)
             except UnknownSource as e:

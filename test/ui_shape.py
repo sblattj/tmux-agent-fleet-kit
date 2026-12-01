@@ -61,4 +61,5 @@ NULLABLE = {
     "screen": (),
     "calls": ("calls[].options[].downside", "calls[].from", "calls[].refreshedAt", "calls[].dueAt", "calls[].subject"),
     "auth": ("banner", "signin"),
+    "auto": ("desks[].since", "desks[].until", "desks[].by", "desks[].why"),
 }

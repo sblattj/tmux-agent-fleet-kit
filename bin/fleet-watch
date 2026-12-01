@@ -2,11 +2,12 @@
 # fleet-watch: the WATCH desk engine. Dispatched as `fleet watch`. Spec: docs/design/four-desks.md sections 2.1, 3, 6.
 #
 #   fleet watch run [--once] [--force] [--source NAME] [--json]   poll due sources; route to DECIDE and LEARN, never ROUTE
+#                                                                   (the loop sleeps while `fleet auto off watch`, #142; --once always polls)
 #   fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential;
 #                                                                   --live: per call source, transcript advancing? live capture route?
 #                                                                   (dir mode: {"dir": "/path/calls", "glob": "*.md", "staleSecs": 120,
 #                                                                    "cdpPorts": {"browser": 9222}}; docs/watch-call-capture.md)
-#   fleet watch status [--once] [--interval S]                      terminal status pane (j/k p z r h q)
+#   fleet watch status [--once] [--interval S]                      terminal status pane (j/k p z r h a q; a flips `fleet auto` for WATCH)
 #   fleet watch stats [--json]                                      counts per kind, dropped per rule
 #   fleet watch snapshot [--compact]                                snapshot() JSON for pages and status lines
 #   fleet watch poll-now|pause|resume NAME, fleet watch release-held   the pane's verbs

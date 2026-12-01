@@ -58,3 +58,13 @@
 /* DECIDE: the call cards scroll inside their own box so the chat under them keeps at least half the pane. */
 .pane-above + .pane-body { min-height: 50%; }
 .pane-empty { opacity: 0.7; }
+
+/* The WATCH / LEARN automation switch (issue #142), above the desk's pane. */
+.auto-switch { display: flex; align-items: center; gap: 8px; padding: 4px 8px; font-size: var(--text-sm); }
+.auto-text-off { color: var(--warn, var(--err)); font-weight: 600; }
+.auto-switch select, .auto-toggle { background: var(--bg-pane); color: var(--fg); border: 1px solid var(--border);
+                                    border-radius: var(--radius); padding: 2px 8px; font: inherit; }
+.auto-toggle { cursor: pointer; }
+.auto-toggle:hover:not(:disabled) { border-color: var(--accent); }
+.auto-toggle:disabled { opacity: 0.6; cursor: wait; }
+.auto-err { color: var(--err); }

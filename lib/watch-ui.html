@@ -18,6 +18,7 @@
   header .sp { flex:1; }
   button { font:inherit; color:var(--fg); background:#223040; border:1px solid var(--line); border-radius:8px;
            padding:5px 11px; cursor:pointer; }
+  select { font:inherit; color:var(--fg); background:#0f1418; border:1px solid var(--line); border-radius:8px; padding:5px; }
   button:hover:not(:disabled) { border-color:var(--info); }
   button:disabled { opacity:.38; cursor:default; }
   main { max-width:1080px; margin:0 auto; padding:18px 20px 80px; }
@@ -51,6 +52,9 @@
   <h1>WATCH</h1>
   <span class="meta" id="at"></span>
   <span class="meta" id="quiet"></span>
+  <span class="meta" id="autotext" title="issue #142: the one switch for this desk's automated work"></span>
+  <select id="autofor" aria-label="turn off for" title="how long to turn automation off"><option value="">until I turn it on</option><option value="30m">30m</option><option value="2h">2h</option><option value="1d">1d</option></select>
+  <button id="autotoggle" disabled>Turn off</button>
   <span class="sp"></span>
   <span class="msg" id="msg"></span>
   <button id="release" disabled>Release held asks</button>
@@ -177,6 +181,27 @@ async function load() {
 $("release").addEventListener("click", () => act("/api/release", {}, "release held asks"));
 load();
 setInterval(load, 5000);
+
+// The automation switch (issue #142): the text line fleet_auto prints, and a toggle. The server pins the desk.
+let AUTO_ON = true;
+function renderAuto(r) {
+  const st = (r.desks || [])[0];
+  if (!st) return;
+  AUTO_ON = st.on;
+  document.getElementById("autotext").textContent = st.text;
+  document.getElementById("autotext").className = "meta " + (st.on ? "" : "warn");
+  const b = document.getElementById("autotoggle");
+  b.disabled = false; b.textContent = st.on ? "Turn off" : "Turn on";
+  document.getElementById("autofor").style.display = st.on ? "" : "none";
+}
+async function loadAuto() { try { renderAuto(await api("/api/auto")); } catch (e) { document.getElementById("autotext").textContent = "auto: " + e.message; } }
+document.getElementById("autotoggle").addEventListener("click", async () => {
+  const body = { on: !AUTO_ON }, f = document.getElementById("autofor").value;
+  if (AUTO_ON && f) body.for = f;
+  try { renderAuto(await api("/api/auto", body)); } catch (e) { document.getElementById("autotext").textContent = "auto: " + e.message; }
+});
+loadAuto();
+setInterval(loadAuto, 10000);
 </script>
 </body>
 </html>
