@@ -16,6 +16,11 @@ export FLEET_CLAUDE_HOME=$T/claude-home
 export FLEET_STOP_WAIT=1  # the stub CLIs never exit on their own: a 1 s grace before TERM, as in test_restore.sh
 # a parent-shell-only var: the tmux server started by the first launch inherits it, so a lane gets it unless stripped
 export HELPER_MARK_X=1
+# section (9) sets the CA variables itself. Unset them before the first launch starts the private tmux server, so the
+# server's global env never holds the calling shell's values
+CAVARS="SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS UV_NATIVE_TLS UV_SYSTEM_CERTS"
+for v in $CAVARS; do unset "$v"; done
+CARE='^export \(SSL_CERT_FILE\|SSL_CERT_DIR\|REQUESTS_CA_BUNDLE\|CURL_CA_BUNDLE\|NODE_EXTRA_CA_CERTS\|UV_NATIVE_TLS\|UV_SYSTEM_CERTS\)='
 mkdir -p "$FLEET_STATE"
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
@@ -171,8 +176,9 @@ for i in $(seq 40); do [ "$(grep -c '"breach"' "$FLEET_STATE/auth/auth-log.jsonl
 t "webbrowser's call reached the guard (second breach row, y.example.com)" grep -q 'https://y.example.com"' "$FLEET_STATE/auth/auth-log.jsonl"
 
 # ---- (9) issue #99: CA bundle variables from the shell, else FLEET_ENV_FILE; --env and the hook win; never stored
-CAVARS="SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS UV_NATIVE_TLS UV_SYSTEM_CERTS"
-for v in $CAVARS; do unset "$v"; done
+# The lane can still get a CA variable fleet never exported: tmux runs the window script through its default-shell,
+# whose startup files (a zsh ~/.zshenv, say) may export one. So the checks below look at what fleet writes into the
+# window script and at the values this test set, not at whether the lane has any CA variable at all.
 cat > "$T/fleet-env" <<'EOF9'
 # a comment
 
@@ -189,7 +195,7 @@ t "CA file value: SSL_CERT_FILE reaches the lane" grep -qx 'SSL_CERT_FILE=/tmp/x
 t "CA file value: double quotes stripped, space kept" grep -qx 'REQUESTS_CA_BUNDLE=/tmp/x/quoted ca.pem' "$SENV"
 t "CA file value: single quotes stripped" grep -qx 'CURL_CA_BUNDLE=/tmp/x/single.pem' "$SENV"
 t "CA file: a non-CA key (NOT_A_CA_KEY) is ignored" bash -c '! grep -q "^NOT_A_CA_KEY=" "$1"' _ "$SENV"
-t "CA file: a CA key absent from the file is not exported" bash -c '! grep -q "^SSL_CERT_DIR=" "$1"' _ "$SENV"
+t "CA file: a CA key absent from the file is not exported" bash -c '! grep -q "^export SSL_CERT_DIR=" "$1"' _ "$FLEET_STATE/launch/C1.sh"
 t "CA values are not in launch/C1.launch.json" jq -e '(.env // {}) == {}' "$FLEET_STATE/launch/C1.launch.json"
 "$FLEET" stop C1 >/dev/null 2>&1
 SSL_CERT_FILE=/tmp/x/shell-ca.pem launch C2 prompt "$T/prompt.txt"
@@ -204,7 +210,9 @@ FLEET_PRELAUNCH_HOOK='echo NODE_EXTRA_CA_CERTS=/tmp/x/hook.pem' launch C4 prompt
 t "FLEET_PRELAUNCH_HOOK wins over the file" grep -qx 'NODE_EXTRA_CA_CERTS=/tmp/x/hook.pem' "$SENV"
 "$FLEET" stop C4 >/dev/null 2>&1
 FLEET_NO_CA_ENV=1 SSL_CERT_DIR=/tmp/x/dir launch C5 prompt "$T/prompt.txt"
-t "FLEET_NO_CA_ENV=1: no CA variable reaches the lane (shell or file)" bash -c '! grep -q "^\(SSL_CERT_FILE\|SSL_CERT_DIR\|REQUESTS_CA_BUNDLE\|NODE_EXTRA_CA_CERTS\)=" "$1"' _ "$SENV"
+t "FLEET_NO_CA_ENV=1: the window script exports no CA variable" bash -c '! grep -q "$2" "$1"' _ "$FLEET_STATE/launch/C5.sh" "$CARE"
+t "FLEET_NO_CA_ENV=1: neither the shell's nor the file's CA value reaches the lane" bash -c '! grep -q "=/tmp/x/" "$1"' _ "$SENV"
+t "control: without it the same launch exports the CA variables" bash -c 'grep -q "$2" "$1"' _ "$FLEET_STATE/launch/C1.sh" "$CARE"
 "$FLEET" stop C5 >/dev/null 2>&1
 out=$(FLEET_ENV_FILE=$T/none dry W1 prompt "$T/prompt.txt")
 t "no env file and no shell value: no CA export line" bash -c '! printf "%s\n" "$1" | grep -q "^export \(SSL_\|REQUESTS_\|CURL_\|NODE_EXTRA\|UV_\)"' _ "$out"
