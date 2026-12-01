@@ -332,7 +332,11 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
   a=(desks up --dir "$d"); [ "$np" = 0 ] || a+=(--no-proof)
   if [ "$dr" = 1 ]; then printf 'would run: fleet'; printf ' %q' "${a[@]}"; printf '  (no live ROUTE or DECIDE)\n'; return 0; fi
   echo "no live ROUTE or DECIDE: bringing the desks up first (fleet desks up)"
-  "$BINDIR/fleet" "${a[@]}" >&2 || die "no desks: fleet desks up failed, so no lane launched; run fleet desks up (--cli C), or pass --no-desks"
+  local o rc why  # issue #180: name the reason desks up gave, not only that it failed
+  o=$(mktemp "${TMPDIR:-/tmp}/fleet-desks-up.XXXXXX")
+  if "$BINDIR/fleet" "${a[@]}" 2>&1 | tee "$o" >&2; then rc=0; else rc=1; fi
+  why=$(grep '^FAIL ' "$o" 2>/dev/null | tail -1 | cut -c1-300 || true); rm -f "$o"
+  [ "$rc" = 0 ] || die "no desks: fleet desks up failed${why:+ ($why)}, so no lane launched; run fleet desks up (--cli C), or pass --no-desks"
   pane_alive "$(roster_get ROUTE pane)" && pane_alive "$(roster_get DECIDE pane)" \
     || die "no desks: ROUTE or DECIDE still has no live pane after fleet desks up; run fleet desks up, or pass --no-desks"
 }

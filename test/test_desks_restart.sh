@@ -233,5 +233,63 @@ out=$(FLEET_ROLE=route FLEET_NAME=ROUTE bash "$FK/bin/fleet-desks-restart" DECID
 t "control: a role prompt that is not the kit's current text fails ROLE-CURRENT" has "$out" "ROLE-CURRENT FAIL"
 t "control: that run exits 1" test $rc -eq 1
 
+# ---- (5) issue #180: another process holds the desk's name. The relaunch would FAIL "already live" and leave the desk
+# down, so the runner checks first and stops nothing; a holder that appears after the stop gets one retry, and a
+# relaunch that still fails names the holder.
+status DECIDE idle
+mkdir -p "$T/hold"; printf '#!/usr/bin/env bash\nsleep "${HOLD_SECS:-60}"\n' > "$T/hold/claude"; chmod +x "$T/hold/claude"
+hold() { ( HOLD_SECS=$1 "$T/hold/claude" -n DECIDE >/dev/null 2>&1 & echo $! > "$T/hold.pid" ); cat "$T/hold.pid"; }
+t "setup: DECIDE is live before (5)" live DECIDE
+# (5a) a holder outside the pane, there before the restart: nothing is stopped, FAIL names it
+p5=$(pane DECIDE); H=$(hold 120)
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
+t "#180: a name held outside the pane exits 1" test $rc -eq 1 || printf '    %s\n' "$out"
+t "#180: it names the holder pid and says nothing was stopped" bash -c 'printf "%s" "$1" | grep "FAIL the name DECIDE is held outside its pane by pid $2 " | grep -q "nothing was stopped"' _ "$out" "$H" || printf '    %s\n' "$out"
+t "#180: it shows the holder's argv" has "$out" "claude -n DECIDE"
+eq "#180: DECIDE kept its pane" "$p5" "$(pane DECIDE)"
+t "#180: DECIDE is still live" live DECIDE
+t "#180: ROUTE's inbox has the held-name FAILED line" bash -c 'grep "desk restart of DECIDE FAILED" "$1" | grep "held by pid $2 " | grep -q "nothing was stopped"' _ "$FLEET_STATE/inbox/ROUTE.jsonl" "$H"
+kill "$H" 2>/dev/null
+t "setup: the holder is gone" until_ok 20 bash -c '! kill -0 "$1"' _ "$H"
+# control: with no holder the same restart goes through (the check does not refuse a desk's own claude)
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
+t "#180 control: with no outside holder the restart goes through" test $rc -eq 0 || printf '    %s\n' "$out"
+t "#180 control: DECIDE is on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p5"
+# (5b)/(5c) a holder that appears after the stop (the stopped CLI still exiting): a kit whose fleet shim starts an
+# orphaned holder on the first desks up, so the real desks up FAILs "already live"
+FK2=$T/kit2; mkdir -p "$FK2/bin"; cp "$HERE/../bin/fleet-desks-restart" "$FK2/bin/"
+ln -s "$HERE/../lib" "$FK2/lib"; ln -s "$HERE/../roles" "$FK2/roles"
+cat > "$FK2/bin/fleet" <<EOS
+#!/usr/bin/env bash
+# desks up: the first call starts an orphaned holder; while it lives, refuse the way cmd_launch does (its argv check
+# is skipped under --no-proof, which this test needs for its stub claude)
+if [ "\$1 \$2" = "desks up" ]; then
+  if [ ! -e "$T/kit2.held" ]; then
+    : > "$T/kit2.held"
+    ( HOLD_SECS=\$(cat "$T/kit2.secs") "$T/hold/claude" -n DECIDE >/dev/null 2>&1 & echo \$! > "$T/kit2.pid" )
+  fi
+  hp=\$(cat "$T/kit2.pid")
+  if kill -0 "\$hp" 2>/dev/null; then echo "FAIL a claude named DECIDE is already live (pid \$hp); stop it or pick another name" >&2; exit 1; fi
+fi
+exec $(printf %q "$HERE/../bin/fleet") "\$@"
+EOS
+chmod +x "$FK2/bin/fleet"
+# (5b) the holder exits within the retry wait: the one retry brings DECIDE back
+status DECIDE idle; p6=$(pane DECIDE); rm -f "$T/kit2.held"; echo 2 > "$T/kit2.secs"
+out=$(FLEET_RESTART_RETRY_WAIT=4 FLEET_ROLE=route FLEET_NAME=ROUTE bash "$FK2/bin/fleet-desks-restart" DECIDE --no-proof --poll 0.2 --timeout 20 --wait 2>&1); rc=$?
+t "#180: setup: the first desks up FAILed already live" has "$out" "already live (pid" || printf '    %s\n' "$out"
+t "#180: the runner retried once" has "$out" "retrying once"
+t "#180: after the retry the restart exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+t "#180: DECIDE is live on a new pane after the retry" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p6"
+# (5c) the holder outlives the retry: FAIL names it, and says how to bring the desk back
+status DECIDE idle; rm -f "$T/kit2.held"; echo 120 > "$T/kit2.secs"
+out=$(FLEET_RESTART_RETRY_WAIT=1 FLEET_ROLE=route FLEET_NAME=ROUTE bash "$FK2/bin/fleet-desks-restart" DECIDE --no-proof --poll 0.2 --timeout 20 --wait 2>&1); rc=$?
+H2=$(cat "$T/kit2.pid" 2>/dev/null)
+t "#180: a holder past the retry exits 1" test $rc -eq 1 || printf '    %s\n' "$out"
+t "#180: the FAIL tells ROUTE the launcher's reason" bash -c 'grep "desk restart of DECIDE FAILED" "$1" | tail -1 | grep -q "already live (pid $2"' _ "$FLEET_STATE/inbox/ROUTE.jsonl" "$H2"
+t "#180: the FAIL names the holder's argv" bash -c 'grep "desk restart of DECIDE FAILED" "$1" | tail -1 | grep -q "holder: $2 .*claude -n DECIDE"' _ "$FLEET_STATE/inbox/ROUTE.jsonl" "$H2"
+t "#180: the FAIL says how to bring DECIDE back" bash -c 'grep "desk restart of DECIDE FAILED" "$1" | tail -1 | grep -q "fleet desks up --only DECIDE --resume"' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+[ -z "$H2" ] || kill "$H2" 2>/dev/null
+
 echo "---"
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAIL"; exit 1; fi

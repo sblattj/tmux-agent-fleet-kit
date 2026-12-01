@@ -3,6 +3,9 @@
 
     fleet_name_holder.py --state DIR --name NAME            scan: a claude process with argv elements `-n NAME`
     fleet_name_holder.py --state DIR --name NAME --pid P..  only judge these pids (the sessions/<pid>.json holders)
+      --all                every holder, one `PID<TAB>ARGV` line each (ARGV cut to 120 chars), not just the first pid
+      --exclude-tree PID   skip PID and its descendants (a desk's own pane, issue #180)
+      --claude-home DIR    also judge live pids whose DIR/sessions/<pid>.json has name NAME (issue #5)
 
 Prints the first holder pid (empty when none) and exits 0.
 
@@ -134,11 +137,53 @@ def other_fleet(pid, state, ppids, args_of):
     return False
 
 
+def under(pid, root, ppids):
+    p, hops = pid, 0
+    while p and hops < 64:
+        if p == root:
+            return True
+        p, hops = ppids.get(p), hops + 1
+    return False
+
+
+def describe(argv):
+    """The holder's command line for a message: the program (and a script it runs) by basename, then the arguments,
+    cut to 120 chars, so `bash /long/tmp/path/claude -n DECIDE` reads `bash claude -n DECIDE`."""
+    if not argv:
+        return ""
+    head = [os.path.basename(argv[0])]
+    rest = argv[1:]
+    if rest and "/" in rest[0] and not rest[0].startswith("-"):
+        head.append(os.path.basename(rest[0]))
+        rest = rest[1:]
+    s = " ".join(" ".join(head + rest).split())
+    return s if len(s) <= 120 else s[:117] + "..."
+
+
+def session_pids(home, name):
+    import glob
+    import json
+    out = []
+    for f in glob.glob(os.path.join(home, "sessions", "*.json")):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        p = d.get("pid") if isinstance(d, dict) else None
+        if isinstance(d, dict) and d.get("name") == name and isinstance(p, int) and p > 0:
+            out.append(p)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--state", required=True)
     ap.add_argument("--name", required=True)
     ap.add_argument("--pid", type=int, nargs="*")
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--exclude-tree", type=int)
+    ap.add_argument("--claude-home")
     a = ap.parse_args()
     state = canon(a.state)
     ppids = ppid_table()
@@ -160,10 +205,17 @@ def main():
             pa = args_of(p)
             if pa and holds_name(pa[0], a.name):
                 cands.append(p)
+    if a.claude_home:
+        cands += [p for p in session_pids(a.claude_home, a.name) if p in ppids and p not in cands]
     for p in cands:
+        if a.exclude_tree and under(p, a.exclude_tree, ppids):
+            continue
         if not other_fleet(p, state, ppids, args_of):
-            print(p)
-            return 0
+            if not a.all:
+                print(p)
+                return 0
+            pa = args_of(p)
+            print("%d\t%s" % (p, describe(pa[0]) if pa else "(argv unreadable)"))
     return 0
 
 

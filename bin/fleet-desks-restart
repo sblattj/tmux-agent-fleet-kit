@@ -15,6 +15,9 @@
 #      question picker or any unrecognized screen is busy (issue #179, fail closed), on two reads in a row --poll SECS apart (default 3). A
 #      desk that runs this on itself finishes its turn first. Past --timeout SECS (default 900) it stops waiting, stops
 #      nothing, and reports FAIL with the reason (e.g. "typed text in the input").
+#   1b. (issue #180) checks that no other live process of this fleet holds DESK's name outside DESK's pane (a claude
+#      with `-n DESK`, or a sessions/<pid>.json named DESK; lib/fleet_name_holder.py). If one does, the relaunch would
+#      FAIL "already live" and leave DESK down, so it stops nothing and reports FAIL with that pid and its argv.
 #   2. stops DESK (as fleet stop does) and runs `fleet desks up --only DESK --resume --reopen DESK`, so DESK resumes
 #      its own roster session id in its own window and place (an idle-parked desk is brought back too).
 #   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT: the role text the relaunch runs on
@@ -103,6 +106,12 @@ idle_now() { # pane sid -> 0 when no turn is running; prints why not
   case $box in busy\ *) echo "${box#busy }" ;; *) echo "input box unreadable" ;; esac
   return 1
 }
+foreign_holders() { # pane -> `PID<TAB>ARGV` lines for live processes of this fleet holding DESK's name outside the pane
+  local pp=
+  pane_alive "${1:-}" && pp=$(tm display-message -p -t "$1" '#{pane_pid}' 2>/dev/null || true)
+  python3 "$ROOT/lib/fleet_name_holder.py" --state "$STATE" --name "$desk" --all --claude-home "$CHOME" \
+    ${pp:+--exclude-tree "$pp"} 2>/dev/null || true
+}
 role_current() { # -> prints ROLE-CURRENT ok|FAIL|unverified ...; 1 on FAIL, 2 when unverified (issue #172)
   local sh=$STATE/launch/$desk.sh rf want cli n src got flag tf hint=
   cli=$(roster_get "$desk" cli); cli=${cli:-claude}
@@ -135,7 +144,7 @@ role_current() { # -> prints ROLE-CURRENT ok|FAIL|unverified ...; 1 on FAIL, 2 w
   fi
 }
 runner() {
-  local pane sid start dl ok=0 why up rc dir rc_line newp newsid
+  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held
   trap 'rm -rf "${LOCK:?}"' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
   log "restart $desk: session $sid, pane ${pane:-none}, timeout ${timeout}s, runner pid $$"
@@ -152,20 +161,42 @@ runner() {
       fi
       sleep "$poll"
     done
+    # issue #180: the relaunch would FAIL "already live" while another process holds the name, leaving DESK down;
+    # find that out before stopping anything
+    held=$(foreign_holders "$pane")
+    if [ -n "$held" ]; then
+      log "FAIL the name $desk is held outside its pane by pid $(printf '%s' "$held" | tr '\t\n' ' ;'); nothing was stopped"
+      tell "desk restart of $desk FAILED: the name $desk is held by pid $(printf '%s' "$held" | head -1 | tr '\t' ' ') outside its pane, so a relaunch would fail; nothing was stopped. Stop that process, then restart again. Log: $LOG"
+      return 1
+    fi
     log "$desk is idle after $(( $(date +%s) - start ))s; stopping pane $pane"
     env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || { log "FAIL could not stop $desk"; tell "desk restart of $desk FAILED: stop failed. Log: $LOG"; return 1; }
   else
     log "$desk has no live pane: starting it"
+    held=$(foreign_holders "")
+    [ -z "$held" ] || log "WARN the name $desk is held: $(printf '%s' "$held" | tr '\t\n' ' ;'); the relaunch will likely fail"
   fi
   up=(desks up --only "$desk" --resume --reopen "$desk")
   [ -z "$dir" ] || [ ! -d "$dir" ] || up+=(--dir "$dir")
   [ "$noproof" = 0 ] || up+=(--no-proof)
   log "running fleet ${up[*]}"
-  set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${up[@]}" 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
+  local upout=$STATE/log/desk-restart-$desk.up.out why_up
+  set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
   newp=$(roster_get "$desk" pane); newsid=$(roster_get "$desk" session_id)
+  if [ "$rc" != 0 ] && grep -q 'already live (pid' "$upout" 2>/dev/null; then
+    # issue #180: the stopped CLI may still be exiting; give it a moment and try once more
+    log "desks up says the name $desk is still live; retrying once in ${FLEET_RESTART_RETRY_WAIT:-5}s"
+    sleep "${FLEET_RESTART_RETRY_WAIT:-5}"
+    set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
+    newp=$(roster_get "$desk" pane); newsid=$(roster_get "$desk" session_id)
+  fi
   if [ "$rc" != 0 ] || ! pane_alive "$newp" || [ "$newp" = "$pane" ]; then
-    log "FAIL $desk did not come back (desks up exit $rc, pane ${newp:-none})"
-    tell "desk restart of $desk FAILED: desks up exit $rc, pane ${newp:-none}. Log: $LOG"
+    held=$(foreign_holders "$newp")
+    [ -z "$held" ] || log "the name $desk is held by: $(printf '%s' "$held" | tr '\t\n' ' ;')"
+    # issue #180: say why, from the launcher's own FAIL line (e.g. which pid holds the name)
+    why_up=$(grep '^FAIL ' "$upout" 2>/dev/null | tail -1 | cut -c1-300 || true)
+    log "FAIL $desk did not come back (desks up exit $rc, pane ${newp:-none})${why_up:+: $why_up}"
+    tell "desk restart of $desk FAILED: desks up exit $rc, pane ${newp:-none}${why_up:+ ($why_up)}${held:+; holder: $(printf '%s' "$held" | head -1 | tr '\t' ' ')}; $desk is down: run fleet desks up --only $desk --resume once that is fixed. Log: $LOG"
     return 1
   fi
   if [ "$newsid" != "$sid" ]; then
