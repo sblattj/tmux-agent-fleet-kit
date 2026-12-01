@@ -115,6 +115,8 @@ class FakeTab:
         self.after_code = "authorize"  # where Continue on the code page lands ("failure": GitHub's failure page)
         self.authorize_disabled = 0  # polls the Authorize button stays disabled (GitHub's clickjacking delay)
         self.authorize_label = "Authorize github"
+        self.enable_on = None  # "hover" | "lifecycle": the Authorize button stays disabled until that rung
+        self.cdp = []  # every Tab.call method, in order
 
     def goto(self, url):
         self.path = urllib.parse.urlsplit(url).path
@@ -160,9 +162,9 @@ class FakeTab:
             if self.kind != "authorize":
                 return {"labels": []}
             labels = ["Cancel"]
-            if self.authorize_disabled:
-                self.authorize_disabled -= 1
-                return {"labels": labels + [self.authorize_label + " (disabled)"], "disabled": True}
+            if self.authorize_disabled or self.enable_on:
+                self.authorize_disabled = max(0, self.authorize_disabled - 1)
+                return {"labels": labels + [self.authorize_label + " (disabled)"], "disabled": True, "hx": 30, "hy": 30}
             if not self.authorize_label.lower().startswith("authorize"):
                 return {"labels": labels + [self.authorize_label]}
             self._pending = self.authorize_label.lower()
@@ -175,8 +177,13 @@ class FakeTab:
         raise AssertionError("unexpected page expression %s" % tag)
 
     def call(self, method, params=None):
+        self.cdp.append(method)
         if method == "Input.insertText":
             self.typed.append(params["text"])
+        if method == "Input.dispatchMouseEvent" and params.get("type") == "mouseMoved" and self.enable_on == "hover":
+            self.enable_on = None
+        if method == "Page.setWebLifecycleState" and self.enable_on == "lifecycle":
+            self.enable_on = None
         return {}
 
     def click_at(self, x, y):
@@ -259,7 +266,8 @@ class AuthorizeButtonCase(unittest.TestCase):
         out = subprocess.run([js, "-e", AUTHORIZE_DOM_JS], capture_output=True, text=True, timeout=30, env=env)
         self.assertEqual(out.returncode, 0, out.stderr)
         disabled, enabled, other = json.loads(out.stdout.strip().splitlines()[-1])
-        self.assertEqual(disabled, {"labels": ["Cancel", "Authorize github (disabled)"], "disabled": True})
+        self.assertEqual(disabled, {"labels": ["Cancel", "Authorize github (disabled)"], "disabled": True,
+                                    "hx": 140, "hy": 215})
         self.assertEqual((enabled["x"], enabled["y"], enabled["action"]), (140, 215, "/login/device/authorize"))
         self.assertEqual(other, {"labels": ["Cancel", "Grant access"]})
 
@@ -449,10 +457,31 @@ class StepCase(unittest.TestCase):
         self.assertEqual(tab.authorize_disabled, 0)
         self.assertEqual(self.held("alice"), self.srv.token)
 
+    def test_authorize_escalates_wait_then_hover_then_lifecycle_and_clicks_once_enabled(self):
+        for rung, before in (("hover", []), ("lifecycle", ["Input.dispatchMouseEvent"])):
+            tab = FakeTab(self.srv)
+            tab.enable_on = rung
+            r = S.device_flow(tab, HOST, "alice", "repo")
+            self.assertTrue(r["ok"], r)
+            moves = [m for m in tab.cdp if m in ("Input.dispatchMouseEvent", "Page.setWebLifecycleState")]
+            # the hover rung moves the mouse once; the click itself is a move + press + release after the last rung
+            want = (["Input.dispatchMouseEvent"] if rung == "hover" else
+                    ["Input.dispatchMouseEvent", "Page.setWebLifecycleState"])
+            self.assertEqual(moves[:len(want)], want, rung)
+            self.assertEqual(tab.clicked[-1], "authorize github")
+
+    def test_an_authorize_button_that_never_enables_is_never_clicked(self):
+        tab = FakeTab(self.srv)
+        tab.enable_on = "never"
+        with self.assertRaisesRegex(S.StepError, r"no enabled Authorize button .*tried wait, hover, lifecycle-active"):
+            S.device_flow(tab, HOST, "alice", "repo")
+        self.assertNotIn("authorize github", tab.clicked)
+        self.assertEqual(self.srv.polls, 0)
+
     def test_no_enabled_authorize_button_names_the_buttons_it_saw(self):
         tab = FakeTab(self.srv)
         tab.authorize_label = "Grant access"
-        with self.assertRaisesRegex(S.StepError, r"no enabled Authorize button .* \(buttons: Cancel, Grant access\)"):
+        with self.assertRaisesRegex(S.StepError, r"no enabled Authorize button .* \(buttons: Cancel, Grant access; tried "):
             S.device_flow(tab, HOST, "alice", "repo")
         self.assertEqual(self.srv.polls, 0)
         self.assertEqual(self.held("alice"), "")
@@ -650,7 +679,9 @@ class TabCase(unittest.TestCase):
         self.assertEqual(made, ("Target.createTarget", {"url": "https://github.com/", "background": True,
                                                         "hidden": True}))
         self.assertFalse([p for m, p in self.http if p.startswith("/json/new")])
-        self.assertEqual(self.calls("ws://b/page/H1")[0][0], "Emulation.setDeviceMetricsOverride")
+        self.assertEqual([c[0] for c in self.calls("ws://b/page/H1")[:2]],
+                         ["Emulation.setDeviceMetricsOverride", "Emulation.setFocusEmulationEnabled"])
+        self.assertEqual(self.calls("ws://b/page/H1")[1][1], {"enabled": True})
         tab.close()
         self.assertIn(("Target.closeTarget", {"targetId": "H1"}), self.calls("ws://b/browser"))
         self.assertEqual(self.calls("ws://b/browser")[-1][0], "close")

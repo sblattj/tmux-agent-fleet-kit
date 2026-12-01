@@ -233,6 +233,12 @@ class Tab:
                 if self.browser:  # a hidden target has a 0x0 viewport: clicks land nowhere without one (per session)
                     self.ws.call("Emulation.setDeviceMetricsOverride",
                                  {"width": 1280, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+                    # ...and never has focus (document.hasFocus() is false), which keeps GitHub's device Authorize
+                    # button disabled. Focus emulation is per session too; it fires no events and takes no real focus.
+                    try:
+                        self.ws.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
+                    except OSError:
+                        pass
                 return
         raise StepError("the step's tab is gone")
 
@@ -369,9 +375,10 @@ AUTHORIZE_JS = r"""/*fleet:authorize*/(() => {
   const labels = subs.map(e => label(e) + (e.disabled ? ' (disabled)' : '')).filter(Boolean).slice(0, 12);
   const b = subs.find(e => /^authorize\b/i.test(label(e)) || (e.name === 'authorize' && e.value !== '0'));
   if (!b) return {labels: labels};
-  if (b.disabled || b.getAttribute('aria-disabled') === 'true') return {labels: labels, disabled: true};
   b.scrollIntoView({block: 'center'});
   const r = b.getBoundingClientRect();
+  if (b.disabled || b.getAttribute('aria-disabled') === 'true')
+    return {labels: labels, disabled: true, hx: r.left + r.width / 2, hy: r.top + r.height / 2};
   return {labels: labels, action: (b.form && b.form.getAttribute('action')) || '', x: r.left + r.width / 2, y: r.top + r.height / 2};
 })()"""
 
@@ -385,6 +392,19 @@ TRACE_JS = r"""/*fleet:trace*/(() => {
       .map(e => label(e) + (e.disabled ? ' (disabled)' : '')).filter(Boolean).slice(0, 20),
     forms: [...document.forms].map(f => (f.method || 'get') + ' ' + (f.getAttribute('action') || ''))};
 })()"""
+
+# Why an Authorize button is still disabled, for the trace: focus, visibility, whether the button is on screen, its own
+# class and data-* attributes, and the page's script URLs. No input values.
+AUTHORIZE_DIAG_JS = r"""/*fleet:authorize-diag*/new Promise(done => {
+  const b = [...document.querySelectorAll('button, input[type=submit]')].find(e =>
+    /^authorize\b/i.test(((e.innerText || e.value || '') + '').trim()));
+  const o = {focus: document.hasFocus(), visibility: document.visibilityState, io: null,
+    button: b ? {cls: b.className, disabled: b.disabled, data: Object.fromEntries(Object.entries(b.dataset))} : null,
+    scripts: [...document.scripts].map(x => x.src).filter(Boolean).map(u => u.split('/').pop()).slice(0, 40)};
+  if (!b) return done(o);
+  new IntersectionObserver(es => { o.io = es[0].isIntersecting; done(o); }).observe(b);
+  setTimeout(() => done(o), 1000);
+})"""
 
 NUDGE_LINKS = ["ask me later", "not now", "skip for now", "skip", "remind me later"]
 
@@ -772,19 +792,48 @@ def pick_account(tab, owner, s, kinds, also=()):
     return wait_kind(tab, kinds, also=tuple(also))
 
 
+def authorize_diag(tab, rung):
+    """Trace why the Authorize button is (still) disabled at this rung. Never raises."""
+    if not os.environ.get("FLEET_AUTH_GITHOST_TRACE"):
+        return
+    try:
+        d = tab.call("Runtime.evaluate", {"expression": AUTHORIZE_DIAG_JS, "awaitPromise": True,
+                                          "returnByValue": True}).get("result", {}).get("value")
+    except Exception:  # noqa: BLE001 - diagnostics must never change the outcome
+        d = None
+    trace(tab, page_state(tab) or {}, "authorize rung %s: %s" % (rung, json.dumps(d)[:1500]))
+
+
+# GitHub keeps the device Authorize button disabled until the page looks focused (clickjacking guard). The steps to
+# get it enabled, least intrusive first; each gets a share of the page wait. Nothing here enables the button or
+# submits the form by script: only a real click on an enabled button approves.
+AUTHORIZE_RUNGS = ("wait", "hover", "lifecycle-active")
+
+
 def authorize(tab):
     """Click the Authorize button once GitHub enables it; fail with the labels seen when none does in time."""
-    end = time.time() + wait_secs()
+    total = wait_secs()
     pt = {}
-    while time.time() < end:
-        pt = tab.js(AUTHORIZE_JS) or {}
-        if "x" in pt:
-            trace(tab, page_state(tab) or {}, "clicking authorize (form %s)" % (pt.get("action") or "?"))
-            tab.click_at(pt["x"], pt["y"])
-            return
-        time.sleep(0.5)
-    raise StepError("no enabled Authorize button on the authorize page within %ds (buttons: %s)"
-                    % (wait_secs(), ", ".join(pt.get("labels") or []) or "none"))
+    for rung in AUTHORIZE_RUNGS:
+        if rung == "hover" and pt.get("hx") is not None:
+            tab.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": pt["hx"], "y": pt["hy"]})
+        elif rung == "lifecycle-active":
+            try:
+                tab.call("Page.setWebLifecycleState", {"state": "active"})
+            except (OSError, StepError):
+                pass
+        end = time.time() + total / len(AUTHORIZE_RUNGS)
+        while time.time() < end:
+            pt = tab.js(AUTHORIZE_JS) or {}
+            if "x" in pt:
+                trace(tab, page_state(tab) or {}, "clicking authorize after rung %s (form %s)"
+                      % (rung, pt.get("action") or "?"))
+                tab.click_at(pt["x"], pt["y"])
+                return
+            time.sleep(0.5)
+        authorize_diag(tab, rung)
+    raise StepError("no enabled Authorize button on the authorize page within %ds (buttons: %s; tried %s)"
+                    % (total, ", ".join(pt.get("labels") or []) or "none", ", ".join(AUTHORIZE_RUNGS)))
 
 
 def device_flow(tab, host, owner, scopes, sudo=None):
