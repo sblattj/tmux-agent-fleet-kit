@@ -26,7 +26,11 @@ if [ "$r" != 0 ]; then pass "a non x.y.z version (latest) is refused"; else fail
 export FLEET_CDP_HOME=$tmp/cdphome
 V=$(jq -r .version "$P")
 mkdir -p "$tmp/stub"
-for b in npx bunx node bun; do printf '#!/usr/bin/env bash\nprintf "%%s\\n" "%s" "$@" > %s/argv\n' "$b" "$tmp" > "$tmp/stub/$b"; chmod +x "$tmp/stub/$b"; done
+# each stub answers --version with a version the runtime picker accepts (#127), so no real node or bun is reached
+for b in npx bunx node bun; do
+  case $b in bun) sv=1.2.0 ;; node) sv=v22.0.0 ;; *) sv=10.0.0 ;; esac
+  printf '#!/usr/bin/env bash\nif [ "$1" = --version ]; then echo %s; exit 0; fi\nprintf "%%s\\n" "%s" "$@" > %s/argv\n' "$sv" "$b" "$tmp" > "$tmp/stub/$b"; chmod +x "$tmp/stub/$b"
+done
 PATH="$tmp/stub:$PATH" FLEET_CDP_RUNTIME=node "$W" mcp --transport stdio 2>"$tmp/err"
 eq "not installed, node: mcp falls back to npx" "$(paste -sd' ' "$tmp/argv")" "npx -y -p cdp-toolkit@$V cdp-toolkit --transport stdio"
 if grep -q 'not installed' "$tmp/err"; then pass "not installed: a note on stderr"; else fail "not installed: a note on stderr"; fi

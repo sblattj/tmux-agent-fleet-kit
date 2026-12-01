@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `bin/fleet-cdp-toolkit` now picks a runtime cdp-toolkit's engines accept. It used bun if bun was on PATH, else a bare `node` with no version check, so the cdp-toolkit MCP failed when PATH held node 20, or held no node at all because node came only from fnm (fnm adds node to PATH only in interactive shells). It now takes bun >=1.1 from PATH, else the first node >=22 from PATH, fnm (default alias, then newest), nvm or Homebrew (`node`, then `node@NN`), and puts that runtime's dir first on PATH so `npx` and `npm` match it. When none qualifies it exits 1 with one line naming the versions it found and the one it needs. It never installs a runtime. `test/test_cdp_runtime.sh` covers each case with stub runtimes under `env -i`. The pin stays at cdp-toolkit 3.7.0: 3.11.1 is younger than the pin's `min_age_days` of 7. Fixes #127
+
 ### Docs
 
 - `running-the-decisions-desk` skill: two desk rules from running it. The human's own new-work ask typed into DECIDE is logged as a task call (`TASK-CANDIDATE` intake, then pick `a`), so the writer lane ROUTE launches carries a `by human:Qn`. Waking a lane that `peer_send` just reopened: check `fleet ls` shows it alive, send one SendMessage with new text, never resend identical text. (#126)

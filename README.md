@@ -690,6 +690,7 @@ bash test/test_plugin.sh      # the fleet plugin files, install/claude.sh's plug
 bash test/test_skill_local.sh # skill add-ons: fleet skills local/path, the role hook, FLEET_CONFIG_DIR, installs and update never touch them (FLEET_LIVE_SKILL_LOCAL=1: one live claude -p check)
 bash test/test_mcp_direct.sh  # direct MCP per role: mcp.json, claude --mcp-config / codex -c / opencode OPENCODE_CONFIG_CONTENT, --mcp/--mcp-only/--no-mcp, launch record, fleet mcp ls/check against a fake stdio server
 bash test/test_cdp_pin.sh     # the one cdp-toolkit pin (deps/cdp-toolkit.json) and bin/fleet-cdp-toolkit (FLEET_LIVE_CDP_PIN=1: checks the registry, installs it into a scratch dir and runs it)
+bash test/test_cdp_runtime.sh # fleet-cdp-toolkit picks bun >=1.1 or node >=22 (PATH, fnm, nvm, Homebrew), else one FAIL line
 bash test/test_backup_once.sh # one backup per file per install run, whatever the clock does (stub date)
 bash test/test_claude_md.sh   # a symlinked or git-tracked ~/.claude/CLAUDE.md: no write, no backup, the line to add (install, refresh, uninstall, doctor)
 bash test/test_doctor.sh      # fleet doctor install: linked, copied, stale (older tag), edited, missing, foreign desk.sh, rules, read-only; the one desk.sh entry point

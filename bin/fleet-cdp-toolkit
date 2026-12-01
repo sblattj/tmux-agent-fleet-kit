@@ -9,10 +9,15 @@
 #   fleet-cdp-toolkit path           print the installed copy's dir, exit 1 when the pinned version is not installed
 #   fleet-cdp-toolkit mcp [args...]  exec the MCP server (stdio by default)
 #   fleet-cdp-toolkit cli [args...]  exec the cdp CLI
-# mcp and cli run the INSTALLED copy (no download per call), with bun when it is on PATH, else node. Only when the
-# pinned version is not installed do they fall back to `bunx`/`npx -y <package>@<version>`, with a note on stderr.
+# mcp and cli run the INSTALLED copy (no download per call). Only when the pinned version is not installed do they
+# fall back to `bunx`/`npx -y <package>@<version>`, with a note on stderr.
+# Runtime (issue #127; cdp-toolkit's engines are bun >=1.1, node >=22): bun from PATH when it is >=1.1, else the first
+# node >=22 from PATH, fnm (default alias, then newest), nvm (newest), Homebrew (bin/node, then opt/node@NN newest).
+# fnm adds node to PATH only in interactive shells, so a tmux or MCP spawn often has none on PATH. The picked
+# runtime's dir goes first on PATH, so npx/npm/bunx are its siblings. None found: one FAIL line, exit 1. No installs.
 # Env: FLEET_CDP_PIN (another pin file; tests), FLEET_NOW (ISO UTC clock for check; tests),
-#   FLEET_CDP_HOME (default ${FLEET_PREFIX:-$HOME/.local}/lib/fleet-cdp-toolkit), FLEET_CDP_RUNTIME (bun|node).
+#   FLEET_CDP_HOME (default ${FLEET_PREFIX:-$HOME/.local}/lib/fleet-cdp-toolkit), FLEET_CDP_RUNTIME (bun|node: only
+#   that one), FNM_DIR, NVM_DIR, FLEET_CDP_BREW_PREFIXES (default "/opt/homebrew /usr/local"; tests).
 set -euo pipefail
 here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd -P)
 PIN=${FLEET_CDP_PIN:-$here/../deps/cdp-toolkit.json}
@@ -40,9 +45,65 @@ elif what == "check":
 PY
 }
 CDP_HOME=${FLEET_CDP_HOME:-${FLEET_PREFIX:-$HOME/.local}/lib/fleet-cdp-toolkit}
-runtime() {
-  case ${FLEET_CDP_RUNTIME:-} in bun|node) echo "$FLEET_CDP_RUNTIME"; return ;; esac
-  if command -v bun >/dev/null 2>&1; then echo bun; else echo node; fi
+NODE_MIN=22 BUN_MIN=1.1
+# ver_ge <have> <need>: dotted numeric compare, a leading v and any -pre/+build suffix ignored
+ver_ge() {
+  local IFS=. i a b; local -a h n
+  h=(${1#v}); n=($2)
+  for i in 0 1 2; do
+    a=${h[i]:-0}; a=${a%%[!0-9]*}; a=${a:-0}; b=${n[i]:-0}
+    [ "$a" -gt "$b" ] && return 0
+    [ "$a" -lt "$b" ] && return 1
+  done
+  return 0
+}
+probe() { "$1" --version </dev/null 2>/dev/null | head -1 | tr -d '[:space:]'; }
+# newest-first version dirs (vX.Y.Z) under $1
+newest() { [ -d "$1" ] && ls "$1" 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -t. -k1,1nr -k2,2nr -k3,3nr | sed 's/^/v/'; }
+# every node to try, in order, one path per line (may repeat; the picker skips repeats)
+node_candidates() {
+  local IFS=: d r v p
+  for d in $PATH; do [ -x "${d:-.}/node" ] && echo "${d:-.}/node"; done
+  IFS=$'\n'
+  for r in ${FNM_DIR:-} "${XDG_DATA_HOME:-$HOME/.local/share}/fnm" "$HOME/Library/Application Support/fnm" "$HOME/.fnm"; do
+    [ -n "$r" ] && [ -d "$r" ] || continue
+    [ -x "$r/aliases/default/bin/node" ] && echo "$(cd -P "$r/aliases/default" && pwd -P)/bin/node"
+    for v in $(newest "$r/node-versions"); do [ -x "$r/node-versions/$v/installation/bin/node" ] && echo "$r/node-versions/$v/installation/bin/node"; done
+  done
+  r=${NVM_DIR:-$HOME/.nvm}
+  for v in $(newest "$r/versions/node"); do [ -x "$r/versions/node/$v/bin/node" ] && echo "$r/versions/node/$v/bin/node"; done
+  IFS=' '
+  for p in ${FLEET_CDP_BREW_PREFIXES:-/opt/homebrew /usr/local}; do
+    [ -x "$p/bin/node" ] && echo "$p/bin/node"
+    IFS=$'\n'
+    for v in $(ls "$p/opt" 2>/dev/null | grep -E '^node@[0-9]+$' | sort -t@ -k2,2nr); do [ -x "$p/opt/$v/bin/node" ] && echo "$p/opt/$v/bin/node"; done
+    IFS=' '
+  done
+}
+# pick_runtime: sets RT (absolute path) and RT_KIND (bun|node) and puts RT's dir first on PATH; none: one line, exit 1
+pick_runtime() {
+  local want=${FLEET_CDP_RUNTIME:-} c v seen=$'\n' found=""
+  case $want in bun|node|"") ;; *) echo "FAIL fleet-cdp-toolkit: FLEET_CDP_RUNTIME must be bun or node, not $want" >&2; exit 2 ;; esac
+  if [ "$want" != node ] && c=$(command -v bun 2>/dev/null); then
+    v=$(probe "$c")
+    if [ -n "$v" ] && ver_ge "$v" "$BUN_MIN"; then RT=$c RT_KIND=bun; export PATH="$(dirname "$c"):$PATH"; return 0; fi
+    found="bun ${v:-?} ($c)"
+  fi
+  if [ "$want" != bun ]; then
+    while IFS= read -r c; do
+      case $seen in *$'\n'"$c"$'\n'*) continue ;; esac
+      seen="$seen$c"$'\n'
+      v=$(probe "$c")
+      if [ -n "$v" ] && ver_ge "$v" "$NODE_MIN"; then RT=$c RT_KIND=node; export PATH="$(dirname "$c"):$PATH"; return 0; fi
+      found="${found:+$found, }node ${v:-?} ($c)"
+    done <<EOF
+$(node_candidates)
+EOF
+  fi
+  local need="bun >=$BUN_MIN or node >=$NODE_MIN"
+  case $want in bun) need="bun >=$BUN_MIN" ;; node) need="node >=$NODE_MIN" ;; esac
+  echo "FAIL fleet-cdp-toolkit: $(read_pin spec) needs $need; found ${found:-none} (looked in PATH, fnm, nvm, Homebrew)" >&2
+  exit 1
 }
 # the installed copy for the pinned version: prints its package dir, exit 1 when absent or another version
 installed() {
@@ -55,15 +116,15 @@ installed() {
 }
 # run one of the package's bins (by bin name) from the installed copy, else download-and-run with a note
 run_bin() {
-  local name=$1 dir rel spec rt; shift
-  spec=$(read_pin spec); rt=$(runtime)
+  local name=$1 dir rel spec; shift
+  spec=$(read_pin spec); pick_runtime
   if dir=$(installed); then
     rel=$(python3 -c 'import json,sys; b=json.load(open(sys.argv[1])).get("bin",{}); print(b.get(sys.argv[2],"") if isinstance(b,dict) else "")' "$dir/package.json" "$name")
     [ -n "$rel" ] && [ -f "$dir/$rel" ] || { echo "FAIL fleet-cdp-toolkit: $spec has no bin $name" >&2; exit 2; }
-    exec "$rt" "$dir/$rel" "$@"
+    exec "$RT" "$dir/$rel" "$@"
   fi
   echo "fleet-cdp-toolkit: $spec is not installed under $CDP_HOME (run: fleet-cdp-toolkit install); downloading for this run" >&2
-  if [ "$rt" = bun ]; then exec bunx --bun -p "$spec" "$name" "$@"; fi
+  if [ "$RT_KIND" = bun ]; then exec bunx --bun -p "$spec" "$name" "$@"; fi
   exec npx -y -p "$spec" "$name" "$@"
 }
 case ${1:-} in
@@ -74,12 +135,13 @@ case ${1:-} in
     if dir=$(installed); then echo "unchanged: $spec is installed at $dir"; exit 0; fi
     mkdir -p "$CDP_HOME/$ver"
     [ -f "$CDP_HOME/$ver/package.json" ] || printf '{"name":"fleet-cdp-toolkit-%s","private":true}\n' "$ver" > "$CDP_HOME/$ver/package.json"
-    if [ "$(runtime)" = bun ]; then (cd "$CDP_HOME/$ver" && bun add --exact "$spec" >&2)
+    pick_runtime
+    if [ "$RT_KIND" = bun ]; then (cd "$CDP_HOME/$ver" && bun add --exact "$spec" >&2)
     else npm install --prefix "$CDP_HOME/$ver" --save-exact --no-fund --no-audit "$spec" >&2; fi
     dir=$(installed) || { echo "FAIL fleet-cdp-toolkit: $spec did not install under $CDP_HOME/$ver" >&2; exit 1; }
     echo "installed: $spec at $dir" ;;
   mcp) shift; run_bin cdp-toolkit "$@" ;;
   cli) shift; run_bin cdp "$@" ;;
-  -h|--help) sed -n '2,17p' "$0" ;;
-  *) sed -n '2,17p' "$0" >&2; exit 2 ;;
+  -h|--help) sed -n '2,20p' "$0" ;;
+  *) sed -n '2,20p' "$0" >&2; exit 2 ;;
 esac
