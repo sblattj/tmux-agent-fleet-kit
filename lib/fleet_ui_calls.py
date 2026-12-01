@@ -84,10 +84,17 @@ def _num(cid):
 
 
 def _card(row):
+    """One call card. Issue #140: openedAt, refreshedAt, ageText ('asked 3h ago, not refreshed' or 'STALE: ...'),
+    stale (past its TTL), ttl, dueAt and the pinned subject ('acme/widget#12 @ abc1234 (open)')."""
+    import fleet_mesh
+    import fleet_stale
     cid = str(row.get("id") or "")
     question, opts = _options(row)
+    info = fleet_stale.age_info(dict(row, status=row.get("status") or "open"))
     return {"id": cid, "num": _num(cid), "from": row.get("from"), "at": row.get("at"), "question": question,
-            "options": opts}
+            "options": opts, "openedAt": info["openedAt"], "refreshedAt": info["refreshedAt"],
+            "ageText": info["text"], "stale": info["stale"], "ttl": info["ttl"], "dueAt": info["dueAt"],
+            "subject": fleet_mesh.subject_text(row.get("subject")) or None}
 
 
 def open_rows(ctx):

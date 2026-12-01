@@ -21,7 +21,14 @@
      "rec": false,
      "downside": null
     }
-   ]
+   ],
+   "openedAt": "2026-11-30T19:10:00Z",
+   "refreshedAt": null,
+   "ageText": "asked 21h ago, not refreshed",
+   "stale": false,
+   "ttl": "24h",
+   "dueAt": "2026-12-01T19:10:00Z",
+   "subject": null
   },
   {
    "id": "Q902",
@@ -48,7 +55,14 @@
      "rec": false,
      "downside": null
     }
-   ]
+   ],
+   "openedAt": "2026-11-30T19:11:00Z",
+   "refreshedAt": null,
+   "ageText": "asked 4m ago, not refreshed",
+   "stale": false,
+   "ttl": "24h",
+   "dueAt": "2026-12-01T19:11:00Z",
+   "subject": null
   }
  ]
 }

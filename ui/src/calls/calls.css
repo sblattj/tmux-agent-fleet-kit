@@ -9,3 +9,4 @@
                        border-radius: var(--radius); padding: 6px 8px; font: inherit; }
 .call-note { margin-top: 4px; font-size: var(--text-sm); }
 .call-note-error { color: var(--err); }
+.call-age-stale { color: var(--err); font-weight: 600; } /* #140: a call past its TTL */

@@ -443,8 +443,21 @@ def find_open(cid):
 def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=None, frontend="web", rev=None):
     """Answer one call: mark it, relay at once to every asker (+ a ROUTE copy only with copyOrchestrator on), record one log line.
 
-    Idempotent on the call id: a second pick (any front end) raises AlreadyAnswered and relays nothing."""
+    Idempotent on the call id: a second pick (any front end) raises AlreadyAnswered and relays nothing.
+    Issue #140: an irreversible pick first re-checks the call's pinned subject (or its TTL) and raises
+    mesh.Refused, with nothing marked or relayed and the asker asked to refresh, when it moved or went stale."""
     cfg = load_config()
+    pre = find_open(cid)  # the gate reads the subject (gh, up to 20 s) before the lock, never under it
+    pv, pk = resolve_answer(pre, option, text, kind, refuse)
+    prow = mesh.get_decision(pre["id"])
+    gate_note = ""
+    if prow is not None and prow.get("status") == "open":
+        try:
+            gate_note = mesh.pick_check(prow, pv, pk)
+        except mesh.Refused as e:
+            mesh.ask_refresh(prow, str(e), sender())
+            mesh.log("decisions-ui pick %s refused: %s" % (pre["id"], e))
+            raise
     lk = _lock()
     try:
         card = find_open(cid)
@@ -464,6 +477,8 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
         rv = mesh._revisions()  # issue #60: the rev this answer was given against (the card the front end showed)
         arev = rv.answered_rev(rev, card)
         stale = rv.stale_note(arev, card)
+        if gate_note:  # issue #140: the subject re-check or the call's age rides with the answer
+            stale = "; ".join(x for x in (stale, gate_note) if x)
         fields = {"answerKind": kind, "via": via, "answeredRev": arev}
         for i in ids:  # the commit point: a racing desk-pane decision_answer makes this raise for the primary
             if i in mesh_ids:
@@ -594,7 +609,15 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     gi = _goal_item(cid)
     if mesh.get_decision(cid) is not None:
         got = {}
-        row = mesh.update_decision(cid, lambda r: got.update(e=rv.apply_revision(r, changes, why, by, source)))
+        pin = _repin(mesh.get_decision(cid))
+
+        def fn(r):
+            got.update(e=rv.apply_revision(r, changes, why, by, source))
+            r["refreshedAt"], r["refreshedBy"] = got["e"].get("at") or mesh.now(), by  # issue #140: TTL restarts
+            r.pop("recheckAfter", None)
+            if pin:
+                r["subject"] = pin
+        row = mesh.update_decision(cid, fn)
     elif gi is not None:  # a desk-only item from before #58's one store
         row = json.loads(json.dumps(gi))
         got = {"e": rv.apply_revision(row, changes, why, by, source)}
@@ -619,6 +642,20 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
                                                                ",".join(entry["changed"])))
     return {"ok": True, "id": row.get("id") or cid, "question": row.get("question"), "rev": entry["rev"],
             "changed": entry["changed"], "why": entry["why"], "summary": rv.summary(row), "delivery": delivery}
+
+
+def _repin(row):
+    """Issue #140: a revise re-pins the call's subject when it can be read now; else the old pin stays."""
+    subj = (row or {}).get("subject")
+    if not isinstance(subj, dict) or not subj.get("ref"):
+        return None
+    try:
+        cur = stale.read_subject(subj["ref"])
+    except RuntimeError:
+        return None
+    pin = {k: v for k, v in cur.items() if v}
+    pin["pinnedAt"] = mesh.now()
+    return pin
 
 
 # ---------------------------------------------------------------- find / ask / report
@@ -892,18 +929,31 @@ def _age(at):
 
 
 def stale_fields(call):
-    """Card fields: age (open for, e.g. 27h), ageSec, recheckAfter, recheck (past it), stale [{claim, ref, type}]."""
-    row = mesh.get_decision(call["id"]) or {}
+    """Card fields: age (open for, e.g. 27h), ageSec, recheckAfter, recheck (past it), stale [{claim, ref, type}];
+    issue #140: openedAt, refreshedAt, refreshedAgo, ttl, ttlSource, kind, dueAt, ageText (the one-line form),
+    staleTtl (past its TTL) and subject (the pinned PR)."""
+    row = dict(mesh.get_decision(call["id"]) or {})
+    row.setdefault("at", call.get("at"))
+    row.setdefault("status", "open")
     sec, age = _age(call.get("at"))
     ra = row.get("recheckAfter")
     t = _parse_at(ra)
     rows = stale.stale_by_call(_stale_paths()["stale"], {call["id"]}).get(call["id"], [])
+    info = stale.age_info(row)
     return {"age": age, "ageSec": sec, "recheckAfter": ra,
-            "recheck": bool(t and t <= datetime.datetime.now(datetime.timezone.utc)), "stale": rows}
+            "recheck": bool(t and t <= datetime.datetime.now(datetime.timezone.utc)), "stale": rows,
+            "openedAt": info["openedAt"], "refreshedAt": info["refreshedAt"], "refreshedAgo": info["refreshedAgo"],
+            "ttl": info["ttl"], "ttlSource": info["ttlSource"], "kind": info["kind"], "dueAt": info["dueAt"],
+            "staleTtl": info["stale"], "ageText": info["text"], "subject": row.get("subject"),
+            "subjectText": mesh.subject_text(row.get("subject"))}
 
 
 def stale_card_lines(c):
     out = []
+    if c.get("ageText"):  # issue #140: every card says how old it is and when it was last refreshed
+        out.append("    %s%s" % ("!! " if c.get("staleTtl") else "", c["ageText"]))
+    if c.get("subjectText"):
+        out.append("    subject: %s (re-checked before an irreversible pick)" % c["subjectText"])
     if c.get("recheck"):
         out.append("    recheck: open %s, recheck time %s passed" % (c.get("age") or "?", c.get("recheckAfter")))
     for r in c.get("stale") or []:
@@ -952,7 +1002,7 @@ def _stale_intake(line, out, desk):
     row = mesh.get_decision(r["id"]) or {}
     lp = _stale_paths()["pinged"]
     key = stale.recheck_key(r)
-    if row.get("status") != "open" or row.get("recheckAfter") != r["recheckAfter"]:
+    if row.get("status") != "open" or stale.due_iso(row) != r["recheckAfter"]:  # #140: the effective due time
         out["skipped"].append("%s (no longer open or recheck time changed)" % line[:80])
         return True
     if key in {stale.recheck_key(x) for x in stale.read_jsonl(lp)}:

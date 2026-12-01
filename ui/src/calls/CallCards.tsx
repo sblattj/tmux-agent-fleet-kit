@@ -27,7 +27,15 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
     <article className="call-card" aria-label={`call ${p.call.id}`}>
       <header>
         <strong>{p.call.id}</strong> <span className="muted">from {p.call.from}</span>
+        {p.call.ageText && (
+          // #140: how old the call is and when it was last refreshed; STALE past its TTL
+          <span className={p.call.stale ? "call-age call-age-stale" : "call-age muted"} title={p.call.dueAt ? `stale at ${p.call.dueAt}` : undefined}>
+            {" "}
+            {p.call.ageText}
+          </span>
+        )}
       </header>
+      {p.call.subject && <div className="call-subject muted">subject: {p.call.subject}</div>}
       <p>{p.call.question}</p>
       <div className="call-options">
         {p.call.options.map((o) => (

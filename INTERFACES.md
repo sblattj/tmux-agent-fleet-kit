@@ -402,6 +402,37 @@ Kept rows are stored as the row's `verified`. `fleet_mesh.unchecked_claims(row)`
 
 `decision_open` also takes `recheckAfter?`: an ISO 8601 time or a duration (`30m`, `4h`, `2d`), stored as ISO UTC;
 anything else refuses the call (issue #63).
+
+Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
+- `decision_open` also takes `ttl?` (a duration, `30m`..`7d`), `external?` (bool) and `subject?` (`"owner/repo#N"` or
+  `{ref, headSha?, state?, reviewDecision?}`). A subject without `headSha` is pinned at open with
+  `gh pr view N -R owner/repo --json headRefOid,state,reviewDecision,updatedAt` (`$FLEET_GH_BIN` overrides gh); a failed
+  read refuses the call. Stored row fields: `ttl`, `external`, `subject {ref, headSha, state, reviewDecision, updatedAt,
+  pinnedAt}`, and once refreshed `refreshedAt`, `refreshedBy`, `refreshes[] {at, by, note?, subject?}`. Options may carry
+  `irreversible: bool`.
+- Kind: `external` when `external` is true, a subject is pinned, or an option is irreversible (explicit flag, else its
+  text names a post: post, approve, needs work, request changes, reply, comment, resolve, merge, push, rebase, force,
+  send, publish, close, reopen, delete, tag, release, deploy, file an issue; an option starting `no`/`not`/`hold`/`skip`/
+  `wait`/`don't`/`never`/`drop`/`later`/`snooze`/`ignore`/`leave`/`keep open`/`nothing` never is). Else `local`.
+- TTL: the row's `ttl`, else 2h external / 24h local, overridable in `$FLEET_STATE/decisions-ui.json`
+  `{"callTtl": {"external": "2h", "local": "24h"}}`. Due = `recheckAfter` if set, else (`refreshedAt` or `at`) + TTL,
+  computed at read time, so calls opened before #140 get it too. WATCH's RECHECK line and the desk's one ping per
+  (call, due) use the due time.
+- Age text (`fleet_stale.age_text`): `asked 3h ago, not refreshed`, `asked 5h ago, refreshed 10m ago`, or past due
+  `STALE: asked 5h ago, not refreshed, ttl 2h`. Shown as `desk.sh open`'s 4th column (tab-separated), a
+  `(...)` suffix on `decision_list` rows, `answered X ago` in `decision_find`, `ageText` (+ `openedAt`, `refreshedAt`,
+  `staleTtl`, `ttl`, `dueAt`, `subject`, `subjectText`) on DECISIONS cards, and `openedAt`, `refreshedAt`, `ageText`,
+  `stale`, `ttl`, `dueAt`, `subject` on `GET /api/v1/calls`.
+- Pick gate (`fleet_mesh.pick_check`), run by `decision_answer`, `fleet decisions pick` (before its lock) and
+  `desk.sh check <id> <answer>` (exit 4 when refused): a refusal or a reversible option passes (noted when STALE). An
+  irreversible option on a call with a subject re-reads it; a moved head, state or reviewDecision, or a failed read,
+  refuses with `Qn not forwarded: subject moved: head abc1234 -> def5678, refresh the call`; unchanged passes with
+  `re-checked: unchanged` in the relayed note. With no subject, an irreversible option on a STALE call is refused. A
+  refusal leaves the call open, writes no log line and sends the asker `[refresh Qn] ...`.
+- `decision_refresh {id, note?, ttl?, recheckAfter?, subject?}`: the asker (or the desk) says the open call still holds.
+  It re-pins the subject (a failed read refuses), sets `refreshedAt`/`refreshedBy`, drops `recheckAfter` unless given,
+  appends `refreshes[]` and tells the other side `[refreshed Qn by X] still holds ...`. `decision_revise` also sets
+  `refreshedAt` and re-pins the subject.
 Sender = `from` arg, else `$FLEET_NAME`, else error.
 Delivery (`deliver(frm, to, text)`): always append to inbox/<to>.jsonl, then wake by the target's roster `cli`:
 - codex: `$FLEET_CODEX_BIN queue --thread <to> --message "[fleet message from <frm>] <text>"` (PROVEN wakes an idle TUI)

@@ -239,6 +239,9 @@ function revBlock(c) {
 // issue #63: call age, a recheck flag past recheckAfter, and claims whose WATCH ref changed since the call opened
 function staleBlock(c) {
   const lines = [];
+  // issue #140: every card says how old it is and when it was last refreshed (STALE past its TTL), and its pinned PR
+  if (c.ageText) lines.push(el("div", { class: c.staleTtl ? "err" : "src", text: c.ageText }));
+  if (c.subjectText) lines.push(el("div", { class: "src", text: "subject: " + c.subjectText + " (re-checked before an irreversible pick)" }));
   if (c.recheck) lines.push(el("div", { class: "err", text: "recheck: open " + (c.age || "?") + ", recheck time " + c.recheckAfter + " passed" }));
   else if (c.recheckAfter) lines.push(el("div", { class: "src", text: "open " + (c.age || "?") + ", recheck after " + c.recheckAfter }));
   for (const r of c.stale || []) lines.push(el("div", { class: "err", text: "stale: claim " + r.claim + " ref " + r.ref + " changed (" + r.type + ")" }));

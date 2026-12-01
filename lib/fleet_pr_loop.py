@@ -422,7 +422,10 @@ def goal_doc(key, role, lane, url=""):
              "claimed fix at that sha, read the thread; then draft the exact post (approve, needs work, reply, "
              "resolve)"},
             {"id": "P4-decide", "title": "Open exactly ONE DECIDE call per item (decision_open) with the draft "
-             "text attached; record it in openCalls; post on the code host only after the human's answer"},
+             "text attached and `subject: {ref: \"<owner/repo>#<n>\", headSha: \"<the sha you reviewed>\"}`, so a pick "
+             "is refused if the PR moves before the answer (#140); record it in openCalls; post on the code host "
+             "only after the human's answer. A `[refresh Qn]` message means the PR moved or the call went stale: "
+             "re-check, then decision_refresh (still holds) or decision_revise (it changed)"},
             {"id": "P5-wait", "title": "When the state is waiting-on-them, or only openCalls remain, say so once and "
              "end the turn; a `fleet pr-loop wake %s` message (new commit, comment or reply) starts the next pass"
              % key},

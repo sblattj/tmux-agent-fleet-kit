@@ -122,6 +122,16 @@ export interface Call {
   at: string;
   question: string;
   options: CallOption[];
+  /** #140: when it opened and was last refreshed, and the one-line age ("asked 3h ago, not refreshed", "STALE: ...") */
+  openedAt?: string;
+  refreshedAt?: string | null;
+  ageText?: string;
+  /** #140: past its TTL (2h when a pick posts outside the fleet, else 24h, unless the asker set one) */
+  stale?: boolean;
+  ttl?: string;
+  dueAt?: string | null;
+  /** #140: the pinned PR, "acme/widget#12 @ abc1234 (open)"; an irreversible pick re-checks it */
+  subject?: string | null;
 }
 
 /** GET /api/v1/calls */

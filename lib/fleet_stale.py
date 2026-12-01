@@ -9,6 +9,16 @@ Pure helpers first (no file or mesh access), then the two small ledgers, then a 
   recheck_line(call)          'RECHECK Q12 from <asker>: recheckAfter <iso> passed'               (WATCH -> DECIDE)
   parse_recheck(value, now)   ISO 8601 UTC or a duration (30m, 4h, 2d) -> ISO 8601 UTC
 
+Call TTL (issue #140): every open call goes stale on time alone, even with no recheckAfter.
+  call_kind(call)             "external" (its picks post or change something outside the fleet) or "local"
+  ttl_of(call)                the call's TTL: its own `ttl`, else the default for its kind (2h external, 24h local)
+  due_at(call)                when it goes stale: its recheckAfter, else (refreshedAt or at) + ttl
+  age_info(call, now)         {openedAt, refreshedAt, age, refreshedAgo, ttl, dueAt, stale, text}
+  age_text(call, now)         'asked 5h ago, not refreshed' / 'STALE: asked 5h ago, not refreshed, ttl 2h'
+  option_irreversible(o, c)   does picking option o post or change something outside the fleet
+  read_subject(ref)           re-read a pinned PR subject (gh pr view): {headSha, state, reviewDecision, updatedAt}
+  subject_moved(pin, now)     what moved between the pin and a fresh read: ['head abc1234 -> def5678', ...]
+
 Matching is on machine refs only, never free text: a claim ref matches an event when it equals the event's ref or
 its url, after trimming. A claim ref must use WATCH's ref form ("owner/repo#12", "PROJ-1") or the full URL; a bare
 "#12" matches nothing, so one repo's #12 never flags a call about another repo's #12.
@@ -180,12 +190,13 @@ def parse_stale_line(line):
 
 
 def recheck_due(calls, now=None):
+    """Open calls past their due time: recheckAfter when the asker set one, else the default TTL (issue #140)."""
     now = now or utcnow()
     out = []
     for call in calls:
         if not is_open(call) or not call.get("id"):
             continue
-        t = parse_iso(call.get("recheckAfter"))
+        t = due_at(call)
         if t and t <= now:
             out.append(call)
     return out
@@ -193,7 +204,7 @@ def recheck_due(calls, now=None):
 
 def recheck_line(call):
     return "RECHECK %s from %s: recheckAfter %s passed" % (call["id"], _one_word(call.get("from") or "unknown"),
-                                                         call["recheckAfter"])
+                                                         due_iso(call))
 
 
 def parse_recheck_line(line):
@@ -209,8 +220,195 @@ def ask_revise_text(hit):
 
 
 def recheck_text(call):
-    return ("[DECIDE] %s is still open and its recheck time (%s) has passed. Re-check what the call rests on; if "
-            "anything moved, call decision_revise on %s." % (call["id"], call.get("recheckAfter"), call["id"]))
+    return ("[DECIDE] %s is still open and its recheck time (%s, %s) has passed. Re-check what the call rests on: "
+            "if nothing moved, call decision_refresh on %s; if anything moved, call decision_revise on %s." % (
+                call["id"], due_iso(call), age_text(call), call["id"], call["id"]))
+
+
+# ---------------------------------------------------------------- call TTL (issue #140)
+#
+# Every call has a TTL. The asker may set `ttl` (a duration) or `recheckAfter` (a time); otherwise the default by
+# kind applies: "external" calls, whose picks post or change something outside the fleet (a PR review verdict, a
+# reply, a merge, a send), go stale after 2h; "local" calls after 24h. A refresh (decision_refresh, decision_revise)
+# sets refreshedAt and restarts the clock. Defaults: decisions-ui.json {"callTtl": {"external": "2h", "local": "24h"}}.
+# Everything is computed when read, so calls opened before #140 go stale too.
+
+DEFAULT_TTL = {"external": "2h", "local": "24h"}
+# words that make an option an outside post or change; SAFE wins (hold, skip, do not post ...)
+_POST = re.compile(r"\b(approve[sd]?|needs[ -]work|request(ing)?[ -]changes|repl(y|ies)|resolve[sd]?|merge[sd]?|"
+                   r"post(s|ed)?|send|publish(es|ed)?|comment|push(es|ed)?|close[sd]?|delete[sd]?|tag|release|"
+                   r"rebase|force|reopen|file (an |the )?issue|deploy)\b", re.I)
+_SAFE = re.compile(r"^\s*(\(?[a-z]\)\s*|[a-z]:\s*)?(no\b|not\b|hold|skip|wait|don'?t|do not|never|drop|later|"
+                   r"snooze|ignore|leave|keep (it )?open|nothing)", re.I)
+_PR_REF = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,99})/([A-Za-z0-9._-]{1,100})#(\d{1,9})$")
+SUBJECT_KEYS = ("ref", "headSha", "state", "reviewDecision", "updatedAt", "pinnedAt")
+_COMPARED = (("headSha", "head"), ("state", "state"), ("reviewDecision", "review"))
+
+
+def parse_duration(value):
+    """'30m', '4h', '2d' -> timedelta (None for anything else)."""
+    m = _DUR.match(value) if isinstance(value, str) else None
+    if not m or int(m.group(1)) <= 0:
+        return None
+    n, unit = int(m.group(1)), m.group(2).lower()
+    return {"m": datetime.timedelta(minutes=n), "h": datetime.timedelta(hours=n), "d": datetime.timedelta(days=n)}[unit]
+
+
+def short_dur(sec):
+    sec = max(0, int(sec))
+    if sec < 60:
+        return "%ds" % sec
+    if sec < 3600:
+        return "%dm" % (sec // 60)
+    if sec < 172800:
+        return "%dh" % (sec // 3600)
+    return "%dd" % (sec // 86400)
+
+
+def _ttl_config():
+    """callTtl from $FLEET_STATE/decisions-ui.json, over the defaults; a bad value keeps the default."""
+    out = dict(DEFAULT_TTL)
+    try:
+        with open(os.path.join(_mesh().state_dir(), "decisions-ui.json")) as f:
+            user = (json.load(f) or {}).get("callTtl")
+    except (OSError, ValueError, AttributeError):
+        user = None
+    if isinstance(user, dict):
+        for k in out:
+            if parse_duration(user.get(k)):
+                out[k] = user[k]
+    return out
+
+
+def _opt_text(o):
+    if isinstance(o, dict):
+        return str(o.get("text") or "")
+    return str(o or "")
+
+
+def option_irreversible(o, call=None):
+    """Does picking this option post or change something outside the fleet? The option's own `irreversible` flag
+    wins; then a hold/skip/do-not wording is safe; then post verbs (approve, needs work, reply, merge, send ...) are
+    irreversible; else any option of a call with a pinned subject is (its subject is outside the fleet)."""
+    if isinstance(o, dict) and isinstance(o.get("irreversible"), bool):
+        return o["irreversible"]
+    t = _opt_text(o)
+    if _SAFE.match(t):
+        return False
+    if _POST.search(t):
+        return True
+    return bool(isinstance(call, dict) and call.get("subject"))
+
+
+def call_kind(call):
+    """'external' when the call pins an outside subject, says so (`external`), or any option is irreversible."""
+    if not isinstance(call, dict):
+        return "local"
+    if isinstance(call.get("external"), bool):
+        return "external" if call["external"] else "local"
+    if call.get("subject"):
+        return "external"
+    return "external" if any(option_irreversible(o, call) for o in (call.get("options") or [])) else "local"
+
+
+def ttl_of(call):
+    """(seconds, text, source): the call's own `ttl`, else the default for its kind."""
+    own = call.get("ttl") if isinstance(call, dict) else None
+    d = parse_duration(own)
+    if d:
+        return int(d.total_seconds()), own, "asker"
+    kind = call_kind(call)
+    txt = _ttl_config()[kind]
+    return int(parse_duration(txt).total_seconds()), txt, "default %s" % kind
+
+
+def due_at(call):
+    """When the call goes stale: its recheckAfter when set, else (refreshedAt or at) + ttl. None without a time."""
+    t = parse_iso(call.get("recheckAfter")) if isinstance(call, dict) else None
+    if t:
+        return t
+    base = parse_iso(call.get("refreshedAt")) or parse_iso(call.get("at")) if isinstance(call, dict) else None
+    if not base:
+        return None
+    return base + datetime.timedelta(seconds=ttl_of(call)[0])
+
+
+def due_iso(call):
+    t = due_at(call)
+    return iso(t) if t else None
+
+
+def age_info(call, now=None):
+    """Card fields for a call's age (issue #140): openedAt, refreshedAt, ageSec, age, refreshedAgo, ttl, ttlSource,
+    dueAt, stale (past dueAt while open), text (the one-line form, e.g. 'STALE: asked 5h ago, not refreshed')."""
+    now = now or utcnow()
+    opened = parse_iso(call.get("at"))
+    ref = parse_iso(call.get("refreshedAt"))
+    sec = int((now - opened).total_seconds()) if opened else None
+    rsec = int((now - ref).total_seconds()) if ref else None
+    _, ttl, src = ttl_of(call)
+    due = due_at(call)
+    stale = bool(due and due <= now and is_open(call))
+    parts = ["asked %s ago" % short_dur(sec) if sec is not None else "asked ?",
+             "refreshed %s ago" % short_dur(rsec) if rsec is not None else "not refreshed"]
+    text = ", ".join(parts)
+    if stale:
+        text = "STALE: %s, %s" % (text, ("ttl " + ttl) if not parse_iso(call.get("recheckAfter")) else
+                                  "recheck time " + call["recheckAfter"] + " passed")
+    return {"openedAt": call.get("at"), "refreshedAt": call.get("refreshedAt"), "ageSec": sec,
+            "age": short_dur(sec) if sec is not None else "", "refreshedAgo": short_dur(rsec) if rsec is not None
+            else None, "ttl": ttl, "ttlSource": src, "kind": call_kind(call), "dueAt": iso(due) if due else None,
+            "stale": stale, "text": text}
+
+
+def age_text(call, now=None):
+    return age_info(call, now)["text"]
+
+
+def parse_pr_ref(ref):
+    m = _PR_REF.match(ref.strip()) if isinstance(ref, str) else None
+    return (m.group(1), m.group(2), int(m.group(3))) if m else None
+
+
+def read_subject(ref, timeout=20):
+    """Re-read a PR subject 'owner/repo#12' with `gh pr view` (read-only; $FLEET_GH_BIN overrides gh, for tests).
+    Returns {ref, headSha, state, reviewDecision, updatedAt}; raises RuntimeError when it can't be read."""
+    import subprocess
+    p = parse_pr_ref(ref)
+    if not p:
+        raise RuntimeError("subject ref %r is not owner/repo#number" % ref)
+    gh = os.environ.get("FLEET_GH_BIN") or "gh"
+    try:
+        r = subprocess.run([gh, "pr", "view", str(p[2]), "-R", "%s/%s" % (p[0], p[1]), "--json",
+                            "headRefOid,state,reviewDecision,updatedAt"], capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError("gh pr view %s: %s" % (ref, e))
+    if r.returncode != 0:
+        raise RuntimeError("gh pr view %s: %s" % (ref, (r.stderr.strip() or r.stdout.strip())[-200:]))
+    try:
+        d = json.loads(r.stdout)
+    except ValueError:
+        raise RuntimeError("gh pr view %s: not JSON" % ref)
+    return {"ref": ref.strip(), "headSha": d.get("headRefOid") or "", "state": str(d.get("state") or "").lower(),
+            "reviewDecision": d.get("reviewDecision") or "", "updatedAt": d.get("updatedAt") or ""}
+
+
+def _short(v, k):
+    v = str(v or "none")
+    return v[:7] if k == "headSha" else v
+
+
+def subject_moved(pin, now):
+    """['head abc1234 -> def5678', 'state open -> merged', ...] for every pinned field that differs; [] when none.
+    A field the pin never recorded is not compared."""
+    out = []
+    for k, label in _COMPARED:
+        if pin.get(k) in (None, ""):
+            continue
+        if str(pin.get(k)).lower() != str(now.get(k) or "").lower():
+            out.append("%s %s -> %s" % (label, _short(pin.get(k), k), _short(now.get(k), k)))
+    return out
 
 
 # ---------------------------------------------------------------- ledgers
@@ -248,6 +446,7 @@ def stale_key(h):
 
 
 def recheck_key(c):
+    """id|due time of a ledger row or a parsed RECHECK line (both carry the due time as recheckAfter)."""
     return "%s|%s" % (c.get("id"), c.get("recheckAfter"))
 
 
@@ -274,12 +473,12 @@ def new_recheck(ledger_path, calls, now=None):
     at = iso(now or utcnow())
     fresh, recs = [], []
     for c in calls:
-        k = recheck_key(c)
+        k = "%s|%s" % (c.get("id"), due_iso(c))  # a call row: its effective due time (issue #140)
         if k in seen:
             continue
         seen.add(k)
         fresh.append(c)
-        recs.append({"at": at, "id": c["id"], "recheckAfter": c["recheckAfter"], "line": recheck_line(c)})
+        recs.append({"at": at, "id": c["id"], "recheckAfter": due_iso(c), "line": recheck_line(c)})
     append_jsonl(ledger_path, recs)
     return fresh
 

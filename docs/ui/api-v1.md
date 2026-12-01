@@ -146,8 +146,14 @@ Right PageUp PageDown Home End C-c C-d C-l C-u C-r Space`. A literal is at most 
 {"rev": "77ab", "decide": "DECIDE", "calls": [
   {"id": "Q342", "num": "342", "from": "DECIDE", "at": "2026-12-01T03:31:22Z", "question": "fleet UI plan Q7, cross-platform.",
    "options": [{"letter": "a", "text": "build on that split", "rec": true, "downside": null},
-               {"letter": "b", "text": "Tauri calls tmux directly", "rec": false, "downside": null}]}]}
+               {"letter": "b", "text": "Tauri calls tmux directly", "rec": false, "downside": null}],
+   "openedAt": "2026-12-01T03:31:22Z", "refreshedAt": null, "ageText": "asked 3h ago, not refreshed", "stale": false,
+   "ttl": "24h", "dueAt": "2026-12-02T03:31:22Z", "subject": null}]}
 ```
+
+Issue #140: `openedAt`, `refreshedAt` (null until the asker refreshes), `ageText` (`asked 3h ago, not refreshed`, or
+`STALE: asked 5h ago, not refreshed, ttl 2h` past the TTL), `stale`, `ttl` (2h external, 24h local, or the asker's),
+`dueAt`, and `subject` (`acme/widget#12 @ abc1234 (open)`, the PR an irreversible pick re-checks, else null).
 
 The open rows of `decisions.jsonl` (`status: "open"`), oldest first. `options` comes from the stored `options`, or
 from the question text when it is empty (`fleet_decisions.split_inline`, then `fleet_mesh.parse_option`). In that

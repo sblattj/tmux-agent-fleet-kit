@@ -22,6 +22,22 @@ describe("CallCards on the contract fixture", () => {
     expect(b902.map((b) => b.dataset.rec ?? "")).toEqual(["", "true", ""]);
   });
 
+  test("#140: each card shows its age and last refresh; a stale one says STALE, with its pinned subject", () => {
+    const { api } = recordingApi();
+    const pr: Call = {
+      ...calls[0], id: "Q12", num: "12", from: "pr-acme-widget-12",
+      question: "Post the needs-work review on acme/widget#12 (draft attached)?",
+      ageText: "STALE: asked 5h ago, not refreshed, ttl 2h", stale: true, ttl: "2h",
+      subject: "acme/widget#12 @ abc1234 (open)",
+    };
+    render(<CallCards calls={[pr, ...calls]} api={api} />);
+    const age = within(card("Q12")).getByText(/STALE: asked 5h ago, not refreshed/);
+    expect(age.classList.contains("call-age-stale")).toBe(true);
+    expect(within(card("Q12")).getByText("subject: acme/widget#12 @ abc1234 (open)")).toBeTruthy();
+    expect(within(card("Q901")).getByText(/asked \d+h ago, not refreshed/).classList.contains("call-age-stale")).toBe(false);
+    expect(within(card("Q902")).queryByText(/STALE/)).toBeNull();
+  });
+
   test("(rec) follows the flag, not the position", () => {
     const { api } = recordingApi();
     const c: Call = {

@@ -1,0 +1,325 @@
+"""Issue #140: a default TTL on every call, its age and last refresh on every surface, and a re-check of the
+subject before an irreversible pick.
+
+The #140 example: a call asks to post "needs work" on a PR; the PR gets a new commit (or the call just sits for
+hours) before the human answers. Before #140 the pick was relayed anyway and nothing showed how old the call was.
+
+Every test runs on a temp FLEET_STATE with stub tmux/codex/fleet binaries and a stub gh ($FLEET_GH_BIN), so nothing
+reaches a live fleet or GitHub. Run: python3 -m unittest test/test_call_ttl.py
+"""
+import datetime
+import importlib.util
+import json
+import os
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+TD = _load("test_decisions_base", os.path.join(ROOT, "test", "test_decisions.py"))
+mesh = TD.mesh
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+stale = _load("fleet_stale_t", os.path.join(ROOT, "lib", "fleet_stale.py"))
+
+PRQ = "Post the needs-work review on acme/widget#12 (draft attached)?"
+PR_OPTS = [{"letter": "a", "text": "post needs work", "rec": True}, {"letter": "b", "text": "hold: do not post"}]
+HEAD1 = "abc1234aaaabbbbccccddddeeeeffff0000111122"
+HEAD2 = "def5678aaaabbbbccccddddeeeeffff0000111122"
+# a stub gh: `gh pr view ... --json ...` prints $0.json (exit 1 while $0.fail exists); argv logged to $0.argv
+GH = ("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$0.argv\"\n"
+      "[ -e \"$0.fail\" ] && { echo 'gh: HTTP 401' >&2; exit 1; }\ncat \"$0.json\"\n")
+
+
+def iso_ago(hours):
+    t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class TtlBase(TD.Base):
+    def setUp(self):
+        super().setUp()
+        self.gh = os.path.join(self.bin, "gh-stub")
+        with open(self.gh, "w") as f:
+            f.write(GH)
+        os.chmod(self.gh, 0o755)
+        self.pr(HEAD1)
+        self.env["FLEET_GH_BIN"] = self.gh
+        os.environ["FLEET_GH_BIN"] = self.gh
+        self.roster["pr-acme-widget-12"] = {"name": "pr-acme-widget-12", "cli": "claude", "mode": "goal",
+                                           "pane": "%6", "session_id": "u-pr"}
+        self.write_roster()
+
+    def tearDown(self):
+        os.environ.pop("FLEET_GH_BIN", None)
+        super().tearDown()
+
+    def pr(self, head, state="OPEN", review="REVIEW_REQUIRED"):
+        with open(self.gh + ".json", "w") as f:
+            json.dump({"headRefOid": head, "state": state, "reviewDecision": review,
+                       "updatedAt": "2030-01-02T10:00:00Z"}, f)
+
+    def open_pr_call(self, subject=True, hours=0.0, **kw):
+        args = {"from": "pr-acme-widget-12", "question": PRQ, "options": PR_OPTS}
+        if subject:
+            args["subject"] = {"ref": "acme/widget#12"}
+        args.update(kw)
+        res = mesh.call_tool("decision_open", args)
+        self.assertFalse(res["isError"], res)
+        cid = res["content"][0]["text"].split()[1].rstrip(";")
+        if hours:
+            self.set_row(cid, at=iso_ago(hours))
+        return cid
+
+    def set_row(self, cid, **fields):
+        mesh.update_decision(cid, lambda r: r.update(fields))
+
+    def answer(self, cid, ans, who="DECISIONS"):
+        os.environ["FLEET_NAME"] = who
+        try:
+            return mesh.call_tool("decision_answer", {"id": cid, "answer": ans})
+        finally:
+            os.environ.pop("FLEET_NAME", None)
+
+    def text(self, res):
+        return res["content"][0]["text"]
+
+
+# ------------------------------------------------------------------ 1. a default TTL on every call
+
+class TestDefaultTtl(TtlBase):
+    def test_external_call_with_no_recheckafter_goes_stale_at_two_hours(self):
+        cid = self.open_pr_call(subject=False, hours=5)
+        row = self.rows()[cid]
+        self.assertNotIn("recheckAfter", row)
+        self.assertEqual([c["id"] for c in stale.recheck_due([row])], [cid])
+        self.assertEqual(stale.call_kind(row), "external")
+        self.assertTrue(stale.age_info(row)["stale"])
+        self.assertIn("STALE: asked 5h ago, not refreshed", stale.age_text(row))
+
+    def test_external_call_inside_its_ttl_is_not_stale(self):
+        cid = self.open_pr_call(subject=False, hours=1)
+        self.assertEqual(stale.recheck_due([self.rows()[cid]]), [])
+
+    def test_local_call_gets_24h(self):
+        self.set_row("Q1", at=iso_ago(5))
+        self.assertEqual(stale.recheck_due([self.rows()["Q1"]]), [])
+        self.set_row("Q1", at=iso_ago(25))
+        self.assertEqual([c["id"] for c in stale.recheck_due([self.rows()["Q1"]])], ["Q1"])
+
+    def test_asker_ttl_overrides_the_default(self):
+        res = mesh.call_tool("decision_open", {"from": "lane-a", "question": "Rename the lane?", "ttl": "30m"})
+        cid = self.text(res).split()[1].rstrip(";")
+        self.set_row(cid, at=iso_ago(1))
+        self.assertTrue(stale.age_info(self.rows()[cid])["stale"])
+        bad = mesh.call_tool("decision_open", {"from": "lane-a", "question": "Rename it?", "ttl": "soon"})
+        self.assertTrue(bad["isError"])
+
+    def test_config_overrides_the_kind_defaults(self):
+        with open(os.path.join(self.state, "decisions-ui.json"), "w") as f:
+            json.dump({"callTtl": {"external": "8h"}}, f)
+        cid = self.open_pr_call(subject=False, hours=5)
+        self.assertFalse(stale.age_info(self.rows()[cid])["stale"])
+
+    def test_watch_recheck_line_and_desk_intake_ping_the_asker_once(self):
+        cid = self.open_pr_call(subject=False, hours=5)
+        row = self.rows()[cid]
+        line = stale.recheck_line(row)
+        self.assertIn("RECHECK %s from pr-acme-widget-12: recheckAfter " % cid, line)
+        os.environ["FLEET_NAME"] = "DECISIONS"
+        try:
+            dec = _load("fleet_decisions_t", os.path.join(ROOT, "lib", "fleet_decisions.py"))
+            out = dec.intake(line)
+            again = dec.intake(line)
+        finally:
+            os.environ.pop("FLEET_NAME", None)
+        self.assertEqual([r["id"] for r in out.get("recheck", [])], [cid], out)
+        self.assertFalse(again.get("recheck"), again)
+        pings = [m["text"] for m in self.inbox("pr-acme-widget-12") if "recheck time" in m["text"]]
+        self.assertEqual(len(pings), 1, pings)
+        self.assertIn("decision_refresh", pings[0])
+
+
+# ------------------------------------------------------------------ 2. age and last refresh on every surface
+
+class TestAgeShown(TtlBase):
+    def test_desk_open_shows_age_and_stale(self):
+        cid = self.open_pr_call(subject=False, hours=5)
+        self.run_ok([TD.DESK, "take", cid, "pr-acme-widget-12"])
+        out = self.run_ok([TD.DESK, "open"]).stdout
+        line = [ln for ln in out.splitlines() if ln.startswith(cid + "\t")][0]
+        cols = line.split("\t")
+        self.assertEqual(cols[:3], [cid, "pr-acme-widget-12", PRQ])  # the old columns, unchanged
+        self.assertIn("STALE: asked 5h ago, not refreshed", cols[3])
+        fresh = [ln for ln in out.splitlines() if ln.startswith("Q2\t")][0]
+        self.assertRegex(fresh.split("\t")[3], r"^asked \d+s ago, not refreshed$")
+
+    def test_decision_list_shows_age(self):
+        cid = self.open_pr_call(subject=False, hours=5)
+        out = self.text(mesh.call_tool("decision_list", {"status": "open"}))
+        line = [ln for ln in out.splitlines() if ln.startswith(cid + " ")][0]
+        self.assertIn("(STALE: asked 5h ago, not refreshed", line)
+
+    def test_decision_find_shows_how_long_ago_it_was_answered(self):
+        self.answer("Q1", "b")
+        out = self.text(mesh.call_tool("decision_find", {"text": TD.Q1}))
+        self.assertIn("answered ", out)
+        self.assertIn(" ago", out)
+
+    def test_cards_and_state_text_show_age_refresh_and_subject(self):
+        cid = self.open_pr_call(subject=True, hours=5)
+        st = self.state_json()
+        card = [c for c in st["open"] if c["id"] == cid][0]
+        self.assertEqual(card["openedAt"], self.rows()[cid]["at"])
+        self.assertIsNone(card["refreshedAt"])
+        self.assertTrue(card["staleTtl"])
+        self.assertIn("STALE: asked 5h ago, not refreshed", card["ageText"])
+        self.assertEqual(card["subject"]["headSha"], HEAD1)
+        txt = self.fleet("state").stdout
+        self.assertIn("STALE: asked 5h ago, not refreshed", txt)
+        self.assertIn("subject: acme/widget#12 @ abc1234 (open)", txt)
+
+    def test_ui_api_calls_carry_age(self):
+        cid = self.open_pr_call(subject=False, hours=5)
+        calls = _load("fleet_ui_calls_t", os.path.join(ROOT, "lib", "fleet_ui_calls.py"))
+        card = calls._card(self.rows()[cid])
+        self.assertEqual(card["openedAt"], self.rows()[cid]["at"])
+        self.assertTrue(card["stale"])
+        self.assertIn("STALE: asked 5h ago", card["ageText"])
+
+
+# ------------------------------------------------------------------ 3. re-check the subject before an irreversible pick
+
+class TestSubjectRecheck(TtlBase):
+    def test_open_pins_the_subject(self):
+        cid = self.open_pr_call()
+        subj = self.rows()[cid]["subject"]
+        self.assertEqual((subj["ref"], subj["headSha"], subj["state"]), ("acme/widget#12", HEAD1, "open"))
+
+    def test_needs_work_on_a_moved_pr_is_refused_not_forwarded(self):
+        """#140's PR example: the head moved after the call opened, the human picks 'post needs work'."""
+        cid = self.open_pr_call()
+        self.pr(HEAD2)
+        res = self.answer(cid, "a")
+        self.assertTrue(res["isError"], res)
+        self.assertIn("subject moved: head abc1234 -> def5678, refresh the call", self.text(res))
+        self.assertEqual(self.rows()[cid]["status"], "open")
+        self.assertEqual([x for x in self.log_lines() if x["id"] == cid], [])
+        self.assertEqual(self.answers_in("pr-acme-widget-12"), [])
+        asks = [m["text"] for m in self.inbox("pr-acme-widget-12") if m["text"].startswith("[refresh %s]" % cid)]
+        self.assertEqual(len(asks), 1)
+        self.assertIn("decision_refresh", asks[0])
+
+    def test_merged_pr_refuses_too(self):
+        cid = self.open_pr_call()
+        self.pr(HEAD1, state="MERGED")
+        res = self.answer(cid, "a")
+        self.assertTrue(res["isError"])
+        self.assertIn("state open -> merged", self.text(res))
+
+    def test_unchanged_subject_forwards_with_a_note(self):
+        cid = self.open_pr_call(hours=5)  # past its TTL, but the re-read proves the PR has not moved
+        res = self.answer(cid, "a")
+        self.assertFalse(res["isError"], res)
+        self.assertEqual(self.rows()[cid]["status"], "answered")
+        self.assertIn("re-checked: unchanged", self.answers_in("pr-acme-widget-12")[0])
+
+    def test_unreadable_subject_fails_closed(self):
+        cid = self.open_pr_call()
+        open(self.gh + ".fail", "w").close()
+        res = self.answer(cid, "a")
+        self.assertTrue(res["isError"])
+        self.assertIn("could not be re-read", self.text(res))
+        self.assertEqual(self.rows()[cid]["status"], "open")
+
+    def test_hold_and_refuse_still_go_through_when_the_pr_moved(self):
+        cid = self.open_pr_call()
+        self.pr(HEAD2)
+        self.assertFalse(self.answer(cid, "b")["isError"])
+        cid2 = self.open_pr_call()
+        res = self.fleet("pick", cid2, "--refuse", "not now")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+    def test_ui_pick_is_refused_the_same_way(self):
+        cid = self.open_pr_call()
+        self.pr(HEAD2)
+        p = self.fleet("pick", cid, "a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("subject moved: head abc1234 -> def5678", p.stdout + p.stderr)
+        self.assertEqual(self.rows()[cid]["status"], "open")
+        self.assertEqual(self.answers_in("pr-acme-widget-12"), [])
+
+    def test_desk_check_before_a_pane_relay(self):
+        cid = self.open_pr_call()
+        self.run_ok([TD.DESK, "take", cid, "pr-acme-widget-12"])
+        self.assertIn("ok", self.run_ok([TD.DESK, "check", cid, "a"]).stdout)
+        self.pr(HEAD2)
+        p = self.sh([TD.DESK, "check", cid, "a"])
+        self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
+        self.assertIn("subject moved", p.stdout)
+
+    def test_stale_call_without_subject_refuses_irreversible_pick_only(self):
+        cid = self.open_pr_call(subject=False, hours=5)
+        res = self.answer(cid, "a")
+        self.assertTrue(res["isError"])
+        self.assertIn("STALE: asked 5h ago, not refreshed", self.text(res))
+        self.assertEqual(self.rows()[cid]["status"], "open")
+        ok = self.answer(cid, "b")
+        self.assertFalse(ok["isError"], ok)
+        self.assertIn("answered while STALE", self.answers_in("pr-acme-widget-12")[0])
+
+
+# ------------------------------------------------------------------ refresh: who refreshes, and what it resets
+
+class TestRefresh(TtlBase):
+    def refresh(self, cid, who="pr-acme-widget-12", **kw):
+        os.environ["FLEET_NAME"] = who
+        try:
+            return mesh.call_tool("decision_refresh", dict({"id": cid}, **kw))
+        finally:
+            os.environ.pop("FLEET_NAME", None)
+
+    def test_asker_refresh_repins_and_restarts_the_clock(self):
+        cid = self.open_pr_call(hours=5)
+        self.pr(HEAD2)
+        self.assertTrue(self.answer(cid, "a")["isError"])
+        res = self.refresh(cid, note="re-reviewed def5678, still needs work")
+        self.assertFalse(res["isError"], res)
+        row = self.rows()[cid]
+        self.assertEqual(row["subject"]["headSha"], HEAD2)
+        self.assertTrue(row["refreshedAt"])
+        info = stale.age_info(row)
+        self.assertFalse(info["stale"])
+        self.assertRegex(info["text"], r"^asked 5h ago, refreshed \d+s ago$")
+        told = [m["text"] for m in self.inbox("DECISIONS") if m["text"].startswith("[refreshed %s" % cid)]
+        self.assertEqual(len(told), 1)
+        self.assertIn("subject acme/widget#12 @ def5678", told[0])
+        self.assertFalse(self.answer(cid, "a")["isError"])
+
+    def test_only_the_asker_or_desk_refreshes(self):
+        cid = self.open_pr_call()
+        self.assertTrue(self.refresh(cid, who="lane-c")["isError"])
+
+    def test_revise_sets_refreshed_at(self):
+        cid = self.open_pr_call(subject=False, hours=5)
+        os.environ["FLEET_NAME"] = "pr-acme-widget-12"
+        try:
+            res = mesh.call_tool("decision_revise", {"id": cid, "why": "PR got a new commit; draft updated",
+                                                     "question": PRQ + " Draft updated for def5678."})
+        finally:
+            os.environ.pop("FLEET_NAME", None)
+        self.assertFalse(res["isError"], res)
+        row = self.rows()[cid]
+        self.assertTrue(row.get("refreshedAt"))
+        self.assertFalse(stale.age_info(row)["stale"])
+
+
+if __name__ == "__main__":
+    unittest.main()

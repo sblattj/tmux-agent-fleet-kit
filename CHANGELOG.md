@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+A DECIDE call now has a default TTL and shows its age everywhere, and a pick that would post on a PR re-checks the PR first.
+
+### Fixed
+
+- A call could sit for hours and still relay its irreversible option after the world moved: a PR got a new commit, and a "post needs work" call went through on the old review. Nothing showed how old a call was. Now every call has a TTL, 2h for an external call (a pick posts or changes something outside the fleet, or the call pins a `subject`) and 24h otherwise, unless the asker passes `ttl`; `$FLEET_STATE/decisions-ui.json` `callTtl` changes the defaults. Past it the call shows `STALE: asked 5h ago, not refreshed, ttl 2h`, and WATCH's RECHECK pings the asker once. The age and last refresh show in `desk.sh open` (a 4th column), `decision_list`, `decision_find`, the DECISIONS page, the TUI/state text and `GET /api/v1/calls` (`openedAt`, `refreshedAt`, `ageText`, `stale`, `ttl`, `dueAt`, `subject`). `decision_open` takes `subject: "owner/repo#N"` (or `{ref, headSha}`) and pins the PR's head SHA, state and review decision. `fleet decisions pick`, `decision_answer` and the new `desk.sh check <id> <answer>` re-read it before an irreversible option and refuse to forward when it moved (`subject moved: head abc1234 -> def5678, refresh the call`), when it can't be read, or (with no subject) when the call is STALE; the asker gets `[refresh Qn]`. Refusals and hold options still go through. The asker refreshes with the new `decision_refresh` (still holds: restarts the clock, re-pins the subject) or `decision_revise` (it changed). On upgrade, WATCH sends one RECHECK per open call already past its default TTL. MCP clients see `decision_refresh` after a session restart. (#140)
+
 ## v0.35.0 (2026-12-01)
 
 ### Changed

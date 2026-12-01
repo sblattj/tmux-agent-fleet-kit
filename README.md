@@ -676,6 +676,7 @@ python3 -m unittest test/test_revisions.py   # versioned revisions (#60): rev N 
 python3 -m unittest test/test_decisions_claims.py   # claims with sources (#61): unsourced marker, options lint
 python3 -m unittest test/test_refute.py   # refute before open (#62): a refuted claim bounces the call back, unchecked claims reach the card
 python3 -m unittest test/test_stale.py   # stale calls (#63): claim refs changed, recheckAfter, card age
+python3 -m unittest test/test_call_ttl.py   # call TTL, age on every surface, PR re-check before a post (#140)
 python3 -m unittest test/test_side_guard.py   # side runs: decision calls refused, peer_send only to the parent as <parent>/<id>
 python3 -m unittest test/test_watch_serve.py   # WATCH page: loopback + token (403 without), page action = pane key, same state
 python3 -m unittest test/test_probe.py test/test_probe_roles.py   # DECIDE probes: read verbs, calls, nuke/resume, stats, host allow-list

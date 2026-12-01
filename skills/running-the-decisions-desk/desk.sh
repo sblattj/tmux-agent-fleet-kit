@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # desk.sh: record decisions-desk changes in the desk's living goal file, then validate with `fleet-goal check`.
 # Usage:
-#   desk.sh open                                       list open items (id, from, question)
+#   desk.sh open                                       list open items (id, from, question, age): the age column
+#                                                      says 'asked 3h ago, refreshed 1h ago', or 'STALE: ...' past
+#                                                      the call's TTL (issue #140)
+#   desk.sh check <id> <answer>                        before relaying a pick from the pane: re-checks a pinned
+#                                                      subject / the TTL (exit 0 ok, 4 refused + asker told)
 #   desk.sh take <id> [relayTo...]                     take a decisions.jsonl call verbatim (same id, question, options)
 #   desk.sh add  <id|-> <from> <question> [relayTo...] goal-only call: also appends a decisions.jsonl row (- = next id)
 #   desk.sh answer <id> <answer> [relayTo...]          close item + append decision D<n> + a line in $FLEET_STATE/decisions-log.jsonl
@@ -40,7 +44,7 @@ cmd=${1:-open}; shift || true
 
 if [ ! -f "$f" ]; then
   case $cmd in
-    open|-h|--help|help) ;;
+    open|check|-h|--help|help) ;;
     *) echo "no desk goal file at $f: create it with  fleet-goal new $f --goal \"Run the decisions desk\"" >&2; exit 2 ;;
   esac
 fi
@@ -68,7 +72,11 @@ gid() { jq -r --arg id "$1" --arg k "$k" '[(.[$k] // [])[]|select(.id==$id or ((
 need_gid() { local g; g=$(gid "$1"); [ -n "$g" ] || { echo "no desk item $1" >&2; exit 1; }; echo "$g"; }
 
 case $cmd in
-  open) jq -r --arg k "$k" '(.[$k] // [])[]|select(.status=="open")|"\(.id)\t\(.from // "?")\t\(.question)"' "$f" ;;
+  open) lines=$(jq -r --arg k "$k" '(.[$k] // [])[]|select(.status=="open")|"\(.id)\t\(.from // "?")\t\(.question)"' "$f")
+        [ -n "$lines" ] || exit 0
+        # issue #140: a 4th column with the call's age and last refresh; without the store, the 3 columns as before
+        if [ -n "$mesh_py" ]; then mesh ages <<<"$lines" || printf '%s\n' "$lines"; else printf '%s\n' "$lines"; fi ;;
+  check) id=$1 a=$2; mesh check "$id" "$a" ;;
   take) id=$1; shift; rt=$(to_json "$@")
         row=$(mesh get "$id") || { echo "refused: $id is not a decisions.jsonl call; a goal-only call uses  desk.sh add" >&2; exit 1; }
         rid=$(jq -r .id <<<"$row")
@@ -125,5 +133,5 @@ case $cmd in
         case $mode in add) expr='.relayTo=((.relayTo//[])+$rt|unique)';; set) expr='.relayTo=$rt';; *) echo "mode must be add|set"; exit 2;; esac
         apply --arg id "$id" --argjson rt "$rt" --arg chg "Relay targets for $id: $mode $*" --arg why "duplicate asker or stopped session" \
           "(.[\$k][]|select(.id==\$id)) |= ($expr) $log" ;;
-  *) sed -n '2,20p' "$0"; exit 2 ;;
+  *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

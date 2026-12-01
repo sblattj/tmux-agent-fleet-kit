@@ -56,6 +56,8 @@ class TestCalls(UiCase):
         assert_shape(self, body, example("calls"), NULLABLE["calls"])
         want = example("calls")
         body.pop("rev"), want.pop("rev")
+        for c in body["calls"] + want["calls"]:  # #140: the age moves with the clock; its shape is checked above
+            c.pop("ageText"), c.pop("stale")
         self.assertEqual(body, want)
 
     def test_decide_is_the_live_desk_not_the_parked_one(self):

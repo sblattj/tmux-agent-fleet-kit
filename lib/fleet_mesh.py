@@ -1543,12 +1543,19 @@ def _clean_watch(w):
 def _open_fields(args, rec):
     """Fill the optional fields of a new decisions.jsonl row; one cleaner per field, each raises ValueError to refuse.
 
-    Field owners (see INTERFACES.md "Decisions store"): options #59, claims #61, verified #62, recheckAfter #63."""
+    Field owners (see INTERFACES.md "Decisions store"): options #59, claims #61, verified #62, recheckAfter #63,
+    ttl, external and subject #140."""
     rec["options"] = _clean_options(args.get("options"))
-    for key, clean in (("claims", _clean_claims), ("verified", _clean_verified), ("recheckAfter", _clean_recheck)):
+    for key, clean in (("claims", _clean_claims), ("verified", _clean_verified), ("recheckAfter", _clean_recheck),
+                       ("ttl", _clean_ttl), ("subject", _clean_subject)):
         v = clean(args.get(key), rec)
         if v:
             rec[key] = v
+    ext = args.get("external")
+    if ext is not None:
+        if not isinstance(ext, bool):
+            raise ValueError("`external` must be true or false")
+        rec["external"] = ext
     return rec
 
 
@@ -1580,6 +1587,8 @@ def parse_option(o):
                 "text": " ".join(str(o.get("text") or "").split()), "rec": bool(o.get("rec"))}
         if o.get("downside"):
             item["downside"] = o["downside"]
+        if isinstance(o.get("irreversible"), bool):  # issue #140: the asker says whether this pick posts outside
+            item["irreversible"] = o["irreversible"]
         return item
     s, down = str(o), None
     m = _OPT_DOWN.search(s)
@@ -1895,6 +1904,186 @@ def _clean_recheck(at, rec):
     return fleet_stale.parse_recheck(at)
 
 
+def _stale():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_stale  # lazy: pure helpers, no mesh import at load
+    return fleet_stale
+
+
+def _clean_ttl(v, rec):
+    """Issue #140: the asker's own TTL for this call (30m, 4h, 2d); without one the default for its kind applies."""
+    if v is None or v == "":
+        return None
+    if not _stale().parse_duration(v):
+        raise ValueError("`ttl` must be a duration like 30m, 4h, 2d (got %r)" % (v,))
+    return v.strip()
+
+
+def _clean_subject(v, rec):
+    """Issue #140: the outside thing a call is about, pinned when the call opens: {ref: "owner/repo#12", headSha,
+    state, reviewDecision, updatedAt}. Fields the asker leaves out are read now with `gh pr view` (read-only); a
+    subject that can't be pinned is refused, so a pick is never checked against nothing."""
+    if v is None or v == "":
+        return None
+    st = _stale()
+    if isinstance(v, str):
+        v = {"ref": v}
+    if not isinstance(v, dict) or not st.parse_pr_ref(v.get("ref")):
+        raise ValueError("`subject` must be {ref: \"owner/repo#12\", headSha?, state?, reviewDecision?}")
+    pin = {k: str(v[k]).strip() for k in st.SUBJECT_KEYS if isinstance(v.get(k), str) and v[k].strip()
+           and len(v[k]) <= 200 and "\n" not in v[k]}
+    if not pin.get("headSha"):
+        try:
+            cur = st.read_subject(pin["ref"])
+        except RuntimeError as e:
+            raise ValueError("could not pin subject %s (%s); pass subject.headSha and state yourself" % (pin["ref"], e))
+        for k in ("headSha", "state", "reviewDecision", "updatedAt"):
+            if cur.get(k) and not pin.get(k):
+                pin[k] = cur[k]
+    if pin.get("state"):
+        pin["state"] = pin["state"].lower()
+    pin["pinnedAt"] = now()
+    return pin
+
+
+def subject_text(subj):
+    """'acme/widget#12 @ abc1234 (open)' for one-line renders."""
+    if not isinstance(subj, dict) or not subj.get("ref"):
+        return ""
+    return "%s @ %s%s" % (subj["ref"], (subj.get("headSha") or "?")[:7],
+                          (" (%s)" % subj["state"]) if subj.get("state") else "")
+
+
+def age_suffix(row):
+    """' (asked 3h ago, not refreshed)' for a call's one-line form (issue #140); '' when it has no time."""
+    if not row or not row.get("at"):
+        return ""
+    return " (%s)" % _stale().age_text(row)
+
+
+class Refused(ValueError):
+    """Issue #140: an irreversible pick on a call whose subject moved, can't be re-read, or that is past its TTL."""
+
+
+def _picked_option(row, answer):
+    a = (answer or "").strip()
+    opts = option_list(row or {})
+    m = re.match(r"^([a-z])(?:\s*[:)]|\s*$)", a, re.I)
+    if m:
+        for o in opts:
+            if o["letter"] == m.group(1).lower():
+                return o
+    for o in opts:
+        if _norm(o["text"]) and _norm(o["text"]) == _norm(a):
+            return o
+    return None
+
+
+def pick_check(row, answer, kind="pick", read=None):
+    """Issue #140: the gate before a pick is marked or relayed (decision_answer, fleet decisions pick, the UI, and
+    the desk's `desk.sh check` before a pane relay). Returns a note ('' when nothing to add); raises Refused.
+
+    Only irreversible picks are gated (an option that posts or changes something outside the fleet, or own text on a
+    call with a pinned subject); a refusal (kind refuse) never is. A pinned subject is re-read: if it moved or can't
+    be read the pick is refused. With no subject, a call past its TTL refuses an irreversible pick. A reversible pick
+    on a stale call goes through with the age in the note."""
+    if kind == "refuse" or not row:
+        return ""
+    st = _stale()
+    opt = _picked_option(row, answer)
+    irrev = st.option_irreversible(opt if opt is not None else answer, row)
+    info = st.age_info(row)
+    did = row.get("id")
+    if not irrev:
+        return ("answered while %s" % info["text"]) if info["stale"] else ""
+    subj = row.get("subject")
+    if isinstance(subj, dict) and subj.get("ref"):
+        try:
+            cur = (read or st.read_subject)(subj["ref"])
+        except RuntimeError as e:
+            raise Refused("%s not forwarded: subject %s could not be re-read (%s); refresh the call" % (
+                did, subj["ref"], e))
+        moved = st.subject_moved(subj, cur)
+        if moved:
+            raise Refused("%s not forwarded: subject moved: %s, refresh the call" % (did, "; ".join(moved)))
+        return "subject %s re-checked: unchanged" % subject_text(subj)
+    if info["stale"]:
+        raise Refused("%s not forwarded: the call is %s; an irreversible pick needs %s to refresh it "
+                      "(decision_refresh, or decision_revise if anything moved)" % (did, info["text"],
+                                                                                   row.get("from") or "its asker"))
+    return ""
+
+
+def ask_refresh(row, why, frm=None):
+    """Tell the asker a pick was refused and the call needs a refresh (issue #140). Returns the delivery result."""
+    asker = (row or {}).get("from")
+    if not asker:
+        return "no asker"
+    return deliver(frm or os.environ.get("FLEET_NAME") or desk_name(), asker,
+                   "[refresh %s] %s. Re-check the subject: decision_refresh %s if the call still holds, "
+                   "decision_revise %s if anything moved; the human sees the updated call." % (
+                       row.get("id"), why, row.get("id"), row.get("id")))
+
+
+def t_decision_refresh(args):
+    """Issue #140: the asker re-checked an open call and it still holds. Sets refreshedAt (the TTL starts again),
+    re-pins the subject (the given one, else a fresh read), and tells the desk. Use decision_revise if it changed."""
+    side_refuse("refresh")
+    did = args.get("id")
+    if not did:
+        raise ValueError("`id` is required")
+    by = _sender(args)
+    row = get_decision(did)
+    if row is None:
+        raise ValueError("no such decision: %s" % did)
+    if by not in (row.get("from"), desk_name()):
+        raise ValueError("%s is %s's call: only its asker or the desk refreshes it" % (row.get("id"), row.get("from")))
+    if row.get("status") != "open":
+        raise AlreadyAnswered("%s is already %s" % (row.get("id"), row.get("status")))
+    st = _stale()
+    pin = _clean_subject(args.get("subject"), row) if args.get("subject") else None
+    if pin is None and isinstance(row.get("subject"), dict) and row["subject"].get("ref"):
+        try:
+            cur = st.read_subject(row["subject"]["ref"])
+        except RuntimeError as e:
+            raise ValueError("could not re-read subject %s (%s); pass subject with the version you checked"
+                             % (row["subject"]["ref"], e))
+        pin = {k: v for k, v in cur.items() if v}
+        pin["pinnedAt"] = now()
+    ttl = _clean_ttl(args.get("ttl"), row)
+    ra = _clean_recheck(args.get("recheckAfter"), row)
+    note = " ".join(str(args.get("note") or "").split())[:300]
+    at = now()
+
+    def fn(r):
+        if r.get("status") != "open":
+            raise AlreadyAnswered("%s is already %s" % (r.get("id"), r.get("status")))
+        r["refreshedAt"], r["refreshedBy"] = at, by
+        if pin:
+            r["subject"] = pin
+        if ttl:
+            r["ttl"] = ttl
+        if ra:
+            r["recheckAfter"] = ra
+        else:
+            r.pop("recheckAfter", None)  # the clock restarts at refreshedAt + ttl
+        ent = {"at": at, "by": by}
+        if note:
+            ent["note"] = note
+        if pin:
+            ent["subject"] = subject_text(pin)
+        r["refreshes"] = list(r.get("refreshes") or []) + [ent]
+    row = update_decision(did, fn)
+    text = "[refreshed %s by %s] still holds%s%s%s" % (
+        row["id"], by, (": " + note) if note else "", ("; subject " + subject_text(row.get("subject")))
+        if row.get("subject") else "", age_suffix(row))
+    to = desk_name() if by == row.get("from") else row.get("from")
+    res = deliver(by, to, text) if to and to != by else "no one to tell"
+    return "refreshed %s%s; %s" % (row["id"], age_suffix(row), res)
+
+
 def t_decision_open(args):
     side_refuse("open")
     q = args.get("question")
@@ -1918,6 +2107,8 @@ def t_decision_open(args):
     if rec["options"]:
         text += " options: " + " | ".join(o if isinstance(o, str) else option_text(o) for o in rec["options"])
     text += claims_segment(rec.get("claims"))
+    if rec.get("subject"):
+        text += " subject: " + subject_text(rec["subject"])
     note = claims_note(rec.get("claims"), claims_lint(rec["options"], rec.get("claims")))
     res = deliver(asker, desk_name(), text + ((" (" + note + ")") if note else ""))
     return "opened %s; %s%s" % (rec["id"], res, ("; " + note) if note else "")
@@ -1933,10 +2124,23 @@ def t_decision_list(args):
         line = "%s [%s] from %s: %s" % (d.get("id"), d.get("status"), d.get("from"), d.get("question"))
         if d.get("options"):
             line += " options: " + " | ".join(o if isinstance(o, str) else option_text(o) for o in d["options"])
+        if d.get("subject"):
+            line += " subject: " + subject_text(d["subject"])
         if d.get("answer"):
             line += " -> " + d["answer"]
+        if d.get("status") == "open":
+            line += age_suffix(d)
+        elif d.get("at"):
+            line += " (asked %s, answered %s)" % (_ago_iso(d.get("at")), _ago_iso(d.get("answeredAt")))
         out.append(line)
     return "\n".join(out)
+
+
+def _ago_iso(at):
+    t = _stale().parse_iso(at)
+    if not t:
+        return "?"
+    return "%s ago" % _stale().short_dur((_stale().utcnow() - t).total_seconds())
 
 
 def mark_decision(did, answer, extra=None, only_open=False, status="answered"):
@@ -1971,6 +2175,15 @@ def t_decision_answer(args):
     if not did or not answer:
         raise ValueError("`id` and `answer` are required")
     answer = answer_with_text(get_decision(did), answer)  # issue #59: a bare letter relays with its text
+    row = get_decision(did)
+    if row is not None and row.get("status") == "open":
+        try:  # issue #140: re-check the subject / TTL before an irreversible pick is marked or relayed
+            gate_note = pick_check(row, answer, args.get("kind") or "pick")
+        except Refused as e:
+            ask_refresh(row, str(e))
+            raise
+    else:
+        gate_note = ""
     rv = _revisions()  # issue #60: record the rev the answer was given against (`rev` arg, else the current one)
     arev = rv.answered_rev(args.get("rev"), get_decision(did) or {})
     target = mark_decision(did, answer, extra={"answeredRev": arev})
@@ -1981,6 +2194,9 @@ def t_decision_answer(args):
     line = {"id": did, "at": now(), "asker": asker, "verbatim": answer, "relayedTo": [asker] if asker else [], "by": frm}
     if stale:  # issue #60: the row always records answeredRev; the log line only when it is behind
         line.update(answeredRev=arev, warning=stale)
+    if gate_note:
+        line["check"] = gate_note
+        stale = "; ".join(x for x in (stale, gate_note) if x)
     _append_line(decisions_log_path(), json.dumps(line))
     if not asker:
         return "answered %s; no asker to deliver to" % did
@@ -2066,8 +2282,9 @@ def t_decision_find(args):
     hits = find_decisions(text)
     if not hits:
         return "no past decision matches"
-    return "\n".join('%s%s [%s] %s -> "%s"' % (h["id"], " (exact repeat)" if h["exact"] else "", h.get("at"),
-                                              h.get("question"), h.get("verbatim")) for h in hits)
+    return "\n".join('%s%s [%s, %s] %s -> "%s"' % (h["id"], " (exact repeat)" if h["exact"] else "", h.get("at"),
+                                                  "answered " + _ago_iso(h.get("at")), h.get("question"),
+                                                  h.get("verbatim")) for h in hits)
 
 
 def _side_mcp():
@@ -2108,6 +2325,16 @@ TOOLS = [
               "allow": {"type": "array", "items": {"type": "string", "enum": list(ALLOW_TYPES)}},
               "recheckAfter": {"type": "string", "description": "optional: re-check this call after an ISO 8601 "
                                "time or a duration (30m, 4h, 2d); past it the card says recheck and you are pinged"},
+              "ttl": {"type": "string", "description": "optional: this call's TTL (30m, 4h, 2d). Default: 2h when "
+                      "a pick posts or changes something outside the fleet (review verdict, reply, merge, send), "
+                      "else 24h. Past it the call shows STALE and you are pinged to decision_refresh it"},
+              "external": {"type": "boolean", "description": "optional: true when a pick acts outside the fleet "
+                           "(short TTL); default: inferred from the subject and the option wording"},
+              "subject": {"type": "object", "description": "the PR the call is about, pinned now: ref "
+                          "owner/repo#12 plus headSha, state, reviewDecision (read with gh when left out). An "
+                          "irreversible pick is refused if it moved (subject moved: head abc -> def)",
+                          "properties": {"ref": _S, "headSha": _S, "state": _S, "reviewDecision": _S,
+                                         "updatedAt": _S}, "required": ["ref"]},
               "watch": {"type": "object", "description": "WATCH source of the call: sourceKind, source, ref, url "
                         "(http/https only), eid. Other keys are dropped.",
                         "properties": {k: _S for k in WATCH_KEYS}},
@@ -2119,7 +2346,13 @@ TOOLS = [
                                "claim": _S, "how": _S, "result": {"type": "string", "enum": list(VERIFIED_RESULTS)}},
                                "required": ["claim", "result"]}}}, ["question"]),
      t_decision_open),
-    ("decision_list", "List decisions, optionally filtered by status (open|answered).",
+    ("decision_refresh", "You re-checked your open call and it still holds: restarts its TTL, re-pins its subject "
+     "(given, else read now) and tells the desk. Use decision_revise instead if anything changed.",
+     _schema({"id": _S, "note": _S, "ttl": _S, "recheckAfter": _S,
+              "subject": {"type": "object", "properties": {"ref": _S, "headSha": _S, "state": _S,
+                                                           "reviewDecision": _S, "updatedAt": _S}},
+              "from": _S}, ["id"]), t_decision_refresh),
+    ("decision_list", "List decisions, optionally filtered by status (open|answered); each shows its age.",
      _schema({"status": {"type": "string", "enum": ["open", "answered"]}}), t_decision_list),
     ("decision_answer", "Answer a decision; delivers to the asker only and appends decisions-log.jsonl.",
      _schema({"id": _S, "answer": _S, "rev": {"type": "integer", "description": "the rev the answer was given "
@@ -2454,6 +2687,27 @@ def decision_cli(args):
                 return 0
             print(r.get("id"))
             return 0
+        if verb == "ages" and len(args) == 1:  # issue #140: desk.sh open lines on stdin, age column appended
+            for ln in sys.stdin.read().splitlines():
+                if not ln.strip():
+                    continue
+                r = get_decision(ln.split("\t", 1)[0])
+                print("%s\t%s" % (ln, _stale().age_text(r) if r and r.get("at") else "age unknown"))
+            return 0
+        if verb == "check" and len(args) in (3, 4):  # issue #140: desk.sh check <id> <answer> [kind]
+            r = get_decision(args[1])
+            if r is None:
+                sys.stderr.write("no such decision: %s\n" % args[1])
+                return 1
+            ans = answer_with_text(r, args[2])
+            try:
+                note = pick_check(r, ans, args[3] if len(args) == 4 else "pick") if r.get("status") == "open" else ""
+            except Refused as e:
+                print("refused: %s" % e)
+                print("asker told: %s" % ask_refresh(r, str(e)))
+                return 4
+            print("ok%s" % ((": " + note) if note else ""))
+            return 0
         if verb == "append" and len(args) == 1:
             rec = json.loads(sys.stdin.read() or "{}")
             if not isinstance(rec, dict) or not rec.get("question"):
@@ -2468,7 +2722,8 @@ def decision_cli(args):
     except ValueError as e:
         sys.stderr.write("FAIL %s\n" % e)
         return 1
-    sys.stderr.write("usage: fleet_mesh.py decision get <id> | same <id> <question> | mark <id> <answer> [status] | append < row.json\n")
+    sys.stderr.write("usage: fleet_mesh.py decision get <id> | same <id> <question> | mark <id> <answer> [status] | "
+                     "append < row.json | ages < open-lines | check <id> <answer> [kind]\n")
     return 2
 
 
