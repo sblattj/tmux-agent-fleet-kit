@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.32.0 (2026-12-01)
+
+WATCH keeps its live-call watch across a resume or an account swap: a SessionStart hook tells it to arm the watch, and a new non-LLM watcher, `fleet watch live-nudge`, messages and wakes WATCH when a new live transcript appears. `fleet decisions intake` now forwards free-text FYI lines to ROUTE instead of dropping them.
 
 ### Fixed
 
