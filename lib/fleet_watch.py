@@ -555,6 +555,8 @@ class Engine:
         pool = result.pop("_stale_pool", [])
         self._stale(pool, now, result)
         self._wake_pr_loops(pool, result)
+        if not only or "prSweep" in only:
+            self._pr_sweep(now, force, result)
         if not quiet:
             ids = release_held(self.state, now=now, _locked_already=True)
             if ids:
@@ -785,6 +787,61 @@ class Engine:
                 result["prLoopWakes"] = n
         except Exception as e:  # noqa: BLE001
             wlog(self.state, "pr-loop wake skipped: %s" % type(e).__name__)
+
+    def _pr_sweep(self, now, force, result):
+        """Issue #206: WATCH's own-work sweep. When watch.json has a prSweep block and it is due (everyMin, default
+        15), run `fleet pr-loop discover` over its hosts: each PR that newly waits on us (a new key, or a new next
+        action or head) goes to DECIDE in ONE `PR-SWEEP` line with the snapshot file, which DECIDE's intake forwards
+        to ROUTE, which runs `fleet pr-loop sweep <file>`; each newly assigned ticket goes to DECIDE as one
+        TASK-CANDIDATE line (a call for the human). Read-only on every host; a host failure is one FYI per error
+        text. Nothing here can fail the run."""
+        ps = self.cfg.get("prSweep")
+        if not isinstance(ps, dict):
+            return
+        path = os.path.join(self.p["dir"], "pr-sweep.json")
+        st = _read_json(path, {})
+        if not isinstance(st, dict):
+            st = {}
+        nxt = parse_iso(st.get("nextAt"))
+        if not force and nxt and nxt > now:
+            result["prSweep"] = "skipped"
+            return
+        try:
+            prl = _load("fleet_pr_loop")
+            r = prl.discover(ps, env=self.env)
+        except Exception as e:  # noqa: BLE001
+            wlog(self.state, "pr sweep failed: %s" % type(e).__name__)
+            result["prSweep"] = "failed"
+            return
+        every = ps.get("everyMin") if isinstance(ps.get("everyMin"), int) and ps["everyMin"] > 0 else 15
+        sent = st.get("sent") if isinstance(st.get("sent"), dict) else {}
+        tickets = st.get("tickets") if isinstance(st.get("tickets"), dict) else {}
+        errs = st.get("errors") if isinstance(st.get("errors"), dict) else {}
+        fresh = []
+        live = {}
+        for ev in r["pending"]:
+            fp = hashlib.sha256(("%s|%s|%s" % (ev.get("as"), ev.get("headSha"), ev.get("next"))).encode()).hexdigest()[:16]
+            live[ev["key"]] = fp
+            if sent.get(ev["key"]) != fp:
+                fresh.append(ev)
+        desk = mesh.desk_name()
+        if fresh:
+            keys = " ".join("%s(as=%s,host=%s)" % (ev["key"], ev["as"], ev.get("host") or "github") for ev in fresh)
+            _send(desk, "PR-SWEEP %d pending: %s file=%s" % (len(fresh), keys, r["file"]))
+        new_t = [t for t in r["tickets"] if t["ref"] not in tickets]
+        if new_t:
+            hosts = _load("fleet_pr_hosts")
+            _send(desk, "\n".join(hosts.task_candidate(t) for t in new_t))
+        for h, m in r["errors"]:
+            k = hashlib.sha256(("%s|%s" % (h, m)).encode()).hexdigest()[:16]
+            if k not in errs:
+                _send(desk, "FYI WATCH: pr sweep host %s failed: %s" % (h, m[:200]))
+                errs[k] = iso(now)
+        st.update({"nextAt": iso(now + datetime.timedelta(minutes=every)), "lastAt": iso(now), "file": r["file"],
+                   "sent": live, "tickets": dict(tickets, **{t["ref"]: iso(now) for t in new_t}), "errors": errs})
+        _write_json(path, st)
+        result["prSweep"] = {"prs": len(r["evals"]), "pending": len(r["pending"]), "sent": len(fresh),
+                             "tickets": len(new_t), "errors": len(r["errors"]), "file": r["file"]}
 
     def _route(self, routed, min_score, hold, result):
         desk = mesh.desk_name()

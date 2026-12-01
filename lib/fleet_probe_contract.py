@@ -19,7 +19,7 @@ STAT_VERBS = ("stats", "nuked", "resume")
 
 PROBE_STATUS = ("queued", "running", "done", "stalled", "failed")
 # actions DECIDE logs alone in decisions-log.jsonl (decidedBy decide:probe, human false)
-ALONE_ACTIONS = ("probe-start", "probe-nothing", "probe-found", "fyi-forward")
+ALONE_ACTIONS = ("probe-start", "probe-nothing", "probe-found", "fyi-forward", "pr-sweep-forward")  # #206
 HUMAN_ACTIONS = ("nuke", "resume")  # logged too, but the human made them
 
 

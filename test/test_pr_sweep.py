@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Issue #206: WATCH sweeps the human's own PRs (review requests and authored PRs) on GitHub and Bitbucket, plus
+assigned tickets, and hands the pending ones to DECIDE, which forwards them to ROUTE for `fleet pr-loop sweep`.
+
+Stub hosts only: a fake `gh` on PATH for GitHub, an in-process HTTP server for Bitbucket Cloud. Every test uses a
+temp FLEET_STATE. Every positive check has a control that must differ."""
+import http.server
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LIB = os.path.join(ROOT, "lib")
+FLEET = os.path.join(ROOT, "bin", "fleet")
+if LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
+ME_GH = "human-example"
+ME_BB = "{11111111-1111-1111-1111-111111111111}"
+OTHER_BB = "{22222222-2222-2222-2222-222222222222}"
+HEAD_GH = "a" * 40
+HEAD_BB = "b" * 12
+
+# GitHub: acme/widget#12 asks for my review; I have not reviewed it yet
+GQL = {"data": {"repository": {"pullRequest": {
+    "url": "https://github.com/acme/widget/pull/12", "state": "OPEN", "merged": False, "title": "Add a cache",
+    "body": "", "headRefName": "feature/cache", "headRefOid": HEAD_GH, "author": {"login": "dev-example"},
+    "reviewRequests": {"nodes": [{"requestedReviewer": {"login": ME_GH}}]},
+    "reviews": {"nodes": []}, "reviewThreads": {"nodes": []}, "comments": {"nodes": []},
+    "commits": {"nodes": [{"commit": {"oid": HEAD_GH, "statusCheckRollup": {"state": "SUCCESS"}}}]}}}}}
+SEARCH = {
+    "review-requested:@me": {"items": [{"repository_url": "https://api.github.com/repos/acme/widget", "number": 12}]},
+    "author:@me": {"items": []},
+    "reviewed-by:@me": {"items": []},
+    "assignee:@me": {"items": [{"repository_url": "https://api.github.com/repos/acme/widget", "number": 40,
+                                "title": "Flaky \"cache\" test", "html_url": "https://github.com/acme/widget/issues/40",
+                                "updated_at": "2026-11-30T10:00:00Z"}]},
+}
+
+# Bitbucket: ws/app#7 is mine; a reviewer asked a question I have not answered
+BB = {
+    "/2.0/user": {"uuid": ME_BB, "account_id": "acct-me", "nickname": "human-example"},
+    "/2.0/repositories/ws/app/pullrequests": {"values": [{"id": 7}], "pagelen": 50},
+    "/2.0/repositories/ws/app/pullrequests/7": {
+        "id": 7, "state": "OPEN", "title": "Retry the upload", "author": {"uuid": ME_BB},
+        "source": {"branch": {"name": "feature/retry"}, "commit": {"hash": HEAD_BB}},
+        "links": {"html": {"href": "https://bitbucket.org/ws/app/pull-requests/7"}},
+        "reviewers": [{"uuid": OTHER_BB}],
+        "participants": [{"user": {"uuid": OTHER_BB}, "role": "REVIEWER", "approved": False, "state": None,
+                          "participated_on": "2026-11-30T09:00:00Z"}]},
+    "/2.0/repositories/ws/app/pullrequests/7/comments": {"values": [
+        {"id": 501, "user": {"uuid": OTHER_BB}, "created_on": "2026-11-30T09:00:00Z",
+         "content": {"raw": "why retry three times?"}}]},
+    "/2.0/repositories/ws/app/pullrequests/7/statuses": {"values": [{"state": "SUCCESSFUL"}]},
+    "/2.0/repositories/ws/app/pullrequests/7/tasks": {"values": []},
+}
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def jsonl(path):
+    return [json.loads(ln) for ln in read(path).splitlines() if ln.strip()]
+
+
+def write_exe(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class _BB(http.server.BaseHTTPRequestHandler):
+    routes = BB
+    seen = []
+
+    def do_GET(self):  # noqa: N802
+        u = urllib.parse.urlsplit(self.path)
+        _BB.seen.append((u.path, self.headers.get("Authorization") or ""))
+        body = self.routes.get(u.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *a):
+        pass
+
+
+class SweepCase(unittest.TestCase):
+    def setUp(self):
+        self.state = tempfile.mkdtemp(prefix="prsweep-test-")
+        self.bin = os.path.join(self.state, "bin")
+        os.makedirs(self.bin)
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(GQL, f)
+        for k, v in SEARCH.items():
+            with open(os.path.join(self.state, "search-%s.json" % k.split(":")[0]), "w") as f:
+                json.dump(v, f)
+        write_exe(os.path.join(self.bin, "gh"), "\n".join([
+            "#!/usr/bin/env bash",
+            'printf "%s\\n" "$*" >> "$FLEET_STATE/gh.log"',
+            'case "$*" in',
+            '  *"api user"*) echo %s ;;' % ME_GH,
+            '  *"api graphql"*) cat "$FLEET_STATE/gql.json" ;;',
+            '  *"review-requested:@me"*) cat "$FLEET_STATE/search-review-requested.json" ;;',
+            '  *"author:@me"*) cat "$FLEET_STATE/search-author.json" ;;',
+            '  *"reviewed-by:@me"*) cat "$FLEET_STATE/search-reviewed-by.json" ;;',
+            '  *"assignee:@me"*) cat "$FLEET_STATE/search-assignee.json" ;;',
+            '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;',
+            "esac", ""]))
+        _BB.seen = []
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BB)
+        self.thread = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.1})
+        self.thread.start()
+        self.api = "http://127.0.0.1:%d/2.0" % self.srv.server_address[1]
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=10)
+        shutil.rmtree(self.state, ignore_errors=True)
+
+    def env(self, **kw):
+        e = dict(os.environ)
+        for k in ("FLEET_ROLE", "FLEET_BIN", "FLEET_NAME", "FLEET_DECIDE", "FLEET_ROUTE", "FLEET_LEARN", "TMUX"):
+            e.pop(k, None)
+        e.update({"FLEET_STATE": self.state, "PATH": self.bin + os.pathsep + os.environ.get("PATH", ""),
+                  "BB_TEST_TOKEN": "tok-example"})
+        e.update(kw)
+        return e
+
+    def sweep_cfg(self, **kw):
+        ps = {"everyMin": 15,
+              "hosts": [{"kind": "github", "name": "gh"},
+                        {"kind": "bitbucket", "name": "bb", "api": self.api, "repos": ["ws/app"],
+                         "auth": {"type": "basic", "user": "human-example", "token": "env:BB_TEST_TOKEN"}}],
+              "tickets": [{"kind": "github", "name": "gh-issues"}]}
+        ps.update(kw)
+        return ps
+
+    def write_watch(self, ps):
+        with open(os.path.join(self.state, "watch.json"), "w") as f:
+            json.dump({"me": {"names": ["Human_Example"]}, "prSweep": ps}, f)
+
+    def run_watch(self, *extra):
+        return subprocess.run([FLEET, "watch", "run", "--once", "--json"] + list(extra), env=self.env(),
+                              capture_output=True, text=True, timeout=60)
+
+    def inbox(self, name):
+        p = os.path.join(self.state, "inbox", name + ".jsonl")
+        return jsonl(p) if os.path.exists(p) else []
+
+    def texts(self, name):
+        return "\n".join(m.get("text") or "" for m in self.inbox(name))
+
+
+class TestWatchSweep(SweepCase):
+    def test_watch_reports_review_request_and_authored_pr_needing_reply(self):
+        """The acceptance case: one WATCH run sends DECIDE one PR-SWEEP line naming the GitHub review request
+        (as=reviewer) and the Bitbucket PR I authored that waits on my reply (as=author), plus a TASK-CANDIDATE
+        for the assigned ticket. Nothing goes to ROUTE straight from WATCH."""
+        self.write_watch(self.sweep_cfg())
+        r = self.run_watch()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        out = json.loads(r.stdout)
+        sweep = out.get("prSweep")
+        self.assertIsInstance(sweep, dict, out)
+        self.assertEqual((sweep["prs"], sweep["pending"], sweep["errors"]), (2, 2, 0), sweep)
+        decide = self.texts("DECIDE")
+        print("\nDECIDE inbox after one WATCH run:\n" + decide)
+        lines = [ln for ln in decide.splitlines() if ln.startswith("PR-SWEEP ")]
+        self.assertEqual(len(lines), 1, decide)
+        self.assertIn("acme/widget#12(as=reviewer,host=github)", lines[0])
+        self.assertIn("ws/app#7(as=author,host=bitbucket)", lines[0])
+        self.assertIn("file=%s" % sweep["file"], lines[0])
+        self.assertIn('TASK-CANDIDATE ticket:acme/widget#40 acme/widget#40 "Flaky \'cache\' test" '
+                      'https://github.com/acme/widget/issues/40', decide)
+        self.assertEqual(self.inbox("ROUTE"), [])  # WATCH never addresses ROUTE
+        # the snapshot file is what `fleet pr-loop sweep` reads: both PRs, each tagged with its host
+        snaps = jsonl(sweep["file"])
+        self.assertEqual(sorted((s["pr"]["key"], s["pr"]["host"]) for s in snaps),
+                         [("acme/widget#12", "github"), ("ws/app#7", "bitbucket")])
+        # Bitbucket got the basic auth from the env reference, and every call was a GET to the stub
+        self.assertTrue(_BB.seen and all(a.startswith("Basic ") for _, a in _BB.seen), _BB.seen)
+        self.assertNotIn("tok-example", decide)
+
+    def test_second_run_is_quiet_until_something_changes(self):
+        self.write_watch(self.sweep_cfg())
+        self.assertEqual(self.run_watch().returncode, 0)
+        n = len(self.inbox("DECIDE"))
+        r = self.run_watch("--force")  # due again, nothing changed: no new line
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.inbox("DECIDE")), n, self.texts("DECIDE"))
+        self.assertEqual(json.loads(r.stdout)["prSweep"]["sent"], 0)
+        # control: a new head on the GitHub PR makes it news again, and only it
+        g = json.loads(json.dumps(GQL))
+        pr = g["data"]["repository"]["pullRequest"]
+        pr["headRefOid"] = "c" * 40
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(g, f)
+        r = self.run_watch("--force")
+        new = [m["text"] for m in self.inbox("DECIDE")[n:]]
+        self.assertEqual(len(new), 1, new)
+        self.assertIn("acme/widget#12(as=reviewer", new[0])
+        self.assertNotIn("ws/app#7", new[0])
+
+    def test_not_due_is_skipped(self):
+        self.write_watch(self.sweep_cfg())
+        self.run_watch()
+        log = read(os.path.join(self.state, "gh.log"))
+        r = self.run_watch()  # no --force: everyMin has not passed
+        self.assertEqual(json.loads(r.stdout)["prSweep"], "skipped")
+        self.assertEqual(read(os.path.join(self.state, "gh.log")), log)  # no host was called
+
+    def test_host_failure_is_one_fyi_and_the_other_host_still_reports(self):
+        self.write_watch(self.sweep_cfg(hosts=[
+            {"kind": "github", "name": "gh"},
+            {"kind": "bitbucket", "name": "bb", "api": self.api, "repos": ["ws/missing"],
+             "auth": {"type": "basic", "user": "u", "token": "env:BB_TEST_TOKEN"}}]))
+        BB["/2.0/repositories/ws/missing/pullrequests/1"] = {}
+        try:
+            BB["/2.0/repositories/ws/missing/pullrequests"] = {"values": [{"id": 1}]}
+            r = self.run_watch()
+        finally:
+            BB.pop("/2.0/repositories/ws/missing/pullrequests", None)
+            BB.pop("/2.0/repositories/ws/missing/pullrequests/1", None)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        decide = self.texts("DECIDE")
+        self.assertIn("acme/widget#12(as=reviewer,host=github)", decide)
+        self.assertIn("FYI WATCH: pr sweep host bb failed: ws/missing#1", decide)
+        self.assertNotIn("tok-example", decide)
+
+    def test_no_prsweep_block_means_no_sweep(self):
+        """Control: a watch.json with sources and no prSweep never calls a PR host."""
+        path = os.path.join(self.state, "events.jsonl")
+        open(path, "w").close()
+        with open(os.path.join(self.state, "watch.json"), "w") as f:
+            json.dump({"me": {"names": ["Human_Example"]},
+                       "sources": [{"name": "replay", "kind": "command", "argv": ["cat", path]}]}, f)
+        r = self.run_watch()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("prSweep", json.loads(r.stdout))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "gh.log")))
+        self.assertEqual(_BB.seen, [])
+
+
+class TestIntakeForward(SweepCase):
+    def test_decide_intake_forwards_pr_sweep_to_route_once(self):
+        line = "PR-SWEEP 1 pending: ws/app#7(as=author,host=bitbucket) file=/tmp/sweep-x.jsonl"
+        r = subprocess.run([FLEET, "decisions", "intake", line], env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        route = self.texts("ROUTE")
+        self.assertIn("fleet pr-loop sweep /tmp/sweep-x.jsonl", route)
+        self.assertIn("ws/app#7(as=author,host=bitbucket)", route)
+        rows = jsonl(os.path.join(self.state, "decisions-log.jsonl"))
+        self.assertEqual([x["action"] for x in rows], ["pr-sweep-forward"])
+        # control: the same file again is not forwarded twice
+        subprocess.run([FLEET, "decisions", "intake", line], env=self.env(), capture_output=True, text=True,
+                       timeout=60)
+        self.assertEqual(len(self.inbox("ROUTE")), 1)
+
+
+class TestDiscoverCli(SweepCase):
+    def test_discover_prints_pending_and_tickets(self):
+        cfg = os.path.join(self.state, "ps.json")
+        with open(cfg, "w") as f:
+            json.dump(self.sweep_cfg(), f)
+        r = subprocess.run([FLEET, "pr-loop", "discover", "--config", cfg], env=self.env(), capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("PENDING acme/widget#12 host=github as=reviewer", r.stdout)
+        self.assertIn("PENDING ws/app#7 host=bitbucket as=author", r.stdout)
+        self.assertIn("TASK-CANDIDATE ticket:acme/widget#40", r.stdout)
+        self.assertIn("OK 2 PRs, 2 pending, 1 tickets, 0 errors", r.stdout)
+
+    def test_snapshot_bitbucket_and_eval(self):
+        cfg = os.path.join(self.state, "ps.json")
+        with open(cfg, "w") as f:
+            json.dump(self.sweep_cfg(), f)
+        r = subprocess.run([FLEET, "pr-loop", "snapshot", "bitbucket", "ws/app#7", "--config", cfg],
+                           env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        s = json.loads(r.stdout)
+        self.assertEqual((s["pr"]["host"], s["pr"]["author"], s["pr"]["headSha"]), ("bitbucket", ME_BB, HEAD_BB))
+        self.assertEqual(s["threads"][0]["comments"][0]["body"], "why retry three times?")
+        import fleet_pr_loop as P
+        ev = P.evaluate(s)
+        self.assertEqual((ev["as"], ev["state"], ev["host"]), ("author", "waiting-on-us", "bitbucket"))
+        # control: once I replied in the thread, the PR waits on them
+        BB["/2.0/repositories/ws/app/pullrequests/7/comments"]["values"].append(
+            {"id": 502, "user": {"uuid": ME_BB}, "created_on": "2026-11-30T10:00:00Z", "parent": {"id": 501},
+             "content": {"raw": "flaky network, see the issue"}})
+        try:
+            r = subprocess.run([FLEET, "pr-loop", "snapshot", "bitbucket", "ws/app#7", "--config", cfg],
+                               env=self.env(), capture_output=True, text=True, timeout=60)
+        finally:
+            BB["/2.0/repositories/ws/app/pullrequests/7/comments"]["values"].pop()
+        ev = P.evaluate(json.loads(r.stdout))
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+
+
+class TestConfig(unittest.TestCase):
+    def test_prsweep_validation(self):
+        import fleet_watch_contract as C
+        self.assertEqual(C.pr_sweep_errors({"hosts": [{"kind": "github"}]}), [])
+        errs = C.pr_sweep_errors({"hosts": [{"kind": "gitlab"}]})
+        self.assertTrue(any("gitlab is not covered yet" in e for e in errs), errs)
+        errs = C.pr_sweep_errors({"hosts": [{"kind": "bitbucket", "token": "x"}]})
+        self.assertTrue(any("repos" in e for e in errs), errs)
+        self.assertTrue(any("outside an auth block" in e for e in errs), errs)
+        self.assertTrue(C.pr_sweep_errors({}))  # needs hosts or tickets
+        self.assertEqual(C.validate_config({"prSweep": {"hosts": [{"kind": "github"}]}}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
