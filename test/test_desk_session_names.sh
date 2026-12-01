@@ -46,7 +46,8 @@ t "control: dry-run worker does not export it" hasnt "$out" "CLAUDE_CODE_DISABLE
 t "control: dry-run worker still exports the skip var" has "$out" "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1"
 
 # ---- (2) a live pid's sessions/<pid>.json holding the name refuses the launch
-sleep 300 & HOLDER=$!
+# orphaned (ppid 1): run from inside a lane, a plain child sits under that lane's wrapper and (issue #167) belongs to its fleet
+( sleep 300 >/dev/null 2>&1 & echo $! > "$T/holder.pid" ); HOLDER=$(cat "$T/holder.pid")
 printf '{"pid":%s,"sessionId":"x","name":"HELD","kind":"background"}\n' "$HOLDER" > "$FLEET_CLAUDE_HOME/sessions/$HOLDER.json"
 before=$(tm list-panes -a -F '#{pane_id}' 2>/dev/null | wc -l | tr -d ' ')
 out=$("$FLEET" launch --cli claude --dir "$T" HELD prompt "$T/prompt.txt" 2>&1); rc=$?
