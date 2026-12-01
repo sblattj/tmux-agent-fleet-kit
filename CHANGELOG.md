@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.36.1 (2026-12-01)
+
+`fleet auth keys git-host` tells a dead token from a live one that lacks the key scopes, names the missing scope and how to add it, and a key kind the token can't list is no longer reported as lost.
 
 ### Fixed
 
