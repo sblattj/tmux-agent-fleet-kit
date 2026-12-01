@@ -9,6 +9,10 @@
     "Bash(fleet reopen:*)",
     "Bash(fleet restore:*)",
     "Bash(tafk reopen:*)",
-    "Bash(tafk restore:*)"
+    "Bash(tafk restore:*)",
+    "Bash(fleet outbox approve:*)",
+    "Bash(tafk outbox approve:*)",
+    "Bash(fleet outbox send:*)",
+    "Bash(tafk outbox send:*)"
   ]
 }

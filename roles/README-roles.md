@@ -25,6 +25,10 @@ to the config, so the installer should rewrite it to an absolute path.
 
 Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings, except tools named in the goal's `keepTools` or `--keep-tools`. Only route, or an unset `FLEET_ROLE`
 (the human's own shell), may launch, park, stop, reopen or restore lanes.
+Every role but `outbox` also denies `fleet outbox approve` and `fleet outbox send` (and their `tafk` twins) in its
+guard, kiro, opencode and agy files: the two verbs that reach a person stay fenced even if the CLI's `FLEET_ROLE`
+check in `lib/fleet_outbox.py` is bypassed. Other `fleet outbox` verbs (`add`, `ls`, `show`) stay open, since lanes
+hand drafts over with `fleet outbox add` (issue #163). Codex profiles carry no deny lists and rely on the CLI check.
 
 ## Note for the `watch` role (WATCH desk; replaces `listener`)
 
