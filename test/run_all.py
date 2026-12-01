@@ -86,6 +86,9 @@ def clean_env():
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # issue #143: never read the box's own roles.toml (a test that wants one sets FLEET_ROLES_FILE)
     env["FLEET_ROLES_FILE"] = os.path.join(tempfile.gettempdir(), "tafk-tests-no-roles", "roles.toml")
+    # issue #147: FLEET_COST_MODE (on|off) beats $FLEET_STATE/cost-mode.json; the FLEET_ filter above drops it, and
+    # this pop keeps it dropped if that filter ever narrows. A test that wants the mode sets it or runs `cost-mode on`.
+    env.pop("FLEET_COST_MODE", None)
     return env
 
 

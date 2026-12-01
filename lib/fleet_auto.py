@@ -15,6 +15,8 @@ inboxes).
 State: $FLEET_STATE/auto.json {"watch": {"on": false, "since": ISO, "until": ISO|null, "by": NAME, "why": TEXT}, ...}.
 No file, no entry for a desk, or an unreadable or wrong-shaped one means on (fail open). A past `until` means on (read time; the next write drops the entry).
 Every flip appends {"kind": "auto", "at", "by", "desk", "on", "until", "text"} to decisions-log.jsonl, so ROUTE sees it.
+`fleet cost-mode on` (issue #147) turns both off through set_auto(by="cost-mode"); `off` puts each desk's prior entry
+back with restore_entry(), unless the entry was flipped by hand meanwhile.
 Clock: $FLEET_AUTO_NOW (ISO) overrides now, for tests.
 """
 import datetime
@@ -168,6 +170,32 @@ def set_auto(which, on, for_=None, why=None, by=None):
         _log({"kind": "auto", "at": _iso(at), "by": by, "desk": st["desk"], "on": st["on"], "until": st["until"],
               "text": "%s %s%s" % (st["desk"].upper(), st["text"], (": " + why) if why else "")})
     return states
+
+
+def entry(desk):
+    """The raw auto.json entry for one desk, exactly as stored (None when absent): what `fleet cost-mode on` keeps."""
+    e = _read().get(desk)
+    return json.loads(json.dumps(e)) if e is not None else None
+
+
+def restore_entry(desk, prior, by=None, why=None):
+    """Issue #147: put one desk's auto.json entry back exactly as `prior` (a dict as entry() returned it), or remove
+    the key when prior is None. No expiry cleanup and no other key touched, so the file comes back byte-identical.
+    Logs a {"kind": "auto"} row like set_auto. Returns the desk's state()."""
+    if desk not in DESKS:
+        raise ValueError("unknown desk %r (watch|learn)" % desk)
+    at = now()
+    by = by or os.environ.get("FLEET_NAME") or "human"
+    d = _read()
+    if prior is None:
+        d.pop(desk, None)
+    else:
+        d[desk] = prior
+    _write(d)
+    st = state(desk, at)
+    _log({"kind": "auto", "at": _iso(at), "by": by, "desk": desk, "on": st["on"], "until": st["until"],
+          "text": "%s %s (restored%s)" % (desk.upper(), st["text"], (": " + why) if why else "")})
+    return st
 
 
 def main(argv):

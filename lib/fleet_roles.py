@@ -2,8 +2,11 @@
 
   fleet roles path                      where the file is read from
   fleet roles show [--json]             the resolved setting per role, and where each came from (file|kit)
-  fleet roles get SETTING ROLE [--cli C] [--source]
-                                        one resolved value (empty line when unset); --source adds a tab and file|kit
+  fleet roles get SETTING ROLE [--cli C] [--goal FILE] [--source] [--why]
+                                        one resolved value (empty line when unset); --source adds a tab and
+                                        file|cost-mode|kit; --why adds a tab and the reason (empty when none);
+                                        --goal FILE: a worker's goal JSON, whose integer `complexity` the cost
+                                        mode reads (issue #147)
   fleet roles check [--json]            validate the file: exit 0 valid or no file, 1 with `roles.toml:LINE: key K: why`
   (`fleet doctor roles` runs the same check next to the install findings.)
 
@@ -11,6 +14,11 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
 
   desks = ["ROUTE", "DECIDE", "AUTH", "WATCH"]   # what `fleet desks up` starts (ROUTE and DECIDE required)
   cost_tag = "acme-ops"                          # FLEET_COST_TAG for desks; a worker's goal file costTag wins for it
+  # cost mode (issue #147, `fleet cost-mode on|off|status`): top-level keys, before any [table]
+  cost_worker_top_model_min_complexity = 4       # 1..10: a worker goal this complex gets opus under the mode
+  cost_fresh_context_tokens = 120000             # >= 1000: past this, a reopen starts fresh from a handoff
+  cost_cap = 80                                  # > 0: the soft daily spend cap, in cost_source's units
+  cost_source = "acme-spend --today"             # sh -c; line 1 today's total, then optional `<lane> <n>` lines
 
   [model]                # Claude lanes only; other CLIs keep their own default unless --model is given
   default = "sonnet"     # every role without its own line
@@ -27,8 +35,12 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   every = "30m"
   run = "~/bin/acme-register --renew"
 
-Precedence: a CLI flag beats the file, the file beats the kit default. No file means today's behavior. A file that
-fails `check` is ignored as a whole (kit defaults, one warning on stderr), so a typo never stops a launch.
+Precedence: a CLI flag beats the file, the file beats the cost-mode preset (only while `fleet cost-mode` is on), the
+preset beats the kit default. No file and the mode off means today's behavior. A file that fails `check` is ignored
+as a whole (kit defaults, one warning on stderr), so a typo never stops a launch.
+Cost-mode preset (COST_PRESET): model sonnet for every Claude role (a worker whose goal complexity is at least
+cost_worker_top_model_min_complexity gets opus), wake event for the desks but auth (expiry), idle_park 15m for auth,
+watch, learn and browse. The mode is $FLEET_COST_MODE (on|off), else $FLEET_STATE/cost-mode.json {"on": true}.
 The parser reads the TOML subset above (tables, strings, a string list, comments) on any python3, no tomllib needed.
 """
 import json
@@ -37,12 +49,25 @@ import re
 import sys
 
 ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "worker")
+MODEL_ROLES = ROLES + ("probe",)  # [model] also takes probe (a probe lane resolves its model like any role)
 DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE")
 REQUIRED_DESKS = ("ROUTE", "DECIDE")
 PARKABLE = ("auth", "watch", "learn", "browse")  # ROUTE runs the tick and DECIDE is where the human answers
 KIT_MODEL = {"claude": "opus"}
 TABLES = ("model", "wake", "idle_park", "register_renew")
-TOP = ("desks", "cost_tag")
+TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
+       "cost_source")
+# issue #147: the cost-mode preset, the layer between roles.toml and the kit. Only these keys; never cost_tag, desks
+# or register_renew. Model is Claude only, as [model] is.
+COST_PRESET = {
+    "model": {r: "sonnet" for r in MODEL_ROLES},
+    "wake": {"route": "event", "decide": "event", "watch": "event", "learn": "event", "browse": "event",
+             "auth": "expiry"},
+    "idle_park": {"auth": "15m", "watch": "15m", "learn": "15m", "browse": "15m"},
+}
+COST_TOP_MODEL = "opus"
+KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens": 120000, "cost_cap": None,
+           "cost_source": None}
 _DUR = re.compile(r"^([1-9][0-9]*)([mhd])$")
 _KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _MODEL = re.compile(r"^[A-Za-z0-9._:/\[\]@-]+$")
@@ -114,6 +139,8 @@ def _scalar(tok, line, key):
         return tok == "true"
     if re.match(r"^-?[0-9]+$", tok):
         return int(tok)
+    if re.match(r"^-?[0-9]+\.[0-9]+$", tok):
+        return float(tok)
     raise RolesError(line, key, "value %s is not a quoted string, a number, true/false or a list" % (tok or "(empty)"))
 
 
@@ -187,6 +214,38 @@ def _role_keys(t, name, allowed):
             raise RolesError(n, "%s.%s" % (name, k), "unknown role (roles: %s, or default)" % ", ".join(allowed))
 
 
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _validate_cost_keys(top, s):
+    """issue #147: the cost-mode top-level keys."""
+    k = "cost_worker_top_model_min_complexity"
+    if k in top:
+        v, n = top[k]
+        if not _is_int(v) or not 1 <= v <= 10:
+            raise RolesError(n, k, "a whole number from 1 to 10 (a worker goal this complex gets the top model)")
+        s[k] = v
+    k = "cost_fresh_context_tokens"
+    if k in top:
+        v, n = top[k]
+        if not _is_int(v) or v < 1000:
+            raise RolesError(n, k, "a whole number of tokens, at least 1000")
+        s[k] = v
+    k = "cost_cap"
+    if k in top:
+        v, n = top[k]
+        if not (_is_int(v) or isinstance(v, float)) or v <= 0:
+            raise RolesError(n, k, "a number above 0 (today's soft spend cap, in cost_source's units)")
+        s[k] = v
+    k = "cost_source"
+    if k in top:
+        v, n = top[k]
+        if not isinstance(v, str) or not v.strip():
+            raise RolesError(n, k, "the command that prints today's spend, as a non-empty string")
+        s[k] = v
+
+
 def validate(doc):
     """The checked settings dict, or RolesError naming the first bad line and key."""
     s = {}
@@ -213,9 +272,10 @@ def validate(doc):
         if not isinstance(v, str) or not v.strip() or not re.match(r"^[A-Za-z0-9._:/#-]+$", v):
             raise RolesError(n, "cost_tag", "a non-empty tag of letters, digits and ._:/#- (no spaces)")
         s["cost_tag"] = v
+    _validate_cost_keys(top, s)
     if "model" in doc:
         t = doc["model"]
-        _role_keys(t, "model", ROLES)
+        _role_keys(t, "model", MODEL_ROLES)
         for k, (v, n) in t.items():
             if not isinstance(v, str) or not _MODEL.match(v):
                 raise RolesError(n, "model.%s" % k, "a model name such as \"sonnet\"")
@@ -297,22 +357,106 @@ def _per_role(s, setting, role):
     return None
 
 
-def resolve(setting, role=None, cli="claude", settings=None):
-    """(value, source): source is "file" or "kit". value None means unset."""
-    s = load()[0] if settings is None else settings
+# ---- cost mode (issue #147): is the preset on? -------------------------------------------------------------------
+
+def state_dir():
+    """$FLEET_STATE, else the same default as lib/fleet_mesh.py state_dir()."""
+    s = os.environ.get("FLEET_STATE")
+    if s:
+        return s
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "fleet")
+
+
+def cost_mode_path():
+    return os.path.join(state_dir(), "cost-mode.json")
+
+
+def cost_mode():
+    """{"on", "source", "since", "by"}: source "env" ($FLEET_COST_MODE on|off beats the file), "state"
+    ($FLEET_STATE/cost-mode.json) or "default" (neither: off). An unreadable or wrong-shaped file reads as off."""
+    st = {}
+    try:
+        with open(cost_mode_path()) as f:
+            d = json.load(f)
+        st = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        st = {}
+    env = (os.environ.get("FLEET_COST_MODE") or "").strip().lower()
+    if env in ("on", "off"):
+        return {"on": env == "on", "source": "env", "since": None, "by": None}
+    if "on" in st:
+        return {"on": st.get("on") is True, "source": "state", "since": st.get("since"), "by": st.get("by")}
+    return {"on": False, "source": "default", "since": None, "by": None}
+
+
+def goal_complexity(goal):
+    """The goal JSON's integer `complexity`, or None (no file, not JSON, missing, or not a whole number)."""
+    if not goal:
+        return None
+    try:
+        with open(goal) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    v = d.get("complexity") if isinstance(d, dict) else None
+    return v if _is_int(v) else None
+
+
+def preset(setting, role, cli="claude", settings=None, goal=None):
+    """(value, why) the cost-mode preset gives this key, whether or not the mode is on; (None, "") for none."""
     role = (role or "worker").lower()
     if setting == "model":
-        if cli == "claude":
-            v = _per_role(s, "model", role)
+        if cli != "claude" or role not in COST_PRESET["model"]:
+            return None, ""
+        if role == "worker":
+            s = settings or {}
+            top = s.get("cost_worker_top_model_min_complexity") or KIT_TOP["cost_worker_top_model_min_complexity"]
+            c = goal_complexity(goal)
+            if c is None:
+                return "sonnet", "cost mode: the goal has no complexity, so the cheaper model (complexity >= %d " \
+                                 "gets %s)" % (top, COST_TOP_MODEL)
+            if c >= top:
+                return COST_TOP_MODEL, "cost mode: goal complexity %d >= %d gets %s" % (c, top, COST_TOP_MODEL)
+            return "sonnet", "cost mode: goal complexity %d < %d" % (c, top)
+        return COST_PRESET["model"][role], "cost mode preset"
+    t = COST_PRESET.get(setting)
+    if t and role in t:
+        return t[role], "cost mode preset"
+    return None, ""
+
+
+# ---- resolution ----------------------------------------------------------------------------------------------------
+
+def explain(setting, role=None, cli="claude", settings=None, goal=None, mode=None):
+    """(value, source, why): the one choke point every reader goes through. source is "file", "cost-mode" or "kit";
+    value None means unset; why is "" unless the cost mode decided. mode: a cost_mode() dict (default: read it)."""
+    s = load()[0] if settings is None else settings
+    role = (role or "worker").lower()
+    if setting in ("model", "wake", "idle_park"):
+        if setting != "model" or cli == "claude":
+            v = _per_role(s, setting, role)
             if v:
-                return v, "file"
-        return KIT_MODEL.get(cli), "kit"
-    if setting == "wake":
-        v = _per_role(s, "wake", role)
-        return (v, "file") if v else (None, "kit")
-    if setting == "idle_park":
-        v = _per_role(s, "idle_park", role)
-        return (v, "file") if v else ("off", "kit")
+                return v, "file", ""
+        if (mode if mode is not None else cost_mode())["on"]:
+            v, why = preset(setting, role, cli=cli, settings=s, goal=goal)
+            if v:
+                return v, "cost-mode", why
+        if setting == "model":
+            return KIT_MODEL.get(cli), "kit", ""
+        return (None, "kit", "") if setting == "wake" else ("off", "kit", "")
+    if setting in KIT_TOP:
+        return (s[setting], "file", "") if setting in s else (KIT_TOP[setting], "kit", "")
+    v, src = resolve(setting, role, cli=cli, settings=s)
+    return v, src, ""
+
+
+def resolve(setting, role=None, cli="claude", settings=None, goal=None, mode=None):
+    """(value, source): source is "file", "cost-mode" or "kit". value None means unset."""
+    s = load()[0] if settings is None else settings
+    role = (role or "worker").lower()
+    if setting in ("model", "wake", "idle_park") or setting in KIT_TOP:
+        return explain(setting, role, cli=cli, settings=s, goal=goal, mode=mode)[:2]
     if setting == "cost_tag":
         return (s["cost_tag"], "file") if s.get("cost_tag") else (None, "kit")
     if setting == "desks":
@@ -322,25 +466,27 @@ def resolve(setting, role=None, cli="claude", settings=None):
     raise ValueError("unknown setting %s (model, wake, idle_park, cost_tag, desks, register_renew)" % setting)
 
 
-def idle_park_secs(role, settings=None):
+def idle_park_secs(role, settings=None, mode=None):
     """Seconds after which an idle desk of this role is parked, or None (off)."""
-    v, _ = resolve("idle_park", role, settings=settings)
+    v, _ = resolve("idle_park", role, settings=settings, mode=mode)
     return duration_secs(v) if v and v != "off" else None
 
 
-def show(settings=None):
+def show(settings=None, mode=None):
     s = load()[0] if settings is None else settings
+    mode = cost_mode() if mode is None else mode
     rows = []
-    for r in ROLES:
+    for r in MODEL_ROLES:
         row = {"role": r}
         for k in ("model", "wake", "idle_park"):
-            v, src = resolve(k, r, settings=s)
+            v, src = resolve(k, r, settings=s, mode=mode)
             row[k] = {"value": v, "source": src}
         rows.append(row)
     out = {"path": path(), "exists": os.path.exists(path()), "roles": rows}
-    for k in ("cost_tag", "desks", "register_renew"):
+    for k in ("cost_tag", "desks", "register_renew") + tuple(KIT_TOP):
         v, src = resolve(k, settings=s)
         out[k] = {"value": v, "source": src}
+    out["costMode"] = {"on": mode["on"], "source": mode["source"], "since": mode["since"], "by": mode["by"]}
     return out
 
 
@@ -398,18 +544,26 @@ def main(argv):
             print("%-7s %-22s %-14s %s" % (r["role"], "%s (%s)" % (_fmt(r["model"]["value"]), r["model"]["source"]),
                                            "%s (%s)" % (_fmt(r["idle_park"]["value"]), r["idle_park"]["source"]),
                                            "%s (%s)" % (_fmt(r["wake"]["value"]), r["wake"]["source"])))
-        for k in ("desks", "cost_tag", "register_renew"):
+        for k in ("desks", "cost_tag", "register_renew") + tuple(KIT_TOP):
             print("%s: %s (%s)" % (k, _fmt(out[k]["value"]), out[k]["source"]))
+        cm = out["costMode"]
+        print("cost mode: %s (%s; fleet cost-mode status)" % ("on" if cm["on"] else "off",
+                                                              {"env": "FLEET_COST_MODE", "state": "cost-mode.json",
+                                                               "default": "never switched"}[cm["source"]]))
         return 0
     if verb == "get":
-        cli, source = "claude", False
+        cli, source, why, goal = "claude", False, False, None
         pos = []
         i = 0
         while i < len(rest):
             if rest[i] == "--cli" and i + 1 < len(rest):
                 cli, i = rest[i + 1], i + 2
+            elif rest[i] == "--goal" and i + 1 < len(rest):
+                goal, i = rest[i + 1], i + 2
             elif rest[i] == "--source":
                 source, i = True, i + 1
+            elif rest[i] == "--why":
+                why, i = True, i + 1
             elif rest[i].startswith("-"):
                 sys.stderr.write("fleet roles: unknown option %s\n" % rest[i])
                 return 2
@@ -417,16 +571,17 @@ def main(argv):
                 pos.append(rest[i])
                 i += 1
         if not pos or len(pos) > 2:
-            sys.stderr.write("usage: fleet roles get SETTING [ROLE] [--cli C] [--source]\n")
+            sys.stderr.write("usage: fleet roles get SETTING [ROLE] [--cli C] [--goal FILE] [--source] [--why]\n")
             return 2
         try:
-            v, src = resolve(pos[0], pos[1] if len(pos) > 1 else None, cli=cli)
+            v, src, reason = explain(pos[0], pos[1] if len(pos) > 1 else None, cli=cli, goal=goal)
         except ValueError as e:
             sys.stderr.write("fleet roles: %s\n" % e)
             return 2
         val = "" if v is None else (" ".join(v) if isinstance(v, list) else
                                     json.dumps(v, sort_keys=True) if isinstance(v, dict) else str(v))
-        print("%s\t%s" % (val, src) if source else val)
+        cols = [val] + ([src] if source else []) + ([reason] if why else [])
+        print("\t".join(cols))
         return 0
     sys.stderr.write("fleet roles: unknown verb %s (path|show|get|check)\n" % verb)
     return 2

@@ -24,8 +24,10 @@ Nothing wakes a lane while ROUTE is not ticking.
 Two ticks at once: the hooks hold an exclusive non-blocking flock on $FLEET_STATE/tick-hooks.lock; a tick that finds it
 held skips the hooks quietly (its table still prints), so a wake is never sent twice and register_renew never runs twice.
 
-No roles.toml (or one that fails `fleet roles check`, or one with none of these settings) means nothing runs, nothing
-prints and no state file is written. Clock: FLEET_NOW (epoch seconds), as bin/fleet-lifecycle.
+No roles.toml (or one that fails `fleet roles check`, or one with none of these settings) and the cost mode off means
+nothing runs, nothing prints and no state file is written. With `fleet cost-mode on` (issue #147) the preset's wakes
+count as configured (wake.auth = "expiry", the desks "event"): every wake here is read through fleet_roles.resolve,
+the same choke point as `fleet roles get`. Clock: FLEET_NOW (epoch seconds), as bin/fleet-lifecycle.
 
 Test seams (env): FLEET_TICK_HOOKS_SEND (a command run as `CMD FROM TO TEXT`, replaces `fleet_mesh.py send`),
 FLEET_TICK_HOOKS_RENEW (an executable replacing `fleet_auth.py renew --events`), FLEET_TICK_HOOKS_EXPIRY_TIMEOUT
@@ -265,7 +267,8 @@ def run(facts_fn, emit):
     prints one result line. Never raises: a broken hook is one line, not a failed tick."""
     try:
         settings = fleet_roles.load()[0]
-        wakes = [fleet_roles.resolve("wake", r, settings=settings)[0] for r in DESK_ROLES]
+        mode = fleet_roles.cost_mode()  # issue #147: the cost-mode preset's wakes count as configured
+        wakes = [fleet_roles.resolve("wake", r, settings=settings, mode=mode)[0] for r in DESK_ROLES]
         wants_wake = any(isinstance(v, str) and (v.startswith("cron:") or v == "expiry") for v in wakes)
         conf = settings.get("register_renew")
         if not wants_wake and not conf:
