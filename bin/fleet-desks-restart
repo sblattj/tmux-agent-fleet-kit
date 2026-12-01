@@ -9,9 +9,11 @@
 # What: queues a runner in a tmux window of the fleet-bg session (never a child of the caller's pane, so it outlives
 # the stop of the caller's own desk) and returns at once. The runner
 #   1. waits until DESK is idle: no turn running (its Claude session status is idle, when the session file is there)
-#      and no "esc to interrupt" on its screen, on two reads in a row --poll SECS apart (default 3). A desk that runs
-#      this on itself finishes its turn first. Past --timeout SECS (default 900) it stops waiting, stops nothing, and
-#      reports FAIL.
+#      and no "esc to interrupt" on its screen, and nobody mid-input: no unsent text in its input box, no keys from an
+#      attached client a moment ago, no copy mode (issue #171: a restart would drop the human's half-typed text; it is
+#      never submitted or quoted, only the reason is logged), on two reads in a row --poll SECS apart (default 3). A
+#      desk that runs this on itself finishes its turn first. Past --timeout SECS (default 900) it stops waiting, stops
+#      nothing, and reports FAIL with the reason (e.g. "typed text in the input").
 #   2. stops DESK (as fleet stop does) and runs `fleet desks up --only DESK --resume --reopen DESK`, so DESK resumes
 #      its own roster session id in its own window and place (an idle-parked desk is brought back too).
 #   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT: the role prompt file the new launch
@@ -91,7 +93,12 @@ idle_now() { # pane sid -> 0 when no turn is running; prints why not
   st=$(claude_status "$2")
   if [ -n "$st" ] && [ "$st" != idle ]; then echo "claude session status $st"; return 1; fi
   if tm capture-pane -p -t "$1" 2>/dev/null | grep -qi 'esc to interrupt'; then echo "esc to interrupt on screen"; return 1; fi
-  return 0
+  # issue #171: the human's unsent text in the input box (or keys from them a moment ago) is not idle; a restart would
+  # drop it. Only the reason is printed, never the text.
+  local box
+  box=$(python3 "$ROOT/lib/fleet_mesh.py" restart-idle "$1" 2>/dev/null) && return 0
+  case $box in busy\ *) echo "${box#busy }" ;; *) echo "input box unreadable" ;; esac
+  return 1
 }
 role_current() { # -> prints ROLE-CURRENT ok|FAIL|skip ...; 1 on FAIL
   local sh=$STATE/launch/$desk.sh rf want cli

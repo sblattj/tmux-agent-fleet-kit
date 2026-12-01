@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `fleet desks restart` no longer drops text the human has typed into a desk's input box but not sent. Its idle check looked only at the Claude session status and `esc to interrupt`, so a desk between turns with a half-typed answer in its prompt (DECIDE most of all) counted as idle, was stopped and resumed in a new pane, and the draft was gone. Now unsent text in the box (one line, several lines, or under vim NORMAL mode), keys from an attached client a moment ago, and copy mode keep the desk busy; the runner keeps waiting within `--timeout` (default 900s), and past it stops nothing, logs `FAIL ... still busy after Ns (typed text in the input)` and tells the desk and ROUTE. The text is never submitted, cleared or quoted. New `fleet_mesh.py restart-idle PANE`. No desk needs a restart for the fix. (#171)
+
 ## v0.46.0 (2026-12-01)
 
 ### Added
