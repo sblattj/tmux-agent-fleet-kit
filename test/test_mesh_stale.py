@@ -17,6 +17,7 @@ import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPLY_BOUND = 60  # seconds one reply may take; a poll bound (read() returns as soon as the line is there), not a wait
 
 FAKE_TMUX = r"""#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
@@ -41,24 +42,53 @@ def h12(path):
 
 
 class Server:
-    """A `fleet_mesh.py serve` child on pipes, spoken to line by line."""
+    """A `fleet_mesh.py serve` child on pipes, spoken to line by line.
 
-    def __init__(self, mesh, env):
-        self.p = subprocess.Popen([sys.executable, mesh, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, env=env)
+    Replies are read straight from the pipe's fd into our own buffer. A select() on a buffered file object misses
+    lines that an earlier readline() already pulled into Python's buffer: when two replies land in one chunk (both
+    requests of the re-exec test, under load), the second read waited out its bound for a line it already had (#186).
+    """
+
+    def __init__(self, mesh, env, errlog=None, argv=None):
+        self.errlog = errlog
+        err = open(errlog, "ab") if errlog else subprocess.DEVNULL
+        try:
+            self.p = subprocess.Popen(argv or [sys.executable, mesh, "serve"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=err, env=env)
+        finally:
+            if errlog:
+                err.close()
         self.n = 0
+        self.buf = b""
+
+    def stderr_tail(self, n=8):
+        if not self.errlog:
+            return ""
+        try:
+            with open(self.errlog, errors="replace") as f:
+                return "".join(f.readlines()[-n:])
+        except OSError:
+            return ""
 
     def send_raw(self, data):
         self.p.stdin.write(data)
         self.p.stdin.flush()
 
-    def read(self, timeout=15):
-        r, _, _ = select.select([self.p.stdout], [], [], timeout)
-        if not r:
-            raise AssertionError("no reply from the mesh server within %ss" % timeout)
-        line = self.p.stdout.readline()
-        if not line:
-            raise AssertionError("mesh server closed stdout (exit %s)" % self.p.poll())
+    def read(self, timeout=REPLY_BOUND):
+        fd = self.p.stdout.fileno()
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self.buf:
+            left = deadline - time.monotonic()
+            r, _, _ = select.select([fd], [], [], max(0, left))
+            if not r:
+                raise AssertionError("no reply from the mesh server within %ss; its stderr:\n%s"
+                                     % (timeout, self.stderr_tail()))
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise AssertionError("mesh server closed stdout (exit %s); its stderr:\n%s"
+                                     % (self.p.poll(), self.stderr_tail()))
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
         return json.loads(line)
 
     def req(self, method, params=None):
@@ -121,7 +151,7 @@ class StaleBase(unittest.TestCase):
 
     def start(self, **extra):
         env = dict(self.env, **extra)
-        s = Server(self.mesh, env)
+        s = Server(self.mesh, env, os.path.join(self.tmp, "server%d.err" % len(self.servers)))
         self.servers.append(s)
         s.req("initialize", {"protocolVersion": "2025-06-18"})
         return s
@@ -151,6 +181,19 @@ class StaleBase(unittest.TestCase):
     def stale_out(self):
         return subprocess.run([sys.executable, self.mesh, "stale"], capture_output=True, text=True,
                               env=self.env, timeout=60).stdout
+
+
+class TestReader(unittest.TestCase):
+    def test_two_replies_in_one_chunk_are_both_read(self):
+        # control for the reader itself: both lines arrive in one write before the first read
+        two = """import os, time; os.write(1, b'{"id": 1}\\n{"id": 2}\\n'); time.sleep(30)"""
+        s = Server(None, None, argv=[sys.executable, "-c", two])
+        try:
+            self.assertEqual(s.read(timeout=10), {"id": 1})
+            self.assertEqual(s.read(timeout=2), {"id": 2})
+        finally:
+            s.p.kill()
+            s.close()
 
 
 class TestRecord(StaleBase):
@@ -183,7 +226,7 @@ class TestReexec(StaleBase):
         self.assertEqual(s.p.pid, pid)
         self.assertIsNone(s.p.poll(), "server must still be running")
         self.assertEqual(s.req("initialize", {})["result"]["serverInfo"]["version"], "1.0.0-upgraded",
-                         "the new code must be what answers now")
+                         "the new code must be what answers now; server stderr:\n" + s.stderr_tail())
         rec = self.record(pid)
         self.assertEqual(rec["hash"], h12(self.mesh))
         self.assertNotEqual(rec["hash"], old)
