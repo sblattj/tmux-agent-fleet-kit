@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.48.0 (2026-12-01)
+
+### Added
+
+- Every call on DECIDE's list now says where it came from. `decision_open` takes an optional `source` (one short word: `probe`, `listen`, `watch`, `human` or a lane name; it defaults to the asker) and stores it on the `decisions.jsonl` row. The visible tag is `from <source>`: a call a probe opened reads `from probe`, and a heard ask from the live-call listener reads `from listen`. `fleet decisions ll` shows it under the asker, the TUI card and Called list show it in brackets, the page shows it as a badge next to the asker, `/api/v1/calls` and the fleet-ui card expose it as `sourceTag`, and the delivered line reads `[decision Qn from X (from probe)]`. Rows written before the field, and calls whose source is just the asker, show nothing new.
+  - The kit's own openers set it: `fleet_probe` (probe), `fleet_listen` heard asks (listen), WATCH asks, held asks, watch-repos and TASK-CANDIDATE intake (watch), and `fleet decisions ask` from a shell with no lane name or role (human). `--source S` overrides it.
+  - DECIDE's role keeps the tag on the item in its numbered list.
+  - `test/test_call_source.py` opens the two calls through the real probe and listen code paths.
+  - Restart to pick it up: DECIDE (and its page and TUI), WATCH, LISTEN, any running probe, the fleet-ui hub, and every lane's fleet-mesh MCP server (for the new `source` field). (#210)
+
 ## v0.47.13 (2026-12-01)
 
 ### Fixed
