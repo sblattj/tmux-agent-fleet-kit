@@ -1,0 +1,48 @@
+/* Scaffold layout. The fe-* lanes replace or extend this with their own files. */
+html, body, #root { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--fg); font: var(--text-md)/1.45 var(--font-ui); }
+.muted { color: var(--fg-muted); }
+.app { display: flex; flex-direction: column; height: 100%; }
+
+.tabbar { display: flex; gap: var(--gap); padding: var(--gap); border-bottom: 1px solid var(--border); overflow-x: auto; }
+.tab { min-height: var(--tab-height); min-width: 88px; padding: 0 18px; font-size: var(--text-lg); color: var(--fg);
+       background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius); cursor: pointer; }
+.tab-fixed { font-weight: 700; }
+.tab-fixed + .tab-lane { margin-left: 16px; }
+.tab.active { border-color: var(--accent); color: var(--accent); }
+
+.auth-banner { display: flex; align-items: center; gap: 32px; padding: 12px 24px; background: var(--banner-bg);
+               color: var(--banner-fg); }
+.auth-banner-match { font-size: var(--banner-number); font-weight: 800; line-height: 1; }
+.auth-banner-what { font-size: var(--text-lg); }
+
+.ws { flex: 1; min-height: 0; display: flex; gap: var(--gap); padding: var(--gap); }
+.ws-cmd > .col { flex: 1; display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.ws-mtr > .pane, .ws-lrn > .pane { flex: 1; }
+.ws-lane { flex-direction: column; }
+
+.pane { display: flex; flex-direction: column; min-height: 0; background: var(--bg-pane); border: 1px solid var(--border);
+        border-radius: var(--radius); }
+.pane-short { flex: 0 0 25%; }
+.pane-grow { flex: 1; }
+.pane-head { padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
+.pane-body { flex: 1; overflow: auto; padding: 6px 10px; }
+
+.chat { list-style: none; margin: 0; padding: 0; }
+.msg { padding: 4px 0; white-space: pre-wrap; }
+.msg-user { color: var(--accent); }
+.msg-thinking, .msg-notice { color: var(--fg-muted); }
+.msg-tool { font-family: var(--font-mono); font-size: var(--text-sm); }
+.terminal { margin: 0; font: var(--text-sm)/1.3 var(--font-mono); white-space: pre; }
+
+.composer textarea { width: 100%; box-sizing: border-box; min-height: 64px; background: var(--bg-raised); color: var(--fg);
+                     border: 1px solid var(--border); border-radius: var(--radius); padding: 8px; font: inherit; }
+.composer-note { color: var(--warn); font-size: var(--text-sm); }
+.tell-route { display: flex; gap: var(--gap); align-items: center; }
+.tell-route input { flex: 1; }
+
+.call-cards { display: flex; flex-direction: column; gap: var(--gap); }
+.call-card { background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; }
+.call-card p { margin: 4px 0; }
+.call-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.call-options button { min-height: 36px; }

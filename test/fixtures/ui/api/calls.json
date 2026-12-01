@@ -1,0 +1,54 @@
+{
+ "rev": "77ab01",
+ "decide": "DECIDE",
+ "calls": [
+  {
+   "id": "Q901",
+   "num": "901",
+   "from": "demo-docs",
+   "at": "2026-11-30T19:10:00Z",
+   "question": "Ship the docs page now?",
+   "options": [
+    {
+     "letter": "a",
+     "text": "yes, today",
+     "rec": true,
+     "downside": null
+    },
+    {
+     "letter": "b",
+     "text": "wait for review",
+     "rec": false,
+     "downside": null
+    }
+   ]
+  },
+  {
+   "id": "Q902",
+   "num": "902",
+   "from": "DECIDE",
+   "at": "2026-11-30T19:11:00Z",
+   "question": "Which colour for the working dot?",
+   "options": [
+    {
+     "letter": "a",
+     "text": "green",
+     "rec": false,
+     "downside": null
+    },
+    {
+     "letter": "b",
+     "text": "mint",
+     "rec": true,
+     "downside": null
+    },
+    {
+     "letter": "c",
+     "text": "blue",
+     "rec": false,
+     "downside": null
+    }
+   ]
+  }
+ ]
+}

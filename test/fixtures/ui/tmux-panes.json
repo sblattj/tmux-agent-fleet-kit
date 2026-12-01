@@ -1,0 +1,119 @@
+{
+ "%1": {
+  "lines": [
+   "AUTH idle",
+   "",
+   " ❯ "
+  ],
+  "cols": 100,
+  "rows": 12,
+  "cursor": [
+   3,
+   2
+  ]
+ },
+ "%2": {
+  "lines": [
+   "ROUTE: all lanes reported",
+   "",
+   " ❯ "
+  ],
+  "cols": 100,
+  "rows": 40,
+  "cursor": [
+   3,
+   2
+  ]
+ },
+ "%3": {
+  "lines": [
+   "DECIDE: Q901, Q902 open",
+   "",
+   " ❯ "
+  ],
+  "cols": 100,
+  "rows": 40,
+  "cursor": [
+   3,
+   2
+  ]
+ },
+ "%4": {
+  "lines": [
+   "WATCH ok",
+   "",
+   " ❯ "
+  ],
+  "cols": 100,
+  "rows": 40,
+  "cursor": [
+   3,
+   2
+  ]
+ },
+ "%5": {
+  "lines": [
+   "BROWSE ok",
+   "",
+   " ❯ "
+  ],
+  "cols": 100,
+  "rows": 40,
+  "cursor": [
+   3,
+   2
+  ]
+ },
+ "%6": {
+  "lines": [
+   "LEARN ok",
+   "",
+   " ❯ "
+  ],
+  "cols": 100,
+  "rows": 40,
+  "cursor": [
+   3,
+   2
+  ]
+ },
+ "%7": {
+  "lines": [
+   "* Editing lib/demo.py (esc to interrupt)",
+   "",
+   " ❯ "
+  ],
+  "cols": 100,
+  "rows": 40,
+  "cursor": [
+   3,
+   2
+  ]
+ },
+ "%8": {
+  "lines": [
+   "waiting on Q901",
+   "",
+   " ❯ half typed by the human"
+  ],
+  "cols": 100,
+  "rows": 40,
+  "cursor": [
+   26,
+   2
+  ]
+ },
+ "%9": {
+  "lines": [
+   "codex ready",
+   "",
+   " › "
+  ],
+  "cols": 100,
+  "rows": 40,
+  "cursor": [
+   3,
+   2
+  ]
+ }
+}

@@ -1,0 +1,21 @@
+{
+  "lane": "demo-api", "sessionId": "00000007-0000-4000-8000-000000000007", "source": "claude",
+  "cursor": "00000007-0000-4000-8000-000000000007:48213", "reset": false,
+  "messages": [
+    {"id": "u1", "at": "2026-11-30T20:00:01Z", "role": "user", "kind": "text", "text": "Add a /ping route to the demo server and run the tests."},
+    {"id": "n1", "at": "2026-11-30T20:00:02Z", "role": "user", "kind": "notice", "text": "[fleet] message from ROUTE: demo-api, keep the change small."},
+    {"id": "a1:0", "at": "2026-11-30T20:00:03Z", "role": "assistant", "kind": "thinking", "text": "The router lives in src/server.py. I will add the route next to /health, then run the suite."},
+    {"id": "toolu_01", "at": "2026-11-30T20:00:04Z", "role": "assistant", "kind": "tool",
+     "tool": {"name": "Bash", "summary": "ls src", "input": {"command": "ls src", "description": "List the source files"},
+              "status": "ok", "result": "server.py\nroutes.py\n", "diffs": []}},
+    {"id": "toolu_02", "at": "2026-11-30T20:00:06Z", "role": "assistant", "kind": "tool",
+     "tool": {"name": "Edit", "summary": "src/routes.py", "input": {"file_path": "src/routes.py", "old_string": "ROUTES = {\"/health\": health}\n", "new_string": "ROUTES = {\"/health\": health, \"/ping\": ping}\n"},
+              "status": "ok", "result": "The file has been updated.",
+              "diffs": [{"path": "src/routes.py", "old": "ROUTES = {\"/health\": health}\n", "new": "ROUTES = {\"/health\": health, \"/ping\": ping}\n"}]}},
+    {"id": "toolu_03", "at": "2026-11-30T20:00:08Z", "role": "assistant", "kind": "tool",
+     "tool": {"name": "Bash", "summary": "python3 -m pytest -q", "input": {"command": "python3 -m pytest -q"},
+              "status": "error", "result": "E   NameError: name 'ping' is not defined\n1 failed in 0.12s", "diffs": []}},
+    {"id": "a2", "at": "2026-11-30T20:00:09Z", "role": "assistant", "kind": "text", "text": "The test failed because `ping` is not defined yet. I will add the handler next."}
+  ],
+  "patches": [{"id": "toolu_00", "status": "ok", "result": "exit 0"}]
+}

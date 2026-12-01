@@ -3,12 +3,18 @@
 
   fleet ui serve [--port P] [--bind 127.0.0.1|::1] [--open] [--tab decide|learn|watch|route]
   fleet ui url [--json] [--tab T]     the hub URL (token included) when the hub answers, else exit 3
+  fleet ui [open] [--browser]         the fleet UI (#124): start the hub when it is not answering, then open the built
+                                      app (fleet ui build), else <hub>/app/ in the browser
+  fleet ui build                      bun install + bun run build in ui/, then the Tauri app (target dir outside the repo)
 
 Tabs, each a mount of the desk page's own handler (the hub forks none of their code or HTML):
   /decide/   the DECISIONS page (fleet_decisions.make_handler, with its Hub thread for live updates and notify)
   /learn/    the LEARN page (fleet_learn_serve.make_handler)
   /watch/    the WATCH page (fleet_watch_serve.make_handler)
   /route/    the ROUTE board: the roster and the last answers in decisions-log.jsonl, read only
+  /api/v1/   the fleet UI JSON API (lib/fleet_ui_api.py, docs/ui/api-v1.md, #124)
+  /app/      the fleet UI client: ui/dist, its index with the token in <meta name="fleet-token">; /app/assets/*
+             is build output with no data, served without the token (Host check still applies)
   /          redirects to /decide/
 
 `fleet decisions serve`, `fleet learn serve` and `fleet watch serve` are aliases (bin/fleet): when the hub answers they
@@ -47,6 +53,14 @@ if HERE not in sys.path:
 import fleet_mesh as mesh  # noqa: E402
 
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
+KIT = os.path.dirname(HERE)
+UI_DIR = os.path.join(KIT, "ui")
+UI_DIST = os.path.join(UI_DIR, "dist")
+APP_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+           "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+STATIC_TYPES = {".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png",
+                ".woff2": "font/woff2", ".map": "application/json", ".json": "application/json",
+                ".ico": "image/x-icon", ".wasm": "application/wasm"}
 DEFAULT_PORT = 7343
 URL_FILE = "ui.url"
 # tab -> (title, the old serve command's banner word). Menu order.
@@ -255,9 +269,55 @@ def make_handler(token, allowed_hosts, mounts):
             finally:
                 self.__class__ = mine
 
+        def _app_asset(self, rel):
+            """/app/assets/<file> from ui/dist/assets: build output only, never a path outside it."""
+            root = os.path.realpath(os.path.join(UI_DIST, "assets"))
+            full = os.path.realpath(os.path.join(root, rel))
+            if not full.startswith(root + os.sep) or not os.path.isfile(full):
+                return self._send(404, {"error": "not found"})
+            with open(full, "rb") as f:
+                data = f.read()
+            ctype = STATIC_TYPES.get(os.path.splitext(full)[1], "application/octet-stream")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _app_index(self):
+            try:
+                with open(os.path.join(UI_DIST, "index.html"), encoding="utf-8") as f:
+                    page = f.read()
+            except OSError:
+                return self._send(503, "<p>The fleet UI client is not built: run <code>fleet ui build</code>.</p>",
+                                  "text/html")
+            meta = '<meta name="fleet-token" content="%s">' % html.escape(token, quote=True)
+            page = page.replace("<head>", "<head>" + meta, 1) if "<head>" in page else meta + page
+            data = page.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            for k, v in HEADERS:
+                self.send_header(k, v)
+            self.send_header("Content-Security-Policy", APP_CSP)
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self):
+            upath = urllib.parse.urlsplit(self.path).path
+            if upath.startswith("/app/assets/") and self._host_ok():
+                return self._app_asset(upath[len("/app/assets/"):])
             if not self._host_ok() or not self._token_ok(allow_query=True):
                 return self._send(403, {"error": "forbidden"})
+            if upath == "/app":
+                return self._send(302, b"", "text/plain", extra=(("Location", "/app/"),))
+            if upath == "/app/":
+                return self._app_index()
+            if upath.startswith("/api/v1/") or upath == "/api/v1":
+                import fleet_ui_api
+                return fleet_ui_api.handle(self, "GET")
             tab, inner, query = self._split()
             if tab is None:
                 if inner == "/":
@@ -282,6 +342,9 @@ def make_handler(token, allowed_hosts, mounts):
             if not self._host_ok() or not self._token_ok(allow_query=False) or (
                     origin and origin != "http://%s" % self.headers.get("Host")):
                 return self._send(403, {"error": "forbidden"})
+            if urllib.parse.urlsplit(self.path).path.startswith("/api/v1/"):
+                import fleet_ui_api
+                return fleet_ui_api.handle(self, "POST")
             tab, inner, query = self._split()
             if tab is None or tab == "route":
                 n = int(self.headers.get("Content-Length") or 0)
@@ -409,8 +472,89 @@ def alias(desk, argv):
     return main(["serve", "--tab", tab] + list(argv))
 
 
+def app_path():
+    """The built Fleet UI app (fleet ui build), or None. The Cargo target dir lives outside the repo."""
+    target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "fleet-ui",
+                                                                  "target")
+    for p in (os.path.join(target, "release", "bundle", "macos", "Fleet UI.app"),
+              os.path.join(target, "release", "fleet-ui"), os.path.join(target, "release", "fleet-ui.exe")):
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def ensure_hub(timeout=10.0):
+    """The hub URL: the running one, else start `fleet ui serve` detached and wait for it to answer."""
+    import time
+    url = read_url()
+    if alive(url):
+        return url
+    log = open(_state("ui-serve.log"), "ab")
+    subprocess.Popen([sys.executable, os.path.realpath(__file__), "serve"], stdout=log, stderr=log,
+                     stdin=subprocess.DEVNULL, start_new_session=True)
+    end = time.time() + timeout
+    while time.time() < end:
+        url = read_url()
+        if alive(url):
+            return url
+        time.sleep(0.2)
+    raise ValueError("the hub did not answer within %ds; see %s" % (timeout, _state("ui-serve.log")))
+
+
+def app_url(base):
+    u = urllib.parse.urlsplit(base)
+    t = (urllib.parse.parse_qs(u.query).get("t") or [""])[0]
+    return "%s://%s/app/?t=%s" % (u.scheme, u.netloc, urllib.parse.quote(t))
+
+
+def open_ui(browser=False):
+    """`fleet ui` / `fleet ui open`: the app when built (unless --browser), else <hub>/app/ in the browser."""
+    human_only("open the fleet UI")
+    url = ensure_hub()
+    app = None if browser else app_path()
+    opener = os.environ.get("FLEET_OPEN_CMD") or ("open -g" if sys.platform == "darwin" else "xdg-open")
+    if app and app.endswith(".app"):
+        argv = shlex.split(opener) + [app]
+    elif app:
+        argv = [app]
+    else:
+        argv = shlex.split(opener) + [app_url(url)]
+    subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    print("OK fleet ui: %s" % ("app %s" % app if app else "browser on the hub's /app/ page"))
+    return 0
+
+
+def build_ui():
+    """bun install + bun run build in ui/, then the Tauri app. Unsigned, local."""
+    human_only("build the fleet UI")
+    import shutil
+    bun = shutil.which("bun")
+    if not bun:
+        raise ValueError("bun is not on PATH (https://bun.sh)")
+    env = dict(os.environ)
+    env.setdefault("CARGO_TARGET_DIR", os.path.join(os.path.expanduser("~"), ".cache", "fleet-ui", "target"))
+    for argv in ([bun, "install", "--frozen-lockfile"], [bun, "run", "build"], [bun, "run", "tauri", "build"]):
+        rc = subprocess.call(argv, cwd=UI_DIR, env=env)
+        if rc:
+            sys.stderr.write("FAIL fleet ui build: %s exited %d\n" % (" ".join(argv[1:]), rc))
+            return rc
+    print("OK fleet ui build: %s" % (app_path() or "built"))
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("open", "--browser") or (argv[0] == "build" and len(argv) == 1):
+        try:
+            if argv[:1] == ["build"]:
+                return build_ui()
+            return open_ui(browser="--browser" in argv)
+        except PermissionError as e:
+            sys.stderr.write("FAIL %s\n" % e)
+            return 4
+        except ValueError as e:
+            sys.stderr.write("FAIL %s\n" % e)
+            return 1
     if argv[:1] == ["alias"] and len(argv) >= 2 and argv[1] in ALIAS:
         try:
             return alias(argv[1], argv[2:])

@@ -6,3 +6,7 @@ __pycache__/
 app/desk-ui/src-tauri/gen/
 app/desk-ui/src-tauri/target/
 node_modules/
+ui/node_modules/
+ui/dist/
+ui/src-tauri/gen/
+ui/src-tauri/target/
