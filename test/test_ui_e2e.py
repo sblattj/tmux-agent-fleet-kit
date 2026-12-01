@@ -86,6 +86,26 @@ class Base(UiCase):
         return out
 
 
+SITECUSTOMIZE = """import sys
+sys.path.insert(0, %(lib)r)
+import %(mod)s as _m
+def _stub(*a, **k):
+    raise NotImplementedError
+setattr(_m, %(fn)r, _stub)
+_m.STUBS = tuple(getattr(_m, "STUBS", ())) + (%(fn)r,)
+"""
+
+
+def stub_in_hub(case, mod, fn):
+    """Make the hub process see mod.fn as a scaffold stub (named in STUBS, raising NotImplementedError), through a
+    sitecustomize on PYTHONPATH in the hub's env only. The repo's modules are untouched."""
+    d = os.path.join(case.tmp, "stub-site")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "sitecustomize.py"), "w", encoding="utf-8") as f:
+        f.write(SITECUSTOMIZE % {"lib": LIB, "mod": mod, "fn": fn})
+    case.env["PYTHONPATH"] = d
+
+
 class TestContract(Base):
     def test_health_lists_all_nine_features(self):
         with self.hub() as h:
@@ -109,6 +129,15 @@ class TestContract(Base):
                         self.assertEqual(headers.get("ETag"), '"%s"' % body["rev"])
                         code, _, _ = h.get(path, headers={"If-None-Match": headers["ETag"]})
                         self.assertEqual(code, 304, path)
+
+    def test_a_stubbed_endpoint_is_left_out_of_health_and_answers_501(self):
+        stub_in_hub(self, "fleet_ui_input", "type_input")
+        with self.hub() as h:
+            _, body, _ = h.get("/api/v1/health")
+            self.assertNotIn("input", body["features"])
+            self.assertIn("tell", body["features"])  # control: the rest of the module still counts
+            code, body, _ = h.post("/api/v1/lanes/demo-api/input", {"text": "x", "submit": True})
+        self.assertEqual((code, body["error"]), (501, "not_implemented"))
 
     def test_lanes_and_calls_carry_the_fixture(self):
         with self.hub() as h:
@@ -470,6 +499,26 @@ class TestBrowser(Base):
                 b.cdp.wait("(document.querySelector('.auth-banner-match') || {}).textContent === '54'")
             path = b.shot(os.path.join(self.shots, "fleet-ui-auth-banner.png"))
             print("SHOT auth-banner %s" % path)
+
+    def test_a_control_the_hub_lacks_is_hidden(self):
+        """The api-v1 handshake: with input stubbed, /health leaves it out and the lane tab renders no composer,
+        while tell ROUTE (still listed) stays. Control: the same tab on a full hub has the composer."""
+        b = self.browser
+        seen = {}
+        for stubbed in (False, True):
+            if stubbed:
+                stub_in_hub(self, "fleet_ui_input", "type_input")
+            with self.hub() as h:
+                b.goto("http://%s:%d/app/?t=%s" % (h.host, h.port, h.token))
+                b.cdp.wait("document.querySelectorAll('[role=tab]').length >= 6")
+                self.pick("lane:demo-api")
+                time.sleep(1.0)  # the /health poll runs at start; give it a round
+                b.cdp.wait("!!document.querySelector('form.tell-route')")
+                seen[stubbed] = b.cdp.eval("document.querySelectorAll('.composer').length")
+                if stubbed:
+                    path = b.shot(os.path.join(self.shots, "fleet-ui-lane-demo-api-input-stubbed.png"))
+                    print("SHOT lane-demo-api-input-stubbed %s" % path)
+        self.assertEqual(seen, {False: 1, True: 0})
 
     def wait_for(self, pred, what, timeout=10):
         end = time.time() + timeout

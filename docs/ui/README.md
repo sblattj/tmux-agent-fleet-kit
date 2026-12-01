@@ -91,6 +91,11 @@ seconds (default 300).
 - It never types over text already in a lane's input box, and never queues text for later.
 - It never listens beyond loopback. Remote use is `fleet app tunnel` (ssh -L).
 
+The UI also checks the hub every 10 seconds (`/api/v1/health`). A hub that speaks another API version gets a "Hub
+too old" bar; update the kit and restart `fleet ui`. A control whose feature the hub does not list is hidden: no
+composer without `input`, no tell-ROUTE box without `tell`, no call cards without `answer`, no Chat/Terminal toggle
+without `transcript` or `screen`, and a read-only terminal without `keys`.
+
 Every write the UI makes is something you could type yourself: text into a pane, allowed keys into a pane, or a
 message to ROUTE.
 
@@ -100,6 +105,7 @@ message to ROUTE.
 |---|---|
 | `/app/` says the client is not built | `fleet ui build`, or `cd ui && bun install && bun run build` |
 | `FAIL role <role> can't open the fleet UI` (exit 4) | You ran it inside a lane. Run it in your own shell. |
+| "Hub too old", or a control is missing | The hub is older than the app. Update the kit (`fleet update`) and restart `fleet ui`. |
 | The hub will not start | Read `$FLEET_STATE/ui-serve.log`. Another process may hold port 7343: pick one with `fleet ui serve --port N`. |
 | A lane says busy | Its input box holds text. Clear it in the pane, or switch to Terminal and type there. |
 
