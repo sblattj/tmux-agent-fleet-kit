@@ -28,7 +28,18 @@ Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worke
 Every role but `outbox` also denies `fleet outbox approve` and `fleet outbox send` (and their `tafk` twins) in its
 guard, kiro, opencode and agy files: the two verbs that reach a person stay fenced even if the CLI's `FLEET_ROLE`
 check in `lib/fleet_outbox.py` is bypassed. Other `fleet outbox` verbs (`add`, `ls`, `show`) stay open, since lanes
-hand drafts over with `fleet outbox add` (issue #163). Codex profiles carry no deny lists and rely on the CLI check.
+hand drafts over with `fleet outbox add` (issue #163). Codex profiles carry no deny lists, so codex gets
+`codex-outbox-deny.rules` instead (issue #175): `install/codex.sh` writes it to `$CODEX_HOME/rules/fleet-outbox.rules`
+with `host_executable()` lines for the kit's `bin/fleet` and `bin/tafk`, and codex execpolicy forbids the two verbs.
+Codex loads rules per `CODEX_HOME`, not per profile, and a forbidden match beats any allow, so the rule fences every codex
+session, OUTBOX included: `fleet launch` refuses a codex OUTBOX lane while the file is installed (run OUTBOX on claude,
+opencode, kiro or agy). PROVEN on codex-cli 0.166.0 under `--dangerously-bypass-approvals-and-sandbox`: the plain
+command, `cd x && ...` and an absolute path are refused. Not caught: a nested `bash -lc '...'` and an `env ...` prefix,
+so the rule is a guardrail; the CLI check covers those by failing closed (an empty `FLEET_ROLE` with codex's
+`CODEX_THREAD_ID` or `CODEX_SESSION_ID` set is refused, not read as the human's shell).
+
+- `codex-outbox-deny.rules`: the codex execpolicy rules above (Starlark `prefix_rule`, with `match`/`not_match` examples
+  codex checks at load).
 
 ## Note for the `watch` role (WATCH desk; replaces `listener`)
 

@@ -1070,7 +1070,13 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   then deliver. Result text says `reopened`.
 - Shared decisions log `$FLEET_STATE/decisions-log.jsonl`, append-only: `{"id","at","asker","verbatim","relayedTo"}`.
   `decision_answer` appends to it and delivers only to the asker (no ROUTE message). desk.sh `answer` appends too.
-- Installers: codex.sh writes `$CODEX_HOME/fleet-<role>.config.toml` from roles/*.codex.toml; opencode.sh merges
+- Installers: codex.sh writes `$CODEX_HOME/fleet-<role>.config.toml` from roles/*.codex.toml and
+  `$CODEX_HOME/rules/fleet-outbox.rules` from roles/codex-outbox-deny.rules plus `host_executable()` lines for the kit's
+  `bin/fleet` and `bin/tafk` (checkout and prefix links): codex execpolicy `forbidden` for `fleet|tafk outbox approve|send`
+  in every codex session under that `CODEX_HOME` (#175). While that file exists, `fleet launch --cli codex --role outbox`
+  dies with `role outbox can't run on codex: <file> forbids outbox approve and send in every codex session ...`.
+  `fleet outbox approve|send` with an empty `FLEET_ROLE` and `CODEX_THREAD_ID` or `CODEX_SESSION_ID` set fails with
+  `FLEET_ROLE is empty inside a codex session (<id>) ...` (exit 1); opencode.sh merges
   roles/*.opencode.json into `agent.fleet-<role>` and lists the goal and compact plugins in `plugin`
   (goal as `[ref, {"compactAtTokens": 0}]`, compact as `[ref, {"limit": N}]`, N from `FLEET_OC_COMPACT_LIMIT`, default
   200000: one compactor per lane, and the option beats `OPENCODE_COMPACT_AT_TOKENS`; tui.json gets only the goal plugin); kiro.sh writes

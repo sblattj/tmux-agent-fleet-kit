@@ -38,7 +38,8 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
   {approval_file} is a JSON file {id, hash, words, by, decision_id, at, approval} written by approve.
   No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json has a whosaid example.
 State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md).
-Env: FLEET_STATE, FLEET_ROLE, FLEET_NAME, FLEET_NOW (a fixed clock, tests), FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
+Env: FLEET_STATE, FLEET_ROLE, FLEET_NAME, CODEX_THREAD_ID / CODEX_SESSION_ID (set: a codex session, so an empty
+FLEET_ROLE is not the human's shell; issue #175), FLEET_NOW (a fixed clock, tests), FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
 """
 import argparse
 import fcntl
@@ -66,6 +67,8 @@ ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 SEND_WORD = re.compile(r"\bsend\b", re.I)
 # the roles that may approve or send: OUTBOX itself, or no role at all (the human's own shell)
 SENDER_ROLES = ("outbox", "")
+# env codex sets in every shell it spawns: an empty FLEET_ROLE with one of these is a codex agent, not the human
+CODEX_SESSION_VARS = ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
 
 
 class Fail(Exception):
@@ -248,8 +251,24 @@ def caller_role():
     return os.environ.get("FLEET_ROLE", "")
 
 
+def codex_session():
+    """The codex session id when this process runs inside a codex tool call, else "". Codex (0.166.0, PROVEN) sets
+    CODEX_THREAD_ID and CODEX_SESSION_ID in every shell it spawns, bypass mode included."""
+    for k in CODEX_SESSION_VARS:
+        if os.environ.get(k):
+            return os.environ[k]
+    return ""
+
+
 def require_sender(verb):
     r = caller_role()
+    # issue #175: an empty role means the human's own shell, but not inside a codex session. A codex lane that drops
+    # FLEET_ROLE (`env -u FLEET_ROLE ...`) would otherwise pass as the human; codex profiles have no deny list of their
+    # own and the execpolicy rule only matches the plain command, so this check fails closed.
+    if r == "" and codex_session():
+        raise Fail("%s: FLEET_ROLE is empty inside a codex session (%s), so this is not the human's own shell; only "
+                   "OUTBOX or the human's own shell may %s. Hand the draft to OUTBOX with fleet outbox add and "
+                   "peer_send" % (verb, codex_session(), verb))
     if r not in SENDER_ROLES:
         raise Fail("%s: only OUTBOX or the human's own shell may %s (this lane's role is %s); hand the draft to "
                    "OUTBOX with fleet outbox add and peer_send" % (verb, verb, r))

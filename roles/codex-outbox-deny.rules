@@ -1,0 +1,24 @@
+# Fleet kit, issue #175: codex execpolicy rules. install/codex.sh copies this file to $CODEX_HOME/rules/fleet-outbox.rules
+# and appends host_executable() lines for the kit's bin/fleet and bin/tafk (checkout and prefix symlinks), so an
+# absolute path to them matches too.
+#
+# The two outbox verbs that reach a person belong to OUTBOX and the human's own shell. Codex loads rules per config
+# folder ($CODEX_HOME), not per profile, and a forbidden match beats any allow, so this fences every codex session
+# under this CODEX_HOME, OUTBOX included: the launcher refuses a codex OUTBOX lane while this file is installed.
+# PROVEN on codex-cli 0.166.0 under --dangerously-bypass-approvals-and-sandbox: the plain command, `cd x && ...` and an
+# absolute path are refused. Not caught: a nested `bash -lc '...'` and an `env ...` prefix; the CLI's own check in
+# lib/fleet_outbox.py covers those (it refuses an empty FLEET_ROLE inside a codex session).
+prefix_rule(
+    pattern = ["fleet", "outbox", ["approve", "send"]],
+    decision = "forbidden",
+    justification = "only OUTBOX or the human's own shell may approve or send; hand the draft to OUTBOX with fleet outbox add and peer_send",
+    match = [["fleet", "outbox", "send", "m1"], ["fleet", "outbox", "approve", "m1"]],
+    not_match = [["fleet", "outbox", "add", "m1"], ["fleet", "outbox", "ls"]],
+)
+prefix_rule(
+    pattern = ["tafk", "outbox", ["approve", "send"]],
+    decision = "forbidden",
+    justification = "only OUTBOX or the human's own shell may approve or send; hand the draft to OUTBOX with fleet outbox add and peer_send",
+    match = [["tafk", "outbox", "send", "m1"], ["tafk", "outbox", "approve", "m1"]],
+    not_match = [["tafk", "outbox", "add", "m1"]],
+)

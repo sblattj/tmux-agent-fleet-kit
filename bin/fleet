@@ -678,6 +678,11 @@ cmd_launch() {
         rflags="$rflags --plugin-dir $(printf '%q' "$ROOT")"
       fi ;;
     codex)
+      # issue #175: install/codex.sh puts an execpolicy rule in $CODEX_HOME/rules that forbids outbox approve/send in
+      # every codex session (codex has no per-profile rules, and forbidden beats allow), so OUTBOX cannot send on codex
+      if [ "$role" = outbox ] && [ -f "${CODEX_HOME:-$HOME/.codex}/rules/fleet-outbox.rules" ]; then
+        die "role outbox can't run on codex: ${CODEX_HOME:-$HOME/.codex}/rules/fleet-outbox.rules forbids outbox approve and send in every codex session (codex rules are global, not per profile); launch OUTBOX with --cli claude, opencode, kiro or agy"
+      fi
       if [ -f "${CODEX_HOME:-$HOME/.codex}/fleet-$role.config.toml" ]; then rflags=" -p fleet-$role"
       elif [ "$role" = probe ]; then die "codex profile fleet-probe not installed (run install/codex.sh); a probe lane never launches without its allowlist"
       else printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "${CODEX_HOME:-$HOME/.codex}" "$role" "$role" >&2; fi

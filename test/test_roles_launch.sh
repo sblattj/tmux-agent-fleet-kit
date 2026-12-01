@@ -186,5 +186,20 @@ t "untagged lane from a tagged env: the parent's fleet.cost_tag is stripped, the
 dry claude --role route R2 resume "$UUID"
 t "a resume with no other source keeps the stored costTag" bash -c 'printf "%s\n" "$1" | grep -qx "export FLEET_COST_TAG=acme-ops"' _ "$OUT"
 
+# ---- issue #175: the codex outbox rule is global to CODEX_HOME, so a codex OUTBOX lane is refused while it is installed
+CXH=$T/codex-home; mkdir -p "$CXH/rules"
+CODEX_HOME=$CXH dry codex --role outbox OB1 prompt "$T/prompt.txt"; rc=$?
+t "#175 control: no rules file, a codex OUTBOX dry run is not refused for it" hasnt "$ERR" "can't run on codex"
+printf '%s\n' 'prefix_rule(pattern = ["fleet", "outbox", "send"], decision = "forbidden")' > "$CXH/rules/fleet-outbox.rules"
+CODEX_HOME=$CXH dry codex --role outbox OB1 prompt "$T/prompt.txt"
+t "#175: with the rules file a codex OUTBOX launch is refused" has "$ERR" "role outbox can't run on codex"
+t "#175: the refusal names the rules file" has "$ERR" "$CXH/rules/fleet-outbox.rules"
+t "#175: the refused launch prints no lane script" hasnt "$OUT" "dangerously-bypass"
+CODEX_HOME=$CXH dry codex --role worker CW1 prompt "$T/prompt.txt"
+t "#175 control: a codex worker launches with the rules file in place" has "$OUT" "dangerously-bypass"
+t "#175 control: the worker is not refused" hasnt "$ERR" "can't run on codex"
+CODEX_HOME=$CXH dry claude --role outbox OB2 prompt "$T/prompt.txt"
+t "#175 control: OUTBOX on claude is not refused" hasnt "$ERR" "can't run on codex"
+
 echo "FAILS=$FAILS"
 [ "$FAILS" = 0 ]
