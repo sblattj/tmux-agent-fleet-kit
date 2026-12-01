@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.6 (2026-12-01)
+
+### Fixed
+
+- `test/test_ui_app.py` no longer flakes under parallel load. The hub wrote `$FLEET_STATE/ui.url` in place, so the harness could read it empty (`KeyError: 't'`); it now writes a temp file and renames it, and the harness polls until the file holds a whole URL. `TestCli` gives its hub its own free port instead of the shared default 7343, where a second hub exited on "Address already in use". `TestApp` builds its fake client in its temp dir through the new `FLEET_UI_DIST`, not the checkout's shared `ui/dist`. `fleet ui` (`ensure_hub`) now fails at once with the hub's own last log line when the hub it started exits, instead of waiting out 10 s. A load repro (20 concurrent runs) went from 3/20 to 20/20. No desk needs a restart for the fix. (#189)
+
 ## v0.47.5 (2026-12-01)
 
 ### Fixed
