@@ -672,7 +672,7 @@ State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, s
   staged_hash, sent_message.mid). A sent message never goes back; compose text no staged draft owns is a
   `compose:<chat>` row, dropped when the box is empty. Last line `OK outbox sync: N change(s), M adapter message(s)`.
 - `approve ID --words W [--by WHO] [--decision DID]`: only `FLEET_ROLE` outbox or unset (`FAIL ... only OUTBOX or the
-  human's own shell may approve`); W must match `\bsend\b`; the message must be verified or staged with a hash. Writes
+  human's own shell may approve`; every other role's role files also deny `approve` and `send`, #163); W must match `\bsend\b`; the message must be verified or staged with a hash. Writes
   a single-use approval bound to the current hash and `approvals/<aid>.json` = {id, hash, words, by, decision_id, at,
   approval}. `OK approval AID for ID (sha ...): W`.
 - `send ID`: `FAIL send is off` unless `send.enabled` is JSON `true`; same role check; needs an unused approval whose

@@ -36,6 +36,8 @@ Sending is off unless every one of these holds; each refusal names the missing p
    means off.
 2. The caller is OUTBOX (`FLEET_ROLE=outbox`) or the human's own shell (no `FLEET_ROLE`). Workers, ROUTE and DECIDE
    are refused for both `approve` and `send`.
+   A second layer (#163): every role but OUTBOX denies `fleet outbox approve` and `fleet outbox send` (and the `tafk`
+   twins) in its guard, kiro, opencode and agy role files, so a lane is stopped before the CLI runs at all.
 3. An approval exists for this message: `fleet outbox approve ID --words "<the human's words>"`, recorded only from the
    human's own typed answer. The words must hold the word `send` (`resend`, `stage it` and the like are refused). The
    approval is bound to the message's current sha256 and is single use.
