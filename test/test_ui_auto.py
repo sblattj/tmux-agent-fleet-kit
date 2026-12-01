@@ -28,7 +28,7 @@ class TestHubAuto(UiCase):
         with self.hub() as h:
             code, body, _ = h.get("/api/v1/auto")
         self.assertEqual(code, 200)
-        self.assertEqual([d["desk"] for d in body["desks"]], ["watch", "learn"])
+        self.assertEqual([d["desk"] for d in body["desks"]], ["watch", "learn", "listen"])
         for d in body["desks"]:
             self.assertTrue(d["on"])
             self.assertEqual(d["text"], "auto: on")
@@ -57,7 +57,7 @@ class TestHubAuto(UiCase):
             h.post("/api/v1/auto", {"desk": "all", "on": False})
             code, body, _ = h.post("/api/v1/auto", {"desk": "all", "on": True})
         self.assertEqual(code, 200)
-        self.assertEqual([(d["desk"], d["on"]) for d in body["desks"]], [("watch", True), ("learn", True)])
+        self.assertEqual([(d["desk"], d["on"]) for d in body["desks"]], [("watch", True), ("learn", True), ("listen", True)])
 
     def test_post_without_a_token_is_refused_and_changes_nothing(self):
         with self.hub() as h:

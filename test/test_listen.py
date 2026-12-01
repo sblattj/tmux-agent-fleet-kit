@@ -39,7 +39,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="listentest-")
         self.state = os.path.join(self.tmp, "state")
         os.makedirs(self.state)
-        self.env = {"FLEET_STATE": self.state, "FLEET_NAME": "WATCH", "FLEET_DECIDE": "DECISIONS",
+        self.env = {"FLEET_STATE": self.state, "FLEET_NAME": "LISTEN", "FLEET_DECIDE": "DECISIONS",
                     "FLEET_ROUTE": "ORCHESTRATOR", "FLEET_TMUX_SOCKET": "listentest-none"}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
@@ -131,7 +131,7 @@ class RoutingTest(Base):
         q = ds[0]["question"]
         for part in ("can we get the retry change into this week?", "Alice_Example", "15:22:58"):
             self.assertIn(part, q)
-        self.assertEqual(ds[0]["from"], "WATCH")
+        self.assertEqual(ds[0]["from"], "LISTEN")
         desk = read_jsonl(os.path.join(self.state, "inbox", "DECISIONS.jsonl"))
         self.assertEqual(len(desk), 1)
         text = "\n".join(m["text"] for m in self.orch())
@@ -255,7 +255,7 @@ class RoutingTest(Base):
     def test_render_layout(self):
         lis = self.replay(self.cfg(title="weekly sync"))
         out = L.render(lis, 100, 40)
-        for part in ("WATCH: weekly sync", "filter:", "SAY THIS", "routed: 1 ask, 1 action", "unsure: 1",
+        for part in ("LISTEN: weekly sync", "filter:", "SAY THIS", "routed: 1 ask, 1 action", "unsure: 1",
                      "-> ASK  sent to DECISIONS as Q1", "-> ACTION  sent to ORCHESTRATOR (owner: unresolved)"):
             self.assertIn(part, out)
 

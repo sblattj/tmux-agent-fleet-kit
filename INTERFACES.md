@@ -71,7 +71,7 @@ wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry
                        lib/fleet_tick_hooks.py)
 register-renew.json    {"at": ISO, "rc": N} of the last roles.toml register_renew run; output in logs/register-renew.log
 cost-mode.json         {"on", "since", "by", "autoPrior"} of `fleet cost-mode` (issue #147); cost-spend.json caches the spend source 60 s
-auto.json              {"watch"|"learn": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
+auto.json              {"watch"|"learn"|"listen": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
                        entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
 watch/suggested.json   {"at", "windowDays", "cap", "default", "accounts": {LOGIN: {"private", "restricted", "repos": [{"repo",
                        "score", "commits", "prs", "reviews"}]}}} (0600, issues #149/#166, lib/fleet_watch_active.py): the
@@ -245,12 +245,13 @@ fleet decisions refresh-call <id> [--note N] [--ttl D] [--recheck-after T] [--by
                                          decision_refresh (#140), for a lane whose session predates the tool
 fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK lines -> task calls / fyi forward / stale list / asker ping (role decide or none; exit 4 otherwise); each skipped line gets a reason in `why` (and on stderr), and a wrong-shape line the expected form, e.g. `TASK-CANDIDATE <eid> <ref> "<quote>" <url>` (#193)
                                          PROBE-ASK <o/r> "<line>" (<who>, <clock>) -> fleet probe start <o/r> --what 'heard on the call (...): "<line>"'; JSON key probes[{target,id,result}]
-fleet probe hear [--config F] [--plain]  stdin: call lines (whosaid live follow --agent events, or fleet listen lines) -> PROBE-ASK lines to $FLEET_DECIDE (#86)
+fleet probe hear [--config F] [--plain]  LISTEN's: stdin: call lines (whosaid live follow --agent events, or fleet listen lines) -> PROBE-ASK lines to $FLEET_DECIDE (#86, LISTEN since #208)
                                          a problem line with no target -> fleet probe start <cands> --problem: one
-                                         PROBE-REQUEST + PROBLEM "<line>" (<who>, <clock>) candidates=a,b to ROUTE (#144);
+                                         PROBE-REQUEST + PROBLEM "<line>" (<who>, <clock>) candidates=a,b to ROUTE (#144; the one line LISTEN sends ROUTE);
                                          config probe.problems (default true), probe.problemRepos [owner/repo];
                                          candidates = the accepted repos, narrowed by problemRepos; none accepted, no probe (#181)
-fleet probe start <o/r>... --problem TEXT [--heard L --speaker S --clock C]  role watch|decide; refused while WATCH auto is off
+fleet probe start <o/r>... --problem TEXT [--heard L --speaker S --clock C]  role listen|decide (or the human); WATCH is refused; refused while LISTEN auto is off;
+                                         with no live whosaid call prints `NO CALL: problem probes run only while a whosaid call is live`, exit 3 (like NUKED / NOT ACCEPTED) (#208)
 fleet probe report <id> ... --solutions JSON  up to 3 {fix, quotes, cost}: the call's options become fix 1..N, no, nuke;
                                          a fix N pick forwards one TASK probe:<id> <repo> "fix N for <problem>: <fix>" ... by human:<Qn>
 fleet decisions forward                  forward each task call the desk answered yes with decision_answer (log row by == $FLEET_DECIDE), once
@@ -343,7 +344,7 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
 - Badge = worst of the delivery results: `FAILED` anywhere -> failed, `queued` -> queued, `reopened` -> reopened,
   `delivered` -> relayed. `retry` re-wakes failed/queued targets (`fleet_mesh.wake`, reopening parked ones) without a
   second inbox line, and appends a new log line with `retry: true` and the new results.
-- Log rows without an `id` (the WATCH UI's `kind: "decided-on-call"` rows) belong to no call: the UI, `find` and refresh
+- Log rows without an `id` (the LISTEN UI's `kind: "decided-on-call"` rows) belong to no call: the UI, `find` and refresh
   skip them.
 - `decisions-reports.jsonl`: `{id, at, from, ok, note}` from `decision_report`; the latest per id sets `acted`.
 - `decisions-ui-state.json`: `{snoozed: {id: untilISO}, closed: {id: verbatim}}`. `decisions-refresh.json`: `{at, request, rows:[{id, from,
@@ -781,7 +782,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 ## v2 addendum (roles, lifecycle, routing)
 
 ### Roles
-- `fleet launch --role route|decide|watch|learn|auth|browse|worker` (default `worker`; `desk` mode defaults to role `decide`).
+- `fleet launch --role route|decide|watch|learn|listen|auth|browse|worker` (default `worker`; `desk` mode defaults to role `decide`).
   `--role orchestrator|desk|listener` exits 1 with `FAIL role <old> is renamed <new>` in every mode, `resume`
   included, so `fleet reopen` of a lane whose roster role is an old name is refused. `fleet tick` gives such a row
   the action `forget` once its pane is dead (a live one shows `-`); they are not standing desks.
@@ -844,12 +845,12 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`) plus the per-lane `--settings` carrying the role's deny rules. If the profile/agent is not installed the launcher
   warns once and launches without it (agy keeps its deny rules then).
 - Deny lists: route denies Edit, Write, NotebookEdit, `Bash(git commit:*)`, `Bash(git push:*)`;
-  decide, watch and learn deny Edit, Write, NotebookEdit, `Bash(fleet launch:*)`, `Bash(fleet park:*)`,
+  decide, watch, learn and listen deny Edit, Write, NotebookEdit, `Bash(fleet launch:*)`, `Bash(fleet park:*)`,
   `Bash(fleet stop:*)`, `Bash(fleet reopen:*)`, `Bash(git commit:*)`, `Bash(git push:*)`; worker denies `Bash(fleet launch:*)`, `Bash(fleet park:*)`, `Bash(fleet stop:*)`,
   `Bash(fleet reopen:*)`. Every role denies AskUserQuestion. Kiro has the same fleet/git denies as `shell` match globs
   (`fleet park*`); PROVEN enforced under trust-all but `sh -c "fleet park X"` is not caught; no AskUserQuestion equivalent (UNVERIFIED).
-  agy: worker and decide/watch/learn deny `command(fleet launch)`, `command(fleet park)`, `command(fleet stop)`, `command(fleet reopen)`;
-  route and decide/watch/learn deny `write_file(*)`, `command(git commit)`, `command(git push)` and their agent files list no
+  agy: worker and decide/watch/learn/listen deny `command(fleet launch)`, `command(fleet park)`, `command(fleet stop)`, `command(fleet reopen)`;
+  route and decide/watch/learn/listen deny `write_file(*)`, `command(git commit)`, `command(git push)` and their agent files list no
   write or edit tools. PROVEN a `command(fleet stop)` deny blocked `fleet stop nothing` under `--dangerously-skip-permissions`; whether `write_file(*)` also
   covers edit tools and artifacts, and whether `sh -c` wrappers are caught: UNVERIFIED.
 - Role guard: `fleet launch|park|stop|reopen|restore|cleanup --apply` refuse with `FAIL role <r> can't <verb>` when
@@ -882,20 +883,21 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `--resume`: a dead desk with a roster session id (claude: transcript present) is launched `NAME resume SID --no-desks`
   with its roster cli and model and prints `NAME resumes its own session SID`; otherwise it prints `NAME has no session to
   resume; it starts a new one` and launches as usual.
-  Builds two split windows, all six desks in desk mode: `deskA` = AUTH (role auth, top left, split above ROUTE at
-  40% of the column; docs/design/auth-desk.md) over ROUTE (role route, bottom left) | DECIDE (role decide, split right of ROUTE, the whole right column), `deskB` = WATCH (role watch, left) | LEARN (role learn, split right of WATCH), BROWSE (role browse, split below LEARN at 40% of the column; issue #84). No separate
-  WATCH or LEARN window. Every desk pane is tagged `@fleet-desk <role>`. WATCH and LEARN get a read-only "look for
+  Builds three split windows, all seven desks in desk mode (OUTBOX opt-in): `deskA` = AUTH (role auth, top left, split above ROUTE at
+  40% of the column; docs/design/auth-desk.md) over ROUTE (role route, bottom left) | DECIDE (role decide, split right of ROUTE, the whole right column), `deskB` = WATCH (role watch, left) | LEARN (role learn, split right of WATCH), `deskC` = LISTEN (role listen, top left; issue #208) over BROWSE (role browse, bottom left at 40% of the column; issue #84) | OUTBOX (the whole right column, only when opted in). No separate
+  WATCH, LEARN or LISTEN window. Every desk pane is tagged `@fleet-desk <role>`. WATCH, LEARN and LISTEN get a read-only "look for
   work" first prompt. Drops the `home` window when it created the session. `--dry-run` prints
-  `window deskA: ROUTE (left) | DECIDE (right)` and `window deskB: WATCH (left) | LEARN (right)` before the launches it
-  would run, plus `window deskA: AUTH (above ROUTE)` and `window deskB: BROWSE (below LEARN)`. A fleet from before BROWSE gets it split under its live LEARN; with no live LEARN it prints `no live LEARN: BROWSE not launched`. After a run that launched any deskB desk, the window is re-tidied by pane id to WATCH (and its status pane) left | LEARN over BROWSE (40%) right, printing `OK deskB layout: WATCH | LEARN over BROWSE`; a deskB with extra panes, or a desk in another window, gets a WARN and is left alone. Last line:
-  `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N / BROWSE=%N`.
+  `window deskA: ROUTE (left) | DECIDE (right)`, `window deskB: WATCH (left) | LEARN (right)` and `window deskC: LISTEN over BROWSE (left) | OUTBOX (right)` before the launches it
+  would run, plus `window deskA: AUTH (above ROUTE)`. After a run that launched any deskB desk, the window is re-tidied by pane id to WATCH (and its status pane) left | LEARN right (`--dry-run`: `window deskB: tidy layout WATCH | LEARN (after a launch)`); after a run that launched any deskC desk, deskC is re-tidied to LISTEN over BROWSE (40%) left | OUTBOX right, printing `OK deskC layout: LISTEN over BROWSE | OUTBOX` (`--dry-run`: `window deskC: tidy layout LISTEN over BROWSE | OUTBOX (after a launch)`); a window with extra panes, or a desk in another window, gets a WARN and is left alone. Last line:
+  `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N, deskC LISTEN=%N / BROWSE=%N`.
+  Migration (#208): a fleet from before deskC (BROWSE under LEARN in deskB, or OUTBOX under DECIDE in deskA) gets its live BROWSE and OUTBOX moved into deskC with tmux `join-pane` (or `break-pane`), keeping the same pane ids, and prints `OK BROWSE moved to deskC (pane %N, same id)` (same for OUTBOX). `--only` accepts LISTEN, and `fleet desks restart LISTEN` and `fleet desks restart OUTBOX` work.
   OUTBOX (role outbox, issue #151) is opt-in: it is launched only when `roles.toml` `desks` names it or `--only OUTBOX`
   does; otherwise every run prints `OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down`. When wanted it is split
-  below DECIDE at 40% of the right column (`--dry-run`: `window deskA: OUTBOX (below DECIDE)`), deskA is tidied to
-  `OK deskA layout: AUTH over ROUTE | DECIDE over OUTBOX`, and the last line gains ` / OUTBOX=%N` after DECIDE.
-- Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all six are live
+  as the whole right column of deskC (the `--dry-run` line is `window deskC: LISTEN over BROWSE (left) | OUTBOX (right)`), deskC is tidied to
+  `OK deskC layout: LISTEN over BROWSE | OUTBOX`, and the last line gains ` | OUTBOX=%N` after BROWSE. Before #208 it sat below DECIDE in deskA.
+- Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all seven are live
   nothing changes (no launch, rename or tag). A dead right desk is relaunched split right of the live left one; a dead
-  left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB` only
+  left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB`/`deskC` only
   when something in it was launched.
 - AUTH on a four-desk fleet: AUTH is split above the live ROUTE and the other panes keep their ids. A dead DECIDE
   comes back as the right column; a dead ROUTE beside a live AUTH comes back under AUTH. After any deskA launch, when
@@ -903,13 +905,13 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   order AUTH, ROUTE, DECIDE, then one custom `select-layout` (left column half the width, AUTH 40% of its height,
   DECIDE the full height; checksum computed like tmux's layout_checksum, so any tmux with custom layouts works). Otherwise the layout
   is left alone with a WARN.
-- Window slots: every run, live desks included, ends with window `deskA` at tmux index 0 and `deskB` at 1. A desk
+- Window slots: every run, live desks included, ends with window `deskA` at tmux index 0, `deskB` at 1 and `deskC` at 2. A desk
   window elsewhere is moved there with `move-window`, or `swap-window` with the window at that index (which takes the
   desk's old index); pane and window ids never change, and the session's current window is selected back.
   Prints `OK window deskA moved to index 0`, `window deskA already at index 0`, or under `--dry-run`
-  `window deskA: placed at index 0` (same for deskB at 1).
-- `fleet launch` (no `--split`) opens the lane window at the first free index from 2 (`new-window -t =SESSION:N`,
-  retried up to 5 times if another launch took N first, i.e. tmux says `index N in use`), so a lane never takes 0 or 1,
+  `window deskA: placed at index 0` (same for deskB at 1, and `window deskC: placed at index 2`).
+- `fleet launch` (no `--split`) opens the lane window at the first free index from 3 (`new-window -t =SESSION:N`,
+  retried up to 5 times if another launch took N first, i.e. tmux says `index N in use`), so a lane never takes 0, 1 or 2,
   desks up or not.
 - Beside a running fleet: other lanes, including pre-rename ORCHESTRATOR and DECISIONS sessions, keep their windows,
   panes, roster entries and inboxes; nothing is typed into them and no alias map is written.
@@ -924,8 +926,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 
 ### fleet desks status (bin/fleet-desks, issue #142)
 - `fleet desks status`: read-only, any role (bin/fleet skips the role guard for it). One line per desk, ROUTE DECIDE
-  AUTH WATCH LEARN BROWSE: `live (pane %N)`, `down` (roster pane gone) or `not launched` (OUTBOX, opt-in, gets a line
-  only once launched or named in roles.toml `desks`); WATCH and LEARN add
+  AUTH WATCH LEARN BROWSE LISTEN: `live (pane %N)`, `down` (roster pane gone) or `not launched` (OUTBOX, opt-in, gets a line
+  only once launched or named in roles.toml `desks`); WATCH, LEARN and LISTEN add
   `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
 
 ### fleet desks restart (bin/fleet-desks-restart, issue #161)
@@ -961,8 +963,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   ROUTE (once when DESK is ROUTE): `desk restart of DESK done: ...` or `desk restart of DESK FAILED: ...`.
 
 ### fleet auto (lib/fleet_auto.py, issue #142)
-- `fleet auto status [watch|learn|all] [--json]`, `fleet auto off [watch|learn|all] [--for D] [--why TEXT]`,
-  `fleet auto on [watch|learn|all]`. The desk defaults to `all`. Text: `WATCH auto: on`, `LEARN auto: off (since 14:02,
+- `fleet auto status [watch|learn|listen|all] [--json]`, `fleet auto off [watch|learn|listen|all] [--for D] [--why TEXT]`,
+  `fleet auto on [watch|learn|listen|all]`. The desk defaults to `all`. Text: `WATCH auto: on`, `LEARN auto: off (since 14:02,
   back on at 16:02)` (local time; another day adds `MM-DD`). `--json`: `{"desks": [{"desk","on","since","until","by",
   "why","text"}]}`. Exit 2 on an unknown desk, verb or option, a bad `--for` (`fleet_stale.parse_duration`: 30m, 2h,
   1d) or `on --for`; nothing is written then.
@@ -973,15 +975,18 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   no `verbatim`, so LEARN sync skips it). `by` = `$FLEET_NAME`, else `human` (`ui` from the page).
 - Python API for the gates: `fleet_auto.is_on(desk)`, `state(desk)`, `why_skipped(desk, what)` (the one line a skipped
   path prints), `set_auto(which, on, for_=None, why=None, by=None)`.
-- Off stops: WATCH = the scheduled `fleet watch run` loop, `fleet probe due --start`, the live-nudge watcher's timer
-  nudges; LEARN = `fleet learn sync` without `--force`, and WATCH's LEARN-ITEM hand-offs. Not stopped: `fleet watch run
+- Off stops: WATCH = the scheduled `fleet watch run` loop and `fleet probe due --start`; LISTEN (#208) = the live-nudge
+  watcher's timer nudges (its target is now LISTEN) and problem probes; LEARN = `fleet learn sync` without `--force`, and WATCH's LEARN-ITEM hand-offs. Not stopped: `fleet watch run
   --once`, `fleet watch poll-now NAME`, `fleet probe start`, `fleet learn sync --force`, hand-sent messages, the desks.
 - Where it shows: `fleet watch status` (a `WATCH auto: ...` line; the pane's `a` key toggles WATCH), the watch and learn
   snapshots (`"auto": state`), the LEARN quiz status line (`; LEARN auto: off (...)`, only while off), `fleet desks status`,
   the ROUTE board's last-answers table (the row's `text`), and the pages: `GET|POST /api/v1/auto` on the hub (docs/ui/api-v1.md)
   plus `GET|POST /watch/api/auto` and `/learn/api/auto` on the standalone servers, desk fixed to the page's own.
+- `listen` fallback (#208): with no `listen` entry in `auto.json`, LISTEN follows WATCH's entry, so an old `fleet auto off watch`
+  keeps the live-call half off; an explicit `fleet auto on listen` or `off listen` stands on its own. `fleet cost-mode on`
+  turns listen off too and restores it after.
 - A malformed `auto.json`, a wrong-shaped entry or a bad `$FLEET_AUTO_NOW` reads as on (fail open). The gated loops
-  re-read the state each pass. `$FLEET_WATCH_MAX_LOOPS` bounds `fleet watch run`'s loop (tests). While WATCH is off the
+  re-read the state each pass. `$FLEET_WATCH_MAX_LOOPS` bounds `fleet watch run`'s loop (tests). While LISTEN is off the
   live-nudge watcher marks nothing seen, so a call still under 15 minutes old gets its nudge once auto is back on.
 
 ### roles.toml (lib/fleet_roles.py, issue #143)
@@ -1189,15 +1194,15 @@ finding and calling each other. Fleet lanes are tmux panes on one Mac that alrea
 adds discovery and transport they do not need. If a remote or third-party agent ever has to join, the path is an A2A
 gateway lane that turns incoming A2A tasks into `peer_send` and replies from `peer_inbox`, leaving the mesh unchanged.
 
-## WATCH UI (lib/fleet_listen.py)
+## LISTEN UI (lib/fleet_listen.py)
 
 `fleet listen ...` execs `python3 lib/fleet_listen.py ...` (stdlib only). Flags: `--source file|stdin|command|replay|teams-transcript`
 `[ARG]`, `--speakers "A,B"`, `--config FILE`, `--speed N`, `--poll SEC`, `--title T`, `--name NAME` (default
-`WATCH`), `--page`, `--port N`, `--pane-right-of NAME`, `--here`, `--plain`, `--exit-at-eof`. There is no host flag:
+`LISTEN`; `WATCH` before #208), `--page`, `--port N`, `--pane-right-of NAME`, `--here`, `--plain`, `--exit-at-eof`. There is no host flag:
 the page binds 127.0.0.1. Without `--here`/`--plain` (and not `stdin`) it opens a tmux pane (split right of the roster
 pane of NAME, else a window in `$FLEET_TMUX_SESSION`, creating the session if needed), prints
-`OK listener <name> pane=%N`, and runs itself there with `--here`, `FLEET_NAME=<name>`, `FLEET_ROLE=watch`. It does
-not write the roster; it sets the tmux pane option `@fleet-desk watch`, and `fleet cleanup` skips windows holding a pane
+`OK listener <name> pane=%N`, and runs itself there with `--here`, `FLEET_NAME=<name>`, `FLEET_ROLE=listen`. It does
+not write the roster; it sets the tmux pane option `@fleet-desk listen`, and `fleet cleanup` skips windows holding a pane
 with a non-empty `@fleet-desk` (the retired `@fleet-listener 1` tag is no longer skipped). SIGTERM and SIGHUP (kill-pane) flush the batch and stop the source like `q`. The speaker filter applies to what
 is drawn and served (at draw time) as well as to routing.
 

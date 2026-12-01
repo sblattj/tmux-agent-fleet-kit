@@ -111,7 +111,7 @@ eq "(1) idle_park off for auth: the parked AUTH still warns" "WARN desks down: d
   "$(FLEET_ROLES_FILE=$T/off.toml tickw)"
 # BROWSE goes down; a desks list without BROWSE does not count it
 tm kill-pane -t "$(rget BROWSE pane)"
-eq "(1) no file: dead BROWSE warns" "WARN desks down: deskA (AUTH missing); deskB (BROWSE dead); run fleet desks up" \
+eq "(1) no file: dead BROWSE warns" "WARN desks down: deskA (AUTH missing); deskC (BROWSE dead); run fleet desks up" \
   "$(FLEET_ROLES_FILE=$NOFILE tickw)"
 wfile "$F" 'desks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN"]
 [idle_park]
@@ -202,12 +202,13 @@ t "(4c) reopen --fresh: it starts on its handoff" bash -c 'printf "%s\n" "$1" | 
 eq "(4c) reopen --fresh: status live" live "$(rget AUTH status)"
 eq "(4c) reopen --fresh: keeps the roster model" opus "$(awk 'p {print; exit} $0=="--model" {p=1}' "$T/argv/AUTH")"
 
-# ---- (5) dry-run layout steps with idle-parked AUTH and WATCH and nothing live: no deskA/deskB tidy, no live-nudge
+# ---- (5) dry-run layout steps with idle-parked AUTH, WATCH and LISTEN and nothing live: no deskA/deskB tidy, no live-nudge
 S5=$T/state5; mkdir -p "$S5"
-printf '{"AUTH":{"name":"AUTH","cli":"claude","role":"auth","status":"parked","pane":"%%990","dir":"%s"},"WATCH":{"name":"WATCH","cli":"claude","role":"watch","status":"parked","pane":"%%991","dir":"%s"}}\n' "$W" "$W" > "$S5/roster.json"
+printf '{"AUTH":{"name":"AUTH","cli":"claude","role":"auth","status":"parked","pane":"%%990","dir":"%s"},"WATCH":{"name":"WATCH","cli":"claude","role":"watch","status":"parked","pane":"%%991","dir":"%s"},"LISTEN":{"name":"LISTEN","cli":"claude","role":"listen","status":"parked","pane":"%%992","dir":"%s"}}\n' "$W" "$W" "$W" > "$S5/roster.json"
 wfile "$T/p5.toml" '[idle_park]
 auth = "15m"
-watch = "30m"'
+watch = "30m"
+listen = "30m"'
 out=$(FLEET_STATE=$S5 FLEET_ROLES_FILE=$T/p5.toml up_dry)
 t "(5) ROUTE launches" bash -c 'printf "%s\n" "$1" | grep -q "^would run: .* launch .*--role route "' _ "$out"
 t "(5) LEARN launches" bash -c 'printf "%s\n" "$1" | grep -q "^would run: .* launch .*--role learn "' _ "$out"
@@ -215,11 +216,11 @@ t "(5) AUTH parked line" has "$out" "AUTH parked (roles.toml idle_park): a messa
 t "(5) WATCH parked line" has "$out" "WATCH parked (roles.toml idle_park): a message reopens it"
 t "(5) no AUTH or WATCH launch" bash -c '! printf "%s\n" "$1" | grep -q "^would run: .* launch .*--role \(auth\|watch\) "' _ "$out"
 t "(5) no deskA tidy" hasnot "$out" "tidy layout AUTH over ROUTE"
-t "(5) no deskB tidy" hasnot "$out" "tidy layout WATCH | LEARN over BROWSE"
-t "(5) no live-nudge step" hasnot "$out" "live-nudge ensure"
+t "(5) no deskB tidy" hasnot "$out" "tidy layout WATCH | LEARN"
+t "(5) no live-nudge step (LISTEN parked)" hasnot "$out" "live-nudge ensure"
 out=$(FLEET_STATE=$S5 FLEET_ROLES_FILE=$NOFILE up_dry)
 t "(5) control, no file: deskA tidy" has "$out" "tidy layout AUTH over ROUTE"
-t "(5) control, no file: deskB tidy" has "$out" "tidy layout WATCH | LEARN over BROWSE"
+t "(5) control, no file: deskB tidy" has "$out" "tidy layout WATCH | LEARN"
 t "(5) control, no file: live-nudge step" has "$out" "live-nudge ensure"
 st=$(FLEET_STATE=$S5 FLEET_ROLES_FILE=$T/p5.toml "$FLEET" desks status 2>/dev/null)
 t "(5) desks status: AUTH parked by idle_park" bash -c 'printf "%s\n" "$1" | grep -q "^AUTH .*parked (roles.toml idle_park)"' _ "$st"

@@ -281,12 +281,17 @@ class TestSolutionCall(Base):
 
     def setUp(self):
         super().setUp()
-        os.makedirs(os.path.join(self.state, "watch"), exist_ok=True)  # #181: WATCH probes only accepted repos
+        os.makedirs(os.path.join(self.state, "watch"), exist_ok=True)  # #181: LISTEN probes only accepted repos
         with open(os.path.join(self.state, "watch", "accepted-repos.json"), "w") as f:
             json.dump({"default": "acme", "accounts": {"acme": ["acme/platform", "acme/widget"]}}, f)
+        live = os.path.join(self.tmp, "live")  # #166/#208: LISTEN starts problem probes only during a live call
+        os.makedirs(live, exist_ok=True)
+        with open(os.path.join(live, "call.jsonl"), "w") as f:
+            f.write(json.dumps({"meta": {"started": T0}}) + "\n")
+        os.environ["FLEET_LIVE_GLOB"] = os.path.join(live, "*.jsonl")
 
     def solution_probe(self, pick=None, sols=None):
-        self.as_role("watch", "WATCH")
+        self.as_role("listen", "LISTEN")
         pid, line = P.start_problem(["acme/platform"], "timeout: the nightly build has timed out twice",
                                     "the nightly build has timed out twice", "Bob_Example", "10:00:20")
         self.assertTrue(line.startswith("PROBE-REQUEST "), line)
@@ -357,7 +362,7 @@ class TestSolutionCall(Base):
 
     def test_nuke_covers_every_candidate_repo(self):
         """Issue #162: nuke on a problem probe's call nukes every candidate the probe covered, not only the first."""
-        self.as_role("watch", "WATCH")
+        self.as_role("listen", "LISTEN")
         pid, _ = P.start_problem(["acme/platform", "acme/widget"], "timeout: the nightly build has timed out twice",
                                  "the nightly build has timed out twice", "Bob_Example", "10:00:20")
         self.as_role("probe", pid)
@@ -371,7 +376,7 @@ class TestSolutionCall(Base):
 
     def test_control_nuke_skips_a_candidate_dropped_as_already_nuked(self):
         P.nuke("acme/widget")
-        self.as_role("watch", "WATCH")
+        self.as_role("listen", "LISTEN")
         pid, _ = P.start_problem(["acme/platform", "acme/widget"], "timeout: the nightly build has timed out twice",
                                  "the nightly build has timed out twice", "Bob_Example", "10:00:20")
         self.as_role("probe", pid)
@@ -407,7 +412,7 @@ class TestSolutionCall(Base):
         self.assertEqual(len('bump it\nTASK probe:x'.split("\n")), 2)
 
     def test_mcp_probe_report_with_solutions_opens_a_fix_call(self):
-        self.as_role("watch", "WATCH")
+        self.as_role("listen", "LISTEN")
         pid, _ = P.start_problem(["acme/platform"], "timeout: nightly", "nightly timed out", "Bob", "10:00")
         self.as_role("probe", pid)
         out = P.mcp_call("probe_report", {"found": True, "summary": "job limit is 45 min",

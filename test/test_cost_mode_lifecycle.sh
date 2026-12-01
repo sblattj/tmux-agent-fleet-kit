@@ -114,12 +114,12 @@ park_row() { rset "$1" '{"status":"parked"}'; }
 
 # ============================================================ (1) the idleParked stamp
 cp "$FIX/claude-achieved.jsonl" "$FLEET_CLAUDE_HOME/projects/slug/$(uid 81).jsonl"
-for d in route:ROUTE decide:DECIDE auth:AUTH watch:WATCH learn:LEARN browse:BROWSE; do
+for d in route:ROUTE decide:DECIDE auth:AUTH watch:WATCH learn:LEARN browse:BROWSE listen:LISTEN; do
   addlane "${d#*:}" claude "${d%%:*}" "$(uid 81)" "$(mkwin "${d#*:}")"
 done
 addlane WK1 claude worker "$(uid 81)" "$(mkwin WK1)" '{"mode":"goal"}'
 NOW=$(date +%s); IDLE16=$((NOW + 960))
-eq "(1) control: six live desks, no desks-down warning" "" "$(tickw)"
+eq "(1) control: seven live desks, no desks-down warning" "" "$(tickw)"
 mode_on
 eq "(1) cost mode on: AUTH idle 16 min gets park (preset idle_park 15m)" park \
   "$(FLEET_NOW=$IDLE16 "$LC" tick --json --no-hooks | jq -r '.[]|select(.name=="AUTH")|.action')"
@@ -347,12 +347,15 @@ S6=$T/state6; mkdir -p "$S6"; printf '{}\n' > "$S6/roster.json"
 printf '{"on": true}\n' > "$S6/cost-mode.json"
 out=$(FLEET_STATE=$S6 up_dry --only WATCH)
 t "(5) fresh WATCH brief: Wake (cost mode): event" has "$out" "Wake (cost mode): event." || printf '    %s\n' "$out"
-t "(5) live-nudge: wake event (cost mode)" has "$out" "WATCH wake is event (cost mode): live-nudge watcher not started"
+out=$(FLEET_STATE=$S6 up_dry --only LISTEN)
+t "(5) live-nudge: wake event (cost mode)" has "$out" "LISTEN wake is event (cost mode): live-nudge watcher not started"
 wfile "$T/wake.toml" '[wake]
-watch = "event"'
+watch = "event"
+listen = "event"'
 out=$(FLEET_STATE=$S6 FLEET_ROLES_FILE=$T/wake.toml up_dry --only WATCH)
 t "(5) control, roles.toml wake: Wake (roles.toml): event" has "$out" "Wake (roles.toml): event."
-t "(5) control, roles.toml wake: live-nudge (roles.toml)" has "$out" "WATCH wake is event (roles.toml): live-nudge watcher not started"
+out=$(FLEET_STATE=$S6 FLEET_ROLES_FILE=$T/wake.toml up_dry --only LISTEN)
+t "(5) control, roles.toml wake: live-nudge (roles.toml)" has "$out" "LISTEN wake is event (roles.toml): live-nudge watcher not started"
 cat > "$T/renew" <<'EOF'
 #!/usr/bin/env bash
 echo '{"ref":"acme/widget token"}'

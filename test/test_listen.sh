@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test_listen.sh: the WATCH UI in a real tmux pane. Private tmux server (-L), temp FLEET_STATE,
+# test_listen.sh: the LISTEN UI (WATCH UI before #208) in a real tmux pane. Private tmux server (-L), temp FLEET_STATE,
 # synthetic feeds with made-up names only. Exit 1 on any FAIL.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -46,18 +46,18 @@ printf '{"LANEA": {"cli": "claude", "pane": "%s", "status": "active"}}\n' "$lane
 
 # ---- (1) replay in a pane right of a lane: stream, filter row, SAY THIS box, routing
 out=$("$FLEET" listen --source replay "$FX/call.jsonl" --speed 4 --config "$T/c.json" --pane-right-of LANEA 2>&1)
-lp=$(printf '%s' "$out" | sed -n 's/^OK listener WATCH pane=\(%[0-9]*\)$/\1/p')
+lp=$(printf '%s' "$out" | sed -n 's/^OK listener LISTEN pane=\(%[0-9]*\)$/\1/p')
 check "fleet listen --pane-right-of prints OK with a pane id" test -n "$lp"
 check "listener pane shares the lane's window" test "$(tm display -p -t "$lp" '#{window_id}')" = "$(tm display -p -t "$lanepane" '#{window_id}')"
 check "pane shows the SAY THIS answer" wait_for "$lp" "p95 went from 840 ms to 310 ms" 30
 screen=$(cap "$lp")
-for s in "WATCH: weekly sync" "filter: (everyone)" "SAY THIS" "Alice_Example" "-> ASK  sent to DECIDE as Q1" \
+for s in "LISTEN: weekly sync" "filter: (everyone)" "SAY THIS" "Alice_Example" "-> ASK  sent to DECIDE as Q1" \
          "-> ACTION  sent to ROUTE (owner: unresolved)" "routed: 1 ask"; do
   check "pane shows '$s'" bash -c 'printf "%s" "$1" | grep -qF -- "$2"' _ "$screen" "$s"
 done
 check "pane never shows the fake token" bash -c '! printf "%s" "$1" | grep -q FAKE0123' _ "$screen"
 check "ask landed in decisions.jsonl with quote, speaker, time" \
-  jq -se 'length == 1 and (.[0].question | contains("can we get the retry change into this week?") and contains("Alice_Example") and contains("15:22:58")) and .[0].from == "WATCH"' "$FLEET_STATE/decisions.jsonl"
+  jq -se 'length == 1 and (.[0].question | contains("can we get the retry change into this week?") and contains("Alice_Example") and contains("15:22:58")) and .[0].from == "LISTEN"' "$FLEET_STATE/decisions.jsonl"
 check "actions reached the orchestrator inbox" grep -qF "I'll need the staging numbers before Friday" "$FLEET_STATE/inbox/ROUTE.jsonl"
 check "pane keeps running after the replay ends" wait_for "$lp" "source: replay ended" 30
 check "unconfirmed tail renders dimmed" bash -c 'tmux -L "$1" capture-pane -e -p -t "$2" | grep -F "and the dashboard" | grep -qF "$(printf "\033[2m")"' _ "$FLEET_TMUX_SOCKET" "$lp"

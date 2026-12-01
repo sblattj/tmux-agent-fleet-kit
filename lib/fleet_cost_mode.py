@@ -1,4 +1,4 @@
-"""fleet cost-mode (issue #147): one preset switch over the per-role settings (#143) and WATCH/LEARN auto (#142).
+"""fleet cost-mode (issue #147): one preset switch over the per-role settings (#143) and WATCH/LEARN/LISTEN auto (#142, #208).
 
   fleet cost-mode on               the preset applies to new launches and reopens; WATCH and LEARN auto go off
   fleet cost-mode off              the preset stops applying; WATCH and LEARN auto go back to what they were
@@ -13,9 +13,9 @@ The preset itself (model sonnet, wake event/expiry, idle_park 15m) lives in lib/
 applied in fleet_roles.explain(), between roles.toml and the kit: a CLI flag beats roles.toml beats the preset beats
 the kit. The mode never edits roles.toml and never touches a running lane.
 
-State: $FLEET_STATE/cost-mode.json {"on", "since", "by", "autoPrior": {"watch": ENTRY|null, "learn": ENTRY|null}}.
+State: $FLEET_STATE/cost-mode.json {"on", "since", "by", "autoPrior": {"watch": ENTRY|null, "learn": ENTRY|null, "listen": ENTRY|null}}.
 $FLEET_COST_MODE=on|off beats the file (env on with no file: the preset applies, auto is left alone).
-`on` keeps the watch and learn auto.json entries in autoPrior (a second `on` changes nothing), then turns both off
+`on` keeps the watch, learn and listen auto.json entries in autoPrior (a second `on` changes nothing), then turns them off
 through fleet_auto.set_auto(by="cost-mode"). `off` writes each entry back exactly (fleet_auto.restore_entry) while it
 is still the cost-mode one; an entry flipped by hand while the mode was on is kept, and `off` says so.
 Every flip appends {"kind": "cost-mode", "at", "by", "on", "text"} to decisions-log.jsonl.
@@ -45,7 +45,7 @@ import fleet_auto  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_roles  # noqa: E402
 
-DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "outbox")
+DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox")
 SOURCE_TIMEOUT = 10
 CACHE_SECS = 60
 WARN_PCT = 80
@@ -122,7 +122,7 @@ def _env_note(want_on):
 
 
 def turn_on(by=None):
-    """(changed, lines). Snapshots the watch/learn auto entries, writes cost-mode.json, then turns auto off through
+    """(changed, lines). Snapshots the watch/learn/listen auto entries, writes cost-mode.json, then turns auto off through
     fleet_auto.set_auto(by="cost-mode"). Already on: nothing changes (autoPrior and auto.json are left alone)."""
     cur = _read()
     if cur.get("on") is True:

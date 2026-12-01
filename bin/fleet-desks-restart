@@ -5,7 +5,7 @@
 #   fleet desks restart <DESK> [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]
 #
 # Who: a desk on itself (FLEET_NAME is DESK and FLEET_ROLE its role), or ROUTE or the human (FLEET_ROLE unset) on
-# any desk. Everyone else is refused. DESK is ROUTE, DECIDE, AUTH, WATCH, LEARN or BROWSE (any case).
+# any desk. Everyone else is refused. DESK is ROUTE, DECIDE, AUTH, WATCH, LEARN, BROWSE, LISTEN or OUTBOX (any case).
 # What: queues a runner in a tmux window of the fleet-bg session (never a child of the caller's pane, so it outlives
 # the stop of the caller's own desk) and returns at once. The runner
 #   1. waits until DESK is idle: no turn running (its Claude session status is idle, or shell: idle with a background
@@ -70,7 +70,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$desk" ] || usage
-case $desk in ROUTE|DECIDE|AUTH|WATCH|LEARN|BROWSE) ;; *) die "unknown desk $desk (desks: ROUTE DECIDE AUTH WATCH LEARN BROWSE)" ;; esac
+case $desk in ROUTE|DECIDE|AUTH|WATCH|LEARN|BROWSE|LISTEN|OUTBOX) ;; *) die "unknown desk $desk (desks: ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX)" ;; esac
 case $timeout in ''|*[!0-9]*) die "--timeout takes whole seconds" ;; esac
 case $poll in ''|*[!0-9.]*) die "--poll takes seconds" ;; esac
 role=$(printf '%s' "$desk" | tr A-Z a-z)

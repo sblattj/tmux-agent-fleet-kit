@@ -266,7 +266,7 @@ t "the log holds no message text" bash -c '! grep -qF "zebra-quartz" "$1"' _ "$L
 t "the approvals log holds no message text" bash -c '! grep -qF "zebra-quartz" "$1"' _ "$FLEET_STATE/outbox/approvals.jsonl"
 t "control: the body file does hold the text (the grep can see it)" grep -qF "zebra-quartz" "$FLEET_STATE/outbox/bodies/m1.md"
 
-# ---- (12) fleet desks: OUTBOX is opt-in, and sits under DECIDE once named
+# ---- (12) fleet desks: OUTBOX is opt-in, and takes the right column of deskC once named (issue #208)
 out=$("$FLEET" desks status 2>&1)
 t "desks status: no OUTBOX line while it is opt-in and never launched" bash -c '! printf "%s\n" "$1" | grep -q "^OUTBOX"' _ "$out"
 t "control: desks status lists BROWSE" bash -c 'printf "%s\n" "$1" | grep -q "^BROWSE"' _ "$out"
@@ -275,7 +275,7 @@ eq "desks up --dry-run exits 0" 0 "$rc"
 t "a plain desks up leaves OUTBOX down (opt-in)" has "$out" "OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down"
 t "a plain desks up launches no OUTBOX lane" hasnot "$out" "--role outbox"
 out=$("$FLEET" desks up --dry-run --no-proof --dir "$W" --only OUTBOX 2>&1)
-t "--only OUTBOX places it under DECIDE in deskA" has "$out" "window deskA: OUTBOX (below DECIDE)"
+t "--only OUTBOX places it in deskC, right column" has "$out" "window deskC: LISTEN over BROWSE (left) | OUTBOX (right)"
 out=$("$FLEET" desks up --dry-run --no-proof --dir "$W" --only outbox,decide,route 2>&1); rc=$?
 eq "--only accepts outbox in any case" 0 "$rc"
 printf 'desks = ["ROUTE", "DECIDE", "OUTBOX"]\n' > "$FLEET_CONFIG_DIR/roles.toml"
@@ -283,7 +283,7 @@ out=$("$FLEET" desks up --dry-run --no-proof --dir "$W" 2>&1)
 t "roles.toml desks naming OUTBOX brings it up" bash -c 'printf "%s" "$1" | grep -q -- "--role outbox"' _ "$out"
 rm -f "$FLEET_CONFIG_DIR/roles.toml"
 
-# live: stub claude desks; a default run, then --only OUTBOX under DECIDE with the 4-pane deskA layout
+# live: stub claude desks; a default run, then --only OUTBOX as deskC's right column (issue #208)
 cat > "$T/bin/claude" <<EOS
 #!/usr/bin/env bash
 printf '> '
@@ -303,12 +303,12 @@ t "still no OUTBOX roster row" bash -c '! jq -e "has(\"OUTBOX\")" "$1"' _ "$R"
 out=$("$FLEET" desks up --no-proof --dir "$W" --only OUTBOX 2>&1); rc=$?
 eq "desks up --only OUTBOX exits 0" 0 "$rc"
 eq "OUTBOX runs as role outbox" outbox "$(jq -r .OUTBOX.role "$R")"
-eq "OUTBOX opens in DECIDE's window" "$(pv DECIDE '#{window_id}')" "$(pv OUTBOX '#{window_id}')"
-eq "OUTBOX shares DECIDE's column" "$(pv DECIDE '#{pane_left}')" "$(pv OUTBOX '#{pane_left}')"
-t "OUTBOX sits below DECIDE" test "$(pv OUTBOX '#{pane_top}')" -gt "$(pv DECIDE '#{pane_top}')"
-t "deskA got the four-pane layout" has "$out" "OK deskA layout: AUTH over ROUTE | DECIDE over OUTBOX"
+eq "OUTBOX opens in LISTEN's window (deskC)" "$(pv LISTEN '#{window_id}')" "$(pv OUTBOX '#{window_id}')"
+t "control: OUTBOX is not in DECIDE's window" test "$(pv DECIDE '#{window_id}')" != "$(pv OUTBOX '#{window_id}')"
+t "OUTBOX sits right of LISTEN, full height" bash -c 'test "$1" -gt "$2" && test "$3" = 0 && test "$4" = "$5"' _ "$(pv OUTBOX '#{pane_left}')" "$(pv LISTEN '#{pane_left}')" "$(pv OUTBOX '#{pane_top}')" "$(pv OUTBOX '#{pane_height}')" "$(pv OUTBOX '#{window_height}')"
+t "deskC got its layout line" has "$out" "OK deskC layout: LISTEN over BROWSE | OUTBOX"
 eq "the OUTBOX pane is tagged @fleet-desk outbox" outbox "$(tm show-options -pqv -t "$(pane OUTBOX)" @fleet-desk)"
-t "the final line names OUTBOX" has "$out" "/ OUTBOX=$(pane OUTBOX)"
+t "the final line names OUTBOX" has "$out" " | OUTBOX=$(pane OUTBOX)"
 out=$("$FLEET" desks status 2>&1)
 t "desks status shows OUTBOX live" bash -c 'printf "%s\n" "$1" | grep "^OUTBOX" | grep -q live' _ "$out"
 

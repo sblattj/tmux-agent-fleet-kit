@@ -1,6 +1,6 @@
-"""fleet watch live-nudge (issue #134): a resumed WATCH is told to arm the live-call watch, and a new live transcript
-file reaches WATCH's inbox and wakes it, without a Monitor. Runs the module the way the hook and its tmux window do
-(subprocesses), against a temp FLEET_STATE and a fake tmux; never the real fleet, WATCH or recordings dir."""
+"""fleet watch live-nudge (issue #134; LISTEN's since #208): a resumed LISTEN is told to arm the live-call watch, and
+a new live transcript file reaches LISTEN's inbox and wakes it, without a Monitor. Runs the module the way the hook and its tmux window do
+(subprocesses), against a temp FLEET_STATE and a fake tmux; never the real fleet, LISTEN or recordings dir."""
 import json
 import os
 import shutil
@@ -43,8 +43,8 @@ class TestLiveNudge(unittest.TestCase):
                         PATH=self.bin + os.pathsep + os.environ.get("PATH", ""))
         self.env.pop("FLEET_LIVE_TO", None)
         with open(os.path.join(self.state, "roster.json"), "w") as f:
-            json.dump({"WATCH": {"name": "WATCH", "cli": "claude", "mode": "desk", "pane": "%5", "status": "live",
-                                 "session_id": "u-watch", "port": None}}, f)
+            json.dump({"LISTEN": {"name": "LISTEN", "cli": "claude", "mode": "desk", "pane": "%5", "status": "live",
+                                 "session_id": "u-listen", "port": None}}, f)
         self.panes("%1\n%5\n")
         open(self.tmux + ".nobg", "w").close()
 
@@ -62,7 +62,7 @@ class TestLiveNudge(unittest.TestCase):
         return p.stdout
 
     def inbox(self):
-        p = os.path.join(self.state, "inbox", "WATCH.jsonl")
+        p = os.path.join(self.state, "inbox", "LISTEN.jsonl")
         if not os.path.exists(p):
             return []
         with open(p) as f:
@@ -80,19 +80,19 @@ class TestLiveNudge(unittest.TestCase):
     def tmux_calls(self):
         return calls(self.tmux) if os.path.exists(self.tmux + ".argv") else []
 
-    def test_simulated_resume_then_new_live_file_wakes_watch(self):
-        # 1. the resume: WATCH's SessionStart hook prints the arm text and starts the watcher window
+    def test_simulated_resume_then_new_live_file_wakes_listen(self):
+        # 1. the resume: LISTEN's SessionStart hook prints the arm text and starts the watcher window
         out = json.loads(self.nudge("hook", stdin=json.dumps({"hook_event_name": "SessionStart", "source": "resume"})))
         ctx = out["hookSpecificOutput"]
         self.assertEqual(ctx["hookEventName"], "SessionStart")
-        self.assertIn("WATCH session resume: arm the live-call watch now", ctx["additionalContext"])
+        self.assertIn("LISTEN session resume: arm the live-call watch now", ctx["additionalContext"])
         self.assertIn("started in tmux session fleet-bg (pane %77)", ctx["additionalContext"])
         nw = [c for c in self.tmux_calls() if "new-session" in c or "new-window" in c]
         self.assertEqual(len(nw), 1)
         self.assertEqual(nw[0][2:9], ["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "fleet-bg"],
                          "its own session, never a window of the fleet session")
         self.assertTrue(nw[0][-1].endswith("fleet_live_nudge.py run"), nw[0][-1])
-        # control: nothing in WATCH's inbox yet, no keys typed
+        # control: nothing in LISTEN's inbox yet, no keys typed
         self.assertEqual(self.inbox(), [])
         self.assertEqual(keys(self.tmux), [])
         # 2. a call starts: a new live transcript appears; one watcher pass (what the window runs)
@@ -103,7 +103,7 @@ class TestLiveNudge(unittest.TestCase):
         self.assertEqual(lines[0]["from"], "live-nudge")
         self.assertTrue(lines[0]["text"].startswith("LIVE-CALL new live transcript: %s (call started" % path), lines[0]["text"])
         typed = [c for c in keys(self.tmux) if "%5" in c]
-        self.assertTrue(typed, "WATCH was not woken: %r" % keys(self.tmux))
+        self.assertTrue(typed, "LISTEN was not woken: %r" % keys(self.tmux))
         self.assertEqual(calls(self.fleet) if os.path.exists(self.fleet + ".argv") else [], [], "no reopen")
         # 3. the same file again: announced once
         self.nudge("run", "--once")
@@ -112,7 +112,7 @@ class TestLiveNudge(unittest.TestCase):
     def test_hook_on_startup_names_the_fresh_transcript_and_does_not_double_start(self):
         path = self.new_live("call-a.jsonl")
         out = json.loads(self.nudge("hook", stdin='{"source":"startup"}'))["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("WATCH session startup", out)
+        self.assertIn("LISTEN session startup", out)
         self.assertIn("Newest live transcript: %s." % path, out)
 
     def test_old_file_is_not_announced(self):
@@ -120,13 +120,13 @@ class TestLiveNudge(unittest.TestCase):
         self.nudge("run", "--once")
         self.assertEqual(self.inbox(), [])
 
-    def test_stopped_watch_keeps_the_file_pending_and_is_never_reopened(self):
-        self.panes("%1\n")  # WATCH's pane is gone: fleet stop during an account swap
+    def test_stopped_listen_keeps_the_file_pending_and_is_never_reopened(self):
+        self.panes("%1\n")  # LISTEN's pane is gone: fleet stop during an account swap
         path = self.new_live("call-b.jsonl")
         self.nudge("run", "--once")
-        self.assertEqual(self.inbox(), [], "nothing delivered while WATCH is down")
-        self.assertFalse(os.path.exists(self.fleet + ".argv"), "the watcher must not reopen WATCH")
-        self.panes("%1\n%5\n")  # WATCH is back (desks up --resume)
+        self.assertEqual(self.inbox(), [], "nothing delivered while LISTEN is down")
+        self.assertFalse(os.path.exists(self.fleet + ".argv"), "the watcher must not reopen LISTEN")
+        self.panes("%1\n%5\n")  # LISTEN is back (desks up --resume)
         self.nudge("run", "--once")
         texts = [x["text"] for x in self.inbox()]
         self.assertEqual(len(texts), 1)
@@ -166,7 +166,7 @@ class TestLiveNudge(unittest.TestCase):
             os.utime(p, (t, t))
         return p
 
-    def test_new_file_reaches_watch_within_60s_in_the_normal_loop_issue_136(self):
+    def test_new_file_reaches_listen_within_60s_in_the_normal_loop_issue_136(self):
         proc = subprocess.Popen([sys.executable, NUDGE, "run", "--poll", "1"], env=self.env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
         try:
@@ -249,12 +249,12 @@ class TestLiveNudge(unittest.TestCase):
         self.assertEqual(len(texts), 1, texts)
         self.assertIn("for 0 min", texts[0])
 
-    def test_watch_role_guard_lets_watch_ack_and_tee_issue_136(self):
+    def test_listen_role_guard_lets_listen_ack_and_tee_issue_136(self):
         guard = os.path.join(ROOT, "lib", "fleet_role_guard.py")
         for tool in ("Bash", "Monitor"):
             for cmd in ("fleet watch live-nudge ack",
                         "whosaid live follow --agent --cursor-file /tmp/c | fleet watch live-nudge tee"):
-                out = subprocess.run([sys.executable, guard, "match", "watch", tool, cmd], stdout=subprocess.PIPE,
+                out = subprocess.run([sys.executable, guard, "match", "listen", tool, cmd], stdout=subprocess.PIPE,
                                      universal_newlines=True, timeout=30).stdout.strip()
                 self.assertEqual(out, "allow", (tool, cmd))
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""fleet-listen: the WATCH UI. A tmux pane that follows a live call or chat and routes what it hears.
+"""fleet-listen: the LISTEN UI (issue #208; the WATCH UI before it). A tmux pane that follows a live call or chat
+and routes what it hears.
 
-Python 3.8+ stdlib only. Contract in INTERFACES.md ("WATCH UI").
+Python 3.8+ stdlib only. Contract in INTERFACES.md ("LISTEN UI").
 
   fleet_listen.py [--source file|stdin|command|replay] [ARG] [--speakers "A,B"] [--config FILE]
                   [--speed N] [--poll SEC] [--title T] [--name NAME] [--page] [--port N]
@@ -92,7 +93,7 @@ def load_config(raw=None):
     c["probe"] = probe_hear.config(c.get("probe"))  # issue #86: a line naming a PR/ticket/build/repo -> PROBE-ASK
     c.setdefault("batchSec", 5)
     c.setdefault("title", "call")
-    c.setdefault("name", "WATCH")
+    c.setdefault("name", "LISTEN")
     return c
 
 
@@ -431,7 +432,7 @@ class Watcher:
 class Listener:
     def __init__(self, cfg, emit=None):
         self.cfg = cfg
-        self.name = cfg.get("name") or "WATCH"
+        self.name = cfg.get("name") or "LISTEN"
         self.speakers = list(cfg["speakers"])
         self.me = cfg.get("me") or ""
         self.emit = emit  # plain mode: callable(str)
@@ -656,7 +657,7 @@ class Listener:
             self.set_status("probe", "probe ask to %s failed: %s" % (self.cfg["route"]["asks"], e))
 
     def _probe_problem(self, text, speaker, clock, statement, candidates):
-        """Issue #144: one problem probe (WATCH registers it and sends ROUTE the PROBE-REQUEST); raises when refused."""
+        """Issue #144: one problem probe (LISTEN registers it and sends ROUTE the PROBE-REQUEST); raises when refused."""
         line = probe_hear.start_problem(text, speaker, clock, statement, candidates)
         self.probe_asks.append(line)
         return line
@@ -689,7 +690,7 @@ class Listener:
             opts = [o.strip() for o in (f.get("options") or "yes; no; not now").split(";") if o.strip()]
             r = f.get("rec")
             opts = [o + " (Recommended)" if r and o == r else o for o in opts]
-            q = "Heard on the call: %s asked \"%s\" (%s). WATCH reading, check before answering." % (
+            q = "Heard on the call: %s asked \"%s\" (%s). LISTEN reading, check before answering." % (
                 u["speaker"], quote, u["clock"] or "time unknown")
             try:
                 res = mesh.t_decision_open({"from": self.name, "question": q, "options": opts, "source": "listen"})
@@ -801,7 +802,7 @@ def render(lis, width, height, color=True, edit=None, paused_at=None, help_on=Fa
     row = lambda s: "|" + _fit(" " + s, w) + "|"  # noqa: E731
     with lis.lock:
         el = int(time.time() - lis.started)
-        title = " WATCH: %s " % lis.cfg["title"]
+        title = " LISTEN: %s " % lis.cfg["title"]
         clock = " %02d:%02d:%02d " % (el // 3600, (el % 3600) // 60, el % 60)
         out.append("+" + ("--" + title).ljust(w - len(clock), "-")[:w - len(clock)] + clock + "+")
         if edit is not None:
@@ -866,13 +867,13 @@ def render(lis, width, height, color=True, edit=None, paused_at=None, help_on=Fa
 
 # ---------------------------------------------------------------- explainer page (loopback only)
 
-PAGE_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>WATCH: %(title)s</title>
+PAGE_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>LISTEN: %(title)s</title>
 <style>body{font:15px/1.45 system-ui,sans-serif;margin:24px;max-width:980px;color:#1b1b1b}
 h1{font-size:20px}h2{font-size:15px;margin-top:22px;text-transform:uppercase;letter-spacing:.05em}
 .say li{background:#eef8f2;margin:4px 0;padding:6px 8px;border-radius:6px;list-style:none}
 .line{font-family:ui-monospace,monospace;font-size:13px;white-space:pre-wrap}.note{color:#666}
 button{margin:8px 0}</style></head><body>
-<h1>WATCH: %(title)s</h1>
+<h1>LISTEN: %(title)s</h1>
 <h2>SAY THIS</h2><ul class="say" id="say"></ul>
 <h2>What is being discussed</h2><ul id="exp"></ul>
 <h2>Calls and actions created</h2><ul id="routed"></ul>
@@ -1256,7 +1257,7 @@ def place_in_tmux(argv, right_of, name):
     """Open the listener as a tmux pane (right of a lane) or a window in the fleet session."""
     sess = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
     env = ["%s=%s" % (k, shlex.quote(os.environ[k])) for k in PASS_ENV if os.environ.get(k)]
-    env += ["FLEET_NAME=%s" % shlex.quote(name), "FLEET_ROLE=watch"]  # listener is now watch
+    env += ["FLEET_NAME=%s" % shlex.quote(name), "FLEET_ROLE=listen"]  # issue #208: the listener is the LISTEN desk
     cmd = "env %s %s %s %s --here" % (" ".join(env), shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)),
                                       " ".join(shlex.quote(a) for a in argv))
     if right_of:
@@ -1281,7 +1282,7 @@ def place_in_tmux(argv, right_of, name):
 
 def build_parser():
     ap = argparse.ArgumentParser(prog="fleet listen", allow_abbrev=False,
-                                 description="WATCH UI: follow a live call, route asks, actions and things to say.")
+                                 description="LISTEN UI: follow a live call, route asks, actions and things to say.")
     ap.add_argument("--source", choices=("file", "stdin", "command", "replay", "teams-transcript"))
     ap.add_argument("arg", nargs="?", help="path (file, replay), shell command (command), or for teams-transcript a "
                     "DevTools port or a command replacing %r" % TEAMS_TRANSCRIPT_RUN)
@@ -1290,7 +1291,7 @@ def build_parser():
     ap.add_argument("--speed", type=float, help="replay speed multiple (1 = real time, 0 = no delay)")
     ap.add_argument("--poll", type=float, default=1.0, help="file source poll seconds")
     ap.add_argument("--title")
-    ap.add_argument("--name", help="sender name on the mesh (default WATCH)")
+    ap.add_argument("--name", help="sender name on the mesh (default LISTEN)")
     ap.add_argument("--page", action="store_true", help="serve the explainer page on 127.0.0.1")
     ap.add_argument("--port", type=int, default=0, help="page port (default: a free one)")
     ap.add_argument("--pane-right-of", dest="right_of", help="open as a tmux pane right of this lane")
@@ -1330,7 +1331,7 @@ def main(argv):
         return place_in_tmux(argv, a.right_of, cfg["name"])
 
     if os.environ.get("TMUX_PANE") and not a.plain:  # fleet cleanup skips windows holding a desk pane
-        subprocess.run(mesh._tmux_argv("set-option", "-p", "-t", os.environ["TMUX_PANE"], "@fleet-desk", "watch"),
+        subprocess.run(mesh._tmux_argv("set-option", "-p", "-t", os.environ["TMUX_PANE"], "@fleet-desk", "listen"),
                        capture_output=True)
     q = queue.Queue()
     lis = Listener(cfg, emit=(lambda s: print(s, flush=True)) if a.plain else None)

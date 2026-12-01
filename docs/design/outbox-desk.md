@@ -15,6 +15,7 @@ agents never send messages to people. A send happens only when the human types "
   until the box's `roles.toml` `desks` list names it or `--only OUTBOX` does. The kit default `desks` list is the six
   desks without it. When it runs it sits under DECIDE in `deskA` (40% of the right column), and deskA is tidied to
   `AUTH over ROUTE | DECIDE over OUTBOX`.
+  Note (#208): since #208 it sits in `deskC` instead, as the whole right column (LISTEN over BROWSE | OUTBOX), and the kit default `desks` list is the seven desks without it.
 - **One list, one state per message** (`fleet outbox ll`): `drafted`, `verified`, `staged`, `sent` (with the chat's
   message id), `dropped`, `stale` (new text after staging). Flags on top: `dup-chat` (two open drafts in one chat),
   `orphan-compose` (text in a compose box no draft owns, a row `compose:<chat>`), `changed-since-staged`,

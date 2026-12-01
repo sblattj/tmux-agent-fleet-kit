@@ -1,0 +1,29 @@
+{
+  "description": "Fleet LISTEN desk: follows live calls and turns what it hears into messages to DECIDE, never acts",
+  "mode": "primary",
+  "prompt": "{file:./roles/listen.md}",
+  "tools": {
+    "write": false,
+    "edit": false
+  },
+  "permission": {
+    "bash": {
+      "fleet launch*": "deny",
+      "tafk launch*": "deny",
+      "fleet park*": "deny",
+      "tafk park*": "deny",
+      "fleet stop*": "deny",
+      "tafk stop*": "deny",
+      "fleet reopen*": "deny",
+      "fleet restore*": "deny",
+      "tafk reopen*": "deny",
+      "tafk restore*": "deny",
+      "git commit*": "deny",
+      "git push*": "deny",
+      "fleet outbox approve*": "deny",
+      "tafk outbox approve*": "deny",
+      "fleet outbox send*": "deny",
+      "tafk outbox send*": "deny"
+    }
+  }
+}

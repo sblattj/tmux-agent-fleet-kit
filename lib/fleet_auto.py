@@ -1,12 +1,15 @@
-"""fleet auto (issue #142): one switch for WATCH's and LEARN's automated work, on by default.
+"""fleet auto (issue #142): one switch for WATCH's, LEARN's and LISTEN's automated work, on by default.
 
-  fleet auto status [watch|learn|all] [--json]        each desk's state: `auto: on`, or
+  fleet auto status [watch|learn|listen|all] [--json]   each desk's state: `auto: on`, or
                                                       `auto: off (since 14:02, back on at 16:02)`
-  fleet auto off [watch|learn|all] [--for 2h] [--why TEXT]   stop the automated ticks; --for turns it back on by itself
-  fleet auto on  [watch|learn|all]                    back on now
+  fleet auto off [watch|learn|listen|all] [--for 2h] [--why TEXT]   stop the automated ticks; --for turns it back on by itself
+  fleet auto on  [watch|learn|listen|all]             back on now
 
 The desk defaults to all. What "off" stops:
-  watch: the scheduled `fleet watch run` loop, `fleet probe due --start`, the live-nudge watcher's timer nudges.
+  watch: the scheduled `fleet watch run` loop, `fleet probe due --start`.
+  listen (issue #208): the live-nudge watcher's timer nudges and problem probes heard on a live call. With no listen
+          entry of its own, LISTEN follows WATCH's entry, so a `fleet auto off watch` from before LISTEN still holds;
+          `fleet auto on listen` writes an explicit on that WATCH's entry no longer overrides.
   learn: `fleet learn sync` run on its own (LEARN's source mining) and WATCH's LEARN-ITEM hand-offs to LEARN.
 What it does not stop: explicit commands (`fleet watch run --once`, `fleet watch poll-now NAME`, `fleet probe start`,
 `fleet learn sync --force`), messages a lane sends by hand, and the desks themselves (they stay up and read their
@@ -31,7 +34,7 @@ if HERE not in sys.path:
 import fleet_mesh as mesh  # noqa: E402
 import fleet_stale as stale  # noqa: E402
 
-DESKS = ("watch", "learn")
+DESKS = ("watch", "learn", "listen")
 
 
 def now():
@@ -82,14 +85,17 @@ def _desks(which):
     if which == "all":
         return list(DESKS)
     if which not in DESKS:
-        raise ValueError("unknown desk %r (watch|learn|all)" % which)
+        raise ValueError("unknown desk %r (watch|learn|listen|all)" % which)
     return [which]
 
 
 def state(desk, at=None):
     """{"desk", "on", "since", "until", "by", "why", "text"} for one desk, at `at` (default now)."""
     at = at or now()
-    e = _read().get(desk)
+    d = _read()
+    e = d.get(desk)
+    if desk == "listen" and "listen" not in d:  # issue #208: LISTEN took the live-call half of WATCH's switch
+        e = d.get("watch")
     if not isinstance(e, dict):  # a hand-edited or wrong-shaped file fails open: automation stays on
         e = {}
     until = _parse(e.get("until"))
@@ -153,7 +159,9 @@ def set_auto(which, on, for_=None, why=None, by=None):
     d = _read()
     out = []
     for desk in _desks(which):
-        if on:
+        if on and desk == "listen":  # an explicit on, so a WATCH entry that is off no longer applies (#208)
+            d[desk] = {"on": True}
+        elif on:
             d.pop(desk, None)
         else:
             d[desk] = {"on": False, "since": _iso(at), "until": _iso(until) if until else None, "by": by,
@@ -183,7 +191,7 @@ def restore_entry(desk, prior, by=None, why=None):
     the key when prior is None. No expiry cleanup and no other key touched, so the file comes back byte-identical.
     Logs a {"kind": "auto"} row like set_auto. Returns the desk's state()."""
     if desk not in DESKS:
-        raise ValueError("unknown desk %r (watch|learn)" % desk)
+        raise ValueError("unknown desk %r (watch|learn|listen)" % desk)
     at = now()
     by = by or os.environ.get("FLEET_NAME") or "human"
     d = _read()

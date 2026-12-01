@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A new standing desk, LISTEN (role `listen`), in a new tmux window `deskC` at index 2: LISTEN top left over BROWSE (40%) | OUTBOX (the whole right column, only when opted in). `fleet desks up` starts it, `fleet desks status` has a LISTEN line with its auto state, `fleet desks restart LISTEN` works, and `fleet desks up --only LISTEN` is accepted. (#208)
+- `fleet auto on|off|status` takes `listen` as a third desk. With no `listen` entry in `auto.json`, LISTEN follows WATCH's entry, so an old `fleet auto off watch` keeps the live-call half off too. An explicit `fleet auto on listen` or `off listen` stands on its own. `fleet cost-mode on` turns listen off too and restores it after. (#208)
+- `fleet probe start --problem` as LISTEN with no live whosaid call prints `NO CALL: problem probes run only while a whosaid call is live` and exits 3. (#208)
+
+### Changed
+
+- The live-call duty moved from WATCH to LISTEN: the live-call Monitor, the live-nudge watcher (`fleet watch live-nudge ...`, command names unchanged; its target is now LISTEN and it is gated on `fleet auto` state of `listen`), `fleet probe hear`, `fleet listen` (the WATCH UI is now the LISTEN UI: default mesh name LISTEN, page title `LISTEN: <title>`), PROBE-ASK lines to DECIDE and problem probes. The `SessionStart` hook moved from `roles/watch.claude.json` to `roles/listen.claude.json`. (#208)
+- Problem probes: only LISTEN (or DECIDE, or the human) may start one; WATCH is refused. They run only while a whosaid call is live and only on accepted repos. A problem probe's `PROBE-REQUEST` to ROUTE is the one line LISTEN sends ROUTE. WATCH now never messages ROUTE and keeps feeds only (polls, repos, scheduled probes). (#208)
+- The default `desks` list in `roles.toml` is now `ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN`. OUTBOX stays opt-in. LISTEN's cost-mode `idle_park` is 15m like the other desks. (#208)
+- `fleet desks up` now builds three windows. `deskB` is WATCH | LEARN only (BROWSE left it), and lane windows open from index 3 instead of 2. The last line is `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N, deskC LISTEN=%N / BROWSE=%N`, plus ` | OUTBOX=%N` when OUTBOX is live. (#208)
+- A fleet from before deskC (BROWSE under LEARN in deskB, or OUTBOX under DECIDE in deskA) gets its live BROWSE and OUTBOX moved into deskC with tmux `join-pane` (or `break-pane`), keeping the same pane ids, and prints `OK BROWSE moved to deskC (pane %N, same id)` (same for OUTBOX). (#208)
+- Restart needed: LISTEN is new, so `fleet desks up` starts it. WATCH and every desk whose role text changed (ROUTE, DECIDE, LEARN, BROWSE) picks the new text up on `fleet desks restart`. New probe lanes read the new probe text on their own. Restart the live-nudge watcher window too, so it targets LISTEN. (#208)
+
 ## v0.49.3 (2026-12-01)
 
 ### Fixed

@@ -89,7 +89,7 @@ class TestRolesSettings(unittest.TestCase):
         self.assertEqual(self.get("wake", "watch"), ("", "kit"))
         self.assertEqual(self.get("cost_tag"), ("", "kit"))
         self.assertEqual(self.get("register_renew"), ("", "kit"))
-        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH WATCH LEARN BROWSE", "kit"))
+        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN", "kit"))
         p = self.run_("roles", "check")
         self.assertEqual(p.returncode, 0)
         self.assertIn("the kit defaults apply", p.stdout)

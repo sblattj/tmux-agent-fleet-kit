@@ -20,6 +20,8 @@ and the debug port. Role files: `roles/browse.*`. Verbs: `fleet browse` (lib/fle
 
 ## Layout
 
+Note (#208): since #208 BROWSE sits under LISTEN in window deskC, not under LEARN in deskB. The layout below is the original one.
+
 BROWSE sits under LEARN in window deskB, 40% of the right column:
 
 ```

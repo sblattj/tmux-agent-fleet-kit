@@ -23,7 +23,7 @@
 #   fleet show IMAGE [--text SUMMARY]                  draw an image in this pane: real image (Kitty placeholders) when every
 #                                                       viewer can see it, block art otherwise (mosh), always a text line;
 #                                                       FLEET_GFX=auto|kitty|symbols|text; never sets a tmux option (bin/fleet-show)
-#   fleet auto on|off|status [watch|learn|all] [--for D]   WATCH/LEARN automated ticks (lib/fleet_auto.py, #142)
+#   fleet auto on|off|status [watch|learn|listen|all] [--for D]   WATCH/LEARN/LISTEN automated ticks (lib/fleet_auto.py, #142)
 #   fleet roles show|get|check|path                     the box's per-role settings, roles.toml (lib/fleet_roles.py, #143)
 #   fleet cost-mode on|off|status [--json]              cost saving preset over roles.toml + WATCH/LEARN auto (lib/fleet_cost_mode.py, #147)
 #   fleet desks status   each desk live/down + WATCH/LEARN auto (any role)
@@ -114,7 +114,7 @@
 #                                 open as a pane on that side of NAME's pane instead of a new window
 #   --split-right-of NAME         same as --split right --of NAME
 #   --size PCT                    with a split: the new pane's share of NAME's pane, 1-99 percent
-#   --role route|decide|watch|learn|auth|browse|outbox|worker|probe
+#   --role route|decide|watch|learn|auth|browse|listen|outbox|worker|probe
 #                                 role context + deny list (default worker; desk mode defaults to decide)
 #                                 the old names orchestrator, desk and listener are refused in every mode (renamed route, decide, watch)
 #                                 except in resume mode, which fleet reopen uses for live pre-desks lanes;
@@ -206,7 +206,7 @@ rules_scope() {
   printf '%s' "${s:-global}"
 }
 tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
-LANE_MIN_INDEX=2 # tmux window indexes 0 and 1 are kept for deskA and deskB (bin/fleet-desks)
+LANE_MIN_INDEX=3 # tmux window indexes 0, 1 and 2 are kept for deskA, deskB and deskC (bin/fleet-desks, #208)
 lane_index() { # the first window index from LANE_MIN_INDEX that no window in $SESSION uses
   tm list-windows -t "=$SESSION" -F '#{window_index}' 2>/dev/null |
     awk -v m="$LANE_MIN_INDEX" '{u[$1]=1} END {i=m; while (i in u) i++; print i}'
@@ -419,7 +419,7 @@ cmd_launch() {
     desk) die "role desk is renamed decide (--role decide)" ;;
     listener) die "role listener is renamed watch (--role watch)" ;;
   esac
-  case $role in route|decide|watch|learn|auth|browse|outbox|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|outbox|worker|probe)" ;; esac
+  case $role in route|decide|watch|learn|auth|browse|listen|outbox|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|listen|outbox|worker|probe)" ;; esac
   if [ "$role" = probe ]; then # fail closed: a probe lane must drop Bash and writes (docs/design/four-desks.md 2.5)
     local why
     why=$(python3 "$ROOT/lib/fleet_probe.py" can-host "$cli" 2>&1) || die "role probe refused on --cli $cli: ${why#NO }"
@@ -745,7 +745,7 @@ cmd_launch() {
     claude)
       exports="export $SKIPVAR=1 FLEET_MESH=$(printf '%q' "$ROOT/lib/fleet_mesh.py")"  # role hooks: mirror SendMessage, add skill add-ons (#82)
       # issue #5: a standing desk never hands its session to a background job on exit (that job would keep the name)
-      case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth|*:browse|*:outbox) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1" ;; esac
+      case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth|*:browse|*:listen|*:outbox) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1" ;; esac
       # issue #147: cost mode drops the Artifact tool's schema (about 12-16k tokens a session). Here, before the --env
       # lines, so --env CLAUDE_CODE_DISABLE_ARTIFACT=0 opts a lane back in; never in launch.json, so a reopen after
       # the mode is off goes without it. Mode off: not exported.
@@ -907,7 +907,7 @@ EOF
     pane=$PANE
   else
     local idx try=0 rc
-    while :; do # windows 0 and 1 are deskA and deskB (fleet desks up): a lane takes the first free index from 2
+    while :; do # windows 0, 1 and 2 are deskA, deskB and deskC (fleet desks up): a lane takes the first free index from 3
       idx=$(lane_index)
       rc=0; tm_new_pane new-window -d -P -F '#{pane_id}' -t "=$SESSION:$idx" -n "$name" -c "$dir" "bash $q_sh" || rc=$?
       [ "$rc" != 0 ] || { pane=$PANE; break; }

@@ -118,13 +118,13 @@ class TestPreset(Base):
             self.assertEqual(self.get("wake", r), ("event", "cost-mode"), r)
         self.assertEqual(self.get("wake", "auth"), ("expiry", "cost-mode"))
         self.assertEqual(self.get("wake", "worker"), ("", "kit"))
-        for r in ("auth", "watch", "learn", "browse"):
+        for r in ("auth", "watch", "learn", "browse", "listen"):
             self.assertEqual(self.get("idle_park", r), ("15m", "cost-mode"), r)
         for r in ("route", "decide", "worker"):
             self.assertEqual(self.get("idle_park", r), ("off", "kit"), r)
         # untouched by the preset
         self.assertEqual(self.get("cost_tag", "route"), ("", "kit"))
-        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH WATCH LEARN BROWSE", "kit"))
+        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN", "kit"))
         self.assertEqual(self.get("register_renew"), ("", "kit"))
         # the model preset is Claude only
         self.assertEqual(self.get("model", "route", "--cli", "codex"), ("", "kit"))
@@ -352,7 +352,9 @@ class TestOffRestores(Base):
         self.ok(self.fleet("auto", "on", "watch", now=T1, extra={"FLEET_NAME": "ROUTE"}))
         self.ok(self.fleet("auto", "off", "learn", "--why", "widget audit", now=T1, extra={"FLEET_NAME": "ROUTE"}))
         manual = self.auto_dict()
+        self.assertEqual(manual["listen"]["by"], "cost-mode")  # #208: LISTEN was not flipped by hand
         p = self.ok(self.fleet("cost-mode", "off", now=T1))
+        manual.pop("listen")  # so cost-mode off restores it (no entry before), and keeps the hand flips
         self.assertEqual(self.auto_dict(), manual)
         self.assertNotEqual(self.auto_dict()["learn"], before_learn)
         self.assertIn("WATCH auto kept", p.stdout)
@@ -407,7 +409,7 @@ class TestOffRestores(Base):
         self.ok(self.fleet("cost-mode", "on", extra={"FLEET_NAME": "ROUTE"}))
         st = self.cost_state()
         self.assertEqual((st["on"], st["since"], st["by"]), (True, T0, "ROUTE"))
-        self.assertEqual(st["autoPrior"], {"watch": None, "learn": None})
+        self.assertEqual(st["autoPrior"], {"watch": None, "learn": None, "listen": None})
 
 
 class TestStatus(Base):
@@ -588,7 +590,11 @@ class TestCompat(Base):
             for extra in ([], ["--source"]):
                 a = self.py(old, *(c + extra))
                 b = self.py(ROLES_PY, *(c + extra))
-                self.assertEqual((a.returncode, a.stdout, a.stderr), (b.returncode, b.stdout, b.stderr), c + extra)
+                want = a.stdout
+                if c[:2] == ["get", "desks"]:  # issue #208: the one intended change, LISTEN joins the default desks
+                    self.assertIn("BROWSE", want, c + extra)
+                    want = want.replace("BROWSE", "BROWSE LISTEN", 1)
+                self.assertEqual((a.returncode, want, a.stderr), (b.returncode, b.stdout, b.stderr), c + extra)
 
     @unittest.skipUnless(os.path.exists(SYS_PY), "no /usr/bin/python3")
     def test_runs_on_system_python(self):
