@@ -19,8 +19,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Manager, Url};
@@ -52,36 +53,124 @@ struct Note {
     body: String,
 }
 
-fn kit_root() -> PathBuf {
-    std::env::var("FLEET_KIT_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(env!("FLEET_KIT_ROOT_BUILD")))
+const NO_KIT: &str = "can't find the fleet kit; set FLEET_KIT_ROOT or put fleet on PATH";
+const LOGIN_WAIT: Duration = Duration::from_secs(5);
+
+/// A directory is the kit when it holds lib/fleet_ui.py.
+fn is_kit(dir: &Path) -> bool {
+    dir.join("lib").join("fleet_ui.py").is_file()
+}
+
+/// Where the kit is, first hit wins:
+///   1. $FLEET_KIT_ROOT, as given
+///   2. the checkout this binary was built from (baked in by build.rs), only if it is still a kit; a release built
+///      in CI and launched from Finder has a baked path that does not exist on this machine
+///   3. `fleet` on a login-shell PATH, resolved through symlinks: <kit>/bin/fleet -> <kit>
+///   4. the path in ~/.config/fleet/kit-root, if that file exists
+/// `login_fleet` runs only when 1 and 2 miss: it starts a login shell.
+fn resolve_kit_root(
+    env: Option<String>,
+    baked: &Path,
+    login_fleet: &dyn Fn() -> Option<PathBuf>,
+    config_file: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(e) = env.filter(|e| !e.trim().is_empty()) {
+        return Some(PathBuf::from(e));
+    }
+    if is_kit(baked) {
+        return Some(baked.to_path_buf());
+    }
+    let from_path = login_fleet()
+        .and_then(|f| std::fs::canonicalize(f).ok())
+        .and_then(|f| f.parent()?.parent().map(Path::to_path_buf))
+        .filter(|d| is_kit(d));
+    if from_path.is_some() {
+        return from_path;
+    }
+    let text = std::fs::read_to_string(config_file?).ok()?;
+    let line = text.lines().next()?.trim();
+    let dir = match (line.strip_prefix("~/"), home()) {
+        (Some(rest), Some(h)) => h.join(rest),
+        _ => PathBuf::from(line),
+    };
+    Some(dir).filter(|d| is_kit(d))
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
+}
+
+/// `$SHELL -lc 'command -v fleet'`: an app started from Finder or the Dock does not get the PATH a terminal has.
+/// Bounded: a login shell that hangs is killed after 5 s.
+fn login_shell_fleet() -> Option<PathBuf> {
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+    let mut child = Command::new(shell)
+        .args(["-lc", "command -v fleet"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < LOGIN_WAIT => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let line = String::from_utf8_lossy(&out.stdout).lines().last()?.trim().to_string();
+    Some(PathBuf::from(line)).filter(|p| p.is_absolute())
+}
+
+/// The kit root, looked up once per run (step 3 starts a shell).
+fn kit_root() -> Result<&'static Path, String> {
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        resolve_kit_root(
+            std::env::var("FLEET_KIT_ROOT").ok(),
+            Path::new(env!("FLEET_KIT_ROOT_BUILD")),
+            &login_shell_fleet,
+            home().map(|h| h.join(".config").join("fleet").join("kit-root")),
+        )
+    })
+    .as_deref()
+    .ok_or_else(|| NO_KIT.to_string())
 }
 
 fn script(name: &str) -> PathBuf {
-    kit_root().join("lib").join(name)
+    match kit_root() {
+        Ok(root) => root.join("lib").join(name),
+        Err(_) => PathBuf::from(name),
+    }
 }
 
 /// `python3 lib/<name> <args>`, with a PATH a GUI app can find python3 and tmux on. FLEET_ROLE is dropped:
 /// the app is the human, and the hub and every `fleet app` verb refuse any FLEET_ROLE.
-fn kit_cmd(name: &str, args: &[&str]) -> Command {
+fn kit_cmd(name: &str, args: &[&str]) -> Result<Command, String> {
+    let root = kit_root()?;
     let path = match std::env::var("PATH") {
         Ok(p) if !p.is_empty() => format!("{}:{}", PATH, p),
         _ => PATH.to_string(),
     };
     let mut c = Command::new("python3");
-    c.arg(script(name)).args(args).env("PATH", path).env_remove("FLEET_ROLE");
-    c
+    c.arg(root.join("lib").join(name)).args(args).env("PATH", path).env_remove("FLEET_ROLE");
+    Ok(c)
 }
 
 /// One `fleet ui` verb (lib/fleet_ui.py): `url` or `serve`.
-fn fleet_ui(args: &[&str]) -> Command {
+fn fleet_ui(args: &[&str]) -> Result<Command, String> {
     kit_cmd("fleet_ui.py", args)
 }
 
 /// One `fleet app` verb (lib/fleet_app.py) and its stdout.
 fn fleet_app(args: &[&str]) -> Result<String, String> {
-    let out = kit_cmd("fleet_app.py", args)
+    let out = kit_cmd("fleet_app.py", args)?
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("can't run {}: {}", script("fleet_app.py").display(), e))?;
@@ -94,7 +183,7 @@ fn fleet_app(args: &[&str]) -> Result<String, String> {
 
 /// The hub URL (with ?t=TOKEN) when the hub answers, else None.
 fn hub_url() -> Option<String> {
-    let out = fleet_ui(&["url", "--json"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let out = fleet_ui(&["url", "--json"]).ok()?.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -121,7 +210,7 @@ fn find_or_start() -> Result<String, String> {
     if let Some(u) = hub_url() {
         return Ok(u);
     }
-    let mut child = fleet_ui(&["serve"])
+    let mut child = fleet_ui(&["serve"])?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -148,10 +237,10 @@ fn find_or_start() -> Result<String, String> {
     ))
 }
 
-fn show_error(app: &AppHandle, text: &str) {
+fn show_error(app: &AppHandle, title: &str, text: &str) {
     if let Some(w) = app.get_webview_window("main") {
-        let arg = serde_json::to_string(text).unwrap_or_else(|_| "\"error\"".into());
-        let _ = w.eval(&format!("window.fleetUiError && window.fleetUiError({})", arg));
+        let js = |t: &str| serde_json::to_string(t).unwrap_or_else(|_| "\"error\"".into());
+        let _ = w.eval(&format!("window.fleetUiError && window.fleetUiError({}, {})", js(text), js(title)));
     }
 }
 
@@ -166,10 +255,16 @@ fn navigate(app: &AppHandle, url: Url) -> Result<(), String> {
 /// starting the hub can take seconds.
 fn open_hub(app: AppHandle) {
     std::thread::spawn(move || {
+        if let Err(e) = kit_root() {
+            eprintln!("fleet ui: {}", e);
+            let text = format!("{} (or write the kit path into ~/.config/fleet/kit-root)", NO_KIT);
+            show_error(&app, "Can't find the fleet kit.", &text);
+            return;
+        }
         let res = find_or_start().and_then(|hub| app_url(&hub)).and_then(|url| navigate(&app, url));
         if let Err(e) = res {
             eprintln!("fleet ui: {}", e);
-            show_error(&app, &e);
+            show_error(&app, "The fleet hub did not answer.", &e);
         }
     });
 }
@@ -313,7 +408,99 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_url, tab_key_js, Desk, Note};
+    use super::{app_url, resolve_kit_root, tab_key_js, Desk, Note, NO_KIT};
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+
+    /// A fresh scratch dir per test (no tempfile crate).
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fleet-ui-kit-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// <dir>/lib/fleet_ui.py and <dir>/bin/fleet, so <dir> is a kit.
+    fn make_kit(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("lib").join("fleet_ui.py"), "").unwrap();
+        std::fs::write(dir.join("bin").join("fleet"), "").unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn none() -> Option<PathBuf> {
+        None
+    }
+
+    #[test]
+    fn kit_env_wins_over_everything() {
+        let d = scratch("env");
+        let baked = make_kit(&d.join("baked"));
+        let calls = Cell::new(0);
+        let login = || {
+            calls.set(calls.get() + 1);
+            None
+        };
+        let got = resolve_kit_root(Some("/somewhere/kit".into()), &baked, &login, None);
+        assert_eq!(got, Some(PathBuf::from("/somewhere/kit")));
+        assert_eq!(calls.get(), 0);
+        // an empty FLEET_KIT_ROOT counts as unset
+        assert_eq!(resolve_kit_root(Some("".into()), &baked, &none, None), Some(baked));
+    }
+
+    #[test]
+    fn kit_baked_path_only_if_it_exists() {
+        let d = scratch("baked");
+        let baked = make_kit(&d.join("baked"));
+        let calls = Cell::new(0);
+        let login = || {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert_eq!(resolve_kit_root(None, &baked, &login, None), Some(baked));
+        assert_eq!(calls.get(), 0, "a good baked path never starts a login shell");
+        assert_eq!(resolve_kit_root(None, &d.join("ci-runner-checkout"), &none, None), None);
+    }
+
+    #[test]
+    fn kit_from_fleet_on_the_login_path() {
+        let d = scratch("login");
+        let kit = make_kit(&d.join("kit"));
+        std::fs::create_dir_all(d.join("local-bin")).unwrap();
+        let link = d.join("local-bin").join("fleet");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(kit.join("bin").join("fleet"), &link).unwrap();
+        #[cfg(not(unix))]
+        let link = kit.join("bin").join("fleet");
+        let cfg = d.join("kit-root");
+        std::fs::write(&cfg, d.join("other").display().to_string()).unwrap();
+        let login = || Some(link.clone());
+        let got = resolve_kit_root(None, &d.join("missing"), &login, Some(cfg));
+        assert_eq!(got, Some(kit), "realpath of the symlink, then bin/..");
+        // a `fleet` that is not inside a kit falls through
+        let stray = d.join("local-bin").join("stray");
+        std::fs::write(&stray, "").unwrap();
+        assert_eq!(resolve_kit_root(None, &d.join("missing"), &|| Some(stray.clone()), None), None);
+    }
+
+    #[test]
+    fn kit_from_the_config_file_last() {
+        let d = scratch("cfg");
+        let kit = make_kit(&d.join("kit"));
+        let cfg = d.join("kit-root");
+        std::fs::write(&cfg, format!("{}\n", kit.display())).unwrap();
+        assert_eq!(resolve_kit_root(None, &d.join("missing"), &none, Some(cfg.clone())), Some(kit));
+        // a config file naming a non-kit, or no config file, finds nothing
+        std::fs::write(&cfg, d.join("nope").display().to_string()).unwrap();
+        assert_eq!(resolve_kit_root(None, &d.join("missing"), &none, Some(cfg)), None);
+        assert_eq!(resolve_kit_root(None, &d.join("missing"), &none, Some(d.join("absent"))), None);
+    }
+
+    #[test]
+    fn no_kit_message() {
+        assert_eq!(NO_KIT, "can't find the fleet kit; set FLEET_KIT_ROOT or put fleet on PATH");
+    }
 
     #[test]
     fn app_url_keeps_origin_and_token() {
