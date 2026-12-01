@@ -61,7 +61,7 @@ tree() { # pid -> it and every descendant
 panepids() { local p pp; for p in "$@"; do pp=$(tm display-message -p -t "$(pane "$p")" '#{pane_pid}' 2>/dev/null) && [ -n "$pp" ] && tree "$pp"; done; }
 goalfix() { # sid state(active|achieved): a claude transcript whose goal is in that state
   local f=$FLEET_CLAUDE_HOME/projects/slug/$1.jsonl
-  printf '{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"role":"user","content":"Goal set: work the goal file"}}\n' > "$f"
+  printf '{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"role":"user","content":"<local-command-stdout>Goal set: work the goal file</local-command-stdout>"}}\n' > "$f"
   [ "$2" != achieved ] || printf '{"type":"attachment","timestamp":"2026-11-30T10:05:00Z","attachment":{"type":"goal_status","met":true}}\n' >> "$f"
 }
 waitgone() { local i; for i in $(seq 1 50); do tm list-panes -a -F '#{pane_id}' | grep -qx "$1" || return 0; sleep 0.2; done; return 1; }
