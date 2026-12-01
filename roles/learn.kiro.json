@@ -85,6 +85,34 @@
           "git push*"
         ],
         "effect": "deny"
+      },
+      {
+        "capability": "shell",
+        "match": [
+          "fleet outbox approve*"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "shell",
+        "match": [
+          "tafk outbox approve*"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "shell",
+        "match": [
+          "fleet outbox send*"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "shell",
+        "match": [
+          "tafk outbox send*"
+        ],
+        "effect": "deny"
       }
     ]
   }

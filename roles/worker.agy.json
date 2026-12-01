@@ -10,7 +10,11 @@
       "command(fleet reopen)",
       "command(fleet restore)",
       "command(tafk reopen)",
-      "command(tafk restore)"
+      "command(tafk restore)",
+      "command(fleet outbox approve)",
+      "command(tafk outbox approve)",
+      "command(fleet outbox send)",
+      "command(tafk outbox send)"
     ]
   }
 }

@@ -4,6 +4,10 @@
     "Write",
     "NotebookEdit",
     "Bash(git commit:*)",
-    "Bash(git push:*)"
+    "Bash(git push:*)",
+    "Bash(fleet outbox approve:*)",
+    "Bash(tafk outbox approve:*)",
+    "Bash(fleet outbox send:*)",
+    "Bash(tafk outbox send:*)"
   ]
 }

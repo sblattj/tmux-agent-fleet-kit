@@ -13,7 +13,11 @@
       "command(tafk restore)",
       "write_file(*)",
       "command(git commit)",
-      "command(git push)"
+      "command(git push)",
+      "command(fleet outbox approve)",
+      "command(tafk outbox approve)",
+      "command(fleet outbox send)",
+      "command(tafk outbox send)"
     ]
   }
 }
