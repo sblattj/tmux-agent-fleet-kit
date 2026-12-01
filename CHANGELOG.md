@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.47.13 (2026-12-01)
+
+### Fixed
+
+- `test/test_launch_env.sh` no longer fails its `FLEET_NO_CA_ENV=1` case on a machine whose login shell exports a CA variable at startup (a zsh `~/.zshenv`, say). tmux runs the window script through its `default-shell`, so the lane can get a CA variable fleet never wrote. The case now asserts what the flag governs: the window script exports no CA variable, none of the test's own CA values reach the lane, and (control) the same launch without the flag does export them. The test also unsets the CA variables before its first launch starts the private tmux server. Product code is unchanged: `FLEET_NO_CA_ENV=1` already turned the export off as documented. No desk needs a restart for the fix. (#215)
+
 ## v0.47.12 (2026-12-01)
 
 ### Fixed
