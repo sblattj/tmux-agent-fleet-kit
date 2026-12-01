@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.48.2 (2026-12-01)
+
+### Fixed
+
+- A launch no longer takes another process's pid for a Claude lane. The launch proof found the lane's process with a machine-wide `pgrep -f "-n NAME .*SID" | head -1`. A second process with the same lane name and session id in its argv could be taken for the lane: a parallel test run, a second fleet, or an orphan from an earlier launch. The env check or the resume registration wait then failed on the wrong pid. The proof now takes a match only from the lane pane's own process tree. Under parallel load `test/test_fleet.sh` failed this way in 17 of 20 runs; with the fix it passes 20 of 20.
+  - `test/test_fleet.sh` adds a decoy regression check and closes each lane's pane once its checks are done, so it holds fewer ptys at once.
+  - No desk needs a restart; the next launch uses the fix. (#187)
+
 ## v0.48.1 (2026-12-01)
 
 ### Fixed
