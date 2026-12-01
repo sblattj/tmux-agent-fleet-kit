@@ -12,7 +12,7 @@ Umbrella issue: #124. API contract: [api-v1.md](api-v1.md).
 | Q339 calls | Open DECIDE calls render as cards with one button per option, (rec) marked. A click types the short answer (`339a`) into DECIDE's pane. A text box takes free-form answers. Never write the decisions log directly. |
 | Q340 home | A `ui/` folder in the kit, opened with `fleet ui`, built with bun + Tauri 2. Public repo rules apply: issue first, no AI trailers, `test/test_privacy.sh` green. |
 | Q341 controls | The UI never launches, parks or stops lanes. Each lane tab has a "tell ROUTE" box. |
-| Q342 platform | The server is the existing hub, `fleet ui serve`. It runs next to tmux (Mac, Linux, WSL2). The Tauri app is a thin client on any OS, built from `app/desk-ui`. A browser client comes free. |
+| Q342 platform | The server is the existing hub, `fleet ui serve`. It runs next to tmux (Mac, Linux, WSL2). The Tauri app is a thin client on any OS, in `ui/src-tauri` (it replaced `app/desk-ui`). A browser client comes free. |
 | Q343 repo | One repo, the kit. The app has its own release line on `ui-v*` tags, with CI builds for Mac, Windows and Linux. The hub stays in the kit's `v0.x` releases. |
 
 ## Architecture
