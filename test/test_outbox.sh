@@ -130,10 +130,10 @@ t "#175: the fake send command never ran" test ! -e "$T/sent.log"
 out=$(env -u FLEET_ROLE CODEX_SESSION_ID=se-1 "$FLEET" outbox approve m1 --words "send it" 2>&1); rc=$?
 eq "#175: empty role inside codex (CODEX_SESSION_ID) cannot approve (exit 1)" 1 "$rc"
 t "#175: approve names the codex session too" has "$out" "inside a codex session (se-1)"
-out=$(env -u FLEET_ROLE CODEX_THREAD_ID= "$FLEET" outbox approve nosuch --words "send it" 2>&1)
+out=$(env -u FLEET_ROLE CODEX_THREAD_ID= python3 "$HERE/fleet_as.py" human -- "$FLEET" outbox approve nosuch --words "send it" 2>&1)
 t "#175 control: an empty CODEX_THREAD_ID is no codex session (no codex refusal)" bash -c '! printf %s "$1" | grep -qF "inside a codex session"' _ "$out"
 t "#175 control: the human's own shell passes the role check (no role refusal)" bash -c '! printf %s "$1" | grep -qE "only OUTBOX or the human|inside a codex session"' _ "$out"
-out=$(env CODEX_THREAD_ID=th-2 FLEET_ROLE=outbox "$FLEET" outbox approve nosuch --words "send it" 2>&1)
+out=$(env CODEX_THREAD_ID=th-2 FLEET_ROLE=outbox as_outbox "$FLEET" outbox approve nosuch --words "send it" 2>&1)
 t "#175 control: OUTBOX on codex env passes the role check (its role is set)" bash -c '! printf %s "$1" | grep -qE "only OUTBOX or the human|inside a codex session"' _ "$out"
 printf '%s, edited twice\n' "$SECRET" > "$T/m1c.txt"
 ob add m1 --chat alex --text-file "$T/m1c.txt" >/dev/null; ob verify m1 >/dev/null
