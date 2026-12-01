@@ -191,6 +191,13 @@ that is able to do any of those; changing a DECIDE rule or a deny list. **Not a 
 4. Passes fyi items to ROUTE (mesh only, not a write) and logs every alone action as a `decisions-log.jsonl` row with
    `decidedBy: "decide:probe"`, `human: false`.
 
+**Problem probes from WATCH (#144).** A line on a live call that states a problem but names no PR, ticket or repo
+(a timeout, a slowdown, a regression, a failure, an unknown cause) starts one read-only problem probe across
+`probe.problemRepos`, then `aliases.default`. WATCH's `fleet probe hear` registers it and sends ROUTE its
+`PROBE-REQUEST`, the only line WATCH ever sends ROUTE; the same caps, dedup and secret filter as PROBE-ASK hold, and
+WATCH auto off stops it. The probe reports up to three solutions; DECIDE shows them as `fix 1..N` (quotes, cost as the
+downside), no and nuke. A fix pick forwards exactly one `TASK ... by human:<Qn>`; no and nuke forward none.
+
 **How read-only is enforced, not trusted.** Today's roles use deny lists (`roles/listener.claude.json`: Edit, Write,
 `Bash(git commit:*)`, ...). A deny list cannot make Bash read-only (`python3 -c`, `gh api -X POST` and `tee` all
 write), so the `probe` role uses three layers:

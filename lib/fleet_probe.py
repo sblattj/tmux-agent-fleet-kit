@@ -901,7 +901,8 @@ def start_problem(candidates, statement, text, speaker="", clock="", cli="claude
         raise ValueError("cli %s can't host a probe lane: %s" % (cli, why))
     import fleet_probe_hear as H
     statement = " ".join((statement or "").split())[:200]
-    heard = {"text": " ".join((text or "").split())[:300], "speaker": speaker or "?", "clock": clock or "?"}
+    one = lambda v, n: " ".join(str(v or "").replace('"', "'").split())[:n]  # noqa: E731 - one line, no quotes
+    heard = {"text": one(text, 300), "speaker": one(speaker, 60) or "?", "clock": one(clock, 20) or "?"}
     t = iso()
     holder = {}
 

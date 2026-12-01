@@ -12,7 +12,10 @@
 #   fleet probe report --id ID --found|--nothing [--summary S] [--quote Q]...   close a probe
 #   fleet probe git-log|git-show|git-diff|git-blame|gh-get|ci-status|read --id ID ...   the read verbs
 #   whosaid live follow --agent | fleet probe hear [--config F] [--plain]   WATCH: a call line naming a PR, ticket,
-#                                              build or repo sends DECIDE one PROBE-ASK (per target per call, capped)
+#                                              build or repo sends DECIDE one PROBE-ASK (per target per call, capped);
+#                                              a problem line with no target sends ROUTE one problem PROBE-REQUEST (#144)
+#   fleet probe start <repo>... --problem TEXT [--heard L --speaker S --clock C]   WATCH/DECIDE: queue a problem probe
+#   fleet probe report ... --solutions JSON    up to 3 {fix, quotes, cost}: DECIDE's call shows fix 1..N, no, nuke
 #   fleet probe tokens <id> | snapshot | check | can-host <cli> | launch-check <id> | serve
 # ---
 set -euo pipefail
