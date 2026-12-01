@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Tests for issue #165: `fleet outbox approve|send` must not trust FLEET_ROLE from the env. Unsetting it (`env -u`) or
+# forging it (FLEET_ROLE=outbox) from a lane is refused; the caller is read from its process ancestry (roster lane
+# pids, each ancestor's launch env) and from the fleet's tmux server. Every caller runs under a real, detached parent
+# (test/fleet_as.py), so the result doesn't depend on whether a fleet lane runs this suite. Temp FLEET_STATE,
+# FLEET_CONFIG_DIR and tmux socket; the send command is a fake script that writes a local file.
+# OUTBOX_TEST_FLEET: run against an older tree for a red run. Exit 1 on any FAIL.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+FLEET=${OUTBOX_TEST_FLEET:-$HERE/../bin/fleet}
+T=$(mktemp -d "${TMPDIR:-/tmp}/obtrust.XXXXXX")
+SOCK=obtrust-$$
+export FLEET_TMUX_SOCKET=$SOCK
+export FLEET_TMUX_SESSION=obt
+export FLEET_STATE=$T/state
+export FLEET_CONFIG_DIR=$T/config
+export FLEET_SIDE_WATCH_SPAWN=0
+unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_OUTBOX_CONFIG FLEET_ROLES_FILE FLEET_COST_MODE
+mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$T/bin" "$T/stub"
+. "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap processes that outlive the tmux server
+cleanup() { tmux -L "$SOCK" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "${T:?}"; }
+trap cleanup EXIT
+
+FAILS=0
+t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi; }
+eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
+has() { printf '%s' "$1" | grep -qF -- "$2"; }
+as() { local mode=$1; shift; python3 "$HERE/fleet_as.py" "$mode" -- "$@"; }
+sent() { [ -f "$T/sent.log" ] && wc -l < "$T/sent.log" | tr -d ' ' || echo 0; }
+
+ctl=$(FAILS=0; eq "inner" a b; echo "inner_fails=$FAILS")
+t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
+
+cat > "$T/bin/fake-send" <<EOS
+#!/usr/bin/env bash
+# fake chat: records the call locally; never talks to any chat app
+printf '%s\n' "\$*" >> "$T/sent.log"
+echo '{"messageId": "mid-1"}'
+EOS
+chmod +x "$T/bin/fake-send"
+printf '{"send": {"enabled": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' "$T/bin/fake-send" \
+  > "$FLEET_CONFIG_DIR/outbox.json"
+for m in m1 m2 m3 m4 m5 m6 m7 m8 m9; do
+  printf 'note %s for the chat\n' "$m" > "$T/$m.txt"
+  "$FLEET" outbox add "$m" --chat "chat-$m" --text-file "$T/$m.txt" >/dev/null 2>&1
+  "$FLEET" outbox verify "$m" >/dev/null 2>&1
+done
+napprovals() { cat "$FLEET_STATE"/outbox/approvals.jsonl 2>/dev/null | wc -l | tr -d ' '; }
+
+# ---- (1) a worker lane that unsets FLEET_ROLE is still that lane
+out=$(as lane:worker:W1 env -u FLEET_ROLE "$FLEET" outbox approve m1 --words "send it" 2>&1); rc=$?
+eq "worker lane + env -u FLEET_ROLE: approve refused (exit 1)" 1 "$rc"
+t "it names the lane it runs under" has "$out" "runs under lane W1"
+out=$(as lane:worker:W1 env -u FLEET_ROLE "$FLEET" outbox send m1 2>&1); rc=$?
+eq "worker lane + env -u FLEET_ROLE: send refused (exit 1)" 1 "$rc"
+
+# ---- (2) a worker lane that sets FLEET_ROLE=outbox is still that lane
+out=$(as lane:worker:W1 env FLEET_ROLE=outbox "$FLEET" outbox approve m4 --words "send it" 2>&1); rc=$?
+eq "worker lane + FLEET_ROLE=outbox: approve refused (exit 1)" 1 "$rc"
+out=$(as lane:worker:W1 env FLEET_ROLE=outbox FLEET_NAME=OUTBOX "$FLEET" outbox send m4 2>&1); rc=$?
+eq "worker lane + FLEET_ROLE=outbox: send refused (exit 1)" 1 "$rc"
+
+# ---- (3) each kind of evidence alone is enough to refuse
+out=$(as roster:worker:W2 "$FLEET" outbox approve m5 --words "send it" 2>&1); rc=$?
+eq "a roster worker pid above, no FLEET_ROLE anywhere: refused (exit 1)" 1 "$rc"
+out=$(as env:worker env -u FLEET_ROLE "$FLEET" outbox approve m6 --words "send it" 2>&1); rc=$?
+eq "an ancestor launched with FLEET_ROLE=worker, not in the roster: refused (exit 1)" 1 "$rc"
+t "it says an ancestor was launched with FLEET_ROLE=worker" has "$out" "launched with FLEET_ROLE=worker"
+out=$(FLEET_ROLE=outbox as human "$FLEET" outbox approve m7 --words "send it" 2>&1); rc=$?
+eq "FLEET_ROLE=outbox with no OUTBOX lane above: refused (exit 1)" 1 "$rc"
+
+# ---- (4) a PATH stub for ps can't empty the ancestry
+printf '#!/bin/sh\nexit 0\n' > "$T/stub/ps"; chmod +x "$T/stub/ps"
+out=$(as lane:worker:W1 env -u FLEET_ROLE PATH="$T/stub:$PATH" "$FLEET" outbox approve m8 --words "send it" 2>&1); rc=$?
+eq "worker lane + a stub ps first on PATH: refused (exit 1)" 1 "$rc"
+eq "no refused call wrote an approval" 0 "$(napprovals)"
+eq "no refused call ran the send command" 0 "$(sent)"
+
+# ---- (5) controls that must pass: the OUTBOX lane, and a shell with no fleet evidence (the human's)
+out=$(FLEET_ROLE=outbox FLEET_NAME=OUTBOX as lane:outbox:OUTBOX "$FLEET" outbox approve m1 --words "yes send m1" --by human 2>&1); rc=$?
+eq "control: the OUTBOX lane approves (exit 0)" 0 "$rc"
+out=$(FLEET_ROLE=outbox FLEET_NAME=OUTBOX as lane:outbox:OUTBOX "$FLEET" outbox send m1 2>&1); rc=$?
+eq "control: the OUTBOX lane sends (exit 0)" 0 "$rc"
+eq "control: the send command ran once" 1 "$(sent)"
+out=$(as human "$FLEET" outbox approve m2 --words "send m2" 2>&1); rc=$?
+eq "control: the human's shell approves (exit 0)" 0 "$rc"
+out=$(as lane:worker:W1 env -u FLEET_ROLE "$FLEET" outbox send m2 2>&1); rc=$?
+eq "a worker can't spend the human's approval (exit 1)" 1 "$rc"
+eq "the send command still ran only once" 1 "$(sent)"
+out=$(as human "$FLEET" outbox send m2 2>&1); rc=$?
+eq "control: the human's shell spends its approval (exit 0)" 0 "$rc"
+
+# ---- (6) a pane of the fleet's tmux server that is no lane is not the human's shell
+env -u FLEET_ROLE -u FLEET_NAME -u TMUX -u TMUX_PANE tmux -L "$SOCK" new-session -d -s obt -n lane1 "sleep 600"
+lane_pid=$(tmux -L "$SOCK" display-message -p -t obt:lane1 '#{pane_pid}')
+jq -n --argjson p "$lane_pid" '{lane1: {name: "lane1", role: "worker", pid: $p, cli: "test"}}' > "$FLEET_STATE/roster.json"
+pane_try() { # run approve m3 in a new pane, no FLEET_ROLE anywhere; print "rc output"
+  rm -f "$T/pane.out" "$T/pane.rc"
+  tmux -L "$SOCK" new-window -d -t obt: "env -u FLEET_ROLE '$FLEET' outbox approve m3 --words 'send m3' > '$T/pane.out' 2>&1; echo \$? > '$T/pane.rc'"
+  for _ in $(seq 1 100); do [ -s "$T/pane.rc" ] && break; sleep 0.2; done
+  printf '%s %s' "$(cat "$T/pane.rc" 2>/dev/null || echo timeout)" "$(cat "$T/pane.out" 2>/dev/null)"
+}
+out=$(pane_try)
+eq "an unknown pane in the fleet's tmux server: approve refused (exit 1)" 1 "${out%% *}"
+t "it says the pane is in the fleet's tmux server" has "$out" "pane of the fleet's tmux server"
+echo '{}' > "$FLEET_STATE/roster.json"
+out=$(pane_try)
+eq "control: the same pane in a tmux server with no live lane approves (exit 0)" 0 "${out%% *}"
+
+echo
+if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; else echo "$FAILS FAILED"; exit 1; fi

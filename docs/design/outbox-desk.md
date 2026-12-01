@@ -34,8 +34,12 @@ Sending is off unless every one of these holds; each refusal names the missing p
 
 1. `outbox.json` has `"send": {"enabled": true, ...}`, a literal JSON `true` (the string `"true"` stays off). No file
    means off.
-2. The caller is OUTBOX (`FLEET_ROLE=outbox`) or the human's own shell (no `FLEET_ROLE`). Workers, ROUTE and DECIDE
-   are refused for both `approve` and `send`.
+2. The caller is the OUTBOX lane or the human's own shell. Workers, ROUTE and DECIDE are refused for both `approve`
+   and `send`. The caller is read from its process ancestry, not from `FLEET_ROLE` (#165): the nearest live roster
+   lane pid above it names the lane and only roster role `outbox` passes; a `FLEET_ROLE` in any ancestor's launch env
+   (`ps -E`) only ever refuses, so `env -u FLEET_ROLE` and `FLEET_ROLE=outbox` from a lane both fail; a pane of the
+   fleet's tmux server (one that hosts a live roster lane) that is no lane is refused; the human's shell is a caller
+   with no such evidence. If `ps` fails the answer is no.
 3. An approval exists for this message: `fleet outbox approve ID --words "<the human's words>"`, recorded only from the
    human's own typed answer. The words must hold the word `send` (`resend`, `stage it` and the like are refused). The
    approval is bound to the message's current sha256 and is single use.
@@ -74,6 +78,9 @@ sending.
 
 ## Tests
 
+`test/test_outbox_role_trust.sh` (#165): `env -u FLEET_ROLE` and `FLEET_ROLE=outbox` from a worker lane, roster-only
+and env-only evidence, a stub `ps` on PATH and a non-lane pane of the fleet's tmux server are refused; OUTBOX and a
+shell with no fleet evidence pass. Callers run under real detached parents (`test/fleet_as.py`).
 `test/test_outbox.sh`: every state, the one-per-chat ASK, `ll`, the approval role and word checks, send off by default
 and for `"true"`, a stale approval after an edit, single use, a failed send spending its approval, sync in both formats,
 no body text in any log, and the desks wiring (opt-in in a dry run and on a private tmux server, `--only OUTBOX` under
@@ -82,8 +89,11 @@ DECIDE with the four-pane deskA). Every send command in it is a fake script writ
 ## Open questions
 
 - The approval is recorded by an agent (OUTBOX) from the human's typed words, the same trust model as DECIDE relaying
-  answers. A lane that unsets `FLEET_ROLE` passes the role check; the guard and the human's single-use, hash-bound
-  approval are the real fences.
+  answers. Since #165 a lane can't pass the role check by unsetting or forging `FLEET_ROLE`. What it still does not
+  catch (an accident guard, not a sandbox): a process that re-parents itself to launchd/init with a clean env (a
+  double fork or a detached tmux server started with `env -u FLEET_ROLE`), and a same-user process that edits
+  `roster.json` or the outbox files, or points `FLEET_STATE` at a forged state dir. The human's single-use,
+  hash-bound approval and the role guards stay the other fences.
 - Other roles' guard files do not deny `fleet outbox approve|send` yet; the role check in the command is the fence.
 - `replied-since-staged` and the staged hash need whosaid #250's list fields; until then they show only with the
   fleet format.
