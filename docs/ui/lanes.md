@@ -1,7 +1,8 @@
 # Fleet UI build lanes (#124)
 
 Rules for every lane:
-- Branch from `main` after the scaffold commit lands. Use worktree `~/.wt/tmux-agent-fleet-kit/<lane>` and branch
+- Branch from `origin/feature/fleet-ui-spec` (the scaffold, a098b65 or later). It lands on `main` after v0.29.0; then
+  rebase onto `main`. Use worktree `~/.wt/tmux-agent-fleet-kit/<lane>` and branch
   `feature/fleet-ui-<lane>`.
 - Read [fleet-ui-spec.md](fleet-ui-spec.md) and [api-v1.md](api-v1.md) first. The contract examples in
   `test/fixtures/ui/api/*.json` are binding. A contract change goes through fleet-ui-lead, never in a lane branch.
@@ -14,7 +15,7 @@ Rules for every lane:
 - The gate is your tests, plus `python3 -m unittest test.test_ui_app test.test_ui`, plus `bash test/test_privacy.sh`.
   Frontend lanes also run `cd ui && bun test && bun run build`.
 
-## Wave 1 (all parallel, start when the scaffold is on main)
+## Wave 1 (all parallel, start now from the scaffold branch)
 
 | Lane | Owns | Acceptance (on the fixture, all automated unless noted) |
 |---|---|---|
