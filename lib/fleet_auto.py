@@ -13,7 +13,7 @@ What it does not stop: explicit commands (`fleet watch run --once`, `fleet watch
 inboxes).
 
 State: $FLEET_STATE/auto.json {"watch": {"on": false, "since": ISO, "until": ISO|null, "by": NAME, "why": TEXT}, ...}.
-No file, or no entry for a desk, means on. A past `until` means on (read time; the next write drops the entry).
+No file, no entry for a desk, or an unreadable or wrong-shaped one means on (fail open). A past `until` means on (read time; the next write drops the entry).
 Every flip appends {"kind": "auto", "at", "by", "desk", "on", "until", "text"} to decisions-log.jsonl, so ROUTE sees it.
 Clock: $FLEET_AUTO_NOW (ISO) overrides now, for tests.
 """
@@ -33,9 +33,9 @@ DESKS = ("watch", "learn")
 
 
 def now():
-    v = os.environ.get("FLEET_AUTO_NOW")
+    v = _parse(os.environ.get("FLEET_AUTO_NOW"))
     if v:
-        return _parse(v)
+        return v
     return datetime.datetime.now(datetime.timezone.utc)
 
 
@@ -87,7 +87,9 @@ def _desks(which):
 def state(desk, at=None):
     """{"desk", "on", "since", "until", "by", "why", "text"} for one desk, at `at` (default now)."""
     at = at or now()
-    e = _read().get(desk) or {}
+    e = _read().get(desk)
+    if not isinstance(e, dict):  # a hand-edited or wrong-shaped file fails open: automation stays on
+        e = {}
     until = _parse(e.get("until"))
     off = e.get("on") is False and not (until and until <= at)
     st = {"desk": desk, "on": not off, "since": e.get("since") if off else None,
@@ -155,8 +157,10 @@ def set_auto(which, on, for_=None, why=None, by=None):
             d[desk] = {"on": False, "since": _iso(at), "until": _iso(until) if until else None, "by": by,
                        "why": why or None}
         out.append(desk)
-    for k in list(d):  # drop expired entries while we are writing anyway
-        if d[k].get("on") is False and _parse(d[k].get("until")) and _parse(d[k]["until"]) <= at:
+    for k in list(d):  # drop expired and wrong-shaped entries while we are writing anyway
+        if not isinstance(d[k], dict):
+            d.pop(k)
+        elif d[k].get("on") is False and _parse(d[k].get("until")) and _parse(d[k]["until"]) <= at:
             d.pop(k)
     _write(d)
     states = [state(x, at) for x in out]

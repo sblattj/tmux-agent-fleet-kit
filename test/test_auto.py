@@ -103,6 +103,18 @@ class TestAuto(unittest.TestCase):
             self.assertEqual(p.returncode, 2, (args, p.stdout, p.stderr))
         self.assertFalse(os.path.exists(os.path.join(self.state, "auto.json")))
 
+    def test_a_bad_file_or_clock_fails_open(self):
+        for doc in ('{"watch": false, "learn": "off"}', "[1, 2]", "not json"):
+            with open(os.path.join(self.state, "auto.json"), "w") as f:
+                f.write(doc)
+            st = self.status()
+            self.assertTrue(st["watch"]["on"], doc)
+            self.assertTrue(st["learn"]["on"], doc)
+        self.assertTrue(self.status(now="garbage")["watch"]["on"])
+        p = self.fleet("auto", "off", "learn")  # a write over a bad file still works
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(self.status()["learn"]["on"])
+
     def test_desks_status_shows_auto_and_a_lane_may_read_it(self):
         self.fleet("auto", "off", "watch", "--for", "2h")
         p = self.fleet("desks", "status", env={"FLEET_ROLE": "worker", "FLEET_NAME": "lane-a"})

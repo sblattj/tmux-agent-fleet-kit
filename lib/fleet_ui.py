@@ -147,7 +147,9 @@ def route_state(limit=ROUTE_LOG_ROWS):
                     continue
                 if isinstance(r, dict):
                     rows.append({"id": str(r.get("id") or ""), "at": str(r.get("at") or ""),
-                                 "asker": str(r.get("asker") or ""), "verbatim": str(r.get("verbatim") or ""),
+                                 "asker": str(r.get("asker") or r.get("by") or ""),
+                                 # a `fleet auto` flip (#142) has no verbatim: show its text
+                                 "verbatim": str(r.get("verbatim") or r.get("text") or ""),
                                  "by": str(r.get("by") or "")})
     except OSError:
         pass

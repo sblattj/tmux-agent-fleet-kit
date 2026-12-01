@@ -843,6 +843,13 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - Off stops: WATCH = the scheduled `fleet watch run` loop, `fleet probe due --start`, the live-nudge watcher's timer
   nudges; LEARN = `fleet learn sync` without `--force`, and WATCH's LEARN-ITEM hand-offs. Not stopped: `fleet watch run
   --once`, `fleet watch poll-now NAME`, `fleet probe start`, `fleet learn sync --force`, hand-sent messages, the desks.
+- Where it shows: `fleet watch status` (a `WATCH auto: ...` line; the pane's `a` key toggles WATCH), the watch and learn
+  snapshots (`"auto": state`), the LEARN quiz status line (`; LEARN auto: off (...)`, only while off), `fleet desks status`,
+  the ROUTE board's last-answers table (the row's `text`), and the pages: `GET|POST /api/v1/auto` on the hub (docs/ui/api-v1.md)
+  plus `GET|POST /watch/api/auto` and `/learn/api/auto` on the standalone servers, desk fixed to the page's own.
+- A malformed `auto.json`, a wrong-shaped entry or a bad `$FLEET_AUTO_NOW` reads as on (fail open). The gated loops
+  re-read the state each pass. `$FLEET_WATCH_MAX_LOOPS` bounds `fleet watch run`'s loop (tests). While WATCH is off the
+  live-nudge watcher marks nothing seen, so a call still under 15 minutes old gets its nudge once auto is back on.
 
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`
