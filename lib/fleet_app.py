@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""fleet app: the text side of Fleet Desk, the Mac app in app/desk-ui (Tauri v2).
+"""fleet app: the text side of the Fleet UI app in ui/src-tauri (Tauri 2), which took over Fleet Desk (#124).
 
-The app forks none of the desk pages. It runs these verbs and points its window at the live 127.0.0.1 page, so
-every app action has a pane command (Q698: the UI is a superset of the pane, the pane keeps the full text).
+The app bundles no client and forks none of the desk pages. It opens the hub's /app/ page (lib/fleet_ui.py), runs
+these verbs for its notifications and its Desks menu, and points its window at the live 127.0.0.1 page, so every
+app action has a pane command (Q698: the UI is a superset of the pane, the pane keeps the full text).
 Every desk is a tab of the one `fleet ui serve` hub (lib/fleet_ui.py, Q700): one address, one token.
 
   fleet app urls [--json]          each desk tab: its hub URL (token included) and whether the hub answers
@@ -11,8 +12,8 @@ Every desk is a tab of the one `fleet ui serve` hub (lib/fleet_ui.py, Q700): one
                                    new DECIDE calls and new lessons waiting, each one once (deduped in
                                    $FLEET_STATE/app-notified.json, so a restart or a second front end never re-fires)
   fleet app tunnel [HOST]          the one ssh -L command that brings the hub (every desk tab) to a phone, and the URLs
-  fleet app build                  build the unsigned local Fleet Desk.app (bunx @tauri-apps/cli, cargo)
-  fleet app open                   open the built app (in the background)
+  fleet app build                  build the unsigned local Fleet UI app: the same steps as `fleet ui build`
+  fleet app open                   open the built app (in the background); fails when it is not built
 
 Every verb is the human's: any FLEET_ROLE is refused (the URLs carry the page tokens). Python 3.8+ stdlib only.
 """
@@ -21,7 +22,7 @@ import datetime
 import fcntl
 import json
 import os
-import shutil
+import shlex
 import subprocess
 import sys
 import time
@@ -31,11 +32,13 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleet_mesh as mesh  # noqa: E402
+import fleet_ui  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-APP_DIR = os.path.join(ROOT, "app", "desk-ui")
+APP_DIR = os.path.join(ROOT, "ui", "src-tauri")
 
-# One row per entry in the app's Desks menu, in menu order. `tab` is the hub tab that shows it (a desk inside
+# One row per entry in the app's Desks menu (Cmd/Ctrl+Alt+<key>; Cmd/Ctrl+0..9 belong to the Fleet UI's own tabs),
+# in menu order. `tab` is the hub tab that shows it (a desk inside
 # another page, like Lesson, shares its tab); `pane` is the same thing in the pane.
 DESKS = [
     {"name": "decisions", "title": "Decisions", "server": "ui", "tab": "decide", "anchor": "", "key": "1",
@@ -55,14 +58,17 @@ SERVERS = {
 }
 # Q698 for the app: every app action and the pane verb that does the same.
 APP_ACTIONS = {
-    "Desks menu / home page Open": "fleet app urls, then the desk's own pane command",
-    "start missing desk servers": "fleet app serve",
+    "View menu Fleet UI (Cmd-0), the window at start": "fleet ui (the hub's /app/ page in a browser)",
+    "Desks menu": "fleet app urls, then the desk's own pane command",
+    "start the hub when it is not answering": "fleet app serve (or fleet ui serve)",
     "native notification": "fleet app notify",
-    "phone tunnel on the home page": "fleet app tunnel",
+    "phone tunnel": "fleet app tunnel",
 }
-# Every #[tauri::command] in app/desk-ui/src-tauri/src/main.rs and the `fleet app` verb it runs (test_app.py
-# checks main.rs against this, so an app-only command can't slip in).
-COMMANDS = {"desks": "urls|serve", "open_desk": "serve", "tunnel": "tunnel"}
+# Every #[tauri::command] in ui/src-tauri/src/main.rs and the `fleet app` verb it runs (test_app.py checks main.rs
+# against this, so an app-only command can't slip in). None: the hub page is remote and gets no IPC.
+COMMANDS = {}
+# The `fleet ui` verbs main.rs runs (lib/fleet_ui.py) to find or start the hub.
+UI_VERBS = ("url", "serve")
 VERBS = ("urls", "serve", "notify", "tunnel", "build", "open")
 SEEN_FILE = "app-notified.json"
 MAX_BURST = 4  # more new items than this in one poll become one summary notification
@@ -77,7 +83,7 @@ class NotHuman(PermissionError):
 def human_only(verb):
     role = os.environ.get("FLEET_ROLE") or ""
     if role:
-        raise NotHuman("role %s can't %s: Fleet Desk and its URLs are the human's" % (role, verb))
+        raise NotHuman("role %s can't %s: the Fleet UI app and its URLs are the human's" % (role, verb))
 
 
 def _now():
@@ -226,7 +232,7 @@ def candidates():
 def notify(dry_run=False):
     """The new items since the last call, each once: [{id, title, body}]. Calls key on the call id; lessons key on
     each lesson id (a topic notifies again only when it gets a lesson not notified before)."""
-    human_only("take Fleet Desk notifications")
+    human_only("take Fleet UI notifications")
     path = _state(SEEN_FILE)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd_ = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -250,7 +256,7 @@ def notify(dry_run=False):
                     notes.append({"id": cid, "title": title, "body": body})
         if len(notes) > MAX_BURST:
             calls = len([n for n in notes if n["id"].startswith("call:")])
-            notes = [{"id": "summary:%s" % _now(), "title": "Fleet Desk",
+            notes = [{"id": "summary:%s" % _now(), "title": "Fleet UI",
                       "body": "%d new call(s) for DECIDE, %d topic(s) with lessons waiting" % (
                           calls, len(notes) - calls)}]
         if mark and not dry_run:
@@ -283,37 +289,36 @@ def tunnel(host="<user>@<mac>"):
 
 
 def app_path():
-    target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(
-        os.path.expanduser("~"), ".cache", "fleet-desk", "target")
-    return os.path.join(target, "release", "bundle", "macos", "Fleet Desk.app")
+    """The built app: the path `fleet ui` opens (fleet_ui.app_path, target dir outside the repo), or None."""
+    return fleet_ui.app_path()
 
 
 def build():
-    """Unsigned local .app. The cargo target dir stays outside the repo (the privacy lint scans the whole tree)."""
-    bunx = shutil.which("bunx")
-    if not bunx:
-        raise RuntimeError("bunx not found: install Bun (https://bun.sh)")
-    env = dict(os.environ)
-    env.setdefault("CARGO_TARGET_DIR", os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-        app_path())))))
-    rc = subprocess.call([bunx, "@tauri-apps/cli@2", "build", "--bundles", "app"], cwd=APP_DIR, env=env)
-    if rc == 0:
-        print("OK built %s" % app_path())
-    return rc
+    """The unsigned local app, built exactly as `fleet ui build` builds it (bun install, bun run build, tauri build
+    in ui/, CARGO_TARGET_DIR defaulting to ~/.cache/fleet-ui/target)."""
+    try:
+        return fleet_ui.build_ui()
+    except ValueError as e:
+        raise RuntimeError(str(e))
 
 
 def open_app():
     p = app_path()
-    if not os.path.isdir(p):
-        raise RuntimeError("%s not built yet: fleet app build" % p)
-    return subprocess.call(["open", "-g", p])
+    if not p:
+        raise RuntimeError("the Fleet UI app is not built yet: fleet app build (or fleet ui build)")
+    opener = os.environ.get("FLEET_OPEN_CMD") or ("open -g" if sys.platform == "darwin" else "")
+    argv = (shlex.split(opener) + [p]) if (p.endswith(".app") and opener) else [p]
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    print("OK opened %s" % p)
+    return 0
 
 
 # ---------------------------------------------------------------- cli
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    p = argparse.ArgumentParser(prog="fleet app", description="Fleet Desk, the Mac app, from the pane")
+    p = argparse.ArgumentParser(prog="fleet app", description="the Fleet UI app (ui/src-tauri), from the pane")
     sub = p.add_subparsers(dest="verb")
     for v in ("urls", "serve"):
         sub.add_parser(v).add_argument("--json", action="store_true")
@@ -348,8 +353,10 @@ def main(argv=None):
         elif a.verb == "tunnel":
             print(tunnel(a.host))
         elif a.verb == "build":
+            human_only("build the Fleet UI app")
             return build()
         elif a.verb == "open":
+            human_only("open the Fleet UI app")
             return open_app()
     except PermissionError as e:
         sys.stderr.write("FAIL %s\n" % e)
