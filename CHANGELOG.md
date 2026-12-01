@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.44.0 (2026-12-01)
+
+### Added
+
+- OUTBOX, an opt-in standing desk under DECIDE that owns every message to people the fleet drafts, and `fleet outbox`. One list with one state per message (`drafted`, `verified`, `staged`, `sent` with its message id, `dropped`, `stale`), shown by `fleet outbox ll`, with flags for two open drafts in one chat, compose-box text no draft owns, text changed since staging and replies since staging. Lanes hand drafts over with `fleet outbox add` and a `peer_send`, not to DECIDE; wording and recipient questions stay DECIDE calls. A second open draft in one chat is refused with an `ASK` line (exit 3) until the caller picks `--join OLD` or `--separate`. `fleet outbox sync` reconciles against the chat app through an `outbox.json` adapter (fleet or whosaid format; `docs/outbox.example.json`). (#151)
+- Agents never send. Sending is off by default: a send needs `send.enabled: true` in `outbox.json`, the OUTBOX role or the human's own shell, and a single-use approval of the human's typed "send" for that one message (`fleet outbox approve ID --words ...`), bound to its current hash, so any edit voids it. The approval is spent before the send runs, a failed or unconfirmed send is never retried, and the approval file matches whosaid's `drafts send --approval-file`. The ledger and logs keep ids and hashes, never message text; bodies stay local with mode 600. (#151)
+- `fleet desks up` leaves OUTBOX down until `roles.toml` `desks` lists it or `--only OUTBOX` names it; then it splits under DECIDE and deskA is tidied to `AUTH over ROUTE | DECIDE over OUTBOX`. Role `outbox` has files for every CLI, and reopen, restore, `idle_park` and cost mode treat it as a desk. `test/test_outbox.sh` covers it with fake send commands only. Design: docs/design/outbox-desk.md. (#151)
+
 ## v0.43.0 (2026-12-01)
 
 ### Added
