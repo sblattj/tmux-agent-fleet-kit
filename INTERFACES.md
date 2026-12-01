@@ -1595,7 +1595,15 @@ fleet bootstrap ...                                                             
     alive with days left, gh accounts that fail to log in, and per `*DEPLOY_KEY*` Actions secret `ok`,
     `NO-DEPLOY-KEY` or `UNKNOWN`. Exit 1 on a dead, missing or wrong-account token or a `NO-DEPLOY-KEY`.
   - `keys git-host --host H --owner O [--json]` (anyone): the SSH, GPG and deploy keys a revoke of the token's grant
-    would delete (ids, titles, the matching secret name; never key material).
+    would delete (ids, titles, the matching secret name; never key material). A token that answers `GET /user` but
+    gets a 404/403 on `/user/keys` or `/user/gpg_keys` lacks a scope (`read:public_key`, `read:gpg_key`): the command
+    names the missing scope from `X-OAuth-Scopes` and how to add it: `gh auth refresh -h H -s ...` when O is the active
+    gh account, else the owner's `fleet-auth-githost confirm|mint` step with `--scopes` (gh refreshes only the active
+    account, and AUTH never switches it). A `WARN` line when the other lists still answer, `FAIL` and exit 1 when none
+    does; `--json` prints `{"error": {"result": "missing-scope", "missingScopes", "scopes", "httpCodes", "fix",
+    "reason"}}`. A failed list while the scopes are granted (5xx, timeout) is `unknown`. Only a 401 says the token does not
+    answer. A missing scope never starts a restore, rotate or revoke, and a key kind that can't be listed is never
+    counted as lost (#137).
   - Step contract: no shell, stdin closed, `GH_TOKEN` and friends removed, `FLEET_AUTH_STEP_SECS` (600); last stdout
     line is JSON (`whoami` -> `{"login"}`, `confirm`/`mint` -> `{"ok", "login"?, "expires"?, "reason"?}`); output
     shaped like a secret fails the step unread. A step never revokes. Rows: `token-check`, `token-renew`,

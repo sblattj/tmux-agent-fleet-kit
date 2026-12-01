@@ -36,7 +36,9 @@ if mode != "noverify":
     if os.path.exists(p):
         with open(p) as f:
             m = json.load(f)
-    m[tok] = {"login": owner, "expires": exp_h, "grant": grant}
+    sc = os.environ.get("FAKE_MINT_SCOPES")  # the minted token's X-OAuth-Scopes; unset = it names none
+    m[tok] = {"login": owner, "expires": exp_h, "grant": grant,
+              "scopes": [x.strip() for x in sc.split(",") if x.strip()] if sc is not None else None}
     with open(p, "w") as f:
         json.dump(m, f)
     with open(os.path.join(D, "minted.log"), "a") as f:

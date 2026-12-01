@@ -89,10 +89,26 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
         m = rj(os.path.join(d, "api.json"), {})
         path, _, query = self.path.partition("?")
         routes = rj(os.path.join(d, "routes.json"), {})
+        fail = rj(os.path.join(d, "fail_paths.json"), {}).get(path)  # {path: code}: that list answers code
+        if fail:
+            self.send_response(fail)
+            self.end_headers()
+            return
+        scopes = (m.get(tok) or {}).get("scopes")  # None: a token that names no scopes and may read every list
+        need = {"/user/keys": "public_key", "/user/gpg_keys": "gpg_key"}.get(path)
+        if tok in m and scopes is not None and need and not any(x.endswith(":" + need) for x in scopes):
+            self.send_response(404)  # as GitHub answers a list the token's scopes don't cover
+            self.send_header("X-OAuth-Scopes", ", ".join(scopes))
+            self.send_header("X-Accepted-OAuth-Scopes", "admin:%s, read:%s, write:%s" % (need, need, need))
+            self.end_headers()
+            self.wfile.write(b'{"message":"Not Found"}')
+            return
         if tok in m and m[tok]["login"] and path in routes:  # list endpoints for the key checks; one page
             body = routes[path] if "page=1" in query or "page=" not in query else (
                 {"total_count": 0, "secrets": []} if isinstance(routes[path], dict) else [])
             self.send_response(200)
+            if scopes is not None:
+                self.send_header("X-OAuth-Scopes", ", ".join(scopes))
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps(body).encode())
@@ -104,6 +120,8 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
             return
         body = json.dumps({"login": m[tok]["login"]}).encode()
         self.send_response(200)
+        if m[tok].get("scopes") is not None:
+            self.send_header("X-OAuth-Scopes", ", ".join(m[tok]["scopes"]))
         if m[tok].get("expires"):
             self.send_header("github-authentication-token-expiration", m[tok]["expires"])
         self.send_header("Content-Type", "application/json")
@@ -179,7 +197,7 @@ class GitHostCase(unittest.TestCase):
         with open(os.path.join(self.gh, "active", HOST), "w") as f:
             f.write(login)
 
-    def token(self, owner, alive=True, login=None, expires=None, prefix="ghp_", grant=None):
+    def token(self, owner, alive=True, login=None, expires=None, prefix="ghp_", grant=None, scopes=None):
         tok = "%s%s%s" % (prefix, owner, "Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0")[:40]
         tok = (tok + "x" * 40)[:40]
         self.tokens.append(tok)
@@ -188,7 +206,7 @@ class GitHostCase(unittest.TestCase):
         p = os.path.join(self.gh, "api.json")
         m = rj(p, {})
         if alive:
-            m[tok] = {"login": login or owner, "expires": expires, "grant": grant}
+            m[tok] = {"login": login or owner, "expires": expires, "grant": grant, "scopes": scopes}
         else:
             m.pop(tok, None)
         wj(p, m)
@@ -611,6 +629,92 @@ class GitHostCase(unittest.TestCase):
         self.token("alice", alive=False)
         rc, out = self.run_fa("keys", "git-host", "--owner", "alice")
         self.assertEqual(rc, 1, out)
+
+    def test_keys_on_an_alive_token_missing_the_key_scopes_names_the_scope_not_a_dead_token(self):
+        self.token("alice", scopes=["repo", "read:org", "gist"])  # GET /user 200, GET /user/keys 404
+        self.routes()
+        r = rj(os.path.join(self.gh, "routes.json"), {})
+        for k in [k for k in r if k.startswith("/repos/")]:
+            r.pop(k)  # no repo holds a *DEPLOY_KEY* secret, as in the field report
+        wj(os.path.join(self.gh, "routes.json"), r)
+        self.config(self.entry())
+        rc, out = self.run_fa("keys", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("does not answer", out)
+        self.assertIn("alive but lacks the read:public_key and read:gpg_key scopes", out)
+        # alice is not the active gh account (bob is): gh auth refresh would act on bob, so the fix is alice's own step
+        self.assertIn("fleet-auth-githost confirm|mint --host %s --owner alice --scopes 'repo read:org gist "
+                      "read:public_key read:gpg_key'" % HOST, out)  # what it has, plus what it lacks
+        self.assertIn("never runs gh auth switch", out)
+        self.assertNotIn("gh auth refresh -h", out)
+        self.assertIn("it has: repo, read:org, gist", out)
+        rc, out = self.run_fa("keys", "git-host", "--owner", "alice", "--json")
+        self.assertEqual(rc, 1, out)
+        err = json.loads(out)["error"]
+        self.assertEqual(err["result"], "missing-scope")
+        self.assertEqual(err["missingScopes"], ["read:public_key", "read:gpg_key"])
+        self.assertEqual(err["httpCodes"], {"gpg": 404, "ssh": 404})
+        self.assertEqual(self.steps(), [])  # nothing restored, rotated or revoked
+        self.assertEqual(self.decisions(), [])
+        self.assert_no_token_anywhere()
+
+    def test_keys_with_only_the_gpg_scope_lists_gpg_and_warns_about_ssh(self):
+        self.token("alice", scopes=["repo", "read:gpg_key"])
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("keys", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"gpg\s+22\s+ABCDEF0123456789")
+        self.assertIn("WARN alice on %s: ssh keys not listed: the token is alive but lacks the read:public_key scope"
+                      % HOST, out)
+        self.assertIn("--scopes 'repo read:gpg_key read:public_key'", out)
+
+    def test_keys_scope_fix_for_the_active_account_is_gh_auth_refresh(self):
+        self.active("alice")
+        self.token("alice", scopes=["repo", "read:org", "gist"])
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("keys", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 0, out)  # the deploy key list still answers
+        self.assertIn("WARN alice on %s: ssh and gpg keys not listed" % HOST, out)
+        self.assertIn("gh auth refresh -h %s -s read:public_key,read:gpg_key (AUTH runs it; alice is the active gh "
+                      "account" % HOST, out)
+
+    def test_keys_list_that_fails_with_the_scopes_granted_is_unknown_not_a_scope(self):
+        self.token("alice", scopes=["repo", "read:public_key", "read:gpg_key"])
+        self.routes()
+        r = rj(os.path.join(self.gh, "routes.json"), {})
+        for k in [k for k in r if k.startswith("/repos/")]:
+            r.pop(k)
+        wj(os.path.join(self.gh, "routes.json"), r)
+        wj(os.path.join(self.gh, "fail_paths.json"), {"/user/keys": 502, "/user/gpg_keys": 502})
+        self.config(self.entry())
+        rc, out = self.run_fa("keys", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("has the key scopes, but a key list did not answer (gpg HTTP 502, ssh HTTP 502)", out)
+        self.assertNotIn("lacks", out)
+        self.assertNotIn("does not answer, keys", out)
+
+    def test_keys_on_a_dead_token_still_says_it_does_not_answer(self):
+        self.token("alice", alive=False)  # every call a 401
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("keys", "git-host", "--owner", "alice")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL alice on %s: the token does not answer, keys can't be listed" % HOST, out)
+        self.assertNotIn("scope", out)
+
+    def test_a_key_kind_the_new_token_cannot_list_is_never_counted_as_lost(self):
+        self.token("alice", expires=utc_in(1))
+        self.routes()
+        self.config(self.entry())
+        rc, out = self.run_fa("renew", FAKE_MINT_SCOPES="repo, read:gpg_key")  # the new token can't list ssh keys
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([r["result"] for r in self.rows("token-keys")], ["listed"])  # no "lost" row
+        self.assertEqual(self.decisions(), [])
+        st = rj(os.path.join(self.st, "state", "auth", "git-hosts-state.json"), {})
+        self.assertIn("ssh:11", json.dumps(st))  # the unreadable kind keeps its baseline
+        self.assertIn("gpg:22", json.dumps(st))
 
     def test_renew_lists_keys_first_and_flags_keys_the_new_grant_dropped(self):
         self.token("alice", expires=utc_in(1))

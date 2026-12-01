@@ -330,12 +330,15 @@ def probe(e):
 
 # ---------------------------------------------------------------- keys a grant revoke would take with it
 
-def _pages(e, path, tok):
-    """Every item of a paged list endpoint, or None when it does not answer 200 (no scope, no admin, no answer)."""
+def _pages(e, path, tok, fail=None):
+    """Every item of a paged list endpoint, or None when it does not answer 200 (no scope, no admin, no answer).
+    fail, when given, gets the failing answer's code and granted scopes (X-OAuth-Scopes)."""
     out, page = [], 1
     while page <= 20:
-        code, body, _ = _get(e, "%s%sper_page=100&page=%d" % (path, "&" if "?" in path else "?", page), tok)
+        code, body, hdr = _get(e, "%s%sper_page=100&page=%d" % (path, "&" if "?" in path else "?", page), tok)
         if code != 200:
+            if fail is not None:
+                fail.update(code=code, scopes=_scopes(hdr))
             return None
         items = body.get("secrets") if isinstance(body, dict) else body
         if not isinstance(items, list):
@@ -398,24 +401,96 @@ def deploy_key_secrets(e, tok, repos=None):
     return rows
 
 
-def keys_at_risk(e, repos=None):
+# The scopes that let a token list each kind of key (any one of them is enough).
+KEY_SCOPES = {"ssh": ("read:public_key", "write:public_key", "admin:public_key"),
+              "gpg": ("read:gpg_key", "write:gpg_key", "admin:gpg_key")}
+
+
+def _scopes(hdr):
+    """The scopes X-OAuth-Scopes grants, or None when the header is absent (a fine-grained token, or no answer)."""
+    v = (hdr or {}).get("X-OAuth-Scopes") if hdr else None
+    if v is None:
+        return None
+    return [x.strip() for x in str(v).split(",") if x.strip()]
+
+
+def _unreadable_why(e, tok, fails):
+    """Why no key list answered: {result: dead | unknown | missing-scope, reason, missingScopes?, scopes?, fix?}.
+    Only a 401 is dead. A token that answers GET /user but not a key list lacks a scope: say which one and how to add
+    it; that is never a reason to restore, rotate or revoke."""
+    codes = [f.get("code") for f in fails.values() if f]
+    if 401 in codes:
+        return {"result": "dead", "reason": "HTTP 401 listing keys: the token does not answer"}
+    code, body, hdr = _get(e, "/user", tok)
+    if code == 401:
+        return {"result": "dead", "reason": "HTTP 401 from GET /user: the token does not answer"}
+    if code != 200:
+        return {"result": "unknown", "reason": "no answer from GET /user (%s)" % (
+            "HTTP %d" % code if code else body)}
+    granted = _scopes(hdr)
+    if granted is None:
+        granted = next((f.get("scopes") for f in fails.values() if f and f.get("scopes") is not None), None)
+    missing = [KEY_SCOPES[k][0] for k in ("ssh", "gpg") if fails.get(k)
+               and (granted is None or not set(KEY_SCOPES[k]) & set(granted))]
+    codes = {k: f.get("code") for k, f in sorted(fails.items()) if f}
+    if granted is not None and not missing:  # the scopes are there: a 5xx, a timeout or a rate limit, not a scope
+        return {"result": "unknown", "httpCodes": codes, "scopes": granted, "reason": "the token answers GET /user and "
+                "has the key scopes, but a key list did not answer (%s)" % ", ".join(
+                    "%s HTTP %s" % (k, c) for k, c in sorted(codes.items()))}
+    out = {"result": "missing-scope", "missingScopes": missing, "scopes": granted, "httpCodes": codes}
+    if granted is None:
+        out["reason"] = ("the token answers GET /user but not the key lists (%s), and names no scopes (a "
+                         "fine-grained token?): give it read access to SSH and GPG keys" % ", ".join(
+                             "%s HTTP %s" % (k, f.get("code")) for k, f in sorted(fails.items()) if f))
+        return out
+    want = ",".join(missing)
+    active = active_login(e["host"])
+    if active.lower() == e["owner"].lower():
+        out["fix"] = "gh auth refresh -h %s -s %s" % (e["host"], want)
+        how = "%s (AUTH runs it; %s is the active gh account on %s)" % (out["fix"], e["owner"], e["host"])
+    else:  # gh auth refresh only acts on the active account, and a lane never runs gh auth switch
+        sc = list(granted) + [x for x in missing if x not in granted]  # keep what it has, add what it lacks
+        out["fix"] = "fleet-auth-githost confirm|mint --host %s --owner %s --scopes '%s'" % (
+            e["host"], e["owner"], " ".join(sc))
+        how = ("the owner's browser or injector step with those scopes, %s plus the entry's own flags (AUTH runs it; "
+               "it stores the new token without moving the active account). gh auth refresh only refreshes the active "
+               "account, %s, and AUTH never runs gh auth switch" % (out["fix"], active))
+    out["reason"] = ("the token is alive but lacks the %s scope%s (it has: %s); add %s with: %s. Never a reason to "
+                     "restore, rotate or revoke" % (" and ".join(missing), "s" if len(missing) > 1 else "",
+                                                    ", ".join(granted) or "none", "them" if len(missing) > 1 else "it",
+                                                    how))
+    return out
+
+
+def keys_at_risk(e, repos=None, why=None):
     """The SSH keys, GPG keys and deploy keys (on repos with a *DEPLOY_KEY* secret) the token's account holds: what a
     revoke of the OAuth grant behind the token can delete with it. Ids, titles and names only, never key material.
-    None when the token does not answer."""
+    None when no list answers; why, when given, gets the reason (dead token, no answer, or a missing scope)."""
     tok = _read_token(e)
     if not tok:
+        if why is not None:
+            why.update(result="missing", reason="gh holds no token for %s on %s" % (e["owner"], e["host"]))
         return None
-    ssh = _pages(e, "/user/keys", tok)
-    gpg = _pages(e, "/user/gpg_keys", tok)
+    fails = {"ssh": {}, "gpg": {}}
+    ssh = _pages(e, "/user/keys", tok, fails["ssh"])
+    gpg = _pages(e, "/user/gpg_keys", tok, fails["gpg"])
     dep = deploy_key_secrets(e, tok, repos)
+    w = None
+    if ssh is None or gpg is None:
+        w = _unreadable_why(e, tok, {k: f for k, f in fails.items() if f})
     tok = None
     if ssh is None and gpg is None and not dep:
+        if why is not None:
+            why.update(w)
         return None
-    return {"ssh": [{"id": k.get("id"), "title": str(k.get("title") or "")[:80]} for k in ssh or []],
-            "gpg": [{"id": k.get("id"), "keyId": str(k.get("key_id") or "")[:40]} for k in gpg or []],
-            "deploy": [{"repo": d["repo"], "id": k["id"], "title": k["title"], "secret": d["secret"]}
-                       for d in dep for k in d["keys"]],
-            "secrets": dep, "unreadable": {"ssh": ssh is None, "gpg": gpg is None}}
+    out = {"ssh": [{"id": k.get("id"), "title": str(k.get("title") or "")[:80]} for k in ssh or []],
+           "gpg": [{"id": k.get("id"), "keyId": str(k.get("key_id") or "")[:40]} for k in gpg or []],
+           "deploy": [{"repo": d["repo"], "id": k["id"], "title": k["title"], "secret": d["secret"]}
+                      for d in dep for k in d["keys"]],
+           "secrets": dep, "unreadable": {"ssh": ssh is None, "gpg": gpg is None}}
+    if w:
+        out["unreadableWhy"] = w
+    return out
 
 
 def key_ids(k):
@@ -423,6 +498,18 @@ def key_ids(k):
         return set()
     return (set("ssh:%s" % x["id"] for x in k["ssh"]) | set("gpg:%s" % x["id"] for x in k["gpg"])
             | set("deploy:%s:%s" % (x["repo"], x["id"]) for x in k["deploy"]))
+
+
+def _blind(k):
+    return [kind for kind, u in ((k or {}).get("unreadable") or {}).items() if u]
+
+
+def baseline_ids(e, k):
+    """key_ids(k), keeping the last listing's ids for a kind that could not be listed this time (a missing scope must
+    not erase the baseline a later restore compares against)."""
+    old = set((read_state().get(_key(e)) or {}).get("keys") or [])
+    blind = _blind(k)
+    return key_ids(k) | set(x for x in old if x.split(":", 1)[0] in blind)
 
 
 def keys_summary(k):
@@ -739,10 +826,10 @@ def _keys_before(e, p, event):
         return set()
     k = keys_at_risk(e) if p["result"] == "alive" else None
     if k is not None:
-        _save_state(e, keys=sorted(key_ids(k)), keysAt=A.now_iso())
+        _save_state(e, keys=sorted(baseline_ids(e, k)), keysAt=A.now_iso())
         _log("token-keys", e, step="before", result="listed",
              note="revoking the grant behind this token also deletes the keys made through it; %s" % keys_summary(k))
-        return key_ids(k)
+        return set(read_state().get(_key(e), {}).get("keys") or [])
     return set((read_state().get(_key(e)) or {}).get("keys") or [])
 
 
@@ -754,8 +841,9 @@ def _keys_after(e, known, step, mode):
     k = keys_at_risk(e)
     if k is None:
         return []
-    _save_state(e, keys=sorted(key_ids(k)), keysAt=A.now_iso())
-    lost = sorted(known - key_ids(k))
+    _save_state(e, keys=sorted(baseline_ids(e, k)), keysAt=A.now_iso())
+    blind = _blind(k)  # a list that did not answer lost nothing
+    lost = sorted(x for x in known - key_ids(k) if x.split(":", 1)[0] not in blind)
     if not lost:
         return []
     _log("token-keys", e, step=step, result="lost", note="gone after the %s: %s" % (mode, ", ".join(lost)))
@@ -833,7 +921,7 @@ def doctor(keys=True):
         if keys and p["result"] == "alive":
             k = keys_at_risk(e)
             if k is not None:  # also the baseline a later restore compares against
-                _save_state(e, keys=sorted(key_ids(k)), keysAt=A.now_iso())
+                _save_state(e, keys=sorted(baseline_ids(e, k)), keysAt=A.now_iso())
                 row["deployKeys"] = k["secrets"]
             for d in row["deployKeys"]:
                 if d["match"] is None:

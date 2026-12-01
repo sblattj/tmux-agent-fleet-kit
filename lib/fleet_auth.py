@@ -1246,13 +1246,23 @@ def main(argv=None):
             return rc
         elif args.cmd == "keys":
             e = githost.find_entry(args.host, args.owner)
-            k = githost.keys_at_risk(e)
+            why = {}
+            k = githost.keys_at_risk(e, why=why)
             if args.json:
-                print(json.dumps(k, indent=2))
+                print(json.dumps(k if k is not None else {"error": why}, indent=2))
                 return 0 if k is not None else 1
             if k is None:
-                print("FAIL %s on %s: the token does not answer, keys can't be listed" % (args.owner, args.host))
+                if why.get("result") == "missing-scope":  # alive: never a reason to restore, rotate or revoke
+                    print("FAIL %s on %s: keys can't be listed: %s" % (args.owner, args.host, why["reason"]))
+                elif why.get("result") in ("unknown", "missing"):
+                    print("FAIL %s on %s: keys can't be listed: %s" % (args.owner, args.host, why["reason"]))
+                else:
+                    print("FAIL %s on %s: the token does not answer, keys can't be listed" % (args.owner, args.host))
                 return 1
+            if k.get("unreadableWhy"):
+                print("WARN %s on %s: %s keys not listed: %s" % (
+                    args.owner, args.host, " and ".join(x for x in ("ssh", "gpg") if k["unreadable"].get(x)),
+                    k["unreadableWhy"].get("reason")))
             print("keys a revoke of the grant behind %s's token on %s also deletes (if made through it):" % (
                 args.owner, args.host))
             for x in k["ssh"]:

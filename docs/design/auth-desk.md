@@ -122,7 +122,7 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
   `docs/git-hosts.example.json`. With no file, every account `gh auth status` knows is checked, steps 2 and 3 unset.
 - **The kit's own step for GitHub (#89):** `bin/fleet-auth-githost`, usable as both the browser and the injector
   step. Both mint through GitHub's OAuth device flow with gh's own public client id, so the token is a normal gh
-  token with the scopes asked for (`--scopes`, default `repo read:org gist workflow`).
+  token with the scopes asked for (`--scopes`, default `repo read:org gist workflow read:public_key read:gpg_key`; the last two let `fleet auth keys` list SSH and GPG keys, #137).
   - `whoami` reads the `user-login` meta of github.com in the human's CDP browser (`CDP_BASE`).
   - `confirm` approves a fresh device code in that browser: it types the code, clicks Continue, then Authorize. It
     fails with a reason when the browser is signed in as anyone else, or when GitHub asks to confirm the password.
@@ -170,7 +170,14 @@ one grant) and the deploy and SSH keys added through it. So:
 ### Keys a grant revoke deletes
 Revoking a GitHub CLI OAuth grant also deletes the SSH, GPG and deploy keys created through it. So:
 - `fleet auth keys git-host --host H --owner O [--json]` lists the SSH, GPG and deploy keys at risk (ids and titles
-  only, never key material).
+  only, never key material). Listing SSH keys needs `read:public_key` (or `write:`/`admin:public_key`), GPG keys
+  `read:gpg_key`. A token that answers `GET /user` but not a key list is alive and short of a scope: the command names
+  it (from `X-OAuth-Scopes`) and the fix AUTH runs: `gh auth refresh -h H -s read:public_key,read:gpg_key` when O is
+  the active gh account; otherwise the owner's browser or injector step (`fleet-auth-githost confirm|mint`) with the
+  scopes in `--scopes`, which stores the new token without moving the active account (gh refreshes only the active
+  account, and AUTH never runs `gh auth switch`). Only a 401 reads as "the token does not answer". A missing scope is never a reason to
+  restore, rotate or revoke (#137).
+- A key kind the token can't list keeps the last listing's ids in the baseline and is never reported `lost`.
 - `restore` and `renew` list the keys before a step runs (or use the last listing when the token is dead) and again
   after; any that are gone get a `token-keys` row (`lost`), a `WARN keys gone since the last listing: ...` line and one
   DECIDE call.

@@ -420,7 +420,7 @@ class StepCase(unittest.TestCase):
         self.hold("alice", "ghp_" + "0ldAl1c3T0k3nXXXXXXXXXXXXXXXXXXXXXXXXXX"[:36])
         tab = FakeTab(self.srv)
         r = S.device_flow(tab, HOST, "alice", S.DEFAULT_SCOPES)
-        self.assertEqual(r, {"ok": True, "login": "alice", "scopes": "repo,read:org,gist,workflow"})
+        self.assertEqual(r, {"ok": True, "login": "alice", "scopes": "repo,read:org,gist,workflow,read:public_key,read:gpg_key"})
         self.assertEqual("".join(tab.typed), USER_CODE.replace("-", ""), "the user code went into the page")
         self.assertEqual(tab.clicked, ["continue", "authorize github"])
         self.assertEqual(self.srv.scopes, S.DEFAULT_SCOPES)

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `fleet auth keys git-host` said "the token does not answer" for a live token that lacks the `read:public_key` and `read:gpg_key` scopes: `GET /user/keys` and `GET /user/gpg_keys` answer 404 without them, and any non-200 read as a dead token. It now tells a dead token (401) from a missing scope: it names the missing scope from `X-OAuth-Scopes` and how to add it (`gh auth refresh -h H -s ...` when the owner is the active gh account, else the owner's `fleet-auth-githost` step with `--scopes`, since gh refreshes only the active account), warns when only one list is unreadable, and `--json` gives the reason under `error`. Restore, renew and rotate no longer count keys of a kind the token can't list as lost, and keep their ids in the baseline. `bin/fleet-auth-githost` now asks for `read:public_key read:gpg_key` by default, so the tokens it mints can list keys. (#137)
+
 ## v0.36.0 (2026-12-01)
 
 A DECIDE call now has a default TTL and shows its age everywhere, and a pick that would post on a PR re-checks the PR first. `fleet decisions ll` lists every open call in one table.
