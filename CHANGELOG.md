@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.48.1 (2026-12-01)
+
+### Fixed
+
+- `test/test_feed.py` no longer flakes under parallel load. The poller writes status `ok` from the sessions list, before its first session read skips the backlog, and three tests added their "new" lines as soon as they saw `ok` (or after a fixed sleep). On a slow machine those lines landed before that read and were dropped as backlog. The tests now wait for the first read (the stub's served count, or the saved cursor for the real whosaid server). The batching test adds its lines during a long poll that began right after a flush, and `wait_for` defaults to a 30 s ceiling. Red on the old test: 5 of 20 parallel runs under load, and 2 of 3 targeted tests with the stub's first read delayed 1.5 s. Both pass now. Test-only change. (#188)
+
 ## v0.48.0 (2026-12-01)
 
 ### Added
