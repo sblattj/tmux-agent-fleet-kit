@@ -32,6 +32,9 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_AGY_BIN | `agy` | Antigravity CLI binary (tests point it at a stub) |
 | FLEET_WAKE_DEFER_MAX | `900` | seconds a deferred typed wake keeps retrying before it leaves a notice instead (see Typed wakes) |
 | FLEET_WAKE_BACKOFF | `2` | first retry gap of a deferred wake, in seconds; doubles, capped at 30 |
+| FLEET_WAKE_ECHO_WAIT | `2` | seconds a typed wake waits for its text to show in the box; still empty after that means in flight, and the text is never typed again (issue #150) |
+| FLEET_WAKE_INFLIGHT_MAX | `30` | seconds a pointer paste whose echo was never seen blocks another pointer paste into that pane (issue #150) |
+| FLEET_WAKE_SUBMIT_WAIT | `3` | seconds after Enter for the box to stop holding the pointer; after that the kit clears it, so no unsent text stays behind (issue #150) |
 | FLEET_WAKE_QUIET | `3` | a pane that got keys from an attached client this many seconds ago counts as busy; `0` turns the check off |
 | FLEET_NO_TYPE_ROLES | `decide` | roles (comma or space separated, roster `role`) whose pane never gets typed keys: native `SendMessage` or a tmux notice only (issue #34); empty allows typing everywhere |
 | FLEET_DECIDE_UNREAD_MIN | `10` | minutes an ask may sit unread in a no-type lane's inbox before `fleet tick` prints `WARN unread: ...` and ROUTE gets one `DECIDE-UNREAD` line (issue #119); fractions allowed |
@@ -543,6 +546,19 @@ pointer is never cleared (it may hold a human's keys). A box that holds nothing 
 earlier timeout) gets its Enter on the next wake instead of blocking every later wake. `fleet park` types `/compact`
 through the same guard (`fleet_mesh.py type <pane> /compact <cli>`; a Claude pane gets the paste) and refuses to park
 when the box is busy. Without a cli argument, `type` pastes into a pane whose cursor row starts with `❯`.
+**No unsent pointer stays behind (issue #150).** A busy TUI can draw a paste seconds late. An input that still reads
+empty `FLEET_WAKE_ECHO_WAIT` after the paste means the paste is in flight, not eaten: the kit never pastes again in
+that call, marks the pane (`wake/pane-<id>.inflight`, for `FLEET_WAKE_INFLIGHT_MAX`) so no other sender pastes a
+second pointer meanwhile, and leaves the rest to the detached waker. Other text (the park step's `/compact`) has no
+waker, so `type` waits up to `FLEET_WAKE_INFLIGHT_MAX` for its echo before it gives up. Only a fragment it actually read is cleared and
+retried. Whether the lane still has unread lines is asked again under the pane lock, before the paste and before
+Enter: with 0 unread no pointer is typed (`typed wake skipped (0 unread at fire time)`), and a pointer already in the
+box is cleared. After Enter the box must stop holding the pointer within `FLEET_WAKE_SUBMIT_WAIT`, else the kit clears
+it. Before a waker exits (the lane read its inbox, or the bound passed) it looks at the box: one pointer with unread
+left gets its Enter, a pointer for a lane with 0 unread is cleared, and several pointers are cleared and one is typed.
+So a lane gets at most one pending pointer, however many messages arrive. A box holding several copies of the pointer
+(or several senders' pointers) counts as ours to clear; anything else in it is never touched. None of this applies to
+a no-type role (DECIDE): its pane still gets no keys at all, and Claude to Claude messages still go by `SendMessage`.
 **Residual race:** a key the human presses in the milliseconds between the last check and `send-keys` still lands next
 to the pointer. The post-type check then sees more than the pointer and sends no Enter, so the human's half sentence
 is never submitted; the pointer stays in their box for them to delete. The kit cannot remove it without deleting

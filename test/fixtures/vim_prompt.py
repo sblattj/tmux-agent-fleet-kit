@@ -5,16 +5,20 @@ Bracketed paste is on (ESC[?2004h): a paste lands verbatim in either mode. In NO
 commands: `i a A s S` enter INSERT, `0` goes home, `D` deletes to the end, everything else is eaten, so typing
 `[fleet] message ...` keys leaves `sage ...` (the `s` of `message` enters INSERT). Enter submits from either mode
 and appends `SUBMIT:<text>` to the log. FIXTURE_EAT=N drops the first N characters of every paste and every typed
-burst, a TUI that keeps eating keys whatever we do. argv: log [normal|insert]
+burst, a TUI that keeps eating keys whatever we do. FIXTURE_PASTE_DELAY=S draws every paste S seconds after it
+arrives (issue #150: a busy TUI drew a pointer paste after the 2s read-back, so a second paste piled up next to it).
+argv: log [normal|insert]
 """
 import os
 import select
 import sys
 import termios
+import time
 import tty
 
 log, mode = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "normal")
 eat = int(os.environ.get("FIXTURE_EAT", "0"))
+paste_delay = float(os.environ.get("FIXTURE_PASTE_DELAY", "0"))
 buf, cur = "", 0
 fd = sys.stdin.fileno()
 old = termios.tcgetattr(fd)
@@ -70,6 +74,8 @@ try:
                 text = ""
                 while not text.endswith("\x1b[201~"):
                     text += readc()
+                if paste_delay:
+                    time.sleep(paste_delay)
                 insert(text[:-len("\x1b[201~")][eat:])
             elif not seq:
                 mode, cur = "normal", max(0, cur - 1) if mode == "insert" else cur

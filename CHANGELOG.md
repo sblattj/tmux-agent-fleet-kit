@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A typed wake pointer (`[fleet] message from X: run peer_inbox to read it`) could stay in an idle lane's input box unsent, and copies piled up. When the TUI drew the paste after the 2 s read-back, the kit read an empty box, pasted again, and then left the doubled pointer alone because it did not look like its own text. A waker that saw the lane read its inbox exited while a late paste was still on its way into the box. And two glued pointers matched the leftover pattern as one, so they were submitted as one line. Now an empty read after a paste means in flight: no second paste, and the pane is marked so no other sender pastes either. Unread is checked again under the pane lock before the paste and before Enter, so a lane with 0 unread gets no pointer and loses any pointer already in its box. After Enter the box must empty, else the kit clears it. Before a waker exits it submits one leftover pointer, or clears pointers the lane no longer needs. A lane has at most one pending pointer, DECIDE still gets no keys, and the `SendMessage` path is unchanged. New knobs: `FLEET_WAKE_ECHO_WAIT`, `FLEET_WAKE_INFLIGHT_MAX`, `FLEET_WAKE_SUBMIT_WAIT`. Tests in `test/test_wake_splice.py` cover a paste drawn 3 s late in vim INSERT mode (one pointer, submitted), a lane that read its inbox before the paste drew (box left empty), 0 unread at fire time (nothing typed), six rapid messages (one pointer, submitted, box empty), a no-type desk (no keys) and the glued-pointer pattern. On the previous code five of them fail the way the live lanes did. (#150)
+
 ## v0.41.0 (2026-12-01)
 
 ### Added

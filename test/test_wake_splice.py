@@ -413,7 +413,7 @@ class VimNormalWakeTest(unittest.TestCase):
     The fixture (test/fixtures/vim_prompt.py) eats typed keys the way Claude Code 2.1.332 does (measured live, the same
     fragment) and takes a bracketed paste verbatim. Real tmux on a private socket; the wake goes through deliver()."""
 
-    def start(self, mode="normal", eat=0, vim_config=False):
+    def start(self, mode="normal", eat=0, vim_config=False, paste_delay=0, spawn="0", role=None):
         _N[0] += 1
         self.sock = "fleetvim-%d-%d" % (os.getpid(), _N[0])
         self.tmp = tempfile.mkdtemp(prefix="wakevim-")
@@ -428,17 +428,19 @@ class VimNormalWakeTest(unittest.TestCase):
                     "FLEET_DECIDE": "DECISIONS", "FLEET_ROUTE": "ORCHESTRATOR",
                     "FLEET_CLAUDE_JSON": os.path.join(self.tmp, "claude.json"), "FLEET_CLAUDE_SETTINGS": settings,
                     "FLEET_WAKE_DEFER_MAX": "6", "FLEET_WAKE_BACKOFF": "0.3", "FLEET_WAKE_QUIET": "0",
-                    "FLEET_NATIVE_GRACE": "120", "CLAUDECODE": "", "FLEET_WAKE_SPAWN": "0"}
+                    "FLEET_NATIVE_GRACE": "120", "CLAUDECODE": "", "FLEET_WAKE_SPAWN": spawn}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
         # one cleanup per server: a failed subTest skips the loop's tearDown and start() replaces self.sock
         self.addCleanup(subprocess.run, ["tmux", "-L", self.sock, "kill-server"], stderr=subprocess.DEVNULL)
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "120",
-                        "-y", "30", "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 FIXTURE_EAT=%d %s %s %s %s"
-                        % (eat, sys.executable, VIM_FIXTURE, self.log, mode)], check=True)
+                        "-y", "30", "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 FIXTURE_EAT=%d FIXTURE_PASTE_DELAY=%s %s %s %s %s"
+                        % (eat, paste_delay, sys.executable, VIM_FIXTURE, self.log, mode)], check=True)
         self.pane = self.tm("display-message", "-p", "-t", "w", "#{pane_id}").strip()
         roster = {"cl": {"name": "cl", "cli": "claude", "mode": "prompt", "pane": self.pane,
                          "session_id": "u-1", "port": None, "status": "running"}}
+        if role:
+            roster["cl"]["role"] = role
         with open(os.path.join(self.state, "roster.json"), "w") as f:
             json.dump(roster, f)
         self.assertTrue(_wait(lambda: "❯" in self.tm("capture-pane", "-p", "-t", self.pane)),
@@ -520,6 +522,97 @@ class VimNormalWakeTest(unittest.TestCase):
         self.assertIn("deferred", res)
         self.assertEqual(self.row().rstrip(), "❯ good morni")
         self.assertEqual(self.submitted(), [])
+
+    # ---- issue #150: a paste drawn after the read-back window; never a second paste, never unsent text left behind
+    def box_empty(self):
+        return self.row().rstrip() == "❯"
+
+    def waker_log(self):
+        try:
+            with open(os.path.join(self.state, "log", "wake-later.log")) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def test_late_drawn_paste_in_insert_mode_is_submitted_once(self):
+        self.start("insert", vim_config=True, paste_delay=3, spawn="1")
+        res = mesh.deliver("ORCHESTRATOR", "cl", "body")
+        done = _wait(lambda: self.submitted() == [self.note()] and self.box_empty(), timeout=20)
+        print("LABEL late paste -> %s | box %r | submitted %r" % (res, self.row(), self.submitted()))
+        self.assertTrue(done, (res, self.row(), self.submitted()))
+        # the waker exits settled: no second pointer shows up later
+        self.assertTrue(_wait(lambda: "nothing left to wake for" in self.waker_log() or "woke" in self.waker_log()
+                              or "typed wake landed" in self.waker_log(), timeout=10), self.waker_log())
+        self.assertEqual(self.submitted(), [self.note()])
+        self.assertTrue(self.box_empty(), self.row())
+
+    def test_zero_unread_at_fire_time_types_nothing(self):
+        self.start("insert", vim_config=True)
+        ok, why = mesh.type_wake(self.pane, self.note(), "claude", still=lambda: False)
+        print("LABEL zero unread -> %r %r | box %r" % (ok, why, self.row()))
+        self.assertTrue(ok)
+        self.assertTrue(why.startswith("skipped"), why)
+        self.assertTrue(self.box_empty(), self.row())
+        self.assertEqual(self.submitted(), [])
+        # a pointer already sitting in the box for a lane with 0 unread is cleared, never submitted
+        self.tm("send-keys", "-t", self.pane, "-l", self.note())
+        self.assertTrue(_wait(lambda: "[fleet]" in self.row()), "control: the leftover pointer never showed")
+        ok, why = mesh.type_wake(self.pane, self.note(), "claude", still=lambda: False)
+        self.assertTrue(ok and why.startswith("skipped"), why)
+        self.assertTrue(_wait(self.box_empty), self.row())
+        self.assertEqual(self.submitted(), [])
+
+    def test_lane_that_read_its_inbox_is_left_with_an_empty_box(self):
+        # the paste draws after the lane already read its inbox: the waker clears it instead of leaving it unsent
+        self.start("insert", vim_config=True, paste_delay=3, spawn="1")
+        mesh.deliver("ORCHESTRATOR", "cl", "body")
+        self.assertEqual([m["text"] for m in mesh.read_inbox("cl")], ["body"])
+        self.assertTrue(_wait(lambda: "settle cl:" in self.waker_log(), timeout=15), self.waker_log())
+        self.assertTrue(_wait(self.box_empty, timeout=5), self.row())
+        print("LABEL read before draw -> box %r | submitted %r | %s" % (self.row(), self.submitted(),
+                                                                       self.waker_log().strip()[-200:]))
+        self.assertEqual(self.submitted(), [])
+
+    def test_rapid_messages_get_one_pointer_submitted(self):
+        # the paste draws 5s late, so all six lines are in the inbox before the one pointer can be submitted, even on
+        # a loaded box (a line that arrives after a submitted pointer rightly gets a pointer of its own)
+        self.start("insert", vim_config=True, paste_delay=5, spawn="1")
+        outs = [mesh.deliver(frm, "cl", "m%d" % i) for i, frm in enumerate(["ORCHESTRATOR", "WATCH"] * 3)]
+        done = _wait(lambda: len(self.submitted()) >= 1 and self.box_empty(), timeout=20)
+        _wait(lambda: "wake-later cl:" in self.waker_log(), timeout=10)
+        print("LABEL rapid -> %r | box %r | submitted %r" % (outs, self.row(), self.submitted()))
+        self.assertTrue(done, (self.row(), self.submitted()))
+        self.assertEqual(len(self.submitted()), 1, self.submitted())
+        self.assertTrue(mesh._POINTER.match(mesh._squash(self.submitted()[0])), self.submitted())
+        self.assertTrue(self.box_empty(), self.row())
+        self.assertEqual(len(mesh.read_inbox("cl")), 6, "every message stays in the inbox")
+
+    def test_late_paste_never_reaches_a_no_type_desk(self):
+        self.start("insert", vim_config=True, paste_delay=3, spawn="1", role="decide")
+        outs = [mesh.deliver("ORCHESTRATOR", "cl", "m%d" % i) for i in range(3)]
+        self.assertTrue(all("not typed" in o for o in outs), outs)
+        self.assertTrue(_wait(lambda: self.opt_unread(), timeout=5), "control: no tmux notice")
+        self.assertEqual(self.submitted(), [])
+        self.assertTrue(self.box_empty(), self.row())
+
+    def opt_unread(self):
+        p = subprocess.run(["tmux", "-L", self.sock, "show-options", "-p", "-v", "-t", self.pane, "@fleet_unread"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+        return p.stdout.strip()
+
+
+class PointerShapeTest(unittest.TestCase):
+    """issue #150: two pointers glued together must never read as one (the old lazy regex did), and a box holding
+    only copies of our pointer is ours to clear."""
+
+    def test_glued_pointers_never_read_as_one(self):
+        one = mesh._squash("[fleet] message from ORCHESTRATOR: run peer_inbox to read it")
+        self.assertTrue(mesh._POINTER.match(one))
+        self.assertFalse(mesh._POINTER.match(one + one), "two glued pointers matched as one pointer")
+        self.assertTrue(mesh._POINTERS.match(one + one))
+        self.assertTrue(mesh._ours(one + one, one))
+        self.assertFalse(mesh._ours(one + "goodmorni", one))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -360,7 +360,7 @@ def wake(frm, to, text, entry):
             why = "this mesh server runs code %s, the kit on disk is %s" % st
             notice(to, entry, frm, unread_count(to), why)
             return "tmux send-keys", True, "deferred (stale: %s); not typed, tmux notice left" % why
-        ok, detail = type_wake(pane, wake_note(frm, to, entry), cli)
+        ok, detail = type_wake(pane, wake_note(frm, to, entry), cli, still=lambda: _wake_needed(to)[0] > 0)
         if ok:
             mark_woken(to)
         if ok is None:  # the pane is busy: never type into it now; a detached waker retries, then leaves a notice
@@ -374,6 +374,8 @@ def wake(frm, to, text, entry):
 
 def wake_result(prefix, frm, to, how, ok, detail):
     """The result line of deliver() and fleet_decisions.rewake()."""
+    if ok and detail.startswith("skipped"):
+        return "%sdelivered %s -> %s (inbox written; typed wake %s)" % (prefix, frm, to, detail)
     if ok and detail.startswith("deferred"):
         return "%sdelivered %s -> %s (inbox written; typed wake %s)" % (prefix, frm, to, detail)
     if ok:
@@ -662,7 +664,11 @@ def _claude_prompt_row(screen, cy):
     return 0 <= cy < len(lines) and _plain(screen_cells(lines[cy])).lstrip()[:1] == "\u276f"
 
 
-_POINTER = re.compile(r"^\[fleet\]messagefrom\S+?:runpeer_inboxtoreadit(\(nopeer_inboxtool\?read\S+\))?$")
+# one pointer, squashed (whitespace dropped). The sender is a lane name or `?`, so two pointers glued together never
+# read as one (a lazy `\S+?` used to match `...readit[fleet]messagefrom...`, issue #150)
+_PTR_ONE = r"\[fleet\]messagefrom[A-Za-z0-9._?-]+:runpeer_inboxtoreadit(?:\(nopeer_inboxtool\?read[^()\[\]]+\))?"
+_POINTER = re.compile("^%s$" % _PTR_ONE)
+_POINTERS = re.compile("^(?:%s)+$" % _PTR_ONE)
 
 
 class _PaneLock(object):
@@ -691,24 +697,60 @@ class _PaneLock(object):
 
 
 def _leftover_pointer(pane):
-    """True when the input holds nothing but a fleet pointer whose Enter never went (an earlier race or timeout)."""
+    """True when the input holds nothing but one fleet pointer whose Enter never went (an earlier race or timeout)."""
+    return _pointer_count(pane) == 1
+
+
+def _pointer_count(pane):
+    """How many whole fleet pointers the input holds when it holds nothing else (0 when it holds anything else, is
+    empty, or can't be read)."""
     s = _read_screen(pane)
     if not s or s[0] is None or s[3]:
-        return False
-    text = input_text(s[0], s[2])
-    return bool(text) and bool(_POINTER.match("".join(text.split())))
+        return 0
+    sq = _squash(input_text(s[0], s[2]))
+    return len(re.findall(_PTR_ONE, sq)) if sq and _POINTERS.match(sq) else 0
+
+
+def _inflight_path(pane):
+    return os.path.join(state_dir(), "wake", "pane-%s.inflight" % re.sub(r"[^A-Za-z0-9_-]", "_", pane))
+
+
+def _inflight(pane):
+    """Seconds since a paste into `pane` went out without its echo being seen yet, or None (issue #150)."""
+    try:
+        age = time.time() - os.path.getmtime(_inflight_path(pane))
+    except OSError:
+        return None
+    return age if age < _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX) else None
+
+
+def _set_inflight(pane, on):
+    path = _inflight_path(pane)
+    try:
+        if on:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            _atomic_write(path, "%d\n" % time.time())
+        elif os.path.exists(path):
+            os.remove(path)
+    except OSError as e:
+        log("inflight %s: %s" % (pane, e))
 
 
 TYPE_TRIES = 3  # attempts per typed wake when the box ends up holding a fragment of it (issue #38)
+ECHO_WAIT = 2.0  # seconds to wait for a paste to show in the box before calling it in flight
+INFLIGHT_MAX = 30  # seconds a paste whose echo was never seen blocks another paste into that pane (issue #150)
+SUBMIT_WAIT = 3.0  # seconds after Enter for the box to empty before our text is cleared (issue #150)
 
 
-def type_wake(pane, note, cli=None):
+def type_wake(pane, note, cli=None, still=None):
     """Type `note` + Enter only into an empty, quiet prompt. Returns (True|False, detail), or (None, why) if busy.
-    cli: the lane's CLI when known; "claude" (or an unknown CLI on a `❯` prompt row) gets a bracketed paste."""
+    cli: the lane's CLI when known; "claude" (or an unknown CLI on a `❯` prompt row) gets a bracketed paste.
+    still: for a wake pointer, a callable that says whether the lane still has unread lines; it is asked under the
+    pane lock before the paste and again before Enter, and False means no pointer (detail starts "skipped")."""
     with _PaneLock(pane) as got:
         if not got:
             return None, "another wake is typing into %s" % pane
-        return _type_wake_locked(pane, note, cli)
+        return _type_wake_locked(pane, note, cli, still)
 
 
 def _squash(text):
@@ -730,9 +772,14 @@ def _box(pane, want):
 
 
 def _ours(box, want):
-    """True when the box holds nothing but a piece of what we typed (so clearing it deletes no human key)."""
+    """True when the box holds nothing but a piece of what we typed, or several copies of it (a paste drawn late
+    next to a second one, issue #150), or nothing but whole fleet pointers; so clearing it deletes no human key."""
     b = _squash(box)
-    return bool(b) and b in want
+    if not b or not want:
+        return False
+    if b in want * (len(b) // len(want) + 2):
+        return True
+    return bool(_POINTER.match(want)) and bool(_POINTERS.match(b))
 
 
 def _deliver_text(pane, note, paste):
@@ -768,41 +815,100 @@ def _clear_ours(pane, want):
     return False
 
 
-def _type_wake_locked(pane, note, cli=None):
+def _submit(pane, want):
+    """Enter, then wait for the box to stop holding our text. A box that still holds only our text after
+    SUBMIT_WAIT is cleared, so an idle prompt is never left holding unsent text (issue #150). (ok, detail)."""
+    ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
+    if not ok:
+        return ok, detail
+    end = time.time() + _env_float("FLEET_WAKE_SUBMIT_WAIT", SUBMIT_WAIT)
+    while True:
+        got, _, _ = _box(pane, want)
+        if got is not None and not _ours(got, want):
+            return True, "ok"
+        if time.time() > end:
+            break
+        time.sleep(0.05)
+    if got is None:
+        return True, "ok (Enter sent; the box could not be read back)"
+    log("type_wake %s: Enter left %r in the input; clearing it" % (pane, got))
+    cleared = _clear_ours(pane, _squash(got))
+    return False, ("Enter did not submit; the input %s" % ("was cleared" if cleared else "could not be cleared"))
+
+
+def _skip(pane, want, why):
+    """The lane has no unread line left: no pointer. Clear any pointer of ours already in the box."""
+    got, _, _ = _box(pane, want)
+    cleared = bool(got and _ours(got, want)) and _clear_ours(pane, _squash(got))
+    _set_inflight(pane, False)
+    log("type_wake %s: skipped (%s)%s" % (pane, why, "; cleared an unsent pointer" if cleared else ""))
+    return True, "skipped (%s)%s" % (why, "; cleared an unsent pointer" if cleared else "; nothing typed")
+
+
+def _type_wake_locked(pane, note, cli=None, still=None):
+    want = _squash(note)
+    is_ptr = bool(_POINTER.match(want))
     busy, why = pane_busy(pane)
-    if busy and not why.startswith("keys from") and _POINTER.match("".join(note.split())) and _leftover_pointer(pane):
-        log("type_wake %s: the input holds an unsent fleet pointer; sending its Enter" % pane)
-        ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
-        return ok, ("sent Enter for a pointer left unsent earlier" if ok else detail)
+    if busy and not why.startswith("keys from") and is_ptr:
+        n = _pointer_count(pane)
+        if n:
+            _set_inflight(pane, False)  # whatever was in flight has landed
+            if still is not None and not still():
+                return _skip(pane, want, "0 unread at fire time")
+            if n == 1:
+                log("type_wake %s: the input holds an unsent fleet pointer; sending its Enter" % pane)
+                ok, detail = _submit(pane, want)
+                return ok, ("sent Enter for a pointer left unsent earlier" if ok else detail)
+            log("type_wake %s: the input holds %d unsent fleet pointers; clearing them, then one pointer" % (pane, n))
+            got, _, _ = _box(pane, want)
+            if not _clear_ours(pane, _squash(got)):
+                return False, "the input holds %d unsent fleet pointers and could not be cleared" % n
+            busy, why = pane_busy(pane)
     if busy:
         return None, why
+    if is_ptr and _inflight(pane) is not None:  # an earlier paste is not drawn yet: never paste a second one
+        return None, "an earlier pointer paste into %s is still in flight" % pane
+    if still is not None and not still():
+        return _skip(pane, want, "0 unread at fire time")
     paste = cli == "claude"
     if cli is None:
         s = _read_screen(pane)
         paste = bool(s and s[0] is not None and _claude_prompt_row(s[0], s[2]))
-    want, got = _squash(note), None
+    got = None
     tries = max(1, int(_env_float("FLEET_WAKE_TYPE_TRIES", TYPE_TRIES)))
     for attempt in range(1, tries + 1):
         ok, detail = _deliver_text(pane, note, paste)
         if not ok:
             return False, detail
-        # race guard: Enter only once the input reads exactly the pointer; a human key in between means no Enter
-        end = time.time() + 2.0
+        # race guard: Enter only once the input reads exactly the text; a human key in between means no Enter
+        # a pointer has a waker to finish it; other text (the park step's /compact) has nobody else, so it waits longer
+        echo = _env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT)
+        end = time.time() + (echo if is_ptr else max(echo, _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX)))
         while True:
             got, _, _ = _box(pane, want)
             if got is not None and _squash(got) == want:
-                return _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
+                _set_inflight(pane, False)
+                if still is not None and not still():
+                    return _skip(pane, want, "0 unread before Enter")
+                return _submit(pane, want)
             if time.time() > end:
                 break
             time.sleep(0.05)
-        # the box holds something else. A piece of our own text (keys eaten, issue #38), or nothing at all, is
-        # cleared and retried; anything else may hold a human's keys and stays as it is, without Enter
-        if got is None or (_squash(got) and not _ours(got, want)):
+        if got is not None and not _squash(got):
+            # nothing drawn yet: the paste is in flight, not eaten. Pasting again is how two pointers piled up in one
+            # box (issue #150); the next look (a waker, or the leftover path above) submits or clears it instead
+            _set_inflight(pane, True)
+            log("type_wake %s: the input still reads empty %gs after typing; in flight, not typed again"
+                % (pane, _env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT)))
+            return None, "typed, but the input has not drawn it yet (in flight); not typed again"
+        # the box holds something else. A piece of our own text (keys eaten, issue #38) is cleared and retried;
+        # anything else may hold a human's keys and stays as it is, without Enter
+        if got is None or not _ours(got, want):
             log("type_wake %s: input read %r after typing, not the pointer alone; Enter not sent" % (pane, got))
             return False, ("typed the pointer, but the input then read %r, not the pointer alone; Enter not sent"
                            " (a human may have typed at the same moment)" % (got or "")[:80])
         log("type_wake %s: attempt %d left %r in the input (keys eaten); clearing it" % (pane, attempt, got))
-        if not _clear_ours(pane, want):
+        if not _clear_ours(pane, _squash(got)):
             return False, ("typed the pointer, the input then read %r and could not be cleared; Enter not sent"
                            % (got or "")[:80])
         busy, why = pane_busy(pane)
@@ -811,6 +917,36 @@ def _type_wake_locked(pane, note, cli=None):
     log("type_wake %s: %d attempts left fragments; input cleared, the message waits in the inbox" % (pane, tries))
     return False, ("the input ate part of the pointer %d times (last read %r); input cleared, Enter not sent, the"
                    " message waits in the inbox" % (tries, (got or "")[:80]))
+
+
+def settle_box(to, entry=None):
+    """issue #150: before a waker for `to` exits, make sure no pointer of ours sits unsent in the lane's box.
+    True when the box is settled (nothing of ours there, or it was cleared or submitted); False while a paste is
+    still in flight and the box is still empty (the caller keeps watching). Never touches a no-type pane."""
+    entry = entry if entry is not None else (load_roster().get(to) or {})
+    pane = entry.get("pane")
+    if not pane or entry.get("cli") not in ("claude", "kiro", "agy") or no_type(entry) or mesh_stale():
+        return True
+    with _PaneLock(pane) as got_lock:
+        if not got_lock:
+            return False
+        n = _pointer_count(pane)
+        if not n:
+            return _inflight(pane) is None
+        _set_inflight(pane, False)
+        need = _wake_needed(to)[0]
+        got, _, _ = _box(pane, "")
+        sq = _squash(got)
+        if need and n == 1:
+            ok, detail = _submit(pane, sq)
+            log("settle %s: submitted a pointer left in the box (%s)" % (to, detail))
+            if ok:
+                mark_woken(to)
+            return True
+        ok = _clear_ours(pane, sq)
+        log("settle %s: %d unsent pointer(s) in the box, %d unread; %s" % (to, n, need,
+                                                                         "cleared" if ok else "could not clear"))
+        return ok if not need else False  # several pointers with unread left: cleared, the waker types one
 
 
 def _waker_lock_path(to):
@@ -952,10 +1088,17 @@ def wake_later(to):
         why, frm, need = "input busy", None, 0
         while True:
             need, wait, frm = _wake_needed(to)
-            if not need and not wait:
-                log("wake-later %s: nothing left to wake for" % to)
-                return "nothing to wake"
             entry = load_roster().get(to) or {}
+            if not need and not wait:
+                # issue #150: a paste drawn late must not sit unsent once the lane has read its inbox
+                if settle_box(to, entry):
+                    log("wake-later %s: nothing left to wake for" % to)
+                    return "nothing to wake"
+                if start is None:
+                    start = time.time()
+                if time.time() - start <= bound:
+                    time.sleep(min(step, 1.0))  # a paste is in flight: look again soon, without backing off
+                    continue
             if need and start is None:
                 start = time.time()
             if need and no_type(entry):  # issue #34: the grace ran out without a SendMessage; notice, never type
@@ -963,14 +1106,19 @@ def wake_later(to):
                        % entry.get("role"))
                 return "notice"
             if need and entry.get("cli") in ("claude", "kiro", "agy") and entry.get("pane"):
-                ok, why = type_wake(entry["pane"], wake_note(frm or "?", to, entry), entry.get("cli"))
+                ok, why = type_wake(entry["pane"], wake_note(frm or "?", to, entry), entry.get("cli"),
+                                    still=lambda: _wake_needed(to)[0] > 0)
                 if ok:
                     mark_woken(to)
+                    if why.startswith("skipped"):
+                        log("wake-later %s: %s" % (to, why))
+                        return "nothing to wake"
                     log("wake-later %s: typed wake landed after %ds" % (to, time.time() - start))
                     return "woke"
                 if ok is False:
                     why = "typing failed: %s" % why
             if start is not None and time.time() - start > bound:
+                settle_box(to, entry)  # never leave a pointer of ours unsent in the box (issue #150)
                 if need:
                     notice(to, entry, frm, need, why)
                     return "notice"
