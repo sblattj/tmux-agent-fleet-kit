@@ -223,6 +223,53 @@ out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof
 t "with an empty prompt again the restart goes through" test $rc -eq 0 || printf '    %s\n' "$out"
 t "DECIDE is on a new pane after the dialog" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p4"
 
+# ---- (3d) issue #204: no turn running, but a background task (a standing Monitor) keeps going, so Claude Code writes
+# session status `shell` (idle + background). That is idle: the restart goes through, the stop reaps the background
+# child with the pane, and the desk is told to re-arm its watch. `waiting`, and `shell` with typed text, stay busy.
+p7=$(pane DECIDE)
+t "setup (3d): DECIDE's pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$p7"
+# the stub's own child, the way a Monitor's pipeline is a child of claude (sleep, never a busy loop)
+rm -f "$T/bg.pid"
+printf 'sleep 300 &\necho $! > %q\nwait\n' "$T/bg.pid" > "$T/cmd/DECIDE"
+t "setup (3d): the background child is running" until_ok 20 bash -c 'test -s "$1" && kill -0 "$(cat "$1")"' _ "$T/bg.pid"
+BG=$(cat "$T/bg.pid" 2>/dev/null)
+ppid7=$(tm display-message -p -t "$p7" '#{pane_pid}')
+t "setup (3d): the background child descends from DECIDE's pane" bash -c 'p=$1; while [ -n "$p" ] && [ "$p" -gt 1 ]; do [ "$p" = "$2" ] && exit 0; p=$(ps -o ppid= -p "$p" | tr -d " "); done; exit 1' _ "$BG" "$ppid7"
+# `waiting` (a held message, a permission ask) stays busy
+status DECIDE waiting
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 2 --wait 2>&1); rc=$?
+t "#204: status waiting past --timeout exits 1" test $rc -eq 1 || printf '    %s\n' "$out"
+t "#204: it says claude session status waiting and nothing stopped" has "$out" "still busy after 2s (claude session status waiting): nothing stopped"
+eq "#204: DECIDE kept its pane (waiting)" "$p7" "$(pane DECIDE)"
+# `shell` with the human's half-typed text in the box stays busy
+status DECIDE shell
+DRAFT2=shelldraft-$$
+tm send-keys -t "$p7" -l "$DRAFT2"
+t "setup (3d): the draft shows in DECIDE's input box" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "> $3"' _ "$FLEET_TMUX_SOCKET" "$p7" "$DRAFT2"
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 2 --wait 2>&1); rc=$?
+t "#204: status shell with typed text past --timeout exits 1" test $rc -eq 1 || printf '    %s\n' "$out"
+t "#204: it says typed text in the input and nothing stopped" has "$out" "still busy after 2s (typed text in the input): nothing stopped"
+eq "#204: DECIDE kept its pane (shell + draft)" "$p7" "$(pane DECIDE)"
+t "#204: the background child still runs while DECIDE is busy" kill -0 "$BG"
+tm send-keys -t "$p7" C-u
+t "setup (3d): the box is empty again" until_ok 20 bash -c '! tmux -L "$1" capture-pane -p -t "$2" | grep -q "$3"' _ "$FLEET_TMUX_SOCKET" "$p7" "$DRAFT2"
+# the acceptance case: `shell`, an empty prompt, a background child: the restart goes through
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
+t "#204: status shell with an empty prompt restarts (exit 0)" test $rc -eq 0 || printf '    %s\n' "$out"
+t "#204: DECIDE is on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p7"
+t "#204: DECIDE's new pane is live" live DECIDE
+eq "#204: DECIDE resumed its own session" "$dsid" "$(sid DECIDE)"
+t "#204: the log says a background task ran and stops with it" grep -q "DECIDE is idle after .*(claude session status shell: a background task is running and stops with it); stopping pane $p7" "$LOG"
+t "#204: the stop reaped the background child" until_ok 20 bash -c '! kill -0 "$1"' _ "$BG"
+t "#204: DECIDE's outcome line says re-arm" bash -c 'grep "desk restart of DECIDE done" "$1" | tail -1 | grep -q "re-arm any standing Monitor or watch"' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
+t "#204: ROUTE's outcome line says re-arm" bash -c 'grep "desk restart of DECIDE done" "$1" | tail -1 | grep -q "re-arm any standing Monitor or watch"' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+# control: a plain idle restart carries no re-arm clause
+status DECIDE idle; p8=$(pane DECIDE)
+t "setup (3d): the new pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$p8"
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
+t "#204 control: an idle restart exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+t "#204 control: its outcome line has no re-arm clause" bash -c '! grep "desk restart of DECIDE done" "$1" | tail -1 | grep -q "re-arm"' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
+
 # ---- (4) ROLE-CURRENT catches a stale role prompt (control: the check can fail)
 status DECIDE idle
 # a fake kit whose roles/decide.md differs: the relaunch still uses the real kit's role file, so the fake check FAILs
