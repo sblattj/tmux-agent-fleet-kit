@@ -400,6 +400,28 @@ def _short(v, k):
     return v[:7] if k == "headSha" else v
 
 
+_HEX_SHA = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+def _same(k, a, b):
+    """Pinned value a equals current value b. Two hex heads match when one is a prefix of the other (issue #239: an
+    asker pins a 7-char short sha, gh reads the full 40-char oid of the same commit)."""
+    a, b = str(a or "").strip().lower(), str(b or "").strip().lower()
+    if k == "headSha" and _HEX_SHA.match(a) and _HEX_SHA.match(b):
+        return a.startswith(b) or b.startswith(a)
+    return a == b
+
+
+def _shown(a, b, k):
+    """(old, new) as printed: the short forms, or the full values (JSON-quoted) when the short forms read the same,
+    so a refusal never says 'X -> X' (issue #239)."""
+    sa, sb = _short(a, k), _short(b, k)
+    if sa.lower() != sb.lower():
+        return sa, sb
+    fa, fb = str(a if a is not None else ""), str(b if b is not None else "")
+    return (fa, fb) if fa.lower() != fb.lower() else (json.dumps(a), json.dumps(b))
+
+
 def subject_moved(pin, now):
     """['head abc1234 -> def5678', 'state open -> merged', ...] for every pinned field that differs; [] when none.
     A field the pin never recorded is not compared."""
@@ -407,8 +429,8 @@ def subject_moved(pin, now):
     for k, label in _COMPARED:
         if pin.get(k) in (None, ""):
             continue
-        if str(pin.get(k)).lower() != str(now.get(k) or "").lower():
-            out.append("%s %s -> %s" % (label, _short(pin.get(k), k), _short(now.get(k), k)))
+        if not _same(k, pin.get(k), now.get(k)):
+            out.append("%s %s -> %s" % ((label,) + _shown(pin.get(k), now.get(k), k)))
     return out
 
 

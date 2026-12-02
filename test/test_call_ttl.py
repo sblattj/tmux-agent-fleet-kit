@@ -69,7 +69,7 @@ class TtlBase(TD.Base):
     def open_pr_call(self, subject=True, hours=0.0, **kw):
         args = {"from": "pr-acme-widget-12", "question": PRQ, "options": PR_OPTS}
         if subject:
-            args["subject"] = {"ref": "acme/widget#12"}
+            args["subject"] = subject if isinstance(subject, dict) else {"ref": "acme/widget#12"}
         args.update(kw)
         res = mesh.call_tool("decision_open", args)
         self.assertFalse(res["isError"], res)
@@ -230,6 +230,25 @@ class TestSubjectRecheck(TtlBase):
         self.assertFalse(res["isError"], res)
         self.assertEqual(self.rows()[cid]["status"], "answered")
         self.assertIn("re-checked: unchanged", self.answers_in("pr-acme-widget-12")[0])
+
+    def test_short_pinned_head_matching_the_full_head_goes_through(self):
+        """#239: the asker pinned a 7-char head; gh returns the full oid of the same commit. Not a move."""
+        cid = self.open_pr_call(subject={"ref": "acme/widget#12", "headSha": HEAD1[:7], "state": "open"})
+        self.assertEqual(self.rows()[cid]["subject"]["headSha"], HEAD1[:7])
+        res = self.answer(cid, "a")
+        self.assertFalse(res["isError"], res)
+        self.assertNotIn("subject moved", self.text(res))
+        self.assertEqual(self.rows()[cid]["status"], "answered")
+        self.assertEqual(len([x for x in self.log_lines() if x["id"] == cid]), 1)
+        self.assertIn("re-checked: unchanged", self.answers_in("pr-acme-widget-12")[0])
+
+    def test_short_pinned_head_still_refuses_a_real_move(self):
+        cid = self.open_pr_call(subject={"ref": "acme/widget#12", "headSha": HEAD1[:7], "state": "open"})
+        self.pr(HEAD2)
+        p = self.fleet("pick", cid, "a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("subject moved: head abc1234 -> def5678", p.stdout + p.stderr)
+        self.assertEqual(self.rows()[cid]["status"], "open")
 
     def test_unreadable_subject_fails_closed(self):
         cid = self.open_pr_call()
