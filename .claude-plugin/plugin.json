@@ -9,15 +9,24 @@
   "license": "MIT",
   "mcpServers": {
     "fleet": {
-      "command": "python3",
+      "command": "sh",
       "args": [
-        "${CLAUDE_PLUGIN_ROOT}/lib/fleet_mesh.py",
+        "-c",
+        "o=$1 p=$2; shift 2; r=$o; if [ ! -e \"$r/$p\" ]; then k=$(command -v fleet) && r=$(python3 -c \"import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))\" \"$k\") && [ -e \"$r/$p\" ] || { echo \"fleet plugin: no $p under the plugin root ($o), nor under the kit of a fleet on PATH\" >&2; exit 127; }; echo \"fleet plugin: the plugin root ($o) has no $p (#95); running $r/$p\" >&2; fi; case $p in *.py) exec python3 \"$r/$p\" \"$@\";; *) exec \"$r/$p\" \"$@\";; esac",
+        "fleet-plugin",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "lib/fleet_mesh.py",
         "serve"
       ]
     },
     "cdp-toolkit": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/bin/fleet-cdp-toolkit",
+      "command": "sh",
       "args": [
+        "-c",
+        "o=$1 p=$2; shift 2; r=$o; if [ ! -e \"$r/$p\" ]; then k=$(command -v fleet) && r=$(python3 -c \"import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))\" \"$k\") && [ -e \"$r/$p\" ] || { echo \"fleet plugin: no $p under the plugin root ($o), nor under the kit of a fleet on PATH\" >&2; exit 127; }; echo \"fleet plugin: the plugin root ($o) has no $p (#95); running $r/$p\" >&2; fi; case $p in *.py) exec python3 \"$r/$p\" \"$@\";; *) exec \"$r/$p\" \"$@\";; esac",
+        "fleet-plugin",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "bin/fleet-cdp-toolkit",
         "mcp"
       ]
     }

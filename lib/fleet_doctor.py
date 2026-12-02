@@ -13,6 +13,8 @@ One line per kit file the installers place, with a verdict:
   ok        present and current (the CLAUDE.md import, the desk goal file, the Claude Code plugin)
   optional  not installed and not required (the fleet MCP entry: install --mesh)
   invalid   a roles.toml that fails `fleet roles check` (issue #143; it is ignored until fixed)
+  hint      not a finding, a note: the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
+            that were open when the plugin was turned on (issue #95)
   blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
             Claude's rm safety prompt (issue #88: any deny/ask rule on Bash, Edit or Read, a PermissionRequest
             hook, or blockReadsOutsideWorkingDirectories)
@@ -230,7 +232,29 @@ def check_plugin():
     if on is not True:
         return [item("plugin", label, sp, "missing", "claude plugin enable %s" % PLUGIN_ID,
                      "the marketplace points at this kit but the plugin is not enabled")]
-    return [item("plugin", label, sp, "ok", detail="loads from %s" % ROOT)]
+    return [item("plugin", label, sp, "ok", detail="loads from %s" % ROOT)] + cdp_toolkit_hint(cdir, st)
+
+
+def cdp_toolkit_hint(cdir, st):
+    """issue #95: the plugin is on and the user scope has its own cdp-toolkit. A session that was open when the plugin
+    was turned on can show a failed cdp-toolkit (ENOENT) or the plugin's in place of yours until restarted; a fresh
+    session is fine. A hint, not a finding."""
+    cj = os.path.join(cdir, ".claude.json") if os.environ.get("CLAUDE_CONFIG_DIR") else os.path.join(home(), ".claude.json")
+    try:
+        with open(cj) as f:
+            user = (json.load(f).get("mcpServers") or {}).get("cdp-toolkit")
+    except (OSError, ValueError):
+        return []
+    if not user:
+        return []
+    deny = "plugin:fleet:cdp-toolkit"
+    denied = any(isinstance(d, dict) and d.get("serverName") == deny for d in (st.get("deniedMcpServers") or []))
+    keep = ("your deny of %s keeps it at the next start" % deny if denied else
+            "a new session loads both it and %s; to keep only yours add {\"serverName\": \"%s\"} to deniedMcpServers"
+            % (deny, deny))
+    return [item("plugin", "cdp-toolkit in the user scope and the plugin", cj, "hint", None,
+                 "restart Claude sessions that were open when the plugin was turned on: until restarted they may show the "
+                 "plugin's cdp-toolkit, or a failed one (ENOENT), in place of yours (#95); %s" % keep)]
 
 
 def check_old_claude_skills():

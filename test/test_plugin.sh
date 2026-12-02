@@ -27,8 +27,11 @@ eq "plugin.json: name fleet (skills load as fleet:<name>)" "$(jq -r .name "$P")"
 eq "plugin.json: version is the kit's VERSION" "$(jq -r .version "$P")" "$(tr -d '[:space:]' < "$SRC/VERSION")"
 eq "marketplace.json: name fleet-kit" "$(jq -r .name "$M")" fleet-kit
 eq "marketplace.json: one plugin, fleet, from the repo root" "$(jq -c '[.plugins[] | {name, source}]' "$M")" '[{"name":"fleet","source":"./"}]'
-eq "plugin.json mcpServers: the mesh server runs this checkout's fleet_mesh.py" "$(jq -c '.mcpServers.fleet' "$P")" '{"command":"python3","args":["${CLAUDE_PLUGIN_ROOT}/lib/fleet_mesh.py","serve"]}'
-eq "plugin.json mcpServers: cdp-toolkit goes through the pin wrapper" "$(jq -c '.mcpServers["cdp-toolkit"]' "$P")" '{"command":"${CLAUDE_PLUGIN_ROOT}/bin/fleet-cdp-toolkit","args":["mcp"]}'
+# issue #95: both servers start through one sh -c launcher that falls back to the kit of the `fleet` on PATH when the
+# plugin root has no such file yet (a mid-session enable); test_plugin_hot_enable.sh spawns them both ways
+eq "plugin.json mcpServers: the mesh server runs fleet_mesh.py serve under the plugin root" "$(jq -c '.mcpServers.fleet | [.command, .args[0]] + .args[2:]' "$P")" '["sh","-c","fleet-plugin","${CLAUDE_PLUGIN_ROOT}","lib/fleet_mesh.py","serve"]'
+eq "plugin.json mcpServers: cdp-toolkit goes through the pin wrapper" "$(jq -c '.mcpServers["cdp-toolkit"] | [.command, .args[0]] + .args[2:]' "$P")" '["sh","-c","fleet-plugin","${CLAUDE_PLUGIN_ROOT}","bin/fleet-cdp-toolkit","mcp"]'
+eq "plugin.json mcpServers: one launcher script for both" "$(jq -r '[.mcpServers[].args[1]] | unique | length' "$P")" 1
 # issue #113: no .mcp.json at the repo root. Claude Code also reads it as the PROJECT config of any session whose cwd
 # is this checkout (BROWSE and lanes cd here), where CLAUDE_PLUGIN_ROOT is unset: the spawn of /bin/fleet-cdp-toolkit
 # fails, and the broken project cdp-toolkit shadows a working user-scope one of the same name.
@@ -173,6 +176,16 @@ if [ "${FLEET_LIVE_PLUGIN:-0}" = 1 ]; then
       "$(jq -r '[.mcp_servers[] | select(.status == "failed") | .name] | join(" ")' "$tmp/init-$mode.json")" ""
     has "#113 live ($mode, cwd = checkout): the plugin's cdp-toolkit is listed" "$(jq -r '[.mcp_servers[].name] | join(" ")' "$tmp/init-$mode.json")" "plugin:fleet:cdp-toolkit"
   done
+  # issue #95: a plugin root that lacks the server files (only .claude-plugin/ there) still starts both servers, from
+  # the kit of the fleet on PATH, under the real claude's own ${CLAUDE_PLUGIN_ROOT} substitution and spawn
+  bare=$tmp/bare-plugin; mkdir -p "$bare" "$tmp/live-bin"; cp -R "$SRC/.claude-plugin" "$bare/"; ln -s "$SRC/bin/fleet" "$tmp/live-bin/fleet"
+  ( cd "$tmp" && PATH=$tmp/live-bin:$PATH HOME=$REAL_HOME CLAUDE_CONFIG_DIR=$cfg FLEET_STATE=$tmp/live-state perl -e 'alarm 120; exec @ARGV' \
+      "$REAL_CLAUDE" -p --max-turns 1 --output-format stream-json --verbose --plugin-dir "$bare" -- "x" </dev/null 2>/dev/null ) \
+    | jq -c 'select(.type == "system" and .subtype == "init")' | head -1 > "$tmp/init-bare.json"
+  eq "#95 live (plugin root without the server files): the mesh server connected" \
+    "$(jq -r '[.mcp_servers[] | select(.name == "plugin:fleet:fleet") | .status][0]' "$tmp/init-bare.json")" connected
+  eq "#95 live (plugin root without the server files): cdp-toolkit connected" \
+    "$(jq -r '[.mcp_servers[] | select(.name == "plugin:fleet:cdp-toolkit") | .status][0]' "$tmp/init-bare.json")" connected
 fi
 
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAIL"
