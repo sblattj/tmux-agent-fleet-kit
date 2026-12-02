@@ -560,6 +560,131 @@ class TestGithubAccount(SweepCase):
         self.assertIn("PENDING acme/widget#12", r.stdout)  # the other host still reports
 
 
+class TestOwnedByLiveLane(SweepCase):
+    """Issue #277: a PR a live worker lane opened (the PR ledger's opener, `fleet who-opened`) is that lane's to land.
+    discover prints OWNED instead of PENDING, WATCH's PR-SWEEP line leaves it out, and `fleet pr-loop sweep` starts no
+    loop lane. A parked or departed opener gives the PR back to normal handling (the controls)."""
+    URL = "https://github.com/acme/widget/pull/12"
+    OWNER = "worker-example"
+
+    def setUp(self):
+        super().setUp()
+        g = json.loads(json.dumps(GQL))
+        pr = g["data"]["repository"]["pullRequest"]
+        pr["author"] = {"login": ME_GH}  # our own PR, its build failing: pending for an author loop
+        pr["reviewRequests"] = {"nodes": []}
+        pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = "FAILURE"
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(g, f)
+        for name, items in (("review-requested", []), ("author", SEARCH["review-requested:@me"]["items"]),
+                            ("assignee", [])):
+            with open(os.path.join(self.state, "search-%s.json" % name), "w") as f:
+                json.dump({"items": items}, f)
+        self.projects = os.path.join(self.state, "projects")
+        os.makedirs(self.projects)
+        self.cfg = os.path.join(self.state, "ps.json")
+        with open(self.cfg, "w") as f:
+            json.dump(self.sweep_cfg(hosts=[{"kind": "github", "name": "gh"}], tickets=[]), f)
+        # the real recorder writes the ledger row, so the ledger's own key format is what the sweep must match
+        r = self.fleet("pr-ledger", "record", self.URL, "--lane", self.OWNER, "--cli", "claude",
+                       "--session", "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+    def env(self, **kw):
+        e = super().env(**kw)
+        e.update({"FLEET_CLAUDE_PROJECTS": os.path.join(self.state, "projects"),
+                  "FLEET_BIN": os.path.join(ROOT, "test", "fixtures", "pr-loop", "fakefleet"),
+                  "FLEET_SIDE_WATCH_SPAWN": "0"})
+        return e
+
+    def fleet(self, *args):
+        return subprocess.run([FLEET] + list(args), env=self.env(), capture_output=True, text=True, timeout=60,
+                              stdin=subprocess.DEVNULL)
+
+    def roster(self, status=None, owner=True):
+        d = {"other-example": {"name": "other-example", "cli": "claude", "role": "worker", "status": "live"}}
+        if owner:
+            d[self.OWNER] = {"name": self.OWNER, "cli": "claude", "role": "worker"}
+            if status:
+                d[self.OWNER]["status"] = status
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(d, f)
+
+    def discover(self):
+        out = os.path.join(self.state, "sweep-%d.jsonl" % len(os.listdir(self.state)))
+        r = self.fleet("pr-loop", "discover", "--config", self.cfg, "--out", out)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return r.stdout, out
+
+    def launches(self):
+        p = os.path.join(self.state, "fake.log")
+        return [ln for ln in read(p).splitlines() if ln.startswith("launch ")] if os.path.exists(p) else []
+
+    def test_live_owner_is_owned_and_starts_no_loop(self):
+        self.roster()  # no status = live, as the launcher writes it
+        out, snaps = self.discover()
+        print("\ndiscover, opener live:\n" + out)
+        self.assertIn("OWNED acme/widget#12 host=github as=author lane=%s" % self.OWNER, out)
+        self.assertNotIn("PENDING acme/widget#12", out)
+        self.assertIn("OK 1 PRs, 0 pending, 1 owned, 0 tickets, 0 errors", out)
+        r = self.fleet("pr-loop", "sweep", snaps)
+        print("sweep, opener live:\n" + r.stdout)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"(?m)^OWNED acme/widget#12 lane=%s as=author " % self.OWNER)
+        self.assertEqual(self.launches(), [])
+        self.assertNotIn("acme/widget#12", read(os.path.join(self.state, "pr-loops.json"))
+                         if os.path.exists(os.path.join(self.state, "pr-loops.json")) else "")
+
+    def _assert_normal(self, label):
+        out, snaps = self.discover()
+        print("\ndiscover, %s:\n%s" % (label, out))
+        self.assertIn("PENDING acme/widget#12 host=github as=author", out)
+        self.assertNotIn("OWNED", out)
+        self.assertIn("OK 1 PRs, 1 pending, 0 tickets, 0 errors", out)
+        r = self.fleet("pr-loop", "sweep", snaps)
+        print("sweep, %s:\n%s" % (label, r.stdout))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"(?m)^START acme/widget#12 lane=prl-widget-12 as=author ")
+        self.assertEqual(len(self.launches()), 1, self.launches())
+
+    def test_control_parked_owner_gives_the_pr_back(self):
+        self.roster("parked")
+        self._assert_normal("opener parked")
+
+    def test_control_owner_gone_from_roster_gives_the_pr_back(self):
+        self.roster(owner=False)
+        self._assert_normal("opener not in the roster")
+
+    def test_watch_pr_sweep_line_counts_only_truly_pending(self):
+        self.write_watch(self.sweep_cfg(hosts=[{"kind": "github", "name": "gh"}], tickets=[]))
+        self.roster()
+        r = self.run_watch()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        sweep = json.loads(r.stdout)["prSweep"]
+        self.assertEqual((sweep["prs"], sweep["pending"], sweep["owned"], sweep["sent"]), (1, 0, 1, 0), sweep)
+        self.assertNotIn("PR-SWEEP", self.texts("DECIDE"))
+        # control: the opener parks; the next pass sends the PR to DECIDE as pending
+        self.roster("parked")
+        r = self.run_watch("--force")
+        sweep = json.loads(r.stdout)["prSweep"]
+        self.assertEqual((sweep["pending"], sweep["owned"], sweep["sent"]), (1, 0, 1), sweep)
+        lines = [ln for ln in self.texts("DECIDE").splitlines() if ln.startswith("PR-SWEEP ")]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("PR-SWEEP 1 pending: acme/widget#12(as=author,host=github)"), lines)
+
+    def test_a_loop_lane_in_the_ledger_is_not_an_owner(self):
+        """The loop lane itself may show up in the ledger (it linked the PR); it still gets LIVE, never OWNED."""
+        self.roster("parked")
+        _out, snaps = self.discover()
+        self.assertEqual(self.fleet("pr-loop", "sweep", snaps).returncode, 0)  # starts prl-widget-12 (live)
+        r = self.fleet("pr-ledger", "record", self.URL, "--lane", "prl-widget-12", "--cli", "claude",
+                       "--session", "99999999-2222-3333-4444-555555555555")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        r = self.fleet("pr-loop", "sweep", snaps)
+        self.assertRegex(r.stdout, r"(?m)^LIVE acme/widget#12 lane=prl-widget-12 ", r.stdout)
+        self.assertEqual(len(self.launches()), 1)
+
+
 class TestConfig(unittest.TestCase):
     def test_prsweep_validation(self):
         import fleet_watch_contract as C
