@@ -414,9 +414,10 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   lane name and its roster session id. Every other command and a shell outside a lane get the real gh untouched; a
   claude lane leaves the row to its hook, so each PR gets one row. A `gh pr create` from a terminal (a codex PTY
   command) runs under `script(1)`, so gh still has its terminal, and is recorded too (issue #238). A lane picks it up
-  on its next launch or reopen. Codex lanes keep their login shell (`zsh -lc`): they get `ZDOTDIR=<kit>/lib/pr-shim/zdotdir`,
-  whose startup files run your own (from your `ZDOTDIR`, else `$HOME`) and then put the shim back in front, since
-  macOS path_helper and your `.zprofile` would put the real gh ahead of it. `FLEET_PR_SHIM=0` (at launch or in the
+  on its next launch or reopen. Codex lanes keep their login shell setup: they get
+  `ZDOTDIR=<kit>/lib/pr-shim/zdotdir`, whose startup files run your own (from your `ZDOTDIR`, else `$HOME`) and then
+  put the shim back in front, since macOS path_helper, your `.zprofile` and the `.zshrc` codex's shell snapshot
+  sources would put the real gh ahead of it. `FLEET_PR_SHIM=0` (at launch or in the
   lane) turns the shim off.
 - The backfill covers every Claude Code session on the box, lane or not, from its `pr-link` transcript records. Claude
   Code writes one whenever a session links a PR, so a backfill row reads "linked by"; a hook row ranks above it.

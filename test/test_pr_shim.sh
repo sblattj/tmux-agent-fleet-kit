@@ -15,7 +15,8 @@
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 unset GH_TOKEN GITHUB_TOKEN CLAUDE_CONFIG_DIR ZDOTDIR
-command -v zsh >/dev/null 2>&1 || { echo "FAIL zsh is required (codex runs commands in zsh -lc)"; exit 1; }
+ZSH=zsh; command -v zsh >/dev/null 2>&1 || ZSH=  # no zsh (a bare Linux box): the codex stub uses bash, (3) is skipped
+export STUB_SH=${ZSH:-bash}
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 F=$SRC/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-232.XXXXXX"); T=$(cd "$T" && pwd -P)
@@ -47,6 +48,7 @@ case "$1 $2" in
       printf 'a pull request for branch "feat" into branch "main" already exists:\nhttps://github.com/acme/widgets/pull/3\n' >&2
       exit 1
     fi
+    [ -z "${STUB_GH_NOISE:-}" ] || printf 'body mentions https://github.com/acme/widgets/pull/9\n' >&2
     printf '\nCreating pull request for feat into main in acme/widgets\n\n' >&2
     printf 'https://github.com/acme/widgets/pull/%s\n' "${STUB_PR:-7}" ;;
   *) printf 'other: %s\n' "$*"; printf 'other-err\n' >&2; exit "${STUB_RC:-0}" ;;
@@ -62,17 +64,22 @@ cat > "$T/userbin/gh" <<EOF
 printf 'wrapper args=%s token=%s\n' "\$*" "\${GH_TOKEN:+set}" >> "\$STUB_LOG/wrapper.log"
 exec "$T/realbin/gh" "\$@"
 EOF
-# an agent CLI's shell tool: runs one command in a shell. codex, like the real one, runs it in a login shell
-# (zsh -lc) unless -c allow_login_shell=false; the others in bash -c
+# an agent CLI's shell tool: runs one command in a shell. codex, like the real one (0.166 shell snapshot), runs the
+# login startup and then sources "${ZDOTDIR:-$HOME}/.zshrc" itself, unless -c allow_login_shell=false; the others
+# run bash -c
 cat > "$T/clis/agent" <<'EOF'
 #!/usr/bin/env bash
 kind=${0##*/}
 cmd=${STUB_CMD:-gh pr create --title t --body b}
 sh=(bash -c)
 if [ "$kind" = codex ]; then
-  case " $* " in *" allow_login_shell=false "*) sh=(zsh -c) ;; *) sh=(zsh -lc) ;; esac
+  case " $* " in *" allow_login_shell=false "*) sh=("$STUB_SH" -c) ;; *) sh=("$STUB_SH" -lc) ;; esac
 fi
-o=$("${sh[@]}" "$cmd" 2>"$STUB_LOG/$kind.err"); rc=$?
+if [ "${sh[0]}" = zsh ]; then
+  o=$(zsh "${sh[1]}" 'rc=${ZDOTDIR:-$HOME}/.zshrc; [[ -r $rc ]] && . "$rc"; eval "$1"' zsh "$cmd" 2>"$STUB_LOG/$kind.err"); rc=$?
+else
+  o=$("${sh[@]}" "$cmd" 2>"$STUB_LOG/$kind.err"); rc=$?
+fi
 printf '%s\n' "$o" > "$STUB_LOG/$kind.out"
 if [ "$kind" = claude ]; then  # Claude Code runs the role's PostToolUse Bash hook with the tool call as JSON
   sid=; prev=
@@ -97,6 +104,9 @@ mkdir -p "$HOME/zd" "$HOME/zalt"
 printf 'ZDOTDIR=$HOME/zd\n' > "$HOME/.zshenv"
 printf 'export PATH=%s:%s:$PATH FAKE_ZPROFILE=zd\n' "$T/userbin" "$T/realbin" > "$HOME/zd/.zprofile"
 printf 'export PATH=%s:%s:$PATH FAKE_ZPROFILE=zalt\n' "$T/userbin" "$T/realbin" > "$HOME/zalt/.zprofile"
+# and their .zshrc prepends again (an installer line), which codex's snapshot sources after the login startup
+printf 'export PATH=%s:$PATH FAKE_ZSHRC=zd\n' "$T/userbin" > "$HOME/zd/.zshrc"
+printf 'export PATH=%s:$PATH FAKE_ZSHRC=zalt\n' "$T/userbin" > "$HOME/zalt/.zshrc"
 sid() { printf '%08d-0000-4000-8000-%012d' "$1" "$1"; }
 roster() { # name cli sid ... -> roster.json
   local j='{}'
@@ -109,6 +119,7 @@ roster() { # name cli sid ... -> roster.json
 script_of() { # dry-run output -> the lane script body
   printf '%s\n' "$1" | awk '/^## script /{on=1; next} /^## /{on=0} on'
 }
+mode_of() { "$PY" -c 'import os, sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$1"; }
 rows_for() { [ -f "$L" ] && jq -c --arg n "$1" 'select(.lane==$n)' "$L" || true; }
 
 # ---- (1) one lane per launch path
@@ -214,7 +225,7 @@ GH_TOKEN=$TOK FLEET_NAME=cx PATH=$SHIM:$BASEPATH STUB_PR=43 gh pr create -R acme
 has "GH_TOKEN passes through to the user's wrapper" "$(tail -1 "$STUB_LOG/wrapper.log")" "args=pr create -R acme/widgets token=set"
 eq "GH_TOKEN: the row was recorded" "$(grep -c '"number": 43' "$L")" 1
 eq "no token anywhere in the state dir" "$(grep -rl "$TOK" "$FLEET_STATE" | wc -l | tr -d ' ')" 0
-eq "ledger is mode 600" "$(stat -f %Lp "$L" 2>/dev/null || stat -c %a "$L")" 600
+eq "ledger is mode 600" "$(mode_of "$L")" 600
 
 # glab mr create through the same shim (a symlink named glab)
 FLEET_NAME=cx PATH=$SHIM:$BASEPATH glab mr create --fill > /dev/null 2>&1
@@ -225,24 +236,25 @@ out=$(FLEET_NAME=cx PATH=$SHIM:/usr/bin:/bin gh pr create 2>&1); rs=$?
 eq "no real gh: exit 127" "$rs" 127
 
 # ---- (3) issue #238: a codex lane's login shell, against the user's own login PATH
+if [ -z "$ZSH" ]; then echo "SKIP (3) codex zsh login shell: no zsh on this box"; else
 roster pr-cx-probe codex "$(sid 50)" pr-cx-alt codex "$(sid 51)" pr-cx-nowrap codex "$(sid 52)"
-PROBE='print -r -- "$PATH" > "$STUB_LOG/probe.path"; command -v gh > "$STUB_LOG/probe.gh"; print -r -- "${ZDOTDIR-unset} ${FAKE_ZPROFILE-none}" > "$STUB_LOG/probe.env"; gh pr create --title t --body b'
+PROBE='print -r -- "$PATH" > "$STUB_LOG/probe.path"; command -v gh > "$STUB_LOG/probe.gh"; print -r -- "${FAKE_ZPROFILE-none} ${FAKE_ZSHRC-none}" > "$STUB_LOG/probe.env"; gh pr create --title t --body b'
 out=$("$F" launch --dry-run --cli codex --dir "$T" pr-cx-probe prompt "$T/prompt.txt" 2>&1)
 script_of "$out" > "$T/lane-cx-probe.sh"
 STUB_CMD=$PROBE STUB_PR=150 PATH=$BASEPATH bash "$T/lane-cx-probe.sh" > /dev/null 2>&1
-ref=$(cd "$T" && env -u ZDOTDIR -u FLEET_USER_ZDOTDIR HOME="$HOME" PATH="$BASEPATH" zsh -lc 'print -r -- "$PATH"')
+ref=$(cd "$T" && env -u ZDOTDIR -u FLEET_USER_ZDOTDIR HOME="$HOME" PATH="$BASEPATH" zsh -lc 'rc=${ZDOTDIR:-$HOME}/.zshrc; [[ -r $rc ]] && . "$rc"; print -r -- "$PATH"')
 got=$(tr ':' '\n' < "$STUB_LOG/probe.path" | grep -vx "$SRC/lib/pr-shim" | paste -sd: -)
 eq "codex login shell: PATH minus the shim dir is the user's own login PATH" "$got" "$ref"
 eq "codex login shell: the shim dir is first on PATH" "$(cut -d: -f1 < "$STUB_LOG/probe.path")" "$SRC/lib/pr-shim"
 eq "codex login shell: command -v gh is the shim" "$(cat "$STUB_LOG/probe.gh")" "$SRC/lib/pr-shim/gh"
-eq "codex login shell: the user's .zprofile ran (from the ZDOTDIR their .zshenv set) and ZDOTDIR is theirs again" \
-  "$(cat "$STUB_LOG/probe.env")" "$HOME/zd zd"
+eq "codex login shell: the user's .zprofile and .zshrc ran, from the ZDOTDIR their .zshenv set" \
+  "$(cat "$STUB_LOG/probe.env")" "zd zd"
 eq "codex login shell: the stubbed gh pr create wrote one row" "$(rows_for pr-cx-probe | jq -r '"\(.number) \(.session_id) \(.source)"')" "150 $(sid 50) shim"
 # a ZDOTDIR the user already had at launch is the one their startup files are read from, and is handed back
 out=$("$F" launch --dry-run --cli codex --dir "$T" pr-cx-alt prompt "$T/prompt.txt" 2>&1)
 script_of "$out" > "$T/lane-cx-alt.sh"
 ZDOTDIR=$HOME/zalt STUB_CMD=$PROBE STUB_PR=151 PATH=$BASEPATH bash "$T/lane-cx-alt.sh" > /dev/null 2>&1
-eq "user ZDOTDIR at launch: their files ran and ZDOTDIR is theirs" "$(cat "$STUB_LOG/probe.env")" "$HOME/zalt zalt"
+eq "user ZDOTDIR at launch: their files ran from it" "$(cat "$STUB_LOG/probe.env")" "zalt zalt"
 eq "user ZDOTDIR at launch: gh is the shim" "$(cat "$STUB_LOG/probe.gh")" "$SRC/lib/pr-shim/gh"
 eq "user ZDOTDIR at launch: one row" "$(rows_for pr-cx-alt | jq -r .number)" 151
 # control: the same login shell without the wrapper (ZDOTDIR line dropped) loses the shim and records nothing
@@ -251,6 +263,13 @@ script_of "$out" | grep -v 'ZDOTDIR' > "$T/lane-cx-nowrap.sh"
 STUB_CMD=$PROBE STUB_PR=152 PATH=$BASEPATH bash "$T/lane-cx-nowrap.sh" > /dev/null 2>&1
 eq "control: login shell without the wrapper finds the user's gh first" "$(cat "$STUB_LOG/probe.gh")" "$T/userbin/gh"
 eq "control: login shell without the wrapper records nothing" "$(rows_for pr-cx-nowrap | grep -c .)" 0
+# an interactive shell's history file is the user's, not the wrapper dir's (macOS /etc/zshrc sets HISTFILE from
+# ZDOTDIR before the wrapper .zshrc runs)
+want=$(cd "$T" && env -u ZDOTDIR HOME="$HOME" PATH="$BASEPATH" zsh -ic 'print -r -- ${HISTFILE-unset}' 2>/dev/null </dev/null | tail -1)
+got=$(cd "$T" && env HOME="$HOME" ZDOTDIR="$ZD" PATH="$SHIM:$BASEPATH" zsh -ic 'print -r -- ${HISTFILE-unset}' 2>/dev/null </dev/null | tail -1)
+eq "interactive zsh: HISTFILE is the user's own" "$got" "$want"
+hasnt "interactive zsh: HISTFILE is not in the wrapper dir" "$got" "$ZD"
+fi
 
 # ---- (4) issue #238: gh pr create from a terminal (a codex PTY command, a person in a lane's shell)
 onpty() { # run a command on a fresh pty (stdin, stdout, stderr all the tty); print what it wrote, exit with its code
@@ -281,6 +300,9 @@ out=$(onpty env FLEET_NAME=cx PATH="$SHIM:$BASEPATH" STUB_PR=61 STUB_GH_FAIL=1 g
 eq "tty failure: exit code 1 passes through" "$rs" 1
 has "tty failure: gh's output reached the terminal" "$out" "partial stdout line"
 eq "tty failure: no row" "$(grep -c '"number": 61' "$L")" 0
+out=$(onpty env FLEET_NAME=cx PATH="$SHIM:$BASEPATH" STUB_PR=63 STUB_GH_NOISE=1 gh pr create --title t); rs=$?
+eq "tty, another PR URL on stderr first: exit 0" "$rs" 0
+eq "tty, another PR URL on stderr first: only the created PR is recorded" "$(rows_for cx | jq -r 'select(.number==63 or .number==9) | .number' | paste -sd, -)" 63
 out=$(onpty env FLEET_NAME=cx PATH="$SHIM:$BASEPATH" STUB_RC=4 gh api x); rs=$?
 eq "tty: other commands untouched (exit 4)" "$rs" 4
 # a terminal stdout with stderr redirected: gh runs untouched (no pty in between), nothing recorded
@@ -288,7 +310,7 @@ out=$(onpty bash -c 'FLEET_NAME=cx PATH="$0" STUB_PR=62 gh pr create 2>/dev/null
 eq "tty stdout, stderr redirected: exit 0" "$rs" 0
 eq "tty stdout, stderr redirected: gh had the terminal itself" "$(cat "$STUB_LOG/realgh.tty")" tty
 eq "tty stdout, stderr redirected: no row" "$(grep -c '"number": 62' "$L")" 0
-eq "tty: the ledger is still mode 600" "$(stat -f %Lp "$L" 2>/dev/null || stat -c %a "$L")" 600
+eq "tty: the ledger is still mode 600" "$(mode_of "$L")" 600
 
 if [ "$fails" -gt 0 ]; then echo "test_pr_shim: $fails FAIL"; exit 1; fi
 echo "test_pr_shim: all PASS"

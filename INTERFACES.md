@@ -1115,8 +1115,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
     JSON holding `pr create` or `mr create`; the Python side records a row (source hook, cli claude, session id and
     transcript path from the hook JSON, lane `$FLEET_NAME`) for each PR URL in the tool output when the command runs
     `gh pr create` or `glab mr create`. No `$FLEET_MESH` (not a lane): a no-op. Always exit 0, prints nothing.
-  - `shim FILE` (issue #232): the recorder behind `lib/pr-shim/gh` (and `glab`, a symlink to it). FILE holds the stdout
-    of a `gh pr create` (`glab mr create`) that exited 0; one row per PR URL in it (source shim, lane `$FLEET_NAME`, CLI
+  - `shim [--last] FILE` (issue #232): the recorder behind `lib/pr-shim/gh` (and `glab`, a symlink to it). FILE holds
+    the stdout of a `gh pr create` (`glab mr create`) that exited 0; one row per PR URL in it (`--last`, for a
+    terminal run's typescript, issue #238: only the last PR URL) (source shim, lane `$FLEET_NAME`, CLI
     and session id from the lane's roster entry read now, transcript empty). A lane whose roster cli is claude is
     skipped: the hook is the writer for that kind. The ledger lock is waited on for up to 10 s, then the row is appended
     anyway. Always exit 0, prints nothing.
@@ -1126,18 +1127,20 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
     command but `pr create`, outside a lane (no `FLEET_NAME` or `FLEET_STATE`), or with `FLEET_PR_SHIM=0`. For
     `pr create` in a lane: stdout through `tee` to a 0600 temp file, stderr untouched, exit with gh's code, then
     `shim FILE` on exit 0. From a terminal (stdin, stdout and stderr all a tty; issue #238) gh runs as
-    `script -q FILE gh ...` (BSD script, which exits with gh's code) so it keeps its terminal; a terminal stdout with
-    stdin or stderr redirected, or a util-linux script, execs gh untouched and records nothing. No gh after it on
+    `script -q FILE gh ...` (BSD) or `script -q -e -c "<argv quoted by printf %q>" FILE` (util-linux), which exit
+    with gh's code, so gh keeps its terminal; then `shim --last FILE`. A terminal stdout with stdin or stderr
+    redirected, or no script, execs gh untouched and records nothing. No gh after it on
     PATH: `gh: command not found`, exit 127.
   - Codex login shells (issue #238): a codex lane's script also has
     `[ "${ZDOTDIR:-}" = <zd> ] || { [ -z "${ZDOTDIR+x}" ] || export FLEET_USER_ZDOTDIR="$ZDOTDIR"; export ZDOTDIR=<zd>; }`
     with `<zd>` = `<kit>/lib/pr-shim/zdotdir` (`FLEET_PR_SHIM=0` at launch leaves it out). Each of its `.zshenv`,
     `.zprofile`, `.zshrc` and `.zlogin` sources the user's file of the same name from their ZDOTDIR
     (`FLEET_USER_ZDOTDIR`, else `$HOME`, following a ZDOTDIR their `.zshenv` sets), then `after.zsh` moves
-    `lib/pr-shim` to the front of PATH with a string edit (a `typeset -U path` keeps the user's duplicates). The
-    shell's last startup file (`.zlogin` for a login shell, `.zshrc` for an interactive one, else `.zshenv`) hands
-    ZDOTDIR back to the user's value, or unsets it. Only zsh is covered; codex with a bash login shell keeps PATH
-    as bash's startup files leave it.
+    `lib/pr-shim` to the front of PATH with a string edit (a `typeset -U path` keeps the user's duplicates);
+    `before.zsh` first points a `HISTFILE`, `SHELL_SESSION_DIR` or `SHELL_SESSION_FILE` that a system file set inside
+    the wrapper dir back at the user's ZDOTDIR. ZDOTDIR stays on the wrapper dir after startup: codex's shell
+    snapshot (0.166) runs the login startup and then sources `${ZDOTDIR:-$HOME}/.zshrc` itself, which must come
+    through the wrapper too. Only zsh is covered; codex with a bash shell keeps PATH as bash's startup files leave it.
   - `record URL [--lane NAME] [--cli C] [--session ID] [--transcript PATH]`: a manual row, for a PR the hook or shim
     missed; lane defaults to `$FLEET_NAME`, CLI and session id to its roster entry.
   - `backfill [--projects DIR] [--budget SECS] [--json]`: reads Claude Code's `{"type":"pr-link", "sessionId",

@@ -294,13 +294,23 @@ def cmd_shim(args):
     create`) that exited 0 in the lane FLEET_NAME. One shim row per PR URL in it; the CLI and session id are the lane's
     roster entry at this moment (codex and opencode ids reach the roster only after the launch proof). A claude lane
     is skipped: its PostToolUse hook is the one writer for that kind, with the exact session id and transcript path.
-    Never fails, prints nothing."""
+    With --last (issue #238: a terminal run's typescript, which also holds stderr, echoed typing and an editor's
+    screen) only the last PR URL counts: gh prints the new PR's URL last. Never fails, prints nothing."""
     try:
         lane = os.environ.get("FLEET_NAME") or ""
+        args = list(args)
+        last = "--last" in args
+        if last:
+            args.remove("--last")
         if not lane or len(args) != 1:
             return 0
         with open(args[0], errors="replace") as f:
-            urls = all_urls(f.read(1 << 20))
+            text = f.read(1 << 20) if not last else f.read()[-(1 << 20):]
+        if last:
+            ms = list(URL_RE.finditer(text))
+            urls = [pr_tuple(ms[-1].group(1), ms[-1].group(2), ms[-1].group(3), ms[-1].group(0))] if ms else []
+        else:
+            urls = all_urls(text)
         if not urls:
             return 0
         e = lane_entry(lane)
