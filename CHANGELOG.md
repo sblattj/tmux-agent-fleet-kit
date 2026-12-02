@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `test/test_roster_lock_frozen_taker.sh` no longer fails when a real fleet on the same machine launches or parks a lane during the run. Its guard took a checksum of the live `roster.json` and an `ls -ld` of the live `roster.lock.d`, so any write by anyone looked like a leak. A full `-j3` suite failed this way while a lane was parked mid-run. The guard now looks in the live state dir only for lock artifacts that name one of the test's own pids (`roster.lock.d/pid`, `claim.<pid>.*`, `roster.lock.d.free.<pid>.*`). It checks at the frozen point of each round and again at the end, where a pid that is alive is skipped as reused. An anchor check must find the same footprint in the test's own state dir, so a change to the lock layout in `lib/` fails the test instead of blinding the guard. In-file controls on fake live dirs cover both sides: foreign churn reads clean, and a planted test pid or claim reads dirty. Under a loop that kept rewriting a fake live `roster.json` and lock dir, the old test failed 3 of 3 runs and the new one passed 3 of 3. Two copies made to leak a test lock record into that dir both fail the guard. `test_bootstrap.sh` and `test_remote.sh` likewise stop taking checksums of the real `~/.zshenv`, `~/.ssh/authorized_keys` and `/etc/ssh/sshd_config.d`, which a dotfiles sync or a hand-added key could change mid-run. They now look for their own temp-dir paths and test keys, and for a change to the kit's own drop-in. (#264)
+
 ## v0.55.11 (2026-12-02)
 
 ### Fixed
