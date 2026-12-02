@@ -100,7 +100,10 @@ Writers update roster.json atomically (write temp file in the same dir, then `mv
 (issue #224): every bash writer goes through `roster_merge` / `roster_del` in `lib/fleet_roster.sh`, every Python writer
 through `lib/fleet_roster.py` (`merge`, `delete`, `update`, or `locked()` around its own read-modify-write). The lock
 is flock(1) on `roster.lock` when `flock` is on PATH, else the mkdir lock `roster.lock.d/` holding the owner pid; a
-mkdir lock whose owner pid is gone (or that has no pid for 5 s) is taken over with a WARN. `FLEET_ROSTER_LOCK=flock|mkdir`
+mkdir lock whose owner pid is gone (or that has no pid for 5 s) is taken over with a WARN, in place (issue #237): the
+owner file is installed by one exclusive hard link (`ln` of a complete temp file to `pid`), a taker first renames the
+dead owner's `pid` to a claim file (one renamer wins), and only the holder's unlock renames the dir away, so a burst
+of writers after a crash can never give the lock two holders. `FLEET_ROSTER_LOCK=flock|mkdir`
 forces the mechanism (every writer of one fleet must use the same one); `FLEET_ROSTER_LOCK_TIMEOUT` (30 s) bounds the
 wait, after which the writer FAILs `could not lock ...` and writes nothing. Readers take no lock.
 

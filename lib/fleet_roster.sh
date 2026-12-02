@@ -7,8 +7,12 @@
 # (macOS) holding an owner pid. lib/fleet_roster.py takes the same lock the same way, so Python writers join it.
 #   FLEET_ROSTER_LOCK=flock|mkdir   force the mechanism (every writer of one fleet must pick the same one)
 #   FLEET_ROSTER_LOCK_TIMEOUT=SECS  how long a writer waits for the lock (default 30), then fails without writing
-# A mkdir lock whose owner pid is gone is stale and is taken over (renamed away, never rm -rf then mkdir, which two
-# waiters can both win). One with no owner file for 5 s (its holder died between mkdir and writing the pid) too.
+# A mkdir lock whose owner pid is gone is stale and is taken over in place (issue #237): the owner file is always
+# installed by one exclusive hard link of a complete temp file (ln fails if pid exists), and a taker first renames
+# the dead owner's pid file to a claim (only one renamer wins), checks it holds the pid it judged dead, then links its
+# own. Nobody but the holder's unlock ever renames or removes roster.lock.d, so a burst of waiters can't slip a mkdir
+# into a gap and give the lock two holders. One with no owner file for 5 s (its holder died between mkdir and linking
+# the pid) is taken by that same exclusive link.
 
 ROSTER_LOCK_FD=9
 
@@ -26,8 +30,16 @@ roster_write_owner() { # file: write this (sub)shell's own pid. $$ is the parent
 
 roster_pid_alive() { [ -n "${1:-}" ] && ps -p "$1" >/dev/null 2>&1; }
 
+roster_install_pid() { # dir -> 0 when this (sub)shell now owns dir: its pid linked to dir/pid in one exclusive step
+  local tmp rc=1
+  tmp=$(mktemp "$1/own.XXXXXX" 2>/dev/null) || return 1
+  roster_write_owner "$tmp" && ln "$tmp" "$1/pid" 2>/dev/null && rc=0
+  rm -f "$tmp"
+  return "$rc"
+}
+
 roster_lock() { # -> 0 holding the lock, 1 timed out (nothing held)
-  local kind timeout d pid nopid=0 waited=0 stale
+  local kind timeout d pid nopid=0 waited=0 claim
   timeout=${FLEET_ROSTER_LOCK_TIMEOUT:-30}
   kind=$(roster_lock_kind)
   mkdir -p "$STATE"
@@ -39,46 +51,51 @@ roster_lock() { # -> 0 holding the lock, 1 timed out (nothing held)
   fi
   d=$STATE/roster.lock.d
   # 10 tries a second; bounded by timeout (whole seconds, counted in tenths)
-  while ! mkdir "$d" 2>/dev/null; do
+  while :; do
+    if mkdir "$d" 2>/dev/null; then
+      if roster_install_pid "$d"; then ROSTER_LOCK_HELD=mkdir; return 0; fi
+      # a waiter took this pid-less dir over after its grace (we stalled): it is theirs now
+    fi
     pid=$(cat "$d/pid" 2>/dev/null || true)
     if [ -n "$pid" ]; then
       nopid=0
       if ! roster_pid_alive "$pid"; then
-        stale=$d.stale.$$.$RANDOM
-        if mv "$d" "$stale" 2>/dev/null; then
-          if [ "$(cat "$stale/pid" 2>/dev/null || true)" = "$pid" ]; then
-            rm -rf "${stale:?}"
+        claim=$d/claim.$$.$RANDOM$RANDOM
+        if mv "$d/pid" "$claim" 2>/dev/null; then # only one claimer can take this pid file
+          if [ "$(cat "$claim" 2>/dev/null || true)" = "$pid" ] && roster_install_pid "$d"; then
+            rm -f "$claim"
             echo "WARN took over a stale roster lock (owner pid $pid is gone)" >&2
-          else # another waiter took it over and a live writer holds it now: hand it back
-            mv "$stale" "$d" 2>/dev/null || rm -rf "${stale:?}"
+            ROSTER_LOCK_HELD=mkdir; return 0
           fi
+          ln "$claim" "$d/pid" 2>/dev/null # not the dead owner's: put it back, never over anyone's
+          rm -f "$claim"
           continue
         fi
       fi
     elif [ -d "$d" ]; then
       nopid=$((nopid + 1))
       if [ "$nopid" -ge 50 ]; then
-        stale=$d.stale.$$.$RANDOM
-        if mv "$d" "$stale" 2>/dev/null; then
-          if [ -e "$stale/pid" ]; then mv "$stale" "$d" 2>/dev/null || rm -rf "${stale:?}"; else
-            rm -rf "${stale:?}"; echo "WARN took over a roster lock with no owner pid" >&2; fi
+        nopid=0
+        if roster_install_pid "$d"; then
+          echo "WARN took over a roster lock with no owner pid" >&2
+          ROSTER_LOCK_HELD=mkdir; return 0
         fi
-        nopid=0; continue
+        continue
       fi
     fi
     waited=$((waited + 1))
     [ "$waited" -lt $((timeout * 10)) ] || return 1
     sleep 0.1
   done
-  roster_write_owner "$d/pid"
-  ROSTER_LOCK_HELD=mkdir
-  return 0
 }
 
 roster_unlock() {
+  local gone
   case ${ROSTER_LOCK_HELD:-} in
     flock) flock -u "$ROSTER_LOCK_FD" 2>/dev/null; eval "exec $ROSTER_LOCK_FD>&-" ;;
-    mkdir) rm -rf "${STATE:?}/roster.lock.d" ;;
+    mkdir) # rename it away first, so a late put-back never lands in a half-removed dir
+      gone=$STATE/roster.lock.d.free.$$.$RANDOM$RANDOM
+      if mv "$STATE/roster.lock.d" "$gone" 2>/dev/null; then rm -rf "${gone:?}"; fi ;;
   esac
   ROSTER_LOCK_HELD=
 }
