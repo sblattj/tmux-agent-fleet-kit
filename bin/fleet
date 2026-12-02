@@ -739,11 +739,6 @@ cmd_launch() {
       fi ;;
     codex)
       cmd="$q_bin --dangerously-bypass-approvals-and-sandbox$rflags"
-      # issue #232: codex runs each command in a login shell (zsh -lc), and on macOS a login shell rebuilds PATH
-      # (path_helper, rc files), which puts the PR shim dir behind the dirs that hold the real gh. A non-login shell
-      # keeps the lane's PATH as launched. FLEET_CODEX_LOGIN_SHELL=1 keeps login shells (the shim then records only
-      # if PATH still finds it first); FLEET_PR_SHIM=0 drops both.
-      if [ "${FLEET_PR_SHIM:-1}" != 0 ] && [ "${FLEET_CODEX_LOGIN_SHELL:-0}" != 1 ]; then cmd="$cmd -c allow_login_shell=false"; fi
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
       cmd="$cmd -C $q_dir"
       if [ "$resume" = 1 ]; then cmd="$cmd resume $sid"; else cmd="$cmd$first"; fi ;;
@@ -833,6 +828,15 @@ unset FLEET_COST_TAG
   # explicit --env PATH=... is exported after this line, so it wins.
   local prpath=
   [ "${FLEET_PR_SHIM:-1}" = 0 ] || prpath="export PATH=$(printf '%q' "$ROOT/lib/pr-shim"):\$PATH"
+  # issue #238: codex runs each command in a login shell (zsh -lc), and on macOS /etc/zprofile's path_helper and the
+  # user's own startup files put dirs ahead of the shim. ZDOTDIR points zsh at lib/pr-shim/zdotdir, whose startup
+  # files run the user's own (from their ZDOTDIR, kept in FLEET_USER_ZDOTDIR, else $HOME) and then move the shim
+  # back to the front of PATH, so the login shell is kept and PATH is otherwise the user's own.
+  if [ "${FLEET_PR_SHIM:-1}" != 0 ] && [ "$cli" = codex ]; then
+    local q_zd; q_zd=$(printf '%q' "$ROOT/lib/pr-shim/zdotdir")
+    prpath="$prpath
+[ \"\${ZDOTDIR:-}\" = $q_zd ] || { [ -z \"\${ZDOTDIR+x}\" ] || export FLEET_USER_ZDOTDIR=\"\$ZDOTDIR\"; export ZDOTDIR=$q_zd; }"
+  fi
   local body
   body=$(cat <<EOF
 #!/usr/bin/env bash

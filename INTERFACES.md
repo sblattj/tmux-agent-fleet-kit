@@ -1123,11 +1123,21 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   - The shim (`lib/pr-shim/gh`): every lane's launch script has `export PATH=<kit>/lib/pr-shim:$PATH` right after the
     `FLEET_NAME` line (`FLEET_PR_SHIM=0` at launch leaves it out; an `--env PATH=...` comes later and wins). It drops
     its own dir from PATH, runs the next `gh` with the same args, stdin, cwd and env, and execs it untouched for every
-    command but `pr create`, outside a lane (no `FLEET_NAME` or `FLEET_STATE`), with `FLEET_PR_SHIM=0`, or when stdout is
-    a terminal. For `pr create` in a lane: stdout through `tee` to a 0600 temp file, stderr untouched, exit with gh's
-    code, then `shim FILE` on exit 0. No gh after it on PATH: `gh: command not found`, exit 127. Codex lanes launch
-    with `-c allow_login_shell=false` (fresh and resume) so their commands run in `zsh -c`, not `zsh -lc`, which on
-    macOS rebuilds PATH behind the shim; `FLEET_CODEX_LOGIN_SHELL=1` or `FLEET_PR_SHIM=0` at launch leaves it out.
+    command but `pr create`, outside a lane (no `FLEET_NAME` or `FLEET_STATE`), or with `FLEET_PR_SHIM=0`. For
+    `pr create` in a lane: stdout through `tee` to a 0600 temp file, stderr untouched, exit with gh's code, then
+    `shim FILE` on exit 0. From a terminal (stdin, stdout and stderr all a tty; issue #238) gh runs as
+    `script -q FILE gh ...` (BSD script, which exits with gh's code) so it keeps its terminal; a terminal stdout with
+    stdin or stderr redirected, or a util-linux script, execs gh untouched and records nothing. No gh after it on
+    PATH: `gh: command not found`, exit 127.
+  - Codex login shells (issue #238): a codex lane's script also has
+    `[ "${ZDOTDIR:-}" = <zd> ] || { [ -z "${ZDOTDIR+x}" ] || export FLEET_USER_ZDOTDIR="$ZDOTDIR"; export ZDOTDIR=<zd>; }`
+    with `<zd>` = `<kit>/lib/pr-shim/zdotdir` (`FLEET_PR_SHIM=0` at launch leaves it out). Each of its `.zshenv`,
+    `.zprofile`, `.zshrc` and `.zlogin` sources the user's file of the same name from their ZDOTDIR
+    (`FLEET_USER_ZDOTDIR`, else `$HOME`, following a ZDOTDIR their `.zshenv` sets), then `after.zsh` moves
+    `lib/pr-shim` to the front of PATH with a string edit (a `typeset -U path` keeps the user's duplicates). The
+    shell's last startup file (`.zlogin` for a login shell, `.zshrc` for an interactive one, else `.zshenv`) hands
+    ZDOTDIR back to the user's value, or unsets it. Only zsh is covered; codex with a bash login shell keeps PATH
+    as bash's startup files leave it.
   - `record URL [--lane NAME] [--cli C] [--session ID] [--transcript PATH]`: a manual row, for a PR the hook or shim
     missed; lane defaults to `$FLEET_NAME`, CLI and session id to its roster entry.
   - `backfill [--projects DIR] [--budget SECS] [--json]`: reads Claude Code's `{"type":"pr-link", "sessionId",

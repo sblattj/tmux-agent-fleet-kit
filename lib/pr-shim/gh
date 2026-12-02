@@ -5,11 +5,16 @@
 # - The real gh is the next `gh` on PATH after this directory, found at call time, so a user's own gh wrapper ahead of
 #   the binary (account routing by -R, GH_TOKEN, ...) still runs, with the same args, stdin, cwd and env. This
 #   directory is dropped from the PATH the real gh gets, so a wrapper that calls `gh` by name cannot loop back here.
-# - Outside a fleet lane (no FLEET_NAME or FLEET_STATE), for every command but `gh pr create`, and when stdout is a
-#   terminal (gh prompts and formats differently on a pipe): exec the real gh, untouched.
-# - `gh pr create` in a lane: stdout goes through tee (it is a pipe already, so gh sees no change), stderr and stdin
-#   are untouched, and the shim exits with gh's own exit code. On exit 0 the PR URL gh printed is recorded by
-#   `fleet_pr_ledger.py shim`, silently; a recording failure never changes the output or the exit code.
+# - Outside a fleet lane (no FLEET_NAME or FLEET_STATE) and for every command but `gh pr create`: exec the real gh,
+#   untouched.
+# - `gh pr create` in a lane, stdout a pipe or file: stdout goes through tee (a pipe already, so gh sees no change),
+#   stderr and stdin are untouched, and the shim exits with gh's own exit code.
+# - `gh pr create` in a lane from a terminal (stdin, stdout and stderr all a tty, as in a codex PTY command; issue
+#   #238): gh runs under BSD script(1), so it still has a terminal (prompts, colours), and the typescript is read
+#   afterwards; script exits with gh's exit code. A partly redirected terminal call, or no BSD script (util-linux
+#   script takes one command string, not argv), execs gh untouched and records nothing.
+# - On exit 0 the PR URL gh printed is recorded by `fleet_pr_ledger.py shim`, silently; a recording failure never
+#   changes the output or the exit code.
 # - Nothing here prints or logs an argument, a token or the environment; the ledger row holds the PR URL, lane,
 #   CLI and session id only. FLEET_PR_SHIM=0 in the lane's environment turns recording off.
 me=${BASH_SOURCE[0]}
@@ -42,15 +47,29 @@ done
 create=0
 case $name:$sub1:$sub2 in gh:pr:create|glab:mr:create) create=1 ;; esac
 
-if [ "$create" = 0 ] || [ -z "${FLEET_NAME:-}" ] || [ -z "${FLEET_STATE:-}" ] || [ "${FLEET_PR_SHIM:-1}" = 0 ] || [ -t 1 ] \
+if [ "$create" = 0 ] || [ -z "${FLEET_NAME:-}" ] || [ -z "${FLEET_STATE:-}" ] || [ "${FLEET_PR_SHIM:-1}" = 0 ] \
   || [ -z "$here" ] || [ ! -f "$here/../fleet_pr_ledger.py" ]; then
   exec "$real" "$@"
+fi
+tty=0
+if [ -t 1 ]; then
+  sc=$(type -P script 2>/dev/null)
+  if [ -t 0 ] && [ -t 2 ] && [ -n "$sc" ] && ! "$sc" --version 2>/dev/null | grep -q util-linux; then
+    tty=1
+  else
+    exec "$real" "$@"
+  fi
 fi
 
 out=$(umask 077; mktemp "${TMPDIR:-/tmp}/fleet-pr-shim.XXXXXX" 2>/dev/null) || exec "$real" "$@"
 trap 'rm -f "$out"' EXIT
-"$real" "$@" | tee "$out"
-rc=${PIPESTATUS[0]}
+if [ "$tty" = 1 ]; then
+  "$sc" -q "$out" "$real" "$@"
+  rc=$?
+else
+  "$real" "$@" | tee "$out"
+  rc=${PIPESTATUS[0]}
+fi
 if [ "$rc" = 0 ]; then
   python3 "$here/../fleet_pr_ledger.py" shim "$out" </dev/null >/dev/null 2>&1 || true
 fi

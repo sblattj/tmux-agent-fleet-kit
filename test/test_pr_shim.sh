@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# test_pr_shim.sh: issue #232, every CLI lane records the PR its session opens, with no manual step.
+# test_pr_shim.sh: issues #232 and #238, every CLI lane records the PR its session opens, with no manual step.
 # Scratch FLEET_STATE, made-up repos, lanes and session ids; stub CLIs and a stub gh; no tmux, nothing live.
 # (1) per launch path (claude, codex, opencode, kiro, agy): the lane script a dry-run launch prints is run with a stub
-#     CLI whose "shell tool" runs `gh pr create` (codex's as a login shell unless the launch turned that off; claude's
-#     then runs the role PostToolUse hook, as Claude Code does). Each lane ends with exactly one ledger row, its own lane
+#     CLI whose "shell tool" runs `gh pr create` (codex's in a real `zsh -lc`, with a made-up HOME whose startup files
+#     prepend the user's gh dirs the way brew shellenv and path_helper do; claude's then runs the role PostToolUse
+#     hook, as Claude Code does). Each lane ends with exactly one ledger row, its own lane
 #     name and session id (claude: the hook's row; the others: the shim's)
 # (2) the shim itself: output and exit code pass through unchanged on success and on failure, a failure records
 #     nothing, every other gh command and a non-lane shell are untouched, a user's own gh wrapper ahead on PATH still
 #     runs with the same args and GH_TOKEN, the real gh never sees the shim dir on PATH, no token lands in the state dir
+# (3) issue #238: a codex lane keeps its login shell; in it PATH minus the shim dir is the user's own login PATH,
+#     `command -v gh` is the shim, a stubbed gh pr create writes a row, and the user's ZDOTDIR is honoured
+# (4) issue #238: `gh pr create` from a terminal (stdin, stdout, stderr a tty) runs gh on a tty and is recorded
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
-unset GH_TOKEN GITHUB_TOKEN CLAUDE_CONFIG_DIR
+unset GH_TOKEN GITHUB_TOKEN CLAUDE_CONFIG_DIR ZDOTDIR
+command -v zsh >/dev/null 2>&1 || { echo "FAIL zsh is required (codex runs commands in zsh -lc)"; exit 1; }
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 F=$SRC/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-232.XXXXXX"); T=$(cd "$T" && pwd -P)
@@ -34,6 +39,7 @@ printf 'Open the PR.\n' > "$T/prompt.txt"
 cat > "$T/realbin/gh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$PATH" > "$STUB_LOG/realgh.path"
+t=notty; [ -t 1 ] && t=tty; printf '%s\n' "$t" > "$STUB_LOG/realgh.tty"
 case "$1 $2" in
   "pr create")
     if [ -n "${STUB_GH_FAIL:-}" ]; then
@@ -56,20 +62,17 @@ cat > "$T/userbin/gh" <<EOF
 printf 'wrapper args=%s token=%s\n' "\$*" "\${GH_TOKEN:+set}" >> "\$STUB_LOG/wrapper.log"
 exec "$T/realbin/gh" "\$@"
 EOF
-# an agent CLI's shell tool: runs one command in a shell. codex uses a login shell unless -c allow_login_shell=false;
-# on macOS a login shell rebuilds PATH (path_helper, rc files), modelled here as the pr-shim dir moving to the end
+# an agent CLI's shell tool: runs one command in a shell. codex, like the real one, runs it in a login shell
+# (zsh -lc) unless -c allow_login_shell=false; the others in bash -c
 cat > "$T/clis/agent" <<'EOF'
 #!/usr/bin/env bash
 kind=${0##*/}
 cmd=${STUB_CMD:-gh pr create --title t --body b}
-p=$PATH
+sh=(bash -c)
 if [ "$kind" = codex ]; then
-  case " $* " in *" allow_login_shell=false "*) ;; *)
-    p=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/pr-shim$' | tr '\n' ':'); p=${p%:}
-    printf '%s' "$PATH" | tr ':' '\n' | grep -q '/pr-shim$' && p=$p:$(printf '%s' "$PATH" | tr ':' '\n' | grep '/pr-shim$' | head -1) ;;
-  esac
+  case " $* " in *" allow_login_shell=false "*) sh=(zsh -c) ;; *) sh=(zsh -lc) ;; esac
 fi
-o=$(PATH=$p bash -c "$cmd" 2>"$STUB_LOG/$kind.err"); rc=$?
+o=$("${sh[@]}" "$cmd" 2>"$STUB_LOG/$kind.err"); rc=$?
 printf '%s\n' "$o" > "$STUB_LOG/$kind.out"
 if [ "$kind" = claude ]; then  # Claude Code runs the role's PostToolUse Bash hook with the tool call as JSON
   sid=; prev=
@@ -88,6 +91,12 @@ export FLEET_CLAUDE_BIN=$T/clis/claude FLEET_CODEX_BIN=$T/clis/codex FLEET_OPENC
 export FLEET_KIRO_BIN=$T/clis/kiro FLEET_AGY_BIN=$T/clis/agy
 # the lanes' PATH: the user's wrapper first, then the real gh, then only what the stubs need
 BASEPATH=$T/userbin:$T/realbin:$(dirname "$PY"):$(dirname "$JQ"):/usr/bin:/bin
+# the user's zsh startup files: .zshenv moves ZDOTDIR (a common setup), and that dir's .zprofile prepends the user's gh
+# dirs, as brew shellenv or an installer line does; after macOS /etc/zprofile's path_helper, which also reorders PATH
+mkdir -p "$HOME/zd" "$HOME/zalt"
+printf 'ZDOTDIR=$HOME/zd\n' > "$HOME/.zshenv"
+printf 'export PATH=%s:%s:$PATH FAKE_ZPROFILE=zd\n' "$T/userbin" "$T/realbin" > "$HOME/zd/.zprofile"
+printf 'export PATH=%s:%s:$PATH FAKE_ZPROFILE=zalt\n' "$T/userbin" "$T/realbin" > "$HOME/zalt/.zprofile"
 sid() { printf '%08d-0000-4000-8000-%012d' "$1" "$1"; }
 roster() { # name cli sid ... -> roster.json
   local j='{}'
@@ -133,20 +142,18 @@ eq "five lanes, five rows: nothing recorded twice" "$(wc -l < "$L" 2>/dev/null |
 out=$("$F" who-opened acme/widgets#102 2>&1)
 has "who-opened names the codex lane and its session" "$out" "opened by: lane pr-codex (codex)  session $(sid 2)"
 
-# codex: the launch turns its login shell off (fresh and resume); with FLEET_CODEX_LOGIN_SHELL=1 it stays a login shell
+# codex keeps its login shell (#238): no allow_login_shell flag, ZDOTDIR set to the kit's wrapper dir instead
+ZD=$SRC/lib/pr-shim/zdotdir
 out=$("$F" launch --dry-run --cli codex --dir "$T" pr-codex prompt "$T/prompt.txt" 2>&1)
-has "codex fresh launch: -c allow_login_shell=false" "$(script_of "$out")" "-c allow_login_shell=false"
+hasnt "codex fresh launch: login shell kept (no allow_login_shell flag)" "$(script_of "$out")" "allow_login_shell"
+has "codex lane script points ZDOTDIR at the wrapper dir" "$(script_of "$out")" "export ZDOTDIR=$ZD"
 out=$("$F" launch --dry-run --cli codex --dir "$T" pr-codex resume "$(sid 2)" 2>&1)
-has "codex resume: -c allow_login_shell=false before resume" "$(script_of "$out")" "-c allow_login_shell=false -C"
+hasnt "codex resume: login shell kept" "$(script_of "$out")" "allow_login_shell"
+has "codex resume: ZDOTDIR wrapper too" "$(script_of "$out")" "export ZDOTDIR=$ZD"
 out=$("$F" launch --dry-run --cli opencode --dir "$T" pr-opencode prompt "$T/prompt.txt" 2>&1)
-hasnt "control: opencode gets no codex flag" "$(script_of "$out")" "allow_login_shell"
-roster pr-cx-login codex "$(sid 20)"
-out=$(FLEET_CODEX_LOGIN_SHELL=1 "$F" launch --dry-run --cli codex --dir "$T" pr-cx-login prompt "$T/prompt.txt" 2>&1)
-body=$(script_of "$out")
-hasnt "FLEET_CODEX_LOGIN_SHELL=1: no allow_login_shell flag" "$body" "allow_login_shell"
-printf '%s\n' "$body" > "$T/lane-cx-login.sh"
-STUB_PR=120 PATH=$BASEPATH bash "$T/lane-cx-login.sh" > /dev/null 2>&1
-eq "control: a codex login shell (PATH rebuilt, shim last) records nothing" "$(rows_for pr-cx-login | grep -c .)" 0
+hasnt "control: opencode gets no ZDOTDIR" "$(script_of "$out")" "ZDOTDIR"
+out=$(FLEET_PR_SHIM=0 "$F" launch --dry-run --cli codex --dir "$T" pr-codex prompt "$T/prompt.txt" 2>&1)
+hasnt "FLEET_PR_SHIM=0: codex gets no ZDOTDIR" "$(script_of "$out")" "ZDOTDIR"
 out=$(FLEET_PR_SHIM=0 "$F" launch --dry-run --cli kiro --dir "$T" pr-kiro prompt "$T/prompt.txt" 2>&1)
 hasnt "FLEET_PR_SHIM=0: no pr-shim on the lane's PATH" "$(script_of "$out")" "pr-shim"
 out=$("$F" launch --dry-run --cli kiro --dir "$T" pr-kiro prompt "$T/prompt.txt" 2>&1)
@@ -216,6 +223,72 @@ eq "glab mr create: a gitlab row" "$(jq -r 'select(.lane=="cx" and .host=="gitla
 # no gh after the shim on PATH: gh's usual not-found exit
 out=$(FLEET_NAME=cx PATH=$SHIM:/usr/bin:/bin gh pr create 2>&1); rs=$?
 eq "no real gh: exit 127" "$rs" 127
+
+# ---- (3) issue #238: a codex lane's login shell, against the user's own login PATH
+roster pr-cx-probe codex "$(sid 50)" pr-cx-alt codex "$(sid 51)" pr-cx-nowrap codex "$(sid 52)"
+PROBE='print -r -- "$PATH" > "$STUB_LOG/probe.path"; command -v gh > "$STUB_LOG/probe.gh"; print -r -- "${ZDOTDIR-unset} ${FAKE_ZPROFILE-none}" > "$STUB_LOG/probe.env"; gh pr create --title t --body b'
+out=$("$F" launch --dry-run --cli codex --dir "$T" pr-cx-probe prompt "$T/prompt.txt" 2>&1)
+script_of "$out" > "$T/lane-cx-probe.sh"
+STUB_CMD=$PROBE STUB_PR=150 PATH=$BASEPATH bash "$T/lane-cx-probe.sh" > /dev/null 2>&1
+ref=$(cd "$T" && env -u ZDOTDIR -u FLEET_USER_ZDOTDIR HOME="$HOME" PATH="$BASEPATH" zsh -lc 'print -r -- "$PATH"')
+got=$(tr ':' '\n' < "$STUB_LOG/probe.path" | grep -vx "$SRC/lib/pr-shim" | paste -sd: -)
+eq "codex login shell: PATH minus the shim dir is the user's own login PATH" "$got" "$ref"
+eq "codex login shell: the shim dir is first on PATH" "$(cut -d: -f1 < "$STUB_LOG/probe.path")" "$SRC/lib/pr-shim"
+eq "codex login shell: command -v gh is the shim" "$(cat "$STUB_LOG/probe.gh")" "$SRC/lib/pr-shim/gh"
+eq "codex login shell: the user's .zprofile ran (from the ZDOTDIR their .zshenv set) and ZDOTDIR is theirs again" \
+  "$(cat "$STUB_LOG/probe.env")" "$HOME/zd zd"
+eq "codex login shell: the stubbed gh pr create wrote one row" "$(rows_for pr-cx-probe | jq -r '"\(.number) \(.session_id) \(.source)"')" "150 $(sid 50) shim"
+# a ZDOTDIR the user already had at launch is the one their startup files are read from, and is handed back
+out=$("$F" launch --dry-run --cli codex --dir "$T" pr-cx-alt prompt "$T/prompt.txt" 2>&1)
+script_of "$out" > "$T/lane-cx-alt.sh"
+ZDOTDIR=$HOME/zalt STUB_CMD=$PROBE STUB_PR=151 PATH=$BASEPATH bash "$T/lane-cx-alt.sh" > /dev/null 2>&1
+eq "user ZDOTDIR at launch: their files ran and ZDOTDIR is theirs" "$(cat "$STUB_LOG/probe.env")" "$HOME/zalt zalt"
+eq "user ZDOTDIR at launch: gh is the shim" "$(cat "$STUB_LOG/probe.gh")" "$SRC/lib/pr-shim/gh"
+eq "user ZDOTDIR at launch: one row" "$(rows_for pr-cx-alt | jq -r .number)" 151
+# control: the same login shell without the wrapper (ZDOTDIR line dropped) loses the shim and records nothing
+out=$("$F" launch --dry-run --cli codex --dir "$T" pr-cx-nowrap prompt "$T/prompt.txt" 2>&1)
+script_of "$out" | grep -v 'ZDOTDIR' > "$T/lane-cx-nowrap.sh"
+STUB_CMD=$PROBE STUB_PR=152 PATH=$BASEPATH bash "$T/lane-cx-nowrap.sh" > /dev/null 2>&1
+eq "control: login shell without the wrapper finds the user's gh first" "$(cat "$STUB_LOG/probe.gh")" "$T/userbin/gh"
+eq "control: login shell without the wrapper records nothing" "$(rows_for pr-cx-nowrap | grep -c .)" 0
+
+# ---- (4) issue #238: gh pr create from a terminal (a codex PTY command, a person in a lane's shell)
+onpty() { # run a command on a fresh pty (stdin, stdout, stderr all the tty); print what it wrote, exit with its code
+  "$PY" -c '
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+out = b""
+while True:
+    try:
+        d = os.read(fd, 4096)
+    except OSError:
+        break
+    if not d:
+        break
+    out += d
+_, st = os.waitpid(pid, 0)
+sys.stdout.buffer.write(out)
+sys.exit(os.waitstatus_to_exitcode(st))' "$@"
+}
+out=$(onpty env FLEET_NAME=cx PATH="$SHIM:$BASEPATH" STUB_PR=60 gh pr create --title t); rs=$?
+eq "tty: exit 0" "$rs" 0
+has "tty: the PR URL reached the terminal" "$out" "https://github.com/acme/widgets/pull/60"
+eq "tty: the real gh still had a terminal on stdout" "$(cat "$STUB_LOG/realgh.tty")" tty
+eq "tty: one row" "$(rows_for cx | jq -r 'select(.number==60) | .source')" shim
+out=$(onpty env FLEET_NAME=cx PATH="$SHIM:$BASEPATH" STUB_PR=61 STUB_GH_FAIL=1 gh pr create --title t); rs=$?
+eq "tty failure: exit code 1 passes through" "$rs" 1
+has "tty failure: gh's output reached the terminal" "$out" "partial stdout line"
+eq "tty failure: no row" "$(grep -c '"number": 61' "$L")" 0
+out=$(onpty env FLEET_NAME=cx PATH="$SHIM:$BASEPATH" STUB_RC=4 gh api x); rs=$?
+eq "tty: other commands untouched (exit 4)" "$rs" 4
+# a terminal stdout with stderr redirected: gh runs untouched (no pty in between), nothing recorded
+out=$(onpty bash -c 'FLEET_NAME=cx PATH="$0" STUB_PR=62 gh pr create 2>/dev/null' "$SHIM:$BASEPATH"); rs=$?
+eq "tty stdout, stderr redirected: exit 0" "$rs" 0
+eq "tty stdout, stderr redirected: gh had the terminal itself" "$(cat "$STUB_LOG/realgh.tty")" tty
+eq "tty stdout, stderr redirected: no row" "$(grep -c '"number": 62' "$L")" 0
+eq "tty: the ledger is still mode 600" "$(stat -f %Lp "$L" 2>/dev/null || stat -c %a "$L")" 600
 
 if [ "$fails" -gt 0 ]; then echo "test_pr_shim: $fails FAIL"; exit 1; fi
 echo "test_pr_shim: all PASS"
