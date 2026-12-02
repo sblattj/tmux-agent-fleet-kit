@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.57.4 (2026-12-02)
+
+### Fixed
+
+- A worker launch no longer fails when ROUTE or DECIDE was turned off with `fleet desks off --yes`. The launch guard checked only for live panes, so it ran `fleet desks up`, which leaves an off desk down, and then died with "ROUTE or DECIDE still has no live pane". An off desk now counts as down on purpose: the launch goes ahead with a `WARN <desk> is off` line saying messages to it queue, and `fleet desks up` runs only for a desk whose pane died (it still leaves the off one down). `fleet desks off ROUTE|DECIDE --yes` prints a WARN line saying launches continue and messages queue. (#279)
+- `fleet desks up --reopen DESK` refuses a desk that is off, naming `fleet desks on DESK`, the way `fleet reopen` does (dry run too). Before, the `--reopen` desk skipped the off check and came back. (#279)
+- `fleet tick` sends no `cron:` wake to an off desk whose pane is still live, and no `expiry` check for an off AUTH with a live pane. Only a parked AUTH was checked before. (#279)
+- `fleet desks off DESK` turns off a busy desk. It parked through the park command, which types `/compact` first and refused when the input box held text or the compact was not confirmed, so a busy desk could not be turned off. Now the compact waits at most `FLEET_DESKS_OFF_COMPACT_WAIT` seconds (default 120); on a busy box or an unconfirmed compact the desk is parked without the compact, with a WARN line giving the reason. Any other park refusal (no CLI binary, for example) is not retried and the desk stays on. (#279)
+- New tests, one per gap, each on its own temp state and tmux socket: `test/test_desks_off_gap1_launch.sh`, `test/test_desks_off_gap2_reopen.sh`, `test/test_desks_off_cron_wake.py`, `test/test_desks_off_gap4_busy.sh` (red on v0.57.3: 9, 8, 3 and 10 failures). (#279)
+
 ## v0.57.3 (2026-12-02)
 
 ### Added
