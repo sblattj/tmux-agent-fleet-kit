@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `fleet cost-mode on` no longer changes any model. The preset is now split into parts, `model`, `wake`, `idle_park` and `auto`, and a plain `on` turns on only `wake`, `idle_park` and `auto`: WATCH, LEARN and LISTEN automated ticks go off, desks wake on events, and the side desks park when idle, while every desk, the probe and every worker keep their model. Before, the one switch also moved every Claude desk and worker to `sonnet`, so there was no way to quiet the loops without giving up the model. `fleet cost-mode on model` turns on only the cheaper models, and `fleet cost-mode on all` is the full preset as before. Running `on` again with another list replaces the set: adding `auto` saves the current `fleet auto` state and turns it off, and dropping it puts that state back the way `off` does. An unknown part exits 2 and changes nothing. `cost-mode.json` now records `parts`, and `status`, `status --json` and the `fleet ls` footer show them. Upgrade note: a `cost-mode.json` written by an older version has no part list and reads as the default set, so a fleet that had the mode on keeps its models after the upgrade; run `fleet cost-mode on all` to keep the old behavior. `FLEET_COST_MODE=on` takes the default set too, and the new `FLEET_COST_MODE_PARTS` (a comma list or `all`) picks others. WATCH's scheduled suggested-repo refresh now skips only while the `auto` part is on. The spend guard, the artifact switch and the fresh reopen still apply with any parts on. `test/test_cost_mode_parts.sh` drives the real `bin/fleet`: a plain `on` keeps `opus` for ROUTE, DECIDE, the probe and a worker while auto goes off (red on v0.55.13, where it set `sonnet`), plus `on all`, `on model`, part changes with auto restore, the legacy file and the environment. (#267)
+
 ## v0.55.13 (2026-12-02)
 
 ### Fixed
