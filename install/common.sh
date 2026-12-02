@@ -668,6 +668,14 @@ fc_install_agy_roles() {
 # Last step of every installer (issue #9): bring the six desks up, windows deskA (AUTH over ROUTE | DECIDE) and deskB
 # (WATCH | LEARN over BROWSE), with this CLI. OUTBOX (#151) is opt-in and stays down unless roles.toml desks names it. Idempotent (live desks are left alone). --no-desks or FLEET_NO_DESKS=1 skips it;
 # --dry-run prints the command. Uses this repo's bin/fleet (FLEET_BIN overrides), not whatever `fleet` is on PATH.
+# issue #284: record that the kit is installed for <cli>, so `fleet doctor install` checks that CLI (and only the CLIs
+# with a marker, a roster lane, kit files in their config, or a FLEET_CLIS entry). One file per CLI, never in a dry run.
+fc_mark_installed() { # cli
+  [ "$FC_DRY" = 1 ] && return 0
+  mkdir -p "$FC_FLEET_DIR/installed" && printf 'v%s %s\n' "$(tr -d ' \n' < "$FC_REPO/VERSION" 2>/dev/null)" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$FC_FLEET_DIR/installed/$1" || fc_warn "could not write $FC_FLEET_DIR/installed/$1"
+}
+
 fc_desks_up() { # cli
   local cli=$1 fb=${FLEET_BIN:-$FC_REPO/bin/fleet}
   if [ "$FC_DESKS" = 0 ]; then fc_say "skipped: fleet desks up (--no-desks)"; return 0; fi

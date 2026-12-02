@@ -11,7 +11,7 @@ One line per kit file the installers place, with a verdict:
   missing   not installed
   foreign   a symlink, file or MCP entry that points at something else, or a desk.sh that is not the kit's
   ok        present and current (the CLAUDE.md import, the desk goal file, the Claude Code plugin)
-  optional  not installed and not required (the fleet MCP entry: install --mesh)
+  optional  not installed and not required (the fleet MCP entry: install --mesh), or a CLI the kit is not in use for
   invalid   a roles.toml that fails `fleet roles check` (issue #143; it is ignored until fixed)
   hint      not a finding, a note: the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
             that were open when the plugin was turned on (issue #95)
@@ -25,13 +25,20 @@ those dirs, the rendered rules (AGENTS.fleet.md), the ~/.claude/CLAUDE.md import
 links, the fleet MCP entry in ~/.claude.json, the Claude user and managed settings that lanes inherit (rm waiver,
 issue #88), the desk goal file the DECISIONS page and `fleet decisions desk`
 use, and roles.toml (invalid: it fails `fleet roles check`). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
+Issue #284: the Claude and agy items appear only for a CLI the kit is in use for: listed in FLEET_CLIS (env or
+rules.env; when set it is the whole answer), else an install marker ($FLEET_CONFIG_DIR/installed/<cli>), a roster lane
+with that cli, or the kit's own files in its config. Any other CLI with a config dir here is one `optional` cli item.
 Env: FLEET_PREFIX (~/.local)  FLEET_CONFIG_DIR / XDG_CONFIG_HOME  FLEET_STATE  FLEET_DESK_GOAL  FLEET_AGY_HOME (~/.gemini)
+     FLEET_CLIS
 """
+import glob
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.realpath(os.path.dirname(HERE))
@@ -39,6 +46,7 @@ KIT_SKILLS = os.path.join(ROOT, "skills")
 KIT_DESK = os.path.join(KIT_SKILLS, "running-the-decisions-desk", "desk.sh")
 IGNORE = {".DS_Store", "__pycache__"}
 FINDINGS = {"stale", "edited", "missing", "foreign", "blocks", "invalid"}
+RUN_TS = time.strftime("%Y%m%d%H%M%S")
 
 
 def home():
@@ -156,18 +164,133 @@ def item(kind, name, path, verdict, fix=None, detail=None):
             "fix": fix, "detail": detail}
 
 
+def state_dir():
+    return os.environ.get("FLEET_STATE") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.join(home(), ".local", "state"), "fleet")
+
+
+def agy_config():
+    return os.path.join(os.environ.get("FLEET_AGY_HOME") or os.path.join(home(), ".gemini"), "config")
+
+
+def claude_dir():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home(), ".claude")
+
+
+def kit_skill_names():
+    return sorted(n for n in os.listdir(KIT_SKILLS) if os.path.isdir(os.path.join(KIT_SKILLS, n)))
+
+
+# ---- issue #284: which CLIs the kit is in use for. A CLI's config dir or binary alone is not enough (agy's config dir
+# exists wherever agy ran, with or without the kit), so a CLI is checked only when one of these says so:
+#   FLEET_CLIS (env, else rules.env)   the list, when set, is the whole answer ("claude codex", commas or spaces)
+#   an install marker                  $FLEET_CONFIG_DIR/installed/<cli>, written by install/<cli>.sh
+#   a roster lane                      any $FLEET_STATE/roster.json entry with that cli
+#   the kit's own files in its config  installs from before the marker (plugin keys, the rules import, kit skills...)
+def setting_clis():
+    v = os.environ.get("FLEET_CLIS")
+    if v is None:
+        try:
+            with open(os.path.join(config_dir(), "rules.env")) as f:
+                for line in f:
+                    k, _, val = line.strip().partition("=")
+                    if k == "FLEET_CLIS":
+                        v = " ".join(shlex.split(val)) if val else ""
+        except (OSError, ValueError):
+            pass
+    if v is None or not v.strip():
+        return None
+    return set(x for x in re.split(r"[,\s]+", v.strip()) if x)
+
+
+def roster_clis():
+    try:
+        with open(os.path.join(state_dir(), "roster.json")) as f:
+            r = json.load(f)
+    except (OSError, ValueError):
+        return set()
+    rows = r.values() if isinstance(r, dict) else (r if isinstance(r, list) else [])
+    return set(e.get("cli") for e in rows if isinstance(e, dict) and e.get("cli"))
+
+
+def claude_footprint():
+    """The kit's own files in the Claude config: plugin keys, the rules import, an old kit skill, the fleet MCP entry."""
+    cdir = claude_dir()
+    try:
+        with open(os.path.join(cdir, "settings.json")) as f:
+            st = json.load(f)
+        if (st.get("extraKnownMarketplaces") or {}).get(MARKETPLACE) or PLUGIN_ID in (st.get("enabledPlugins") or {}):
+            return "the fleet plugin keys in settings.json"
+    except (OSError, ValueError, AttributeError):
+        pass
+    line = "@" + tilde(os.path.join(config_dir(), "AGENTS.fleet.md"))
+    for p, t in claude_md_chain(os.path.join(home(), ".claude", "CLAUDE.md")):
+        if "<!-- fleet-rules:begin -->" in t or line in [l.strip() for l in t.splitlines()]:
+            return "the fleet rules import in %s" % tilde(p)
+    sd = os.path.join(home(), ".claude", "skills")
+    if any(os.path.lexists(os.path.join(sd, n)) for n in kit_skill_names()):
+        return "an old kit skill in ~/.claude/skills"
+    try:
+        with open(os.path.join(home(), ".claude.json")) as f:
+            if (json.load(f).get("mcpServers") or {}).get("fleet"):
+                return "the fleet MCP entry in ~/.claude.json"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def agy_footprint():
+    cfg = agy_config()
+    if os.path.isfile(os.path.join(cfg, "rules", "fleet-rules.md")):
+        return "rules/fleet-rules.md"
+    if glob.glob(os.path.join(cfg, "agents", "fleet-*.md")):
+        return "the fleet agents"
+    try:
+        with open(os.path.join(cfg, "mcp_config.json")) as f:
+            if (json.load(f).get("mcpServers") or {}).get("fleet"):
+                return "the fleet MCP entry"
+    except (OSError, ValueError, AttributeError):
+        pass
+    sd = os.path.join(cfg, "skills")
+    if any(os.path.lexists(os.path.join(sd, n)) for n in kit_skill_names()):
+        return "kit skills"
+    return None
+
+
+def cli_in_use(cli):
+    """(in use?, why) for claude or agy (issue #284)."""
+    listed = setting_clis()
+    if listed is not None:
+        return (cli in listed, "%s FLEET_CLIS (%s)" % ("listed in" if cli in listed else "not in",
+                                                       " ".join(sorted(listed))))
+    if os.path.exists(os.path.join(config_dir(), "installed", cli)):
+        return True, "installed by install/%s.sh" % cli
+    if cli in roster_clis():
+        return True, "a %s lane in the roster" % cli
+    fp = claude_footprint() if cli == "claude" else agy_footprint() if cli == "agy" else None
+    if fp:
+        return True, "kit files found: " + fp
+    return False, "no install marker, no %s lane in the roster, no kit files in its config" % cli
+
+
+def unused_item(cli, path, why):
+    return item("cli", cli, path, "optional", None,
+                "the kit is not in use for %s here (%s); not checked. To use it: fleet install %s, or list it in "
+                "FLEET_CLIS in rules.env" % (cli, why, cli))
+
+
 def skill_targets():
-    """(cli, skills dir, install command) for each CLI whose config dir exists here."""
+    """(cli, skills dir, install command) for each CLI whose config dir exists here and that the kit is in use for."""
     t = []
-    agy = os.path.join(os.environ.get("FLEET_AGY_HOME") or os.path.join(home(), ".gemini"), "config")
-    if os.path.isdir(agy):
+    agy = agy_config()
+    if os.path.isdir(agy) and cli_in_use("agy")[0]:
         t.append(("agy", os.path.join(agy, "skills"), "fleet install agy"))
     return t
 
 
 def check_skills():
     items = []
-    kit = sorted(n for n in os.listdir(KIT_SKILLS) if os.path.isdir(os.path.join(KIT_SKILLS, n)))
+    kit = kit_skill_names()
     for cli, sdir, inst in skill_targets():
         for n in kit:
             src, dst = os.path.join(KIT_SKILLS, n), os.path.join(sdir, n)
@@ -206,7 +329,7 @@ PLUGIN_ID, MARKETPLACE = "fleet@fleet-kit", "fleet-kit"
 def check_plugin():
     """issue #79: claude loads the kit as the plugin fleet@fleet-kit, from the marketplace dir in settings.json.
     The settings keys are the whole install (claude installs and loads the plugin from them at start)."""
-    cdir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home(), ".claude")
+    cdir = claude_dir()
     if not os.path.isdir(cdir):
         return []
     sp = os.path.join(cdir, "settings.json")
@@ -225,10 +348,17 @@ def check_plugin():
         return [item("plugin", label, sp, "missing", "fleet install claude",
                      "the fleet skills (fleet:<name>) and the plugin's MCP servers do not load in your own sessions; "
                      "lanes still get them (fleet launch passes --plugin-dir)")]
+    if path and not os.path.isdir(path):
+        # issue #284: the checkout was moved or deleted; claude keeps serving its cached copy. The installer re-points
+        # a gone marketplace dir in place (`marketplace add` over the name), so no `marketplace remove` step, which
+        # can fail with "not found" and stop an && chain; --no-desks because a plain install ends with desks up
+        return [item("plugin", label, sp, "foreign", "fleet install claude --no-desks",
+                     "marketplace %s is %s, which no longer exists (moved or deleted checkout); claude keeps serving "
+                     "its cached copy of the old plugin" % (MARKETPLACE, path))]
     if not path or os.path.realpath(path) != ROOT:
-        return [item("plugin", label, sp, "foreign",
-                     "claude plugin marketplace remove %s && fleet install claude" % MARKETPLACE,
-                     "marketplace %s is %s, not this kit" % (MARKETPLACE, path or json.dumps(src)))]
+        return [item("plugin", label, sp, "foreign", "claude plugin marketplace add %s" % shlex.quote(ROOT),
+                     "marketplace %s is %s, not this kit; `marketplace add` re-points it here in place"
+                     % (MARKETPLACE, path or json.dumps(src)))]
     if on is not True:
         return [item("plugin", label, sp, "missing", "claude plugin enable %s" % PLUGIN_ID,
                      "the marketplace points at this kit but the plugin is not enabled")]
@@ -273,9 +403,27 @@ def check_old_claude_skills():
                             "an old link to this kit: the plugin serves it as fleet:%s, so it loads twice" % n))
         elif os.path.islink(dst):
             continue  # the user's own skill under that name: not the kit's to judge
-        elif os.path.exists(dst):
+        elif os.path.isdir(dst) and same_tree(src, dst):
             out.append(item("skill", label, dst, "stale", "rm -rf %s" % shlex.quote(dst),
-                            "an old copy: the plugin serves it as fleet:%s; this copy never updates" % n))
+                            "an old copy, the same as this kit (v%s): the plugin serves it as fleet:%s; this copy "
+                            "never updates" % (kit_version(), n)))
+        elif os.path.isdir(dst) and stale_release(n, dst):
+            out.append(item("skill", label, dst, "stale", "rm -rf %s" % shlex.quote(dst),
+                            "an old copy, the same as the %s release: the plugin serves it as fleet:%s; this copy "
+                            "never updates" % (stale_release(n, dst), n)))
+        elif os.path.exists(dst):
+            # issue #284: lines no kit release has may be local edits, so a move to a backup dir, never rm -rf
+            bak = os.path.join(state_dir(), "install-backups", "claude-skills")
+            addon = os.path.join(config_dir(), "skills", n + ".local.md")
+            why = "matches neither this kit (v%s) nor any release" % kit_version()
+            if not release_tags():
+                why = "differs from this kit (v%s); no release history to compare (not a git checkout)" % kit_version()
+            out.append(item("skill", label, dst, "edited",
+                            "mkdir -p %s && mv %s %s" % (shlex.quote(bak), shlex.quote(dst),
+                                                         shlex.quote(os.path.join(bak, n + "." + RUN_TS))),
+                            "an old copy that %s, so it may hold local edits (diff -r %s %s); keep those lines in "
+                            "%s (the per-skill add-on), then move the copy aside; the plugin serves it as fleet:%s"
+                            % (why, src, dst, tilde(addon), n)))
     return out + check_foreign_desks("claude", sdir, kit)
 
 
@@ -366,7 +514,7 @@ def render_rules(cfg):
             "this copy -->\n" % kit_version()) + body
 
 
-def check_rules():
+def check_rules(claude=True):
     cfg = config_dir()
     md = os.path.join(cfg, "AGENTS.fleet.md")
     items = []
@@ -386,7 +534,9 @@ def check_rules():
             else:
                 items.append(item("rules", "AGENTS.fleet.md", md, "edited",
                                   "fleet rules refresh (edit rules/AGENTS.fleet.md in the kit, not this copy)"))
-    if os.path.isdir(os.path.join(home(), ".claude")) and rules_scope(cfg) == "lanes":
+    if not claude:
+        pass  # issue #284: the kit is not in use for Claude Code here, so no CLAUDE.md check
+    elif os.path.isdir(os.path.join(home(), ".claude")) and rules_scope(cfg) == "lanes":
         # issue #94: no home import wanted; fleet launch passes the rules with each lane's role prompt
         cm = os.path.join(home(), ".claude", "CLAUDE.md")
         line = "@" + tilde(md)
@@ -490,9 +640,7 @@ def check_rm_waiver():
 
 
 def check_desk_goal():
-    st = os.environ.get("FLEET_STATE") or os.path.join(
-        os.environ.get("XDG_STATE_HOME") or os.path.join(home(), ".local", "state"), "fleet")
-    g = os.environ.get("FLEET_DESK_GOAL") or os.path.join(st, "desk.goal.json")
+    g = os.environ.get("FLEET_DESK_GOAL") or os.path.join(state_dir(), "desk.goal.json")
     if os.path.isfile(g):
         return [item("desk-goal", "desk goal file", g, "ok")]
     return [item("desk-goal", "desk goal file", g, "missing",
@@ -516,7 +664,21 @@ def check_roles():
 
 
 def doctor():
-    return check_plugin() + check_old_claude_skills() + check_skills() + check_rules() + check_bins() + check_mcp() + check_rm_waiver() + check_desk_goal() + check_roles()
+    """Issue #284: the Claude and agy items only for a CLI the kit is in use for; any other CLI whose config dir is
+    here gets one `optional` cli item instead (never a finding)."""
+    items = []
+    claude, why = cli_in_use("claude")
+    if claude:
+        items += check_plugin() + check_old_claude_skills()
+    elif os.path.isdir(claude_dir()):
+        items.append(unused_item("claude", claude_dir(), why))
+    agy, why = cli_in_use("agy")
+    if not agy and os.path.isdir(agy_config()):
+        items.append(unused_item("agy", agy_config(), why))
+    items += check_skills() + check_rules(claude) + check_bins()
+    if claude:
+        items += check_mcp() + check_rm_waiver()
+    return items + check_desk_goal() + check_roles()
 
 
 def roles_main(rest):

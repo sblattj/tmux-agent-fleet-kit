@@ -73,5 +73,6 @@ if [ -n "$FC_TRUST" ]; then
     '.trustedWorkspaces = ((.trustedWorkspaces // []) + [$d] | unique)'
 fi
 
+fc_mark_installed agy
 fc_desks_up agy
 fc_say "done: agy install (config in $CFG)"

@@ -88,5 +88,6 @@ if [ -n "$FC_TRUST" ]; then
   fi
 fi
 
+fc_mark_installed codex
 fc_desks_up codex
 fc_say "done: Codex install (rules in $CXH/AGENTS.md)"

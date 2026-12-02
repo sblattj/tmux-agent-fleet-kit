@@ -106,5 +106,6 @@ fc_install_opencode_roles "$CONF/opencode.json"
 
 fc_opencode_rules "$CONF"
 
+fc_mark_installed opencode
 fc_desks_up opencode
 fc_say "done: OpenCode install (config in $CONF)"

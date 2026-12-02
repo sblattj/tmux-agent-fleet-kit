@@ -4,7 +4,11 @@
 #     and `claude plugin install fleet@fleet-kit --scope user`. The plugin loads IN PLACE from this checkout: the
 #     skills (as fleet:<name>), the fleet mesh MCP server, the pinned cdp-toolkit MCP server and the skill add-on
 #     hook. Nothing is written under ~/.claude/skills, and `fleet update` moves the skills with the checkout.
-#     An old copied or linked kit skill in ~/.claude/skills is reported, never deleted.
+#     An old copied or linked kit skill in ~/.claude/skills is reported, never deleted: a copy equal to this kit gets
+#     an `rm -rf` hint, one that differs (an older release or local edits) a `mv` to a backup dir (issue #284).
+#     A plugin whose fleet-kit marketplace dir is gone (the checkout was moved or deleted) is re-pointed here with
+#     `claude plugin marketplace add <this checkout>`, which re-points the marketplace in place (issue #284); one
+#     loading from another checkout that still exists is left alone, with that one command to move it.
 #     When ~/.claude/settings.json is a symlink or sits in a git repo (dotfiles), claude would write into it, so the
 #     installer runs nothing and prints the two settings keys to add by hand (claude installs the plugin from them)
 #   - installs the pinned cdp-toolkit once (bin/fleet-cdp-toolkit install; --no-cdp-toolkit or FLEET_CDP_INSTALL=0
@@ -28,18 +32,20 @@
 #            run `claude plugin install` even when ~/.claude/settings.json is symlinked or git-tracked
 #   --rules-scope global|lanes  where the fleet rules load (default: the scope saved in rules.env, else global)
 #   --link   has no effect here any more: the plugin loads the skills from the checkout (agy still uses it)
+#   --plugin-only  only re-point a stale fleet-kit marketplace at this checkout, nothing else (what `fleet update` runs)
 # Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
-MESH=0 TRUST_ONLY=0 CDP=${FLEET_CDP_INSTALL:-1}
+MESH=0 TRUST_ONLY=0 PLUGIN_ONLY=0 CDP=${FLEET_CDP_INSTALL:-1}
 while [ $# -gt 0 ]; do
   if fc_common_flag "$@"; then shift "$FC_SHIFT"; continue; fi
   case $1 in
     --mesh) MESH=1; shift ;;
     --trust-only) TRUST_ONLY=1; shift ;;
     --no-cdp-toolkit) CDP=0; shift ;;
-    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+    --plugin-only) PLUGIN_ONLY=1; shift ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -66,21 +72,63 @@ cl() {
     alarm $t; waitpid($p, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' \
     "${FLEET_CLAUDE_CALL_TIMEOUT:-60}" "$CLAUDE_BIN" "$@" </dev/null
 }
-# the plugin as `claude plugin list --json` sees it: ok | disabled | absent | elsewhere:<dir>
+# the fleet-kit marketplace source in settings.json: its directory path, else the source as JSON, else empty
+mkt_source() {
+  [ -f "$SETTINGS" ] || return 0
+  jq -r --arg m "$MKT" '.extraKnownMarketplaces[$m].source // empty
+    | if .source == "directory" then .path else tojson end' "$SETTINGS" 2>/dev/null || true
+}
+# the plugin as `claude plugin list --json` sees it: ok | disabled | absent | gone:<dir> | elsewhere:<dir>
+# gone: the fleet-kit marketplace is a directory that no longer exists (claude 2.1.334 then lists the plugin with
+# readFromFolder null and keeps serving its cached copy; issue #284)
 plugin_state() {
-  local row dir en
+  local row dir en src
   row=$(cl plugin list --json 2>/dev/null | jq -r --arg id "$PLUGIN_ID" \
     '[.[]? | select(.id == $id)][0] // empty | "\(.enabled)\t\(.readFromFolder // "")"' 2>/dev/null) || row=
   [ -n "$row" ] || { echo absent; return; }
   en=${row%%$'\t'*}; dir=${row#*$'\t'}
-  if [ -z "$dir" ] || [ ! -d "$dir" ] || [ "$(fc_phys "$dir")" != "$(fc_phys "$FC_REPO")" ]; then echo "elsewhere:${dir:-?}"
+  if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+    src=$(mkt_source)
+    case $src in
+      /*) if [ -d "$src" ]; then echo "elsewhere:$src"; else echo "gone:$src"; fi ;;
+      "") echo "gone:${dir:-?}" ;;
+      *) echo "elsewhere:$src" ;;
+    esac
+  elif [ "$(fc_phys "$dir")" != "$(fc_phys "$FC_REPO")" ]; then echo "elsewhere:$dir"
   elif [ "$en" = true ]; then echo ok; else echo disabled; fi
+}
+# settings.json belongs to dotfiles (symlink or git): print the keys to set by hand and write nothing
+settings_managed() {
+  local keys
+  fc_md_managed "$SETTINGS" && [ "$FC_ALLOW_GIT" != 1 ] || return 1
+  keys=$(jq -cn --arg m "$MKT" --arg r "$FC_REPO" --arg id "$PLUGIN_ID" \
+    '{extraKnownMarketplaces: {($m): {source: {source: "directory", path: $r}}}, enabledPlugins: {($id): true}}')
+  fc_warn "not running claude plugin $1: $SETTINGS is $FC_MD_WHY (claude would write into it; nothing written)."
+  fc_warn "set these two keys in $FC_MD_SRC${FC_MD_ROOT:+ in the repo $FC_MD_ROOT} (claude loads the plugin from them at the next start):"
+  printf '    %s\n' "$keys" >&2
+  fc_warn "or rerun with --allow-git-dir to let claude write them"
+  return 0
+}
+# issue #284: the marketplace dir is gone, so point it at this checkout. `claude plugin marketplace add <dir>` over the
+# existing name re-points it in place (claude 2.1.334: "now points at dir:<new>"), so no `marketplace remove` first
+# (that step is the one that failed with "Marketplace 'fleet-kit' not found" in the issue).
+repoint_plugin() {
+  local was=$1 add="$CLAUDE_BIN plugin marketplace add $FC_REPO" st
+  settings_managed "marketplace add" && return 0
+  if [ "$FC_DRY" = 1 ]; then fc_say "would re-point: claude plugin marketplace $MKT $was (gone) -> $FC_REPO ($add)"; return 0; fi
+  if ! cl plugin marketplace add "$FC_REPO" >/dev/null; then fc_warn "failed or timed out: $add (run it by hand)"; return 1; fi
+  st=$(plugin_state)
+  if [ "$st" = absent ] || [ "$st" = disabled ]; then
+    cl plugin install "$PLUGIN_ID" --scope user >/dev/null || { fc_warn "failed or timed out: $CLAUDE_BIN plugin install $PLUGIN_ID --scope user (run it by hand)"; return 1; }
+    st=$(plugin_state)
+  fi
+  if [ "$st" = ok ]; then fc_say "re-pointed: claude plugin marketplace $MKT $was (gone) -> $FC_REPO"; return 0; fi
+  fc_warn "re-pointed the $MKT marketplace at $FC_REPO, but claude plugin list shows $PLUGIN_ID as: $st; check: $CLAUDE_BIN plugin list"
+  return 1
 }
 # issue #79: the kit as the plugin `fleet`, loaded in place from this checkout (claude reads the marketplace dir)
 claude_plugin() {
-  local add="$CLAUDE_BIN plugin marketplace add $FC_REPO" ins="$CLAUDE_BIN plugin install $PLUGIN_ID --scope user" st keys
-  keys=$(jq -cn --arg m "$MKT" --arg r "$FC_REPO" --arg id "$PLUGIN_ID" \
-    '{extraKnownMarketplaces: {($m): {source: {source: "directory", path: $r}}}, enabledPlugins: {($id): true}}')
+  local add="$CLAUDE_BIN plugin marketplace add $FC_REPO" ins="$CLAUDE_BIN plugin install $PLUGIN_ID --scope user" st
   if ! command -v "$CLAUDE_BIN" >/dev/null 2>&1; then
     if [ "$FC_DRY" = 1 ]; then fc_say "would run (claude not on PATH now): $add && $ins"; return 0; fi
     fc_warn "claude is not on PATH: the fleet plugin is not installed. Lanes still load it (--plugin-dir); for your own sessions run: $add && $ins"
@@ -90,17 +138,13 @@ claude_plugin() {
   case $st in
     ok) fc_say "unchanged: plugin $PLUGIN_ID (skills fleet:<name>, MCP plugin:fleet:fleet) loads from $FC_REPO"; return 0 ;;
     disabled) fc_warn "plugin $PLUGIN_ID is installed but disabled; leaving it (enable it with: $CLAUDE_BIN plugin enable $PLUGIN_ID)"; return 0 ;;
+    gone:*) repoint_plugin "${st#gone:}"; return 0 ;;
     elsewhere:*)
-      fc_warn "plugin $PLUGIN_ID loads from ${st#elsewhere:}, not this checkout; leaving it. To move it here run: $CLAUDE_BIN plugin marketplace remove $MKT && $add && $ins"
+      fc_warn "plugin $PLUGIN_ID loads from ${st#elsewhere:}, not this checkout; leaving it. To move it here run: $add (re-points the $MKT marketplace in place)"
       return 0 ;;
   esac
-  if fc_md_managed "$SETTINGS" && [ "$FC_ALLOW_GIT" != 1 ]; then
-    fc_warn "not running claude plugin install: $SETTINGS is $FC_MD_WHY (claude would write into it; nothing written)."
-    fc_warn "add these two keys to $FC_MD_SRC${FC_MD_ROOT:+ in the repo $FC_MD_ROOT} (claude installs the plugin from them at the next start):"
-    printf '    %s\n' "$keys" >&2
-    fc_warn "or rerun with --allow-git-dir to let claude write them"
-    return 0
-  fi
+  [ "$PLUGIN_ONLY" = 1 ] && return 0  # fleet update: never installs a plugin that was not there
+  settings_managed install && return 0
   if [ "$FC_DRY" = 1 ]; then fc_say "would run: $add && $ins"; return 0; fi
   # a failed or hung claude call warns and the install goes on (lanes load the plugin with --plugin-dir anyway)
   if ! cl plugin marketplace add "$FC_REPO" >/dev/null; then fc_warn "failed or timed out: $add (run it by hand)"; return 0; fi
@@ -111,7 +155,7 @@ claude_plugin() {
 }
 # kit skills an older install copied or linked into ~/.claude/skills: reported, never deleted
 old_skills() {
-  local d n dst
+  local d n dst bak
   for d in "$FC_REPO"/skills/*/; do
     [ -d "$d" ] || continue
     n=$(basename "$d"); dst=$HOME/.claude/skills/$n
@@ -119,12 +163,20 @@ old_skills() {
       fc_warn "$dst is an old link to this kit's skill (the plugin serves it as fleet:$n now); remove the link with: rm $(fc_tilde "$dst")"
     elif [ -L "$dst" ]; then
       fc_warn "$dst is a symlink to $(readlink "$dst"), not this kit: your own copy, loaded as $n next to the plugin's fleet:$n. Leaving it alone"
+    elif [ -e "$dst" ] && diff -rq -x .DS_Store -x __pycache__ "${d%/}" "$dst" >/dev/null 2>&1; then
+      fc_warn "$dst is an old copy of the kit skill, the same as this kit (the plugin serves it as fleet:$n now); it is not updated and still loads as $n. Remove it with: rm -rf $(fc_tilde "$dst")"
     elif [ -e "$dst" ]; then
-      fc_warn "$dst is an old copy of the kit skill (the plugin serves it as fleet:$n now); it is not updated and still loads as $n. Remove it with: rm -rf $(fc_tilde "$dst")"
+      # issue #284: it may hold local edits, so a move, never rm -rf (fleet doctor install says which release it matches)
+      bak=$(fc_state_dir)/install-backups/claude-skills
+      fc_warn "$dst is an old copy of the kit skill that differs from this kit (an older release, or local edits: fleet doctor install says which); the plugin serves it as fleet:$n now. Keep any local lines in $(fc_tilde "$FC_FLEET_DIR/skills/$n.local.md") (the per-skill add-on), then move it aside with: mkdir -p $(fc_tilde "$bak") && mv $(fc_tilde "$dst") $(fc_tilde "$bak")/$n.\$(date +%Y%m%d%H%M%S)"
     fi
   done
 }
 
+if [ "$PLUGIN_ONLY" = 1 ]; then  # fleet update (issue #284): only re-point a stale marketplace
+  command -v "$CLAUDE_BIN" >/dev/null 2>&1 || { fc_warn "claude is not on PATH: the fleet-kit marketplace still points at $(mkt_source); run: $CLAUDE_BIN plugin marketplace add $FC_REPO"; exit 0; }
+  claude_plugin; exit 0
+fi
 fc_link_bins
 claude_plugin
 old_skills
@@ -169,5 +221,6 @@ if [ -n "$FC_TRUST" ]; then
   fc_jq_edit "$HOME/.claude.json" "trust $dir" --arg d "$dir" '.projects[$d].hasTrustDialogAccepted = true'
 fi
 
+fc_mark_installed claude
 fc_desks_up claude
 fc_say "done: Claude Code install (rules in ~/.claude/CLAUDE.md, skills from the fleet plugin as fleet:<name>)"

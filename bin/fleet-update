@@ -10,8 +10,14 @@
 #     releases/latest API. Newer: download the tag's tarball next to ROOT, check its VERSION, then swap it in
 #     with two renames; the old tree stays beside it as ROOT.prev-vOLD (rolled back if the swap fails).
 #   Both: then the bin symlinks in $FLEET_PREFIX/bin (default ~/.local/bin) that already point into ROOT
-#     are refreshed, and `tafk` is added next to a `fleet` link that points here. Prints "updated: vOLD -> vNEW".
-#   Already current (latest <= current, never a downgrade): "already at vX.Y.Z", exit 0, nothing changed.
+#     are refreshed, and `tafk` is added next to a `fleet` link that points here, the rules layer is re-rendered,
+#     and the Claude Code plugin is checked (issue #284): when the fleet-kit marketplace in
+#     ${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json is a directory that no longer exists (the checkout was moved or
+#     deleted), it is re-pointed here (install/claude.sh --plugin-only: `claude plugin marketplace add ROOT`); when it
+#     is another checkout that still exists, a WARN names the one command that moves it. No fleet-kit entry: no claude
+#     call. Prints "updated: vOLD -> vNEW".
+#   Already current (latest <= current, never a downgrade): "already at vX.Y.Z", exit 0, nothing changed but the
+#     Claude plugin check above (a stale marketplace is re-pointed even then; never with --check).
 #   --check: report only ("update available: vOLD -> vNEW" or "already at"), exit 0; writes nothing.
 #   --dry-run: the refusals plus every step it would run; writes nothing (git ls-remote, never fetch).
 # env: FLEET_UPDATE_TIMEOUT (20 s per network call)  FLEET_UPDATE_REPO (sblattj/tmux-agent-fleet-kit)
@@ -101,6 +107,23 @@ relink() {
 
 # After a move, re-render the rules layer (AGENTS.fleet.md) from the new tree, so imports load the new rules.
 # Only a re-render of what is already installed (install/rules.sh refresh), never an installer.
+# issue #284: the fleet-kit marketplace in Claude's settings. Silent (no claude call) when there is no entry or it is
+# already ROOT; otherwise install/claude.sh --plugin-only re-points a gone dir and WARNs about a live other checkout.
+refresh_plugin() {
+  local dry=$1 st=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json src
+  [ -f "$st" ] && [ -f "$ROOT/install/claude.sh" ] || return 0
+  src=$(python3 -c 'import json,sys
+try:
+    s=((json.load(open(sys.argv[1])).get("extraKnownMarketplaces") or {}).get("fleet-kit") or {}).get("source") or {}
+except Exception:
+    s={}
+print(s.get("path","") if s.get("source")=="directory" else (json.dumps(s) if s else ""))' "$st" 2>/dev/null || true)
+  [ -n "$src" ] || return 0
+  if [ -d "$src" ] && [ "$(cd "$src" && pwd -P)" = "$ROOT" ]; then echo "unchanged: claude plugin marketplace fleet-kit -> $ROOT"; return 0; fi
+  local a=(--plugin-only --no-desks); [ "$dry" = 1 ] && a+=(--dry-run)
+  bash "$ROOT/install/claude.sh" "${a[@]}" || echo "WARN: the claude plugin check failed; rerun: fleet install claude --no-desks" >&2
+}
+
 refresh_rules() {
   if [ "$1" = 1 ]; then echo "would refresh: the fleet rules layer (install/rules.sh refresh)"; return 0; fi
   [ -f "$ROOT/install/rules.sh" ] || return 0
@@ -120,7 +143,11 @@ update_git() {
     | awk -F'[v.]' '{printf "%d %d %d %s\n",$2,$3,$4,$0}' | sort -n -k1,1 -k2,2 -k3,3 | tail -1 | awk '{print $4}')
   [ -n "$latest" ] || refuse "origin has no vX.Y.Z release tag"
   sha=$(printf '%s\n' "$out" | awk -v t="refs/tags/$latest" '$2==t {print $1}')
-  if ! ver_gt "$latest" "$cur"; then echo "already at $cur (latest release $latest)"; return 0; fi
+  if ! ver_gt "$latest" "$cur"; then
+    echo "already at $cur (latest release $latest)"
+    [ "$check" = 1 ] || refresh_plugin "$dry"  # a stale marketplace is fixed even when the kit is current (#284)
+    return 0
+  fi
   if [ "$check" = 1 ]; then echo "update available: $cur -> $latest (git checkout $ROOT)"; return 0; fi
   [ -z "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ] \
     || refuse "$ROOT has uncommitted or untracked changes (git status --porcelain); commit or move them, then rerun"
@@ -135,6 +162,7 @@ update_git() {
     echo "would fast-forward: ${branch:-detached HEAD} $(git -C "$ROOT" rev-parse --short HEAD) -> $latest (refused if HEAD is not an ancestor)"
     relink 1
     refresh_rules 1
+    refresh_plugin 1
     echo "dry run: $cur -> $latest, nothing changed"
     return 0
   fi
@@ -150,6 +178,7 @@ update_git() {
   fi
   relink 0
   refresh_rules 0
+  refresh_plugin 0
   echo "updated: $cur -> $latest ($ROOT)"
 }
 
@@ -164,7 +193,11 @@ update_tree() {
   fi
   latest=$(printf '%s' "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)
   semver_tag "$latest" || refuse "the latest release answer from $api has no vX.Y.Z tag_name"
-  if ! ver_gt "$latest" "$cur"; then echo "already at $cur (latest release $latest)"; return 0; fi
+  if ! ver_gt "$latest" "$cur"; then
+    echo "already at $cur (latest release $latest)"
+    [ "$check" = 1 ] || refresh_plugin "$dry"  # a stale marketplace is fixed even when the kit is current (#284)
+    return 0
+  fi
   if [ "$check" = 1 ]; then echo "update available: $cur -> $latest (copied tree $ROOT)"; return 0; fi
   parent=$(dirname "$ROOT")
   [ -w "$parent" ] || refuse "$parent is not writable, so $ROOT can't be swapped"
@@ -176,6 +209,7 @@ update_tree() {
     echo "would swap: $ROOT -> $prev (kept), new $latest tree -> $ROOT"
     relink 1
     refresh_rules 1
+    refresh_plugin 1
     echo "dry run: $cur -> $latest, nothing changed"
     return 0
   fi
@@ -193,6 +227,7 @@ update_tree() {
   if ! mv "$dir" "$ROOT"; then mv "$prev" "$ROOT"; refuse "can't move the new tree into $ROOT (rolled back)"; fi
   relink 0
   refresh_rules 0
+  refresh_plugin 0
   echo "updated: $cur -> $latest ($ROOT; the old tree is kept at $prev)"
 }
 
