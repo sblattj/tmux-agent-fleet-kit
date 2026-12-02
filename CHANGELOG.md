@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.54.3 (2026-12-02)
+
+### Fixed
+
+- `fleet learn rebuild` no longer loses rows LEARN polled from a source. A rebuild polls from empty cursors, the github source primes on a first poll without emitting anything, and the events API only serves the last 300 events, so rows polled earlier could not be re-derived. In a copy of a real ledger, 43 of 144 source rows vanished. sync now writes each polled event to `learn/sourced.jsonl`, and rebuild replays every kept event the poll did not serve, after checking it against today's sources and drop filters. The first-poll time is kept, a row is never added twice, a removed source or a new drop filter still wins, and a dropped row stays dropped. (#243)
+- `fleet learn curate` and `bump` edits, and a hand `confirm` on a polled row, now survive a rebuild. They are recorded in `learn/edits.jsonl` and replayed in order after the rows come back, so the latest bump wins and a bump to 0 still clears. An edit on a dropped row is skipped. (#243)
+- `fleet learn keep-adds` also backfills `sourced.jsonl` and `edits.jsonl` from an existing ledger, and is safe to run more than once. Run `keep-adds --dry-run`, then `keep-adds`, then `rebuild`. (#243)
+
 ## v0.54.2 (2026-12-02)
 
 ### Fixed
