@@ -31,7 +31,7 @@ export FLEET_DESK_PASSTHROUGH=0
 unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_NO_DESKS FLEET_DESKS_LOCK_HOLDER FLEET_DESKS_LOCK_WAIT
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$W" "$T/bin" "$T/shim"
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1
   reap_run_procs "$T"; rm -rf "${T:?}"
