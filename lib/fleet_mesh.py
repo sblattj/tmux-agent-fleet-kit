@@ -1717,13 +1717,22 @@ def _goal_rearm_locked(to, force):
             return "skipped: pane busy (%s); marker kept" % why
         ok, detail = _type_chunks(pane, cond)
         want = _squash(cond)
-        box, _, _ = _box(pane, want)
         # A long /goal wraps over many rows and the top ones may scroll off: it landed when the box holds only our
-        # text and ends with our last chunk (the Goal set row after Enter is the real proof).
-        if not ok or not box or not _ours(box, want) or not _squash(box).endswith(want[-REARM_CHUNK:]):
-            if box and _ours(box, want):
-                _clear_ours(pane, _squash(box))
-            _rearm_alert(to, "the typed /goal did not land whole in the input box (%s)" % detail)
+        # text and ends with our last chunk (the Goal set row after Enter is the real proof). The TUI draws the last
+        # chunks a moment after send-keys returns, so poll for that (FLEET_GOAL_REARM_LAND seconds).
+        land_by = time.time() + _env_float("FLEET_GOAL_REARM_LAND", 5.0)
+        while True:
+            box, _, _ = _box(pane, want)
+            landed = bool(ok and box and _ours(box, want) and _squash(box).endswith(want[-REARM_CHUNK:]))
+            if landed or not ok or time.time() > land_by:
+                break
+            time.sleep(0.1)
+        if not landed:
+            # clear against the whole typed text, not the read: the box may still be growing as the TUI catches up
+            left = bool(box and _ours(box, want))
+            cleared = _clear_ours(pane, want) if left else True
+            _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (
+                detail, len(_squash(box or "")), len(want), "" if cleared else "; our text is still in the box"))
             return "failed: typed text did not land"
         ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
     end = time.time() + _env_float("FLEET_GOAL_REARM_CONFIRM", 30)

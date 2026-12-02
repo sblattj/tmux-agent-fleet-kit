@@ -22,13 +22,19 @@ spec.loader.exec_module(mesh)
 
 # A fake tmux for one idle Claude prompt. `send-keys -l` APPENDS to the input row (chunked typing), Enter submits:
 # it clears the row and, unless $0.noset exists, writes the Goal set row Claude Code would write to the transcript.
-# $0.screen overrides the screen (a draft in the box); $0.drop makes typed text never land.
+# $0.screen overrides the screen (a draft in the box); $0.drop makes typed text never land; $0.lag delays drawing the
+# typed text's tail for a few captures (the live TUI lags send-keys).
 FAKE_TMUX = r"""#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
 case "$3" in
   capture-pane)
-    if [ -f "$0.screen" ]; then cat "$0.screen"; else printf '\342\235\257 '; cat "$0.typed" 2>/dev/null; printf '\n'; fi ;;
+    if [ -f "$0.screen" ]; then cat "$0.screen"
+    elif [ -s "$0.typed" ] && [ -s "$0.lag" ]; then
+      # the TUI has not drawn the last chunk yet: one capture per byte of $0.lag shows the text minus its tail
+      printf '\342\235\257 '; head -c "$(( $(wc -c < "$0.typed") - 10 ))" "$0.typed"; printf '\n'
+      tail -c +2 "$0.lag" > "$0.lag.t"; mv "$0.lag.t" "$0.lag"
+    else printf '\342\235\257 '; cat "$0.typed" 2>/dev/null; printf '\n'; fi ;;
   display-message)
     if [ "$4" = "-p" ]; then printf '2\t0\t0\n'; fi ;;
   list-clients) ;;
@@ -39,6 +45,7 @@ case "$3" in
         printf '{"type":"user","message":{"role":"user","content":"<local-command-stdout>Goal set: x</local-command-stdout>"}}\n' >> "$GOAL_TRANSCRIPT"
       fi
       rm -f "$0.typed"
+    elif [ "$6" = "C-k" ] || [ "$6" = "D" ]; then rm -f "$0.typed" "$0.lag"
     fi ;;
 esac
 """
@@ -76,7 +83,7 @@ class RearmBase(unittest.TestCase):
                     "GOAL_TRANSCRIPT": self.transcript, "FLEET_NAME": "tester", "FLEET_DECIDE": "DECIDE",
                     "FLEET_ROUTE": "ROUTE", "FLEET_WAKE_SPAWN": "0", "FLEET_WAKE_QUIET": "0",
                     "FLEET_GOAL_REARM_SPAWN": "0", "FLEET_GOAL_REARM_GAP": "0", "FLEET_GOAL_REARM_POLL": "0.05",
-                    "FLEET_GOAL_REARM_WAIT": "1", "FLEET_GOAL_REARM_CONFIRM": "2", "CLAUDECODE": "",
+                    "FLEET_GOAL_REARM_WAIT": "1", "FLEET_GOAL_REARM_CONFIRM": "2", "FLEET_GOAL_REARM_LAND": "1", "CLAUDECODE": "",
                     "PATH": self.bin + os.pathsep + os.environ.get("PATH", "")}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
@@ -237,6 +244,31 @@ class GoalRearm(RearmBase):
         self.assertFalse([c for c in keys(self.tmux) if c[-1] == "Enter"])
         alerts = [m for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
         self.assertEqual(len(alerts), 1)
+
+    def test_a_tail_drawn_late_still_lands(self):
+        """Live finding: the TUI draws the last chunk a moment after send-keys, so one read right away said the /goal
+        did not land. The check polls until the box ends with the last chunk."""
+        marker = self.wait()
+        self.goal_ended()
+        with open(self.tmux + ".lag", "w") as f:
+            f.write("xxx")
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+        self.assertFalse(os.path.exists(marker))
+
+    def test_a_late_tail_past_the_deadline_is_cleared_whole(self):
+        """Live finding: the clear compared the box to the first, partial read; once the tail drew, the box no
+        longer matched it and the /goal text was left in the box. It is cleared against the whole typed text."""
+        self.wait()
+        self.goal_ended()
+        os.environ["FLEET_GOAL_REARM_LAND"] = "0"
+        with open(self.tmux + ".lag", "w") as f:
+            f.write("x")  # the first read is partial, every later one shows the whole text
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: typed text did not land")
+        self.assertFalse([c for c in keys(self.tmux) if c[-1] == "Enter"])
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))  # C-a C-k ran: the box is empty
+        alerts = [m["text"] for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
+        self.assertEqual(len(alerts), 1)
+        self.assertNotIn("still in the box", alerts[0])
 
     def test_busy_session_waits_then_alerts(self):
         marker = self.wait()
