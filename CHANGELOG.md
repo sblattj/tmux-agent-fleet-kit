@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.52.2 (2026-12-01)
+
+### Fixed
+
+- `fleet learn sync` no longer turns call filler into decision rows. A meeting tool marks any line with a cue ("let's", "we'll", "we should") as a decision, and LEARN took every whosaid line it got, so bare agreement like "So let's do this." became a heard decision. A call line now counts only when it still names a subject and a choice after cue words, filler, pronouns and generic verbs are stripped: two content words, where an id (`PROJ-12`, `v2.3`) or "option B" counts. Personal, health or family talk is kept out of the ledger and WATCH events, and a skip is logged with a fixed label (`filler`, `personal`) and the ref only, never the text. One check (`lib/fleet_call_lines.py`) runs in the whosaid source, `add_learn_item` (so events written before the fix stay out), the decided-on-call rows and `teachable()`. Rows already in a ledger are not touched; drop them with `fleet learn drop`. (#229)
+- `fleet learn drop` now survives `fleet learn rebuild`. Before, only a manual-stack drop was recorded where rebuild keeps it, so a rebuild brought dropped sourced rows back. Every drop now writes a `learn/drops.jsonl` tombstone (source key and reason, never the quote), rebuild keeps it and drops the returning rows again, and the first rebuild after upgrading tombstones the drops already in the old ledger. No desk needs a restart: `fleet learn` runs from the kit checkout, so the fix takes effect once that checkout is updated. (#229)
+
 ## v0.52.1 (2026-12-01)
 
 ### Fixed
