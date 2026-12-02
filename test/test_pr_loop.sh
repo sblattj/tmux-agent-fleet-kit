@@ -144,6 +144,28 @@ jq --arg s1 "$(uid 1)" --arg s2 "$(uid 2)" --arg d "$W" \
 act() { "$FLEET" tick --json | jq -r --arg n "$1" '.[]|select(.name==$n)|.action'; }
 eq "control: a plain worker with an achieved goal -> park" park "$(act plain)"
 eq "a loop lane whose PR waits on us is never park" keep-pr-loop "$(act prl-widget-2)"
+# issue #259: a loop lane that ended its goal on a GOAL WAIT (only its open calls left) still reads keep-pr-loop
+G=$T/prl-wait.goal.json
+jq '.done=[{"phase":"P1-snapshot"},{"phase":"P2-eval"},{"phase":"P3-work"}] | .openCalls=[{"id":"Q1","question":"approve?","status":"open","blocks":["P4-decide","P5-wait","G1-pr-loop-eval-done"]}]' \
+  "$FLEET_STATE/pr-loops/prl-widget-2.goal.json" > "$G"
+gw=$(FLEET_NAME=prl-widget-2 "$HERE/../bin/fleet-goal" wait "$G" 2>&1); rc=$?
+t "a pr-loop goal with only its open call left prints GOAL WAIT" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "^GOAL WAIT: Q1"' _ "$rc" "$gw"
+t "the pr-loop GOAL WAIT left the re-arm marker" test -s "$FLEET_STATE/goal-wait/prl-widget-2.json"
+cond='/goal pr loop. Or stop after 3 turns.'
+python3 - "$FLEET_CLAUDE_HOME/projects/slug/$(uid 1).jsonl" "$cond" "$gw" <<'PYW'
+import json, sys
+path, cond, gw = sys.argv[1], sys.argv[2], sys.argv[3]
+rows = [{"type": "user", "message": {"role": "user", "content": "<local-command-stdout>Goal set: pr loop</local-command-stdout>"}},
+        {"type": "attachment", "attachment": {"type": "goal_status", "met": False, "sentinel": True, "condition": cond}},
+        {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": gw}]}},
+        {"type": "attachment", "attachment": {"type": "goal_status", "met": True, "condition": cond,
+                                              "reason": "the transcript shows GOAL WAIT: Q1 from fleet-goal wait"}}]
+with open(path, "w") as f:
+    for r in rows:
+        f.write(json.dumps(r) + "\n")
+PYW
+eq "a loop lane on a GOAL WAIT while its PR waits on us is keep-pr-loop" keep-pr-loop "$(act prl-widget-2)"
+rm -f "$FLEET_STATE/goal-wait/prl-widget-2.json"
 out=$("$FLEET" park prl-widget-2 --no-compact 2>&1); rc=$?
 t "fleet park refuses a loop lane whose PR waits on us" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "waits on us"' _ "$rc" "$out"
 eq "the refused lane is still live" live "$(jq -r '.["prl-widget-2"].status' "$FLEET_STATE/roster.json")"

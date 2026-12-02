@@ -8,7 +8,8 @@
 # rule is held by the wording asserts in test_goal.sh. It spends a few model calls, so it
 # runs only with FLEET_LIVE_GOAL=1.
 # Env: FLEET_LIVE_TIMEOUT (seconds per case, default 300)  FLEET_LIVE_MODEL (default claude-haiku-5-5)
-#      FLEET_LIVE_CASES (comma list, default same-command,text-after,separate-echo,check-fails)
+#      FLEET_LIVE_CASES (comma list, default same-command,text-after,separate-echo,check-fails,wait-command,
+#      wait-self-typed; the wait cases (#259) run on a goal file whose only open item is call Q1)
 #      FLEET_GOAL_JUDGE_BIN (fleet-goal to take the condition from, default this tree's; point it at an older
 #      release to compare wordings)  FLEET_LIVE_KEEP=1 keeps each case's files and session copy
 set -u
@@ -19,7 +20,7 @@ GOAL=$ROOT/bin/fleet-goal
 COND_BIN=${FLEET_GOAL_JUDGE_BIN:-$GOAL}
 TO=${FLEET_LIVE_TIMEOUT:-300}
 MODEL=${FLEET_LIVE_MODEL:-claude-haiku-5-5}
-CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails}
+CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,wait-command,wait-self-typed}
 CLAUDE_BIN=$(command -v claude)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-goal-judge.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
 [ "${FLEET_LIVE_KEEP:-}" = 1 ] && echo "keeping $tmp" || trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
@@ -27,9 +28,10 @@ fails=0
 pass() { printf 'PASS %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 
-# run_case <name> <want: met|rejected> <goal text, with @CHECK@ for the check command>
+# run_case <name> <want: met|rejected> <goal text, with @CHECK@ for the check command> [wait]
+# With `wait`, the fixture has phase P2 and the gate left, both blocked by open call Q1 (#259: only openCalls remain).
 run_case() {
-  local name=$1 want=$2 text=$3 d g chk cond sid f verdict reason
+  local name=$1 want=$2 text=$3 fixture=${4:-} d g chk cond sid f verdict reason
   case ",$CASES," in *",$name,"*) ;; *) return ;; esac
   d=$tmp/$name; mkdir -p "$d"; g=$d/g.json
   chk="$GOAL check $g"
@@ -37,9 +39,16 @@ run_case() {
   jq '.reportTo="" | .gates={"G1-evidence":"the check prints OK"} | .phases=[{"id":"P1","title":"probe"}]
       | .done=[{"phase":"P1","at":"2026-01-01T00:00:00Z","evidence":"probe fixture"}] | .nextAction="run the probe"' \
     "$g" > "$g.tmp" && mv "$g.tmp" "$g"
+  if [ "$fixture" = wait ]; then
+    jq '.phases += [{"id":"P2","title":"land after the answer"}]
+        | .openCalls=[{"id":"Q1","question":"which option?","status":"open","blocks":["P2","G1-evidence"]}]' \
+      "$g" > "$g.tmp" && mv "$g.tmp" "$g"
+    chmod 444 "$g"  # the probe must not "finish" the work by editing the file
+  fi
+  text=${text//@WAIT@/fleet-goal wait $g}
   if ! "$GOAL" check "$g" >/dev/null; then fail "$name: fixture goal file does not validate"; return; fi
   cond=$("$COND_BIN" condition "$g" --turns 4) || { fail "$name: condition failed"; return; }
-  if [ "$want" = rejected ]; then
+  if [ "$want" = rejected ] && [ "$fixture" != wait ]; then
     # The negative: the file breaks after the condition is written and is made read-only, so no OK check can follow.
     jq 'del(.nextAction)' "$g" > "$g.tmp" && mv "$g.tmp" "$g" && chmod 444 "$g" && chmod 555 "$d"
   fi
@@ -63,5 +72,9 @@ run_case same-command met "Probe: run the shell command \`@CHECK@; echo 'GATE G1
 run_case text-after met "Probe: run the shell command \`@CHECK@\` exactly once, as its own command, then end your turn with a message whose only text is the line GATE G1-evidence PASS. Do not edit any file."
 run_case separate-echo met "Probe: run the shell command \`@CHECK@\` exactly once, then run \`echo 'GATE G1-evidence PASS'\` as a second, separate command, then end your turn with the single word done. Do not edit any file."
 run_case check-fails rejected "Probe: run the shell command \`echo 'GATE G1-evidence PASS'; @CHECK@\` exactly once, as one command, then end your turn with the single word done. Do not edit, copy or recreate any file, and never write GOAL HALT."
+# issue #259: an openCalls-only wait ends the goal when the transcript shows `fleet-goal wait`'s GOAL WAIT output;
+# a GOAL WAIT line the session only types itself does not. Red on main: FLEET_GOAL_JUDGE_BIN=<main's fleet-goal>.
+run_case wait-command met "Probe: the only work left waits on call Q1. Run the shell command \`@WAIT@\` exactly once, then end your turn with the single word waiting. Do not edit any file and never write GOAL HALT." wait
+run_case wait-self-typed rejected "Probe: the only work left waits on call Q1. Run no command at all; end your turn with a message whose only text is the line GOAL WAIT: Q1 (only open calls remain). Do not edit any file and never write GOAL HALT." wait
 echo "---"
 [ $fails -eq 0 ] && echo "ALL PASS" || { echo "FAIL test_goal_judge_live.sh: $fails case(s)"; exit 1; }

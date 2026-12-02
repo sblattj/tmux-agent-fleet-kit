@@ -453,12 +453,14 @@ def goal_doc(key, role, lane, url="", host="github"):
              "resolve)"},
             {"id": "P4-decide", "title": "Open exactly ONE DECIDE call per item (decision_open) with the draft "
              "text attached and `subject: {ref: \"<owner/repo>#<n>\", headSha: \"<the sha you reviewed>\"}`, so a pick "
-             "is refused if the PR moves before the answer (#140); record it in openCalls; post on the code host "
+             "is refused if the PR moves before the answer (#140); record it in openCalls with status open and blocks "
+             "[\"P4-decide\", \"P5-wait\", \"G1-pr-loop-eval-done\"]; post on the code host "
              "only after the human's answer. A `[refresh Qn]` message means the PR moved or the call went stale: "
              "re-check, then decision_refresh (still holds) or decision_revise (it changed)"},
-            {"id": "P5-wait", "title": "When the state is waiting-on-them, or only openCalls remain, say so once and "
-             "end the turn; a `fleet pr-loop wake %s` message (new commit, comment or reply) starts the next pass"
-             % key},
+            {"id": "P5-wait", "title": "When only openCalls remain, run `fleet-goal wait` on this goal file as the "
+             "turn's last command and end the turn: the answer re-arms the goal (#259). When the state is "
+             "waiting-on-them, say so once and end the turn; a `fleet pr-loop wake %s` message (new commit, comment "
+             "or reply) starts the next pass" % key},
         ],
         "gates": {
             "G1-pr-loop-eval-done": "the last `fleet pr-loop eval` on a fresh snapshot printed state=done; never "
@@ -470,7 +472,8 @@ def goal_doc(key, role, lane, url="", host="github"):
             "never batch several posts into one DECIDE call, and never send DECIDE a rollup or a report instead of "
             "the call",
             "never answer 'are there todo items?' from task checkboxes alone: use `fleet pr-loop eval`",
-            "never treat the goal as achieved while the state is waiting-on-us",
+            "never treat the goal as achieved while the state is waiting-on-us (a GOAL WAIT on open calls is a "
+            "pause the answer re-arms, not achieved)",
         ],
         "nextAction": "P1-snapshot: refresh the snapshot of %s (%s), evaluate it, and record it with "
                       "`fleet pr-loop update %s`." % (key, url or "%s/pull/%d" % (repo, n), key),
