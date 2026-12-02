@@ -56,9 +56,11 @@ class Stub:
 class WatchCase(StateCase):
     def setUp(self):
         super().setUp()
-        self._more = {k: os.environ.get(k) for k in ("FLEET_AUTO_NOW", "FLEET_WATCH_MAX_LOOPS")}
+        self._more = {k: os.environ.get(k) for k in ("FLEET_AUTO_NOW", "FLEET_WATCH_MAX_LOOPS", "FLEET_GH")}
         os.environ["FLEET_AUTO_NOW"] = NOW
         os.environ.pop("FLEET_WATCH_MAX_LOOPS", None)
+        # hermetic: the scheduled active-repos refresh must never reach a real gh (rc 127 -> "refresh failed")
+        os.environ["FLEET_GH"] = os.path.join(self.state, "no-such-gh")
         self.write_cfg({"sources": [{"name": "fake", "kind": "command", "argv": ["true"]}], "filters": []})
         Stub.runs = 0
         self._eng, self._sleep = W.Engine, W.time.sleep

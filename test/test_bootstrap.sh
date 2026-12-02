@@ -51,7 +51,13 @@ exec bash "$ROOT/bin/fleet" "\$@"
 EOS
 chmod +x "$STUBS"/*
 clear_brew() { find "${BREW:?}/bin" -mindepth 1 -delete; } # the stub brew's installs, so tmux/mosh are missing again
-BASEPATH=$STUBS:$BREW/bin:$TOOLS:/usr/bin:/bin:/usr/sbin:/sbin
+# SYS: the system dirs minus tmux/mosh (a Linux /usr/bin may hold them, which would hide "missing" from the kit)
+SYS=$T/sys; mkdir -p "$SYS" "$T/sshbase"
+for d in /usr/bin /bin /usr/sbin /sbin; do for f in "$d"/*; do
+  case ${f##*/} in tmux|mosh|mosh-server|mosh-client) continue ;; esac
+  [ -e "$f" ] && [ ! -e "$SYS/${f##*/}" ] && ln -s "$f" "$SYS/${f##*/}"
+done; done
+BASEPATH=$STUBS:$BREW/bin:$TOOLS:$SYS
 
 # ---- the fleet-remote sandbox (same shape as test/test_remote.sh): stub sshd/systemsetup/socketfilterfw/nc/ssh-keygen
 SB=$T/sb
@@ -98,7 +104,7 @@ echo "RUN ssh $*" >> "$STUBLOG"
 [ -f "$STUBT/sshd-on" ] || { echo "ssh: connect to host localhost port 22: Connection refused" >&2; exit 255; }
 while [ $# -gt 0 ]; do case $1 in -o|-i|-p|-l) shift 2 ;; -*) shift ;; *) break ;; esac; done
 shift # the host
-exec env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/zsh -c "$*"
+exec env -i HOME="$HOME" PATH="$STUBT/sshbase" /bin/zsh -c "$*"
 EOS
   printf '#!/bin/sh\necho "TRIP sandbox sudo $*" >> "$TRIPLOG"\nexit 97\n' > "$SB/bin/sudo"
   chmod +x "$SB/bin"/*
@@ -109,7 +115,7 @@ newhome() { H=$T/home.$1; rm -rf "${H:?}"; mkdir -p "$H"; }
 # run bootstrap as the CLI would see it: throwaway HOME, minimal PATH, stub fleet, sandboxed remote
 B() {
   ( export HOME=$H PATH=$BASEPATH SHELL=/bin/zsh FLEET_BIN=$STUBS/fleet FLEET_REMOTE_SANDBOX=$SB FLEET_REMOTE_OS=Darwin \
-      FLEET_REMOTE_SSH_SHELL=/bin/zsh FLEET_BOOTSTRAP_OS=Darwin FLEET_TMUX_SOCKET=bootstest-$$ FLEET_TMUX_SESSION=bsess \
+      FLEET_REMOTE_SSH_SHELL=/bin/zsh FLEET_REMOTE_SSH_BASEPATH=$T/sshbase FLEET_BOOTSTRAP_OS=Darwin FLEET_TMUX_SOCKET=bootstest-$$ FLEET_TMUX_SESSION=bsess \
       FLEET_CLAUDE_BIN=claude FLEET_CODEX_BIN=codex LANG=en_US.UTF-8
     "$@" )
 }

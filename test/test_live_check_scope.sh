@@ -45,7 +45,9 @@ printf '%s\n' 'Do the thing.' > "$T/prompt.txt"
 printf '#!/usr/bin/env bash\nsleep 300 & wait\n' > "$T/bin/claude"; chmod +x "$T/bin/claude"
 wrap() { # STATE LANE NAME : a lane wrapper <STATE>/launch/<LANE>.sh running `claude -n NAME` under it, as fleet launch does
   printf '#!/usr/bin/env bash\n"%s" --dangerously-skip-permissions -n "%s" --stub\n' "$T/bin/claude" "$3" > "$1/launch/$2.sh"
-  bash "$1/launch/$2.sh" >/dev/null 2>&1 & disown
+  # no FLEET_STATE in its env: where the OS hides a process's env (macOS) only the wrapper path can attribute it, and on
+  # Linux /proc/<pid>/environ would otherwise show THIS test's FLEET_STATE and the env rule would win over the wrapper
+  env -u FLEET_STATE bash "$1/launch/$2.sh" >/dev/null 2>&1 & disown
   waitp "claude --dangerously-skip-permissions -n $3 --stub"
 }
 
@@ -82,7 +84,7 @@ t "#167: claude -n LCOTHER under another fleet's lane wrapper does not refuse" h
   || printf '    launcher said: %s\n' "$out"
 
 # ---- (4) the session-file check (issue #5) is scoped the same way
-printf '#!/usr/bin/env bash\nsleep 300\n' > "$B/launch/LCSESSW.sh"; bash "$B/launch/LCSESSW.sh" & disown
+printf '#!/usr/bin/env bash\nsleep 300\n' > "$B/launch/LCSESSW.sh"; env -u FLEET_STATE bash "$B/launch/LCSESSW.sh" & disown
 waitp "$B/launch/LCSESSW.sh"; SO=$(pgrep -f -- "$B/launch/LCSESSW.sh" | head -1); SO=$(pgrep -P "$SO" | head -1)
 printf '{"pid":%s,"sessionId":"x","name":"LCSESS"}\n' "$SO" > "$FLEET_CLAUDE_HOME/sessions/$SO.json"
 out=$(launchA LCSESS)

@@ -105,7 +105,7 @@ check "claude: lspRecommendationDisabled seeded true" jq -e '.lspRecommendationD
 check "claude: claudeCodeHints.disabled seeded true" jq -e '.claudeCodeHints.disabled == true' "$h/.claude.json"
 check "claude: claudeCodeHints.plugin kept" jq -e '.claudeCodeHints.plugin == ["a@m"]' "$h/.claude.json"
 check "claude: other ~/.claude.json keys kept" jq -e '.numStartups == 7 and .theme == "dark" and .projects["/x"].k == 1' "$h/.claude.json"
-eq "claude: ~/.claude.json keeps mode 600" "$(stat -f %Lp "$h/.claude.json")" 600
+eq "claude: ~/.claude.json keeps mode 600" "$(stat -c %a "$h/.claude.json" 2>/dev/null || stat -f %Lp "$h/.claude.json")" 600
 eq "claude: one backup of the pre-existing ~/.claude.json" "$(find "$h" -maxdepth 1 -name '.claude.json.fleet-bak.*' | wc -l | tr -d ' ')" 1
 check "claude: the backup is the untouched fixture" bash -c 'jq -e "(.lspRecommendationDisabled == null) and (.claudeCodeHints.disabled == null)" "$(find "$1" -maxdepth 1 -name ".claude.json.fleet-bak.*")"' _ "$h"
 eq "claude: no staging file left beside ~/.claude.json" "$(find "$h" -maxdepth 1 -name '.claude.json.fleet-tmp.*' | wc -l | tr -d ' ')" 0
@@ -136,7 +136,7 @@ check "claude: user text still preserved after replace" grep -q 'keep this line'
 h=$(newhome claude-nojson)
 inst "$h" claude.sh --prefix "$h/.local" >/dev/null 2>&1; rc=$?
 eq "claude: install with no ~/.claude.json exits 0" "$rc" 0
-eq "claude: a new file gets the umask mode, not mktemp's 600" "$(stat -f %Lp "$h/.claude/CLAUDE.md")" "$(printf '%o' $(( 0666 & ~0$(umask) )))"
+eq "claude: a new file gets the umask mode, not mktemp's 600" "$(stat -c %a "$h/.claude/CLAUDE.md" 2>/dev/null || stat -f %Lp "$h/.claude/CLAUDE.md")" "$(printf '%o' $(( 0666 & ~0$(umask) )))"
 check "claude: a missing ~/.claude.json is created with both dialog keys" jq -e '. == {"lspRecommendationDisabled": true, "claudeCodeHints": {"disabled": true}}' "$h/.claude.json"
 h=$(newhome claude-link); mkdir -p "$h/dot"
 printf '{"keep": 1}\n' > "$h/dot/claude.json"; ln -s "$h/dot/claude.json" "$h/.claude.json"

@@ -20,6 +20,11 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS+1)); }
 check() { local label=$1; shift; if "$@" >/dev/null 2>&1; then pass "$label"; else fail "$label"; fi; }
 cap() { tm capture-pane -p -t "$1" 2>/dev/null; }
+# Is a process whose command line contains $1 alive? Called as a function, never through `bash -c '... "$1"' _ path`:
+# on Linux (procps) pgrep -f would match that bash itself, since the path sits in its argv.
+src_alive() { pgrep -f -- "$1" >/dev/null; }
+src_gone() { ! src_alive "$1"; }
+src_gone_within() { local i; for i in $(seq 1 "$2"); do src_alive "$1" || return 0; sleep 0.25; done; return 1; }
 wait_for() { # pane text seconds : poll the pane until text shows
   local i=0
   while [ $i -lt $(( $3 * 4 )) ]; do
@@ -116,7 +121,8 @@ check "[m] marks the moment" wait_for "$p2" "MARK " 5
 tm send-keys -t "$p2" q
 sleep 1
 check "[q] quits the pane" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx -- "$2"' _ "$FLEET_TMUX_SOCKET" "$p2"
-check "quitting stopped the source command" bash -c 'sleep 1; ! pgrep -f "$1" >/dev/null' _ "$T/feed.sh"
+sleep 1
+check "quitting stopped the source command" src_gone "$T/feed.sh"
 
 # ---- (4) killing the pane (SIGHUP) still flushes the batch and stops the source
 cat > "$T/feed3.sh" <<'EOF'
@@ -132,7 +138,7 @@ check "L3 routed the action into its batch" wait_for "$p3" "ACTION  sent to ROUT
 check "the batch is still held (batchSec 120)" bash -c '! grep -q "soak test" "$1" 2>/dev/null' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
 tm kill-pane -t "$p3"
 check "kill-pane flushed the batched action to the orchestrator" bash -c 'for i in $(seq 1 40); do grep -q "soak test" "$1" 2>/dev/null && exit 0; sleep 0.25; done; exit 1' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
-check "kill-pane stopped the source command" bash -c 'for i in $(seq 1 20); do pgrep -f "$1" >/dev/null || exit 0; sleep 0.25; done; exit 1' _ "$T/feed3.sh"
+check "kill-pane stopped the source command" src_gone_within "$T/feed3.sh" 20
 
 echo "---"
 if [ $FAILS -gt 0 ]; then echo "FAIL test_listen.sh: $FAILS failure(s)"; exit 1; fi

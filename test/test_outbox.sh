@@ -51,8 +51,8 @@ eq "add m1 exits 0" 0 "$rc"
 t "add m1 says drafted" has "$out" "OK m1 drafted (chat alex"
 eq "m1 state is drafted" drafted "$(state m1)"
 eq "m1 ledger sha is the sha256 of its text" "$(shasum -a 256 "$T/m1.txt" | cut -d' ' -f1)" "$(jq -r .m1.sha "$L")"
-eq "m1 body file is mode 600" 600 "$(stat -f %Lp "$FLEET_STATE"/outbox/bodies/m1.md 2>/dev/null || stat -c %a "$FLEET_STATE"/outbox/bodies/m1.md)"
-eq "outbox state dir is mode 700" 700 "$(stat -f %Lp "$FLEET_STATE/outbox" 2>/dev/null || stat -c %a "$FLEET_STATE/outbox")"
+eq "m1 body file is mode 600" 600 "$(stat -c %a "$FLEET_STATE"/outbox/bodies/m1.md 2>/dev/null || stat -f %Lp "$FLEET_STATE"/outbox/bodies/m1.md)"
+eq "outbox state dir is mode 700" 700 "$(stat -c %a "$FLEET_STATE/outbox" 2>/dev/null || stat -f %Lp "$FLEET_STATE/outbox")"
 
 # ---- (2) one open draft per chat: a second draft to the same chat asks instead of overwriting
 out=$(ob add m2 --chat alex --text-file "$T/m2.txt"); rc=$?

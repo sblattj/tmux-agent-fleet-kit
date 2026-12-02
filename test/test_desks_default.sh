@@ -87,7 +87,7 @@ out=$(fn launch --no-proof --dir "$T" D9 desk 2>&1); rc=$?
 t "a desk-mode launch is exempt from the guard (no recursion, no desks step)" bash -c 'test "$1" = 0 && ! printf "%s" "$2" | grep -q "desks up" && ! jq -e ".ROUTE" "$3/roster.json"' _ "$rc" "$out" "$N"
 # desks up fails -> FAIL no desks, no lane launched
 F=$T/fstate; FS=$(sock fail-$$)
-out=$(env FLEET_STATE=$F FLEET_TMUX_SOCKET=$FS FLEET_TMUX_SESSION=fsess FLEET_CLAUDE_BIN=$T/no-such-claude "$FLEET" launch --no-proof --cli codex --dir "$T" W1 prompt "$T/prompt.txt" 2>&1); rc=$?
+out=$(env FLEET_STATE=$F FLEET_TMUX_SOCKET=$FS FLEET_TMUX_SESSION=fsess FLEET_CLAUDE_BIN=$T/no-such-claude FLEET_CODEX_BIN=$HERE/stubs/codex "$FLEET" launch --no-proof --cli codex --dir "$T" W1 prompt "$T/prompt.txt" 2>&1); rc=$?
 t "launch FAILs with the no-desks hint when desks up fails" bash -c 'test "$1" != 0 && printf "%s" "$2" | grep -q "^FAIL no desks: .*run fleet desks up.*--no-desks"' _ "$rc" "$out"
 t "issue #180: the no-desks FAIL carries the reason desks up gave" bash -c 'printf "%s" "$1" | grep "^FAIL no desks: " | grep -q "(FAIL claude binary not found: .*no-such-claude"' _ "$out"
 t "the failed guard launched no lane" bash -c '! jq -e ".W1" "$1/roster.json"' _ "$F"

@@ -18,6 +18,8 @@ export HOME=$tmp/home; mkdir -p "$HOME"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 export GIT_CONFIG_NOSYSTEM=1 FLEET_UPDATE_TIMEOUT=10
 unset FLEET_ROLE FLEET_UPDATE_API FLEET_UPDATE_TARBALLS FLEET_UPDATE_REPO
+# XDG_* point the installers away from $HOME/.config (the GitHub ubuntu runner sets XDG_CONFIG_HOME), so the scratch HOME must win
+unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_CACHE_HOME FLEET_CONFIG_DIR
 PFX=$tmp/prefix; export FLEET_PREFIX=$PFX
 g() { git -C "$1" "${@:2}"; }
 

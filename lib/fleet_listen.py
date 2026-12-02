@@ -1142,7 +1142,7 @@ class TTY:
             self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.old)
             sys.stdout.write("\x1b[?25h\x1b[?1049l")
             sys.stdout.flush()
-        except (OSError, ValueError):
+        except (OSError, ValueError, self.termios.error):  # Linux: tcsetattr on a hung-up pty raises termios.error (not an OSError)
             pass
         os.close(self.fd)
 

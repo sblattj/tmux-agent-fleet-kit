@@ -41,6 +41,8 @@ mkdir -p "$T/cellar/mosh/9.9.9/bin" "$T/path"
 printf '#!/bin/sh\nexit 0\n' > "$T/cellar/mosh/9.9.9/bin/mosh-server"; chmod +x "$T/cellar/mosh/9.9.9/bin/mosh-server"
 ln -s "$T/cellar/mosh/9.9.9/bin/mosh-server" "$T/path/mosh-server"
 export PATH="$T/trip:$T/path:$PATH"
+# sshd's base PATH is an empty dir here: the host's own /usr/bin may hold tmux (Linux), which would put it on every ssh PATH
+mkdir -p "$T/ssh-base"; export FLEET_REMOTE_SSH_BASEPATH=$T/ssh-base
 
 # ---- sandbox stubs
 mk_sandbox() { # mk_sandbox DIR: fresh sandbox (stub bin, empty etc/ssh)
@@ -163,15 +165,15 @@ out=$(R setup --pubkey "$PUB"); rc=$?
 t "setup exits 0" test "$rc" = 0 || printf '%s\n' "$out" | sed 's/^/    /'
 t "drop-in installed, key-only" grep -qx 'PasswordAuthentication no' "$DROPIN"
 t "drop-in turns off keyboard-interactive" grep -qx 'KbdInteractiveAuthentication no' "$DROPIN"
-t "drop-in mode 644" test "$(stat -f %Lp "$DROPIN" 2>/dev/null || stat -c %a "$DROPIN")" = 644
+t "drop-in mode 644" test "$(stat -c %a "$DROPIN" 2>/dev/null || stat -f %Lp "$DROPIN")" = 644
 dl=$(grep -n 'MUT sudo tee .*010-fleet-remote' "$LOG" | head -1 | cut -d: -f1)
 rl=$(grep -n 'MUT systemsetup -setremotelogin on' "$LOG" | head -1 | cut -d: -f1)
 t "drop-in is written before Remote Login is switched on" test -n "$dl" -a -n "$rl" -a "${dl:-9}" -lt "${rl:-0}"
 t "host keys generated when missing (ssh-keygen -A)" grep -qx 'MUT ssh-keygen -A' "$LOG"
 t "sshd -t validated the drop-in" grep -q 'RO sudo .*/sshd -t' "$LOG"
 t "authorized_keys holds the key once" test "$(grep -cF "$(cut -d' ' -f2 "$PUB")" "$HOME/.ssh/authorized_keys")" = 1
-t "authorized_keys mode 600" test "$(stat -f %Lp "$HOME/.ssh/authorized_keys" 2>/dev/null || stat -c %a "$HOME/.ssh/authorized_keys")" = 600
-t "~/.ssh mode 700" test "$(stat -f %Lp "$HOME/.ssh" 2>/dev/null || stat -c %a "$HOME/.ssh")" = 700
+t "authorized_keys mode 600" test "$(stat -c %a "$HOME/.ssh/authorized_keys" 2>/dev/null || stat -f %Lp "$HOME/.ssh/authorized_keys")" = 600
+t "~/.ssh mode 700" test "$(stat -c %a "$HOME/.ssh" 2>/dev/null || stat -f %Lp "$HOME/.ssh")" = 700
 t "firewall gets the resolved Cellar path, not the symlink" grep -qxF "MUT socketfilterfw --add $MOSH_REAL" "$LOG"
 t "firewall unblocks the resolved path" grep -qxF "MUT socketfilterfw --unblockapp $MOSH_REAL" "$LOG"
 t "no firewall call names the symlink" bash -c '! grep -F "socketfilterfw --add $1" "$2"' _ "$T/path/mosh-server" "$LOG"
@@ -291,7 +293,9 @@ t "ssh PATH: prints the PATH export to add, with the brew bin dir" has "$out" "e
 t "ssh PATH: never writes a shell startup file" test ! -e "$HOME/.zshenv" -a ! -e "$HOME/.bashrc" -a ! -e "$HOME/.profile"
 t "ssh PATH: prints the bare ssh 'tmux -V' check" has "$out" "ssh $(id -un)@192.0.2.10 'tmux -V'"
 t "attach line is the last line of setup" bash -c 'printf "%s\n" "$1" | tail -1 | grep -qF "mosh --server=$2 $3@192.0.2.10 -- "' _ "$out" "$T/path/mosh-server" "$(id -un)"
-t "attach line uses the full tmux path" bash -c 'printf "%s\n" "$1" | tail -1 | grep -qF -- "-- $2 -L "' _ "$out" "$(command -v tmux)"
+# the kit uses a bare `tmux` when it lives in /usr/bin or /bin (on sshd's default PATH, as on Linux), else the full path
+case $(dirname "$(command -v tmux)") in /usr/bin|/bin) want_tmux=tmux ;; *) want_tmux=$(command -v tmux) ;; esac
+t "attach line uses the full tmux path (bare tmux when it is in /usr/bin or /bin)" bash -c 'printf "%s\n" "$1" | tail -1 | grep -qF -- "-- $2 -L "' _ "$out" "$want_tmux"
 fresh
 printf 'export PATH="%s:%s:$PATH"\n' "$T/path" "$(dirname "$(command -v tmux)")" > "$HOME/.zshenv"
 if command -v zsh >/dev/null 2>&1; then
