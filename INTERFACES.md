@@ -14,6 +14,8 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_TMUX_SESSION | `fleet` | tmux session every window is created in (created detached if missing) |
 | FLEET_TMUX_SOCKET | empty | if set, every tmux call gets `-L $FLEET_TMUX_SOCKET` (tests use a private server) |
 | FLEET_STATE | `${XDG_STATE_HOME:-$HOME/.local/state}/fleet` | roster, inboxes, launch scripts |
+| FLEET_ROSTER_LOCK | `flock` when `flock` is on PATH, else `mkdir` | the roster write lock's mechanism (issue #224); every writer of one fleet must use the same one |
+| FLEET_ROSTER_LOCK_TIMEOUT | `30` | seconds a roster writer waits for the lock, then FAILs `could not lock ...` and writes nothing |
 | FLEET_GH | `gh` | the gh binary `fleet watch active` asks for identities and tokens (issue #149) |
 | FLEET_COST_MODE | empty | `on` or `off` beats `$FLEET_STATE/cost-mode.json` (issue #147) |
 | FLEET_ROLES_FILE | `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/roles.toml` | the box's per-role settings (issue #143); a missing file means the kit defaults (tests point it at a nonexistent path) |
