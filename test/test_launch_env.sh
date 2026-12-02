@@ -123,7 +123,23 @@ t "control: a key that arrives passes the env proof (fails later, on the transcr
 # ---- (7b) env proof on a process whose env macOS hides: a shell-script stub is a SKIP with the reason, not a FAIL;
 # any other such process still FAILs (env-unreadable). A readable wrong env still FAILs: (7) above and DNOENV in
 # test_fleet.sh run the Python stub, whose env ps shows. On Linux /proc/<pid>/environ is always readable: no skip.
-if [ "$(uname)" = Darwin ]; then
+env_hidden() { # does this macOS hide an Apple platform binary's env from `ps e`? Usually yes; not with SIP off (GitHub's macOS runners)
+  HIDEPROBE_X=1 /usr/bin/perl -e 'sleep 30' & local p=$! e; sleep 0.5
+  e=$(ps eww -o command= -p "$p" 2>/dev/null); kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
+  case $e in *HIDEPROBE_X=1*) return 1 ;; esac
+}
+if [ "$(uname)" = Darwin ] && ! env_hidden; then
+  # the env is readable here, so the hidden-env cases cannot happen: the same two launches must pass the env check
+  echo "SKIP env proof hidden-env cases: this macOS shows platform binaries' env to ps e (SIP off?); checking they pass instead"
+  out=$(FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" --env KEEP_Y=1 ESCRIPT prompt "$T/prompt.txt" 2>&1)
+  t "readable env, script stub (bash): env check passes, no SKIP, on to the transcript proof" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared" && ! printf "%s" "$1" | grep -qE "^SKIP|env check failed"' _ "$out" \
+    || printf '    launcher said: %s\n' "$out"
+  "$FLEET" stop ESCRIPT >/dev/null 2>&1
+  out=$(FLEET_CLAUDE_BIN=$HERE/stubs/claude-platform FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" EPLATFORM prompt "$T/prompt.txt" 2>&1)
+  t "readable env, platform binary (perl): no env-unreadable" bash -c '! printf "%s" "$1" | grep -qE "env-unreadable|^SKIP"' _ "$out" \
+    || printf '    launcher said: %s\n' "$out"
+  "$FLEET" stop EPLATFORM >/dev/null 2>&1
+elif [ "$(uname)" = Darwin ]; then
   out=$(FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" --env KEEP_Y=1 ESCRIPT prompt "$T/prompt.txt" 2>&1)
   t "script stub (bash): env check is a SKIP naming the reason, not a FAIL" bash -c 'printf "%s" "$1" | grep -q "^SKIP env check of ESCRIPT: env not readable for script process (bash, pid [0-9]*); the argv checks passed" && ! printf "%s" "$1" | grep -q "env check failed"' _ "$out" \
     || printf '    launcher said: %s\n' "$out"
