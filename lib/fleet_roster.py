@@ -72,7 +72,31 @@ def _read_pid(d):
         return ""
 
 
+def _install_pid(d):
+    """Make this process the owner of lock dir d: link a complete pid file to d/pid in one exclusive step.
+    False when d/pid already exists (someone else owns d) or d is gone."""
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="own.", dir=d)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("%d\n" % os.getpid())
+        os.link(tmp, os.path.join(d, "pid"))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
 def _mkdir_acquire(state, timeout):
+    # Issue #237: nobody but the holder's own unlock ever renames or removes roster.lock.d. A takeover happens in
+    # place: the one writer whose rename of the dead owner's pid file succeeds links its own pid in (exclusive link,
+    # so it never overwrites anyone). The dir never disappears mid-takeover, so no third writer's mkdir slips in.
     d = os.path.join(state, "roster.lock.d")
     deadline = time.monotonic() + timeout
     nopid_since = None
@@ -82,49 +106,62 @@ def _mkdir_acquire(state, timeout):
         except FileExistsError:
             pass
         else:
-            with open(os.path.join(d, "pid"), "w") as f:
-                f.write("%d\n" % os.getpid())
-            return d
+            if _install_pid(d):
+                return d
+            # a waiter took this pid-less dir over after its grace (we stalled): it is theirs now
         pid = _read_pid(d)
         if pid:
             nopid_since = None
             if not _pid_alive(pid):
-                stale = "%s.stale.%d.%d" % (d, os.getpid(), random.randint(0, 1 << 30))
+                claim = os.path.join(d, "claim.%d.%d" % (os.getpid(), random.randint(0, 1 << 30)))
                 try:
-                    os.rename(d, stale)
+                    os.rename(os.path.join(d, "pid"), claim)  # only one claimer can take this pid file
                 except OSError:
                     continue
-                if _read_pid(stale) == pid:
-                    shutil.rmtree(stale, ignore_errors=True)
+                try:
+                    with open(claim) as f:
+                        claimed = f.read().strip()
+                except OSError:
+                    claimed = ""
+                if claimed == pid and _install_pid(d):
+                    _unlink(claim)
                     sys.stderr.write("WARN took over a stale roster lock (owner pid %s is gone)\n" % pid)
-                else:  # a live writer took it in between: hand it back
-                    try:
-                        os.rename(stale, d)
-                    except OSError:
-                        shutil.rmtree(stale, ignore_errors=True)
+                    return d
+                try:  # not the dead owner's (a writer took over first): put it back, never over anyone's
+                    os.link(claim, os.path.join(d, "pid"))
+                except OSError:
+                    pass
+                _unlink(claim)
                 continue
         elif os.path.isdir(d):
             nopid_since = nopid_since or time.monotonic()
             if time.monotonic() - nopid_since >= NOPID_STALE_SEC:
-                stale = "%s.stale.%d.%d" % (d, os.getpid(), random.randint(0, 1 << 30))
-                try:
-                    os.rename(d, stale)
-                except OSError:
-                    continue
-                if os.path.exists(os.path.join(stale, "pid")):
-                    try:
-                        os.rename(stale, d)
-                    except OSError:
-                        shutil.rmtree(stale, ignore_errors=True)
-                else:
-                    shutil.rmtree(stale, ignore_errors=True)
-                    sys.stderr.write("WARN took over a roster lock with no owner pid\n")
                 nopid_since = None
+                if _install_pid(d):
+                    sys.stderr.write("WARN took over a roster lock with no owner pid\n")
+                    return d
                 continue
         if time.monotonic() >= deadline:
             raise RosterLockTimeout("could not lock %s within %gs%s" % (
                 roster_path(state), timeout, (" (held by pid %s)" % pid) if pid else ""))
         time.sleep(0.1)
+
+
+def _unlink(p):
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+
+
+def _mkdir_release(d):
+    """Rename the held lock dir away first, then remove it, so a late put-back never lands in a half-removed dir."""
+    gone = "%s.free.%d.%d" % (d, os.getpid(), random.randint(0, 1 << 30))
+    try:
+        os.rename(d, gone)
+    except OSError:
+        return
+    shutil.rmtree(gone, ignore_errors=True)
 
 
 @contextlib.contextmanager
@@ -156,7 +193,7 @@ def locked(state=None):
     try:
         yield
     finally:
-        shutil.rmtree(d, ignore_errors=True)
+        _mkdir_release(d)
 
 
 class RosterUnreadable(Exception):
