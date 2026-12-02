@@ -207,6 +207,16 @@ def last_comment(th):
     return cs[-1] if cs else None
 
 
+def ack_at(v):
+    """The comment an ack is pinned at: a plain comment key (#265) or {"at": key, "call": "Qn"} (#276)."""
+    return str(v.get("at")) if isinstance(v, dict) else str(v)
+
+
+def ack_call(v):
+    """The human's call that declined the thread (issue #276), or ''."""
+    return str(v.get("call") or "") if isinstance(v, dict) else ""
+
+
 def _thread_status(th, ids, role="author", acked=None):
     """None when the thread waits on nobody we care about, else (code, last comment, fix-claim-sha-or-'').
     In an issue-level thread a bot's comment (a deploy preview, a CI notice) is no reply: it is dropped before the
@@ -234,7 +244,7 @@ def _thread_status(th, ids, role="author", acked=None):
         m = SHA_RE.search(body)
         fix = m.group(1) if m else ""
     tid = str(th.get("id") or "?")
-    if acked and tid in acked and str(acked[tid]) == comment_key(last):
+    if acked and tid in acked and ack_at(acked[tid]) == comment_key(last):
         return "thread-acked", last, None
     if not reply and role == "reviewer" and not _names_us(cs, ids):
         return "thread-others", last, None
@@ -284,8 +294,9 @@ def evaluate(snap, as_=None, regex=None):
                 "to answer (a note, not waiting on us)" % (tid, last.get("author")))
             continue
         if code == "thread-acked":
-            why(code, "thread %s: acked at its last comment (fleet pr-loop ack); a new comment raises it again"
-                % tid)
+            q = ack_call(acked.get(tid))
+            why(code, "thread %s: %s at its last comment (fleet pr-loop ack); a new comment raises it again"
+                % (tid, ("declined by human (%s)" % q) if q else "acked"))
             continue
         if code == "reply-to-us":
             replies.append(tid)
@@ -563,13 +574,14 @@ def goal_doc(key, role, lane, url="", host="github"):
              "is refused if the PR moves before the answer (#140); record it in openCalls with status open and blocks "
              "[\"P4-decide\", \"P5-wait\", \"G1-pr-loop-eval-done\"]; post on the code host "
              "only after the human's answer. A `[refresh Qn]` message means the PR moved or the call went stale: "
-             "re-check, then decision_refresh (still holds) or decision_revise (it changed). When the answer is to post "
-             "nothing on a thread, run `fleet pr-loop ack %s SNAP.json <thread-id>` so the next eval stops raising "
-             "it (local, posts nothing; a new comment raises it again)." % key + bots},
+             "re-check, then decision_refresh (still holds) or decision_revise (it changed). When the answer is to "
+             "post nothing on a thread, run `fleet pr-loop ack %s SNAP.json <thread-id> --call <call id>`: the "
+             "thread reads as declined by the human, never as pending work (local, posts nothing; a new comment "
+             "raises it again)." % key + bots},
             {"id": "P5-wait", "title": "When only openCalls remain, run `fleet-goal wait` on this goal file as the "
-             "turn's last command and end the turn: the answer re-arms the goal (#259). When the state is "
-             "waiting-on-them, say so once and end the turn; a `fleet pr-loop wake %s` message (new commit, comment "
-             "or reply) starts the next pass" % key},
+             "turn's last command and end the turn: the answer re-arms the goal. When the state is "
+             "waiting-on-them, say so once, run `fleet-goal wait` on this goal file the same way and end the turn; a "
+             "`fleet pr-loop wake %s` message (new commit, comment or reply) re-arms it for the next pass" % key},
         ],
         "gates": {
             "G1-pr-loop-eval-done": "the last `fleet pr-loop eval` on a fresh snapshot printed state=done; never "
@@ -906,7 +918,8 @@ def cmd_ack(a):
         if not last:
             _die("ack: no thread %s with a comment in the snapshot of %s (threads: %s)" % (
                 tid, a.key, ", ".join(sorted(by_id)) or "none"), 2)
-        pins[tid] = comment_key(last)
+        call = getattr(a, "call", None)
+        pins[tid] = {"at": comment_key(last), "call": call} if call else comment_key(last)
 
     def f(d):
         e = d["loops"].get(a.key)
@@ -919,7 +932,9 @@ def cmd_ack(a):
     if edit_registry(f) is None:
         _die("ack: no pr-loop for %s (fleet pr-loop start)" % a.key)
     for tid, k in sorted(pins.items()):
-        print("OK acked %s thread %s at comment %s" % (a.key, tid, k))
+        q = ack_call(k)
+        print("OK acked %s thread %s at comment %s%s" % (a.key, tid, ack_at(k),
+                                                         (", declined by human (%s)" % q) if q else ""))
 
 
 def cmd_ls(a):
@@ -1183,6 +1198,7 @@ def main(argv):
     p.add_argument("key")
     p.add_argument("file")
     p.add_argument("threads", nargs="+")
+    p.add_argument("--call", help="the human's call that said post nothing on these threads (issue #276)")
     p.set_defaults(fn=cmd_ack)
     p = sub.add_parser("wake")
     p.add_argument("key")
