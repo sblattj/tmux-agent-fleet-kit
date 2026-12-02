@@ -22,8 +22,8 @@ has() { if contains "$2" "$3"; then pass "$1"; else fail "$1 (missing: $3; got: 
 hasnt() { if contains "$2" "$3"; then fail "$1 (unexpected: $3)"; else pass "$1"; fi; }
 rc_is() { if [ "$2" -eq "$3" ]; then pass "$1"; else fail "$1 (rc=$2, want $3)"; fi; }
 nlines() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
-# Phase 3 checks pin the fixed 1/3/7/21 d scheduler (the default is fsrs, tested at the end).
-pin_fixed() { [ -e "$1/learn/learn.json" ] || { mkdir -p "$1/learn" && printf '%s\n' '{"scheduler":"fixed"}' > "$1/learn/learn.json"; }; }
+# Phase 3 checks pin the fixed 1/3/7/21 d scheduler (the default is fsrs, tested at the end). The pin keeps the pre-#275 card formats (source cards) and first due (0 h): this file tests those paths.
+pin_fixed() { [ -e "$1/learn/learn.json" ] || { mkdir -p "$1/learn" && printf '%s\n' '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0}' > "$1/learn/learn.json"; }; }
 fl() { pin_fixed "$FLEET_STATE"; "$FL" "$@"; }
 jqs() { local st=$1; shift; pin_fixed "$st"; FLEET_STATE=$st "$FL" "$@"; }
 # Teach before test: a card comes due only once its row's lesson was seen. seen_all shows every waiting lesson.
@@ -317,7 +317,7 @@ try:
 except fl.Refused:
     pass
 fl.review(new["explain"]["cid"], "my words", rating="good", grade="pass", gradedBy="self", detail={"covered": ["cap"]}, now=t0)
-src = [c for c in fl.due(now=t0) if c["format"] == "source"][0]
+src = fl.make_cards(now=t0, formats=["source"])[0]  # source is opt-in since #275
 fl.review(src["cid"], "cap at 3", now=t0 + datetime.timedelta(hours=25))
 p = fl.proof()["L1"]
 assert p["learned"] and [x["kind"] for x in p["passes"]] == ["generative", "checkable"], p
@@ -358,14 +358,14 @@ def configured():
 def schedule(sched, rating, now):
     return dict(sched, stability=2.0)
 PY
-printf '%s\n' '{"scheduler":"fsrs","fsrs":{"desiredRetention":1.5}}' > "$S11/learn/learn.json"
+printf '%s\n' '{"scheduler":"fsrs","cardFormats":["recall","source","choice"],"firstDueHours":0,"fsrs":{"desiredRetention":1.5}}' > "$S11/learn/learn.json"
 python3 -I -c 'import sys, os; sys.path.insert(0, sys.argv[1]); os.environ["FLEET_STATE"]=sys.argv[2]; import fleet_learn as f; f.make_cards(formats=["source"])' "$SL/lib" "$S11"
 n=$(nlines "$S11/learn/reviews.jsonl"); c=$(jq -r 'select(.format=="source")|.cid' "$S11/learn/cards.jsonl")
 out=$(FLEET_STATE=$S11 "$SL/bin/fleet-learn" review "$c" --answer "cap at 3" 2>&1); rc=$?
 rc_is "control: a bad fsrs section fails at scheduler selection (exit 1)" $rc 1
 has "control: the refusal names learn.json fsrs" "$out" "FAIL learn.json fsrs"
 [ "$(nlines "$S11/learn/reviews.jsonl")" = "$n" ] && pass "control: no review row appended" || fail "control: no review row appended"
-printf '%s\n' '{"scheduler":"fsrs","fsrs":{"desiredRetention":0.9}}' > "$S11/learn/learn.json"
+printf '%s\n' '{"scheduler":"fsrs","cardFormats":["recall","source","choice"],"firstDueHours":0,"fsrs":{"desiredRetention":0.9}}' > "$S11/learn/learn.json"
 FLEET_STATE=$S11 "$SL/bin/fleet-learn" review "$c" --answer "cap at 3" >/dev/null 2>&1
 expect "learn.json scheduler fsrs routes review() through fleet_fsrs.schedule" bash -c 'jq -se "map(select(.cid==\"$2\"))[0].sched.stability==2.0" "$1"' _ "$S11/learn/cards.jsonl" "$c"
 
@@ -380,7 +380,7 @@ for i in range(6):
     fl.add_item(kind="decision", origin="fleet", quote="row number %d here" % i, source={"type": "manual", "ref": "x"}, now=t)
 fl.make_cards(now=t)
 fl.mark_seen([r["lid"] for r in fl.items()], now=t)
-ids = [c["cid"] for c in fl.due(now=t)]
+ids = [c["cid"] for c in fl.due(now=t + datetime.timedelta(hours=25))]  # past the 24 h first due (#275)
 assert len(ids) >= 11 and "C10" in ids, ids
 assert ids == sorted(ids, key=lambda i: int(i[1:])), ids
 assert ids != sorted(ids), "control: string order would differ"
@@ -391,8 +391,8 @@ rm -f "$SL/lib/fleet_fsrs.py"
 S12=$tmp/s12
 python3 -I -c 'import sys, os; sys.path.insert(0, sys.argv[1]); os.environ["FLEET_STATE"]=sys.argv[2]; import fleet_learn as f
 f.add_item(kind="decision", origin="fleet", quote="default sched row", source={"type": "manual", "ref": "x"}); f.make_cards()' "$SL/lib" "$S12"
-c=$(jq -r 'select(.format=="source")|.cid' "$S12/learn/cards.jsonl")
-out=$(FLEET_STATE=$S12 "$SL/bin/fleet-learn" review "$c" --answer "default sched row" 2>&1); rc=$?
+c=$(jq -r 'select(.format=="recall")|.cid' "$S12/learn/cards.jsonl")
+out=$(FLEET_STATE=$S12 "$SL/bin/fleet-learn" review "$c" --answer "default sched row" --rating good 2>&1); rc=$?
 rc_is "default scheduler is fsrs: with no lib/fleet_fsrs.py a review fails loudly (exit 1)" $rc 1
 has "  the refusal names fleet_fsrs and the fixed opt-out" "$out" 'needs lib/fleet_fsrs.py'
 [ ! -s "$S12/learn/reviews.jsonl" ] && pass "  no review row appended on the scheduler error" || fail "  no review row appended on the scheduler error"
@@ -400,13 +400,13 @@ cat > "$SL/lib/fleet_fsrs.py" <<'PY'
 def schedule(sched, rating, now):
     return dict(sched, stability=3.0)
 PY
-FLEET_STATE=$S12 "$SL/bin/fleet-learn" review "$c" --answer "default sched row" >/dev/null 2>&1
+FLEET_STATE=$S12 "$SL/bin/fleet-learn" review "$c" --answer "default sched row" --rating good >/dev/null 2>&1
 expect "default scheduler is fsrs: with no learn.json, review() calls fleet_fsrs.schedule" bash -c 'jq -se "map(select(.cid==\"$2\"))[0].sched | .stability==3.0 and .fixedStep==0" "$1"' _ "$S12/learn/cards.jsonl" "$c"
-printf '%s\n' '{"scheduler":"fixed"}' > "$S12/learn/learn.json"
-FLEET_STATE=$S12 "$SL/bin/fleet-learn" review "$c" --answer "default sched row" >/dev/null 2>&1
+printf '%s\n' '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0}' > "$S12/learn/learn.json"
+FLEET_STATE=$S12 "$SL/bin/fleet-learn" review "$c" --answer "default sched row" --rating good >/dev/null 2>&1
 expect "  control: learn.json scheduler fixed opts out (fixedStep set)" bash -c 'jq -se "map(select(.cid==\"$2\"))[0].sched.fixedStep==1" "$1"' _ "$S12/learn/cards.jsonl" "$c"
-printf '%s\n' '{"scheduler":"sm2"}' > "$S12/learn/learn.json"
-expect_not "  control: an unknown scheduler name is refused" env FLEET_STATE="$S12" "$SL/bin/fleet-learn" review "$c" --answer "default sched row"
+printf '%s\n' '{"scheduler":"sm2","cardFormats":["recall","source","choice"],"firstDueHours":0}' > "$S12/learn/learn.json"
+expect_not "  control: an unknown scheduler name is refused" env FLEET_STATE="$S12" "$SL/bin/fleet-learn" review "$c" --answer "default sched row" --rating good
 
 # ================================================================ #23 #24: teach meeting material, not fleet plumbing
 # Synthetic fixture shaped like a real day: desk chatter, bare option letters, kit lanes, process steps, and the

@@ -19,8 +19,9 @@ has() { if contains "$2" "$3"; then pass "$1"; else fail "$1 (missing: $3; got: 
 hasnt() { if contains "$2" "$3"; then fail "$1 (unexpected: $3)"; else pass "$1"; fi; }
 rc_is() { if [ "$2" -eq "$3" ]; then pass "$1"; else fail "$1 (rc=$2, want $3)"; fi; }
 nlines() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
-# st STATE [now] -- args: run fleet-learn on a pinned fixed scheduler and clock
-st() { local s=$1; shift; mkdir -p "$s/learn"; [ -e "$s/learn/learn.json" ] || printf '%s\n' '{"scheduler":"fixed"}' > "$s/learn/learn.json"
+# st STATE [now] -- args: run fleet-learn on a pinned fixed scheduler and clock, with the pre-#275 card formats
+# (source cards) and first due (0 h) this file was written for
+st() { local s=$1; shift; mkdir -p "$s/learn"; [ -e "$s/learn/learn.json" ] || printf '%s\n' '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0}' > "$s/learn/learn.json"
   FLEET_STATE=$s FLEET_LEARN_NOW=${NOW:-$T0} "$FL" "$@"; }
 
 case $tmp in "${TMPDIR:-/tmp}"*|/tmp/*|/private/*|/var/*) ;; *) echo "FAIL refusing to run outside a temp dir"; exit 1 ;; esac
@@ -77,15 +78,18 @@ has "  control: a seen topic has no new lesson" "$out" "no new lessons on docs"
 S=$tmp/s2; seed "$S"
 st "$S" curate L1 --what "cap upload retries at 3" --why "a fourth try never worked" >/dev/null 2>&1
 out=$(st "$S" lesson --topic acme/widget#7 --preview 2>&1)
-python3 -I - "$out" <<'PY' && pass "every In context row line is a quote plus [source]" || fail "every In context row line is a quote plus [source]"
+python3 -I - "$out" <<'PY' && pass "every In context row has a plain line, then a quote plus [source] (#275)" || fail "every In context row has a plain line, then a quote plus [source] (#275)"
 import re, sys
-body = sys.argv[1].split("In context", 1)[1]
-rows = [l for l in body.splitlines() if re.match(r"  L\d+ ", l)]
-assert rows, body
-for l in rows:
-    assert re.search(r'"[^"]+" \[[a-z-]+:[^\]]+\]$', l), l
+text = sys.argv[1]
+assert re.search(r"^Summary: \S", text, re.M), text
+lines = text.split("In context", 1)[1].splitlines()
+rows = [i for i, l in enumerate(lines) if re.match(r"  L\d+ ", l)]
+assert rows, lines
+for i in rows:
+    nxt = next(l for l in lines[i + 1:] if "source:" in l or re.match(r"  L\d+ ", l))
+    assert re.search(r'source: "[^"]+" \[[a-z-]+:[^\]]+\]$', nxt), (lines[i], nxt)
 PY
-has "a quote-backed what line is shown with its quote" "$out" 'what: cap upload retries at 3 "'
+has "a quote-backed what line is shown" "$out" 'what: cap upload retries at 3'
 has "an unbacked why line is dropped and counted" "$out" "1 line dropped (not backed by its quote)"
 hasnt "  control: the unbacked why text never appears" "$out" "a fourth try never worked"
 out=$(st "$S" lessons --json 2>&1)

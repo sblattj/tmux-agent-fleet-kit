@@ -1,8 +1,9 @@
 """fleet learn lesson / lessons / session / brief / digest / entity: LEARN teaches before it tests.
 
 A lesson follows the human's model: terms first (each work subject with a definition), then each row as an example
-of the term in context. Every line carries a verbatim quote and its source (Q696); a what/why line that is not
-backed by its row's quote is dropped and counted. Heard rows show "not decided yet" and get no cards.
+of the term in context. A lesson leads with a short plain summary, and each row shows one plain line (its title,
+grounded `what` or short fact) with its quote shortened underneath as the source (issue #275). A what/why line that
+is not backed by its row's quote is dropped and counted (Q696). Heard rows show "not decided yet" and get no cards.
 
 Showing a lesson records it seen (seen.jsonl, the human only, Q695): the 24 h proof clock starts there and only then
 do that row's cards come due. --preview shows the same lesson and records nothing.
@@ -32,6 +33,28 @@ def _src(s):
 
 def _q(text):
     return '"%s"' % " ".join(str(text or "").split())
+
+
+QUOTE_SHORT = 140   # a lesson's backing quote, cut at a word (issue #275)
+SUMMARY_MAX = 240
+
+
+def _short(text, n=QUOTE_SHORT):
+    t = " ".join(str(text or "").split())
+    if len(t) <= n:
+        return t
+    return (t[:n].rsplit(" ", 1)[0] or t[:n]).rstrip(",;:- ") + "..."
+
+
+def plain_line(r, lines=()):
+    """One plain line for a row: its title, else its grounded `what`, else its short fact (issue #275)."""
+    t = " ".join(str(r.get("title") or "").split())
+    if t:
+        return t
+    for ln in lines:
+        if ln.get("field") == "what":
+            return ln["text"]
+    return fl.short_fact(r)
 
 
 # ---------------------------------------------------------------- model
@@ -81,7 +104,7 @@ def context_for(rows):
                 continue
             lines.append({"field": f, "text": g[0], "quote": g[1]})
         out.append({"lid": r["lid"], "kind": r.get("kind"), "status": r.get("status"), "topic": fl.topic_of(r),
-                    "quote": r.get("quote") or "", "source": _src(r.get("source")),
+                    "quote": r.get("quote") or "", "source": _src(r.get("source")), "plain": plain_line(r, lines),
                     "heard": r.get("status") == "heard", "lines": lines})
     return out, dropped
 
@@ -119,19 +142,22 @@ def lessons(topic=None):
 
 def render(model, title):
     out = ["Lesson: %s (%d row%s)" % (title, len(model["context"]), "" if len(model["context"]) == 1 else "s")]
+    out.append("Summary: %s" % _short("; ".join(c["plain"] for c in model["context"] if c.get("plain")) or "(none)",
+                                      SUMMARY_MAX))
     out.append("Terms")
     if not model["terms"]:
         out.append("  (no term with a source quote yet)")
     for t in model["terms"]:
-        out.append("  %s (%s): %s [%s]" % (t["id"], t["type"], _q(t["definition"]), t["source"]))
+        out.append("  %s (%s): %s [%s]" % (t["id"], t["type"], _q(_short(t["definition"])), t["source"]))
         for et, vs in sorted(t["edges"].items()):
             out.append("    %s: %s" % (et, ", ".join(vs)))
     out.append("In context")
     for c in model["context"]:
         tag = "heard, not decided yet" if c["heard"] else c["kind"]
-        out.append("  %s %s: %s [%s]" % (c["lid"], tag, _q(c["quote"]), c["source"]))
+        out.append("  %s %s: %s" % (c["lid"], tag, c["plain"]))
         for ln in c["lines"]:
-            out.append("     %s: %s %s [%s]" % (ln["field"], ln["text"], _q(ln["quote"]), c["source"]))
+            out.append("     %s: %s" % (ln["field"], ln["text"]))
+        out.append("     source: %s [%s]" % (_q(_short(c["quote"])), c["source"]))
     if model["dropped"]:
         out.append("%d line%s dropped (not backed by %s quote)" % (
             model["dropped"], "" if model["dropped"] == 1 else "s", "its" if model["dropped"] == 1 else "their"))

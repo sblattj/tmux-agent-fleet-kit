@@ -33,17 +33,24 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
   fleet learn sync [--goal FILE --lane NAME] [--json] [--force]   decisions-log.jsonl, WATCH LEARN-ITEMs, achieved goal files,
                                                    then make cards; a missing log or events file is not an error.
                                                    While `fleet auto off learn` it changes nothing and says so; --force runs it
-  fleet learn lesson [--topic T] [--max N] [--preview] [--json]   teach unseen rows: terms, then each row in context,
-                                                   every line a verbatim quote and its source; records them seen
-                                                   (the human only; --preview records nothing). Teach before test:
-                                                   a card comes due only after its row's lesson was seen
+  fleet learn lesson [--topic T] [--max N] [--preview] [--json]   teach unseen rows: a short plain summary, terms,
+                                                   then each row in context, one plain line with its quote shortened
+                                                   as the source; records them seen (the human only; --preview
+                                                   records nothing). Teach before test: a card comes due only after
+                                                   its row's lesson was seen, and never sooner than 24 h after it
+  fleet learn seen --lid L[,L..] [--human-words W]   record lessons seen: the human's shell, or LEARN after teaching
+                                                   in chat with the human's typed words W (checked against LEARN's
+                                                   turn log, lib/fleet_learn_turns.py; #275)
   fleet learn lessons [--topic T] [--json]         topics with unseen rows waiting for a lesson
   fleet learn session [--topic T]                  the lesson for T, a quiz on T's cards only, one result line;
                                                    with no --topic, the first topic waiting (manual stack first)
   fleet learn digest [--since ISO|Nd|Nh] [--preview]   lessons for rows newer than the last digest (default 7d)
   fleet learn brief --for X [--max N] [--json]     read-only brief on X for any role (learn.json brief.selector)
-  fleet learn curate <lid> [--title T] [--what W] [--why Y] [--part-of E]   LEARN fills what/why (shown only when
-                                                   quote-backed); --title retitles the card prompt (kept by rebuild)
+  fleet learn curate <lid> [--title T] [--what W] [--why Y] [--part-of E] [--answer A]   LEARN fills what/why
+                                                   (shown only when quote-backed); --title retitles the card prompt;
+                                                   --answer sets the short fact a card expects (words from the
+                                                   quote, 80 chars at most: the recall answer and a short card).
+                                                   All kept by rebuild
   fleet learn entity list [--json] | entity tree [ROOT]   the entity graph (typed links from the sources)
   fleet learn rebuild [--json]                     regenerate every derived file from the sources; keeps the
                                                    human's results and the kept files (adds, sourced, edits,
@@ -62,7 +69,11 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
                                                    lesson must still be seen first)
   fleet learn quiz [--topic T] [--tag T ...] [--lid L ...] [--cid C ...] [--include-not-due] [--max N]
                                                    terminal quiz over due cards (reads answers on stdin; q quits)
-  fleet learn review <cid> --answer TEXT [--rating again|hard|good|easy]   grade one answer (the quiz's verb)
+  fleet learn review <cid> [--answer TEXT] [--rating again|hard|good|easy] [--grade pass|fail] [--human-words W]
+                                                   grade one answer (the quiz's verb). LEARN quizzing in chat passes
+                                                   the human's typed words W (attested; one turn backs one review of
+                                                   a card; the answer defaults to W) and --grade for a recall card.
+                                                   short and choice cards are graded by the kit
   fleet learn proof [--rebuild] [--check [--diff]]   per-row proof; --check exits 1 if proof.json != a rebuild
                                                    and names each row that differs (missing, extra, or changed
                                                    with its field names) plus a count; --diff adds each row's
@@ -76,7 +87,8 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
                                                              the standalone page (lib/fleet_learn_serve.py)
 
 Clock: FLEET_LEARN_NOW=<ISO-8601 UTC> pins "now" (tests). Failure prints "FAIL <reason>" to stderr and exits 1;
-usage errors exit 2; a role refused a human-only verb (lesson, session, digest, quiz, review) exits 4.
+usage errors exit 2; a role refused a human-only verb (lesson, session, digest, quiz; seen and review unless LEARN
+with attested words) exits 4.
 """
 import argparse
 import datetime
@@ -103,7 +115,10 @@ STACKS = ("auto", "manual")  # manual = a card the human asked for; served ahead
 ROUTED_KINDS = ("ask", "task-candidate", "fyi")  # lib/fleet_watch_contract.py KINDS
 RATINGS = ("again", "hard", "good", "easy")
 GENERATIVE = ("recall", "explain", "apply")
-CHECKABLE = ("choice", "source")
+CHECKABLE = ("choice", "source", "short")
+ANSWER_MAX = 80           # a curated short answer (curate --answer), and the cap on an uncurated recall answer is
+SHORT_MAX = 120           # the quote's first clause, cut at a word under SHORT_MAX
+SHORT_MATCH = 0.6         # a short card passes when the typed answer holds this share of the answer's content words
 INTERVALS_DAYS = (1, 3, 7, 21)
 SPACING = datetime.timedelta(hours=24)
 SOURCE_MIN = 8            # a source-check paste shorter than this (and shorter than the quote) proves nothing
@@ -124,6 +139,50 @@ def human_only(verb):
     role = os.environ.get("FLEET_ROLE") or ""
     if role:
         raise NotHuman("role %s can't %s: only the human takes LEARN quizzes and lessons" % (role, verb))
+
+
+TURN_MAX_AGE = datetime.timedelta(hours=2)  # FLEET_LEARN_TURN_MAX_AGE (seconds) overrides
+
+
+def _turn_max_age():
+    try:
+        return datetime.timedelta(seconds=float(os.environ["FLEET_LEARN_TURN_MAX_AGE"]))
+    except (KeyError, ValueError):
+        return TURN_MAX_AGE
+
+
+def human_turns(now=None):
+    """Recent turns LEARN's UserPromptSubmit hook logged as typed by the human (lib/fleet_learn_turns.py), newest
+    first."""
+    now = _now(now)
+    out = []
+    for t in mesh._parse_lines(_p("turns.jsonl")):
+        ts = _parse_ts(t.get("at"))
+        if t.get("human") and ts and ts <= now and now - ts <= _turn_max_age() and isinstance(t.get("text"), str):
+            out.append(t)
+    return sorted(out, key=lambda t: t["at"], reverse=True)
+
+
+def attest(verb, words, now=None, also=(), skip=None):
+    """The human's own shell (no FLEET_ROLE): None, no words needed. LEARN: the turn row whose typed text holds the
+    words (and every string in also), from the last TURN_MAX_AGE; skip(turn) drops turns already used. Any other
+    role, or words that are not in a typed turn, raise NotHuman (issue #275). A norm, like human_only."""
+    role = os.environ.get("FLEET_ROLE") or ""
+    if not role:
+        return None
+    if role != "learn":
+        raise NotHuman("role %s can't %s: only LEARN (with the human's typed words) or the human" % (role, verb))
+    w = _norm(words)
+    if not w:
+        raise NotHuman("LEARN can %s only with the human's typed words: --human-words \"<their message>\"" % verb)
+    need = [w] + [_norm(a) for a in also if _norm(a)]
+    for t in human_turns(now):
+        text = _norm(t["text"])
+        if all(n in text for n in need) and not (skip and skip(t)):
+            return t
+    raise NotHuman("%r is not a recent typed human turn in LEARN's pane (last %d min; kit-typed lines, peer "
+                   "messages and turns already used don't count), so LEARN can't %s" % (
+                       words, _turn_max_age().total_seconds() // 60, verb))
 
 
 def learn_or_human(verb):
@@ -582,7 +641,7 @@ def drop(lid, reason, now=None):
     return row
 
 
-def curate(lid, what=None, why=None, part_of=None, now=None, record=True, title=None):
+def curate(lid, what=None, why=None, part_of=None, now=None, record=True, title=None, answer=None):
     """LEARN fills a row's what and why (and its topic's part-of edge), or retitles it (title: the card prompt,
     verbatim; the quote, and so the source key and lid, never change). A new version of the row. Kept through a
     rebuild by source key (edits.jsonl, issue #243, title #253; record=False is the rebuild's own replay); lessons
@@ -590,15 +649,23 @@ def curate(lid, what=None, why=None, part_of=None, now=None, record=True, title=
     r = item(lid)
     if r.get("status") not in LIVE:
         raise Refused("%s is %s; only a live row can be curated" % (lid, r.get("status")))
-    if what is None and why is None and not part_of and title is None:
-        raise Refused("curate needs --title, --what, --why or --part-of")
+    if what is None and why is None and not part_of and title is None and answer is None:
+        raise Refused("curate needs --title, --what, --why, --answer or --part-of")
     if title is not None:
         title = " ".join(title.split())
         if not title:
             raise Refused("--title may not be empty")
+    if answer is not None:  # issue #275: one short fact the card expects, words from the quote
+        answer = " ".join(answer.split())
+        if not answer or len(answer) > ANSWER_MAX:
+            raise Refused("--answer must be a short fact, 1 to %d characters (got %d)" % (ANSWER_MAX, len(answer)))
+        if _norm(answer) not in _norm(r.get("quote")):
+            raise Refused("--answer %r is not words from %s's quote" % (answer, lid))
     new = dict(r, at=_iso(_now(now)), by="curate")
     if title is not None:
         new["title"] = title
+    if answer is not None:
+        new["answer"] = answer
     if what is not None:
         new["what"] = what
     if why is not None:
@@ -609,7 +676,7 @@ def curate(lid, what=None, why=None, part_of=None, now=None, record=True, title=
         _append("ledger.jsonl", new)
         if record:
             _append("edits.jsonl", _edit_record(new, "curate", new["at"], what=what, why=why, partOf=part_of or None,
-                                                title=title))
+                                                title=title, answer=answer))
     refresh_entities()
     return new
 
@@ -979,7 +1046,7 @@ def _replay_edits(now):
                 raise Refused("no live row")
             if op == "curate":
                 curate(lid, what=rec.get("what"), why=rec.get("why"), part_of=rec.get("partOf"), now=at, record=False,
-                       title=rec.get("title"))
+                       title=rec.get("title"), answer=rec.get("answer"))
             elif op == "bump":
                 bump(lid, rec.get("priority") or 0, rec.get("priorityUntil"), now=at, record=False)
             elif op == "confirm":
@@ -1687,8 +1754,8 @@ def _label(r):
 
 _ASK = {"decision": "What was decided about %s?", "change": "What changed in %s?", "closed": "Why was %s closed?",
         "doc": "What changed in the %s doc?", "done": "What did we learn from %s?"}
-_ASK_PLAIN = {"decision": "What was decided here, and why?", "change": "What changed here?",
-              "closed": "What was closed here, and why?", "doc": "What changed in this doc?",
+_ASK_PLAIN = {"decision": "What was decided here?", "change": "What changed here?",
+              "closed": "Why was this closed?", "doc": "What changed in this doc?",
               "done": "What did we learn here?"}
 
 
@@ -1773,8 +1840,8 @@ def on_topic(r, topic):
     return t in [a.lower() for a in ancestors(topic_of(r))]
 
 
-PHASE3_FORMATS = ("recall", "source", "choice")
-ALL_FORMATS = PHASE3_FORMATS + ("explain", "apply")
+PHASE3_FORMATS = ("recall", "short", "choice")  # issue #275: source (paste the line) is opt-in via cardFormats
+ALL_FORMATS = PHASE3_FORMATS + ("source", "explain", "apply")
 
 
 def _formats(formats):
@@ -1795,24 +1862,58 @@ def _choice_opts(r, pool):
     return opts
 
 
+def short_fact(r):
+    """One short fact for a row: its curated answer (curate --answer), else the quote's first clause or sentence,
+    cut at a word to SHORT_MAX characters (issue #275). Always a prefix of the quote or words from it."""
+    if r.get("answer"):
+        return r["answer"]
+    q = " ".join((r.get("quote") or "").split())
+    m = re.search(r"[;:]\s|[.!?](\s|$)", q)
+    head = q[:m.start()] if m and m.start() >= 20 else q
+    if len(head) > SHORT_MAX:
+        cut = head[:SHORT_MAX].rsplit(" ", 1)[0].rstrip(",;:- ")
+        head = cut or head[:SHORT_MAX]
+    return head
+
+
+_STOP = {"a", "an", "the", "and", "or", "of", "on", "in", "to", "for", "is", "are", "was", "were", "be", "it", "its",
+         "at", "by", "with", "as", "that", "this", "we", "so", "but", "not", "no"}
+
+
+def _content_words(text):
+    return {w for w in re.findall(r"[a-z0-9#]+", (text or "").lower()) if w not in _STOP and len(w) > 1}
+
+
+def check_short(answer, expected):
+    """A short card passes when the typed answer holds SHORT_MATCH of the expected answer's content words."""
+    want = _content_words(expected)
+    if not want:
+        return _norm(expected) in _norm(answer)
+    got = _content_words(answer)
+    return len(want & got) >= SHORT_MATCH * len(want)
+
+
 def recall_answer(r, calls):
-    """A recall card's answer: the row's quote, plus the option it picked when that is a decisions-log answer that
+    """A recall card's answer: the row's short fact (short_fact, issue #275), plus the option it picked when that is a decisions-log answer that
     names its pick by letter only ("357a but be careful" -> "357a but be careful  [picked a: kill both]"), so the
     answer side says what was decided while the prompt never does (issue #253). The quote, and so the row's key,
     is unchanged."""
     src = r.get("source") or {}
     pick = picked_option(src.get("ref"), r["quote"], calls) if src.get("type") == "decisions-log" else ""
-    return "%s  [picked %s]" % (r["quote"], pick) if pick else r["quote"]
+    fact = short_fact(r)
+    return "%s  [picked %s]" % (fact, pick) if pick else fact
 
 
 def make_cards(now=None, formats=None):
     """Cards for confirmed rows that lack them, in `formats` (default learn.json cardFormats, else recall,
-    source, choice). choice needs 3 or more other rows on the same topic; explain needs the row's `what`, apply
+    short, choice; issue #275). Live cards in a format no longer configured are retired. short needs the row's
+    curated answer (curate --answer). choice needs 3 or more other rows on the same topic; explain needs the row's `what`, apply
     its `why`. Heard rows get no cards: they are never taught as decided. Distractors are other live rows' quotes
     on the same topic. Live cards are refreshed in place (cid and schedule kept): the prompt follows card_prompt(),
     a choice card whose distractors left the topic is redrawn or retired, and a row that is not teachable
     (plumbing, answerless) has its cards retired."""
     now = _now(now)
+    keep = set(_formats(None)) | set(_formats(formats))  # explicit formats add to the configured ones, never retire
     formats = _formats(formats)
     gen = _auto_prompts(items(), {c.get("lid") for c in _cards()})  # a bounded command, so outside the lock
     with _Lock():
@@ -1832,15 +1933,19 @@ def make_cards(now=None, formats=None):
             r = by_lid.get(c.get("lid"))
             if c.get("retired") or r is None or r.get("status") != "confirmed":
                 continue
-            if not teach.get(r["lid"]):
+            if not teach.get(r["lid"]) or c.get("format") not in keep:
                 c["retired"] = True
                 changed = True
                 continue
             if c.get("stack", "auto") != stack_of(r):
                 c["stack"] = stack_of(r)
                 changed = True
-            if c.get("format") == "recall":
-                ans = recall_answer(r, calls)
+            if c.get("format") in ("recall", "short"):
+                ans = recall_answer(r, calls) if c.get("format") == "recall" else r.get("answer")
+                if not ans:
+                    c["retired"] = True
+                    changed = True
+                    continue
                 if c.get("answer") != ans:
                     c["answer"] = ans
                     changed = True
@@ -1867,6 +1972,8 @@ def make_cards(now=None, formats=None):
             sched = {"due": _iso(now), "fixedStep": 0, "reps": 0, "lapses": 0, "lastReview": None}
             others = pools.get(r["lid"]) or []
             specs = [("recall", None, recall_answer(r, calls)), ("source", None, r["quote"])]
+            if r.get("answer"):
+                specs.append(("short", None, r["answer"]))
             if r.get("what"):
                 specs.append(("explain", None, r["what"]))
             if r.get("why"):
@@ -1898,7 +2005,7 @@ def _card_prompt_for(fmt, r, gen=None):
     if fmt == "explain":
         return "In your own words: %s" % q
     if fmt == "apply":
-        return "Someone wants to go against this (%s). What do you say, and why?" % q.rstrip("?")
+        return "Someone wants to go against this (%s). What do you tell them?" % q.rstrip("?")
     return q
 
 
@@ -1954,12 +2061,47 @@ def due(now=None, topic=None, tags=None, lids=None, cids=None, include_not_due=F
     rows = items()
     by_lid = {r["lid"]: r for r in rows if r.get("status") == "confirmed"
               and focus(r, topic, tg, ls) and r["lid"] in seen_l}
+    first, gap = _first_seen(), _spacing()
     out = [c for c in _cards() if not c.get("retired") and c.get("lid") in by_lid
            and (not cs or c.get("cid") in cs)
-           and (include_not_due or (_parse_ts((c.get("sched") or {}).get("due")) or now) <= now)]
+           and (include_not_due or card_due(c, first, gap) <= now)]
     sk = serve_order(rows, now)
     out.sort(key=lambda c: sk(by_lid[c["lid"]]) + ((c.get("sched") or {}).get("due") or "", _idnum(c["cid"])))
     return out
+
+
+SPACING = datetime.timedelta(hours=24)  # issue #275: a card's first due is never sooner than this after its lesson
+
+
+def _spacing():
+    """learn.json firstDueHours (default 24): how long after its lesson a card first comes due."""
+    cfg = _read_json("learn.json", {})
+    h = cfg.get("firstDueHours") if isinstance(cfg, dict) else None
+    if isinstance(h, (int, float)) and not isinstance(h, bool) and h >= 0:
+        return datetime.timedelta(hours=h)
+    return SPACING
+
+
+def _first_seen():
+    out = {}
+    for r in seen_rows():
+        ts = _parse_ts(r.get("at"))
+        if ts and (r["lid"] not in out or ts < out[r["lid"]]):
+            out[r["lid"]] = ts
+    return out
+
+
+def card_due(c, first=None, gap=None):
+    """When a card is due: its schedule, but a never-reviewed card waits SPACING after its row was first seen, so
+    the first quiz never lands right after the lesson (issue #275)."""
+    s = c.get("sched") or {}
+    d = _parse_ts(s.get("due")) or _now()
+    if not int(s.get("reps") or 0):
+        seen = (first if first is not None else _first_seen()).get(c.get("lid"))
+        gap = _spacing() if gap is None else gap
+        if seen and seen + gap > d:
+            d = seen + gap
+    return d
 
 
 # ---------------------------------------------------------------- review and proof
@@ -1983,11 +2125,19 @@ def _choice_pick(c, answer):
     return a
 
 
-def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail=None, latencyMs=None):
-    """Grade one answer, append reviews.jsonl, reschedule the card, refresh proof.json. Returns the review row."""
-    human_only("review a card")
+def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail=None, latencyMs=None,
+           human_words=None):
+    """Grade one answer, append reviews.jsonl, reschedule the card, refresh proof.json. Returns the review row.
+    The human's shell, or LEARN with the human's typed words (human_words, attested against LEARN's turn log; one
+    turn backs one review of a card; the answer defaults to those words), issue #275."""
     now = _now(now)
     c = card(cid)
+    used = {rv.get("turnAt") for rv in mesh._parse_lines(_p("reviews.jsonl"))
+            if rv.get("cid") == cid and rv.get("turnAt")}
+    turn = attest("review a card", human_words, now, skip=lambda t: t["at"] in used)
+    learn = turn is not None
+    if learn and not (answer or "").strip():
+        answer = " ".join(human_words.split())
     if c.get("retired"):
         raise Refused("%s is retired" % cid)
     r = item(c["lid"])
@@ -1996,18 +2146,23 @@ def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail
     fmt, quote = c.get("format"), (c.get("grounding") or {}).get("quote")
     checked = False
     if fmt == "recall":
-        if rating not in RATINGS:
-            raise Refused("recall needs --rating again|hard|good|easy")
-        g, by = ("pass" if rating in ("good", "easy") else "fail"), "self"
+        if rating is None and grade in ("pass", "fail"):
+            g, by = grade, gradedBy or ("learn" if learn else "self")
+        elif rating not in RATINGS:
+            raise Refused("recall needs --rating again|hard|good|easy (or --grade pass|fail)")
+        else:
+            g, by = ("pass" if rating in ("good", "easy") else "fail"), ("learn" if learn else "self")
     elif fmt == "choice":
         g, by = ("pass" if _choice_pick(c, answer) == c["answer"] else "fail"), "exact"
     elif fmt == "source":
         checked = True
         g, by = ("pass" if check_source(answer, quote) else "fail"), "verbatim"
+    elif fmt == "short":
+        g, by = ("pass" if check_short(answer, c.get("answer")) else "fail"), "keywords"
     else:
         if grade not in ("pass", "fail"):
             raise Refused("format %s needs an external grade pass|fail" % fmt)
-        g, by = grade, gradedBy or "command"
+        g, by = grade, gradedBy or ("learn" if learn else "command")
     if rating is None:
         rating = "good" if g == "pass" else "again"
     elif rating not in RATINGS:
@@ -2017,6 +2172,8 @@ def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail
            "skey": c.get("skey") or skey(r), "ckey": ckey(c, r)}
     if detail is not None:
         row["detail"] = detail
+    if learn:
+        row.update(humanWords=" ".join(human_words.split()), turnAt=turn["at"])
     sched_fn = scheduler()  # resolved before the append: a scheduler error writes nothing
     with _Lock():
         _append("reviews.jsonl", row)
@@ -2120,11 +2277,13 @@ def seen_lids():
     return {r["lid"] for r in seen_rows()}
 
 
-def mark_seen(lids, via="lesson", now=None):
+def mark_seen(lids, via="lesson", now=None, human_words=None):
     """Record the human saw these rows' lessons: the first exposure, so the 24 h proof clock starts here (Q695).
-    Human only. A digest also writes one marker row (lid null) that is its cursor."""
-    human_only("mark lessons seen")
+    The human's shell, or LEARN with the human's typed words (attested, issue #275). A digest also writes one
+    marker row (lid null) that is its cursor."""
     now = _now(now)
+    turn = attest("mark lessons seen", human_words, now)
+    extra = {"humanWords": " ".join(human_words.split()), "turnAt": turn["at"]} if turn else {}
     have = seen_lids()
     out = []
     with _Lock():
@@ -2132,7 +2291,8 @@ def mark_seen(lids, via="lesson", now=None):
             r = item(lid)
             if lid in have:
                 continue
-            out.append(_append("seen.jsonl", {"lid": lid, "skey": skey(r), "at": _iso(now), "via": via}))
+            out.append(_append("seen.jsonl", dict({"lid": lid, "skey": skey(r), "at": _iso(now), "via": via},
+                                                  **extra)))
             have.add(lid)
         if via == "digest":
             _append("seen.jsonl", {"lid": None, "skey": None, "at": _iso(now), "via": "digest-cursor"})
@@ -2583,7 +2743,7 @@ def quiz(inp=None, out=None, max_cards=30, now=None, topic=None, tags=None, lids
         return done
     if include_not_due:
         tnow = _now(now)
-        early = sum(1 for c in cards_due if (_parse_ts((c.get("sched") or {}).get("due")) or tnow) > tnow)
+        early = sum(1 for c in cards_due if card_due(c) > tnow)
         out.write("%d card(s), %d not due yet. Answer, or q to stop.\n" % (len(cards_due), early))
     else:
         out.write("%d card(s) due. Answer, or q to stop.\n" % len(cards_due))
@@ -2756,6 +2916,11 @@ def _parser():
     rv.add_argument("cid")
     rv.add_argument("--answer", default="")
     rv.add_argument("--rating")
+    rv.add_argument("--grade", choices=("pass", "fail"))
+    rv.add_argument("--human-words", dest="human_words")
+    sn = sp.add_parser("seen")  # issue #275: LEARN records a lesson taught in chat, with the human's words
+    sn.add_argument("--lid", action="append", default=[], required=True)
+    sn.add_argument("--human-words", dest="human_words")
     pr = sp.add_parser("proof")
     pr.add_argument("--rebuild", action="store_true")
     pr.add_argument("--check", action="store_true")
@@ -2785,6 +2950,7 @@ def _parser():
     cu.add_argument("--why")
     cu.add_argument("--part-of", dest="part_of")
     cu.add_argument("--title")
+    cu.add_argument("--answer")
     en = sp.add_parser("entity")
     en.add_argument("action", choices=("list", "tree"))
     en.add_argument("root", nargs="?")
@@ -2990,8 +3156,9 @@ def main(argv=None):
                 tnow = _now()
                 early = 0
                 for c in ds:
-                    d = (c.get("sched") or {}).get("due")
-                    later = (_parse_ts(d) or tnow) > tnow
+                    dd = card_due(c)
+                    d = _iso(dd)
+                    later = dd > tnow
                     early += later
                     print("%-5s %-5s %-7s %-7s %s%s" % (c["cid"], c["lid"], c["format"], c.get("origin"), c["prompt"],
                                                        "  [not due until %s]" % d if later else ""))
@@ -3000,8 +3167,13 @@ def main(argv=None):
             quiz(max_cards=args.max, topic=args.topic, tags=args.tag, lids=args.lid, cids=args.cid,
                  include_not_due=args.include_not_due)
         elif args.cmd == "review":
-            r = review(args.cid, args.answer, rating=args.rating)
+            r = review(args.cid, args.answer, rating=args.rating, grade=args.grade, human_words=args.human_words)
             print("OK %s %s (%s)" % (args.cid, r["grade"], r["gradedBy"]))
+        elif args.cmd == "seen":
+            lids = parse_lids(args.lid)
+            via = "chat" if (os.environ.get("FLEET_ROLE") or "") == "learn" else "manual"
+            marked = [r["lid"] for r in mark_seen(lids, via=via, human_words=args.human_words)]
+            print("OK seen %s" % (" ".join(marked) if marked else "(already seen: %s)" % " ".join(lids)))
         elif args.cmd == "proof":
             if args.check or args.diff:
                 diffs = proof_diff()
@@ -3054,8 +3226,9 @@ def main(argv=None):
         elif args.cmd == "brief":
             les.brief(args.for_, max_rows=args.max, as_json=args.json)
         elif args.cmd == "curate":
-            curate(args.lid, what=args.what, why=args.why, part_of=args.part_of, title=args.title)
-            if args.title is not None:
+            curate(args.lid, what=args.what, why=args.why, part_of=args.part_of, title=args.title,
+                   answer=args.answer)
+            if args.title is not None or args.answer is not None:
                 make_cards()  # live cards take the new prompt in place (cid and schedule kept)
             print("OK curated %s" % args.lid)
         elif args.cmd == "entity":

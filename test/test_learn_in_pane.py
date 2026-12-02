@@ -263,16 +263,16 @@ class Schedule(Base):
     def test_first_due_waits_24h_after_the_lesson(self):
         l1 = self.add(Q1)
         self.cli("seen", "--lid", l1)
-        self.assertEqual(fl.due(at(1)), [])
-        self.assertEqual(fl.due(at(23.9)), [])
-        self.assertTrue([c for c in fl.due(at(24.1)) if c["lid"] == l1])
+        self.assertEqual(fl.due(fl._parse_ts(at(1))), [])
+        self.assertEqual(fl.due(fl._parse_ts(at(23.9))), [])
+        self.assertTrue([c for c in fl.due(fl._parse_ts(at(24.1))) if c["lid"] == l1])
 
     def test_a_reviewed_card_follows_its_schedule(self):
         l1 = self.add(Q1)
         self.cli("seen", "--lid", l1)
         cid = [c for c in fl._cards() if c["lid"] == l1 and c["format"] == "recall"][0]["cid"]
         self.cli("review", cid, "--rating", "again", now=at(25))
-        self.assertTrue([c for c in fl.due(at(49.5)) if c["cid"] == cid])
+        self.assertTrue([c for c in fl.due(fl._parse_ts(at(49.5))) if c["cid"] == cid])
 
 
 class Lesson(Base):

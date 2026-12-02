@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The human can take LEARN lessons and quizzes inside LEARN's own pane, in chat, instead of a separate terminal. LEARN couldn't record any of it before: `mark_seen` and `review` refused every `FLEET_ROLE`. Two LEARN-run verbs now record the human's typed words as proof: `fleet learn seen --lid L1,L2 --human-words "<words>"` and `fleet learn review C<n> --human-words "<words>" [--grade pass|fail]` (the answer defaults to the words; `--grade` grades a recall card). A new `UserPromptSubmit` hook in `roles/learn.claude.json` (`lib/fleet_learn_turns.py`) logs each prompt LEARN's session gets to `learn/turns.jsonl`, marking kit-typed pane text (`[fleet] ...` pointers, `/goal`, `[decision ...]`, `[answer ...]`, `[refreshed ...]`), slash commands and tagged text such as cross-session messages as not human. The verbs pass only when the words sit in a human turn from the last 2 h (`FLEET_LEARN_TURN_MAX_AGE`), and one turn backs one review of a card. Other roles are still refused (exit 4), CLIs without the hook fail closed, and the human's own shell needs no words. Seen rows and reviews keep `humanWords` and `turnAt`. A norm like the role check, not a security boundary.
+- Cards ask one question with a short answer. `fleet learn curate <lid> --answer "<words from the quote>"` (80 characters at most, kept through a rebuild) sets the fact a card expects: it becomes the recall answer and adds a new `short` card the kit grades by its content words. An uncurated recall answer is the quote's first clause (120 characters at most), not the whole quote. The `source` format (paste the verbatim line) is no longer a default (`recall`, `short`, `choice`); `learn.json` `cardFormats` can still turn it on, and live cards in a format no longer configured are retired. The plain prompts "What was decided here, and why?" and "What was closed here, and why?" and the apply prompt's "and why" became one question each.
+- A card's first due is never sooner than 24 h after its row's lesson was seen, so the first quiz no longer lands minutes after the lesson. `learn.json` `firstDueHours` (hours, 0 or more) changes the 24 h. Formats passed to card creation explicitly are added to the configured ones, never replace them.
+- A lesson leads with a `Summary:` line, and each row shows one plain line (its title, grounded `what` or short answer) with its quote shortened to about 140 characters underneath as `source: "..." [type:ref]`, instead of a wall of whole quotes.
+- `roles/learn.md`: LEARN teaches and quizzes in chat and records the results with the new verbs. `test/test_learn_in_pane.py` covers the hook, attestation, cards, the 24 h first due and the lesson render. (#275)
+
 ## v0.57.4 (2026-12-02)
 
 ### Fixed

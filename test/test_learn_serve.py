@@ -71,7 +71,16 @@ class Base(unittest.TestCase):
         return subprocess.run([FLEARN] + list(args), env=env, input=inp, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
 
+    def pin_legacy(self, state=None):
+        """The pre-#275 card formats (source cards) and first due (0 h) the page tests were written for."""
+        os.makedirs(self.learn_dir(state), exist_ok=True)
+        cfg = os.path.join(self.learn_dir(state), "learn.json")
+        if not os.path.exists(cfg):
+            with open(cfg, "w") as f:
+                json.dump({"cardFormats": ["recall", "source", "choice"], "firstDueHours": 0}, f)
+
     def fixture(self, state=None):
+        self.pin_legacy(state)
         for kind, origin, src, quote, title, topic in ROWS:
             p = self.learn("add", "--kind", kind, "--origin", origin, "--source", src, "--quote", quote,
                            "--title", title, "--topic", topic, state=state)
@@ -334,6 +343,7 @@ class TestLessonPage(Base):
     seen verb, and only after it do that row's cards join the quiz (teach before test)."""
     def setUp(self):
         super().setUp()
+        self.pin_legacy()
         for kind, origin, src, quote, title, topic in ROWS:
             p = self.learn("add", "--kind", kind, "--origin", origin, "--source", src, "--quote", quote,
                            "--title", title, "--topic", topic)
@@ -551,6 +561,7 @@ class TestPaneParity(Base):
     full text version of every verb (the phone over mosh)."""
     def setUp(self):
         super().setUp()
+        self.pin_legacy()
         for kind, origin, src, quote, title, topic in ROWS:
             p = self.learn("add", "--kind", kind, "--origin", origin, "--source", src, "--quote", quote,
                            "--title", title, "--topic", topic)

@@ -20,7 +20,7 @@ has() { if contains "$2" "$3"; then pass "$1"; else fail "$1 (missing: $3; got: 
 hasnt() { if contains "$2" "$3"; then fail "$1 (unexpected: $3)"; else pass "$1"; fi; }
 rc_is() { if [ "$2" -eq "$3" ]; then pass "$1"; else fail "$1 (rc=$2, want $3)"; fi; }
 eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (got: '$2', want: '$3')"; fi; }
-new_state() { mkdir -p "$1/learn" && printf '%s\n' '{"scheduler":"fixed"}' > "$1/learn/learn.json"; }
+new_state() { mkdir -p "$1/learn" && printf '%s\n' '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0}' > "$1/learn/learn.json"; }
 at() { local st=$1 now=$2; shift 2; FLEET_STATE=$st FLEET_LEARN_NOW=$now "$FL" "$@"; }
 # the lids of `due --json` in serve order, each once; extra args go to due
 due_lids() { local st=$1 now=$2; shift 2; FLEET_STATE=$st FLEET_LEARN_NOW=$now "$FL" due --json "$@" | python3 -I -c 'import json,sys

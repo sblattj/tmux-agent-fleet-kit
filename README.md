@@ -266,11 +266,26 @@ The launcher warns once and launches without the role when the Codex profile, Op
   split?") and a call with no short question still names its subject. An answer that names its pick by letter
   only ("12a but be careful") shows that option's text on the answer side (`[picked a: ...]`), never in the prompt. `fleet learn curate <lid> --title "<text>"`
   retitles a card by hand; like the other curate edits it is kept through a rebuild.
-- Teach before test. `fleet learn lesson [--topic T]` shows the terms first (each work subject with a verbatim
-  definition and its typed links), then each row in context; every line is a verbatim quote plus its source, and a
-  what/why line its quote does not back is dropped and counted, never reworded. Heard rows show "not decided yet".
+- Teach before test. `fleet learn lesson [--topic T]` leads with a short plain summary, then the terms (each work
+  subject with its definition and typed links), then each row in context: one plain line (its title, `what` or short
+  answer) with its quote shortened underneath as the source. A what/why line its quote does not back is dropped and
+  counted, never reworded. Heard rows show "not decided yet".
   Showing a lesson records it seen (`learn/seen.jsonl`, the human only); only then do that row's cards come due, and
-  the 24 h proof clock starts there. `--preview` records nothing. `fleet learn lessons` lists what waits.
+  the 24 h proof clock starts there; a card's first due is never sooner than 24 h after it
+  (`learn.json` `firstDueHours` changes the 24 h). `--preview` records
+  nothing. `fleet learn lessons` lists what waits.
+- Lessons and quizzes in LEARN's own pane (#275). LEARN teaches a `--preview` lesson in chat, then records it with
+  `fleet learn seen --lid L1,L2 --human-words "<the human's words>"`, and quizzes one card at a time, recording each
+  answer with `fleet learn review C4 --human-words "<their answer>" [--grade pass|fail]`. LEARN's Claude settings log
+  every prompt the session gets (a `UserPromptSubmit` hook, `learn/turns.jsonl`); the words must sit in a turn the
+  human typed in the last 2 h (`FLEET_LEARN_TURN_MAX_AGE` seconds), and kit-typed pane lines (`[fleet] ...`,
+  `/goal`, decision relays), cross-session messages and a turn already used for that card don't count. Other roles
+  are refused, CLIs without the hook fail closed, and the human's own shell needs no words. Like the role check, it
+  is a norm, not a security boundary.
+- Cards ask one question with one short fact to expect. `fleet learn curate <lid> --answer "<a few words from the
+  quote>"` sets it: the recall answer and a kit-graded `short` card. Without one, the recall answer is the quote's
+  first clause. The default formats are `recall`, `short` and `choice`; `source` (paste the line) is opt-in through
+  `learn.json` `cardFormats`, and live cards in a format no longer configured are retired.
 - Two card stacks. `auto` is what sync and the sources make; `manual` is the cards the human asked for:
   `fleet learn add ... --manual`, or `fleet learn stack L3-L9 --manual` for rows already in the ledger
   (`fleet learn stack` lists the stack, `--auto` moves rows back). Manual cards are served ahead of every auto card,
