@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.57.2 (2026-12-02)
+
+### Fixed
+
+- The docs no longer tell anyone to turn on the trailer gates with an absolute `core.hooksPath`. `AGENTS.md`, the README and the #123 changelog entry gave a command that wrote the current checkout's absolute `githooks/` path into the clone's shared `.git/config`. Lanes work in worktrees, so the path named a worktree, and once that worktree was removed git ran no hooks at all and printed no warning: the `commit-msg` and `pre-push` gates and the clone's own `.git/hooks` were off for every checkout. They now say `git config core.hooksPath githooks`, which git resolves against each worktree's own root, warn against an absolute path, and give a check that the gates are on: `test -x "$(git rev-parse --git-path hooks)/commit-msg" && echo on`. The new `test/test_hookspath_docs.py` reads every file in the kit and fails on any command that sets `core.hooksPath` (`git config` or `-c`, wrapped lines and any case included) to anything but `githooks`. Code that points a scratch repo elsewhere is exempt by exact path only (red on v0.57.1 for AGENTS.md, README.md and CHANGELOG.md). `test/test_trailer_hooks.sh` now sets the relative path from a worktree, removes the worktree and checks that a trailer commit is still refused in the main checkout and from a subdirectory. It also sets the absolute form from a worktree and removes it, and checks that the gate goes quiet and the guard check catches it. A `fleet doctor` warning for a dangling or absolute `core.hooksPath` is not part of this change. (#263)
+
 ## v0.57.1 (2026-12-02)
 
 ### Fixed
