@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.51.0 (2026-12-01)
+
+### Added
+
+- `fleet who-opened <pr-url | owner/repo#N>` traces a PR to the lane, CLI, session id and transcript behind it, from a private local ledger (`$FLEET_STATE/pr-ledger.jsonl`, mode 0600, never pushed), so no session id has to go into a public commit or PR. (#213)
+- Claude lanes record a ledger row when they run `gh pr create` or `glab mr create`, through a new PostToolUse Bash hook in every role settings file except probe. A lane picks it up on its next launch or reopen. (#213)
+- `fleet pr-ledger backfill|record|tick|ls|path`: backfill reads Claude Code's `pr-link` transcript records incrementally; `record URL` covers codex, opencode, kiro and agy lanes, which have no hook. `fleet tick` runs the backfill once a day (`FLEET_PR_LEDGER_EVERY`, `FLEET_PR_LEDGER_BUDGET`, `FLEET_PR_LEDGER=off`). (#213)
+
 ## v0.50.0 (2026-12-01)
 
 ### Added
