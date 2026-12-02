@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.58.4 (2026-12-02)
+
+### Fixed
+
+- `fleet decisions ll` no longer draws a 7-column table that falls apart in a narrow pane. Before, every cell wrapped over many lines, a `|` in option text read as a column separator, the question was cut at `...`, asker names split at hyphens, tradeoffs sat in a separate column away from their options, and an option with no downside printed the filler `downside: not given`. Below about 62 columns a final re-wrap also broke the grid lines. Now each open call is one block, oldest first, with a blank line between blocks. The header line carries the id, age, `STALE`, the TTL, `refreshed <ago> ago` or `not refreshed`, `rec <letter>` or `no rec`, `by <asker>` and the source tag. Header parts wrap between parts and never inside a name. Then come the full question, word-wrapped and never cut, and one line per option in the asker's letters with `(rec)` where it sits. When the asker gave a downside, it goes on indented lines under its own option; with none there is no line. No `|` is used as a separator, and a trailing `|` left over from an inline option split is dropped for display. Width: `--width`, else `$COLUMNS`, else the terminal, else the tmux pane, else 100. `--json` keeps its shape, but an option's `tradeoff` is now its downside or `null` instead of the filler. The rows that showed the filler were calls opened with plain or inline options, which carry no downside at all; no other key held one. `test/test_calls_ll.py` renders made-up calls (a long question, `|` in option text, a long hyphenated asker, options with and without a downside) through `fleet decisions ll` at `COLUMNS=60` and `COLUMNS=160` in a temp `FLEET_STATE` (17 tests, 9 red on v0.58.3). (#283)
+
 ## v0.58.3 (2026-12-02)
 
 ### Fixed
