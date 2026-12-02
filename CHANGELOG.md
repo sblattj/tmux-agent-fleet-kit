@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.52.0 (2026-12-01)
+
+### Added
+
+- WATCH is now the human's PR and ticket loop. With a `prSweep` block in `watch.json`, `fleet watch run` sweeps the PRs where they are a requested reviewer, the PRs they authored and the PRs they already reviewed, on GitHub (`gh`), Bitbucket Cloud and GitLab, plus the tickets assigned to them (GitHub issues, Jira), every `everyMin` minutes (default 15). PRs that newly wait on the human go to DECIDE as one `PR-SWEEP <n> pending: ... file=<snapshots>` line, and each new ticket as one `TASK-CANDIDATE` line. A host that fails sends one `FYI WATCH: pr sweep host ... failed` line. WATCH never posts, approves or merges. (#206)
+- `fleet decisions intake` forwards a `PR-SWEEP` line to ROUTE at once, once per snapshot file, with no call and a `pr-sweep-forward` log row; ROUTE starts the loop lanes with `fleet pr-loop sweep <file>`. (#206)
+- `fleet pr-loop discover [--config F] [--out F]` runs the same sweep by hand (read-only), and `fleet pr-loop snapshot bitbucket|gitlab <repo>#<n>` builds the #115 snapshot from those hosts. Snapshots and loop goals carry `pr.host`. (#206)
+
+### Changed
+
+- The WATCH role text in every CLI's role file, the WATCH desk brief, the README and the AGENTS.fleet.md role line describe the PR and ticket loop. Restart WATCH, DECIDE and ROUTE to load the new role text. (#206)
+
 ## v0.51.0 (2026-12-01)
 
 ### Added
