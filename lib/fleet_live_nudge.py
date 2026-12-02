@@ -355,7 +355,7 @@ def ensure(retry=None):
     return "live-nudge: started in tmux session %s (pane %s)" % (bg, pane)
 
 
-# the SessionStart hook has 20 s (roles/watch.claude.json): its pane retry stops well inside that, so a dry pty pool
+# the SessionStart hook has 20 s (roles/listen.claude.json): its pane retry stops well inside that, so a dry pty pool
 # costs the watcher window, never the hook's ARM text
 HOOK_PANE_RETRY = 8
 
