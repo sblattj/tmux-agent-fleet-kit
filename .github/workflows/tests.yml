@@ -77,7 +77,7 @@ jobs:
             echo '```'
             grep -H -E '^SKIP|skipped ' "$OUT"/*.log | sed "s#^$OUT/##" || echo "(none)"
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Collect logs of failing files
         if: failure()
