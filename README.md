@@ -875,6 +875,8 @@ python3 test/run_all.py --serial   # one file at a time
 
 Each file runs in its own process group with a private `TMPDIR` and the caller's `FLEET_*` and `TMUX*` variables removed, so a run inside a lane never touches the live fleet. A file over the timeout is stopped (its process group, then anything still naming its `TMPDIR`) and counted as `TIMEOUT`. Every file's output is kept in `<logs>/<file>.log` and the results in `<logs>/results.tsv`. The run ends with one line per failed or timed-out file and a `run_all: PASS|FAIL` summary, and exits 1 on any failure. The slowest files from the last run start first (`~/.cache/tafk-tests/timings.tsv`), and a python file whose last run took over 30 s is split into shards of whole test methods. The file passes only if every shard does.
 
+On SIGTERM, SIGINT or SIGHUP (one signal or a burst, e.g. from `timeout`) no new file starts, every running file's process group gets TERM and then KILL after 5 s, anything still naming a file's `TMPDIR` is stopped, and the files that finished plus the stopped ones (as `STOPPED`) go to `results.tsv` and a `run_all: STOPPED by signal N:` summary. It exits 128+N, within 20 s at most. `test/test_run_all_signal.py` covers it.
+
 ### ROUTE lane eval (live, opt-in)
 
 `test/eval_route_lanes.py` measures ROUTE's lane judgment from the outside: does a task become the right number of lanes? It is a live eval that spends model calls (Opus, the ROUTE desk's model, by default), so it is opt-in and not part of `run_all.py`.

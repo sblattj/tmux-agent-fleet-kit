@@ -110,7 +110,7 @@ def stop_group(p):
             pass
 
 
-LIVE = set()  # (Popen, private TMPDIR) of each running file, for the signal handler
+LIVE = set()  # (Popen, private TMPDIR, label, start time, log) of each running file, for the signal handler
 LIVE_LOCK = threading.Lock()  # held by workers only around Popen + LIVE.add and LIVE.discard, never while waiting
 STOPPING = False  # set by the first stop signal: no file starts after it, and later signals are no-ops (#251)
 STOP_SECS = 20  # hard bound on the stop path: a watchdog thread os._exit()s the runner after this many seconds
@@ -211,7 +211,8 @@ def run_one(unit, outdir, timeout, base_env):
         out = open(log, "wb")
         p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                              start_new_session=True)
-        LIVE.add((p, tmp))
+        entry = (p, tmp, label, t0, log)
+        LIVE.add(entry)
     with out:
         try:
             rc = p.wait(timeout)
@@ -222,7 +223,7 @@ def run_one(unit, outdir, timeout, base_env):
             status = "TIMEOUT"
             out.write(f"\nrun_all: TIMEOUT after {timeout}s, process group stopped\n".encode())
     with LIVE_LOCK:
-        LIVE.discard((p, tmp))
+        LIVE.discard(entry)
     secs = time.monotonic() - t0
     if status == "TIMEOUT":
         reap_tmp(tmp)
@@ -313,13 +314,19 @@ def main():
             finally:
                 if got:
                     LIVE_LOCK.release()
-            stop_groups([p for p, _ in running])
-            reap_tmp(*[tmp for _, tmp in running])
+            stop_groups([e[0] for e in running])
+            reap_tmp(*[e[1] for e in running])
             end = time.monotonic() + 2
             for th in threads:  # the stopped files' workers record their STOPPED rows and exit
                 th.join(max(0.0, end - time.monotonic()))
             print(f"run_all: stopped by signal {sig}, {len(running)} running file(s) stopped", flush=True)
-            code = report(list(results), stopped_by=sig, not_started=len(queue))
+            # a stopped file's worker may still be busy (removing its TMPDIR); its row is written here, not awaited
+            rows = list(results)
+            done = {r[0] for r in rows}
+            now = time.monotonic()
+            rows += [(label, "STOPPED", p.returncode if p.returncode is not None else -sig, now - started, log)
+                     for p, _, label, started, log in running if label not in done]
+            code = report(rows, stopped_by=sig, not_started=len(queue))
         except BaseException as e:  # never let a failed summary skip the exit
             try:
                 os.write(2, f"run_all: stop path failed: {e!r}\n".encode())

@@ -9,6 +9,8 @@ touched), signals it, and polls (bounded, no fixed sleeps) until it exits.
   the runner never exited (about half of the runs), so the burst case loops several times.
 - more files than -j: before #251 the worker whose child was just killed started the next file, whose child outlived
   the runner.
+- a file that ignores TERM and leaves a process in its own session naming its TMPDIR: the KILL escalation and the
+  TMPDIR reap both have to run, and the runner still exits well inside its 20 s cap.
 
 RUN_ALL_UNDER_TEST=path/to/run_all.py runs the cases against another copy (to show the old one red).
 
@@ -137,6 +139,25 @@ class RunAllSignal(unittest.TestCase):
         for r in range(BURST_ROUNDS):
             rows = self.assert_summary(os.path.join(self.root, f"burst{r}"), f"burst round {r}")
             self.assertEqual(len(rows), 3, f"burst round {r}: {rows}")
+
+    def test_term_ignoring_and_detached_children_are_killed_within_bound(self):
+        d = self.tree(0, "stubborn")
+        with open(os.path.join(d, "test", "test_stubborn.sh"), "w") as f:
+            f.write("#!/bin/bash\n"
+                    "trap '' TERM\n"  # bash and its sleep (which inherits the ignore) need the KILL step
+                    f"{sys.executable} -c 'import os, time; os.setsid(); time.sleep(300)' \"$TMPDIR/detached\" &\n"
+                    f"echo $! > {d}/pid.detached\n"
+                    "sleep 300 &\n"
+                    f"echo $! > {d}/pid.ignore\n"
+                    "wait\n")
+        p = self.start(d, jobs=1)
+        self.assertTrue(wait_for(lambda: len(self.recorded(d)) == 2, 30), "stubborn stub never started")
+        t0 = time.monotonic()
+        os.kill(p.pid, signal.SIGTERM)
+        self.assert_exited_clean(d, p, "stubborn")
+        self.assertLess(time.monotonic() - t0, 15, "stop path took longer than TERM 5 s + KILL + reap")
+        rows = self.assert_summary(d, "stubborn")
+        self.assertEqual([r[0] for r in rows], ["test_stubborn.sh"], rows)
 
     def test_term_with_queued_files_starts_nothing_new(self):
         d = self.tree(3, "queued")
