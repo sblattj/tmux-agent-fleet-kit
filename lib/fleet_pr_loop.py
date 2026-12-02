@@ -18,6 +18,9 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
   fleet pr-loop ls [--json]          one line per loop: key as lane state "next action" updated
   fleet pr-loop update <repo>#<n> [FILE|-] [--ticket-re RE]
         the loop lane records its latest snapshot evaluation (state, reasons, next) in the registry
+  fleet pr-loop ack <repo>#<n> FILE <thread-id>...
+        record threads as seen, nothing to post, at their current last comment (issue #265; local, posts nothing);
+        eval, update and sweep read it, and a new comment on the thread raises it again
   fleet pr-loop wake <repo>#<n> [--why TEXT]
         message the loop lane through `fleet send` (which reopens a parked lane first)
   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--ticket-re RE]
@@ -176,10 +179,40 @@ def issue_level(th):
     return str(th.get("id")) == "conversation" or th.get("general") is True
 
 
-def _thread_status(th, ids):
+# Reason codes that are notes: shown by eval, but they never make the state waiting-on-us (issue #265).
+NOTE_CODES = ("thread-others", "thread-acked")
+
+
+def _names_us(cs, ids):
+    """True when a comment in the thread @mentions one of our ids (a whole login, any case)."""
+    for c in cs:
+        body = str(c.get("body") or "")
+        for i in ids:
+            if re.search(r"(?<![\w-])@" + re.escape(i) + r"(?![\w-])", body, re.I):
+                return True
+    return False
+
+
+def comment_key(c):
+    """What an ack pins a thread to: its last comment's id, else that comment's time."""
+    return str(c.get("id") if c.get("id") is not None else c.get("at") or "")
+
+
+def last_comment(th):
+    """The thread's last comment as _thread_status picks it (issue-level bot comments dropped), else None."""
+    cs = [c for c in th.get("comments") or [] if isinstance(c, dict)]
+    if issue_level(th):
+        cs = [c for c in cs if not is_bot(c)]
+    cs = sorted(cs, key=lambda c: str(c.get("at") or ""))
+    return cs[-1] if cs else None
+
+
+def _thread_status(th, ids, role="author", acked=None):
     """None when the thread waits on nobody we care about, else (code, last comment, fix-claim-sha-or-'').
     In an issue-level thread a bot's comment (a deploy preview, a CI notice) is no reply: it is dropped before the
-    last word is picked. Review threads keep every author, so a review bot's open finding still counts."""
+    last word is picked. Review threads keep every author, so a review bot's open finding still counts for the
+    author. Issue #265: as reviewer, a thread we never joined and that never names us is the author's
+    (thread-others, a note); a thread acked at its current last comment is thread-acked (a note) for either role."""
     if th.get("resolved"):
         return None
     cs = [c for c in th.get("comments") or [] if isinstance(c, dict)]
@@ -200,6 +233,11 @@ def _thread_status(th, ids):
     if reply and FIX_RE.search(body):
         m = SHA_RE.search(body)
         fix = m.group(1) if m else ""
+    tid = str(th.get("id") or "?")
+    if acked and tid in acked and str(acked[tid]) == comment_key(last):
+        return "thread-acked", last, None
+    if not reply and role == "reviewer" and not _names_us(cs, ids):
+        return "thread-others", last, None
     return ("reply-to-us" if reply else "thread-theirs"), last, fix
 
 
@@ -232,14 +270,23 @@ def evaluate(snap, as_=None, regex=None):
     for t in tasks:
         why("open-task", "open task: %s" % (t.get("text") or "(no text)"))
     replies, theirs, fixes = [], [], []
+    acked = snap.get("acked") if isinstance(snap.get("acked"), dict) else {}
     for th in snap.get("threads") or []:
         if not isinstance(th, dict):
             continue
-        r = _thread_status(th, ids)
+        r = _thread_status(th, ids, role, acked)
         if not r:
             continue
         code, last, fix = r
         tid = str(th.get("id") or "?")
+        if code == "thread-others":
+            why(code, "thread %s: open, last word is %s's; we never joined it and it doesn't name us: the author's "
+                "to answer (a note, not waiting on us)" % (tid, last.get("author")))
+            continue
+        if code == "thread-acked":
+            why(code, "thread %s: acked at its last comment (fleet pr-loop ack); a new comment raises it again"
+                % tid)
+            continue
         if code == "reply-to-us":
             replies.append(tid)
             why(code, "thread %s: %s replied to our comment and it is unresolved" % (tid, last.get("author")))
@@ -294,10 +341,11 @@ def evaluate(snap, as_=None, regex=None):
         if tasks:
             actions.append("do the %d open task(s), then draft their tick (one DECIDE call)" % len(tasks))
 
-    if reasons:
+    if any(r["code"] not in NOTE_CODES for r in reasons):
         out.update(state=WAITING, reasons=reasons, actions=actions, next=actions[0] if actions else "look at it")
     else:
-        why("waiting-on-them", "every thread's last word is ours%s" % (
+        why("waiting-on-them", "every thread's last word is ours%s%s" % (
+            " (or the thread is the author's, or acked)" if reasons else "",
             " and our stamp is current" if role == "reviewer" else ""))
         out.update(state="waiting-on-them", reasons=reasons, actions=[],
                    next="wait for a pr-loop wake (new commit, comment or reply)")
@@ -353,6 +401,16 @@ def _write(d):
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+def with_acks(snap, loops=None):
+    """The snapshot with its loop's acked threads (issue #265) from the registry, unless it carries its own."""
+    if not isinstance(snap, dict) or "acked" in snap:
+        return snap
+    key = (snap.get("pr") or {}).get("key")
+    e = (loops if loops is not None else _read()["loops"]).get(key)
+    acked = e.get("acked") if isinstance(e, dict) else None
+    return dict(snap, acked=acked) if isinstance(acked, dict) and acked else snap
 
 
 def load_registry():
@@ -475,6 +533,17 @@ def goal_doc(key, role, lane, url="", host="github"):
     only honestly be printed once `fleet pr-loop eval` says done."""
     repo, n = parse_key(key)
     host = host if host in SNAPSHOT_HOSTS else "github"
+    # On a PR we only review, a review bot's threads are the author's: when the lane does want to reply on them,
+    # they go to the human as ONE call per PR, not one per thread (the human's ask, 12-02)
+    bots = (" On this PR we only review: every review-bot thread reply goes in ONE DECIDE call per PR, a table of "
+            "the threads (thread id, the bot's point, the draft reply or 'post nothing', a rec each) with option "
+            "`a: take every rec` first, then per-thread picks; each picked reply is still posted only on that answer, "
+            "and each 'post nothing' thread is acked (`fleet pr-loop ack`).") if role == "reviewer" else ""
+    batch = ("never batch posts into one DECIDE call, except the reviewer's one call per PR for review-bot thread "
+             "replies (a table with a rec per thread and `a: take every rec`); never send DECIDE a rollup or a "
+             "report instead of the call") if role == "reviewer" else (
+             "never batch several posts into one DECIDE call, and never send DECIDE a rollup or a report instead of "
+             "the call")
     gh = "fleet pr-loop snapshot %s %s > SNAP.json" % (host, key)
     return {
         "goal": ("PR loop for %s as %s (%s). Keep this PR moving until `fleet pr-loop eval SNAP.json` says done "
@@ -494,7 +563,9 @@ def goal_doc(key, role, lane, url="", host="github"):
              "is refused if the PR moves before the answer (#140); record it in openCalls with status open and blocks "
              "[\"P4-decide\", \"P5-wait\", \"G1-pr-loop-eval-done\"]; post on the code host "
              "only after the human's answer. A `[refresh Qn]` message means the PR moved or the call went stale: "
-             "re-check, then decision_refresh (still holds) or decision_revise (it changed)"},
+             "re-check, then decision_refresh (still holds) or decision_revise (it changed). When the answer is to post "
+             "nothing on a thread, run `fleet pr-loop ack %s SNAP.json <thread-id>` so the next eval stops raising "
+             "it (local, posts nothing; a new comment raises it again)." % key + bots},
             {"id": "P5-wait", "title": "When only openCalls remain, run `fleet-goal wait` on this goal file as the "
              "turn's last command and end the turn: the answer re-arms the goal (#259). When the state is "
              "waiting-on-them, say so once and end the turn; a `fleet pr-loop wake %s` message (new commit, comment "
@@ -507,8 +578,7 @@ def goal_doc(key, role, lane, url="", host="github"):
         "mustNot": [
             "never post, comment, approve, request changes, resolve or push on the code host without the human's "
             "answer to a DECIDE call",
-            "never batch several posts into one DECIDE call, and never send DECIDE a rollup or a report instead of "
-            "the call",
+            batch,
             "never answer 'are there todo items?' from task checkboxes alone: use `fleet pr-loop eval`",
             "never treat the goal as achieved while the state is waiting-on-us (a GOAL WAIT on open calls is a "
             "pause the answer re-arms, not achieved)",
@@ -784,7 +854,8 @@ def cmd_eval(a):
             raise ValueError("no snapshot on input")
     except (ValueError, OSError) as e:
         _die("eval: %s" % e, 2)
-    evs = [evaluate(x, a.as_, a.ticket_re) for x in snaps]
+    loops = _read()["loops"]
+    evs = [evaluate(with_acks(x, loops), a.as_, a.ticket_re) for x in snaps]
     if a.json:
         print(json.dumps(evs[0] if len(evs) == 1 else evs, indent=1))
     else:
@@ -807,13 +878,48 @@ def cmd_update(a):
         e = d["loops"].get(a.key)
         if not e:
             return None
-        ev = evaluate(s, e.get("as"), a.ticket_re)
+        ev = evaluate(with_acks(s, d["loops"]), e.get("as"), a.ticket_re)
         _apply_eval(e, ev)
         return ev
     ev = edit_registry(f)
     if ev is None:
         _die("no pr-loop for %s (fleet pr-loop start)" % a.key)
     print("OK updated %s state=%s next: %s" % (a.key, ev["state"], ev["next"]))
+
+
+def cmd_ack(a):
+    """Record threads as seen-with-nothing-to-post at their current last comment (issue #265). Local only: it
+    posts nothing on the code host. A new comment on the thread voids the ack, so the next eval raises it again."""
+    try:
+        parse_key(a.key)
+        snaps = [check_snap(x) for x in read_snaps(a.file, True)]
+    except (ValueError, OSError) as e:
+        _die("ack: %s" % e, 2)
+    mine = [x for x in snaps if x["pr"]["key"] == a.key]
+    if not mine:
+        _die("ack: no snapshot for %s on input" % a.key, 2)
+    by_id = {str(t.get("id")): t for t in mine[-1].get("threads") or [] if isinstance(t, dict)}
+    pins = {}
+    for tid in a.threads:
+        th = by_id.get(tid)
+        last = last_comment(th) if th else None
+        if not last:
+            _die("ack: no thread %s with a comment in the snapshot of %s (threads: %s)" % (
+                tid, a.key, ", ".join(sorted(by_id)) or "none"), 2)
+        pins[tid] = comment_key(last)
+
+    def f(d):
+        e = d["loops"].get(a.key)
+        if not e:
+            return None
+        acked = e.get("acked") if isinstance(e.get("acked"), dict) else {}
+        acked.update(pins)
+        e["acked"] = acked
+        return acked
+    if edit_registry(f) is None:
+        _die("ack: no pr-loop for %s (fleet pr-loop start)" % a.key)
+    for tid, k in sorted(pins.items()):
+        print("OK acked %s thread %s at comment %s" % (a.key, tid, k))
 
 
 def cmd_ls(a):
@@ -839,7 +945,7 @@ def cmd_start(a):
             _die("start: %s" % e, 2)
         if not mine:
             _die("start: no snapshot for %s on input" % a.key, 2)
-        ev = evaluate(mine[-1], a.as_, a.ticket_re)
+        ev = evaluate(with_acks(mine[-1]), a.as_, a.ticket_re)
         if ev["as"] is None:
             _die("start: %s is not ours (neither its author, its ticket's assignee, nor a reviewer); pass --as to "
                  "start it anyway" % a.key)
@@ -865,7 +971,7 @@ def cmd_sweep(a):
         _die("sweep: %s" % e, 2)
     fails = 0
     for s in snaps:
-        ev = evaluate(s, a.as_, a.ticket_re)
+        ev = evaluate(with_acks(s), a.as_, a.ticket_re)
         key = ev["key"]
         reg = _read()["loops"]
         cur = reg.get(key)
@@ -1073,6 +1179,11 @@ def main(argv):
     p.add_argument("file", nargs="?", default="-")
     common(p, as_=False)
     p.set_defaults(fn=cmd_update)
+    p = sub.add_parser("ack")
+    p.add_argument("key")
+    p.add_argument("file")
+    p.add_argument("threads", nargs="+")
+    p.set_defaults(fn=cmd_ack)
     p = sub.add_parser("wake")
     p.add_argument("key")
     p.add_argument("--why", default="")

@@ -1507,7 +1507,15 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   before the last word is picked, so a deploy preview or CI notice is never a reply waiting on us, while a person's
   question followed by a bot notice still is. A bot is `bot: true`, `authorType: "Bot"`, a `<name>[bot]` login, or a
   GitLab `project_<N>_bot_<x>` / `group_<N>_bot_<x>` login. Review (inline) threads keep every author, so a review
-  bot's open finding still counts.
+  bot's open finding still counts for the author.
+- Reviewer threads (#265): as reviewer, a thread we never spoke in, whose comments never @mention one of `me.ids` (a
+  whole login, any case), is the author's to answer: reason `thread-others`, a note with no action. So a review bot's
+  finding or a thread between other people never holds a reviewer loop. A thread we joined or that names us counts.
+- Acks (#265): `fleet pr-loop ack <key> FILE <thread-id>...` pins each thread at its current last comment (its `id`,
+  else its `at`) in the loop's registry entry `acked: {"<thread-id>": "<comment id>"}`; local only, it posts nothing.
+  eval, update, start, sweep and discover read it (a snapshot's own `acked` wins): an acked thread is reason
+  `thread-acked`, a note, for either role, until a newer comment lands on it.
+- Notes (`thread-others`, `thread-acked`) are shown but never make the state `waiting-on-us`.
 - Open tasks: reason `open-task` each (a checkbox alone never closes an item: the lane checks the code).
 - Reviewer: `new-commits` (head differs from `lastReviewedSha`), `no-stamp`, `stale-stamp` (stamp sha is not the head).
   Any of reply-to-us, fix-claimed, new-commits, no-stamp or stale-stamp collapses into ONE action: `re-review <sha12>
@@ -1515,17 +1523,18 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   gets its own reply action; open tasks get one check action.
 - Author: `build-failing` (fix, ask DECIDE before pushing), `needs-work` (address it), a reply action per waiting
   thread, one action for the open tasks.
-- Any reason -> `waiting-on-us`, `next` = the first action. No reason -> `waiting-on-them` (reason `waiting-on-them`),
+- Any reason but a note -> `waiting-on-us`, `next` = the first action. Otherwise `waiting-on-them` (reason `waiting-on-them`),
   `next` = `wait for a pr-loop wake (new commit, comment or reply)`.
 
 ### Registry and goal
 
 - `$FLEET_STATE/pr-loops.json`: `{"loops": {"<key>": {key, as, lane, cli, goal, createdAt, state, reasons, next,
-  actions, updated, url, branch, headSha, ticket}}}`. Every write is a read-modify-write under an exclusive `flock` on
+  actions, updated, url, branch, headSha, ticket, acked}}}`. Every write is a read-modify-write under an exclusive `flock` on
   `pr-loops.json.lock`, written to a temp file in the same dir and `os.replace`d (concurrent updates lose nothing).
 - The goal (fleet-goal schema) loops: snapshot -> `fleet pr-loop eval` -> one DECIDE call per item through
   `decision_open` -> act on the answer -> `fleet pr-loop update` -> wait for a `PR-LOOP WAKE`. `mustNot`: never post,
-  comment, approve, request changes, resolve or push without the human's answer to a DECIDE call; never batch several
+  comment, approve, request changes, resolve or push without the human's answer to a DECIDE call (a reviewer loop puts
+  its review-bot thread replies in ONE call per PR: a table with a rec per thread and `a: take every rec`); never batch several
   posts into one DECIDE call or send DECIDE a rollup; never answer "are there todo items?" from task checkboxes alone
   (use `fleet pr-loop eval`); never treat the goal as achieved while the state is `waiting-on-us`. Its one gate,
   `G1-pr-loop-eval-done`, passes only when `fleet pr-loop eval` prints state `done`.

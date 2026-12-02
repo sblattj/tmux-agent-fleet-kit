@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A reviewer pr-loop no longer waits on threads that aren't ours. `fleet pr-loop eval` gave every unresolved thread whose last word wasn't ours a `thread-theirs` reason and a reply action, whatever our role, so a reviewer loop on a PR with a review bot's findings (the author's to fix) or a thread between the author and another reviewer stayed `waiting-on-us` until the PR closed, holding a "post nothing?" call open. Now, as reviewer, a thread we never spoke in and that never @mentions us is `thread-others`, a note with no action; a thread we joined or one that names us still counts, and the author role is unchanged. On three live reviewer snapshots (9, 7 and 1 such threads) eval goes from `waiting-on-us` to `waiting-on-them`. (#265)
+
+### Added
+
+- `fleet pr-loop ack <repo>#<n> FILE <thread-id>...` records threads as seen with nothing to post, pinned at each thread's current last comment, in the loop's registry entry (`acked`). It is local and posts nothing. eval, update, start, sweep and discover read it: an acked thread is `thread-acked`, a note, for either role, until a newer comment lands on it. The pr-loop goal tells the lane to ack a thread when the human's answer is to post nothing on it. (#265)
+- A reviewer pr-loop's goal now puts every review-bot thread reply in ONE DECIDE call per PR: a table of the threads (thread, the bot's point, the draft reply or "post nothing", a rec each) with `a: take every rec` first, instead of one call per thread. Each reply is still posted only on the human's pick. An author loop keeps one call per post. The worker role text says the same. (#265)
+
 ## v0.57.0 (2026-12-02)
 
 ### Added
