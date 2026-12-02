@@ -17,6 +17,12 @@ unset TMUX TMUX_PANE
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 F=$SRC/bin/fleet
 SHIM=$SRC/lib/pr-shim
+# issue #255: inside a fleet lane PATH already holds a tmux guard (lib/pr-shim, maybe another checkout's), so REAL and
+# BASEPATH would be the guard and the red control's raw kill-server is refused. Drop every pr-shim dir the way the
+# guard itself does (lib/pr-shim/tmux), so the test sees the same real tmux in a lane and outside one.
+_p=; _ifs=$IFS; IFS=:
+for _d in $PATH; do case ${_d%/} in *pr-shim) continue ;; esac; _p=${_p:+$_p:}$_d; done
+IFS=$_ifs; export PATH=$_p; unset _p _d _ifs
 REAL=$(type -P tmux) || { echo "SKIP no tmux"; exit 0; }
 T=$(mktemp -d /tmp/tg285.XXXXXX); T=$(cd "$T" && pwd -P)
 export TMUX_TMPDIR=$T/base
