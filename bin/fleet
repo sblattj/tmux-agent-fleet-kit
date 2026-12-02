@@ -739,6 +739,11 @@ cmd_launch() {
       fi ;;
     codex)
       cmd="$q_bin --dangerously-bypass-approvals-and-sandbox$rflags"
+      # issue #232: codex runs each command in a login shell (zsh -lc), and on macOS a login shell rebuilds PATH
+      # (path_helper, rc files), which puts the PR shim dir behind the dirs that hold the real gh. A non-login shell
+      # keeps the lane's PATH as launched. FLEET_CODEX_LOGIN_SHELL=1 keeps login shells (the shim then records only
+      # if PATH still finds it first); FLEET_PR_SHIM=0 drops both.
+      if [ "${FLEET_PR_SHIM:-1}" != 0 ] && [ "${FLEET_CODEX_LOGIN_SHELL:-0}" != 1 ]; then cmd="$cmd -c allow_login_shell=false"; fi
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
       cmd="$cmd -C $q_dir"
       if [ "$resume" = 1 ]; then cmd="$cmd resume $sid"; else cmd="$cmd$first"; fi ;;
@@ -822,6 +827,12 @@ unset FLEET_COST_TAG
 [ -z \"\${OTEL_RESOURCE_ATTRIBUTES:-}\" ] || OTEL_RESOURCE_ATTRIBUTES=\$(printf '%s' \"\$OTEL_RESOURCE_ATTRIBUTES\" | sed -E '$COST_TAG_SED')
 [ -n \"\${OTEL_RESOURCE_ATTRIBUTES:-}\" ] || unset OTEL_RESOURCE_ATTRIBUTES$userexp"
   fi
+  # issue #232: lib/pr-shim first on PATH, so a codex, opencode, kiro or agy lane's `gh pr create` lands in the PR
+  # ledger (claude lanes record through their hook; the shim skips them). It runs the next gh on PATH, a user's own gh
+  # wrapper included, and passes output and exit code through. FLEET_PR_SHIM=0 at launch leaves PATH alone; an
+  # explicit --env PATH=... is exported after this line, so it wins.
+  local prpath=
+  [ "${FLEET_PR_SHIM:-1}" = 0 ] || prpath="export PATH=$(printf '%q' "$ROOT/lib/pr-shim"):\$PATH"
   local body
   body=$(cat <<EOF
 #!/usr/bin/env bash
@@ -829,6 +840,7 @@ unset FLEET_COST_TAG
 cd $q_dir || exit 1
 unset $strip
 export FLEET_NAME=$name FLEET_ROLE=$role FLEET_STATE=$q_state FLEET_TMUX_SESSION=$q_session$extra
+$prpath
 $exports$userexp
 mkdir -p $q_logdir
 fl() { printf '%s %s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$*" >> $q_log; }

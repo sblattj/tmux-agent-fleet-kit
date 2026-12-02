@@ -399,12 +399,19 @@ fleet who-opened acme/widgets#42         # or the PR URL
 # opened by: lane fix-42 (claude)  session 1111...  [hook 2026-01-02T03:04:05Z]
 #   transcript: ~/.claude/projects/<project>/1111....jsonl
 fleet pr-ledger backfill                 # read Claude Code's pr-link transcript records now (fleet tick does it daily)
-fleet pr-ledger record https://github.com/acme/widgets/pull/43   # from a codex, opencode, kiro or agy lane
+fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for a PR the hook or shim missed
 ```
 
 - Claude lanes record a row on `gh pr create` (or `glab mr create`) through the role PostToolUse Bash hook. A lane picks
   up the hook on its next launch or reopen.
-- Codex, OpenCode, Kiro and agy lanes have no hook: run `fleet pr-ledger record URL` after opening a PR.
+- Codex, OpenCode, Kiro and agy lanes record through a `gh` shim (issue #232): every lane's launch script puts
+  `lib/pr-shim` first on PATH. That `gh` runs the next `gh` on PATH (your own gh wrapper included, same args and env),
+  passes stdout, stderr and the exit code through, and on a `gh pr create` that exits 0 records the PR URL with the
+  lane name and its roster session id. Every other command, a terminal stdout and a shell outside a lane get the real
+  gh untouched; a claude lane leaves the row to its hook, so each PR gets one row. A lane picks it up on its next
+  launch or reopen. Codex lanes launch with `-c allow_login_shell=false`, because a login shell rebuilds PATH on macOS
+  and would put the shim behind the real gh; `FLEET_CODEX_LOGIN_SHELL=1` keeps login shells, and `FLEET_PR_SHIM=0`
+  (at launch or in the lane) turns the shim off.
 - The backfill covers every Claude Code session on the box, lane or not, from its `pr-link` transcript records. Claude
   Code writes one whenever a session links a PR, so a backfill row reads "linked by"; a hook row ranks above it.
 

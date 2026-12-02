@@ -3,6 +3,7 @@
 
     fleet who-opened <pr-url | owner/repo#N | host/owner/repo#N> [--json]
     fleet pr-ledger hook                       Claude Code PostToolUse Bash hook body (stdin: the hook JSON)
+    fleet pr-ledger shim <stdout-file>         the lane gh shim's recorder (lib/pr-shim/gh), silent
     fleet pr-ledger record <pr-url> [--lane NAME] [--cli C] [--session ID] [--transcript PATH]
     fleet pr-ledger backfill [--projects DIR] [--budget SECS] [--json]
     fleet pr-ledger tick                       the daily backfill `fleet tick` runs (prints a line only on news)
@@ -16,8 +17,12 @@ session and transcript behind it without writing a session id into any public co
 Sources, strongest first:
   hook      a claude lane's `gh pr create` (or `glab mr create`) printed the PR URL (roles/<role>.claude.json,
             PostToolUse matcher Bash); session id and transcript path come from the hook JSON, the lane from FLEET_NAME
-  manual    `fleet pr-ledger record URL`: for codex, opencode, kiro and agy lanes, which have no hook; the lane is
-            FLEET_NAME (or --lane) and the session id comes from the roster (or --session)
+  shim      a codex, opencode, kiro or agy lane's `gh pr create` (or `glab mr create`) exited 0 and printed the PR URL
+            (issue #232): every lane's wrapper puts lib/pr-shim first on PATH, and that gh runs the next gh on PATH
+            (a user's own gh wrapper included) with stdout, stderr and the exit code passed through. The lane is
+            FLEET_NAME, the CLI and session id its roster entry. A claude lane is skipped (its hook is the writer).
+  manual    `fleet pr-ledger record URL`: by hand, for a PR the hook or shim missed; the lane is FLEET_NAME (or --lane)
+            and the session id comes from the roster (or --session)
   backfill  Claude Code's own transcript records, {"type":"pr-link","sessionId","prNumber","prUrl","prRepository",
             "timestamp"} in <projects>/<project>/<sessionId>.jsonl. Claude Code writes one whenever a session links a PR,
             which is usually the session that opened it but not always (a review session can link it too), so a backfill
@@ -46,7 +51,7 @@ PR_LINK = b'"type":"pr-link"'
 URL_RE = re.compile(r"https?://([A-Za-z0-9.-]+(?::\d+)?)/((?:[\w.-]+/)+?[\w.-]+?)(?:/-)?/(?:pull|pulls|merge_requests|pull-requests)/(\d+)")
 REF_RE = re.compile(r"^(?:([A-Za-z0-9.-]+\.[A-Za-z]{2,})/)?([\w.-]+(?:/[\w.-]+)+)#(\d+)$")
 CREATE_RE = re.compile(r"\b(?:gh\s+pr\s+create|glab\s+mr\s+create)\b")
-RANK = {"hook": 0, "manual": 1, "backfill": 2}
+RANK = {"hook": 0, "shim": 0, "manual": 1, "backfill": 2}
 
 
 # ---- paths and small helpers -----------------------------------------------------------------------------------
@@ -131,16 +136,30 @@ def key(host, repo, number):
 # ---- ledger I/O ------------------------------------------------------------------------------------------------
 
 class Locked:
-    """Exclusive lock on $FLEET_STATE/pr-ledger.lock (blocking unless nonblock; .ok False when it was held)."""
+    """Exclusive lock on $FLEET_STATE/pr-ledger.lock (blocking unless nonblock, or up to wait seconds; .ok False when
+    it was held)."""
 
-    def __init__(self, nonblock=False):
+    def __init__(self, nonblock=False, wait=None):
         self.nonblock = nonblock
+        self.wait = wait
         self.ok = False
         self.fd = None
 
     def __enter__(self):
         os.makedirs(state_dir(), exist_ok=True)
         self.fd = os.open(os.path.join(state_dir(), "pr-ledger.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        if self.wait is not None:  # poll: a backfill can hold the lock for its whole time budget
+            end = time.monotonic() + self.wait
+            while True:
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.ok = True
+                    break
+                except OSError:
+                    if time.monotonic() >= end:
+                        break
+                    time.sleep(0.1)
+            return self
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if self.nonblock else 0))
             self.ok = True
@@ -265,6 +284,34 @@ def cmd_hook(_args):
             for t in urls]
     with Locked():
         append_rows(rows)
+    return 0
+
+
+# ---- shim (codex, opencode, kiro and agy lanes: lib/pr-shim/gh) ---------------------------------------------------
+
+def cmd_shim(args):
+    """The lane gh shim's recorder (issue #232). args[0] is a file holding the stdout of a `gh pr create` (or `glab mr
+    create`) that exited 0 in the lane FLEET_NAME. One shim row per PR URL in it; the CLI and session id are the lane's
+    roster entry at this moment (codex and opencode ids reach the roster only after the launch proof). A claude lane
+    is skipped: its PostToolUse hook is the one writer for that kind, with the exact session id and transcript path.
+    Never fails, prints nothing."""
+    try:
+        lane = os.environ.get("FLEET_NAME") or ""
+        if not lane or len(args) != 1:
+            return 0
+        with open(args[0], errors="replace") as f:
+            urls = all_urls(f.read(1 << 20))
+        if not urls:
+            return 0
+        e = lane_entry(lane)
+        cli = e.get("cli") or ""
+        if cli == "claude":
+            return 0
+        rows = [make_row(t, lane, cli, e.get("session_id"), "", "shim", iso(now())) for t in urls]
+        with Locked(wait=10):
+            append_rows(rows)  # a lock timeout appends anyway: O_APPEND keeps a line whole, a repeat row is harmless
+    except Exception:  # bookkeeping: never reaches the caller of gh
+        pass
     return 0
 
 
@@ -527,13 +574,13 @@ def main(argv):
         print(__doc__)
         return 0
     cmd, rest = argv[0], argv[1:]
-    table = {"who-opened": cmd_who_opened, "hook": cmd_hook, "record": cmd_record, "backfill": cmd_backfill,
+    table = {"who-opened": cmd_who_opened, "hook": cmd_hook, "shim": cmd_shim, "record": cmd_record, "backfill": cmd_backfill,
              "tick": cmd_tick, "ls": cmd_ls}
     if cmd == "path":
         print(ledger_path())
         return 0
     if cmd not in table:
-        die("unknown pr-ledger command: %s (who-opened|hook|record|backfill|tick|ls|path)" % cmd)
+        die("unknown pr-ledger command: %s (who-opened|hook|shim|record|backfill|tick|ls|path)" % cmd)
     return table[cmd](rest)
 
 
