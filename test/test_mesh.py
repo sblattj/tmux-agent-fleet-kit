@@ -111,6 +111,14 @@ class MeshBase(unittest.TestCase):
         with open(os.path.join(self.state, "roster.json"), "w") as f:
             json.dump(self.roster, f)
 
+    def enlist(self, *names):
+        """Put sender lanes on the roster: an MCP call from a name the roster lacks is refused (issue #260)."""
+        for n in names:
+            self.roster[n] = {"name": n, "cli": "claude", "mode": "prompt", "pane": None, "session_id": None,
+                              "port": None}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
@@ -661,6 +669,7 @@ class TestReopen(MeshBase):
         self.assertFalse(os.path.exists(self.fleet + ".argv"))
 
     def test_peer_send_tool_reopens(self):
+        self.enlist("alpha")
         r = mesh.call_tool("peer_send", {"to": "cx", "text": "via tool"})
         self.assertFalse(r["isError"], r)
         self.assertIn("reopened", r["content"][0]["text"])
@@ -700,6 +709,7 @@ class TestDecisions(MeshBase):
         self.assertNotIn("Q1", listed)
 
     def test_decision_open_keeps_only_the_watch_keys_and_http_urls(self):
+        self.enlist("WATCH")
         mesh.call_tool("decision_open", {"question": "acme/widget#12 review?", "from": "WATCH", "watch": {
             "sourceKind": "github", "source": "acme-gh", "ref": "acme/widget#12", "eid": "github:acme-gh:acme/widget#12:x:y",
             "url": "https://github.example.com/acme/widget/pull/12", "auth": "env:GH_TOKEN", "token": "x"}})
@@ -717,11 +727,13 @@ class TestDecisions(MeshBase):
         self.assertTrue(r["isError"], "a non-object watch is refused")
 
     def test_answer_to_orchestrator_asker_delivers_once(self):
+        self.enlist("alpha")  # the answering desk lane (FLEET_NAME) is on the roster (issue #260)
         mesh.call_tool("decision_open", {"question": "q?", "from": "ORCHESTRATOR"})
         mesh.call_tool("decision_answer", {"id": "Q1", "answer": "ok"})
         self.assertEqual(len(self.inbox_lines("ORCHESTRATOR")), 1)
 
     def test_answer_appends_decisions_log(self):
+        self.enlist("alpha")  # the answering desk lane (FLEET_NAME) is on the roster (issue #260)
         mesh.call_tool("decision_open", {"question": "q?", "from": "cx"})
         mesh.call_tool("decision_open", {"question": "r?", "from": "oc"})
         mesh.call_tool("decision_answer", {"id": "Q2", "answer": "exactly this, verbatim"})
@@ -778,6 +790,7 @@ class TestRetiredDeskNames(MeshBase):
         self.assertFalse(os.path.exists(self.path("ORCHESTRATOR")))
 
     def test_answer_to_old_orchestrator_asker_reaches_route(self):
+        self.enlist("alpha")  # the answering desk lane (FLEET_NAME) is on the roster (issue #260)
         mesh.call_tool("decision_open", {"question": "q?", "from": "ORCHESTRATOR"})
         mesh.call_tool("decision_answer", {"id": "Q1", "answer": "ok"})
         self.assertEqual(len(self.inbox_lines("ROUTE")), 1)
@@ -806,6 +819,7 @@ class TestRetiredNameStillInRoster(MeshBase):
 
 class TestStdio(MeshBase):
     def test_full_session(self):
+        self.enlist("alpha")
         env = dict(os.environ)
         p = subprocess.Popen([sys.executable, MESH, "serve"], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,

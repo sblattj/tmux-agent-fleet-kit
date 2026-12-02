@@ -520,7 +520,10 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   It re-pins the subject (a failed read refuses), sets `refreshedAt`/`refreshedBy`, drops `recheckAfter` unless given,
   appends `refreshes[]` and tells the other side `[refreshed Qn by X] still holds ...`. `decision_revise` also sets
   `refreshedAt` and re-pins the subject.
-Sender = `from` arg, else `$FLEET_NAME`, else error.
+Sender = `from` arg, else `$FLEET_NAME`, else error. Over MCP (`tools/call`, issue #260) a call with no sender is refused
+as "not a fleet lane" (the error names no way around it), and a sender that is not on a non-empty roster (retired desk
+names map first) is refused with nothing written. In-process callers (`fleet decisions ask` as `human`, WATCH, LISTEN,
+probe, AUTH) keep the plain rule; a side run's sender is always `<parent>/<side id>`.
 Delivery (`deliver(frm, to, text)`): always append to inbox/<to>.jsonl, then wake by the target's roster `cli`:
 - codex: `$FLEET_CODEX_BIN queue --thread <to> --message "[fleet message from <frm>] <text>"` (PROVEN wakes an idle TUI)
 - opencode: `POST http://127.0.0.1:<port>/session/<session_id>/prompt_async` JSON `{"parts":[{"type":"text","text":"[fleet message from <frm>] <text>"}]}` (PROVEN, 204)

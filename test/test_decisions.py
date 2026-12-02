@@ -761,6 +761,8 @@ class TestWatchSource(DeskBase):
     @unittest.skipUnless("watch" in open(MESH).read().split("def t_decision_open", 1)[1].split("\ndef ", 1)[0],
                          "needs the decision_open watch patch (LANDER-NOTES-fd-decide-ui.md)")
     def test_decision_open_passes_watch_through(self):
+        self.roster["WATCH"] = {"name": "WATCH", "cli": "claude", "mode": "desk", "pane": "%10"}
+        self.write_roster()
         mesh.call_tool("decision_open", {"from": "WATCH", "question": "acme/widget#12 review?", "watch": {
             "sourceKind": "github", "ref": "acme/widget#12", "url": "javascript:x", "auth": "env:T"}})
         self.assertEqual(self.rows()["Q3"]["watch"], {"sourceKind": "github", "ref": "acme/widget#12"})

@@ -107,6 +107,7 @@ class SideGuard(tm.MeshBase):
         self.assertEqual(self.read(self.dpath), before)
 
     def test_no_side_env_behaves_as_before(self):
+        self.enlist("alpha")
         r = mesh.call_tool("decision_open", {"question": "q"})
         self.assertFalse(r["isError"], self.text(r))
         self.assertTrue(self.text(r).startswith("opened Q2"))

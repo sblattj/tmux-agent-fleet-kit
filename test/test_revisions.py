@@ -315,16 +315,24 @@ class Wired(unittest.TestCase):
         self.assertEqual((lg["answeredRev"], lg["warning"]), (1, "answered rev 1, now rev 2"))
         self.assertIn("[answer Q1] (answered rev 1, now rev 2) a: cap at 3", self.inbox("lane-a"))
 
+    def desk_answer(self, args):
+        """decision_answer as the desk: over MCP an answer needs the server's own roster lane name (issue #260)."""
+        os.environ["FLEET_NAME"] = "DECISIONS"
+        try:
+            return self.tool("decision_answer", args)
+        finally:
+            os.environ.pop("FLEET_NAME", None)
+
     def test_answer_without_rev_is_current(self):
         self.tool("decision_revise", {"from": "lane-a", "id": "Q1", "question": Q_REWORD, "why": "jitter"})
-        self.tool("decision_answer", {"id": "Q1", "answer": "a"})
+        self.desk_answer({"id": "Q1", "answer": "a"})
         self.assertEqual(self.rows()[0]["answeredRev"], 2)
         self.assertNotIn("warning", self.log_lines()[-1])
         self.assertNotIn("answeredRev", self.log_lines()[-1])
         self.assertIn("[answer Q1] a: cap at 3", self.inbox("lane-a"))  # #59: a bare letter relays with its text
 
     def test_revise_after_answer_is_refused(self):
-        self.tool("decision_answer", {"id": "Q1", "answer": "a"})
+        self.desk_answer({"id": "Q1", "answer": "a"})
         res = self.tool("decision_revise", {"from": "lane-a", "id": "Q1", "question": Q_REWORD, "why": "late"})
         self.assertIn("revise only an open call", self.tool_text(res))
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The fleet MCP server no longer lets a session that is not a fleet lane write calls or messages into the fleet. A headless `claude -p` started with a stripped environment (no `FLEET_STATE`, no `FLEET_NAME`, but the real `HOME`) still loads the fleet plugin, whose server falls back to the default state dir. Its first `decision_open` failed with "no sender: pass `from` or set FLEET_NAME", the model followed the hint with an invented `from`, and the call landed on the decisions desk from a lane nobody launched. Now, over MCP only, a call with no sender is refused as "not a fleet lane" with an error that names no way around it, and a `peer_send`, `decision_open`, `decision_refresh`, `decision_revise` or `decision_report` from a sender that is not on a non-empty roster is refused with nothing written. `decision_answer` over MCP, which answered as the desk when the server had no lane name, now needs the server's own `FLEET_NAME` on the roster too. Roster lanes, side runs and the in-process callers (`fleet decisions ask` from the human's own shell, WATCH, LISTEN, probe, AUTH) are unchanged. `test/test_unlisted_sender.py` drives `fleet_mesh.py serve` under `env -i` with its own mktemp `HOME`: the invented-`from`, no-sender and unlisted-`FLEET_NAME` cases are red on v0.55.7 and green now; the roster-lane and human-ask controls pass on both. (#260)
+
 ## v0.55.9 (2026-12-02)
 
 ### Added

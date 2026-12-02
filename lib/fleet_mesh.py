@@ -1707,10 +1707,30 @@ def append_decision(rec):
     return _with_decisions(go)
 
 
+class NotALane(ValueError):
+    """An MCP sender tool called from a session that is not a fleet lane (issue #260)."""
+
+
 def _sender(args):
+    """The sender of a peer_send / decision_* call: `from` arg, else $FLEET_NAME.
+
+    Over MCP (issue #260) two more rules hold. A call with no sender at all comes from a session outside the fleet
+    (a headless `claude -p` that loaded the plugin with no lane name), and its error never names a way around it: told
+    to "pass `from`", a model invents a lane name and the call lands on the desk. And a sender that is not a lane on a
+    non-empty roster is refused, so no call or message lands from a lane nobody launched. In-process callers (the CLI,
+    `fleet decisions ask` from the human's own shell as "human") keep the plain rule."""
     s = args.get("from") or os.environ.get("FLEET_NAME")
+    if not _MCP_CALL[0]:
+        if not s:
+            raise ValueError("no sender: pass `from` or set FLEET_NAME")
+        return s
     if not s:
-        raise ValueError("no sender: pass `from` or set FLEET_NAME")
+        raise NotALane("refused: this session is not a fleet lane (its fleet server has no lane name), so it can't "
+                       "send messages or open or answer calls; nothing was written. Do not retry under a made-up name")
+    roster = load_roster()
+    if roster and s not in roster and live_name(s, roster) not in roster:
+        raise NotALane("refused: %r is not a lane on the fleet roster, so nothing was written. Do not retry under a "
+                       "made-up name" % s)
     return s
 
 
@@ -2460,6 +2480,8 @@ def reports_path():
 
 def t_decision_answer(args):
     side_refuse("answer")
+    if _MCP_CALL[0]:  # issue #260: over MCP only a roster lane answers, as itself (never a `from`, never the desk)
+        _sender({"from": os.environ.get("FLEET_NAME")})
     did, answer = args.get("id"), args.get("answer")
     if not did or not answer:
         raise ValueError("`id` and `answer` are required")

@@ -133,7 +133,9 @@ class StaleBase(unittest.TestCase):
         os.chmod(self.tmux, 0o755)
         with open(os.path.join(self.state, "roster.json"), "w") as f:
             json.dump({"cl": {"name": "cl", "cli": "claude", "mode": "prompt", "pane": "%3", "session_id": "u-1",
-                              "port": None}}, f)
+                              "port": None},
+                       "alpha": {"name": "alpha", "cli": "claude", "mode": "prompt", "pane": None, "session_id": None,
+                                 "port": None}}, f)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}
         self.env.update({"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": "testsock", "FLEET_NAME": "alpha",
                          "FLEET_CLAUDE_JSON": os.path.join(self.tmp, "claude.json"),
