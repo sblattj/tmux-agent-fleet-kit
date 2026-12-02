@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.58.5 (2026-12-02)
+
+### Fixed
+
+- A lane can no longer take down the whole fleet with a stray `tmux kill-server`. Inside a lane `$TMUX` names the fleet server and tmux prefers it over `TMUX_TMPDIR`, so a cleanup script that set only `TMUX_TMPDIR` for its sandbox and ran a bare `tmux kill-server` killed every lane and desk (twice in one day). A tmux guard (`lib/pr-shim/tmux`) now sits first on every lane's PATH, next to the gh shim. It refuses `kill-server` and `kill-session` (prefixes like `kill-ser` and `;` chains included) when the call is bare with `$TMUX` set, or when the server it resolves to (`-S`, `-L`, or `default` under `TMUX_TMPDIR`) is the fleet's own socket, so `env -u TMUX tmux kill-server` is refused too when the fleet runs on the default socket. It prints why and the safe forms, appends a row to `$FLEET_STATE/tmux-guard.jsonl` (lane, argv, target, reason, `TMUX_TMPDIR`, cwd, parent command) and exits 1. Every other tmux command is exec'd untouched. The lane script sets `FLEET_TMUX_SOCKET_PATH` from `$TMUX` at start. The dir stays on PATH unless both `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0`; `FLEET_PR_SHIM=0` alone is now exported into the lane so gh still records nothing, and `FLEET_TMUX_GUARD=0` turns the guard off. Lanes already running pick the guard up at once, since their PATH already holds the dir. `rules/AGENTS.fleet.md` gains the rule (Shell safety, for every seat brief): never `tmux kill-server` / `kill-session` without `-L`/`-S` naming your own server, or `env -u TMUX` with your own `TMUX_TMPDIR`. `test/test_tmux_guard.sh` runs on scratch servers only (TMUX unset, a mktemp `TMUX_TMPDIR`): a red control where the real tmux in the incident env kills the server in `$TMUX`, then the guard refusing the same call with the "fleet" session alive, the other refused and allowed forms, pass-through, and the launcher lines (42 checks). (#285)
+
 ## v0.58.4 (2026-12-02)
 
 ### Fixed
