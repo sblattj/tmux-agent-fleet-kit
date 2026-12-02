@@ -9,7 +9,7 @@ Python 3.8+ stdlib only. See INTERFACES.md ("Side runs") for the contract.
               | show ID
 
 Store: $FLEET_STATE/sides.jsonl, one row per run, rewritten under an exclusive flock (fleet_probe._flock_rw
-pattern). Not roster.json: bin/fleet rewrites the roster with jq and no lock.
+pattern). Not roster.json: that file has its own lock (lib/fleet_roster.sh and lib/fleet_roster.py, issue #224).
 Later side-run modules (fleet_side_watch.py, fleet_side_run.py, fleet_side_ach.py) import the API below and add a
 subcommand with one COMMANDS line.
 """

@@ -94,7 +94,13 @@ pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (P
 pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino"}}, "at": last complete scan}
 pr-ledger.lock         flock for ledger writes and backfill runs
 ```
-Writers update roster.json atomically (write temp file in the same dir, then `mv`).
+Writers update roster.json atomically (write temp file in the same dir, then `mv`), and only under the roster lock
+(issue #224): every bash writer goes through `roster_merge` / `roster_del` in `lib/fleet_roster.sh`, every Python writer
+through `lib/fleet_roster.py` (`merge`, `delete`, `update`, or `locked()` around its own read-modify-write). The lock
+is flock(1) on `roster.lock` when `flock` is on PATH, else the mkdir lock `roster.lock.d/` holding the owner pid; a
+mkdir lock whose owner pid is gone (or that has no pid for 5 s) is taken over with a WARN. `FLEET_ROSTER_LOCK=flock|mkdir`
+forces the mechanism (every writer of one fleet must use the same one); `FLEET_ROSTER_LOCK_TIMEOUT` (30 s) bounds the
+wait, after which the writer FAILs `could not lock ...` and writes nothing. Readers take no lock.
 
 ## bin/fleet
 

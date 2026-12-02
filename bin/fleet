@@ -239,17 +239,7 @@ roster_get() { # name field -> value or empty
   jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true
 }
 
-roster_merge() { # name json-patch
-  local t
-  mkdir -p "$STATE"
-  [ -s "$ROSTER" ] || printf '{}\n' > "$ROSTER"
-  t=$(mktemp "$STATE/.roster.XXXXXX")
-  if jq --arg n "$1" --argjson p "$2" '.[$n] = ((.[$n] // {}) + $p)' "$ROSTER" > "$t"; then
-    mv "$t" "$ROSTER"
-  else
-    rm -f "$t"; die "could not update $ROSTER"
-  fi
-}
+. "$ROOT/lib/fleet_roster.sh"  # issue #224: roster_merge / roster_del, every roster write under one lock
 
 
 new_uuid() {
