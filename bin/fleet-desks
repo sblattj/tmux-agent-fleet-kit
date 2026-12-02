@@ -24,9 +24,9 @@
 #           LISTEN follows live calls: the live-nudge watcher, `fleet probe hear` and problem probes, all of it once
 #           WATCH's. With a live LISTEN, every run also makes sure the live-nudge watcher runs (`fleet watch live-nudge
 #           ensure`, its own tmux window, issue #134). BROWSE (role browse, issue #84) owns the shared browser's tabs,
-#           leases, foreground jobs and port. OUTBOX (role outbox, issue #151) is opt-in: it comes up only when
-#           roles.toml desks lists it or --only names it (a plain run prints 'OUTBOX opt-in (roles.toml desks or
-#           --only OUTBOX): left down'); it owns every outbound message to people, draft to staged to sent.
+#           leases, foreground jobs and port. OUTBOX (role outbox, issue #151) is a default desk since issue #230
+#           (it was opt-in); a roles.toml desks line or --only that leaves it out still leaves it down. It owns every
+#           outbound message to people, draft to staged to sent.
 #           A fleet from before deskC keeps its pane ids: a live BROWSE (under LEARN in deskB) and a live OUTBOX
 #           (under DECIDE in deskA) are moved into deskC with tmux join-pane or break-pane ('BROWSE moved to deskC').
 # Every desk pane is tagged @fleet-desk <role>. Idempotent: a desk whose roster pane is live is left alone, so a rerun
@@ -117,7 +117,7 @@ park_label() { # desk idle_park-value idle_park-source -> what parked it, for it
 parked_by_design() { # desk idle_park-value -> 0 when the desk is parked on purpose: roster status parked, an idle-parkable
   # role, and the idleParked stamp true; a legacy row (no stamp) when idle_park is set now (not off), the #143 rule
   local st
-  case $1 in AUTH|WATCH|LEARN|BROWSE|LISTEN|OUTBOX) ;; *) return 1 ;; esac
+  case $1 in AUTH|WATCH|LEARN|BROWSE|OUTBOX) ;; *) return 1 ;; esac  # LISTEN is never parked (#230): a parked one is down
   [ "$(roster_get "$1" status)" = parked ] || return 1
   st=$(stamp "$1")
   case $st in true) return 0 ;; false) return 1 ;; esac
@@ -129,9 +129,7 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/
   fdesks=$(file_desks)
   for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX; do
     p=$(roster_get "$d" pane)
-    # issue #151: OUTBOX is opt-in, so it gets a line only once launched or named in roles.toml desks
-    if [ "$d" = OUTBOX ] && [ -z "$p" ] && case " $fdesks " in *" OUTBOX "*) false ;; *) true ;; esac; then continue; fi
-    ipr=; case $d in AUTH|WATCH|LEARN|BROWSE|LISTEN|OUTBOX) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
+    ipr=; case $d in AUTH|WATCH|LEARN|BROWSE|OUTBOX) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
     ipv=${ipr%%$'\t'*}; ips=; case $ipr in *$'\t'*) ips=${ipr#*$'\t'} ;; esac
     if pane_alive "$p"; then st="live (pane $p)"
     elif parked_by_design "$d" "$ipv"; then st="parked ($(park_label "$d" "$ipv" "$ips")): a message reopens it"  # issue #143/#147
@@ -181,12 +179,11 @@ if [ -z "$only_set" ]; then # issue #143: roles.toml desks is the default for --
   for d in $(file_desks); do only_set="$only_set $d "; done
   [ -z "$only_set" ] || only_src="roles.toml desks"
 fi
-wanted() { # desk -> 0 when this run may launch it; OUTBOX (issue #151) is opt-in: only when --only or roles.toml desks names it
-  if [ -z "$only_set" ]; then [ "$1" != OUTBOX ]; else case $only_set in *" $1 "*) return 0 ;; *) return 1 ;; esac; fi
+wanted() { # desk -> 0 when this run may launch it (every desk, OUTBOX too since issue #230, unless --only or roles.toml desks narrows it)
+  if [ -z "$only_set" ]; then return 0; else case $only_set in *" $1 "*) return 0 ;; *) return 1 ;; esac; fi
 }
 left_down() { # desk -> the line for a desk this run may not launch
-  if [ "$1" = OUTBOX ] && [ -z "$only_set" ]; then echo "OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down"
-  else echo "$1 not in $only_src: left down"; fi
+  echo "$1 not in $only_src: left down"
 }
 [ -d "$dir" ] || die "directory does not exist: $dir"
 if [ -n "$hdir" ]; then
@@ -618,5 +615,5 @@ slot deskB 1 WATCH LEARN
 if [ "$dry" = 1 ]; then slot deskC 2 LISTEN; else slot deskC 2 $(deskc_home); fi
 [ -z "$active" ] || tm select-window -t "$active" 2>/dev/null || true
 pn() { if idle_parked "$1"; then printf parked; else roster_get "$1" pane; fi; } # an idle-parked desk's pane id is stale
-ob=; if live OUTBOX || idle_parked OUTBOX; then ob=" | OUTBOX=$(pn OUTBOX)"; fi  # issue #151: opt-in, shown once it runs
+ob=; if live OUTBOX || idle_parked OUTBOX; then ob=" | OUTBOX=$(pn OUTBOX)"; fi  # shown once it runs (a desks line may leave it out)
 [ "$dry" = 1 ] || echo "OK desks up: deskA AUTH=$(pn AUTH) / ROUTE=$(pn ROUTE) | DECIDE=$(pn DECIDE), deskB WATCH=$(pn WATCH) | LEARN=$(pn LEARN), deskC LISTEN=$(pn LISTEN) / BROWSE=$(pn BROWSE)$ob"

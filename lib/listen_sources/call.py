@@ -1,4 +1,4 @@
-"""WATCH `call` source (docs/design/four-desks.md 3.2): the live call transcript, as today's `fleet listen` file source.
+"""LISTEN `call` source (docs/design/four-desks.md 3.2; WATCH's until issue #230): the live call transcript, as today's `fleet listen` file source.
 
 Config: {"name": "call", "kind": "call", "file": "/path/transcript.txt"}
     or  {"name": "call", "kind": "call", "listener": "$FLEET_STATE/listener.json"}  (uses that config's source.path

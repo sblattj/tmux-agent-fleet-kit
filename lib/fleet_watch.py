@@ -81,6 +81,7 @@ def is_secret(text):
 
 
 WATCH_NAME = "WATCH"
+LISTEN_NAME = "LISTEN"  # issue #230: events from the call source (origin "call") are LISTEN's, sent as LISTEN
 ASK_ALLOW = ["pick", "own", "snooze", "refuse"]
 ASK_OPTIONS = ["handle it", "not mine"]
 RECENT_MAX = 50
@@ -411,6 +412,12 @@ def ask_question(ev):
     return q
 
 
+def sender_of(ev):
+    """Issue #230: LISTEN owns the call source, so a call event goes out as LISTEN; every other event as WATCH."""
+    return LISTEN_NAME if getattr(ev, "origin", None) == "call" or getattr(ev, "sourceKind", None) == "call" \
+        else WATCH_NAME
+
+
 def watch_meta(ev):
     m = {"sourceKind": ev.sourceKind, "source": ev.source, "ref": ev.ref, "eid": ev.eid}
     if re.match(r"^https?://", ev.url or ""):
@@ -428,18 +435,19 @@ def _forbidden():
     return set(C.NEVER_TO) | {mesh.orch_name()}
 
 
-def _send(to, text):
+def _send(to, text, sender=WATCH_NAME):
     if to in _forbidden():
-        raise RouteRefused("WATCH never addresses %s" % to)
-    return mesh.deliver(WATCH_NAME, to, text)
+        raise RouteRefused("%s never addresses %s" % (sender, to))
+    return mesh.deliver(sender, to, text)
 
 
 def _open_decision(question, ev=None, options=None):
     desk = mesh.desk_name()
     if desk in _forbidden():
         raise RouteRefused("WATCH never addresses %s" % desk)
-    args = {"from": WATCH_NAME, "question": question, "options": list(options or ASK_OPTIONS), "allow": ASK_ALLOW,
-            "source": "watch"}
+    sender = sender_of(ev) if ev is not None else WATCH_NAME
+    args = {"from": sender, "question": question, "options": list(options or ASK_OPTIONS), "allow": ASK_ALLOW,
+            "source": "listen" if sender == LISTEN_NAME else "watch"}
     if ev is not None:
         args["watch"] = watch_meta(ev)
     res = mesh.t_decision_open(args)
@@ -494,7 +502,9 @@ class Engine:
         return C.effective_wait(min(C.BACKOFF_CAP_SEC, base), retry_after)
 
     # --- one run
-    def run_once(self, force=False, only=None):
+    def run_once(self, force=False, only=None, scheduled=False):
+        """scheduled=True is the `fleet watch run` loop (issue #230): a call source polls only while LISTEN
+        automation is on, every other source only while WATCH's is on. An explicit run polls regardless."""
         errs = C.validate_config(self.cfg) + rate.config_errors(self.cfg)
         if errs:
             raise ValueError("watch.json invalid: " + "; ".join(errs))
@@ -502,9 +512,9 @@ class Engine:
         if desk in _forbidden():
             raise RouteRefused("the DECIDE desk name resolves to %s; WATCH never addresses ROUTE" % desk)
         with _locked(self.state):
-            return self._run_locked(force, only)
+            return self._run_locked(force, only, scheduled)
 
-    def _run_locked(self, force, only):
+    def _run_locked(self, force, only, scheduled=False):
         now = self.now()
         now_s = iso(now)
         cursors = self._load_cursors()
@@ -521,10 +531,14 @@ class Engine:
                   C.KIND_ASK: 0, C.KIND_TASK: 0, C.KIND_FYI: 0, C.LEARN_ITEM: 0, "held": 0, "dropped": {},
                   "purged": purged}
         routed, secret_sources, fail_notes = [], {}, []
+        gate = {"watch": fleet_auto.is_on("watch"), "listen": fleet_auto.is_on("listen")} if scheduled else None
         try:
             for src in self.cfg.get("sources") or []:
                 name = src["name"]
                 if only and name not in only:
+                    continue
+                if gate is not None and not gate["listen" if src.get("kind") == "call" else "watch"]:
+                    result["skipped"].append(name)  # #230: the call source is LISTEN's, gated on LISTEN's switch
                     continue
                 cur = cursors.setdefault(name, {})
                 settings = C.source_settings(self.cfg, src)
@@ -553,10 +567,13 @@ class Engine:
             seen.close()
         self._route(routed, min_score, hold, result)
         pool = result.pop("_stale_pool", [])
-        self._stale(pool, now, result)
-        self._wake_pr_loops(pool, result)
-        if not only or "prSweep" in only:
-            self._pr_sweep(now, force, result)
+        if gate is None or gate["watch"]:  # #230: a scheduled pass with WATCH off runs only LISTEN's call source
+            self._stale(pool, now, result)
+            self._wake_pr_loops(pool, result)
+            if not only or "prSweep" in only:
+                self._pr_sweep(now, force, result)
+        elif not only or "prSweep" in only:
+            result["prSweep"] = "skipped"
         if not quiet:
             ids = release_held(self.state, now=now, _locked_already=True)
             if ids:
@@ -845,8 +862,9 @@ class Engine:
 
     def _route(self, routed, min_score, hold, result):
         desk = mesh.desk_name()
-        tasks, fyis, learn = [], [], []
+        tasks, fyis, learn = {}, {}, {}  # by sender (#230: call events go out as LISTEN)
         for ev in routed:
+            who = sender_of(ev)
             result[ev.kind] += 1
             if ev.kind == C.KIND_ASK:
                 if hold:
@@ -856,24 +874,25 @@ class Engine:
                 else:
                     _open_decision(ask_question(ev), ev)
             elif ev.kind == C.KIND_TASK:
-                tasks.append(C.task_candidate_line(ev.eid, ev.ref, ev.quote or ev.title, ev.url))  # #193
+                tasks.setdefault(who, []).append(C.task_candidate_line(ev.eid, ev.ref, ev.quote or ev.title, ev.url))
             else:
-                fyis.append(ev.eid)
+                fyis.setdefault(who, []).append(ev.eid)
             if ev.is_learn_item(min_score):
-                learn.append("LEARN-ITEM %s" % ev.eid)
+                learn.setdefault(who, []).append("LEARN-ITEM %s" % ev.eid)
         result["events"] = len(routed)
-        result[C.LEARN_ITEM] = len(learn)
-        if tasks:
-            _send(desk, "\n".join(tasks))
-        if fyis:
-            _send(desk, "FYI %d events: %s" % (len(fyis), " ".join(fyis)))
+        result[C.LEARN_ITEM] = sum(len(v) for v in learn.values())
+        for who, lines in tasks.items():
+            _send(desk, "\n".join(lines), who)
+        for who, eids in fyis.items():
+            _send(desk, "FYI %d events: %s" % (len(eids), " ".join(eids)), who)
         if learn and not fleet_auto.is_on("learn"):
             # LEARN automation is off (#142): skip the wake only. Nothing is lost, because `fleet learn sync` reads
             # these items from watch/events.jsonl (fleet_learn._sync_watch), which _run_once already wrote.
             wlog(self.state, "learn-item hand-off skipped: LEARN %s (%d item(s) stay in events.jsonl for `fleet learn sync`)"
-                 % (fleet_auto.state("learn")["text"], len(learn)))
+                 % (fleet_auto.state("learn")["text"], result[C.LEARN_ITEM]))
         elif learn:
-            _send(C.LEARN if not os.environ.get("FLEET_LEARN") else os.environ["FLEET_LEARN"], "\n".join(learn))
+            for who, lines in learn.items():
+                _send(C.LEARN if not os.environ.get("FLEET_LEARN") else os.environ["FLEET_LEARN"], "\n".join(lines), who)
 
 
 def inst_health(loc):
@@ -948,8 +967,9 @@ def release_held(state, now=None, _locked_already=False):
         os.replace(p, p + ".releasing")
         ids = []
         for h in held:
-            args = {"from": WATCH_NAME, "question": "(held for quiet hours) " + h["question"],
-                    "options": ASK_OPTIONS, "allow": ASK_ALLOW, "source": "watch"}
+            sender = LISTEN_NAME if (h.get("watch") or {}).get("sourceKind") == "call" else WATCH_NAME  # #230
+            args = {"from": sender, "question": "(held for quiet hours) " + h["question"],
+                    "options": ASK_OPTIONS, "allow": ASK_ALLOW, "source": "listen" if sender == LISTEN_NAME else "watch"}
             if h.get("watch"):
                 args["watch"] = h["watch"]
             m = re.match(r"opened (Q\d+)", mesh.t_decision_open(args) or "")
@@ -1160,24 +1180,27 @@ def cmd_run(a):
 
 
 def run_loop(eng, state, a):
-    """The scheduled path (no --once) polls only while WATCH automation is on (#142); --once always polls.
-    $FLEET_WATCH_MAX_LOOPS bounds the iterations (tests)."""
+    """The scheduled path (no --once) polls feed sources only while WATCH automation is on (#142) and the call source
+    only while LISTEN's is on (#230); --once always polls. $FLEET_WATCH_MAX_LOOPS bounds the iterations (tests)."""
     max_loops = int(os.environ.get("FLEET_WATCH_MAX_LOOPS") or 0)
-    loops, said = 0, None
+    loops, said = 0, {}
     while True:
         loops += 1
-        if not a.once and not fleet_auto.is_on("watch"):
-            period = fleet_auto.state("watch")["since"]
-            if said != period:  # once per off period
-                print("fleet watch: " + fleet_auto.why_skipped("watch", "scheduled poll"))
-                sys.stdout.flush()
-                said = period
+        on = {"watch": True, "listen": True}
+        if not a.once:
+            for desk, what in (("watch", "scheduled poll"), ("listen", "scheduled call poll")):
+                on[desk] = fleet_auto.is_on(desk)
+                period = None if on[desk] else fleet_auto.state(desk)["since"]
+                if period is not None and said.get(desk) != period:  # once per off period
+                    print("fleet watch: " + fleet_auto.why_skipped(desk, what))
+                    sys.stdout.flush()
+                said[desk] = period
+        if not a.once and not on["watch"] and not on["listen"]:
             if max_loops and loops >= max_loops:
                 return 0
             time.sleep(60)
             continue
-        said = None
-        if not a.once:  # #149: the derived GitHub repo list, refreshed when stale (skips in cost mode)
+        if not a.once and on["watch"]:  # #149: the derived GitHub repo list, refreshed when stale (skips in cost mode)
             ran, why = fleet_watch_active.scheduled_refresh(state)
             if ran or why.startswith("refresh failed"):
                 print("fleet watch: suggested repos " + why)
@@ -1186,11 +1209,11 @@ def run_loop(eng, state, a):
                 cost = fleet_cost_mode.is_on()
             except Exception:
                 cost = False
-            said = fleet_watch_repos.reconcile(state, getattr(eng, "cfg", None), may_ask=not cost)
-            if said:
-                print("fleet watch: repos " + said)
+            rsaid = fleet_watch_repos.reconcile(state, getattr(eng, "cfg", None), may_ask=not cost)
+            if rsaid:
+                print("fleet watch: repos " + rsaid)
         try:
-            res = eng.run_once(force=a.force, only=a.source or None)
+            res = eng.run_once(force=a.force, only=a.source or None, scheduled=not a.once)
         except RouteRefused as e:
             sys.stderr.write("fleet watch: refused: %s\n" % e)
             return 1

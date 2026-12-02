@@ -317,7 +317,7 @@ class Schedule(Base):
         A.scheduled_refresh = lambda *a, **k: (seen.append(1), (False, "fresh"))[1]
 
         class Eng:
-            def run_once(self, force=False, only=None):
+            def run_once(self, force=False, only=None, scheduled=False):  # issue #230: the loop passes scheduled=True
                 return {"polled": [], C.KIND_ASK: 0, C.KIND_TASK: 0, C.KIND_FYI: 0, C.LEARN_ITEM: 0, "held": 0,
                         "failed": []}
         try:

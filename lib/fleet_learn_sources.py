@@ -135,7 +135,7 @@ def poll_all(full=False, cursors=None, cfg=None, env=None):
     names = {s.get("name") for s in cfg.get("sources") or []}
     for src in cfg.get("sources") or []:
         name, kind = src.get("name"), src.get("kind")
-        if kind in ("webhook", "call"):  # receivers and the live call: WATCH's alone, never polled by LEARN
+        if kind in ("webhook", "call"):  # receivers (WATCH) and the live call (LISTEN since #230): never polled by LEARN
             continue
         try:
             auth = creds_mod.resolve_auth(src.get("auth"), env)

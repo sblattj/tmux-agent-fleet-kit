@@ -35,8 +35,8 @@ wfile() { printf '%s\n' "$2" > "$1"; }
 
 # ---- (1) no file: today's output plus one models line; every desk is --model opus
 out=$(up)
-eq "no file: seven launches" 7 "$(nlaunch "$out")"
-for r in route decide auth watch learn browse listen; do eq "no file: $r launches at opus" opus "$(model_of "$out" $r)"; done
+eq "no file: eight launches (OUTBOX a default desk, #230)" 8 "$(nlaunch "$out")"
+for r in route decide auth watch learn browse listen outbox; do eq "no file: $r launches at opus" opus "$(model_of "$out" $r)"; done
 eq "no file: exactly one models line" 1 "$(printf '%s\n' "$out" | grep -c '^models: ')"
 eq "no file: the models line text" "models: kit default opus for every desk (roles.toml: $NOFILE)" "$(printf '%s\n' "$out" | grep '^models: ')"
 ml=$(printf '%s\n' "$out" | grep -n '^models: ' | cut -d: -f1); fl=$(printf '%s\n' "$out" | grep -n '^would run: .* launch ' | head -1 | cut -d: -f1)
@@ -128,7 +128,7 @@ wfile "$F" '[model]
 nonsense = "sonnet"'
 both=$(up); out=$(upo)
 eq "bad file: one warning" 1 "$(printf '%s\n' "$both" | grep -c '^fleet: .*roles.toml')"
-eq "bad file: seven launches" 7 "$(nlaunch "$out")"
+eq "bad file: eight launches" 8 "$(nlaunch "$out")"
 for r in route decide auth watch learn browse; do eq "bad file: $r launches at opus" opus "$(model_of "$out" $r)"; done
 t "bad file: no wake sentence" hasnot "$out" "Wake (roles.toml)"
 cmp_a=$(printf '%s\n' "$out" | grep -v '^models: ' | sed 's/ --model opus//')

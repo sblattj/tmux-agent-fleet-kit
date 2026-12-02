@@ -675,7 +675,7 @@ class ListenNoteTest(Base):
         lis.close()
         # the WATCH call source: the note is no event, the utterance is one
         sys.path.insert(0, os.path.join(ROOT, "lib"))
-        from watch_sources.call import CallSource
+        from listen_sources.call import CallSource
         events, cur, _ = CallSource({"name": "call", "kind": "call", "file": path}, {}, {}).poll(0)
         self.assertEqual([e.quote for e in events], ["a normal line of talk"])
         self.assertEqual(cur, os.path.getsize(path))

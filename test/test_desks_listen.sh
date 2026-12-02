@@ -57,7 +57,7 @@ t "desks up exits 0" test "$rc" = 0
 eq "windows: deskA at 0, deskB at 1, deskC at 2" "0:deskA 1:deskB 2:deskC " "$(wins)"
 eq "deskA holds AUTH, ROUTE, DECIDE (unchanged)" "auth route decide " "$(desks_in deskA)"
 eq "deskB holds WATCH and LEARN" "watch learn " "$(desks_in deskB)"
-eq "deskC holds LISTEN and BROWSE" "listen browse " "$(desks_in deskC)"
+eq "deskC holds LISTEN, BROWSE and OUTBOX (#230)" "listen browse outbox " "$(desks_in deskC)"
 t "deskC: LISTEN sits above BROWSE in one column" bash -c 'test "$1" = "$2" && test "$3" -lt "$4"' _ \
   "$(geo LISTEN pane_left)" "$(geo BROWSE pane_left)" "$(geo LISTEN pane_top)" "$(geo BROWSE pane_top)"
 t "deskB: the WATCH status pane stays under WATCH" bash -c 'tmux -L "$1" list-panes -t "=$2:deskB" -F "#{@fleet-watch-status}" | grep -qx 1' _ "$FLEET_TMUX_SOCKET" "$FLEET_TMUX_SESSION"
@@ -111,7 +111,7 @@ eq "setup: BROWSE now sits in deskB" "watch learn browse " "$(desks_in deskB)"
 out=$("$FLEET" desks up --no-proof --dir "$W" 2>&1); rc=$?
 t "desks up on the old shape exits 0" test "$rc" = 0
 eq "after: deskB holds WATCH and LEARN" "watch learn " "$(desks_in deskB)"
-eq "after: deskC holds LISTEN and BROWSE" "listen browse " "$(desks_in deskC)"
+eq "after: deskC holds LISTEN, BROWSE and OUTBOX" "listen browse outbox " "$(desks_in deskC)"
 eq "BROWSE kept its pane id" "$bp" "$(pane BROWSE)"
 eq "windows after the move" "0:deskA 1:deskB 2:deskC " "$(wins)"
 t "it says BROWSE moved" has "$out" "BROWSE moved to deskC"

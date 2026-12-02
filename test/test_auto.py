@@ -54,12 +54,14 @@ class TestAuto(unittest.TestCase):
         self.assertIn("WATCH auto: on", p.stdout)
         self.assertIn("LEARN auto: on", p.stdout)
 
-    def test_listen_follows_watch_until_it_has_its_own_entry_issue_208(self):
-        """A box that turned WATCH off before LISTEN existed keeps the live-call half off too; an explicit LISTEN flip
-        (on or off) then stands on its own. Control: learn is untouched throughout."""
-        self.fleet("auto", "off", "watch")
+    def test_listen_has_its_own_entry_and_a_pre_230_watch_off_migrates_once(self):
+        """Issue #230 (was #208's follow-WATCH rule): a file from before #230 (only a WATCH entry, off) migrates that
+        off into LISTEN once; after that an explicit LISTEN flip (on or off) stands on its own. A fresh `fleet auto off
+        watch` never moves LISTEN. Control: learn is untouched throughout."""
+        with open(os.path.join(self.state, "auto.json"), "w") as f:
+            json.dump({"watch": {"on": False, "since": T0, "until": None, "by": "human", "why": None}}, f)
         st = self.status()
-        self.assertFalse(st["listen"]["on"], "no listen entry: LISTEN follows WATCH's off")
+        self.assertFalse(st["listen"]["on"], "pre-#230 file: LISTEN takes WATCH's off once")
         self.assertTrue(st["learn"]["on"])
         p = self.fleet("auto", "on", "listen")
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -71,6 +73,10 @@ class TestAuto(unittest.TestCase):
         st = self.status()
         self.assertFalse(st["listen"]["on"])
         self.assertTrue(st["watch"]["on"], "LISTEN off never turns WATCH off")
+        self.fleet("auto", "on", "listen")
+        self.fleet("auto", "off", "watch")
+        st = self.status()
+        self.assertTrue(st["listen"]["on"], "a WATCH off never moves LISTEN after #230")
 
     def test_off_one_desk_with_for_shows_since_and_back_on(self):
         p = self.fleet("auto", "off", "watch", "--for", "2h")
@@ -140,7 +146,7 @@ class TestAuto(unittest.TestCase):
         p = self.fleet("desks", "status", env={"FLEET_ROLE": "worker", "FLEET_NAME": "lane-a"})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         lines = {ln.split()[0]: ln for ln in p.stdout.splitlines() if ln.strip()}
-        self.assertEqual(set(lines), {"ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN"})
+        self.assertEqual(set(lines), {"ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX"})  # #230: OUTBOX by default
         self.assertIn("auto: off (since 14:02, back on at 16:02)", lines["WATCH"])
         self.assertIn("auto: on", lines["LEARN"])
 

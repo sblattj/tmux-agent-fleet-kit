@@ -18,7 +18,7 @@ Placeholders: {{HUMAN}} is the person who answers calls, {{DECIDE}} is the decis
 ### Every lane starts inside a goal
 - Write a living goal file (`fleet-goal new <goal.json> --goal "<text>" --report-to {{ROUTE}}`), edit it, validate it (`fleet-goal check <goal.json>`), then turn it into a condition (`fleet-goal condition <goal.json> > cond.txt`) and start the lane with `fleet launch --cli <claude|codex|opencode> <name> goal cond.txt`.
 - The goal file is the state. If a prompt, memory or a summary disagrees with it, the file wins. Plain-prompt launches are only for a successor started with `resume`.
-- `fleet desks up` starts the standing desks: window `deskA` (AUTH top left over {{ROUTE}}, {{DECIDE}} the whole right column), window `deskB` (WATCH left, LEARN right) and window `deskC` (LISTEN top left over BROWSE). OUTBOX is opt-in: it comes up, as the whole right column of `deskC`, only when the `desks` list in `roles.toml` names it or `--only OUTBOX` does. The `desks` list can leave out any desk but {{ROUTE}} and {{DECIDE}}. One launcher starts every other lane: `fleet launch <name> goal|prompt|resume`. Never hand-write launch scripts.
+- `fleet desks up` starts the standing desks: window `deskA` (AUTH top left over {{ROUTE}}, {{DECIDE}} the whole right column), window `deskB` (WATCH left, LEARN right) and window `deskC` (LISTEN top left over BROWSE). OUTBOX comes up too, as the whole right column of `deskC`. The `desks` list can leave out any desk but {{ROUTE}} and {{DECIDE}}. One launcher starts every other lane: `fleet launch <name> goal|prompt|resume`. Never hand-write launch scripts.
 - {{DECIDE}} starts with `fleet desks up` and never gets a `/goal`.
 
 ### Sign-ins and auth

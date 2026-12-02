@@ -28,7 +28,7 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   watch = "event"
   auth = "expiry"
 
-  [idle_park]            # a duration or "off" (kit default); auth, watch, learn, browse, listen, outbox only
+  [idle_park]            # a duration or "off" (kit default); auth, watch, learn, browse, outbox only
   auth = "15m"
 
   [register_renew]       # a hook `fleet tick` runs when due
@@ -40,7 +40,7 @@ preset beats the kit default. No file and the mode off means today's behavior. A
 as a whole (kit defaults, one warning on stderr), so a typo never stops a launch.
 Cost-mode preset (COST_PRESET): model sonnet for every Claude role (a worker whose goal complexity is at least
 cost_worker_top_model_min_complexity gets opus), wake event for the desks but auth (expiry), idle_park 15m for auth,
-watch, learn, browse and listen. The mode is $FLEET_COST_MODE (on|off), else $FLEET_STATE/cost-mode.json {"on": true}.
+watch, learn and browse (never listen: LISTEN is never parked, issue #230). The mode is $FLEET_COST_MODE (on|off), else $FLEET_STATE/cost-mode.json {"on": true}.
 The parser reads the TOML subset above (tables, strings, a string list, comments) on any python3, no tomllib needed.
 """
 import json
@@ -51,11 +51,14 @@ import sys
 ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox", "worker")
 MODEL_ROLES = ROLES + ("probe",)  # [model] also takes probe (a probe lane resolves its model like any role)
 DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX")
-# issue #151: OUTBOX is opt-in: up only when the desks list names it (or `fleet desks up --only OUTBOX`), never by default
-OPT_IN_DESKS = ("OUTBOX",)
+# issue #230: OUTBOX is a default desk now (it was opt-in under #151); a roles.toml desks line still picks the set
+OPT_IN_DESKS = ()
 KIT_DESKS = tuple(d for d in DESKS if d not in OPT_IN_DESKS)
 REQUIRED_DESKS = ("ROUTE", "DECIDE")
-PARKABLE = ("auth", "watch", "learn", "browse", "listen", "outbox")  # ROUTE runs the tick and DECIDE is where the human answers
+# ROUTE runs the tick, DECIDE is where the human answers, and LISTEN (issue #230) follows live calls: never parked
+PARKABLE = ("auth", "watch", "learn", "browse", "outbox")
+NEVER_PARKED = {"route": "ROUTE runs the tick", "decide": "DECIDE is where answers are typed",
+                "listen": "LISTEN follows live calls as they happen"}
 KIT_MODEL = {"claude": "opus"}
 TABLES = ("model", "wake", "idle_park", "register_renew")
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
@@ -67,7 +70,7 @@ COST_PRESET = {
     "wake": {"route": "event", "decide": "event", "watch": "event", "learn": "event", "browse": "event", "listen": "event",
              "outbox": "event",
              "auth": "expiry"},
-    "idle_park": {"auth": "15m", "watch": "15m", "learn": "15m", "browse": "15m", "listen": "15m"},
+    "idle_park": {"auth": "15m", "watch": "15m", "learn": "15m", "browse": "15m"},  # never listen (#230)
 }
 COST_TOP_MODEL = "opus"
 KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens": 120000, "cost_cap": None,
@@ -298,9 +301,8 @@ def validate(doc):
     if "idle_park" in doc:
         t = doc["idle_park"]
         for k, (v, n) in t.items():
-            if k in ("route", "decide"):
-                raise RolesError(n, "idle_park.%s" % k, "%s is never parked (ROUTE runs the tick; DECIDE is where "
-                                 "answers are typed)" % k.upper())
+            if k in NEVER_PARKED:
+                raise RolesError(n, "idle_park.%s" % k, "%s is never parked (%s)" % (k.upper(), NEVER_PARKED[k]))
             if k == "worker":
                 raise RolesError(n, "idle_park.worker", "workers park by their goal (fleet tick), not by idle_park")
         _role_keys(t, "idle_park", PARKABLE)

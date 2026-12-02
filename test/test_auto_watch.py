@@ -47,7 +47,7 @@ class Stub:
     def __init__(self, state, cfg, **kw):
         pass
 
-    def run_once(self, force=False, only=None):
+    def run_once(self, force=False, only=None, scheduled=False):  # scheduled: issue #230's per-source gate
         Stub.runs += 1
         return {"polled": ["fake"], "ask": 0, "task-candidate": 0, "fyi": 0, "learn-item": 0, "held": 0,
                 "failed": []}
@@ -132,7 +132,8 @@ class TestScheduledPass(WatchCase):
         self.on_sleep = lambda n: os.environ.__setitem__("FLEET_AUTO_NOW", LATER)
         rc, out, _ = self.run_loop(3)
         self.assertEqual(Stub.runs, 2, out)  # loop 1 skipped, loops 2 and 3 poll
-        self.assertEqual(out.count("skipped"), 1)
+        # #230: the pre-#230 WATCH off also migrated to LISTEN, so loop 1 says why once for each desk
+        self.assertEqual((out.count("skipped: WATCH auto: off"), out.count("skipped: LISTEN auto: off")), (1, 1), out)
 
     def test_back_on_by_file_resumes(self):
         write_auto(self.state, off("watch"))
@@ -214,6 +215,7 @@ class TestProbeDue(unittest.TestCase):
         self.assertEqual(self.started, ["acme/widget"])
 
     def test_due_start_starts_nothing_while_off_and_cli_says_why(self):
+        # issue #230: scheduled probes are LISTEN's; a pre-#230 WATCH off migrates to LISTEN once, so they stop too
         write_auto(self.state, off("watch"))
         self.assertEqual(P.due(True), [])
         self.assertEqual(self.started, [])
@@ -221,7 +223,7 @@ class TestProbeDue(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = P.main(["due", "--start"])
         self.assertEqual(rc, 0)
-        self.assertIn("skipped: WATCH auto: off", out.getvalue())
+        self.assertIn("skipped: LISTEN auto: off", out.getvalue())
         self.assertEqual(self.started, [])
 
     def test_due_without_start_still_lists_while_off(self):

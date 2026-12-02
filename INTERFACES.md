@@ -905,18 +905,18 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `--resume`: a dead desk with a roster session id (claude: transcript present) is launched `NAME resume SID --no-desks`
   with its roster cli and model and prints `NAME resumes its own session SID`; otherwise it prints `NAME has no session to
   resume; it starts a new one` and launches as usual.
-  Builds three split windows, all seven desks in desk mode (OUTBOX opt-in): `deskA` = AUTH (role auth, top left, split above ROUTE at
-  40% of the column; docs/design/auth-desk.md) over ROUTE (role route, bottom left) | DECIDE (role decide, split right of ROUTE, the whole right column), `deskB` = WATCH (role watch, left) | LEARN (role learn, split right of WATCH), `deskC` = LISTEN (role listen, top left; issue #208) over BROWSE (role browse, bottom left at 40% of the column; issue #84) | OUTBOX (the whole right column, only when opted in). No separate
+  Builds three split windows, all eight desks in desk mode (OUTBOX a default desk since issue #230): `deskA` = AUTH (role auth, top left, split above ROUTE at
+  40% of the column; docs/design/auth-desk.md) over ROUTE (role route, bottom left) | DECIDE (role decide, split right of ROUTE, the whole right column), `deskB` = WATCH (role watch, left) | LEARN (role learn, split right of WATCH), `deskC` = LISTEN (role listen, top left; issue #208) over BROWSE (role browse, bottom left at 40% of the column; issue #84) | OUTBOX (the whole right column). No separate
   WATCH, LEARN or LISTEN window. Every desk pane is tagged `@fleet-desk <role>`. WATCH, LEARN and LISTEN get a read-only "look for
   work" first prompt. Drops the `home` window when it created the session. `--dry-run` prints
   `window deskA: ROUTE (left) | DECIDE (right)`, `window deskB: WATCH (left) | LEARN (right)` and `window deskC: LISTEN over BROWSE (left) | OUTBOX (right)` before the launches it
   would run, plus `window deskA: AUTH (above ROUTE)`. After a run that launched any deskB desk, the window is re-tidied by pane id to WATCH (and its status pane) left | LEARN right (`--dry-run`: `window deskB: tidy layout WATCH | LEARN (after a launch)`); after a run that launched any deskC desk, deskC is re-tidied to LISTEN over BROWSE (40%) left | OUTBOX right, printing `OK deskC layout: LISTEN over BROWSE | OUTBOX` (`--dry-run`: `window deskC: tidy layout LISTEN over BROWSE | OUTBOX (after a launch)`); a window with extra panes, or a desk in another window, gets a WARN and is left alone. Last line:
-  `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N, deskC LISTEN=%N / BROWSE=%N`.
+  `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N, deskC LISTEN=%N / BROWSE=%N | OUTBOX=%N`.
   Migration (#208): a fleet from before deskC (BROWSE under LEARN in deskB, or OUTBOX under DECIDE in deskA) gets its live BROWSE and OUTBOX moved into deskC with tmux `join-pane` (or `break-pane`), keeping the same pane ids, and prints `OK BROWSE moved to deskC (pane %N, same id)` (same for OUTBOX). `--only` accepts LISTEN, and `fleet desks restart LISTEN` and `fleet desks restart OUTBOX` work.
-  OUTBOX (role outbox, issue #151) is opt-in: it is launched only when `roles.toml` `desks` names it or `--only OUTBOX`
-  does; otherwise every run prints `OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down`. When wanted it is split
+  OUTBOX (role outbox, issue #151) is a default desk since issue #230 (it was opt-in): a `roles.toml` `desks` line or
+  `--only` that leaves it out prints `OUTBOX not in roles.toml desks: left down` (or `not in --only`). It is split
   as the whole right column of deskC (the `--dry-run` line is `window deskC: LISTEN over BROWSE (left) | OUTBOX (right)`), deskC is tidied to
-  `OK deskC layout: LISTEN over BROWSE | OUTBOX`, and the last line gains ` | OUTBOX=%N` after BROWSE. Before #208 it sat below DECIDE in deskA.
+  `OK deskC layout: LISTEN over BROWSE | OUTBOX`, and the last line carries ` | OUTBOX=%N` after BROWSE while it runs. Before #208 it sat below DECIDE in deskA.
 - Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all seven are live
   nothing changes (no launch, rename or tag). A dead right desk is relaunched split right of the live left one; a dead
   left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB`/`deskC` only
@@ -948,8 +948,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 
 ### fleet desks status (bin/fleet-desks, issue #142)
 - `fleet desks status`: read-only, any role (bin/fleet skips the role guard for it). One line per desk, ROUTE DECIDE
-  AUTH WATCH LEARN BROWSE LISTEN: `live (pane %N)`, `down` (roster pane gone) or `not launched` (OUTBOX, opt-in, gets a line
-  only once launched or named in roles.toml `desks`); WATCH, LEARN and LISTEN add
+  AUTH WATCH LEARN BROWSE LISTEN: `live (pane %N)`, `down` (roster pane gone), `not in roles.toml desks` or `not launched` (OUTBOX gets
+  a line like every desk since issue #230); WATCH, LEARN and LISTEN add
   `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
 
 ### fleet desks restart (bin/fleet-desks-restart, issue #161)
@@ -1016,7 +1016,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   subset: `[table]`, `key = value`, `"strings"` (JSON escapes) or `'literal'`, integers, booleans, one-line string
   lists (trailing comma allowed), `#` comments outside quotes. Roles: route decide auth watch learn browse outbox worker.
 - Top level: `desks` (list of ROUTE DECIDE AUTH WATCH LEARN BROWSE OUTBOX, no repeats, must hold ROUTE and DECIDE;
-  with no file the default is every desk but OUTBOX, which is opt-in),
+  with no file the default is every desk, OUTBOX included since issue #230),
   `cost_tag` (`[A-Za-z0-9._:/#-]+`). Tables: `[model]` (role or `default` = model name; Claude lanes only),
   `[wake]` (role or `default` = `event` | `cron:<D>` | `expiry`, expiry for auth only), `[idle_park]` (auth watch
   learn browse or `default` = `<D>` | `off`; route, decide and worker are refused), `[register_renew]` (`every` D and

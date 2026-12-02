@@ -96,7 +96,7 @@ t "the failed guard launched no lane" bash -c '! jq -e ".W1" "$1/roster.json"' _
 K=$T/kstate; KS=$(sock tick-$$); mkdir -p "$K"
 fk() { env FLEET_STATE=$K FLEET_TMUX_SOCKET=$KS FLEET_TMUX_SESSION=ksess "$FLEET" "$@"; }
 tk=$(fk tick 2>/dev/null)
-t "tick on a fleet with no lanes and no desks flags both windows" has "$tk" "WARN desks down: deskA (ROUTE missing, DECIDE missing, AUTH missing); deskB (WATCH missing, LEARN missing); deskC (LISTEN missing, BROWSE missing); run fleet desks up"
+t "tick on a fleet with no lanes and no desks flags both windows" has "$tk" "WARN desks down: deskA (ROUTE missing, DECIDE missing, AUTH missing); deskB (WATCH missing, LEARN missing); deskC (LISTEN missing, BROWSE missing, OUTBOX missing); run fleet desks up"
 fk desks up --no-proof --dir "$T" >/dev/null 2>&1
 tk=$(fk tick 2>/dev/null)
 t "tick with all six desks live: no desks warning" hasnot "$tk" "desks down"

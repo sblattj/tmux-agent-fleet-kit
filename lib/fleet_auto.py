@@ -6,10 +6,13 @@
   fleet auto on  [watch|learn|listen|all]             back on now
 
 The desk defaults to all. What "off" stops:
-  watch: the scheduled `fleet watch run` loop, `fleet probe due --start`.
-  listen (issue #208): the live-nudge watcher's timer nudges and problem probes heard on a live call. With no listen
-          entry of its own, LISTEN follows WATCH's entry, so a `fleet auto off watch` from before LISTEN still holds;
-          `fleet auto on listen` writes an explicit on that WATCH's entry no longer overrides.
+  watch: the scheduled `fleet watch run` loop's feed sources (GitHub, trackers, programs).
+  listen (issue #208, #230): the live-nudge watcher's timer nudges, problem probes heard on a live call, the
+          scheduled poll of the call source (watch_sources moved to listen_sources/call.py) and `fleet probe due
+          --start`. LISTEN has its own entry: a WATCH flip never moves it. Migration (issue #230): a file from before
+          #230 has no listen key; the first read copies an off, unexpired WATCH entry into it (marked
+          "migratedFrom": "watch"), prints one WARN on stderr and logs the flip, so `fleet auto off watch` from
+          before still holds for LISTEN once. Every write keeps a listen key, so the copy never happens again.
   learn: `fleet learn sync` run on its own (LEARN's source mining) and WATCH's LEARN-ITEM hand-offs to LEARN.
 What it does not stop: explicit commands (`fleet watch run --once`, `fleet watch poll-now NAME`, `fleet probe start`,
 `fleet learn sync --force`), messages a lane sends by hand, and the desks themselves (they stay up and read their
@@ -93,9 +96,9 @@ def state(desk, at=None):
     """{"desk", "on", "since", "until", "by", "why", "text"} for one desk, at `at` (default now)."""
     at = at or now()
     d = _read()
+    if desk == "listen" and "listen" not in d:  # issue #230: LISTEN has its own entry; a pre-#230 file migrates once
+        _migrate_listen(d, at, write=True)
     e = d.get(desk)
-    if desk == "listen" and "listen" not in d:  # issue #208: LISTEN took the live-call half of WATCH's switch
-        e = d.get("watch")
     if not isinstance(e, dict):  # a hand-edited or wrong-shaped file fails open: automation stays on
         e = {}
     until = _parse(e.get("until"))
@@ -105,6 +108,36 @@ def state(desk, at=None):
           "why": e.get("why") if off else None}
     st["text"] = text(st)
     return st
+
+
+def _watch_off(d, at):
+    w = d.get("watch")
+    if not isinstance(w, dict) or w.get("on") is not False:
+        return None
+    until = _parse(w.get("until"))
+    return None if until and until <= at else w
+
+
+def _migrate_listen(d, at, write=False):
+    """Issue #230: give LISTEN its own entry in `d` (in place). A file from before #230 whose WATCH entry is off and
+    unexpired hands that off to LISTEN once (WARN on stderr, a logged auto row); otherwise LISTEN gets an explicit
+    on. With write=True the file is written only when it migrated an off (a plain read of an on box writes nothing)."""
+    w = _watch_off(d, at)
+    if w is None:
+        d["listen"] = {"on": True}
+        return False
+    d["listen"] = dict(w, migratedFrom="watch")
+    sys.stderr.write("WARN auto.json had no LISTEN entry; LISTEN takes WATCH's off (%s) once, as before #230. "
+                     "From now on WATCH and LISTEN flip separately (`fleet auto on listen` turns it back on)\n"
+                     % (w.get("why") or "no reason given"))
+    if write:
+        try:
+            _write(d)
+        except OSError:
+            return True
+    _log({"kind": "auto", "at": _iso(at), "by": "auto-migration", "desk": "listen", "on": False,
+          "until": w.get("until"), "text": "LISTEN auto: off, migrated from WATCH's entry (issue #230)"})
+    return True
 
 
 def _clock(iso):
@@ -157,9 +190,11 @@ def set_auto(which, on, for_=None, why=None, by=None):
         until = at + span
     by = by or os.environ.get("FLEET_NAME") or "human"
     d = _read()
+    if "listen" not in d:  # issue #230: migrate before any flip, so a WATCH flip can never move LISTEN
+        _migrate_listen(d, at)
     out = []
     for desk in _desks(which):
-        if on and desk == "listen":  # an explicit on, so a WATCH entry that is off no longer applies (#208)
+        if on and desk == "listen":  # an explicit on: the listen key always exists after a write (#230)
             d[desk] = {"on": True}
         elif on:
             d.pop(desk, None)
@@ -171,7 +206,10 @@ def set_auto(which, on, for_=None, why=None, by=None):
         if not isinstance(d[k], dict):
             d.pop(k)
         elif d[k].get("on") is False and _parse(d[k].get("until")) and _parse(d[k]["until"]) <= at:
-            d.pop(k)
+            if k == "listen":
+                d[k] = {"on": True}  # #230: keep the key, or the next read would migrate WATCH's off again
+            else:
+                d.pop(k)
     _write(d)
     states = [state(x, at) for x in out]
     for st in states:

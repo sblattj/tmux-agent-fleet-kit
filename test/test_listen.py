@@ -72,6 +72,12 @@ class Base(unittest.TestCase):
         return read_jsonl(os.path.join(self.state, "decisions.jsonl"))
 
     def orch(self):
+        """Issue #230: LISTEN's action, decided and uncertain lines go to DECIDE's intake, not ROUTE. This is those
+        lines (the DECISIONS inbox minus decision_open deliveries); route() is ROUTE's inbox, which stays empty."""
+        return [m for m in read_jsonl(os.path.join(self.state, "inbox", "DECISIONS.jsonl"))
+                if not m["text"].startswith("[decision ")]
+
+    def route(self):
         return read_jsonl(os.path.join(self.state, "inbox", "ORCHESTRATOR.jsonl"))
 
     def run_cli(self, *args, timeout=30, stdin=None, env=None):
@@ -133,8 +139,10 @@ class RoutingTest(Base):
             self.assertIn(part, q)
         self.assertEqual(ds[0]["from"], "LISTEN")
         desk = read_jsonl(os.path.join(self.state, "inbox", "DECISIONS.jsonl"))
-        self.assertEqual(len(desk), 1)
+        self.assertEqual(len([m for m in desk if m["text"].startswith("[decision ")]), 1)
+        self.assertEqual(self.route(), [], "issue #230: nothing goes from LISTEN to ROUTE")
         text = "\n".join(m["text"] for m in self.orch())
+        self.assertIn("TASK-CANDIDATE listen:", text)
         self.assertIn("I'll need the staging numbers before Friday", text)
         self.assertIn("owner: unresolved", text)
         self.assertIn("due: Friday", text)
@@ -242,7 +250,7 @@ class RoutingTest(Base):
         lis.flush()
         self.assertIn("owner: lane-a", "\n".join(m["text"] for m in self.orch()))
 
-    def test_burst_batched_into_one_orchestrator_message(self):
+    def test_burst_batched_into_one_desk_message(self):
         lis = L.Listener(self.cfg(batchSec=60))
         for t in ("I'll fix the build", "I'll update the docs", "I'll ping the vendor"):
             lis.feed(L.parse_utterance(json.dumps({"speaker": "Bob_Example", "text": t, "final": True})))
@@ -250,13 +258,13 @@ class RoutingTest(Base):
         lis.flush()
         msgs = self.orch()
         self.assertEqual(len(msgs), 1)
-        self.assertEqual(msgs[0]["text"].count("ACTION"), 3)
+        self.assertEqual(msgs[0]["text"].count("TASK-CANDIDATE"), 3)
 
     def test_render_layout(self):
         lis = self.replay(self.cfg(title="weekly sync"))
         out = L.render(lis, 100, 40)
         for part in ("LISTEN: weekly sync", "filter:", "SAY THIS", "routed: 1 ask, 1 action", "unsure: 1",
-                     "-> ASK  sent to DECISIONS as Q1", "-> ACTION  sent to ORCHESTRATOR (owner: unresolved)"):
+                     "-> ASK  sent to DECISIONS as Q1", "-> ACTION  sent to DECISIONS (owner: unresolved)"):
             self.assertIn(part, out)
 
 
