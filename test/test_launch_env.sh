@@ -123,32 +123,62 @@ t "control: a key that arrives passes the env proof (fails later, on the transcr
 # ---- (7b) env proof on a process whose env macOS hides: a shell-script stub is a SKIP with the reason, not a FAIL;
 # any other such process still FAILs (env-unreadable). A readable wrong env still FAILs: (7) above and DNOENV in
 # test_fleet.sh run the Python stub, whose env ps shows. On Linux /proc/<pid>/environ is always readable: no skip.
-env_hidden() { # does this macOS hide an Apple platform binary's env from `ps e`? Usually yes; not with SIP off (GitHub's macOS runners)
-  HIDEPROBE_X=1 /usr/bin/perl -e 'sleep 30' & local p=$! e; sleep 0.5
-  e=$(ps eww -o command= -p "$p" 2>/dev/null); kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
-  case $e in *HIDEPROBE_X=1*) return 1 ;; esac
+# Issue #254: whether macOS hides an env depends on the binary (an Apple platform binary such as /bin/bash or
+# /usr/bin/perl: hidden; a Homebrew or other non-platform bash: shown), so each case pins its own interpreter and
+# PATH and probes that exact interpreter, never one probe for all and never whichever bash is first on PATH.
+env_shown() { # CMD... -> 0 if `ps e` shows the env of CMD, started with HIDEPROBE_X=1 (polled, bounded)
+  HIDEPROBE_X=1 "$@" & local p=$! e= a= i rc=1
+  for i in $(seq 50); do  # wait until the process is the probe command, not the fork before its exec
+    a=$(ps ww -o command= -p "$p" 2>/dev/null); case $a in *"sleep 30"*) break ;; esac; sleep 0.1
+  done
+  e=$(ps eww -o command= -p "$p" 2>/dev/null); case $e in *HIDEPROBE_X=1*) rc=0 ;; esac
+  kill "$p" 2>/dev/null; wait "$p" 2>/dev/null; return "$rc"
 }
-if [ "$(uname)" = Darwin ] && ! env_hidden; then
-  # the env is readable here, so the hidden-env cases cannot happen: the same two launches must pass the env check
-  echo "SKIP env proof hidden-env cases: this macOS shows platform binaries' env to ps e (SIP off?); checking they pass instead"
-  out=$(FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" --env KEEP_Y=1 ESCRIPT prompt "$T/prompt.txt" 2>&1)
-  t "readable env, script stub (bash): env check passes, no SKIP, on to the transcript proof" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared" && ! printf "%s" "$1" | grep -qE "^SKIP|env check failed"' _ "$out" \
-    || printf '    launcher said: %s\n' "$out"
+if [ "$(uname)" = Darwin ]; then
+  mkdir -p "$T/stubs" "$T/rbash"
+  # the stub with its interpreter pinned to the platform bash, whatever bash is first on PATH
+  sed '1s|.*|#!/bin/bash|' "$HERE/stubs/claude" > "$T/stubs/claude-binbash"; chmod +x "$T/stubs/claude-binbash"
+  # a non-platform bash (what a Homebrew bash is): an ad-hoc signed copy of /bin/bash, whose env ps shows
+  RBASH=
+  if cp /bin/bash "$T/rbash/bash" && codesign --remove-signature "$T/rbash/bash" >/dev/null 2>&1 \
+     && codesign -f -s - "$T/rbash/bash" >/dev/null 2>&1 && env_shown "$T/rbash/bash" -c 'sleep 30; :'; then
+    RBASH=$T/rbash
+  fi
+  # pinned /bin/bash stub, launched with the readable bash first on PATH when there is one (the #254 machine)
+  out=$(FLEET_CLAUDE_BIN=$T/stubs/claude-binbash FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" \
+    --env KEEP_Y=1 ${RBASH:+--env "PATH=$RBASH:$PATH"} ESCRIPT prompt "$T/prompt.txt" 2>&1)
+  if env_shown /bin/bash -c 'sleep 30; :'; then
+    echo "SKIP env proof hidden-env script case: this macOS shows /bin/bash's env to ps e (SIP off?); checking it passes instead"
+    t "readable env, script stub (/bin/bash): env check passes, no SKIP, on to the transcript proof" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared" && ! printf "%s" "$1" | grep -qE "^SKIP|env check failed"' _ "$out" \
+      || printf '    launcher said: %s\n' "$out"
+  else
+    t "script stub (/bin/bash): env check is a SKIP naming the reason, not a FAIL" bash -c 'printf "%s" "$1" | grep -q "^SKIP env check of ESCRIPT: env not readable for script process (bash, pid [0-9]*); the argv checks passed" && ! printf "%s" "$1" | grep -q "env check failed"' _ "$out" \
+      || printf '    launcher said: %s\n' "$out"
+    t "script stub (/bin/bash): the launch goes on to the transcript proof" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared"' _ "$out"
+    t "script stub (/bin/bash): the skip is in fleet.log" grep -q "ESCRIPT env check skipped: env not readable for script process" "$FLEET_STATE/log/fleet.log"
+  fi
   "$FLEET" stop ESCRIPT >/dev/null 2>&1
-  out=$(FLEET_CLAUDE_BIN=$HERE/stubs/claude-platform FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" EPLATFORM prompt "$T/prompt.txt" 2>&1)
-  t "readable env, platform binary (perl): no env-unreadable" bash -c '! printf "%s" "$1" | grep -qE "env-unreadable|^SKIP"' _ "$out" \
-    || printf '    launcher said: %s\n' "$out"
-  "$FLEET" stop EPLATFORM >/dev/null 2>&1
-elif [ "$(uname)" = Darwin ]; then
-  out=$(FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" --env KEEP_Y=1 ESCRIPT prompt "$T/prompt.txt" 2>&1)
-  t "script stub (bash): env check is a SKIP naming the reason, not a FAIL" bash -c 'printf "%s" "$1" | grep -q "^SKIP env check of ESCRIPT: env not readable for script process (bash, pid [0-9]*); the argv checks passed" && ! printf "%s" "$1" | grep -q "env check failed"' _ "$out" \
-    || printf '    launcher said: %s\n' "$out"
-  t "script stub (bash): the launch goes on to the transcript proof" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared"' _ "$out"
-  t "script stub (bash): the skip is in fleet.log" grep -q "ESCRIPT env check skipped: env not readable for script process" "$FLEET_STATE/log/fleet.log"
-  "$FLEET" stop ESCRIPT >/dev/null 2>&1
+  # issue #254 itself: the `#!/usr/bin/env bash` stub with a non-platform bash first on PATH has a readable env, so the
+  # launcher runs the full env proof (every --env key checked) instead of skipping it
+  if [ -n "$RBASH" ]; then
+    out=$(FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" \
+      --env KEEP_Z=1 --env "PATH=$RBASH:$PATH" ERBASH prompt "$T/prompt.txt" 2>&1)
+    t "#254: script stub under a non-platform bash: env check passes, no SKIP, on to the transcript proof" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared" && ! printf "%s" "$1" | grep -qE "^SKIP|env check failed"' _ "$out" \
+      || printf '    launcher said: %s\n' "$out"
+    t "#254: no env-check skip for ERBASH in fleet.log" bash -c '! grep -q "ERBASH env check skipped" "$1"' _ "$FLEET_STATE/log/fleet.log"
+    "$FLEET" stop ERBASH >/dev/null 2>&1
+  else
+    echo "SKIP #254 non-platform bash case: could not make an ad-hoc signed bash whose env ps shows (codesign missing?)"
+  fi
   out=$(FLEET_CLAUDE_BIN=$HERE/stubs/claude-platform FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" EPLATFORM prompt "$T/prompt.txt" 2>&1); rc=$?
-  t "non-script process with a hidden env: FAIL env-unreadable, no SKIP" bash -c 'test "$2" = 1 && printf "%s" "$1" | grep -q "^FAIL .*env check failed: env-unreadable" && ! printf "%s" "$1" | grep -q "^SKIP"' _ "$out" "$rc" \
-    || printf '    launcher said: %s\n' "$out"
+  if env_shown /usr/bin/perl -e 'sleep 30'; then
+    echo "SKIP env proof hidden-env platform case: this macOS shows /usr/bin/perl's env to ps e (SIP off?); checking it passes instead"
+    t "readable env, platform binary (perl): no env-unreadable" bash -c '! printf "%s" "$1" | grep -qE "env-unreadable|^SKIP"' _ "$out" \
+      || printf '    launcher said: %s\n' "$out"
+  else
+    t "non-script process with a hidden env: FAIL env-unreadable, no SKIP" bash -c 'test "$2" = 1 && printf "%s" "$1" | grep -q "^FAIL .*env check failed: env-unreadable" && ! printf "%s" "$1" | grep -q "^SKIP"' _ "$out" "$rc" \
+      || printf '    launcher said: %s\n' "$out"
+  fi
   "$FLEET" stop EPLATFORM >/dev/null 2>&1
   out=$(pr --env DROPME_X=1 DENVDROP2 prompt "$T/prompt.txt"); rc=$?
   t "readable env (Python stub) with a dropped key still FAILs, no SKIP" bash -c 'test "$2" = 1 && printf "%s" "$1" | grep -q "^FAIL .*env check failed:.* env:DROPME_X" && ! printf "%s" "$1" | grep -q "^SKIP"' _ "$out" "$rc" \
