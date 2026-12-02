@@ -521,6 +521,7 @@ def sweep(cfg, env=None, state=None, regex=None):
                 except HostError as e:
                     out["errors"].append((name, "%s: %s" % (key, e)))
                     continue
+                s = prl.with_acks(s)  # issue #265: a thread the loop acked stays quiet in the sweep too
                 out["snaps"].append(s)
                 ev = prl.evaluate(s, None, regex)
                 ev["host"] = host.kind

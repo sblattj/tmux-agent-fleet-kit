@@ -655,10 +655,10 @@ With `FLEET_SIDE` unset nothing changes. Helpers: `side_run()` -> `(id, parent)`
 fleet-goal new <goal.json> --goal "<text>" [--report-to NAME]   skeleton with goal, owner, reportTo, phases[], gates{}, mustNot[], nextAction, done[], openCalls[], decisions[], changelog[]
 fleet-goal condition <goal.json> [--report-to NAME] [--turns N]  prints a /goal condition (<= 4000 chars) that passes the fleet launch lint
 fleet-goal check <goal.json>     first line `OK` or `FAIL <path>: <why>`; exit 0/1
-fleet-goal wait <goal.json>      `GOAL WAIT: <call ids> (only open calls remain)` exit 0, else `NOT WAITING: <why>` exit 1
+fleet-goal wait <goal.json>      `GOAL WAIT: <call ids> (only open calls remain)` (a pr-loop waiting on them: `GOAL WAIT: pr-loop KEY is waiting-on-them ...`) exit 0, else `NOT WAITING: <why>` exit 1
 ```
-`wait` (issue #259) says GOAL WAIT only when the file passes `check`, at least one `openCalls` item has status `open` (or `waiting`, `pending`), and every phase id and gate id is either recorded in `done[]` (an entry whose `phase`, `step`, `id` or `gate` equals it) or named in an open call's optional `blocks` list (`check` refuses a `blocks` that is not a list of known phase or gate ids). With `FLEET_NAME` set, GOAL WAIT also writes `$FLEET_STATE/goal-wait/<name>.json` `{lane, goal, calls, at, reportTo}`. The condition's wait end: the goal also ends when the last tool call is that command, run after the last goal-file edit, and its output starts GOAL WAIT (closing text after it is fine); a GOAL WAIT only in the session's own text, the condition, hook feedback or a peer message, a NOT WAITING output, or a wait with a message answering one of its calls after it, does not count.
-Re-arm (`lib/fleet_mesh.py`): `deliver()` calls `maybe_rearm(frm, to, text, entry, record_only)` after the inbox line is written. For a Claude lane with a marker it starts a detached `fleet_mesh.py goal-rearm <to>` (log `log/goal-rearm.log`) when the message is from ROUTE or DECIDE, starts with `[answer <id>]`, or names a waiting call id; never for `record_only` or other peer messages (logged as `cannot unblock the wait`). `goal_rearm(to)`: one per lane (flock); a goal already active in the transcript drops the marker; else waits up to `FLEET_GOAL_REARM_WAIT` s (1800) for Claude status `idle` and an empty input box. A box holding text is never typed into: the re-arm stops and keeps the marker for the next message. Then it types `fleet-goal condition <goal> --report-to R --turns N` (N from the last judged condition) in 40-char `send-keys -l` chunks (a one-shot paste of a long `/goal` lands as pasted text, not the command), sends Enter, and polls `FLEET_GOAL_REARM_CONFIRM` s (30) for a new `Goal set:` row. Any failure is one `GOAL-REARM FAILED <lane>: <why>` message to ROUTE, never a retry loop. `fleet goal-rearm <name> [--turns N]` (ROUTE or the human) re-arms from the roster's `goalFile` by hand; that is how a lane started on an older condition picks up the wait end. Knobs for tests: `FLEET_GOAL_REARM_SPAWN=0`, `FLEET_GOAL_REARM_GAP`, `FLEET_GOAL_REARM_POLL`.
+`wait` (issue #259) says GOAL WAIT only when the file passes `check`, at least one `openCalls` item has status `open` (or `waiting`, `pending`), and every phase id and gate id is either recorded in `done[]` (an entry whose `phase`, `step`, `id` or `gate` equals it) or named in an open call's optional `blocks` list (`check` refuses a `blocks` that is not a list of known phase or gate ids). A pr-loop goal (`prLoop.key`, issues #270, #271) waits by its loop's registry state instead: `waiting-on-them` is a wait with or without calls; `waiting-on-us` is one while a call is open, whatever its `blocks`; any other state is NOT WAITING. With `FLEET_NAME` set, GOAL WAIT also writes `$FLEET_STATE/goal-wait/<name>.json` `{lane, goal, calls, at, reportTo, goalMtime, prLoop?, prLoopState?}`. The condition's wait end: the goal also ends when the last tool call is that command, run after the last goal-file edit, and its output starts GOAL WAIT (closing text after it is fine); a GOAL WAIT only in the session's own text, the condition, hook feedback or a peer message, a NOT WAITING output, or a wait with a message answering one of its calls after it, does not count.
+Re-arm (`lib/fleet_mesh.py`): `deliver()` calls `maybe_rearm(frm, to, text, entry, record_only)` after the inbox line is written. For a Claude lane with a marker it starts a detached `fleet_mesh.py goal-rearm <to>` (log `log/goal-rearm.log`) when the message is from ROUTE or DECIDE, starts with `[answer <id>]`, or names a waiting call id, or (issue #272) is a `PR-LOOP WAKE <key>` for the marker's `prLoop`, from any sender; never for `record_only` or other peer messages (logged as `cannot unblock the wait`). `goal_rearm(to)`: one per lane (flock); a goal already active in the transcript drops the marker; else waits up to `FLEET_GOAL_REARM_WAIT` s (1800) for Claude status `idle` and an empty input box. A box holding text is never typed into: the re-arm stops and keeps the marker for the next message. Then it types `fleet-goal condition <goal> --report-to R --turns N` (N from the last judged condition) in 40-char `send-keys -l` chunks (a one-shot paste of a long `/goal` lands as pasted text, not the command), sends Enter, and polls `FLEET_GOAL_REARM_CONFIRM` s (30) for a new `Goal set:` row. Any failure is one `GOAL-REARM FAILED <lane>: <why>` message to ROUTE, never a retry loop. `fleet goal-rearm <name> [--turns N]` (ROUTE or the human) re-arms from the roster's `goalFile` by hand; that is how a lane started on an older condition picks up the wait end. Knobs for tests: `FLEET_GOAL_REARM_SPAWN=0`, `FLEET_GOAL_REARM_GAP`, `FLEET_GOAL_REARM_POLL`.
 `check` accepts `goal` as a string or an object with `title`/`objective`, phases with only an `id`, and the open-calls list as `openCalls` or the legacy `openForHuman` (one per file).
 Desk helper `skills/running-the-decisions-desk/desk.sh`, run as `fleet decisions desk <verb> [args]` (issue #83: the same file `lib/fleet_decisions.py` runs as `DESK_SH`, with `FLEET_DESK_GOAL` set from the page's `goal_path()`; `fleet decisions desk-path` prints it; never run a copy under a skills dir), uses `fleet-goal check` and field `openCalls`; on a file that already has `openForHuman` it reads and writes that key instead (never migrated in place, so readers that know only the legacy name keep working). `lib/fleet_decisions.py` reads the same way.
 
@@ -1165,7 +1165,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - `fleet tick [--json]`: read-only. Prints one row per lane: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION,
   where ACTION is `park` when: role is worker (never a desk, nor a roster entry with a retired role) AND (goal achieved OR goal stopped
   > 600 s) AND no unread inbox line younger than 3600 s. Goal `none` workers: ACTION `orchestrator-decides`. A worker
-  that would be `park` but owns a pr-loop in state `waiting-on-us` gets ACTION `keep-pr-loop` (issue #115).
+  that would be `park` but owns a pr-loop in state `waiting-on-us` gets ACTION `keep-pr-loop` (issue #115), unless its
+  GOAL WAIT marker holds (issue #273: marker present, goal file not edited since the wait, the loop still waiting).
   After the table (text mode only; `--json` is unchanged) tick prints `chrome tabs: N (agent A, other B)`: N = targets
   of `type` `page` from a read-only `GET $FLEET_CDP_URL/json/list` (default `http://127.0.0.1:9222`, 1.5 s timeout);
   A = pages with a cdp-toolkit origin record `origin-chrome-<targetId>.json` in `$CDP_ARTIFACT_DIR` (default
@@ -1507,7 +1508,17 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   before the last word is picked, so a deploy preview or CI notice is never a reply waiting on us, while a person's
   question followed by a bot notice still is. A bot is `bot: true`, `authorType: "Bot"`, a `<name>[bot]` login, or a
   GitLab `project_<N>_bot_<x>` / `group_<N>_bot_<x>` login. Review (inline) threads keep every author, so a review
-  bot's open finding still counts.
+  bot's open finding still counts for the author.
+- Reviewer threads (#265): as reviewer, a thread we never spoke in, whose comments never @mention one of `me.ids` (a
+  whole login, any case), is the author's to answer: reason `thread-others`, a note with no action. So a review bot's
+  finding or a thread between other people never holds a reviewer loop. A thread we joined or that names us counts.
+- Acks (#265): `fleet pr-loop ack <key> FILE <thread-id>...` pins each thread at its current last comment (its `id`,
+  else its `at`) in the loop's registry entry `acked: {"<thread-id>": "<comment id>"}`; local only, it posts nothing.
+  `--call Qn` (#276) records the human's decline: `{"<thread-id>": {"at": "<comment id>", "call": "Qn"}}`, and eval
+  says `declined by human (Qn)`.
+  eval, update, start, sweep and discover read it (a snapshot's own `acked` wins): an acked thread is reason
+  `thread-acked`, a note, for either role, until a newer comment lands on it.
+- Notes (`thread-others`, `thread-acked`) are shown but never make the state `waiting-on-us`.
 - Open tasks: reason `open-task` each (a checkbox alone never closes an item: the lane checks the code).
 - Reviewer: `new-commits` (head differs from `lastReviewedSha`), `no-stamp`, `stale-stamp` (stamp sha is not the head).
   Any of reply-to-us, fix-claimed, new-commits, no-stamp or stale-stamp collapses into ONE action: `re-review <sha12>
@@ -1515,23 +1526,25 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   gets its own reply action; open tasks get one check action.
 - Author: `build-failing` (fix, ask DECIDE before pushing), `needs-work` (address it), a reply action per waiting
   thread, one action for the open tasks.
-- Any reason -> `waiting-on-us`, `next` = the first action. No reason -> `waiting-on-them` (reason `waiting-on-them`),
+- Any reason but a note -> `waiting-on-us`, `next` = the first action. Otherwise `waiting-on-them` (reason `waiting-on-them`),
   `next` = `wait for a pr-loop wake (new commit, comment or reply)`.
 
 ### Registry and goal
 
 - `$FLEET_STATE/pr-loops.json`: `{"loops": {"<key>": {key, as, lane, cli, goal, createdAt, state, reasons, next,
-  actions, updated, url, branch, headSha, ticket}}}`. Every write is a read-modify-write under an exclusive `flock` on
+  actions, updated, url, branch, headSha, ticket, acked}}}`. Every write is a read-modify-write under an exclusive `flock` on
   `pr-loops.json.lock`, written to a temp file in the same dir and `os.replace`d (concurrent updates lose nothing).
 - The goal (fleet-goal schema) loops: snapshot -> `fleet pr-loop eval` -> one DECIDE call per item through
   `decision_open` -> act on the answer -> `fleet pr-loop update` -> wait for a `PR-LOOP WAKE`. `mustNot`: never post,
-  comment, approve, request changes, resolve or push without the human's answer to a DECIDE call; never batch several
+  comment, approve, request changes, resolve or push without the human's answer to a DECIDE call (a reviewer loop puts
+  its review-bot thread replies in ONE call per PR: a table with a rec per thread and `a: take every rec`); never batch several
   posts into one DECIDE call or send DECIDE a rollup; never answer "are there todo items?" from task checkboxes alone
   (use `fleet pr-loop eval`); never treat the goal as achieved while the state is `waiting-on-us`. Its one gate,
   `G1-pr-loop-eval-done`, passes only when `fleet pr-loop eval` prints state `done`.
 - Park guard: `fleet tick` shows ACTION `keep-pr-loop` (not `park`) for a worker that owns a loop in state
   `waiting-on-us`; `fleet cleanup --apply` skips it; `fleet park NAME` refuses it (`FAIL NAME owns pr-loop KEY whose PR
-  waits on us; not parked (fleet park NAME --force parks it anyway)`) unless `--force`. `fleet restore` passes `--force`
+  waits on us; not parked (fleet park NAME --force parks it anyway)`) unless `--force` or a holding GOAL WAIT marker
+  (#273). `fleet restore` passes `--force`
   (its park is followed by a reopen).
 - WATCH wake: after each `fleet watch run` pass, every deduped event (routed or dropped by the filter) whose ref is a
   loop's key, `<owner/repo>@<loop branch>` (a push), or whose url is under the loop's PR url, sends one

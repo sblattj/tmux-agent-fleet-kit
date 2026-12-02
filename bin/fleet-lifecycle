@@ -606,6 +606,32 @@ def sides_by_parent():
     return _SIDES
 
 
+def goal_wait(name):
+    """Issue #273: the lane's `fleet-goal wait` marker ($FLEET_STATE/goal-wait/<name>.json) while it still holds: its
+    goal file is not edited since the wait, and a pr-loop it names still waits (on us or on them). Else None."""
+    try:
+        with open(os.path.join(STATE, "goal-wait", name + ".json")) as fh:
+            d = json.load(fh)
+        g = d.get("goal") or ""
+        if not g or d.get("goalMtime") is None or os.path.getmtime(g) > float(d["goalMtime"]) + 1:
+            return None
+        if d.get("prLoop"):
+            with open(os.path.join(STATE, "pr-loops.json")) as fh:
+                e = (json.load(fh).get("loops") or {}).get(d["prLoop"]) or {}
+            if e.get("state") not in ("waiting-on-us", "waiting-on-them"):
+                return None
+        return d
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return None
+
+
+def cmd_goalwait(args):
+    d = goal_wait(args[0]) if args else None
+    if not d:
+        sys.exit(1)
+    print(json.dumps(d))
+
+
 def pr_loop_waiting(name):
     """Issue #115: the key of a pr-loop this lane owns whose registry state is waiting-on-us, else None. Needs
     FLEET_KIT_LIB; any error reads as None (the guard never breaks tick)."""
@@ -718,8 +744,9 @@ def facts(name, e, act):
             action = "orchestrator-decides"
         elif (gs == "achieved" or (gs == "stopped" and NOW - since > STOP_AFTER)) and young == 0:
             action = "park"
-        if action == "park" and pr_loop_waiting(name):
-            action = "keep-pr-loop"             # a loop lane is not parked while its PR waits on us (#115)
+        if action == "park" and pr_loop_waiting(name) and not goal_wait(name):
+            action = "keep-pr-loop"             # a loop lane is not parked while its PR waits on us (#115), unless
+                                                # its goal ended on GOAL WAIT: idle until an answer or a wake (#273)
     elif status == "live" and alive and young == 0 and last and desk_idle_park_secs(role) \
             and NOW - last >= desk_idle_park_secs(role):
         action = "park"                         # issue #143: a desk idle past its roles.toml idle_park, nothing unread
@@ -1482,7 +1509,7 @@ def cmd_restoreplan(args):
 
 if __name__ == "__main__":
     {"tick": cmd_tick, "facts": cmd_facts, "scan": cmd_scan, "handoff": cmd_handoff,
-     "compactcount": cmd_compactcount, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens}[sys.argv[1]](sys.argv[2:])
+     "compactcount": cmd_compactcount, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait}[sys.argv[1]](sys.argv[2:])
 PY
 
 pyh() { FLEET_KIT_LIB=$HERE/../lib python3 -I -c "$PYLIB" "$@"; }
@@ -1540,7 +1567,10 @@ cmd_park() {
   case $(roster_get "$name" status) in parked|archived) echo "OK $name already $(roster_get "$name" status)"; return 0 ;; esac
   if [ "$force" = 0 ]; then  # issue #115: a loop lane is not parked while its PR waits on us
     prl=$(python3 "$HERE/../lib/fleet_pr_loop.py" lane-state "$name" 2>/dev/null || true)
-    [ -z "$prl" ] || die "$name owns pr-loop ${prl#* } whose PR waits on us; not parked (fleet park $name --force parks it anyway)"
+    # issue #273: unless the lane's goal ended on GOAL WAIT (idle until an answer or a wake, which reopen it)
+    if [ -n "$prl" ] && ! pyh goalwait "$name" >/dev/null 2>&1; then
+      die "$name owns pr-loop ${prl#* } whose PR waits on us; not parked (fleet park $name --force parks it anyway)"
+    fi
   fi
   pane=$(roster_get "$name" pane); cli=$(roster_get "$name" cli); pid=$(roster_get "$name" pid)
   # issue #125: a lane is only stopped if it can be reopened. Check the CLI binary resolves first, so a shell without

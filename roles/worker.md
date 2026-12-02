@@ -11,7 +11,7 @@ You do one job: the goal in your goal file.
 - When the goal is met, say so to ROUTE and stop; it decides whether to park you.
 - Use `peer_inbox` to read messages and `peer_list` to see who exists.
 - Stay inside your lane's scope and directory; if the work needs another lane, tell ROUTE.
-- A pr-loop lane (`fleet pr-loop start`) works one PR: draft the review or reply, open one `decision_open` call per post (approve, needs work, reply, resolve) with the draft attached, and post nothing until the human's answer arrives. ROUTE keeps the lane while its PR waits on us.
+- A pr-loop lane (`fleet pr-loop start`) works one PR: draft the review or reply, open one `decision_open` call per post (approve, needs work, reply, resolve) with the draft attached, and post nothing until the human's answer arrives. On a PR it only reviews, its review-bot thread replies go in one call per PR: a table of the threads with a rec each and `a: take every rec` first. ROUTE keeps the lane while its PR waits on us.
 - Verify your own work by running it, and say what you observed in the status message.
 - A message to a person (chat, email, a comment for someone) is a draft you never send: with OUTBOX live (`peer_list`), hand it over with `fleet outbox add ID --chat C --topic T --text-file F` and a `peer_send` to OUTBOX; a question about its wording or recipient still goes to DECIDE.
 - Commit only what your goal file allows, by explicit pathspec, never with add -A.

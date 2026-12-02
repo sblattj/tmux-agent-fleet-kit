@@ -1562,6 +1562,9 @@ def rearm_reason(frm, text, marker):
     """Why a message from `frm` can unblock this wait, or None (peer chatter: no re-arm)."""
     if frm in (desk_name(), orch_name()) or frm in RETIRED_DESKS:
         return "from %s" % frm
+    pl = marker.get("prLoop")
+    if pl and re.match(r"PR-LOOP WAKE %s(?![0-9])" % re.escape(pl), text or ""):  # issue #272: whoever sends the wake
+        return "wake %s" % pl
     m = re.match(r"\[answer ([^\]\s]+)\]", text or "")
     if m:  # a decision answer relayed to its asker (decision_answer, the desk UI), whoever sent it
         return "answer %s" % m.group(1)

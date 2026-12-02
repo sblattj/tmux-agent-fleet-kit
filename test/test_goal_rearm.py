@@ -188,6 +188,15 @@ class DeliverTrigger(RearmBase):
         mesh.deliver("DECIDE", "lane", "Q7 answered", record_only=True)
         self.assertNotIn("would start", self.mesh_log())
 
+    def test_pr_loop_wake_for_the_waited_loop_starts_rearm(self):  # issue #272
+        os.makedirs(os.path.dirname(mesh.goal_wait_path("lane")), exist_ok=True)
+        with open(mesh.goal_wait_path("lane"), "w") as f:
+            json.dump({"lane": "lane", "goal": self.goal, "calls": [], "prLoop": "acme/widget#5"}, f)
+        wake = "PR-LOOP WAKE acme/widget#5 (comment by bob, 2026-01-01): refresh the snapshot and run one loop pass"
+        self.assertEqual(mesh.maybe_rearm("WATCH", "lane", wake, self.roster["lane"]),
+                         "would re-arm (wake acme/widget#5)")
+        self.assertIsNone(mesh.maybe_rearm("WATCH", "lane", wake.replace("#5", "#6"), self.roster["lane"]))
+
     def test_no_marker_no_rearm(self):
         self.assertIsNone(mesh.maybe_rearm("DECIDE", "lane", "Q7", self.roster["lane"]))
 

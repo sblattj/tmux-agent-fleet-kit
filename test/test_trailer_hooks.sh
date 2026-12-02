@@ -57,5 +57,29 @@ if g push -q origin main 2>/dev/null; then bad "own pre-push can still refuse"
 else grep -q own-pre-push "$T/ran" && ok "own pre-push can still refuse" || bad "own pre-push ran"; fi
 grep -q 'refs/heads/main' "$T/own-stdin" && ok "own pre-push gets the ref lines" || bad "own pre-push gets the ref lines"
 
+# #263: the documented relative core.hooksPath, set from a worktree, survives that worktree's removal; an absolute
+# one silently turns every hook off. A scratch clone with its own committed githooks/.
+g init -q -b main "$T/m"
+cd "$T/m" || exit 1
+cp -R "$HOOKS" githooks
+g add githooks && g commit -q -m hooks
+g worktree add -q "$T/wt" -b wt
+(cd "$T/wt" && g config core.hooksPath githooks)
+[ "$(g config --get core.hooksPath)" = githooks ] && ok "relative hooksPath lands in the shared config" || bad "relative hooksPath lands in the shared config"
+g worktree remove "$T/wt"
+[ -x "$(git rev-parse --git-path hooks)/commit-msg" ] && ok "guard check: --git-path hooks resolves to a commit-msg" || bad "guard check: --git-path hooks resolves to a commit-msg"
+if g commit -q --allow-empty -m "after wt removal" -m "$trailer" 2>/dev/null; then bad "relative: gate still runs after the worktree is removed"
+else ok "relative: gate still runs after the worktree is removed"; fi
+mkdir -p sub
+if (cd sub && g commit -q --allow-empty -m "from a subdir" -m "$trailer" 2>/dev/null); then bad "relative: gate runs from a subdirectory"
+else ok "relative: gate runs from a subdirectory"; fi
+# Control: the old absolute form dangles once its worktree is gone, and the trailer commit lands unchecked.
+g worktree add -q "$T/wt2" -b wt2
+(cd "$T/wt2" && g config core.hooksPath "$(git rev-parse --show-toplevel)/githooks")
+g worktree remove "$T/wt2"
+if g commit -q --allow-empty -m "abs dangles" -m "$trailer" 2>/dev/null; then ok "control: absolute hooksPath from a removed worktree runs no gate"
+else bad "control: absolute hooksPath from a removed worktree runs no gate"; fi
+[ -x "$(git rev-parse --git-path hooks)/commit-msg" ] && bad "guard check flags the dangling path" || ok "guard check flags the dangling path"
+
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

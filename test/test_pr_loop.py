@@ -83,10 +83,11 @@ class TestPredicate(unittest.TestCase):
         self.assertEqual(P.evaluate(s2)["state"], "waiting-on-them")
 
     def test_tasks_closed_but_open_thread_with_their_last_word(self):
-        """Acceptance: "are there todo items?" uses the predicate, never task checkboxes alone."""
+        """Acceptance: "are there todo items?" uses the predicate, never task checkboxes alone. As reviewer, a
+        thread waits on us when it names us (issue #265)."""
         s = base_snap()
         s["threads"] = [{"id": "T2", "resolved": False, "comments": [
-            {"author": "other-example", "at": "2026-11-20T10:00:00Z", "body": "should this be async?"}]}]
+            {"author": "other-example", "at": "2026-11-20T10:00:00Z", "body": "@%s should this be async?" % ME}]}]
         s["tasks"] = [{"open": False}, {"open": False}]
         ev = P.evaluate(s)
         self.assertEqual(ev["state"], "waiting-on-us")
@@ -300,10 +301,139 @@ class TestBotComments(unittest.TestCase):
                 ev = P.evaluate(conv_snap(dict(bot, body="possible null dereference here"), tid="PRRT_9"))
                 self.assertEqual(ev["state"], "waiting-on-us", ev)
                 self.assertIn("thread-theirs", codes(ev))
-        # the same bot finding as a reviewer's PR: still one re-review item
+        # issue #265: the same bot finding on a PR we only review is the author's to answer: a note, no action
         s = conv_snap({"author": "review-bot-example", "bot": True, "body": "null deref"}, tid="PRRT_9")
         s["pr"].update(author="dev-example", reviewers=[ME])
-        self.assertIn("thread PRRT_9", P.evaluate(s)["actions"][0])
+        ev = P.evaluate(s)
+        self.assertEqual((ev["state"], ev["actions"]), ("waiting-on-them", []), ev)
+        self.assertIn("thread-others", codes(ev))
+
+
+def rev_snap(*comments, tid="PRRT_5"):
+    """Someone else's PR, us as reviewer with a current stamp, plus one open review thread holding the comments."""
+    s = base_snap()
+    s["threads"].append({"id": tid, "resolved": False, "comments": [
+        dict({"id": "r%d" % i, "at": "2026-11-22T09:%02d:00Z" % i, "body": "x"}, **c) for i, c in enumerate(comments)]})
+    return s
+
+
+class TestReviewerThreads(unittest.TestCase):
+    """Issue #265: as reviewer, only a thread we joined or one that names us waits on us. A review bot's finding
+    on someone else's PR, or a thread between other people, is the author's: a note, never an action."""
+    BOT = {"author": "review-bot-example[bot]", "body": "possible null dereference"}
+    OTHER = {"author": "other-example", "body": "should this be async?"}
+    AUTHOR = {"author": "dev-example", "body": "good point, will change"}
+
+    def test_review_bot_finding_on_their_pr_is_a_note(self):
+        ev = P.evaluate(rev_snap(self.BOT))
+        self.assertEqual((ev["as"], ev["state"], ev["actions"]), ("reviewer", "waiting-on-them", []), ev)
+        self.assertIn("thread-others", codes(ev))
+        self.assertNotIn("thread-theirs", codes(ev))
+
+    def test_thread_between_other_people_is_a_note(self):
+        ev = P.evaluate(rev_snap(self.OTHER, self.AUTHOR))
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+        self.assertIn("thread-others", codes(ev))
+
+    def test_control_a_mention_of_us_still_waits(self):
+        for body in ("@%s can you check this?" % ME, "cc @%s" % ME.upper()):
+            with self.subTest(body=body):
+                ev = P.evaluate(rev_snap(dict(self.OTHER, body=body)))
+                self.assertEqual(ev["state"], "waiting-on-us", ev)
+                self.assertIn("thread-theirs", codes(ev))
+                self.assertTrue(any("PRRT_5" in a for a in ev["actions"]), ev["actions"])
+        # a login that only starts with ours is someone else
+        self.assertEqual(P.evaluate(rev_snap(dict(self.OTHER, body="@%s-bot hi" % ME)))["state"], "waiting-on-them")
+
+    def test_control_a_thread_we_joined_still_waits(self):
+        ev = P.evaluate(rev_snap(self.BOT, {"author": ME, "body": "agreed, please fix"}, self.AUTHOR))
+        self.assertEqual(ev["state"], "waiting-on-us", ev)
+        self.assertIn("reply-to-us", codes(ev))
+
+    def test_control_author_role_unchanged(self):
+        s = rev_snap(self.BOT)
+        s["pr"].update(author=ME, reviewers=["dev-example"])
+        ev = P.evaluate(s)
+        self.assertEqual((ev["as"], ev["state"]), ("author", "waiting-on-us"), ev)
+        self.assertIn("thread-theirs", codes(ev))
+
+    def test_acked_thread_is_quiet_until_a_new_comment(self):
+        s = rev_snap(dict(self.OTHER, body="@%s thoughts?" % ME))
+        s["acked"] = {"PRRT_5": "r0"}
+        ev = P.evaluate(s)
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+        self.assertIn("thread-acked", codes(ev))
+        # a newer comment voids the ack
+        s["threads"][-1]["comments"].append({"id": "r9", "author": "other-example", "at": "2026-11-23T09:00:00Z",
+                                             "body": "@%s ping" % ME})
+        self.assertEqual(P.evaluate(s)["state"], "waiting-on-us")
+        # an ack also quiets an author-role thread (the human said post nothing on it)
+        a = rev_snap(self.BOT)
+        a["pr"].update(author=ME, reviewers=["dev-example"])
+        a["acked"] = {"PRRT_5": "r0"}
+        self.assertEqual(P.evaluate(a)["state"], "waiting-on-them")
+
+
+class TestAckCli(StateCase):
+    """Issue #265: `fleet pr-loop ack` records threads in the registry; eval, update and sweep read them."""
+
+    def test_ack_then_eval_and_update_read_it(self):
+        P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-us",
+                    "next": "x"})
+        snap = rev_snap({"author": "other-example", "body": "@%s thoughts?" % ME})
+        path = os.path.join(self.state, "SNAP.json")
+        with open(path, "w") as f:
+            json.dump(snap, f)
+        r = self.fleet("eval", path)
+        self.assertIn("state=waiting-on-us", r.stdout)  # control: before the ack
+        r = self.fleet("ack", "acme/widget#12", path, "PRRT_5", FLEET_ROLE="worker")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("PRRT_5", r.stdout)
+        self.assertEqual(P.load_registry()["loops"]["acme/widget#12"]["acked"], {"PRRT_5": "r0"})
+        r = self.fleet("eval", path)
+        self.assertIn("state=waiting-on-them", r.stdout, r.stdout)
+        self.assertIn("thread-acked", r.stdout)
+        r = self.fleet("update", "acme/widget#12", path, FLEET_ROLE="worker")
+        self.assertIn("state=waiting-on-them", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(P.load_registry()["loops"]["acme/widget#12"]["state"], "waiting-on-them")
+
+    def test_ack_with_call_records_a_human_decline(self):  # issue #276
+        P.put_loop({"key": "acme/widget#12", "as": "author", "lane": "prl-widget-12", "state": "waiting-on-us",
+                    "next": "x"})
+        snap = rev_snap({"author": "review-bot[bot]", "body": "nit: rename this"})
+        snap["pr"].update(author=ME, reviewers=["dev-example"])
+        path = os.path.join(self.state, "SNAP.json")
+        with open(path, "w") as f:
+            json.dump(snap, f)
+        self.assertIn("state=waiting-on-us", self.fleet("eval", path).stdout)  # control: the bot thread is pending
+        r = self.fleet("ack", "acme/widget#12", path, "PRRT_5", "--call", "Q7", FLEET_ROLE="worker")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("declined by human (Q7)", r.stdout)
+        self.assertEqual(P.load_registry()["loops"]["acme/widget#12"]["acked"], {"PRRT_5": {"at": "r0", "call": "Q7"}})
+        r = self.fleet("eval", path)
+        self.assertIn("state=waiting-on-them", r.stdout, r.stdout)
+        self.assertIn("declined by human (Q7)", r.stdout)
+        # a new comment raises it again
+        snap["threads"][-1]["comments"].append({"id": "r9", "author": "review-bot[bot]", "at": "2026-11-23T09:00:00Z",
+                                                "body": "still open"})
+        with open(path, "w") as f:
+            json.dump(snap, f)
+        self.assertIn("state=waiting-on-us", self.fleet("eval", path).stdout)
+
+    def test_ack_refuses_an_unknown_thread_or_loop(self):
+        P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-us",
+                    "next": "x"})
+        path = os.path.join(self.state, "SNAP.json")
+        with open(path, "w") as f:
+            json.dump(rev_snap(self.__class__.OTHER), f)
+        r = self.fleet("ack", "acme/widget#12", path, "PRRT_nope")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("PRRT_nope", r.stderr)
+        r = self.fleet("ack", "acme/widget#99", path, "PRRT_5")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("acked", P.load_registry()["loops"]["acme/widget#12"])
+
+    OTHER = {"author": "other-example", "body": "hi"}
 
 
 class TestRegistryAndCli(StateCase):
@@ -459,6 +589,17 @@ class TestRegistryAndCli(StateCase):
         for word in ("fleet pr-loop eval", "fleet pr-loop update", "decision_open", "waiting-on-us", "pr-loop wake"):
             self.assertIn(word, text)
         self.assertIn("never", " ".join(g["mustNot"]).lower())
+
+    def test_reviewer_bot_thread_replies_are_one_call_per_pr(self):
+        """A reviewer loop puts every review-bot thread reply in ONE call per PR: a table of the threads with a rec
+        each and an `a: take every rec` option. An author loop keeps one call per post."""
+        rev = json.dumps(P.goal_doc("acme/widget#12", "reviewer", "prl-widget-12"))
+        for word in ("ONE DECIDE call per PR", "table", "take every rec", "fleet pr-loop ack"):
+            self.assertIn(word, rev)
+        self.assertNotIn("never batch several posts into one DECIDE call,", rev)
+        auth = json.dumps(P.goal_doc("acme/widget#12", "author", "prl-widget-12"))
+        self.assertNotIn("take every rec", auth)  # control
+        self.assertIn("never batch several posts into one DECIDE call", auth)
 
 
 def write_exe(path, text):
