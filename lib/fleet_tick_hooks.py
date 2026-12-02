@@ -166,6 +166,15 @@ def _src_word(src):
     return "cost mode" if src == "cost-mode" else "roles.toml"
 
 
+def _desks_off():
+    try:
+        with open(os.path.join(_state(), "desks-off.json")) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _cron_wakes(lanes, settings, now, wake, emit):
     frm = os.environ.get("FLEET_NAME") or "fleet-tick"
     for f in lanes:
@@ -198,7 +207,8 @@ def _expiry_wake(lanes, settings, now, wake, emit):
     # a live AUTH first; else a parked one, which the mesh send reopens (deliver -> reopen --for-message). A stopped
     # AUTH (live row, pane gone) is left alone, as the cron wakes leave it.
     auth = ([f for f in lanes if f.get("role") == "auth" and f.get("status") == "live" and f.get("paneAlive")]
-            + [f for f in lanes if f.get("role") == "auth" and f.get("status") == "parked"])
+            + [f for f in lanes if f.get("role") == "auth" and f.get("status") == "parked"
+               and str(f.get("name") or "").upper() not in _desks_off()])  # issue #268: an off AUTH stays off
     if not auth:
         return
     v, src = fleet_roles.resolve("wake", "auth", settings=settings)

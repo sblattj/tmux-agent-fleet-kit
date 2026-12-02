@@ -1,0 +1,275 @@
+"""fleet desks off|on (issue #268): turn one standing desk off until it is turned back on.
+
+  fleet desks off DESK [--why TEXT] [--yes] [--no-compact]   record DESK off, then park it (its session id is kept)
+  fleet desks on DESK [--no-proof]                           clear the record and bring DESK back on its own session,
+                                                             into its own window and place, then point it at its inbox
+  fleet desks off-list [--json]                              the desks that are off now
+  python3 lib/fleet_desks_off.py is-off DESK                 exit 0 when DESK is off, 1 when not
+  python3 lib/fleet_desks_off.py describe DESK               `off since HH:MM (by X): ...`, exit 1 when not off
+
+DESK is one of ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX (any case). ROUTE and DECIDE are the switchboard
+(ROUTE runs the tick, DECIDE is where answers are typed), so turning either off needs --yes. Only ROUTE or the human
+may flip a desk (bin/fleet role guard).
+
+While a desk is off: `fleet desks up` (any flags, --resume too) leaves it down with `<D> off (fleet desks off): fleet
+desks on <D> brings it back`; `fleet desks status` says `off since HH:MM`; `fleet tick` leaves it out of `WARN desks
+down`; the restore plan skips it; `fleet reopen <D>` refuses it and names `fleet desks on`; and a message to it is
+written to its inbox and queued, with no reopen and no wake (lib/fleet_mesh.py deliver).
+
+State: $FLEET_STATE/desks-off.json {"WATCH": {"since", "by", "why"}}, written before the desk goes down. A missing or
+unreadable file means every desk is on. Every flip appends {"kind": "desks-off", "at", "by", "desk", "on", "why",
+"text"} to decisions-log.jsonl. --by NAME (internal: `fleet night` passes night) sets who the record says turned it off.
+"""
+import datetime
+import json
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX")
+SWITCHBOARD = ("ROUTE", "DECIDE")
+RUN_TIMEOUT = 600
+
+
+def state_dir():
+    s = os.environ.get("FLEET_STATE")
+    if s:
+        return s
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "fleet")
+
+
+def path():
+    return os.path.join(state_dir(), "desks-off.json")
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read():
+    try:
+        with open(path()) as f:
+            d = json.load(f)
+        return {k: v for k, v in d.items() if k in DESKS and isinstance(v, dict)} if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write(d):
+    os.makedirs(state_dir(), exist_ok=True)
+    tmp = path() + ".tmp.%d" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path())
+
+
+def is_off(desk):
+    return str(desk or "").upper() in read()
+
+
+def entry(desk):
+    return read().get(str(desk or "").upper())
+
+
+def clock(iso):
+    try:
+        t = datetime.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).astimezone()
+    except (TypeError, ValueError):
+        return "?"
+    today = datetime.datetime.now().astimezone().date()
+    return t.strftime("%H:%M") if t.date() == today else t.strftime("%m-%d %H:%M")
+
+
+def describe(d, e):
+    return "off since %s (by %s%s): fleet desks on %s brings it back" % (
+        clock(e.get("since")), e.get("by") or "?", (", " + e["why"]) if e.get("why") else "", d)
+
+
+def _log(row):
+    try:
+        with open(os.path.join(state_dir(), "decisions-log.jsonl"), "a") as f:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def _roster():
+    try:
+        with open(os.path.join(state_dir(), "roster.json")) as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _fleet(args, extra_env=None):
+    """Run this kit's own bin/fleet (never FLEET_BIN: that is the launch hook tests replace). FLEET_ROLE is cleared:
+    the caller already passed the role guard."""
+    env = dict(os.environ)
+    env["FLEET_ROLE"] = ""
+    env["FLEET_STATE"] = state_dir()
+    env.update(extra_env or {})
+    try:
+        p = subprocess.run([os.path.join(ROOT, "bin", "fleet")] + args, env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True, timeout=RUN_TIMEOUT)
+        return p.returncode, p.stdout.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "timed out after %ds" % RUN_TIMEOUT
+
+
+def _unread(name):
+    sys.path.insert(0, HERE)
+    try:
+        import fleet_mesh
+        return int(fleet_mesh.unread_count(name))
+    except Exception:
+        return 0
+
+
+def _desk(a):
+    d = str(a or "").upper()
+    if d not in DESKS:
+        raise SystemExit("FAIL unknown desk %s (desks: %s)" % (a, " ".join(DESKS)))
+    return d
+
+
+def off(desk, why=None, yes=False, compact=True, by=None):
+    """Record desk off, then park it. Returns (rc, lines)."""
+    d = _desk(desk)
+    by = by or os.environ.get("FLEET_NAME") or "human"
+    cur = read()
+    if d in cur:
+        e = cur[d]
+        return 0, ["OK %s already off since %s (by %s): fleet desks on %s brings it back" % (
+            d, clock(e.get("since")), e.get("by") or "?", d)]
+    if d in SWITCHBOARD and not yes:
+        return 1, ["FAIL %s is the switchboard (%s): pass --yes to turn it off anyway" % (
+            d, "ROUTE runs the tick and routes every lane" if d == "ROUTE" else "DECIDE is where answers are typed")]
+    at = now_iso()
+    cur[d] = {"since": at, "by": by, "why": why or None}
+    write(cur)  # first, so nothing (desks up, a message, tick) brings it back while it goes down
+    lines = []
+    row = _roster().get(d)
+    if isinstance(row, dict) and row.get("status") not in ("parked", "archived"):
+        rc, out = _fleet(["park", d] + ([] if compact else ["--no-compact"]))
+        if rc != 0:
+            cur = read()
+            cur.pop(d, None)
+            write(cur)
+            return 1, ["FAIL %s not turned off: fleet park %s failed (rc=%d): %s" % (d, d, rc, out)]
+        lines += [ln for ln in out.splitlines() if ln.strip()]
+    elif not isinstance(row, dict):
+        lines.append("%s was never launched; it stays down" % d)
+    text = "%s off%s" % (d, (": " + why) if why else "")
+    _log({"kind": "desks-off", "at": at, "by": by, "desk": d, "on": False, "why": why or None, "text": text})
+    lines.append("OK %s off%s: fleet desks on %s brings it back" % (d, (" (%s)" % why) if why else "", d))
+    return 0, lines
+
+
+def on(desk, noproof=False, by=None):
+    d = _desk(desk)
+    by = by or os.environ.get("FLEET_NAME") or "human"
+    cur = read()
+    if d not in cur:
+        return 0, ["OK %s is not off: nothing to do" % d]
+    prior = cur.pop(d)
+    write(cur)  # first: fleet reopen refuses a desk that is off
+    lines = []
+    row = _roster().get(d)
+    if isinstance(row, dict):
+        args = ["reopen", d] + (["--no-proof"] if noproof else [])
+        rc, out = _fleet(args, {"FLEET_REOPEN_NO_SPEND_GUARD": "1"})
+        if rc != 0 and "only parked, done or stopped lanes reopen" not in out:
+            cur = read()
+            cur[d] = prior
+            write(cur)
+            return 1, ["FAIL %s still off: fleet reopen %s failed (rc=%d): %s" % (d, d, rc, out)]
+        lines += [ln for ln in out.splitlines() if ln.strip()]
+    else:
+        lines.append("%s was never launched: fleet desks up --only %s starts it" % (d, d))
+    n = _unread(d)
+    if n and isinstance(row, dict):
+        sys.path.insert(0, HERE)
+        try:
+            import fleet_mesh
+            fleet_mesh.deliver("fleet-desks", d, "DESKS-ON: you were off since %s; %d queued message(s) wait in your "
+                                                 "inbox: run peer_inbox" % (clock(prior.get("since")), n))
+        except Exception as ex:  # a failed pointer never undoes the on
+            lines.append("WARN could not point %s at its inbox: %s" % (d, ex))
+    at = now_iso()
+    _log({"kind": "desks-off", "at": at, "by": by, "desk": d, "on": True, "why": None, "text": "%s on" % d})
+    lines.append("OK %s on (resumed its session); %d queued message(s) in its inbox" % (d, n))
+    return 0, lines
+
+
+def main(argv):
+    args = list(argv)
+    if not args or args[0] in ("-h", "--help", "help"):
+        sys.stdout.write(__doc__)
+        return 0
+    cmd = args.pop(0)
+    if cmd == "is-off":
+        return 0 if args and is_off(args[0]) else 1
+    if cmd == "describe":  # one desk's status text for `fleet desks status`; exit 1 when it is not off
+        e = entry(args[0]) if args else None
+        if not e:
+            return 1
+        print(describe(args[0].upper(), e))
+        return 0
+    if cmd in ("off-list", "ls"):
+        cur = read()
+        if "--json" in args:
+            print(json.dumps(cur, indent=1, sort_keys=True))
+        else:
+            for d in DESKS:
+                if d in cur:
+                    print("%-7s %s" % (d, describe(d, cur[d])))
+            if not cur:
+                print("no desk is off")
+        return 0
+    desk, why, yes, compact, noproof, by = None, None, False, True, False, None
+    while args:
+        a = args.pop(0)
+        if a == "--why" and args:
+            why = args.pop(0)
+        elif a == "--by" and args:
+            by = args.pop(0)
+        elif a == "--yes":
+            yes = True
+        elif a == "--no-compact":
+            compact = False
+        elif a == "--no-proof":
+            noproof = True
+        elif a.startswith("-"):
+            print("FAIL unknown flag %s" % a)
+            return 2
+        elif desk is None:
+            desk = a
+        else:
+            print("FAIL one desk at a time")
+            return 2
+    if not desk:
+        print("usage: fleet desks off DESK [--why TEXT] [--yes] [--no-compact] | fleet desks on DESK [--no-proof]")
+        return 2
+    try:
+        if cmd == "off":
+            rc, lines = off(desk, why=why, yes=yes, compact=compact, by=by)
+        elif cmd == "on":
+            rc, lines = on(desk, noproof=noproof, by=by)
+        else:
+            print("FAIL unknown command %s (off, on, off-list, is-off)" % cmd)
+            return 2
+    except SystemExit as e:
+        print(e)
+        return 1
+    for ln in lines:
+        print(ln)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

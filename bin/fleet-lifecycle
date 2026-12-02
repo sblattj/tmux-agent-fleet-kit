@@ -12,9 +12,12 @@
 #                                     before the pane goes, NAME's running side runs are killed (status=killed), or
 #                                     with --keep-sides left alive as status=orphan; a lane that owns a pr-loop
 #                                     whose PR waits on us ($FLEET_STATE/pr-loops.json, issue #115) is refused
-#                                     unless --force (restore passes it: its park is followed by a reopen)
+#                                     unless --force (restore passes it: its park is followed by a reopen);
+#                                     --night (fleet night, #269) implies --force and stamps roster nightParked:true;
+#                                     a desk turned off with fleet desks off (#268) parks even when it is standing
 #   fleet reopen NAME [--fresh] [--yes] [--no-proof]   parked/done lane back: resume the same id, or --fresh from
 #                                     handoff/NAME.md; --no-proof is passed to fleet launch (tests with stub CLIs).
+#                                     A desk that is off is refused: fleet desks on NAME brings it back (#268).
 #                                     The roster model is kept only for a lane launched with --model (modelSource flag,
 #                                     or a row from before modelSource whose model differs from the mode-off lookup);
 #                                     otherwise fleet launch resolves it again, so roles.toml and the cost mode apply
@@ -137,6 +140,9 @@ poll() { # "<shell command>" seconds [step]: run it every step seconds (default 
 }
 
 has_lane() { [ -s "$ROSTER" ] && jq -e --arg n "$1" 'has($n)' "$ROSTER" >/dev/null 2>&1; }
+desk_is_off() { # name -> 0 when `fleet desks off` turned this desk off (issue #268, $FLEET_STATE/desks-off.json)
+  [ -s "$STATE/desks-off.json" ] && jq -e --arg d "$1" 'has($d)' "$STATE/desks-off.json" >/dev/null 2>&1
+}
 
 role_guard() { # verb
   if [ -n "${FLEET_ROLE:-}" ] && [ "$FLEET_ROLE" != route ]; then die "role $FLEET_ROLE can't $1"; fi
@@ -650,6 +656,16 @@ def roles_file_desks():
         return None
 
 
+def desk_off(name):
+    """Issue #268: the desk is off (fleet desks off) until fleet desks on: desks up, restore and tick leave it down."""
+    try:
+        with open(os.path.join(STATE, "desks-off.json")) as f:
+            d = json.load(f)
+        return isinstance(d, dict) and str(name or "").upper() in d
+    except (OSError, ValueError):
+        return False
+
+
 def desk_parked_by_design(e):
     """Issue #143/#147: a desk row that is parked (roster status parked) on purpose, so a message reopens it. The
     roster's idleParked stamp decides (fleet park writes true for an idle-parkable desk, launch and reopen write
@@ -816,7 +832,7 @@ def desks_line(r):
         for d in desks:
             e = r.get(d) if isinstance(r.get(d), dict) else None
             # issue #143: a desk roles.toml leaves out of desks, or one idle-parked by roles.toml idle_park, is down on purpose
-            if (fdesks is not None and d not in fdesks) or desk_parked_by_design(e):
+            if (fdesks is not None and d not in fdesks) or desk_off(d) or desk_parked_by_design(e):
                 continue
             pane = (e or {}).get("pane") or ""
             if not pane or (e or {}).get("status") in ("parked", "done"):
@@ -1430,6 +1446,8 @@ def cmd_restoreplan(args):
                 action, why = "skip", "desk live"
             elif fdesks is not None and name.upper() not in fdesks:  # issue #143: the file runs fewer desks
                 action, why = "skip", "not in roles.toml desks"
+            elif desk_off(name):  # issue #268: off until fleet desks on
+                action, why = "skip", "desk off (fleet desks off); fleet desks on %s brings it back" % name
             elif desk_parked_by_design(e):  # issue #143: desks up leaves it parked too
                 action, why = "skip", "desk parked (%s); a message reopens it" % idle_park_label(role)
             else:
@@ -1495,10 +1513,11 @@ cmd_handoff() {
 }
 
 cmd_park() {
-  local name= compact=1 keep= force=0 v prl pane cli pid panepid clipid= facts gs last res args before after= cjson=null
+  local name= compact=1 keep= force=0 night=false v prl pane cli pid panepid clipid= facts gs last res args before after= cjson=null
   while [ $# -gt 0 ]; do
     case $1 in
       --no-compact) compact=0; shift ;;
+      --night) night=true; force=1; shift ;;  # issue #269: fleet night parks an idle pr-loop lane and stamps nightParked
       --keep-sides) keep=--keep-sides; shift ;;
       --force) force=1; shift ;;
       -*) die "unknown flag $1" ;;
@@ -1509,14 +1528,15 @@ cmd_park() {
   role_guard park
   need jq; need python3
   has_lane "$name" || die "no lane named $name in the roster"
-  case $(roster_get "$name" role) in  # standing desks are never parked (fleet-rules) unless roles.toml sets idle_park for the role (#143)
+  if desk_is_off "$name"; then :  # issue #268: fleet desks off parks any desk it turned off
+  else case $(roster_get "$name" role) in  # standing desks are never parked (fleet-rules) unless roles.toml sets idle_park for the role (#143)
     route|decide|listen) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name" ;;
     watch|learn|auth|browse|outbox)
       v=$(python3 "$HERE/../lib/fleet_roles.py" get idle_park "$(roster_get "$name" role)" 2>/dev/null || true)
       case $v in
-        ''|off) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name (set idle_park in roles.toml to let it idle-park)" ;;
+        ''|off) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name (set idle_park in roles.toml to let it idle-park); fleet desks off $name turns it off until fleet desks on" ;;
       esac ;;
-  esac
+  esac; fi
   case $(roster_get "$name" status) in parked|archived) echo "OK $name already $(roster_get "$name" status)"; return 0 ;; esac
   if [ "$force" = 0 ]; then  # issue #115: a loop lane is not parked while its PR waits on us
     prl=$(python3 "$HERE/../lib/fleet_pr_loop.py" lane-state "$name" 2>/dev/null || true)
@@ -1567,7 +1587,8 @@ cmd_park() {
   local idp=false
   case $(roster_get "$name" role) in watch|learn|auth|browse|outbox) idp=true ;; esac
   roster_merge "$name" "$(jq -n --arg at "$(now)" --arg r "$res" --arg gs "$gs" --argjson last "${last:-0}" --argjson c "$cjson" --argjson idp "$idp" \
-    '{status:"parked",parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end)')"
+    --argjson night "$night" \
+    '{status:"parked",parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
   flog "$name parked pane=$pane goal=$gs"
   echo "OK parked $name goal=$gs resume=${res:-none}"
   # issue #84: a parked lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the park
@@ -1697,6 +1718,7 @@ cmd_reopen() {
   fi
   need jq
   has_lane "$name" || die "no lane named $name in the roster"
+  ! desk_is_off "$name" || die "$name is off (fleet desks off): fleet desks on $name brings it back"  # issue #268
   status=$(roster_get "$name" status)
   # issue #129: fleet stop kills the pane but leaves the row live; a live row whose pane is gone is a stopped lane
   case ${status:-live} in
@@ -1755,8 +1777,8 @@ cmd_reopen() {
   fi
   fb=${FLEET_BIN:-$HERE/fleet}
   [ -n "$dir" ] || die "lane $name has no dir in the roster"
-  local live='{"status":"live","parkedAt":null}'
-  case $role in route|decide|watch|learn|auth|browse|listen|outbox) live='{"status":"live","parkedAt":null,"idleParked":false}' ;; esac
+  local live='{"status":"live","parkedAt":null,"nightParked":false}'  # issue #269: a reopen ends a night park
+  case $role in route|decide|watch|learn|auth|browse|listen|outbox) live='{"status":"live","parkedAt":null,"idleParked":false,"nightParked":false}' ;; esac
   if reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb"; then
     roster_merge "$name" "$live"
     flog "$name reopened fresh=$fresh (fleet desks up, its desk window)"

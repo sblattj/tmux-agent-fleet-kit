@@ -79,6 +79,8 @@ wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry
                        lib/fleet_tick_hooks.py)
 register-renew.json    {"at": ISO, "rc": N} of the last roles.toml register_renew run; output in logs/register-renew.log
 cost-mode.json         {"on", "since", "by", "parts", "autoPrior"} of `fleet cost-mode` (issues #147, #267); cost-spend.json caches the spend source 60 s
+desks-off.json         {"<DESK>": {"since", "by", "why"}} of `fleet desks off` (issue #268): no file or no key = the desk is on
+night.json             {"on", "since", "by", "desks", "lanes", "autoPrior", "offAt", "offBy", "left"} of `fleet night` (issue #269)
 auto.json              {"watch"|"learn"|"listen": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
                        entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
 watch/suggested.json   {"at", "windowDays", "cap", "default", "accounts": {LOGIN: {"private", "restricted", "repos": [{"repo",
@@ -1088,7 +1090,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `off` calls `fleet_auto.restore_entry(desk, prior)` for each desk whose entry is still `by: cost-mode`; an entry
   changed by hand meanwhile is kept (`WATCH auto kept: ...`).
 - New roles.toml top-level keys: `cost_worker_top_model_min_complexity` (int 1..10, kit 4), `cost_fresh_context_tokens`
-  (int >= 1000, kit 120000), `cost_cap` (number > 0), `cost_source` (command).
+  (int >= 1000, kit 120000), `cost_cap` (number > 0), `cost_source` (command). Night mode (issue #269, below) adds
+  `night_desks` (list of desks, never ROUTE DECIDE AUTH; kit WATCH LEARN LISTEN OUTBOX) and `night_lane_idle` (D, kit 15m).
 - Spend: `sh -c cost_source`, 10 s bound (`$FLEET_COST_SOURCE_TIMEOUT`), line 1 a number, then `<lane> <number>`
   lines; cached 60 s in `$FLEET_STATE/cost-spend.json`. `guard` writes only to stderr: nothing under 80%, `WARN spend N
   of cap M today (P%, cost mode)` from 80%, `FAIL spend N of cap M today (cost mode): pass --yes to launch anyway`
@@ -1112,6 +1115,34 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   WATCH's scheduled suggested-repo refresh and its repo call skip only with the `auto` part (`auto_part_on()`).
 - `fleet ls` prints `cost mode: on (since HH:MM by NAME), parts P...[, spend P% of cap | , spend unknown]` after the lanes while on (`MM-DD HH:MM` when not today).
 
+
+### Desks off (lib/fleet_desks_off.py, issue #268)
+- `fleet desks off DESK [--why TEXT] [--yes] [--no-compact]`, `fleet desks on DESK [--no-proof]`, `fleet desks off-list
+  [--json]` (any role); off and on are ROUTE or the human only. The Python CLI adds `is-off DESK` and `describe DESK`.
+- off writes `desks-off.json` first, then parks the desk with the lifecycle park (cmd_park lets any desk park while it
+  is off, ROUTE and DECIDE included; those two need `--yes`). A failed park removes the record. on removes the
+  record, then runs `fleet reopen DESK` (FLEET_REOPEN_NO_SPEND_GUARD=1; its own window and place via desks up --reopen
+  --resume), then sends one `DESKS-ON` pointer when its inbox has unread lines. Both log `{"kind": "desks-off", "desk",
+  "on"}`.
+- While off: desks up (`idle_parked`/`parked_msg`) prints `<D> off (fleet desks off): fleet desks on <D> brings it
+  back` and launches nothing for it, `--resume` included; desks status prints `off since HH:MM (by X): ...`; tick's
+  `WARN desks down` and the restore plan skip it (`desk_off()` in fleet-lifecycle); `fleet reopen` refuses it; the
+  tick expiry wake skips an off AUTH; `fleet_mesh.deliver` writes the inbox line and returns `delivered F -> D (inbox
+  written; D is off (fleet desks off): queued, no reopen; ...)` with no reopen and no wake (`hold_reason`).
+
+### Night mode (lib/fleet_night.py, issue #269)
+- `fleet night on [--desks D,D] [--dry-run] [--no-compact] | off [--no-proof] | status [--json]`; `status` and
+  `ls-line` any role, on/off ROUTE or the human. roles.toml top-level `night_desks` (list, never ROUTE DECIDE AUTH;
+  kit WATCH LEARN LISTEN OUTBOX) and `night_lane_idle` (D, kit 15m).
+- on: plan from `fleet tick --json --no-hooks` (FLEET_NOW passes through): each night desk with a live pane goes off
+  through `fleet_desks_off.off(by="night")`; each lane owning a pr-loop that is not done, live, `unreadYoung == 0` and
+  quiet for night_lane_idle is parked with the lifecycle park `--night` (implies --force; roster `nightParked: true`).
+  Then auto watch/learn/listen off (`by: night`) after saving `autoPrior`. `night.json` is written before any change.
+- While on: `fleet_mesh.hold_reason` holds a message to a `nightParked` parked lane (`... held for the night, no
+  reopen ...`). `fleet ls` prints `night mode: on since HH:MM (desks off: ...; lanes parked: ...)`.
+- off: `fleet desks on` for each recorded desk whose desks-off entry is still `by: night`; `fleet reopen` for each
+  recorded lane still parked with `nightParked: true` (a reopen merge sets it false); auto entries still `by: night`
+  are restored from autoPrior. Models are never written. Both flips log `{"kind": "night", "on", ...}`.
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`
   (`active|stopped|achieved|none`, read from the lane's CLI at park time; `mode` stays the launch mode and is kept
