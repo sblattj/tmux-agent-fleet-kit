@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.49.1 (2026-12-01)
+
+### Fixed
+
+- A proof launch of a stub CLI that is a bash script no longer FAILs the env check on macOS. `ps e` shows no environment for Apple platform binaries such as `/bin/bash`, so the stub's env looked empty and the launcher printed `env check failed: CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`, a false FAIL that hid real ones. When no env is visible and the process is still a shell (bash, sh, zsh, dash, ksh) a second later, the launcher prints `SKIP env check of NAME: env not readable for script process (bash, pid N); the argv checks passed` (also in `fleet.log`); the argv checks still run. Any other process whose env is hidden FAILs `env-unreadable`, and a readable wrong env FAILs as before. No desk needs a restart for the fix.
+
+### Changed
+
+- `fleet desks restart` keeps its pre-stop name-holder check (#180) under `--no-proof`, unlike `fleet launch`, which skips its own name check there; `--help` and the README now say so.
+
 ## v0.49.0 (2026-12-01)
 
 ### Added
