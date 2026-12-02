@@ -561,14 +561,16 @@ def input_state(screen, cx, cy):
     return "empty", "empty prompt"
 
 
-def input_text(screen, cy, every=False):
+def input_text(screen, cy, every=False, span=None):
     """The solid (non-placeholder) text of the input box holding the cursor row, prompt glyph dropped; or None.
-    every=True keeps placeholder-styled cells too: Claude Code draws a typed slash command (`/compact`) in colour."""
+    every=True keeps placeholder-styled cells too: Claude Code draws a typed slash command (`/compact`) in colour.
+    span: how many rows the box may run (default: the prompt within 9 rows above the cursor, 12 rows read); the
+    goal re-arm (#259) reads a /goal that wraps over more rows than that."""
     lines = screen.split("\n")
     if not 0 <= cy < len(lines):
         return None
     top = None
-    for r in range(cy, max(-1, cy - 9), -1):
+    for r in range(cy, max(-1, cy - (span or 9)), -1):
         t = _plain(screen_cells(lines[r])).strip()
         if t[:1] in PROMPT_GLYPHS:
             top = r
@@ -578,7 +580,7 @@ def input_text(screen, cy, every=False):
     if top is None:
         return None
     out = []
-    for r in range(top, min(len(lines), top + 12)):
+    for r in range(top, min(len(lines), top + (span or 12))):
         cells = screen_cells(lines[r])
         t = _plain(cells)
         if r > top and (not t.strip() or _is_rule(t)):
@@ -610,6 +612,46 @@ def _tmux_out(*args):
     except (subprocess.TimeoutExpired, OSError):
         return None
     return p.stdout if p.returncode == 0 else None
+
+
+# errors a retry can't fix: tm_new_pane in lib/fleet_tmux_pane.sh returns at once on the same ones (#225)
+_PANE_PERMANENT = ("duplicate session", "can't find")
+
+
+def pane_retry():
+    """FLEET_PANE_RETRY in seconds (default 30): how long a pane tmux fails to fork is retried (issue #190)."""
+    try:
+        return max(0.0, float(os.environ.get("FLEET_PANE_RETRY") or 30))
+    except ValueError:
+        return 30.0
+
+
+def tmux_new_pane(*args, retry=None):
+    """Run tmux new-window|split-window|new-session args (with -P) and return (pane_output, None) or (None, error).
+    Issue #190's bound for Python callers (twin of tm_new_pane in lib/fleet_tmux_pane.sh): under load the machine's
+    pty pool can run dry for a moment and tmux then fails with "fork failed: Device not configured" or "create pty
+    failed". A failed call is retried with backoff (0.2, 0.5, 1, then 2 s) until `retry` seconds have passed (default
+    FLEET_PANE_RETRY, 30). A taken index, an existing session, a missing target and a 15 s timeout (the pane may exist)
+    are never retried. Only a nonzero exit counts as a failure: exit 0 with no output is returned as is."""
+    end = time.time() + (pane_retry() if retry is None else retry)
+    delay = 0.2
+    while True:
+        try:
+            p = subprocess.run(_tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+                               universal_newlines=True)
+        except subprocess.TimeoutExpired:
+            return None, "tmux timed out after 15s"
+        except OSError as e:
+            return None, str(e)
+        if p.returncode == 0:
+            return p.stdout, None
+        err = " ".join((p.stderr or "").split()) or "tmux exit %d" % p.returncode
+        if (" in use" in err and "index " in err) or any(k in err for k in _PANE_PERMANENT):
+            return None, err
+        if time.time() + delay > end:
+            return None, err
+        time.sleep(delay)
+        delay = {0.2: 0.5, 0.5: 1.0}.get(delay, 2.0)
 
 
 def _read_screen(pane):
@@ -825,17 +867,17 @@ def _squash(text):
     return "".join((text or "").split())
 
 
-def _box(pane, want):
+def _box(pane, want, span=None):
     """(text, screen, cy): what the input box at the cursor holds, or Nones when tmux can't read the pane.
     Solid text wins; placeholder-styled cells count only when they read as our own text (Claude draws a typed
     `/compact` in colour), so a dim `Try "..."` placeholder reads as an empty box."""
     s = _read_screen(pane)
     if not s or s[0] is None:
         return None, None, None
-    solid = input_text(s[0], s[2])
+    solid = input_text(s[0], s[2], span=span)
     if _squash(solid):
         return solid, s[0], s[2]
-    every = input_text(s[0], s[2], every=True)
+    every = input_text(s[0], s[2], every=True, span=span)
     return (every if _ours(every, want) else ""), s[0], s[2]
 
 
@@ -861,11 +903,11 @@ def _deliver_text(pane, note, paste):
     return _run(_tmux_argv("paste-buffer", "-p", "-d", "-b", buf, "-t", pane))
 
 
-def _clear_ours(pane, want):
+def _clear_ours(pane, want, span=None):
     """Delete a fragment of our own text from the box (C-a C-k in INSERT or a non-vim box; `0 D` in vim NORMAL).
     True once the box reads empty; never touches a box holding anything we did not type."""
     for _ in range(3):
-        text, screen, cy = _box(pane, want)
+        text, screen, cy = _box(pane, want, span)
         if text is None:
             return False
         if not _squash(text):
@@ -876,7 +918,7 @@ def _clear_ours(pane, want):
             _run(_tmux_argv("send-keys", "-t", pane, k))
         end = time.time() + 1.0
         while time.time() < end:
-            text, _, _ = _box(pane, want)
+            text, _, _ = _box(pane, want, span)
             if text is not None and not _squash(text):
                 return True
             time.sleep(0.05)
@@ -1398,7 +1440,7 @@ def reopen(to):
     return True, "ok"
 
 
-def deliver(frm, to, text, native_ok=False):
+def deliver(frm, to, text, native_ok=False, record_only=False):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
     native_ok (or an MCP tools/call in progress: peer_send, decision_open, decision_answer): the result goes back to
@@ -1406,7 +1448,9 @@ def deliver(frm, to, text, native_ok=False):
     target (native_route). CLI sends and the WATCH, probe and DECISIONS engines never do.
 
     A parked or done target, or a stopped one (live row, pane gone, issue #131), is reopened first
-    (`fleet reopen <to>`), then woken as usual. A retired desk name
+    (`fleet reopen <to>`), then woken as usual. record_only (issue #244: a refresh or revise note the lane need not
+    act on) to a parked, done or stopped lane writes the inbox line and stops, with no reopen and no wake; the lane
+    reads it when it next opens. A retired desk name
     (RETIRED_DESKS) is delivered to its successor unless a roster lane still has that name."""
     _check_name(to)
     mapped = live_name(to)
@@ -1423,6 +1467,8 @@ def deliver(frm, to, text, native_ok=False):
     if native:
         rec["native"] = "pending"
     _append_line(_inbox_path(to), json.dumps(rec))
+    if frm != to:
+        maybe_rearm(frm, to, text, entry, record_only)  # issue #259: a message that can unblock a GOAL WAIT re-arms
     if no_type(entry) and frm != to:  # issue #119: ROUTE hears when this ask sits unread past the limit
         spawn_unread_watch(to)
     if native:
@@ -1443,6 +1489,11 @@ def deliver(frm, to, text, native_ok=False):
         return "queued (no live lane): %s -> %s" % (frm, to)
     prefix = ""
     if entry.get("status") in ("parked", "done") or is_stopped:
+        if record_only:
+            why = "stopped" if is_stopped else entry.get("status")
+            log("deliver %s -> %s record-only, %s: not reopened" % (frm, to, why))
+            return "delivered %s -> %s (inbox written; %s is %s, not reopened for a record-only note)" % (
+                frm, to, to, why)
         r_ok, r_detail = reopen(to)
         log("deliver %s -> %s reopen ok=%s %s" % (frm, to, r_ok, r_detail))
         if not r_ok:
@@ -1452,6 +1503,276 @@ def deliver(frm, to, text, native_ok=False):
     how, ok, detail = wake(frm, to, text, entry)
     log("deliver %s -> %s wake=%s ok=%s %s" % (frm, to, how, ok, detail))
     return wake_result(prefix, frm, to, how, ok, detail)
+
+
+# ---------------------------------------------------------------- goal re-arm (issue #259)
+# The /goal judge has no "wait" verdict: a lane whose goal file shows only open calls left ends its goal with the
+# output of `fleet-goal wait` (GOAL WAIT), which leaves goal-wait/<lane>.json. The next message that can unblock that
+# wait (from ROUTE or DECIDE, or naming one of the waiting call ids; never a record-only note) starts a detached
+# `goal-rearm <lane>`: once the lane's Claude session is idle and its input box empty, it types the lane's /goal back
+# in short chunks (a ~1700-char paste, or one `send-keys -l`, lands as pasted text, never as /goal: PROVEN 2.1.334),
+# then polls the transcript for `Goal set:`. A box holding text is never typed into: the re-arm is skipped, the
+# marker kept for the next message. A failure goes to ROUTE once; nothing retries in a loop.
+
+REARM_CHUNK = 40          # chars per send-keys -l
+REARM_GAP = 0.03          # seconds between chunks (40 chars / 30 ms types as keys, measured 2.1.334)
+REARM_SPAN = 80           # rows a typed /goal may wrap over (4000 chars on a 50-column pane)
+
+
+def goal_wait_path(name):
+    return os.path.join(state_dir(), "goal-wait", "%s.json" % _check_name(name))
+
+
+def read_goal_wait(name):
+    try:
+        with open(goal_wait_path(name)) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def rearm_reason(frm, text, marker):
+    """Why a message from `frm` can unblock this wait, or None (peer chatter: no re-arm)."""
+    if frm in (desk_name(), orch_name()) or frm in RETIRED_DESKS:
+        return "from %s" % frm
+    m = re.match(r"\[answer ([^\]\s]+)\]", text or "")
+    if m:  # a decision answer relayed to its asker (decision_answer, the desk UI), whoever sent it
+        return "answer %s" % m.group(1)
+    hit = [q for q in (marker.get("calls") or []) if isinstance(q, str) and q
+           and re.search(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(q), text or "")]
+    return "names %s" % ",".join(hit) if hit else None
+
+
+def maybe_rearm(frm, to, text, entry, record_only=False):
+    """Called by deliver() after the inbox line is written. Returns a log note, or None when nothing starts."""
+    if record_only or not isinstance(entry, dict) or entry.get("cli") != "claude":
+        return None
+    marker = read_goal_wait(to)
+    if not marker:
+        return None
+    why = rearm_reason(frm, text, marker)
+    if not why:
+        log("goal-rearm %s: message from %s cannot unblock the wait (%s); not re-arming"
+            % (to, frm, ",".join(marker.get("calls") or [])))
+        return None
+    if os.environ.get("FLEET_GOAL_REARM_SPAWN", "1") == "0":
+        log("goal-rearm %s: would start (%s); FLEET_GOAL_REARM_SPAWN=0" % (to, why))
+        return "would re-arm (%s)" % why
+    try:
+        d = os.path.join(state_dir(), "log")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "goal-rearm.log"), "a") as errf:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "goal-rearm", to], stdin=subprocess.DEVNULL,
+                             stdout=errf, stderr=errf, start_new_session=True, close_fds=True)
+    except OSError as e:
+        log("goal-rearm %s: spawn failed: %s" % (to, e))
+        return None
+    log("goal-rearm %s: started (%s)" % (to, why))
+    return "re-arm started (%s)" % why
+
+
+def _claude_home():
+    return os.environ.get("FLEET_CLAUDE_HOME") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def _claude_transcript(sid):
+    if not sid:
+        return None
+    import glob
+    fs = glob.glob(os.path.join(_claude_home(), "projects", "*", sid + ".jsonl"))
+    return fs[0] if fs else None
+
+
+def claude_session_status(sid):
+    """Claude Code's own status for a session (`idle`, `busy`, `shell`, ...) from sessions/*.json, newest; or None."""
+    import glob
+    best, st = -1, None
+    for f in glob.glob(os.path.join(_claude_home(), "sessions", "*.json")):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict) and d.get("sessionId") == sid:
+            t = d.get("statusUpdatedAt") or 0
+            if isinstance(t, (int, float)) and t >= best:
+                best, st = t, d.get("status")
+    return st
+
+
+def transcript_goal(sid):
+    """(state, condition, n_set): state is "active" (a Goal set or a met:false after the last met:true), "ended" (last
+    goal_status met:true, or failed), or "none"; condition is the last judged condition text; n_set counts Goal set rows."""
+    f = _claude_transcript(sid)
+    state, cond, n_set = "none", None, 0
+    if not f:
+        return state, cond, n_set
+    with open(f, errors="replace") as fh:
+        for line in fh:
+            if '"goal_status"' not in line and "Goal set:" not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            att = r.get("attachment") if isinstance(r, dict) else None
+            if isinstance(att, dict) and att.get("type") == "goal_status":
+                if att.get("condition"):
+                    cond = att["condition"]
+                state = "ended" if (att.get("met") is True or att.get("failed")) else "active"
+                continue
+            m = r.get("message") if isinstance(r, dict) else None
+            c = m.get("content") if r.get("type") == "user" and isinstance(m, dict) else None
+            if isinstance(c, str) and c.lstrip().startswith("<local-command-stdout>Goal set:"):
+                state, n_set = "active", n_set + 1
+    return state, cond, n_set
+
+
+def rearm_condition(marker, old_cond):
+    """The /goal line to type: fleet-goal condition on the marker's goal file, keeping the old turn bound."""
+    fg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet-goal")
+    argv = [fg, "condition", marker.get("goal") or ""]
+    if marker.get("reportTo"):
+        argv += ["--report-to", marker["reportTo"]]
+    m = re.search(r"stop after (\d+) turns", old_cond or "")
+    turns = marker.get("turns") or (m and m.group(1))
+    if turns:
+        argv += ["--turns", str(int(turns))]
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    out = p.stdout.strip()
+    if p.returncode != 0 or not out.startswith("/goal "):
+        raise RuntimeError("fleet-goal condition failed: %s" % (out or p.stderr.strip())[-300:])
+    return " ".join(out.split())
+
+
+def _type_chunks(pane, text):
+    for i in range(0, len(text), REARM_CHUNK):
+        ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "-l", text[i:i + REARM_CHUNK]))
+        if not ok:
+            return False, detail
+        time.sleep(_env_float("FLEET_GOAL_REARM_GAP", REARM_GAP))
+    return True, "typed"
+
+
+def _rearm_alert(to, why):
+    log("goal-rearm %s: FAILED: %s" % (to, why))
+    try:
+        deliver("goal-rearm", orch_name(), "GOAL-REARM FAILED %s: %s. The lane's goal is not active; re-arm it by hand "
+                "(fleet goal-rearm %s) once its input box is empty." % (to, why, to))
+    except Exception as e:  # the alert must never raise out of the detached process
+        log("goal-rearm %s: alert to %s failed: %s" % (to, orch_name(), e))
+
+
+def goal_rearm(to, force=False):
+    """Detached: wait for the lane to be idle with an empty box, type its /goal back, confirm Goal set. One per lane."""
+    _check_name(to)
+    os.makedirs(os.path.join(state_dir(), "goal-wait"), exist_ok=True)
+    lf = open(os.path.join(state_dir(), "goal-wait", ".%s.lock" % to), "w")
+    try:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return "skipped: another re-arm for %s is running" % to
+        return _goal_rearm_locked(to, force)
+    finally:
+        lf.close()
+
+
+def _goal_rearm_locked(to, force):
+    marker = read_goal_wait(to)
+    if not marker:
+        return "skipped: no goal-wait marker for %s" % to
+    deadline = time.time() + _env_float("FLEET_GOAL_REARM_WAIT", 1800)
+    poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
+    while True:
+        entry = load_roster().get(to) or {}
+        sid, pane = entry.get("session_id"), entry.get("pane")
+        state, old_cond, n_set = transcript_goal(sid)
+        if state == "active" and not force:
+            os.remove(goal_wait_path(to))
+            log("goal-rearm %s: the goal is already active (the wait was not accepted, or it was re-armed); marker dropped" % to)
+            return "skipped: goal already active; marker dropped"
+        idle = entry.get("status", "live") == "live" and pane and claude_session_status(sid) == "idle"
+        if idle:
+            busy, why = pane_busy(pane)
+            if busy and why == "typed text in the input":
+                log("goal-rearm %s: the input box holds text; not typing, marker kept for the next message" % to)
+                return "skipped: the input box holds text; marker kept"
+            if not busy:
+                break
+        if time.time() > deadline:
+            _rearm_alert(to, "the lane was not idle with an empty prompt within %ds" % int(
+                _env_float("FLEET_GOAL_REARM_WAIT", 1800)))
+            return "failed: not idle before the deadline"
+        time.sleep(poll)
+    try:
+        cond = rearm_condition(marker, old_cond)
+    except Exception as e:
+        _rearm_alert(to, str(e))
+        return "failed: %s" % e
+    with _PaneLock(pane) as got:
+        if not got:
+            return "skipped: another wake is typing into %s; marker kept" % pane
+        busy, why = pane_busy(pane)
+        if busy:
+            log("goal-rearm %s: pane turned busy (%s); marker kept" % (to, why))
+            return "skipped: pane busy (%s); marker kept" % why
+        ok, detail = _type_chunks(pane, cond)
+        want = _squash(cond)
+        # A long /goal wraps over many rows and the top ones may scroll off: it landed when the box holds only our
+        # text and ends with our last chunk (the Goal set row after Enter is the real proof). The TUI draws the last
+        # chunks a moment after send-keys returns, so poll for that (FLEET_GOAL_REARM_LAND seconds).
+        land_by = time.time() + _env_float("FLEET_GOAL_REARM_LAND", 5.0)
+        while True:
+            box, _, _ = _box(pane, want, REARM_SPAN)
+            landed = bool(ok and box and _ours(box, want) and _squash(box).endswith(want[-REARM_CHUNK:]))
+            if landed or not ok or time.time() > land_by:
+                break
+            time.sleep(0.1)
+        if not landed:
+            # clear against the whole typed text, not the read: the box may still be growing as the TUI catches up
+            left = bool(box and _ours(box, want))
+            cleared = _clear_ours(pane, want, REARM_SPAN) if left else True
+            _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (
+                detail, len(_squash(box or "")), len(want), "" if cleared else "; our text is still in the box"))
+            return "failed: typed text did not land"
+        ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
+    end = time.time() + _env_float("FLEET_GOAL_REARM_CONFIRM", 30)
+    while time.time() < end:
+        st, _, n2 = transcript_goal(sid)
+        if n2 > n_set and st == "active":
+            try:
+                cur = read_goal_wait(to)
+                if cur and cur.get("at") == marker.get("at"):
+                    os.remove(goal_wait_path(to))
+            except OSError:
+                pass
+            log("goal-rearm %s: Goal set; re-armed" % to)
+            return "re-armed: Goal set in %s" % to
+        time.sleep(0.5)
+    _rearm_alert(to, "Enter was sent but no Goal set row reached the transcript within %ds"
+                 % int(_env_float("FLEET_GOAL_REARM_CONFIRM", 30)))
+    return "failed: no Goal set"
+
+
+def goal_rearm_now(to, turns=None):
+    """`fleet goal-rearm NAME [--turns N]`: write a marker from the roster's goalFile (a lane on an older condition)
+    and re-arm. The turn bound is N, else the last judged condition's, else fleet-goal's default."""
+    e = load_roster().get(_check_name(to)) or {}
+    g = e.get("goalFile")
+    if not g or not os.path.exists(g):
+        return 2, "no goalFile for %s in the roster" % to
+    try:
+        with open(g) as f:
+            rep = (json.load(f) or {}).get("reportTo") or ""
+    except (OSError, ValueError):
+        rep = ""
+    os.makedirs(os.path.join(state_dir(), "goal-wait"), exist_ok=True)
+    with open(goal_wait_path(to), "w") as f:
+        json.dump({"lane": to, "goal": os.path.abspath(g), "calls": [], "at": now(), "reportTo": rep, "manual": True,
+                   "turns": int(turns) if turns else None}, f)
+    return 0, goal_rearm(to, force=True)
 
 
 def native_route(frm, to, entry, roster):
@@ -1660,10 +1981,30 @@ def append_decision(rec):
     return _with_decisions(go)
 
 
+class NotALane(ValueError):
+    """An MCP sender tool called from a session that is not a fleet lane (issue #260)."""
+
+
 def _sender(args):
+    """The sender of a peer_send / decision_* call: `from` arg, else $FLEET_NAME.
+
+    Over MCP (issue #260) two more rules hold. A call with no sender at all comes from a session outside the fleet
+    (a headless `claude -p` that loaded the plugin with no lane name), and its error never names a way around it: told
+    to "pass `from`", a model invents a lane name and the call lands on the desk. And a sender that is not a lane on a
+    non-empty roster is refused, so no call or message lands from a lane nobody launched. In-process callers (the CLI,
+    `fleet decisions ask` from the human's own shell as "human") keep the plain rule."""
     s = args.get("from") or os.environ.get("FLEET_NAME")
+    if not _MCP_CALL[0]:
+        if not s:
+            raise ValueError("no sender: pass `from` or set FLEET_NAME")
+        return s
     if not s:
-        raise ValueError("no sender: pass `from` or set FLEET_NAME")
+        raise NotALane("refused: this session is not a fleet lane (its fleet server has no lane name), so it can't "
+                       "send messages or open or answer calls; nothing was written. Do not retry under a made-up name")
+    roster = load_roster()
+    if roster and s not in roster and live_name(s, roster) not in roster:
+        raise NotALane("refused: %r is not a lane on the fleet roster, so nothing was written. Do not retry under a "
+                       "made-up name" % s)
     return s
 
 
@@ -2321,7 +2662,7 @@ def t_decision_refresh(args):
         row["id"], by, (": " + note) if note else "", ("; subject " + subject_text(row.get("subject")))
         if row.get("subject") else "", age_suffix(row))
     to = desk_name() if by == row.get("from") else row.get("from")
-    res = deliver(by, to, text) if to and to != by else "no one to tell"
+    res = deliver(by, to, text, record_only=True) if to and to != by else "no one to tell"  # issue #244
     return "refreshed %s%s; %s" % (row["id"], age_suffix(row), res)
 
 
@@ -2413,6 +2754,8 @@ def reports_path():
 
 def t_decision_answer(args):
     side_refuse("answer")
+    if _MCP_CALL[0]:  # issue #260: over MCP only a roster lane answers, as itself (never a `from`, never the desk)
+        _sender({"from": os.environ.get("FLEET_NAME")})
     did, answer = args.get("id"), args.get("answer")
     if not did or not answer:
         raise ValueError("`id` and `answer` are required")
@@ -3016,6 +3359,16 @@ def main(argv):
                 if st:
                     print(unread_line(name, st))
                     alert_unread(name, st)
+        return 0
+    if cmd == "goal-rearm" and len(argv) in (3, 4, 6):  # issue #259: detached re-arm (maybe_rearm); --now = by hand
+        if len(argv) >= 4 and argv[3] == "--now":
+            if len(argv) == 6 and (argv[4] != "--turns" or not argv[5].isdigit()):
+                print("usage: fleet_mesh.py goal-rearm NAME --now [--turns N]")
+                return 2
+            code, text = goal_rearm_now(argv[2], argv[5] if len(argv) == 6 else None)
+            print(text)
+            return code
+        print(goal_rearm(argv[2]))
         return 0
     if cmd == "wake-later" and len(argv) == 3:  # detached deferred waker (spawn_waker)
         print(wake_later(argv[2]))

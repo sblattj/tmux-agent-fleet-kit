@@ -22,7 +22,7 @@ CONTRACT_VERSION = 1
 
 # --- source registry: kind -> module path (lib/ is on sys.path; each module defines one Source subclass) ------------
 SOURCES = {
-    "call": "watch_sources.call",
+    "call": "listen_sources.call",  # issue #230: LISTEN owns the call source
     "command": "watch_sources.command",
     "github": "watch_sources.github",
     "jira": "watch_sources.jira",
@@ -402,7 +402,9 @@ def validate_config(cfg):
     if isinstance(d.get("pollSec"), int) and d["pollSec"] < POLL_FLOOR_SEC:
         errs.append("defaults.pollSec below the %d s floor" % POLL_FLOOR_SEC)
     srcs = cfg.get("sources")
-    if not isinstance(srcs, list) or not srcs:
+    if cfg.get("prSweep") is not None and srcs is None:
+        srcs = []  # issue #206: a WATCH that only sweeps the human's PRs and tickets needs no event source
+    elif not isinstance(srcs, list) or (not srcs and cfg.get("prSweep") is None):
         errs.append("sources must be a non-empty list")
         srcs = []
     names = set()
@@ -482,6 +484,57 @@ def validate_config(cfg):
                     errs.append("probe.ado must be an object {org, project, auth}")
                 else:
                     errs.extend(auth_errors(ado.get("auth"), "probe.ado"))
+    errs.extend(pr_sweep_errors(cfg.get("prSweep")))
+    return errs
+
+
+PR_SWEEP_HOSTS = ("github", "bitbucket", "gitlab")
+PR_SWEEP_TICKETS = ("github", "jira")
+
+
+def pr_sweep_errors(ps):
+    """Errors for the prSweep block (issue #206): {everyMin, hosts: [{kind, name?, api?, auth?, repos?}],
+    tickets: [{kind, name?, api?, auth?, jql?}]}. None = no sweep."""
+    if ps is None:
+        return []
+    if not isinstance(ps, dict):
+        return ["prSweep must be an object"]
+    errs = []
+    if "everyMin" in ps and (isinstance(ps["everyMin"], bool) or not isinstance(ps["everyMin"], int)
+                             or ps["everyMin"] < 1):
+        errs.append("prSweep.everyMin must be an int >= 1")
+    for group, kinds in (("hosts", PR_SWEEP_HOSTS), ("tickets", PR_SWEEP_TICKETS)):
+        items = ps.get(group, [])
+        if not isinstance(items, list):
+            errs.append("prSweep.%s must be a list" % group)
+            continue
+        for i, h in enumerate(items):
+            where = "prSweep.%s[%d]" % (group, i)
+            if not isinstance(h, dict):
+                errs.append("%s is not an object" % where)
+                continue
+            if h.get("kind") not in kinds:
+                errs.append("%s.kind %r is not one of %s" % (where, h.get("kind"), ", ".join(kinds)))
+            if h.get("kind") == "bitbucket" and not (isinstance(h.get("repos"), list) or
+                                                     h.get("repos") in ("accepted", "active")):
+                errs.append("%s.repos must be a list of workspace/repo, or \"accepted\"" % where)
+            if "account" in h and (h.get("kind") != "github" or not isinstance(h["account"], str)
+                                   or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", h["account"])):
+                errs.append("%s.account must be a GitHub login, on a github entry only" % where)
+            if "owners" in h and (h.get("kind") != "github" or not isinstance(h["owners"], list) or not all(
+                    isinstance(o, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", o) for o in h["owners"])):
+                errs.append("%s.owners must be a list of GitHub owners, on a github entry only" % where)
+            if h.get("kind") == "github" and "repos" in h and not (
+                    isinstance(h["repos"], list) and all(isinstance(r, str) and r.count("/") == 1 for r in h["repos"])):
+                errs.append("%s.repos must be a list of owner/repo on a github entry" % where)
+            if h.get("kind") == "jira" and not isinstance(h.get("api"), str):
+                errs.append("%s needs api (https://<site>.atlassian.net)" % where)
+            for key in SECRET_KEYS:
+                if key in h:
+                    errs.append("%s.%s outside an auth block; credentials go in auth as references" % (where, key))
+            errs.extend(auth_errors(h.get("auth"), where))
+    if not ps.get("hosts") and not ps.get("tickets"):
+        errs.append("prSweep needs hosts or tickets")
     return errs
 
 

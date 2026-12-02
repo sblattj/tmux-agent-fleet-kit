@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fleet probe hear: WATCH asks for a probe when a live call names a PR, ticket, build or repo (issue #86), or
+"""fleet probe hear: LISTEN (issue #208; WATCH before it) asks for a probe when a live call names a PR, ticket, build or repo (issue #86), or
 describes a problem (issue #144).
 
   whosaid live follow --agent --cursor-file F | fleet probe hear [--config FILE] [--plain]
@@ -11,7 +11,7 @@ call_ended start and end a call), or any line `fleet listen` parses ({"clock","s
   PROBE-ASK <owner/repo> "<the line>" (<speaker>, <clock>)
 
 DECIDE's `fleet decisions intake` turns it into `fleet probe start <owner/repo> --what "<the line>"`, and the
-probe's report comes back as a yes / no / nuke call. `fleet listen` (the WATCH UI) runs the same filter on its
+probe's report comes back as a yes / no / nuke call. `fleet listen` (the LISTEN UI) runs the same filter on its
 routable lines.
 
 Mentions (a line may name several):
@@ -21,12 +21,12 @@ Mentions (a line may name several):
                 a repo nickname ("widget"); "default" is the repo for a bare "PR 12", "build 3401", "#12"
   An unmapped ticket, or a bare number with no default, is not probed.
 Problems (issue #144): a line that names no target but states a problem (a failure, a timeout, a regression, a
-slowdown, "we don't know why") starts one read-only problem probe through `fleet probe start --problem`: WATCH
-registers the probe row and sends ROUTE one PROBE-REQUEST (the only line WATCH ever sends ROUTE). The probe looks
+slowdown, "we don't know why") starts one read-only problem probe through `fleet probe start --problem`: LISTEN
+registers the probe row and sends ROUTE one PROBE-REQUEST (the only line LISTEN ever sends ROUTE). The probe looks
 for likely causes and fixes across the candidate repos, and its findings come back to DECIDE as a call whose options
 are its solutions, plus no and nuke. The candidates are the repos the human accepted (#181: watch/accepted-repos.json
 plus literal watch.json github repos lists, read at each problem; a private account's repos are left out), narrowed to probe.problemRepos when that is set;
-problemRepos never adds an unaccepted repo and aliases.default adds none. Nothing accepted: not probed, noted. Problem probes stop while `fleet auto status` says WATCH is off (#142), and start only during an active whosaid
+problemRepos never adds an unaccepted repo and aliases.default adds none. Nothing accepted: not probed, noted. Problem probes stop while `fleet auto status` says LISTEN is off (#142), and start only during an active whosaid
 call (#166): between call_started and call_ended on the stream, else while a live transcript ($FLEET_LIVE_GLOB, see
 fleet_live_nudge) is still growing and its meta does not say ended. An explicit call_ended wins; unknown is not live.
 
@@ -295,9 +295,10 @@ def live_call_active(now=None):
 
 def start_problem(text, speaker, clock, statement, candidates, cli="claude"):
     """Register one problem probe (fleet_probe.start_problem) and return the PROBE-REQUEST it sent ROUTE, or raise
-    with why it didn't start (WATCH auto off, nuked, busy)."""
+    with why it didn't start (LISTEN auto off, no live call, nuked, busy)."""
     import fleet_probe
-    pid, res = fleet_probe.start_problem(candidates, statement, text, speaker=speaker, clock=clock, cli=cli)
+    pid, res = fleet_probe.start_problem(candidates, statement, text, speaker=speaker, clock=clock, cli=cli,
+                                           live_checked=True)  # #208: the caller heard it on a live call
     first = (res or "").split("\n")[0]
     if not first.startswith("PROBE-REQUEST"):
         raise ValueError(first[:200] or "not started")
@@ -382,7 +383,7 @@ def main(argv):
         sys.stderr.write("FAIL bad config: %s\n" % e)
         return 1
     L = _load_listen()
-    name = os.environ.get("FLEET_NAME") or "WATCH"
+    name = os.environ.get("FLEET_NAME") or "LISTEN"
     desk = mesh.desk_name()
     aliases = (raw.get("speakerAliases") or {}) if isinstance(raw, dict) else {}
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""fleet-listen: the WATCH UI. A tmux pane that follows a live call or chat and routes what it hears.
+"""fleet-listen: the LISTEN UI (issue #208; the WATCH UI before it). A tmux pane that follows a live call or chat
+and routes what it hears.
 
-Python 3.8+ stdlib only. Contract in INTERFACES.md ("WATCH UI").
+Python 3.8+ stdlib only. Contract in INTERFACES.md ("LISTEN UI").
 
   fleet_listen.py [--source file|stdin|command|replay] [ARG] [--speakers "A,B"] [--config FILE]
                   [--speed N] [--poll SEC] [--title T] [--name NAME] [--page] [--port N]
@@ -9,11 +10,12 @@ Python 3.8+ stdlib only. Contract in INTERFACES.md ("WATCH UI").
 
 A source adapter yields one utterance per line: JSON {"at","speaker","text","final"} (WhisperLive-style
 {"start","end","speaker","text","completed"} and whosaid-style {"clock","name"|"who","text"} also parse)
-or a text line "[hh:mm:ss] Speaker: text". Only final lines are routed:
+or a text line "[hh:mm:ss] Speaker: text". Only final lines are routed, and every one goes to DECIDE (issue #230;
+nothing goes from LISTEN to ROUTE). Inbox lines are batched and each one is a form `fleet decisions intake` takes:
   asks of the human   -> DECIDE via decision_open (quote, speaker, time)
-  action items        -> ROUTE via the mesh inbox (owner or "owner: unresolved"), batched
-  decided on the call -> ROUTE + decisions-log.jsonl as decided-on-call (never closes a desk call)
-  uncertain           -> ROUTE, marked uncertain
+  action items        -> DECIDE inbox: TASK-CANDIDATE listen:<call>:<hash> <speaker>@<clock> "<quote> (owner: X)" -
+  decided on the call -> DECIDE inbox: FYI LISTEN decided-on-call ... + decisions-log.jsonl (never closes a desk call)
+  uncertain           -> DECIDE inbox: FYI LISTEN uncertain ...
   things to say       -> the SAY THIS box (and the --page explainer)
   secrets             -> nowhere; the pane says one appeared and the text is dropped
 """
@@ -21,6 +23,7 @@ import argparse
 import collections
 import datetime
 import glob
+import hashlib
 import html
 import importlib.util
 import json
@@ -38,6 +41,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("fleet_mesh", os.path.join(HERE, "fleet_mesh.py"))
 mesh = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mesh)
+_cspec = importlib.util.spec_from_file_location("fleet_watch_contract", os.path.join(HERE, "fleet_watch_contract.py"))
+contract = importlib.util.module_from_spec(_cspec)
+_cspec.loader.exec_module(contract)
+_lspec = importlib.util.spec_from_file_location("fleet_call_lines", os.path.join(HERE, "fleet_call_lines.py"))
+call_lines = importlib.util.module_from_spec(_lspec)
+_lspec.loader.exec_module(call_lines)
 _spec = importlib.util.spec_from_file_location("fleet_probe_hear", os.path.join(HERE, "fleet_probe_hear.py"))
 probe_hear = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(probe_hear)
@@ -76,7 +85,7 @@ def load_config(raw=None):
     c["speakerAliases"] = dict(c.get("speakerAliases") or {})
     route = dict(c.get("route") or {})
     route["asks"] = mesh.desk_name()  # decision_open always goes to the desk; not configurable
-    route.setdefault("actions", mesh.orch_name())
+    route["actions"] = mesh.desk_name()  # issue #230: every LISTEN line goes to DECIDE intake, never ROUTE; not configurable
     c["route"] = route
     cl = dict(c.get("classifier") or {"kind": "rules"})
     cl.setdefault("kind", "rules")
@@ -92,7 +101,7 @@ def load_config(raw=None):
     c["probe"] = probe_hear.config(c.get("probe"))  # issue #86: a line naming a PR/ticket/build/repo -> PROBE-ASK
     c.setdefault("batchSec", 5)
     c.setdefault("title", "call")
-    c.setdefault("name", "WATCH")
+    c.setdefault("name", "LISTEN")
     return c
 
 
@@ -182,6 +191,26 @@ SECRET_PATTERNS = [re.compile(p, re.I) for p in (
     # long random-looking string: upper AND lower AND digit (case-sensitive, so hex SHAs, UUIDs and slugs pass)
     re.compile(r"(?<![\w/.-])(?=[A-Za-z0-9+_=]*\d)(?=[A-Za-z0-9+_=]*[a-z])(?=[A-Za-z0-9+_=]*[A-Z])[A-Za-z0-9+_=]{32,}(?![\w/.-])"),
 ]
+
+
+GIST_MAX = 140  # issue #230: FYI lines to DECIDE and the decided log row carry at most this much of the call line
+PERSONAL_PLACEHOLDER = "(personal talk, not quoted)"
+
+
+def shareable(text):
+    """The heard line, or a fixed placeholder when it is personal, health or family talk (the same exclude
+    `fleet learn sync` uses, lib/fleet_call_lines.py): such a line never lands in a message body or a log."""
+    return PERSONAL_PLACEHOLDER if call_lines.personal(text) else text
+
+
+def gist(text, n=GIST_MAX):
+    """shareable(text), cut to its first n characters at a word with an ellipsis when cut: enough for DECIDE to
+    find the moment, never the whole line."""
+    t = " ".join((shareable(text) or "").split())
+    if len(t) <= n:
+        return t
+    cut = t[:n].rsplit(" ", 1)[0] or t[:n]
+    return cut.rstrip(" ,;:") + "..."
 
 
 def is_secret(text):
@@ -431,7 +460,7 @@ class Watcher:
 class Listener:
     def __init__(self, cfg, emit=None):
         self.cfg = cfg
-        self.name = cfg.get("name") or "WATCH"
+        self.name = cfg.get("name") or "LISTEN"
         self.speakers = list(cfg["speakers"])
         self.me = cfg.get("me") or ""
         self.emit = emit  # plain mode: callable(str)
@@ -656,7 +685,7 @@ class Listener:
             self.set_status("probe", "probe ask to %s failed: %s" % (self.cfg["route"]["asks"], e))
 
     def _probe_problem(self, text, speaker, clock, statement, candidates):
-        """Issue #144: one problem probe (WATCH registers it and sends ROUTE the PROBE-REQUEST); raises when refused."""
+        """Issue #144: one problem probe (LISTEN registers it and sends ROUTE the PROBE-REQUEST); raises when refused."""
         line = probe_hear.start_problem(text, speaker, clock, statement, candidates)
         self.probe_asks.append(line)
         return line
@@ -680,7 +709,8 @@ class Listener:
         rec = {"kind": kind, "quote": quote, "speaker": u["speaker"], "clock": u["clock"], "uncertain": uncertain}
         if uncertain:
             self.counts["uncertain"] += 1
-            self._queue("%s, marked uncertain: \"%s\" (%s) owner: %s" % (kind, quote, who, f.get("owner", "unresolved")))
+            self._queue(" ".join(("FYI LISTEN uncertain %s: '%s' (%s) owner: %s" % (
+                kind, gist(quote).replace('"', "'"), who, f.get("owner", "unresolved"))).split()))
             rec.update(to=orch)
             self._note_on(u, "%s?  sent to %s marked uncertain" % (kind, orch))
         elif kind == "ASK":
@@ -689,8 +719,8 @@ class Listener:
             opts = [o.strip() for o in (f.get("options") or "yes; no; not now").split(";") if o.strip()]
             r = f.get("rec")
             opts = [o + " (Recommended)" if r and o == r else o for o in opts]
-            q = "Heard on the call: %s asked \"%s\" (%s). WATCH reading, check before answering." % (
-                u["speaker"], quote, u["clock"] or "time unknown")
+            q = "Heard on the call: %s asked \"%s\" (%s). LISTEN reading, check before answering." % (
+                u["speaker"], shareable(quote), u["clock"] or "time unknown")
             try:
                 res = mesh.t_decision_open({"from": self.name, "question": q, "options": opts, "source": "listen"})
                 ref = res.split()[1].rstrip(";") if res.startswith("opened ") else "?"
@@ -702,18 +732,17 @@ class Listener:
             self._note_on(u, "ASK  sent to %s as %s" % (desk, ref))
         elif kind == "ACTION":
             owner = f.get("owner") or "unresolved"
-            line = "ACTION \"%s\" (%s) owner: %s" % (quote, who, owner)
-            if f.get("due"):
-                line += ", due: %s" % f["due"]
-            self._queue(line)
+            tail = "owner: %s" % owner + (", due: %s" % f["due"] if f.get("due") else "")
+            self._queue(contract.task_candidate_line(self._eid(quote, u), self._ref(u), "%s (%s)" % (shareable(quote), tail), "-"))
             self.counts["action"] += 1
             rec.update(to=orch, owner=owner)
             self._note_on(u, "ACTION  sent to %s (owner: %s)" % (orch, owner))
         elif kind == "DECIDED":
-            self._queue("DECIDED \"%s\" (%s) decided-on-call; the desk confirms, no desk call is closed" % (quote, who))
+            self._queue(" ".join(("FYI LISTEN decided-on-call: '%s' (%s); the desk confirms, no desk call is closed" % (
+                gist(quote).replace('"', "'"), who)).split()))
             try:
                 mesh._append_line(os.path.join(mesh.state_dir(), "decisions-log.jsonl"), json.dumps({
-                    "id": None, "at": mesh.now(), "asker": u["speaker"], "verbatim": quote, "relayedTo": [orch],
+                    "id": None, "at": mesh.now(), "asker": u["speaker"], "verbatim": gist(quote), "relayedTo": [orch],
                     "kind": "decided-on-call", "confirmed": False, "from": self.name, "clock": u["clock"]}))
             except OSError as e:
                 self.set_status("route", "decisions log write failed: %s" % e)
@@ -722,15 +751,25 @@ class Listener:
             self._note_on(u, "DECIDED  sent to %s (decided-on-call)" % orch)
         self.routed.append(rec)
 
+    def _eid(self, quote, u):
+        """listen:<call>:<hash>, an eid `fleet decisions intake` accepts (letters, digits, no spaces or quotes)."""
+        call = re.sub(r"[^A-Za-z0-9._-]+", "-", str(self.cfg.get("title") or "call")).strip("-")[:60] or "call"
+        h = hashlib.sha256(("%s|%s|%s" % (u.get("speaker"), u.get("clock"), quote)).encode("utf-8")).hexdigest()[:12]
+        return "listen:%s:%s" % (call, h)
+
+    @staticmethod
+    def _ref(u):
+        return re.sub(r"[\s\"]+", "_", "%s@%s" % (u.get("speaker") or "?", u.get("clock") or "?"))
+
     def flush_outbox(self):
         with self.lock:
             lines, self.outbox = self.outbox, []
         if not lines:
             return
         orch = self.cfg["route"]["actions"]
-        text = lines[0] if len(lines) == 1 else "[listener] %d items from the call:\n- %s" % (len(lines), "\n- ".join(lines))
+        text = "\n".join(lines)  # issue #230: plain intake lines, no header or bullets, so intake skips none
         try:
-            mesh.deliver(self.name, orch, "[listener] " + text if len(lines) == 1 else text)
+            mesh.deliver(self.name, orch, text)
         except Exception as e:
             self.set_status("route", "send to %s failed: %s" % (orch, e))
 
@@ -801,7 +840,7 @@ def render(lis, width, height, color=True, edit=None, paused_at=None, help_on=Fa
     row = lambda s: "|" + _fit(" " + s, w) + "|"  # noqa: E731
     with lis.lock:
         el = int(time.time() - lis.started)
-        title = " WATCH: %s " % lis.cfg["title"]
+        title = " LISTEN: %s " % lis.cfg["title"]
         clock = " %02d:%02d:%02d " % (el // 3600, (el % 3600) // 60, el % 60)
         out.append("+" + ("--" + title).ljust(w - len(clock), "-")[:w - len(clock)] + clock + "+")
         if edit is not None:
@@ -866,13 +905,13 @@ def render(lis, width, height, color=True, edit=None, paused_at=None, help_on=Fa
 
 # ---------------------------------------------------------------- explainer page (loopback only)
 
-PAGE_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>WATCH: %(title)s</title>
+PAGE_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>LISTEN: %(title)s</title>
 <style>body{font:15px/1.45 system-ui,sans-serif;margin:24px;max-width:980px;color:#1b1b1b}
 h1{font-size:20px}h2{font-size:15px;margin-top:22px;text-transform:uppercase;letter-spacing:.05em}
 .say li{background:#eef8f2;margin:4px 0;padding:6px 8px;border-radius:6px;list-style:none}
 .line{font-family:ui-monospace,monospace;font-size:13px;white-space:pre-wrap}.note{color:#666}
 button{margin:8px 0}</style></head><body>
-<h1>WATCH: %(title)s</h1>
+<h1>LISTEN: %(title)s</h1>
 <h2>SAY THIS</h2><ul class="say" id="say"></ul>
 <h2>What is being discussed</h2><ul id="exp"></ul>
 <h2>Calls and actions created</h2><ul id="routed"></ul>
@@ -1256,7 +1295,7 @@ def place_in_tmux(argv, right_of, name):
     """Open the listener as a tmux pane (right of a lane) or a window in the fleet session."""
     sess = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
     env = ["%s=%s" % (k, shlex.quote(os.environ[k])) for k in PASS_ENV if os.environ.get(k)]
-    env += ["FLEET_NAME=%s" % shlex.quote(name), "FLEET_ROLE=watch"]  # listener is now watch
+    env += ["FLEET_NAME=%s" % shlex.quote(name), "FLEET_ROLE=listen"]  # issue #208: the listener is the LISTEN desk
     cmd = "env %s %s %s %s --here" % (" ".join(env), shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)),
                                       " ".join(shlex.quote(a) for a in argv))
     if right_of:
@@ -1270,10 +1309,10 @@ def place_in_tmux(argv, right_of, name):
             args = ["new-window", "-d", "-t", sess + ":", "-n", name, "-c", os.getcwd(), "-P", "-F", "#{pane_id}", cmd]
         else:
             args = ["new-session", "-d", "-s", sess, "-n", name, "-c", os.getcwd(), "-P", "-F", "#{pane_id}", cmd]
-    p = subprocess.run(mesh._tmux_argv(*args), capture_output=True, text=True)
-    if p.returncode != 0:
-        raise SystemExit("FAIL tmux: %s" % (p.stderr.strip() or p.returncode))
-    pane_id = p.stdout.strip()
+    out, err = mesh.tmux_new_pane(*args)  # issue #190: a pane tmux fails to fork is retried for FLEET_PANE_RETRY s
+    if err is not None:
+        raise SystemExit("FAIL tmux: %s" % err)
+    pane_id = out.strip()
     mesh.log("listener %s opened pane=%s" % (name, pane_id))
     print("OK listener %s pane=%s" % (name, pane_id))
     return 0
@@ -1281,7 +1320,7 @@ def place_in_tmux(argv, right_of, name):
 
 def build_parser():
     ap = argparse.ArgumentParser(prog="fleet listen", allow_abbrev=False,
-                                 description="WATCH UI: follow a live call, route asks, actions and things to say.")
+                                 description="LISTEN UI: follow a live call, route asks, actions and things to say.")
     ap.add_argument("--source", choices=("file", "stdin", "command", "replay", "teams-transcript"))
     ap.add_argument("arg", nargs="?", help="path (file, replay), shell command (command), or for teams-transcript a "
                     "DevTools port or a command replacing %r" % TEAMS_TRANSCRIPT_RUN)
@@ -1290,7 +1329,7 @@ def build_parser():
     ap.add_argument("--speed", type=float, help="replay speed multiple (1 = real time, 0 = no delay)")
     ap.add_argument("--poll", type=float, default=1.0, help="file source poll seconds")
     ap.add_argument("--title")
-    ap.add_argument("--name", help="sender name on the mesh (default WATCH)")
+    ap.add_argument("--name", help="sender name on the mesh (default LISTEN)")
     ap.add_argument("--page", action="store_true", help="serve the explainer page on 127.0.0.1")
     ap.add_argument("--port", type=int, default=0, help="page port (default: a free one)")
     ap.add_argument("--pane-right-of", dest="right_of", help="open as a tmux pane right of this lane")
@@ -1330,7 +1369,7 @@ def main(argv):
         return place_in_tmux(argv, a.right_of, cfg["name"])
 
     if os.environ.get("TMUX_PANE") and not a.plain:  # fleet cleanup skips windows holding a desk pane
-        subprocess.run(mesh._tmux_argv("set-option", "-p", "-t", os.environ["TMUX_PANE"], "@fleet-desk", "watch"),
+        subprocess.run(mesh._tmux_argv("set-option", "-p", "-t", os.environ["TMUX_PANE"], "@fleet-desk", "listen"),
                        capture_output=True)
     q = queue.Queue()
     lis = Listener(cfg, emit=(lambda s: print(s, flush=True)) if a.plain else None)

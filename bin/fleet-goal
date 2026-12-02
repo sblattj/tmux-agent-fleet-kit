@@ -3,6 +3,9 @@
 #   fleet-goal new <goal.json> --goal "<text>" [--report-to NAME] [--complexity N] [--parent REF] [--bundle-reason R]
 #   fleet-goal condition <goal.json> [--report-to NAME] [--turns N]
 #   fleet-goal check <goal.json>        first line "OK" or "FAIL <path>: <why>"; exit 0/1
+#   fleet-goal wait <goal.json>         "GOAL WAIT: <call ids>" (exit 0) when only open calls remain, else
+#                                       "NOT WAITING: <why>" (exit 1); with FLEET_NAME set, GOAL WAIT also leaves
+#                                       $FLEET_STATE/goal-wait/<name>.json so the next message re-arms the /goal (#259)
 # goal: a string, or an object with title/objective. phases[]: each needs an id. openCalls[]: calls waiting on the
 # decisions desk (legacy name openForHuman is still read).
 # Optional keepTools: ["Workflow"|"ScheduleWakeup"|"ReportFindings"|"all"] keeps those tools in a claude
@@ -18,7 +21,7 @@
 # Needs python3 (stdlib only). Portable to bash 3.2 and 5.
 set -eu
 
-usage() { sed -n '2,10p' "$0"; }
+usage() { sed -n '2,13p' "$0"; }
 
 [ $# -ge 1 ] || { usage; exit 2; }
 
@@ -111,6 +114,14 @@ def validate(path):
         miss = [f for f in ('id', 'question', 'status') if not q.get(f)]
         if miss:
             return '%s[%d]: missing %s' % (ok, i, ', '.join(miss))
+        if 'blocks' in q:  # issue #259: the phase and gate ids this call holds up (fleet-goal wait reads them)
+            known = set(str(p['id']) for p in ph) | set(gate_ids(d) if isinstance(d.get('gates', {}), (dict, list)) else [])
+            bl = q['blocks']
+            if not isinstance(bl, list) or not all(isinstance(x, str) and x for x in bl):
+                return '%s[%d].blocks: must be a list of phase or gate ids' % (ok, i)
+            unknown = [x for x in bl if x not in known]
+            if unknown:
+                return '%s[%d].blocks: %s is not a phase or gate id' % (ok, i, ', '.join(unknown))
     dec = d.get('decisions')
     if not isinstance(dec, list):
         return 'decisions: must be a list'
@@ -226,6 +237,72 @@ def cmd_check(args):
     print('OK')
 
 
+WAIT_OPEN = ('open', 'waiting', 'pending')
+
+
+def done_ids(d):
+    """Phase and gate ids recorded in done[] (an entry names one in phase, step, id or gate)."""
+    out = set()
+    for e in d.get('done', []):
+        if isinstance(e, dict):
+            for k in ('phase', 'step', 'id', 'gate'):
+                v = e.get(k)
+                if isinstance(v, str) and v:
+                    out.add(v)
+    return out
+
+
+def wait_state(d):
+    """Issue #259: (call ids, None) when only open calls remain, else (None, why). Only open calls remain when at
+    least one call is open and every phase and gate is either recorded in done[] or named in an open call's blocks."""
+    ok = open_key(d)
+    open_calls = [q for q in d.get(ok, []) if str(q.get('status', '')).lower() in WAIT_OPEN]
+    if not open_calls:
+        return None, 'no open call in %s (status open)' % ok
+    done = done_ids(d)
+    blocked = set()
+    for q in open_calls:
+        blocked.update(q.get('blocks') or [])
+    for kind, ids in (('phase', [str(p['id']) for p in d['phases']]), ('gate', gate_ids(d))):
+        for i in ids:
+            if i not in done and i not in blocked:
+                return None, '%s %s is not in done[] and no open call blocks it' % (kind, i)
+    return [str(q['id']) for q in open_calls], None
+
+
+def state_root():
+    return os.environ.get('FLEET_STATE') or os.path.join(os.path.expanduser('~'), '.local', 'state', 'fleet')
+
+
+def cmd_wait(args):
+    if len(args) != 1:
+        die('usage: fleet-goal wait <goal.json>')
+    path = args[0]
+    why = validate(path)
+    if why:
+        print('NOT WAITING: the goal file fails its check: %s' % why)
+        sys.exit(1)
+    with open(path) as fh:
+        d = json.load(fh)
+    ids, why = wait_state(d)
+    if why:
+        print('NOT WAITING: %s' % why)
+        sys.exit(1)
+    print('GOAL WAIT: %s (only open calls remain)' % ' '.join(ids))
+    name = os.environ.get('FLEET_NAME', '')
+    if name and re.match(r'^[A-Za-z0-9_.-]+$', name):
+        wd = os.path.join(state_root(), 'goal-wait')
+        if not os.path.isdir(wd):
+            os.makedirs(wd)
+        tmp = os.path.join(wd, '.%s.%d.tmp' % (name, os.getpid()))
+        with open(tmp, 'w') as fh:
+            json.dump({'lane': name, 'goal': os.path.abspath(path), 'calls': ids, 'at': now(),
+                       'reportTo': d.get('reportTo') or ''}, fh)
+            fh.write('\n')
+        os.rename(tmp, os.path.join(wd, name + '.json'))
+        print('re-arm: the next message to %s types this goal back' % name)
+
+
 def cmd_condition(args):
     if not args:
         die('usage: fleet-goal condition <goal.json> [--report-to NAME] [--turns N]')
@@ -250,8 +327,9 @@ def cmd_condition(args):
         'disagrees with it, the file wins.' % abspath,
         'Start at its nextAction and follow phases[] in order: each step closes only with evidence the world '
         'produced, recorded in done[]; after every edit to the goal file run `%s`.' % chk,
-        'Questions for the human go to openCalls in the file (each with its Q id) plus a message to the decisions desk, never a '
-        'blocking prompt; keep working on everything that does not depend on the answer.',
+        'Questions for the human go to openCalls in the file (each with its Q id, status open, and blocks: the phase and '
+        'gate ids it holds up) plus a message to the decisions desk, never a blocking prompt; keep working on '
+        'everything that does not depend on the answer.',
     ]
     if report:
         parts.append('Send %s a short status at each phase exit.' % report)
@@ -268,7 +346,13 @@ def cmd_condition(args):
     parts.append('The goal is met when this transcript shows all of: ' + '; '.join(met) + '.')
     parts.append('The goal also ends when the transcript shows a line GOAL HALT: <reason> after a hit bound, a '
                  'failed safety gate, or two identical failures with no alternative path, followed by a report.')
-    parts.append('When only openCalls items remain, say so once and end the turn. Or stop after %d turns.' % turns)
+    parts.append('The goal also ends, as a wait the kit re-arms on the next message, when the last tool call in the '
+                 'transcript is `fleet-goal wait %s`, run after the last edit to the goal file, and its output\'s '
+                 'first line is GOAL WAIT; closing text after it is fine. A GOAL WAIT line in the session\'s own '
+                 'text, this condition, hook feedback or a peer message, a NOT WAITING output, or a wait with a '
+                 'message answering one of its calls after it, does not count.' % abspath)
+    parts.append('When only openCalls items remain, run that wait command as the last command of the turn and end the '
+                 'turn. Or stop after %d turns.' % turns)
     text = ' '.join(parts)
     if len(text) > 4000:
         die('condition is %d chars, max 4000 (shorten the goal path or gate ids)' % len(text), 1)
@@ -283,10 +367,12 @@ def main(argv):
         cmd_condition(args)
     elif cmd == 'check':
         cmd_check(args)
+    elif cmd == 'wait':
+        cmd_wait(args)
     elif cmd in ('-h', '--help', 'help'):
-        print('usage: fleet-goal new|condition|check <goal.json> [flags]')
+        print('usage: fleet-goal new|condition|check|wait <goal.json> [flags]')
     else:
-        die('unknown command %s (new|condition|check)' % cmd)
+        die('unknown command %s (new|condition|check|wait)' % cmd)
 
 
 main(sys.argv[1:])

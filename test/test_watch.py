@@ -293,6 +293,44 @@ class TestCheck(StateCase):
         self.assertEqual(fleet(self.state, "check", "--resolve").returncode, 1)
         self.assertEqual(fleet(self.state, "check").returncode, 0)
 
+    def test_check_warns_when_prsweep_missing_and_watch_on(self):
+        """Issue #247: no prSweep block while WATCH is on means the PR sweep never runs; check says so (rc 0)."""
+        self.write_cfg(replay_cfg())
+        r = fleet(self.state, "check")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("WARN prSweep missing while WATCH is on", r.stdout)
+        self.assertIn("fleet watch check: ok", r.stdout)
+        # control: with the block present, no warning
+        self.write_cfg(replay_cfg(prSweep={"everyMin": 15, "hosts": [{"kind": "github"}]}))
+        r = fleet(self.state, "check")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("WARN prSweep", r.stdout)
+        # control: WATCH off, no block, no warning
+        with open(self.p("auto.json"), "w") as f:
+            json.dump({"watch": {"on": False, "since": "2026-01-01T00:00:00Z", "by": "test"}}, f)
+        self.write_cfg(replay_cfg())
+        r = fleet(self.state, "check")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn("WARN prSweep", r.stdout)
+
+    def test_running_loop_reloads_an_edited_watch_json(self):
+        """Issue #247: `fleet watch run` reads watch.json at start; an edit is picked up on the next pass."""
+        import fleet_watch as W
+        path = self.p("watch.json")
+        self.write_cfg(replay_cfg())
+        eng = W.Engine(self.state, W.C.load_config(path))
+        seen = {"mtime": W._mtime(path)}
+        self.assertIsNone(W.reload_if_changed(eng, path, seen))  # control: unchanged file, nothing happens
+        self.write_cfg(replay_cfg(prSweep={"hosts": [{"kind": "github"}]}))
+        os.utime(path, ns=(seen["mtime"] + 10**9, seen["mtime"] + 10**9))
+        self.assertEqual(W.reload_if_changed(eng, path, seen), "watch.json changed, reloaded (prSweep on)")
+        self.assertEqual(eng.cfg["prSweep"], {"hosts": [{"kind": "github"}]})
+        self.write_cfg(replay_cfg(prSweep={}))  # invalid: needs hosts or tickets
+        os.utime(path, ns=(seen["mtime"] + 10**9, seen["mtime"] + 10**9))
+        line = W.reload_if_changed(eng, path, seen)
+        self.assertIn("invalid, keeping the old config", line)
+        self.assertEqual(eng.cfg["prSweep"], {"hosts": [{"kind": "github"}]})
+
     def test_check_via_dispatcher_and_bin(self):
         self.write_cfg(self.cfg_with(self.LITERAL))
         r = subprocess.run([os.path.join(ROOT, "bin", "fleet-watch"), "check"], env=env_for(self.state),

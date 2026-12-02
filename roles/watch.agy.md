@@ -1,6 +1,6 @@
 ---
 name: fleet-watch
-description: "Fleet WATCH desk (was listener): turns feed events into messages to DECIDE, never acts."
+description: "Fleet WATCH desk (was listener): the human's PR and ticket loop; sweeps their review requests, authored PRs and tickets and reports them to DECIDE, never acts."
 mainAgent: true
 subagent: false
 inheritMcp: true

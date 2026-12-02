@@ -14,8 +14,11 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_TMUX_SESSION | `fleet` | tmux session every window is created in (created detached if missing) |
 | FLEET_TMUX_SOCKET | empty | if set, every tmux call gets `-L $FLEET_TMUX_SOCKET` (tests use a private server) |
 | FLEET_STATE | `${XDG_STATE_HOME:-$HOME/.local/state}/fleet` | roster, inboxes, launch scripts |
+| FLEET_ROSTER_LOCK | `flock` when `flock` is on PATH, else `mkdir` | the roster write lock's mechanism (issue #224); every writer of one fleet must use the same one |
+| FLEET_ROSTER_LOCK_TIMEOUT | `30` | seconds a roster writer waits for the lock, then FAILs `could not lock ...` and writes nothing |
 | FLEET_GH | `gh` | the gh binary `fleet watch active` asks for identities and tokens (issue #149) |
 | FLEET_COST_MODE | empty | `on` or `off` beats `$FLEET_STATE/cost-mode.json` (issue #147) |
+| FLEET_COST_MODE_PARTS | empty | with `FLEET_COST_MODE=on`: the parts, a comma list of `model wake idle_park auto` or `all` (empty or invalid: `wake,idle_park,auto`; issue #267) |
 | FLEET_ROLES_FILE | `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/roles.toml` | the box's per-role settings (issue #143); a missing file means the kit defaults (tests point it at a nonexistent path) |
 | FLEET_STATUS_LABEL | empty | tmux format for the fleet session's `status-left`; overrides `$FLEET_STATE/status-label` (issue #44); empty means use the file, and with no file the kit sets no status option |
 | FLEET_UPDATE_TIMEOUT | `20` | seconds per network call of `fleet update` (git ls-remote / fetch, curl) |
@@ -66,12 +69,17 @@ status-label           the saved `status-left` format of the fleet session, verb
 inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
+launch/<name>.resume.txt  a resumed claude session's one-shot first prompt (--resume-prompt, issue #246): the window
+                       script reads it and removes it, so only that run gets it
+desks/<DESK>.rearm.json   {desk, session_id, recordedAt, transcript, tasks: [{tool: Monitor|Bash, task_id, started,
+                       description, command, input}]}: the background tasks fleet desks restart found still running
+                       before its stop (issue #246); desks/<DESK>.rearm-prompt.txt is the resume prompt made from it
 log/fleet.log          one line per launch/exit/delivery
 wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [due tokens last woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
 register-renew.json    {"at": ISO, "rc": N} of the last roles.toml register_renew run; output in logs/register-renew.log
-cost-mode.json         {"on", "since", "by", "autoPrior"} of `fleet cost-mode` (issue #147); cost-spend.json caches the spend source 60 s
-auto.json              {"watch"|"learn": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
+cost-mode.json         {"on", "since", "by", "parts", "autoPrior"} of `fleet cost-mode` (issues #147, #267); cost-spend.json caches the spend source 60 s
+auto.json              {"watch"|"learn"|"listen": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
                        entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
 watch/suggested.json   {"at", "windowDays", "cap", "default", "accounts": {LOGIN: {"private", "restricted", "repos": [{"repo",
                        "score", "commits", "prs", "reviews"}]}}} (0600, issues #149/#166, lib/fleet_watch_active.py): the
@@ -88,8 +96,24 @@ watch/repos-log.jsonl  one row per accepted-list change {"at", "by", "how": "cal
                        "callId"?, "answer"?}; a private account logs counts only
 pr-loops.json          {"loops": {"<owner/repo>#<n>": {key, as, lane, state, next, reasons, actions, updated, ...}}} (issue #115)
 pr-loops/<lane>.*      a PR loop lane's goal file (.goal.json) and launch condition (.cond.txt)
+pr-ledger.jsonl        (0600, issue #213, lib/fleet_pr_ledger.py) one row per (PR, session, source): {"at", "host", "repo",
+                       "number", "url", "lane", "cli", "session_id", "transcript", "source": "hook"|"shim"|"manual"|"backfill"}.
+                       Private and local: never pushed, never in a repo. `fleet who-opened` reads it
+pr-ledger-scan.json    the backfill cursor: {"files": {PATH: {"off", "ino"}}, "at": last complete scan}
+pr-ledger.lock         flock for ledger writes and backfill runs
 ```
-Writers update roster.json atomically (write temp file in the same dir, then `mv`).
+Writers update roster.json atomically (write temp file in the same dir, then `mv`), and only under the roster lock
+(issue #224): every bash writer goes through `roster_merge` / `roster_del` in `lib/fleet_roster.sh`, every Python writer
+through `lib/fleet_roster.py` (`merge`, `delete`, `update`, or `locked()` around its own read-modify-write). The lock
+is flock(1) on `roster.lock` when `flock` is on PATH, else the mkdir lock `roster.lock.d/` holding the owner pid; a
+mkdir lock whose owner pid is gone (or that has no pid for 5 s) is taken over with a WARN, in place (issue #237): the
+owner file is installed by one exclusive hard link (`ln` of a complete temp file to `pid`), a taker first renames the
+dead owner's `pid` to a claim file (one renamer wins), and only the holder's unlock renames the dir away, so a burst
+of writers after a crash can never give the lock two holders. A pid-less dir with a claim holding a live pid is still
+held (a taker grabbed a new owner's pid and hasn't put it back, maybe because it is frozen): a waiter links that claim
+back as `pid` instead of taking the lock after the 5 s grace (issue #248). `FLEET_ROSTER_LOCK=flock|mkdir`
+forces the mechanism (every writer of one fleet must use the same one); `FLEET_ROSTER_LOCK_TIMEOUT` (30 s) bounds the
+wait, after which the writer FAILs `could not lock ...` and writes nothing. Readers take no lock.
 
 ## bin/fleet
 
@@ -123,6 +147,19 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   `-h -b` (left), `-v` (below), `-v -b` (above), plus `-l PCT%` for `--size PCT`. `--split-right-of X` is
   `--split right --of X`. Create the session
   with `tmux new-session -d -s <session>` if `has-session` fails. Nothing else: no terminal-emulator calls.
+- Any other new-window or split-window failure (e.g. `fork failed: Device not configured` when the machine's pty pool
+  runs dry under load) is retried with backoff (0.2, 0.5, 1, then 2 s) for `FLEET_PANE_RETRY` seconds (default 30).
+  If it still fails, `FAIL tmux new-window failed (index N): <tmux's error>` (or `split-window`) carries tmux's own
+  text (#190).
+- Every pane the kit opens goes through the same bound (#225): shell callers source `lib/fleet_tmux_pane.sh`
+  (`tm_new_pane`: bin/fleet, bin/fleet-desks, bin/fleet-desks-restart), Python callers use `fleet_mesh.tmux_new_pane`
+  (fleet watch live-nudge, fleet listen). new-session (the fleet session, the bg session) is retried too. Never
+  retried, returned at once: a taken index (`index N in use`), `duplicate session`, and a target tmux `can't find`.
+  `fleet listen` that still fails prints `FAIL tmux: <tmux's error>`; `fleet desks restart` prints `FAIL could not open
+  a window in tmux session <bg>: <tmux's error>` (or `could not start tmux session <bg>: ...`) and frees its lock;
+  `fleet watch live-nudge ensure` prints `live-nudge: could not start its tmux window in session <bg>: <tmux's error>`.
+  The live-nudge SessionStart hook retries for at most 8 s (min of that and `FLEET_PANE_RETRY`), inside its 20 s hook
+  timeout, so a dry pool costs the watcher window, never the hook's ARM text.
 - The window script (bash) unsets CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT
   CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT
   CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH, exports FLEET_NAME=<name> FLEET_STATE, logs start/exit.
@@ -241,12 +278,13 @@ fleet decisions refresh-call <id> [--note N] [--ttl D] [--recheck-after T] [--by
                                          decision_refresh (#140), for a lane whose session predates the tool
 fleet decisions intake ["<lines>"|-]      WATCH TASK-CANDIDATE/FYI/STALE/RECHECK lines -> task calls / fyi forward / stale list / asker ping (role decide or none; exit 4 otherwise); each skipped line gets a reason in `why` (and on stderr), and a wrong-shape line the expected form, e.g. `TASK-CANDIDATE <eid> <ref> "<quote>" <url>` (#193)
                                          PROBE-ASK <o/r> "<line>" (<who>, <clock>) -> fleet probe start <o/r> --what 'heard on the call (...): "<line>"'; JSON key probes[{target,id,result}]
-fleet probe hear [--config F] [--plain]  stdin: call lines (whosaid live follow --agent events, or fleet listen lines) -> PROBE-ASK lines to $FLEET_DECIDE (#86)
+fleet probe hear [--config F] [--plain]  LISTEN's: stdin: call lines (whosaid live follow --agent events, or fleet listen lines) -> PROBE-ASK lines to $FLEET_DECIDE (#86, LISTEN since #208)
                                          a problem line with no target -> fleet probe start <cands> --problem: one
-                                         PROBE-REQUEST + PROBLEM "<line>" (<who>, <clock>) candidates=a,b to ROUTE (#144);
+                                         PROBE-REQUEST + PROBLEM "<line>" (<who>, <clock>) candidates=a,b to ROUTE (#144; the one line LISTEN sends ROUTE);
                                          config probe.problems (default true), probe.problemRepos [owner/repo];
                                          candidates = the accepted repos, narrowed by problemRepos; none accepted, no probe (#181)
-fleet probe start <o/r>... --problem TEXT [--heard L --speaker S --clock C]  role watch|decide; refused while WATCH auto is off
+fleet probe start <o/r>... --problem TEXT [--heard L --speaker S --clock C]  role listen|decide (or the human); WATCH is refused; refused while LISTEN auto is off;
+                                         with no live whosaid call prints `NO CALL: problem probes run only while a whosaid call is live`, exit 3 (like NUKED / NOT ACCEPTED) (#208)
 fleet probe report <id> ... --solutions JSON  up to 3 {fix, quotes, cost}: the call's options become fix 1..N, no, nuke;
                                          a fix N pick forwards one TASK probe:<id> <repo> "fix N for <problem>: <fix>" ... by human:<Qn>
 fleet decisions forward                  forward each task call the desk answered yes with decision_answer (log row by == $FLEET_DECIDE), once
@@ -339,7 +377,7 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
 - Badge = worst of the delivery results: `FAILED` anywhere -> failed, `queued` -> queued, `reopened` -> reopened,
   `delivered` -> relayed. `retry` re-wakes failed/queued targets (`fleet_mesh.wake`, reopening parked ones) without a
   second inbox line, and appends a new log line with `retry: true` and the new results.
-- Log rows without an `id` (the WATCH UI's `kind: "decided-on-call"` rows) belong to no call: the UI, `find` and refresh
+- Log rows without an `id` (the LISTEN UI's `kind: "decided-on-call"` rows) belong to no call: the UI, `find` and refresh
   skip them.
 - `decisions-reports.jsonl`: `{id, at, from, ok, note}` from `decision_report`; the latest per id sets `acted`.
 - `decisions-ui-state.json`: `{snoozed: {id: untilISO}, closed: {id: verbatim}}`. `decisions-refresh.json`: `{at, request, rows:[{id, from,
@@ -483,7 +521,10 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   It re-pins the subject (a failed read refuses), sets `refreshedAt`/`refreshedBy`, drops `recheckAfter` unless given,
   appends `refreshes[]` and tells the other side `[refreshed Qn by X] still holds ...`. `decision_revise` also sets
   `refreshedAt` and re-pins the subject.
-Sender = `from` arg, else `$FLEET_NAME`, else error.
+Sender = `from` arg, else `$FLEET_NAME`, else error. Over MCP (`tools/call`, issue #260) a call with no sender is refused
+as "not a fleet lane" (the error names no way around it), and a sender that is not on a non-empty roster (retired desk
+names map first) is refused with nothing written. In-process callers (`fleet decisions ask` as `human`, WATCH, LISTEN,
+probe, AUTH) keep the plain rule; a side run's sender is always `<parent>/<side id>`.
 Delivery (`deliver(frm, to, text)`): always append to inbox/<to>.jsonl, then wake by the target's roster `cli`:
 - codex: `$FLEET_CODEX_BIN queue --thread <to> --message "[fleet message from <frm>] <text>"` (PROVEN wakes an idle TUI)
 - opencode: `POST http://127.0.0.1:<port>/session/<session_id>/prompt_async` JSON `{"parts":[{"type":"text","text":"[fleet message from <frm>] <text>"}]}` (PROVEN, 204)
@@ -612,7 +653,10 @@ With `FLEET_SIDE` unset nothing changes. Helpers: `side_run()` -> `(id, parent)`
 fleet-goal new <goal.json> --goal "<text>" [--report-to NAME]   skeleton with goal, owner, reportTo, phases[], gates{}, mustNot[], nextAction, done[], openCalls[], decisions[], changelog[]
 fleet-goal condition <goal.json> [--report-to NAME] [--turns N]  prints a /goal condition (<= 4000 chars) that passes the fleet launch lint
 fleet-goal check <goal.json>     first line `OK` or `FAIL <path>: <why>`; exit 0/1
+fleet-goal wait <goal.json>      `GOAL WAIT: <call ids> (only open calls remain)` exit 0, else `NOT WAITING: <why>` exit 1
 ```
+`wait` (issue #259) says GOAL WAIT only when the file passes `check`, at least one `openCalls` item has status `open` (or `waiting`, `pending`), and every phase id and gate id is either recorded in `done[]` (an entry whose `phase`, `step`, `id` or `gate` equals it) or named in an open call's optional `blocks` list (`check` refuses a `blocks` that is not a list of known phase or gate ids). With `FLEET_NAME` set, GOAL WAIT also writes `$FLEET_STATE/goal-wait/<name>.json` `{lane, goal, calls, at, reportTo}`. The condition's wait end: the goal also ends when the last tool call is that command, run after the last goal-file edit, and its output starts GOAL WAIT (closing text after it is fine); a GOAL WAIT only in the session's own text, the condition, hook feedback or a peer message, a NOT WAITING output, or a wait with a message answering one of its calls after it, does not count.
+Re-arm (`lib/fleet_mesh.py`): `deliver()` calls `maybe_rearm(frm, to, text, entry, record_only)` after the inbox line is written. For a Claude lane with a marker it starts a detached `fleet_mesh.py goal-rearm <to>` (log `log/goal-rearm.log`) when the message is from ROUTE or DECIDE, starts with `[answer <id>]`, or names a waiting call id; never for `record_only` or other peer messages (logged as `cannot unblock the wait`). `goal_rearm(to)`: one per lane (flock); a goal already active in the transcript drops the marker; else waits up to `FLEET_GOAL_REARM_WAIT` s (1800) for Claude status `idle` and an empty input box. A box holding text is never typed into: the re-arm stops and keeps the marker for the next message. Then it types `fleet-goal condition <goal> --report-to R --turns N` (N from the last judged condition) in 40-char `send-keys -l` chunks (a one-shot paste of a long `/goal` lands as pasted text, not the command), sends Enter, and polls `FLEET_GOAL_REARM_CONFIRM` s (30) for a new `Goal set:` row. Any failure is one `GOAL-REARM FAILED <lane>: <why>` message to ROUTE, never a retry loop. `fleet goal-rearm <name> [--turns N]` (ROUTE or the human) re-arms from the roster's `goalFile` by hand; that is how a lane started on an older condition picks up the wait end. Knobs for tests: `FLEET_GOAL_REARM_SPAWN=0`, `FLEET_GOAL_REARM_GAP`, `FLEET_GOAL_REARM_POLL`.
 `check` accepts `goal` as a string or an object with `title`/`objective`, phases with only an `id`, and the open-calls list as `openCalls` or the legacy `openForHuman` (one per file).
 Desk helper `skills/running-the-decisions-desk/desk.sh`, run as `fleet decisions desk <verb> [args]` (issue #83: the same file `lib/fleet_decisions.py` runs as `DESK_SH`, with `FLEET_DESK_GOAL` set from the page's `goal_path()`; `fleet decisions desk-path` prints it; never run a copy under a skills dir), uses `fleet-goal check` and field `openCalls`; on a file that already has `openForHuman` it reads and writes that key instead (never migrated in place, so readers that know only the legacy name keep working). `lib/fleet_decisions.py` reads the same way.
 
@@ -777,7 +821,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 ## v2 addendum (roles, lifecycle, routing)
 
 ### Roles
-- `fleet launch --role route|decide|watch|learn|auth|browse|worker` (default `worker`; `desk` mode defaults to role `decide`).
+- `fleet launch --role route|decide|watch|learn|listen|auth|browse|worker` (default `worker`; `desk` mode defaults to role `decide`).
   `--role orchestrator|desk|listener` exits 1 with `FAIL role <old> is renamed <new>` in every mode, `resume`
   included, so `fleet reopen` of a lane whose roster role is an old name is refused. `fleet tick` gives such a row
   the action `forget` once its pane is dead (a live one shows `-`); they are not standing desks.
@@ -840,12 +884,12 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`) plus the per-lane `--settings` carrying the role's deny rules. If the profile/agent is not installed the launcher
   warns once and launches without it (agy keeps its deny rules then).
 - Deny lists: route denies Edit, Write, NotebookEdit, `Bash(git commit:*)`, `Bash(git push:*)`;
-  decide, watch and learn deny Edit, Write, NotebookEdit, `Bash(fleet launch:*)`, `Bash(fleet park:*)`,
+  decide, watch, learn and listen deny Edit, Write, NotebookEdit, `Bash(fleet launch:*)`, `Bash(fleet park:*)`,
   `Bash(fleet stop:*)`, `Bash(fleet reopen:*)`, `Bash(git commit:*)`, `Bash(git push:*)`; worker denies `Bash(fleet launch:*)`, `Bash(fleet park:*)`, `Bash(fleet stop:*)`,
   `Bash(fleet reopen:*)`. Every role denies AskUserQuestion. Kiro has the same fleet/git denies as `shell` match globs
   (`fleet park*`); PROVEN enforced under trust-all but `sh -c "fleet park X"` is not caught; no AskUserQuestion equivalent (UNVERIFIED).
-  agy: worker and decide/watch/learn deny `command(fleet launch)`, `command(fleet park)`, `command(fleet stop)`, `command(fleet reopen)`;
-  route and decide/watch/learn deny `write_file(*)`, `command(git commit)`, `command(git push)` and their agent files list no
+  agy: worker and decide/watch/learn/listen deny `command(fleet launch)`, `command(fleet park)`, `command(fleet stop)`, `command(fleet reopen)`;
+  route and decide/watch/learn/listen deny `write_file(*)`, `command(git commit)`, `command(git push)` and their agent files list no
   write or edit tools. PROVEN a `command(fleet stop)` deny blocked `fleet stop nothing` under `--dangerously-skip-permissions`; whether `write_file(*)` also
   covers edit tools and artifacts, and whether `sh -c` wrappers are caught: UNVERIFIED.
 - Role guard: `fleet launch|park|stop|reopen|restore|cleanup --apply` refuse with `FAIL role <r> can't <verb>` when
@@ -870,7 +914,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `OK stopped NAME pane=%N (ended leftover pid P...)`, logs `stopped pane=%N leftover=P...`.
 
 ### fleet desks up (bin/fleet-desks)
-- `fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--no-proof] [--dry-run]`, role-guarded like launch.
+- `fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]`, role-guarded like launch.
+  `--resume-prompt F` (issue #246) needs `--resume` and `--reopen D` (else FAIL, exit 1) and passes
+  `--resume-prompt F` to D's `fleet launch ... resume` only.
   A desk whose roster status is parked and whose role has roles.toml `idle_park` set is left down (`<D> parked (roles.toml
   idle_park): a message reopens it`), with or without `--resume`; `--reopen D` lifts that for D only. `fleet reopen D` of a
   desk runs `fleet desks up --only D --reopen D` (with `--resume`, or `--handoff` and the roster model under `--fresh`),
@@ -878,20 +924,21 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `--resume`: a dead desk with a roster session id (claude: transcript present) is launched `NAME resume SID --no-desks`
   with its roster cli and model and prints `NAME resumes its own session SID`; otherwise it prints `NAME has no session to
   resume; it starts a new one` and launches as usual.
-  Builds two split windows, all six desks in desk mode: `deskA` = AUTH (role auth, top left, split above ROUTE at
-  40% of the column; docs/design/auth-desk.md) over ROUTE (role route, bottom left) | DECIDE (role decide, split right of ROUTE, the whole right column), `deskB` = WATCH (role watch, left) | LEARN (role learn, split right of WATCH), BROWSE (role browse, split below LEARN at 40% of the column; issue #84). No separate
-  WATCH or LEARN window. Every desk pane is tagged `@fleet-desk <role>`. WATCH and LEARN get a read-only "look for
+  Builds three split windows, all eight desks in desk mode (OUTBOX a default desk since issue #230): `deskA` = AUTH (role auth, top left, split above ROUTE at
+  40% of the column; docs/design/auth-desk.md) over ROUTE (role route, bottom left) | DECIDE (role decide, split right of ROUTE, the whole right column), `deskB` = WATCH (role watch, left) | LEARN (role learn, split right of WATCH), `deskC` = LISTEN (role listen, top left; issue #208) over BROWSE (role browse, bottom left at 40% of the column; issue #84) | OUTBOX (the whole right column). No separate
+  WATCH, LEARN or LISTEN window. Every desk pane is tagged `@fleet-desk <role>`. WATCH, LEARN and LISTEN get a read-only "look for
   work" first prompt. Drops the `home` window when it created the session. `--dry-run` prints
-  `window deskA: ROUTE (left) | DECIDE (right)` and `window deskB: WATCH (left) | LEARN (right)` before the launches it
-  would run, plus `window deskA: AUTH (above ROUTE)` and `window deskB: BROWSE (below LEARN)`. A fleet from before BROWSE gets it split under its live LEARN; with no live LEARN it prints `no live LEARN: BROWSE not launched`. After a run that launched any deskB desk, the window is re-tidied by pane id to WATCH (and its status pane) left | LEARN over BROWSE (40%) right, printing `OK deskB layout: WATCH | LEARN over BROWSE`; a deskB with extra panes, or a desk in another window, gets a WARN and is left alone. Last line:
-  `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N / BROWSE=%N`.
-  OUTBOX (role outbox, issue #151) is opt-in: it is launched only when `roles.toml` `desks` names it or `--only OUTBOX`
-  does; otherwise every run prints `OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down`. When wanted it is split
-  below DECIDE at 40% of the right column (`--dry-run`: `window deskA: OUTBOX (below DECIDE)`), deskA is tidied to
-  `OK deskA layout: AUTH over ROUTE | DECIDE over OUTBOX`, and the last line gains ` / OUTBOX=%N` after DECIDE.
-- Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all six are live
+  `window deskA: ROUTE (left) | DECIDE (right)`, `window deskB: WATCH (left) | LEARN (right)` and `window deskC: LISTEN over BROWSE (left) | OUTBOX (right)` before the launches it
+  would run, plus `window deskA: AUTH (above ROUTE)`. After a run that launched any deskB desk, the window is re-tidied by pane id to WATCH (and its status pane) left | LEARN right (`--dry-run`: `window deskB: tidy layout WATCH | LEARN (after a launch)`); after a run that launched any deskC desk, deskC is re-tidied to LISTEN over BROWSE (40%) left | OUTBOX right, printing `OK deskC layout: LISTEN over BROWSE | OUTBOX` (`--dry-run`: `window deskC: tidy layout LISTEN over BROWSE | OUTBOX (after a launch)`); a window with extra panes, or a desk in another window, gets a WARN and is left alone. Last line:
+  `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N, deskC LISTEN=%N / BROWSE=%N | OUTBOX=%N`.
+  Migration (#208): a fleet from before deskC (BROWSE under LEARN in deskB, or OUTBOX under DECIDE in deskA) gets its live BROWSE and OUTBOX moved into deskC with tmux `join-pane` (or `break-pane`), keeping the same pane ids, and prints `OK BROWSE moved to deskC (pane %N, same id)` (same for OUTBOX). `--only` accepts LISTEN, and `fleet desks restart LISTEN` and `fleet desks restart OUTBOX` work.
+  OUTBOX (role outbox, issue #151) is a default desk since issue #230 (it was opt-in): a `roles.toml` `desks` line or
+  `--only` that leaves it out prints `OUTBOX not in roles.toml desks: left down` (or `not in --only`). It is split
+  as the whole right column of deskC (the `--dry-run` line is `window deskC: LISTEN over BROWSE (left) | OUTBOX (right)`), deskC is tidied to
+  `OK deskC layout: LISTEN over BROWSE | OUTBOX`, and the last line carries ` | OUTBOX=%N` after BROWSE while it runs. Before #208 it sat below DECIDE in deskA.
+- Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all seven are live
   nothing changes (no launch, rename or tag). A dead right desk is relaunched split right of the live left one; a dead
-  left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB` only
+  left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB`/`deskC` only
   when something in it was launched.
 - AUTH on a four-desk fleet: AUTH is split above the live ROUTE and the other panes keep their ids. A dead DECIDE
   comes back as the right column; a dead ROUTE beside a live AUTH comes back under AUTH. After any deskA launch, when
@@ -899,13 +946,14 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   order AUTH, ROUTE, DECIDE, then one custom `select-layout` (left column half the width, AUTH 40% of its height,
   DECIDE the full height; checksum computed like tmux's layout_checksum, so any tmux with custom layouts works). Otherwise the layout
   is left alone with a WARN.
-- Window slots: every run, live desks included, ends with window `deskA` at tmux index 0 and `deskB` at 1. A desk
+- Window slots: every run, live desks included, ends with window `deskA` at tmux index 0, `deskB` at 1 and `deskC` at 2. A desk
   window elsewhere is moved there with `move-window`, or `swap-window` with the window at that index (which takes the
   desk's old index); pane and window ids never change, and the session's current window is selected back.
   Prints `OK window deskA moved to index 0`, `window deskA already at index 0`, or under `--dry-run`
-  `window deskA: placed at index 0` (same for deskB at 1).
-- `fleet launch` (no `--split`) opens the lane window at the first free index from 2 (`new-window -t =SESSION:N`,
-  retried up to 5 times if another launch took N first), so a lane never takes 0 or 1, desks up or not.
+  `window deskA: placed at index 0` (same for deskB at 1, and `window deskC: placed at index 2`).
+- `fleet launch` (no `--split`) opens the lane window at the first free index from 3 (`new-window -t =SESSION:N`,
+  retried up to 5 times if another launch took N first, i.e. tmux says `index N in use`), so a lane never takes 0, 1 or 2,
+  desks up or not.
 - Beside a running fleet: other lanes, including pre-rename ORCHESTRATOR and DECISIONS sessions, keep their windows,
   panes, roster entries and inboxes; nothing is typed into them and no alias map is written.
 - WATCH status pane: when the run launched the WATCH desk, a non-LLM pane split under it (`split-window -v -l 12`)
@@ -914,11 +962,13 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   A run that did not launch WATCH adds none (`WATCH desk not launched by this run: no WATCH status pane`), so a fleet
   whose desks are all live is untouched. `--dry-run` prints `window deskB: WATCH status pane under WATCH` and the
   `would run: tmux split-window ...` line.
+  The split is retried for `FLEET_PANE_RETRY` seconds (30); one that still fails prints `WARN no WATCH status pane:
+  tmux split-window failed: <tmux's error>` and desks up goes on (#190).
 
 ### fleet desks status (bin/fleet-desks, issue #142)
 - `fleet desks status`: read-only, any role (bin/fleet skips the role guard for it). One line per desk, ROUTE DECIDE
-  AUTH WATCH LEARN BROWSE: `live (pane %N)`, `down` (roster pane gone) or `not launched` (OUTBOX, opt-in, gets a line
-  only once launched or named in roles.toml `desks`); WATCH and LEARN add
+  AUTH WATCH LEARN BROWSE LISTEN: `live (pane %N)`, `down` (roster pane gone), `not in roles.toml desks` or `not launched` (OUTBOX gets
+  a line like every desk since issue #230); WATCH, LEARN and LISTEN add
   `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
 
 ### fleet desks restart (bin/fleet-desks-restart, issue #161)
@@ -939,7 +989,20 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   menu, a question picker, an unrecognized screen (`no empty prompt at the cursor (...)`); vim NORMAL mode with an
   empty box is idle; the box's text is never printed, logged or sent). Past `--timeout` (default 900): `FAIL DESK still busy after Ns (why):
   nothing stopped`, exit 1. Then `fleet stop` DESK (a dead pane skips it)
-  and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof]`, both without FLEET_ROLE.
+  and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof] [--resume-prompt F]`, both
+  without FLEET_ROLE. Re-arm (issue #246): when a read saw `status` `shell` and the desk's roster cli is claude (or
+  unset), before the stop `lib/fleet_bg_tasks.py live --transcript <CHOME>/projects/*/<sid>.jsonl --since <roster
+  resumedAt, else at>` lists the background tasks still running: assistant `tool_use` Monitor, or Bash with
+  `run_in_background: true`, whose `tool_result` gave a task id (`Monitor started (task X`, `running in background with
+  ID: X`), with no end: no `<task-notification>` naming it with `<status>completed|failed|killed|stopped</status>` or
+  `[Monitor expired after`, no TaskStop/KillShell/KillBash naming it, and (Monitor, not `persistent`) start +
+  `timeout_ms` still ahead; identical inputs listed once. A non-empty list is written to `$FLEET_STATE/desks/DESK.rearm.json`
+  and `fleet_bg_tasks.py prompt` turns it into `desks/DESK.rearm-prompt.txt`: one `Monitor <input JSON>` line per
+  Monitor to re-arm first, `Bash <input JSON>` lines for background shells (re-run only a standing watch), passed as
+  `--resume-prompt`; claude gets it as `--resume SID -- "<prompt>"`, its first turn. Log: `re-arm: N background
+  task(s) still running, recorded in ...`; outcome line: `its resume prompt told it to re-arm first the N background
+  task(s) that stopped with the old pane (...)`. No transcript, a read error or an empty list: a `re-arm: ...` log line,
+  no prompt, and the outcome line keeps `re-arm any standing Monitor or watch now`; it never fails the restart.
   Checks: a new live pane, the same `session_id`, and `ROLE-CURRENT ok|FAIL|unverified`: the launch script was
   rewritten by this run, and the role text the relaunch runs on starts with the kit's `roles/<role>.md`. claude: the
   script's `--append-system-prompt-file`. codex, kiro, agy, opencode (issue #172): the script passes the role
@@ -954,8 +1017,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   ROUTE (once when DESK is ROUTE): `desk restart of DESK done: ...` or `desk restart of DESK FAILED: ...`.
 
 ### fleet auto (lib/fleet_auto.py, issue #142)
-- `fleet auto status [watch|learn|all] [--json]`, `fleet auto off [watch|learn|all] [--for D] [--why TEXT]`,
-  `fleet auto on [watch|learn|all]`. The desk defaults to `all`. Text: `WATCH auto: on`, `LEARN auto: off (since 14:02,
+- `fleet auto status [watch|learn|listen|all] [--json]`, `fleet auto off [watch|learn|listen|all] [--for D] [--why TEXT]`,
+  `fleet auto on [watch|learn|listen|all]`. The desk defaults to `all`. Text: `WATCH auto: on`, `LEARN auto: off (since 14:02,
   back on at 16:02)` (local time; another day adds `MM-DD`). `--json`: `{"desks": [{"desk","on","since","until","by",
   "why","text"}]}`. Exit 2 on an unknown desk, verb or option, a bad `--for` (`fleet_stale.parse_duration`: 30m, 2h,
   1d) or `on --for`; nothing is written then.
@@ -966,15 +1029,18 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   no `verbatim`, so LEARN sync skips it). `by` = `$FLEET_NAME`, else `human` (`ui` from the page).
 - Python API for the gates: `fleet_auto.is_on(desk)`, `state(desk)`, `why_skipped(desk, what)` (the one line a skipped
   path prints), `set_auto(which, on, for_=None, why=None, by=None)`.
-- Off stops: WATCH = the scheduled `fleet watch run` loop, `fleet probe due --start`, the live-nudge watcher's timer
-  nudges; LEARN = `fleet learn sync` without `--force`, and WATCH's LEARN-ITEM hand-offs. Not stopped: `fleet watch run
+- Off stops: WATCH = the scheduled `fleet watch run` loop and `fleet probe due --start`; LISTEN (#208) = the live-nudge
+  watcher's timer nudges (its target is now LISTEN) and problem probes; LEARN = `fleet learn sync` without `--force`, and WATCH's LEARN-ITEM hand-offs. Not stopped: `fleet watch run
   --once`, `fleet watch poll-now NAME`, `fleet probe start`, `fleet learn sync --force`, hand-sent messages, the desks.
 - Where it shows: `fleet watch status` (a `WATCH auto: ...` line; the pane's `a` key toggles WATCH), the watch and learn
   snapshots (`"auto": state`), the LEARN quiz status line (`; LEARN auto: off (...)`, only while off), `fleet desks status`,
   the ROUTE board's last-answers table (the row's `text`), and the pages: `GET|POST /api/v1/auto` on the hub (docs/ui/api-v1.md)
   plus `GET|POST /watch/api/auto` and `/learn/api/auto` on the standalone servers, desk fixed to the page's own.
+- `listen` fallback (#208): with no `listen` entry in `auto.json`, LISTEN follows WATCH's entry, so an old `fleet auto off watch`
+  keeps the live-call half off; an explicit `fleet auto on listen` or `off listen` stands on its own. `fleet cost-mode on`
+  turns listen off too and restores it after.
 - A malformed `auto.json`, a wrong-shaped entry or a bad `$FLEET_AUTO_NOW` reads as on (fail open). The gated loops
-  re-read the state each pass. `$FLEET_WATCH_MAX_LOOPS` bounds `fleet watch run`'s loop (tests). While WATCH is off the
+  re-read the state each pass. `$FLEET_WATCH_MAX_LOOPS` bounds `fleet watch run`'s loop (tests). While LISTEN is off the
   live-nudge watcher marks nothing seen, so a call still under 15 minutes old gets its nudge once auto is back on.
 
 ### roles.toml (lib/fleet_roles.py, issue #143)
@@ -982,7 +1048,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   subset: `[table]`, `key = value`, `"strings"` (JSON escapes) or `'literal'`, integers, booleans, one-line string
   lists (trailing comma allowed), `#` comments outside quotes. Roles: route decide auth watch learn browse outbox worker.
 - Top level: `desks` (list of ROUTE DECIDE AUTH WATCH LEARN BROWSE OUTBOX, no repeats, must hold ROUTE and DECIDE;
-  with no file the default is every desk but OUTBOX, which is opt-in),
+  with no file the default is every desk, OUTBOX included since issue #230),
   `cost_tag` (`[A-Za-z0-9._:/#-]+`). Tables: `[model]` (role or `default` = model name; Claude lanes only),
   `[wake]` (role or `default` = `event` | `cron:<D>` | `expiry`, expiry for auth only), `[idle_park]` (auth watch
   learn browse or `default` = `<D>` | `off`; route, decide and worker are refused), `[register_renew]` (`every` D and
@@ -1001,17 +1067,24 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - No scheduler: the tick hooks run only when someone runs `fleet tick` (ROUTE, every few turns). `$FLEET_NOW`
   (epoch seconds) is the tick's clock, hooks included.
 
-### Cost mode (lib/fleet_cost_mode.py, issue #147)
-- `fleet cost-mode on | off | status [--json]` (also `python3 lib/fleet_cost_mode.py ... | is-on | ls-line | guard
-  [--yes]`). State `$FLEET_STATE/cost-mode.json` `{"on", "since", "by", "autoPrior": {"watch"|"learn": entry|null}}`;
-  `FLEET_COST_MODE=on|off` beats it (env on with no state: the preset applies, auto is untouched). Each flip appends a
-  `kind: cost-mode` row to decisions-log.jsonl. `on` twice keeps the first `autoPrior`.
-- Preset (`fleet_roles.COST_PRESET`, applied in `fleet_roles.explain`, the one choke point for `resolve`, `show`,
-  `idle_park_secs` and the tick hooks): model `sonnet` for route decide auth watch learn browse probe worker (Claude
+### Cost mode (lib/fleet_cost_mode.py, issues #147, #267)
+- `fleet cost-mode on [PART...] | off | status [--json]` (also `python3 lib/fleet_cost_mode.py ... | is-on | ls-line |
+  guard [--yes]`). PART: `model`, `wake`, `idle_park`, `auto` or `all` (aliases `idle-park`, `loops` = auto); no PART:
+  `fleet_roles.COST_DEFAULT_PARTS` = wake idle_park auto (model kept). An unknown part exits 2 and changes nothing.
+  State `$FLEET_STATE/cost-mode.json` `{"on", "since", "by", "parts": [...], "autoPrior": {"watch"|"learn"|"listen":
+  entry|null}}` (autoPrior only while `auto` is a part); a file with no valid `parts` (written before v0.56.0) reads as
+  the default set. `FLEET_COST_MODE=on|off` beats it, parts from `FLEET_COST_MODE_PARTS` (env on with no state: auto is
+  untouched). `fleet_roles.cost_mode()` returns `{"on", "source", "since", "by", "parts"}`; `fleet_roles.part_on(part)`
+  is the check. Each flip or part change appends a `kind: cost-mode` row (with `parts`) to decisions-log.jsonl. `on`
+  with the same parts changes nothing and keeps the first `autoPrior`; `on` with other parts replaces the set (adding
+  auto snapshots then turns it off, dropping it restores as `off` does). `status --json` adds `parts`; `keys` and
+  `lanes` cover only the parts that are on.
+- Preset (`fleet_roles.COST_PRESET`, applied per part in `fleet_roles.explain`, the one choke point for `resolve`, `show`,
+  `idle_park_secs` and the tick hooks; a setting applies only while its part is on): model `sonnet` for route decide auth watch learn browse probe worker (Claude
   only; a worker goal `complexity` >= `cost_worker_top_model_min_complexity` gets `opus`), wake `event` (auth
   `expiry`), idle_park `15m` for auth watch learn browse. Resolution: CLI flag > roles.toml > cost-mode > kit; source
   `cost-mode`.
-- Auto: `on` saves the watch and learn auto.json entries, then `fleet_auto.set_auto(desk, False, by="cost-mode")`.
+- Auto part: `on` saves the watch, learn and listen auto.json entries, then `fleet_auto.set_auto(desk, False, by="cost-mode")`.
   `off` calls `fleet_auto.restore_entry(desk, prior)` for each desk whose entry is still `by: cost-mode`; an entry
   changed by hand meanwhile is kept (`WATCH auto kept: ...`).
 - New roles.toml top-level keys: `cost_worker_top_model_min_complexity` (int 1..10, kit 4), `cost_fresh_context_tokens`
@@ -1035,7 +1108,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `cost_fresh_context_tokens` reopens `--fresh` from `$FLEET_STATE/handoff/NAME.md` (rewritten when older than the
   transcript): `reopen NAME fresh: context N tokens > cost mode threshold M (handoff PATH)`. A worker whose goal is
   active (transcript, else roster `goalState`) always resumes, since a fresh start would drop its goal.
-- `fleet ls` prints `cost mode: on (since HH:MM by NAME)[, spend P% of cap | , spend unknown]` after the lanes while on (`MM-DD HH:MM` when not today).
+- With any parts on: the spend guard, the launch's `CLAUDE_CODE_DISABLE_ARTIFACT=1` and the fresh reopen apply (`is-on`).
+  WATCH's scheduled suggested-repo refresh and its repo call skip only with the `auto` part (`auto_part_on()`).
+- `fleet ls` prints `cost mode: on (since HH:MM by NAME), parts P...[, spend P% of cap | , spend unknown]` after the lanes while on (`MM-DD HH:MM` when not today).
 
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`
@@ -1066,6 +1141,55 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `/tmp/cdp-toolkit`), B = the rest. No such directory: just `chrome tabs: N`. N > `FLEET_TAB_WARN` (default 50) adds
   `WARN chrome tabs N > T (FLEET_TAB_WARN): close only tabs you opened yourself (origin agent); never an unknown-origin tab`. Chrome unreachable or bad JSON: `chrome tabs:
   unavailable`, exit status unchanged. Never opens or closes a tab.
+  After that (text and `--json`; lines to stderr under `--json`; `--no-hooks` skips it) tick runs the PR ledger's
+  backfill (`fleet pr-ledger tick`, issue #213) when the last complete scan is at least `FLEET_PR_LEDGER_EVERY` seconds
+  old (default 86400), bounded by `FLEET_PR_LEDGER_BUDGET` seconds (default 20; a partial scan continues next tick).
+  It prints `pr-ledger: backfill +N row(s)[, partial (continues next tick)]` only on news. `FLEET_PR_LEDGER=off` skips it.
+  Outside the roles.toml gate: it runs with no roles.toml.
+- `fleet who-opened <pr-url | owner/repo#N | host/owner/repo#N> [--json]` (issue #213): read-only. Prints
+  `owner/repo#N  URL`, then `opened by:` (a hook or manual row) or `linked by:` (backfill only) with lane, CLI, session
+  id, source and time, and the transcript path; every other session that linked the PR follows as `also linked:`. Rank:
+  hook and shim, manual, backfill, then earliest. A PR missing from the ledger triggers one incremental backfill first; still
+  missing: `not in the PR ledger`, exit 1. Bad ref: exit 2. Host defaults to github.com; URLs may carry `/files` or a query.
+- `fleet pr-ledger hook|shim|record|backfill|tick|ls|path` (issue #213, lib/fleet_pr_ledger.py):
+  - `hook`: the PostToolUse Bash hook in every `roles/<role>.claude.json` except probe. The shell guard passes only hook
+    JSON holding `pr create` or `mr create`; the Python side records a row (source hook, cli claude, session id and
+    transcript path from the hook JSON, lane `$FLEET_NAME`) for each PR URL in the tool output when the command runs
+    `gh pr create` or `glab mr create`. No `$FLEET_MESH` (not a lane): a no-op. Always exit 0, prints nothing.
+  - `shim [--last] FILE` (issue #232): the recorder behind `lib/pr-shim/gh` (and `glab`, a symlink to it). FILE holds
+    the stdout of a `gh pr create` (`glab mr create`) that exited 0; one row per PR URL in it (`--last`, for a
+    terminal run's typescript, issue #238: only the last PR URL) (source shim, lane `$FLEET_NAME`, CLI
+    and session id from the lane's roster entry read now, transcript empty). A lane whose roster cli is claude is
+    skipped: the hook is the writer for that kind. The ledger lock is waited on for up to 10 s, then the row is appended
+    anyway. Always exit 0, prints nothing.
+  - The shim (`lib/pr-shim/gh`): every lane's launch script has `export PATH=<kit>/lib/pr-shim:$PATH` right after the
+    `FLEET_NAME` line (`FLEET_PR_SHIM=0` at launch leaves it out; an `--env PATH=...` comes later and wins). It drops
+    its own dir from PATH, runs the next `gh` with the same args, stdin, cwd and env, and execs it untouched for every
+    command but `pr create`, outside a lane (no `FLEET_NAME` or `FLEET_STATE`), or with `FLEET_PR_SHIM=0`. For
+    `pr create` in a lane: stdout through `tee` to a 0600 temp file, stderr untouched, exit with gh's code, then
+    `shim FILE` on exit 0. From a terminal (stdin, stdout and stderr all a tty; issue #238) gh runs as
+    `script -q FILE gh ...` (BSD) or `script -q -e -c "<argv quoted by printf %q>" FILE` (util-linux), which exit
+    with gh's code, so gh keeps its terminal; then `shim --last FILE`. A terminal stdout with stdin or stderr
+    redirected, or no script, execs gh untouched and records nothing. No gh after it on
+    PATH: `gh: command not found`, exit 127.
+  - Codex login shells (issue #238): a codex lane's script also has
+    `[ "${ZDOTDIR:-}" = <zd> ] || { [ -z "${ZDOTDIR+x}" ] || export FLEET_USER_ZDOTDIR="$ZDOTDIR"; export ZDOTDIR=<zd>; }`
+    with `<zd>` = `<kit>/lib/pr-shim/zdotdir` (`FLEET_PR_SHIM=0` at launch leaves it out). Each of its `.zshenv`,
+    `.zprofile`, `.zshrc` and `.zlogin` sources the user's file of the same name from their ZDOTDIR
+    (`FLEET_USER_ZDOTDIR`, else `$HOME`, following a ZDOTDIR their `.zshenv` sets), then `after.zsh` moves
+    `lib/pr-shim` to the front of PATH with a string edit (a `typeset -U path` keeps the user's duplicates);
+    `before.zsh` first points a `HISTFILE`, `SHELL_SESSION_DIR` or `SHELL_SESSION_FILE` that a system file set inside
+    the wrapper dir back at the user's ZDOTDIR. ZDOTDIR stays on the wrapper dir after startup: codex's shell
+    snapshot (0.166) runs the login startup and then sources `${ZDOTDIR:-$HOME}/.zshrc` itself, which must come
+    through the wrapper too. Only zsh is covered; codex with a bash shell keeps PATH as bash's startup files leave it.
+  - `record URL [--lane NAME] [--cli C] [--session ID] [--transcript PATH]`: a manual row, for a PR the hook or shim
+    missed; lane defaults to `$FLEET_NAME`, CLI and session id to its roster entry.
+  - `backfill [--projects DIR] [--budget SECS] [--json]`: reads Claude Code's `{"type":"pr-link", "sessionId",
+    "prNumber", "prUrl", "prRepository", "timestamp"}` transcript records from `DIR/*/*.jsonl` (DIR: `--projects`, else
+    `FLEET_CLAUDE_PROJECTS`, else `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`), from each file's saved byte
+    offset, complete lines only. One row per (PR, session) at the earliest link; lane and CLI from the roster
+    (`roster.json`, then `archive/roster-*.json`) by session id. Claude Code writes pr-link when a session links a PR, so
+    a review session can link one it did not open: these rows say "linked".
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
   (`fleet pr-loop lane-state`). It first types `/compact` (guarded: only into an empty, quiet prompt, else it
   refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s) for the CLI's
@@ -1088,6 +1212,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   then deliver. Result text says `reopened`.
 - Shared decisions log `$FLEET_STATE/decisions-log.jsonl`, append-only: `{"id","at","asker","verbatim","relayedTo"}`.
   `decision_answer` appends to it and delivers only to the asker (no ROUTE message). desk.sh `answer` appends too.
+  desk.sh `amend` appends a row with `"amend": true`, `verbatim` = the whole amended answer (`<answer> | amended:
+  <addendum>`) and `amended` = the human's added words; `by`, `kind` and `via` carry over from the answer row. Readers
+  that keep the last row per id see the amended answer (#207).
 - Installers: codex.sh writes `$CODEX_HOME/fleet-<role>.config.toml` from roles/*.codex.toml and
   `$CODEX_HOME/rules/fleet-outbox.rules` from roles/codex-outbox-deny.rules plus `host_executable()` lines for the kit's
   `bin/fleet` and `bin/tafk` (checkout and prefix links): codex execpolicy `forbidden` for `fleet|tafk outbox approve|send`
@@ -1179,15 +1306,15 @@ finding and calling each other. Fleet lanes are tmux panes on one Mac that alrea
 adds discovery and transport they do not need. If a remote or third-party agent ever has to join, the path is an A2A
 gateway lane that turns incoming A2A tasks into `peer_send` and replies from `peer_inbox`, leaving the mesh unchanged.
 
-## WATCH UI (lib/fleet_listen.py)
+## LISTEN UI (lib/fleet_listen.py)
 
 `fleet listen ...` execs `python3 lib/fleet_listen.py ...` (stdlib only). Flags: `--source file|stdin|command|replay|teams-transcript`
 `[ARG]`, `--speakers "A,B"`, `--config FILE`, `--speed N`, `--poll SEC`, `--title T`, `--name NAME` (default
-`WATCH`), `--page`, `--port N`, `--pane-right-of NAME`, `--here`, `--plain`, `--exit-at-eof`. There is no host flag:
+`LISTEN`; `WATCH` before #208), `--page`, `--port N`, `--pane-right-of NAME`, `--here`, `--plain`, `--exit-at-eof`. There is no host flag:
 the page binds 127.0.0.1. Without `--here`/`--plain` (and not `stdin`) it opens a tmux pane (split right of the roster
 pane of NAME, else a window in `$FLEET_TMUX_SESSION`, creating the session if needed), prints
-`OK listener <name> pane=%N`, and runs itself there with `--here`, `FLEET_NAME=<name>`, `FLEET_ROLE=watch`. It does
-not write the roster; it sets the tmux pane option `@fleet-desk watch`, and `fleet cleanup` skips windows holding a pane
+`OK listener <name> pane=%N`, and runs itself there with `--here`, `FLEET_NAME=<name>`, `FLEET_ROLE=listen`. It does
+not write the roster; it sets the tmux pane option `@fleet-desk listen`, and `fleet cleanup` skips windows holding a pane
 with a non-empty `@fleet-desk` (the retired `@fleet-listener 1` tag is no longer skipped). SIGTERM and SIGHUP (kill-pane) flush the batch and stop the source like `q`. The speaker filter applies to what
 is drawn and served (at draw time) as well as to routing.
 
@@ -1247,7 +1374,9 @@ fleet pr-loop eval [FILE|-] [--as R] [--json]
 fleet pr-loop ls [--json]
 fleet pr-loop update <repo>#<n> [FILE|-]
 fleet pr-loop wake <repo>#<n> [--why TEXT]
-fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN]
+fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--config F]
+fleet pr-loop snapshot bitbucket|gitlab <repo path>#<n> [--config F] [--host-name N]
+fleet pr-loop discover [--config F] [--out FILE] [--json] [--ticket-re RX]
 fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>` or nothing; used by fleet park)
 ```
 
@@ -1295,13 +1424,15 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
         "reviewers": ["login", ...],     requested or past reviewers
         "build": "passing|failing|unknown",
         "reviewState": "approved|needs-work|pending",
-        "headSha": "full sha"},
+        "headSha": "full sha",
+        "host": "github|bitbucket|gitlab"},     optional, default github; the loop's goal refreshes with `snapshot <host>`
  "me": {"ids": ["login", ...],           our identities on this host (compared case-insensitively)
         "tickets": ["PROJ-123", ...]},   optional: tickets assigned to us
  "ticket": {"id": "PROJ-123", "assignee": "login" | ["login", ...]},   optional
  "threads": [{"id": "T7", "resolved": false,
               "comments": [{"id": "c1", "author": "login", "at": "ISO-8601", "body": "...",
-                            "replyTo": "c0"}]}],    id and replyTo optional; comments are ordered by `at`
+                            "replyTo": "c0", "bot": true}],    id, replyTo and bot optional; ordered by `at`
+              "general": true}],             optional: an issue-level (non-inline) thread, like id `conversation`
  "tasks": [{"open": true, "text": "..."}],         e.g. PR description checkboxes
  "lastReviewedSha": "sha of our last review" | null,
  "myStamp": {"value": "approved|needs-work", "sha": "sha it was given on"} | null}
@@ -1312,7 +1443,8 @@ from `gh api
 user --jq .login` (unless `--me LOGIN`) and one `gh api graphql` query (url, state, merged, title, body, head ref and
 oid, author, review requests, the last 100 reviews, review threads with comments, the last 100 conversation comments,
 the head commit's `statusCheckRollup`), read-only. Mapping: MERGED -> merged, CLOSED -> declined; review threads ->
-threads; the conversation tab becomes thread `conversation` once we have commented there; rollup SUCCESS -> passing,
+threads; the conversation tab becomes thread `conversation` once we have commented there; a comment whose author's
+`__typename` is `Bot` (GraphQL gives an app's bare slug, no `[bot]` suffix) gets `bot: true`; rollup SUCCESS -> passing,
 FAILURE/ERROR -> failing; `- [ ]`/`- [x]` lines in the body -> tasks; our latest APPROVED or CHANGES_REQUESTED review ->
 `myStamp`, our latest review's commit -> `lastReviewedSha`. A `#N` ticket reads the issue's assignees with `gh api
 repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
@@ -1332,6 +1464,11 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
 - A thread waits on us when it is unresolved and its last comment (by `at`) is not ours: reason `reply-to-us` when we
   spoke earlier in it or the comment's `replyTo` is ours, else `thread-theirs`. A last comment matching
   `\b(fixed|fixes|addressed|implemented|resolved|done|pushed|updated)\b` adds `fix-claimed` (with the sha it names, if any).
+- Bot comments (#256): in an issue-level thread (id `conversation`, or `general: true`) a bot's comment is dropped
+  before the last word is picked, so a deploy preview or CI notice is never a reply waiting on us, while a person's
+  question followed by a bot notice still is. A bot is `bot: true`, `authorType: "Bot"`, a `<name>[bot]` login, or a
+  GitLab `project_<N>_bot_<x>` / `group_<N>_bot_<x>` login. Review (inline) threads keep every author, so a review
+  bot's open finding still counts.
 - Open tasks: reason `open-task` each (a checkbox alone never closes an item: the lane checks the code).
 - Reviewer: `new-commits` (head differs from `lastReviewedSha`), `no-stamp`, `stale-stamp` (stamp sha is not the head).
   Any of reply-to-us, fix-claimed, new-commits, no-stamp or stale-stamp collapses into ONE action: `re-review <sha12>
@@ -1363,6 +1500,72 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   per pass; never to ROUTE; done loops are skipped). Best effort: an error is logged to the watch log and never changes
   DECIDE routing. The pass's JSON result carries `prLoopWakes` when any were sent.
 
+
+### Own-work sweep (lib/fleet_pr_hosts.py, issue #206)
+
+WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET requests and `gh api -X GET` only.
+
+- Config: the `prSweep` block of watch.json (a watch.json may hold only `prSweep`, no `sources`), or a file that is
+  the bare block (`--config`):
+
+```
+"prSweep": {"everyMin": 15,                                   default 15; WATCH runs the sweep when due
+  "hosts": [{"kind": "github", "name": "gh", "me": "login"},  me optional (else `gh api user`)
+            {"kind": "github", "name": "gh-2", "account": "<login>"},  a second gh account: its token
+                                                          (`gh auth token --user <login>`) for every read;
+                                                          or "auth": {"type": "bearer", "token": "<ref>"}
+             "owners": ["<owner>", ...], "repos": ["<owner>/<repo>", ...]},  optional (#258): the repos this
+                                                          entry's account reads for every pr-loop GitHub read
+            {"kind": "bitbucket", "name": "bb", "api": "https://api.bitbucket.org/2.0",   api optional
+             "repos": ["workspace/repo", ...] | "accepted",   "accepted": fleet watch repos accepted list
+             "auth": {"type": "basic", "user": "<name>", "token": "env:BB_TOKEN"}},    or bearer; refs only
+            {"kind": "gitlab", "name": "gl", "api": "https://gitlab.com/api/v4",      api optional (self-managed)
+             "auth": {"type": "bearer", "token": "keychain:gitlab-token"}}],          read_api scope
+  "tickets": [{"kind": "github"},                              is:issue is:open assignee:@me (account/auth too)
+              {"kind": "jira", "api": "https://<site>.atlassian.net", "auth": {...}, "jql": "..."}]}
+```
+
+  `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, a credential outside `auth`, an `account` that is not a GitHub login or sits on a non-github entry. With WATCH automation on and no `prSweep` block at all, `check` prints `WARN prSweep missing while WATCH is on ...` (exit stays 0): the sweep never runs without it (#247).
+- Accounts (#247): a github entry with neither `account` nor `auth` runs `gh` as is, so gh (or a wrapper) picks the account. With `auth` (wins) or `account`, every `gh` read for that entry (`api user`, the searches, the graphql snapshot, the ticket lookup) runs with `GH_TOKEN` set to that token. A bad account is one host error; the other hosts still report.
+- Per-owner accounts (#258): the github host entries are also the one mapping from a repo owner to an account, for every GitHub read a loop makes outside a sweep entry: `fleet pr-loop snapshot github` (so a lane's own refresh and every wake re-snapshot), the ticket lookup inside it, and a DECIDE call's PR subject read (`gh pr view`, `lib/fleet_stale.py`). The entry for `owner/repo` is the first whose `repos` names it, else the first whose `owners` names the owner (case-insensitive). Its `auth` or `account` token is the `GH_TOKEN` of those reads, and `me` is its `me`, else its `account`, else the viewer of the same graphql call, so access and identity come from one account. Every login the github entries name (`me`, `account`) counts as us in `me.ids`, so a PR by either account reads as ours with the right role; `--me LOGIN` pins `me.ids` to exactly that login. No matching entry or no watch.json: gh picks, as before (the graphql variables are named `owner`/`name`, so a gh wrapper that routes by an `owner=` argument sees it). An explicit `GH_TOKEN` or `GITHUB_TOKEN` in the environment wins over the mapping, as it does in gh. A sweep entry with its own `account`/`auth` keeps its token. `fleet watch check` refuses `owners` that is not a list of owner names or sits on a non-github entry, and a github `repos` that is not a list of owner/repo.
+- Reload (#247): a running `fleet watch run` re-reads watch.json before a pass when its mtime changed and prints `fleet watch: watch.json changed, reloaded (prSweep on|off)`. A changed file that fails to load or validate keeps the old config and prints `... is invalid, keeping the old config: <errors>` once per change.
+- Discovery: GitHub runs three searches (`is:pr is:open author:@me`, `review-requested:@me`, `reviewed-by:@me`).
+  Bitbucket Cloud lists each repo's open PRs with `q=state="OPEN" AND (author.uuid="U" OR reviewers.uuid="U")`, U
+  from `GET /user`; `next` links to another origin are refused, so the token stays on the configured host. GitLab
+  needs no repo list: `GET /merge_requests?scope=all&state=opened` once with `author_id=U` and once with
+  `reviewer_id=U`; the key is the MR's `references.full` (`group/sub/project#<iid>`).
+- GitLab snapshot: the MR (`detailed_merge_status: requested_changes` = needs-work), `/approvals` (approved_by = the
+  stamps; an error there is ignored), `/discussions` (system notes skipped; a resolvable discussion is one thread
+  whose later notes reply to its first; general comments form one `conversation` thread once we spoke there; a bot
+  account is told by its login, see Bot comments above), the
+  head pipeline (success = passing, failed or canceled = failing). As on Bitbucket, a stamp's sha is the head.
+- Bitbucket snapshot: comments grouped into threads by their root (`resolution` = resolved, `parent` = replyTo,
+  deleted comments skipped; a root with no `inline` makes the thread `general`, a `user.type` of `app_user` makes the
+  comment `bot`), `/statuses` (any FAILED or STOPPED = failing, all SUCCESSFUL = passing), `/tasks`,
+  participants for reviewState and myStamp. Bitbucket keeps no commit on a vote, so `myStamp.sha` and
+  `lastReviewedSha` are the current head.
+- `discover`: writes every snapshot to `$FLEET_STATE/pr-sweep/sweep-<utc>.jsonl` (newest 20 kept; `--out` to choose)
+  and prints `PENDING <key> host=<h> as=<role> next="<action>" <url>` per PR waiting on us, `QUIET <key> host=<h>
+  as=<role> state=<state>` for the rest, one `TASK-CANDIDATE ticket:<ref> <ref> "<title>" <url>` per assigned ticket,
+  `ERROR <host> <why>` per failure, then `OK <n> PRs, <m> pending, <k> tickets, <e> errors; snapshots in <file>
+  (fleet pr-loop sweep <file>)`. Exit 1 on any error; one host's failure never stops the others.
+- WATCH (`fleet watch run`, step `prSweep`, state `$FLEET_STATE/watch/pr-sweep.json`): when due it runs `discover`
+  and sends DECIDE one `PR-SWEEP <n> pending: <key>(as=<role>,host=<host>) ... file=<snapshots>` line for PRs that
+  are new or changed (a new role, head or next action), one TASK-CANDIDATE per new ticket, and one `FYI WATCH: pr
+  sweep host <name> failed: <why>` per distinct failure. Run result: `prSweep: {prs, pending, sent, tickets, errors,
+  file, at, hosts, failedHosts: [{host, reasons, count}]}`, `"skipped"` when not due, `"failed"` when the sweep raised
+  (then `prSweepFailure: {failedAt, reason}`, reason = the exception type). WATCH never sends to ROUTE and never posts.
+- Run output (#261): each pass that sweeps prints, in plain (non `--json`) mode and to the watch log,
+  `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`
+  (`hosts` = configured PR hosts, `tickets` = new tickets this pass), then one
+  `fleet watch: pr-sweep host <name> failed: <reasons> (<n> error[s])` per failing host or ticket source, `<name>` from
+  watch.json. Reasons come from `sweep_reason`'s fixed set (`http-NNN`, `timeout`, `rate-limited`, `auth`,
+  `refused-redirect`, `bad-config`, `no-identity`, `not-found`, `network`, `error`); the raw error text (which can name
+  an owner, an account or echo a token) never reaches this output. A raised sweep prints
+  `fleet watch: pr-sweep <UTC> failed: <ExceptionType>`. Not due: no line.
+- DECIDE: `fleet decisions intake` forwards a PR-SWEEP line to ROUTE at once, once per file, with no call (`PR-SWEEP
+  ... -> run \`fleet pr-loop sweep <file>\` decidedBy: decide:probe`, log row action `pr-sweep-forward`). ROUTE runs
+  `fleet pr-loop sweep <file>`; each loop lane asks the human before any post.
 ## fleet feed (lib/fleet_feed.py)
 
 `fleet feed ...` execs `python3 lib/fleet_feed.py ...` (stdlib only, issue #37).
@@ -1448,7 +1651,7 @@ bound:  killed (process group) after timeoutSec. A model behind the command need
 
 ```
 fleet watch run [--once] [--force] [--source NAME] [--json]   poll due sources; route to DECIDE and LEARN, never ROUTE
-fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential; --live: call sources, route and transcript liveness
+fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential; WARN when prSweep is missing while WATCH is on; --live: call sources, route and transcript liveness
 fleet watch status [--once] [--interval S]                      terminal status pane (j/k select, p poll, z pause, r resume, h release held, q quit)
 fleet watch stats [--json]                                      counts per kind, dropped per rule
 fleet watch snapshot [--compact]                                snapshot() JSON
@@ -1800,8 +2003,10 @@ fleet bootstrap ...                                                             
     reporting `entryFound`, `hasTotp`, `backend`). The last stdout line is the step's JSON result. Env:
     `FLEET_AUTH_GIT_WEB`, `FLEET_AUTH_GIT_API`, `FLEET_AUTH_GH`, `FLEET_AUTH_SECURITY`, `FLEET_AUTH_INJECTOR_MCP`,
     `FLEET_AUTH_FRESH_BROWSER`, `FLEET_AUTH_GH_CLIENT_ID`, `FLEET_AUTH_GITHOST_WAIT`, `FLEET_AUTH_GITHOST_MOBILE`
-    (sudo "Confirm access" page only), `FLEET_AUTH_GITHOST_MOBILE_WAIT`. `mint` with an entry that has no TOTP seed
-    signs in with GitHub Mobile (#146).
+    (sudo "Confirm access" page only), `FLEET_AUTH_GITHOST_MOBILE_WAIT`, `FLEET_AUTH_GITHOST_NUMBER_GRACE` (seconds
+    DECIDE's native heads-up for the number waits before its tmux notice, default 10; #250). `mint` with an entry
+    that has no TOTP seed signs in with GitHub Mobile (#146); run it in the background so the `WAKE-DECIDE` line
+    can be relayed while the push is open. The step itself shows the number on every attached tmux client and in a macOS notification (#266; test hooks `FLEET_AUTH_TMUX`, `FLEET_AUTH_OSASCRIPT`), so no relay or pipe is needed.
   - `restore git-host --host H --owner O [--ask A<n>]` (auth or unset): cached -> browser (`whoami` then `confirm`,
     only when it reports `{"login": O}`) -> injector (`mint`) -> one deduped DECIDE call. Steps 2 and 3 run in
     `begin`/`end`; after one says `{"ok": true}` the kit probes `GET /user` itself and fails the step if the active gh

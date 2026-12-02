@@ -35,8 +35,8 @@ wfile() { printf '%s\n' "$2" > "$1"; }
 
 # ---- (1) no file: today's output plus one models line; every desk is --model opus
 out=$(up)
-eq "no file: six launches" 6 "$(nlaunch "$out")"
-for r in route decide auth watch learn browse; do eq "no file: $r launches at opus" opus "$(model_of "$out" $r)"; done
+eq "no file: eight launches (OUTBOX a default desk, #230)" 8 "$(nlaunch "$out")"
+for r in route decide auth watch learn browse listen outbox; do eq "no file: $r launches at opus" opus "$(model_of "$out" $r)"; done
 eq "no file: exactly one models line" 1 "$(printf '%s\n' "$out" | grep -c '^models: ')"
 eq "no file: the models line text" "models: kit default opus for every desk (roles.toml: $NOFILE)" "$(printf '%s\n' "$out" | grep '^models: ')"
 ml=$(printf '%s\n' "$out" | grep -n '^models: ' | cut -d: -f1); fl=$(printf '%s\n' "$out" | grep -n '^would run: .* launch ' | head -1 | cut -d: -f1)
@@ -57,11 +57,11 @@ default = "sonnet"
 route = "opus"'
 out=$(up)
 eq "file: ROUTE is opus" opus "$(model_of "$out" route)"
-for r in decide auth watch learn browse; do eq "file: $r is sonnet" sonnet "$(model_of "$out" $r)"; done
+for r in decide auth watch learn browse listen; do eq "file: $r is sonnet" sonnet "$(model_of "$out" $r)"; done
 t "file: no models line when the file sets a model" hasnot "$out" "models: kit default"
 # ---- (3) --model beats the file for every desk
 out=$(up --model haiku)
-for r in route decide auth watch learn browse; do eq "--model haiku: $r is haiku" haiku "$(model_of "$out" $r)"; done
+for r in route decide auth watch learn browse listen; do eq "--model haiku: $r is haiku" haiku "$(model_of "$out" $r)"; done
 eq "--model haiku: one --model per launch line" 0 "$(printf '%s\n' "$out" | grep '^would run: .* launch ' | while read -r l; do printf '%s\n' "$l" | tr ' ' '\n' | grep -cx -- '--model'; done | grep -vc '^1$')"
 t "--model haiku: no models line" hasnot "$out" "models:"
 
@@ -70,10 +70,10 @@ wfile "$F" 'desks = ["ROUTE", "DECIDE", "AUTH"]'
 out=$(up)
 eq "desks list: three launches" 3 "$(nlaunch "$out")"
 for r in route decide auth; do t "desks list: $r launches" test -n "$(launch_line "$out" $r)"; done
-for r in watch learn browse; do t "desks list: $r does not launch" test -z "$(launch_line "$out" $r)"; done
+for r in watch learn browse listen; do t "desks list: $r does not launch" test -z "$(launch_line "$out" $r)"; done
 t "desks list: WATCH reported left down by the file" has "$out" "WATCH not in roles.toml desks: left down"
 t "desks list: no WATCH status pane step" hasnot "$out" "split-window"
-t "desks list: no live-nudge step (WATCH is not wanted)" hasnot "$out" "live-nudge"
+t "desks list: no live-nudge step (LISTEN is not wanted)" hasnot "$out" "live-nudge"
 out=$(up --only ROUTE,DECIDE)
 eq "--only beats the file: two launches" 2 "$(nlaunch "$out")"
 t "--only beats the file: AUTH is left down by --only" has "$out" "AUTH not in --only: left down"
@@ -83,8 +83,8 @@ out=$(up)
 eq "four desks: four launches" 4 "$(nlaunch "$out")"
 t "four desks: deskA is tidied" has "$out" "window deskA: tidy layout AUTH over ROUTE | DECIDE"
 t "four desks: deskB keeps the WATCH status pane" has "$out" "WATCH status pane under WATCH"
-t "four desks: no deskB tidy for the missing LEARN and BROWSE" hasnot "$out" "tidy layout WATCH | LEARN over BROWSE"
-t "four desks: WATCH still gets the live-nudge step" has "$out" "watch live-nudge ensure"
+t "four desks: no deskB tidy for the missing LEARN" hasnot "$out" "tidy layout WATCH | LEARN"
+t "four desks: no LISTEN, so no live-nudge step (issue #208: the watcher is LISTEN's)" hasnot "$out" "watch live-nudge ensure"
 t "four desks: LEARN left down by the file" has "$out" "LEARN not in roles.toml desks: left down"
 # desks status
 st=$("$FLEET" desks status 2>/dev/null)
@@ -100,35 +100,35 @@ export FLEET_ROLES_FILE=$F
 
 # ---- (5) wake sentences, fresh desks only
 wfile "$F" '[wake]
-watch = "event"
+listen = "event"
 route = "cron:30m"
 auth = "expiry"'
 out=$(up)
-wl=$(launch_line "$out" watch); rl=$(launch_line "$out" route); al=$(launch_line "$out" auth); dl=$(launch_line "$out" decide)
-t "wake event: WATCH launch text carries the event sentence" has "$wl" "Wake\ \(roles.toml\):\ event.\ Act\ on\ inbox\ messages\ and\ wakes\ only\;\ do\ not\ arm\ recurring\ timers\,\ loops\ or\ Monitors\ on\ your\ own."
+wl=$(launch_line "$out" listen); rl=$(launch_line "$out" route); al=$(launch_line "$out" auth); dl=$(launch_line "$out" decide)
+t "wake event: LISTEN launch text carries the event sentence" has "$wl" "Wake\ \(roles.toml\):\ event.\ Act\ on\ inbox\ messages\ and\ wakes\ only\;\ do\ not\ arm\ recurring\ timers\,\ loops\ or\ Monitors\ on\ your\ own."
 t "wake event: no live-nudge step" hasnot "$out" "live-nudge ensure"
-t "wake event: it says why" has "$out" "WATCH wake is event (roles.toml): live-nudge watcher not started"
+t "wake event: it says why" has "$out" "LISTEN wake is event (roles.toml): live-nudge watcher not started"
 t "wake cron: ROUTE launch text carries the cron sentence" has "$rl" "Wake\ \(roles.toml\):\ cron:30m.\ fleet\ tick\ sends\ you\ a\ WAKE\ message\ after\ 30m\ idle\;\ between\ wakes\ act\ on\ inbox\ messages\ only\ and\ arm\ no\ timers\ of\ your\ own."
 t "wake expiry: AUTH launch text carries the expiry sentence" has "$al" "Wake\ \(roles.toml\):\ expiry.\ fleet\ tick\ wakes\ you\ before\ a\ git-host\ token\ reaches\ its\ renew\ window\;\ otherwise\ act\ on\ inbox\ messages\ only."
 t "wake unset: DECIDE has no wake sentence" hasnot "$dl" "Wake"
 eq "wake: three sentences in all" 3 "$(printf '%s\n' "$out" | grep -o 'Wake\\ \\(roles.toml' | wc -l | tr -d ' ')"
-# a wake line on another desk leaves WATCH's live-nudge alone
+# a wake line on another desk leaves LISTEN's live-nudge alone
 wfile "$F" '[wake]
 route = "event"'
 out=$(up)
 t "wake on ROUTE only: live-nudge step stays" has "$out" "watch live-nudge ensure"
-# a wake=cron WATCH keeps its live-nudge watcher (only event drops it)
+# a wake=cron LISTEN keeps its live-nudge watcher (only event drops it)
 wfile "$F" '[wake]
-watch = "cron:30m"'
+listen = "cron:30m"'
 out=$(up)
-t "wake cron on WATCH: live-nudge step stays" has "$out" "watch live-nudge ensure"
+t "wake cron on LISTEN: live-nudge step stays" has "$out" "watch live-nudge ensure"
 
 # ---- (6) a bad file: one warning, today's behavior
 wfile "$F" '[model]
 nonsense = "sonnet"'
 both=$(up); out=$(upo)
 eq "bad file: one warning" 1 "$(printf '%s\n' "$both" | grep -c '^fleet: .*roles.toml')"
-eq "bad file: six launches" 6 "$(nlaunch "$out")"
+eq "bad file: eight launches" 8 "$(nlaunch "$out")"
 for r in route decide auth watch learn browse; do eq "bad file: $r launches at opus" opus "$(model_of "$out" $r)"; done
 t "bad file: no wake sentence" hasnot "$out" "Wake (roles.toml)"
 cmp_a=$(printf '%s\n' "$out" | grep -v '^models: ' | sed 's/ --model opus//')

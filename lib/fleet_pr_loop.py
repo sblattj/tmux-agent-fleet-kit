@@ -21,6 +21,12 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         message the loop lane through `fleet send` (which reopens a parked lane first)
   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--ticket-re RE]
         a snapshot from GitHub through `gh api` (read-only)
+  fleet pr-loop snapshot bitbucket|gitlab <repo path>#<n> [--me ID] [--config F] [--host-name N]
+        the same from Bitbucket Cloud, with the host entry (api, auth refs) from watch.json prSweep.hosts
+  fleet pr-loop discover [--config F] [--out F] [--json] [--ticket-re RE]
+        WATCH's sweep (issue #206): every open PR where the human is the author or a reviewer on each prSweep host
+        (github, bitbucket, gitlab), snapshotted into one JSONL file; one PENDING line per PR that waits on us, one
+        TASK-CANDIDATE line per assigned ticket. Read-only. ROUTE starts the loops: fleet pr-loop sweep <file>.
   fleet pr-loop lane-state <lane>    internal (fleet-lifecycle park guard): "<state> <key>" of the lane's loop
 
 States: waiting-on-us | waiting-on-them | done. Registry: $FLEET_STATE/pr-loops.json (flock + tmp/rename).
@@ -49,6 +55,7 @@ FIX_RE = re.compile(r"\b(fixed|fixes|addressed|implemented|resolved|done|pushed|
 SHA_RE = re.compile(r"\b([0-9a-f]{7,40})\b")
 GOAL_TURNS = 300
 WAITING = "waiting-on-us"
+SNAPSHOT_HOSTS = ("github", "bitbucket", "gitlab")
 
 
 # ---------------------------------------------------------------- paths, time, keys
@@ -152,11 +159,32 @@ def _short(sha):
     return (sha or "")[:12] or "the head"
 
 
+BOT_LOGIN_RE = re.compile(r"\[bot\]$|^(?:project|group)_\d+_bot(?:_\w+)?$", re.I)
+
+
+def is_bot(c):
+    """A comment from a bot account: the producer's flag (GitHub author __typename Bot, Bitbucket app_user), an
+    authorType of Bot, or a bot login (GitHub REST's name[bot], GitLab's project_N_bot_x / group_N_bot_x)."""
+    if c.get("bot") is True or str(c.get("authorType") or "").casefold() == "bot":
+        return True
+    return bool(BOT_LOGIN_RE.search(str(c.get("author") or "")))
+
+
+def issue_level(th):
+    """The PR's issue-level comments: the conversation thread (GitHub, GitLab) or a general, non-inline thread."""
+    return str(th.get("id")) == "conversation" or th.get("general") is True
+
+
 def _thread_status(th, ids):
-    """None when the thread waits on nobody we care about, else (code, last comment, fix-claim-sha-or-'')."""
+    """None when the thread waits on nobody we care about, else (code, last comment, fix-claim-sha-or-'').
+    In an issue-level thread a bot's comment (a deploy preview, a CI notice) is no reply: it is dropped before the
+    last word is picked. Review threads keep every author, so a review bot's open finding still counts."""
     if th.get("resolved"):
         return None
-    cs = sorted((c for c in th.get("comments") or [] if isinstance(c, dict)), key=lambda c: str(c.get("at") or ""))
+    cs = [c for c in th.get("comments") or [] if isinstance(c, dict)]
+    if issue_level(th):
+        cs = [c for c in cs if not is_bot(c)]
+    cs = sorted(cs, key=lambda c: str(c.get("at") or ""))
     if not cs:
         return None
     last = cs[-1]
@@ -182,7 +210,7 @@ def evaluate(snap, as_=None, regex=None):
     role = as_ or ownership(snap, regex)
     head = pr.get("headSha") or ""
     out = {"key": pr.get("key"), "as": role, "url": pr.get("url") or "", "branch": pr.get("branch") or "",
-           "headSha": head, "ticket": ticket_id(snap, regex)}
+           "headSha": head, "ticket": ticket_id(snap, regex), "host": pr.get("host") or "github"}
     reasons, actions = [], []
 
     def why(code, text):
@@ -396,7 +424,7 @@ def lane_status(lane):
 def _apply_eval(entry, ev):
     entry.update({"state": ev["state"], "reasons": ev["reasons"], "next": ev["next"], "actions": ev["actions"],
                   "updated": now_iso()})
-    for k in ("headSha", "branch", "url", "ticket"):
+    for k in ("headSha", "branch", "url", "ticket", "host"):
         if ev.get(k):
             entry[k] = ev[k]
     return entry
@@ -404,18 +432,20 @@ def _apply_eval(entry, ev):
 
 # ---------------------------------------------------------------- the loop lane's goal
 
-def goal_doc(key, role, lane, url=""):
+def goal_doc(key, role, lane, url="", host="github"):
     """The living goal JSON for a loop lane (fleet-goal schema). The gate id names the exit, so its PASS line can
     only honestly be printed once `fleet pr-loop eval` says done."""
     repo, n = parse_key(key)
-    gh = "fleet pr-loop snapshot github %s > SNAP.json" % key
+    host = host if host in SNAPSHOT_HOSTS else "github"
+    gh = "fleet pr-loop snapshot %s %s > SNAP.json" % (host, key)
     return {
         "goal": ("PR loop for %s as %s (%s). Keep this PR moving until `fleet pr-loop eval SNAP.json` says done "
                  "(merged or declined). This is a standing loop: it is never achieved while the state is "
                  "waiting-on-us or waiting-on-them." % (key, role, url or "url in the snapshot")),
         "phases": [
-            {"id": "P1-snapshot", "title": "Refresh the snapshot: `%s` on GitHub, else fill the host-neutral schema "
-             "(INTERFACES.md, PR loops) from the code host's CLI into SNAP.json" % gh},
+            {"id": "P1-snapshot", "title": "Refresh the snapshot: `%s` (%s), or if that host has no "
+             "producer, fill the host-neutral schema (INTERFACES.md, PR loops) from the code host's CLI into SNAP.json"
+             % (gh, host)},
             {"id": "P2-eval", "title": "Run `fleet pr-loop eval SNAP.json`, then `fleet pr-loop update %s SNAP.json`"
              % key},
             {"id": "P3-work", "title": "For each action, do the read-only work: re-review the head sha, verify a "
@@ -423,12 +453,14 @@ def goal_doc(key, role, lane, url=""):
              "resolve)"},
             {"id": "P4-decide", "title": "Open exactly ONE DECIDE call per item (decision_open) with the draft "
              "text attached and `subject: {ref: \"<owner/repo>#<n>\", headSha: \"<the sha you reviewed>\"}`, so a pick "
-             "is refused if the PR moves before the answer (#140); record it in openCalls; post on the code host "
+             "is refused if the PR moves before the answer (#140); record it in openCalls with status open and blocks "
+             "[\"P4-decide\", \"P5-wait\", \"G1-pr-loop-eval-done\"]; post on the code host "
              "only after the human's answer. A `[refresh Qn]` message means the PR moved or the call went stale: "
              "re-check, then decision_refresh (still holds) or decision_revise (it changed)"},
-            {"id": "P5-wait", "title": "When the state is waiting-on-them, or only openCalls remain, say so once and "
-             "end the turn; a `fleet pr-loop wake %s` message (new commit, comment or reply) starts the next pass"
-             % key},
+            {"id": "P5-wait", "title": "When only openCalls remain, run `fleet-goal wait` on this goal file as the "
+             "turn's last command and end the turn: the answer re-arms the goal (#259). When the state is "
+             "waiting-on-them, say so once and end the turn; a `fleet pr-loop wake %s` message (new commit, comment "
+             "or reply) starts the next pass" % key},
         ],
         "gates": {
             "G1-pr-loop-eval-done": "the last `fleet pr-loop eval` on a fresh snapshot printed state=done; never "
@@ -440,11 +472,12 @@ def goal_doc(key, role, lane, url=""):
             "never batch several posts into one DECIDE call, and never send DECIDE a rollup or a report instead of "
             "the call",
             "never answer 'are there todo items?' from task checkboxes alone: use `fleet pr-loop eval`",
-            "never treat the goal as achieved while the state is waiting-on-us",
+            "never treat the goal as achieved while the state is waiting-on-us (a GOAL WAIT on open calls is a "
+            "pause the answer re-arms, not achieved)",
         ],
-        "nextAction": "P1-snapshot: refresh the snapshot of %s/pull/%d, evaluate it, and record it with "
-                      "`fleet pr-loop update %s`." % (repo, n, key),
-        "prLoop": {"key": key, "as": role, "lane": lane, "url": url},
+        "nextAction": "P1-snapshot: refresh the snapshot of %s (%s), evaluate it, and record it with "
+                      "`fleet pr-loop update %s`." % (key, url or "%s/pull/%d" % (repo, n), key),
+        "prLoop": {"key": key, "as": role, "lane": lane, "url": url, "host": host},
     }
 
 
@@ -452,13 +485,13 @@ def _run(argv, **kw):
     return subprocess.run(argv, capture_output=True, text=True, **kw)
 
 
-def _write_goal(key, role, lane, url):
+def _write_goal(key, role, lane, url, host="github"):
     """Create (or reuse) the goal file and the condition file. Returns (goal path, condition path)."""
     os.makedirs(loop_dir(), exist_ok=True)
     goal = os.path.join(loop_dir(), lane + ".goal.json")
     cond = os.path.join(loop_dir(), lane + ".cond.txt")
     fg = os.path.join(ROOT, "bin", "fleet-goal")
-    doc = goal_doc(key, role, lane, url)
+    doc = goal_doc(key, role, lane, url, host)
     if not os.path.exists(goal):
         r = _run(["bash", fg, "new", goal, "--goal", doc["goal"], "--report-to", "ROUTE"])
         if r.returncode != 0:
@@ -517,6 +550,7 @@ def start(key, role, cli="claude", dir_=None, no_proof=False, dry_run=False, ev=
     if cur and cur.get("state") != "done" and status in ("live", "parked"):
         return ("LIVE" if status == "live" else "PARKED"), lane
     url = (ev or {}).get("url") or (cur or {}).get("url") or ""
+    host = (ev or {}).get("host") or (cur or {}).get("host") or "github"
     if dry_run:
         out("would run: fleet-goal new %s/%s.goal.json --goal <pr-loop goal for %s> --report-to ROUTE" % (
             loop_dir(), lane, key))
@@ -524,14 +558,14 @@ def start(key, role, cli="claude", dir_=None, no_proof=False, dry_run=False, ev=
             loop_dir(), lane, GOAL_TURNS))
         out("would run: %s" % " ".join(["fleet"] + launch_argv(lane, cli, "%s/%s.cond.txt" % (
             loop_dir(), lane), dir_, no_proof, yes)[1:]))
-        out("goal: %s" % goal_doc(key, role, lane, url)["goal"])
+        out("goal: %s" % goal_doc(key, role, lane, url, host)["goal"])
         return "DRY", lane
     _guard("start")
-    _goal, cond = _write_goal(key, role, lane, url)
+    _goal, cond = _write_goal(key, role, lane, url, host)
     r = _run(launch_argv(lane, cli, cond, dir_, no_proof, yes), stdin=subprocess.DEVNULL, timeout=900)
     if r.returncode != 0:
         raise RuntimeError("fleet launch %s: %s" % (lane, (r.stderr.strip() or r.stdout.strip())[-400:]))
-    entry = {"key": key, "as": role, "lane": lane, "cli": cli, "goal": _goal, "createdAt": now_iso(),
+    entry = {"key": key, "as": role, "lane": lane, "cli": cli, "host": host, "goal": _goal, "createdAt": now_iso(),
              "state": WAITING, "next": "refresh the snapshot and run one loop pass",
              "reasons": [{"code": "started", "text": "loop started; first pass pending"}], "actions": []}
     if ev:
@@ -582,17 +616,17 @@ def check_snap(s):
 
 # ---------------------------------------------------------------- GitHub producer (gh api, read-only)
 
-GQL = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+GQL = """query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){
 url state merged title body headRefName headRefOid author{login}
 reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
 reviews(last:100){nodes{state author{login} commit{oid} submittedAt}}
-reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{login} createdAt body replyTo{databaseId}}}}}
-comments(last:100){nodes{databaseId author{login} createdAt body}}
+reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
+comments(last:100){nodes{databaseId author{__typename login} createdAt body}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}}"""
 
 
-def _gh(args):
-    r = _run(["gh"] + args, timeout=120)
+def _gh(args, token=None):
+    r = _run(["gh"] + args, timeout=120, **({"env": dict(os.environ, GH_TOKEN=token)} if token else {}))
     if r.returncode != 0:
         raise RuntimeError("gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or r.stdout.strip())[-300:]))
     return r.stdout
@@ -602,17 +636,34 @@ def _login(o):
     return ((o or {}).get("login") or (o or {}).get("slug") or "") if isinstance(o, dict) else ""
 
 
-def snapshot_github(key, me=None, regex=None):
+def _bot_author(o):
+    """GraphQL names a GitHub App's account by its bare slug (no [bot] suffix); only __typename tells it apart."""
+    return isinstance(o, dict) and o.get("__typename") == "Bot"
+
+
+def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False):
+    """One GitHub snapshot. Issue #258: with no explicit token, CFG (a prSweep block) maps the repo's owner to the
+    account every read runs as (fleet_pr_hosts.github_auth_for_repo); `me` is the given one, else that entry's, else
+    the viewer of the same graphql call, so identity and access always come from one account. Every login the
+    github entries name counts as us too, unless PIN_ME (`--me`): then ids is exactly [me]. The graphql variables
+    are named owner/name so an argv-routing gh wrapper sees the owner."""
     repo, n = parse_key(key)
     owner, name = repo.split("/", 1)
-    if not me:
-        me = _gh(["api", "user", "--jq", ".login"]).strip()
-    d = json.loads(_gh(["api", "graphql", "-f", "query=" + GQL, "-f", "o=" + owner, "-f", "r=" + name,
-                        "-F", "n=%d" % n]))
+    H = _hosts()
+    pinned = bool(me) and pin_me
+    if token is None and cfg:
+        token, mapped_me = H.github_auth_for_repo(cfg, repo)
+        me = me or mapped_me
+    d = json.loads(_gh(["api", "graphql", "-f", "query=" + GQL, "-f", "owner=" + owner, "-f", "name=" + name,
+                        "-F", "n=%d" % n], token=token))
     p = ((d.get("data") or {}).get("repository") or {}).get("pullRequest")
     if not p:
         raise RuntimeError("gh api graphql: no pull request %s" % key)
-    ids = {me.casefold()}
+    if not me:
+        me = _login((d.get("data") or {}).get("viewer")) or _gh(["api", "user", "--jq", ".login"],
+                                                                 token=token).strip()
+    me_ids = [me] + ([] if pinned else [x for x in H.github_logins(cfg) if x.casefold() != me.casefold()])
+    ids = {x.casefold() for x in me_ids}
     st = "merged" if p.get("merged") or p.get("state") == "MERGED" else (
         "declined" if p.get("state") == "CLOSED" else "open")
     reviews = sorted((r for r in (p.get("reviews") or {}).get("nodes") or [] if r),
@@ -649,10 +700,13 @@ def snapshot_github(key, me=None, regex=None):
                     "body": c.get("body") or ""}
             if c.get("replyTo"):
                 item["replyTo"] = str(c["replyTo"].get("databaseId"))
+            if _bot_author(c.get("author")):
+                item["bot"] = True
             cs.append(item)
         threads.append({"id": t.get("id"), "resolved": bool(t.get("isResolved")), "comments": cs})
-    conv = [{"id": str(c.get("databaseId")), "author": _login(c.get("author")), "at": c.get("createdAt"),
-             "body": c.get("body") or ""} for c in (p.get("comments") or {}).get("nodes") or [] if c]
+    conv = [dict({"id": str(c.get("databaseId")), "author": _login(c.get("author")), "at": c.get("createdAt"),
+                  "body": c.get("body") or ""}, **({"bot": True} if _bot_author(c.get("author")) else {}))
+            for c in (p.get("comments") or {}).get("nodes") or [] if c]
     if any(c["author"].casefold() in ids for c in conv):
         # the conversation tab counts as one thread once we have spoken in it: a later comment is a reply to us
         threads.append({"id": "conversation", "resolved": False, "comments": conv})
@@ -664,12 +718,12 @@ def snapshot_github(key, me=None, regex=None):
     snap = {"pr": {"key": key, "url": p.get("url") or "", "state": st, "author": _login(p.get("author")),
                    "title": p.get("title") or "", "branch": p.get("headRefName") or "", "reviewers": reviewers,
                    "build": build, "reviewState": review_state, "headSha": p.get("headRefOid") or ""},
-            "me": {"ids": [me]}, "threads": threads, "tasks": tasks,
+            "me": {"ids": me_ids}, "threads": threads, "tasks": tasks,
             "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp}
     tid = ticket_id(snap, regex)
     if tid and tid.startswith("#"):
         try:
-            iss = json.loads(_gh(["api", "repos/%s/issues/%s" % (repo, tid[1:])]))
+            iss = json.loads(_gh(["api", "repos/%s/issues/%s" % (repo, tid[1:])], token=token))
             snap["ticket"] = {"id": tid, "assignee": [_login(a) for a in iss.get("assignees") or []]}
         except (RuntimeError, ValueError):
             pass
@@ -812,12 +866,113 @@ def cmd_wake(a):
 
 
 def cmd_snapshot(a):
-    if a.host != "github":
-        _die("snapshot: only the github producer ships; fill the schema by hand for other hosts", 2)
+    if a.host not in SNAPSHOT_HOSTS:
+        _die("snapshot: producers ship for %s; fill the schema by hand for other hosts" % ", ".join(SNAPSHOT_HOSTS), 2)
     try:
-        print(json.dumps(snapshot_github(a.key, a.me, a.ticket_re)))  # one line: appends to JSONL
+        if a.host == "github":
+            try:  # the per-owner account mapping (issue #258); none (no watch.json) = gh picks, as before
+                cfg = sweep_config(a.config)
+            except (OSError, ValueError):
+                if a.config:
+                    raise
+                cfg = None
+            snap = snapshot_github(a.key, a.me, a.ticket_re, cfg=cfg if isinstance(cfg, dict) else None,
+                                   pin_me=bool(a.me))
+            snap["pr"]["host"] = "github"
+        else:
+            H = _hosts()
+            repo, _n = parse_key(a.key)
+            hosts = [h for h in (sweep_config(a.config).get("hosts") or []) if isinstance(h, dict)
+                     and h.get("kind") == a.host and (not a.host_name or H.host_name(h) == a.host_name)]
+            if not hosts:
+                raise ValueError("no %s host in prSweep.hosts of %s" % (a.host, a.config or "watch.json"))
+            cfg = next((h for h in hosts if isinstance(h.get("repos"), list) and repo in h["repos"]), hosts[0])
+            host = H.host_for(cfg, state=state_dir())
+            snap = host.snapshot(a.key, [a.me] if a.me else host.me())
+        print(json.dumps(snap))  # one line: appends to JSONL
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
         _die("snapshot: %s" % e)
+    except Exception as e:  # noqa: BLE001  HostError: the host's message, never a credential
+        _die("snapshot: %s" % e)
+
+
+# ---------------------------------------------------------------- discover (WATCH's sweep, issue #206)
+
+def _hosts():
+    import fleet_pr_hosts
+    return fleet_pr_hosts
+
+
+def sweep_config(path=None):
+    """The prSweep block: from FILE (a whole watch.json or the bare block), else $FLEET_STATE/watch.json."""
+    p = path or os.path.join(state_dir(), "watch.json")
+    with open(p) as f:
+        text = f.read()
+    try:
+        import fleet_watch_contract as C
+        d = json.loads(C.strip_jsonc(text))
+    except ImportError:
+        d = json.loads(text)
+    if not isinstance(d, dict):
+        raise ValueError("%s is not an object" % p)
+    return d.get("prSweep") if "prSweep" in d else d
+
+
+def sweep_dir():
+    return os.path.join(state_dir(), "pr-sweep")
+
+
+def pending_line(ev):
+    return "PENDING %s host=%s as=%s next=%s %s" % (ev["key"], ev.get("host") or "github", ev["as"],
+                                                     json.dumps(ev["next"]), ev.get("url") or "-")
+
+
+def discover(cfg, out_path=None, regex=None, env=None, keep=20):
+    """One sweep over cfg's hosts and ticket sources. Writes every snapshot to one JSONL file (the input of
+    `fleet pr-loop sweep`) and returns {file, evals, pending, tickets, errors}. Read-only on every host."""
+    res = _hosts().sweep(cfg or {}, env, state_dir(), regex)
+    os.makedirs(sweep_dir(), exist_ok=True)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path = out_path or os.path.join(sweep_dir(), "sweep-%s.jsonl" % stamp)
+    fd, tmp = tempfile.mkstemp(prefix=".sweep.", dir=os.path.dirname(os.path.abspath(path)))
+    with os.fdopen(fd, "w") as f:
+        for snap in res["snaps"]:
+            f.write(json.dumps(snap, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+    if not out_path:  # keep the newest few sweep files
+        old = sorted(x for x in os.listdir(sweep_dir()) if x.startswith("sweep-") and x.endswith(".jsonl"))
+        for x in old[:-keep]:
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(sweep_dir(), x))
+    pending = [ev for ev in res["evals"] if ev["state"] == WAITING and ev.get("as")]
+    return {"file": path, "evals": res["evals"], "pending": pending, "tickets": res["tickets"],
+            "errors": res["errors"]}
+
+
+def cmd_discover(a):
+    try:
+        cfg = sweep_config(a.config)
+    except (OSError, ValueError) as e:
+        _die("discover: no prSweep config: %s" % e, 2)
+    r = discover(cfg, a.out, a.ticket_re)
+    if a.json:
+        print(json.dumps({k: (v if k != "errors" else [{"host": h, "error": m} for h, m in v])
+                          for k, v in r.items()}, indent=1))
+    else:
+        H = _hosts()
+        for ev in r["evals"]:
+            if ev in r["pending"]:
+                print(pending_line(ev))
+            else:
+                print("QUIET %s host=%s as=%s state=%s" % (ev["key"], ev.get("host"), ev.get("as") or "none",
+                                                          ev["state"]))
+        for t in r["tickets"]:
+            print(H.task_candidate(t))
+        for h, m in r["errors"]:
+            print("ERROR %s: %s" % (h, m))
+        print("OK %d PRs, %d pending, %d tickets, %d errors; snapshots in %s (fleet pr-loop sweep %s)" % (
+            len(r["evals"]), len(r["pending"]), len(r["tickets"]), len(r["errors"]), r["file"], r["file"]))
+    sys.exit(1 if r["errors"] else 0)
 
 
 def cmd_lane_state(a):
@@ -874,8 +1029,17 @@ def main(argv):
     p.add_argument("host")
     p.add_argument("key")
     p.add_argument("--me")
+    p.add_argument("--config", help="watch.json (or a bare prSweep block): the host entry (bitbucket, gitlab) or "
+                   "the per-owner github account mapping (default $FLEET_STATE/watch.json)")
+    p.add_argument("--host-name", help="which prSweep host entry, by name")
     common(p, as_=False)
     p.set_defaults(fn=cmd_snapshot)
+    p = sub.add_parser("discover")
+    p.add_argument("--config", help="watch.json or a bare prSweep block (default $FLEET_STATE/watch.json)")
+    p.add_argument("--out", help="write the snapshots here (default $FLEET_STATE/pr-sweep/sweep-<utc>.jsonl)")
+    p.add_argument("--json", action="store_true")
+    common(p, as_=False)
+    p.set_defaults(fn=cmd_discover)
     p = sub.add_parser("lane-state")
     p.add_argument("lane")
     p.set_defaults(fn=cmd_lane_state)

@@ -34,7 +34,7 @@ printf '%s\n' 'Do the thing.' > "$T/prompt.txt"
 ctl=$(FAILS=0; t "inner" false; echo "inner_fails=$FAILS")
 t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
 
-ROLES="route decide watch learn auth browse outbox worker"
+ROLES="route decide watch learn auth browse listen outbox worker"
 OLD_ROLES="orchestrator desk listener"  # retired with the pre-desks sessions: no files, refused at launch in every mode
 dry() { "$FLEET" launch --dry-run "$@" 2>&1; }
 
@@ -55,17 +55,18 @@ want_work='["Bash(fleet launch:*)","Bash(tafk launch:*)","Bash(fleet park:*)","B
 want_ob='["Bash(fleet outbox approve:*)","Bash(tafk outbox approve:*)","Bash(fleet outbox send:*)","Bash(tafk outbox send:*)"]'
 G="$ROOT/lib/fleet_role_guard.py"
 for r in $ROLES; do
-  case $r in route) w=$want_orch ;; decide|watch|learn|auth|browse|outbox) w=$want_desk ;; worker) w=$want_work ;; esac
+  case $r in route) w=$want_orch ;; decide|watch|learn|auth|browse|listen|outbox) w=$want_desk ;; worker) w=$want_work ;; esac
   [ "$r" = outbox ] || w=$(jq -cn --argjson w "$w" --argjson o "$want_ob" '$w + $o')
   t "$r.claude.json parses with only permissions.deny and hooks" jq -e '(keys == ["hooks","permissions"]) and (.permissions|keys == ["deny"])' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json settings deny is only AskUserQuestion (#88)" jq -e '.permissions.deny == ["AskUserQuestion"]' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json has no rule that turns off the dangerous-rm waiver (#88)" python3 "$G" check "$ROOT/roles/$r.claude.json"
   t "$r.claude.json runs the role guard (PreToolUse, Bash and edit tools, role $r, #88)" jq -e --arg r "$r" '(.hooks.PreToolUse|length == 1) and (.hooks.PreToolUse[0].matcher == "Bash|Edit|Write|NotebookEdit|MultiEdit") and (.hooks.PreToolUse[0].hooks[0].command|test("fleet_role_guard.py\" hook " + $r + "$"))' "$ROOT/roles/$r.claude.json"
-  t "$r.claude.json mirrors SendMessage via \$FLEET_MESH mirror (PostToolUse, exit 0)" jq -e --arg r "$r" '(.hooks|keys == (if $r == "decide" then ["PostToolUse","PreToolUse","SessionStart","Stop"] elif $r == "watch" then ["PostToolUse","PreToolUse","SessionStart"] else ["PostToolUse","PreToolUse"] end)) and (.hooks.PostToolUse|length == 2) and (.hooks.PostToolUse[0].matcher == "SendMessage") and (.hooks.PostToolUse[0].hooks[0].command|test("python3 \"\\$FLEET_MESH\" mirror") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json mirrors SendMessage via \$FLEET_MESH mirror (PostToolUse, exit 0)" jq -e --arg r "$r" '(.hooks|keys == (if $r == "decide" then ["PostToolUse","PreToolUse","SessionStart","Stop"] elif $r == "listen" then ["PostToolUse","PreToolUse","SessionStart"] else ["PostToolUse","PreToolUse"] end)) and (.hooks.PostToolUse|length == 3) and (.hooks.PostToolUse[0].matcher == "SendMessage") and (.hooks.PostToolUse[0].hooks[0].command|test("python3 \"\\$FLEET_MESH\" mirror") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
+  t "$r.claude.json records PR opens in the PR ledger (PostToolUse Bash, exit 0, issue #213)" jq -e '(.hooks.PostToolUse[2].matcher == "Bash") and (.hooks.PostToolUse[2].hooks[0].command|test("fleet_pr_ledger.py\" hook") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json adds skill add-ons via fleet_skill_local.py --hook (PostToolUse Skill, exit 0, issue #82)" jq -e '(.hooks.PostToolUse[1].matcher == "Skill") and (.hooks.PostToolUse[1].hooks[0].command|test("fleet_skill_local.py\" local --hook") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
   t "$r.guard.json deny list is exact (the old --settings list minus AskUserQuestion, plus the #163 outbox denies but on outbox)" jq -e --argjson w "$w" '.deny == ($w - ["AskUserQuestion"])' "$ROOT/roles/$r.guard.json"
   t "control: $r guard list != a perturbed list" bash -c '! jq -e --argjson w "$1" ".deny == (\$w + [\"X\"])" "$2" >/dev/null' _ "$w" "$ROOT/roles/$r.guard.json"
-  [ "$r" != watch ] || t "watch.claude.json arms the live-call watch: fleet_live_nudge.py hook on SessionStart startup|resume (issue #134)" jq -e '(.hooks.SessionStart|length == 1) and (.hooks.SessionStart[0].matcher == "startup|resume") and (.hooks.SessionStart[0].hooks[0].command|test("fleet_live_nudge.py\" hook$"))' "$ROOT/roles/watch.claude.json"
+  [ "$r" != listen ] || t "listen.claude.json arms the live-call watch: fleet_live_nudge.py hook on SessionStart startup|resume (issue #134, LISTEN since #208)" jq -e '(.hooks.SessionStart|length == 1) and (.hooks.SessionStart[0].matcher == "startup|resume") and (.hooks.SessionStart[0].hooks[0].command|test("fleet_live_nudge.py\" hook$"))' "$ROOT/roles/listen.claude.json"
   if [ "$r" = decide ]; then
     t "decide.claude.json rings the inbox doorbell: fleet_mesh.py rewake as asyncRewake SessionStart and Stop hooks (issue #119)" jq -e '[.hooks.SessionStart[0].hooks[0], .hooks.Stop[0].hooks[0]] | all(.asyncRewake == true and .timeout == 86400 and (.command|test("exec python3 \"\\$FLEET_MESH\" rewake")))' "$ROOT/roles/decide.claude.json"
   fi
@@ -134,7 +135,7 @@ GUARD2
 # ---- issue #163: outbox approve and send reach a person, so every role but OUTBOX fences them in its role files too,
 # not only behind the CLI's FLEET_ROLE check (lib/fleet_outbox.py require_sender). Other outbox verbs stay open.
 ob_roles=$(cd "$ROOT/roles" && ls *.guard.json | sed 's/\.guard\.json$//' | grep -vx outbox | tr '\n' ' ')
-t "#163 the non-OUTBOX guard roles are the seven known ones (a new role must be fenced too)" test "$ob_roles" = "auth browse decide learn route watch worker "
+t "#163 the non-OUTBOX guard roles are the eight known ones (a new role must be fenced too)" test "$ob_roles" = "auth browse decide learn listen route watch worker "
 for r in $ob_roles; do
   t "#163 guard hook (PreToolUse JSON on stdin) denies $r fleet outbox send" bash -c 'printf "%s" "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"fleet outbox send m1\"}}" | python3 "$1" hook "$2" | jq -e ".hookSpecificOutput.permissionDecision == \"deny\""' _ "$G" "$r"
   for v in approve send; do
@@ -171,7 +172,7 @@ for f in "$ROOT"/roles/*.json; do
   grep -q 'fleet \(launch\|park\|stop\|reopen\|restore\)' "$f" || continue
   nt=$((nt + 1)); t "$(basename "$f") has a tafk twin for every fleet launch/park/stop/reopen/restore deny" twins_ok "$f"
 done
-t "tafk twin check covered 28 role files (guard, kiro, opencode, agy x decide, watch, learn, auth, browse, outbox, worker)" test "$nt" = 28
+t "tafk twin check covered 32 role files (guard, kiro, opencode, agy x decide, watch, learn, auth, browse, listen, outbox, worker)" test "$nt" = 32
 t "control: a worker.kiro.json without its tafk park rule fails the twin check" bash -c 'jq '"'"'.permissions.rules|=map(select((.match//[])|index("tafk park*")|not))'"'"' "$1" > "$2/k.json" || exit 1; '"$(declare -f twins_ok)"'; ! twins_ok "$2/k.json"' _ "$ROOT/roles/worker.kiro.json" "${TMPDIR:-/tmp}"
 t "control: an opencode file without its tafk stop key fails the twin check" bash -c 'jq '"'"'del(.permission.bash["tafk stop*"])'"'"' "$1" > "$2/o.json"; '"$(declare -f twins_ok)"'; ! twins_ok "$2/o.json"' _ "$ROOT/roles/worker.opencode.json" "${TMPDIR:-/tmp}"
 t "route and probe role files deny no tafk lifecycle verb (they deny no fleet one either)" bash -c '! grep -lE "tafk (launch|park|stop|reopen|restore)" "$@"' _ "$ROOT"/roles/route.*.json "$ROOT"/roles/probe.*.json
@@ -196,7 +197,7 @@ for r in $ROLES; do
   case $r in
     route) tl='peer_list peer_send peer_inbox decision_open decision_list decision_answer' ;;
     decide) tl='peer_list peer_send peer_inbox decision_list decision_answer' ;;
-    watch) tl='peer_list peer_send decision_open' ;;
+    watch|listen) tl='peer_list peer_send decision_open' ;;
     learn) tl='peer_list peer_send peer_inbox' ;;
     auth) tl='peer_list peer_send peer_inbox decision_open' ;;
     browse) tl='peer_list peer_send peer_inbox' ;;
@@ -240,7 +241,7 @@ for r in worker decide watch learn auth browse outbox; do
     t "kiro $r denies shell fleet $v*" jq -e --arg g "fleet $v*" '[.permissions.rules[]|select(.capability=="shell" and .effect=="deny" and (.match|index($g)))]|length==1' "$ROOT/roles/$r.kiro.json"
   done
 done
-for r in route decide watch learn auth browse outbox; do
+for r in route decide watch learn auth browse listen outbox; do
   t "kiro $r denies fs_write ** and git commit/push" jq -e '([.permissions.rules[]|select(.capability=="fs_write" and .effect=="deny" and .match==["**"])]|length==1) and ([.permissions.rules[]|select(.capability=="shell" and .effect=="deny")|.match[]] as $m | ($m|index("git commit*")!=null) and ($m|index("git push*")!=null))' "$ROOT/roles/$r.kiro.json"
 done
 t "kiro worker does not deny writes or git" jq -e '[.permissions.rules[]|select(.capability=="fs_write" or (.match|index("git commit*")))]|length==0' "$ROOT/roles/worker.kiro.json"
@@ -269,7 +270,7 @@ for r in worker decide watch learn auth browse outbox; do
     t "agy $r denies command(fleet $v)" jq -e --arg g "command(fleet $v)" '.permissions.deny|index($g)!=null' "$ROOT/roles/$r.agy.json"
   done
 done
-for r in route decide watch learn auth browse outbox; do
+for r in route decide watch learn auth browse listen outbox; do
   t "agy $r denies write_file(*) and git commit/push" jq -e '.permissions.deny as $d | ($d|index("write_file(*)")!=null) and ($d|index("command(git commit)")!=null) and ($d|index("command(git push)")!=null)' "$ROOT/roles/$r.agy.json"
   t "agy $r agent has no write or edit tool" bash -c '! grep -Eq "write_file|edit_file" "$1"' _ "$ROOT/roles/$r.agy.md"
 done
@@ -398,7 +399,7 @@ t "--role listener launch: no roster entry" bash -c '! jq -e "has(\"LST\")" "$1"
 
 # ================================================================ phase 1: four desks (docs/design/four-desks.md 5, 7)
 # ---- role files for all four desks on every CLI; old spellings keep their own files
-for r in route decide watch learn auth browse outbox; do
+for r in route decide watch learn auth browse listen outbox; do
   for ext in md claude.json codex.toml kiro.json opencode.json; do
     t "role file roles/$r.$ext exists" test -f "$ROOT/roles/$r.$ext"
   done
@@ -410,13 +411,13 @@ t "decide deny list is the old desk list plus the #163 outbox denies (claude gua
 t "learn deny list present (claude guard): Edit, Write, fleet launch, git push" jq -e '.deny as $d | ["Edit","Write","Bash(fleet launch:*)","Bash(git push:*)"] | all(. as $x | $d | index($x))' "$ROOT/roles/learn.guard.json"
 t "learn deny list present (kiro): fs_write ** and fleet launch*" jq -e '([.permissions.rules[]|select(.capability=="fs_write" and .effect=="deny")]|length==1) and ([.permissions.rules[].match[]]|index("fleet launch*")!=null)' "$ROOT/roles/learn.kiro.json"
 t "learn deny list present (opencode): no write/edit, bash denies fleet launch and git push" jq -e '.tools.write==false and .tools.edit==false and .permission.bash["fleet launch*"]=="deny" and .permission.bash["git push*"]=="deny"' "$ROOT/roles/learn.opencode.json"
-for r in route decide watch learn auth browse outbox; do
+for r in route decide watch learn auth browse listen outbox; do
   t "kiro $r.kiro.json name is fleet-$r" jq -e --arg n "fleet-$r" '.name==$n' "$ROOT/roles/$r.kiro.json"
 done
 t "watch role text sends to DECIDE, never ROUTE" bash -c 'grep -q DECIDE "$1" && grep -qi "never message ROUTE" "$1"' _ "$ROOT/roles/watch.md"
 
 # ---- role names: the old names are refused at launch (Q110: no backwards compatibility); probe fails closed
-for r in route decide watch learn auth browse outbox; do
+for r in route decide watch learn auth browse listen outbox; do
   out=$(dry --cli claude --role $r --dir "$T" N1 prompt "$T/prompt.txt"); rc=$?
   t "--role $r accepted (exit 0, no warn)" bash -c 'test "$1" = 0 && ! printf "%s" "$2" | grep -q "^warn: role"' _ "$rc" "$out"
 done
@@ -501,7 +502,7 @@ t "tick: watch lane never shows park" bash -c 'printf "%s\n" "$1" | grep "^w1 " 
 t "tick: learn lane never shows park" bash -c 'printf "%s\n" "$1" | grep "^l1 " | grep -vq "park$"' _ "$tk"
 t "control: tick: worker with the same goal shows park" bash -c 'printf "%s\n" "$1" | grep "^k1 " | grep -q "park$"' _ "$tk"
 
-# ---- fleet desks up: 2 split windows deskA (ROUTE | DECIDE) and deskB (WATCH | LEARN), idempotent, private socket
+# ---- fleet desks up: 3 split windows deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN) and deskC (LISTEN over BROWSE | OUTBOX, #230), idempotent, private socket
 DS=$T/desks; mkdir -p "$DS"
 dsk() { env FLEET_STATE=$DS FLEET_TMUX_SOCKET=desks-$$ FLEET_TMUX_SESSION=dsess "$FLEET" desks "$@"; }
 # layout as "window:left-desk|right-desk" per window, from roster pane ids and #{pane_left}
@@ -528,20 +529,20 @@ o2=$(dsk up --no-proof --dir "$T" 2>&1); rc2=$?
 lay2=$(dlayout desks-$$ dsess "$DS"); ids2=$(dpanes desks-$$ dsess)
 t "desks up: deskA geometry AUTH 40% over ROUTE on the left, DECIDE full height right" dgeom desks-$$ "$(jq -r .ROUTE.pane "$DS/roster.json")" "$(jq -r .DECIDE.pane "$DS/roster.json")" "$(jq -r .AUTH.pane "$DS/roster.json")"
 t "desks up exits 0 twice" bash -c 'test "$1" = 0 && test "$2" = 0' _ "$rc1" "$rc2"
-t "desks up: exactly windows deskA (AUTH top left over ROUTE | DECIDE right) then deskB (WATCH left | LEARN right, BROWSE under LEARN)" test "$lay1" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN|BROWSE"
+t "desks up: exactly windows deskA (AUTH top left over ROUTE | DECIDE right) then deskB (WATCH left | LEARN right) then deskC (LISTEN over BROWSE)" test "$lay1" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN deskC:LISTEN|BROWSE|OUTBOX"
 t "desks up: no separate WATCH, LEARN or desks window" bash -c '! tmux -L "$1" list-windows -t =dsess -F "#{window_name}" | grep -qxE "WATCH|LEARN|desks|DECIDE|ROUTE|home"' _ "desks-$$"
 t "desks up second run: same layout" test "$lay2" = "$lay1"
 t "desks up second run: same window and pane ids" test "$ids2" = "$ids1"
-t "desks up second run: all six already live" bash -c 'for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE; do printf "%s" "$1" | grep -q "^$d already live" || exit 1; done' _ "$o2"
+t "desks up second run: all seven already live" bash -c 'for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN; do printf "%s" "$1" | grep -q "^$d already live" || exit 1; done' _ "$o2"
 t "desks up second run launches nothing" hasnot "$o2" "OK launched"
 widx() { tmux -L "$1" list-windows -t "=$2" -F '#{window_index}:#{window_name}' 2>/dev/null | tr '\n' ' '; }
-t "desks up: fresh fleet puts deskA at index 0 and deskB at index 1 (got: $(widx desks-$$ dsess))" test "$(widx desks-$$ dsess)" = "0:deskA 1:deskB "
+t "desks up: fresh fleet puts deskA at index 0, deskB at 1 and deskC at 2 (got: $(widx desks-$$ dsess))" test "$(widx desks-$$ dsess)" = "0:deskA 1:deskB 2:deskC "
 t "desks up second run: deskA and deskB already at their index" bash -c 'printf "%s" "$1" | grep -q "^window deskA already at index 0" && printf "%s" "$1" | grep -q "^window deskB already at index 1"' _ "$o2"
 t "desks up: roster DECIDE role decide, ROUTE role route" bash -c 'test "$(jq -r .DECIDE.role "$1")" = decide && test "$(jq -r .ROUTE.role "$1")" = route' _ "$DS/roster.json"
 t "desks up writes no alias map" test ! -e "$DS/aliases.json"
 t "desks up: roster WATCH role watch, LEARN role learn, AUTH role auth, BROWSE role browse, all six mode desk" jq -e '.WATCH.role=="watch" and .LEARN.role=="learn" and .AUTH.role=="auth" and .BROWSE.role=="browse" and ([.DECIDE,.ROUTE,.WATCH,.LEARN,.AUTH,.BROWSE]|all(.mode=="desk"))' "$DS/roster.json"
 t "desks up: WATCH and LEARN got a read-only look-for-work brief" bash -c 'grep -q "Look for work, read-only" "$1/launch/WATCH.txt" && grep -q "Look for work, read-only" "$1/launch/LEARN.txt"' _ "$DS"
-t "desks up: all six desk panes tagged @fleet-desk with their role" bash -c 'test "$(tmux -L "$1" list-panes -s -t =dsess -F "#{@fleet-watch-status}#{pane_title}=#{@fleet-desk}" | grep -v "^1" | LC_ALL=C sort | tr "\n" " ")" = "AUTH=auth BROWSE=browse DECIDE=decide LEARN=learn ROUTE=route WATCH=watch "' _ "desks-$$"
+t "desks up: all eight desk panes tagged (OUTBOX a default desk, #230) @fleet-desk with their role" bash -c 'test "$(tmux -L "$1" list-panes -s -t =dsess -F "#{@fleet-watch-status}#{pane_title}=#{@fleet-desk}" | grep -v "^1" | LC_ALL=C sort | tr "\n" " ")" = "AUTH=auth BROWSE=browse DECIDE=decide LEARN=learn LISTEN=listen OUTBOX=outbox ROUTE=route WATCH=watch "' _ "desks-$$"
 wsp() { tmux -L "$1" list-panes -s -t "=$2" -F '#{window_name} #{pane_dead} #{@fleet-watch-status} #{pane_start_command}' 2>/dev/null | awk '$3==1'; }
 ws1=$(wsp desks-$$ dsess)
 t "desks up: exactly one WATCH status pane, live, in window deskB" bash -c 'test "$(printf "%s\n" "$1" | grep -c .)" = 1 && printf "%s" "$1" | grep -q "^deskB 0 1 "' _ "$ws1"
@@ -556,7 +557,7 @@ tmux -L desks-$$ kill-pane -t "$kp"
 o3=$(dsk up --no-proof --dir "$T" 2>&1); rc3=$?
 t "half-dead deskB: desks up exits 0" test "$rc3" = 0
 t "half-dead deskB: LEARN already live, WATCH relaunched" bash -c 'printf "%s" "$1" | grep -q "^LEARN already live" && ! printf "%s" "$1" | grep -q "^WATCH already live"' _ "$o3"
-t "half-dead deskB: back to deskA AUTH|ROUTE|DECIDE, deskB WATCH|LEARN|BROWSE (got: $(dlayout desks-$$ dsess "$DS"); $(tmux -L desks-$$ list-panes -t =dsess:deskB -F "#{pane_id}:#{pane_left},#{pane_top}" | tr "\n" " "))" test "$(dlayout desks-$$ dsess "$DS")" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN|BROWSE"
+t "half-dead deskB: back to deskA AUTH|ROUTE|DECIDE, deskB WATCH|LEARN, deskC LISTEN|BROWSE (got: $(dlayout desks-$$ dsess "$DS"); $(tmux -L desks-$$ list-panes -t =dsess:deskB -F "#{pane_id}:#{pane_left},#{pane_top}" | tr "\n" " "))" test "$(dlayout desks-$$ dsess "$DS")" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN deskC:LISTEN|BROWSE|OUTBOX"
 t "half-dead deskB: LEARN kept its pane id" test "$(jq -r .LEARN.pane "$DS/roster.json")" = "$lp"
 t "half-dead deskB: WATCH relaunched, its status pane reused (still exactly one)" bash -c 'printf "%s" "$1" | grep -q "^WATCH status pane already live" && test "$(printf "%s\n" "$2" | grep -c .)" = 1' _ "$o3" "$(wsp desks-$$ dsess)"
 t "half-dead deskB: WATCH has a new live pane" bash -c 'p=$(jq -r .WATCH.pane "$1"); test "$p" != "$2" && tmux -L "$3" list-panes -a -F "#{pane_id} #{pane_dead}" | grep -qx "$p 0"' _ "$DS/roster.json" "$kp" "desks-$$"
@@ -574,22 +575,24 @@ hA=$(tmux -L byhand-$$ split-window -d -v -b -l 40% -P -F '#{pane_id}' -t "$hR" 
 hlay=$(tmux -L byhand-$$ display -p -t "$hR" '#{window_layout}')
 hW=$(tmux -L byhand-$$ new-window -d -P -F '#{pane_id}' -t =hsess: -n deskB "sleep 300")
 hL=$(tmux -L byhand-$$ split-window -d -h -P -F '#{pane_id}' -t "$hW" "sleep 300")
-hB=$(tmux -L byhand-$$ split-window -d -v -l 40% -P -F '#{pane_id}' -t "$hL" "sleep 300")
-jq -n --arg r "$hR" --arg d "$hD" --arg a "$hA" --arg w "$hW" --arg l "$hL" --arg b "$hB" '{BROWSE:{name:"BROWSE",cli:"claude",mode:"desk",role:"browse",pane:$b},ROUTE:{name:"ROUTE",cli:"claude",mode:"desk",role:"route",pane:$r},DECIDE:{name:"DECIDE",cli:"claude",mode:"desk",role:"decide",pane:$d},AUTH:{name:"AUTH",cli:"claude",mode:"desk",role:"auth",pane:$a},WATCH:{name:"WATCH",cli:"claude",mode:"desk",role:"watch",pane:$w},LEARN:{name:"LEARN",cli:"claude",mode:"desk",role:"learn",pane:$l}}' > "$HB/roster.json"
+hN=$(tmux -L byhand-$$ new-window -d -P -F '#{pane_id}' -t =hsess: -n deskC "sleep 300")   # issue #208: LISTEN over BROWSE
+hB=$(tmux -L byhand-$$ split-window -d -v -l 40% -P -F '#{pane_id}' -t "$hN" "sleep 300")
+hO=$(tmux -L byhand-$$ split-window -d -h -f -P -F '#{pane_id}' -t "$hN" "sleep 300")   # issue #230: OUTBOX, a default desk
+jq -n --arg r "$hR" --arg d "$hD" --arg a "$hA" --arg w "$hW" --arg l "$hL" --arg b "$hB" --arg n "$hN" --arg o "$hO" '{OUTBOX:{name:"OUTBOX",cli:"claude",mode:"desk",role:"outbox",pane:$o},LISTEN:{name:"LISTEN",cli:"claude",mode:"desk",role:"listen",pane:$n},BROWSE:{name:"BROWSE",cli:"claude",mode:"desk",role:"browse",pane:$b},ROUTE:{name:"ROUTE",cli:"claude",mode:"desk",role:"route",pane:$r},DECIDE:{name:"DECIDE",cli:"claude",mode:"desk",role:"decide",pane:$d},AUTH:{name:"AUTH",cli:"claude",mode:"desk",role:"auth",pane:$a},WATCH:{name:"WATCH",cli:"claude",mode:"desk",role:"watch",pane:$w},LEARN:{name:"LEARN",cli:"claude",mode:"desk",role:"learn",pane:$l}}' > "$HB/roster.json"
 hids=$(dpanes byhand-$$ hsess); hros=$(jq -cS . "$HB/roster.json")
 hopts=$(tmux -L byhand-$$ list-panes -s -t =hsess -F '#{pane_id}=#{@fleet-desk}' | tr '\n' ' ')
 ho=$(hb "$FLEET" desks up --no-proof --dir "$T" 2>&1); hrc=$?
 t "by hand: desks up exits 0" test "$hrc" = 0
-t "by hand: all six already live" bash -c 'for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE; do printf "%s" "$1" | grep -q "^$d already live" || exit 1; done' _ "$ho"
+t "by hand: all eight already live" bash -c 'for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX; do printf "%s" "$1" | grep -q "^$d already live" || exit 1; done' _ "$ho"
 t "by hand: window and pane ids unchanged" test "$(dpanes byhand-$$ hsess)" = "$hids"
 t "by hand: the live AUTH over ROUTE | DECIDE layout is left exactly as it was" test "$(tmux -L byhand-$$ display -p -t "$hR" "#{window_layout}")" = "$hlay"
 t "by hand: roster unchanged" test "$(jq -cS . "$HB/roster.json")" = "$hros"
 t "by hand: pane tags unchanged" test "$(tmux -L byhand-$$ list-panes -s -t =hsess -F '#{pane_id}=#{@fleet-desk}' | tr '\n' ' ')" = "$hopts"
 t "control: by hand (WATCH already live, not launched): no WATCH status pane" bash -c '! tmux -L "$1" list-panes -s -t =hsess -F "#{@fleet-watch-status}" | grep -qx 1 && printf "%s" "$2" | grep -q "no WATCH status pane"' _ "byhand-$$" "$ho"
-t "by hand: window names still deskA deskB" test "$(tmux -L byhand-$$ list-windows -t =hsess -F '#{window_name}' | tr '\n' ' ')" = "deskA deskB "
+t "by hand: window names still deskA deskB deskC" test "$(tmux -L byhand-$$ list-windows -t =hsess -F '#{window_name}' | tr '\n' ' ')" = "deskA deskB deskC "
 tmux -L byhand-$$ swap-pane -d -s "$hR" -t "$hD"
 sw=$(dlayout byhand-$$ hsess "$HB")
-t "control: dlayout reports a swapped deskA as AUTH|DECIDE|ROUTE" test "$sw" = "deskA:AUTH|DECIDE|ROUTE deskB:WATCH|LEARN|BROWSE"
+t "control: dlayout reports a swapped deskA as AUTH|DECIDE|ROUTE" test "$sw" = "deskA:AUTH|DECIDE|ROUTE deskB:WATCH|LEARN deskC:LISTEN|BROWSE|OUTBOX"
 t "control: dgeom fails on the swapped deskA" notdgeom byhand-$$ "$hR" "$hD" "$hA"
 tmux -L byhand-$$ kill-server >/dev/null 2>&1
 
@@ -607,7 +610,7 @@ uo=$(ua "$FLEET" desks up --no-proof --dir "$T" 2>&1); urc=$?
 t "four-desk fleet: desks up exits 0" test "$urc" = 0
 t "four-desk fleet: ROUTE DECIDE WATCH LEARN already live, AUTH and BROWSE launched" bash -c 'for d in ROUTE DECIDE WATCH LEARN; do printf "%s" "$1" | grep -q "^$d already live" || exit 1; done; ! printf "%s" "$1" | grep -q "^AUTH already live\|^BROWSE already live"' _ "$uo"
 t "four-desk fleet: the four desks keep their panes" bash -c 'test "$(jq -r "[.ROUTE.pane,.DECIDE.pane,.WATCH.pane,.LEARN.pane]|join(\" \")" "$1")" = "$2"' _ "$UA/roster.json" "$uR $uD $uW $uL"
-t "four-desk fleet: layout now deskA AUTH|ROUTE|DECIDE (got: $(dlayout upauth-$$ usess "$UA"))" test "$(dlayout upauth-$$ usess "$UA")" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN|BROWSE"
+t "four-desk fleet: layout now deskA AUTH|ROUTE|DECIDE (got: $(dlayout upauth-$$ usess "$UA"))" test "$(dlayout upauth-$$ usess "$UA")" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN deskC:LISTEN|BROWSE|OUTBOX"
 uap=$(jq -r .AUTH.pane "$UA/roster.json")
 t "four-desk fleet: AUTH 40% over ROUTE on the left, DECIDE full height right" dgeom "upauth-$$" "$uR" "$uD" "$uap"
 t "four-desk fleet: AUTH pane tagged @fleet-desk auth, roster role auth mode desk" bash -c 'test "$(tmux -L "$1" display -p -t "$2" "#{@fleet-desk}")" = auth && jq -e ".AUTH.role==\"auth\" and .AUTH.mode==\"desk\"" "$3"' _ "upauth-$$" "$uap" "$UA/roster.json"
@@ -617,17 +620,17 @@ t "four-desk fleet rerun: all six live, nothing launched, layout not touched aga
 # DECIDE dies with AUTH live: DECIDE comes back as the whole right column
 utm kill-pane -t "$uD"
 uo3=$(ua "$FLEET" desks up --no-proof --dir "$T" 2>&1)
-t "dead DECIDE beside a live AUTH: relaunched as the right column (got: $(dlayout upauth-$$ usess "$UA"))" test "$(dlayout upauth-$$ usess "$UA")" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN|BROWSE"
+t "dead DECIDE beside a live AUTH: relaunched as the right column (got: $(dlayout upauth-$$ usess "$UA"))" test "$(dlayout upauth-$$ usess "$UA")" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN deskC:LISTEN|BROWSE|OUTBOX"
 t "dead DECIDE: AUTH kept its pane" test "$(jq -r .AUTH.pane "$UA/roster.json")" = "$uap"
 t "dead DECIDE: geometry restored" dgeom "upauth-$$" "$uR" "$(jq -r .DECIDE.pane "$UA/roster.json")" "$uap"
 # ROUTE dies too: ROUTE comes back under AUTH
 utm kill-pane -t "$uR"
 ua "$FLEET" desks up --no-proof --dir "$T" >/dev/null 2>&1
 t "dead ROUTE: geometry restored" dgeom "upauth-$$" "$(jq -r .ROUTE.pane "$UA/roster.json")" "$(jq -r .DECIDE.pane "$UA/roster.json")" "$uap"
-t "dead ROUTE: relaunched under AUTH (got: $(dlayout upauth-$$ usess "$UA"))" test "$(dlayout upauth-$$ usess "$UA")" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN|BROWSE"
+t "dead ROUTE: relaunched under AUTH (got: $(dlayout upauth-$$ usess "$UA"))" test "$(dlayout upauth-$$ usess "$UA")" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN deskC:LISTEN|BROWSE|OUTBOX"
 utm kill-server >/dev/null 2>&1
 
-# ---- a five-desk fleet from before BROWSE (#84): desks up adds only BROWSE, under LEARN, and every other pane keeps its id
+# ---- a five-desk fleet from before BROWSE (#84): desks up adds BROWSE and LISTEN (deskC, #208), and every other pane keeps its id
 UB=$T/upbrowse; mkdir -p "$UB"
 ub() { env FLEET_STATE=$UB FLEET_TMUX_SOCKET=upbrowse-$$ FLEET_TMUX_SESSION=bsess "$@"; }
 btm() { tmux -L upbrowse-$$ "$@"; }
@@ -644,9 +647,11 @@ t "five-desk fleet: desks up exits 0" test "$brc" = 0
 t "five-desk fleet: the five desks already live, BROWSE launched" bash -c 'for d in ROUTE DECIDE AUTH WATCH LEARN; do printf "%s" "$1" | grep -q "^$d already live" || exit 1; done; ! printf "%s" "$1" | grep -q "^BROWSE already live"' _ "$bo"
 t "five-desk fleet: the five desks keep their panes" bash -c 'test "$(jq -r "[.ROUTE.pane,.DECIDE.pane,.AUTH.pane,.WATCH.pane,.LEARN.pane]|join(\" \")" "$1")" = "$2"' _ "$UB/roster.json" "$bR $bD $bA $bW $bL"
 t "five-desk fleet: every old pane id still there" bash -c 'now=$(tmux -L "$1" list-panes -s -t =bsess -F "#{window_id}.#{pane_id}" | LC_ALL=C sort | tr "\n" " "); for x in $2; do case " $now " in *" $x "*) ;; *) exit 1 ;; esac; done' _ "upbrowse-$$" "$bids"
-t "five-desk fleet: layout now deskB WATCH|LEARN|BROWSE (got: $(dlayout upbrowse-$$ bsess "$UB"))" test "$(dlayout upbrowse-$$ bsess "$UB")" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN|BROWSE"
+t "five-desk fleet: layout now deskB WATCH|LEARN, deskC LISTEN|BROWSE (got: $(dlayout upbrowse-$$ bsess "$UB"))" test "$(dlayout upbrowse-$$ bsess "$UB")" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN deskC:LISTEN|BROWSE|OUTBOX"
 bbp=$(jq -r .BROWSE.pane "$UB/roster.json")
-t "five-desk fleet: BROWSE sits under LEARN in LEARN's column" bash -c 'set -- $(tmux -L "$1" display -p -t "$2" "#{pane_left} #{pane_top}") $(tmux -L "$1" display -p -t "$3" "#{pane_left} #{pane_top} #{window_id}") $(tmux -L "$1" display -p -t "$4" "#{window_id}"); [ "$1" = "$3" ] && [ "$4" -gt "$2" ] && [ "$5" = "$6" ]' _ "upbrowse-$$" "$bL" "$bbp" "$bW"
+bnp=$(jq -r .LISTEN.pane "$UB/roster.json")
+t "five-desk fleet: BROWSE sits under LISTEN in LISTEN's column, in deskC" bash -c 'set -- $(tmux -L "$1" display -p -t "$2" "#{pane_left} #{pane_top} #{window_id}") $(tmux -L "$1" display -p -t "$3" "#{pane_left} #{pane_top} #{window_id} #{window_name}"); [ "$1" = "$4" ] && [ "$5" -gt "$2" ] && [ "$3" = "$6" ] && [ "$7" = deskC ]' _ "upbrowse-$$" "$bnp" "$bbp"
+t "control: BROWSE is not in deskB" test "$(btm display -p -t "$bbp" '#{window_id}')" != "$(btm display -p -t "$bW" '#{window_id}')"
 t "five-desk fleet: BROWSE tagged @fleet-desk browse, roster role browse mode desk" bash -c 'test "$(tmux -L "$1" display -p -t "$2" "#{@fleet-desk}")" = browse && jq -e ".BROWSE.role==\"browse\" and .BROWSE.mode==\"desk\"" "$3"' _ "upbrowse-$$" "$bbp" "$UB/roster.json"
 t "five-desk fleet: deskA layout untouched" test "$(btm display -p -t "$bR" '#{window_layout}')" = "$blay"
 t "five-desk fleet: BROWSE got its browser-desk brief" grep -q "standing browser desk" "$UB/launch/BROWSE.txt"
@@ -654,14 +659,14 @@ bo2=$(ub "$FLEET" desks up --no-proof --dir "$T" 2>&1)
 t "five-desk fleet rerun: BROWSE already live, nothing launched" bash -c 'printf "%s" "$1" | grep -q "^BROWSE already live" && ! printf "%s" "$1" | grep -q "OK launched"' _ "$bo2"
 btm kill-pane -t "$bbp"
 ub "$FLEET" desks up --no-proof --dir "$T" >/dev/null 2>&1
-t "dead BROWSE: relaunched under LEARN (got: $(dlayout upbrowse-$$ bsess "$UB"))" bash -c 'test "$1" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN|BROWSE" && test "$(jq -r .BROWSE.pane "$2")" != "$3"' _ "$(dlayout upbrowse-$$ bsess "$UB")" "$UB/roster.json" "$bbp"
+t "dead BROWSE: relaunched under LISTEN (got: $(dlayout upbrowse-$$ bsess "$UB"))" bash -c 'test "$1" = "deskA:AUTH|ROUTE|DECIDE deskB:WATCH|LEARN deskC:LISTEN|BROWSE|OUTBOX" && test "$(jq -r .BROWSE.pane "$2")" != "$3"' _ "$(dlayout upbrowse-$$ bsess "$UB")" "$UB/roster.json" "$bbp"
 btm kill-server >/dev/null 2>&1
 
-# ---- desk slots (issue #9): deskA at index 0, deskB at 1, lanes at 2+, no pane or window id changes, focus kept
+# ---- desk slots (issue #9; deskC since #208): deskA at index 0, deskB at 1, deskC at 2, lanes at 3+, no pane or window id changes, focus kept
 SL=$T/slots; mkdir -p "$SL"
 sl() { env FLEET_STATE=$SL FLEET_TMUX_SOCKET=slots-$$ FLEET_TMUX_SESSION=ssess "$@"; }
 stm() { tmux -L slots-$$ "$@"; }
-# a fleet whose lanes took 0 and 1 and whose desks (live, built by hand) sit at 3 and 5
+# a fleet whose lanes took 0 and 1 and whose desks (live, built by hand) sit at 3, 5 and 7
 stm new-session -d -s ssess -n L0 "sleep 300"
 sL0=$(stm display -p -t =ssess:L0 '#{window_id}')
 sL1=$(stm new-window -d -P -F '#{window_id}' -t =ssess:1 -n L1 "sleep 300")
@@ -670,19 +675,21 @@ sD=$(stm split-window -d -h -P -F '#{pane_id}' -t "$sR" "sleep 300")
 sA=$(stm split-window -d -v -P -F '#{pane_id}' -t "$sD" "sleep 300")
 sW=$(stm new-window -d -P -F '#{pane_id}' -t =ssess:5 -n deskB "sleep 300")
 sLn=$(stm split-window -d -h -P -F '#{pane_id}' -t "$sW" "sleep 300")
-sB=$(stm split-window -d -v -P -F '#{pane_id}' -t "$sLn" "sleep 300")
-jq -n --arg r "$sR" --arg d "$sD" --arg a "$sA" --arg w "$sW" --arg l "$sLn" --arg b "$sB" '{BROWSE:{name:"BROWSE",cli:"claude",mode:"desk",role:"browse",pane:$b},ROUTE:{name:"ROUTE",cli:"claude",mode:"desk",role:"route",pane:$r},DECIDE:{name:"DECIDE",cli:"claude",mode:"desk",role:"decide",pane:$d},AUTH:{name:"AUTH",cli:"claude",mode:"desk",role:"auth",pane:$a},WATCH:{name:"WATCH",cli:"claude",mode:"desk",role:"watch",pane:$w},LEARN:{name:"LEARN",cli:"claude",mode:"desk",role:"learn",pane:$l}}' > "$SL/roster.json"
+sN=$(stm new-window -d -P -F '#{pane_id}' -t =ssess:7 -n deskC "sleep 300")
+sB=$(stm split-window -d -v -P -F '#{pane_id}' -t "$sN" "sleep 300")
+sO=$(stm split-window -d -h -f -P -F '#{pane_id}' -t "$sN" "sleep 300")   # issue #230: OUTBOX, a default desk
+jq -n --arg r "$sR" --arg d "$sD" --arg a "$sA" --arg w "$sW" --arg l "$sLn" --arg b "$sB" --arg n "$sN" --arg o "$sO" '{OUTBOX:{name:"OUTBOX",cli:"claude",mode:"desk",role:"outbox",pane:$o},LISTEN:{name:"LISTEN",cli:"claude",mode:"desk",role:"listen",pane:$n},BROWSE:{name:"BROWSE",cli:"claude",mode:"desk",role:"browse",pane:$b},ROUTE:{name:"ROUTE",cli:"claude",mode:"desk",role:"route",pane:$r},DECIDE:{name:"DECIDE",cli:"claude",mode:"desk",role:"decide",pane:$d},AUTH:{name:"AUTH",cli:"claude",mode:"desk",role:"auth",pane:$a},WATCH:{name:"WATCH",cli:"claude",mode:"desk",role:"watch",pane:$w},LEARN:{name:"LEARN",cli:"claude",mode:"desk",role:"learn",pane:$l}}' > "$SL/roster.json"
 stm select-window -t "$sL1"
 sids=$(dpanes slots-$$ ssess); sros=$(jq -cS . "$SL/roster.json")
-t "control: before desks up, lanes sit at 0 and 1 and the desks at 3 and 5" test "$(widx slots-$$ ssess)" = "0:L0 1:L1 3:deskA 5:deskB "
+t "control: before desks up, lanes sit at 0 and 1 and the desks at 3, 5 and 7" test "$(widx slots-$$ ssess)" = "0:L0 1:L1 3:deskA 5:deskB 7:deskC "
 so=$(sl "$FLEET" desks up --no-proof --dir "$T" 2>&1); src=$?
 t "slots: desks up exits 0" test "$src" = 0
-t "slots: deskA moved to index 0, deskB to index 1 (got: $(widx slots-$$ ssess))" bash -c 'printf "%s" "$1" | grep -q "^0:deskA 1:deskB "' _ "$(widx slots-$$ ssess)"
-t "slots: the lanes moved to index 2 or more (got: $(widx slots-$$ ssess))" bash -c 'for w in L0 L1; do i=$(printf "%s" "$1" | tr " " "\n" | grep ":$w$" | cut -d: -f1); [ -n "$i" ] && [ "$i" -ge 2 ] || exit 1; done' _ "$(widx slots-$$ ssess)"
+t "slots: deskA moved to index 0, deskB to 1, deskC to 2 (got: $(widx slots-$$ ssess))" bash -c 'printf "%s" "$1" | grep -q "^0:deskA 1:deskB 2:deskC "' _ "$(widx slots-$$ ssess)"
+t "slots: the lanes moved to index 3 or more (got: $(widx slots-$$ ssess))" bash -c 'for w in L0 L1; do i=$(printf "%s" "$1" | tr " " "\n" | grep ":$w$" | cut -d: -f1); [ -n "$i" ] && [ "$i" -ge 3 ] || exit 1; done' _ "$(widx slots-$$ ssess)"
 t "slots: every window and pane id unchanged" test "$(dpanes slots-$$ ssess)" = "$sids"
 t "slots: roster unchanged" test "$(jq -cS . "$SL/roster.json")" = "$sros"
 t "slots: the current window is still L1" test "$(stm display -p -t =ssess: '#{window_id}')" = "$sL1"
-t "slots: launched nothing, said it moved both" bash -c '! printf "%s" "$1" | grep -q "OK launched" && printf "%s" "$1" | grep -q "^OK window deskA moved to index 0" && printf "%s" "$1" | grep -q "^OK window deskB moved to index 1"' _ "$so"
+t "slots: launched nothing, said it moved all three" bash -c '! printf "%s" "$1" | grep -q "OK launched" && printf "%s" "$1" | grep -q "^OK window deskA moved to index 0" && printf "%s" "$1" | grep -q "^OK window deskB moved to index 1" && printf "%s" "$1" | grep -q "^OK window deskC moved to index 2"' _ "$so"
 sids2=$(dpanes slots-$$ ssess); swin2=$(widx slots-$$ ssess)
 so2=$(sl "$FLEET" desks up --no-proof --dir "$T" 2>&1)
 t "slots rerun: no-op (same indexes, same ids, nothing moved)" bash -c 'test "$1" = "$2" && test "$3" = "$4" && ! printf "%s" "$5" | grep -q "moved to index"' _ "$(widx slots-$$ ssess)" "$swin2" "$(dpanes slots-$$ ssess)" "$sids2" "$so2"
@@ -690,21 +697,21 @@ t "slots rerun: no-op (same indexes, same ids, nothing moved)" bash -c 'test "$1
 stm swap-window -d -s "$(stm display -p -t "$sR" '#{window_id}')" -t "$(stm display -p -t "$sW" '#{window_id}')"
 t "control: deskA and deskB swapped" bash -c 'printf "%s" "$1" | grep -q "^0:deskB 1:deskA "' _ "$(widx slots-$$ ssess)"
 sl "$FLEET" desks up --no-proof --dir "$T" >/dev/null 2>&1
-t "slots: swapped desks put back to 0:deskA 1:deskB" bash -c 'printf "%s" "$1" | grep -q "^0:deskA 1:deskB "' _ "$(widx slots-$$ ssess)"
-# a lane launched on this fleet opens at the first free index from 2, even with 2 free below a busy 3
-stm kill-window -t "$sL0"; stm kill-window -t "$sL1"; stm new-window -d -t =ssess:3 -n L3 "sleep 300"
+t "slots: swapped desks put back to 0:deskA 1:deskB 2:deskC" bash -c 'printf "%s" "$1" | grep -q "^0:deskA 1:deskB 2:deskC "' _ "$(widx slots-$$ ssess)"
+# a lane launched on this fleet opens at the first free index from 3, even with 3 free below a busy 4
+stm kill-window -t "$sL0"; stm kill-window -t "$sL1"; stm new-window -d -t =ssess:4 -n L4 "sleep 300"
 sl "$FLEET" launch --no-proof --dir "$T" LN1 prompt "$T/prompt.txt" >/dev/null 2>&1
-t "slots: a lane launch lands at index 2 (got: $(widx slots-$$ ssess))" bash -c 'printf "%s" "$1" | grep -q " 2:LN1 "' _ "$(widx slots-$$ ssess)"
+t "slots: a lane launch lands at index 3 (got: $(widx slots-$$ ssess))" bash -c 'printf "%s" "$1" | grep -q " 3:LN1 "' _ "$(widx slots-$$ ssess)"
 sl "$FLEET" launch --no-proof --dir "$T" LN2 prompt "$T/prompt.txt" >/dev/null 2>&1
-t "slots: the next lane skips the busy 3 and lands at 4 (got: $(widx slots-$$ ssess))" bash -c 'printf "%s" "$1" | grep -q " 4:LN2 "' _ "$(widx slots-$$ ssess)"
+t "slots: the next lane skips the busy 4 and lands at 5 (got: $(widx slots-$$ ssess))" bash -c 'printf "%s" "$1" | grep -q " 5:LN2 "' _ "$(widx slots-$$ ssess)"
 stm kill-server >/dev/null 2>&1
-# no desks at all: a lane launch on a new session still leaves 0 and 1 free
+# no desks at all: a lane launch on a new session still leaves 1 and 2 free
 NL=$T/nodesks; mkdir -p "$NL"
 env FLEET_STATE=$NL FLEET_TMUX_SOCKET=nodesks-$$ FLEET_TMUX_SESSION=nsess "$FLEET" launch --no-proof --dir "$T" LZ prompt "$T/prompt.txt" >/dev/null 2>&1
-t "no desks: the first lane opens at index 2, beside home at 0 (got: $(widx nodesks-$$ nsess))" test "$(widx nodesks-$$ nsess)" = "0:home 2:LZ "
+t "no desks: the first lane opens at index 3, beside home at 0 (got: $(widx nodesks-$$ nsess))" test "$(widx nodesks-$$ nsess)" = "0:home 3:LZ "
 tmux -L nodesks-$$ kill-server >/dev/null 2>&1
 
-# ---- desks up --dry-run shows the two split windows and touches nothing
+# ---- desks up --dry-run shows the three split windows and touches nothing
 DR=$T/dry; mkdir -p "$DR"
 dro=$(env FLEET_STATE=$DR FLEET_TMUX_SOCKET=dry-$$ FLEET_TMUX_SESSION=drsess "$FLEET" desks up --dry-run --no-proof --dir "$T" 2>&1); drc=$?
 t "dry run: exits 0" test "$drc" = 0
@@ -713,8 +720,9 @@ t "dry run: names window deskB WATCH left | LEARN right" has "$dro" "window desk
 t "dry run: AUTH split above ROUTE at 40%" bash -c 'printf "%s" "$1" | grep -q "window deskA: AUTH (above ROUTE)" && printf "%s" "$1" | grep -q "would run:.*--role auth --split above --of ROUTE --size 40 AUTH desk"' _ "$dro"
 t "dry run: DECIDE splits right of ROUTE, LEARN right of WATCH" bash -c 'printf "%s" "$1" | grep -q "would run:.*--split-right-of ROUTE DECIDE desk" && printf "%s" "$1" | grep -q "would run:.*--split-right-of WATCH LEARN desk"' _ "$dro"
 t "dry run: shows the WATCH status pane under WATCH running fleet watch status" bash -c 'printf "%s" "$1" | grep -q "WATCH status pane under WATCH" && printf "%s" "$1" | grep -q "would run: tmux split-window.*watch\\\\ status"' _ "$dro"
-t "dry run: BROWSE split below LEARN at 40%" bash -c 'printf "%s" "$1" | grep -q "window deskB: BROWSE (below LEARN)" && printf "%s" "$1" | grep -q "would run:.*--role browse --split below --of LEARN --size 40 BROWSE desk"' _ "$dro"
-t "dry run: shows deskA placed at index 0 and deskB at 1" bash -c 'printf "%s" "$1" | grep -q "^window deskA: placed at index 0" && printf "%s" "$1" | grep -q "^window deskB: placed at index 1"' _ "$dro"
+t "dry run: names window deskC LISTEN over BROWSE" has "$dro" "window deskC: LISTEN over BROWSE (left)"
+t "dry run: BROWSE split below LISTEN at 40%" bash -c 'printf "%s" "$1" | grep -q "would run:.*--role browse --split below --of LISTEN --size 40 BROWSE desk"' _ "$dro"
+t "dry run: shows deskA placed at index 0, deskB at 1, deskC at 2" bash -c 'printf "%s" "$1" | grep -q "^window deskA: placed at index 0" && printf "%s" "$1" | grep -q "^window deskB: placed at index 1" && printf "%s" "$1" | grep -q "^window deskC: placed at index 2"' _ "$dro"
 t "dry run: no tmux server started, no roster" bash -c '! tmux -L "$1" has-session 2>/dev/null && test ! -e "$2/roster.json"' _ "dry-$$" "$DR"
 
 # ---- desks up beside old-named ORCHESTRATOR and DECISIONS lanes (Q110 c): they keep their windows, panes, roster and mail
@@ -728,10 +736,10 @@ old=$(jq -cS '{ORCHESTRATOR,DECISIONS}' "$AD/roster.json")
 ad "$FLEET" desks up --no-proof --dir "$T" > "$AD/up.out" 2>&1; rc=$?  # as the human runs it (FLEET_ROLE unset)
 t "beside: desks up exits 0" test "$rc" = 0
 t "beside: roster entries ORCHESTRATOR and DECISIONS unchanged" test "$(jq -cS '{ORCHESTRATOR,DECISIONS}' "$AD/roster.json")" = "$old"
-t "beside: roster now also has DECIDE ROUTE WATCH LEARN AUTH BROWSE" jq -e 'keys==["AUTH","BROWSE","DECIDE","DECISIONS","LEARN","ORCHESTRATOR","ROUTE","WATCH"]' "$AD/roster.json"
-# deskA has 3 panes: AUTH over ROUTE | DECIDE. deskB has 4 panes: WATCH | LEARN over BROWSE, plus the `fleet watch status` pane desks up splits under a WATCH it launched
+t "beside: roster now also has DECIDE ROUTE WATCH LEARN AUTH BROWSE LISTEN OUTBOX" jq -e 'keys==["AUTH","BROWSE","DECIDE","DECISIONS","LEARN","LISTEN","ORCHESTRATOR","OUTBOX","ROUTE","WATCH"]' "$AD/roster.json"
+# deskA has 3 panes: AUTH over ROUTE | DECIDE. deskC has 3: LISTEN over BROWSE | OUTBOX (#230). deskB has 3 panes: WATCH | LEARN, plus the `fleet watch status` pane desks up splits under a WATCH it launched
 bw=$(tmux -L "beside-$$" list-windows -t =asess -F "#{window_name}:#{window_panes}" | LC_ALL=C sort | tr "\n" " ")
-t "beside: windows ORCHESTRATOR DECISIONS kept, deskA deskB added (got: $bw)" test "$bw" = "DECISIONS:1 ORCHESTRATOR:1 deskA:3 deskB:4 home:1 "
+t "beside: windows ORCHESTRATOR DECISIONS kept, deskA deskB deskC added (got: $bw)" test "$bw" = "DECISIONS:1 ORCHESTRATOR:1 deskA:3 deskB:3 deskC:3 home:1 "
 t "beside: one of deskB's panes is the WATCH status pane" bash -c 'test "$(tmux -L "$1" list-panes -t =asess:deskB -F "#{@fleet-watch-status}" | grep -cx 1)" = 1' _ "beside-$$"
 t "beside: control: the ORCHESTRATOR and DECISIONS windows hold only their own panes" bash -c 'test "$(tmux -L "$1" list-panes -t =asess:ORCHESTRATOR -F "#{pane_id}")" = "$2" && test "$(tmux -L "$1" list-panes -t =asess:DECISIONS -F "#{pane_id}")" = "$3"' _ "beside-$$" "$pO" "$pD"
 t "beside: ORCHESTRATOR and DECISIONS panes still alive on the same ids" bash -c 'tmux -L "$1" list-panes -a -F "#{pane_id} #{pane_dead}" | grep -qx "$2 0" && tmux -L "$1" list-panes -a -F "#{pane_id} #{pane_dead}" | grep -qx "$3 0"' _ "beside-$$" "$pO" "$pD"

@@ -111,7 +111,7 @@ eq "(1) idle_park off for auth: the parked AUTH still warns" "WARN desks down: d
   "$(FLEET_ROLES_FILE=$T/off.toml tickw)"
 # BROWSE goes down; a desks list without BROWSE does not count it
 tm kill-pane -t "$(rget BROWSE pane)"
-eq "(1) no file: dead BROWSE warns" "WARN desks down: deskA (AUTH missing); deskB (BROWSE dead); run fleet desks up" \
+eq "(1) no file: dead BROWSE warns" "WARN desks down: deskA (AUTH missing); deskC (BROWSE dead); run fleet desks up" \
   "$(FLEET_ROLES_FILE=$NOFILE tickw)"
 wfile "$F" 'desks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN"]
 [idle_park]
@@ -202,9 +202,10 @@ t "(4c) reopen --fresh: it starts on its handoff" bash -c 'printf "%s\n" "$1" | 
 eq "(4c) reopen --fresh: status live" live "$(rget AUTH status)"
 eq "(4c) reopen --fresh: keeps the roster model" opus "$(awk 'p {print; exit} $0=="--model" {p=1}' "$T/argv/AUTH")"
 
-# ---- (5) dry-run layout steps with idle-parked AUTH and WATCH and nothing live: no deskA/deskB tidy, no live-nudge
+# ---- (5) dry-run layout steps with idle-parked AUTH and WATCH and nothing live: no deskA/deskB tidy. LISTEN is never
+# parked (issue #230): its parked row still comes back up, and a roles.toml listen idle_park is refused
 S5=$T/state5; mkdir -p "$S5"
-printf '{"AUTH":{"name":"AUTH","cli":"claude","role":"auth","status":"parked","pane":"%%990","dir":"%s"},"WATCH":{"name":"WATCH","cli":"claude","role":"watch","status":"parked","pane":"%%991","dir":"%s"}}\n' "$W" "$W" > "$S5/roster.json"
+printf '{"AUTH":{"name":"AUTH","cli":"claude","role":"auth","status":"parked","pane":"%%990","dir":"%s"},"WATCH":{"name":"WATCH","cli":"claude","role":"watch","status":"parked","pane":"%%991","dir":"%s"},"LISTEN":{"name":"LISTEN","cli":"claude","role":"listen","status":"parked","pane":"%%992","dir":"%s"}}\n' "$W" "$W" "$W" > "$S5/roster.json"
 wfile "$T/p5.toml" '[idle_park]
 auth = "15m"
 watch = "30m"'
@@ -215,11 +216,17 @@ t "(5) AUTH parked line" has "$out" "AUTH parked (roles.toml idle_park): a messa
 t "(5) WATCH parked line" has "$out" "WATCH parked (roles.toml idle_park): a message reopens it"
 t "(5) no AUTH or WATCH launch" bash -c '! printf "%s\n" "$1" | grep -q "^would run: .* launch .*--role \(auth\|watch\) "' _ "$out"
 t "(5) no deskA tidy" hasnot "$out" "tidy layout AUTH over ROUTE"
-t "(5) no deskB tidy" hasnot "$out" "tidy layout WATCH | LEARN over BROWSE"
-t "(5) no live-nudge step" hasnot "$out" "live-nudge ensure"
+t "(5) no deskB tidy" hasnot "$out" "tidy layout WATCH | LEARN"
+t "(5) LISTEN not parked by design: the live-nudge step runs (#230)" has "$out" "live-nudge ensure"
+t "(5) no LISTEN parked line (#230)" hasnot "$out" "LISTEN parked ("
+wfile "$T/p5l.toml" '[idle_park]
+listen = "30m"'
+err=$(FLEET_ROLES_FILE=$T/p5l.toml python3 "$KIT/lib/fleet_roles.py" get idle_park listen --source 2>&1)
+t "(5) roles.toml listen idle_park refused (#230)" has "$err" "LISTEN is never parked"
+t "(5) refused file: listen idle_park off" has "$err" "off	kit"
 out=$(FLEET_STATE=$S5 FLEET_ROLES_FILE=$NOFILE up_dry)
 t "(5) control, no file: deskA tidy" has "$out" "tidy layout AUTH over ROUTE"
-t "(5) control, no file: deskB tidy" has "$out" "tidy layout WATCH | LEARN over BROWSE"
+t "(5) control, no file: deskB tidy" has "$out" "tidy layout WATCH | LEARN"
 t "(5) control, no file: live-nudge step" has "$out" "live-nudge ensure"
 st=$(FLEET_STATE=$S5 FLEET_ROLES_FILE=$T/p5.toml "$FLEET" desks status 2>/dev/null)
 t "(5) desks status: AUTH parked by idle_park" bash -c 'printf "%s\n" "$1" | grep -q "^AUTH .*parked (roles.toml idle_park)"' _ "$st"

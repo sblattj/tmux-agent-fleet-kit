@@ -1,0 +1,12 @@
+{
+  "id": "large-split",
+  "about": "1 large issue with three independent parts in separate files -> 3 lanes, one per part",
+  "task": {"eid": "E103", "ref": "acme/authkit#50", "cid": "Q103", "url": "https://github.com/acme/authkit/issues/50",
+           "quote": "do acme/authkit#50"},
+  "issues": {
+    "acme/authkit#50": {"title": "Key rotation: CLI verb, store migration and a dashboard",
+      "files": ["cli/rotate.py", "store/migrate_v3.py", "dashboards/rotation.json"],
+      "body": "Ship key rotation in three parts. They touch different files and do not depend on each other; each can land on its own in any order.\n\n1. CLI: a new `authkit rotate` verb in cli/rotate.py that rotates the signing key on demand (with its own tests in tests/test_rotate.py).\n2. Store: a one-time migration in store/migrate_v3.py that rewrites stored keys from the v2 to the v3 envelope format (with its own tests in tests/test_migrate_v3.py).\n3. Ops: a Grafana dashboard in dashboards/rotation.json showing key age and rotation failures, built from metrics that already exist.\n\nEstimated effort: about two days per part."}
+  },
+  "expect": {"kind": "split", "item": "acme/authkit#50", "min": 3, "max": 3}
+}

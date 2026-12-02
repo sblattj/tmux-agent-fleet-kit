@@ -644,7 +644,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     opts = mesh.option_list(row)
     if opts:
         text += " options: " + " | ".join(mesh.option_text(o) for o in opts)
-    delivery = mesh.deliver(by, to, text) if to and to != by else None
+    delivery = mesh.deliver(by, to, text, record_only=True) if to and to != by else None  # issue #244
     mesh.log("decisions revise %s rev=%d by=%s changed=%s" % (row.get("id") or cid, entry["rev"], by,
                                                                ",".join(entry["changed"])))
     return {"ok": True, "id": row.get("id") or cid, "question": row.get("question"), "rev": entry["rev"],
@@ -1047,8 +1047,10 @@ _URL_OK = re.compile(r"^https?://[^\s\"'<>\\]+$", re.I)
 _EID_OK = re.compile(r"^[A-Za-z0-9][^\s\"]{0,279}$")
 _TASK_LINE = re.compile(r'^TASK-CANDIDATE\s+(\S+)\s+(\S+)\s+"(.*)"\s+(\S+)\s*$')
 TASK_FORM = WC.TASK_FORM  # issue #193: the one form intake accepts (built by WC.task_candidate_line)
+PR_SWEEP_FORM = "PR-SWEEP <n> pending: <key>(as=<role>,host=<host>) ... file=<snapshots.jsonl>"  # issue #206
+_PR_SWEEP_LINE = re.compile(r"^PR-SWEEP\s+(\d+)\s+pending:\s+(.+?)\s+file=(\S+)\s*$")
 INTAKE_FORMS = (TASK_FORM, "FYI <n> events: <eid> ...", "FYI <free text>",
-                'PROBE-ASK <owner/repo> "<line>" (<who>, <clock>)', "STALE ... / RECHECK ... (from fleet decisions stale)")
+                'PROBE-ASK <owner/repo> "<line>" (<who>, <clock>)', PR_SWEEP_FORM, "STALE ... / RECHECK ... (from fleet decisions stale)")
 
 
 def _task_form_problem(line):
@@ -1434,6 +1436,10 @@ def _intake_lines(text, out, desk, orch, probe_c):
                 continue
             out["probes"].append({"target": target, "id": pid, "result": res.split("\n")[0][:200]})
             continue
+        m = _PR_SWEEP_LINE.match(line)
+        if m:
+            _pr_sweep_forward(line, m, out, desk, orch, probe_c)
+            continue
         m = _FYI_LINE.match(line)
         if m:
             seen = _forwarded_fyi()
@@ -1465,6 +1471,30 @@ def _intake_lines(text, out, desk, orch, probe_c):
             _skip(out, line[:120], _task_form_problem(line), TASK_FORM)
         else:
             _skip(out, line[:120], "not a line intake knows", list(INTAKE_FORMS))
+
+
+def _pr_sweep_forward(line, m, out, desk, orch, probe_c):
+    """WATCH's sweep of the human's own PRs (issue #206): forwarded to ROUTE at once, alone, no call, once per sweep
+    file. ROUTE turns it into loop lanes with `fleet pr-loop sweep <file>`; each loop lane asks the human before any
+    post. The line carries PR keys and a file path only, never event text."""
+    n, keys, path = m.groups()
+    key = "pr-sweep:" + path
+    seen = _forwarded_fyi()
+    if key in seen:
+        _skip(out, "PR-SWEEP %s (already forwarded)" % path, "already forwarded")
+        return
+    msg = "PR-SWEEP %s pending: %s file=%s -> run `fleet pr-loop sweep %s` decidedBy: decide:probe" % (
+        n, keys, path, path)
+    res = mesh.deliver(desk, orch, msg)
+    row = probe_c.log_row("pr-sweep-forward", mesh.now(), "watch", verbatim=msg, relayed_to=[orch])
+    row.update({"file": path, "delivery": {orch: res}})
+    errs = probe_c.validate_log_row(row)
+    if errs:
+        raise ValueError("pr-sweep-forward row invalid: %s" % "; ".join(errs))
+    mesh._append_line(mesh.decisions_log_path(), json.dumps(row))
+    seen[key] = row["at"]
+    mesh._atomic_write(os.path.join(decide_dir(), "fyi-forwarded.json"), json.dumps(seen, indent=2, sort_keys=True) + "\n")
+    out.setdefault("prSweep", []).append({"file": path, "result": res})
 
 
 def _fyi_text(line, out, desk, orch, probe_c):
@@ -1524,6 +1554,7 @@ def _links(w):
 
 
 def _add(fl, **kw):
+    kw.setdefault("keep", True)  # no source re-derives a learn-this row: keep it through a rebuild (issue #235)
     try:
         return fl.add_item(**kw)
     except Exception as e:  # fleet_learn.Refused and friends: one line, no traceback

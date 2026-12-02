@@ -18,20 +18,23 @@
 #   fleet stop <name> [--keep-sides]                    kill that lane's pane; its running side runs are killed first
 #                                                       (or kept as status=orphan with --keep-sides)
 #   fleet send <to> <text>                              message a lane (reopens it if parked), sender is $FLEET_NAME
+#   fleet goal-rearm <name> [--turns N]                 type a Claude goal lane's /goal back from its roster goalFile,
+#                                 fresh from fleet-goal condition (issue #259; ROUTE or the human). Never types over text.
 #   fleet listen [--source NAME [ARG]] [--speakers "A,B"] [--page] [--pane-right-of NAME | --here]
 #                                                       WATCH UI pane: follow a call, route asks/actions (lib/fleet_listen.py)
 #   fleet show IMAGE [--text SUMMARY]                  draw an image in this pane: real image (Kitty placeholders) when every
 #                                                       viewer can see it, block art otherwise (mosh), always a text line;
 #                                                       FLEET_GFX=auto|kitty|symbols|text; never sets a tmux option (bin/fleet-show)
-#   fleet auto on|off|status [watch|learn|all] [--for D]   WATCH/LEARN automated ticks (lib/fleet_auto.py, #142)
+#   fleet auto on|off|status [watch|learn|listen|all] [--for D]   WATCH/LEARN/LISTEN automated ticks (lib/fleet_auto.py, #142)
 #   fleet roles show|get|check|path                     the box's per-role settings, roles.toml (lib/fleet_roles.py, #143)
 #   fleet cost-mode on|off|status [--json]              cost saving preset over roles.toml + WATCH/LEARN auto (lib/fleet_cost_mode.py, #147)
+#                                                       on [PART...]: model wake idle_park auto | all; no PART keeps every model (#267)
 #   fleet desks status   each desk live/down + WATCH/LEARN auto (any role)
-#   fleet desks restart DESK [--timeout S] [--wait] [--dry-run]
+#   fleet desks restart DESK [--timeout S] [--no-proof] [--wait] [--dry-run]
 #                                                       restart one desk on its own session, detached, once it is idle;
 #                                                       a desk on itself, or ROUTE on any desk (bin/fleet-desks-restart)
 #   (desks up --model: the default comes from roles.toml [model], then opus)
-#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--reopen D] [--no-proof] [--dry-run]
+#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
 #                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
 #   fleet tick|park|reopen|cleanup|handoff|forget|restore ...   lifecycle, handled by bin/fleet-lifecycle
 #                                                       (fleet restore [--dry-run]: a fleet back after a mass death)
@@ -70,7 +73,16 @@
 #   fleet pr-loop ls [--json]                           one line per loop: key as lane state next updated
 #   fleet pr-loop update <repo>#<n> [FILE|-]            the loop lane records its latest evaluation in $FLEET_STATE/pr-loops.json
 #   fleet pr-loop wake <repo>#<n> [--why TEXT]          fleet send to the loop lane (reopens a parked one)
-#   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN]   a snapshot from GitHub via gh api (lib/fleet_pr_loop.py)
+#   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--config F]   a snapshot from GitHub via gh api, as the account prSweep maps to the owner (lib/fleet_pr_loop.py)
+#   fleet pr-loop snapshot bitbucket|gitlab <path>#<n>  the same from Bitbucket Cloud or GitLab (host entry from watch.json prSweep)
+#   fleet pr-loop discover [--config F] [--out F]       WATCH's sweep (#206): my review requests, authored PRs and tickets
+#   fleet who-opened <pr-url | owner/repo#N> [--json] which lane session opened (or linked) that PR: lane, session id and
+#                                                       transcript path, from the private ledger $FLEET_STATE/pr-ledger.jsonl
+#                                                       (never pushed; lib/fleet_pr_ledger.py, issue #213)
+#   fleet pr-ledger backfill|record|ls|path ...         the PR ledger: backfill reads Claude Code's pr-link transcript records
+#                                                       (fleet tick runs it once a day); record URL adds a row for a lane
+#                                                       with no hook (codex, opencode, kiro, agy); claude lanes record on
+#                                                       `gh pr create` through the role PostToolUse Bash hook
 #   fleet remote setup|status|qr|off ...                attach from a phone over ssh+mosh on ZeroTier/Tailscale (bin/fleet-remote)
 #   fleet bootstrap [--dry-run] [--verify] [--no-desks] [--cli C] [--pubkey KEY|FILE]
 #                                                       new computer: brew tools, CLI installers, ssh PATH, desks; writes the root steps
@@ -114,7 +126,7 @@
 #                                 open as a pane on that side of NAME's pane instead of a new window
 #   --split-right-of NAME         same as --split right --of NAME
 #   --size PCT                    with a split: the new pane's share of NAME's pane, 1-99 percent
-#   --role route|decide|watch|learn|auth|browse|outbox|worker|probe
+#   --role route|decide|watch|learn|auth|browse|listen|outbox|worker|probe
 #                                 role context + deny list (default worker; desk mode defaults to decide)
 #                                 the old names orchestrator, desk and listener are refused in every mode (renamed route, decide, watch)
 #                                 except in resume mode, which fleet reopen uses for live pre-desks lanes;
@@ -150,6 +162,9 @@
 #                                 The choice is stored in launch/<name>.launch.json; a resume reapplies it. See `fleet mcp`.
 #   --dry-run                     print the window script, prompt and tmux command; touch nothing
 #   --no-proof                    skip the pid / goal / session waits (tests with stub CLIs); roster is still written
+#   --resume-prompt FILE          resume mode, claude only (issue #246): FILE is the resumed session's first prompt, once
+#                                 (the window script reads and removes launch/<name>.resume.txt). fleet desks restart
+#                                 passes the standing Monitors that stopped with the old pane, to re-arm
 #   --no-desks                    launch even when the roster has no live ROUTE or DECIDE (env twin FLEET_NO_DESKS=1).
 #                                 Without it a worker or probe lane (goal, prompt, resume; so fleet reopen too) first runs
 #                                 `fleet desks up` (idempotent; --dir and --no-proof passed on), and FAILs with
@@ -164,6 +179,8 @@
 #      FLEET_AGY_BIN (agy)  FLEET_AGY_HOME (~/.gemini: agy's config/ and antigravity-cli/ data; passed to agy lanes when set)
 #      FLEET_PROOF_TIMEOUT (90 seconds; also bounds the codex UI wait at 30 and opencode/kiro session wait at 60)
 #      FLEET_LINK_DESK_SESSIONS (1; 0 = a new lane window is not linked into other sessions that link deskA)
+#      FLEET_PANE_RETRY (30 seconds: how long a lane's tmux new-window/split-window that fails for any reason but a
+#      taken index, e.g. "fork failed: Device not configured" when the machine's pty pool runs dry, is retried)
 # Every lane runs in bypass/no-approval mode. Failure prints "FAIL <reason>" to stderr and exits 1.
 # ---
 set -euo pipefail
@@ -186,6 +203,7 @@ done
 BINDIR=$(cd "$(dirname "$SELF")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
 . "$ROOT/lib/fleet_cli_bin.sh"  # fleet_cli_bin: FLEET_<CLI>_BIN, PATH, then the standard install dirs (issue #125)
+. "$ROOT/lib/fleet_tmux_pane.sh"  # tm_new_pane: a pane tmux fails to fork is retried for FLEET_PANE_RETRY s (#190)
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
@@ -204,7 +222,7 @@ rules_scope() {
   printf '%s' "${s:-global}"
 }
 tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
-LANE_MIN_INDEX=2 # tmux window indexes 0 and 1 are kept for deskA and deskB (bin/fleet-desks)
+LANE_MIN_INDEX=3 # tmux window indexes 0, 1 and 2 are kept for deskA, deskB and deskC (bin/fleet-desks, #208)
 lane_index() { # the first window index from LANE_MIN_INDEX that no window in $SESSION uses
   tm list-windows -t "=$SESSION" -F '#{window_index}' 2>/dev/null |
     awk -v m="$LANE_MIN_INDEX" '{u[$1]=1} END {i=m; while (i in u) i++; print i}'
@@ -227,17 +245,8 @@ roster_get() { # name field -> value or empty
   jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true
 }
 
-roster_merge() { # name json-patch
-  local t
-  mkdir -p "$STATE"
-  [ -s "$ROSTER" ] || printf '{}\n' > "$ROSTER"
-  t=$(mktemp "$STATE/.roster.XXXXXX")
-  if jq --arg n "$1" --argjson p "$2" '.[$n] = ((.[$n] // {}) + $p)' "$ROSTER" > "$t"; then
-    mv "$t" "$ROSTER"
-  else
-    rm -f "$t"; die "could not update $ROSTER"
-  fi
-}
+. "$ROOT/lib/fleet_roster.sh"  # issue #224: roster_merge / roster_del, every roster write under one lock
+
 
 new_uuid() {
   if command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'
@@ -344,7 +353,7 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 # ---------------------------------------------------------------- launch
 cmd_launch() {
   local cli=claude model= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 bundlereason= bundleset=0
+  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 bundlereason= bundleset=0 rpin=
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
@@ -365,6 +374,7 @@ cmd_launch() {
       --dry-run) dry=1; shift ;;
       --no-proof) noproof=1; shift ;;
       --no-desks) nodesks=1; shift ;;
+      --resume-prompt) [ $# -ge 2 ] || usage; rpin=$2; shift 2 ;;  # issue #246
       --yes) yes=1; shift ;;
       -h|--help) usage ;;
       -*) die "unknown flag $1" ;;
@@ -398,7 +408,7 @@ cmd_launch() {
     desk) die "role desk is renamed decide (--role decide)" ;;
     listener) die "role listener is renamed watch (--role watch)" ;;
   esac
-  case $role in route|decide|watch|learn|auth|browse|outbox|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|outbox|worker|probe)" ;; esac
+  case $role in route|decide|watch|learn|auth|browse|listen|outbox|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|listen|outbox|worker|probe)" ;; esac
   if [ "$role" = probe ]; then # fail closed: a probe lane must drop Bash and writes (docs/design/four-desks.md 2.5)
     local why
     why=$(python3 "$ROOT/lib/fleet_probe.py" can-host "$cli" 2>&1) || die "role probe refused on --cli $cli: ${why#NO }"
@@ -447,6 +457,11 @@ cmd_launch() {
       sid=$arg; resume=1 ;;
     *) usage ;;
   esac
+  if [ -n "$rpin" ]; then  # issue #246: a first prompt for a resumed claude session (fleet desks restart's re-arm)
+    [ "$resume" = 1 ] || die "--resume-prompt goes with resume mode only"
+    [ "$cli" = claude ] || die "--resume-prompt is for claude only (got --cli $cli)"
+    [ -s "$rpin" ] || die "--resume-prompt $rpin: no such file, or empty"
+  fi
 
   # issue #147: a goal-mode worker's goal file (from the condition fleet-goal writes): its costTag and, under cost
   # mode, its complexity. A relaunch is a resume or a fresh start from the lane's own handoff (fleet reopen,
@@ -724,13 +739,20 @@ cmd_launch() {
     claude)
       exports="export $SKIPVAR=1 FLEET_MESH=$(printf '%q' "$ROOT/lib/fleet_mesh.py")"  # role hooks: mirror SendMessage, add skill add-ons (#82)
       # issue #5: a standing desk never hands its session to a background job on exit (that job would keep the name)
-      case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth|*:browse|*:outbox) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1" ;; esac
+      case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth|*:browse|*:listen|*:outbox) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1" ;; esac
       # issue #147: cost mode drops the Artifact tool's schema (about 12-16k tokens a session). Here, before the --env
       # lines, so --env CLAUDE_CODE_DISABLE_ARTIFACT=0 opts a lane back in; never in launch.json, so a reopen after
       # the mode is off goes without it. Mode off: not exported.
       if python3 "$ROOT/lib/fleet_cost_mode.py" is-on 2>/dev/null; then exports="$exports CLAUDE_CODE_DISABLE_ARTIFACT=1"; fi
       if [ "$resume" = 1 ]; then
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny$rflags --resume $sid"
+        if [ -n "$rpin" ]; then
+          # issue #246: the prompt is read and removed by this run of the script, so it is the resumed session's first
+          # turn once; a later rerun of the script resumes plainly
+          local q_rp; q_rp=$(printf '%q' "$ldir/$name.resume.txt")
+          pre="rp=\$(cat $q_rp 2>/dev/null); rm -f $q_rp"
+          cmd="$cmd \${rp:+-- \"\$rp\"}"
+        fi
       else
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny$rflags --session-id $sid --$first"
       fi ;;
@@ -819,6 +841,21 @@ unset FLEET_COST_TAG
 [ -z \"\${OTEL_RESOURCE_ATTRIBUTES:-}\" ] || OTEL_RESOURCE_ATTRIBUTES=\$(printf '%s' \"\$OTEL_RESOURCE_ATTRIBUTES\" | sed -E '$COST_TAG_SED')
 [ -n \"\${OTEL_RESOURCE_ATTRIBUTES:-}\" ] || unset OTEL_RESOURCE_ATTRIBUTES$userexp"
   fi
+  # issue #232: lib/pr-shim first on PATH, so a codex, opencode, kiro or agy lane's `gh pr create` lands in the PR
+  # ledger (claude lanes record through their hook; the shim skips them). It runs the next gh on PATH, a user's own gh
+  # wrapper included, and passes output and exit code through. FLEET_PR_SHIM=0 at launch leaves PATH alone; an
+  # explicit --env PATH=... is exported after this line, so it wins.
+  local prpath=
+  [ "${FLEET_PR_SHIM:-1}" = 0 ] || prpath="export PATH=$(printf '%q' "$ROOT/lib/pr-shim"):\$PATH"
+  # issue #238: codex runs each command in a login shell (zsh -lc), and on macOS /etc/zprofile's path_helper and the
+  # user's own startup files put dirs ahead of the shim. ZDOTDIR points zsh at lib/pr-shim/zdotdir, whose startup
+  # files run the user's own (from their ZDOTDIR, kept in FLEET_USER_ZDOTDIR, else $HOME) and then move the shim
+  # back to the front of PATH, so the login shell is kept and PATH is otherwise the user's own.
+  if [ "${FLEET_PR_SHIM:-1}" != 0 ] && [ "$cli" = codex ]; then
+    local q_zd; q_zd=$(printf '%q' "$ROOT/lib/pr-shim/zdotdir")
+    prpath="$prpath
+[ \"\${ZDOTDIR:-}\" = $q_zd ] || { [ -z \"\${ZDOTDIR+x}\" ] || export FLEET_USER_ZDOTDIR=\"\$ZDOTDIR\"; export ZDOTDIR=$q_zd; }"
+  fi
   local body
   body=$(cat <<EOF
 #!/usr/bin/env bash
@@ -826,6 +863,7 @@ unset FLEET_COST_TAG
 cd $q_dir || exit 1
 unset $strip
 export FLEET_NAME=$name FLEET_ROLE=$role FLEET_STATE=$q_state FLEET_TMUX_SESSION=$q_session$extra
+$prpath
 $exports$userexp
 mkdir -p $q_logdir
 fl() { printf '%s %s\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$*" >> $q_log; }
@@ -859,6 +897,7 @@ EOF
   if [ "$dry" = 1 ]; then
     printf '## script %s\n%s\n' "$sh" "$body"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
+    [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$(cat "$rpin")"
     if [ "$cli" = agy ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir"; fi
     printf '## tmux %s\n' "$tmcmd"
     return 0
@@ -867,6 +906,7 @@ EOF
   need tmux
   mkdir -p "$ldir" "$STATE/log"
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
+  [ -z "$rpin" ] || cp "$rpin" "$ldir/$name.resume.txt" || die "could not write $ldir/$name.resume.txt"
   [ "$cli" != agy ] || agy_settings "$rdir/$role.agy.json" "$dir" > "$agyset" || die "could not write $agyset"
   printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
 
@@ -874,20 +914,25 @@ EOF
   [ "$cli" != codex ] || marker=$(mktemp "$STATE/.marker.XXXXXX")
 
   if ! tm has-session -t "=$SESSION" 2>/dev/null; then
-    tm new-session -d -s "$SESSION" -n home -c "$dir" || die "could not create tmux session $SESSION"
+    tm_new_pane new-session -d -s "$SESSION" -n home -c "$dir" \
+      || die "could not create tmux session $SESSION: ${TMERR:-no error text}"
   fi
   status_label_apply || true  # saved or env label (issue #44); no label means no tmux option call
   passthrough_apply  # allow-passthrough on, server-wide, unless FLEET_DESK_PASSTHROUGH is set to anything but 1
   local pane t0ms=0
   [ "$cli" != opencode ] || t0ms=$(now_ms)  # issue #104: a fresh opencode lane's own session is created after this
   if [ -n "$split" ]; then
-    pane=$(tm split-window -d $splitflags -P -F '#{pane_id}' -t "$splitpane" -c "$dir" "bash $q_sh") || die "tmux split-window failed"
+    tm_new_pane split-window -d $splitflags -P -F '#{pane_id}' -t "$splitpane" -c "$dir" "bash $q_sh" \
+      || die "tmux split-window failed: ${TMERR:-no error text}"
+    pane=$PANE
   else
-    local idx try=0
-    while :; do # windows 0 and 1 are deskA and deskB (fleet desks up): a lane takes the first free index from 2
+    local idx try=0 rc
+    while :; do # windows 0, 1 and 2 are deskA, deskB and deskC (fleet desks up): a lane takes the first free index from 3
       idx=$(lane_index)
-      pane=$(tm new-window -d -P -F '#{pane_id}' -t "=$SESSION:$idx" -n "$name" -c "$dir" "bash $q_sh" 2>/dev/null) && break
-      try=$((try + 1)); [ "$try" -lt 5 ] || die "tmux new-window failed (index $idx)"  # lost a race for the index
+      rc=0; tm_new_pane new-window -d -P -F '#{pane_id}' -t "=$SESSION:$idx" -n "$name" -c "$dir" "bash $q_sh" || rc=$?
+      [ "$rc" != 0 ] || { pane=$PANE; break; }
+      [ "$rc" = 2 ] || die "tmux new-window failed (index $idx): ${TMERR:-no error text}"
+      try=$((try + 1)); [ "$try" -lt 5 ] || die "tmux new-window failed (index $idx): ${TMERR:-no error text}"  # lost a race for the index
     done
     link_desk_sessions "$pane" || true  # issue #96: show the new window in every session that mirrors deskA
   fi
@@ -921,7 +966,7 @@ EOF
 
   if [ "$noproof" = 0 ]; then
     case $cli in
-      claude) proof_claude "$name" "$sid" "$pane" "$mode" ;;
+      claude) proof_claude "$name" "$sid" "$pane" "$mode" "${panepid:-}" ;;
       codex) proof_codex "$name" "$pane" "$dir" "$mode" "$marker" ;;
       opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" ;;
@@ -935,20 +980,43 @@ EOF
 }
 
 # ---------------------------------------------------------------- proofs
-env_check() { # pid -> sets $miss (empty = all checks passed)
-  local env
-  miss=
+env_check() { # pid -> sets $miss (empty = all checks passed) and $envskip (non-empty = env checks skipped, the reason)
+  local env args comm
+  miss= envskip=
   if [ -r "/proc/$1/environ" ]; then
     env="$(ps -ww -o args= -p "$1" 2>/dev/null) $(tr '\0' ' ' < "/proc/$1/environ" 2>/dev/null)"
   else
     env=$(ps eww -o command= -p "$1" 2>/dev/null || true)
+    # macOS `ps e` shows no environment for an Apple platform binary such as /bin/bash, so a stub CLI that is a bash
+    # script shows its args only. Only for a shell-script process is that a skip (with the reason); any other process
+    # whose env cannot be read fails, as env-unreadable (a just-started one is re-read until the proof timeout).
+    args=$(ps ww -o command= -p "$1" 2>/dev/null || true)
+    if [ -n "$args" ] && [ "$env" = "$args" ]; then
+      comm=$(ps -o comm= -p "$1" 2>/dev/null || true); comm=${comm##*/}; comm=${comm#-}
+      case $comm in
+        bash|sh|zsh|dash|ksh)
+          # a wrapper shell about to exec the real CLI looks the same for a moment: skip only if it still is one, with
+          # its env still hidden, a second later; else re-read (the poll) as the process it became
+          sleep 1
+          local comm2; comm2=$(ps -o comm= -p "$1" 2>/dev/null || true); comm2=${comm2##*/}; comm2=${comm2#-}
+          env=$(ps eww -o command= -p "$1" 2>/dev/null || true); args=$(ps ww -o command= -p "$1" 2>/dev/null || true)
+          if [ "$comm2" = "$comm" ] && [ -n "$args" ] && [ "$env" = "$args" ]; then
+            envskip="env not readable for script process ($comm, pid $1)"
+          else
+            miss="$miss env-unreadable"; return 1
+          fi ;;
+        *) miss="$miss env-unreadable" ;;
+      esac
+    fi
   fi
   case $env in *--dangerously-skip-permissions*) ;; *) miss="$miss bypass-flag" ;; esac
   case $env in *--disallowed-tools=AskUserQuestion*) ;; *) miss="$miss AskUserQuestion-off" ;; esac
-  case $env in *" $SKIPVAR=1"*) ;; *) miss="$miss $SKIPVAR" ;; esac
-  case $env in *CLAUDE_CODE_CHILD_SESSION=*) miss="$miss nested:CLAUDE_CODE_CHILD_SESSION" ;; esac
-  local k  # issue #4: every --env / prelaunch-hook key reached the CLI process
-  for k in ${ENVK[@]+"${ENVK[@]}"}; do case $env in *" $k="*) ;; *) miss="$miss env:$k" ;; esac; done
+  if [ -z "$envskip" ] && [ "${miss# env-unreadable}" = "$miss" ]; then
+    case $env in *" $SKIPVAR=1"*) ;; *) miss="$miss $SKIPVAR" ;; esac
+    case $env in *CLAUDE_CODE_CHILD_SESSION=*) miss="$miss nested:CLAUDE_CODE_CHILD_SESSION" ;; esac
+    local k  # issue #4: every --env / prelaunch-hook key reached the CLI process
+    for k in ${ENVK[@]+"${ENVK[@]}"}; do case $env in *" $k="*) ;; *) miss="$miss env:$k" ;; esac; done
+  fi
   [ -z "$miss" ]
 }
 
@@ -976,14 +1044,36 @@ claude_dialog_why() { # code -> what the pane is waiting at, and the key that st
   esac
 }
 
-proof_claude() { # name sid pane mode
-  local name=$1 sid=$2 pane=$3 mode=$4 pid= miss= rc=0
-  poll 'pid=$(pgrep -f -- "-n $name .*$sid" 2>/dev/null | head -1 || true); [ -n "$pid" ]' "$PROOF_T" \
+pid_in_tree() { # pid root -> 0 when pid is root or one of its descendants (walks the ppid chain up)
+  local p=$1 n=0
+  while [ -n "$p" ] && [ "$p" -gt 1 ] && [ "$n" -lt 64 ]; do
+    [ "$p" = "$2" ] && return 0
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' '); n=$((n + 1))
+  done
+  return 1
+}
+claude_pid() { # name sid pane_pid -> the claude process for this lane, only from the pane's own process tree
+  # issue #187: pgrep -f is machine-wide. Another process with the same -n NAME and session id in its argv (a second
+  # fleet, a test run in parallel, an orphan from an earlier launch) must never be taken for this lane's process.
+  local c
+  for c in $(pgrep -f -- "-n $1 .*$2" 2>/dev/null || true); do
+    if [ -z "$3" ] || pid_in_tree "$c" "$3"; then echo "$c"; return 0; fi
+  done
+  return 1
+}
+proof_claude() { # name sid pane mode pane_pid
+  local name=$1 sid=$2 pane=$3 mode=$4 panepid=${5:-} pid= miss= rc=0
+  poll 'pid=$(claude_pid "$name" "$sid" "$panepid" || true); [ -n "$pid" ]' "$PROOF_T" \
     || die "no claude process for $name ($sid) after ${PROOF_T}s; script $STATE/launch/$name.sh; pane $pane"
   # macOS ps can show a just-started process's args before its env (seen once in ~30 test runs),
   # so re-read until every check passes or the proof timeout ends.
+  local envskip=
   poll 'env_check "$pid"' "$PROOF_T" || true
   [ -z "$miss" ] || die "pid $pid env check failed:$miss; kill $pid and fix $STATE/launch/$name.sh"
+  if [ -n "$envskip" ]; then  # args checks passed; the env ones could not run
+    printf 'SKIP env check of %s: %s; the argv checks passed\n' "$name" "$envskip" >&2
+    flog "$name env check skipped: $envskip"
+  fi
   roster_merge "$name" "$(jq -n --argjson p "$pid" '{pid:$p}')"
   # The first prompt is only submitted past the workspace-trust dialog, and the transcript appears then.
   if [ "$mode" != resume ]; then
@@ -1578,6 +1668,8 @@ case $sub in
   send)
     [ $# -ge 2 ] || usage
     exec python3 "$ROOT/lib/fleet_mesh.py" send "${FLEET_NAME:-${FLEET_ROUTE:-ROUTE}}" "$1" "${*:2}" ;;
+  goal-rearm) role_guard goal-rearm; { [ $# -eq 1 ] || { [ $# -eq 3 ] && [ "$2" = --turns ]; }; } || die "usage: fleet goal-rearm <name> [--turns N]"
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_mesh.py" goal-rearm "$1" --now "${@:2}" ;;  # issue #259
   listen) exec python3 "$ROOT/lib/fleet_listen.py" "$@" ;;
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
   desks) case ${1:-} in status|restart) ;; *) role_guard desks ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart guards itself (issue #161)
@@ -1592,6 +1684,8 @@ case $sub in
   side) exec python3 "$ROOT/lib/fleet_side.py" "$@" ;;  # side runs: start|end|ls|show (+ later subcommands)
   browse) exec python3 "$ROOT/lib/fleet_browse.py" "$@" ;;
   outbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_outbox.py" "$@" ;;  # OUTBOX (issue #151): add|verify|stage|drop|mark-sent|ll|show|sync|approve|send|log|config  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
+  who-opened) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" who-opened "$@" ;;  # issue #213: PR -> lane session, read-only
+  pr-ledger) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" "$@" ;;  # issue #213: hook|record|backfill|tick|ls|path
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
   pr-loop) # PR loops (issue #115): start/sweep launch lanes, so only ROUTE or the human; eval/ls/update/wake/snapshot: any lane
     case ${1:-} in start|sweep) role_guard "pr-loop $1" ;; esac

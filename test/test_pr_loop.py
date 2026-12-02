@@ -239,6 +239,73 @@ class StateCase(unittest.TestCase):
                               text=True, timeout=60)
 
 
+BOT_FIXTURE = os.path.join(ROOT, "test", "fixtures", "pr-loop", "bot-conversation.json")
+
+
+def conv_snap(*comments, tid="conversation", **thread):
+    """Our open PR, every review thread quiet, plus one issue-level thread holding the given comments."""
+    s = base_snap()
+    s["pr"].update(author=ME, reviewers=["dev-example"])
+    th = {"id": tid, "resolved": False, "comments": [
+        dict({"id": "c%d" % i, "at": "2026-11-21T09:%02d:00Z" % i, "body": "x"}, **c) for i, c in enumerate(comments)]}
+    th.update(thread)
+    s["threads"].append(th)
+    return s
+
+
+class TestBotComments(unittest.TestCase):
+    """Issue #256: a bot's issue-level comment (a deploy preview, a CI notice) is no reply waiting on us."""
+    US = {"author": ME, "body": "ready for another look"}
+    HUMAN = {"author": "dev-example", "body": "what about the eviction?"}
+    BOT = {"author": "preview-host", "bot": True, "body": "Deploy preview ready"}
+
+    def test_only_a_bot_after_us_waits_on_them(self):
+        ev = P.evaluate(conv_snap(self.US, self.BOT))
+        self.assertEqual((ev["as"], ev["state"]), ("author", "waiting-on-them"), ev)
+
+    def test_control_a_human_after_us_still_waits_on_us(self):
+        ev = P.evaluate(conv_snap(self.US, self.HUMAN))
+        self.assertEqual(ev["state"], "waiting-on-us", ev)
+        self.assertIn("reply-to-us", codes(ev))
+        self.assertEqual(ev["next"], "reply on thread conversation: draft the reply and the resolve (one DECIDE call)")
+
+    def test_a_human_question_then_a_bot_still_waits_on_us(self):
+        """The bot is filtered out, not taken as the last word: the human's question under it still waits."""
+        ev = P.evaluate(conv_snap(self.US, self.HUMAN, self.BOT))
+        self.assertEqual(ev["state"], "waiting-on-us", ev)
+        self.assertIn("dev-example replied", ev["reasons"][0]["text"])
+
+    def test_every_bot_signal(self):
+        for bot in ({"author": "preview-host[bot]"}, {"author": "Preview-Host[BOT]"},
+                    {"author": "preview-host", "authorType": "Bot"},
+                    {"author": "project_42_bot_3f9a1c"}, {"author": "group_7_bot"}):
+            with self.subTest(bot=bot):
+                self.assertEqual(P.evaluate(conv_snap(self.US, dict(bot, body="notice")))["state"], "waiting-on-them")
+        # control: logins that only look botty are people
+        for who in ("robot-example", "bot-example", "project_bot_example", "abbott"):
+            with self.subTest(who=who):
+                self.assertEqual(P.evaluate(conv_snap(self.US, {"author": who}))["state"], "waiting-on-us")
+
+    def test_general_thread_from_a_bot_alone_is_quiet(self):
+        """Bitbucket and other hosts mark an issue-level thread general: true instead of id conversation."""
+        ev = P.evaluate(conv_snap(self.BOT, tid="501", general=True))
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+        ev = P.evaluate(conv_snap(self.HUMAN, tid="501", general=True))  # control
+        self.assertEqual(ev["state"], "waiting-on-us", ev)
+
+    def test_a_review_bots_inline_finding_still_counts(self):
+        """Review threads keep every author: a review bot's open finding on a line waits on us, as before."""
+        for bot in ({"author": "review-bot-example", "bot": True}, {"author": "review-bot-example[bot]"}):
+            with self.subTest(bot=bot):
+                ev = P.evaluate(conv_snap(dict(bot, body="possible null dereference here"), tid="PRRT_9"))
+                self.assertEqual(ev["state"], "waiting-on-us", ev)
+                self.assertIn("thread-theirs", codes(ev))
+        # the same bot finding as a reviewer's PR: still one re-review item
+        s = conv_snap({"author": "review-bot-example", "bot": True, "body": "null deref"}, tid="PRRT_9")
+        s["pr"].update(author="dev-example", reviewers=[ME])
+        self.assertIn("thread PRRT_9", P.evaluate(s)["actions"][0])
+
+
 class TestRegistryAndCli(StateCase):
     def test_eval_cli_text_and_json(self):
         r = self.fleet("eval", "-", stdin=json.dumps(base_snap(tasks=[{"open": True}])))
@@ -249,6 +316,22 @@ class TestRegistryAndCli(StateCase):
         r = self.fleet("eval", "--json", "-", stdin=json.dumps(base_snap()))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["state"], "waiting-on-them")
+
+    def test_eval_cli_bot_conversation_fixture(self):
+        """Issue #256 acceptance: the only open conversation item is a deploy-preview bot's notice."""
+        r = self.fleet("eval", BOT_FIXTURE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("acme/widget#31 as=author state=waiting-on-them", r.stdout)
+        self.assertNotIn("conversation", r.stdout)
+        # control: the same notice from a person waits on us
+        with open(BOT_FIXTURE) as f:
+            s = json.load(f)
+        c = s["threads"][1]["comments"][1]
+        c.pop("bot")
+        c["author"] = "dev-example"
+        r = self.fleet("eval", "-", stdin=json.dumps(s))
+        self.assertIn("state=waiting-on-us", r.stdout)
+        self.assertIn("reply on thread conversation", r.stdout)
 
     def two_line_jsonl(self):
         a = base_snap(tasks=[{"open": True, "text": "fix the docs"}])
@@ -451,6 +534,43 @@ class TestGithubProducer(StateCase):
         r = self.fleet("snapshot", "github", "acme/widget#12", "--me", "dev-example", PATH=path)
         self.assertEqual(json.loads(r.stdout)["me"]["ids"], ["dev-example"])
 
+    def test_snapshot_github_flags_bot_authors(self):
+        """GraphQL gives a GitHub App's account as a bare slug; __typename Bot is the signal (issue #256)."""
+        g = copy.deepcopy(GQL)
+        pr = g["data"]["repository"]["pullRequest"]
+        pr["reviewThreads"]["nodes"] = []
+        pr["comments"]["nodes"] = [
+            {"databaseId": 21, "author": {"__typename": "User", "login": ME}, "createdAt": "2026-11-21T09:00:00Z",
+             "body": "ready for another look"},
+            {"databaseId": 22, "author": {"__typename": "Bot", "login": "preview-host"},
+             "createdAt": "2026-11-21T09:05:00Z", "body": "Deploy preview ready"}]
+        pr["reviews"]["nodes"] = []
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(g, f)
+        path = self.bin + os.pathsep + os.environ.get("PATH", "")
+        r = self.fleet("snapshot", "github", "acme/widget#12", "--me", "dev-example", PATH=path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads(r.stdout)
+        conv = [t for t in s["threads"] if t["id"] == "conversation"]
+        self.assertEqual(conv, [], "we never spoke there as dev-example: no conversation thread")
+        r = self.fleet("snapshot", "github", "acme/widget#12", "--me", ME, PATH=path)
+        s = json.loads(r.stdout)
+        conv = [t for t in s["threads"] if t["id"] == "conversation"][0]["comments"]
+        self.assertEqual([c.get("bot") for c in conv], [None, True])
+        self.assertEqual(conv[1]["author"], "preview-host")
+        s["pr"]["author"] = ME
+        ev = P.evaluate(s)  # the fixture's failing build and open task still wait; the bot's notice does not
+        self.assertFalse([r for r in ev["reasons"] if "conversation" in r["text"]], ev)
+        # control: the same comment from a User waits on us
+        pr["comments"]["nodes"][1]["author"]["__typename"] = "User"
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(g, f)
+        s = json.loads(self.fleet("snapshot", "github", "acme/widget#12", "--me", ME, PATH=path).stdout)
+        s["pr"]["author"] = ME
+        self.assertIn("reply-to-us", codes(P.evaluate(s)))
+        with open(os.path.join(self.state, "gh.log")) as f:
+            self.assertIn("author{__typename login} createdAt body}", f.read())
+
     def test_snapshot_merged(self):
         g = copy.deepcopy(GQL)
         g["data"]["repository"]["pullRequest"].update({"state": "MERGED", "merged": True})
@@ -459,6 +579,228 @@ class TestGithubProducer(StateCase):
         r = self.fleet("snapshot", "github", "acme/widget#12", "--me", ME,
                        PATH=self.bin + os.pathsep + os.environ.get("PATH", ""))
         self.assertEqual(json.loads(r.stdout)["pr"]["state"], "merged")
+
+
+OWNER_STUB = r'''#!/usr/bin/env python3
+# A fake gh for two accounts (issue #258): it answers a repo only for a token that can read that repo's owner.
+# Logins differ from owners, so passing the owner as the account cannot pass. No network, ever.
+import json, os, sys
+S = os.environ["FLEET_STATE"]
+c = json.load(open(os.path.join(S, "stub.json")))
+a = sys.argv[1:]
+env_tok = os.environ.get("GH_TOKEN")
+tok = env_tok or c["active"]
+with open(os.path.join(S, "gh.log"), "a") as f:
+    f.write(json.dumps({"tok": tok, "env": bool(env_tok), "argv": a}) + "\n")
+login = c["logins"][tok]
+
+def can(repo):
+    return repo in c["public"] or repo.split("/")[0] in c["access"].get(tok, [])
+
+def die(msg):
+    sys.stderr.write(msg + "\n")
+    sys.exit(1)
+
+def not_found():
+    die("gh: Not Found (HTTP 404)")
+
+def gql_denied(repo):
+    if c.get("style") == "404":
+        not_found()
+    die("GraphQL: Could not resolve to a Repository with the name '%s'. (repository)" % repo)
+
+if a[:3] == ["auth", "token", "--user"]:
+    t = c["tokens"].get(a[3])
+    if not t:
+        die("no oauth token found for github.com account " + a[3])
+    print(t)
+elif a[:2] == ["api", "user"]:
+    print(login)
+elif a[:1] == ["api"] and "search/issues" in a:  # the PRs this account authored, in repos it can read
+    items = [{"repository_url": "https://api.example.invalid/repos/" + k.split("#")[0], "number": int(k.split("#")[1])}
+             for k, p in sorted(c["prs"].items()) if p["author"]["login"] == login and can(k.split("#")[0])
+             and "author:@me" in " ".join(a)]
+    print(json.dumps({"items": items}))
+elif a[:2] == ["api", "graphql"]:
+    f = {}
+    for i, x in enumerate(a):
+        if x in ("-f", "-F") and i + 1 < len(a) and "=" in a[i + 1]:
+            k, v = a[i + 1].split("=", 1)
+            f[k] = v
+    repo = "%s/%s" % (f.get("owner") or f.get("o"), f.get("name") or f.get("r"))
+    if not can(repo):
+        gql_denied(repo)
+    pr = c["prs"].get("%s#%s" % (repo, f.get("n")))
+    print(json.dumps({"data": {"viewer": {"login": login}, "repository": {"pullRequest": pr}}}))
+elif a[:1] == ["api"] and len(a) > 1 and a[1].startswith("repos/"):
+    p = a[1].split("/")
+    repo = p[1] + "/" + p[2]
+    if not can(repo):
+        not_found()
+    iss = c["issues"].get("%s#%s" % (repo, p[4]))
+    if iss is None:
+        not_found()
+    print(json.dumps(iss))
+elif a[:2] == ["pr", "view"]:
+    repo = a[a.index("-R") + 1]
+    if not can(repo):
+        gql_denied(repo)
+    print(json.dumps({"headRefOid": "%s" % c["prs"]["%s#%s" % (repo, a[2])]["headRefOid"], "state": "OPEN",
+                      "reviewDecision": "", "updatedAt": "2026-11-30T00:00:00Z"}))
+else:
+    die("unexpected gh call: %s" % " ".join(a))
+'''
+
+
+def owner_pr(author, title="Add the widget cache", reviewers=()):
+    p = copy.deepcopy(GQL["data"]["repository"]["pullRequest"])
+    p.update({"author": {"login": author}, "title": title, "headRefName": "feature/cache",
+              "reviewRequests": {"nodes": [{"requestedReviewer": {"login": r}} for r in reviewers]},
+              "reviews": {"nodes": []}, "reviewThreads": {"nodes": []}})
+    return p
+
+
+class TestPerOwnerAccounts(StateCase):
+    """Issue #258: two gh accounts, each owning its own repos. Every GitHub read for a PR runs as the account the
+    prSweep mapping names for the repo's owner, and `me` comes from that same mapping, with no manual GH_TOKEN."""
+    TOKENS = {"acme-one-dev": "tok-one", "acme-two-dev": "tok-two"}
+
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.state, "bin")
+        os.makedirs(self.bin)
+        write_exe(os.path.join(self.bin, "gh"), OWNER_STUB)
+        self.stub = {
+            "tokens": self.TOKENS, "active": "tok-one",
+            "logins": {"tok-one": "acme-one-dev", "tok-two": "acme-two-dev"},
+            "access": {"tok-one": ["acme-one"], "tok-two": ["acme-two"]},
+            "public": ["acme-two/open-thing"], "style": "resolve",
+            "prs": {"acme-one/widget#1": owner_pr("dev-example", reviewers=["acme-one-dev"]),
+                    "acme-two/widget#7": owner_pr("acme-two-dev"),
+                    "acme-two/widget#8": owner_pr("bot-example", title="#5 bump the cache"),
+                    "acme-two/open-thing#3": owner_pr("acme-two-dev"),
+                    "acme-one/widget#2": owner_pr("acme-two-dev")},
+            "issues": {"acme-two/widget#5": {"number": 5, "assignees": [{"login": "acme-two-dev"}]}},
+        }
+        self.write_stub()
+        with open(os.path.join(self.state, "watch.json"), "w") as f:
+            json.dump({"prSweep": {"hosts": [
+                {"kind": "github", "name": "gh", "account": "acme-one-dev", "owners": ["acme-one"]},
+                {"kind": "github", "name": "gh-2", "account": "acme-two-dev", "owners": ["acme-two"]}]}}, f)
+        self.path = os.pathsep.join([self.bin, os.path.dirname(sys.executable), "/usr/bin", "/bin"])
+
+    def write_stub(self):
+        with open(os.path.join(self.state, "stub.json"), "w") as f:
+            json.dump(self.stub, f)
+
+    def env(self, **kw):
+        e = super().env(**kw)
+        for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_OWNER", "GH_HOST", "GH_REPO", "GH_ENTERPRISE_TOKEN",
+                  "FLEET_GH_BIN"):
+            if k not in kw:
+                e.pop(k, None)
+        e.setdefault("PATH", self.path)
+        if "PATH" not in kw:
+            e["PATH"] = self.path
+        return e
+
+    def snap(self, key, *extra, **kw):
+        return self.fleet("snapshot", "github", key, *extra, **kw)
+
+    def calls(self):
+        with open(os.path.join(self.state, "gh.log")) as f:
+            return [json.loads(x) for x in f]
+
+    def test_second_owner_private_repo_snapshot_runs_as_its_account(self):
+        for style, needle in (("resolve", "Could not resolve to a Repository"), ("404", "HTTP 404")):
+            with self.subTest(style=style):
+                self.stub["style"] = style
+                self.write_stub()
+                r = self.snap("acme-two/widget#7")
+                self.assertEqual(r.returncode, 0, "%s: %s" % (style, r.stderr))
+                self.assertNotIn(needle, r.stderr)
+                s = json.loads(r.stdout)
+                self.assertEqual(s["pr"]["key"], "acme-two/widget#7")
+                self.assertIn("acme-two-dev", s["me"]["ids"])
+                self.assertEqual(P.evaluate(s)["as"], "author", style)
+                # every read of an acme-two repo carried the acme-two token, none ran as the active account
+                reads = [c for c in self.calls() if c["argv"][:2] != ["auth", "token"]]
+                self.assertTrue(reads)
+                self.assertEqual({c["tok"] for c in reads}, {"tok-two"})
+
+    def test_control_first_owner_still_passes(self):
+        r = self.snap("acme-one/widget#1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads(r.stdout)
+        self.assertEqual(P.evaluate(s)["as"], "reviewer")
+        self.assertEqual({c["tok"] for c in self.calls() if c["argv"][:2] != ["auth", "token"]}, {"tok-one"})
+        # and with no mapping at all, gh's own account still reads it (the pre-#258 behaviour)
+        os.remove(os.path.join(self.state, "watch.json"))
+        r = self.snap("acme-one/widget#1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["me"]["ids"], ["acme-one-dev"])
+        # control that must differ: no mapping, the private acme-two repo is unreadable again
+        r = self.snap("acme-two/widget#7")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Could not resolve to a Repository", r.stderr)
+
+    def test_second_account_authored_pr_reads_as_ours(self):
+        """A public acme-two repo: gh's active account can read it, so main snapshots it, but as the wrong `me`."""
+        r = self.snap("acme-two/open-thing#3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(P.evaluate(json.loads(r.stdout))["as"], "author")
+        # either mapped account counts as us, even on the other owner's repo
+        r = self.snap("acme-one/widget#2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(P.evaluate(json.loads(r.stdout))["as"], "author")
+        # control: --me pins identity to exactly that login
+        r = self.snap("acme-two/open-thing#3", "--me", "someone-else")
+        self.assertEqual(json.loads(r.stdout)["me"]["ids"], ["someone-else"])
+        self.assertIsNone(P.evaluate(json.loads(r.stdout))["as"])
+
+    def test_ticket_lookup_runs_as_the_owner_account(self):
+        """The REST ticket read swallows a 404; a wrong account there silently drops ownership."""
+        r = self.snap("acme-two/widget#8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads(r.stdout)
+        self.assertEqual(s.get("ticket"), {"id": "#5", "assignee": ["acme-two-dev"]})
+        self.assertEqual(P.evaluate(s)["as"], "author")
+
+    def test_explicit_gh_token_in_the_env_still_wins(self):
+        r = self.snap("acme-two/widget#7", GH_TOKEN="tok-one")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Could not resolve to a Repository", r.stderr)
+        self.assertEqual({c["tok"] for c in self.calls()}, {"tok-one"})
+
+    def test_sweep_uses_each_hosts_account_and_both_logins(self):
+        """`fleet pr-loop discover` (WATCH's sweep): each host reads as its own account; ids carry every mapped login,
+        so the acme-two PR the acme-one host never sees and the cross-owner one both read as ours."""
+        out = os.path.join(self.state, "sweep.jsonl")
+        r = self.fleet("discover", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(out) as f:
+            snaps = {s["pr"]["key"]: s for s in map(json.loads, f)}
+        self.assertEqual(sorted(snaps), ["acme-two/open-thing#3", "acme-two/widget#7"])
+        gql = [c for c in self.calls() if c["argv"][:2] == ["api", "graphql"]]
+        self.assertEqual({c["tok"] for c in gql}, {"tok-two"})
+        for k, s in snaps.items():
+            self.assertEqual(sorted(x.casefold() for x in s["me"]["ids"]), ["acme-one-dev", "acme-two-dev"], k)
+            self.assertEqual(P.evaluate(s)["as"], "author", k)
+
+    def test_decision_subject_read_runs_as_the_owner_account(self):
+        import fleet_stale
+        os.environ["PATH"], saved = self.path, os.environ.get("PATH")
+        try:
+            for k in ("GH_TOKEN", "GITHUB_TOKEN", "FLEET_GH_BIN"):
+                os.environ.pop(k, None)
+            got = fleet_stale.read_subject("acme-two/widget#7")
+            self.assertEqual(got["headSha"], HEAD)
+            self.assertEqual({c["tok"] for c in self.calls() if c["argv"][:2] == ["pr", "view"]}, {"tok-two"})
+            # control: acme-one still reads as acme-one
+            fleet_stale.read_subject("acme-one/widget#1")
+            self.assertEqual([c["tok"] for c in self.calls() if c["argv"][:2] == ["pr", "view"]][-1], "tok-one")
+        finally:
+            os.environ["PATH"] = saved
 
 
 class TestWatchWake(StateCase):

@@ -1,0 +1,312 @@
+"""issue #259: a GOAL WAIT marker re-arms a Claude lane's /goal on the next message that can unblock it.
+
+deliver() starts the re-arm only for a message from ROUTE or DECIDE or one naming a waiting call id, never for a
+record-only note or peer chatter. goal_rearm() types the regenerated /goal in chunks only into an idle lane with an
+empty input box, confirms Goal set in the transcript, and tells ROUTE once when it cannot.
+Every test runs on its own mktemp FLEET_STATE, Claude home and fake tmux."""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
+GOAL = os.path.join(ROOT, "bin", "fleet-goal")
+
+spec = importlib.util.spec_from_file_location("fleet_mesh", MESH)
+mesh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mesh)
+
+# A fake tmux for one idle Claude prompt. `send-keys -l` APPENDS to the input (chunked typing), Enter submits: it
+# clears the input and, unless $0.noset exists, writes the Goal set row Claude Code would write to the transcript.
+# Like a real pane, the input wraps at 80 columns with a 2-space indent and the cursor sits on its last row, so a
+# long /goal spans more rows than a one-line pointer (live finding: an 11-row /goal read as None).
+# $0.screen overrides the screen (a draft in the box); $0.drop makes typed text never land; $0.lag delays drawing the
+# typed text's tail for a few captures (the live TUI lags send-keys).
+FAKE_TMUX = r"""#!/bin/sh
+for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
+printf -- '--END--\n' >> "$0.argv"
+drawn() {  # the input text the TUI shows now: the typed text, minus its tail while a lag is pending
+  if [ -s "$0.typed" ] && [ -s "$0.lag" ]; then head -c "$(( $(wc -c < "$0.typed") - 10 ))" "$0.typed"
+  else cat "$0.typed" 2>/dev/null; fi
+}
+box() { printf '\342\235\257 %s' "$(drawn)" | fold -w 80 | sed '2,$s/^/  /'; printf '\n'; }
+case "$3" in
+  capture-pane)
+    if [ -f "$0.screen" ]; then cat "$0.screen"
+    else box; if [ -s "$0.typed" ] && [ -s "$0.lag" ]; then tail -c +2 "$0.lag" > "$0.lag.t"; mv "$0.lag.t" "$0.lag"; fi
+    fi ;;
+  display-message)
+    if [ "$4" = "-p" ]; then
+      if [ -f "$0.screen" ]; then printf '2\t0\t0\n'; else printf '2\t%d\t0\n' "$(( $(box | wc -l) - 1 ))"; fi
+    fi ;;
+  list-clients) ;;
+  send-keys)
+    if [ "$6" = "-l" ]; then [ -f "$0.drop" ] || printf '%s' "$7" >> "$0.typed";
+    elif [ "$6" = "Enter" ]; then
+      if [ ! -f "$0.noset" ]; then
+        printf '{"type":"user","message":{"role":"user","content":"<local-command-stdout>Goal set: x</local-command-stdout>"}}\n' >> "$GOAL_TRANSCRIPT"
+      fi
+      rm -f "$0.typed"
+    elif [ "$6" = "C-k" ] || [ "$6" = "D" ]; then rm -f "$0.typed" "$0.lag"
+    fi ;;
+esac
+"""
+
+def calls(path):
+    try:
+        with open(path + ".argv") as f:
+            chunks = f.read().split("--END--\n")
+    except OSError:
+        return []
+    return [c.split("\n")[:-1] for c in chunks if c]
+
+
+def keys(path, pane="%3"):
+    """send-keys calls into the lane's pane (the ROUTE alert's own wake goes to another pane)."""
+    return [c for c in calls(path) if "send-keys" in c and pane in c]
+
+
+class RearmBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="rearmtest-")
+        self.state = os.path.join(self.tmp, "state")
+        self.home = os.path.join(self.tmp, "claude")
+        self.bin = os.path.join(self.tmp, "bin")
+        for d in (self.state, self.bin, os.path.join(self.home, "sessions"), os.path.join(self.home, "projects", "p")):
+            os.makedirs(d)
+        self.tmux = os.path.join(self.bin, "tmux")
+        with open(self.tmux, "w") as f:
+            f.write(FAKE_TMUX)
+        os.chmod(self.tmux, 0o755)
+        self.sid = "11111111-2222-4333-8444-555555555555"
+        self.transcript = os.path.join(self.home, "projects", "p", self.sid + ".jsonl")
+        self.env = {"FLEET_STATE": self.state, "FLEET_CLAUDE_HOME": self.home, "FLEET_TMUX_SOCKET": "testsock",
+                    "GOAL_TRANSCRIPT": self.transcript, "FLEET_NAME": "tester", "FLEET_DECIDE": "DECIDE",
+                    "FLEET_ROUTE": "ROUTE", "FLEET_WAKE_SPAWN": "0", "FLEET_WAKE_QUIET": "0",
+                    "FLEET_GOAL_REARM_SPAWN": "0", "FLEET_GOAL_REARM_GAP": "0", "FLEET_GOAL_REARM_POLL": "0.05",
+                    "FLEET_GOAL_REARM_WAIT": "1", "FLEET_GOAL_REARM_CONFIRM": "2", "FLEET_GOAL_REARM_LAND": "1", "CLAUDECODE": "",
+                    "PATH": self.bin + os.pathsep + os.environ.get("PATH", "")}
+        self._saved = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+        self.roster = {
+            "lane": {"name": "lane", "cli": "claude", "mode": "goal", "pane": "%3", "session_id": self.sid,
+                     "status": "live"},
+            "cx": {"name": "cx", "cli": "codex", "mode": "goal", "pane": "%4", "session_id": "thr-1"},
+            "ROUTE": {"name": "ROUTE", "cli": "claude", "mode": "prompt", "pane": "%8", "session_id": None},
+            "DECIDE": {"name": "DECIDE", "cli": "claude", "mode": "desk", "role": "decide", "pane": "%9",
+                       "session_id": None},
+        }
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        # a goal file with only open calls left, and the GOAL WAIT that left the marker
+        self.goal = os.path.join(self.tmp, "lane.goal.json")
+        subprocess.run([GOAL, "new", self.goal, "--goal", "rearm test", "--report-to", "ROUTE"], check=True,
+                       stdout=subprocess.DEVNULL)
+        with open(self.goal) as f:
+            d = json.load(f)
+        d["phases"] = [{"id": "P1", "title": "build"}, {"id": "P2", "title": "land"}]
+        d["gates"] = {"G1-land": "landed"}
+        d["done"] = [{"phase": "P1", "evidence": "x"}]
+        d["openCalls"] = [{"id": "Q7", "question": "which?", "status": "open", "blocks": ["P2", "G1-land"]}]
+        with open(self.goal, "w") as f:
+            json.dump(d, f)
+        self.session_status("idle")
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def session_status(self, st):
+        with open(os.path.join(self.home, "sessions", "1.json"), "w") as f:
+            json.dump({"sessionId": self.sid, "status": st, "statusUpdatedAt": 1}, f)
+
+    def transcript_rows(self, *rows):
+        with open(self.transcript, "a") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+
+    def goal_ended(self, turns=7):
+        cond = "/goal x Or stop after %d turns." % turns
+        self.transcript_rows(
+            {"type": "user", "message": {"role": "user", "content": "<local-command-stdout>Goal set: x"}},
+            {"type": "attachment", "attachment": {"type": "goal_status", "met": False, "condition": cond}},
+            {"type": "attachment", "attachment": {"type": "goal_status", "met": True, "condition": cond}})
+
+    def wait(self, name="lane"):
+        p = subprocess.run([GOAL, "wait", self.goal], env=dict(os.environ, FLEET_NAME=name),
+                           stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertTrue(p.stdout.startswith("GOAL WAIT: Q7"), p.stdout)
+        return mesh.goal_wait_path(name)
+
+    def mesh_log(self):
+        try:
+            with open(os.path.join(self.state, "log", "fleet.log")) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+
+class DeliverTrigger(RearmBase):
+    def test_answer_from_decide_starts_rearm(self):
+        self.wait()
+        self.assertEqual(mesh.maybe_rearm("DECIDE", "lane", "answer", self.roster["lane"]), "would re-arm (from DECIDE)")
+
+    def test_deliver_from_route_starts_rearm(self):
+        self.wait()
+        mesh.deliver("ROUTE", "lane", "go on")
+        self.assertIn("goal-rearm lane: would start (from ROUTE)", self.mesh_log())
+
+    def test_peer_naming_a_waiting_call_starts_rearm(self):
+        self.wait()
+        self.assertEqual(mesh.maybe_rearm("other", "lane", "Q7 answered: B", self.roster["lane"]),
+                         "would re-arm (names Q7)")
+
+    def test_relayed_decision_answer_starts_rearm(self):
+        self.wait()
+        self.assertEqual(mesh.maybe_rearm("ui", "lane", "[answer D41] B, ship it", self.roster["lane"]),
+                         "would re-arm (answer D41)")
+
+    def test_peer_chatter_does_not_rearm(self):
+        self.wait()
+        mesh.deliver("other", "lane", "FYI, I pushed a branch (Q70 is mine)")
+        self.assertIsNone(mesh.maybe_rearm("other", "lane", "status: Q70 done", self.roster["lane"]))
+        self.assertIn("cannot unblock the wait", self.mesh_log())
+        self.assertNotIn("would start", self.mesh_log())
+
+    def test_record_only_note_does_not_rearm(self):
+        self.wait()
+        self.assertIsNone(mesh.maybe_rearm("DECIDE", "lane", "Q7 answered", self.roster["lane"], record_only=True))
+        mesh.deliver("DECIDE", "lane", "Q7 answered", record_only=True)
+        self.assertNotIn("would start", self.mesh_log())
+
+    def test_no_marker_no_rearm(self):
+        self.assertIsNone(mesh.maybe_rearm("DECIDE", "lane", "Q7", self.roster["lane"]))
+
+    def test_non_claude_lane_no_rearm(self):
+        self.wait("cx")
+        self.assertIsNone(mesh.maybe_rearm("DECIDE", "cx", "Q7", self.roster["cx"]))
+
+
+class GoalRearm(RearmBase):
+    def test_types_the_goal_in_chunks_and_confirms_goal_set(self):
+        marker = self.wait()
+        self.goal_ended(turns=7)
+        out = mesh.goal_rearm("lane")
+        self.assertEqual(out, "re-armed: Goal set in lane")
+        typed = [c[-1] for c in keys(self.tmux) if "-l" in c]
+        want = subprocess.run([GOAL, "condition", self.goal, "--report-to", "ROUTE", "--turns", "7"],
+                              stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        self.assertEqual("".join(typed), " ".join(want.split()))
+        self.assertTrue(all(len(t) <= mesh.REARM_CHUNK for t in typed))
+        self.assertGreater(len(typed), 10)
+        self.assertIn("stop after 7 turns", "".join(typed))
+        self.assertEqual(keys(self.tmux)[-1][-1], "Enter")
+        self.assertFalse(os.path.exists(marker))
+
+    def test_box_with_text_is_never_typed_into(self):
+        marker = self.wait()
+        self.goal_ended()
+        with open(self.tmux + ".screen", "w") as f:
+            f.write("❯ half a thought\n")
+        out = mesh.goal_rearm("lane")
+        self.assertEqual(out, "skipped: the input box holds text; marker kept")
+        self.assertEqual(keys(self.tmux), [])
+        self.assertTrue(os.path.exists(marker))
+        self.assertIn("input box holds text", self.mesh_log())
+
+    def test_active_goal_drops_the_marker(self):
+        marker = self.wait()
+        self.transcript_rows({"type": "attachment", "attachment": {"type": "goal_status", "met": False}})
+        self.assertEqual(mesh.goal_rearm("lane"), "skipped: goal already active; marker dropped")
+        self.assertEqual(keys(self.tmux), [])
+        self.assertFalse(os.path.exists(marker))
+
+    def test_no_goal_set_alerts_route_once(self):
+        marker = self.wait()
+        self.goal_ended()
+        open(self.tmux + ".noset", "w").close()
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: no Goal set")
+        enters = [c for c in keys(self.tmux) if c[-1] == "Enter"]
+        self.assertEqual(len(enters), 1)  # no retry loop
+        alerts = [m for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
+        self.assertEqual(len(alerts), 1)
+        self.assertTrue(os.path.exists(marker))
+
+    def test_text_that_did_not_land_is_not_submitted(self):
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".drop", "w").close()
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: typed text did not land")
+        self.assertFalse([c for c in keys(self.tmux) if c[-1] == "Enter"])
+        alerts = [m for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
+        self.assertEqual(len(alerts), 1)
+
+    def test_a_tail_drawn_late_still_lands(self):
+        """Live finding: the TUI draws the last chunk a moment after send-keys, so one read right away said the /goal
+        did not land. The check polls until the box ends with the last chunk."""
+        marker = self.wait()
+        self.goal_ended()
+        with open(self.tmux + ".lag", "w") as f:
+            f.write("xxx")
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+        self.assertFalse(os.path.exists(marker))
+
+    def test_a_late_tail_past_the_deadline_is_cleared_whole(self):
+        """Live finding: the clear compared the box to the first, partial read; once the tail drew, the box no
+        longer matched it and the /goal text was left in the box. It is cleared against the whole typed text."""
+        self.wait()
+        self.goal_ended()
+        os.environ["FLEET_GOAL_REARM_LAND"] = "0"
+        with open(self.tmux + ".lag", "w") as f:
+            f.write("x")  # the first read is partial, every later one shows the whole text
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: typed text did not land")
+        self.assertFalse([c for c in keys(self.tmux) if c[-1] == "Enter"])
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))  # C-a C-k ran: the box is empty
+        alerts = [m["text"] for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
+        self.assertEqual(len(alerts), 1)
+        self.assertNotIn("still in the box", alerts[0])
+
+    def test_busy_session_waits_then_alerts(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.session_status("busy")
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: not idle before the deadline")
+        self.assertEqual(keys(self.tmux), [])
+        self.assertTrue(os.path.exists(marker))
+
+
+    def test_manual_rearm_from_roster_goal_file(self):
+        """`fleet goal-rearm NAME`: a live lane on an older condition gets the new one, no GOAL WAIT needed."""
+        self.roster["lane"]["goalFile"] = self.goal
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        self.goal_ended(turns=9)
+        code, out = mesh.goal_rearm_now("lane")
+        self.assertEqual((code, out), (0, "re-armed: Goal set in lane"))
+        typed = "".join(c[-1] for c in keys(self.tmux) if "-l" in c)
+        self.assertIn("fleet-goal wait %s" % self.goal, typed)
+        self.assertIn("stop after 9 turns", typed)
+
+    def test_manual_rearm_turns_override(self):
+        self.roster["lane"]["goalFile"] = self.goal
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        self.goal_ended(turns=9)
+        self.assertEqual(mesh.goal_rearm_now("lane", "3"), (0, "re-armed: Goal set in lane"))
+        self.assertIn("stop after 3 turns", "".join(c[-1] for c in keys(self.tmux) if "-l" in c))
+
+    def test_manual_rearm_needs_a_goal_file(self):
+        self.assertEqual(mesh.goal_rearm_now("lane")[0], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

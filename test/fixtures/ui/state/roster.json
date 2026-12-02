@@ -90,6 +90,21 @@
   "status": "live",
   "resume": "claude --resume 00000005-0000-4000-8000-000000000005 -n BROWSE"
  },
+ "LISTEN": {
+  "name": "LISTEN",
+  "cli": "claude",
+  "mode": "prompt",
+  "role": "listen",
+  "pane": "%12",
+  "session_id": "00000012-0000-4000-8000-000000000012",
+  "port": null,
+  "dir": "/home/demo/code/kit",
+  "model": "opus",
+  "pid": 1000,
+  "at": "2026-11-30T18:00:04Z",
+  "status": "live",
+  "resume": "claude --resume 00000012-0000-4000-8000-000000000012 -n LISTEN"
+ },
  "LEARN": {
   "name": "LEARN",
   "cli": "claude",

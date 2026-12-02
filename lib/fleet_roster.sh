@@ -1,0 +1,143 @@
+# Sourced by bin/fleet and bin/fleet-lifecycle: the only code that writes $STATE/roster.json (issue #224).
+# The caller sets STATE and ROSTER and defines die(). Every write runs under one exclusive lock, so two launches,
+# parks, reopens or forgets at the same moment can no longer read the same old roster and lose a row (last mv won).
+# Readers stay lock-free: each write still lands as one atomic mv of a complete file.
+#
+# Lock: flock(1) on $STATE/roster.lock when flock is installed (Linux), else a mkdir lock at $STATE/roster.lock.d
+# (macOS) holding an owner pid. lib/fleet_roster.py takes the same lock the same way, so Python writers join it.
+#   FLEET_ROSTER_LOCK=flock|mkdir   force the mechanism (every writer of one fleet must pick the same one)
+#   FLEET_ROSTER_LOCK_TIMEOUT=SECS  how long a writer waits for the lock (default 30), then fails without writing
+# A mkdir lock whose owner pid is gone is stale and is taken over in place (issue #237): the owner file is always
+# installed by one exclusive hard link of a complete temp file (ln fails if pid exists), and a taker first renames
+# the dead owner's pid file to a claim (only one renamer wins), checks it holds the pid it judged dead, then links its
+# own. Nobody but the holder's unlock ever renames or removes roster.lock.d, so a burst of waiters can't slip a mkdir
+# into a gap and give the lock two holders. One with no owner file for 5 s (its holder died between mkdir and linking
+# the pid) is taken by that same exclusive link, unless a claim in it holds a live pid: then a taker renamed a live
+# owner's pid file (the lock changed hands after it judged the old owner dead) and hasn't put it back yet, maybe
+# because it is frozen, so a waiter links that claim back as the pid instead (issue #248).
+
+ROSTER_LOCK_FD=9
+
+roster_lock_kind() {
+  case ${FLEET_ROSTER_LOCK:-} in
+    flock|mkdir) printf '%s\n' "$FLEET_ROSTER_LOCK" ;;
+    *) if command -v flock >/dev/null 2>&1; then echo flock; else echo mkdir; fi ;;
+  esac
+}
+
+roster_write_owner() { # file: write this (sub)shell's own pid. $$ is the parent's in a ( ... ) subshell, bash 3.2
+  # has no BASHPID, and $(...) would report its own short-lived subshell, so sh is forked straight from this shell.
+  if [ -n "${BASHPID:-}" ]; then printf '%s\n' "$BASHPID" > "$1"; else sh -c 'echo $PPID' > "$1"; fi
+}
+
+roster_pid_alive() { [ -n "${1:-}" ] && ps -p "$1" >/dev/null 2>&1; }
+
+roster_install_pid() { # dir -> 0 when this (sub)shell now owns dir: its pid linked to dir/pid in one exclusive step
+  local tmp rc=1
+  tmp=$(mktemp "$1/own.XXXXXX" 2>/dev/null) || return 1
+  roster_write_owner "$tmp" && ln "$tmp" "$1/pid" 2>/dev/null && rc=0
+  rm -f "$tmp"
+  return "$rc"
+}
+
+roster_live_claim() { # dir -> 0 when a pid-less dir is still held: a taker that renamed a live owner's pid file to
+  # its claim is between that rename and putting it back (issue #248). Put it back for it (exclusive, never over anyone's).
+  local c o
+  for c in "$1"/claim.*; do
+    [ -f "$c" ] || continue
+    o=$(cat "$c" 2>/dev/null || true)
+    if roster_pid_alive "$o"; then ln "$c" "$1/pid" 2>/dev/null; return 0; fi
+  done
+  return 1
+}
+
+roster_lock() { # -> 0 holding the lock, 1 timed out (nothing held)
+  local kind timeout d pid nopid=0 waited=0 claim
+  timeout=${FLEET_ROSTER_LOCK_TIMEOUT:-30}
+  kind=$(roster_lock_kind)
+  mkdir -p "$STATE"
+  if [ "$kind" = flock ]; then
+    eval "exec $ROSTER_LOCK_FD>\"\$STATE/roster.lock\"" || return 1
+    if flock -w "$timeout" "$ROSTER_LOCK_FD"; then ROSTER_LOCK_HELD=flock; return 0; fi
+    eval "exec $ROSTER_LOCK_FD>&-"
+    return 1
+  fi
+  d=$STATE/roster.lock.d
+  # 10 tries a second; bounded by timeout (whole seconds, counted in tenths)
+  while :; do
+    if mkdir "$d" 2>/dev/null; then
+      if roster_install_pid "$d"; then ROSTER_LOCK_HELD=mkdir; return 0; fi
+      # a waiter took this pid-less dir over after its grace (we stalled): it is theirs now
+    fi
+    pid=$(cat "$d/pid" 2>/dev/null || true)
+    if [ -n "$pid" ]; then
+      nopid=0
+      if ! roster_pid_alive "$pid"; then
+        claim=$d/claim.$$.$RANDOM$RANDOM
+        if mv "$d/pid" "$claim" 2>/dev/null; then # only one claimer can take this pid file
+          if [ "$(cat "$claim" 2>/dev/null || true)" = "$pid" ] && roster_install_pid "$d"; then
+            rm -f "$claim"
+            echo "WARN took over a stale roster lock (owner pid $pid is gone)" >&2
+            ROSTER_LOCK_HELD=mkdir; return 0
+          fi
+          ln "$claim" "$d/pid" 2>/dev/null # not the dead owner's: put it back, never over anyone's
+          rm -f "$claim"
+          continue
+        fi
+      fi
+    elif roster_live_claim "$d"; then
+      nopid=0 # held: its owner's pid file is in a taker's claim, not gone (the taker may be frozen; we put it back)
+    elif [ -d "$d" ]; then
+      nopid=$((nopid + 1))
+      if [ "$nopid" -ge 50 ]; then
+        nopid=0
+        if ! roster_live_claim "$d" && roster_install_pid "$d"; then
+          echo "WARN took over a roster lock with no owner pid" >&2
+          ROSTER_LOCK_HELD=mkdir; return 0
+        fi
+        continue
+      fi
+    fi
+    waited=$((waited + 1))
+    [ "$waited" -lt $((timeout * 10)) ] || return 1
+    sleep 0.1
+  done
+}
+
+roster_unlock() {
+  local gone
+  case ${ROSTER_LOCK_HELD:-} in
+    flock) flock -u "$ROSTER_LOCK_FD" 2>/dev/null; eval "exec $ROSTER_LOCK_FD>&-" ;;
+    mkdir) # rename it away first, so a late put-back never lands in a half-removed dir
+      gone=$STATE/roster.lock.d.free.$$.$RANDOM$RANDOM
+      if mv "$STATE/roster.lock.d" "$gone" 2>/dev/null; then rm -rf "${gone:?}"; fi ;;
+  esac
+  ROSTER_LOCK_HELD=
+}
+
+roster_lock_holder() { # for error text: the mkdir lock's owner pid, if any
+  local p
+  p=$(cat "$STATE/roster.lock.d/pid" 2>/dev/null || true)
+  [ -z "$p" ] || printf ' (held by pid %s)' "$p"
+}
+
+roster_update() { # jq-args... (filter last): rewrite the roster with jq under the lock; dies on failure
+  local t rc=0
+  roster_lock || die "could not lock $ROSTER within ${FLEET_ROSTER_LOCK_TIMEOUT:-30}s$(roster_lock_holder); not written"
+  [ -s "$ROSTER" ] || printf '{}\n' > "$ROSTER"
+  if t=$(mktemp "$STATE/.roster.XXXXXX"); then
+    if jq "$@" "$ROSTER" > "$t"; then mv "$t" "$ROSTER" || rc=1; else rm -f "$t"; rc=1; fi
+  else
+    rc=1
+  fi
+  roster_unlock
+  [ "$rc" = 0 ] || die "could not update $ROSTER"
+}
+
+roster_merge() { # name json-patch: shallow-merge the patch into the row (a null value is kept as null)
+  roster_update --arg n "$1" --argjson p "$2" '.[$n] = ((.[$n] // {}) + $p)'
+}
+
+roster_del() { # name: drop the row
+  roster_update --arg n "$1" 'del(.[$n])'
+}

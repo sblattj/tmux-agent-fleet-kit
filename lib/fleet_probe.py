@@ -10,8 +10,9 @@ Python 3.8+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths
   fleet_probe.py start <target> [--cli C] [--what TEXT] [--eid E]
                                             DECIDE: queue a probe and send ROUTE one PROBE-REQUEST line
   fleet_probe.py start <repo>... --problem TEXT [--heard LINE] [--speaker S] [--clock C] [--cli C]
-                                            WATCH (issue #144): queue a problem probe across the repos and send ROUTE
-                                            the PROBE-REQUEST itself; refused while WATCH auto is off
+                                            LISTEN (issue #144, #208): queue a problem probe across the repos and send
+                                            ROUTE the PROBE-REQUEST itself; refused while LISTEN auto is off, and for
+                                            LISTEN outside a live whosaid call or on a repo the human did not accept
   fleet_probe.py due [--start]              DECIDE: probes.json targets due now (everySec), not nuked, not running;
                                             --start starts none while `fleet auto off watch` (#142); `start` still works
   fleet_probe.py report --id ID --found|--nothing [--summary S] [--quote Q ...] [--url U] [--solutions JSON]
@@ -27,7 +28,7 @@ Python 3.8+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths
   fleet_probe.py snapshot                   JSON state for a later web page
   fleet_probe.py can-host <cli>             exit 0 if the CLI can host a probe lane (drops Bash), else 1 + reason
   fleet_probe.py check                      validate probes.json
-  fleet_probe.py hear [--config F] [--plain]  WATCH: live call lines on stdin (whosaid live follow --agent); a line
+  fleet_probe.py hear [--config F] [--plain]  LISTEN: live call lines on stdin (whosaid live follow --agent); a line
                                             naming a PR, ticket, build or repo sends DECIDE a PROBE-ASK (issue #86);
                                             a line stating a problem with no target starts a problem probe (#144)
   fleet_probe.py launch-check <id>          exit 0 if <id> is a queued or running probe (bin/fleet's gate for
@@ -59,7 +60,7 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 import fleet_mesh as mesh  # noqa: E402
-import fleet_auto  # noqa: E402  (issue #142: the WATCH automation switch)
+import fleet_auto  # noqa: E402  (issue #142: the WATCH and LISTEN automation switches)
 import fleet_probe_contract as C  # noqa: E402
 
 OUT_CAP = 64 * 1024  # bytes of verb output returned to the lane
@@ -855,7 +856,7 @@ def write_problem_brief(pid, candidates, statement, heard):
     tools = ", ".join("probe_" + v.replace("-", "_") for v in C.READ_VERBS)
     others = candidates[1:]
     text = "\n".join([
-        "You are probe lane %s, a read-only problem probe started by WATCH from a live call." % pid,
+        "You are probe lane %s, a read-only problem probe started by LISTEN from a live call." % pid,
         "Problem: %s" % statement,
         'Heard on the call: "%s" (%s, %s)' % (heard.get("text") or "", heard.get("speaker") or "?",
                                              heard.get("clock") or "?"),
@@ -877,14 +878,16 @@ def write_problem_brief(pid, candidates, statement, heard):
     return p
 
 
-def start_problem(candidates, statement, text, speaker="", clock="", cli="claude"):
-    """Issue #144: WATCH heard a problem on a live call that names no repo. Queue one read-only problem probe across
-    `candidates` (the first is cloned) and send ROUTE the PROBE-REQUEST itself, from WATCH: the one line WATCH sends
-    ROUTE. Refused while WATCH auto is off (#142); a nuked candidate is dropped; the same problem already queued or
-    running is BUSY. The finding still reaches ROUTE as work only through a human yes at DECIDE."""
-    guard(("", "watch", "decide"), "start problem probes")
-    if not fleet_auto.is_on("watch"):
-        return None, fleet_auto.why_skipped("watch", "problem probe")
+def start_problem(candidates, statement, text, speaker="", clock="", cli="claude", live_checked=False):
+    """Issue #144: LISTEN heard a problem on a live call that names no repo (issue #208: LISTEN took this from WATCH).
+    Queue one read-only problem probe across `candidates` (the first is cloned) and send ROUTE the PROBE-REQUEST
+    itself, from LISTEN: the one line LISTEN sends ROUTE. Refused while LISTEN auto is off (#142); for LISTEN, refused
+    with no active whosaid call (#166) and on a repo the human did not accept (#181); a nuked candidate is dropped;
+    the same problem already queued or running is BUSY. The finding still reaches ROUTE as work only through a human
+    yes at DECIDE."""
+    guard(("", "listen", "decide"), "start problem probes")
+    if not fleet_auto.is_on("listen"):
+        return None, fleet_auto.why_skipped("listen", "problem probe")
     cands = []
     for c in candidates or []:
         check_target(c)
@@ -892,13 +895,17 @@ def start_problem(candidates, statement, text, speaker="", clock="", cli="claude
             cands.append(c)
     if not cands:
         raise ValueError("a problem probe needs at least one candidate repo")
-    if role() == "watch":  # #181: WATCH probes only repos the human accepted (private accounts' repos excluded)
+    if role() == "listen":  # #181: LISTEN probes only repos the human accepted (private accounts' repos excluded)
         import fleet_probe_hear as H0
+        # #166/#208: no problem probe outside a live call. `fleet probe hear` and `fleet listen` already gated on the
+        # call they are reading (live_checked); `fleet probe start --problem` checks the live transcript here.
+        if not live_checked and not H0.live_call_active():
+            return None, "NO CALL: problem probes run only while a whosaid call is live"
         acc = set(r.lower() for r in H0.accepted_repos())
         out = [c for c in cands if c.lower() not in acc]
         cands = [c for c in cands if c.lower() in acc]
         if not cands:
-            return None, ("NOT ACCEPTED %s: WATCH probes only repos the human accepted (`fleet watch repos accept`)"
+            return None, ("NOT ACCEPTED %s: LISTEN probes only repos the human accepted (`fleet watch repos accept`)"
                           % ", ".join(out))
     nk = nuked()
     live = [c for c in cands if c not in nk]
@@ -923,7 +930,7 @@ def start_problem(candidates, statement, text, speaker="", clock="", cli="claude
         pid = _next_id(rs)
         r = C.new_row(pid, live[0], pid, cli, t)
         r.update({"status": "queued", "eid": None, "what": statement, "lastSeenAt": None, "kind": "problem",
-                  "candidates": live, "heard": heard, "startedBy": "watch"})
+                  "candidates": live, "heard": heard, "startedBy": role() or "human"})
         errs = C.validate_row(r)
         if errs:
             raise ValueError("; ".join(errs))
@@ -939,8 +946,8 @@ def start_problem(candidates, statement, text, speaker="", clock="", cli="claude
     line = request_line(pid, live[0], bp, cli) + '\nPROBLEM "%s" (%s, %s) candidates=%s' % (
         heard["text"].replace('"', "'"), heard["speaker"], heard["clock"], ",".join(live))
     log_decision("probe-start", live[0], verbatim="problem probe %s queued (%s)" % (pid, statement),
-                     relayed_to=[mesh.orch_name()], asker="WATCH")
-    mesh.deliver(os.environ.get("FLEET_NAME") or "WATCH", mesh.orch_name(), line)
+                     relayed_to=[mesh.orch_name()], asker="LISTEN")
+    mesh.deliver(os.environ.get("FLEET_NAME") or "LISTEN", mesh.orch_name(), line)
     return pid, line
 
 
@@ -967,7 +974,7 @@ def due(start_them=False, cli="claude"):
             continue
         out.append(x)
     if start_them:
-        if not fleet_auto.is_on("watch"):  # #142: scheduled probe starts stop while WATCH auto is off; `fleet probe start` still works
+        if not fleet_auto.is_on("listen"):  # #142, #230: scheduled probe starts stop while LISTEN auto is off; `fleet probe start` still works
             return []
         return [start(x["target"], cli=x.get("cli") or cli, what=x.get("what") or "") for x in out]
     return out
@@ -1399,7 +1406,7 @@ def main(argv):
             print(("OK %s can host a probe lane: %s" if ok else "NO %s can't host a probe lane: %s")
                   % (rest[0] if rest else "?", why))
             return 0 if ok else 1
-        if cmd == "hear":  # WATCH: call lines on stdin -> PROBE-ASK lines to DECIDE (issue #86)
+        if cmd == "hear":  # LISTEN: call lines on stdin -> PROBE-ASK lines to DECIDE (issue #86)
             import fleet_probe_hear
             return fleet_probe_hear.main(rest)
         if cmd == "launch-check":
@@ -1416,7 +1423,7 @@ def main(argv):
                 pid, line = start_problem(pos, o["problem"], o.get("heard") or o["problem"], o.get("speaker") or "",
                                           o.get("clock") or "", cli=o.get("cli") or "claude")
                 print(line)
-                return 3 if line.startswith(("NUKED", "NOT ACCEPTED")) else 0
+                return 3 if line.startswith(("NUKED", "NOT ACCEPTED", "NO CALL")) else 0
             if len(pos) != 1:
                 return usage()
             pid, line = start(pos[0], cli=o.get("cli") or "claude", what=o.get("what") or "", eid=o.get("eid"))
@@ -1424,8 +1431,8 @@ def main(argv):
             return 3 if line.startswith("NUKED") else 0
         if cmd == "due":
             o, _ = _opts(rest, ("cli",), bools=("start", "json"))
-            if o.get("start") and not fleet_auto.is_on("watch"):
-                print(fleet_auto.why_skipped("watch", "probe due --start"))
+            if o.get("start") and not fleet_auto.is_on("listen"):
+                print(fleet_auto.why_skipped("listen", "probe due --start"))
                 return 0
             res = due(bool(o.get("start")), cli=o.get("cli") or "claude")
             if o.get("start"):

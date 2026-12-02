@@ -1,9 +1,9 @@
 # Roles
 
-One set of files per role: the six desks `route`, `decide`, `watch`, `learn` (docs/design/four-desks.md), `auth`
-(docs/design/auth-desk.md), `browse` (docs/design/browse-desk.md), the opt-in `outbox` (docs/design/outbox-desk.md)
-and `worker`. `route` has the orchestrator's old deny list; `decide`, `watch`, `learn`, `auth`, `browse` and `outbox`
-have the desk's. The old names
+One set of files per role: the seven desks `route`, `decide`, `watch`, `learn`, `listen` (docs/design/four-desks.md), `auth`
+(docs/design/auth-desk.md), `browse` (docs/design/browse-desk.md), `outbox` (docs/design/outbox-desk.md; a default desk since #230)
+and `worker`. `route` has the orchestrator's old deny list; `decide`, `watch`, `learn`, `listen`, `auth`, `browse` and `outbox`
+have the desk's (`listen` is like `watch`: no write or edit tools). The old names
 `orchestrator`, `desk` and `listener` have no files: they were removed once the pre-rename sessions retired, and
 `fleet launch` refuses them in every mode, resume included (docs/design/four-desks.md section 5.3).
 `probe` is a reserved name with no files until phase 4.
@@ -17,7 +17,7 @@ have the desk's. The old names
 - `<role>.opencode.json`: OpenCode agent object, merged by `install/opencode.sh` into `agent.fleet-<role>`.
 - `<role>.kiro.json`: Kiro V3 agent (`permissions.rules` deny sets), written by `install/kiro.sh` to `$KIRO_HOME/agents/fleet-<role>.json` with `name` set and `prompt` replaced by the inline text of `<role>.md` (Kiro rejects absolute `file://` prompts and silently falls back to the default agent, dropping the deny rules). Known hole: a deny on `fleet park*` splits `&&` chains but does not look inside `sh -c "..."`, so a Kiro role is guidance plus a guardrail, not a hard fence.
 - `<role>.agy.json`: Antigravity CLI (`agy`) `--settings` fragment, `permissions.deny` only (`command(...)` and `write_file(*)` rules). `fleet launch --cli agy` merges it into a per-lane settings file with `toolPermission` always-proceed and the lane dir trusted (role keys win). PROVEN on agy 1.5.13: a `command(fleet stop)` deny blocked `fleet stop nothing` under `--dangerously-skip-permissions`. UNVERIFIED: whether `write_file(*)` also stops edit tools and artifacts, and whether `sh -c` wrappers are caught.
-- `<role>.agy.md`: agy agent frontmatter (`name: fleet-<role>`, `description`, `mainAgent: true`, `inheritMcp: true`, `tools`; route, decide, watch, learn, browse and outbox list no write or edit tools). `install/agy.sh` writes it plus the body of `<role>.md` to `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`; lanes start with `--agent fleet-<role>`.
+- `<role>.agy.md`: agy agent frontmatter (`name: fleet-<role>`, `description`, `mainAgent: true`, `inheritMcp: true`, `tools`; route, decide, watch, learn, listen, browse and outbox list no write or edit tools). `install/agy.sh` writes it plus the body of `<role>.md` to `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`; lanes start with `--agent fleet-<role>`.
 
 Note: the OpenCode v1 agent schema (`description`, `mode`, `prompt`, `tools`, `permission.bash` globs) is UNVERIFIED
 against a real OpenCode install; JSON has no comments, so the caveat lives here. `prompt` uses `{file:...}` relative
@@ -50,3 +50,12 @@ grabbed right after `new_page` can be gone a moment later. So a watcher should:
 - wait about 10 seconds after opening the app before it reads anything;
 - then re-find its tab with `list_pages` (by URL or title), not by the id it opened;
 - keep and reuse one tab per lane, and re-find it the same way whenever a call reports the target missing.
+
+## Note for the `listen` role (LISTEN desk, #208)
+
+LISTEN took the live-call duty from `watch`: the live-call Monitor, the live-nudge watcher target, `fleet probe hear`,
+`fleet listen` and problem probes, and since #230 the call source (`lib/listen_sources/call.py`) and the scheduled
+probes too, each on LISTEN's own auto switch. LISTEN is never parked and sends every line to DECIDE intake. `watch`
+keeps feeds only, and never messages ROUTE. The same
+CDP tab-hop advice as for `watch` applies to a `listen` session that reads a chat web app. The `SessionStart` hook
+that arms the live-call watch is now `listen.claude.json`, not `watch.claude.json`.

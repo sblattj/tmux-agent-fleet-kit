@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# stub CLI: a non-script process whose environment macOS `ps e` hides (/usr/bin/perl is an Apple platform binary, like
+# /bin/bash), so fleet's env proof cannot read it and must FAIL env-unreadable rather than skip as for a script stub.
+exec /usr/bin/perl -e 'sleep 300' -- "$@"

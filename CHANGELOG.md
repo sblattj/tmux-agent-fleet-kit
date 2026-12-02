@@ -1,5 +1,291 @@
 # Changelog
 
+## v0.56.0 (2026-12-02)
+
+### Changed
+
+- `fleet cost-mode on` no longer changes any model. The preset is now split into parts, `model`, `wake`, `idle_park` and `auto`, and a plain `on` turns on only `wake`, `idle_park` and `auto`: WATCH, LEARN and LISTEN automated ticks go off, desks wake on events, and the side desks park when idle, while every desk, the probe and every worker keep their model. Before, the one switch also moved every Claude desk and worker to `sonnet`, so there was no way to quiet the loops without giving up the model. `fleet cost-mode on model` turns on only the cheaper models, and `fleet cost-mode on all` is the full preset as before. Running `on` again with another list replaces the set: adding `auto` saves the current `fleet auto` state and turns it off, and dropping it puts that state back the way `off` does. An unknown part exits 2 and changes nothing. `cost-mode.json` now records `parts`, and `status`, `status --json` and the `fleet ls` footer show them. Upgrade note: a `cost-mode.json` written by an older version has no part list and reads as the default set, so a fleet that had the mode on keeps its models after the upgrade; run `fleet cost-mode on all` to keep the old behavior. `FLEET_COST_MODE=on` takes the default set too, and the new `FLEET_COST_MODE_PARTS` (a comma list or `all`) picks others. WATCH's scheduled suggested-repo refresh now skips only while the `auto` part is on. The spend guard, the artifact switch and the fresh reopen still apply with any parts on. `test/test_cost_mode_parts.sh` drives the real `bin/fleet`: a plain `on` keeps `opus` for ROUTE, DECIDE, the probe and a worker while auto goes off (red on v0.55.13, where it set `sonnet`), plus `on all`, `on model`, part changes with auto restore, the legacy file and the environment. (#267)
+
+## v0.55.13 (2026-12-02)
+
+### Fixed
+
+- The GitHub Mobile number now reaches the human within seconds when `fleet-auth-githost mint` runs in the background. In a live mint the number sat on GitHub's page, the push expired about 60s later, and the number reached AUTH only after the step exited: Python stdout on a pipe is block-buffered, and so was the `sed` redaction filter AUTH piped the step through, and the step left its visibility to a session relaying its output. The step now shows the number itself, before it calls `fleet auth number`: a tmux `display-message` (60s) on every attached client and a macOS notification, neither depending on a pipe, a relay or a session. `fleet auth number` also runs with `PYTHONUNBUFFERED=1`. The number goes to those two screens only, never to the log, the trace or an error. The timeout error now says GitHub's own window is about 60s whatever `FLEET_AUTH_GITHOST_MOBILE_WAIT` is set to. `test/test_auth_githost_step.py` runs the real step in the background with its output piped through a block-buffering `sed` and a `fleet auth number` that prints only at exit; the number must be on a fake tmux client and a fake notification within 5s while the step is still running (red on v0.55.12, green now). Test hooks: `FLEET_AUTH_TMUX`, `FLEET_AUTH_OSASCRIPT`. roles/auth.md, roles/auth.codex.toml, docs/design/auth-desk.md and INTERFACES.md say so. (#266)
+
+## v0.55.12 (2026-12-02)
+
+### Fixed
+
+- `test/test_roster_lock_frozen_taker.sh` no longer fails when a real fleet on the same machine launches or parks a lane during the run. Its guard took a checksum of the live `roster.json` and an `ls -ld` of the live `roster.lock.d`, so any write by anyone looked like a leak. A full `-j3` suite failed this way while a lane was parked mid-run. The guard now looks in the live state dir only for lock artifacts that name one of the test's own pids (`roster.lock.d/pid`, `claim.<pid>.*`, `roster.lock.d.free.<pid>.*`). It checks at the frozen point of each round and again at the end, where a pid that is alive is skipped as reused. An anchor check must find the same footprint in the test's own state dir, so a change to the lock layout in `lib/` fails the test instead of blinding the guard. In-file controls on fake live dirs cover both sides: foreign churn reads clean, and a planted test pid or claim reads dirty. Under a loop that kept rewriting a fake live `roster.json` and lock dir, the old test failed 3 of 3 runs and the new one passed 3 of 3. Two copies made to leak a test lock record into that dir both fail the guard. `test_bootstrap.sh` and `test_remote.sh` likewise stop taking checksums of the real `~/.zshenv`, `~/.ssh/authorized_keys` and `/etc/ssh/sshd_config.d`, which a dotfiles sync or a hand-added key could change mid-run. They now look for their own temp-dir paths and test keys, and for a change to the kit's own drop-in. (#264)
+
+## v0.55.11 (2026-12-02)
+
+### Fixed
+
+- A Claude goal lane whose only remaining items are open calls on DECIDE no longer gets sent back by the `/goal` stop check every few seconds until its turn bound (one waiting pr-loop lane logged 36 `met:false` verdicts in about 90 seconds). The condition told the lane to "say so once and end the turn", but no end clause covered that wait, and the judge has no wait verdict, so it re-fired. Now the lane runs the new `fleet-goal wait <goal.json>` as its last command: it prints `GOAL WAIT: <call ids>` only when at least one call is open and every phase and gate is in `done[]` or named in an open call's new `blocks` list, and `NOT WAITING: <why>` (exit 1) for real unfinished work. The condition ends the goal when the last tool call is that command, run after the last goal-file edit, with GOAL WAIT as its output's first line (closing text after it is fine); a GOAL WAIT the session only types does not count. The command also leaves `$FLEET_STATE/goal-wait/<lane>.json`, and the next message that can unblock the wait (from ROUTE or DECIDE, a relayed `[answer ...]`, or naming a waiting call; never a record-only note or peer chatter) types the lane's `/goal` back in short chunks once the lane is idle with an empty input box, then confirms `Goal set:` in its transcript, so the work resumes inside an active goal. The landing check reads a `/goal` that wraps over many rows and waits for the TUI to draw its last chunk; a box holding text is never typed into, and a failed re-arm is one `GOAL-REARM FAILED` message to ROUTE, not a retry loop. `fleet tick` is unchanged: a waiting pr-loop lane still reads `keep-pr-loop`. pr-loop lanes record `blocks` on their calls and run the same wait. `fleet goal-rearm <name> [--turns N]` re-arms a lane by hand from its roster goal file; that is how a lane started on an older condition picks up the new one. `test/test_goal_judge_live.sh` gains `wait-command` (accepted on this condition, rejected on v0.55.7's) and `wait-self-typed` (rejected), and its headless probe now runs with its own `FLEET_STATE` and `FLEET_NAME`: under `env -i` with only `HOME` kept, the probe's fleet plugin fell back to the live state dir and could file a decision there; the test now fails if a probe record reaches it. (#259)
+
+## v0.55.10 (2026-12-02)
+
+### Fixed
+
+- The fleet MCP server no longer lets a session that is not a fleet lane write calls or messages into the fleet. A headless `claude -p` started with a stripped environment (no `FLEET_STATE`, no `FLEET_NAME`, but the real `HOME`) still loads the fleet plugin, whose server falls back to the default state dir. Its first `decision_open` failed with "no sender: pass `from` or set FLEET_NAME", the model followed the hint with an invented `from`, and the call landed on the decisions desk from a lane nobody launched. Now, over MCP only, a call with no sender is refused as "not a fleet lane" with an error that names no way around it, and a `peer_send`, `decision_open`, `decision_refresh`, `decision_revise` or `decision_report` from a sender that is not on a non-empty roster is refused with nothing written. `decision_answer` over MCP, which answered as the desk when the server had no lane name, now needs the server's own `FLEET_NAME` on the roster too. Roster lanes, side runs and the in-process callers (`fleet decisions ask` from the human's own shell, WATCH, LISTEN, probe, AUTH) are unchanged. `test/test_unlisted_sender.py` drives `fleet_mesh.py serve` under `env -i` with its own mktemp `HOME`: the invented-`from`, no-sender and unlisted-`FLEET_NAME` cases are red on v0.55.7 and green now; the roster-lane and human-ask controls pass on both. (#260)
+
+## v0.55.9 (2026-12-02)
+
+### Added
+
+- `fleet watch run` now prints one line per prSweep pass, `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`, and one `fleet watch: pr-sweep host <name> failed: <reason> (<n> errors)` line per failing host, also written to the watch log. Before, nothing in the loop output showed a sweep ran: after a restart the only proof was the state files. The reason is a fixed word (`auth`, `http-404`, `timeout`, ...), never the host's error text, so no token, account or repo owner reaches the output. A pass that is not due prints nothing; `--json` output is unchanged apart from new `at`, `hosts` and `failedHosts` keys. (#261)
+
+## v0.55.8 (2026-12-02)
+
+### Fixed
+
+- A card made from a desk answer now asks about what was decided. Its prompt came from the call's first sentence ending in "?", so "Widget export EX-02, header row. Accept, edit, drop or split?" became just "Accept, edit, drop or split?", and a call with no short question got no title at all: on a real state dir 281 of 416 calls got no title (the card fell back to a generic template). Now none do, and 363 of the 416 titles change. The prompt now comes from the call's whole first paragraph: a generic question keeps the subject sentence before it, a leading "label:" stays, inline "(a, rec) ..." options are left out, and a call with no question asks about its subject. Rebuild re-derives every desk row's title, so existing cards change on the next rebuild. (#253)
+- An answer that names its pick by letter only ("12a but be careful") now shows that option's text on the recall card's answer side, `[picked a: stop both]`, read from the call's stored options or its inline ones. The prompt never names it, and the row's quote (and so its lid) is unchanged. (#253)
+
+### Added
+
+- `fleet learn curate <lid> --title "<text>"` retitles a row's card prompt by hand. It is recorded in `learn/edits.jsonl` and re-applied by rebuild like the other curate edits; the quote, source key and lid stay put. (#253)
+
+## v0.55.7 (2026-12-02)
+
+### Fixed
+
+- `fleet pr-loop` now reads each GitHub PR as the account that owns it, and knows who "me" is on it, with no `GH_TOKEN` by hand. With two gh accounts on one machine, a snapshot of a PR in the second account's repo failed with `Could not resolve to a Repository` (or a REST 404 on a private repo), because `gh api user` carried no owner and the graphql read passed the owner only as `-f o=<owner>`, which a gh wrapper that routes by owner cannot see; and `cmd_snapshot` never read the prSweep config, so the #247 per-entry `account` only reached sweeps. When it did run, `me` was gh's active account, so a PR the second account authored read as `as=none`. Now the prSweep github entries are the one owner-to-account mapping: an entry may list `owners` (and/or `repos`), and `fleet pr-loop snapshot github` (so every wake re-snapshot), its ticket lookup and a DECIDE call's PR subject read (`gh pr view`) run with that entry's token. `me` is the entry's `me`, else its `account`, else the viewer of the same graphql call, and every login the github entries name counts as us, so a PR by either account reads as ours with the right role; `--me` pins `me.ids` to that login. No matching entry: gh picks, as before (the graphql variables are now named `owner`/`name`). An explicit `GH_TOKEN` in the environment still wins. `fleet watch check` validates `owners` and a github `repos` list. `test/test_pr_loop.py` `TestPerOwnerAccounts` runs a stub gh that answers only for the right per-owner token: 6 of its 7 cases are red on v0.55.6 (both error styles, the as=none misread, the ticket lookup, the sweep ids, the subject read) and green now; the acme-one and explicit-`GH_TOKEN` controls pass on both. (#258)
+
+## v0.55.6 (2026-12-02)
+
+### Fixed
+
+- `fleet pr-loop eval` no longer marks a PR `waiting-on-us` with `next: reply on thread conversation` when the only new item in the PR's conversation is a bot's comment, such as a deploy-preview or CI notice. The snapshot folded every issue-level comment into one `conversation` thread and the predicate took its last comment as a reply, whoever wrote it, so a loop started with nothing to answer. Producers now flag bot authors (`bot: true`): on GitHub from the author's GraphQL `__typename` `Bot` (GraphQL gives an app's bare slug, with no `[bot]` suffix), on Bitbucket from a `user.type` of `app_user`. Bitbucket's general (non-inline) comment threads are marked `general: true`. Eval drops bot comments from issue-level threads before picking the last word, and also knows a `[bot]` login, `authorType: "Bot"` and GitLab's `project_N_bot_x` / `group_N_bot_x` logins. A person's question followed by a bot notice still waits on us, and review threads keep every author, so a review bot's inline finding still counts. (#256)
+
+## v0.55.5 (2026-12-02)
+
+### Fixed
+
+- `fleet learn rebuild` no longer renumbers the ledger. It moved the ledger aside and counted ids up from an empty one, so replay order decided every lid and cid: on a copy of a real state dir one rebuild moved 586 of 627 rows and 1245 of 1306 cards, and anything that named a row by number (a review written before source keys, a note, a done-line, `fleet learn show L42`) then named another row. `learn/ids.jsonl` is a new kept registry of every lid and cid issued, keyed by source key and card key; a rebuild seeds it from the old ledger before moving it, gives every surviving row and card its old number, and a new one gets a number no row ever had. On the same copy the fix moved 0 rows and 0 cards, and a second rebuild changed nothing. (#252)
+- `fleet learn reattach-review --cid C --at TS --skey KEY` gives a review written before source keys the key of the row it was about, so it stops crediting whatever row now holds its old lid; `--unrecoverable --reason R` marks one whose row can't be found, so it names no row. The old file is copied to `reviews.jsonl.pre-reattach-<stamp>` first. (#252)
+- `fleet learn ids [--reserve L<n> C<n> ...]` shows the id registry and raises its high-water mark past numbers an older ledger issued, so a new row can't take a number old notes still cite. (#252)
+
+## v0.55.4 (2026-12-02)
+
+### Fixed
+
+- The mkdir roster lock can no longer get two holders when a writer freezes in the middle of a stale-lock takeover. A taker that judged the old owner dead could rename the pid file of the writer that had just taken the lock over, then freeze before putting it back. After the 5 s pid-less grace a waiter took the still-held lock. Now a waiter that finds no pid file first checks the takers' claim files. One holding a live pid means the lock is held, so the waiter links it back as the pid and keeps waiting. `lib/fleet_roster.py` does the same. `test/test_roster_lock_frozen_taker.sh` freezes a bash taker and a Python taker with SIGSTOP. It showed two holders on main, on macOS and Linux, and passes with the fix. No desk needs a restart: every roster writer is a one-shot command. (#248)
+
+## v0.55.3 (2026-12-02)
+
+### Fixed
+
+- `test/test_live_check_scope.sh` (the #167 LCOTHER case) and `test/test_desks_restart.sh` (the #180 "another fleet's wrapped holder" case) no longer fail on every run on a Mac with Homebrew bash first on PATH. Their fixtures wrote a lane wrapper under another fleet's state dir without the `FLEET_STATE` export the real wrapper has, so the holder inherited the test's own `FLEET_STATE`, and `fleet_name_holder.py`, which reads a holder's own `FLEET_STATE` before its ancestor wrapper, rightly counted it as this fleet's. The platform `/bin/bash` hides that env, which is why the cases passed elsewhere. The kit's code is unchanged: the fixtures now set `FLEET_STATE` the way the launcher's wrapper does, and two new cases drop it so only the wrapper ancestry decides. Both files are red on v0.55.2 and green now. (#216)
+
+## v0.55.2 (2026-12-02)
+
+### Fixed
+
+- A no-seed GitHub Mobile sign-in (`fleet-auth-githost mint`, #146) now gets the number to DECIDE while the push is still open, and its failure says what the page said. Before, `fleet auth number` from AUTH's session went native-pending and printed a `WAKE-DECIDE` line that a foreground caller saw only after the step ended, while the waker's fallback notice waited the mesh's 120s grace, longer than GitHub keeps a push open. A CLI step cannot send a native message itself, so the step now runs `fleet auth number` with a grace of `FLEET_AUTH_GITHOST_NUMBER_GRACE` seconds (default 10) and flushes its output at once. AUTH's role text says to run a mint that may use GitHub Mobile in the background and relay `WAKE-DECIDE` the moment it shows. Without that, DECIDE's tmux notice comes within the grace. Both failure exits of the Mobile wait (denied/expired, no approval in time) now write a trace row for the page they saw, and the denied error names the page and the matched phrase, with every 2-3 digit run blanked so the number never reaches the trace, a log line or the error. The `failed` check now runs before the approval check, so a denied page that is no longer a two-factor page cannot pass as a sign-in. `test/test_auth_githost_step.py` covers the trace rows without the number, the child's grace (10, an override, junk falls back to 10), the `WAKE-DECIDE` line reaching stderr while the step is still running, and the order (the denied test failed with the old order). AUTH picks up the role text on its next restart. (#250)
+
+## v0.55.1 (2026-12-02)
+
+### Fixed
+
+- `fleet desks restart` now brings a desk's standing watches back on their own. The stop ends the old pane's whole process tree, so a desk's live-call Monitor (or any background task) stopped with it, and the restart only told the desk to "re-arm any standing Monitor or watch now". Now, when the desk reads Claude session status `shell`, the runner reads its transcript before the stop (`lib/fleet_bg_tasks.py`): every Monitor or background Bash call since the pane's launch with no end recorded (no terminal task notification, no Monitor expiry, no TaskStop, and for a Monitor its timeout still ahead), with identical inputs listed once. It records them in `$FLEET_STATE/desks/<DESK>.rearm.json` and resumes the desk with a first prompt that gives each Monitor's exact input and tells it to re-arm them before anything else. Background shells are listed too, to re-run only when they are a standing watch. The log and the outcome line name what was re-armed. Nothing found in the transcript keeps the old hand re-arm note, and the re-arm never fails the restart. New plumbing: `fleet desks up --resume-prompt F` (with `--resume --reopen D`) and `fleet launch --resume-prompt FILE` (resume mode, claude only; the window script reads and removes `launch/<name>.resume.txt`, so only that run gets it). (#246)
+
+## v0.55.0 (2026-12-02)
+
+### Added
+
+- A github entry in watch.json's `prSweep` (a host or a ticket source) takes `account`: a gh login whose token (`gh auth token --user <login>`) every gh read for that entry runs with, so one WATCH can sweep PRs and tickets for more than one GitHub account. An `auth` token reference works the same way and wins over `account`. Before, a github entry ignored `auth` and always ran as whatever account gh picked (with a per-owner gh wrapper, the account of WATCH's working directory). An entry with neither runs gh as before. A bad account is one host error; the other hosts still report. `fleet watch check` refuses an `account` that is not a GitHub login or sits on a non-github entry. (#247)
+
+### Fixed
+
+- `fleet watch check` no longer passes silently when watch.json has no `prSweep` block while WATCH automation is on. Without the block WATCH's PR sweep (#206) never runs, so no `PR-SWEEP` line reaches DECIDE and no pr-loop lane starts, and the run log only says `polled none`. `check` now prints `WARN prSweep missing while WATCH is on ...` with the minimal block to add; the exit code stays 0, and with WATCH off it says nothing. (#247)
+- A running `fleet watch run` now picks up an edited watch.json on its next pass instead of keeping the copy it read at start until a restart. It prints `fleet watch: watch.json changed, reloaded (prSweep on|off)`; a changed file that fails to load or validate keeps the old config and says why once. The loop that is running now needs one last restart to get this. (#247)
+
+## v0.54.3 (2026-12-02)
+
+### Fixed
+
+- `fleet learn rebuild` no longer loses rows LEARN polled from a source. A rebuild polls from empty cursors, the github source primes on a first poll without emitting anything, and the events API only serves the last 300 events, so rows polled earlier could not be re-derived. In a copy of a real ledger, 43 of 144 source rows vanished. sync now writes each polled event to `learn/sourced.jsonl`, and rebuild replays every kept event the poll did not serve, after checking it against today's sources and drop filters. The first-poll time is kept, a row is never added twice, a removed source or a new drop filter still wins, and a dropped row stays dropped. (#243)
+- `fleet learn curate` and `bump` edits, and a hand `confirm` on a polled row, now survive a rebuild. They are recorded in `learn/edits.jsonl` and replayed in order after the rows come back, so the latest bump wins and a bump to 0 still clears. An edit on a dropped row is skipped. (#243)
+- `fleet learn keep-adds` also backfills `sourced.jsonl` and `edits.jsonl` from an existing ledger, and is safe to run more than once. Run `keep-adds --dry-run`, then `keep-adds`, then `rebuild`. (#243)
+
+## v0.54.2 (2026-12-02)
+
+### Fixed
+
+- A desk's `decision_refresh` or revise note no longer brings a parked asker lane back. `deliver` reopened every parked, done or stopped target before waking it, so a one-line `[refreshed Qn by DECIDE] still holds` note, which asks the asker for nothing, started a new session for a lane whose work had landed. `deliver(..., record_only=True)` now writes the inbox line and stops for such a lane, with no reopen and no wake; the lane reads it when it next opens. The refresh note and the revise note use it. Answers, questions, rechecks and `[refresh Qn]` requests still reopen the lane as before, and a live lane is woken as usual. `test/test_mesh.py` refreshes and revises a call whose asker is parked: v0.54.1 reopens the lane both times, now neither does, and a real answer to the same parked asker still reopens it. Each session's `fleet_mesh.py serve` keeps the code it loaded, so a desk's refresh uses the fix after that desk's next restart. (#244)
+
+## v0.54.1 (2026-12-02)
+
+### Fixed
+
+- A stale mkdir roster lock is now taken over by exactly one writer, even when several writers arrive together right after its holder crashed. The takeover used to judge the owner pid dead and only then rename `roster.lock.d` away. A second waiter could rename away the fresh lock the first one had just taken, and while it was gone a third waiter's `mkdir` won. That left two holders, and one roster row could still be lost. Now nobody but the holder's own unlock renames or removes the lock dir. The owner pid is installed with one exclusive hard link of a complete temp file. A taker renames the dead owner's `pid` file to a claim (only one renamer wins), checks it is the pid it judged dead, and links its own. A pid-less lock is taken by the same exclusive link after its 5 s grace. `lib/fleet_roster.py` does the same. `test/test_roster_lock_takeover.sh` leaves a dead-owner (or pid-less) lock, starts 3 bash writers and 1 Python writer at a gate, and checks rows plus an overlap probe on roster.json writes. Its forced rounds lost a row and showed two holders in every round on main, on macOS (bash 3.2) and Linux (bash 5). With the fix it passes 12 of 12 runs on Linux and every run on macOS. The flock path (Linux default) is unchanged. No desk needs a restart: every roster writer is a one-shot command. (#237)
+
+## v0.54.0 (2026-12-02)
+
+### Changed
+
+- Codex lanes keep their login shell again. v0.53.0 launched codex with `-c allow_login_shell=false`, so lane commands skipped your `.zprofile` and other login startup files. Now a codex lane gets `ZDOTDIR=<kit>/lib/pr-shim/zdotdir`. Its startup files run yours (from your own `ZDOTDIR`, else `$HOME`), then move the PR shim back to the front of PATH. Without that, macOS path_helper, your `.zprofile` and the `.zshrc` that codex's shell snapshot sources would put the real gh ahead of the shim. Checked with real codex 0.166: PATH minus the shim matches what codex sees without the wrapper, and `gh` resolves to the shim. Interactive shells keep your own `HISTFILE`. `FLEET_CODEX_LOGIN_SHELL` is gone. A lane picks this up on its next launch or reopen. (#238)
+
+### Fixed
+
+- The PR shim now also records a `gh pr create` run from a terminal (stdin, stdout and stderr all a tty, as in a codex PTY command). gh runs under `script(1)` (BSD or util-linux), so it keeps its terminal for prompts and colours, and the exit code passes through. Only the last PR URL in the typescript is recorded, so a PR mentioned on stderr or in typed text is not credited to the lane. A terminal call with a stream redirected still gets gh untouched and is not recorded. (#238)
+
+## v0.53.4 (2026-12-02)
+
+### Fixed
+
+- An irreversible pick on a call whose subject was pinned with a short head SHA is no longer refused as `subject moved: head X -> X`. The asker's `headSha` is stored as given (often 7 chars), the re-read gets gh's full 40-char `headRefOid`, and `subject_moved` compared the two as exact strings, so the same commit always read as moved, and the message shortened both sides to the same text. The refused answer never reached the decisions log. Two hex heads now match when one is a prefix of the other (7 chars or more, any case), and a refusal prints the full values (JSON-quoted when even those read alike) whenever the short forms are equal, so it can never say `X -> X`. `test/test_call_ttl.py` opens a call pinned at `abc1234` against a PR whose head is the full `abc1234...`: v0.53.3 refuses it with `head abc1234 -> abc1234`; now the pick goes through and logs one row, and a real move from a short pin is still refused. Calls already open with a short pin need no refresh, since the check runs at pick time. A session's `fleet_mesh.py serve` keeps the `fleet_stale` it loaded at its first pick check, so `decision_answer` from a lane or desk uses the fix after that session's next restart or reopen; one-shot commands (`fleet decisions pick`) use it as soon as the checkout is updated. (#239)
+
+## v0.53.3 (2026-12-02)
+
+Follow-ups to the LISTEN desk. (#230)
+
+### Changed
+
+- OUTBOX is a default desk: `fleet desks up` starts it as the whole right column of deskC, the default `desks` list in `roles.toml` is `ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX`, `fleet desks status` and `fleet tick` treat it like every other desk, and the last `desks up` line carries ` | OUTBOX=%N`. A `roles.toml` `desks` line or an `--only` that leaves it out still leaves it down. (#230)
+- `fleet listen` sends every line it routes to DECIDE intake, never ROUTE: an action item is a `TASK-CANDIDATE listen:<title>:<hash> <speaker@clock> "<quote> (owner: X)" -` line, a decision heard on the call is `FYI LISTEN decided-on-call: ...`, and an uncertain item is `FYI LISTEN uncertain <KIND>: ...`. Nothing goes from LISTEN to ROUTE but a problem probe's `PROBE-REQUEST`. (#230)
+- The call source moved from WATCH to LISTEN: `lib/watch_sources/call.py` is now `lib/listen_sources/call.py`, its events go out as LISTEN, and the `fleet watch run` loop polls it only while LISTEN automation is on (feed sources still follow WATCH's switch). `fleet probe due --start` (the scheduled probes) is gated on LISTEN's switch too, and says `skipped: LISTEN auto: off`. (#230)
+- LISTEN has its own `auto.json` entry and no longer follows WATCH's. A pre-#230 file whose WATCH entry is off and unexpired hands that off to LISTEN once, with a `WARN` on stderr and an auto log row by `auto-migration`; any other file gives LISTEN an explicit on at the next write. (#230)
+- LISTEN is never parked: the cost-mode preset no longer idle-parks it, a `roles.toml` `idle_park` for listen is refused like route and decide, the park command refuses LISTEN, and `fleet tick` never marks it park. (#230)
+- LISTEN's `FYI LISTEN decided-on-call` and `FYI LISTEN uncertain` lines, and the decided row in `decisions-log.jsonl`, carry at most the first 140 characters of the heard line (cut at a word, `...` when cut). A personal, health or family line (the exclude `fleet learn sync` uses, `lib/fleet_call_lines.py`) is never quoted: every line LISTEN sends DECIDE, the asks and action items included, and the decided log row carry `(personal talk, not quoted)` in its place. (#230)
+- Restart needed: LISTEN, WATCH, ROUTE and DECIDE pick up their new role text on `fleet desks restart`; the next `fleet desks up` starts OUTBOX; restart the `fleet watch run` loop, the live-nudge watcher and any open `fleet listen` pane to load the new code. (#230)
+
+## v0.53.2 (2026-12-02)
+
+### Fixed
+
+- `fleet learn rebuild` no longer wipes the rows added with `fleet learn add`. Rebuild re-derives the ledger from the sources and kept only reviews, seen, manual and drops, but no source re-derives a row LEARN adds by hand (route-done, route-auth-fix, route-progress and the like, or DECIDE's learn this), so every such row was lost. Those auto rows are now recorded in `learn/adds.jsonl`, a kept file. Rebuild replays it after sync: a row the sources brought back is not added twice (same source key, or a `type:ref` sync just derived), a drop tombstone newer than the record wins, and a confirm or a manual-to-auto move carries over. `fleet learn keep-adds [--dry-run] [--json]` backfills `adds.jsonl` from a ledger made before the fix; run it once before the next rebuild. Tested on a copy of a live state dir: 421 hand-added rows before, 421 after the rebuild (without the backfill, 420 were lost), no dropped row revived, no duplicates after two rebuilds. No desk needs a restart: `fleet learn` runs from the kit checkout. (#235)
+
+## v0.53.1 (2026-12-02)
+
+### Fixed
+
+- `fleet desks restart` of two desks at once no longer reports a live desk as down. When LEARN's restart stopped its pane while WATCH's `desks up` was swapping WATCH's new pane next to it, tmux failed `can't find pane`, `set -e` ended `desks up` with exit 1, and the runner told ROUTE "WATCH did not come back" while WATCH was live. Three changes: (1) `desks up` skips a layout step on a pane that went away under it (pair swap, deskA/B/C tidy, deskC moves, window slot, tags, the WATCH status pane) with a `WARN ...: skipped` and still reaches `OK desks up`; (2) a restart's verdict is the desk's own pane: a new live pane on the same session id is OK, and a non-zero `desks up` exit after that is a WARN on the outcome line; (3) one fleet-wide desks layout lock (`lib/fleet_desks_lock.sh`, `$FLEET_STATE/locks/desks-layout`) serializes every `desks up` and the stop + `desks up` step of every restart, with the idle wait outside it. The wait is bounded (`FLEET_DESKS_LOCK_WAIT`, 900 s; a restart's `--timeout`), and a lock whose holder pid is gone is taken over. `test/test_desks_restart_stale_pane.sh` stops LEARN through a tmux shim at the moment WATCH's relaunch is tagged: v0.50.0 fails 18 checks with the false FAIL; all 49 pass now. No desk needs a restart: the fix applies on the next `desks restart` or `desks up`. (#228)
+- `test/test_desks_restart.sh` no longer fails at random when two runs of it overlap (parallel suites in several lanes). Its fake name holders ran bare, and macOS hides a process's env, so the name-holder check counted one run's holder against the other run's restarts. Each holder now runs under its own run's `$FLEET_STATE/launch/` wrapper, and a new check starts another fleet's wrapped holder and asserts the restart goes through. The product check is unchanged: an unattributable holder still counts. (#228)
+
+
+## v0.53.0 (2026-12-01)
+
+### Added
+
+- Codex, OpenCode, Kiro and agy lanes now record the PR they open in the private PR ledger, with no manual step. Every lane's launch script puts `lib/pr-shim` first on PATH. Its `gh` (and `glab`) runs the next one on PATH, so your own gh wrapper still runs with the same args and env. It passes stdout, stderr and the exit code through unchanged, and after a `gh pr create` that exits 0 it records the PR URL with the lane name and the session id from the roster (source `shim`, new `fleet pr-ledger shim FILE`). Every other command, a terminal stdout and a shell outside a lane get the real gh untouched. Claude lanes keep the hook as their one writer, so each PR gets one row. `FLEET_PR_SHIM=0` turns the shim off. (#232)
+
+### Changed
+
+- Codex lanes launch with `-c allow_login_shell=false` (fresh and resume). A login shell rebuilds PATH on macOS and would put the shim behind the real gh. `FLEET_CODEX_LOGIN_SHELL=1` keeps login shells. A lane picks this up on its next launch or reopen. (#232)
+
+## v0.52.3 (2026-12-01)
+
+### Fixed
+
+- Roster writes no longer lose rows when two lifecycle commands run at once. `roster_merge` (in `bin/fleet` and a copy in `bin/fleet-lifecycle`) and the row delete in `forget` each read `roster.json` with jq and `mv`'d a temp file over it with no lock, so two launches, parks, reopens or forgets at the same moment could each read the same old roster and the last `mv` won. Every roster write now goes through `lib/fleet_roster.sh` (`roster_merge`, `roster_del`) under one exclusive lock: flock(1) on `$FLEET_STATE/roster.lock` when `flock` is installed (Linux), else a mkdir lock `roster.lock.d/` holding the owner pid (macOS). A writer waits up to `FLEET_ROSTER_LOCK_TIMEOUT` seconds (30), then FAILs `could not lock ...` and writes nothing. A mkdir lock whose owner pid is gone, or that has no pid for 5 s, is taken over with a WARN. `FLEET_ROSTER_LOCK=flock|mkdir` forces the mechanism. `lib/fleet_roster.py` takes the same lock for Python writers (none write the roster today) and refuses to replace a roster it can't parse. Readers stay lock-free. `test/test_roster_lock.sh` races three launches, and a forget against a launch, through an `mv` shim that holds each write until every writer has read the roster: main lost 2 of 3 rows on every run (21 FAIL on macOS and Linux); with the fix all 47 checks pass on both. No desk needs a restart: every roster writer is a one-shot command, so lanes pick the fix up from the updated checkout. (#224)
+
+## v0.52.2 (2026-12-01)
+
+### Fixed
+
+- `fleet learn sync` no longer turns call filler into decision rows. A meeting tool marks any line with a cue ("let's", "we'll", "we should") as a decision, and LEARN took every whosaid line it got, so bare agreement like "So let's do this." became a heard decision. A call line now counts only when it still names a subject and a choice after cue words, filler, pronouns and generic verbs are stripped: two content words, where an id (`PROJ-12`, `v2.3`) or "option B" counts. Personal, health or family talk is kept out of the ledger and WATCH events, and a skip is logged with a fixed label (`filler`, `personal`) and the ref only, never the text. One check (`lib/fleet_call_lines.py`) runs in the whosaid source, `add_learn_item` (so events written before the fix stay out), the decided-on-call rows and `teachable()`. Rows already in a ledger are not touched; drop them with `fleet learn drop`. (#229)
+- `fleet learn drop` now survives `fleet learn rebuild`. Before, only a manual-stack drop was recorded where rebuild keeps it, so a rebuild brought dropped sourced rows back. Every drop now writes a `learn/drops.jsonl` tombstone (source key and reason, never the quote), rebuild keeps it and drops the returning rows again, and the first rebuild after upgrading tombstones the drops already in the old ledger. No desk needs a restart: `fleet learn` runs from the kit checkout, so the fix takes effect once that checkout is updated. (#229)
+
+## v0.52.1 (2026-12-01)
+
+### Fixed
+
+- Every tmux pane the kit opens now rides out a pty pool that runs dry for a moment (`fork failed: Device not configured`, `create pty failed`), not only lane launch (#190). Covered: the live-nudge watcher window (`fleet watch live-nudge ensure` and its SessionStart hook), `fleet listen`, `fleet desks restart`'s runner window, the fleet session itself, and the WATCH status pane. One shell helper (`tm_new_pane`, moved to `lib/fleet_tmux_pane.sh`) and one Python twin (`fleet_mesh.tmux_new_pane`) share the `FLEET_PANE_RETRY` bound (30 s) and backoff; a taken index, `duplicate session` and `can't find` are never retried. A failure now names tmux's own error. The live-nudge hook caps its retry at 8 s, inside its 20 s hook timeout. Tests: a fake tmux fails the first K pane calls (`test_pane_retry.sh`, `test_live_nudge.py`), with a must-fail control past the bound. (#225)
+
+## v0.52.0 (2026-12-01)
+
+### Added
+
+- WATCH is now the human's PR and ticket loop. With a `prSweep` block in `watch.json`, `fleet watch run` sweeps the PRs where they are a requested reviewer, the PRs they authored and the PRs they already reviewed, on GitHub (`gh`), Bitbucket Cloud and GitLab, plus the tickets assigned to them (GitHub issues, Jira), every `everyMin` minutes (default 15). PRs that newly wait on the human go to DECIDE as one `PR-SWEEP <n> pending: ... file=<snapshots>` line, and each new ticket as one `TASK-CANDIDATE` line. A host that fails sends one `FYI WATCH: pr sweep host ... failed` line. WATCH never posts, approves or merges. (#206)
+- `fleet decisions intake` forwards a `PR-SWEEP` line to ROUTE at once, once per snapshot file, with no call and a `pr-sweep-forward` log row; ROUTE starts the loop lanes with `fleet pr-loop sweep <file>`. (#206)
+- `fleet pr-loop discover [--config F] [--out F]` runs the same sweep by hand (read-only), and `fleet pr-loop snapshot bitbucket|gitlab <repo>#<n>` builds the #115 snapshot from those hosts. Snapshots and loop goals carry `pr.host`. (#206)
+
+### Changed
+
+- The WATCH role text in every CLI's role file, the WATCH desk brief, the README and the AGENTS.fleet.md role line describe the PR and ticket loop. Restart WATCH, DECIDE and ROUTE to load the new role text. (#206)
+
+## v0.51.0 (2026-12-01)
+
+### Added
+
+- `fleet who-opened <pr-url | owner/repo#N>` traces a PR to the lane, CLI, session id and transcript behind it, from a private local ledger (`$FLEET_STATE/pr-ledger.jsonl`, mode 0600, never pushed), so no session id has to go into a public commit or PR. (#213)
+- Claude lanes record a ledger row when they run `gh pr create` or `glab mr create`, through a new PostToolUse Bash hook in every role settings file except probe. A lane picks it up on its next launch or reopen. (#213)
+- `fleet pr-ledger backfill|record|tick|ls|path`: backfill reads Claude Code's `pr-link` transcript records incrementally; `record URL` covers codex, opencode, kiro and agy lanes, which have no hook. `fleet tick` runs the backfill once a day (`FLEET_PR_LEDGER_EVERY`, `FLEET_PR_LEDGER_BUDGET`, `FLEET_PR_LEDGER=off`). (#213)
+
+## v0.50.0 (2026-12-01)
+
+### Added
+
+- A new standing desk, LISTEN (role `listen`), in a new tmux window `deskC` at index 2: LISTEN top left over BROWSE (40%) | OUTBOX (the whole right column, only when opted in). `fleet desks up` starts it, `fleet desks status` has a LISTEN line with its auto state, `fleet desks restart LISTEN` works, and `fleet desks up --only LISTEN` is accepted. (#208)
+- `fleet auto on|off|status` takes `listen` as a third desk. With no `listen` entry in `auto.json`, LISTEN follows WATCH's entry, so an old `fleet auto off watch` keeps the live-call half off too. An explicit `fleet auto on listen` or `off listen` stands on its own. `fleet cost-mode on` turns listen off too and restores it after. (#208)
+- `fleet probe start --problem` as LISTEN with no live whosaid call prints `NO CALL: problem probes run only while a whosaid call is live` and exits 3. (#208)
+
+### Changed
+
+- The live-call duty moved from WATCH to LISTEN: the live-call Monitor, the live-nudge watcher (`fleet watch live-nudge ...`, command names unchanged; its target is now LISTEN and it is gated on `fleet auto` state of `listen`), `fleet probe hear`, `fleet listen` (the WATCH UI is now the LISTEN UI: default mesh name LISTEN, page title `LISTEN: <title>`), PROBE-ASK lines to DECIDE and problem probes. The `SessionStart` hook moved from `roles/watch.claude.json` to `roles/listen.claude.json`. (#208)
+- Problem probes: only LISTEN (or DECIDE, or the human) may start one; WATCH is refused. They run only while a whosaid call is live and only on accepted repos. A problem probe's `PROBE-REQUEST` to ROUTE is the one line LISTEN sends ROUTE. WATCH now never messages ROUTE and keeps feeds only (polls, repos, scheduled probes). (#208)
+- The default `desks` list in `roles.toml` is now `ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN`. OUTBOX stays opt-in. LISTEN's cost-mode `idle_park` is 15m like the other desks. (#208)
+- `fleet desks up` now builds three windows. `deskB` is WATCH | LEARN only (BROWSE left it), and lane windows open from index 3 instead of 2. The last line is `OK desks up: deskA AUTH=%N / ROUTE=%N | DECIDE=%N, deskB WATCH=%N | LEARN=%N, deskC LISTEN=%N / BROWSE=%N`, plus ` | OUTBOX=%N` when OUTBOX is live. (#208)
+- A fleet from before deskC (BROWSE under LEARN in deskB, or OUTBOX under DECIDE in deskA) gets its live BROWSE and OUTBOX moved into deskC with tmux `join-pane` (or `break-pane`), keeping the same pane ids, and prints `OK BROWSE moved to deskC (pane %N, same id)` (same for OUTBOX). (#208)
+- Restart needed: LISTEN is new, so `fleet desks up` starts it. WATCH and every desk whose role text changed (ROUTE, DECIDE, LEARN, BROWSE) picks the new text up on `fleet desks restart`. New probe lanes read the new probe text on their own. Restart the live-nudge watcher window too, so it targets LISTEN. (#208)
+
+## v0.49.3 (2026-12-01)
+
+### Fixed
+
+- `fleet decisions desk amend` (`desk.sh amend`) now appends a row to `$FLEET_STATE/decisions-log.jsonl`. Before, the amend went only into the desk goal file, so ROUTE (which reads only the log) never saw it. The row has the answer row's fields plus `amend: true`. Readers keep the last row per id, so `verbatim` is the whole amended answer (`<answer> | amended: <addendum>`) and `amended` holds the human's added words. `by`, `kind` and `via` carry over from the answer row, so WATCH's check that the human gave the answer and the Called list's answer kind keep working. Relay targets default to the answer row's, or pass them as for `answer`. Readers checked: `fleet decisions` (Called list, "answered before"), the ROUTE board, LEARN sync (supersedes its item once) and WATCH; `fleet decisions ll` does not read the log. No desk needs a restart: `fleet decisions desk` runs desk.sh from the kit checkout, so the fix takes effect once that checkout is updated. (#207)
+
+## v0.49.2 (2026-12-01)
+
+### Fixed
+
+- `fleet launch` no longer fails at once when the machine's pty pool runs dry for a moment. Under load, tmux new-window and split-window fail with `fork failed: Device not configured` (macOS caps ptys machine-wide, shared by the live fleet and every test). Launch hid tmux's stderr and retried 5 times back to back, so it died as `tmux new-window failed (index N)`. A taken index (`index N in use`) still retries at once on the next free index. Any other failure now retries with backoff for `FLEET_PANE_RETRY` seconds (30), and the FAIL line carries tmux's own error. `fleet desks up` gives the WATCH status-pane split the same bounded retry, and a split that still fails is a WARN. `test/test_restore.sh` no longer flakes under `run_all.py`: it isolates `FLEET_CONFIG_DIR`, polls for each stub CLI instead of waiting a fixed time, prints launch output on failure, and its new section (9) injects pty fork failures through a tmux shim. A fault-injection repro passed 0/5 before the fix and 20/20 after. No desk needs a restart for the fix; lanes pick it up from the updated checkout. (#190)
+
+## v0.49.1 (2026-12-01)
+
+### Fixed
+
+- A proof launch of a stub CLI that is a bash script no longer FAILs the env check on macOS. `ps e` shows no environment for Apple platform binaries such as `/bin/bash`, so the stub's env looked empty and the launcher printed `env check failed: CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`, a false FAIL that hid real ones. When no env is visible and the process is still a shell (bash, sh, zsh, dash, ksh) a second later, the launcher prints `SKIP env check of NAME: env not readable for script process (bash, pid N); the argv checks passed` (also in `fleet.log`); the argv checks still run. Any other process whose env is hidden FAILs `env-unreadable`, and a readable wrong env FAILs as before. No desk needs a restart for the fix. (#222)
+
+### Changed
+
+- `fleet desks restart` keeps its pre-stop name-holder check (#180) under `--no-proof`, unlike `fleet launch`, which skips its own name check there; `--help` and the README now say so. (#222)
+
+## v0.49.0 (2026-12-01)
+
+### Added
+
+- `test/eval_route_lanes.py`: a live, opt-in eval of how many lanes ROUTE starts per task. It runs ROUTE headless with its real role text against scripted scenarios (6 independent issues, 6 issues with two same-script pairs in the shape DECIDE forwards them, 2 issues on one function, 1 large issue with three parts, an item a live lane owns) in a private fleet state and tmux socket. Every `fleet launch` goes through the real launcher's `--dry-run` and is recorded instead of started. It scores lanes started against expected, wrong bundles, missed splits and bundles without a reason, with repeats for variance. The scorer and shims are tested without a model (`test/test_eval_route_score.py`). (#153)
+
+## v0.48.4 (2026-12-01)
+
+### Fixed
+
+- `test/test_auth_githost_step.py` no longer flakes in `test_the_mobile_number_never_reaches_the_trace_or_the_log`. The test looked for the GitHub Mobile number `42` with `\b42\b` over the raw trace file, and every trace row starts with an `"at"` stamp in `%H:%M:%S`. A row written at minute or second :42 matched, so the test failed about 1 run in 30 even though the number had been blanked to `##`. The test now pins the trace clock to `15:42:42`, checks that each `at` field is only a timestamp, and looks for the number in the rest of the row. With the pin, the old assertion fails every run; with the redaction turned off, the new one still catches the leak. Test-only: no code in `bin/` changed. (#220)
+
+## v0.48.3 (2026-12-01)
+
+### Fixed
+
+- `test/test_mesh_stale.py` no longer flakes under parallel suite load with `no reply from the mesh server within 15s`. Its reader did `select()` on the server's stdout and then `readline()` on the buffered file object. When both replies of the re-exec test's two-request write were already in the pipe, the first `readline()` buffered both, and the second read waited out its bound for a line it already had. Load only made that likely, and a longer bound did not help. The reader now reads the raw fd into its own buffer. Server stderr is kept in the test's temp dir and its tail is shown on a no-reply failure. A new `TestReader` covers two replies in one chunk. With an injected 1 s pause after each send, the re-exec test failed 20 of 20 runs on main and passes 20 of 20 with the fix. Test-only: no server code changed. (#186)
+
+## v0.48.2 (2026-12-01)
+
+### Fixed
+
+- A launch no longer takes another process's pid for a Claude lane. The launch proof found the lane's process with a machine-wide `pgrep -f "-n NAME .*SID" | head -1`. A second process with the same lane name and session id in its argv could be taken for the lane: a parallel test run, a second fleet, or an orphan from an earlier launch. The env check or the resume registration wait then failed on the wrong pid. The proof now takes a match only from the lane pane's own process tree. Under parallel load `test/test_fleet.sh` failed this way in 17 of 20 runs; with the fix it passes 20 of 20.
+  - `test/test_fleet.sh` adds a decoy regression check and closes each lane's pane once its checks are done, so it holds fewer ptys at once.
+  - No desk needs a restart; the next launch uses the fix. (#187)
+
+## v0.48.1 (2026-12-01)
+
+### Fixed
+
+- `test/test_feed.py` no longer flakes under parallel load. The poller writes status `ok` from the sessions list, before its first session read skips the backlog, and three tests added their "new" lines as soon as they saw `ok` (or after a fixed sleep). On a slow machine those lines landed before that read and were dropped as backlog. The tests now wait for the first read (the stub's served count, or the saved cursor for the real whosaid server). The batching test adds its lines during a long poll that began right after a flush, and `wait_for` defaults to a 30 s ceiling. Red on the old test: 5 of 20 parallel runs under load, and 2 of 3 targeted tests with the stub's first read delayed 1.5 s. Both pass now. Test-only change. (#188)
+
 ## v0.48.0 (2026-12-01)
 
 ### Added

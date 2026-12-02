@@ -14,6 +14,10 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
   fleet learn stack [L<n>|L<a>-L<b> ... --manual|--auto] [--json]   list the manual stack, or move rows between
                                                    stacks. Manual cards serve first, the newest request on top;
                                                    rebuild keeps them (manual.jsonl)
+  fleet learn keep-adds [--dry-run] [--json]       backfill the files rebuild keeps from the ledger: adds.jsonl (live
+                                                   auto rows added by hand, #235), sourced.jsonl (rows polled from a
+                                                   source) and edits.jsonl (curate, bump, hand confirm; #243);
+                                                   idempotent. add, sync, curate, bump, confirm record new ones
   fleet learn examples [--topic T] [--max N] [--json]   the manual stack as few-shot examples (prompt + quote) for
                                                    titling auto rows; learn.json autoPrompt feeds them to a command
   fleet learn revisions [--days N] [--json]        call revisions per asker lane per day (default the last 7 days),
@@ -38,10 +42,18 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
                                                    with no --topic, the first topic waiting (manual stack first)
   fleet learn digest [--since ISO|Nd|Nh] [--preview]   lessons for rows newer than the last digest (default 7d)
   fleet learn brief --for X [--max N] [--json]     read-only brief on X for any role (learn.json brief.selector)
-  fleet learn curate <lid> [--what W] [--why Y] [--part-of E]   LEARN fills what/why (shown only when quote-backed)
+  fleet learn curate <lid> [--title T] [--what W] [--why Y] [--part-of E]   LEARN fills what/why (shown only when
+                                                   quote-backed); --title retitles the card prompt (kept by rebuild)
   fleet learn entity list [--json] | entity tree [ROOT]   the entity graph (typed links from the sources)
-  fleet learn rebuild [--json]                     regenerate every derived file from the sources; keeps only
-                                                   reviews.jsonl and seen.jsonl (LEARN or the human)
+  fleet learn rebuild [--json]                     regenerate every derived file from the sources; keeps the
+                                                   human's results and the kept files (adds, sourced, edits,
+                                                   manual, drops) and ids.jsonl: every surviving row keeps its lid
+                                                   and card its cid, new ones never reuse a number (#252)
+  fleet learn ids [--reserve L<n> C<n> ...] [--json]   the id registry; --reserve raises the high-water mark past
+                                                   ids an older ledger issued (LEARN or the human)
+  fleet learn reattach-review --cid C --at TS (--skey KEY | --unrecoverable --reason R)   give a review written
+                                                   before source keys its row's key, or mark it unrecoverable so it
+                                                   stops naming the row that now holds its old lid (#252)
   fleet learn sources [--resolve]                  check sources.json (or watch.json) sources, references only
   fleet learn due [--topic T] [--tag T ...] [--lid L ...] [--cid C ...] [--include-not-due] [--json]
                                                    cards due now (--topic: a ticket, PR, release or topic name).
@@ -81,6 +93,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import fleet_mesh as mesh  # noqa: E402
 import fleet_auto  # noqa: E402
+import fleet_call_lines  # noqa: E402
 
 ORIGINS = ("fleet", "outside")
 KINDS = ("decision", "change", "closed", "doc", "done")  # Q694: "done" was "lesson" (a goal done line), no compat
@@ -328,21 +341,124 @@ def _check_source(source):
     return source
 
 
-def _next_id(prefix, rows, key):
+def _max_id(prefix, rows, key):
     n = 0
     for r in rows:
         v = str(r.get(key) or "")
         if v.startswith(prefix) and v[1:].isdigit():
             n = max(n, int(v[1:]))
-    return "%s%d" % (prefix, n + 1)
+    return n
+
+
+# ---------------------------------------------------------------- stable ids (issue #252)
+# ids.jsonl is the kept id registry: one line per id ever issued, {"kind": "lid"|"cid", "key", "id", "at"} (key =
+# the row's skey or the card's ckey; a line with no key only raises the high-water mark, `fleet learn ids
+# --reserve`). A rebuild seeds it from the old ledger and cards before it moves them, so every surviving row keeps
+# its lid and every surviving card its cid; a new one gets max(every id ever issued) + 1, so a number is never
+# reused. Before this, ids came from a count over a ledger the rebuild had just emptied: replay order decided them.
+
+ID_KINDS = {"lid": "L", "cid": "C"}
+_ids_cache = {"sig": None, "state": None}
+
+
+def _ids_state():
+    """-> {kind: (key -> [ids, oldest first], high-water int)}, cached on the file's size and mtime."""
+    p = _p("ids.jsonl")
+    try:
+        st = os.stat(p)
+        sig = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        sig = None
+    if sig is not None and _ids_cache["sig"] == sig:
+        return _ids_cache["state"]
+    state = {k: ({}, 0) for k in ID_KINDS}
+    for rec in (mesh._parse_lines(p) if sig is not None else []):
+        kind = rec.get("kind")
+        if kind not in ID_KINDS:
+            continue
+        i = str(rec.get("id") or "")
+        if not (i.startswith(ID_KINDS[kind]) and i[1:].isdigit()):
+            continue
+        by, hi = state[kind]
+        if rec.get("key"):
+            lst = by.setdefault(rec["key"], [])
+            if i not in lst:
+                lst.append(i)
+        state[kind] = (by, max(hi, int(i[1:])))
+    _ids_cache.update(sig=sig, state=state)
+    return state
+
+
+def _assign_id(kind, key, used, floor, now=None):
+    """The id for a new row (kind lid, key = skey) or card (kind cid, key = ckey): the oldest id the registry holds
+    for that key that no current row or card uses, else max(registry, floor) + 1, recorded. Caller holds the lock."""
+    by, hi = _ids_state()[kind]
+    for i in by.get(key) or []:
+        if i not in used:
+            return i
+    i = "%s%d" % (ID_KINDS[kind], max(hi, floor) + 1)
+    _append("ids.jsonl", {"kind": kind, "key": key, "id": i, "at": _iso(_now(now))})
+    return i
+
+
+def _seed_ids(now=None):
+    """Record every (skey, lid) in the ledger and (ckey, cid) in cards.jsonl that the registry lacks, in file order.
+    The first rebuild after an upgrade keeps today's numbers this way. Caller holds the lock. -> lines written."""
+    state = _ids_state()
+    have = {k: {(key, i) for key, ids in state[k][0].items() for i in ids} for k in ID_KINDS}
+    lines, at = [], _iso(_now(now))
+    for r in _rows():
+        if not isinstance(r.get("lid"), str):
+            continue
+        pair = (skey(r), r["lid"])
+        if pair not in have["lid"]:
+            have["lid"].add(pair)
+            lines.append({"kind": "lid", "key": pair[0], "id": pair[1], "at": at})
+    for c in _cards():
+        if not c.get("cid") or not c.get("skey"):
+            continue
+        pair = ("%s/%s" % (c["skey"], c.get("format")), c["cid"])
+        if pair not in have["cid"]:
+            have["cid"].add(pair)
+            lines.append({"kind": "cid", "key": pair[0], "id": pair[1], "at": at})
+    if lines:
+        with open(_guard(_p("ids.jsonl")), "a") as f:
+            f.write("".join(json.dumps(x, sort_keys=True) + "\n" for x in lines))
+            f.flush()
+            os.fsync(f.fileno())
+    return len(lines)
+
+
+def reserve_ids(ids, now=None):
+    """Raise the high-water mark so no new row or card takes a number up to these (ids an older ledger issued that
+    the registry never saw, e.g. ones a pre-#252 rebuild renumbered away). LEARN or the human. -> lines written."""
+    learn_or_human("reserve LEARN ids")
+    out = []
+    with _Lock():
+        state = _ids_state()
+        for i in ids:
+            kind = {"L": "lid", "C": "cid"}.get(str(i)[:1])
+            if not kind or not str(i)[1:].isdigit():
+                raise Refused("bad id %r (want L<n> or C<n>)" % i)
+            if int(i[1:]) > state[kind][1]:
+                out.append(_append("ids.jsonl", {"kind": kind, "key": None, "id": i, "at": _iso(_now(now)),
+                                                 "reserved": True}))
+    return out
+
+
+def ids_summary():
+    st = _ids_state()
+    return {k: {"keys": len(st[k][0]), "ids": sum(len(v) for v in st[k][0].values()), "highWater": st[k][1]}
+            for k in ID_KINDS}
 
 
 def add_item(kind, origin, quote, source, title="", what="", why="", status="confirmed", links=None, tags=None,
              topic=None, by="manual", supersedes=None, now=None, edges=None, stack="auto", record=True, priority=0,
-             priority_until=None):
+             priority_until=None, keep=False):
     """Append a new ledger row and return it. Refuses a row with no quote, no source, or a bad origin/kind/status.
     stack "manual" marks a card the human asked for (served first); every other row is "auto". priority (default 0)
-    sorts the row ahead of lower ones inside its stack (see bump())."""
+    sorts the row ahead of lower ones inside its stack (see bump()). keep=True (`fleet learn add`, DECIDE's learn
+    this) also records an auto row in adds.jsonl, so a rebuild re-adds it (issue #235); sync never sets it."""
     priority, priority_until = _check_priority(priority, priority_until)
     _need(quote, "quote (verbatim from the source)")
     _check_source(source)
@@ -358,7 +474,10 @@ def add_item(kind, origin, quote, source, title="", what="", why="", status="con
         raise Refused("stack must be auto or manual, got %r" % (stack,))
     tags = [str(t) for t in (tags or [])]
     with _Lock():
-        row = {"lid": _next_id("L", _rows(), "lid"), "at": _iso(_now(now)), "kind": kind, "origin": origin,
+        rows = _rows()
+        lid = _assign_id("lid", skey({"source": source, "quote": quote}), {r.get("lid") for r in rows},
+                         _max_id("L", rows, "lid"), now)
+        row = {"lid": lid, "at": _iso(_now(now)), "kind": kind, "origin": origin,
                "status": status, "title": title or "", "what": what or "", "why": why or "", "source": source,
                "quote": quote, "links": list(links or []), "tags": tags,
                "topic": topic or (tags[0] if tags else str(source.get("ref"))), "supersedes": supersedes,
@@ -374,10 +493,12 @@ def add_item(kind, origin, quote, source, title="", what="", why="", status="con
         _append("ledger.jsonl", row)
         if stack == "manual" and record:
             _append("manual.jsonl", _manual_record(row, "manual", row["at"]))
+        elif keep and record:
+            _append("adds.jsonl", _add_record(row, row["at"]))
     return row
 
 
-def confirm(lid, source, quote, by="manual", now=None):
+def confirm(lid, source, quote, by="manual", now=None, record=True):
     r = item(lid)
     if r.get("status") != "heard":
         raise Refused("%s is %s; only a heard row can be confirmed" % (lid, r.get("status")))
@@ -388,6 +509,10 @@ def confirm(lid, source, quote, by="manual", now=None):
         raise Refused("the confirming source must differ from the row's own heard source")
     row = _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="confirmed", by=by,
                                        confirmedBy={"source": source, "quote": quote}))
+    if record and skey(r) in add_records():
+        _append("adds.jsonl", _add_record(row, row["at"]))  # a kept row comes back confirmed (issue #235)
+    elif record and by != "sync":  # sync re-derives its own joins; a hand confirm is kept (issue #243)
+        _append("edits.jsonl", _edit_record(row, "confirm", row["at"], confirmedBy=row["confirmedBy"], by=by))
     return row
 
 
@@ -416,27 +541,64 @@ def supersede(lid, quote, source, by="sync", now=None):
     return new
 
 
+def _drop_record(r, reason, at):
+    """A drops.jsonl tombstone: the row's source key and the reason, never its quote (skey holds only a hash)."""
+    return {"at": at, "skey": skey(r), "lid": r.get("lid"), "reason": reason}
+
+
+def drop_records():
+    """skey -> the latest drops.jsonl tombstone for it."""
+    return {d["skey"]: d for d in mesh._parse_lines(_p("drops.jsonl")) if isinstance(d, dict) and d.get("skey")}
+
+
+def _replay_drops(now, spare=()):
+    """rebuild: drop again every row the sources brought back whose source key has a tombstone (issue: a rebuild
+    must not undo `fleet learn drop`). spare = lids re-added from adds.jsonl, whose record is newer than the
+    tombstone (_replay_adds already skipped the older ones). -> the lids dropped again."""
+    out = []
+    km = _key_map(include_retired=False)
+    latest = {r["lid"]: r for r in items()}
+    for k, d in sorted(drop_records().items(), key=lambda kv: kv[1].get("at") or ""):
+        r = latest.get(km.get(k))
+        if not r or r["lid"] in spare:
+            continue
+        _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="dropped", dropReason=d.get("reason") or "dropped",
+                                     by="rebuild"))
+        _retire_cards(r["lid"])
+        out.append(r["lid"])
+    return out
+
+
 def drop(lid, reason, now=None):
     r = item(lid)
     _need(reason, "reason")
     if r.get("status") not in LIVE:
         raise Refused("%s is already %s" % (lid, r.get("status")))
     row = _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="dropped", dropReason=reason, by="manual"))
+    _append("drops.jsonl", _drop_record(r, reason, row["at"]))
     if stack_of(r) == "manual":
         _append("manual.jsonl", _manual_record(r, "dropped", row["at"]))
     _retire_cards(lid)
     return row
 
 
-def curate(lid, what=None, why=None, part_of=None, now=None):
-    """LEARN fills a row's what and why (and its topic's part-of edge). A new version of the row. Not kept through a
-    rebuild (Q703 b: only reviews and seen are); lessons show what/why only when verbatim from the quote (Q696)."""
+def curate(lid, what=None, why=None, part_of=None, now=None, record=True, title=None):
+    """LEARN fills a row's what and why (and its topic's part-of edge), or retitles it (title: the card prompt,
+    verbatim; the quote, and so the source key and lid, never change). A new version of the row. Kept through a
+    rebuild by source key (edits.jsonl, issue #243, title #253; record=False is the rebuild's own replay); lessons
+    show what/why only when verbatim from the quote (Q696)."""
     r = item(lid)
     if r.get("status") not in LIVE:
         raise Refused("%s is %s; only a live row can be curated" % (lid, r.get("status")))
-    if what is None and why is None and not part_of:
-        raise Refused("curate needs --what, --why or --part-of")
+    if what is None and why is None and not part_of and title is None:
+        raise Refused("curate needs --title, --what, --why or --part-of")
+    if title is not None:
+        title = " ".join(title.split())
+        if not title:
+            raise Refused("--title may not be empty")
     new = dict(r, at=_iso(_now(now)), by="curate")
+    if title is not None:
+        new["title"] = title
     if what is not None:
         new["what"] = what
     if why is not None:
@@ -445,6 +607,9 @@ def curate(lid, what=None, why=None, part_of=None, now=None):
         new["edges"] = dict(r.get("edges") or {}, **{"part-of": [part_of]})
     with _Lock():
         _append("ledger.jsonl", new)
+        if record:
+            _append("edits.jsonl", _edit_record(new, "curate", new["at"], what=what, why=why, partOf=part_of or None,
+                                                title=title))
     refresh_entities()
     return new
 
@@ -477,11 +642,12 @@ def priority_of(r, now=None):
     return p
 
 
-def bump(lid, priority, until=None, now=None):
+def bump(lid, priority, until=None, now=None, record=True):
     """LEARN or the human sets a row's serve priority: a new version of the row on the ledger (a history row, like
     confirm and drop), never an edit of cards.jsonl. Higher serves first inside the row's stack; after `until` the
     row sorts as priority 0 again. priority 0 clears it. The row's `at` and `by` stay as they were (card prompts and
-    the digest window read them); bumpedAt records when. Not kept through a rebuild (like curate). -> the new row."""
+    the digest window read them); bumpedAt records when. Kept through a rebuild by source key (edits.jsonl, issue
+    #243), the latest bump winning (priority 0 clears). -> the new row."""
     learn_or_human("bump a row's priority")
     p, u = _check_priority(priority, until)
     at = _iso(_now(now))
@@ -497,6 +663,8 @@ def bump(lid, priority, until=None, now=None):
             if u:
                 new["priorityUntil"] = u
         _append("ledger.jsonl", new)
+        if record:
+            _append("edits.jsonl", _edit_record(new, "bump", at, priority=p, priorityUntil=u))
     return new
 
 
@@ -609,6 +777,8 @@ def set_stack(lids, stack, now=None, record=True):
             _append("ledger.jsonl", new)
             if record:
                 _append("manual.jsonl", _manual_record(new, stack, now))
+                if stack == "auto":
+                    _append("adds.jsonl", _add_record(new, now))  # manual.jsonl replays only manual rows (#235)
             out.append(new)
     return out
 
@@ -715,6 +885,211 @@ def _replay_manual(now):
     return res
 
 
+# adds.jsonl is the record of auto rows added by hand (`fleet learn add` without --manual, DECIDE's learn this, a row
+# moved from the manual stack to auto), kept by rebuild (issue #235): no source re-derives a route-done, route-auth-fix
+# or similar row, so before this a rebuild wiped every one. Replayed after sync and before the manual stack; a row the
+# sources brought back (same skey, or a source the sources key by type:ref) is not added twice, and a drop tombstone
+# newer than the record wins.
+
+ADD_SPEC = MANUAL_SPEC + ("priority", "priorityUntil", "confirmedBy", "by")
+
+
+def _add_record(r, at):
+    spec = {k: r.get(k) for k in ADD_SPEC if r.get(k) not in (None, "", [], {}, 0)}
+    return {"at": at, "skey": skey(r), "row": spec}
+
+
+def add_records():
+    """skey -> the latest adds.jsonl record for it."""
+    out = {}
+    for rec in mesh._parse_lines(_p("adds.jsonl")):
+        if isinstance(rec, dict) and rec.get("skey") and isinstance(rec.get("row"), dict):
+            out[rec["skey"]] = rec
+    return out
+
+
+def _replay_adds(now, synced):
+    """rebuild: re-add the kept auto rows the sources did not bring back. synced = the (type, ref) pairs sync just
+    derived (goal and decisions-log rows dedupe by source, not quote). -> {"added": [...], "skipped": n}."""
+    res = {"added": [], "skipped": 0}
+    km = _key_map(include_retired=False)
+    drops = drop_records()
+    for k, rec in sorted(add_records().items(), key=lambda kv: kv[1].get("at") or ""):
+        spec = dict(rec["row"])
+        src = spec.get("source") or {}
+        d = drops.get(k)
+        if k in km or (str(src.get("type")), str(src.get("ref"))) in synced or (d and (d.get("at") or "") >= (rec.get("at") or "")):
+            res["skipped"] += 1
+            continue
+        at = _parse_ts(rec.get("at")) or now
+        conf = spec.pop("confirmedBy", None)
+        try:
+            r = add_item(spec.pop("kind", None), spec.pop("origin", None), spec.pop("quote", None),
+                         spec.pop("source", None), by=spec.pop("by", None) or "manual", now=at, record=False,
+                         priority=spec.pop("priority", 0) or 0, priority_until=spec.pop("priorityUntil", None),
+                         **{x: spec[x] for x in spec if x in MANUAL_SPEC})
+        except (Refused, TypeError):
+            res["skipped"] += 1
+            continue
+        if conf and r.get("status") == "confirmed":
+            r = _append("ledger.jsonl", dict(r, confirmedBy=conf))
+        res["added"].append(r["lid"])
+        km[k] = r["lid"]
+    return res
+
+
+# sourced.jsonl keeps every event LEARN turned into a row through its own source poll, and edits.jsonl every curate,
+# bump and hand confirm, both kept by rebuild (issue #243). A feed serves a bounded window (the github events API:
+# 300 events, about a day on a busy repo), and a full poll starts from empty cursors (github primes and emits
+# nothing), so before this a rebuild lost every source row and every edit. Kept events go back through
+# add_learn_item with today's config and filters (fleet_learn_sources.recheck); edits re-apply by source key after
+# the drops, oldest first, so the latest wins.
+
+def sourced_records():
+    """eid -> the sourced.jsonl record for it ({at, eid, event})."""
+    out = {}
+    for rec in mesh._parse_lines(_p("sourced.jsonl")):
+        if isinstance(rec, dict) and rec.get("eid") and isinstance(rec.get("event"), dict):
+            out.setdefault(str(rec["eid"]), rec)
+    return out
+
+
+def _edit_record(r, op, at, **f):
+    rec = {"at": at, "skey": skey(r), "op": op}
+    rec.update({k: v for k, v in f.items() if v is not None})
+    return rec
+
+
+def edit_records():
+    """edits.jsonl records, oldest first."""
+    recs = [x for x in mesh._parse_lines(_p("edits.jsonl")) if isinstance(x, dict) and x.get("skey") and x.get("op")]
+    return sorted(recs, key=lambda x: x.get("at") or "")
+
+
+def _replay_edits(now):
+    """rebuild: re-apply every kept curate, bump and hand confirm to the live row with the same source key, oldest
+    first (the latest wins). A row that is gone, dropped or already in that state is skipped. -> {applied, skipped}."""
+    res = {"applied": 0, "skipped": 0}
+    km = _key_map(include_retired=False)
+    for rec in edit_records():
+        lid, op = km.get(rec["skey"]), rec.get("op")
+        at = _parse_ts(rec.get("at")) or now
+        try:
+            if not lid:
+                raise Refused("no live row")
+            if op == "curate":
+                curate(lid, what=rec.get("what"), why=rec.get("why"), part_of=rec.get("partOf"), now=at, record=False,
+                       title=rec.get("title"))
+            elif op == "bump":
+                bump(lid, rec.get("priority") or 0, rec.get("priorityUntil"), now=at, record=False)
+            elif op == "confirm":
+                c = rec.get("confirmedBy") or {}
+                confirm(lid, c.get("source") or {}, c.get("quote"), by=rec.get("by") or "manual", now=at,
+                        record=False)
+            else:
+                raise Refused("unknown op")
+        except (Refused, TypeError, ValueError):
+            res["skipped"] += 1
+            continue
+        res["applied"] += 1
+    return res
+
+
+def _event_of(r):
+    """The event a source row was made from, rebuilt from its first ledger version (keep_adds backfill)."""
+    s = r.get("source") or {}
+    fields = {}
+    if r.get("edges"):
+        fields["edges"] = r["edges"]
+    if s.get("sourceKind") == "whosaid" and r.get("topic"):
+        fields["topic"] = r["topic"]
+    return {"eid": str(s.get("ref")), "source": s.get("source") or "", "sourceKind": s.get("sourceKind") or "",
+            "at": r.get("at") or "", "type": {"closed": "closed", "doc": "page"}.get(r.get("kind"), "change"),
+            "ref": s.get("itemRef") or "", "url": s.get("url") or "", "title": r.get("title") or "",
+            "quote": r.get("quote") or "", "tags": list(r.get("tags") or []), "fields": fields}
+
+
+def _history_edits(hist, adds):
+    """The curate, bump and hand-confirm records one row's ledger history holds (keep_adds backfill), in the shape
+    curate(), bump() and confirm() record them. Each is told apart by what it changed, not by `by` or `at`: a bump
+    keeps both, and two edits can share a second. A confirm on a row adds.jsonl keeps (adds) is left to it."""
+    out, prev = [], None
+    for h in hist:
+        if prev is not None:
+            ch = lambda k: h.get(k) != prev.get(k)  # noqa: E731
+            po, pp = (h.get("edges") or {}).get("part-of"), (prev.get("edges") or {}).get("part-of")
+            if h.get("by") == "curate" and (ch("what") or ch("why") or ch("title") or po != pp):
+                out.append(_edit_record(h, "curate", h.get("at"), what=h.get("what") if ch("what") else None,
+                                        why=h.get("why") if ch("why") else None,
+                                        partOf=po[0] if po and po != pp else None,
+                                        title=h.get("title") if ch("title") else None))
+            if ch("bumpedAt") or ch("priority") or ch("priorityUntil"):
+                out.append(_edit_record(h, "bump", h.get("bumpedAt") or h.get("at"),
+                                        priority=int(h.get("priority") or 0), priorityUntil=h.get("priorityUntil")))
+            if (prev.get("status") == "heard" and h.get("status") == "confirmed" and h.get("by") != "sync"
+                    and h.get("confirmedBy") and skey(h) not in adds):
+                out.append(_edit_record(h, "confirm", h.get("at"), confirmedBy=h["confirmedBy"], by=h.get("by")))
+        prev = h
+    return out
+
+
+def keep_adds(dry_run=False):
+    """Backfill the kept files from the ledger, so the first rebuild after an upgrade loses nothing. adds.jsonl (issue
+    #235): every live auto row whose first version was not made by sync, a source or a rebuild, and whose skey has no
+    record yet. sourced.jsonl (issue #243): every live row LEARN polled from a source, as the event it came from.
+    edits.jsonl (issue #243): every curate, bump and hand confirm in a live row's history. Idempotent. LEARN or the
+    human. -> {"kept": n, "written": n, "lids": [...], "sourced": {kept, written}, "edits": {kept, written}}."""
+    learn_or_human("backfill the kept adds")
+    out = {"kept": 0, "written": 0, "lids": [], "sourced": {"kept": 0, "written": 0},
+           "edits": {"kept": 0, "written": 0}}
+    with _Lock():
+        first, latest, hist = {}, {}, {}
+        for r in _rows():
+            first.setdefault(r["lid"], r)
+            latest[r["lid"]] = r
+            hist.setdefault(r["lid"], []).append(r)
+        have = add_records()
+        for lid in sorted(latest, key=_idnum):
+            r = latest[lid]
+            if r.get("status") not in LIVE or stack_of(r) != "auto" or r.get("retired"):
+                continue
+            if first[lid].get("by") in ("sync", "source", "watch", "rebuild"):
+                continue
+            out["kept"] += 1
+            k = skey(r)
+            if k in have:
+                continue
+            out["lids"].append(lid)
+            if not dry_run:
+                _append("adds.jsonl", _add_record(dict(r, by=first[lid].get("by")), first[lid].get("at")))
+                out["written"] += 1
+            have[k] = True  # a confirm on it rides in adds.jsonl, not edits.jsonl (a dry run counts the same)
+        have_src = sourced_records()
+        have_ed = {json.dumps(x, sort_keys=True) for x in edit_records()}
+        for lid in sorted(latest, key=_idnum):
+            r, f = latest[lid], first[lid]
+            if r.get("status") not in LIVE:
+                continue
+            src = f.get("source") or {}
+            if f.get("by") == "source" and src.get("type") == "watch" and src.get("ref"):
+                out["sourced"]["kept"] += 1
+                if str(src["ref"]) not in have_src:
+                    if not dry_run:
+                        _append("sourced.jsonl", {"at": f.get("at"), "eid": str(src["ref"]), "event": _event_of(f)})
+                    have_src[str(src["ref"])] = True
+                    out["sourced"]["written"] += 1
+            for rec in _history_edits(hist[lid], have):
+                out["edits"]["kept"] += 1
+                key = json.dumps(rec, sort_keys=True)
+                if key in have_ed:
+                    continue
+                if not dry_run:
+                    _append("edits.jsonl", rec)
+                have_ed.add(key)
+                out["edits"]["written"] += 1
+    return out
+
+
 def parse_source(text):
     """CLI form TYPE:REF (a bare REF becomes manual:REF)."""
     _need(text, "source")
@@ -736,7 +1111,7 @@ def _norm(text):
 # tooling installs) and rows whose quote answers nothing on its own are skipped by default. Override per line with
 # "learn: teach" / "learn: skip" in the quote or done line, or per lane with {"learn": "teach"|"skip"} in its goal.
 
-DESKS = ("ROUTE", "DECIDE", "WATCH", "LEARN", "AUTH", "BROWSE", "OUTBOX", "DECISIONS", "ORCHESTRATOR")
+DESKS = ("ROUTE", "DECIDE", "WATCH", "LEARN", "AUTH", "BROWSE", "LISTEN", "OUTBOX", "DECISIONS", "ORCHESTRATOR")
 FILTERED_SOURCES = ("decisions-log", "goal", "route-done")  # manual, decide-learn-this and watch rows are not filtered
 _NOT_TICKETS = {"UTF", "ISO", "SHA", "RFC", "HTTP", "TLS", "AES", "IPV", "GPT", "PEP", "CVE"}
 _TICKET_RE = re.compile(r"\bAB#\d+\b|\b[A-Z][A-Z0-9]{1,9}-\d+\b")
@@ -795,6 +1170,43 @@ def _with_option_text(did, verbatim, calls):
     return mesh.answer_with_text(row, verbatim) if row else verbatim
 
 
+_PICK_RE = re.compile(r"^\s*(?:Q?(\d+)\s*-?\s*)?\(?([a-h])\)?(?:\s*[:,.)]|\s*$|(?<=\d[a-h])\s)", re.I)
+
+
+_INLINE_OPT_RE = re.compile(r"\(([a-h])(?:,\s*rec)?\)\s*(.+?)(?=[;/]?\s*\([a-h](?:,\s*rec)?\)\s|\n|$)", re.S)
+
+
+def inline_options(question):
+    """Options written into a desk question ("(a, rec) kill both; (b) keep them") as [{letter, text}], for a call
+    that stored none; the first run of letters from a only."""
+    out = []
+    for m in _INLINE_OPT_RE.finditer(" ".join((question or "").split())):
+        if m.group(1) != chr(ord("a") + len(out)):
+            break
+        out.append({"letter": m.group(1), "text": m.group(2).strip(" ;,.")})
+    return out
+
+
+def picked_option(did, verbatim, calls):
+    """The option an answer picked, as "<letter>: <text>" from the call's stored options, or "" (issue #253).
+    A pick is a leading letter with this call's number ("357a but be careful", "13-a"), or one followed by ":",
+    ")" or "," ("a: accept as written"); a leading "a falling back ..." is read as prose, never as a pick. ""
+    when the answer already carries that option's text, or the call has no such option."""
+    m = _PICK_RE.match(verbatim or "")
+    if not m or (m.group(1) and str(did).upper().lstrip("Q") != m.group(1)):
+        return ""
+    if calls[0] is None:
+        calls[0] = mesh.decisions()
+    row = mesh._find_row(calls[0], did)
+    letter = m.group(2).lower()
+    o = next((o for o in mesh.option_list(row) if o["letter"] == letter), None) if row else None
+    if o is None and row:
+        o = next((o for o in inline_options(row.get("question")) if o["letter"] == letter), None)
+    if not o or _norm(o["text"]) in _norm(verbatim):
+        return ""
+    return "%s: %s" % (o["letter"], o["text"])
+
+
 def _plumbing_lane(name):
     if not name:
         return False
@@ -845,6 +1257,47 @@ def question_title(question, lane=None):
         s = s[:1].upper() + s[1:]
         if 12 <= len(s) <= 160 and not (lane and lane in s):
             return s
+    return ""
+
+
+_INLINE_OPTS_RE = re.compile(r"\s*\(a(?:,\s*rec)?\)\s.*$", re.S)  # "(a, rec) do X; (b) do Y" options in the question
+TITLE_MAX = 200
+GENERIC_Q_WORDS = 6
+
+
+def _fit(subject, tail):
+    """subject + tail in TITLE_MAX characters, the subject cut at a word if it must be."""
+    room = TITLE_MAX - len(tail)
+    if len(subject) > room:
+        subject = subject[:max(room - 1, 0)].rsplit(" ", 1)[0].rstrip(" ,;:.") + "\u2026"
+    return subject + tail
+
+
+def decision_title(question, lane=None):
+    """The card prompt for a decisions-log row, from the whole desk item (issue #253), never just its first "?"
+    sentence: question_title() cut "Widget export, header rule. Accept, edit, drop or split?" down to "Accept,
+    edit, drop or split?" and gave "" when no short "?" sentence was left. Reads the first paragraph with inline
+    "(a, rec) ..." options cut, then takes the first that fits TITLE_MAX and does not name the lane: the whole
+    paragraph when it is the question; the first "?" sentence with its "label:" kept, led by the sentence before it
+    when it is generic (GENERIC_Q_WORDS or fewer words, no ticket or PR); the subject sentence asked about. ""
+    only for an empty question."""
+    para = re.split(r"\n\s*\n", (question or "").strip())[0]
+    q = _INLINE_OPTS_RE.sub("", " ".join(para.split())).strip()
+    if not q:
+        return ""
+    sents = [x for x in re.split(r"(?<=[.?!])\s+", q) if x]
+    qi = next((i for i, x in enumerate(sents) if x.endswith("?")), None)
+    cands = [q] if q.endswith("?") and len(q) <= TITLE_MAX else []
+    if qi is not None:
+        ask = sents[qi]
+        if qi and len(ask.split()) <= GENERIC_Q_WORDS and not subjects(ask):
+            cands.append(_fit(sents[qi - 1].rstrip(" .:;"), ": %s%s" % (ask[:1].lower(), ask[1:])))
+        cands.append(_fit(ask[:-1].rstrip(), "?"))
+        cands.append(question_title(q, lane=lane))
+    cands.append(_fit(sents[0].rstrip(" .:;?"), ": what was decided?"))
+    for t in cands:
+        if t and not (lane and lane in t):
+            return t
     return ""
 
 
@@ -990,7 +1443,7 @@ def _sync_decisions(res, now):
         subj = subjects(q + " " + v)
         old = have.get(("decisions-log", did))
         if old is None:
-            row = add_item("decision", "fleet", v, src, title=question_title(q, lane=asker), links=links,
+            row = add_item("decision", "fleet", v, src, title=decision_title(q, lane=asker), links=links,
                            topic=subj[0] if subj else (asker or did), by="sync", now=now)
             res["added"].append(row["lid"])
         elif old.get("status") in LIVE and old.get("quote") != v:
@@ -1002,6 +1455,10 @@ def _sync_decisions(res, now):
             continue
         if not answer_bearing(r["verbatim"]):
             _skip(res, "answerless", ref, "bare heard line")
+            continue
+        why = fleet_call_lines.verdict(r["verbatim"])
+        if why:  # a fixed label and the ref only: the call line itself goes into no log
+            _skip(res, why, ref, "call line: %s" % why)
             continue
         if relevance(r["verbatim"])[0] == "skip":
             _skip(res, "plumbing", ref, relevance(r["verbatim"])[1])
@@ -1040,6 +1497,8 @@ def add_learn_item(event, now=None, by="watch"):
         return None
     t = str(event.get("type") or "")
     call = event.get("sourceKind") == "whosaid"
+    if call and not fleet_call_lines.is_decision(event.get("quote")):
+        return None  # filler or personal talk (lib/fleet_call_lines.py); events written before the fix stay out too
     if call:
         q = _norm(event.get("quote"))
         if any(_norm(r.get("quote")) == q for r in items()):
@@ -1073,10 +1532,27 @@ def _sync_sources(res, now, source_events=None):
         except (OSError, ValueError) as e:
             res["sources"] = {"error": "config: %s" % e}
             return
-    for ev in source_events.get("events") or []:
-        row = add_learn_item(ev, now=now, by="source")
+    events = list(source_events.get("events") or [])
+    at_of, extra = {}, set()
+    if source_events.get("kept") is not None:  # a rebuild: the events the feeds no longer serve (issue #243)
+        polled = {str(e.get("eid")) for e in events if isinstance(e, dict)}
+        recs = sorted(source_events["kept"], key=lambda x: x.get("at") or "")
+        ok, gone = mod.recheck([x["event"] for x in recs if str(x.get("eid")) not in polled])
+        at_of = {str(x["eid"]): x.get("at") for x in recs}  # a row keeps the time it was first polled
+        res["keptSourced"] = {"replayed": 0, "dropped": gone}
+        extra = {str(e.get("eid")) for e in ok}
+        events += ok
+    have = sourced_records()
+    for ev in events:
+        eid = str(ev.get("eid")) if isinstance(ev, dict) else ""
+        row = add_learn_item(ev, now=_parse_ts(at_of.get(eid) or "") or now, by="source")
         if row:
             res["added"].append(row["lid"])
+            if at_of and eid in extra:
+                res["keptSourced"]["replayed"] += 1
+            if eid not in have:  # LEARN polled this one itself: keep it for the next rebuild (issue #243)
+                _append("sourced.jsonl", {"at": row["at"], "eid": eid, "event": ev})
+                have[eid] = True
     res["sources"] = {"polled": source_events.get("sources") or [], "secretDropped":
                       source_events.get("secretDropped", 0), "dropped": source_events.get("dropped") or {},
                       "drainCapped": source_events.get("drainCapped") or [],
@@ -1254,6 +1730,10 @@ def teachable(r):
         return "teach", "manual"
     if _curated(r):
         return "teach", "curated"
+    if s.get("kind") == "decided-on-call" or s.get("sourceKind") == "whosaid":
+        why = fleet_call_lines.verdict(r.get("quote"))
+        if why:
+            return "skip", "call line: %s" % why
     if s.get("type") not in FILTERED_SOURCES:
         return "teach", "unfiltered source"
     if s.get("kind") == "decided-on-call":
@@ -1315,6 +1795,16 @@ def _choice_opts(r, pool):
     return opts
 
 
+def recall_answer(r, calls):
+    """A recall card's answer: the row's quote, plus the option it picked when that is a decisions-log answer that
+    names its pick by letter only ("357a but be careful" -> "357a but be careful  [picked a: kill both]"), so the
+    answer side says what was decided while the prompt never does (issue #253). The quote, and so the row's key,
+    is unchanged."""
+    src = r.get("source") or {}
+    pick = picked_option(src.get("ref"), r["quote"], calls) if src.get("type") == "decisions-log" else ""
+    return "%s  [picked %s]" % (r["quote"], pick) if pick else r["quote"]
+
+
 def make_cards(now=None, formats=None):
     """Cards for confirmed rows that lack them, in `formats` (default learn.json cardFormats, else recall,
     source, choice). choice needs 3 or more other rows on the same topic; explain needs the row's `what`, apply
@@ -1337,6 +1827,7 @@ def make_cards(now=None, formats=None):
             pools[r["lid"]] = sorted({o["quote"] for o in rows if o["lid"] != r["lid"] and o.get("quote")
                                       and _norm(o["quote"]) != _norm(r["quote"]) and same_topic(r, o)})
         changed = False
+        calls = [None]  # decisions.jsonl rows, read once on the first picked option (#253)
         for c in cs:
             r = by_lid.get(c.get("lid"))
             if c.get("retired") or r is None or r.get("status") != "confirmed":
@@ -1348,6 +1839,11 @@ def make_cards(now=None, formats=None):
             if c.get("stack", "auto") != stack_of(r):
                 c["stack"] = stack_of(r)
                 changed = True
+            if c.get("format") == "recall":
+                ans = recall_answer(r, calls)
+                if c.get("answer") != ans:
+                    c["answer"] = ans
+                    changed = True
             want = _card_prompt_for(c.get("format"), r, c.get("genPrompt"))
             if want and c.get("prompt") != want:
                 c["prompt"] = want
@@ -1370,7 +1866,7 @@ def make_cards(now=None, formats=None):
             grounding = {"quote": r["quote"], "source": src}
             sched = {"due": _iso(now), "fixedStep": 0, "reps": 0, "lapses": 0, "lastReview": None}
             others = pools.get(r["lid"]) or []
-            specs = [("recall", None, r["quote"]), ("source", None, r["quote"])]
+            specs = [("recall", None, recall_answer(r, calls)), ("source", None, r["quote"])]
             if r.get("what"):
                 specs.append(("explain", None, r["what"]))
             if r.get("why"):
@@ -1380,7 +1876,9 @@ def make_cards(now=None, formats=None):
             for fmt, opts, answer in specs:
                 if fmt not in formats or (r["lid"], fmt) in have:
                     continue
-                c = {"cid": _next_id("C", cs + new, "cid"), "lid": r["lid"], "skey": skey(r), "format": fmt,
+                c = {"cid": _assign_id("cid", "%s/%s" % (skey(r), fmt), {x.get("cid") for x in cs + new},
+                                       _max_id("C", cs + new, "cid"), now),
+                     "lid": r["lid"], "skey": skey(r), "format": fmt,
                      "origin": r["origin"], "stack": stack_of(r),
                      "prompt": _card_prompt_for(fmt, r, gen.get(r["lid"])), "answer": answer,
                      "grounding": grounding, "sched": dict(sched)}
@@ -1534,7 +2032,8 @@ def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail
 def _resolve(rows, keyfield="skey"):
     """The record keeps the lid and cid it was written with; after a rebuild those ids may name other rows. A row
     that carries a key resolves through it to the current lid (and cid by ckey); one whose key is gone is an
-    orphan (lid None). Rows with no key (written before keys) keep their ids."""
+    orphan (lid None). Rows with no key (written before keys) keep their ids, unless `fleet learn reattach-review`
+    gave them a key or marked them unrecoverable (lid None), issue #252."""
     km = _key_map()
     cm = {}
     for c in _cards():
@@ -1543,7 +2042,11 @@ def _resolve(rows, keyfield="skey"):
     out = []
     for rv in rows:
         k = rv.get(keyfield)
-        if k:
+        if rv.get("unrecoverable"):  # issue #252: a keyless row whose row could not be found names no row
+            rv = dict(rv, lid=None)
+            if "cid" in rv:
+                rv["cid"] = None
+        elif k:
             rv = dict(rv, lid=km.get(k))
             if "cid" in rv:
                 rv["cid"] = cm.get(rv.get("ckey") or "") if rv["lid"] else None
@@ -1555,6 +2058,55 @@ def reviews(lid=None, include_orphans=False):
     """reviews.jsonl rows (the record), oldest first, with lid/cid resolved by source key (see _resolve)."""
     out = _resolve(mesh._parse_lines(_p("reviews.jsonl")))
     return [r for r in out if (include_orphans or r.get("lid")) and (lid is None or r.get("lid") == lid)]
+
+
+SKEY_RE = re.compile(r"^[^:\s]+:.+#[0-9a-f]{8}$")
+
+
+def reattach_review(cid, at, key=None, unrecoverable=False, reason="", now=None):
+    """Give keyless reviews.jsonl rows (written before source keys) the source key of the row they were about, so
+    they re-attach by key like every newer review, or mark them unrecoverable so they stop naming whatever row now
+    holds their old lid (issue #252). Matches rows with no skey whose stored cid and `at` equal cid and at. The old
+    ids stay on the row as lidWas/cidWas; the previous file is copied to reviews.jsonl.pre-reattach-<stamp>.
+    LEARN or the human only. -> the rewritten rows."""
+    learn_or_human("re-attach a review")
+    if bool(key) == bool(unrecoverable):
+        raise Refused("give --skey KEY or --unrecoverable (one of them)")
+    if key and not SKEY_RE.match(key):
+        raise Refused("bad source key %r (want TYPE:REF#<8 hex>, as `fleet learn show --json` prints)" % key)
+    if unrecoverable and not str(reason or "").strip():
+        raise Refused("--unrecoverable needs --reason (why the row cannot be found)")
+    stamp = _iso(_now(now))
+    with _Lock():
+        p = _p("reviews.jsonl")
+        if not os.path.exists(p):
+            raise Refused("no reviews.jsonl")
+        with open(p) as f:
+            text = f.read()
+        lines, hit = text.splitlines(), []
+        for n, ln in enumerate(lines):
+            try:
+                rv = json.loads(ln)
+            except ValueError:
+                continue
+            if rv.get("skey") or rv.get("unrecoverable") or rv.get("cid") != cid or rv.get("at") != at:
+                continue
+            rv = dict(rv, lidWas=rv.get("lid"), cidWas=rv.get("cid"), reattachedAt=stamp)
+            if key:
+                rv.update(skey=key, ckey="%s/%s" % (key, rv.get("format")))
+            else:
+                rv.update(unrecoverable=True, unrecoverableReason=reason, lid=None, cid=None)
+            lines[n] = json.dumps(rv, sort_keys=True)
+            hit.append(rv)
+        if not hit:
+            raise Refused("no keyless review with cid %s at %s" % (cid, at))
+        bak = _guard(_p("reviews.jsonl.pre-reattach-%s" % stamp.replace(":", "")))
+        if not os.path.exists(bak):
+            with open(bak, "w") as f:
+                f.write(text)
+        _write("reviews.jsonl", "".join(x + "\n" for x in lines))
+    write_proof()
+    return hit
 
 
 # ---------------------------------------------------------------- seen (the lesson half of the tuple, Q695)
@@ -1812,15 +2364,23 @@ def children(eid):
 # ---------------------------------------------------------------- rebuild from sources (Q694)
 
 DERIVED_FILES = ("ledger.jsonl", "cards.jsonl", "entities.jsonl", "proof.json", "cursors.json")
-KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl")  # Q703 (b) the human's results; Q78 their manual cards
+KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl", "drops.jsonl", "adds.jsonl", "sourced.jsonl",
+              "edits.jsonl", "ids.jsonl")  # Q703 (b) the human's
+# results; Q78 their manual cards; drops.jsonl the tombstones of `fleet learn drop`, so a rebuild does not bring a
+# dropped row back; adds.jsonl the auto rows added by hand, which no source re-derives (issue #235)
 
 
 def rebuild(now=None, source_events=None):
     """Regenerate every derived LEARN file from the sources: the decisions log, WATCH events, achieved goal files
     and the configured sources (sources.json, Q702). Keeps only the human's own results (reviews.jsonl,
-    seen.jsonl, Q703 b), which re-attach by source key, and the human's manual cards (manual.jsonl, Q78): manual rows
-    the sources bring back are re-marked manual, the others are re-added from the record; card schedules are restored by replaying the reviews through
-    the scheduler. Sources are polled into memory first, so a failing source aborts with the old state intact. The
+    seen.jsonl, Q703 b), which re-attach by source key, the drop tombstones (drops.jsonl: a dropped row the sources
+    bring back is dropped again), the auto rows added by hand (adds.jsonl, issue #235: re-added unless the sources
+    brought them back or a newer drop tombstone wins), and the human's manual cards (manual.jsonl, Q78): manual rows
+    the sources bring back are re-marked manual, the others are re-added from the record; the events LEARN polled
+    from its sources (sourced.jsonl, issue #243: replayed when the full poll no longer returns them, if their source
+    is still configured and no drop filter now matches) and the curate, bump and hand-confirm edits (edits.jsonl,
+    re-applied by source key after the drops, latest wins). Card schedules are restored by replaying the reviews
+    through the scheduler. Sources are polled into memory first, so a failing source aborts with the old state intact. The
     old derived files move to learn/rebuild-prev/. LEARN or the human only."""
     learn_or_human("rebuild LEARN state")
     now = _now(now)
@@ -1829,6 +2389,13 @@ def rebuild(now=None, source_events=None):
     sched_fn = scheduler()
     prev = os.path.join(learn_dir(), "rebuild-prev")
     with _Lock():
+        have = drop_records()  # drops made before drops.jsonl existed: tombstone them from the old ledger first
+        for r in items(status="dropped"):
+            if r.get("status") == "dropped" and skey(r) not in have:
+                _append("drops.jsonl", _drop_record(r, r.get("dropReason") or "dropped", r.get("at")))
+        seeded = _seed_ids(now)  # issue #252: surviving rows and cards keep their ids
+        before = {skey(r): r["lid"] for r in items(include_retired=True)}
+        before_c = {"%s/%s" % (c["skey"], c.get("format")): c["cid"] for c in _cards() if c.get("skey")}
         os.makedirs(_guard(prev), exist_ok=True)
         for f in DERIVED_FILES:
             if os.path.exists(_p(f)):
@@ -1836,11 +2403,17 @@ def rebuild(now=None, source_events=None):
             elif os.path.exists(os.path.join(prev, f)):
                 os.remove(_guard(os.path.join(prev, f)))
     res = {"added": [], "superseded": [], "confirmed": [], "cards": []}
+    source_events = dict(source_events or {}, kept=list(sourced_records().values()))
     sres = sync(now, source_events=source_events)
-    for k in ("added", "superseded", "confirmed", "decisionsLog", "watchEvents", "sources", "skipped", "folded"):
+    for k in ("added", "superseded", "confirmed", "decisionsLog", "watchEvents", "sources", "skipped", "folded",
+              "keptSourced"):
         if k in sres:
             res[k] = sres[k]
+    synced = {(str((r.get("source") or {}).get("type")), str((r.get("source") or {}).get("ref"))) for r in items()}
+    res["adds"] = _replay_adds(now, synced)
     res["manual"] = _replay_manual(now)
+    res["redropped"] = _replay_drops(now, spare=set(res["adds"]["added"]))
+    res["edits"] = _replay_edits(now)
     make_cards(now)
     orphan_reviews = 0
     with _Lock():
@@ -1858,8 +2431,21 @@ def rebuild(now=None, source_events=None):
     res["counts"] = {"rows": len(items()), "cards": len([c for c in _cards() if not c.get("retired")]),
                      "entities": len(entities()), "reviews": len(reviews()), "seen": len(seen_rows()),
                      "manual": len([r for r in items() if stack_of(r) == "manual"]),
+                     "keptAdds": len(res["adds"]["added"]),
+                     "keptSourced": (res.get("keptSourced") or {}).get("replayed", 0),
+                     "keptEdits": res["edits"]["applied"],
                      "orphanedReviews": orphan_reviews,
                      "orphanedSeen": len([r for r in seen_rows(include_orphans=True) if not r.get("lid")])}
+    after = {skey(r): r["lid"] for r in items(include_retired=True)}
+    after_c = {"%s/%s" % (c["skey"], c.get("format")): c["cid"] for c in _cards() if c.get("skey")}
+    res["ids"] = {"seeded": seeded,
+                  "kept": sum(1 for k, v in after.items() if before.get(k) == v),
+                  "moved": sorted(([before[k], v] for k, v in after.items() if k in before and before[k] != v),
+                                  key=lambda p: _idnum(p[0])),
+                  "new": sorted((v for k, v in after.items() if k not in before), key=_idnum),
+                  "gone": sorted((v for k, v in before.items() if k not in after), key=_idnum),
+                  "cardsKept": sum(1 for k, v in after_c.items() if before_c.get(k) == v),
+                  "cardsMoved": sum(1 for k, v in after_c.items() if k in before_c and before_c[k] != v)}
     res["prev"] = prev
     return res
 
@@ -2128,6 +2714,19 @@ def _parser():
     cf.add_argument("lid")
     cf.add_argument("--source", required=True)
     cf.add_argument("--quote", required=True)
+    ra = sp.add_parser("reattach-review")  # issue #252
+    ra.add_argument("--cid", required=True)
+    ra.add_argument("--at", required=True)
+    ra.add_argument("--skey")
+    ra.add_argument("--unrecoverable", action="store_true")
+    ra.add_argument("--reason", default="")
+    ra.add_argument("--json", action="store_true")
+    ip = sp.add_parser("ids")  # issue #252
+    ip.add_argument("--reserve", nargs="+", default=[])
+    ip.add_argument("--json", action="store_true")
+    ka = sp.add_parser("keep-adds")  # issue #235
+    ka.add_argument("--dry-run", action="store_true")
+    ka.add_argument("--json", action="store_true")
     dr = sp.add_parser("drop")
     dr.add_argument("lid")
     dr.add_argument("--reason", required=True)
@@ -2185,6 +2784,7 @@ def _parser():
     cu.add_argument("--what")
     cu.add_argument("--why")
     cu.add_argument("--part-of", dest="part_of")
+    cu.add_argument("--title")
     en = sp.add_parser("entity")
     en.add_argument("action", choices=("list", "tree"))
     en.add_argument("root", nargs="?")
@@ -2234,7 +2834,7 @@ def main(argv=None):
             subj = subjects(args.quote)
             r = add_item(args.kind, args.origin, args.quote, src, title=args.title, what=args.what, why=args.why,
                          status=args.status, tags=args.tag, stack="manual" if args.manual else "auto",
-                         priority=args.priority,
+                         priority=args.priority, keep=True,
                          topic=args.topic or (subj[0] if subj and src.get("type") in FILTERED_SOURCES else None))
             make_cards()
             print("OK added %s (%s, %s%s)" % (r["lid"], r["origin"], r["status"], ", manual" if args.manual else ""))
@@ -2302,6 +2902,41 @@ def main(argv=None):
             confirm(args.lid, parse_source(args.source), args.quote)
             make_cards()
             print("OK confirmed %s (heard -> confirmed, source %s)" % (args.lid, args.source))
+        elif args.cmd == "reattach-review":
+            hit = reattach_review(args.cid, args.at, key=args.skey, unrecoverable=args.unrecoverable,
+                                  reason=args.reason)
+            if args.json:
+                print(json.dumps(hit, sort_keys=True))
+            for rv in hit:
+                if not args.json:
+                    print("OK review %s@%s (was %s): %s" % (args.cid, args.at, rv.get("lidWas"),
+                          "unrecoverable" if rv.get("unrecoverable") else "key %s -> %s" % (
+                              rv["skey"], _key_map().get(rv["skey"]) or "no live row (orphan until it returns)")))
+        elif args.cmd == "ids":
+            if args.reserve:
+                for rec in reserve_ids(args.reserve):
+                    if not args.json:
+                        print("OK reserved up to %s" % rec["id"])
+            res = ids_summary()
+            if args.json:
+                print(json.dumps(res, sort_keys=True))
+            else:
+                for k in ID_KINDS:
+                    print("%s: %d key(s), %d id(s), high-water %s%d" % (k, res[k]["keys"], res[k]["ids"],
+                                                                     ID_KINDS[k], res[k]["highWater"]))
+        elif args.cmd == "keep-adds":
+            res = keep_adds(dry_run=args.dry_run)
+            if args.json:
+                print(json.dumps(res, sort_keys=True))
+            else:
+                verb = "would write" if args.dry_run else "wrote"
+                print("OK %d live row(s) added by hand; %s %d to adds.jsonl%s" % (
+                    res["kept"], verb, len(res["lids"]) if args.dry_run else res["written"],
+                    " (dry run)" if args.dry_run else ""))
+                print("OK %d live row(s) polled from a source; %s %d to sourced.jsonl" % (
+                    res["sourced"]["kept"], verb, res["sourced"]["written"]))
+                print("OK %d curate/bump/confirm edit(s) on live rows; %s %d to edits.jsonl" % (
+                    res["edits"]["kept"], verb, res["edits"]["written"]))
         elif args.cmd == "drop":
             drop(args.lid, args.reason)
             print("OK dropped %s" % args.lid)
@@ -2419,7 +3054,9 @@ def main(argv=None):
         elif args.cmd == "brief":
             les.brief(args.for_, max_rows=args.max, as_json=args.json)
         elif args.cmd == "curate":
-            curate(args.lid, what=args.what, why=args.why, part_of=args.part_of)
+            curate(args.lid, what=args.what, why=args.why, part_of=args.part_of, title=args.title)
+            if args.title is not None:
+                make_cards()  # live cards take the new prompt in place (cid and schedule kept)
             print("OK curated %s" % args.lid)
         elif args.cmd == "entity":
             if args.action == "list":
@@ -2448,6 +3085,9 @@ def main(argv=None):
                       " %d seen; previous files in %s" % (c["rows"], c["cards"], c["entities"], c["reviews"],
                                                           c["seen"], c["orphanedReviews"], c["orphanedSeen"],
                                                           res["prev"]))
+                i = res["ids"]
+                print("OK ids: %d row(s) kept their lid, %d moved, %d new, %d gone; %d card(s) kept their cid, %d moved"
+                      % (i["kept"], len(i["moved"]), len(i["new"]), len(i["gone"]), i["cardsKept"], i["cardsMoved"]))
         elif args.cmd == "sources":
             rows = _sources_mod().check(resolve=args.resolve)
             bad = [r for r in rows if not r[1]]

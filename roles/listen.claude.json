@@ -1,0 +1,65 @@
+{
+  "permissions": {
+    "deny": [
+      "AskUserQuestion"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|NotebookEdit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] || exec python3 \"${FLEET_MESH%/*}/fleet_role_guard.py\" hook listen",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "SendMessage",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] || python3 \"$FLEET_MESH\" mirror >/dev/null 2>&1; exit 0",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "Skill",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] || python3 \"${FLEET_MESH%/*}/fleet_skill_local.py\" local --hook; exit 0",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] || { hj=$(cat); case $hj in *\"pr create\"*|*\"mr create\"*) printf %s \"$hj\" | python3 \"${FLEET_MESH%/*}/fleet_pr_ledger.py\" hook >/dev/null 2>&1 ;; esac; }; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] && exit 0; exec python3 \"${FLEET_MESH%/*}/fleet_live_nudge.py\" hook",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}

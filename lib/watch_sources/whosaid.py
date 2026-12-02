@@ -15,6 +15,9 @@ Config: {"name": "calls", "kind": "whosaid", "workspace": "~/meetings", "meeting
   quote = the decision's verbatim turn text, title = the topic label. No speaker name is put on the event; LEARN
   attributes call lines to "the call". fields.edges.decided-by names the meeting, so LEARN's entity graph links the
   topic to the call it was decided in.
+- Only real decisions become events (lib/fleet_call_lines.py): a line that is bare agreement or filler after its
+  cue ("So let's do this.") or that is personal, health or family talk is skipped, counted in health()
+  skippedWhy by label; its text goes nowhere.
 - Call decisions are heard, not confirmed: LEARN shows them as "not decided yet" until a desk answer quotes them.
 """
 import datetime
@@ -30,6 +33,7 @@ if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
 import fleet_watch_contract as C  # noqa: E402
+import fleet_call_lines as CL  # noqa: E402
 
 UTC = datetime.timezone.utc
 MAX_MEETINGS = 50
@@ -60,7 +64,8 @@ class WhosaidSource(C.Source):
         super().__init__(cfg, creds, state)
         self.name = cfg.get("name") or "whosaid"
         self.ws = os.path.expanduser(str(cfg.get("workspace") or ""))
-        self._health = {"lastOk": None, "lastError": None, "failStreak": 0, "rateRemaining": None, "skipped": 0}
+        self._health = {"lastOk": None, "lastError": None, "failStreak": 0, "rateRemaining": None, "skipped": 0,
+                        "skippedWhy": {}}
         self.more = False  # set by poll: meeting folders are left after this poll's cap
 
     def _fail(self, msg):
@@ -131,6 +136,10 @@ class WhosaidSource(C.Source):
 
     def to_event(self, meeting, d):
         if not isinstance(d, dict) or not str(d.get("text") or "").strip() or not d.get("id"):
+            return None
+        why = CL.verdict(str(d["text"]))
+        if why:  # filler or personal talk: never an event, so its text reaches no log (a label count only)
+            self._health["skippedWhy"][why] = self._health["skippedWhy"].get(why, 0) + 1
             return None
         status = str(d.get("status") or "proposed")
         at = meeting_time(meeting, d.get("t")) or _iso(datetime.datetime.now(UTC))

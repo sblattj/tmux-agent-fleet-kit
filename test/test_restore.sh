@@ -14,6 +14,7 @@ export FLEET_SIDE_WATCH_SPAWN=0
 export FLEET_CDP_URL=http://127.0.0.1:1
 export CDP_ARTIFACT_DIR=$T/cdp
 export FLEET_STOP_WAIT=1
+export FLEET_CONFIG_DIR=$T/config  # never the real roles.toml (issue #190)
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_NO_DESKS
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$W" "$T/bin"
@@ -43,7 +44,8 @@ cat > "$T/bin/claude" <<EOF
 #!/usr/bin/env bash
 n=; prev=
 for a in "\$@"; do [ "\$prev" = -n ] && n=\$a; prev=\$a; done
-mkdir -p "$T/argv"; printf '%s\n' "\$@" > "$T/argv/\$n"; pwd -P > "$T/argv/\$n.cwd"
+mkdir -p "$T/argv"; pwd -P > "$T/argv/\$n.cwd"
+printf '%s\n' "\$@" > "$T/argv/.\$n.\$\$"; mv "$T/argv/.\$n.\$\$" "$T/argv/\$n"  # atomic: a reader never sees half
 echo "pid \$\$ \$PPID" >> "$T/argv/\$n.pids"
 printf '> '
 sleep 600
@@ -64,7 +66,16 @@ goalfix() { # sid state(active|achieved): a claude transcript whose goal is in t
   printf '{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"role":"user","content":"<local-command-stdout>Goal set: work the goal file</local-command-stdout>"}}\n' > "$f"
   [ "$2" != achieved ] || printf '{"type":"attachment","timestamp":"2026-11-30T10:05:00Z","attachment":{"type":"goal_status","met":true}}\n' >> "$f"
 }
-waitgone() { local i; for i in $(seq 1 50); do tm list-panes -a -F '#{pane_id}' | grep -qx "$1" || return 0; sleep 0.2; done; return 1; }
+# Issue #190: under parallel load nothing here may wait a fixed time. waitfor polls a condition for up to WAIT_SECS.
+WAIT_SECS=${RESTORE_TEST_WAIT:-90}
+waitfor() { local end=$(( $(date +%s) + WAIT_SECS )); while ! "$@" 2>/dev/null; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.2; done; }
+paneup() { tm list-panes -a -F '#{pane_id}' | grep -qx "$1"; }
+panegone() { ! paneup "$1"; }
+waitgone() { waitfor panegone "$1"; }
+# --no-proof launches return before the stub CLI runs: wait until each lane's stub has written its argv file. Before a
+# relaunch, unargv drops the old file so the checks read the new CLI's argv, never the last one's.
+waitargv() { local n; for n in "$@"; do waitfor test -s "$T/argv/$n" || echo "    $n's stub CLI never started"; done; }
+unargv() { local n; for n in "$@"; do rm -f "$T/argv/$n"; done; }
 
 printf '/goal Work the living goal file %s; the file wins, or stop after 5 turns.\n' "$T/g.json" > "$T/cond.txt"
 printf 'work on it\n' > "$T/prompt.txt"
@@ -74,8 +85,9 @@ out=$("$FLEET" desks up --no-proof --dir "$W" 2>&1); rc=$?
 t "desks up (stub claude) exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
 DESKS="ROUTE DECIDE WATCH LEARN AUTH BROWSE"
 for n in ACT PARKD DONEG LIVE; do
-  "$FLEET" launch --no-proof --dir "$W" "$n" goal "$T/cond.txt" >/dev/null 2>&1 || echo "    launch $n failed"
+  lo=$("$FLEET" launch --no-proof --dir "$W" "$n" goal "$T/cond.txt" 2>&1) || printf '    launch %s failed:\n%s\n' "$n" "$lo"
 done
+waitargv $DESKS ACT PARKD DONEG LIVE
 goalfix "$(sid ACT)" active; goalfix "$(sid PARKD)" active; goalfix "$(sid DONEG)" achieved; goalfix "$(sid LIVE)" active
 before_ACT=$(sid ACT); before_PARKD=$(sid PARKD); before_DONEG=$(sid DONEG); before_LIVE=$(sid LIVE)
 t "every worker has a session id" test -n "$before_ACT" -a -n "$before_PARKD" -a -n "$before_DONEG" -a -n "$before_LIVE"
@@ -118,7 +130,7 @@ t "control: LIVE left no wrapper line" bash -c '! printf "%s" "$1" | grep -q "LI
 
 # ---- (3) dry run: the plan, and nothing written
 snap() { (cd "$FLEET_STATE" && find . -type f ! -name '*.lock' -exec cksum {} + | sort); }
-s0=$(snap)
+s0=$(snap); f3=$FAILS
 dry=$("$FLEET" restore --dry-run --no-proof 2>&1); rc=$?
 s1=$(snap)
 t "restore --dry-run exits 0" test $rc -eq 0 || printf '%s\n' "$dry"
@@ -135,12 +147,15 @@ t "control: ROUTE's roster row carries a model" test -n "$(jq -r '.ROUTE.model /
 t "dry run passes no --model to desks up --resume" bash -c 'l=$(printf "%s\n" "$1" | grep "^would run: fleet desks up --resume"); [ -n "$l" ] && ! printf "%s" "$l" | grep -q -- "--model"' _ "$dry"
 t "dry run would park and reopen ACT" bash -c 'printf "%s\n" "$1" | grep -q "^would run: fleet park ACT --no-compact; fleet reopen ACT"' _ "$dry"
 t "dry run ends with fleet ls" bash -c 'printf "%s\n" "$1" | grep -q "^ACT .*claude"' _ "$dry"
+[ "$FAILS" -eq "$f3" ] || printf 'dry run output:\n%s\n' "$dry"
 # control: the snapshot sees a write
 touch "$FLEET_STATE/ctl"; s2=$(snap); rm -f "$FLEET_STATE/ctl"
 t "control: the state snapshot changes when a file is written" test "$s0" != "$s2"
 
 # ---- (4) restore
+unargv $DESKS ACT
 out=$("$FLEET" restore --no-proof 2>&1); rc=$?
+waitargv $DESKS ACT
 t "restore exits 0" test $rc -eq 0 || printf '%s\n' "$out"
 t "restore prints OK restore done" bash -c 'printf "%s\n" "$1" | grep -qx "OK restore done"' _ "$out"
 for n in $DESKS ACT; do
@@ -184,7 +199,7 @@ rm -f "$T/argv/ACT"
 # the reopen behind send runs a proofed launch of a stub that never passes the env check; it only has to end
 out7=$(FLEET_PROOF_TIMEOUT=3 FLEET_NAME=ROUTE "$FLEET" send ACT "wake up" 2>&1); rc=$?
 t "#120 fleet send to a parked lane exits 0" test $rc -eq 0 || printf '    %s\n' "$out7"
-for i in $(seq 1 50); do [ -s "$T/argv/ACT" ] && break; sleep 0.2; done
+waitargv ACT
 eq "#120 fleet send reopened ACT with --resume" "--resume" "$(argmode ACT)"
 eq "#120 fleet send reopened ACT on its own session id" "$before_ACT" "$(argsid ACT)"
 plugcheck "resume (fleet send reopen)" ACT
@@ -201,7 +216,9 @@ eq "second restore leaves the roster as it was" "$r0" "$(jq -S 'map_values(del(.
 victims=$(panepids ACT); printf '%s\n' $victims >> "$T/pids"
 p=$(pane ACT); kill -TERM $victims 2>/dev/null; waitgone "$p"
 jq '.ACT.status = "parked" | .ACT.restorePending = true' "$R" > "$R.t" && mv "$R.t" "$R"
+unargv ACT
 out3=$("$FLEET" restore --no-proof 2>&1); rc=$?
+waitargv ACT
 t "half-done: restore exits 0" test $rc -eq 0 || printf '%s\n' "$out3"
 t "half-done: ACT planned as reopen" bash -c 'printf "%s\n" "$1" | grep -q "^ACT  reopen  parked by an earlier restore"' _ "$out3"
 eq "half-done: ACT live again" live "$(jq -r .ACT.status "$R")"
@@ -230,13 +247,43 @@ time.sleep(600)
 EOF
 chmod +x "$T/bin/claude-hup"
 FLEET_CLAUDE_BIN=$T/bin/claude-hup "$FLEET" launch --no-proof --dir "$W" STUCK prompt "$T/prompt.txt" >/dev/null 2>&1
-for i in $(seq 1 50); do [ -s "$T/hup.pid" ] && break; sleep 0.1; done
+waitfor test -s "$T/hup.pid"
 hp=$(cat "$T/hup.pid" 2>/dev/null); echo "$hp" >> "$T/pids"
 t "the HUP-ignoring stub is running" kill -0 "$hp"
 out6=$("$FLEET" stop STUCK 2>&1); rc=$?
 t "fleet stop STUCK exits 0" test $rc -eq 0 || printf '%s\n' "$out6"
 t "fleet stop ended the CLI that ignored SIGHUP" bash -c '! kill -0 "$1" 2>/dev/null' _ "$hp"
 t "fleet stop says it ended the leftover pid" bash -c 'printf "%s" "$1" | grep -q "ended leftover pid"' _ "$out6"
+
+# ---- (9) issue #190: a pty pool that runs dry for a moment. tmux then fails new-window with "fork failed: Device not
+# configured"; launch used to retry 5 times back to back and die with tmux's error hidden. A shim tmux fails the next K
+# pane-creating calls (K in $T/ptyfail) with tmux's real text, then hands every call to the real tmux.
+REALTMUX=$(command -v tmux)
+mkdir -p "$T/shim"
+cat > "$T/shim/tmux" <<EOF
+#!/usr/bin/env bash
+case " \$* " in
+  *" new-window "*|*" split-window "*)
+    k=\$(cat "$T/ptyfail" 2>/dev/null || echo 0)
+    if [ "\$k" -gt 0 ]; then echo \$((k - 1)) > "$T/ptyfail"; echo "create window failed: fork failed: Device not configured" >&2; exit 1; fi ;;
+esac
+exec "$REALTMUX" "\$@"
+EOF
+chmod +x "$T/shim/tmux"
+echo 7 > "$T/ptyfail"  # more than the old 5 back-to-back tries
+out8=$(PATH="$T/shim:$PATH" "$FLEET" launch --no-proof --dir "$W" BURST prompt "$T/prompt.txt" 2>&1); rc=$?
+t "#190 launch rides out a burst of 7 pty fork failures" test $rc -eq 0 || printf '    %s\n' "$out8"
+eq "#190 the shim's burst was used up" 0 "$(cat "$T/ptyfail")"
+waitargv BURST
+t "#190 the lane's CLI started after the burst" test -s "$T/argv/BURST"
+echo 100000 > "$T/ptyfail"  # a pool that stays dry: the launch ends within its bound and names tmux's error
+s=$(date +%s)
+out9=$(FLEET_PANE_RETRY=2 PATH="$T/shim:$PATH" "$FLEET" launch --no-proof --dir "$W" DRY prompt "$T/prompt.txt" 2>&1); rc=$?
+el=$(( $(date +%s) - s ))
+t "#190 launch fails when the pty pool stays dry" test $rc -ne 0
+t "#190 its error carries tmux's own text" has "$out9" "fork failed: Device not configured"
+t "#190 it gave up within its bound (FLEET_PANE_RETRY=2, took ${el}s)" test "$el" -lt 30
+t "control: a launch with no shim still works" bash -c 'echo 0 > "$1/ptyfail"; PATH="$1/shim:$PATH" "$2" launch --no-proof --dir "$3" CALM prompt "$4" >/dev/null 2>&1' _ "$T" "$FLEET" "$W" "$T/prompt.txt"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi

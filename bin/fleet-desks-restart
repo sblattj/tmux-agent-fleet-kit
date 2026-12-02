@@ -5,11 +5,16 @@
 #   fleet desks restart <DESK> [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]
 #
 # Who: a desk on itself (FLEET_NAME is DESK and FLEET_ROLE its role), or ROUTE or the human (FLEET_ROLE unset) on
-# any desk. Everyone else is refused. DESK is ROUTE, DECIDE, AUTH, WATCH, LEARN or BROWSE (any case).
+# any desk. Everyone else is refused. DESK is ROUTE, DECIDE, AUTH, WATCH, LEARN, BROWSE, LISTEN or OUTBOX (any case).
 # What: queues a runner in a tmux window of the fleet-bg session (never a child of the caller's pane, so it outlives
 # the stop of the caller's own desk) and returns at once. The runner
 #   1. waits until DESK is idle: no turn running (its Claude session status is idle, or shell: idle with a background
-#      task such as a standing Monitor, which stops with it and the desk is told to re-arm, #204; when the file is there)
+#      task such as a standing Monitor, which stops with it, #204; when the file is there)
+#   1c. (issue #246) when DESK read shell (claude only), lists from its transcript the background tasks still running
+#      (lib/fleet_bg_tasks.py: Monitor and background Bash calls since its pane's launch with no end recorded), records
+#      them to $FLEET_STATE/desks/<DESK>.rearm.json, and resumes DESK with a first prompt that names each Monitor's
+#      exact input and tells it to re-arm them first (background shells are named, never replayed blindly). The
+#      outcome line names them. Nothing found in the transcript: the outcome line asks the desk to re-arm by hand.
 #      and no "esc to interrupt" on its screen, and nobody mid-input: no unsent text in its input box, no keys from an
 #      attached client a moment ago, no copy mode (issue #171: a restart would drop the human's half-typed text; it is
 #      never submitted or quoted, only the reason is logged), and an empty prompt on screen: a dialog, a menu, a
@@ -19,9 +24,17 @@
 #   1b. (issue #180) checks that no other live process of this fleet holds DESK's name outside DESK's pane (a claude
 #      with `-n DESK`, or a sessions/<pid>.json named DESK; lib/fleet_name_holder.py). If one does, the relaunch would
 #      FAIL "already live" and leave DESK down, so it stops nothing and reports FAIL with that pid and its argv.
-#   2. stops DESK (as fleet stop does) and runs `fleet desks up --only DESK --resume --reopen DESK`, so DESK resumes
-#      its own roster session id in its own window and place (an idle-parked desk is brought back too).
-#   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT: the role text the relaunch runs on
+#      This check runs under --no-proof too, unlike fleet launch, which skips its own name check under --no-proof:
+#      a restart stops a live desk, so it keeps the safer side (a held name stops nothing).
+#   2. takes the fleet-wide desks layout lock ($FLEET_STATE/locks/desks-layout, issue #228; a plain fleet desks up
+#      takes it too), reads idle once more under it, stops DESK (as fleet stop does) and runs
+#      `fleet desks up --only DESK --resume --reopen DESK`, so DESK resumes its own roster session id in its own window
+#      and place (an idle-parked desk is brought back too), then drops the lock. Restarts of several desks queued at
+#      once so take turns at this step and never stop a pane another desk's layout step is using. Waiting for the
+#      lock counts against --timeout; past it, nothing is stopped and the outcome is FAIL naming the holder pid.
+#   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT. The verdict is DESK's own pane
+#      (issue #228): when desks up exits non-zero after DESK is back on a new live pane with its own session (a later
+#      layout step failed), the outcome is OK with a WARN, never "is down". ROLE-CURRENT: the role text the relaunch runs on
 #      starts with the kit's current roles/<role>.md. claude: the role prompt file the new launch script hands it.
 #      codex, kiro, agy, opencode (issue #172): the launch script passes the role (-p / --agent fleet-<role>) and the
 #      CLI's role install holds the current text (lib/fleet_role_text.py); stale or missing is FAIL, naming the file
@@ -31,7 +44,7 @@
 # Refused before anything is queued: an unknown desk, a desk with no roster session id, a claude desk whose transcript
 # is gone (it could not resume the same session), and a restart of the same desk already pending.
 # --wait runs the runner in the foreground (the human, tests); --dry-run prints the plan; --no-proof is passed to
-# fleet desks up (stub CLIs in tests).
+# fleet desks up (stub CLIs in tests) and skips only the relaunch's proofs, never the step 1b name-holder check.
 # ---
 set -euo pipefail
 
@@ -48,6 +61,7 @@ CHOME=${FLEET_CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
+. "$ROOT/lib/fleet_tmux_pane.sh"  # tm_new_pane: bounded retry of a pane tmux fails to fork (#190)
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
 pane_alive() { [ -n "${1:-}" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$1 0"; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
@@ -68,7 +82,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$desk" ] || usage
-case $desk in ROUTE|DECIDE|AUTH|WATCH|LEARN|BROWSE) ;; *) die "unknown desk $desk (desks: ROUTE DECIDE AUTH WATCH LEARN BROWSE)" ;; esac
+case $desk in ROUTE|DECIDE|AUTH|WATCH|LEARN|BROWSE|LISTEN|OUTBOX) ;; *) die "unknown desk $desk (desks: ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX)" ;; esac
 case $timeout in ''|*[!0-9]*) die "--timeout takes whole seconds" ;; esac
 case $poll in ''|*[!0-9.]*) die "--poll takes seconds" ;; esac
 role=$(printf '%s' "$desk" | tr A-Z a-z)
@@ -77,6 +91,7 @@ LOCK=$STATE/locks/desk-restart-$desk
 WIN=desk-restart-$desk
 command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
 command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
+. "$ROOT/lib/fleet_desks_lock.sh"  # issue #228: the fleet-wide desks layout lock (needs STATE)
 
 # ------------------------------------------------------------------ the runner (in the fleet-bg window, or --wait)
 log() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" | tee -a "$LOG"; }
@@ -148,9 +163,34 @@ role_current() { # -> prints ROLE-CURRENT ok|FAIL|unverified ...; 1 on FAIL, 2 w
     echo "ROLE-CURRENT FAIL $src does not start with the current $want$hint"; return 1
   fi
 }
+rearm_record() { # sid -> writes the re-arm spec and prompt; prints "N|desc; desc" (nothing when none); never fails
+  local tx since spec=$STATE/desks/$desk.rearm.json pf=$STATE/desks/$desk.rearm-prompt.txt tmp
+  rlog() { log "$@" >/dev/null; }  # stdout is this function's answer: log lines go to the log file only
+  [ "$(roster_get "$desk" cli)" = claude ] || [ -z "$(roster_get "$desk" cli)" ] || return 0
+  tx=$(compgen -G "$CHOME/projects/*/$1.jsonl" | head -1 || true)
+  [ -n "$tx" ] || { rlog "re-arm: no transcript for session $1 under $CHOME/projects"; return 0; }
+  since=$(roster_get "$desk" resumedAt); [ -n "$since" ] || since=$(roster_get "$desk" at)
+  mkdir -p "$STATE/desks"; tmp=$(mktemp "$STATE/desks/.rearm.XXXXXX")
+  if ! python3 "$ROOT/lib/fleet_bg_tasks.py" live --transcript "$tx" ${since:+--since "$since"} > "$tmp" 2>>"$LOG"; then
+    rlog "re-arm: could not read the background tasks from $tx"; rm -f "$tmp"; return 0
+  fi
+  if [ "$(jq 'length' "$tmp" 2>/dev/null || echo 0)" = 0 ]; then
+    rlog "re-arm: the transcript shows no background task still running since ${since:-the start}"; rm -f "$tmp"; return 0
+  fi
+  jq --arg d "$desk" --arg s "$1" --arg at "$(now)" --arg tx "$tx" '{desk:$d,session_id:$s,recordedAt:$at,transcript:$tx,tasks:.}' "$tmp" > "$spec" \
+    && python3 "$ROOT/lib/fleet_bg_tasks.py" prompt --spec "$spec" --desk "$desk" > "$pf" 2>>"$LOG" && [ -s "$pf" ] \
+    || { rlog "re-arm: could not write $spec or its prompt"; rm -f "$tmp" "$pf"; return 0; }
+  rm -f "$tmp"
+  jq -r '[.tasks[] | "\(.tool) \(.description // .command | .[0:80])"] | "\(length)|\(join("; "))"' "$spec"
+}
+layout_lock() { # deadline -> 0 once this runner holds the desks layout lock; 1 (prints the holder) past the deadline
+  local left=$(( $1 - $(date +%s) ))
+  [ "$left" -ge 1 ] || left=1
+  desks_lock_take $$ "${FLEET_DESKS_LOCK_WAIT:-$left}"
+}
 runner() {
-  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm=
-  trap 'rm -rf "${LOCK:?}"' EXIT
+  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm= lh upwarn= rr= rpf=
+  trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
   log "restart $desk: session $sid, pane ${pane:-none}, timeout ${timeout}s, runner pid $$"
   start=$(date +%s); dl=$((start + timeout))
@@ -159,7 +199,20 @@ runner() {
     while :; do
       if why=$(idle_now "$pane" "$sid"); then ok=$((ok + 1)); else ok=0; fi
       case $why in *"background task running"*) bgseen=1 ;; *) bgseen= ;; esac
-      [ "$ok" -lt 2 ] || break
+      if [ "$ok" -ge 2 ]; then
+        # issue #228: stop + desks up run under the fleet-wide layout lock, so a concurrent restart of another desk
+        # never stops a pane this desk's layout step is about to use. The idle wait stays outside the lock.
+        if [ "$(desks_lock_holder)" != $$ ]; then
+          [ -z "$(desks_lock_holder)" ] || log "waiting for the desks layout lock (held by pid $(desks_lock_holder): another desks up or desks restart)"
+          if ! lh=$(layout_lock "$dl"); then
+            log "FAIL the desks layout lock is still held by pid $lh after ${timeout}s: nothing stopped"
+            tell "desk restart of $desk FAILED: another desks up or desks restart (pid $lh) held the desks layout lock past ${timeout}s; nothing was stopped. Log: $LOG"
+            return 1
+          fi
+        fi
+        if why=$(idle_now "$pane" "$sid"); then break; fi
+        ok=0; desks_lock_drop $$  # busy again while it waited for the lock: back to waiting for idle
+      fi
       if [ "$(date +%s)" -ge "$dl" ]; then
         log "FAIL $desk still busy after ${timeout}s ($why): nothing stopped"
         tell "desk restart of $desk FAILED: still busy after ${timeout}s ($why); nothing was stopped. Log: $LOG"
@@ -178,8 +231,19 @@ runner() {
     if [ -n "$bgseen" ]; then
       # issue #204: a background task (a standing Monitor, a background shell) dies with the stop; the stop reaps the
       # pane's whole process tree, so nothing keeps running unread. The desk re-arms it once it is back.
-      log "$desk is idle after $(( $(date +%s) - start ))s (claude session status shell: a background task is running and stops with it); stopping pane $pane"
-      rearm="; its background task (a Monitor or background shell, Claude session status shell) stopped with the old pane: re-arm any standing Monitor or watch now"
+      local idle_s=$(( $(date +%s) - start ))
+      # issue #246: name what was running, from the transcript, and hand it to the resume as its first prompt
+      rm -f "$STATE/desks/$desk.rearm.json" "$STATE/desks/$desk.rearm-prompt.txt"
+      rr=$(rearm_record "$sid" 2>/dev/null || true)
+      case $rr in [0-9]*\|*) ;; *) rr= ;; esac
+      if [ -n "$rr" ] && [ -s "$STATE/desks/$desk.rearm-prompt.txt" ]; then
+        rpf=$STATE/desks/$desk.rearm-prompt.txt
+        log "re-arm: ${rr%%|*} background task(s) still running, recorded in $STATE/desks/$desk.rearm.json: ${rr#*|}"
+        rearm="; its resume prompt told it to re-arm first the ${rr%%|*} background task(s) that stopped with the old pane (${rr#*|}; $STATE/desks/$desk.rearm.json)"
+      else
+        rearm="; its background task (a Monitor or background shell, Claude session status shell) stopped with the old pane: re-arm any standing Monitor or watch now"
+      fi
+      log "$desk is idle after ${idle_s}s (claude session status shell: a background task is running and stops with it); stopping pane $pane"
     else
       log "$desk is idle after $(( $(date +%s) - start ))s; stopping pane $pane"
     fi
@@ -188,20 +252,35 @@ runner() {
     log "$desk has no live pane: starting it"
     held=$(foreign_holders "")
     [ -z "$held" ] || log "WARN the name $desk is held: $(printf '%s' "$held" | tr '\t\n' ' ;'); the relaunch will likely fail"
+    if ! lh=$(layout_lock "$dl"); then
+      log "FAIL the desks layout lock is still held by pid $lh after ${timeout}s: $desk not started"
+      tell "desk restart of $desk FAILED: another desks up or desks restart (pid $lh) held the desks layout lock past ${timeout}s; $desk was not started. Log: $LOG"
+      return 1
+    fi
   fi
   up=(desks up --only "$desk" --resume --reopen "$desk")
   [ -z "$dir" ] || [ ! -d "$dir" ] || up+=(--dir "$dir")
   [ "$noproof" = 0 ] || up+=(--no-proof)
+  [ -z "$rpf" ] || up+=(--resume-prompt "$rpf")
   log "running fleet ${up[*]}"
   local upout=$STATE/log/desk-restart-$desk.up.out why_up
-  set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
+  set +e; env -u FLEET_ROLE -u FLEET_NAME FLEET_DESKS_LOCK_HOLDER=$$ "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
   newp=$(roster_get "$desk" pane); newsid=$(roster_get "$desk" session_id)
   if [ "$rc" != 0 ] && grep -q 'already live (pid' "$upout" 2>/dev/null; then
     # issue #180: the stopped CLI may still be exiting; give it a moment and try once more
     log "desks up says the name $desk is still live; retrying once in ${FLEET_RESTART_RETRY_WAIT:-5}s"
     sleep "${FLEET_RESTART_RETRY_WAIT:-5}"
-    set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
+    set +e; env -u FLEET_ROLE -u FLEET_NAME FLEET_DESKS_LOCK_HOLDER=$$ "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
     newp=$(roster_get "$desk" pane); newsid=$(roster_get "$desk" session_id)
+  fi
+  desks_lock_drop $$
+  if [ "$rc" != 0 ] && pane_alive "$newp" && [ "$newp" != "$pane" ] && [ "$newsid" = "$sid" ]; then
+    # issue #228: the verdict is the desk's own pane, not desks up's exit code: back on a new live pane with its own
+    # session, a later step of desks up that failed (a layout step on another desk's pane) is a warning
+    why_up=$(grep -E '^(FAIL |can.t find )' "$upout" 2>/dev/null | tail -1 | cut -c1-200 || true)
+    upwarn="; WARN desks up exit $rc after $desk was back${why_up:+ ($why_up)}: the desk windows may need fleet desks up"
+    log "WARN desks up exit $rc, but $desk is back on live pane $newp with its own session${why_up:+ ($why_up)}"
+    rc=0
   fi
   if [ "$rc" != 0 ] || ! pane_alive "$newp" || [ "$newp" = "$pane" ]; then
     held=$(foreign_holders "$newp")
@@ -219,13 +298,13 @@ runner() {
   fi
   set +e; rc_line=$(role_current); rc=$?; set -e
   log "$rc_line"
-  if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line$rearm. Log: $LOG"; return 1; fi
+  if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line$rearm$upwarn. Log: $LOG"; return 1; fi
   if [ "$rc" = 2 ]; then  # issue #172: back, but its role text could not be checked: say so, never plain done
-    tell "desk restart of $desk done, but its role is NOT verified: pane $pane -> $newp, same session $sid, $rc_line$rearm. Log: $LOG"
+    tell "desk restart of $desk done, but its role is NOT verified: pane $pane -> $newp, same session $sid, $rc_line$rearm$upwarn. Log: $LOG"
     log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s; ROLE-CURRENT unverified"
     return 0
   fi
-  tell "desk restart of $desk done: pane $pane -> $newp, same session $sid, ${rc_line%% (*}$rearm. Log: $LOG"
+  tell "desk restart of $desk done: pane $pane -> $newp, same session $sid, ${rc_line%% (*}$rearm$upwarn. Log: $LOG"
   log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s"
 }
 if [ "$run_mode" = 1 ]; then runner; exit $?; fi
@@ -248,6 +327,7 @@ if [ "$dry" = 1 ]; then
   echo "would wait for $desk (pane $(roster_get "$desk" pane)) to go idle, up to ${timeout}s"
   echo "would run: fleet stop $desk"
   echo "would run: fleet desks up --only $desk --resume --reopen $desk (session $sid)"
+  echo "if $desk reads claude session status shell: would list its still-running background tasks from the transcript and pass them as its resume prompt to re-arm (--resume-prompt)"
   echo "would check ROLE-CURRENT (the ${cli:-claude} role install) against $ROOT/roles/$role.md, log to $LOG, and message $desk and ROUTE"
   [ "$wait" = 1 ] && echo "in the foreground (--wait)" || echo "in tmux window $BG:$WIN, detached from this pane"
   exit 0
@@ -276,10 +356,13 @@ rs=$STATE/launch/desk-restart-$desk.sh
 } > "$rs"
 chmod 700 "$rs"
 if tm has-session -t "=$BG" 2>/dev/null; then
-  bp=$(tm new-window -d -P -F '#{pane_id}' -t "=$BG:" -n "$WIN" "bash $(printf %q "$rs")") || { rm -rf "${LOCK:?}"; die "could not open a window in tmux session $BG"; }
+  tm_new_pane new-window -d -P -F '#{pane_id}' -t "=$BG:" -n "$WIN" "bash $(printf %q "$rs")" \
+    || { rm -rf "${LOCK:?}"; die "could not open a window in tmux session $BG: ${TMERR:-no error text}"; }
 else
-  bp=$(tm new-session -d -P -F '#{pane_id}' -s "$BG" -n "$WIN" "bash $(printf %q "$rs")") || { rm -rf "${LOCK:?}"; die "could not start tmux session $BG"; }
+  tm_new_pane new-session -d -P -F '#{pane_id}' -s "$BG" -n "$WIN" "bash $(printf %q "$rs")" \
+    || { rm -rf "${LOCK:?}"; die "could not start tmux session $BG: ${TMERR:-no error text}"; }
 fi
+bp=$PANE
 echo "OK restart of $desk queued in tmux session $BG (window $WIN, pane $bp), detached from this pane"
 echo "It waits for $desk to go idle (up to ${timeout}s), then stops it and resumes session $sid; $desk and ROUTE get the outcome."
 echo "Log: $LOG (tail -f it)"

@@ -1,6 +1,6 @@
 # tmux-agent-fleet-kit
 
-Run a small fleet of coding-agent sessions in tmux: a **ROUTE** desk that routes work and never asks questions, a **DECIDE** desk that is the only place the human answers, **WATCH** and **LEARN** desks, and **goal lanes** that each start inside a goal locked to a living goal file. Works with Claude Code, Codex CLI, OpenCode v1, Kiro CLI (v3 engine) and Antigravity CLI (`agy`), alone or mixed.
+Run a small fleet of coding-agent sessions in tmux: a **ROUTE** desk that routes work and never asks questions, a **DECIDE** desk that is the only place the human answers, **WATCH**, **LEARN** and **LISTEN** desks, and **goal lanes** that each start inside a goal locked to a living goal file. Works with Claude Code, Codex CLI, OpenCode v1, Kiro CLI (v3 engine) and Antigravity CLI (`agy`), alone or mixed.
 
 Needs: bash 3.2+, tmux 3.0+, jq, python3 (stdlib only), and the CLI you launch. The outer terminal does not matter: the kit only talks to tmux.
 
@@ -10,29 +10,34 @@ Needs: bash 3.2+, tmux 3.0+, jq, python3 (stdlib only), and the CLI you launch. 
 tmux session "fleet"   (attach from any terminal: fleet attach)
   window deskA:  AUTH  | DECIDE   AUTH (top left): every login and auth problem
                  ROUTE |          ROUTE (bottom left): routes work, owns lifecycle; DECIDE (the whole right column): the only place the human answers
-  window deskB:  WATCH | LEARN    WATCH (left): watches and reports, to DECIDE only; LEARN (right): the ledger of what the fleet decided and did
-                       | BROWSE   BROWSE (under LEARN): the shared browser, its tabs, leases and port; the other desks hand it browser tasks
-  opt-in:        DECIDE over OUTBOX   OUTBOX (under DECIDE, only when roles.toml desks names it): every message to people, drafted to staged to sent
+  window deskB:  WATCH | LEARN    WATCH (left): the PR and ticket loop (your review requests, authored PRs, tickets) plus feeds, reported to DECIDE only; LEARN (right): the ledger of what the fleet decided and did
+  window deskC:  LISTEN | OUTBOX  LISTEN (top left): follows live calls, reports to DECIDE, starts problem probes while a call is live
+                 BROWSE |         BROWSE (bottom left): the shared browser, its tabs, leases and port; the other desks hand it browser tasks
+                                  OUTBOX (the whole right column, only when roles.toml desks names it): every message to people, drafted to staged to sent
   window: lane-a  (/goal)         status reports -> ROUTE
   window: lane-b  (/goal)         questions      -> DECIDE
   more lanes, each claude | codex | opencode | kiro | agy
 ```
 
-`fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--no-proof] [--dry-run]` builds the two desk windows, `deskA` (AUTH top left over ROUTE, DECIDE the whole right column) and `deskB` (WATCH left, LEARN right, BROWSE under LEARN), with no separate WATCH or LEARN window; each desk is an LLM lane in desk mode, and WATCH and LEARN start on a read-only "look for work" brief (docs/design/four-desks.md). When it launches WATCH it also opens a small non-LLM pane under it running `fleet watch status` (tagged `@fleet-watch-status`, one per session). It is idempotent: a desk whose pane is live is left alone, so a rerun on a live fleet prints `<D> already live` for each desk and launches nothing; every run also puts window `deskA` at tmux index 0 and `deskB` at 1 (moving or swapping windows, never changing a pane id), and `fleet launch` opens lane windows at index 2 and up; a dead desk is relaunched into its half of its window. It never touches other lanes: a fleet still running the older ORCHESTRATOR and DECISIONS sessions keeps them, with their windows, roster entries and inboxes, and the new desks start beside them under their own names. Names are fixed: there is no alias from the old names to the new ones. With `--resume` (what `fleet restore` uses), each dead desk resumes its own roster session id with its roster cli and model; a desk with no session id, or a Claude desk whose transcript is gone, starts a new session as without it.
+`fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--no-proof] [--dry-run]` builds the three desk windows, `deskA` (AUTH top left over ROUTE, DECIDE the whole right column), `deskB` (WATCH left, LEARN right) and `deskC` (LISTEN top left over BROWSE, 40% high; OUTBOX the whole right column, only when opted in), with no separate WATCH, LEARN or LISTEN window; each desk is an LLM lane in desk mode, and WATCH, LEARN and LISTEN start on a read-only "look for work" brief (docs/design/four-desks.md). Since #208 LISTEN holds the live-call duty WATCH used to have, and BROWSE moved from deskB to deskC. When it launches WATCH it also opens a small non-LLM pane under it running `fleet watch status` (tagged `@fleet-watch-status`, one per session). It is idempotent: a desk whose pane is live is left alone, so a rerun on a live fleet prints `<D> already live` for each desk and launches nothing; every run also puts window `deskA` at tmux index 0, `deskB` at 1 and `deskC` at 2 (moving or swapping windows, never changing a pane id), and `fleet launch` opens lane windows at index 3 and up; a dead desk is relaunched into its half of its window. It never touches other lanes: a fleet still running the older ORCHESTRATOR and DECISIONS sessions keeps them, with their windows, roster entries and inboxes, and the new desks start beside them under their own names. Names are fixed: there is no alias from the old names to the new ones. With `--resume` (what `fleet restore` uses), each dead desk resumes its own roster session id with its roster cli and model; a desk with no session id, or a Claude desk whose transcript is gone, starts a new session as without it.
 
 **Restarting some desks only** (#101). `fleet desks up --only WATCH` (comma list, any case) launches only the named desks and leaves every other dead or missing one down, printing `<D> not in --only: left down`; live desks are left alone as always. Placement is the same as a full run: a named desk goes back beside its live partner (WATCH left of LEARN, DECIDE right of ROUTE), and one whose partner is down opens in its own window. So restarting one desk on its own session is `fleet desks restart WATCH` (below), or by hand `fleet stop WATCH && fleet desks up --only WATCH --resume`. An unknown desk name fails before anything runs. A resumed lane keeps the session id it was given in the roster, OpenCode included (#102), and keeps its earlier roster mode (a desk stays `desk`), with `resumedAt` stamped.
 
-**Restarting a desk from the fleet itself** (#161). `fleet desks restart <DESK>` (any case) lets a desk restart itself, or ROUTE (or the human) restart any desk, with nothing to paste. It queues a runner in a window of the `fleet-bg` tmux session, so it is not a child of the caller's pane and outlives the stop of the caller's own desk, and returns at once. The runner waits until the desk is idle (its Claude session status `idle`, or `shell`: idle with a background task such as a standing Monitor, #204; no `esc to interrupt` on screen, and nothing unsent in its input box, two reads in a row), stops it, runs `fleet desks up --only DESK --resume --reopen DESK` so it resumes its own roster session in its own place, and checks that the relaunch is a new live pane on the same session id and `ROLE-CURRENT`: the role text it runs on starts with the kit's current `roles/<role>.md`. For claude that is the role prompt file of the new launch; for codex, kiro, agy and opencode (#172) the relaunch must pass the role and that CLI's role install (written by `install/<cli>.sh`) must hold the current text, else `ROLE-CURRENT FAIL` names the file and the installer to rerun. A CLI with no known role install is reported as unverified, never as plain done. Each step goes to `$FLEET_STATE/log/desk-restart-<DESK>.log` (tail it), and the desk and ROUTE each get one outcome line in their inbox. Text the human has typed into the desk's input box but not sent keeps the desk busy (#171), as do a dialog, menu, question picker or any screen that is not an empty prompt (#179, so an open permission prompt is never dropped), keys from an attached client a moment ago and copy mode, so a restart never drops a half-typed answer; the text is never submitted or quoted, only the reason (`typed text in the input`) is logged. A background task (a Monitor, a background shell) does not survive the stop: the stop ends the pane's whole process tree, the log says so, and the desk's outcome line tells it to re-arm any standing Monitor or watch (WATCH's role re-arms its live-call Monitor on every resume anyway); a `waiting` status stays busy. `--timeout SECS` (default 900) bounds the idle wait: past it nothing is stopped and the failure is reported with that reason. Before stopping, it checks that no other process of this fleet holds the desk's name outside the desk's own pane (#180: a `claude -n DESK`, or a `sessions/<pid>.json` named DESK, judged by `lib/fleet_name_holder.py`). If one does, the relaunch would fail `already live` and leave the desk down, so nothing is stopped and the failure names that pid and its command line. A relaunch that still fails `already live` (the stopped CLI still exiting) is retried once after `FLEET_RESTART_RETRY_WAIT` seconds (default 5); if it fails again, the outcome line carries the launcher's `FAIL` line, the holder, and the `fleet desks up --only DESK --resume` to run once it is fixed. It refuses a desk with no session id or a gone transcript (it could not resume the same session), a second restart of a desk already pending, and anyone else (a worker, or a desk naming another desk). `--wait` runs in the foreground, `--dry-run` prints the plan.
+**Restarting a desk from the fleet itself** (#161). `fleet desks restart <DESK>` (any case) lets a desk restart itself, or ROUTE (or the human) restart any desk, with nothing to paste. It queues a runner in a window of the `fleet-bg` tmux session, so it is not a child of the caller's pane and outlives the stop of the caller's own desk, and returns at once. The runner waits until the desk is idle (its Claude session status `idle`, or `shell`: idle with a background task such as a standing Monitor, #204; no `esc to interrupt` on screen, and nothing unsent in its input box, two reads in a row), stops it, runs `fleet desks up --only DESK --resume --reopen DESK` so it resumes its own roster session in its own place, and checks that the relaunch is a new live pane on the same session id and `ROLE-CURRENT`: the role text it runs on starts with the kit's current `roles/<role>.md`. For claude that is the role prompt file of the new launch; for codex, kiro, agy and opencode (#172) the relaunch must pass the role and that CLI's role install (written by `install/<cli>.sh`) must hold the current text, else `ROLE-CURRENT FAIL` names the file and the installer to rerun. A CLI with no known role install is reported as unverified, never as plain done. Each step goes to `$FLEET_STATE/log/desk-restart-<DESK>.log` (tail it), and the desk and ROUTE each get one outcome line in their inbox. Text the human has typed into the desk's input box but not sent keeps the desk busy (#171), as do a dialog, menu, question picker or any screen that is not an empty prompt (#179, so an open permission prompt is never dropped), keys from an attached client a moment ago and copy mode, so a restart never drops a half-typed answer; the text is never submitted or quoted, only the reason (`typed text in the input`) is logged. A background task (a Monitor, a background shell) does not survive the stop: the stop ends the pane's whole process tree. So before the stop the runner reads the desk's transcript for the background tasks still running (#246, `lib/fleet_bg_tasks.py`: each Monitor or background Bash call since the pane's launch with no end recorded and, for a Monitor, its timeout still ahead), records them in `$FLEET_STATE/desks/<DESK>.rearm.json`, and resumes the desk with a first prompt that gives each Monitor's exact input and tells it to re-arm them before anything else (background shells are listed too, to re-run only when they are a standing watch). The log and the outcome line name them. When the transcript shows nothing running, the outcome line asks the desk to re-arm by hand as before; a `waiting` status stays busy. `--timeout SECS` (default 900) bounds the idle wait: past it nothing is stopped and the failure is reported with that reason. Before stopping, it checks that no other process of this fleet holds the desk's name outside the desk's own pane (#180: a `claude -n DESK`, or a `sessions/<pid>.json` named DESK, judged by `lib/fleet_name_holder.py`). If one does, the relaunch would fail `already live` and leave the desk down, so nothing is stopped and the failure names that pid and its command line. This check runs under `--no-proof` too (unlike `fleet launch`, which skips its own name check under `--no-proof`): a restart stops a live desk, so it keeps the safer side; `--no-proof` only skips the relaunch's proofs. A relaunch that still fails `already live` (the stopped CLI still exiting) is retried once after `FLEET_RESTART_RETRY_WAIT` seconds (default 5); if it fails again, the outcome line carries the launcher's `FAIL` line, the holder, and the `fleet desks up --only DESK --resume` to run once it is fixed. It refuses a desk with no session id or a gone transcript (it could not resume the same session), a second restart of a desk already pending, and anyone else (a worker, or a desk naming another desk). `--wait` runs in the foreground, `--dry-run` prints the plan.
+
+**Restarting several desks at once** (#228). Restarts of different desks queued back to back used to run their stop and `desks up` steps at the same time, so one desk's stop could remove a pane another desk's layout step was about to swap (`can't find pane: %N`), and that desk got a false `FAILED ... is down` while it was live. Now every `fleet desks up`, and the stop + `desks up` step of every `fleet desks restart`, holds one fleet-wide desks layout lock (`$FLEET_STATE/locks/desks-layout`, a symlink to the holder's pid). Restarts queued at once take turns at that step; the idle wait stays outside the lock. A plain `desks up` waits up to `FLEET_DESKS_LOCK_WAIT` seconds (900) for it, a restart up to its `--timeout`; past that nothing is stopped and the failure names the holder pid. A holder whose pid is gone is taken over. `desks up` itself no longer ends on another desk's pane that went away under it (a swap, a tidy, a deskC move, a window slot or a tag): it skips that step with `WARN ...: tmux <cmd> failed (...): skipped` and runs to its `OK desks up` line. A restart judges its outcome by the desk's own pane: back on a new live pane with its own session is OK, and a non-zero `desks up` exit after that is a WARN on the outcome line, never `is down`.
 
 **AUTH signs in without asking you afterwards** (v0.15.0, #74). Each sign-in still gets one heads-up line in DECIDE first and a row in the append-only auth log (`fleet auth log`, `fleet auth trace <time>`), but a clean one is `assumed-expected`: no question, no decision. If a prompt you can't place ever shows up, say so after the fact with `fleet auth unexpected-push --at <time>` (or `--signin A<n>`); it marks the earlier sign-in behind that time as `anomaly` and tells DECIDE. Details: docs/design/auth-desk.md, rule 7a.
 
 **AUTH brings lapsed tokens back on its own** (#77). `fleet auth restore git-host --host H --owner O` tries the cached gh token, then your signed-in browser (only when it is signed in as that owner), then your password injector, and asks DECIDE only when all three fail; it never switches the active gh account. `bin/fleet-auth-githost` is a ready-made browser and injector step for GitHub (device flow, and a throwaway profile signed in by the injector with TOTP), and `--dry-run` shows every step resolved without running one (#89). `fleet auth renew` renews tokens before they expire (wire it into WATCH as a command source), `fleet auth doctor` checks every token plus every repo whose `*DEPLOY_KEY*` Actions secret has no matching deploy key, `fleet auth rotate git-host` replaces a leaked token in the safe order (revoke first, mint after, and never a single-token revoke of a gh OAuth token, which takes its whole grant and keys with it), and `fleet auth keys git-host` lists the SSH, GPG and deploy keys a grant revoke would delete. `fleet auth claude-login` signs the Claude CLI back in to your subscription with no human step, and aborts before Authorize when the browser is signed in as any account but the expected one. `fleet auth mcp-login SERVER` renews an HTTP MCP server's OAuth grant the same way: the CLI's own login (`claude mcp login` or `opencode mcp auth`) on a pty the kit holds, the authorize URL in a 0600 file for your own per-provider consent hook named in `auth/helpers.json`, then a wait and an optional verify call (#108). Details: docs/design/auth-desk.md, "Git-host tokens", "Claude subscription login" and "MCP server login".
 
-The desks are the default (issue #9): every installer ends with `fleet desks up --cli <its CLI>` (`--no-desks` skips it), and `fleet launch` of a worker or probe lane brings the desks up first when the roster has no live ROUTE or DECIDE, or fails with `FAIL no desks: ...` and launches nothing (`--no-desks` or `FLEET_NO_DESKS=1` to launch anyway). `fleet tick` flags `WARN desks down: ...` when a desk pane of deskA or deskB is dead or missing (not a desk a `roles.toml` leaves out or has idle-parked). A second tmux session that links `deskA` (a phone or tablet view, say) mirrors the fleet: `fleet launch` links each new lane window into it too, without moving focus, and leaves sessions that do not link `deskA` alone (issue #96; `FLEET_LINK_DESK_SESSIONS=0` turns it off; a failed link is a WARN, never a failed launch).
+The desks are the default (issue #9): every installer ends with `fleet desks up --cli <its CLI>` (`--no-desks` skips it), and `fleet launch` of a worker or probe lane brings the desks up first when the roster has no live ROUTE or DECIDE, or fails with `FAIL no desks: ...` and launches nothing (`--no-desks` or `FLEET_NO_DESKS=1` to launch anyway). `fleet tick` flags `WARN desks down: ...` when a desk pane of deskA, deskB or deskC is dead or missing (not a desk a `roles.toml` leaves out or has idle-parked). A second tmux session that links `deskA` (a phone or tablet view, say) mirrors the fleet: `fleet launch` links each new lane window into it too, without moving focus, and leaves sessions that do not link `deskA` alone (issue #96; `FLEET_LINK_DESK_SESSIONS=0` turns it off; a failed link is a WARN, never a failed launch).
 
-**OUTBOX and `fleet outbox`** (#151, docs/design/outbox-desk.md). OUTBOX is an opt-in standing desk under DECIDE: `fleet desks up` leaves it down until `roles.toml` `desks` lists it or `--only OUTBOX` names it. It owns one list of every message to people the fleet drafts, one state each (drafted, verified, staged, sent with its message id, dropped, stale), shown by `fleet outbox ll`. Lanes hand drafts to it with `fleet outbox add` and a `peer_send`, not to DECIDE; wording and recipient questions stay with DECIDE. One open draft per chat: a second one is refused with an `ASK` line (exit 3) until the caller picks `--join OLD` or `--separate`. `fleet outbox sync` reconciles against the chat app through an adapter in `outbox.json` (`docs/outbox.example.json` is a whosaid setup): sent messages, duplicates, compose-box text no draft owns, replies since staging. Agents never send: sending is off by default, and with `send.enabled: true` a send still needs the human's own "send" for that one message, recorded with their words by `fleet outbox approve`, single use and bound to the message's current hash. The logs keep ids and hashes, never message text.
+**OUTBOX and `fleet outbox`** (#151, docs/design/outbox-desk.md). OUTBOX is a standing desk, the whole right column of deskC (it sat under DECIDE before #208), and since #230 a default one: `fleet desks up` starts it unless `roles.toml` `desks` or `--only` leaves it out. It owns one list of every message to people the fleet drafts, one state each (drafted, verified, staged, sent with its message id, dropped, stale), shown by `fleet outbox ll`. Lanes hand drafts to it with `fleet outbox add` and a `peer_send`, not to DECIDE; wording and recipient questions stay with DECIDE. One open draft per chat: a second one is refused with an `ASK` line (exit 3) until the caller picks `--join OLD` or `--separate`. `fleet outbox sync` reconciles against the chat app through an adapter in `outbox.json` (`docs/outbox.example.json` is a whosaid setup): sent messages, duplicates, compose-box text no draft owns, replies since staging. Agents never send: sending is off by default, and with `send.enabled: true` a send still needs the human's own "send" for that one message, recorded with their words by `fleet outbox approve`, single use and bound to the message's current hash. The logs keep ids and hashes, never message text.
 
-**BROWSE and `fleet browse`** (#84, docs/design/browse-desk.md). BROWSE is the standing browser desk, under LEARN in deskB. ROUTE, DECIDE, LEARN and WATCH never drive the browser: they hand BROWSE the task with `peer_send` and get the result back the same way. Lanes keep driving cdp-toolkit themselves, and AUTH runs its own sign-ins. `fleet browse claim|release <token|target>` records a tab lease for a lane on top of cdp-toolkit's own `claim_page`/`release_page`; it is advisory and never a gate. A parked or stopped lane loses its leases at the next `fleet tick` or on `fleet park`/`fleet stop`, and `fleet tick` shows the leases per lane next to the tab count; `fleet browse reap` (BROWSE's job) closes only the gone lane's tabs that have an agent origin record, never an unknown-origin tab. `fleet browse relaunch` brings a dead debug port back with a lock (TTL `FLEET_BROWSE_LOCK_TTL`, default 120 s): one lane relaunches, the others wait for the port, and a stale lock is taken over. `fleet browse fg -- CMD` runs foreground jobs one at a time and puts the previous front tab back. No site recipes ship in the kit.
+**BROWSE and `fleet browse`** (#84, docs/design/browse-desk.md). BROWSE is the standing browser desk, under LISTEN in deskC (it sat under LEARN in deskB before #208). ROUTE, DECIDE, LEARN, WATCH and LISTEN never drive the browser: they hand BROWSE the task with `peer_send` and get the result back the same way. Lanes keep driving cdp-toolkit themselves, and AUTH runs its own sign-ins. `fleet browse claim|release <token|target>` records a tab lease for a lane on top of cdp-toolkit's own `claim_page`/`release_page`; it is advisory and never a gate. A parked or stopped lane loses its leases at the next `fleet tick` or on `fleet park`/`fleet stop`, and `fleet tick` shows the leases per lane next to the tab count; `fleet browse reap` (BROWSE's job) closes only the gone lane's tabs that have an agent origin record, never an unknown-origin tab. `fleet browse relaunch` brings a dead debug port back with a lock (TTL `FLEET_BROWSE_LOCK_TTL`, default 120 s): one lane relaunches, the others wait for the port, and a stale lock is taken over. `fleet browse fg -- CMD` runs foreground jobs one at a time and puts the previous front tab back. No site recipes ship in the kit.
+
+**Upgrading a fleet from before deskC** (#208). A running fleet with BROWSE under LEARN in deskB, or OUTBOX under DECIDE in deskA, keeps working: the next `fleet desks up` moves each live BROWSE and OUTBOX into deskC with tmux `join-pane` (or `break-pane`), keeping the same pane ids, and prints `OK BROWSE moved to deskC (pane %N, same id)` (the same for OUTBOX). LISTEN is new, so `fleet desks up` starts it; `fleet desks restart LISTEN` and `fleet desks restart OUTBOX` work, and `fleet desks up --only LISTEN` is accepted. WATCH and every desk whose role text changed (ROUTE, DECIDE, LEARN, BROWSE) pick the new text up on `fleet desks restart`.
 
 **Migrating from pre-kit desks.** A fleet whose routing and decision desks are older sessions (ORCHESTRATOR, DECISIONS, LISTENER) moves over without two desks answering at once: each old desk writes a handoff (`fleet handoff ORCHESTRATOR`, or its own handoff file), then is stopped (`fleet stop NAME`); then `fleet desks up --handoff DIR` starts each new desk on its predecessor's file, `DIR/<DESK>.md` or the old name's (`ORCHESTRATOR.md` for ROUTE, `DECISIONS.md` for DECIDE, `LISTENER.md` for WATCH). `fleet handoff` writes to `$FLEET_STATE/handoff`, so `--handoff "$FLEET_STATE/handoff"` picks those up. It refuses while an old desk is still live in the roster.
 
@@ -99,7 +104,7 @@ Common first steps: clone the repo, then run the installer for your CLI. Every i
 install/claude.sh --trust ~/work/project          # the fleet plugin (skills as fleet:<name>), the cdp-toolkit pin, one @ import of the fleet rules in ~/.claude/CLAUDE.md, bin symlinks, then fleet desks up
 install/claude.sh --mesh                          # optional: registers fleet-mesh user-wide; fleet launch already passes it per lane (--mcp-config)
 install/claude.sh --no-cdp-toolkit                # skip installing the pinned cdp-toolkit (bin/fleet-cdp-toolkit falls back to a download per run)
-fleet desks up --dir ~/work/project              # the six desks (the installer already ran it; rerun for another --dir): deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN over BROWSE); OUTBOX (under DECIDE) is opt-in
+fleet desks up --dir ~/work/project              # the seven desks (the installer already ran it; rerun for another --dir): deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN), deskC (LISTEN over BROWSE | OUTBOX); OUTBOX (deskC, right column) is opt-in
 fleet-goal new /tmp/lane-a.goal.json --goal "..." --report-to ROUTE
 fleet-goal condition /tmp/lane-a.goal.json --report-to ROUTE > /tmp/lane-a.cond.txt
 fleet launch --cli claude lane-a goal /tmp/lane-a.cond.txt
@@ -219,16 +224,17 @@ A lane can get the MCP servers its role needs straight from `fleet launch`, over
 
 ## Roles
 
-`fleet launch --role route|decide|watch|learn|auth|browse|outbox|worker|probe` (default `worker`; `desk` mode defaults to `decide`). The role is exported as `FLEET_ROLE` in the lane's window and stored in the roster. The old names `orchestrator`, `desk` and `listener` are refused at launch in every mode, resume included (`FAIL role desk is renamed decide`); their files were removed once the pre-rename sessions retired. `probe` is DECIDE's read-only probe lane (docs/design/four-desks.md 2.5): no shell, no writes, only the `fleet-probe` read verbs over a throwaway shallow clone, plus any read-only MCP servers `mcp.json` lists for it behind a tool allowlist (claude probes; see Direct MCP servers per role). It launches only on a CLI whose live lockdown test (`FLEET_PROBE_LIVE=1 test/test_probe_live.sh --cli <cli>`) proved the probe can't run a shell command or write a file while a worker on the same CLI can: today that is claude, opencode and kiro (live runs 2026-11-22: Claude Code 2.1.330 15/0, OpenCode 1.19.0 17/0, kiro-cli 3.5.0 17/0); codex and agy are refused outright (`FAIL role probe refused on --cli codex`), because they can't drop their shell tool on a proven path; a missing `fleet-probe` profile fails the launch instead of launching without it. The six standing roles and `desk` mode launch Claude with `CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1` (shown in `--dry-run`), so a desk that exits never hands its session to a background job that keeps its name. A name is taken when the roster has a live pane for it, a `claude` process has the argv elements `-n NAME`, or (issue #5) a live pid's `~/.claude/sessions/<pid>.json` has `name` NAME (`FLEET_CLAUDE_HOME` overrides the dir); the launch FAILs `already live (pid N, ...)`. The last two checks are skipped with `--no-proof`. They are scoped to this fleet (issue #167, `lib/fleet_name_holder.py`): `-n NAME` must be two whole argv elements after the `claude` element, so a lane whose prompt only mentions `claude -n WATCH` does not hold WATCH; and a holder is skipped when it provably belongs to another fleet, by its own `FLEET_STATE` env (when the OS shows it; macOS hides it for Apple binaries) or by an ancestor lane wrapper `<state>/launch/<lane>.sh` under another state dir. So a parallel test run's stub `claude -n WATCH` no longer blocks the live WATCH, nor the reverse. A holder with no such evidence (a background session, a CLI that outlived its pane) still counts.
+`fleet launch --role route|decide|watch|learn|listen|auth|browse|outbox|worker|probe` (default `worker`; `desk` mode defaults to `decide`). The role is exported as `FLEET_ROLE` in the lane's window and stored in the roster. The old names `orchestrator`, `desk` and `listener` are refused at launch in every mode, resume included (`FAIL role desk is renamed decide`); their files were removed once the pre-rename sessions retired. `probe` is DECIDE's read-only probe lane (docs/design/four-desks.md 2.5): no shell, no writes, only the `fleet-probe` read verbs over a throwaway shallow clone, plus any read-only MCP servers `mcp.json` lists for it behind a tool allowlist (claude probes; see Direct MCP servers per role). It launches only on a CLI whose live lockdown test (`FLEET_PROBE_LIVE=1 test/test_probe_live.sh --cli <cli>`) proved the probe can't run a shell command or write a file while a worker on the same CLI can: today that is claude, opencode and kiro (live runs 2026-11-22: Claude Code 2.1.330 15/0, OpenCode 1.19.0 17/0, kiro-cli 3.5.0 17/0); codex and agy are refused outright (`FAIL role probe refused on --cli codex`), because they can't drop their shell tool on a proven path; a missing `fleet-probe` profile fails the launch instead of launching without it. The seven standing roles and `desk` mode launch Claude with `CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1` (shown in `--dry-run`), so a desk that exits never hands its session to a background job that keeps its name. A name is taken when the roster has a live pane for it, a `claude` process has the argv elements `-n NAME`, or (issue #5) a live pid's `~/.claude/sessions/<pid>.json` has `name` NAME (`FLEET_CLAUDE_HOME` overrides the dir); the launch FAILs `already live (pid N, ...)`. The last two checks are skipped with `--no-proof`. They are scoped to this fleet (issue #167, `lib/fleet_name_holder.py`): `-n NAME` must be two whole argv elements after the `claude` element, so a lane whose prompt only mentions `claude -n WATCH` does not hold WATCH; and a holder is skipped when it provably belongs to another fleet, by its own `FLEET_STATE` env (when the OS shows it; macOS hides it for Apple binaries) or by an ancestor lane wrapper `<state>/launch/<lane>.sh` under another state dir. So a parallel test run's stub `claude -n WATCH` no longer blocks the live WATCH, nor the reverse. A holder with no such evidence (a background session, a CLI that outlived its pane) still counts.
 
 | Role | Does | Denied |
 |---|---|---|
 | route | owns launch, park, reopen, cleanup; routes work; reads the decisions log; never edits | Edit, Write, NotebookEdit, `git commit`, `git push` |
 | decide | the only place the human answers; relays each answer to the asker and logs it; the only desk that sends work to ROUTE | route's denies plus `fleet launch`, `park`, `stop`, `reopen` |
-| watch | turns feed events into messages to DECIDE, never to ROUTE | same as decide |
+| watch | sweeps your review requests, authored PRs and tickets, and turns them and feed events into messages to DECIDE, never to ROUTE | same as decide |
 | learn | keeps the ledger of decisions and shipped work, quizzes the human | same as decide |
+| listen | follows live calls (the live-call Monitor, `fleet probe hear`, `fleet listen`), reports to DECIDE, starts problem probes while a call is live (#208) | same as watch: no write or edit tools |
 | browse | owns the shared browser: does the coordination desks' browser tasks, reaps agent-origin tabs of gone lanes, relaunches the port | same as decide |
-| outbox | opt-in: owns every message to people from draft to sent; records the human's typed "send" and runs a send only when the box turned sending on | same as decide |
+| outbox | owns every message to people from draft to sent; records the human's typed "send" and runs a send only when the box turned sending on | same as decide |
 | worker | runs one goal, reports to ROUTE, asks DECIDE | `fleet launch`, `park`, `stop`, `reopen` |
 
 **Per-lane env (issue #4).** `fleet launch --env KEY=VALUE` (repeatable) writes `export KEY=VALUE` into the lane's window script, with VALUE shell-quoted and KEY checked as an env name (fleet's own `FLEET_NAME`, `FLEET_ROLE`, `FLEET_STATE`, `FLEET_TMUX_SESSION`, `FLEET_MESH` and the skip var are refused). The set is stored in `launch/<name>.launch.json`; `fleet reopen` (resume and `--fresh`) passes it again, and a `fleet launch ... resume` with no `--env` reapplies it. `FLEET_PRELAUNCH_HOOK=<cmd>` runs before every launch, dry runs included, with the lane's name, mode and argument (the condition file for a goal), and prints `KEY=VALUE` lines to export, so a goal-file field can drive them; `--env` wins on a clash and a nonzero exit refuses the launch. **CA bundle variables (issue #99).** `fleet launch` also exports `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `UV_NATIVE_TLS` and `UV_SYSTEM_CERTS` into the lane, because a tmux server started from another shell hands a later lane (`fleet desks up`, `reopen`, `restore`) its own stale environment. Each value comes from the launching shell when set there, else from `FLEET_ENV_FILE` (default `${FLEET_CONFIG_DIR:-~/.config/fleet}/env`), read as `KEY=VALUE` lines (blanks and `#` lines skipped, optional surrounding quotes stripped, never sourced; any other key is ignored). `--env` and `FLEET_PRELAUNCH_HOOK` win over both. These values are not stored in `launch/<name>.launch.json`, so a resume or reopen picks up current ones. `FLEET_NO_CA_ENV=1` turns it off. `FLEET_STRIP_EXTRA="VAR1 VAR2"` adds parent-shell-only vars to the script's `unset` line. `--dry-run` shows the export and unset lines, and for Claude the env proof FAILs `env check failed: env:KEY` when a key never reached the CLI process.
@@ -255,7 +261,11 @@ The launcher warns once and launches without the role when the Codex profile, Op
 - `fleet learn sync` reads `decisions-log.jsonl` (it appears with the first answered call), WATCH events with
   score >= `learn.minScore`, and the goal files of lanes whose goal is achieved. Call decisions
   (`decided-on-call`) arrive as `heard` and are never quizzed until a desk answer or `fleet learn confirm`
-  backs them.
+  backs them. A desk answer's card asks about what was decided: its prompt comes from the call's first paragraph,
+  so a generic question keeps the subject before it ("Widget export EX-02, header row: accept, edit, drop or
+  split?") and a call with no short question still names its subject. An answer that names its pick by letter
+  only ("12a but be careful") shows that option's text on the answer side (`[picked a: ...]`), never in the prompt. `fleet learn curate <lid> --title "<text>"`
+  retitles a card by hand; like the other curate edits it is kept through a rebuild.
 - Teach before test. `fleet learn lesson [--topic T]` shows the terms first (each work subject with a verbatim
   definition and its typed links), then each row in context; every line is a verbatim quote plus its source, and a
   what/why line its quote does not back is dropped and counted, never reworded. Heard rows show "not decided yet".
@@ -265,6 +275,13 @@ The launcher warns once and launches without the role when the Codex profile, Op
   `fleet learn add ... --manual`, or `fleet learn stack L3-L9 --manual` for rows already in the ledger
   (`fleet learn stack` lists the stack, `--auto` moves rows back). Manual cards are served ahead of every auto card,
   in lessons and in the quiz, the newest request first, and `fleet learn rebuild` keeps them (`learn/manual.jsonl`).
+  Rebuild also keeps the auto rows added by hand (`fleet learn add` without `--manual`, DECIDE's learn this) in
+  `learn/adds.jsonl`, since no source re-derives them. It keeps every row LEARN polled from a source
+  (`learn/sourced.jsonl`: a feed like GitHub's events serves only its last 300 events, so a rebuild can't re-poll
+  older ones) and every curate, bump and hand confirm (`learn/edits.jsonl`). `fleet learn keep-adds` backfills all
+  three from an older ledger. Row and card numbers are stable: `learn/ids.jsonl` records every lid and cid issued, a
+  rebuild gives each surviving row and card its old number, and a new one never reuses a number, so `L42` in a note
+  still means the same row after a rebuild (`fleet learn ids` shows the registry).
   They also guide the auto cards: auto rows that share a topic or work subject with a manual row come first among the
   auto rows, `fleet learn examples` lists the manual cards as few-shot examples for LEARN, and an optional
   `learn.json` `autoPrompt` command (bounded by `timeoutSec`, off by default) writes questions for untitled auto rows
@@ -310,7 +327,7 @@ One file per box tunes the desks and lanes instead of the kit's hard-coded defau
 
 ```toml
 # ~/.config/fleet/roles.toml on an acme box
-desks = ["ROUTE", "DECIDE", "AUTH", "WATCH"]   # what `fleet desks up` starts; ROUTE and DECIDE are required
+desks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LISTEN"]   # what `fleet desks up` starts; ROUTE and DECIDE are required
 cost_tag = "acme-ops"                          # desks only; a worker's tag comes from its goal file's costTag
 
 [model]            # Claude lanes only; other CLIs keep their own default
@@ -323,7 +340,7 @@ watch = "event"
 learn = "cron:30m"
 auth = "expiry"
 
-[idle_park]        # auth, watch, learn, browse; a duration or "off". ROUTE and DECIDE are never parked
+[idle_park]        # auth, watch, learn, browse, listen; a duration or "off". ROUTE and DECIDE are never parked
 auth = "15m"
 watch = "off"
 
@@ -336,9 +353,9 @@ timeout = "2m"
 | Setting | Kit default (no file) | What the file changes | Where |
 |---|---|---|---|
 | `model` | `opus` for every Claude lane; other CLIs pass no model | the `--model` of a Claude lane per role (`default` for the rest). With no flag and no file, `fleet launch` prints one stderr line saying the model came from the kit default, and `fleet desks up` prints one `models:` line | `bin/fleet` (launch), `bin/fleet-desks` (each desk's own `--model`, shown by `--dry-run`); `fleet restore` no longer passes ROUTE's model to every desk |
-| `desks` | all six | the desks `fleet desks up` starts; `--only` beats it; `fleet desks status` marks the rest `not in roles.toml desks` | `bin/fleet-desks` |
-| `idle_park` | `off`: a desk is never parked | `fleet tick` shows `park` for a live auth, watch, learn or browse desk idle that long with no unread message under 1 hour old, and `fleet park` accepts it (`fleet cleanup` lists it as `IDLE-DESK`, `--apply` parks it); a message reopens it like any parked lane | `bin/fleet-lifecycle` |
-| `wake` | none: a desk acts on messages | `event`: the desk's brief says to act on messages only and arm no timers (WATCH also skips the live-nudge watcher). `cron:D`: `fleet tick` sends the desk a WAKE message once it has been idle D, at most every D. `expiry`: `fleet tick` checks git-host tokens (`fleet auth renew --events`, at most hourly) and wakes AUTH when one is near its renew window | `bin/fleet-desks` (brief), `lib/fleet_tick_hooks.py` |
+| `desks` | `ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX` (every desk; OUTBOX since #230) | the desks `fleet desks up` starts; `--only` beats it; `fleet desks status` marks the rest `not in roles.toml desks` | `bin/fleet-desks` |
+| `idle_park` | `off`: a desk is never parked | `fleet tick` shows `park` for a live auth, watch, learn, browse or listen desk idle that long with no unread message under 1 hour old, and `fleet park` accepts it (`fleet cleanup` lists it as `IDLE-DESK`, `--apply` parks it); a message reopens it like any parked lane | `bin/fleet-lifecycle` |
+| `wake` | none: a desk acts on messages | `event`: the desk's brief says to act on messages only and arm no timers (LISTEN also skips the live-nudge watcher). `cron:D`: `fleet tick` sends the desk a WAKE message once it has been idle D, at most every D. `expiry`: `fleet tick` checks git-host tokens (`fleet auth renew --events`, at most hourly) and wakes AUTH when one is near its renew window | `bin/fleet-desks` (brief), `lib/fleet_tick_hooks.py` |
 | `cost_tag` | none | `FLEET_COST_TAG` and `fleet.cost_tag=<tag>` in `OTEL_RESOURCE_ATTRIBUTES` for every desk launch. A worker takes `costTag` from its goal file, and `fleet launch --cost-tag T` beats both. The tag is kept in the roster, so a resume keeps it. A lane carries only its own tag: a `fleet.cost_tag` it would inherit from a tagged desk's shell or the tmux server is dropped, and an untagged lane gets no `FLEET_COST_TAG` | `bin/fleet` |
 | `register_renew` | none | `fleet tick` runs `run` with `sh -c` when `every` has passed since the last run, bounded by `timeout` (default 60 s), with the live lanes as JSON on stdin; output goes to `$FLEET_STATE/logs/register-renew.log`, and a failure never fails the tick | `lib/fleet_tick_hooks.py` |
 
@@ -348,19 +365,30 @@ The kit has no scheduler: `wake` and `register_renew` run only when ROUTE runs `
 
 ## Cost mode (`fleet cost-mode`)
 
-One switch for a cheaper fleet (issue #147). `fleet cost-mode on` turns on a preset that sits under your roles.toml, so precedence is a CLI flag, then roles.toml, then the cost-mode preset, then the kit default. `fleet cost-mode off` takes it away again, and `fleet cost-mode status [--json]` shows what it changes. The mode never edits roles.toml; its state is `$FLEET_STATE/cost-mode.json`, and `FLEET_COST_MODE=on|off` in the environment beats that file.
+A cheaper fleet without giving up your models (issues #147, #267). `fleet cost-mode on` turns on a preset that sits under your roles.toml, so precedence is a CLI flag, then roles.toml, then the cost-mode preset, then the kit default. `fleet cost-mode off` takes it away again, and `fleet cost-mode status [--json]` shows what it changes. The mode never edits roles.toml; its state is `$FLEET_STATE/cost-mode.json`, and `FLEET_COST_MODE=on|off` in the environment beats that file.
 
-| With the mode on | What changes |
+The preset comes in parts, and you pick them. **No model changes unless you ask for the `model` part.**
+
+```
+fleet cost-mode on                   # wake, idle_park and auto: the loops and always-on items go quiet, every model stays
+fleet cost-mode on model             # only the cheaper models
+fleet cost-mode on all               # every part (model included): the full preset from before v0.56.0
+fleet cost-mode on auto idle_park    # just these; `on` again with another list replaces the set
+```
+
+Parts are `model`, `wake`, `idle_park` and `auto` (aliases `idle-park`, and `loops` for `auto`). Changing the set while on is safe: adding `auto` saves the current `fleet auto` state and turns it off, dropping it puts that state back. In the environment, `FLEET_COST_MODE=on` takes the default set and `FLEET_COST_MODE_PARTS=model,wake` (or `all`) picks others. A `cost-mode.json` written before v0.56.0 has no part list and reads as the default set, so a fleet that had the mode on keeps its models from then on.
+
+| Part, with the mode on | What changes |
 |---|---|
-| models | Claude desks, the probe and workers get `sonnet`. A worker whose goal file has `complexity` (1 to 10) at or above `cost_worker_top_model_min_complexity` (roles.toml, default 4) gets `opus`; a goal with no `complexity` gets sonnet and a launch note |
-| wake | `event` for ROUTE, DECIDE, WATCH, LEARN and BROWSE, `expiry` for AUTH |
-| idle_park | `15m` for AUTH, WATCH, LEARN and BROWSE (a parked desk comes back on a message) |
-| WATCH and LEARN auto | turned off through the `fleet auto` store, after saving how each was set |
-| artifacts | a Claude lane launches with `CLAUDE_CODE_DISABLE_ARTIFACT=1`; `--env CLAUDE_CODE_DISABLE_ARTIFACT=0` turns it back on for that lane |
-| long contexts | a plain `fleet reopen` of a Claude lane whose last context is over `cost_fresh_context_tokens` (default 120000) starts fresh from its handoff instead of resuming the whole transcript |
-| spend cap | with roles.toml `cost_cap` and `cost_source` (a command printing today's spend on line 1, then optional `<lane> N` lines, in whatever unit you track, e.g. tokens), status shows spend against the cap and the top 3 lanes; from 80% `fleet ls` and launches warn, and from 100% an explicit `fleet launch` or `fleet reopen` needs `--yes`. Messages, restore and desks up are never blocked, and a failing source reads as "spend unknown" |
+| `model` (only when asked) | Claude desks, the probe and workers get `sonnet`. A worker whose goal file has `complexity` (1 to 10) at or above `cost_worker_top_model_min_complexity` (roles.toml, default 4) gets `opus`; a goal with no `complexity` gets sonnet and a launch note |
+| `wake` | `event` for ROUTE, DECIDE, WATCH, LEARN, BROWSE and LISTEN, `expiry` for AUTH |
+| `idle_park` | `15m` for AUTH, WATCH, LEARN and BROWSE (a parked desk comes back on a message; LISTEN is never parked) |
+| `auto` | WATCH, LEARN and LISTEN automated ticks turned off through the `fleet auto` store, after saving how each was set; WATCH also skips its scheduled suggested-repo refresh and holds the repo call |
+| artifacts (any parts) | a Claude lane launches with `CLAUDE_CODE_DISABLE_ARTIFACT=1`; `--env CLAUDE_CODE_DISABLE_ARTIFACT=0` turns it back on for that lane |
+| long contexts (any parts) | a plain `fleet reopen` of a Claude lane whose last context is over `cost_fresh_context_tokens` (default 120000) starts fresh from its handoff instead of resuming the whole transcript |
+| spend cap (any parts) | with roles.toml `cost_cap` and `cost_source` (a command printing today's spend on line 1, then optional `<lane> N` lines, in whatever unit you track, e.g. tokens), status shows spend against the cap and the top 3 lanes; from 80% `fleet ls` and launches warn, and from 100% an explicit `fleet launch` or `fleet reopen` needs `--yes`. Messages, restore and desks up are never blocked, and a failing source reads as "spend unknown" |
 
-Off restores exactly what was there before: the preset layer goes away, and WATCH and LEARN auto get back their saved state (a `fleet auto off --for 2h` comes back with its original end time). If you changed `fleet auto` by hand while the mode was on, `off` keeps your change and says so. Running lanes keep their model both ways; the mode applies to new launches and reopens, and a lane launched with an explicit `--model` keeps it. A desk the preset parked stays parked by design after `off` until a message reopens it. `fleet ls` adds one `cost mode: on (...)` line while the mode is on, and status lists running lanes whose model differs from what the mode would pick. With the mode on, status warns about a `cron:D` wake between 5m and 15m (too frequent to save much, too slow to feel live).
+Off restores exactly what was there before: the preset layer goes away, and WATCH, LEARN and LISTEN auto get back their saved state (a `fleet auto off --for 2h` comes back with its original end time). If you changed `fleet auto` by hand while the mode was on, `off` keeps your change and says so. Running lanes keep their model both ways; the mode applies to new launches and reopens, and a lane launched with an explicit `--model` keeps it. A desk the preset parked stays parked by design after `off` until a message reopens it. `fleet ls` adds one `cost mode: on (..., parts ...)` line while the mode is on, and with the `model` part status lists running lanes whose model differs from what the mode would pick. With the mode on, status warns about a `cron:D` wake between 5m and 15m (too frequent to save much, too slow to feel live).
 
 ## Lifecycle
 
@@ -383,6 +411,37 @@ ROUTE keeps the fleet small by parking lanes that are finished and bringing them
 - **Restore** (`fleet restore`, `tafk restore`) brings a fleet back after a mass death, such as every lane SIGTERMed at once by one bad `pkill`. In order, it: (1) writes the handoff of each dead desk whose `handoff/NAME.md` is missing or older than its Claude transcript; (2) runs `fleet desks up --resume --handoff $FLEET_STATE/handoff` with the cli and dir from ROUTE's roster row, so each desk resumes its own session id and keeps its own model; a desk with no session left to resume starts a new one on its handoff; (3) parks (`--no-compact`) and reopens each worker whose status is live, whose goal is active and whose pane is dead, so it resumes its own session id. Parked, done, achieved, stopped and live lanes are left alone, and so are desks a `roles.toml` leaves out or has idle-parked. A live pane whose recorded CLI pid is gone (a restarted tmux server hands out old pane ids again) is reported, never touched. Each lane line in the plan carries its last `fleet.log` line, so you can see how it ended: `wrapper got SIGTERM`, `wrapper got SIGHUP`, `exited rc=`, `stopped` or `parked`. `--dry-run` prints the plan and writes nothing. The command is safe to rerun: a roster `restorePending` marker lets a rerun finish a lane that was parked but not reopened. It ends with `fleet ls` and exits nonzero when anything was left undone. Only ROUTE (or the human) runs it.
 - **Forget** (`fleet forget NAME`) archives one roster row with its inbox and cursor under `$FLEET_STATE/archive/forgotten/` and drops it, for a lane that is gone for good (a retired desk such as ORCHESTRATOR or DECISIONS, which `fleet tick` marks `forget` once its pane is dead). It refuses a lane whose pane is alive unless `--force`.
 
+## Who opened this PR
+
+`fleet who-opened` traces a PR to the lane session and transcript behind it, from a private ledger on this box
+(`$FLEET_STATE/pr-ledger.jsonl`, mode 0600, never pushed), so no session id has to go into a public commit or PR
+(issue #213):
+
+```bash
+fleet who-opened acme/widgets#42         # or the PR URL
+# acme/widgets#42  https://github.com/acme/widgets/pull/42
+# opened by: lane fix-42 (claude)  session 1111...  [hook 2026-01-02T03:04:05Z]
+#   transcript: ~/.claude/projects/<project>/1111....jsonl
+fleet pr-ledger backfill                 # read Claude Code's pr-link transcript records now (fleet tick does it daily)
+fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for a PR the hook or shim missed
+```
+
+- Claude lanes record a row on `gh pr create` (or `glab mr create`) through the role PostToolUse Bash hook. A lane picks
+  up the hook on its next launch or reopen.
+- Codex, OpenCode, Kiro and agy lanes record through a `gh` shim (issue #232): every lane's launch script puts
+  `lib/pr-shim` first on PATH. That `gh` runs the next `gh` on PATH (your own gh wrapper included, same args and env),
+  passes stdout, stderr and the exit code through, and on a `gh pr create` that exits 0 records the PR URL with the
+  lane name and its roster session id. Every other command and a shell outside a lane get the real gh untouched; a
+  claude lane leaves the row to its hook, so each PR gets one row. A `gh pr create` from a terminal (a codex PTY
+  command) runs under `script(1)`, so gh still has its terminal, and is recorded too (issue #238). A lane picks it up
+  on its next launch or reopen. Codex lanes keep their login shell setup: they get
+  `ZDOTDIR=<kit>/lib/pr-shim/zdotdir`, whose startup files run your own (from your `ZDOTDIR`, else `$HOME`) and then
+  put the shim back in front, since macOS path_helper, your `.zprofile` and the `.zshrc` codex's shell snapshot
+  sources would put the real gh ahead of it. `FLEET_PR_SHIM=0` (at launch or in the
+  lane) turns the shim off.
+- The backfill covers every Claude Code session on the box, lane or not, from its `pr-link` transcript records. Claude
+  Code writes one whenever a session links a PR, so a backfill row reads "linked by"; a hook row ranks above it.
+
 ## PR loops
 
 `fleet pr-loop` keeps each PR that waits on you moving in its own standing goal lane (issue #115). A sweep reads PR
@@ -396,6 +455,32 @@ fleet pr-loop start acme/widget#12 --as reviewer --cli claude   # one PR by hand
 fleet pr-loop snapshot github acme/widget#12 | fleet pr-loop eval   # state, reasons, next action (no side effects)
 fleet pr-loop ls                         # KEY AS LANE STATE NEXT UPDATED
 fleet pr-loop wake acme/widget#12 --why "new comment"
+fleet pr-loop discover                   # PENDING / TASK-CANDIDATE lines from the prSweep hosts in watch.json
+```
+
+More than one GitHub account (each owning its own repos)? List each account's owners on its prSweep github entry
+(`{"kind": "github", "account": "<login>", "owners": ["<owner>"]}`): every snapshot, wake re-snapshot and DECIDE
+subject read of that owner's PRs then runs as that account, and a PR by any listed account reads as ours, with no
+`GH_TOKEN` by hand (issue #258).
+
+- WATCH sweeps your own work (issue #206): with a `prSweep` block in watch.json it finds, every `everyMin` minutes,
+  the PRs that request your review and the PRs you opened, on GitHub (`gh`), Bitbucket Cloud and GitLab, plus the tickets
+  assigned to you (GitHub issues, Jira). New pending PRs go to DECIDE as one `PR-SWEEP` line that DECIDE forwards to
+  ROUTE, which starts the loop lanes with `fleet pr-loop sweep <file>`; each new ticket is a TASK-CANDIDATE call.
+  WATCH never posts or merges.
+  Each sweep pass also prints one line to the `fleet watch run` output (and the watch log), so a restarted loop shows
+  its first sweep without reading state files (issue #261):
+  `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`, plus
+  `fleet watch: pr-sweep host <name> failed: <reason> (<n> errors)` per failing host. The reason is a fixed word
+  (`auth`, `http-404`, `timeout`, `network`, `rate-limited`, `not-found`, `bad-config`, `no-identity`, `error`), never
+  the host's error text, so no token, account or repo owner reaches the output. A pass that is not due prints nothing.
+
+```json
+"prSweep": {"everyMin": 15,
+  "hosts": [{"kind": "github"},
+            {"kind": "bitbucket", "repos": ["workspace/repo"],
+             "auth": {"type": "basic", "user": "me", "token": "keychain:bitbucket-token"}}],
+  "tickets": [{"kind": "github"}]}
 ```
 
 - A PR is `waiting-on-us`, `waiting-on-them` or `done`. You are its author when you opened it or its ticket (from the
@@ -464,8 +549,9 @@ The format is saved verbatim (a trailing space stays). `status-left-length` is s
 fleet-goal new <goal.json> --goal "<text>" [--report-to NAME]
 fleet-goal check <goal.json>        first line OK or FAIL <path>: <why>; exit 0/1
 fleet-goal condition <goal.json> [--report-to NAME] [--turns N]
+fleet-goal wait <goal.json>         GOAL WAIT: <call ids> (exit 0) when only open calls remain, else NOT WAITING: <why>
 ```
-`check` needs `goal` (a string, or an object with a non-empty `title` or `objective`), `phases[{id}]` (`title` optional), `nextAction`, `done[]`, `openCalls[{id,question,status}]` (calls waiting on DECIDE, each carrying its Q id; a file that still uses the legacy name `openForHuman` is read as is, one of the two per file), `decisions[{id,decision}]`, and ISO-8601 `at` stamps where present. `condition` prints a `/goal` line under 4000 characters that names the file, says the file wins, requires the `fleet-goal check` OK line after the last edit and, after it, one `GATE <id> PASS` line per `gates` key (the session's own text, the check command's own output or any later command's output all count; a gate line only before that check, or only quoted in the condition, hook feedback or a peer message, does not), has a `GOAL HALT: <reason>` exit, a turn bound, and ends the turn when only `openCalls` items remain. A FAIL line names the field and what is missing (`phases[0]: missing id`, `openCalls[2]: missing status`).
+`check` needs `goal` (a string, or an object with a non-empty `title` or `objective`), `phases[{id}]` (`title` optional), `nextAction`, `done[]`, `openCalls[{id,question,status}]` (calls waiting on DECIDE, each carrying its Q id; a file that still uses the legacy name `openForHuman` is read as is, one of the two per file), `decisions[{id,decision}]`, and ISO-8601 `at` stamps where present. `condition` prints a `/goal` line under 4000 characters that names the file, says the file wins, requires the `fleet-goal check` OK line after the last edit and, after it, one `GATE <id> PASS` line per `gates` key (the session's own text, the check command's own output or any later command's output all count; a gate line only before that check, or only quoted in the condition, hook feedback or a peer message, does not), has a `GOAL HALT: <reason>` exit, a turn bound, and a wait end: when only `openCalls` items remain, the lane runs `fleet-goal wait <goal.json>` as its last command and the goal ends on that GOAL WAIT output (a GOAL WAIT the session only types does not count). `wait` refuses (NOT WAITING, exit 1) unless at least one call has status `open` and every phase and gate is in `done[]` or named in an open call's `blocks` list. With `FLEET_NAME` set it leaves `$FLEET_STATE/goal-wait/<name>.json`, and the next message that can unblock the wait (from ROUTE or DECIDE, a relayed `[answer ...]`, or one naming a waiting call id; never a record-only note or peer chatter) types the lane's `/goal` back once the lane is idle with an empty input box, so the work resumes inside an active goal (#259). `fleet goal-rearm <name> [--turns N]` does the same by hand, from the roster's goal file. A FAIL line names the field and what is missing (`phases[0]: missing id`, `openCalls[2]: missing status`).
 
 ## Fleet UI
 
@@ -733,12 +819,29 @@ python3 test/run_all.py --serial   # one file at a time
 
 Each file runs in its own process group with a private `TMPDIR` and the caller's `FLEET_*` and `TMUX*` variables removed, so a run inside a lane never touches the live fleet. A file over the timeout is stopped (its process group, then anything still naming its `TMPDIR`) and counted as `TIMEOUT`. Every file's output is kept in `<logs>/<file>.log` and the results in `<logs>/results.tsv`. The run ends with one line per failed or timed-out file and a `run_all: PASS|FAIL` summary, and exits 1 on any failure. The slowest files from the last run start first (`~/.cache/tafk-tests/timings.tsv`), and a python file whose last run took over 30 s is split into shards of whole test methods. The file passes only if every shard does.
 
+### ROUTE lane eval (live, opt-in)
+
+`test/eval_route_lanes.py` measures ROUTE's lane judgment from the outside: does a task become the right number of lanes? It is a live eval that spends model calls (Opus, the ROUTE desk's model, by default), so it is opt-in and not part of `run_all.py`.
+
+```bash
+python3 test/eval_route_lanes.py                     # every scenario once, against this tree's ROUTE text
+python3 test/eval_route_lanes.py --repeat 3          # repeats show the variance; a scenario passes only if every run does
+python3 test/eval_route_lanes.py --scenario six-independent --root ~/.wt/tafk/my-branch   # another tree's role text
+python3 test/eval_route_lanes.py --list              # the scenarios
+```
+
+Each scenario in `test/fixtures/route_eval/*.json` is a TASK plus the facts ROUTE can see (issues with titles, bodies and the files they touch, live lanes) and the expected result: 6 independent issues become 6 lanes; the same kind of task in the shape DECIDE forwards it live (a lookup by repo, two same-script pairs, no file paths in the bodies) becomes 4 to 6 lanes, where a pair may share a lane only with a reason; 2 issues that rewrite the same function become 1 lane that says why; 1 large issue with three independent parts becomes 3 lanes; an item a live lane already owns starts no lane and is sent to that lane.
+
+ROUTE runs headless (`claude -p` on the subscription) with its real role text (`roles/route.md` plus the tree's fleet rules), its role settings, the fleet-mesh server and the kit plugin, but without your user settings or home `CLAUDE.md`. DECIDE's forward line, built by the tree's own `lib/fleet_decisions.py`, waits in ROUTE's inbox. Each run gets a private `FLEET_STATE`, config dir and tmux socket, so it never touches the live fleet, and the cross-session tools are off. A `fleet` shim passes every `fleet launch` through the tree's real `fleet launch --dry-run`: a launch it refuses reaches ROUTE as-is and is not counted, and an accepted one is recorded instead of started. `gh` serves only the scenario's issues.
+
+The report gives one verdict per run (`PASS`, `FAIL`, or `INVALID` for a timeout or a run that never read its inbox), the lanes started against the lanes expected (a lane counts its goal's `parent` or `--parent` as its item), wrong bundles, missed splits and bundles without a reason, then one line per scenario. Every run's transcript, shim log and scratch state stay under `--out` (default `/tmp/route-eval-<time>`). Exit: 0 all pass, 1 any fail, 2 invalid only. Knobs: `--model`, `--timeout` (seconds per run, default 900), `--max-turns`, `--jobs`, and the `EVAL_ROUTE_*` env twins. `python3 -m unittest test/test_eval_route_score.py` checks the scorer and the shims without a model, and it is part of `run_all.py`.
+
 One file at a time:
 
 ```bash
-python3 -m unittest test/test_listen.py # WATCH UI: parsing, routing, secrets, classifier contract, sources, page
+python3 -m unittest test/test_listen.py # LISTEN UI: parsing, routing, secrets, classifier contract, sources, page
 python3 -m unittest test/test_feed.py   # fleet feed: whosaid and ?from=N servers, resume, filler, batching, status notes, token never leaks
-bash test/test_listen.sh      # WATCH UI in a real tmux pane on a private socket: layout, live filter, page, quit
+bash test/test_listen.sh      # LISTEN UI in a real tmux pane on a private socket: layout, live filter, page, quit
 python3 -m unittest test/test_mesh.py   # fleet-mesh delivery, reopen, decisions log
 python3 -m unittest test/test_wake_splice.py   # typed wakes: input-box guard, and a vim NORMAL-mode fake Claude box gets the whole pointer (#38)
 bash test/test_remote.sh     # fleet remote: sandboxed sshd/firewall stubs, tripwire sudo, private tmux socket; never touches this host
@@ -753,7 +856,7 @@ python3 -m unittest test/test_refute.py   # refute before open (#62): a refuted 
 python3 -m unittest test/test_stale.py   # stale calls (#63): claim refs changed, recheckAfter, card age
 python3 -m unittest test/test_call_ttl.py   # call TTL, age on every surface, PR re-check before a post (#140)
 python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call in one table (#141)
-python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_learn.py test/test_ui_auto.py   # `fleet auto`: WATCH/LEARN automation on|off, --for, gates, page toggle (#142)
+python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_learn.py test/test_ui_auto.py   # `fleet auto`: WATCH/LEARN/LISTEN automation on|off, --for, gates, page toggle (#142)
 python3 -m unittest test/test_side_guard.py   # side runs: decision calls refused, peer_send only to the parent as <parent>/<id>
 python3 -m unittest test/test_watch_serve.py   # WATCH page: loopback + token (403 without), page action = pane key, same state
 python3 -m unittest test/test_probe.py test/test_probe_roles.py   # DECIDE probes: read verbs, calls, nuke/resume, stats, host allow-list
@@ -767,6 +870,8 @@ bash test/test_desks_default.sh               # desks by default: installer step
 bash test/test_desks_only.sh                  # desks up --only: named desks only, placement, --resume one desk, unknown name (#101)
 bash test/test_desks_restart.sh               # desks restart: a desk restarts itself from its own pane, detached, same session, ROLE-CURRENT, timeout (#161), a typed draft in the input box (#171) or a dialog on screen (#179) keeps the desk; a name held outside the pane stops nothing, one retry, the holder named (#180)
 bash test/test_desks_restart_clis.sh          # desks restart: ROLE-CURRENT on codex, kiro, agy, opencode desks: current ok, stale or missing FAIL (#172)
+bash test/test_desks_restart_rearm.sh         # desks restart: a standing watch that stopped with the old pane runs again in the new one, from the transcript via the resume prompt; ended, stale and duplicate tasks are not re-armed (#246)
+bash test/test_desks_restart_stale_pane.sh    # desks restart: LEARN stopped inside WATCH's desks up is OK, not a false FAIL; two restarts queued at once; the verdict is the desk's pane; the desks layout lock (#228)
 bash test/test_opencode_resume.sh             # an OpenCode resume keeps its session id and roster mode (#102)
 bash test/test_opencode_fresh.sh              # a fresh OpenCode launch records only a session it created (#104)
 bash test/test_show.sh                        # fleet show: every mode, mosh viewer, shim drops chafa's set-option, FLEET_DESK_PASSTHROUGH default on, =0 opt-out, never off
@@ -794,7 +899,7 @@ bash test/test_lifecycle_park_kiro_agy.sh   # park for kiro and agy lanes
 bash test/test_lifecycle_sides.sh           # side runs follow the parent: killed on park, --keep-sides, ORPHAN-SIDE, cleanup --kill-orphans, listed under the parent
 bash test/test_fleet.sh       # fleet launch (dry run + stub CLIs on a private tmux socket); run with FLEET_* unset
 bash test/test_roles.sh       # role files and launch wiring; run with FLEET_* unset
-bash test/test_launch_env.sh  # fleet launch --env, FLEET_STRIP_EXTRA, FLEET_PRELAUNCH_HOOK, env proof (issue #4)
+bash test/test_launch_env.sh  # fleet launch --env, FLEET_STRIP_EXTRA, FLEET_PRELAUNCH_HOOK, env proof (issue #4); on macOS a bash-script stub is a SKIP with the reason, a hidden env on any other process FAILs env-unreadable
 bash test/test_privacy.sh     # no personal data in the repo (FLEET_PRIVACY_TERMS=a|b adds names)
 python3 -m unittest test/test_contracts.py   # four-desks contracts (WATCH, probe) and the watch|learn|probe dispatch
 bash test/test_learn.sh       # fleet learn: ledger, sync, quiz, 24 h proof with an injected clock, export
@@ -812,6 +917,7 @@ python3 -m unittest test/test_side_mcp.py   # side runs over MCP: side_start|end
 python3 -m unittest test/test_side_watch.py   # side runs: watcher marks done/timeout/failed, kills past the bound, one parent message
 python3 -m unittest test/test_side_run.py   # fleet side run -- CMD: detached, no tty, env contract, exit + tokens recorded
 python3 -m unittest test.test_pr_loop   # PR loops: waiting-on-us predicate, ownership, registry, GitHub producer on a stub gh, WATCH wake
+python3 -m unittest test.test_pr_sweep  # WATCH's own-work sweep on a stub gh and a stub Bitbucket server: review request, authored PR, tickets, intake forward
 bash test/test_pr_loop.sh     # PR loops end to end: sweep, idempotent start, role guard, wake, park guard, a real goal-lane start
 python3 -m unittest test/test_watch_ado.py test/test_watch_gitlab.py test/test_watch_confluence.py test/test_watch_github.py test/test_watch_jira.py test/test_watch_bitbucket.py   # WATCH adapters on recorded fixtures
 python3 -m unittest test/test_watch_webhook.py   # WATCH webhook receiver: signatures, loopback-only bind, spool, webhook+poll dedupe
@@ -837,12 +943,12 @@ python3 -m unittest test/test_watch_webhook.py   # WATCH webhook receiver: signa
 
 ```
 fleet watch run [--once] [--force] [--source NAME] [--json]   poll due sources; route to DECIDE and LEARN, never ROUTE
-fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential; --live: call sources, route and transcript liveness
+fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential; WARN when prSweep is missing while WATCH is on; --live: call sources, route and transcript liveness
 fleet watch status [--once] [--interval S]                      terminal status pane (j/k select, p poll, z pause, r resume, h release held, q quit)
 fleet watch stats [--json]                                      counts per kind, dropped per rule
 fleet watch snapshot [--compact]                                snapshot() JSON
 fleet watch poll-now|pause|resume NAME, fleet watch release-held   the pane's verbs (shared with `fleet watch serve`)
-fleet watch live-nudge hook|ensure|run [--once]|ack|tee|status     keep WATCH on the live call across resumes (below)
+fleet watch live-nudge hook|ensure|run [--once]|ack|tee|status     keep LISTEN on the live call across resumes (below)
 fleet watch active refresh|show [--all]|init [--force]|status   GitHub repos ranked by your own activity: the suggestion (#149)
 fleet watch repos suggested|accepted|accept R..|drop R..|ask    the accepted repos WATCH polls; only you change them (#166)
 fleet watch webhook serve [--config F] [--bind A] [--port N]    optional loopback webhook receiver (7349)
@@ -891,39 +997,42 @@ nothing is polled until you answer the call.
 A private account is watched like any other, but `show`, `status`, `init` and the loop's log print only its repo
 count. Its source reads it with `"account": "<login>"` and its own `cmd:gh auth token --user <login>` reference.
 The scheduled loop (`fleet watch run`) refreshes a missing list or one older than `refreshHours`, but never while
-WATCH auto is off or cost mode is on (#147, checked on its own since `FLEET_COST_MODE=on` leaves auto alone);
+WATCH auto is off or cost mode is on with its `auto` part (#147, #267; checked on its own since `FLEET_COST_MODE=on` leaves auto alone);
 `fleet watch active refresh` always runs. With nothing accepted, a sentinel source polls nothing (no error), and the
-old suggestion stays when a refresh fails. Cost mode also holds the repo call. Problem probes run only during an
+old suggestion stays when a refresh fails. Cost mode's `auto` part also holds the repo call. Problem probes run only during an
 active whosaid call (#166), and `fleet watch repos accepted` says when none of their repos are set. `init` seeds the whosaid cursor at the newest
 meeting, so the backlog is not routed to DECIDE.
 
-**Turning the automation off (#142).** WATCH and LEARN do work on their own: scheduled polls, probes, timer nudges,
-LEARN's sync. To quiet that without stopping the desks:
+**Turning the automation off (#142, #208).** WATCH, LEARN and LISTEN do work on their own: scheduled polls and
+probes (WATCH), the live-call watcher and problem probes (LISTEN), LEARN's sync. To quiet that without stopping the desks:
 
 ```
-fleet auto off [watch|learn|all] [--for 2h] [--why TEXT]   stop the automated ticks; --for turns them back on by itself
-fleet auto on [watch|learn|all]                            back on now
+fleet auto off [watch|learn|listen|all] [--for 2h] [--why TEXT]   stop the automated ticks; --for turns them back on by itself
+fleet auto on [watch|learn|listen|all]                            back on now
 fleet auto status [--json]                                 WATCH auto: off (since 14:02, back on at 16:02)
-fleet desks status                                         each desk live or down, plus WATCH/LEARN auto
+fleet desks status                                         each desk live or down, plus WATCH/LEARN/LISTEN auto
 ```
 
 It is on by default and stored in `$FLEET_STATE/auto.json`, so it survives a desk restart. While off, the scheduled
 path prints why it skipped; explicit commands still run (`fleet watch run --once`, `fleet watch poll-now NAME`,
 `fleet probe start`, `fleet learn sync --force`), and the desks keep reading their inboxes. Each flip writes a row
-to the decisions log, so ROUTE sees it. The fleet ui page and the `fleet watch status` pane (`a`) toggle it too.
+to the decisions log, so ROUTE sees it. `listen` is a third desk: with no `listen` entry in `auto.json`, LISTEN follows
+WATCH's entry (so an old `fleet auto off watch` keeps the live-call half off too); an explicit `fleet auto on listen`
+or `off listen` stands on its own. The fleet ui page and the `fleet watch status` pane (`a`) toggle it too.
 
-**The live-call watch survives a resume (#134).** A Claude Code Monitor dies with its session (a resume, an account
-swap) and stops after 60 minutes, so WATCH gets two non-LLM helpers. Its `SessionStart` hook (startup and resume,
-`roles/watch.claude.json`) runs `fleet watch live-nudge hook`, which tells the session to arm the live-call watch now
-and names the newest live transcript. It also runs `ensure`, which starts `fleet watch live-nudge run` in its own tmux
+**The live-call watch survives a resume (#134, moved to LISTEN in #208).** A Claude Code Monitor dies with its session
+(a resume, an account swap) and stops after 60 minutes, so LISTEN gets two non-LLM helpers. Its `SessionStart` hook
+(startup and resume, `roles/listen.claude.json`; it was `roles/watch.claude.json` before #208) runs
+`fleet watch live-nudge hook`, which tells the session to arm the live-call watch now and names the newest live
+transcript. It also runs `ensure`, which starts `fleet watch live-nudge run` in its own tmux
 session (`<fleet session>-bg`, so the fleet's windows and `fleet cleanup` never see it); `fleet desks up` ensures it
 too. The watcher polls `$FLEET_LIVE_GLOB` (else `"glob"` in `$FLEET_STATE/live-nudge.json`, else
-`~/Recordings/.live/*.jsonl`), and each new file modified in the last 15 minutes sends WATCH one `LIVE-CALL <path>`
-message with a wake, naming the call's age (from the transcript's `meta.started`). While WATCH is stopped or parked,
-the file waits: the watcher never reopens a desk. A Monitor also stops mid-call, so WATCH pipes it through
+`~/Recordings/.live/*.jsonl`), and each new file modified in the last 15 minutes sends LISTEN one `LIVE-CALL <path>`
+message with a wake, naming the call's age (from the transcript's `meta.started`). While LISTEN is stopped or parked,
+the file waits: the watcher never reopens a desk. A Monitor also stops mid-call, so LISTEN pipes it through
 `fleet watch live-nudge tee`, which refreshes a heartbeat on each line (`fleet watch live-nudge ack` refreshes it by
 hand). While the newest transcript still grows (modified within `$FLEET_LIVE_GROW_SECS`, default 180, and not marked
-ended) and neither the heartbeat nor the last nudge is newer than `$FLEET_LIVE_RENUDGE_SECS` (default 600), WATCH gets
+ended) and neither the heartbeat nor the last nudge is newer than `$FLEET_LIVE_RENUDGE_SECS` (default 600), LISTEN gets
 a `LIVE-CALL re-arm` message, at most once per that window (#136).
 
 The `call` source's dir mode (`dir` + `glob`, `staleSecs`) follows the newest transcript. A `groupOnly` guard (on by
@@ -941,7 +1050,7 @@ expose it through your own tunnel if you want push. Each `webhook` source in wat
 `POST /hook/<name>`, with its HMAC secret given by reference. A delivery with a bad signature is refused. A good one
 lands in the same pipeline as the poll, so a webhook plus the next catch-up poll of the same change make one event.
 
-## WATCH UI
+## LISTEN UI
 
 `fleet listen` opens a tmux pane that follows a live call or chat, shows the transcript filtered to the speakers you care about, and routes what it hears. It consumes text only: bring your own transcriber or meeting exporter.
 
@@ -951,7 +1060,7 @@ fleet listen [--source file|stdin|command|replay|teams-transcript ARG] [--speake
 ```
 
 ```
-+-- WATCH: weekly sync ---------------------------------------------------- 00:23:41 +
++-- LISTEN: weekly sync --------------------------------------------------- 00:23:41 +
 | filter: Alice_Example, Bob_Example   [f]ilter  [p]ause  [m]ark  [o] page  [q]uit  [?] |
 +------------------------------------------------------------------------------------+
 | 15:22:58 Alice_Example  can we get the retry change into this week?               |
@@ -975,7 +1084,7 @@ fleet listen [--source file|stdin|command|replay|teams-transcript ARG] [--speake
 | A decision made on the call | ROUTE + `decisions-log.jsonl` | `kind: decided-on-call`, `confirmed: false`; never closes a desk call |
 | Unsure (hedged) | ROUTE | marked `uncertain` |
 | A line naming a PR, ticket, build or repo | DECIDE, as `PROBE-ASK <owner/repo> "<line>" (who, clock)` | intake runs `fleet probe start`; one per repo per call, at most 5 per call, 60 s apart (`probe` config); off with `probe.enabled: false` |
-| A line stating a problem with no target (timeout, slowdown, regression, failure, unknown cause) | ROUTE, as one `PROBE-REQUEST` (plus a `PROBLEM "<line>" (who, clock)` data line) for a read-only problem probe over the repos the human accepted, narrowed to `probe.problemRepos` when set (nothing accepted: no probe, #181) | the probe reports up to 3 solutions; DECIDE shows them as `fix 1..3`, no, nuke (every candidate repo, #162), and a fix pick forwards one `TASK ... by human:<Qn>`; same caps and dedup per problem; off with `probe.problems: false` or WATCH auto off (#144) |
+| A line stating a problem with no target (timeout, slowdown, regression, failure, unknown cause) | ROUTE, as one `PROBE-REQUEST` (the one line LISTEN sends ROUTE; plus a `PROBLEM "<line>" (who, clock)` data line) for a read-only problem probe over the repos the human accepted, narrowed to `probe.problemRepos` when set (nothing accepted: no probe, #181); only while a whosaid call is live (`fleet probe start --problem` with no live call prints `NO CALL: problem probes run only while a whosaid call is live` and exits 3), and only LISTEN, decide or the human may start one, WATCH is refused (#208) | the probe reports up to 3 solutions; DECIDE shows them as `fix 1..3`, no, nuke (every candidate repo, #162), and a fix pick forwards one `TASK ... by human:<Qn>`; same caps and dedup per problem; off with `probe.problems: false` or LISTEN auto off (#144) |
 | A spoken or pasted secret | nowhere | the pane says one appeared; the text is dropped before any classifier sees it |
 | Anything else | nowhere | no message |
 
@@ -987,7 +1096,7 @@ fleet listen [--source file|stdin|command|replay|teams-transcript ARG] [--speake
 - The speaker filter decides what the pane and page show and what gets routed; it is applied at draw time, so widening it brings earlier lines back. `me` lines always show and route (its own questions are not sent to the desk).
 - Keys: `f` change the speaker filter live (the source keeps running), `p` freeze the view, `m` mark the moment, `o` start the explainer page, `?` help, `q` quit.
 - `--page` (or `o`) serves a local explainer page on 127.0.0.1 only (stdlib HTTP, no build step): what is being discussed, glossary terms translated, the SAY THIS list, the calls and actions created, and "load more" for earlier lines.
-- Placement: by default a new window in the fleet session; `--pane-right-of NAME` splits right of a lane; `--here` runs in the current terminal (`stdin` and `--plain` always do). The pane sends as `WATCH` (`--name`). It runs with `FLEET_ROLE=watch` and tags its tmux pane `@fleet-desk watch`, so `fleet cleanup` does not count its window as an orphan (the retired `@fleet-listener 1` tag is no longer skipped). `q`, SIGTERM and killing the pane all send the held batch and stop the source.
+- Placement: by default a new window in the fleet session; `--pane-right-of NAME` splits right of a lane; `--here` runs in the current terminal (`stdin` and `--plain` always do). The pane sends as `LISTEN` (`--name`; it was `WATCH` before #208). It runs with `FLEET_ROLE=listen` and tags its tmux pane `@fleet-desk listen`, so `fleet cleanup` does not count its window as an orphan (the retired `@fleet-listener 1` tag is no longer skipped). `q`, SIGTERM and killing the pane all send the held batch and stop the source.
 
 Config, `$FLEET_STATE/listener.json` (or `--config`; `//` comment lines allowed):
 ```jsonc

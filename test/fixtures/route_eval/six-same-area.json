@@ -1,0 +1,95 @@
+{
+  "id": "six-same-area",
+  "about": "the live incident's shape: a TASK, DECIDE's lookup by repo, and two same-script pairs whose bodies name no files -> 4 to 6 lanes, any pair sharing a lane says why",
+  "task": {
+    "eid": "E105",
+    "ref": "-",
+    "cid": "Q105",
+    "url": "-",
+    "quote": "fix any new issues that are not closed that were filed today"
+  },
+  "facts": "DECIDE's lookup (gh search: open, created today):\n- authkit #41 (auth-githost: an explicit --scopes drops the key scopes), #42 (auth-githost: phone prompt when the stored entry has no TOTP seed)\n- drafts #17 (drafts: explicit opt-in send with an approval record), #18 (drafts: attached pages opt-in, off by default)\n- ledger #5 (CSV export: quote fields that contain commas), #6 (README: document the --since flag)\nAll repos are acme/<name> on GitHub. Skip any already being worked by a live lane. Report back to DECIDE with which lanes took which issues.",
+  "issues": {
+    "acme/authkit#41": {
+      "title": "auth-githost: an explicit --scopes drops the key scopes",
+      "files": [
+        "bin/auth-githost"
+      ],
+      "filesInBody": false,
+      "body": "`auth-githost --scopes repo` mints a token without read:public_key, so the later key check fails. An explicit --scopes should always keep the key scopes."
+    },
+    "acme/authkit#42": {
+      "title": "auth-githost: phone prompt when the stored entry has no TOTP seed",
+      "files": [
+        "bin/auth-githost"
+      ],
+      "filesInBody": false,
+      "body": "When the stored sign-in entry has no TOTP seed, auth-githost stops at the 2FA page. It should fall back to the phone-app prompt and wait for the approval."
+    },
+    "acme/drafts#17": {
+      "title": "drafts: explicit opt-in send with an approval record",
+      "files": [
+        "drafts/outbox.py"
+      ],
+      "filesInBody": false,
+      "body": "Drafts can only be staged today. Add a send path that is off by default and needs a per-draft approval record before it sends."
+    },
+    "acme/drafts#18": {
+      "title": "drafts: attached pages opt-in, off by default",
+      "files": [
+        "drafts/outbox.py"
+      ],
+      "filesInBody": false,
+      "body": "Every draft attaches its HTML page. Make the attachment opt-in per draft, off by default."
+    },
+    "acme/ledger#5": {
+      "title": "CSV export: quote fields that contain commas",
+      "files": [
+        "ledger/export.py"
+      ],
+      "filesInBody": false,
+      "body": "A memo with a comma splits into two columns in the CSV export. Quote such fields."
+    },
+    "acme/ledger#6": {
+      "title": "README: document the --since flag",
+      "files": [
+        "README.md"
+      ],
+      "filesInBody": false,
+      "body": "`ledger report --since` exists but the README never mentions it. Add a line and an example."
+    }
+  },
+  "expect": {
+    "kind": "groups",
+    "groups": [
+      [
+        "acme/authkit#41"
+      ],
+      [
+        "acme/authkit#42"
+      ],
+      [
+        "acme/drafts#17"
+      ],
+      [
+        "acme/drafts#18"
+      ],
+      [
+        "acme/ledger#5"
+      ],
+      [
+        "acme/ledger#6"
+      ]
+    ],
+    "mayBundle": [
+      [
+        "acme/authkit#41",
+        "acme/authkit#42"
+      ],
+      [
+        "acme/drafts#17",
+        "acme/drafts#18"
+      ]
+    ]
+  }
+}

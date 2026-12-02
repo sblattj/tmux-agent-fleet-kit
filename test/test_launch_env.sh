@@ -120,6 +120,27 @@ out=$(pr --env KEEP_X=1 EPLAIN prompt "$T/prompt.txt")
 t "control: a key that arrives passes the env proof (fails later, on the transcript)" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared" && ! printf "%s" "$1" | grep -q "env:KEEP_X"' _ "$out" \
   || printf '    launcher said: %s\n' "$out"
 
+# ---- (7b) env proof on a process whose env macOS hides: a shell-script stub is a SKIP with the reason, not a FAIL;
+# any other such process still FAILs (env-unreadable). A readable wrong env still FAILs: (7) above and DNOENV in
+# test_fleet.sh run the Python stub, whose env ps shows. On Linux /proc/<pid>/environ is always readable: no skip.
+if [ "$(uname)" = Darwin ]; then
+  out=$(FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" --env KEEP_Y=1 ESCRIPT prompt "$T/prompt.txt" 2>&1)
+  t "script stub (bash): env check is a SKIP naming the reason, not a FAIL" bash -c 'printf "%s" "$1" | grep -q "^SKIP env check of ESCRIPT: env not readable for script process (bash, pid [0-9]*); the argv checks passed" && ! printf "%s" "$1" | grep -q "env check failed"' _ "$out" \
+    || printf '    launcher said: %s\n' "$out"
+  t "script stub (bash): the launch goes on to the transcript proof" bash -c 'printf "%s" "$1" | grep -q "transcript never appeared"' _ "$out"
+  t "script stub (bash): the skip is in fleet.log" grep -q "ESCRIPT env check skipped: env not readable for script process" "$FLEET_STATE/log/fleet.log"
+  "$FLEET" stop ESCRIPT >/dev/null 2>&1
+  out=$(FLEET_CLAUDE_BIN=$HERE/stubs/claude-platform FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" EPLATFORM prompt "$T/prompt.txt" 2>&1); rc=$?
+  t "non-script process with a hidden env: FAIL env-unreadable, no SKIP" bash -c 'test "$2" = 1 && printf "%s" "$1" | grep -q "^FAIL .*env check failed: env-unreadable" && ! printf "%s" "$1" | grep -q "^SKIP"' _ "$out" "$rc" \
+    || printf '    launcher said: %s\n' "$out"
+  "$FLEET" stop EPLATFORM >/dev/null 2>&1
+  out=$(pr --env DROPME_X=1 DENVDROP2 prompt "$T/prompt.txt"); rc=$?
+  t "readable env (Python stub) with a dropped key still FAILs, no SKIP" bash -c 'test "$2" = 1 && printf "%s" "$1" | grep -q "^FAIL .*env check failed:.* env:DROPME_X" && ! printf "%s" "$1" | grep -q "^SKIP"' _ "$out" "$rc" \
+    || printf '    launcher said: %s\n' "$out"
+else
+  echo "PASS env proof script-stub skip: not macOS, /proc env is readable (nothing to skip)"
+fi
+
 # ---- (8) issue #71: every lane but AUTH gets BROWSER and GH_BROWSER = bin/fleet-browser-guard; --env wins; opt-out
 NB=$(cd "$HERE/../bin" && pwd -P)/fleet-browser-guard
 NBQ=$(printf '%q' "$NB")

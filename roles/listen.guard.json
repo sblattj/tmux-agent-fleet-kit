@@ -1,0 +1,23 @@
+{
+  "deny": [
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "Bash(fleet launch:*)",
+    "Bash(tafk launch:*)",
+    "Bash(fleet park:*)",
+    "Bash(tafk park:*)",
+    "Bash(fleet stop:*)",
+    "Bash(tafk stop:*)",
+    "Bash(fleet reopen:*)",
+    "Bash(fleet restore:*)",
+    "Bash(tafk reopen:*)",
+    "Bash(tafk restore:*)",
+    "Bash(git commit:*)",
+    "Bash(git push:*)",
+    "Bash(fleet outbox approve:*)",
+    "Bash(tafk outbox approve:*)",
+    "Bash(fleet outbox send:*)",
+    "Bash(tafk outbox send:*)"
+  ]
+}

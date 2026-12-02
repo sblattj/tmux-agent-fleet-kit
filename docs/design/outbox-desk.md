@@ -11,10 +11,10 @@ agents never send messages to people. A send happens only when the human types "
 
 - **OUTBOX is a standing desk**, role `outbox`, with DECIDE's lifecycle: no `/goal`, never parked by default
   (`idle_park` can opt it in like AUTH or BROWSE), reopened by `fleet reopen OUTBOX`, restored by `fleet restore`.
-- **It is opt-in.** `fleet desks up` leaves it down (`OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down`)
-  until the box's `roles.toml` `desks` list names it or `--only OUTBOX` does. The kit default `desks` list is the six
-  desks without it. When it runs it sits under DECIDE in `deskA` (40% of the right column), and deskA is tidied to
+- **It is a default desk (issue #230; it was opt-in under #151).** `fleet desks up` starts it with the others; a box
+  whose `roles.toml` `desks` list leaves it out, or an `--only` that does, still leaves it down. When it runs it sits under DECIDE in `deskA` (40% of the right column), and deskA is tidied to
   `AUTH over ROUTE | DECIDE over OUTBOX`.
+  Note (#208): since #208 it sits in `deskC` instead, as the whole right column (LISTEN over BROWSE | OUTBOX), and the kit default `desks` list is the seven desks without it.
 - **One list, one state per message** (`fleet outbox ll`): `drafted`, `verified`, `staged`, `sent` (with the chat's
   message id), `dropped`, `stale` (new text after staging). Flags on top: `dup-chat` (two open drafts in one chat),
   `orphan-compose` (text in a compose box no draft owns, a row `compose:<chat>`), `changed-since-staged`,
@@ -94,7 +94,7 @@ and env-only evidence, a stub `ps` on PATH and a non-lane pane of the fleet's tm
 shell with no fleet evidence pass. Callers run under real detached parents (`test/fleet_as.py`).
 `test/test_outbox.sh`: every state, the one-per-chat ASK, `ll`, the approval role and word checks, send off by default
 and for `"true"`, a stale approval after an edit, single use, a failed send spending its approval, sync in both formats,
-no body text in any log, and the desks wiring (opt-in in a dry run and on a private tmux server, `--only OUTBOX` under
+no body text in any log, and the desks wiring (a default desk since #230, in a dry run and on a private tmux server, `--only OUTBOX` under
 DECIDE with the four-pane deskA). Every send command in it is a fake script writing a local file.
 
 ## Open questions

@@ -21,6 +21,7 @@ export FLEET_CONFIG_DIR=$T/config
 export FLEET_CLAUDE_HOME=$T/claude-home
 export FLEET_STOP_WAIT=1
 export FLEET_COST_NOW=2026-06-01T12:00:00Z
+export FLEET_COST_MODE_PARTS=all  # issue #267: these checks are about the model part, which only an explicit set turns on
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR"
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
@@ -218,14 +219,14 @@ export FLEET_ROLES_FILE=$NOFILE
 OFF=$(FLEET_COST_MODE=off "$FLEET" ls 2>&1)
 t "mode off: no cost mode line in ls" hasnt "$OFF" 'cost mode'
 ON=$(FLEET_COST_MODE=on "$FLEET" ls 2>&1)
-t "mode on: ls ends with the footer" eq "$(printf '%s\n' "$ON" | tail -1)" 'cost mode: on (FLEET_COST_MODE=on)'
+t "mode on: ls ends with the footer" eq "$(printf '%s\n' "$ON" | tail -1)" 'cost mode: on (FLEET_COST_MODE=on), parts model wake idle_park auto'
 t "mode on: ls lines above the footer are the mode-off lines" eq "$(printf '%s\n' "$ON" | sed '$d')" "$OFF"
 printf 'cost_cap = 100\ncost_source = "echo 150; exit 0 #3"\n' > "$FILE"; export FLEET_ROLES_FILE=$FILE
 ON=$(FLEET_COST_MODE=on "$FLEET" ls 2>&1)
-t "mode on with a cap: the footer has the spend" eq "$(printf '%s\n' "$ON" | tail -1)" 'cost mode: on (FLEET_COST_MODE=on), spend 150% of cap'
+t "mode on with a cap: the footer has the spend" eq "$(printf '%s\n' "$ON" | tail -1)" 'cost mode: on (FLEET_COST_MODE=on), parts model wake idle_park auto, spend 150% of cap'
 EMPTY=$T/empty-state; mkdir -p "$EMPTY"
 t "no lanes, mode off: just (no lanes)" eq "$(FLEET_STATE=$EMPTY FLEET_COST_MODE=off "$FLEET" ls 2>&1)" '(no lanes)'
-t "no lanes, mode on: (no lanes) then the footer" eq "$(FLEET_STATE=$EMPTY FLEET_COST_MODE=on "$FLEET" ls 2>&1 | tr '\n' '|')" '(no lanes)|cost mode: on (FLEET_COST_MODE=on), spend 150% of cap|'
+t "no lanes, mode on: (no lanes) then the footer" eq "$(FLEET_STATE=$EMPTY FLEET_COST_MODE=on "$FLEET" ls 2>&1 | tr '\n' '|')" '(no lanes)|cost mode: on (FLEET_COST_MODE=on), parts model wake idle_park auto, spend 150% of cap|'
 
 # a relaunch (reopen, desks up --resume) on the kit default stays quiet, as in v0.38.0 (which passed --model opus)
 export FLEET_ROLES_FILE=$NOFILE

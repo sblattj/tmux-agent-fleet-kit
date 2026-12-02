@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "deny": [
+      "command(fleet launch)",
+      "command(tafk launch)",
+      "command(fleet park)",
+      "command(tafk park)",
+      "command(fleet stop)",
+      "command(tafk stop)",
+      "command(fleet reopen)",
+      "command(fleet restore)",
+      "command(tafk reopen)",
+      "command(tafk restore)",
+      "write_file(*)",
+      "command(git commit)",
+      "command(git push)",
+      "command(fleet outbox approve)",
+      "command(tafk outbox approve)",
+      "command(fleet outbox send)",
+      "command(tafk outbox send)"
+    ]
+  }
+}

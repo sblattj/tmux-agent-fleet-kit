@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# gh shim on every fleet lane's PATH (issue #232): a lane's `gh pr create` lands in the private PR ledger
+# ($FLEET_STATE/pr-ledger.jsonl) with no manual step, whatever CLI the lane runs.
+#
+# - The real gh is the next `gh` on PATH after this directory, found at call time, so a user's own gh wrapper ahead of
+#   the binary (account routing by -R, GH_TOKEN, ...) still runs, with the same args, stdin, cwd and env. This
+#   directory is dropped from the PATH the real gh gets, so a wrapper that calls `gh` by name cannot loop back here.
+# - Outside a fleet lane (no FLEET_NAME or FLEET_STATE) and for every command but `gh pr create`: exec the real gh,
+#   untouched.
+# - `gh pr create` in a lane, stdout a pipe or file: stdout goes through tee (a pipe already, so gh sees no change),
+#   stderr and stdin are untouched, and the shim exits with gh's own exit code.
+# - `gh pr create` in a lane from a terminal (stdin, stdout and stderr all a tty, as in a codex PTY command; issue
+#   #238): gh runs under script(1) (BSD: argv; util-linux: -e -c with the argv quoted by printf %q), so it still has
+#   a terminal (prompts, colours), and script exits with gh's exit code. The typescript also holds stderr and echoed
+#   typing, so only the last PR URL in it is recorded. A partly redirected terminal call, or no script, execs gh
+#   untouched and records nothing.
+# - On exit 0 the PR URL gh printed is recorded by `fleet_pr_ledger.py shim`, silently; a recording failure never
+#   changes the output or the exit code.
+# - Nothing here prints or logs an argument, a token or the environment; the ledger row holds the PR URL, lane,
+#   CLI and session id only. FLEET_PR_SHIM=0 in the lane's environment turns recording off.
+me=${BASH_SOURCE[0]}
+here=$(cd "${me%/*}" 2>/dev/null && pwd -P) || here=
+name=${me##*/}
+
+# PATH without this directory (compared resolved, so a symlinked or relative entry is dropped too)
+newpath= IFS_OLD=$IFS
+IFS=:
+for d in $PATH; do
+  [ -n "$here" ] && [ "$d" = "$here" ] && continue
+  case ${d%/} in  # only an entry named like this dir is worth resolving (no subshell per PATH entry)
+    *pr-shim) r=$( cd "$d" 2>/dev/null && pwd -P ) || r=$d; [ -n "$here" ] && [ "$r" = "$here" ] && continue ;;
+  esac
+  newpath=${newpath:+$newpath:}$d
+done
+IFS=$IFS_OLD
+export PATH=$newpath
+real=$(type -P "$name" 2>/dev/null)
+if [ -z "$real" ]; then
+  printf '%s: command not found\n' "$name" >&2
+  exit 127
+fi
+
+sub1= sub2=
+for a in "$@"; do  # the first two words that are not flags: gh pr create / glab mr create
+  case $a in -*) continue ;; esac
+  if [ -z "$sub1" ]; then sub1=$a; else sub2=$a; break; fi
+done
+create=0
+case $name:$sub1:$sub2 in gh:pr:create|glab:mr:create) create=1 ;; esac
+
+if [ "$create" = 0 ] || [ -z "${FLEET_NAME:-}" ] || [ -z "${FLEET_STATE:-}" ] || [ "${FLEET_PR_SHIM:-1}" = 0 ] \
+  || [ -z "$here" ] || [ ! -f "$here/../fleet_pr_ledger.py" ]; then
+  exec "$real" "$@"
+fi
+tty=0
+if [ -t 1 ]; then
+  sc=$(type -P script 2>/dev/null)
+  if [ -t 0 ] && [ -t 2 ] && [ -n "$sc" ]; then
+    tty=1
+    "$sc" --version 2>/dev/null | grep -q util-linux && tty=2
+  else
+    exec "$real" "$@"
+  fi
+fi
+
+out=$(umask 077; mktemp "${TMPDIR:-/tmp}/fleet-pr-shim.XXXXXX" 2>/dev/null) || exec "$real" "$@"
+trap 'rm -f "$out"' EXIT
+if [ "$tty" = 1 ]; then
+  "$sc" -q "$out" "$real" "$@"
+  rc=$?
+elif [ "$tty" = 2 ]; then
+  "$sc" -q -e -c "$(printf '%q ' "$real" "$@")" "$out"
+  rc=$?
+else
+  "$real" "$@" | tee "$out"
+  rc=${PIPESTATUS[0]}
+fi
+if [ "$rc" = 0 ]; then
+  last=; [ "$tty" = 0 ] || last=--last
+  python3 "$here/../fleet_pr_ledger.py" shim $last "$out" </dev/null >/dev/null 2>&1 || true
+fi
+exit "$rc"

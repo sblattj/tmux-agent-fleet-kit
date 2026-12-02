@@ -332,13 +332,13 @@ class TestRebuild(Tmp):
         self.assertFalse(os.path.exists(os.path.join(self.state, "learn", "inputs.jsonl")))
         self.assertFalse(os.path.exists(os.path.join(self.state, "learn", "journal.jsonl")))
 
-    def test_curate_is_not_kept_through_a_rebuild(self):
+    def test_curate_is_kept_through_a_rebuild(self):
         fl.sync()
         lid = fl.items()[0]["lid"]
         fl.curate(lid, part_of="Elsewhere")
         self.assertIn("Elsewhere", fl.entities())
         fl.rebuild()
-        self.assertNotIn("Elsewhere", fl.entities())  # derived state only: the sources win
+        self.assertIn("Elsewhere", fl.entities())  # edits.jsonl re-applies it by source key (issue #243)
 
     def test_failing_source_aborts_with_state_intact(self):
         fl.sync()

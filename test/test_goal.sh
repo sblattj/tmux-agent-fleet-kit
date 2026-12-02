@@ -67,11 +67,61 @@ has "condition: a gate line only before the check does not count" "$cond" "a gat
 has "condition: a quoted gate line does not count" "$cond" "only inside this condition, hook feedback or a peer message, does not count"
 if contains "$cond" "right after the check output it summarizes"; then fail "condition: no adjacency rule the judge misreads"; else pass "condition: no adjacency rule the judge misreads"; fi
 has "condition: GOAL HALT exit" "$cond" "GOAL HALT: <reason>"
-has "condition: only-openCalls exit" "$cond" "When only openCalls items remain, say so once and end the turn"
+# issue #259: an openCalls-only wait is a defined end the transcript can show, so the stop hook stops re-firing
+has "condition: only-openCalls turn runs fleet-goal wait" "$cond" "When only openCalls items remain, run that wait command as the last command of the turn"
+has "condition: wait-end is fleet-goal wait on this file as the last tool call" "$cond" "the last tool call in the transcript is \`fleet-goal wait $g\`"
+has "condition: wait-end needs a GOAL WAIT output" "$cond" "its output's first line is GOAL WAIT"
+has "condition: closing text after the wait is fine" "$cond" "closing text after it is fine"
+has "condition: an answered wait does not count" "$cond" "a wait with a message answering one of its calls after it"
+has "condition: a self-typed GOAL WAIT does not count" "$cond" "GOAL WAIT line in the session's own text"
+has "condition: a NOT WAITING output does not count" "$cond" "a NOT WAITING output"
+has "condition: questions record blocks" "$cond" "blocks: the phase and gate ids it holds up"
+if contains "$cond" "say so once and end the turn"; then fail "condition: no bare end-the-turn wait the judge rejects"; else pass "condition: no bare end-the-turn wait the judge rejects"; fi
 has "condition: reports to ORCHESTRATOR" "$cond" "ORCHESTRATOR"
 if printf '%s' "$cond" | grep -q "$(printf '\342\200\224')"; then fail "condition has no em dash"; else pass "condition has no em dash"; fi
 cond2=$("$GOAL" condition "$g" 2>&1)
 has "condition: default turn bound is 150" "$cond2" "stop after 150 turns"
+
+# --- fleet-goal wait (issue #259)
+W=$tmp/wait.goal.json
+WS=$tmp/wait-state
+"$GOAL" new "$W" --goal "wait test" --report-to ROUTE >/dev/null
+jq '.phases=[{"id":"P1","title":"build"},{"id":"P2","title":"land"}] | .gates={"G1-land":"landed"}' "$W" > "$W.t" && mv "$W.t" "$W"
+wait_out() { FLEET_STATE=$WS FLEET_NAME=wait-lane "$GOAL" wait "$1" 2>&1; }
+# real remaining work, no calls
+out=$(wait_out "$W"); rc=$?
+[ $rc -eq 1 ] && contains "$out" "NOT WAITING: no open call" && pass "wait: no open call -> NOT WAITING exit 1" || fail "wait: no open call -> NOT WAITING exit 1 (rc=$rc out=$out)"
+# an open call, but P2 is neither done nor blocked by it: real unfinished work refuses
+jq '.done=[{"phase":"P1","evidence":"x"}] | .openCalls=[{"id":"Q1","question":"which?","status":"open","blocks":["G1-land"]}]' "$W" > "$W.1"
+out=$(wait_out "$W.1"); rc=$?
+[ $rc -eq 1 ] && contains "$out" "NOT WAITING: phase P2 is not in done[] and no open call blocks it" && pass "wait: unfinished phase -> NOT WAITING names it" || fail "wait: unfinished phase -> NOT WAITING names it (rc=$rc out=$out)"
+[ ! -e "$WS/goal-wait/wait-lane.json" ] && pass "wait: a refusal leaves no re-arm marker" || fail "wait: a refusal leaves no re-arm marker"
+# an unblocked gate is unfinished work too
+jq '.done=[{"phase":"P1"},{"step":"P2"}] | .openCalls=[{"id":"Q1","question":"which?","status":"open"}]' "$W" > "$W.2"
+out=$(wait_out "$W.2"); rc=$?
+[ $rc -eq 1 ] && contains "$out" "gate G1-land is not in done[]" && pass "wait: unfinished gate -> NOT WAITING" || fail "wait: unfinished gate -> NOT WAITING (rc=$rc out=$out)"
+# an answered call is not a wait
+jq '.done=[{"phase":"P1"}] | .openCalls=[{"id":"Q1","question":"which?","status":"answered","blocks":["P2","G1-land"]}]' "$W" > "$W.3"
+out=$(wait_out "$W.3"); rc=$?
+[ $rc -eq 1 ] && contains "$out" "no open call" && pass "wait: answered call only -> NOT WAITING" || fail "wait: answered call only -> NOT WAITING (rc=$rc out=$out)"
+# only open calls left: GOAL WAIT plus the marker
+jq '.done=[{"phase":"P1"}] | .openCalls=[{"id":"Q1","question":"which?","status":"open","blocks":["P2","G1-land"]},{"id":"Q2","question":"ok?","status":"open"}]' "$W" > "$W.4"
+out=$(wait_out "$W.4"); rc=$?
+[ $rc -eq 0 ] && contains "$out" "GOAL WAIT: Q1 Q2" && pass "wait: only open calls left -> GOAL WAIT Q1 Q2 exit 0" || fail "wait: only open calls left -> GOAL WAIT Q1 Q2 exit 0 (rc=$rc out=$out)"
+expect "wait: marker names lane, goal path, calls, reportTo" jq -e --arg g "$W.4" '.lane=="wait-lane" and .goal==$g and .calls==["Q1","Q2"] and .reportTo=="ROUTE"' "$WS/goal-wait/wait-lane.json"
+rm -f "$WS/goal-wait/wait-lane.json"
+out=$(FLEET_STATE=$WS FLEET_NAME= "$GOAL" wait "$W.4" 2>&1); rc=$?
+[ $rc -eq 0 ] && [ ! -e "$WS/goal-wait/wait-lane.json" ] && pass "wait: no FLEET_NAME -> GOAL WAIT, no marker" || fail "wait: no FLEET_NAME -> GOAL WAIT, no marker (rc=$rc)"
+# blocks must name known phase or gate ids
+jq '.openCalls[0].blocks=["P9"]' "$W.4" > "$W.5"
+out=$("$GOAL" check "$W.5" 2>&1); rc=$?
+[ $rc -eq 1 ] && contains "$out" "openCalls[0].blocks: P9 is not a phase or gate id" && pass "check: unknown blocks id fails" || fail "check: unknown blocks id fails (rc=$rc out=$out)"
+jq '.openCalls[0].blocks="P2"' "$W.4" > "$W.5"
+expect_not "check: non-list blocks fails" "$GOAL" check "$W.5"
+expect "check: known blocks ids pass" "$GOAL" check "$W.4"
+out=$(wait_out "$W.5"); rc=$?
+[ $rc -eq 1 ] && contains "$out" "NOT WAITING: the goal file fails its check" && pass "wait: an invalid goal file -> NOT WAITING" || fail "wait: an invalid goal file -> NOT WAITING (rc=$rc out=$out)"
+rm -f "$W".[0-9]
 
 # --- gates with several keys
 g2=$tmp/multi.goal.json
@@ -173,6 +223,11 @@ if contains "$out" "Q1"; then fail "desk open no longer lists answered Q1"; else
 has "desk open still lists Q2" "$out" "Q2"
 "$DESK" amend Q1 "and tag it" >/dev/null 2>&1
 expect "desk amend extends the decision" jq -e '.decisions[0].decision | contains("amended: and tag it")' "$d"
+# issue #207: ROUTE reads only the log, so the amend appends a row there: the whole amended answer, the addendum apart
+expect "desk amend appends a decisions-log line marked amend" jq -es 'length == 3 and .[2].id == "Q1" and .[2].amend == true and .[2].amended == "and tag it" and .[2].verbatim == "yes, ship it | amended: and tag it" and .[2].asker == "lane-a" and .[2].relayedTo == ["lane-a","ORCHESTRATOR"] and (.[2].at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T"))' "$dlog"
+expect "desk amend leaves the answer line as it was" jq -es '.[0].verbatim == "yes, ship it" and (.[0].amend | not)' "$dlog"
+"$DESK" amend Q3 "but only for a day" ROUTE >/dev/null 2>&1
+expect "desk amend with relay targets logs them" jq -es 'length == 4 and .[3].id == "Q3" and .[3].relayedTo == ["ROUTE"] and .[3].verbatim == "no, hold | amended: but only for a day"' "$dlog"
 out=$("$DESK" elsewhere Q2 "no (typed in ORCHESTRATOR)" 2>&1)
 [ "$out" = "OK" ] && expect "desk elsewhere closes Q2" jq -e '.openCalls[1].status == "answered-elsewhere"' "$d" || fail "desk elsewhere (out=$out)"
 out=$("$GOAL" check "$d" 2>&1)

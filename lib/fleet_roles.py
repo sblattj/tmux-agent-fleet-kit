@@ -38,9 +38,13 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
 Precedence: a CLI flag beats the file, the file beats the cost-mode preset (only while `fleet cost-mode` is on), the
 preset beats the kit default. No file and the mode off means today's behavior. A file that fails `check` is ignored
 as a whole (kit defaults, one warning on stderr), so a typo never stops a launch.
-Cost-mode preset (COST_PRESET): model sonnet for every Claude role (a worker whose goal complexity is at least
-cost_worker_top_model_min_complexity gets opus), wake event for the desks but auth (expiry), idle_park 15m for auth,
-watch, learn and browse. The mode is $FLEET_COST_MODE (on|off), else $FLEET_STATE/cost-mode.json {"on": true}.
+Cost-mode preset (COST_PRESET), in parts (issue #267): model (sonnet for every Claude role; a worker whose goal
+complexity is at least cost_worker_top_model_min_complexity gets opus), wake (event for the desks but auth, expiry),
+idle_park (15m for auth, watch, learn and browse; never listen: LISTEN is never parked, issue #230) and auto (WATCH,
+LEARN and LISTEN automated ticks off, done by fleet cost-mode). Only the parts that are on apply; the default set is
+COST_DEFAULT_PARTS (every part but model, so the mode never changes a model unless asked: `fleet cost-mode on model`
+or `on all`). The mode is $FLEET_COST_MODE (on|off) with $FLEET_COST_MODE_PARTS (a comma list or all; unset: the
+default set), else $FLEET_STATE/cost-mode.json {"on": true, "parts": [...]} (no parts: the default set).
 The parser reads the TOML subset above (tables, strings, a string list, comments) on any python3, no tomllib needed.
 """
 import json
@@ -48,14 +52,17 @@ import os
 import re
 import sys
 
-ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "outbox", "worker")
+ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox", "worker")
 MODEL_ROLES = ROLES + ("probe",)  # [model] also takes probe (a probe lane resolves its model like any role)
-DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "OUTBOX")
-# issue #151: OUTBOX is opt-in: up only when the desks list names it (or `fleet desks up --only OUTBOX`), never by default
-OPT_IN_DESKS = ("OUTBOX",)
+DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX")
+# issue #230: OUTBOX is a default desk now (it was opt-in under #151); a roles.toml desks line still picks the set
+OPT_IN_DESKS = ()
 KIT_DESKS = tuple(d for d in DESKS if d not in OPT_IN_DESKS)
 REQUIRED_DESKS = ("ROUTE", "DECIDE")
-PARKABLE = ("auth", "watch", "learn", "browse", "outbox")  # ROUTE runs the tick and DECIDE is where the human answers
+# ROUTE runs the tick, DECIDE is where the human answers, and LISTEN (issue #230) follows live calls: never parked
+PARKABLE = ("auth", "watch", "learn", "browse", "outbox")
+NEVER_PARKED = {"route": "ROUTE runs the tick", "decide": "DECIDE is where answers are typed",
+                "listen": "LISTEN follows live calls as they happen"}
 KIT_MODEL = {"claude": "opus"}
 TABLES = ("model", "wake", "idle_park", "register_renew")
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
@@ -64,12 +71,16 @@ TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_
 # or register_renew. Model is Claude only, as [model] is.
 COST_PRESET = {
     "model": {r: "sonnet" for r in MODEL_ROLES},
-    "wake": {"route": "event", "decide": "event", "watch": "event", "learn": "event", "browse": "event",
+    "wake": {"route": "event", "decide": "event", "watch": "event", "learn": "event", "browse": "event", "listen": "event",
              "outbox": "event",
              "auth": "expiry"},
-    "idle_park": {"auth": "15m", "watch": "15m", "learn": "15m", "browse": "15m"},
+    "idle_park": {"auth": "15m", "watch": "15m", "learn": "15m", "browse": "15m"},  # never listen (#230)
 }
 COST_TOP_MODEL = "opus"
+# issue #267: the preset's parts, each its own switch. model is off unless asked for, so cost mode never forces sonnet
+COST_PARTS = ("model", "wake", "idle_park", "auto")
+COST_DEFAULT_PARTS = ("wake", "idle_park", "auto")
+COST_PART_ALIASES = {"idle-park": "idle_park", "loops": "auto"}
 KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens": 120000, "cost_cap": None,
            "cost_source": None}
 _DUR = re.compile(r"^([1-9][0-9]*)([mhd])$")
@@ -298,9 +309,8 @@ def validate(doc):
     if "idle_park" in doc:
         t = doc["idle_park"]
         for k, (v, n) in t.items():
-            if k in ("route", "decide"):
-                raise RolesError(n, "idle_park.%s" % k, "%s is never parked (ROUTE runs the tick; DECIDE is where "
-                                 "answers are typed)" % k.upper())
+            if k in NEVER_PARKED:
+                raise RolesError(n, "idle_park.%s" % k, "%s is never parked (%s)" % (k.upper(), NEVER_PARKED[k]))
             if k == "worker":
                 raise RolesError(n, "idle_park.worker", "workers park by their goal (fleet tick), not by idle_park")
         _role_keys(t, "idle_park", PARKABLE)
@@ -376,9 +386,41 @@ def cost_mode_path():
     return os.path.join(state_dir(), "cost-mode.json")
 
 
+def parse_parts(words):
+    """(parts tuple in COST_PARTS order, bad words). words: a list, or a comma/space string. "all" is every part;
+    aliases idle-park and loops (= auto). An empty list gives the default set."""
+    if isinstance(words, str):
+        words = words.replace(",", " ").split()
+    got, bad = set(), []
+    for w in words or []:
+        w = COST_PART_ALIASES.get(w.strip().lower(), w.strip().lower())
+        if w == "all":
+            got.update(COST_PARTS)
+        elif w in COST_PARTS:
+            got.add(w)
+        elif w:
+            bad.append(w)
+    if not got and not bad:
+        got = set(COST_DEFAULT_PARTS)
+    return tuple(p for p in COST_PARTS if p in got), bad
+
+
+def mode_parts(mode):
+    """The parts a cost_mode() dict turns on (a hand-built dict without "parts" gets the default set)."""
+    p = mode.get("parts") if isinstance(mode, dict) else None
+    return tuple(p) if isinstance(p, (list, tuple)) else COST_DEFAULT_PARTS
+
+
+def part_on(part, mode=None):
+    """True when the cost mode is on and this part of it applies."""
+    m = cost_mode() if mode is None else mode
+    return bool(m.get("on")) and part in mode_parts(m)
+
+
 def cost_mode():
-    """{"on", "source", "since", "by"}: source "env" ($FLEET_COST_MODE on|off beats the file), "state"
-    ($FLEET_STATE/cost-mode.json) or "default" (neither: off). An unreadable or wrong-shaped file reads as off."""
+    """{"on", "source", "since", "by", "parts"}: source "env" ($FLEET_COST_MODE on|off beats the file;
+    $FLEET_COST_MODE_PARTS picks the parts), "state" ($FLEET_STATE/cost-mode.json) or "default" (neither: off).
+    An unreadable or wrong-shaped file reads as off; a file without a valid parts list reads as the default set."""
     st = {}
     try:
         with open(cost_mode_path()) as f:
@@ -388,10 +430,19 @@ def cost_mode():
         st = {}
     env = (os.environ.get("FLEET_COST_MODE") or "").strip().lower()
     if env in ("on", "off"):
-        return {"on": env == "on", "source": "env", "since": None, "by": None}
+        parts, bad = parse_parts(os.environ.get("FLEET_COST_MODE_PARTS") or "")
+        return {"on": env == "on", "source": "env", "since": None, "by": None,
+                "parts": parts if not bad else COST_DEFAULT_PARTS}
     if "on" in st:
-        return {"on": st.get("on") is True, "source": "state", "since": st.get("since"), "by": st.get("by")}
-    return {"on": False, "source": "default", "since": None, "by": None}
+        raw = st.get("parts")
+        parts = COST_DEFAULT_PARTS
+        if isinstance(raw, list) and all(isinstance(x, str) for x in raw):
+            p, bad = parse_parts(raw)
+            if not bad and raw:
+                parts = p
+        return {"on": st.get("on") is True, "source": "state", "since": st.get("since"), "by": st.get("by"),
+                "parts": parts}
+    return {"on": False, "source": "default", "since": None, "by": None, "parts": COST_DEFAULT_PARTS}
 
 
 def goal_complexity(goal):
@@ -442,7 +493,7 @@ def explain(setting, role=None, cli="claude", settings=None, goal=None, mode=Non
             v = _per_role(s, setting, role)
             if v:
                 return v, "file", ""
-        if (mode if mode is not None else cost_mode())["on"]:
+        if part_on(setting, mode):  # issue #267: only the parts of the preset that are on
             v, why = preset(setting, role, cli=cli, settings=s, goal=goal)
             if v:
                 return v, "cost-mode", why
@@ -490,7 +541,8 @@ def show(settings=None, mode=None):
     for k in ("cost_tag", "desks", "register_renew") + tuple(KIT_TOP):
         v, src = resolve(k, settings=s)
         out[k] = {"value": v, "source": src}
-    out["costMode"] = {"on": mode["on"], "source": mode["source"], "since": mode["since"], "by": mode["by"]}
+    out["costMode"] = {"on": mode["on"], "source": mode["source"], "since": mode["since"], "by": mode["by"],
+                       "parts": list(mode_parts(mode))}
     return out
 
 
@@ -551,9 +603,9 @@ def main(argv):
         for k in ("desks", "cost_tag", "register_renew") + tuple(KIT_TOP):
             print("%s: %s (%s)" % (k, _fmt(out[k]["value"]), out[k]["source"]))
         cm = out["costMode"]
-        print("cost mode: %s (%s; fleet cost-mode status)" % ("on" if cm["on"] else "off",
-                                                              {"env": "FLEET_COST_MODE", "state": "cost-mode.json",
-                                                               "default": "never switched"}[cm["source"]]))
+        print("cost mode: %s (%s; fleet cost-mode status)" % (
+            "on, parts %s" % " ".join(cm["parts"]) if cm["on"] else "off",
+            {"env": "FLEET_COST_MODE", "state": "cost-mode.json", "default": "never switched"}[cm["source"]]))
         return 0
     if verb == "get":
         cli, source, why, goal = "claude", False, False, None

@@ -40,6 +40,66 @@ hand-made manual rows with their original `stackAt`, and SHALL NOT bring back a 
 - **WHEN** a manual card added with `fleet learn add --manual` has no source to regenerate it and LEARN rebuilds
 - **THEN** the row is back, manual, with cards, and still served first
 
+### Requirement: Rebuild keeps auto rows added by hand
+`fleet learn rebuild` SHALL keep `learn/adds.jsonl` and re-add every auto row recorded there (`fleet learn add`
+without `--manual`, DECIDE's learn this) that the sources did not bring back, SHALL NOT add a row twice across
+rebuilds, and SHALL NOT bring back a row whose drop tombstone is newer than its record.
+
+#### Scenario: A route-done row after a rebuild
+- **WHEN** LEARN adds a route-done row with `fleet learn add` and rebuilds twice
+- **THEN** the row is back once, with its status, and a dropped added row stays dropped
+
+### Requirement: Rebuild keeps source-polled rows and edits
+`fleet learn rebuild` SHALL keep `learn/sourced.jsonl` and `learn/edits.jsonl`. It SHALL replay every kept source event
+the full poll did not return through the same path a sync uses, unless its source is no longer configured or a WATCH
+drop filter now matches it, and SHALL re-apply every kept curate, bump and hand confirm to the live row with the same
+source key, oldest first. It SHALL NOT add a row twice across rebuilds, and a drop SHALL still win.
+
+#### Scenario: A source row the feed no longer serves
+- **WHEN** LEARN polled an event into a row, the feed has since aged it out, and LEARN rebuilds twice
+- **THEN** the row is back once, with the time it was first polled
+
+#### Scenario: A curated and bumped row after a rebuild
+- **WHEN** LEARN curates a row (what, why, part-of) and bumps its priority, then rebuilds
+- **THEN** the row keeps its what, why, part-of edge and priority, and a later bump to 0 still clears it
+
+#### Scenario: A retitled row after a rebuild
+- **WHEN** LEARN runs `fleet learn curate <lid> --title "<text>"`, then rebuilds twice
+- **THEN** the row keeps its lid, its quote and the new title, and its cards' prompt is that title
+
+### Requirement: Decision cards name what was decided
+A card made from a decisions-log row SHALL take its prompt from the call's whole first paragraph, not only its first
+sentence ending in "?". A generic question (a few words, no ticket or PR) SHALL be led by the sentence before it, a
+leading "label:" SHALL be kept, and a call with no usable question SHALL still name its subject. Inline options
+("(a, rec) ...") SHALL be left out, and the title SHALL never name the asking lane.
+
+#### Scenario: A generic desk question
+- **WHEN** a call reads "Widget export EX-02, header row. Accept, edit, drop or split? ..." and is answered
+- **THEN** the card's prompt names "EX-02, header row" as well as the question
+
+#### Scenario: An answer that names its pick by letter
+- **WHEN** a call with options "(a, rec) stop both; (b) stop only one" is answered "3a but be careful"
+- **THEN** the recall card's answer reads "3a but be careful  [picked a: stop both]", the row's quote is unchanged,
+  and the prompt does not name the option
+
+#### Scenario: A desk item with no question sentence
+- **WHEN** a call is a subject followed by inline options and no "?"
+- **THEN** the row still gets a title that names the subject, without the options
+
+### Requirement: Rebuild keeps row and card ids
+`fleet learn rebuild` SHALL give every row it brings back the lid that row had before, and every card the cid it had,
+matched by source key and card key through the kept registry `learn/ids.jsonl`. A new row or card SHALL get a number
+higher than any id ever issued, so no number names two rows over time. A second rebuild SHALL change no id.
+
+#### Scenario: A dropped row ahead of a reviewed row
+- **WHEN** rows L1..L5 exist, L3 has a review, L1 and L5 are dropped, and LEARN rebuilds twice
+- **THEN** the reviewed row is still L3 and the review names it, the other rows keep L2 and L4, and the next new row is L6
+
+#### Scenario: A review written before source keys
+- **WHEN** `fleet learn reattach-review --cid C --at TS --skey KEY` runs on a review with no source key
+- **THEN** the review resolves to the row with that key (or to no row while that row is absent), and
+  `--unrecoverable --reason R` makes it name no row at all
+
 ### Requirement: Manual cards guide auto cards
 `fleet learn examples` SHALL list the manual stack (prompt and quote) newest request first. When learn.json
 `autoPrompt.run` is set and the manual stack is not empty, a new untitled auto row's card prompt SHALL be the first

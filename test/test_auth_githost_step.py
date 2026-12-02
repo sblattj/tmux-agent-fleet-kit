@@ -15,7 +15,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import shlex
 import threading
+import time
 import types
 import unittest
 import urllib.parse
@@ -186,10 +188,13 @@ class FakeTab:
                 return {"number": "42", "failed": False}
             if self.mobile_polls <= 0 and self.mobile == "approve":
                 self.kind, self.gh.approved = "done", True
-            return {"number": "42", "failed": self.mobile_polls <= 0 and self.mobile == "deny"}
+            denied = self.mobile_polls <= 0 and self.mobile == "deny"
+            if denied:
+                self.kind = "mobile-denied"  # GitHub's page after the phone said no; it still shows the number
+            return {"number": "42", "failed": denied, "why": "Authentication request was denied 42" if denied else ""}
         if tag == "trace":
             text = "page " + self.kind
-            if self.kind in ("mobile", "mobile-wait"):
+            if self.kind in ("mobile", "mobile-wait", "mobile-denied"):
                 text += " GitHub Mobile: we sent a sign-in request, pick 42 on your phone"
             return {"url": "https://github.example" + self.path, "reason": "", "text": text,
                     "buttons": ["Continue"], "forms": ["post " + self.path]}
@@ -815,9 +820,146 @@ class StepCase(unittest.TestCase):
         self.fake_fleet()
         tab = FakeTab(self.srv)
         tab.mobile = "deny"
-        with self.assertRaisesRegex(S.StepError, r"denied or expired; AUTH-FIX: store a TOTP seed"):
+        with self.assertRaisesRegex(S.StepError, r"denied or expired \(page /\S* said 'Authentication request was "
+                                                 r"denied ##'\); AUTH-FIX: store a TOTP seed"):
             self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
         self.assertEqual(tab.pushes, 1)
+
+    # ------------------------------------------------------------ #250: trace the failing page; DECIDE hears in time
+
+    def traced_mint(self, tab):
+        out = os.path.join(self.st, "trace.jsonl")
+        os.environ["FLEET_AUTH_GITHOST_TRACE"] = out
+        err = io.StringIO()
+        try:
+            with mock.patch.object(sys, "stderr", err), \
+                    mock.patch.object(S.time, "strftime", return_value="2026-12-01T15:31:31"), \
+                    mock.patch.object(S, "mobile_wait_secs", return_value=2):
+                with self.assertRaises(S.StepError) as cm:
+                    self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
+        finally:
+            os.environ.pop("FLEET_AUTH_GITHOST_TRACE", None)
+        with open(out) as fh:
+            rows = [json.loads(line) for line in fh]
+        return rows, str(cm.exception), err.getvalue()
+
+    def test_a_denied_push_traces_the_page_and_the_phrase_without_the_number(self):
+        self.fake_fleet()
+        tab = FakeTab(self.srv)
+        tab.mobile = "deny"
+        rows, msg, err = self.traced_mint(tab)
+        last = rows[-1]
+        self.assertEqual(last["note"], "github mobile failed: Authentication request was denied ##")
+        self.assertEqual(last["kind"], "mobile-denied")
+        self.assertIn("page mobile-denied", last["text"])  # the failing page's own text is in the row
+        for text in (json.dumps(rows), msg, err):
+            self.assertNotRegex(text, r"\b42\b")
+
+    def test_no_approval_in_time_traces_the_last_page(self):
+        self.fake_fleet()
+        tab = FakeTab(self.srv)
+        tab.mobile = "never"
+        rows, msg, err = self.traced_mint(tab)
+        self.assertEqual(rows[-1]["note"], "github mobile no approval in time")
+        self.assertEqual(rows[-1]["kind"], "mobile")
+        for text in (json.dumps(rows), msg, err):
+            self.assertNotRegex(text, r"\b42\b")
+
+    def fake_fleet_env(self):
+        f = os.path.join(self.st, "fleet")
+        with open(f, "w") as fh:
+            fh.write('#!/bin/sh\necho "grace=$FLEET_NATIVE_GRACE" >> "%s.log"\n'
+                     'echo "WAKE-DECIDE before you start: SendMessage to=\\"DECIDE\\" with exactly this text, now: x" >&2\n'
+                     % f)
+        os.chmod(f, 0o755)
+        os.environ["FLEET_AUTH_FLEET"] = f
+        return f + ".log"
+
+    def test_the_number_heads_up_gets_a_short_native_grace(self):
+        flog = self.fake_fleet_env()
+        os.environ["FLEET_NATIVE_GRACE"] = "120"  # the mesh default a desk may carry; the step overrides it
+        try:
+            S.show_number("42")
+            os.environ["FLEET_AUTH_GITHOST_NUMBER_GRACE"] = "25"
+            S.show_number("42")
+            os.environ["FLEET_AUTH_GITHOST_NUMBER_GRACE"] = "junk"
+            S.show_number("42")
+        finally:
+            for k in ("FLEET_NATIVE_GRACE", "FLEET_AUTH_GITHOST_NUMBER_GRACE"):
+                os.environ.pop(k, None)
+        with open(flog) as fh:
+            self.assertEqual(fh.read().splitlines(), ["grace=10", "grace=25", "grace=10"])
+        self.assertNotIn("FLEET_NATIVE_GRACE", os.environ)  # only the child gets it
+
+    def test_the_wake_decide_line_reaches_stderr_before_the_step_ends(self):
+        # A background caller watches the step's output: the line must be written while the push is still open,
+        # not buffered until the step exits. Run the real script as a child and read the line during the wait.
+        self.fake_fleet_env()
+        r, w = os.pipe()
+        code = ("import time, importlib.machinery as M, importlib.util as U; "
+                "l = M.SourceFileLoader('s', %r); m = U.module_from_spec(U.spec_from_loader('s', l)); "
+                "l.exec_module(m); m.show_number('42'); time.sleep(30)") % BIN
+        p = subprocess.Popen([sys.executable, "-c", code], stderr=w, stdout=subprocess.DEVNULL, env=os.environ.copy())
+        os.close(w)
+        try:
+            buf, end = b"", time.time() + 20
+            while b"WAKE-DECIDE" not in buf and time.time() < end:
+                chunk = os.read(r, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+            self.assertIn(b"WAKE-DECIDE", buf)
+            self.assertIsNone(p.poll())  # still running: the line came out mid-step
+        finally:
+            p.kill()
+            p.wait()
+            os.close(r)
+
+    def test_the_number_is_shown_by_the_step_itself_within_5s_with_every_pipe_buffered(self):
+        # #266: the step runs in the background, stdout and stderr on pipes, its output through a block-buffering
+        # filter (sed with no -l), and a `fleet auth number` that buffers until exit. The number must still reach a
+        # tmux client and a notification within 5s, from the step, while the push is open.
+        d = tempfile.mkdtemp(dir=self.st)
+        tlog, nlog = os.path.join(d, "tmux.log"), os.path.join(d, "notify.log")
+        tmux, osa, fleet = (os.path.join(d, n) for n in ("tmux", "osascript", "fleet"))
+        with open(tmux, "w") as fh:
+            fh.write('#!/bin/sh\ncase "$*" in *list-clients*) echo client0;; *) echo "$*" >> "%s";; esac\n' % tlog)
+        with open(osa, "w") as fh:
+            fh.write('#!/bin/sh\necho "$*" >> "%s"\n' % nlog)
+        with open(fleet, "w") as fh:  # buffers its only line until it exits, as a Python print into a pipe does
+            fh.write('#!/bin/sh\nsleep 8\necho "MATCH THIS NUMBER 42"\n')
+        for f in (tmux, osa, fleet):
+            os.chmod(f, 0o755)
+        env = dict(os.environ, FLEET_AUTH_TMUX=tmux, FLEET_AUTH_OSASCRIPT=osa, FLEET_AUTH_FLEET=fleet)
+        code = ("import time, importlib.machinery as M, importlib.util as U; "
+                "l = M.SourceFileLoader('s', %r); m = U.module_from_spec(U.spec_from_loader('s', l)); "
+                "l.exec_module(m); m.show_number('42')") % BIN
+        p = subprocess.Popen("%s -c %s 2>&1 | sed 's/x/y/' > %s" % (
+            shlex.quote(sys.executable), shlex.quote(code), shlex.quote(os.path.join(d, "out"))),
+            shell=True, env=env)
+        try:
+            end, seen = time.time() + 5, False
+            while time.time() < end and not seen:
+                try:
+                    seen = "42" in open(tlog).read() and "42" in open(nlog).read()
+                except OSError:
+                    pass
+                time.sleep(0.1)
+            self.assertTrue(seen, "the number was not on a tmux client and a notification within 5s")
+            self.assertIsNone(p.poll())  # the step is still inside the push window
+            with open(tlog) as fh:
+                self.assertIn("display-message -c client0", fh.read())
+        finally:
+            subprocess.run(["pkill", "-f", fleet])
+            p.wait(timeout=30)
+
+    def test_the_timeout_error_names_githubs_own_60s_window(self):
+        self.fake_fleet()
+        tab = FakeTab(self.srv)
+        tab.mobile = "never"
+        with mock.patch.object(S, "mobile_wait_secs", return_value=2):
+            with self.assertRaisesRegex(S.StepError, r"about 60s, whatever FLEET_AUTH_GITHOST_MOBILE_WAIT says"):
+                self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
 
     def test_the_mobile_number_never_reaches_the_trace_or_the_log(self):
         self.fake_fleet()
@@ -826,12 +968,18 @@ class StepCase(unittest.TestCase):
         err = io.StringIO()
         try:
             tab = FakeTab(self.srv)
-            with mock.patch.object(sys, "stderr", err):
+            with mock.patch.object(sys, "stderr", err), \
+                    mock.patch.object(S.time, "strftime", return_value="2026-12-01T15:42:42"):
                 self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
         finally:
             os.environ.pop("FLEET_AUTH_GITHOST_TRACE", None)
         with open(out) as fh:
-            text = fh.read()
+            rows = [json.loads(line) for line in fh]
+        # The clock is pinned to :42 so a stray match on the row's own timestamp fails every run, not 1 in 30.
+        # Check the stamp is only a stamp, then look for the number everywhere else in the row.
+        for row in rows:
+            self.assertRegex(row.pop("at"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$")
+        text = json.dumps(rows)
         self.assertIn("mobile", text)  # the page was traced
         self.assertNotRegex(text, r"\b42\b")
         self.assertNotRegex(err.getvalue(), r"\b42\b")

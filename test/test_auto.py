@@ -1,6 +1,7 @@
-"""Issue #142: `fleet auto on|off|status [watch|learn|all] [--for D]`, the switch for WATCH's and LEARN's automated
-ticks. On by default (no flag file), persisted in $FLEET_STATE/auto.json so it survives a desk restart, `--for` turns
-it back on by itself, every flip writes a decisions-log row, and `fleet desks status` shows each desk's state.
+"""Issue #142: `fleet auto on|off|status [watch|learn|listen|all] [--for D]`, the switch for WATCH's, LEARN's and
+LISTEN's (#208) automated ticks. On by default (no flag file), persisted in $FLEET_STATE/auto.json so it survives a
+desk restart, `--for` turns it back on by itself, every flip writes a decisions-log row, and `fleet desks status` shows
+each desk's state.
 The gates themselves are in test_auto_watch.py, test_auto_learn.py and test_ui_auto.py.
 
 Runs on a temp FLEET_STATE (no live fleet). Run: python3 -m unittest test/test_auto.py
@@ -45,12 +46,37 @@ class TestAuto(unittest.TestCase):
     def test_no_flag_file_means_on(self):
         self.assertFalse(os.path.exists(os.path.join(self.state, "auto.json")))
         st = self.status()
-        self.assertEqual(set(st), {"watch", "learn"})
+        self.assertEqual(set(st), {"watch", "learn", "listen"})
         self.assertTrue(st["watch"]["on"])
         self.assertTrue(st["learn"]["on"])
+        self.assertTrue(st["listen"]["on"])
         p = self.fleet("auto", "status")
         self.assertIn("WATCH auto: on", p.stdout)
         self.assertIn("LEARN auto: on", p.stdout)
+
+    def test_listen_has_its_own_entry_and_a_pre_230_watch_off_migrates_once(self):
+        """Issue #230 (was #208's follow-WATCH rule): a file from before #230 (only a WATCH entry, off) migrates that
+        off into LISTEN once; after that an explicit LISTEN flip (on or off) stands on its own. A fresh `fleet auto off
+        watch` never moves LISTEN. Control: learn is untouched throughout."""
+        with open(os.path.join(self.state, "auto.json"), "w") as f:
+            json.dump({"watch": {"on": False, "since": T0, "until": None, "by": "human", "why": None}}, f)
+        st = self.status()
+        self.assertFalse(st["listen"]["on"], "pre-#230 file: LISTEN takes WATCH's off once")
+        self.assertTrue(st["learn"]["on"])
+        p = self.fleet("auto", "on", "listen")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        st = self.status()
+        self.assertTrue(st["listen"]["on"], "an explicit on beats WATCH's off")
+        self.assertFalse(st["watch"]["on"])
+        self.fleet("auto", "on", "watch")
+        self.fleet("auto", "off", "listen")
+        st = self.status()
+        self.assertFalse(st["listen"]["on"])
+        self.assertTrue(st["watch"]["on"], "LISTEN off never turns WATCH off")
+        self.fleet("auto", "on", "listen")
+        self.fleet("auto", "off", "watch")
+        st = self.status()
+        self.assertTrue(st["listen"]["on"], "a WATCH off never moves LISTEN after #230")
 
     def test_off_one_desk_with_for_shows_since_and_back_on(self):
         p = self.fleet("auto", "off", "watch", "--for", "2h")
@@ -120,7 +146,7 @@ class TestAuto(unittest.TestCase):
         p = self.fleet("desks", "status", env={"FLEET_ROLE": "worker", "FLEET_NAME": "lane-a"})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         lines = {ln.split()[0]: ln for ln in p.stdout.splitlines() if ln.strip()}
-        self.assertEqual(set(lines), {"ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE"})
+        self.assertEqual(set(lines), {"ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX"})  # #230: OUTBOX by default
         self.assertIn("auto: off (since 14:02, back on at 16:02)", lines["WATCH"])
         self.assertIn("auto: on", lines["LEARN"])
 

@@ -102,6 +102,36 @@ class Match(unittest.TestCase):
         self.assertIsNone(S.parse_stale_line("STALE mesh lane-a pid 4: old code"))
 
 
+class SubjectMoved(unittest.TestCase):
+    """#239: a pinned short head is the same commit as the full head that starts with it."""
+    FULL = "a49faf3" + "0123456789abcdef0123456789abcdef0"
+    OTHER = "a49faf3" + "f" * 33
+
+    def test_short_pin_equals_full_head(self):
+        self.assertEqual(S.subject_moved({"headSha": "a49faf3", "state": "open"},
+                                         {"headSha": self.FULL, "state": "open"}), [])
+
+    def test_full_pin_equals_short_read_and_case_is_ignored(self):
+        self.assertEqual(S.subject_moved({"headSha": self.FULL}, {"headSha": "A49FAF3"}), [])
+
+    def test_a_real_move_is_still_seen(self):
+        self.assertEqual(S.subject_moved({"headSha": "abc1234"}, {"headSha": "def5678" + "0" * 33}),
+                         ["head abc1234 -> def5678"])
+
+    def test_too_short_or_non_hex_is_not_a_prefix_match(self):
+        self.assertEqual(S.subject_moved({"headSha": "a49faf"}, {"headSha": self.FULL}),
+                         ["head a49faf -> a49faf3"])
+        self.assertTrue(S.subject_moved({"headSha": "a49faf3"}, {"headSha": ""}))
+
+    def test_message_never_prints_the_same_value_on_both_sides(self):
+        out = S.subject_moved({"headSha": self.FULL}, {"headSha": self.OTHER})
+        self.assertEqual(out, ["head %s -> %s" % (self.FULL, self.OTHER)])
+        out = S.subject_moved({"reviewDecision": "none"}, {"reviewDecision": ""})
+        self.assertEqual(len(out), 1)
+        old, new = out[0].split(" ", 1)[1].split(" -> ")
+        self.assertNotEqual(old, new)
+
+
 class Recheck(unittest.TestCase):
     def test_parse_durations_and_iso(self):
         self.assertEqual(S.parse_recheck("4h", NOW), "2030-01-02T16:00:00Z")

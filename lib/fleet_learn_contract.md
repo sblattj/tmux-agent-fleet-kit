@@ -15,6 +15,27 @@ $FLEET_STATE/learn/
   proof.json      derived cache per lid; rebuildable from reviews.jsonl + ledger + cards (rebuild_proof())
   manual.jsonl    append-only record of the human's manual card requests {at, skey, stack: manual|auto|dropped, row};
                   kept by rebuild (Q78), which re-marks the rows the sources bring back and re-adds the others
+  drops.jsonl     append-only tombstones of `drop` {at, skey, lid, reason}, never the quote; kept by rebuild, which
+                  drops again every row the sources bring back under a tombstoned skey (a drop survives a rebuild)
+  adds.jsonl      append-only record of auto rows added by hand {at, skey, row} (`fleet learn add` without --manual,
+                  DECIDE's learn this, a row moved from the manual stack to auto; a confirm appends the confirmed
+                  version); kept by rebuild, which re-adds each row the sources did not bring back (same skey, or a
+                  type:ref sync just derived) unless a newer drops.jsonl tombstone wins (issue #235).
+                  `fleet learn keep-adds [--dry-run]` backfills it from a ledger made before the fix
+  sourced.jsonl   append-only record of every event LEARN turned into a row through its own source poll {at, eid,
+                  event}; kept by rebuild, which feeds the events the full poll did not return back through
+                  add_learn_item, after fleet_learn_sources.recheck: a source no longer configured or a WATCH drop
+                  filter that now matches keeps it out. A feed serves a bounded window (the github events API: 300
+                  events) and a full poll starts from empty cursors, so without it a rebuild lost them (issue #243)
+  edits.jsonl     append-only record of curate (what, why, partOf, title), bump (priority, priorityUntil) and hand confirm
+                  (confirmedBy, by) {at, skey, op, ...}; kept by rebuild, which re-applies them oldest first to the
+                  live row with that skey after the drops, so the latest wins and a dropped row stays as it is
+                  (issue #243). keep-adds backfills it and sourced.jsonl too
+  ids.jsonl       append-only id registry {kind: lid|cid, key, id, at} (key = the row's skey or the card's ckey; a
+                  line with no key, `fleet learn ids --reserve`, only raises the high-water mark). A new row or card
+                  takes the oldest id registered for its key that nothing current uses, else max(every id ever
+                  issued) + 1, so a number is never reused. Kept by rebuild, which first seeds it from the old ledger
+                  and cards: every surviving row keeps its lid and card its cid (issue #252)
   cursors.json    sync cursors {"watch-events": <lines read>, "goals": {lane: "achieved"}}; decisions-log.jsonl is
                   re-read whole each sync (small; idempotent by source ref, so the latest answer per id wins)
   learn.json      optional config {"scheduler": "fsrs"|"fixed" (default fsrs), "cardFormats": [...], "learn": {"minScore": 1}, "fsrs": {...}}
@@ -71,7 +92,7 @@ Priority (issue #106) sorts inside each stack, ahead of the order above: a highe
 `priority`, or 0 once `priorityUntil` has passed) serves first, so a bumped auto row moves ahead of other auto rows but
 never ahead of a manual row. With every priority 0 the order is exactly the one above. `bump()` writes a new version of
 the row to the ledger (a history row, like confirm and drop), never an edit of `cards.jsonl`; like `curate`, a rebuild
-does not keep it.
+keeps it through `edits.jsonl` (issue #243).
 
 Focus (issue #106): `due()`, the quiz and `export()` take `topic`, `tags`, `lids` and `cids`: AND across kinds, OR
 within one (tags match case-insensitively; a cid selects its row for export). `include_not_due` (due and quiz) also
@@ -142,26 +163,51 @@ All functions take an optional `now=` (a `datetime`, UTC) so tests inject the cl
 
 ```python
 add_item(*, kind, origin, quote, source, title="", what="", why="", status="confirmed",
-         links=None, tags=None, topic=None, by="manual") -> dict   # the new ledger row
+         links=None, tags=None, topic=None, by="manual", keep=False) -> dict   # the new ledger row;
+#                       keep=True records an auto row in adds.jsonl (the CLI add and DECIDE set it; sync never does)
 # DECIDE "learn this":  add_item(kind="decision", origin="fleet", quote=<human's verbatim words>,
 #                                source={"type": "decide-learn-this", "ref": "Q12"}, by="decide")
 # WATCH LEARN-ITEM:     add_learn_item(event) -> dict | None     (event = a watch/events.jsonl row; origin outside;
 #                       dedupes on event eid; quote = event's quote field; returns None for a dupe)
 # ROUTE "done" copy:    add_item(kind="done", origin="fleet", quote=<done line>, source={"type": "route-done",
-#                                "ref": <lane>}, by="route")   (not kept by rebuild(); done lines come from goal files)
+#                                "ref": <lane>}, by="route", keep=True)   (kept by rebuild() through adds.jsonl)
 # Sources (Q702):       sync() also polls sources.json (else watch.json) through WATCH's adapter registry and adds
-#                       each event with add_learn_item(event, by="source"); whosaid call decisions are heard
+#                       each event with add_learn_item(event, by="source"); whosaid call decisions are heard.
+#                       Each new one is recorded in sourced.jsonl, so a rebuild keeps it after the feed drops it
+#                       A call line (whosaid or decided-on-call) is kept only when it names a subject and a choice;
+#                       filler ("So let's do this.") and personal, health or family talk are skipped by a fixed
+#                       label, never logged as text (lib/fleet_call_lines.py)
 # Teach first:          mark_seen(lids, via) (human only) starts the 24 h clock; due() lists only seen rows' cards
 # Rebuild (Q703 b):      rebuild() regenerates ledger, cards, entities, proof, cursors from the sources; keeps only
-#                       reviews.jsonl and seen.jsonl, which re-attach by source key (skey) and card key (ckey)
-confirm(lid, *, source, quote, by="manual") -> dict   # heard -> confirmed
+#                       reviews.jsonl, seen.jsonl, manual.jsonl, drops.jsonl, adds.jsonl, sourced.jsonl,
+#                       edits.jsonl and ids.jsonl (rows and cards keep their ids, #252); reviews and seen
+#                       re-attach by source key (skey) and card key (ckey),
+#                       sourced.jsonl replays the polled events the feeds no longer serve, adds.jsonl re-adds the
+#                       hand-added auto rows, drops.jsonl drops the returning rows again, edits.jsonl re-applies
+#                       curate, bump and hand confirm
+#                       -> also {ids: {seeded, kept, moved, new, gone, cardsKept, cardsMoved}}
+# reattach_review(cid, at, key=None, unrecoverable=False, reason="") -> [rows]   a review written before source
+#                       keys gets its row's skey/ckey (lidWas/cidWas kept), or is marked unrecoverable (lid None);
+#                       reviews.jsonl is copied to reviews.jsonl.pre-reattach-<stamp> first (LEARN or human, #252)
+# reserve_ids(ids) / ids_summary()   raise the id high-water mark past ids an older ledger issued; registry counts
+# keep_adds(dry_run=False) -> {kept, written, lids, sourced: {kept, written}, edits: {kept, written}}
+#                       backfill adds.jsonl, sourced.jsonl and edits.jsonl from the ledger; idempotent
+confirm(lid, *, source, quote, by="manual") -> dict   # heard -> confirmed; kept by rebuild (adds.jsonl or edits.jsonl)
 supersede(lid, *, quote, source, by="sync") -> dict   # new row, old one status superseded
-drop(lid, *, reason) -> dict     # a manual row's drop is recorded in manual.jsonl, so a rebuild does not bring it back
+drop(lid, *, reason) -> dict     # every drop writes a drops.jsonl tombstone, so a rebuild does not bring the row back
 set_stack(lids, stack, now=None) -> list   # auto|manual, a new row version per changed lid + a manual.jsonl record;
                                 # LEARN or the human. add_item(..., stack="manual") makes a manual row directly
 stack_of(row) -> "auto"|"manual"
 serve_order(rows=None, now=None) -> key fn  # the two-stack sort key lessons and due() use; priority first in a stack
-bump(lid, priority, until=None, now=None) -> dict   # LEARN or the human; a new row version with priority/priorityUntil
+bump(lid, priority, until=None, now=None) -> dict   # LEARN or the human; a new row version with priority/priorityUntil;
+#                       kept by rebuild (edits.jsonl), like curate(lid, what=None, why=None, part_of=None, title=None)
+#                       (title: the card prompt, whitespace-folded, never empty; the quote, skey and lid stay, #253)
+# decision_title(question, lane=None) -> str   a decisions-log row's title from the call's first paragraph (#253):
+#                       a generic "?" sentence led by its subject sentence, a "label:" kept, else the subject asked
+#                       about; <= TITLE_MAX chars, never the lane's name, "" only for an empty question
+# picked_option(did, verbatim, calls) -> "a: text"|""   the option a letter answer picked (stored options, else the
+#                       question's inline "(a, rec) ..." ones); recall_answer(r, calls) appends it to a recall card's
+#                       answer as "  [picked a: text]"; the row's quote is never changed (#253)
 priority_of(row, now=None) -> int   # the effective priority (0 after priorityUntil)
 examples(topic=None, max_n=20) -> list   # [{lid, topic, kind, prompt, quote}] from the manual stack
 items(*, origin=None, status=None, include_retired=False) -> list   # latest row per lid

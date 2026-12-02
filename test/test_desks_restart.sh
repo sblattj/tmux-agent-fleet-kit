@@ -36,6 +36,10 @@ until_ok() { local n=$1; shift; while [ "$n" -gt 0 ]; do "$@" >/dev/null 2>&1 &&
 
 ctl=$(FAILS=0; eq "inner" a b; echo "inner_fails=$FAILS")
 t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
+# the name-holder check (#180) stays on under --no-proof, and --help says so
+hlp=$("$FLEET" desks restart --help 2>&1 || true)
+t "--help: the name-holder check runs under --no-proof too" bash -c 'printf "%s" "$1" | grep -q "This check runs under --no-proof too" && printf "%s" "$1" | grep -q "never the step 1b name-holder check"' _ "$hlp" \
+  || printf '    help said: %s\n' "$hlp"
 
 # stub claude: record argv per lane name, show a prompt, and run $T/cmd/<name> files inside its own pane (the way a
 # desk's Bash tool runs a command in the desk's process tree)
@@ -285,7 +289,27 @@ t "control: that run exits 1" test $rc -eq 1
 # relaunch that still fails names the holder.
 status DECIDE idle
 mkdir -p "$T/hold"; printf '#!/usr/bin/env bash\nsleep "${HOLD_SECS:-60}"\n' > "$T/hold/claude"; chmod +x "$T/hold/claude"
-hold() { ( HOLD_SECS=$1 "$T/hold/claude" -n DECIDE >/dev/null 2>&1 & echo $! > "$T/hold.pid" ); cat "$T/hold.pid"; }
+# Each holder runs under a wrapper in THIS run's $FLEET_STATE/launch/, so fleet_name_holder.py attributes it to this
+# fleet and a concurrent run of this file (another lane's suite) skips it: macOS hides a process's env, so a bare
+# `claude -n DECIDE` counts for every fleet, and one run's holder failed the other run's restarts at random sections.
+# The wrapper writes the holder's own pid (the one the FAIL lines name) to $1 and exits with it.
+mkdir -p "$FLEET_STATE/launch"
+cat > "$FLEET_STATE/launch/hold-DECIDE.sh" <<EOS
+#!/usr/bin/env bash
+"$T/hold/claude" -n DECIDE >/dev/null 2>&1 &
+echo \$! > "\$1.tmp"; mv "\$1.tmp" "\$1"
+wait
+EOS
+hold_start() { # secs pidfile [state] -> starts a holder wrapped in STATE's launch dir (this run's by default), waits
+  local i st=${3:-$FLEET_STATE}  # (bounded) for its pid file
+  rm -f "$2"
+  # issue #216: the holder runs with STATE as its FLEET_STATE, as under a real lane wrapper (bin/fleet exports it);
+  # inheriting this run's FLEET_STATE made another fleet's holder read as ours wherever its env is readable
+  ( HOLD_SECS=$1 FLEET_STATE=$st bash "$st/launch/hold-DECIDE.sh" "$2" >/dev/null 2>&1 & )
+  for (( i = 0; i < 100; i++ )); do [ -s "$2" ] && return 0; sleep 0.1; done
+  echo "setup: no holder pid in $2" >&2
+}
+hold() { hold_start "$1" "$T/hold.pid"; cat "$T/hold.pid"; }
 t "setup: DECIDE is live before (5)" live DECIDE
 # (5a) a holder outside the pane, there before the restart: nothing is stopped, FAIL names it
 p5=$(pane DECIDE); H=$(hold 120)
@@ -302,6 +326,16 @@ t "setup: the holder is gone" until_ok 20 bash -c '! kill -0 "$1"' _ "$H"
 out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
 t "#180 control: with no outside holder the restart goes through" test $rc -eq 0 || printf '    %s\n' "$out"
 t "#180 control: DECIDE is on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p5"
+# (5d) the flake behind the wrapper: a concurrent run of this file (another fleet) holds DECIDE under ITS launch
+# wrapper. That holder is not this fleet's, so the restart goes through (5a shows a bare holder still blocks).
+OS=$T/other-state; mkdir -p "$OS/launch"; cp "$FLEET_STATE/launch/hold-DECIDE.sh" "$OS/launch/"
+status DECIDE idle; p9=$(pane DECIDE); hold_start 120 "$T/other.pid" "$OS"; HO=$(cat "$T/other.pid")
+t "setup (5d): the other run's holder is live" kill -0 "$HO"
+out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
+t "#180: another fleet's wrapped holder does not block the restart" test $rc -eq 0 || printf '    %s\n' "$out"
+t "#180: it is not named as a holder" bash -c '! printf "%s" "$1" | grep -q "held outside its pane by pid $2 "' _ "$out" "$HO"
+t "#180: DECIDE is on a new pane past the other run's holder" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane DECIDE)" "$p9"
+kill "$HO" 2>/dev/null
 # (5b)/(5c) a holder that appears after the stop (the stopped CLI still exiting): a kit whose fleet shim starts an
 # orphaned holder on the first desks up, so the real desks up FAILs "already live"
 FK2=$T/kit2; mkdir -p "$FK2/bin"; cp "$HERE/../bin/fleet-desks-restart" "$FK2/bin/"
@@ -313,7 +347,9 @@ cat > "$FK2/bin/fleet" <<EOS
 if [ "\$1 \$2" = "desks up" ]; then
   if [ ! -e "$T/kit2.held" ]; then
     : > "$T/kit2.held"
-    ( HOLD_SECS=\$(cat "$T/kit2.secs") "$T/hold/claude" -n DECIDE >/dev/null 2>&1 & echo \$! > "$T/kit2.pid" )
+    rm -f "$T/kit2.pid"
+    ( HOLD_SECS=\$(cat "$T/kit2.secs") bash "$FLEET_STATE/launch/hold-DECIDE.sh" "$T/kit2.pid" >/dev/null 2>&1 & )
+    for (( i = 0; i < 100; i++ )); do [ -s "$T/kit2.pid" ] && break; sleep 0.1; done
   fi
   hp=\$(cat "$T/kit2.pid")
   if kill -0 "\$hp" 2>/dev/null; then echo "FAIL a claude named DECIDE is already live (pid \$hp); stop it or pick another name" >&2; exit 1; fi

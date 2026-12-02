@@ -1,23 +1,30 @@
-"""fleet cost-mode (issue #147): one preset switch over the per-role settings (#143) and WATCH/LEARN auto (#142).
+"""fleet cost-mode (issues #147, #267): a preset over the per-role settings (#143) and WATCH/LEARN/LISTEN auto (#142, #208), in parts.
 
-  fleet cost-mode on               the preset applies to new launches and reopens; WATCH and LEARN auto go off
-  fleet cost-mode off              the preset stops applying; WATCH and LEARN auto go back to what they were
-  fleet cost-mode status [--json]  on/off and its source, each key the preset sets per role (the value that wins and
-                                   where it came from), auto before and now, running lanes whose model differs,
-                                   dead-zone desk crons, today's spend against cost_cap
+  fleet cost-mode on [PART...]     turn the mode on with these parts (none: wake idle_park auto, every model kept);
+                                   PART is model, wake, idle_park, auto or all (aliases idle-park, loops = auto).
+                                   On again with another list replaces the set (adding auto snapshots and turns it
+                                   off, dropping auto restores it). Only `model` (or `all`) moves Claude lanes to sonnet.
+  fleet cost-mode off              every part stops applying; WATCH, LEARN and LISTEN auto go back to what they were
+  fleet cost-mode status [--json]  on/off, its source and parts, each key the parts set per role (the value that wins
+                                   and where it came from), auto before and now, running lanes whose model differs
+                                   (model part only), dead-zone desk crons, today's spend against cost_cap
   python3 lib/fleet_cost_mode.py guard [--yes]   the launch speed bump (exit 1 only at >= 100% of cost_cap, no --yes)
   python3 lib/fleet_cost_mode.py is-on           exit 0 when the mode is on, 1 when off
   python3 lib/fleet_cost_mode.py ls-line         one footer line for `fleet ls`, or nothing when off
 
 The preset itself (model sonnet, wake event/expiry, idle_park 15m) lives in lib/fleet_roles.py COST_PRESET and is
-applied in fleet_roles.explain(), between roles.toml and the kit: a CLI flag beats roles.toml beats the preset beats
-the kit. The mode never edits roles.toml and never touches a running lane.
+applied in fleet_roles.explain(), between roles.toml and the kit, for the parts that are on: a CLI flag beats
+roles.toml beats the preset beats the kit. The mode never edits roles.toml and never touches a running lane.
+The auto part also skips WATCH's scheduled suggested-repo refresh and its repo questions. With any parts on, the
+spend guard, the Artifact tool drop and the fresh reopen past cost_fresh_context_tokens apply (none changes a model).
 
-State: $FLEET_STATE/cost-mode.json {"on", "since", "by", "autoPrior": {"watch": ENTRY|null, "learn": ENTRY|null}}.
-$FLEET_COST_MODE=on|off beats the file (env on with no file: the preset applies, auto is left alone).
-`on` keeps the watch and learn auto.json entries in autoPrior (a second `on` changes nothing), then turns both off
-through fleet_auto.set_auto(by="cost-mode"). `off` writes each entry back exactly (fleet_auto.restore_entry) while it
-is still the cost-mode one; an entry flipped by hand while the mode was on is kept, and `off` says so.
+State: $FLEET_STATE/cost-mode.json {"on", "since", "by", "parts": [...], "autoPrior": {"watch": ENTRY|null, ...}}
+(autoPrior only while the auto part is on; a file with no parts, from before #267, reads as the default set).
+$FLEET_COST_MODE=on|off beats the file, with $FLEET_COST_MODE_PARTS (comma list or all; unset: the default set);
+env on with no file leaves auto alone. Adding the auto part keeps the watch, learn and listen auto.json entries in
+autoPrior, then turns them off through fleet_auto.set_auto(by="cost-mode"); `on` with the same parts changes nothing.
+Dropping it (`off`, or `on` with a list without auto) writes each entry back exactly (fleet_auto.restore_entry) while
+it is still the cost-mode one; an entry flipped by hand while the mode was on is kept, and the output says so.
 Every flip appends {"kind": "cost-mode", "at", "by", "on", "text"} to decisions-log.jsonl.
 
 Spend: roles.toml cost_cap (a number) and cost_source (run as `sh -c`, 10 s bound): line 1 is today's total in the
@@ -45,7 +52,7 @@ import fleet_auto  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_roles  # noqa: E402
 
-DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "outbox")
+DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox")
 SOURCE_TIMEOUT = 10
 CACHE_SECS = 60
 WARN_PCT = 80
@@ -114,6 +121,11 @@ def is_on():
     return fleet_roles.cost_mode()["on"]
 
 
+def auto_part_on():
+    """issue #267: the mode is on with its auto part (the loops off); WATCH's scheduled repo refresh reads this."""
+    return fleet_roles.part_on("auto")
+
+
 def _env_note(want_on):
     env = (os.environ.get("FLEET_COST_MODE") or "").strip().lower()
     if env in ("on", "off") and (env == "on") != want_on:
@@ -121,44 +133,33 @@ def _env_note(want_on):
     return []
 
 
-def turn_on(by=None):
-    """(changed, lines). Snapshots the watch/learn auto entries, writes cost-mode.json, then turns auto off through
-    fleet_auto.set_auto(by="cost-mode"). Already on: nothing changes (autoPrior and auto.json are left alone)."""
-    cur = _read()
-    if cur.get("on") is True:
-        return False, ["cost mode: already on (since %s by %s); nothing changed" % (_clock(cur.get("since")),
-                                                                                   cur.get("by") or "?")] \
-            + _env_note(True)
-    at = now()
-    by = by or os.environ.get("FLEET_NAME") or "human"
-    prior = {d: fleet_auto.entry(d) for d in fleet_auto.DESKS}
-    _write_json(path(), {"on": True, "since": _iso(at), "by": by, "autoPrior": prior})
+def _parts_text(parts):
+    return " ".join(parts) if parts else "none"
+
+
+def _model_note(parts):
+    return ("Claude lanes get sonnet at their next launch or reopen" if "model" in parts
+            else "every model stays as it is (add the model part to move Claude lanes to sonnet)")
+
+
+def _snapshot():
+    return {d: fleet_auto.entry(d) for d in fleet_auto.DESKS}
+
+
+def _auto_on(prior):
+    """Turn auto off (prior: the snapshot taken first, already written to cost-mode.json); lines."""
     states = fleet_auto.set_auto("all", False, by="cost-mode", why="cost mode")
-    text = "cost mode on: the preset applies to new launches and reopens; running lanes keep their model"
-    _log({"kind": "cost-mode", "at": _iso(at), "by": by, "on": True, "text": text})
-    lines = ["cost mode: on (since %s by %s): the preset applies to new launches and reopens; running lanes keep "
-             "their model" % (_clock(_iso(at)), by)]
-    for st in states:
-        lines.append("%s %s (cost mode; was %s)" % (st["desk"].upper(), st["text"],
-                                                    _entry_text(st["desk"], prior.get(st["desk"]))))
-    return True, lines + _env_note(True)
+    return ["%s %s (cost mode; was %s)" % (st["desk"].upper(), st["text"], _entry_text(st["desk"], prior.get(st["desk"])))
+            for st in states]
 
 
-def turn_off(by=None):
-    """(changed, lines). Writes each desk's autoPrior entry back (fleet_auto.restore_entry) while auto.json still
-    holds the cost-mode entry; a desk flipped by hand while the mode was on is kept. Already off: nothing changes."""
-    cur = _read()
-    if cur.get("on") is not True:
-        return False, ["cost mode: already off; nothing changed"] + _env_note(False)
-    at = now()
-    by = by or os.environ.get("FLEET_NAME") or "human"
-    prior = cur.get("autoPrior") if isinstance(cur.get("autoPrior"), dict) else {}
-    lines = ["cost mode: off: new launches and reopens use roles.toml and the kit defaults again"]
-    did = []
+def _auto_restore(prior, why):
+    """(lines, did): write each cost-mode auto entry back from prior; a desk flipped by hand is kept."""
+    lines, did = [], []
     for desk in fleet_auto.DESKS:
         e = fleet_auto.entry(desk)
         if isinstance(e, dict) and e.get("by") == "cost-mode" and e.get("on") is False:
-            st = fleet_auto.restore_entry(desk, prior.get(desk), by="cost-mode", why="cost mode off")
+            st = fleet_auto.restore_entry(desk, prior.get(desk), by="cost-mode", why=why)
             lines.append("%s %s (restored)" % (desk.upper(), st["text"]))
             did.append("%s auto restored (%s)" % (desk.upper(), st["text"]))
         else:
@@ -166,9 +167,85 @@ def turn_off(by=None):
             who = (e.get("by") if isinstance(e, dict) else None) or "hand"
             lines.append("%s auto kept: %s (changed by %s while cost mode was on)" % (desk.upper(), st["text"], who))
             did.append("%s auto kept as %s set it (%s)" % (desk.upper(), who, st["text"]))
+    return lines, did
+
+
+def _file_parts(cur):
+    """The parts a cost-mode.json dict holds (no valid list, from before #267: the default set)."""
+    return tuple(_valid_parts(cur.get("parts")) or fleet_roles.COST_DEFAULT_PARTS)
+
+
+def _valid_parts(raw):
+    if isinstance(raw, list) and raw and all(isinstance(x, str) for x in raw):
+        p, bad = fleet_roles.parse_parts(raw)
+        if not bad:
+            return list(p)
+    return None
+
+
+def turn_on(by=None, parts=None):
+    """(changed, lines). parts: a tuple from fleet_roles.parse_parts (None: the default set, every part but model).
+    Off -> on: writes cost-mode.json; with the auto part, snapshots the watch/learn/listen auto entries into autoPrior
+    and turns auto off through fleet_auto.set_auto(by="cost-mode"). Already on with the same parts: nothing changes.
+    Already on with other parts: the set is replaced; adding auto snapshots and turns it off, dropping auto restores."""
+    parts = tuple(parts) if parts is not None else fleet_roles.COST_DEFAULT_PARTS
+    cur = _read()
+    at = now()
+    by = by or os.environ.get("FLEET_NAME") or "human"
+    if cur.get("on") is True:
+        old = _file_parts(cur)
+        if tuple(old) == parts:
+            return False, ["cost mode: already on with parts %s (since %s by %s); nothing changed"
+                           % (_parts_text(parts), _clock(cur.get("since")), cur.get("by") or "?")] + _env_note(True)
+        new = dict(cur, parts=list(parts))
+        lines = ["cost mode: on, parts %s (were %s): %s" % (_parts_text(parts), _parts_text(old), _model_note(parts))]
+        did = []
+        if "auto" in parts and "auto" not in old:
+            new["autoPrior"] = _snapshot()
+            _write_json(path(), new)  # the snapshot is on disk before auto changes
+            lines += _auto_on(new["autoPrior"])
+            did.append("WATCH, LEARN and LISTEN auto off")
+        elif "auto" not in parts and "auto" in old:
+            prior = cur.get("autoPrior") if isinstance(cur.get("autoPrior"), dict) else {}
+            al, ad = _auto_restore(prior, "cost mode auto part off")
+            lines += al
+            did += ad
+            new.pop("autoPrior", None)
+        _write_json(path(), new)
+        _log({"kind": "cost-mode", "at": _iso(at), "by": by, "on": True, "parts": list(parts),
+              "text": "cost mode parts %s (were %s)%s" % (_parts_text(parts), _parts_text(old),
+                                                         "; " + "; ".join(did) if did else "")})
+        return True, lines + _env_note(True)
+    rec = {"on": True, "since": _iso(at), "by": by, "parts": list(parts)}
+    if "auto" in parts:
+        rec["autoPrior"] = _snapshot()
+    _write_json(path(), rec)  # the snapshot is on disk before auto changes
+    auto_lines = _auto_on(rec["autoPrior"]) if "auto" in parts else []
+    text = "cost mode on, parts %s: the parts apply to new launches and reopens; %s" % (_parts_text(parts),
+                                                                                         _model_note(parts))
+    _log({"kind": "cost-mode", "at": _iso(at), "by": by, "on": True, "parts": list(parts), "text": text})
+    lines = ["cost mode: on, parts %s (since %s by %s): the parts apply to new launches and reopens; running lanes "
+             "keep their model; %s" % (_parts_text(parts), _clock(_iso(at)), by, _model_note(parts))]
+    return True, lines + auto_lines + _env_note(True)
+
+
+def turn_off(by=None):
+    """(changed, lines). With the auto part on, writes each desk's autoPrior entry back (fleet_auto.restore_entry)
+    while auto.json still holds the cost-mode entry; a desk flipped by hand is kept. Already off: nothing changes."""
+    cur = _read()
+    if cur.get("on") is not True:
+        return False, ["cost mode: already off; nothing changed"] + _env_note(False)
+    at = now()
+    by = by or os.environ.get("FLEET_NAME") or "human"
+    lines = ["cost mode: off: new launches and reopens use roles.toml and the kit defaults again"]
+    did = []
+    if "auto" in _file_parts(cur) or isinstance(cur.get("autoPrior"), dict):
+        prior = cur.get("autoPrior") if isinstance(cur.get("autoPrior"), dict) else {}
+        al, did = _auto_restore(prior, "cost mode off")
+        lines += al
     _write_json(path(), {"on": False, "since": _iso(at), "by": by})
     _log({"kind": "cost-mode", "at": _iso(at), "by": by, "on": False,
-          "text": "cost mode off: roles.toml and the kit defaults again; " + "; ".join(did)})
+          "text": "cost mode off: roles.toml and the kit defaults again" + ("; " + "; ".join(did) if did else "")})
     return True, lines + _env_note(False)
 
 
@@ -311,11 +388,14 @@ def status():
     mode = fleet_roles.cost_mode()
     raw = _read()
     s = fleet_roles.load()[0]
+    parts = list(fleet_roles.mode_parts(mode))
     out = {"on": mode["on"], "source": mode["source"], "since": mode["since"], "by": mode["by"], "path": path(),
-           "keys": [], "auto": {}, "lanes": [], "deadZone": [], "spend": None}
+           "parts": parts, "keys": [], "auto": {}, "lanes": [], "deadZone": [], "spend": None}
     if mode["on"]:
         for role in fleet_roles.MODEL_ROLES:
             for setting in ("model", "wake", "idle_park"):
+                if setting not in parts:
+                    continue
                 pv, why = fleet_roles.preset(setting, role, settings=s)
                 if pv is None:
                     continue
@@ -334,7 +414,7 @@ def status():
             if not isinstance(e, dict) or (e.get("status") or "live") != "live":
                 continue
             role, cli = e.get("role"), e.get("cli") or "claude"
-            if role not in fleet_roles.MODEL_ROLES:
+            if role not in fleet_roles.MODEL_ROLES or "model" not in parts:
                 continue
             want = fleet_roles.resolve("model", role, cli=cli, settings=s, mode=mode)[0]
             if want and e.get("model") != want:
@@ -356,6 +436,8 @@ def status():
 
 def status_lines(st):
     lines = [_header({"on": st["on"], "source": st["source"], "since": st["since"], "by": st["by"]}, _read())]
+    if st["on"]:
+        lines.append("parts: %s; %s" % (_parts_text(st["parts"]), _model_note(st["parts"])))
     if not st["on"]:
         lines.append("nothing applied: roles.toml and the kit defaults decide (fleet cost-mode on turns it on)")
         for desk, a in st["auto"].items():
@@ -364,7 +446,9 @@ def status_lines(st):
     for k in st["keys"]:
         lines.append("%s %s %s (%s)" % (k["role"], k["setting"], k["value"], k["note"]))
     for desk, a in st["auto"].items():
-        if a["priorKnown"]:
+        if "auto" not in st["parts"]:
+            lines.append("%s now: %s (the auto part is off: cost mode leaves it alone)" % (desk.upper(), a["now"]["text"]))
+        elif a["priorKnown"]:
             lines.append("%s before: %s; now: %s" % (desk.upper(), a["priorText"], a["now"]["text"]))
         else:
             why = ("FLEET_COST_MODE leaves auto alone" if st["source"] == "env"
@@ -390,6 +474,7 @@ def ls_line():
         line = "cost mode: on (FLEET_COST_MODE=on)"
     else:
         line = "cost mode: on (since %s by %s)" % (_clock(mode["since"]), mode["by"] or "?")
+    line += ", parts " + _parts_text(fleet_roles.mode_parts(mode))
     sp = spend()
     if sp["configured"]:
         line += ", spend %s of cap" % _pct(sp["pct"]) if sp["known"] else ", spend unknown"
@@ -407,11 +492,19 @@ def main(argv):
     as_json = "--json" in rest
     yes = "--yes" in rest
     extra = [a for a in rest if a not in ("--json", "--yes")]
+    parts = None
+    if verb == "on" and extra:
+        parts, bad = fleet_roles.parse_parts(extra)
+        if bad:
+            sys.stderr.write("fleet cost-mode: unknown part %s (%s or all)\n"
+                             % (" ".join(bad), ", ".join(fleet_roles.COST_PARTS)))
+            return 2
+        extra = []
     if extra or (yes and verb != "guard"):
         sys.stderr.write("fleet cost-mode: unexpected %s\n" % " ".join(extra or ["--yes"]))
         return 2
     if verb in ("on", "off"):
-        changed, lines = turn_on() if verb == "on" else turn_off()
+        changed, lines = turn_on(parts=parts) if verb == "on" else turn_off()
         if as_json:
             print(json.dumps({"changed": changed, "lines": lines, "status": status()}, indent=1))
         else:

@@ -189,10 +189,12 @@ rc_is "rebuild exits 0" $rc 0
 has "rebuild reports what it kept" "$out" "seen"
 after=$(st "$S" entity list --json | jq -c '[.[]|select(.id!="docs")]')
 [ "$before" = "$after" ] && pass "the entity links come back after a rebuild" || fail "the entity links come back after a rebuild"
-has "  a manual add is not a source: its seen row is reported orphaned" "$out" "orphaned 0 review(s), 1 seen"
+has "  a hand-added row is kept (adds.jsonl, #235): its seen row re-attaches" "$out" "orphaned 0 review(s), 0 seen"
 [ "$(nlines "$S/learn/seen.jsonl")" = "$nseen" ] && pass "rebuild keeps seen.jsonl" || fail "rebuild keeps seen.jsonl"
 out=$(st "$S" lesson --topic acme/widget#7 2>&1)
 has "  so a seen lesson stays seen" "$out" "no new lessons on acme/widget#7"
+out=$(st "$S" lesson --topic docs 2>&1)
+has "  and the hand-added row's lesson stays seen too" "$out" "no new lessons on docs"
 [ -d "$S/learn/rebuild-prev" ] && pass "the old derived files are kept in rebuild-prev/" || fail "the old derived files are kept in rebuild-prev/"
 out=$(st "$S" proof --check 2>&1); has "proof matches after a rebuild" "$out" "OK proof.json matches"
 

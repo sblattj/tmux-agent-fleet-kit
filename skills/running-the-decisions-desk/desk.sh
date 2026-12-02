@@ -10,7 +10,9 @@
 #   desk.sh add  <id|-> <from> <question> [relayTo...] goal-only call: also appends a decisions.jsonl row (- = next id)
 #   desk.sh answer <id> <answer> [relayTo...]          close item + append decision D<n> + a line in $FLEET_STATE/decisions-log.jsonl
 #   desk.sh elsewhere <id> <answer-with-source>        answered in another session: close, no decision
-#   desk.sh amend <id> <addendum>                      the human added to an answer already given (refuses an open call)
+#   desk.sh amend <id> <addendum> [relayTo...]         the human added to an answer already given (refuses an open call);
+#                                                      also appends a decisions-log.jsonl line with amend:true, the whole
+#                                                      amended answer as verbatim and the addendum as amended (issue #207)
 #   desk.sh revise <id> <new question text> [why]      facts changed the call: a new rev, old text kept (issue #60);
 #                                                      runs `fleet decisions revise`, so decisions.jsonl and this file
 #                                                      get the same revisions[] entry. A different topic is refused.
@@ -112,13 +114,29 @@ case $cmd in
         apply --arg id "$id" --arg a "$a" --arg chg "$id closed: answered in another session" --arg why "not re-asked" \
           "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=\$now) $log" || exit $?
         if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" answered-elsewhere >/dev/null || echo "WARN decisions.jsonl not marked for $id" >&2; fi ;;
-  amend) id=$(need_gid "$1") a=$2
+  amend) id=$(need_gid "$1") a=$2; shift 2
         st=$(jq -r --arg id "$id" --arg k "$k" '(.[$k] // [])[]|select(.id==$id or ((.aliases // [])|index($id)))|.status // "open"' "$f" | head -1)
         [ -n "$st" ] || { echo "no desk item $id" >&2; exit 2; }
         # issue #60: amend adds to an answer already given; on an open call it would write an answer nobody gave
         [ "$st" != open ] || { echo "$id is open: amend adds to an answer already given; use revise or answer" >&2; exit 2; }
         apply --arg id "$id" --arg a "$a" --arg chg "Amended $id" --arg why "human added to an earlier answer" \
-          "(.[\$k][]|select(.id==\$id)) |= (.answer=((.answer // \"\")+\" | amended: \"+\$a)) | (.decisions[]|select(.item==\$id)) |= (.decision=(.decision+\" | amended: \"+\$a)) $log" ;;
+          "(.[\$k][]|select(.id==\$id)) |= (.answer=((.answer // \"\")+\" | amended: \"+\$a)) | (.decisions[]|select(.item==\$id)) |= (.decision=(.decision+\" | amended: \"+\$a)) $log" || exit $?
+        # issue #207: ROUTE reads only decisions-log.jsonl, so an amend appends a row there too. Readers keep the last
+        # row per id, so verbatim is the whole amended answer and the human's added words go in `amended`. `kind`
+        # stays the answer kind (pick/own/...) and `by`/`via` carry over from the answer row (WATCH checks `by`).
+        mkdir -p "$state"; dl=$state/decisions-log.jsonl
+        prev='{}'
+        if [ -f "$dl" ]; then
+          p=$(jq -cR --arg id "$id" 'fromjson? | select(type=="object" and .id==$id and (.action|not))' "$dl" | tail -n 1)
+          [ -z "$p" ] || prev=$p
+        fi
+        item=$(jq -c --arg id "$id" --arg k "$k" '[(.[$k] // [])[]|select(.id==$id)][0] // {}' "$f")
+        if [ $# -gt 0 ]; then rt=$(to_json "$@")
+        else rt=$(jq -cn --argjson p "$prev" --argjson i "$item" '$p.relayedTo // ([$i.from // $p.asker]|map(select(.!=null and .!="")))'); fi
+        extra=${FLEET_DECISION_EXTRA:-}; [ -n "$extra" ] || extra='{}'
+        jq -cn --arg id "$id" --arg at "$now" --arg a "$a" --argjson rt "$rt" --argjson p "$prev" --argjson i "$item" --argjson x "$extra" \
+          '{id:$id,at:$at,asker:($i.from // $p.asker // ""),verbatim:($i.answer // (($p.verbatim // "")+" | amended: "+$a)),
+            relayedTo:$rt,amend:true,amended:$a} + ($p|{by,kind,via}|with_entries(select(.value!=null))) + $x' >> "$dl" ;;
   revise) id=$(need_gid "$1") q=$2 w=${3:-desk revise: new facts or the call moved the pick}
         if [ -x "$here/../../bin/fleet" ]; then fb=$here/../../bin/fleet  # a kit checkout: its own CLI
         elif [ -n "${FLEET_BIN:-}" ]; then fb=$FLEET_BIN
@@ -133,5 +151,5 @@ case $cmd in
         case $mode in add) expr='.relayTo=((.relayTo//[])+$rt|unique)';; set) expr='.relayTo=$rt';; *) echo "mode must be add|set"; exit 2;; esac
         apply --arg id "$id" --argjson rt "$rt" --arg chg "Relay targets for $id: $mode $*" --arg why "duplicate asker or stopped session" \
           "(.[\$k][]|select(.id==\$id)) |= ($expr) $log" ;;
-  *) sed -n '2,24p' "$0"; exit 2 ;;
+  *) sed -n '2,26p' "$0"; exit 2 ;;
 esac

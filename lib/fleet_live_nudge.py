@@ -1,33 +1,33 @@
 #!/usr/bin/env python3
-"""fleet watch live-nudge: keep WATCH on the live call across resumes (issue #134).
+"""fleet watch live-nudge: keep LISTEN on the live call across resumes (issue #134; LISTEN took it from WATCH, #208).
 
 A Claude Code Monitor dies with its session (a resume, an account swap) and stops by itself after 60 minutes, so a
-WATCH desk that relies on one alone misses calls. Two pieces close that gap; neither needs an LLM:
+LISTEN desk that relies on one alone misses calls. Two pieces close that gap; neither needs an LLM:
 
-  fleet watch live-nudge hook     WATCH's SessionStart hook (startup, resume; roles/watch.claude.json). Prints the
+  fleet watch live-nudge hook     LISTEN's SessionStart hook (startup, resume; roles/listen.claude.json). Prints the
                                   "arm the live-call watch now" context for the session, naming the newest live
                                   transcript when one is fresh, and runs `ensure`. Never fails loud.
   fleet watch live-nudge ensure   start `run` in a window of its own tmux session (`<fleet session>-bg`) unless
                                   one already runs
   fleet watch live-nudge run [--once] [--poll S]
                                   poll the live transcript glob; a new file (not announced before, modified within
-                                  FRESH seconds) sends WATCH one LIVE-CALL message through the mesh (inbox + wake)
-  fleet watch live-nudge ack      refresh the heartbeat: WATCH runs it when it arms its live-call Monitor
-  fleet watch live-nudge tee      pass stdin to stdout line by line, refreshing the heartbeat on each line; WATCH
+                                  FRESH seconds) sends LISTEN one LIVE-CALL message through the mesh (inbox + wake)
+  fleet watch live-nudge ack      refresh the heartbeat: LISTEN runs it when it arms its live-call Monitor
+  fleet watch live-nudge tee      pass stdin to stdout line by line, refreshing the heartbeat on each line; LISTEN
                                   pipes its Monitor through it (`whosaid live follow ... | fleet watch live-nudge tee`)
   fleet watch live-nudge status   the glob, the target, the pid, the heartbeat and the announced files
 
 Re-arm (issue #136): a Monitor stops after 30 to 60 minutes. While the newest announced transcript is still growing
 (modified within GROW seconds, $FLEET_LIVE_GROW_SECS, default 180, and its meta line does not say ended) and neither
-the heartbeat nor the last nudge is newer than RENUDGE seconds ($FLEET_LIVE_RENUDGE_SECS, default 600), WATCH gets a
+the heartbeat nor the last nudge is newer than RENUDGE seconds ($FLEET_LIVE_RENUDGE_SECS, default 600), LISTEN gets a
 "LIVE-CALL re-arm" message, at most once per RENUDGE seconds. A healthy Monitor piped through `tee` keeps the
 heartbeat fresh while lines arrive, so it is never nagged; a quiet call stops growing, so neither is it.
 
 Config: $FLEET_LIVE_GLOB, else "glob" in $FLEET_STATE/live-nudge.json, else ~/Recordings/.live/*.jsonl (where
-`whosaid live` writes). Target: $FLEET_LIVE_TO, else "to" in that file, else WATCH. FRESH: $FLEET_LIVE_FRESH_SECS
+`whosaid live` writes). Target: $FLEET_LIVE_TO, else "to" in that file, else LISTEN. FRESH: $FLEET_LIVE_FRESH_SECS
 (default 900), so a restart neither re-fires on old calls nor misses one in progress.
 State: $FLEET_STATE/live-nudge/{seen.json, nudged.json, heartbeat, run.pid, run.lock}; log lines go to the mesh log.
-While WATCH is stopped or parked (an account swap in progress) a new file stays pending and is announced once WATCH
+While LISTEN is stopped or parked (an account swap in progress) a new file stays pending and is announced once LISTEN
 is live again: the watcher never reopens a desk. Python 3.8+ stdlib only.
 """
 import argparse
@@ -47,7 +47,7 @@ mesh = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mesh)
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-import fleet_auto  # noqa: E402  (issue #142: the WATCH automation switch)
+import fleet_auto  # noqa: E402  (issue #142: the automation switch; LISTEN's since #208)
 
 FROM = "live-nudge"
 DEFAULT_GLOB = "~/Recordings/.live/*.jsonl"
@@ -55,7 +55,7 @@ FRESH = 900
 POLL = 5
 GROW = 180
 RENUDGE = 600
-ARM = ("[fleet] WATCH session %s: arm the live-call watch now, before anything else. Follow the newest live transcript"
+ARM = ("[fleet] LISTEN session %s: arm the live-call watch now, before anything else. Follow the newest live transcript"
        " (your live-call Monitor, `whosaid live follow --agent --cursor-file <f> | fleet watch live-nudge tee`), and re-arm"
        " it whenever it ends (a Monitor stops after 30 to 60 minutes, and a resume does not bring it back). The kit's live-nudge watcher also"
        " messages you (LIVE-CALL) when a new live transcript appears.")
@@ -76,7 +76,7 @@ def live_glob():
 
 
 def target():
-    return mesh._check_name(os.environ.get("FLEET_LIVE_TO") or _cfg().get("to") or "WATCH")
+    return mesh._check_name(os.environ.get("FLEET_LIVE_TO") or _cfg().get("to") or "LISTEN")
 
 
 def _secs(var, default):
@@ -203,10 +203,10 @@ def target_live(to):
 
 
 def auto_gate():
-    """False while `fleet auto off watch` (#142): the timer-driven nudges (new call, re-arm) are not sent. The skip is
+    """False while LISTEN auto is off (#142; `fleet auto off listen`, or WATCH's entry when LISTEN has none, #208): the timer-driven nudges (new call, re-arm) are not sent. The skip is
     logged once per off period (marker file holds the period's `since`). hook, ack, tee and status never call this."""
     marker = os.path.join(_dir(), "auto-skip")
-    st = fleet_auto.state("watch")
+    st = fleet_auto.state("listen")
     if st["on"]:
         if os.path.exists(marker):
             os.remove(marker)
@@ -223,7 +223,7 @@ def auto_gate():
 
 
 def scan(now=None):
-    """One pass. Returns a list of (path, result) for files announced this pass ('pending' rows when WATCH is down)."""
+    """One pass. Returns a list of (path, result) for files announced this pass ('pending' rows when LISTEN is down)."""
     if not auto_gate():
         return []
     to = target()
@@ -333,8 +333,9 @@ def bg_session():
     return (os.environ.get("FLEET_TMUX_SESSION") or "fleet") + "-bg"
 
 
-def ensure():
-    """Start `run` in a detached tmux window of bg_session() unless one already runs. Returns a status line."""
+def ensure(retry=None):
+    """Start `run` in a detached tmux window of bg_session() unless one already runs. Returns a status line. A window
+    tmux fails to fork (a dry pty pool, issue #190) is retried for `retry` seconds (default FLEET_PANE_RETRY, 30)."""
     if running():
         return "live-nudge: already running (pid %s)" % _pid()
     bg = bg_session()
@@ -347,10 +348,16 @@ def ensure():
         argv = ("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=%s:" % bg, "-n", "live-nudge", cmd)
     else:
         argv = ("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", bg, "-n", "live-nudge", cmd)
-    pane = (mesh._tmux_out(*argv) or "").strip()
+    out, err = mesh.tmux_new_pane(*argv, retry=retry)
+    pane = (out or "").strip()
     if not pane:
-        return "live-nudge: could not start its tmux window in session %s" % bg
+        return "live-nudge: could not start its tmux window in session %s%s" % (bg, ": " + err if err else "")
     return "live-nudge: started in tmux session %s (pane %s)" % (bg, pane)
+
+
+# the SessionStart hook has 20 s (roles/listen.claude.json): its pane retry stops well inside that, so a dry pty pool
+# costs the watcher window, never the hook's ARM text
+HOOK_PANE_RETRY = 8
 
 
 def hook(stdin_text):
@@ -363,7 +370,7 @@ def hook(stdin_text):
         files = fresh_files()
         if files:
             text += " Newest live transcript: %s." % files[-1][1]
-        text += " (%s)" % ensure()
+        text += " (%s)" % ensure(retry=min(mesh.pane_retry(), HOOK_PANE_RETRY))
     except Exception as e:
         text += " (live-nudge watcher not checked: %s)" % e
     return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})

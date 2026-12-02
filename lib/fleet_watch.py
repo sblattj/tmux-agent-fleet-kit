@@ -81,6 +81,7 @@ def is_secret(text):
 
 
 WATCH_NAME = "WATCH"
+LISTEN_NAME = "LISTEN"  # issue #230: events from the call source (origin "call") are LISTEN's, sent as LISTEN
 ASK_ALLOW = ["pick", "own", "snooze", "refuse"]
 ASK_OPTIONS = ["handle it", "not mine"]
 RECENT_MAX = 50
@@ -218,6 +219,64 @@ def redact(text):
     """Error text from a source may carry a credential: a secret-looking string is replaced whole."""
     text = str(text or "")
     return "(redacted: looked like a secret)" if is_secret(text) else text[:300]
+
+
+def sweep_reason(msg):
+    """Issue #261: a short reason for one prSweep host error, from a FIXED vocabulary. The raw text can name a
+    repo owner (`owner/repo#1: ...`), an account (`gh auth token --user NAME`) or echo a token, so none of it is
+    ever printed: only the class it falls in."""
+    m = str(msg or "")
+    low = m.lower()
+    code = re.search(r"\bHTTP (\d{3})\b", m)
+    if code:
+        return "http-%s" % code.group(1)
+    if "timed out" in low or "timeout" in low:
+        return "timeout"
+    if "rate limit" in low:
+        return "rate-limited"
+    if (low.startswith("auth:") or "gh auth token" in low or "bad credentials" in low or "401" in low
+            or "403" in low or "authenticat" in low or "gh auth login" in low):
+        return "auth"
+    if "refused a link" in low:
+        return "refused-redirect"
+    if "no pr host kind" in low or "no ticket kind" in low or "needs api" in low:
+        return "bad-config"
+    if re.search(r"\bno (login|uuid|username|user id)\b", low):
+        return "no-identity"
+    if "not found" in low or "404" in low or "could not resolve" in low:
+        return "not-found"
+    if re.search(r"urlerror|connection|network|unreachable|ssl", low):
+        return "network"
+    return "error"
+
+
+def sweep_lines(ps):
+    """Issue #261: the lines `fleet watch run` prints for one prSweep pass (`ps` = result["prSweep"]): one summary
+    line, then one per failing host. A pass that did not run ("skipped", absent) prints nothing."""
+    if isinstance(ps, dict) and ps.get("failedAt"):
+        return ["pr-sweep %s failed: %s" % (ps["failedAt"], ps.get("reason") or "error")]
+    if not isinstance(ps, dict) or "at" not in ps:
+        return []
+    out = ["pr-sweep %s hosts=%d prs=%d pending=%d sent=%d tickets=%d errors=%d file=%s"
+           % (ps["at"], ps.get("hosts", 0), ps["prs"], ps["pending"], ps["sent"], ps["tickets"], ps["errors"],
+              ps["file"])]
+    for h in ps.get("failedHosts") or []:
+        out.append("pr-sweep host %s failed: %s (%d error%s)"
+                   % (h["host"], ",".join(h["reasons"]), h["count"], "" if h["count"] == 1 else "s"))
+    return out
+
+
+def _failed_hosts(errors):
+    """[(host, msg)] -> [{host, reasons, count}] in first-seen order; host names come from watch.json (one word)."""
+    by = {}
+    for h, m in errors:
+        name = re.sub(r"\s+", "-", str(h or "?").strip()) or "?"
+        e = by.setdefault(name, {"host": name, "reasons": [], "count": 0})
+        e["count"] += 1
+        r = sweep_reason(m)
+        if r not in e["reasons"]:
+            e["reasons"].append(r)
+    return list(by.values())
 
 
 # ---------------------------------------------------------------- seen.db
@@ -411,6 +470,12 @@ def ask_question(ev):
     return q
 
 
+def sender_of(ev):
+    """Issue #230: LISTEN owns the call source, so a call event goes out as LISTEN; every other event as WATCH."""
+    return LISTEN_NAME if getattr(ev, "origin", None) == "call" or getattr(ev, "sourceKind", None) == "call" \
+        else WATCH_NAME
+
+
 def watch_meta(ev):
     m = {"sourceKind": ev.sourceKind, "source": ev.source, "ref": ev.ref, "eid": ev.eid}
     if re.match(r"^https?://", ev.url or ""):
@@ -428,18 +493,19 @@ def _forbidden():
     return set(C.NEVER_TO) | {mesh.orch_name()}
 
 
-def _send(to, text):
+def _send(to, text, sender=WATCH_NAME):
     if to in _forbidden():
-        raise RouteRefused("WATCH never addresses %s" % to)
-    return mesh.deliver(WATCH_NAME, to, text)
+        raise RouteRefused("%s never addresses %s" % (sender, to))
+    return mesh.deliver(sender, to, text)
 
 
 def _open_decision(question, ev=None, options=None):
     desk = mesh.desk_name()
     if desk in _forbidden():
         raise RouteRefused("WATCH never addresses %s" % desk)
-    args = {"from": WATCH_NAME, "question": question, "options": list(options or ASK_OPTIONS), "allow": ASK_ALLOW,
-            "source": "watch"}
+    sender = sender_of(ev) if ev is not None else WATCH_NAME
+    args = {"from": sender, "question": question, "options": list(options or ASK_OPTIONS), "allow": ASK_ALLOW,
+            "source": "listen" if sender == LISTEN_NAME else "watch"}
     if ev is not None:
         args["watch"] = watch_meta(ev)
     res = mesh.t_decision_open(args)
@@ -463,6 +529,11 @@ class Engine:
         self.rng = rng or random.Random()
         self.sleep = sleep or time.sleep  # the rate gate's short waits (tests pass one that moves their clock)
         self.p = paths(state)
+        self.me = Me(cfg)
+
+    def reload(self, cfg):
+        """Issue #247: swap in an edited watch.json between passes (the caller has validated it)."""
+        self.cfg = cfg
         self.me = Me(cfg)
 
     # --- state helpers
@@ -494,7 +565,9 @@ class Engine:
         return C.effective_wait(min(C.BACKOFF_CAP_SEC, base), retry_after)
 
     # --- one run
-    def run_once(self, force=False, only=None):
+    def run_once(self, force=False, only=None, scheduled=False):
+        """scheduled=True is the `fleet watch run` loop (issue #230): a call source polls only while LISTEN
+        automation is on, every other source only while WATCH's is on. An explicit run polls regardless."""
         errs = C.validate_config(self.cfg) + rate.config_errors(self.cfg)
         if errs:
             raise ValueError("watch.json invalid: " + "; ".join(errs))
@@ -502,9 +575,9 @@ class Engine:
         if desk in _forbidden():
             raise RouteRefused("the DECIDE desk name resolves to %s; WATCH never addresses ROUTE" % desk)
         with _locked(self.state):
-            return self._run_locked(force, only)
+            return self._run_locked(force, only, scheduled)
 
-    def _run_locked(self, force, only):
+    def _run_locked(self, force, only, scheduled=False):
         now = self.now()
         now_s = iso(now)
         cursors = self._load_cursors()
@@ -521,10 +594,14 @@ class Engine:
                   C.KIND_ASK: 0, C.KIND_TASK: 0, C.KIND_FYI: 0, C.LEARN_ITEM: 0, "held": 0, "dropped": {},
                   "purged": purged}
         routed, secret_sources, fail_notes = [], {}, []
+        gate = {"watch": fleet_auto.is_on("watch"), "listen": fleet_auto.is_on("listen")} if scheduled else None
         try:
             for src in self.cfg.get("sources") or []:
                 name = src["name"]
                 if only and name not in only:
+                    continue
+                if gate is not None and not gate["listen" if src.get("kind") == "call" else "watch"]:
+                    result["skipped"].append(name)  # #230: the call source is LISTEN's, gated on LISTEN's switch
                     continue
                 cur = cursors.setdefault(name, {})
                 settings = C.source_settings(self.cfg, src)
@@ -553,8 +630,13 @@ class Engine:
             seen.close()
         self._route(routed, min_score, hold, result)
         pool = result.pop("_stale_pool", [])
-        self._stale(pool, now, result)
-        self._wake_pr_loops(pool, result)
+        if gate is None or gate["watch"]:  # #230: a scheduled pass with WATCH off runs only LISTEN's call source
+            self._stale(pool, now, result)
+            self._wake_pr_loops(pool, result)
+            if not only or "prSweep" in only:
+                self._pr_sweep(now, force, result)
+        elif not only or "prSweep" in only:
+            result["prSweep"] = "skipped"
         if not quiet:
             ids = release_held(self.state, now=now, _locked_already=True)
             if ids:
@@ -786,10 +868,71 @@ class Engine:
         except Exception as e:  # noqa: BLE001
             wlog(self.state, "pr-loop wake skipped: %s" % type(e).__name__)
 
+    def _pr_sweep(self, now, force, result):
+        """Issue #206: WATCH's own-work sweep. When watch.json has a prSweep block and it is due (everyMin, default
+        15), run `fleet pr-loop discover` over its hosts: each PR that newly waits on us (a new key, or a new next
+        action or head) goes to DECIDE in ONE `PR-SWEEP` line with the snapshot file, which DECIDE's intake forwards
+        to ROUTE, which runs `fleet pr-loop sweep <file>`; each newly assigned ticket goes to DECIDE as one
+        TASK-CANDIDATE line (a call for the human). Read-only on every host; a host failure is one FYI per error
+        text. Nothing here can fail the run."""
+        ps = self.cfg.get("prSweep")
+        if not isinstance(ps, dict):
+            return
+        path = os.path.join(self.p["dir"], "pr-sweep.json")
+        st = _read_json(path, {})
+        if not isinstance(st, dict):
+            st = {}
+        nxt = parse_iso(st.get("nextAt"))
+        if not force and nxt and nxt > now:
+            result["prSweep"] = "skipped"
+            return
+        try:
+            prl = _load("fleet_pr_loop")
+            r = prl.discover(ps, env=self.env)
+        except Exception as e:  # noqa: BLE001
+            wlog(self.state, "pr sweep failed: %s" % type(e).__name__)
+            result["prSweep"] = "failed"
+            result["prSweepFailure"] = {"failedAt": iso(now), "reason": type(e).__name__}
+            return
+        every = ps.get("everyMin") if isinstance(ps.get("everyMin"), int) and ps["everyMin"] > 0 else 15
+        sent = st.get("sent") if isinstance(st.get("sent"), dict) else {}
+        tickets = st.get("tickets") if isinstance(st.get("tickets"), dict) else {}
+        errs = st.get("errors") if isinstance(st.get("errors"), dict) else {}
+        fresh = []
+        live = {}
+        for ev in r["pending"]:
+            fp = hashlib.sha256(("%s|%s|%s" % (ev.get("as"), ev.get("headSha"), ev.get("next"))).encode()).hexdigest()[:16]
+            live[ev["key"]] = fp
+            if sent.get(ev["key"]) != fp:
+                fresh.append(ev)
+        desk = mesh.desk_name()
+        if fresh:
+            keys = " ".join("%s(as=%s,host=%s)" % (ev["key"], ev["as"], ev.get("host") or "github") for ev in fresh)
+            _send(desk, "PR-SWEEP %d pending: %s file=%s" % (len(fresh), keys, r["file"]))
+        new_t = [t for t in r["tickets"] if t["ref"] not in tickets]
+        if new_t:
+            hosts = _load("fleet_pr_hosts")
+            _send(desk, "\n".join(hosts.task_candidate(t) for t in new_t))
+        for h, m in r["errors"]:
+            k = hashlib.sha256(("%s|%s" % (h, m)).encode()).hexdigest()[:16]
+            if k not in errs:
+                _send(desk, "FYI WATCH: pr sweep host %s failed: %s" % (h, m[:200]))
+                errs[k] = iso(now)
+        st.update({"nextAt": iso(now + datetime.timedelta(minutes=every)), "lastAt": iso(now), "file": r["file"],
+                   "sent": live, "tickets": dict(tickets, **{t["ref"]: iso(now) for t in new_t}), "errors": errs})
+        _write_json(path, st)
+        result["prSweep"] = {"prs": len(r["evals"]), "pending": len(r["pending"]), "sent": len(fresh),
+                             "tickets": len(new_t), "errors": len(r["errors"]), "file": r["file"], "at": iso(now),
+                             "hosts": sum(1 for h in ps.get("hosts") or [] if isinstance(h, dict)),
+                             "failedHosts": _failed_hosts(r["errors"])}
+        for line in sweep_lines(result["prSweep"]):
+            wlog(self.state, line, now)
+
     def _route(self, routed, min_score, hold, result):
         desk = mesh.desk_name()
-        tasks, fyis, learn = [], [], []
+        tasks, fyis, learn = {}, {}, {}  # by sender (#230: call events go out as LISTEN)
         for ev in routed:
+            who = sender_of(ev)
             result[ev.kind] += 1
             if ev.kind == C.KIND_ASK:
                 if hold:
@@ -799,24 +942,25 @@ class Engine:
                 else:
                     _open_decision(ask_question(ev), ev)
             elif ev.kind == C.KIND_TASK:
-                tasks.append(C.task_candidate_line(ev.eid, ev.ref, ev.quote or ev.title, ev.url))  # #193
+                tasks.setdefault(who, []).append(C.task_candidate_line(ev.eid, ev.ref, ev.quote or ev.title, ev.url))
             else:
-                fyis.append(ev.eid)
+                fyis.setdefault(who, []).append(ev.eid)
             if ev.is_learn_item(min_score):
-                learn.append("LEARN-ITEM %s" % ev.eid)
+                learn.setdefault(who, []).append("LEARN-ITEM %s" % ev.eid)
         result["events"] = len(routed)
-        result[C.LEARN_ITEM] = len(learn)
-        if tasks:
-            _send(desk, "\n".join(tasks))
-        if fyis:
-            _send(desk, "FYI %d events: %s" % (len(fyis), " ".join(fyis)))
+        result[C.LEARN_ITEM] = sum(len(v) for v in learn.values())
+        for who, lines in tasks.items():
+            _send(desk, "\n".join(lines), who)
+        for who, eids in fyis.items():
+            _send(desk, "FYI %d events: %s" % (len(eids), " ".join(eids)), who)
         if learn and not fleet_auto.is_on("learn"):
             # LEARN automation is off (#142): skip the wake only. Nothing is lost, because `fleet learn sync` reads
             # these items from watch/events.jsonl (fleet_learn._sync_watch), which _run_once already wrote.
             wlog(self.state, "learn-item hand-off skipped: LEARN %s (%d item(s) stay in events.jsonl for `fleet learn sync`)"
-                 % (fleet_auto.state("learn")["text"], len(learn)))
+                 % (fleet_auto.state("learn")["text"], result[C.LEARN_ITEM]))
         elif learn:
-            _send(C.LEARN if not os.environ.get("FLEET_LEARN") else os.environ["FLEET_LEARN"], "\n".join(learn))
+            for who, lines in learn.items():
+                _send(C.LEARN if not os.environ.get("FLEET_LEARN") else os.environ["FLEET_LEARN"], "\n".join(lines), who)
 
 
 def inst_health(loc):
@@ -891,8 +1035,9 @@ def release_held(state, now=None, _locked_already=False):
         os.replace(p, p + ".releasing")
         ids = []
         for h in held:
-            args = {"from": WATCH_NAME, "question": "(held for quiet hours) " + h["question"],
-                    "options": ASK_OPTIONS, "allow": ASK_ALLOW, "source": "watch"}
+            sender = LISTEN_NAME if (h.get("watch") or {}).get("sourceKind") == "call" else WATCH_NAME  # #230
+            args = {"from": sender, "question": "(held for quiet hours) " + h["question"],
+                    "options": ASK_OPTIONS, "allow": ASK_ALLOW, "source": "listen" if sender == LISTEN_NAME else "watch"}
             if h.get("watch"):
                 args["watch"] = h["watch"]
             m = re.match(r"opened (Q\d+)", mesh.t_decision_open(args) or "")
@@ -1043,6 +1188,20 @@ def _load_cfg_or_die(path):
         sys.exit(1)
 
 
+PR_SWEEP_HINT = '{"everyMin": 15, "hosts": [{"kind": "github"}], "tickets": [{"kind": "github"}]}'
+
+
+def sweep_warnings(cfg):
+    """Issue #247: with WATCH automation on, a watch.json with no prSweep block means WATCH's own-work PR sweep
+    (#206) never runs, so no PR-SWEEP line ever reaches DECIDE and no pr-loop lane starts. Valid, so a warning,
+    never a failure. An empty block already fails in pr_sweep_errors."""
+    if not isinstance(cfg, dict) or cfg.get("prSweep") is not None or not fleet_auto.is_on("watch"):
+        return []
+    return ["prSweep missing while WATCH is on: the PR sweep never runs (no PR-SWEEP lines, no pr-loop lanes). "
+            "Add \"prSweep\": %s, then restart WATCH (a running `fleet watch run` reads watch.json once)"
+            % PR_SWEEP_HINT]
+
+
 def cmd_check(a):
     path = a.config or _config_path(state_dir())
     cfg = _load_cfg_or_die(path)
@@ -1060,6 +1219,8 @@ def cmd_check(a):
         elif not any(note == e for e in errs):
             print("FAIL %s: %s" % (where, note))
     bad = bool(errs) or any(not ok for _, ok, _ in rows)
+    for w in sweep_warnings(cfg):
+        print("WARN %s" % w)
     if getattr(a, "live", False):
         for s in calls:
             if not C.load_source("call").config_errors(s):
@@ -1099,41 +1260,76 @@ def cmd_run(a):
             sys.stderr.write("fleet watch: %s\n" % e)
         return 1
     eng = Engine(state, cfg)
-    return run_loop(eng, state, a)
+    return run_loop(eng, state, a, path)
 
 
-def run_loop(eng, state, a):
-    """The scheduled path (no --once) polls only while WATCH automation is on (#142); --once always polls.
-    $FLEET_WATCH_MAX_LOOPS bounds the iterations (tests)."""
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def reload_if_changed(eng, path, seen):
+    """Issue #247: a running `fleet watch run` picks up an edited watch.json on its next pass, no restart. `seen`
+    holds the last mtime. A changed file that fails to load or validate keeps the old config and says why once.
+    Returns the line to print, or None."""
+    m = _mtime(path)
+    if m is None or m == seen.get("mtime"):
+        return None
+    seen["mtime"] = m
+    try:
+        cfg = C.load_config(path)
+        errs = C.validate_config(cfg) + rate.config_errors(cfg)
+    except (OSError, ValueError) as e:
+        errs = [str(e) or type(e).__name__]
+    if errs:
+        return "watch.json changed but is invalid, keeping the old config: %s" % "; ".join(errs)[:300]
+    eng.reload(cfg)
+    return "watch.json changed, reloaded (prSweep %s)" % ("on" if cfg.get("prSweep") is not None else "off")
+
+
+def run_loop(eng, state, a, path=None):
+    """The scheduled path (no --once) polls feed sources only while WATCH automation is on (#142) and the call source
+    only while LISTEN's is on (#230); --once always polls. $FLEET_WATCH_MAX_LOOPS bounds the iterations (tests)."""
     max_loops = int(os.environ.get("FLEET_WATCH_MAX_LOOPS") or 0)
-    loops, said = 0, None
+    loops, said = 0, {}
+    seen_cfg = {"mtime": _mtime(path)} if path else None
     while True:
         loops += 1
-        if not a.once and not fleet_auto.is_on("watch"):
-            period = fleet_auto.state("watch")["since"]
-            if said != period:  # once per off period
-                print("fleet watch: " + fleet_auto.why_skipped("watch", "scheduled poll"))
+        if seen_cfg is not None:
+            line = reload_if_changed(eng, path, seen_cfg)
+            if line:
+                print("fleet watch: " + line)
                 sys.stdout.flush()
-                said = period
+        on = {"watch": True, "listen": True}
+        if not a.once:
+            for desk, what in (("watch", "scheduled poll"), ("listen", "scheduled call poll")):
+                on[desk] = fleet_auto.is_on(desk)
+                period = None if on[desk] else fleet_auto.state(desk)["since"]
+                if period is not None and said.get(desk) != period:  # once per off period
+                    print("fleet watch: " + fleet_auto.why_skipped(desk, what))
+                    sys.stdout.flush()
+                said[desk] = period
+        if not a.once and not on["watch"] and not on["listen"]:
             if max_loops and loops >= max_loops:
                 return 0
             time.sleep(60)
             continue
-        said = None
-        if not a.once:  # #149: the derived GitHub repo list, refreshed when stale (skips in cost mode)
+        if not a.once and on["watch"]:  # #149: the derived GitHub repo list, refreshed when stale (skips in cost mode)
             ran, why = fleet_watch_active.scheduled_refresh(state)
             if ran or why.startswith("refresh failed"):
                 print("fleet watch: suggested repos " + why)
             import fleet_cost_mode  # #166: settle an answered repo call; ask DECIDE when the suggestion moved
             try:
-                cost = fleet_cost_mode.is_on()
+                cost = fleet_cost_mode.auto_part_on()  # #267: the auto part of the mode
             except Exception:
                 cost = False
-            said = fleet_watch_repos.reconcile(state, getattr(eng, "cfg", None), may_ask=not cost)
-            if said:
-                print("fleet watch: repos " + said)
+            rsaid = fleet_watch_repos.reconcile(state, getattr(eng, "cfg", None), may_ask=not cost)
+            if rsaid:
+                print("fleet watch: repos " + rsaid)
         try:
-            res = eng.run_once(force=a.force, only=a.source or None)
+            res = eng.run_once(force=a.force, only=a.source or None, scheduled=not a.once)
         except RouteRefused as e:
             sys.stderr.write("fleet watch: refused: %s\n" % e)
             return 1
@@ -1144,6 +1340,8 @@ def run_loop(eng, state, a):
                   % (",".join(res["polled"]) or "none", res[C.KIND_ASK], res[C.KIND_TASK], res[C.KIND_FYI],
                      res[C.LEARN_ITEM], res["held"], ",".join(res["failed"]) or "none")
                   + ("; deferred %s (rate limit)" % ",".join(res["deferred"]) if res.get("deferred") else ""))
+            for line in sweep_lines(res.get("prSweepFailure") or res.get("prSweep")):  # #261: one line per pass
+                print("fleet watch: " + line)
         sys.stdout.flush()
         if a.once or (max_loops and loops >= max_loops):
             return 0

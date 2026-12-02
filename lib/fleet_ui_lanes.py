@@ -18,7 +18,7 @@ import subprocess
 
 STUBS = ()
 
-DESKS = ("auth", "route", "decide", "watch", "browse", "learn", "outbox")
+DESKS = ("auth", "route", "decide", "watch", "browse", "learn", "listen", "outbox")
 BUSY_LINES = ("esc to interrupt",)  # Claude Code and Codex both print it while a turn runs (lower-cased compare)
 TAIL_BYTES = 256 * 1024  # how much of a transcript's end is read for lastAt
 HEAD_BYTES = 64 * 1024  # how much of a transcript's start is read for its agent-name / custom-title
