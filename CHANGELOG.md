@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.53.4 (2026-12-02)
+
+### Fixed
+
+- An irreversible pick on a call whose subject was pinned with a short head SHA is no longer refused as `subject moved: head X -> X`. The asker's `headSha` is stored as given (often 7 chars), the re-read gets gh's full 40-char `headRefOid`, and `subject_moved` compared the two as exact strings, so the same commit always read as moved, and the message shortened both sides to the same text. The refused answer never reached the decisions log. Two hex heads now match when one is a prefix of the other (7 chars or more, any case), and a refusal prints the full values (JSON-quoted when even those read alike) whenever the short forms are equal, so it can never say `X -> X`. `test/test_call_ttl.py` opens a call pinned at `abc1234` against a PR whose head is the full `abc1234...`: v0.53.3 refuses it with `head abc1234 -> abc1234`; now the pick goes through and logs one row, and a real move from a short pin is still refused. Calls already open with a short pin need no refresh, since the check runs at pick time. A session's `fleet_mesh.py serve` keeps the `fleet_stale` it loaded at its first pick check, so `decision_answer` from a lane or desk uses the fix after that session's next restart or reopen; one-shot commands (`fleet decisions pick`) use it as soon as the checkout is updated. (#239)
+
 ## v0.53.3 (2026-12-02)
 
 Follow-ups to the LISTEN desk. (#230)
