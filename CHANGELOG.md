@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.52.1 (2026-12-01)
+
+### Fixed
+
+- Every tmux pane the kit opens now rides out a pty pool that runs dry for a moment (`fork failed: Device not configured`, `create pty failed`), not only lane launch (#190). Covered: the live-nudge watcher window (`fleet watch live-nudge ensure` and its SessionStart hook), `fleet listen`, `fleet desks restart`'s runner window, the fleet session itself, and the WATCH status pane. One shell helper (`tm_new_pane`, moved to `lib/fleet_tmux_pane.sh`) and one Python twin (`fleet_mesh.tmux_new_pane`) share the `FLEET_PANE_RETRY` bound (30 s) and backoff; a taken index, `duplicate session` and `can't find` are never retried. A failure now names tmux's own error. The live-nudge hook caps its retry at 8 s, inside its 20 s hook timeout. Tests: a fake tmux fails the first K pane calls (`test_pane_retry.sh`, `test_live_nudge.py`), with a must-fail control past the bound. (#225)
+
 ## v0.52.0 (2026-12-01)
 
 ### Added
