@@ -480,7 +480,9 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   `TMUX_TMPDIR`, so a bare `tmux kill-server` in a cleanup script meant for a sandbox server kills every lane and
   desk. The guard refuses `kill-server` and `kill-session` (prefixes and `;` chains included) when the call is bare
   with `$TMUX` set, or when the server it resolves to (`-S`, `-L` or `default` under `TMUX_TMPDIR`) is the fleet's
-  own socket. It prints why, logs a row to `$FLEET_STATE/tmux-guard.jsonl` (lane, argv, target, parent command) and
+  own socket (from `$FLEET_TMUX_SOCKET_PATH` or `$TMUX`) or the server the calling process runs in (one of its panes
+  is an ancestor), so scrubbing `TMUX` and `FLEET_*` does not get around it, while a test that exports its own
+  `FLEET_TMUX_SOCKET` can still kill its private server (issue #286). It prints why, logs a row to `$FLEET_STATE/tmux-guard.jsonl` (lane, argv, target, parent command) and
   exits 1; every other tmux command runs untouched. Safe forms: `tmux -L <own name> kill-server`,
   `tmux -S <own path> ...`, or `env -u TMUX` with your own `TMUX_TMPDIR`. The dir stays on a lane's PATH unless both
   `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0`; `FLEET_TMUX_GUARD=0` turns the guard off.

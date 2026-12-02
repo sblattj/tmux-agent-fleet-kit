@@ -3,15 +3,18 @@
 # the fleet's own tmux server. Inside a fleet pane $TMUX names the fleet server and tmux prefers it over TMUX_TMPDIR,
 # so a cleanup script that sets only TMUX_TMPDIR for its sandbox and runs a bare `tmux kill-server` kills every lane.
 #
-# - The real tmux is the next `tmux` on PATH after this directory, found at call time; this directory is dropped from
-#   the PATH it gets. Every command but kill-server / kill-session (prefixes like kill-ser included, `;` chains read)
+# - The real tmux is the next `tmux` on PATH after this directory (not one ahead of it: issue #286), found at call
+#   time; this directory is dropped from the PATH it gets. Every command but kill-server / kill-session (prefixes like kill-ser included, `;` chains read)
 #   is exec'd untouched, with the same args, stdin, cwd and env.
 # - A kill is refused (exit 1, a line on stderr, a row in $FLEET_STATE/tmux-guard.jsonl) when:
 #   - it is bare (no -L or -S) while $TMUX is set: it targets the server this pane runs in, the fleet's; or
 #   - the server it resolves to (-S path; -L name or `default` under ${TMUX_TMPDIR:-/tmp}/tmux-UID) is the fleet's
-#     socket: $FLEET_TMUX_SOCKET_PATH (the lane script sets it from $TMUX at start), the socket in $TMUX, and
-#     /tmp/tmux-UID/${FLEET_TMUX_SOCKET:-default}. So `env -u TMUX tmux kill-server` is refused too when the fleet
-#     runs on the default socket and TMUX_TMPDIR is not your own.
+#     socket: $FLEET_TMUX_SOCKET_PATH (the lane script sets it from $TMUX at start) or the socket in $TMUX; or
+#   - that server has a pane that is an ancestor of this process: the server this process runs in, whatever the env
+#     says. So `env -u TMUX tmux kill-server` from a lane is refused too when the fleet runs on the default socket,
+#     even with every FLEET_* variable scrubbed.
+#   The current $FLEET_TMUX_SOCKET is not a fleet marker (issue #286): a test or sandbox that scrubs FLEET_* and
+#   exports its own FLEET_TMUX_SOCKET for a private server may kill that server with `tmux -L "$FLEET_TMUX_SOCKET"`.
 #   Safe forms: `tmux -L <own name> kill-server`, `tmux -S <own path> kill-server`, or `env -u TMUX` with your own
 #   TMUX_TMPDIR.
 # - FLEET_TMUX_GUARD=0 in the lane's environment turns the guard off. A logging failure never changes the outcome.
@@ -20,18 +23,24 @@
 me=${BASH_SOURCE[0]}
 here=$(cd "${me%/*}" 2>/dev/null && pwd -P) || here=
 
-newpath= IFS_OLD=$IFS
+# the real tmux comes from the PATH entries after this directory (issue #286): a wrapper ahead of the guard that
+# execs `$(command -v tmux)` (the guard) must not be found again, or the two exec each other forever. When this
+# directory is not on PATH, or no tmux follows it, the lookup falls back to the whole PATH without it.
+newpath= after= seen=0 IFS_OLD=$IFS
 IFS=:
 for d in $PATH; do
-  [ -n "$here" ] && [ "$d" = "$here" ] && continue
+  if [ -n "$here" ] && [ "$d" = "$here" ]; then seen=1; continue; fi
   case ${d%/} in
-    *pr-shim) r=$( cd "$d" 2>/dev/null && pwd -P ) || r=$d; [ -n "$here" ] && [ "$r" = "$here" ] && continue ;;
+    *pr-shim) r=$( cd "$d" 2>/dev/null && pwd -P ) || r=$d; if [ -n "$here" ] && [ "$r" = "$here" ]; then seen=1; continue; fi ;;
   esac
   newpath=${newpath:+$newpath:}$d
+  [ "$seen" = 1 ] && after=${after:+$after:}$d
 done
 IFS=$IFS_OLD
 export PATH=$newpath
-real=$(type -P tmux 2>/dev/null)
+real=
+[ "$seen" = 1 ] && real=$(PATH=$after type -P tmux 2>/dev/null)
+[ -n "$real" ] || real=$(type -P tmux 2>/dev/null)  # not on PATH, or no tmux after it: the whole PATH without it
 if [ -z "$real" ]; then
   printf 'tmux: command not found\n' >&2
   exit 127
@@ -95,12 +104,21 @@ reason=
 if [ "$bare" = 1 ]; then
   reason="bare $kill with \$TMUX set targets the server this pane runs in"
 else
-  for f in "${FLEET_TMUX_SOCKET_PATH:-}" "${TMUX:+${TMUX%%,*}}" "/tmp/tmux-$uid/${FLEET_TMUX_SOCKET:-default}"; do
+  for f in "${FLEET_TMUX_SOCKET_PATH:-}" "${TMUX:+${TMUX%%,*}}"; do
     [ -n "$f" ] || continue
     if [ "$target" = "$f" ] || { [ -e "$target" ] && [ "$target" -ef "$f" ]; }; then
       reason="$kill targets the fleet socket"; break
     fi
   done
+  # the server this process runs in: one of its panes is an ancestor of this process (bounded walk up the ppid chain)
+  if [ -z "$reason" ] && [ -S "$target" ]; then
+    panes=" $("$real" -S "$target" list-panes -a -F '#{pane_pid}' 2>/dev/null | tr '\n' ' ') "
+    p=$$ hops=0
+    while [ "$panes" != "  " ] && [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && [ "$hops" -lt 64 ]; do
+      case $panes in *" $p "*) reason="$kill targets the tmux server this process runs in"; break ;; esac
+      p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' '); hops=$((hops + 1))
+    done
+  fi
 fi
 [ -z "$reason" ] && exec "$real" "$@"
 

@@ -1210,11 +1210,15 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
     PATH: `gh: command not found`, exit 127.
   - The tmux guard (`lib/pr-shim/tmux`, issue #285): the lane script also has
     `[ -z "${TMUX:-}" ] || export FLEET_TMUX_SOCKET_PATH="${TMUX%%,*}"`. The guard drops its dir from PATH and execs
-    the next `tmux` untouched unless a command word (the first after the global flags, or after a `;`) is a prefix of
+    the next `tmux` (the first one after its dir on PATH, so a wrapper ahead of it that execs it is not found again,
+    issue #286; with none after it or its dir not on PATH, the first on the rest of PATH) untouched unless a command word (the first after the global flags, or after a `;`) is a prefix of
     `kill-server` or `kill-session` of 8 or more characters, or `FLEET_TMUX_GUARD=0`. `-c` execs untouched. The target
     is `-S PATH`, else `${TMUX_TMPDIR:-/tmp}/tmux-UID/NAME` for `-L NAME`, else the socket in `$TMUX` (bare), else
     `${TMUX_TMPDIR:-/tmp}/tmux-UID/default`. Refused when bare with `$TMUX` set, or when the target is (`=` or `-ef`)
-    one of `$FLEET_TMUX_SOCKET_PATH`, the socket in `$TMUX`, `/tmp/tmux-UID/${FLEET_TMUX_SOCKET:-default}`: one line
+    one of `$FLEET_TMUX_SOCKET_PATH` and the socket in `$TMUX`, or when the target server (a live socket) has a pane
+    whose pid is an ancestor of the guard's process (a walk up the ppid chain, at most 64 hops), so a lane that
+    scrubbed `TMUX` and `FLEET_*` still cannot kill its own server. The current `$FLEET_TMUX_SOCKET` is not consulted
+    (issue #286): a test that scrubs `FLEET_*` and exports its own may kill its private server. A refusal: one line
     on stderr, exit 1, and with `$FLEET_STATE` a directory one JSON row appended to `$FLEET_STATE/tmux-guard.jsonl`
     (`at`, `lane`, `cmd`, `argv`, `target`, `reason`, `tmux_tmpdir`, `cwd`, `parent`); a write failure is ignored.
     `lib/pr-shim/zdotdir/after.zsh` keeps the dir first unless both switches are 0.
