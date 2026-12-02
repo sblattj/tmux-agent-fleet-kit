@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.58.2 (2026-12-02)
+
+### Fixed
+
+- The PR sweep no longer gets both GitHub accounts flagged by GitHub's secondary rate limit (the anti-abuse 403 that ends in the scraping / ToS text). A pass now makes one GraphQL search request per account (aliased `author:`, `review-requested:`, `reviewed-by:` and, for a github ticket entry, `assignee:` searches), instead of three REST searches per account plus a separate ticket search. The calls run one at a time with a gap (`FLEET_PR_SWEEP_GAP_SEC`, default 1 s). A PR whose fingerprint (updatedAt, head, checks rollup, thread states) has not changed is not read again for up to an hour (`pr-sweep/snapshot-cache.json`). In the test fixture the first pass drops from 11 gh calls to 4, and an unchanged pass makes 2.
+- On a rate limit (a secondary-limit or abuse message, a 403 or 429 with `Retry-After`, a spent hourly quota, or GraphQL `RATE_LIMITED`) the sweep honors `Retry-After` (or `X-RateLimit-Reset` when the quota is spent). Otherwise it backs off 30, 60, then 120 min, doubling up to 6 h, and that backoff carries over between passes and WATCH restarts (`pr-sweep/backoff.json`, keyed by hashes, never logins or tokens). Until the backoff ends the host makes no gh call. An entry with no `account` (gh's own account) shares the backoff and the search request with the named entry on the same token (`pr-sweep/identity.json`, hashes only). A plain error does not back off. `fleet pr-loop discover` honors the backoff too and prints `BACKOFF <host>: no call until HH:MMZ`.
+- WATCH never forwards raw gh output to DECIDE. A limit sends `FYI WATCH: pr sweep host <name>: secondary rate limit, backing off until HH:MMZ` (or `rate limit (hourly quota spent)` / `rate limit`) at most once per host per 3 h. Other failures send a fixed reason (`failed: http-502` and the like) at most once a day per host and reason. The run log gets one `pr-sweep host <name> backing off until HH:MMZ` line per skipped host. `test/test_pr_sweep_ratelimit.py` drives the sweep with a fake gh in a temp `FLEET_STATE` (12 tests, 11 red on v0.58.1). (#281)
+
 ## v0.58.1 (2026-12-02)
 
 ### Fixed
