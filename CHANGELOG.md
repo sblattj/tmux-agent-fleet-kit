@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.53.0 (2026-12-01)
+
+### Added
+
+- Codex, OpenCode, Kiro and agy lanes now record the PR they open in the private PR ledger, with no manual step. Every lane's launch script puts `lib/pr-shim` first on PATH. Its `gh` (and `glab`) runs the next one on PATH, so your own gh wrapper still runs with the same args and env. It passes stdout, stderr and the exit code through unchanged, and after a `gh pr create` that exits 0 it records the PR URL with the lane name and the session id from the roster (source `shim`, new `fleet pr-ledger shim FILE`). Every other command, a terminal stdout and a shell outside a lane get the real gh untouched. Claude lanes keep the hook as their one writer, so each PR gets one row. `FLEET_PR_SHIM=0` turns the shim off. (#232)
+
+### Changed
+
+- Codex lanes launch with `-c allow_login_shell=false` (fresh and resume). A login shell rebuilds PATH on macOS and would put the shim behind the real gh. `FLEET_CODEX_LOGIN_SHELL=1` keeps login shells. A lane picks this up on its next launch or reopen. (#232)
+
 ## v0.52.3 (2026-12-01)
 
 ### Fixed
