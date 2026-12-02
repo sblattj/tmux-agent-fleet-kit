@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.55.0 (2026-12-02)
+
+### Added
+
+- A github entry in watch.json's `prSweep` (a host or a ticket source) takes `account`: a gh login whose token (`gh auth token --user <login>`) every gh read for that entry runs with, so one WATCH can sweep PRs and tickets for more than one GitHub account. An `auth` token reference works the same way and wins over `account`. Before, a github entry ignored `auth` and always ran as whatever account gh picked (with a per-owner gh wrapper, the account of WATCH's working directory). An entry with neither runs gh as before. A bad account is one host error; the other hosts still report. `fleet watch check` refuses an `account` that is not a GitHub login or sits on a non-github entry. (#247)
+
+### Fixed
+
+- `fleet watch check` no longer passes silently when watch.json has no `prSweep` block while WATCH automation is on. Without the block WATCH's PR sweep (#206) never runs, so no `PR-SWEEP` line reaches DECIDE and no pr-loop lane starts, and the run log only says `polled none`. `check` now prints `WARN prSweep missing while WATCH is on ...` with the minimal block to add; the exit code stays 0, and with WATCH off it says nothing. (#247)
+- A running `fleet watch run` now picks up an edited watch.json on its next pass instead of keeping the copy it read at start until a restart. It prints `fleet watch: watch.json changed, reloaded (prSweep on|off)`; a changed file that fails to load or validate keeps the old config and says why once. The loop that is running now needs one last restart to get this. (#247)
+
 ## v0.54.3 (2026-12-02)
 
 ### Fixed
