@@ -2076,8 +2076,16 @@ fleet bootstrap ...                                                             
   during an announced sign-in is expected and needs no verb; this is how the human calls one out later.
 - `bin/fleet-browser-guard [URL]`: the `BROWSER` and `GH_BROWSER` that `fleet launch` exports for every role but
   auth, on every CLI (after the kit's own exports and before `--env`, so `--env BROWSER=...` wins; `FLEET_BROWSER_GUARD=0` skips it). Opens nothing,
-  runs `breach --lane $FLEET_NAME --url URL`, prints `fleet: opening a browser is blocked in fleet lanes; sign-ins go
+  runs `breach --lane $FLEET_NAME --url URL --caller-pid $PPID`, prints `fleet: opening a browser is blocked in fleet lanes; sign-ins go
   to AUTH: ...` on stderr, exits 0 (a nonzero exit makes launchers fall through to the default browser).
+  With `--caller-pid` (#287) the row's event is, first match: `human-started` when the caller is in the foreground of
+  the lane pane's terminal, only shells sit between it and the pane's process, and a client showing that pane had
+  terminal input in the last `FLEET_BROWSER_HUMAN_SECS` (default 60; `send-keys` is not input); `blocked-open` when
+  the URL is a bare http(s) home page (no path, query, fragment or userinfo); else `breach`. Only `breach` tells AUTH.
+  Anything unreadable counts as not human. A CLI that runs under a wrapper process (not a shell), and input relayed
+  with `send-keys` alone, therefore stay `breach`.
+  Limit: input is not tied to the open. Within the window after real input on that pane, an open the pane's own CLI
+  starts by itself, or one set off by `send-keys`, also reads `human-started`.
 - `confirm A<n> --as-expected|--unexpected [--quote Q]` (unset, or role decide with `--quote` carrying the human's
   typed words). Optional since v0.15.0: nobody asks for it. `--unexpected` also runs `unexpected-push` for that sign-in.
 - `breach [--lane L] [--at T] [--note N] [--url U]` (anyone; v0.14.0, #71; `--lane` defaults to `$FLEET_NAME`,

@@ -86,6 +86,11 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    never a device code. AUTH runs the sign-in if it is still needed and sends ROUTE an AUTH-FIX for the path.
    `--env BROWSER=...` on launch wins, and `FLEET_BROWSER_GUARD=0` turns the guard off. A tool that calls the OS
    opener directly is not caught; anyone can still log one by hand with `fleet auth breach --lane L --at T --note N`.
+   Not every open is a breach (#287). A typed sign-in command in the lane's own pane is logged `human-started`, and a
+   bare home page `blocked-open`; both still open nothing (the CLI prints its URL) and neither tells AUTH. The test is
+   in INTERFACES.md; it leans to `breach`, so an agent's tool shell and a child of its CLI stay breaches, as does `send-keys` with no recent terminal input. It cannot
+   tell what was typed: just after real input on the pane, an open by the pane's own CLI also reads `human-started`.
+   The log keeps only scheme and host, so a row's URL alone never says whether it was an authorize page.
    A prompt the human started on purpose is `fleet auth expected --at T --note N`, not an anomaly. Both rows carry
    `when`, which `trace` matches as well as `at`; trace, log and status show them.
 9. **Freeze.** ROUTE, DECIDE or the human can stop every sign-in with `fleet auth freeze --reason R`; `fleet auth thaw`

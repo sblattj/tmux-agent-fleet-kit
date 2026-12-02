@@ -91,7 +91,7 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
 Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
                    ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | resolved | started | number-shown | ended |
-                   confirmed | push-unexpected | wrong-account | note | breach | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
+                   confirmed | push-unexpected | wrong-account | note | breach | human-started | blocked-open | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
                    token-restore | token-rotate | claude-login | mcp-login (those carry host, owner, step, result, expires; token-keys carries key ids and titles; never a token or key). `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
@@ -127,6 +127,8 @@ import importlib.util
 import json
 import os
 import sys
+import time
+import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -725,7 +727,7 @@ def _when(at):
     return t.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def breach(lane="", at="", note="", url=""):
+def breach(lane="", at="", note="", url="", event="breach", what="a sign-in started outside AUTH, in lane %s"):
     """Anyone (the lane BROWSER guard too): a sign-in started outside AUTH. Log a `breach` row, tell AUTH.
     With --url only the scheme and host are kept. A note that looks like a secret is dropped, never the row."""
     lane = _clean("lane", lane or os.environ.get("FLEET_NAME", ""), 80)
@@ -742,8 +744,8 @@ def breach(lane="", at="", note="", url=""):
         host, dropped = "", True
     with _Locked():
         rows = read_log()
-        row = {"id": _next_id(rows), "at": now_iso(), "when": when, "event": "breach", "by": me(), "for": lane,
-               "lane": lane, "what": "a sign-in started outside AUTH, in lane %s" % lane}
+        row = {"id": _next_id(rows), "at": now_iso(), "when": when, "event": event, "by": me(), "for": lane,
+               "lane": lane, "what": what % lane}
         if host:
             row["url"] = host
         if note:
@@ -751,6 +753,8 @@ def breach(lane="", at="", note="", url=""):
         if dropped:
             row["dropped"] = "a field that looked like a secret was left out"
         _append(row)
+    if event != "breach":
+        return row, ""
     text = ("AUTH BREACH %s: lane %s started a sign-in outside AUTH at %s%s%s. Run it through fleet auth begin if it "
             "is still needed (or tell the lane to hand it over with fleet auth ask), and send ROUTE an AUTH-FIX for "
             "the path so the lane hands it over next time." % (
@@ -760,6 +764,77 @@ def breach(lane="", at="", note="", url=""):
     except Exception as ex:  # the row is the record; a missing inbox must not lose it
         res = "not delivered to %s: %s" % (auth_name(), ex)
     return row, res
+
+
+SHELLS = ("sh", "bash", "zsh", "dash", "fish")
+
+
+def _ps(pid):
+    """(ppid, tty, stat, command name) of a process."""
+    out = subprocess.run(["ps", "-o", "ppid=,tty=,stat=,comm=", "-p", str(pid)], capture_output=True, text=True,
+                         timeout=10).stdout.split(None, 3)
+    return int(out[0]), out[1], out[2], os.path.basename(out[3].strip()).lstrip("-")
+
+
+def _tmux(*args):
+    return subprocess.run(["tmux"] + list(args), capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+
+
+def human_started(caller):
+    """True only when all of these hold for the process that ran the browser guard (issue #287):
+    it is in the foreground of this lane pane's terminal (a CLI's tool shell has none); only shells sit between it
+    and the pane's process (not a child of another CLI); and a client showing this pane had input from its terminal
+    in the last FLEET_BROWSER_HUMAN_SECS (default 60; `tmux send-keys` is not such input). Any doubt is False."""
+    pane = os.environ.get("TMUX_PANE", "")
+    if not pane or not os.environ.get("TMUX"):
+        return False
+    try:
+        secs = int(os.environ.get("FLEET_BROWSER_HUMAN_SECS", "60"))
+        pane_pid, pane_tty = _tmux("display-message", "-p", "-t", pane, "#{pane_pid} #{pane_tty}").split()
+        pid = int(caller)
+        ppid, tty, stat, _ = _ps(pid)
+        if "/dev/" + tty != pane_tty or "+" not in stat:
+            return False
+        for _hop in range(8):
+            if pid == int(pane_pid):
+                break
+            pid = ppid
+            ppid, _, _, name = _ps(pid)
+            if name not in SHELLS:
+                return False
+        else:
+            return False
+        for line in _tmux("list-clients", "-F", "#{pane_id} #{client_activity}").splitlines():
+            shown, at = line.split()
+            if shown == pane and time.time() - int(at) <= secs:
+                return True
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return False
+    return False
+
+
+def _bare_page(url):
+    """A site's front page (no path, query or fragment): nothing a sign-in can be."""
+    try:
+        import urllib.parse
+        sp = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    return (sp.scheme in ("http", "https") and bool(sp.hostname) and sp.path in ("", "/")
+            and not sp.query and not sp.fragment and "@" not in sp.netloc)
+
+
+def browser_open(lane="", url="", note="", caller=""):
+    """The lane BROWSER guard: (row, delivery). A `human-started` or `blocked-open` row tells nobody; anything
+    else is a breach."""
+    if human_started(caller):
+        event, what = "human-started", "a browser open the human started in lane %s's pane"
+    elif _bare_page(url):
+        event, what = "blocked-open", "a bare home page lane %s tried to open"
+    else:
+        return breach(lane, "", note, url)
+    return breach(lane, "", note.replace("fleet-browser-guard blocked it", "fleet-browser-guard did not open it"),
+                  url, event=event, what=what)
 
 
 def expected(at="", note="", quote=""):
@@ -998,6 +1073,7 @@ def main(argv=None):
     u.add_argument("--quote", default="")
     br = sp.add_parser("breach", help="a sign-in started outside AUTH (a lane's own CLI sign-in): log it, tell AUTH")
     br.add_argument("--lane", default="", help="the lane that started it (default: this lane)")
+    br.add_argument("--caller-pid", default="", help="the BROWSER guard only: the process that ran it")
     br.add_argument("--at", default="", help="when it happened (ISO, or HH:MM in UTC; default now)")
     br.add_argument("--note", default="")
     br.add_argument("--url", default="", help="the URL it tried to open; only scheme and host are kept")
@@ -1132,7 +1208,13 @@ def main(argv=None):
                 row["id"], ("; anomaly: %s" % ", ".join(row["signins"])) if row.get("signins") else "",
                 mesh.desk_name(), res))
         elif args.cmd == "breach":
-            row, res = breach(args.lane, args.at, args.note, args.url)
+            if args.caller_pid:
+                row, res = browser_open(args.lane, args.url, args.note, args.caller_pid)
+            else:
+                row, res = breach(args.lane, args.at, args.note, args.url)
+            if row["event"] != "breach":
+                print("OK %s %s logged for lane %s at %s" % (row["id"], row["event"], row["for"], row["when"]))
+                return 0
             print("OK %s breach logged for lane %s at %s; -> %s: %s" % (row["id"], row["for"], row["when"],
                                                                       auth_name(), res))
         elif args.cmd == "expected":

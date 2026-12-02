@@ -229,16 +229,16 @@ launch E8 resume 00000000-0000-4000-8000-0000000000e8
 t "resume: still the guard" grep -qxF "GH_BROWSER=$NB" "$SENV"
 "$FLEET" stop E8 >/dev/null 2>&1
 # the guard itself: opens nothing, logs a breach (host only), tells AUTH, exits 0 even with no writable state
-err=$(FLEET_NAME=W8 FLEET_ROLE=worker "$NB" 'https://user:tok@login.example.com:8443/device?user_code=QQQQ-ZZZZ' 2>&1 >/dev/null); rc=$?
+err=$(env -u TMUX -u TMUX_PANE FLEET_NAME=W8 FLEET_ROLE=worker "$NB" 'https://user:tok@login.example.com:8443/device?user_code=QQQQ-ZZZZ' 2>&1 >/dev/null); rc=$?
 t "guard exits 0 and points the lane at fleet auth ask" bash -c 'test "$2" = 0 && printf "%s" "$1" | grep -qF "fleet auth ask"' _ "$err" "$rc"
 t "guard logged a breach row for W8 with scheme, host and port only" jq -se 'map(select(.event=="breach" and .for=="W8" and .lane=="W8" and .url=="https://login.example.com:8443")) | length == 1' "$FLEET_STATE/auth/auth-log.jsonl"
 t "the URL's userinfo and query never reach the auth log" bash -c '! grep -q "QQQQ\|tok@" "$1"' _ "$FLEET_STATE/auth/auth-log.jsonl"
 t "AUTH got the breach in its inbox" grep -q "AUTH BREACH" "$FLEET_STATE/inbox/AUTH.jsonl"
-FLEET_STATE=/dev/null/nope FLEET_NAME=W8 "$NB" https://x.example.com >/dev/null 2>&1; rc=$?
+env -u TMUX -u TMUX_PANE FLEET_STATE=/dev/null/nope FLEET_NAME=W8 "$NB" https://x.example.com >/dev/null 2>&1; rc=$?
 t "guard exits 0 even when the breach can't be written" test "$rc" = 0
 # python webbrowser with BROWSER=guard: reports opened (no fallback to the OS browser) and logs a second breach
 # (webbrowser.get(), never webbrowser.open(): a regression must not open a real browser)
-FLEET_NAME=W8 BROWSER=$NB python3 -I -c 'import sys,webbrowser; sys.exit(0 if webbrowser.get().open("https://y.example.com/a") else 1)' 2>/dev/null; rc=$?
+env -u TMUX -u TMUX_PANE FLEET_NAME=W8 BROWSER=$NB python3 -I -c 'import sys,webbrowser; sys.exit(0 if webbrowser.get().open("https://y.example.com/a") else 1)' 2>/dev/null; rc=$?
 t "webbrowser.get() with BROWSER=guard returns True" test "$rc" = 0
 for i in $(seq 40); do [ "$(grep -c '"breach"' "$FLEET_STATE/auth/auth-log.jsonl")" -ge 2 ] && break; sleep 0.25; done
 t "webbrowser's call reached the guard (second breach row, y.example.com)" grep -q 'https://y.example.com"' "$FLEET_STATE/auth/auth-log.jsonl"

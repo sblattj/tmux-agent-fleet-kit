@@ -3,6 +3,11 @@ heads-up to DECIDE before `started`, the number to match shown big and logged, u
 freeze/thaw, verdicts (a clean end is assumed-expected with no ask, anomalies flagged after the fact), secret refusal, append-only log, trace. Every run
 uses a temp FLEET_STATE and a private tmux socket; the calling lane's FLEET_* vars are dropped so the live fleet is
 never touched."""
+import time
+import signal
+import shlex
+import select
+import pty
 import datetime
 import json
 import os
@@ -659,6 +664,133 @@ class TestBreach(AuthCase):
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.log()[-1]["lane"], "W9")
+
+
+FAKE_CLI = r'''
+import os, subprocess, sys
+guard, url, done = sys.argv[1:4]
+def run(how):
+    if how == "open":
+        subprocess.run([guard, url])
+    else:  # "tool": a CLI under a tool shell, its own session; "child": a CLI's child on the same terminal
+        subprocess.run([sys.executable, __file__, guard, url, done, "once"], start_new_session=how == "tool")
+if sys.argv[4:] == ["once"]:
+    run("open")
+else:
+    open(done + ".ready", "w").close()
+    for line in sys.stdin:
+        run(line.strip())
+        open(done, "a").write("x")
+'''
+
+# what `/login` opens: only the shape matters
+AUTHORIZE = "https://claude.com/cai/oauth/authorize?code=true&state=WXYZ"
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class TestHumanStarted(AuthCase):
+    """Issue #287: the human's own sign-in in a lane pane is not a breach; anything an agent can do still is."""
+
+    SECS = 4
+
+    def setUp(self):
+        super().setUp()
+        self.sock = "bg287-%d-%s" % (os.getpid(), self.id().rsplit(".", 1)[-1])
+        self.done = os.path.join(self.st, "done")
+        self.client = None
+        self.addCleanup(self.shutdown)
+
+    def tm(self, *args):
+        env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        return subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null"] + list(args), env=env,
+                              capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+
+    def shutdown(self):
+        if self.client:
+            os.kill(self.client[0], signal.SIGKILL)
+            os.waitpid(self.client[0], 0)
+        subprocess.run(["tmux", "-L", self.sock, "kill-server"], capture_output=True)
+
+    def wait(self, cond):
+        end = time.time() + 30
+        while not cond():
+            self.assertLess(time.time(), end, "timed out")
+            if self.client:
+                if select.select([self.client[1]], [], [], 0.05)[0]:
+                    os.read(self.client[1], 65536)
+            else:
+                time.sleep(0.05)
+
+    def start(self, url=AUTHORIZE):
+        cli, script = os.path.join(self.st, "cli.py"), os.path.join(self.st, "launch.sh")
+        with open(cli, "w") as f:
+            f.write(FAKE_CLI)
+        env = dict(self.env, FLEET_NAME="W8", FLEET_ROLE="worker", FLEET_BROWSER_HUMAN_SECS=str(self.SECS))
+        with open(script, "w") as f:
+            for k, v in env.items():
+                if k.startswith("FLEET_"):
+                    f.write("export %s=%s\n" % (k, shlex.quote(v)))
+            f.write(" ".join(map(shlex.quote, [sys.executable, cli, GUARD, url, self.done])) + "\ntrue\n")
+        self.tm("new-session", "-d", "-s", "lane", "bash " + shlex.quote(script))
+        self.wait(lambda: os.path.exists(self.done + ".ready"))
+
+    def attach(self):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ.pop("TMUX", None)
+            os.environ["TERM"] = "xterm"
+            os.execvp("tmux", ["tmux", "-L", self.sock, "attach", "-t", "lane"])
+        self.client = (pid, fd)
+        self.wait(lambda: self.tm("list-clients"))
+
+    def type(self, word):
+        os.write(self.client[1], word.encode() + b"\r")
+        self.wait(lambda: os.path.exists(self.done))
+        return self.log()[-1]
+
+    def assert_breach(self, row):
+        self.assertEqual((row["event"], row["lane"]), ("breach", "W8"))
+        self.assertTrue(self.inbox("AUTH")[-1]["text"].startswith("AUTH BREACH %s" % row["id"]))
+
+    def test_typed_login_is_human_started_not_a_breach(self):
+        self.start()
+        self.attach()
+        row = self.type("open")
+        self.assertEqual((row["event"], row["url"]), ("human-started", "https://claude.com"))
+        self.assertEqual([r["event"] for r in self.log()], ["human-started"])
+        self.assertFalse(os.path.exists(os.path.join(self.st, "inbox", "AUTH.jsonl")))
+        self.assertNotIn("WXYZ", json.dumps(self.log()))
+
+    def test_tool_shell_cli_is_a_breach_even_while_the_human_types(self):
+        self.start()
+        self.attach()
+        self.assert_breach(self.type("tool"))
+
+    def test_child_of_the_cli_is_a_breach(self):
+        self.start()
+        self.attach()
+        self.assert_breach(self.type("child"))
+
+    def test_send_keys_with_an_idle_client_is_a_breach(self):
+        self.start()
+        self.attach()
+        self.wait(lambda: time.time() - int(self.tm("list-clients", "-F", "#{client_activity}")) > self.SECS + 1)
+        self.tm("send-keys", "-t", "lane", "open", "Enter")
+        self.wait(lambda: os.path.exists(self.done))
+        self.assert_breach(self.log()[-1])
+
+    def test_no_client_attached_is_a_breach(self):
+        self.start()
+        self.tm("send-keys", "-t", "lane", "open", "Enter")
+        self.wait(lambda: os.path.exists(self.done))
+        self.assert_breach(self.log()[-1])
+
+    def test_bare_home_page_is_blocked_open(self):
+        self.start("https://claude.com")
+        self.tm("send-keys", "-t", "lane", "open", "Enter")
+        self.wait(lambda: os.path.exists(self.done))
+        self.assertEqual([r["event"] for r in self.log()], ["blocked-open"])
+        self.assertFalse(os.path.exists(os.path.join(self.st, "inbox", "AUTH.jsonl")))
 
 
 class TestResolveAsk(AuthCase):

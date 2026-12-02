@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.58.6 (2026-12-02)
+
+### Fixed
+
+- The browser guard no longer reports your own sign-in as a breach. A `/login` typed in a lane's pane was logged as `breach` and sent to AUTH. It is now logged `human-started` when the process that opened the browser is the pane's own foreground CLI (only shells between it and the pane) and a client showing that pane had terminal input in the last 60 seconds (`FLEET_BROWSER_HUMAN_SECS`). A bare home page is logged `blocked-open`. Neither row tells AUTH, and the guard still opens nothing. Everything else stays a breach, including an agent's tool shell and a child of its CLI. Limits: the check sees who opened the browser and whether the pane's client had recent input, not what was typed. So an open the pane's own CLI starts by itself, or one set off by `send-keys`, also reads `human-started` if you typed in that pane within the window; `send-keys` alone, with no such input, stays a breach. (#287)
+
 ## v0.58.5 (2026-12-02)
 
 ### Fixed
