@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `fleet watch run` now prints one line per prSweep pass, `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`, and one `fleet watch: pr-sweep host <name> failed: <reason> (<n> errors)` line per failing host, also written to the watch log. Before, nothing in the loop output showed a sweep ran: after a restart the only proof was the state files. The reason is a fixed word (`auth`, `http-404`, `timeout`, ...), never the host's error text, so no token, account or repo owner reaches the output. A pass that is not due prints nothing; `--json` output is unchanged apart from new `at`, `hosts` and `failedHosts` keys. (#261)
+
 ## v0.55.8 (2026-12-02)
 
 ### Fixed
