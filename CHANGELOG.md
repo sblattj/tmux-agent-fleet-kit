@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.52.3 (2026-12-01)
+
+### Fixed
+
+- Roster writes no longer lose rows when two lifecycle commands run at once. `roster_merge` (in `bin/fleet` and a copy in `bin/fleet-lifecycle`) and the row delete in `forget` each read `roster.json` with jq and `mv`'d a temp file over it with no lock, so two launches, parks, reopens or forgets at the same moment could each read the same old roster and the last `mv` won. Every roster write now goes through `lib/fleet_roster.sh` (`roster_merge`, `roster_del`) under one exclusive lock: flock(1) on `$FLEET_STATE/roster.lock` when `flock` is installed (Linux), else a mkdir lock `roster.lock.d/` holding the owner pid (macOS). A writer waits up to `FLEET_ROSTER_LOCK_TIMEOUT` seconds (30), then FAILs `could not lock ...` and writes nothing. A mkdir lock whose owner pid is gone, or that has no pid for 5 s, is taken over with a WARN. `FLEET_ROSTER_LOCK=flock|mkdir` forces the mechanism. `lib/fleet_roster.py` takes the same lock for Python writers (none write the roster today) and refuses to replace a roster it can't parse. Readers stay lock-free. `test/test_roster_lock.sh` races three launches, and a forget against a launch, through an `mv` shim that holds each write until every writer has read the roster: main lost 2 of 3 rows on every run (21 FAIL on macOS and Linux); with the fix all 47 checks pass on both. No desk needs a restart: every roster writer is a one-shot command, so lanes pick the fix up from the updated checkout. (#224)
+
 ## v0.52.2 (2026-12-01)
 
 ### Fixed
