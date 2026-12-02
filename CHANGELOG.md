@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.54.0 (2026-12-02)
+
+### Changed
+
+- Codex lanes keep their login shell again. v0.53.0 launched codex with `-c allow_login_shell=false`, so lane commands skipped your `.zprofile` and other login startup files. Now a codex lane gets `ZDOTDIR=<kit>/lib/pr-shim/zdotdir`. Its startup files run yours (from your own `ZDOTDIR`, else `$HOME`), then move the PR shim back to the front of PATH. Without that, macOS path_helper, your `.zprofile` and the `.zshrc` that codex's shell snapshot sources would put the real gh ahead of the shim. Checked with real codex 0.166: PATH minus the shim matches what codex sees without the wrapper, and `gh` resolves to the shim. Interactive shells keep your own `HISTFILE`. `FLEET_CODEX_LOGIN_SHELL` is gone. A lane picks this up on its next launch or reopen. (#238)
+
+### Fixed
+
+- The PR shim now also records a `gh pr create` run from a terminal (stdin, stdout and stderr all a tty, as in a codex PTY command). gh runs under `script(1)` (BSD or util-linux), so it keeps its terminal for prompts and colours, and the exit code passes through. Only the last PR URL in the typescript is recorded, so a PR mentioned on stderr or in typed text is not credited to the lane. A terminal call with a stream redirected still gets gh untouched and is not recorded. (#238)
+
 ## v0.53.4 (2026-12-02)
 
 ### Fixed
@@ -32,6 +42,7 @@ Follow-ups to the LISTEN desk. (#230)
 
 - `fleet desks restart` of two desks at once no longer reports a live desk as down. When LEARN's restart stopped its pane while WATCH's `desks up` was swapping WATCH's new pane next to it, tmux failed `can't find pane`, `set -e` ended `desks up` with exit 1, and the runner told ROUTE "WATCH did not come back" while WATCH was live. Three changes: (1) `desks up` skips a layout step on a pane that went away under it (pair swap, deskA/B/C tidy, deskC moves, window slot, tags, the WATCH status pane) with a `WARN ...: skipped` and still reaches `OK desks up`; (2) a restart's verdict is the desk's own pane: a new live pane on the same session id is OK, and a non-zero `desks up` exit after that is a WARN on the outcome line; (3) one fleet-wide desks layout lock (`lib/fleet_desks_lock.sh`, `$FLEET_STATE/locks/desks-layout`) serializes every `desks up` and the stop + `desks up` step of every restart, with the idle wait outside it. The wait is bounded (`FLEET_DESKS_LOCK_WAIT`, 900 s; a restart's `--timeout`), and a lock whose holder pid is gone is taken over. `test/test_desks_restart_stale_pane.sh` stops LEARN through a tmux shim at the moment WATCH's relaunch is tagged: v0.50.0 fails 18 checks with the false FAIL; all 49 pass now. No desk needs a restart: the fix applies on the next `desks restart` or `desks up`. (#228)
 - `test/test_desks_restart.sh` no longer fails at random when two runs of it overlap (parallel suites in several lanes). Its fake name holders ran bare, and macOS hides a process's env, so the name-holder check counted one run's holder against the other run's restarts. Each holder now runs under its own run's `$FLEET_STATE/launch/` wrapper, and a new check starts another fleet's wrapped holder and asserts the restart goes through. The product check is unchanged: an unattributable holder still counts. (#228)
+
 
 ## v0.53.0 (2026-12-01)
 
