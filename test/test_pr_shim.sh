@@ -232,7 +232,10 @@ FLEET_NAME=cx PATH=$SHIM:$BASEPATH glab mr create --fill > /dev/null 2>&1
 eq "glab mr create: a gitlab row" "$(jq -r 'select(.lane=="cx" and .host=="gitlab.example.com") | "\(.repo)#\(.number)"' "$L")" "grp/sub/proj#5"
 
 # no gh after the shim on PATH: gh's usual not-found exit
-out=$(FLEET_NAME=cx PATH=$SHIM:/usr/bin:/bin gh pr create 2>&1); rs=$?
+# /usr/bin and /bin minus gh: a runner image (GitHub's ubuntu) ships a real gh there
+NOGH=$T/nogh; mkdir -p "$NOGH"
+for d in /usr/bin /bin; do for f in "$d"/*; do b=${f##*/}; [ "$b" = gh ] || [ -e "$NOGH/$b" ] || ln -s "$f" "$NOGH/$b"; done; done
+out=$(FLEET_NAME=cx PATH=$SHIM:$NOGH gh pr create 2>&1); rs=$?
 eq "no real gh: exit 127" "$rs" 127
 
 # ---- (3) issue #238: a codex lane's login shell, against the user's own login PATH

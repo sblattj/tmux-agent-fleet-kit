@@ -41,7 +41,7 @@ eq "ledger has one row" "$(wc -l < "$L" | tr -d ' ')" 1
 eq "ledger row: lane from the roster" "$(jq -r .lane "$L")" demo-lane
 eq "ledger row: earliest timestamp" "$(jq -r .at "$L")" 2026-01-02T03:04:05.000Z
 eq "ledger row: source backfill" "$(jq -r .source "$L")" backfill
-eq "ledger is mode 600" "$(stat -f %Lp "$L" 2>/dev/null || stat -c %a "$L")" 600
+eq "ledger is mode 600" "$(stat -c %a "$L" 2>/dev/null || stat -f %Lp "$L")" 600
 out=$("$F" who-opened acme/widgets#42); r=$?
 eq "who-opened owner/repo#N exits 0" "$r" 0
 has "who-opened prints the lane" "$out" "lane demo-lane (claude)"

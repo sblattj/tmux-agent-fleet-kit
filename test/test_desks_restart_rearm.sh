@@ -136,7 +136,7 @@ live() { local p; p=$(pane "$1"); [ -n "$p" ] && tm list-panes -a -F '#{pane_id}
 status() { printf '{"pid":1,"sessionId":"%s","status":"%s"}\n' "$(sid "$1")" "$2" > "$FLEET_CLAUDE_HOME/sessions/$1.json"; }
 LOG=$FLEET_STATE/log/desk-restart-DECIDE.log
 watchpid() { tail -1 "$T/watch.pids" 2>/dev/null; }
-fresh_beat() { [ -f "$T/beat" ] && [ $(( $(date +%s) - $(stat -f %m "$T/beat" 2>/dev/null || stat -c %Y "$T/beat") )) -le 2 ]; }
+fresh_beat() { [ -f "$T/beat" ] && [ $(( $(date +%s) - $(stat -c %Y "$T/beat" 2>/dev/null || stat -f %m "$T/beat") )) -le 2 ]; }
 
 out=$("$FLEET" desks up --no-proof --dir "$W" --only route,decide 2>&1); rc=$?
 t "setup: desks up --only route,decide exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
