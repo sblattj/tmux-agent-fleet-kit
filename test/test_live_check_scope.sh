@@ -43,8 +43,13 @@ waitp() { local i; for i in $(seq 1 25); do pgrep -f -- "$1" >/dev/null && retur
 printf '%s\n' 'Do the thing.' > "$T/prompt.txt"
 # a stand-in CLI whose argv reads `.../claude ...`; it stays alive until killed
 printf '#!/usr/bin/env bash\nsleep 300 & wait\n' > "$T/bin/claude"; chmod +x "$T/bin/claude"
-wrap() { # STATE LANE NAME : a lane wrapper <STATE>/launch/<LANE>.sh running `claude -n NAME` under it, as fleet launch does
-  printf '#!/usr/bin/env bash\n"%s" --dangerously-skip-permissions -n "%s" --stub\n' "$T/bin/claude" "$3" > "$1/launch/$2.sh"
+# issue #216: the wrapper exports FLEET_STATE as fleet launch's does (bin/fleet). Without it the stub inherited this
+# test's FLEET_STATE (fleet A), and where the holder's env is readable (a Homebrew bash first on PATH) the env check
+# rightly attributed it to fleet A. ENV=unset drops FLEET_STATE instead, so only the wrapper ancestry can decide.
+wrap() { # STATE LANE NAME [unset] : a lane wrapper <STATE>/launch/<LANE>.sh running `claude -n NAME` under it
+  local envline="export FLEET_STATE='$1'"; [ "${4:-}" = unset ] && envline="unset FLEET_STATE"
+  printf '#!/usr/bin/env bash\n%s\n"%s" --dangerously-skip-permissions -n "%s" --stub\n' "$envline" "$T/bin/claude" "$3" \
+    > "$1/launch/$2.sh"
   bash "$1/launch/$2.sh" >/dev/null 2>&1 & disown
   waitp "claude --dangerously-skip-permissions -n $3 --stub"
 }
@@ -80,9 +85,17 @@ wrap "$B" LCOTHERW LCOTHER
 out=$(launchA LCOTHER)
 t "#167: claude -n LCOTHER under another fleet's lane wrapper does not refuse" hasnt "$out" "already live" \
   || printf '    launcher said: %s\n' "$out"
+# the same two with no FLEET_STATE in the holder's env: the ancestor wrapper's state dir decides
+wrap "$FLEET_STATE" LCSAMENW LCSAMEN unset
+out=$(launchA LCSAMEN)
+t "control: no FLEET_STATE env, under this fleet's wrapper, refuses" held "$out" || printf '    launcher said: %s\n' "$out"
+wrap "$B" LCOTHERNW LCOTHERN unset
+out=$(launchA LCOTHERN)
+t "#167: no FLEET_STATE env, under another fleet's wrapper, does not refuse" hasnt "$out" "already live" \
+  || printf '    launcher said: %s\n' "$out"
 
 # ---- (4) the session-file check (issue #5) is scoped the same way
-printf '#!/usr/bin/env bash\nsleep 300\n' > "$B/launch/LCSESSW.sh"; bash "$B/launch/LCSESSW.sh" & disown
+printf '#!/usr/bin/env bash\nexport FLEET_STATE=%q\nsleep 300\n' "$B" > "$B/launch/LCSESSW.sh"; bash "$B/launch/LCSESSW.sh" & disown
 waitp "$B/launch/LCSESSW.sh"; SO=$(pgrep -f -- "$B/launch/LCSESSW.sh" | head -1); SO=$(pgrep -P "$SO" | head -1)
 printf '{"pid":%s,"sessionId":"x","name":"LCSESS"}\n' "$SO" > "$FLEET_CLAUDE_HOME/sessions/$SO.json"
 out=$(launchA LCSESS)

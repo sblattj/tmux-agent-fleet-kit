@@ -303,7 +303,9 @@ EOS
 hold_start() { # secs pidfile [state] -> starts a holder wrapped in STATE's launch dir (this run's by default), waits
   local i st=${3:-$FLEET_STATE}  # (bounded) for its pid file
   rm -f "$2"
-  ( HOLD_SECS=$1 bash "$st/launch/hold-DECIDE.sh" "$2" >/dev/null 2>&1 & )
+  # issue #216: the holder runs with STATE as its FLEET_STATE, as under a real lane wrapper (bin/fleet exports it);
+  # inheriting this run's FLEET_STATE made another fleet's holder read as ours wherever its env is readable
+  ( HOLD_SECS=$1 FLEET_STATE=$st bash "$st/launch/hold-DECIDE.sh" "$2" >/dev/null 2>&1 & )
   for (( i = 0; i < 100; i++ )); do [ -s "$2" ] && return 0; sleep 0.1; done
   echo "setup: no holder pid in $2" >&2
 }
