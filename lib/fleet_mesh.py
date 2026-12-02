@@ -561,14 +561,16 @@ def input_state(screen, cx, cy):
     return "empty", "empty prompt"
 
 
-def input_text(screen, cy, every=False):
+def input_text(screen, cy, every=False, span=None):
     """The solid (non-placeholder) text of the input box holding the cursor row, prompt glyph dropped; or None.
-    every=True keeps placeholder-styled cells too: Claude Code draws a typed slash command (`/compact`) in colour."""
+    every=True keeps placeholder-styled cells too: Claude Code draws a typed slash command (`/compact`) in colour.
+    span: how many rows the box may run (default: the prompt within 9 rows above the cursor, 12 rows read); the
+    goal re-arm (#259) reads a /goal that wraps over more rows than that."""
     lines = screen.split("\n")
     if not 0 <= cy < len(lines):
         return None
     top = None
-    for r in range(cy, max(-1, cy - 9), -1):
+    for r in range(cy, max(-1, cy - (span or 9)), -1):
         t = _plain(screen_cells(lines[r])).strip()
         if t[:1] in PROMPT_GLYPHS:
             top = r
@@ -578,7 +580,7 @@ def input_text(screen, cy, every=False):
     if top is None:
         return None
     out = []
-    for r in range(top, min(len(lines), top + 12)):
+    for r in range(top, min(len(lines), top + (span or 12))):
         cells = screen_cells(lines[r])
         t = _plain(cells)
         if r > top and (not t.strip() or _is_rule(t)):
@@ -865,17 +867,17 @@ def _squash(text):
     return "".join((text or "").split())
 
 
-def _box(pane, want):
+def _box(pane, want, span=None):
     """(text, screen, cy): what the input box at the cursor holds, or Nones when tmux can't read the pane.
     Solid text wins; placeholder-styled cells count only when they read as our own text (Claude draws a typed
     `/compact` in colour), so a dim `Try "..."` placeholder reads as an empty box."""
     s = _read_screen(pane)
     if not s or s[0] is None:
         return None, None, None
-    solid = input_text(s[0], s[2])
+    solid = input_text(s[0], s[2], span=span)
     if _squash(solid):
         return solid, s[0], s[2]
-    every = input_text(s[0], s[2], every=True)
+    every = input_text(s[0], s[2], every=True, span=span)
     return (every if _ours(every, want) else ""), s[0], s[2]
 
 
@@ -901,11 +903,11 @@ def _deliver_text(pane, note, paste):
     return _run(_tmux_argv("paste-buffer", "-p", "-d", "-b", buf, "-t", pane))
 
 
-def _clear_ours(pane, want):
+def _clear_ours(pane, want, span=None):
     """Delete a fragment of our own text from the box (C-a C-k in INSERT or a non-vim box; `0 D` in vim NORMAL).
     True once the box reads empty; never touches a box holding anything we did not type."""
     for _ in range(3):
-        text, screen, cy = _box(pane, want)
+        text, screen, cy = _box(pane, want, span)
         if text is None:
             return False
         if not _squash(text):
@@ -916,7 +918,7 @@ def _clear_ours(pane, want):
             _run(_tmux_argv("send-keys", "-t", pane, k))
         end = time.time() + 1.0
         while time.time() < end:
-            text, _, _ = _box(pane, want)
+            text, _, _ = _box(pane, want, span)
             if text is not None and not _squash(text):
                 return True
             time.sleep(0.05)
@@ -1514,6 +1516,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
 
 REARM_CHUNK = 40          # chars per send-keys -l
 REARM_GAP = 0.03          # seconds between chunks (40 chars / 30 ms types as keys, measured 2.1.334)
+REARM_SPAN = 80           # rows a typed /goal may wrap over (4000 chars on a 50-column pane)
 
 
 def goal_wait_path(name):
@@ -1722,7 +1725,7 @@ def _goal_rearm_locked(to, force):
         # chunks a moment after send-keys returns, so poll for that (FLEET_GOAL_REARM_LAND seconds).
         land_by = time.time() + _env_float("FLEET_GOAL_REARM_LAND", 5.0)
         while True:
-            box, _, _ = _box(pane, want)
+            box, _, _ = _box(pane, want, REARM_SPAN)
             landed = bool(ok and box and _ours(box, want) and _squash(box).endswith(want[-REARM_CHUNK:]))
             if landed or not ok or time.time() > land_by:
                 break
@@ -1730,7 +1733,7 @@ def _goal_rearm_locked(to, force):
         if not landed:
             # clear against the whole typed text, not the read: the box may still be growing as the TUI catches up
             left = bool(box and _ours(box, want))
-            cleared = _clear_ours(pane, want) if left else True
+            cleared = _clear_ours(pane, want, REARM_SPAN) if left else True
             _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (
                 detail, len(_squash(box or "")), len(want), "" if cleared else "; our text is still in the box"))
             return "failed: typed text did not land"

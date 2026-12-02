@@ -20,23 +20,29 @@ spec = importlib.util.spec_from_file_location("fleet_mesh", MESH)
 mesh = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mesh)
 
-# A fake tmux for one idle Claude prompt. `send-keys -l` APPENDS to the input row (chunked typing), Enter submits:
-# it clears the row and, unless $0.noset exists, writes the Goal set row Claude Code would write to the transcript.
+# A fake tmux for one idle Claude prompt. `send-keys -l` APPENDS to the input (chunked typing), Enter submits: it
+# clears the input and, unless $0.noset exists, writes the Goal set row Claude Code would write to the transcript.
+# Like a real pane, the input wraps at 80 columns with a 2-space indent and the cursor sits on its last row, so a
+# long /goal spans more rows than a one-line pointer (live finding: an 11-row /goal read as None).
 # $0.screen overrides the screen (a draft in the box); $0.drop makes typed text never land; $0.lag delays drawing the
 # typed text's tail for a few captures (the live TUI lags send-keys).
 FAKE_TMUX = r"""#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
+drawn() {  # the input text the TUI shows now: the typed text, minus its tail while a lag is pending
+  if [ -s "$0.typed" ] && [ -s "$0.lag" ]; then head -c "$(( $(wc -c < "$0.typed") - 10 ))" "$0.typed"
+  else cat "$0.typed" 2>/dev/null; fi
+}
+box() { printf '\342\235\257 %s' "$(drawn)" | fold -w 80 | sed '2,$s/^/  /'; printf '\n'; }
 case "$3" in
   capture-pane)
     if [ -f "$0.screen" ]; then cat "$0.screen"
-    elif [ -s "$0.typed" ] && [ -s "$0.lag" ]; then
-      # the TUI has not drawn the last chunk yet: one capture per byte of $0.lag shows the text minus its tail
-      printf '\342\235\257 '; head -c "$(( $(wc -c < "$0.typed") - 10 ))" "$0.typed"; printf '\n'
-      tail -c +2 "$0.lag" > "$0.lag.t"; mv "$0.lag.t" "$0.lag"
-    else printf '\342\235\257 '; cat "$0.typed" 2>/dev/null; printf '\n'; fi ;;
+    else box; if [ -s "$0.typed" ] && [ -s "$0.lag" ]; then tail -c +2 "$0.lag" > "$0.lag.t"; mv "$0.lag.t" "$0.lag"; fi
+    fi ;;
   display-message)
-    if [ "$4" = "-p" ]; then printf '2\t0\t0\n'; fi ;;
+    if [ "$4" = "-p" ]; then
+      if [ -f "$0.screen" ]; then printf '2\t0\t0\n'; else printf '2\t%d\t0\n' "$(( $(box | wc -l) - 1 ))"; fi
+    fi ;;
   list-clients) ;;
   send-keys)
     if [ "$6" = "-l" ]; then [ -f "$0.drop" ] || printf '%s' "$7" >> "$0.typed";
@@ -49,7 +55,6 @@ case "$3" in
     fi ;;
 esac
 """
-
 
 def calls(path):
     try:
