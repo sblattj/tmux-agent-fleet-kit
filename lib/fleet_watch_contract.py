@@ -22,7 +22,7 @@ CONTRACT_VERSION = 1
 
 # --- source registry: kind -> module path (lib/ is on sys.path; each module defines one Source subclass) ------------
 SOURCES = {
-    "call": "watch_sources.call",
+    "call": "listen_sources.call",  # issue #230: LISTEN owns the call source
     "command": "watch_sources.command",
     "github": "watch_sources.github",
     "jira": "watch_sources.jira",

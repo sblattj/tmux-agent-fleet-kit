@@ -118,13 +118,13 @@ class TestPreset(Base):
             self.assertEqual(self.get("wake", r), ("event", "cost-mode"), r)
         self.assertEqual(self.get("wake", "auth"), ("expiry", "cost-mode"))
         self.assertEqual(self.get("wake", "worker"), ("", "kit"))
-        for r in ("auth", "watch", "learn", "browse", "listen"):
+        for r in ("auth", "watch", "learn", "browse"):
             self.assertEqual(self.get("idle_park", r), ("15m", "cost-mode"), r)
-        for r in ("route", "decide", "worker"):
+        for r in ("route", "decide", "listen", "worker"):  # #230: LISTEN is never parked, cost mode included
             self.assertEqual(self.get("idle_park", r), ("off", "kit"), r)
         # untouched by the preset
         self.assertEqual(self.get("cost_tag", "route"), ("", "kit"))
-        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN", "kit"))
+        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX", "kit"))
         self.assertEqual(self.get("register_renew"), ("", "kit"))
         # the model preset is Claude only
         self.assertEqual(self.get("model", "route", "--cli", "codex"), ("", "kit"))
@@ -354,7 +354,8 @@ class TestOffRestores(Base):
         manual = self.auto_dict()
         self.assertEqual(manual["listen"]["by"], "cost-mode")  # #208: LISTEN was not flipped by hand
         p = self.ok(self.fleet("cost-mode", "off", now=T1))
-        manual.pop("listen")  # so cost-mode off restores it (no entry before), and keeps the hand flips
+        # cost-mode off restores LISTEN to its entry from before (#230: the first `auto off learn` wrote it as on)
+        manual["listen"] = {"on": True}
         self.assertEqual(self.auto_dict(), manual)
         self.assertNotEqual(self.auto_dict()["learn"], before_learn)
         self.assertIn("WATCH auto kept", p.stdout)
@@ -591,9 +592,9 @@ class TestCompat(Base):
                 a = self.py(old, *(c + extra))
                 b = self.py(ROLES_PY, *(c + extra))
                 want = a.stdout
-                if c[:2] == ["get", "desks"]:  # issue #208: the one intended change, LISTEN joins the default desks
+                if c[:2] == ["get", "desks"]:  # #208 adds LISTEN, #230 OUTBOX: the intended changes to the default desks
                     self.assertIn("BROWSE", want, c + extra)
-                    want = want.replace("BROWSE", "BROWSE LISTEN", 1)
+                    want = want.replace("BROWSE", "BROWSE LISTEN OUTBOX", 1)
                 self.assertEqual((a.returncode, want, a.stderr), (b.returncode, b.stdout, b.stderr), c + extra)
 
     @unittest.skipUnless(os.path.exists(SYS_PY), "no /usr/bin/python3")

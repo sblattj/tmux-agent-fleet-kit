@@ -10,11 +10,12 @@ Python 3.8+ stdlib only. Contract in INTERFACES.md ("LISTEN UI").
 
 A source adapter yields one utterance per line: JSON {"at","speaker","text","final"} (WhisperLive-style
 {"start","end","speaker","text","completed"} and whosaid-style {"clock","name"|"who","text"} also parse)
-or a text line "[hh:mm:ss] Speaker: text". Only final lines are routed:
+or a text line "[hh:mm:ss] Speaker: text". Only final lines are routed, and every one goes to DECIDE (issue #230;
+nothing goes from LISTEN to ROUTE). Inbox lines are batched and each one is a form `fleet decisions intake` takes:
   asks of the human   -> DECIDE via decision_open (quote, speaker, time)
-  action items        -> ROUTE via the mesh inbox (owner or "owner: unresolved"), batched
-  decided on the call -> ROUTE + decisions-log.jsonl as decided-on-call (never closes a desk call)
-  uncertain           -> ROUTE, marked uncertain
+  action items        -> DECIDE inbox: TASK-CANDIDATE listen:<call>:<hash> <speaker>@<clock> "<quote> (owner: X)" -
+  decided on the call -> DECIDE inbox: FYI LISTEN decided-on-call ... + decisions-log.jsonl (never closes a desk call)
+  uncertain           -> DECIDE inbox: FYI LISTEN uncertain ...
   things to say       -> the SAY THIS box (and the --page explainer)
   secrets             -> nowhere; the pane says one appeared and the text is dropped
 """
@@ -22,6 +23,7 @@ import argparse
 import collections
 import datetime
 import glob
+import hashlib
 import html
 import importlib.util
 import json
@@ -39,6 +41,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("fleet_mesh", os.path.join(HERE, "fleet_mesh.py"))
 mesh = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mesh)
+_cspec = importlib.util.spec_from_file_location("fleet_watch_contract", os.path.join(HERE, "fleet_watch_contract.py"))
+contract = importlib.util.module_from_spec(_cspec)
+_cspec.loader.exec_module(contract)
+_lspec = importlib.util.spec_from_file_location("fleet_call_lines", os.path.join(HERE, "fleet_call_lines.py"))
+call_lines = importlib.util.module_from_spec(_lspec)
+_lspec.loader.exec_module(call_lines)
 _spec = importlib.util.spec_from_file_location("fleet_probe_hear", os.path.join(HERE, "fleet_probe_hear.py"))
 probe_hear = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(probe_hear)
@@ -77,7 +85,7 @@ def load_config(raw=None):
     c["speakerAliases"] = dict(c.get("speakerAliases") or {})
     route = dict(c.get("route") or {})
     route["asks"] = mesh.desk_name()  # decision_open always goes to the desk; not configurable
-    route.setdefault("actions", mesh.orch_name())
+    route["actions"] = mesh.desk_name()  # issue #230: every LISTEN line goes to DECIDE intake, never ROUTE; not configurable
     c["route"] = route
     cl = dict(c.get("classifier") or {"kind": "rules"})
     cl.setdefault("kind", "rules")
@@ -183,6 +191,26 @@ SECRET_PATTERNS = [re.compile(p, re.I) for p in (
     # long random-looking string: upper AND lower AND digit (case-sensitive, so hex SHAs, UUIDs and slugs pass)
     re.compile(r"(?<![\w/.-])(?=[A-Za-z0-9+_=]*\d)(?=[A-Za-z0-9+_=]*[a-z])(?=[A-Za-z0-9+_=]*[A-Z])[A-Za-z0-9+_=]{32,}(?![\w/.-])"),
 ]
+
+
+GIST_MAX = 140  # issue #230: FYI lines to DECIDE and the decided log row carry at most this much of the call line
+PERSONAL_PLACEHOLDER = "(personal talk, not quoted)"
+
+
+def shareable(text):
+    """The heard line, or a fixed placeholder when it is personal, health or family talk (the same exclude
+    `fleet learn sync` uses, lib/fleet_call_lines.py): such a line never lands in a message body or a log."""
+    return PERSONAL_PLACEHOLDER if call_lines.personal(text) else text
+
+
+def gist(text, n=GIST_MAX):
+    """shareable(text), cut to its first n characters at a word with an ellipsis when cut: enough for DECIDE to
+    find the moment, never the whole line."""
+    t = " ".join((shareable(text) or "").split())
+    if len(t) <= n:
+        return t
+    cut = t[:n].rsplit(" ", 1)[0] or t[:n]
+    return cut.rstrip(" ,;:") + "..."
 
 
 def is_secret(text):
@@ -681,7 +709,8 @@ class Listener:
         rec = {"kind": kind, "quote": quote, "speaker": u["speaker"], "clock": u["clock"], "uncertain": uncertain}
         if uncertain:
             self.counts["uncertain"] += 1
-            self._queue("%s, marked uncertain: \"%s\" (%s) owner: %s" % (kind, quote, who, f.get("owner", "unresolved")))
+            self._queue(" ".join(("FYI LISTEN uncertain %s: '%s' (%s) owner: %s" % (
+                kind, gist(quote).replace('"', "'"), who, f.get("owner", "unresolved"))).split()))
             rec.update(to=orch)
             self._note_on(u, "%s?  sent to %s marked uncertain" % (kind, orch))
         elif kind == "ASK":
@@ -691,7 +720,7 @@ class Listener:
             r = f.get("rec")
             opts = [o + " (Recommended)" if r and o == r else o for o in opts]
             q = "Heard on the call: %s asked \"%s\" (%s). LISTEN reading, check before answering." % (
-                u["speaker"], quote, u["clock"] or "time unknown")
+                u["speaker"], shareable(quote), u["clock"] or "time unknown")
             try:
                 res = mesh.t_decision_open({"from": self.name, "question": q, "options": opts, "source": "listen"})
                 ref = res.split()[1].rstrip(";") if res.startswith("opened ") else "?"
@@ -703,18 +732,17 @@ class Listener:
             self._note_on(u, "ASK  sent to %s as %s" % (desk, ref))
         elif kind == "ACTION":
             owner = f.get("owner") or "unresolved"
-            line = "ACTION \"%s\" (%s) owner: %s" % (quote, who, owner)
-            if f.get("due"):
-                line += ", due: %s" % f["due"]
-            self._queue(line)
+            tail = "owner: %s" % owner + (", due: %s" % f["due"] if f.get("due") else "")
+            self._queue(contract.task_candidate_line(self._eid(quote, u), self._ref(u), "%s (%s)" % (shareable(quote), tail), "-"))
             self.counts["action"] += 1
             rec.update(to=orch, owner=owner)
             self._note_on(u, "ACTION  sent to %s (owner: %s)" % (orch, owner))
         elif kind == "DECIDED":
-            self._queue("DECIDED \"%s\" (%s) decided-on-call; the desk confirms, no desk call is closed" % (quote, who))
+            self._queue(" ".join(("FYI LISTEN decided-on-call: '%s' (%s); the desk confirms, no desk call is closed" % (
+                gist(quote).replace('"', "'"), who)).split()))
             try:
                 mesh._append_line(os.path.join(mesh.state_dir(), "decisions-log.jsonl"), json.dumps({
-                    "id": None, "at": mesh.now(), "asker": u["speaker"], "verbatim": quote, "relayedTo": [orch],
+                    "id": None, "at": mesh.now(), "asker": u["speaker"], "verbatim": gist(quote), "relayedTo": [orch],
                     "kind": "decided-on-call", "confirmed": False, "from": self.name, "clock": u["clock"]}))
             except OSError as e:
                 self.set_status("route", "decisions log write failed: %s" % e)
@@ -723,15 +751,25 @@ class Listener:
             self._note_on(u, "DECIDED  sent to %s (decided-on-call)" % orch)
         self.routed.append(rec)
 
+    def _eid(self, quote, u):
+        """listen:<call>:<hash>, an eid `fleet decisions intake` accepts (letters, digits, no spaces or quotes)."""
+        call = re.sub(r"[^A-Za-z0-9._-]+", "-", str(self.cfg.get("title") or "call")).strip("-")[:60] or "call"
+        h = hashlib.sha256(("%s|%s|%s" % (u.get("speaker"), u.get("clock"), quote)).encode("utf-8")).hexdigest()[:12]
+        return "listen:%s:%s" % (call, h)
+
+    @staticmethod
+    def _ref(u):
+        return re.sub(r"[\s\"]+", "_", "%s@%s" % (u.get("speaker") or "?", u.get("clock") or "?"))
+
     def flush_outbox(self):
         with self.lock:
             lines, self.outbox = self.outbox, []
         if not lines:
             return
         orch = self.cfg["route"]["actions"]
-        text = lines[0] if len(lines) == 1 else "[listener] %d items from the call:\n- %s" % (len(lines), "\n- ".join(lines))
+        text = "\n".join(lines)  # issue #230: plain intake lines, no header or bullets, so intake skips none
         try:
-            mesh.deliver(self.name, orch, "[listener] " + text if len(lines) == 1 else text)
+            mesh.deliver(self.name, orch, text)
         except Exception as e:
             self.set_status("route", "send to %s failed: %s" % (orch, e))
 

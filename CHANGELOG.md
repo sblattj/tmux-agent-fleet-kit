@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.53.3 (2026-12-02)
+
+Follow-ups to the LISTEN desk. (#230)
+
+### Changed
+
+- OUTBOX is a default desk: `fleet desks up` starts it as the whole right column of deskC, the default `desks` list in `roles.toml` is `ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX`, `fleet desks status` and `fleet tick` treat it like every other desk, and the last `desks up` line carries ` | OUTBOX=%N`. A `roles.toml` `desks` line or an `--only` that leaves it out still leaves it down. (#230)
+- `fleet listen` sends every line it routes to DECIDE intake, never ROUTE: an action item is a `TASK-CANDIDATE listen:<title>:<hash> <speaker@clock> "<quote> (owner: X)" -` line, a decision heard on the call is `FYI LISTEN decided-on-call: ...`, and an uncertain item is `FYI LISTEN uncertain <KIND>: ...`. Nothing goes from LISTEN to ROUTE but a problem probe's `PROBE-REQUEST`. (#230)
+- The call source moved from WATCH to LISTEN: `lib/watch_sources/call.py` is now `lib/listen_sources/call.py`, its events go out as LISTEN, and the `fleet watch run` loop polls it only while LISTEN automation is on (feed sources still follow WATCH's switch). `fleet probe due --start` (the scheduled probes) is gated on LISTEN's switch too, and says `skipped: LISTEN auto: off`. (#230)
+- LISTEN has its own `auto.json` entry and no longer follows WATCH's. A pre-#230 file whose WATCH entry is off and unexpired hands that off to LISTEN once, with a `WARN` on stderr and an auto log row by `auto-migration`; any other file gives LISTEN an explicit on at the next write. (#230)
+- LISTEN is never parked: the cost-mode preset no longer idle-parks it, a `roles.toml` `idle_park` for listen is refused like route and decide, the park command refuses LISTEN, and `fleet tick` never marks it park. (#230)
+- LISTEN's `FYI LISTEN decided-on-call` and `FYI LISTEN uncertain` lines, and the decided row in `decisions-log.jsonl`, carry at most the first 140 characters of the heard line (cut at a word, `...` when cut). A personal, health or family line (the exclude `fleet learn sync` uses, `lib/fleet_call_lines.py`) is never quoted: every line LISTEN sends DECIDE, the asks and action items included, and the decided log row carry `(personal talk, not quoted)` in its place. (#230)
+- Restart needed: LISTEN, WATCH, ROUTE and DECIDE pick up their new role text on `fleet desks restart`; the next `fleet desks up` starts OUTBOX; restart the `fleet watch run` loop, the live-nudge watcher and any open `fleet listen` pane to load the new code. (#230)
+
 ## v0.53.2 (2026-12-02)
 
 ### Fixed

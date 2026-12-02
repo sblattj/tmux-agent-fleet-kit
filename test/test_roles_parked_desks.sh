@@ -202,13 +202,13 @@ t "(4c) reopen --fresh: it starts on its handoff" bash -c 'printf "%s\n" "$1" | 
 eq "(4c) reopen --fresh: status live" live "$(rget AUTH status)"
 eq "(4c) reopen --fresh: keeps the roster model" opus "$(awk 'p {print; exit} $0=="--model" {p=1}' "$T/argv/AUTH")"
 
-# ---- (5) dry-run layout steps with idle-parked AUTH, WATCH and LISTEN and nothing live: no deskA/deskB tidy, no live-nudge
+# ---- (5) dry-run layout steps with idle-parked AUTH and WATCH and nothing live: no deskA/deskB tidy. LISTEN is never
+# parked (issue #230): its parked row still comes back up, and a roles.toml listen idle_park is refused
 S5=$T/state5; mkdir -p "$S5"
 printf '{"AUTH":{"name":"AUTH","cli":"claude","role":"auth","status":"parked","pane":"%%990","dir":"%s"},"WATCH":{"name":"WATCH","cli":"claude","role":"watch","status":"parked","pane":"%%991","dir":"%s"},"LISTEN":{"name":"LISTEN","cli":"claude","role":"listen","status":"parked","pane":"%%992","dir":"%s"}}\n' "$W" "$W" "$W" > "$S5/roster.json"
 wfile "$T/p5.toml" '[idle_park]
 auth = "15m"
-watch = "30m"
-listen = "30m"'
+watch = "30m"'
 out=$(FLEET_STATE=$S5 FLEET_ROLES_FILE=$T/p5.toml up_dry)
 t "(5) ROUTE launches" bash -c 'printf "%s\n" "$1" | grep -q "^would run: .* launch .*--role route "' _ "$out"
 t "(5) LEARN launches" bash -c 'printf "%s\n" "$1" | grep -q "^would run: .* launch .*--role learn "' _ "$out"
@@ -217,7 +217,13 @@ t "(5) WATCH parked line" has "$out" "WATCH parked (roles.toml idle_park): a mes
 t "(5) no AUTH or WATCH launch" bash -c '! printf "%s\n" "$1" | grep -q "^would run: .* launch .*--role \(auth\|watch\) "' _ "$out"
 t "(5) no deskA tidy" hasnot "$out" "tidy layout AUTH over ROUTE"
 t "(5) no deskB tidy" hasnot "$out" "tidy layout WATCH | LEARN"
-t "(5) no live-nudge step (LISTEN parked)" hasnot "$out" "live-nudge ensure"
+t "(5) LISTEN not parked by design: the live-nudge step runs (#230)" has "$out" "live-nudge ensure"
+t "(5) no LISTEN parked line (#230)" hasnot "$out" "LISTEN parked ("
+wfile "$T/p5l.toml" '[idle_park]
+listen = "30m"'
+err=$(FLEET_ROLES_FILE=$T/p5l.toml python3 "$KIT/lib/fleet_roles.py" get idle_park listen --source 2>&1)
+t "(5) roles.toml listen idle_park refused (#230)" has "$err" "LISTEN is never parked"
+t "(5) refused file: listen idle_park off" has "$err" "off	kit"
 out=$(FLEET_STATE=$S5 FLEET_ROLES_FILE=$NOFILE up_dry)
 t "(5) control, no file: deskA tidy" has "$out" "tidy layout AUTH over ROUTE"
 t "(5) control, no file: deskB tidy" has "$out" "tidy layout WATCH | LEARN"

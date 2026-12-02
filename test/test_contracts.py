@@ -65,7 +65,9 @@ class WatchContract(unittest.TestCase):
     def test_registry_names(self):
         self.assertEqual(set(W.SOURCES), {"call", "command", "github", "jira", "confluence", "ado", "bitbucket",
                                           "gitlab", "webhook", "whosaid", "linear"})
-        self.assertTrue(all(v.startswith("watch_sources.") for v in W.SOURCES.values()))
+        # issue #230: the call source is LISTEN's (listen_sources.call); every other source stays WATCH's
+        self.assertEqual(W.SOURCES["call"], "listen_sources.call")
+        self.assertTrue(all(v.startswith("watch_sources.") for k, v in W.SOURCES.items() if k != "call"))
         self.assertTrue(os.path.isdir(os.path.join(ROOT, "lib", "watch_sources")))
         for k in W.SOURCES:
             self.assertTrue(os.path.isdir(os.path.join(ROOT, "test", "fixtures", "watch", k)), k)

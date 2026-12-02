@@ -201,6 +201,7 @@ the stream, else while a live transcript is still growing and its meta does not 
 downside), no and nuke. A fix pick forwards exactly one `TASK ... by human:<Qn>`; no and nuke forward none.
 
 Note (2026-12-01, issue #208): the live-call duty and problem probes moved from WATCH to the LISTEN desk, in window deskC. LISTEN runs `fleet probe hear`, sends ROUTE the `PROBE-REQUEST`, and `LISTEN auto off` stops it; only LISTEN, decide or the human may start a problem probe (WATCH is refused), and `fleet probe start --problem` with no live call exits 3 with `NO CALL`. WATCH now never messages ROUTE. The text above is the #144 history.
+Note (2026-12-01, issue #230): LISTEN now owns the call source (`lib/listen_sources/call.py`, moved from `lib/watch_sources/`) and the scheduled probes (`fleet probe due --start`), each gated on LISTEN's own `auto.json` entry; WATCH keeps feed polls only. A pre-#230 `auto.json` whose WATCH entry is off gets one migration copy into `listen` with a WARN. LISTEN is never parked in any preset, and every line it routes (TASK-CANDIDATE, `FYI LISTEN decided-on-call`, `FYI LISTEN uncertain`) goes to DECIDE intake, never ROUTE. OUTBOX is a default desk.
 
 **How read-only is enforced, not trusted.** Today's roles use deny lists (`roles/listener.claude.json`: Edit, Write,
 `Bash(git commit:*)`, ...). A deny list cannot make Bash read-only (`python3 -c`, `gh api -X POST` and `tee` all
@@ -514,7 +515,7 @@ index from 2, so 0 and 1 stay free for the desks (issue #9). `fleet layout` show
 old window name `desks` (Q110 c). Later phases add their panes inside deskB rather than new windows: the `fleet watch status`
 pane under WATCH (opened by `fleet desks up` when it launches WATCH), the call listener (`fleet watch --call`) beside WATCH, the `fleet learn quiz` TUI beside LEARN.
 
-Note (2026-12-01, issue #208): there are now three desk windows. `deskC` (tmux index 2) holds LISTEN (top left) over BROWSE (bottom left, 40%) | OUTBOX (the whole right column, opt-in); BROWSE left deskB and OUTBOX left deskA. The live-call duty moved from WATCH to LISTEN. Lane windows now open from index 3. The diagram above is the #9 history.
+Note (2026-12-01, issue #208): there are now three desk windows. `deskC` (tmux index 2) holds LISTEN (top left) over BROWSE (bottom left, 40%) | OUTBOX (the whole right column; opt-in until #230); BROWSE left deskB and OUTBOX left deskA. The live-call duty moved from WATCH to LISTEN. Lane windows now open from index 3. The diagram above is the #9 history.
 
 ### 5.2 Roles
 

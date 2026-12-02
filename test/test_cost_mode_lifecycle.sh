@@ -114,12 +114,12 @@ park_row() { rset "$1" '{"status":"parked"}'; }
 
 # ============================================================ (1) the idleParked stamp
 cp "$FIX/claude-achieved.jsonl" "$FLEET_CLAUDE_HOME/projects/slug/$(uid 81).jsonl"
-for d in route:ROUTE decide:DECIDE auth:AUTH watch:WATCH learn:LEARN browse:BROWSE listen:LISTEN; do
+for d in route:ROUTE decide:DECIDE auth:AUTH watch:WATCH learn:LEARN browse:BROWSE listen:LISTEN outbox:OUTBOX; do  # #230: OUTBOX is a default desk
   addlane "${d#*:}" claude "${d%%:*}" "$(uid 81)" "$(mkwin "${d#*:}")"
 done
 addlane WK1 claude worker "$(uid 81)" "$(mkwin WK1)" '{"mode":"goal"}'
 NOW=$(date +%s); IDLE16=$((NOW + 960))
-eq "(1) control: seven live desks, no desks-down warning" "" "$(tickw)"
+eq "(1) control: eight live desks, no desks-down warning" "" "$(tickw)"
 mode_on
 eq "(1) cost mode on: AUTH idle 16 min gets park (preset idle_park 15m)" park \
   "$(FLEET_NOW=$IDLE16 "$LC" tick --json --no-hooks | jq -r '.[]|select(.name=="AUTH")|.action')"

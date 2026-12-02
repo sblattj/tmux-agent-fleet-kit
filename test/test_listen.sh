@@ -52,13 +52,15 @@ check "listener pane shares the lane's window" test "$(tm display -p -t "$lp" '#
 check "pane shows the SAY THIS answer" wait_for "$lp" "p95 went from 840 ms to 310 ms" 30
 screen=$(cap "$lp")
 for s in "LISTEN: weekly sync" "filter: (everyone)" "SAY THIS" "Alice_Example" "-> ASK  sent to DECIDE as Q1" \
-         "-> ACTION  sent to ROUTE (owner: unresolved)" "routed: 1 ask"; do
+         "-> ACTION  sent to DECIDE (owner: unresolved)" "routed: 1 ask"; do
   check "pane shows '$s'" bash -c 'printf "%s" "$1" | grep -qF -- "$2"' _ "$screen" "$s"
 done
 check "pane never shows the fake token" bash -c '! printf "%s" "$1" | grep -q FAKE0123' _ "$screen"
 check "ask landed in decisions.jsonl with quote, speaker, time" \
   jq -se 'length == 1 and (.[0].question | contains("can we get the retry change into this week?") and contains("Alice_Example") and contains("15:22:58")) and .[0].from == "LISTEN"' "$FLEET_STATE/decisions.jsonl"
-check "actions reached the orchestrator inbox" grep -qF "I'll need the staging numbers before Friday" "$FLEET_STATE/inbox/ROUTE.jsonl"
+check "actions reached DECIDE intake (#230)" grep -qF "I'll need the staging numbers before Friday" "$FLEET_STATE/inbox/DECIDE.jsonl"
+check "the action is a TASK-CANDIDATE line (#230)" grep -qF "TASK-CANDIDATE listen:" "$FLEET_STATE/inbox/DECIDE.jsonl"
+check "control: ROUTE gets nothing from LISTEN (#230)" bash -c '! grep -q "staging numbers" "$1" 2>/dev/null' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
 check "pane keeps running after the replay ends" wait_for "$lp" "source: replay ended" 30
 check "unconfirmed tail renders dimmed" bash -c 'tmux -L "$1" capture-pane -e -p -t "$2" | grep -F "and the dashboard" | grep -qF "$(printf "\033[2m")"' _ "$FLEET_TMUX_SOCKET" "$lp"
 
@@ -88,7 +90,7 @@ p2=$(tm list-panes -t "$FLEET_TMUX_SESSION:L2" -F '#{pane_id}' | head -1)
 check "second listener shows its feed" wait_for "$p2" "the build number is 3" 20
 check "filter starts at Alice_Example" wait_for "$p2" "filter: Alice_Example" 5
 check "Bob's lines are hidden while filtered out" bash -c '! tmux -L "$1" capture-pane -p -t "$2" | grep -q "take item"' _ "$FLEET_TMUX_SOCKET" "$p2"
-check "Bob's actions are not routed while filtered out" bash -c '! grep -q "take item" "$1" 2>/dev/null' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+check "Bob's actions are not routed while filtered out" bash -c '! grep -q "take item" "$1" 2>/dev/null' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
 tm send-keys -t "$p2" f
 check "[f] opens the filter prompt" wait_for "$p2" "filter> Alice_Example_" 5
 tm send-keys -t "$p2" C-h C-h C-h C-h C-h C-h C-h C-h C-h C-h C-h C-h C-h
@@ -96,7 +98,7 @@ tm send-keys -t "$p2" -l "Bob_Example"
 tm send-keys -t "$p2" Enter
 check "filter changed live to Bob_Example" wait_for "$p2" "filter: Bob_Example" 5
 check "Bob's lines now show in the pane" wait_for "$p2" "take item" 5
-check "Bob's actions now reach the orchestrator" bash -c 'for i in $(seq 1 40); do grep -q "take item" "$1" 2>/dev/null && exit 0; sleep 0.25; done; exit 1' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+check "Bob's actions now reach DECIDE" bash -c 'for i in $(seq 1 40); do grep -q "take item" "$1" 2>/dev/null && exit 0; sleep 0.25; done; exit 1' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
 n1=$(cap "$p2" | sed -n 's/.*take item \([0-9]*\).*/\1/p' | tail -1); sleep 1.5
 n2=$(cap "$p2" | sed -n 's/.*take item \([0-9]*\).*/\1/p' | tail -1)
 check "the feed keeps flowing after the filter change ($n1 -> $n2)" test "${n2:-0}" -gt "${n1:-0}"
@@ -128,10 +130,10 @@ chmod +x "$T/feed3.sh"
 jq '. + {"batchSec": 120}' "$T/c.json" > "$T/c3.json"
 tm new-window -d -t "$FLEET_TMUX_SESSION:" -n L3 "env FLEET_STATE='$FLEET_STATE' FLEET_TMUX_SOCKET='$FLEET_TMUX_SOCKET' FLEET_NAME=L3 '$FLEET' listen --source command '$T/feed3.sh' --config '$T/c3.json' --name L3 --here"
 p3=$(tm list-panes -t "$FLEET_TMUX_SESSION:L3" -F '#{pane_id}' | head -1)
-check "L3 routed the action into its batch" wait_for "$p3" "ACTION  sent to ROUTE" 15
-check "the batch is still held (batchSec 120)" bash -c '! grep -q "soak test" "$1" 2>/dev/null' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+check "L3 routed the action into its batch" wait_for "$p3" "ACTION  sent to DECIDE" 15
+check "the batch is still held (batchSec 120)" bash -c '! grep -q "soak test" "$1" 2>/dev/null' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
 tm kill-pane -t "$p3"
-check "kill-pane flushed the batched action to the orchestrator" bash -c 'for i in $(seq 1 40); do grep -q "soak test" "$1" 2>/dev/null && exit 0; sleep 0.25; done; exit 1' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+check "kill-pane flushed the batched action to DECIDE" bash -c 'for i in $(seq 1 40); do grep -q "soak test" "$1" 2>/dev/null && exit 0; sleep 0.25; done; exit 1' _ "$FLEET_STATE/inbox/DECIDE.jsonl"
 check "kill-pane stopped the source command" bash -c 'for i in $(seq 1 20); do pgrep -f "$1" >/dev/null || exit 0; sleep 0.25; done; exit 1' _ "$T/feed3.sh"
 
 echo "---"

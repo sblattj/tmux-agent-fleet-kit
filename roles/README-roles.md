@@ -1,7 +1,7 @@
 # Roles
 
 One set of files per role: the seven desks `route`, `decide`, `watch`, `learn`, `listen` (docs/design/four-desks.md), `auth`
-(docs/design/auth-desk.md), `browse` (docs/design/browse-desk.md), the opt-in `outbox` (docs/design/outbox-desk.md)
+(docs/design/auth-desk.md), `browse` (docs/design/browse-desk.md), `outbox` (docs/design/outbox-desk.md; a default desk since #230)
 and `worker`. `route` has the orchestrator's old deny list; `decide`, `watch`, `learn`, `listen`, `auth`, `browse` and `outbox`
 have the desk's (`listen` is like `watch`: no write or edit tools). The old names
 `orchestrator`, `desk` and `listener` have no files: they were removed once the pre-rename sessions retired, and
@@ -54,6 +54,8 @@ grabbed right after `new_page` can be gone a moment later. So a watcher should:
 ## Note for the `listen` role (LISTEN desk, #208)
 
 LISTEN took the live-call duty from `watch`: the live-call Monitor, the live-nudge watcher target, `fleet probe hear`,
-`fleet listen` and problem probes. `watch` keeps feeds and scheduled probes only, and never messages ROUTE. The same
+`fleet listen` and problem probes, and since #230 the call source (`lib/listen_sources/call.py`) and the scheduled
+probes too, each on LISTEN's own auto switch. LISTEN is never parked and sends every line to DECIDE intake. `watch`
+keeps feeds only, and never messages ROUTE. The same
 CDP tab-hop advice as for `watch` applies to a `listen` session that reads a chat web app. The `SessionStart` hook
 that arms the live-call watch is now `listen.claude.json`, not `watch.claude.json`.

@@ -974,7 +974,7 @@ def due(start_them=False, cli="claude"):
             continue
         out.append(x)
     if start_them:
-        if not fleet_auto.is_on("watch"):  # #142: scheduled probe starts stop while WATCH auto is off; `fleet probe start` still works
+        if not fleet_auto.is_on("listen"):  # #142, #230: scheduled probe starts stop while LISTEN auto is off; `fleet probe start` still works
             return []
         return [start(x["target"], cli=x.get("cli") or cli, what=x.get("what") or "") for x in out]
     return out
@@ -1431,8 +1431,8 @@ def main(argv):
             return 3 if line.startswith("NUKED") else 0
         if cmd == "due":
             o, _ = _opts(rest, ("cli",), bools=("start", "json"))
-            if o.get("start") and not fleet_auto.is_on("watch"):
-                print(fleet_auto.why_skipped("watch", "probe due --start"))
+            if o.get("start") and not fleet_auto.is_on("listen"):
+                print(fleet_auto.why_skipped("listen", "probe due --start"))
                 return 0
             res = due(bool(o.get("start")), cli=o.get("cli") or "claude")
             if o.get("start"):

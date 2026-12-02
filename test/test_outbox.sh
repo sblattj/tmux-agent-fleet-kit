@@ -266,14 +266,15 @@ t "the log holds no message text" bash -c '! grep -qF "zebra-quartz" "$1"' _ "$L
 t "the approvals log holds no message text" bash -c '! grep -qF "zebra-quartz" "$1"' _ "$FLEET_STATE/outbox/approvals.jsonl"
 t "control: the body file does hold the text (the grep can see it)" grep -qF "zebra-quartz" "$FLEET_STATE/outbox/bodies/m1.md"
 
-# ---- (12) fleet desks: OUTBOX is opt-in, and takes the right column of deskC once named (issue #208)
+# ---- (12) fleet desks: OUTBOX is a default desk (issue #230; opt-in before), the right column of deskC (issue #208)
 out=$("$FLEET" desks status 2>&1)
-t "desks status: no OUTBOX line while it is opt-in and never launched" bash -c '! printf "%s\n" "$1" | grep -q "^OUTBOX"' _ "$out"
+t "desks status: an OUTBOX line like every desk (#230)" bash -c 'printf "%s\n" "$1" | grep -q "^OUTBOX  *not launched$"' _ "$out"
 t "control: desks status lists BROWSE" bash -c 'printf "%s\n" "$1" | grep -q "^BROWSE"' _ "$out"
 out=$("$FLEET" desks up --dry-run --no-proof --dir "$W" 2>&1); rc=$?
 eq "desks up --dry-run exits 0" 0 "$rc"
-t "a plain desks up leaves OUTBOX down (opt-in)" has "$out" "OUTBOX opt-in (roles.toml desks or --only OUTBOX): left down"
-t "a plain desks up launches no OUTBOX lane" hasnot "$out" "--role outbox"
+t "a plain desks up launches OUTBOX (#230)" bash -c 'printf "%s" "$1" | grep -q -- "--role outbox"' _ "$out"
+t "a plain desks up places it in deskC, right column" has "$out" "window deskC: LISTEN over BROWSE (left) | OUTBOX (right)"
+t "no opt-in line any more" hasnot "$out" "OUTBOX opt-in"
 out=$("$FLEET" desks up --dry-run --no-proof --dir "$W" --only OUTBOX 2>&1)
 t "--only OUTBOX places it in deskC, right column" has "$out" "window deskC: LISTEN over BROWSE (left) | OUTBOX (right)"
 out=$("$FLEET" desks up --dry-run --no-proof --dir "$W" --only outbox,decide,route 2>&1); rc=$?
@@ -281,6 +282,10 @@ eq "--only accepts outbox in any case" 0 "$rc"
 printf 'desks = ["ROUTE", "DECIDE", "OUTBOX"]\n' > "$FLEET_CONFIG_DIR/roles.toml"
 out=$("$FLEET" desks up --dry-run --no-proof --dir "$W" 2>&1)
 t "roles.toml desks naming OUTBOX brings it up" bash -c 'printf "%s" "$1" | grep -q -- "--role outbox"' _ "$out"
+printf 'desks = ["ROUTE", "DECIDE", "AUTH"]\n' > "$FLEET_CONFIG_DIR/roles.toml"
+out=$("$FLEET" desks up --dry-run --no-proof --dir "$W" 2>&1)
+t "roles.toml desks leaving OUTBOX out leaves it down" has "$out" "OUTBOX not in roles.toml desks: left down"
+t "control: that run launches no OUTBOX lane" hasnot "$out" "--role outbox"
 rm -f "$FLEET_CONFIG_DIR/roles.toml"
 
 # live: stub claude desks; a default run, then --only OUTBOX as deskC's right column (issue #208)
@@ -297,11 +302,9 @@ pv() { tm display-message -p -t "$(pane "$1")" "$2"; }
 out=$("$FLEET" desks up --no-proof --dir "$W" --only ROUTE,DECIDE,AUTH 2>&1); rc=$?
 eq "desks up ROUTE DECIDE AUTH exits 0" 0 "$rc"
 t "no OUTBOX roster row after it" bash -c '! jq -e "has(\"OUTBOX\")" "$1"' _ "$R"
-out=$("$FLEET" desks up --no-proof --dir "$W" 2>&1)
-t "a plain rerun still leaves OUTBOX down" has "$out" "OUTBOX opt-in"
-t "still no OUTBOX roster row" bash -c '! jq -e "has(\"OUTBOX\")" "$1"' _ "$R"
-out=$("$FLEET" desks up --no-proof --dir "$W" --only OUTBOX 2>&1); rc=$?
-eq "desks up --only OUTBOX exits 0" 0 "$rc"
+out=$("$FLEET" desks up --no-proof --dir "$W" 2>&1); rc=$?
+eq "a plain rerun exits 0" 0 "$rc"
+t "a plain rerun brings OUTBOX up (#230)" bash -c 'jq -e "has(\"OUTBOX\")" "$1"' _ "$R"
 eq "OUTBOX runs as role outbox" outbox "$(jq -r .OUTBOX.role "$R")"
 eq "OUTBOX opens in LISTEN's window (deskC)" "$(pv LISTEN '#{window_id}')" "$(pv OUTBOX '#{window_id}')"
 t "control: OUTBOX is not in DECIDE's window" test "$(pv DECIDE '#{window_id}')" != "$(pv OUTBOX '#{window_id}')"
