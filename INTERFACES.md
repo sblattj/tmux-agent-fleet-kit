@@ -108,7 +108,9 @@ is flock(1) on `roster.lock` when `flock` is on PATH, else the mkdir lock `roste
 mkdir lock whose owner pid is gone (or that has no pid for 5 s) is taken over with a WARN, in place (issue #237): the
 owner file is installed by one exclusive hard link (`ln` of a complete temp file to `pid`), a taker first renames the
 dead owner's `pid` to a claim file (one renamer wins), and only the holder's unlock renames the dir away, so a burst
-of writers after a crash can never give the lock two holders. `FLEET_ROSTER_LOCK=flock|mkdir`
+of writers after a crash can never give the lock two holders. A pid-less dir with a claim holding a live pid is still
+held (a taker grabbed a new owner's pid and hasn't put it back, maybe because it is frozen): a waiter links that claim
+back as `pid` instead of taking the lock after the 5 s grace (issue #248). `FLEET_ROSTER_LOCK=flock|mkdir`
 forces the mechanism (every writer of one fleet must use the same one); `FLEET_ROSTER_LOCK_TIMEOUT` (30 s) bounds the
 wait, after which the writer FAILs `could not lock ...` and writes nothing. Readers take no lock.
 

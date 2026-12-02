@@ -93,6 +93,31 @@ def _install_pid(d):
             pass
 
 
+def _live_claim(d):
+    """True when pid-less lock dir d is still held (issue #248): a taker renamed a live owner's pid file to its claim
+    and hasn't put it back yet (it may be frozen). Put it back for it: an exclusive link, never over anyone's."""
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return False
+    for n in names:
+        if not n.startswith("claim."):
+            continue
+        c = os.path.join(d, n)
+        try:
+            with open(c) as f:
+                owner = f.read().strip()
+        except OSError:
+            continue
+        if _pid_alive(owner):
+            try:
+                os.link(c, os.path.join(d, "pid"))
+            except OSError:
+                pass
+            return True
+    return False
+
+
 def _mkdir_acquire(state, timeout):
     # Issue #237: nobody but the holder's own unlock ever renames or removes roster.lock.d. A takeover happens in
     # place: the one writer whose rename of the dead owner's pid file succeeds links its own pid in (exclusive link,
@@ -133,11 +158,13 @@ def _mkdir_acquire(state, timeout):
                     pass
                 _unlink(claim)
                 continue
+        elif _live_claim(d):
+            nopid_since = None  # held: its owner's pid file is in a taker's claim, not gone; we put it back
         elif os.path.isdir(d):
             nopid_since = nopid_since or time.monotonic()
             if time.monotonic() - nopid_since >= NOPID_STALE_SEC:
                 nopid_since = None
-                if _install_pid(d):
+                if not _live_claim(d) and _install_pid(d):
                     sys.stderr.write("WARN took over a roster lock with no owner pid\n")
                     return d
                 continue

@@ -12,7 +12,9 @@
 # the dead owner's pid file to a claim (only one renamer wins), checks it holds the pid it judged dead, then links its
 # own. Nobody but the holder's unlock ever renames or removes roster.lock.d, so a burst of waiters can't slip a mkdir
 # into a gap and give the lock two holders. One with no owner file for 5 s (its holder died between mkdir and linking
-# the pid) is taken by that same exclusive link.
+# the pid) is taken by that same exclusive link, unless a claim in it holds a live pid: then a taker renamed a live
+# owner's pid file (the lock changed hands after it judged the old owner dead) and hasn't put it back yet, maybe
+# because it is frozen, so a waiter links that claim back as the pid instead (issue #248).
 
 ROSTER_LOCK_FD=9
 
@@ -36,6 +38,17 @@ roster_install_pid() { # dir -> 0 when this (sub)shell now owns dir: its pid lin
   roster_write_owner "$tmp" && ln "$tmp" "$1/pid" 2>/dev/null && rc=0
   rm -f "$tmp"
   return "$rc"
+}
+
+roster_live_claim() { # dir -> 0 when a pid-less dir is still held: a taker that renamed a live owner's pid file to
+  # its claim is between that rename and putting it back (issue #248). Put it back for it (exclusive, never over anyone's).
+  local c o
+  for c in "$1"/claim.*; do
+    [ -f "$c" ] || continue
+    o=$(cat "$c" 2>/dev/null || true)
+    if roster_pid_alive "$o"; then ln "$c" "$1/pid" 2>/dev/null; return 0; fi
+  done
+  return 1
 }
 
 roster_lock() { # -> 0 holding the lock, 1 timed out (nothing held)
@@ -72,11 +85,13 @@ roster_lock() { # -> 0 holding the lock, 1 timed out (nothing held)
           continue
         fi
       fi
+    elif roster_live_claim "$d"; then
+      nopid=0 # held: its owner's pid file is in a taker's claim, not gone (the taker may be frozen; we put it back)
     elif [ -d "$d" ]; then
       nopid=$((nopid + 1))
       if [ "$nopid" -ge 50 ]; then
         nopid=0
-        if roster_install_pid "$d"; then
+        if ! roster_live_claim "$d" && roster_install_pid "$d"; then
           echo "WARN took over a roster lock with no owner pid" >&2
           ROSTER_LOCK_HELD=mkdir; return 0
         fi
