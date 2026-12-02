@@ -63,6 +63,20 @@ source key, oldest first. It SHALL NOT add a row twice across rebuilds, and a dr
 - **WHEN** LEARN curates a row (what, why, part-of) and bumps its priority, then rebuilds
 - **THEN** the row keeps its what, why, part-of edge and priority, and a later bump to 0 still clears it
 
+### Requirement: Rebuild keeps row and card ids
+`fleet learn rebuild` SHALL give every row it brings back the lid that row had before, and every card the cid it had,
+matched by source key and card key through the kept registry `learn/ids.jsonl`. A new row or card SHALL get a number
+higher than any id ever issued, so no number names two rows over time. A second rebuild SHALL change no id.
+
+#### Scenario: A dropped row ahead of a reviewed row
+- **WHEN** rows L1..L5 exist, L3 has a review, L1 and L5 are dropped, and LEARN rebuilds twice
+- **THEN** the reviewed row is still L3 and the review names it, the other rows keep L2 and L4, and the next new row is L6
+
+#### Scenario: A review written before source keys
+- **WHEN** `fleet learn reattach-review --cid C --at TS --skey KEY` runs on a review with no source key
+- **THEN** the review resolves to the row with that key (or to no row while that row is absent), and
+  `--unrecoverable --reason R` makes it name no row at all
+
 ### Requirement: Manual cards guide auto cards
 `fleet learn examples` SHALL list the manual stack (prompt and quote) newest request first. When learn.json
 `autoPrompt.run` is set and the manual stack is not empty, a new untitled auto row's card prompt SHALL be the first

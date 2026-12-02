@@ -275,7 +275,9 @@ The launcher warns once and launches without the role when the Codex profile, Op
   `learn/adds.jsonl`, since no source re-derives them. It keeps every row LEARN polled from a source
   (`learn/sourced.jsonl`: a feed like GitHub's events serves only its last 300 events, so a rebuild can't re-poll
   older ones) and every curate, bump and hand confirm (`learn/edits.jsonl`). `fleet learn keep-adds` backfills all
-  three from an older ledger.
+  three from an older ledger. Row and card numbers are stable: `learn/ids.jsonl` records every lid and cid issued, a
+  rebuild gives each surviving row and card its old number, and a new one never reuses a number, so `L42` in a note
+  still means the same row after a rebuild (`fleet learn ids` shows the registry).
   They also guide the auto cards: auto rows that share a topic or work subject with a manual row come first among the
   auto rows, `fleet learn examples` lists the manual cards as few-shot examples for LEARN, and an optional
   `learn.json` `autoPrompt` command (bounded by `timeoutSec`, off by default) writes questions for untitled auto rows

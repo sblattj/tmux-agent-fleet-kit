@@ -31,6 +31,11 @@ $FLEET_STATE/learn/
                   (confirmedBy, by) {at, skey, op, ...}; kept by rebuild, which re-applies them oldest first to the
                   live row with that skey after the drops, so the latest wins and a dropped row stays as it is
                   (issue #243). keep-adds backfills it and sourced.jsonl too
+  ids.jsonl       append-only id registry {kind: lid|cid, key, id, at} (key = the row's skey or the card's ckey; a
+                  line with no key, `fleet learn ids --reserve`, only raises the high-water mark). A new row or card
+                  takes the oldest id registered for its key that nothing current uses, else max(every id ever
+                  issued) + 1, so a number is never reused. Kept by rebuild, which first seeds it from the old ledger
+                  and cards: every surviving row keeps its lid and card its cid (issue #252)
   cursors.json    sync cursors {"watch-events": <lines read>, "goals": {lane: "achieved"}}; decisions-log.jsonl is
                   re-read whole each sync (small; idempotent by source ref, so the latest answer per id wins)
   learn.json      optional config {"scheduler": "fsrs"|"fixed" (default fsrs), "cardFormats": [...], "learn": {"minScore": 1}, "fsrs": {...}}
@@ -174,11 +179,17 @@ add_item(*, kind, origin, quote, source, title="", what="", why="", status="conf
 #                       label, never logged as text (lib/fleet_call_lines.py)
 # Teach first:          mark_seen(lids, via) (human only) starts the 24 h clock; due() lists only seen rows' cards
 # Rebuild (Q703 b):      rebuild() regenerates ledger, cards, entities, proof, cursors from the sources; keeps only
-#                       reviews.jsonl, seen.jsonl, manual.jsonl, drops.jsonl, adds.jsonl, sourced.jsonl and
-#                       edits.jsonl; reviews and seen re-attach by source key (skey) and card key (ckey),
+#                       reviews.jsonl, seen.jsonl, manual.jsonl, drops.jsonl, adds.jsonl, sourced.jsonl,
+#                       edits.jsonl and ids.jsonl (rows and cards keep their ids, #252); reviews and seen
+#                       re-attach by source key (skey) and card key (ckey),
 #                       sourced.jsonl replays the polled events the feeds no longer serve, adds.jsonl re-adds the
 #                       hand-added auto rows, drops.jsonl drops the returning rows again, edits.jsonl re-applies
 #                       curate, bump and hand confirm
+#                       -> also {ids: {seeded, kept, moved, new, gone, cardsKept, cardsMoved}}
+# reattach_review(cid, at, key=None, unrecoverable=False, reason="") -> [rows]   a review written before source
+#                       keys gets its row's skey/ckey (lidWas/cidWas kept), or is marked unrecoverable (lid None);
+#                       reviews.jsonl is copied to reviews.jsonl.pre-reattach-<stamp> first (LEARN or human, #252)
+# reserve_ids(ids) / ids_summary()   raise the id high-water mark past ids an older ledger issued; registry counts
 # keep_adds(dry_run=False) -> {kept, written, lids, sourced: {kept, written}, edits: {kept, written}}
 #                       backfill adds.jsonl, sourced.jsonl and edits.jsonl from the ledger; idempotent
 confirm(lid, *, source, quote, by="manual") -> dict   # heard -> confirmed; kept by rebuild (adds.jsonl or edits.jsonl)

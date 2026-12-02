@@ -44,8 +44,15 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
   fleet learn brief --for X [--max N] [--json]     read-only brief on X for any role (learn.json brief.selector)
   fleet learn curate <lid> [--what W] [--why Y] [--part-of E]   LEARN fills what/why (shown only when quote-backed)
   fleet learn entity list [--json] | entity tree [ROOT]   the entity graph (typed links from the sources)
-  fleet learn rebuild [--json]                     regenerate every derived file from the sources; keeps only
-                                                   reviews.jsonl and seen.jsonl (LEARN or the human)
+  fleet learn rebuild [--json]                     regenerate every derived file from the sources; keeps the
+                                                   human's results and the kept files (adds, sourced, edits,
+                                                   manual, drops) and ids.jsonl: every surviving row keeps its lid
+                                                   and card its cid, new ones never reuse a number (#252)
+  fleet learn ids [--reserve L<n> C<n> ...] [--json]   the id registry; --reserve raises the high-water mark past
+                                                   ids an older ledger issued (LEARN or the human)
+  fleet learn reattach-review --cid C --at TS (--skey KEY | --unrecoverable --reason R)   give a review written
+                                                   before source keys its row's key, or mark it unrecoverable so it
+                                                   stops naming the row that now holds its old lid (#252)
   fleet learn sources [--resolve]                  check sources.json (or watch.json) sources, references only
   fleet learn due [--topic T] [--tag T ...] [--lid L ...] [--cid C ...] [--include-not-due] [--json]
                                                    cards due now (--topic: a ticket, PR, release or topic name).
@@ -333,13 +340,115 @@ def _check_source(source):
     return source
 
 
-def _next_id(prefix, rows, key):
+def _max_id(prefix, rows, key):
     n = 0
     for r in rows:
         v = str(r.get(key) or "")
         if v.startswith(prefix) and v[1:].isdigit():
             n = max(n, int(v[1:]))
-    return "%s%d" % (prefix, n + 1)
+    return n
+
+
+# ---------------------------------------------------------------- stable ids (issue #252)
+# ids.jsonl is the kept id registry: one line per id ever issued, {"kind": "lid"|"cid", "key", "id", "at"} (key =
+# the row's skey or the card's ckey; a line with no key only raises the high-water mark, `fleet learn ids
+# --reserve`). A rebuild seeds it from the old ledger and cards before it moves them, so every surviving row keeps
+# its lid and every surviving card its cid; a new one gets max(every id ever issued) + 1, so a number is never
+# reused. Before this, ids came from a count over a ledger the rebuild had just emptied: replay order decided them.
+
+ID_KINDS = {"lid": "L", "cid": "C"}
+_ids_cache = {"sig": None, "state": None}
+
+
+def _ids_state():
+    """-> {kind: (key -> [ids, oldest first], high-water int)}, cached on the file's size and mtime."""
+    p = _p("ids.jsonl")
+    try:
+        st = os.stat(p)
+        sig = (st.st_size, st.st_mtime_ns)
+    except OSError:
+        sig = None
+    if sig is not None and _ids_cache["sig"] == sig:
+        return _ids_cache["state"]
+    state = {k: ({}, 0) for k in ID_KINDS}
+    for rec in (mesh._parse_lines(p) if sig is not None else []):
+        kind = rec.get("kind")
+        if kind not in ID_KINDS:
+            continue
+        i = str(rec.get("id") or "")
+        if not (i.startswith(ID_KINDS[kind]) and i[1:].isdigit()):
+            continue
+        by, hi = state[kind]
+        if rec.get("key"):
+            lst = by.setdefault(rec["key"], [])
+            if i not in lst:
+                lst.append(i)
+        state[kind] = (by, max(hi, int(i[1:])))
+    _ids_cache.update(sig=sig, state=state)
+    return state
+
+
+def _assign_id(kind, key, used, floor, now=None):
+    """The id for a new row (kind lid, key = skey) or card (kind cid, key = ckey): the oldest id the registry holds
+    for that key that no current row or card uses, else max(registry, floor) + 1, recorded. Caller holds the lock."""
+    by, hi = _ids_state()[kind]
+    for i in by.get(key) or []:
+        if i not in used:
+            return i
+    i = "%s%d" % (ID_KINDS[kind], max(hi, floor) + 1)
+    _append("ids.jsonl", {"kind": kind, "key": key, "id": i, "at": _iso(_now(now))})
+    return i
+
+
+def _seed_ids(now=None):
+    """Record every (skey, lid) in the ledger and (ckey, cid) in cards.jsonl that the registry lacks, in file order.
+    The first rebuild after an upgrade keeps today's numbers this way. Caller holds the lock. -> lines written."""
+    state = _ids_state()
+    have = {k: {(key, i) for key, ids in state[k][0].items() for i in ids} for k in ID_KINDS}
+    lines, at = [], _iso(_now(now))
+    for r in _rows():
+        if not isinstance(r.get("lid"), str):
+            continue
+        pair = (skey(r), r["lid"])
+        if pair not in have["lid"]:
+            have["lid"].add(pair)
+            lines.append({"kind": "lid", "key": pair[0], "id": pair[1], "at": at})
+    for c in _cards():
+        if not c.get("cid") or not c.get("skey"):
+            continue
+        pair = ("%s/%s" % (c["skey"], c.get("format")), c["cid"])
+        if pair not in have["cid"]:
+            have["cid"].add(pair)
+            lines.append({"kind": "cid", "key": pair[0], "id": pair[1], "at": at})
+    if lines:
+        with open(_guard(_p("ids.jsonl")), "a") as f:
+            f.write("".join(json.dumps(x, sort_keys=True) + "\n" for x in lines))
+            f.flush()
+            os.fsync(f.fileno())
+    return len(lines)
+
+
+def reserve_ids(ids, now=None):
+    """Raise the high-water mark so no new row or card takes a number up to these (ids an older ledger issued that
+    the registry never saw, e.g. ones a pre-#252 rebuild renumbered away). LEARN or the human. -> lines written."""
+    learn_or_human("reserve LEARN ids")
+    out = []
+    with _Lock():
+        state = _ids_state()
+        for i in ids:
+            kind = {"L": "lid", "C": "cid"}.get(str(i)[:1])
+            if not kind or not str(i)[1:].isdigit():
+                raise Refused("bad id %r (want L<n> or C<n>)" % i)
+            if int(i[1:]) > state[kind][1]:
+                out.append(_append("ids.jsonl", {"kind": kind, "key": None, "id": i, "at": _iso(_now(now)),
+                                                 "reserved": True}))
+    return out
+
+
+def ids_summary():
+    st = _ids_state()
+    return {k: {"keys": len(st[k][0]), "ids": sum(len(v) for v in st[k][0].values()), "highWater": st[k][1]}
+            for k in ID_KINDS}
 
 
 def add_item(kind, origin, quote, source, title="", what="", why="", status="confirmed", links=None, tags=None,
@@ -364,7 +473,10 @@ def add_item(kind, origin, quote, source, title="", what="", why="", status="con
         raise Refused("stack must be auto or manual, got %r" % (stack,))
     tags = [str(t) for t in (tags or [])]
     with _Lock():
-        row = {"lid": _next_id("L", _rows(), "lid"), "at": _iso(_now(now)), "kind": kind, "origin": origin,
+        rows = _rows()
+        lid = _assign_id("lid", skey({"source": source, "quote": quote}), {r.get("lid") for r in rows},
+                         _max_id("L", rows, "lid"), now)
+        row = {"lid": lid, "at": _iso(_now(now)), "kind": kind, "origin": origin,
                "status": status, "title": title or "", "what": what or "", "why": why or "", "source": source,
                "quote": quote, "links": list(links or []), "tags": tags,
                "topic": topic or (tags[0] if tags else str(source.get("ref"))), "supersedes": supersedes,
@@ -1659,7 +1771,9 @@ def make_cards(now=None, formats=None):
             for fmt, opts, answer in specs:
                 if fmt not in formats or (r["lid"], fmt) in have:
                     continue
-                c = {"cid": _next_id("C", cs + new, "cid"), "lid": r["lid"], "skey": skey(r), "format": fmt,
+                c = {"cid": _assign_id("cid", "%s/%s" % (skey(r), fmt), {x.get("cid") for x in cs + new},
+                                       _max_id("C", cs + new, "cid"), now),
+                     "lid": r["lid"], "skey": skey(r), "format": fmt,
                      "origin": r["origin"], "stack": stack_of(r),
                      "prompt": _card_prompt_for(fmt, r, gen.get(r["lid"])), "answer": answer,
                      "grounding": grounding, "sched": dict(sched)}
@@ -1813,7 +1927,8 @@ def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail
 def _resolve(rows, keyfield="skey"):
     """The record keeps the lid and cid it was written with; after a rebuild those ids may name other rows. A row
     that carries a key resolves through it to the current lid (and cid by ckey); one whose key is gone is an
-    orphan (lid None). Rows with no key (written before keys) keep their ids."""
+    orphan (lid None). Rows with no key (written before keys) keep their ids, unless `fleet learn reattach-review`
+    gave them a key or marked them unrecoverable (lid None), issue #252."""
     km = _key_map()
     cm = {}
     for c in _cards():
@@ -1822,7 +1937,11 @@ def _resolve(rows, keyfield="skey"):
     out = []
     for rv in rows:
         k = rv.get(keyfield)
-        if k:
+        if rv.get("unrecoverable"):  # issue #252: a keyless row whose row could not be found names no row
+            rv = dict(rv, lid=None)
+            if "cid" in rv:
+                rv["cid"] = None
+        elif k:
             rv = dict(rv, lid=km.get(k))
             if "cid" in rv:
                 rv["cid"] = cm.get(rv.get("ckey") or "") if rv["lid"] else None
@@ -1834,6 +1953,55 @@ def reviews(lid=None, include_orphans=False):
     """reviews.jsonl rows (the record), oldest first, with lid/cid resolved by source key (see _resolve)."""
     out = _resolve(mesh._parse_lines(_p("reviews.jsonl")))
     return [r for r in out if (include_orphans or r.get("lid")) and (lid is None or r.get("lid") == lid)]
+
+
+SKEY_RE = re.compile(r"^[^:\s]+:.+#[0-9a-f]{8}$")
+
+
+def reattach_review(cid, at, key=None, unrecoverable=False, reason="", now=None):
+    """Give keyless reviews.jsonl rows (written before source keys) the source key of the row they were about, so
+    they re-attach by key like every newer review, or mark them unrecoverable so they stop naming whatever row now
+    holds their old lid (issue #252). Matches rows with no skey whose stored cid and `at` equal cid and at. The old
+    ids stay on the row as lidWas/cidWas; the previous file is copied to reviews.jsonl.pre-reattach-<stamp>.
+    LEARN or the human only. -> the rewritten rows."""
+    learn_or_human("re-attach a review")
+    if bool(key) == bool(unrecoverable):
+        raise Refused("give --skey KEY or --unrecoverable (one of them)")
+    if key and not SKEY_RE.match(key):
+        raise Refused("bad source key %r (want TYPE:REF#<8 hex>, as `fleet learn show --json` prints)" % key)
+    if unrecoverable and not str(reason or "").strip():
+        raise Refused("--unrecoverable needs --reason (why the row cannot be found)")
+    stamp = _iso(_now(now))
+    with _Lock():
+        p = _p("reviews.jsonl")
+        if not os.path.exists(p):
+            raise Refused("no reviews.jsonl")
+        with open(p) as f:
+            text = f.read()
+        lines, hit = text.splitlines(), []
+        for n, ln in enumerate(lines):
+            try:
+                rv = json.loads(ln)
+            except ValueError:
+                continue
+            if rv.get("skey") or rv.get("unrecoverable") or rv.get("cid") != cid or rv.get("at") != at:
+                continue
+            rv = dict(rv, lidWas=rv.get("lid"), cidWas=rv.get("cid"), reattachedAt=stamp)
+            if key:
+                rv.update(skey=key, ckey="%s/%s" % (key, rv.get("format")))
+            else:
+                rv.update(unrecoverable=True, unrecoverableReason=reason, lid=None, cid=None)
+            lines[n] = json.dumps(rv, sort_keys=True)
+            hit.append(rv)
+        if not hit:
+            raise Refused("no keyless review with cid %s at %s" % (cid, at))
+        bak = _guard(_p("reviews.jsonl.pre-reattach-%s" % stamp.replace(":", "")))
+        if not os.path.exists(bak):
+            with open(bak, "w") as f:
+                f.write(text)
+        _write("reviews.jsonl", "".join(x + "\n" for x in lines))
+    write_proof()
+    return hit
 
 
 # ---------------------------------------------------------------- seen (the lesson half of the tuple, Q695)
@@ -2092,7 +2260,7 @@ def children(eid):
 
 DERIVED_FILES = ("ledger.jsonl", "cards.jsonl", "entities.jsonl", "proof.json", "cursors.json")
 KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl", "drops.jsonl", "adds.jsonl", "sourced.jsonl",
-              "edits.jsonl")  # Q703 (b) the human's
+              "edits.jsonl", "ids.jsonl")  # Q703 (b) the human's
 # results; Q78 their manual cards; drops.jsonl the tombstones of `fleet learn drop`, so a rebuild does not bring a
 # dropped row back; adds.jsonl the auto rows added by hand, which no source re-derives (issue #235)
 
@@ -2120,6 +2288,9 @@ def rebuild(now=None, source_events=None):
         for r in items(status="dropped"):
             if r.get("status") == "dropped" and skey(r) not in have:
                 _append("drops.jsonl", _drop_record(r, r.get("dropReason") or "dropped", r.get("at")))
+        seeded = _seed_ids(now)  # issue #252: surviving rows and cards keep their ids
+        before = {skey(r): r["lid"] for r in items(include_retired=True)}
+        before_c = {"%s/%s" % (c["skey"], c.get("format")): c["cid"] for c in _cards() if c.get("skey")}
         os.makedirs(_guard(prev), exist_ok=True)
         for f in DERIVED_FILES:
             if os.path.exists(_p(f)):
@@ -2160,6 +2331,16 @@ def rebuild(now=None, source_events=None):
                      "keptEdits": res["edits"]["applied"],
                      "orphanedReviews": orphan_reviews,
                      "orphanedSeen": len([r for r in seen_rows(include_orphans=True) if not r.get("lid")])}
+    after = {skey(r): r["lid"] for r in items(include_retired=True)}
+    after_c = {"%s/%s" % (c["skey"], c.get("format")): c["cid"] for c in _cards() if c.get("skey")}
+    res["ids"] = {"seeded": seeded,
+                  "kept": sum(1 for k, v in after.items() if before.get(k) == v),
+                  "moved": sorted(([before[k], v] for k, v in after.items() if k in before and before[k] != v),
+                                  key=lambda p: _idnum(p[0])),
+                  "new": sorted((v for k, v in after.items() if k not in before), key=_idnum),
+                  "gone": sorted((v for k, v in before.items() if k not in after), key=_idnum),
+                  "cardsKept": sum(1 for k, v in after_c.items() if before_c.get(k) == v),
+                  "cardsMoved": sum(1 for k, v in after_c.items() if k in before_c and before_c[k] != v)}
     res["prev"] = prev
     return res
 
@@ -2428,6 +2609,16 @@ def _parser():
     cf.add_argument("lid")
     cf.add_argument("--source", required=True)
     cf.add_argument("--quote", required=True)
+    ra = sp.add_parser("reattach-review")  # issue #252
+    ra.add_argument("--cid", required=True)
+    ra.add_argument("--at", required=True)
+    ra.add_argument("--skey")
+    ra.add_argument("--unrecoverable", action="store_true")
+    ra.add_argument("--reason", default="")
+    ra.add_argument("--json", action="store_true")
+    ip = sp.add_parser("ids")  # issue #252
+    ip.add_argument("--reserve", nargs="+", default=[])
+    ip.add_argument("--json", action="store_true")
     ka = sp.add_parser("keep-adds")  # issue #235
     ka.add_argument("--dry-run", action="store_true")
     ka.add_argument("--json", action="store_true")
@@ -2605,6 +2796,28 @@ def main(argv=None):
             confirm(args.lid, parse_source(args.source), args.quote)
             make_cards()
             print("OK confirmed %s (heard -> confirmed, source %s)" % (args.lid, args.source))
+        elif args.cmd == "reattach-review":
+            hit = reattach_review(args.cid, args.at, key=args.skey, unrecoverable=args.unrecoverable,
+                                  reason=args.reason)
+            if args.json:
+                print(json.dumps(hit, sort_keys=True))
+            for rv in hit:
+                if not args.json:
+                    print("OK review %s@%s (was %s): %s" % (args.cid, args.at, rv.get("lidWas"),
+                          "unrecoverable" if rv.get("unrecoverable") else "key %s -> %s" % (
+                              rv["skey"], _key_map().get(rv["skey"]) or "no live row (orphan until it returns)")))
+        elif args.cmd == "ids":
+            if args.reserve:
+                for rec in reserve_ids(args.reserve):
+                    if not args.json:
+                        print("OK reserved up to %s" % rec["id"])
+            res = ids_summary()
+            if args.json:
+                print(json.dumps(res, sort_keys=True))
+            else:
+                for k in ID_KINDS:
+                    print("%s: %d key(s), %d id(s), high-water %s%d" % (k, res[k]["keys"], res[k]["ids"],
+                                                                     ID_KINDS[k], res[k]["highWater"]))
         elif args.cmd == "keep-adds":
             res = keep_adds(dry_run=args.dry_run)
             if args.json:
@@ -2764,6 +2977,9 @@ def main(argv=None):
                       " %d seen; previous files in %s" % (c["rows"], c["cards"], c["entities"], c["reviews"],
                                                           c["seen"], c["orphanedReviews"], c["orphanedSeen"],
                                                           res["prev"]))
+                i = res["ids"]
+                print("OK ids: %d row(s) kept their lid, %d moved, %d new, %d gone; %d card(s) kept their cid, %d moved"
+                      % (i["kept"], len(i["moved"]), len(i["new"]), len(i["gone"]), i["cardsKept"], i["cardsMoved"]))
         elif args.cmd == "sources":
             rows = _sources_mod().check(resolve=args.resolve)
             bad = [r for r in rows if not r[1]]

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.55.5 (2026-12-02)
+
+### Fixed
+
+- `fleet learn rebuild` no longer renumbers the ledger. It moved the ledger aside and counted ids up from an empty one, so replay order decided every lid and cid: on a copy of a real state dir one rebuild moved 586 of 627 rows and 1245 of 1306 cards, and anything that named a row by number (a review written before source keys, a note, a done-line, `fleet learn show L42`) then named another row. `learn/ids.jsonl` is a new kept registry of every lid and cid issued, keyed by source key and card key; a rebuild seeds it from the old ledger before moving it, gives every surviving row and card its old number, and a new one gets a number no row ever had. On the same copy the fix moved 0 rows and 0 cards, and a second rebuild changed nothing. (#252)
+- `fleet learn reattach-review --cid C --at TS --skey KEY` gives a review written before source keys the key of the row it was about, so it stops crediting whatever row now holds its old lid; `--unrecoverable --reason R` marks one whose row can't be found, so it names no row. The old file is copied to `reviews.jsonl.pre-reattach-<stamp>` first. (#252)
+- `fleet learn ids [--reserve L<n> C<n> ...]` shows the id registry and raises its high-water mark past numbers an older ledger issued, so a new row can't take a number old notes still cite. (#252)
+
 ## v0.55.4 (2026-12-02)
 
 ### Fixed
