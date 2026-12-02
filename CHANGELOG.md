@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.55.4 (2026-12-02)
+
+### Fixed
+
+- The mkdir roster lock can no longer get two holders when a writer freezes in the middle of a stale-lock takeover. A taker that judged the old owner dead could rename the pid file of the writer that had just taken the lock over, then freeze before putting it back. After the 5 s pid-less grace a waiter took the still-held lock. Now a waiter that finds no pid file first checks the takers' claim files. One holding a live pid means the lock is held, so the waiter links it back as the pid and keeps waiting. `lib/fleet_roster.py` does the same. `test/test_roster_lock_frozen_taker.sh` freezes a bash taker and a Python taker with SIGSTOP. It showed two holders on main, on macOS and Linux, and passes with the fix. No desk needs a restart: every roster writer is a one-shot command. (#248)
+
 ## v0.55.3 (2026-12-02)
 
 ### Fixed
