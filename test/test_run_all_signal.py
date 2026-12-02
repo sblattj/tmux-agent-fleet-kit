@@ -15,6 +15,8 @@ touched), signals it, and polls (bounded, no fixed sleeps) until it exits.
   group and one in its own session that only its environment (TMPDIR) ties to the file, like a test's scratch tmux
   server and the fleet CLIs in its panes. Before, the per-file kill missed the second kind and a passing file was
   never reaped, so those processes outlived the run.
+- the reap is scoped: processes outside the file's tree whose TMPDIR is a similar path (the file's TMPDIR plus a
+  suffix, or the shared parent temp dir every lane and suite uses) survive it.
 
 RUN_ALL_UNDER_TEST=path/to/run_all.py runs the cases against another copy (to show the old one red).
 
@@ -192,6 +194,39 @@ class RunAllSignal(unittest.TestCase):
             rows = sorted(tuple(line.split("\t")[:2]) for line in f.read().splitlines())
         self.assertEqual(rows, [("test_hangs.sh", "TIMEOUT"), ("test_leaks.sh", "PASS")], out)
         self.assertEqual(p.returncode, 1, out)
+
+    def test_reap_spares_processes_with_a_similar_tmpdir(self):
+        d = self.tree(0, "scoped")
+        with open(os.path.join(d, "test", "test_scoped.sh"), "w") as f:
+            f.write("#!/bin/bash\n"
+                    f"echo \"$TMPDIR\" > {d}/tmpdir.tmp && mv {d}/tmpdir.tmp {d}/tmpdir\n"
+                    f"for _ in $(seq 1200); do [ -f {d}/go ] && exit 0; sleep 0.05; done\nexit 1\n")
+        env = dict(os.environ, XDG_CACHE_HOME=os.path.join(d, "cache"))
+        log = open(os.path.join(d, "runner.log"), "wb")
+        self.addCleanup(log.close)
+        p = subprocess.Popen([sys.executable, os.path.join(d, "test", "run_all.py"), "-j", "1", "-o",
+                              os.path.join(d, "out")], cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT)
+        self.runners.append(p)
+        tmpdir_file = os.path.join(d, "tmpdir")
+        self.assertTrue(wait_for(lambda: os.path.exists(tmpdir_file), 30), "stub never reported its TMPDIR")
+        with open(tmpdir_file) as f:
+            tmp = f.read().strip().rstrip("/")
+        siblings = []
+        for other in (tmp + "x/", tmp + "-other/", os.path.dirname(tmp) + "/"):
+            sib = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)", other],
+                                   env=dict(os.environ, TMPDIR=other), start_new_session=True)
+            self.pids.append(sib.pid)
+            siblings.append((other, sib))
+        open(os.path.join(d, "go"), "w").close()
+        self.assertTrue(wait_for(lambda: p.poll() is not None, 60), "run_all never finished")
+        with open(os.path.join(d, "runner.log")) as f:
+            out = f.read()
+        self.assertEqual(p.returncode, 0, out)
+        for other, sib in siblings:
+            self.assertIsNone(sib.poll(), f"the reap of {tmp} killed a process with TMPDIR={other}\n{out}")
+            sib.kill()
+            sib.wait(5)
 
     def test_term_with_queued_files_starts_nothing_new(self):
         d = self.tree(3, "queued")

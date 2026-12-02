@@ -26,6 +26,7 @@ whatever happens (issue #251).
 """
 import argparse
 import math
+import re
 import os
 import shutil
 import signal
@@ -141,6 +142,9 @@ def pids_naming(tmps):
     found = set()
     if not keys:
         return []
+    # the TMPDIR path must end where a path component ends: `<tmp>`, `<tmp>/...`, never `<tmp>x` (a sibling's dir)
+    pat = re.compile("(?:%s)(?=$|[/\\s\\x00'\":])" % "|".join(re.escape(k) for k in keys))
+    bpat = re.compile(pat.pattern.encode())
     if os.path.isdir("/proc/self"):
         for d in os.listdir("/proc"):
             if not d.isdigit():
@@ -151,7 +155,7 @@ def pids_naming(tmps):
                         data = f.read()
                 except OSError:
                     continue
-                if any(k.encode() in data for k in keys):
+                if bpat.search(data):
                     found.add(int(d))
                     break
     else:
@@ -161,7 +165,7 @@ def pids_naming(tmps):
             out = b""
         for line in out.decode(errors="replace").splitlines():
             pid, _, rest = line.strip().partition(" ")
-            if pid.isdigit() and any(k in rest for k in keys):
+            if pid.isdigit() and pat.search(rest):
                 found.add(int(pid))
     found.discard(os.getpid())
     return sorted(found)
