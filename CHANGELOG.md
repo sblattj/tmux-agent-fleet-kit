@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.57.1 (2026-12-02)
+
+### Added
+
+- CI: `.github/workflows/tests.yml` runs the full suite (`python3 test/run_all.py`) on every push and pull request, on `macos-latest` and `ubuntu-latest`. It installs what the tests use, then fails if a tool is missing rather than letting tests skip. run_all's 900s per-file timeout stays. Each failing file's log goes up as the `test-logs-<os>` artifact, and every SKIP line and skipped unittest is listed in the job summary and the log. (#218)
+
+### Fixed
+
+- The kit's HTTP servers (fleet ui hub, DECIDE, WATCH, LEARN, listen) no longer do a reverse DNS lookup when they bind. `http.server.HTTPServer.server_bind` calls `socket.getfqdn()`, which blocked for tens of seconds on GitHub's macOS runners and would on any machine with slow reverse DNS, so `fleet app serve` and listen's page missed their start deadline. `fleet_httpd.Server` binds a loopback literal and now uses it as the server name. Restart the served pages to pick it up. (#218)
+- `fleet listen` on Linux: when its pane was killed or got SIGHUP, restoring the hung-up pty raised `termios.error` (on Linux it is not an `OSError`), so the batch was never flushed and the source command was never stopped. It is caught now. (#218)
+- Tests now pass on Linux and on GitHub's macOS runners. Fixes cover GNU vs BSD `stat`, PATH, ssh and XDG isolation, env leaks (`FLEET_GH`, `FLEET_STATE`), a `pgrep -f` self-match, a real `gh` on the runner, the test fake servers' bind, and a probe for whether macOS hides a platform binary's env. (#218)
+
 ## v0.57.0 (2026-12-02)
 
 ### Added
