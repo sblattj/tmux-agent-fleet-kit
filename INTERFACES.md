@@ -1537,7 +1537,16 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   and sends DECIDE one `PR-SWEEP <n> pending: <key>(as=<role>,host=<host>) ... file=<snapshots>` line for PRs that
   are new or changed (a new role, head or next action), one TASK-CANDIDATE per new ticket, and one `FYI WATCH: pr
   sweep host <name> failed: <why>` per distinct failure. Run result: `prSweep: {prs, pending, sent, tickets, errors,
-  file}`, `"skipped"` when not due, `"failed"` when the sweep raised. WATCH never sends to ROUTE and never posts.
+  file, at, hosts, failedHosts: [{host, reasons, count}]}`, `"skipped"` when not due, `"failed"` when the sweep raised
+  (then `prSweepFailure: {failedAt, reason}`, reason = the exception type). WATCH never sends to ROUTE and never posts.
+- Run output (#261): each pass that sweeps prints, in plain (non `--json`) mode and to the watch log,
+  `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`
+  (`hosts` = configured PR hosts, `tickets` = new tickets this pass), then one
+  `fleet watch: pr-sweep host <name> failed: <reasons> (<n> error[s])` per failing host or ticket source, `<name>` from
+  watch.json. Reasons come from `sweep_reason`'s fixed set (`http-NNN`, `timeout`, `rate-limited`, `auth`,
+  `refused-redirect`, `bad-config`, `no-identity`, `not-found`, `network`, `error`); the raw error text (which can name
+  an owner, an account or echo a token) never reaches this output. A raised sweep prints
+  `fleet watch: pr-sweep <UTC> failed: <ExceptionType>`. Not due: no line.
 - DECIDE: `fleet decisions intake` forwards a PR-SWEEP line to ROUTE at once, once per file, with no call (`PR-SWEEP
   ... -> run \`fleet pr-loop sweep <file>\` decidedBy: decide:probe`, log row action `pr-sweep-forward`). ROUTE runs
   `fleet pr-loop sweep <file>`; each loop lane asks the human before any post.

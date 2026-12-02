@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 
@@ -284,6 +285,107 @@ class TestWatchSweep(SweepCase):
         self.assertNotIn("prSweep", json.loads(r.stdout))
         self.assertFalse(os.path.exists(os.path.join(self.state, "gh.log")))
         self.assertEqual(_BB.seen, [])
+
+
+class TestSweepRunLine(SweepCase):
+    """Issue #261: the WATCH loop (`fleet watch run`, the scheduled path, no --once) prints one `pr-sweep` line per
+    prSweep pass, plus one per failing host, and never an account, owner or token. Each run is bounded by
+    $FLEET_WATCH_MAX_LOOPS=1 and a polling deadline; no fixed sleep."""
+    PREFIX = "fleet watch: pr-sweep "
+
+    def run_loop(self, *extra, deadline=60):
+        out = os.path.join(self.state, "loop-%d.out" % len(os.listdir(self.state)))
+        with open(out, "w") as f:
+            p = subprocess.Popen([FLEET, "watch", "run"] + list(extra), env=self.env(FLEET_WATCH_MAX_LOOPS="1"),
+                                 stdout=f, stderr=subprocess.STDOUT, text=True)
+        end = time.monotonic() + deadline
+        while p.poll() is None:  # poll the loop until it exits on its own, bounded
+            if time.monotonic() > end:
+                p.kill()
+                p.wait(timeout=10)
+                self.fail("fleet watch run did not stop within %ss:\n%s" % (deadline, read(out)))
+            time.sleep(0.1)
+        text = read(out)
+        self.assertEqual(p.returncode, 0, text)
+        return text
+
+    def sweep_lines(self, text):
+        return [ln for ln in text.splitlines() if ln.startswith(self.PREFIX)]
+
+    def test_one_line_per_pass_with_the_counts(self):
+        self.write_watch(self.sweep_cfg())
+        text = self.run_loop()  # due: the first pass sweeps
+        lines = self.sweep_lines(text)
+        print("\nloop output, pass 1:\n" + text)
+        self.assertEqual(len(lines), 1, text)
+        st = json.loads(read(os.path.join(self.state, "watch", "pr-sweep.json")))
+        self.assertRegex(lines[0], r"^fleet watch: pr-sweep \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ hosts=2 prs=2 pending=2 "
+                                   r"sent=2 tickets=1 errors=0 file=\S+$")
+        self.assertTrue(lines[0].endswith(" file=" + st["file"]), (lines[0], st["file"]))
+        self.assertTrue(os.path.exists(st["file"]))
+        # control: not due, so no pass and no line
+        text = self.run_loop()
+        self.assertEqual(self.sweep_lines(text), [], text)
+        # due again (--force): exactly one line; nothing new to send
+        text = self.run_loop("--force")
+        lines = self.sweep_lines(text)
+        self.assertEqual(len(lines), 1, text)
+        self.assertIn(" hosts=2 prs=2 pending=2 sent=0 tickets=0 errors=0 ", lines[0])
+        # the same lines land in the watch log
+        log = read(os.path.join(self.state, "watch", "watch.log"))
+        self.assertEqual(log.count(" pr-sweep "), 2, log)
+
+    def test_error_prints_one_line_per_failing_host_without_owner_or_account(self):
+        BB["/2.0/repositories/ws/missing/pullrequests"] = {"values": [{"id": 1}]}
+        BB["/2.0/repositories/ws/missing/pullrequests/1"] = {}
+        try:
+            self.write_watch(self.sweep_cfg(hosts=[
+                {"kind": "github", "name": "nope", "account": "missing-example"},
+                {"kind": "github", "name": "gh"},
+                {"kind": "bitbucket", "name": "bb", "api": self.api, "repos": ["ws/missing"],
+                 "auth": {"type": "basic", "user": "human-example", "token": "env:BB_TEST_TOKEN"}}], tickets=[]))
+            text = self.run_loop()
+        finally:
+            BB.pop("/2.0/repositories/ws/missing/pullrequests", None)
+            BB.pop("/2.0/repositories/ws/missing/pullrequests/1", None)
+        print("\nloop output, error pass:\n" + text)
+        lines = self.sweep_lines(text)
+        self.assertEqual(len(lines), 3, text)
+        self.assertRegex(lines[0], r" hosts=3 prs=1 pending=1 sent=1 tickets=0 errors=2 file=")
+        self.assertEqual(lines[1], "fleet watch: pr-sweep host nope failed: auth (1 error)")
+        self.assertRegex(lines[2], r"^fleet watch: pr-sweep host bb failed: [a-z0-9-]+ \(1 error\)$")
+        for leak in ("missing-example", "human-example", "ws/", "acme", "tok-example", "tok-from-account"):
+            self.assertNotIn(leak, text)
+            self.assertNotIn(leak, read(os.path.join(self.state, "watch", "watch.log")))
+        # control: the raw error text exists (it still goes to DECIDE), so the checks above could fail
+        self.assertIn("ws/missing#1", self.texts("DECIDE"))
+
+    def test_json_mode_stays_one_json_document(self):
+        self.write_watch(self.sweep_cfg())
+        r = self.run_watch()
+        out = json.loads(r.stdout)  # no extra text line in --json mode
+        self.assertEqual(out["prSweep"]["hosts"], 2)
+        self.assertEqual(out["prSweep"]["failedHosts"], [])
+
+
+class TestSweepReason(unittest.TestCase):
+    def test_reasons_are_a_fixed_vocabulary(self):
+        import fleet_watch as W
+        cases = {
+            "gh auth token: nothing for the configured account": "auth",
+            "auth: no token": "auth",
+            "GET /2.0/repositories/acme/x/pullrequests/1: HTTP 404": "http-404",
+            "GET /2.0/user: URLError": "network",
+            "gh api: HTTP 401: Bad credentials": "http-401",
+            "Command '['gh', 'api', '--user', 'acme']' timed out after 30 seconds": "timeout",
+            "no PR host kind 'svn' (github, bitbucket, gitlab)": "bad-config",
+            "gh api user: no login": "no-identity",
+            "acme/widget#3: something odd from acme": "error",
+        }
+        for msg, want in cases.items():
+            self.assertEqual(W.sweep_reason(msg), want, msg)
+        self.assertEqual(W.sweep_lines("skipped"), [])
+        self.assertEqual(W.sweep_lines(None), [])
 
 
 class TestGitlab(SweepCase):

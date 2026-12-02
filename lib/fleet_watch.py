@@ -221,6 +221,64 @@ def redact(text):
     return "(redacted: looked like a secret)" if is_secret(text) else text[:300]
 
 
+def sweep_reason(msg):
+    """Issue #261: a short reason for one prSweep host error, from a FIXED vocabulary. The raw text can name a
+    repo owner (`owner/repo#1: ...`), an account (`gh auth token --user NAME`) or echo a token, so none of it is
+    ever printed: only the class it falls in."""
+    m = str(msg or "")
+    low = m.lower()
+    code = re.search(r"\bHTTP (\d{3})\b", m)
+    if code:
+        return "http-%s" % code.group(1)
+    if "timed out" in low or "timeout" in low:
+        return "timeout"
+    if "rate limit" in low:
+        return "rate-limited"
+    if (low.startswith("auth:") or "gh auth token" in low or "bad credentials" in low or "401" in low
+            or "403" in low or "authenticat" in low or "gh auth login" in low):
+        return "auth"
+    if "refused a link" in low:
+        return "refused-redirect"
+    if "no pr host kind" in low or "no ticket kind" in low or "needs api" in low:
+        return "bad-config"
+    if re.search(r"\bno (login|uuid|username|user id)\b", low):
+        return "no-identity"
+    if "not found" in low or "404" in low or "could not resolve" in low:
+        return "not-found"
+    if re.search(r"urlerror|connection|network|unreachable|ssl", low):
+        return "network"
+    return "error"
+
+
+def sweep_lines(ps):
+    """Issue #261: the lines `fleet watch run` prints for one prSweep pass (`ps` = result["prSweep"]): one summary
+    line, then one per failing host. A pass that did not run ("skipped", absent) prints nothing."""
+    if isinstance(ps, dict) and ps.get("failedAt"):
+        return ["pr-sweep %s failed: %s" % (ps["failedAt"], ps.get("reason") or "error")]
+    if not isinstance(ps, dict) or "at" not in ps:
+        return []
+    out = ["pr-sweep %s hosts=%d prs=%d pending=%d sent=%d tickets=%d errors=%d file=%s"
+           % (ps["at"], ps.get("hosts", 0), ps["prs"], ps["pending"], ps["sent"], ps["tickets"], ps["errors"],
+              ps["file"])]
+    for h in ps.get("failedHosts") or []:
+        out.append("pr-sweep host %s failed: %s (%d error%s)"
+                   % (h["host"], ",".join(h["reasons"]), h["count"], "" if h["count"] == 1 else "s"))
+    return out
+
+
+def _failed_hosts(errors):
+    """[(host, msg)] -> [{host, reasons, count}] in first-seen order; host names come from watch.json (one word)."""
+    by = {}
+    for h, m in errors:
+        name = re.sub(r"\s+", "-", str(h or "?").strip()) or "?"
+        e = by.setdefault(name, {"host": name, "reasons": [], "count": 0})
+        e["count"] += 1
+        r = sweep_reason(m)
+        if r not in e["reasons"]:
+            e["reasons"].append(r)
+    return list(by.values())
+
+
 # ---------------------------------------------------------------- seen.db
 
 class Seen:
@@ -834,6 +892,7 @@ class Engine:
         except Exception as e:  # noqa: BLE001
             wlog(self.state, "pr sweep failed: %s" % type(e).__name__)
             result["prSweep"] = "failed"
+            result["prSweepFailure"] = {"failedAt": iso(now), "reason": type(e).__name__}
             return
         every = ps.get("everyMin") if isinstance(ps.get("everyMin"), int) and ps["everyMin"] > 0 else 15
         sent = st.get("sent") if isinstance(st.get("sent"), dict) else {}
@@ -863,7 +922,11 @@ class Engine:
                    "sent": live, "tickets": dict(tickets, **{t["ref"]: iso(now) for t in new_t}), "errors": errs})
         _write_json(path, st)
         result["prSweep"] = {"prs": len(r["evals"]), "pending": len(r["pending"]), "sent": len(fresh),
-                             "tickets": len(new_t), "errors": len(r["errors"]), "file": r["file"]}
+                             "tickets": len(new_t), "errors": len(r["errors"]), "file": r["file"], "at": iso(now),
+                             "hosts": sum(1 for h in ps.get("hosts") or [] if isinstance(h, dict)),
+                             "failedHosts": _failed_hosts(r["errors"])}
+        for line in sweep_lines(result["prSweep"]):
+            wlog(self.state, line, now)
 
     def _route(self, routed, min_score, hold, result):
         desk = mesh.desk_name()
@@ -1277,6 +1340,8 @@ def run_loop(eng, state, a, path=None):
                   % (",".join(res["polled"]) or "none", res[C.KIND_ASK], res[C.KIND_TASK], res[C.KIND_FYI],
                      res[C.LEARN_ITEM], res["held"], ",".join(res["failed"]) or "none")
                   + ("; deferred %s (rate limit)" % ",".join(res["deferred"]) if res.get("deferred") else ""))
+            for line in sweep_lines(res.get("prSweepFailure") or res.get("prSweep")):  # #261: one line per pass
+                print("fleet watch: " + line)
         sys.stdout.flush()
         if a.once or (max_loops and loops >= max_loops):
             return 0

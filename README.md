@@ -457,6 +457,12 @@ subject read of that owner's PRs then runs as that account, and a PR by any list
   assigned to you (GitHub issues, Jira). New pending PRs go to DECIDE as one `PR-SWEEP` line that DECIDE forwards to
   ROUTE, which starts the loop lanes with `fleet pr-loop sweep <file>`; each new ticket is a TASK-CANDIDATE call.
   WATCH never posts or merges.
+  Each sweep pass also prints one line to the `fleet watch run` output (and the watch log), so a restarted loop shows
+  its first sweep without reading state files (issue #261):
+  `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`, plus
+  `fleet watch: pr-sweep host <name> failed: <reason> (<n> errors)` per failing host. The reason is a fixed word
+  (`auth`, `http-404`, `timeout`, `network`, `rate-limited`, `not-found`, `bad-config`, `no-identity`, `error`), never
+  the host's error text, so no token, account or repo owner reaches the output. A pass that is not due prints nothing.
 
 ```json
 "prSweep": {"everyMin": 15,
