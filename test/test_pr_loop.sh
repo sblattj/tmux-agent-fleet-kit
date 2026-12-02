@@ -169,6 +169,30 @@ rm -f "$FLEET_STATE/goal-wait/prl-widget-2.json"
 out=$("$FLEET" park prl-widget-2 --no-compact 2>&1); rc=$?
 t "fleet park refuses a loop lane whose PR waits on us" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "waits on us"' _ "$rc" "$out"
 eq "the refused lane is still live" live "$(jq -r '.["prl-widget-2"].status' "$FLEET_STATE/roster.json")"
+
+# issue #273: a loop lane whose goal ended on GOAL WAIT is idle until an answer or a wake: tick parks it, park takes it
+GW=$T/prl-widget-2.goal.json
+python3 - "$HERE/../lib" "$GW" <<'PYX'
+import sys, json; sys.path.insert(0, sys.argv[1])
+import fleet_pr_loop as P
+d = P.goal_doc("acme/widget#2", "reviewer", "prl-widget-2")
+d.update({"reportTo": "ROUTE", "owner": "ROUTE", "createdAt": "2026-01-01T00:00:00Z", "lastReconciled": "2026-01-01T00:00:00Z",
+          "done": [], "decisions": [], "changelog": [],
+          "openCalls": [{"id": "Q7", "question": "post the reply?", "status": "open"}]})
+json.dump(d, open(sys.argv[2], "w"), indent=2)
+PYX
+eq "control: a loop lane with no GOAL WAIT marker stays keep-pr-loop" keep-pr-loop "$(act prl-widget-2)"
+out=$(FLEET_NAME=prl-widget-2 "$HERE/../bin/fleet-goal" wait "$GW" 2>&1)
+t "fleet-goal wait says GOAL WAIT for the loop's open call" bash -c 'printf "%s" "$1" | grep -q "^GOAL WAIT: Q7"' _ "$out"
+eq "a loop lane whose goal ended on GOAL WAIT -> park" park "$(act prl-widget-2)"
+touch -t 203001010000 "$GW"
+eq "an edit to the goal file after the wait voids the marker -> keep-pr-loop" keep-pr-loop "$(act prl-widget-2)"
+FLEET_NAME=prl-widget-2 "$HERE/../bin/fleet-goal" wait "$GW" >/dev/null 2>&1
+out=$("$FLEET" park prl-widget-2 --no-compact 2>&1); rc=$?
+eq "the park guard takes a GOAL WAIT loop lane without --force" 0 "$rc"
+eq "the GOAL WAIT loop lane is parked" parked "$(jq -r '.["prl-widget-2"].status' "$FLEET_STATE/roster.json")"
+jq '.["prl-widget-2"].status="live" | .["prl-widget-2"].pane="%901"' "$FLEET_STATE/roster.json" > "$T/r" && mv "$T/r" "$FLEET_STATE/roster.json"
+rm -f "$FLEET_STATE/goal-wait/prl-widget-2.json"
 snap acme/widget#2 dev-example '["me-example"]' open "$QUIET_THREAD" '[]' "$STAMP_HEAD" "$HEAD" > "$T/two.json"
 "$FLEET" pr-loop update acme/widget#2 "$T/two.json" >/dev/null
 eq "once the PR waits on them the loop lane may park" park "$(act prl-widget-2)"

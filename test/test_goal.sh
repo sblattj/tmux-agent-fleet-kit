@@ -123,6 +123,36 @@ out=$(wait_out "$W.5"); rc=$?
 [ $rc -eq 1 ] && contains "$out" "NOT WAITING: the goal file fails its check" && pass "wait: an invalid goal file -> NOT WAITING" || fail "wait: an invalid goal file -> NOT WAITING (rc=$rc out=$out)"
 rm -f "$W".[0-9]
 
+# --- pr-loop goal files (issues #270, #271): the loop's registry state decides, not the calls' blocks
+PL=$tmp/prl.goal.json
+python3 - "$ROOT/lib" "$PL" <<'PYX'
+import sys, json; sys.path.insert(0, sys.argv[1])
+import fleet_pr_loop as P
+d = P.goal_doc("acme/widget#5", "reviewer", "prl-widget-5")
+d.update({"reportTo": "ROUTE", "owner": "ROUTE", "createdAt": "2026-01-01T00:00:00Z", "lastReconciled": "2026-01-01T00:00:00Z",
+          "done": [{"id": "P1-snapshot"}], "decisions": [], "changelog": [],
+          "openCalls": [{"id": "Q7", "question": "post the reply? (opened before blocks existed)", "status": "open"}]})
+json.dump(d, open(sys.argv[2], "w"), indent=2)
+PYX
+reg() { printf '{"loops":{"acme/widget#5":{"lane":"prl-widget-5","state":"%s"}}}\n' "$1" > "$WS/pr-loops.json"; }
+plw() { FLEET_STATE=$WS FLEET_NAME=prl-widget-5 "$GOAL" wait "$1" 2>&1; }
+mkdir -p "$WS"; rm -f "$WS/goal-wait/prl-widget-5.json"
+reg waiting-on-us
+out=$(plw "$PL"); rc=$?
+[ $rc -eq 0 ] && contains "$out" "GOAL WAIT: Q7" && pass "wait #270: a waiting-on-us loop with a call opened before blocks -> GOAL WAIT" || fail "wait #270: a waiting-on-us loop with a call opened before blocks -> GOAL WAIT (rc=$rc out=$out)"
+expect "wait #270: the marker names the loop" jq -e '.prLoop=="acme/widget#5" and .calls==["Q7"]' "$WS/goal-wait/prl-widget-5.json"
+jq '.openCalls[0].status="answered"' "$PL" > "$PL.1"
+out=$(plw "$PL.1"); rc=$?
+[ $rc -eq 1 ] && contains "$out" "NOT WAITING" && pass "wait #270: waiting-on-us with no open call -> NOT WAITING (do the work)" || fail "wait #270: waiting-on-us with no open call -> NOT WAITING (rc=$rc out=$out)"
+reg waiting-on-them
+out=$(plw "$PL.1"); rc=$?
+[ $rc -eq 0 ] && contains "$out" "GOAL WAIT" && contains "$out" "waiting-on-them" && pass "wait #271: a loop waiting on them, no call -> GOAL WAIT" || fail "wait #271: a loop waiting on them, no call -> GOAL WAIT (rc=$rc out=$out)"
+expect "wait #271: the marker names the loop with no calls" jq -e '.prLoop=="acme/widget#5" and .calls==[]' "$WS/goal-wait/prl-widget-5.json"
+reg done
+out=$(plw "$PL.1"); rc=$?
+[ $rc -eq 1 ] && contains "$out" "NOT WAITING" && pass "wait #271: a done loop is not a wait" || fail "wait #271: a done loop is not a wait (rc=$rc out=$out)"
+rm -f "$WS/pr-loops.json" "$PL" "$PL.1"
+
 # --- gates with several keys
 g2=$tmp/multi.goal.json
 "$GOAL" new "$g2" --goal "multi" >/dev/null
