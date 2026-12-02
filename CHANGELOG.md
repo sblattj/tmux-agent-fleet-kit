@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.55.6 (2026-12-02)
+
+### Fixed
+
+- `fleet pr-loop eval` no longer marks a PR `waiting-on-us` with `next: reply on thread conversation` when the only new item in the PR's conversation is a bot's comment, such as a deploy-preview or CI notice. The snapshot folded every issue-level comment into one `conversation` thread and the predicate took its last comment as a reply, whoever wrote it, so a loop started with nothing to answer. Producers now flag bot authors (`bot: true`): on GitHub from the author's GraphQL `__typename` `Bot` (GraphQL gives an app's bare slug, with no `[bot]` suffix), on Bitbucket from a `user.type` of `app_user`. Bitbucket's general (non-inline) comment threads are marked `general: true`. Eval drops bot comments from issue-level threads before picking the last word, and also knows a `[bot]` login, `authorType: "Bot"` and GitLab's `project_N_bot_x` / `group_N_bot_x` logins. A person's question followed by a bot notice still waits on us, and review threads keep every author, so a review bot's inline finding still counts. (#256)
+
 ## v0.55.5 (2026-12-02)
 
 ### Fixed
