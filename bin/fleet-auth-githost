@@ -902,13 +902,43 @@ def number_grace():
         return 10
 
 
+def announce_number(n):
+    """Put the number in front of the human within seconds, on channels the step drives itself (#266): a tmux message on
+    every attached client and a macOS notification. Nothing here depends on a pipe, a relay or a session reading this
+    step's output; GitHub keeps the push open only about a minute. Best effort: a missing tmux or osascript is skipped.
+    The number goes to these two screens only, never to the log, the trace or an error."""
+    text = "GitHub Mobile: pick %s on your phone now (about 60s)" % n
+    tmux = os.environ.get("FLEET_AUTH_TMUX") or shutil.which("tmux")
+    if tmux:
+        base = [tmux] + (["-L", os.environ["FLEET_TMUX_SOCKET"]] if os.environ.get("FLEET_TMUX_SOCKET") else [])
+        try:
+            out = subprocess.run(base + ["list-clients", "-F", "#{client_name}"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
+                                 universal_newlines=True).stdout or ""
+            for c in out.split():
+                subprocess.run(base + ["display-message", "-c", c, "-d", "60000", "[AUTH] " + text],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            log("tmux message for the number failed")
+    osa = os.environ.get("FLEET_AUTH_OSASCRIPT") or shutil.which("osascript")
+    if osa:
+        try:
+            subprocess.run([osa, "-e", 'on run argv\ndisplay notification (item 1 of argv) with title "AUTH: GitHub '
+                                       'Mobile" sound name "Glass"\nend run', text],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            log("notification for the number failed")
+
+
 def show_number(n):
     """The number GitHub Mobile asks the human to pick: AUTH's `fleet auth number` (logged, big, told to DECIDE).
     Its output (the WAKE-DECIDE line included) goes to stderr at once, so a caller running this step in the background
     can relay it while the push is open; with no relay, DECIDE's notice comes after number_grace() seconds (#250)."""
     log("GitHub Mobile: the number to pick goes to fleet auth number")  # never the number itself
+    announce_number(n)
     fleet = os.environ.get("FLEET_AUTH_FLEET") or shutil.which("fleet") or "fleet"
-    env = dict(os.environ, FLEET_NATIVE_GRACE=str(number_grace()))
+    env = dict(os.environ, FLEET_NATIVE_GRACE=str(number_grace()), PYTHONUNBUFFERED="1")
     try:
         sys.stderr.flush()
         subprocess.run([fleet, "auth", "number", n], stdin=subprocess.DEVNULL, stdout=sys.stderr,
@@ -965,7 +995,7 @@ def login_mobile(tab, s, o):
     Mobile unless GitHub is already there (that page has sent its push), show the number, wait for the approval.
     Returns the state after the approval (signed in, or a nudge the sign-in loop skips)."""
     hint = ("; AUTH-FIX: store a TOTP seed for injector entry %s (the sign-in then uses fill_totp), or approve the "
-            "push faster / raise FLEET_AUTH_GITHOST_MOBILE_WAIT (now %ds)" % (o.name, mobile_wait_secs()))
+            "push faster (GitHub's own window is about 60s, whatever FLEET_AUTH_GITHOST_MOBILE_WAIT says; now %ds)" % (o.name, mobile_wait_secs()))
     if s["kind"] != "mobile":
         if not click(tab, ["use github mobile", "github mobile"]):
             tab.goto(web_base(o.host) + "/sessions/two-factor/mobile")

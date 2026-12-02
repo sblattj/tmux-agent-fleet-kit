@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.55.13 (2026-12-02)
+
+### Fixed
+
+- The GitHub Mobile number now reaches the human within seconds when `fleet-auth-githost mint` runs in the background. In a live mint the number sat on GitHub's page, the push expired about 60s later, and the number reached AUTH only after the step exited: Python stdout on a pipe is block-buffered, and so was the `sed` redaction filter AUTH piped the step through, and the step left its visibility to a session relaying its output. The step now shows the number itself, before it calls `fleet auth number`: a tmux `display-message` (60s) on every attached client and a macOS notification, neither depending on a pipe, a relay or a session. `fleet auth number` also runs with `PYTHONUNBUFFERED=1`. The number goes to those two screens only, never to the log, the trace or an error. The timeout error now says GitHub's own window is about 60s whatever `FLEET_AUTH_GITHOST_MOBILE_WAIT` is set to. `test/test_auth_githost_step.py` runs the real step in the background with its output piped through a block-buffering `sed` and a `fleet auth number` that prints only at exit; the number must be on a fake tmux client and a fake notification within 5s while the step is still running (red on v0.55.12, green now). Test hooks: `FLEET_AUTH_TMUX`, `FLEET_AUTH_OSASCRIPT`. roles/auth.md, roles/auth.codex.toml, docs/design/auth-desk.md and INTERFACES.md say so. (#266)
+
 ## v0.55.12 (2026-12-02)
 
 ### Fixed

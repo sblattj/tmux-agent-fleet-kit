@@ -1996,7 +1996,7 @@ fleet bootstrap ...                                                             
     (sudo "Confirm access" page only), `FLEET_AUTH_GITHOST_MOBILE_WAIT`, `FLEET_AUTH_GITHOST_NUMBER_GRACE` (seconds
     DECIDE's native heads-up for the number waits before its tmux notice, default 10; #250). `mint` with an entry
     that has no TOTP seed signs in with GitHub Mobile (#146); run it in the background so the `WAKE-DECIDE` line
-    can be relayed while the push is open.
+    can be relayed while the push is open. The step itself shows the number on every attached tmux client and in a macOS notification (#266; test hooks `FLEET_AUTH_TMUX`, `FLEET_AUTH_OSASCRIPT`), so no relay or pipe is needed.
   - `restore git-host --host H --owner O [--ask A<n>]` (auth or unset): cached -> browser (`whoami` then `confirm`,
     only when it reports `{"login": O}`) -> injector (`mint`) -> one deduped DECIDE call. Steps 2 and 3 run in
     `begin`/`end`; after one says `{"ok": true}` the kit probes `GET /user` itself and fails the step if the active gh

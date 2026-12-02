@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import shlex
 import threading
 import time
 import types
@@ -913,6 +914,52 @@ class StepCase(unittest.TestCase):
             p.kill()
             p.wait()
             os.close(r)
+
+    def test_the_number_is_shown_by_the_step_itself_within_5s_with_every_pipe_buffered(self):
+        # #266: the step runs in the background, stdout and stderr on pipes, its output through a block-buffering
+        # filter (sed with no -l), and a `fleet auth number` that buffers until exit. The number must still reach a
+        # tmux client and a notification within 5s, from the step, while the push is open.
+        d = tempfile.mkdtemp(dir=self.st)
+        tlog, nlog = os.path.join(d, "tmux.log"), os.path.join(d, "notify.log")
+        tmux, osa, fleet = (os.path.join(d, n) for n in ("tmux", "osascript", "fleet"))
+        with open(tmux, "w") as fh:
+            fh.write('#!/bin/sh\ncase "$*" in *list-clients*) echo client0;; *) echo "$*" >> "%s";; esac\n' % tlog)
+        with open(osa, "w") as fh:
+            fh.write('#!/bin/sh\necho "$*" >> "%s"\n' % nlog)
+        with open(fleet, "w") as fh:  # buffers its only line until it exits, as a Python print into a pipe does
+            fh.write('#!/bin/sh\nsleep 8\necho "MATCH THIS NUMBER 42"\n')
+        for f in (tmux, osa, fleet):
+            os.chmod(f, 0o755)
+        env = dict(os.environ, FLEET_AUTH_TMUX=tmux, FLEET_AUTH_OSASCRIPT=osa, FLEET_AUTH_FLEET=fleet)
+        code = ("import time, importlib.machinery as M, importlib.util as U; "
+                "l = M.SourceFileLoader('s', %r); m = U.module_from_spec(U.spec_from_loader('s', l)); "
+                "l.exec_module(m); m.show_number('42')") % BIN
+        p = subprocess.Popen("%s -c %s 2>&1 | sed 's/x/y/' > %s" % (
+            shlex.quote(sys.executable), shlex.quote(code), shlex.quote(os.path.join(d, "out"))),
+            shell=True, env=env)
+        try:
+            end, seen = time.time() + 5, False
+            while time.time() < end and not seen:
+                try:
+                    seen = "42" in open(tlog).read() and "42" in open(nlog).read()
+                except OSError:
+                    pass
+                time.sleep(0.1)
+            self.assertTrue(seen, "the number was not on a tmux client and a notification within 5s")
+            self.assertIsNone(p.poll())  # the step is still inside the push window
+            with open(tlog) as fh:
+                self.assertIn("display-message -c client0", fh.read())
+        finally:
+            subprocess.run(["pkill", "-f", fleet])
+            p.wait(timeout=30)
+
+    def test_the_timeout_error_names_githubs_own_60s_window(self):
+        self.fake_fleet()
+        tab = FakeTab(self.srv)
+        tab.mobile = "never"
+        with mock.patch.object(S, "mobile_wait_secs", return_value=2):
+            with self.assertRaisesRegex(S.StepError, r"about 60s, whatever FLEET_AUTH_GITHOST_MOBILE_WAIT says"):
+                self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
 
     def test_the_mobile_number_never_reaches_the_trace_or_the_log(self):
         self.fake_fleet()

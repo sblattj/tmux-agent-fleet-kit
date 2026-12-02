@@ -140,7 +140,7 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
     misread (#250). The number never goes into the trace file, a log line or the error. `fleet auth number` runs
     with a native grace of `FLEET_AUTH_GITHOST_NUMBER_GRACE` seconds (default 10, not the mesh's 120): a CLI step
     cannot send a native SendMessage, so AUTH runs the step in the background, relays the `WAKE-DECIDE` line the
-    moment it prints, and without that DECIDE's tmux notice comes while the push is still open. `FLEET_AUTH_GITHOST_MOBILE=1` still gates
+    moment it prints, and without that DECIDE's tmux notice comes while the push is still open. Since #266 the step does not depend on that relay: before it calls `fleet auth number` it puts the number on every attached tmux client (`display-message`, 60s) and in a macOS notification, and it runs `fleet auth number` with `PYTHONUNBUFFERED=1`, so a pipe or a block-buffering filter between the step and its reader cannot hold the number back. The timeout error says GitHub's own window is about 60s whatever `FLEET_AUTH_GITHOST_MOBILE_WAIT` is. Test hooks: `FLEET_AUTH_TMUX`, `FLEET_AUTH_OSASCRIPT`. `FLEET_AUTH_GITHOST_MOBILE=1` still gates
     only the sudo "Confirm access" page after Authorize.
   - The step probes the new token with `GET /user` (it must answer as O) and stores it without moving the active
     account (see "No switch window"). It prints only its JSON result: never the token, never the device code.
