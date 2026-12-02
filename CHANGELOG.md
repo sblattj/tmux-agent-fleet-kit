@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.54.2 (2026-12-02)
+
+### Fixed
+
+- A desk's `decision_refresh` or revise note no longer brings a parked asker lane back. `deliver` reopened every parked, done or stopped target before waking it, so a one-line `[refreshed Qn by DECIDE] still holds` note, which asks the asker for nothing, started a new session for a lane whose work had landed. `deliver(..., record_only=True)` now writes the inbox line and stops for such a lane, with no reopen and no wake; the lane reads it when it next opens. The refresh note and the revise note use it. Answers, questions, rechecks and `[refresh Qn]` requests still reopen the lane as before, and a live lane is woken as usual. `test/test_mesh.py` refreshes and revises a call whose asker is parked: v0.54.1 reopens the lane both times, now neither does, and a real answer to the same parked asker still reopens it. Each session's `fleet_mesh.py serve` keeps the code it loaded, so a desk's refresh uses the fix after that desk's next restart. (#244)
+
 ## v0.54.1 (2026-12-02)
 
 ### Fixed
