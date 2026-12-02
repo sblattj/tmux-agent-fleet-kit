@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.55.1 (2026-12-02)
+
+### Fixed
+
+- `fleet desks restart` now brings a desk's standing watches back on their own. The stop ends the old pane's whole process tree, so a desk's live-call Monitor (or any background task) stopped with it, and the restart only told the desk to "re-arm any standing Monitor or watch now". Now, when the desk reads Claude session status `shell`, the runner reads its transcript before the stop (`lib/fleet_bg_tasks.py`): every Monitor or background Bash call since the pane's launch with no end recorded (no terminal task notification, no Monitor expiry, no TaskStop, and for a Monitor its timeout still ahead), with identical inputs listed once. It records them in `$FLEET_STATE/desks/<DESK>.rearm.json` and resumes the desk with a first prompt that gives each Monitor's exact input and tells it to re-arm them before anything else. Background shells are listed too, to re-run only when they are a standing watch. The log and the outcome line name what was re-armed. Nothing found in the transcript keeps the old hand re-arm note, and the re-arm never fails the restart. New plumbing: `fleet desks up --resume-prompt F` (with `--resume --reopen D`) and `fleet launch --resume-prompt FILE` (resume mode, claude only; the window script reads and removes `launch/<name>.resume.txt`, so only that run gets it). (#246)
+
 ## v0.55.0 (2026-12-02)
 
 ### Added
