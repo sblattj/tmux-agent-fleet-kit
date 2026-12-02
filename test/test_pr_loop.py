@@ -397,6 +397,29 @@ class TestAckCli(StateCase):
         self.assertIn("state=waiting-on-them", r.stdout, r.stdout + r.stderr)
         self.assertEqual(P.load_registry()["loops"]["acme/widget#12"]["state"], "waiting-on-them")
 
+    def test_ack_with_call_records_a_human_decline(self):  # issue #276
+        P.put_loop({"key": "acme/widget#12", "as": "author", "lane": "prl-widget-12", "state": "waiting-on-us",
+                    "next": "x"})
+        snap = rev_snap({"author": "review-bot[bot]", "body": "nit: rename this"})
+        snap["pr"].update(author=ME, reviewers=["dev-example"])
+        path = os.path.join(self.state, "SNAP.json")
+        with open(path, "w") as f:
+            json.dump(snap, f)
+        self.assertIn("state=waiting-on-us", self.fleet("eval", path).stdout)  # control: the bot thread is pending
+        r = self.fleet("ack", "acme/widget#12", path, "PRRT_5", "--call", "Q7", FLEET_ROLE="worker")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("declined by human (Q7)", r.stdout)
+        self.assertEqual(P.load_registry()["loops"]["acme/widget#12"]["acked"], {"PRRT_5": {"at": "r0", "call": "Q7"}})
+        r = self.fleet("eval", path)
+        self.assertIn("state=waiting-on-them", r.stdout, r.stdout)
+        self.assertIn("declined by human (Q7)", r.stdout)
+        # a new comment raises it again
+        snap["threads"][-1]["comments"].append({"id": "r9", "author": "review-bot[bot]", "at": "2026-11-23T09:00:00Z",
+                                                "body": "still open"})
+        with open(path, "w") as f:
+            json.dump(snap, f)
+        self.assertIn("state=waiting-on-us", self.fleet("eval", path).stdout)
+
     def test_ack_refuses_an_unknown_thread_or_loop(self):
         P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-us",
                     "next": "x"})
