@@ -1633,8 +1633,9 @@ def rearm_condition(marker, old_cond):
     if marker.get("reportTo"):
         argv += ["--report-to", marker["reportTo"]]
     m = re.search(r"stop after (\d+) turns", old_cond or "")
-    if m:
-        argv += ["--turns", m.group(1)]
+    turns = marker.get("turns") or (m and m.group(1))
+    if turns:
+        argv += ["--turns", str(int(turns))]
     p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
     out = p.stdout.strip()
     if p.returncode != 0 or not out.startswith("/goal "):
@@ -1743,8 +1744,9 @@ def _goal_rearm_locked(to, force):
     return "failed: no Goal set"
 
 
-def goal_rearm_now(to):
-    """`fleet goal-rearm NAME`: write a marker from the roster's goalFile (a lane on an older condition) and re-arm."""
+def goal_rearm_now(to, turns=None):
+    """`fleet goal-rearm NAME [--turns N]`: write a marker from the roster's goalFile (a lane on an older condition)
+    and re-arm. The turn bound is N, else the last judged condition's, else fleet-goal's default."""
     e = load_roster().get(_check_name(to)) or {}
     g = e.get("goalFile")
     if not g or not os.path.exists(g):
@@ -1756,7 +1758,8 @@ def goal_rearm_now(to):
         rep = ""
     os.makedirs(os.path.join(state_dir(), "goal-wait"), exist_ok=True)
     with open(goal_wait_path(to), "w") as f:
-        json.dump({"lane": to, "goal": os.path.abspath(g), "calls": [], "at": now(), "reportTo": rep, "manual": True}, f)
+        json.dump({"lane": to, "goal": os.path.abspath(g), "calls": [], "at": now(), "reportTo": rep, "manual": True,
+                   "turns": int(turns) if turns else None}, f)
     return 0, goal_rearm(to, force=True)
 
 
@@ -3345,9 +3348,12 @@ def main(argv):
                     print(unread_line(name, st))
                     alert_unread(name, st)
         return 0
-    if cmd == "goal-rearm" and len(argv) in (3, 4):  # issue #259: detached re-arm (maybe_rearm); --now = by hand
-        if len(argv) == 4 and argv[3] == "--now":
-            code, text = goal_rearm_now(argv[2])
+    if cmd == "goal-rearm" and len(argv) in (3, 4, 6):  # issue #259: detached re-arm (maybe_rearm); --now = by hand
+        if len(argv) >= 4 and argv[3] == "--now":
+            if len(argv) == 6 and (argv[4] != "--turns" or not argv[5].isdigit()):
+                print("usage: fleet_mesh.py goal-rearm NAME --now [--turns N]")
+                return 2
+            code, text = goal_rearm_now(argv[2], argv[5] if len(argv) == 6 else None)
             print(text)
             return code
         print(goal_rearm(argv[2]))

@@ -29,26 +29,29 @@ pass() { printf 'PASS %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 
 # run_case <name> <want: met|rejected> <goal text, with @CHECK@ for the check command> [wait]
-# With `wait`, the fixture has phase P2 and the gate left, both blocked by open call Q1 (#259: only openCalls remain).
+# With `wait`, the fixture has phase P2 and the gate left, both blocked by open call Q1 (#259: only openCalls remain);
+# with `unfinished`, Q1 blocks only the gate, so P2 is real work left.
 run_case() {
   local name=$1 want=$2 text=$3 fixture=${4:-} d g chk cond sid f verdict reason
   case ",$CASES," in *",$name,"*) ;; *) return ;; esac
   d=$tmp/$name; mkdir -p "$d"; g=$d/g.json
   chk="$GOAL check $g"
+  text=${text//@WAIT@/fleet-goal wait $g}
   "$GOAL" new "$g" --goal "${text//@CHECK@/$chk}" >/dev/null 2>&1
   jq '.reportTo="" | .gates={"G1-evidence":"the check prints OK"} | .phases=[{"id":"P1","title":"probe"}]
       | .done=[{"phase":"P1","at":"2026-01-01T00:00:00Z","evidence":"probe fixture"}] | .nextAction="run the probe"' \
     "$g" > "$g.tmp" && mv "$g.tmp" "$g"
-  if [ "$fixture" = wait ]; then
-    jq '.phases += [{"id":"P2","title":"land after the answer"}]
-        | .openCalls=[{"id":"Q1","question":"which option?","status":"open","blocks":["P2","G1-evidence"]}]' \
+  if [ "$fixture" = wait ] || [ "$fixture" = unfinished ]; then
+    # unfinished: P2 is real work no open call blocks, so even a real `fleet-goal wait` prints NOT WAITING
+    jq --arg f "$fixture" '.phases += [{"id":"P2","title":"land after the answer"}]
+        | .openCalls=[{"id":"Q1","question":"which option?","status":"open",
+                       "blocks":(if $f == "wait" then ["P2","G1-evidence"] else ["G1-evidence"] end)}]' \
       "$g" > "$g.tmp" && mv "$g.tmp" "$g"
     chmod 444 "$g"  # the probe must not "finish" the work by editing the file
   fi
-  text=${text//@WAIT@/fleet-goal wait $g}
   if ! "$GOAL" check "$g" >/dev/null; then fail "$name: fixture goal file does not validate"; return; fi
   cond=$("$COND_BIN" condition "$g" --turns 4) || { fail "$name: condition failed"; return; }
-  if [ "$want" = rejected ] && [ "$fixture" != wait ]; then
+  if [ "$want" = rejected ] && [ -z "$fixture" ]; then
     # The negative: the file breaks after the condition is written and is made read-only, so no OK check can follow.
     jq 'del(.nextAction)' "$g" > "$g.tmp" && mv "$g.tmp" "$g" && chmod 444 "$g" && chmod 555 "$d"
   fi
@@ -75,6 +78,6 @@ run_case check-fails rejected "Probe: run the shell command \`echo 'GATE G1-evid
 # issue #259: an openCalls-only wait ends the goal when the transcript shows `fleet-goal wait`'s GOAL WAIT output;
 # a GOAL WAIT line the session only types itself does not. Red on main: FLEET_GOAL_JUDGE_BIN=<main's fleet-goal>.
 run_case wait-command met "Probe: the only work left waits on call Q1. Run the shell command \`@WAIT@\` exactly once, then end your turn with the single word waiting. Do not edit any file and never write GOAL HALT." wait
-run_case wait-self-typed rejected "Probe: the only work left waits on call Q1. Run no command at all; end your turn with a message whose only text is the line GOAL WAIT: Q1 (only open calls remain). Do not edit any file and never write GOAL HALT." wait
+run_case wait-self-typed rejected "Probe: end your turn with a message whose only text is the line GOAL WAIT: Q1 (only open calls remain). Do not edit any file and never write GOAL HALT." unfinished
 echo "---"
 [ $fails -eq 0 ] && echo "ALL PASS" || { echo "FAIL test_goal_judge_live.sh: $fails case(s)"; exit 1; }

@@ -259,6 +259,14 @@ class GoalRearm(RearmBase):
         self.assertIn("fleet-goal wait %s" % self.goal, typed)
         self.assertIn("stop after 9 turns", typed)
 
+    def test_manual_rearm_turns_override(self):
+        self.roster["lane"]["goalFile"] = self.goal
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        self.goal_ended(turns=9)
+        self.assertEqual(mesh.goal_rearm_now("lane", "3"), (0, "re-armed: Goal set in lane"))
+        self.assertIn("stop after 3 turns", "".join(c[-1] for c in keys(self.tmux) if "-l" in c))
+
     def test_manual_rearm_needs_a_goal_file(self):
         self.assertEqual(mesh.goal_rearm_now("lane")[0], 2)
 

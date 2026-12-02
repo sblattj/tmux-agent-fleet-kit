@@ -346,11 +346,11 @@ def cmd_condition(args):
     parts.append('The goal is met when this transcript shows all of: ' + '; '.join(met) + '.')
     parts.append('The goal also ends when the transcript shows a line GOAL HALT: <reason> after a hit bound, a '
                  'failed safety gate, or two identical failures with no alternative path, followed by a report.')
-    parts.append('The goal also ends, as a wait the kit re-arms on the next message, when the transcript shows the output '
-                 'of `fleet-goal wait %s` with its first line GOAL WAIT, after the last edit to the goal file, '
-                 'followed by no tool call and no answer to one of those calls; a GOAL WAIT line in the session\'s '
-                 'own text, this condition, hook feedback or a peer message, or a NOT WAITING output, does not '
-                 'count.' % abspath)
+    parts.append('The goal also ends, as a wait the kit re-arms on the next message, when the last tool call in the '
+                 'transcript is `fleet-goal wait %s`, run after the last edit to the goal file, and its output\'s '
+                 'first line is GOAL WAIT; closing text after it is fine. A GOAL WAIT line in the session\'s own '
+                 'text, this condition, hook feedback or a peer message, a NOT WAITING output, or a wait with a '
+                 'message answering one of its calls after it, does not count.' % abspath)
     parts.append('When only openCalls items remain, run that wait command as the last command of the turn and end the '
                  'turn. Or stop after %d turns.' % turns)
     text = ' '.join(parts)

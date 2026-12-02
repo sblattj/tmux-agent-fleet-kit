@@ -69,10 +69,12 @@ if contains "$cond" "right after the check output it summarizes"; then fail "con
 has "condition: GOAL HALT exit" "$cond" "GOAL HALT: <reason>"
 # issue #259: an openCalls-only wait is a defined end the transcript can show, so the stop hook stops re-firing
 has "condition: only-openCalls turn runs fleet-goal wait" "$cond" "When only openCalls items remain, run that wait command as the last command of the turn"
-has "condition: wait-end names fleet-goal wait on this file" "$cond" "the output of \`fleet-goal wait $g\` with its first line GOAL WAIT"
-has "condition: wait-end only after the last goal-file edit" "$cond" "after the last edit to the goal file"
-has "condition: a self-typed GOAL WAIT does not count" "$cond" "a GOAL WAIT line in the session's own text"
-has "condition: a NOT WAITING output does not count" "$cond" "or a NOT WAITING output, does not count"
+has "condition: wait-end is fleet-goal wait on this file as the last tool call" "$cond" "the last tool call in the transcript is \`fleet-goal wait $g\`"
+has "condition: wait-end needs a GOAL WAIT output" "$cond" "its output's first line is GOAL WAIT"
+has "condition: closing text after the wait is fine" "$cond" "closing text after it is fine"
+has "condition: an answered wait does not count" "$cond" "a wait with a message answering one of its calls after it"
+has "condition: a self-typed GOAL WAIT does not count" "$cond" "GOAL WAIT line in the session's own text"
+has "condition: a NOT WAITING output does not count" "$cond" "a NOT WAITING output"
 has "condition: questions record blocks" "$cond" "blocks: the phase and gate ids it holds up"
 if contains "$cond" "say so once and end the turn"; then fail "condition: no bare end-the-turn wait the judge rejects"; else pass "condition: no bare end-the-turn wait the judge rejects"; fi
 has "condition: reports to ORCHESTRATOR" "$cond" "ORCHESTRATOR"

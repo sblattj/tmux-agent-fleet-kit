@@ -18,7 +18,7 @@
 #   fleet stop <name> [--keep-sides]                    kill that lane's pane; its running side runs are killed first
 #                                                       (or kept as status=orphan with --keep-sides)
 #   fleet send <to> <text>                              message a lane (reopens it if parked), sender is $FLEET_NAME
-#   fleet goal-rearm <name>                             type a Claude goal lane's /goal back from its roster goalFile,
+#   fleet goal-rearm <name> [--turns N]                 type a Claude goal lane's /goal back from its roster goalFile,
 #                                 fresh from fleet-goal condition (issue #259; ROUTE or the human). Never types over text.
 #   fleet listen [--source NAME [ARG]] [--speakers "A,B"] [--page] [--pane-right-of NAME | --here]
 #                                                       WATCH UI pane: follow a call, route asks/actions (lib/fleet_listen.py)
@@ -1667,8 +1667,8 @@ case $sub in
   send)
     [ $# -ge 2 ] || usage
     exec python3 "$ROOT/lib/fleet_mesh.py" send "${FLEET_NAME:-${FLEET_ROUTE:-ROUTE}}" "$1" "${*:2}" ;;
-  goal-rearm) role_guard goal-rearm; [ $# -eq 1 ] || die "usage: fleet goal-rearm <name>"
-    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_mesh.py" goal-rearm "$1" --now ;;  # issue #259
+  goal-rearm) role_guard goal-rearm; { [ $# -eq 1 ] || { [ $# -eq 3 ] && [ "$2" = --turns ]; }; } || die "usage: fleet goal-rearm <name> [--turns N]"
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_mesh.py" goal-rearm "$1" --now "${@:2}" ;;  # issue #259
   listen) exec python3 "$ROOT/lib/fleet_listen.py" "$@" ;;
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
   desks) case ${1:-} in status|restart) ;; *) role_guard desks ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart guards itself (issue #161)
