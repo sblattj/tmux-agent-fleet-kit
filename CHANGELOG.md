@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.55.2 (2026-12-02)
+
+### Fixed
+
+- A no-seed GitHub Mobile sign-in (`fleet-auth-githost mint`, #146) now gets the number to DECIDE while the push is still open, and its failure says what the page said. Before, `fleet auth number` from AUTH's session went native-pending and printed a `WAKE-DECIDE` line that a foreground caller saw only after the step ended, while the waker's fallback notice waited the mesh's 120s grace, longer than GitHub keeps a push open. A CLI step cannot send a native message itself, so the step now runs `fleet auth number` with a grace of `FLEET_AUTH_GITHOST_NUMBER_GRACE` seconds (default 10) and flushes its output at once. AUTH's role text says to run a mint that may use GitHub Mobile in the background and relay `WAKE-DECIDE` the moment it shows. Without that, DECIDE's tmux notice comes within the grace. Both failure exits of the Mobile wait (denied/expired, no approval in time) now write a trace row for the page they saw, and the denied error names the page and the matched phrase, with every 2-3 digit run blanked so the number never reaches the trace, a log line or the error. The `failed` check now runs before the approval check, so a denied page that is no longer a two-factor page cannot pass as a sign-in. `test/test_auth_githost_step.py` covers the trace rows without the number, the child's grace (10, an override, junk falls back to 10), the `WAKE-DECIDE` line reaching stderr while the step is still running, and the order (the denied test failed with the old order). AUTH picks up the role text on its next restart. (#250)
+
 ## v0.55.1 (2026-12-02)
 
 ### Fixed
