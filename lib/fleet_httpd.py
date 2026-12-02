@@ -17,6 +17,7 @@ Server closes that window:
 """
 import http.server
 import os
+import socketserver
 import sys
 import threading
 import time
@@ -38,6 +39,15 @@ class Server(http.server.ThreadingHTTPServer):
         self._live_lock = threading.Lock()
         self.on_close = []  # callables run once closing is set, before the join: wake handlers parked on a wait
         super().__init__(*a, **kw)
+
+    def server_bind(self):
+        # http.server.HTTPServer.server_bind calls socket.getfqdn(host), a reverse DNS lookup that can block for
+        # tens of seconds (seen on GitHub's macOS runners, issue #218) before the port is open. Every kit server
+        # binds a literal loopback address, so the name is the address.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
     @property
     def closing(self):

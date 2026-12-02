@@ -67,7 +67,10 @@ class H(http.server.BaseHTTPRequestHandler):
             pages.sort(key=lambda p: p.get("id") != i); json.dump(pages, open(P, "w"))
             return self.send("Target activated")
         self.send_response(404); self.end_headers()
-class S(socketserver.ThreadingMixIn, http.server.HTTPServer): daemon_threads = True
+# no reverse DNS lookup on bind (HTTPServer.server_bind calls getfqdn, which can block for tens of seconds)
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    server_bind = socketserver.TCPServer.server_bind
 S(("127.0.0.1", port), H).serve_forever()
 PY
 # the cdp CLI stand-in: release_page unlinks the lease file when the token's nonce matches (cdp-toolkit's

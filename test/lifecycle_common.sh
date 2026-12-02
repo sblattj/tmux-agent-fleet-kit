@@ -54,7 +54,7 @@ inbox_line() { # name secs-ago
 
 # ---- opencode fake server
 cat > "$T/oc_server.py" <<'PY'
-import json, sys, http.server
+import json, sys, http.server, socketserver
 sess = [
  {"id": "ses_oa", "directory": "/work", "title": "a", "time": {"created": 1, "updated": 1000}, "metadata": {"goal": {"state": "complete"}}},
  {"id": "ses_ob", "directory": "/work", "title": "b", "time": {"created": 2, "updated": 1000}, "metadata": {"goal": {"state": "active"}}},
@@ -96,6 +96,8 @@ class H(http.server.BaseHTTPRequestHandler):
         b = json.dumps(body).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b)
     def log_message(self, *a): pass
+# no reverse DNS lookup on bind (HTTPServer.server_bind calls getfqdn, which can block for tens of seconds)
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 s = http.server.HTTPServer(("127.0.0.1", 0), H)
 open(sys.argv[1], "w").write(str(s.server_address[1]))
 s.serve_forever()
