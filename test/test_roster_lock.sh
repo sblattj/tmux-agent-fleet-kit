@@ -184,6 +184,12 @@ t "python merge: both patches landed, other fields kept" jq -e '.SEED.notemkdir 
 t "python del exits 0" python3 "$ROOT/lib/fleet_roster.py" del SEED
 t "python del: the row is gone" jq -e 'has("SEED") | not' "$FLEET_STATE/roster.json"
 t "python: no lock left behind" test ! -e "$FLEET_STATE/roster.lock.d"
+printf '{"KEEP": {"name": "KEEP"' > "$FLEET_STATE/roster.json"  # truncated, unparseable
+before=$(cat "$FLEET_STATE/roster.json")
+t "python merge into a corrupt roster fails" bash -c '! python3 "$1" merge PY "{\"cli\":\"codex\"}"' _ "$ROOT/lib/fleet_roster.py"
+eq "python merge into a corrupt roster leaves the file unchanged" "$(cat "$FLEET_STATE/roster.json")" "$before"
+t "control: bash merge into a corrupt roster fails too" bash -c '! "$1" forget KEEP' _ "$FLEET"
+t "python: no lock left behind after the refusal" test ! -e "$FLEET_STATE/roster.lock.d"
 
 if [ "$FAILS" -gt 0 ]; then echo "FAILED $FAILS"; exit 1; fi
 echo "ALL PASS"

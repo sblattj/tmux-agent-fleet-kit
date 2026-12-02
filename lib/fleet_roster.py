@@ -159,13 +159,29 @@ def locked(state=None):
         shutil.rmtree(d, ignore_errors=True)
 
 
+class RosterUnreadable(Exception):
+    pass
+
+
 def _load(path):
+    """The roster as a dict; {} only when the file is missing or empty. A file that won't parse (or isn't an
+    object) raises RosterUnreadable, so a writer never replaces a damaged roster with one row (bash's jq refuses too)."""
     try:
         with open(path) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+            text = f.read()
+    except FileNotFoundError:
         return {}
+    except OSError as e:
+        raise RosterUnreadable("could not read %s: %s" % (path, e))
+    if not text.strip():
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        raise RosterUnreadable("could not parse %s: %s" % (path, e))
+    if not isinstance(data, dict):
+        raise RosterUnreadable("%s is not a JSON object" % path)
+    return data
 
 
 def _write(path, data):
@@ -217,7 +233,7 @@ def main(argv):
         else:
             sys.stderr.write("usage: fleet_roster.py merge NAME JSON-PATCH | del NAME\n")
             return 2
-    except RosterLockTimeout as e:
+    except (RosterLockTimeout, RosterUnreadable) as e:
         sys.stderr.write("FAIL %s; not written\n" % e)
         return 1
     return 0
