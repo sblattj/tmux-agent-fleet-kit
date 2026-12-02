@@ -463,7 +463,8 @@ def trace(tab, s, note=""):
         page = {}
     row = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": s.get("kind"), "login": s.get("login"), "note": note}
     row.update(page if isinstance(page, dict) else {})
-    if s.get("kind") == "mobile" or re.search(r"github mobile", str(row.get("text") or ""), re.I):
+    if s.get("kind") == "mobile" or note.startswith("github mobile") or \
+            re.search(r"github mobile", str(row.get("text") or ""), re.I):
         row["text"] = MOBILE_NUMBER.sub("##", str(row.get("text") or ""))  # never the number to pick
     try:
         with open(path, "a") as f:
@@ -874,13 +875,14 @@ def authorize(tab):
 
 
 # GitHub Mobile on a "Confirm access" page: the number the page asks the human to pick on the phone (2 or 3 digits, on
-# its own in a visible element), and whether GitHub said the push was denied or expired.
+# its own in a visible element), and whether GitHub said the push was denied or expired (`why`: the phrase that matched).
 MOBILE_JS = r"""/*fleet:mobile*/(() => {
   const vis = e => !!(e && e.offsetParent !== null);
   const n = [...document.querySelectorAll('body *')].filter(e => vis(e) && !e.children.length)
     .map(e => (e.innerText || '').trim()).find(t => /^\d{2,3}$/.test(t)) || '';
   const txt = (document.body ? document.body.innerText : '');
-  return {number: n, failed: /(request|push|authentication).{0,40}(denied|rejected|expired|timed out)|could not (be )?verif/i.test(txt)};
+  const f = txt.match(/(request|push|authentication).{0,40}(denied|rejected|expired|timed out)|could not (be )?verif/i);
+  return {number: n, failed: !!f, why: f ? f[0] : ''};
 })()"""
 
 
@@ -891,13 +893,27 @@ def mobile_wait_secs():
         return 120
 
 
+def number_grace():
+    """Seconds DECIDE's native heads-up for the number waits for AUTH's SendMessage before the waker leaves DECIDE's
+    tmux notice (#250). Short: GitHub keeps a push open about a minute, and the mesh default (120s) outlives it."""
+    try:
+        return max(1, int(float(os.environ.get("FLEET_AUTH_GITHOST_NUMBER_GRACE") or 10)))
+    except ValueError:
+        return 10
+
+
 def show_number(n):
-    """The number GitHub Mobile asks the human to pick: AUTH's `fleet auth number` (logged, big, told to DECIDE)."""
+    """The number GitHub Mobile asks the human to pick: AUTH's `fleet auth number` (logged, big, told to DECIDE).
+    Its output (the WAKE-DECIDE line included) goes to stderr at once, so a caller running this step in the background
+    can relay it while the push is open; with no relay, DECIDE's notice comes after number_grace() seconds (#250)."""
     log("GitHub Mobile: the number to pick goes to fleet auth number")  # never the number itself
     fleet = os.environ.get("FLEET_AUTH_FLEET") or shutil.which("fleet") or "fleet"
+    env = dict(os.environ, FLEET_NATIVE_GRACE=str(number_grace()))
     try:
+        sys.stderr.flush()
         subprocess.run([fleet, "auth", "number", n], stdin=subprocess.DEVNULL, stdout=sys.stderr,
-                       stderr=sys.stderr, timeout=30)
+                       stderr=sys.stderr, timeout=30, env=env)
+        sys.stderr.flush()
     except (OSError, subprocess.TimeoutExpired) as ex:
         log("fleet auth number failed: %s" % ex)
 
@@ -927,12 +943,16 @@ def wait_mobile(tab, approved, hint=""):
             shown = m["number"]
             show_number(shown)
         st = page_state(tab) or {}
+        if m.get("failed"):  # before `approved`: a denied page that is no longer a 2FA kind is not a sign-in (#250)
+            why = MOBILE_NUMBER.sub("##", str(m.get("why") or ""))
+            trace(tab, st, "github mobile failed: %s" % why)  # #250: tells a real deny from a misread
+            raise StepError("GitHub Mobile approval was denied or expired (page %s said %r)%s" % (
+                st.get("path") or "?", why, hint))
         if approved(st):
             trace(tab, st, "github mobile approved")
             return st
-        if m.get("failed"):
-            raise StepError("GitHub Mobile approval was denied or expired" + hint)
         time.sleep(1)
+    trace(tab, page_state(tab) or {}, "github mobile no approval in time")
     raise StepError("no GitHub Mobile approval within %ds%s%s" % (
         mobile_wait_secs(), "" if shown else " (no number seen on the page)", hint))
 
