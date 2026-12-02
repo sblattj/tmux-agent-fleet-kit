@@ -270,6 +270,30 @@ def wait_state(d):
     return [str(q['id']) for q in open_calls], None
 
 
+def pr_loop_wait(d):
+    """Issues #270, #271: a pr-loop goal (prLoop.key) waits by its loop's registry state, not by the calls' blocks
+    (calls opened before blocks existed name none). Returns None for any other goal, else (key, state, ids, why):
+    waiting-on-them is a wait with no call; waiting-on-us is one while a call is open; else why says what is left."""
+    pl = d.get('prLoop')
+    key = pl.get('key') if isinstance(pl, dict) else None
+    if not key:
+        return None
+    try:
+        with open(os.path.join(state_root(), 'pr-loops.json')) as fh:
+            e = (json.load(fh).get('loops') or {}).get(key) or {}
+    except (OSError, ValueError, AttributeError):
+        e = {}
+    st = e.get('state') if isinstance(e, dict) else None
+    ids = [str(q['id']) for q in d.get(open_key(d), []) if str(q.get('status', '')).lower() in WAIT_OPEN]
+    if st == 'waiting-on-them':
+        return key, st, ids, None
+    if st == 'waiting-on-us':
+        if ids:
+            return key, st, ids, None
+        return key, st, None, 'pr-loop %s waits on us and no call is open: do the work or open the call' % key
+    return key, st, None, 'pr-loop %s is %s, not waiting' % (key, st or 'not in the registry')
+
+
 def state_root():
     return os.environ.get('FLEET_STATE') or os.path.join(os.path.expanduser('~'), '.local', 'state', 'fleet')
 
@@ -284,11 +308,19 @@ def cmd_wait(args):
         sys.exit(1)
     with open(path) as fh:
         d = json.load(fh)
-    ids, why = wait_state(d)
+    plw = pr_loop_wait(d)
+    if plw:
+        loop_key, loop_state, ids, why = plw
+    else:
+        loop_key = loop_state = None
+        ids, why = wait_state(d)
     if why:
         print('NOT WAITING: %s' % why)
         sys.exit(1)
-    print('GOAL WAIT: %s (only open calls remain)' % ' '.join(ids))
+    if ids:
+        print('GOAL WAIT: %s (only open calls remain)' % ' '.join(ids))
+    else:
+        print('GOAL WAIT: pr-loop %s is %s (a PR-LOOP WAKE starts the next pass)' % (loop_key, loop_state))
     name = os.environ.get('FLEET_NAME', '')
     if name and re.match(r'^[A-Za-z0-9_.-]+$', name):
         wd = os.path.join(state_root(), 'goal-wait')
@@ -296,8 +328,11 @@ def cmd_wait(args):
             os.makedirs(wd)
         tmp = os.path.join(wd, '.%s.%d.tmp' % (name, os.getpid()))
         with open(tmp, 'w') as fh:
-            json.dump({'lane': name, 'goal': os.path.abspath(path), 'calls': ids, 'at': now(),
-                       'reportTo': d.get('reportTo') or ''}, fh)
+            m = {'lane': name, 'goal': os.path.abspath(path), 'calls': ids, 'at': now(),
+                 'reportTo': d.get('reportTo') or '', 'goalMtime': os.path.getmtime(path)}
+            if loop_key:  # issues #272, #273: a wake for this loop re-arms; tick parks while the loop still waits
+                m.update({'prLoop': loop_key, 'prLoopState': loop_state})
+            json.dump(m, fh)
             fh.write('\n')
         os.rename(tmp, os.path.join(wd, name + '.json'))
         print('re-arm: the next message to %s types this goal back' % name)

@@ -144,7 +144,7 @@ jq --arg s1 "$(uid 1)" --arg s2 "$(uid 2)" --arg d "$W" \
 act() { "$FLEET" tick --json | jq -r --arg n "$1" '.[]|select(.name==$n)|.action'; }
 eq "control: a plain worker with an achieved goal -> park" park "$(act plain)"
 eq "a loop lane whose PR waits on us is never park" keep-pr-loop "$(act prl-widget-2)"
-# issue #259: a loop lane that ended its goal on a GOAL WAIT (only its open calls left) still reads keep-pr-loop
+# issue #259: a loop lane that ended its goal on a GOAL WAIT (only its open calls left); #273: tick parks it
 G=$T/prl-wait.goal.json
 jq '.done=[{"phase":"P1-snapshot"},{"phase":"P2-eval"},{"phase":"P3-work"}] | .openCalls=[{"id":"Q1","question":"approve?","status":"open","blocks":["P4-decide","P5-wait","G1-pr-loop-eval-done"]}]' \
   "$FLEET_STATE/pr-loops/prl-widget-2.goal.json" > "$G"
@@ -164,7 +164,7 @@ with open(path, "w") as f:
     for r in rows:
         f.write(json.dumps(r) + "\n")
 PYW
-eq "a loop lane on a GOAL WAIT while its PR waits on us is keep-pr-loop" keep-pr-loop "$(act prl-widget-2)"
+eq "a loop lane on a GOAL WAIT while its PR waits on us is park (#273)" park "$(act prl-widget-2)"
 rm -f "$FLEET_STATE/goal-wait/prl-widget-2.json"
 out=$("$FLEET" park prl-widget-2 --no-compact 2>&1); rc=$?
 t "fleet park refuses a loop lane whose PR waits on us" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "waits on us"' _ "$rc" "$out"
