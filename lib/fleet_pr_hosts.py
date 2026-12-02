@@ -12,8 +12,11 @@ Host adapter shape (one class per kind, same three methods):
   snapshot(key,ids) -> one pr-loop snapshot dict (pr.host = the kind)
 
 Kinds:
-  github     through `gh` (its own auth; GH_HOST for Enterprise). Search: is:pr is:open with author:@me,
-             review-requested:@me and reviewed-by:@me. Snapshot: fleet_pr_loop.snapshot_github. The github entries
+  github     through `gh` (its own auth; GH_HOST for Enterprise). Search (issue #281): ONE GraphQL request per
+             account per pass, three aliased searches (is:pr is:open author:LOGIN, review-requested:LOGIN,
+             reviewed-by:LOGIN) plus the account's github ticket search when a ticket entry runs as the same
+             token. Snapshot: fleet_pr_loop.snapshot_github, skipped while a PR's fingerprint (updatedAt, head,
+             check rollup, thread states) is unchanged and the cached snapshot is under CACHE_MAX_AGE_MIN old. The github entries
              are also the per-owner account mapping (`owners`, `repos`; issue #258, github_auth_for_repo).
   bitbucket  Bitbucket Cloud REST 2.0 (api default https://api.bitbucket.org/2.0). Needs `repos` (a list of
              workspace/slug, or "accepted" for the human-accepted list) and an `auth` block of credential refs
@@ -25,17 +28,27 @@ Kinds:
              comments one "conversation" thread once we spoke there), /approvals, the head pipeline. Auth: a bearer
              token reference (a personal or project access token with read_api).
 
+Rate limits (issue #281): gh api calls run with -i, one at a time, FLEET_PR_SWEEP_GAP_SEC apart (default 1). A
+secondary-limit / abuse answer, a 429, or a 403 with Retry-After or no quota left raises HostLimited: the host
+stops for the pass and its account (a hashed key, never the login) backs off until Retry-After, else the quota
+reset, else 30, 60, 120 ... minutes in a row (cap 6 h), in $FLEET_STATE/pr-sweep/backoff.json. While it lasts, no
+entry on that account makes any call. The only text a limit reports is limit_text(): "secondary rate limit,
+backing off until HH:MMZ".
+
 Ticket kinds (sweep_tickets): github (is:issue is:open assignee:@me through gh) and jira (JQL
 assignee = currentUser() AND resolution = Unresolved over REST, same auth block shape).
 
 Python 3.8+ stdlib only.
 """
 import base64
+import datetime
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -65,13 +78,79 @@ def _prl():
     return fleet_pr_loop
 
 
+# Issue #281: GitHub's secondary rate limit (abuse detection, the anti-scraping 403) and plain 429s. Matched on the
+# FULL gh output: the limit words sit at the head of GitHub's long message, which a tail cut loses.
+LIMIT_RE = re.compile(r"secondary rate limit|abuse detection|scraping github|api rate limit exceeded|\bRATE_LIMITED\b"
+                      r"|too many requests|\(HTTP 429\)", re.I)
+GAP_SEC = 1.0  # spacing between two GitHub API calls in one sweep (FLEET_PR_SWEEP_GAP_SEC overrides)
+_last_call = [0.0]
+
+
+class HostLimited(HostError):
+    """A host said slow down. retry_after = seconds GitHub asked for (Retry-After), reset = epoch the quota comes back
+    (X-RateLimit-Reset with Remaining 0); both None = back off on our own schedule. Never carries raw host text."""
+
+    def __init__(self, retry_after=None, reset=None):
+        super().__init__("secondary rate limit")
+        self.retry_after = retry_after
+        self.reset = reset
+
+
+def _split_include(text):
+    """`gh api -i` output -> (status, {header: value}, body). Output without a status line is all body."""
+    if not text.startswith("HTTP/"):
+        return None, {}, text
+    norm = text.replace("\r\n", "\n")
+    head, _, body = norm.partition("\n\n")
+    lines = head.split("\n")
+    m = re.match(r"HTTP/\S+\s+(\d{3})", lines[0])
+    hdrs = {}
+    for ln in lines[1:]:
+        k, sep, v = ln.partition(":")
+        if sep:
+            hdrs[k.strip().lower()] = v.strip()
+    return (int(m.group(1)) if m else None), hdrs, body
+
+
+def _int(v):
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _gap():
+    try:
+        gap = float(os.environ.get("FLEET_PR_SWEEP_GAP_SEC", GAP_SEC))
+    except ValueError:
+        gap = GAP_SEC
+    wait = _last_call[0] + gap - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+    _last_call[0] = time.monotonic()
+
+
 def _gh(args, timeout=120, token=None):
+    """One gh call. `gh api` calls run with -i (headers on stdout, also on an error), are spaced GAP_SEC apart and
+    raise HostLimited on a rate limit (issue #281); the body is returned without the headers."""
+    api = bool(args) and args[0] == "api"
+    argv = ["gh"] + list(args) + (["-i"] if api else [])  # -i last: argv routers and stubs match the head
+    if api:
+        _gap()
     env = dict(os.environ, GH_TOKEN=token) if token else None
-    r = subprocess.run(["gh"] + args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                       env=env)
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+    status, hdrs, body = _split_include(r.stdout or "") if api else (None, {}, r.stdout)
+    full = "%s\n%s" % (r.stderr or "", body or "")
+    limited = (status == 429 or LIMIT_RE.search(full) is not None
+               or (status == 403 and (hdrs.get("retry-after") or hdrs.get("x-ratelimit-remaining") == "0")))
+    if api and (r.returncode != 0 or status == 429) and limited:
+        reset = _int(hdrs.get("x-ratelimit-reset")) if hdrs.get("x-ratelimit-remaining") == "0" else None
+        raise HostLimited(_int(hdrs.get("retry-after")), reset)
+    if api and r.returncode == 0 and '"RATE_LIMITED"' in (body or ""):
+        raise HostLimited(_int(hdrs.get("retry-after")), None)  # GraphQL can say it in a 200 body
     if r.returncode != 0:
-        raise HostError("gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or r.stdout.strip())[-300:]))
-    return r.stdout
+        raise HostError("gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or (body or "").strip())[-300:]))
+    return body
 
 
 def _auth_header(auth, creds):
@@ -108,6 +187,8 @@ class _Http:
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
                 return json.loads(r.read().decode("utf-8") or "null")
         except urllib.error.HTTPError as e:
+            if e.code == 429:  # issue #281: the host asked us to slow down
+                raise HostLimited(_int((e.headers or {}).get("Retry-After")), None)
             raise HostError("GET %s: HTTP %d" % (urllib.parse.urlsplit(url).path, e.code))
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise HostError("GET %s: %s" % (urllib.parse.urlsplit(url).path, type(e).__name__))
@@ -202,38 +283,110 @@ def github_auth_for_repo(cfg, repo, env=None):
     return github_token(h, env), (h.get("me") or h.get("account") or None)
 
 
+_PR_NODE = ("... on PullRequest{number updatedAt headRefOid repository{nameWithOwner} "
+            "commits(last:1){nodes{commit{statusCheckRollup{state}}}} reviewThreads(first:100){nodes{isResolved}}}")
+_ISSUE_NODE = "... on Issue{number title url updatedAt repository{nameWithOwner}}"
+PR_ROLES = (("qa", "author"), ("qr", "review-requested"), ("qv", "reviewed-by"))
+
+
+def _search_gql(aliases):
+    """One GraphQL request carrying every search of one pass for one account (issue #281): aliases = [(alias, node)]
+    with the query string in variable $<alias>."""
+    return "query(%s){%s}" % (",".join("$%s:String!" % k for k, _ in aliases),
+                              " ".join("%s:search(query:$%s,type:ISSUE,first:100){nodes{%s}}" % (k, k, node)
+                                       for k, node in aliases))
+
+
+def _pr_fingerprint(n, ids):
+    """What a snapshot depends on that a search node can show: a match means the last snapshot still holds."""
+    commits = (n.get("commits") or {}).get("nodes") or []
+    roll = (((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("state") if commits else None
+    res = "".join("1" if (t or {}).get("isResolved") else "0" for t in (n.get("reviewThreads") or {}).get("nodes") or [])
+    raw = "|".join([str(n.get("updatedAt")), str(n.get("headRefOid")), str(roll), res, ",".join(sorted(ids))])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _ticket_row(it):
+    repo = ((it.get("repository") or {}).get("nameWithOwner") or "")
+    if repo.count("/") != 1 or not it.get("number"):
+        return None
+    return {"ref": "%s#%d" % (repo, int(it["number"])), "title": it.get("title") or "", "url": it.get("url") or "-",
+            "updated": it.get("updatedAt") or ""}
+
+
 class GithubHost:
     kind = "github"
 
     def __init__(self, cfg, env=None, state=None):
         self.cfg = cfg
         self.token = github_token(cfg, env)
+        self.want_tickets = False  # set by sweep(): fold a same-account ticket search into discover's one request
+        self.tickets = None
+        self.fps = {}
+        self.cache = None
 
     def me(self):
-        who = self.cfg.get("me") or _gh(["api", "user", "--jq", ".login"], token=self.token).strip()
+        """`me`, else the gh `account` (a gh login is the GitHub login), else one `gh api user` (issue #281)."""
+        who = self.cfg.get("me") or self.cfg.get("account")
+        if not who:
+            out = _gh(["api", "user"], token=self.token).strip()
+            try:
+                who = (json.loads(out) or {}).get("login") if out.startswith("{") else out
+            except ValueError:
+                who = None
         if not who:
             raise HostError("gh api user: no login")
         return [who]
 
     def discover(self, ids):
+        """Issue #281: the three PR searches (and the ticket search, when a ticket entry runs as this account) go out
+        as ONE GraphQL request, where there were three or four REST searches. Each PR's fingerprint is kept so an
+        unchanged PR reuses its last snapshot."""
+        login = ids[0]
+        aliases = [(k, _PR_NODE) for k, _ in PR_ROLES] + ([("qt", _ISSUE_NODE)] if self.want_tickets else [])
+        args = ["api", "graphql", "-f", "query=" + _search_gql(aliases)]
+        for k, role in PR_ROLES:
+            args += ["-f", "%s=is:pr is:open %s:%s" % (k, role, login)]
+        if self.want_tickets:
+            args += ["-f", "qt=is:issue is:open assignee:%s" % login]
+        d = json.loads(_gh(args, token=self.token) or "{}")
+        if d.get("errors") and not d.get("data"):
+            raise HostError("gh api graphql: search failed")
+        data = d.get("data") or {}
         keys = []
-        for q in ("is:pr is:open author:@me", "is:pr is:open review-requested:@me", "is:pr is:open reviewed-by:@me"):
-            d = json.loads(_gh(["api", "-X", "GET", "search/issues", "-f", "q=" + q, "-f", "per_page=100"],
-                               token=self.token) or "{}")
-            for it in d.get("items") or []:
-                m = re.search(r"/repos/([^/]+/[^/]+)$", it.get("repository_url") or "")
-                if m and it.get("number"):
-                    k = "%s#%d" % (m.group(1), int(it["number"]))
-                    if k not in keys:
-                        keys.append(k)
+        for k, _ in PR_ROLES:
+            for n in (data.get(k) or {}).get("nodes") or []:
+                repo = ((n or {}).get("repository") or {}).get("nameWithOwner") or ""
+                if repo.count("/") == 1 and n.get("number"):
+                    key = "%s#%d" % (repo, int(n["number"]))
+                    if key not in keys:
+                        keys.append(key)
+                        self.fps[key] = _pr_fingerprint(n, ids + github_logins(getattr(self, "sweep_cfg", None)))
+        if self.want_tickets:
+            self.tickets = [t for t in (_ticket_row(n or {}) for n in (data.get("qt") or {}).get("nodes") or []) if t]
         return keys
 
-    def snapshot(self, key, ids):
+    def _gh_for_snapshot(self, args, token=None):
         try:
-            s = _prl().snapshot_github(key, ids[0], token=self.token, cfg=getattr(self, "sweep_cfg", None))
+            return _gh(args, token=token)
+        except HostLimited:
+            raise
+        except HostError as e:
+            raise RuntimeError(str(e))
+
+    def snapshot(self, key, ids):
+        fp = self.fps.get(key)
+        hit = (self.cache or {}).get(key) if fp else None
+        if hit and hit.get("fp") == fp and _fresh(hit.get("at")):
+            return json.loads(json.dumps(hit["snap"]))
+        try:
+            s = _prl().snapshot_github(key, ids[0], token=self.token, cfg=getattr(self, "sweep_cfg", None),
+                                       gh=self._gh_for_snapshot)
         except RuntimeError as e:
             raise HostError(str(e))
         s["pr"]["host"] = self.kind
+        if fp and self.cache is not None:
+            self.cache[key] = {"fp": fp, "at": _iso(_now()), "snap": json.loads(json.dumps(s))}
         return s
 
 
@@ -499,45 +652,210 @@ def task_candidate(t):
     return C.task_candidate_line("ticket:" + ref, ref, _quote(t.get("title")) or "(no title)", t.get("url"))
 
 
+# ---------------------------------------------------------------- backoff and snapshot cache (issue #281)
+
+BACKOFF_BASE_MIN = 30  # a limit with no Retry-After: 30 min, doubling per hit in a row, capped
+BACKOFF_CAP_MIN = 360
+CACHE_MAX_AGE_MIN = 60  # an unchanged PR is snapshotted again at least this often
+
+
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+
+
+def _iso(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse(v):
+    try:
+        return datetime.datetime.strptime(str(v), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fresh(at, now=None):
+    t = _parse(at)
+    return bool(t) and (now or _now()) - t < datetime.timedelta(minutes=CACHE_MAX_AGE_MIN)
+
+
+def hhmm(until):
+    t = _parse(until)
+    return t.strftime("%H:%MZ") if t else "?"
+
+
+def limit_text(until):
+    """The one fixed text a limited host reports (DECIDE, the run log, `discover`): never the host's own words."""
+    return "secondary rate limit, backing off until %s" % hhmm(until)
+
+
+def account_key(cfg, env=None):
+    """Who a rate limit is charged to: the gh account, the auth reference, an env token, or gh's own account.
+    Hashed, so the state file never names an account."""
+    kind = (cfg or {}).get("kind")
+    if kind == "github":
+        if github_env_token(env):
+            raw = "github:env"
+        elif cfg.get("auth"):
+            raw = "github:auth:" + json.dumps(cfg["auth"], sort_keys=True)
+        elif cfg.get("account"):
+            raw = "github:account:" + str(cfg["account"]).casefold()
+        else:
+            raw = "github:default"
+    else:
+        raw = "%s:%s:%s" % (kind, (cfg or {}).get("api") or "", (cfg or {}).get("name") or "")
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _paths(state):
+    d = os.path.join(state or os.environ.get("FLEET_STATE") or os.path.expanduser("~/.local/state/fleet"), "pr-sweep")
+    return d, os.path.join(d, "backoff.json"), os.path.join(d, "snapshot-cache.json")
+
+
+def _load(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(path, d):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(d, f, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def backoff_until(e, prev, now):
+    """Retry-After wins, then the quota reset, else BASE doubling per hit in a row (capped). Never under a minute."""
+    if e.retry_after is not None:
+        secs = e.retry_after
+    elif e.reset:
+        secs = e.reset - now.timestamp()
+    else:
+        streak = int((prev or {}).get("streak") or 0) + 1
+        secs = min(BACKOFF_BASE_MIN * 2 ** (streak - 1), BACKOFF_CAP_MIN) * 60
+    return now + datetime.timedelta(seconds=max(60, int(secs)))
+
+
 # ---------------------------------------------------------------- one sweep
 
-def sweep(cfg, env=None, state=None, regex=None):
+def sweep(cfg, env=None, state=None, regex=None, now=None):
     """cfg = the prSweep block: {"hosts": [...], "tickets": [...]}. Returns
-    {"snaps": [...], "evals": [...], "tickets": [...], "errors": [(host, msg)]}. One host's failure never stops the
-    others."""
+    {"snaps", "evals", "tickets", "errors": [(host, msg)], "limited": [{host, until}], "backoff": [{host, until}]}.
+    One host's failure never stops the others.
+
+    Issue #281: a host (or ticket source) whose account is in a rate-limit backoff gets no call at all this pass
+    (`backoff`); one that hits the limit now stops for the pass and starts or extends that account's backoff
+    (`limited`, plus a fixed-text error). Backoff and the snapshot cache persist in $FLEET_STATE/pr-sweep."""
     prl = _prl()
-    out = {"snaps": [], "evals": [], "tickets": [], "errors": []}
+    now = now or _now()
+    _d, bpath, cpath = _paths(state)
+    boff = _load(bpath)
+    cache_in = _load(cpath)
+    cache_out = {}
+    out = {"snaps": [], "evals": [], "tickets": [], "errors": [], "limited": [], "backoff": []}
+    hit_now = set()
+    ok_keys = set()
+
+    def gated(name, k):
+        b = boff.get(k) or {}
+        until = _parse(b.get("until"))
+        if k in hit_now or (until and until > now):
+            out["backoff"].append({"host": name, "until": b.get("until")})
+            return True
+        return False
+
+    def limited(name, k, e):
+        if k not in hit_now:
+            prev = boff.get(k)
+            boff[k] = {"until": _iso(backoff_until(e, prev, now)), "at": _iso(now),
+                       "streak": int((prev or {}).get("streak") or 0) + 1, "kind": "secondary-rate-limit"}
+            hit_now.add(k)
+        out["limited"].append({"host": name, "until": boff[k]["until"]})
+        out["errors"].append((name, limit_text(boff[k]["until"])))
+
+    # github ticket entries that run as the same token as a github PR host ride in that host's one search request
+    fold = {}
+    tix = [t for t in cfg.get("tickets") or [] if isinstance(t, dict)]
+    for i, t in enumerate(tix):
+        if t.get("kind") == "github" and not gated_peek(boff, account_key(t, env), now):
+            try:
+                fold.setdefault(github_token(t, env), []).append(i)
+            except (HostError, subprocess.SubprocessError, OSError):
+                pass  # the ticket loop below reports it
+    folded = {}
     for h in cfg.get("hosts") or []:
         if not isinstance(h, dict):
             continue
         name = host_name(h)
+        k = account_key(h, env)
+        if gated(name, k):
+            continue
         try:
             host = host_for(h, env, state)
             host.sweep_cfg = cfg  # the per-owner mapping and the logins that all mean us (issue #258)
+            if isinstance(host, GithubHost):
+                host.cache = cache_in
+                mine = [i for i in fold.get(host.token, []) if i not in folded]
+                host.want_tickets = bool(mine)
             ids = host.me()
             for key in host.discover(ids):
                 try:
                     s = host.snapshot(key, ids)
+                except HostLimited:
+                    raise
                 except HostError as e:
                     out["errors"].append((name, "%s: %s" % (key, e)))
                     continue
+                if isinstance(host, GithubHost) and key in host.cache:
+                    cache_out[key] = host.cache[key]
                 s = prl.with_acks(s)  # issue #265: a thread the loop acked stays quiet in the sweep too
                 out["snaps"].append(s)
                 ev = prl.evaluate(s, None, regex)
                 ev["host"] = host.kind
                 out["evals"].append(ev)
+            if isinstance(host, GithubHost) and host.want_tickets and host.tickets is not None:
+                for i in mine:
+                    folded[i] = host.tickets
+            ok_keys.add(k)
+        except HostLimited as e:
+            limited(name, k, e)
         except (HostError, subprocess.SubprocessError, OSError, ValueError) as e:
             out["errors"].append((name, str(e) or type(e).__name__))
-    for t in cfg.get("tickets") or []:
-        if not isinstance(t, dict):
-            continue
+    for i, t in enumerate(tix):
         name = t.get("name") or t.get("kind") or "?"
         fn = TICKETS.get(t.get("kind"))
         if not fn:
             out["errors"].append((name, "no ticket kind %r (github, jira)" % t.get("kind")))
             continue
+        k = account_key(t, env)
+        if gated(name, k):
+            continue
         try:
-            out["tickets"].extend(dict(x, source=name) for x in fn(t, env, state))
+            rows = folded[i] if i in folded else fn(t, env, state)
+            out["tickets"].extend(dict(x, source=name) for x in rows)
+            ok_keys.add(k)
+        except HostLimited as e:
+            limited(name, k, e)
         except (HostError, subprocess.SubprocessError, OSError, ValueError) as e:
             out["errors"].append((name, str(e) or type(e).__name__))
+    for k in ok_keys - hit_now:  # a clean pass ends the streak
+        boff.pop(k, None)
+    try:
+        _save(bpath, boff) if (boff or os.path.exists(bpath)) else None
+        # keep the entries of hosts that did not run this pass, so a backoff does not cost their cache
+        keep = {k: v for k, v in cache_in.items() if k not in cache_out and _fresh(v.get("at"), now)
+                and (out["backoff"] or out["limited"])}
+        _save(cpath, dict(keep, **cache_out))
+    except OSError:
+        pass
     return out
+
+
+def gated_peek(boff, k, now):
+    until = _parse((boff.get(k) or {}).get("until"))
+    return bool(until and until > now)

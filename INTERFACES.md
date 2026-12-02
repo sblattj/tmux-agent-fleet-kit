@@ -1581,7 +1581,19 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
 - Accounts (#247): a github entry with neither `account` nor `auth` runs `gh` as is, so gh (or a wrapper) picks the account. With `auth` (wins) or `account`, every `gh` read for that entry (`api user`, the searches, the graphql snapshot, the ticket lookup) runs with `GH_TOKEN` set to that token. A bad account is one host error; the other hosts still report.
 - Per-owner accounts (#258): the github host entries are also the one mapping from a repo owner to an account, for every GitHub read a loop makes outside a sweep entry: `fleet pr-loop snapshot github` (so a lane's own refresh and every wake re-snapshot), the ticket lookup inside it, and a DECIDE call's PR subject read (`gh pr view`, `lib/fleet_stale.py`). The entry for `owner/repo` is the first whose `repos` names it, else the first whose `owners` names the owner (case-insensitive). Its `auth` or `account` token is the `GH_TOKEN` of those reads, and `me` is its `me`, else its `account`, else the viewer of the same graphql call, so access and identity come from one account. Every login the github entries name (`me`, `account`) counts as us in `me.ids`, so a PR by either account reads as ours with the right role; `--me LOGIN` pins `me.ids` to exactly that login. No matching entry or no watch.json: gh picks, as before (the graphql variables are named `owner`/`name`, so a gh wrapper that routes by an `owner=` argument sees it). An explicit `GH_TOKEN` or `GITHUB_TOKEN` in the environment wins over the mapping, as it does in gh. A sweep entry with its own `account`/`auth` keeps its token. `fleet watch check` refuses `owners` that is not a list of owner names or sits on a non-github entry, and a github `repos` that is not a list of owner/repo.
 - Reload (#247): a running `fleet watch run` re-reads watch.json before a pass when its mtime changed and prints `fleet watch: watch.json changed, reloaded (prSweep on|off)`. A changed file that fails to load or validate keeps the old config and prints `... is invalid, keeping the old config: <errors>` once per change.
-- Discovery: GitHub runs three searches (`is:pr is:open author:@me`, `review-requested:@me`, `reviewed-by:@me`).
+- Discovery: GitHub sends one GraphQL request per account per pass (#281) with three aliased searches
+  (`is:pr is:open author:LOGIN`, `review-requested:LOGIN`, `reviewed-by:LOGIN`, LOGIN = the entry's `me`, else its
+  `account`, else `gh api user`), plus `is:issue is:open assignee:LOGIN` when a github ticket entry runs as the same
+  token (give the ticket entry the same `account` to fold it; one that does not still runs its own REST search).
+  Each PR node carries `updatedAt`, the head, the check rollup and the thread states; when that fingerprint matches
+  the cached snapshot in `$FLEET_STATE/pr-sweep/snapshot-cache.json` and the snapshot is under 60 min old, the PR is
+  not read again. `gh api` calls run one at a time, `FLEET_PR_SWEEP_GAP_SEC` apart (default 1).
+- Rate limits (#281): GitHub's secondary-limit (anti-scraping) answer, a 429, or a 403 with `Retry-After` or no quota
+  left stops that host for the pass and starts a backoff for its account: `Retry-After`, else `X-RateLimit-Reset`,
+  else 30, 60, 120 ... minutes for limits in a row (cap 6 h); a clean pass ends the streak. The backoff lives in
+  `$FLEET_STATE/pr-sweep/backoff.json`, keyed by a hash of the account (never the login), so it survives passes and
+  WATCH restarts. Until it ends, every host and ticket entry on that account makes no gh call (not even
+  `gh auth token`); `discover` prints `BACKOFF <host>: no call until HH:MMZ`. Other errors never back off.
   Bitbucket Cloud lists each repo's open PRs with `q=state="OPEN" AND (author.uuid="U" OR reviewers.uuid="U")`, U
   from `GET /user`; `next` links to another origin are refused, so the token stays on the configured host. GitLab
   needs no repo list: `GET /merge_requests?scope=all&state=opened` once with `author_id=U` and once with
@@ -1601,21 +1613,26 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   `OWNED <key> host=<h> as=<role> lane=<lane> next="<action>" <url>` per PR that waits on us but a live lane opened
   (#277; not counted as pending), `QUIET <key> host=<h>
   as=<role> state=<state>` for the rest, one `TASK-CANDIDATE ticket:<ref> <ref> "<title>" <url>` per assigned ticket,
-  `ERROR <host> <why>` per failure, then `OK <n> PRs, <m> pending, <k> tickets, <e> errors; snapshots in <file>
+  `ERROR <host> <why>` per failure (a rate limit: `secondary rate limit, backing off until HH:MMZ`), then `OK <n> PRs, <m> pending, <k> tickets, <e> errors; snapshots in <file>
   (fleet pr-loop sweep <file>)` (with `<o> owned,` after the pending count when any PR is owned). Exit 1 on any error; one host's failure never stops the others.
 - WATCH (`fleet watch run`, step `prSweep`, state `$FLEET_STATE/watch/pr-sweep.json`): when due it runs `discover`
   and sends DECIDE one `PR-SWEEP <n> pending: <key>(as=<role>,host=<host>) ... file=<snapshots>` line for PRs that
   are new or changed (a new role, head or next action), one TASK-CANDIDATE per new ticket, and one `FYI WATCH: pr
-  sweep host <name> failed: <why>` per distinct failure. Owned PRs (#277) are never in the line or its count. Run
+  sweep host <name> failed: <reason>` per host and reason a day, `<reason>` from `sweep_reason`'s fixed set, never the
+  host's text (#281). A rate limit sends one `FYI WATCH: pr sweep host <name>: secondary rate limit, backing off until
+  HH:MMZ` per backoff; a host still backing off sends nothing, and the PRs DECIDE already has from a failed or
+  skipped host stay sent, so they are not news again when it comes back. Owned PRs (#277) are never in the line or its count. Run
   result: `prSweep: {prs, pending, owned, sent, tickets, errors, file, at, hosts, failedHosts: [{host, reasons,
-  count}]}`, `"skipped"` when not due, `"failed"` when the sweep raised
+  count}], backoff: [{host, untilHM}]}`, `"skipped"` when not due, `"failed"` when the sweep raised
   (then `prSweepFailure: {failedAt, reason}`, reason = the exception type). WATCH never sends to ROUTE and never posts.
 - Run output (#261): each pass that sweeps prints, in plain (non `--json`) mode and to the watch log,
   `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`
   (`owned=<n>` before `sent=` when a live lane owns any PR, #277)
   (`hosts` = configured PR hosts, `tickets` = new tickets this pass), then one
   `fleet watch: pr-sweep host <name> failed: <reasons> (<n> error[s])` per failing host or ticket source, `<name>` from
-  watch.json. Reasons come from `sweep_reason`'s fixed set (`http-NNN`, `timeout`, `rate-limited`, `auth`,
+  watch.json, and one `fleet watch: pr-sweep host <name> backing off until HH:MMZ (secondary-rate-limit)` per host
+  skipped for a backoff (#281). Reasons come from `sweep_reason`'s fixed set (`secondary-rate-limit`, `http-NNN`,
+  `timeout`, `rate-limited`, `auth`,
   `refused-redirect`, `bad-config`, `no-identity`, `not-found`, `network`, `error`); the raw error text (which can name
   an owner, an account or echo a token) never reaches this output. A raised sweep prints
   `fleet watch: pr-sweep <UTC> failed: <ExceptionType>`. Not due: no line.

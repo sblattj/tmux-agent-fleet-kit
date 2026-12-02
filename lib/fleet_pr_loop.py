@@ -748,8 +748,12 @@ commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}}"""
 def _gh(args, token=None):
     r = _run(["gh"] + args, timeout=120, **({"env": dict(os.environ, GH_TOKEN=token)} if token else {}))
     if r.returncode != 0:
+        full = "%s\n%s" % (r.stderr or "", r.stdout or "")
+        if _hosts().LIMIT_RE.search(full):  # issue #281: GitHub's long limit message puts its name at the head
+            raise RuntimeError("gh %s: secondary rate limit (wait before the next GitHub read)" % " ".join(args[:2]))
         raise RuntimeError("gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or r.stdout.strip())[-300:]))
     return r.stdout
+
 
 
 def _login(o):
@@ -761,12 +765,14 @@ def _bot_author(o):
     return isinstance(o, dict) and o.get("__typename") == "Bot"
 
 
-def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False):
+def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False, gh=None):
     """One GitHub snapshot. Issue #258: with no explicit token, CFG (a prSweep block) maps the repo's owner to the
     account every read runs as (fleet_pr_hosts.github_auth_for_repo); `me` is the given one, else that entry's, else
     the viewer of the same graphql call, so identity and access always come from one account. Every login the
     github entries name counts as us too, unless PIN_ME (`--me`): then ids is exactly [me]. The graphql variables
-    are named owner/name so an argv-routing gh wrapper sees the owner."""
+    are named owner/name so an argv-routing gh wrapper sees the owner. GH = the gh runner (the sweep passes its
+    rate-limit-aware one, issue #281); default _gh."""
+    run = gh or _gh
     repo, n = parse_key(key)
     owner, name = repo.split("/", 1)
     H = _hosts()
@@ -774,13 +780,13 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     if token is None and cfg:
         token, mapped_me = H.github_auth_for_repo(cfg, repo)
         me = me or mapped_me
-    d = json.loads(_gh(["api", "graphql", "-f", "query=" + GQL, "-f", "owner=" + owner, "-f", "name=" + name,
+    d = json.loads(run(["api", "graphql", "-f", "query=" + GQL, "-f", "owner=" + owner, "-f", "name=" + name,
                         "-F", "n=%d" % n], token=token))
     p = ((d.get("data") or {}).get("repository") or {}).get("pullRequest")
     if not p:
         raise RuntimeError("gh api graphql: no pull request %s" % key)
     if not me:
-        me = _login((d.get("data") or {}).get("viewer")) or _gh(["api", "user", "--jq", ".login"],
+        me = _login((d.get("data") or {}).get("viewer")) or run(["api", "user", "--jq", ".login"],
                                                                  token=token).strip()
     me_ids = [me] + ([] if pinned else [x for x in H.github_logins(cfg) if x.casefold() != me.casefold()])
     ids = {x.casefold() for x in me_ids}
@@ -843,7 +849,7 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     tid = ticket_id(snap, regex)
     if tid and tid.startswith("#"):
         try:
-            iss = json.loads(_gh(["api", "repos/%s/issues/%s" % (repo, tid[1:])], token=token))
+            iss = json.loads(run(["api", "repos/%s/issues/%s" % (repo, tid[1:])], token=token))
             snap["ticket"] = {"id": tid, "assignee": [_login(a) for a in iss.get("assignees") or []]}
         except (RuntimeError, ValueError):
             pass
@@ -1114,7 +1120,7 @@ def discover(cfg, out_path=None, regex=None, env=None, keep=20):
             ev["owner"] = owner_lane(ev)  # issue #277: decided now, never baked into the snapshot file
             (owned if ev["owner"] else pending).append(ev)
     return {"file": path, "evals": res["evals"], "pending": pending, "owned": owned, "tickets": res["tickets"],
-            "errors": res["errors"]}
+            "errors": res["errors"], "limited": res.get("limited") or [], "backoff": res.get("backoff") or []}
 
 
 def cmd_discover(a):
@@ -1142,6 +1148,8 @@ def cmd_discover(a):
             print(H.task_candidate(t))
         for h, m in r["errors"]:
             print("ERROR %s: %s" % (h, m))
+        for b in r["backoff"]:  # issue #281: an account in a rate-limit backoff got no call this pass
+            print("BACKOFF %s: no call until %s" % (b["host"], H.hhmm(b["until"])))
         owned = (" %d owned," % len(r["owned"])) if r["owned"] else ""
         print("OK %d PRs, %d pending,%s %d tickets, %d errors; snapshots in %s (fleet pr-loop sweep %s)" % (
             len(r["evals"]), len(r["pending"]), owned, len(r["tickets"]), len(r["errors"]), r["file"], r["file"]))

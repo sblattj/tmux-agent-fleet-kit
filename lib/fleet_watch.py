@@ -227,6 +227,8 @@ def sweep_reason(msg):
     ever printed: only the class it falls in."""
     m = str(msg or "")
     low = m.lower()
+    if "secondary rate limit" in low or "abuse detection" in low or "scraping github" in low:
+        return "secondary-rate-limit"  # issue #281: before the HTTP code, which it also carries (a 403)
     code = re.search(r"\bHTTP (\d{3})\b", m)
     if code:
         return "http-%s" % code.group(1)
@@ -265,6 +267,8 @@ def sweep_lines(ps):
     for h in ps.get("failedHosts") or []:
         out.append("pr-sweep host %s failed: %s (%d error%s)"
                    % (h["host"], ",".join(h["reasons"]), h["count"], "" if h["count"] == 1 else "s"))
+    for b in ps.get("backoff") or []:  # issue #281: skipped, no call made: the account is in a rate-limit backoff
+        out.append("pr-sweep host %s backing off until %s (secondary-rate-limit)" % (b["host"], b["untilHM"]))
     return out
 
 
@@ -958,11 +962,34 @@ class Engine:
         if new_t:
             hosts = _load("fleet_pr_hosts")
             _send(desk, "\n".join(hosts.task_candidate(t) for t in new_t))
-        for h, m in r["errors"]:
-            k = hashlib.sha256(("%s|%s" % (h, m)).encode()).hexdigest()[:16]
+        # Issue #281: DECIDE gets the host and a fixed error class, never the host's raw text (it can carry an owner,
+        # an account or GitHub's whole terms-of-service paragraph). A rate limit says until when we back off, once
+        # per backoff; any other class once a day per host.
+        hosts_mod = _load("fleet_pr_hosts")
+        lim = {}
+        for x in r.get("limited") or []:
+            lim.setdefault(x["host"], x["until"])
+        for h, until in lim.items():
+            k = hashlib.sha256(("%s|limit|%s" % (h, until)).encode()).hexdigest()[:16]
             if k not in errs:
-                _send(desk, "FYI WATCH: pr sweep host %s failed: %s" % (h, m[:200]))
+                _send(desk, "FYI WATCH: pr sweep host %s: %s" % (h, hosts_mod.limit_text(until)))
                 errs[k] = iso(now)
+        for h, m in r["errors"]:
+            if h in lim:
+                continue
+            reason = sweep_reason(m)
+            k = hashlib.sha256(("%s|%s" % (h, reason)).encode()).hexdigest()[:16]
+            last = parse_iso(errs.get(k))
+            if not last or now - last >= datetime.timedelta(hours=24):
+                _send(desk, "FYI WATCH: pr sweep host %s failed: %s" % (h, reason))
+                errs[k] = iso(now)
+        if r["errors"] or r.get("backoff"):
+            # a host that failed or was skipped this pass keeps what DECIDE already has, so its PRs are not news again
+            # when it comes back
+            seen = {ev["key"] for ev in r["evals"]}
+            for k, fp in sent.items():
+                if k not in seen:
+                    live.setdefault(k, fp)
         st.update({"nextAt": iso(now + datetime.timedelta(minutes=every)), "lastAt": iso(now), "file": r["file"],
                    "sent": live, "tickets": dict(tickets, **{t["ref"]: iso(now) for t in new_t}), "errors": errs})
         _write_json(path, st)
@@ -970,7 +997,9 @@ class Engine:
                              "owned": len(r.get("owned") or []),
                              "tickets": len(new_t), "errors": len(r["errors"]), "file": r["file"], "at": iso(now),
                              "hosts": sum(1 for h in ps.get("hosts") or [] if isinstance(h, dict)),
-                             "failedHosts": _failed_hosts(r["errors"])}
+                             "failedHosts": _failed_hosts(r["errors"]),
+                             "backoff": [{"host": re.sub(r"\s+", "-", str(b["host"])), "untilHM": hosts_mod.hhmm(b["until"])}
+                                         for b in r.get("backoff") or []]}
         for line in sweep_lines(result["prSweep"]):
             wlog(self.state, line, now)
 

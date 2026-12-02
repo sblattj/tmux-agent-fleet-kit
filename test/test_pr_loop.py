@@ -762,6 +762,18 @@ elif a[:1] == ["api"] and "search/issues" in a:  # the PRs this account authored
              for k, p in sorted(c["prs"].items()) if p["author"]["login"] == login and can(k.split("#")[0])
              and "author:@me" in " ".join(a)]
     print(json.dumps({"items": items}))
+elif a[:2] == ["api", "graphql"] and any(x.startswith("query=") and "search(" in x for x in a):
+    # issue #281: the sweep's one search request per account; only `author:LOGIN` finds anything here
+    data = {}
+    for i, x in enumerate(a):
+        if x == "-f" and i + 1 < len(a) and x != a[-1] and a[i + 1][:1] == "q" and not a[i + 1].startswith("query="):
+            k, v = a[i + 1].split("=", 1)
+            who = v.rsplit(":", 1)[1] if "author:" in v else None
+            data[k] = {"nodes": [{"number": int(key.split("#")[1]), "repository": {"nameWithOwner": key.split("#")[0]},
+                                  "updatedAt": "2026-11-30T00:00:00Z", "headRefOid": p["headRefOid"]}
+                                 for key, p in sorted(c["prs"].items())
+                                 if who and p["author"]["login"] == who and can(key.split("#")[0])]}
+    print(json.dumps({"data": data}))
 elif a[:2] == ["api", "graphql"]:
     f = {}
     for i, x in enumerate(a):
@@ -922,8 +934,11 @@ class TestPerOwnerAccounts(StateCase):
         with open(out) as f:
             snaps = {s["pr"]["key"]: s for s in map(json.loads, f)}
         self.assertEqual(sorted(snaps), ["acme-two/open-thing#3", "acme-two/widget#7"])
-        gql = [c for c in self.calls() if c["argv"][:2] == ["api", "graphql"]]
+        gql = [c for c in self.calls() if c["argv"][:2] == ["api", "graphql"]
+               and not any(x.startswith("query=") and "search(" in x for x in c["argv"])]  # the PR snapshot reads
         self.assertEqual({c["tok"] for c in gql}, {"tok-two"})
+        searches = [c for c in self.calls() if c["argv"][:2] == ["api", "graphql"] and c not in gql]
+        self.assertEqual(sorted(c["tok"] for c in searches), ["tok-one", "tok-two"])  # issue #281: one per account
         for k, s in snaps.items():
             self.assertEqual(sorted(x.casefold() for x in s["me"]["ids"]), ["acme-one-dev", "acme-two-dev"], k)
             self.assertEqual(P.evaluate(s)["as"], "author", k)

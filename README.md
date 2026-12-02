@@ -509,8 +509,14 @@ subject read of that owner's PRs then runs as that account, and a PR by any list
   its first sweep without reading state files (issue #261):
   `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`, plus
   `fleet watch: pr-sweep host <name> failed: <reason> (<n> errors)` per failing host. The reason is a fixed word
-  (`auth`, `http-404`, `timeout`, `network`, `rate-limited`, `not-found`, `bad-config`, `no-identity`, `error`), never
-  the host's error text, so no token, account or repo owner reaches the output. A pass that is not due prints nothing.
+  (`auth`, `http-404`, `timeout`, `network`, `rate-limited`, `secondary-rate-limit`, `not-found`, `bad-config`,
+  `no-identity`, `error`), never the host's error text, so no token, account or repo owner reaches the output. A pass
+  that is not due prints nothing.
+  GitHub costs one GraphQL request per account per pass (issue #281): the three PR searches and the account's issue
+  search ride in it (give a github ticket entry the same `account` as its host to fold it), and an unchanged PR is
+  not re-read for up to an hour. If GitHub answers with its secondary rate limit (the "scraping" message) or a 429,
+  that account backs off (Retry-After, else 30, 60, 120 ... min) and makes no call at all until then; DECIDE gets one
+  `FYI WATCH: pr sweep host <name>: secondary rate limit, backing off until HH:MMZ`.
 
 ```json
 "prSweep": {"everyMin": 15,

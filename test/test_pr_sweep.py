@@ -83,6 +83,33 @@ GL = {
 BB.update(GL)
 
 
+# Issue #281: the sweep's one GraphQL search request per account, answered from the same search-*.json files the
+# REST searches read. A PR node's updatedAt is a hash of gql.json, so any change to the PR re-reads its snapshot.
+GQL_SEARCH = r'''import hashlib, json, os, re, sys
+S = os.environ["FLEET_STATE"]
+a = sys.argv[1:]
+stamp = hashlib.sha256(open(os.path.join(S, "gql.json"), "rb").read()).hexdigest()[:12]
+head = json.load(open(os.path.join(S, "gql.json")))["data"]["repository"]["pullRequest"].get("headRefOid")
+data = {}
+for i, x in enumerate(a):
+    if x == "-f" and i + 1 < len(a) and re.match(r"q[a-z]=", a[i + 1]):
+        k, v = a[i + 1].split("=", 1)
+        role = re.search(r"(review-requested|reviewed-by|author|assignee):", v).group(1)
+        items = json.load(open(os.path.join(S, "search-%s.json" % role))).get("items") or []
+        nodes = []
+        for it in items:
+            repo = re.search(r"/repos/([^/]+/[^/]+)$", it["repository_url"]).group(1)
+            n = {"number": it["number"], "repository": {"nameWithOwner": repo}}
+            if role == "assignee":
+                n.update(title=it.get("title"), url=it.get("html_url"), updatedAt=it.get("updated_at"))
+            else:
+                n.update(updatedAt=stamp, headRefOid=head)
+            nodes.append(n)
+        data[k] = {"nodes": nodes}
+print(json.dumps({"data": data}))
+'''
+
+
 def read(path):
     with open(path) as f:
         return f.read()
@@ -142,8 +169,9 @@ class SweepCase(unittest.TestCase):
             'printf "%s\\n" "$*" >> "$FLEET_STATE/gh.log"',
             'a="$*"; printf "tok=%s|%s\\n" "${GH_TOKEN:-}" "${a//$\'\\n\'/ }" >> "$FLEET_STATE/gh-tok.log"',
             'case "$*" in',
-            '  "auth token --user work-example") echo tok-from-account ;;',
+            '  "auth token --user work-example"|"auth token --user %s") echo tok-from-account ;;' % ME_GH,
             '  *"api user"*) echo %s ;;' % ME_GH,
+            '  *"api graphql"*"search(query"*) python3 "$FLEET_STATE/gql-search.py" "$@" ;;',
             '  *"api graphql"*) cat "$FLEET_STATE/gql.json" ;;',
             '  *"review-requested:@me"*) cat "$FLEET_STATE/search-review-requested.json" ;;',
             '  *"author:@me"*) cat "$FLEET_STATE/search-author.json" ;;',
@@ -151,6 +179,8 @@ class SweepCase(unittest.TestCase):
             '  *"assignee:@me"*) cat "$FLEET_STATE/search-assignee.json" ;;',
             '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;',
             "esac", ""]))
+        with open(os.path.join(self.state, "gql-search.py"), "w") as f:
+            f.write(GQL_SEARCH)
         _BB.seen = []
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BB)
         self.thread = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.1})
@@ -168,7 +198,7 @@ class SweepCase(unittest.TestCase):
         for k in ("GH_TOKEN", "FLEET_ROLE", "FLEET_BIN", "FLEET_NAME", "FLEET_DECIDE", "FLEET_ROUTE", "FLEET_LEARN", "TMUX"):
             e.pop(k, None)
         e.update({"FLEET_STATE": self.state, "PATH": self.bin + os.pathsep + os.environ.get("PATH", ""),
-                  "BB_TEST_TOKEN": "tok-example"})
+                  "BB_TEST_TOKEN": "tok-example", "FLEET_PR_SWEEP_GAP_SEC": "0"})
         e.update(kw)
         return e
 
@@ -270,7 +300,9 @@ class TestWatchSweep(SweepCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         decide = self.texts("DECIDE")
         self.assertIn("acme/widget#12(as=reviewer,host=github)", decide)
-        self.assertIn("FYI WATCH: pr sweep host bb failed: ws/missing#1", decide)
+        # issue #281: DECIDE gets the host and the error class, never the host's own text
+        self.assertRegex(decide, r"FYI WATCH: pr sweep host bb failed: [a-z0-9-]+(\n|$)")
+        self.assertNotIn("ws/missing", decide)
         self.assertNotIn("tok-example", decide)
 
     def test_no_prsweep_block_means_no_sweep(self):
@@ -345,9 +377,17 @@ class TestSweepRunLine(SweepCase):
                 {"kind": "bitbucket", "name": "bb", "api": self.api, "repos": ["ws/missing"],
                  "auth": {"type": "basic", "user": "human-example", "token": "env:BB_TEST_TOKEN"}}], tickets=[]))
             text = self.run_loop()
+            # control: the raw error text exists (discover still prints it in the terminal), so the leak checks on
+            # the run log and DECIDE below could fail
+            cfg = os.path.join(self.state, "ps-control.json")
+            with open(cfg, "w") as f:
+                json.dump(json.load(open(os.path.join(self.state, "watch.json")))["prSweep"], f)
+            raw = subprocess.run([FLEET, "pr-loop", "discover", "--config", cfg], env=self.env(),
+                                 capture_output=True, text=True, timeout=60).stdout
         finally:
             BB.pop("/2.0/repositories/ws/missing/pullrequests", None)
             BB.pop("/2.0/repositories/ws/missing/pullrequests/1", None)
+        self.assertIn("ws/missing#1", raw)
         print("\nloop output, error pass:\n" + text)
         lines = self.sweep_lines(text)
         self.assertEqual(len(lines), 3, text)
@@ -357,8 +397,10 @@ class TestSweepRunLine(SweepCase):
         for leak in ("missing-example", "human-example", "ws/", "acme", "tok-example", "tok-from-account"):
             self.assertNotIn(leak, text)
             self.assertNotIn(leak, read(os.path.join(self.state, "watch", "watch.log")))
-        # control: the raw error text exists (it still goes to DECIDE), so the checks above could fail
-        self.assertIn("ws/missing#1", self.texts("DECIDE"))
+        decide = self.texts("DECIDE")
+        for leak in ("missing-example", "ws/missing", "tok-example"):  # issue #281: no raw host text in DECIDE
+            self.assertNotIn(leak, decide)
+        self.assertIn("FYI WATCH: pr sweep host nope failed: auth", decide)
 
     def test_json_mode_stays_one_json_document(self):
         self.write_watch(self.sweep_cfg())
@@ -531,13 +573,17 @@ class TestGithubAccount(SweepCase):
                               capture_output=True, text=True, timeout=60)
 
     def test_account_entry_runs_every_gh_read_with_that_accounts_token(self):
-        r = self.discover({"hosts": [{"kind": "github", "name": "work", "account": "work-example"}],
-                           "tickets": [{"kind": "github", "name": "work-issues", "account": "work-example"}]})
+        # `account` is a gh login (gh auth token --user LOGIN), so it is also who "me" is: no `api user` read
+        r = self.discover({"hosts": [{"kind": "github", "name": "work", "account": ME_GH}],
+                           "tickets": [{"kind": "github", "name": "work-issues", "account": ME_GH}]})
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("PENDING acme/widget#12 host=github as=reviewer", r.stdout)
+        self.assertIn("TASK-CANDIDATE ticket:acme/widget#40", r.stdout)
         reads = [(t, c) for t, c in self.tok_lines() if not c.startswith("auth token")]
         self.assertTrue(any("api graphql" in c for _, c in reads), reads)
-        self.assertTrue(any("assignee:@me" in c for _, c in reads), reads)
+        # issue #281: the ticket search rides in the host's one GraphQL search request
+        self.assertTrue(any("assignee:" + ME_GH in c for _, c in reads), reads)
+        self.assertFalse(any("api user" in c or "search/issues" in c for _, c in reads), reads)
         self.assertEqual({t for t, _ in reads}, {"tok=tok-from-account"}, reads)
 
     def test_auth_reference_wins_and_no_account_means_ghs_own(self):
