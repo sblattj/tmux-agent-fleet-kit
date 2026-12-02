@@ -267,12 +267,15 @@ fleet decisions retry <id> | snooze <id> [minutes] | state [--json] | find "<tex
 fleet decisions ask "<q>" [--options a,b] [--allow ...] [--wait] [--timeout 30m] [--new]   exit 0 picked, 1 refused/own/changes, 2 no answer
 fleet decisions refresh [--json] | refresh choose <id> A|B | refresh confirm <id>   confirm needs a prior "choose B"
 fleet decisions ll [--json] [--width N]   read-only, any role (#141): open calls (latest row per id, status open) oldest
-                                         first; columns id | age | asker | question | options | rec | tradeoff. age = age,
-                                         STALE, "ttl Xh", "refr <ago>"|"not refr" (#140); options keep the asker's letters,
-                                         "(rec)" where it sits; rec = letter or "no rec"; tradeoff = the option's downside or
-                                         "downside: not given". Width: --width, else $COLUMNS, else the terminal; no line is
-                                         longer. Empty: "No open calls.". --json: {"calls":[{id, at, asker, question,
-                                         options[{letter,text,rec,downside,tradeoff}], rec, age, ageText, openedAt,
+                                         first, one block each, blank line between (#283). Header: id, age, STALE, "ttl Xh",
+                                         "refreshed <ago> ago"|"not refreshed" (#140), "rec <letter>"|"no rec", "by <asker>",
+                                         source tag; header parts wrap between parts, a name is never split. Then the full
+                                         question (word-wrapped, never cut), then "  <letter>: <text>" per option with
+                                         "(rec)" where it sits and, only when the asker gave one, an indented
+                                         "downside: <text>" under it. No "|" separators. Width: --width, else $COLUMNS, else
+                                         the terminal, else the tmux pane, else 100; no line is longer except a name wider
+                                         than the width. Empty: "No open calls.". --json: {"calls":[{id, at, asker, question,
+                                         options[{letter,text,rec,downside,tradeoff (downside or null)}], rec, age, ageText, openedAt,
                                          refreshedAt, refreshedAgo, ttl, stale, dueAt, subject}], "closedOnDesk":[ids]}.
                                          A row open in the store but closed in the desk goal file (a doctor "ghost") is
                                          left out and named in the footer. No tty: width from the tmux pane, else 100.

@@ -1,13 +1,18 @@
-"""`fleet decisions ll` (issue #141): every open call in one table, so the human can answer several in one line.
+"""`fleet decisions ll` (issue #141, reshaped by #283): every open call, so the human can answer several in one line.
 
-One row per open decisions.jsonl call, oldest first:
-  id | age | asker | question | options | rec | tradeoff
-- asker: the lane that asked, then the call's source tag on its own line ("from probe", "from listen"; Q385).
-- age: how long ago it was asked, STALE past its TTL, the TTL, and the last refresh (issue #140).
-- options: the asker's letters, `(rec)` where the rec sits; rec: its letter, or `no rec`.
-- tradeoff: each option's downside on the option's own line; `downside: not given` when the asker gave none.
-The table fits the width (--width, else $COLUMNS, else the terminal): cells wrap, no line is longer.
-`--json` prints {"calls": [...], "closedOnDesk": [...]} with the same fields, for scripts and the desk.
+One block per open decisions.jsonl call, oldest first, blank line between blocks:
+  Q901  5h  STALE  ttl 2h  not refreshed  rec a  by <asker>  from probe
+    <the full question, word-wrapped, never cut>
+    a: <option text> (rec)
+         downside: <that option's downside, wrapped under it>
+    b: <option text>
+- header: id, age, STALE past its TTL, the TTL, the last refresh (issue #140), the rec letter or `no rec`, the asker
+  and the call's source tag ("from probe", "from listen"; Q385). Header parts wrap between parts, never inside a name.
+- options: the asker's letters, `(rec)` where the rec sits; a downside line only when the asker gave one.
+- No column grid and no "|" separator, so a "|" in the asker's text cannot break the layout.
+Width: --width, else $COLUMNS, else the terminal, else the tmux pane, else 100; no line is longer (a single word longer
+than the width is the one exception for a name, which is never split; other long words are hard-broken).
+`--json` prints {"calls": [...], "closedOnDesk": [...]}; each option's `tradeoff` is its downside or null.
 A call whose store row is open but the desk goal file closed (a doctor "ghost") is left out and named in the footer.
 """
 import json
@@ -24,10 +29,8 @@ if HERE not in sys.path:
 import fleet_mesh as mesh  # noqa: E402
 import fleet_stale as stale  # noqa: E402
 
-NOT_GIVEN = "downside: not given"
-HEAD = ("id", "age", "asker", "question", "options", "rec", "tradeoff")
-SEP = " | "
-QUESTION_LINES = 5  # a long question is cut at this or the row height, with "..."
+INDENT = "  "  # question and option lines
+DOWN_INDENT = INDENT + "   "  # a downside sits under its option's text
 
 
 def open_rows():
@@ -67,7 +70,7 @@ def call_entry(row):
     rec = next((o["letter"] for o in opts if o["rec"]), None)
     return {"id": row.get("id"), "at": row.get("at"), "asker": row.get("from"), "sourceTag": mesh.source_tag(row),
             "question": re.sub(r"\s+", " ", question).strip(),
-            "options": [dict(o, tradeoff=o.get("downside") or NOT_GIVEN) for o in opts], "rec": rec,
+            "options": [dict(o, tradeoff=o.get("downside") or None) for o in opts], "rec": rec,
             "age": info["age"], "ageText": info["text"], "openedAt": info["openedAt"],
             "refreshedAt": info["refreshedAt"], "refreshedAgo": info["refreshedAgo"], "ttl": info["ttl"],
             "stale": info["stale"], "dueAt": info["dueAt"], "subject": mesh.subject_text(row.get("subject")) or None}
@@ -88,59 +91,57 @@ def calls():
     return [call_entry(r) for r in open_rows() if r.get("id") not in hide], sorted(hide)
 
 
-def _wrap(text, width):
-    return textwrap.wrap(str(text or ""), width=max(1, width), break_long_words=True, break_on_hyphens=True) or [""]
+def _wrap(text, width, indent="", sub=None):
+    """Word-wrap to `width` columns including the indent. Words split only when one alone is wider than the line."""
+    sub = indent if sub is None else sub
+    return textwrap.wrap(str(text or ""), width=max(len(sub) + 1, width), initial_indent=indent, subsequent_indent=sub,
+                         break_long_words=True, break_on_hyphens=False) or [indent.rstrip()]
 
 
-def _widths(entries, width):
-    """Column widths that sum (with separators) to at most `width`; the three text columns share what is left."""
-    idw = max([len(HEAD[0])] + [len(str(e["id"])) for e in entries])
-    agew = 8  # "not refr", "refr 10m", "ttl 24h", "STALE"
-    askw = max(len(HEAD[2]), min(max([len(str(e["asker"] or "?")) for e in entries]
-                                     + [len(e.get("sourceTag") or "") for e in entries] or [5]), 14, max(8, width // 10)))
-    recw = 6  # "no rec"
-    left = width - len(SEP) * (len(HEAD) - 1) - idw - agew - askw - recw
-    q = max(6, left * 4 // 11)
-    o = max(6, (left - q) // 2)
-    t = max(6, left - q - o)
-    return [idw, agew, askw, q, o, recw, t]
+def _parts_wrap(parts, width, sep="  ", sub=INDENT):
+    """Greedy-fill whole parts onto lines; a part (e.g. `by <asker>`) is never split, even when wider than the line."""
+    lines, cur = [], ""
+    for p in parts:
+        if not cur:
+            cur = (sub if lines else "") + p
+        elif len(cur) + len(sep) + len(p) <= width:
+            cur += sep + p
+        else:
+            lines.append(cur)
+            cur = sub + p
+    return lines + ([cur] if cur else [])
 
 
-def _age_cell(e):
-    lines = [e["age"] or "?"]
+def _header(e, width):
+    parts = [str(e["id"]), e["age"] or "?"]
     if e["stale"]:
-        lines.append("STALE")
-    lines.append("ttl " + e["ttl"])
-    lines.append(("refr " + e["refreshedAgo"]) if e["refreshedAt"] else "not refr")
-    return lines
+        parts.append("STALE")
+    parts.append("ttl " + e["ttl"])
+    parts.append(("refreshed " + e["refreshedAgo"] + " ago") if e["refreshedAt"] else "not refreshed")
+    parts.append(("rec " + e["rec"]) if e["rec"] else "no rec")
+    parts.append("by " + str(e["asker"] or "?"))
+    if e.get("sourceTag"):
+        parts.append(e["sourceTag"])
+    return _parts_wrap(parts, width)
 
 
-def _row_lines(e, w):
-    olines, tlines = [], []
+def _option_text(o):
+    """The option as the human reads it: a trailing "|" left over from an inline split is dropped (display only)."""
+    text = re.sub(r"(\s*\|)+\s*$", "", o["text"] or "").strip()
+    mark = " (rec)" if o["rec"] and not REC_WORDS.search(text) else ""
+    return text + mark
+
+
+def _block(e, width):
+    out = _header(e, width)
+    out += _wrap(e["question"], width, INDENT)
+    if not e["options"]:
+        out += _wrap("(no options: answer in your own words)", width, INDENT)
     for o in e["options"]:
-        mark = " (rec)" if o["rec"] and not REC_WORDS.search(o["text"] or "") else ""
-        a = _wrap("%s: %s%s" % (o["letter"], o["text"], mark), w[4])
-        b = _wrap(o["tradeoff"], w[6])
-        h = max(len(a), len(b))
-        olines += a + [""] * (h - len(a))
-        tlines += b + [""] * (h - len(b))
-    qlines = _wrap(e["question"], w[3])
-    cap = max(QUESTION_LINES, len(olines), len(tlines))  # the question may use the row's height, then is cut
-    if len(qlines) > cap:
-        qlines = qlines[:cap]
-        qlines[-1] = qlines[-1][:max(0, w[3] - 3)].rstrip() + "..."
-    asker = _wrap(e["asker"] or "?", w[2]) + (_wrap(e["sourceTag"], w[2]) if e.get("sourceTag") else [])
-    cells = [_wrap(e["id"], w[0]), _age_cell(e), asker, qlines,
-             olines or ["(no options)"], [e["rec"] or "no rec"], tlines or [""]]
-    return _grid(cells, w)
-
-
-def _grid(cells, w):
-    h = max(len(c) for c in cells)
-    out = []
-    for i in range(h):
-        line = SEP.join((c[i] if i < len(c) else "").ljust(w[j]) for j, c in enumerate(cells))
-        out.append(re.sub(r"(\s*\|)+\s*$", "", line).rstrip())  # no trailing empty cells
+        lead = "%s%s: " % (INDENT, o["letter"])
+        out += _wrap(_option_text(o), width, lead, " " * len(lead) if len(lead) < len(DOWN_INDENT) else DOWN_INDENT)
+        if o.get("tradeoff"):
+            out += _wrap("downside: " + o["tradeoff"], width, DOWN_INDENT, DOWN_INDENT + "  ")
     return out
 
 
@@ -148,22 +149,20 @@ def render(entries, width, hidden=()):
     tail = ("%d more open in the store but already closed on the desk, left out (%s): fleet decisions doctor --apply"
             % (len(hidden), " ".join(hidden))) if hidden else ""
     if not entries:
-        return "\n".join(textwrap.wrap("No open calls." + (" " + tail if tail else ""), width))
-    w = _widths(entries, width)
-    rule = "-+-".join("-" * x for x in w)
-    out = _grid([[h] for h in HEAD], w) + [rule]
+        return "\n".join(_wrap("No open calls." + (" " + tail if tail else ""), width))
+    out = []
     for e in entries:
-        out += _row_lines(e, w) + [rule]
+        out += _block(e, width) + [""]
     stale_n = sum(1 for e in entries if e["stale"])
     eg = " ".join(re.sub(r"^[Qq]", "", str(e["id"])) + (e["rec"] or (e["options"] or [{"letter": "a"}])[0]["letter"])
                   for e in entries[:2])
-    out.append("%d open call%s, oldest first%s. Answer several in one line: %s."
-               % (len(entries), "" if len(entries) == 1 else "s",
-                  ("; %d STALE (past its TTL: its asker refreshes it before an irreversible pick)" % stale_n)
-                  if stale_n else "", eg))
+    out += _wrap("%d open call%s, oldest first%s. Answer several in one line: %s."
+                 % (len(entries), "" if len(entries) == 1 else "s",
+                    ("; %d STALE (past its TTL: its asker refreshes it before an irreversible pick)" % stale_n)
+                    if stale_n else "", eg), width)
     if tail:
-        out.append(tail)
-    return "\n".join(textwrap.fill(ln, width) if len(ln) > width else ln for ln in out)
+        out += _wrap(tail, width)
+    return "\n".join(out)
 
 
 def term_width():

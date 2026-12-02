@@ -13,8 +13,9 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   new rev of an open call (old text kept, same topic)
   fleet decisions snooze <id> [minutes]                           hide a call for N minutes (default 30)
   fleet decisions state [--json]                                  open cards and the Called list
-  fleet decisions ll [--json] [--width N]                         every open call in one table: age (STALE, ttl,
-                                                                  last refresh), options, rec, tradeoffs (#141)
+  fleet decisions ll [--json] [--width N]                         every open call, one block each, fit to the width:
+                                                                  age (STALE, ttl, last refresh), rec, asker, the
+                                                                  full question, options with their downsides (#141)
   fleet decisions refresh-call <id> [--note N] [--ttl D]          the asker: the call still holds (decision_refresh,
                                                                   #140); restarts its TTL, re-pins its subject
   fleet decisions ask "<q>" [--options a,b] [--allow pick,own] [--wait] [--timeout 30m] [--new]
@@ -2224,7 +2225,7 @@ def main(argv):
             res = retry(rest[0])
             print("%s %s: %s" % (res["id"], res["status"], json.dumps(res["delivery"])))
             return 0
-        if cmd == "ll":  # issue #141: every open call in one table (read-only, any role)
+        if cmd == "ll":  # issue #141/#283: every open call, one block each (read-only, any role)
             import fleet_calls_table
             return fleet_calls_table.main(rest)
         if cmd == "refresh-call":  # issue #140: decision_refresh from a shell (a lane started before the tool existed)

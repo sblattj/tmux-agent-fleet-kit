@@ -82,11 +82,18 @@ class TestCallSource(TP.Base):
     def ll_block(self, out, cid):
         lines = out.splitlines()
         start = [i for i, ln in enumerate(lines) if ln.startswith(cid + " ")][0]
-        end = next((i for i in range(start + 1, len(lines)) if set(lines[i]) <= set("-+")), len(lines))
+        end = next((i for i in range(start + 1, len(lines)) if not lines[i].strip()), len(lines))
         return lines[start:end]
 
     def asker_cell(self, out, cid):
-        return " ".join(ln.split(" | ")[2].strip() for ln in self.ll_block(out, cid) if ln.count(" | ") >= 2).strip()
+        """What follows `by ` in a call's header: the asker, then its source tag (issue #283 block layout)."""
+        head = []
+        for ln in self.ll_block(out, cid):
+            head.append(ln.strip())
+            if "by " in ln:
+                break
+        joined = "  ".join(head)
+        return joined[joined.index("by ") + 3:].strip()
 
     def test_ll(self):
         entries, _ = fleet_calls_table.calls()
