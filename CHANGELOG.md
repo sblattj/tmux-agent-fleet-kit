@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.49.3 (2026-12-01)
+
+### Fixed
+
+- `fleet decisions desk amend` (`desk.sh amend`) now appends a row to `$FLEET_STATE/decisions-log.jsonl`. Before, the amend went only into the desk goal file, so ROUTE (which reads only the log) never saw it. The row has the answer row's fields plus `amend: true`. Readers keep the last row per id, so `verbatim` is the whole amended answer (`<answer> | amended: <addendum>`) and `amended` holds the human's added words. `by`, `kind` and `via` carry over from the answer row, so WATCH's check that the human gave the answer and the Called list's answer kind keep working. Relay targets default to the answer row's, or pass them as for `answer`. Readers checked: `fleet decisions` (Called list, "answered before"), the ROUTE board, LEARN sync (supersedes its item once) and WATCH; `fleet decisions ll` does not read the log. No desk needs a restart: `fleet decisions desk` runs desk.sh from the kit checkout, so the fix takes effect once that checkout is updated. (#207)
+
 ## v0.49.2 (2026-12-01)
 
 ### Fixed
