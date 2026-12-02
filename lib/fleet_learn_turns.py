@@ -28,9 +28,10 @@ if HERE not in sys.path:
 
 MAX_TEXT = 4000
 # Pane text the kit (or a peer) types, never the human: mesh pointers, decision relays and refreshes, DECIDE answer
-# copies, restart and re-arm text, slash commands, and any prompt that opens with a tag (cross-session messages,
-# task notifications, system reminders).
-KIT_PREFIX = re.compile(r"^\s*(\[(fleet|decision|answer|refreshed|DECISIONS)\b|/[a-z][\w:-]*(\s|$)|<[a-zA-Z][\w-]*[\s>])")
+# copies, restart and re-arm text, slash commands, a desk's start brief (bin/fleet-desks "You are LEARN, a standing
+# desk ..."), and any prompt that opens with a tag (cross-session messages, task notifications, system reminders).
+KIT_PREFIX = re.compile(r"^\s*(\[(fleet|decision|answer|refreshed|DECISIONS)\b|/[a-z][\w:-]*(\s|$)|<[a-zA-Z][\w-]*[\s>]"
+                        r"|You are [A-Z]+, (a|the) standing\b)")
 
 
 def classify(text):

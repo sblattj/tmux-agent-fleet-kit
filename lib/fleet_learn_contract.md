@@ -38,7 +38,9 @@ $FLEET_STATE/learn/
                   and cards: every surviving row keeps its lid and card its cid (issue #252)
   cursors.json    sync cursors {"watch-events": <lines read>, "goals": {lane: "achieved"}}; decisions-log.jsonl is
                   re-read whole each sync (small; idempotent by source ref, so the latest answer per id wins)
-  learn.json      optional config {"scheduler": "fsrs"|"fixed" (default fsrs), "cardFormats": [...], "learn": {"minScore": 1}, "fsrs": {...}}
+  learn.json      optional config {"scheduler": "fsrs"|"fixed" (default fsrs), "cardFormats": [...], "firstDueHours": 24, "learn": {"minScore": 1}, "fsrs": {...}}
+  turns.jsonl     prompts LEARN's Claude session received (#275), from the roles/learn.claude.json UserPromptSubmit hook
+                  (lib/fleet_learn_turns.py): {"at", "session", "text", "human": bool, "why"}
   export/         default target of export(): one markdown file per topic
   .lock           flock for id allocation and rewrites
 ```
@@ -109,7 +111,7 @@ prompt (kept as `genPrompt` on the card); anything else leaves the template prom
 ## Card (4.3), `cards.jsonl`
 
 ```json
-{"cid": "C88", "lid": "L42", "format": "recall|choice|source|explain|apply",
+{"cid": "C88", "lid": "L42", "format": "recall|short|choice|source|explain|apply",
  "prompt": "...", "answer": "...", "options": ["...", "..."],
  "grounding": {"quote": "a: cap at 3, jittered", "source": "Q12"},
  "sched": {"due": "2026-11-23T09:00:00Z", "reps": 1, "lapses": 0, "lastReview": "2026-11-22T09:00:00Z",
@@ -131,7 +133,14 @@ ignores the FSRS keys and resumes from `fixedStep`.
 
 Formats `explain` and `apply` (phase 5) share the card shape: `answer` is the rubric text from the row's `what`
 (explain) or `why` (apply), `grounding.quote` is still the row quote. `make_cards(formats=[...])` or learn.json
-`cardFormats` turns them on; phase 3 makes recall, source and choice only. `review()` refuses them without a `grade`.
+`cardFormats` turns them on. `review()` refuses them without a `grade` (under FLEET_ROLE=learn the grade defaults to
+LEARN's, `gradedBy: "learn"`).
+Default formats (#275): `recall`, `short`, `choice`; `source` is opt-in through `cardFormats`, and live cards in a
+format no longer configured are retired. Formats passed to `make_cards(formats=...)` add to the configured ones.
+`short` (#275) is made only for a row with a curated `answer` (`curate --answer`, 1 to 80 characters, inside the
+quote); it passes when the typed answer holds at least 60% of that answer's content words (`gradedBy: "keywords"`).
+A recall card's answer is the curated `answer`, else the quote's first clause (120 characters at most).
+First due (#275): a card never rated is due no sooner than `firstDueHours` (default 24) after its row was first seen.
 Phase 3 formats: `recall` (self-rated, fixed intervals 1 d / 3 d / 7 d / 21 d), `choice` (1 of 4; distractors are
 other ledger rows' text, never invented; fewer than 3 other rows means no choice card), `source` (the answer must
 be a verbatim substring of the row's quote or source text). A card whose answer is not grounded in its quote is not
@@ -144,7 +153,8 @@ made. Cards for `heard` rows are never made as decided facts; `superseded` and `
  "rating": "again|hard|good|easy|null", "gradedBy": "self|exact|verbatim", "latencyMs": 4200, "quoteChecked": true}
 ```
 
-Generative vs checkable: `recall`, `explain`, `apply` are generative; `choice`, `source` are checkable. A pass
+Generative vs checkable: `recall`, `explain`, `apply` are generative; `choice`, `source`, `short` are checkable.
+A review or seen row LEARN records (#275) also keeps `humanWords` and `turnAt`, the logged human turn that backs it. A pass
 counts by its `grade` alone; `gradedBy` (`self|exact|verbatim|command`) is recorded, never consulted by the proof
 rules. So a self-graded explain back pass (the no-grader fallback, source shown) counts as a generative pass, the
 same as a self-rated recall. A `command` grader must already return `grade: fail` when a core item is missing or
@@ -178,6 +188,7 @@ add_item(*, kind, origin, quote, source, title="", what="", why="", status="conf
 #                       filler ("So let's do this.") and personal, health or family talk are skipped by a fixed
 #                       label, never logged as text (lib/fleet_call_lines.py)
 # Teach first:          mark_seen(lids, via) (human only) starts the 24 h clock; due() lists only seen rows' cards
+#                       (LEARN may call mark_seen(lids, human_words=...) with the human's typed words, #275)
 # Rebuild (Q703 b):      rebuild() regenerates ledger, cards, entities, proof, cursors from the sources; keeps only
 #                       reviews.jsonl, seen.jsonl, manual.jsonl, drops.jsonl, adds.jsonl, sourced.jsonl,
 #                       edits.jsonl and ids.jsonl (rows and cards keep their ids, #252); reviews and seen
@@ -215,11 +226,13 @@ item(lid) -> dict
 sync(now=None) -> dict          # decisions-log.jsonl (absent log = no-op), watch/events.jsonl LEARN-ITEMs,
                                 # achieved lanes' goal files; returns {"added": [...], "confirmed": [...], ...}
 make_cards(now=None, formats=None) -> list   # new cards for rows without them; formats default to learn.json
-                                # "cardFormats", else recall/source/choice. explain (answer = row what) and apply
+                                # "cardFormats", else recall/short/choice (#275). explain (answer = row what) and apply
                                 # (answer = row why) are made only when asked for and only if the row has that field
 reviews(lid=None) -> list       # reviews.jsonl rows, oldest first (score history for the phase 7 page)
 due(now=None, topic=None, tags=None, lids=None, cids=None, include_not_due=False) -> list   # cards due (focused)
-review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail=None, latencyMs=None) -> dict
+review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail=None, latencyMs=None, human_words=None) -> dict
+                                # under FLEET_ROLE=learn, human_words must sit in a recent human turn (turns.jsonl,
+                                # 2 h, one turn per review of a card) or it raises NotHuman (exit 4); #275
                                 # grades, appends reviews.jsonl, updates sched + proof. The TUI and the phase 7
                                 # page both call this, so a page answer and a TUI answer end in the same state.
                                 # grade/gradedBy/detail: for externally graded formats (phase 5 explain/apply

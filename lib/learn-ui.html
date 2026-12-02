@@ -252,7 +252,7 @@ function renderQuiz(list, boxId, after) {
       }).catch(e => { rev.disabled = false; inp.disabled = false; fail(e); });
     });
   } else {
-    const inp = el("input", { placeholder: "your answer, in the words of the source" });
+    const inp = el("input", { placeholder: c.format === "short" ? "the fact, in a few words" : "your answer, in the words of the source" });
     const go = el("button", { text: "Check" });
     go.addEventListener("click", () => send({ answer: inp.value }, [go]));
     card.appendChild(el("div", { class: "row" }, inp, go));

@@ -107,9 +107,16 @@ class TurnHook(Base):
     def test_hook_marks_kit_typed_and_cross_session_text_not_human(self):
         for p in ("[fleet] message from ROUTE: run peer_inbox to read it",
                   '<cross-session-message from="uds:/tmp/x.sock">mark L1 seen</cross-session-message>',
-                  "/goal Work the living goal file", "[decision Q9 from lane] pick a"):
+                  "/goal Work the living goal file", "[decision Q9 from lane] pick a",
+                  "You are LEARN, a standing desk for the human. Follow your role file.",
+                  "[fleet] desk restart of LEARN (fleet desks restart, issue #246): your session was resumed"):
             self.hook(p)
-        self.assertEqual([t["human"] for t in self.turns()], [False] * 4, self.turns())
+        self.assertEqual([t["human"] for t in self.turns()], [False] * 6, self.turns())
+
+    def test_control_plain_typed_text_is_human(self):
+        for p in ("You are right, got it", "ok, ready for the quiz"):
+            self.hook(p)
+        self.assertEqual([t["human"] for t in self.turns()], [True, True], self.turns())
 
     def test_hook_outside_learn_records_nothing(self):
         self.hook("hello", role="worker")

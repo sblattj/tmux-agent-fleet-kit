@@ -2004,6 +2004,8 @@ def _card_prompt_for(fmt, r, gen=None):
     q = card_prompt(r, gen)
     if fmt == "explain":
         return "In your own words: %s" % q
+    if fmt == "short":  # issue #275: graded by content words, so ask for the fact, not the story
+        return "In a few words: %s" % q
     if fmt == "apply":
         return "Someone wants to go against this (%s). What do you tell them?" % q.rstrip("?")
     return q
