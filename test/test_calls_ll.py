@@ -208,7 +208,7 @@ class TestLl(TD.Base):
 
 
 # issue #283: made-up calls that broke the old 7-column table in a narrow pane
-ASKER = "npm-trusted-publishing-for-the-widget-lane"  # 42 chars: cannot share a 60-col header line with the rest
+ASKER = "widget-release-oidc-cutover-for-the-dot-lane"  # 44 chars: cannot share a 60-col header line with the rest
 LONG_Q = ("The widget package still publishes from a laptop token. Should the release workflow switch to trusted "
           "publishing over OIDC now, which means the next tag runs the hosted publish job and the old token is revoked "
           "the same day, or keep the token for one more release while the docs catch up? Pick one so the release "
