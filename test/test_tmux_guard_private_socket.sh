@@ -11,10 +11,12 @@
 #     another name: -L <fleet> kill-server and a bare kill-server on a default-socket fleet are refused, the fleet lives
 # (3) the same scrubbed pane may still kill a private server of its own
 # (4) a wrapper ahead of the guard that execs it gets the real tmux, not an endless exec loop
+# (5) a symlink to the guard in another PATH dir is still the guard: it never execs itself
 # Every server is a scratch one under a mktemp TMUX_TMPDIR; the real tmux is found with the guard dirs dropped from PATH.
 # GUARD_TEST_SHIM: run against another guard dir (an older tree) for a red run. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+. "$(dirname "$0")/no_host_roles.sh"  # issue #255: the drop above also drops run_all.py's host roles.toml shield
 unset TMUX TMUX_PANE
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 SHIM=${GUARD_TEST_SHIM:-$SRC/lib/pr-shim}
@@ -115,6 +117,16 @@ eq "wrapper ahead of the guard: the wrapper ran once" "$(wc -l < "$T/wrap/hops" 
 RD=$(dirname "$REAL")
 rc=$(bounded "$T/wrap/out2" env PATH="$RD:$SHIM:/usr/bin:/bin" "$SHIM/tmux" -V)
 eq "real tmux only ahead of the guard: tmux -V still works" "$rc:$(cat "$T/wrap/out2" 2>/dev/null)" "0:$want"
+
+# ---- (5) a symlink to the guard in another dir (test_lifecycle_park.sh links `$(command -v tmux)`, the guard in a
+# lane, into a scrubbed PATH dir): the guard knows itself by file, not by dir name, so it never execs itself
+# PATH names that dir through a symlinked dir, as /tmp and /var/folders are on macOS, so its spelling is not its pwd -P
+mkdir -p "$T/lnk"; ln -s "$SHIM/tmux" "$T/lnk/tmux"; ln -s "$T/lnk" "$T/alias"
+rc=$(bounded "$T/wrap/out3" env PATH="$T/alias:$RD:/usr/bin:/bin" tmux -V)
+eq "symlinked guard with the real tmux after it: tmux -V finishes and reaches it" "$rc:$(cat "$T/wrap/out3" 2>/dev/null)" "0:$want"
+rc=$(bounded "$T/wrap/out4" env PATH="$T/alias:/usr/bin:/bin" "$T/alias/tmux" -V)
+case $RD in /usr/bin|/bin) want4=0 ;; *) want4=127 ;; esac
+eq "symlinked guard with no real tmux on PATH: exits (127, not an exec loop)" "$rc" "$want4"
 
 if [ "$fails" = 0 ]; then echo "PASS test_tmux_guard_private_socket.sh: all assertions"; exit 0; fi
 echo "FAIL test_tmux_guard_private_socket.sh: $fails failed"; exit 1

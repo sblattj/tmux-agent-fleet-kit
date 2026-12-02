@@ -124,7 +124,12 @@ eq "opencode park writes the real goal state (active) into the roster" active "$
 t "opencode park prints goal=active" has "$out" "goal=active"
 # issue #125: a park whose lane could not be reopened (no opencode binary) fails before it stops anything
 PB=$T/pathbin; mkdir -p "$PB" "$T/nohome"
-for b in tmux jq python3 curl; do ln -sf "$(command -v "$b")" "$PB/$b"; done
+for b in jq python3 curl; do ln -sf "$(command -v "$b")" "$PB/$b"; done
+# issue #286: inside a lane `command -v tmux` is the tmux guard (lib/pr-shim); linked into this scrubbed PATH it finds
+# no real tmux after it and exits 127, so link the real tmux, found past every pr-shim dir as the guard itself does
+_p=; _ifs=$IFS; IFS=:
+for _d in $PATH; do case ${_d%/} in *pr-shim) continue ;; esac; _p=${_p:+$_p:}$_d; done
+IFS=$_ifs; ln -sf "$(PATH=$_p; command -v tmux)" "$PB/tmux"; unset _p _d _ifs  # a real PATH= drops the hashed guard
 nb_path=$PB:/usr/bin:/bin
 t "control: the scrubbed PATH has no opencode" env PATH="$nb_path" bash -c '! command -v opencode'
 pane=$(mkwin onb)

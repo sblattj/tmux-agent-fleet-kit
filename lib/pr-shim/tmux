@@ -3,8 +3,8 @@
 # the fleet's own tmux server. Inside a fleet pane $TMUX names the fleet server and tmux prefers it over TMUX_TMPDIR,
 # so a cleanup script that sets only TMUX_TMPDIR for its sandbox and runs a bare `tmux kill-server` kills every lane.
 #
-# - The real tmux is the next `tmux` on PATH after this directory (not one ahead of it: issue #286), found at call
-#   time; this directory is dropped from the PATH it gets. Every command but kill-server / kill-session (prefixes like kill-ser included, `;` chains read)
+# - The real tmux is the next `tmux` on PATH after this guard (not one ahead of it: issue #286), found at call time;
+#   every PATH entry whose tmux is this same file (a symlink to it included) is dropped from the PATH it gets. Every command but kill-server / kill-session (prefixes like kill-ser included, `;` chains read)
 #   is exec'd untouched, with the same args, stdin, cwd and env.
 # - A kill is refused (exit 1, a line on stderr, a row in $FLEET_STATE/tmux-guard.jsonl) when:
 #   - it is bare (no -L or -S) while $TMUX is set: it targets the server this pane runs in, the fleet's; or
@@ -21,18 +21,17 @@
 # - Not covered: tmux commands run from a config file, a control-mode client or run-shell inside the server, and a
 #   tmux binary called by its full path.
 me=${BASH_SOURCE[0]}
-here=$(cd "${me%/*}" 2>/dev/null && pwd -P) || here=
 
-# the real tmux comes from the PATH entries after this directory (issue #286): a wrapper ahead of the guard that
-# execs `$(command -v tmux)` (the guard) must not be found again, or the two exec each other forever. When this
-# directory is not on PATH, or no tmux follows it, the lookup falls back to the whole PATH without it.
+# the real tmux comes from the PATH entries after the first one whose tmux is this guard (issue #286). A PATH entry is
+# this guard when its tmux is the same file (-ef follows symlinks), so a symlink to the guard elsewhere on PATH (a
+# test's `ln -s "$(command -v tmux)"` from a lane) or a /tmp vs /private/tmp spelling is dropped too, never exec'd.
+# A wrapper ahead of the guard that execs `$(command -v tmux)` (the guard) must not be found again either, or the two
+# exec each other forever. When the guard is not on PATH, or no tmux follows it, the lookup falls back to the whole
+# PATH without it.
 newpath= after= seen=0 IFS_OLD=$IFS
 IFS=:
 for d in $PATH; do
-  if [ -n "$here" ] && [ "$d" = "$here" ]; then seen=1; continue; fi
-  case ${d%/} in
-    *pr-shim) r=$( cd "$d" 2>/dev/null && pwd -P ) || r=$d; if [ -n "$here" ] && [ "$r" = "$here" ]; then seen=1; continue; fi ;;
-  esac
+  if [ -n "$d" ] && [ "${d%/}/tmux" -ef "$me" ]; then seen=1; continue; fi
   newpath=${newpath:+$newpath:}$d
   [ "$seen" = 1 ] && after=${after:+$after:}$d
 done

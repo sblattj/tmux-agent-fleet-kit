@@ -1209,9 +1209,10 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
     redirected, or no script, execs gh untouched and records nothing. No gh after it on
     PATH: `gh: command not found`, exit 127.
   - The tmux guard (`lib/pr-shim/tmux`, issue #285): the lane script also has
-    `[ -z "${TMUX:-}" ] || export FLEET_TMUX_SOCKET_PATH="${TMUX%%,*}"`. The guard drops its dir from PATH and execs
-    the next `tmux` (the first one after its dir on PATH, so a wrapper ahead of it that execs it is not found again,
-    issue #286; with none after it or its dir not on PATH, the first on the rest of PATH) untouched unless a command word (the first after the global flags, or after a `;`) is a prefix of
+    `[ -z "${TMUX:-}" ] || export FLEET_TMUX_SOCKET_PATH="${TMUX%%,*}"`. The guard drops from PATH every dir whose `tmux`
+    is the guard file itself (`-ef`, so a symlink to it counts) and execs the next `tmux` (the first one after the
+    guard on PATH, so a wrapper ahead of it that execs it is not found again, issue #286; with none after it or the
+    guard not on PATH, the first on the rest of PATH) untouched unless a command word (the first after the global flags, or after a `;`) is a prefix of
     `kill-server` or `kill-session` of 8 or more characters, or `FLEET_TMUX_GUARD=0`. `-c` execs untouched. The target
     is `-S PATH`, else `${TMUX_TMPDIR:-/tmp}/tmux-UID/NAME` for `-L NAME`, else the socket in `$TMUX` (bare), else
     `${TMUX_TMPDIR:-/tmp}/tmux-UID/default`. Refused when bare with `$TMUX` set, or when the target is (`=` or `-ef`)
