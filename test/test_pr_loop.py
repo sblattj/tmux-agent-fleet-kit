@@ -239,6 +239,73 @@ class StateCase(unittest.TestCase):
                               text=True, timeout=60)
 
 
+BOT_FIXTURE = os.path.join(ROOT, "test", "fixtures", "pr-loop", "bot-conversation.json")
+
+
+def conv_snap(*comments, tid="conversation", **thread):
+    """Our open PR, every review thread quiet, plus one issue-level thread holding the given comments."""
+    s = base_snap()
+    s["pr"].update(author=ME, reviewers=["dev-example"])
+    th = {"id": tid, "resolved": False, "comments": [
+        dict({"id": "c%d" % i, "at": "2026-11-21T09:%02d:00Z" % i, "body": "x"}, **c) for i, c in enumerate(comments)]}
+    th.update(thread)
+    s["threads"].append(th)
+    return s
+
+
+class TestBotComments(unittest.TestCase):
+    """Issue #256: a bot's issue-level comment (a deploy preview, a CI notice) is no reply waiting on us."""
+    US = {"author": ME, "body": "ready for another look"}
+    HUMAN = {"author": "dev-example", "body": "what about the eviction?"}
+    BOT = {"author": "preview-host", "bot": True, "body": "Deploy preview ready"}
+
+    def test_only_a_bot_after_us_waits_on_them(self):
+        ev = P.evaluate(conv_snap(self.US, self.BOT))
+        self.assertEqual((ev["as"], ev["state"]), ("author", "waiting-on-them"), ev)
+
+    def test_control_a_human_after_us_still_waits_on_us(self):
+        ev = P.evaluate(conv_snap(self.US, self.HUMAN))
+        self.assertEqual(ev["state"], "waiting-on-us", ev)
+        self.assertIn("reply-to-us", codes(ev))
+        self.assertEqual(ev["next"], "reply on thread conversation: draft the reply and the resolve (one DECIDE call)")
+
+    def test_a_human_question_then_a_bot_still_waits_on_us(self):
+        """The bot is filtered out, not taken as the last word: the human's question under it still waits."""
+        ev = P.evaluate(conv_snap(self.US, self.HUMAN, self.BOT))
+        self.assertEqual(ev["state"], "waiting-on-us", ev)
+        self.assertIn("dev-example replied", ev["reasons"][0]["text"])
+
+    def test_every_bot_signal(self):
+        for bot in ({"author": "preview-host[bot]"}, {"author": "Preview-Host[BOT]"},
+                    {"author": "preview-host", "authorType": "Bot"},
+                    {"author": "project_42_bot_3f9a1c"}, {"author": "group_7_bot"}):
+            with self.subTest(bot=bot):
+                self.assertEqual(P.evaluate(conv_snap(self.US, dict(bot, body="notice")))["state"], "waiting-on-them")
+        # control: logins that only look botty are people
+        for who in ("robot-example", "bot-example", "project_bot_example", "abbott"):
+            with self.subTest(who=who):
+                self.assertEqual(P.evaluate(conv_snap(self.US, {"author": who}))["state"], "waiting-on-us")
+
+    def test_general_thread_from_a_bot_alone_is_quiet(self):
+        """Bitbucket and other hosts mark an issue-level thread general: true instead of id conversation."""
+        ev = P.evaluate(conv_snap(self.BOT, tid="501", general=True))
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+        ev = P.evaluate(conv_snap(self.HUMAN, tid="501", general=True))  # control
+        self.assertEqual(ev["state"], "waiting-on-us", ev)
+
+    def test_a_review_bots_inline_finding_still_counts(self):
+        """Review threads keep every author: a review bot's open finding on a line waits on us, as before."""
+        for bot in ({"author": "review-bot-example", "bot": True}, {"author": "review-bot-example[bot]"}):
+            with self.subTest(bot=bot):
+                ev = P.evaluate(conv_snap(dict(bot, body="possible null dereference here"), tid="PRRT_9"))
+                self.assertEqual(ev["state"], "waiting-on-us", ev)
+                self.assertIn("thread-theirs", codes(ev))
+        # the same bot finding as a reviewer's PR: still one re-review item
+        s = conv_snap({"author": "review-bot-example", "bot": True, "body": "null deref"}, tid="PRRT_9")
+        s["pr"].update(author="dev-example", reviewers=[ME])
+        self.assertIn("thread PRRT_9", P.evaluate(s)["actions"][0])
+
+
 class TestRegistryAndCli(StateCase):
     def test_eval_cli_text_and_json(self):
         r = self.fleet("eval", "-", stdin=json.dumps(base_snap(tasks=[{"open": True}])))
@@ -249,6 +316,22 @@ class TestRegistryAndCli(StateCase):
         r = self.fleet("eval", "--json", "-", stdin=json.dumps(base_snap()))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["state"], "waiting-on-them")
+
+    def test_eval_cli_bot_conversation_fixture(self):
+        """Issue #256 acceptance: the only open conversation item is a deploy-preview bot's notice."""
+        r = self.fleet("eval", BOT_FIXTURE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("acme/widget#31 as=author state=waiting-on-them", r.stdout)
+        self.assertNotIn("conversation", r.stdout)
+        # control: the same notice from a person waits on us
+        with open(BOT_FIXTURE) as f:
+            s = json.load(f)
+        c = s["threads"][1]["comments"][1]
+        c.pop("bot")
+        c["author"] = "dev-example"
+        r = self.fleet("eval", "-", stdin=json.dumps(s))
+        self.assertIn("state=waiting-on-us", r.stdout)
+        self.assertIn("reply on thread conversation", r.stdout)
 
     def two_line_jsonl(self):
         a = base_snap(tasks=[{"open": True, "text": "fix the docs"}])
@@ -450,6 +533,43 @@ class TestGithubProducer(StateCase):
         # control: --me overrides the gh user lookup
         r = self.fleet("snapshot", "github", "acme/widget#12", "--me", "dev-example", PATH=path)
         self.assertEqual(json.loads(r.stdout)["me"]["ids"], ["dev-example"])
+
+    def test_snapshot_github_flags_bot_authors(self):
+        """GraphQL gives a GitHub App's account as a bare slug; __typename Bot is the signal (issue #256)."""
+        g = copy.deepcopy(GQL)
+        pr = g["data"]["repository"]["pullRequest"]
+        pr["reviewThreads"]["nodes"] = []
+        pr["comments"]["nodes"] = [
+            {"databaseId": 21, "author": {"__typename": "User", "login": ME}, "createdAt": "2026-11-21T09:00:00Z",
+             "body": "ready for another look"},
+            {"databaseId": 22, "author": {"__typename": "Bot", "login": "preview-host"},
+             "createdAt": "2026-11-21T09:05:00Z", "body": "Deploy preview ready"}]
+        pr["reviews"]["nodes"] = []
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(g, f)
+        path = self.bin + os.pathsep + os.environ.get("PATH", "")
+        r = self.fleet("snapshot", "github", "acme/widget#12", "--me", "dev-example", PATH=path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads(r.stdout)
+        conv = [t for t in s["threads"] if t["id"] == "conversation"]
+        self.assertEqual(conv, [], "we never spoke there as dev-example: no conversation thread")
+        r = self.fleet("snapshot", "github", "acme/widget#12", "--me", ME, PATH=path)
+        s = json.loads(r.stdout)
+        conv = [t for t in s["threads"] if t["id"] == "conversation"][0]["comments"]
+        self.assertEqual([c.get("bot") for c in conv], [None, True])
+        self.assertEqual(conv[1]["author"], "preview-host")
+        s["pr"]["author"] = ME
+        ev = P.evaluate(s)  # the fixture's failing build and open task still wait; the bot's notice does not
+        self.assertFalse([r for r in ev["reasons"] if "conversation" in r["text"]], ev)
+        # control: the same comment from a User waits on us
+        pr["comments"]["nodes"][1]["author"]["__typename"] = "User"
+        with open(os.path.join(self.state, "gql.json"), "w") as f:
+            json.dump(g, f)
+        s = json.loads(self.fleet("snapshot", "github", "acme/widget#12", "--me", ME, PATH=path).stdout)
+        s["pr"]["author"] = ME
+        self.assertIn("reply-to-us", codes(P.evaluate(s)))
+        with open(os.path.join(self.state, "gh.log")) as f:
+            self.assertIn("author{__typename login} createdAt body}", f.read())
 
     def test_snapshot_merged(self):
         g = copy.deepcopy(GQL)

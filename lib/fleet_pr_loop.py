@@ -159,11 +159,32 @@ def _short(sha):
     return (sha or "")[:12] or "the head"
 
 
+BOT_LOGIN_RE = re.compile(r"\[bot\]$|^(?:project|group)_\d+_bot(?:_\w+)?$", re.I)
+
+
+def is_bot(c):
+    """A comment from a bot account: the producer's flag (GitHub author __typename Bot, Bitbucket app_user), an
+    authorType of Bot, or a bot login (GitHub REST's name[bot], GitLab's project_N_bot_x / group_N_bot_x)."""
+    if c.get("bot") is True or str(c.get("authorType") or "").casefold() == "bot":
+        return True
+    return bool(BOT_LOGIN_RE.search(str(c.get("author") or "")))
+
+
+def issue_level(th):
+    """The PR's issue-level comments: the conversation thread (GitHub, GitLab) or a general, non-inline thread."""
+    return str(th.get("id")) == "conversation" or th.get("general") is True
+
+
 def _thread_status(th, ids):
-    """None when the thread waits on nobody we care about, else (code, last comment, fix-claim-sha-or-'')."""
+    """None when the thread waits on nobody we care about, else (code, last comment, fix-claim-sha-or-'').
+    In an issue-level thread a bot's comment (a deploy preview, a CI notice) is no reply: it is dropped before the
+    last word is picked. Review threads keep every author, so a review bot's open finding still counts."""
     if th.get("resolved"):
         return None
-    cs = sorted((c for c in th.get("comments") or [] if isinstance(c, dict)), key=lambda c: str(c.get("at") or ""))
+    cs = [c for c in th.get("comments") or [] if isinstance(c, dict)]
+    if issue_level(th):
+        cs = [c for c in cs if not is_bot(c)]
+    cs = sorted(cs, key=lambda c: str(c.get("at") or ""))
     if not cs:
         return None
     last = cs[-1]
@@ -596,8 +617,8 @@ GQL = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullR
 url state merged title body headRefName headRefOid author{login}
 reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
 reviews(last:100){nodes{state author{login} commit{oid} submittedAt}}
-reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{login} createdAt body replyTo{databaseId}}}}}
-comments(last:100){nodes{databaseId author{login} createdAt body}}
+reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
+comments(last:100){nodes{databaseId author{__typename login} createdAt body}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}}"""
 
 
@@ -610,6 +631,11 @@ def _gh(args, token=None):
 
 def _login(o):
     return ((o or {}).get("login") or (o or {}).get("slug") or "") if isinstance(o, dict) else ""
+
+
+def _bot_author(o):
+    """GraphQL names a GitHub App's account by its bare slug (no [bot] suffix); only __typename tells it apart."""
+    return isinstance(o, dict) and o.get("__typename") == "Bot"
 
 
 def snapshot_github(key, me=None, regex=None, token=None):
@@ -659,10 +685,13 @@ def snapshot_github(key, me=None, regex=None, token=None):
                     "body": c.get("body") or ""}
             if c.get("replyTo"):
                 item["replyTo"] = str(c["replyTo"].get("databaseId"))
+            if _bot_author(c.get("author")):
+                item["bot"] = True
             cs.append(item)
         threads.append({"id": t.get("id"), "resolved": bool(t.get("isResolved")), "comments": cs})
-    conv = [{"id": str(c.get("databaseId")), "author": _login(c.get("author")), "at": c.get("createdAt"),
-             "body": c.get("body") or ""} for c in (p.get("comments") or {}).get("nodes") or [] if c]
+    conv = [dict({"id": str(c.get("databaseId")), "author": _login(c.get("author")), "at": c.get("createdAt"),
+                  "body": c.get("body") or ""}, **({"bot": True} if _bot_author(c.get("author")) else {}))
+            for c in (p.get("comments") or {}).get("nodes") or [] if c]
     if any(c["author"].casefold() in ids for c in conv):
         # the conversation tab counts as one thread once we have spoken in it: a later comment is a reply to us
         threads.append({"id": "conversation", "resolved": False, "comments": conv})

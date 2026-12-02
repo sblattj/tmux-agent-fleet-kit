@@ -1415,7 +1415,8 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
  "ticket": {"id": "PROJ-123", "assignee": "login" | ["login", ...]},   optional
  "threads": [{"id": "T7", "resolved": false,
               "comments": [{"id": "c1", "author": "login", "at": "ISO-8601", "body": "...",
-                            "replyTo": "c0"}]}],    id and replyTo optional; comments are ordered by `at`
+                            "replyTo": "c0", "bot": true}],    id, replyTo and bot optional; ordered by `at`
+              "general": true}],             optional: an issue-level (non-inline) thread, like id `conversation`
  "tasks": [{"open": true, "text": "..."}],         e.g. PR description checkboxes
  "lastReviewedSha": "sha of our last review" | null,
  "myStamp": {"value": "approved|needs-work", "sha": "sha it was given on"} | null}
@@ -1426,7 +1427,8 @@ from `gh api
 user --jq .login` (unless `--me LOGIN`) and one `gh api graphql` query (url, state, merged, title, body, head ref and
 oid, author, review requests, the last 100 reviews, review threads with comments, the last 100 conversation comments,
 the head commit's `statusCheckRollup`), read-only. Mapping: MERGED -> merged, CLOSED -> declined; review threads ->
-threads; the conversation tab becomes thread `conversation` once we have commented there; rollup SUCCESS -> passing,
+threads; the conversation tab becomes thread `conversation` once we have commented there; a comment whose author's
+`__typename` is `Bot` (GraphQL gives an app's bare slug, no `[bot]` suffix) gets `bot: true`; rollup SUCCESS -> passing,
 FAILURE/ERROR -> failing; `- [ ]`/`- [x]` lines in the body -> tasks; our latest APPROVED or CHANGES_REQUESTED review ->
 `myStamp`, our latest review's commit -> `lastReviewedSha`. A `#N` ticket reads the issue's assignees with `gh api
 repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
@@ -1446,6 +1448,11 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
 - A thread waits on us when it is unresolved and its last comment (by `at`) is not ours: reason `reply-to-us` when we
   spoke earlier in it or the comment's `replyTo` is ours, else `thread-theirs`. A last comment matching
   `\b(fixed|fixes|addressed|implemented|resolved|done|pushed|updated)\b` adds `fix-claimed` (with the sha it names, if any).
+- Bot comments (#256): in an issue-level thread (id `conversation`, or `general: true`) a bot's comment is dropped
+  before the last word is picked, so a deploy preview or CI notice is never a reply waiting on us, while a person's
+  question followed by a bot notice still is. A bot is `bot: true`, `authorType: "Bot"`, a `<name>[bot]` login, or a
+  GitLab `project_<N>_bot_<x>` / `group_<N>_bot_<x>` login. Review (inline) threads keep every author, so a review
+  bot's open finding still counts.
 - Open tasks: reason `open-task` each (a checkbox alone never closes an item: the lane checks the code).
 - Reviewer: `new-commits` (head differs from `lastReviewedSha`), `no-stamp`, `stale-stamp` (stamp sha is not the head).
   Any of reply-to-us, fix-claimed, new-commits, no-stamp or stale-stamp collapses into ONE action: `re-review <sha12>
@@ -1510,10 +1517,12 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   `reviewer_id=U`; the key is the MR's `references.full` (`group/sub/project#<iid>`).
 - GitLab snapshot: the MR (`detailed_merge_status: requested_changes` = needs-work), `/approvals` (approved_by = the
   stamps; an error there is ignored), `/discussions` (system notes skipped; a resolvable discussion is one thread
-  whose later notes reply to its first; general comments form one `conversation` thread once we spoke there), the
+  whose later notes reply to its first; general comments form one `conversation` thread once we spoke there; a bot
+  account is told by its login, see Bot comments above), the
   head pipeline (success = passing, failed or canceled = failing). As on Bitbucket, a stamp's sha is the head.
 - Bitbucket snapshot: comments grouped into threads by their root (`resolution` = resolved, `parent` = replyTo,
-  deleted comments skipped), `/statuses` (any FAILED or STOPPED = failing, all SUCCESSFUL = passing), `/tasks`,
+  deleted comments skipped; a root with no `inline` makes the thread `general`, a `user.type` of `app_user` makes the
+  comment `bot`), `/statuses` (any FAILED or STOPPED = failing, all SUCCESSFUL = passing), `/tasks`,
   participants for reviewState and myStamp. Bitbucket keeps no commit on a vote, so `myStamp.sha` and
   `lastReviewedSha` are the current head.
 - `discover`: writes every snapshot to `$FLEET_STATE/pr-sweep/sweep-<utc>.jsonl` (newest 20 kept; `--out` to choose)

@@ -264,6 +264,10 @@ class BitbucketHost:
                                                        "comments": []})
             item = {"id": str(c.get("id")), "author": _bb_user(c.get("user")), "at": c.get("created_on"),
                     "body": (c.get("content") or {}).get("raw") or ""}
+            if (c.get("user") or {}).get("type") == "app_user":
+                item["bot"] = True  # an app's account (a CI or deploy integration), never a person
+            if not r.get("inline"):
+                th["general"] = True  # a general comment thread, not one on a line of the diff
             if (c.get("parent") or {}).get("id") is not None:
                 item["replyTo"] = str(c["parent"]["id"])  # the evaluator matches it against our comment ids
             th["comments"].append(item)

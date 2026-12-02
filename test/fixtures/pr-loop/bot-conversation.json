@@ -1,0 +1,14 @@
+{"pr": {"key": "acme/widget#31", "url": "https://example.invalid/acme/widget/pull/31", "state": "open",
+        "author": "me-example", "title": "Add the widget cache", "branch": "feature/cache",
+        "reviewers": ["dev-example"], "build": "passing", "reviewState": "pending",
+        "headSha": "c0ffee1234567890c0ffee1234567890c0ffee12", "host": "github"},
+ "me": {"ids": ["me-example"]},
+ "threads": [
+   {"id": "PRRT_1", "resolved": false, "comments": [
+     {"id": "11", "author": "dev-example", "at": "2026-11-20T09:00:00Z", "body": "why a cache here?"},
+     {"id": "12", "author": "me-example", "at": "2026-11-20T10:00:00Z", "body": "lookups are slow", "replyTo": "11"}]},
+   {"id": "conversation", "resolved": false, "comments": [
+     {"id": "21", "author": "me-example", "at": "2026-11-21T09:00:00Z", "body": "ready for another look"},
+     {"id": "22", "author": "preview-host", "at": "2026-11-21T09:05:00Z", "bot": true,
+      "body": "Deploy preview ready: https://preview.example.invalid/31"}]}],
+ "tasks": [], "lastReviewedSha": null, "myStamp": null}

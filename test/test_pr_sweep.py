@@ -386,6 +386,33 @@ class TestDiscoverCli(SweepCase):
         self.assertEqual(ev["state"], "waiting-on-them", ev)
 
 
+    def test_snapshot_bitbucket_app_user_general_comment_is_quiet(self):
+        """Issue #256: an app account's general comment is flagged bot in a general thread and waits on nobody."""
+        cfg = os.path.join(self.state, "ps.json")
+        with open(cfg, "w") as f:
+            json.dump(self.sweep_cfg(), f)
+        vals = BB["/2.0/repositories/ws/app/pullrequests/7/comments"]["values"]
+        saved = list(vals)
+        vals[:] = [{"id": 601, "user": {"uuid": "{app-example}", "type": "app_user"},
+                    "created_on": "2026-11-30T09:00:00Z", "content": {"raw": "Deploy preview ready"}},
+                   {"id": 602, "user": {"uuid": OTHER_BB, "type": "user"}, "created_on": "2026-11-30T09:01:00Z",
+                    "inline": {"path": "app.py", "to": 3}, "content": {"raw": "why retry three times?"}}]
+        try:
+            r = subprocess.run([FLEET, "pr-loop", "snapshot", "bitbucket", "ws/app#7", "--config", cfg],
+                               env=self.env(), capture_output=True, text=True, timeout=60)
+        finally:
+            vals[:] = saved
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        s = json.loads(r.stdout)
+        th = {t["id"]: t for t in s["threads"]}
+        self.assertEqual((th["601"].get("general"), th["601"]["comments"][0].get("bot")), (True, True))
+        self.assertEqual((th["602"].get("general"), th["602"]["comments"][0].get("bot")), (None, None))
+        import fleet_pr_loop as P
+        ev = P.evaluate(s)
+        self.assertEqual(ev["state"], "waiting-on-us", ev)  # the inline review question still waits
+        self.assertEqual([r["text"].split(":")[0] for r in ev["reasons"]], ["thread 602"])
+
+
 class TestGithubAccount(SweepCase):
     """Issue #247: a github host or ticket entry can name the gh account it sweeps as (`account`, a login) or carry
     an `auth` token reference; every gh read for that entry then runs with that token. No account: gh's own."""
