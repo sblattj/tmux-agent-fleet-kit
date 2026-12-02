@@ -17,6 +17,11 @@ $FLEET_STATE/learn/
                   kept by rebuild (Q78), which re-marks the rows the sources bring back and re-adds the others
   drops.jsonl     append-only tombstones of `drop` {at, skey, lid, reason}, never the quote; kept by rebuild, which
                   drops again every row the sources bring back under a tombstoned skey (a drop survives a rebuild)
+  adds.jsonl      append-only record of auto rows added by hand {at, skey, row} (`fleet learn add` without --manual,
+                  DECIDE's learn this, a row moved from the manual stack to auto; a confirm appends the confirmed
+                  version); kept by rebuild, which re-adds each row the sources did not bring back (same skey, or a
+                  type:ref sync just derived) unless a newer drops.jsonl tombstone wins (issue #235).
+                  `fleet learn keep-adds [--dry-run]` backfills it from a ledger made before the fix
   cursors.json    sync cursors {"watch-events": <lines read>, "goals": {lane: "achieved"}}; decisions-log.jsonl is
                   re-read whole each sync (small; idempotent by source ref, so the latest answer per id wins)
   learn.json      optional config {"scheduler": "fsrs"|"fixed" (default fsrs), "cardFormats": [...], "learn": {"minScore": 1}, "fsrs": {...}}
@@ -144,13 +149,14 @@ All functions take an optional `now=` (a `datetime`, UTC) so tests inject the cl
 
 ```python
 add_item(*, kind, origin, quote, source, title="", what="", why="", status="confirmed",
-         links=None, tags=None, topic=None, by="manual") -> dict   # the new ledger row
+         links=None, tags=None, topic=None, by="manual", keep=False) -> dict   # the new ledger row;
+#                       keep=True records an auto row in adds.jsonl (the CLI add and DECIDE set it; sync never does)
 # DECIDE "learn this":  add_item(kind="decision", origin="fleet", quote=<human's verbatim words>,
 #                                source={"type": "decide-learn-this", "ref": "Q12"}, by="decide")
 # WATCH LEARN-ITEM:     add_learn_item(event) -> dict | None     (event = a watch/events.jsonl row; origin outside;
 #                       dedupes on event eid; quote = event's quote field; returns None for a dupe)
 # ROUTE "done" copy:    add_item(kind="done", origin="fleet", quote=<done line>, source={"type": "route-done",
-#                                "ref": <lane>}, by="route")   (not kept by rebuild(); done lines come from goal files)
+#                                "ref": <lane>}, by="route", keep=True)   (kept by rebuild() through adds.jsonl)
 # Sources (Q702):       sync() also polls sources.json (else watch.json) through WATCH's adapter registry and adds
 #                       each event with add_learn_item(event, by="source"); whosaid call decisions are heard.
 #                       A call line (whosaid or decided-on-call) is kept only when it names a subject and a choice;
@@ -158,8 +164,10 @@ add_item(*, kind, origin, quote, source, title="", what="", why="", status="conf
 #                       label, never logged as text (lib/fleet_call_lines.py)
 # Teach first:          mark_seen(lids, via) (human only) starts the 24 h clock; due() lists only seen rows' cards
 # Rebuild (Q703 b):      rebuild() regenerates ledger, cards, entities, proof, cursors from the sources; keeps only
-#                       reviews.jsonl, seen.jsonl, manual.jsonl and drops.jsonl; reviews and seen re-attach by
-#                       source key (skey) and card key (ckey), drops.jsonl drops the returning rows again
+#                       reviews.jsonl, seen.jsonl, manual.jsonl, drops.jsonl and adds.jsonl; reviews and seen
+#                       re-attach by source key (skey) and card key (ckey), adds.jsonl re-adds the hand-added auto
+#                       rows, drops.jsonl drops the returning rows again
+# keep_adds(dry_run=False) -> {kept, written, lids}   # backfill adds.jsonl from the ledger; idempotent by skey
 confirm(lid, *, source, quote, by="manual") -> dict   # heard -> confirmed
 supersede(lid, *, quote, source, by="sync") -> dict   # new row, old one status superseded
 drop(lid, *, reason) -> dict     # every drop writes a drops.jsonl tombstone, so a rebuild does not bring the row back
