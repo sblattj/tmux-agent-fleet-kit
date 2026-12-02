@@ -11,7 +11,8 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         Only ROUTE or the human's shell (bin/fleet role_guard).
   fleet pr-loop sweep [FILE|-] [--as reviewer|author] [--cli C] [--dir D] [--no-proof] [--ticket-re RE]
         read PR snapshots (JSONL, one per PR), evaluate each, start a loop for every PR that waits on us and has no
-        loop; wake a parked one. One line per PR: START | LIVE | WAKE | SKIP | FAIL. No prompt, no rollup to DECIDE.
+        loop; wake a parked one. One line per PR: START | LIVE | WAKE | SKIP | OWNED | FAIL. No prompt, no rollup to
+        DECIDE. OWNED (issue #277): a live worker lane opened the PR (the PR ledger's opener), so no loop starts.
   fleet pr-loop eval [FILE|-] [--as reviewer|author] [--ticket-re RE] [--json]
         the waiting-on-us predicate on one snapshot: state, reasons, next action. Exit 0 on valid input.
   fleet pr-loop ls [--json]          one line per loop: key as lane state "next action" updated
@@ -25,8 +26,8 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         the same from Bitbucket Cloud, with the host entry (api, auth refs) from watch.json prSweep.hosts
   fleet pr-loop discover [--config F] [--out F] [--json] [--ticket-re RE]
         WATCH's sweep (issue #206): every open PR where the human is the author or a reviewer on each prSweep host
-        (github, bitbucket, gitlab), snapshotted into one JSONL file; one PENDING line per PR that waits on us, one
-        TASK-CANDIDATE line per assigned ticket. Read-only. ROUTE starts the loops: fleet pr-loop sweep <file>.
+        (github, bitbucket, gitlab), snapshotted into one JSONL file; one PENDING line per PR that waits on us (OWNED
+        instead when a live lane opened it, issue #277), one TASK-CANDIDATE line per assigned ticket. Read-only. ROUTE starts the loops: fleet pr-loop sweep <file>.
   fleet pr-loop lane-state <lane>    internal (fleet-lifecycle park guard): "<state> <key>" of the lane's loop
 
 States: waiting-on-us | waiting-on-them | done. Registry: $FLEET_STATE/pr-loops.json (flock + tmp/rename).
@@ -419,6 +420,43 @@ def _roster():
 def lane_status(lane):
     e = _roster().get(lane)
     return (e.get("status") or "live") if isinstance(e, dict) else None
+
+
+def owner_lane(ev):
+    """Issue #277: the live worker lane that opened this PR, else None. The opener is the PR ledger's top row (#213,
+    what `fleet who-opened` prints first: hook, shim, then manual rows, then the earliest backfill link) that names a
+    lane. It owns the PR only while that lane is in roster.json and not parked or done; a pr-loop lane (the registry's
+    lane for any loop) never counts, so a loop that linked its own PR still gets LIVE or WAKE. Read-only, no backfill,
+    and it never raises: any trouble means not owned."""
+    try:
+        import fleet_pr_ledger as L
+        ref = L.parse_url(ev.get("url") or "")
+        k = L.key(*ref[:3]) if ref else None
+        if not k:
+            r = L.parse_ref(ev.get("key") or "")
+            if not r or (ev.get("host") or "github") != "github":
+                return None
+            k = L.key(*r)
+        rows = []
+        for r in L.read_rows():
+            try:
+                if L.key(r.get("host") or "github.com", r["repo"], r["number"]) == k and r.get("lane"):
+                    rows.append(r)
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not rows:
+            return None
+        rows.sort(key=lambda r: (L.RANK.get(r.get("source"), 9), r.get("at") or ""))
+        loops = {e.get("lane") for e in _read()["loops"].values() if isinstance(e, dict)}
+        lane = next((r["lane"] for r in rows if r["lane"] not in loops), None)
+        if not lane:
+            return None
+        e = _roster().get(lane)
+        if not isinstance(e, dict) or (e.get("status") or "live") != "live":
+            return None
+        return lane
+    except Exception:  # noqa: BLE001  the sweep must never fail on the ledger
+        return None
 
 
 def _apply_eval(entry, ev):
@@ -839,6 +877,11 @@ def cmd_sweep(a):
                 edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
             print("SKIP %s %s as=%s next=%s" % (key, ev["state"], ev["as"], json.dumps(ev["next"])))
             continue
+        owner = owner_lane(ev)
+        if owner:  # issue #277: the lane that opened it lands it; a loop lane would race it on the same branch
+            print("OWNED %s lane=%s as=%s state=%s next=%s" % (key, owner, ev["as"], ev["state"],
+                                                               json.dumps(ev["next"])))
+            continue
         try:
             verb, lane = start(key, ev["as"], a.cli, a.dir, a.no_proof, False, ev=ev, yes=a.yes)
             if verb != "START":
@@ -944,8 +987,12 @@ def discover(cfg, out_path=None, regex=None, env=None, keep=20):
         for x in old[:-keep]:
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(sweep_dir(), x))
-    pending = [ev for ev in res["evals"] if ev["state"] == WAITING and ev.get("as")]
-    return {"file": path, "evals": res["evals"], "pending": pending, "tickets": res["tickets"],
+    pending, owned = [], []
+    for ev in res["evals"]:
+        if ev["state"] == WAITING and ev.get("as"):
+            ev["owner"] = owner_lane(ev)  # issue #277: decided now, never baked into the snapshot file
+            (owned if ev["owner"] else pending).append(ev)
+    return {"file": path, "evals": res["evals"], "pending": pending, "owned": owned, "tickets": res["tickets"],
             "errors": res["errors"]}
 
 
@@ -963,6 +1010,10 @@ def cmd_discover(a):
         for ev in r["evals"]:
             if ev in r["pending"]:
                 print(pending_line(ev))
+            elif ev in r["owned"]:
+                print("OWNED %s host=%s as=%s lane=%s next=%s %s" % (
+                    ev["key"], ev.get("host") or "github", ev["as"], ev["owner"], json.dumps(ev["next"]),
+                    ev.get("url") or "-"))
             else:
                 print("QUIET %s host=%s as=%s state=%s" % (ev["key"], ev.get("host"), ev.get("as") or "none",
                                                           ev["state"]))
@@ -970,8 +1021,9 @@ def cmd_discover(a):
             print(H.task_candidate(t))
         for h, m in r["errors"]:
             print("ERROR %s: %s" % (h, m))
-        print("OK %d PRs, %d pending, %d tickets, %d errors; snapshots in %s (fleet pr-loop sweep %s)" % (
-            len(r["evals"]), len(r["pending"]), len(r["tickets"]), len(r["errors"]), r["file"], r["file"]))
+        owned = (" %d owned," % len(r["owned"])) if r["owned"] else ""
+        print("OK %d PRs, %d pending,%s %d tickets, %d errors; snapshots in %s (fleet pr-loop sweep %s)" % (
+            len(r["evals"]), len(r["pending"]), owned, len(r["tickets"]), len(r["errors"]), r["file"], r["file"]))
     sys.exit(1 if r["errors"] else 0)
 
 

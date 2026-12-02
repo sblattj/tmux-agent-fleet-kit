@@ -1401,8 +1401,16 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
   writes to DECIDE: `START <key> lane=<lane> as=<role> state=waiting-on-us next="..."`, `LIVE <key> lane=<lane> ...` (a
   live loop already working the PR), `WAKE <key> lane=<lane> ...` (a parked loop, or a live one whose last recorded
   state was not waiting-on-us: woken through `fleet send`, never relaunched),
-  `SKIP <key> waiting-on-them|done as=<role> next="..."`, `SKIP <key> not-ours`, or `FAIL <key> <why>`. The role is
-  derived per PR (ownership below) unless `--as` is given. Exit 1 when any line is FAIL.
+  `SKIP <key> waiting-on-them|done as=<role> next="..."`, `SKIP <key> not-ours`,
+  `OWNED <key> lane=<lane> as=<role> state=waiting-on-us next="..."` (#277: a live worker lane opened the PR, so it
+  lands it and no loop starts), or `FAIL <key> <why>`. The role is derived per PR (ownership below) unless `--as` is
+  given. Exit 1 when any line is FAIL.
+- Owned PRs (#277): a PR that waits on us is owned when its opener in the PR ledger (#213: the row `fleet who-opened`
+  ranks first that names a lane; hook, shim, then manual rows, then the earliest backfill link) is in `roster.json`
+  and not parked or done. A lane that is any loop's lane in `pr-loops.json` never counts, so a loop that linked its
+  own PR still gets LIVE or WAKE. Decided when `discover` or `sweep` runs, never stored in the snapshot file: once the
+  opener parks or leaves the roster, the PR is pending again. No backfill runs for this lookup, and a ledger it can't
+  read means not owned. `fleet pr-loop start` by hand does not check it.
 - `eval`: the predicate below on each snapshot (one object, a JSON list, or the JSONL a sweep reads). Text: `<key> as=<role> state=<state>`, then `  reason <code>: <text>`
   per reason, `  next: <action>`, `  then: <action>` per further action. `--json`: one object for one snapshot, a list for several,
   `{key, as, url, branch, headSha, ticket, state, reasons:[{code,text}], next, actions:[...]}`. Exit 0 on valid input,
@@ -1545,18 +1553,22 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   participants for reviewState and myStamp. Bitbucket keeps no commit on a vote, so `myStamp.sha` and
   `lastReviewedSha` are the current head.
 - `discover`: writes every snapshot to `$FLEET_STATE/pr-sweep/sweep-<utc>.jsonl` (newest 20 kept; `--out` to choose)
-  and prints `PENDING <key> host=<h> as=<role> next="<action>" <url>` per PR waiting on us, `QUIET <key> host=<h>
+  and prints `PENDING <key> host=<h> as=<role> next="<action>" <url>` per PR waiting on us,
+  `OWNED <key> host=<h> as=<role> lane=<lane> next="<action>" <url>` per PR that waits on us but a live lane opened
+  (#277; not counted as pending), `QUIET <key> host=<h>
   as=<role> state=<state>` for the rest, one `TASK-CANDIDATE ticket:<ref> <ref> "<title>" <url>` per assigned ticket,
   `ERROR <host> <why>` per failure, then `OK <n> PRs, <m> pending, <k> tickets, <e> errors; snapshots in <file>
-  (fleet pr-loop sweep <file>)`. Exit 1 on any error; one host's failure never stops the others.
+  (fleet pr-loop sweep <file>)` (with `<o> owned,` after the pending count when any PR is owned). Exit 1 on any error; one host's failure never stops the others.
 - WATCH (`fleet watch run`, step `prSweep`, state `$FLEET_STATE/watch/pr-sweep.json`): when due it runs `discover`
   and sends DECIDE one `PR-SWEEP <n> pending: <key>(as=<role>,host=<host>) ... file=<snapshots>` line for PRs that
   are new or changed (a new role, head or next action), one TASK-CANDIDATE per new ticket, and one `FYI WATCH: pr
-  sweep host <name> failed: <why>` per distinct failure. Run result: `prSweep: {prs, pending, sent, tickets, errors,
-  file, at, hosts, failedHosts: [{host, reasons, count}]}`, `"skipped"` when not due, `"failed"` when the sweep raised
+  sweep host <name> failed: <why>` per distinct failure. Owned PRs (#277) are never in the line or its count. Run
+  result: `prSweep: {prs, pending, owned, sent, tickets, errors, file, at, hosts, failedHosts: [{host, reasons,
+  count}]}`, `"skipped"` when not due, `"failed"` when the sweep raised
   (then `prSweepFailure: {failedAt, reason}`, reason = the exception type). WATCH never sends to ROUTE and never posts.
 - Run output (#261): each pass that sweeps prints, in plain (non `--json`) mode and to the watch log,
   `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`
+  (`owned=<n>` before `sent=` when a live lane owns any PR, #277)
   (`hosts` = configured PR hosts, `tickets` = new tickets this pass), then one
   `fleet watch: pr-sweep host <name> failed: <reasons> (<n> error[s])` per failing host or ticket source, `<name>` from
   watch.json. Reasons come from `sweep_reason`'s fixed set (`http-NNN`, `timeout`, `rate-limited`, `auth`,

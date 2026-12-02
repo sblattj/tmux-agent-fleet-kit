@@ -677,6 +677,7 @@ class TestOwnedByLiveLane(SweepCase):
         self.roster("parked")
         _out, snaps = self.discover()
         self.assertEqual(self.fleet("pr-loop", "sweep", snaps).returncode, 0)  # starts prl-widget-12 (live)
+        os.remove(os.path.join(self.state, "pr-ledger.jsonl"))  # the loop lane is the PR's only (so top) ledger row
         r = self.fleet("pr-ledger", "record", self.URL, "--lane", "prl-widget-12", "--cli", "claude",
                        "--session", "99999999-2222-3333-4444-555555555555")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The PR sweep no longer starts a pr-loop lane for a PR a live worker lane opened. Before, WATCH's sweep listed such a PR as pending (a failing build on our own PR, say) while the lane that opened it was still driving its CI, and `fleet pr-loop sweep` started a `prl-*` lane that raced the owner on the same branch, so ROUTE had to drop the item by hand. Now `fleet pr-loop discover` and `fleet pr-loop sweep` look up the PR's opener in the PR ledger (the row `fleet who-opened` ranks first that names a lane). When that lane is in the roster and not parked or done, discover prints `OWNED <key> host=<h> as=<role> lane=<name> ...` instead of `PENDING`, sweep prints `OWNED <key> lane=<name> ...` and starts nothing, and WATCH's `PR-SWEEP <n> pending:` line to DECIDE counts and lists only the PRs that are really pending. The run result gains `owned`, and the run line shows `owned=<n>` when it is above zero. Ownership is decided each time the sweep runs, never stored in the snapshot file, so once the opener parks or leaves the roster the PR is pending again and gets its loop. A lane that is a pr-loop's own lane never counts as an owner, so an existing loop still gets LIVE or WAKE. The lookup runs no backfill and treats an unreadable ledger as "not owned". `test/test_pr_sweep.py` (`TestOwnedByLiveLane`) uses its own temp state, a fake roster, a ledger row written by the real `fleet pr-ledger record`, a fake `gh` and a stub launcher. With the opener live, a failing-build PR of ours shows OWNED in discover, sweep and WATCH and starts no loop (red on v0.56.0). With the opener parked, or gone from the roster, it shows pending and starts one loop (controls). roles/route.md, roles/watch.md, their codex twins and INTERFACES.md say so. (#277)
+
 ## v0.56.0 (2026-12-02)
 
 ### Changed
