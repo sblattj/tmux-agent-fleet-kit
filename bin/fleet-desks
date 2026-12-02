@@ -36,6 +36,10 @@
 # no pane or window id changes. Lanes open at index 3 and up (fleet launch). A dead desk is relaunched into its
 # pair's window: a dead right desk splits right of the live left one, a dead left desk splits beside the live right
 # one and is swapped to the left.
+# One run at a time (issue #228): a run (not --dry-run) takes the fleet-wide desks layout lock
+# $FLEET_STATE/locks/desks-layout, waiting up to FLEET_DESKS_LOCK_WAIT seconds (900) for another desks up or desks
+# restart to finish (a holder whose pid is gone is taken over). A layout step on another desk's pane that went away
+# under the run (a swap, a tidy, a window move, a tag) is skipped with a WARN; it never ends desks up.
 # Never touches other lanes: a live ORCHESTRATOR or DECISIONS (pre-desks names) keeps its window, pane, roster
 # entry and inbox; the new desks start beside it under their own names.
 # --handoff DIR (migration from pre-kit desks, issue #9): each desk this run launches starts on its predecessor's
@@ -98,6 +102,16 @@ tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
 pane_alive() { [ -n "${1:-}" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$1 0"; }
 live() { pane_alive "$(roster_get "$1" pane)"; } # name -> 0 when its roster pane is a live tmux pane
+# issue #228: another desk's pane can go away between a live check and the tmux call that uses it (a desk stopped or
+# restarted at that moment). A layout step on such a pane is skipped with a WARN, never the end of desks up (set -e).
+# what tmux-args... -> 0 when tmux did it; 1 (after the WARN) when it failed. Always call it as `tsoft ... || ...`.
+tsoft() {
+  local what=$1 err; shift
+  if err=$(tm "$@" 2>&1 >/dev/null); then return 0; fi
+  echo "WARN $what: tmux $1 failed (${err:-no output}; a desk pane changed under this run?): skipped"
+  return 1
+}
+. "$BINDIR/../lib/fleet_desks_lock.sh"  # needs STATE (issue #228)
 ROLES_PY=$BINDIR/../lib/fleet_roles.py
 file_desks() { # roles.toml desks list (upper case, space-joined) when the file sets one, else nothing
   local out v src
@@ -196,6 +210,15 @@ if [ -n "$hdir" ]; then
   done
 fi
 
+# issue #228: one desks up (or desks restart's stop + desks up) arranges the desk windows at a time; a restart runner
+# that already holds the lock passes its pid in FLEET_DESKS_LOCK_HOLDER
+if [ "$dry" = 0 ] && [ "$(desks_lock_holder)" != "${FLEET_DESKS_LOCK_HOLDER:-none}" ]; then
+  if ! lh=$(desks_lock_take $$ "${FLEET_DESKS_LOCK_WAIT:-900}"); then
+    die "another fleet desks up or desks restart (pid $lh) still holds the desks layout lock $DESKS_LOCK after ${FLEET_DESKS_LOCK_WAIT:-900}s; run it again once that one is done"
+  fi
+  trap 'desks_lock_drop $$' EXIT
+fi
+
 lopts=(--cli "$cli" --dir "$dir")
 [ -z "$model" ] || lopts+=(--model "$model")
 [ "$noproof" = 0 ] || lopts+=(--no-proof)
@@ -280,7 +303,7 @@ launch_desk() { # desk [extra fleet launch args...]
       run "$FLEET" launch "${lopts[@]}" ${dcli:+--cli "$dcli"} ${dmodel:+--model "$dmodel"} --no-desks --role "$r" "$@" "$d" resume "$sid"
       [ "$d" != WATCH ] || watch_launched=1
       case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
-      [ "$dry" = 1 ] || tm set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r"
+      [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true
       return 0
     fi
     echo "$d has no session to resume; it starts a new one"
@@ -303,14 +326,14 @@ launch_desk() { # desk [extra fleet launch args...]
   run "$FLEET" launch "${lopts[@]}" ${dm:+--model "$dm"} --role "$r" "$@" "$d" desk "$text"
   [ "$d" != WATCH ] || watch_launched=1
   case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
-  [ "$dry" = 1 ] || tm set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r"
+  [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true
 }
 
 watch_column() { # WATCH reopened beside a WATCH status pane that outlived it: move WATCH back on top of the left column
   local wp sp
   [ "$dry" = 0 ] || return 0
   wp=$(roster_get WATCH pane)
-  sp=$(tm list-panes -t "$wp" -F '#{pane_id} #{pane_dead} #{@fleet-watch-status}' 2>/dev/null | awk '$2==0 && $3==1 {print $1; exit}')
+  sp=$(tm list-panes -t "$wp" -F '#{pane_id} #{pane_dead} #{@fleet-watch-status}' 2>/dev/null | awk '$2==0 && $3==1 {print $1; exit}' || true)
   [ -n "$sp" ] || return 0
   if tm join-pane -d -v -b -s "$wp" -t "$sp" 2>/dev/null; then
     tm resize-pane -t "$sp" -y 12 2>/dev/null || true
@@ -329,7 +352,8 @@ pair() { # window left right [above-left]: one split window, left desk | right d
     launch_desk "$l" --split below --of "$4"; changed=1 lup=1
   elif live "$r"; then  # half-dead pair: open the left desk beside the live right one, then swap it to the left
     launch_desk "$l" --split-right-of "$r"
-    [ "$dry" = 1 ] || tm swap-pane -d -s "$(roster_get "$l" pane)" -t "$(roster_get "$r" pane)"
+    # issue #228: $r may be restarting right now (its pane just stopped); the tidy step puts the panes in order later
+    [ "$dry" = 1 ] || tsoft "window $w: $l to the left of $r" swap-pane -d -s "$(roster_get "$l" pane)" -t "$(roster_get "$r" pane)" || true
     [ "$l" != WATCH ] || watch_column
     changed=1 lup=1
   else launch_desk "$l"; changed=1 lup=1
@@ -342,7 +366,7 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   fi
   [ "$dry" = 0 ] && [ "$changed" = 1 ] || return 0
   for d in "$l" "$r"; do
-    if live "$d"; then tm rename-window -t "$(roster_get "$d" pane)" "$w"; return 0; fi
+    if live "$d"; then tsoft "window $w: rename" rename-window -t "$(roster_get "$d" pane)" "$w" || true; return 0; fi
   done
 }
 
@@ -383,17 +407,18 @@ tidy_deska() { # after a deskA repair (or OUTBOX moved out): AUTH (40%) over ROU
   for d in ROUTE DECIDE AUTH; do up_ok "$d" || live "$d" || return 0; done
   if [ "$dry" = 1 ]; then echo "window deskA: tidy layout AUTH over ROUTE | DECIDE (after a launch)"; return 0; fi
   for d in ROUTE DECIDE AUTH; do live "$d" || return 0; done
-  wid=$(tm display-message -p -t "$(roster_get ROUTE pane)" '#{window_id}')
+  wid=$(tm display-message -p -t "$(roster_get ROUTE pane)" '#{window_id}' 2>/dev/null) || { echo "WARN deskA: ROUTE's pane changed under this run; layout left alone"; return 0; }
   for d in DECIDE AUTH; do
     [ "$(tm display-message -p -t "$(roster_get "$d" pane)" '#{window_id}')" = "$wid" ] || { echo "WARN deskA: $d is not in ROUTE's window; layout left alone"; return 0; }
   done
   [ "$(tm list-panes -t "$wid" -F x | wc -l | tr -d ' ')" = 3 ] || { echo "WARN deskA has panes beyond its desks; layout left alone"; return 0; }
   want=("$(roster_get AUTH pane)" "$(roster_get ROUTE pane)" "$(roster_get DECIDE pane)")
   for i in "${!want[@]}"; do  # a custom layout fills its cells in pane order: AUTH, ROUTE, DECIDE
-    cur=$(tm list-panes -t "$wid" -F '#{pane_id}' | sed -n "$((i+1))p")
-    [ "$cur" = "${want[$i]}" ] || tm swap-pane -d -s "${want[$i]}" -t "$cur"
+    cur=$(tm list-panes -t "$wid" -F '#{pane_id}' 2>/dev/null | sed -n "$((i+1))p" || true)
+    [ "$cur" = "${want[$i]}" ] || tsoft "deskA layout" swap-pane -d -s "${want[$i]}" -t "$cur" || return 0
   done
-  W=$(tm display-message -p -t "$wid" '#{window_width}'); H=$(tm display-message -p -t "$wid" '#{window_height}')
+  W=$(tm display-message -p -t "$wid" '#{window_width}' 2>/dev/null) && H=$(tm display-message -p -t "$wid" '#{window_height}' 2>/dev/null) \
+    || { echo "WARN deskA: its window changed under this run; layout left as is"; return 0; }
   lw=$(( (W - 1) / 2 )); rw=$(( W - 1 - lw )); ah=$(( (H - 1) * 40 / 100 )); [ "$ah" -ge 1 ] || ah=1; rh=$(( H - 1 - ah ))
   right="${rw}x${H},$((lw + 1)),0,${want[2]#%}"
   body="${W}x${H},0,0{${lw}x${H},0,0[${lw}x${ah},0,0,${want[0]#%},${lw}x${rh},0,$((ah + 1)),${want[1]#%}],${right}}"
@@ -407,17 +432,18 @@ tidy_deskb() { # after a deskB launch (or BROWSE moved out): WATCH (and its stat
   for d in WATCH LEARN; do up_ok "$d" || live "$d" || return 0; done # as in tidy_deska
   if [ "$dry" = 1 ]; then echo "window deskB: tidy layout WATCH | LEARN (after a launch)"; return 0; fi
   for d in WATCH LEARN; do live "$d" || return 0; done
-  wid=$(tm display-message -p -t "$(roster_get WATCH pane)" '#{window_id}')
+  wid=$(tm display-message -p -t "$(roster_get WATCH pane)" '#{window_id}' 2>/dev/null) || { echo "WARN deskB: WATCH's pane changed under this run; layout left alone"; return 0; }
   [ "$(tm display-message -p -t "$(roster_get LEARN pane)" '#{window_id}')" = "$wid" ] || { echo "WARN deskB: LEARN is not in WATCH's window; layout left alone"; return 0; }
-  sp=$(tm list-panes -t "$wid" -F '#{pane_id} #{@fleet-watch-status}' | awk '$2==1 {print $1; exit}')
-  n=$(tm list-panes -t "$wid" -F x | wc -l | tr -d ' ')
+  sp=$(tm list-panes -t "$wid" -F '#{pane_id} #{@fleet-watch-status}' 2>/dev/null | awk '$2==1 {print $1; exit}' || true)
+  n=$(tm list-panes -t "$wid" -F x 2>/dev/null | wc -l | tr -d ' ' || true)
   [ "$n" = $(( 2 + (${#sp} > 0) )) ] || { echo "WARN deskB has panes beyond its desks; layout left alone"; return 0; }
   want=("$(roster_get WATCH pane)"); [ -z "$sp" ] || want+=("$sp"); want+=("$(roster_get LEARN pane)")
   for i in "${!want[@]}"; do  # a custom layout fills its cells in pane order
-    cur=$(tm list-panes -t "$wid" -F '#{pane_id}' | sed -n "$((i+1))p")
-    [ "$cur" = "${want[$i]}" ] || tm swap-pane -d -s "${want[$i]}" -t "$cur"
+    cur=$(tm list-panes -t "$wid" -F '#{pane_id}' 2>/dev/null | sed -n "$((i+1))p" || true)
+    [ "$cur" = "${want[$i]}" ] || tsoft "deskB layout" swap-pane -d -s "${want[$i]}" -t "$cur" || return 0
   done
-  W=$(tm display-message -p -t "$wid" '#{window_width}'); H=$(tm display-message -p -t "$wid" '#{window_height}')
+  W=$(tm display-message -p -t "$wid" '#{window_width}' 2>/dev/null) && H=$(tm display-message -p -t "$wid" '#{window_height}' 2>/dev/null) \
+    || { echo "WARN deskB: its window changed under this run; layout left as is"; return 0; }
   lw=$(( (W - 1) / 2 )); rw=$(( W - 1 - lw ))
   if [ -n "$sp" ]; then
     sh=12; [ "$sh" -lt $(( H - 2 )) ] || sh=$(( (H - 1) / 2 )); wh=$(( H - 1 - sh ))
@@ -450,7 +476,7 @@ move_to_deskc() { # desk: a live desk still in deskA or deskB moves into deskC, 
   misplaced "$d" || return 0
   p=$(roster_get "$d" pane)
   if [ "$dry" = 1 ]; then echo "would move $d (pane $p) to deskC"; return 0; fi
-  from=$(tm list-panes -t "$(win_of "$d")" -F '#{@fleet-desk}' | grep -E "$OTHER_DESKS_RE" | head -1)
+  from=$(tm list-panes -t "$(win_of "$d")" -F '#{@fleet-desk}' 2>/dev/null | grep -E "$OTHER_DESKS_RE" | head -1 || true)
   home=$(deskc_home)
   tgt=; [ -z "$home" ] || tgt=$(roster_get "$home" pane)
   case $d:$home in
@@ -476,7 +502,7 @@ deskc() { # window deskC: LISTEN, then the moves from a fleet before deskC, then
   elif live BROWSE && ! misplaced BROWSE; then launch_desk LISTEN --split above --of BROWSE --size 60; changed=1
   elif live OUTBOX && ! misplaced OUTBOX; then
     launch_desk LISTEN --split-right-of OUTBOX
-    [ "$dry" = 1 ] || tm swap-pane -d -s "$(roster_get LISTEN pane)" -t "$(roster_get OUTBOX pane)"
+    [ "$dry" = 1 ] || tsoft "deskC: LISTEN to the left of OUTBOX" swap-pane -d -s "$(roster_get LISTEN pane)" -t "$(roster_get OUTBOX pane)" || true
     changed=1
   else launch_desk LISTEN; changed=1
   fi
@@ -488,7 +514,7 @@ deskc() { # window deskC: LISTEN, then the moves from a fleet before deskC, then
   elif [ "$dry" = 1 ] || live LISTEN; then launch_desk BROWSE --split below --of LISTEN --size 40; changed=1
   elif live OUTBOX && ! misplaced OUTBOX; then
     launch_desk BROWSE --split-right-of OUTBOX
-    tm swap-pane -d -s "$(roster_get BROWSE pane)" -t "$(roster_get OUTBOX pane)"
+    tsoft "deskC: BROWSE to the left of OUTBOX" swap-pane -d -s "$(roster_get BROWSE pane)" -t "$(roster_get OUTBOX pane)" || true
     changed=1
   else launch_desk BROWSE; changed=1
   fi
@@ -504,7 +530,7 @@ deskc() { # window deskC: LISTEN, then the moves from a fleet before deskC, then
   fi
   [ "$dry" = 0 ] || return 0
   home=$(deskc_home)
-  [ -z "$home" ] || [ "$changed$deskc_moved" = 00 ] || tm rename-window -t "$(roster_get "$home" pane)" deskC
+  [ -z "$home" ] || [ "$changed$deskc_moved" = 00 ] || tsoft "window deskC: rename" rename-window -t "$(roster_get "$home" pane)" deskC || true
 }
 
 tidy_deskc() { # after a deskC launch or move: LISTEN (60%) over BROWSE (40%) left | OUTBOX full height right
@@ -513,7 +539,7 @@ tidy_deskc() { # after a deskC launch or move: LISTEN (60%) over BROWSE (40%) le
   [ "$deskc_launched" = 1 ] || [ "$deskc_moved" = 1 ] || return 0
   if [ "$dry" = 1 ]; then echo "window deskC: tidy layout LISTEN over BROWSE | OUTBOX (after a launch)"; return 0; fi
   live LISTEN || return 0
-  wid=$(win_of LISTEN)
+  wid=$(win_of LISTEN) || { echo "WARN deskC: LISTEN's pane changed under this run; layout left alone"; return 0; }
   l=$(roster_get LISTEN pane) b= o=
   if live BROWSE && [ "$(win_of BROWSE)" = "$wid" ]; then b=$(roster_get BROWSE pane); fi
   if live OUTBOX && [ "$(win_of OUTBOX)" = "$wid" ]; then o=$(roster_get OUTBOX pane); fi
@@ -522,10 +548,11 @@ tidy_deskc() { # after a deskC launch or move: LISTEN (60%) over BROWSE (40%) le
   [ "$(tm list-panes -t "$wid" -F x | wc -l | tr -d ' ')" = "$n" ] || { echo "WARN deskC has panes beyond its desks; layout left alone"; return 0; }
   want=("$l"); [ -z "$b" ] || want+=("$b"); [ -z "$o" ] || want+=("$o")
   for i in "${!want[@]}"; do  # a custom layout fills its cells in pane order: LISTEN, BROWSE, OUTBOX
-    cur=$(tm list-panes -t "$wid" -F '#{pane_id}' | sed -n "$((i+1))p")
-    [ "$cur" = "${want[$i]}" ] || tm swap-pane -d -s "${want[$i]}" -t "$cur"
+    cur=$(tm list-panes -t "$wid" -F '#{pane_id}' 2>/dev/null | sed -n "$((i+1))p" || true)
+    [ "$cur" = "${want[$i]}" ] || tsoft "deskC layout" swap-pane -d -s "${want[$i]}" -t "$cur" || return 0
   done
-  W=$(tm display-message -p -t "$wid" '#{window_width}'); H=$(tm display-message -p -t "$wid" '#{window_height}')
+  W=$(tm display-message -p -t "$wid" '#{window_width}' 2>/dev/null) && H=$(tm display-message -p -t "$wid" '#{window_height}' 2>/dev/null) \
+    || { echo "WARN deskC: its window changed under this run; layout left as is"; return 0; }
   lw=$W rw=0; if [ -n "$o" ]; then lw=$(( (W - 1) / 2 )); rw=$(( W - 1 - lw )); fi
   bh=$(( (H - 1) * 40 / 100 )); [ "$bh" -ge 1 ] || bh=1; lh=$(( H - 1 - bh ))
   if [ -n "$b" ]; then left="${lw}x${H},0,0[${lw}x${lh},0,0,${l#%},${lw}x${bh},0,$((lh + 1)),${b#%}]"
@@ -546,7 +573,7 @@ status_pane() { # the WATCH window's non-LLM pane: `fleet watch status`, split u
   fi
   wp=$(roster_get WATCH pane)
   pane_alive "$wp" || { echo "no live WATCH desk: no WATCH status pane"; return 0; }
-  sp=$(tm list-panes -s -t "=$SESSION" -F '#{pane_id} #{pane_dead} #{@fleet-watch-status}' 2>/dev/null | awk '$2==0 && $3==1 {print $1; exit}')
+  sp=$(tm list-panes -s -t "=$SESSION" -F '#{pane_id} #{pane_dead} #{@fleet-watch-status}' 2>/dev/null | awk '$2==0 && $3==1 {print $1; exit}' || true)
   if [ -n "$sp" ]; then echo "WATCH status pane already live (pane $sp)"; return 0; fi
   # issue #190: under load the pty pool can run dry for a moment ("fork failed: Device not configured"): retry with a
   # bound (FLEET_PANE_RETRY, 30 s), and a split that still fails is a warning, never the end of desks up
@@ -560,8 +587,8 @@ status_pane() { # the WATCH window's non-LLM pane: `fleet watch status`, split u
     sleep 1
   done
   rm -f "$ef"
-  tm set-option -p -t "$sp" @fleet-watch-status 1
-  tm select-pane -t "$sp" -T WATCH-status
+  tsoft "WATCH status pane tag" set-option -p -t "$sp" @fleet-watch-status 1 || return 0
+  tsoft "WATCH status pane title" select-pane -t "$sp" -T WATCH-status || true
   echo "OK WATCH status pane $sp"
 }
 
@@ -581,12 +608,13 @@ slot() { # window index desk...: move the window of the first live desk named to
   if [ "$dry" = 1 ]; then echo "window $w: placed at index $idx"; return 0; fi
   for x in "$@"; do if live "$x"; then d=$x; break; fi; done
   [ -n "$d" ] || { echo "no live $*: window $w not placed"; return 0; }
-  wid=$(tm display-message -p -t "$(roster_get "$d" pane)" '#{window_id}')
-  cur=$(tm display-message -p -t "$wid" '#{window_index}')
+  wid=$(tm display-message -p -t "$(roster_get "$d" pane)" '#{window_id}' 2>/dev/null) \
+    && cur=$(tm display-message -p -t "$wid" '#{window_index}' 2>/dev/null) \
+    || { echo "WARN window $w: $d's pane changed under this run; not placed"; return 0; }
   [ "$cur" != "$idx" ] || { echo "window $w already at index $idx"; return 0; }
-  occ=$(tm list-windows -t "=$SESSION" -F '#{window_index} #{window_id}' | awk -v i="$idx" '$1==i {print $2; exit}')
-  if [ -n "$occ" ]; then tm swap-window -d -s "$wid" -t "$occ"  # the window that sat there takes the desk's old index
-  else tm move-window -d -s "$wid" -t "=$SESSION:$idx"
+  occ=$(tm list-windows -t "=$SESSION" -F '#{window_index} #{window_id}' 2>/dev/null | awk -v i="$idx" '$1==i {print $2; exit}' || true)
+  if [ -n "$occ" ]; then tsoft "window $w" swap-window -d -s "$wid" -t "$occ" || return 0  # the window that sat there takes the desk's old index
+  else tsoft "window $w" move-window -d -s "$wid" -t "=$SESSION:$idx" || return 0
   fi
   echo "OK window $w moved to index $idx"
 }

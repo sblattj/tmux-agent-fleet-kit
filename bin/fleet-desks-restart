@@ -21,9 +21,15 @@
 #      FAIL "already live" and leave DESK down, so it stops nothing and reports FAIL with that pid and its argv.
 #      This check runs under --no-proof too, unlike fleet launch, which skips its own name check under --no-proof:
 #      a restart stops a live desk, so it keeps the safer side (a held name stops nothing).
-#   2. stops DESK (as fleet stop does) and runs `fleet desks up --only DESK --resume --reopen DESK`, so DESK resumes
-#      its own roster session id in its own window and place (an idle-parked desk is brought back too).
-#   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT: the role text the relaunch runs on
+#   2. takes the fleet-wide desks layout lock ($FLEET_STATE/locks/desks-layout, issue #228; a plain fleet desks up
+#      takes it too), reads idle once more under it, stops DESK (as fleet stop does) and runs
+#      `fleet desks up --only DESK --resume --reopen DESK`, so DESK resumes its own roster session id in its own window
+#      and place (an idle-parked desk is brought back too), then drops the lock. Restarts of several desks queued at
+#      once so take turns at this step and never stop a pane another desk's layout step is using. Waiting for the
+#      lock counts against --timeout; past it, nothing is stopped and the outcome is FAIL naming the holder pid.
+#   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT. The verdict is DESK's own pane
+#      (issue #228): when desks up exits non-zero after DESK is back on a new live pane with its own session (a later
+#      layout step failed), the outcome is OK with a WARN, never "is down". ROLE-CURRENT: the role text the relaunch runs on
 #      starts with the kit's current roles/<role>.md. claude: the role prompt file the new launch script hands it.
 #      codex, kiro, agy, opencode (issue #172): the launch script passes the role (-p / --agent fleet-<role>) and the
 #      CLI's role install holds the current text (lib/fleet_role_text.py); stale or missing is FAIL, naming the file
@@ -79,6 +85,7 @@ LOCK=$STATE/locks/desk-restart-$desk
 WIN=desk-restart-$desk
 command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
 command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
+. "$ROOT/lib/fleet_desks_lock.sh"  # issue #228: the fleet-wide desks layout lock (needs STATE)
 
 # ------------------------------------------------------------------ the runner (in the fleet-bg window, or --wait)
 log() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" | tee -a "$LOG"; }
@@ -150,9 +157,14 @@ role_current() { # -> prints ROLE-CURRENT ok|FAIL|unverified ...; 1 on FAIL, 2 w
     echo "ROLE-CURRENT FAIL $src does not start with the current $want$hint"; return 1
   fi
 }
+layout_lock() { # deadline -> 0 once this runner holds the desks layout lock; 1 (prints the holder) past the deadline
+  local left=$(( $1 - $(date +%s) ))
+  [ "$left" -ge 1 ] || left=1
+  desks_lock_take $$ "${FLEET_DESKS_LOCK_WAIT:-$left}"
+}
 runner() {
-  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm=
-  trap 'rm -rf "${LOCK:?}"' EXIT
+  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm= lh upwarn=
+  trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
   log "restart $desk: session $sid, pane ${pane:-none}, timeout ${timeout}s, runner pid $$"
   start=$(date +%s); dl=$((start + timeout))
@@ -161,7 +173,20 @@ runner() {
     while :; do
       if why=$(idle_now "$pane" "$sid"); then ok=$((ok + 1)); else ok=0; fi
       case $why in *"background task running"*) bgseen=1 ;; *) bgseen= ;; esac
-      [ "$ok" -lt 2 ] || break
+      if [ "$ok" -ge 2 ]; then
+        # issue #228: stop + desks up run under the fleet-wide layout lock, so a concurrent restart of another desk
+        # never stops a pane this desk's layout step is about to use. The idle wait stays outside the lock.
+        if [ "$(desks_lock_holder)" != $$ ]; then
+          [ -z "$(desks_lock_holder)" ] || log "waiting for the desks layout lock (held by pid $(desks_lock_holder): another desks up or desks restart)"
+          if ! lh=$(layout_lock "$dl"); then
+            log "FAIL the desks layout lock is still held by pid $lh after ${timeout}s: nothing stopped"
+            tell "desk restart of $desk FAILED: another desks up or desks restart (pid $lh) held the desks layout lock past ${timeout}s; nothing was stopped. Log: $LOG"
+            return 1
+          fi
+        fi
+        if why=$(idle_now "$pane" "$sid"); then break; fi
+        ok=0; desks_lock_drop $$  # busy again while it waited for the lock: back to waiting for idle
+      fi
       if [ "$(date +%s)" -ge "$dl" ]; then
         log "FAIL $desk still busy after ${timeout}s ($why): nothing stopped"
         tell "desk restart of $desk FAILED: still busy after ${timeout}s ($why); nothing was stopped. Log: $LOG"
@@ -190,20 +215,34 @@ runner() {
     log "$desk has no live pane: starting it"
     held=$(foreign_holders "")
     [ -z "$held" ] || log "WARN the name $desk is held: $(printf '%s' "$held" | tr '\t\n' ' ;'); the relaunch will likely fail"
+    if ! lh=$(layout_lock "$dl"); then
+      log "FAIL the desks layout lock is still held by pid $lh after ${timeout}s: $desk not started"
+      tell "desk restart of $desk FAILED: another desks up or desks restart (pid $lh) held the desks layout lock past ${timeout}s; $desk was not started. Log: $LOG"
+      return 1
+    fi
   fi
   up=(desks up --only "$desk" --resume --reopen "$desk")
   [ -z "$dir" ] || [ ! -d "$dir" ] || up+=(--dir "$dir")
   [ "$noproof" = 0 ] || up+=(--no-proof)
   log "running fleet ${up[*]}"
   local upout=$STATE/log/desk-restart-$desk.up.out why_up
-  set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
+  set +e; env -u FLEET_ROLE -u FLEET_NAME FLEET_DESKS_LOCK_HOLDER=$$ "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
   newp=$(roster_get "$desk" pane); newsid=$(roster_get "$desk" session_id)
   if [ "$rc" != 0 ] && grep -q 'already live (pid' "$upout" 2>/dev/null; then
     # issue #180: the stopped CLI may still be exiting; give it a moment and try once more
     log "desks up says the name $desk is still live; retrying once in ${FLEET_RESTART_RETRY_WAIT:-5}s"
     sleep "${FLEET_RESTART_RETRY_WAIT:-5}"
-    set +e; env -u FLEET_ROLE -u FLEET_NAME "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
+    set +e; env -u FLEET_ROLE -u FLEET_NAME FLEET_DESKS_LOCK_HOLDER=$$ "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
     newp=$(roster_get "$desk" pane); newsid=$(roster_get "$desk" session_id)
+  fi
+  desks_lock_drop $$
+  if [ "$rc" != 0 ] && pane_alive "$newp" && [ "$newp" != "$pane" ] && [ "$newsid" = "$sid" ]; then
+    # issue #228: the verdict is the desk's own pane, not desks up's exit code: back on a new live pane with its own
+    # session, a later step of desks up that failed (a layout step on another desk's pane) is a warning
+    why_up=$(grep -E '^(FAIL |can.t find )' "$upout" 2>/dev/null | tail -1 | cut -c1-200 || true)
+    upwarn="; WARN desks up exit $rc after $desk was back${why_up:+ ($why_up)}: the desk windows may need fleet desks up"
+    log "WARN desks up exit $rc, but $desk is back on live pane $newp with its own session${why_up:+ ($why_up)}"
+    rc=0
   fi
   if [ "$rc" != 0 ] || ! pane_alive "$newp" || [ "$newp" = "$pane" ]; then
     held=$(foreign_holders "$newp")
@@ -221,13 +260,13 @@ runner() {
   fi
   set +e; rc_line=$(role_current); rc=$?; set -e
   log "$rc_line"
-  if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line$rearm. Log: $LOG"; return 1; fi
+  if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line$rearm$upwarn. Log: $LOG"; return 1; fi
   if [ "$rc" = 2 ]; then  # issue #172: back, but its role text could not be checked: say so, never plain done
-    tell "desk restart of $desk done, but its role is NOT verified: pane $pane -> $newp, same session $sid, $rc_line$rearm. Log: $LOG"
+    tell "desk restart of $desk done, but its role is NOT verified: pane $pane -> $newp, same session $sid, $rc_line$rearm$upwarn. Log: $LOG"
     log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s; ROLE-CURRENT unverified"
     return 0
   fi
-  tell "desk restart of $desk done: pane $pane -> $newp, same session $sid, ${rc_line%% (*}$rearm. Log: $LOG"
+  tell "desk restart of $desk done: pane $pane -> $newp, same session $sid, ${rc_line%% (*}$rearm$upwarn. Log: $LOG"
   log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s"
 }
 if [ "$run_mode" = 1 ]; then runner; exit $?; fi
