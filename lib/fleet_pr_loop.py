@@ -601,8 +601,8 @@ comments(last:100){nodes{databaseId author{login} createdAt body}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}}"""
 
 
-def _gh(args):
-    r = _run(["gh"] + args, timeout=120)
+def _gh(args, token=None):
+    r = _run(["gh"] + args, timeout=120, **({"env": dict(os.environ, GH_TOKEN=token)} if token else {}))
     if r.returncode != 0:
         raise RuntimeError("gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or r.stdout.strip())[-300:]))
     return r.stdout
@@ -612,13 +612,13 @@ def _login(o):
     return ((o or {}).get("login") or (o or {}).get("slug") or "") if isinstance(o, dict) else ""
 
 
-def snapshot_github(key, me=None, regex=None):
+def snapshot_github(key, me=None, regex=None, token=None):
     repo, n = parse_key(key)
     owner, name = repo.split("/", 1)
     if not me:
-        me = _gh(["api", "user", "--jq", ".login"]).strip()
+        me = _gh(["api", "user", "--jq", ".login"], token=token).strip()
     d = json.loads(_gh(["api", "graphql", "-f", "query=" + GQL, "-f", "o=" + owner, "-f", "r=" + name,
-                        "-F", "n=%d" % n]))
+                        "-F", "n=%d" % n], token=token))
     p = ((d.get("data") or {}).get("repository") or {}).get("pullRequest")
     if not p:
         raise RuntimeError("gh api graphql: no pull request %s" % key)
@@ -679,7 +679,7 @@ def snapshot_github(key, me=None, regex=None):
     tid = ticket_id(snap, regex)
     if tid and tid.startswith("#"):
         try:
-            iss = json.loads(_gh(["api", "repos/%s/issues/%s" % (repo, tid[1:])]))
+            iss = json.loads(_gh(["api", "repos/%s/issues/%s" % (repo, tid[1:])], token=token))
             snap["ticket"] = {"id": tid, "assignee": [_login(a) for a in iss.get("assignees") or []]}
         except (RuntimeError, ValueError):
             pass

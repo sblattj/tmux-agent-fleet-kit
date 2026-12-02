@@ -1466,16 +1466,21 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
 ```
 "prSweep": {"everyMin": 15,                                   default 15; WATCH runs the sweep when due
   "hosts": [{"kind": "github", "name": "gh", "me": "login"},  me optional (else `gh api user`)
+            {"kind": "github", "name": "gh-2", "account": "<login>"},  a second gh account: its token
+                                                          (`gh auth token --user <login>`) for every read;
+                                                          or "auth": {"type": "bearer", "token": "<ref>"}
             {"kind": "bitbucket", "name": "bb", "api": "https://api.bitbucket.org/2.0",   api optional
              "repos": ["workspace/repo", ...] | "accepted",   "accepted": fleet watch repos accepted list
              "auth": {"type": "basic", "user": "<name>", "token": "env:BB_TOKEN"}},    or bearer; refs only
             {"kind": "gitlab", "name": "gl", "api": "https://gitlab.com/api/v4",      api optional (self-managed)
              "auth": {"type": "bearer", "token": "keychain:gitlab-token"}}],          read_api scope
-  "tickets": [{"kind": "github"},                              is:issue is:open assignee:@me
+  "tickets": [{"kind": "github"},                              is:issue is:open assignee:@me (account/auth too)
               {"kind": "jira", "api": "https://<site>.atlassian.net", "auth": {...}, "jql": "..."}]}
 ```
 
-  `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, a credential outside `auth`.
+  `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, a credential outside `auth`, an `account` that is not a GitHub login or sits on a non-github entry. With WATCH automation on and no `prSweep` block at all, `check` prints `WARN prSweep missing while WATCH is on ...` (exit stays 0): the sweep never runs without it (#247).
+- Accounts (#247): a github entry with neither `account` nor `auth` runs `gh` as is, so gh (or a wrapper) picks the account. With `auth` (wins) or `account`, every `gh` read for that entry (`api user`, the searches, the graphql snapshot, the ticket lookup) runs with `GH_TOKEN` set to that token. A bad account is one host error; the other hosts still report.
+- Reload (#247): a running `fleet watch run` re-reads watch.json before a pass when its mtime changed and prints `fleet watch: watch.json changed, reloaded (prSweep on|off)`. A changed file that fails to load or validate keeps the old config and prints `... is invalid, keeping the old config: <errors>` once per change.
 - Discovery: GitHub runs three searches (`is:pr is:open author:@me`, `review-requested:@me`, `reviewed-by:@me`).
   Bitbucket Cloud lists each repo's open PRs with `q=state="OPEN" AND (author.uuid="U" OR reviewers.uuid="U")`, U
   from `GET /user`; `next` links to another origin are refused, so the token stays on the configured host. GitLab
@@ -1587,7 +1592,7 @@ bound:  killed (process group) after timeoutSec. A model behind the command need
 
 ```
 fleet watch run [--once] [--force] [--source NAME] [--json]   poll due sources; route to DECIDE and LEARN, never ROUTE
-fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential; --live: call sources, route and transcript liveness
+fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential; WARN when prSweep is missing while WATCH is on; --live: call sources, route and transcript liveness
 fleet watch status [--once] [--interval S]                      terminal status pane (j/k select, p poll, z pause, r resume, h release held, q quit)
 fleet watch stats [--json]                                      counts per kind, dropped per rule
 fleet watch snapshot [--compact]                                snapshot() JSON

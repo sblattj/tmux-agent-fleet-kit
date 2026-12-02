@@ -473,6 +473,11 @@ class Engine:
         self.p = paths(state)
         self.me = Me(cfg)
 
+    def reload(self, cfg):
+        """Issue #247: swap in an edited watch.json between passes (the caller has validated it)."""
+        self.cfg = cfg
+        self.me = Me(cfg)
+
     # --- state helpers
     def _load_cursors(self):
         return _read_json(self.p["cursors"], {})
@@ -1120,6 +1125,20 @@ def _load_cfg_or_die(path):
         sys.exit(1)
 
 
+PR_SWEEP_HINT = '{"everyMin": 15, "hosts": [{"kind": "github"}], "tickets": [{"kind": "github"}]}'
+
+
+def sweep_warnings(cfg):
+    """Issue #247: with WATCH automation on, a watch.json with no prSweep block means WATCH's own-work PR sweep
+    (#206) never runs, so no PR-SWEEP line ever reaches DECIDE and no pr-loop lane starts. Valid, so a warning,
+    never a failure. An empty block already fails in pr_sweep_errors."""
+    if not isinstance(cfg, dict) or cfg.get("prSweep") is not None or not fleet_auto.is_on("watch"):
+        return []
+    return ["prSweep missing while WATCH is on: the PR sweep never runs (no PR-SWEEP lines, no pr-loop lanes). "
+            "Add \"prSweep\": %s, then restart WATCH (a running `fleet watch run` reads watch.json once)"
+            % PR_SWEEP_HINT]
+
+
 def cmd_check(a):
     path = a.config or _config_path(state_dir())
     cfg = _load_cfg_or_die(path)
@@ -1137,6 +1156,8 @@ def cmd_check(a):
         elif not any(note == e for e in errs):
             print("FAIL %s: %s" % (where, note))
     bad = bool(errs) or any(not ok for _, ok, _ in rows)
+    for w in sweep_warnings(cfg):
+        print("WARN %s" % w)
     if getattr(a, "live", False):
         for s in calls:
             if not C.load_source("call").config_errors(s):
@@ -1176,16 +1197,48 @@ def cmd_run(a):
             sys.stderr.write("fleet watch: %s\n" % e)
         return 1
     eng = Engine(state, cfg)
-    return run_loop(eng, state, a)
+    return run_loop(eng, state, a, path)
 
 
-def run_loop(eng, state, a):
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def reload_if_changed(eng, path, seen):
+    """Issue #247: a running `fleet watch run` picks up an edited watch.json on its next pass, no restart. `seen`
+    holds the last mtime. A changed file that fails to load or validate keeps the old config and says why once.
+    Returns the line to print, or None."""
+    m = _mtime(path)
+    if m is None or m == seen.get("mtime"):
+        return None
+    seen["mtime"] = m
+    try:
+        cfg = C.load_config(path)
+        errs = C.validate_config(cfg) + rate.config_errors(cfg)
+    except (OSError, ValueError) as e:
+        errs = [str(e) or type(e).__name__]
+    if errs:
+        return "watch.json changed but is invalid, keeping the old config: %s" % "; ".join(errs)[:300]
+    eng.reload(cfg)
+    return "watch.json changed, reloaded (prSweep %s)" % ("on" if cfg.get("prSweep") is not None else "off")
+
+
+def run_loop(eng, state, a, path=None):
     """The scheduled path (no --once) polls feed sources only while WATCH automation is on (#142) and the call source
     only while LISTEN's is on (#230); --once always polls. $FLEET_WATCH_MAX_LOOPS bounds the iterations (tests)."""
     max_loops = int(os.environ.get("FLEET_WATCH_MAX_LOOPS") or 0)
     loops, said = 0, {}
+    seen_cfg = {"mtime": _mtime(path)} if path else None
     while True:
         loops += 1
+        if seen_cfg is not None:
+            line = reload_if_changed(eng, path, seen_cfg)
+            if line:
+                print("fleet watch: " + line)
+                sys.stdout.flush()
         on = {"watch": True, "listen": True}
         if not a.once:
             for desk, what in (("watch", "scheduled poll"), ("listen", "scheduled call poll")):

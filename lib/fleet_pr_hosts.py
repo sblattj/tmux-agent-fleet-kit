@@ -64,8 +64,10 @@ def _prl():
     return fleet_pr_loop
 
 
-def _gh(args, timeout=120):
-    r = subprocess.run(["gh"] + args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+def _gh(args, timeout=120, token=None):
+    env = dict(os.environ, GH_TOKEN=token) if token else None
+    r = subprocess.run(["gh"] + args, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                       env=env)
     if r.returncode != 0:
         raise HostError("gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or r.stdout.strip())[-300:]))
     return r.stdout
@@ -131,14 +133,35 @@ def _repos(cfg, state=None):
 
 # ---------------------------------------------------------------- GitHub (gh)
 
+def github_token(cfg, env=None):
+    """Issue #247: the token one github host or ticket entry runs gh with. `auth` (a reference block) wins, then
+    `account` (a gh login: `gh auth token --user LOGIN`); neither -> None, and gh picks its own account."""
+    if cfg.get("auth"):
+        try:
+            tok = creds_mod.resolve_auth(cfg["auth"], env).get("token")
+        except creds_mod.Refused as e:
+            raise HostError("auth: %s" % e)
+        if not tok:
+            raise HostError("auth: no token")
+        return tok
+    acct = cfg.get("account")
+    if acct:
+        tok = _gh(["auth", "token", "--user", str(acct)]).strip()
+        if not tok:
+            raise HostError("gh auth token: nothing for the configured account")
+        return tok
+    return None
+
+
 class GithubHost:
     kind = "github"
 
     def __init__(self, cfg, env=None, state=None):
         self.cfg = cfg
+        self.token = github_token(cfg, env)
 
     def me(self):
-        who = self.cfg.get("me") or _gh(["api", "user", "--jq", ".login"]).strip()
+        who = self.cfg.get("me") or _gh(["api", "user", "--jq", ".login"], token=self.token).strip()
         if not who:
             raise HostError("gh api user: no login")
         return [who]
@@ -146,7 +169,8 @@ class GithubHost:
     def discover(self, ids):
         keys = []
         for q in ("is:pr is:open author:@me", "is:pr is:open review-requested:@me", "is:pr is:open reviewed-by:@me"):
-            d = json.loads(_gh(["api", "-X", "GET", "search/issues", "-f", "q=" + q, "-f", "per_page=100"]) or "{}")
+            d = json.loads(_gh(["api", "-X", "GET", "search/issues", "-f", "q=" + q, "-f", "per_page=100"],
+                               token=self.token) or "{}")
             for it in d.get("items") or []:
                 m = re.search(r"/repos/([^/]+/[^/]+)$", it.get("repository_url") or "")
                 if m and it.get("number"):
@@ -157,7 +181,7 @@ class GithubHost:
 
     def snapshot(self, key, ids):
         try:
-            s = _prl().snapshot_github(key, ids[0])
+            s = _prl().snapshot_github(key, ids[0], token=self.token)
         except RuntimeError as e:
             raise HostError(str(e))
         s["pr"]["host"] = self.kind
@@ -388,7 +412,7 @@ def _quote(s, cap=160):
 
 def tickets_github(cfg, env=None, state=None):
     d = json.loads(_gh(["api", "-X", "GET", "search/issues", "-f", "q=is:issue is:open assignee:@me",
-                        "-f", "per_page=100"]) or "{}")
+                        "-f", "per_page=100"], token=github_token(cfg, env)) or "{}")
     out = []
     for it in d.get("items") or []:
         m = re.search(r"/repos/([^/]+/[^/]+)$", it.get("repository_url") or "")

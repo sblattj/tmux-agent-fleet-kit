@@ -139,7 +139,9 @@ class SweepCase(unittest.TestCase):
         write_exe(os.path.join(self.bin, "gh"), "\n".join([
             "#!/usr/bin/env bash",
             'printf "%s\\n" "$*" >> "$FLEET_STATE/gh.log"',
+            'a="$*"; printf "tok=%s|%s\\n" "${GH_TOKEN:-}" "${a//$\'\\n\'/ }" >> "$FLEET_STATE/gh-tok.log"',
             'case "$*" in',
+            '  "auth token --user work-example") echo tok-from-account ;;',
             '  *"api user"*) echo %s ;;' % ME_GH,
             '  *"api graphql"*) cat "$FLEET_STATE/gql.json" ;;',
             '  *"review-requested:@me"*) cat "$FLEET_STATE/search-review-requested.json" ;;',
@@ -162,7 +164,7 @@ class SweepCase(unittest.TestCase):
 
     def env(self, **kw):
         e = dict(os.environ)
-        for k in ("FLEET_ROLE", "FLEET_BIN", "FLEET_NAME", "FLEET_DECIDE", "FLEET_ROUTE", "FLEET_LEARN", "TMUX"):
+        for k in ("GH_TOKEN", "FLEET_ROLE", "FLEET_BIN", "FLEET_NAME", "FLEET_DECIDE", "FLEET_ROUTE", "FLEET_LEARN", "TMUX"):
             e.pop(k, None)
         e.update({"FLEET_STATE": self.state, "PATH": self.bin + os.pathsep + os.environ.get("PATH", ""),
                   "BB_TEST_TOKEN": "tok-example"})
@@ -384,6 +386,51 @@ class TestDiscoverCli(SweepCase):
         self.assertEqual(ev["state"], "waiting-on-them", ev)
 
 
+class TestGithubAccount(SweepCase):
+    """Issue #247: a github host or ticket entry can name the gh account it sweeps as (`account`, a login) or carry
+    an `auth` token reference; every gh read for that entry then runs with that token. No account: gh's own."""
+
+    def tok_lines(self):
+        p = os.path.join(self.state, "gh-tok.log")
+        return [ln.split("|", 1) for ln in read(p).splitlines()] if os.path.exists(p) else []
+
+    def discover(self, ps, **env):
+        cfg = os.path.join(self.state, "ps.json")
+        with open(cfg, "w") as f:
+            json.dump(ps, f)
+        return subprocess.run([FLEET, "pr-loop", "discover", "--config", cfg], env=self.env(**env),
+                              capture_output=True, text=True, timeout=60)
+
+    def test_account_entry_runs_every_gh_read_with_that_accounts_token(self):
+        r = self.discover({"hosts": [{"kind": "github", "name": "work", "account": "work-example"}],
+                           "tickets": [{"kind": "github", "name": "work-issues", "account": "work-example"}]})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("PENDING acme/widget#12 host=github as=reviewer", r.stdout)
+        reads = [(t, c) for t, c in self.tok_lines() if not c.startswith("auth token")]
+        self.assertTrue(any("api graphql" in c for _, c in reads), reads)
+        self.assertTrue(any("assignee:@me" in c for _, c in reads), reads)
+        self.assertEqual({t for t, _ in reads}, {"tok=tok-from-account"}, reads)
+
+    def test_auth_reference_wins_and_no_account_means_ghs_own(self):
+        r = self.discover({"hosts": [{"kind": "github", "name": "ref",
+                                      "auth": {"type": "bearer", "token": "env:GH_TEST_TOKEN"}}]},
+                          GH_TEST_TOKEN="tok-from-env")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual({t for t, _ in self.tok_lines()}, {"tok=tok-from-env"})
+        # control: a plain github entry sets no token, so the wrapper / gh picks its own account
+        os.remove(os.path.join(self.state, "gh-tok.log"))
+        r = self.discover({"hosts": [{"kind": "github", "name": "plain"}]})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual({t for t, _ in self.tok_lines()}, {"tok="})
+
+    def test_unknown_account_is_one_host_error(self):
+        r = self.discover({"hosts": [{"kind": "github", "name": "nope", "account": "missing-example"},
+                                     {"kind": "github", "name": "plain"}]})
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)  # discover exits 1 on any host error
+        self.assertIn("ERROR nope: gh auth token", r.stdout)
+        self.assertIn("PENDING acme/widget#12", r.stdout)  # the other host still reports
+
+
 class TestConfig(unittest.TestCase):
     def test_prsweep_validation(self):
         import fleet_watch_contract as C
@@ -395,6 +442,11 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(any("repos" in e for e in errs), errs)
         self.assertTrue(any("outside an auth block" in e for e in errs), errs)
         self.assertTrue(C.pr_sweep_errors({}))  # needs hosts or tickets
+        self.assertEqual(C.pr_sweep_errors({"hosts": [{"kind": "github", "account": "work-example"}]}), [])
+        for bad in ({"kind": "github", "account": "-x"}, {"kind": "github", "account": 3},
+                    {"kind": "bitbucket", "repos": ["ws/app"], "account": "work-example"}):
+            errs = C.pr_sweep_errors({"hosts": [bad]})
+            self.assertTrue(any(".account must be a GitHub login" in e for e in errs), (bad, errs))
         self.assertEqual(C.validate_config({"prSweep": {"hosts": [{"kind": "github"}]}}), [])
 
 

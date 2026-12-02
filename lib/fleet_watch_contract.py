@@ -518,6 +518,9 @@ def pr_sweep_errors(ps):
             if h.get("kind") == "bitbucket" and not (isinstance(h.get("repos"), list) or
                                                      h.get("repos") in ("accepted", "active")):
                 errs.append("%s.repos must be a list of workspace/repo, or \"accepted\"" % where)
+            if "account" in h and (h.get("kind") != "github" or not isinstance(h["account"], str)
+                                   or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", h["account"])):
+                errs.append("%s.account must be a GitHub login, on a github entry only" % where)
             if h.get("kind") == "jira" and not isinstance(h.get("api"), str):
                 errs.append("%s needs api (https://<site>.atlassian.net)" % where)
             for key in SECRET_KEYS:
