@@ -1440,6 +1440,27 @@ def reopen(to):
     return True, "ok"
 
 
+def _read_state_json(fname):
+    try:
+        with open(os.path.join(state_dir(), fname)) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def hold_reason(to, entry):
+    """Why a message to <to> is held in its inbox with no reopen and no wake, or None. Issue #268: a desk turned off
+    with `fleet desks off` stays off until `fleet desks on`. Issue #269: a lane `fleet night on` parked (roster
+    nightParked) stays parked while night mode is on; `fleet night off` brings it back."""
+    if str(to).upper() in _read_state_json("desks-off.json"):
+        return "%s is off (fleet desks off): queued, no reopen; fleet desks on %s brings it back" % (to, to)
+    if isinstance(entry, dict) and entry.get("nightParked") is True and entry.get("status") == "parked" \
+            and _read_state_json("night.json").get("on") is True:
+        return "%s is parked for night mode: held for the night, no reopen; fleet night off brings it back" % to
+    return None
+
+
 def deliver(frm, to, text, native_ok=False, record_only=False):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
@@ -1450,7 +1471,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
     A parked or done target, or a stopped one (live row, pane gone, issue #131), is reopened first
     (`fleet reopen <to>`), then woken as usual. record_only (issue #244: a refresh or revise note the lane need not
     act on) to a parked, done or stopped lane writes the inbox line and stops, with no reopen and no wake; the lane
-    reads it when it next opens. A retired desk name
+    reads it when it next opens. A desk turned off (fleet desks off, #268) or a lane night mode parked (#269) gets
+    the inbox line only, the same way (hold_reason). A retired desk name
     (RETIRED_DESKS) is delivered to its successor unless a roster lane still has that name."""
     _check_name(to)
     mapped = live_name(to)
@@ -1463,12 +1485,16 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
     roster = load_roster()
     entry = roster.get(to)
     is_stopped = stopped(entry)
-    native = (native_ok or _MCP_CALL[0]) and not is_stopped and native_route(frm, to, entry, roster)
+    held = hold_reason(to, entry)
+    native = (native_ok or _MCP_CALL[0]) and not is_stopped and not held and native_route(frm, to, entry, roster)
     if native:
         rec["native"] = "pending"
     _append_line(_inbox_path(to), json.dumps(rec))
     if frm != to:
         maybe_rearm(frm, to, text, entry, record_only)  # issue #259: a message that can unblock a GOAL WAIT re-arms
+    if held:
+        log("deliver %s -> %s held: %s" % (frm, to, held))
+        return "delivered %s -> %s (inbox written; %s)" % (frm, to, held)
     if no_type(entry) and frm != to:  # issue #119: ROUTE hears when this ask sits unread past the limit
         spawn_unread_watch(to)
     if native:

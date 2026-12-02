@@ -390,6 +390,28 @@ Parts are `model`, `wake`, `idle_park` and `auto` (aliases `idle-park`, and `loo
 
 Off restores exactly what was there before: the preset layer goes away, and WATCH, LEARN and LISTEN auto get back their saved state (a `fleet auto off --for 2h` comes back with its original end time). If you changed `fleet auto` by hand while the mode was on, `off` keeps your change and says so. Running lanes keep their model both ways; the mode applies to new launches and reopens, and a lane launched with an explicit `--model` keeps it. A desk the preset parked stays parked by design after `off` until a message reopens it. `fleet ls` adds one `cost mode: on (..., parts ...)` line while the mode is on, and with the `model` part status lists running lanes whose model differs from what the mode would pick. With the mode on, status warns about a `cron:D` wake between 5m and 15m (too frequent to save much, too slow to feel live).
 
+## Desks off and night mode (`fleet desks off`, `fleet night`)
+
+Turn one desk off until you turn it back on (issue #268):
+
+```
+fleet desks off WATCH --why "quiet tonight"   # parked; desks up, restore, tick and messages leave it down
+fleet desks on WATCH                          # back in its own window on its own session, pointed at its inbox
+fleet desks off-list                          # which desks are off
+```
+
+An off desk is not just parked: a message to it is written to its inbox and queued, with no reopen, and `fleet reopen` refuses it and names `fleet desks on`. `fleet desks status` shows `off since HH:MM`. ROUTE and DECIDE need `--yes`.
+
+Night mode (issue #269) uses that switch for the quiet hours, and never changes a model:
+
+```
+fleet night on [--desks WATCH,LEARN] [--dry-run]   # night desks off, idle pr-loop lanes parked, WATCH/LEARN/LISTEN auto off
+fleet night off                                    # brings back exactly what `on` took down, on their own sessions
+fleet night status [--json]
+```
+
+The night desks default to WATCH, LEARN, LISTEN and OUTBOX (roles.toml `night_desks`; ROUTE, DECIDE and AUTH are never night desks). A pr-loop lane is parked when nothing in its inbox is unread under an hour old and it has been quiet for `night_lane_idle` (default `15m`); a busy one stays up and the run says why. A message to a night-parked lane waits in its inbox until morning. `off` leaves alone a desk that was already down before `on`, or that someone turned back on or off by hand meanwhile, and keeps any `fleet auto` change made overnight. `fleet ls` shows `night mode: on` while it lasts.
+
 ## Lifecycle
 
 ROUTE keeps the fleet small by parking lanes that are finished and bringing them back when needed. `fleet tick` shows who is due; it changes no lane, and with a `roles.toml` it also runs the `wake` and `register_renew` hooks after the table (`--no-hooks` skips them).

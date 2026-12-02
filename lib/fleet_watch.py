@@ -260,6 +260,8 @@ def sweep_lines(ps):
     out = ["pr-sweep %s hosts=%d prs=%d pending=%d sent=%d tickets=%d errors=%d file=%s"
            % (ps["at"], ps.get("hosts", 0), ps["prs"], ps["pending"], ps["sent"], ps["tickets"], ps["errors"],
               ps["file"])]
+    if ps.get("owned"):  # issue #277: PRs a live lane opened, left out of pending (kept off the fixed line above)
+        out[0] = out[0].replace(" sent=", " owned=%d sent=" % ps["owned"], 1)
     for h in ps.get("failedHosts") or []:
         out.append("pr-sweep host %s failed: %s (%d error%s)"
                    % (h["host"], ",".join(h["reasons"]), h["count"], "" if h["count"] == 1 else "s"))
@@ -922,6 +924,7 @@ class Engine:
                    "sent": live, "tickets": dict(tickets, **{t["ref"]: iso(now) for t in new_t}), "errors": errs})
         _write_json(path, st)
         result["prSweep"] = {"prs": len(r["evals"]), "pending": len(r["pending"]), "sent": len(fresh),
+                             "owned": len(r.get("owned") or []),
                              "tickets": len(new_t), "errors": len(r["errors"]), "file": r["file"], "at": iso(now),
                              "hosts": sum(1 for h in ps.get("hosts") or [] if isinstance(h, dict)),
                              "failedHosts": _failed_hosts(r["errors"])}

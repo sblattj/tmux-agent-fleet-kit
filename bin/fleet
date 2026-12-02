@@ -29,7 +29,10 @@
 #   fleet roles show|get|check|path                     the box's per-role settings, roles.toml (lib/fleet_roles.py, #143)
 #   fleet cost-mode on|off|status [--json]              cost saving preset over roles.toml + WATCH/LEARN auto (lib/fleet_cost_mode.py, #147)
 #                                                       on [PART...]: model wake idle_park auto | all; no PART keeps every model (#267)
-#   fleet desks status   each desk live/down + WATCH/LEARN auto (any role)
+#   fleet night on|off|status [--json]                  night mode: night desks off, idle pr-loop lanes parked, auto off,
+#                                                       every model kept; off brings back what on took (lib/fleet_night.py, #269)
+#   fleet desks status   each desk live/down/off + WATCH/LEARN auto (any role)
+#   fleet desks off DESK [--why T] [--yes] | on DESK | off-list   turn one desk off until `on` (lib/fleet_desks_off.py, #268)
 #   fleet desks restart DESK [--timeout S] [--no-proof] [--wait] [--dry-run]
 #                                                       restart one desk on its own session, detached, once it is idle;
 #                                                       a desk on itself, or ROUTE on any desk (bin/fleet-desks-restart)
@@ -1472,6 +1475,7 @@ cmd_ls() {
 }
 cost_ls_line() { # issue #147: the cost-mode footer of fleet ls (`cost mode: on (...)`); the mode off prints nothing
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_cost_mode.py" ls-line 2>/dev/null || true
+  FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_night.py" ls-line 2>/dev/null || true  # issue #269: `night mode: on (...)`
 }
 
 cmd_attach() { tm attach -t "=$SESSION"; }
@@ -1672,9 +1676,11 @@ case $sub in
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_mesh.py" goal-rearm "$1" --now "${@:2}" ;;  # issue #259
   listen) exec python3 "$ROOT/lib/fleet_listen.py" "$@" ;;
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
-  desks) case ${1:-} in status|restart) ;; *) role_guard desks ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart guards itself (issue #161)
+  desks) case ${1:-} in status|restart|off-list) ;; *) role_guard "desks ${1:-}" ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart guards itself (issue #161)
   auto) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_auto.py" "$@" ;;  # issue #142: WATCH/LEARN automation on|off|status [--for D]
   roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check
+  night) case ${1:-} in status|ls-line|''|-h|--help|help) ;; *) role_guard "night ${1:-}" ;; esac  # issue #269
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;
   cost-mode) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_mode.py" "$@" ;;  # issue #147: cost saving preset on|off|status
   watch|learn|probe|auth) # desk engines (docs/design/four-desks.md sections 2.5, 3, 4; docs/design/auth-desk.md)
     [ -f "$BINDIR/fleet-$sub" ] || die "fleet-$sub missing"

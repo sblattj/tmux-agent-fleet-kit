@@ -7,6 +7,9 @@
 #                        (roles.toml idle_park|cost mode idle_park|idle-parked): a message reopens it`),
 #                        and WATCH/LEARN/LISTEN `auto: on|off (...)`
 #                        (issue #142, `fleet auto`). Read-only, so any lane may run it.
+#   fleet desks off DESK [--why TEXT] [--yes] [--no-compact]   turn one desk off until `fleet desks on DESK` (#268):
+#                        it is parked and stays down through desks up, restore, tick and messages (lib/fleet_desks_off.py)
+#   fleet desks on DESK [--no-proof]   bring an off desk back on its own session; off-list [--json] lists them
 #   fleet desks restart DESK [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]
 #                        restart one desk on its own session once it is idle, from a detached fleet-bg window; a desk
 #                        may run it on itself, ROUTE on any desk (issue #161, bin/fleet-desks-restart)
@@ -130,6 +133,10 @@ stamp() { # desk -> "true"/"false" from its roster idleParked stamp (issue #147)
 park_label() { # desk idle_park-value idle_park-source -> what parked it, for its messages (issue #147)
   case $2 in ''|off) echo idle-parked ;; *) if [ "$3" = cost-mode ]; then echo "cost mode idle_park"; else echo "roles.toml idle_park"; fi ;; esac
 }
+DESKS_OFF_PY=$BINDIR/../lib/fleet_desks_off.py
+desk_off() { # desk -> 0 when `fleet desks off` turned it off (issue #268, $FLEET_STATE/desks-off.json)
+  [ -s "$STATE/desks-off.json" ] && jq -e --arg d "$1" 'has($d)' "$STATE/desks-off.json" >/dev/null 2>&1
+}
 parked_by_design() { # desk idle_park-value -> 0 when the desk is parked on purpose: roster status parked, an idle-parkable
   # role, and the idleParked stamp true; a legacy row (no stamp) when idle_park is set now (not off), the #143 rule
   local st
@@ -140,7 +147,13 @@ parked_by_design() { # desk idle_park-value -> 0 when the desk is parked on purp
   [ -n "$2" ] && [ "$2" != off ]
 }
 
-if [ "${1:-}" = restart ]; then shift; exec bash "$BINDIR/fleet-desks-restart" "$@"; fi  # issue #161
+case ${1:-} in off|on|off-list) exec env FLEET_STATE="$STATE" python3 "$DESKS_OFF_PY" "$@" ;; esac  # issue #268
+if [ "${1:-}" = restart ]; then  # issue #161; an off desk (#268) comes back only with fleet desks on
+  for a in "${@:2}"; do
+    case $a in -*) ;; *) ad=$(printf '%s' "$a" | tr a-z A-Z); ! desk_off "$ad" || die "$ad is off (fleet desks off): fleet desks on $ad brings it back"; break ;; esac
+  done
+  shift; exec bash "$BINDIR/fleet-desks-restart" "$@"
+fi
 if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/LISTEN automation state
   fdesks=$(file_desks)
   for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX; do
@@ -148,6 +161,7 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/
     ipr=; case $d in AUTH|WATCH|LEARN|BROWSE|OUTBOX) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
     ipv=${ipr%%$'\t'*}; ips=; case $ipr in *$'\t'*) ips=${ipr#*$'\t'} ;; esac
     if pane_alive "$p"; then st="live (pane $p)"
+    elif desk_off "$d"; then st=$(FLEET_STATE="$STATE" python3 "$DESKS_OFF_PY" describe "$d")  # issue #268
     elif parked_by_design "$d" "$ipv"; then st="parked ($(park_label "$d" "$ipv" "$ips")): a message reopens it"  # issue #143/#147
     elif [ -n "$p" ]; then st="down"
     elif [ -n "$fdesks" ] && case " $fdesks " in *" $d "*) false ;; *) true ;; esac; then st="not in roles.toml desks"
@@ -245,11 +259,13 @@ src_word() { if [ "$1" = cost-mode ]; then printf 'cost mode'; else printf 'role
 idle_parked() { # desk -> 0 when it was idle-parked on purpose (issue #143/#147, parked_by_design: the roster idleParked
   # stamp, or for a row without one, idle_park set now); never the desk --reopen names (fleet reopen is bringing it back)
   [ "$1" != "$reopen" ] || return 1
+  ! desk_off "$1" || return 0  # issue #268: off until fleet desks on
   parked_by_design "$1" "$(role_val "$(printf '%s' "$1" | tr A-Z a-z)" idle_park)"
 }
 up_ok() { wanted "$1" && ! idle_parked "$1"; } # desk -> 0 when this run may bring it up
 parked_msg() {
   local r; r=$(printf '%s' "$1" | tr A-Z a-z)
+  if desk_off "$1"; then echo "$1 off (fleet desks off): fleet desks on $1 brings it back"; return 0; fi
   echo "$1 parked ($(park_label "$1" "$(role_val "$r" idle_park)" "$(role_src "$r" idle_park)")): a message reopens it"
 }
 

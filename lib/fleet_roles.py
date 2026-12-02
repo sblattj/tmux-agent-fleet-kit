@@ -66,7 +66,10 @@ NEVER_PARKED = {"route": "ROUTE runs the tick", "decide": "DECIDE is where answe
 KIT_MODEL = {"claude": "opus"}
 TABLES = ("model", "wake", "idle_park", "register_renew")
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
-       "cost_source")
+       "cost_source", "night_desks", "night_lane_idle")
+# issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
+NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
+KIT_NIGHT_DESKS = ["WATCH", "LEARN", "LISTEN", "OUTBOX"]
 # issue #147: the cost-mode preset, the layer between roles.toml and the kit. Only these keys; never cost_tag, desks
 # or register_renew. Model is Claude only, as [model] is.
 COST_PRESET = {
@@ -82,7 +85,7 @@ COST_PARTS = ("model", "wake", "idle_park", "auto")
 COST_DEFAULT_PARTS = ("wake", "idle_park", "auto")
 COST_PART_ALIASES = {"idle-park": "idle_park", "loops": "auto"}
 KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens": 120000, "cost_cap": None,
-           "cost_source": None}
+           "cost_source": None, "night_desks": KIT_NIGHT_DESKS, "night_lane_idle": "15m"}
 _DUR = re.compile(r"^([1-9][0-9]*)([mhd])$")
 _KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _MODEL = re.compile(r"^[A-Za-z0-9._:/\[\]@-]+$")
@@ -261,6 +264,30 @@ def _validate_cost_keys(top, s):
         s[k] = v
 
 
+def _validate_night_keys(top, s):
+    """issue #269: fleet night's top-level keys."""
+    k = "night_desks"
+    if k in top:
+        v, n = top[k]
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise RolesError(n, k, "a list of desk names, e.g. [\"WATCH\", \"LEARN\"]")
+        up = [x.upper() for x in v]
+        for x in up:
+            if x not in DESKS:
+                raise RolesError(n, k, "unknown desk %s (desks: %s)" % (x, " ".join(DESKS)))
+            if x in NIGHT_NEVER:
+                raise RolesError(n, k, "%s is never a night desk (ROUTE, DECIDE and AUTH stay up)" % x)
+        if len(set(up)) != len(up):
+            raise RolesError(n, k, "a desk is listed twice")
+        s[k] = up
+    k = "night_lane_idle"
+    if k in top:
+        v, n = top[k]
+        if not duration_secs(v):
+            raise RolesError(n, k, "a duration such as \"15m\", \"1h\" (a pr-loop lane quiet this long is parked)")
+        s[k] = v
+
+
 def validate(doc):
     """The checked settings dict, or RolesError naming the first bad line and key."""
     s = {}
@@ -288,6 +315,7 @@ def validate(doc):
             raise RolesError(n, "cost_tag", "a non-empty tag of letters, digits and ._:/#- (no spaces)")
         s["cost_tag"] = v
     _validate_cost_keys(top, s)
+    _validate_night_keys(top, s)
     if "model" in doc:
         t = doc["model"]
         _role_keys(t, "model", MODEL_ROLES)
