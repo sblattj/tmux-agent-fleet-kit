@@ -15,7 +15,7 @@ ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/hostroles.XXXXXX")
 SOCK=hostroles-$$
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 cleanup() { tmux -L "$SOCK" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 
