@@ -61,6 +61,24 @@ jobs:
           git config --global user.email "ci@example.invalid"
           git config --global init.defaultBranch main
 
+      - name: DIAG name lookups (temporary)
+        run: |
+          python3 - <<'PY'
+          import socket, time, http.server
+          def t(label, f):
+              s = time.time()
+              try: r = f()
+              except Exception as e: r = repr(e)
+              print(f"{label}: {time.time()-s:.2f}s -> {r}")
+          t("gethostname", socket.gethostname)
+          t("getfqdn(127.0.0.1)", lambda: socket.getfqdn("127.0.0.1"))
+          t("getfqdn()", lambda: socket.getfqdn())
+          t("gethostbyaddr(127.0.0.1)", lambda: socket.gethostbyaddr("127.0.0.1"))
+          t("getaddrinfo(localhost)", lambda: socket.getaddrinfo("localhost", 80))
+          t("HTTPServer bind", lambda: http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler).server_address)
+          PY
+          cat /etc/hosts
+
       - name: Test suite
         env:
           OUT: ${{ runner.temp }}/tafk-tests
