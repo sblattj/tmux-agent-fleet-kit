@@ -14,8 +14,10 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
   fleet learn stack [L<n>|L<a>-L<b> ... --manual|--auto] [--json]   list the manual stack, or move rows between
                                                    stacks. Manual cards serve first, the newest request on top;
                                                    rebuild keeps them (manual.jsonl)
-  fleet learn keep-adds [--dry-run] [--json]       backfill adds.jsonl (kept by rebuild) with the live auto rows added
-                                                   by hand before issue #235; idempotent. `add` records new ones itself
+  fleet learn keep-adds [--dry-run] [--json]       backfill the files rebuild keeps from the ledger: adds.jsonl (live
+                                                   auto rows added by hand, #235), sourced.jsonl (rows polled from a
+                                                   source) and edits.jsonl (curate, bump, hand confirm; #243);
+                                                   idempotent. add, sync, curate, bump, confirm record new ones
   fleet learn examples [--topic T] [--max N] [--json]   the manual stack as few-shot examples (prompt + quote) for
                                                    titling auto rows; learn.json autoPrompt feeds them to a command
   fleet learn revisions [--days N] [--json]        call revisions per asker lane per day (default the last 7 days),
@@ -383,7 +385,7 @@ def add_item(kind, origin, quote, source, title="", what="", why="", status="con
     return row
 
 
-def confirm(lid, source, quote, by="manual", now=None):
+def confirm(lid, source, quote, by="manual", now=None, record=True):
     r = item(lid)
     if r.get("status") != "heard":
         raise Refused("%s is %s; only a heard row can be confirmed" % (lid, r.get("status")))
@@ -394,8 +396,10 @@ def confirm(lid, source, quote, by="manual", now=None):
         raise Refused("the confirming source must differ from the row's own heard source")
     row = _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="confirmed", by=by,
                                        confirmedBy={"source": source, "quote": quote}))
-    if skey(r) in add_records():
+    if record and skey(r) in add_records():
         _append("adds.jsonl", _add_record(row, row["at"]))  # a kept row comes back confirmed (issue #235)
+    elif record and by != "sync":  # sync re-derives its own joins; a hand confirm is kept (issue #243)
+        _append("edits.jsonl", _edit_record(row, "confirm", row["at"], confirmedBy=row["confirmedBy"], by=by))
     return row
 
 
@@ -465,9 +469,10 @@ def drop(lid, reason, now=None):
     return row
 
 
-def curate(lid, what=None, why=None, part_of=None, now=None):
-    """LEARN fills a row's what and why (and its topic's part-of edge). A new version of the row. Not kept through a
-    rebuild (Q703 b: only reviews and seen are); lessons show what/why only when verbatim from the quote (Q696)."""
+def curate(lid, what=None, why=None, part_of=None, now=None, record=True):
+    """LEARN fills a row's what and why (and its topic's part-of edge). A new version of the row. Kept through a
+    rebuild by source key (edits.jsonl, issue #243; record=False is the rebuild's own replay); lessons show what/why
+    only when verbatim from the quote (Q696)."""
     r = item(lid)
     if r.get("status") not in LIVE:
         raise Refused("%s is %s; only a live row can be curated" % (lid, r.get("status")))
@@ -482,6 +487,8 @@ def curate(lid, what=None, why=None, part_of=None, now=None):
         new["edges"] = dict(r.get("edges") or {}, **{"part-of": [part_of]})
     with _Lock():
         _append("ledger.jsonl", new)
+        if record:
+            _append("edits.jsonl", _edit_record(new, "curate", new["at"], what=what, why=why, partOf=part_of or None))
     refresh_entities()
     return new
 
@@ -514,11 +521,12 @@ def priority_of(r, now=None):
     return p
 
 
-def bump(lid, priority, until=None, now=None):
+def bump(lid, priority, until=None, now=None, record=True):
     """LEARN or the human sets a row's serve priority: a new version of the row on the ledger (a history row, like
     confirm and drop), never an edit of cards.jsonl. Higher serves first inside the row's stack; after `until` the
     row sorts as priority 0 again. priority 0 clears it. The row's `at` and `by` stay as they were (card prompts and
-    the digest window read them); bumpedAt records when. Not kept through a rebuild (like curate). -> the new row."""
+    the digest window read them); bumpedAt records when. Kept through a rebuild by source key (edits.jsonl, issue
+    #243), the latest bump winning (priority 0 clears). -> the new row."""
     learn_or_human("bump a row's priority")
     p, u = _check_priority(priority, until)
     at = _iso(_now(now))
@@ -534,6 +542,8 @@ def bump(lid, priority, until=None, now=None):
             if u:
                 new["priorityUntil"] = u
         _append("ledger.jsonl", new)
+        if record:
+            _append("edits.jsonl", _edit_record(new, "bump", at, priority=p, priorityUntil=u))
     return new
 
 
@@ -807,17 +817,114 @@ def _replay_adds(now, synced):
     return res
 
 
+# sourced.jsonl keeps every event LEARN turned into a row through its own source poll, and edits.jsonl every curate,
+# bump and hand confirm, both kept by rebuild (issue #243). A feed serves a bounded window (the github events API:
+# 300 events, about a day on a busy repo), and a full poll starts from empty cursors (github primes and emits
+# nothing), so before this a rebuild lost every source row and every edit. Kept events go back through
+# add_learn_item with today's config and filters (fleet_learn_sources.recheck); edits re-apply by source key after
+# the drops, oldest first, so the latest wins.
+
+def sourced_records():
+    """eid -> the sourced.jsonl record for it ({at, eid, event})."""
+    out = {}
+    for rec in mesh._parse_lines(_p("sourced.jsonl")):
+        if isinstance(rec, dict) and rec.get("eid") and isinstance(rec.get("event"), dict):
+            out.setdefault(str(rec["eid"]), rec)
+    return out
+
+
+def _edit_record(r, op, at, **f):
+    rec = {"at": at, "skey": skey(r), "op": op}
+    rec.update({k: v for k, v in f.items() if v is not None})
+    return rec
+
+
+def edit_records():
+    """edits.jsonl records, oldest first."""
+    recs = [x for x in mesh._parse_lines(_p("edits.jsonl")) if isinstance(x, dict) and x.get("skey") and x.get("op")]
+    return sorted(recs, key=lambda x: x.get("at") or "")
+
+
+def _replay_edits(now):
+    """rebuild: re-apply every kept curate, bump and hand confirm to the live row with the same source key, oldest
+    first (the latest wins). A row that is gone, dropped or already in that state is skipped. -> {applied, skipped}."""
+    res = {"applied": 0, "skipped": 0}
+    km = _key_map(include_retired=False)
+    for rec in edit_records():
+        lid, op = km.get(rec["skey"]), rec.get("op")
+        at = _parse_ts(rec.get("at")) or now
+        try:
+            if not lid:
+                raise Refused("no live row")
+            if op == "curate":
+                curate(lid, what=rec.get("what"), why=rec.get("why"), part_of=rec.get("partOf"), now=at, record=False)
+            elif op == "bump":
+                bump(lid, rec.get("priority") or 0, rec.get("priorityUntil"), now=at, record=False)
+            elif op == "confirm":
+                c = rec.get("confirmedBy") or {}
+                confirm(lid, c.get("source") or {}, c.get("quote"), by=rec.get("by") or "manual", now=at,
+                        record=False)
+            else:
+                raise Refused("unknown op")
+        except (Refused, TypeError, ValueError):
+            res["skipped"] += 1
+            continue
+        res["applied"] += 1
+    return res
+
+
+def _event_of(r):
+    """The event a source row was made from, rebuilt from its first ledger version (keep_adds backfill)."""
+    s = r.get("source") or {}
+    fields = {}
+    if r.get("edges"):
+        fields["edges"] = r["edges"]
+    if s.get("sourceKind") == "whosaid" and r.get("topic"):
+        fields["topic"] = r["topic"]
+    return {"eid": str(s.get("ref")), "source": s.get("source") or "", "sourceKind": s.get("sourceKind") or "",
+            "at": r.get("at") or "", "type": {"closed": "closed", "doc": "page"}.get(r.get("kind"), "change"),
+            "ref": s.get("itemRef") or "", "url": s.get("url") or "", "title": r.get("title") or "",
+            "quote": r.get("quote") or "", "tags": list(r.get("tags") or []), "fields": fields}
+
+
+def _history_edits(hist, adds):
+    """The curate, bump and hand-confirm records one row's ledger history holds (keep_adds backfill), in the shape
+    curate(), bump() and confirm() record them. Each is told apart by what it changed, not by `by` or `at`: a bump
+    keeps both, and two edits can share a second. A confirm on a row adds.jsonl keeps (adds) is left to it."""
+    out, prev = [], None
+    for h in hist:
+        if prev is not None:
+            ch = lambda k: h.get(k) != prev.get(k)  # noqa: E731
+            po, pp = (h.get("edges") or {}).get("part-of"), (prev.get("edges") or {}).get("part-of")
+            if h.get("by") == "curate" and (ch("what") or ch("why") or po != pp):
+                out.append(_edit_record(h, "curate", h.get("at"), what=h.get("what") if ch("what") else None,
+                                        why=h.get("why") if ch("why") else None,
+                                        partOf=po[0] if po and po != pp else None))
+            if ch("bumpedAt") or ch("priority") or ch("priorityUntil"):
+                out.append(_edit_record(h, "bump", h.get("bumpedAt") or h.get("at"),
+                                        priority=int(h.get("priority") or 0), priorityUntil=h.get("priorityUntil")))
+            if (prev.get("status") == "heard" and h.get("status") == "confirmed" and h.get("by") != "sync"
+                    and h.get("confirmedBy") and skey(h) not in adds):
+                out.append(_edit_record(h, "confirm", h.get("at"), confirmedBy=h["confirmedBy"], by=h.get("by")))
+        prev = h
+    return out
+
+
 def keep_adds(dry_run=False):
-    """Backfill adds.jsonl from the ledger (rows added before issue #235): every live auto row whose first version
-    was not made by sync, a source or a rebuild, and whose skey has no record yet. Idempotent. LEARN or the human.
-    -> {"kept": n, "written": n, "lids": [...]}."""
+    """Backfill the kept files from the ledger, so the first rebuild after an upgrade loses nothing. adds.jsonl (issue
+    #235): every live auto row whose first version was not made by sync, a source or a rebuild, and whose skey has no
+    record yet. sourced.jsonl (issue #243): every live row LEARN polled from a source, as the event it came from.
+    edits.jsonl (issue #243): every curate, bump and hand confirm in a live row's history. Idempotent. LEARN or the
+    human. -> {"kept": n, "written": n, "lids": [...], "sourced": {kept, written}, "edits": {kept, written}}."""
     learn_or_human("backfill the kept adds")
-    out = {"kept": 0, "written": 0, "lids": []}
+    out = {"kept": 0, "written": 0, "lids": [], "sourced": {"kept": 0, "written": 0},
+           "edits": {"kept": 0, "written": 0}}
     with _Lock():
-        first, latest = {}, {}
+        first, latest, hist = {}, {}, {}
         for r in _rows():
             first.setdefault(r["lid"], r)
             latest[r["lid"]] = r
+            hist.setdefault(r["lid"], []).append(r)
         have = add_records()
         for lid in sorted(latest, key=_idnum):
             r = latest[lid]
@@ -832,8 +939,31 @@ def keep_adds(dry_run=False):
             out["lids"].append(lid)
             if not dry_run:
                 _append("adds.jsonl", _add_record(dict(r, by=first[lid].get("by")), first[lid].get("at")))
-                have[k] = True
                 out["written"] += 1
+            have[k] = True  # a confirm on it rides in adds.jsonl, not edits.jsonl (a dry run counts the same)
+        have_src = sourced_records()
+        have_ed = {json.dumps(x, sort_keys=True) for x in edit_records()}
+        for lid in sorted(latest, key=_idnum):
+            r, f = latest[lid], first[lid]
+            if r.get("status") not in LIVE:
+                continue
+            src = f.get("source") or {}
+            if f.get("by") == "source" and src.get("type") == "watch" and src.get("ref"):
+                out["sourced"]["kept"] += 1
+                if str(src["ref"]) not in have_src:
+                    if not dry_run:
+                        _append("sourced.jsonl", {"at": f.get("at"), "eid": str(src["ref"]), "event": _event_of(f)})
+                    have_src[str(src["ref"])] = True
+                    out["sourced"]["written"] += 1
+            for rec in _history_edits(hist[lid], have):
+                out["edits"]["kept"] += 1
+                key = json.dumps(rec, sort_keys=True)
+                if key in have_ed:
+                    continue
+                if not dry_run:
+                    _append("edits.jsonl", rec)
+                have_ed.add(key)
+                out["edits"]["written"] += 1
     return out
 
 
@@ -1201,10 +1331,27 @@ def _sync_sources(res, now, source_events=None):
         except (OSError, ValueError) as e:
             res["sources"] = {"error": "config: %s" % e}
             return
-    for ev in source_events.get("events") or []:
-        row = add_learn_item(ev, now=now, by="source")
+    events = list(source_events.get("events") or [])
+    at_of, extra = {}, set()
+    if source_events.get("kept") is not None:  # a rebuild: the events the feeds no longer serve (issue #243)
+        polled = {str(e.get("eid")) for e in events if isinstance(e, dict)}
+        recs = sorted(source_events["kept"], key=lambda x: x.get("at") or "")
+        ok, gone = mod.recheck([x["event"] for x in recs if str(x.get("eid")) not in polled])
+        at_of = {str(x["eid"]): x.get("at") for x in recs}  # a row keeps the time it was first polled
+        res["keptSourced"] = {"replayed": 0, "dropped": gone}
+        extra = {str(e.get("eid")) for e in ok}
+        events += ok
+    have = sourced_records()
+    for ev in events:
+        eid = str(ev.get("eid")) if isinstance(ev, dict) else ""
+        row = add_learn_item(ev, now=_parse_ts(at_of.get(eid) or "") or now, by="source")
         if row:
             res["added"].append(row["lid"])
+            if at_of and eid in extra:
+                res["keptSourced"]["replayed"] += 1
+            if eid not in have:  # LEARN polled this one itself: keep it for the next rebuild (issue #243)
+                _append("sourced.jsonl", {"at": row["at"], "eid": eid, "event": ev})
+                have[eid] = True
     res["sources"] = {"polled": source_events.get("sources") or [], "secretDropped":
                       source_events.get("secretDropped", 0), "dropped": source_events.get("dropped") or {},
                       "drainCapped": source_events.get("drainCapped") or [],
@@ -1944,7 +2091,8 @@ def children(eid):
 # ---------------------------------------------------------------- rebuild from sources (Q694)
 
 DERIVED_FILES = ("ledger.jsonl", "cards.jsonl", "entities.jsonl", "proof.json", "cursors.json")
-KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl", "drops.jsonl", "adds.jsonl")  # Q703 (b) the human's
+KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl", "drops.jsonl", "adds.jsonl", "sourced.jsonl",
+              "edits.jsonl")  # Q703 (b) the human's
 # results; Q78 their manual cards; drops.jsonl the tombstones of `fleet learn drop`, so a rebuild does not bring a
 # dropped row back; adds.jsonl the auto rows added by hand, which no source re-derives (issue #235)
 
@@ -1955,8 +2103,11 @@ def rebuild(now=None, source_events=None):
     seen.jsonl, Q703 b), which re-attach by source key, the drop tombstones (drops.jsonl: a dropped row the sources
     bring back is dropped again), the auto rows added by hand (adds.jsonl, issue #235: re-added unless the sources
     brought them back or a newer drop tombstone wins), and the human's manual cards (manual.jsonl, Q78): manual rows
-    the sources bring back are re-marked manual, the others are re-added from the record; card schedules are restored by replaying the reviews through
-    the scheduler. Sources are polled into memory first, so a failing source aborts with the old state intact. The
+    the sources bring back are re-marked manual, the others are re-added from the record; the events LEARN polled
+    from its sources (sourced.jsonl, issue #243: replayed when the full poll no longer returns them, if their source
+    is still configured and no drop filter now matches) and the curate, bump and hand-confirm edits (edits.jsonl,
+    re-applied by source key after the drops, latest wins). Card schedules are restored by replaying the reviews
+    through the scheduler. Sources are polled into memory first, so a failing source aborts with the old state intact. The
     old derived files move to learn/rebuild-prev/. LEARN or the human only."""
     learn_or_human("rebuild LEARN state")
     now = _now(now)
@@ -1976,14 +2127,17 @@ def rebuild(now=None, source_events=None):
             elif os.path.exists(os.path.join(prev, f)):
                 os.remove(_guard(os.path.join(prev, f)))
     res = {"added": [], "superseded": [], "confirmed": [], "cards": []}
+    source_events = dict(source_events or {}, kept=list(sourced_records().values()))
     sres = sync(now, source_events=source_events)
-    for k in ("added", "superseded", "confirmed", "decisionsLog", "watchEvents", "sources", "skipped", "folded"):
+    for k in ("added", "superseded", "confirmed", "decisionsLog", "watchEvents", "sources", "skipped", "folded",
+              "keptSourced"):
         if k in sres:
             res[k] = sres[k]
     synced = {(str((r.get("source") or {}).get("type")), str((r.get("source") or {}).get("ref"))) for r in items()}
     res["adds"] = _replay_adds(now, synced)
     res["manual"] = _replay_manual(now)
     res["redropped"] = _replay_drops(now, spare=set(res["adds"]["added"]))
+    res["edits"] = _replay_edits(now)
     make_cards(now)
     orphan_reviews = 0
     with _Lock():
@@ -2002,6 +2156,8 @@ def rebuild(now=None, source_events=None):
                      "entities": len(entities()), "reviews": len(reviews()), "seen": len(seen_rows()),
                      "manual": len([r for r in items() if stack_of(r) == "manual"]),
                      "keptAdds": len(res["adds"]["added"]),
+                     "keptSourced": (res.get("keptSourced") or {}).get("replayed", 0),
+                     "keptEdits": res["edits"]["applied"],
                      "orphanedReviews": orphan_reviews,
                      "orphanedSeen": len([r for r in seen_rows(include_orphans=True) if not r.get("lid")])}
     res["prev"] = prev
@@ -2454,9 +2610,14 @@ def main(argv=None):
             if args.json:
                 print(json.dumps(res, sort_keys=True))
             else:
+                verb = "would write" if args.dry_run else "wrote"
                 print("OK %d live row(s) added by hand; %s %d to adds.jsonl%s" % (
-                    res["kept"], "would write" if args.dry_run else "wrote",
-                    len(res["lids"]) if args.dry_run else res["written"], " (dry run)" if args.dry_run else ""))
+                    res["kept"], verb, len(res["lids"]) if args.dry_run else res["written"],
+                    " (dry run)" if args.dry_run else ""))
+                print("OK %d live row(s) polled from a source; %s %d to sourced.jsonl" % (
+                    res["sourced"]["kept"], verb, res["sourced"]["written"]))
+                print("OK %d curate/bump/confirm edit(s) on live rows; %s %d to edits.jsonl" % (
+                    res["edits"]["kept"], verb, res["edits"]["written"]))
         elif args.cmd == "drop":
             drop(args.lid, args.reason)
             print("OK dropped %s" % args.lid)

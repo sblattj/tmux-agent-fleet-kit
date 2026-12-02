@@ -272,7 +272,10 @@ The launcher warns once and launches without the role when the Codex profile, Op
   (`fleet learn stack` lists the stack, `--auto` moves rows back). Manual cards are served ahead of every auto card,
   in lessons and in the quiz, the newest request first, and `fleet learn rebuild` keeps them (`learn/manual.jsonl`).
   Rebuild also keeps the auto rows added by hand (`fleet learn add` without `--manual`, DECIDE's learn this) in
-  `learn/adds.jsonl`, since no source re-derives them; `fleet learn keep-adds` backfills that file from an older ledger.
+  `learn/adds.jsonl`, since no source re-derives them. It keeps every row LEARN polled from a source
+  (`learn/sourced.jsonl`: a feed like GitHub's events serves only its last 300 events, so a rebuild can't re-poll
+  older ones) and every curate, bump and hand confirm (`learn/edits.jsonl`). `fleet learn keep-adds` backfills all
+  three from an older ledger.
   They also guide the auto cards: auto rows that share a topic or work subject with a manual row come first among the
   auto rows, `fleet learn examples` lists the manual cards as few-shot examples for LEARN, and an optional
   `learn.json` `autoPrompt` command (bounded by `timeoutSec`, off by default) writes questions for untitled auto rows

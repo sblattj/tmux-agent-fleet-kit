@@ -49,6 +49,20 @@ rebuilds, and SHALL NOT bring back a row whose drop tombstone is newer than its 
 - **WHEN** LEARN adds a route-done row with `fleet learn add` and rebuilds twice
 - **THEN** the row is back once, with its status, and a dropped added row stays dropped
 
+### Requirement: Rebuild keeps source-polled rows and edits
+`fleet learn rebuild` SHALL keep `learn/sourced.jsonl` and `learn/edits.jsonl`. It SHALL replay every kept source event
+the full poll did not return through the same path a sync uses, unless its source is no longer configured or a WATCH
+drop filter now matches it, and SHALL re-apply every kept curate, bump and hand confirm to the live row with the same
+source key, oldest first. It SHALL NOT add a row twice across rebuilds, and a drop SHALL still win.
+
+#### Scenario: A source row the feed no longer serves
+- **WHEN** LEARN polled an event into a row, the feed has since aged it out, and LEARN rebuilds twice
+- **THEN** the row is back once, with the time it was first polled
+
+#### Scenario: A curated and bumped row after a rebuild
+- **WHEN** LEARN curates a row (what, why, part-of) and bumps its priority, then rebuilds
+- **THEN** the row keeps its what, why, part-of edge and priority, and a later bump to 0 still clears it
+
 ### Requirement: Manual cards guide auto cards
 `fleet learn examples` SHALL list the manual stack (prompt and quote) newest request first. When learn.json
 `autoPrompt.run` is set and the manual stack is not empty, a new untitled auto row's card prompt SHALL be the first

@@ -104,6 +104,32 @@ def _dropped(cfg, ev, me):
     return None
 
 
+def recheck(events, cfg=None):
+    """rebuild (issue #243): which kept events (learn/sourced.jsonl) today's config still lets through: the source
+    that polled them is still configured, and WATCH's has_secret and drop filters would still pass them. A feed
+    serves a bounded window (the github events API: 300 events), so a rebuild cannot re-poll them; this keeps the
+    rule that the current config and filters decide. -> (kept [event dict], dropped {why: n})."""
+    cfg = load_config() if cfg is None else cfg
+    cfg = cfg if isinstance(cfg, dict) else {}
+    names = {s.get("name") for s in cfg.get("sources") or [] if s.get("kind") not in ("webhook", "call")}
+    me = FW.Me(cfg)
+    kept, dropped = [], {}
+    for ev in events or []:
+        why = None
+        if not isinstance(ev, dict) or ev.get("source") not in names:
+            why = "source gone"
+        else:
+            try:
+                why = _dropped(cfg, C.Event.from_dict(ev), me)
+            except (TypeError, ValueError):
+                why = "invalid"
+        if why:
+            dropped[why] = dropped.get(why, 0) + 1
+        else:
+            kept.append(ev)
+    return kept, dropped
+
+
 def _more(src_obj, events, cur, prev, next_poll):
     """Poll this source again? An adapter that knows it stopped early says so (src.more); otherwise a poll that
     moved the cursor and returned events may have left some behind. A rate-limit hint (next_poll) always stops."""

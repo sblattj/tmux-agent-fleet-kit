@@ -22,6 +22,15 @@ $FLEET_STATE/learn/
                   version); kept by rebuild, which re-adds each row the sources did not bring back (same skey, or a
                   type:ref sync just derived) unless a newer drops.jsonl tombstone wins (issue #235).
                   `fleet learn keep-adds [--dry-run]` backfills it from a ledger made before the fix
+  sourced.jsonl   append-only record of every event LEARN turned into a row through its own source poll {at, eid,
+                  event}; kept by rebuild, which feeds the events the full poll did not return back through
+                  add_learn_item, after fleet_learn_sources.recheck: a source no longer configured or a WATCH drop
+                  filter that now matches keeps it out. A feed serves a bounded window (the github events API: 300
+                  events) and a full poll starts from empty cursors, so without it a rebuild lost them (issue #243)
+  edits.jsonl     append-only record of curate (what, why, partOf), bump (priority, priorityUntil) and hand confirm
+                  (confirmedBy, by) {at, skey, op, ...}; kept by rebuild, which re-applies them oldest first to the
+                  live row with that skey after the drops, so the latest wins and a dropped row stays as it is
+                  (issue #243). keep-adds backfills it and sourced.jsonl too
   cursors.json    sync cursors {"watch-events": <lines read>, "goals": {lane: "achieved"}}; decisions-log.jsonl is
                   re-read whole each sync (small; idempotent by source ref, so the latest answer per id wins)
   learn.json      optional config {"scheduler": "fsrs"|"fixed" (default fsrs), "cardFormats": [...], "learn": {"minScore": 1}, "fsrs": {...}}
@@ -78,7 +87,7 @@ Priority (issue #106) sorts inside each stack, ahead of the order above: a highe
 `priority`, or 0 once `priorityUntil` has passed) serves first, so a bumped auto row moves ahead of other auto rows but
 never ahead of a manual row. With every priority 0 the order is exactly the one above. `bump()` writes a new version of
 the row to the ledger (a history row, like confirm and drop), never an edit of `cards.jsonl`; like `curate`, a rebuild
-does not keep it.
+keeps it through `edits.jsonl` (issue #243).
 
 Focus (issue #106): `due()`, the quiz and `export()` take `topic`, `tags`, `lids` and `cids`: AND across kinds, OR
 within one (tags match case-insensitively; a cid selects its row for export). `include_not_due` (due and quiz) also
@@ -159,23 +168,28 @@ add_item(*, kind, origin, quote, source, title="", what="", why="", status="conf
 #                                "ref": <lane>}, by="route", keep=True)   (kept by rebuild() through adds.jsonl)
 # Sources (Q702):       sync() also polls sources.json (else watch.json) through WATCH's adapter registry and adds
 #                       each event with add_learn_item(event, by="source"); whosaid call decisions are heard.
+#                       Each new one is recorded in sourced.jsonl, so a rebuild keeps it after the feed drops it
 #                       A call line (whosaid or decided-on-call) is kept only when it names a subject and a choice;
 #                       filler ("So let's do this.") and personal, health or family talk are skipped by a fixed
 #                       label, never logged as text (lib/fleet_call_lines.py)
 # Teach first:          mark_seen(lids, via) (human only) starts the 24 h clock; due() lists only seen rows' cards
 # Rebuild (Q703 b):      rebuild() regenerates ledger, cards, entities, proof, cursors from the sources; keeps only
-#                       reviews.jsonl, seen.jsonl, manual.jsonl, drops.jsonl and adds.jsonl; reviews and seen
-#                       re-attach by source key (skey) and card key (ckey), adds.jsonl re-adds the hand-added auto
-#                       rows, drops.jsonl drops the returning rows again
-# keep_adds(dry_run=False) -> {kept, written, lids}   # backfill adds.jsonl from the ledger; idempotent by skey
-confirm(lid, *, source, quote, by="manual") -> dict   # heard -> confirmed
+#                       reviews.jsonl, seen.jsonl, manual.jsonl, drops.jsonl, adds.jsonl, sourced.jsonl and
+#                       edits.jsonl; reviews and seen re-attach by source key (skey) and card key (ckey),
+#                       sourced.jsonl replays the polled events the feeds no longer serve, adds.jsonl re-adds the
+#                       hand-added auto rows, drops.jsonl drops the returning rows again, edits.jsonl re-applies
+#                       curate, bump and hand confirm
+# keep_adds(dry_run=False) -> {kept, written, lids, sourced: {kept, written}, edits: {kept, written}}
+#                       backfill adds.jsonl, sourced.jsonl and edits.jsonl from the ledger; idempotent
+confirm(lid, *, source, quote, by="manual") -> dict   # heard -> confirmed; kept by rebuild (adds.jsonl or edits.jsonl)
 supersede(lid, *, quote, source, by="sync") -> dict   # new row, old one status superseded
 drop(lid, *, reason) -> dict     # every drop writes a drops.jsonl tombstone, so a rebuild does not bring the row back
 set_stack(lids, stack, now=None) -> list   # auto|manual, a new row version per changed lid + a manual.jsonl record;
                                 # LEARN or the human. add_item(..., stack="manual") makes a manual row directly
 stack_of(row) -> "auto"|"manual"
 serve_order(rows=None, now=None) -> key fn  # the two-stack sort key lessons and due() use; priority first in a stack
-bump(lid, priority, until=None, now=None) -> dict   # LEARN or the human; a new row version with priority/priorityUntil
+bump(lid, priority, until=None, now=None) -> dict   # LEARN or the human; a new row version with priority/priorityUntil;
+#                       kept by rebuild (edits.jsonl), like curate(lid, what=None, why=None, part_of=None)
 priority_of(row, now=None) -> int   # the effective priority (0 after priorityUntil)
 examples(topic=None, max_n=20) -> list   # [{lid, topic, kind, prompt, quote}] from the manual stack
 items(*, origin=None, status=None, include_retired=False) -> list   # latest row per lid
