@@ -36,6 +36,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0  # full history and tags: test_cost_mode compares against v0.38.0
 
       - name: Install tools (Linux)
         if: runner.os == 'Linux'
@@ -75,7 +76,7 @@ jobs:
           {
             echo "### Skips on ${{ matrix.os }}"
             echo '```'
-            grep -H -E '^SKIP|skipped ' "$OUT"/*.log | sed "s#^$OUT/##" || echo "(none)"
+            grep -H -E "^SKIP|(^| \.\.\. )skipped ['\"]" "$OUT"/*.log | sed "s#^$OUT/##" || echo "(none)"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
