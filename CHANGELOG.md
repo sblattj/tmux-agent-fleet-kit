@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.55.7 (2026-12-02)
+
+### Fixed
+
+- `fleet pr-loop` now reads each GitHub PR as the account that owns it, and knows who "me" is on it, with no `GH_TOKEN` by hand. With two gh accounts on one machine, a snapshot of a PR in the second account's repo failed with `Could not resolve to a Repository` (or a REST 404 on a private repo), because `gh api user` carried no owner and the graphql read passed the owner only as `-f o=<owner>`, which a gh wrapper that routes by owner cannot see; and `cmd_snapshot` never read the prSweep config, so the #247 per-entry `account` only reached sweeps. When it did run, `me` was gh's active account, so a PR the second account authored read as `as=none`. Now the prSweep github entries are the one owner-to-account mapping: an entry may list `owners` (and/or `repos`), and `fleet pr-loop snapshot github` (so every wake re-snapshot), its ticket lookup and a DECIDE call's PR subject read (`gh pr view`) run with that entry's token. `me` is the entry's `me`, else its `account`, else the viewer of the same graphql call, and every login the github entries name counts as us, so a PR by either account reads as ours with the right role; `--me` pins `me.ids` to that login. No matching entry: gh picks, as before (the graphql variables are now named `owner`/`name`). An explicit `GH_TOKEN` in the environment still wins. `fleet watch check` validates `owners` and a github `repos` list. `test/test_pr_loop.py` `TestPerOwnerAccounts` runs a stub gh that answers only for the right per-owner token: 6 of its 7 cases are red on v0.55.6 (both error styles, the as=none misread, the ticket lookup, the sweep ids, the subject read) and green now; the acme-one and explicit-`GH_TOKEN` controls pass on both. (#258)
+
 ## v0.55.6 (2026-12-02)
 
 ### Fixed
