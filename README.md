@@ -509,8 +509,9 @@ subject read of that owner's PRs then runs as that account, and a PR by any list
   title or branch) is yours, so a bot-opened PR on your ticket counts; else its reviewer when you are listed.
 - The loop lane evaluates, asks DECIDE once per item, never posts without your answer, records each pass with
   `fleet pr-loop update`, and waits for a wake. Its goal is achieved only when the PR is done.
-- Only ROUTE (or you) runs `start` and `sweep`. A loop lane whose PR waits on us is never parked: `fleet tick` shows
-  `keep-pr-loop`, and `fleet park` refuses it without `--force`. WATCH wakes the loop lane on any event for its PR.
+- Only ROUTE (or you) runs `start` and `sweep`. A loop lane working on a PR that waits on us is never parked: `fleet tick`
+  shows `keep-pr-loop`, and `fleet park` refuses it without `--force`. Once its goal ends on GOAL WAIT it is parked, and
+  an answer or a wake reopens it. WATCH wakes the loop lane on any event for its PR.
 - Details: INTERFACES.md, "fleet pr-loop".
 
 ## Routing
