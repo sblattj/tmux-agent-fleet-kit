@@ -5,7 +5,8 @@
 
 - -j N       files run at once (default: CPU count, at most 16).
 - -t SECS    per-file timeout (default 900). A file over it is stopped (TERM to its process group, then KILL) and
-             counted as TIMEOUT.
+             counted as TIMEOUT. After every file, whatever is left of its group and every process whose argv or
+             environment names its TMPDIR (scratch tmux servers and the CLIs in their panes) is stopped too.
 - -o DIR     where each file's output goes (DIR/<file>.log) plus results.tsv (file, status, rc, seconds). Default: a
              new temp dir, printed at the start.
 - NAME       run only these files (test_fleet.sh, test/test_fleet.sh or test_fleet all work).
@@ -97,19 +98,6 @@ def clean_env():
     return env
 
 
-def stop_group(p):
-    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
-        try:
-            os.killpg(p.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            return
-        try:
-            p.wait(wait)
-            return
-        except subprocess.TimeoutExpired:
-            pass
-
-
 LIVE = set()  # (Popen, private TMPDIR, label, start time, log) of each running file, for the signal handler
 LIVE_LOCK = threading.Lock()  # held by workers only around Popen + LIVE.add and LIVE.discard, never while waiting
 STOPPING = False  # set by the first stop signal: no file starts after it, and later signals are no-ops (#251)
@@ -118,6 +106,7 @@ STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 def group_alive(p):
+    p.poll()  # reap the leader if it has exited, so a zombie leader alone does not count as a live group
     try:
         os.killpg(p.pid, 0)
         return True
@@ -141,16 +130,48 @@ def stop_groups(procs):
             time.sleep(0.05)
 
 
+def pids_naming(tmps):
+    """Pids of this user's processes whose argv or environment names one of these private TMPDIRs.
+
+    A test's scratch tmux server and the CLIs it runs in its panes (fleet watch, live nudge, stub lanes) leave the
+    file's process group, and often only their environment (TMPDIR=...) names the file's TMPDIR, so neither killpg
+    nor an argv match reaches them (#251). Linux: /proc/PID/{cmdline,environ}. macOS: ps -E (env of own processes).
+    """
+    keys = [t.rstrip("/") for t in tmps if t and t.rstrip("/")]
+    found = set()
+    if not keys:
+        return []
+    if os.path.isdir("/proc/self"):
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            for part in ("cmdline", "environ"):
+                try:
+                    with open(f"/proc/{d}/{part}", "rb") as f:
+                        data = f.read()
+                except OSError:
+                    continue
+                if any(k.encode() in data for k in keys):
+                    found.add(int(d))
+                    break
+    else:
+        try:
+            out = subprocess.run(["ps", "-axwwE", "-o", "pid=,command="], capture_output=True, timeout=30).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            out = b""
+        for line in out.decode(errors="replace").splitlines():
+            pid, _, rest = line.strip().partition(" ")
+            if pid.isdigit() and any(k in rest for k in keys):
+                found.add(int(pid))
+    found.discard(os.getpid())
+    return sorted(found)
+
+
 def reap_tmp(*tmps):
-    """Stop whatever still names one of these private TMPDIRs (daemonized tmux servers, stub CLIs, lane wrappers)."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        pids = []
-        for tmp in tmps:
-            try:
-                out = subprocess.run(["pgrep", "-f", "--", tmp], capture_output=True, text=True).stdout.split()
-            except OSError:
-                return
-            pids += [int(x) for x in out if x.isdigit() and int(x) != os.getpid()]
+    """Stop whatever still names one of these private TMPDIRs (daemonized tmux servers, stub CLIs, lane wrappers):
+    TERM, then KILL after up to 2 s, then wait up to 1 s more. Runs after every file, not only a timed-out one."""
+    for sig, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 1)):
+        pids = pids_naming(tmps)
         if not pids:
             return
         for pid in pids:
@@ -158,7 +179,9 @@ def reap_tmp(*tmps):
                 os.kill(pid, sig)
             except (ProcessLookupError, PermissionError):
                 pass
-        time.sleep(1)
+        end = time.monotonic() + wait
+        while time.monotonic() < end and pids_naming(tmps):
+            time.sleep(0.1)
 
 
 def test_ids(name, env):
@@ -218,15 +241,16 @@ def run_one(unit, outdir, timeout, base_env):
             rc = p.wait(timeout)
             status = "PASS" if rc == 0 else ("STOPPED" if STOPPING else "FAIL")
         except subprocess.TimeoutExpired:
-            stop_group(p)
+            stop_groups([p])  # the whole group, even members that outlive the leader or ignore TERM
             rc = p.returncode if p.returncode is not None else -9
             status = "TIMEOUT"
             out.write(f"\nrun_all: TIMEOUT after {timeout}s, process group stopped\n".encode())
     with LIVE_LOCK:
         LIVE.discard(entry)
     secs = time.monotonic() - t0
-    if status == "TIMEOUT":
-        reap_tmp(tmp)
+    if group_alive(p):  # a passing file can still leave members of its group behind
+        stop_groups([p])
+    reap_tmp(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     return label, status, rc, secs, log
 

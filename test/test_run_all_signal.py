@@ -11,6 +11,10 @@ touched), signals it, and polls (bounded, no fixed sleeps) until it exits.
   the runner.
 - a file that ignores TERM and leaves a process in its own session naming its TMPDIR: the KILL escalation and the
   TMPDIR reap both have to run, and the runner still exits well inside its 20 s cap.
+- no signal at all: a file that times out and a file that passes, each leaving a backgrounded grandchild in its
+  group and one in its own session that only its environment (TMPDIR) ties to the file, like a test's scratch tmux
+  server and the fleet CLIs in its panes. Before, the per-file kill missed the second kind and a passing file was
+  never reaped, so those processes outlived the run.
 
 RUN_ALL_UNDER_TEST=path/to/run_all.py runs the cases against another copy (to show the old one red).
 
@@ -158,6 +162,36 @@ class RunAllSignal(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 15, "stop path took longer than TERM 5 s + KILL + reap")
         rows = self.assert_summary(d, "stubborn")
         self.assertEqual([r[0] for r in rows], ["test_stubborn.sh"], rows)
+
+    def test_timed_out_and_passing_files_leave_no_grandchildren(self):
+        d = self.tree(0, "leaky")
+        # the escaped child's argv never names TMPDIR: only its environment ties it to the file
+        escape = f"{sys.executable} -c 'import os, time; os.setsid(); time.sleep(300)' &\n"
+        for name, tail in (("test_hangs.sh", "wait\n"), ("test_leaks.sh", "exit 0\n")):
+            tag = name[5:-3]
+            with open(os.path.join(d, "test", name), "w") as f:
+                f.write("#!/bin/bash\n"
+                        f"sleep 300 &\necho $! > {d}/pid.{tag}.plain\n"
+                        f"{escape}echo $! > {d}/pid.{tag}.escaped\n" + tail)
+        env = dict(os.environ, XDG_CACHE_HOME=os.path.join(d, "cache"))
+        log = open(os.path.join(d, "runner.log"), "wb")
+        self.addCleanup(log.close)
+        p = subprocess.Popen([sys.executable, os.path.join(d, "test", "run_all.py"), "-j", "2", "-t", "3", "-o",
+                              os.path.join(d, "out")], cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT)
+        self.runners.append(p)
+        exited = wait_for(lambda: p.poll() is not None, 60)
+        with open(os.path.join(d, "runner.log")) as f:
+            out = f.read()
+        self.assertTrue(exited, f"run_all never finished\n{out}")
+        pids = self.recorded(d)
+        self.assertEqual(len(pids), 4, f"stubs did not record their children\n{out}")
+        wait_for(lambda: not [x for x in pids if alive(x)], 5)
+        self.assertEqual([x for x in pids if alive(x)], [], f"grandchildren outlived run_all\n{out}")
+        with open(os.path.join(d, "out", "results.tsv")) as f:
+            rows = sorted(tuple(line.split("\t")[:2]) for line in f.read().splitlines())
+        self.assertEqual(rows, [("test_hangs.sh", "TIMEOUT"), ("test_leaks.sh", "PASS")], out)
+        self.assertEqual(p.returncode, 1, out)
 
     def test_term_with_queued_files_starts_nothing_new(self):
         d = self.tree(3, "queued")
