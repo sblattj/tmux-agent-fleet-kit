@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.55.11 (2026-12-02)
+
+### Fixed
+
+- A Claude goal lane whose only remaining items are open calls on DECIDE no longer gets sent back by the `/goal` stop check every few seconds until its turn bound (one waiting pr-loop lane logged 36 `met:false` verdicts in about 90 seconds). The condition told the lane to "say so once and end the turn", but no end clause covered that wait, and the judge has no wait verdict, so it re-fired. Now the lane runs the new `fleet-goal wait <goal.json>` as its last command: it prints `GOAL WAIT: <call ids>` only when at least one call is open and every phase and gate is in `done[]` or named in an open call's new `blocks` list, and `NOT WAITING: <why>` (exit 1) for real unfinished work. The condition ends the goal when the last tool call is that command, run after the last goal-file edit, with GOAL WAIT as its output's first line (closing text after it is fine); a GOAL WAIT the session only types does not count. The command also leaves `$FLEET_STATE/goal-wait/<lane>.json`, and the next message that can unblock the wait (from ROUTE or DECIDE, a relayed `[answer ...]`, or naming a waiting call; never a record-only note or peer chatter) types the lane's `/goal` back in short chunks once the lane is idle with an empty input box, then confirms `Goal set:` in its transcript, so the work resumes inside an active goal. The landing check reads a `/goal` that wraps over many rows and waits for the TUI to draw its last chunk; a box holding text is never typed into, and a failed re-arm is one `GOAL-REARM FAILED` message to ROUTE, not a retry loop. `fleet tick` is unchanged: a waiting pr-loop lane still reads `keep-pr-loop`. pr-loop lanes record `blocks` on their calls and run the same wait. `fleet goal-rearm <name> [--turns N]` re-arms a lane by hand from its roster goal file; that is how a lane started on an older condition picks up the new one. `test/test_goal_judge_live.sh` gains `wait-command` (accepted on this condition, rejected on v0.55.7's) and `wait-self-typed` (rejected), and its headless probe now runs with its own `FLEET_STATE` and `FLEET_NAME`: under `env -i` with only `HOME` kept, the probe's fleet plugin fell back to the live state dir and could file a decision there; the test now fails if a probe record reaches it. (#259)
+
 ## v0.55.10 (2026-12-02)
 
 ### Fixed
