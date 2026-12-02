@@ -644,7 +644,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     opts = mesh.option_list(row)
     if opts:
         text += " options: " + " | ".join(mesh.option_text(o) for o in opts)
-    delivery = mesh.deliver(by, to, text) if to and to != by else None
+    delivery = mesh.deliver(by, to, text, record_only=True) if to and to != by else None  # issue #244
     mesh.log("decisions revise %s rev=%d by=%s changed=%s" % (row.get("id") or cid, entry["rev"], by,
                                                                ",".join(entry["changed"])))
     return {"ok": True, "id": row.get("id") or cid, "question": row.get("question"), "rev": entry["rev"],

@@ -552,6 +552,50 @@ class TestReopen(MeshBase):
         self.assertNotIn("reopened", res)
         self.assertEqual(calls(self.fleet), [["reopen", "cx", "--for-message"]])
 
+    def _as(self, name):
+        old = os.environ.get("FLEET_NAME")
+        self.addCleanup(lambda: os.environ.pop("FLEET_NAME", None) if old is None else
+                        os.environ.__setitem__("FLEET_NAME", old))
+        os.environ["FLEET_NAME"] = name
+
+    def test_desk_refresh_does_not_reopen_a_parked_asker(self):
+        """#244: a refresh note asks the asker for nothing, so a parked asker stays parked; the line waits in its inbox."""
+        r = mesh.call_tool("decision_open", {"question": "land it?", "options": ["ff", "pr"], "from": "cx"})
+        self.assertFalse(r["isError"], r)
+        self._as(mesh.desk_name())
+        res = mesh.call_tool("decision_refresh", {"id": "Q1", "note": "still holds"})
+        self.assertFalse(res["isError"], res)
+        self.assertFalse(os.path.exists(self.fleet + ".argv"), "a refresh note must not reopen the parked asker")
+        self.assertFalse(os.path.exists(self.codex + ".argv"), "nor wake it")
+        self.assertIn("not reopened", res["content"][0]["text"])
+        self.assertTrue(self.inbox_lines("cx")[-1]["text"].startswith("[refreshed Q1 by "))
+        self.assertEqual(mesh.load_roster()["cx"]["status"], "parked")
+        # control: a real answer to the same parked asker still reopens it
+        a = mesh.call_tool("decision_answer", {"id": "Q1", "answer": "a"})
+        self.assertFalse(a["isError"], a)
+        self.assertEqual(calls(self.fleet), [["reopen", "cx", "--for-message"]])
+
+    def test_desk_revise_does_not_reopen_a_parked_asker(self):
+        r = mesh.call_tool("decision_open", {"question": "land it?", "options": ["ff", "pr"], "from": "cx"})
+        self.assertFalse(r["isError"], r)
+        self._as(mesh.desk_name())
+        res = mesh.call_tool("decision_revise", {"id": "Q1", "question": "land it now?", "why": "wording"})
+        self.assertFalse(res["isError"], res)
+        self.assertFalse(os.path.exists(self.fleet + ".argv"), "a revise note must not reopen the parked asker")
+        self.assertTrue(self.inbox_lines("cx")[-1]["text"].startswith("[revised Q1 rev 2 by "))
+
+    def test_record_only_note_to_a_live_lane_is_still_woken(self):
+        res = mesh.deliver("alpha", "oc", "fyi", record_only=True)
+        self.assertNotIn("not reopened", res)
+        self.assertEqual(len(self.srv.posts), 1)
+
+    def test_record_only_note_to_a_done_lane_waits_in_its_inbox(self):
+        res = mesh.deliver("alpha", "cl", "fyi", record_only=True)
+        self.assertIn("cl is done, not reopened", res)
+        self.assertFalse(os.path.exists(self.fleet + ".argv"))
+        self.assertFalse(os.path.exists(self.tmux + ".argv"))
+        self.assertEqual(self.inbox_lines("cl")[-1]["text"], "fyi")
+
     def test_failed_reopen_keeps_inbox_and_says_so(self):
         os.environ["FAKE_FLEET_FAIL"] = "1"
         res = mesh.deliver("alpha", "cx", "stuck")

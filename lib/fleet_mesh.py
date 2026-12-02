@@ -1438,7 +1438,7 @@ def reopen(to):
     return True, "ok"
 
 
-def deliver(frm, to, text, native_ok=False):
+def deliver(frm, to, text, native_ok=False, record_only=False):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
     native_ok (or an MCP tools/call in progress: peer_send, decision_open, decision_answer): the result goes back to
@@ -1446,7 +1446,9 @@ def deliver(frm, to, text, native_ok=False):
     target (native_route). CLI sends and the WATCH, probe and DECISIONS engines never do.
 
     A parked or done target, or a stopped one (live row, pane gone, issue #131), is reopened first
-    (`fleet reopen <to>`), then woken as usual. A retired desk name
+    (`fleet reopen <to>`), then woken as usual. record_only (issue #244: a refresh or revise note the lane need not
+    act on) to a parked, done or stopped lane writes the inbox line and stops, with no reopen and no wake; the lane
+    reads it when it next opens. A retired desk name
     (RETIRED_DESKS) is delivered to its successor unless a roster lane still has that name."""
     _check_name(to)
     mapped = live_name(to)
@@ -1483,6 +1485,11 @@ def deliver(frm, to, text, native_ok=False):
         return "queued (no live lane): %s -> %s" % (frm, to)
     prefix = ""
     if entry.get("status") in ("parked", "done") or is_stopped:
+        if record_only:
+            why = "stopped" if is_stopped else entry.get("status")
+            log("deliver %s -> %s record-only, %s: not reopened" % (frm, to, why))
+            return "delivered %s -> %s (inbox written; %s is %s, not reopened for a record-only note)" % (
+                frm, to, to, why)
         r_ok, r_detail = reopen(to)
         log("deliver %s -> %s reopen ok=%s %s" % (frm, to, r_ok, r_detail))
         if not r_ok:
@@ -2361,7 +2368,7 @@ def t_decision_refresh(args):
         row["id"], by, (": " + note) if note else "", ("; subject " + subject_text(row.get("subject")))
         if row.get("subject") else "", age_suffix(row))
     to = desk_name() if by == row.get("from") else row.get("from")
-    res = deliver(by, to, text) if to and to != by else "no one to tell"
+    res = deliver(by, to, text, record_only=True) if to and to != by else "no one to tell"  # issue #244
     return "refreshed %s%s; %s" % (row["id"], age_suffix(row), res)
 
 
