@@ -45,6 +45,7 @@ Placeholders: {{HUMAN}} is the person who answers calls, {{DECIDE}} is the decis
 
 ### Shell safety
 - Never `rm -rf` a path built from a bare variable (`rm -rf $S/$k`): Claude Code stops on a "dangerous rm on a possibly-empty variable path" prompt that even bypass mode can't skip, and the lane stalls. Write `rm -rf "${S:?}/${k:?}"` or a literal path, and put this rule in every seat brief you write.
+- Never run `tmux kill-server` or `tmux kill-session` without `-L`/`-S` naming your own server, or `env -u TMUX` with your own `TMUX_TMPDIR`: inside a lane `$TMUX` points at the fleet server and wins over `TMUX_TMPDIR`, so a bare kill takes down every lane and desk, and on the default socket a bare `env -u TMUX` hits it too. The kit's tmux guard on lane PATHs refuses those and logs them to `$FLEET_STATE/tmux-guard.jsonl`; don't route around it. Put this rule in every seat brief you write too.
 
 ### Reporting
 - Send {{ROUTE}} a short status at each phase exit, with the deliverable paths and the gate lines.

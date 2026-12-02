@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# tmux guard on every fleet lane's PATH (issue #285): a lane's `tmux kill-server` or `tmux kill-session` must never hit
+# the fleet's own tmux server. Inside a fleet pane $TMUX names the fleet server and tmux prefers it over TMUX_TMPDIR,
+# so a cleanup script that sets only TMUX_TMPDIR for its sandbox and runs a bare `tmux kill-server` kills every lane.
+#
+# - The real tmux is the next `tmux` on PATH after this directory, found at call time; this directory is dropped from
+#   the PATH it gets. Every command but kill-server / kill-session (prefixes like kill-ser included, `;` chains read)
+#   is exec'd untouched, with the same args, stdin, cwd and env.
+# - A kill is refused (exit 1, a line on stderr, a row in $FLEET_STATE/tmux-guard.jsonl) when:
+#   - it is bare (no -L or -S) while $TMUX is set: it targets the server this pane runs in, the fleet's; or
+#   - the server it resolves to (-S path; -L name or `default` under ${TMUX_TMPDIR:-/tmp}/tmux-UID) is the fleet's
+#     socket: $FLEET_TMUX_SOCKET_PATH (the lane script sets it from $TMUX at start), the socket in $TMUX, and
+#     /tmp/tmux-UID/${FLEET_TMUX_SOCKET:-default}. So `env -u TMUX tmux kill-server` is refused too when the fleet
+#     runs on the default socket and TMUX_TMPDIR is not your own.
+#   Safe forms: `tmux -L <own name> kill-server`, `tmux -S <own path> kill-server`, or `env -u TMUX` with your own
+#   TMUX_TMPDIR.
+# - FLEET_TMUX_GUARD=0 in the lane's environment turns the guard off. A logging failure never changes the outcome.
+# - Not covered: tmux commands run from a config file, a control-mode client or run-shell inside the server, and a
+#   tmux binary called by its full path.
+me=${BASH_SOURCE[0]}
+here=$(cd "${me%/*}" 2>/dev/null && pwd -P) || here=
+
+newpath= IFS_OLD=$IFS
+IFS=:
+for d in $PATH; do
+  [ -n "$here" ] && [ "$d" = "$here" ] && continue
+  case ${d%/} in
+    *pr-shim) r=$( cd "$d" 2>/dev/null && pwd -P ) || r=$d; [ -n "$here" ] && [ "$r" = "$here" ] && continue ;;
+  esac
+  newpath=${newpath:+$newpath:}$d
+done
+IFS=$IFS_OLD
+export PATH=$newpath
+real=$(type -P tmux 2>/dev/null)
+if [ -z "$real" ]; then
+  printf 'tmux: command not found\n' >&2
+  exit 127
+fi
+[ "${FLEET_TMUX_GUARD:-1}" = 0 ] && exec "$real" "$@"
+
+# global flags: -L name, -S path (attached or not); -f file, -T features take a value; -c runs a shell command
+optL= optS= hasL=0 hasS=0
+args=("$@") n=$# i=0
+while [ "$i" -lt "$n" ]; do
+  a=${args[$i]}
+  case $a in
+    --) i=$((i + 1)); break ;;
+    -?*) ;;
+    *) break ;;
+  esac
+  rest=${a#-}
+  while [ -n "$rest" ]; do
+    c=${rest:0:1} rest=${rest:1}
+    case $c in
+      L|S|f|T|c)
+        if [ -n "$rest" ]; then v=$rest; else i=$((i + 1)); v=${args[$i]:-}; fi
+        rest=
+        case $c in
+          L) optL=$v hasL=1 ;;
+          S) optS=$v hasS=1 ;;
+          c) exec "$real" "$@" ;;  # a shell command, not a tmux command; a tmux inside it comes back through here
+        esac ;;
+    esac
+  done
+  i=$((i + 1))
+done
+
+kill= cmd=1
+while [ "$i" -lt "$n" ]; do
+  w=${args[$i]}
+  if [ "$cmd" = 1 ]; then
+    v=${w%;}
+    if [ "${#v}" -ge 8 ]; then
+      case kill-server in "$v"*) kill=kill-server ;; esac
+      case kill-session in "$v"*) kill=kill-session ;; esac
+    fi
+    [ -n "$kill" ] && break
+    cmd=0
+  fi
+  case $w in *\;) case $w in *\\\;) ;; *) cmd=1 ;; esac ;; esac
+  i=$((i + 1))
+done
+[ -z "$kill" ] && exec "$real" "$@"
+
+uid=$(id -u 2>/dev/null)
+tdir=${TMUX_TMPDIR:-/tmp}; tdir=${tdir%/}
+bare=0
+if [ "$hasS" = 1 ]; then target=$optS
+elif [ "$hasL" = 1 ]; then target=$tdir/tmux-$uid/$optL
+elif [ -n "${TMUX:-}" ]; then target=${TMUX%%,*}; bare=1
+else target=$tdir/tmux-$uid/default
+fi
+
+reason=
+if [ "$bare" = 1 ]; then
+  reason="bare $kill with \$TMUX set targets the server this pane runs in"
+else
+  for f in "${FLEET_TMUX_SOCKET_PATH:-}" "${TMUX:+${TMUX%%,*}}" "/tmp/tmux-$uid/${FLEET_TMUX_SOCKET:-default}"; do
+    [ -n "$f" ] || continue
+    if [ "$target" = "$f" ] || { [ -e "$target" ] && [ "$target" -ef "$f" ]; }; then
+      reason="$kill targets the fleet socket"; break
+    fi
+  done
+fi
+[ -z "$reason" ] && exec "$real" "$@"
+
+printf 'fleet tmux guard: refused `tmux %s`: %s (%s). Name your own server: tmux -L <name> %s, tmux -S <path> %s, or env -u TMUX with your own TMUX_TMPDIR. See issue #285.\n' \
+  "$*" "$reason" "$target" "$kill" "$kill" >&2
+
+js() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}; s=${s//$'\r'/\\r}; printf '"%s"' "$s"; }
+if [ -n "${FLEET_STATE:-}" ] && [ -d "$FLEET_STATE" ]; then
+  parent=$(ps -o command= -p "$PPID" 2>/dev/null | head -c 300)
+  {
+    printf '{"at":%s,"lane":%s,"cmd":%s,"argv":%s,"target":%s,"reason":%s,"tmux_tmpdir":%s,"cwd":%s,"parent":%s}\n' \
+      "$(js "$(date -u +%Y-%m-%dT%H:%M:%SZ)")" "$(js "${FLEET_NAME:-}")" "$(js "$kill")" "$(js "$*")" "$(js "$target")" \
+      "$(js "$reason")" "$(js "${TMUX_TMPDIR:-}")" "$(js "$PWD")" "$(js "$parent")" >> "$FLEET_STATE/tmux-guard.jsonl"
+  } 2>/dev/null || true
+fi
+exit 1

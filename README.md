@@ -476,6 +476,14 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   put the shim back in front, since macOS path_helper, your `.zprofile` and the `.zshrc` codex's shell snapshot
   sources would put the real gh ahead of it. `FLEET_PR_SHIM=0` (at launch or in the
   lane) turns the shim off.
+- The same dir holds a tmux guard (issue #285). Inside a lane `$TMUX` names the fleet server and wins over
+  `TMUX_TMPDIR`, so a bare `tmux kill-server` in a cleanup script meant for a sandbox server kills every lane and
+  desk. The guard refuses `kill-server` and `kill-session` (prefixes and `;` chains included) when the call is bare
+  with `$TMUX` set, or when the server it resolves to (`-S`, `-L` or `default` under `TMUX_TMPDIR`) is the fleet's
+  own socket. It prints why, logs a row to `$FLEET_STATE/tmux-guard.jsonl` (lane, argv, target, parent command) and
+  exits 1; every other tmux command runs untouched. Safe forms: `tmux -L <own name> kill-server`,
+  `tmux -S <own path> ...`, or `env -u TMUX` with your own `TMUX_TMPDIR`. The dir stays on a lane's PATH unless both
+  `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0`; `FLEET_TMUX_GUARD=0` turns the guard off.
 - The backfill covers every Claude Code session on the box, lane or not, from its `pr-link` transcript records. Claude
   Code writes one whenever a session links a PR, so a backfill row reads "linked by"; a hook row ranks above it.
 

@@ -163,10 +163,16 @@ hasnt "codex resume: login shell kept" "$(script_of "$out")" "allow_login_shell"
 has "codex resume: ZDOTDIR wrapper too" "$(script_of "$out")" "export ZDOTDIR=$ZD"
 out=$("$F" launch --dry-run --cli opencode --dir "$T" pr-opencode prompt "$T/prompt.txt" 2>&1)
 hasnt "control: opencode gets no ZDOTDIR" "$(script_of "$out")" "ZDOTDIR"
-out=$(FLEET_PR_SHIM=0 "$F" launch --dry-run --cli codex --dir "$T" pr-codex prompt "$T/prompt.txt" 2>&1)
-hasnt "FLEET_PR_SHIM=0: codex gets no ZDOTDIR" "$(script_of "$out")" "ZDOTDIR"
+out=$(FLEET_PR_SHIM=0 FLEET_TMUX_GUARD=0 "$F" launch --dry-run --cli codex --dir "$T" pr-codex prompt "$T/prompt.txt" 2>&1)
+hasnt "FLEET_PR_SHIM=0 and FLEET_TMUX_GUARD=0: codex gets no ZDOTDIR" "$(script_of "$out")" "ZDOTDIR"
+out=$(FLEET_PR_SHIM=0 FLEET_TMUX_GUARD=0 "$F" launch --dry-run --cli kiro --dir "$T" pr-kiro prompt "$T/prompt.txt" 2>&1)
+hasnt "FLEET_PR_SHIM=0 and FLEET_TMUX_GUARD=0: no pr-shim on the lane's PATH" "$(script_of "$out")" "pr-shim"
+# issue #285: the dir also holds the tmux guard, so FLEET_PR_SHIM=0 alone keeps it on PATH and turns recording off
 out=$(FLEET_PR_SHIM=0 "$F" launch --dry-run --cli kiro --dir "$T" pr-kiro prompt "$T/prompt.txt" 2>&1)
-hasnt "FLEET_PR_SHIM=0: no pr-shim on the lane's PATH" "$(script_of "$out")" "pr-shim"
+has "FLEET_PR_SHIM=0 alone: pr-shim (tmux guard) still first on PATH" "$(script_of "$out")" "export PATH=$SRC/lib/pr-shim:\$PATH"
+has "FLEET_PR_SHIM=0 alone: the lane gets FLEET_PR_SHIM=0, so gh records nothing" "$(script_of "$out")" "export FLEET_PR_SHIM=0"
+out=$(FLEET_PR_SHIM=0 "$F" launch --dry-run --cli codex --dir "$T" pr-codex prompt "$T/prompt.txt" 2>&1)
+has "FLEET_PR_SHIM=0 alone: codex still gets the ZDOTDIR wrapper (keeps the guard first)" "$(script_of "$out")" "export ZDOTDIR=$ZD"
 out=$("$F" launch --dry-run --cli kiro --dir "$T" pr-kiro prompt "$T/prompt.txt" 2>&1)
 has "the lane script puts pr-shim first on PATH" "$(script_of "$out")" "export PATH=$SRC/lib/pr-shim:\$PATH"
 

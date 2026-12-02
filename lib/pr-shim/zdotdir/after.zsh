@@ -8,7 +8,7 @@
 #   the user's own, so a shell started later from a lane command gets the same setup plus the shim.
 [[ $ZDOTDIR == $_fleet_zd ]] || _fleet_user_zd=$ZDOTDIR
 ZDOTDIR=$_fleet_zd
-if [[ ${FLEET_PR_SHIM:-1} != 0 ]]; then  # string edit, not path=(...): under a user's `typeset -U path` an array
+if [[ ${FLEET_PR_SHIM:-1} != 0 || ${FLEET_TMUX_GUARD:-1} != 0 ]]; then  # string edit, not path=(...): under a user's `typeset -U path` an array
   _fleet_p=":$PATH:"                     # assignment would also drop their duplicate entries, which a scalar keeps
   while [[ $_fleet_p == *":${_fleet_zd:h}:"* ]]; do _fleet_p=${_fleet_p//":${_fleet_zd:h}:"/:}; done
   _fleet_p=${_fleet_p#:}; _fleet_p=${_fleet_p%:}

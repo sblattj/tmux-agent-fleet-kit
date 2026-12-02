@@ -861,13 +861,23 @@ unset FLEET_COST_TAG
   # ledger (claude lanes record through their hook; the shim skips them). It runs the next gh on PATH, a user's own gh
   # wrapper included, and passes output and exit code through. FLEET_PR_SHIM=0 at launch leaves PATH alone; an
   # explicit --env PATH=... is exported after this line, so it wins.
-  local prpath=
-  [ "${FLEET_PR_SHIM:-1}" = 0 ] || prpath="export PATH=$(printf '%q' "$ROOT/lib/pr-shim"):\$PATH"
+  # issue #285: the same dir holds the tmux guard (lib/pr-shim/tmux), which refuses a lane's kill-server or
+  # kill-session aimed at the fleet's own server, so it stays on PATH unless both FLEET_PR_SHIM=0 and
+  # FLEET_TMUX_GUARD=0. FLEET_TMUX_SOCKET_PATH is the fleet socket from $TMUX at lane start, for the guard.
+  local prpath= shimdir=1
+  [ "${FLEET_PR_SHIM:-1}" = 0 ] && [ "${FLEET_TMUX_GUARD:-1}" = 0 ] && shimdir=0
+  [ "$shimdir" = 0 ] || prpath="export PATH=$(printf '%q' "$ROOT/lib/pr-shim"):\$PATH"
+  [ "${FLEET_PR_SHIM:-1}" != 0 ] || prpath="$prpath
+export FLEET_PR_SHIM=0"
+  [ "${FLEET_TMUX_GUARD:-1}" != 0 ] || prpath="$prpath
+export FLEET_TMUX_GUARD=0"
+  prpath="$prpath
+[ -z \"\${TMUX:-}\" ] || export FLEET_TMUX_SOCKET_PATH=\"\${TMUX%%,*}\""
   # issue #238: codex runs each command in a login shell (zsh -lc), and on macOS /etc/zprofile's path_helper and the
   # user's own startup files put dirs ahead of the shim. ZDOTDIR points zsh at lib/pr-shim/zdotdir, whose startup
   # files run the user's own (from their ZDOTDIR, kept in FLEET_USER_ZDOTDIR, else $HOME) and then move the shim
   # back to the front of PATH, so the login shell is kept and PATH is otherwise the user's own.
-  if [ "${FLEET_PR_SHIM:-1}" != 0 ] && [ "$cli" = codex ]; then
+  if [ "$shimdir" != 0 ] && [ "$cli" = codex ]; then
     local q_zd; q_zd=$(printf '%q' "$ROOT/lib/pr-shim/zdotdir")
     prpath="$prpath
 [ \"\${ZDOTDIR:-}\" = $q_zd ] || { [ -z \"\${ZDOTDIR+x}\" ] || export FLEET_USER_ZDOTDIR=\"\$ZDOTDIR\"; export ZDOTDIR=$q_zd; }"

@@ -1198,7 +1198,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
     skipped: the hook is the writer for that kind. The ledger lock is waited on for up to 10 s, then the row is appended
     anyway. Always exit 0, prints nothing.
   - The shim (`lib/pr-shim/gh`): every lane's launch script has `export PATH=<kit>/lib/pr-shim:$PATH` right after the
-    `FLEET_NAME` line (`FLEET_PR_SHIM=0` at launch leaves it out; an `--env PATH=...` comes later and wins). It drops
+    `FLEET_NAME` line (left out only when both `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0` at launch, issue #285; each
+    one set to 0 at launch is also exported into the lane; an `--env PATH=...` comes later and wins). It drops
     its own dir from PATH, runs the next `gh` with the same args, stdin, cwd and env, and execs it untouched for every
     command but `pr create`, outside a lane (no `FLEET_NAME` or `FLEET_STATE`), or with `FLEET_PR_SHIM=0`. For
     `pr create` in a lane: stdout through `tee` to a 0600 temp file, stderr untouched, exit with gh's code, then
@@ -1207,9 +1208,19 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
     with gh's code, so gh keeps its terminal; then `shim --last FILE`. A terminal stdout with stdin or stderr
     redirected, or no script, execs gh untouched and records nothing. No gh after it on
     PATH: `gh: command not found`, exit 127.
+  - The tmux guard (`lib/pr-shim/tmux`, issue #285): the lane script also has
+    `[ -z "${TMUX:-}" ] || export FLEET_TMUX_SOCKET_PATH="${TMUX%%,*}"`. The guard drops its dir from PATH and execs
+    the next `tmux` untouched unless a command word (the first after the global flags, or after a `;`) is a prefix of
+    `kill-server` or `kill-session` of 8 or more characters, or `FLEET_TMUX_GUARD=0`. `-c` execs untouched. The target
+    is `-S PATH`, else `${TMUX_TMPDIR:-/tmp}/tmux-UID/NAME` for `-L NAME`, else the socket in `$TMUX` (bare), else
+    `${TMUX_TMPDIR:-/tmp}/tmux-UID/default`. Refused when bare with `$TMUX` set, or when the target is (`=` or `-ef`)
+    one of `$FLEET_TMUX_SOCKET_PATH`, the socket in `$TMUX`, `/tmp/tmux-UID/${FLEET_TMUX_SOCKET:-default}`: one line
+    on stderr, exit 1, and with `$FLEET_STATE` a directory one JSON row appended to `$FLEET_STATE/tmux-guard.jsonl`
+    (`at`, `lane`, `cmd`, `argv`, `target`, `reason`, `tmux_tmpdir`, `cwd`, `parent`); a write failure is ignored.
+    `lib/pr-shim/zdotdir/after.zsh` keeps the dir first unless both switches are 0.
   - Codex login shells (issue #238): a codex lane's script also has
     `[ "${ZDOTDIR:-}" = <zd> ] || { [ -z "${ZDOTDIR+x}" ] || export FLEET_USER_ZDOTDIR="$ZDOTDIR"; export ZDOTDIR=<zd>; }`
-    with `<zd>` = `<kit>/lib/pr-shim/zdotdir` (`FLEET_PR_SHIM=0` at launch leaves it out). Each of its `.zshenv`,
+    with `<zd>` = `<kit>/lib/pr-shim/zdotdir` (left out only when both `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0` at launch). Each of its `.zshenv`,
     `.zprofile`, `.zshrc` and `.zlogin` sources the user's file of the same name from their ZDOTDIR
     (`FLEET_USER_ZDOTDIR`, else `$HOME`, following a ZDOTDIR their `.zshenv` sets), then `after.zsh` moves
     `lib/pr-shim` to the front of PATH with a string edit (a `typeset -U path` keeps the user's duplicates);
