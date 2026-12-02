@@ -581,6 +581,228 @@ class TestGithubProducer(StateCase):
         self.assertEqual(json.loads(r.stdout)["pr"]["state"], "merged")
 
 
+OWNER_STUB = r'''#!/usr/bin/env python3
+# A fake gh for two accounts (issue #258): it answers a repo only for a token that can read that repo's owner.
+# Logins differ from owners, so passing the owner as the account cannot pass. No network, ever.
+import json, os, sys
+S = os.environ["FLEET_STATE"]
+c = json.load(open(os.path.join(S, "stub.json")))
+a = sys.argv[1:]
+env_tok = os.environ.get("GH_TOKEN")
+tok = env_tok or c["active"]
+with open(os.path.join(S, "gh.log"), "a") as f:
+    f.write(json.dumps({"tok": tok, "env": bool(env_tok), "argv": a}) + "\n")
+login = c["logins"][tok]
+
+def can(repo):
+    return repo in c["public"] or repo.split("/")[0] in c["access"].get(tok, [])
+
+def die(msg):
+    sys.stderr.write(msg + "\n")
+    sys.exit(1)
+
+def not_found():
+    die("gh: Not Found (HTTP 404)")
+
+def gql_denied(repo):
+    if c.get("style") == "404":
+        not_found()
+    die("GraphQL: Could not resolve to a Repository with the name '%s'. (repository)" % repo)
+
+if a[:3] == ["auth", "token", "--user"]:
+    t = c["tokens"].get(a[3])
+    if not t:
+        die("no oauth token found for github.com account " + a[3])
+    print(t)
+elif a[:2] == ["api", "user"]:
+    print(login)
+elif a[:1] == ["api"] and "search/issues" in a:  # the PRs this account authored, in repos it can read
+    items = [{"repository_url": "https://api.example.invalid/repos/" + k.split("#")[0], "number": int(k.split("#")[1])}
+             for k, p in sorted(c["prs"].items()) if p["author"]["login"] == login and can(k.split("#")[0])
+             and "author:@me" in " ".join(a)]
+    print(json.dumps({"items": items}))
+elif a[:2] == ["api", "graphql"]:
+    f = {}
+    for i, x in enumerate(a):
+        if x in ("-f", "-F") and i + 1 < len(a) and "=" in a[i + 1]:
+            k, v = a[i + 1].split("=", 1)
+            f[k] = v
+    repo = "%s/%s" % (f.get("owner") or f.get("o"), f.get("name") or f.get("r"))
+    if not can(repo):
+        gql_denied(repo)
+    pr = c["prs"].get("%s#%s" % (repo, f.get("n")))
+    print(json.dumps({"data": {"viewer": {"login": login}, "repository": {"pullRequest": pr}}}))
+elif a[:1] == ["api"] and len(a) > 1 and a[1].startswith("repos/"):
+    p = a[1].split("/")
+    repo = p[1] + "/" + p[2]
+    if not can(repo):
+        not_found()
+    iss = c["issues"].get("%s#%s" % (repo, p[4]))
+    if iss is None:
+        not_found()
+    print(json.dumps(iss))
+elif a[:2] == ["pr", "view"]:
+    repo = a[a.index("-R") + 1]
+    if not can(repo):
+        gql_denied(repo)
+    print(json.dumps({"headRefOid": "%s" % c["prs"]["%s#%s" % (repo, a[2])]["headRefOid"], "state": "OPEN",
+                      "reviewDecision": "", "updatedAt": "2026-11-30T00:00:00Z"}))
+else:
+    die("unexpected gh call: %s" % " ".join(a))
+'''
+
+
+def owner_pr(author, title="Add the widget cache", reviewers=()):
+    p = copy.deepcopy(GQL["data"]["repository"]["pullRequest"])
+    p.update({"author": {"login": author}, "title": title, "headRefName": "feature/cache",
+              "reviewRequests": {"nodes": [{"requestedReviewer": {"login": r}} for r in reviewers]},
+              "reviews": {"nodes": []}, "reviewThreads": {"nodes": []}})
+    return p
+
+
+class TestPerOwnerAccounts(StateCase):
+    """Issue #258: two gh accounts, each owning its own repos. Every GitHub read for a PR runs as the account the
+    prSweep mapping names for the repo's owner, and `me` comes from that same mapping, with no manual GH_TOKEN."""
+    TOKENS = {"acme-one-dev": "tok-one", "acme-two-dev": "tok-two"}
+
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.state, "bin")
+        os.makedirs(self.bin)
+        write_exe(os.path.join(self.bin, "gh"), OWNER_STUB)
+        self.stub = {
+            "tokens": self.TOKENS, "active": "tok-one",
+            "logins": {"tok-one": "acme-one-dev", "tok-two": "acme-two-dev"},
+            "access": {"tok-one": ["acme-one"], "tok-two": ["acme-two"]},
+            "public": ["acme-two/open-thing"], "style": "resolve",
+            "prs": {"acme-one/widget#1": owner_pr("dev-example", reviewers=["acme-one-dev"]),
+                    "acme-two/widget#7": owner_pr("acme-two-dev"),
+                    "acme-two/widget#8": owner_pr("bot-example", title="#5 bump the cache"),
+                    "acme-two/open-thing#3": owner_pr("acme-two-dev"),
+                    "acme-one/widget#2": owner_pr("acme-two-dev")},
+            "issues": {"acme-two/widget#5": {"number": 5, "assignees": [{"login": "acme-two-dev"}]}},
+        }
+        self.write_stub()
+        with open(os.path.join(self.state, "watch.json"), "w") as f:
+            json.dump({"prSweep": {"hosts": [
+                {"kind": "github", "name": "gh", "account": "acme-one-dev", "owners": ["acme-one"]},
+                {"kind": "github", "name": "gh-2", "account": "acme-two-dev", "owners": ["acme-two"]}]}}, f)
+        self.path = os.pathsep.join([self.bin, os.path.dirname(sys.executable), "/usr/bin", "/bin"])
+
+    def write_stub(self):
+        with open(os.path.join(self.state, "stub.json"), "w") as f:
+            json.dump(self.stub, f)
+
+    def env(self, **kw):
+        e = super().env(**kw)
+        for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_OWNER", "GH_HOST", "GH_REPO", "GH_ENTERPRISE_TOKEN",
+                  "FLEET_GH_BIN"):
+            if k not in kw:
+                e.pop(k, None)
+        e.setdefault("PATH", self.path)
+        if "PATH" not in kw:
+            e["PATH"] = self.path
+        return e
+
+    def snap(self, key, *extra, **kw):
+        return self.fleet("snapshot", "github", key, *extra, **kw)
+
+    def calls(self):
+        with open(os.path.join(self.state, "gh.log")) as f:
+            return [json.loads(x) for x in f]
+
+    def test_second_owner_private_repo_snapshot_runs_as_its_account(self):
+        for style, needle in (("resolve", "Could not resolve to a Repository"), ("404", "HTTP 404")):
+            with self.subTest(style=style):
+                self.stub["style"] = style
+                self.write_stub()
+                r = self.snap("acme-two/widget#7")
+                self.assertEqual(r.returncode, 0, "%s: %s" % (style, r.stderr))
+                self.assertNotIn(needle, r.stderr)
+                s = json.loads(r.stdout)
+                self.assertEqual(s["pr"]["key"], "acme-two/widget#7")
+                self.assertIn("acme-two-dev", s["me"]["ids"])
+                self.assertEqual(P.evaluate(s)["as"], "author", style)
+                # every read of an acme-two repo carried the acme-two token, none ran as the active account
+                reads = [c for c in self.calls() if c["argv"][:2] != ["auth", "token"]]
+                self.assertTrue(reads)
+                self.assertEqual({c["tok"] for c in reads}, {"tok-two"})
+
+    def test_control_first_owner_still_passes(self):
+        r = self.snap("acme-one/widget#1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads(r.stdout)
+        self.assertEqual(P.evaluate(s)["as"], "reviewer")
+        self.assertEqual({c["tok"] for c in self.calls() if c["argv"][:2] != ["auth", "token"]}, {"tok-one"})
+        # and with no mapping at all, gh's own account still reads it (the pre-#258 behaviour)
+        os.remove(os.path.join(self.state, "watch.json"))
+        r = self.snap("acme-one/widget#1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["me"]["ids"], ["acme-one-dev"])
+        # control that must differ: no mapping, the private acme-two repo is unreadable again
+        r = self.snap("acme-two/widget#7")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Could not resolve to a Repository", r.stderr)
+
+    def test_second_account_authored_pr_reads_as_ours(self):
+        """A public acme-two repo: gh's active account can read it, so main snapshots it, but as the wrong `me`."""
+        r = self.snap("acme-two/open-thing#3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(P.evaluate(json.loads(r.stdout))["as"], "author")
+        # either mapped account counts as us, even on the other owner's repo
+        r = self.snap("acme-one/widget#2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(P.evaluate(json.loads(r.stdout))["as"], "author")
+        # control: --me pins identity to exactly that login
+        r = self.snap("acme-two/open-thing#3", "--me", "someone-else")
+        self.assertEqual(json.loads(r.stdout)["me"]["ids"], ["someone-else"])
+        self.assertIsNone(P.evaluate(json.loads(r.stdout))["as"])
+
+    def test_ticket_lookup_runs_as_the_owner_account(self):
+        """The REST ticket read swallows a 404; a wrong account there silently drops ownership."""
+        r = self.snap("acme-two/widget#8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads(r.stdout)
+        self.assertEqual(s.get("ticket"), {"id": "#5", "assignee": ["acme-two-dev"]})
+        self.assertEqual(P.evaluate(s)["as"], "author")
+
+    def test_explicit_gh_token_in_the_env_still_wins(self):
+        r = self.snap("acme-two/widget#7", GH_TOKEN="tok-one")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Could not resolve to a Repository", r.stderr)
+        self.assertEqual({c["tok"] for c in self.calls()}, {"tok-one"})
+
+    def test_sweep_uses_each_hosts_account_and_both_logins(self):
+        """`fleet pr-loop discover` (WATCH's sweep): each host reads as its own account; ids carry every mapped login,
+        so the acme-two PR the acme-one host never sees and the cross-owner one both read as ours."""
+        out = os.path.join(self.state, "sweep.jsonl")
+        r = self.fleet("discover", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(out) as f:
+            snaps = {s["pr"]["key"]: s for s in map(json.loads, f)}
+        self.assertEqual(sorted(snaps), ["acme-two/open-thing#3", "acme-two/widget#7"])
+        gql = [c for c in self.calls() if c["argv"][:2] == ["api", "graphql"]]
+        self.assertEqual({c["tok"] for c in gql}, {"tok-two"})
+        for k, s in snaps.items():
+            self.assertEqual(sorted(x.casefold() for x in s["me"]["ids"]), ["acme-one-dev", "acme-two-dev"], k)
+            self.assertEqual(P.evaluate(s)["as"], "author", k)
+
+    def test_decision_subject_read_runs_as_the_owner_account(self):
+        import fleet_stale
+        os.environ["PATH"], saved = self.path, os.environ.get("PATH")
+        try:
+            for k in ("GH_TOKEN", "GITHUB_TOKEN", "FLEET_GH_BIN"):
+                os.environ.pop(k, None)
+            got = fleet_stale.read_subject("acme-two/widget#7")
+            self.assertEqual(got["headSha"], HEAD)
+            self.assertEqual({c["tok"] for c in self.calls() if c["argv"][:2] == ["pr", "view"]}, {"tok-two"})
+            # control: acme-one still reads as acme-one
+            fleet_stale.read_subject("acme-one/widget#1")
+            self.assertEqual([c["tok"] for c in self.calls() if c["argv"][:2] == ["pr", "view"]][-1], "tok-one")
+        finally:
+            os.environ["PATH"] = saved
+
+
 class TestWatchWake(StateCase):
     def run_watch(self, events):
         path = os.path.join(self.state, "events.jsonl")

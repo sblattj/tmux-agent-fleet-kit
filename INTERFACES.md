@@ -1358,7 +1358,7 @@ fleet pr-loop eval [FILE|-] [--as R] [--json]
 fleet pr-loop ls [--json]
 fleet pr-loop update <repo>#<n> [FILE|-]
 fleet pr-loop wake <repo>#<n> [--why TEXT]
-fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN]
+fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--config F]
 fleet pr-loop snapshot bitbucket|gitlab <repo path>#<n> [--config F] [--host-name N]
 fleet pr-loop discover [--config F] [--out FILE] [--json] [--ticket-re RX]
 fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>` or nothing; used by fleet park)
@@ -1498,6 +1498,8 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
             {"kind": "github", "name": "gh-2", "account": "<login>"},  a second gh account: its token
                                                           (`gh auth token --user <login>`) for every read;
                                                           or "auth": {"type": "bearer", "token": "<ref>"}
+             "owners": ["<owner>", ...], "repos": ["<owner>/<repo>", ...]},  optional (#258): the repos this
+                                                          entry's account reads for every pr-loop GitHub read
             {"kind": "bitbucket", "name": "bb", "api": "https://api.bitbucket.org/2.0",   api optional
              "repos": ["workspace/repo", ...] | "accepted",   "accepted": fleet watch repos accepted list
              "auth": {"type": "basic", "user": "<name>", "token": "env:BB_TOKEN"}},    or bearer; refs only
@@ -1509,6 +1511,7 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
 
   `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, a credential outside `auth`, an `account` that is not a GitHub login or sits on a non-github entry. With WATCH automation on and no `prSweep` block at all, `check` prints `WARN prSweep missing while WATCH is on ...` (exit stays 0): the sweep never runs without it (#247).
 - Accounts (#247): a github entry with neither `account` nor `auth` runs `gh` as is, so gh (or a wrapper) picks the account. With `auth` (wins) or `account`, every `gh` read for that entry (`api user`, the searches, the graphql snapshot, the ticket lookup) runs with `GH_TOKEN` set to that token. A bad account is one host error; the other hosts still report.
+- Per-owner accounts (#258): the github host entries are also the one mapping from a repo owner to an account, for every GitHub read a loop makes outside a sweep entry: `fleet pr-loop snapshot github` (so a lane's own refresh and every wake re-snapshot), the ticket lookup inside it, and a DECIDE call's PR subject read (`gh pr view`, `lib/fleet_stale.py`). The entry for `owner/repo` is the first whose `repos` names it, else the first whose `owners` names the owner (case-insensitive). Its `auth` or `account` token is the `GH_TOKEN` of those reads, and `me` is its `me`, else its `account`, else the viewer of the same graphql call, so access and identity come from one account. Every login the github entries name (`me`, `account`) counts as us in `me.ids`, so a PR by either account reads as ours with the right role; `--me LOGIN` pins `me.ids` to exactly that login. No matching entry or no watch.json: gh picks, as before (the graphql variables are named `owner`/`name`, so a gh wrapper that routes by an `owner=` argument sees it). An explicit `GH_TOKEN` or `GITHUB_TOKEN` in the environment wins over the mapping, as it does in gh. A sweep entry with its own `account`/`auth` keeps its token. `fleet watch check` refuses `owners` that is not a list of owner names or sits on a non-github entry, and a github `repos` that is not a list of owner/repo.
 - Reload (#247): a running `fleet watch run` re-reads watch.json before a pass when its mtime changed and prints `fleet watch: watch.json changed, reloaded (prSweep on|off)`. A changed file that fails to load or validate keeps the old config and prints `... is invalid, keeping the old config: <errors>` once per change.
 - Discovery: GitHub runs three searches (`is:pr is:open author:@me`, `review-requested:@me`, `reviewed-by:@me`).
   Bitbucket Cloud lists each repo's open PRs with `q=state="OPEN" AND (author.uuid="U" OR reviewers.uuid="U")`, U

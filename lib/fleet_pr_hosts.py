@@ -13,7 +13,8 @@ Host adapter shape (one class per kind, same three methods):
 
 Kinds:
   github     through `gh` (its own auth; GH_HOST for Enterprise). Search: is:pr is:open with author:@me,
-             review-requested:@me and reviewed-by:@me. Snapshot: fleet_pr_loop.snapshot_github.
+             review-requested:@me and reviewed-by:@me. Snapshot: fleet_pr_loop.snapshot_github. The github entries
+             are also the per-owner account mapping (`owners`, `repos`; issue #258, github_auth_for_repo).
   bitbucket  Bitbucket Cloud REST 2.0 (api default https://api.bitbucket.org/2.0). Needs `repos` (a list of
              workspace/slug, or "accepted" for the human-accepted list) and an `auth` block of credential refs
              (env:, keychain:, cmd:, resolved by fleet_watch_creds; values only ever go into the Authorization header).
@@ -153,6 +154,54 @@ def github_token(cfg, env=None):
     return None
 
 
+def github_entries(cfg):
+    """The github entries of a prSweep block (hosts only): the one per-owner account mapping (issue #258)."""
+    return [h for h in ((cfg or {}).get("hosts") or []) if isinstance(h, dict) and h.get("kind") == "github"]
+
+
+def github_entry_for(cfg, repo):
+    """Issue #258: the github entry that reads REPO (owner/name): the first entry whose `repos` list names it, else
+    the first whose `owners` list names its owner (both case-insensitive). None = no mapping, gh picks."""
+    repo = str(repo or "").casefold()
+    owner = repo.split("/", 1)[0]
+    es = github_entries(cfg)
+    for h in es:
+        if isinstance(h.get("repos"), list) and repo in {str(r).casefold() for r in h["repos"]}:
+            return h
+    for h in es:
+        if isinstance(h.get("owners"), list) and owner in {str(o).casefold() for o in h["owners"]}:
+            return h
+    return None
+
+
+def github_logins(cfg):
+    """Every login the github entries name (`me`, `account`), deduped: all of them are the human (issue #258)."""
+    out = []
+    for h in github_entries(cfg):
+        for k in ("me", "account"):
+            v = h.get(k)
+            if isinstance(v, str) and v and v.casefold() not in {x.casefold() for x in out}:
+                out.append(v)
+    return out
+
+
+def github_env_token(env=None):
+    e = os.environ if env is None else env
+    return bool(e.get("GH_TOKEN") or e.get("GITHUB_TOKEN"))
+
+
+def github_auth_for_repo(cfg, repo, env=None):
+    """Issue #258: (token, me) for every GitHub read of REPO, from the one per-owner mapping. An explicit GH_TOKEN or
+    GITHUB_TOKEN in the environment wins (gh's own rule): (None, None). No matching entry: (None, None), gh picks.
+    me = the entry's `me`, else its `account`, else None (the caller asks GitHub who the token is)."""
+    if github_env_token(env):
+        return None, None
+    h = github_entry_for(cfg, repo)
+    if not h:
+        return None, None
+    return github_token(h, env), (h.get("me") or h.get("account") or None)
+
+
 class GithubHost:
     kind = "github"
 
@@ -181,7 +230,7 @@ class GithubHost:
 
     def snapshot(self, key, ids):
         try:
-            s = _prl().snapshot_github(key, ids[0], token=self.token)
+            s = _prl().snapshot_github(key, ids[0], token=self.token, cfg=getattr(self, "sweep_cfg", None))
         except RuntimeError as e:
             raise HostError(str(e))
         s["pr"]["host"] = self.kind
@@ -464,6 +513,7 @@ def sweep(cfg, env=None, state=None, regex=None):
         name = host_name(h)
         try:
             host = host_for(h, env, state)
+            host.sweep_cfg = cfg  # the per-owner mapping and the logins that all mean us (issue #258)
             ids = host.me()
             for key in host.discover(ids):
                 try:

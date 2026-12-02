@@ -443,6 +443,11 @@ fleet pr-loop wake acme/widget#12 --why "new comment"
 fleet pr-loop discover                   # PENDING / TASK-CANDIDATE lines from the prSweep hosts in watch.json
 ```
 
+More than one GitHub account (each owning its own repos)? List each account's owners on its prSweep github entry
+(`{"kind": "github", "account": "<login>", "owners": ["<owner>"]}`): every snapshot, wake re-snapshot and DECIDE
+subject read of that owner's PRs then runs as that account, and a PR by any listed account reads as ours, with no
+`GH_TOKEN` by hand (issue #258).
+
 - WATCH sweeps your own work (issue #206): with a `prSweep` block in watch.json it finds, every `everyMin` minutes,
   the PRs that request your review and the PRs you opened, on GitHub (`gh`), Bitbucket Cloud and GitLab, plus the tickets
   assigned to you (GitHub issues, Jira). New pending PRs go to DECIDE as one `PR-SWEEP` line that DECIDE forwards to

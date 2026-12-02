@@ -613,7 +613,7 @@ def check_snap(s):
 
 # ---------------------------------------------------------------- GitHub producer (gh api, read-only)
 
-GQL = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+GQL = """query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){
 url state merged title body headRefName headRefOid author{login}
 reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
 reviews(last:100){nodes{state author{login} commit{oid} submittedAt}}
@@ -638,17 +638,29 @@ def _bot_author(o):
     return isinstance(o, dict) and o.get("__typename") == "Bot"
 
 
-def snapshot_github(key, me=None, regex=None, token=None):
+def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False):
+    """One GitHub snapshot. Issue #258: with no explicit token, CFG (a prSweep block) maps the repo's owner to the
+    account every read runs as (fleet_pr_hosts.github_auth_for_repo); `me` is the given one, else that entry's, else
+    the viewer of the same graphql call, so identity and access always come from one account. Every login the
+    github entries name counts as us too, unless PIN_ME (`--me`): then ids is exactly [me]. The graphql variables
+    are named owner/name so an argv-routing gh wrapper sees the owner."""
     repo, n = parse_key(key)
     owner, name = repo.split("/", 1)
-    if not me:
-        me = _gh(["api", "user", "--jq", ".login"], token=token).strip()
-    d = json.loads(_gh(["api", "graphql", "-f", "query=" + GQL, "-f", "o=" + owner, "-f", "r=" + name,
+    H = _hosts()
+    pinned = bool(me) and pin_me
+    if token is None and cfg:
+        token, mapped_me = H.github_auth_for_repo(cfg, repo)
+        me = me or mapped_me
+    d = json.loads(_gh(["api", "graphql", "-f", "query=" + GQL, "-f", "owner=" + owner, "-f", "name=" + name,
                         "-F", "n=%d" % n], token=token))
     p = ((d.get("data") or {}).get("repository") or {}).get("pullRequest")
     if not p:
         raise RuntimeError("gh api graphql: no pull request %s" % key)
-    ids = {me.casefold()}
+    if not me:
+        me = _login((d.get("data") or {}).get("viewer")) or _gh(["api", "user", "--jq", ".login"],
+                                                                 token=token).strip()
+    me_ids = [me] + ([] if pinned else [x for x in H.github_logins(cfg) if x.casefold() != me.casefold()])
+    ids = {x.casefold() for x in me_ids}
     st = "merged" if p.get("merged") or p.get("state") == "MERGED" else (
         "declined" if p.get("state") == "CLOSED" else "open")
     reviews = sorted((r for r in (p.get("reviews") or {}).get("nodes") or [] if r),
@@ -703,7 +715,7 @@ def snapshot_github(key, me=None, regex=None, token=None):
     snap = {"pr": {"key": key, "url": p.get("url") or "", "state": st, "author": _login(p.get("author")),
                    "title": p.get("title") or "", "branch": p.get("headRefName") or "", "reviewers": reviewers,
                    "build": build, "reviewState": review_state, "headSha": p.get("headRefOid") or ""},
-            "me": {"ids": [me]}, "threads": threads, "tasks": tasks,
+            "me": {"ids": me_ids}, "threads": threads, "tasks": tasks,
             "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp}
     tid = ticket_id(snap, regex)
     if tid and tid.startswith("#"):
@@ -855,7 +867,14 @@ def cmd_snapshot(a):
         _die("snapshot: producers ship for %s; fill the schema by hand for other hosts" % ", ".join(SNAPSHOT_HOSTS), 2)
     try:
         if a.host == "github":
-            snap = snapshot_github(a.key, a.me, a.ticket_re)
+            try:  # the per-owner account mapping (issue #258); none (no watch.json) = gh picks, as before
+                cfg = sweep_config(a.config)
+            except (OSError, ValueError):
+                if a.config:
+                    raise
+                cfg = None
+            snap = snapshot_github(a.key, a.me, a.ticket_re, cfg=cfg if isinstance(cfg, dict) else None,
+                                   pin_me=bool(a.me))
             snap["pr"]["host"] = "github"
         else:
             H = _hosts()
@@ -1007,7 +1026,8 @@ def main(argv):
     p.add_argument("host")
     p.add_argument("key")
     p.add_argument("--me")
-    p.add_argument("--config", help="watch.json (or a bare prSweep block) for non-github hosts")
+    p.add_argument("--config", help="watch.json (or a bare prSweep block): the host entry (bitbucket, gitlab) or "
+                   "the per-owner github account mapping (default $FLEET_STATE/watch.json)")
     p.add_argument("--host-name", help="which prSweep host entry, by name")
     common(p, as_=False)
     p.set_defaults(fn=cmd_snapshot)

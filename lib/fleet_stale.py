@@ -371,6 +371,25 @@ def parse_pr_ref(ref):
     return (m.group(1), m.group(2), int(m.group(3))) if m else None
 
 
+def _owner_env(repo):
+    """Issue #258: the environment for a GitHub read of REPO: GH_TOKEN of the account the prSweep mapping
+    ($FLEET_STATE/watch.json github entries, `owners`/`repos`) names for its owner; None (inherit) without one.
+    The token never leaves the child's environment."""
+    try:
+        import fleet_pr_loop
+        import fleet_pr_hosts
+        cfg = fleet_pr_loop.sweep_config()
+    except (ImportError, OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    try:
+        tok, _me = fleet_pr_hosts.github_auth_for_repo(cfg, repo)
+    except Exception as e:  # noqa: BLE001  HostError: the account's own message, never the token
+        raise RuntimeError("gh pr view %s: account for its owner: %s" % (repo, e))
+    return dict(os.environ, GH_TOKEN=tok) if tok else None
+
+
 def read_subject(ref, timeout=20):
     """Re-read a PR subject 'owner/repo#12' with `gh pr view` (read-only; $FLEET_GH_BIN overrides gh, for tests).
     Returns {ref, headSha, state, reviewDecision, updatedAt}; raises RuntimeError when it can't be read."""
@@ -382,7 +401,7 @@ def read_subject(ref, timeout=20):
     try:
         r = subprocess.run([gh, "pr", "view", str(p[2]), "-R", "%s/%s" % (p[0], p[1]), "--json",
                             "headRefOid,state,reviewDecision,updatedAt"], capture_output=True, text=True,
-                           timeout=timeout, stdin=subprocess.DEVNULL)
+                           timeout=timeout, stdin=subprocess.DEVNULL, env=_owner_env("%s/%s" % (p[0], p[1])))
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RuntimeError("gh pr view %s: %s" % (ref, e))
     if r.returncode != 0:

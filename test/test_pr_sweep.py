@@ -475,6 +475,15 @@ class TestConfig(unittest.TestCase):
             errs = C.pr_sweep_errors({"hosts": [bad]})
             self.assertTrue(any(".account must be a GitHub login" in e for e in errs), (bad, errs))
         self.assertEqual(C.validate_config({"prSweep": {"hosts": [{"kind": "github"}]}}), [])
+        # issue #258: owners/repos map a repo owner to an entry's account
+        ok = {"kind": "github", "account": "acme-two-dev", "owners": ["acme-two", "Acme.Org"], "repos": ["acme-x/app"]}
+        self.assertEqual(C.pr_sweep_errors({"hosts": [ok]}), [])
+        for bad in ({"kind": "github", "owners": "acme-two"}, {"kind": "github", "owners": ["a/b"]},
+                    {"kind": "bitbucket", "repos": ["ws/app"], "owners": ["acme-two"]}):
+            errs = C.pr_sweep_errors({"hosts": [bad]})
+            self.assertTrue(any(".owners must be a list of GitHub owners" in e for e in errs), (bad, errs))
+        errs = C.pr_sweep_errors({"hosts": [{"kind": "github", "repos": ["no-slash"]}]})
+        self.assertTrue(any(".repos must be a list of owner/repo" in e for e in errs), errs)
 
 
 if __name__ == "__main__":
