@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.53.2 (2026-12-02)
+
+### Fixed
+
+- `fleet learn rebuild` no longer wipes the rows added with `fleet learn add`. Rebuild re-derives the ledger from the sources and kept only reviews, seen, manual and drops, but no source re-derives a row LEARN adds by hand (route-done, route-auth-fix, route-progress and the like, or DECIDE's learn this), so every such row was lost. Those auto rows are now recorded in `learn/adds.jsonl`, a kept file. Rebuild replays it after sync: a row the sources brought back is not added twice (same source key, or a `type:ref` sync just derived), a drop tombstone newer than the record wins, and a confirm or a manual-to-auto move carries over. `fleet learn keep-adds [--dry-run] [--json]` backfills `adds.jsonl` from a ledger made before the fix; run it once before the next rebuild. Tested on a copy of a live state dir: 421 hand-added rows before, 421 after the rebuild (without the backfill, 420 were lost), no dropped row revived, no duplicates after two rebuilds. No desk needs a restart: `fleet learn` runs from the kit checkout. (#235)
+
 ## v0.53.1 (2026-12-02)
 
 ### Fixed
