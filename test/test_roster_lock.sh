@@ -18,7 +18,7 @@ export FLEET_TMUX_SOCKET=fleet-test-roster-lock-$$ FLEET_TMUX_SESSION=rlock
 export FLEET_STATE=$T/state FLEET_DIR=$T FLEET_NO_DESKS=1 FLEET_CONFIG_DIR=$T/config FLEET_STOP_WAIT=1
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_CODEX_BIN=$HERE/stubs/codex FLEET_OPENCODE_BIN=$HERE/stubs/opencode
 export FLEET_CLAUDE_JSON=$T/claude.json CODEX_HOME=$T/codex KIRO_HOME=$T/kiro FLEET_AGY_HOME=$T/agy XDG_CONFIG_HOME=$T/xdg
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 HOLDERS=
 cleanup() {
   local p; for p in $HOLDERS; do kill "$p" 2>/dev/null; done
