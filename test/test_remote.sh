@@ -19,12 +19,16 @@ LOG=$T/calls.log
 TRIP=$T/tripwire.log
 export STUBLOG=$LOG TRIPLOG=$TRIP STUBT=$T
 
-# real-host fingerprints, compared at the end
-fp_real() {
-  { [ -f "$REAL_HOME/.ssh/authorized_keys" ] && cksum < "$REAL_HOME/.ssh/authorized_keys" || echo none
-    ls -la /etc/ssh/sshd_config.d 2>/dev/null || echo none; } | cksum
+# Real-host guard (issue #264): look for this test's own traces, never "did the file change": a person may add a key
+# mid-run. The only key the test hands fleet remote is its phone key ($PUB), and the kit's only /etc/ssh write is its
+# own drop-in.
+drop_sum() { cksum < /etc/ssh/sshd_config.d/010-fleet-remote-keyonly.conf 2>/dev/null || echo none; } # the kit's drop-in only
+DROP_BEFORE=$(drop_sum)
+real_traces() { # prints each trace of this test in the real ~/.ssh/authorized_keys and the kit's drop-in
+  local k; k=$(awk '{print $2}' "$PUB" 2>/dev/null)
+  [ -n "$k" ] && grep -qF -- "$k" "$REAL_HOME/.ssh/authorized_keys" 2>/dev/null && echo "~/.ssh/authorized_keys: the test key"
+  [ "$(drop_sum)" = "$DROP_BEFORE" ] || echo "the kit's sshd drop-in changed"
 }
-REAL_BEFORE=$(fp_real)
 
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
@@ -308,7 +312,17 @@ t "status: reports a tool missing from the ssh PATH" has "$out" "ssh PATH tmux: 
 # ---- (11) nothing escaped the sandbox
 t "tripwire: no real privileged tool was called" test ! -s "$TRIP" || sed 's/^/    /' "$TRIP"
 HOME=$REAL_HOME
-t "this host's authorized_keys and sshd_config.d are unchanged" test "$(fp_real)" = "$REAL_BEFORE"
+t "guard: control: the test key exists" test -s "$PUB"
+t "guard: control: real_traces finds the test key in an authorized_keys" bash -c '
+  f=$(mktemp -d "$1/realctl.XXXXXX"); mkdir "$f/.ssh"; cat "$2" > "$f/.ssh/authorized_keys"
+  out=$(REAL_HOME=$f PUB=$2 DROP_BEFORE=$4 bash -c "$3; real_traces"); case $out in *authorized_keys*) exit 0 ;; esac; exit 1' \
+  _ "$T" "$PUB" "$(declare -f drop_sum real_traces)" "$DROP_BEFORE"
+t "guard: control: real_traces reads an unrelated key as clean" bash -c '
+  f=$(mktemp -d "$1/realctl.XXXXXX"); mkdir "$f/.ssh"; echo "ssh-ed25519 AAAAunrelated x" > "$f/.ssh/authorized_keys"
+  out=$(REAL_HOME=$f PUB=$2 DROP_BEFORE=$4 bash -c "$3; real_traces"); [ -z "$out" ]' \
+  _ "$T" "$PUB" "$(declare -f drop_sum real_traces)" "$DROP_BEFORE"
+traces=$(real_traces)
+t "this host's authorized_keys and the kit's sshd drop-in hold nothing from this test${traces:+ (found: $(printf '%s' "$traces" | tr '\n' ';'))}" test -z "$traces"
 
 echo "---"
 if [ $FAILS -gt 0 ]; then echo "FAIL test_remote.sh: $FAILS"; exit 1; fi

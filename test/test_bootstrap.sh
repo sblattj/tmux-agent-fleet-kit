@@ -20,8 +20,18 @@ has() { printf '%s' "$1" | grep -qF -- "$2"; }
 hasnt() { ! printf '%s' "$1" | grep -qF -- "$2"; }
 count() { local n; n=$(grep -F -c -- "$1" "$2" 2>/dev/null || true); printf '%s' "${n:-0}"; }
 tree_sum() { (cd "$1" && find . -print0 2>/dev/null | sort -z | xargs -0 ls -ld 2>/dev/null; find . -type f -print0 | sort -z | xargs -0 cat 2>/dev/null) | cksum; }
-real_sum() { { cat "$REAL_HOME/.zshenv" 2>/dev/null; cat "$REAL_HOME/.ssh/authorized_keys" 2>/dev/null; ls -la /etc/ssh/sshd_config.d 2>/dev/null; } | cksum; }
-REAL_BEFORE=$(real_sum)
+# Real-host guard (issue #264): look for this test's own traces, never "did the file change": a dotfiles sync may
+# rewrite ~/.zshenv and a person may add a key mid-run. Every path the test hands bootstrap is under $T, every key it
+# makes goes in TEST_KEYS, and the kit's only /etc/ssh write is its own drop-in.
+drop_sum() { cksum < /etc/ssh/sshd_config.d/010-fleet-remote-keyonly.conf 2>/dev/null || echo none; } # the kit's drop-in only
+TEST_KEYS=
+real_traces() { # prints each trace of this test in the real ~/.zshenv, ~/.ssh/authorized_keys and the kit's drop-in
+  local k
+  grep -nF -- "$T" "$REAL_HOME/.zshenv" 2>/dev/null | sed 's/^/~\/.zshenv:/'
+  for k in $TEST_KEYS; do grep -qF -- "$k" "$REAL_HOME/.ssh/authorized_keys" 2>/dev/null && echo "~/.ssh/authorized_keys: a test key"; done
+  [ "$(drop_sum)" = "$DROP_BEFORE" ] || echo "the kit's sshd drop-in changed"
+}
+DROP_BEFORE=$(drop_sum)
 
 LOG=$T/calls.log; TRIP=$T/trip.log; : > "$LOG"; : > "$TRIP"
 export STUBLOG=$LOG TRIPLOG=$TRIP STUBT=$T
@@ -209,6 +219,7 @@ t "verify: never calls sudo" test ! -s "$TRIP"
 out=$(BS --no-desks); RS=$H/.local/state/fleet/bootstrap-root.sh
 ( export HOME=$H PATH=$BASEPATH STUBLOG=$LOG STUBT=$T; bash "$RS" ) >/dev/null 2>&1
 mkdir -p "$H/.ssh"; /usr/bin/ssh-keygen -q -t ed25519 -N '' -f "$H/.ssh/id_ed25519" >/dev/null
+TEST_KEYS="$TEST_KEYS $(awk '{print $2}' "$H/.ssh/id_ed25519.pub")"
 cp "$H/.ssh/id_ed25519.pub" "$H/.ssh/authorized_keys"
 : > "$LOG"
 out=$(BS --verify); rc=$?; [ -z "${DEBUG:-}" ] || printf "%s\n" "$out" > "$T/verify.out"
@@ -261,7 +272,19 @@ rm -f "$STUBS/git"
 
 # =========================================================== (9) nothing escaped
 t "tripwire: sudo never called anywhere" test ! -s "$TRIP"
-t "real ~/.zshenv, ~/.ssh and /etc/ssh untouched" test "$REAL_BEFORE" = "$(real_sum)"
+t "guard: control: a test key is recorded" test -n "$TEST_KEYS"
+t "guard: control: real_traces finds a test path and a test key" bash -c '
+  f=$(mktemp -d "$1/realctl.XXXXXX"); mkdir "$f/.ssh"; printf "export PATH=\"%s/brew/bin:\$PATH\"\n" "$1" > "$f/.zshenv"
+  printf "ssh-ed25519 %s x\n" "$2" > "$f/.ssh/authorized_keys"
+  out=$(REAL_HOME=$f T=$1 TEST_KEYS=$2 DROP_BEFORE=$4 bash -c "$3; real_traces")
+  case $out in *zshenv*authorized_keys*) exit 0 ;; esac; exit 1' _ "$T" "${TEST_KEYS# }" "$(declare -f drop_sum real_traces)" "$DROP_BEFORE"
+t "guard: control: real_traces reads unrelated edits as clean" bash -c '
+  f=$(mktemp -d "$1/realctl.XXXXXX"); mkdir "$f/.ssh"; printf "export FOO=%s\n" "$RANDOM" > "$f/.zshenv"
+  printf "ssh-ed25519 AAAAunrelated x\n" > "$f/.ssh/authorized_keys"
+  out=$(REAL_HOME=$f T=$1 TEST_KEYS=$2 DROP_BEFORE=$4 bash -c "$3; real_traces")
+  [ -z "$out" ]' _ "$T" "${TEST_KEYS# }" "$(declare -f drop_sum real_traces)" "$DROP_BEFORE"
+traces=$(real_traces)
+t "real ~/.zshenv, ~/.ssh and the kit's sshd drop-in hold nothing from this test${traces:+ (found: $(printf '%s' "$traces" | tr '\n' ';'))}" test -z "$traces"
 
 echo
 if [ "$fails" = 0 ]; then echo "ALL PASS"; exit 0; else echo "$fails FAILED"; exit 1; fi

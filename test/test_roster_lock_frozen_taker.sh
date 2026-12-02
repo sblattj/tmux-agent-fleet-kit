@@ -12,7 +12,9 @@
 # B is a bash writer (a PATH shim on mv does the rename, then stops its caller) or a Python writer (a test-side driver
 # wraps os.rename the same way; nothing in lib/ knows about it). The control freezes B on the dead owner's own pid
 # file instead (its claim really is the dead pid): that case was already safe, so it must pass with and without a fix.
-# The live fleet roster is never touched: FLEET_STATE points into the temp dir and a guard checks the live state.
+# The live fleet state is never touched: FLEET_STATE points into the temp dir, and a guard looks in the live state dir
+# for this test's own footprint (lock artifacts naming one of its pids), never for "anything changed": a real fleet
+# rewrites roster.json and takes roster.lock.d whenever a lane launches or parks (issue #264).
 set -u
 LIVE_STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -26,19 +28,69 @@ cleanup() { # never leave a stopped or waiting writer behind
   rm -rf "${T:?}"
 }
 trap cleanup EXIT
-live_sig() { ls -ld "$LIVE_STATE/roster.lock.d" 2>/dev/null; cksum 2>/dev/null < "$LIVE_STATE/roster.json"; }
-LIVE_BEFORE=$(live_sig)
 FAILS=0
 t() { local l=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $l"; else echo "FAIL $l"; FAILS=$((FAILS + 1)); fi; }
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (want '$3' got '$2')"; FAILS=$((FAILS + 1)); fi; }
+dead_pid() { local p; sh -c 'exit 0' & p=$!; wait "$p"; echo "$p"; }
+
+# ---- guard (issue #264): this test's footprint in a state dir, never a checksum of it
+# PIDS: every writer this test starts (bash and Python lock their own pid); DEADS: each round's planted dead owner.
+# A lock artifact is roster.lock.d itself, its pid / claim.<pid>.* / own.* files, and roster.lock.d.free.<pid>.* (an
+# unlock's rename, with its files). It is the test's when its name has .<pid>. or its content is <pid>, for a test pid.
+DEADS=
+footprint() { # dir [dead] -> prints each lock artifact in dir naming a pid of this test; nothing means clean.
+  # A foreign pid, a missing dir, an unmatched glob or a file gone mid-read all read as clean. With dead, a pid that is
+  # alive is skipped: once every writer is reaped, a live process on that pid is not this test's (pid reuse).
+  local d=$1 dead=${2:-} f n p hit
+  for f in "$d/roster.lock.d" "$d"/roster.lock.d/* "$d"/roster.lock.d.free.* "$d"/roster.lock.d.free.*/*; do
+    [ -e "$f" ] || continue
+    n=${f##*/}
+    for p in $PIDS $DEADS; do
+      hit=
+      case .$n. in *".$p."*) hit=1 ;; esac
+      if [ -z "$hit" ] && [ -f "$f" ] && grep -qx "$p" "$f" 2>/dev/null; then hit=1; fi
+      [ -n "$hit" ] || continue
+      if [ -n "$dead" ] && ps -p "$p" >/dev/null 2>&1; then continue; fi
+      printf '%s (pid %s)\n' "$f" "$p"; break
+    done
+  done
+}
+clean() { # label dir [dead]: PASS when footprint finds nothing in dir, else FAIL naming what it found
+  local hits; hits=$(footprint "$2" "${3:-}")
+  if [ -z "$hits" ]; then echo "PASS $1"; else echo "FAIL $1 (found: $(printf '%s' "$hits" | tr '\n' ';'))"; FAILS=$((FAILS + 1)); fi
+}
 
 ctl=$(FAILS=0; t "inner" false; echo "inner_fails=$FAILS")
 t "control: a failing check prints FAIL and counts it" bash -c \
   'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
 
+# guard controls on fake live dirs of their own (each a fresh dir standing in for the live state)
+fake() { local f; f=$(mktemp -d "$T/fakelive.XXXXXX"); printf '{"lane-x":{"state":"live"}}\n' > "$f/roster.json"; echo "$f"; }
+gp=$(dead_pid)
+F=$(fake); mkdir "$F/roster.lock.d"; echo 1 > "$F/roster.lock.d/pid"; echo 1 > "$F/roster.lock.d/claim.1.77"
+mkdir "$F/roster.lock.d.free.1.5"; echo 1 > "$F/roster.lock.d.free.1.5/pid"
+eq "guard control: a foreign writer's roster.json and lock artifacts read clean" "$(PIDS=$gp footprint "$F")" ""
+F=$(fake); eq "guard control: a fake live dir with no lock reads clean" "$(PIDS=$gp footprint "$F")" ""
+eq "guard control: a missing dir reads clean" "$(PIDS=$gp footprint "$T/no-such-dir")" ""
+F=$(fake); mkdir "$F/roster.lock.d"; echo "$gp" > "$F/roster.lock.d/pid"
+t "guard control: a lock pid file holding a test pid reads dirty" test -n "$(PIDS=$gp footprint "$F")"
+t "guard control: ... and clean() fails on it" bash -c 'case $1 in "FAIL "*"roster.lock.d/pid (pid "*) exit 0 ;; esac; exit 1' _ \
+  "$(PIDS=$gp FAILS=0 clean x "$F")"
+F=$(fake); mkdir "$F/roster.lock.d"; echo 1 > "$F/roster.lock.d/claim.$gp.42"
+t "guard control: a claim named for a test pid reads dirty" test -n "$(PIDS=$gp footprint "$F")"
+F=$(fake); mkdir "$F/roster.lock.d.free.$gp.9"
+t "guard control: an unlock's free dir named for a test pid reads dirty" test -n "$(PIDS=$gp footprint "$F")"
+F=$(fake); mkdir "$F/roster.lock.d"; echo "$gp" > "$F/roster.lock.d/claim.1.3"
+t "guard control: a planted dead owner's pid (DEADS) reads dirty" test -n "$(DEADS=$gp footprint "$F")"
+F=$(fake); mkdir "$F/roster.lock.d"; echo "$$" > "$F/roster.lock.d/pid"
+t "guard control: dead mode skips a pid that is alive (reused, not ours)" test -z "$(PIDS=$$ footprint "$F" dead)"
+t "guard control: ... which reads dirty outside dead mode" test -n "$(PIDS=$$ footprint "$F")"
+
 export STATE=$T/state P=$T/probe ROOT
 export FLEET_STATE=$STATE FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=30
-case $FLEET_STATE in "$T"/*) ;; *) echo "FAIL FLEET_STATE is not under the temp dir"; exit 1 ;; esac
+for v in "$FLEET_STATE" "$STATE"; do # the writers lock in $STATE (holder.sh, holder.py); lib/ falls back to FLEET_STATE
+  case $v in "$T"/*) ;; *) echo "FAIL the writers' state dir is not under the temp dir"; exit 1 ;; esac
+done
 export REAL_MV; REAL_MV=$(command -v mv)
 
 SHIM=$T/shim; mkdir -p "$SHIM"
@@ -131,7 +183,6 @@ except fleet_roster.RosterLockTimeout:
 log("done " + name)
 EOF
 
-dead_pid() { local p; sh -c 'exit 0' & p=$!; wait "$p"; echo "$p"; }
 wait_for() { # tenths cmd... -> 0 once cmd succeeds, 1 when the bound runs out (polls every 0.1 s, no busy loop)
   local n=$1; shift
   while [ "$n" -gt 0 ]; do "$@" && return 0; sleep 0.1; n=$((n - 1)); done; "$@"
@@ -154,7 +205,7 @@ start() { # name lang(sh|py) hold [freeze-mode] -> pid in LAST
 round() { # label taker-lang(sh|py) mode(live|dead) -> PASS/FAIL lines
   local label=$1 lang=$2 mode=$3 b a w pw names
   rm -rf "${STATE:?}" "${P:?}"; mkdir -p "$STATE" "$P"; : > "$P/log"
-  ROSTER_DEAD=$(dead_pid); export ROSTER_DEAD
+  ROSTER_DEAD=$(dead_pid); export ROSTER_DEAD; DEADS="$DEADS $ROSTER_DEAD"
   mkdir "$STATE/roster.lock.d"; printf '%s\n' "$ROSTER_DEAD" > "$STATE/roster.lock.d/pid"
   start B "$lang" 3 "$mode"; b=$LAST
   t "$label: taker B judged the dead owner and reached its claim" wait_for 50 test -e "$P/b-in-mv"
@@ -164,6 +215,9 @@ round() { # label taker-lang(sh|py) mode(live|dead) -> PASS/FAIL lines
     t "$label: holder A took the stale lock over" wait_for 50 logged "acq A"
   fi
   t "$label: control: B is stopped mid-claim" wait_for 50 stopped "$b"
+  # B's claim is on disk now, wherever the writers resolved their state: the guard must see it here, and not in live
+  t "$label: guard: control: the footprint shows in the test's own state dir" test -n "$(footprint "$STATE")"
+  clean "$label: guard: the live state holds no lock artifact of this test mid-round" "$LIVE_STATE"
   if [ "$mode" = live ]; then
     t "$label: control: B's claim holds A's live pid" grep -q "^frozen $a\$" "$P/log"
   else
@@ -187,6 +241,6 @@ round "frozen bash taker holding a live holder's pid" sh live
 round "frozen Python taker holding a live holder's pid" py live
 round "control: frozen bash taker holding the dead pid" sh dead
 
-eq "guard: the live fleet state is untouched" "$(live_sig)" "$LIVE_BEFORE"
+clean "guard: the live fleet state holds no lock artifact of this test" "$LIVE_STATE" dead
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "$FAILS FAIL"; exit 1
