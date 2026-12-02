@@ -919,6 +919,7 @@ bash test/test_probe_stall_park.sh            # a probe silent 15 min is parked 
 bash test/test_forget.sh                      # fleet forget archives one row; a live lane is refused without --force
 bash test/test_status_label.sh               # fleet status-label: default, set, sizing, reset, env, server restart (private tmux server)
 bash test/test_desks_default.sh               # desks by default: installer step, launch guard, tick desks down, desks up --handoff
+bash test/test_host_roles_isolation.sh        # #255: a test that drops FLEET_* sources test/no_host_roles.sh, so the box's own roles.toml never reaches it (lint + tick case)
 bash test/test_desks_only.sh                  # desks up --only: named desks only, placement, --resume one desk, unknown name (#101)
 bash test/test_desks_restart.sh               # desks restart: a desk restarts itself from its own pane, detached, same session, ROLE-CURRENT, timeout (#161), a typed draft in the input box (#171) or a dialog on screen (#179) keeps the desk; a name held outside the pane stops nothing, one retry, the holder named (#180)
 bash test/test_desks_restart_clis.sh          # desks restart: ROLE-CURRENT on codex, kiro, agy, opencode desks: current ok, stale or missing FAIL (#172)

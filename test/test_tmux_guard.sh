@@ -12,6 +12,7 @@
 # (6) the launcher keeps the guard dir first on PATH and sets FLEET_TMUX_SOCKET_PATH
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+. "$(dirname "$0")/no_host_roles.sh"  # issue #255: the drop above also drops run_all.py's host roles.toml shield
 unset TMUX TMUX_PANE
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 F=$SRC/bin/fleet

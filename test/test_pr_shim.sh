@@ -14,6 +14,7 @@
 # (4) issue #238: `gh pr create` from a terminal (stdin, stdout, stderr a tty) runs gh on a tty and is recorded
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+. "$(dirname "$0")/no_host_roles.sh"  # issue #255: the drop above also drops run_all.py's host roles.toml shield
 unset GH_TOKEN GITHUB_TOKEN CLAUDE_CONFIG_DIR ZDOTDIR
 ZSH=zsh; command -v zsh >/dev/null 2>&1 || ZSH=  # no zsh (a bare Linux box): the codex stub uses bash, (3) is skipped
 export STUB_SH=${ZSH:-bash}

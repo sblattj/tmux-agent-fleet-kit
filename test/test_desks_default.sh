@@ -5,6 +5,7 @@
 # fleet (every FLEET_* var from the calling lane is dropped first). Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+. "$(dirname "$0")/no_host_roles.sh"  # issue #255: the drop above also drops run_all.py's host roles.toml shield
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
@@ -15,6 +16,10 @@ sock() { printf '%s' "$1"; }
 cleanup() { for s in $SOCKS; do tmux -L "$s" kill-server >/dev/null 2>&1; done; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_DIR=$T
+# issue #255: a box's own roles.toml must not reach this file. Plant one where fleet_roles falls back to (every desk
+# but OUTBOX, the desks list that made the empty-fleet tick case fail on one box); no_host_roles.sh keeps it out
+mkdir -p "$T/hostcfg/fleet"; printf 'desks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "LISTEN", "BROWSE"]\n' > "$T/hostcfg/fleet/roles.toml"
+export XDG_CONFIG_HOME=$T/hostcfg
 
 FAILS=0
 t() { local label=$1; shift
@@ -95,6 +100,8 @@ t "the failed guard launched no lane" bash -c '! jq -e ".W1" "$1/roster.json"' _
 # =========================================================== 3. fleet tick flags desks down
 K=$T/kstate; KS=$(sock tick-$$); mkdir -p "$K"
 fk() { env FLEET_STATE=$K FLEET_TMUX_SOCKET=$KS FLEET_TMUX_SESSION=ksess "$FLEET" "$@"; }
+tk0=$(env -u FLEET_ROLES_FILE FLEET_STATE=$K FLEET_TMUX_SOCKET=$KS FLEET_TMUX_SESSION=ksess "$FLEET" tick 2>/dev/null)
+t "control (#255): without the shield the planted host roles.toml is read (deskC without OUTBOX)" has "$tk0" "deskC (LISTEN missing, BROWSE missing); run fleet desks up"
 tk=$(fk tick 2>/dev/null)
 t "tick on a fleet with no lanes and no desks flags both windows" has "$tk" "WARN desks down: deskA (ROUTE missing, DECIDE missing, AUTH missing); deskB (WATCH missing, LEARN missing); deskC (LISTEN missing, BROWSE missing, OUTBOX missing); run fleet desks up"
 fk desks up --no-proof --dir "$T" >/dev/null 2>&1

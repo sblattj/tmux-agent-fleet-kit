@@ -17,6 +17,7 @@ set -u
 # guard: the roster of whatever fleet this shell belongs to must never get a row from this test (rows are prefixed)
 LIVE_ROSTER=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}/roster.json
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+. "$(dirname "$0")/no_host_roles.sh"  # issue #255: the drop above also drops run_all.py's host roles.toml shield
 command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required"; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
