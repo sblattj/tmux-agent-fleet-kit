@@ -1554,6 +1554,7 @@ def _links(w):
 
 
 def _add(fl, **kw):
+    kw.setdefault("keep", True)  # no source re-derives a learn-this row: keep it through a rebuild (issue #235)
     try:
         return fl.add_item(**kw)
     except Exception as e:  # fleet_learn.Refused and friends: one line, no traceback

@@ -40,6 +40,15 @@ hand-made manual rows with their original `stackAt`, and SHALL NOT bring back a 
 - **WHEN** a manual card added with `fleet learn add --manual` has no source to regenerate it and LEARN rebuilds
 - **THEN** the row is back, manual, with cards, and still served first
 
+### Requirement: Rebuild keeps auto rows added by hand
+`fleet learn rebuild` SHALL keep `learn/adds.jsonl` and re-add every auto row recorded there (`fleet learn add`
+without `--manual`, DECIDE's learn this) that the sources did not bring back, SHALL NOT add a row twice across
+rebuilds, and SHALL NOT bring back a row whose drop tombstone is newer than its record.
+
+#### Scenario: A route-done row after a rebuild
+- **WHEN** LEARN adds a route-done row with `fleet learn add` and rebuilds twice
+- **THEN** the row is back once, with its status, and a dropped added row stays dropped
+
 ### Requirement: Manual cards guide auto cards
 `fleet learn examples` SHALL list the manual stack (prompt and quote) newest request first. When learn.json
 `autoPrompt.run` is set and the manual stack is not empty, a new untitled auto row's card prompt SHALL be the first

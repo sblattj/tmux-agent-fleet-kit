@@ -14,6 +14,8 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
   fleet learn stack [L<n>|L<a>-L<b> ... --manual|--auto] [--json]   list the manual stack, or move rows between
                                                    stacks. Manual cards serve first, the newest request on top;
                                                    rebuild keeps them (manual.jsonl)
+  fleet learn keep-adds [--dry-run] [--json]       backfill adds.jsonl (kept by rebuild) with the live auto rows added
+                                                   by hand before issue #235; idempotent. `add` records new ones itself
   fleet learn examples [--topic T] [--max N] [--json]   the manual stack as few-shot examples (prompt + quote) for
                                                    titling auto rows; learn.json autoPrompt feeds them to a command
   fleet learn revisions [--days N] [--json]        call revisions per asker lane per day (default the last 7 days),
@@ -340,10 +342,11 @@ def _next_id(prefix, rows, key):
 
 def add_item(kind, origin, quote, source, title="", what="", why="", status="confirmed", links=None, tags=None,
              topic=None, by="manual", supersedes=None, now=None, edges=None, stack="auto", record=True, priority=0,
-             priority_until=None):
+             priority_until=None, keep=False):
     """Append a new ledger row and return it. Refuses a row with no quote, no source, or a bad origin/kind/status.
     stack "manual" marks a card the human asked for (served first); every other row is "auto". priority (default 0)
-    sorts the row ahead of lower ones inside its stack (see bump())."""
+    sorts the row ahead of lower ones inside its stack (see bump()). keep=True (`fleet learn add`, DECIDE's learn
+    this) also records an auto row in adds.jsonl, so a rebuild re-adds it (issue #235); sync never sets it."""
     priority, priority_until = _check_priority(priority, priority_until)
     _need(quote, "quote (verbatim from the source)")
     _check_source(source)
@@ -375,6 +378,8 @@ def add_item(kind, origin, quote, source, title="", what="", why="", status="con
         _append("ledger.jsonl", row)
         if stack == "manual" and record:
             _append("manual.jsonl", _manual_record(row, "manual", row["at"]))
+        elif keep and record:
+            _append("adds.jsonl", _add_record(row, row["at"]))
     return row
 
 
@@ -389,6 +394,8 @@ def confirm(lid, source, quote, by="manual", now=None):
         raise Refused("the confirming source must differ from the row's own heard source")
     row = _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="confirmed", by=by,
                                        confirmedBy={"source": source, "quote": quote}))
+    if skey(r) in add_records():
+        _append("adds.jsonl", _add_record(row, row["at"]))  # a kept row comes back confirmed (issue #235)
     return row
 
 
@@ -427,15 +434,16 @@ def drop_records():
     return {d["skey"]: d for d in mesh._parse_lines(_p("drops.jsonl")) if isinstance(d, dict) and d.get("skey")}
 
 
-def _replay_drops(now):
+def _replay_drops(now, spare=()):
     """rebuild: drop again every row the sources brought back whose source key has a tombstone (issue: a rebuild
-    must not undo `fleet learn drop`). -> the lids dropped again."""
+    must not undo `fleet learn drop`). spare = lids re-added from adds.jsonl, whose record is newer than the
+    tombstone (_replay_adds already skipped the older ones). -> the lids dropped again."""
     out = []
     km = _key_map(include_retired=False)
     latest = {r["lid"]: r for r in items()}
     for k, d in sorted(drop_records().items(), key=lambda kv: kv[1].get("at") or ""):
         r = latest.get(km.get(k))
-        if not r:
+        if not r or r["lid"] in spare:
             continue
         _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="dropped", dropReason=d.get("reason") or "dropped",
                                      by="rebuild"))
@@ -638,6 +646,8 @@ def set_stack(lids, stack, now=None, record=True):
             _append("ledger.jsonl", new)
             if record:
                 _append("manual.jsonl", _manual_record(new, stack, now))
+                if stack == "auto":
+                    _append("adds.jsonl", _add_record(new, now))  # manual.jsonl replays only manual rows (#235)
             out.append(new)
     return out
 
@@ -742,6 +752,89 @@ def _replay_manual(now):
         res["added"].append(r["lid"])
         km[k] = r["lid"]
     return res
+
+
+# adds.jsonl is the record of auto rows added by hand (`fleet learn add` without --manual, DECIDE's learn this, a row
+# moved from the manual stack to auto), kept by rebuild (issue #235): no source re-derives a route-done, route-auth-fix
+# or similar row, so before this a rebuild wiped every one. Replayed after sync and before the manual stack; a row the
+# sources brought back (same skey, or a source the sources key by type:ref) is not added twice, and a drop tombstone
+# newer than the record wins.
+
+ADD_SPEC = MANUAL_SPEC + ("priority", "priorityUntil", "confirmedBy", "by")
+
+
+def _add_record(r, at):
+    spec = {k: r.get(k) for k in ADD_SPEC if r.get(k) not in (None, "", [], {}, 0)}
+    return {"at": at, "skey": skey(r), "row": spec}
+
+
+def add_records():
+    """skey -> the latest adds.jsonl record for it."""
+    out = {}
+    for rec in mesh._parse_lines(_p("adds.jsonl")):
+        if isinstance(rec, dict) and rec.get("skey") and isinstance(rec.get("row"), dict):
+            out[rec["skey"]] = rec
+    return out
+
+
+def _replay_adds(now, synced):
+    """rebuild: re-add the kept auto rows the sources did not bring back. synced = the (type, ref) pairs sync just
+    derived (goal and decisions-log rows dedupe by source, not quote). -> {"added": [...], "skipped": n}."""
+    res = {"added": [], "skipped": 0}
+    km = _key_map(include_retired=False)
+    drops = drop_records()
+    for k, rec in sorted(add_records().items(), key=lambda kv: kv[1].get("at") or ""):
+        spec = dict(rec["row"])
+        src = spec.get("source") or {}
+        d = drops.get(k)
+        if k in km or (str(src.get("type")), str(src.get("ref"))) in synced or (d and (d.get("at") or "") >= (rec.get("at") or "")):
+            res["skipped"] += 1
+            continue
+        at = _parse_ts(rec.get("at")) or now
+        conf = spec.pop("confirmedBy", None)
+        try:
+            r = add_item(spec.pop("kind", None), spec.pop("origin", None), spec.pop("quote", None),
+                         spec.pop("source", None), by=spec.pop("by", None) or "manual", now=at, record=False,
+                         priority=spec.pop("priority", 0) or 0, priority_until=spec.pop("priorityUntil", None),
+                         **{x: spec[x] for x in spec if x in MANUAL_SPEC})
+        except (Refused, TypeError):
+            res["skipped"] += 1
+            continue
+        if conf and r.get("status") == "confirmed":
+            r = _append("ledger.jsonl", dict(r, confirmedBy=conf))
+        res["added"].append(r["lid"])
+        km[k] = r["lid"]
+    return res
+
+
+def keep_adds(dry_run=False):
+    """Backfill adds.jsonl from the ledger (rows added before issue #235): every live auto row whose first version
+    was not made by sync, a source or a rebuild, and whose skey has no record yet. Idempotent. LEARN or the human.
+    -> {"kept": n, "written": n, "lids": [...]}."""
+    learn_or_human("backfill the kept adds")
+    out = {"kept": 0, "written": 0, "lids": []}
+    with _Lock():
+        first, latest = {}, {}
+        for r in _rows():
+            first.setdefault(r["lid"], r)
+            latest[r["lid"]] = r
+        have = add_records()
+        for lid in sorted(latest, key=_idnum):
+            r = latest[lid]
+            if r.get("status") not in LIVE or stack_of(r) != "auto" or r.get("retired"):
+                continue
+            if first[lid].get("by") in ("sync", "source", "watch", "rebuild"):
+                continue
+            out["kept"] += 1
+            k = skey(r)
+            if k in have:
+                continue
+            out["lids"].append(lid)
+            if not dry_run:
+                _append("adds.jsonl", _add_record(dict(r, by=first[lid].get("by")), first[lid].get("at")))
+                have[k] = True
+                out["written"] += 1
+    return out
 
 
 def parse_source(text):
@@ -1851,15 +1944,17 @@ def children(eid):
 # ---------------------------------------------------------------- rebuild from sources (Q694)
 
 DERIVED_FILES = ("ledger.jsonl", "cards.jsonl", "entities.jsonl", "proof.json", "cursors.json")
-KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl", "drops.jsonl")  # Q703 (b) the human's results; Q78 their
-# manual cards; drops.jsonl the tombstones of `fleet learn drop`, so a rebuild does not bring a dropped row back
+KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl", "drops.jsonl", "adds.jsonl")  # Q703 (b) the human's
+# results; Q78 their manual cards; drops.jsonl the tombstones of `fleet learn drop`, so a rebuild does not bring a
+# dropped row back; adds.jsonl the auto rows added by hand, which no source re-derives (issue #235)
 
 
 def rebuild(now=None, source_events=None):
     """Regenerate every derived LEARN file from the sources: the decisions log, WATCH events, achieved goal files
     and the configured sources (sources.json, Q702). Keeps only the human's own results (reviews.jsonl,
     seen.jsonl, Q703 b), which re-attach by source key, the drop tombstones (drops.jsonl: a dropped row the sources
-    bring back is dropped again), and the human's manual cards (manual.jsonl, Q78): manual rows
+    bring back is dropped again), the auto rows added by hand (adds.jsonl, issue #235: re-added unless the sources
+    brought them back or a newer drop tombstone wins), and the human's manual cards (manual.jsonl, Q78): manual rows
     the sources bring back are re-marked manual, the others are re-added from the record; card schedules are restored by replaying the reviews through
     the scheduler. Sources are polled into memory first, so a failing source aborts with the old state intact. The
     old derived files move to learn/rebuild-prev/. LEARN or the human only."""
@@ -1885,8 +1980,10 @@ def rebuild(now=None, source_events=None):
     for k in ("added", "superseded", "confirmed", "decisionsLog", "watchEvents", "sources", "skipped", "folded"):
         if k in sres:
             res[k] = sres[k]
+    synced = {(str((r.get("source") or {}).get("type")), str((r.get("source") or {}).get("ref"))) for r in items()}
+    res["adds"] = _replay_adds(now, synced)
     res["manual"] = _replay_manual(now)
-    res["redropped"] = _replay_drops(now)
+    res["redropped"] = _replay_drops(now, spare=set(res["adds"]["added"]))
     make_cards(now)
     orphan_reviews = 0
     with _Lock():
@@ -1904,6 +2001,7 @@ def rebuild(now=None, source_events=None):
     res["counts"] = {"rows": len(items()), "cards": len([c for c in _cards() if not c.get("retired")]),
                      "entities": len(entities()), "reviews": len(reviews()), "seen": len(seen_rows()),
                      "manual": len([r for r in items() if stack_of(r) == "manual"]),
+                     "keptAdds": len(res["adds"]["added"]),
                      "orphanedReviews": orphan_reviews,
                      "orphanedSeen": len([r for r in seen_rows(include_orphans=True) if not r.get("lid")])}
     res["prev"] = prev
@@ -2174,6 +2272,9 @@ def _parser():
     cf.add_argument("lid")
     cf.add_argument("--source", required=True)
     cf.add_argument("--quote", required=True)
+    ka = sp.add_parser("keep-adds")  # issue #235
+    ka.add_argument("--dry-run", action="store_true")
+    ka.add_argument("--json", action="store_true")
     dr = sp.add_parser("drop")
     dr.add_argument("lid")
     dr.add_argument("--reason", required=True)
@@ -2280,7 +2381,7 @@ def main(argv=None):
             subj = subjects(args.quote)
             r = add_item(args.kind, args.origin, args.quote, src, title=args.title, what=args.what, why=args.why,
                          status=args.status, tags=args.tag, stack="manual" if args.manual else "auto",
-                         priority=args.priority,
+                         priority=args.priority, keep=True,
                          topic=args.topic or (subj[0] if subj and src.get("type") in FILTERED_SOURCES else None))
             make_cards()
             print("OK added %s (%s, %s%s)" % (r["lid"], r["origin"], r["status"], ", manual" if args.manual else ""))
@@ -2348,6 +2449,14 @@ def main(argv=None):
             confirm(args.lid, parse_source(args.source), args.quote)
             make_cards()
             print("OK confirmed %s (heard -> confirmed, source %s)" % (args.lid, args.source))
+        elif args.cmd == "keep-adds":
+            res = keep_adds(dry_run=args.dry_run)
+            if args.json:
+                print(json.dumps(res, sort_keys=True))
+            else:
+                print("OK %d live row(s) added by hand; %s %d to adds.jsonl%s" % (
+                    res["kept"], "would write" if args.dry_run else "wrote",
+                    len(res["lids"]) if args.dry_run else res["written"], " (dry run)" if args.dry_run else ""))
         elif args.cmd == "drop":
             drop(args.lid, args.reason)
             print("OK dropped %s" % args.lid)
