@@ -32,10 +32,13 @@ Rate limits (issue #281): gh api calls run with -i, one at a time, FLEET_PR_SWEE
 secondary-limit / abuse answer, a 429, or a 403 with Retry-After or no quota left raises HostLimited: the host
 stops for the pass and its account (a hashed key, never the login) backs off until Retry-After, else the quota
 reset, else 30, 60, 120 ... minutes in a row (cap 6 h), in $FLEET_STATE/pr-sweep/backoff.json. While it lasts, no
-entry on that account makes any call. The only text a limit reports is limit_text(): "secondary rate limit,
-backing off until HH:MMZ".
+entry on that account makes any call: an entry with no `account`/`auth` (gh's own account) is keyed by its
+token's hash, and each account learns its token hash in identity.json, so both spellings of one account share the
+backoff. The only text a limit reports is limit_text(): "secondary rate limit, backing off until HH:MMZ" (or
+"rate limit (hourly quota spent), ..." when the quota ran out, "rate limit, ..." for a bare 429).
 
-Ticket kinds (sweep_tickets): github (is:issue is:open assignee:@me through gh) and jira (JQL
+Ticket kinds (sweep_tickets): github (is:issue is:open assignee:LOGIN, folded into the same account's PR search
+request; an entry no host shares a token with runs its own REST assignee:@me search) and jira (JQL
 assignee = currentUser() AND resolution = Unresolved over REST, same auth block shape).
 
 Python 3.8+ stdlib only.
@@ -82,6 +85,7 @@ def _prl():
 # FULL gh output: the limit words sit at the head of GitHub's long message, which a tail cut loses.
 LIMIT_RE = re.compile(r"secondary rate limit|abuse detection|scraping github|api rate limit exceeded|\bRATE_LIMITED\b"
                       r"|too many requests|\(HTTP 429\)", re.I)
+SECONDARY_RE = re.compile(r"secondary rate limit|abuse detection|scraping github", re.I)
 GAP_SEC = 1.0  # spacing between two GitHub API calls in one sweep (FLEET_PR_SWEEP_GAP_SEC overrides)
 _last_call = [0.0]
 
@@ -90,10 +94,11 @@ class HostLimited(HostError):
     """A host said slow down. retry_after = seconds GitHub asked for (Retry-After), reset = epoch the quota comes back
     (X-RateLimit-Reset with Remaining 0); both None = back off on our own schedule. Never carries raw host text."""
 
-    def __init__(self, retry_after=None, reset=None):
-        super().__init__("secondary rate limit")
+    def __init__(self, retry_after=None, reset=None, kind="secondary"):
+        super().__init__("%s rate limit" % kind if kind != "rate" else "rate limit")
         self.retry_after = retry_after
         self.reset = reset
+        self.kind = kind  # secondary (anti-abuse), primary (hourly quota spent) or rate (a bare 429)
 
 
 def _split_include(text):
@@ -144,10 +149,13 @@ def _gh(args, timeout=120, token=None):
     limited = (status == 429 or LIMIT_RE.search(full) is not None
                or (status == 403 and (hdrs.get("retry-after") or hdrs.get("x-ratelimit-remaining") == "0")))
     if api and (r.returncode != 0 or status == 429) and limited:
-        reset = _int(hdrs.get("x-ratelimit-reset")) if hdrs.get("x-ratelimit-remaining") == "0" else None
-        raise HostLimited(_int(hdrs.get("retry-after")), reset)
+        spent = hdrs.get("x-ratelimit-remaining") == "0"
+        reset = _int(hdrs.get("x-ratelimit-reset")) if spent else None
+        kind = ("secondary" if SECONDARY_RE.search(full) or (status == 403 and hdrs.get("retry-after") and not spent)
+                else "primary" if spent or re.search(r"api rate limit exceeded|RATE_LIMITED", full, re.I) else "rate")
+        raise HostLimited(_int(hdrs.get("retry-after")), reset, kind)
     if api and r.returncode == 0 and '"RATE_LIMITED"' in (body or ""):
-        raise HostLimited(_int(hdrs.get("retry-after")), None)  # GraphQL can say it in a 200 body
+        raise HostLimited(_int(hdrs.get("retry-after")), None, "primary")  # GraphQL says its quota in a 200 body
     if r.returncode != 0:
         raise HostError("gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or (body or "").strip())[-300:]))
     return body
@@ -188,7 +196,7 @@ class _Http:
                 return json.loads(r.read().decode("utf-8") or "null")
         except urllib.error.HTTPError as e:
             if e.code == 429:  # issue #281: the host asked us to slow down
-                raise HostLimited(_int((e.headers or {}).get("Retry-After")), None)
+                raise HostLimited(_int((e.headers or {}).get("Retry-After")), None, "rate")
             raise HostError("GET %s: HTTP %d" % (urllib.parse.urlsplit(url).path, e.code))
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise HostError("GET %s: %s" % (urllib.parse.urlsplit(url).path, type(e).__name__))
@@ -616,9 +624,9 @@ def _quote(s, cap=160):
     return s[:cap - 3] + "..." if len(s) > cap else s
 
 
-def tickets_github(cfg, env=None, state=None):
+def tickets_github(cfg, env=None, state=None, token=None):
     d = json.loads(_gh(["api", "-X", "GET", "search/issues", "-f", "q=is:issue is:open assignee:@me",
-                        "-f", "per_page=100"], token=github_token(cfg, env)) or "{}")
+                        "-f", "per_page=100"], token=token or github_token(cfg, env)) or "{}")
     out = []
     for it in d.get("items") or []:
         m = re.search(r"/repos/([^/]+/[^/]+)$", it.get("repository_url") or "")
@@ -684,9 +692,12 @@ def hhmm(until):
     return t.strftime("%H:%MZ") if t else "?"
 
 
-def limit_text(until):
+LIMIT_LABEL = {"secondary": "secondary rate limit", "primary": "rate limit (hourly quota spent)", "rate": "rate limit"}
+
+
+def limit_text(until, kind="secondary"):
     """The one fixed text a limited host reports (DECIDE, the run log, `discover`): never the host's own words."""
-    return "secondary rate limit, backing off until %s" % hhmm(until)
+    return "%s, backing off until %s" % (LIMIT_LABEL.get(kind, "rate limit"), hhmm(until))
 
 
 def account_key(cfg, env=None):
@@ -710,6 +721,10 @@ def account_key(cfg, env=None):
 def _paths(state):
     d = os.path.join(state or os.environ.get("FLEET_STATE") or os.path.expanduser("~/.local/state/fleet"), "pr-sweep")
     return d, os.path.join(d, "backoff.json"), os.path.join(d, "snapshot-cache.json")
+
+
+def _ident_path(state):
+    return os.path.join(_paths(state)[0], "identity.json")
 
 
 def _load(path):
@@ -743,6 +758,11 @@ def backoff_until(e, prev, now):
 
 # ---------------------------------------------------------------- one sweep
 
+def token_key(tok):
+    """A token's identity as a backoff key: a salted, truncated hash, never the token or its login."""
+    return hashlib.sha256(("fleet-pr-sweep:" + tok).encode("utf-8")).hexdigest()[:16]
+
+
 def sweep(cfg, env=None, state=None, regex=None, now=None):
     """cfg = the prSweep block: {"hosts": [...], "tickets": [...]}. Returns
     {"snaps", "evals", "tickets", "errors": [(host, msg)], "limited": [{host, until}], "backoff": [{host, until}]}.
@@ -750,55 +770,103 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
 
     Issue #281: a host (or ticket source) whose account is in a rate-limit backoff gets no call at all this pass
     (`backoff`); one that hits the limit now stops for the pass and starts or extends that account's backoff
-    (`limited`, plus a fixed-text error). Backoff and the snapshot cache persist in $FLEET_STATE/pr-sweep."""
+    (`limited`, plus a fixed-text error). An entry with `account` or `auth` is keyed without any gh call; one with
+    neither (gh's own account) is keyed by its token's hash (`gh auth token`, a local read), and each account key
+    learns its token hash when its host runs (identity.json), so a limit on either spelling of the same
+    account holds both. Backoff and the snapshot cache persist in $FLEET_STATE/pr-sweep."""
     prl = _prl()
     now = now or _now()
     _d, bpath, cpath = _paths(state)
     boff = _load(bpath)
+    ident = _load(_ident_path(state))  # account key -> token key, hashes only
     cache_in = _load(cpath)
     cache_out = {}
     out = {"snaps": [], "evals": [], "tickets": [], "errors": [], "limited": [], "backoff": []}
     hit_now = set()
     ok_keys = set()
+    default_tok = []  # [token or None], resolved at most once a pass
 
-    def gated(name, k):
-        b = boff.get(k) or {}
-        until = _parse(b.get("until"))
-        if k in hit_now or (until and until > now):
-            out["backoff"].append({"host": name, "until": b.get("until")})
+    def default_token():
+        if not default_tok:
+            try:
+                default_tok.append(_gh(["auth", "token"]).strip() or None)
+            except (HostError, subprocess.SubprocessError, OSError):
+                default_tok.append(None)
+        return default_tok[0]
+
+    def plain_github(e):
+        return e.get("kind") == "github" and not e.get("auth") and not e.get("account") and not github_env_token(env)
+
+    def keys_of(e):
+        if plain_github(e):
+            t = default_token()
+            return [token_key(t)] if t else [account_key(e, env)]
+        k = account_key(e, env)
+        return [k] + ([ident[k]] if ident.get(k) else [])
+
+    def in_backoff(ks):
+        for k in ks:
+            until = _parse((boff.get(k) or {}).get("until"))
+            if k in hit_now or (until and until > now):
+                return boff.get(k) or {}
+        return None
+
+    def gated(name, ks):
+        b = in_backoff(ks)
+        if b is not None:
+            out["backoff"].append({"host": name, "until": b.get("until"), "kind": b.get("kind") or "secondary"})
             return True
         return False
 
-    def limited(name, k, e):
-        if k not in hit_now:
-            prev = boff.get(k)
-            boff[k] = {"until": _iso(backoff_until(e, prev, now)), "at": _iso(now),
-                       "streak": int((prev or {}).get("streak") or 0) + 1, "kind": "secondary-rate-limit"}
-            hit_now.add(k)
-        out["limited"].append({"host": name, "until": boff[k]["until"]})
-        out["errors"].append((name, limit_text(boff[k]["until"])))
+    def limited(name, ks, e):
+        if not any(k in hit_now for k in ks):
+            prev = max((boff.get(k) or {} for k in ks), key=lambda v: int(v.get("streak") or 0))
+            rec = {"until": _iso(backoff_until(e, prev, now)), "at": _iso(now),
+                   "streak": int(prev.get("streak") or 0) + 1, "kind": getattr(e, "kind", "secondary")}
+            for k in ks:
+                boff[k] = dict(rec)
+                hit_now.add(k)
+        rec = next(boff[k] for k in ks if k in boff)
+        out["limited"].append({"host": name, "until": rec["until"], "kind": rec.get("kind") or "secondary"})
+        out["errors"].append((name, limit_text(rec["until"], rec.get("kind") or "secondary")))
 
     # github ticket entries that run as the same token as a github PR host ride in that host's one search request
-    fold = {}
     tix = [t for t in cfg.get("tickets") or [] if isinstance(t, dict)]
+    tix_keys = {}
+    tix_tok = {}
+    fold = {}
     for i, t in enumerate(tix):
-        if t.get("kind") == "github" and not gated_peek(boff, account_key(t, env), now):
-            try:
-                fold.setdefault(github_token(t, env), []).append(i)
-            except (HostError, subprocess.SubprocessError, OSError):
-                pass  # the ticket loop below reports it
+        if t.get("kind") != "github":
+            continue
+        tix_keys[i] = keys_of(t)
+        if in_backoff(tix_keys[i]) is not None:
+            continue
+        try:
+            tok = default_token() if plain_github(t) else github_token(t, env)
+        except (HostError, subprocess.SubprocessError, OSError):
+            continue  # the ticket loop below reports it
+        tix_tok[i] = tok
+        fold.setdefault(tok, []).append(i)
     folded = {}
     for h in cfg.get("hosts") or []:
         if not isinstance(h, dict):
             continue
         name = host_name(h)
-        k = account_key(h, env)
-        if gated(name, k):
+        ks = keys_of(h)
+        if gated(name, ks):
             continue
+        mine = []
         try:
             host = host_for(h, env, state)
             host.sweep_cfg = cfg  # the per-owner mapping and the logins that all mean us (issue #258)
             if isinstance(host, GithubHost):
+                if host.token is None and plain_github(h):
+                    host.token = default_token()  # the same identity the key and the fold use
+                if host.token and not plain_github(h):
+                    ident[ks[0]] = token_key(host.token)
+                    ks = [ks[0], ident[ks[0]]]
+                    if gated(name, ks):
+                        continue
                 host.cache = cache_in
                 mine = [i for i in fold.get(host.token, []) if i not in folded]
                 host.want_tickets = bool(mine)
@@ -821,9 +889,9 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
             if isinstance(host, GithubHost) and host.want_tickets and host.tickets is not None:
                 for i in mine:
                     folded[i] = host.tickets
-            ok_keys.add(k)
+            ok_keys.update(ks)
         except HostLimited as e:
-            limited(name, k, e)
+            limited(name, ks, e)
         except (HostError, subprocess.SubprocessError, OSError, ValueError) as e:
             out["errors"].append((name, str(e) or type(e).__name__))
     for i, t in enumerate(tix):
@@ -832,21 +900,29 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
         if not fn:
             out["errors"].append((name, "no ticket kind %r (github, jira)" % t.get("kind")))
             continue
-        k = account_key(t, env)
-        if gated(name, k):
+        ks = tix_keys.get(i) or keys_of(t)
+        if i not in folded and gated(name, ks):
             continue
         try:
-            rows = folded[i] if i in folded else fn(t, env, state)
+            if i in folded:
+                rows = folded[i]
+            elif t.get("kind") == "github" and i in tix_tok:
+                rows = tickets_github(t, env, state, token=tix_tok[i])
+            else:
+                rows = fn(t, env, state)
             out["tickets"].extend(dict(x, source=name) for x in rows)
-            ok_keys.add(k)
+            ok_keys.update(ks)
         except HostLimited as e:
-            limited(name, k, e)
+            limited(name, ks, e)
         except (HostError, subprocess.SubprocessError, OSError, ValueError) as e:
             out["errors"].append((name, str(e) or type(e).__name__))
     for k in ok_keys - hit_now:  # a clean pass ends the streak
         boff.pop(k, None)
     try:
-        _save(bpath, boff) if (boff or os.path.exists(bpath)) else None
+        if boff or os.path.exists(bpath):
+            _save(bpath, boff)
+        if ident:
+            _save(_ident_path(state), ident)
         # keep the entries of hosts that did not run this pass, so a backoff does not cost their cache
         keep = {k: v for k, v in cache_in.items() if k not in cache_out and _fresh(v.get("at"), now)
                 and (out["backoff"] or out["limited"])}
@@ -854,8 +930,3 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
     except OSError:
         pass
     return out
-
-
-def gated_peek(boff, k, now):
-    until = _parse((boff.get(k) or {}).get("until"))
-    return bool(until and until > now)

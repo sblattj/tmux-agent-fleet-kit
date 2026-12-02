@@ -1573,7 +1573,7 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
              "auth": {"type": "basic", "user": "<name>", "token": "env:BB_TOKEN"}},    or bearer; refs only
             {"kind": "gitlab", "name": "gl", "api": "https://gitlab.com/api/v4",      api optional (self-managed)
              "auth": {"type": "bearer", "token": "keychain:gitlab-token"}}],          read_api scope
-  "tickets": [{"kind": "github"},                              is:issue is:open assignee:@me (account/auth too)
+  "tickets": [{"kind": "github"},                              is:issue is:open, folded into its account's request (account/auth too)
               {"kind": "jira", "api": "https://<site>.atlassian.net", "auth": {...}, "jql": "..."}]}
 ```
 
@@ -1584,7 +1584,8 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
 - Discovery: GitHub sends one GraphQL request per account per pass (#281) with three aliased searches
   (`is:pr is:open author:LOGIN`, `review-requested:LOGIN`, `reviewed-by:LOGIN`, LOGIN = the entry's `me`, else its
   `account`, else `gh api user`), plus `is:issue is:open assignee:LOGIN` when a github ticket entry runs as the same
-  token (give the ticket entry the same `account` to fold it; one that does not still runs its own REST search).
+  token (an entry with no `account` runs as gh's own account, `gh auth token`, and folds into the host with that
+  token; a ticket entry no host shares a token with runs its own REST `assignee:@me` search).
   Each PR node carries `updatedAt`, the head, the check rollup and the thread states; when that fingerprint matches
   the cached snapshot in `$FLEET_STATE/pr-sweep/snapshot-cache.json` and the snapshot is under 60 min old, the PR is
   not read again. `gh api` calls run one at a time, `FLEET_PR_SWEEP_GAP_SEC` apart (default 1).
@@ -1592,7 +1593,10 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   left stops that host for the pass and starts a backoff for its account: `Retry-After`, else `X-RateLimit-Reset`,
   else 30, 60, 120 ... minutes for limits in a row (cap 6 h); a clean pass ends the streak. The backoff lives in
   `$FLEET_STATE/pr-sweep/backoff.json`, keyed by a hash of the account (never the login), so it survives passes and
-  WATCH restarts. Until it ends, every host and ticket entry on that account makes no gh call (not even
+  WATCH restarts. `identity.json` beside it maps each account key to its token's hash once the host has run, so an
+  entry with no `account` (gh's own account) and a named entry on the same token share one backoff. The kind is in
+  the text: `secondary rate limit` (the anti-abuse 403), `rate limit (hourly quota spent)` (no quota left, or
+  GraphQL `RATE_LIMITED`), `rate limit` (a bare 429). Until it ends, every host and ticket entry on that account makes no gh call (not even
   `gh auth token`); `discover` prints `BACKOFF <host>: no call until HH:MMZ`. Other errors never back off.
   Bitbucket Cloud lists each repo's open PRs with `q=state="OPEN" AND (author.uuid="U" OR reviewers.uuid="U")`, U
   from `GET /user`; `next` links to another origin are refused, so the token stays on the configured host. GitLab
@@ -1619,8 +1623,8 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   and sends DECIDE one `PR-SWEEP <n> pending: <key>(as=<role>,host=<host>) ... file=<snapshots>` line for PRs that
   are new or changed (a new role, head or next action), one TASK-CANDIDATE per new ticket, and one `FYI WATCH: pr
   sweep host <name> failed: <reason>` per host and reason a day, `<reason>` from `sweep_reason`'s fixed set, never the
-  host's text (#281). A rate limit sends one `FYI WATCH: pr sweep host <name>: secondary rate limit, backing off until
-  HH:MMZ` per backoff; a host still backing off sends nothing, and the PRs DECIDE already has from a failed or
+  host's text (#281). A rate limit sends `FYI WATCH: pr sweep host <name>: secondary rate limit, backing off until
+  HH:MMZ` at most once per host per 3 h (`LIMIT_FYI_HOURS`); a host still backing off sends nothing, and the PRs DECIDE already has from a failed or
   skipped host stay sent, so they are not news again when it comes back. Owned PRs (#277) are never in the line or its count. Run
   result: `prSweep: {prs, pending, owned, sent, tickets, errors, file, at, hosts, failedHosts: [{host, reasons,
   count}], backoff: [{host, untilHM}]}`, `"skipped"` when not due, `"failed"` when the sweep raised

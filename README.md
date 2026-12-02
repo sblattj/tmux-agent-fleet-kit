@@ -513,10 +513,10 @@ subject read of that owner's PRs then runs as that account, and a PR by any list
   `no-identity`, `error`), never the host's error text, so no token, account or repo owner reaches the output. A pass
   that is not due prints nothing.
   GitHub costs one GraphQL request per account per pass (issue #281): the three PR searches and the account's issue
-  search ride in it (give a github ticket entry the same `account` as its host to fold it), and an unchanged PR is
-  not re-read for up to an hour. If GitHub answers with its secondary rate limit (the "scraping" message) or a 429,
-  that account backs off (Retry-After, else 30, 60, 120 ... min) and makes no call at all until then; DECIDE gets one
-  `FYI WATCH: pr sweep host <name>: secondary rate limit, backing off until HH:MMZ`.
+  search ride in it (a ticket entry with no `account` folds into the host that runs as gh's own account), and an
+  unchanged PR is not re-read for up to an hour. If GitHub answers with its secondary rate limit (the "scraping" message) or a 429,
+  that account backs off (Retry-After, else 30, 60, 120 ... min) and makes no call at all until then; DECIDE gets
+  `FYI WATCH: pr sweep host <name>: secondary rate limit, backing off until HH:MMZ` at most once per host per 3 h.
 
 ```json
 "prSweep": {"everyMin": 15,

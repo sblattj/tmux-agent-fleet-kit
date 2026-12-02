@@ -44,6 +44,9 @@ def out(body, status="200 OK", headers=None):
         sys.stdout.write("Content-Type: application/json\r\n\r\n")
     sys.stdout.write(body if isinstance(body, str) else json.dumps(body))
 
+if a == ["auth", "token"]:  # gh's own account (no --user): the token the plain entries run as
+    print(c.get("defaultToken", "tok-one"))
+    sys.exit(0)
 if a[:3] == ["auth", "token", "--user"]:
     print({"one-dev": "tok-one", "two-dev": "tok-two"}[a[3]])
     sys.exit(0)
@@ -265,7 +268,7 @@ class TestSecondaryLimitBackoff(Case):
         t0 = datetime.datetime.now(datetime.timezone.utc)
         self.run_watch()
         d = json.loads(read(os.path.join(self.state, "pr-sweep", "backoff.json")))
-        self.assertEqual(len(d), 1, d)
+        self.assertEqual(len({v["until"] for v in d.values()}), 1, d)  # one backoff (under each key of the account)
         v = next(iter(d.values()))
         until = datetime.datetime.strptime(v["until"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
         self.assertAlmostEqual((until - t0).total_seconds(), 5400, delta=120)
@@ -347,11 +350,83 @@ class TestCallsPerPass(Case):
         self.assertIn("TASK-CANDIDATE ticket:acme-one/widget#40", "\n".join(self.decide()))
 
 
+class TestLiveShape(Case):
+    """The watch.json shape that hit the limit: both hosts name an `account`, the first ticket entry names none, so it
+    runs as gh's own account, which is account one. It must fold into account one's request and share its backoff."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.state, "watch.json"), "w") as f:
+            json.dump({"me": {"names": ["Human_Example"]}, "prSweep": {
+                "everyMin": 15,
+                "hosts": [{"kind": "github", "name": "gh-one", "account": "one-dev", "owners": ["acme-one"]},
+                          {"kind": "github", "name": "gh-two", "account": "two-dev", "owners": ["acme-two"]}],
+                "tickets": [{"kind": "github"}, {"kind": "github", "name": "gh-two-issues", "account": "two-dev"}]}},
+                f)
+
+    def test_a_ticket_entry_with_no_account_folds_into_its_accounts_request(self):
+        self.run_watch()
+        first = self.calls()
+        print("\nlive shape, gh API calls, first pass: %d" % len(first))
+        for c in first:
+            print("  %s %s" % (c["tok"], " ".join(x[:60] for x in c["argv"][:4])))
+        self.assertFalse([c for c in first if "search/issues" in c["argv"]], first)  # no separate REST search
+        searches = [c for c in first if any("search(" in x for x in c["argv"])]
+        self.assertEqual(sorted(c["tok"] for c in searches), ["tok-one", "tok-two"], searches)
+        self.assertIn("TASK-CANDIDATE ticket:acme-one/widget#40", "\n".join(self.decide()))
+
+    def test_a_limit_on_the_account_holds_its_no_account_ticket_entry_too(self):
+        self.run_watch()  # a clean pass first: the account learns its token identity
+        self.fake["mode"] = {"tok-one": "limit"}
+        self.write_fake()
+        self.run_watch()
+        self.fake["mode"] = {}
+        self.write_fake()
+        self.reset_log()
+        self.run_watch()
+        self.assertEqual(self.calls("tok-one"), [], "no API call as account one, from either entry")
+        self.assertTrue(self.calls("tok-two"), "control: account two still sweeps")
+        log = read(os.path.join(self.state, "watch", "watch.log"))
+        self.assertRegex(log, r"pr-sweep host github backing off until \d\d:\d\dZ")
+        backoff = read(os.path.join(self.state, "pr-sweep", "backoff.json"))
+        ident = read(os.path.join(self.state, "pr-sweep", "identity.json"))
+        for raw in ("tok-one", "one-dev", "tok-two", "two-dev"):
+            self.assertNotIn(raw, backoff)
+            self.assertNotIn(raw, ident)
+
+    def test_a_limit_on_the_no_account_entry_holds_the_named_account_too(self):
+        """The reverse spelling: the limit lands on the plain entry's own REST search (it cannot fold when its host
+        is not configured to search), and the named host on the same token stays quiet next pass."""
+        with open(os.path.join(self.state, "watch.json")) as f:
+            w = json.load(f)
+        w["prSweep"]["hosts"] = [{"kind": "github", "name": "gh-one", "account": "one-dev", "owners": ["acme-one"]}]
+        w["prSweep"]["tickets"] = [{"kind": "github"}]
+        with open(os.path.join(self.state, "watch.json"), "w") as f:
+            json.dump(w, f)
+        self.run_watch()  # clean: the host learns its identity
+        self.fake["mode"] = {"tok-one": "limit"}
+        self.write_fake()
+        self.run_watch()
+        self.fake["mode"] = {}
+        self.write_fake()
+        self.reset_log()
+        self.run_watch()
+        self.assertEqual(self.calls("tok-one"), [])
+
+
 class TestReasonVocabulary(unittest.TestCase):
     def test_full_output_classifies_the_secondary_limit(self):
         import fleet_watch as W
         self.assertEqual(W.sweep_reason("secondary rate limit, backing off until 16:20Z"), "secondary-rate-limit")
         self.assertEqual(W.sweep_reason("gh api -X: Server Error (HTTP 502)"), "http-502")
+
+    def test_a_spent_hourly_quota_is_not_called_secondary(self):
+        import fleet_pr_hosts as H
+        import fleet_watch as W
+        t = H.limit_text("2026-12-02T16:20:00Z", "primary")
+        self.assertEqual(t, "rate limit (hourly quota spent), backing off until 16:20Z")
+        self.assertEqual(W.sweep_reason(t), "rate-limited")
+        self.assertEqual(H.limit_text("2026-12-02T16:20:00Z"), "secondary rate limit, backing off until 16:20Z")
 
 
 if __name__ == "__main__":

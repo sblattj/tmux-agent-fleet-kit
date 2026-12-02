@@ -749,8 +749,11 @@ def _gh(args, token=None):
     r = _run(["gh"] + args, timeout=120, **({"env": dict(os.environ, GH_TOKEN=token)} if token else {}))
     if r.returncode != 0:
         full = "%s\n%s" % (r.stderr or "", r.stdout or "")
-        if _hosts().LIMIT_RE.search(full):  # issue #281: GitHub's long limit message puts its name at the head
-            raise RuntimeError("gh %s: secondary rate limit (wait before the next GitHub read)" % " ".join(args[:2]))
+        H = _hosts()
+        if H.LIMIT_RE.search(full):  # issue #281: GitHub's long limit message puts its name at the head
+            raise RuntimeError("gh %s: %s (wait before the next GitHub read)"
+                               % (" ".join(args[:2]), "secondary rate limit" if H.SECONDARY_RE.search(full)
+                                  else "rate limit"))
         raise RuntimeError("gh %s: %s" % (" ".join(args[:2]), (r.stderr.strip() or r.stdout.strip())[-300:]))
     return r.stdout
 

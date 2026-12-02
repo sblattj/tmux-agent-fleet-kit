@@ -221,6 +221,9 @@ def redact(text):
     return "(redacted: looked like a secret)" if is_secret(text) else text[:300]
 
 
+
+LIMIT_FYI_HOURS = 3  # issue #281: one rate-limit FYI per host per this many hours
+
 def sweep_reason(msg):
     """Issue #261: a short reason for one prSweep host error, from a FIXED vocabulary. The raw text can name a
     repo owner (`owner/repo#1: ...`), an account (`gh auth token --user NAME`) or echo a token, so none of it is
@@ -268,7 +271,8 @@ def sweep_lines(ps):
         out.append("pr-sweep host %s failed: %s (%d error%s)"
                    % (h["host"], ",".join(h["reasons"]), h["count"], "" if h["count"] == 1 else "s"))
     for b in ps.get("backoff") or []:  # issue #281: skipped, no call made: the account is in a rate-limit backoff
-        out.append("pr-sweep host %s backing off until %s (secondary-rate-limit)" % (b["host"], b["untilHM"]))
+        out.append("pr-sweep host %s backing off until %s (%s)" % (b["host"], b["untilHM"], b.get("reason")
+                                                                     or "secondary-rate-limit"))
     return out
 
 
@@ -963,16 +967,19 @@ class Engine:
             hosts = _load("fleet_pr_hosts")
             _send(desk, "\n".join(hosts.task_candidate(t) for t in new_t))
         # Issue #281: DECIDE gets the host and a fixed error class, never the host's raw text (it can carry an owner,
-        # an account or GitHub's whole terms-of-service paragraph). A rate limit says until when we back off, once
-        # per backoff; any other class once a day per host.
+        # an account or GitHub's whole terms-of-service paragraph). A rate limit says until when we back off, at most
+        # once per host per LIMIT_FYI_HOURS (a short Retry-After would otherwise be news every pass); any other class
+        # once a day per host.
         hosts_mod = _load("fleet_pr_hosts")
         lim = {}
         for x in r.get("limited") or []:
-            lim.setdefault(x["host"], x["until"])
-        for h, until in lim.items():
-            k = hashlib.sha256(("%s|limit|%s" % (h, until)).encode()).hexdigest()[:16]
-            if k not in errs:
-                _send(desk, "FYI WATCH: pr sweep host %s: %s" % (h, hosts_mod.limit_text(until)))
+            lim.setdefault(x["host"], x)
+        for h, x in lim.items():
+            k = hashlib.sha256(("%s|limit" % h).encode()).hexdigest()[:16]
+            last = parse_iso(errs.get(k))
+            if not last or now - last >= datetime.timedelta(hours=LIMIT_FYI_HOURS):
+                _send(desk, "FYI WATCH: pr sweep host %s: %s"
+                      % (h, hosts_mod.limit_text(x["until"], x.get("kind") or "secondary")))
                 errs[k] = iso(now)
         for h, m in r["errors"]:
             if h in lim:
@@ -998,7 +1005,9 @@ class Engine:
                              "tickets": len(new_t), "errors": len(r["errors"]), "file": r["file"], "at": iso(now),
                              "hosts": sum(1 for h in ps.get("hosts") or [] if isinstance(h, dict)),
                              "failedHosts": _failed_hosts(r["errors"]),
-                             "backoff": [{"host": re.sub(r"\s+", "-", str(b["host"])), "untilHM": hosts_mod.hhmm(b["until"])}
+                             "backoff": [{"host": re.sub(r"\s+", "-", str(b["host"])), "untilHM": hosts_mod.hhmm(b["until"]),
+                                          "reason": "secondary-rate-limit" if b.get("kind", "secondary") == "secondary"
+                                          else "rate-limited"}
                                          for b in r.get("backoff") or []]}
         for line in sweep_lines(result["prSweep"]):
             wlog(self.state, line, now)
