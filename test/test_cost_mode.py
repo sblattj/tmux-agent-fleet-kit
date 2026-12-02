@@ -111,7 +111,7 @@ class TestPreset(Base):
     """Requirement 1: the preset's values resolve with the mode on."""
 
     def test_preset_values_resolve_with_the_mode_on(self):
-        self.ok(self.fleet("cost-mode", "on"))
+        self.ok(self.fleet("cost-mode", "on", "all"))  # #267: the model part is asked for
         for r in ALL_ROLES:
             self.assertEqual(self.get("model", r), ("sonnet", "cost-mode"), r)
         for r in ("route", "decide", "watch", "learn", "browse"):
@@ -132,7 +132,7 @@ class TestPreset(Base):
         self.assertFalse(os.path.exists(self.roles))
 
     def test_env_on_without_state_applies_the_preset_and_leaves_auto_alone(self):
-        self.assertEqual(self.get("model", "route", extra={"FLEET_COST_MODE": "on"}), ("sonnet", "cost-mode"))
+        self.assertEqual(self.get("model", "route", extra={"FLEET_COST_MODE": "on", "FLEET_COST_MODE_PARTS": "all"}), ("sonnet", "cost-mode"))
         self.assertIsNone(self.auto_bytes())
         p = self.ok(self.fleet("cost-mode", "status", "--json", extra={"FLEET_COST_MODE": "on"}))
         j = json.loads(p.stdout)
@@ -159,7 +159,7 @@ class TestPreset(Base):
 
     def test_roles_toml_beats_the_preset_key_by_key(self):
         self.write_roles('[model]\nroute = "opus"\n\n[idle_park]\nauth = "off"\n\n[wake]\nlearn = "cron:30m"\n')
-        self.ok(self.fleet("cost-mode", "on"))
+        self.ok(self.fleet("cost-mode", "on", "all"))  # #267: the model part is asked for
         self.assertEqual(self.get("model", "route"), ("opus", "file"))
         self.assertEqual(self.get("model", "decide"), ("sonnet", "cost-mode"))
         self.assertEqual(self.get("idle_park", "auth"), ("off", "file"))
@@ -168,7 +168,7 @@ class TestPreset(Base):
         self.assertEqual(self.get("wake", "watch"), ("event", "cost-mode"))
 
     def test_worker_model_follows_goal_complexity(self):
-        self.ok(self.fleet("cost-mode", "on"))
+        self.ok(self.fleet("cost-mode", "on", "all"))  # #267: the model part is asked for
         self.assertEqual(self.get("model", "worker", "--goal", self.goal(3)), ("sonnet", "cost-mode"))
         self.assertEqual(self.get("model", "worker", "--goal", self.goal(4)), ("opus", "cost-mode"))
         self.assertEqual(self.get("model", "worker", "--goal", self.goal(9)), ("opus", "cost-mode"))
@@ -239,7 +239,7 @@ class TestReaders(Base):
 
     def setUp(self):
         Base.setUp(self)
-        self.ok(self.fleet("cost-mode", "on"))
+        self.ok(self.fleet("cost-mode", "on", "all"))
         self.assertFalse(os.path.exists(self.roles))
 
     def inproc(self, code):
@@ -428,7 +428,7 @@ class TestStatus(Base):
                      "AUTH": {"name": "AUTH", "role": "auth", "cli": "claude", "model": "opus", "status": "parked"},
                      "acme-x": {"name": "acme-x", "role": "worker", "cli": "codex", "model": None,
                                 "status": "live"}})
-        self.ok(self.fleet("cost-mode", "on", extra={"FLEET_NAME": "ROUTE"}))
+        self.ok(self.fleet("cost-mode", "on", "all", extra={"FLEET_NAME": "ROUTE"}))
         p = self.ok(self.fleet("cost-mode", "status"))
         out = p.stdout
         self.assertIn("cost mode: on (since 14:02 by ROUTE)", out)
@@ -559,7 +559,7 @@ class TestSpendGuard(Base):
         self.ok(self.fleet("cost-mode", "off"))
         self.ok(self.fleet("cost-mode", "on", extra={"FLEET_NAME": "ROUTE"}))
         p = self.ok(self.py(COST_PY, "ls-line"))
-        self.assertEqual(p.stdout, "cost mode: on (since 14:02 by ROUTE), spend 82% of cap\n")
+        self.assertEqual(p.stdout, "cost mode: on (since 14:02 by ROUTE), parts wake idle_park auto, spend 82% of cap\n")
         p = self.ok(self.py(COST_PY, "ls-line", extra={"FLEET_COST_MODE": "on"}))
         self.assertTrue(p.stdout.startswith("cost mode: on (FLEET_COST_MODE=on)"), p.stdout)
 
@@ -599,7 +599,7 @@ class TestCompat(Base):
 
     @unittest.skipUnless(os.path.exists(SYS_PY), "no /usr/bin/python3")
     def test_runs_on_system_python(self):
-        p = self.ok(self.py(COST_PY, "on", py=SYS_PY))
+        p = self.ok(self.py(COST_PY, "on", "all", py=SYS_PY))
         p = self.ok(self.py(ROLES_PY, "get", "model", "worker", "--goal", self.goal(7), "--source", py=SYS_PY))
         self.assertEqual(p.stdout, "opus\tcost-mode\n")
         p = self.ok(self.py(COST_PY, "status", "--json", py=SYS_PY))

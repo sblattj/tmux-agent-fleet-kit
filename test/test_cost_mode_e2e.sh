@@ -78,7 +78,7 @@ addlane() { # name role sid [extra-json]: a legacy row (no modelSource), model o
     '.[$n] = ({name:$n,cli:"claude",role:$r,mode:"prompt",status:"parked",pane:"%9999",session_id:$s,port:null,dir:$d,model:"opus",pid:null,at:"2026-01-01T00:00:00Z"} + $x)' \
     "$(R)" > "$(R).t" && mv "$(R).t" "$(R)"
 }
-mode_on() { printf '{"on": true, "since": "2026-11-30T10:00:00Z", "by": "test"}\n' > "$FLEET_STATE/cost-mode.json"; }
+mode_on() { printf '{"on": true, "since": "2026-11-30T10:00:00Z", "by": "test", "parts": ["model", "wake", "idle_park", "auto"]}\n' > "$FLEET_STATE/cost-mode.json"; }
 mode_off() { printf '{"on": false}\n' > "$FLEET_STATE/cost-mode.json"; }
 asst() { # input cache_read cache_creation
   printf '{"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"working on the widget"}],"usage":{"input_tokens":%s,"cache_read_input_tokens":%s,"cache_creation_input_tokens":%s,"output_tokens":300}}}' "$1" "$2" "$3"

@@ -31,7 +31,7 @@ fleet_watch_contract.source_cfg_with_me resolves it for WATCH, LEARN and the web
 
 Refresh schedule: `fleet watch run` (the scheduled loop) calls scheduled_refresh() before each poll. It refreshes
 when the list is missing or older than refreshHours, and never while WATCH auto is off (#142) or cost mode is on
-(#147): cost mode checked on its own, since FLEET_COST_MODE=on leaves auto alone. Tokens come from
+(#147) with its auto part (#267): checked on its own, since FLEET_COST_MODE=on leaves auto alone. Tokens come from
 `gh auth token --user LOGIN` on stdout and travel only in request headers, never in argv or the list.
 Clock: $FLEET_ACTIVE_NOW (ISO) overrides now, for tests. $FLEET_GH names the gh binary (default gh).
 """
@@ -413,7 +413,7 @@ def scheduled_refresh(state=None, run=None, http=None, at=None):
     if not fleet_auto.is_on("watch"):
         return False, "skipped: WATCH auto is off"
     try:
-        if fleet_cost_mode.is_on():
+        if fleet_cost_mode.auto_part_on():  # #267: the auto part, not the whole mode
             return False, "skipped: cost mode is on"
     except Exception:
         pass

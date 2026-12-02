@@ -91,7 +91,7 @@ addlane() { # name cli role sid pane [extra-json]
     '.[$n] = ({name:$n,cli:$c,role:$r,mode:"desk",pane:$p,session_id:(if $s=="" then null else $s end),port:null,dir:$d,model:"opus",pid:null,at:"2026-01-01T00:00:00Z"} + $x)' \
     "$R" > "$R.t" && mv "$R.t" "$R"
 }
-mode_on() { printf '{"on": true, "since": "2026-11-30T10:00:00Z", "by": "test"}\n' > "$FLEET_STATE/cost-mode.json"; }
+mode_on() { printf '{"on": true, "since": "2026-11-30T10:00:00Z", "by": "test", "parts": ["model", "wake", "idle_park", "auto"]}\n' > "$FLEET_STATE/cost-mode.json"; }
 mode_off() { printf '{"on": false}\n' > "$FLEET_STATE/cost-mode.json"; }
 tickw() { "$LC" tick --no-hooks 2>/dev/null | grep '^WARN desks down' || true; }
 plan() { "$LC" restore --dry-run --no-proof 2>&1; }

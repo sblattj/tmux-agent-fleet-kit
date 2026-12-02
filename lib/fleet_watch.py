@@ -1322,7 +1322,7 @@ def run_loop(eng, state, a, path=None):
                 print("fleet watch: suggested repos " + why)
             import fleet_cost_mode  # #166: settle an answered repo call; ask DECIDE when the suggestion moved
             try:
-                cost = fleet_cost_mode.is_on()
+                cost = fleet_cost_mode.auto_part_on()  # #267: the auto part of the mode
             except Exception:
                 cost = False
             rsaid = fleet_watch_repos.reconcile(state, getattr(eng, "cfg", None), may_ask=not cost)

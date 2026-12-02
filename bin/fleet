@@ -28,6 +28,7 @@
 #   fleet auto on|off|status [watch|learn|listen|all] [--for D]   WATCH/LEARN/LISTEN automated ticks (lib/fleet_auto.py, #142)
 #   fleet roles show|get|check|path                     the box's per-role settings, roles.toml (lib/fleet_roles.py, #143)
 #   fleet cost-mode on|off|status [--json]              cost saving preset over roles.toml + WATCH/LEARN auto (lib/fleet_cost_mode.py, #147)
+#                                                       on [PART...]: model wake idle_park auto | all; no PART keeps every model (#267)
 #   fleet desks status   each desk live/down + WATCH/LEARN auto (any role)
 #   fleet desks restart DESK [--timeout S] [--no-proof] [--wait] [--dry-run]
 #                                                       restart one desk on its own session, detached, once it is idle;

@@ -18,6 +18,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_ROSTER_LOCK_TIMEOUT | `30` | seconds a roster writer waits for the lock, then FAILs `could not lock ...` and writes nothing |
 | FLEET_GH | `gh` | the gh binary `fleet watch active` asks for identities and tokens (issue #149) |
 | FLEET_COST_MODE | empty | `on` or `off` beats `$FLEET_STATE/cost-mode.json` (issue #147) |
+| FLEET_COST_MODE_PARTS | empty | with `FLEET_COST_MODE=on`: the parts, a comma list of `model wake idle_park auto` or `all` (empty or invalid: `wake,idle_park,auto`; issue #267) |
 | FLEET_ROLES_FILE | `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/roles.toml` | the box's per-role settings (issue #143); a missing file means the kit defaults (tests point it at a nonexistent path) |
 | FLEET_STATUS_LABEL | empty | tmux format for the fleet session's `status-left`; overrides `$FLEET_STATE/status-label` (issue #44); empty means use the file, and with no file the kit sets no status option |
 | FLEET_UPDATE_TIMEOUT | `20` | seconds per network call of `fleet update` (git ls-remote / fetch, curl) |
@@ -77,7 +78,7 @@ log/fleet.log          one line per launch/exit/delivery
 wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [due tokens last woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
 register-renew.json    {"at": ISO, "rc": N} of the last roles.toml register_renew run; output in logs/register-renew.log
-cost-mode.json         {"on", "since", "by", "autoPrior"} of `fleet cost-mode` (issue #147); cost-spend.json caches the spend source 60 s
+cost-mode.json         {"on", "since", "by", "parts", "autoPrior"} of `fleet cost-mode` (issues #147, #267); cost-spend.json caches the spend source 60 s
 auto.json              {"watch"|"learn"|"listen": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
                        entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
 watch/suggested.json   {"at", "windowDays", "cap", "default", "accounts": {LOGIN: {"private", "restricted", "repos": [{"repo",
@@ -1066,17 +1067,24 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - No scheduler: the tick hooks run only when someone runs `fleet tick` (ROUTE, every few turns). `$FLEET_NOW`
   (epoch seconds) is the tick's clock, hooks included.
 
-### Cost mode (lib/fleet_cost_mode.py, issue #147)
-- `fleet cost-mode on | off | status [--json]` (also `python3 lib/fleet_cost_mode.py ... | is-on | ls-line | guard
-  [--yes]`). State `$FLEET_STATE/cost-mode.json` `{"on", "since", "by", "autoPrior": {"watch"|"learn": entry|null}}`;
-  `FLEET_COST_MODE=on|off` beats it (env on with no state: the preset applies, auto is untouched). Each flip appends a
-  `kind: cost-mode` row to decisions-log.jsonl. `on` twice keeps the first `autoPrior`.
-- Preset (`fleet_roles.COST_PRESET`, applied in `fleet_roles.explain`, the one choke point for `resolve`, `show`,
-  `idle_park_secs` and the tick hooks): model `sonnet` for route decide auth watch learn browse probe worker (Claude
+### Cost mode (lib/fleet_cost_mode.py, issues #147, #267)
+- `fleet cost-mode on [PART...] | off | status [--json]` (also `python3 lib/fleet_cost_mode.py ... | is-on | ls-line |
+  guard [--yes]`). PART: `model`, `wake`, `idle_park`, `auto` or `all` (aliases `idle-park`, `loops` = auto); no PART:
+  `fleet_roles.COST_DEFAULT_PARTS` = wake idle_park auto (model kept). An unknown part exits 2 and changes nothing.
+  State `$FLEET_STATE/cost-mode.json` `{"on", "since", "by", "parts": [...], "autoPrior": {"watch"|"learn"|"listen":
+  entry|null}}` (autoPrior only while `auto` is a part); a file with no valid `parts` (written before v0.56.0) reads as
+  the default set. `FLEET_COST_MODE=on|off` beats it, parts from `FLEET_COST_MODE_PARTS` (env on with no state: auto is
+  untouched). `fleet_roles.cost_mode()` returns `{"on", "source", "since", "by", "parts"}`; `fleet_roles.part_on(part)`
+  is the check. Each flip or part change appends a `kind: cost-mode` row (with `parts`) to decisions-log.jsonl. `on`
+  with the same parts changes nothing and keeps the first `autoPrior`; `on` with other parts replaces the set (adding
+  auto snapshots then turns it off, dropping it restores as `off` does). `status --json` adds `parts`; `keys` and
+  `lanes` cover only the parts that are on.
+- Preset (`fleet_roles.COST_PRESET`, applied per part in `fleet_roles.explain`, the one choke point for `resolve`, `show`,
+  `idle_park_secs` and the tick hooks; a setting applies only while its part is on): model `sonnet` for route decide auth watch learn browse probe worker (Claude
   only; a worker goal `complexity` >= `cost_worker_top_model_min_complexity` gets `opus`), wake `event` (auth
   `expiry`), idle_park `15m` for auth watch learn browse. Resolution: CLI flag > roles.toml > cost-mode > kit; source
   `cost-mode`.
-- Auto: `on` saves the watch and learn auto.json entries, then `fleet_auto.set_auto(desk, False, by="cost-mode")`.
+- Auto part: `on` saves the watch, learn and listen auto.json entries, then `fleet_auto.set_auto(desk, False, by="cost-mode")`.
   `off` calls `fleet_auto.restore_entry(desk, prior)` for each desk whose entry is still `by: cost-mode`; an entry
   changed by hand meanwhile is kept (`WATCH auto kept: ...`).
 - New roles.toml top-level keys: `cost_worker_top_model_min_complexity` (int 1..10, kit 4), `cost_fresh_context_tokens`
@@ -1100,7 +1108,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `cost_fresh_context_tokens` reopens `--fresh` from `$FLEET_STATE/handoff/NAME.md` (rewritten when older than the
   transcript): `reopen NAME fresh: context N tokens > cost mode threshold M (handoff PATH)`. A worker whose goal is
   active (transcript, else roster `goalState`) always resumes, since a fresh start would drop its goal.
-- `fleet ls` prints `cost mode: on (since HH:MM by NAME)[, spend P% of cap | , spend unknown]` after the lanes while on (`MM-DD HH:MM` when not today).
+- With any parts on: the spend guard, the launch's `CLAUDE_CODE_DISABLE_ARTIFACT=1` and the fresh reopen apply (`is-on`).
+  WATCH's scheduled suggested-repo refresh and its repo call skip only with the `auto` part (`auto_part_on()`).
+- `fleet ls` prints `cost mode: on (since HH:MM by NAME), parts P...[, spend P% of cap | , spend unknown]` after the lanes while on (`MM-DD HH:MM` when not today).
 
 ### Lifecycle (bin/fleet-lifecycle; bin/fleet dispatches `tick|park|reopen|cleanup` to it)
 - Roster additions: `status` (`live|parked|done|archived`, default live), `parkedAt`, `goalState`

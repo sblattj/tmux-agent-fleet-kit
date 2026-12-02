@@ -365,19 +365,30 @@ The kit has no scheduler: `wake` and `register_renew` run only when ROUTE runs `
 
 ## Cost mode (`fleet cost-mode`)
 
-One switch for a cheaper fleet (issue #147). `fleet cost-mode on` turns on a preset that sits under your roles.toml, so precedence is a CLI flag, then roles.toml, then the cost-mode preset, then the kit default. `fleet cost-mode off` takes it away again, and `fleet cost-mode status [--json]` shows what it changes. The mode never edits roles.toml; its state is `$FLEET_STATE/cost-mode.json`, and `FLEET_COST_MODE=on|off` in the environment beats that file.
+A cheaper fleet without giving up your models (issues #147, #267). `fleet cost-mode on` turns on a preset that sits under your roles.toml, so precedence is a CLI flag, then roles.toml, then the cost-mode preset, then the kit default. `fleet cost-mode off` takes it away again, and `fleet cost-mode status [--json]` shows what it changes. The mode never edits roles.toml; its state is `$FLEET_STATE/cost-mode.json`, and `FLEET_COST_MODE=on|off` in the environment beats that file.
 
-| With the mode on | What changes |
+The preset comes in parts, and you pick them. **No model changes unless you ask for the `model` part.**
+
+```
+fleet cost-mode on                   # wake, idle_park and auto: the loops and always-on items go quiet, every model stays
+fleet cost-mode on model             # only the cheaper models
+fleet cost-mode on all               # every part (model included): the full preset from before v0.56.0
+fleet cost-mode on auto idle_park    # just these; `on` again with another list replaces the set
+```
+
+Parts are `model`, `wake`, `idle_park` and `auto` (aliases `idle-park`, and `loops` for `auto`). Changing the set while on is safe: adding `auto` saves the current `fleet auto` state and turns it off, dropping it puts that state back. In the environment, `FLEET_COST_MODE=on` takes the default set and `FLEET_COST_MODE_PARTS=model,wake` (or `all`) picks others. A `cost-mode.json` written before v0.56.0 has no part list and reads as the default set, so a fleet that had the mode on keeps its models from then on.
+
+| Part, with the mode on | What changes |
 |---|---|
-| models | Claude desks, the probe and workers get `sonnet`. A worker whose goal file has `complexity` (1 to 10) at or above `cost_worker_top_model_min_complexity` (roles.toml, default 4) gets `opus`; a goal with no `complexity` gets sonnet and a launch note |
-| wake | `event` for ROUTE, DECIDE, WATCH, LEARN, BROWSE and LISTEN, `expiry` for AUTH |
-| idle_park | `15m` for AUTH, WATCH, LEARN, BROWSE and LISTEN (a parked desk comes back on a message) |
-| WATCH, LEARN and LISTEN auto | turned off through the `fleet auto` store, after saving how each was set |
-| artifacts | a Claude lane launches with `CLAUDE_CODE_DISABLE_ARTIFACT=1`; `--env CLAUDE_CODE_DISABLE_ARTIFACT=0` turns it back on for that lane |
-| long contexts | a plain `fleet reopen` of a Claude lane whose last context is over `cost_fresh_context_tokens` (default 120000) starts fresh from its handoff instead of resuming the whole transcript |
-| spend cap | with roles.toml `cost_cap` and `cost_source` (a command printing today's spend on line 1, then optional `<lane> N` lines, in whatever unit you track, e.g. tokens), status shows spend against the cap and the top 3 lanes; from 80% `fleet ls` and launches warn, and from 100% an explicit `fleet launch` or `fleet reopen` needs `--yes`. Messages, restore and desks up are never blocked, and a failing source reads as "spend unknown" |
+| `model` (only when asked) | Claude desks, the probe and workers get `sonnet`. A worker whose goal file has `complexity` (1 to 10) at or above `cost_worker_top_model_min_complexity` (roles.toml, default 4) gets `opus`; a goal with no `complexity` gets sonnet and a launch note |
+| `wake` | `event` for ROUTE, DECIDE, WATCH, LEARN, BROWSE and LISTEN, `expiry` for AUTH |
+| `idle_park` | `15m` for AUTH, WATCH, LEARN and BROWSE (a parked desk comes back on a message; LISTEN is never parked) |
+| `auto` | WATCH, LEARN and LISTEN automated ticks turned off through the `fleet auto` store, after saving how each was set; WATCH also skips its scheduled suggested-repo refresh and holds the repo call |
+| artifacts (any parts) | a Claude lane launches with `CLAUDE_CODE_DISABLE_ARTIFACT=1`; `--env CLAUDE_CODE_DISABLE_ARTIFACT=0` turns it back on for that lane |
+| long contexts (any parts) | a plain `fleet reopen` of a Claude lane whose last context is over `cost_fresh_context_tokens` (default 120000) starts fresh from its handoff instead of resuming the whole transcript |
+| spend cap (any parts) | with roles.toml `cost_cap` and `cost_source` (a command printing today's spend on line 1, then optional `<lane> N` lines, in whatever unit you track, e.g. tokens), status shows spend against the cap and the top 3 lanes; from 80% `fleet ls` and launches warn, and from 100% an explicit `fleet launch` or `fleet reopen` needs `--yes`. Messages, restore and desks up are never blocked, and a failing source reads as "spend unknown" |
 
-Off restores exactly what was there before: the preset layer goes away, and WATCH, LEARN and LISTEN auto get back their saved state (a `fleet auto off --for 2h` comes back with its original end time). If you changed `fleet auto` by hand while the mode was on, `off` keeps your change and says so. Running lanes keep their model both ways; the mode applies to new launches and reopens, and a lane launched with an explicit `--model` keeps it. A desk the preset parked stays parked by design after `off` until a message reopens it. `fleet ls` adds one `cost mode: on (...)` line while the mode is on, and status lists running lanes whose model differs from what the mode would pick. With the mode on, status warns about a `cron:D` wake between 5m and 15m (too frequent to save much, too slow to feel live).
+Off restores exactly what was there before: the preset layer goes away, and WATCH, LEARN and LISTEN auto get back their saved state (a `fleet auto off --for 2h` comes back with its original end time). If you changed `fleet auto` by hand while the mode was on, `off` keeps your change and says so. Running lanes keep their model both ways; the mode applies to new launches and reopens, and a lane launched with an explicit `--model` keeps it. A desk the preset parked stays parked by design after `off` until a message reopens it. `fleet ls` adds one `cost mode: on (..., parts ...)` line while the mode is on, and with the `model` part status lists running lanes whose model differs from what the mode would pick. With the mode on, status warns about a `cron:D` wake between 5m and 15m (too frequent to save much, too slow to feel live).
 
 ## Lifecycle
 
@@ -986,9 +997,9 @@ nothing is polled until you answer the call.
 A private account is watched like any other, but `show`, `status`, `init` and the loop's log print only its repo
 count. Its source reads it with `"account": "<login>"` and its own `cmd:gh auth token --user <login>` reference.
 The scheduled loop (`fleet watch run`) refreshes a missing list or one older than `refreshHours`, but never while
-WATCH auto is off or cost mode is on (#147, checked on its own since `FLEET_COST_MODE=on` leaves auto alone);
+WATCH auto is off or cost mode is on with its `auto` part (#147, #267; checked on its own since `FLEET_COST_MODE=on` leaves auto alone);
 `fleet watch active refresh` always runs. With nothing accepted, a sentinel source polls nothing (no error), and the
-old suggestion stays when a refresh fails. Cost mode also holds the repo call. Problem probes run only during an
+old suggestion stays when a refresh fails. Cost mode's `auto` part also holds the repo call. Problem probes run only during an
 active whosaid call (#166), and `fleet watch repos accepted` says when none of their repos are set. `init` seeds the whosaid cursor at the newest
 meeting, so the backlog is not routed to DECIDE.
 
