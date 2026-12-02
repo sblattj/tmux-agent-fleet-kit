@@ -407,11 +407,13 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
 - Codex, OpenCode, Kiro and agy lanes record through a `gh` shim (issue #232): every lane's launch script puts
   `lib/pr-shim` first on PATH. That `gh` runs the next `gh` on PATH (your own gh wrapper included, same args and env),
   passes stdout, stderr and the exit code through, and on a `gh pr create` that exits 0 records the PR URL with the
-  lane name and its roster session id. Every other command, a terminal stdout and a shell outside a lane get the real
-  gh untouched; a claude lane leaves the row to its hook, so each PR gets one row. A lane picks it up on its next
-  launch or reopen. Codex lanes launch with `-c allow_login_shell=false`, because a login shell rebuilds PATH on macOS
-  and would put the shim behind the real gh; `FLEET_CODEX_LOGIN_SHELL=1` keeps login shells, and `FLEET_PR_SHIM=0`
-  (at launch or in the lane) turns the shim off.
+  lane name and its roster session id. Every other command and a shell outside a lane get the real gh untouched; a
+  claude lane leaves the row to its hook, so each PR gets one row. A `gh pr create` from a terminal (a codex PTY
+  command) runs under `script(1)`, so gh still has its terminal, and is recorded too (issue #238). A lane picks it up
+  on its next launch or reopen. Codex lanes keep their login shell (`zsh -lc`): they get `ZDOTDIR=<kit>/lib/pr-shim/zdotdir`,
+  whose startup files run your own (from your `ZDOTDIR`, else `$HOME`) and then put the shim back in front, since
+  macOS path_helper and your `.zprofile` would put the real gh ahead of it. `FLEET_PR_SHIM=0` (at launch or in the
+  lane) turns the shim off.
 - The backfill covers every Claude Code session on the box, lane or not, from its `pr-link` transcript records. Claude
   Code writes one whenever a session links a PR, so a backfill row reads "linked by"; a hook row ranks above it.
 
