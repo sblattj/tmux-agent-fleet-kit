@@ -338,9 +338,23 @@ goal_path_of() { # condition text -> the goal JSON path fleet-goal condition nam
   printf '%s' "$1" | sed -n 's|^/goal Work the living goal file \(/[^ ]*\.json\)\. Read it.*|\1|p' | head -1
 }
 
-desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has no live pane, or FAIL with the hint
-  local d=$1 np=$2 dr=$3 a
-  if pane_alive "$(roster_get ROUTE pane)" && pane_alive "$(roster_get DECIDE pane)"; then return 0; fi
+desk_off() { # desk -> 0 when `fleet desks off` turned it off (issue #268, $FLEET_STATE/desks-off.json)
+  [ -s "$STATE/desks-off.json" ] && jq -e --arg d "$1" 'has($d)' "$STATE/desks-off.json" >/dev/null 2>&1
+}
+
+desks_ok() { # 0 when ROUTE and DECIDE each have a live pane or are off on purpose (issue #279: off is not missing)
+  local d
+  for d in ROUTE DECIDE; do pane_alive "$(roster_get "$d" pane)" || desk_off "$d" || return 1; done
+}
+
+desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has no live pane and is not off, or FAIL
+  local d=$1 np=$2 dr=$3 a k
+  for k in ROUTE DECIDE; do  # issue #279: an off desk is down on purpose; say so, and never run desks up for it
+    if desk_off "$k" && ! pane_alive "$(roster_get "$k" pane)"; then
+      echo "WARN $k is off (fleet desks off): the launch goes ahead and messages to $k queue in its inbox until fleet desks on $k" >&2
+    fi
+  done
+  if desks_ok; then return 0; fi
   a=(desks up --dir "$d"); [ "$np" = 0 ] || a+=(--no-proof)
   if [ "$dr" = 1 ]; then printf 'would run: fleet'; printf ' %q' "${a[@]}"; printf '  (no live ROUTE or DECIDE)\n'; return 0; fi
   echo "no live ROUTE or DECIDE: bringing the desks up first (fleet desks up)"
@@ -349,8 +363,7 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
   if "$BINDIR/fleet" "${a[@]}" 2>&1 | tee "$o" >&2; then rc=0; else rc=1; fi
   why=$(grep '^FAIL ' "$o" 2>/dev/null | tail -1 | cut -c1-300 || true); rm -f "$o"
   [ "$rc" = 0 ] || die "no desks: fleet desks up failed${why:+ ($why)}, so no lane launched; run fleet desks up (--cli C), or pass --no-desks"
-  pane_alive "$(roster_get ROUTE pane)" && pane_alive "$(roster_get DECIDE pane)" \
-    || die "no desks: ROUTE or DECIDE still has no live pane after fleet desks up; run fleet desks up, or pass --no-desks"
+  desks_ok || die "no desks: ROUTE or DECIDE still has no live pane after fleet desks up; run fleet desks up, or pass --no-desks"
 }
 
 # ---------------------------------------------------------------- launch

@@ -177,9 +177,12 @@ def _desks_off():
 
 def _cron_wakes(lanes, settings, now, wake, emit):
     frm = os.environ.get("FLEET_NAME") or "fleet-tick"
+    off = _desks_off()
     for f in lanes:
         role = f.get("role")
         if f.get("status") != "live" or not f.get("paneAlive") or role not in DESK_ROLES:
+            continue
+        if str(f.get("name") or "").upper() in off:  # issue #279: an off desk gets no wake, even with a live pane
             continue
         v, src = fleet_roles.resolve("wake", role, settings=settings)
         if not (isinstance(v, str) and v.startswith("cron:")):
@@ -206,9 +209,10 @@ def _cron_wakes(lanes, settings, now, wake, emit):
 def _expiry_wake(lanes, settings, now, wake, emit):
     # a live AUTH first; else a parked one, which the mesh send reopens (deliver -> reopen --for-message). A stopped
     # AUTH (live row, pane gone) is left alone, as the cron wakes leave it.
-    auth = ([f for f in lanes if f.get("role") == "auth" and f.get("status") == "live" and f.get("paneAlive")]
-            + [f for f in lanes if f.get("role") == "auth" and f.get("status") == "parked"
-               and str(f.get("name") or "").upper() not in _desks_off()])  # issue #268: an off AUTH stays off
+    off = _desks_off()  # issue #268/#279: an off AUTH stays off, parked or with a live pane
+    auth = [f for f in lanes if f.get("role") == "auth" and str(f.get("name") or "").upper() not in off]
+    auth = ([f for f in auth if f.get("status") == "live" and f.get("paneAlive")]
+            + [f for f in auth if f.get("status") == "parked"])
     if not auth:
         return
     v, src = fleet_roles.resolve("wake", "auth", settings=settings)

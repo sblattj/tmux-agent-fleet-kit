@@ -8,7 +8,8 @@
 #                        and WATCH/LEARN/LISTEN `auto: on|off (...)`
 #                        (issue #142, `fleet auto`). Read-only, so any lane may run it.
 #   fleet desks off DESK [--why TEXT] [--yes] [--no-compact]   turn one desk off until `fleet desks on DESK` (#268):
-#                        it is parked and stays down through desks up, restore, tick and messages (lib/fleet_desks_off.py)
+#                        it is parked (without the /compact when the desk is busy, #279) and stays down through desks up
+#                        (--reopen too), restore, tick wakes and messages; launches go on without it (lib/fleet_desks_off.py)
 #   fleet desks on DESK [--no-proof]   bring an off desk back on its own session; off-list [--json] lists them
 #   fleet desks restart DESK [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]
 #                        restart one desk on its own session once it is idle, from a detached fleet-bg window; a desk
@@ -195,6 +196,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
+# issue #279: --reopen never brings back a desk fleet desks off turned off (as fleet reopen refuses it); desks on
+# clears the record before it reopens, so it is not refused here
+[ -z "$reopen" ] || ! desk_off "$reopen" || die "$reopen is off (fleet desks off): fleet desks on $reopen brings it back"
 [ -z "$rprompt" ] || { [ "$resume" = 1 ] && [ -n "$reopen" ]; } || die "--resume-prompt needs --resume and --reopen D (it goes to D's resume only)"
 [ -z "$rprompt" ] || [ -s "$rprompt" ] || die "--resume-prompt $rprompt: no such file, or empty"
 command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"

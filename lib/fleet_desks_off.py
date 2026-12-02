@@ -8,13 +8,18 @@
   python3 lib/fleet_desks_off.py describe DESK               `off since HH:MM (by X): ...`, exit 1 when not off
 
 DESK is one of ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX (any case). ROUTE and DECIDE are the switchboard
-(ROUTE runs the tick, DECIDE is where answers are typed), so turning either off needs --yes. Only ROUTE or the human
-may flip a desk (bin/fleet role guard).
+(ROUTE runs the tick, DECIDE is where answers are typed), so turning either off needs --yes, and --yes prints a WARN
+line: launches continue and messages to the desk queue (issue #279). Only ROUTE or the human may flip a desk (bin/fleet
+role guard). `off` parks with a /compact first; a desk that is not idle for it (typed text in its input box) or whose
+compact is not confirmed within FLEET_DESKS_OFF_COMPACT_WAIT seconds (default 120) is parked without the compact, with
+a WARN line saying so (issue #279). Any other park refusal leaves the desk on.
 
 While a desk is off: `fleet desks up` (any flags, --resume too) leaves it down with `<D> off (fleet desks off): fleet
 desks on <D> brings it back`; `fleet desks status` says `off since HH:MM`; `fleet tick` leaves it out of `WARN desks
-down`; the restore plan skips it; `fleet reopen <D>` refuses it and names `fleet desks on`; and a message to it is
-written to its inbox and queued, with no reopen and no wake (lib/fleet_mesh.py deliver).
+down` and sends it no cron or expiry wake (#279); the restore plan skips it; `fleet reopen <D>` and `fleet desks up
+--reopen <D>` (#279) refuse it and name `fleet desks on`; `fleet launch` treats an off ROUTE or DECIDE as down on
+purpose, not missing, and goes ahead with a WARN (#279); and a message to it is written to its inbox and queued, with
+no reopen and no wake (lib/fleet_mesh.py deliver).
 
 State: $FLEET_STATE/desks-off.json {"WATCH": {"since", "by", "why"}}, written before the desk goes down. A missing or
 unreadable file means every desk is on. Every flip appends {"kind": "desks-off", "at", "by", "desk", "on", "why",
@@ -31,6 +36,25 @@ ROOT = os.path.dirname(HERE)
 DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX")
 SWITCHBOARD = ("ROUTE", "DECIDE")
 RUN_TIMEOUT = 600
+COMPACT_WAIT = 120  # seconds `off` waits for a desk's /compact before it parks without one (FLEET_DESKS_OFF_COMPACT_WAIT)
+# every compact refusal in bin/fleet-lifecycle cmd_park (unreadable transcript, busy input box, compact not confirmed)
+# names the no-compact park; other refusals (no CLI binary, a pr-loop lane) do not, and are never retried
+COMPACT_REFUSAL = "--no-compact parks without"
+
+
+def compact_wait():
+    try:
+        v = int(os.environ.get("FLEET_DESKS_OFF_COMPACT_WAIT") or COMPACT_WAIT)
+    except ValueError:
+        v = COMPACT_WAIT
+    return max(1, min(v, RUN_TIMEOUT - 60))
+
+
+def _compact_why(out):
+    for ln in out.splitlines():
+        if COMPACT_REFUSAL in ln:
+            return ln.strip()[5:].split(";")[0].strip()[:200] if ln.startswith("FAIL ") else ln.split(";")[0].strip()[:200]
+    return "compact refused"
 
 
 def state_dir():
@@ -153,9 +177,20 @@ def off(desk, why=None, yes=False, compact=True, by=None):
     cur[d] = {"since": at, "by": by, "why": why or None}
     write(cur)  # first, so nothing (desks up, a message, tick) brings it back while it goes down
     lines = []
+    if d in SWITCHBOARD:  # issue #279: --yes got past the refusal; say what still works without this desk
+        lines.append("WARN %s off by --yes: lane launches continue (the launch guard does not bring %s back) and "
+                     "messages to %s queue in its inbox until fleet desks on %s" % (d, d, d, d))
     row = _roster().get(d)
     if isinstance(row, dict) and row.get("status") not in ("parked", "archived"):
-        rc, out = _fleet(["park", d] + ([] if compact else ["--no-compact"]))
+        if compact:  # bound the compact, so a busy or slow desk falls back below instead of hitting RUN_TIMEOUT
+            rc, out = _fleet(["park", d], {"FLEET_COMPACT_WAIT": str(compact_wait())})
+            if rc != 0 and COMPACT_REFUSAL in out:  # issue #279: busy input box, or no compact record in time
+                lines += [ln for ln in out.splitlines() if ln.strip() and not ln.startswith("FAIL ")]
+                lines.append("WARN %s was not idle for /compact (%s); parking it without the compact" % (
+                    d, _compact_why(out)))
+                rc, out = _fleet(["park", d, "--no-compact"])
+        else:
+            rc, out = _fleet(["park", d, "--no-compact"])
         if rc != 0:
             cur = read()
             cur.pop(d, None)

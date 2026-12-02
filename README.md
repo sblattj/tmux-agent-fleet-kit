@@ -400,7 +400,7 @@ fleet desks on WATCH                          # back in its own window on its ow
 fleet desks off-list                          # which desks are off
 ```
 
-An off desk is not just parked: a message to it is written to its inbox and queued, with no reopen, and `fleet reopen` refuses it and names `fleet desks on`. `fleet desks status` shows `off since HH:MM`. ROUTE and DECIDE need `--yes`.
+An off desk is not just parked: a message to it is written to its inbox and queued, with no reopen, and `fleet reopen` and `fleet desks up --reopen` refuse it and name `fleet desks on`. `fleet tick` sends it no `cron:` or `expiry` wake. `fleet desks status` shows `off since HH:MM`. ROUTE and DECIDE need `--yes`, which prints a WARN line: with ROUTE or DECIDE off, `fleet launch` still goes ahead (it warns that the desk is off and its messages queue, and runs `fleet desks up` only for a desk whose pane died, never for an off one). `off` compacts the desk first; when the desk is busy (text in its input box) or the compact is not confirmed within `FLEET_DESKS_OFF_COMPACT_WAIT` seconds (default 120), it parks it without the compact and says so. (#279)
 
 Night mode (issue #269) uses that switch for the quiet hours, and never changes a model:
 
