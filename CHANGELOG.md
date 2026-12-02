@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.54.1 (2026-12-02)
+
+### Fixed
+
+- A stale mkdir roster lock is now taken over by exactly one writer, even when several writers arrive together right after its holder crashed. The takeover used to judge the owner pid dead and only then rename `roster.lock.d` away. A second waiter could rename away the fresh lock the first one had just taken, and while it was gone a third waiter's `mkdir` won. That left two holders, and one roster row could still be lost. Now nobody but the holder's own unlock renames or removes the lock dir. The owner pid is installed with one exclusive hard link of a complete temp file. A taker renames the dead owner's `pid` file to a claim (only one renamer wins), checks it is the pid it judged dead, and links its own. A pid-less lock is taken by the same exclusive link after its 5 s grace. `lib/fleet_roster.py` does the same. `test/test_roster_lock_takeover.sh` leaves a dead-owner (or pid-less) lock, starts 3 bash writers and 1 Python writer at a gate, and checks rows plus an overlap probe on roster.json writes. Its forced rounds lost a row and showed two holders in every round on main, on macOS (bash 3.2) and Linux (bash 5). With the fix it passes 12 of 12 runs on Linux and every run on macOS. The flock path (Linux default) is unchanged. No desk needs a restart: every roster writer is a one-shot command. (#237)
+
 ## v0.54.0 (2026-12-02)
 
 ### Changed
