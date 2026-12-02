@@ -177,8 +177,11 @@ add_item(*, kind, origin, quote, source, title="", what="", why="", status="conf
 #                       keep=True records an auto row in adds.jsonl (the CLI add and DECIDE set it; sync never does)
 # DECIDE "learn this":  add_item(kind="decision", origin="fleet", quote=<human's verbatim words>,
 #                                source={"type": "decide-learn-this", "ref": "Q12"}, by="decide")
-# WATCH LEARN-ITEM:     add_learn_item(event) -> dict | None     (event = a watch/events.jsonl row; origin outside;
-#                       dedupes on event eid; quote = event's quote field; returns None for a dupe)
+# WATCH LEARN-ITEM:     add_learn_item(event, res=None) -> dict | None     (event = a watch/events.jsonl row; origin
+#                       outside; dedupes on event eid; quote = event's quote field; returns None for a dupe; a bare
+#                       git event, git_event_noise(): create/delete of a branch or tag, or a push with no commit
+#                       message, returns None and is counted in res["skipped"] under git-create, git-delete or
+#                       git-bare-push (issue #282))
 # ROUTE "done" copy:    add_item(kind="done", origin="fleet", quote=<done line>, source={"type": "route-done",
 #                                "ref": <lane>}, by="route", keep=True)   (kept by rebuild() through adds.jsonl)
 # Sources (Q702):       sync() also polls sources.json (else watch.json) through WATCH's adapter registry and adds

@@ -1551,7 +1551,37 @@ def _min_score():
     return 1
 
 
-def add_learn_item(event, now=None, by="watch"):
+# Bare git events (issue #282): a branch or tag created or deleted, and a push with no commit message (the github
+# adapter's fallback quote "pushed <sha12> to <branch>", lib/watch_sources/github.py map_event) say nothing that
+# was decided, so they never become rows. A push that carries a commit message goes through as before.
+GIT_REF_TYPES = {"create.branch": "git-create", "create.tag": "git-create",
+                 "delete.branch": "git-delete", "delete.tag": "git-delete"}
+_BARE_PUSH_RE = re.compile(r"^pushed [0-9a-f]{0,40} to \S*$")
+_BARE_REF_RE = re.compile(r"^(create|delete) (branch|tag) \S+$")
+GIT_SKIP_LABELS = (("git-create", "create"), ("git-delete", "delete"), ("git-bare-push", "bare push"))
+
+
+def git_event_noise(event=None, quote=None):
+    """The skip label for a bare git event, else None. An event is judged by its type (and, for a push, by its quote
+    being the adapter's own fallback); a bare quote (fleet learn add) by its shape alone."""
+    if isinstance(event, dict):
+        t = str(event.get("type") or "")
+        if t in GIT_REF_TYPES:
+            return GIT_REF_TYPES[t]
+        if t == "push":
+            f = event.get("fields") if isinstance(event.get("fields"), dict) else {}
+            q = str(event.get("quote") or "").strip()
+            fallback = "pushed %s to %s" % (str(f.get("head") or "")[:12], f.get("branch") or "")
+            return "git-bare-push" if q == fallback or _BARE_PUSH_RE.match(q) else None
+        return None
+    q = " ".join(str(quote or "").split())
+    m = _BARE_REF_RE.match(q)
+    if m:
+        return "git-" + m.group(1)
+    return "git-bare-push" if _BARE_PUSH_RE.match(q) else None
+
+
+def add_learn_item(event, now=None, by="watch", res=None):
     """One WATCH event (a watch/events.jsonl row, or an event LEARN polled itself through the same adapters) -> an
     outside ledger row, keyed (watch, eid) either way. None for a dupe or an empty quote. A call decision (whosaid)
     is heard, not confirmed, and is skipped when a live row already has the same words (the decisions log may have
@@ -1563,6 +1593,11 @@ def add_learn_item(event, now=None, by="watch"):
     if ("watch", str(event["eid"])) in _by_source():
         return None
     t = str(event.get("type") or "")
+    noise = git_event_noise(event)
+    if noise:
+        if res is not None:  # a fixed label and the eid only: the ref and quote name branches, kept out of the log
+            _skip(res, noise, str(event["eid"]), "bare git event: %s" % t)
+        return None
     call = event.get("sourceKind") == "whosaid"
     if call and not fleet_call_lines.is_decision(event.get("quote")):
         return None  # filler or personal talk (lib/fleet_call_lines.py); events written before the fix stay out too
@@ -1612,7 +1647,7 @@ def _sync_sources(res, now, source_events=None):
     have = sourced_records()
     for ev in events:
         eid = str(ev.get("eid")) if isinstance(ev, dict) else ""
-        row = add_learn_item(ev, now=_parse_ts(at_of.get(eid) or "") or now, by="source")
+        row = add_learn_item(ev, now=_parse_ts(at_of.get(eid) or "") or now, by="source", res=res)
         if row:
             res["added"].append(row["lid"])
             if at_of and eid in extra:
@@ -1649,7 +1684,7 @@ def _sync_watch(res, now):
         # Event.is_learn_item(minScore) in lib/fleet_watch_contract.py: a routed kind and score >= minScore
         if ev.get("kind") not in ROUTED_KINDS or not isinstance(ev.get("score"), (int, float)) or ev["score"] < ms:
             continue
-        row = add_learn_item(ev, now=now)
+        row = add_learn_item(ev, now=now, res=res)
         if row:
             res["added"].append(row["lid"])
     cur["watch-events"] = len(lines)
@@ -2995,6 +3030,9 @@ def main(argv=None):
             cand = {"kind": args.kind, "quote": args.quote, "title": args.title, "source": src,
                     "topic": args.topic, "by": "manual"}
             verdict, why = teachable(cand) if args.quote.strip() else ("teach", "")
+            noise = git_event_noise(quote=args.quote)
+            if noise and verdict != "skip":
+                verdict, why = "skip", "bare git event: %s" % noise
             if verdict == "skip" and not (args.teach or args.manual):
                 print("SKIP %s (%s): not added; pass --teach, a question --title, or 'learn: teach' in the quote"
                       % (args.source, why))
@@ -3143,6 +3181,9 @@ def main(argv=None):
                 if sk or res.get("folded"):
                     print("skipped: plumbing %d, answerless %d; folded %d bare answer(s) into their full rows" % (
                         len(sk.get("plumbing") or []), len(sk.get("answerless") or []), len(res.get("folded") or [])))
+                git = [(lab, len(sk.get(k) or [])) for k, lab in GIT_SKIP_LABELS]
+                if any(n for _, n in git):
+                    print("skipped git events: %s" % ", ".join("%s %d" % (lab, n) for lab, n in git))
                 srcs = res.get("sources") or {}
                 if srcs.get("error"):
                     print("sources: FAIL %s" % srcs["error"])
