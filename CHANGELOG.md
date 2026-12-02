@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.58.3 (2026-12-02)
+
+### Fixed
+
+- `fleet learn sync` no longer turns bare GitHub git events into ledger rows. A polled or WATCH-handed event of type `create.branch`, `create.tag`, `delete.branch` or `delete.tag`, or a `push` whose quote is only the adapter's fallback `pushed <sha12> to <branch>` (no commit message), is skipped at the source in `add_learn_item`. The skip is counted under `git-create`, `git-delete` or `git-bare-push` in `--json` `skipped`, and the text summary prints `skipped git events: create N, delete N, bare push N`. A push that carries a commit message is handled as before. `fleet learn add` skips the same quote shapes unless `--teach` or `--manual`. A rebuild replays kept events through the same gate. `test/test_learn_git_events.py` drives the real github `map_event` through `fleet learn sync` in a temp `FLEET_STATE` (5 tests, 4 red on v0.58.2). (#282)
+
 ## v0.58.2 (2026-12-02)
 
 ### Fixed
