@@ -15,6 +15,8 @@ $FLEET_STATE/learn/
   proof.json      derived cache per lid; rebuildable from reviews.jsonl + ledger + cards (rebuild_proof())
   manual.jsonl    append-only record of the human's manual card requests {at, skey, stack: manual|auto|dropped, row};
                   kept by rebuild (Q78), which re-marks the rows the sources bring back and re-adds the others
+  drops.jsonl     append-only tombstones of `drop` {at, skey, lid, reason}, never the quote; kept by rebuild, which
+                  drops again every row the sources bring back under a tombstoned skey (a drop survives a rebuild)
   cursors.json    sync cursors {"watch-events": <lines read>, "goals": {lane: "achieved"}}; decisions-log.jsonl is
                   re-read whole each sync (small; idempotent by source ref, so the latest answer per id wins)
   learn.json      optional config {"scheduler": "fsrs"|"fixed" (default fsrs), "cardFormats": [...], "learn": {"minScore": 1}, "fsrs": {...}}
@@ -150,13 +152,17 @@ add_item(*, kind, origin, quote, source, title="", what="", why="", status="conf
 # ROUTE "done" copy:    add_item(kind="done", origin="fleet", quote=<done line>, source={"type": "route-done",
 #                                "ref": <lane>}, by="route")   (not kept by rebuild(); done lines come from goal files)
 # Sources (Q702):       sync() also polls sources.json (else watch.json) through WATCH's adapter registry and adds
-#                       each event with add_learn_item(event, by="source"); whosaid call decisions are heard
+#                       each event with add_learn_item(event, by="source"); whosaid call decisions are heard.
+#                       A call line (whosaid or decided-on-call) is kept only when it names a subject and a choice;
+#                       filler ("So let's do this.") and personal, health or family talk are skipped by a fixed
+#                       label, never logged as text (lib/fleet_call_lines.py)
 # Teach first:          mark_seen(lids, via) (human only) starts the 24 h clock; due() lists only seen rows' cards
 # Rebuild (Q703 b):      rebuild() regenerates ledger, cards, entities, proof, cursors from the sources; keeps only
-#                       reviews.jsonl and seen.jsonl, which re-attach by source key (skey) and card key (ckey)
+#                       reviews.jsonl, seen.jsonl, manual.jsonl and drops.jsonl; reviews and seen re-attach by
+#                       source key (skey) and card key (ckey), drops.jsonl drops the returning rows again
 confirm(lid, *, source, quote, by="manual") -> dict   # heard -> confirmed
 supersede(lid, *, quote, source, by="sync") -> dict   # new row, old one status superseded
-drop(lid, *, reason) -> dict     # a manual row's drop is recorded in manual.jsonl, so a rebuild does not bring it back
+drop(lid, *, reason) -> dict     # every drop writes a drops.jsonl tombstone, so a rebuild does not bring the row back
 set_stack(lids, stack, now=None) -> list   # auto|manual, a new row version per changed lid + a manual.jsonl record;
                                 # LEARN or the human. add_item(..., stack="manual") makes a manual row directly
 stack_of(row) -> "auto"|"manual"

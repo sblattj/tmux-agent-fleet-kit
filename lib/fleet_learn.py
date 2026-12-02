@@ -81,6 +81,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import fleet_mesh as mesh  # noqa: E402
 import fleet_auto  # noqa: E402
+import fleet_call_lines  # noqa: E402
 
 ORIGINS = ("fleet", "outside")
 KINDS = ("decision", "change", "closed", "doc", "done")  # Q694: "done" was "lesson" (a goal done line), no compat
@@ -416,12 +417,40 @@ def supersede(lid, quote, source, by="sync", now=None):
     return new
 
 
+def _drop_record(r, reason, at):
+    """A drops.jsonl tombstone: the row's source key and the reason, never its quote (skey holds only a hash)."""
+    return {"at": at, "skey": skey(r), "lid": r.get("lid"), "reason": reason}
+
+
+def drop_records():
+    """skey -> the latest drops.jsonl tombstone for it."""
+    return {d["skey"]: d for d in mesh._parse_lines(_p("drops.jsonl")) if isinstance(d, dict) and d.get("skey")}
+
+
+def _replay_drops(now):
+    """rebuild: drop again every row the sources brought back whose source key has a tombstone (issue: a rebuild
+    must not undo `fleet learn drop`). -> the lids dropped again."""
+    out = []
+    km = _key_map(include_retired=False)
+    latest = {r["lid"]: r for r in items()}
+    for k, d in sorted(drop_records().items(), key=lambda kv: kv[1].get("at") or ""):
+        r = latest.get(km.get(k))
+        if not r:
+            continue
+        _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="dropped", dropReason=d.get("reason") or "dropped",
+                                     by="rebuild"))
+        _retire_cards(r["lid"])
+        out.append(r["lid"])
+    return out
+
+
 def drop(lid, reason, now=None):
     r = item(lid)
     _need(reason, "reason")
     if r.get("status") not in LIVE:
         raise Refused("%s is already %s" % (lid, r.get("status")))
     row = _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="dropped", dropReason=reason, by="manual"))
+    _append("drops.jsonl", _drop_record(r, reason, row["at"]))
     if stack_of(r) == "manual":
         _append("manual.jsonl", _manual_record(r, "dropped", row["at"]))
     _retire_cards(lid)
@@ -1003,6 +1032,10 @@ def _sync_decisions(res, now):
         if not answer_bearing(r["verbatim"]):
             _skip(res, "answerless", ref, "bare heard line")
             continue
+        why = fleet_call_lines.verdict(r["verbatim"])
+        if why:  # a fixed label and the ref only: the call line itself goes into no log
+            _skip(res, why, ref, "call line: %s" % why)
+            continue
         if relevance(r["verbatim"])[0] == "skip":
             _skip(res, "plumbing", ref, relevance(r["verbatim"])[1])
             continue
@@ -1040,6 +1073,8 @@ def add_learn_item(event, now=None, by="watch"):
         return None
     t = str(event.get("type") or "")
     call = event.get("sourceKind") == "whosaid"
+    if call and not fleet_call_lines.is_decision(event.get("quote")):
+        return None  # filler or personal talk (lib/fleet_call_lines.py); events written before the fix stay out too
     if call:
         q = _norm(event.get("quote"))
         if any(_norm(r.get("quote")) == q for r in items()):
@@ -1254,6 +1289,10 @@ def teachable(r):
         return "teach", "manual"
     if _curated(r):
         return "teach", "curated"
+    if s.get("kind") == "decided-on-call" or s.get("sourceKind") == "whosaid":
+        why = fleet_call_lines.verdict(r.get("quote"))
+        if why:
+            return "skip", "call line: %s" % why
     if s.get("type") not in FILTERED_SOURCES:
         return "teach", "unfiltered source"
     if s.get("kind") == "decided-on-call":
@@ -1812,13 +1851,15 @@ def children(eid):
 # ---------------------------------------------------------------- rebuild from sources (Q694)
 
 DERIVED_FILES = ("ledger.jsonl", "cards.jsonl", "entities.jsonl", "proof.json", "cursors.json")
-KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl")  # Q703 (b) the human's results; Q78 their manual cards
+KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl", "drops.jsonl")  # Q703 (b) the human's results; Q78 their
+# manual cards; drops.jsonl the tombstones of `fleet learn drop`, so a rebuild does not bring a dropped row back
 
 
 def rebuild(now=None, source_events=None):
     """Regenerate every derived LEARN file from the sources: the decisions log, WATCH events, achieved goal files
     and the configured sources (sources.json, Q702). Keeps only the human's own results (reviews.jsonl,
-    seen.jsonl, Q703 b), which re-attach by source key, and the human's manual cards (manual.jsonl, Q78): manual rows
+    seen.jsonl, Q703 b), which re-attach by source key, the drop tombstones (drops.jsonl: a dropped row the sources
+    bring back is dropped again), and the human's manual cards (manual.jsonl, Q78): manual rows
     the sources bring back are re-marked manual, the others are re-added from the record; card schedules are restored by replaying the reviews through
     the scheduler. Sources are polled into memory first, so a failing source aborts with the old state intact. The
     old derived files move to learn/rebuild-prev/. LEARN or the human only."""
@@ -1829,6 +1870,10 @@ def rebuild(now=None, source_events=None):
     sched_fn = scheduler()
     prev = os.path.join(learn_dir(), "rebuild-prev")
     with _Lock():
+        have = drop_records()  # drops made before drops.jsonl existed: tombstone them from the old ledger first
+        for r in items(status="dropped"):
+            if r.get("status") == "dropped" and skey(r) not in have:
+                _append("drops.jsonl", _drop_record(r, r.get("dropReason") or "dropped", r.get("at")))
         os.makedirs(_guard(prev), exist_ok=True)
         for f in DERIVED_FILES:
             if os.path.exists(_p(f)):
@@ -1841,6 +1886,7 @@ def rebuild(now=None, source_events=None):
         if k in sres:
             res[k] = sres[k]
     res["manual"] = _replay_manual(now)
+    res["redropped"] = _replay_drops(now)
     make_cards(now)
     orphan_reviews = 0
     with _Lock():
