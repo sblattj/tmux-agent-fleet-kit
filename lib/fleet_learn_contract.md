@@ -27,7 +27,7 @@ $FLEET_STATE/learn/
                   add_learn_item, after fleet_learn_sources.recheck: a source no longer configured or a WATCH drop
                   filter that now matches keeps it out. A feed serves a bounded window (the github events API: 300
                   events) and a full poll starts from empty cursors, so without it a rebuild lost them (issue #243)
-  edits.jsonl     append-only record of curate (what, why, partOf), bump (priority, priorityUntil) and hand confirm
+  edits.jsonl     append-only record of curate (what, why, partOf, title), bump (priority, priorityUntil) and hand confirm
                   (confirmedBy, by) {at, skey, op, ...}; kept by rebuild, which re-applies them oldest first to the
                   live row with that skey after the drops, so the latest wins and a dropped row stays as it is
                   (issue #243). keep-adds backfills it and sourced.jsonl too
@@ -200,7 +200,14 @@ set_stack(lids, stack, now=None) -> list   # auto|manual, a new row version per 
 stack_of(row) -> "auto"|"manual"
 serve_order(rows=None, now=None) -> key fn  # the two-stack sort key lessons and due() use; priority first in a stack
 bump(lid, priority, until=None, now=None) -> dict   # LEARN or the human; a new row version with priority/priorityUntil;
-#                       kept by rebuild (edits.jsonl), like curate(lid, what=None, why=None, part_of=None)
+#                       kept by rebuild (edits.jsonl), like curate(lid, what=None, why=None, part_of=None, title=None)
+#                       (title: the card prompt, whitespace-folded, never empty; the quote, skey and lid stay, #253)
+# decision_title(question, lane=None) -> str   a decisions-log row's title from the call's first paragraph (#253):
+#                       a generic "?" sentence led by its subject sentence, a "label:" kept, else the subject asked
+#                       about; <= TITLE_MAX chars, never the lane's name, "" only for an empty question
+# picked_option(did, verbatim, calls) -> "a: text"|""   the option a letter answer picked (stored options, else the
+#                       question's inline "(a, rec) ..." ones); recall_answer(r, calls) appends it to a recall card's
+#                       answer as "  [picked a: text]"; the row's quote is never changed (#253)
 priority_of(row, now=None) -> int   # the effective priority (0 after priorityUntil)
 examples(topic=None, max_n=20) -> list   # [{lid, topic, kind, prompt, quote}] from the manual stack
 items(*, origin=None, status=None, include_retired=False) -> list   # latest row per lid

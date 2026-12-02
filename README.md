@@ -261,7 +261,11 @@ The launcher warns once and launches without the role when the Codex profile, Op
 - `fleet learn sync` reads `decisions-log.jsonl` (it appears with the first answered call), WATCH events with
   score >= `learn.minScore`, and the goal files of lanes whose goal is achieved. Call decisions
   (`decided-on-call`) arrive as `heard` and are never quizzed until a desk answer or `fleet learn confirm`
-  backs them.
+  backs them. A desk answer's card asks about what was decided: its prompt comes from the call's first paragraph,
+  so a generic question keeps the subject before it ("Widget export EX-02, header row: accept, edit, drop or
+  split?") and a call with no short question still names its subject. An answer that names its pick by letter
+  only ("12a but be careful") shows that option's text on the answer side (`[picked a: ...]`), never in the prompt. `fleet learn curate <lid> --title "<text>"`
+  retitles a card by hand; like the other curate edits it is kept through a rebuild.
 - Teach before test. `fleet learn lesson [--topic T]` shows the terms first (each work subject with a verbatim
   definition and its typed links), then each row in context; every line is a verbatim quote plus its source, and a
   what/why line its quote does not back is dropped and counted, never reworded. Heard rows show "not decided yet".

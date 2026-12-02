@@ -63,6 +63,29 @@ source key, oldest first. It SHALL NOT add a row twice across rebuilds, and a dr
 - **WHEN** LEARN curates a row (what, why, part-of) and bumps its priority, then rebuilds
 - **THEN** the row keeps its what, why, part-of edge and priority, and a later bump to 0 still clears it
 
+#### Scenario: A retitled row after a rebuild
+- **WHEN** LEARN runs `fleet learn curate <lid> --title "<text>"`, then rebuilds twice
+- **THEN** the row keeps its lid, its quote and the new title, and its cards' prompt is that title
+
+### Requirement: Decision cards name what was decided
+A card made from a decisions-log row SHALL take its prompt from the call's whole first paragraph, not only its first
+sentence ending in "?". A generic question (a few words, no ticket or PR) SHALL be led by the sentence before it, a
+leading "label:" SHALL be kept, and a call with no usable question SHALL still name its subject. Inline options
+("(a, rec) ...") SHALL be left out, and the title SHALL never name the asking lane.
+
+#### Scenario: A generic desk question
+- **WHEN** a call reads "Widget export EX-02, header row. Accept, edit, drop or split? ..." and is answered
+- **THEN** the card's prompt names "EX-02, header row" as well as the question
+
+#### Scenario: An answer that names its pick by letter
+- **WHEN** a call with options "(a, rec) stop both; (b) stop only one" is answered "3a but be careful"
+- **THEN** the recall card's answer reads "3a but be careful  [picked a: stop both]", the row's quote is unchanged,
+  and the prompt does not name the option
+
+#### Scenario: A desk item with no question sentence
+- **WHEN** a call is a subject followed by inline options and no "?"
+- **THEN** the row still gets a title that names the subject, without the options
+
 ### Requirement: Rebuild keeps row and card ids
 `fleet learn rebuild` SHALL give every row it brings back the lid that row had before, and every card the cid it had,
 matched by source key and card key through the kept registry `learn/ids.jsonl`. A new row or card SHALL get a number

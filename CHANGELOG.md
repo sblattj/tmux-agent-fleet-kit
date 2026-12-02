@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A card made from a desk answer now asks about what was decided. Its prompt came from the call's first sentence ending in "?", so "Widget export EX-02, header row. Accept, edit, drop or split?" became just "Accept, edit, drop or split?", and a call with no short question got no title at all: on a real state dir 281 of 416 calls got no title (the card fell back to a generic template). Now none do, and 363 of the 416 titles change. The prompt now comes from the call's whole first paragraph: a generic question keeps the subject sentence before it, a leading "label:" stays, inline "(a, rec) ..." options are left out, and a call with no question asks about its subject. Rebuild re-derives every desk row's title, so existing cards change on the next rebuild. (#253)
+- An answer that names its pick by letter only ("12a but be careful") now shows that option's text on the recall card's answer side, `[picked a: stop both]`, read from the call's stored options or its inline ones. The prompt never names it, and the row's quote (and so its lid) is unchanged. (#253)
+
+### Added
+
+- `fleet learn curate <lid> --title "<text>"` retitles a row's card prompt by hand. It is recorded in `learn/edits.jsonl` and re-applied by rebuild like the other curate edits; the quote, source key and lid stay put. (#253)
+
 ## v0.55.7 (2026-12-02)
 
 ### Fixed

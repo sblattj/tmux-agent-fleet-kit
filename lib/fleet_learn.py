@@ -42,7 +42,8 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
                                                    with no --topic, the first topic waiting (manual stack first)
   fleet learn digest [--since ISO|Nd|Nh] [--preview]   lessons for rows newer than the last digest (default 7d)
   fleet learn brief --for X [--max N] [--json]     read-only brief on X for any role (learn.json brief.selector)
-  fleet learn curate <lid> [--what W] [--why Y] [--part-of E]   LEARN fills what/why (shown only when quote-backed)
+  fleet learn curate <lid> [--title T] [--what W] [--why Y] [--part-of E]   LEARN fills what/why (shown only when
+                                                   quote-backed); --title retitles the card prompt (kept by rebuild)
   fleet learn entity list [--json] | entity tree [ROOT]   the entity graph (typed links from the sources)
   fleet learn rebuild [--json]                     regenerate every derived file from the sources; keeps the
                                                    human's results and the kept files (adds, sourced, edits,
@@ -581,16 +582,23 @@ def drop(lid, reason, now=None):
     return row
 
 
-def curate(lid, what=None, why=None, part_of=None, now=None, record=True):
-    """LEARN fills a row's what and why (and its topic's part-of edge). A new version of the row. Kept through a
-    rebuild by source key (edits.jsonl, issue #243; record=False is the rebuild's own replay); lessons show what/why
-    only when verbatim from the quote (Q696)."""
+def curate(lid, what=None, why=None, part_of=None, now=None, record=True, title=None):
+    """LEARN fills a row's what and why (and its topic's part-of edge), or retitles it (title: the card prompt,
+    verbatim; the quote, and so the source key and lid, never change). A new version of the row. Kept through a
+    rebuild by source key (edits.jsonl, issue #243, title #253; record=False is the rebuild's own replay); lessons
+    show what/why only when verbatim from the quote (Q696)."""
     r = item(lid)
     if r.get("status") not in LIVE:
         raise Refused("%s is %s; only a live row can be curated" % (lid, r.get("status")))
-    if what is None and why is None and not part_of:
-        raise Refused("curate needs --what, --why or --part-of")
+    if what is None and why is None and not part_of and title is None:
+        raise Refused("curate needs --title, --what, --why or --part-of")
+    if title is not None:
+        title = " ".join(title.split())
+        if not title:
+            raise Refused("--title may not be empty")
     new = dict(r, at=_iso(_now(now)), by="curate")
+    if title is not None:
+        new["title"] = title
     if what is not None:
         new["what"] = what
     if why is not None:
@@ -600,7 +608,8 @@ def curate(lid, what=None, why=None, part_of=None, now=None, record=True):
     with _Lock():
         _append("ledger.jsonl", new)
         if record:
-            _append("edits.jsonl", _edit_record(new, "curate", new["at"], what=what, why=why, partOf=part_of or None))
+            _append("edits.jsonl", _edit_record(new, "curate", new["at"], what=what, why=why, partOf=part_of or None,
+                                                title=title))
     refresh_entities()
     return new
 
@@ -969,7 +978,8 @@ def _replay_edits(now):
             if not lid:
                 raise Refused("no live row")
             if op == "curate":
-                curate(lid, what=rec.get("what"), why=rec.get("why"), part_of=rec.get("partOf"), now=at, record=False)
+                curate(lid, what=rec.get("what"), why=rec.get("why"), part_of=rec.get("partOf"), now=at, record=False,
+                       title=rec.get("title"))
             elif op == "bump":
                 bump(lid, rec.get("priority") or 0, rec.get("priorityUntil"), now=at, record=False)
             elif op == "confirm":
@@ -1008,10 +1018,11 @@ def _history_edits(hist, adds):
         if prev is not None:
             ch = lambda k: h.get(k) != prev.get(k)  # noqa: E731
             po, pp = (h.get("edges") or {}).get("part-of"), (prev.get("edges") or {}).get("part-of")
-            if h.get("by") == "curate" and (ch("what") or ch("why") or po != pp):
+            if h.get("by") == "curate" and (ch("what") or ch("why") or ch("title") or po != pp):
                 out.append(_edit_record(h, "curate", h.get("at"), what=h.get("what") if ch("what") else None,
                                         why=h.get("why") if ch("why") else None,
-                                        partOf=po[0] if po and po != pp else None))
+                                        partOf=po[0] if po and po != pp else None,
+                                        title=h.get("title") if ch("title") else None))
             if ch("bumpedAt") or ch("priority") or ch("priorityUntil"):
                 out.append(_edit_record(h, "bump", h.get("bumpedAt") or h.get("at"),
                                         priority=int(h.get("priority") or 0), priorityUntil=h.get("priorityUntil")))
@@ -1159,6 +1170,43 @@ def _with_option_text(did, verbatim, calls):
     return mesh.answer_with_text(row, verbatim) if row else verbatim
 
 
+_PICK_RE = re.compile(r"^\s*(?:Q?(\d+)\s*-?\s*)?\(?([a-h])\)?(?:\s*[:,.)]|\s*$|(?<=\d[a-h])\s)", re.I)
+
+
+_INLINE_OPT_RE = re.compile(r"\(([a-h])(?:,\s*rec)?\)\s*(.+?)(?=[;/]?\s*\([a-h](?:,\s*rec)?\)\s|\n|$)", re.S)
+
+
+def inline_options(question):
+    """Options written into a desk question ("(a, rec) kill both; (b) keep them") as [{letter, text}], for a call
+    that stored none; the first run of letters from a only."""
+    out = []
+    for m in _INLINE_OPT_RE.finditer(" ".join((question or "").split())):
+        if m.group(1) != chr(ord("a") + len(out)):
+            break
+        out.append({"letter": m.group(1), "text": m.group(2).strip(" ;,.")})
+    return out
+
+
+def picked_option(did, verbatim, calls):
+    """The option an answer picked, as "<letter>: <text>" from the call's stored options, or "" (issue #253).
+    A pick is a leading letter with this call's number ("357a but be careful", "13-a"), or one followed by ":",
+    ")" or "," ("a: accept as written"); a leading "a falling back ..." is read as prose, never as a pick. ""
+    when the answer already carries that option's text, or the call has no such option."""
+    m = _PICK_RE.match(verbatim or "")
+    if not m or (m.group(1) and str(did).upper().lstrip("Q") != m.group(1)):
+        return ""
+    if calls[0] is None:
+        calls[0] = mesh.decisions()
+    row = mesh._find_row(calls[0], did)
+    letter = m.group(2).lower()
+    o = next((o for o in mesh.option_list(row) if o["letter"] == letter), None) if row else None
+    if o is None and row:
+        o = next((o for o in inline_options(row.get("question")) if o["letter"] == letter), None)
+    if not o or _norm(o["text"]) in _norm(verbatim):
+        return ""
+    return "%s: %s" % (o["letter"], o["text"])
+
+
 def _plumbing_lane(name):
     if not name:
         return False
@@ -1209,6 +1257,47 @@ def question_title(question, lane=None):
         s = s[:1].upper() + s[1:]
         if 12 <= len(s) <= 160 and not (lane and lane in s):
             return s
+    return ""
+
+
+_INLINE_OPTS_RE = re.compile(r"\s*\(a(?:,\s*rec)?\)\s.*$", re.S)  # "(a, rec) do X; (b) do Y" options in the question
+TITLE_MAX = 200
+GENERIC_Q_WORDS = 6
+
+
+def _fit(subject, tail):
+    """subject + tail in TITLE_MAX characters, the subject cut at a word if it must be."""
+    room = TITLE_MAX - len(tail)
+    if len(subject) > room:
+        subject = subject[:max(room - 1, 0)].rsplit(" ", 1)[0].rstrip(" ,;:.") + "\u2026"
+    return subject + tail
+
+
+def decision_title(question, lane=None):
+    """The card prompt for a decisions-log row, from the whole desk item (issue #253), never just its first "?"
+    sentence: question_title() cut "Widget export, header rule. Accept, edit, drop or split?" down to "Accept,
+    edit, drop or split?" and gave "" when no short "?" sentence was left. Reads the first paragraph with inline
+    "(a, rec) ..." options cut, then takes the first that fits TITLE_MAX and does not name the lane: the whole
+    paragraph when it is the question; the first "?" sentence with its "label:" kept, led by the sentence before it
+    when it is generic (GENERIC_Q_WORDS or fewer words, no ticket or PR); the subject sentence asked about. ""
+    only for an empty question."""
+    para = re.split(r"\n\s*\n", (question or "").strip())[0]
+    q = _INLINE_OPTS_RE.sub("", " ".join(para.split())).strip()
+    if not q:
+        return ""
+    sents = [x for x in re.split(r"(?<=[.?!])\s+", q) if x]
+    qi = next((i for i, x in enumerate(sents) if x.endswith("?")), None)
+    cands = [q] if q.endswith("?") and len(q) <= TITLE_MAX else []
+    if qi is not None:
+        ask = sents[qi]
+        if qi and len(ask.split()) <= GENERIC_Q_WORDS and not subjects(ask):
+            cands.append(_fit(sents[qi - 1].rstrip(" .:;"), ": %s%s" % (ask[:1].lower(), ask[1:])))
+        cands.append(_fit(ask[:-1].rstrip(), "?"))
+        cands.append(question_title(q, lane=lane))
+    cands.append(_fit(sents[0].rstrip(" .:;?"), ": what was decided?"))
+    for t in cands:
+        if t and not (lane and lane in t):
+            return t
     return ""
 
 
@@ -1354,7 +1443,7 @@ def _sync_decisions(res, now):
         subj = subjects(q + " " + v)
         old = have.get(("decisions-log", did))
         if old is None:
-            row = add_item("decision", "fleet", v, src, title=question_title(q, lane=asker), links=links,
+            row = add_item("decision", "fleet", v, src, title=decision_title(q, lane=asker), links=links,
                            topic=subj[0] if subj else (asker or did), by="sync", now=now)
             res["added"].append(row["lid"])
         elif old.get("status") in LIVE and old.get("quote") != v:
@@ -1706,6 +1795,16 @@ def _choice_opts(r, pool):
     return opts
 
 
+def recall_answer(r, calls):
+    """A recall card's answer: the row's quote, plus the option it picked when that is a decisions-log answer that
+    names its pick by letter only ("357a but be careful" -> "357a but be careful  [picked a: kill both]"), so the
+    answer side says what was decided while the prompt never does (issue #253). The quote, and so the row's key,
+    is unchanged."""
+    src = r.get("source") or {}
+    pick = picked_option(src.get("ref"), r["quote"], calls) if src.get("type") == "decisions-log" else ""
+    return "%s  [picked %s]" % (r["quote"], pick) if pick else r["quote"]
+
+
 def make_cards(now=None, formats=None):
     """Cards for confirmed rows that lack them, in `formats` (default learn.json cardFormats, else recall,
     source, choice). choice needs 3 or more other rows on the same topic; explain needs the row's `what`, apply
@@ -1728,6 +1827,7 @@ def make_cards(now=None, formats=None):
             pools[r["lid"]] = sorted({o["quote"] for o in rows if o["lid"] != r["lid"] and o.get("quote")
                                       and _norm(o["quote"]) != _norm(r["quote"]) and same_topic(r, o)})
         changed = False
+        calls = [None]  # decisions.jsonl rows, read once on the first picked option (#253)
         for c in cs:
             r = by_lid.get(c.get("lid"))
             if c.get("retired") or r is None or r.get("status") != "confirmed":
@@ -1739,6 +1839,11 @@ def make_cards(now=None, formats=None):
             if c.get("stack", "auto") != stack_of(r):
                 c["stack"] = stack_of(r)
                 changed = True
+            if c.get("format") == "recall":
+                ans = recall_answer(r, calls)
+                if c.get("answer") != ans:
+                    c["answer"] = ans
+                    changed = True
             want = _card_prompt_for(c.get("format"), r, c.get("genPrompt"))
             if want and c.get("prompt") != want:
                 c["prompt"] = want
@@ -1761,7 +1866,7 @@ def make_cards(now=None, formats=None):
             grounding = {"quote": r["quote"], "source": src}
             sched = {"due": _iso(now), "fixedStep": 0, "reps": 0, "lapses": 0, "lastReview": None}
             others = pools.get(r["lid"]) or []
-            specs = [("recall", None, r["quote"]), ("source", None, r["quote"])]
+            specs = [("recall", None, recall_answer(r, calls)), ("source", None, r["quote"])]
             if r.get("what"):
                 specs.append(("explain", None, r["what"]))
             if r.get("why"):
@@ -2679,6 +2784,7 @@ def _parser():
     cu.add_argument("--what")
     cu.add_argument("--why")
     cu.add_argument("--part-of", dest="part_of")
+    cu.add_argument("--title")
     en = sp.add_parser("entity")
     en.add_argument("action", choices=("list", "tree"))
     en.add_argument("root", nargs="?")
@@ -2948,7 +3054,9 @@ def main(argv=None):
         elif args.cmd == "brief":
             les.brief(args.for_, max_rows=args.max, as_json=args.json)
         elif args.cmd == "curate":
-            curate(args.lid, what=args.what, why=args.why, part_of=args.part_of)
+            curate(args.lid, what=args.what, why=args.why, part_of=args.part_of, title=args.title)
+            if args.title is not None:
+                make_cards()  # live cards take the new prompt in place (cid and schedule kept)
             print("OK curated %s" % args.lid)
         elif args.cmd == "entity":
             if args.action == "list":
