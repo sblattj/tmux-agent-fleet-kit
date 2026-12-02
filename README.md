@@ -1202,9 +1202,14 @@ account ids, hostnames, URLs or local paths; describe the problem and the change
 that landed without one gets a backfilled issue, closed with a link to its commit.
 
 Commits carry no AI attribution trailer (`Co-Authored-By:`, `Claude-Session-Id:`). Turn on the repo's git hooks
-once per clone with `git config core.hooksPath "$(git rev-parse --show-toplevel)/githooks"`: `commit-msg` refuses a
+once per clone with `git config core.hooksPath githooks`, the relative path, from any checkout: `commit-msg` refuses a
 message with one, `pre-push` refuses pushing a new commit with one (rebases and `--no-verify` included), and both then
 run the clone's own `.git/hooks` of the same name. The `no-ai-trailers` workflow checks the same thing after a push.
+Git resolves the relative path against each worktree's own root, so every worktree uses its own `githooks/`. Never set
+an absolute path: run from a worktree, it lands in the clone's shared `.git/config` naming that worktree, and once the
+worktree is removed git runs no hooks at all and says nothing (#263). Check the gates are on with
+`test -x "$(git rev-parse --git-path hooks)/commit-msg" && echo on`; `git config --show-origin --get core.hooksPath`
+should print `githooks`. `test/test_hookspath_docs.py` fails if any file in the kit sets another value.
 
 ## License
 
