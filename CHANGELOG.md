@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.58.1 (2026-12-02)
+
+### Fixed
+
+- WATCH no longer sends DECIDE a RECHECK every 2 h for a call pinned to a PR whose PR did not move. When a call with a `subject` comes due, WATCH re-reads the PR itself (`gh pr view`, the same read and comparison as the #140 pick gate). If the head and state are unchanged it restarts the call's clock (`refreshedAt` and `subject.pinnedAt` set to now, `refreshedBy: WATCH`, a passed `recheckAfter` dropped), sends DECIDE nothing, and writes one `recheck <Qn>: subject <ref> unchanged ...` line to `watch/watch.log` (`run --json` counts it as `recheckRefreshed`). If the PR moved, the RECHECK line says what changed (`...passed; moved: head abc1234 -> def5678`, or `state open -> merged`); if gh fails it says `...passed; subject check failed: <reason>`. DECIDE intake parses the suffix and passes it on in the asker's ping. Calls with no subject get the same line as before, and an irreversible pick still re-reads the PR itself. `test/test_call_ttl.py` drives the WATCH stale pass on a temp state with a stub gh (4 tests, red on v0.58.0). (#280)
+
 ## v0.58.0 (2026-12-02)
 
 ### Changed
