@@ -17,6 +17,11 @@ Each file gets its own TMPDIR (so every mktemp in it lands in a private dir) and
 FLEET_* and TMUX* variables removed, so a run inside a fleet lane never touches the live fleet. The slowest files
 from the last run start first (timings cached in ~/.cache/tafk-tests/timings.tsv), which keeps the tail short.
 Ends with one line per failed or timed-out file and a PASS/FAIL summary; exits 1 if any file failed or timed out.
+
+On SIGTERM, SIGINT or SIGHUP (one or a burst) no new file starts, every running file's process group gets TERM, then
+KILL after 5 s, whatever still names a file's TMPDIR is reaped, results.tsv and the summary are written for what
+finished (killed files show as STOPPED), and the runner exits 128+signal. A watchdog exits it after STOP_SECS (20 s)
+whatever happens (issue #251).
 """
 import argparse
 import math
@@ -106,17 +111,46 @@ def stop_group(p):
 
 
 LIVE = set()  # (Popen, private TMPDIR) of each running file, for the signal handler
-LIVE_LOCK = threading.Lock()
+LIVE_LOCK = threading.Lock()  # held by workers only around Popen + LIVE.add and LIVE.discard, never while waiting
+STOPPING = False  # set by the first stop signal: no file starts after it, and later signals are no-ops (#251)
+STOP_SECS = 20  # hard bound on the stop path: a watchdog thread os._exit()s the runner after this many seconds
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
-def reap_tmp(tmp):
-    """Stop whatever still names this file's private TMPDIR (daemonized tmux servers, stub CLIs, lane wrappers)."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            out = subprocess.run(["pgrep", "-f", "--", tmp], capture_output=True, text=True).stdout.split()
-        except OSError:
+def group_alive(p):
+    try:
+        os.killpg(p.pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def stop_groups(procs):
+    """TERM every group at once, KILL whatever is left after 5 s, wait up to 3 s more: about 8 s whatever -j is."""
+    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 3)):
+        left = [p for p in procs if group_alive(p)]
+        if not left:
             return
-        pids = [int(x) for x in out if x.isdigit() and int(x) != os.getpid()]
+        for p in left:
+            try:
+                os.killpg(p.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        end = time.monotonic() + wait
+        while time.monotonic() < end and any(group_alive(p) for p in left):
+            time.sleep(0.05)
+
+
+def reap_tmp(*tmps):
+    """Stop whatever still names one of these private TMPDIRs (daemonized tmux servers, stub CLIs, lane wrappers)."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        pids = []
+        for tmp in tmps:
+            try:
+                out = subprocess.run(["pgrep", "-f", "--", tmp], capture_output=True, text=True).stdout.split()
+            except OSError:
+                return
+            pids += [int(x) for x in out if x.isdigit() and int(x) != os.getpid()]
         if not pids:
             return
         for pid in pids:
@@ -165,18 +199,23 @@ def run_one(unit, outdir, timeout, base_env):
     cmd = ["bash", os.path.join("test", name)] if name.endswith(".sh") else \
         [sys.executable, "-m", "unittest", "-v"] + (ids or [os.path.join("test", name)])
     label = name + (f"#{part}" if part else "")
-    tmp = tempfile.mkdtemp(prefix=f"tafk-{os.path.splitext(name)[0]}.")
-    env = dict(base_env, TMPDIR=tmp + "/")
     log = os.path.join(outdir, name + (f".{part}" if part else "") + ".log")
     t0 = time.monotonic()
-    with open(log, "wb") as out:
+    # the STOPPING check, the spawn and LIVE.add happen under one LIVE_LOCK hold, so the signal handler's snapshot
+    # (taken under the same lock, after STOPPING is set) holds every child that will ever start (#251)
+    with LIVE_LOCK:
+        if STOPPING:
+            return None
+        tmp = tempfile.mkdtemp(prefix=f"tafk-{os.path.splitext(name)[0]}.")
+        env = dict(base_env, TMPDIR=tmp + "/")
+        out = open(log, "wb")
         p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                              start_new_session=True)
-        with LIVE_LOCK:
-            LIVE.add((p, tmp))
+        LIVE.add((p, tmp))
+    with out:
         try:
             rc = p.wait(timeout)
-            status = "PASS" if rc == 0 else "FAIL"
+            status = "PASS" if rc == 0 else ("STOPPED" if STOPPING else "FAIL")
         except subprocess.TimeoutExpired:
             stop_group(p)
             rc = p.returncode if p.returncode is not None else -9
@@ -215,63 +254,104 @@ def main():
     print(f"run_all: {len(names)} files" + (f" ({len(queue)} runs, slow python files split by test)" if split else "")
           + f", -j {jobs}, timeout {a.t:g}s, logs in {outdir}", flush=True)
 
-    def on_signal(sig, _frame):
-        with LIVE_LOCK:
-            running = list(LIVE)
-        for p, tmp in running:
-            stop_group(p)
-            reap_tmp(tmp)
-        print(f"run_all: stopped by signal {sig}, {len(running)} running file(s) stopped", flush=True)
-        os._exit(128 + sig)
-
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
-    signal.signal(signal.SIGHUP, on_signal)
-
     lock = threading.Lock()
     results = []
     t0 = time.monotonic()
 
+    def report(rows, stopped_by=None, not_started=0):
+        """Write results.tsv and print the failures and the verdict line; -> exit code."""
+        wall = time.monotonic() - t0
+        # one row per file: a split file is the sum of its shards, and it fails, times out or stops if any shard did
+        files = {}
+        for label, s, rc, secs, log in rows:
+            n = label.split("#")[0]
+            f = files.setdefault(n, {"status": "PASS", "rc": 0, "secs": 0.0})
+            f["secs"] += secs
+            if s != "PASS" and f["status"] not in ("TIMEOUT", "STOPPED"):
+                f["status"], f["rc"] = s, rc
+        if stopped_by is None:
+            save_times({n: f["secs"] for n, f in files.items() if f["status"] != "TIMEOUT"})
+        with open(os.path.join(outdir, "results.tsv"), "w") as f:
+            for n in sorted(files):
+                f.write(f"{n}\t{files[n]['status']}\t{files[n]['rc']}\t{files[n]['secs']:.1f}\n")
+        print("")
+        for label, s, rc, secs, log in sorted(rows):
+            if s != "PASS":
+                print(f"{s} {label} (rc={rc}, {secs:.1f}s): {log}")
+        nfail = sum(f["status"] == "FAIL" for f in files.values())
+        nto = sum(f["status"] == "TIMEOUT" for f in files.values())
+        nstop = sum(f["status"] == "STOPPED" for f in files.values())
+        if stopped_by is not None:
+            verdict = f"STOPPED by signal {stopped_by}:"
+        else:
+            verdict = "PASS" if not (nfail or nto) else "FAIL"
+        print(f"run_all: {verdict} {len(files) - nfail - nto - nstop}/{len(files)} files passed, {nfail} failed, "
+              f"{nto} timed out" + (f", {nstop} stopped, {not_started} not started" if stopped_by is not None else "")
+              + f", wall {wall:.1f}s, results {os.path.join(outdir, 'results.tsv')}", flush=True)
+        if stopped_by is not None:
+            return 128 + stopped_by
+        return 0 if verdict == "PASS" else 1
+
+    def on_signal(sig, _frame):
+        # Python runs this on the main thread between bytecodes, so a second signal can land inside a running
+        # handler and run a nested one on the same thread. The flag makes every nested or later call a no-op, and
+        # the handler never blocks without a bound: a nested handler waiting on a lock its outer frame held was
+        # the #251 hang.
+        global STOPPING
+        if STOPPING:
+            return
+        STOPPING = True
+        code = 128 + sig
+        try:
+            for s in STOP_SIGNALS:
+                signal.signal(s, signal.SIG_IGN)
+            threading.Thread(target=lambda: (time.sleep(STOP_SECS), os._exit(code)), daemon=True).start()
+            # workers hold LIVE_LOCK only around a spawn; once we hold it with STOPPING set, no child can start
+            got = LIVE_LOCK.acquire(timeout=5)
+            try:
+                running = list(LIVE)
+            finally:
+                if got:
+                    LIVE_LOCK.release()
+            stop_groups([p for p, _ in running])
+            reap_tmp(*[tmp for _, tmp in running])
+            end = time.monotonic() + 2
+            for th in threads:  # the stopped files' workers record their STOPPED rows and exit
+                th.join(max(0.0, end - time.monotonic()))
+            print(f"run_all: stopped by signal {sig}, {len(running)} running file(s) stopped", flush=True)
+            code = report(list(results), stopped_by=sig, not_started=len(queue))
+        except BaseException as e:  # never let a failed summary skip the exit
+            try:
+                os.write(2, f"run_all: stop path failed: {e!r}\n".encode())
+            except OSError:
+                pass
+        finally:
+            os._exit(code)
+
+    threads = []
+
     def worker():
         while True:
             with lock:
-                if not queue:
+                if STOPPING or not queue:
                     return
                 n = queue.pop(0)
             r = run_one(n, outdir, a.t, env)
+            if r is None:
+                return
             with lock:
                 results.append(r)
                 print(f"{r[1]:7} {r[0]} ({r[3]:.1f}s)", flush=True)
 
-    threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(jobs, len(queue)))]
+    for s in STOP_SIGNALS:
+        signal.signal(s, on_signal)
+
+    threads += [threading.Thread(target=worker, daemon=True) for _ in range(min(jobs, len(queue)))]
     for th in threads:
         th.start()
     for th in threads:
         th.join()
-    wall = time.monotonic() - t0
-    # one row per file: a split file is the sum of its shards, and it fails or times out if any shard did
-    files = {}
-    for label, s, rc, secs, log in results:
-        n = label.split("#")[0]
-        f = files.setdefault(n, {"status": "PASS", "rc": 0, "secs": 0.0})
-        f["secs"] += secs
-        if s != "PASS" and f["status"] != "TIMEOUT":
-            f["status"], f["rc"] = s, rc
-    save_times({n: f["secs"] for n, f in files.items() if f["status"] != "TIMEOUT"})
-
-    with open(os.path.join(outdir, "results.tsv"), "w") as f:
-        for n in sorted(files):
-            f.write(f"{n}\t{files[n]['status']}\t{files[n]['rc']}\t{files[n]['secs']:.1f}\n")
-    print("")
-    for label, s, rc, secs, log in sorted(results):
-        if s != "PASS":
-            print(f"{s} {label} (rc={rc}, {secs:.1f}s): {log}")
-    nfail = sum(f["status"] == "FAIL" for f in files.values())
-    nto = sum(f["status"] == "TIMEOUT" for f in files.values())
-    verdict = "PASS" if not (nfail or nto) else "FAIL"
-    print(f"run_all: {verdict} {len(files) - nfail - nto}/{len(files)} files passed, {nfail} failed, {nto} timed out, "
-          f"wall {wall:.1f}s, results {os.path.join(outdir, 'results.tsv')}")
-    return 0 if verdict == "PASS" else 1
+    return report(results)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""run_all.py on SIGTERM (issue #251): it stops every child, writes the partial summary and exits, within a bound.
+
+Each case copies run_all.py into a fresh mktemp -d tree next to stub test files that start a background `sleep` (in
+their own process group) and record its pid, runs it with a private XDG_CACHE_HOME (the real timings cache is never
+touched), signals it, and polls (bounded, no fixed sleeps) until it exits.
+
+- a burst of TERMs while handlers run: before #251 a nested handler blocked on LIVE_LOCK held by its outer frame and
+  the runner never exited (about half of the runs), so the burst case loops several times.
+- more files than -j: before #251 the worker whose child was just killed started the next file, whose child outlived
+  the runner.
+
+RUN_ALL_UNDER_TEST=path/to/run_all.py runs the cases against another copy (to show the old one red).
+
+Run: python3 -m unittest test/test_run_all_signal.py
+"""
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUN_ALL = os.environ.get("RUN_ALL_UNDER_TEST") or os.path.join(HERE, "run_all.py")
+EXIT_BOUND = 25.0  # run_all's own hard cap is 20 s; a fixed runner exits in about 1 s
+BURST_ROUNDS = 12
+
+
+def wait_for(pred, secs, step=0.05):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        v = pred()
+        if v:
+            return v
+        time.sleep(step)
+    return pred()
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+class RunAllSignal(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="tafk-runall-sig.")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.pids = []
+        self.runners = []
+        self.addCleanup(self._kill_leftovers)
+
+    def _kill_leftovers(self):
+        for p in self.runners:
+            if p.poll() is None:
+                p.kill()
+                p.wait(5)
+        for pid in self.pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def tree(self, n_slow, tag):
+        d = os.path.join(self.root, tag)
+        os.makedirs(os.path.join(d, "test"))
+        shutil.copy(RUN_ALL, os.path.join(d, "test", "run_all.py"))
+        for i in range(n_slow):
+            with open(os.path.join(d, "test", f"test_slow_{i}.sh"), "w") as f:
+                f.write(f"#!/bin/bash\nsleep 300 &\necho $! > {d}/pid.{i}\nwait\n")
+        return d
+
+    def recorded(self, d):
+        out = []
+        for n in sorted(os.listdir(d)):
+            if n.startswith("pid."):
+                with open(os.path.join(d, n)) as f:
+                    s = f.read().strip()
+                if s.isdigit():
+                    out.append(int(s))
+        self.pids += [p for p in out if p not in self.pids]
+        return out
+
+    def start(self, d, jobs):
+        env = dict(os.environ, XDG_CACHE_HOME=os.path.join(d, "cache"), FLEET_STATE=os.path.join(d, "state"))
+        log = open(os.path.join(d, "runner.log"), "wb")
+        self.addCleanup(log.close)
+        p = subprocess.Popen([sys.executable, os.path.join(d, "test", "run_all.py"), "-j", str(jobs), "-o",
+                              os.path.join(d, "out")], cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT)
+        self.runners.append(p)
+        return p
+
+    def assert_exited_clean(self, d, p, label):
+        """The #251 failure itself: run_all exits within the bound with 128+TERM and leaves no child running."""
+        t0 = time.monotonic()
+        exited = wait_for(lambda: p.poll() is not None, EXIT_BOUND)
+        with open(os.path.join(d, "runner.log")) as f:
+            log = f.read()
+        self.assertTrue(exited, f"{label}: run_all still running {EXIT_BOUND:g}s after SIGTERM\n{log}")
+        pids = self.recorded(d)
+        wait_for(lambda: not [x for x in pids if alive(x)], 5)
+        left = [x for x in pids if alive(x)]
+        self.assertEqual(left, [], f"{label}: child processes left running after run_all exited\n{log}")
+        self.assertEqual(p.returncode, 128 + signal.SIGTERM, f"{label}: exit code\n{log}")
+        self.assertLess(time.monotonic() - t0, EXIT_BOUND)
+
+    def assert_summary(self, d, label):
+        """The partial summary: the STOPPED verdict line and a results.tsv row per stopped file."""
+        with open(os.path.join(d, "runner.log")) as f:
+            log = f.read()
+        self.assertIn("run_all: STOPPED by signal 15:", log, f"{label}: no partial summary\n{log}")
+        tsv = os.path.join(d, "out", "results.tsv")
+        self.assertTrue(os.path.exists(tsv), f"{label}: no results.tsv\n{log}")
+        with open(tsv) as f:
+            rows = [line.split("\t") for line in f.read().splitlines()]
+        self.assertTrue(rows and all(r[1] == "STOPPED" for r in rows), f"{label}: results.tsv rows {rows}")
+        return rows
+
+    def test_burst_of_terms_exits_and_stops_every_child(self):
+        for r in range(BURST_ROUNDS):
+            d = self.tree(3, f"burst{r}")
+            p = self.start(d, jobs=3)
+            self.assertTrue(wait_for(lambda: len(self.recorded(d)) == 3, 30), f"round {r}: stubs never started")
+            for _ in range(20):
+                if p.poll() is not None:
+                    break
+                os.kill(p.pid, signal.SIGTERM)
+            self.assert_exited_clean(d, p, f"burst round {r}")
+        for r in range(BURST_ROUNDS):
+            rows = self.assert_summary(os.path.join(self.root, f"burst{r}"), f"burst round {r}")
+            self.assertEqual(len(rows), 3, f"burst round {r}: {rows}")
+
+    def test_term_with_queued_files_starts_nothing_new(self):
+        d = self.tree(3, "queued")
+        p = self.start(d, jobs=1)
+        self.assertTrue(wait_for(lambda: len(self.recorded(d)) == 1, 30), "first stub never started")
+        os.kill(p.pid, signal.SIGTERM)
+        self.assert_exited_clean(d, p, "queued")
+        rows = self.assert_summary(d, "queued")
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(len(self.recorded(d)), 1, "a queued file started after SIGTERM")
+        with open(os.path.join(d, "runner.log")) as f:
+            self.assertIn("1 stopped, 2 not started", f.read())
+
+
+if __name__ == "__main__":
+    unittest.main()
