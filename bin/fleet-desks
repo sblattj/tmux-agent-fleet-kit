@@ -2,7 +2,7 @@
 # fleet-desks: bring up the standing desks in three split windows (docs/design/four-desks.md section 5.1,
 # docs/design/auth-desk.md). Dispatched as `fleet desks`.
 #
-#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--no-proof] [--dry-run]
+#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
 #   fleet desks status   one line per desk: live or down (its roster pane; parked when it was idle-parked: `parked
 #                        (roles.toml idle_park|cost mode idle_park|idle-parked): a message reopens it`),
 #                        and WATCH/LEARN/LISTEN `auto: on|off (...)`
@@ -56,6 +56,8 @@
 # a named desk whose pair partner is down (and not launched by this run) opens in its own window. Live desks are still
 # left alone, so restarting one desk is `fleet stop D && fleet desks up --only D --resume`; a fleet that runs fewer
 # than every desk keeps its shape. An unknown name FAILs before anything runs.
+# --resume-prompt FILE (issue #246, used by fleet desks restart): with --resume and --reopen D, D's resume gets FILE as
+# its first prompt (fleet launch --resume-prompt), e.g. the standing Monitors that stopped with its old pane to re-arm.
 # roles.toml (issue #143, `fleet roles`; the file is $FLEET_ROLES_FILE, else $FLEET_CONFIG_DIR/roles.toml):
 #   model   with no --model flag and --cli claude, each desk this run launches fresh gets its own `--model` from
 #           [model] (role line, else default, else the kit's opus), so --dry-run shows each desk's model. --model beats
@@ -161,7 +163,7 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/
 fi
 [ "${1:-}" = up ] || usage
 shift
-cli=claude model= dir= noproof=0 dry=0 hdir= resume=0 only= reopen=
+cli=claude model= dir= noproof=0 dry=0 hdir= resume=0 only= reopen= rprompt=
 while [ $# -gt 0 ]; do
   case $1 in
     --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
@@ -172,12 +174,15 @@ while [ $# -gt 0 ]; do
     --resume) resume=1; shift ;;
     --only) [ $# -ge 2 ] || usage; only=$2; shift 2 ;;
     --reopen) [ $# -ge 2 ] || usage; reopen=$(printf '%s' "$2" | tr a-z A-Z); shift 2 ;;  # fleet reopen of desk D
+    --resume-prompt) [ $# -ge 2 ] || usage; rprompt=$2; shift 2 ;;  # issue #246: fleet desks restart's re-arm prompt
     --dry-run) dry=1; shift ;;
     -h|--help) usage ;;
     *) die "unknown argument $1" ;;
   esac
 done
 command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
+[ -z "$rprompt" ] || { [ "$resume" = 1 ] && [ -n "$reopen" ]; } || die "--resume-prompt needs --resume and --reopen D (it goes to D's resume only)"
+[ -z "$rprompt" ] || [ -s "$rprompt" ] || die "--resume-prompt $rprompt: no such file, or empty"
 command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
 [ -n "$dir" ] || dir=${FLEET_DIR:-$PWD}
 only_set=
@@ -298,7 +303,8 @@ launch_desk() { # desk [extra fleet launch args...]
       esac
       echo "$d resumes its own session $sid"
       # --no-desks: the desks are what this run brings up, so a resumed desk must not ask for them first
-      run "$FLEET" launch "${lopts[@]}" ${dcli:+--cli "$dcli"} ${dmodel:+--model "$dmodel"} --no-desks --role "$r" "$@" "$d" resume "$sid"
+      local rp=; [ "$d" != "$reopen" ] || rp=$rprompt  # issue #246: the re-arm prompt reaches the reopened desk only
+      run "$FLEET" launch "${lopts[@]}" ${dcli:+--cli "$dcli"} ${dmodel:+--model "$dmodel"} ${rp:+--resume-prompt "$rp"} --no-desks --role "$r" "$@" "$d" resume "$sid"
       [ "$d" != WATCH ] || watch_launched=1
       case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
       [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true

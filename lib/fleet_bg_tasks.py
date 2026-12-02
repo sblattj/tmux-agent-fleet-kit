@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""fleet_bg_tasks: the background tasks a Claude session still had running, read from its transcript (issue #246).
+
+`fleet desks restart` stops a desk's pane and resumes its session in a new one. A standing background task (a Monitor,
+or a background shell) dies with the old pane, and Claude's sessions/<pid>.json only says `status: shell` (idle with a
+background task): it never names the task. The transcript does:
+
+  - the start: an assistant record's `tool_use` named Monitor, or Bash with `run_in_background: true`, with its exact input;
+  - the task id: the matching `tool_result` says "Monitor started (task X" or "running in background with ID: X";
+  - the end: a `<task-notification>` block (in a user or queue-operation record; one block can name several
+    `<task-id>`s) with `<status>completed|failed|killed|stopped</status>` or a `[Monitor expired after` event, or a
+    TaskStop / KillShell / KillBash call naming the task. Some ends leave no marker (a stop from the UI, a Monitor
+    timeout), so a Monitor whose `timeout_ms` has passed counts as ended too (no `timeout_ms`: no guess).
+
+A task started before --since (the current pane's launch time: anything older died with an earlier pane) never counts.
+
+  fleet_bg_tasks.py live --transcript F [--since ISO] [--now EPOCH]   JSON list of still-running tasks, oldest first
+  fleet_bg_tasks.py prompt --spec F --desk D                          the resume prompt that re-arms them
+
+Each task: {tool: Monitor|Bash, task_id, started, description, command, input}. Identical inputs are listed once.
+A transcript line that is not JSON is skipped. Exit 0 with [] when nothing is running; 2 on a usage error.
+"""
+import argparse
+import datetime as dt
+import json
+import re
+import sys
+import time
+
+TERMINAL = re.compile(r"<status>(completed|failed|killed|stopped)</status>")
+EXPIRED = "[Monitor expired after"
+BLOCK = re.compile(r"<task-notification>(.*?)(?:</task-notification>|$)", re.S)
+TASK_ID = re.compile(r"<task-id>([^<]+)</task-id>")
+STARTED = re.compile(r"Monitor started \(task ([A-Za-z0-9_-]+)|running in background with ID: ([A-Za-z0-9_-]+)")
+STOP_TOOLS = ("TaskStop", "KillShell", "KillBash")
+
+
+def epoch(ts):
+    """ISO 8601 (Z or offset, with or without fractions) -> seconds, or None."""
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def strings(o):
+    """Every string inside a decoded JSON value."""
+    if isinstance(o, str):
+        yield o
+    elif isinstance(o, dict):
+        for v in o.values():
+            yield from strings(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from strings(v)
+
+
+def result_text(c):
+    return "\n".join(strings(c)) if not isinstance(c, str) else c
+
+
+def live(path, since=None, now=None):
+    now = time.time() if now is None else now
+    starts = {}   # tool_use id -> start record
+    ids = {}      # task id -> tool_use id
+    ended = set()
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(e, dict):
+                continue
+            msg = e.get("message") if isinstance(e.get("message"), dict) else {}
+            content = msg.get("content")
+            # only the session's own records: an api-request-blob replays the same content with no timestamp
+            if isinstance(content, list) and e.get("type") in ("assistant", "user"):
+                for c in content:
+                    if not isinstance(c, dict):
+                        continue
+                    if c.get("type") == "tool_use" and e.get("type") == "assistant":
+                        inp = c.get("input") if isinstance(c.get("input"), dict) else {}
+                        name = c.get("name")
+                        if name == "Monitor" or (name == "Bash" and inp.get("run_in_background") is True):
+                            starts[c.get("id")] = {"tool": name, "started": e.get("timestamp"), "input": inp}
+                        elif name in STOP_TOOLS:
+                            t = inp.get("task_id") or inp.get("shell_id") or inp.get("bash_id")
+                            if t:
+                                ended.add(t)
+                    elif c.get("type") == "tool_result" and e.get("type") == "user" and c.get("tool_use_id") in starts and not c.get("is_error"):
+                        m = STARTED.search(result_text(c.get("content")))
+                        if m:
+                            tid = m.group(1) or m.group(2)
+                            ids[tid] = c.get("tool_use_id")
+                            starts[c.get("tool_use_id")]["task_id"] = tid
+            for s in strings(e):
+                if "<task-notification>" not in s:
+                    continue
+                for b in BLOCK.findall(s):
+                    if TERMINAL.search(b) or EXPIRED in b:
+                        ended.update(t.strip() for t in TASK_ID.findall(b))
+    t0 = epoch(since)
+    out, seen = [], set()
+    for rec in starts.values():
+        tid = rec.get("task_id")
+        if not tid or tid in ended:
+            continue
+        st = epoch(rec["started"])
+        if t0 is not None and (st is None or st < t0):
+            continue
+        inp = rec["input"]
+        tm = inp.get("timeout_ms")
+        if rec["tool"] == "Monitor" and not inp.get("persistent") and isinstance(tm, (int, float)) and st is not None \
+                and st + tm / 1000.0 <= now:
+            continue
+        key = json.dumps([rec["tool"], inp.get("command")], sort_keys=True)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"tool": rec["tool"], "task_id": tid, "started": rec["started"],
+                    "description": inp.get("description", ""), "command": inp.get("command", ""), "input": inp})
+    out.sort(key=lambda r: epoch(r["started"]) or 0)
+    return out
+
+
+def prompt(tasks, desk):
+    mons = [t for t in tasks if t["tool"] == "Monitor"]
+    shells = [t for t in tasks if t["tool"] != "Monitor"]
+    if not tasks:
+        return ""
+    lines = ["[fleet] desk restart of %s (fleet desks restart, issue #246): your session was resumed in a new pane, and"
+             " the background tasks below were running in the old pane and stopped with it." % desk]
+    if mons:
+        lines.append("First, before anything else, re-arm each standing Monitor with exactly this input (one Monitor call"
+                     " per line, the JSON after the word Monitor is its input; skip one only if it is already running"
+                     " again):")
+        lines += ["Monitor " + json.dumps(t["input"], ensure_ascii=False, sort_keys=True) for t in mons]
+    if shells:
+        lines.append("These background shells were running too. Re-run one only if it is a standing watch, never a"
+                     " one-shot such as a push or a deploy:")
+        lines += ["Bash " + json.dumps(t["input"], ensure_ascii=False, sort_keys=True) for t in shells]
+    lines.append("Then carry on with your role.")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="fleet_bg_tasks.py")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("live")
+    a.add_argument("--transcript", required=True)
+    a.add_argument("--since")
+    a.add_argument("--now", type=float)
+    b = sub.add_parser("prompt")
+    b.add_argument("--spec", required=True)
+    b.add_argument("--desk", required=True)
+    o = ap.parse_args(argv)
+    if o.cmd == "live":
+        json.dump(live(o.transcript, o.since, o.now), sys.stdout, ensure_ascii=False, indent=1)
+        sys.stdout.write("\n")
+    else:
+        with open(o.spec, encoding="utf-8") as f:
+            spec = json.load(f)
+        sys.stdout.write(prompt(spec.get("tasks", spec) if isinstance(spec, dict) else spec, o.desk))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

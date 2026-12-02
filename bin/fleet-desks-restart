@@ -9,7 +9,12 @@
 # What: queues a runner in a tmux window of the fleet-bg session (never a child of the caller's pane, so it outlives
 # the stop of the caller's own desk) and returns at once. The runner
 #   1. waits until DESK is idle: no turn running (its Claude session status is idle, or shell: idle with a background
-#      task such as a standing Monitor, which stops with it and the desk is told to re-arm, #204; when the file is there)
+#      task such as a standing Monitor, which stops with it, #204; when the file is there)
+#   1c. (issue #246) when DESK read shell (claude only), lists from its transcript the background tasks still running
+#      (lib/fleet_bg_tasks.py: Monitor and background Bash calls since its pane's launch with no end recorded), records
+#      them to $FLEET_STATE/desks/<DESK>.rearm.json, and resumes DESK with a first prompt that names each Monitor's
+#      exact input and tells it to re-arm them first (background shells are named, never replayed blindly). The
+#      outcome line names them. Nothing found in the transcript: the outcome line asks the desk to re-arm by hand.
 #      and no "esc to interrupt" on its screen, and nobody mid-input: no unsent text in its input box, no keys from an
 #      attached client a moment ago, no copy mode (issue #171: a restart would drop the human's half-typed text; it is
 #      never submitted or quoted, only the reason is logged), and an empty prompt on screen: a dialog, a menu, a
@@ -158,13 +163,33 @@ role_current() { # -> prints ROLE-CURRENT ok|FAIL|unverified ...; 1 on FAIL, 2 w
     echo "ROLE-CURRENT FAIL $src does not start with the current $want$hint"; return 1
   fi
 }
+rearm_record() { # sid -> writes the re-arm spec and prompt; prints "N|desc; desc" (nothing when none); never fails
+  local tx since spec=$STATE/desks/$desk.rearm.json pf=$STATE/desks/$desk.rearm-prompt.txt tmp
+  rlog() { log "$@" >/dev/null; }  # stdout is this function's answer: log lines go to the log file only
+  [ "$(roster_get "$desk" cli)" = claude ] || [ -z "$(roster_get "$desk" cli)" ] || return 0
+  tx=$(compgen -G "$CHOME/projects/*/$1.jsonl" | head -1 || true)
+  [ -n "$tx" ] || { rlog "re-arm: no transcript for session $1 under $CHOME/projects"; return 0; }
+  since=$(roster_get "$desk" resumedAt); [ -n "$since" ] || since=$(roster_get "$desk" at)
+  mkdir -p "$STATE/desks"; tmp=$(mktemp "$STATE/desks/.rearm.XXXXXX")
+  if ! python3 "$ROOT/lib/fleet_bg_tasks.py" live --transcript "$tx" ${since:+--since "$since"} > "$tmp" 2>>"$LOG"; then
+    rlog "re-arm: could not read the background tasks from $tx"; rm -f "$tmp"; return 0
+  fi
+  if [ "$(jq 'length' "$tmp" 2>/dev/null || echo 0)" = 0 ]; then
+    rlog "re-arm: the transcript shows no background task still running since ${since:-the start}"; rm -f "$tmp"; return 0
+  fi
+  jq --arg d "$desk" --arg s "$1" --arg at "$(now)" --arg tx "$tx" '{desk:$d,session_id:$s,recordedAt:$at,transcript:$tx,tasks:.}' "$tmp" > "$spec" \
+    && python3 "$ROOT/lib/fleet_bg_tasks.py" prompt --spec "$spec" --desk "$desk" > "$pf" 2>>"$LOG" && [ -s "$pf" ] \
+    || { rlog "re-arm: could not write $spec or its prompt"; rm -f "$tmp" "$pf"; return 0; }
+  rm -f "$tmp"
+  jq -r '[.tasks[] | "\(.tool) \(.description // .command | .[0:80])"] | "\(length)|\(join("; "))"' "$spec"
+}
 layout_lock() { # deadline -> 0 once this runner holds the desks layout lock; 1 (prints the holder) past the deadline
   local left=$(( $1 - $(date +%s) ))
   [ "$left" -ge 1 ] || left=1
   desks_lock_take $$ "${FLEET_DESKS_LOCK_WAIT:-$left}"
 }
 runner() {
-  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm= lh upwarn=
+  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm= lh upwarn= rr= rpf=
   trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
   log "restart $desk: session $sid, pane ${pane:-none}, timeout ${timeout}s, runner pid $$"
@@ -206,8 +231,19 @@ runner() {
     if [ -n "$bgseen" ]; then
       # issue #204: a background task (a standing Monitor, a background shell) dies with the stop; the stop reaps the
       # pane's whole process tree, so nothing keeps running unread. The desk re-arms it once it is back.
-      log "$desk is idle after $(( $(date +%s) - start ))s (claude session status shell: a background task is running and stops with it); stopping pane $pane"
-      rearm="; its background task (a Monitor or background shell, Claude session status shell) stopped with the old pane: re-arm any standing Monitor or watch now"
+      local idle_s=$(( $(date +%s) - start ))
+      # issue #246: name what was running, from the transcript, and hand it to the resume as its first prompt
+      rm -f "$STATE/desks/$desk.rearm.json" "$STATE/desks/$desk.rearm-prompt.txt"
+      rr=$(rearm_record "$sid" 2>/dev/null || true)
+      case $rr in [0-9]*\|*) ;; *) rr= ;; esac
+      if [ -n "$rr" ] && [ -s "$STATE/desks/$desk.rearm-prompt.txt" ]; then
+        rpf=$STATE/desks/$desk.rearm-prompt.txt
+        log "re-arm: ${rr%%|*} background task(s) still running, recorded in $STATE/desks/$desk.rearm.json: ${rr#*|}"
+        rearm="; its resume prompt told it to re-arm first the ${rr%%|*} background task(s) that stopped with the old pane (${rr#*|}; $STATE/desks/$desk.rearm.json)"
+      else
+        rearm="; its background task (a Monitor or background shell, Claude session status shell) stopped with the old pane: re-arm any standing Monitor or watch now"
+      fi
+      log "$desk is idle after ${idle_s}s (claude session status shell: a background task is running and stops with it); stopping pane $pane"
     else
       log "$desk is idle after $(( $(date +%s) - start ))s; stopping pane $pane"
     fi
@@ -225,6 +261,7 @@ runner() {
   up=(desks up --only "$desk" --resume --reopen "$desk")
   [ -z "$dir" ] || [ ! -d "$dir" ] || up+=(--dir "$dir")
   [ "$noproof" = 0 ] || up+=(--no-proof)
+  [ -z "$rpf" ] || up+=(--resume-prompt "$rpf")
   log "running fleet ${up[*]}"
   local upout=$STATE/log/desk-restart-$desk.up.out why_up
   set +e; env -u FLEET_ROLE -u FLEET_NAME FLEET_DESKS_LOCK_HOLDER=$$ "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
@@ -290,6 +327,7 @@ if [ "$dry" = 1 ]; then
   echo "would wait for $desk (pane $(roster_get "$desk" pane)) to go idle, up to ${timeout}s"
   echo "would run: fleet stop $desk"
   echo "would run: fleet desks up --only $desk --resume --reopen $desk (session $sid)"
+  echo "if $desk reads claude session status shell: would list its still-running background tasks from the transcript and pass them as its resume prompt to re-arm (--resume-prompt)"
   echo "would check ROLE-CURRENT (the ${cli:-claude} role install) against $ROOT/roles/$role.md, log to $LOG, and message $desk and ROUTE"
   [ "$wait" = 1 ] && echo "in the foreground (--wait)" || echo "in tmux window $BG:$WIN, detached from this pane"
   exit 0

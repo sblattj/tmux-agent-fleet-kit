@@ -31,7 +31,7 @@
 #                                                       restart one desk on its own session, detached, once it is idle;
 #                                                       a desk on itself, or ROUTE on any desk (bin/fleet-desks-restart)
 #   (desks up --model: the default comes from roles.toml [model], then opus)
-#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--reopen D] [--no-proof] [--dry-run]
+#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
 #                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
 #   fleet tick|park|reopen|cleanup|handoff|forget|restore ...   lifecycle, handled by bin/fleet-lifecycle
 #                                                       (fleet restore [--dry-run]: a fleet back after a mass death)
@@ -159,6 +159,9 @@
 #                                 The choice is stored in launch/<name>.launch.json; a resume reapplies it. See `fleet mcp`.
 #   --dry-run                     print the window script, prompt and tmux command; touch nothing
 #   --no-proof                    skip the pid / goal / session waits (tests with stub CLIs); roster is still written
+#   --resume-prompt FILE          resume mode, claude only (issue #246): FILE is the resumed session's first prompt, once
+#                                 (the window script reads and removes launch/<name>.resume.txt). fleet desks restart
+#                                 passes the standing Monitors that stopped with the old pane, to re-arm
 #   --no-desks                    launch even when the roster has no live ROUTE or DECIDE (env twin FLEET_NO_DESKS=1).
 #                                 Without it a worker or probe lane (goal, prompt, resume; so fleet reopen too) first runs
 #                                 `fleet desks up` (idempotent; --dir and --no-proof passed on), and FAILs with
@@ -347,7 +350,7 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 # ---------------------------------------------------------------- launch
 cmd_launch() {
   local cli=claude model= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 bundlereason= bundleset=0
+  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 bundlereason= bundleset=0 rpin=
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
@@ -368,6 +371,7 @@ cmd_launch() {
       --dry-run) dry=1; shift ;;
       --no-proof) noproof=1; shift ;;
       --no-desks) nodesks=1; shift ;;
+      --resume-prompt) [ $# -ge 2 ] || usage; rpin=$2; shift 2 ;;  # issue #246
       --yes) yes=1; shift ;;
       -h|--help) usage ;;
       -*) die "unknown flag $1" ;;
@@ -450,6 +454,11 @@ cmd_launch() {
       sid=$arg; resume=1 ;;
     *) usage ;;
   esac
+  if [ -n "$rpin" ]; then  # issue #246: a first prompt for a resumed claude session (fleet desks restart's re-arm)
+    [ "$resume" = 1 ] || die "--resume-prompt goes with resume mode only"
+    [ "$cli" = claude ] || die "--resume-prompt is for claude only (got --cli $cli)"
+    [ -s "$rpin" ] || die "--resume-prompt $rpin: no such file, or empty"
+  fi
 
   # issue #147: a goal-mode worker's goal file (from the condition fleet-goal writes): its costTag and, under cost
   # mode, its complexity. A relaunch is a resume or a fresh start from the lane's own handoff (fleet reopen,
@@ -734,6 +743,13 @@ cmd_launch() {
       if python3 "$ROOT/lib/fleet_cost_mode.py" is-on 2>/dev/null; then exports="$exports CLAUDE_CODE_DISABLE_ARTIFACT=1"; fi
       if [ "$resume" = 1 ]; then
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny$rflags --resume $sid"
+        if [ -n "$rpin" ]; then
+          # issue #246: the prompt is read and removed by this run of the script, so it is the resumed session's first
+          # turn once; a later rerun of the script resumes plainly
+          local q_rp; q_rp=$(printf '%q' "$ldir/$name.resume.txt")
+          pre="rp=\$(cat $q_rp 2>/dev/null); rm -f $q_rp"
+          cmd="$cmd \${rp:+-- \"\$rp\"}"
+        fi
       else
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny$rflags --session-id $sid --$first"
       fi ;;
@@ -878,6 +894,7 @@ EOF
   if [ "$dry" = 1 ]; then
     printf '## script %s\n%s\n' "$sh" "$body"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
+    [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$(cat "$rpin")"
     if [ "$cli" = agy ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir"; fi
     printf '## tmux %s\n' "$tmcmd"
     return 0
@@ -886,6 +903,7 @@ EOF
   need tmux
   mkdir -p "$ldir" "$STATE/log"
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
+  [ -z "$rpin" ] || cp "$rpin" "$ldir/$name.resume.txt" || die "could not write $ldir/$name.resume.txt"
   [ "$cli" != agy ] || agy_settings "$rdir/$role.agy.json" "$dir" > "$agyset" || die "could not write $agyset"
   printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
 

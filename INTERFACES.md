@@ -68,6 +68,11 @@ status-label           the saved `status-left` format of the fleet session, verb
 inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
+launch/<name>.resume.txt  a resumed claude session's one-shot first prompt (--resume-prompt, issue #246): the window
+                       script reads it and removes it, so only that run gets it
+desks/<DESK>.rearm.json   {desk, session_id, recordedAt, transcript, tasks: [{tool: Monitor|Bash, task_id, started,
+                       description, command, input}]}: the background tasks fleet desks restart found still running
+                       before its stop (issue #246); desks/<DESK>.rearm-prompt.txt is the resume prompt made from it
 log/fleet.log          one line per launch/exit/delivery
 wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [due tokens last woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
@@ -900,7 +905,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `OK stopped NAME pane=%N (ended leftover pid P...)`, logs `stopped pane=%N leftover=P...`.
 
 ### fleet desks up (bin/fleet-desks)
-- `fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--no-proof] [--dry-run]`, role-guarded like launch.
+- `fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]`, role-guarded like launch.
+  `--resume-prompt F` (issue #246) needs `--resume` and `--reopen D` (else FAIL, exit 1) and passes
+  `--resume-prompt F` to D's `fleet launch ... resume` only.
   A desk whose roster status is parked and whose role has roles.toml `idle_park` set is left down (`<D> parked (roles.toml
   idle_park): a message reopens it`), with or without `--resume`; `--reopen D` lifts that for D only. `fleet reopen D` of a
   desk runs `fleet desks up --only D --reopen D` (with `--resume`, or `--handoff` and the roster model under `--fresh`),
@@ -973,7 +980,20 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   menu, a question picker, an unrecognized screen (`no empty prompt at the cursor (...)`); vim NORMAL mode with an
   empty box is idle; the box's text is never printed, logged or sent). Past `--timeout` (default 900): `FAIL DESK still busy after Ns (why):
   nothing stopped`, exit 1. Then `fleet stop` DESK (a dead pane skips it)
-  and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof]`, both without FLEET_ROLE.
+  and `fleet desks up --only DESK --resume --reopen DESK [--dir <roster dir>] [--no-proof] [--resume-prompt F]`, both
+  without FLEET_ROLE. Re-arm (issue #246): when a read saw `status` `shell` and the desk's roster cli is claude (or
+  unset), before the stop `lib/fleet_bg_tasks.py live --transcript <CHOME>/projects/*/<sid>.jsonl --since <roster
+  resumedAt, else at>` lists the background tasks still running: assistant `tool_use` Monitor, or Bash with
+  `run_in_background: true`, whose `tool_result` gave a task id (`Monitor started (task X`, `running in background with
+  ID: X`), with no end: no `<task-notification>` naming it with `<status>completed|failed|killed|stopped</status>` or
+  `[Monitor expired after`, no TaskStop/KillShell/KillBash naming it, and (Monitor, not `persistent`) start +
+  `timeout_ms` still ahead; identical inputs listed once. A non-empty list is written to `$FLEET_STATE/desks/DESK.rearm.json`
+  and `fleet_bg_tasks.py prompt` turns it into `desks/DESK.rearm-prompt.txt`: one `Monitor <input JSON>` line per
+  Monitor to re-arm first, `Bash <input JSON>` lines for background shells (re-run only a standing watch), passed as
+  `--resume-prompt`; claude gets it as `--resume SID -- "<prompt>"`, its first turn. Log: `re-arm: N background
+  task(s) still running, recorded in ...`; outcome line: `its resume prompt told it to re-arm first the N background
+  task(s) that stopped with the old pane (...)`. No transcript, a read error or an empty list: a `re-arm: ...` log line,
+  no prompt, and the outcome line keeps `re-arm any standing Monitor or watch now`; it never fails the restart.
   Checks: a new live pane, the same `session_id`, and `ROLE-CURRENT ok|FAIL|unverified`: the launch script was
   rewritten by this run, and the role text the relaunch runs on starts with the kit's `roles/<role>.md`. claude: the
   script's `--append-system-prompt-file`. codex, kiro, agy, opencode (issue #172): the script passes the role
