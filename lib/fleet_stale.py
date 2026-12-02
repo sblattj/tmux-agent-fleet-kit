@@ -6,7 +6,8 @@ Pure helpers first (no file or mesh access), then the two small ledgers, then a 
   match(calls, events)        open calls x WATCH events -> one hit per (call, claim, ref): the ref changed
   stale_line(hit)             'STALE Q92 claim c1: ref acme/widget#333 changed (pr.merged) <eid>'  (WATCH -> DECIDE)
   recheck_due(calls, now)     open calls whose recheckAfter has passed
-  recheck_line(call)          'RECHECK Q12 from <asker>: recheckAfter <iso> passed'               (WATCH -> DECIDE)
+  recheck_line(call, note)    'RECHECK Q12 from <asker>: recheckAfter <iso> passed[; <note>]'     (WATCH -> DECIDE)
+  check_pinned(call)          issue #280: a due call's pinned PR re-read: unchanged / moved / failed
   parse_recheck(value, now)   ISO 8601 UTC or a duration (30m, 4h, 2d) -> ISO 8601 UTC
 
 Call TTL (issue #140): every open call goes stale on time alone, even with no recheckAfter.
@@ -40,7 +41,7 @@ import re
 import sys
 
 STALE_LINE = re.compile(r"^STALE\s+(Q\d+)\s+claim\s+([A-Za-z0-9_.-]+):\s+ref\s+(\S+)\s+changed\s+\(([^)]*)\)\s+(\S+)\s*$")
-RECHECK_LINE = re.compile(r"^RECHECK\s+(Q\d+)\s+from\s+(\S+):\s+recheckAfter\s+(\S+)\s+passed\s*$")
+RECHECK_LINE = re.compile(r"^RECHECK\s+(Q\d+)\s+from\s+(\S+):\s+recheckAfter\s+(\S+)\s+passed(?:;\s*(.*?))?\s*$")
 _DUR = re.compile(r"^\s*(\d+)\s*([mhd])\s*$", re.I)
 _ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 REF_MAX = 500
@@ -202,14 +203,22 @@ def recheck_due(calls, now=None):
     return out
 
 
-def recheck_line(call):
-    return "RECHECK %s from %s: recheckAfter %s passed" % (call["id"], _one_word(call.get("from") or "unknown"),
+def recheck_line(call, note=None):
+    """Issue #280: NOTE (what moved on a pinned PR, or why it could not be read) rides after '; '."""
+    line = "RECHECK %s from %s: recheckAfter %s passed" % (call["id"], _one_word(call.get("from") or "unknown"),
                                                          due_iso(call))
+    note = " ".join(str(note or "").split())
+    return "%s; %s" % (line, note) if note else line
 
 
 def parse_recheck_line(line):
     m = RECHECK_LINE.match(line or "")
-    return {"id": m.group(1), "from": m.group(2), "recheckAfter": m.group(3)} if m else None
+    if not m:
+        return None
+    out = {"id": m.group(1), "from": m.group(2), "recheckAfter": m.group(3)}
+    if m.group(4):
+        out["note"] = m.group(4)
+    return out
 
 
 def ask_revise_text(hit):
@@ -219,11 +228,12 @@ def ask_revise_text(hit):
                 hit["id"], hit["claim"], hit["ref"], hit["type"], hit["id"]))
 
 
-def recheck_text(call):
-    return ("[DECIDE] %s is still open and its recheck time (%s, %s) has passed. Re-check what the call rests on: "
+def recheck_text(call, note=None):
+    return ("[DECIDE] %s is still open and its recheck time (%s, %s) has passed%s. Re-check what the call rests on: "
             "if nothing moved, call decision_refresh on %s (or run `fleet decisions refresh-call %s --note ...`); if "
             "anything moved, call decision_revise on %s (or `fleet decisions revise %s ... --why ...`)." % (
-                call["id"], due_iso(call), age_text(call), call["id"], call["id"], call["id"], call["id"]))
+                call["id"], due_iso(call), age_text(call), (" (WATCH: %s)" % note) if note else "", call["id"],
+                call["id"], call["id"], call["id"]))
 
 
 # ---------------------------------------------------------------- call TTL (issue #140)
@@ -509,8 +519,30 @@ def new_stale(ledger_path, hits, now=None):
     return fresh
 
 
-def new_recheck(ledger_path, calls, now=None):
-    """Due calls not yet flagged for this recheckAfter value; appends them and returns them."""
+def recheck_unflagged(ledger_path, calls):
+    """Issue #280: due calls not yet in the recheck ledger for their due time (nothing written)."""
+    seen = {recheck_key(r) for r in read_jsonl(ledger_path)}
+    return [c for c in calls if "%s|%s" % (c.get("id"), due_iso(c)) not in seen]
+
+
+def check_pinned(call, read=None):
+    """Issue #280: re-read a due call's pinned PR subject. Returns (None, None) when the call pins no subject, else
+    ('unchanged', current), ('moved', 'head abc1234 -> def5678; state open -> merged') or ('failed', reason)."""
+    subj = call.get("subject") if isinstance(call, dict) else None
+    if not isinstance(subj, dict) or not subj.get("ref"):
+        return None, None
+    try:
+        cur = (read or read_subject)(subj["ref"])
+    except RuntimeError as e:
+        return "failed", " ".join(str(e).split())[:200]
+    moved = subject_moved(subj, cur)
+    return ("moved", "; ".join(moved)) if moved else ("unchanged", cur)
+
+
+def new_recheck(ledger_path, calls, now=None, notes=None):
+    """Due calls not yet flagged for this recheckAfter value; appends them and returns them. NOTES {id: text}
+    (issue #280) rides on each one's RECHECK line."""
+    notes = notes or {}
     seen = {recheck_key(r) for r in read_jsonl(ledger_path)}
     at = iso(now or utcnow())
     fresh, recs = [], []
@@ -520,7 +552,7 @@ def new_recheck(ledger_path, calls, now=None):
             continue
         seen.add(k)
         fresh.append(c)
-        recs.append({"at": at, "id": c["id"], "recheckAfter": due_iso(c), "line": recheck_line(c)})
+        recs.append({"at": at, "id": c["id"], "recheckAfter": due_iso(c), "line": recheck_line(c, notes.get(c["id"]))})
     append_jsonl(ledger_path, recs)
     return fresh
 

@@ -1021,7 +1021,7 @@ def _stale_intake(line, out, desk):
         _skip(out, "%s (already pinged)" % line[:80], "already pinged")
         return True
     asker = row.get("from")
-    res = mesh.deliver(desk, asker, stale.recheck_text(row)) if asker else "no asker"
+    res = mesh.deliver(desk, asker, stale.recheck_text(row, r.get("note"))) if asker else "no asker"
     stale.append_jsonl(lp, [{"at": mesh.now(), "id": r["id"], "recheckAfter": r["recheckAfter"], "to": asker,
                              "result": res}])
     out.setdefault("recheck", []).append({"id": r["id"], "to": asker, "result": res})

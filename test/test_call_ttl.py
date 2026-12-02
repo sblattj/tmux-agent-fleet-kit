@@ -387,5 +387,103 @@ class TestRefresh(TtlBase):
         self.assertFalse(stale.age_info(row)["stale"])
 
 
+
+# ------------------------------------------------------------------ 5. WATCH re-checks a pinned PR itself (#280)
+
+class TestWatchRechecksPinnedPr(TtlBase):
+    """Issue #280: a due call pinned to a PR is re-read by WATCH. Unchanged: refreshed, nothing to DECIDE, one WATCH
+    log line. Moved or unreadable: the RECHECK line as before, naming what changed or that the check failed."""
+
+    def setUp(self):
+        super().setUp()
+        self.W = _load("fleet_watch_t280", os.path.join(ROOT, "lib", "fleet_watch.py"))
+        self.eng = self.W.Engine(self.state, {})
+
+    def run_stale(self):
+        result = {}
+        self.eng._stale([], datetime.datetime.now(datetime.timezone.utc), result)
+        return result
+
+    def rechecks(self):
+        return [ln for m in self.inbox("DECISIONS") for ln in m["text"].splitlines() if ln.startswith("RECHECK ")]
+
+    def gh_calls(self):
+        try:
+            with open(self.gh + ".argv") as f:
+                return f.read().count("headRefOid,state,reviewDecision,updatedAt")
+        except OSError:
+            return 0
+
+    def watch_log(self):
+        try:
+            with open(os.path.join(self.state, "watch", "watch.log")) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def open_pinned(self):
+        cid = self.open_pr_call(hours=5)  # pinned at HEAD1 on open, then aged past its 2h TTL
+        self.assertTrue(stale.age_info(self.rows()[cid])["stale"])
+        return cid
+
+    def test_unchanged_head_is_refreshed_without_a_recheck(self):
+        cid = self.open_pinned()
+        plain = self.open_pr_call(subject=False, hours=5)  # control: an unpinned due call still gets its RECHECK
+        was = stale.due_at(self.rows()[cid])
+        res = self.run_stale()
+        lines = self.rechecks()
+        self.assertEqual([ln.split()[1] for ln in lines], [plain], lines)
+        self.assertTrue(lines[0].endswith(" passed"), lines[0])  # an unpinned line is unchanged byte for byte
+        row = self.rows()[cid]
+        self.assertGreater(stale.due_at(row), was)
+        self.assertFalse(stale.age_info(row)["stale"])
+        self.assertEqual(row["refreshedBy"], "WATCH")
+        self.assertEqual(row["subject"]["headSha"], HEAD1)
+        self.assertEqual(row["subject"]["pinnedAt"], row["refreshedAt"])
+        self.assertEqual(res.get("recheckRefreshed"), 1, res)
+        self.assertIn("recheck %s: subject acme/widget#12 unchanged" % cid, self.watch_log())
+
+    def test_new_head_sends_a_recheck_naming_the_change(self):
+        cid = self.open_pinned()
+        self.pr(HEAD2)
+        self.run_stale()
+        lines = self.rechecks()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"^RECHECK %s from pr-acme-widget-12: recheckAfter \S+ passed; "
+                                   r"moved: head abc1234 -> def5678$" % cid)
+        self.assertNotIn("refreshedBy", self.rows()[cid])
+        n = self.gh_calls()
+        self.run_stale()  # already flagged for this due time: no second gh read, no second line
+        self.assertEqual(self.gh_calls(), n)
+        self.assertEqual(len(self.rechecks()), 1)
+        os.environ["FLEET_NAME"] = "DECISIONS"  # DECIDE intake still parses the longer line and pings the asker
+        try:
+            dec = _load("fleet_decisions_t280", os.path.join(ROOT, "lib", "fleet_decisions.py"))
+            out = dec.intake(lines[0])
+        finally:
+            os.environ.pop("FLEET_NAME", None)
+        self.assertEqual([r["id"] for r in out.get("recheck", [])], [cid], out)
+        pings = [m["text"] for m in self.inbox("pr-acme-widget-12") if "recheck time" in m["text"]]
+        self.assertEqual(len(pings), 1, pings)
+        self.assertIn("head abc1234 -> def5678", pings[0])
+
+    def test_merged_pr_sends_a_recheck_naming_the_state(self):
+        cid = self.open_pinned()
+        self.pr(HEAD1, state="MERGED")
+        self.run_stale()
+        self.assertEqual(len(self.rechecks()), 1)
+        self.assertIn("moved: state open -> merged", self.rechecks()[0])
+        self.assertIn(cid, self.rechecks()[0])
+
+    def test_gh_failure_still_sends_a_recheck(self):
+        cid = self.open_pinned()
+        open(self.gh + ".fail", "w").close()
+        self.run_stale()
+        lines = self.rechecks()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"^RECHECK %s .* passed; subject check failed: .*HTTP 401" % cid)
+        self.assertNotIn("refreshedBy", self.rows()[cid])
+
+
 if __name__ == "__main__":
     unittest.main()

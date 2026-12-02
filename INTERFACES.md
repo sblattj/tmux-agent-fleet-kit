@@ -313,7 +313,7 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   and the exact-repeat check: a stale row has `b.kind` `stale`, grounded in the ledger line; choose B + confirm sends
   the asker a request to `decision_revise` and leaves the call unchanged and open. `intake` lists `STALE` lines under
   `stale` and pings the asker once per `RECHECK` line (`decide/recheck-pinged.jsonl`), only while the call is open
-  with the same `recheckAfter`.
+  with the same `recheckAfter`; a `; moved: ...` or `; subject check failed: ...` suffix (#280) rides in the ping.
 - `FYI` intake delivers `FYI <n> events: <eids> decidedBy: decide:probe` to ROUTE once per eid set
   (`decide/fyi-forwarded.json`) and logs a `fleet_probe_contract.log_row("fyi-forward", ...)` row. Rows with an `action`
   key are not Called answers.
@@ -1730,7 +1730,14 @@ Stale open calls (issue #63, lib/fleet_stale.py):
 - One `STALE <Qn> claim <claim id>: ref <ref> changed (<type>) <eid>` line per (call, claim, ref, eid), ledger
   `watch/stale.jsonl`; one `RECHECK <Qn> from <asker>: recheckAfter <iso> passed` line per (call, recheckAfter),
   ledger `watch/recheck.jsonl`. All of a run's lines go to DECIDE in one message; `run --json` adds `stale` and
-  `recheck` counts. `python3 lib/fleet_stale.py scan` prints what would match now; `... candidates` prints refresh
+  `recheck` counts.
+- Issue #280: a due call that pins a PR `subject` is re-read first (`gh pr view`, the same read and comparison as the
+  #140 pick gate). Head and state unchanged: WATCH sets the row's `refreshedAt` (`refreshedBy: WATCH`) and
+  `subject.pinnedAt` to now, drops a passed `recheckAfter`, sends DECIDE nothing and writes one
+  `recheck <Qn>: subject <ref> unchanged ...` line to `watch/watch.log` (`run --json` adds `recheckRefreshed`). Moved
+  or unreadable: the RECHECK line goes as before with a suffix, `...passed; moved: head abc1234 -> def5678` (or
+  `state open -> merged`) or `...passed; subject check failed: <reason>`; DECIDE intake passes the suffix on in the
+  asker's ping. Calls with no subject get the plain line, unchanged. `python3 lib/fleet_stale.py scan` prints what would match now; `... candidates` prints refresh
   candidates as JSON lines.
 
 ### WATCH sources: per-kind config keys and change types

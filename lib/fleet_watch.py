@@ -838,11 +838,54 @@ class Engine:
         DECIDE as STALE / RECHECK lines, each once (ledgers in watch/). Exact ref or url match only."""
         calls = [d for d in mesh.decisions() if stale.is_open(d)]
         hits = stale.new_stale(os.path.join(self.p["dir"], "stale.jsonl"), stale.match(calls, pool), now)
-        due = stale.new_recheck(os.path.join(self.p["dir"], "recheck.jsonl"), stale.recheck_due(calls, now), now)
-        lines = [stale.stale_line(h) for h in hits] + [stale.recheck_line(c) for c in due]
+        ledger = os.path.join(self.p["dir"], "recheck.jsonl")
+        send, notes, refreshed = [], {}, 0
+        for c in stale.recheck_unflagged(ledger, stale.recheck_due(calls, now)):
+            try:  # issue #280: a call pinned to a PR whose head and state did not move is refreshed, not sent
+                verdict, info = stale.check_pinned(c)
+                if verdict == "unchanged" and self._refresh_pinned(c, now):
+                    refreshed += 1
+                    continue
+            except Exception as e:  # noqa: BLE001  any failure falls back to today's RECHECK line
+                verdict, info = "failed", type(e).__name__
+            if verdict == "moved":
+                notes[c["id"]] = "moved: " + info
+            elif verdict == "failed":
+                notes[c["id"]] = "subject check failed: " + redact(info)
+            send.append(c)
+        due = stale.new_recheck(ledger, send, now, notes)
+        lines = [stale.stale_line(h) for h in hits] + [stale.recheck_line(c, notes.get(c["id"])) for c in due]
         result["stale"], result["recheck"] = len(hits), len(due)
+        if refreshed:
+            result["recheckRefreshed"] = refreshed
         if lines:
             _send(mesh.desk_name(), "\n".join(lines))
+
+    def _refresh_pinned(self, call, now):
+        """Issue #280: the pinned PR of due CALL is unchanged: restart its clock (refreshedAt, subject.pinnedAt, a
+        passed recheckAfter dropped) under the decisions lock and log one WATCH line; nothing goes to DECIDE. False
+        (send the RECHECK) when the row changed since it was read or is still due afterwards."""
+        cid, was, at = call["id"], stale.due_iso(call), stale.iso(now)
+        ref = (call.get("subject") or {}).get("ref")
+
+        def fn(r):
+            subj = r.get("subject")
+            if (r.get("status") != "open" or stale.due_iso(r) != was or not isinstance(subj, dict)
+                    or subj.get("ref") != ref):
+                raise ValueError("changed")
+            r["refreshedAt"], r["refreshedBy"] = at, WATCH_NAME
+            r.pop("recheckAfter", None)
+            subj["pinnedAt"] = at
+        try:
+            row = mesh.update_decision(cid, fn)
+        except ValueError:
+            return False
+        nxt = stale.due_at(row)
+        if not nxt or nxt <= now:
+            return False
+        wlog(self.state, "recheck %s: subject %s unchanged (%s), refreshed; next due %s" % (
+            cid, ref, mesh.subject_text(row.get("subject")), stale.iso(nxt)), now)
+        return True
 
     def _wake_pr_loops(self, pool, result):
         """Issue #115: an event on a PR that has a registered loop (ref = its key, a push to its branch, or its url)
