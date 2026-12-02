@@ -132,6 +132,15 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   runs dry under load) is retried with backoff (0.2, 0.5, 1, then 2 s) for `FLEET_PANE_RETRY` seconds (default 30).
   If it still fails, `FAIL tmux new-window failed (index N): <tmux's error>` (or `split-window`) carries tmux's own
   text (#190).
+- Every pane the kit opens goes through the same bound (#225): shell callers source `lib/fleet_tmux_pane.sh`
+  (`tm_new_pane`: bin/fleet, bin/fleet-desks, bin/fleet-desks-restart), Python callers use `fleet_mesh.tmux_new_pane`
+  (fleet watch live-nudge, fleet listen). new-session (the fleet session, the bg session) is retried too. Never
+  retried, returned at once: a taken index (`index N in use`), `duplicate session`, and a target tmux `can't find`.
+  `fleet listen` that still fails prints `FAIL tmux: <tmux's error>`; `fleet desks restart` prints `FAIL could not open
+  a window in tmux session <bg>: <tmux's error>` (or `could not start tmux session <bg>: ...`) and frees its lock;
+  `fleet watch live-nudge ensure` prints `live-nudge: could not start its tmux window in session <bg>: <tmux's error>`.
+  The live-nudge SessionStart hook retries for at most 8 s (min of that and `FLEET_PANE_RETRY`), inside its 20 s hook
+  timeout, so a dry pool costs the watcher window, never the hook's ARM text.
 - The window script (bash) unsets CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT
   CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT
   CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH, exports FLEET_NAME=<name> FLEET_STATE, logs start/exit.

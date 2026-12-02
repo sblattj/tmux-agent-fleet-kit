@@ -333,8 +333,9 @@ def bg_session():
     return (os.environ.get("FLEET_TMUX_SESSION") or "fleet") + "-bg"
 
 
-def ensure():
-    """Start `run` in a detached tmux window of bg_session() unless one already runs. Returns a status line."""
+def ensure(retry=None):
+    """Start `run` in a detached tmux window of bg_session() unless one already runs. Returns a status line. A window
+    tmux fails to fork (a dry pty pool, issue #190) is retried for `retry` seconds (default FLEET_PANE_RETRY, 30)."""
     if running():
         return "live-nudge: already running (pid %s)" % _pid()
     bg = bg_session()
@@ -347,10 +348,16 @@ def ensure():
         argv = ("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=%s:" % bg, "-n", "live-nudge", cmd)
     else:
         argv = ("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", bg, "-n", "live-nudge", cmd)
-    pane = (mesh._tmux_out(*argv) or "").strip()
+    out, err = mesh.tmux_new_pane(*argv, retry=retry)
+    pane = (out or "").strip()
     if not pane:
-        return "live-nudge: could not start its tmux window in session %s" % bg
+        return "live-nudge: could not start its tmux window in session %s%s" % (bg, ": " + err if err else "")
     return "live-nudge: started in tmux session %s (pane %s)" % (bg, pane)
+
+
+# the SessionStart hook has 20 s (roles/watch.claude.json): its pane retry stops well inside that, so a dry pty pool
+# costs the watcher window, never the hook's ARM text
+HOOK_PANE_RETRY = 8
 
 
 def hook(stdin_text):
@@ -363,7 +370,7 @@ def hook(stdin_text):
         files = fresh_files()
         if files:
             text += " Newest live transcript: %s." % files[-1][1]
-        text += " (%s)" % ensure()
+        text += " (%s)" % ensure(retry=min(mesh.pane_retry(), HOOK_PANE_RETRY))
     except Exception as e:
         text += " (live-nudge watcher not checked: %s)" % e
     return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})

@@ -50,6 +50,7 @@ CHOME=${FLEET_CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
+. "$ROOT/lib/fleet_tmux_pane.sh"  # tm_new_pane: bounded retry of a pane tmux fails to fork (#190)
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
 pane_alive() { [ -n "${1:-}" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$1 0"; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
@@ -278,10 +279,13 @@ rs=$STATE/launch/desk-restart-$desk.sh
 } > "$rs"
 chmod 700 "$rs"
 if tm has-session -t "=$BG" 2>/dev/null; then
-  bp=$(tm new-window -d -P -F '#{pane_id}' -t "=$BG:" -n "$WIN" "bash $(printf %q "$rs")") || { rm -rf "${LOCK:?}"; die "could not open a window in tmux session $BG"; }
+  tm_new_pane new-window -d -P -F '#{pane_id}' -t "=$BG:" -n "$WIN" "bash $(printf %q "$rs")" \
+    || { rm -rf "${LOCK:?}"; die "could not open a window in tmux session $BG: ${TMERR:-no error text}"; }
 else
-  bp=$(tm new-session -d -P -F '#{pane_id}' -s "$BG" -n "$WIN" "bash $(printf %q "$rs")") || { rm -rf "${LOCK:?}"; die "could not start tmux session $BG"; }
+  tm_new_pane new-session -d -P -F '#{pane_id}' -s "$BG" -n "$WIN" "bash $(printf %q "$rs")" \
+    || { rm -rf "${LOCK:?}"; die "could not start tmux session $BG: ${TMERR:-no error text}"; }
 fi
+bp=$PANE
 echo "OK restart of $desk queued in tmux session $BG (window $WIN, pane $bp), detached from this pane"
 echo "It waits for $desk to go idle (up to ${timeout}s), then stops it and resumes session $sid; $desk and ROUTE get the outcome."
 echo "Log: $LOG (tail -f it)"

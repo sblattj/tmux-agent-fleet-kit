@@ -95,6 +95,7 @@ FLEET=$BINDIR/fleet
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
+. "$BINDIR/../lib/fleet_tmux_pane.sh"  # tm_new_pane: bounded retry of a pane tmux fails to fork (#190)
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
 pane_alive() { [ -n "${1:-}" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$1 0"; }
 live() { pane_alive "$(roster_get "$1" pane)"; } # name -> 0 when its roster pane is a live tmux pane
@@ -548,18 +549,12 @@ status_pane() { # the WATCH window's non-LLM pane: `fleet watch status`, split u
   pane_alive "$wp" || { echo "no live WATCH desk: no WATCH status pane"; return 0; }
   sp=$(tm list-panes -s -t "=$SESSION" -F '#{pane_id} #{pane_dead} #{@fleet-watch-status}' 2>/dev/null | awk '$2==0 && $3==1 {print $1; exit}')
   if [ -n "$sp" ]; then echo "WATCH status pane already live (pane $sp)"; return 0; fi
-  # issue #190: under load the pty pool can run dry for a moment ("fork failed: Device not configured"): retry with a
-  # bound (FLEET_PANE_RETRY, 30 s), and a split that still fails is a warning, never the end of desks up
-  local ef end=$(( $(date +%s) + ${FLEET_PANE_RETRY:-30} ))
-  ef=$(mktemp "$STATE/.tmerr.XXXXXX")
-  until sp=$(tm split-window -v -d -l 12 -t "$wp" -P -F '#{pane_id}' \
-    "env FLEET_STATE=$(printf %q "$STATE") $(printf %q "$FLEET") watch status" 2>"$ef"); do
-    if [ "$(date +%s)" -ge "$end" ]; then
-      echo "WARN no WATCH status pane: tmux split-window failed: $(tr '\n' ' ' < "$ef")" >&2; rm -f "$ef"; return 0
-    fi
-    sleep 1
-  done
-  rm -f "$ef"
+  # issue #190: under load the pty pool can run dry for a moment ("fork failed: Device not configured"): tm_new_pane
+  # retries with a bound (FLEET_PANE_RETRY, 30 s), and a split that still fails is a warning, never the end of desks up
+  tm_new_pane split-window -v -d -l 12 -t "$wp" -P -F '#{pane_id}' \
+    "env FLEET_STATE=$(printf %q "$STATE") $(printf %q "$FLEET") watch status" \
+    || { echo "WARN no WATCH status pane: tmux split-window failed: ${TMERR:-no error text}" >&2; return 0; }
+  sp=$PANE
   tm set-option -p -t "$sp" @fleet-watch-status 1
   tm select-pane -t "$sp" -T WATCH-status
   echo "OK WATCH status pane $sp"

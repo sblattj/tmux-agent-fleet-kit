@@ -1,0 +1,28 @@
+# lib/fleet_tmux_pane.sh: open a tmux pane with a bounded retry (sourced by bin/fleet, bin/fleet-desks and
+# bin/fleet-desks-restart; issues #190, #225). The caller defines tm (tmux on the fleet's socket) and STATE.
+# Python's twin is fleet_mesh.tmux_new_pane: same bound, same backoff, same errors that are never retried.
+#
+# tm_new_pane new-window|split-window|new-session args... -> sets PANE (tmux's -P output) or TMERR (tmux's error text).
+# Returns 0; 2 when the window index was taken (the caller picks another index); 1 on any other failure. Under load the
+# machine's pty pool can run dry for a moment and tmux then fails with "fork failed: Device not configured" or "create
+# pty failed": any failure is retried with backoff (0.2, 0.5, 1, then 2 s) for FLEET_PANE_RETRY seconds (default 30),
+# except the ones a retry can't fix, which return at once: a taken index, a session that already exists, and a target
+# tmux can't find.
+tm_new_pane() {
+  local ef end delay=0.2 out
+  PANE= TMERR=
+  mkdir -p "$STATE"
+  ef=$(mktemp "$STATE/.tmerr.XXXXXX")
+  end=$(( $(date +%s) + ${FLEET_PANE_RETRY:-30} ))
+  while :; do
+    if out=$(tm "$@" 2>"$ef"); then PANE=$out; rm -f "$ef"; return 0; fi
+    TMERR=$(tr '\n' ' ' < "$ef"); TMERR=${TMERR% }
+    case $TMERR in
+      *"index "*" in use"*) rm -f "$ef"; return 2 ;;
+      *"duplicate session"*|*"can't find"*) rm -f "$ef"; return 1 ;;
+    esac
+    [ "$(date +%s)" -lt "$end" ] || { rm -f "$ef"; return 1; }
+    sleep "$delay"
+    case $delay in 0.2) delay=0.5 ;; 0.5) delay=1 ;; *) delay=2 ;; esac
+  done
+}

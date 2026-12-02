@@ -1271,10 +1271,10 @@ def place_in_tmux(argv, right_of, name):
             args = ["new-window", "-d", "-t", sess + ":", "-n", name, "-c", os.getcwd(), "-P", "-F", "#{pane_id}", cmd]
         else:
             args = ["new-session", "-d", "-s", sess, "-n", name, "-c", os.getcwd(), "-P", "-F", "#{pane_id}", cmd]
-    p = subprocess.run(mesh._tmux_argv(*args), capture_output=True, text=True)
-    if p.returncode != 0:
-        raise SystemExit("FAIL tmux: %s" % (p.stderr.strip() or p.returncode))
-    pane_id = p.stdout.strip()
+    out, err = mesh.tmux_new_pane(*args)  # issue #190: a pane tmux fails to fork is retried for FLEET_PANE_RETRY s
+    if err is not None:
+        raise SystemExit("FAIL tmux: %s" % err)
+    pane_id = out.strip()
     mesh.log("listener %s opened pane=%s" % (name, pane_id))
     print("OK listener %s pane=%s" % (name, pane_id))
     return 0

@@ -612,6 +612,46 @@ def _tmux_out(*args):
     return p.stdout if p.returncode == 0 else None
 
 
+# errors a retry can't fix: tm_new_pane in lib/fleet_tmux_pane.sh returns at once on the same ones (#225)
+_PANE_PERMANENT = ("duplicate session", "can't find")
+
+
+def pane_retry():
+    """FLEET_PANE_RETRY in seconds (default 30): how long a pane tmux fails to fork is retried (issue #190)."""
+    try:
+        return max(0.0, float(os.environ.get("FLEET_PANE_RETRY") or 30))
+    except ValueError:
+        return 30.0
+
+
+def tmux_new_pane(*args, retry=None):
+    """Run tmux new-window|split-window|new-session args (with -P) and return (pane_output, None) or (None, error).
+    Issue #190's bound for Python callers (twin of tm_new_pane in lib/fleet_tmux_pane.sh): under load the machine's
+    pty pool can run dry for a moment and tmux then fails with "fork failed: Device not configured" or "create pty
+    failed". A failed call is retried with backoff (0.2, 0.5, 1, then 2 s) until `retry` seconds have passed (default
+    FLEET_PANE_RETRY, 30). A taken index, an existing session, a missing target and a 15 s timeout (the pane may exist)
+    are never retried. Only a nonzero exit counts as a failure: exit 0 with no output is returned as is."""
+    end = time.time() + (pane_retry() if retry is None else retry)
+    delay = 0.2
+    while True:
+        try:
+            p = subprocess.run(_tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+                               universal_newlines=True)
+        except subprocess.TimeoutExpired:
+            return None, "tmux timed out after 15s"
+        except OSError as e:
+            return None, str(e)
+        if p.returncode == 0:
+            return p.stdout, None
+        err = " ".join((p.stderr or "").split()) or "tmux exit %d" % p.returncode
+        if (" in use" in err and "index " in err) or any(k in err for k in _PANE_PERMANENT):
+            return None, err
+        if time.time() + delay > end:
+            return None, err
+        time.sleep(delay)
+        delay = {0.2: 0.5, 0.5: 1.0}.get(delay, 2.0)
+
+
 def _read_screen(pane):
     """(screen, cx, cy, in_mode) for pane, or None when tmux can't read it."""
     info = _tmux_out("display-message", "-p", "-t", pane, "#{cursor_x}\t#{cursor_y}\t#{pane_in_mode}")

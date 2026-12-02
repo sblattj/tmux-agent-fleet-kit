@@ -197,6 +197,7 @@ done
 BINDIR=$(cd "$(dirname "$SELF")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
 . "$ROOT/lib/fleet_cli_bin.sh"  # fleet_cli_bin: FLEET_<CLI>_BIN, PATH, then the standard install dirs (issue #125)
+. "$ROOT/lib/fleet_tmux_pane.sh"  # tm_new_pane: a pane tmux fails to fork is retried for FLEET_PANE_RETRY s (#190)
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
@@ -250,24 +251,6 @@ roster_merge() { # name json-patch
   fi
 }
 
-tm_new_pane() { # tmux new-window|split-window args... -> sets PANE (its -P output) or TMERR (tmux's error text)
-  # Returns 0, 2 when the window index was taken (the caller picks another index), else 1. Any other failure is
-  # retried with backoff for FLEET_PANE_RETRY seconds (default 30): under load the machine's pty pool can run dry for
-  # a moment, and tmux then fails with "fork failed: Device not configured" (issue #190).
-  local ef end delay=0.2 out
-  PANE= TMERR=
-  mkdir -p "$STATE"
-  ef=$(mktemp "$STATE/.tmerr.XXXXXX")
-  end=$(( $(date +%s) + ${FLEET_PANE_RETRY:-30} ))
-  while :; do
-    if out=$(tm "$@" 2>"$ef"); then PANE=$out; rm -f "$ef"; return 0; fi
-    TMERR=$(tr '\n' ' ' < "$ef"); TMERR=${TMERR% }
-    case $TMERR in *"index "*" in use"*) rm -f "$ef"; return 2 ;; esac
-    [ "$(date +%s)" -lt "$end" ] || { rm -f "$ef"; return 1; }
-    sleep "$delay"
-    case $delay in 0.2) delay=0.5 ;; 0.5) delay=1 ;; *) delay=2 ;; esac
-  done
-}
 
 new_uuid() {
   if command -v uuidgen >/dev/null 2>&1; then uuidgen | tr 'A-Z' 'a-z'
@@ -904,7 +887,8 @@ EOF
   [ "$cli" != codex ] || marker=$(mktemp "$STATE/.marker.XXXXXX")
 
   if ! tm has-session -t "=$SESSION" 2>/dev/null; then
-    tm new-session -d -s "$SESSION" -n home -c "$dir" || die "could not create tmux session $SESSION"
+    tm_new_pane new-session -d -s "$SESSION" -n home -c "$dir" \
+      || die "could not create tmux session $SESSION: ${TMERR:-no error text}"
   fi
   status_label_apply || true  # saved or env label (issue #44); no label means no tmux option call
   passthrough_apply  # allow-passthrough on, server-wide, unless FLEET_DESK_PASSTHROUGH is set to anything but 1

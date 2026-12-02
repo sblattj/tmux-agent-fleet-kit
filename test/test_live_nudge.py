@@ -18,6 +18,20 @@ from test_mesh import FAKE_TMUX, FLEET_FAKE, calls, keys  # noqa: E402
 TMUX = FAKE_TMUX.replace("  list-panes)", "  new-window|new-session) printf '%%77\\n' ;;\n"
                          "  has-session) if [ -f \"$0.nobg\" ]; then exit 1; fi ;;\n  list-panes)", 1)
 assert TMUX != FAKE_TMUX
+# issue #190: with a "$0.ptyfail" counter K > 0 the next K pane-creating calls fail the way tmux does when the machine's
+# pty pool runs dry (text from "$0.ptyerr" when set), serially, with no load; each failure counts K down
+PTY = """case "$3" in
+  new-window|new-session|split-window)
+    k=$(cat "$0.ptyfail" 2>/dev/null || echo 0)
+    if [ "$k" -gt 0 ]; then
+      echo $((k - 1)) > "$0.ptyfail"
+      if [ -f "$0.ptyerr" ]; then cat "$0.ptyerr" >&2; else echo "create window failed: fork failed: Device not configured" >&2; fi
+      exit 1
+    fi ;;
+esac
+case "$3" in"""
+TMUX = TMUX.replace('case "$3" in', PTY, 1)
+assert "ptyfail" in TMUX
 
 
 class TestLiveNudge(unittest.TestCase):
@@ -149,6 +163,64 @@ class TestLiveNudge(unittest.TestCase):
         self.assertIn("started in tmux session fleet-bg", self.nudge("ensure"))
         nw = [c for c in self.tmux_calls() if "new-window" in c]
         self.assertEqual(nw[0][2:10], ["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=fleet-bg:", "-n"])
+
+    def ptyfail(self, k, err=None):
+        with open(self.tmux + ".ptyfail", "w") as f:
+            f.write("%d\n" % k)
+        if err:
+            with open(self.tmux + ".ptyerr", "w") as f:
+                f.write(err + "\n")
+
+    def ptyleft(self):
+        with open(self.tmux + ".ptyfail") as f:
+            return int(f.read().strip())
+
+    def pane_calls(self):
+        return [c for c in self.tmux_calls() if "new-window" in c or "new-session" in c]
+
+    def test_ensure_rides_out_pty_fork_failures_new_session_issue_190(self):
+        self.ptyfail(3)
+        out = self.nudge("ensure")
+        self.assertIn("started in tmux session fleet-bg (pane %77)", out)
+        self.assertEqual(self.ptyleft(), 0)
+        self.assertEqual(len(self.pane_calls()), 4)
+
+    def test_ensure_rides_out_pty_fork_failures_new_window_issue_190(self):
+        os.remove(self.tmux + ".nobg")
+        self.ptyfail(3, "create pty failed")
+        out = self.nudge("ensure")
+        self.assertIn("started in tmux session fleet-bg (pane %77)", out)
+        self.assertEqual(self.ptyleft(), 0)
+        self.assertEqual([c[2] for c in self.pane_calls()], ["new-window"] * 4)
+
+    def test_hook_rides_out_pty_fork_failures_issue_190(self):
+        self.ptyfail(2)
+        ctx = json.loads(self.nudge("hook", stdin='{"source":"resume"}'))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("started in tmux session fleet-bg (pane %77)", ctx)
+        self.assertEqual(self.ptyleft(), 0)
+
+    def test_control_a_pool_that_stays_dry_gives_up_within_the_bound_issue_190(self):
+        # must-fail control: the shim fails more times than the retry bound allows
+        self.env["FLEET_PANE_RETRY"] = "1"
+        self.ptyfail(100000)
+        t0 = time.time()
+        out = self.nudge("ensure")
+        took = time.time() - t0
+        self.assertIn("could not start its tmux window in session fleet-bg", out)
+        self.assertIn("fork failed: Device not configured", out)
+        self.assertLess(took, 10, out)
+        self.assertGreater(len(self.pane_calls()), 1)  # it did retry before giving up
+        ctx = json.loads(self.nudge("hook", stdin="{}"))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("arm the live-call watch now", ctx)  # the hook still gives WATCH its ARM text
+        self.assertIn("could not start its tmux window", ctx)
+
+    def test_an_existing_session_is_not_retried_issue_190(self):
+        self.ptyfail(100000, "duplicate session: fleet-bg")
+        t0 = time.time()
+        out = self.nudge("ensure")
+        self.assertIn("duplicate session: fleet-bg", out)
+        self.assertEqual(len(self.pane_calls()), 1)
+        self.assertLess(time.time() - t0, 5)
 
     def test_hook_never_fails_loud(self):
         self.env["FLEET_LIVE_TO"] = "bad name!"
