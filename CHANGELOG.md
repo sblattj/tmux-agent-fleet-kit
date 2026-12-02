@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.55.3 (2026-12-02)
+
+### Fixed
+
+- `test/test_live_check_scope.sh` (the #167 LCOTHER case) and `test/test_desks_restart.sh` (the #180 "another fleet's wrapped holder" case) no longer fail on every run on a Mac with Homebrew bash first on PATH. Their fixtures wrote a lane wrapper under another fleet's state dir without the `FLEET_STATE` export the real wrapper has, so the holder inherited the test's own `FLEET_STATE`, and `fleet_name_holder.py`, which reads a holder's own `FLEET_STATE` before its ancestor wrapper, rightly counted it as this fleet's. The platform `/bin/bash` hides that env, which is why the cases passed elsewhere. The kit's code is unchanged: the fixtures now set `FLEET_STATE` the way the launcher's wrapper does, and two new cases drop it so only the wrapper ancestry decides. Both files are red on v0.55.2 and green now. (#216)
+
 ## v0.55.2 (2026-12-02)
 
 ### Fixed
