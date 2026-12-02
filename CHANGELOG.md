@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.49.2 (2026-12-01)
+
+### Fixed
+
+- `fleet launch` no longer fails at once when the machine's pty pool runs dry for a moment. Under load, tmux new-window and split-window fail with `fork failed: Device not configured` (macOS caps ptys machine-wide, shared by the live fleet and every test). Launch hid tmux's stderr and retried 5 times back to back, so it died as `tmux new-window failed (index N)`. A taken index (`index N in use`) still retries at once on the next free index. Any other failure now retries with backoff for `FLEET_PANE_RETRY` seconds (30), and the FAIL line carries tmux's own error. `fleet desks up` gives the WATCH status-pane split the same bounded retry, and a split that still fails is a WARN. `test/test_restore.sh` no longer flakes under `run_all.py`: it isolates `FLEET_CONFIG_DIR`, polls for each stub CLI instead of waiting a fixed time, prints launch output on failure, and its new section (9) injects pty fork failures through a tmux shim. A fault-injection repro passed 0/5 before the fix and 20/20 after. No desk needs a restart for the fix; lanes pick it up from the updated checkout. (#190)
+
 ## v0.49.1 (2026-12-01)
 
 ### Fixed
