@@ -336,6 +336,9 @@ class TestIntakeForward(SweepCase):
         self.assertIn("ws/app#7(as=author,host=bitbucket)", route)
         rows = jsonl(os.path.join(self.state, "decisions-log.jsonl"))
         self.assertEqual([x["action"] for x in rows], ["pr-sweep-forward"])
+        import fleet_probe_contract as PC
+        self.assertEqual(PC.validate_log_row(rows[0]), [], rows[0])
+        self.assertEqual(rows[0]["decidedBy"], PC.DECIDED_BY_PROBE)
         # control: the same file again is not forwarded twice
         subprocess.run([FLEET, "decisions", "intake", line], env=self.env(), capture_output=True, text=True,
                        timeout=60)

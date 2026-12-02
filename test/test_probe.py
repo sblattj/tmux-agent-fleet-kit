@@ -495,7 +495,9 @@ class TestLogRows(Base):
         P.fyi("CI on main went green", target="acme/widget")
         rows = logrows()
         seen = {r["action"] for r in rows}
-        self.assertEqual(seen, set(C.ALONE_ACTIONS))
+        # pr-sweep-forward is DECIDE's intake forward of WATCH's PR-SWEEP line, not a probe step;
+        # test_pr_sweep.TestIntakeForward writes and validates that row (#206)
+        self.assertEqual(seen, set(C.ALONE_ACTIONS) - {"pr-sweep-forward"})
         for r in rows:
             self.assertEqual(C.validate_log_row(r), [], r)
             self.assertEqual(r["decidedBy"], C.DECIDED_BY_PROBE)
