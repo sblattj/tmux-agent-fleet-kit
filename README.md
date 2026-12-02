@@ -10,7 +10,7 @@ Needs: bash 3.2+, tmux 3.0+, jq, python3 (stdlib only), and the CLI you launch. 
 tmux session "fleet"   (attach from any terminal: fleet attach)
   window deskA:  AUTH  | DECIDE   AUTH (top left): every login and auth problem
                  ROUTE |          ROUTE (bottom left): routes work, owns lifecycle; DECIDE (the whole right column): the only place the human answers
-  window deskB:  WATCH | LEARN    WATCH (left): watches feeds and reports, to DECIDE only; LEARN (right): the ledger of what the fleet decided and did
+  window deskB:  WATCH | LEARN    WATCH (left): the PR and ticket loop (your review requests, authored PRs, tickets) plus feeds, reported to DECIDE only; LEARN (right): the ledger of what the fleet decided and did
   window deskC:  LISTEN | OUTBOX  LISTEN (top left): follows live calls, reports to DECIDE, starts problem probes while a call is live
                  BROWSE |         BROWSE (bottom left): the shared browser, its tabs, leases and port; the other desks hand it browser tasks
                                   OUTBOX (the whole right column, only when roles.toml desks names it): every message to people, drafted to staged to sent
@@ -228,7 +228,7 @@ A lane can get the MCP servers its role needs straight from `fleet launch`, over
 |---|---|---|
 | route | owns launch, park, reopen, cleanup; routes work; reads the decisions log; never edits | Edit, Write, NotebookEdit, `git commit`, `git push` |
 | decide | the only place the human answers; relays each answer to the asker and logs it; the only desk that sends work to ROUTE | route's denies plus `fleet launch`, `park`, `stop`, `reopen` |
-| watch | turns feed events into messages to DECIDE, never to ROUTE | same as decide |
+| watch | sweeps your review requests, authored PRs and tickets, and turns them and feed events into messages to DECIDE, never to ROUTE | same as decide |
 | learn | keeps the ledger of decisions and shipped work, quizzes the human | same as decide |
 | listen | follows live calls (the live-call Monitor, `fleet probe hear`, `fleet listen`), reports to DECIDE, starts problem probes while a call is live (#208) | same as watch: no write or edit tools |
 | browse | owns the shared browser: does the coordination desks' browser tasks, reaps agent-origin tabs of gone lanes, relaunches the port | same as decide |

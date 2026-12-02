@@ -1,6 +1,6 @@
 {
   "name": "fleet-watch",
-  "description": "Fleet WATCH desk (was listener): turns feed events into messages to DECIDE, never acts. Kiro has no AskUserQuestion equivalent (UNVERIFIED); the role text routes questions.",
+  "description": "Fleet WATCH desk (was listener): the human's PR and ticket loop; sweeps their review requests, authored PRs and tickets and reports them to DECIDE, never acts. Kiro has no AskUserQuestion equivalent (UNVERIFIED); the role text routes questions.",
   "tools": [
     "*"
   ],
