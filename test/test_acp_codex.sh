@@ -26,6 +26,7 @@ export FLEET_TMUX_SOCKET=fleetacpcx-$$
 export FLEET_TMUX_SESSION=acpcxsess
 export FLEET_STATE=$T/state
 export FLEET_CODEX_BIN=$HERE/stubs/codex
+export FLEET_CLAUDE_BIN=$HERE/stubs/claude  # #325: the claude ACP check needs no real claude (CI has none)
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
 export FLEET_CONFIG_DIR=$T/fleet-config
