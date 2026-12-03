@@ -47,6 +47,7 @@ The desks are the default (issue #9): every installer ends with `fleet desks up 
 - `lib/fleet_mesh.py` is a stdlib-only stdio MCP server (`peer_list`, `peer_send`, `peer_inbox`, `decision_open`, `decision_list`, `decision_answer`) for CLIs without native messaging.
 - `peer_send to="NAME@FLEET"` reaches a lane in another fleet on another host (#93): the message goes to a relay outbox, sealed per fleet pair (X25519 + ChaCha20-Poly1305, stdlib) so the relay sees ciphertext only, and the far fleet delivers it locally once and in send order (a parked lane reopens), then a `RELAY-ACK ... delivered|queued|refused` line lands in the sender's inbox. `fleet relay send bravo "text"` with no lane named reaches bravo's ROUTE desk, the default door, and `NAME@bravo` still reaches lane NAME (#340). Peers, keys and the allowlist of lanes each peer may reach (default: every desk plus every roster lane, read when the message arrives; an `allow` list narrows it) live in `$FLEET_STATE/relay.json`; an unknown fleet is refused, never delivered locally. Neither host opens a port. Contract: INTERFACES.md, Fleet-to-fleet relay.
 - `fleet relay` moves those messages (#93): `fleet relay join --name alpha --endpoint https://relay.example.net` sets a fleet up in one command (tools, key, token, relay.json, peers, admission or an admit request for the relay's admin, start; see "Fleet to fleet: joining a relay"). Under it, `fleet relay init` makes the key, token and relay.json and prints the public key and the token's SHA-256; the relay's admin runs `fleet relay admit` with those two values; `fleet relay start` runs one agent per fleet as a side run (`ls`, `status`, `stop`) that pushes the outbox and long-polls the relay. A message for a fleet whose agent is down waits at the relay and is delivered and acked once that agent starts. Two relays speak the same protocol: `lib/fleet_relay_server.py` (stdlib, SQLite) for any host behind TLS, and a Cloudflare Worker with one Durable Object in `deploy/relay/cloudflare` (setup: its DEPLOY.md). Contract: INTERFACES.md, fleet relay.
+- `fleet relay send-file worker-1@bravo ./call-0001 --wait 120` carries files or whole directories over the relay's 64 KiB per-message cap (#335): one transfer is cut into sealed chunks of about 58 KB, the far fleet asks again for any chunk lost on the way, checks every hash, and only then moves the files into its drop dir in one rename (`$FLEET_STATE/relay/files/<from fleet>/<transfer id>/`, file names kept), so a lane never sees half a transfer. The receiving lane gets a `RELAY-FILE` line with the path; the sender gets `DELIVERED` (or `RELAY-FILE-ACK` in its inbox). No relay change: both relays carry the chunks as ordinary messages. See "Fleet to fleet: sending files".
 - `rules/AGENTS.fleet.md` holds the fleet operating rules. They're a layer on top of your home instructions, the way a subclass extends a base class (see [The rules layer](#the-rules-layer-agentsfleetmd)).
 - `skills/` has five skills: running the decisions desk, launching a goal lane, checking a peer before relaying, refuting claims before opening a call, retiring the fleet into handoffs.
 - `.claude-plugin/` (its `plugin.json` carries the MCP servers) and `hooks/hooks.json` make this checkout the Claude Code plugin `fleet` (marketplace `fleet-kit`): the skills load as `fleet:<name>`, with the fleet-mesh and pinned cdp-toolkit MCP servers and the skill add-on hook (#79).
@@ -784,6 +785,23 @@ It prints one `STEP` line per step and is safe to run again with the same flags:
 
 The output ends with `OK joined alpha on <url>`, or `JOIN INCOMPLETE: N to do (...)` naming what is left. It also prints `pub=`: give it to the fleets you talk to, so they can add you with `--peer alpha=<pub>`. The agent is a side run, so it stops at its 12 h bound; messages wait at the relay (7 days by default) until `fleet relay start` or another `join --start` brings it back.
 
+## Fleet to fleet: sending files (`fleet relay send-file`)
+
+A relay message holds at most 64 KiB. For anything bigger (a call transcript dir, a log bundle), send a file transfer:
+
+```bash
+fleet relay send-file worker-1@bravo ./call-0001 ./notes.md --wait 120
+# QUEUED 3f2a... to worker-1@bravo: 4 files, 1048576 bytes, 32 chunks
+# DELIVERED 3f2a...: 4 files, 1048576 bytes, sha256 9c1e04b2a7d3f6e1
+```
+
+- **What goes:** every file named, and every file under a named directory, with the directory's own name kept as the prefix (`call-0001/transcript.md`), all as one transfer. Symlinks are refused, and so are names the receiver would refuse (`..`, a part that starts with `.`, control characters).
+- **Who sends:** `--from LANE`, default `$FLEET_NAME`. The relay agent (`fleet relay start`) carries it; with no agent running the transfer waits in `$FLEET_STATE/relay/sending/` until one starts.
+- **`--wait S`:** wait up to S seconds for the far fleet's answer. Exit 0 `DELIVERED` (or queued, with no `--wait`), 1 `FAILED` or refused, 2 usage, 3 `WAITING` (still in flight; the agent keeps going and the answer lands in the sender's inbox as `RELAY-FILE-ACK <id> delivered|failed`).
+- **Where it lands:** on the far fleet, `$FLEET_STATE/relay/files/<from fleet>/<transfer id>/` (or `self.files_dir` in its relay.json, or `$FLEET_RELAY_DROP`), with a `.relay-manifest.json` beside the files and one line per transfer in `index.jsonl` there. The target lane gets `RELAY-FILE <id> from <lane>@<fleet>: N files, B bytes, sha256 <prefix> in <path>`, reopening it if parked.
+- **Never partial:** chunks wait in `relay/incoming/` until all of them are in and the whole-transfer and per-file SHA-256s match; then the dir appears in one rename. A lost chunk is asked for again after `FLEET_RELAY_FILE_NACK_S` (60 s) of quiet; a lost manifest or a silent receiver means the sender resends after `FLEET_RELAY_FILE_RETRY_S` (300 s); after `FLEET_RELAY_FILE_ROUNDS` (6) resend rounds the transfer fails, and a partial with no progress for `FLEET_RELAY_FILE_EXPIRE_S` (6 h) is dropped.
+- **Who may drop files on you:** any peer in relay.json, only to the lanes in its `allow` list, up to `FLEET_RELAY_FILE_MAX` (64 MiB) per transfer and 8 transfers in flight per peer. Set `"files": false` on a peer to refuse its transfers. A peer on an older kit refuses the transfer, and the sender reports `FAILED`.
+
 ## Side runs
 
 A lane starts codex, agy, gemini or any other CLI outside the fleet's panes with `fleet side run`, which launches it
@@ -959,7 +977,8 @@ python3 -m unittest test/test_listen.py # LISTEN UI: parsing, routing, secrets, 
 python3 -m unittest test/test_feed.py   # fleet feed: whosaid and ?from=N servers, resume, filler, batching, status notes, token never leaks
 python3 -m unittest test/test_relay_door.py  # default door ROUTE for a bare peer, NAME@FLEET to a roster lane, live default allowlist, explicit allow narrows
 python3 -m unittest test/test_relay.py  # NAME@FLEET over an in-process fake relay: delivery, reopen, exactly once, order, refusals, no secret leaks, no socket
-python3 -m unittest test/test_relay_agent.py  # two fleets through real relay agents and the stdlib relay on loopback: held while down, restart, revoke, init, no leaks (FLEET_RELAY_TEST_CF_DIR=<dir with node_modules> reruns them on the Cloudflare relay under wrangler dev --local)
+python3 -m unittest test/test_relay_file.py  # send-file over the fake relay with its 64 KiB cap: 1 MiB, lost chunk / manifest, resend bound, refusals, never partial
+python3 -m unittest test/test_relay_agent.py  # two fleets through real relay agents and the stdlib relay on loopback: held while down, restart, revoke, init, no leaks, a 1 MiB send-file and one with a chunk lost on the wire (FLEET_RELAY_TEST_CF_DIR=<dir with node_modules> reruns them on the Cloudflare relay under wrangler dev --local)
 bash test/test_listen.sh      # LISTEN UI in a real tmux pane on a private socket: layout, live filter, page, quit
 python3 -m unittest test/test_mesh.py   # fleet-mesh delivery, reopen, decisions log
 python3 -m unittest test/test_wake_splice.py   # typed wakes: input-box guard, and a vim NORMAL-mode fake Claude box gets the whole pointer (#38)

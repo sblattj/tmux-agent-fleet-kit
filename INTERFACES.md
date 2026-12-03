@@ -80,6 +80,10 @@ relay/secrets/{key,token}  0600 files `fleet relay init` creates (relay.json poi
 relay/agent/side.json  {"id","nonce"} of the relay agent's side-run row; relay/agent/status: ok | stalled (N: ...) | auth refused | stopped
 relay/join-request.txt the `fleet relay admit ...` line join wrote for the relay admin (public key and token SHA-256 only)
 relay/agent/log        relay agent log (no token, scheme://host only); relay/agent/lock: flock held by the one running agent
+relay/sending/<xfer>/{payload,meta.json}  an outgoing send-file transfer (#335): the joined bytes and its state (sending|sent|delivered|failed, pending chunks, rounds)
+relay/incoming/<fleet>/<xfer>/{meta.json,c/<i>}  chunks of an incoming transfer, held until all are in and the hashes match
+relay/files/<fleet>/<xfer>/  dropped transfers (files plus .relay-manifest.json); relay/files/index.jsonl one line per drop; relay/files/.staging/ build area
+relay/incoming/<fleet>/done.jsonl  {"xfer","status","detail","at"} per finished incoming transfer (dedup and re-ack of late chunks)
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
 launch/<name>.resume.txt  a resumed claude session's one-shot first prompt (--resume-prompt, issue #246): the window
@@ -1803,6 +1807,8 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   fleet's X25519 private key (base64 of 32 bytes); the token file holds its relay bearer token. Both: one line, a
   regular file you own, mode 0600, read by path only; never on argv, in env, in logs, in an inbox or in `fleet side ls`.
   `python3 lib/fleet_relay.py check` validates the config and key; `pub` prints this fleet's public key for the peer.
+  Optional: `self.files_dir` (where incoming file transfers land) and per peer `"files": false` (refuse its file
+  transfers; default true, a non-bool is a config error).
 - **Outbox items** (`relay/outbox.jsonl`, final when written; seq and append under one flock):
   `{"kind":"msg","id":<32 hex>,"from":FLEET,"to":PEER,"from_lane","to_lane","seq":<per (fleet, peer), from 1>,"ts","text"}`
   and `{"kind":"ack","id":<32 hex>,"of":<msg id>,"from","to","to_lane":<original sender lane or null>,
@@ -1829,6 +1835,27 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   `stats["recv_error"]`. Returns `{"pushed","refused","received"}`.
 - **Test fixture**: `test/relay_fake.py` (`FakeRelay`, `FakeClient`): the relay protocol in process, no socket, with
   duplicate / reorder / tamper hooks.
+- **File transfers** (`lib/fleet_relay_file.py`, issue #335): `send_file(from_lane, "LANE@FLEET", paths)` joins the
+  files (a directory keeps its own name as the prefix; symlinks refused) into one payload and spools it under
+  `relay/sending/<xfer>` (built under a temp name, then renamed in). Manifest: `{"files":[{"name","size","sha256"}],
+  "size","sha256","chunk":32768,"chunks"}`; a name is relative, `/`-separated, no empty, `.`, `..` or dot-leading
+  part, no control character, and no two names may collide case-insensitively or as file and dir. Four kinds ride in
+  sealed items next to `msg` and `ack`, but never take a seq or a `seen` row: `file-manifest {xfer, to_lane,
+  from_lane, manifest}`, `file-chunk {xfer, i, n, data(base64)}`, `file-nack {xfer, missing[], manifest?}` and
+  `file-ack {xfer, status: delivered|failed, detail}`. Chunks are sealed at push time, 64 per pump round, each with a
+  fresh wire id (the relays dedup by id); `pump_once` long-polls with `wait=0` while chunks are pending. Receiver:
+  the peer must allow `to_lane` and not set `"files": false`; size within `FLEET_RELAY_FILE_MAX` (64 MiB); at most 8
+  partials per peer. Once every chunk is in and the payload's and each file's SHA-256 match, files are written to
+  `<drop>/.staging/<xfer>` and renamed to `<drop>/<fleet>/<xfer>` (`<drop>` = relay.json `self.files_dir`, else
+  `$FLEET_RELAY_DROP`, else `relay/files`), then `index.jsonl` gets `{"xfer","from","from_lane","to_lane","files",
+  "size","sha256","at","path"}`, the lane gets `RELAY-FILE <xfer> from <lane>@<fleet>: N files, B bytes, sha256
+  <16 hex> in <path>` via `deliver()` and the sender a `file-ack`. Timers (`tick`, each pump round): receiver nacks
+  missing chunks after `FLEET_RELAY_FILE_NACK_S` (60) quiet, or asks for the manifest when chunks came without
+  one; sender resends the manifest after `FLEET_RELAY_FILE_RETRY_S` (300) with no answer; each nack or resend is a
+  round, and past `FLEET_RELAY_FILE_ROUNDS` (6) the transfer fails; partials with no progress for
+  `FLEET_RELAY_FILE_EXPIRE_S` (21600) are dropped and refused, and finished sender spools are removed after it. The
+  sender's inbox gets `RELAY-FILE-ACK <xfer> delivered|failed <lane>@<fleet>: <detail>` (record only). A plain
+  `refused` ack for a manifest's wire id (a peer on an older kit) fails the transfer.
 
 ## fleet relay (lib/fleet_relay_agent.py, lib/fleet_relay_server.py, deploy/relay/cloudflare, issue #93)
 
@@ -1872,6 +1899,10 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   tafk-relay/<VERSION>`; client timeout = wait + 10 s. A connection error or timeout raises `Unreachable`; a non-200
   raises `fleet_relay.RelayHTTPError(status)`. The token is only ever in the `Authorization` header: never in argv,
   env, the log, the status, `fleet side ls` or an inbox; logs show `scheme://host[:port]/path` only.
+- `send-file LANE@FLEET PATH... [--from LANE] [--wait S]`: queues one file transfer (contract above, "File
+  transfers"); `--from` defaults to `$FLEET_NAME`. Prints `QUEUED <xfer> to L@F: N files, B bytes, C chunks`; with
+  `--wait`, then `DELIVERED <xfer>: ...` (exit 0), `FAILED <xfer>: ...` (exit 1) or `WAITING <xfer>: ...` (exit 3,
+  still in flight). A refusal before queueing is `FAIL send-file: ...`, exit 1; usage, exit 2.
 - `admit --admin-token-file F [--name N --pub B64 (--token-sha256 HEX | --token-file F)] [--endpoint URL]`: admits a
   fleet (default: this one, from its key and token files) with `POST /v1/admin/fleets {name,pub,token_sha256}`; only
   the token's SHA-256 leaves the host. Admitting a name again rotates its token. `revoke NAME --admin-token-file F

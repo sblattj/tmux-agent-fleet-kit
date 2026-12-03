@@ -1,0 +1,331 @@
+"""Relay file transfers (issue #335): payloads over the relay's 64 KiB message cap, two fleets over the fake relay.
+
+The fake relay refuses any body over 64 KiB with 413, like both real relays, and can lose a send on the wire.
+
+  red  : a 1 MiB message is refused by the cap (RELAY-ACK refused, HTTP 413); this is why send-file exists
+  1 MiB: a directory with nested files, 1 MiB in all, crosses in chunks under the cap; the drop dir holds the same
+         bytes under the same names, index.jsonl names it, the lane gets a RELAY-FILE notice, the sender a
+         RELAY-FILE-ACK delivered
+  drop : one chunk lost on the wire: nothing is in the drop dir while it is missing (never a partial delivery), the
+         receiver asks for it, the sender resends it, and the payload lands whole
+  plus : a lost manifest, a duplicated chunk, the resend bound, files off for a peer, a lane off the allowlist, bad
+         names, the size cap, and the CLI verb.
+
+Run: python3 -m unittest test/test_relay_file.py
+"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+sys.path.insert(0, HERE)
+
+import fleet_relay as relay  # noqa: E402
+import fleet_relay_file as rfile  # noqa: E402
+from relay_fake import BODY_LIMIT  # noqa: E402
+from test_relay import RelayBase  # noqa: E402
+
+MIB = 1024 * 1024
+
+
+def write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def make_tree(root, total=MIB):
+    """A made-up call folder: a few text files and a nested dir, `total` bytes in all. Returns {name: bytes}."""
+    sizes = [("call-0001/transcript.md", total // 2), ("call-0001/lines.jsonl", total // 4),
+             ("call-0001/notes/summary.md", total // 8)]
+    sizes.append(("call-0001/notes/speakers.json", total - sum(s for _, s in sizes)))
+    out = {}
+    for i, (name, size) in enumerate(sizes):
+        data = (hashlib.sha256(name.encode()).digest() * (size // 32 + 1))[:size]
+        data = bytes((b + i) % 256 for b in data)
+        path = os.path.join(root, *name.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        out[name] = data
+    return out
+
+
+class FileBase(RelayBase):
+    def setUp(self):
+        RelayBase.setUp(self)
+        self.src = os.path.join(self.tmp, "src")
+        os.makedirs(self.src)
+        for k in ("FLEET_RELAY_FILE_NACK_S", "FLEET_RELAY_FILE_RETRY_S", "FLEET_RELAY_FILE_ROUNDS",
+                  "FLEET_RELAY_FILE_MAX", "FLEET_RELAY_DROP"):
+            os.environ.pop(k, None)
+
+    def send_file(self, paths, to="cx@bravo", frm="alice"):
+        with self.at(self.a):
+            return rfile.send_file(frm, to, paths)
+
+    def drop_root(self):
+        return os.path.join(self.b.state, "relay", "files")
+
+    def dropped(self, xfer):
+        root = os.path.join(self.drop_root(), "alpha", xfer)
+        out = {}
+        for d, _, files in os.walk(root):
+            for fn in files:
+                if fn == ".relay-manifest.json":
+                    continue
+                p = os.path.join(d, fn)
+                with open(p, "rb") as f:
+                    out[os.path.relpath(p, root).replace(os.sep, "/")] = f.read()
+        return out
+
+    def state(self, xfer):
+        with self.at(self.a):
+            return rfile.transfer_state(xfer)
+
+    def run_rounds(self, xfer, limit=40):
+        for _ in range(limit):
+            self.pump(self.a)
+            self.pump(self.b)
+            if (self.state(xfer) or {}).get("state") in ("delivered", "failed"):
+                return self.state(xfer)
+        return self.state(xfer)
+
+
+class TestRed(FileBase):
+    def test_1mib_message_is_refused_by_the_cap(self):
+        res = self.send(self.a, "alice", "cx@bravo", "x" * MIB)
+        self.assertTrue(res.startswith("relayed"), res)
+        self.pump(self.a)
+        acks = self.acks(self.a, "alice")
+        self.assertEqual(len(acks), 1, acks)
+        self.assertIn("refused", acks[0])
+        self.assertIn("HTTP 413", acks[0])
+        self.assertEqual(self.texts(self.b, "cx"), [])
+
+
+class TestOneMiB(FileBase):
+    def test_1mib_directory_crosses_whole_under_the_cap(self):
+        want = make_tree(self.src)
+        meta = self.send_file([os.path.join(self.src, "call-0001")])
+        self.assertGreaterEqual(meta["manifest"]["size"], MIB)
+        self.assertEqual(meta["manifest"]["chunks"], MIB // rfile.CHUNK)
+        st = self.run_rounds(meta["xfer"])
+        self.assertEqual(st["state"], "delivered", st)
+        self.assertEqual(self.dropped(meta["xfer"]), want)
+        self.assertLessEqual(self.relay.largest, BODY_LIMIT)
+        self.assertGreater(self.relay.largest, BODY_LIMIT // 2)
+        with open(os.path.join(self.drop_root(), "index.jsonl")) as f:
+            idx = [json.loads(ln) for ln in f]
+        self.assertEqual([r["xfer"] for r in idx], [meta["xfer"]])
+        self.assertEqual(idx[0]["from"], "alpha")
+        self.assertEqual(idx[0]["from_lane"], "alice")
+        notes = [t for t in self.texts(self.b, "cx") if t.startswith("RELAY-FILE ")]
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn(os.path.join(self.drop_root(), "alpha", meta["xfer"]), notes[0])
+        self.pump(self.a)
+        acks = [t for t in self.texts(self.a, "alice") if t.startswith("RELAY-FILE-ACK")]
+        self.assertEqual(len(acks), 1, acks)
+        self.assertIn("%s delivered cx@bravo" % meta["xfer"], acks[0])
+        self.assertFalse(os.path.exists(os.path.join(self.a.state, "relay", "sending", meta["xfer"], "payload")))
+        self.assertEqual(os.listdir(os.path.join(self.b.state, "relay", "incoming", "alpha")), ["done.jsonl"])
+
+    def test_relay_sees_ciphertext_only(self):
+        want = make_tree(self.src, total=100000)
+        meta = self.send_file([os.path.join(self.src, "call-0001")])
+        self.run_rounds(meta["xfer"])
+        blob = json.dumps(self.relay.sent)
+        for name, data in want.items():
+            self.assertNotIn(name, blob)
+            self.assertNotIn(data[:24].hex(), blob)
+        self.assertNotIn("file-chunk", blob)
+
+    def test_several_files_and_an_empty_file(self):
+        p1, p2 = os.path.join(self.src, "a.md"), os.path.join(self.src, "empty.txt")
+        write(p1, "hello\n")
+        write(p2, "")
+        meta = self.send_file([p1, p2])
+        self.assertEqual(self.run_rounds(meta["xfer"])["state"], "delivered")
+        self.assertEqual(self.dropped(meta["xfer"]), {"a.md": b"hello\n", "empty.txt": b""})
+
+
+class TestDroppedChunk(FileBase):
+    def test_lost_chunk_is_asked_for_resent_and_never_partial(self):
+        want = make_tree(self.src)
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "3600"
+        meta = self.send_file([os.path.join(self.src, "call-0001")])
+        x = meta["xfer"]
+        self.relay.drop = {7}  # send 1 is the manifest, so this loses chunk index 5
+        for _ in range(4):
+            self.pump(self.a)
+            self.pump(self.b)
+        self.assertEqual(len(self.relay.dropped), 1)
+        self.assertEqual(self.state(x)["state"], "sent")
+        self.assertFalse(os.path.exists(os.path.join(self.drop_root(), "alpha", x)))
+        self.assertEqual(self.texts(self.b, "cx"), [])
+        have = os.listdir(os.path.join(self.b.state, "relay", "incoming", "alpha", x, "c"))
+        self.assertEqual(len(have), meta["manifest"]["chunks"] - 1)
+        self.assertNotIn("5", have)
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "0"
+        st = self.run_rounds(x)
+        self.assertEqual(st["state"], "delivered", st)
+        self.assertEqual(st["rounds"], 1)
+        self.assertEqual(self.dropped(x), want)
+        notes = [t for t in self.texts(self.b, "cx") if t.startswith("RELAY-FILE ")]
+        self.assertEqual(len(notes), 1)
+
+    def test_lost_manifest_is_asked_for_and_resent(self):
+        want = make_tree(self.src, total=200000)
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "0"
+        meta = self.send_file([os.path.join(self.src, "call-0001")])
+        self.relay.drop = {1}
+        st = self.run_rounds(meta["xfer"])
+        self.assertEqual(st["state"], "delivered", st)
+        self.assertEqual(self.dropped(meta["xfer"]), want)
+
+    def test_quiet_receiver_gets_the_manifest_again(self):
+        """Lost chunk and lost nack: the sender's retry timer re-sends the manifest, the receiver nacks again."""
+        want = make_tree(self.src, total=200000)
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "3600"
+        os.environ["FLEET_RELAY_FILE_RETRY_S"] = "0"
+        meta = self.send_file([os.path.join(self.src, "call-0001")])
+        self.relay.drop = {3}
+        st = self.run_rounds(meta["xfer"])
+        self.assertEqual(st["state"], "delivered", st)
+        self.assertEqual(self.dropped(meta["xfer"]), want)
+
+    def test_duplicated_chunk_lands_once(self):
+        want = make_tree(self.src, total=100000)
+        meta = self.send_file([os.path.join(self.src, "call-0001")])
+        self.pump(self.a)
+        self.relay.duplicate("bravo", 1)
+        self.relay.duplicate("bravo", 0)
+        st = self.run_rounds(meta["xfer"])
+        self.assertEqual(st["state"], "delivered")
+        self.assertEqual(self.dropped(meta["xfer"]), want)
+        self.assertEqual(len([t for t in self.texts(self.b, "cx") if t.startswith("RELAY-FILE ")]), 1)
+
+    def test_resend_bound_ends_in_failed(self):
+        make_tree(self.src, total=100000)
+        os.environ["FLEET_RELAY_FILE_RETRY_S"] = "0"
+        os.environ["FLEET_RELAY_FILE_ROUNDS"] = "2"
+        meta = self.send_file([os.path.join(self.src, "call-0001")])
+        self.relay.down = False
+        self.relay.drop = set(range(1, 1000))  # the far side never hears anything
+        st = self.run_rounds(meta["xfer"])
+        self.assertEqual(st["state"], "failed", st)
+        self.assertIn("after 2 resend rounds", st["detail"])
+        acks = [t for t in self.texts(self.a, "alice") if t.startswith("RELAY-FILE-ACK")]
+        self.assertEqual(len(acks), 1)
+        self.assertIn("failed", acks[0])
+        self.assertFalse(os.path.exists(os.path.join(self.drop_root(), "alpha", meta["xfer"])))
+
+
+class TestRefusals(FileBase):
+    def small(self):
+        p = os.path.join(self.src, "a.md")
+        write(p, "hi\n")
+        return p
+
+    def assert_refused(self, meta, text):
+        st = self.run_rounds(meta["xfer"])
+        self.assertEqual(st["state"], "failed", st)
+        self.assertIn(text, st["detail"])
+        self.assertFalse(os.path.exists(os.path.join(self.drop_root(), "alpha", meta["xfer"])))
+        self.assertEqual(self.texts(self.b, "cx"), [])
+
+    def test_lane_off_the_allowlist(self):
+        meta = self.send_file([self.small()], to="bob@bravo")
+        self.assert_refused(meta, "not on fleet bravo's allowlist")
+
+    def test_files_off_for_the_peer(self):
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx"], "files": False}})
+        meta = self.send_file([self.small()])
+        self.assert_refused(meta, "does not take files from fleet alpha")
+
+    def test_over_the_receivers_size_cap(self):
+        make_tree(self.src, total=100000)
+        meta = self.send_file([os.path.join(self.src, "call-0001")])
+        os.environ["FLEET_RELAY_FILE_MAX"] = "1000"
+        self.assert_refused(meta, "over this fleet's cap")
+
+    def test_unknown_fleet_refused_before_queueing(self):
+        with self.assertRaises(ValueError):
+            self.send_file([self.small()], to="cx@charlie")
+        self.assertFalse(os.path.exists(os.path.join(self.a.state, "relay", "sending")))
+
+    def test_bad_names(self):
+        for bad in ("../x", "/etc/x", "a/../b", ".hidden", "a//b", "a/.git/x", "", "a\nb"):
+            with self.assertRaises(ValueError, msg=bad):
+                rfile.check_name(bad)
+        for good in ("a.md", "call-0001/notes/summary.md", "with space.txt"):
+            self.assertEqual(rfile.check_name(good), good)
+
+    def test_forged_manifest_with_traversal_refused(self):
+        with self.at(self.b):
+            cfg = relay.load_config()
+            m = {"files": [{"name": "../escape", "size": 1, "sha256": "0" * 64}], "size": 1, "sha256": "0" * 64,
+                 "chunk": rfile.CHUNK, "chunks": 1}
+            st, detail = rfile.on_item(cfg, "alpha", "f" * 32, {"kind": "file-manifest", "xfer": "a" * 32,
+                                                               "from_lane": "alice", "to_lane": "cx",
+                                                               "manifest": m})
+        self.assertEqual(st, "refused")
+        self.assertIn("bad file name", detail)
+        self.assertFalse(os.path.exists(os.path.join(self.b.state, "relay", "escape")))
+
+    def test_symlink_refused_by_the_sender(self):
+        p = self.small()
+        link = os.path.join(self.src, "link.md")
+        os.symlink(p, link)
+        with self.assertRaises(ValueError):
+            self.send_file([link])
+
+    def test_old_kit_peer_refusal_fails_the_transfer(self):
+        """A peer on an older kit answers a file item with a plain refused ack: the transfer fails, visibly."""
+        meta = self.send_file([self.small()])
+        self.pump(self.a)
+        with self.at(self.b):
+            cfg = relay.load_config()
+            wid = self.relay.queues["bravo"][0][1]["id"]
+            relay._ack(cfg, "alpha", wid, "refused", "refused by fleet bravo: malformed message")
+        self.relay.queues["bravo"] = []
+        self.pump(self.b)
+        self.pump(self.a)
+        st = self.state(meta["xfer"])
+        self.assertEqual(st["state"], "failed", st)
+        self.assertIn("malformed message", st["detail"])
+
+
+class TestCli(FileBase):
+    def run_cli(self, *args, fleet=None):
+        env = dict(os.environ, **(fleet or self.a).env())
+        env.pop("FLEET_RELAY_CONFIG", None)
+        env.pop("FLEET_NAME", None)
+        return subprocess.run([os.path.join(ROOT, "bin", "fleet"), "relay", "send-file"] + list(args), env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_queue_then_wait_runs_out_with_exit_3(self):
+        p = os.path.join(self.src, "a.md")
+        write(p, "hi\n")
+        r = self.run_cli("cx@bravo", p, "--from", "alice", "--wait", "0.5")
+        self.assertEqual(r.returncode, 3, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"QUEUED [0-9a-f]{32} to cx@bravo: 1 files, 3 bytes, 1 chunks")
+        self.assertIn("WAITING", r.stdout)
+
+    def test_no_sender_is_usage(self):
+        r = self.run_cli("cx@bravo", "/nonexistent")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--from LANE", r.stderr)
+
+    def test_missing_path_fails(self):
+        r = self.run_cli("cx@bravo", os.path.join(self.src, "nope"), "--from", "alice")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAIL send-file", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

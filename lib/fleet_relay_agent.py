@@ -874,13 +874,18 @@ COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls
 USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
          "[--no-tools] [--start] | init --name N --endpoint URL | start [--wait S] [--bound 12h] | ls | status | stop | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] | "
-         "revoke NAME --admin-token-file F | send PEER|NAME@PEER TEXT|- [--from NAME] | pub | check\n")
+         "revoke NAME --admin-token-file F | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
+         "  send-file LANE@FLEET PATH... [--from LANE] [--wait S] | pub | check\n")
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_run"]:
         return run_main(argv[1:])
+    if argv[:1] == ["send-file"]:  # chunked file transfer to LANE@FLEET (#335); the running agent carries it
+        _core()
+        import fleet_relay_file
+        return fleet_relay_file.cli(argv[1:])
     if not argv or argv[0] not in COMMANDS:
         core_main = getattr(_core(), "main", None) if argv else None
         if core_main is not None:  # fleet_relay's own subcommands (keys, config), if it has any

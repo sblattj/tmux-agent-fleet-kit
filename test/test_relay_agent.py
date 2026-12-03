@@ -20,6 +20,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -29,6 +30,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -611,6 +613,156 @@ class TestRelayAgent(RelayAgentBase):
                             "print((s.get(sys.argv[1]) or {}).get('pid') or '')", sid],
                            env=dict(f.env, PYTHONPATH=LIB), stdout=subprocess.PIPE, universal_newlines=True)
         return p.stdout.strip()
+
+
+class _DropProxy:
+    """A loopback HTTP proxy in front of the relay that loses one big POST /v1/send on the wire (#335).
+
+    It forwards every request unchanged, except the `drop_nth` send whose body is over 30000 bytes (a file chunk; a
+    manifest or a message is far smaller): that one gets a 200 {"ok":true} back and never reaches the relay."""
+
+    def __init__(self, upstream, drop_nth):
+        proxy = self
+        self.upstream, self.drop_nth, self.big, self.dropped, self.largest = upstream, drop_nth, 0, 0, 0
+        self.lock = threading.Lock()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _forward(self, method):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else None
+                if method == "POST" and self.path == "/v1/send" and body:
+                    with proxy.lock:
+                        proxy.largest = max(proxy.largest, len(body))
+                        drop = False
+                        if len(body) > 30000:
+                            proxy.big += 1
+                            drop = proxy.big == proxy.drop_nth
+                            proxy.dropped += drop
+                    if drop:
+                        out = json.dumps({"ok": True, "id": json.loads(body)["id"]}).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(out)))
+                        self.end_headers()
+                        self.wfile.write(out)
+                        return
+                headers = {k: v for k, v in self.headers.items() if k.lower() in ("authorization", "content-type")}
+                req = urllib.request.Request(proxy.upstream + self.path, data=body, method=method, headers=headers)
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as r:
+                        status, out = r.status, r.read()
+                except urllib.error.HTTPError as e:
+                    status, out = e.code, e.read()
+                except Exception:  # the relay stopped under a held recv (teardown): answer, don't print a trace
+                    status, out = 502, b"{}"
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def do_GET(self):
+                self._forward("GET")
+
+            def do_POST(self):
+                self._forward("POST")
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class TestRelayAgentFiles(RelayAgentBase):
+    """`fleet relay send-file` (#335) between two fleets through real agents and the real relay: 1 MiB in chunks
+    under the 64 KiB cap, and the same with one chunk lost on the wire (asked for again, resent, never partial)."""
+
+    def tree(self, total=1024 * 1024):
+        src = os.path.join(self.root, "src", "call-0001")
+        out, sizes = {}, [("transcript.md", total // 2), ("lines.jsonl", total // 4),
+                          ("notes/summary.md", total - total // 2 - total // 4)]
+        for i, (name, size) in enumerate(sizes):
+            data = (hashlib.sha256(name.encode()).digest() * (size // 32 + 1))[:size]
+            p = os.path.join(src, *name.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+            out["call-0001/" + name] = data
+        return src, out
+
+    def dropped(self, xfer):
+        root = os.path.join(self.b.state, "relay", "files", "a", xfer)
+        out = {}
+        for d, _, files in os.walk(root):
+            for fn in files:
+                if fn != ".relay-manifest.json":
+                    with open(os.path.join(d, fn), "rb") as f:
+                        out[os.path.relpath(os.path.join(d, fn), root).replace(os.sep, "/")] = f.read()
+        return out
+
+    def send_file(self, src, wait="90"):
+        p = self.a.fleet("relay", "send-file", "worker-1@b", src, "--wait", wait, check=False)
+        m = re.search(r"QUEUED ([0-9a-f]{32})", p.stdout)
+        self.assertIsNotNone(m, p.stdout + p.stderr)
+        return p, m.group(1)
+
+    def start_both(self):
+        self.assert_started(self.a, self.a.start())
+        self.assert_started(self.b, self.b.start())
+
+    def test_1mib_crosses_through_both_agents(self):
+        src, want = self.tree()
+        self.start_both()
+        p, x = self.send_file(src)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr + self.a.log() + self.b.log())
+        self.assertIn("DELIVERED %s" % x, p.stdout)
+        self.assertEqual(self.dropped(x), want)
+        notes = [m["text"] for m in self.b.inbox("worker-1") if m.get("text", "").startswith("RELAY-FILE ")]
+        self.assertEqual(len(notes), 1, notes)
+        self.assertTrue(any(r[:1] == ["reopen"] for r in self.b.reopens()), self.b.reopens())
+
+    def test_dropped_chunk_resent_and_never_partial(self):
+        src, want = self.tree()
+        proxy = _DropProxy(self.relay.url, drop_nth=4)
+        self.addCleanup(proxy.stop)
+        self.a.configure([(self.b, ["ROUTE"])])
+        with open(os.path.join(self.a.state, "relay.json")) as f:
+            cfg = json.load(f)
+        cfg["relay"]["endpoint"] = proxy.url
+        with open(os.path.join(self.a.state, "relay.json"), "w") as f:
+            json.dump(cfg, f)
+        self.b.env["FLEET_RELAY_FILE_NACK_S"] = "4"
+        self.start_both()
+        p, x = self.send_file(src, wait="1")
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        final = os.path.join(self.b.state, "relay", "files", "a", x)
+        incoming = os.path.join(self.b.state, "relay", "incoming", "a", x, "c")
+        self.assertTrue(wait_for(lambda: proxy.dropped == 1 and os.path.isdir(incoming)
+                                 and len(os.listdir(incoming)) == 31, 60),
+                        "dropped=%d %s" % (proxy.dropped, self.b.log()))
+        self.assertFalse(os.path.exists(final), "a partial transfer reached the drop dir")
+        meta = os.path.join(self.a.state, "relay", "sending", x, "meta.json")
+        self.assertTrue(wait_for(lambda: _lines(meta) and _lines(meta)[0].get("state") == "delivered", 90),
+                        "%s\n%s\n%s" % (_lines(meta), self.a.log(), self.b.log()))
+        self.assertEqual(_lines(meta)[0]["rounds"], 1)
+        self.assertEqual(self.dropped(x), want)
+        self.assertLessEqual(proxy.largest, 65536)
+        acks = [m["text"] for m in self.a.inbox("ROUTE") if m.get("text", "").startswith("RELAY-FILE-ACK")]
+        self.assertEqual(len(acks), 1, acks)
+        self.assertIn("%s delivered worker-1@b" % x, acks[0])
+
+
+@unittest.skipUnless(CF_DIR and os.path.isdir(os.path.join(CF_DIR, "node_modules")),
+                     "FLEET_RELAY_TEST_CF_DIR (a deploy/relay/cloudflare checkout with node_modules) not set")
+class TestRelayAgentFilesCloudflare(TestRelayAgentFiles):
+    RELAY = CfRelay
 
 
 @unittest.skipUnless(CF_DIR and os.path.isdir(os.path.join(CF_DIR, "node_modules")),

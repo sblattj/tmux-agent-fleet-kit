@@ -6,10 +6,13 @@ cursor, ack deleting up to a cursor, and the 401 / 403 / 404 / 400 checks. FakeC
 object fleet_relay.pump_once() drives, the same shape as the HTTP client the relay agent uses.
 
 Hooks make the failure cases possible: duplicate() redelivers a queued message, reorder() swaps the queue, tamper()
-flips a ciphertext byte, and `down` refuses every call (a relay nobody reaches).
+flips a ciphertext byte, `down` refuses every call (a relay nobody reaches), and `drop` (a set of 1-based send
+numbers) answers ok to those sends but never queues them, a body lost on the wire. Like both real relays, a body
+over BODY_LIMIT (64 KiB, as JSON) is refused with 413, and `largest` keeps the biggest body size taken.
 """
 import base64
 import hashlib
+import json
 import os
 import re
 import sys
@@ -20,6 +23,7 @@ sys.path.insert(0, os.path.join(ROOT, "lib"))
 from fleet_relay import RelayHTTPError  # noqa: E402
 
 ID = re.compile(r"^[0-9a-f]{32}$")
+BODY_LIMIT = 65536  # lib/fleet_relay_server.py BODY_LIMIT, deploy/relay/cloudflare MAX_BODY
 
 
 def digest(token):
@@ -34,6 +38,10 @@ class FakeRelay(object):
         self.counter = 0
         self.sent = []         # every body accepted, as the relay saw it (for the "ciphertext only" check)
         self.down = False
+        self.drop = set()      # 1-based send numbers to lose on the wire (answered ok, never queued)
+        self.sends = 0         # sends that passed the checks, counting dropped ones
+        self.dropped = []      # ids lost on the wire
+        self.largest = 0
 
     def admit(self, fleet, token):
         self.tokens[digest(token)] = fleet
@@ -53,6 +61,9 @@ class FakeRelay(object):
 
     def send(self, token, body):
         fleet = self._who(token)
+        size = len(json.dumps(body, separators=(",", ":")).encode("utf-8"))
+        if size > BODY_LIMIT:
+            raise RelayHTTPError(413, "body too large")
         if not isinstance(body, dict) or body.get("v") != 1 or not ID.match(str(body.get("id"))) \
                 or type(body.get("ts")) is not int:
             raise RelayHTTPError(400, "malformed")
@@ -62,7 +73,12 @@ class FakeRelay(object):
             raise RelayHTTPError(404, "unknown fleet")
         if body["id"] in self.accepted:
             return {"ok": True, "id": body["id"], "dup": True}
+        self.sends += 1
+        self.largest = max(self.largest, size)
         self.accepted.add(body["id"])
+        if self.sends in self.drop:
+            self.dropped.append(body["id"])
+            return {"ok": True, "id": body["id"]}
         self.sent.append(dict(body))
         self.queues[body["to"]].append([self._cursor(), dict(body)])
         return {"ok": True, "id": body["id"]}

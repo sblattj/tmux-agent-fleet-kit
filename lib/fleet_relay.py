@@ -215,8 +215,15 @@ def load_config(path=None):
             allow = list(allow)
         else:
             allow = default_allow()
-        peers[fleet] = {"pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": allow}
-    return {"self": {"name": name, "key_file": me["key_file"]},
+        files = p.get("files", True)
+        if not isinstance(files, bool):
+            raise RelayError("relay.json peers.%s.files must be true or false" % fleet)
+        peers[fleet] = {"pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": allow,
+                        "files": files}
+    files_dir = me.get("files_dir")
+    if files_dir is not None and (not isinstance(files_dir, str) or not files_dir):
+        raise RelayError("relay.json self.files_dir must be a directory path")
+    return {"self": {"name": name, "key_file": me["key_file"], "files_dir": files_dir},
             "relay": {"kind": relay["kind"], "endpoint": relay.get("endpoint"), "token_file": relay.get("token_file")},
             "peers": peers}
 
@@ -455,6 +462,8 @@ def _on_ack(cfg, fleet, inner):
             sent = it
             break
     if not sent:
+        if status == "refused" and _files().on_refused_wire(fleet, of, inner.get("detail")):
+            return "acked", "refused file transfer"
         mesh.log("relay: dropped an ack from %s for %s: not a message this fleet sent there" % (fleet, of))
         return "dropped", "ack for an unknown message"
     key = "%s %s" % (of, status)
@@ -494,6 +503,9 @@ def receive(cfg, wire, key=None):
             _ack(cfg, fleet, wid, "refused", detail)
         return {"id": wid, "status": "refused", "detail": detail}
     kind = inner.get("kind")
+    if kind in _files().KINDS:  # chunked file transfers (#335): kept out of the per-pair message order
+        st, detail = _files().on_item(cfg, fleet, wid, inner)
+        return {"id": wid, "status": st, "detail": detail}
     if kind == "ack":
         st, detail = _on_ack(cfg, fleet, inner)
         return {"id": wid, "status": st, "detail": detail}
@@ -547,6 +559,9 @@ def pump_once(cfg, client, wait=0):
     Returns {"pushed", "refused", "received"[, "recv_error"]}."""
     key = relay_key(cfg)
     stats = {"pushed": 0, "refused": 0, "received": []}
+    files = _files()
+    if files.pending():  # chunks still to push: don't sit in a long poll while they wait
+        wait = 0
     off_path = relay_dir("outbox.offset")
     offset = _read_int(off_path, 0)
     for end, item in read_items(offset):
@@ -565,6 +580,7 @@ def pump_once(cfg, client, wait=0):
             _refuse_unsent(cfg, item, "refused before sending: %s" % e)
             stats["refused"] += 1
         mesh._atomic_write(off_path, "%d\n" % end)  # saved only after the relay took it (or it was refused)
+    stats["pushed"] += files.push(cfg, client, key)
     cur_path = relay_dir("recv.cursor")
     try:
         with open(cur_path) as f:
@@ -586,6 +602,7 @@ def pump_once(cfg, client, wait=0):
     if last is not None:
         client.ack(last)
     flush_gaps(cfg)
+    files.tick(cfg)
     # acks written while receiving go out on this same round
     for end, item in read_items(_read_int(off_path, 0)):
         try:
@@ -596,8 +613,17 @@ def pump_once(cfg, client, wait=0):
                 raise
             _refuse_unsent(cfg, item, "refused before sending (HTTP %s)" % e.status)
             stats["refused"] += 1
+        except RelayError as e:
+            _refuse_unsent(cfg, item, "refused before sending: %s" % e)
+            stats["refused"] += 1
         mesh._atomic_write(off_path, "%d\n" % end)
+    stats["pushed"] += files.push(cfg, client, key)
     return stats
+
+
+def _files():
+    import fleet_relay_file
+    return fleet_relay_file
 
 
 def keygen():
