@@ -124,7 +124,8 @@ t "while the TUI runs: fleet reopen is refused" bash -c '[ "$2" != 0 ] && printf
 t "  and started no host" bash -c '! FLEET_STATE=$1 python3 "$2" alive L1' _ "$FLEET_STATE" "$HERE/../lib/fleet_acp_host.py"
 # a host past every fleet check (a twin config that loads the same session) still refuses: the lock is the last word
 jq --arg s "$SID" '.sessionId = $s' "$A/L1.config.json" > "$A/L1twin.config.json"
-FLEET_STATE=$FLEET_STATE timeout 30 python3 "$HERE/../lib/fleet_acp_host.py" serve L1twin >/dev/null 2>&1
+# #332: perl alarm, not GNU timeout: the macOS runner has no timeout binary, so the host never ran and left no log
+FLEET_STATE=$FLEET_STATE perl -e 'alarm 30; exec @ARGV' python3 "$HERE/../lib/fleet_acp_host.py" serve L1twin >/dev/null 2>&1
 t "while the TUI runs: a host loading the session is refused by the lock" grep -q "FAIL session $SID has another writer .*\"kind\": \"tui\"" "$A/L1twin.host.log" || tail -3 "$A/L1twin.host.log" >&2
 t "  and never sent session/load" bash -c '! grep -q "session/load" "$1"' _ "$A/L1twin.frames.jsonl"
 t "  and the TUI still holds the lock" bash -c '[ "$(python3 "$1" writer "$2" | jq -r "select(.held) | .kind")" = tui ]' _ "$HO" "$SID"
