@@ -68,6 +68,14 @@ wake/<name>.lock       flock held by the one deferred waker of a lane (`fleet_me
 wake/pane-<id>.lock    flock held while one wake (or park's /compact) checks, types, verifies and sends Enter
 status-label           the saved `status-left` format of the fleet session, verbatim, no added newline (`fleet status-label FORMAT`; `--reset` deletes it)
 inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
+relay.json             fleet-to-fleet relay config (issue #93; $FLEET_RELAY_CONFIG overrides the path), see "Fleet-to-fleet relay"
+relay/outbox.jsonl     relay items waiting for the relay agent: {"kind":"msg"|"ack",...}, append-only
+relay/outbox.offset    byte offset of the outbox the relay has taken; relay/recv.cursor: the relay cursor last received
+relay/seq/<fleet>      last per-pair seq sent to <fleet>; relay/next/<fleet>: next seq expected from it
+relay/seen/<fleet>.jsonl  {"id","seq","status","detail","at"} per message received from <fleet> (dedup, re-ack)
+relay/held/<fleet>/<seq>.json  a message that came before an earlier seq; relay/gap/<fleet>: when the gap started
+relay/acked.jsonl      {"key":"<msg id> <status>","at"}: RELAY-ACK lines already written (one per status)
+relay/lock/*           flocks (outbox append, one per peer while receiving, acks)
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
 launch/<name>.resume.txt  a resumed claude session's one-shot first prompt (--resume-prompt, issue #246): the window
@@ -1705,6 +1713,51 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   side run's process group, waits up to 10 s for the row to end, `OK stopped feed N (S#)` (or `OK feed N is not running`).
 - Never written anywhere: the token (stdout, log, status, state, transcript, side rows, messages). URLs are printed as
   `scheme://host[:port]/path`. GET only; redirects are not followed.
+
+## Fleet-to-fleet relay (lib/fleet_relay.py, lib/fleet_seal.py, issue #93)
+
+`peer_send to="NAME@FLEET"` reaches lane NAME in another fleet, on another host, through a store-and-forward relay
+both fleets reach outbound. Neither fleet opens a listening socket. This is the backend-neutral core: the relay agent
+(a side run looping `pump_once`) and the HTTP relay client and server build on it.
+
+- **Addressing.** `deliver()` hands any `to` with an `@` to `fleet_relay.send()`. Exactly one `@`; NAME keeps the lane
+  rule (`[A-Za-z0-9._-]+`); FLEET matches `^[a-z0-9][a-z0-9-]{0,31}$` and must be a peer in relay.json. Anything else,
+  an unknown fleet or no relay.json is a ValueError (`refused: ...; nothing was written`), never a local delivery. The
+  sender must be a local lane (no `@`, no side-run `/`). A bare NAME never loads the relay code or relay.json.
+  Result: `relayed NAME@FLEET (id <32 hex>, seq N), ack pending`, never `delivered`.
+- **relay.json** (`$FLEET_STATE/relay.json`):
+  `{"self":{"name":"alpha","key_file":PATH},"relay":{"kind":"http","endpoint":URL,"token_file":PATH},
+  "peers":{"bravo":{"pub":"<base64 X25519 public key>","allow":["ROUTE","DECIDE"]}}}`. One relay per fleet. `allow`
+  lists the local lanes that peer may reach; default: the kit desks (`fleet_roles.DESKS`). The key file holds this
+  fleet's X25519 private key (base64 of 32 bytes); the token file holds its relay bearer token. Both: one line, a
+  regular file you own, mode 0600, read by path only; never on argv, in env, in logs, in an inbox or in `fleet side ls`.
+  `python3 lib/fleet_relay.py check` validates the config and key; `pub` prints this fleet's public key for the peer.
+- **Outbox items** (`relay/outbox.jsonl`, final when written; seq and append under one flock):
+  `{"kind":"msg","id":<32 hex>,"from":FLEET,"to":PEER,"from_lane","to_lane","seq":<per (fleet, peer), from 1>,"ts","text"}`
+  and `{"kind":"ack","id":<32 hex>,"of":<msg id>,"from","to","to_lane":<original sender lane or null>,
+  "status":"delivered"|"queued"|"refused","detail","ts"}`.
+- **Wire body** (what the relay stores; `seal(cfg, item)`): `{"v":1,"id","from","to","ts","eph","nonce","ct"}`. The
+  header `{v,id,from,to,ts}` is in the clear and authenticated (AAD); every other item field is sealed in `ct`.
+  Crypto (`fleet_seal`, pure stdlib, not constant-time): a fresh X25519 key per envelope plus both fleets' static
+  keys, HKDF-SHA256 (`info = "tafk-relay v1" || eph || sender pub || recipient pub`), ChaCha20-Poly1305 with a random
+  12-byte nonce. Opening refuses a wrong recipient, an unknown sender, a `ts` over 24 h old or 5 min ahead, and a bad tag.
+- **receive(cfg, wire)** returns `{"id","status","detail"}` after every local write. Unknown sender or bad header:
+  `dropped`, logged, no ack (no key). Bad tag or `ts` from a known peer: `refused`, acked, no seq used. A message:
+  a seen id is `dup` (acked again with its stored status, nothing written); a seq past the next expected is `held` until
+  the gap fills or `FLEET_RELAY_GAP_S` (default 600) passes, then later ones go with a log line; a lane outside `allow`
+  is `refused`; else `deliver("<from_lane>@<fleet>", to_lane, text)` (a parked lane reopens) gives `queued` (no live
+  lane) or `delivered`. Each is recorded in `relay/seen` and acked. An ack: only for a message this fleet sent to that
+  peer; once per (id, status) a line `RELAY-ACK <id> <status> <lane>@<fleet>: <detail>` from `RELAY` goes into the
+  sender's inbox as a record (no wake, no reopen). A sender in another fleet never re-arms a goal (`rearm_reason`).
+- **pump_once(cfg, client, wait=0)**: push outbox items past `relay/outbox.offset` (saved after each one the relay
+  took), `recv(after=relay/recv.cursor, wait)`, `receive()` each, save the cursor, `ack(cursor)`, deliver gaps past the
+  bound, then push the acks just written. `client`: `send(body) -> dict`, `recv(after, wait) ->
+  {"messages":[body + "cursor"],"cursor"}`, `ack(cursor) -> dict`, raising `RelayHTTPError(status)` on a non-200.
+  On send, 400/401/403/404/413 refuse the item to its sender (`RELAY-ACK ... refused ... refused before sending`) and
+  any other error stops the round with the offset kept; on recv, an HTTP error ends the round with
+  `stats["recv_error"]`. Returns `{"pushed","refused","received"}`.
+- **Test fixture**: `test/relay_fake.py` (`FakeRelay`, `FakeClient`): the relay protocol in process, no socket, with
+  duplicate / reorder / tamper hooks.
 
 ## Four desks (docs/design/four-desks.md, v0.2.0)
 
