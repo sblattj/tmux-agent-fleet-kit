@@ -1,0 +1,22 @@
+# Cloudflare arm of the fleet relay: one Worker in front of exactly one
+# Durable Object (idFromName("relay")), SQLite-backed storage.
+name = "fleet-relay"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+# Admin token: deployed, a secret (`wrangler secret put RELAY_ADMIN_TOKEN`).
+# Locally, run_local.sh passes only its SHA-256 as RELAY_ADMIN_TOKEN_SHA256
+# through a 0600 --env-file, never argv.
+[vars]
+RELAY_TTL_SECONDS = "604800"
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "Relay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Relay"]
+
+[observability]
+enabled = false

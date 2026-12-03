@@ -37,6 +37,9 @@ FLEET = os.path.join(ROOT, "bin", "fleet")
 SERVER = os.path.join(LIB, "fleet_relay_server.py")
 AGENT = os.path.join(LIB, "fleet_relay_agent.py")
 sys.path.insert(0, LIB)
+# Optional second backend: a checkout of deploy/relay/cloudflare with node_modules installed (npm ci). When set, the
+# same cases also run against the Cloudflare Worker + Durable Object under `wrangler dev --local` (no account used).
+CF_DIR = os.environ.get("FLEET_RELAY_TEST_CF_DIR", "")
 
 FAKE_FLEET = """#!/bin/sh
 printf '%s\\n' "$*" >> "$0.argv"
@@ -109,7 +112,7 @@ class Relay:
         with urllib.request.urlopen(req, timeout=15) as r:
             return json.loads(r.read() or b"{}")
 
-    def roster(self):
+    def roster(self, token=None):
         db = sqlite3.connect(os.path.join(self.data, "relay.sqlite3"))
         try:
             return sorted(r[0] for r in db.execute("SELECT name FROM fleets"))
@@ -136,6 +139,61 @@ class Relay:
                 self.p.wait(10)
         for s in (self.p.stdout, self.p.stderr):
             s.close()
+
+
+def _free_port():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class CfRelay(Relay):
+    """deploy/relay/cloudflare/run_local.sh (wrangler dev --local) instead of the stdlib server. The Durable Object's
+    storage is not readable from here, so held_for() answers None and the tests skip that one look."""
+
+    def __init__(self, root):
+        self.data = os.path.join(root, "relay-data")
+        self.admin_file = os.path.join(root, "admin.tok")
+        self.admin = "admin-" + os.urandom(16).hex()
+        _secret(self.admin_file, self.admin)
+        self.port = _free_port()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CLOUDFLARE_")}
+        env.update(PORT=str(self.port), RELAY_DATA_DIR=self.data, RELAY_ADMIN_TOKEN=self.admin)
+        self.p = subprocess.Popen(["bash", os.path.join(CF_DIR, "run_local.sh")], cwd=CF_DIR, env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                  universal_newlines=True, start_new_session=True)
+        ready = False
+        end = time.monotonic() + 120
+        while time.monotonic() < end:
+            ln = self.p.stdout.readline()
+            if not ln:
+                break
+            if ln.strip() == "READY":
+                ready = True
+                break
+        if not ready:
+            self.p.kill()
+            err = self.p.stderr.read()[-600:]
+            self.stop()
+            raise RuntimeError("wrangler dev relay did not start: %s" % err)
+        threading.Thread(target=self.p.stderr.read, daemon=True).start()  # drain wrangler's log
+        self.url = "http://127.0.0.1:%d" % self.port
+
+    def held_for(self, fleet):
+        return None
+
+    def roster(self, token=None):
+        req = urllib.request.Request(self.url + "/v1/roster", headers={"Authorization": "Bearer " + token})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                body = json.loads(r.read() or b"{}")
+        except Exception:
+            return []
+        fleets = body.get("fleets", body)
+        return sorted(f["name"] if isinstance(f, dict) else f for f in fleets)
 
 
 class Fleet:
@@ -254,9 +312,11 @@ class Fleet:
 
 
 class RelayAgentBase(unittest.TestCase):
+    RELAY = Relay
+
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="tafk-relay-agent-")
-        self.relay = Relay(self.root)
+        self.relay = self.RELAY(self.root)
         self.a = Fleet(self.root, "a", self.relay, {"ROUTE": "live"})
         self.b = Fleet(self.root, "b", self.relay, {"ROUTE": "live", "worker-1": "parked"})
         self.a.configure([(self.b, ["ROUTE"])])
@@ -299,7 +359,7 @@ class TestRelayAgent(RelayAgentBase):
         self.assert_started(self.a, pa)
         self.assert_started(self.b, pb)
         # exactly once, even after the agents ran a few more pumps
-        wait_for(lambda: self.relay.held_for("b") == 0 and self.relay.held_for("a") == 0, 20)
+        wait_for(lambda: self.relay.held_for("b") in (0, None) and self.relay.held_for("a") in (0, None), 20)
         self.assertEqual(len(self.delivered(self.b, "worker-1", text)), 1)
         self.assertEqual(len(self.a.acks("ROUTE")), 1)
 
@@ -308,10 +368,9 @@ class TestRelayAgent(RelayAgentBase):
         pa = self.a.start()
         r = self.a.send("ROUTE", "worker-1@b", text)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(wait_for(lambda: self.relay.held_for("b") == 1),
+        self.assertTrue(wait_for(lambda: self.relay.held_for("b") in (1, None) and self.a.pushed()),
                         "the relay never held the message for b (start a: %s%s)\n%s"
                         % (pa.stdout, pa.stderr, self.a.log()))
-        self.assertTrue(wait_for(self.a.pushed, 10), "a's outbox offset never reached its end")
         # held: b's agent is down, so nothing reached b and no ack came back
         self.assertEqual(self.b.inbox("worker-1"), [])
         self.assertEqual(self.b.reopens(), [])
@@ -327,7 +386,7 @@ class TestRelayAgent(RelayAgentBase):
         ack = wait_for(lambda: self.a.acks("ROUTE"))
         self.assertTrue(ack, "sender never got a RELAY-ACK after b's agent started")
         self.assertIn("delivered", ack[0]["text"])
-        self.assertTrue(wait_for(lambda: self.relay.held_for("b") == 0, 20), "b never acked the relay")
+        self.assertTrue(wait_for(lambda: self.relay.held_for("b") in (0, None), 20), "b never acked the relay")
         self.assert_started(self.a, pa)
         self.assert_started(self.b, pb)
 
@@ -338,7 +397,7 @@ class TestRelayAgent(RelayAgentBase):
         r = self.a.send("ROUTE", "ROUTE@b", text)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("delivered", r.stdout.split("(")[0])
-        self.assertEqual(self.relay.held_for("b"), 0)
+        self.assertIn(self.relay.held_for("b"), (0, None))
         self.assertFalse(self.a.pushed())
         pa = self.a.start()
         self.assert_started(self.a, pa)
@@ -355,7 +414,7 @@ class TestRelayAgent(RelayAgentBase):
         self.assertTrue(wait_for(lambda: self.b.status() == "stopped", 20), self.b.status())
         second = "second " + os.urandom(4).hex()
         self.a.send("ROUTE", "ROUTE@b", second)
-        self.assertTrue(wait_for(lambda: self.relay.held_for("b") == 1))
+        self.assertTrue(wait_for(lambda: self.relay.held_for("b") in (1, None) and self.a.pushed()))
         self.assert_started(self.b, self.b.start())
         self.assertTrue(wait_for(lambda: self.delivered(self.b, "ROUTE", second)))
         texts = [m.get("text") for m in self.b.inbox("ROUTE")]
@@ -366,9 +425,9 @@ class TestRelayAgent(RelayAgentBase):
     def test_admit_cli_registers_fleet_from_relay_json(self):
         c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
         c.configure([(self.a, ["ROUTE"])])
-        self.assertNotIn("c", self.relay.roster())
+        self.assertNotIn("c", self.relay.roster(self.a.token))
         p = c.admit()
-        self.assertIn("c", self.relay.roster(), p.stdout + p.stderr)
+        self.assertIn("c", self.relay.roster(self.a.token), p.stdout + p.stderr)
         self.assertNotIn(c.token, p.stdout + p.stderr)
         self.assertNotIn(self.relay.admin, p.stdout + p.stderr)
         c.configure([(self.a, ["ROUTE"])])
@@ -419,6 +478,12 @@ class TestRelayAgent(RelayAgentBase):
                             "print((s.get(sys.argv[1]) or {}).get('pid') or '')", sid],
                            env=dict(f.env, PYTHONPATH=LIB), stdout=subprocess.PIPE, universal_newlines=True)
         return p.stdout.strip()
+
+
+@unittest.skipUnless(CF_DIR and os.path.isdir(os.path.join(CF_DIR, "node_modules")),
+                     "FLEET_RELAY_TEST_CF_DIR (a deploy/relay/cloudflare checkout with node_modules) not set")
+class TestRelayAgentCloudflare(TestRelayAgent):
+    RELAY = CfRelay
 
 
 class _Redirector(http.server.BaseHTTPRequestHandler):

@@ -1,0 +1,13 @@
+{
+  "name": "fleet-relay-cloudflare",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Fleet-to-fleet sealed message relay: Cloudflare Worker + one Durable Object",
+  "scripts": {
+    "dev": "./run_local.sh",
+    "test": "tests/run_all.sh"
+  },
+  "devDependencies": {
+    "wrangler": "4.166.0"
+  }
+}
