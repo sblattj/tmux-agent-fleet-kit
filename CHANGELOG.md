@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.63.0 (2026-12-02)
+
+### Fixed
+
+- A decision subject that is an issue no longer breaks RECHECK, `decision_refresh` or picks (#313). `read_subject` ran only `gh pr view`, which fails on an issue number. When gh says the number is not a PullRequest it now reads the issue with `gh issue view N --json state,updatedAt` and returns kind `issue` with no `headSha` or `reviewDecision`; `subject_moved` compares an issue on `state` alone, so a call opened earlier with a hand-passed head is not reported as moved. Any other `gh pr view` failure, and a number that is neither, still refuses loudly. `subject_text` renders an issue as `ref (state)`. `test/test_subject_issue.py`: 14 of 16 red before the fix (the 2 PR controls pass), 16 green after.
+- The trailer pre-push hook no longer refuses a new tag pushed to a URL over old published commits (#312). A push by URL names no remote, so `--remotes=<URL>` matched nothing and the check scanned all published history; it now counts any remote-tracking ref as already published when the push names no configured remote. `test/test_trailer_hooks.sh` covers a tag pushed to a URL.
+
 ## v0.62.0 (2026-12-02)
 
 ### Fixed
