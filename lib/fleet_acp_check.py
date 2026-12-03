@@ -34,7 +34,8 @@ import fleet_acp_host  # noqa: E402
 import fleet_acp_perm  # noqa: E402
 
 # the mode the agent must report, per CLI (design section 3); opencode and kiro carry the role as a mode config option
-MODE = {"claude": "bypassPermissions", "codex": "agent-full-access"}
+# agy (issue #320): default, the mode that asks, so every tool call reaches the host policy and its deny rules
+MODE = {"claude": "bypassPermissions", "codex": "agent-full-access", "agy": "default"}
 KIRO_PRESET = "  - allow-all"
 # issue #318: the claude probe's built-ins over ACP, the same list bin/fleet's tmux probe passes as --tools
 PROBE_TOOLS = ["Read", "Grep", "Glob", "WebFetch"]

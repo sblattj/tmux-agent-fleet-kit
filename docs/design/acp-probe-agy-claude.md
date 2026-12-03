@@ -54,6 +54,8 @@ and `outbox approve|send` must be the host's permission policy (#292): reject a 
 so for agy the host should leave `toolPermission` unset, pass no danger flag, and approve everything except the deny
 list. That design point is not run here. Until it is proven, agy stays on `--transport tmux`.
 
+**Update (#320): proven and shipped.** `agy acp` with no danger flag sends a `session/request_permission` for every tool call (agy 1.5.22: `run_command` with the command in `title` and `rawInput.CommandLine`; `write_file` with `rawInput.Path`/`Content`; an MCP call as kind `execute`, name `call_mcp_tool`). It announces each call `in_progress` before it asks, so only `completed` with no request means a call ran unasked. With the host policy carrying the role's rules (`perm.agyDeny`), a canary `command(echo DENYME)` was rejected and wrote nothing while an allowed command ran; with `--dangerously-skip-permissions` both ran and the host flagged both `unasked`. The fleet mesh and `--agent` load from `--gemini-dir`'s `config/`, and `/goal` over ACP expands like a typed one. agy now launches with `--transport acp`; the README's agy over ACP paragraph has the details.
+
 ## Q2. Can claude-agent-acp carry `--tools Read,Grep,Glob,WebFetch --strict-mcp-config` for the probe role?
 
 **Proven: yes.** Today a claude probe lane gets these flags at `bin/fleet:704`. Over ACP, put them in `session/new` `_meta`:

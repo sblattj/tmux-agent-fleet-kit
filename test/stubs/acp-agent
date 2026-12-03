@@ -10,6 +10,11 @@ Prompt texts it understands (anything else answers "ECHO: <text>"):
   recall           answers "NONCE <n>" from the session store (or "NONCE none")
   sleep S          a turn that lasts S seconds; session/cancel ends it with stopReason cancelled
   perm             asks session/request_permission (allow_once, allow_always, reject_once) and answers the outcome
+  agycmd CMD       agy 1.5.22's run_command shape (issue #320): tool_call in_progress, then pending, then asks
+                   (options allow / deny); allow -> in_progress, completed; deny -> failed. Answers "AGY agycmd <pick>"
+  agyedit PATH T   the same for agy's write_file (rawInput Path, Content)
+  agyunasked CMD   a run_command that never asks and completes (agy under a danger flag): "AGY agyunasked ran"
+  with $STUB_ACP_AGY_HOME every prompt also writes agy's brain transcript row there, /goal with its slash marker
 kiro mode (issue #294): STUB_ACP_SID_PREFIX=sess_ makes v3-shaped session ids; _kiro/workflow/new and invoke run a
 fake goal workflow that notifies run_start, writes kiro's steer marker lines to
 $KIRO_HOME/sessions/stub/<sid>/messages.jsonl, and notifies run_complete after $STUB_WF_SECS (default 1) seconds.
@@ -76,11 +81,64 @@ def ask(method, params):
     return pending.pop(i)[1]
 
 
+def agy_tool(sid, verb, arg):
+    """Issue #320: agy 1.5.22's own frame shapes (captured live over `agy acp`). agycmd CMD: a run_command tool call
+    that asks first; agyedit PATH TEXT: a write_file that asks first; agyunasked CMD: a run_command that runs without
+    asking (agy with --dangerously-skip-permissions or toolPermission always-proceed). Answers AGY <verb> <optionId|ran>."""
+    nid[0] += 1
+    tid = "call_%d%d" % (os.getpid(), nid[0])
+    if verb == "agyedit":
+        path, _, body = arg.partition(" ")
+        raw = {"Content": body, "Overwrite": True, "Path": path}
+        tc = {"toolCallId": tid, "name": "write_file", "args": raw, "kind": "edit", "title": "File %s" % path,
+              "locations": [{"path": path}], "rawInput": raw}
+    else:
+        raw = {"CommandLine": arg, "WaitMsBeforeAsync": 5000, "toolSummary": "Run a command"}
+        tc = {"toolCallId": tid, "name": "run_command", "args": raw, "kind": "execute", "title": arg, "rawInput": raw}
+    # real agy announces the call in_progress, then pending, then asks (live 1.5.22): in_progress alone never means ran
+    for st in ("in_progress", "pending"):
+        send({"jsonrpc": "2.0", "method": "session/update",
+              "params": {"sessionId": sid, "update": dict(tc, sessionUpdate="tool_call" if st == "in_progress" else "tool_call_update",
+                                                          status=st)}})
+    if verb == "agyunasked":
+        pick = "ran"
+    else:
+        r = ask("session/request_permission", {"sessionId": sid, "toolCall": dict(tc, sessionUpdate="tool_call", status="pending"),
+                                               "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                                                           {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]})
+        pick = (((r or {}).get("result") or {}).get("outcome") or {}).get("optionId") or "cancelled"
+    if pick == "deny":  # agy marks a refused call failed
+        send({"jsonrpc": "2.0", "method": "session/update",
+              "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": "failed"}}})
+    if pick in ("allow", "ran"):
+        for st in ("in_progress", "completed"):
+            send({"jsonrpc": "2.0", "method": "session/update",
+                  "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call_update", "toolCallId": tid, "status": st}}})
+    return "AGY %s %s" % (verb, pick)
+
+
+def agy_brain(sid, text):
+    """With $STUB_ACP_AGY_HOME (issue #320): write the USER_INPUT row agy 1.5.22 writes for a prompt over ACP to
+    <home>/antigravity-cli/brain/<sid>/.system_generated/logs/transcript_full.jsonl; a /goal prompt gets the slash
+    command metadata (live: `/goal is a [Slash Command]`), which is where the launcher's agy_probe goal looks."""
+    home = os.environ.get("STUB_ACP_AGY_HOME")
+    if not home:
+        return
+    d = os.path.join(home, "antigravity-cli", "brain", sid, ".system_generated", "logs")
+    os.makedirs(d, exist_ok=True)
+    body = "<USER_REQUEST>\n%s\n</USER_REQUEST>" % text
+    if text.startswith("/goal "):
+        body += "\n<ADDITIONAL_METADATA>\n/goal is a [Slash Command] (synthetic stub row)\n</ADDITIONAL_METADATA>"
+    with open(os.path.join(d, "transcript_full.jsonl"), "a") as f:
+        f.write(json.dumps({"type": "USER_INPUT", "source": "USER", "content": body}) + "\n")
+
+
 def prompt(mid, p):
     sid = p["sessionId"]
     s = load(sid) or {"history": [], "config": {}}
     text = "".join(b.get("text", "") for b in p.get("prompt", []) if b.get("type") == "text")
     s["history"].append(text)
+    agy_brain(sid, text)
     if text.startswith("[fleet message from ") and "] " in text:  # a mesh wake: the command follows the prefix
         text = text.split("] ", 1)[1]
     words = text.split()
@@ -105,6 +163,8 @@ def prompt(mid, p):
                                                            {"optionId": "a2", "name": "Always", "kind": "allow_always"},
                                                            {"optionId": "r1", "name": "Reject", "kind": "reject_once"}]})
         out = "PERM %s" % json.dumps((r or {}).get("result"))
+    elif words[:1] in (["agycmd"], ["agyedit"], ["agyunasked"]) and len(words) > 1:
+        out = agy_tool(sid, words[0], text.split(None, 1)[1])
     else:
         out = "ECHO: %s" % text
     save(sid, s)

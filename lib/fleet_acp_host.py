@@ -37,8 +37,8 @@ streams every frame record (same shape as the frame log) until the client hangs 
   subscribe             stream frames
 
 Permission requests are answered by the role policy in lib/fleet_acp_perm.py (issue #292: allow_once by kind, never
-allow_always; probe rejects; outbox rejects `outbox approve|send`; config perm.deny rejects first), one perm.jsonl
-row each. Every other agent-to-client request is refused (-32601): the host
+allow_always; probe rejects; outbox rejects `outbox approve|send`; config perm.deny rejects first; agy's role rules ride as perm.agyDeny, issue #320), one perm.jsonl
+row each. On an agy lane (perm.watchUnasked) a guarded tool call that runs with no request is an `unasked` row too. Every other agent-to-client request is refused (-32601): the host
 declares no fs or terminal capability.
 """
 import fcntl
@@ -98,6 +98,8 @@ def default_argv(cli):
         return [binof("opencode", "FLEET_OPENCODE_BIN"), "acp"]
     if cli == "kiro":
         return [binof("kiro-cli", "FLEET_KIRO_BIN"), "acp", "--agent-engine", "v3"]
+    if cli == "agy":  # issue #320: native `agy acp`, never --dangerously-skip-permissions (the host policy is the guard)
+        return [binof("agy", "FLEET_AGY_BIN"), "acp"]
     if cli in ("codex", "claude"):  # the env override, then the adapter pinned by #300 when installed, then PATH
         var, name = ("FLEET_CODEX_ACP_BIN", "codex-acp") if cli == "codex" else ("FLEET_CLAUDE_ACP_BIN", "claude-agent-acp")
         return [os.environ.get(var) or pinned_adapter(cli) or name]
@@ -231,6 +233,11 @@ class Host:
         self.observed_mode = None  # the mode the agent reports (#296), never the config echo
         self.initial_mode = None  # the mode session/new|load came back in, before any set_mode
         self.perm_canary = fleet_acp_perm.canary(self.cfg)  # issue #299: the policy this host runs, on the rm canary
+        # issue #320: tool calls seen (id -> the call) and the ids a permission request named, so a guarded call that
+        # runs unasked (the deny rules never saw it) becomes an `unasked` perm row
+        self.tool_calls = {}
+        self.asked = set()
+        self.unasked = set()
         self.stopping = False
         self.agent = None
         self.writer_fd = None
@@ -336,6 +343,28 @@ class Host:
             with self.lock:
                 self.observed_mode = u["currentModeId"]
 
+    def watch_unasked(self, m):
+        """Issue #320 (perm.watchUnasked, agy lanes): a guarded tool call (execute, edit, delete, move) that reaches
+        completed with no permission request for its id ran past the host policy. One row per call. Not in_progress:
+        agy 1.5.22 announces every call in_progress before it asks (live capture, #320), so only completed proves a run."""
+        if not (self.cfg.get("perm") or {}).get("watchUnasked") or m.get("method") != "session/update":
+            return
+        u = (m.get("params") or {}).get("update") or {}
+        kind, tid = u.get("sessionUpdate"), u.get("toolCallId")
+        if kind not in ("tool_call", "tool_call_update") or not tid:
+            return
+        with self.lock:
+            tc = self.tool_calls.setdefault(tid, {})
+            tc.update({k: v for k, v in u.items() if k in ("toolCallId", "kind", "title", "status") and v is not None})
+            ran = tc.get("status") == "completed"
+            hit = ran and tc.get("kind") in fleet_acp_perm.GUARDED_KINDS and tid not in self.asked and tid not in self.unasked
+            if hit:
+                self.unasked.add(tid)
+        if hit:
+            fleet_acp_perm.unasked_row(self.cfg, self.name, (m.get("params") or {}).get("sessionId"), tc,
+                                       state=os.path.dirname(acp_dir()))
+            self.log("unasked tool call %s (%s): it ran without a permission request" % (tid, tc.get("title")))
+
     def mode_from(self, r):
         cur = ((r.get("result") or {}).get("modes") or {}).get("currentModeId")
         if cur:
@@ -345,6 +374,10 @@ class Host:
     def on_request(self, m):
         meth = m.get("method")
         if meth == "session/request_permission":
+            tid = ((m.get("params") or {}).get("toolCall") or {}).get("toolCallId")
+            if tid:
+                with self.lock:
+                    self.asked.add(tid)  # before the answer goes out, so its in_progress update is never unasked
             threading.Thread(target=self.answer_permission, args=(m,), daemon=True).start()
         else:
             self.send({"jsonrpc": "2.0", "id": m["id"],
@@ -364,6 +397,7 @@ class Host:
             if not isinstance(m, dict):
                 continue
             self.watch_mode(m)
+            self.watch_unasked(m)
             if "id" in m and "method" in m:
                 try:
                     self.on_request(m)

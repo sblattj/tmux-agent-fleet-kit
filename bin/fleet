@@ -411,6 +411,10 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
     case $cli in # the native ACP CLIs run the binary fleet already resolved; adapters must be on PATH or set
       opencode) argv=$(jq -c --arg b "$bin" --arg p "$port" '[$b] + .[1:] + ["--port", $p]' <<< "$argv") ;;
       kiro) argv=$(jq -c --arg b "$bin" '[$b] + .[1:]' <<< "$argv") ;;
+      agy) # issue #320: no --dangerously-skip-permissions, so every tool call asks the host; the agy home it reads
+           # settings from is named, so the settings acp_agy_config checks are the ones agy runs with
+           argv=$(jq -c --arg b "$bin" --arg g "$AGY_HOME" --arg r "${rflags# --agent }" \
+             '[$b] + .[1:] + ["--gemini-dir", $g] + (if $r == "" then [] else ["--agent", $r] end)' <<< "$argv") ;;
       *) local a0; a0=$(jq -r '.[0]' <<< "$argv")
          command -v "$a0" >/dev/null 2>&1 || [ "$dry" = 1 ] || die "--transport acp --cli $cli: adapter $a0 not found (set FLEET_$(printf '%s' "$cli" | tr a-z A-Z)_ACP_BIN; issues #295/#296/#300 pin it)" ;;
     esac
@@ -433,6 +437,7 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
               jq -e '.claudeCode.options.tools | type == "array" and length > 0' <<< "$meta" >/dev/null \
                 || die "--transport acp: probe meta has no tools allowlist; a probe lane never launches without it"
             fi ;;
+    agy) amode=default ;;  # issue #320: the mode that asks (auto and accept-edits could run a call past the host policy)
     codex) amode=agent-full-access ;;  # INITIAL_AGENT_MODE, CODEX_PATH (#300) and CODEX_CONFIG: acp_codex_config (#295)
     opencode|kiro) # the role agent, when installed, is the session's mode config option (design 3)
       case $rflags in *"--agent fleet-$role"*) acfg=$(jq -c --arg r "fleet-$role" '. + {mode: $r}' <<< "$acfg") ;; esac
@@ -449,6 +454,7 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
       sessionId:(if $sid=="" then null else $sid end), loadMethod:"session/load", prompt:(if $prompt=="" then null else $prompt end)}')
   [ "$cli" != kiro ] || acp_kiro_config
   if [ "$cli" = codex ]; then acp_codex_config; fi
+  [ "$cli" != agy ] || acp_agy_config
   cmd="python3 $(printf '%q' "$ROOT/lib/fleet_acp_host.py") serve $name"
 }
 
@@ -488,6 +494,26 @@ acp_kiro_config() { # issue #294: the lane's own KIRO_HOME (allow-all preset, ro
     obj=${text#/goal --max }; local gmax=${obj%% *}; obj=${obj#"$gmax" }
     acpcfg=$(jq -c --arg o "$obj" --arg m "$gmax" '.goal = {prompt: $o, maxIterations: $m} | .prompt = null' <<< "$acpcfg")
   fi
+}
+
+acp_agy_config() { # issue #320: agy drops permissions.deny under ACP (#301), so the host policy carries the role's rules
+  # (perm.agyDeny, lib/fleet_acp_perm.py) and answers every request. That holds only while agy asks: no danger flag
+  # (acp_config's argv), mode default (requireMode: a session that comes back in another mode fails the start), and no
+  # agy setting that approves on its own (toolPermission always-proceed, a permissions.allow list), refused here on
+  # every start and reopen. A call that runs unasked anyway is an `unasked` perm row (perm.watchUnasked), which fleet
+  # tick reports and the launch proof fails on.
+  local rules st=$AGY_HOME/antigravity-cli/settings.json
+  rules=$(python3 "$ROOT/lib/fleet_acp_perm.py" agy-rules "$rdir/$role.agy.json" 2>&1) \
+    || die "--transport acp --cli agy: the role's deny rules can't be enforced over ACP (${rules#FAIL }); use --transport tmux"
+  if [ -e "$st" ]; then
+    jq -e 'type == "object"' "$st" >/dev/null 2>&1 || die "--transport acp --cli agy: $st is not a JSON object, so whether agy asks before a tool call is unknown; fix it or use --transport tmux"
+    ! jq -e '.toolPermission == "always-proceed"' "$st" >/dev/null \
+      || die "--transport acp --cli agy: $st sets toolPermission always-proceed, so agy would run tools without asking and the role's deny rules would never be checked; remove it or use --transport tmux"
+    ! jq -e '(.permissions.allow // []) | length > 0' "$st" >/dev/null \
+      || die "--transport acp --cli agy: $st has permissions.allow rules, which approve without asking the host, so the role's deny rules would not see those calls; remove them or use --transport tmux"
+  fi
+  acpcfg=$(jq -c --argjson r "$rules" '. + {perm: ((.perm // {}) + {agyDeny: $r, watchUnasked: true}), requireMode: "default",
+      requireModeWhy: "agy asks the host before a tool call only in mode default; the role deny rules ride on those requests"}' <<< "$acpcfg")
 }
 
 acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The role profile (developer_instructions,
@@ -535,6 +561,11 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     if poll 'kiro_probe goal "$kh" "$sid"' "$PROOF_T"; then kgoal=armed
     else die "kiro goal for $name not started: no goal workflow run_start in $kh/sessions/*/$sid/messages.jsonl after ${PROOF_T}s; see $adir/$name.host.log"; fi
   fi
+  if [ "$cli" = agy ] && [ "$mode" = goal ] && [ "$resume" = 0 ] && [ "$noproof" = 0 ]; then # issue #320: agy over ACP expands
+    # a /goal prompt like a typed one (live 1.5.22: the slash marker in brain/<sid>), so the tmux path's agy_probe proves it
+    if poll 'agy_probe goal "$AGY_HOME" "$sid"' "$PROOF_T"; then kgoal=armed
+    else die "agy goal for $name not started: no /goal slash-command turn in $AGY_HOME/antigravity-cli/brain/$sid after ${PROOF_T}s; see $adir/$name.host.log"; fi
+  fi
   flog "$name launched cli=$cli mode=$mode transport=acp host=$hpid session=$sid"
   local envj='{}' i
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
@@ -546,7 +577,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   # tmux proof and fleet-lifecycle's opencode_goal, so goal=active is observed, not assumed
   local gstate=n/a
   if [ "$mode" = goal ]; then
-    gstate=${kgoal:-unverified}  # kiro: armed by the run_start poll above (#294)
+    gstate=${kgoal:-unverified}  # kiro (#294) and agy (#320): armed by the polls above
     if [ "$cli" = opencode ] && [ "$noproof" = 0 ]; then
       poll 'curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -e --arg i "$sid" "[.[]|select(.id==\$i)]|first|((.metadata.goal.state // \"\")==\"active\" or ((.title // \"\")|startswith(\"▶\")))" >/dev/null 2>&1' "$PROOF_T" \
         || die "opencode goal for $name not active after ${PROOF_T}s (ACP host up, session $sid; $adir/$name.frames.jsonl)"
@@ -625,7 +656,6 @@ cmd_launch() {
   transport=${transport:-tmux}
   case $transport in tmux|acp) ;; *) die "unknown --transport $transport (tmux|acp)" ;; esac
   if [ "$transport" = acp ]; then
-    [ "$cli" != agy ] || die "--transport acp: agy has no ACP agent yet (issue #301); use --transport tmux"
     [ "$mode" != desk ] || die "--transport acp: desks stay on tmux"
     [ -z "$split$splitdir$size" ] || die "--transport acp has no pane: --split/--of/--size do not apply"
   fi
@@ -1154,7 +1184,7 @@ EOF
     [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" "$acpcfg"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
     [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$(cat "$rpin")"
-    if [ "$cli" = agy ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir"; fi
+    if [ "$cli" = agy ] && [ "$transport" != acp ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir"; fi
     printf '## tmux %s\n' "$tmcmd"
     return 0
   fi

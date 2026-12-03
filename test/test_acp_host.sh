@@ -72,7 +72,7 @@ printf '%s\n' 'remember N-4711' > "$T/first.txt"
 out=$("$FLEET" launch --dry-run --cli claude --dir "$T" --transport pigeon X1 prompt "$T/first.txt" 2>&1); rc=$?
 t "--transport pigeon: refused" bash -c '[ "$2" = 1 ] && printf "%s" "$1" | grep -q "unknown --transport pigeon"' _ "$out" "$rc"
 out=$("$FLEET" launch --dry-run --cli agy --dir "$T" --transport acp X1 prompt "$T/first.txt" 2>&1); rc=$?
-t "--transport acp --cli agy: refused (no ACP agent yet)" bash -c '[ "$2" = 1 ] && printf "%s" "$1" | grep -q "agy has no ACP agent"' _ "$out" "$rc"
+t "--transport acp --cli agy: allowed since #320, mode default, host deny rules (test_acp_agy.sh)" bash -c '[ "$2" = 0 ] && printf "%s" "$1" | grep -Eq "\"mode\": *\"default\"" && printf "%s" "$1" | grep -q agyDeny' _ "$out" "$rc"
 out=$("$FLEET" launch --dry-run --cli claude --dir "$T" --transport acp X1 prompt "$T/first.txt" 2>&1)
 t "dry run: shows the ACP config with bypassPermissions" bash -c 'printf "%s" "$1" | grep -q "^## acp config" && printf "%s" "$1" | grep -q "\"mode\": \"bypassPermissions\""' _ "$out"
 t "dry run: no pane, the host serves the socket" bash -c 'printf "%s" "$1" | grep -q "(no pane) fleet_acp_host.py spawn X1"' _ "$out"
