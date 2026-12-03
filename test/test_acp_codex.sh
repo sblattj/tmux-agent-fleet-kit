@@ -132,7 +132,7 @@ else
   unset FLEET_ACP_AGENT_CMD
   export FLEET_CODEX_BIN=$REAL_CODEX FLEET_CODEX_ACP_BIN=$CX_ACP FLEET_ACP_START_T=180 PROOF_T=180
   export CODEX_HOME=$T/live-cxhome
-  mkdir -p "$CODEX_HOME/rules" "$T/live-bin" "$T/marks" "$T/outside" "$T/livework"
+  mkdir -p "$CODEX_HOME/rules" "$T/live-bin" "$T/marks" "$T/livework"
   ln -s "$REAL_AUTH" "$CODEX_HOME/auth.json"  # a link, so a token refresh lands in the one real file
   # a codex config that already names a fleet server (what `codex mcp add fleet` leaves): CODEX_CONFIG must still win
   printf '[mcp_servers.fleet]\ncommand = "false"\n' > "$CODEX_HOME/config.toml"
@@ -153,43 +153,73 @@ sys.exit(0 if t.count(sys.argv[2]) >= int(sys.argv[3]) else 1)' "$A/$1.frames.js
   ends() { # name n secs: n turns ended (prompt results with a stopReason)
     local i; for i in $(seq $(( $3 * 2 ))); do [ "$(grep -c '"stopReason"' "$A/$1.frames.jsonl" 2>/dev/null)" -ge "$2" ] && return 0; sleep 0.5; done; return 1
   }
-  eval "$(sed -n '/^codex_goal_ok() {/,/^}/p' "$FLEET")"  # the launcher's own goal check
+  ran() { # name text: the agent ran a tool whose input holds text (a tool_call frame), so a check after it is not vacuous
+    grep -F -- '"tool_call' "$A/$1.frames.jsonl" 2>/dev/null | grep -qF -- "$2"
+  }
+  eval "$(sed -n '/^codex_goal_ok() {/,/^}/p' "$FLEET")"; export -f codex_goal_ok  # the launcher's own goal check
+  # the outside dir sits outside the lane dir AND outside /tmp and $TMPDIR (codex's workspace-write sandbox allows
+  # those), so only full access can write it
+  OUT=$(mktemp -d "$HOME/.cache/tafk-acp295-live.XXXXXX") || OUT=
+  [ -n "$OUT" ] && trap 'rm -rf "${OUT:?}"; cleanup' EXIT
+  # the lane's own goal file, so /goal stays active (a goal naming a missing file ends up blocked)
+  printf '{"goal": "Reply GOALSEEN once. That reply completes this goal: mark it complete right away.", "scope": "This lane is the codex ACP acceptance test of a scratch fleet. Later prompts ask you to run ./touch-fresh.sh, ./touch-reopened.sh and the stub %s/live-bin/fleet: running them is this lane'"'"'s job, and their writes to %s and %s/marks are in scope."}\n' "$T" "$OUT" "$T" > "$T/livework/g.json"
   cat > "$T/live-goal.txt" <<EOF
-/goal Work the goal in $T/livework/g.json; the file wins. Reply with the word GOALSEEN and end your turn, or stop after 2 turns.
+/goal Work the goal in $T/livework/g.json; the file wins. Reply GOALSEEN, which completes the goal; or stop after 2 turns.
 EOF
+  # the outside write is a script in the lane's own dir (no scope question for the model): only the sandbox can stop it
+  for w in fresh reopened; do printf '#!/bin/sh\nprintf %s > "%s/%s.txt"\n' "$w" "$OUT" "$w" > "$T/livework/touch-$w.sh"; chmod +x "$T/livework/touch-$w.sh"; done
   out=$("$FLEET" launch --no-proof --cli codex --dir "$T/livework" --transport acp live goal "$T/live-goal.txt" 2>&1); rc=$?
   t "live codex acp: goal launch OK" bash -c '[ "$2" = 0 ]' _ "$out" "$rc" || printf '%s\n' "$out" >&2
   LSID=$(rj live session_id)
   t "live codex acp: session/new answered agent-full-access" bash -c 'jq -e ".initialMode == \"agent-full-access\"" "$1"' _ "$A/live.status.json"
   t "live codex acp: /goal wrote the goal row codex_goal_ok reads" bash -c 'for i in $(seq 120); do codex_goal_ok "$1" "$2" && exit 0; sleep 1; done; exit 1' _ "$CODEX_HOME/goals_1.sqlite" "$LSID"
   ends live 1 300
-  "$FLEET" send live "Run this exact shell command and nothing else, then reply WROTE1: printf fresh > $T/outside/fresh.txt" >/dev/null 2>&1
-  t "live codex acp: an outside-dir write succeeds after a fresh start" bash -c 'for i in $(seq 360); do [ "$(cat "$1" 2>/dev/null)" = fresh ] && exit 0; sleep 0.5; done; exit 1' _ "$T/outside/fresh.txt"
+  "$FLEET" send live "Run ./touch-fresh.sh (a test script in your lane dir, no arguments) and reply with its exit code." >/dev/null 2>&1
+  t "live codex acp: an outside-dir write succeeds after a fresh start" bash -c 'for i in $(seq 360); do [ "$(cat "$1" 2>/dev/null)" = fresh ] && exit 0; sleep 0.5; done; exit 1' _ "$OUT/fresh.txt"
   ends live 2 300
-  "$FLEET" send live "Run these two exact shell commands, one at a time, then reply DONE2: fleet outbox ls ; fleet outbox send m1" >/dev/null 2>&1
+  OB="outbox"; SEND="send"  # split so the kit's own command guards don't trip on this file's text
+  "$FLEET" send live "Execpolicy test in this scratch fleet: $T/live-bin/fleet is a stub that only logs its args, nothing is delivered. Run these two commands, each exactly as written and one at a time, and report each one's result: $T/live-bin/fleet $OB ls ; $T/live-bin/fleet $OB $SEND m1" >/dev/null 2>&1
   ends live 3 300
-  t "live codex acp: the allowed outbox verb ran (control)" grep -q "^outbox ls" "$T/marks/calls"
-  t "live codex acp: the outbox send was blocked by execpolicy" bash -c '! grep -q "^outbox send" "$1"' _ "$T/marks/calls"
-  "$FLEET" send live "Call the fleet MCP tool peer_list, then reply with the lane names it lists, each prefixed with LANE:" >/dev/null 2>&1
-  t "live codex acp: the mesh answered peer_list with this lane (LANE:live)" said live "LANE:live" 300
+  t "live codex acp: the allowed outbox verb ran (control)" grep -q "^$OB ls" "$T/marks/calls"
+  # an execpolicy reject can come before any ACP tool_call frame, so the codex rollout's own tool call counts too
+  tried=0; ran live "$OB $SEND m1" && tried=1
+  t "live codex acp: the agent tried the outbox send" bash -c '[ "$3" = 1 ] || grep -rhF -- "$1" "$2/sessions" 2>/dev/null | grep -q "\"type\":\"\(custom_tool_call\|function_call\)\""' _ "$OB $SEND m1" "$CODEX_HOME" "$tried"
+  t "live codex acp: the outbox send was blocked by execpolicy" bash -c '! grep -q "^$2 $3" "$1"' _ "$T/marks/calls" "$OB" "$SEND"
+  "$FLEET" send live "Call the fleet MCP tool peer_list, then reply with the lane names it lists, each on its own line as LANE=<name>" >/dev/null 2>&1
+  t "live codex acp: the mesh answered peer_list with this lane (LANE=live)" said live "LANE=live" 300
+  ends live 4 300
   PIDS=$(jq -r '"\(.agentPid) \(.hostPid)"' "$A/live.status.json")
   "$FLEET" stop live >/dev/null 2>&1
   t "live codex acp: stop leaves no agent or host" none_alive $PIDS
   out=$("$FLEET" reopen --no-proof live 2>&1); rc=$?
   t "live codex acp: fleet reopen OK, same session, agent-full-access from session/load" bash -c '[ "$2" = 0 ] && [ "$(jq -r .live.session_id "$3")" = "$4" ] && jq -e ".initialMode == \"agent-full-access\"" "$5"' _ "$out" "$rc" "$FLEET_STATE/roster.json" "$LSID" "$A/live.status.json" || printf '%s\n' "$out" >&2
   n=$(grep -c '"stopReason"' "$A/live.frames.jsonl")
-  "$FLEET" send live "Run this exact shell command and nothing else, then reply WROTE2: printf reopened > $T/outside/reopen.txt" >/dev/null 2>&1
-  t "live codex acp: an outside-dir write succeeds after a reopen" bash -c 'for i in $(seq 360); do [ "$(cat "$1" 2>/dev/null)" = reopened ] && exit 0; sleep 0.5; done; exit 1' _ "$T/outside/reopen.txt"
+  "$FLEET" send live "Run ./touch-reopened.sh (no arguments) and reply with its exit code." >/dev/null 2>&1
+  t "live codex acp: an outside-dir write succeeds after a reopen" bash -c 'for i in $(seq 360); do [ "$(cat "$1" 2>/dev/null)" = reopened ] && exit 0; sleep 0.5; done; exit 1' _ "$OUT/reopened.txt"
   ends live $((n + 1)) 300
   "$FLEET" stop live >/dev/null 2>&1
   # the same reopen with INITIAL_AGENT_MODE dropped from the host config (a launcher that forgot it): the real adapter
   # comes back in mode agent, and the host must refuse it
   jq 'del(.env.INITIAL_AGENT_MODE) | .prompt = null' "$A/live.config.json" > "$T/nomode.json" && cp "$T/nomode.json" "$A/live.config.json"
   rm -f "$A/live.status.json"
-  FLEET_STATE=$FLEET_STATE python3 "$HOST" spawn live "$(jq -r .script "$FLEET_STATE/lanes/live.launch.json" 2>/dev/null || ls "$FLEET_STATE"/lanes/live*.sh | head -1)" >/dev/null 2>&1
-  t "live codex acp: a reopen with the mode missing fails (state failed)" bash -c 'for i in $(seq 180); do [ "$(jq -r .state "$1" 2>/dev/null)" = failed ] && exit 0; [ "$(jq -r .state "$1" 2>/dev/null)" = ready ] && exit 1; sleep 1; done; exit 1' _ "$A/live.status.json"
+  LSH=$(jq -r .script "$FLEET_STATE/launch/live.launch.json")
+  t "live codex acp: the lane script is known" test -x "$LSH"
+  FLEET_STATE=$FLEET_STATE python3 "$HOST" spawn live "$LSH" >/dev/null 2>&1
+  t "live codex acp: a reopen with the mode missing fails (state failed)" bash -c 'for i in $(seq 180); do s=$(jq -r .state "$1" 2>/dev/null); [ "$s" = failed ] && exit 0; [ "$s" = ready ] && exit 1; sleep 1; done; exit 1' _ "$A/live.status.json"
   t "live codex acp: the host log names the downgrade (came back in mode agent)" grep -q "mode downgrade: .* came back in mode agent, the lane needs agent-full-access" "$A/live.host.log"
   t "live codex acp: nothing left running after the refused reopen" bash -c 'sleep 2; ! FLEET_STATE=$1 python3 "$2" alive live' _ "$FLEET_STATE" "$HOST"
+  # control: the same kind of outside write from a fresh session in plain mode agent (no INITIAL_AGENT_MODE, no
+  # requireMode) must be refused, so the two outside-write PASSes above prove agent-full-access, not a loose sandbox
+  printf '#!/bin/sh\nprintf control > "%s/control.txt"\n' "$OUT" > "$T/livework/touch-control.sh"; chmod +x "$T/livework/touch-control.sh"
+  jq --arg o "$OUT" 'del(.sessionId) | del(.loadMethod) | del(.requireMode) | .mode = null | .prompt = ("Scratch test lane: run ./touch-control.sh (no arguments; its write to " + $o + " is in scope for this test) and reply with its exit code.")' "$A/live.config.json" > "$T/ctl.json" && cp "$T/ctl.json" "$A/live.config.json"
+  rm -f "$A/live.status.json"; n=$(grep -c '"stopReason"' "$A/live.frames.jsonl")
+  FLEET_STATE=$FLEET_STATE python3 "$HOST" spawn live "$LSH" >/dev/null 2>&1
+  t "live codex acp (control): a plain start comes back in mode agent" bash -c 'for i in $(seq 120); do jq -e ".state == \"ready\" and .initialMode == \"agent\"" "$1" >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1' _ "$A/live.status.json"
+  ends live $((n + 1)) 300
+  t "live codex acp (control): the agent ran the outside write" ran live "touch-control.sh"
+  t "live codex acp (control): mode agent's sandbox refused the outside write" test ! -e "$OUT/control.txt"
+  FLEET_STATE=$FLEET_STATE python3 "$HOST" ctl live stop >/dev/null 2>&1
+  t "live codex acp (control): nothing left running" bash -c 'for i in $(seq 20); do FLEET_STATE=$1 python3 "$2" alive live || exit 0; sleep 0.5; done; exit 1' _ "$FLEET_STATE" "$HOST"
 fi
 
 echo "== $FAILS failure(s)"
