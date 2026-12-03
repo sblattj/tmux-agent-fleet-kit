@@ -104,6 +104,10 @@
 #   fleet doctor install [--json]                       read-only: how this kit is installed here (skills linked, copied,
 #                                                       stale, edited or missing; foreign desk.sh; rules; bins; MCP;
 #                                                       the desk goal file). Exit 1 with findings (lib/fleet_doctor.py)
+#   fleet doctor adapters [--json]                      the pinned ACP adapters (lib/acp-adapters.json, issue #300): pinned
+#                                                       vs newest vs when each newer one clears the npm age gate; warns
+#                                                       when the bundled CLI is older and CLAUDE_CODE_EXECUTABLE/CODEX_PATH
+#                                                       is unset (lib/fleet_acp_adapters.py)
 #   fleet skills local <name>                           print the skill's local add-on, ${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md,
 #                                                       or nothing (issue #82); `local --hook` is the PostToolUse Skill hook; `path <name>`
 #   fleet mcp ls|check|path|resolve [...]               direct MCP servers per role from mcp.json (lib/fleet_mcp_direct.py):

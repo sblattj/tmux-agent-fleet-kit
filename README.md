@@ -185,6 +185,8 @@ tafk update                                       # move to the latest release, 
 
 Each finding names the file and the command that fixes it. Exit 0 means nothing needs fixing, 1 means there are findings.
 
+`fleet doctor adapters [--json]` checks the ACP adapters the kit pins (#300). Both pins live in one file, `lib/acp-adapters.json` (`@agentclientprotocol/claude-agent-acp` and `@agentclientprotocol/codex-acp`, exact versions). Per adapter it shows the pin, the newest release and, for each newer release, whether it has cleared npm's release-age gate or the day it will, e.g. `1.2.1 installable, 1.3.0 clears in 4 days (2026-12-07)`. The gate is `min-release-age` from your `~/.npmrc` (only that key is read), else 7 days. It warns when the adapter's bundled CLI is older than the one installed and `CLAUDE_CODE_EXECUTABLE` (claude) or `CODEX_PATH` (codex) is unset, since the adapter would then run its own older build; the fix line names the binary to point it at. A newer release is never a finding (the adapters ship several times a day); a pin still inside the gate, or an installed adapter that differs from the pin, is. `python3 lib/fleet_acp_adapters.py install [claude|codex] [--prefix DIR]` installs the exact pins into `${FLEET_ACP_PREFIX:-~/.local/lib/fleet-acp}` (never global), with npm's gate still on.
+
 Try anything first with `fleet launch --dry-run ...` (prints the window script, first prompt and tmux command, touches nothing).
 
 ## Local add-ons for skills
@@ -976,6 +978,7 @@ bash test/test_cdp_pin.sh     # the one cdp-toolkit pin (deps/cdp-toolkit.json) 
 bash test/test_cdp_runtime.sh # fleet-cdp-toolkit picks bun >=1.1 or node >=22 (PATH, fnm, nvm, Homebrew), else one FAIL line
 bash test/test_backup_once.sh # one backup per file per install run, whatever the clock does (stub date)
 bash test/test_claude_md.sh   # a symlinked or git-tracked ~/.claude/CLAUDE.md: no write, no backup, the line to add (install, refresh, uninstall, doctor)
+bash test/test_acp_adapters.sh # fleet doctor adapters (#300): pinned vs newest vs gate dates against a stub registry, bundled-CLI warning, gate sources, live read of the real pins (skips offline)
 bash test/test_doctor.sh      # fleet doctor install: linked, copied, stale (older tag), edited, missing, foreign desk.sh, rules, read-only; the one desk.sh entry point
 bash test/test_update.sh      # fleet update / tafk update: current, newer, dirty, diverged, offline, detached, copied tree (local bare origin, file:// release fixtures)
 bash test/test_update_plugin_doctor.sh # #284: update re-points a gone plugin marketplace, the doctor's fix lines run clean, mv not rm -rf for edited copies, doctor checks only the CLIs in use

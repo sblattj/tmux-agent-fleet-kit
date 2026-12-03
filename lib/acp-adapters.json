@@ -1,0 +1,19 @@
+{
+  "_comment": "Issue #300: the one place the kit pins its ACP adapters. Exact versions only; bump a pin once `fleet doctor adapters` says the newer version is installable (it cleared the npm release-age gate). bundled = the package inside the adapter that carries its own CLI build, and the field that names that CLI's version.",
+  "claude": {
+    "package": "@agentclientprotocol/claude-agent-acp",
+    "version": "0.112.0",
+    "bin": "claude-agent-acp",
+    "cli": "claude",
+    "cli_env": "CLAUDE_CODE_EXECUTABLE",
+    "bundled": {"package": "@anthropic-ai/claude-agent-sdk", "field": "claudeCodeVersion"}
+  },
+  "codex": {
+    "package": "@agentclientprotocol/codex-acp",
+    "version": "2.12.0",
+    "bin": "codex-acp",
+    "cli": "codex",
+    "cli_env": "CODEX_PATH",
+    "bundled": {"package": "@openai/codex", "field": "version"}
+  }
+}

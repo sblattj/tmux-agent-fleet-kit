@@ -2,6 +2,9 @@
 """fleet doctor install [--json]: how this kit is installed on this host (issue #83). Read-only: writes nothing.
 fleet doctor roles [--json]: validate the box's roles.toml (issue #143): exit 1 with `roles.toml:LINE: key K: why`,
 then the resolved setting per role and where it came from (file or kit). `doctor install` lists it as one item.
+fleet doctor adapters [--json]: the pinned ACP adapters (issue #300, lib/acp-adapters.json): pinned vs newest vs the
+date each newer version clears the npm release-age gate, and a warning when an adapter's bundled CLI is older than the
+installed one while CLAUDE_CODE_EXECUTABLE / CODEX_PATH is unset. Asks the npm registry; lib/fleet_acp_adapters.py.
 
 One line per kit file the installers place, with a verdict:
   linked    a symlink into this kit checkout (always current)
@@ -713,8 +716,13 @@ def main(argv):
         return 0 if args else 2
     if args[0] == "roles":
         return roles_main(args[1:])
+    if args[0] == "adapters":
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import fleet_acp_adapters
+        return fleet_acp_adapters.doctor_main(args[1:])
     if args[0] != "install":
-        sys.stderr.write("usage: fleet doctor install|roles [--json]\n")
+        sys.stderr.write("usage: fleet doctor install|roles|adapters [--json]\n")
         return 2
     rest = args[1:]
     bad = [a for a in rest if a != "--json"]
