@@ -452,7 +452,7 @@ ROUTE keeps the fleet small by parking lanes that are finished and bringing them
 |---|---|---|
 | LIVE | pane alive, recently active | `live` |
 | IDLE | LIVE with nothing happening for 10 minutes; only a label in `fleet tick`/`fleet ls`, nothing is stopped | `live` |
-| PARKED | compacted, then CLI stopped (C-c twice, SIGTERM after `FLEET_PARK_WAIT`), window gone, entry and session kept, resume command saved | `parked` |
+| PARKED | compacted, then CLI stopped (C-c twice, `FLEET_PARK_CC_GAP` (1 s) apart, SIGTERM after `FLEET_PARK_WAIT`), window gone, entry and session kept, resume command saved | `parked` |
 | DONE / archived | finished for good; kept in the roster file and in `archive/roster-<ts>.json` copies | `done` / `archived` |
 
 - **Park** a worker when its goal is achieved, or its goal was stopped for more than 10 minutes. Never park route or decide (or a roster entry still carrying a retired role). auth, watch, learn and browse are parked only when the box's `roles.toml` sets their `idle_park` ([Per-role settings](#per-role-settings-rolestoml)); with no file or `off`, `fleet park` refuses a standing desk outright, as before. A worker with no goal is parked only by the orchestrator's decision. An unread inbox message younger than 1 hour blocks a park.

@@ -783,6 +783,7 @@ class TestHumanStarted(AuthCase):
         self.assert_breach(self.type("child"))
 
     def test_send_keys_with_an_idle_client_is_a_breach(self):
+        self.SECS = 1  # only this test waits the window out (client idle > SECS + 1); the typed tests keep 4 s
         self.start()
         self.attach()
         self.wait(lambda: time.time() - int(self.tm("list-clients", "-F", "#{client_activity}")) > self.SECS + 1)

@@ -90,7 +90,7 @@
 # env: FLEET_STATE FLEET_TMUX_SESSION FLEET_TMUX_SOCKET FLEET_CLAUDE_HOME (~/.claude) CODEX_HOME (~/.codex)
 #      KIRO_HOME (~/.kiro)  FLEET_AGY_HOME (~/.gemini)
 #      FLEET_CDP_URL (http://127.0.0.1:9222) FLEET_TAB_WARN (50) CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, origin records)
-#      FLEET_BIN (path of `fleet`, default: sibling of this script) FLEET_PARK_WAIT (20 s) FLEET_COMPACT_WAIT (600 s) FLEET_QUIET_SECS (7200)
+#      FLEET_BIN (path of `fleet`, default: sibling of this script) FLEET_PARK_WAIT (20 s) FLEET_PARK_CC_GAP (1 s between the two C-c) FLEET_COMPACT_WAIT (600 s) FLEET_QUIET_SECS (7200)
 #      FLEET_CLAUDE_BIN / FLEET_OPENCODE_BIN / FLEET_CODEX_BIN / FLEET_KIRO_BIN (kiro-cli) / FLEET_AGY_BIN (agy)
 # ---
 set -euo pipefail
@@ -100,6 +100,7 @@ SOCKET=${FLEET_TMUX_SOCKET:-}
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
 ROSTER=$STATE/roster.json
 PARK_WAIT=${FLEET_PARK_WAIT:-20}
+PARK_CC_GAP=${FLEET_PARK_CC_GAP:-1}  # seconds between the two C-c a park sends (tests set it small)
 COMPACT_WAIT=${FLEET_COMPACT_WAIT:-600}
 export FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION FLEET_TMUX_SOCKET=$SOCKET
 export FLEET_CLAUDE_HOME=${FLEET_CLAUDE_HOME:-$HOME/.claude} CODEX_HOME=${CODEX_HOME:-$HOME/.codex}
@@ -1668,7 +1669,7 @@ cmd_park() {
     panepid=$(tm display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)
     if [ -n "$pid" ] && [ "$pid" != "$panepid" ]; then clipid=$pid; fi
     tm send-keys -t "$pane" C-c 2>/dev/null || true
-    sleep 1
+    sleep "$PARK_CC_GAP"
     tm send-keys -t "$pane" C-c 2>/dev/null || true
     poll '! pane_alive "$pane" || { [ -n "$clipid" ] && ! kill -0 "$clipid" 2>/dev/null; }' "$PARK_WAIT" || true
     if [ -n "$clipid" ] && kill -0 "$clipid" 2>/dev/null; then

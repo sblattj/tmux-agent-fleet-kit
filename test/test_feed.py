@@ -424,7 +424,7 @@ class WhosaidTest(Base):
 
     def test_stalled_once_then_ok_again(self):
         s = self.stub(WhosaidStub)
-        s.hold_cap = 1.0
+        s.hold_cap = 0.3
         s.add("20261126T100000", "backlog line, skipped by default")
         d = self.config(s.url)
         p = self.poller(d)
@@ -473,7 +473,7 @@ class WhosaidTest(Base):
 
     def test_a_cut_connection_is_a_failed_poll_not_a_dead_feed(self):
         s = self.stub(WhosaidStub)
-        s.hold_cap = 1.0
+        s.hold_cap = 0.3
         orig = s.handle
         s.cut = False
 

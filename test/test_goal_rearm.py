@@ -89,6 +89,9 @@ class RearmBase(unittest.TestCase):
                     "FLEET_ROUTE": "ROUTE", "FLEET_WAKE_SPAWN": "0", "FLEET_WAKE_QUIET": "0",
                     "FLEET_GOAL_REARM_SPAWN": "0", "FLEET_GOAL_REARM_GAP": "0", "FLEET_GOAL_REARM_POLL": "0.05",
                     "FLEET_GOAL_REARM_WAIT": "1", "FLEET_GOAL_REARM_CONFIRM": "2", "FLEET_GOAL_REARM_LAND": "1", "CLAUDECODE": "",
+                    # the fake tmux has no set-buffer/paste-buffer arm, so a pasted wake (lane or ROUTE alert) never
+                    # draws and type_wake always ends "in flight": waiting the default 2 s for that echo proves nothing
+                    "FLEET_WAKE_ECHO_WAIT": "0.2",
                     "PATH": self.bin + os.pathsep + os.environ.get("PATH", "")}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
