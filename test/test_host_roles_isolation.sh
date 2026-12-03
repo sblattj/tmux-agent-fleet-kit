@@ -16,7 +16,12 @@ FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/hostroles.XXXXXX")
 SOCK=hostroles-$$
 . "$(dirname "$0")/reap_run_procs.sh"
-cleanup() { tmux -L "$SOCK" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$SOCK" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"; rm -rf "$T"
+  exit "$rc"
+}
 trap cleanup EXIT
 
 FAILS=0

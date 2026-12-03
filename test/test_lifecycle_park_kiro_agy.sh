@@ -26,9 +26,11 @@ mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$CODEX_HOME/sessions
 SRVPID=
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() {
+  local rc=$?
   [ -z "$SRVPID" ] || kill "$SRVPID" 2>/dev/null
-  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"; rm -rf "$T"
+  exit "$rc"
 }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }

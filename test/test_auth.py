@@ -17,6 +17,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from own_tmux import kill_own_tmux  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FA = os.path.join(ROOT, "bin", "fleet-auth")
 TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # fake, shaped like a GitHub PAT
@@ -720,7 +723,7 @@ class TestHumanStarted(AuthCase):
                         raise AssertionError("tmux client %d not reaped 15 s after SIGKILL" % pid)
                     time.sleep(0.05)
         finally:
-            subprocess.run(["tmux", "-L", self.sock, "kill-server"], capture_output=True)
+            kill_own_tmux(self.sock)  # #305: a refused kill fails the test, never leaks silently
 
     def wait(self, cond):
         end = time.time() + 30

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# own-tmux: the ui harness's stub tmux, no real server (kill-server appears only as rejected input)
 """fleet ui /api/v1 screen, input, keys and tell (lib/fleet_ui_input.py, docs/ui/api-v1.md, refs #124), on the fixture
 harness (test/ui_harness.py): temp FLEET_STATE, the stub tmux, never the live fleet.
 Run: python3 -m unittest test.test_ui_input -v"""

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own-tmux: tmux here is a stub script on PATH, no real server
 # Issue #190 follow-up: every pane the kit opens outside fleet launch rides out a pty pool that runs dry for a moment.
 # tmux then fails new-window / split-window / new-session with "fork failed: Device not configured" or "create pty
 # failed". A fake tmux on PATH (no real tmux server, no load, serial) fails the next K pane-creating calls with that

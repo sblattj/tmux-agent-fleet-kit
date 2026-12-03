@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own-tmux: a lint, starts no tmux server (names kill-server only as text)
 # Issue #110: every test that kills a private tmux server in its EXIT cleanup must also reap the run's processes
 # (lane wrappers outlive the server's SIGHUP and the stub CLI under each sleeps 300 s). Static check over test/*.sh,
 # with controls that a suite missing the reap, or missing the source line, is caught. Exit 1 on any FAIL.
@@ -19,7 +20,7 @@ for f in sys.argv[1:]:
     m = (re.search(r'^cleanup\(\) \{ .*\}$', s, re.M) or re.search(r'^cleanup\(\) \{\n.*?^\}\n', s, re.M | re.S)
          or re.search(r"^trap '.*' EXIT$", s, re.M))
     blk = m.group(0) if m else ""
-    if "kill-server" not in blk:
+    if "kill-server" not in blk and "kill_own_tmux" not in blk:  # #305: kill_own_tmux is the kill now
         continue
     why = []
     if not re.search(r'reap_run_procs "\$[A-Za-z_]+"', blk):
@@ -32,7 +33,7 @@ print("\n".join(bad))
 sys.exit(1 if bad else 0)
 PY
 
-suites=$(grep -l 'kill-server' "$HERE"/test_*.sh | grep -v '/test_reap_lint\.sh$')
+suites=$(grep -lE 'kill-server|kill_own_tmux' "$HERE"/test_*.sh | grep -v '/test_reap_lint\.sh$')
 n=$(printf '%s\n' $suites | grep -c .)
 t "found the suites that kill a tmux server (at least 20)" test "$n" -ge 20
 out=$(python3 -I "$T/lint.py" $suites); rc=$?

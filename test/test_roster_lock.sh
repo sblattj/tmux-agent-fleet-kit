@@ -21,8 +21,10 @@ export FLEET_CLAUDE_JSON=$T/claude.json CODEX_HOME=$T/codex KIRO_HOME=$T/kiro FL
 . "$(dirname "$0")/reap_run_procs.sh"
 HOLDERS=
 cleanup() {
-  local p; for p in $HOLDERS; do kill "$p" 2>/dev/null; done
-  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "${T:?}"
+  local rc=$? p; for p in $HOLDERS; do kill "$p" 2>/dev/null; done
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
 }
 trap cleanup EXIT
 FAILS=0

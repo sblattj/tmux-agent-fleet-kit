@@ -17,11 +17,12 @@ freeport() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0))
 PIDS=() W=()
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() {
-  local p
+  local rc=$? p
   for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null; done
   for p in "$T"/srv/*.pid; do [ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null; done
-  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"; rm -rf "$T"
+  exit "$rc"
 }
 trap cleanup EXIT
 

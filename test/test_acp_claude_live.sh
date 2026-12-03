@@ -28,10 +28,13 @@ A=$FLEET_STATE/acp
 SLUG=$HOME/.claude/projects/$(printf '%s' "$W" | sed 's#[^A-Za-z0-9]#-#g')
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
+  local rc=$?
   "$FLEET" stop L1 >/dev/null 2>&1; "$FLEET" stop L2 >/dev/null 2>&1
-  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"
   case "$SLUG" in "$HOME/.claude/projects/"*fleetacplive*) rm -rf "${SLUG:?}" ;; esac
   [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
+  exit "$rc"
 }
 trap cleanup EXIT
 FAILS=0

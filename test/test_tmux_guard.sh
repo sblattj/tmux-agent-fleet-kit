@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own-tmux: kills its scratch servers by -S path with the real binary (the guard is under test) and proves each gone in cleanup
 # test_tmux_guard.sh: issue #285, a lane's `tmux kill-server` / `kill-session` never takes down the fleet server.
 # Every tmux server here is a scratch one: TMUX is unset up front, TMUX_TMPDIR is a mktemp dir, and every direct tmux
 # call names its socket with -L or -S. A "fleet" server stands in for the real one; a lane env points TMUX at it the
@@ -48,7 +49,16 @@ gone() {  # wait (bounded) for the server on socket $1 to exit
   while alive "$1"; do k=$((k + 1)); [ "$k" -lt 50 ] || return 1; sleep 0.1; done
 }
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap anything of this run that outlives its servers
-cleanup() { for s in ${SOCKS[@]+"${SOCKS[@]}"}; do "$REAL" -S "$s" kill-server 2>/dev/null; done; reap_run_procs "$T"; rm -rf "${T:?}"; }
+cleanup() {
+  local rc=$? s
+  for s in ${SOCKS[@]+"${SOCKS[@]}"}; do
+    "$REAL" -S "$s" kill-server 2>/dev/null
+    # #305: a scratch server that survives its kill fails the test, never leaks silently (real tmux, -S paths: the guard is under test here)
+    gone "$s" || { printf 'LEAK tmux -S %s is still running after kill-server\n' "$s" >&2; rc=1; }
+  done
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
+}
 trap cleanup EXIT
 LOG=$T/state/tmux-guard.jsonl
 

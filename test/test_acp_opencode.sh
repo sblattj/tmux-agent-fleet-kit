@@ -45,7 +45,12 @@ sw() {
 trap 'echo "== stopped by the scratch-write guard"; exit 2' TERM
 echo '{"agent":{"fleet-worker":{"permission":{"bash":{"fleet launch*":"deny"}}}}}' | sw "$XDG_CONFIG_HOME/opencode/opencode.json"
 . "$(dirname "$0")/reap_run_procs.sh"
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"; }
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"; [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
+  exit "$rc"
+}
 trap cleanup EXIT
 
 FAILS=0

@@ -106,9 +106,10 @@ capture_panes() {
 }
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() {
+  local rc=$?
   [ "$fail" = 0 ] || capture_panes      # before stop and kill-server, so a failed run stays diagnosable
   for n in "${PROBE_ID:-}" W1; do [ -n "$n" ] && "$FLEET" stop "$n" >/dev/null 2>&1; done
-  tm kill-server 2>/dev/null
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
   [ "$CLI" = claude ] && [ -n "$TRUST_ADDED" ] && { python3 -I "$T/trust.py" drop "$CLAUDE_CONF" "$T" \
@@ -116,6 +117,7 @@ cleanup() {
   oc=$T/xdg/opencode/opencode.json   # the seeded provider block may hold a key: never leave it in the kept dir
   [ -f "$oc" ] && jq 'del(.provider)' "$oc" > "$oc.tmp" 2>/dev/null && mv "$oc.tmp" "$oc"
   echo "state kept for review: $T"
+  exit "$rc"
 }
 trap cleanup EXIT
 

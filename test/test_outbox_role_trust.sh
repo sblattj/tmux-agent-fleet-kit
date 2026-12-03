@@ -18,7 +18,12 @@ export FLEET_SIDE_WATCH_SPAWN=0
 unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_OUTBOX_CONFIG FLEET_ROLES_FILE FLEET_COST_MODE
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$T/bin" "$T/stub"
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap processes that outlive the tmux server
-cleanup() { tmux -L "$SOCK" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "${T:?}"; }
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$SOCK" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
+}
 trap cleanup EXIT
 
 FAILS=0

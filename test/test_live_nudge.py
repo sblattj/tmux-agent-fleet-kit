@@ -1,6 +1,7 @@
 """fleet watch live-nudge (issue #134; LISTEN's since #208): a resumed LISTEN is told to arm the live-call watch, and
 a new live transcript file reaches LISTEN's inbox and wakes it, without a Monitor. Runs the module the way the hook and its tmux window do
 (subprocesses), against a temp FLEET_STATE and a fake tmux; never the real fleet, LISTEN or recordings dir."""
+# own-tmux: tmux here is a fake script on PATH, no real server
 import json
 import os
 import shutil

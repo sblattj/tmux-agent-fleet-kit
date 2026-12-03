@@ -24,7 +24,12 @@ export FLEET_COST_NOW=2026-06-01T12:00:00Z
 export FLEET_COST_MODE_PARTS=all  # issue #267: these checks are about the model part, which only an explicit set turns on
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR"
 . "$(dirname "$0")/reap_run_procs.sh"
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"; rm -rf "$T"
+  exit "$rc"
+}
 trap cleanup EXIT
 
 FAILS=0

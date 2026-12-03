@@ -54,6 +54,8 @@ import time
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from own_tmux import kill_own_tmux  # noqa: E402
 FIXTURES = os.path.join(HERE, "fixtures", "route_eval")
 
 # ---------------------------------------------------------------- scenario loading
@@ -625,7 +627,11 @@ def run_once(sc, root, model, timeout_s, max_turns, out_dir, rep, keep_sessions)
     except Exception as e:  # setup or harness failure: the run says nothing about ROUTE
         res["verdict"], res["invalid"] = "INVALID", "harness: %s" % e
     finally:
-        tmux(sock, "kill-server")
+        try:
+            kill_own_tmux(sock)
+        except AssertionError as e:  # #305: a refused kill fails this run (verdict FAIL, exit 1), never leaks silently
+            res["verdict"] = "FAIL"
+            res.setdefault("problems", []).append(str(e))
         res["seconds"] = round(time.time() - t0, 1)
         dest = os.path.join(out_dir, stamp)
         if os.path.isdir(tmp):

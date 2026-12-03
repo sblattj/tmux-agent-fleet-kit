@@ -15,6 +15,9 @@ import time
 import unittest
 from unittest import mock
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from own_tmux import kill_own_tmux  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
 
@@ -66,6 +69,8 @@ class WakeSpliceTest(unittest.TestCase):
                     "FLEET_NATIVE_GRACE": "120", "CLAUDECODE": "", "FLEET_WAKE_SPAWN": "1"}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
+        # #305: a refused or failed kill fails the test; registered before the server starts so setUp failures reap too
+        self.addCleanup(kill_own_tmux, self.sock)
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "120",
                         "-y", "30", "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 bash --norc --noprofile %s %s"
                         % (script, self.log)], check=True)
@@ -77,7 +82,7 @@ class WakeSpliceTest(unittest.TestCase):
         self.assertTrue(_wait(lambda: self.cursor_line().startswith("❯")), "control: fixture prompt never drew")
 
     def tearDown(self):
-        subprocess.run(["tmux", "-L", self.sock, "kill-server"], stderr=subprocess.DEVNULL)
+        # the server is killed by the addCleanup in setUp (runs after this, still fails the test on a leak)
         for k, v in self._saved.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -444,7 +449,8 @@ class VimNormalWakeTest(unittest.TestCase):
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
         # one cleanup per server: a failed subTest skips the loop's tearDown and start() replaces self.sock
-        self.addCleanup(subprocess.run, ["tmux", "-L", self.sock, "kill-server"], stderr=subprocess.DEVNULL)
+        # #305: kill_own_tmux fails the test when the server survives the kill
+        self.addCleanup(kill_own_tmux, self.sock)
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "120",
                         "-y", "30", "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 FIXTURE_EAT=%d FIXTURE_PASTE_DELAY=%s %s %s %s %s"
                         % (eat, paste_delay, sys.executable, VIM_FIXTURE, self.log, mode)], check=True)
@@ -459,7 +465,7 @@ class VimNormalWakeTest(unittest.TestCase):
                         "control: fixture prompt never drew")
 
     def tearDown(self):
-        subprocess.run(["tmux", "-L", self.sock, "kill-server"], stderr=subprocess.DEVNULL)
+        # servers are killed by the addCleanup in start(), one per server (runs after this)
         for k, v in self._saved.items():
             if v is None:
                 os.environ.pop(k, None)

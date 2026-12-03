@@ -22,7 +22,13 @@ unset FLEET_ROLE
 export FLEET_CLAUDE_PROJECTS=$T/claude-projects FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_PROJECTS"
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
+cleanup() {
+  local rc=$?
+  # #305: every socket this file can start (the sections' own kill-servers run earlier); a refused kill fails the test
+  kill_own_tmux "$FLEET_TMUX_SOCKET" park-$$ tick-$$ desks-$$ byhand-$$ upauth-$$ upbrowse-$$ slots-$$ nodesks-$$ dry-$$ beside-$$ || rc=1
+  reap_run_procs "$T"; rm -rf "$T"
+  exit "$rc"
+}
 trap cleanup EXIT
 
 FAILS=0
@@ -801,7 +807,7 @@ for r in watch learn route decide worker; do
 done
 
 # ---- issue #110: the cleanup leaves no lane wrapper, stub CLI or its sleep behind
-for s in "$FLEET_TMUX_SOCKET" desks-$$ byhand-$$ nodesks-$$ beside-$$; do tmux -L "$s" kill-server >/dev/null 2>&1; done
+t "#305: the tmux servers this run started are all gone" kill_own_tmux "$FLEET_TMUX_SOCKET" desks-$$ byhand-$$ nodesks-$$ beside-$$
 rp=$(run_procs "$T")  # #290: one process-tree walk (seconds with this many lanes) feeds both controls
 t "#110 control: this run's lane wrappers and stub CLIs outlive the tmux servers" test -n "$rp"
 t "#110 control: a stub's sleep is among them" bash -c 'for p in $1; do [ "$(ps -o comm= -p "$p" 2>/dev/null)" = sleep ] && exit 0; done; exit 1' _ "$rp"

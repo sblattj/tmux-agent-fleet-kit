@@ -33,8 +33,10 @@ W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$W" "$T/bin" "$T/shim"
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
-  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
 }
 trap cleanup EXIT
 REAL_TMUX=$(command -v tmux)

@@ -15,6 +15,8 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from own_tmux import kill_own_tmux  # noqa: E402
 
 NOW = 1800000000  # FLEET_NOW for every test
 
@@ -380,7 +382,7 @@ class TestTickEndToEnd(unittest.TestCase):
                          "FLEET_CDP_URL": "http://127.0.0.1:1", "HOME": self.td,
                          "FLEET_ROLES_FILE": os.path.join(self.td, "roles.toml")})
         subprocess.check_call(["tmux", "-L", self.sock, "new-session", "-d", "-s", "fleet", "sleep 300"])
-        self.addCleanup(subprocess.call, ["tmux", "-L", self.sock, "kill-server"], stderr=subprocess.DEVNULL)
+        self.addCleanup(kill_own_tmux, self.sock)  # #305: a surviving server raises, so the test errors instead of leaking
         pane = subprocess.check_output(["tmux", "-L", self.sock, "list-panes", "-a", "-F", "#{pane_id}"]).decode().split()[0]
         roster = {"WATCH": {"name": "WATCH", "cli": "claude", "role": "watch", "pane": pane, "status": "live",
                             "mode": "goal", "session_id": None, "dir": self.td, "model": "opus", "pid": None,

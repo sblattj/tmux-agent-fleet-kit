@@ -32,8 +32,10 @@ NOFILE=$T/absent/roles.toml
 export FLEET_ROLES_FILE=$NOFILE
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
-  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"; rm -rf "$T"
+  exit "$rc"
 }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }

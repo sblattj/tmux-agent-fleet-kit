@@ -24,7 +24,12 @@ for v in $CAVARS; do unset "$v"; done
 CARE='^export \(SSL_CERT_FILE\|SSL_CERT_DIR\|REQUESTS_CA_BUNDLE\|CURL_CA_BUNDLE\|NODE_EXTRA_CA_CERTS\|UV_NATIVE_TLS\|UV_SYSTEM_CERTS\)='
 mkdir -p "$FLEET_STATE"
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"; rm -rf "$T"
+  exit "$rc"
+}
 trap cleanup EXIT
 
 FAILS=0

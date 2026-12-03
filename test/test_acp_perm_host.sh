@@ -37,11 +37,13 @@ unset TMUX TMUX_PANE
 . "$(dirname "$0")/reap_run_procs.sh"
 SLUG=$(printf '%s' "$T" | tr '/._' '---')
 cleanup() {
-  local n
+  local rc=$? n
   for n in "$FLEET_STATE"/acp/*.sock; do [ -e "$n" ] && python3 "$HOST" ctl "$(basename "$n" .sock)" stop >/dev/null 2>&1; done
-  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"
   for n in "$HOME"/.claude/projects/"$SLUG"*; do [ -d "$n" ] && rm -rf "${n:?}"; done
   [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
+  exit "$rc"
 }
 trap cleanup EXIT
 

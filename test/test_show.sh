@@ -17,7 +17,12 @@ SHIM=$ROOT/lib/fleet-show-shim/tmux
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetshow.XXXXXX")
 S=show-$$ D1=showdesk1-$$ D2=showdesk2-$$ D3=showlaunch3-$$ D4=showlaunch4-$$
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
-cleanup() { for s in $S $D1 $D2 $D3 $D4; do tmux -L "$s" kill-server >/dev/null 2>&1; done; reap_run_procs "$T"; rm -rf "$T"; }
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$S" "$D1" "$D2" "$D3" "$D4" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"; rm -rf "$T"
+  exit "$rc"
+}
 trap cleanup EXIT
 
 FAILS=0

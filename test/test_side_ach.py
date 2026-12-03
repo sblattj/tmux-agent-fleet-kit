@@ -21,6 +21,8 @@ LC = os.path.join(ROOT, "bin", "fleet-lifecycle")
 FIX = os.path.join(ROOT, "test", "fixtures", "side", "ach-run-running.json")
 HAS_WATCHER = os.path.exists(os.path.join(ROOT, "lib", "fleet_side_watch.py"))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from own_tmux import kill_own_tmux  # noqa: E402
 
 
 class AdoptAchTest(unittest.TestCase):
@@ -39,6 +41,8 @@ class AdoptAchTest(unittest.TestCase):
         self.env.update(FLEET_STATE=self.state, AGENTIC_CODING_HARNESS_STATE_DIR=self.ach,
                         FLEET_TMUX_SOCKET="fleet-side-ach-%d" % os.getpid(), FLEET_SIDE_POLL="0.2",
                         FLEET_WAKE_SPAWN="0", FLEET_SIDE_WATCH_SPAWN="0")  # test_3 turns the watcher on
+        # #305: registered first so it runs LAST; a refused kill fails the test, never leaks silently
+        self.addCleanup(kill_own_tmux, self.env["FLEET_TMUX_SOCKET"])
 
     def tearDown(self):
         for p in (self.orphan,):
@@ -116,23 +120,21 @@ class AdoptAchTest(unittest.TestCase):
         pidf = os.path.join(self.state, "pane-kid")
         subprocess.run(base + ["-f", "/dev/null", "new-session", "-d", "-s", "t",
                                "sh -c 'sleep 120 & echo $! > %s; wait'" % pidf], check=True, env=self.env)
-        try:
-            pane = subprocess.run(base + ["list-panes", "-a", "-F", "#{pane_id}"], capture_output=True, text=True,
-                                  env=self.env).stdout.split()[0]
-            for _ in range(50):
-                if os.path.exists(pidf) and open(pidf).read().strip():
-                    break
-                time.sleep(0.1)
-            kid = int(open(pidf).read().strip())
-            # a pane-only lane (no pid in the roster): found through #{pane_pid}
-            with open(os.path.join(self.state, "roster.json"), "w") as f:
-                json.dump({"P": {"name": "P", "cli": "codex", "status": "live", "pane": pane}}, f)
-            self.record(kid)
-            r = self.fleet("adopt-ach", "--apply")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("parent=P", r.stdout)
-        finally:
-            subprocess.run(base + ["kill-server"], capture_output=True)
+        # the server is killed and checked by the addCleanup(kill_own_tmux) in setUp (#305)
+        pane = subprocess.run(base + ["list-panes", "-a", "-F", "#{pane_id}"], capture_output=True, text=True,
+                              env=self.env).stdout.split()[0]
+        for _ in range(50):
+            if os.path.exists(pidf) and open(pidf).read().strip():
+                break
+            time.sleep(0.1)
+        kid = int(open(pidf).read().strip())
+        # a pane-only lane (no pid in the roster): found through #{pane_pid}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump({"P": {"name": "P", "cli": "codex", "status": "live", "pane": pane}}, f)
+        self.record(kid)
+        r = self.fleet("adopt-ach", "--apply")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("parent=P", r.stdout)
 
     def test_2_no_lane_ancestor_skipped_with_reason(self):
         self.record(self.orphan.pid)

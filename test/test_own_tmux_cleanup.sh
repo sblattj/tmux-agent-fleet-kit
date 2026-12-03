@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# #305: a test that starts its own private tmux server (`tmux -L SOCK`) must kill it on exit and FAIL when that kill
+# does not take. Before #305 every teardown ran `tmux -L S kill-server >/dev/null 2>&1` and ignored the result; while
+# the fleet's tmux guard refused those kills (#285), hundreds of test servers piled up and every run still passed.
+#   1. kill_own_tmux (shell): a fixture that starts a server and tears down through it leaves nothing behind, and with
+#      a stub tmux that refuses kill-server it exits non-zero with a LEAK line (check_tmux_leak.sh, both modes).
+#   2. control: the pre-#305 teardown under the same refusing stub exits 0 and leaks, and check_tmux_leak.sh says FAIL
+#      (so the check can fail).
+#   3. kill_own_tmux (python, test/own_tmux.py): raises a LEAK AssertionError when the kill is refused, kills when not.
+#   4. lint: every test file that starts a tmux server or kills one tears down through kill_own_tmux.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+T=$(mktemp -d /tmp/own305.XXXXXX)
+SOCK=own305py-$$
+. "$(dirname "$0")/reap_run_procs.sh"
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$SOCK" || rc=1  # part 3 already killed it; this only matters if part 3 failed half way
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
+}
+trap cleanup EXIT
+FAILS=0
+ok() { echo "PASS $1"; }
+no() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
+
+# 1 + 2: fixtures. new.sh tears down the #305 way, old.sh the pre-#305 way.
+for kind in new old; do
+  {
+    echo '#!/usr/bin/env bash'
+    echo ". \"$ROOT/test/reap_run_procs.sh\""
+    echo 'S=own305-$$'
+    if [ "$kind" = new ]; then
+      echo 'cleanup() { local rc=$?; kill_own_tmux "$S" || rc=1; exit "$rc"; }'
+    else
+      echo 'cleanup() { tmux -L "$S" kill-server >/dev/null 2>&1; }'
+    fi
+    echo 'trap cleanup EXIT'
+    echo 'tmux -L "$S" -f /dev/null new-session -d -s own305 "sleep 300" || { echo "FAIL fixture could not start tmux"; exit 1; }'
+    echo 'tmux -L "$S" has-session -t own305 || exit 1'
+    echo 'exit 0'
+  } > "$T/$kind.sh"
+done
+out=$(OWN_TMUX_WAIT=1 "$ROOT/test/check_tmux_leak.sh" "$T/new.sh" 2>&1)
+case $out in "PASS "*) ok "kill_own_tmux teardown leaves no server";; *) no "kill_own_tmux teardown leaves no server: $out";; esac
+out=$(OWN_TMUX_WAIT=1 "$ROOT/test/check_tmux_leak.sh" --refuse "$T/new.sh" 2>&1)
+case $out in "PASS "*) ok "a refused kill fails the kill_own_tmux fixture loudly";; *) no "a refused kill fails the kill_own_tmux fixture loudly: $out";; esac
+out=$(OWN_TMUX_WAIT=1 "$ROOT/test/check_tmux_leak.sh" --refuse "$T/old.sh" 2>&1); rc=$?
+case $out in "FAIL "*"passed silently"*) ok "control: the pre-#305 teardown leaks silently and the check says so (rc=$rc)";;
+  *) no "control: the pre-#305 teardown leaks silently and the check says so: $out";; esac
+
+# 3: the python twin, against a refusing stub and then the real tmux.
+mkdir -p "$T/stub"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do [ "$a" = kill-server ] && { echo refused >&2; exit 1; }; done\nexec %q "$@"\n' \
+  "$(command -v tmux)" > "$T/stub/tmux"
+chmod +x "$T/stub/tmux"
+tmux -L "$SOCK" -f /dev/null new-session -d -s own305 "sleep 300"
+py=$(cd "$ROOT" && python3 - "$SOCK" "$T/stub/tmux" <<'EOF' 2>&1
+import sys
+sys.path.insert(0, "test")
+from own_tmux import kill_own_tmux
+sock, stub = sys.argv[1], sys.argv[2]
+try:
+    kill_own_tmux(sock, wait=1, tmux=stub)
+    print("refused: no error")
+except AssertionError as e:
+    print("refused: " + str(e))
+try:
+    kill_own_tmux(sock, wait=5)
+    print("real: ok")
+except AssertionError as e:
+    print("real: " + str(e))
+EOF
+)
+case $py in *"refused: LEAK tmux -L $SOCK "*"refused"*) ok "python kill_own_tmux raises LEAK when the kill is refused";;
+  *) no "python kill_own_tmux raises LEAK when the kill is refused: $py";; esac
+case $py in *"real: ok"*) ok "python kill_own_tmux kills the server";; *) no "python kill_own_tmux kills the server: $py";; esac
+if tmux -L "$SOCK" list-sessions >/dev/null 2>&1; then no "python kill_own_tmux: server $SOCK is gone"; else ok "python kill_own_tmux: server $SOCK is gone"; fi
+
+# 4: lint. A test file that starts a real tmux server (new-session on its own -L socket) or kills one must tear down
+# through kill_own_tmux. A file that starts no real server (a stub tmux on PATH) or proves its kill another way says
+# why on a `# own-tmux: <reason>` line.
+bad=""
+for f in "$ROOT"/test/test_*.sh "$ROOT"/test/test_*.py "$ROOT"/test/eval_*.py "$ROOT"/test/*_common.sh; do
+  [ -f "$f" ] || continue
+  case ${f##*/} in test_own_tmux_cleanup.sh) continue;; esac
+  grep -q '^# own-tmux: ' "$f" && continue
+  if grep -qE 'kill-server|new-session' "$f" && ! grep -q 'kill_own_tmux' "$f"; then bad="$bad ${f##*/}"; fi
+done
+if [ -z "$bad" ]; then ok "lint: every test that starts or kills a tmux server tears down through kill_own_tmux"
+else no "lint: these start or kill a tmux server without kill_own_tmux:$bad"; fi
+
+echo "---"
+if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAIL"; exit 1; fi

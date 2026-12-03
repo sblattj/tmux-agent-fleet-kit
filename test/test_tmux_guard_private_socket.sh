@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own-tmux: kills its scratch servers by -S path with the real binary (the guard is under test) and proves each gone in cleanup
 # test_tmux_guard_private_socket.sh: issue #286, the #285 tmux guard (lib/pr-shim/tmux) must let a test or sandbox
 # kill its own private server, and must still refuse a kill of the server the caller runs in.
 # The guard used to protect /tmp/tmux-UID/${FLEET_TMUX_SOCKET} read from the current env. Every fleet test scrubs
@@ -44,7 +45,16 @@ alive() { "$REAL" -S "$1" has-session 2>/dev/null; }
 gone() { local k=0; while alive "$1"; do k=$((k + 1)); [ "$k" -lt 50 ] || return 1; sleep 0.1; done; }
 waitfile() { local k=0; while [ ! -s "$1" ]; do k=$((k + 1)); [ "$k" -lt 150 ] || return 1; sleep 0.1; done; }
 . "$(dirname "$0")/reap_run_procs.sh"
-cleanup() { for s in ${SOCKS[@]+"${SOCKS[@]}"}; do "$REAL" -S "$s" kill-server 2>/dev/null; done; reap_run_procs "$T"; rm -rf "${T:?}"; }
+cleanup() {
+  local rc=$? s
+  for s in ${SOCKS[@]+"${SOCKS[@]}"}; do
+    "$REAL" -S "$s" kill-server 2>/dev/null
+    # #305: a scratch server that survives its kill fails the test, never leaks silently (real tmux, -S paths: the guard is under test here)
+    gone "$s" || { printf 'LEAK tmux -S %s is still running after kill-server\n' "$s" >&2; rc=1; }
+  done
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
+}
 trap cleanup EXIT
 
 # control: the test's own helpers see a live server as alive and a killed one as gone
