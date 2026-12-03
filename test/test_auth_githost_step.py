@@ -430,7 +430,8 @@ class StepCase(unittest.TestCase):
         self.srv.gh_dir, self.srv.approved, self.srv.polls = self.gh, False, 0
         self.srv.token = "gho_" + "N3wT0k3nF0rT3st1ng" + "A1b2C3d4E5f6G7h8i9"
         self.srv.token_login = "alice"
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        # shutdown() in tearDown waits up to one poll_interval (0.5 s by default)
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         base = "http://127.0.0.1:%d" % self.srv.server_address[1]
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "GH_", "GITHUB_"))}
         env.update(FLEET_AUTH_GH=os.path.join(FIX, "fake_gh"), FAKE_GH_DIR=self.gh, GH_CONFIG_DIR=self.cfg,
@@ -440,6 +441,12 @@ class StepCase(unittest.TestCase):
         p = mock.patch.dict(os.environ, env, clear=True)
         p.start()
         self.addCleanup(p.stop)
+        # FakeTab answers synchronously: poll it fast instead of at the browser's pace (the bounds stay the same)
+        for name, secs in (("PAGE_POLL_SECS", 0.01), ("MOBILE_POLL_SECS", 0.01), ("FILL_SETTLE_SECS", 0),
+                           ("KEY_GAP_SECS", 0)):
+            q = mock.patch.object(S, name, secs)
+            q.start()
+            self.addCleanup(q.stop)
         self.old = self.hold("bob", "ghp_" + "0ldB0bT0k3nXXXXXXXXXXXXXXXXXXXXXXXXXXXX"[:36])
         self.set_active("bob")
         self.hosts(["bob"])
@@ -594,6 +601,7 @@ class StepCase(unittest.TestCase):
         self.assertEqual(self.held("alice"), "")
 
     def test_an_unknown_page_puts_its_reason_and_text_in_the_error(self):
+        self.short_page_wait()
         tab = FakeTab(self.srv)
         tab.after_code = "failure"
         with self.assertRaisesRegex(S.StepError, r"page /login/device/failure\?reason=not_found, unknown\): "
@@ -610,6 +618,7 @@ class StepCase(unittest.TestCase):
         self.assertEqual(self.held("alice"), self.srv.token)
 
     def test_authorize_escalates_wait_then_hover_then_lifecycle_and_clicks_once_enabled(self):
+        self.short_page_wait()
         for rung, before in (("hover", []), ("lifecycle", ["Input.dispatchMouseEvent"])):
             tab = FakeTab(self.srv)
             tab.enable_on = rung
@@ -623,6 +632,7 @@ class StepCase(unittest.TestCase):
             self.assertEqual(tab.clicked[-1], "authorize github")
 
     def test_an_authorize_button_that_never_enables_is_never_clicked(self):
+        self.short_page_wait()
         tab = FakeTab(self.srv)
         tab.enable_on = "never"
         with self.assertRaisesRegex(S.StepError, r"no enabled Authorize button .*tried wait, hover, lifecycle-active"):
@@ -671,6 +681,7 @@ class StepCase(unittest.TestCase):
         self.assertEqual(self.srv.polls, 0)
 
     def test_no_enabled_authorize_button_names_the_buttons_it_saw(self):
+        self.short_page_wait()
         tab = FakeTab(self.srv)
         tab.authorize_label = "Grant access"
         with self.assertRaisesRegex(S.StepError, r"no enabled Authorize button .* \(buttons: Cancel, Grant access; tried "):
@@ -739,11 +750,17 @@ class StepCase(unittest.TestCase):
 
     # ------------------------------------------------------------ #146: GitHub Mobile at login when there is no seed
 
+    def short_page_wait(self):
+        """For a test whose path runs one page wait out against FakeTab, which never changes on its own (an
+        Authorize button that never enables, a failure page, the page after a GitHub Mobile approval): 1 s, not 3 s."""
+        os.environ["FLEET_AUTH_GITHOST_WAIT"] = "1"
+
     def mint_sign_in(self, tab, inj):
         """What a_mint does: the entry's metadata once, then the sign-in."""
         S.sign_in(tab, inj, self.opts(), has_totp=S.entry_has_totp(inj, self.opts()))
 
     def test_no_seed_signs_in_with_github_mobile_and_shows_the_number_once(self):
+        self.short_page_wait()
         flog = self.fake_fleet()
         tab = FakeTab(self.srv)
         inj = FakeInjector(tab, fail="fill_totp", has_totp=False)
@@ -756,6 +773,7 @@ class StepCase(unittest.TestCase):
         self.assertNotIn("password", json.dumps([c[1] for c in inj.calls if c[0] == "list_credentials"]))
 
     def test_no_seed_on_the_passkey_page_switches_to_github_mobile(self):
+        self.short_page_wait()
         flog = self.fake_fleet()
         tab = FakeTab(self.srv)
         inj = FakeInjector(tab, login_lands="webauthn", has_totp=False)
@@ -765,6 +783,7 @@ class StepCase(unittest.TestCase):
             self.assertEqual(fh.read().splitlines(), ["auth number 42"])
 
     def test_no_seed_on_githubs_own_mobile_page_presses_nothing_and_sends_no_second_push(self):
+        self.short_page_wait()
         flog = self.fake_fleet()
         tab = FakeTab(self.srv)
         inj = FakeInjector(tab, login_lands="mobile", has_totp=False)
@@ -962,6 +981,7 @@ class StepCase(unittest.TestCase):
                 self.mint_sign_in(tab, FakeInjector(tab, has_totp=False))
 
     def test_the_mobile_number_never_reaches_the_trace_or_the_log(self):
+        self.short_page_wait()
         self.fake_fleet()
         out = os.path.join(self.st, "trace.jsonl")
         os.environ["FLEET_AUTH_GITHOST_TRACE"] = out

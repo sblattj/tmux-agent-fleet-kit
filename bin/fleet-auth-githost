@@ -77,6 +77,13 @@ def with_key_scopes(scopes):
     return " ".join(have)
 
 
+# Poll intervals (seconds). Module constants so the tests, whose fake page answers synchronously, can shorten them.
+PAGE_POLL_SECS = 0.5  # wait_until, wait_kind, authorize: how often the page state is read again
+MOBILE_POLL_SECS = 1  # wait_mobile: how often a GitHub Mobile page is read again
+FILL_SETTLE_SECS = 1.0  # sign_in: the pause after the injector fills a 2FA code, before Verify is clicked
+KEY_GAP_SECS = 0.05  # device_flow: the pause between typed characters of the device code
+
+
 def wait_secs():
     try:
         return max(1.0, float(os.environ.get("FLEET_AUTH_GITHOST_WAIT") or 45))
@@ -493,7 +500,7 @@ def wait_until(tab, pred, secs=None):
             last = s
             if pred(s):
                 return s
-        time.sleep(0.5)
+        time.sleep(PAGE_POLL_SECS)
     return {"kind": "timeout", "path": (last or {}).get("path", ""), "login": (last or {}).get("login", ""),
             "last": (last or {}).get("kind", ""), "reason": (last or {}).get("reason", ""),
             "text": (last or {}).get("text", "")}
@@ -510,7 +517,7 @@ def wait_kind(tab, kinds, secs=None, also=None):
             last = s
             if s["kind"] in want:
                 return s
-        time.sleep(0.5)
+        time.sleep(PAGE_POLL_SECS)
     return {"kind": "timeout", "path": (last or {}).get("path", ""), "login": (last or {}).get("login", ""),
             "last": (last or {}).get("kind", ""), "reason": (last or {}).get("reason", ""),
             "text": (last or {}).get("text", "")}
@@ -868,7 +875,7 @@ def authorize(tab):
                       % (rung, pt.get("action") or "?"))
                 tab.click_at(pt["x"], pt["y"])
                 return
-            time.sleep(0.5)
+            time.sleep(PAGE_POLL_SECS)
         authorize_diag(tab, rung)
     raise StepError("no enabled Authorize button on the authorize page within %ds (buttons: %s; tried %s)"
                     % (total, ", ".join(pt.get("labels") or []) or "none", ", ".join(AUTHORIZE_RUNGS)))
@@ -981,7 +988,7 @@ def wait_mobile(tab, approved, hint=""):
         if approved(st):
             trace(tab, st, "github mobile approved")
             return st
-        time.sleep(1)
+        time.sleep(MOBILE_POLL_SECS)
     trace(tab, page_state(tab) or {}, "github mobile no approval in time")
     raise StepError("no GitHub Mobile approval within %ds%s%s" % (
         mobile_wait_secs(), "" if shown else " (no number seen on the page)", hint))
@@ -1036,7 +1043,7 @@ def device_flow(tab, host, owner, scopes, sudo=None):
             raise StepError("no code field on the device page")
         for ch in code.replace("-", "") if n > 1 else code:
             tab.call("Input.insertText", {"text": ch})
-            time.sleep(0.05)
+            time.sleep(KEY_GAP_SECS)
         if (tab.js(CODE_FILLED_JS) or 0) < len(code.replace("-", "")):
             tab.js(SET_CODE_JS % json.dumps(code))
         code = None
@@ -1178,14 +1185,14 @@ def sign_in(tab, inj, o, has_totp=True):
             if not r.get("filled"):
                 raise StepError("injector fill_totp on %s: %s (is the TOTP seed stored?)" % (
                     o.name, r.get("reason") or "not filled"))
-            time.sleep(1.0)
+            time.sleep(FILL_SETTLE_SECS)
             click(tab, ["verify"])
         elif k == "email-code":
             r = inj.tool("fill_email_code", {"tabId": tab.id, "domain": o.host, "name": o.name})
             if not r.get("filled"):
                 raise StepError("github asked for an emailed device code and the injector could not fill it (%s)" %
                                 (r.get("reason") or "not filled"))
-            time.sleep(1.0)
+            time.sleep(FILL_SETTLE_SECS)
             click(tab, ["verify"])
         elif k == "nudge":
             if not click(tab, NUDGE_LINKS):
