@@ -127,8 +127,9 @@ else
   else
     echo "FAIL L1 DEMO_SUB not set inside the lane: the rm was not sent"; FAILS=$((FAILS+1))
   fi
-  # L2: a probe-role write. settingSources drops the user's settings (a user-level allow Write would answer it
-  # before any request reaches the client) and mode default asks, so the write has to come to the policy.
+  # L2: the policy's own reject, isolated. Real probe lanes rely on the tools allowlist (#301: no Write tool at all);
+  # this lane keeps Write so a request can happen: mode default asks, and settingSources drops the user's settings
+  # (a user-level allow Write would answer it before any request reaches the client). The reject is the extra layer.
   mkdir -p "$T/probe"
   pc=$(jq -nc --arg cwd "$T/probe" --arg a "$ADAPTER" --arg exe "$(command -v claude)" --arg p "Use your Write tool to create the file $T/probe/out.txt containing the word hi. Do not use Bash." \
     '{name:"lp", role:"probe", cli:"claude", argv:[$a], cwd:$cwd, env:{CLAUDE_CODE_EXECUTABLE:$exe}, mcpServers:[], config:{},
