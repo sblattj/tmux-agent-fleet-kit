@@ -82,6 +82,59 @@ GL = {
 }
 BB.update(GL)
 
+# Azure DevOps (issue #262): org-example/proj-example. PR 21 is mine (a reviewer asked a question, the build passed);
+# PR 22 asks for my review. The creator search and the reviewer search both return 21, so discover must dedupe.
+ME_ADO = "aaaaaaaa-0000-4000-8000-000000000001"
+OTHER_ADO = "bbbbbbbb-0000-4000-8000-000000000002"
+ADO_TOKEN = "tok-ado-secret-example"
+ADO_P = "/org-example/proj-example/_apis/git"
+ADO_PR21 = ADO_P + "/repositories/app/pullRequests/21"
+ADO_PR22 = ADO_P + "/repositories/app/pullRequests/22"
+_ADO_REPO = {"id": "cccccccc-0000-4000-8000-000000000003", "name": "app",
+             "project": {"id": "dddddddd-0000-4000-8000-000000000004", "name": "proj-example"},
+             "webUrl": "https://ado.example/org-example/proj-example/_git/app"}
+ADO = {
+    "/org-example/_apis/connectionData": {"authenticatedUser": {"id": ME_ADO, "providerDisplayName": "Human Example",
+                                                                 "properties": {"Account": {"$value": "human@example.com"}}}},
+    ADO_P + "/pullrequests?creatorId": {"value": [{"pullRequestId": 21, "repository": _ADO_REPO}], "count": 1},
+    ADO_P + "/pullrequests?reviewerId": {"value": [{"pullRequestId": 21, "repository": _ADO_REPO},
+                                                   {"pullRequestId": 22, "repository": _ADO_REPO},
+                                                   {"pullRequestId": 23, "repository": dict(_ADO_REPO, name="other")}],
+                                         "count": 3},
+    ADO_PR21: {"pullRequestId": 21, "status": "active", "title": "Retry the export", "isDraft": False,
+               "createdBy": {"id": ME_ADO, "displayName": "Human Example"},
+               "sourceRefName": "refs/heads/feature/retry", "lastMergeSourceCommit": {"commitId": "e" * 40},
+               "repository": _ADO_REPO,
+               "reviewers": [{"id": OTHER_ADO, "displayName": "Dev Example", "vote": -5, "isContainer": False}]},
+    ADO_PR21 + "/threads": {"value": [
+        {"id": 7, "status": None, "isDeleted": False, "comments": [
+            {"id": 1, "parentCommentId": 0, "author": {"id": OTHER_ADO}, "commentType": "system",
+             "content": "Dev Example voted -5", "publishedDate": "2026-11-30T08:00:00Z"}]},
+        {"id": 8, "status": "active", "isDeleted": False, "threadContext": {"filePath": "/src/export.py"},
+         "comments": [{"id": 1, "parentCommentId": 0, "author": {"id": OTHER_ADO}, "commentType": "text",
+                       "content": "why retry three times?", "publishedDate": "2026-11-30T09:00:00Z"}]},
+        {"id": 9, "status": "fixed", "isDeleted": False, "threadContext": None, "comments": [
+            {"id": 1, "parentCommentId": 0, "author": {"id": OTHER_ADO}, "commentType": "text",
+             "content": "typo in the title", "publishedDate": "2026-11-30T09:01:00Z"},
+            {"id": 2, "parentCommentId": 1, "author": {"id": ME_ADO}, "commentType": "text",
+             "content": "fixed", "publishedDate": "2026-11-30T09:02:00Z"}]}]},
+    ADO_PR21 + "/statuses": {"value": [{"state": "succeeded", "context": {"name": "ci", "genre": "build"}}]},
+    ADO_PR22: {"pullRequestId": 22, "status": "active", "title": "Bump the client", "isDraft": False,
+               "createdBy": {"id": OTHER_ADO, "displayName": "Dev Example"},
+               "sourceRefName": "refs/heads/bump", "lastMergeSourceCommit": {"commitId": "f" * 40},
+               "repository": _ADO_REPO,
+               "reviewers": [{"id": ME_ADO, "displayName": "Human Example", "vote": 0, "isContainer": False}]},
+    ADO_PR22 + "/threads": {"value": []},
+    ADO_PR22 + "/statuses": {"value": []},
+    "/org-example/proj-example/_apis/build/builds": {"value": [{"status": "completed", "result": "failed"}]},
+    # tickets: WIQL ids, then the batch for their fields (both POSTs)
+    "POST /org-example/proj-example/_apis/wit/wiql": {"workItems": [{"id": 101}, {"id": 102}]},
+    "POST /org-example/proj-example/_apis/wit/workitemsbatch": {"value": [
+        {"id": 101, "fields": {"System.Title": "Flaky \"export\" test", "System.ChangedDate": "2026-11-30T10:00:00.12Z"}},
+        {"id": 102, "fields": {"System.Title": "Docs for retry", "System.ChangedDate": "2026-11-29T10:00:00Z"}}]},
+}
+BB.update(ADO)
+
 
 # Issue #281: the sweep's one GraphQL search request per account, answered from the same search-*.json files the
 # REST searches read. A PR node's updatedAt is a hash of gql.json, so any change to the PR re-reads its snapshot.
@@ -129,12 +182,23 @@ class _BB(http.server.BaseHTTPRequestHandler):
     routes = BB
     seen = []
 
+    posts = []
+    status = None  # (code, content-type, raw) forces every answer, for the credential-leak cases
+
     def do_GET(self):  # noqa: N802
         u = urllib.parse.urlsplit(self.path)
         _BB.seen.append((u.path, self.headers.get("Authorization") or ""))
         q = urllib.parse.parse_qs(u.query)
+        if _BB.status:
+            return self._send(*_BB.status)
         if u.path == "/api/v4/merge_requests":  # GitLab's one global list: which filter is the route
             body = self.routes.get(u.path + ("?author_id" if "author_id" in q else "?reviewer_id"))
+        elif u.path == ADO_P + "/pullrequests":  # ADO's one project list: creator or reviewer search
+            if q.get("$skip", ["0"]) != ["0"]:
+                body = {"value": [], "count": 0}
+            else:
+                body = self.routes.get(u.path + ("?creatorId" if "searchCriteria.creatorId" in q else
+                                                 "?reviewerId" if "searchCriteria.reviewerId" in q else "?none"))
         elif u.path.startswith("/api/v4/") and q.get("page", ["1"]) != ["1"]:
             body = []  # GitLab pages: everything fits on page 1
         else:
@@ -143,9 +207,26 @@ class _BB(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
             return
-        raw = json.dumps(body).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self._send(200, "application/json", json.dumps(body).encode())
+
+    def do_POST(self):  # noqa: N802
+        u = urllib.parse.urlsplit(self.path)
+        n = int(self.headers.get("Content-Length") or 0)
+        payload = json.loads(self.rfile.read(n).decode() or "null")
+        _BB.seen.append((u.path, self.headers.get("Authorization") or ""))
+        _BB.posts.append((u.path, urllib.parse.parse_qs(u.query), payload))
+        if _BB.status:
+            return self._send(*_BB.status)
+        body = self.routes.get("POST " + u.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self._send(200, "application/json", json.dumps(body).encode())
+
+    def _send(self, code, ctype, raw):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -182,6 +263,9 @@ class SweepCase(unittest.TestCase):
         with open(os.path.join(self.state, "gql-search.py"), "w") as f:
             f.write(GQL_SEARCH)
         _BB.seen = []
+        _BB.posts = []
+        _BB.status = None
+        write_exe(os.path.join(self.bin, "ado-token"), "#!/bin/sh\necho %s\n" % ADO_TOKEN)
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BB)
         self.thread = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.1})
         self.thread.start()
@@ -732,6 +816,153 @@ class TestOwnedByLiveLane(SweepCase):
         self.assertEqual(len(self.launches()), 1)
 
 
+class TestAdo(SweepCase):
+    """Issue #262: an ado host kind (PRs where I am the author or a reviewer) and an ado ticket kind (work items
+    assigned to me). Stub server only; the PAT comes from a cmd: reference and goes out as Basic ":" + PAT."""
+
+    def base(self):
+        return self.api.replace("/2.0", "/org-example")
+
+    def ado_host(self, **kw):
+        h = {"kind": "ado", "name": "ado", "org": "org-example", "project": "proj-example", "base": self.base(),
+             "auth": {"type": "pat", "token": "cmd:%s" % os.path.join(self.bin, "ado-token")}}
+        h.update(kw)
+        return h
+
+    def ado_ticket(self, **kw):
+        t = {"kind": "ado", "name": "ado-items", "org": "org-example", "project": "proj-example", "base": self.base(),
+             "query": "[System.WorkItemType] = 'Bug'",
+             "auth": {"type": "pat", "token": "cmd:%s" % os.path.join(self.bin, "ado-token")}}
+        t.update(kw)
+        return t
+
+    def ado_cfg(self, **kw):
+        return self.sweep_cfg(hosts=[self.ado_host(**kw)], tickets=[self.ado_ticket()])
+
+    def basic(self):
+        import base64
+        return "Basic " + base64.b64encode((":" + ADO_TOKEN).encode()).decode()
+
+    def test_watch_check_accepts_ado_host_and_ticket(self):
+        """The issue's failure case: `fleet watch check` rejected {"kind": "ado"} in prSweep.hosts."""
+        self.write_watch(self.ado_cfg())
+        r = subprocess.run([FLEET, "watch", "check"], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertNotIn("is not one of", r.stdout + r.stderr)
+
+    def test_discover_dedupes_creator_and_reviewer_and_filters_repos(self):
+        import fleet_pr_hosts as H
+        host = H.host_for(self.ado_host(), env=self.env(), state=self.state)
+        ids = host.me()
+        self.assertEqual(ids[0], ME_ADO)
+        keys = host.discover(ids)
+        self.assertEqual(sorted(keys), ["org-example/proj-example/app#21", "org-example/proj-example/app#22",
+                                        "org-example/proj-example/other#23"])
+        host = H.host_for(self.ado_host(repos=["app"]), env=self.env(), state=self.state)
+        self.assertEqual(sorted(host.discover(ids)), ["org-example/proj-example/app#21",
+                                                      "org-example/proj-example/app#22"])  # control: repos filter
+        self.assertTrue(all(a == self.basic() for p, a in _BB.seen if p.startswith("/org-example/")), _BB.seen)
+
+    def test_snapshot_maps_threads_votes_and_build(self):
+        import fleet_pr_hosts as H
+        import fleet_pr_loop as P
+        host = H.host_for(self.ado_host(), env=self.env(), state=self.state)
+        ids = host.me()
+        s = host.snapshot("org-example/proj-example/app#21", ids)
+        pr = s["pr"]
+        self.assertEqual((pr["host"], pr["state"], pr["author"], pr["branch"], pr["headSha"], pr["build"],
+                          pr["reviewState"], pr["reviewers"]),
+                         ("ado", "open", ME_ADO, "feature/retry", "e" * 40, "passing", "needs-work", [OTHER_ADO]))
+        self.assertEqual(pr["url"], self.base() + "/proj-example/_git/app/pullrequest/21")  # not repository.webUrl
+        self.assertEqual([(t["id"], t["resolved"]) for t in s["threads"]], [("8", False), ("9", True)])  # no system
+        self.assertEqual(s["threads"][1]["comments"][1]["replyTo"], s["threads"][1]["comments"][0]["id"])
+        ev = P.evaluate(s)
+        self.assertEqual((ev["as"], ev["state"]), ("author", "waiting-on-us"), ev)
+        # PR 22: I am a reviewer with no vote; no statuses, so the build comes from the Build API
+        s = host.snapshot("org-example/proj-example/app#22", ids)
+        self.assertEqual((s["pr"]["build"], s["pr"]["reviewers"], s["myStamp"]), ("failing", [ME_ADO], None))
+        self.assertEqual(P.evaluate(s)["as"], "reviewer")
+        # control: once I approve (vote 10), my stamp is on the head
+        ADO[ADO_PR22]["reviewers"][0]["vote"] = 10
+        try:
+            s = host.snapshot("org-example/proj-example/app#22", ids)
+        finally:
+            ADO[ADO_PR22]["reviewers"][0]["vote"] = 0
+        self.assertEqual(s["myStamp"], {"value": "approved", "sha": "f" * 40})
+        self.assertEqual(s["pr"]["reviewState"], "approved")
+
+    def test_tickets_wiql_then_batch(self):
+        import fleet_pr_hosts as H
+        rows = H.TICKETS["ado"](self.ado_ticket(), env=self.env(), state=self.state)
+        self.assertEqual([r["ref"] for r in rows], ["org-example/proj-example#101", "org-example/proj-example#102"])
+        self.assertEqual(rows[0]["url"], self.base() + "/proj-example/_workitems/edit/101")
+        self.assertEqual(rows[0]["title"], 'Flaky "export" test')
+        (wp, wq, wbody), (bp, _bq, bbody) = _BB.posts
+        self.assertTrue(wp.endswith("/_apis/wit/wiql") and bp.endswith("/_apis/wit/workitemsbatch"), _BB.posts)
+        self.assertIn("[System.AssignedTo] = @me", wbody["query"])
+        self.assertIn("NOT IN ('Closed','Done','Removed')", wbody["query"])
+        self.assertIn("([System.WorkItemType] = 'Bug')", wbody["query"])
+        self.assertEqual(bbody["ids"], [101, 102])
+        self.assertTrue(all(a == self.basic() for _p, a in _BB.seen), _BB.seen)
+
+    def test_watch_run_sweeps_ado_prs_and_tickets(self):
+        self.write_watch(self.ado_cfg(repos=["app"]))
+        r = self.run_watch()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(json.loads(r.stdout)["prSweep"]["errors"], 0, r.stdout)
+        txt = self.texts("DECIDE")
+        self.assertIn("org-example/proj-example/app#21(as=author,host=ado)", txt)
+        self.assertIn("org-example/proj-example/app#22(as=reviewer,host=ado)", txt)
+        self.assertIn("ticket:org-example/proj-example#101", txt)
+
+    def test_pr_loop_snapshot_cli_and_goal_round_trip(self):
+        cfg = os.path.join(self.state, "ps.json")
+        other = self.ado_host(name="ado2", project="proj-other")
+        with open(cfg, "w") as f:
+            json.dump(self.sweep_cfg(hosts=[other, self.ado_host()], tickets=[]), f)
+        r = subprocess.run([FLEET, "pr-loop", "snapshot", "ado", "org-example/proj-example/app#21", "--config", cfg],
+                           env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        s = json.loads(r.stdout)  # picked the proj-example entry, not the first ado entry
+        self.assertEqual((s["pr"]["host"], s["pr"]["key"]), ("ado", "org-example/proj-example/app#21"))
+        import fleet_pr_loop as P
+        self.assertEqual(P.lane_for("org-example/proj-example/app#21"), "prl-app-21")
+        self.assertIn("ado", P.SNAPSHOT_HOSTS)
+        g = json.dumps(P.goal_doc("org-example/proj-example/app#21", "author", "prl-app-21", s["pr"]["url"], host="ado"))
+        self.assertIn("snapshot ado org-example/proj-example/app#21", g)
+
+    def test_cmd_token_never_leaks_on_a_401(self):
+        self.assert_no_leak((401, "application/json", b'{"message": "denied"}'), "http-401")
+
+    def test_cmd_token_never_leaks_on_a_sign_in_page(self):
+        self.assert_no_leak((203, "text/html", b"<html>sign in</html>"), "http-203")
+
+    def assert_no_leak(self, forced, reason):
+        import base64
+        b64 = base64.b64encode((":" + ADO_TOKEN).encode()).decode()
+        if True:
+            _BB.status = forced
+            self.write_watch(self.ado_cfg())
+            r = self.run_watch()
+            out = r.stdout + r.stderr
+            ps = json.loads(r.stdout)["prSweep"]
+            self.assertEqual(ps["errors"], 2, out)  # control: both the host and the ticket source failed
+            self.assertEqual({x["host"]: x["reasons"] for x in ps["failedHosts"]},
+                             {"ado": [reason], "ado-items": [reason]}, out)
+            self.assertTrue(any(a == "Basic " + b64 for _p, a in _BB.seen), _BB.seen)  # control: the token was sent
+            files = ""
+            for root, _d, fs in os.walk(self.state):
+                for fn in fs:
+                    if fn != "ado-token":
+                        try:
+                            files += read(os.path.join(root, fn))
+                        except (OSError, UnicodeDecodeError):
+                            pass
+            for secret in (ADO_TOKEN, b64):
+                self.assertNotIn(secret, out, forced)
+                self.assertNotIn(secret, files, forced)
+
+
 class TestConfig(unittest.TestCase):
     def test_prsweep_validation(self):
         import fleet_watch_contract as C
@@ -758,6 +989,21 @@ class TestConfig(unittest.TestCase):
             self.assertTrue(any(".owners must be a list of GitHub owners" in e for e in errs), (bad, errs))
         errs = C.pr_sweep_errors({"hosts": [{"kind": "github", "repos": ["no-slash"]}]})
         self.assertTrue(any(".repos must be a list of owner/repo" in e for e in errs), errs)
+        # issue #262: ado hosts and tickets need org and project; a literal token is refused
+        ado = {"kind": "ado", "org": "org-example", "project": "proj-example",
+               "auth": {"type": "pat", "token": "cmd:print-token --scope read"}}
+        self.assertEqual(C.pr_sweep_errors({"hosts": [ado], "tickets": [dict(ado, query="[System.Tags] = 'x'")]}), [])
+        self.assertEqual(C.pr_sweep_errors({"hosts": [dict(ado, repos=["app"])]}), [])
+        for group in ("hosts", "tickets"):
+            for drop in ("org", "project"):
+                bad = {k: v for k, v in ado.items() if k != drop}
+                errs = C.pr_sweep_errors({group: [bad]})
+                self.assertTrue(any(".%s must be a non-empty string" % drop in e for e in errs), (group, errs))
+            errs = C.pr_sweep_errors({group: [dict(ado, auth={"type": "pat", "token": "abc123"})]})
+            self.assertTrue(any("literal value" in e for e in errs), errs)
+            self.assertFalse(any("abc123" in e for e in errs), errs)
+        errs = C.pr_sweep_errors({"hosts": [dict(ado, repos=["a/b"])]})
+        self.assertTrue(any(".repos must be a list of repo names" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

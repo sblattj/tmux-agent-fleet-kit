@@ -553,8 +553,11 @@ subject read of that owner's PRs then runs as that account, and a PR by any list
 "prSweep": {"everyMin": 15,
   "hosts": [{"kind": "github"},
             {"kind": "bitbucket", "repos": ["workspace/repo"],
-             "auth": {"type": "basic", "user": "me", "token": "keychain:bitbucket-token"}}],
-  "tickets": [{"kind": "github"}]}
+             "auth": {"type": "basic", "user": "me", "token": "keychain:bitbucket-token"}},
+            {"kind": "ado", "org": "my-org", "project": "my-project",
+             "auth": {"type": "pat", "token": "cmd:print-ado-token"}}],
+  "tickets": [{"kind": "github"},
+              {"kind": "ado", "org": "my-org", "project": "my-project", "auth": {"type": "pat", "token": "env:ADO_PAT"}}]}
 ```
 
 - A PR is `waiting-on-us`, `waiting-on-them` or `done`. You are its author when you opened it or its ticket (from the

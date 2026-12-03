@@ -27,6 +27,14 @@ Kinds:
              Snapshot: the MR, /discussions (system notes skipped; resolvable discussions are threads, general
              comments one "conversation" thread once we spoke there), /approvals, the head pipeline. Auth: a bearer
              token reference (a personal or project access token with read_api).
+  ado        Azure DevOps REST 7.1 (issue #262). Needs `org` and `project`; `base` defaults to https://dev.azure.com/<org>
+             (Azure DevOps Server: https://<host>/tfs/<collection>), `repos` (repo names) narrows the sweep, default every
+             repo in the project. me() = GET {base}/_apis/connectionData (authenticatedUser.id, a GUID). discover = one
+             project-wide list each for searchCriteria.creatorId and .reviewerId (status active), deduped. Key:
+             <org>/<project>/<repo>#<id>, a project or repo name that does not fit a key goes in as its GUID. Snapshot:
+             the PR, /threads (system comments and deleted threads skipped; active/pending = unresolved), reviewer votes
+             (10/5 approved, -5/-10 needs work), the build from /statuses, else the latest Build API run on
+             refs/pull/<id>/merge. Auth: {"type": "pat", "token": <ref>}, sent as Basic ":" + PAT, header only.
 
 Rate limits (issue #281): gh api calls run with -i, one at a time, FLEET_PR_SWEEP_GAP_SEC apart (default 1). A
 secondary-limit / abuse answer, a 429, or a 403 with Retry-After or no quota left raises HostLimited: the host
@@ -38,8 +46,11 @@ backoff. The only text a limit reports is limit_text(): "secondary rate limit, b
 "rate limit (hourly quota spent), ..." when the quota ran out, "rate limit, ..." for a bare 429).
 
 Ticket kinds (sweep_tickets): github (is:issue is:open assignee:LOGIN, folded into the same account's PR search
-request; an entry no host shares a token with runs its own REST assignee:@me search) and jira (JQL
-assignee = currentUser() AND resolution = Unresolved over REST, same auth block shape).
+request; an entry no host shares a token with runs its own REST assignee:@me search), jira (JQL
+assignee = currentUser() AND resolution = Unresolved over REST, same auth block shape) and ado (issue #262: WIQL
+[System.AssignedTo] = @me AND state not Closed/Done/Removed in the project, ANDed with the entry's `query`, then
+workitemsbatch for the fields; the two-step pattern and UTC dates of watch_sources/ado.py). Every ado call is a GET,
+or a POST that only reads (WIQL, batch): no votes, comments or completes.
 
 Python 3.8+ stdlib only.
 """
@@ -66,8 +77,8 @@ HTTP_TIMEOUT = 30
 MAX_PAGES = 10
 PAGELEN = 50
 USER_AGENT = "fleet-pr-sweep"
-PR_KINDS = ("github", "bitbucket", "gitlab")
-TICKET_KINDS = ("github", "jira")
+PR_KINDS = ("github", "bitbucket", "gitlab", "ado")
+TICKET_KINDS = ("github", "jira", "ado")
 
 
 class HostError(Exception):
@@ -164,8 +175,9 @@ def _gh(args, timeout=120, token=None):
 def _auth_header(auth, creds):
     if not creds or not creds.get("token"):
         return {}
-    if (auth or {}).get("type", "bearer") == "basic":
-        raw = ("%s:%s" % (creds.get("user") or "", creds["token"])).encode("utf-8")
+    typ = (auth or {}).get("type", "bearer")
+    if typ in ("basic", "pat"):  # pat (Azure DevOps): Basic with an empty user and the PAT as the password
+        raw = ("%s:%s" % (creds.get("user") or "" if typ == "basic" else "", creds["token"])).encode("utf-8")
         return {"Authorization": "Basic " + base64.b64encode(raw).decode("ascii")}
     return {"Authorization": "Bearer " + creds["token"]}
 
@@ -173,6 +185,8 @@ def _auth_header(auth, creds):
 class _Http:
     """GET-only JSON client pinned to one API origin: a `next` link to any other origin is refused, so the token
     never leaves the configured host."""
+
+    qsafe = ""  # characters urlencode leaves alone in a query (ADO: "$" for $top/$skip)
 
     def __init__(self, api, auth, env=None):
         self.api = api.rstrip("/")
@@ -184,22 +198,39 @@ class _Http:
             raise HostError("auth: %s" % e)
 
     def get(self, path_or_url, params=None):
+        return self._call("GET", path_or_url, params)
+
+    def post(self, path, payload, params=None):
+        """A POST that only reads (ADO WIQL and workitemsbatch): a JSON body, a JSON answer."""
+        return self._call("POST", path, params, payload)
+
+    def _call(self, method, path_or_url, params=None, payload=None):
         url = path_or_url if path_or_url.startswith(("http://", "https://")) else self.api + path_or_url
         if params:
-            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True)
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True, safe=self.qsafe)
         if urllib.parse.urlsplit(url)[:2] != self.origin:
             raise HostError("refused a link to another origin")
-        req = urllib.request.Request(url, headers=dict({"Accept": "application/json", "User-Agent": USER_AGENT},
-                                                       **_auth_header(self.auth, self.creds)))
+        hdrs = dict({"Accept": "application/json", "User-Agent": USER_AGENT}, **_auth_header(self.auth, self.creds))
+        data = None
+        if payload is not None:
+            data = json.dumps(payload, sort_keys=True).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        where = "%s %s" % (method, urllib.parse.urlsplit(url).path)
         try:
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
-                return json.loads(r.read().decode("utf-8") or "null")
+                raw = r.read()
+                # a bad or expired credential can come back as a 203 (or 200) HTML sign-in page (Azure DevOps)
+                if r.status == 203 or raw[:1] == b"<" or "html" in (r.headers.get("Content-Type") or ""):
+                    raise HostError("%s: HTTP %d sign-in page, not JSON (bad or expired credential)"
+                                    % (where, r.status))
+                return json.loads(raw.decode("utf-8") or "null")
         except urllib.error.HTTPError as e:
             if e.code == 429:  # issue #281: the host asked us to slow down
                 raise HostLimited(_int((e.headers or {}).get("Retry-After")), None, "rate")
-            raise HostError("GET %s: HTTP %d" % (urllib.parse.urlsplit(url).path, e.code))
+            raise HostError("%s: HTTP %d" % (where, e.code))
         except (urllib.error.URLError, OSError, ValueError) as e:
-            raise HostError("GET %s: %s" % (urllib.parse.urlsplit(url).path, type(e).__name__))
+            raise HostError("%s: %s" % (where, type(e).__name__))
 
     def pages(self, path, params=None):
         out, nxt, n = [], None, 0
@@ -599,13 +630,211 @@ class GitlabHost:
                 "lastReviewedSha": head if (spoke or my_stamp) else None, "myStamp": my_stamp}
 
 
-HOSTS = {"github": GithubHost, "bitbucket": BitbucketHost, "gitlab": GitlabHost}
+# ---------------------------------------------------------------- Azure DevOps (REST 7.1, issue #262)
+
+ADO_API_VERSION = "7.1"
+ADO_PAGE = 100
+ADO_BATCH_MAX = 200  # workitemsbatch takes at most 200 ids
+_KEY_SEG = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _ado_q(seg):
+    return urllib.parse.quote(str(seg), safe="")
+
+
+def _ado_base(cfg):
+    return (cfg.get("base") or "https://dev.azure.com/%s" % _ado_q(cfg.get("org") or "")).rstrip("/")
+
+
+def _ado_http(cfg, env):
+    auth = dict(cfg.get("auth") or {})
+    if auth:
+        auth.setdefault("type", "pat")
+    http = _Http(_ado_base(cfg), auth, env)
+    http.qsafe = "$"
+    return http
+
+
+def _seg(name, gid):
+    """One key segment: the name when it fits a PR key, else the GUID (ADO takes either in a URL)."""
+    return name if name and _KEY_SEG.match(name) else (gid or "")
+
+
+def ado_entry_for(hosts, repo):
+    """The ado host entry for an org/project/repo key path: org and project match (case-insensitive), else the org,
+    else the first entry."""
+    parts = str(repo or "").split("/")
+    org, proj = (parts[0].casefold(), parts[1].casefold()) if len(parts) == 3 else ("", "")
+    for want in ((org, proj), (org, None)):
+        for h in hosts:
+            if str(h.get("org") or "").casefold() == want[0] and (
+                    want[1] is None or str(h.get("project") or "").casefold() == want[1]):
+                return h
+    return hosts[0]
+
+
+class AdoHost:
+    kind = "ado"
+
+    def __init__(self, cfg, env=None, state=None):
+        self.cfg = cfg
+        self.state = state
+        self.org = cfg.get("org") or ""
+        self.project = cfg.get("project") or ""
+        if not self.org or not self.project:
+            raise HostError("ado host needs org and project")
+        self.base = _ado_base(cfg)
+        self.http = _ado_http(cfg, env)
+
+    def _v(self, params=None):
+        return dict(params or {}, **{"api-version": ADO_API_VERSION})
+
+    def _list(self, path, params=None):
+        """ADO pages by $top/$skip (`value` + `count`): stop at a short page or MAX_PAGES."""
+        out = []
+        for page in range(MAX_PAGES):
+            d = self.http.get(path, self._v(dict(params or {}, **{"$top": ADO_PAGE, "$skip": page * ADO_PAGE}))) or {}
+            rows = [v for v in d.get("value") or [] if isinstance(v, dict)]
+            out.extend(rows)
+            if len(rows) < ADO_PAGE:
+                break
+        return out
+
+    def me(self):
+        d = self.http.get("/_apis/connectionData") or {}
+        u = d.get("authenticatedUser") or {}
+        if not u.get("id"):
+            raise HostError("GET /_apis/connectionData: no user id")
+        acct = ((u.get("properties") or {}).get("Account") or {}).get("$value")
+        return [u["id"]] + ([acct] if isinstance(acct, str) and acct else [])
+
+    def _repo_filter(self):
+        repos = self.cfg.get("repos")
+        if repos in ("accepted", "active"):
+            import fleet_watch_repos
+            proj = self.project.casefold()
+            repos = [r.split("/", 1)[1] for r in fleet_watch_repos.accepted_for(self.state) or []
+                     if isinstance(r, str) and r.count("/") == 1 and r.split("/", 1)[0].casefold() == proj]
+        if not isinstance(repos, list):
+            return None
+        return {str(r).casefold() for r in repos}
+
+    def discover(self, ids):
+        want = self._repo_filter()
+        keys = []
+        for crit in ("creatorId", "reviewerId"):
+            rows = self._list("/%s/_apis/git/pullrequests" % _ado_q(self.project),
+                              {"searchCriteria.status": "active", "searchCriteria.%s" % crit: ids[0]})
+            for pr in rows:
+                repo = pr.get("repository") or {}
+                proj = repo.get("project") or {}
+                if want is not None and str(repo.get("name") or "").casefold() not in want:
+                    continue
+                if pr.get("pullRequestId") is None:
+                    continue
+                path = "/".join([self.org, _seg(proj.get("name") or self.project, proj.get("id")),
+                                 _seg(repo.get("name"), repo.get("id"))])
+                if not all(path.split("/")):
+                    continue
+                k = "%s#%d" % (path, int(pr["pullRequestId"]))
+                if k not in keys:
+                    keys.append(k)
+        return keys
+
+    def _build(self, base, p, proj, n):
+        try:
+            statuses = self._list(base + "/statuses")
+        except HostLimited:
+            raise
+        except HostError:
+            statuses = []
+        sv = {str(x.get("state") or "").lower() for x in statuses} - {"notapplicable", "notset", ""}
+        if sv:
+            if sv & {"failed", "error"}:
+                return "failing"
+            return "passing" if sv == {"succeeded"} else "unknown"
+        rid = (p.get("repository") or {}).get("id")
+        try:
+            d = self.http.get("/%s/_apis/build/builds" % _ado_q(proj), self._v(dict(
+                {"branchName": "refs/pull/%d/merge" % n, "$top": 1, "queryOrder": "queueTimeDescending"},
+                **({"repositoryId": rid, "repositoryType": "TfsGit"} if rid else {})))) or {}
+        except HostLimited:
+            raise
+        except HostError:
+            return "unknown"  # no Build read scope, or no pipeline: the PR still evaluates
+        b = next((x for x in d.get("value") or [] if isinstance(x, dict)), None) or {}
+        res = str(b.get("result") or "").lower()
+        return "passing" if res == "succeeded" else ("failing" if res in ("failed", "canceled", "partiallysucceeded")
+                                                     else "unknown")
+
+    def snapshot(self, key, ids):
+        prl = _prl()
+        repo_path, n = prl.parse_key(key)
+        parts = repo_path.split("/")
+        if len(parts) != 3:
+            raise HostError("an ado PR key is <org>/<project>/<repo>#<id>")
+        _org, proj, rname = parts
+        base = "/%s/_apis/git/repositories/%s/pullRequests/%d" % (_ado_q(proj), _ado_q(rname), n)
+        p = self.http.get(base, self._v()) or {}
+        idset = {str(i).casefold() for i in ids}
+        state = {"active": "open", "completed": "merged"}.get(str(p.get("status") or "active"), "declined")
+        head = (p.get("lastMergeSourceCommit") or {}).get("commitId") or ""
+        author = (p.get("createdBy") or {}).get("id") or ""
+        reviewers, votes, my_stamp = [], [], None
+        for r in p.get("reviewers") or []:
+            who = (r or {}).get("id")
+            vote = _int((r or {}).get("vote")) or 0
+            votes.append(vote)
+            if who and who not in reviewers and who != author:
+                reviewers.append(who)
+            if who and str(who).casefold() in idset and vote:
+                my_stamp = {"value": "approved" if vote > 0 else "needs-work", "sha": head}
+        review_state = "needs-work" if any(v < 0 for v in votes) else (
+            "approved" if any(v > 0 for v in votes) else "pending")
+        threads, spoke = [], False
+        for t in self._list(base + "/threads"):
+            if t.get("isDeleted"):
+                continue
+            cs = [c for c in t.get("comments") or [] if isinstance(c, dict) and not c.get("isDeleted")
+                  and str(c.get("commentType") or "text").lower() != "system"]
+            if not cs:
+                continue  # a system thread (votes, pushes, policy notes) is not a conversation
+            tid = str(t.get("id"))
+            items = []
+            for c in cs:
+                who = (c.get("author") or {}).get("id") or ""
+                spoke = spoke or str(who).casefold() in idset
+                item = {"id": "%s.%s" % (tid, c.get("id")), "author": who, "at": c.get("publishedDate"),
+                        "body": c.get("content") or ""}
+                if _int(c.get("parentCommentId")):
+                    item["replyTo"] = "%s.%s" % (tid, c["parentCommentId"])  # comment ids are per thread
+                items.append(item)
+            th = {"id": tid, "resolved": str(t.get("status") or "active").lower() not in ("active", "pending"),
+                  "comments": items}
+            if not t.get("threadContext"):
+                th["general"] = True  # a comment on the PR, not on a line of the diff
+            threads.append(th)
+        repo = p.get("repository") or {}
+        pname = ((repo.get("project") or {}).get("name")) or proj
+        url = "%s/%s/_git/%s/pullrequest/%d" % (self.base, _ado_q(pname), _ado_q(repo.get("name") or rname), n)
+        branch = str(p.get("sourceRefName") or "")
+        branch = branch[len("refs/heads/"):] if branch.startswith("refs/heads/") else branch
+        tasks = [{"open": m.group(1) == " ", "text": m.group(2).strip()}
+                 for m in _TASK_BOX.finditer(p.get("description") or "")]
+        return {"pr": {"key": key, "host": self.kind, "url": url, "state": state, "author": author,
+                       "title": p.get("title") or "", "branch": branch, "reviewers": reviewers,
+                       "build": self._build(base, p, proj, n), "reviewState": review_state, "headSha": head},
+                "me": {"ids": list(ids)}, "threads": threads, "tasks": tasks,
+                "lastReviewedSha": head if (spoke or my_stamp) else None, "myStamp": my_stamp}
+
+
+HOSTS = {"github": GithubHost, "bitbucket": BitbucketHost, "gitlab": GitlabHost, "ado": AdoHost}
 
 
 def host_for(cfg, env=None, state=None):
     kind = (cfg or {}).get("kind")
     if kind not in HOSTS:
-        raise HostError("no PR host kind %r (github, bitbucket, gitlab)" % kind)
+        raise HostError("no PR host kind %r (%s)" % (kind, ", ".join(PR_KINDS)))
     return HOSTS[kind](cfg, env, state)
 
 
@@ -650,7 +879,50 @@ def tickets_jira(cfg, env=None, state=None):
             for i in d.get("issues") or [] if isinstance(i, dict) and i.get("key")]
 
 
-TICKETS = {"github": tickets_github, "jira": tickets_jira}
+ADO_TICKET_FIELDS = ("System.Id", "System.Title", "System.ChangedDate")
+ADO_OPEN_WIQL = "[System.State] NOT IN ('Closed','Done','Removed')"
+
+
+def tickets_ado(cfg, env=None, state=None):
+    """Work items assigned to me in one project: WIQL for the ids, then workitemsbatch for the fields (issue #262;
+    the two-step pattern and the UTC dates of watch_sources/ado.py)."""
+    from watch_sources import ado as ado_src
+    org, proj = cfg.get("org") or "", cfg.get("project") or ""
+    if not org or not proj:
+        raise HostError("ado ticket host needs org and project")
+    http = _ado_http(cfg, env)
+    where = ["[System.TeamProject] = %s" % ado_src.wiql_quote(proj), "[System.AssignedTo] = @me", ADO_OPEN_WIQL]
+    extra = (cfg.get("query") or "").strip()
+    if extra:
+        where.append("(%s)" % extra)
+    wiql = "SELECT [System.Id] FROM WorkItems WHERE %s ORDER BY [System.ChangedDate] DESC" % " AND ".join(where)
+    v = {"api-version": ado_src.API_VERSION}
+    res = http.post("/%s/_apis/wit/wiql" % _ado_q(proj), {"query": wiql}, dict(v, **{"$top": 200})) or {}
+    ids = [int(w["id"]) for w in res.get("workItems") or [] if isinstance(w, dict) and w.get("id") is not None]
+    items = {}
+    for i in range(0, len(ids), ADO_BATCH_MAX):
+        d = http.post("/%s/_apis/wit/workitemsbatch" % _ado_q(proj),
+                      {"ids": ids[i:i + ADO_BATCH_MAX], "fields": list(ADO_TICKET_FIELDS), "errorPolicy": "omit"},
+                      v) or {}
+        for w in d.get("value") or []:
+            if isinstance(w, dict) and w.get("id") is not None:
+                items[int(w["id"])] = w.get("fields") or {}
+    base = _ado_base(cfg)
+    out = []
+    for i in ids:
+        f = items.get(i)
+        if f is None:
+            continue
+        try:
+            updated = ado_src.iso_z(ado_src.parse_iso(f["System.ChangedDate"])) if f.get("System.ChangedDate") else ""
+        except ValueError:
+            updated = ""
+        out.append({"ref": "%s/%s#%d" % (org, proj, i), "title": f.get("System.Title") or "",
+                    "url": "%s/%s/_workitems/edit/%d" % (base, _ado_q(proj), i), "updated": updated})
+    return out
+
+
+TICKETS = {"github": tickets_github, "jira": tickets_jira, "ado": tickets_ado}
 
 
 def task_candidate(t):
@@ -713,6 +985,8 @@ def account_key(cfg, env=None):
             raw = "github:account:" + str(cfg["account"]).casefold()
         else:
             raw = "github:default"
+    elif kind == "ado":  # issue #262: two unnamed entries on different projects are different accounts
+        raw = "ado:%s:%s:%s" % (_ado_base(cfg), cfg.get("project") or "", cfg.get("name") or "")
     else:
         raw = "%s:%s:%s" % (kind, (cfg or {}).get("api") or "", (cfg or {}).get("name") or "")
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -898,7 +1172,7 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
         name = t.get("name") or t.get("kind") or "?"
         fn = TICKETS.get(t.get("kind"))
         if not fn:
-            out["errors"].append((name, "no ticket kind %r (github, jira)" % t.get("kind")))
+            out["errors"].append((name, "no ticket kind %r (%s)" % (t.get("kind"), ", ".join(TICKET_KINDS))))
             continue
         ks = tix_keys.get(i) or keys_of(t)
         if i not in folded and gated(name, ks):

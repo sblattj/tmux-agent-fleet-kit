@@ -1467,7 +1467,7 @@ fleet pr-loop ls [--json]
 fleet pr-loop update <repo>#<n> [FILE|-]
 fleet pr-loop wake <repo>#<n> [--why TEXT]
 fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--config F]
-fleet pr-loop snapshot bitbucket|gitlab <repo path>#<n> [--config F] [--host-name N]
+fleet pr-loop snapshot bitbucket|gitlab|ado <repo path>#<n> [--config F] [--host-name N]
 fleet pr-loop discover [--config F] [--out FILE] [--json] [--ticket-re RX]
 fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>` or nothing; used by fleet park)
 ```
@@ -1525,7 +1525,7 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
         "build": "passing|failing|unknown",
         "reviewState": "approved|needs-work|pending",
         "headSha": "full sha",
-        "host": "github|bitbucket|gitlab"},     optional, default github; the loop's goal refreshes with `snapshot <host>`
+        "host": "github|bitbucket|gitlab|ado"},     optional, default github; the loop's goal refreshes with `snapshot <host>`
  "me": {"ids": ["login", ...],           our identities on this host (compared case-insensitively)
         "tickets": ["PROJ-123", ...]},   optional: tickets assigned to us
  "ticket": {"id": "PROJ-123", "assignee": "login" | ["login", ...]},   optional
@@ -1632,12 +1632,18 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
              "repos": ["workspace/repo", ...] | "accepted",   "accepted": fleet watch repos accepted list
              "auth": {"type": "basic", "user": "<name>", "token": "env:BB_TOKEN"}},    or bearer; refs only
             {"kind": "gitlab", "name": "gl", "api": "https://gitlab.com/api/v4",      api optional (self-managed)
-             "auth": {"type": "bearer", "token": "keychain:gitlab-token"}}],          read_api scope
+             "auth": {"type": "bearer", "token": "keychain:gitlab-token"}},           read_api scope
+            {"kind": "ado", "name": "ado", "org": "<org>", "project": "<project>",   org, project required (#262)
+             "base": "https://dev.azure.com/<org>",                  optional; Server: https://<host>/tfs/<collection>
+             "repos": ["<repo>", ...] | "accepted",                  optional repo names; default every repo
+             "auth": {"type": "pat", "token": "cmd:<argv that prints a token>"}}],  Code (Read) scope; Build (Read) for builds
   "tickets": [{"kind": "github"},                              is:issue is:open, folded into its account's request (account/auth too)
-              {"kind": "jira", "api": "https://<site>.atlassian.net", "auth": {...}, "jql": "..."}]}
+              {"kind": "jira", "api": "https://<site>.atlassian.net", "auth": {...}, "jql": "..."},
+              {"kind": "ado", "org": "<org>", "project": "<project>", "base": "...",   Work Items (Read) scope
+               "query": "<optional extra WIQL clause>", "auth": {"type": "pat", "token": "env:ADO_PAT"}}]}
 ```
 
-  `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, a credential outside `auth`, an `account` that is not a GitHub login or sits on a non-github entry. With WATCH automation on and no `prSweep` block at all, `check` prints `WARN prSweep missing while WATCH is on ...` (exit stays 0): the sweep never runs without it (#247).
+  `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, an ado entry without `org` or `project` (or with a `repos` entry that holds a `/`), a credential outside `auth`, an `account` that is not a GitHub login or sits on a non-github entry. With WATCH automation on and no `prSweep` block at all, `check` prints `WARN prSweep missing while WATCH is on ...` (exit stays 0): the sweep never runs without it (#247).
 - Accounts (#247): a github entry with neither `account` nor `auth` runs `gh` as is, so gh (or a wrapper) picks the account. With `auth` (wins) or `account`, every `gh` read for that entry (`api user`, the searches, the graphql snapshot, the ticket lookup) runs with `GH_TOKEN` set to that token. A bad account is one host error; the other hosts still report.
 - Per-owner accounts (#258): the github host entries are also the one mapping from a repo owner to an account, for every GitHub read a loop makes outside a sweep entry: `fleet pr-loop snapshot github` (so a lane's own refresh and every wake re-snapshot), the ticket lookup inside it, and a DECIDE call's PR subject read (`gh pr view`, `lib/fleet_stale.py`). The entry for `owner/repo` is the first whose `repos` names it, else the first whose `owners` names the owner (case-insensitive). Its `auth` or `account` token is the `GH_TOKEN` of those reads, and `me` is its `me`, else its `account`, else the viewer of the same graphql call, so access and identity come from one account. Every login the github entries name (`me`, `account`) counts as us in `me.ids`, so a PR by either account reads as ours with the right role; `--me LOGIN` pins `me.ids` to exactly that login. No matching entry or no watch.json: gh picks, as before (the graphql variables are named `owner`/`name`, so a gh wrapper that routes by an `owner=` argument sees it). An explicit `GH_TOKEN` or `GITHUB_TOKEN` in the environment wins over the mapping, as it does in gh. A sweep entry with its own `account`/`auth` keeps its token. `fleet watch check` refuses `owners` that is not a list of owner names or sits on a non-github entry, and a github `repos` that is not a list of owner/repo.
 - Reload (#247): a running `fleet watch run` re-reads watch.json before a pass when its mtime changed and prints `fleet watch: watch.json changed, reloaded (prSweep on|off)`. A changed file that fails to load or validate keeps the old config and prints `... is invalid, keeping the old config: <errors>` once per change.
@@ -1662,11 +1668,30 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   from `GET /user`; `next` links to another origin are refused, so the token stays on the configured host. GitLab
   needs no repo list: `GET /merge_requests?scope=all&state=opened` once with `author_id=U` and once with
   `reviewer_id=U`; the key is the MR's `references.full` (`group/sub/project#<iid>`).
+  Azure DevOps (#262): `me` is `authenticatedUser.id` (a GUID) from `GET {base}/_apis/connectionData`; discovery is
+  `GET {base}/{project}/_apis/git/pullrequests?searchCriteria.status=active` once with `searchCriteria.creatorId=<id>`
+  and once with `searchCriteria.reviewerId=<id>` (`$top`/`$skip` pages), deduped, narrowed to `repos` when set. The
+  key is `<org>/<project>/<repo>#<id>` (lane `prl-<repo>-<id>`); a project or repo name with characters a key can't
+  hold (a space) goes in as its GUID, which ADO takes in a URL as well. Auth: `{"type": "pat"}` goes out as Basic
+  with an empty user and the PAT as the password, in the `Authorization` header only; a `203` or an HTML sign-in page
+  in place of JSON is an error (`http-203`), never parsed.
 - GitLab snapshot: the MR (`detailed_merge_status: requested_changes` = needs-work), `/approvals` (approved_by = the
   stamps; an error there is ignored), `/discussions` (system notes skipped; a resolvable discussion is one thread
   whose later notes reply to its first; general comments form one `conversation` thread once we spoke there; a bot
   account is told by its login, see Bot comments above), the
   head pipeline (success = passing, failed or canceled = failing). As on Bitbucket, a stamp's sha is the head.
+- Azure DevOps snapshot: the PR (`status` active = open, completed = merged, abandoned = declined; head =
+  `lastMergeSourceCommit.commitId`; author and reviewers are identity GUIDs), `/threads` (deleted threads and `system`
+  comments skipped, so a vote or push notice is no thread; `active` or `pending` = unresolved, any other status =
+  resolved; comment ids are `<thread>.<comment>` and `parentCommentId` gives `replyTo`; no `threadContext` makes the
+  thread `general`), reviewer votes (any -5 or -10 = needs-work, else any 5 or 10 = approved; my own vote is
+  `myStamp` on the head), the build from `/statuses` (any failed or error = failing, all succeeded = passing), else
+  the latest Build API run on `refs/pull/<id>/merge` (succeeded = passing; failed, canceled or partiallySucceeded =
+  failing; no read access = unknown), and `- [ ]` boxes in the description as tasks. Read-only: GETs only.
+- Azure DevOps tickets (#262): `POST {base}/{project}/_apis/wit/wiql` with `[System.TeamProject] = '<project>' AND
+  [System.AssignedTo] = @me AND [System.State] NOT IN ('Closed','Done','Removed')`, ANDed with `(query)`, then
+  `POST .../_apis/wit/workitemsbatch` (200 ids a call) for title and changed date (UTC, as in the `ado` watch
+  source). Ref `<org>/<project>#<id>`, URL `{base}/{project}/_workitems/edit/<id>`. Both POSTs are queries.
 - Bitbucket snapshot: comments grouped into threads by their root (`resolution` = resolved, `parent` = replyTo,
   deleted comments skipped; a root with no `inline` makes the thread `general`, a `user.type` of `app_user` makes the
   comment `bot`), `/statuses` (any FAILED or STOPPED = failing, all SUCCESSFUL = passing), `/tasks`,

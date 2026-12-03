@@ -488,13 +488,15 @@ def validate_config(cfg):
     return errs
 
 
-PR_SWEEP_HOSTS = ("github", "bitbucket", "gitlab")
-PR_SWEEP_TICKETS = ("github", "jira")
+PR_SWEEP_HOSTS = ("github", "bitbucket", "gitlab", "ado")
+PR_SWEEP_TICKETS = ("github", "jira", "ado")
+_ADO_REPO_NAME = re.compile(r"^[^/\\]+$")
 
 
 def pr_sweep_errors(ps):
     """Errors for the prSweep block (issue #206): {everyMin, hosts: [{kind, name?, api?, auth?, repos?}],
-    tickets: [{kind, name?, api?, auth?, jql?}]}. None = no sweep."""
+    tickets: [{kind, name?, api?, auth?, jql?}]}. An ado entry (issue #262) needs org and project; base, repos
+    (repo names) and query are optional. None = no sweep."""
     if ps is None:
         return []
     if not isinstance(ps, dict):
@@ -527,6 +529,16 @@ def pr_sweep_errors(ps):
             if h.get("kind") == "github" and "repos" in h and not (
                     isinstance(h["repos"], list) and all(isinstance(r, str) and r.count("/") == 1 for r in h["repos"])):
                 errs.append("%s.repos must be a list of owner/repo on a github entry" % where)
+            if h.get("kind") == "ado":
+                for key in ("org", "project"):
+                    if not isinstance(h.get(key), str) or not h[key].strip():
+                        errs.append("%s.%s must be a non-empty string" % (where, key))
+                for key in ("base", "query"):
+                    if key in h and not isinstance(h[key], str):
+                        errs.append("%s.%s must be a string" % (where, key))
+                if "repos" in h and not (h["repos"] in ("accepted", "active") or (isinstance(h["repos"], list) and all(
+                        isinstance(r, str) and r.strip() and _ADO_REPO_NAME.match(r) for r in h["repos"]))):
+                    errs.append("%s.repos must be a list of repo names (no project part), or \"accepted\"" % where)
             if h.get("kind") == "jira" and not isinstance(h.get("api"), str):
                 errs.append("%s needs api (https://<site>.atlassian.net)" % where)
             for key in SECRET_KEYS:
