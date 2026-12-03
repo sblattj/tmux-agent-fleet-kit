@@ -2,6 +2,8 @@
 """Stub ACP agent for the kit's tests (issue #291). JSON-RPC over stdio, one message per line.
 
 Sessions persist in $STUB_ACP_STORE (default ./.stub-acp)/<sid>.json, so a new process can session/load one.
+Each session records the _meta it got on new/load ("metas"). session/load answers modes.currentModeId (the saved mode,
+or $STUB_ACP_LOAD_MODE); session/set_mode refuses the ids in $STUB_ACP_REJECT_MODE (comma list). Issue #296.
 Prompt texts it understands (anything else answers "ECHO: <text>"):
   reply X          answers X
   remember N       stores N as the session's nonce, answers "OK remembered"
@@ -114,7 +116,8 @@ def handle(m):
                                                       "agentInfo": {"name": "stub-acp", "version": "0"}}})
     elif meth == "session/new":
         sid = str(uuid.uuid4())  # a uuid, as claude resume requires
-        save(sid, {"history": [], "config": {}, "cwd": p.get("cwd"), "mcp": p.get("mcpServers")})
+        save(sid, {"history": [], "config": {}, "cwd": p.get("cwd"), "mcp": p.get("mcpServers"),
+                   "metas": [["new", p.get("_meta")]]})
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid,
                                                       "modes": {"currentModeId": "default", "availableModes": [
                                                           {"id": "default", "name": "Default"}, {"id": "yolo", "name": "Yolo"}]}}})
@@ -128,8 +131,12 @@ def handle(m):
                 "sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": h}}}})
         s.setdefault("loads", 0)
         s["loads"] += 1
+        s.setdefault("metas", []).append([meth, p.get("_meta")])
         save(p["sessionId"], s)
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        # a reopened session comes back in its saved mode unless STUB_ACP_LOAD_MODE overrides it (issue #296)
+        send({"jsonrpc": "2.0", "id": mid, "result": {"modes": {
+            "currentModeId": os.environ.get("STUB_ACP_LOAD_MODE") or s.get("mode") or "default",
+            "availableModes": [{"id": "default", "name": "Default"}, {"id": "yolo", "name": "Yolo"}]}}})
     elif meth == "session/set_config_option":
         s = load(p["sessionId"]) or {"history": [], "config": {}}
         if p.get("configId") == "bad":
@@ -140,6 +147,9 @@ def handle(m):
         save(p["sessionId"], s)
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif meth == "session/set_mode":
+        if p.get("modeId") in (os.environ.get("STUB_ACP_REJECT_MODE") or "").split(","):
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "mode refused: %s" % p.get("modeId")}})
+            return
         s = load(p["sessionId"]) or {"history": [], "config": {}}
         s["mode"] = p["modeId"]
         s.setdefault("setLog", []).append(["mode", p["modeId"]])

@@ -26,7 +26,7 @@ streams every frame record (same shape as the frame log) until the client hangs 
   cancel                session/cancel for the running turn (the queue stays)
   stop                  cancel, close the agent's stdin, wait FLEET_ACP_STOP_WAIT s (5), then TERM and KILL its
                         process group; the host removes its socket and exits
-  status                the status record
+  status                the status record (observedMode: the mode the agent reported, issue #296)
   subscribe             stream frames
 
 Permission requests are answered by the role policy in lib/fleet_acp_perm.py (issue #292: allow_once by kind, never
@@ -172,6 +172,8 @@ class Host:
         self.last_stop = None
         self.prompts = 0
         self.config_errors = []
+        self.observed_mode = None  # the mode the agent reports (#296), never the config echo
+        self.initial_mode = None  # the mode session/new|load came back in, before any set_mode
         self.stopping = False
         self.agent = None
         self.writer_fd = None
@@ -210,6 +212,7 @@ class Host:
                     "turn": "busy" if self.turn else "idle", "turnSince": (self.turn or {}).get("since"),
                     "queue": len(self.queue), "prompts": self.prompts, "lastStop": self.last_stop,
                     "mode": self.cfg.get("mode"), "config": self.cfg.get("config") or {},
+                    "observedMode": self.observed_mode, "initialMode": self.initial_mode,
                     "configErrors": self.config_errors, "startedAt": self.started}
 
     def write_status(self):
@@ -262,6 +265,22 @@ class Host:
         except OSError:
             pass
 
+    def watch_mode(self, m):
+        """Issue #296: observedMode follows what the agent says: current_mode_update notifications (the result side
+        of session/new|load and set_mode is read in start_session)."""
+        if m.get("method") != "session/update":
+            return
+        u = (m.get("params") or {}).get("update") or {}
+        if u.get("sessionUpdate") == "current_mode_update" and u.get("currentModeId"):
+            with self.lock:
+                self.observed_mode = u["currentModeId"]
+
+    def mode_from(self, r):
+        cur = ((r.get("result") or {}).get("modes") or {}).get("currentModeId")
+        if cur:
+            with self.lock:
+                self.observed_mode = self.initial_mode = cur
+
     def on_request(self, m):
         meth = m.get("method")
         if meth == "session/request_permission":
@@ -283,6 +302,7 @@ class Host:
             self.frame("<", m)
             if not isinstance(m, dict):
                 continue
+            self.watch_mode(m)
             if "id" in m and "method" in m:
                 try:
                     self.on_request(m)
@@ -349,6 +369,7 @@ class Host:
                 wait = min(wait * 2, 30.0)
             if "error" in r:
                 raise RuntimeError("%s %s failed: %s" % (meth, load, json.dumps(r["error"])))
+            self.mode_from(r)
             self.sid = load
         else:
             params = {"cwd": cwd, "mcpServers": mcp}
@@ -360,6 +381,7 @@ class Host:
                 raise RuntimeError("session/new gave no sessionId: %s" % json.dumps(r)[:400])
             if not self.acquire_writer(sid):
                 raise RuntimeError("session %s has another writer" % sid)
+            self.mode_from(r)
             self.sid = sid
         # the lane's config goes out again on every start and reopen: an agent may not persist it across a load
         for k, v in (self.cfg.get("config") or {}).items():
@@ -368,6 +390,9 @@ class Host:
                 self.config_errors.append({"configId": k, "value": v, "error": r["error"]})
         if self.cfg.get("mode"):
             r = self.call("session/set_mode", {"sessionId": self.sid, "modeId": self.cfg["mode"]}, 60)
+            if "error" not in r:
+                with self.lock:
+                    self.observed_mode = self.cfg["mode"]  # the agent accepted it
             if "error" in r:
                 self.config_errors.append({"mode": self.cfg["mode"], "error": r["error"]})
         for e in self.config_errors:
