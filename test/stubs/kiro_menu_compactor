@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+# Test stub for a Kiro lane pane that draws Kiro's slash-command menu (issue #316). Raw tty, redraws per key.
+#   kiro_menu_compactor FILE
+# Screen shape and colours copied from a real Kiro 3.8.1 capture (test/fixtures/wake_screens.json kiro_compact_menu):
+# an empty prompt row `›  ask a question ...` (grey placeholder, cursor at column 2); once the box holds a prefix of
+# /compact starting with `/`, the typed text turns purple and a menu row `/compact    Compact conversation history`
+# appears under it with the cursor moved to that row's column 0. Enter on the menu appends a summarization tombstone
+# then an assistant Summary line to FILE (what Kiro writes when /compact finishes). Escape empties the box.
+# Every submitted line is appended to FILE.typed.
+import json, os, sys, termios, time, tty
+
+target = sys.argv[1]
+CMD = "/compact"
+buf = ""
+
+
+def menu():
+    return len(buf) > 1 and CMD.startswith(buf)
+
+
+def draw():
+    out = ["\x1b[2J\x1b[H", "\x1b[38;2;193;154;255mDefault\x1b[39m \x1b[38;2;128;128;128m·\x1b[39m auto\r\n\r\n"]
+    if not buf:
+        out.append("\x1b[39m›  \x1b[38;2;158;158;158mask a question or describe a task ↵\x1b[39m\r\n")
+        out.append("\x1b[3;3H")  # row 3, column 3 (1-based): column 2 after the glyph, as Kiro puts it
+    elif menu():
+        out.append("\x1b[39m› \x1b[38;2;193;154;255m%s\x1b[7m\x1b[39m \x1b[0m\r\n" % buf)
+        out.append("\x1b[1m\x1b[38;2;255;0;255m%s\x1b[0m    \x1b[38;2;128;128;128mCompact conversation history to reduce"
+                   " context usage\x1b[39m\r\n" % CMD)
+        out.append("\x1b[38;2;38;38;38m" + "─" * 40 + "\x1b[39m\r\n")
+        out.append("\x1b[39m esc \x1b[38;2;128;128;128mto cancel · \x1b[39m↵ \x1b[38;2;128;128;128mto select\x1b[39m")
+        out.append("\x1b[4;1H")  # the cursor sits on the menu row, column 0
+    else:
+        out.append("\x1b[39m› %s" % buf)
+    sys.stdout.write("".join(out))
+    sys.stdout.flush()
+
+
+def compacted():
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    recs = [{"id": "tombstone_summarize_fixture-%d" % time.time_ns(), "timestamp": ts,
+             "payload": {"type": "tombstone", "kind": "summarization", "effectiveFromMessageId": "context_snapshot_fixture",
+                         "metadata": {"truncatedMessageCount": 3, "truncatedAt": ts}}},
+            {"id": "summary_fixture-%d" % time.time_ns(), "timestamp": ts,
+             "payload": {"type": "assistant", "content": "## Overview\nSynthetic summary.", "operationType": "Summary"}}]
+    with open(target, "a") as fh:
+        for r in recs:
+            fh.write(json.dumps(r) + "\n")
+
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+try:
+    draw()
+    while True:
+        ch = os.read(fd, 1).decode("utf-8", "replace")
+        if not ch or ch == "\x03":
+            break
+        if ch in ("\r", "\n"):
+            line, was_menu = buf, menu()
+            buf = ""
+            with open(target + ".typed", "a") as fh:
+                fh.write(line + "\n")
+            draw()
+            if was_menu and line == CMD:
+                time.sleep(1)  # a real compact takes time; park must wait for the record, not for the keystroke
+                compacted()
+            continue
+        if ch == "\x1b":
+            buf = ""
+        elif ch in ("\x7f", "\x08"):
+            buf = buf[:-1]
+        elif ch >= " ":
+            buf += ch
+        draw()
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)

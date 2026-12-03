@@ -8,7 +8,8 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--dry-run]
         register the loop and launch its lane through the goal-lane path (fleet-goal new + condition, then
         fleet launch --cli C <lane> goal <condition file>). An existing live or parked loop is not launched twice.
-        Only ROUTE or the human's shell (bin/fleet role_guard).
+        Only ROUTE or the human's shell (bin/fleet role_guard). No --cli: roles.toml [cli] worker (issue #316), or
+        claude when that default is kiro or agy (pr-loop runs claude, codex, opencode) or unset.
   fleet pr-loop sweep [FILE|-] [--as reviewer|author] [--cli C] [--dir D] [--no-proof] [--ticket-re RE]
         read PR snapshots (JSONL, one per PR), evaluate each, start a loop for every PR that waits on us and has no
         loop; wake a parked one. One line per PR: START | LIVE | WAKE | SKIP | OWNED | FAIL. No prompt, no rollup to
@@ -53,6 +54,23 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATES = ("waiting-on-us", "waiting-on-them", "done")
 ROLES = ("reviewer", "author")
 CLIS = ("claude", "codex", "opencode")
+
+
+def default_cli(err=None):
+    """issue #316: no --cli means roles.toml [cli] worker, the box's worker default. A default outside CLIS (kiro, agy:
+    pr-loop has never run them) falls back to claude with one note on stderr; a bad or missing file is the kit
+    default claude."""
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import fleet_roles
+        v, _src = fleet_roles.resolve("cli", "worker")
+    except Exception:
+        return "claude"
+    if v in CLIS:
+        return v
+    (err or sys.stderr).write("note: roles.toml [cli] worker is %s, which pr-loop does not run (it runs claude, "
+                              "codex or opencode); this loop uses claude. Pass --cli to choose.\n" % v)
+    return "claude"
 TICKET_RE = r"[A-Z][A-Z0-9]+-\d+|#\d+"
 KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#(\d+)$")
 FIX_RE = re.compile(r"\b(fixed|fixes|addressed|implemented|resolved|done|pushed|updated)\b", re.I)
@@ -654,12 +672,13 @@ def _guard(verb):
         raise PermissionError("role %s can't pr-loop %s" % (role, verb))
 
 
-def start(key, role, cli="claude", dir_=None, no_proof=False, dry_run=False, ev=None, out=print, yes=False):
+def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None, out=print, yes=False):
     """Register and launch a loop. Returns (verb, lane): START, LIVE (exists, not relaunched), DRY. Raises on
     failure; a failed launch registers nothing."""
     parse_key(key)
     if role not in ROLES:
         raise ValueError("--as must be reviewer or author")
+    cli = cli or default_cli()
     if cli not in CLIS:
         raise ValueError("--cli must be claude, codex or opencode")
     reg = _read()
@@ -989,6 +1008,7 @@ def cmd_start(a):
 
 
 def cmd_sweep(a):
+    a.cli = a.cli or default_cli()  # issue #316: resolved once, so a kiro default notes once per sweep
     try:
         snaps = [check_snap(s) for s in read_snaps(a.file, True)]
     except (ValueError, OSError) as e:
@@ -1181,7 +1201,7 @@ def main(argv):
     p.add_argument("key")
     p.add_argument("file", nargs="?", default=None)
     common(p)
-    p.add_argument("--cli", default="claude", choices=CLIS)
+    p.add_argument("--cli", default=None, choices=CLIS)
     p.add_argument("--dir")
     p.add_argument("--no-proof", action="store_true")
     p.add_argument("--yes", action="store_true", help="launch past the cost-mode spend cap (issue #147)")
@@ -1190,7 +1210,7 @@ def main(argv):
     p = sub.add_parser("sweep")
     p.add_argument("file", nargs="?", default="-")
     common(p)
-    p.add_argument("--cli", default="claude", choices=CLIS)
+    p.add_argument("--cli", default=None, choices=CLIS)
     p.add_argument("--dir")
     p.add_argument("--no-proof", action="store_true")
     p.add_argument("--yes", action="store_true", help="launch past the cost-mode spend cap (issue #147)")

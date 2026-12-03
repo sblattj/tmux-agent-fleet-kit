@@ -595,7 +595,11 @@ class TestCompat(Base):
                 if c[:2] == ["get", "desks"]:  # #208 adds LISTEN, #230 OUTBOX: the intended changes to the default desks
                     self.assertIn("BROWSE", want, c + extra)
                     want = want.replace("BROWSE", "BROWSE LISTEN OUTBOX", 1)
-                self.assertEqual((a.returncode, want, a.stderr), (b.returncode, b.stdout, b.stderr), c + extra)
+                werr = a.stderr
+                if c[:2] == ["get", "bogus"]:  # #316 adds the [cli] setting: the unknown-setting list names it
+                    self.assertIn("register_renew)", werr, c + extra)
+                    werr = werr.replace("register_renew)", "register_renew, cli)", 1)
+                self.assertEqual((a.returncode, want, werr), (b.returncode, b.stdout, b.stderr), c + extra)
 
     @unittest.skipUnless(os.path.exists(SYS_PY), "no /usr/bin/python3")
     def test_runs_on_system_python(self):

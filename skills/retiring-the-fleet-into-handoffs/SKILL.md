@@ -26,7 +26,7 @@ Retirement is the whole-fleet case. Day to day ROUTE parks single lanes (`fleet 
    (the directory this SKILL.md is in: `skills/retiring-the-fleet-into-handoffs/` in the kit checkout, which is also where the Claude Code plugin loads it from). It lists every handoff with its `Was:` line and names retirees that have not filed.
 5. **`## First thing` for the next ROUTE session:** list the peers folder; wait for, never stop, any lane still finishing; then start one session per handoff file, named after the file, with the prompt "You are <new-name>. Read <handoff dir>/peers/<new-name>.md and continue that work; report to ROUTE":
    ```bash
-   fleet launch --cli <cli> <new-name> prompt "You are <new-name>. Read <path> and continue that work; report to ROUTE"
+   fleet launch --cli <the retiring lane's cli> <new-name> prompt "You are <new-name>. Read <path> and continue that work; report to ROUTE"
    ```
    A successor that is a new session (not `resume`) starts inside `/goal`: have the retiring lane write a living goal file next to its handoff (`fleet-goal new`), then `fleet launch <new-name> goal <cond.txt>` (see `launching-a-goal-lane`). `fleet launch` refuses a name that is still live, closes nothing itself, and prints a line starting `OK <name>` on success.
 6. **Close the open decisions before the human leaves.** They are desk items: ask them through the desk, write the answers into the main handoff under `## Decisions`, and relay any answer that changes a live lane's plan to that lane. When a lane already retired, put the relay in the main handoff addressed to its successor.

@@ -122,7 +122,10 @@
 #   fleet version                                       this kit's version (git describe, else the VERSION file)
 #
 # launch opts:
-#   --cli claude|codex|opencode|kiro|agy  which CLI (default claude; agy = Antigravity CLI)
+#   --cli claude|codex|opencode|kiro|agy  which CLI (agy = Antigravity CLI). Default: a resume keeps its roster row's CLI, a worker
+#                                 lane gets roles.toml [cli] worker (issue #316), anything else claude
+#   --needs browser,monitor       the lane needs cdp-toolkit (browser) or the Monitor tool, which run on Claude Code only: no --cli
+#                                 means claude, and any other --cli is refused (repeatable)
 #   --model M                     model (claude default: roles.toml [model] for the role, then the cost-mode preset, then opus, also when
 #                                 that lookup fails; others: the CLI default). Under cost mode a goal-mode worker gets opus when its goal
 #                                 complexity is at least roles.toml cost_worker_top_model_min_complexity (4), else sonnet. The roster
@@ -600,11 +603,12 @@ proof_acp() { # name: issue #299, the ACP twin of env_check and the claude/kiro 
 }
 
 cmd_launch() {
-  local cli=claude model= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
+  local cli= needs= model= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
   local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 bundlereason= bundleset=0 rpin= transport=
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
+      --needs) [ $# -ge 2 ] || usage; needs=${needs:+$needs,}$2; shift 2 ;;  # issue #316
       --model) [ $# -ge 2 ] || usage; model=$2; modelflag=1; shift 2 ;;
       --dir) [ $# -ge 2 ] || usage; dir=$2; shift 2 ;;
       --split-right-of) [ $# -ge 2 ] || usage; split=$2; splitdir=${splitdir:-right}; shift 2 ;;
@@ -648,6 +652,29 @@ cmd_launch() {
   fi
   local name=$1 mode=$2 arg=${3:-}
   printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]+$' || die "name must match [A-Za-z0-9._-]+: $name"
+  # issue #316: no --cli means a resume keeps its roster row's CLI (else claude, as before), --needs browser|monitor means claude (cdp-toolkit
+  # and the Monitor tool run on Claude Code only), a worker gets roles.toml [cli] worker, and any other role claude
+  local clirole=$role need1 clisrc=flag
+  [ -n "$clirole" ] || { if [ "$mode" = desk ]; then clirole=decide; else clirole=worker; fi; }
+  for need1 in ${needs//,/ }; do
+    case $need1 in browser|monitor) ;; *) die "unknown --needs $need1 (browser, monitor)" ;; esac
+  done
+  if [ -z "$cli" ]; then
+    clisrc=kit
+    if [ "$mode" = resume ]; then cli=$(roster_get "$name" cli); clisrc=roster; cli=${cli:-claude}  # a session id never changes CLI
+    elif [ -n "${needs//,/}" ]; then cli=claude
+    elif [ "$clirole" = worker ]; then
+      cli=$(python3 "$ROOT/lib/fleet_roles.py" get cli worker 2>/dev/null) || cli=
+      clisrc="roles.toml [cli] worker"
+      case $cli in claude|codex|opencode|kiro|agy) ;; *) cli=claude ;; esac
+    else cli=claude; fi
+  fi
+  if [ -n "${needs//,/}" ] && [ "$cli" != claude ]; then
+    case $clisrc in
+      flag) die "--needs ${needs//,/ and } needs claude (cdp-toolkit and the Monitor tool run on Claude Code only), not --cli $cli; drop --cli $cli" ;;
+      *) die "--needs ${needs//,/ and } needs claude (cdp-toolkit and the Monitor tool run on Claude Code only), but this lane's $clisrc CLI is $cli" ;;
+    esac
+  fi
   case $cli in claude|codex|opencode|kiro|agy) ;; *) die "unknown --cli $cli (claude|codex|opencode|kiro|agy)" ;; esac
   need jq
   # issue #291: --transport tmux (default) runs the CLI in a pane; acp runs it under lib/fleet_acp_host.py with no pane.

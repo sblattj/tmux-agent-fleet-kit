@@ -35,6 +35,10 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   every = "30m"
   run = "~/bin/acme-register --renew"
 
+  [cli]                  # issue #316: the CLI a worker lane gets when fleet launch (or fleet pr-loop) has no --cli
+  worker = "kiro"        # claude|codex|opencode|kiro|agy; unset = claude. --cli wins; --needs browser,monitor
+                         # forces claude (cdp-toolkit and the Monitor tool run on Claude Code only)
+
 Precedence: a CLI flag beats the file, the file beats the cost-mode preset (only while `fleet cost-mode` is on), the
 preset beats the kit default. No file and the mode off means today's behavior. A file that fails `check` is ignored
 as a whole (kit defaults, one warning on stderr), so a typo never stops a launch.
@@ -64,7 +68,11 @@ PARKABLE = ("auth", "watch", "learn", "browse", "outbox")
 NEVER_PARKED = {"route": "ROUTE runs the tick", "decide": "DECIDE is where answers are typed",
                 "listen": "LISTEN follows live calls as they happen"}
 KIT_MODEL = {"claude": "opus"}
-TABLES = ("model", "wake", "idle_park", "register_renew")
+TABLES = ("model", "wake", "idle_park", "register_renew", "cli")
+# issue #316: [cli] worker, the default CLI of a worker lane; desks keep fleet desks up --cli
+CLIS = ("claude", "codex", "opencode", "kiro", "agy")
+CLI_ROLES = ("worker",)
+KIT_CLI = "claude"
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
        "cost_source", "night_desks", "night_lane_idle")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
@@ -359,6 +367,14 @@ def validate(doc):
             n = min([x[1] for x in t.values()] or [0])
             raise RolesError(n, "register_renew", "needs both every and run")
         s["register_renew"] = {k: v for k, (v, _) in t.items()}
+    if "cli" in doc:
+        t = doc["cli"]
+        for k, (v, n) in t.items():
+            if k not in CLI_ROLES:
+                raise RolesError(n, "cli.%s" % k, "only worker (desks take fleet desks up --cli)")
+            if v not in CLIS:
+                raise RolesError(n, "cli.%s" % k, "one of %s" % ", ".join(CLIS))
+        s["cli"] = {k: v for k, (v, _) in t.items()}
     return s
 
 
@@ -546,7 +562,10 @@ def resolve(setting, role=None, cli="claude", settings=None, goal=None, mode=Non
         return (list(s["desks"]), "file") if s.get("desks") else (list(KIT_DESKS), "kit")
     if setting == "register_renew":
         return (dict(s["register_renew"]), "file") if s.get("register_renew") else (None, "kit")
-    raise ValueError("unknown setting %s (model, wake, idle_park, cost_tag, desks, register_renew)" % setting)
+    if setting == "cli":  # issue #316: only workers have a box default; every other role is claude unless --cli
+        v = (s.get("cli") or {}).get(role) if role in CLI_ROLES else None
+        return (v, "file") if v else (KIT_CLI, "kit")
+    raise ValueError("unknown setting %s (model, wake, idle_park, cost_tag, desks, register_renew, cli)" % setting)
 
 
 def idle_park_secs(role, settings=None, mode=None):
@@ -569,6 +588,8 @@ def show(settings=None, mode=None):
     for k in ("cost_tag", "desks", "register_renew") + tuple(KIT_TOP):
         v, src = resolve(k, settings=s)
         out[k] = {"value": v, "source": src}
+    v, src = resolve("cli", "worker", settings=s)
+    out["cli"] = {"worker": {"value": v, "source": src}}
     out["costMode"] = {"on": mode["on"], "source": mode["source"], "since": mode["since"], "by": mode["by"],
                        "parts": list(mode_parts(mode))}
     return out
@@ -630,6 +651,7 @@ def main(argv):
                                            "%s (%s)" % (_fmt(r["wake"]["value"]), r["wake"]["source"])))
         for k in ("desks", "cost_tag", "register_renew") + tuple(KIT_TOP):
             print("%s: %s (%s)" % (k, _fmt(out[k]["value"]), out[k]["source"]))
+        print("cli worker: %s (%s)" % (out["cli"]["worker"]["value"], out["cli"]["worker"]["source"]))
         cm = out["costMode"]
         print("cost mode: %s (%s; fleet cost-mode status)" % (
             "on, parts %s" % " ".join(cm["parts"]) if cm["on"] else "off",

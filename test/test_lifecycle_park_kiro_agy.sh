@@ -73,6 +73,48 @@ pane=$(mkwin knt "python3 $HERE/stubs/compactor never $T/knt")
 addlane knt kiro worker sess_nodir "$pane"
 out=$("$LC" park knt 2>&1); rc=$?
 t "kiro park refuses when the transcript can't be found" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "transcript of knt"' _ "$rc" "$out"
+# issue #316: real Kiro answers a typed /compact with a command menu and moves the cursor onto it; park must select it
+KD3=$(kfix kiro-goal-achieved sess_kmn); KF3=$KD3/messages.jsonl
+before_n=$(grep -c '"kind": "summarization"' "$KF3")
+pane=$(mkwin kmn "python3 $HERE/stubs/kiro_menu_compactor $KF3")
+addlane kmn kiro worker sess_kmn "$pane"
+# the stub's screen must classify like the real capture (test/fixtures/wake_screens.json kiro_compact_menu)
+t "kiro menu stub is up" bash -c 'for i in $(seq 1 50); do tmux -L "$1" capture-pane -p -t "$2" | grep -q "ask a question" && exit 0; sleep 0.1; done; exit 1' _ "$FLEET_TMUX_SOCKET" "$pane"
+tm send-keys -t "$pane" -l /compact
+t "kiro menu stub draws the menu under /compact" bash -c 'for i in $(seq 1 50); do tmux -L "$1" capture-pane -p -t "$2" | grep -q "Compact conversation history" && exit 0; sleep 0.1; done; exit 1' _ "$FLEET_TMUX_SOCKET" "$pane"
+cls=$(python3 - "$HERE/../lib" "$FLEET_TMUX_SOCKET" "$pane" <<'PY'
+import subprocess, sys
+sys.path.insert(0, sys.argv[1]); import fleet_mesh as m
+sock, pane = sys.argv[2], sys.argv[3]
+scr = subprocess.run(["tmux", "-L", sock, "capture-pane", "-p", "-e", "-t", pane], capture_output=True, text=True).stdout
+cx, cy = map(int, subprocess.run(["tmux", "-L", sock, "display-message", "-p", "-t", pane, "#{cursor_x} #{cursor_y}"],
+                                 capture_output=True, text=True).stdout.split())
+print("%s %s" % (m.input_state(scr, cx, cy)[0], m.slash_menu(scr, cy, "/compact")))
+PY
+)
+eq "kiro menu stub classifies like the real capture (busy, slash menu)" "busy True" "$cls"
+tm send-keys -t "$pane" Escape
+t "kiro menu stub: Escape empties the box" bash -c 'for i in $(seq 1 50); do tmux -L "$1" capture-pane -p -t "$2" | grep -q "ask a question" && exit 0; sleep 0.1; done; exit 1' _ "$FLEET_TMUX_SOCKET" "$pane"
+out=$("$LC" park kmn 2>&1); rc=$?
+echo "kiro menu park: rc=$rc out=$(printf '%s' "$out" | tail -1)"
+eq "kiro menu: park exits 0 after selecting /compact in the menu" 0 "$rc"
+t "kiro menu: park says it compacted" has "$out" "OK compacted kmn"
+eq "kiro menu: the stub got /compact submitted once" 1 "$(grep -cx /compact "$KF3.typed")"
+eq "kiro menu: exactly one new summarization tombstone" "$((before_n+1))" "$(grep -c '"kind": "summarization"' "$KF3")"
+eq "kiro menu: lane parked" parked "$(jq -r .kmn.status "$FLEET_STATE/roster.json")"
+# a menu still up from an earlier failed try (the issue's retry refusal) is selected, not refused
+KD4=$(kfix kiro-goal-achieved sess_kmr); KF4=$KD4/messages.jsonl
+before_n=$(grep -c '"kind": "summarization"' "$KF4")
+pane=$(mkwin kmr "python3 $HERE/stubs/kiro_menu_compactor $KF4")
+addlane kmr kiro worker sess_kmr "$pane"
+t "kiro menu retry: stub is up" bash -c 'for i in $(seq 1 50); do tmux -L "$1" capture-pane -p -t "$2" | grep -q "ask a question" && exit 0; sleep 0.1; done; exit 1' _ "$FLEET_TMUX_SOCKET" "$pane"
+tm send-keys -t "$pane" -l /compact
+t "kiro menu retry: menu is up before park" bash -c 'for i in $(seq 1 50); do tmux -L "$1" capture-pane -p -t "$2" | grep -q "Compact conversation history" && exit 0; sleep 0.1; done; exit 1' _ "$FLEET_TMUX_SOCKET" "$pane"
+out=$("$LC" park kmr 2>&1); rc=$?
+echo "kiro menu retry park: rc=$rc out=$(printf '%s' "$out" | tail -1)"
+eq "kiro menu retry: park exits 0 with the menu already up" 0 "$rc"
+eq "kiro menu retry: exactly one new summarization tombstone" "$((before_n+1))" "$(grep -c '"kind": "summarization"' "$KF4")"
+eq "kiro menu retry: lane parked" parked "$(jq -r .kmr.status "$FLEET_STATE/roster.json")"
 # agy: SYSTEM CHECKPOINT "# Resuming from a compaction" in transcript_full.jsonl
 AD=$(afix agy-goal-achieved "$(uid 66)"); AF=$AD/transcript_full.jsonl
 pane=$(mkwin apk "python3 $HERE/stubs/compactor agy $AF")

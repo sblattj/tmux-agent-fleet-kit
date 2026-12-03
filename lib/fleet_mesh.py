@@ -911,13 +911,35 @@ def _squash(text):
     return "".join((text or "").split())
 
 
+def slash_menu(screen, cy, want):
+    """issue #316: True when the screen shows a CLI's command menu for exactly the slash command `want`. Kiro (3.8.1,
+    captured 2026-12-03) answers a typed `/compact` with a menu: the cursor leaves the prompt row for the menu's
+    highlighted row (`/compact    Compact conversation history ...`), and the prompt row right above it draws the
+    typed command in colour. Both must hold: the cursor row's first word is `want`, and the row above is a prompt
+    row whose text is exactly `want`. Then the box holds our command alone, Enter selects it, Escape clears it."""
+    w = _squash(want)
+    if not w.startswith("/"):
+        return False
+    lines = (screen or "").split("\n")
+    if not 1 <= cy < len(lines):
+        return False
+    row = _plain(screen_cells(lines[cy])).split()
+    if not row or row[0] != w:
+        return False
+    above = _plain(screen_cells(lines[cy - 1])).strip()
+    return above[:1] in PROMPT_GLYPHS and _squash(above[1:]) == w
+
+
 def _box(pane, want, span=None):
     """(text, screen, cy): what the input box at the cursor holds, or Nones when tmux can't read the pane.
     Solid text wins; placeholder-styled cells count only when they read as our own text (Claude draws a typed
-    `/compact` in colour), so a dim `Try "..."` placeholder reads as an empty box."""
+    `/compact` in colour), so a dim `Try "..."` placeholder reads as an empty box. A command menu for exactly our
+    slash command (Kiro, issue #316) reads as the box holding that command."""
     s = _read_screen(pane)
     if not s or s[0] is None:
         return None, None, None
+    if slash_menu(s[0], s[2], want):
+        return _squash(want), s[0], s[2]
     solid = input_text(s[0], s[2], span=span)
     if _squash(solid):
         return solid, s[0], s[2]
@@ -975,7 +997,9 @@ def _clear_ours(pane, want, span=None, lossy=False, whole=False):
             return True
         if not (_ours(text, want) or (lossy and _typed_lossy(text, _squash(want)))):
             return False
-        if _vim_normal(screen, cy):
+        if slash_menu(screen, cy, want):  # issue #316: Escape closes Kiro's command menu and empties the box
+            ks = ["Escape"]
+        elif _vim_normal(screen, cy):
             ks = ["0", "D"]
         elif whole and n > 0 and not ctrl_c and (whole is True or whole()):
             ks, ctrl_c = ["C-c"], True
@@ -1041,6 +1065,13 @@ def _type_wake_locked(pane, note, cli=None, still=None):
             if not _clear_ours(pane, _squash(got)):
                 return False, "the input holds %d unsent fleet pointers and could not be cleared" % n
             busy, why = pane_busy(pane)
+    if busy and not why.startswith("keys from") and not is_ptr:
+        # issue #316: an earlier try left our own slash command's menu up (Kiro moves the cursor into it, so the
+        # pane reads as "no empty prompt"); the box holds exactly our command, so Enter selects it
+        got, screen, cy = _box(pane, want)
+        if screen is not None and slash_menu(screen, cy, want):
+            log("type_wake %s: the %s menu from an earlier try is still up; sending its Enter" % (pane, want))
+            return _submit(pane, want)
     if busy:
         return None, why
     if is_ptr and _inflight(pane) is not None:  # an earlier paste is not drawn yet: never paste a second one

@@ -343,6 +343,34 @@ class InputStateTest(unittest.TestCase):
             v = screens[cli + "_empty"]
             self.assertEqual(mesh.input_text(v["screen"], v["cy"]), "", cli)
 
+    def test_kiro_compact_menu(self):
+        # issue #316: real Kiro 3.8.1 after `/compact` was typed: the cursor sits on the menu row under the prompt row
+        with open(os.path.join(ROOT, "test", "fixtures", "wake_screens.json")) as f:
+            v = json.load(f)["kiro_compact_menu"]
+        scr, cx, cy = v["screen"], v["cx"], v["cy"]
+        st, why = mesh.input_state(scr, cx, cy)
+        print("RESULT kiro-menu input_state: %s %r" % (st, why))
+        self.assertEqual(st, "busy")  # the issue's refusal: not an empty prompt, so nothing new is typed into it
+        self.assertTrue(mesh.slash_menu(scr, cy, "/compact"))
+        print("RESULT kiro-menu slash_menu(/compact): True")
+        # controls: another command, a prefix, plain text, and the cursor on another row never read as our menu
+        for w in ("/compac", "/clear", "compact", ""):
+            self.assertFalse(mesh.slash_menu(scr, cy, w), w)
+        self.assertFalse(mesh.slash_menu(scr, cy - 1, "/compact"))
+        self.assertFalse(mesh.slash_menu(scr, cy + 1, "/compact"))
+        # the prompt row holding more than the command (a human's text after it) is not our menu
+        rows = scr.split("\n")
+        rows[cy - 1] = rows[cy - 1].replace("/compact", "/compact now please")
+        self.assertFalse(mesh.slash_menu("\n".join(rows), cy, "/compact"))
+        # Kiro's trust-all confirmation (a dialog with a glyph row, no slash command) is not a menu either
+        trust = "Warning: trust all tools\n❯ No, exit\n  Yes, I accept\nesc to cancel · ↵ to select\n"
+        self.assertFalse(mesh.slash_menu(trust, 2, "/compact"))
+        # the empty and typed kiro screens are not menus
+        with open(os.path.join(ROOT, "test", "fixtures", "wake_screens.json")) as f:
+            screens = json.load(f)
+        for k in ("kiro_empty", "kiro_typed", "claude_empty", "agy_empty"):
+            self.assertFalse(mesh.slash_menu(screens[k]["screen"], screens[k]["cy"], "/compact"), k)
+
     def test_claude_install_dialogs_are_named(self):
         # issue #69: built from the Claude Code 2.1.332 bundle's dialog strings; the cursor sits on the option list
         lsp = ("LSP plugin recommendation\n Plugin: clangd-lsp\n Install this LSP plugin?\n"
