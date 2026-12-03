@@ -780,7 +780,7 @@ def cmd_join(argv):
     ap.add_argument("--name", required=True, help="this fleet's name ([a-z0-9][a-z0-9-]{0,31})")
     ap.add_argument("--endpoint", required=True, help="the relay URL the relay admin gave you")
     ap.add_argument("--peer", action="append", default=[], metavar="FLEET=PUB[:LANE,LANE]",
-                    help="a peer fleet and its public key (and the local lanes it may reach; default the desks)")
+                    help="a peer fleet and its public key (and the local lanes it may reach; default every desk plus every roster lane)")
     ap.add_argument("--admin-token-file", help="the relay admin token file, if you are the admin: admit right away")
     ap.add_argument("--no-tools", action="store_true", help="do not check or install cloudflared and wrangler")
     ap.add_argument("--cloudflare", action="store_true",
@@ -874,7 +874,7 @@ COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls
 USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
          "[--no-tools] [--start] | init --name N --endpoint URL | start [--wait S] [--bound 12h] | ls | status | stop | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] | "
-         "revoke NAME --admin-token-file F | pub | check\n")
+         "revoke NAME --admin-token-file F | send PEER|NAME@PEER TEXT|- [--from NAME] | pub | check\n")
 
 
 def main(argv=None):

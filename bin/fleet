@@ -66,7 +66,7 @@
 #   fleet side start|end|ls|show|adopt-ach ...          side runs: a lane's child runs outside tmux (lib/fleet_side.py)
 #   fleet feed start URL --token-file PATH [...]|ls|stop N|status N
 #                                                       follow a remote call transcript into a local file for fleet listen (lib/fleet_feed.py)
-#   fleet relay init|start [--wait S] [--bound 12h]|ls|status|stop|admit|revoke|pub|check
+#   fleet relay init|start [--wait S] [--bound 12h]|ls|status|stop|admit|revoke|send PEER|NAME@PEER TEXT|pub|check
 #                                                       the relay agent that carries NAME@FLEET messages to other fleets (lib/fleet_relay_agent.py)
 #   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--yes] [--dry-run] [FILE|-]
 #                                                       a standing loop lane per PR (issue #115): registers the loop and launches

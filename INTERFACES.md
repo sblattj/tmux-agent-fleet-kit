@@ -1786,10 +1786,20 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   an unknown fleet or no relay.json is a ValueError (`refused: ...; nothing was written`), never a local delivery. The
   sender must be a local lane (no `@`, no side-run `/`). A bare NAME never loads the relay code or relay.json.
   Result: `relayed NAME@FLEET (id <32 hex>, seq N), ack pending`, never `delivered`.
+- **Default door** (#340). `fleet relay send PEER|NAME@PEER TEXT|- [--from NAME]` (`fleet_relay.send_to_peer`): a bare
+  PEER (a fleet name, no lane) goes to `ROUTE@PEER`; the sender fills in `ROUTE` as `to_lane`, so a receiver from
+  before #340 takes it too. The receiver delivers a `ROUTE` message to its own ROUTE desk (`$FLEET_ROUTE`, else
+  ROUTE). `NAME@PEER` goes to that lane, never to the door. `TEXT -` reads stdin; the sender is `--from`, else
+  `$FLEET_NAME`, else ROUTE (acks land in that lane's inbox). `peer_send` keeps its grammar: a bare NAME there is
+  always a local lane.
 - **relay.json** (`$FLEET_STATE/relay.json`):
   `{"self":{"name":"alpha","key_file":PATH},"relay":{"kind":"http","endpoint":URL,"token_file":PATH},
   "peers":{"bravo":{"pub":"<base64 X25519 public key>","allow":["ROUTE","DECIDE"]}}}`. One relay per fleet. `allow`
-  lists the local lanes that peer may reach; default: the kit desks (`fleet_roles.DESKS`). The key file holds this
+  lists the local lanes that peer may reach, exactly. With no `allow` key the default is every desk
+  (`fleet_roles.DESKS`, AUTH and OUTBOX included, plus `$FLEET_ROUTE` and `$FLEET_DECIDE`) plus every lane on the
+  roster, read when each message arrives (`fleet_relay.allowed`; the agent loads relay.json once, so a lane launched
+  later counts); a roster read error falls back to the desks only. An explicit `allow` without ROUTE refuses the
+  default door with a `refused` ack (#340). The key file holds this
   fleet's X25519 private key (base64 of 32 bytes); the token file holds its relay bearer token. Both: one line, a
   regular file you own, mode 0600, read by path only; never on argv, in env, in logs, in an inbox or in `fleet side ls`.
   `python3 lib/fleet_relay.py check` validates the config and key; `pub` prints this fleet's public key for the peer.

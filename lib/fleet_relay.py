@@ -120,13 +120,62 @@ def _b64_32(value, what):
         raise RelayError("%s must be base64 of 32 bytes" % what)
 
 
-def default_allow():
-    """The kit desks: the default allowlist of local lanes a peer fleet may reach."""
+DOOR = "ROUTE"  # the lane a message to a peer fleet reaches when no lane is named (issue #340)
+
+
+def _desk_names():
     try:
         import fleet_roles
-        return list(fleet_roles.DESKS)
+        names = list(fleet_roles.DESKS)
     except Exception:  # never let a roles problem widen the allowlist
-        return [mesh.orch_name(), mesh.desk_name()]
+        names = []
+    for n in (mesh.orch_name(), mesh.desk_name()):
+        if n not in names:
+            names.append(n)
+    return names
+
+
+def _live_default():
+    """Every desk plus every lane on the roster right now. A roster read error falls back to the desks only."""
+    names = _desk_names()
+    try:
+        roster = mesh.load_roster()
+        lanes = [n for n in roster if isinstance(n, str)] if isinstance(roster, dict) else []
+    except Exception:
+        lanes = []
+    return names + [n for n in lanes if n not in names]
+
+
+class DefaultAllow(list):
+    """The allowlist of a peer with no `allow` key (issue #340): every desk plus every roster lane, read each time a
+    name is checked, since the relay agent loads relay.json once at start and a lane launched later must count.
+    `lane in allow` and iteration see the live list; an explicit `allow` stays a plain list and narrows it."""
+
+    def __init__(self):
+        list.__init__(self, _desk_names())
+
+    def __contains__(self, lane):
+        return lane in _live_default()
+
+    def __iter__(self):
+        return iter(_live_default())
+
+    def __len__(self):
+        return len(_live_default())
+
+    def __repr__(self):
+        return "DefaultAllow(%r)" % _live_default()
+
+
+def default_allow():
+    """The default allowlist of local lanes a peer fleet may reach: every desk plus every roster lane (live)."""
+    return DefaultAllow()
+
+
+def allowed(cfg, fleet, lane):
+    """True when peer `fleet` may reach local `lane`."""
+    peer = cfg["peers"].get(fleet)
+    return bool(peer) and lane in peer["allow"]
 
 
 def load_config(path=None):
@@ -157,12 +206,16 @@ def load_config(path=None):
             raise RelayError("relay.json peers: bad fleet name %r" % fleet)
         if not isinstance(p, dict):
             raise RelayError("relay.json peers.%s must be an object" % fleet)
-        allow = p.get("allow", default_allow())
-        if not isinstance(allow, list) or not all(isinstance(a, str) for a in allow):
-            raise RelayError("relay.json peers.%s.allow must be a list of lane names" % fleet)
-        for a in allow:
-            mesh._check_name(a)
-        peers[fleet] = {"pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": list(allow)}
+        if "allow" in p:
+            allow = p["allow"]
+            if not isinstance(allow, list) or not all(isinstance(a, str) for a in allow):
+                raise RelayError("relay.json peers.%s.allow must be a list of lane names" % fleet)
+            for a in allow:
+                mesh._check_name(a)
+            allow = list(allow)
+        else:
+            allow = default_allow()
+        peers[fleet] = {"pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": allow}
     return {"self": {"name": name, "key_file": me["key_file"]},
             "relay": {"kind": relay["kind"], "endpoint": relay.get("endpoint"), "token_file": relay.get("token_file")},
             "peers": peers}
@@ -258,6 +311,18 @@ def send(frm, to, text):
     return "relayed %s@%s (id %s, seq %d), ack pending" % (lane, fleet, item["id"], seq)
 
 
+def send_to_peer(frm, target, text):
+    """`fleet relay send TARGET TEXT`: TARGET is PEER (no lane named: that fleet's ROUTE, the default door) or
+    NAME@PEER. The sender fills in ROUTE, so a receiver from before #340 still takes it."""
+    if not isinstance(target, str) or not target:
+        raise ValueError("refused: a target is required (PEER or NAME@PEER); nothing was written")
+    if "@" not in target:
+        if not FLEET_NAME.match(target):
+            raise ValueError("invalid fleet name %r: use PEER or NAME@PEER" % (target,))
+        target = "%s@%s" % (DOOR, target)
+    return send(frm, target, text)
+
+
 def seal(cfg, item, key=None):
     """The wire body for one outbox item: header {v,id,from,to,ts} in the clear, everything else sealed."""
     peer = cfg["peers"].get(item.get("to"))
@@ -314,12 +379,13 @@ def _gap_bound():
 def _process(cfg, fleet, msg_id, inner):
     """Deliver one in-order message (or refuse it), record it as seen, then ack it. Caller holds the peer lock."""
     lane, from_lane, text = inner["to_lane"], inner["from_lane"], inner["text"]
-    if lane not in cfg["peers"][fleet]["allow"]:
+    if not allowed(cfg, fleet, lane):
         status, detail = "refused", "%s is not on fleet %s's allowlist for fleet %s" % (lane, cfg["self"]["name"],
                                                                                      fleet)
         mesh.log("relay: refused %s from %s@%s to %s: not on the allowlist" % (msg_id, from_lane, fleet, lane))
     else:
-        res = mesh.deliver("%s@%s" % (from_lane, fleet), lane, text)
+        to = mesh.orch_name() if lane == DOOR else lane  # the door reaches this fleet's own ROUTE desk name
+        res = mesh.deliver("%s@%s" % (from_lane, fleet), to, text)
         status = "queued" if res.startswith("queued") else "delivered"
         detail = res
         mesh.log("relay: %s %s from %s@%s to %s" % (status, msg_id, from_lane, fleet, lane))
@@ -540,6 +606,21 @@ def keygen():
     return fleet_seal.b64_encode(priv), public_key(priv)
 
 
+def _send_main(argv):
+    """fleet relay send PEER|NAME@PEER TEXT|- [--from NAME]: TEXT - reads stdin. The sender is --from, else
+    $FLEET_NAME, else this fleet's ROUTE desk; acks land in that lane's inbox."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="fleet relay send")
+    ap.add_argument("target", help="PEER (its ROUTE desk) or NAME@PEER")
+    ap.add_argument("text", help="the message, or - to read it from stdin")
+    ap.add_argument("--from", dest="frm", help="sending lane (default $FLEET_NAME, else ROUTE)")
+    a = ap.parse_args(argv)
+    text = sys.stdin.read() if a.text == "-" else a.text
+    frm = a.frm or os.environ.get("FLEET_NAME") or mesh.orch_name()
+    print(send_to_peer(frm, a.target, text))
+    return 0
+
+
 def main(argv):
     if argv[:1] == ["pub"]:  # print this fleet's public key from relay.json, for the peer's config
         print(public_key(relay_key(load_config())))
@@ -549,7 +630,9 @@ def main(argv):
         relay_key(cfg)
         print("relay.json OK: fleet %s, peers %s" % (cfg["self"]["name"], ", ".join(cfg["peers"]) or "none"))
         return 0
-    sys.stderr.write("usage: fleet_relay.py pub | check\n")
+    if argv[:1] == ["send"]:
+        return _send_main(argv[1:])
+    sys.stderr.write("usage: fleet_relay.py pub | check | send PEER|NAME@PEER TEXT|- [--from NAME]\n")
     return 2
 
 
