@@ -7,7 +7,7 @@
 #   2. holder A takes the stale lock over first and holds it (until the test releases it)
 #   3. B renames roster.lock.d/pid to its claim: that is A's live pid now, not the dead one
 #   4. B freezes (SIGSTOP) before it puts A's pid back, so the held lock has no pid file
-#   5. a bash waiter and a Python waiter start and wait well past the 5 s pid-less grace
+#   5. a bash waiter and a Python waiter start and wait well past the pid-less grace (1 s here via FLEET_ROSTER_LOCK_NOPID_SECS; default 5 s)
 # Every holder takes a sentinel dir while it holds; a second holder finds it taken and logs OVERLAP.
 # B is a bash writer (a PATH shim on mv does the rename, then stops its caller) or a Python writer (a test-side driver
 # wraps os.rename the same way; nothing in lib/ knows about it). The control freezes B on the dead owner's own pid
@@ -88,7 +88,7 @@ t "guard control: dead mode skips a pid that is alive (reused, not ours)" test -
 t "guard control: ... which reads dirty outside dead mode" test -n "$(PIDS=$$ footprint "$F")"
 
 export STATE=$T/state P=$T/probe ROOT
-export FLEET_STATE=$STATE FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=30
+export FLEET_STATE=$STATE FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=30 FLEET_ROSTER_LOCK_NOPID_SECS=1
 for v in "$FLEET_STATE" "$STATE"; do # the writers lock in $STATE (holder.sh, holder.py); lib/ falls back to FLEET_STATE
   case $v in "$T"/*) ;; *) echo "FAIL the writers' state dir is not under the temp dir"; exit 1 ;; esac
 done
@@ -226,8 +226,8 @@ round() { # label taker-lang(sh|py) mode(live|dead) -> PASS/FAIL lines
   fi
   start W sh 3; w=$LAST
   start PW py 3; pw=$LAST
-  # the waiters' pid-less grace is 5 s: give them 7 (or stop at the first overlap), then release A and resume B
-  wait_for 70 grep -q '^OVERLAP' "$P/log"
+  # the waiters' pid-less grace is 1 s here: give them 3 (or stop at the first overlap), then release A and resume B
+  wait_for 30 grep -q '^OVERLAP' "$P/log"
   : > "$P/release.A"
   kill -CONT "$b" 2>/dev/null
   t "$label: every writer got the lock in the end" wait_for 200 all_done $names

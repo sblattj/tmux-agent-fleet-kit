@@ -155,8 +155,8 @@ t "dead mkdir holder: it says it took a stale lock over" bash -c 'printf "%s" "$
 t "dead mkdir holder: the row is gone" jq -e 'has("SEED") | not' "$FLEET_STATE/roster.json"
 t "dead mkdir holder: no lock left behind" test ! -e "$FLEET_STATE/roster.lock.d"
 seed; mkdir "$FLEET_STATE/roster.lock.d"  # a holder that died between mkdir and writing its pid
-out=$(FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=10 "$FLEET" forget SEED 2>&1); rc=$?
-t "pid-less mkdir lock: taken over after its 5 s grace" test "$rc" = 0
+out=$(FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=10 FLEET_ROSTER_LOCK_NOPID_SECS=1 "$FLEET" forget SEED 2>&1); rc=$?
+t "pid-less mkdir lock: taken over after its grace (1 s here, FLEET_ROSTER_LOCK_NOPID_SECS)" test "$rc" = 0
 t "pid-less mkdir lock: the row is gone" jq -e 'has("SEED") | not' "$FLEET_STATE/roster.json"
 
 # ---- 4. flock: a held lock makes bash and Python writers fail within their bound and write nothing

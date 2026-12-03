@@ -20,7 +20,7 @@ export FLEET_CLAUDE_BIN=$HERE/stubs/claude
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
 export FLEET_CLAUDE_HOME=$T/claude-home
-export FLEET_PROOF_TIMEOUT=3
+export FLEET_PROOF_TIMEOUT=1  # every "already live" verdict comes before the pane exists; the proof wait after it is dead time
 B=$T/other; BSOCK=fleetlcb-$$
 mkdir -p "$FLEET_STATE/launch" "$B/launch" "$T/xdg/fleet" "$FLEET_CLAUDE_HOME/sessions" "$T/bin"
 LOOSE=()

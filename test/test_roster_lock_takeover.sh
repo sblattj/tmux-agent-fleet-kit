@@ -33,7 +33,8 @@ ctl=$(FAILS=0; t "inner" false; echo "inner_fails=$FAILS")
 t "control: a failing check prints FAIL and counts it" bash -c \
   'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
 
-ROUNDS=${ROSTER_TAKEOVER_ROUNDS:-12}  # unforced dead-pid rounds; pid-less rounds wait out a 5 s grace, so fewer
+ROUNDS=${ROSTER_TAKEOVER_ROUNDS:-12}  # unforced dead-pid rounds; pid-less rounds wait out the grace, so fewer
+export FLEET_ROSTER_LOCK_NOPID_SECS=1  # the pid-less grace (default 5 s): every writer still waits it out together
 export STATE=$T/state P=$T/probe
 export FLEET_STATE=$STATE  # lib/fleet_roster.py reads FLEET_STATE; never let a writer reach a real fleet's roster
 case $FLEET_STATE in "$T"/*) ;; *) echo "FAIL FLEET_STATE is not under the temp dir"; exit 1 ;; esac
