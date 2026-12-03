@@ -195,15 +195,33 @@ class TestCase1Main(RelayBase):
         self.assertRegex(self.acks(self.a, "alice")[0], r" queued DECIDE@bravo: ")
 
     def test_relay_sees_ciphertext_only(self):
-        self.send(self.a, "alice", "cx@bravo", "the secret plan")
+        # #306: a bare "cx" matched the base64 by chance in about 3% of runs. Every needle here is long and random
+        # (no chance match) or holds a '"', which never occurs inside an encoded string value.
+        tag = os.urandom(12).hex()
+        snd, rcv, marker = "snd-" + tag, "rcv-" + tag, "plan-" + os.urandom(24).hex()
+        for fleet, lane in ((self.a, snd), (self.b, rcv)):
+            fleet.roster[lane] = dict(fleet.roster["alice"], name=lane)
+            fleet.write_roster()
+        self.a.configure({"bravo": {"pub": self.b.pub(), "allow": [rcv]}})
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": [rcv]}})
+        text = "the secret " + marker
+        self.send(self.a, snd, "%s@bravo" % rcv, text)
+        keys = ("seq", "from_lane", "to_lane", "text")
+        needles = (marker, "the secret", snd, rcv, tag) + tuple('"%s"' % k for k in keys)
+        with self.at(self.a):
+            queued = json.dumps(relay.read_items()[0][1])
+        for plain in needles:
+            self.assertIn(plain, queued, "control: the plaintext item holds %r" % plain)
         self.pump(self.a)
         self.assertEqual(len(self.relay.sent), 1)
         body = self.relay.sent[0]
         self.assertEqual(sorted(body), ["ct", "eph", "from", "id", "nonce", "to", "ts", "v"])
         blob = json.dumps(body)
-        for plain in ("secret plan", "alice", "cx", "seq"):
+        for plain in needles + tuple('\\"%s\\"' % k for k in keys):  # and the escaped form, as in a nested dump
             self.assertNotIn(plain, blob)
-        self.assertNotIn(b"secret plan", base64.b64decode(body["ct"]))
+        self.assertNotIn(marker.encode(), base64.b64decode(body["ct"]))
+        self.pump(self.b)
+        self.assertEqual(self.texts(self.b, rcv), [text], "control: the sealed item still reaches the lane")
 
 
 class TestCase2ExactlyOnce(RelayBase):
