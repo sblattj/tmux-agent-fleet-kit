@@ -706,10 +706,21 @@ class TestHumanStarted(AuthCase):
                               capture_output=True, text=True, timeout=30, check=True).stdout.strip()
 
     def shutdown(self):
-        if self.client:
-            os.kill(self.client[0], signal.SIGKILL)
-            os.waitpid(self.client[0], 0)
-        subprocess.run(["tmux", "-L", self.sock, "kill-server"], capture_output=True)
+        try:
+            if self.client:
+                pid, fd = self.client
+                self.client = None
+                os.kill(pid, signal.SIGKILL)
+                # A killed client can sit in exit (ps state E) while its pty output waits to drain: a blocking
+                # waitpid with the master still open hung a run for minutes. Close the master, then reap with a bound.
+                os.close(fd)
+                end = time.time() + 15
+                while os.waitpid(pid, os.WNOHANG)[0] == 0:
+                    if time.time() > end:
+                        raise AssertionError("tmux client %d not reaped 15 s after SIGKILL" % pid)
+                    time.sleep(0.05)
+        finally:
+            subprocess.run(["tmux", "-L", self.sock, "kill-server"], capture_output=True)
 
     def wait(self, cond):
         end = time.time() + 30
