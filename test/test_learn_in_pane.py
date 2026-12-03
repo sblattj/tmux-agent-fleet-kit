@@ -44,7 +44,7 @@ class Base(unittest.TestCase):
         self.state = os.path.join(self.tmp, "state")
         os.makedirs(os.path.join(self.state, "learn"))
         with open(os.path.join(self.state, "learn", "learn.json"), "w") as f:
-            json.dump({"scheduler": "fixed"}, f)
+            json.dump({"scheduler": "fixed", "cardLevel": "detail"}, f)
         self._env = {k: os.environ.get(k) for k in ("FLEET_STATE", "FLEET_ROLE", "FLEET_LEARN_NOW", "FLEET_NAME")}
         os.environ["FLEET_STATE"] = self.state
         os.environ.pop("FLEET_ROLE", None)
@@ -229,11 +229,11 @@ class Cards(Base):
 
     def test_live_source_cards_are_retired(self):
         with open(os.path.join(self.state, "learn", "learn.json"), "w") as f:
-            json.dump({"scheduler": "fixed", "cardFormats": ["recall", "source", "choice"]}, f)
+            json.dump({"scheduler": "fixed", "cardFormats": ["recall", "source", "choice"], "cardLevel": "detail"}, f)
         l1 = self.add(Q1)
         self.assertIn("source", {c["format"] for c in fl._cards() if c["lid"] == l1 and not c.get("retired")})
         with open(os.path.join(self.state, "learn", "learn.json"), "w") as f:
-            json.dump({"scheduler": "fixed"}, f)
+            json.dump({"scheduler": "fixed", "cardLevel": "detail"}, f)
         fl.make_cards()
         self.assertNotIn("source", {c["format"] for c in fl._cards() if c["lid"] == l1 and not c.get("retired")})
 

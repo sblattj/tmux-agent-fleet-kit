@@ -292,6 +292,13 @@ The launcher warns once and launches without the role when the Codex profile, Op
   quote>"` sets it: the recall answer and a kit-graded `short` card. Without one, the recall answer is the quote's
   first clause. The default formats are `recall`, `short` and `choice`; `source` (paste the line) is opt-in through
   `learn.json` `cardFormats`, and live cards in a format no longer configured are retired.
+- One card per piece of work. Rows that belong to the same work item (a lane's done lines, decisions and ROUTE note,
+  the PR or issue it closed, the release that shipped it, a doc) join into one outcome card, "What did "Retry uploads
+  with jitter" deliver?", answered from the item's own rows: what it delivered, plus what was decided. An item with
+  only decisions so far waits. These are what the quiz serves by default, with the manual stack; the per-row cards
+  are still made and kept with their schedules, and `learn.json` `"cardLevel": "detail"` serves them again (`"both"`
+  serves everything). `fleet learn outcomes` lists the outcome cards (`--all` adds unfinished items). An optional
+  `learn.json` `outcomeSummary` command can write the answer instead; a line no member row's quote backs is dropped.
 - Two card stacks. `auto` is what sync and the sources make; `manual` is the cards the human asked for:
   `fleet learn add ... --manual`, or `fleet learn stack L3-L9 --manual` for rows already in the ledger
   (`fleet learn stack` lists the stack, `--auto` moves rows back). Manual cards are served ahead of every auto card,

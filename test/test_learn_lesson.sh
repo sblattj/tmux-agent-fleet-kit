@@ -21,7 +21,7 @@ rc_is() { if [ "$2" -eq "$3" ]; then pass "$1"; else fail "$1 (rc=$2, want $3)";
 nlines() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
 # st STATE [now] -- args: run fleet-learn on a pinned fixed scheduler and clock, with the pre-#275 card formats
 # (source cards) and first due (0 h) this file was written for
-st() { local s=$1; shift; mkdir -p "$s/learn"; [ -e "$s/learn/learn.json" ] || printf '%s\n' '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0}' > "$s/learn/learn.json"
+st() { local s=$1; shift; mkdir -p "$s/learn"; [ -e "$s/learn/learn.json" ] || printf '%s\n' '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0,"cardLevel":"detail"}' > "$s/learn/learn.json"
   FLEET_STATE=$s FLEET_LEARN_NOW=${NOW:-$T0} "$FL" "$@"; }
 
 case $tmp in "${TMPDIR:-/tmp}"*|/tmp/*|/private/*|/var/*) ;; *) echo "FAIL refusing to run outside a temp dir"; exit 1 ;; esac
@@ -171,11 +171,11 @@ cat > "$tmp/sel.sh" <<'EOF'
 cat >/dev/null; echo L99; echo L3
 EOF
 chmod +x "$tmp/sel.sh"
-printf '{"scheduler":"fixed","brief":{"selector":"%s","timeoutSec":5}}\n' "$tmp/sel.sh" > "$S/learn/learn.json"
+printf '{"scheduler":"fixed","cardLevel":"detail","brief":{"selector":"%s","timeoutSec":5}}\n' "$tmp/sel.sh" > "$S/learn/learn.json"
 out=$(st "$S" brief --for acme/widget --json 2>&1)
 printf '%s' "$out" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert [c["lid"] for c in d["context"]]==["L3"], d' \
   && pass "a selector picks the rows (an unknown lid is dropped)" || fail "a selector picks the rows (got $out)"
-printf '{"scheduler":"fixed","brief":{"selector":"exit 7","timeoutSec":5}}\n' > "$S/learn/learn.json"
+printf '{"scheduler":"fixed","cardLevel":"detail","brief":{"selector":"exit 7","timeoutSec":5}}\n' > "$S/learn/learn.json"
 out=$(st "$S" brief --for acme/widget 2>&1)
 has "a failing selector falls back and says so" "$out" "fallback used"
 has "  the fallback still shows X's rows" "$out" "cap upload retries at 3"

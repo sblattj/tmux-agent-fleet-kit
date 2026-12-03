@@ -77,7 +77,7 @@ class Base(unittest.TestCase):
         cfg = os.path.join(self.learn_dir(state), "learn.json")
         if not os.path.exists(cfg):
             with open(cfg, "w") as f:
-                json.dump({"cardFormats": ["recall", "source", "choice"], "firstDueHours": 0}, f)
+                json.dump({"cardFormats": ["recall", "source", "choice"], "firstDueHours": 0, "cardLevel": "detail"}, f)
 
     def fixture(self, state=None):
         self.pin_legacy(state)
@@ -447,7 +447,7 @@ class TestPageAndTuiSameState(Base):
         self.answer_all_in_tui(tui)
         a, b = self.end_state(page), self.end_state(tui)
         self.assertTrue(a["reviews"], "no reviews written")
-        self.assertEqual(len(a["reviews"]), len(self.cards(page)))
+        self.assertEqual(len(a["reviews"]), len([c for c in self.cards(page).values() if c["format"] != "outcome"]))
         self.assertEqual(a, b)
         # control: the TUI with one different answer must NOT match (the comparison can fail)
         self.answer_all_in_tui(tui_wrong, wrong_cid=choice["cid"])

@@ -238,7 +238,7 @@ function renderQuiz(list, boxId, after) {
       el("span", { class: "l", text: "abcd"[i] }), el("span", { text: o })));
     btns.forEach((b, i) => b.addEventListener("click", () => send({ answer: "abcd"[i] }, btns)));
     btns.forEach(b => card.appendChild(b));
-  } else if (c.format === "recall") {
+  } else if (c.format === "recall" || c.format === "outcome") {
     const inp = el("input", { placeholder: "answer from memory, then reveal" });
     const rev = el("button", { text: "Reveal" });
     card.appendChild(el("div", { class: "row" }, inp, rev));

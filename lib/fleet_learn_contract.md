@@ -36,9 +36,14 @@ $FLEET_STATE/learn/
                   takes the oldest id registered for its key that nothing current uses, else max(every id ever
                   issued) + 1, so a number is never reused. Kept by rebuild, which first seeds it from the old ledger
                   and cards: every surviving row keeps its lid and card its cid (issue #252)
+  outcomes.jsonl  append-only results of the optional learn.json outcomeSummary command {key, members, answer, cited,
+                  dropped, at} (key = the work item's key, members = a hash of its rows' skeys, cited = the skeys of
+                  the rows whose quotes back the kept lines, dropped = lines no member quote backs); kept by rebuild,
+                  so a summary is asked for once per item and member set (issue #303)
   cursors.json    sync cursors {"watch-events": <lines read>, "goals": {lane: "achieved"}}; decisions-log.jsonl is
                   re-read whole each sync (small; idempotent by source ref, so the latest answer per id wins)
-  learn.json      optional config {"scheduler": "fsrs"|"fixed" (default fsrs), "cardFormats": [...], "firstDueHours": 24, "learn": {"minScore": 1}, "fsrs": {...}}
+  learn.json      optional config {"scheduler": "fsrs"|"fixed" (default fsrs), "cardFormats": [...], "firstDueHours": 24, "learn": {"minScore": 1}, "fsrs": {...},
+                  "cardLevel": "outcome"|"detail"|"both" (default outcome, #303), "outcomeSummary": {"run": CMD, ...}}
   turns.jsonl     prompts LEARN's Claude session received (#275), from the roles/learn.claude.json UserPromptSubmit hook
                   (lib/fleet_learn_turns.py): {"at", "session", "text", "human": bool, "why"}
   export/         default target of export(): one markdown file per topic
@@ -125,6 +130,28 @@ when an autoPrompt command wrote the question, `genPrompt`.
 `sched` keys. Shared: `due`, `reps`, `lapses`, `lastReview` (ISO or null). Phase 3 fixed intervals own
 `fixedStep` (index into 1/3/7/21 d). FSRS (phase 5) owns `state` (`learning|review|relearning`), `step` (its
 learning step), `stability`, `difficulty`. Each scheduler leaves the other's keys untouched.
+
+Outcome cards (#303): one card of format `outcome` per finished work item, made by `make_cards` whatever
+`cardFormats` says. Confirmed, teachable auto rows join into items: a worker lane (route-done, goal and decisions-log
+rows; a desk or the human is never an item; a route-done ref `lane@time` keys by the lane), a PR or issue
+(`owner/repo#N` watch itemRef), a release (`owner/repo@vX.Y.Z`), a doc path, else the row alone. A row naming a full
+`owner/repo#N` joins that item, a release naming `#N` joins its repo's `#N`, and a version exactly one lane names
+joins that lane. An item is finished once it has a `done`, `closed`, `change` or `doc` row; one with only decisions
+gets no card yet. Card: `prompt` "What did "<title>" deliver?" (the newest finishing row's title that is not a
+question, else the item's ref, doc path or lane), `answer` the lead row's short fact (a lane's goal done line first,
+then a release, doc, ROUTE note, PR or issue event) plus "Decided: " and the newest decision (#253 pick), `lid` the
+lead row, `lids` every member, `keys` every item key the item holds, `skey` "outcome:<key>", `summary` rows|command,
+`grounding.rows` the cited rows. The cid stays through rebuilds and merges (registry under any key alias; a review
+resolves through `keys`), and a retired outcome card is revived for its item. Dropping or superseding a member
+retires the card until the next make_cards refreshes it. An outcome card is self-rated like recall, due once every
+cited row was seen (plus `firstDueHours`), in focus when any member is, and one pass counts toward every member's
+proof. learn.json `cardLevel`: `outcome` (default) serves outcome cards and the manual stack, `detail` the row
+cards, `both` everything. Row cards are never retired by this: they keep their cids, schedules and reviews, so
+`detail` brings back the old deck as it was. Optional `outcomeSummary` {"run": CMD, "timeoutSec": 20, "max": 10,
+"maxTokens": 200, "allowRewording": false} runs CMD (bounded, outside the lock) for items with no kept summary:
+stdin {"item", "rows": [{"id": "R1", "kind", "quote"}], "maxTokens"}, stdout up to 2 lines "R<n>: sentence" (with
+allowRewording "R<n>: sentence | quote: X"), each kept only when ground() backs it with row R<n>'s quote; the rest are
+dropped and counted (`dropped` on the card).
 
 Switching schedulers (fixed -> FSRS): no bulk migration. A card whose `sched` has no `stability` is treated by
 the FSRS scheduler as a new card on its next review (first rating seeds stability and difficulty); its current
@@ -231,6 +258,11 @@ sync(now=None) -> dict          # decisions-log.jsonl (absent log = no-op), watc
 make_cards(now=None, formats=None) -> list   # new cards for rows without them; formats default to learn.json
                                 # "cardFormats", else recall/short/choice (#275). explain (answer = row what) and apply
                                 # (answer = row why) are made only when asked for and only if the row has that field
+                                # then one outcome card per finished work item (#303, any formats)
+card_level() -> "outcome"|"detail"|"both"   # learn.json cardLevel (#303); served(card) says if due() serves it
+work_items(rows) -> list        # [{key, keys, rows}] the work items of these rows (#303 joins)
+item_key(row) -> str            # lane:|note:|item:|doc:|row: key of one row before joins
+outcome_items(now=None) -> list # [{key, keys, lids, finished, cid, prompt, answer}] (`fleet learn outcomes --all --json`)
 reviews(lid=None) -> list       # reviews.jsonl rows, oldest first (score history for the phase 7 page)
 due(now=None, topic=None, tags=None, lids=None, cids=None, include_not_due=False) -> list   # cards due (focused)
 review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail=None, latencyMs=None, human_words=None) -> dict

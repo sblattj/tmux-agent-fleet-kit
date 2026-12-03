@@ -74,8 +74,9 @@ class Tmp(unittest.TestCase):
         self.state = os.path.join(self.tmp, "state")
         os.makedirs(os.path.join(self.state, "learn"))
         with open(os.path.join(self.state, "learn", "learn.json"), "w") as f:
-            # the pre-#275 card formats (source cards) and first due (0 h) these tests were written for
-            json.dump({"scheduler": "fixed", "cardFormats": ["recall", "source", "choice"], "firstDueHours": 0}, f)
+            # the pre-#275 card formats (source cards), first due (0 h) and pre-#303 row cards these tests were written for
+            json.dump({"scheduler": "fixed", "cardFormats": ["recall", "source", "choice"], "firstDueHours": 0,
+                       "cardLevel": "detail"}, f)
         self._env = {k: os.environ.get(k) for k in ("FLEET_STATE", "FLEET_ROLE", "FLEET_LEARN_NOW", "LINEAR_KEY")}
         os.environ["FLEET_STATE"] = self.state
         os.environ.pop("FLEET_ROLE", None)

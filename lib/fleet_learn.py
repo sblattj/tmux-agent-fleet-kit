@@ -56,6 +56,13 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
                                                    human's results and the kept files (adds, sourced, edits,
                                                    manual, drops) and ids.jsonl: every surviving row keeps its lid
                                                    and card its cid, new ones never reuse a number (#252)
+  fleet learn outcomes [--all] [--json]           the outcome cards (issue #303): one per finished work item,
+                                                   rows joined by lane, PR or issue ref, or release; --all adds
+                                                   the items not finished yet (only decisions so far).
+                                                   learn.json cardLevel outcome (default) serves these and the
+                                                   manual stack; detail serves the row cards (kept, schedules
+                                                   intact); both serves all. outcomeSummary {"run": CMD} writes
+                                                   the summary (lines a member row's quote can't back are dropped)
   fleet learn ids [--reserve L<n> C<n> ...] [--json]   the id registry; --reserve raises the high-water mark past
                                                    ids an older ledger issued (LEARN or the human)
   fleet learn reattach-review --cid C --at TS (--skey KEY | --unrecoverable --reason R)   give a review written
@@ -579,8 +586,10 @@ def _retire_cards(lid):
     cs = _cards()
     hit = False
     for c in cs:
-        if c.get("lid") == lid and not c.get("retired"):
-            c["retired"] = True
+        if c.get("retired"):
+            continue
+        if c.get("lid") == lid or (c.get("format") == OUTCOME and lid in (c.get("lids") or ())):
+            c["retired"] = True  # an outcome card is never served with a gone row; make_cards revives it (#303)
             hit = True
     if hit:
         _save_cards(cs)
@@ -1946,11 +1955,16 @@ def make_cards(now=None, formats=None):
     its `why`. Heard rows get no cards: they are never taught as decided. Distractors are other live rows' quotes
     on the same topic. Live cards are refreshed in place (cid and schedule kept): the prompt follows card_prompt(),
     a choice card whose distractors left the topic is redrawn or retired, and a row that is not teachable
-    (plumbing, answerless) has its cards retired."""
+    (plumbing, answerless) has its cards retired. Then one outcome card per finished work item (issue #303,
+    _outcome_cards), made whatever the formats; the row cards stay, served only at cardLevel detail or both."""
     now = _now(now)
     keep = set(_formats(None)) | set(_formats(formats))  # explicit formats add to the configured ones, never retire
     formats = _formats(formats)
     gen = _auto_prompts(items(), {c.get("lid") for c in _cards()})  # a bounded command, so outside the lock
+    if _outcome_summary_cfg() and not _OUTCOME_HOLD:  # issue #303: an opt-in bounded command too, so outside the lock
+        pre = [r for r in items() if r.get("status") == "confirmed" and stack_of(r) == "auto"
+               and teachable(r)[0] == "teach"]
+        _run_outcome_summaries(work_items(pre), now)
     with _Lock():
         cs = _cards()
         rows = items()
@@ -1966,8 +1980,8 @@ def make_cards(now=None, formats=None):
         calls = [None]  # decisions.jsonl rows, read once on the first picked option (#253)
         for c in cs:
             r = by_lid.get(c.get("lid"))
-            if c.get("retired") or r is None or r.get("status") != "confirmed":
-                continue
+            if c.get("retired") or c.get("format") == OUTCOME or r is None or r.get("status") != "confirmed":
+                continue  # outcome cards are refreshed by _outcome_cards below (issue #303)
             if not teach.get(r["lid"]) or c.get("format") not in keep:
                 c["retired"] = True
                 changed = True
@@ -2029,6 +2043,10 @@ def make_cards(now=None, formats=None):
                 if opts:
                     c["options"] = opts
                 new.append(c)
+        if not _OUTCOME_HOLD:
+            onew, ochanged = _outcome_cards(cs + new, rows, teach, calls, now)
+            new += onew
+            changed = changed or ochanged
         if new or changed:
             _save_cards(cs + new)
     refresh_entities()
@@ -2044,6 +2062,384 @@ def _card_prompt_for(fmt, r, gen=None):
     if fmt == "apply":
         return "Someone wants to go against this (%s). What do you tell them?" % q.rstrip("?")
     return q
+
+
+# ---------------------------------------------------------------- outcome cards (issue #303, Q456 b)
+# One card per finished work item, above the row cards. Rows join into an item when they share a worker lane
+# (route-done, goal, decisions-log asker; desks never form an item), a PR or issue ref, or a release; a row naming a
+# full owner/repo#N ref joins that item, a release naming #N joins its repo's #N, and a version that exactly one lane
+# names joins that lane. Row (detail) cards are still made and kept with their schedules and reviews, but due()
+# serves them only when learn.json cardLevel is "detail" or "both" (default "outcome"); manual-stack cards are
+# always served. An outcome card's skey is "outcome:<item key>"; `keys` lists every key its item holds, so a review
+# stays attached when items merge, and its cid is kept through rebuilds by the id registry.
+
+OUTCOME = "outcome"
+SELF_RATED = ("recall", OUTCOME)  # answered from memory, then self-rated (or graded by LEARN)
+CARD_LEVELS = ("outcome", "detail", "both")
+FINISHING_KINDS = ("done", "closed", "change", "doc")  # an item holding only decisions is not finished yet
+OUTCOME_PROMPT_MAX = 120
+OUTCOME_SUMMARY_TIMEOUT = 20
+OUTCOME_SUMMARY_MAX = 10
+OUTCOME_SUMMARY_LINES = 2
+_ITEM_LANE_TYPES = ("route-done", "goal", "decisions-log")
+_NOT_LANES = {"questions-desk", "stephen", "human", "manual"}
+_FULL_REF_RE = re.compile(r"\b([\w.-]+/[\w.-]+)#(\d+)\b")
+_BARE_NUM_RE = re.compile(r"(?<![\w&#/])#(\d{1,6})\b")
+_VER_RE = re.compile(r"(?<![\w.])v?(\d+\.\d+\.\d+)(?![.\d])")
+_ITEM_REF_RE = re.compile(r"^[\w.-]+/[\w.-]+(?:#\d+|@v?\d+\.\d+\.\d+\S*)$")
+_REPO_OF_ITEM_RE = re.compile(r"^item:([\w.-]+/[\w.-]+)[@#]")
+_RELEASE_ITEM_RE = re.compile(r"^item:[\w.-]+/[\w.-]+@v?(\d+\.\d+\.\d+)$")
+_CONVENTIONAL_RE = re.compile(r"^[a-z]+(?:\([^)]*\))?!?:\s+", re.I)
+
+
+def taught_by(c):
+    """The rows a card's lesson must have shown before it is due: its own row, or an outcome card's cited rows (the
+    ones its answer is made of), never a member row the answer does not use."""
+    if c.get("format") == OUTCOME:
+        return [g["lid"] for g in (c.get("grounding") or {}).get("rows") or []] or [c.get("lid")]
+    return [c.get("lid")]
+
+
+def card_level():
+    """learn.json cardLevel: "outcome" (default) serves outcome cards and the manual stack, "detail" the row cards
+    (the pre-#303 deck), "both" everything."""
+    cfg = _read_json("learn.json", {})
+    v = cfg.get("cardLevel") if isinstance(cfg, dict) else None
+    if v is None:
+        return "outcome"
+    if v not in CARD_LEVELS:
+        raise Refused("learn.json cardLevel %r (want %s)" % (v, "|".join(CARD_LEVELS)))
+    return v
+
+
+def served(c, level=None):
+    """A live card is served at this card level: manual-stack cards always; outcome cards unless "detail"; row
+    cards unless "outcome"."""
+    level = level or card_level()
+    if c.get("stack", "auto") == "manual":
+        return True
+    if c.get("format") == OUTCOME:
+        return level != "detail"
+    return level != "outcome"
+
+
+def item_lane(r):
+    """The worker lane (or ROUTE note slug) a row belongs to, or None. A desk or the human is never a work item."""
+    s = r.get("source") or {}
+    t, ref = str(s.get("type") or ""), str(s.get("ref") or "")
+    if t.startswith("route-"):
+        lane = ref.split("@")[0]
+    elif t == "goal":
+        lane = s.get("lane") or ref.split(":")[0]
+        if lane.endswith(".goal.json"):
+            lane = lane[:-len(".goal.json")]
+    elif t == "decisions-log":
+        lane = s.get("asker") or ""
+    else:
+        return None
+    lane = str(lane or "").strip()
+    if not lane or lane.upper() in DESKS or lane.lower() in _NOT_LANES:
+        return None
+    return lane
+
+
+def item_key(r):
+    """A row's own work-item key, before joins: lane:<lane>, note:<slug> (other ROUTE notes), item:<owner/repo#N or
+    owner/repo@vX.Y.Z>, doc:<path>, else row:<skey> (an item of its own)."""
+    s = r.get("source") or {}
+    t = s.get("type")
+    lane = item_lane(r)
+    if lane:
+        return ("lane:" if t in _ITEM_LANE_TYPES else "note:") + lane
+    ref = str(s.get("itemRef") or "") if t == "watch" else str(s.get("ref") or "") if t == "release" else ""
+    if ref and _ITEM_REF_RE.match(ref):
+        return "item:" + ref
+    if t == "doc" and s.get("ref"):
+        return "doc:" + str(s["ref"]).split("@")[0]
+    return "row:" + skey(r)
+
+
+def _canon(keys):
+    return min(keys, key=lambda k: (0 if k.startswith("lane:") else 1, k))
+
+
+def work_items(rows):
+    """[{key, keys, rows}] for these rows (callers pass the confirmed, teachable auto rows), joined as described
+    above. key is the canonical key (a lane first, then the smallest), so it is the same on every rebuild."""
+    keys = {r["lid"]: item_key(r) for r in rows}
+    allk = set(keys.values())
+    par = {k: k for k in allk}
+
+    def find(x):
+        while par[x] != x:
+            par[x] = par[par[x]]
+            x = par[x]
+        return x
+
+    def union(a, b):
+        a, b = find(a), find(b)
+        if a != b:
+            par[max(a, b)] = min(a, b)
+
+    for r in rows:  # a row naming a full owner/repo#N ref joins that item
+        for repo, n in _FULL_REF_RE.findall(r.get("quote") or ""):
+            k = "item:%s#%s" % (repo, n)
+            if k in allk:
+                union(keys[r["lid"]], k)
+    for r in rows:  # a repo item (a release) naming #N joins the same repo's #N
+        m = _REPO_OF_ITEM_RE.match(keys[r["lid"]])
+        if m:
+            for n in _BARE_NUM_RE.findall(r.get("quote") or ""):
+                k = "item:%s#%s" % (m.group(1), n)
+                if k in allk:
+                    union(keys[r["lid"]], k)
+    by_ver = {}
+    for r in rows:  # a version exactly one lane names joins that lane's item
+        if keys[r["lid"]].startswith("lane:"):
+            for v in _VER_RE.findall(r.get("quote") or ""):
+                by_ver.setdefault(v, set()).add(keys[r["lid"]])
+    for k in sorted(allk):
+        m = _RELEASE_ITEM_RE.match(k)
+        if m and len(by_ver.get(m.group(1), ())) == 1:
+            union(next(iter(by_ver[m.group(1)])), k)
+    groups = {}
+    for r in rows:
+        groups.setdefault(find(keys[r["lid"]]), []).append(r)
+    out = []
+    for members in groups.values():
+        ks = sorted({keys[r["lid"]] for r in members})
+        out.append({"key": _canon(ks), "keys": ks, "rows": sorted(members, key=lambda r: _idnum(r["lid"]))})
+    return sorted(out, key=lambda g: g["key"])
+
+
+def _newest_first(rows):
+    return sorted(rows, key=lambda r: (r.get("at") or "", _idnum(r["lid"])), reverse=True)
+
+
+def item_finished(g):
+    return any(r.get("kind") in FINISHING_KINDS for r in g["rows"])
+
+
+def _item_title(g, anchor):
+    """The item's name for its prompt: the newest finishing row's title, else any row's; not a question title
+    (that is a detail card's prompt), conventional-commit prefix cut. None when no row has one."""
+    fin = [r for r in _newest_first(g["rows"]) if r.get("kind") in FINISHING_KINDS]
+    for r in fin + [x for x in _newest_first(g["rows"]) if x not in fin]:
+        t = " ".join((r.get("title") or "").split())
+        if t and not t.endswith("?"):
+            return _CONVENTIONAL_RE.sub("", t).rstrip(" .:;,") or None
+    return None
+
+
+def _item_subject(g):
+    """A name for an item with no usable title: its PR, issue or release ref, its doc path, else a work subject
+    its rows name (a ticket, PR or release). Never the lane or a ROUTE note slug: a prompt names the work, not the
+    plumbing (#23)."""
+    for pre in ("item:", "doc:"):
+        for k in g["keys"]:
+            if k.startswith(pre):
+                return k[len(pre):]
+    for f in ("quote", "topic"):
+        for r in _newest_first(g["rows"]):
+            s = subjects(r.get(f) or "")
+            if s:
+                return s[0]
+    return None
+
+
+def outcome_prompt(g, anchor, answer):
+    t = _item_title(g, anchor)
+    if t and len(t) > OUTCOME_PROMPT_MAX:
+        t = t[:OUTCOME_PROMPT_MAX].rsplit(" ", 1)[0].rstrip(",;:- ")
+    if t and _norm(t) != _norm(answer):  # a title that is the whole answer would give it away
+        return 'What did "%s" deliver?' % t
+    subj = _item_subject(g)
+    return "What did %s deliver?" % subj if subj else "What did this piece of work deliver?"
+
+
+_LEAD_SOURCES = ("goal", "release", "doc", "route-done", "watch")  # whose words say best what an item delivered
+
+
+def _lead_rank(r):
+    t = (r.get("source") or {}).get("type")
+    return _LEAD_SOURCES.index(t) if t in _LEAD_SOURCES else len(_LEAD_SOURCES)
+
+
+def outcome_answer(g, calls):
+    """The default grounded summary: the short fact of the finishing row whose words say most about the outcome (a
+    lane's own done line first, then a release, a doc, ROUTE's done note, a PR or issue event; newest first within
+    each), plus the newest decision's (with the option it picked, #253) when the item has one. Each part is words
+    from a member row's quote. -> (answer, [cited rows])."""
+    fin = sorted([r for r in _newest_first(g["rows"]) if r.get("kind") in FINISHING_KINDS], key=_lead_rank)
+    title = _item_title(g, None) or ""
+    lead = next((r for r in fin if _norm(short_fact(r)) != _norm(title)), fin[0] if fin else g["rows"][-1])
+    parts, cited = [short_fact(lead)], [lead]
+    dec = [r for r in _newest_first(g["rows"]) if r.get("kind") == "decision"]
+    if dec:
+        d = recall_answer(dec[0], calls)
+        if d == short_fact(dec[0]) and not dec[0].get("answer"):  # no pick from the log: keep what was decided
+            q = " ".join((dec[0].get("quote") or "").split())
+            d = q if len(q) <= 2 * SHORT_MAX else q[:2 * SHORT_MAX].rsplit(" ", 1)[0].rstrip(",;:- ")
+        parts.append("Decided: %s" % d)
+        cited.append(dec[0])
+    return " ".join(p if p.rstrip().endswith((".", "!", "?", "]")) else p.rstrip() + "." for p in parts), cited
+
+
+def members_hash(g):
+    return hashlib.sha1("\n".join(sorted(skey(r) for r in g["rows"])).encode("utf-8")).hexdigest()[:12]
+
+
+def _outcome_summary_cfg():
+    cfg = _read_json("learn.json", {})
+    a = cfg.get("outcomeSummary") if isinstance(cfg, dict) else None
+    return a if isinstance(a, dict) and str(a.get("run") or "").strip() else None
+
+
+def outcome_summaries():
+    """outcomes.jsonl (kept): the newest summary per (item key, members hash)."""
+    out = {}
+    for rec in mesh._parse_lines(_p("outcomes.jsonl")):
+        if rec.get("key") and rec.get("members"):
+            out[(rec["key"], rec["members"])] = rec
+    return out
+
+
+def ground_summary(lines, g, allow_rewording=False):
+    """Keep the summary lines a member row backs: each line is "R<n>: text" (R1 = the first row sent), and text
+    must pass ground() against that row's quote. -> (kept [(text, row)], dropped count)."""
+    kept, dropped = [], 0
+    rows = g["rows"]
+    for ln in lines:
+        ln = " ".join(str(ln).split())
+        if not ln:
+            continue
+        m = re.match(r"^R(\d+)\s*:\s*(.+)$", ln)
+        r = rows[int(m.group(1)) - 1] if m and 0 < int(m.group(1)) <= len(rows) else None
+        got = ground(m.group(2), r.get("quote") or "", allow_rewording) if r is not None else None
+        if not got or len(kept) >= OUTCOME_SUMMARY_LINES:
+            dropped += 1 if not got else 0
+            continue
+        kept.append((got[0], r))
+    return kept, dropped
+
+
+def _run_outcome_summaries(groups, now):
+    """Run learn.json outcomeSummary {"run": CMD, "timeoutSec": 20, "max": 10, "maxTokens": 200,
+    "allowRewording": false} for finished items with no kept summary for their current members. CMD reads
+    {"item", "rows": [{"id": "R1", "kind", "quote"}], "maxTokens"} JSON on stdin and prints up to 2 lines
+    "R<n>: sentence" (with allowRewording, "R<n>: sentence | quote: words from R<n>"). Lines a member row does not
+    back are dropped and counted; the result goes to outcomes.jsonl (kept by rebuild). Runs outside the lock. Off
+    when unset. -> records written."""
+    cfg = _outcome_summary_cfg()
+    if not cfg:
+        return []
+    import fleet_learn_explain as fx
+    have = outcome_summaries()
+    timeout = float(cfg.get("timeoutSec") or OUTCOME_SUMMARY_TIMEOUT)
+    todo = [g for g in groups if item_finished(g) and (g["key"], members_hash(g)) not in have]
+    out = []
+    for g in todo[:int(cfg.get("max") or OUTCOME_SUMMARY_MAX)]:
+        payload = {"item": _item_title(g, None) or _item_subject(g) or "",
+                   "rows": [{"id": "R%d" % (i + 1), "kind": r.get("kind"), "quote": r.get("quote")}
+                            for i, r in enumerate(g["rows"])],
+                   "maxTokens": int(cfg.get("maxTokens") or 200)}
+        ok, lines, _err, _ms = fx.run_bounded(cfg["run"], payload, timeout)
+        if not ok:
+            continue
+        kept, dropped = ground_summary(lines, g, bool(cfg.get("allowRewording")))
+        rec = {"key": g["key"], "members": members_hash(g), "at": _iso(now), "dropped": dropped,
+               "answer": " ".join(t for t, _r in kept), "cited": [skey(r) for _t, r in kept]}
+        out.append(rec)
+    if out:
+        with _Lock():
+            for rec in out:
+                _append("outcomes.jsonl", rec)
+    return out
+
+
+_OUTCOME_HOLD = False  # rebuild holds outcome cards until every row is back (sync, adds, manual, drops, edits)
+
+
+def _outcome_cards(cs, rows, teach, calls, now):
+    """Refresh and add outcome cards in cs (caller holds the lock). A finished item keeps the live outcome card
+    that holds any of its keys (the canonical one first), with its anchor, members, prompt and answer refreshed; an
+    item that lost every member or is not finished keeps no live card. -> (new cards, changed)."""
+    pool = [r for r in rows if r.get("status") == "confirmed" and teach.get(r["lid"]) and stack_of(r) == "auto"]
+    groups = [g for g in work_items(pool) if item_finished(g)]
+    kept = outcome_summaries()
+    live = [c for c in cs if c.get("format") == OUTCOME and not c.get("retired")]
+    by_key = {}  # a live card first, else a retired one (its item lost a row, or came back): same cid and schedule
+    for c in sorted([c for c in cs if c.get("format") == OUTCOME], key=lambda c: (bool(c.get("retired")),
+                                                                             _idnum(c["cid"]))):
+        for k in c.get("keys") or [str(c.get("skey") or "")[len("outcome:"):]]:
+            by_key.setdefault(k, c)
+    used_cards, new, changed = set(), [], False
+    for g in groups:
+        fin = [r for r in _newest_first(g["rows"]) if r.get("kind") in FINISHING_KINDS]
+        summ = kept.get((g["key"], members_hash(g)))
+        if summ and summ.get("answer"):
+            by_skey = {skey(r): r for r in g["rows"]}
+            answer, cited = summ["answer"], [by_skey[k] for k in summ.get("cited") or [] if k in by_skey]
+            how = "command"
+        else:
+            answer, cited = outcome_answer(g, calls)
+            how = "rows"
+        anchor = cited[0] if cited else fin[0]  # the row whose words lead the answer: shown after a reveal
+        want = {"lid": anchor["lid"], "lids": [r["lid"] for r in g["rows"]], "keys": g["keys"],
+                "origin": anchor.get("origin"), "stack": "auto", "prompt": outcome_prompt(g, anchor, answer),
+                "answer": answer, "summary": how,
+                "grounding": {"quote": anchor["quote"], "source": (anchor.get("source") or {}).get("ref"),
+                              "rows": [{"lid": r["lid"], "quote": r["quote"]} for r in cited]}}
+        if summ and summ.get("dropped"):
+            want["dropped"] = summ["dropped"]
+        c = next((by_key[k] for k in [g["key"]] + g["keys"] if k in by_key and by_key[k]["cid"] not in used_cards),
+                 None)
+        if c is not None:
+            used_cards.add(c["cid"])
+            if c.get("retired"):
+                del c["retired"]
+                changed = True
+            for f, v in want.items():
+                if c.get(f) != v:
+                    c[f] = v
+                    changed = True
+            if "dropped" in c and "dropped" not in want:
+                del c["dropped"]
+                changed = True
+            continue
+        reg = _ids_state()["cid"][0]
+        sk = next(("outcome:%s" % k for k in [g["key"]] + g["keys"] if reg.get("outcome:%s/%s" % (k, OUTCOME))),
+                  "outcome:%s" % g["key"])
+        c = dict(want, cid=_assign_id("cid", "%s/%s" % (sk, OUTCOME), {x.get("cid") for x in cs + new},
+                                      _max_id("C", cs + new, "cid"), now),
+                 skey=sk, format=OUTCOME,
+                 sched={"due": _iso(now), "fixedStep": 0, "reps": 0, "lapses": 0, "lastReview": None})
+        used_cards.add(c["cid"])
+        new.append(c)
+    for c in live:
+        if c["cid"] not in used_cards:
+            c["retired"] = True
+            changed = True
+    return new, changed
+
+
+def outcome_items(now=None):
+    """Read-only: every work item of the confirmed, teachable auto rows with its finished state and outcome card."""
+    rows = items()
+    pool = [r for r in rows if r.get("status") == "confirmed" and stack_of(r) == "auto"
+            and teachable(r)[0] == "teach"]
+    by_key = {}
+    for c in _cards():
+        if c.get("format") == OUTCOME and not c.get("retired"):
+            for k in c.get("keys") or []:
+                by_key[k] = c
+    out = []
+    for g in work_items(pool):
+        c = by_key.get(g["key"])
+        out.append({"key": g["key"], "keys": g["keys"], "lids": [r["lid"] for r in g["rows"]],
+                    "finished": item_finished(g), "cid": c and c["cid"], "prompt": c and c["prompt"],
+                    "answer": c and c["answer"]})
+    return out
 
 
 def card(cid):
@@ -2091,19 +2487,27 @@ def due(now=None, topic=None, tags=None, lids=None, cids=None, include_not_due=F
     topic, then the rest, each by priority then oldest due first; topic narrows to rows on_topic() (a ticket, PR,
     release or topic name, or an entity whose subtree holds the row). tags, lids and cids (lists) focus further:
     AND across kinds, OR within one. include_not_due also serves the focused cards that are not due yet (a review
-    still schedules them honestly). Teach-first: a card is served only after its row's lesson was seen."""
+    still schedules them honestly). Teach-first: a card is served only after its row's lesson was seen. Issue
+    #303: learn.json cardLevel picks which cards serve (served()); an outcome card passes the focus and the
+    teach-first gate through any of its member rows."""
     now = _now(now)
     tg, ls, cs = _focus_sets(tags, lids, cids)
     seen_l = seen_lids()
     rows = items()
-    by_lid = {r["lid"]: r for r in rows if r.get("status") == "confirmed"
-              and focus(r, topic, tg, ls) and r["lid"] in seen_l}
+    level = card_level()
+    live = {r["lid"]: r for r in rows if r.get("status") == "confirmed"}
+    passing = {l for l, r in live.items() if focus(r, topic, tg, ls)}
+
+    def ok(c):  # issue #303: an outcome card is in focus when any member row is, taught when every cited row is
+        ms = [l for l in (c.get("lids") or [c.get("lid")]) if l in live]
+        return c.get("lid") in live and any(l in passing for l in ms) and all(l in seen_l for l in taught_by(c))
+
     first, gap = _first_seen(), _spacing()
-    out = [c for c in _cards() if not c.get("retired") and c.get("lid") in by_lid
+    out = [c for c in _cards() if not c.get("retired") and served(c, level) and ok(c)
            and (not cs or c.get("cid") in cs)
            and (include_not_due or card_due(c, first, gap) <= now)]
     sk = serve_order(rows, now)
-    out.sort(key=lambda c: sk(by_lid[c["lid"]]) + ((c.get("sched") or {}).get("due") or "", _idnum(c["cid"])))
+    out.sort(key=lambda c: sk(live[c["lid"]]) + ((c.get("sched") or {}).get("due") or "", _idnum(c["cid"])))
     return out
 
 
@@ -2134,7 +2538,9 @@ def card_due(c, first=None, gap=None):
     s = c.get("sched") or {}
     d = _parse_ts(s.get("due")) or _now()
     if not int(s.get("reps") or 0):
-        seen = (first if first is not None else _first_seen()).get(c.get("lid"))
+        fs = first if first is not None else _first_seen()
+        ts = [fs.get(l) for l in taught_by(c)]  # an outcome card: once the last row its answer cites was seen
+        seen = None if None in ts else max(ts)
         gap = _spacing() if gap is None else gap
         if seen and seen + gap > d:
             d = seen + gap
@@ -2182,11 +2588,11 @@ def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail
         raise Refused("%s belongs to %s, which is %s" % (cid, r["lid"], r.get("status")))
     fmt, quote = c.get("format"), (c.get("grounding") or {}).get("quote")
     checked = False
-    if fmt == "recall":
+    if fmt in SELF_RATED:
         if rating is None and grade in ("pass", "fail"):
             g, by = grade, gradedBy or ("learn" if learn else "self")
         elif rating not in RATINGS:
-            raise Refused("recall needs --rating again|hard|good|easy (or --grade pass|fail)")
+            raise Refused("%s needs --rating again|hard|good|easy (or --grade pass|fail)" % fmt)
         else:
             g, by = ("pass" if rating in ("good", "easy") else "fail"), ("learn" if learn else "self")
     elif fmt == "choice":
@@ -2233,6 +2639,11 @@ def _resolve(rows, keyfield="skey"):
     for c in _cards():
         if c.get("skey"):
             cm.setdefault("%s/%s" % (c["skey"], c.get("format")), c["cid"])
+    for c in sorted(_cards(), key=lambda c: (bool(c.get("retired")), _idnum(c.get("cid")))):
+        if c.get("format") == OUTCOME:  # issue #303: outcome keys resolve through every key the item holds
+            for k in c.get("keys") or []:
+                km.setdefault("outcome:%s" % k, c.get("lid"))
+                cm.setdefault("outcome:%s/%s" % (k, OUTCOME), c["cid"])
     out = []
     for rv in rows:
         k = rv.get(keyfield)
@@ -2344,38 +2755,44 @@ def digest_cursor():
 
 def rebuild_proof():
     """Per lid from reviews.jsonl and seen.jsonl (due comes from cards.jsonl): learned = a generative pass and a
-    checkable pass, the latest pass at least 24 h after first exposure (the earlier of the first seen and the first
+    checkable pass, or a pass of an outcome card the row is a member of (issue #303; that review counts for every
+    member row), the latest pass at least 24 h after first exposure (the earlier of the first seen and the first
     review, Q695), and no failed review since the last pass."""
     by, first_seen = {}, {}
+    members = {c["cid"]: c.get("lids") or [] for c in _cards() if c.get("format") == OUTCOME}
     for rv in reviews():
         lid, at = rv.get("lid"), _parse_ts(rv.get("at"))
         if not lid or not at:
             continue
-        by.setdefault(lid, []).append((at, rv))
+        for m in sorted(set([lid] + (members.get(rv.get("cid")) or [])), key=_idnum):  # issue #303: every member
+            by.setdefault(m, []).append((at, rv))
     for sr in seen_rows():
         at = _parse_ts(sr.get("at"))
         if at and (sr["lid"] not in first_seen or at < first_seen[sr["lid"]]):
             first_seen[sr["lid"]] = at
         by.setdefault(sr["lid"], [])
-    dues = {}
+    dues, level = {}, card_level()
     for c in _cards():
-        if c.get("retired"):
+        if c.get("retired") or not served(c, level):  # issue #303: only a card the quiz serves sets a row's due
             continue
         d = (c.get("sched") or {}).get("due")
-        if d and (c["lid"] not in dues or d < dues[c["lid"]]):
-            dues[c["lid"]] = d
+        for lid in (c.get("lids") or [c["lid"]]) if c.get("format") == OUTCOME else [c["lid"]]:
+            if d and (lid not in dues or d < dues[lid]):
+                dues[lid] = d
     out = {}
     for lid in sorted(by, key=lambda k: int(k[1:]) if k[1:].isdigit() else 0):
         revs = sorted(by[lid], key=lambda t: t[0])
         first = min([t for t in (revs[0][0] if revs else None, first_seen.get(lid)) if t])
         passes = [{"at": _iso(at), "format": rv.get("format"),
-                   "kind": "generative" if rv.get("format") in GENERATIVE else "checkable"}
+                   "kind": OUTCOME if rv.get("format") == OUTCOME else
+                   "generative" if rv.get("format") in GENERATIVE else "checkable"}
                   for at, rv in revs if rv.get("grade") == "pass"]
         fails = [at for at, rv in revs if rv.get("grade") != "pass"]
         last_pass = _parse_ts(passes[-1]["at"]) if passes else None
         lapsed = [f for f in fails if last_pass is None or f > last_pass]
-        learned = bool(passes) and any(p["kind"] == "generative" for p in passes) \
-            and any(p["kind"] == "checkable" for p in passes) \
+        learned = bool(passes) and (any(p["kind"] == OUTCOME for p in passes)
+                                    or (any(p["kind"] == "generative" for p in passes)
+                                        and any(p["kind"] == "checkable" for p in passes))) \
             and last_pass - first >= SPACING and not lapsed
         out[lid] = {"learned": learned, "firstSeen": _iso(first), "passes": passes,
                     "lapsedAt": _iso(lapsed[-1]) if lapsed else None, "due": dues.get(lid)}
@@ -2562,7 +2979,7 @@ def children(eid):
 
 DERIVED_FILES = ("ledger.jsonl", "cards.jsonl", "entities.jsonl", "proof.json", "cursors.json")
 KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl", "drops.jsonl", "adds.jsonl", "sourced.jsonl",
-              "edits.jsonl", "ids.jsonl")  # Q703 (b) the human's
+              "edits.jsonl", "ids.jsonl", "outcomes.jsonl")  # outcomes.jsonl: outcomeSummary results, issue #303  # Q703 (b) the human's
 # results; Q78 their manual cards; drops.jsonl the tombstones of `fleet learn drop`, so a rebuild does not bring a
 # dropped row back; adds.jsonl the auto rows added by hand, which no source re-derives (issue #235)
 
@@ -2601,21 +3018,31 @@ def rebuild(now=None, source_events=None):
                 os.remove(_guard(os.path.join(prev, f)))
     res = {"added": [], "superseded": [], "confirmed": [], "cards": []}
     source_events = dict(source_events or {}, kept=list(sourced_records().values()))
-    sres = sync(now, source_events=source_events)
-    for k in ("added", "superseded", "confirmed", "decisionsLog", "watchEvents", "sources", "skipped", "folded",
-              "keptSourced"):
-        if k in sres:
-            res[k] = sres[k]
-    synced = {(str((r.get("source") or {}).get("type")), str((r.get("source") or {}).get("ref"))) for r in items()}
-    res["adds"] = _replay_adds(now, synced)
-    res["manual"] = _replay_manual(now)
-    res["redropped"] = _replay_drops(now, spare=set(res["adds"]["added"]))
-    res["edits"] = _replay_edits(now)
+    global _OUTCOME_HOLD
+    _OUTCOME_HOLD = True  # issue #303: an item rebuilt halfway holds only some of its keys and would mint a new cid
+    try:
+        sres = sync(now, source_events=source_events)
+        for k in ("added", "superseded", "confirmed", "decisionsLog", "watchEvents", "sources", "skipped", "folded",
+                  "keptSourced"):
+            if k in sres:
+                res[k] = sres[k]
+        synced = {(str((r.get("source") or {}).get("type")), str((r.get("source") or {}).get("ref")))
+                  for r in items()}
+        res["adds"] = _replay_adds(now, synced)
+        res["manual"] = _replay_manual(now)
+        res["redropped"] = _replay_drops(now, spare=set(res["adds"]["added"]))
+        res["edits"] = _replay_edits(now)
+    finally:
+        _OUTCOME_HOLD = False
     make_cards(now)
     orphan_reviews = 0
     with _Lock():
         cs = _cards()
         by_ck = {"%s/%s" % (c["skey"], c.get("format")): c for c in cs if c.get("skey") and not c.get("retired")}
+        for c in cs:  # issue #303: a review of an outcome card follows its item through merges
+            if c.get("format") == OUTCOME and not c.get("retired"):
+                for k in c.get("keys") or []:
+                    by_ck.setdefault("outcome:%s/%s" % (k, OUTCOME), c)
         for rv in mesh._parse_lines(_p("reviews.jsonl")):
             c = by_ck.get(rv.get("ckey") or "")
             at = _parse_ts(rv.get("at"))
@@ -2689,7 +3116,8 @@ def snapshot(now=None):
                      "origin": c.get("origin"), "stack": c.get("stack", "auto")} for c in ds],
             "heard": [{"lid": r["lid"], "quote": r["quote"], "source": r.get("source")} for r in rows
                       if r["status"] == "heard"],
-            "recent": recent, "auto": fleet_auto.state("learn")}
+            "recent": recent, "auto": fleet_auto.state("learn"), "cardLevel": card_level(),
+            "outcomeCards": sum(1 for c in _cards() if c.get("format") == OUTCOME and not c.get("retired"))}
 
 
 def _slug(s):
@@ -2788,7 +3216,7 @@ def quiz(inp=None, out=None, max_cards=30, now=None, topic=None, tags=None, lids
         for c in cards_due:
             t0 = time.time()
             out.write("\n[%s] %s  (%s, %s)\n%s\n" % (c["cid"], c["lid"], c["format"], c.get("origin"), c["prompt"]))
-            if c["format"] == "recall":
+            if c["format"] in SELF_RATED:
                 a = ask("answer from memory (Enter to reveal): ")
                 if a.strip() == "q":
                     break
@@ -2918,6 +3346,9 @@ def _parser():
     ra.add_argument("--unrecoverable", action="store_true")
     ra.add_argument("--reason", default="")
     ra.add_argument("--json", action="store_true")
+    oc = sp.add_parser("outcomes")  # issue #303
+    oc.add_argument("--all", action="store_true")
+    oc.add_argument("--json", action="store_true")
     ip = sp.add_parser("ids")  # issue #252
     ip.add_argument("--reserve", nargs="+", default=[])
     ip.add_argument("--json", action="store_true")
@@ -3089,7 +3520,7 @@ def main(argv=None):
                 print(_status_line())
         elif args.cmd == "show":
             r = item(args.lid)
-            cs = [c for c in _cards() if c.get("lid") == args.lid]
+            cs = [c for c in _cards() if c.get("lid") == args.lid or args.lid in (c.get("lids") or ())]  # + outcome
             if args.json:
                 print(json.dumps(dict(r, history=history(args.lid), cards=cs), indent=1, sort_keys=True))
             else:
@@ -3118,6 +3549,18 @@ def main(argv=None):
                     print("OK review %s@%s (was %s): %s" % (args.cid, args.at, rv.get("lidWas"),
                           "unrecoverable" if rv.get("unrecoverable") else "key %s -> %s" % (
                               rv["skey"], _key_map().get(rv["skey"]) or "no live row (orphan until it returns)")))
+        elif args.cmd == "outcomes":
+            res = outcome_items()
+            shown = res if args.all else [o for o in res if o["cid"]]
+            if args.json:
+                print(json.dumps({"level": card_level(), "items": shown}, sort_keys=True))
+            else:
+                for o in shown:
+                    print("%s  %s  %d row(s)%s\n    %s\n    %s" % (
+                        o["cid"] or "-", o["key"], len(o["lids"]), "" if o["finished"] else "  (not finished)",
+                        o["prompt"] or "", o["answer"] or ""))
+                fin = sum(1 for o in res if o["cid"])
+                print("%d work item(s), %d with an outcome card; cardLevel %s" % (len(res), fin, card_level()))
         elif args.cmd == "ids":
             if args.reserve:
                 for rec in reserve_ids(args.reserve):

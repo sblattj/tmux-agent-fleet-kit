@@ -202,20 +202,21 @@ def _due_card(cid):
 # ---------------------------------------------------------------- verbs (the same ones the TUI uses)
 
 def reveal(cid):
-    """Recall only, after the attempt: the TUI prints the source quote before asking for a rating."""
+    """Recall and outcome cards only (issue #303), after the attempt: the TUI prints the answer before asking for
+    a rating."""
     c = _due_card(cid)
-    if c.get("format") != "recall":
-        raise fl.Refused("only recall cards reveal before grading (%s is %s)" % (cid, c.get("format")))
+    if c.get("format") not in fl.SELF_RATED:
+        raise fl.Refused("only recall and outcome cards reveal before grading (%s is %s)" % (cid, c.get("format")))
     return {"cid": cid, "answer": c.get("answer"), "source": (c.get("grounding") or {}).get("source")}
 
 
 def answer(cid, text, rating=None, latency_ms=None):
     """One quiz answer through fleet_learn.review(). Only due cards, like the TUI, so a double submit is a 409."""
     c = _due_card(cid)
-    if c.get("format") == "recall" and rating not in fl.RATINGS:
-        raise fl.Refused("recall needs a rating: again, hard, good or easy")
+    if c.get("format") in fl.SELF_RATED and rating not in fl.RATINGS:
+        raise fl.Refused("%s needs a rating: again, hard, good or easy" % c.get("format"))
     lm = latency_ms if isinstance(latency_ms, int) and latency_ms >= 0 else None
-    row = fl.review(cid, text or "", rating=rating if c.get("format") == "recall" else None, latencyMs=lm)
+    row = fl.review(cid, text or "", rating=rating if c.get("format") in fl.SELF_RATED else None, latencyMs=lm)
     return {"review": row, "answer": c.get("answer"), "source": (c.get("grounding") or {}).get("source")}
 
 

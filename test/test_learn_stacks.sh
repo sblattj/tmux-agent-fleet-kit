@@ -18,7 +18,7 @@ contains() { case $1 in *"$2"*) return 0 ;; *) return 1 ;; esac; }
 has() { if contains "$2" "$3"; then pass "$1"; else fail "$1 (missing: $3; got: $2)"; fi; }
 hasnt() { if contains "$2" "$3"; then fail "$1 (unexpected: $3)"; else pass "$1"; fi; }
 rc_is() { if [ "$2" -eq "$3" ]; then pass "$1"; else fail "$1 (rc=$2, want $3)"; fi; }
-new_state() { mkdir -p "$1/learn" && printf '%s\n' '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0}' > "$1/learn/learn.json"; }
+new_state() { mkdir -p "$1/learn" && printf '%s\n' '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0,"cardLevel":"detail"}' > "$1/learn/learn.json"; }
 at() { local st=$1 now=$2; shift 2; FLEET_STATE=$st FLEET_LEARN_NOW=$now "$FL" "$@"; }
 # first lid of each line of `lessons --json` / `due --json`
 lesson_lids() { FLEET_STATE=$1 "$FL" lessons --json | python3 -I -c 'import json,sys; print(" ".join(",".join(d["lids"]) for d in json.load(sys.stdin)))'; }
@@ -194,7 +194,7 @@ import time
 time.sleep(5)
 print("Too late to count here?")
 PY
-cfg() { printf '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0,"autoPrompt":{"run":"python3 -I %s","timeoutSec":%s}}\n' "$1" "$2" > "$S6/learn/learn.json"; }
+cfg() { printf '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0,"cardLevel":"detail","autoPrompt":{"run":"python3 -I %s","timeoutSec":%s}}\n' "$1" "$2" > "$S6/learn/learn.json"; }
 cfg "$tmp/gen.py" 5
 FLEET_STATE=$S6 "$FL" add --kind decision --origin fleet --source manual:pre --topic t --quote "Prelude fact with no manual stack yet" >/dev/null
 expect "  control: autoPrompt is off while the manual stack is empty" bash -c 'jq -se "map(select(.lid==\"L1\" and .format==\"recall\"))[0] | .prompt==\"What was decided here?\" and (has(\"genPrompt\")|not)" "$1"' _ "$S6/learn/cards.jsonl"
