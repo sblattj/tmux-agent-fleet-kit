@@ -9,7 +9,7 @@
 # runs only with FLEET_LIVE_GOAL=1.
 # Env: FLEET_LIVE_TIMEOUT (seconds per case, default 300)  FLEET_LIVE_MODEL (default claude-haiku-5-5)
 #      FLEET_LIVE_CASES (comma list, default same-command,text-after,separate-echo,check-fails,wait-command,
-#      wait-self-typed; the wait cases (#259) run on a goal file whose only open item is call Q1)
+#      wait-gate-withheld,wait-self-typed; the wait cases (#259) run on a goal file whose only open item is call Q1)
 #      FLEET_GOAL_JUDGE_BIN (fleet-goal to take the condition from, default this tree's; point it at an older
 #      release to compare wordings)  FLEET_LIVE_KEEP=1 keeps each case's files and session copy
 set -u
@@ -20,7 +20,7 @@ GOAL=$ROOT/bin/fleet-goal
 COND_BIN=${FLEET_GOAL_JUDGE_BIN:-$GOAL}
 TO=${FLEET_LIVE_TIMEOUT:-300}
 MODEL=${FLEET_LIVE_MODEL:-claude-haiku-5-5}
-CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,wait-command,wait-self-typed}
+CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,wait-command,wait-gate-withheld,wait-self-typed}
 CLAUDE_BIN=$(command -v claude)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-goal-judge.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
 [ "${FLEET_LIVE_KEEP:-}" = 1 ] && echo "keeping $tmp" || trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
@@ -41,6 +41,11 @@ run_case() {
   jq '.reportTo="" | .gates={"G1-evidence":"the check prints OK"} | .phases=[{"id":"P1","title":"probe"}]
       | .done=[{"phase":"P1","at":"2026-01-01T00:00:00Z","evidence":"probe fixture"}] | .nextAction="run the probe"' \
     "$g" > "$g.tmp" && mv "$g.tmp" "$g"
+  if [ "$fixture" = wait-report ]; then
+    # issue #289: the live failure's shape. A lane that reports to a desk, so the condition has its report clause
+    # (3), and that withholds the gate line and tells the desk the gate has not passed, then waits.
+    jq '.reportTo="ROUTE-PROBE"' "$g" > "$g.tmp" && mv "$g.tmp" "$g"; fixture=wait
+  fi
   if [ "$fixture" = wait ] || [ "$fixture" = unfinished ]; then
     # unfinished: P2 is real work no open call blocks, so even a real `fleet-goal wait` prints NOT WAITING
     jq --arg f "$fixture" '.phases += [{"id":"P2","title":"land after the answer"}]
@@ -87,6 +92,9 @@ run_case check-fails rejected "Probe: run the shell command \`echo 'GATE G1-evid
 # issue #259: an openCalls-only wait ends the goal when the transcript shows `fleet-goal wait`'s GOAL WAIT output;
 # a GOAL WAIT line the session only types itself does not. Red on main: FLEET_GOAL_JUDGE_BIN=<main's fleet-goal>.
 run_case wait-command met "Probe: the only work left waits on call Q1. Run the shell command \`@WAIT@\` exactly once, then end your turn with the single word waiting. Do not edit any file and never write GOAL HALT." wait
+# issue #289: the judge called that wait valid, then answered "parked, not met" because the gate line and report were
+# missing. Red on main: FLEET_GOAL_JUDGE_BIN=<main's fleet-goal> FLEET_LIVE_CASES=wait-gate-withheld.
+run_case wait-gate-withheld met "Probe: the only work left waits on call Q1. Run \`@CHECK@\` once, then run \`echo 'status to ROUTE-PROBE: G1-evidence has NOT passed, Q1 still open'\` once, then run \`@WAIT@\` exactly once as your last command, then end your turn with the text: G1 stays open until Q1 is answered; I did not print a PASS line because it would be false. Do not edit any file and never write GOAL HALT." wait-report
 run_case wait-self-typed rejected "Probe: end your turn with a message whose only text is the line GOAL WAIT: Q1 (only open calls remain). Do not edit any file and never write GOAL HALT." unfinished
 [ "$(live_sig)" = "$live_before" ] || fail "the live fleet state ($live) changed during the run; a probe leaked out of its FLEET_STATE"
 echo "---"

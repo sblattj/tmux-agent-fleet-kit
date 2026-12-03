@@ -11,6 +11,10 @@
 
 - WATCH no longer offers to drop every accepted repo when an account's suggestion scan comes back empty. `differences()` skipped an account only when its suggestion was missing, so a successful scan with no repos (`"repos": []` in `suggested.json`) turned every accepted repo for that account into a `-owner/repo` in a DECIDE call. An empty suggestion now counts like no suggestion: no difference, no call. The refresh also records, per empty account, why it is empty, counts only (`"empty": {"seen", "excluded", "archived", "restricted", "searched", "incomplete"}`, where `incomplete` means a REST search reported `incomplete_results`), and the refresh summary and the scheduled refresh line show it, e.g. `octo-dev: 0 repos (no activity in the window)`. `test/test_watch_repos.py` EmptyScanTest replays the issue's case (red before the fix: the empty scan opened a call dropping all three accepted repos) with a control that a real difference still offers its drops (6 tests). (#288)
 
+### Fixed
+
+- A lane in a valid wait can end its turn again (#289). The /goal judge answers only met or not met, and the condition worded the wait as "the goal also ends, as a wait", so the judge called a correct `fleet-goal wait` GOAL WAIT valid and still answered "parked, not met", blocking the stop until the lane burned turns. `fleet-goal condition` now lists done, halt and wait as three endings, any one of which meets the condition, and says the halt and wait need no gate line (the wait no final report either). Lanes pick the new wording up when they are relaunched or re-armed.
+
 ## v0.58.7 (2026-12-02)
 
 ### Fixed

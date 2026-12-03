@@ -75,6 +75,14 @@ has "condition: closing text after the wait is fine" "$cond" "closing text after
 has "condition: an answered wait does not count" "$cond" "a wait with a message answering one of its calls after it"
 has "condition: a self-typed GOAL WAIT does not count" "$cond" "GOAL WAIT line in the session's own text"
 has "condition: a NOT WAITING output does not count" "$cond" "a NOT WAITING output"
+# issue #289: the judge answers met/not met, so a wait or halt worded as "the goal also ends" read as "parked, not
+# met" and blocked a valid wait. Each ending must satisfy the condition on its own, with no gate line or report.
+has "condition #289: any one ending satisfies it" "$cond" "This condition is met when the transcript shows ANY ONE of these three endings; each alone is enough"
+has "condition #289: the wait ending needs no gate line or report" "$cond" "The wait ending needs no gate line and no final report"
+has "condition #289: an unpassed gate never blocks the wait" "$cond" "a missing gate line or a report that a gate has not passed never blocks it"
+has "condition #289: a valid wait is met, not parked" "$cond" "a valid wait is met, not parked"
+has "condition #289: the halt ending needs no gate line" "$cond" "The halt ending needs no gate line"
+if contains "$cond" "also ends"; then fail "condition #289: no 'also ends' ending the judge scores as not met"; else pass "condition #289: no 'also ends' ending the judge scores as not met"; fi
 has "condition: questions record blocks" "$cond" "blocks: the phase and gate ids it holds up"
 if contains "$cond" "say so once and end the turn"; then fail "condition: no bare end-the-turn wait the judge rejects"; else pass "condition: no bare end-the-turn wait the judge rejects"; fi
 has "condition: reports to ORCHESTRATOR" "$cond" "ORCHESTRATOR"
