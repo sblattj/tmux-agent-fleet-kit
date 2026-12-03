@@ -8,7 +8,10 @@
                                            .credentials.json (never a link: a write through a link lands in the real
                                            home, the #293 path), the onboarding flags from the real ~/.claude.json and
                                            a trust entry for each TRUSTED dir, so the TUI shows no first-run dialog.
-                                           Exit 2 with the reason on stdout when it cannot (no credentials file, or the
+                                           When that file is missing or stale it takes claudeAiOauth from the macOS
+                                           keychain item "Claude Code-credentials" instead (#311: claude refreshes only
+                                           the keychain there); both are only read, the secret is never printed.
+                                           Exit 2 with the reason on stdout when it cannot (no login in either, or the
                                            token expires within LIVE_HOME_MIN_TOKEN_MIN minutes, default 45: a refresh
                                            in the scratch copy would rotate the refresh token and strand the real login)
   live_home.py codex-home DIR              same for a scratch CODEX_HOME: a copy of the real auth.json; exit 2 when codex
@@ -29,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -166,33 +170,70 @@ def record_copy(dst, snapdir):
         json.dump(doc, f)
 
 
-def copy_ro(src, dst):
-    with open(src, "rb") as f:
-        b = f.read()
+def write_ro(dst, b):
     fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)  # O_EXCL: never through an existing link
     with os.fdopen(fd, "wb") as f:
         f.write(b)
 
 
+KEYCHAIN = "Claude Code-credentials"  # the item claude on macOS keeps its login in, and the only one it refreshes
+
+
+def keychain_login():
+    """claudeAiOauth from the macOS keychain item, or None. The secret goes from security's stdout straight into json,
+    never printed, never in argv. Off when LIVE_HOME_KEYCHAIN=off, and for a fake LIVE_HOME_REAL unless the caller
+    names its own LIVE_HOME_SECURITY (the self-test's stand-in), so a test never reads the real keychain by accident."""
+    sec = os.environ.get("LIVE_HOME_SECURITY")
+    if os.environ.get("LIVE_HOME_KEYCHAIN") == "off" or (not sec and real_root() != os.path.expanduser("~")):
+        return None
+    try:
+        r = subprocess.run([sec or "/usr/bin/security", "find-generic-password", "-s", KEYCHAIN, "-w"],
+                           capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        o = json.loads(r.stdout).get("claudeAiOauth") if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired, AttributeError):
+        return None
+    return o if isinstance(o, dict) else None
+
+
+def left_min(o):
+    exp = (o or {}).get("expiresAt")
+    return (exp / 1000 - time.time()) / 60 if isinstance(exp, (int, float)) else None
+
+
 def claude_home(d, trusted):
+    """The file's login when it is fresh, else the keychain's (#311: on macOS claude refreshes only the keychain item,
+    so the file goes stale); a login due for a refresh within LIVE_HOME_MIN_TOKEN_MIN is never carried."""
     root = real_root()
     cred = os.path.join(root, ".claude", ".credentials.json")
-    if not os.path.isfile(cred):
-        print("no %s to carry into a scratch CLAUDE_CONFIG_DIR (a keychain-only login cannot be isolated)" % cred)
-        return 2
-    try:
-        with open(cred) as f:
-            exp = (json.load(f).get("claudeAiOauth") or {}).get("expiresAt")
-    except (OSError, ValueError):
-        exp = None
     need = int(os.environ.get("LIVE_HOME_MIN_TOKEN_MIN") or 45)
-    if not exp or exp / 1000 - time.time() < need * 60:
-        print("the claude token expires within %d min: run any claude command to refresh it in the real home first"
-              % need)
-        return 2
+    body = None
+    if os.path.isfile(cred):
+        try:
+            with open(cred) as f:
+                fo = json.load(f).get("claudeAiOauth")
+        except (OSError, ValueError, AttributeError):
+            fo = None
+        left = left_min(fo)
+        if left is not None and left >= need:
+            with open(cred, "rb") as f:
+                body = f.read()
+    if body is None:
+        ko = keychain_login()
+        if ko is None and os.path.isfile(cred):  # a stale file and no keychain: say why the file was not taken
+            ko = {}
+        left = left_min(ko)
+        if ko is None:
+            print("no claude login to carry into a scratch CLAUDE_CONFIG_DIR: %s is missing or stale and the "
+                  "keychain item %r cannot be read" % (cred, KEYCHAIN))
+            return 2
+        if left is None or left < need:
+            print("the claude token expires within %d min: run any claude command to refresh it in the real home first"
+                  % need)
+            return 2
+        body = json.dumps({"claudeAiOauth": ko}).encode()
     os.makedirs(d, exist_ok=True)
     dst = os.path.join(d, ".credentials.json")
-    copy_ro(cred, dst)
+    write_ro(dst, body)
     try:
         with open(os.path.join(root, ".claude.json")) as f:
             real = json.load(f)

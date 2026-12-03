@@ -83,7 +83,45 @@ t "claude-home: a token expiring within 45 min skips (rc 2) with the reason" bas
 t "  and leaves no scratch copy behind" test ! -e "$S/cfg/.credentials.json"
 fresh; rm "$T/home/.claude/.credentials.json"; live_home_begin "$S"
 out=$(live_home_claude "$S/cfg" "$S/work"); rc=$?
-t "claude-home: no credentials file skips (rc 2) with the reason" bash -c '[ "$2" = 2 ] && printf "%s" "$1" | grep -q "keychain-only"' _ "$out" "$rc"
+t "claude-home: no credentials file and no keychain item skips (rc 2) with the reason" bash -c '[ "$2" = 2 ] && printf "%s" "$1" | grep -q "no claude login"' _ "$out" "$rc"
+
+# ---- #311: the login from the macOS keychain when the file is stale or missing. A stand-in for security
+# (LIVE_HOME_SECURITY) prints $T/kc.json, the keychain item, and logs its argv; the real keychain is never read.
+cat > "$T/security" <<'SEC'
+#!/bin/sh
+printf '%s\n' "$*" >> "$(dirname "$0")/kc.args"
+[ -f "$(dirname "$0")/kc.json" ] || exit 44
+cat "$(dirname "$0")/kc.json"
+SEC
+chmod +x "$T/security"
+kc() { printf '{"claudeAiOauth":{"accessToken":"%s","refreshToken":"r","expiresAt":%s}}' "$1" "$(exp_in "$2")" > "$T/kc.json"; }
+stale() { printf '{"claudeAiOauth":{"accessToken":"old","expiresAt":%s}}' "$(exp_in -60)" > "$T/home/.claude/.credentials.json"; }
+fresh; stale; kc kc-secret-tok 300; rm -f "$T/kc.args"; live_home_begin "$S"
+out=$(LIVE_HOME_SECURITY=$T/security python3 "$HERE/live_home.py" claude-home "$S/cfg" "$S/work" 2>&1); rc=$?
+t "claude-home: a stale file and a fresh keychain login: rc 0, the copy holds the keychain's login" bash -c '[ "$2" = 0 ] && jq -e ".claudeAiOauth.accessToken == \"kc-secret-tok\"" "$1"' _ "$S/cfg/.credentials.json" "$rc"
+t "  the copy is read-only (mode 400)" test "$(stat -f %Lp "$S/cfg/.credentials.json" 2>/dev/null || stat -c %a "$S/cfg/.credentials.json")" = 400
+t "  it asked for the Claude Code-credentials item with -w" grep -qx 'find-generic-password -s Claude Code-credentials -w' "$T/kc.args"
+t "  the secret is never printed" bash -c '! printf "%s" "$1" | grep -q kc-secret-tok' _ "$out"
+t "  the real credentials file is unchanged" jq -e '.claudeAiOauth.accessToken == "old"' "$T/home/.claude/.credentials.json"
+t "  nothing was written to the real home: PASS, and the copy is removed" bash -c '. "$1"; live_home_end && [ ! -e "$2" ]' _ "$HERE/live_home.sh" "$S/cfg/.credentials.json"
+fresh; rm "$T/home/.claude/.credentials.json"; kc kc-tok2 300; live_home_begin "$S"
+LIVE_HOME_SECURITY=$T/security python3 "$HERE/live_home.py" claude-home "$S/cfg" "$S/work" >/dev/null 2>&1; rc=$?
+t "claude-home: no credentials file and a fresh keychain login: rc 0 from the keychain" bash -c '[ "$2" = 0 ] && jq -e ".claudeAiOauth.accessToken == \"kc-tok2\"" "$1"' _ "$S/cfg/.credentials.json" "$rc"
+t "  and the real home gained no credentials file" test ! -e "$T/home/.claude/.credentials.json"
+live_home_end >/dev/null
+fresh; kc kc-other 300; rm -f "$T/kc.args"; live_home_begin "$S"
+LIVE_HOME_SECURITY=$T/security python3 "$HERE/live_home.py" claude-home "$S/cfg" "$S/work" >/dev/null 2>&1
+t "claude-home: a fresh file wins and the keychain is not read" bash -c 'cmp -s "$1" "$2" && [ ! -e "$3" ]' _ "$S/cfg/.credentials.json" "$T/home/.claude/.credentials.json" "$T/kc.args"
+live_home_end >/dev/null
+fresh; stale; kc kc-soon 10; live_home_begin "$S"
+out=$(LIVE_HOME_SECURITY=$T/security python3 "$HERE/live_home.py" claude-home "$S/cfg" "$S/work"); rc=$?
+t "claude-home: stale file and a keychain login expiring within 45 min skips (rc 2), no copy" bash -c '[ "$2" = 2 ] && printf "%s" "$1" | grep -q "expires within 45 min" && [ ! -e "$3" ]' _ "$out" "$rc" "$S/cfg/.credentials.json"
+fresh; stale; kc kc-off 300; live_home_begin "$S"
+out=$(LIVE_HOME_KEYCHAIN=off LIVE_HOME_SECURITY=$T/security python3 "$HERE/live_home.py" claude-home "$S/cfg" "$S/work"); rc=$?
+t "claude-home: LIVE_HOME_KEYCHAIN=off never reads the keychain (rc 2)" test "$rc" = 2
+fresh; stale; live_home_begin "$S"
+out=$(env -u LIVE_HOME_SECURITY python3 "$HERE/live_home.py" claude-home "$S/cfg" "$S/work"); rc=$?
+t "claude-home: a fake LIVE_HOME_REAL without a stand-in never reads the real keychain (rc 2)" test "$rc" = 2
 
 # ---- the scratch codex home
 fresh; ( live_home_codex "$S/cx" >/dev/null; echo "$CODEX_HOME" > "$S/env" )

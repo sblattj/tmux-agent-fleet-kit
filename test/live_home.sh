@@ -3,7 +3,9 @@
 # live_home_claude / live_home_codex give the real CLIs a scratch home with a read-only copy of the login.
 #   live_home_begin T             call right after T (the test's scratch dir) exists
 #   live_home_claude DIR TRUST..  scratch CLAUDE_CONFIG_DIR (and FLEET_CLAUDE_HOME) at DIR, TRUST dirs pre-trusted;
-#                                 returns 2 and prints the reason when claude cannot be isolated (the caller skips)
+#                                 the login comes from ~/.claude/.credentials.json, or the macOS keychain when that
+#                                 file is stale or missing (#311); returns 2 and prints the reason when claude cannot be
+#                                 isolated (the caller skips)
 #   live_home_codex DIR           scratch CODEX_HOME at DIR with a copy of auth.json; returns 2 with the reason
 #   live_home_end                 in the EXIT cleanup, before T is removed: PASS/FAIL lines, returns 1 on a change
 # Self-test: test/test_live_home.sh.
