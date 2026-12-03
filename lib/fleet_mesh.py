@@ -230,7 +230,8 @@ def has_mesh(name, entry):
         xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
         return _has_fleet(_read_json(os.path.join(xdg, "opencode", "opencode.json")), "mcp")
     if cli == "kiro":
-        kh = os.environ.get("KIRO_HOME") or os.path.join(home, ".kiro")
+        # an ACP kiro lane reads its own home (roster kiroHome, issue #294)
+        kh = entry.get("kiroHome") or os.environ.get("KIRO_HOME") or os.path.join(home, ".kiro")
         return _has_fleet(_read_json(os.path.join(kh, "settings", "mcp.json")))
     if cli == "agy":
         ah = os.environ.get("FLEET_AGY_HOME") or os.path.join(home, ".gemini")

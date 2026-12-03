@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Issue #294: kiro over ACP. `fleet launch --cli kiro --transport acp` builds the lane's own KIRO_HOME
+# (install/kiro-lane-home.sh: allow-all preset at user scope, role agents, fleet mesh, steering, chat.defaultAgent),
+# hands it to the agent in the host config (env KIRO_HOME, KIRO_API_KEY unset), records it in the roster (kiroHome)
+# for lifecycle code, runs /goal as kiro's bundled goal workflow (_kiro/workflow/new then invoke) and proves the
+# run_start marker where kiro_probe goal looks, refuses a v2 session id, and never writes the source home.
+# Offline: the stub ACP agent (test/stubs/acp-agent) in kiro mode, scratch state, HOME, tmux -L socket.
+# The live acceptance runs against real kiro-cli are test/test_acp_kiro_live.sh (ACP_LIVE=1). Exit 1 on any FAIL.
+set -u
+for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+. "$(dirname "$0")/no_host_roles.sh"
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+FLEET=$HERE/../bin/fleet
+T=$(mktemp -d "${TMPDIR:-/tmp}/fleetacpk.XXXXXX")
+export HOME=$T/home XDG_CONFIG_HOME=$T/home/.config
+unset KIRO_HOME
+export KIRO_API_KEY=stub-not-a-key  # the host must drop it, as the human's kiro-cli wrapper does
+export FLEET_TMUX_SOCKET=fleetacpk-$$
+export FLEET_TMUX_SESSION=acpksess
+export FLEET_STATE=$T/state
+export FLEET_DIR=$T
+export FLEET_NO_DESKS=1
+export FLEET_CLAUDE_HOME=$T/claude-home
+export FLEET_STOP_WAIT=1
+export FLEET_ACP_STOP_WAIT=2
+export FLEET_ACP_START_T=30
+export FLEET_PROOF_TIMEOUT=20
+export STUB_ACP_STORE=$T/stub-store
+export STUB_ACP_SID_PREFIX=sess_
+export FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent"
+mkdir -p "$FLEET_STATE" "$STUB_ACP_STORE" "$HOME/.kiro/settings" "$HOME/.kiro/agents" "$T/work"
+. "$(dirname "$0")/reap_run_procs.sh"
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"; [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+FAILS=0
+t() { # label cmd...
+  local label=$1; shift
+  if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi
+}
+A=$FLEET_STATE/acp
+rj() { jq -r --arg n "$1" ".[\$n].$2 // empty" "$FLEET_STATE/roster.json"; }
+cj() { jq -r "$2" "$A/$1.config.json"; }
+store() { jq -r "$2" "$STUB_ACP_STORE/$1.json"; }
+wait_for() { local i; for i in $(seq 75); do eval "$1" && return 0; sleep 0.2; done; return 1; }
+manifest() { (cd "$1" && find . -print0 | sort -z | xargs -0 stat -f '%N %z %m %p' 2>/dev/null) | shasum | cut -d' ' -f1; }
+
+# the human's own home: their defaults, an MCP server of theirs, an agent of theirs; no fleet agents, no preset
+printf '{"chat.defaultAgent":"main","chat.defaultModel":"some-model","chat.agentEngine":"v3"}\n' > "$HOME/.kiro/settings/cli.json"
+printf '{"mcpServers":{"theirs":{"command":"true","args":[]}}}\n' > "$HOME/.kiro/settings/mcp.json"
+printf '{"name":"main","prompt":"mine"}\n' > "$HOME/.kiro/agents/main.json"
+SRC_BEFORE=$(manifest "$HOME/.kiro")
+printf 'reply hi\n' > "$T/p1.txt"
+
+# ---- (1) launch: the lane home, the config handed to the agent, the roster row
+out=$("$FLEET" launch --no-proof --cli kiro --dir "$T/work" --transport acp k1 prompt "$T/p1.txt" 2>&1); rc=$?
+echo "$out" | sed 's/^/  | /'
+t "launch kiro over acp exits 0" test "$rc" = 0
+LH=$FLEET_STATE/acp/kiro/k1
+t "roster kiroHome is the lane's own home" test "$(rj k1 kiroHome)" = "$LH"
+t "lane home: allow-all preset at user scope" test "$(cat "$LH/settings/permissions.yaml")" = "$(printf 'rules: []\npolicies:\n  - allow-all')"
+t "lane home: role agent fleet-worker with its deny rules" jq -e '[.permissions.rules[] | select(.effect == "deny") | .match[]] | index("fleet launch*")' "$LH/agents/fleet-worker.json"
+t "lane home: every role agent (a mode switch finds them)" test "$(ls "$LH/agents" | grep -c '^fleet-.*\.json$')" -ge 9
+t "lane home: steering carries the fleet rules" grep -q 'Fleet operating rules' "$LH/steering/AGENTS.fleet.md"
+t "lane home: fleet mesh MCP added" jq -e '.mcpServers.fleet.args[0] | endswith("lib/fleet_mesh.py")' "$LH/settings/mcp.json"
+t "lane home: the human's own MCP server kept" jq -e '.mcpServers.theirs' "$LH/settings/mcp.json"
+t "lane home: chat.defaultAgent is the role" jq -e '."chat.defaultAgent" == "fleet-worker" and ."chat.defaultModel" == "some-model"' "$LH/settings/cli.json"
+t "host config: env KIRO_HOME is the lane home" test "$(cj k1 .env.KIRO_HOME)" = "$LH"
+t "host config: KIRO_API_KEY unset" jq -e '.unset | index("KIRO_API_KEY")' "$A/k1.config.json"
+t "host config: mode fleet-worker via set_config_option" test "$(cj k1 .config.mode)" = fleet-worker
+t "host config: the mode is required (a mode that does not take fails the start)" jq -e '.requireConfig | index("mode")' "$A/k1.config.json"
+t "default kiro argv runs acp --agent-engine v3" python3 -c '
+import sys; sys.path.insert(0, sys.argv[1]); import fleet_acp_host as h
+sys.exit(0 if h.default_argv("kiro")[1:] == ["acp", "--agent-engine", "v3"] else 1)' "$HERE/../lib"
+SID1=$(rj k1 session_id)
+t "session id is v3-shaped" test "${SID1#sess_}" != "$SID1"
+t "agent ran with KIRO_HOME = lane home" test "$(store "$SID1" .env.KIRO_HOME)" = "$LH"
+t "agent ran without KIRO_API_KEY" test "$(store "$SID1" .env.KIRO_API_KEY_set)" = false
+t "mode set on the session" wait_for '[ "$(store "$SID1" .config.mode)" = fleet-worker ]'
+
+# ---- (2) reopen keeps the home and rebuilds the preset (a deleted preset never leaves the lane asking)
+"$FLEET" stop k1 >/dev/null 2>&1
+rm -f "$LH/settings/permissions.yaml"
+out=$("$FLEET" reopen --no-proof k1 2>&1); rc=$?
+t "reopen exits 0" test "$rc" = 0 || echo "$out" | sed 's/^/  | /'
+t "reopen keeps the same lane home" test "$(cj k1 .kiroHome)" = "$LH"
+t "reopen rebuilt the allow-all preset" grep -qx '  - allow-all' "$LH/settings/permissions.yaml"
+t "reopen loads the same session" wait_for '[ "$(store "$SID1" ".loads // 0")" -ge 1 ]'
+"$FLEET" stop k1 >/dev/null 2>&1
+
+# ---- (3) goal: kiro's bundled goal workflow, the run_start marker where kiro_probe goal looks, lifecycle sees it
+"$HERE/../bin/fleet-goal" new "$T/g.json" --goal "make the thing" >/dev/null
+"$HERE/../bin/fleet-goal" condition "$T/g.json" > "$T/g.txt"
+export STUB_WF_SECS=8
+out=$("$FLEET" launch --cli kiro --dir "$T/work" --transport acp k2 goal "$T/g.txt" 2>&1); rc=$?
+echo "$out" | sed 's/^/  | /'
+t "goal launch exits 0" test "$rc" = 0
+t "goal launch proves the goal armed" grep -q 'goal=armed' <<< "$out"
+F2=$A/k2.frames.jsonl
+t "workflow/new: bundled://goal on the lane's session" jq -se --arg s "$(rj k2 session_id)" \
+  'map(.msg? // .m? // .) | map(select(.method? == "_kiro/workflow/new")) | .[0].params | .workflowPath == "bundled://goal" and .parentSessionId == $s and .sessionId == $s' "$F2"
+t "workflow/new: max_iterations is a string" jq -se \
+  'map(.msg? // .m? // .) | map(select(.method? == "_kiro/workflow/new")) | .[0].params.inputs | (.max_iterations | type) == "string" and (.prompt | contains("g.json"))' "$F2"
+t "workflow/invoke sent" grep -q '_kiro/workflow/invoke' "$F2"
+t "no /goal typed as a prompt" bash -c "! grep -F 'session/prompt' '$F2' | grep -qF '/goal'"
+t "status busy while the workflow runs" bash -c "python3 '$HERE/../lib/fleet_acp_host.py' ctl k2 status | jq -e '.turn == \"busy\" and .workflow.status == \"running\"'"
+t "status idle once run_complete arrives" wait_for "python3 '$HERE/../lib/fleet_acp_host.py' ctl k2 status | jq -e '.turn == \"idle\" and .workflow.status == \"completed\"' >/dev/null"
+KM=$(ls "$(rj k2 kiroHome)"/sessions/*/"$(rj k2 session_id)"/messages.jsonl 2>/dev/null)
+t "run_start marker in the lane home's messages.jsonl" grep -q 'workflow/run_start' "$KM"
+t "lifecycle reads the goal from the lane home (roster kiroHome)" \
+  bash -c "'$FLEET' tick 2>/dev/null | grep -E '(^|[^a-z0-9])k2([^a-z0-9]|$)' | grep -q achieved"
+"$FLEET" stop k2 >/dev/null 2>&1
+
+# ---- (4) a v2 session id (no sess_ prefix) fails the start: no goal workflow, no preset, no session/load on v2
+out=$(STUB_ACP_SID_PREFIX= "$FLEET" launch --no-proof --cli kiro --dir "$T/work" --transport acp k3 prompt "$T/p1.txt" 2>&1); rc=$?
+t "v2 session id refused" test "$rc" != 0
+t "v2 refusal says why" grep -q 'not a v3 session' "$A/k3.host.log"
+
+# ---- (5) a role with hooks stays on tmux
+mkdir -p "$T/roles"; cp "$HERE/../roles/"* "$T/roles/"
+jq '.hooks = {agentSpawn: [{command: "true"}]}' "$HERE/../roles/worker.kiro.json" > "$T/roles/worker.kiro.json"
+out=$(FLEET_ROLES_DIR=$T/roles "$FLEET" launch --dry-run --cli kiro --dir "$T/work" --transport acp k4 prompt "$T/p1.txt" 2>&1); rc=$?
+t "role with hooks refused under --transport acp" test "$rc" != 0
+t "hooks refusal names tmux" grep -q 'hooks do not fire over ACP' <<< "$out"
+
+# ---- (6) builder guards: never the source home, never without the preset
+out=$(bash "$HERE/../install/kiro-lane-home.sh" "$HOME/.kiro" worker "$HOME/.kiro" 2>&1); rc=$?
+t "builder refuses the source home as a lane home" test "$rc" != 0
+out=$(bash "$HERE/../install/kiro-lane-home.sh" "$T/lh-x" nosuchrole 2>&1); rc=$?
+t "builder fails on an unknown role" test "$rc" != 0
+
+# ---- (7) the human's own kiro home is unchanged (acceptance 4)
+t "source ~/.kiro unchanged" test "$(manifest "$HOME/.kiro")" = "$SRC_BEFORE"
+t "source ~/.kiro has no preset" test ! -e "$HOME/.kiro/settings/permissions.yaml"
+
+[ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAILED"; exit 1; }

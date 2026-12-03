@@ -106,6 +106,7 @@ t "(3) reopen runs the proof and passes: the earlier start's rows do not count" 
 t "(3) the reopen logged its ACP proof" bash -c '[ "$(grep -c "on acp danger proof ok" "$1")" -ge 2 ]' _ "$FLEET_STATE/log/fleet.log"
 
 # ---- (4) kiro: session id from the host, the allow-all preset in the lane home
+export STUB_ACP_SID_PREFIX=sess_  # the host refuses a kiro session id that is not v3-shaped (#294)
 KH=$T/kiro-home; mkdir -p "$KH/settings"; printf 'rules: []\npolicies:\n  - allow-all\n' > "$KH/settings/permissions.yaml"
 t "(4) kiro host up" host_up kr "$(cfg kr worker kiro "$(jq -nc --arg h "$KH" '{kiroHome:$h, env:{KIRO_HOME:$h}}')")"
 out=$(chk kr); rc=$?

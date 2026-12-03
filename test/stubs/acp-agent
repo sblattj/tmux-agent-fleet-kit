@@ -10,6 +10,10 @@ Prompt texts it understands (anything else answers "ECHO: <text>"):
   recall           answers "NONCE <n>" from the session store (or "NONCE none")
   sleep S          a turn that lasts S seconds; session/cancel ends it with stopReason cancelled
   perm             asks session/request_permission (allow_once, allow_always, reject_once) and answers the outcome
+kiro mode (issue #294): STUB_ACP_SID_PREFIX=sess_ makes v3-shaped session ids; _kiro/workflow/new and invoke run a
+fake goal workflow that notifies run_start, writes kiro's steer marker lines to
+$KIRO_HOME/sessions/stub/<sid>/messages.jsonl, and notifies run_complete after $STUB_WF_SECS (default 1) seconds.
+session/new records env (KIRO_HOME, and whether KIRO_API_KEY is set) in the session store.
 Like an adapter that runs the real CLI below it, it starts a child (sleep) in its own process group and writes
 "<own pid> <child pid>" to $STUB_ACP_STORE/pids.<own pid>, so a test can prove stop leaves no agent processes.
 session/set_config_option answers configOptions with the currentValue, like opencode (issue #293). It errors on
@@ -106,6 +110,31 @@ def prompt(mid, p):
     send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": stop}})
 
 
+workflows = {}
+
+
+def wf_marker(sid, d):
+    kh = os.environ.get("KIRO_HOME")
+    if not kh:
+        return
+    dd = os.path.join(kh, "sessions", "stub", sid)
+    os.makedirs(dd, exist_ok=True)
+    with open(os.path.join(dd, "messages.jsonl"), "a") as f:
+        f.write(json.dumps({"id": "wf-progress-" + str(uuid.uuid4()), "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "payload": {"type": "user", "source": "steer", "content": json.dumps(d)}}) + "\n")
+
+
+def run_workflow(wid, wp):
+    sid = wp.get("parentSessionId")
+    start = {"workflowId": wid, "workflowName": "goal", "inputs": wp.get("inputs"), "parentSessionId": sid}
+    send({"jsonrpc": "2.0", "method": "_kiro/workflow/run_start", "params": start})
+    wf_marker(sid, dict(start, method="_kiro/workflow/run_start"))
+    time.sleep(float(os.environ.get("STUB_WF_SECS", "1")))
+    done = {"workflowId": wid, "status": "completed", "finalState": {"workflowName": "goal", "status": "completed"}}
+    wf_marker(sid, dict(done, method="_kiro/workflow/run_complete"))
+    send({"jsonrpc": "2.0", "method": "_kiro/workflow/run_complete", "params": done})
+
+
 def handle(m):
     meth, p, mid = m.get("method"), m.get("params") or {}, m.get("id")
     if mid is not None and meth is None:  # an answer to our request
@@ -117,9 +146,10 @@ def handle(m):
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True},
                                                       "agentInfo": {"name": "stub-acp", "version": "0"}}})
     elif meth == "session/new":
-        sid = str(uuid.uuid4())  # a uuid, as claude resume requires
+        sid = os.environ.get("STUB_ACP_SID_PREFIX", "") + str(uuid.uuid4())  # a uuid, as claude resume requires
         save(sid, {"history": [], "config": {}, "cwd": p.get("cwd"), "mcp": p.get("mcpServers"),
-                   "metas": [["new", p.get("_meta")]]})
+                   "metas": [["new", p.get("_meta")]],
+                   "env": {"KIRO_HOME": os.environ.get("KIRO_HOME"), "KIRO_API_KEY_set": "KIRO_API_KEY" in os.environ}})
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid,
                                                       "modes": {"currentModeId": "default", "availableModes": [
                                                           {"id": "default", "name": "Default"}, {"id": "yolo", "name": "Yolo"}]}}})
@@ -163,6 +193,17 @@ def handle(m):
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif meth == "session/prompt":
         threading.Thread(target=prompt, args=(mid, p), daemon=True).start()
+    elif meth == "_kiro/workflow/new":
+        wid = "wf_" + uuid.uuid4().hex[:16]
+        workflows[wid] = p
+        send({"jsonrpc": "2.0", "id": mid, "result": {"workflowId": wid, "initialState": {"status": "pending"}}})
+    elif meth == "_kiro/workflow/invoke":
+        wp = workflows.get(p.get("workflowId"))
+        if wp is None:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "no such workflow"}})
+            return
+        send({"jsonrpc": "2.0", "id": mid, "result": {"status": "running"}})
+        threading.Thread(target=run_workflow, args=(p["workflowId"], wp), daemon=True).start()
     elif meth == "session/cancel":
         cancelled[p.get("sessionId")] = True
     elif mid is not None:

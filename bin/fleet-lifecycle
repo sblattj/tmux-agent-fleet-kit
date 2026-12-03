@@ -161,7 +161,9 @@ resume_cmd() { # name -> native command that resumes the lane's session
     claude) printf '%s --resume %s -n %s' "$b" "$sid" "$1" ;;
     codex) printf '%s resume %s' "$b" "$sid" ;;
     opencode) printf '%s -s %s %s' "$b" "$sid" "$dir" ;;
-    kiro) printf '%s chat --agent-engine v3 --trust-all-tools --trust-workspace --resume-id %s' "$b" "$sid" ;;
+    kiro) local kh; kh=$(roster_get "$1" kiroHome)  # issue #294: an ACP kiro lane's session lives in its own home
+          [ -z "$kh" ] || printf 'KIRO_HOME=%q ' "$kh"
+          printf '%s chat --agent-engine v3 --trust-all-tools --trust-workspace --resume-id %s' "$b" "$sid" ;;
     agy) printf '%s --dangerously-skip-permissions --conversation %s' "$b" "$sid" ;;
   esac
 }
@@ -362,10 +364,33 @@ def opencode_goal(e):
     return state, since
 
 
+_KIRO_HOMES = None
+
+
+def kiro_homes():
+    """Every KIRO_HOME a lane's sessions can live in: each ACP kiro lane's own home (roster kiroHome, issue #294),
+    then the shared one."""
+    global _KIRO_HOMES
+    if _KIRO_HOMES is None:
+        hs = []
+        for e in load_roster().values():
+            h = e.get("kiroHome") if isinstance(e, dict) else None
+            if h and h not in hs:
+                hs.append(h)
+        _KIRO_HOMES = hs + ([KIRO_HOME] if KIRO_HOME not in hs else [])
+    return _KIRO_HOMES
+
+
 def kiro_dir(sid):
-    # sessions/<cwdhash>/<sid>/ ; glob by sid (the cwd hash isn't in the roster)
-    fs = glob.glob(os.path.join(KIRO_HOME, "sessions", "*", sid)) if sid else []
-    return fs[0] if fs else None
+    # sessions/<cwdhash>/<sid>/ ; glob by sid (the cwd hash isn't in the roster). kiro session ids are unique uuids,
+    # so the first home holding the sid is the lane's.
+    if not sid:
+        return None
+    for h in kiro_homes():
+        fs = glob.glob(os.path.join(h, "sessions", "*", sid))
+        if fs:
+            return fs[0]
+    return None
 
 
 def kiro_msgs(sid):

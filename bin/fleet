@@ -422,8 +422,10 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
            extra="$extra INITIAL_AGENT_MODE=agent-full-access CODEX_PATH=$(printf '%q' "$bin")" ;;  # #300: the adapter runs this codex
     opencode|kiro) # the role agent, when installed, is the session's mode config option (design 3)
       case $rflags in *"--agent fleet-$role"*) acfg=$(jq -c --arg r "fleet-$role" '. + {mode: $r}' <<< "$acfg") ;; esac
-      # opencode: a mode that does not take fails the start, since allow is on and the role's deny rules ride on it
-      if [ "$cli" = opencode ]; then acp_opencode; if jq -e 'has("mode")' <<< "$acfg" >/dev/null; then req='["mode"]'; fi; fi ;;
+      # a mode that does not take fails the start, since allow (opencode) or the allow-all preset (kiro, #294) is on and
+      # the role's deny rules ride on it
+      if [ "$cli" = opencode ]; then acp_opencode; fi
+      if jq -e 'has("mode")' <<< "$acfg" >/dev/null; then req='["mode"]'; fi ;;
   esac
   if [ "$resume" = 0 ]; then prompt=$text; elif [ -n "$rpin" ]; then prompt=$(cat "$rpin"); fi
   extra="$extra FLEET_TRANSPORT=acp"
@@ -431,6 +433,7 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
     --arg sid "$([ "$resume" = 1 ] && printf '%s' "$sid")" --arg prompt "$prompt" --arg cli "$cli" --arg name "$name" \
     --arg role "$role" --argjson meta "$meta" --argjson req "$req" '{name:$name, cli:$cli, role:$role, meta:$meta, argv:$argv, cwd:$cwd, mcpServers:$mcp, config:$cfg, requireConfig:$req, mode:(if $mode=="" then null else $mode end),
       sessionId:(if $sid=="" then null else $sid end), loadMethod:"session/load", prompt:(if $prompt=="" then null else $prompt end)}')
+  [ "$cli" != kiro ] || acp_kiro_config
   cmd="python3 $(printf '%q' "$ROOT/lib/fleet_acp_host.py") serve $name"
 }
 
@@ -449,6 +452,26 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
 }
 
 proof_claude_acp() { proof_acp "$1"; }  # issue #296's claude entry point; the check itself is #299's (lib/fleet_acp_check.py)
+
+acp_kiro_config() { # issue #294: the lane's own KIRO_HOME (allow-all preset, roles, mesh, steering) and /goal as a workflow
+  # kiro v3 refuses --trust-all-tools under acp; the allow-all preset at user scope replaces it, in a home of the lane's
+  # own so the human's ~/.kiro never turns allow-all. A reopen keeps the home the roster recorded (its sessions live there).
+  local lh= obj
+  [ "$resume" = 0 ] || lh=$(roster_get "$name" kiroHome)
+  lh=${lh:-$STATE/acp/kiro/$name}
+  if [ "$dry" = 1 ]; then printf '## kiro lane home (dry run: not built) %s\n' "$lh" >&2
+  else
+    local out; out=$(bash "$ROOT/install/kiro-lane-home.sh" "$lh" "$role" 2>&1) || die "kiro lane home for $name: ${out#FAIL }"
+    lh=${out##*$'\n'}  # the home is the last line; warnings may come before it
+  fi
+  acpcfg=$(jq -c --arg h "$lh" '.kiroHome = $h | .env = ((.env // {}) + {KIRO_HOME: $h}) | .unset = ((.unset // []) + ["KIRO_API_KEY"] | unique)' <<< "$acpcfg")
+  # /goal typed as a prompt is plain text over ACP (probe r20): the host runs kiro's bundled goal workflow instead
+  if [ "$resume" = 0 ] && [ "$mode" = goal ]; then
+    case $text in "/goal --max "*) ;; *) die "kiro goal text must start with '/goal --max N': ${text:0:40}" ;; esac
+    obj=${text#/goal --max }; local gmax=${obj%% *}; obj=${obj#"$gmax" }
+    acpcfg=$(jq -c --arg o "$obj" --arg m "$gmax" '.goal = {prompt: $o, maxIterations: $m} | .prompt = null' <<< "$acpcfg")
+  fi
+}
 
 acp_start() { # write the script and config, start the host detached (no pane), wait for its session, write the roster
   local adir=$STATE/acp st= hpid wpid
@@ -474,6 +497,13 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
     python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2
   fi
+  local kh kgoal=
+  kh=$(jq -r '.kiroHome // empty' <<< "$acpcfg")  # issue #294: lifecycle reads this lane's sessions from its own home
+  [ -z "$kh" ] || roster_merge "$name" "$(jq -nc --arg h "$kh" '{kiroHome:$h}')"
+  if [ -n "$kh" ] && [ "$mode" = goal ] && [ "$resume" = 0 ] && [ "$noproof" = 0 ]; then # the goal workflow's run_start, where kiro_probe looks
+    if poll 'kiro_probe goal "$kh" "$sid"' "$PROOF_T"; then kgoal=armed
+    else die "kiro goal for $name not started: no goal workflow run_start in $kh/sessions/*/$sid/messages.jsonl after ${PROOF_T}s; see $adir/$name.host.log"; fi
+  fi
   flog "$name launched cli=$cli mode=$mode transport=acp host=$hpid session=$sid"
   local envj='{}' i
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
@@ -485,7 +515,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   # tmux proof and fleet-lifecycle's opencode_goal, so goal=active is observed, not assumed
   local gstate=n/a
   if [ "$mode" = goal ]; then
-    gstate=unverified
+    gstate=${kgoal:-unverified}  # kiro: armed by the run_start poll above (#294)
     if [ "$cli" = opencode ] && [ "$noproof" = 0 ]; then
       poll 'curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -e --arg i "$sid" "[.[]|select(.id==\$i)]|first|((.metadata.goal.state // \"\")==\"active\" or ((.title // \"\")|startswith(\"▶\")))" >/dev/null 2>&1' "$PROOF_T" \
         || die "opencode goal for $name not active after ${PROOF_T}s (ACP host up, session $sid; $adir/$name.frames.jsonl)"
@@ -883,7 +913,15 @@ cmd_launch() {
       elif [ "$role" = probe ]; then die "opencode agent fleet-probe not installed (run install/opencode.sh); a probe lane never launches without its allowlist"
       else printf 'warn: opencode agent fleet-%s not installed (%s/opencode/opencode.json); launching without role %s (run install/opencode.sh)\n' "$role" "${XDG_CONFIG_HOME:-$HOME/.config}" "$role" >&2; fi ;;
     kiro)
-      if [ -f "${KIRO_HOME:-$HOME/.kiro}/agents/fleet-$role.json" ]; then rflags=" --agent fleet-$role"
+      if [ "$transport" = acp ]; then # issue #294: the lane's own KIRO_HOME gets every role agent from roles/ (acp_kiro_config)
+        local krole=${FLEET_ROLES_DIR:-$rdir}/$role.kiro.json  # the file install/kiro-lane-home.sh builds the agent from
+        [ -f "$krole" ] || die "role file missing: $krole"
+        # hooks do not fire under kiro ACP (probe r28/r30): a role that needs them stays on tmux
+        if jq -e '(.hooks // {}) | length > 0' "$krole" >/dev/null 2>&1; then
+          die "--transport acp: kiro role $role sets hooks, and kiro hooks do not fire over ACP; use --transport tmux"
+        fi
+        rflags=" --agent fleet-$role"
+      elif [ -f "${KIRO_HOME:-$HOME/.kiro}/agents/fleet-$role.json" ]; then rflags=" --agent fleet-$role"
       elif [ "$role" = probe ]; then die "kiro agent fleet-probe not installed (run install/kiro.sh); a probe lane never launches without its allowlist"
       else printf 'warn: kiro agent fleet-%s not installed (%s/agents/fleet-%s.json); launching without role %s (run install/kiro.sh)\n' "$role" "${KIRO_HOME:-$HOME/.kiro}" "$role" "$role" >&2; fi ;;
     agy)

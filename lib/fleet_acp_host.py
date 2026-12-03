@@ -169,6 +169,7 @@ class Host:
         self.queue = []  # prompt texts waiting for the turn to end
         self.qcond = threading.Condition(self.lock)
         self.turn = None  # {"id", "text", "since"} while a session/prompt is out
+        self.wf = None  # kiro goal workflow (#294): {"id", "done": Event, "status"} from invoke to run_complete
         self.sid = None
         self.state = "starting"
         self.last_stop = None
@@ -216,7 +217,8 @@ class Host:
                     "queue": len(self.queue), "prompts": self.prompts, "lastStop": self.last_stop,
                     "mode": self.cfg.get("mode"), "config": self.cfg.get("config") or {},
                     "observedMode": self.observed_mode, "initialMode": self.initial_mode,
-                    "configErrors": self.config_errors, "permCanary": self.perm_canary, "startedAt": self.started}
+                    "configErrors": self.config_errors, "permCanary": self.perm_canary, "startedAt": self.started,
+                    "workflow": {"id": self.wf["id"], "status": self.wf["status"]} if self.wf else None}
 
     def write_status(self):
         with self.lock:  # one writer at a time: the socket threads and the prompter all update it
@@ -316,8 +318,13 @@ class Host:
                     q = self.pending.pop(m["id"], None)
                 if q:
                     q.put(m)
+            elif m.get("method") == "_kiro/workflow/run_complete":
+                self.on_workflow_complete(m.get("params") or {})
         # the agent's stdout closed: it exited (or is about to)
         with self.lock:
+            if self.wf:
+                self.wf["status"] = self.wf["status"] if self.wf["done"].is_set() else "agent exited"
+                self.wf["done"].set()
             for q in self.pending.values():
                 q.put({"error": {"code": -32001, "message": "agent exited"}})
             self.pending.clear()
@@ -382,6 +389,9 @@ class Host:
             sid = (r.get("result") or {}).get("sessionId")
             if not sid:
                 raise RuntimeError("session/new gave no sessionId: %s" % json.dumps(r)[:400])
+            if self.cfg.get("cli") == "kiro" and not str(sid).startswith("sess_"):
+                # v2 answers bare uuids and has no goal workflow, allow-all preset or session/load (probe r2, r4)
+                raise RuntimeError("kiro session %s is not a v3 session (sess_...): is --agent-engine v3 in argv?" % sid)
             if not self.acquire_writer(sid):
                 raise RuntimeError("session %s has another writer" % sid)
             self.mode_from(r)
@@ -437,15 +447,65 @@ class Host:
                 if self.stopping:
                     return
                 text = self.queue.pop(0)
-                self.turn = {"text": text[:200], "since": now()}
-                self.prompts += 1
+                if isinstance(text, dict):  # kiro's goal workflow (#294), queued by run()
+                    self.turn = {"text": ("/goal " + text["goal"].get("prompt", ""))[:200], "since": now()}
+                    self.prompts += 1
+                else:
+                    self.turn = {"text": text[:200], "since": now()}
+                    self.prompts += 1
             self.write_status()
+            if isinstance(text, dict):
+                stop = self.run_goal_workflow(text["goal"])
+                with self.lock:
+                    self.turn = None
+                    self.last_stop = stop
+                self.write_status()
+                continue
             r = self.call("session/prompt", {"sessionId": self.sid, "prompt": [{"type": "text", "text": text}]},
                           timeout=None)
             with self.lock:
                 self.turn = None
                 self.last_stop = (r.get("result") or {}).get("stopReason") or ("error: %s" % json.dumps(r.get("error")))
             self.write_status()
+
+    # ------------------------------------------------------------ kiro's goal workflow (#294)
+    def run_goal_workflow(self, goal):
+        """/goal typed over ACP is plain text (probe r20). kiro runs it as its bundled goal workflow: _kiro/workflow/new
+        (max_iterations is a string), then _kiro/workflow/invoke, which answers at once; _kiro/workflow/run_start and,
+        when the loop ends, run_complete follow as notifications, and kiro writes both to the parent session's
+        messages.jsonl (the marker `fleet` kiro_probe goal reads). The turn stays busy until run_complete, so queued
+        prompts wait for the goal and status reads busy. Returns the stop reason."""
+        params = {"workflowPath": "bundled://goal", "parentSessionId": self.sid, "sessionId": self.sid,
+                  "inputs": {"prompt": goal.get("prompt") or "", "max_iterations": str(goal.get("maxIterations") or 20)}}
+        r = self.call("_kiro/workflow/new", params, 120)
+        wid = (r.get("result") or {}).get("workflowId")
+        if not wid:
+            self.log("FAIL goal workflow/new: %s" % json.dumps(r.get("error") or r)[:400])
+            return "error: workflow/new %s" % json.dumps(r.get("error") or r)[:200]
+        with self.lock:
+            self.wf = {"id": wid, "done": threading.Event(), "status": "running"}
+        self.write_status()
+        r = self.call("_kiro/workflow/invoke", {"workflowId": wid}, 120)
+        if "error" in r:
+            with self.lock:
+                self.wf["status"] = "invoke failed"
+            self.log("FAIL goal workflow/invoke %s: %s" % (wid, json.dumps(r["error"])[:400]))
+            return "error: workflow/invoke %s" % json.dumps(r["error"])[:200]
+        self.log("goal workflow %s invoked" % wid)
+        while not self.wf["done"].wait(1.0):
+            if self.stopping:
+                return "stopping"
+        self.log("goal workflow %s %s" % (wid, self.wf["status"]))
+        return "workflow %s" % self.wf["status"]
+
+    def on_workflow_complete(self, params):
+        with self.lock:
+            wf = self.wf
+            if not wf or params.get("workflowId") != wf["id"]:
+                return
+            wf["status"] = params.get("status") or "completed"
+            wf["done"].set()
+        self.write_status()
 
     # ------------------------------------------------------------ the control socket
     def handle(self, conn):
@@ -628,6 +688,8 @@ class Host:
             self.state = "ready"
             if self.cfg.get("prompt"):
                 self.queue.insert(0, self.cfg["prompt"])
+            if self.cfg.get("goal") and self.cfg.get("cli") == "kiro" and not self.cfg.get("sessionId"):
+                self.queue.insert(0, {"goal": self.cfg["goal"]})  # a reopen never re-arms: the loop lives in the session
             self.qcond.notify_all()
         self.write_status()
         self.log("ready session=%s" % self.sid)
