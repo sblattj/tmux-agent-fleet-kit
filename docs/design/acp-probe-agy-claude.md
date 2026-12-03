@@ -83,10 +83,20 @@ run's child list (only claude and the mesh).
 `extraArgs.settings` = `roles/probe.claude.json` together with the probe options also held (same result). The
 `advisor` tool is server-side and read-only, and `--tools` does not remove it.
 
+**Which setting is load-bearing: `tools`.** The probe run loaded user settings (child argv
+`--setting-sources=user,project,local`) and still wrote nothing, so `settingSources` was not what stopped it. A
+one-factor check (2026-12-02): `settingSources: ["project","local"]` + `strictMcpConfig`, no `tools`, client set to
+**reject**. The child got `--tools=default --setting-sources=project,local --permission-mode=bypassPermissions`. Both
+files were written with **0 permission requests**. Under `bypassPermissions` (SKIPVAR) the adapter sends the host no
+permission request at all (the control above also wrote with 0), so neither user allow rules nor the host policy
+decides anything. Only the tool list the model is given does. `settingSources: ["project","local"]` is worth adding
+(it drops user hooks and allow rules if the lane ever runs without bypass), but it is not the guard.
+
 **What this means for the kit:** the claude probe role can move to ACP once #296 lands. The host puts
 `tools` + `strictMcpConfig` in `_meta.claudeCode.options`, passes the mesh, `fleet-probe` and the role's direct
 servers (`lib/fleet_mcp_direct.py render`) as ACP `mcpServers`, and sends all of it again on every `session/load`.
-Keep the probe's host policy at **reject** (#292) as a second net.
+The `tools` allowlist is the only guard on a bypass lane. The host policy (#292) is a second net only if the probe
+lane drops bypass (no SKIPVAR, a non-bypass mode), because only then does a request reach the host.
 
 ## Re-running
 
