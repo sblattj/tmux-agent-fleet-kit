@@ -356,9 +356,12 @@ OS=$T/otherfleet; mkdir -p "$OS/launch"
 cp "$FLEET_STATE/launch/ghost.sh" "$OS/launch/ghost.sh"
 bash "$OS/launch/ghost.sh" >/dev/null 2>&1 &
 OPID=$!
-# each process runs under a wrapper in its own fleet's launch/ dir, as lanes do: macOS hides another process's env, so
-# the nearest ancestor wrapper is what tells fleets apart (and it keeps the check independent of whatever runs the suite)
-printf '#!/usr/bin/env bash\n"$@" &\nwait\n' > "$OS/launch/run.sh"; cp "$OS/launch/run.sh" "$FLEET_STATE/launch/run.sh"
+# each process runs under a wrapper in its own fleet's launch/ dir that exports that fleet's FLEET_STATE, as the real
+# lane wrapper does (issue #330: without the export the other fleet's processes inherited this suite's FLEET_STATE, and
+# where the OS shows a process's env (Linux, CI macOS) the kit rightly took them for ours)
+for st in "$OS" "$FLEET_STATE"; do
+  printf '#!/usr/bin/env bash\nexport FLEET_STATE=%q\n"$@" &\nwait\n' "$st" > "$st/launch/run.sh"
+done
 inwrap() { # STATE CMD... -> pid of CMD, a child of STATE/launch/run.sh
   local st=$1 w c i; shift
   bash "$st/launch/run.sh" "$@" >/dev/null 2>&1 &
@@ -374,14 +377,18 @@ LPID=$!
 # a name held only through <claude home>/sessions/<pid>.json (issue #5): ours is an orphan, the other fleet's is not
 SPID=$(inwrap "$FLEET_STATE" sleep 300)
 OSPID=$(inwrap "$OS" sleep 300)
+# issue #330: one other-fleet holder with FLEET_STATE stripped from its own env, so only the ancestor wrapper can tell
+# the fleets apart, on every OS (the path a host that hides process env always takes)
+OAPID=$(inwrap "$OS" env -u FLEET_STATE sleep 300)
 mkdir -p "$FLEET_CLAUDE_HOME/sessions"
 printf '{"pid":%s,"name":"ghost"}\n' "$SPID" > "$FLEET_CLAUDE_HOME/sessions/$SPID.json"
 printf '{"pid":%s,"name":"ghost"}\n' "$OSPID" > "$FLEET_CLAUDE_HOME/sessions/$OSPID.json"
+printf '{"pid":%s,"name":"ghost"}\n' "$OAPID" > "$FLEET_CLAUDE_HOME/sessions/$OAPID.json"
 # issue #290: wait for each process's argv to show what cleanup matches on, then cross the 1 s quiet threshold with a
 # clock 5 s ahead (FLEET_NOW) instead of sleeping past it
 argv_has() { local i; for i in $(seq 100); do ps -p "$1" -o args= 2>/dev/null | grep -qF -- "$2" && return 0; sleep 0.05; done; return 1; }
 argv_has "$GPID" "launch/ghost.sh"; argv_has "$OPID" "launch/ghost.sh"; argv_has "$LPID" "statelink/launch/ghost.sh"
-argv_has "$OCPID" "-n ghost"; argv_has "$SPID" "sleep 300"; argv_has "$OSPID" "sleep 300"
+argv_has "$OCPID" "-n ghost"; argv_has "$SPID" "sleep 300"; argv_has "$OSPID" "sleep 300"; argv_has "$OAPID" "sleep 300"
 # cleanup --apply parks quiet1 with a compact, typed only into a drawn prompt: wait for the stub's "> " row
 for _ in $(seq 100); do tm capture-pane -p -t "$p2" | grep -Eq '^> ?$' && break; sleep 0.05; done
 LATER=$(( $(date +%s) + 5 ))
@@ -397,6 +404,7 @@ t "cleanup dry run: another fleet's same-named lane wrapper is not an orphan (#3
 t "cleanup dry run: another fleet's same-named claude is not an orphan (#304)" hasnt "$dry" "ORPHAN-PROC pid=$OCPID "
 t "cleanup dry run lists this fleet's process named ghost by a session file" has "$dry" "ORPHAN-PROC pid=$SPID lane=ghost"
 t "cleanup dry run: another fleet's process named ghost by a session file is not an orphan (#304)" hasnt "$dry" "ORPHAN-PROC pid=$OSPID "
+t "cleanup dry run: another fleet's holder with no FLEET_STATE env is told apart by its ancestor wrapper (#330)" hasnt "$dry" "ORPHAN-PROC pid=$OAPID "
 t "cleanup dry run: control, a healthy lane is not reported" hasnt "$dry" "live1"
 t "cleanup dry run: control, a quiet desk is never reported" hasnt "$dry" "deskl"
 t "cleanup dry run: control, the home window is not an orphan" hasnt "$dry" "ORPHAN-WINDOW home"
@@ -425,9 +433,10 @@ t "cleanup --apply --kill-orphans kills this fleet's wrapper started through a s
 t "cleanup --apply --kill-orphans leaves another fleet's same-named lane wrapper alive (#304)" kill -0 "$OPID"
 t "cleanup --apply --kill-orphans leaves another fleet's same-named claude alive (#304)" kill -0 "$OCPID"
 t "cleanup --apply --kill-orphans leaves another fleet's session-file holder alive (#304)" kill -0 "$OSPID"
+t "cleanup --apply --kill-orphans leaves another fleet's env-less holder alive (#330)" kill -0 "$OAPID"
 out=$(FLEET_ROLE=listener "$LC" cleanup --apply 2>&1); rc=$?
 t "role guard: a listener cannot cleanup --apply" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "role listener can.t cleanup"' _ "$rc" "$out"
-kill "$GPID" "$OPID" "$OCPID" "$LPID" "$SPID" "$OSPID" 2>/dev/null
+kill "$GPID" "$OPID" "$OCPID" "$LPID" "$SPID" "$OSPID" "$OAPID" 2>/dev/null
 pkill -f "$OS/launch/run.sh" 2>/dev/null; pkill -f "$FLEET_STATE/launch/run.sh" 2>/dev/null
 
 # ---- cleanup (7) STALE (#97): finished worker rows whose pane is gone and that went quiet are forgotten
