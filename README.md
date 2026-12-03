@@ -776,7 +776,7 @@ It prints one `STEP` line per step and is safe to run again with the same flags:
 1. **tools**: checks for `cloudflared` and `wrangler` and installs a missing one (`brew install cloudflared`, `bun add -g wrangler@<pinned>`, or `npm install -g`). A fleet that only joins doesn't need them; the relay's owner does. `--no-tools` skips this.
 2. **Cloudflare sign-ins** (only with `--cloudflare`, for whoever deploys or runs the relay): a missing `wrangler` or `cloudflared` login is handed to the AUTH desk with `fleet auth ask`. Join never opens a browser or logs in itself, and it runs both tools with any `CLOUDFLARE_*` credentials removed from the environment.
 3. **init**: makes this fleet's key and relay token (0600, under `$FLEET_STATE/relay/secrets/`) and `$FLEET_STATE/relay.json`, or reuses them on a rerun. It refuses a relay.json set up for another fleet name or relay.
-4. **peers**: adds each `--peer FLEET=PUB[:LANE,LANE]` (the local lanes that fleet may reach; default the desks).
+4. **peers**: adds each `--peer FLEET=PUB[:LANE,LANE]` (the local lanes that fleet may reach; default the desks). A `peers` in relay.json that is not an object (`[]`, null) counts as empty, as `fleet relay status` reads it, and is replaced.
 5. **registered**: asks the relay whether this fleet is admitted. If not, it writes `$FLEET_STATE/relay/join-request.txt`, a ready `fleet relay admit ...` line holding your public key and the token's SHA-256 (never the token). Send that line to the relay admin; once they run it, run join again. If you are the admin, pass `--admin-token-file` and it admits you on the spot.
 6. **start**: with `--start`, starts the relay agent once admitted (`fleet relay status`, `ls`, `stop`).
 

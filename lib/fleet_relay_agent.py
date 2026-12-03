@@ -817,7 +817,9 @@ def cmd_join(argv):
     if peers:
         with open(cfg_path) as f:
             doc = json.load(f)
-        doc.setdefault("peers", {}).update(peers)
+        if not isinstance(doc.get("peers"), dict):
+            doc["peers"] = {}  # a list, null or other non-object counts as empty, as load_config reads it (#336)
+        doc["peers"].update(peers)
         _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
         _step(results, "peers", "done", "set %s" % ", ".join(sorted(peers)))
     cfg = core.load_config()

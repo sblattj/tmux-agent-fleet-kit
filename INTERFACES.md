@@ -1840,7 +1840,7 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   `fleet auth ask --what ... --why "fleet relay join --cloudflare"` (FLEET_BIN) and a todo, never a login; both tools
   run with `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_API_KEY`, `CLOUDFLARE_EMAIL`, `CLOUDFLARE_ACCOUNT_ID` removed and
   `WRANGLER_SEND_METRICS=false`. `init` (as `init`, or reuse when relay.json names the same fleet and endpoint; any
-  other relay.json is refused), `peers` (merged into relay.json), `check`, `admit` (with `--admin-token-file`),
+  other relay.json is refused), `peers` (merged into relay.json; a `peers` that is not an object, such as `[]` or null, counts as empty and is replaced), `check`, `admit` (with `--admin-token-file`),
   `registered` (`GET /v1/roster` with this fleet's token lists it; else `relay/join-request.txt`, mode 0644, gets the
   line `fleet relay admit --admin-token-file <admin token file> --name N --pub B64 --token-sha256 HEX`, also printed),
   `start` (with `--start`, once registered; an agent already running is `ok`).

@@ -545,6 +545,28 @@ class TestRelayAgent(RelayAgentBase):
         with open(os.path.join(self.a.state, "relay.json")) as f:
             self.assertEqual(json.load(f)["self"]["name"], "a")
 
+    def test_join_peer_replaces_a_non_object_peers_and_keeps_other_keys(self):
+        # #336: "peers": [] (or any non-object) made join --peer die on list.update
+        cfg_path = os.path.join(self.a.state, "relay.json")
+        pub_c = base64.b64encode(os.urandom(32)).decode()
+        for bad in ({}, [], [{"name": "x"}], None, "nope"):  # {} is the control
+            with self.subTest(peers=bad):
+                with open(cfg_path) as f:
+                    doc = json.load(f)
+                doc["peers"] = bad
+                doc["note"] = "kept-%s" % os.urandom(2).hex()
+                with open(cfg_path, "w") as f:
+                    json.dump(doc, f)
+                p = self.a.fleet("relay", "join", "--name", "a", "--endpoint", self.relay.url, "--no-tools",
+                                 "--peer", "c=%s:ROUTE" % pub_c, check=False)
+                self.assertNotIn("Traceback", p.stderr, p.stderr)
+                self.assertIn("STEP peers      done", p.stdout, p.stdout + p.stderr)
+                with open(cfg_path) as f:
+                    after = json.load(f)
+                self.assertEqual(after["peers"], {"c": {"pub": pub_c, "allow": ["ROUTE"]}})
+                for k in ("self", "relay", "note"):
+                    self.assertEqual(after[k], doc[k])
+
     def test_revoked_token_stops_agent_with_auth_refused(self):
         self.assert_started(self.b, self.b.start())
         p = self.b.fleet("relay", "revoke", "b", "--admin-token-file", self.relay.admin_file)
