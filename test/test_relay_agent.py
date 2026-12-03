@@ -424,6 +424,7 @@ class TestRelayAgent(RelayAgentBase):
 
     def test_admit_cli_registers_fleet_from_relay_json(self):
         c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        self.addCleanup(c.stop)
         c.configure([(self.a, ["ROUTE"])])
         self.assertNotIn("c", self.relay.roster(self.a.token))
         p = c.admit()
@@ -433,6 +434,47 @@ class TestRelayAgent(RelayAgentBase):
         c.configure([(self.a, ["ROUTE"])])
         self.assertEqual(c.start().returncode, 0)
         self.assertTrue(wait_for(lambda: c.status() == "ok", 30), c.status() + c.log())
+
+    def test_init_then_admit_by_sha_then_messages_flow(self):
+        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        self.addCleanup(c.stop)
+        p = c.fleet("relay", "init", "--name", "c", "--endpoint", self.relay.url)
+        kv = dict(ln.split("=", 1) for ln in p.stdout.splitlines() if "=" in ln and " " not in ln.split("=", 1)[0])
+        cfg_path = os.path.join(c.state, "relay.json")
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+        key_file, token_file = cfg["self"]["key_file"], cfg["relay"]["token_file"]
+        for f in (cfg_path, key_file, token_file):
+            self.assertEqual(os.stat(f).st_mode & 0o777, 0o600, f)
+        with open(key_file) as f:
+            priv = f.read().strip()
+        with open(token_file) as f:
+            tok = f.read().strip()
+        self.assertNotIn(priv, p.stdout + p.stderr)
+        self.assertNotIn(tok, p.stdout + p.stderr)
+        self.assertEqual(kv["token_sha256"], hashlib.sha256(tok.encode()).hexdigest())
+        self.assertEqual(c.fleet("relay", "pub").stdout.strip(), kv["pub"])
+        # a second init refuses and changes nothing
+        again = c.fleet("relay", "init", "--name", "c", "--endpoint", self.relay.url, check=False)
+        self.assertNotEqual(again.returncode, 0)
+        with open(token_file) as f:
+            self.assertEqual(f.read().strip(), tok)
+        # the admin (fleet a's machine) admits c from the two printed values only
+        self.a.fleet("relay", "admit", "--admin-token-file", self.relay.admin_file, "--name", "c",
+                     "--pub", kv["pub"], "--token-sha256", kv["token_sha256"])
+        self.assertIn("c", self.relay.roster(self.a.token))
+        # peers on both sides, then a message c -> a
+        cfg["peers"] = {"a": {"pub": self.a.pub, "allow": ["ROUTE"]}}
+        with open(cfg_path, "w") as f:
+            json.dump(cfg, f)
+        c.pub = kv["pub"]
+        self.a.configure([(self.b, ["ROUTE"]), (c, ["ROUTE"])])
+        self.assert_started(self.a, self.a.start())
+        self.assert_started(c, c.start())
+        text = "from init fleet " + os.urandom(4).hex()
+        self.assertEqual(c.send("ROUTE", "ROUTE@a", text).returncode, 0)
+        self.assertTrue(wait_for(lambda: self.delivered(self.a, "ROUTE", text)), c.log())
+        self.assertTrue(wait_for(lambda: c.acks("ROUTE")))
 
     def test_revoked_token_stops_agent_with_auth_refused(self):
         self.assert_started(self.b, self.b.start())

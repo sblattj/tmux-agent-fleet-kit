@@ -30,6 +30,7 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
 import stat
@@ -519,19 +520,68 @@ def self_pub(cfg):
     return core.public_key(core.relay_key(cfg))
 
 
+def _new_secret_file(path, value):
+    """Create PATH (0600, refusing to overwrite) holding one line; the value never reaches stdout."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(value + "\n")
+
+
+def cmd_init(argv):
+    """Set this fleet up for the relay: key and token files (0600) under $FLEET_STATE/relay/secrets/ and a relay.json
+    with no peers yet. Refuses to touch an existing relay.json. Prints the public key and the token's SHA-256, the two
+    values the relay admin and the peer fleets need; never the private key or the token."""
+    import hashlib
+    import secrets as _secrets
+    core = _core()
+    ap = argparse.ArgumentParser(prog="fleet relay init")
+    ap.add_argument("--name", required=True, help="this fleet's name ([a-z0-9][a-z0-9-]{0,31})")
+    ap.add_argument("--endpoint", required=True, help="relay URL (https; http only on loopback)")
+    a = ap.parse_args(argv)
+    if not core.FLEET_NAME.match(a.name):
+        raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.name)
+    check_endpoint(a.endpoint)
+    cfg_path = core.config_path()
+    if os.path.exists(cfg_path):
+        raise AgentError("%s already exists; edit it by hand (or move it away first)" % cfg_path)
+    sd = core.relay_dir("secrets")
+    os.makedirs(sd, mode=0o700, exist_ok=True)
+    os.chmod(sd, 0o700)
+    key_file, token_file = os.path.join(sd, "key"), os.path.join(sd, "token")
+    for f in (key_file, token_file):
+        if os.path.exists(f):
+            raise AgentError("%s already exists; refusing to replace a key or token" % f)
+    priv, pub = core.keygen()
+    token = _secrets.token_urlsafe(32)
+    _new_secret_file(key_file, priv)
+    _new_secret_file(token_file, token)
+    cfg = {"self": {"name": a.name, "key_file": key_file},
+           "relay": {"kind": "http", "endpoint": a.endpoint, "token_file": token_file}, "peers": {}}
+    _write_atomic(cfg_path, json.dumps(cfg, indent=2) + "\n")
+    print("OK relay.json written: %s" % cfg_path)
+    print("name=%s" % a.name)
+    print("pub=%s" % pub)
+    print("token_sha256=%s" % hashlib.sha256(token.encode()).hexdigest())
+    print("next: the relay admin runs `fleet relay admit --name %s --pub <pub> --token-sha256 <sha>` (or you do, "
+          "holding the admin token file); add each peer under \"peers\" in relay.json; then `fleet relay start`"
+          % a.name)
+    return 0
+
+
 def cmd_admit(argv):
     ap = argparse.ArgumentParser(prog="fleet relay admit")
     ap.add_argument("--admin-token-file", required=True)
     ap.add_argument("--name", help="fleet to admit (default: this fleet)")
     ap.add_argument("--pub", help="its X25519 public key, base64 (default: this fleet's, from its key_file)")
     ap.add_argument("--token-file", help="its relay token file (default: this fleet's); only its SHA-256 is sent")
+    ap.add_argument("--token-sha256", help="the SHA-256 (hex) of its token, as `fleet relay init` printed it")
     ap.add_argument("--endpoint", help="relay URL (default: relay.json's)")
     a = ap.parse_args(argv)
     core = _core()
     try:
         cfg = core.load_config()
     except core.RelayError as e:
-        if not (a.endpoint and a.name and a.pub and a.token_file):
+        if not (a.endpoint and a.name and a.pub and (a.token_file or a.token_sha256)):
             raise AgentError(str(e))
         cfg = {"relay": {"endpoint": a.endpoint}, "self": {}}
     admin = read_secret_file(a.admin_token_file, "admin token")
@@ -542,14 +592,23 @@ def cmd_admit(argv):
         pub = self_pub(cfg)
     else:
         raise AgentError("--pub is required to admit another fleet")
-    tok = read_secret_file(a.token_file, "token") if a.token_file else core.relay_token(cfg)
+    if a.token_sha256:
+        digest = a.token_sha256.strip().lower()
+        if not re.match(r"^[0-9a-f]{64}$", digest):
+            raise AgentError("--token-sha256 must be 64 hex digits")
+    elif a.token_file:
+        digest = hashlib.sha256(read_secret_file(a.token_file, "token").encode()).hexdigest()
+    elif not a.name or a.name == cfg["self"].get("name"):
+        digest = hashlib.sha256(core.relay_token(cfg).encode()).hexdigest()
+    else:
+        raise AgentError("--token-sha256 (or --token-file) is required to admit another fleet")
     try:
         if len(base64.b64decode(pub, validate=True)) != 32:
             raise ValueError
     except ValueError:
         raise AgentError("--pub must be base64 of 32 bytes")
     try:
-        _admin_client(cfg, a.endpoint).admin_admit(admin, name, pub, hashlib.sha256(tok.encode()).hexdigest())
+        _admin_client(cfg, a.endpoint).admin_admit(admin, name, pub, digest)
     except core.RelayHTTPError as e:
         raise AgentError("relay refused the admit (HTTP %s)" % getattr(e, "status", "?"))
     except Unreachable as e:
@@ -575,10 +634,11 @@ def cmd_revoke(argv):
     print("OK revoked %s" % a.name)
 
 
-COMMANDS = {"start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
+COMMANDS = {"init": cmd_init, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
             "admit": cmd_admit, "revoke": cmd_revoke}
-USAGE = ("usage: fleet relay start [--wait S] [--bound 30d] | ls | status | stop | "
-         "admit --admin-token-file F [--name N --pub B64 --token-file F] | revoke NAME --admin-token-file F\n")
+USAGE = ("usage: fleet relay init --name N --endpoint URL | start [--wait S] [--bound 30d] | ls | status | stop | "
+         "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] | "
+         "revoke NAME --admin-token-file F | pub | check\n")
 
 
 def main(argv=None):
