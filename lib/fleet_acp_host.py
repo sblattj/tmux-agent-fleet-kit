@@ -11,6 +11,8 @@ Files, all under $FLEET_STATE/acp/:
   NAME.config.json   written by fleet launch: argv, cwd, env, unset, mcpServers, meta (sent as _meta), mode,
                      config {configId: value}, requireConfig [configId...] (one that fails, or that the agent reports
                      back with another current value, fails the start: issue #293),
+                     requireMode (+ requireModeWhy: session/new|load must answer this currentModeId or the start
+                     fails, issue #295),
                      sessionId (set: session/load it, else session/new), loadMethod, prompt (first prompt or null)
   NAME.sock          the control socket (a symlink to a short /tmp path when the real path is too long for AF_UNIX)
   NAME.frames.jsonl  every JSON-RPC frame both ways: {"t", "dir": ">"|"<"|"<raw", "msg"}
@@ -396,6 +398,15 @@ class Host:
                 raise RuntimeError("session %s has another writer" % sid)
             self.mode_from(r)
             self.sid = sid
+        # issue #295: a lane whose danger comes from the agent's start mode (codex: INITIAL_AGENT_MODE, not stored with
+        # the session) names it as requireMode. The session/new|load answer must already be in it; a session that
+        # came back in another mode (a reopen without the env) fails the start here, before set_mode could repair
+        # it quietly, so a downgrade is always loud
+        need = self.cfg.get("requireMode")
+        if need and self.initial_mode != need:
+            raise RuntimeError("mode downgrade: session %s came back in mode %s, the lane needs %s (%s); refusing to run "
+                               "it" % (self.sid, self.initial_mode or "(none reported)", need,
+                                       self.cfg.get("requireModeWhy") or "the agent's start mode"))
         # the lane's config goes out again on every start and reopen: an agent may not persist it across a load
         required = set(self.cfg.get("requireConfig") or [])
         for k, v in (self.cfg.get("config") or {}).items():
@@ -634,7 +645,8 @@ class Host:
             except OSError:
                 pass
         self.kill_agent()
-        self.state = "stopped"
+        if self.state != "failed":  # a failed start stays failed in the status (the launcher reports it, #295)
+            self.state = "stopped"
         try:
             self.srv.close()
         except (OSError, AttributeError):

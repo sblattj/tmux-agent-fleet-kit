@@ -418,8 +418,7 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
     claude) amode=bypassPermissions  # the adapter starts in it; set again so a reopen can never come back asking
             extra="$extra CLAUDE_CODE_EXECUTABLE=$(printf '%q' "$bin")"  # #296: the adapter runs the system claude
             meta=$(acp_claude_meta) ;;
-    codex) amode=agent-full-access  # design 3: without it a reopened codex-acp lane comes back sandboxed
-           extra="$extra INITIAL_AGENT_MODE=agent-full-access CODEX_PATH=$(printf '%q' "$bin")" ;;  # #300: the adapter runs this codex
+    codex) amode=agent-full-access ;;  # INITIAL_AGENT_MODE, CODEX_PATH (#300) and CODEX_CONFIG: acp_codex_config (#295)
     opencode|kiro) # the role agent, when installed, is the session's mode config option (design 3)
       case $rflags in *"--agent fleet-$role"*) acfg=$(jq -c --arg r "fleet-$role" '. + {mode: $r}' <<< "$acfg") ;; esac
       # a mode that does not take fails the start, since allow (opencode) or the allow-all preset (kiro, #294) is on and
@@ -434,6 +433,7 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
     --arg role "$role" --argjson meta "$meta" --argjson req "$req" '{name:$name, cli:$cli, role:$role, meta:$meta, argv:$argv, cwd:$cwd, mcpServers:$mcp, config:$cfg, requireConfig:$req, mode:(if $mode=="" then null else $mode end),
       sessionId:(if $sid=="" then null else $sid end), loadMethod:"session/load", prompt:(if $prompt=="" then null else $prompt end)}')
   [ "$cli" != kiro ] || acp_kiro_config
+  if [ "$cli" = codex ]; then acp_codex_config; fi
   cmd="python3 $(printf '%q' "$ROOT/lib/fleet_acp_host.py") serve $name"
 }
 
@@ -471,6 +471,20 @@ acp_kiro_config() { # issue #294: the lane's own KIRO_HOME (allow-all preset, ro
     obj=${text#/goal --max }; local gmax=${obj%% *}; obj=${obj#"$gmax" }
     acpcfg=$(jq -c --arg o "$obj" --arg m "$gmax" '.goal = {prompt: $o, maxIterations: $m} | .prompt = null' <<< "$acpcfg")
   fi
+}
+
+acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The role profile (developer_instructions,
+  # the mesh's enabled_tools) and the mesh itself go in CODEX_CONFIG (lib/fleet_acp_codex.py), the mode and the codex
+  # binary in the host's env, all in the config file the host reads on every start and reopen. requireMode makes the
+  # host refuse a session/new|load that answers any mode but agent-full-access (a reopen without INITIAL_AGENT_MODE
+  # silently comes back sandboxed with Guardian review, probe c7).
+  local ccfg rules=
+  if [ "$(rules_scope)" = lanes ] && [ -f "$FLEET_CONFIG_DIR/AGENTS.fleet.md" ]; then rules=$FLEET_CONFIG_DIR/AGENTS.fleet.md; fi
+  ccfg=$(python3 "$ROOT/lib/fleet_acp_codex.py" config --role "$role" --name "$name" --state "$STATE" \
+    --mesh "$ROOT/lib/fleet_mesh.py" ${rules:+--rules "$rules"}) || die "--transport acp --cli codex: no CODEX_CONFIG for role $role"
+  acpcfg=$(jq -c --arg cc "$ccfg" --arg cp "$bin" '. + {env: ((.env // {}) + {CODEX_CONFIG: $cc, CODEX_PATH: $cp,
+      INITIAL_AGENT_MODE: "agent-full-access"}), requireMode: "agent-full-access",
+      requireModeWhy: "codex keeps no mode with the session: INITIAL_AGENT_MODE must be set on every start and reopen"}' <<< "$acpcfg")
 }
 
 acp_start() { # write the script and config, start the host detached (no pane), wait for its session, write the roster
@@ -903,7 +917,7 @@ cmd_launch() {
       fi
       if [ -f "${CODEX_HOME:-$HOME/.codex}/fleet-$role.config.toml" ]; then rflags=" -p fleet-$role"
       elif [ "$role" = probe ]; then die "codex profile fleet-probe not installed (run install/codex.sh); a probe lane never launches without its allowlist"
-      else printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "${CODEX_HOME:-$HOME/.codex}" "$role" "$role" >&2; fi
+      elif [ "$transport" != acp ]; then printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "${CODEX_HOME:-$HOME/.codex}" "$role" "$role" >&2; fi  # acp: lib/fleet_acp_codex.py falls back to the kit profile and warns
       if [ -n "$mcpnames" ]; then # issue #87: -c mcp_servers.<name>.* overrides, one per key
         local citem
         while IFS= read -r -d '' citem; do rflags="$rflags $(printf '%q' "$citem")"; done < <(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex "${mcpargs[@]}"; printf '\0')
