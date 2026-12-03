@@ -63,7 +63,7 @@ t "a real ~/.claude/sessions file naming the scratch dir: FAIL" not live_home_en
 fresh; ( live_home_claude "$S/cfg" "$S/work" >/dev/null; echo "$CLAUDE_CONFIG_DIR $FLEET_CLAUDE_HOME" > "$S/env" )
 t "claude-home: exports CLAUDE_CONFIG_DIR and FLEET_CLAUDE_HOME" test "$(cat "$S/env")" = "$S/cfg $S/cfg"
 t "  the credentials are a copy, not a link" bash -c '[ -f "$1" ] && [ ! -L "$1" ] && cmp -s "$1" "$2"' _ "$S/cfg/.credentials.json" "$T/home/.claude/.credentials.json"
-t "  the copy is read-only (mode 400)" test "$(stat -f %Lp "$S/cfg/.credentials.json" 2>/dev/null || stat -c %a "$S/cfg/.credentials.json")" = 400
+t "  the copy is read-only (mode 400)" test "$(stat -c %a "$S/cfg/.credentials.json" 2>/dev/null || stat -f %Lp "$S/cfg/.credentials.json")" = 400
 t "  the work dir is pre-trusted and onboarding is done" jq -e --arg w "$S/work" '.projects[$w].hasTrustDialogAccepted and .hasCompletedOnboarding and .lastOnboardingVersion == "9.9.9"' "$S/cfg/.claude.json"
 t "  the bypass prompt is pre-accepted" jq -e '.skipDangerousModePermissionPrompt' "$S/cfg/settings.json"
 t "  nothing was written to the real home: PASS" live_home_end
@@ -99,7 +99,7 @@ stale() { printf '{"claudeAiOauth":{"accessToken":"old","expiresAt":%s}}' "$(exp
 fresh; stale; kc kc-secret-tok 300; rm -f "$T/kc.args"; live_home_begin "$S"
 out=$(LIVE_HOME_SECURITY=$T/security python3 "$HERE/live_home.py" claude-home "$S/cfg" "$S/work" 2>&1); rc=$?
 t "claude-home: a stale file and a fresh keychain login: rc 0, the copy holds the keychain's login" bash -c '[ "$2" = 0 ] && jq -e ".claudeAiOauth.accessToken == \"kc-secret-tok\"" "$1"' _ "$S/cfg/.credentials.json" "$rc"
-t "  the copy is read-only (mode 400)" test "$(stat -f %Lp "$S/cfg/.credentials.json" 2>/dev/null || stat -c %a "$S/cfg/.credentials.json")" = 400
+t "  the copy is read-only (mode 400)" test "$(stat -c %a "$S/cfg/.credentials.json" 2>/dev/null || stat -f %Lp "$S/cfg/.credentials.json")" = 400
 t "  it asked for the Claude Code-credentials item with -w" grep -qx 'find-generic-password -s Claude Code-credentials -w' "$T/kc.args"
 t "  the secret is never printed" bash -c '! printf "%s" "$1" | grep -q kc-secret-tok' _ "$out"
 t "  the real credentials file is unchanged" jq -e '.claudeAiOauth.accessToken == "old"' "$T/home/.claude/.credentials.json"
