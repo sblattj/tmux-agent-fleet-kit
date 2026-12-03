@@ -318,6 +318,44 @@ worker_block() { # mode condition-text keep-flag
 
 # ---------------------------------------------------------------- desks guard
 claude_home() { printf '%s' "${FLEET_CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"; }
+# the Claude config file Claude reads (projects, trust): $FLEET_CLAUDE_JSON (as lib/fleet_mesh.py), else
+# $CLAUDE_CONFIG_DIR/.claude.json (as lib/fleet_auth_claude.py), else ~/.claude.json
+claude_json() {
+  if [ -n "${FLEET_CLAUDE_JSON:-}" ]; then printf '%s' "$FLEET_CLAUDE_JSON"
+  elif [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then printf '%s' "$CLAUDE_CONFIG_DIR/.claude.json"
+  else printf '%s' "$HOME/.claude.json"; fi
+}
+# issue #326: DIR (already pwd -P) -> .projects[DIR].hasTrustDialogAccepted = true in claude_json, the key
+# install/claude.sh --trust writes. A no-op when it is already set. Staged next to the file, then renamed over it
+# (install/common.sh fc_jq_edit), so Claude, which reads the file all the time, never sees half of it; a symlinked
+# file is written through. Returns 1 (and writes nothing) on a file that is not plain JSON or a failed write.
+claude_trust_dir() {
+  local d=$1 cj stage
+  cj=$(claude_json)
+  if [ -f "$cj" ]; then
+    jq -e --arg d "$d" '.projects[$d].hasTrustDialogAccepted == true' "$cj" >/dev/null 2>&1 && return 0
+    jq -e . "$cj" >/dev/null 2>&1 || return 1
+  fi
+  mkdir -p "$(dirname "$cj")" || return 1
+  stage=$(mktemp "$cj.fleet-tmp.XXXXXX") || return 1
+  if [ -f "$cj" ]; then
+    cp -p "$cj" "$stage" && jq --arg d "$d" '.projects[$d].hasTrustDialogAccepted = true' "$cj" > "$stage"
+  else
+    printf '{}' | jq --arg d "$d" '.projects[$d].hasTrustDialogAccepted = true' > "$stage"
+  fi || { rm -f "$stage"; return 1; }
+  if [ -L "$cj" ]; then cat "$stage" > "$cj" && rm -f "$stage"; else mv -f "$stage" "$cj"; fi
+}
+# issue #326: a probe lane's dir under $STATE/decide/probes/ is made by the kit (fleet probe start), so a claude probe
+# never stops at the workspace-trust dialog: DIR is trusted before claude starts. Any other dir is left as it is.
+probe_pretrust() { # role dir
+  [ "$1" = probe ] || return 0
+  local d p
+  d=$(cd "$2" 2>/dev/null && pwd -P) || return 0
+  p=$(cd "$STATE/decide/probes" 2>/dev/null && pwd -P) || return 0
+  case $d in "$p"/?*) ;; *) return 0 ;; esac
+  if claude_trust_dir "$d"; then flog "$3 pre-trusted probe dir $d in $(claude_json)"
+  else printf 'warn: could not mark probe dir %s trusted in %s; the launch may stop at the workspace-trust dialog\n' "$d" "$(claude_json)" >&2; fi
+}
 
 session_name_pid() { # name -> pid of a live process of this fleet whose <claude home>/sessions/<pid>.json has name == NAME
   local f p pids=()
@@ -931,6 +969,7 @@ cmd_launch() {
   if [ "$nodesks" != 1 ] && [ "$mode" != desk ]; then
     case $role in worker|probe) desks_guard "$dir" "$noproof" "$dry" ;; esac
   fi
+  if [ "$cli" = claude ] && [ "$dry" = 0 ]; then probe_pretrust "$role" "$dir" "$name"; fi
 
   [ "$resume" = 1 ] || { [ "$cli" != claude ] || sid=$(new_uuid); }
   [ "$cli" != claude ] || [ -n "$sid" ] || sid=$(new_uuid)
@@ -1395,7 +1434,7 @@ proof_claude() { # name sid pane mode pane_pid
     poll 'f=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] || { claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5) return $cdlg ;; esac; false; }' "$PROOF_T" || rc=$?
     case ${rc:-0} in
       0) ;;
-      2) die "pid $pid is waiting at Claude's workspace-trust dialog in pane $pane; run: install/claude.sh --trust $(roster_get "$name" dir) --trust-only, then fleet stop $name and relaunch" ;;
+      2) trust_dialog_die "$name" "$pid" "$pane" ;;
       3) die "pid $pid is waiting at Claude's Bypass Permissions accept dialog in pane $pane (seen intermittently even with skipDangerousModePermissionPrompt set); accept it in the pane (fleet attach) or fleet stop $name and relaunch" ;;
       4|5) die "pid $pid is waiting at $(claude_dialog_why "$rc") in pane $pane" ;;
       *) die "pid $pid started but its transcript never appeared after ${PROOF_T}s (first prompt not submitted); look at pane $pane" ;;
@@ -1408,7 +1447,7 @@ proof_claude() { # name sid pane mode pane_pid
     poll 'claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1' "$PROOF_T" || rc=$?
     case ${rc:-0} in
       0) ;;
-      2) die "pid $pid is waiting at Claude's workspace-trust dialog in pane $pane (resume); run: install/claude.sh --trust $(roster_get "$name" dir) --trust-only, then fleet stop $name and relaunch" ;;
+      2) trust_dialog_die "$name" "$pid" "$pane" " (resume)" ;;
       3) die "pid $pid is waiting at Claude's Bypass Permissions accept dialog in pane $pane (resume); accept it in the pane (fleet attach) or fleet stop $name and relaunch" ;;
       4|5) die "pid $pid is waiting at $(claude_dialog_why "$rc") in pane $pane (resume)" ;;
       *) die "pid $pid resumed but never registered $reg after ${PROOF_T}s; look at pane $pane" ;;
@@ -1853,6 +1892,27 @@ reap_procs() { # "pid<TAB>args" lines -> waits FLEET_STOP_WAIT (5 s), then TERM,
   printf '%s' "${left# }"
 }
 
+stop_lane_pane() { # name pane -> kill the pane, then end the pids it held that outlived it (still the same command
+  # line); prints those leftover pids. cmd_stop's teardown, also used by a launch that leaves a half-started lane (#326)
+  local panepid procs
+  panepid=$(tm display-message -p -t "$2" '#{pane_pid}' 2>/dev/null || true)
+  procs=$(stop_procs "$panepid" "$(roster_get "$1" pid)")
+  tm kill-pane -t "$2" || return 1
+  reap_procs "$procs" || true
+}
+trust_dialog_die() { # name pid pane suffix -> stop the half-started lane, then FAIL naming the dialog (issue #326)
+  # A lane left at the dialog held the name, so a re-run failed "already live" until a hand stop.
+  local name=$1 pid=$2 pane=$3 sfx=${4:-} dir left how
+  dir=$(roster_get "$name" dir)
+  if left=$(stop_lane_pane "$name" "$pane" 2>/dev/null); then
+    flog "$name stopped at the workspace-trust dialog pane=$pane${left:+ leftover=$left}"
+    how="the half-started lane was stopped, so"
+  else
+    how="could not stop the half-started lane (fleet stop $name first), then"
+  fi
+  die "pid $pid is waiting at Claude's workspace-trust dialog in pane $pane$sfx; $how run: install/claude.sh --trust $dir --trust-only and launch $name again"
+}
+
 cmd_stop() {
   local name= keep= pane
   while [ $# -gt 0 ]; do
@@ -1873,11 +1933,8 @@ cmd_stop() {
   # A CLI that ignores the pane's SIGHUP (Claude at its workspace-trust dialog did) outlived kill-pane, and the next
   # launch under this name failed "already live". So capture the pane's process tree and the roster pid first, and
   # after kill-pane end exactly those pids (still the same command line) that are left; never a pattern kill.
-  local panepid procs left
-  panepid=$(tm display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)
-  procs=$(stop_procs "$panepid" "$(roster_get "$name" pid)")
-  tm kill-pane -t "$pane" || die "could not kill pane $pane"
-  left=$(reap_procs "$procs" || true)
+  local left
+  left=$(stop_lane_pane "$name" "$pane") || die "could not kill pane $pane"
   flog "$name stopped pane=$pane${left:+ leftover=$left}"
   echo "OK stopped $name pane=$pane${left:+ (ended leftover pid $left)}"
   # issue #84: a stopped lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the stop

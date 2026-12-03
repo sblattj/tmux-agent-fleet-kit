@@ -16,7 +16,27 @@ if "ENVDROP" in name and any(k.startswith("DROPME_") for k in os.environ):
     # *ENVDROP*: re-exec without DROPME_* vars, so the launcher's --env proof must fail for real (issue #4)
     env = {k: v for k, v in os.environ.items() if not k.startswith("DROPME_")}
     os.execve(sys.executable, [sys.executable] + sys.argv, env)
-if "TRUST" in name:
+if "TRUSTCHK" in name:
+    # issue #326: like Claude, show the trust dialog only when the cwd is not trusted in the config. The tests run the
+    # launcher with HOME=$FLEET_STATE/home (no CLAUDE_CONFIG_DIR), so the config is $FLEET_STATE/home/.claude.json;
+    # past the dialog, submit the first prompt: the transcript lands in $FLEET_STATE/home/.claude/projects.
+    import json
+    home = os.path.join(os.environ["FLEET_STATE"], "home")
+    try:
+        with open(os.path.join(home, ".claude.json")) as fh:
+            trusted = json.load(fh).get("projects", {}).get(os.getcwd(), {}).get("hasTrustDialogAccepted") is True
+    except (OSError, ValueError):
+        trusted = False
+    if not trusted:
+        print("Is this a project you created or one you trust?")
+    else:
+        sid = a[a.index("--session-id") + 1] if "--session-id" in a else "nosid"
+        d = os.path.join(home, ".claude", "projects", "stub")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, sid + ".jsonl"), "w") as fh:
+            fh.write('{"type":"user"}\n')
+        print("idle")
+elif "TRUST" in name:
     print("Is this a project you created or one you trust?")
 elif "BYPASS" in name:
     print("WARNING: Claude Code running in Bypass Permissions mode\n  No, exit\n  Yes, I accept")

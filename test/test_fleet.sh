@@ -276,6 +276,36 @@ t "#187: the roster pid is the pane's process, not the decoy" bash -c 'p=$(jq .D
 kill "$DECOY" 2>/dev/null; wait "$DECOY" 2>/dev/null
 release_panes DTRUST DBYPASS DRBYPASS DLSP DHINT DRLSP DRQUOTEREG DNOENV DPLAIN DRTRUST DRPLAIN DRREG DREGDECOY
 
+# ---- (7b) issue #326: a probe launch into a fresh decide/probes/<id> dir pre-trusts it; a launch that still hits the
+# workspace-trust dialog stops its half-started lane, so a re-run is never refused as "already live". The TRUSTCHK
+# stub shows the dialog only while its cwd is untrusted in $FLEET_STATE/home/.claude.json (HOME is pointed there).
+TH=$FLEET_STATE/home; mkdir -p "$TH"
+tdlg() { env -u CLAUDE_CONFIG_DIR -u FLEET_CLAUDE_JSON HOME="$TH" FLEET_CLAUDE_BIN=$HERE/stubs/claude-dialog FLEET_CLAUDE_HOME=$FLEET_STATE/claude-home FLEET_PROOF_TIMEOUT=${DLG_T:-10} "$FLEET" launch "$@" 2>&1; }
+trusted() { jq -e --arg d "$1" '.projects[$d].hasTrustDialogAccepted == true' "$TH/.claude.json" >/dev/null 2>&1; }
+mkdir -p "$FLEET_STATE/decide/probes/PTRUSTCHK1" "$FLEET_STATE/decide/probes/PTRUSTCHKD"
+for p in PTRUSTCHK1 PTRUSTCHKD; do printf '{"id":"%s","status":"queued","target":"ACME/widgets"}\n' "$p" >> "$FLEET_STATE/decide/probes.jsonl"; done
+pdir=$(cd "$FLEET_STATE/decide/probes/PTRUSTCHK1" && pwd -P)
+out=$(tdlg --dry-run --role probe --cli claude --dir "$FLEET_STATE/decide/probes/PTRUSTCHKD" PTRUSTCHKD prompt "$T/prompt.txt"); rc=$?
+t "probe trust: a dry run writes no trust entry" bash -c '[ "$1" = 0 ] && ! jq -e ".projects | keys | map(test(\"PTRUSTCHKD\")) | any" "$2" >/dev/null 2>&1' _ "$rc" "$TH/.claude.json" \
+  || printf '    launcher said: %s\n' "$out"
+out=$(tdlg --role probe --cli claude --dir "$FLEET_STATE/decide/probes/PTRUSTCHK1" PTRUSTCHK1 prompt "$T/prompt.txt"); rc=$?
+t "probe trust: a probe launch into a fresh probe dir launches OK past the trust dialog" bash -c 'test "$2" -eq 0 && printf "%s" "$1" | grep -q "^OK PTRUSTCHK1"' _ "$out" "$rc" \
+  || printf '    launcher said: %s\n' "$out"
+t "probe trust: the probe dir (pwd -P) is trusted in the Claude config" trusted "$pdir"
+mkdir -p "$T/untrusted"; udir=$(cd "$T/untrusted" && pwd -P)
+out=$(tdlg --dir "$T/untrusted" WTRUSTCHK prompt "$T/prompt.txt"); rc=$?
+t "trust dialog cleanup: a worker launch into an untrusted dir FAILs naming the dialog" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "^FAIL .*workspace-trust dialog"' _ "$out" "$rc" \
+  || printf '    launcher said: %s\n' "$out"
+t "trust dialog cleanup: a non-probe dir is never auto-trusted" bash -c '! jq -e --arg d "$1" ".projects[\$d]" "$2" >/dev/null 2>&1' _ "$udir" "$TH/.claude.json"
+wpane=$(jq -r '.WTRUSTCHK.pane // empty' "$FLEET_STATE/roster.json")
+t "trust dialog cleanup: the half-started lane's pane is gone" bash -c '[ -n "$2" ] && ! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$wpane"
+[ -f "$TH/.claude.json" ] || echo '{}' > "$TH/.claude.json"
+jq --arg d "$udir" '.projects[$d].hasTrustDialogAccepted = true' "$TH/.claude.json" > "$TH/.claude.json.new" && mv "$TH/.claude.json.new" "$TH/.claude.json"
+out=$(tdlg --dir "$T/untrusted" WTRUSTCHK prompt "$T/prompt.txt"); rc=$?
+t "trust dialog cleanup: once trusted, a same-name re-run launches OK (not already live)" bash -c 'test "$2" -eq 0 && printf "%s" "$1" | grep -q "^OK WTRUSTCHK" && ! printf "%s" "$1" | grep -q "already live"' _ "$out" "$rc" \
+  || printf '    launcher said: %s\n' "$out"
+release_panes PTRUSTCHK1 WTRUSTCHK
+
 # ---- (8) kiro: scratch KIRO_HOME, python stub that writes leases/sessions like kiro-cli 3.5 (test/stubs/kiro)
 export KIRO_HOME=$T/kh FLEET_KIRO_BIN=$HERE/stubs/kiro
 mkdir -p "$KIRO_HOME"
