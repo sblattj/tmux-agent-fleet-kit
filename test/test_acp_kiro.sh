@@ -15,6 +15,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/fleetacpk.XXXXXX")
 export HOME=$T/home XDG_CONFIG_HOME=$T/home/.config
 unset KIRO_HOME
 export KIRO_API_KEY=stub-not-a-key  # the host must drop it, as the human's kiro-cli wrapper does
+export FLEET_KIRO_BIN=$HERE/stubs/kiro  # #331: fleet launch resolves the kiro binary before the ACP agent command; CI has no kiro-cli
 export FLEET_TMUX_SOCKET=fleetacpk-$$
 export FLEET_TMUX_SESSION=acpksess
 export FLEET_STATE=$T/state
@@ -48,7 +49,13 @@ rj() { jq -r --arg n "$1" ".[\$n].$2 // empty" "$FLEET_STATE/roster.json"; }
 cj() { jq -r "$2" "$A/$1.config.json"; }
 store() { jq -r "$2" "$STUB_ACP_STORE/$1.json"; }
 wait_for() { local i; for i in $(seq 75); do eval "$1" && return 0; sleep 0.2; done; return 1; }
-manifest() { (cd "$1" && find . -print0 | sort -z | xargs -0 stat -f '%N %z %m %p' 2>/dev/null) | shasum | cut -d' ' -f1; }
+manifest() { # #331: path, size, mtime, mode of every entry; python, since BSD `stat -f` is filesystem stats on GNU
+  python3 -c 'import os, sys
+for d, ds, fs in os.walk(sys.argv[1]):
+    ds.sort()
+    for n in [d] + [os.path.join(d, f) for f in sorted(fs)]:
+        st = os.lstat(n); print(os.path.relpath(n, sys.argv[1]), st.st_size, st.st_mtime_ns, oct(st.st_mode))' "$1" | shasum | cut -d' ' -f1
+}
 
 # the human's own home: their defaults, an MCP server of theirs, an agent of theirs; no fleet agents, no preset
 printf '{"chat.defaultAgent":"main","chat.defaultModel":"some-model","chat.agentEngine":"v3"}\n' > "$HOME/.kiro/settings/cli.json"
