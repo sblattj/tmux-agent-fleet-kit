@@ -12,6 +12,8 @@ Prompt texts it understands (anything else answers "ECHO: <text>"):
   perm             asks session/request_permission (allow_once, allow_always, reject_once) and answers the outcome
 Like an adapter that runs the real CLI below it, it starts a child (sleep) in its own process group and writes
 "<own pid> <child pid>" to $STUB_ACP_STORE/pids.<own pid>, so a test can prove stop leaves no agent processes.
+session/set_config_option answers configOptions with the currentValue, like opencode (issue #293). It errors on
+configId "bad" or on STUB_ACP_REJECT=configId=value; STUB_ACP_STICKY=configId answers OK but keeps the old value.
 """
 import json
 import os
@@ -139,13 +141,17 @@ def handle(m):
             "availableModes": [{"id": "default", "name": "Default"}, {"id": "yolo", "name": "Yolo"}]}}})
     elif meth == "session/set_config_option":
         s = load(p["sessionId"]) or {"history": [], "config": {}}
-        if p.get("configId") == "bad":
+        if p.get("configId") == "bad" or "%s=%s" % (p.get("configId"), p.get("value")) == os.environ.get("STUB_ACP_REJECT"):
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown config"}})
+            return
+        if p.get("configId") == os.environ.get("STUB_ACP_STICKY"):  # issue #293: answers OK but reports the old value
+            send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": [
+                {"id": p["configId"], "currentValue": s["config"].get(p["configId"], "default")}]}})
             return
         s["config"][p["configId"]] = p["value"]
         s.setdefault("setLog", []).append([p["configId"], p["value"]])
         save(p["sessionId"], s)
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": [{"id": p["configId"], "currentValue": p["value"]}]}})
     elif meth == "session/set_mode":
         if p.get("modeId") in (os.environ.get("STUB_ACP_REJECT_MODE") or "").split(","):
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "mode refused: %s" % p.get("modeId")}})

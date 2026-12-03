@@ -9,7 +9,8 @@ writer (fleet send, the mesh wake, fleet stop, a human) goes through the lane's 
 
 Files, all under $FLEET_STATE/acp/:
   NAME.config.json   written by fleet launch: argv, cwd, env, unset, mcpServers, meta (sent as _meta), mode,
-                     config {configId: value},
+                     config {configId: value}, requireConfig [configId...] (one that fails, or that the agent reports
+                     back with another current value, fails the start: issue #293),
                      sessionId (set: session/load it, else session/new), loadMethod, prompt (first prompt or null)
   NAME.sock          the control socket (a symlink to a short /tmp path when the real path is too long for AF_UNIX)
   NAME.frames.jsonl  every JSON-RPC frame both ways: {"t", "dir": ">"|"<"|"<raw", "msg"}
@@ -384,10 +385,19 @@ class Host:
             self.mode_from(r)
             self.sid = sid
         # the lane's config goes out again on every start and reopen: an agent may not persist it across a load
+        required = set(self.cfg.get("requireConfig") or [])
         for k, v in (self.cfg.get("config") or {}).items():
             r = self.call("session/set_config_option", {"sessionId": self.sid, "configId": k, "value": v}, 60)
-            if "error" in r:
-                self.config_errors.append({"configId": k, "value": v, "error": r["error"]})
+            err = r.get("error")
+            # an agent that answers with its configOptions (opencode) must report the value as current
+            got = next((o.get("currentValue") for o in (r.get("result") or {}).get("configOptions") or []
+                        if isinstance(o, dict) and o.get("id") == k), v)
+            if not err and got != v:
+                err = {"message": "the agent reports %s=%r after setting %r" % (k, got, v)}
+            if err:
+                self.config_errors.append({"configId": k, "value": v, "error": err})
+                if k in required:  # issue #293: e.g. opencode's role mode, which carries the deny rules under allow
+                    raise RuntimeError("required config option %s=%s not applied: %s" % (k, v, json.dumps(err)))
         if self.cfg.get("mode"):
             r = self.call("session/set_mode", {"sessionId": self.sid, "modeId": self.cfg["mode"]}, 60)
             if "error" not in r:
