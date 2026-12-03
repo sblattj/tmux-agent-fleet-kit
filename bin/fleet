@@ -104,6 +104,9 @@
 #   fleet doctor install [--json]                       read-only: how this kit is installed here (skills linked, copied,
 #                                                       stale, edited or missing; foreign desk.sh; rules; bins; MCP;
 #                                                       the desk goal file). Exit 1 with findings (lib/fleet_doctor.py)
+#   fleet acp NAME prompt [--now] TEXT|cancel|stop|status|subscribe   one request to an ACP lane's host (issue #291)
+#   fleet acp attach NAME [--here] [--focus] [--from L] headed ACP: a tmux window mirroring the lane; typed lines are
+#                                                       prompts, queued with every other writer (lib/fleet_acp_attach.py, #297)
 #   fleet doctor adapters [--json]                      the pinned ACP adapters (lib/acp-adapters.json, issue #300): pinned
 #                                                       vs newest vs when each newer one clears the npm age gate; warns
 #                                                       when the bundled CLI is older and CLAUDE_CODE_EXECUTABLE/CODEX_PATH

@@ -9,8 +9,9 @@
 # --transport acp launch for it (kiro #294, codex #295) is missing. ATTACH_LIVE_CLIS limits the list.
 # Writes: claude transcripts under ~/.claude/projects for the scratch dir (removed at exit, as test_acp_claude_live.sh);
 # codex gets a scratch CODEX_HOME with a link to the real auth.json (a token refresh lands in the one real file, as
-# test_acp_codex.sh); kiro gets a scratch KIRO_HOME source; opencode scratch XDG dirs. ~/.kiro, ~/.codex and
-# ~/.config are hashed before and after. Exit 1 on any FAIL.
+# test_acp_codex.sh); kiro gets a scratch KIRO_HOME source; opencode scratch XDG dirs. The human's config files
+# (~/.codex config.toml and rules, ~/.kiro settings and agents, ~/.config/opencode) are hashed before and after; history,
+# sqlite and sessions are left out, since other live lanes on the box write them. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do
   case $v in FLEET_CLAUDE_BIN|FLEET_CLAUDE_ACP_BIN|FLEET_CODEX_ACP_BIN|FLEET_KIRO_BIN|FLEET_OPENCODE_BIN) ;; *) unset "$v" ;; esac; done
