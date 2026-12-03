@@ -14,6 +14,8 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+import fleet_mesh  # noqa: E402
 
 
 class SideBase(unittest.TestCase):
@@ -58,8 +60,8 @@ class SideBase(unittest.TestCase):
         return res["isError"], res["content"][0]["text"]
 
     def rows(self):
-        with open(os.path.join(self.state, "sides.jsonl")) as f:
-            return [json.loads(x) for x in f if x.strip()]
+        # issue #307: the store is rewritten in place under LOCK_EX; read it as the product does, under LOCK_SH
+        return fleet_mesh._parse_lines(os.path.join(self.state, "sides.jsonl"))
 
 
 class SideMcp(SideBase):

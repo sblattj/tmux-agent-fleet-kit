@@ -22,22 +22,13 @@ def _api():
 
 
 def _read_jsonl(path):
-    rows = []
+    """The dict rows of a jsonl store, read under its shared lock (issue #307: decisions.jsonl is rewritten in place,
+    and an unlocked read mid-rewrite drops open calls)."""
+    import fleet_mesh
     try:
-        with open(path, encoding="utf-8") as f:
-            for ln in f:
-                ln = ln.strip()
-                if not ln:
-                    continue
-                try:
-                    r = json.loads(ln)
-                except ValueError:
-                    continue
-                if isinstance(r, dict):
-                    rows.append(r)
-    except (FileNotFoundError, NotADirectoryError):
-        pass
-    return rows
+        return [r for r in fleet_mesh._parse_lines(path) if isinstance(r, dict)]
+    except NotADirectoryError:
+        return []
 
 
 def _read_roster(ctx):

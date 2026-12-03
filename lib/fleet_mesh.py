@@ -131,11 +131,31 @@ def _atomic_write(path, text):
 
 
 def _read_lines(path):
+    """The non-blank lines of a jsonl store, read under a shared flock on the file itself (issue #307).
+
+    Every writer of a store holds LOCK_EX on that same file while it writes: _append_line for the append-only ones
+    (inbox, logs), _with_decisions and fleet_side/fleet_probe _flock_rw for the ones rewritten in place. A shared
+    lock therefore only ever sees whole lines and whole files. Unlocked, a read can land mid-write: an inbox cursor
+    counts a half-written last line and skips it for good, and a rewritten store reads as empty, short, or with a
+    stray fragment of a longer new row. No caller reads a store while it holds that store's LOCK_EX (that would
+    block on itself); the writers' callbacks only touch the rows they are handed."""
     try:
-        with open(path) as f:
-            return [ln for ln in f.read().split("\n") if ln.strip()]
+        f = open(path)
     except FileNotFoundError:
         return []
+    with f:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+        except OSError:  # a filesystem without flock: read unlocked rather than fail
+            pass
+        try:
+            text = f.read()
+        finally:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    return [ln for ln in text.split("\n") if ln.strip()]
 
 
 def _parse_lines(path):
@@ -149,27 +169,8 @@ def _parse_lines(path):
 
 
 def _parse_lines_locked(path):
-    """_parse_lines under a shared flock on the file itself. For a store that a writer truncates and rewrites in
-    place under LOCK_EX (fleet_side, fleet_probe _flock_rw): an unlocked read can land between the truncate and the
-    write and see no rows at all."""
-    try:
-        f = open(path)
-    except FileNotFoundError:
-        return []
-    with f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_SH)
-        try:
-            text = f.read()
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-    out = []
-    for ln in text.split("\n"):
-        if ln.strip():
-            try:
-                out.append(json.loads(ln))
-            except ValueError:
-                continue
-    return out
+    """Kept for callers from before issue #307: _parse_lines now reads under the shared lock itself."""
+    return _parse_lines(path)
 
 
 def load_roster():

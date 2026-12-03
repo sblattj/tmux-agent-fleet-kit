@@ -23,6 +23,7 @@ Python 3.8+ stdlib only.
 import collections
 import datetime
 import difflib
+import fcntl
 import json
 import os
 import re
@@ -329,17 +330,24 @@ def _state_dir():
 
 
 def _jsonl(path):
+    """jsonl rows read under a shared flock (issue #307: decisions.jsonl is rewritten in place under LOCK_EX, so an
+    unlocked read can see it empty or short)."""
     out = []
     try:
         with open(path) as f:
-            for ln in f:
-                if ln.strip():
-                    try:
-                        out.append(json.loads(ln))
-                    except ValueError:
-                        pass
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+            except OSError:
+                pass
+            text = f.read()
     except OSError:
-        pass
+        return out
+    for ln in text.split("\n"):
+        if ln.strip():
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                pass
     return out
 
 

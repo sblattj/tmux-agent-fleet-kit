@@ -17,6 +17,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FLEET = os.path.join(ROOT, "bin", "fleet")
 sys.path.insert(0, os.path.join(ROOT, "lib"))
+import fleet_mesh  # noqa: E402
 HAS_WATCHER = os.path.exists(os.path.join(ROOT, "lib", "fleet_side_watch.py"))
 
 
@@ -55,11 +56,8 @@ class SideRunTest(unittest.TestCase):
         return r, time.monotonic() - t0
 
     def _rows(self):
-        p = os.path.join(self.state, "sides.jsonl")
-        if not os.path.exists(p):
-            return []
-        with open(p) as f:
-            return [json.loads(ln) for ln in f if ln.strip()]
+        # issue #307: the store is rewritten in place under LOCK_EX; read it as the product does, under LOCK_SH
+        return fleet_mesh._parse_lines(os.path.join(self.state, "sides.jsonl"))
 
     def wait_ended(self, sid, secs=5.0, tokens=False):
         end = time.monotonic() + secs
