@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.65.0 (2026-12-03)
+
+### Fixed
+
+- `fleet watch run` picks up a kit release on its own (#315). The loop used to keep running the code it started with, so every release needed a hand restart. It now fingerprints `VERSION` plus every `lib/**/*.py` (the source plugins under `lib/watch_sources/` and `lib/listen_sources/` included) when it starts, and at the top of each pass after the first (never mid-sweep) compares it with the code on disk. On a change it runs the new code's `code-check` (imports, then load and validate `watch.json`) and re-execs the same interpreter, script and arguments minus `--force` in place, so the pid stays and a `| tee -a <log>` wrapper keeps going. One line names the old and new version and the new process prints a re-exec'd line. Cursors, dedupe and health stay on disk; the pass count and once-per-off-period notes ride in `$FLEET_WATCH_CARRY`. A failed self-check keeps the running code and says why once per disk fingerprint. `FLEET_WATCH_REEXEC=0` turns it off. `test/test_watch_selfrestart.py` runs the real loop from a scratch kit copy and `FLEET_STATE`: red before (no re-exec line), green after, with controls for no change, a broken file, the off switch and an edit to a source plugin.
+
 ## v0.64.0 (2026-12-03)
 
 ### Fixed
