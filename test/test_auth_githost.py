@@ -175,7 +175,8 @@ class GitHostCase(unittest.TestCase):
             os.makedirs(os.path.join(self.gh, d))
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAPI)
         self.srv.gh_dir = self.gh
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        # shutdown() in tearDown waits up to one poll_interval (0.5 s by default)
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("FLEET_", "GH_", "GITHUB_")) and k not in ("TMUX", "TMUX_PANE")}
         self.env.update(FLEET_STATE=os.path.join(self.st, "state"), FLEET_TMUX_SOCKET="ghtest-%d" % os.getpid(),
