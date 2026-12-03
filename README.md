@@ -918,6 +918,8 @@ Each file runs in its own process group with a private `TMPDIR` and the caller's
 
 On SIGTERM, SIGINT or SIGHUP (one signal or a burst, e.g. from `timeout`) no new file starts, every running file's process group gets TERM and then KILL after 5 s, anything still naming a file's `TMPDIR` is stopped, and the files that finished plus the stopped ones (as `STOPPED`) go to `results.tsv` and a `run_all: STOPPED by signal N:` summary. It exits 128+N, within 20 s at most. `test/test_run_all_signal.py` covers it.
 
+A test never reaches the human's screen. Code that notifies (a tmux `display-message -c`, an `osascript` notification) runs against the test's own tmux socket or a stub; with no `FLEET_TMUX_SOCKET` it would reach the default tmux server, which is the human's. `test/test_auth_githost_step.py` stubs `FLEET_AUTH_TMUX` and `FLEET_AUTH_OSASCRIPT` for the whole module and fails if a `tmux` or `osascript` spy on PATH is called (#317).
+
 ### ROUTE lane eval (live, opt-in)
 
 `test/eval_route_lanes.py` measures ROUTE's lane judgment from the outside: does a task become the right number of lanes? It is a live eval that spends model calls (Opus, the ROUTE desk's model, by default), so it is opt-in and not part of `run_all.py`.

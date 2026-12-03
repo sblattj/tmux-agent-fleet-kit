@@ -40,6 +40,51 @@ def load_step():
 
 S = load_step()
 
+# Nothing in this module may reach the human's screen (#317): show_number() puts the number on every attached tmux
+# client and in a macOS notification, so a test run that reaches the real tmux or osascript shows a fake "pick 42"
+# prompt with no sign-in behind it. Two layers:
+#  - NO_SCREEN points FLEET_AUTH_TMUX and FLEET_AUTH_OSASCRIPT at no-op stubs for every test and child the module runs.
+#  - The guard: tmux and osascript spies go first on PATH, so a test that drops NO_SCREEN falls through to a spy, not
+#    the real binary; tearDownModule fails the module if a spy was called (test_the_guard_* proves the spy can fail).
+SCREEN = tempfile.mkdtemp(prefix="ghstep-screen.")
+SPY_LOG = os.path.join(SCREEN, "spy.log")
+for _d in ("stub", "spy"):
+    os.makedirs(os.path.join(SCREEN, _d))
+    for _b in ("tmux", "osascript"):
+        _p = os.path.join(SCREEN, _d, _b)
+        with open(_p, "w") as _f:
+            if _d == "stub":
+                _f.write("#!/bin/sh\nexit 0\n")
+            else:  # records the call; list-clients names one client so a fall-through reaches display-message
+                _f.write('#!/bin/sh\necho "%s $*" >> %s\ncase "$*" in *list-clients*) echo spy-client;; esac\n'
+                         % (_b, shlex.quote(SPY_LOG)))
+        os.chmod(_p, 0o755)
+NO_SCREEN = {"FLEET_AUTH_TMUX": os.path.join(SCREEN, "stub", "tmux"),
+             "FLEET_AUTH_OSASCRIPT": os.path.join(SCREEN, "stub", "osascript")}
+_screen_env = mock.patch.dict(os.environ, dict(NO_SCREEN, PATH=os.path.join(SCREEN, "spy") + os.pathsep
+                                               + os.environ.get("PATH", "")))
+
+
+def spy_calls():
+    try:
+        with open(SPY_LOG) as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+
+def setUpModule():
+    _screen_env.start()
+
+
+def tearDownModule():
+    _screen_env.stop()
+    calls = spy_calls()
+    shutil.rmtree(SCREEN, ignore_errors=True)
+    if calls:
+        raise AssertionError("a test reached tmux or osascript outside the stubs, i.e. the human's screen (#317): %r"
+                             % calls[:6])
+
 
 def rj(p, default=None):
     try:
@@ -436,7 +481,7 @@ class StepCase(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "GH_", "GITHUB_"))}
         env.update(FLEET_AUTH_GH=os.path.join(FIX, "fake_gh"), FAKE_GH_DIR=self.gh, GH_CONFIG_DIR=self.cfg,
                    FLEET_AUTH_GIT_API=base, FLEET_AUTH_GIT_WEB=base, FLEET_AUTH_GITHOST_WAIT="3",
-                   FLEET_AUTH_SECURITY=os.path.join(FIX, "fake_security"))
+                   FLEET_AUTH_SECURITY=os.path.join(FIX, "fake_security"), **NO_SCREEN)
         self.env = env
         p = mock.patch.dict(os.environ, env, clear=True)
         p.start()
@@ -893,6 +938,31 @@ class StepCase(unittest.TestCase):
         os.chmod(f, 0o755)
         os.environ["FLEET_AUTH_FLEET"] = f
         return f + ".log"
+
+    def test_the_guard_catches_a_test_that_drops_the_screen_stubs(self):
+        # #317: the module's guard must be able to fail. Drop the stubs as a careless test would: the step falls
+        # through to whatever tmux and osascript PATH has, which here are the spies tearDownModule checks.
+        # Never reach the real binaries from here, whatever loaded this test: the spies must be what PATH finds.
+        for b in ("tmux", "osascript"):
+            self.assertEqual(shutil.which(b), os.path.join(SCREEN, "spy", b), "module fixtures did not run")
+        before = spy_calls()
+        for k in NO_SCREEN:
+            os.environ.pop(k, None)
+        try:
+            S.announce_number("7")
+            calls = spy_calls()[len(before):]
+            self.assertTrue(any(c.startswith("tmux display-message -c spy-client") and "pick 7" in c for c in calls),
+                            calls)
+            self.assertTrue(any(c.startswith("osascript ") for c in calls), calls)
+        finally:  # this test's own reach is expected: put back what other tests left, for tearDownModule
+            with open(SPY_LOG, "w") as f:
+                f.write("".join(c + "\n" for c in before))
+
+    def test_every_test_env_points_the_screen_at_the_stubs(self):
+        for k, v in NO_SCREEN.items():
+            self.assertEqual((os.environ.get(k), self.env.get(k)), (v, v))
+        self.assertEqual(shutil.which("tmux"), os.path.join(SCREEN, "spy", "tmux"))
+        self.assertEqual(shutil.which("osascript"), os.path.join(SCREEN, "spy", "osascript"))
 
     def test_the_number_heads_up_gets_a_short_native_grace(self):
         flog = self.fake_fleet_env()

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Running the auth step tests no longer shows a fake GitHub Mobile number on the real screen (#317). `test/test_auth_githost_step.py` reached `announce_number` in `bin/fleet-auth-githost` with no `FLEET_AUTH_TMUX` or `FLEET_AUTH_OSASCRIPT` (the test env drops every `FLEET_*` variable, the socket too), so each run put `[AUTH] GitHub Mobile: pick 42 on your phone now` on every client of the default tmux server and posted a macOS notification: 16 of each per run, with no sign-in behind them. The module now points both variables at no-op stubs for every test and child, and puts recording `tmux` and `osascript` spies first on PATH; `tearDownModule` fails the file if a spy was called, and a guard test proves a test that drops the stubs is caught. `test/test_side.py` kept its own `FLEET_SIDE_WATCH_SPAWN=0` out of the child env, so every `fleet side start` spawned a watcher that could deliver to pane `%1` on the default tmux server; it now keeps the switch and a private socket (23 watchers before, 0 after). A sweep of the other test files traced no other test that reaches the mesh notice (`display-message -c`) or `osascript` without its own socket or a stub.
+
 ## v0.65.0 (2026-12-03)
 
 ### Fixed

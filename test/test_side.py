@@ -26,6 +26,10 @@ class SideTest(unittest.TestCase):
             json.dump({"L": {"name": "L", "cli": "claude", "pane": "%1"}}, f)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}
         self.env["FLEET_STATE"] = self.state
+        # Keep the no-watcher switch the filter above drops, and a private tmux socket: a watcher that outlived a
+        # poll would deliver to pane %1 on the default tmux server, the human's (#317).
+        self.env["FLEET_SIDE_WATCH_SPAWN"] = "0"
+        self.env["FLEET_TMUX_SOCKET"] = "sidetest-%d" % os.getpid()
         self.child = subprocess.Popen(["sleep", "120"])
 
     def tearDown(self):
