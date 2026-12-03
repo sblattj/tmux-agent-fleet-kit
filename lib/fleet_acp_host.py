@@ -25,7 +25,9 @@ Socket protocol: one request line per connection, JSON ({"verb": "prompt", "text
 words ("prompt --now reply PONG", "status"). The answer is one JSON line; subscribe instead keeps the connection and
 streams every frame record (same shape as the frame log) until the client hangs up or the host stops.
   prompt TEXT [--now]   queue TEXT as a session/prompt; it is sent when the current turn ends. --now cancels the
-                        running turn first and puts TEXT at the head of the queue
+                        running turn first and puts TEXT at the head of the queue. JSON may add "from": a label
+                        (a mirror pane, issue #297) the frame log records on that session/prompt frame
+                        as "from"; one prompter sends the queue, so prompts from several writers never interleave
   cancel                session/cancel for the running turn (the queue stays)
   stop                  cancel, close the agent's stdin, wait FLEET_ACP_STOP_WAIT s (5), then TERM and KILL its
                         process group; the host removes its socket and exits
@@ -168,7 +170,7 @@ class Host:
         self.nid = 0
         self.pending = {}
         self.subs = []
-        self.queue = []  # prompt texts waiting for the turn to end
+        self.queue = []  # (text, from) pairs waiting for the turn to end; one prompter, so turns never interleave
         self.qcond = threading.Condition(self.lock)
         self.turn = None  # {"id", "text", "since"} while a session/prompt is out
         self.wf = None  # kiro goal workflow (#294): {"id", "done": Event, "status"} from invoke to run_complete
@@ -192,8 +194,10 @@ class Host:
         self.logf.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
         self.logf.flush()
 
-    def frame(self, d, m):
+    def frame(self, d, m, frm=None):
         rec = {"t": now(), "dir": d, "msg": m}
+        if frm:
+            rec["from"] = frm  # issue #297: who queued this session/prompt (a mirror pane, the mesh, fleet acp ctl)
         line = json.dumps(rec)
         with self.lock:
             self.framef.write(line + "\n")
@@ -216,6 +220,7 @@ class Host:
             return {"ok": True, "name": self.name, "hostPid": os.getpid(),
                     "agentPid": self.agent.pid if self.agent else None, "sessionId": self.sid, "state": self.state,
                     "turn": "busy" if self.turn else "idle", "turnSince": (self.turn or {}).get("since"),
+                    "turnFrom": (self.turn or {}).get("from"),
                     "queue": len(self.queue), "prompts": self.prompts, "lastStop": self.last_stop,
                     "mode": self.cfg.get("mode"), "config": self.cfg.get("config") or {},
                     "observedMode": self.observed_mode, "initialMode": self.initial_mode,
@@ -234,21 +239,21 @@ class Host:
                 self.log("status not written: %s" % e)
 
     # ------------------------------------------------------------ JSON-RPC to the agent
-    def send(self, m):
-        self.frame(">", m)
+    def send(self, m, frm=None):
+        self.frame(">", m, frm)
         with self.lock:
             if not self.agent or self.agent.stdin.closed:
                 raise OSError("agent stdin closed")
             self.agent.stdin.write(json.dumps(m) + "\n")
             self.agent.stdin.flush()
 
-    def call(self, method, params, timeout=120.0):
+    def call(self, method, params, timeout=120.0, frm=None):
         with self.lock:
             self.nid += 1
             i = self.nid
             q = queue.Queue()
             self.pending[i] = q
-        self.send({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+        self.send({"jsonrpc": "2.0", "id": i, "method": method, "params": params}, frm)
         try:
             return q.get(timeout=timeout) if timeout else q.get()
         except queue.Empty:
@@ -432,19 +437,19 @@ class Host:
             self.log("config not applied: %s" % json.dumps(e))
 
     # ------------------------------------------------------------ the prompt queue
-    def enqueue(self, text, now_=False):
+    def enqueue(self, text, now_=False, frm=None):
         with self.lock:
             if self.stopping:
                 return False
             if now_:
-                self.queue.insert(0, text)
+                self.queue.insert(0, (text, frm))
                 if self.turn:
                     try:
                         self.notify("session/cancel", {"sessionId": self.sid})
                     except OSError:
                         pass
             else:
-                self.queue.append(text)
+                self.queue.append((text, frm))
             self.qcond.notify_all()
             n = len(self.queue)
         self.write_status()
@@ -457,13 +462,12 @@ class Host:
                     self.qcond.wait(1.0)
                 if self.stopping:
                     return
-                text = self.queue.pop(0)
+                text, frm = self.queue.pop(0)
                 if isinstance(text, dict):  # kiro's goal workflow (#294), queued by run()
-                    self.turn = {"text": ("/goal " + text["goal"].get("prompt", ""))[:200], "since": now()}
-                    self.prompts += 1
+                    self.turn = {"text": ("/goal " + text["goal"].get("prompt", ""))[:200], "since": now(), "from": frm}
                 else:
-                    self.turn = {"text": text[:200], "since": now()}
-                    self.prompts += 1
+                    self.turn = {"text": text[:200], "since": now(), "from": frm}
+                self.prompts += 1
             self.write_status()
             if isinstance(text, dict):
                 stop = self.run_goal_workflow(text["goal"])
@@ -473,7 +477,7 @@ class Host:
                 self.write_status()
                 continue
             r = self.call("session/prompt", {"sessionId": self.sid, "prompt": [{"type": "text", "text": text}]},
-                          timeout=None)
+                          timeout=None, frm=frm)
             with self.lock:
                 self.turn = None
                 self.last_stop = (r.get("result") or {}).get("stopReason") or ("error: %s" % json.dumps(r.get("error")))
@@ -544,7 +548,7 @@ class Host:
                 if not text.strip():
                     ans = {"ok": False, "error": "prompt needs text"}
                 else:
-                    n = self.enqueue(text, bool(req.get("now")))
+                    n = self.enqueue(text, bool(req.get("now")), str(req.get("from") or "")[:80] or None)
                     ans = {"ok": n is not False, "queued": n, "sessionId": self.sid} if n is not False else \
                         {"ok": False, "error": "host is stopping"}
             elif verb == "cancel":
@@ -699,9 +703,9 @@ class Host:
         with self.lock:
             self.state = "ready"
             if self.cfg.get("prompt"):
-                self.queue.insert(0, self.cfg["prompt"])
+                self.queue.insert(0, (self.cfg["prompt"], "launch"))
             if self.cfg.get("goal") and self.cfg.get("cli") == "kiro" and not self.cfg.get("sessionId"):
-                self.queue.insert(0, {"goal": self.cfg["goal"]})  # a reopen never re-arms: the loop lives in the session
+                self.queue.insert(0, ({"goal": self.cfg["goal"]}, "goal"))  # a reopen never re-arms: the loop lives in the session
             self.qcond.notify_all()
         self.write_status()
         self.log("ready session=%s" % self.sid)

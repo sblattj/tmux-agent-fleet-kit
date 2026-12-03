@@ -1918,7 +1918,8 @@ case $sub in
   layout) cmd_layout ;;
   status-label) cmd_status_label "$@" ;;
   stop) cmd_stop "$@" ;;
-  acp) [ $# -ge 2 ] || die "usage: fleet acp NAME prompt [--now] TEXT|cancel|stop|status|subscribe|check [--json]"  # issue #291
+  acp) case ${1:-} in attach|handoff) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_cli.py" "$@" ;; esac  # #297 mirror, #298 TUI
+    [ $# -ge 2 ] || die "usage: fleet acp NAME prompt [--now] TEXT|cancel|stop|status|subscribe|check [--json] | fleet acp attach NAME [--here] [--focus] [--from LABEL]"  # issue #291
     case $2 in stop|cancel|prompt) role_guard "acp $2" ;; esac
     # issue #299: the ACP env check of a live lane, read-only (exit 1 and FAIL NAME: misses when it does not hold)
     if [ "$2" = check ]; then exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_check.py" check "$1" "${@:3}"; fi
