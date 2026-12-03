@@ -1534,8 +1534,76 @@ def reopen(to):
     except OSError as e:
         return False, str(e)
     if p.returncode != 0:
-        return False, "exit %d: %s" % (p.returncode, (p.stderr or p.stdout or "").strip()[:200])
+        out = (p.stderr or p.stdout or "").strip()
+        # issue #337: the launcher's "already live" refusal can sit past the 200-char cut, behind a WARN line
+        tag = ALREADY_LIVE + ": " if (" is already live " in out or " is already live (" in out) else ""
+        return False, "%sexit %d: %s" % (tag, p.returncode, out[:200])
     return True, "ok"
+
+
+# issue #337: the tag reopen() puts in front of a launcher refusal that says the lane is already live
+ALREADY_LIVE = "already live"
+
+
+def live_despite_status(to, entry, roster=None):
+    """Issue #337: True when a row that says parked or done is in fact a live lane, so a message wakes it instead of
+    running a reopen the launcher refuses ("a lane named X is already live"). An ACP row: its host answers. A pane
+    row: tmux lists its pane, no other roster row claims that pane (a stale id can name another lane's pane after a
+    tmux restart), and its recorded pid, if any, is still running. Anything unsure is False: the reopen runs as before."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("transport") == "acp":
+        return acp_alive(to)
+    pane = entry.get("pane")
+    if not pane or pane not in (_tmux_out("list-panes", "-a", "-F", "#{pane_id}") or "").split():
+        return False
+    roster = load_roster() if roster is None else roster
+    if any(n != to and isinstance(e, dict) and e.get("pane") == pane for n, e in roster.items()):
+        return False
+    pid = entry.get("pid")
+    if pid:
+        try:
+            os.kill(int(pid), 0)
+        except PermissionError:
+            pass  # running, owned by someone else
+        except (OSError, ValueError, TypeError, OverflowError):
+            return False
+    return True
+
+
+def heal_live(to):
+    """Issue #337: mark a row live that live_despite_status() found live, under the roster lock (lib/fleet_roster.py),
+    with the patch a reopen writes, so the next message does not try a reopen again."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_roster
+    try:
+        fleet_roster.merge(to, {"status": "live", "parkedAt": None, "idleParked": False, "nightParked": False})
+    except Exception as e:  # a lock timeout or a bad roster: the wake still goes out, the row heals next time
+        log("heal %s live failed: %s" % (to, e))
+        return False
+    return True
+
+
+def reopen_or_heal(frm, to, entry):
+    """Bring a parked, done or stopped lane back for a message: (prefix, entry, None) to wake it, or (None, entry,
+    detail) when it could not be brought back. Issue #337: a row that only says parked over a live lane is healed and
+    woken with no reopen; a reopen the launcher refuses as already live is checked the same way (a launch can land
+    between the read and the reopen). Shared by deliver() and fleet_decisions.rewake()."""
+    if live_despite_status(to, entry):
+        heal_live(to)
+        log("deliver %s -> %s row said %s, lane is live: healed, no reopen" % (frm, to, entry.get("status") or "live"))
+        return "", load_roster().get(to) or entry, None
+    ok, detail = reopen(to)
+    log("deliver %s -> %s reopen ok=%s %s" % (frm, to, ok, detail))
+    if ok:
+        return "reopened %s; " % to, load_roster().get(to) or entry, None
+    if detail.startswith(ALREADY_LIVE):
+        fresh = load_roster().get(to) or entry
+        if live_despite_status(to, fresh):
+            heal_live(to)
+            log("deliver %s -> %s reopen refused as already live and the lane is: healed" % (frm, to))
+            return "", load_roster().get(to) or fresh, None
+    return None, entry, detail
 
 
 def _read_state_json(fname):
@@ -1627,12 +1695,9 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
             log("deliver %s -> %s record-only, %s: not reopened" % (frm, to, why))
             return "delivered %s -> %s (inbox written; %s is %s, not reopened for a record-only note)" % (
                 frm, to, to, why)
-        r_ok, r_detail = reopen(to)
-        log("deliver %s -> %s reopen ok=%s %s" % (frm, to, r_ok, r_detail))
-        if not r_ok:
+        prefix, entry, r_detail = reopen_or_heal(frm, to, entry)
+        if prefix is None:
             return "delivered %s -> %s (inbox written; reopen FAILED: %s)" % (frm, to, r_detail)
-        prefix = "reopened %s; " % to
-        entry = load_roster().get(to) or entry
     how, ok, detail = wake(frm, to, text, entry)
     log("deliver %s -> %s wake=%s ok=%s %s" % (frm, to, how, ok, detail))
     return wake_result(prefix, frm, to, how, ok, detail)

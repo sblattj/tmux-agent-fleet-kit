@@ -381,7 +381,8 @@ FLEET_FAKE = """#!/bin/sh
 # fake fleet: log argv, then flip roster status of $2 to live (unless FAKE_FLEET_FAIL is set)
 for a in "$@"; do printf '%s\\n' "$a"; done >> "$0.argv"
 printf -- '--END--\\n' >> "$0.argv"
-[ -n "$FAKE_FLEET_FAIL" ] && { echo "boom" >&2; exit 3; }
+[ -n "$FAKE_FLEET_ADD_PANE" ] && printf '%s\\n' "$FAKE_FLEET_ADD_PANE" >> "$FAKE_FLEET_PANES"  # a launch raced it
+[ -n "$FAKE_FLEET_FAIL" ] && { printf '%s\\n' "${FAKE_FLEET_ERR:-boom}" >&2; exit 3; }
 python3 - "$2" <<'PY'
 import json, os, sys
 p = os.path.join(os.environ["FLEET_STATE"], "roster.json")
@@ -635,6 +636,92 @@ class TestReopen(MeshBase):
         self.assertIn("reopened", res)
         self.assertEqual(len(self.srv.posts), 1)
         self.assertEqual(self.inbox_lines("oc")[0]["text"], "back")
+
+    # issue #337: the launcher's own refusal, behind the WARN line a desk reopen prints first (seen in the field)
+    ALREADY = ("WARN fleet desks up did not bring cl back into its desk window (rc=0); launching it on its own\n"
+               "FAIL a lane named cl is already live (pane %3); fleet stop cl first, or pick another name")
+
+    @staticmethod
+    def _decisions():
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import fleet_decisions
+        return fleet_decisions
+
+    def _parked(self, name, **extra):
+        self.roster[name].update({"status": "parked", "parkedAt": "2026-11-30T10:00:00Z"}, **extra)
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+
+    def test_parked_row_over_a_live_pane_is_woken_not_reopened(self):
+        """#337 acceptance: a row marked parked whose pane is alive is woken with no reopen and no FAILED."""
+        self._parked("cl", pid=os.getpid())
+        self.panes("%1", "%3")
+        os.environ["FAKE_FLEET_FAIL"] = "1"  # were a reopen to run, it would fail like the field's
+        os.environ["FAKE_FLEET_ERR"] = self.ALREADY
+        res = mesh.deliver("alpha", "cl", "wake the desk")
+        self.assertNotIn("FAILED", res)
+        self.assertTrue(res.startswith("delivered alpha -> cl"), res)
+        self.assertFalse(os.path.exists(self.fleet + ".argv"), "no reopen for a live pane")
+        self.assertTrue(keys(self.tmux), "the live pane got its typed wake")
+        row = mesh.load_roster()["cl"]
+        self.assertEqual((row["status"], row["parkedAt"]), ("live", None))
+        self.assertEqual(self._decisions().classify(res), "relayed")
+
+    def test_parked_row_whose_pane_another_row_claims_still_reopens(self):
+        self._parked("cl")
+        self.roster["oc"]["pane"] = "%3"  # a stale id now names oc's pane
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        self.panes("%1", "%3")
+        os.environ["FAKE_FLEET_FAIL"] = "1"
+        os.environ["FAKE_FLEET_ERR"] = self.ALREADY
+        res = mesh.deliver("alpha", "cl", "x")
+        self.assertIn("reopen FAILED: already live: exit 3", res)
+        self.assertEqual(mesh.load_roster()["cl"]["status"], "parked")
+        self.assertFalse(keys(self.tmux) if os.path.exists(self.tmux + ".argv") else [], "no wake into oc's pane")
+
+    def test_parked_row_with_a_dead_pid_still_reopens(self):
+        p = subprocess.Popen(["true"])
+        p.wait()
+        self._parked("cl", pid=p.pid)
+        self.panes("%1", "%3")
+        res = mesh.deliver("alpha", "cl", "x")
+        self.assertEqual(calls(self.fleet), [["reopen", "cl", "--for-message"]])
+        self.assertIn("reopened cl", res)
+
+    def test_reopen_refused_as_already_live_after_a_racing_launch_is_healed(self):
+        """The pane is not listed when deliver looks; a launch lands it before the reopen, which then refuses."""
+        self._parked("cl")
+        self.panes("%1")
+        os.environ.update({"FAKE_FLEET_FAIL": "1", "FAKE_FLEET_ERR": self.ALREADY, "FAKE_FLEET_ADD_PANE": "%3",
+                           "FAKE_FLEET_PANES": self.tmux + ".panes"})
+        for k in ("FAKE_FLEET_ERR", "FAKE_FLEET_ADD_PANE", "FAKE_FLEET_PANES"):
+            self.addCleanup(os.environ.pop, k, None)
+        res = mesh.deliver("alpha", "cl", "x")
+        self.assertEqual(calls(self.fleet), [["reopen", "cl", "--for-message"]])
+        self.assertNotIn("FAILED", res)
+        self.assertEqual(mesh.load_roster()["cl"]["status"], "live")
+
+    def test_other_reopen_failures_are_not_read_as_live(self):
+        self._parked("cl")
+        self.panes("%1")
+        os.environ["FAKE_FLEET_FAIL"] = "1"
+        res = mesh.deliver("alpha", "cl", "x")
+        self.assertIn("reopen FAILED: exit 3: boom", res)
+
+    def test_decisions_rewake_heals_a_live_pane_too(self):
+        fleet_decisions = self._decisions()
+        self._parked("cl")
+        self.panes("%1", "%3")
+        os.environ["FAKE_FLEET_FAIL"] = "1"
+        res = fleet_decisions.rewake("alpha", "cl", "[answer Q1] a")
+        self.assertNotIn("FAILED", res)
+        self.assertFalse(os.path.exists(self.fleet + ".argv"))
+        self.assertEqual(mesh.load_roster()["cl"]["status"], "live")
+        self._parked("cl")  # control: the pane gone, rewake still reopens
+        self.panes("%1")
+        os.environ.pop("FAKE_FLEET_FAIL")
+        self.assertIn("reopened cl", fleet_decisions.rewake("alpha", "cl", "[answer Q1] a"))
 
     def test_live_row_with_listed_pane_is_not_reopened(self):
         self.panes("%1", "%2", "%3")

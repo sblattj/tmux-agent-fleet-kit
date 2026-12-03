@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A message to a live desk whose roster row still said `parked` now wakes it, instead of failing with `reopen FAILED: ... a lane named ROUTE is already live (pane %N)` and never waking it (#337). Seen on every relay delivery to one box's ROUTE. Cause: the launcher's roster merge never set `status`, and `fleet desks up` relaunches a dead desk through the launcher, not `fleet reopen`, so a desk that `fleet cleanup` had marked parked came back with a live pane and a `parked` row. Delivery then ran `fleet reopen`, which passed the parked row to the launcher, and the launcher's liveness guard refused it. The launcher now writes `status: live`, `parkedAt: null` and `nightParked: false` (pane and ACP paths), like a reopen does. `deliver()` and the decisions UI's `rewake()` share a new check (`reopen_or_heal` in `lib/fleet_mesh.py`): a parked or done row whose pane tmux lists, that no other roster row claims, and whose recorded pid still runs (an ACP row: its host answers) is healed to `live` under the roster lock and woken, with no reopen. A reopen refused as `already live` (tagged by `reopen()` even when that line sits past the 200-character cut) gets the same check; any other failure, or a pane another row claims, still reports `reopen FAILED`. New `test/test_parked_row_live_pane.sh` runs real `fleet desks up`, `fleet cleanup --apply` and `fleet send` on a private tmux server: 5 red on the old code (desks up left the row parked; the message got the field's exact `reopen FAILED: ... already live` and the row stayed parked), all green after, with the control that a parked desk whose pane is gone is still reopened. `test/test_mesh.py` gains six cases: 4 red on the old code (the live pane woken with no reopen; a racing launch healed; `rewake` too; the `already live` tag), the dead-pid and other-failure controls green both ways.
+
 ## v0.67.0 (2026-12-03)
 
 ### Fixed

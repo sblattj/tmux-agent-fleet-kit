@@ -591,7 +591,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
     --argjson pid "$hpid" --argjson wpid "$wpid" --arg at "$at" --arg rs "$resume" --arg msrc "$modelsrc" --arg gfile "$gpath" \
     --arg kept "$kept" --arg blocked "$blocked" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $gfile=="" then {} else {goalFile:$gfile} end)')"
+    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $gfile=="" then {} else {goalFile:$gfile} end)')"
   if [ -n "$itemsjson" ]; then
     roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
     python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2
@@ -1295,14 +1295,16 @@ EOF
   panepid=$(tm display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)
   at=$(now)
 
-  # a resume keeps the row's earlier mode (a desk stays mode desk in fleet ls) and stamps resumedAt (issue #102)
+  # a resume keeps the row's earlier mode (a desk stays mode desk in fleet ls) and stamps resumedAt (issue #102).
+  # Issue #337: the row is live now. fleet desks up relaunches a desk cleanup parked through here, not fleet reopen,
+  # so a merge without a status left it parked over a live pane and every message then failed a reopen.
   local rmode=$mode rprev
   if [ "$mode" = resume ]; then rprev=$(roster_get "$name" mode); [ -z "$rprev" ] || [ "$rprev" = resume ] || rmode=$rprev; fi
   roster_merge "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
     --arg msrc "$modelsrc" --arg gfile "$gpath" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $gfile=="" then {} else {goalFile:$gfile} end)')"
+    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $gfile=="" then {} else {goalFile:$gfile} end)')"
   if [ -n "$itemsjson" ]; then # issue #152: the items and bundle reason in the roster and the routing log
     roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
     python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2
