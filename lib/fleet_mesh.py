@@ -1644,12 +1644,14 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
 # wait (from ROUTE or DECIDE, or naming one of the waiting call ids; never a record-only note) starts a detached
 # `goal-rearm <lane>`: once the lane's Claude session is idle and its input box empty, it types the lane's /goal back
 # in short chunks (a ~1700-char paste, or one `send-keys -l`, lands as pasted text, never as /goal: PROVEN 2.1.334),
-# then polls the transcript for `Goal set:`. A box holding text is never typed into: the re-arm is skipped, the
-# marker kept for the next message. A failure goes to ROUTE once; nothing retries in a loop.
+# then polls the transcript for `Goal set:` (either form: a /goal queued behind a running turn is set a moment later
+# and recorded as a queued_command attachment, issue #322). A box holding text is never typed into: the re-arm is
+# skipped, the marker kept for the next message. A failure goes to ROUTE once; nothing retries in a loop.
 
 REARM_CHUNK = 40          # chars per send-keys -l
 REARM_GAP = 0.03          # seconds between chunks (40 chars / 30 ms types as keys, measured 2.1.334)
 REARM_SPAN = 80           # rows a typed /goal may wrap over (4000 chars on a 50-column pane)
+REARM_NOW_WAIT = 90       # seconds `fleet goal-rearm` by hand waits for idle: ends inside a 2-minute command timeout
 
 
 def goal_wait_path(name):
@@ -1740,9 +1742,23 @@ def claude_session_status(sid):
     return st
 
 
+def _goal_set_row(r):
+    """True for a row Claude Code writes when a /goal is set: the `<local-command-stdout>Goal set:` user row of a /goal
+    run at an idle prompt, or the `queued_command` attachment (prompt `Goal set: ...`) of a /goal typed while a turn
+    runs, queued and set when it ends (issue #322). A bare goal_status sentinel is neither: compaction writes one too."""
+    att = r.get("attachment")
+    if isinstance(att, dict) and att.get("type") == "queued_command":
+        pr = att.get("prompt")
+        return isinstance(pr, str) and pr.startswith("Goal set:")
+    m = r.get("message")
+    c = m.get("content") if r.get("type") == "user" and isinstance(m, dict) else None
+    return isinstance(c, str) and c.lstrip().startswith("<local-command-stdout>Goal set:")
+
+
 def transcript_goal(sid):
     """(state, condition, n_set): state is "active" (a Goal set or a met:false after the last met:true), "ended" (last
-    goal_status met:true, or failed), or "none"; condition is the last judged condition text; n_set counts Goal set rows."""
+    goal_status met:true, or failed), or "none"; condition is the last judged condition text; n_set counts Goal set rows
+    in either form (_goal_set_row)."""
     f = _claude_transcript(sid)
     state, cond, n_set = "none", None, 0
     if not f:
@@ -1761,9 +1777,7 @@ def transcript_goal(sid):
                     cond = att["condition"]
                 state = "ended" if (att.get("met") is True or att.get("failed")) else "active"
                 continue
-            m = r.get("message") if isinstance(r, dict) else None
-            c = m.get("content") if r.get("type") == "user" and isinstance(m, dict) else None
-            if isinstance(c, str) and c.lstrip().startswith("<local-command-stdout>Goal set:"):
+            if isinstance(r, dict) and _goal_set_row(r):
                 state, n_set = "active", n_set + 1
     return state, cond, n_set
 
@@ -1795,8 +1809,10 @@ def _type_chunks(pane, text):
     return True, "typed"
 
 
-def _rearm_alert(to, why):
+def _rearm_alert(to, why, alert=True):
     log("goal-rearm %s: FAILED: %s" % (to, why))
+    if not alert:  # by hand (issue #322): the caller reads the FAIL line, ROUTE needs no second copy
+        return
     try:
         deliver("goal-rearm", orch_name(), "GOAL-REARM FAILED %s: %s. The lane's goal is not active; re-arm it by hand "
                 "(fleet goal-rearm %s) once its input box is empty." % (to, why, to))
@@ -1804,8 +1820,9 @@ def _rearm_alert(to, why):
         log("goal-rearm %s: alert to %s failed: %s" % (to, orch_name(), e))
 
 
-def goal_rearm(to, force=False):
-    """Detached: wait for the lane to be idle with an empty box, type its /goal back, confirm Goal set. One per lane."""
+def goal_rearm(to, force=False, wait=None, alert=True):
+    """Detached: wait for the lane to be idle with an empty box, type its /goal back, confirm Goal set. One per lane.
+    wait: seconds to wait for idle (default FLEET_GOAL_REARM_WAIT); alert=False: no GOAL-REARM FAILED to ROUTE."""
     _check_name(to)
     os.makedirs(os.path.join(state_dir(), "goal-wait"), exist_ok=True)
     lf = open(os.path.join(state_dir(), "goal-wait", ".%s.lock" % to), "w")
@@ -1814,16 +1831,18 @@ def goal_rearm(to, force=False):
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return "skipped: another re-arm for %s is running" % to
-        return _goal_rearm_locked(to, force)
+        return _goal_rearm_locked(to, force, wait, alert)
     finally:
         lf.close()
 
 
-def _goal_rearm_locked(to, force):
+def _goal_rearm_locked(to, force, wait=None, alert=True):
     marker = read_goal_wait(to)
     if not marker:
         return "skipped: no goal-wait marker for %s" % to
-    deadline = time.time() + _env_float("FLEET_GOAL_REARM_WAIT", 1800)
+    if wait is None:
+        wait = _env_float("FLEET_GOAL_REARM_WAIT", 1800)
+    deadline = time.time() + wait
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
     while True:
         entry = load_roster().get(to) or {}
@@ -1842,14 +1861,13 @@ def _goal_rearm_locked(to, force):
             if not busy:
                 break
         if time.time() > deadline:
-            _rearm_alert(to, "the lane was not idle with an empty prompt within %ds" % int(
-                _env_float("FLEET_GOAL_REARM_WAIT", 1800)))
+            _rearm_alert(to, "the lane was not idle with an empty prompt within %ds" % int(wait), alert)
             return "failed: not idle before the deadline"
         time.sleep(poll)
     try:
         cond = rearm_condition(marker, old_cond)
     except Exception as e:
-        _rearm_alert(to, str(e))
+        _rearm_alert(to, str(e), alert)
         return "failed: %s" % e
     with _PaneLock(pane) as got:
         if not got:
@@ -1886,7 +1904,7 @@ def _goal_rearm_locked(to, force):
                                   whole=lambda: claude_session_status(sid) == "idle") if left else True
             _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (
                 detail, len(_squash(box or "")), len(want),
-                "; the box was cleared" if left and cleared else "" if cleared else "; text is still in the box"))
+                "; the box was cleared" if left and cleared else "" if cleared else "; text is still in the box"), alert)
             return "failed: typed text did not land"
         ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
     end = time.time() + _env_float("FLEET_GOAL_REARM_CONFIRM", 30)
@@ -1903,17 +1921,19 @@ def _goal_rearm_locked(to, force):
             return "re-armed: Goal set in %s" % to
         time.sleep(0.5)
     _rearm_alert(to, "Enter was sent but no Goal set row reached the transcript within %ds"
-                 % int(_env_float("FLEET_GOAL_REARM_CONFIRM", 30)))
+                 % int(_env_float("FLEET_GOAL_REARM_CONFIRM", 30)), alert)
     return "failed: no Goal set"
 
 
-def goal_rearm_now(to, turns=None):
+def goal_rearm_now(to, turns=None, out=None):
     """`fleet goal-rearm NAME [--turns N]`: write a marker from the roster's goalFile (a lane on an older condition)
-    and re-arm. The turn bound is N, else the last judged condition's, else fleet-goal's default."""
+    and re-arm. The turn bound is N, else the last judged condition's, else fleet-goal's default.
+    Issue #322: a start line goes to `out` (flushed) at once, the idle wait is bounded (FLEET_GOAL_REARM_NOW_WAIT,
+    REARM_NOW_WAIT s), and the result is (code, "OK|SKIP|FAIL goal-rearm NAME: ...") with code 0 only for OK."""
     e = load_roster().get(_check_name(to)) or {}
     g = e.get("goalFile")
     if not g or not os.path.exists(g):
-        return 2, "no goalFile for %s in the roster" % to
+        return 2, "FAIL goal-rearm %s: no goalFile in the roster" % to
     try:
         with open(g) as f:
             rep = (json.load(f) or {}).get("reportTo") or ""
@@ -1923,7 +1943,16 @@ def goal_rearm_now(to, turns=None):
     with open(goal_wait_path(to), "w") as f:
         json.dump({"lane": to, "goal": os.path.abspath(g), "calls": [], "at": now(), "reportTo": rep, "manual": True,
                    "turns": int(turns) if turns else None}, f)
-    return 0, goal_rearm(to, force=True)
+    wait = _env_float("FLEET_GOAL_REARM_NOW_WAIT", REARM_NOW_WAIT)
+    if out is not None:
+        state = transcript_goal(e.get("session_id"))[0]
+        out.write("goal-rearm %s: waiting up to %ds for the lane to be idle with an empty input box (goal in the "
+                  "transcript: %s)\n" % (to, int(wait), state))
+        out.flush()
+    res = goal_rearm(to, force=True, wait=wait, alert=False)
+    if res.startswith("re-armed"):
+        return 0, "OK goal-rearm %s: %s" % (to, res)
+    return 1, "%s goal-rearm %s: %s" % ("SKIP" if res.startswith("skipped") else "FAIL", to, res)
 
 
 def native_route(frm, to, entry, roster):
@@ -3520,8 +3549,8 @@ def main(argv):
             if len(argv) == 6 and (argv[4] != "--turns" or not argv[5].isdigit()):
                 print("usage: fleet_mesh.py goal-rearm NAME --now [--turns N]")
                 return 2
-            code, text = goal_rearm_now(argv[2], argv[5] if len(argv) == 6 else None)
-            print(text)
+            code, text = goal_rearm_now(argv[2], argv[5] if len(argv) == 6 else None, out=sys.stdout)
+            print(text, flush=True)
             return code
         print(goal_rearm(argv[2]))
         return 0

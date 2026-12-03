@@ -31,7 +31,9 @@ spec.loader.exec_module(mesh)
 # `─── ↑ N more ───` rule instead of the prompt row. $0.lose loses the second key of the next typed chunk once.
 # Like real tmux, a literal starting with `-` and no `--` before it is a flag: exit 1 (issue #314). $0.failat N fails
 # the Nth typed chunk. $0.onerow makes C-k kill only one 78-char row, as Claude Code's box does with a wrapped /goal
-# (live, 2.1.335: C-a C-k leaves the rest; one C-c clears the whole box).
+# (live, 2.1.335: C-a C-k leaves the rest; one C-c clears the whole box). $0.queued makes Enter write what Claude Code
+# writes for a /goal queued behind a running turn (issue #322): a goal_status sentinel and a queued_command attachment
+# whose prompt starts with `Goal set:`, and no <local-command-stdout> row.
 FAKE_TMUX = r"""#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
@@ -69,7 +71,10 @@ case "$3" in
       if [ -f "$0.lose" ]; then rm -f "$0.lose"; lit="${lit%"${lit#?}"}${lit#??}"; fi
       [ -f "$0.drop" ] || printf '%s' "$lit" >> "$0.typed";
     elif [ "$6" = "Enter" ]; then
-      if [ ! -f "$0.noset" ]; then
+      if [ -f "$0.queued" ]; then  # issue #322: a /goal typed behind a running turn is queued, then set
+        printf '{"type":"attachment","attachment":{"type":"goal_status","met":false,"sentinel":true}}\n' >> "$GOAL_TRANSCRIPT"
+        printf '{"type":"attachment","attachment":{"type":"queued_command","prompt":"Goal set: x","commandMode":"prompt"}}\n' >> "$GOAL_TRANSCRIPT"
+      elif [ ! -f "$0.noset" ]; then
         printf '{"type":"user","message":{"role":"user","content":"<local-command-stdout>Goal set: x</local-command-stdout>"}}\n' >> "$GOAL_TRANSCRIPT"
       fi
       rm -f "$0.typed"
@@ -485,7 +490,7 @@ class GoalRearm(RearmBase):
             json.dump(self.roster, f)
         self.goal_ended(turns=9)
         code, out = mesh.goal_rearm_now("lane")
-        self.assertEqual((code, out), (0, "re-armed: Goal set in lane"))
+        self.assertEqual((code, out), (0, "OK goal-rearm lane: re-armed: Goal set in lane"))
         typed = "".join(c[-1] for c in keys(self.tmux) if "-l" in c)
         self.assertIn("fleet-goal wait %s" % self.goal, typed)
         self.assertIn("stop after 9 turns", typed)
@@ -495,11 +500,101 @@ class GoalRearm(RearmBase):
         with open(os.path.join(self.state, "roster.json"), "w") as f:
             json.dump(self.roster, f)
         self.goal_ended(turns=9)
-        self.assertEqual(mesh.goal_rearm_now("lane", "3"), (0, "re-armed: Goal set in lane"))
+        self.assertEqual(mesh.goal_rearm_now("lane", "3"), (0, "OK goal-rearm lane: re-armed: Goal set in lane"))
         self.assertIn("stop after 3 turns", "".join(c[-1] for c in keys(self.tmux) if "-l" in c))
 
     def test_manual_rearm_needs_a_goal_file(self):
         self.assertEqual(mesh.goal_rearm_now("lane")[0], 2)
+
+    def test_a_goal_queued_behind_a_busy_turn_counts_as_set(self):
+        """Issue #322: the wake starts a turn, the typed /goal queues behind it and is set a moment later. Claude Code
+        records that as a queued_command `Goal set:` attachment, not a <local-command-stdout> row; it is a re-arm."""
+        marker = self.wait()
+        self.goal_ended()
+        open(self.tmux + ".queued", "w").close()
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+        self.assertFalse(os.path.exists(marker))
+        alerts = [m for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED" in m.get("text", "")]
+        self.assertEqual(alerts, [])
+        self.assertEqual(mesh.transcript_goal(self.sid)[0], "active")
+
+    def test_a_compaction_sentinel_alone_is_not_a_goal_set(self):
+        """Claude Code writes a goal_status sentinel after every compaction too: alone it never counts as Goal set."""
+        self.goal_ended()
+        n = mesh.transcript_goal(self.sid)[2]
+        self.transcript_rows({"type": "attachment", "attachment": {"type": "goal_status", "met": False, "sentinel": True}})
+        self.assertEqual(mesh.transcript_goal(self.sid)[2], n)
+
+    def test_a_queued_prompt_that_only_mentions_goal_set_is_not_one(self):
+        self.goal_ended()
+        n = mesh.transcript_goal(self.sid)[2]
+        self.transcript_rows({"type": "attachment", "attachment": {"type": "queued_command",
+                                                                  "prompt": "why no Goal set: row?"}})
+        self.assertEqual(mesh.transcript_goal(self.sid)[2], n)
+
+
+class ManualVerb(RearmBase):
+    """Issue #322: `fleet goal-rearm NAME` by hand prints a start line at once, ends with one OK/SKIP/FAIL line well
+    inside a caller's command timeout, and exits non-zero when it did not re-arm. Run through bin/fleet."""
+    FLEET = os.path.join(ROOT, "bin", "fleet")
+
+    def setUp(self):
+        super().setUp()
+        self.roster["lane"]["goalFile"] = self.goal
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        self.goal_ended()
+
+    def run_verb(self, **env):
+        e = dict(os.environ, **env)
+        e.pop("FLEET_ROLE", None)
+        return subprocess.run([self.FLEET, "goal-rearm", "lane"], env=e, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+
+    def test_busy_lane_prints_a_fail_line_and_exits_1(self):
+        self.session_status("busy")
+        p = self.run_verb(FLEET_GOAL_REARM_NOW_WAIT="1")
+        lines = p.stdout.strip().splitlines()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertTrue(lines[0].startswith("goal-rearm lane: waiting up to 1s"), p.stdout)
+        self.assertTrue(lines[-1].startswith("FAIL goal-rearm lane: "), p.stdout)
+        self.assertIn("not idle", lines[-1])
+        self.assertEqual(keys(self.tmux), [])
+        # the caller already reads the FAIL line: no second alert in ROUTE's inbox
+        self.assertEqual([m for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM" in m.get("text", "")], [])
+
+    def test_idle_lane_prints_ok_and_exits_0(self):
+        p = self.run_verb()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.strip().splitlines()[-1], "OK goal-rearm lane: re-armed: Goal set in lane")
+
+    def test_box_with_text_prints_skip_and_exits_1(self):
+        with open(self.tmux + ".screen", "w") as f:
+            f.write("\u276f half a thought\n")
+        p = self.run_verb()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertTrue(p.stdout.strip().splitlines()[-1].startswith("SKIP goal-rearm lane: "), p.stdout)
+
+    def test_default_wait_ends_inside_a_two_minute_command_timeout(self):
+        self.assertLess(mesh.REARM_NOW_WAIT, 120)
+
+    def test_start_line_reaches_a_pipe_before_the_wait_ends(self):
+        """The live failure: `timeout 120 fleet goal-rearm X | tail` was killed mid-wait and showed nothing."""
+        import select
+        self.session_status("busy")
+        e = dict(os.environ, FLEET_GOAL_REARM_NOW_WAIT="60")
+        e.pop("FLEET_ROLE", None)
+        p = subprocess.Popen([self.FLEET, "goal-rearm", "lane"], env=e, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True)
+        try:
+            r, _, _ = select.select([p.stdout], [], [], 15)
+            self.assertTrue(r, "no output on the pipe within 15s")
+            self.assertTrue(p.stdout.readline().startswith("goal-rearm lane: waiting up to 60s"))
+            self.assertIsNone(p.poll())
+        finally:
+            p.kill()
+            p.wait()
+            p.stdout.close()
 
 
 if __name__ == "__main__":

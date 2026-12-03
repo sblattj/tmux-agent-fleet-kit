@@ -20,6 +20,7 @@
 #   fleet send <to> <text>                              message a lane (reopens it if parked), sender is $FLEET_NAME
 #   fleet goal-rearm <name> [--turns N]                 type a Claude goal lane's /goal back from its roster goalFile,
 #                                 fresh from fleet-goal condition (issue #259; ROUTE or the human). Never types over text.
+#                                 Prints a start line, waits up to 90s for idle, ends with OK/SKIP/FAIL; exit 0 only on OK (#322).
 #   fleet listen [--source NAME [ARG]] [--speakers "A,B"] [--page] [--pane-right-of NAME | --here]
 #                                                       WATCH UI pane: follow a call, route asks/actions (lib/fleet_listen.py)
 #   fleet show IMAGE [--text SUMMARY]                  draw an image in this pane: real image (Kitty placeholders) when every

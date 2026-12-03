@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Goal re-arm no longer reports a false `GOAL-REARM FAILED ... no Goal set row` when the reopened lane is busy (#322). The wake message starts a turn, the typed `/goal` queues behind it and is set a few seconds later, but Claude Code records that as a `queued_command` attachment (`Goal set: ...`), not the `<local-command-stdout>Goal set:` row the re-arm looked for, so it waited 30 s and alerted ROUTE about a goal that was active. All three such alerts seen live had the queued row about 3 s after the wake. The re-arm now counts either row; a bare `goal_status` sentinel still does not, since compaction writes one too. `fleet goal-rearm <name>` by hand used to poll silently for up to 30 minutes and exit 0 on failure, so a caller's `timeout 120` killed it with no output; it now prints a start line at once, waits up to 90 s (`FLEET_GOAL_REARM_NOW_WAIT`), and ends with one `OK`, `SKIP` or `FAIL goal-rearm <name>: ...` line, exit 0 only on OK, with no second alert to ROUTE. The `send-keys: unknown flag -g` and half-typed `/goal` failures were the ones #314 and #310 already fixed. A paste buffer stays out: a pasted `/goal` lands as text, not a command (#259). `test/test_goal_rearm.py`: 8 red on the old code (a queued Goal set read as a failure; the verb printed no start line, no OK/SKIP/FAIL line, exit 0 on a busy lane, nothing on a pipe before the wait ended), 38 green after, with controls that a compaction sentinel or a queued prompt merely quoting `Goal set:` never counts.
+
 ## v0.66.0 (2026-12-03)
 
 ### Added
