@@ -63,9 +63,11 @@ g init -q -b main "$T/u"
   g push -q origin v1b 2>/dev/null && ok "url: control, the same tag push by name passes" || bad "url: control, the same tag push by name passes"
   g push -q "$T/url.git" HEAD:refs/heads/side 2>/dev/null && ok "url: a new clean branch pushed by URL passes" || bad "url: a new clean branch pushed by URL passes"
   # The release order: main by URL first (origin/main stays stale), then the tag by URL; the range is not empty.
+  # Git 2.56 moves origin/main on a push by the exact remote.origin.url spelling, so push by a file:// spelling
+  # that matches no remote; that leaves origin/main stale on every git version (#329).
   before=$(git rev-parse origin/main)
   g commit -q --allow-empty -m "release clean"
-  g push -q "$T/url.git" main 2>/dev/null && ok "url: a clean main pushed by URL passes" || bad "url: a clean main pushed by URL passes"
+  g push -q "file://$T/url.git" main 2>/dev/null && ok "url: a clean main pushed by URL passes" || bad "url: a clean main pushed by URL passes"
   [ "$(git rev-parse origin/main)" = "$before" ] && ok "url: guard check, the URL push left origin/main stale" || bad "url: guard check, the URL push left origin/main stale"
   g tag -a v1c -m v1c
   g push -q "$T/url.git" v1c 2>/dev/null && ok "url: then a new tag by URL over a stale origin/main passes" || bad "url: then a new tag by URL over a stale origin/main passes"
