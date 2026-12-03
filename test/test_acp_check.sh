@@ -132,11 +132,14 @@ else
   t "(L1) live claude ACP lane: the launch proof passes" bash -c '[ "$2" = 0 ] && printf "%s" "$1" | grep -q "^OK live1 "' _ "$out" "$rc" || printf '%s\n' "$out" >&2
   out=$(chk live1); rc=$?
   t "(L1) live: check OK with mode bypassPermissions the adapter reports" bash -c '[ "$2" = 0 ] && printf "%s" "$1" | grep -q "mode=bypassPermissions"' _ "$out" "$rc" || printf '%s\n' "$out" >&2
-  jq -c '.role = "nope" | .sessionId = null | .name = "live2"' "$A/live1.config.json" > "$T/live2.json"
-  "$FLEET" stop live1 >/dev/null 2>&1
-  t "(L2) live claude under a rejecting policy: host up" env FLEET_CLAUDE_ACP_BIN="$ADP" bash -c 'host_up() { printf "%s\n" "$2" > "$A/$1.config.json"; nohup python3 "$HOST" serve "$1" > "$A/$1.serve.out" 2>&1 & for i in $(seq 600); do [ "$(jq -r ".state // empty" "$A/$1.status.json" 2>/dev/null)" = ready ] && return 0; sleep 0.2; done; return 1; }; A=$1 HOST=$2 host_up live2 "$(cat "$3")"' _ "$A" "$HOST" "$T/live2.json"
+  # live2: live1's own launch script and config (adapter, env, _meta), with a role whose policy rejects the rm canary
+  jq -c '.role = "nope" | .sessionId = null | .name = "live2"' "$A/live1.config.json" > "$A/live2.config.json"
+  sed 's/live1/live2/g' "$FLEET_STATE/launch/live1.sh" > "$FLEET_STATE/launch/live2.sh"; chmod +x "$FLEET_STATE/launch/live2.sh"
+  python3 "$HOST" ctl live1 stop >/dev/null 2>&1
+  python3 "$HOST" spawn live2 "$FLEET_STATE/launch/live2.sh" >/dev/null 2>&1
+  t "(L2) live claude under a rejecting policy: host up" bash -c 'for i in $(seq 600); do [ "$(jq -r ".state // empty" "$1" 2>/dev/null)" = ready ] && exit 0; sleep 0.2; done; exit 1' _ "$A/live2.status.json"
   out=$(chk live2); rc=$?
-  t "(L2) live: check FAILs on perm-policy" bash -c '[ "$2" = 1 ] && printf "%s" "$1" | grep -q "perm-policy=reject"' _ "$out" "$rc" || printf '%s\n' "$out" >&2
+  t "(L2) live: check FAILs on perm-policy alone (mode, session, AskUserQuestion still hold)" bash -c '[ "$2" = 1 ] && [ "$1" = "FAIL live2: perm-policy=reject(role:nope unknown: reject)" ]' _ "$out" "$rc" || printf '%s\n' "$out" >&2
 fi
 
 echo "FAILS=$FAILS"
