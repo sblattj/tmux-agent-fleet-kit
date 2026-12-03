@@ -17,7 +17,10 @@ export FLEET_CONFIG_DIR=$T/config  # issue #103: never the host's rules.env (a h
 unset FLEET_RULES_SCOPE
 export FLEET_NO_DESKS=1  # issue #9: lanes here launch into a scratch fleet with no desks on purpose; desks tests opt back in
 unset FLEET_ROLE
-mkdir -p "$FLEET_STATE"
+# issue #290: `fleet tick` backfills the PR ledger from Claude transcripts and reads Chrome's tab list. Point both at
+# this run's temp dir, never the host's ~/.claude/projects (a ~2 s scan per tick) or its live browser on 9222
+export FLEET_CLAUDE_PROJECTS=$T/claude-projects FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp
+mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_PROJECTS"
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
@@ -27,6 +30,9 @@ t() { local label=$1; shift
   if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi; }
 has() { printf '%s' "$1" | grep -qF -- "$2"; }
 hasnot() { ! printf '%s' "$1" | grep -qF -- "$2"; }
+until_ok() { # secs cmd... -> polls cmd every 0.1 s until it succeeds or secs run out; the check after it decides
+  local i n=$(( $1 * 10 )); shift
+  for (( i = 0; i < n; i++ )); do "$@" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 
 printf '%s\n' 'Do the thing.' > "$T/prompt.txt"
 
@@ -752,17 +758,20 @@ ad python3 "$ROOT/lib/fleet_mesh.py" send X ROUTE hi3 >/dev/null 2>&1
 t "beside: send to ORCHESTRATOR lands in inbox/ORCHESTRATOR.jsonl" test "$(wc -l < "$AD/inbox/ORCHESTRATOR.jsonl")" -eq 1
 t "beside: send to DECISIONS lands in inbox/DECISIONS.jsonl" test "$(wc -l < "$AD/inbox/DECISIONS.jsonl")" -eq 1
 t "beside: send to ROUTE lands in inbox/ROUTE.jsonl" test "$(wc -l < "$AD/inbox/ROUTE.jsonl")" -eq 1
-sleep 1
+until_ok 10 grep -q "message from X" "$AD/o.keys"  # #290: wait for the typed pointer, not a fixed second
 t "beside: the live ORCHESTRATOR pane was still woken (typed pointer)" grep -q "message from X" "$AD/o.keys"
 t "beside: no alias map" test ! -e "$AD/aliases.json"
 ad FLEET_NAME=ORCHESTRATOR "$FLEET" send ROUTE "ping route" >/dev/null 2>&1
 ad FLEET_NAME=ORCHESTRATOR "$FLEET" send DECIDE "ping decide" >/dev/null 2>&1
 t "beside: fleet send ROUTE lands (second line in inbox/ROUTE.jsonl)" test "$(wc -l < "$AD/inbox/ROUTE.jsonl")" -eq 2
 t "beside: fleet send DECIDE lands in inbox/DECIDE.jsonl" test "$(wc -l < "$AD/inbox/DECIDE.jsonl")" -eq 1
-sleep 1
-t "beside: the ROUTE pane was woken by fleet send" bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "message from ORCHESTRATOR"' _ "beside-$$" "$(jq -r '.ROUTE.pane' "$AD/roster.json")"
 # issue #34: the decision desk pane never gets typed keys; a tmux notice (@fleet_unread) replaces the pointer
 pDd=$(jq -r '.DECIDE.pane' "$AD/roster.json")
+# #290: wait for both sends to finish instead of a fixed second: ROUTE shows its typed pointer and DECIDE has its
+# notice. In lib/fleet_mesh.py wake() the notice is the no_type() branch, which returns without typing, so once
+# @fleet_unread is set no keys for this send can still be on their way to the DECIDE pane
+until_ok 10 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "message from ORCHESTRATOR" && test -n "$(tmux -L "$1" show-options -p -v -t "$3" @fleet_unread 2>/dev/null)"' _ "beside-$$" "$(jq -r '.ROUTE.pane' "$AD/roster.json")" "$pDd"
+t "beside: the ROUTE pane was woken by fleet send" bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "message from ORCHESTRATOR"' _ "beside-$$" "$(jq -r '.ROUTE.pane' "$AD/roster.json")"
 t "beside: nothing typed into the DECIDE pane by fleet send" bash -c '! tmux -L "$1" capture-pane -p -t "$2" | grep -q "message from ORCHESTRATOR"' _ "beside-$$" "$pDd"
 t "beside: the DECIDE pane got the @fleet_unread notice instead" bash -c 'test -n "$(tmux -L "$1" show-options -p -v -t "$2" @fleet_unread 2>/dev/null)"' _ "beside-$$" "$pDd"
 tk=$(ad FLEET_ROLE=route "$FLEET" tick 2>/dev/null)
@@ -793,8 +802,9 @@ done
 
 # ---- issue #110: the cleanup leaves no lane wrapper, stub CLI or its sleep behind
 for s in "$FLEET_TMUX_SOCKET" desks-$$ byhand-$$ nodesks-$$ beside-$$; do tmux -L "$s" kill-server >/dev/null 2>&1; done
-t "#110 control: this run's lane wrappers and stub CLIs outlive the tmux servers" test -n "$(run_procs "$T")"
-t "#110 control: a stub's sleep is among them" bash -c 'for p in $1; do [ "$(ps -o comm= -p "$p" 2>/dev/null)" = sleep ] && exit 0; done; exit 1' _ "$(run_procs "$T")"
+rp=$(run_procs "$T")  # #290: one process-tree walk (seconds with this many lanes) feeds both controls
+t "#110 control: this run's lane wrappers and stub CLIs outlive the tmux servers" test -n "$rp"
+t "#110 control: a stub's sleep is among them" bash -c 'for p in $1; do [ "$(ps -o comm= -p "$p" 2>/dev/null)" = sleep ] && exit 0; done; exit 1' _ "$rp"
 reap_run_procs "$T"
 t "#110: no process of this run (wrapper, stub or sleep) is left after the reap" test -z "$(run_procs "$T")"
 
