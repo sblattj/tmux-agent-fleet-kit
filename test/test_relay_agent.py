@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""fleet relay agent (issue #93, transport): NAME@FLEET messages between two fleets through the real relay server.
+
+Stdlib only. Two throwaway FLEET_STATE dirs stand in for fleets `a` and `b`. The relay is lib/fleet_relay_server.py
+(the same file a relay host deploys) on 127.0.0.1 with a free port; each fleet's agent is started with
+`bin/fleet relay start`, i.e. detached under the side-run supervisor, and stopped with `fleet relay stop`. A fake
+`fleet` binary (FLEET_BIN) records the `fleet reopen ... --for-message` the receive path runs for a parked lane.
+Every wait is a bounded poll, never a fixed sleep.
+
+  case 1: a parked lane in b gets a@ROUTE's message through both agents; b reopens it; a's sender gets RELAY-ACK delivered
+  case 5: b's agent is down: the relay holds the message, b's inbox stays empty; once b's agent starts, it is
+          delivered and acked
+  plus: the sender's agent down (outbox holds it), a revoked token stops the agent (`auth refused`), and the token
+  never shows in argv, env, the log or `fleet side ls`.
+
+Run: env -u FLEET_ROLE python3 -m unittest test/test_relay_agent.py
+"""
+import base64
+import http.server
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LIB = os.path.join(ROOT, "lib")
+FLEET = os.path.join(ROOT, "bin", "fleet")
+SERVER = os.path.join(LIB, "fleet_relay_server.py")
+AGENT = os.path.join(LIB, "fleet_relay_agent.py")
+sys.path.insert(0, LIB)
+
+FAKE_FLEET = """#!/bin/sh
+printf '%s\\n' "$*" >> "$0.argv"
+exit 0
+"""
+
+
+def wait_for(pred, secs=40.0, step=0.05):
+    """Poll pred until truthy or secs pass: a ceiling, not a wait (a loaded run_all -j3 machine can be slow)."""
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        v = pred()
+        if v:
+            return v
+        time.sleep(step)
+    return pred()
+
+
+def _secret(path, value):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(value + "\n")
+    os.chmod(path, 0o600)
+
+
+def _lines(path):
+    try:
+        with open(path) as f:
+            return [json.loads(ln) for ln in f if ln.strip()]
+    except OSError:
+        return []
+
+
+class Relay:
+    """lib/fleet_relay_server.py on 127.0.0.1:0, admin token from a 0600 file."""
+
+    def __init__(self, root):
+        self.data = os.path.join(root, "relay-data")
+        self.admin_file = os.path.join(root, "admin.tok")
+        self.admin = "admin-" + os.urandom(16).hex()
+        _secret(self.admin_file, self.admin)
+        self.p = subprocess.Popen([sys.executable, SERVER, "--data", self.data, "--port", "0",
+                                   "--admin-token-file", self.admin_file],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                  universal_newlines=True, start_new_session=True)
+        self.port = None
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            ln = self.p.stdout.readline()
+            if not ln:
+                break
+            if ln.startswith("PORT "):
+                self.port = int(ln.split()[1])
+            if ln.strip() == "READY":
+                break
+        if not self.port:
+            self.stop()
+            raise RuntimeError("relay server did not start: %s" % self.p.stderr.read()[-400:])
+        self.url = "http://127.0.0.1:%d" % self.port
+
+    def held_for(self, fleet):
+        db = sqlite3.connect(os.path.join(self.data, "relay.sqlite3"))
+        try:
+            return db.execute("SELECT COUNT(*) FROM messages WHERE recipient = ?", (fleet,)).fetchone()[0]
+        finally:
+            db.close()
+
+    def stop(self):
+        if self.p.poll() is None:
+            try:
+                os.killpg(self.p.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                self.p.wait(10)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.p.pid, signal.SIGKILL)
+                self.p.wait(10)
+        for s in (self.p.stdout, self.p.stderr):
+            s.close()
+
+
+class Fleet:
+    """One fleet: its own FLEET_STATE, roster, X25519 key, relay token and relay.json."""
+
+    def __init__(self, root, name, relay, lanes):
+        import fleet_seal
+        self.name = name
+        self.state = os.path.join(root, "fleet-" + name)
+        os.makedirs(os.path.join(self.state, "inbox"), mode=0o700)
+        self.secrets = os.path.join(root, "secrets-" + name)
+        os.makedirs(self.secrets, mode=0o700)
+        priv = os.urandom(32)
+        self.pub = base64.b64encode(fleet_seal.x25519(priv, (9).to_bytes(32, "little"))).decode()
+        self.key_file = os.path.join(self.secrets, "key")
+        _secret(self.key_file, base64.b64encode(priv).decode())
+        self.token = "tok-%s-%s" % (name, os.urandom(16).hex())
+        self.token_file = os.path.join(self.secrets, "token")
+        _secret(self.token_file, self.token)
+        self.relay = relay
+        self.bin = os.path.join(root, "bin-" + name)
+        os.makedirs(self.bin)
+        self.fake_fleet = os.path.join(self.bin, "fleet")
+        with open(self.fake_fleet, "w") as f:
+            f.write(FAKE_FLEET)
+        os.chmod(self.fake_fleet, 0o755)
+        roster = {ln: {"cli": "claude", "status": st, "mode": "prompt", "session": "s-%s-%s" % (name, ln)}
+                  for ln, st in lanes.items()}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(roster, f)
+        self.env = dict(os.environ)
+        for k in ("FLEET_ROLE", "TMUX", "TMUX_PANE", "CLAUDECODE", "FLEET_RELAY_TOKEN"):
+            self.env.pop(k, None)
+        self.env.update(FLEET_STATE=self.state, FLEET_NAME="ROUTE", FLEET_BIN=self.fake_fleet,
+                        FLEET_TMUX_SOCKET="relay-test-none-%s" % os.urandom(4).hex(), FLEET_WAKE_SPAWN="0",
+                        FLEET_SIDE_POLL="0.2")
+
+    def configure(self, peers):
+        cfg = {"self": {"name": self.name, "key_file": self.key_file},
+               "relay": {"kind": "http", "endpoint": self.relay.url, "token_file": self.token_file},
+               "peers": {p.name: {"pub": p.pub, "allow": allow} for p, allow in peers}}
+        with open(os.path.join(self.state, "relay.json"), "w") as f:
+            json.dump(cfg, f, indent=1)
+
+    def fleet(self, *args, check=True):
+        p = subprocess.run([FLEET] + list(args), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           stdin=subprocess.DEVNULL, universal_newlines=True, timeout=120)
+        if check and p.returncode != 0:
+            raise AssertionError("fleet %s -> %d\n%s%s" % (" ".join(args), p.returncode, p.stdout, p.stderr))
+        return p
+
+    def admit(self):
+        return self.fleet("relay", "admit", "--admin-token-file", self.relay.admin_file)
+
+    def start(self):
+        return self.fleet("relay", "start", "--wait", "2", "--bound", "10m", check=False)
+
+    def stop(self):
+        return self.fleet("relay", "stop", check=False)
+
+    def send(self, frm, to, text):
+        """peer_send as lane `frm` of this fleet: the same deliver() the MCP tool calls."""
+        code = ("import sys, fleet_mesh as m; print(m.deliver(sys.argv[1], sys.argv[2], sys.argv[3]))")
+        p = subprocess.run([sys.executable, "-c", code, frm, to, text], env=dict(self.env, PYTHONPATH=LIB),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        return p
+
+    def inbox(self, lane):
+        return _lines(os.path.join(self.state, "inbox", lane + ".jsonl"))
+
+    def acks(self, lane):
+        return [m for m in self.inbox(lane) if "RELAY-ACK" in str(m.get("text", ""))]
+
+    def reopens(self):
+        try:
+            with open(self.fake_fleet + ".argv") as f:
+                return [ln.split() for ln in f if ln.strip()]
+        except OSError:
+            return []
+
+    def mesh_log(self):
+        out = []
+        for n in sorted(os.listdir(self.state)):
+            if n.endswith(".log"):
+                with open(os.path.join(self.state, n)) as f:
+                    out.append("== %s\n%s" % (n, f.read()[-3000:]))
+        return "\n".join(out)
+
+    def agent_dir(self):
+        return os.path.join(self.state, "relay", "agent")
+
+    def status(self):
+        try:
+            with open(os.path.join(self.agent_dir(), "status")) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def log(self):
+        try:
+            with open(os.path.join(self.agent_dir(), "log")) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def pushed(self):
+        """The outbox is fully pushed: its saved byte offset reached the file size."""
+        ob = os.path.join(self.state, "relay", "outbox.jsonl")
+        try:
+            size = os.path.getsize(ob)
+            with open(os.path.join(self.state, "relay", "outbox.offset")) as f:
+                off = int(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return False
+        return size > 0 and off >= size
+
+
+class RelayAgentBase(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="tafk-relay-agent-")
+        self.relay = Relay(self.root)
+        self.a = Fleet(self.root, "a", self.relay, {"ROUTE": "live"})
+        self.b = Fleet(self.root, "b", self.relay, {"ROUTE": "live", "worker-1": "parked"})
+        self.a.configure([(self.b, ["ROUTE"])])
+        self.b.configure([(self.a, ["ROUTE", "worker-1"])])
+        self.a.admit()
+        self.b.admit()
+
+    def tearDown(self):
+        for f in (self.a, self.b):
+            f.stop()
+        self.relay.stop()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def delivered(self, fleet, lane, text):
+        return [m for m in fleet.inbox(lane) if m.get("text") == text]
+
+    def assert_started(self, fleet, p):
+        self.assertEqual(p.returncode, 0, "fleet relay start (%s): %s%s" % (fleet.name, p.stdout, p.stderr))
+        self.assertTrue(wait_for(lambda: fleet.status() == "ok", 30),
+                        "agent %s never reached status ok: %r\n%s" % (fleet.name, fleet.status(), fleet.log()))
+
+
+class TestRelayAgent(RelayAgentBase):
+    def test_case1_parked_lane_gets_message_and_sender_gets_ack_through_both_agents(self):
+        text = "case1 hello from a " + os.urandom(4).hex()
+        pa, pb = self.a.start(), self.b.start()
+        r = self.a.send("ROUTE", "worker-1@b", text)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("relayed", r.stdout)
+        got = wait_for(lambda: self.delivered(self.b, "worker-1", text))
+        self.assertTrue(got, "message never reached b's inbox/worker-1.jsonl (start a: %s%s start b: %s%s)"
+                        % (pa.stdout, pa.stderr, pb.stdout, pb.stderr))
+        self.assertEqual(len(got), 1)
+        self.assertTrue(wait_for(lambda: ["reopen", "worker-1", "--for-message"] in self.b.reopens(), 20),
+                        "b never reopened parked worker-1: acks %r\nb mesh log:\n%s"
+                        % ([m.get("text") for m in self.a.acks("ROUTE")], self.b.mesh_log()))
+        ack = wait_for(lambda: self.a.acks("ROUTE"))
+        self.assertTrue(ack, "sender never got a RELAY-ACK line; a log:\n%s" % self.a.log())
+        self.assertIn("delivered", ack[0]["text"])
+        self.assert_started(self.a, pa)
+        self.assert_started(self.b, pb)
+        # exactly once, even after the agents ran a few more pumps
+        wait_for(lambda: self.relay.held_for("b") == 0 and self.relay.held_for("a") == 0, 20)
+        self.assertEqual(len(self.delivered(self.b, "worker-1", text)), 1)
+        self.assertEqual(len(self.a.acks("ROUTE")), 1)
+
+    def test_case5_held_while_receiver_agent_down_then_delivered_and_acked(self):
+        text = "case5 queued for b " + os.urandom(4).hex()
+        pa = self.a.start()
+        r = self.a.send("ROUTE", "worker-1@b", text)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(wait_for(lambda: self.relay.held_for("b") == 1),
+                        "the relay never held the message for b (start a: %s%s)\n%s"
+                        % (pa.stdout, pa.stderr, self.a.log()))
+        self.assertTrue(wait_for(self.a.pushed, 10), "a's outbox offset never reached its end")
+        # held: b's agent is down, so nothing reached b and no ack came back
+        self.assertEqual(self.b.inbox("worker-1"), [])
+        self.assertEqual(self.b.reopens(), [])
+        self.assertEqual(self.a.acks("ROUTE"), [])
+        pb = self.b.start()
+        got = wait_for(lambda: self.delivered(self.b, "worker-1", text))
+        self.assertTrue(got, "held message never delivered after b's agent started: %s%s\n%s"
+                        % (pb.stdout, pb.stderr, self.b.log()))
+        self.assertEqual(len(got), 1)
+        self.assertTrue(wait_for(lambda: ["reopen", "worker-1", "--for-message"] in self.b.reopens(), 20),
+                        "b never reopened parked worker-1: acks %r\nb mesh log:\n%s"
+                        % ([m.get("text") for m in self.a.acks("ROUTE")], self.b.mesh_log()))
+        ack = wait_for(lambda: self.a.acks("ROUTE"))
+        self.assertTrue(ack, "sender never got a RELAY-ACK after b's agent started")
+        self.assertIn("delivered", ack[0]["text"])
+        self.assertTrue(wait_for(lambda: self.relay.held_for("b") == 0, 20), "b never acked the relay")
+        self.assert_started(self.a, pa)
+        self.assert_started(self.b, pb)
+
+    def test_sender_agent_down_outbox_holds_until_it_starts(self):
+        text = "outbox waits " + os.urandom(4).hex()
+        pb = self.b.start()
+        self.assert_started(self.b, pb)
+        r = self.a.send("ROUTE", "ROUTE@b", text)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("delivered", r.stdout.split("(")[0])
+        self.assertEqual(self.relay.held_for("b"), 0)
+        self.assertFalse(self.a.pushed())
+        pa = self.a.start()
+        self.assert_started(self.a, pa)
+        self.assertTrue(wait_for(lambda: self.delivered(self.b, "ROUTE", text)))
+        self.assertTrue(wait_for(lambda: self.a.acks("ROUTE")))
+
+    def test_restart_resumes_without_loss_or_duplicate(self):
+        self.assert_started(self.a, self.a.start())
+        self.assert_started(self.b, self.b.start())
+        first = "first " + os.urandom(4).hex()
+        self.a.send("ROUTE", "ROUTE@b", first)
+        self.assertTrue(wait_for(lambda: self.delivered(self.b, "ROUTE", first)))
+        self.b.stop()
+        self.assertTrue(wait_for(lambda: self.b.status() == "stopped", 20), self.b.status())
+        second = "second " + os.urandom(4).hex()
+        self.a.send("ROUTE", "ROUTE@b", second)
+        self.assertTrue(wait_for(lambda: self.relay.held_for("b") == 1))
+        self.assert_started(self.b, self.b.start())
+        self.assertTrue(wait_for(lambda: self.delivered(self.b, "ROUTE", second)))
+        texts = [m.get("text") for m in self.b.inbox("ROUTE")]
+        self.assertEqual(texts.count(first), 1)
+        self.assertEqual(texts.count(second), 1)
+        self.assertLess(texts.index(first), texts.index(second))
+
+    def test_revoked_token_stops_agent_with_auth_refused(self):
+        self.assert_started(self.b, self.b.start())
+        p = self.b.fleet("relay", "revoke", "b", "--admin-token-file", self.relay.admin_file)
+        self.assertIn("revoked", p.stdout)
+        self.assertTrue(wait_for(lambda: self.b.status() == "auth refused", 30),
+                        "status %r\n%s" % (self.b.status(), self.b.log()))
+        ls = self.b.fleet("relay", "ls").stdout
+        self.assertTrue(wait_for(lambda: "dead" in self.b.fleet("relay", "ls").stdout, 20), ls)
+
+    def test_tokens_and_keys_stay_out_of_argv_env_log_and_side_ls(self):
+        pa, pb = self.a.start(), self.b.start()
+        self.assert_started(self.a, pa)
+        self.assert_started(self.b, pb)
+        text = "secret hygiene " + os.urandom(4).hex()
+        self.a.send("ROUTE", "ROUTE@b", text)
+        self.assertTrue(wait_for(lambda: self.delivered(self.b, "ROUTE", text)))
+        with open(self.a.key_file) as f:
+            akey = f.read().strip()
+        secrets = [self.a.token, self.b.token, self.relay.admin, akey]
+        side = self.a.fleet("side", "ls", check=False)
+        start_out = pa.stdout + pa.stderr + pb.stdout + pb.stderr
+        ps = subprocess.run(["ps", "-axww", "-o", "args="], stdout=subprocess.PIPE, universal_newlines=True).stdout
+        ps_env = ""
+        for f in (self.a, self.b):
+            with open(os.path.join(f.agent_dir(), "side.json")) as fh:
+                row = json.load(fh)
+            pid = self._agent_pid(f, row["id"])
+            if pid:
+                ps_env += subprocess.run(["ps", "eww", "-p", str(pid)], stdout=subprocess.PIPE,
+                                         universal_newlines=True).stdout
+        for s in secrets:
+            for where, blob in (("argv (ps)", ps), ("agent env (ps e)", ps_env), ("a log", self.a.log()),
+                                ("b log", self.b.log()), ("fleet side ls", side.stdout + side.stderr),
+                                ("start output", start_out), ("a inbox", json.dumps(self.a.inbox("ROUTE"))),
+                                ("b inbox", json.dumps(self.b.inbox("ROUTE")))):
+                self.assertNotIn(s, blob, "a secret leaked into %s" % where)
+        self.assertIn("relay", side.stdout)  # control: the agents do show in fleet side ls
+        self.assertTrue(ps_env, "control: could not read the agent's environment")
+
+    def _agent_pid(self, f, sid):
+        p = subprocess.run([sys.executable, "-c", "import sys, json, fleet_side as s; "
+                            "print((s.get(sys.argv[1]) or {}).get('pid') or '')", sid],
+                           env=dict(f.env, PYTHONPATH=LIB), stdout=subprocess.PIPE, universal_newlines=True)
+        return p.stdout.strip()
+
+
+class _Redirector(http.server.BaseHTTPRequestHandler):
+    seen = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        _Redirector.seen.append(dict(self.headers))
+        self.send_response(302)
+        self.send_header("Location", "http://127.0.0.1:9/elsewhere")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_POST = do_GET
+
+
+class TestHttpClient(unittest.TestCase):
+    def setUp(self):
+        import fleet_relay_agent as A
+        self.A = A
+
+    def test_plain_http_only_on_loopback(self):
+        A = self.A
+        for bad in ("http://relay.example.net", "ftp://x", "https://u:p@relay.example.net",
+                    "https://relay.example.net/?t=1"):
+            with self.assertRaises(A.AgentError, msg=bad):
+                A.check_endpoint(bad)
+        for good in ("https://relay.example.net", "http://127.0.0.1:8080", "http://localhost:1", "http://[::1]:2"):
+            A.check_endpoint(good)
+
+    def test_redirect_not_followed_and_user_agent_sent(self):
+        A = self.A
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Redirector)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            class E(Exception):
+                def __init__(self, status):
+                    super().__init__(status)
+                    self.status = status
+            c = A.HttpRelayClient("http://127.0.0.1:%d" % srv.server_address[1], "tok-x", timeout=5, http_error=E)
+            with self.assertRaises(E) as cm:
+                c.recv("", 0)
+            self.assertEqual(cm.exception.status, 302)
+            self.assertEqual(len(_Redirector.seen), 1, "the redirect was followed")
+            self.assertTrue(_Redirector.seen[0].get("User-Agent", "").startswith("tafk-relay/"))
+            self.assertNotIn("tok-x", repr(c))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_unreachable_is_not_an_http_error_and_holds_no_url(self):
+        A = self.A
+        c = A.HttpRelayClient("http://127.0.0.1:9", "tok-y", timeout=3, http_error=RuntimeError)
+        with self.assertRaises(A.Unreachable) as cm:
+            c.send({"v": 1})
+        self.assertNotIn("127.0.0.1", str(cm.exception))
+        self.assertNotIn("tok-y", str(cm.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
