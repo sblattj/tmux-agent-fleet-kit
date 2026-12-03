@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Live tests no longer touch the real CLI homes (#309). The handoff live test used to answer the claude TUI's folder-trust prompt in the real `~/.claude.json`, the claude live tests kept their transcripts and session files under the real `~/.claude`, the probe live test wrote a trust record there, and the codex live parts linked the real `auth.json`. Every live test and `ACP_LIVE` part now sources `test/live_home.sh`: `live_home_begin` fingerprints the real homes (`~/.claude.json` projects keys under the test's scratch dir, the config and credentials files under `~/.claude`, `~/.codex`, `~/.kiro` and `~/.config/opencode` by mtime and sha256, and anything naming the scratch dir under `~/.claude/projects` or `~/.claude/sessions`), and `live_home_end` fails the test on any change. `live_home_claude` runs claude in a scratch `CLAUDE_CONFIG_DIR` with a read-only copy of the login (never a link), the onboarding flags and the work dirs pre-trusted, and skips when the token expires within 45 minutes (`LIVE_HOME_MIN_TOKEN_MIN`), since a refresh in the copy would rotate the refresh token; `live_home_codex` does the same for `CODEX_HOME`. The check fails if a copy changed and then deletes every copy, so a scratch dir kept for review holds no login. `test/test_live_home.sh` sees the guard fail on each kind of change against a fake home. Not covered: agy's own state in `test_acp_probe.sh` and npm or bun caches, which sit outside the watched homes.
+
 ## v0.61.0 (2026-12-02)
 
 ### Added

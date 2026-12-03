@@ -7,6 +7,9 @@
 # Live part (ACP_LIVE=1 with codex and codex-acp installed; it spends tokens): the real adapter in a scratch CODEX_HOME:
 # an outside-dir write after a fresh start and after fleet reopen, the reopen with INITIAL_AGENT_MODE missing caught by
 # the host, /goal writing the row codex_goal_ok reads, the outbox execpolicy deny, the mesh's peer_list.
+# #309: the live part writes only scratch homes: CODEX_HOME is $T/live-cxhome with a COPY of auth.json (test/live_home.sh,
+# or CODEX_LIVE_AUTH copied with mode 600; never a link, so no token refresh can reach the real login), and the real
+# ~/.claude, ~/.codex, ~/.kiro and ~/.config are fingerprinted before and checked at exit (a change fails the test).
 # Skips with a reason when a piece is absent. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -32,10 +35,12 @@ export STUB_ACP_STORE=$T/stub-store
 export FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent"
 mkdir -p "$FLEET_STATE" "$STUB_ACP_STORE" "$CODEX_HOME" "$FLEET_CONFIG_DIR" "$T/work"
 . "$(dirname "$0")/reap_run_procs.sh"
+. "$HERE/live_home.sh"
 cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"; [ -z "${OUT:-}" ] || rm -rf "${OUT:?}"
+  live_home_end || rc=1  # #309: no-op unless the live part began; the real homes unchanged, else the test fails
   [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
   exit "$rc"
 }
@@ -126,6 +131,11 @@ t "no requireMode for claude: a default start is set to bypassPermissions as bef
 CX_ACP=${CODEX_LIVE_ACP_BIN:-$(python3 "$HOST" agent-argv codex 2>/dev/null | head -1)}
 REAL_CODEX=${CODEX_LIVE_BIN:-$(command -v codex 2>/dev/null)}
 REAL_AUTH=${CODEX_LIVE_AUTH:-$HOME/.codex/auth.json}
+live_codex_home() { # DIR: a scratch CODEX_HOME holding a COPY of the login (exports CODEX_HOME), never a link (#309)
+  if [ "$REAL_AUTH" = "$HOME/.codex/auth.json" ]; then live_home_codex "$1"; return $?; fi
+  mkdir -p "$1" && cp "$REAL_AUTH" "$1/auth.json" && chmod 600 "$1/auth.json" && export CODEX_HOME=$1 \
+    && python3 "$LIVE_HOME_PY" record "$1/auth.json"  # hashed, then removed, by live_home_end
+}
 if [ "${ACP_LIVE:-0}" != 1 ]; then
   echo "SKIP live codex acp run: set ACP_LIVE=1 (needs codex, the pinned codex-acp and a codex login; it spends tokens)"
 elif [ -z "$REAL_CODEX" ] || ! [ -x "$REAL_CODEX" ]; then
@@ -134,12 +144,13 @@ elif [ -z "$CX_ACP" ] || ! command -v "$CX_ACP" >/dev/null 2>&1; then
   echo "SKIP live codex acp run: codex-acp not found (set CODEX_LIVE_ACP_BIN or install the pin from lib/acp-adapters.json)"
 elif ! [ -f "$REAL_AUTH" ]; then
   echo "SKIP live codex acp run: no codex login at $REAL_AUTH (or set CODEX_LIVE_AUTH)"
+elif live_home_begin "$T"; ! live_codex_home "$T/live-cxhome" > "$T/live-home.out"; then
+  echo "SKIP live codex acp run: $(cat "$T/live-home.out")"
 else
   unset FLEET_ACP_AGENT_CMD
   export FLEET_CODEX_BIN=$REAL_CODEX FLEET_CODEX_ACP_BIN=$CX_ACP FLEET_ACP_START_T=180 PROOF_T=180
-  export CODEX_HOME=$T/live-cxhome
+  # CODEX_HOME=$T/live-cxhome and its auth.json copy were made by live_codex_home above (#309)
   mkdir -p "$CODEX_HOME/rules" "$T/live-bin" "$T/marks" "$T/livework"
-  ln -s "$REAL_AUTH" "$CODEX_HOME/auth.json"  # a link, so a token refresh lands in the one real file
   # a codex config that already names a fleet server (what `codex mcp add fleet` leaves): CODEX_CONFIG must still win
   printf '[mcp_servers.fleet]\ncommand = "false"\n' > "$CODEX_HOME/config.toml"
   # a stub fleet on the lane's PATH records which outbox verbs ran; the kit's outbox deny rules cover it

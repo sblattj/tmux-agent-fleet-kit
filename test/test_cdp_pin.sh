@@ -2,7 +2,8 @@
 # test_cdp_pin.sh: the one cdp-toolkit pin (deps/cdp-toolkit.json) and bin/fleet-cdp-toolkit (issue #79, D5).
 # Stub npx/bunx/node/bun record argv; nothing is downloaded. FLEET_LIVE_CDP_PIN=1 also asks the npm registry that the
 # pinned version exists with the pinned publish time and integrity, installs it into a scratch FLEET_CDP_HOME and
-# runs the installed cdp CLI.
+# runs the installed cdp CLI. #309: that live part installs and runs a package, so test/live_home.sh fingerprints the real
+# CLI homes before it and checks them after it (a change adds a FAIL); it runs no claude, codex, kiro or opencode.
 set -u
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-cdp-pin.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
@@ -57,6 +58,7 @@ eq "works through a symlink (bin linked into PATH)" "$("$tmp/linked" version)" "
 n=$(grep -rlE 'cdp-toolkit@[0-9]' "$SRC" --include='*.json' --include='*.sh' --include='*.md' --include='*.py' 2>/dev/null | grep -v -e '/deps/cdp-toolkit.json$' -e '/test/' -e '/CHANGELOG.md$' | wc -l | tr -d ' ')
 eq "no other kit file hard-codes a cdp-toolkit version" "$n" 0
 if [ "${FLEET_LIVE_CDP_PIN:-0}" = 1 ]; then
+  . "$SRC/test/live_home.sh"; live_home_begin "$tmp"
   v=$(jq -r .version "$P")
   eq "live: registry publish time matches the pin" "$(npm view "cdp-toolkit@$v" "time[$v]" 2>/dev/null | sed 's/\.[0-9]*Z$/Z/')" "$(jq -r .published "$P")"
   eq "live: registry integrity matches the pin" "$(npm view "cdp-toolkit@$v" dist.integrity 2>/dev/null)" "$(jq -r .integrity "$P")"
@@ -68,6 +70,7 @@ if [ "${FLEET_LIVE_CDP_PIN:-0}" = 1 ]; then
   case $out in *"not installed"*) fail "live: cli runs the installed copy (no download note)" ;; *) pass "live: cli runs the installed copy (no download note)" ;; esac
   has_cli=$(printf '%s' "$out" | grep -ciE 'usage|cdp' || true)
   if [ "$has_cli" -gt 0 ]; then pass "live: installed cdp --help prints usage"; else fail "live: installed cdp --help prints usage (got: $(printf '%s' "$out" | head -3))"; fi
+  live_home_end || fail "a real CLI home changed during the live run (#309)"
 fi
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAIL"
 [ "$fails" = 0 ]

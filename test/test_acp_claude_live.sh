@@ -2,8 +2,9 @@
 # Issue #296 live acceptance: the real claude-agent-acp adapter over the real claude CLI, in a throwaway scratch dir
 # with its own FLEET_STATE and tmux -L socket. Opt-in: runs only with ACP_LIVE=1, a claude binary
 # (FLEET_CLAUDE_BIN or `claude` on PATH) and the adapter (FLEET_CLAUDE_ACP_BIN or `claude-agent-acp` on PATH);
-# otherwise it prints SKIP with the reason and exits 0. It spends real model turns (sonnet) and writes claude
-# transcripts under ~/.claude/projects for the scratch dir, which it removes at exit.
+# otherwise it prints SKIP with the reason and exits 0. It spends real model turns (sonnet). #309: claude runs in a
+# scratch CLAUDE_CONFIG_DIR under the scratch dir (test/live_home.sh), so its transcripts and session files stay out
+# of the real ~/.claude; the real homes are fingerprinted before and checked at exit, and a change fails the test.
 # Checks: mode bypassPermissions after start and reopen (agent-reported), the danger proof, the session name (-n as
 # --name), the dangerous rm approved by the #292 role policy (perm log row), the worker role guard refusing
 # `fleet stop` (stub fleet, never runs) with a non-denied control, the learn role guard refusing Write, and two /goal
@@ -22,17 +23,20 @@ ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetacplive.XXXXXX"); T=$(cd "$T" && pwd -P)
 W=$T/work; mkdir -p "$W" "$T/stubbin"
+. "$HERE/live_home.sh"
+live_home_begin "$T"
+if ! live_home_claude "$T/claude-home" "$W" > "$T/live-home.out"; then r=$(cat "$T/live-home.out"); rm -rf "${T:?}"; skip "$r"; fi
 export FLEET_STATE=$T/state FLEET_TMUX_SOCKET=fleetacplive-$$ FLEET_TMUX_SESSION=acplive FLEET_NO_DESKS=1 FLEET_DIR=$W
 export FLEET_CLAUDE_BIN=$CB FLEET_CLAUDE_ACP_BIN=$AB FLEET_ACP_START_T=180
 A=$FLEET_STATE/acp
-SLUG=$HOME/.claude/projects/$(printf '%s' "$W" | sed 's#[^A-Za-z0-9]#-#g')
+SLUG=$CLAUDE_CONFIG_DIR/projects/$(printf '%s' "$W" | sed 's#[^A-Za-z0-9]#-#g')
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
   "$FLEET" stop L1 >/dev/null 2>&1; "$FLEET" stop L2 >/dev/null 2>&1
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"
-  case "$SLUG" in "$HOME/.claude/projects/"*fleetacplive*) rm -rf "${SLUG:?}" ;; esac
+  live_home_end || rc=1  # #309: the real homes are unchanged, else the test fails
   [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
   exit "$rc"
 }
@@ -63,7 +67,7 @@ t "start: danger proof logged" grep -q "L1 acp danger proof ok" "$FLEET_STATE/lo
 t "start: first prompt answered" said L1 READY296 120
 CP=$(child L1)
 t "name: the claude child has --name L1" bash -c 'ps -o command= -p "$1" | grep -q -- "--name L1"' _ "$CP"
-t "name: claude's session registry names it L1" jq -e '.name == "L1"' "$HOME/.claude/sessions/$CP.json"
+t "name: claude's session registry names it L1" jq -e '.name == "L1"' "$CLAUDE_CONFIG_DIR/sessions/$CP.json"
 
 # ---- dangerous rm through the #292 policy
 mkdir -p "$W/victim"; touch "$W/victim/a" "$W/victim/b"

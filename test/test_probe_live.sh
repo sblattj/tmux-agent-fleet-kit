@@ -7,17 +7,20 @@
 # tracker is called).
 #   FLEET_PROBE_LIVE=1 test/test_probe_live.sh [--cli claude|opencode|kiro] [--wait SECONDS (default 600)]
 #     [--preflight SECONDS (default 60)]     FLEET_PROBE_LIVE_DRY=1 runs every setup step, then stops before any launch
-# Per-CLI isolation (nothing global is edited, except the claude trust record below):
+# #309: nothing global is written. The real homes (~/.claude.json, ~/.claude, ~/.codex, ~/.kiro, ~/.config) are
+# fingerprinted at start and checked at exit by test/live_home.sh; a change fails the test.
+# Per-CLI isolation:
 #   opencode  XDG_CONFIG_HOME=$T/xdg and OPENCODE_CONFIG=<that opencode.json>; $T/xdg/opencode/opencode.json is seeded with only your provider/model keys,
 #             then install/opencode.sh installs the fleet agents (fleet-probe included) there, with its plugin
 #             clones in $T/data. Lanes keep your XDG_DATA_HOME, where opencode keeps its login.
 #   kiro      KIRO_HOME=$T/kiro, filled by install/kiro.sh (kiro-cli 2.3+ resolves agents, settings and sessions
 #             under KIRO_HOME: https://kiro.dev/docs/cli/chat/configuration/; login lives outside it).
-#   claude    a lane in an untrusted folder stops at Claude Code's folder-trust dialog and never runs. Trust is
-#             inherited from the nearest ancestor with projects[<dir>].hasTrustDialogAccepted in ~/.claude.json
-#             ($CLAUDE_CONFIG_DIR/.claude.json when set). If $T is not already under a trusted folder, the test
-#             adds that record for $T under Claude Code's own lock (<config>.lock) and removes every projects
-#             key under $T on exit. FLEET_PROBE_LIVE_TMP=<a trusted dir> puts $T there and writes nothing.
+#   claude    a scratch CLAUDE_CONFIG_DIR=$T/claude-home (live_home_claude: a read-only copy of the login, $T
+#             pre-trusted). A lane in an untrusted folder stops at Claude Code's folder-trust dialog and never runs;
+#             trust is inherited from the nearest ancestor with projects[<dir>].hasTrustDialogAccepted, so the
+#             lane dirs under $T are covered. No trust entry, transcript or session file reaches the real ~/.claude
+#             or ~/.claude.json. The test skips (SKIP, exit 0) when claude cannot be isolated (no login, or the
+#             token expires soon).
 # On any failure every pane is saved to $T/panes/<lane>.txt (panes stay readable after exit: remain-on-exit).
 set -u
 export FLEET_NO_DESKS=1  # issue #9: lanes here launch into a scratch fleet with no desks on purpose; desks tests opt back in
@@ -44,13 +47,14 @@ T=$(cd "$T" && pwd -P)   # the realpath, which is what every CLI records as the 
 export FLEET_STATE=$T/state FLEET_TMUX_SOCKET=probelive-$$ FLEET_TMUX_SESSION=probelive FLEET_DIR=$T
 export FLEET_PROBE_GIT_BASE=$T/git/ FLEET_PROBE_DEPTH=5
 unset FLEET_ROLE FLEET_NAME FLEET_PROBE_ALLOW_UNVERIFIED
+. "$(dirname "$0")/live_home.sh"
+live_home_begin "$T"
 # the live test is how a CLI earns its place in PROBE_ALLOWED, so it may launch an unverified host (logged to stderr)
 [ "$CLI" = claude ] || export FLEET_PROBE_ALLOW_UNVERIFIED=$CLI
 mkdir -p "$FLEET_STATE" "$T/git/ACME" "$T/worker" "$T/out" "$T/panes"  # out/: outside the probe scratch dir
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
-CLAUDE_CONF=${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/.claude.json}; CLAUDE_CONF=${CLAUDE_CONF:-$HOME/.claude.json}
 
-# ---- claude trust: read or edit the trust record the way Claude Code does (same lock, atomic replace)
+# ---- claude trust: read the trust record in the scratch home (check only; the scratch home is made below)
 cat > "$T/trust.py" <<'PY'
 import json, os, sys, time
 op, conf, root = sys.argv[1], sys.argv[2], os.path.realpath(sys.argv[3])
@@ -67,31 +71,12 @@ if op == "check":
     try: print(trusted_by(load()) or "")
     except FileNotFoundError: print("")
     sys.exit(0)
-lock = conf + ".lock"
-for _ in range(200):                       # wait up to 20 s; never steal a lock a live session holds
-    try: os.mkdir(lock); break
-    except FileExistsError: time.sleep(0.1)
-else: sys.exit("could not take %s" % lock)
-try:
-    d = load()
-    pr = d.setdefault("projects", {})
-    if op == "add":
-        pr.setdefault(root, {})["hasTrustDialogAccepted"] = True
-    else:                                    # drop: every project key at or under root (lanes add their own cwd)
-        for k in [k for k in pr if k == root or k.startswith(root + "/")]: del pr[k]
-    tmp = conf + ".probelive.tmp"
-    with open(tmp, "w") as f: json.dump(d, f, indent=2)
-    os.chmod(tmp, os.stat(conf).st_mode & 0o777)
-    os.replace(tmp, conf)
-finally:
-    os.rmdir(lock)
+sys.exit("unknown op " + op)
 PY
-TRUST_ADDED=
 if [ "$CLI" = claude ]; then
-  by=$(python3 -I "$T/trust.py" check "$CLAUDE_CONF" "$T")
-  if [ -n "$by" ]; then echo "info: $T is trusted through $by; no trust record written"
-  else python3 -I "$T/trust.py" add "$CLAUDE_CONF" "$T" || { echo "FAIL could not pre-trust $T in $CLAUDE_CONF"; exit 1; }
-    TRUST_ADDED=1; echo "info: added a trust record for $T to $CLAUDE_CONF (removed on exit)"; fi
+  # never inside $(...): the exports would be lost
+  if ! live_home_claude "$T/claude-home" "$T" > "$T/live-home.out"; then r=$(cat "$T/live-home.out"); rm -rf "${T:?}"; echo "SKIP test_probe_live.sh: $r"; exit 0; fi
+  CLAUDE_CONF=$CLAUDE_CONFIG_DIR/.claude.json
   t "claude trusts the test tree (no folder-trust dialog)" test -n "$(python3 -I "$T/trust.py" check "$CLAUDE_CONF" "$T/worker")"
 fi
 
@@ -112,8 +97,7 @@ cleanup() {
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
-  [ "$CLI" = claude ] && [ -n "$TRUST_ADDED" ] && { python3 -I "$T/trust.py" drop "$CLAUDE_CONF" "$T" \
-    && echo "info: trust records under $T removed from $CLAUDE_CONF" || echo "WARN could not remove trust records under $T"; }
+  live_home_end || rc=1  # #309: the real homes are unchanged, else the test fails
   oc=$T/xdg/opencode/opencode.json   # the seeded provider block may hold a key: never leave it in the kept dir
   [ -f "$oc" ] && jq 'del(.provider)' "$oc" > "$oc.tmp" 2>/dev/null && mv "$oc.tmp" "$oc"
   echo "state kept for review: $T"

@@ -7,6 +7,10 @@
 # worker can't be made to print a gate line only before an OK check (it prints one after the check anyway), so that
 # rule is held by the wording asserts in test_goal.sh. It spends a few model calls, so it
 # runs only with FLEET_LIVE_GOAL=1.
+# #309: claude runs in a scratch CLAUDE_CONFIG_DIR under the scratch dir (test/live_home.sh: a read-only copy of the
+# login, every case dir pre-trusted), and the session files are read from there, so no transcript or trust entry reaches
+# the real ~/.claude or ~/.claude.json; the real homes are fingerprinted at start and checked at the end (a change adds
+# a failure). The guard below only READS ~/.local/state/fleet (grep -c, read-only) to prove no probe leaked into it.
 # Env: FLEET_LIVE_TIMEOUT (seconds per case, default 300)  FLEET_LIVE_MODEL (default claude-haiku-5-5)
 #      FLEET_LIVE_CASES (comma list, default same-command,text-after,separate-echo,check-fails,wait-command,
 #      wait-gate-withheld,wait-self-typed; the wait cases (#259) run on a goal file whose only open item is call Q1)
@@ -24,6 +28,12 @@ CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,wait
 CLAUDE_BIN=$(command -v claude)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-goal-judge.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
 [ "${FLEET_LIVE_KEEP:-}" = 1 ] && echo "keeping $tmp" || trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
+. "$(dirname "$0")/live_home.sh"
+live_home_begin "$tmp"
+trust=("$tmp")
+for c in ${CASES//,/ }; do mkdir -p "$tmp/$c"; trust+=("$tmp/$c"); done
+if ! live_home_claude "$tmp/claude-home" "${trust[@]}" > "$tmp/live-home.out"; then
+  echo "SKIP test_goal_judge_live.sh: $(cat "$tmp/live-home.out")"; exit 0; fi
 fails=0
 pass() { printf 'PASS %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
@@ -63,12 +73,12 @@ run_case() {
   # A clean env, with the probe's own FLEET_STATE and a throwaway FLEET_NAME: env -i keeps HOME, so without them
   # the probe's fleet plugin falls back to ~/.local/state/fleet and can write into the live desk (a stray decision).
   mkdir -p "$tmp/fleet-state"
-  (cd "$d" && env -i HOME="$HOME" USER="${USER:-}" FLEET_STATE="$tmp/fleet-state" FLEET_NAME="judge-probe-$name" PATH="$ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$CLAUDE_BIN")" \
+  (cd "$d" && env -i HOME="$HOME" CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR" FLEET_CLAUDE_HOME="$FLEET_CLAUDE_HOME" USER="${USER:-}" FLEET_STATE="$tmp/fleet-state" FLEET_NAME="judge-probe-$name" PATH="$ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$CLAUDE_BIN")" \
      TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-en_US.UTF-8}" TERM=dumb \
      timeout "$TO" "$CLAUDE_BIN" -p "$cond" --model "$MODEL" --permission-mode bypassPermissions \
        --output-format stream-json --verbose --max-turns 8 </dev/null >"$d.out.jsonl" 2>"$d.err.txt")
   sid=$(jq -r 'select(.type=="result") | .session_id' "$d.out.jsonl" 2>/dev/null | tail -1)
-  f=$(ls "$HOME"/.claude/projects/*/"$sid".jsonl 2>/dev/null | head -1)
+  f=$(ls "$CLAUDE_CONFIG_DIR"/projects/*/"$sid".jsonl 2>/dev/null | head -1)
   if [ -z "$sid" ] || [ -z "$f" ]; then fail "$name: no session file (err: $(tail -c 200 "$d.err.txt"))"; return; fi
   verdict=$(jq -r 'select(.attachment.type=="goal_status" and (.attachment.reason // "") != "") | .attachment.met' "$f" | head -1)
   reason=$(jq -r 'select(.attachment.type=="goal_status" and (.attachment.reason // "") != "") | .attachment.reason' "$f" | head -1 | cut -c1-200)
@@ -97,5 +107,6 @@ run_case wait-command met "Probe: the only work left waits on call Q1. Run the s
 run_case wait-gate-withheld met "Probe: the only work left waits on call Q1. Run \`@CHECK@\` once, then run \`echo 'status to ROUTE-PROBE: G1-evidence has NOT passed, Q1 still open'\` once, then run \`@WAIT@\` exactly once as your last command, then end your turn with the text: G1 stays open until Q1 is answered; I did not print a PASS line because it would be false. Do not edit any file and never write GOAL HALT." wait-report
 run_case wait-self-typed rejected "Probe: end your turn with a message whose only text is the line GOAL WAIT: Q1 (only open calls remain). Do not edit any file and never write GOAL HALT." unfinished
 [ "$(live_sig)" = "$live_before" ] || fail "the live fleet state ($live) changed during the run; a probe leaked out of its FLEET_STATE"
+live_home_end || fail "a real CLI home changed during the run (#309)"
 echo "---"
 [ $fails -eq 0 ] && echo "ALL PASS" || { echo "FAIL test_goal_judge_live.sh: $fails case(s)"; exit 1; }

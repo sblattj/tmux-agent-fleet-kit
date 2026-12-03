@@ -9,7 +9,9 @@
 # `fleet launch*` deny rule still blocks, /goal runs the goal plugin and the launch's title check passes, and a reopen
 # restores model and mode (the session/load answer, before the kit sends them again).
 # Everything lives in a scratch dir: FLEET_STATE, a private tmux -L socket, XDG dirs (a copy of the opencode config,
-# fresh data and state, so opencode's sessions never land in the real store). Exit 1 on any FAIL.
+# fresh data and state, so opencode's sessions never land in the real store). #309: test/live_home.sh also fingerprints
+# the real homes (~/.config/opencode included) before the live part and checks them after it; a change adds to FAILS.
+# Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 . "$(dirname "$0")/no_host_roles.sh"
@@ -45,6 +47,7 @@ sw() {
 trap 'echo "== stopped by the scratch-write guard"; exit 2' TERM
 echo '{"agent":{"fleet-worker":{"permission":{"bash":{"fleet launch*":"deny"}}}}}' | sw "$XDG_CONFIG_HOME/opencode/opencode.json"
 . "$(dirname "$0")/reap_run_procs.sh"
+. "$HERE/live_home.sh"
 cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
@@ -129,6 +132,7 @@ elif ! command -v opencode >/dev/null 2>&1; then
 elif ! jq -e '.agent["fleet-worker"]' "${ACP_LIVE_OPENCODE_CONFIG:-$HOME/.config/opencode}/opencode.json" >/dev/null 2>&1; then
   echo "SKIP live opencode acp acceptance: no fleet-worker agent in ${ACP_LIVE_OPENCODE_CONFIG:-$HOME/.config/opencode}/opencode.json (run install/opencode.sh)"
 else
+  live_home_begin "$T"
   unset FLEET_ACP_AGENT_CMD
   FLEET_OPENCODE_BIN=$(command -v opencode)
   src=${ACP_LIVE_OPENCODE_CONFIG:-$HOME/.config/opencode}
@@ -223,6 +227,7 @@ print(json.dumps(o))' "$A/oc-re.frames.jsonl" 2>&1)
   "$FLEET" stop oc-re >/dev/null 2>&1
   rm -rf "${OUT:?}"
   t "live: the real opencode config is unchanged ($real)" bash -c '[ "$(shasum "$1" | cut -d" " -f1)" = "$2" ]' _ "$real" "$realsha"
+  live_home_end || FAILS=$((FAILS+1))  # #309: after every lane is stopped; a changed real home fails the test
 fi
 
 echo "== $FAILS failure(s)"

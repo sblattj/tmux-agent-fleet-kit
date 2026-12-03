@@ -10,8 +10,10 @@
 #   (5) a dead host fails; --no-proof skips the check
 # The live claude run is ACP_LIVE=1 with a claude-agent-acp adapter (FLEET_CLAUDE_ACP_BIN, else the pinned prefix
 # from #300), else it skips with a reason: (L1) a live claude lane passes the check through fleet launch, (L2) the
-# same adapter under a policy that rejects fails it. Claude lanes share ~/.claude (a scratch CLAUDE_CONFIG_DIR can't
-# log in), so the live part removes its own ~/.claude/projects/<scratch slug> dirs on exit. Exit 1 on any FAIL.
+# same adapter under a policy that rejects fails it. #309: the live claude runs in a scratch CLAUDE_CONFIG_DIR ($T/live-claude,
+# test/live_home.sh: a read-only copy of the login, the live dir pre-trusted), so no transcript or trust entry reaches the
+# real ~/.claude or ~/.claude.json; the real homes are fingerprinted before the live part and checked after it (a change
+# adds to FAILS). Exit 1 on any FAIL.
 set -u
 LIVE_ADAPTER=${FLEET_CLAUDE_ACP_BIN:-}  # read before the FLEET_* scrub below
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -37,13 +39,12 @@ export FLEET_ACP_AGENT_CMD=$STUBCMD
 mkdir -p "$FLEET_STATE/acp" "$STUB_ACP_STORE"
 unset TMUX TMUX_PANE
 . "$(dirname "$0")/reap_run_procs.sh"
-SLUG=$(printf '%s' "$T" | tr '/._' '---')
+. "$HERE/live_home.sh"
 cleanup() {
   local rc=$? n
   for n in "$FLEET_STATE"/acp/*.sock; do [ -e "$n" ] && python3 "$HOST" ctl "$(basename "$n" .sock)" stop >/dev/null 2>&1; done
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"
-  for n in "$HOME"/.claude/projects/"$SLUG"*; do [ -d "$n" ] && rm -rf "${n:?}"; done
   [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
   exit "$rc"
 }
@@ -128,8 +129,9 @@ ADP=$LIVE_ADAPTER
 if [ "${ACP_LIVE:-}" != 1 ]; then echo "SKIP live claude ACP check: set ACP_LIVE=1 to run it"
 elif [ -z "$ADP" ] || [ ! -x "$ADP" ]; then echo "SKIP live claude ACP check: no claude-agent-acp adapter (FLEET_CLAUDE_ACP_BIN or the #300 pin)"
 elif ! command -v claude >/dev/null 2>&1; then echo "SKIP live claude ACP check: no claude on PATH"
+elif LD=$T/live; mkdir -p "$LD"; live_home_begin "$T"; ! live_home_claude "$T/live-claude" "$LD" > "$T/live-home.out"; then
+  echo "SKIP live claude ACP check: $(cat "$T/live-home.out")"
 else
-  LD=$T/live; mkdir -p "$LD"
   out=$(env -u FLEET_ACP_AGENT_CMD FLEET_CLAUDE_BIN="$(command -v claude)" FLEET_CLAUDE_ACP_BIN="$ADP" FLEET_ACP_START_T=120 \
     "$FLEET" launch --cli claude --role worker --dir "$LD" --transport acp live1 prompt "reply with the word READY" 2>&1); rc=$?
   t "(L1) live claude ACP lane: the launch proof passes" bash -c '[ "$2" = 0 ] && printf "%s" "$1" | grep -q "^OK live1 "' _ "$out" "$rc" || printf '%s\n' "$out" >&2
@@ -144,6 +146,7 @@ else
   out=$(chk live2); rc=$?
   t "(L2) live: check FAILs on perm-policy alone (mode, session, AskUserQuestion still hold)" bash -c '[ "$2" = 1 ] && [ "$1" = "FAIL live2: perm-policy=reject(role:nope unknown: reject)" ]' _ "$out" "$rc" || printf '%s\n' "$out" >&2
 fi
+live_home_end || FAILS=$((FAILS+1))  # #309: no-op unless the live part began; a changed real home fails the test
 
 echo "FAILS=$FAILS"
 [ "$FAILS" = 0 ]

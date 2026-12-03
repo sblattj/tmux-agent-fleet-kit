@@ -5,7 +5,10 @@
 # is a symlink or in a git repo (it prints the keys instead), reports old ~/.claude/skills copies without deleting
 # them, and installs the cdp-toolkit pin unless told not to. Scratch HOMEs and a stub claude
 # (test/stubs/claude-plugin) only. FLEET_LIVE_PLUGIN=1 also runs the real claude: `claude plugin validate` and a
-# `claude -p --plugin-dir` init event in a scratch CLAUDE_CONFIG_DIR (at most one short turn).
+# `claude -p --plugin-dir` init event in a scratch CLAUDE_CONFIG_DIR (at most one short turn). #309: that scratch home
+# ($tmp/live-claude, test/live_home.sh: a read-only copy of the login, the checkout pre-trusted) is used for `plugin
+# validate` too, and the real homes are fingerprinted before the live part and checked after it (a change adds a FAIL;
+# LIVE_HOME_REAL pins the guard to the real HOME, since the stub sections above point HOME at scratch dirs).
 set -u
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-plugin.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
@@ -149,10 +152,13 @@ out=$(inst); has "cdp: installed pin is unchanged" "$out" "unchanged: cdp-toolki
 export FLEET_CDP_INSTALL=0; unset FLEET_CDP_HOME
 
 # ---- 9. live: the real claude validates the plugin and a lane-style session loads it
-if [ "${FLEET_LIVE_PLUGIN:-0}" = 1 ]; then
-  out=$(HOME=$REAL_HOME perl -e 'alarm 60; exec @ARGV' "$REAL_CLAUDE" plugin validate "$SRC" </dev/null 2>&1); r=$?
+if [ "${FLEET_LIVE_PLUGIN:-0}" != 1 ]; then :
+elif export LIVE_HOME_REAL=$REAL_HOME; . "$SRC/test/live_home.sh"; live_home_begin "$tmp"; ! live_home_claude "$tmp/live-claude" "$tmp" "$SRC" > "$tmp/live-home.out"; then
+  echo "SKIP live plugin checks: $(cat "$tmp/live-home.out")"
+else
+  out=$(HOME=$REAL_HOME CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR perl -e 'alarm 60; exec @ARGV' "$REAL_CLAUDE" plugin validate "$SRC" </dev/null 2>&1); r=$?
   eq "live: claude plugin validate exit 0" "$r" 0
-  cfg=$tmp/live-cfg; mkdir -p "$cfg"
+  cfg=$CLAUDE_CONFIG_DIR
   ( cd "$tmp" && HOME=$REAL_HOME CLAUDE_CONFIG_DIR=$cfg FLEET_STATE=$tmp/live-state perl -e 'alarm 120; exec @ARGV' \
       "$REAL_CLAUDE" -p --max-turns 1 --output-format stream-json --verbose --plugin-dir "$SRC" -- "x" </dev/null 2>/dev/null ) \
     | jq -c 'select(.type == "system" and .subtype == "init")' | head -1 > "$tmp/init.json"
@@ -186,6 +192,7 @@ if [ "${FLEET_LIVE_PLUGIN:-0}" = 1 ]; then
     "$(jq -r '[.mcp_servers[] | select(.name == "plugin:fleet:fleet") | .status][0]' "$tmp/init-bare.json")" connected
   eq "#95 live (plugin root without the server files): cdp-toolkit connected" \
     "$(jq -r '[.mcp_servers[] | select(.name == "plugin:fleet:cdp-toolkit") | .status][0]' "$tmp/init-bare.json")" connected
+  live_home_end || fail "a real CLI home changed during the live run (#309)"
 fi
 
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAIL"

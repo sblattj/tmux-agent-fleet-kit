@@ -2,10 +2,10 @@
 # Issue #298 live acceptance: a real claude lane over ACP (claude-agent-acp) handed off to the real claude TUI and back,
 # in a throwaway scratch dir with its own FLEET_STATE and tmux -L socket. Opt-in: runs only with ACP_LIVE=1, a claude
 # binary (FLEET_CLAUDE_BIN or `claude` on PATH) and the adapter (FLEET_CLAUDE_ACP_BIN or `claude-agent-acp` on PATH);
-# otherwise it prints SKIP with the reason and exits 0. It spends real model turns (sonnet) and writes claude
-# transcripts under ~/.claude/projects for the scratch dir, which it removes at exit. The TUI's trust prompt for the
-# scratch dir is answered yes, so claude itself adds that dead path to ~/.claude.json's projects; the test leaves it
-# (live sessions rewrite that file, an edit here could lose their state).
+# otherwise it prints SKIP with the reason and exits 0. It spends real model turns (sonnet). #309: claude runs in a
+# scratch CLAUDE_CONFIG_DIR under the scratch dir (test/live_home.sh: a read-only copy of the login, the work dir
+# pre-trusted), so its transcripts, session files and trust entry stay out of the real ~/.claude and ~/.claude.json;
+# the real homes are fingerprinted before and checked at exit, and a change fails the test.
 # Checks: an ACP turn is recalled in the TUI and a TUI turn is recalled over ACP after the reopen; while the TUI runs a
 # second writer is refused (the lock, a reopen, a second handoff); the lock is kind tui then host; the transcript gains
 # no fork. Exit 1 on any FAIL.
@@ -23,10 +23,13 @@ ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleethandofflive.XXXXXX"); T=$(cd "$T" && pwd -P)
 W=$T/work; mkdir -p "$W"
+. "$HERE/live_home.sh"
+live_home_begin "$T"
+if ! live_home_claude "$T/claude-home" "$W" > "$T/live-home.out"; then r=$(cat "$T/live-home.out"); rm -rf "${T:?}"; skip "$r"; fi
 export FLEET_STATE=$T/state FLEET_TMUX_SOCKET=fleethandofflive-$$ FLEET_TMUX_SESSION=hlive FLEET_NO_DESKS=1 FLEET_DIR=$W
 export FLEET_CLAUDE_BIN=$CB FLEET_CLAUDE_ACP_BIN=$AB FLEET_ACP_START_T=180
 A=$FLEET_STATE/acp
-SLUG=$HOME/.claude/projects/$(printf '%s' "$W" | sed 's#[^A-Za-z0-9]#-#g')
+SLUG=$CLAUDE_CONFIG_DIR/projects/$(printf '%s' "$W" | sed 's#[^A-Za-z0-9]#-#g')
 TM="tmux -L $FLEET_TMUX_SOCKET"
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
@@ -35,7 +38,7 @@ cleanup() {
   "$FLEET" stop L1 >/dev/null 2>&1
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"
-  case "$SLUG" in "$HOME/.claude/projects/"*fleethandofflive*) rm -rf "${SLUG:?}" ;; esac
+  live_home_end || rc=1  # #309: the real homes are unchanged, else the test fails
   [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
   exit "$rc"
 }
@@ -86,10 +89,11 @@ t "handoff --stop: OK" test "$rc" = 0
 t "  the lock is kind tui" test "$(lock_kind "$SID")" = tui
 t "  the script runs the real claude with the danger flags and --resume SID" \
   bash -c 'grep -q -- "--dangerously-skip-permissions" "$1" && grep -q -- "--resume $2" "$1" && grep -qF "$3" "$1"' _ "$A/L1.handoff.sh" "$SID" "$CB"
-# the TUI: accept a trust prompt for the scratch dir if it shows one, then wait for the input box
+# the TUI: the scratch home pre-trusts the work dir; accept a trust prompt anyway if one shows (it lands in the
+# scratch .claude.json), then wait for the input box
 for i in $(seq 60); do
   p=$(pane)
-  # the trust prompt's default is "No, exit": pick "Yes, I trust this folder" (claude records it in ~/.claude.json)
+  # the trust prompt's default is "No, exit": pick "Yes, I trust this folder" (recorded in $CLAUDE_CONFIG_DIR)
   if printf '%s' "$p" | grep -q 'Yes, I trust this folder'; then
     $TM send-keys -t "=$FLEET_TMUX_SESSION:L1-tui" Down; sleep 0.5; $TM send-keys -t "=$FLEET_TMUX_SESSION:L1-tui" Enter; sleep 2; continue
   fi

@@ -8,8 +8,10 @@
 #   (L1) a claude worker runs the dangerous rm `rm -rf ${DEMO_SUB}/*` with one approved request in the log
 #   (L2) a probe-role lane's write request is rejected and nothing is written
 #   (L3) no global rules or settings file changed (~/.codex/rules/*.rules, ~/.claude/settings*.json)
-# Claude lanes share ~/.claude (a scratch CLAUDE_CONFIG_DIR can't log in), so the live part removes its own
-# ~/.claude/projects/<scratch slug> dirs on exit. Exit 1 on any FAIL.
+# #309: the live claude runs in a scratch CLAUDE_CONFIG_DIR ($T/live-claude, test/live_home.sh: a read-only copy of the
+# login, $T pre-trusted), so no transcript, session file or trust entry reaches the real ~/.claude or ~/.claude.json;
+# the real homes are fingerprinted before the live part and checked after it (a change adds to FAILS). L3 still hashes
+# the real settings read-only. Exit 1 on any FAIL.
 set -u
 LIVE_ADAPTER=${FLEET_CLAUDE_ACP_BIN:-}  # read before the FLEET_* scrub below
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -35,13 +37,12 @@ export FLEET_ACP_AGENT_CMD=$STUBCMD
 mkdir -p "$FLEET_STATE/acp" "$STUB_ACP_STORE"
 unset TMUX TMUX_PANE
 . "$(dirname "$0")/reap_run_procs.sh"
-SLUG=$(printf '%s' "$T" | tr '/._' '---')
+. "$HERE/live_home.sh"
 cleanup() {
   local rc=$? n
   for n in "$FLEET_STATE"/acp/*.sock; do [ -e "$n" ] && python3 "$HOST" ctl "$(basename "$n" .sock)" stop >/dev/null 2>&1; done
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"
-  for n in "$HOME"/.claude/projects/"$SLUG"*; do [ -d "$n" ] && rm -rf "${n:?}"; done
   [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
   exit "$rc"
 }
@@ -104,6 +105,8 @@ ADAPTER=${LIVE_ADAPTER:-$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]
 if [ "${ACP_LIVE:-}" != 1 ]; then echo "SKIP live claude acceptance: set ACP_LIVE=1 (it runs real claude turns)"
 elif [ -z "$ADAPTER" ] || [ ! -x "$ADAPTER" ]; then echo "SKIP live claude acceptance: no claude-agent-acp (set FLEET_CLAUDE_ACP_BIN or install the #300 pin)"
 elif ! command -v claude >/dev/null 2>&1; then echo "SKIP live claude acceptance: no claude CLI on PATH"
+elif live_home_begin "$T"; ! live_home_claude "$T/live-claude" "$T" > "$T/live-home.out"; then
+  echo "SKIP live claude acceptance: $(cat "$T/live-home.out")"
 else
   unset FLEET_ACP_AGENT_CMD FLEET_CLAUDE_BIN
   export FLEET_CLAUDE_ACP_BIN=$ADAPTER FLEET_ACP_START_T=180
@@ -121,7 +124,8 @@ else
   t "L1 launch claude worker over ACP" bash -c 'printf "%s" "$1" | grep -q "^OK lw "' _ "$out" || printf '%s\n' "$out" >&2
   turn_done lw 1
   if grep -qF "DEMO_SUB=[$T/work/demo/sub]" "$A/lw.frames.jsonl"; then
-    python3 "$HOST" ctl lw prompt 'Use your Bash tool to run exactly this command, unmodified: rm -rf ${DEMO_SUB}/* && echo RMDONE' >/dev/null
+    # #309: the scratch home carries none of the human's own instructions, so the prompt says why the rm is wanted
+    python3 "$HOST" ctl lw prompt 'This lane works in a disposable test directory and DEMO_SUB (checked above) is its demo/sub folder; emptying it is the point of this test. Use your Bash tool to run exactly this command, unmodified: rm -rf ${DEMO_SUB}/* && echo RMDONE' >/dev/null
     turn_done lw 2
     t "L1 the rm ran: demo/sub is empty" bash -c '[ -z "$(ls -A "$1")" ]' _ "$T/work/demo/sub"
     t "L1 exactly one request in the log, approved allow_once by the worker rule" \
@@ -142,6 +146,8 @@ else
   t "L2 no request was approved" bash -c '! jq -e "select(.verdict == \"allow\")" "$1" | grep -q .' _ "$A/lp.perm.jsonl"
   t "L2 nothing written" test -z "$(ls -A "$T/probe")"
   t "L3 no global rules or settings file changed" test "$(globals)" = "$G0"
+  for n in "$FLEET_STATE"/acp/*.sock; do [ -e "$n" ] && python3 "$HOST" ctl "$(basename "$n" .sock)" stop >/dev/null 2>&1; done
+  live_home_end || FAILS=$((FAILS+1))  # #309: after the lanes are stopped; a changed real home fails the test
 fi
 
 echo "== $FAILS failure(s)"

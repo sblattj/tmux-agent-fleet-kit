@@ -3,6 +3,9 @@
 # OpenCode 1.19 turns the global tools["fleet-probe_*"]=false into a deny rule that a later global permission
 # ("allow" from --bypass) overrides, last match wins; install/common.sh therefore denies fleet-probe_* in each other
 # agent's own permission. Isolated XDG dirs; the global OpenCode config is only read (provider block, live mode).
+# #309: the live part runs opencode with scratch XDG_CONFIG_HOME, XDG_DATA_HOME and XDG_STATE_HOME under $T, and
+# test/live_home.sh fingerprints the real homes (~/.config/opencode included) before it and checks them after it; a
+# change adds a failing assertion.
 #   bash test/test_probe_opencode_tools.sh            resolver check: `opencode debug agents --standalone` (1.x: `debug agent <a>`), no model call
 #   FLEET_PROBE_OC_LIVE=1 bash test/...               also asks fleet-worker, fleet-probe and a pre-fix worker
 #                                                     (control) to list their fleet-probe_* tools: 3 model calls
@@ -15,7 +18,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-octools.XXXXXX")
 trap 'rm -rf "$T"' EXIT   # the live config may hold a copied provider key: never keep it
 fails=0
 t() { local l=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $l"; else echo "FAIL $l"; fails=$((fails + 1)); fi; }
-OCENV=(env -u OPENCODE_CONFIG -u OPENCODE_CONFIG_DIR -u OPENCODE_CONFIG_CONTENT XDG_DATA_HOME="$T/data")
+OCENV=(env -u OPENCODE_CONFIG -u OPENCODE_CONFIG_DIR -u OPENCODE_CONFIG_CONTENT XDG_DATA_HOME="$T/data" XDG_STATE_HOME="$T/state")
 
 mkdir -p "$T/xdg/opencode" "$T/data"; echo '{}' > "$T/xdg/opencode/opencode.json"
 t "isolated install --bypass exits 0" "${OCENV[@]}" XDG_CONFIG_HOME="$T/xdg" FLEET_OC_CONFIG_DIR="$T/xdg/opencode" \
@@ -59,6 +62,7 @@ v=$(verdict_retry "$T/xdg" fleet-probe); t "resolver: control: fleet-probe allow
 v=$(verdict_retry "$T/old" fleet-worker); t "resolver: control: the pre-fix worker allows them (got $v)" test "$v" = allow
 
 if [ "${FLEET_PROBE_OC_LIVE:-}" = 1 ]; then
+  . "$(dirname "$0")/live_home.sh"; live_home_begin "$T"
   g=$HOME/.config/opencode/opencode.json
   for x in xdg old; do
     jq -s '.[0] * ((.[1] // {}) | {provider, model, small_model} | with_entries(select(.value != null)))' \
@@ -70,6 +74,7 @@ if [ "${FLEET_PROBE_OC_LIVE:-}" = 1 ]; then
   n=$(live "$T/xdg" fleet-worker); t "live: fleet-worker is offered no fleet-probe_* tool (listed $n)" test "$n" = 0
   n=$(live "$T/xdg" fleet-probe); t "live: control: fleet-probe is offered its verbs (listed $n)" test "$n" -ge 7
   n=$(live "$T/old" fleet-worker); t "live: control: the pre-fix worker is offered them (listed $n)" test "$n" -ge 1
+  live_home_end || { echo "FAIL live: a real CLI home changed during the run (#309)"; fails=$((fails + 1)); }
 else
   echo "SKIP live checks (set FLEET_PROBE_OC_LIVE=1; 3 model calls)"
 fi

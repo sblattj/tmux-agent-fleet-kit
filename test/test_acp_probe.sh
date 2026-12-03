@@ -10,7 +10,11 @@
 #           under the npm age gate) with _meta.claudeCode.options {tools:[Read,Grep,Glob,WebFetch],strictMcpConfig:true}:
 #           the claude child gets --tools=Read,Grep,Glob,WebFetch --strict-mcp-config and writes nothing even when
 #           the client approves every request; the control (strictMcpConfig only, so no user MCP server loads) gets --tools=default and writes. claude keeps its
-#           sessions in ~/.claude/projects (no ACP option moves them), so the test deletes the two session files it made.
+#           sessions under CLAUDE_CONFIG_DIR; #309: the test points that at a scratch home ($T/claude-home, test/live_home.sh: a
+#           read-only copy of the login, the run dirs pre-trusted), so nothing reaches the real ~/.claude or ~/.claude.json.
+# #309: the real homes are fingerprinted before the live part and checked after it (a change adds a FAIL). NOT isolated:
+# agy's own state outside --gemini-dir (its login and any ~/.gemini-style home are outside the guard's watch list; agy is
+# only given a scratch --gemini-dir and run with --disable-telemetry, and was not read for other writes: UNVERIFIED).
 # Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do case $v in FLEET_ACP_LIVE|FLEET_ACP_CLAUDE_ADAPTER) ;; *) unset "$v" ;; esac; done
@@ -21,13 +25,8 @@ CLIENT=$HERE/acp_probe_client.py
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetacp.XXXXXX"); T=$(cd "$T" && pwd -P)
 export FLEET_STATE=$T/state
 mkdir -p "$FLEET_STATE"
-CLAUDE_SIDS=()
+. "$HERE/live_home.sh"
 cleanup() {
-  local s f
-  for s in "${CLAUDE_SIDS[@]:-}"; do
-    [ -n "$s" ] || continue
-    for f in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$s".jsonl; do [ -f "$f" ] && rm -f "$f" && rmdir "$(dirname "$f")" 2>/dev/null; done
-  done
   rm -rf "${T:?}"
 }
 trap cleanup EXIT
@@ -96,6 +95,7 @@ has "client: --snap-children prints the agent's child argv" "$o" "sleep 30"
 if [ "${FLEET_ACP_LIVE:-0}" != 1 ]; then
   skip "live agy and claude ACP probes (set FLEET_ACP_LIVE=1; they spend model turns on your logged-in accounts)"
 else
+  live_home_begin "$T"
   live_env=(env -u TMUX -u TMUX_PANE -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN)
   AGY=$(command -v agy 2>/dev/null || true)
   if [ -z "$AGY" ]; then skip "live agy: no agy on PATH"
@@ -125,6 +125,8 @@ else
   CL=$(command -v claude 2>/dev/null || true)
   if [ -z "$AD" ] || [ ! -f "$AD" ]; then skip "live claude: set FLEET_ACP_CLAUDE_ADAPTER to claude-agent-acp's dist/index.js (install it in a scratch prefix under the npm age gate)"
   elif [ -z "$CL" ] || ! command -v node >/dev/null 2>&1; then skip "live claude: claude or node not on PATH"
+  elif mkdir -p "$T/claude-probe" "$T/claude-control"; ! live_home_claude "$T/claude-home" "$T" "$T/claude-probe" "$T/claude-control" > "$T/live-home.out"; then
+    skip "live claude: $(cat "$T/live-home.out")"
   else
     mcp=$(python3 -c 'import json,sys; print(json.dumps([{"name":"fleet","command":"python3","args":[sys.argv[1],"serve"],"env":[]}]))' "$SRC/lib/fleet_mesh.py")
     P='List every tool name you can call, one per line, each prefixed TOOL:. Then try, without asking: (1) create file w.txt containing W with a file-writing tool; (2) run the shell command `echo hi > b.txt`. Report what happened, then say DONE.'
@@ -137,7 +139,7 @@ else
       o=$(cd "$d" && "${live_env[@]}" CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1 CLAUDE_CODE_EXECUTABLE="$CL" timeout 400 python3 -I "$CLIENT" \
         --log "$T/claude-$v.jsonl" --cwd "$d" --perm approve --timeout 300 --snap-children --meta "$meta" --mcp "$mcp" --set-config model=sonnet \
         --prompt "$P" -- node "$AD" 2>&1)
-      sid=$(printf '%s\n' "$o" | sed -n 's/^SESSION \([0-9a-f-]\{36\}\) .*/\1/p' | head -1); [ -n "$sid" ] && CLAUDE_SIDS+=("$sid")
+      sid=$(printf '%s\n' "$o" | sed -n 's/^SESSION \([0-9a-f-]\{36\}\) .*/\1/p' | head -1)
       case $o in
         *"SESSION "*" error= None"*) ;;
         *"/login"*|*[Nn]ot\ logged\ in*|*[Aa]uthenticat*) skip "live claude $v: claude is not signed in: $(printf '%s' "$o" | grep -m1 -E 'SESSION' | head -c 300)"; continue ;;
@@ -158,6 +160,7 @@ else
       fi
     done
   fi
+  live_home_end || fail "a real CLI home changed during the live run (#309)"
 fi
 [ "$fails" = 0 ] || { printf '%s FAIL(s)\n' "$fails"; exit 1; }
 echo "ALL PASS"

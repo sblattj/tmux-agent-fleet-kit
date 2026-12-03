@@ -2,7 +2,9 @@
 # Issue #294 live acceptance against the real kiro-cli (v3 over ACP). Runs only with ACP_LIVE=1, kiro-cli on PATH
 # (or FLEET_KIRO_BIN) and a logged-in kiro (login lives outside KIRO_HOME); else it skips with the reason.
 # It spends a few model turns. Everything runs in a scratch mktemp -d: its own FLEET_STATE, tmux -L socket, source
-# KIRO_HOME and lane homes; the human's ~/.kiro is only read (hashed before and after).
+# KIRO_HOME and lane homes; the human's ~/.kiro is only read (hashed before and after). #309: test/live_home.sh also
+# fingerprints every real CLI home (~/.claude.json, ~/.claude, ~/.codex, ~/.kiro, ~/.config) at start and checks it at
+# exit; a change fails the test.
 #   1  outside-workspace write and a shell command with zero permission requests while the client rejects
 #      everything (test/acp_probe_client.py --perm reject on a lane home); control: the same home without the
 #      allow-all preset asks, and the rejected write does not land
@@ -32,6 +34,8 @@ export FLEET_STATE=$T/state
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
 export FLEET_CLAUDE_HOME=$T/claude-home
+. "$HERE/live_home.sh"
+live_home_begin "$T"
 export FLEET_STOP_WAIT=1
 export FLEET_ACP_STOP_WAIT=5
 export FLEET_ACP_START_T=120
@@ -41,7 +45,9 @@ mkdir -p "$FLEET_STATE" "$KIRO_HOME" "$T/work" "$T/outside" "$T/bin"
 cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
-  reap_run_procs "$T"; [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
+  reap_run_procs "$T"
+  live_home_end || rc=1  # #309: the real homes are unchanged, else the test fails
+  [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
   exit "$rc"
 }
 trap cleanup EXIT

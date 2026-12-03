@@ -4,7 +4,9 @@
 # launch with no pane, fleet send puts PONG in the frame log, stop leaves no agent processes, a reopen after stop
 # recalls a nonce from the earlier session. Then the socket verbs, the config re-sent on every start, park/reopen, and
 # that tmux stays the default. A live run with a real ACP CLI (opencode acp) runs only when ACP_LIVE=1 and the
-# CLI is on PATH, else it skips with a reason. Exit 1 on any FAIL.
+# CLI is on PATH, else it skips with a reason. #309: the live run writes only scratch XDG_DATA_HOME and XDG_STATE_HOME
+# dirs under the scratch dir (it only reads ~/.config/opencode); test/live_home.sh fingerprints the real homes before it
+# and checks them after it, and a change adds to FAILS. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 . "$(dirname "$0")/no_host_roles.sh"
@@ -26,6 +28,7 @@ export STUB_ACP_STORE=$T/stub-store
 export FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent"
 mkdir -p "$FLEET_STATE" "$STUB_ACP_STORE"
 . "$(dirname "$0")/reap_run_procs.sh"
+. "$HERE/live_home.sh"
 cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
@@ -171,6 +174,7 @@ if [ "${ACP_LIVE:-0}" != 1 ]; then
 elif ! command -v opencode >/dev/null 2>&1; then
   echo "SKIP live opencode acp run: opencode is not on PATH"
 else
+  live_home_begin "$T"
   unset FLEET_ACP_AGENT_CMD
   export FLEET_OPENCODE_BIN; FLEET_OPENCODE_BIN=$(command -v opencode)
   export XDG_DATA_HOME=$T/xdg-data XDG_STATE_HOME=$T/xdg-state
@@ -188,6 +192,7 @@ else
   "$FLEET" send live "What nonce did I ask you to remember? Reply with the nonce only." >/dev/null 2>&1
   t "live opencode acp: the reopened session recalls N-4711 (2nd mention in the agent text)" agent_said live N-4711 180 2
   "$FLEET" stop live >/dev/null 2>&1
+  live_home_end || FAILS=$((FAILS+1))  # #309: the real homes are unchanged, else the test fails
 fi
 
 echo "== $FAILS failure(s)"

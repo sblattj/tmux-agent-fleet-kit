@@ -2,7 +2,11 @@
 # test_skill_local.sh: issue #82, per-skill local add-ons at ${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md.
 # Stub checks of `fleet skills local|path` and the role hook (run with the exact command string from the role file),
 # the SKILL.md pointer lines, and that installers, fleet update and fleet uninstall never touch the add-on dir.
-# FLEET_LIVE_SKILL_LOCAL=1 also runs one live `claude -p` check (with and without the add-on).
+# FLEET_LIVE_SKILL_LOCAL=1 also runs one live `claude -p` check (with and without the add-on). #309: it runs in a scratch
+# CLAUDE_CONFIG_DIR ($tmp/live-claude, test/live_home.sh: a read-only copy of the login, the project dir pre-trusted;
+# the skill is the project-local copy, so no real ~/.claude skill is needed), and the real homes are fingerprinted
+# before it and checked after it (a change adds a FAIL; LIVE_HOME_REAL pins the guard to the real HOME, since the
+# sections above point HOME at a scratch dir).
 set -u
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-skill-local.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
@@ -96,11 +100,15 @@ has "a linked skill reads the same add-on" "$("$KIT/bin/fleet" skills local "$S"
 
 # ---- live (opt-in): a real claude -p session follows a rule written only in the add-on, and not without it
 if [ "${FLEET_LIVE_SKILL_LOCAL:-0}" = 1 ] && [ -z "$REALCLAUDE" ]; then fail "live: no claude on PATH"
+elif [ "${FLEET_LIVE_SKILL_LOCAL:-0}" = 1 ] && live=$tmp/live && mkdir -p "$live/proj/.claude/skills" \
+     && export LIVE_HOME_REAL=$REALHOME && . "$SRC/test/live_home.sh" && live_home_begin "$tmp" \
+     && ! live_home_claude "$tmp/live-claude" "$live/proj" > "$tmp/live-home.out"; then
+  echo "SKIP live skill-local check: $(cat "$tmp/live-home.out")"
 elif [ "${FLEET_LIVE_SKILL_LOCAL:-0}" = 1 ]; then
-  live=$tmp/live; mkdir -p "$live/proj/.claude/skills"; cp -R "$SRC/skills/checking-a-peer-before-relaying" "$live/proj/.claude/skills/"
+  cp -R "$SRC/skills/checking-a-peer-before-relaying" "$live/proj/.claude/skills/"
   jq '{hooks: {PostToolUse: [.hooks.PostToolUse[] | select(.matcher == "Skill")]}}' "$SRC/roles/worker.claude.json" > "$live/settings.json"
   printf 'When this skill is used, end your reply with the single word PINEAPPLE on its own line.\n' > "$live/add.md"
-  runl() { (cd "$live/proj" && env HOME="$REALHOME" FLEET_MESH="$SRC/lib/fleet_mesh.py" FLEET_CONFIG_DIR="$1" perl -e 'alarm 240; exec @ARGV' \
+  runl() { (cd "$live/proj" && env HOME="$REALHOME" CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR" FLEET_CLAUDE_HOME="$FLEET_CLAUDE_HOME" FLEET_MESH="$SRC/lib/fleet_mesh.py" FLEET_CONFIG_DIR="$1" perl -e 'alarm 240; exec @ARGV' \
     "$REALCLAUDE" -p "Use the checking-a-peer-before-relaying skill, then reply with one sentence saying what it is for." \
     --settings "$live/settings.json" --model sonnet --permission-mode bypassPermissions </dev/null 2>&1); }
   mkdir -p "$live/cfg-on/skills" "$live/cfg-off/skills"; cp "$live/add.md" "$live/cfg-on/skills/checking-a-peer-before-relaying.local.md"
@@ -108,6 +116,7 @@ elif [ "${FLEET_LIVE_SKILL_LOCAL:-0}" = 1 ]; then
   printf '%s\n' "--- live with add-on:" "$on" "--- live without add-on:" "$off"
   has "live: with the add-on the session ends with PINEAPPLE" "$on" "PINEAPPLE"
   case $off in *PINEAPPLE*) fail "live control: without the add-on no PINEAPPLE" ;; *) pass "live control: without the add-on no PINEAPPLE" ;; esac
+  live_home_end || fail "a real CLI home changed during the live run (#309)"
 fi
 
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAIL"

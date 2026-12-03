@@ -7,11 +7,14 @@
 # Opt-in: runs only with ACP_LIVE=1 (real model turns). Each CLI skips with its reason when its binary, its adapter
 # (claude: FLEET_CLAUDE_ACP_BIN or claude-agent-acp; codex: FLEET_CODEX_ACP_BIN or codex-acp), its login, or the kit's
 # --transport acp launch for it (kiro #294, codex #295) is missing. ATTACH_LIVE_CLIS limits the list.
-# Writes: claude transcripts under ~/.claude/projects for the scratch dir (removed at exit, as test_acp_claude_live.sh);
-# codex gets a scratch CODEX_HOME with a link to the real auth.json (a token refresh lands in the one real file, as
-# test_acp_codex.sh); kiro gets a scratch KIRO_HOME source; opencode scratch XDG dirs. The human's config files
-# (~/.codex config.toml and rules, ~/.kiro settings and agents, ~/.config/opencode) are hashed before and after; history,
-# sqlite and sessions are left out, since other live lanes on the box write them. Exit 1 on any FAIL.
+# Writes (#309): scratch homes only. claude gets a scratch CLAUDE_CONFIG_DIR under the scratch dir (test/live_home.sh: a
+# read-only copy of the login, the work dir pre-trusted), so no transcript, session file or trust entry reaches the real
+# ~/.claude or ~/.claude.json; codex gets a scratch CODEX_HOME with a COPY of auth.json (live_home_codex; never a link,
+# and it skips when codex would refresh the token during the run); kiro gets a scratch KIRO_HOME source; opencode
+# scratch XDG dirs. live_home.sh fingerprints the real homes before and checks them at exit (a change fails the test),
+# and the human's config files (~/.codex config.toml and rules, ~/.kiro settings and agents, ~/.config/opencode) are
+# also hashed before and after; history, sqlite and sessions are left out, since other live lanes on the box write
+# them. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do
   case $v in FLEET_CLAUDE_BIN|FLEET_CLAUDE_ACP_BIN|FLEET_CODEX_ACP_BIN|FLEET_KIRO_BIN|FLEET_OPENCODE_BIN) ;; *) unset "$v" ;; esac; done
@@ -22,10 +25,11 @@ ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetattlive.XXXXXX"); T=$(cd "$T" && pwd -P)
 W=$T/work; mkdir -p "$W"
+. "$HERE/live_home.sh"
+live_home_begin "$T"
 export FLEET_STATE=$T/state FLEET_TMUX_SOCKET=fleetattlive-$$ FLEET_TMUX_SESSION=attlive FLEET_NO_DESKS=1 FLEET_DIR=$W
 export FLEET_ACP_START_T=180 FLEET_ACP_STOP_WAIT=5 FLEET_STOP_WAIT=1 FLEET_PROOF_TIMEOUT=180
 A=$FLEET_STATE/acp
-SLUG=$HOME/.claude/projects/$(printf '%s' "$W" | sed 's#[^A-Za-z0-9]#-#g')
 . "$(dirname "$0")/reap_run_procs.sh"
 # the human's config files only: other live lanes on the machine legitimately write history, sqlite and sessions
 CONF_FILES="$HOME/.codex/config.toml $HOME/.codex/rules $HOME/.kiro/settings $HOME/.kiro/agents $HOME/.config/opencode"
@@ -35,7 +39,7 @@ cleanup() { local rc=$?
   for n in att-claude att-kiro att-codex att-opencode; do "$FLEET" stop "$n" >/dev/null 2>&1; done
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"
-  case "$SLUG" in "$HOME/.claude/projects/"*fleetattlive*) rm -rf "${SLUG:?}" ;; esac
+  live_home_end || rc=1  # #309: the real homes are unchanged, else the test fails
   [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"; exit "$rc"
 }
 trap cleanup EXIT
@@ -119,6 +123,8 @@ for c in ${ATTACH_LIVE_CLIS:-claude kiro codex opencode}; do
   case $c in
     claude) CB=${FLEET_CLAUDE_BIN:-$(command -v claude || true)}; AB=${FLEET_CLAUDE_ACP_BIN:-$(command -v claude-agent-acp || true)}
       [ -n "$CB" ] && [ -n "$AB" ] || { echo "SKIP claude: needs claude and claude-agent-acp (FLEET_CLAUDE_ACP_BIN)"; continue; }
+      # #309: scratch claude home (never inside $(...): its exports would be lost); skip with the printed reason
+      if ! live_home_claude "$T/claude-home" "$W" > "$T/live-home.out"; then echo "SKIP claude: $(cat "$T/live-home.out")"; continue; fi
       FLEET_CLAUDE_BIN=$CB FLEET_CLAUDE_ACP_BIN=$AB live_cli claude ;;
     kiro) KB=${FLEET_KIRO_BIN:-$(command -v kiro-cli || true)}
       [ -n "$KB" ] || { echo "SKIP kiro: no kiro-cli"; continue; }
@@ -126,8 +132,9 @@ for c in ${ATTACH_LIVE_CLIS:-claude kiro codex opencode}; do
       mkdir -p "$T/src-kiro"; KIRO_HOME=$T/src-kiro FLEET_KIRO_BIN=$KB live_cli kiro ;;
     codex) XB=$(command -v codex || true); AB=${FLEET_CODEX_ACP_BIN:-$(command -v codex-acp || true)}
       [ -n "$XB" ] && [ -n "$AB" ] && [ -f "$HOME/.codex/auth.json" ] || { echo "SKIP codex: needs codex, codex-acp (FLEET_CODEX_ACP_BIN) and a codex login"; continue; }
-      mkdir -p "$T/cxhome"; ln -s "$HOME/.codex/auth.json" "$T/cxhome/auth.json"
-      CODEX_HOME=$T/cxhome FLEET_CODEX_ACP_BIN=$AB live_cli codex ;;
+      # #309: a COPY of auth.json in the scratch CODEX_HOME (live_home_codex exports CODEX_HOME)
+      if ! live_home_codex "$T/cxhome" > "$T/live-home.out"; then echo "SKIP codex: $(cat "$T/live-home.out")"; continue; fi
+      FLEET_CODEX_ACP_BIN=$AB live_cli codex ;;
     opencode) OB=${FLEET_OPENCODE_BIN:-$(command -v opencode || true)}
       [ -n "$OB" ] || { echo "SKIP opencode: no opencode"; continue; }
       FLEET_OPENCODE_BIN=$OB XDG_DATA_HOME=$T/xdg-data XDG_STATE_HOME=$T/xdg-state live_cli opencode ;;
