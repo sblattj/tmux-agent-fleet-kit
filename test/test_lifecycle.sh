@@ -346,6 +346,32 @@ mkdir -p "$FLEET_STATE/launch"
 printf '#!/usr/bin/env bash\nsleep 300\n:\n' > "$FLEET_STATE/launch/ghost.sh"
 bash "$FLEET_STATE/launch/ghost.sh" >/dev/null 2>&1 &
 GPID=$!
+# issue #304: a second fleet on the same box with a same-named lane: its wrapper and its claude are never this fleet's orphans
+OS=$T/otherfleet; mkdir -p "$OS/launch"
+cp "$FLEET_STATE/launch/ghost.sh" "$OS/launch/ghost.sh"
+bash "$OS/launch/ghost.sh" >/dev/null 2>&1 &
+OPID=$!
+# each process runs under a wrapper in its own fleet's launch/ dir, as lanes do: macOS hides another process's env, so
+# the nearest ancestor wrapper is what tells fleets apart (and it keeps the check independent of whatever runs the suite)
+printf '#!/usr/bin/env bash\n"$@" &\nwait\n' > "$OS/launch/run.sh"; cp "$OS/launch/run.sh" "$FLEET_STATE/launch/run.sh"
+inwrap() { # STATE CMD... -> pid of CMD, a child of STATE/launch/run.sh
+  local st=$1 w c i; shift
+  bash "$st/launch/run.sh" "$@" >/dev/null 2>&1 &
+  w=$!
+  for i in 1 2 3 4 5 6 7 8 9 10; do c=$(pgrep -P "$w" | head -1); [ -n "$c" ] && break; sleep 0.2; done
+  echo "$c"
+}
+OCPID=$(inwrap "$OS" bash -c 'exec -a claude sh -c "sleep 300; :" -n ghost')
+# and this fleet's own wrapper started through a symlinked state path still counts as ours
+ln -s "$FLEET_STATE" "$T/statelink"
+bash "$T/statelink/launch/ghost.sh" >/dev/null 2>&1 &
+LPID=$!
+# a name held only through <claude home>/sessions/<pid>.json (issue #5): ours is an orphan, the other fleet's is not
+SPID=$(inwrap "$FLEET_STATE" sleep 300)
+OSPID=$(inwrap "$OS" sleep 300)
+mkdir -p "$FLEET_CLAUDE_HOME/sessions"
+printf '{"pid":%s,"name":"ghost"}\n' "$SPID" > "$FLEET_CLAUDE_HOME/sessions/$SPID.json"
+printf '{"pid":%s,"name":"ghost"}\n' "$OSPID" > "$FLEET_CLAUDE_HOME/sessions/$OSPID.json"
 sleep 2
 snap() { (cd "$FLEET_STATE" && find . -type f | sort | while read -r f; do cksum "$f"; done); tm list-windows -t "$FLEET_TMUX_SESSION" -F '#{window_name}' | sort; }
 before=$(snap)
@@ -354,6 +380,11 @@ t "cleanup dry run lists the orphan tmux window" has "$dry" "ORPHAN-WINDOW stray
 t "cleanup dry run lists the roster entry whose pane is gone" has "$dry" "DEAD-LANE ghost pane=%9999"
 t "cleanup dry run lists a goal-less worker quiet beyond the threshold" has "$dry" "QUIET quiet1"
 t "cleanup dry run lists a cli process whose argv names a pane-less lane" has "$dry" "ORPHAN-PROC pid=$GPID lane=ghost"
+t "cleanup dry run lists this fleet's wrapper started through a symlinked state path (#304)" has "$dry" "ORPHAN-PROC pid=$LPID lane=ghost"
+t "cleanup dry run: another fleet's same-named lane wrapper is not an orphan (#304)" hasnt "$dry" "ORPHAN-PROC pid=$OPID "
+t "cleanup dry run: another fleet's same-named claude is not an orphan (#304)" hasnt "$dry" "ORPHAN-PROC pid=$OCPID "
+t "cleanup dry run lists this fleet's process named ghost by a session file" has "$dry" "ORPHAN-PROC pid=$SPID lane=ghost"
+t "cleanup dry run: another fleet's process named ghost by a session file is not an orphan (#304)" hasnt "$dry" "ORPHAN-PROC pid=$OSPID "
 t "cleanup dry run: control, a healthy lane is not reported" hasnt "$dry" "live1"
 t "cleanup dry run: control, a quiet desk is never reported" hasnt "$dry" "deskl"
 t "cleanup dry run: control, the home window is not an orphan" hasnt "$dry" "ORPHAN-WINDOW home"
@@ -378,9 +409,14 @@ t "cleanup --apply without --kill-orphans keeps the orphan process" kill -0 "$GP
 t "cleanup --apply --kill-orphans kills the orphan window" bash -c '! tmux -L "$1" list-windows -t "$2" -F "#{window_name}" | grep -qx stray' _ "$FLEET_TMUX_SOCKET" "$FLEET_TMUX_SESSION"
 sleep 1
 t "cleanup --apply --kill-orphans kills the orphan process" bash -c '! kill -0 "$1" 2>/dev/null' _ "$GPID"
+t "cleanup --apply --kill-orphans kills this fleet's wrapper started through a symlinked state path (#304)" bash -c '! kill -0 "$1" 2>/dev/null' _ "$LPID"
+t "cleanup --apply --kill-orphans leaves another fleet's same-named lane wrapper alive (#304)" kill -0 "$OPID"
+t "cleanup --apply --kill-orphans leaves another fleet's same-named claude alive (#304)" kill -0 "$OCPID"
+t "cleanup --apply --kill-orphans leaves another fleet's session-file holder alive (#304)" kill -0 "$OSPID"
 out=$(FLEET_ROLE=listener "$LC" cleanup --apply 2>&1); rc=$?
 t "role guard: a listener cannot cleanup --apply" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "role listener can.t cleanup"' _ "$rc" "$out"
-kill "$GPID" 2>/dev/null
+kill "$GPID" "$OPID" "$OCPID" "$LPID" "$SPID" "$OSPID" 2>/dev/null
+pkill -f "$OS/launch/run.sh" 2>/dev/null; pkill -f "$FLEET_STATE/launch/run.sh" 2>/dev/null
 
 # ---- cleanup (7) STALE (#97): finished worker rows whose pane is gone and that went quiet are forgotten
 reset_state

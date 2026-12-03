@@ -1056,6 +1056,29 @@ def cmd_scan(args):
     except OSError:
         ps = ""
     gone = [f for f in fs if not f["paneAlive"]]
+    # issue #304: a hit must be THIS fleet's. The wrapper matches by its full canonical path <state>/launch/<lane>.sh,
+    # never a bare "/launch/<lane>.sh" substring; any other hit is dropped on positive evidence that it belongs to
+    # another fleet (its FLEET_STATE env or an ancestor wrapper under another state dir, lib/fleet_name_holder.py #167).
+    lib = os.environ.get("FLEET_KIT_LIB") or ""
+    if lib and lib not in sys.path:
+        sys.path.insert(0, lib)
+    import fleet_name_holder as fnh
+    my_state = fnh.canon(STATE)
+    ppids = fnh.ppid_table()
+    pcache = {}
+
+    def args_of(p):
+        if p not in pcache:
+            pcache[p] = fnh.procargs(p)
+        return pcache[p]
+
+    def own_wrapper(pid, args_, name):
+        want = os.path.join(my_state, "launch", name + ".sh")
+        pa = args_of(pid)
+        if pa:
+            return any(a.endswith("/launch/%s.sh" % name) and fnh.canon(a) == want for a in pa[0])
+        return any(a.endswith("/launch/%s.sh" % name) and fnh.canon(a) == want for a in args_.split())
+
     for ln in ps.splitlines():
         m = re.match(r"\s*(\d+)\s+(.*)$", ln)
         if not m:
@@ -1066,12 +1089,13 @@ def cmd_scan(args):
         for f in gone:
             e = r[f["name"]]
             sid, cli = e.get("session_id") or "", e.get("cli") or ""
-            hit = ("/launch/%s.sh" % f["name"]) in args_
+            hit = ("/launch/%s.sh" % f["name"]) in args_ and own_wrapper(pid, args_, f["name"])
             if not hit and cli and cli in args_.split(" ", 1)[0].split("/")[-1]:
                 if cli == "claude":
                     hit = re.search(r"(^|\s)-n %s(\s|$)" % re.escape(f["name"]), args_) is not None
                 else:
                     hit = len(sid) >= 8 and sid in args_
+                hit = hit and not fnh.other_fleet(pid, my_state, ppids, args_of)
             if hit:
                 procs.append({"pid": pid, "lane": f["name"], "args": args_[:120]})
                 break
@@ -1087,6 +1111,8 @@ def cmd_scan(args):
         except (OSError, ValueError, TypeError):
             continue
         if nm not in gone_names or pid in seen or pid in me:
+            continue
+        if pid in ppids and fnh.other_fleet(pid, my_state, ppids, args_of):
             continue
         try:
             os.kill(pid, 0)

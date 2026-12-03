@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `fleet cleanup --kill-orphans` no longer kills another fleet's lane (#304). It matched any process whose argv held `/launch/<lane>.sh` anywhere, so two fleets on one box (or a test suite run from inside a lane) with a same-named lane killed each other's process. The lane wrapper now matches only by its full canonical path `$FLEET_STATE/launch/<lane>.sh` (symlinks resolved on both sides), and a `claude -n NAME`, session-id or `sessions/<pid>.json` hit is dropped when it provably belongs to another fleet (its `FLEET_STATE` env or an ancestor wrapper under another state dir, the #167 rule in `lib/fleet_name_holder.py`). `test/test_lifecycle.sh` adds a second state dir with a same-named wrapper and claude (4 checks red before, green after) and a wrapper started through a symlinked state path that is still reaped; three parallel copies of the suite now all pass.
+
 ## v0.60.0 (2026-12-02)
 
 ### Added
