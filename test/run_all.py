@@ -93,6 +93,10 @@ def clean_env():
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # issue #143: never read the box's own roles.toml (a test that wants one sets FLEET_ROLES_FILE)
     env["FLEET_ROLES_FILE"] = os.path.join(tempfile.gettempdir(), "tafk-tests-no-roles", "roles.toml")
+    # issue #290: never scan the box's own Claude transcripts. `fleet tick` backfills the PR ledger from
+    # FLEET_CLAUDE_PROJECTS, else ~/.claude/projects (it ignores FLEET_CLAUDE_HOME), so every test that ticked read the
+    # real home, seconds per tick. A test that wants transcripts sets FLEET_CLAUDE_PROJECTS; this dir never exists.
+    env["FLEET_CLAUDE_PROJECTS"] = os.path.join(tempfile.gettempdir(), "tafk-tests-no-claude-projects")
     # issue #147: FLEET_COST_MODE (on|off) beats $FLEET_STATE/cost-mode.json; the FLEET_ filter above drops it, and
     # this pop keeps it dropped if that filter ever narrows. A test that wants the mode sets it or runs `cost-mode on`.
     env.pop("FLEET_COST_MODE", None)
