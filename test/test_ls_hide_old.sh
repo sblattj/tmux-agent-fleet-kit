@@ -97,6 +97,19 @@ for n in $HIDDEN; do t "tick --all shows $n" row "$TKA" "$n"; done
 t "tick --all prints no footer" bash -c '! printf "%s\n" "$1" | grep -q "quiet lane"' _ "$TKA"
 eq "tick --json keeps every row" "$("$ROOT/bin/fleet" tick --json --no-hooks 2>/dev/null | jq length)" 13
 
+# ---- a running side run keeps its old quiet parent shown (its "  -> S1" line needs the parent row)
+jq --arg d3 "$D3" '. + {"lsh-oldside": {cli: "claude", role: "worker", status: "parked", goalState: "achieved",
+  pane: "%9001", session_id: "s", lastActive: $d3}}' "$FLEET_STATE/roster.json" > "$T/r0" && mv "$T/r0" "$FLEET_STATE/roster.json"
+sleep 300 & SPID=$!
+python3 "$ROOT/lib/fleet_side.py" start --parent lsh-oldside --host codex --pid "$SPID" >/dev/null 2>&1
+SL=$("$F" ls 2>&1)
+t "side run: ls shows its old parked parent" row "$SL" lsh-oldside
+t "side run: ls shows the child line under it" bash -c 'printf "%s\n" "$1" | grep -A1 "^lsh-oldside " | tail -1 | grep -q "^  -> S1 "' _ "$SL"
+t "side run: tick shows the parent" row "$("$ROOT/bin/fleet" tick --no-hooks 2>&1)" lsh-oldside
+kill "$SPID" 2>/dev/null; wait "$SPID" 2>/dev/null
+python3 "$ROOT/lib/fleet_side.py" stop-parent lsh-oldside >/dev/null 2>&1
+t "side run ended: ls hides the parent again" bash -c '! printf "%s\n" "$1" | grep -q "^lsh-oldside "' _ "$("$F" ls 2>&1)"
+
 # ---- every row hidden: the footer, never (no lanes)
 jq '{"lsh-olddone": ."lsh-olddone"}' "$FLEET_STATE/roster.json" > "$T/r1" && mv "$T/r1" "$FLEET_STATE/roster.json"
 ONE=$("$F" ls 2>&1)
