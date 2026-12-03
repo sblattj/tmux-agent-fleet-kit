@@ -6,9 +6,12 @@
 #   fleet launch [opts] <name> prompt <text|file>       plain first prompt
 #   fleet launch [opts] <name> desk   [text|file]       standing decisions desk (never a /goal)
 #   fleet launch [opts] <name> resume <session-id>      resume a saved session under the same name
-#   fleet ls                                            roster and liveness, one line per lane; a lane whose goal names
+#   fleet ls [--all]                                    roster and liveness, one line per lane; a lane whose goal names
 #                                                       2+ issue/PR refs adds items=N bundle="<reason>" or
-#                                                       items=N BUNDLED-NO-REASON (issue #152)
+#                                                       items=N BUNDLED-NO-REASON (issue #152). Issue #323: old quiet
+#                                                       rows (parked worker/probe, goal not active, no new mail, idle
+#                                                       over FLEET_LS_HIDE_SECS, default 86400) are hidden with a footer
+#                                                       counting them; --all shows every row
 #   fleet attach                                        tmux attach to the fleet session
 #   fleet decisions serve|tui|pick|ask|find|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
 #   fleet layout                                        print the tmux window/pane map
@@ -1805,9 +1808,17 @@ proof_agy() { # name pane mode resume-sid log
 
 # ---------------------------------------------------------------- other commands
 cmd_ls() {
+  local all= a filt footer=
+  for a in "$@"; do case $a in --all) all=1 ;; *) die "unknown flag $a (usage: fleet ls [--all])" ;; esac; done
   [ -s "$ROSTER" ] || { echo "(no lanes)"; cost_ls_line; return 0; }
   local names n pane alive meshes mesh sides itags itag
   names=$(jq -r 'keys[]' "$ROSTER")
+  # issue #323: hide old quiet rows (parked workers/probes, nothing pending, idle over FLEET_LS_HIDE_SECS) unless
+  # --all; a failed filter shows every row
+  if [ -z "$all" ] && filt=$(FLEET_STATE=$STATE bash "$BINDIR/fleet-lifecycle" lsfilter 2>/dev/null); then
+    names=$(printf '%s\n' "$filt" | grep -v '^#footer ' || true)
+    footer=$(printf '%s\n' "$filt" | sed -n 's/^#footer //p')
+  fi
   # issue #152: items=N bundle="<reason>" (or BUNDLED-NO-REASON) for a lane whose goal names 2+ issue/PR refs
   itags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_items.py" ls 2>/dev/null || true)
   # mesh=yes: the lane has the fleet MCP (peer_inbox); no: it reads $FLEET_STATE/inbox/<name>.jsonl by hand
@@ -1826,6 +1837,7 @@ cmd_ls() {
       "${pane:--}" "$alive" "${mesh:-?}" "$(roster_get "$n" session_id)" "${itag:+ $itag}"
     printf '%s\n' "$sides" | awk -F '\t' -v n="$n" '$1 == n {print $2}'
   done
+  [ -z "$footer" ] || printf '%s\n' "$footer"
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_side.py" roster --gone 2>/dev/null || true
   cost_ls_line
 }
@@ -2049,7 +2061,7 @@ case $sub:${1:-} in
 esac
 case $sub in
   launch) cmd_launch "$@" ;;
-  ls) cmd_ls ;;
+  ls) cmd_ls "$@" ;;
   attach) cmd_attach ;;
   layout) cmd_layout ;;
   status-label) cmd_status_label "$@" ;;
