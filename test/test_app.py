@@ -30,7 +30,7 @@ import fleet_app as fa  # noqa: E402
 def scrubbed_env(extra):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("FLEET_") and not k.startswith("CLAUDE_CODE_") and k != "CLAUDECODE"
-           and not k.startswith("TMUX")}
+           and k not in ("TMUX", "TMUX_PANE")}  # #308: keep TMUX_TMPDIR, a child's tmux stays in the test's socket dir
     env.update(extra)
     return env
 

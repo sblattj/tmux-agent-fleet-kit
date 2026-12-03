@@ -375,7 +375,9 @@ class TestTickEndToEnd(unittest.TestCase):
         self.state = os.path.join(self.td, "state")
         os.makedirs(os.path.join(self.state, "inbox"))
         self.sock = "tickhooks%d" % os.getpid()
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX"))}
+        # #308: drop TMUX and TMUX_PANE only. TMUX_TMPDIR stays, so `fleet tick` finds this test's -L server in the same
+        # socket dir the test started it in, never in the default /tmp/tmux-UID one.
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k not in ("TMUX", "TMUX_PANE")}
         self.env.update({"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_TMUX_SESSION": "fleet",
                          "FLEET_CLAUDE_HOME": os.path.join(self.td, "claude"), "CODEX_HOME": os.path.join(self.td, "codex"),
                          "FLEET_NOW": str(int(time.time()) + 7200), "FLEET_TICK_NO_MESH_SCAN": "1",
