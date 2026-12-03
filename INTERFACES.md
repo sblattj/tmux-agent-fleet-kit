@@ -998,9 +998,13 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   desk's old index); pane and window ids never change, and the session's current window is selected back.
   Prints `OK window deskA moved to index 0`, `window deskA already at index 0`, or under `--dry-run`
   `window deskA: placed at index 0` (same for deskB at 1, and `window deskC: placed at index 2`).
-- `fleet launch` (no `--split`) opens the lane window at the first free index from 3 (`new-window -t =SESSION:N`,
-  retried up to 5 times if another launch took N first, i.e. tmux says `index N in use`), so a lane never takes 0, 1 or 2,
-  desks up or not.
+- `fleet launch` (no `--split`; so `fleet reopen` and `fleet restore` too) opens the lane window right after the desks, at
+  index 3 (issue #333): `new-window -t =SESSION:3` when 3 is free, else `new-window -b -t =SESSION:3`, and tmux shifts the
+  windows from 3 up to the first gap one index to the right, in the same order (pane and window ids never change). Retried
+  up to 5 times if another launch took 3 first (tmux says `index 3 in use`). tmux older than 3.2 has no `new-window -b`
+  and keeps the old placement, the first free index from 3. Either way a lane never takes 0, 1 or 2, desks up or not.
+  `fleet restore` relaunches its lanes in reverse name order, so they end up in name order from index 3. A mirror
+  session (issue #96) still gets the window linked at its next free index.
 - Beside a running fleet: other lanes, including pre-rename ORCHESTRATOR and DECISIONS sessions, keep their windows,
   panes, roster entries and inboxes; nothing is typed into them and no alias map is written.
 - WATCH status pane: when the run launched the WATCH desk, a non-LLM pane split under it (`split-window -v -l 12`)

@@ -516,7 +516,7 @@ index from 2, so 0 and 1 stay free for the desks (issue #9). `fleet layout` show
 old window name `desks` (Q110 c). Later phases add their panes inside deskB rather than new windows: the `fleet watch status`
 pane under WATCH (opened by `fleet desks up` when it launches WATCH), the call listener (`fleet watch --call`) beside WATCH, the `fleet learn quiz` TUI beside LEARN.
 
-Note (2026-12-01, issue #208): there are now three desk windows. `deskC` (tmux index 2) holds LISTEN (top left) over BROWSE (bottom left, 40%) | OUTBOX (the whole right column; opt-in until #230); BROWSE left deskB and OUTBOX left deskA. The live-call duty moved from WATCH to LISTEN. Lane windows now open from index 3. The diagram above is the #9 history.
+Note (2026-12-01, issue #208): there are now three desk windows. `deskC` (tmux index 2) holds LISTEN (top left) over BROWSE (bottom left, 40%) | OUTBOX (the whole right column; opt-in until #230); BROWSE left deskB and OUTBOX left deskA. The live-call duty moved from WATCH to LISTEN. Lane windows now open from index 3. Since #333 a new lane window opens at index 3 itself and the lanes already there shift right, so the newest lane sits next to the desks. The diagram above is the #9 history.
 
 ### 5.2 Roles
 
