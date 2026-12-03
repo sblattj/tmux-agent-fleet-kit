@@ -1069,9 +1069,9 @@ or a launchd/systemd job; it sleeps until the next source is due (at most 60 s p
 `$FLEET_STATE/watch.json` are `env:`, `keychain:` or `cmd:` references only; `fleet watch check` exits 1 on a literal.
 
 **The poll loop restarts itself after a kit update (#315).** `fleet watch run` takes a fingerprint of the kit code
-(`VERSION` plus every `lib/*.py`) when it starts. Between passes (never mid-sweep) it compares it with the disk; on a
-change it runs the new code's self-check once (`fleet_watch.py code-check`: import every module, load and validate
-watch.json), then `os.execv`s the same interpreter and argv in place, minus `--force`. The pid stays the same, so a
+(`VERSION` plus every `.py` under `lib/`, the source plugins included) when it starts. Between passes (never
+mid-sweep) it compares it with the disk; on a change it runs the new code's self-check once (`fleet_watch.py
+code-check`: load `fleet_watch.py` and what it imports, then load and validate watch.json), then `os.execv`s the same interpreter and argv in place, minus `--force`. The pid stays the same, so a
 wrapper such as `fleet watch run 2>&1 | tee -a <log>` and its log keep going. Cursors, dedupe and health are on disk
 already; the pass count and the once-per-off-period notes ride along in `$FLEET_WATCH_CARRY`. It prints
 `fleet watch: kit code changed on disk (v0.64.0 <hash> -> v0.65.0 <hash>); re-exec in place (pid N)` and, from the

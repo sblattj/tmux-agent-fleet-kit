@@ -1379,8 +1379,9 @@ CARRY_ENV = "FLEET_WATCH_CARRY"
 
 
 def kit_fingerprint(kit=None):
-    """Issue #315: '<version> <hash>' of the kit code a `fleet watch run` loop would load: VERSION plus every
-    lib/*.py (names and bytes). A release, a pull or an edit of any lib module changes it."""
+    """Issue #315: '<version> <hash>' of the kit code a `fleet watch run` loop would load: VERSION plus every .py
+    under lib/, source plugins included (relative paths and bytes). A release, a pull or an edit of any of them
+    changes it."""
     kit = kit or KIT
     h = hashlib.sha256()
     try:
@@ -1390,7 +1391,11 @@ def kit_fingerprint(kit=None):
         version = "?"
     h.update(version.encode() + b"\0")
     lib = os.path.join(kit, "lib")
-    for name in sorted(n for n in os.listdir(lib) if n.endswith(".py")):
+    names = []
+    for d, dirs, files in os.walk(lib):
+        dirs[:] = [x for x in dirs if x != "__pycache__" and not x.startswith(".")]
+        names += [os.path.relpath(os.path.join(d, n), lib) for n in files if n.endswith(".py")]
+    for name in sorted(names):
         try:
             with open(os.path.join(lib, name), "rb") as f:
                 h.update(name.encode() + b"\0" + f.read() + b"\0")
@@ -1400,8 +1405,8 @@ def kit_fingerprint(kit=None):
 
 
 def code_check(config):
-    """`fleet_watch.py code-check [--config P]`: what a re-exec'd loop does before its first pass (import every
-    module, load and validate watch.json). Prints 'ok <fingerprint>', exit 0; anything else is a failed check."""
+    """`fleet_watch.py code-check [--config P]`: what a re-exec'd loop does before its first pass (load
+    fleet_watch.py and the modules it imports at load, then load and validate watch.json). Prints 'ok <fingerprint>', exit 0; anything else is a failed check."""
     path = config or _config_path(state_dir())
     cfg = C.load_config(path)
     errs = C.validate_config(cfg) + rate.config_errors(cfg)

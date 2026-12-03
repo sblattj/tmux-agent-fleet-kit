@@ -47,7 +47,7 @@ class SelfRestart(unittest.TestCase):
 
     def env(self, **kw):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX"))}
-        e.update(FLEET_STATE=self.state, FLEET_WATCH_MAX_LOOPS="3", FLEET_WATCH_TICK_SECS="0.3",
+        e.update(FLEET_STATE=self.state, FLEET_WATCH_MAX_LOOPS="3", FLEET_WATCH_TICK_SECS="1",
                  FLEET_GH=os.path.join(self.tmp, "no-such-gh"), FLEET_DECIDE="DECIDE", FLEET_LEARN="LEARN")
         e.update(kw)
         return e
@@ -80,8 +80,8 @@ class SelfRestart(unittest.TestCase):
             p.stdout.close()
         return p.pid, [ln.rstrip("\n") for ln in lines]
 
-    def change_code(self, text="\n# changed by the test (issue #315)\n"):
-        with open(os.path.join(self.kit, "lib", "fleet_watch.py"), "a") as f:
+    def change_code(self, text="\n# changed by the test (issue #315)\n", rel="fleet_watch.py"):
+        with open(os.path.join(self.kit, "lib", rel), "a") as f:
             f.write(text)
 
     def test_code_change_reexecs_once_between_ticks_and_keeps_state(self):
@@ -104,6 +104,17 @@ class SelfRestart(unittest.TestCase):
         self.assertIn("polled replay;", lines[passes[0]], out)
         for i in passes[1:]:
             self.assertIn("polled none;", lines[i], out)
+
+    def test_a_source_plugin_change_reexecs_too(self):
+        """A fix to a source plugin (lib/watch_sources/*.py) with no VERSION bump is still new code to load."""
+        pid, lines = self.run_loop(on_first_pass=lambda: self.change_code(rel=os.path.join("watch_sources",
+                                                                                              "command.py")))
+        out = "\n".join(lines)
+        passes = [i for i, ln in enumerate(lines) if ln.startswith(POLLED)]
+        hits = [i for i, ln in enumerate(lines) if REEXEC.match(ln)]
+        self.assertEqual(len(passes), 3, out)
+        self.assertEqual(len(hits), 1, out)
+        self.assertTrue(passes[0] < hits[0] < passes[1], out)
 
     def test_control_no_code_change_never_reexecs(self):
         pid, lines = self.run_loop()
