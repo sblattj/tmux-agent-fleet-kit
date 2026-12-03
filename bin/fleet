@@ -147,7 +147,8 @@
 #                                 except in resume mode, which fleet reopen uses for live pre-desks lanes;
 #                                 probe = DECIDE's read-only probe lane: no shell, no writes, only the fleet-probe
 #                                 read verbs; refused (fails closed) on a CLI that can't drop its shell tool
-#                                 (`fleet probe can-host <cli>`: claude, opencode, kiro yes; codex, agy no)
+#                                 (`fleet probe can-host <cli>`: claude, opencode, kiro yes; codex, agy no);
+#                                 over --transport acp claude only (#318), opencode and kiro stay on tmux
 #   --keep-tools LIST             claude worker lanes only: comma list of tools to keep out of the worker
 #                                 block (Workflow,ScheduleWakeup,ReportFindings, or "all"). By default a claude
 #                                 worker lane also disallows those three (about 6k tokens of schemas a lane
@@ -414,16 +415,24 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
          command -v "$a0" >/dev/null 2>&1 || [ "$dry" = 1 ] || die "--transport acp --cli $cli: adapter $a0 not found (set FLEET_$(printf '%s' "$cli" | tr a-z A-Z)_ACP_BIN; issues #295/#296/#300 pin it)" ;;
     esac
   fi
+  local pserv=()
   [ "$cli" != claude ] || mesh=$ROOT/lib/fleet_mesh.py
+  # issue #318: a claude probe also gets the fleet-probe verbs, as the tmux probe's --mcp-config does
+  if [ "$cli" = claude ] && [ "$role" = probe ]; then pserv=(--probe "$ROOT/lib/fleet_probe.py"); fi
   # opencode takes its direct servers from OPENCODE_CONFIG_CONTENT (acp_opencode), never a second copy in mcpServers
-  if [ -n "$mcpnames" ] && [ "$cli" != opencode ]; then mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" --direct "${mcpargs[@]}") || die "direct MCP: $mcp"
-  else mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh"); fi
+  if [ -n "$mcpnames" ] && [ "$cli" != opencode ]; then mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" ${pserv[@]+"${pserv[@]}"} --direct "${mcpargs[@]}") || die "direct MCP: $mcp"
+  else mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" ${pserv[@]+"${pserv[@]}"}); fi
   # the lane's config, re-sent by the host on every start and every reopen (an agent may not keep it across a load)
   [ -z "$model" ] || acfg=$(jq -c --arg m "$model" '. + {model: $m}' <<< "$acfg")
   case $cli in
     claude) amode=bypassPermissions  # the adapter starts in it; set again so a reopen can never come back asking
             extra="$extra CLAUDE_CODE_EXECUTABLE=$(printf '%q' "$bin")"  # #296: the adapter runs the system claude
-            meta=$(acp_claude_meta) ;;
+            meta=$(acp_claude_meta)
+            # issue #318: under bypass the tools allowlist is the probe's only guard (#301 Q2); never start one without it
+            if [ "$role" = probe ]; then
+              jq -e '.claudeCode.options.tools | type == "array" and length > 0' <<< "$meta" >/dev/null \
+                || die "--transport acp: probe meta has no tools allowlist; a probe lane never launches without it"
+            fi ;;
     codex) amode=agent-full-access ;;  # INITIAL_AGENT_MODE, CODEX_PATH (#300) and CODEX_CONFIG: acp_codex_config (#295)
     opencode|kiro) # the role agent, when installed, is the session's mode config option (design 3)
       case $rflags in *"--agent fleet-$role"*) acfg=$(jq -c --arg r "fleet-$role" '. + {mode: $r}' <<< "$acfg") ;; esac
@@ -447,14 +456,16 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
   # (so a reopen re-sends all of it). Raw values, never parsed back out of rflags. extraArgs keys become --<key> on the
   # claude child; claude has no --n (the adapter dies "unknown option '--n'", PROVEN), so the session name rides as
   # --name. The mesh is mcpServers (the host's mcp), the model a set_config_option, the mode a session/set_mode.
-  # Probe never gets here: it stays on tmux until its tool allowlist is proven over ACP (#301).
+  # A probe (issue #318, proven in #301 Q2) gets the tmux probe's --tools Read,Grep,Glob,WebFetch --strict-mcp-config
+  # as options tools + strictMcpConfig, and no plugin-dir; its fleet and fleet-probe servers are mcpServers.
   local envj='{}' kv
   for kv in ${cenv[@]+"${cenv[@]}"}; do envj=$(jq -c --arg k "${kv%%=*}" --arg v "${kv#*=}" '. + {($k): $v}' <<< "$envj"); done
   for kv in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$kv]}" --arg v "${ENVV[$kv]}" '. + {($k): $v}' <<< "$envj"); done  # --env wins
   jq -cn --arg s "$rdir/$role.claude.json" --arg p "$rprompt" --arg d "$ROOT" --arg n "$name" --arg deny "$deny" \
-    --argjson env "$envj" '{claudeCode:{options:{
-      extraArgs:{settings:$s, "append-system-prompt-file":$p, "plugin-dir":$d, name:$n},
-      disallowedTools:($deny|split(",")|map(select(.!=""))), env:$env}}}'
+    --argjson env "$envj" --arg role "$role" '{claudeCode:{options:({
+      extraArgs:({settings:$s, "append-system-prompt-file":$p, name:$n} + (if $role == "probe" then {} else {"plugin-dir":$d} end)),
+      disallowedTools:($deny|split(",")|map(select(.!=""))), env:$env}
+      + (if $role == "probe" then {tools:["Read","Grep","Glob","WebFetch"], strictMcpConfig:true} else {} end))}}'
 }
 
 proof_claude_acp() { proof_acp "$1"; }  # issue #296's claude entry point; the check itself is #299's (lib/fleet_acp_check.py)
@@ -626,7 +637,9 @@ cmd_launch() {
     listener) die "role listener is renamed watch (--role watch)" ;;
   esac
   case $role in route|decide|watch|learn|auth|browse|listen|outbox|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|listen|outbox|worker|probe)" ;; esac
-  [ "$role" != probe ] || [ "$transport" != acp ] || die "--transport acp: role probe stays on tmux (its tool allowlist is not proven under ACP, issue #301)"
+  # issue #318: #301 Q2 proved the probe's tools allowlist over ACP for claude (claude-agent-acp, the pinned version) only
+  [ "$role" != probe ] || [ "$transport" != acp ] || [ "$cli" = claude ] \
+    || die "--transport acp: role probe stays on tmux for --cli $cli (its tool allowlist is proven over ACP for claude only, issues #301, #318)"
   if [ "$role" = probe ]; then # fail closed: a probe lane must drop Bash and writes (docs/design/four-desks.md 2.5)
     local why
     why=$(python3 "$ROOT/lib/fleet_probe.py" can-host "$cli" 2>&1) || die "role probe refused on --cli $cli: ${why#NO }"

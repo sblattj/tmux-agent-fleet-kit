@@ -92,7 +92,7 @@ permission request at all (the control above also wrote with 0), so neither user
 decides anything. Only the tool list the model is given does. `settingSources: ["project","local"]` is worth adding
 (it drops user hooks and allow rules if the lane ever runs without bypass), but it is not the guard.
 
-**What this means for the kit:** the claude probe role can move to ACP once #296 lands. The host puts
+**What this means for the kit:** the claude probe role can move to ACP once #296 lands (done in #318: `bin/fleet` `acp_claude_meta` and `lib/fleet_acp_host.py mcp --probe`). The host puts
 `tools` + `strictMcpConfig` in `_meta.claudeCode.options`, passes the mesh, `fleet-probe` and the role's direct
 servers (`lib/fleet_mcp_direct.py render`) as ACP `mcpServers`, and sends all of it again on every `session/load`.
 The `tools` allowlist is the only guard on a bypass lane. The host policy (#292) is a second net only if the probe

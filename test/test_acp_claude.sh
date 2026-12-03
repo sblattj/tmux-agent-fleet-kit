@@ -60,8 +60,30 @@ t "meta: mesh rides as mcpServers, not --mcp-config" bash -c 'jq -e "(.mcpServer
 t "config: mode bypassPermissions" bash -c 'jq -e ".mode == \"bypassPermissions\"" <<< "$1"' _ "$cfg"
 out=$("$FLEET" launch --dry-run --cli claude --dir "$T" --transport acp --env FOO296=bar m2 prompt "$T/first.txt" 2>&1)
 t "meta: --env pairs join the meta env" bash -c 'printf "%s" "$1" | grep -q "\"FOO296\": \"bar\""' _ "$out"
-out=$("$FLEET" launch --dry-run --cli claude --dir "$T" --transport acp --role probe p1 prompt "$T/first.txt" 2>&1); rc=$?
-t "probe stays on tmux (refused over acp)" bash -c '[ "$2" != 0 ]' _ "$out" "$rc"
+# issue #318: the probe role over ACP, claude only (#301 Q2 proved the tools allowlist there). Each probe lane name is a
+# registered probe row, so a refusal below is the transport gate, never launch-check.
+mkdir -p "$FLEET_STATE/decide"
+for p in p318 p318d p318o p318k; do printf '{"id":"%s","status":"queued","target":"ACME/widgets"}\n' "$p" >> "$FLEET_STATE/decide/probes.jsonl"; done
+out=$("$FLEET" launch --dry-run --cli claude --dir "$T" --transport acp --role probe p318d prompt "$T/first.txt" 2>&1); rc=$?
+t "probe over acp on claude: the dry run is accepted" bash -c '[ "$2" = 0 ]' _ "$out" "$rc" || printf '%s\n' "$out" >&2
+pcfg=$(printf '%s\n' "$out" | sed -n '/^## acp config/,$p' | sed '1d' | python3 -c 'import json,sys; d=json.JSONDecoder(); s=sys.stdin.read(); print(json.dumps(d.raw_decode(s.lstrip())[0]))' 2>/dev/null)
+t "probe meta: tools is the read-only allowlist" bash -c 'jq -e "$2.tools == [\"Read\",\"Grep\",\"Glob\",\"WebFetch\"]" <<< "$1"' _ "$pcfg" "$O"
+t "probe meta: strictMcpConfig true" bash -c 'jq -e "$2.strictMcpConfig == true" <<< "$1"' _ "$pcfg" "$O"
+t "probe meta: no plugin-dir (the tmux probe gets no plugin)" bash -c 'jq -e "$2.extraArgs | has(\"plugin-dir\") | not" <<< "$1"' _ "$pcfg" "$O"
+t "probe meta: settings is roles/probe.claude.json" bash -c 'jq -e --arg s "$2/roles/probe.claude.json" "$3.extraArgs.settings == \$s" <<< "$1"' _ "$pcfg" "$ROOT" "$O"
+t "probe mcpServers: fleet and fleet-probe" bash -c 'jq -e "[.mcpServers[].name] | (index(\"fleet\") != null) and (index(\"fleet-probe\") != null)" <<< "$1"' _ "$pcfg"
+t "  (control: a worker gets no fleet-probe server)" bash -c 'jq -e "[.mcpServers[].name] | index(\"fleet-probe\") == null" <<< "$1"' _ "$cfg"
+t "  (control: a worker gets no tools allowlist)" bash -c 'jq -e "$2 | has(\"tools\") | not" <<< "$1"' _ "$cfg" "$O"
+# a roles.probe direct server (mcp.json) rides in mcpServers behind its allowlist proxy, never bare
+mkdir -p "$T/cfg318"
+printf '%s\n' '{"servers":{"notes318":{"command":"/bin/cat","args":[],"tools":["search_notes"]}},"roles":{"probe":["notes318"]}}' > "$T/cfg318/mcp.json"
+out=$(FLEET_CONFIG_DIR=$T/cfg318 "$FLEET" launch --dry-run --cli claude --dir "$T" --transport acp --role probe p318d prompt "$T/first.txt" 2>&1)
+pcfg2=$(printf '%s\n' "$out" | sed -n '/^## acp config/,$p' | sed '1d' | python3 -c 'import json,sys; d=json.JSONDecoder(); s=sys.stdin.read(); print(json.dumps(d.raw_decode(s.lstrip())[0]))' 2>/dev/null)
+t "probe mcpServers: the mcp.json probe server runs fleet_mcp_filter.py --allow search_notes" bash -c 'jq -e ".mcpServers[] | select(.name == \"notes318\") | (.args[0] | test(\"fleet_mcp_filter.py$\")) and (.args | index(\"--allow\")) and (.args | index(\"search_notes\"))" <<< "$1"' _ "$pcfg2" || printf '%s\n' "$out" >&2
+for c in opencode kiro; do
+  out=$("$FLEET" launch --dry-run --cli "$c" --dir "$T" --transport acp --role probe "p318${c:0:1}" prompt "$T/first.txt" 2>&1); rc=$?
+  t "probe over acp on $c: still refused (allowlist unproven there)" bash -c '[ "$2" != 0 ] && printf "%s" "$1" | grep -q "role probe stays on tmux for --cli $3"' _ "$out" "$rc" "$c" || printf '%s\n' "$out" >&2
+done
 
 # ---- (2) launch with the proof on: meta on session/new, observedMode, danger proof passes
 out=$("$FLEET" launch --cli claude --dir "$T" --transport acp c1 prompt "$T/first.txt" 2>&1); rc=$?
@@ -82,6 +104,18 @@ t "reopen: the worker tool block survives (roster blockedTools, not --keep-tools
 t "reopen: set_mode bypassPermissions re-sent" bash -c '[ "$(jq "[.setLog[] | select(. == [\"mode\",\"bypassPermissions\"])] | length" "$1")" -ge 2 ]' _ "$S"
 t "reopen: observedMode bypassPermissions" bash -c '[ "$(jq -r .observedMode "$1")" = bypassPermissions ]' _ "$A/c1.status.json"
 "$FLEET" stop c1 >/dev/null 2>&1
+
+# ---- (3b) issue #318: a claude probe over ACP launches, and the allowlist rides on session/new AND the reopen's load
+out=$("$FLEET" launch --cli claude --dir "$T" --transport acp --role probe p318 prompt "$T/first.txt" 2>&1); rc=$?
+t "probe launch over acp: OK" bash -c '[ "$2" = 0 ] && printf "%s" "$1" | grep -q "^OK p318 .*transport=acp"' _ "$out" "$rc" || printf '%s\n' "$out" >&2
+PS=$STUB_ACP_STORE/$(rj p318 session_id).json
+t "probe: session/new carried tools + strictMcpConfig" jq -e '.metas[0][0] == "new" and .metas[0][1].claudeCode.options.tools == ["Read","Grep","Glob","WebFetch"] and .metas[0][1].claudeCode.options.strictMcpConfig == true' "$PS"
+t "probe: session/new mcpServers has fleet-probe" jq -e '[.mcp[].name] | index("fleet-probe") != null' "$PS"
+"$FLEET" stop p318 >/dev/null 2>&1
+out=$("$FLEET" reopen p318 2>&1); rc=$?
+t "probe reopen over acp: ok" bash -c '[ "$2" = 0 ]' _ "$out" "$rc" || printf '%s\n' "$out" >&2
+t "probe reopen: session/load re-sent tools + strictMcpConfig" jq -e '(.metas | map(select(.[0] == "session/load")) | .[0][1].claudeCode.options) as $o | $o.tools == ["Read","Grep","Glob","WebFetch"] and $o.strictMcpConfig == true' "$PS" || jq -c '.metas' "$PS" >&2
+"$FLEET" stop p318 >/dev/null 2>&1
 
 # ---- (4) negative: SKIPVAR=1 alone never passes the ACP proof (#299)
 out=$(STUB_ACP_REJECT_MODE=bypassPermissions "$FLEET" launch --cli claude --dir "$T" --transport acp n1 prompt "$T/first.txt" 2>&1); rc=$?

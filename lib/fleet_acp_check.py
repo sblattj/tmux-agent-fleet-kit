@@ -18,6 +18,8 @@ check never looks at the env var. An ACP lane passes only when all of these hold
   set_mode-error       the host's session/set_mode, or a mode config option, raised an error
   preset=allow-all     kiro: the lane home's settings/permissions.yaml carries the allow-all policy (issue #294)
   AskUserQuestion-allowed  claude: the session's _meta disallows AskUserQuestion (issue #296)
+  probe-perm-policy=V  role probe (issue #318): the canary must be rejected instead (perm-policy=V above is skipped)
+  probe-tools          claude role probe: the _meta carries tools Read,Grep,Glob,WebFetch and strictMcpConfig true
   unexpected-requests=N  rows in NAME.perm.jsonl since this host started flagged downgrade, timedOut or noOption
 
     fleet_acp_check.py check NAME [--json]   exit 0 and "OK NAME session=SID ..." when all hold, else exit 1 and
@@ -34,6 +36,8 @@ import fleet_acp_perm  # noqa: E402
 # the mode the agent must report, per CLI (design section 3); opencode and kiro carry the role as a mode config option
 MODE = {"claude": "bypassPermissions", "codex": "agent-full-access"}
 KIRO_PRESET = "  - allow-all"
+# issue #318: the claude probe's built-ins over ACP, the same list bin/fleet's tmux probe passes as --tools
+PROBE_TOOLS = ["Read", "Grep", "Glob", "WebFetch"]
 
 
 def perm_rows(name, since, sid=None):
@@ -78,9 +82,13 @@ def evaluate(status, cfg, rows, preset_ok=None):
         miss.append("state=%s" % (status.get("state") or "none"))
     if not status.get("sessionId"):
         miss.append("no-session")
+    probe = cfg.get("role") == "probe"
     pc = status.get("permCanary")
     if not isinstance(pc, dict):
         miss.append("perm-policy=none")
+    elif probe:  # issue #318: a probe's host must refuse the canary (role:probe reject), never approve it
+        if pc.get("verdict") != "reject":
+            miss.append("probe-perm-policy=%s(%s)" % (pc.get("verdict") or "none", pc.get("rule") or "?"))
     elif pc.get("verdict") != "allow" or pc.get("pick") != "allow_once":
         miss.append("perm-policy=%s(%s)" % (pc.get("verdict") or "none", pc.get("rule") or "?"))
     want = MODE.get(cli)
@@ -95,9 +103,12 @@ def evaluate(status, cfg, rows, preset_ok=None):
     if cli == "kiro" and not preset_ok:
         miss.append("preset=allow-all")
     if cli == "claude":
-        tools = ((((cfg.get("meta") or {}).get("claudeCode") or {}).get("options") or {}).get("disallowedTools")) or []
-        if "AskUserQuestion" not in tools:
+        opts = ((cfg.get("meta") or {}).get("claudeCode") or {}).get("options") or {}
+        if "AskUserQuestion" not in (opts.get("disallowedTools") or []):
             miss.append("AskUserQuestion-allowed")
+        # issue #318: under bypass the tools allowlist is a probe's only guard (#301 Q2), so the session must carry it
+        if probe and (opts.get("tools") != PROBE_TOOLS or opts.get("strictMcpConfig") is not True):
+            miss.append("probe-tools")
     n = sum(1 for r in rows if fleet_acp_perm.flagged(r))
     if n:
         miss.append("unexpected-requests=%d" % n)

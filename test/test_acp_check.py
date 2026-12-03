@@ -34,7 +34,7 @@ class Evaluate(unittest.TestCase):
 
     def test_claude_policy_off_fails(self):
         # the acceptance: the same lane with its policy not approving the rm canary fails
-        for off in (cfg(role="probe"), cfg(role=""), cfg(role="nope"), cfg(perm={"deny": [r"rm -rf"]})):
+        for off in (cfg(role=""), cfg(role="nope"), cfg(perm={"deny": [r"rm -rf"]})):
             m = C.evaluate(status(off), off, [])
             self.assertTrue(any(x.startswith("perm-policy=reject") for x in m), (off, m))
 
@@ -76,6 +76,26 @@ class Evaluate(unittest.TestCase):
         self.assertIn("set_mode-error", C.evaluate(s, c, []))
         s = status(c, configErrors=[{"configId": "model", "value": "m", "error": {}}])
         self.assertEqual(C.evaluate(s, c, []), [])
+
+    def test_probe_passes_on_reject_with_its_allowlist(self):
+        # issue #318: a claude probe over ACP proves the opposite canary (rejected) and carries its tools allowlist
+        opts = {"disallowedTools": ["AskUserQuestion"], "tools": list(C.PROBE_TOOLS), "strictMcpConfig": True}
+        c = cfg(role="probe", meta={"claudeCode": {"options": opts}})
+        self.assertEqual(C.evaluate(status(c), c, []), [])
+
+    def test_probe_fails_without_its_allowlist(self):
+        base = {"disallowedTools": ["AskUserQuestion"], "tools": list(C.PROBE_TOOLS), "strictMcpConfig": True}
+        for opts in ({k: v for k, v in base.items() if k != "tools"}, dict(base, tools=["Read", "Bash"]),
+                     {k: v for k, v in base.items() if k != "strictMcpConfig"}):
+            c = cfg(role="probe", meta={"claudeCode": {"options": opts}})
+            self.assertIn("probe-tools", C.evaluate(status(c), c, []), opts)
+
+    def test_probe_fails_when_its_policy_approves(self):
+        opts = {"disallowedTools": ["AskUserQuestion"], "tools": list(C.PROBE_TOOLS), "strictMcpConfig": True}
+        c = cfg(role="probe", meta={"claudeCode": {"options": opts}})
+        allow = dict(P.canary(cfg()))  # a worker's canary: allow_once
+        m = C.evaluate(status(c, permCanary=allow), c, [])
+        self.assertTrue(any(x.startswith("probe-perm-policy=allow") for x in m), m)
 
     def test_ask_user_question(self):
         c = cfg(meta=None)

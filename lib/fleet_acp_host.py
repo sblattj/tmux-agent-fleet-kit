@@ -775,10 +775,13 @@ def print_mcp(argv):
     """The mesh server goes in only for claude: codex, opencode and kiro load it from their own config
     (install/*.sh), and a second copy under the same name would race it. Direct servers (mcp.json) go in for every
     CLI the launcher attaches them for."""
-    cli, mesh, rest, i = None, None, [], 0
+    cli, mesh, probe, rest, i = None, None, None, [], 0
     while i < len(argv):
         if argv[i] == "--cli":
             cli = argv[i + 1]
+            i += 2
+        elif argv[i] == "--probe":  # issue #318: a claude probe lane's fleet-probe verbs
+            probe = argv[i + 1]
             i += 2
         elif argv[i] == "--mesh":
             mesh = argv[i + 1]
@@ -789,6 +792,8 @@ def print_mcp(argv):
     out = []
     if cli == "claude" and mesh:
         out.append(acp_server("fleet", {"command": "python3", "args": [mesh, "serve"]}))
+    if cli == "claude" and probe:
+        out.append(acp_server("fleet-probe", {"command": "python3", "args": [probe, "serve"]}))
     if "--direct" in rest:
         rest.remove("--direct")
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -853,7 +858,7 @@ def main(argv):
                              start_new_session=True, close_fds=True)
         print(w.pid)
         return 0
-    elif cmd == "mcp":  # mcp --cli C [--mesh PATH] [fleet_mcp_direct args]: the session/new mcpServers list
+    elif cmd == "mcp":  # mcp --cli C [--mesh PATH] [--probe PATH] [fleet_mcp_direct args]: the session/new mcpServers list
         return print_mcp(argv[1:])
     elif cmd == "agent-argv":
         a = default_argv(argv[1])
