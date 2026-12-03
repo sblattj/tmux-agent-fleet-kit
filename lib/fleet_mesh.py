@@ -342,8 +342,30 @@ def _tmux_argv(*args):
     return argv + list(args)
 
 
+def acp_wake(frm, to, text, entry):
+    """issue #291: an ACP lane has no pane; its host queues the message as a prompt (sent when the turn ends)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_acp_host
+    try:
+        ans = fleet_acp_host.request(to, {"verb": "prompt", "text": "[fleet message from %s] %s" % (frm, text)}, 10.0)
+    except (OSError, ValueError) as e:
+        return "acp socket", False, "no ACP host for %s: %s" % (to, e)
+    if ans.get("ok"):
+        mark_woken(to)
+        return "acp socket", True, "queued %s" % ans.get("queued")
+    return "acp socket", False, ans.get("error") or "host refused"
+
+
+def acp_alive(name):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_acp_host
+    return fleet_acp_host.alive(name)
+
+
 def wake(frm, to, text, entry):
     cli = entry.get("cli")
+    if entry.get("transport") == "acp":
+        return acp_wake(frm, to, text, entry)
     if cli == "codex":
         binary = os.environ.get("FLEET_CODEX_BIN") or "codex"
         thread = entry.get("session_id") or to  # thread uuid when known, else the /rename name (both PROVEN)
@@ -602,7 +624,11 @@ def pane_gone(pane):
 
 def stopped(entry):
     """issue #131: a live (or status-less) row whose pane tmux no longer lists: fleet stop kills the pane, not the row."""
-    return bool(entry) and entry.get("status") in (None, "", "live") and pane_gone(entry.get("pane"))
+    if not entry or entry.get("status") not in (None, "", "live"):
+        return False
+    if entry.get("transport") == "acp":  # issue #291: no pane; stopped means the host's socket no longer answers
+        return bool(entry.get("name")) and not acp_alive(entry["name"])
+    return pane_gone(entry.get("pane"))
 
 
 def _tmux_out(*args):

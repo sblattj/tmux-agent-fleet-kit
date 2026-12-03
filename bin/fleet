@@ -373,9 +373,82 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 }
 
 # ---------------------------------------------------------------- launch
+# ---------------------------------------------------------------- ACP transport (issue #291)
+# acp_config and acp_start run inside cmd_launch and read its locals (bash dynamic scope): cli bin port model role dir
+# name mode resume sid text rpin rflags mcpargs mcpnames. The host is lib/fleet_acp_host.py; see its header.
+acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script's command line)
+  local argv mcp mesh= acfg='{}' amode= prompt=
+  if [ -n "${FLEET_ACP_AGENT_CMD:-}" ]; then # tests and adapter trials: the agent command as shell words
+    argv=$(python3 -c 'import json, shlex, sys; print(json.dumps(shlex.split(sys.argv[1])))' "$FLEET_ACP_AGENT_CMD")
+  else
+    argv=$(python3 "$ROOT/lib/fleet_acp_host.py" agent-argv "$cli" | jq -R . | jq -sc .) || die "--transport acp: no ACP agent for --cli $cli"
+    case $cli in # the native ACP CLIs run the binary fleet already resolved; adapters must be on PATH or set
+      opencode) argv=$(jq -c --arg b "$bin" --arg p "$port" '[$b] + .[1:] + ["--port", $p]' <<< "$argv") ;;
+      kiro) argv=$(jq -c --arg b "$bin" '[$b] + .[1:]' <<< "$argv") ;;
+      *) local a0; a0=$(jq -r '.[0]' <<< "$argv")
+         command -v "$a0" >/dev/null 2>&1 || [ "$dry" = 1 ] || die "--transport acp --cli $cli: adapter $a0 not found (set FLEET_$(printf '%s' "$cli" | tr a-z A-Z)_ACP_BIN; issues #295/#296/#300 pin it)" ;;
+    esac
+  fi
+  [ "$cli" != claude ] || mesh=$ROOT/lib/fleet_mesh.py
+  if [ -n "$mcpnames" ]; then mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" --direct "${mcpargs[@]}") || die "direct MCP: $mcp"
+  else mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh"); fi
+  # the lane's config, re-sent by the host on every start and every reopen (an agent may not keep it across a load)
+  [ -z "$model" ] || acfg=$(jq -c --arg m "$model" '. + {model: $m}' <<< "$acfg")
+  case $cli in
+    claude) amode=bypassPermissions  # the adapter starts in it; set again so a reopen can never come back asking
+            extra="$extra CLAUDE_CODE_EXECUTABLE=$(printf '%q' "$bin")" ;;
+    codex) amode=agent-full-access  # design 3: without it a reopened codex-acp lane comes back sandboxed
+           extra="$extra INITIAL_AGENT_MODE=agent-full-access CODEX_PATH=$(printf '%q' "$bin")" ;;  # #300: the adapter runs this codex
+    opencode|kiro) # the role agent, when installed, is the session's mode config option (design 3)
+      case $rflags in *"--agent fleet-$role"*) acfg=$(jq -c --arg r "fleet-$role" '. + {mode: $r}' <<< "$acfg") ;; esac ;;
+  esac
+  if [ "$resume" = 0 ]; then prompt=$text; elif [ -n "$rpin" ]; then prompt=$(cat "$rpin"); fi
+  extra="$extra FLEET_TRANSPORT=acp"
+  acpcfg=$(jq -n --argjson argv "$argv" --arg cwd "$dir" --argjson mcp "$mcp" --argjson cfg "$acfg" --arg mode "$amode" \
+    --arg sid "$([ "$resume" = 1 ] && printf '%s' "$sid")" --arg prompt "$prompt" --arg cli "$cli" --arg name "$name" \
+    --arg role "$role" '{name:$name, cli:$cli, role:$role, meta:null, argv:$argv, cwd:$cwd, mcpServers:$mcp, config:$cfg, mode:(if $mode=="" then null else $mode end),
+      sessionId:(if $sid=="" then null else $sid end), loadMethod:"session/load", prompt:(if $prompt=="" then null else $prompt end)}')
+  cmd="python3 $(printf '%q' "$ROOT/lib/fleet_acp_host.py") serve $name"
+}
+
+acp_start() { # write the script and config, start the host detached (no pane), wait for its session, write the roster
+  local adir=$STATE/acp st= hpid wpid
+  mkdir -p "$ldir" "$STATE/log" "$adir"
+  if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
+  printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
+  printf '%s\n' "$acpcfg" > "$adir/$name.config.json"
+  rm -f "$adir/$name.status.json"
+  wpid=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" spawn "$name" "$sh") || die "could not start the ACP host for $name"
+  poll 'st=$(jq -r ".state // empty" "$adir/$name.status.json" 2>/dev/null); case $st in ready|failed|stopped) true ;; *) false ;; esac' "${FLEET_ACP_START_T:-180}" || true
+  if [ "$st" != ready ]; then
+    die "the ACP host for $name did not start (state ${st:-none}); $adir/$name.host.log: $(tail -3 "$adir/$name.host.log" 2>/dev/null | tr '\n' ' ')"
+  fi
+  sid=$(jq -r '.sessionId // empty' "$adir/$name.status.json"); hpid=$(jq -r '.hostPid' "$adir/$name.status.json")
+  local at rmode=$mode rprev; at=$(now)
+  if [ "$mode" = resume ]; then rprev=$(roster_get "$name" mode); [ -z "$rprev" ] || [ "$rprev" = resume ] || rmode=$rprev; fi
+  roster_merge "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" \
+    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
+    --argjson pid "$hpid" --argjson wpid "$wpid" --arg at "$at" --arg rs "$resume" --arg msrc "$modelsrc" --arg gfile "$gpath" \
+    '{name:$name,cli:$cli,mode:$mode,role:$role,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end)} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $gfile=="" then {} else {goalFile:$gfile} end)')"
+  if [ -n "$itemsjson" ]; then
+    roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
+    python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2
+  fi
+  flog "$name launched cli=$cli mode=$mode transport=acp host=$hpid session=$sid"
+  local envj='{}' i
+  for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
+  jq -n --arg name "$name" --arg mode "$mode" --arg cli "$cli" --arg sid "$sid" --arg script "$sh" --arg at "$at" \
+    --argjson env "$envj" --arg ctag "$costtag" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
+    '{name:$name,cli:$cli,mode:$mode,pane:null,transport:"acp",sessionId:$sid,script:$script,at:$at,env:$env,
+      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end)' > "$ldir/$name.launch.json"
+  # ACP proofs (goal armed, session on disk) are issue #299's; the host's ready state is this launch's proof
+  printf 'OK %s cli=%s mode=%s pane=none transport=acp session=%s goal=%s\n' "$name" "$cli" "$mode" "${sid:-pending}" \
+    "$([ "$mode" = goal ] && echo unverified || echo n/a)"
+}
+
 cmd_launch() {
   local cli=claude model= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 bundlereason= bundleset=0 rpin=
+  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 bundlereason= bundleset=0 rpin= transport=
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
@@ -397,6 +470,7 @@ cmd_launch() {
       --no-proof) noproof=1; shift ;;
       --no-desks) nodesks=1; shift ;;
       --resume-prompt) [ $# -ge 2 ] || usage; rpin=$2; shift 2 ;;  # issue #246
+      --transport) [ $# -ge 2 ] || usage; transport=$2; shift 2 ;;  # issue #291
       --yes) yes=1; shift ;;
       -h|--help) usage ;;
       -*) die "unknown flag $1" ;;
@@ -423,6 +497,16 @@ cmd_launch() {
   printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]+$' || die "name must match [A-Za-z0-9._-]+: $name"
   case $cli in claude|codex|opencode|kiro|agy) ;; *) die "unknown --cli $cli (claude|codex|opencode|kiro|agy)" ;; esac
   need jq
+  # issue #291: --transport tmux (default) runs the CLI in a pane; acp runs it under lib/fleet_acp_host.py with no pane.
+  # A resume with no --transport keeps the row's own (fleet reopen passes it anyway).
+  if [ -z "$transport" ] && [ "$mode" = resume ]; then transport=$(roster_get "$name" transport); fi
+  transport=${transport:-tmux}
+  case $transport in tmux|acp) ;; *) die "unknown --transport $transport (tmux|acp)" ;; esac
+  if [ "$transport" = acp ]; then
+    [ "$cli" != agy ] || die "--transport acp: agy has no ACP agent yet (issue #301); use --transport tmux"
+    [ "$mode" != desk ] || die "--transport acp: desks stay on tmux"
+    [ -z "$split$splitdir$size" ] || die "--transport acp has no pane: --split/--of/--size do not apply"
+  fi
   role_guard launch
   if [ -z "$role" ]; then if [ "$mode" = desk ]; then role=decide; else role=worker; fi; fi
   case $role in
@@ -431,6 +515,7 @@ cmd_launch() {
     listener) die "role listener is renamed watch (--role watch)" ;;
   esac
   case $role in route|decide|watch|learn|auth|browse|listen|outbox|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|listen|outbox|worker|probe)" ;; esac
+  [ "$role" != probe ] || [ "$transport" != acp ] || die "--transport acp: role probe stays on tmux (its tool allowlist is not proven under ACP, issue #301)"
   if [ "$role" = probe ]; then # fail closed: a probe lane must drop Bash and writes (docs/design/four-desks.md 2.5)
     local why
     why=$(python3 "$ROOT/lib/fleet_probe.py" can-host "$cli" 2>&1) || die "role probe refused on --cli $cli: ${why#NO }"
@@ -647,6 +732,7 @@ cmd_launch() {
     local oldpane
     oldpane=$(roster_get "$name" pane)
     if pane_alive "$oldpane"; then die "a lane named $name is already live (pane $oldpane); fleet stop $name first, or pick another name"; fi
+    if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$name"; then die "a lane named $name is already live (ACP host, $STATE/acp/$name.sock); fleet stop $name first, or pick another name"; fi
     if [ "$cli" = claude ] && [ "$noproof" = 0 ]; then
       local lp
       lp=$(name_argv_pid "$name")  # issue #167: only a process of this fleet (its FLEET_STATE) holds the name
@@ -832,6 +918,9 @@ agy_type &"
     fi
   fi
 
+  local acpcfg=
+  [ "$transport" != acp ] || acp_config
+
   local userexp= i
   # issue #71: no lane but AUTH opens the human's browser for a sign-in; the guard (BROWSER and GH_BROWSER, since gh
   # reads GH_BROWSER first) logs a breach row and tells AUTH instead. FLEET_BROWSER_GUARD=0 turns it off; an explicit
@@ -926,8 +1015,10 @@ EOF
     tmcmd="$tmprefix new-window -d -P -F '#{pane_id}' -t =$SESSION:<first free index from $LANE_MIN_INDEX> -n $name -c $q_dir bash $q_sh"
   fi
 
+  [ "$transport" != acp ] || tmcmd="(no pane) fleet_acp_host.py spawn $name $q_sh: bash runs it detached, the ACP host serves $STATE/acp/$name.sock"
   if [ "$dry" = 1 ]; then
     printf '## script %s\n%s\n' "$sh" "$body"
+    [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" "$acpcfg"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
     [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$(cat "$rpin")"
     if [ "$cli" = agy ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir"; fi
@@ -935,6 +1026,7 @@ EOF
     return 0
   fi
 
+  if [ "$transport" = acp ]; then acp_start; return; fi
   need tmux
   mkdir -p "$ldir" "$STATE/log"
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
@@ -1492,7 +1584,10 @@ cmd_ls() {
   sides=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_side.py" roster 2>/dev/null || true)
   for n in $names; do
     pane=$(roster_get "$n" pane)
-    if pane_alive "$pane"; then alive=alive; else alive=dead; fi
+    if [ "$(roster_get "$n" transport)" = acp ]; then  # issue #291: no pane; alive means its host answers
+      pane=acp
+      if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$n"; then alive=alive; else alive=dead; fi
+    elif pane_alive "$pane"; then alive=alive; else alive=dead; fi
     mesh=$(printf '%s\n' "$meshes" | awk -v n="$n" '$1 == n {print $2; exit}')
     itag=$(printf '%s\n' "$itags" | awk -F '\t' -v n="$n" '$1 == n {print $2; exit}')
     printf '%s cli=%s mode=%s pane=%s %s mesh=%s session=%s%s\n' "$n" "$(roster_get "$n" cli)" "$(roster_get "$n" mode)" \
@@ -1578,6 +1673,7 @@ cmd_stop() {
   done
   [ -n "$name" ] || usage
   role_guard stop
+  if [ "$(roster_get "$name" transport)" = acp ]; then acp_stop "$name" "$keep"; return; fi
   pane=$(roster_get "$name" pane)
   [ -n "$pane" ] || die "no lane named $name in the roster"
   pane_alive "$pane" || die "lane $name has no live pane ($pane)"
@@ -1594,6 +1690,22 @@ cmd_stop() {
   flog "$name stopped pane=$pane${left:+ leftover=$left}"
   echo "OK stopped $name pane=$pane${left:+ (ended leftover pid $left)}"
   # issue #84: a stopped lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the stop
+  python3 "$ROOT/lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
+}
+
+acp_stop() { # issue #291: name [--keep-sides] -> the host's stop verb (cancel, close stdin, end the agent's process
+  # group), then every process of the lane's tree that is still the same command line is reaped as for a pane
+  local name=$1 keep=${2:-} wpid hpid procs left= ans
+  hpid=$(roster_get "$name" pid); wpid=$(roster_get "$name" wrapperPid)
+  FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$name" || die "lane $name has no live ACP host ($STATE/acp/$name.sock)"
+  python3 "$ROOT/lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
+  procs=$(stop_procs "${wpid:-$hpid}" "$hpid")
+  ans=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" ctl "$name" stop 2>&1 || true)
+  case $ans in *'"ok": true'*) ;; *) echo "WARN $name: the host did not take stop ($ans); ending its processes" >&2 ;; esac
+  # the host waits FLEET_ACP_STOP_WAIT (5 s) for the agent, then TERM and KILL its group: give it that long and more
+  FLEET_STOP_WAIT=$(( ${FLEET_ACP_STOP_WAIT:-5} + ${FLEET_STOP_WAIT:-5} )) left=$(reap_procs "$procs" || true)
+  flog "$name stopped transport=acp host=$hpid${left:+ leftover=$left}"
+  echo "OK stopped $name transport=acp host=$hpid${left:+ (ended leftover pid $left)}"
   python3 "$ROOT/lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
 }
 
@@ -1692,6 +1804,9 @@ case $sub in
   layout) cmd_layout ;;
   status-label) cmd_status_label "$@" ;;
   stop) cmd_stop "$@" ;;
+  acp) [ $# -ge 2 ] || die "usage: fleet acp NAME prompt [--now] TEXT|cancel|stop|status|subscribe"  # issue #291
+    case $2 in stop|cancel|prompt) role_guard "acp $2" ;; esac
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_host.py" ctl "$@" ;;
   decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ll|ask|find|report|refresh|refresh-call|desk
   doctor) exec python3 "$ROOT/lib/fleet_doctor.py" "$@" ;;  # fleet doctor install [--json] (issue #83), read-only
   skills) exec python3 "$ROOT/lib/fleet_skill_local.py" "$@" ;;  # fleet skills local|path <name> (issue #82), read-only

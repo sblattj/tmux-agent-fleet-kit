@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# fleet-acp-host NAME: the ACP lane host (issue #291). Reads $FLEET_STATE/acp/NAME.config.json, spawns the agent,
+# runs initialize then session/new (or session/load), re-sends the lane's config, and serves $FLEET_STATE/acp/NAME.sock.
+# fleet launch --transport acp starts it for you; see lib/fleet_acp_host.py for the socket verbs and files.
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+[ $# -eq 1 ] || { echo "usage: fleet-acp-host NAME" >&2; exit 2; }
+exec python3 "$HERE/../lib/fleet_acp_host.py" serve "$1"

@@ -722,14 +722,28 @@ def idle_park_label(role):
     return "idle-parked"
 
 
+def acp_alive(name):
+    """issue #291: an ACP lane has no pane; it is alive while its host answers on $FLEET_STATE/acp/NAME.sock."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return False
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_acp_host
+        return fleet_acp_host.alive(name)
+    except Exception:
+        return False
+
+
 def facts(name, e, act):
     pane = e.get("pane") or ""
-    alive = pane in act
+    alive = acp_alive(name) if e.get("transport") == "acp" else pane in act
     status = e.get("status") or "live"
     role = e.get("role") or "worker"
     gs, since = goal_state(e)
     last = to_epoch(e.get("lastActive"))
-    if alive:
+    if alive and pane in act:
         last = max(last, act[pane])
     if e.get("cli") == "claude":
         last = max(last, claude_busy(e.get("session_id")))
@@ -1459,7 +1473,7 @@ def cmd_restoreplan(args):
         pane = e.get("pane") or ""
         role = e.get("role") or "worker"
         status = e.get("status") or "live"
-        alive = pane in act
+        alive = acp_alive(name) if e.get("transport") == "acp" else pane in act  # issue #291
         # a pane id alone can lie (a restarted tmux server hands out %0, %1 ... again), but parking or relaunching
         # over a live pane would kill it, so a live pane whose recorded CLI pid is gone is only reported
         suspect = alive and bool(e.get("pid")) and not pid_alive(e.get("pid"))
@@ -1597,6 +1611,14 @@ cmd_park() {
   fi
   # side runs follow the parent (issue #18); a failure here warns and never blocks the park
   python3 "$HERE/../lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
+  if [ "$(roster_get "$name" transport)" = acp ]; then  # issue #291: no pane (and no /compact to type); the host ends it
+    if FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name"; then
+      FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" ctl "$name" stop >/dev/null 2>&1 || true
+      poll '! FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name"' "$PARK_WAIT" || true
+      FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name" && die "could not end the ACP host of $name"
+      [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || { sleep "${FLEET_ACP_STOP_WAIT:-5}"; kill "$pid" 2>/dev/null || true; }
+    fi
+  fi
   if pane_alive "$pane"; then
     panepid=$(tm display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)
     if [ -n "$pid" ] && [ "$pid" != "$panepid" ]; then clipid=$pid; fi
@@ -1755,6 +1777,9 @@ cmd_reopen() {
     parked|done) ;;
     live)
       pane_alive "$(roster_get "$name" pane)" && die "lane $name is live (its pane is alive), only parked, done or stopped lanes reopen"
+      if [ "$(roster_get "$name" transport)" = acp ] && FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name"; then
+        die "lane $name is live (its ACP host answers), only parked, done or stopped lanes reopen"
+      fi
       flog "$name reopen of a stopped lane (status live, pane gone)" ;;
     *) die "lane $name is $status, only parked, done or stopped lanes reopen" ;;
   esac
@@ -1787,6 +1812,8 @@ cmd_reopen() {
   [ -z "$model" ] || set -- "$@" --model "$model"   # an explicit --model lane keeps it (fleet launch resolves the rest)
   set -- "$@" --role "$role" --dir "$dir"
   [ -z "$noproof" ] || set -- "$@" --no-proof
+  # issue #291: an ACP lane reopens on ACP (its host re-sends the whole config and loads the session again)
+  [ "$(roster_get "$name" transport)" != acp ] || set -- "$@" --transport acp
   # Keep the lane's tool set: a lane launched before the worker tool block has no blockedTools
   # in the roster and had every tool, so it keeps all of them.
   if [ "$(jq -r --arg n "$name" '.[$n] | has("blockedTools")' "$ROSTER" 2>/dev/null)" = true ]; then

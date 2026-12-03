@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Stub ACP agent for the kit's tests (issue #291). JSON-RPC over stdio, one message per line.
+
+Sessions persist in $STUB_ACP_STORE (default ./.stub-acp)/<sid>.json, so a new process can session/load one.
+Prompt texts it understands (anything else answers "ECHO: <text>"):
+  reply X          answers X
+  remember N       stores N as the session's nonce, answers "OK remembered"
+  recall           answers "NONCE <n>" from the session store (or "NONCE none")
+  sleep S          a turn that lasts S seconds; session/cancel ends it with stopReason cancelled
+  perm             asks session/request_permission (allow_once, allow_always, reject_once) and answers the outcome
+Like an adapter that runs the real CLI below it, it starts a child (sleep) in its own process group and writes
+"<own pid> <child pid>" to $STUB_ACP_STORE/pids.<own pid>, so a test can prove stop leaves no agent processes.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+STORE = os.environ.get("STUB_ACP_STORE") or os.path.join(os.getcwd(), ".stub-acp")
+os.makedirs(STORE, exist_ok=True)
+child = subprocess.Popen(["sleep", "100000"])
+with open(os.path.join(STORE, "pids.%d" % os.getpid()), "w") as f:
+    f.write("%d %d\n" % (os.getpid(), child.pid))
+
+out_lock = threading.Lock()
+nid = [1000]
+pending = {}
+cancelled = {}
+
+
+def send(m):
+    with out_lock:
+        sys.stdout.write(json.dumps(m) + "\n")
+        sys.stdout.flush()
+
+
+def say(sid, text):
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk",
+                                                  "content": {"type": "text", "text": text}}}})
+
+
+def load(sid):
+    p = os.path.join(STORE, sid + ".json")
+    if not os.path.exists(p):
+        return None
+    with open(p) as f:
+        return json.load(f)
+
+
+def save(sid, s):
+    with open(os.path.join(STORE, sid + ".json"), "w") as f:
+        json.dump(s, f)
+
+
+def ask(method, params):
+    nid[0] += 1
+    ev = threading.Event()
+    pending[nid[0]] = [ev, None]
+    i = nid[0]
+    send({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+    ev.wait(30)
+    return pending.pop(i)[1]
+
+
+def prompt(mid, p):
+    sid = p["sessionId"]
+    s = load(sid) or {"history": [], "config": {}}
+    text = "".join(b.get("text", "") for b in p.get("prompt", []) if b.get("type") == "text")
+    s["history"].append(text)
+    if text.startswith("[fleet message from ") and "] " in text:  # a mesh wake: the command follows the prefix
+        text = text.split("] ", 1)[1]
+    words = text.split()
+    stop = "end_turn"
+    if words[:1] == ["reply"]:
+        out = " ".join(words[1:])
+    elif words[:1] == ["remember"] and len(words) > 1:
+        s["nonce"] = words[1]
+        out = "OK remembered"
+    elif words[:1] == ["recall"]:
+        out = "NONCE %s" % s.get("nonce", "none")
+    elif words[:1] == ["sleep"] and len(words) > 1:
+        cancelled[sid] = False
+        end = time.time() + float(words[1])
+        while time.time() < end and not cancelled.get(sid):
+            time.sleep(0.05)
+        stop = "cancelled" if cancelled.get(sid) else "end_turn"
+        out = "SLEPT %s" % stop
+    elif words[:1] == ["perm"]:
+        r = ask("session/request_permission", {"sessionId": sid, "toolCall": {"toolCallId": "t1", "title": "rm -rf x", "kind": "execute"},
+                                               "options": [{"optionId": "a1", "name": "Allow", "kind": "allow_once"},
+                                                           {"optionId": "a2", "name": "Always", "kind": "allow_always"},
+                                                           {"optionId": "r1", "name": "Reject", "kind": "reject_once"}]})
+        out = "PERM %s" % json.dumps((r or {}).get("result"))
+    else:
+        out = "ECHO: %s" % text
+    save(sid, s)
+    say(sid, out)
+    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": stop}})
+
+
+def handle(m):
+    meth, p, mid = m.get("method"), m.get("params") or {}, m.get("id")
+    if mid is not None and meth is None:  # an answer to our request
+        if mid in pending:
+            pending[mid][1] = m
+            pending[mid][0].set()
+        return
+    if meth == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True},
+                                                      "agentInfo": {"name": "stub-acp", "version": "0"}}})
+    elif meth == "session/new":
+        sid = str(uuid.uuid4())  # a uuid, as claude resume requires
+        save(sid, {"history": [], "config": {}, "cwd": p.get("cwd"), "mcp": p.get("mcpServers")})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid,
+                                                      "modes": {"currentModeId": "default", "availableModes": [
+                                                          {"id": "default", "name": "Default"}, {"id": "yolo", "name": "Yolo"}]}}})
+    elif meth in ("session/load", "session/resume"):
+        s = load(p.get("sessionId", ""))
+        if s is None:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "no such session"}})
+            return
+        for h in s["history"]:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p["sessionId"], "update": {
+                "sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": h}}}})
+        s.setdefault("loads", 0)
+        s["loads"] += 1
+        save(p["sessionId"], s)
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif meth == "session/set_config_option":
+        s = load(p["sessionId"]) or {"history": [], "config": {}}
+        if p.get("configId") == "bad":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown config"}})
+            return
+        s["config"][p["configId"]] = p["value"]
+        s.setdefault("setLog", []).append([p["configId"], p["value"]])
+        save(p["sessionId"], s)
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif meth == "session/set_mode":
+        s = load(p["sessionId"]) or {"history": [], "config": {}}
+        s["mode"] = p["modeId"]
+        s.setdefault("setLog", []).append(["mode", p["modeId"]])
+        save(p["sessionId"], s)
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif meth == "session/prompt":
+        threading.Thread(target=prompt, args=(mid, p), daemon=True).start()
+    elif meth == "session/cancel":
+        cancelled[p.get("sessionId")] = True
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unknown method %s" % meth}})
+
+
+for line in sys.stdin:
+    line = line.strip()
+    if line:
+        try:
+            handle(json.loads(line))
+        except Exception as e:  # noqa: BLE001
+            sys.stderr.write("stub-acp: %s\n" % e)
+# stdin closed: a well-behaved agent exits, and the child goes with it only if we end it (a test of the host's reap
+# sets STUB_ACP_LEAVE_CHILD=1 to leave it, as an adapter that dies uncleanly would)
+if os.environ.get("STUB_ACP_LEAVE_CHILD") != "1":
+    child.terminate()
+sys.exit(0)

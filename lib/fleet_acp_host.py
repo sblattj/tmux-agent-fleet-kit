@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""fleet_acp_host: the ACP lane host (issue #291). One long-lived client per lane owns the agent's stdio; every other
+writer (fleet send, the mesh wake, fleet stop, a human) goes through the lane's control socket.
+
+    fleet_acp_host.py serve NAME            run the host for lane NAME (fleet launch --transport acp starts it detached)
+    fleet_acp_host.py ctl NAME VERB [ARGS]  one request to a running host, its JSON answer on stdout
+    fleet_acp_host.py alive NAME            exit 0 when NAME's host answers status, else 1
+    fleet_acp_host.py agent-argv CLI        the default ACP agent command for a CLI, one argv item per line
+
+Files, all under $FLEET_STATE/acp/:
+  NAME.config.json   written by fleet launch: argv, cwd, env, unset, mcpServers, meta (sent as _meta), mode,
+                     config {configId: value},
+                     sessionId (set: session/load it, else session/new), loadMethod, prompt (first prompt or null)
+  NAME.sock          the control socket (a symlink to a short /tmp path when the real path is too long for AF_UNIX)
+  NAME.frames.jsonl  every JSON-RPC frame both ways: {"t", "dir": ">"|"<"|"<raw", "msg"}
+  NAME.perm.jsonl    every session/request_permission and the answer the host gave
+  NAME.status.json   hostPid, agentPid, sessionId, state, turn, queue, lastStop, startedAt, configErrors
+  NAME.host.log      the host's own lines; NAME.stderr the agent's stderr
+  <sid>.writer       the one-writer lock (design 2.4): flock held by the host for as long as it owns the session
+
+Socket protocol: one request line per connection, JSON ({"verb": "prompt", "text": "...", "now": true}) or plain
+words ("prompt --now reply PONG", "status"). The answer is one JSON line; subscribe instead keeps the connection and
+streams every frame record (same shape as the frame log) until the client hangs up or the host stops.
+  prompt TEXT [--now]   queue TEXT as a session/prompt; it is sent when the current turn ends. --now cancels the
+                        running turn first and puts TEXT at the head of the queue
+  cancel                session/cancel for the running turn (the queue stays)
+  stop                  cancel, close the agent's stdin, wait FLEET_ACP_STOP_WAIT s (5), then TERM and KILL its
+                        process group; the host removes its socket and exits
+  status                the status record
+  subscribe             stream frames
+
+Permission requests get allow_once (never allow_always, design 2.2) and a perm.jsonl row; issue #292 owns the
+per-role policy and replaces answer_permission(). Every other agent-to-client request is refused (-32601): the host
+declares no fs or terminal capability.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import queue
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+
+def acp_dir():
+    """$FLEET_STATE/acp, read at each call (the mesh imports this module and may run with its own env)."""
+    s = os.environ.get("FLEET_STATE")
+    if not s:
+        s = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"),
+                         "fleet")
+    return os.path.join(s, "acp")
+
+PROTOCOL_VERSION = 1
+
+
+def now():
+    return round(time.time(), 3)
+
+
+def paths(name):
+    b = os.path.join(acp_dir(), name)
+    return {"config": b + ".config.json", "sock": b + ".sock", "frames": b + ".frames.jsonl",
+            "perm": b + ".perm.jsonl", "status": b + ".status.json", "log": b + ".host.log", "stderr": b + ".stderr"}
+
+
+def short_sock(path):
+    """AF_UNIX paths stop at 104 bytes on macOS (108 on Linux): a long one binds under the temp dir instead."""
+    if len(path.encode()) < 100:
+        return path
+    h = hashlib.sha1(path.encode()).hexdigest()[:16]
+    return os.path.join("/tmp", "fleet-acp-%s.sock" % h)
+
+
+def default_argv(cli):
+    """The ACP agent command per CLI. The per-CLI issues (#293 opencode, #294 kiro, #295 codex, #296 claude) own each
+    CLI's danger settings and extend this; the env override FLEET_ACP_AGENT_CMD (shell words) wins for every CLI."""
+    def binof(c, var):
+        return os.environ.get(var) or c
+    if cli == "opencode":
+        return [binof("opencode", "FLEET_OPENCODE_BIN"), "acp"]
+    if cli == "kiro":
+        return [binof("kiro-cli", "FLEET_KIRO_BIN"), "acp", "--agent-engine", "v3"]
+    if cli in ("codex", "claude"):  # the env override, then the adapter pinned by #300 when installed, then PATH
+        var, name = ("FLEET_CODEX_ACP_BIN", "codex-acp") if cli == "codex" else ("FLEET_CLAUDE_ACP_BIN", "claude-agent-acp")
+        return [os.environ.get(var) or pinned_adapter(cli) or name]
+    return None
+
+
+def pinned_adapter(cli):
+    """lib/fleet_acp_adapters.adapter_bin(cli) (issue #300) when that module exists and the pinned bin is installed."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import fleet_acp_adapters
+        b = fleet_acp_adapters.adapter_bin(cli)
+        return b if b and os.access(b, os.X_OK) else None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- client side
+
+def request(name, req, timeout=30.0):
+    """Send one request to NAME's host and return its parsed answer (raises OSError when no host listens)."""
+    p = paths(name)["sock"]
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(os.path.realpath(p) if os.path.islink(p) else p)
+        s.sendall((json.dumps(req) + "\n").encode())
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    finally:
+        s.close()
+    if not buf.strip():
+        raise OSError("no answer from the %s host" % name)
+    return json.loads(buf.decode())
+
+
+def alive(name, timeout=3.0):
+    try:
+        return bool(request(name, {"verb": "status"}, timeout).get("ok"))
+    except (OSError, ValueError):
+        return False
+
+
+def parse_words(line):
+    """'prompt --now some text' -> {"verb": "prompt", "now": True, "text": "some text"}."""
+    line = line.strip()
+    verb, _, rest = line.partition(" ")
+    req = {"verb": verb}
+    if verb == "prompt":
+        rest = rest.lstrip()
+        if rest == "--now" or rest.startswith("--now "):
+            req["now"] = True
+            rest = rest[5:].lstrip()
+        req["text"] = rest
+    return req
+
+
+# ---------------------------------------------------------------- host side
+
+class Host:
+    def __init__(self, name):
+        self.name = name
+        self.p = paths(name)
+        with open(self.p["config"]) as f:
+            self.cfg = json.load(f)
+        self.lock = threading.RLock()
+        self.nid = 0
+        self.pending = {}
+        self.subs = []
+        self.queue = []  # prompt texts waiting for the turn to end
+        self.qcond = threading.Condition(self.lock)
+        self.turn = None  # {"id", "text", "since"} while a session/prompt is out
+        self.sid = None
+        self.state = "starting"
+        self.last_stop = None
+        self.prompts = 0
+        self.config_errors = []
+        self.stopping = False
+        self.agent = None
+        self.writer_fd = None
+        self.started = now()
+        self.framef = open(self.p["frames"], "a")
+        self.logf = open(self.p["log"], "a")
+
+    # ------------------------------------------------------------ logs and status
+    def log(self, msg):
+        self.logf.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
+        self.logf.flush()
+
+    def frame(self, d, m):
+        rec = {"t": now(), "dir": d, "msg": m}
+        line = json.dumps(rec)
+        with self.lock:
+            self.framef.write(line + "\n")
+            self.framef.flush()
+            dead = []
+            for s in self.subs:
+                try:
+                    s.sendall((line + "\n").encode())
+                except OSError:
+                    dead.append(s)
+            for s in dead:
+                self.subs.remove(s)
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def status(self):
+        with self.lock:
+            return {"ok": True, "name": self.name, "hostPid": os.getpid(),
+                    "agentPid": self.agent.pid if self.agent else None, "sessionId": self.sid, "state": self.state,
+                    "turn": "busy" if self.turn else "idle", "turnSince": (self.turn or {}).get("since"),
+                    "queue": len(self.queue), "prompts": self.prompts, "lastStop": self.last_stop,
+                    "mode": self.cfg.get("mode"), "config": self.cfg.get("config") or {},
+                    "configErrors": self.config_errors, "startedAt": self.started}
+
+    def write_status(self):
+        with self.lock:  # one writer at a time: the socket threads and the prompter all update it
+            st = self.status()
+            tmp = "%s.%d.tmp" % (self.p["status"], threading.get_ident())
+            try:
+                with open(tmp, "w") as f:
+                    json.dump(st, f)
+                os.replace(tmp, self.p["status"])
+            except OSError as e:
+                self.log("status not written: %s" % e)
+
+    # ------------------------------------------------------------ JSON-RPC to the agent
+    def send(self, m):
+        self.frame(">", m)
+        with self.lock:
+            if not self.agent or self.agent.stdin.closed:
+                raise OSError("agent stdin closed")
+            self.agent.stdin.write(json.dumps(m) + "\n")
+            self.agent.stdin.flush()
+
+    def call(self, method, params, timeout=120.0):
+        with self.lock:
+            self.nid += 1
+            i = self.nid
+            q = queue.Queue()
+            self.pending[i] = q
+        self.send({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+        try:
+            return q.get(timeout=timeout) if timeout else q.get()
+        except queue.Empty:
+            with self.lock:
+                self.pending.pop(i, None)
+            return {"error": {"code": -32000, "message": "timeout after %ss" % timeout}}
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def answer_permission(self, params):
+        """allow_once by kind, never allow_always (design 2.2); issue #292 replaces this with the per-role policy."""
+        opts = params.get("options") or []
+        pick = next((o for o in opts if o.get("kind") == "allow_once"), None)
+        if pick:
+            return {"outcome": {"outcome": "selected", "optionId": pick["optionId"]}}
+        return {"outcome": {"outcome": "cancelled"}}
+
+    def on_request(self, m):
+        meth, prm = m.get("method"), m.get("params") or {}
+        if meth == "session/request_permission":
+            res = self.answer_permission(prm)
+            with open(self.p["perm"], "a") as f:
+                f.write(json.dumps({"t": now(), "sessionId": prm.get("sessionId"),
+                                    "tool": (prm.get("toolCall") or {}).get("title"),
+                                    "kind": (prm.get("toolCall") or {}).get("kind"),
+                                    "options": [[o.get("optionId"), o.get("kind")] for o in prm.get("options") or []],
+                                    "answer": res}) + "\n")
+            self.send({"jsonrpc": "2.0", "id": m["id"], "result": res})
+        else:
+            self.send({"jsonrpc": "2.0", "id": m["id"],
+                       "error": {"code": -32601, "message": "%s: not supported by the fleet ACP host" % meth}})
+
+    def reader(self):
+        for line in self.agent.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                m = json.loads(line)
+            except ValueError:
+                self.frame("<raw", line)
+                continue
+            self.frame("<", m)
+            if not isinstance(m, dict):
+                continue
+            if "id" in m and "method" in m:
+                try:
+                    self.on_request(m)
+                except OSError:
+                    pass
+            elif "id" in m:
+                with self.lock:
+                    q = self.pending.pop(m["id"], None)
+                if q:
+                    q.put(m)
+        # the agent's stdout closed: it exited (or is about to)
+        with self.lock:
+            for q in self.pending.values():
+                q.put({"error": {"code": -32001, "message": "agent exited"}})
+            self.pending.clear()
+            self.qcond.notify_all()
+        if not self.stopping:
+            rc = self.agent.wait()
+            self.log("agent exited rc=%s" % rc)
+            self.shutdown("agent exited rc=%s" % rc)
+
+    # ------------------------------------------------------------ the session
+    def acquire_writer(self, sid):
+        """design 2.4: one writer per session. A held lock means another host (or a headed TUI) owns it."""
+        safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in sid)
+        fd = os.open(os.path.join(acp_dir(), safe + ".writer"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        os.ftruncate(fd, 0)
+        os.write(fd, ("%d %s\n" % (os.getpid(), self.name)).encode())
+        self.writer_fd = fd
+        return True
+
+    def start_session(self):
+        r = self.call("initialize", {"protocolVersion": PROTOCOL_VERSION,
+                                     "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False},
+                                                            "terminal": False},
+                                     "clientInfo": {"name": "fleet-acp-host", "version": "1"}}, 120)
+        if "error" in r:
+            raise RuntimeError("initialize failed: %s" % json.dumps(r["error"]))
+        cwd, mcp = self.cfg.get("cwd") or os.getcwd(), self.cfg.get("mcpServers") or []
+        meta = self.cfg.get("meta")  # sent as _meta on session/new and every load: claude's options ride here (#296/#301)
+        load = self.cfg.get("sessionId")
+        if load:
+            if not self.acquire_writer(load):
+                raise RuntimeError("session %s has another writer (lock %s.writer)" % (load, load))
+            meth = self.cfg.get("loadMethod") or "session/load"
+            params = {"sessionId": load, "cwd": cwd, "mcpServers": mcp}
+            if meta:
+                params["_meta"] = meta
+            # codex answers thread_active_writer for up to ~2 min after a headed TUI on the same thread quits:
+            # retry that one error with backoff, bounded by FLEET_ACP_LOAD_RETRY_T seconds
+            until, wait = time.time() + float(os.environ.get("FLEET_ACP_LOAD_RETRY_T", "180")), 2.0
+            while True:
+                r = self.call(meth, params, 300)
+                busy = "error" in r and "active_writer" in json.dumps(r["error"])
+                if not busy or time.time() + wait > until:
+                    break
+                self.log("%s %s: the session has another writer, retrying in %ds" % (meth, load, wait))
+                time.sleep(wait)
+                wait = min(wait * 2, 30.0)
+            if "error" in r:
+                raise RuntimeError("%s %s failed: %s" % (meth, load, json.dumps(r["error"])))
+            self.sid = load
+        else:
+            params = {"cwd": cwd, "mcpServers": mcp}
+            if meta:
+                params["_meta"] = meta
+            r = self.call("session/new", params, 300)
+            sid = (r.get("result") or {}).get("sessionId")
+            if not sid:
+                raise RuntimeError("session/new gave no sessionId: %s" % json.dumps(r)[:400])
+            if not self.acquire_writer(sid):
+                raise RuntimeError("session %s has another writer" % sid)
+            self.sid = sid
+        # the lane's config goes out again on every start and reopen: an agent may not persist it across a load
+        for k, v in (self.cfg.get("config") or {}).items():
+            r = self.call("session/set_config_option", {"sessionId": self.sid, "configId": k, "value": v}, 60)
+            if "error" in r:
+                self.config_errors.append({"configId": k, "value": v, "error": r["error"]})
+        if self.cfg.get("mode"):
+            r = self.call("session/set_mode", {"sessionId": self.sid, "modeId": self.cfg["mode"]}, 60)
+            if "error" in r:
+                self.config_errors.append({"mode": self.cfg["mode"], "error": r["error"]})
+        for e in self.config_errors:
+            self.log("config not applied: %s" % json.dumps(e))
+
+    # ------------------------------------------------------------ the prompt queue
+    def enqueue(self, text, now_=False):
+        with self.lock:
+            if self.stopping:
+                return False
+            if now_:
+                self.queue.insert(0, text)
+                if self.turn:
+                    try:
+                        self.notify("session/cancel", {"sessionId": self.sid})
+                    except OSError:
+                        pass
+            else:
+                self.queue.append(text)
+            self.qcond.notify_all()
+            n = len(self.queue)
+        self.write_status()
+        return n
+
+    def prompter(self):
+        while True:
+            with self.lock:
+                while not self.stopping and (not self.queue or self.state != "ready"):
+                    self.qcond.wait(1.0)
+                if self.stopping:
+                    return
+                text = self.queue.pop(0)
+                self.turn = {"text": text[:200], "since": now()}
+                self.prompts += 1
+            self.write_status()
+            r = self.call("session/prompt", {"sessionId": self.sid, "prompt": [{"type": "text", "text": text}]},
+                          timeout=None)
+            with self.lock:
+                self.turn = None
+                self.last_stop = (r.get("result") or {}).get("stopReason") or ("error: %s" % json.dumps(r.get("error")))
+            self.write_status()
+
+    # ------------------------------------------------------------ the control socket
+    def handle(self, conn):
+        try:
+            conn.settimeout(10)
+            buf = b""
+            while b"\n" not in buf:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            line = buf.split(b"\n", 1)[0].decode(errors="replace").strip()
+            if not line:
+                return conn.close()
+            req = json.loads(line) if line.startswith("{") else parse_words(line)
+            verb = req.get("verb")
+            if verb == "subscribe":
+                conn.settimeout(None)
+                conn.sendall((json.dumps({"ok": True, "subscribed": self.name}) + "\n").encode())
+                with self.lock:
+                    self.subs.append(conn)
+                return  # stays open; frame() writes to it
+            if verb == "prompt":
+                text = req.get("text") or ""
+                if not text.strip():
+                    ans = {"ok": False, "error": "prompt needs text"}
+                else:
+                    n = self.enqueue(text, bool(req.get("now")))
+                    ans = {"ok": n is not False, "queued": n, "sessionId": self.sid} if n is not False else \
+                        {"ok": False, "error": "host is stopping"}
+            elif verb == "cancel":
+                with self.lock:
+                    busy = bool(self.turn)
+                if busy:
+                    self.notify("session/cancel", {"sessionId": self.sid})
+                ans = {"ok": True, "cancelled": busy}
+            elif verb == "status":
+                ans = self.status()
+            elif verb == "stop":
+                conn.sendall((json.dumps({"ok": True, "stopping": self.name, "agentPid": self.agent.pid}) + "\n").encode())
+                conn.close()
+                self.shutdown("stop verb")
+                return
+            else:
+                ans = {"ok": False, "error": "unknown verb %r (prompt, cancel, stop, status, subscribe)" % verb}
+            conn.sendall((json.dumps(ans) + "\n").encode())
+        except Exception as e:  # noqa: BLE001 - one bad client never takes the host down
+            try:
+                conn.sendall((json.dumps({"ok": False, "error": str(e)}) + "\n").encode())
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def serve_socket(self):
+        while not self.stopping:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+
+    def bind(self):
+        p = self.p["sock"]
+        real = short_sock(p)
+        for f in {p, real}:
+            if os.path.lexists(f):
+                os.unlink(f)
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(real)
+        os.chmod(real, 0o600)
+        if real != p:
+            os.symlink(real, p)
+        self.srv.listen(16)
+        self.real_sock = real
+
+    # ------------------------------------------------------------ stop
+    def kill_agent(self):
+        a = self.agent
+        if not a:
+            return
+        try:
+            if a.stdin and not a.stdin.closed:
+                a.stdin.close()
+        except OSError:
+            pass
+        wait = float(os.environ.get("FLEET_ACP_STOP_WAIT", "5"))
+        try:
+            a.wait(wait)
+        except subprocess.TimeoutExpired:
+            pass
+        # the agent leads its own process group (start_new_session): adapters spawn the real CLI, so end the group
+        for sig, grace in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 1.0)):
+            try:
+                os.killpg(a.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                break
+            end = time.time() + grace
+            while time.time() < end:
+                try:
+                    os.killpg(a.pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    break
+                time.sleep(0.1)
+            else:
+                continue
+            break
+        try:
+            a.wait(1)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def shutdown(self, why):
+        with self.lock:
+            if self.stopping:
+                return
+            self.stopping = True
+            busy = bool(self.turn)
+            self.qcond.notify_all()
+        self.log("stopping: %s" % why)
+        if busy and self.sid:
+            try:
+                self.notify("session/cancel", {"sessionId": self.sid})
+            except OSError:
+                pass
+        self.kill_agent()
+        self.state = "stopped"
+        try:
+            self.srv.close()
+        except (OSError, AttributeError):
+            pass
+        for f in (self.p["sock"], getattr(self, "real_sock", None)):
+            if f and os.path.lexists(f):
+                try:
+                    os.unlink(f)
+                except OSError:
+                    pass
+        with self.lock:
+            for s in self.subs:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            self.subs = []
+        self.write_status()
+        self.log("stopped")
+        os._exit(0)
+
+    # ------------------------------------------------------------ main
+    def run(self):
+        argv = self.cfg.get("argv")
+        if not argv:
+            raise SystemExit("config has no argv")
+        env = dict(os.environ)
+        for k in self.cfg.get("unset") or []:
+            env.pop(k, None)
+        env.update({k: str(v) for k, v in (self.cfg.get("env") or {}).items()})
+        self.bind()  # the socket answers status while the session starts
+        threading.Thread(target=self.serve_socket, daemon=True).start()
+        signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=self.shutdown, args=("SIGTERM",)).start())
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.write_status()
+        self.log("starting %s in %s" % (shlex.join(argv), self.cfg.get("cwd")))
+        self.agent = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=open(self.p["stderr"], "a"), cwd=self.cfg.get("cwd") or None, env=env,
+                                      text=True, bufsize=1, start_new_session=True)
+        threading.Thread(target=self.reader, daemon=True).start()
+        self.write_status()
+        try:
+            self.start_session()
+        except Exception as e:  # noqa: BLE001
+            self.state = "failed"
+            self.log("FAIL %s" % e)
+            self.config_errors.append({"start": str(e)})
+            self.write_status()
+            self.shutdown("start failed")
+        with self.lock:
+            self.state = "ready"
+            if self.cfg.get("prompt"):
+                self.queue.insert(0, self.cfg["prompt"])
+            self.qcond.notify_all()
+        self.write_status()
+        self.log("ready session=%s" % self.sid)
+        try:
+            self.prompter()
+        except Exception as e:  # noqa: BLE001 - never leave an orphaned agent behind a dead prompter
+            self.log("FAIL prompter: %r" % e)
+            self.shutdown("prompter failed")
+        while True:  # stopping: shutdown() ends the process
+            time.sleep(1)
+
+
+def acp_server(name, spec):
+    """fleet_mcp_direct spec {command, args, env} -> an ACP stdio McpServer (absolute command, env as a list)."""
+    import shutil
+    cmd = spec["command"]
+    if os.sep not in cmd:
+        cmd = shutil.which(cmd) or cmd
+    return {"name": name, "command": cmd, "args": list(spec.get("args") or []),
+            "env": [{"name": k, "value": str(v)} for k, v in (spec.get("env") or {}).items()]}
+
+
+def print_mcp(argv):
+    """The mesh server goes in only for claude: codex, opencode and kiro load it from their own config
+    (install/*.sh), and a second copy under the same name would race it. Direct servers (mcp.json) go in for every
+    CLI the launcher attaches them for."""
+    cli, mesh, rest, i = None, None, [], 0
+    while i < len(argv):
+        if argv[i] == "--cli":
+            cli = argv[i + 1]
+            i += 2
+        elif argv[i] == "--mesh":
+            mesh = argv[i + 1]
+            i += 2
+        else:
+            rest.append(argv[i])
+            i += 1
+    out = []
+    if cli == "claude" and mesh:
+        out.append(acp_server("fleet", {"command": "python3", "args": [mesh, "serve"]}))
+    if "--direct" in rest:
+        rest.remove("--direct")
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import fleet_mcp_direct as d
+        role, add, only = "worker", "", None
+        for j, a in enumerate(rest):
+            if a == "--role":
+                role = rest[j + 1]
+            elif a == "--add":
+                add = rest[j + 1]
+            elif a == "--only":
+                only = rest[j + 1]
+        try:
+            for n, spec in d.resolve(d.load(), role, add, only).items():
+                out.append(acp_server(n, spec))
+        except d.ConfigError as e:
+            print("FAIL %s" % e, file=sys.stderr)
+            return 2
+    print(json.dumps(out))
+    return 0
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.exit(__doc__)
+    cmd = argv[0]
+    if cmd == "serve":
+        os.makedirs(acp_dir(), exist_ok=True)
+        if not os.path.exists(paths(argv[1])["config"]):
+            sys.exit("FAIL no config for %s: %s (fleet launch --transport acp writes it)" % (argv[1], paths(argv[1])["config"]))
+        Host(argv[1]).run()
+    elif cmd == "ctl":
+        if len(argv) < 3:
+            sys.exit("usage: fleet_acp_host.py ctl NAME prompt [--now] TEXT|cancel|stop|status|subscribe")
+        req = parse_words(" ".join(argv[2:]))
+        if req["verb"] == "subscribe":
+            p = paths(argv[1])["sock"]
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(os.path.realpath(p))
+            s.sendall(b'{"verb": "subscribe"}\n')
+            f = s.makefile("r")
+            try:
+                for line in f:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+            except KeyboardInterrupt:
+                pass
+            return 0
+        try:
+            ans = request(argv[1], req, 30.0)
+        except (OSError, ValueError) as e:
+            print(json.dumps({"ok": False, "error": "no host for %s: %s" % (argv[1], e)}))
+            return 1
+        print(json.dumps(ans))
+        return 0 if ans.get("ok") else 1
+    elif cmd == "alive":
+        return 0 if alive(argv[1]) else 1
+    elif cmd == "spawn":  # spawn NAME SCRIPT: run the lane's script detached (own session, no tty), print its pid
+        os.makedirs(acp_dir(), exist_ok=True)
+        out = open(os.path.join(acp_dir(), argv[1] + ".wrapper.log"), "a")
+        w = subprocess.Popen(["bash", argv[2]], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                             start_new_session=True, close_fds=True)
+        print(w.pid)
+        return 0
+    elif cmd == "mcp":  # mcp --cli C [--mesh PATH] [fleet_mcp_direct args]: the session/new mcpServers list
+        return print_mcp(argv[1:])
+    elif cmd == "agent-argv":
+        a = default_argv(argv[1])
+        if not a:
+            print("no ACP agent for --cli %s" % argv[1], file=sys.stderr)
+            return 1
+        print("\n".join(a))
+        return 0
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]) or 0)
