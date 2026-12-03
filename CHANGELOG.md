@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `peer_send` can reach a lane in another fleet on another host: `to="NAME@FLEET"`. The message goes to a local relay outbox (`$FLEET_STATE/relay/outbox.jsonl`) with an id and a per-pair sequence number, and the send says `relayed NAME@FLEET (id ...), ack pending`. The far fleet hands it to its own local delivery, so a parked lane reopens as usual, once per id and in send order, then acks it; the sender sees a `RELAY-ACK <id> delivered|queued|refused ...` line in its inbox. Messages are sealed per fleet pair with X25519, HKDF-SHA256 and ChaCha20-Poly1305 in plain stdlib Python (`lib/fleet_seal.py`, no new dependency), so a relay sees ciphertext only and cannot read or forge one. `$FLEET_STATE/relay.json` names this fleet, its key and relay token files (0600, read by path only) and the peer fleets with the lanes each may reach (default: the desks). An unknown fleet, a lane off the allowlist, a bad relay token and a tampered message are refused, never delivered locally. A bare `NAME` works exactly as before and never reads relay.json. This is the core; the relay agent and relay server that move the outbox come next. `test/test_relay.py` runs two fleets over an in-process fake relay with no socket (29 tests). (#93)
+
 ## v0.58.7 (2026-12-02)
 
 ### Fixed

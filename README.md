@@ -45,6 +45,7 @@ The desks are the default (issue #9): every installer ends with `fleet desks up 
 - `bin/fleet-update` moves the kit to the latest release (`fleet update`, `tafk update`).
 - `bin/fleet-goal` creates, validates and turns a living goal file into a `/goal` condition.
 - `lib/fleet_mesh.py` is a stdlib-only stdio MCP server (`peer_list`, `peer_send`, `peer_inbox`, `decision_open`, `decision_list`, `decision_answer`) for CLIs without native messaging.
+- `peer_send to="NAME@FLEET"` reaches a lane in another fleet on another host (#93): the message goes to a relay outbox, sealed per fleet pair (X25519 + ChaCha20-Poly1305, stdlib) so the relay sees ciphertext only, and the far fleet delivers it locally once and in send order (a parked lane reopens), then a `RELAY-ACK ... delivered|queued|refused` line lands in the sender's inbox. Peers, keys and the allowlist of lanes each peer may reach (default: the desks) live in `$FLEET_STATE/relay.json`; an unknown fleet is refused, never delivered locally. Neither host opens a port. Contract: INTERFACES.md, Fleet-to-fleet relay.
 - `rules/AGENTS.fleet.md` holds the fleet operating rules. They're a layer on top of your home instructions, the way a subclass extends a base class (see [The rules layer](#the-rules-layer-agentsfleetmd)).
 - `skills/` has five skills: running the decisions desk, launching a goal lane, checking a peer before relaying, refuting claims before opening a call, retiring the fleet into handoffs.
 - `.claude-plugin/` (its `plugin.json` carries the MCP servers) and `hooks/hooks.json` make this checkout the Claude Code plugin `fleet` (marketplace `fleet-kit`): the skills load as `fleet:<name>`, with the fleet-mesh and pinned cdp-toolkit MCP servers and the skill add-on hook (#79).
@@ -899,6 +900,7 @@ One file at a time:
 ```bash
 python3 -m unittest test/test_listen.py # LISTEN UI: parsing, routing, secrets, classifier contract, sources, page
 python3 -m unittest test/test_feed.py   # fleet feed: whosaid and ?from=N servers, resume, filler, batching, status notes, token never leaks
+python3 -m unittest test/test_relay.py  # NAME@FLEET over an in-process fake relay: delivery, reopen, exactly once, order, refusals, no secret leaks, no socket
 bash test/test_listen.sh      # LISTEN UI in a real tmux pane on a private socket: layout, live filter, page, quit
 python3 -m unittest test/test_mesh.py   # fleet-mesh delivery, reopen, decisions log
 python3 -m unittest test/test_wake_splice.py   # typed wakes: input-box guard, and a vim NORMAL-mode fake Claude box gets the whole pointer (#38)
