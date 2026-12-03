@@ -57,6 +57,16 @@ class TestPolicy(Base):
         r = self.run_one({"role": "probe", "cli": "kiro"}, req(opts=KIRO_OPTS))
         self.assertEqual(r["outcome"]["optionId"], "reject")
 
+    def test_claude_agent_acp_live_ids(self):
+        """claude-agent-acp 0.112.0 as seen live: allow-once, allow-with-updates (allow_always), reject."""
+        live = [{"optionId": "allow-with-updates", "kind": "allow_always"}, {"optionId": "allow-once", "kind": "allow_once"},
+                {"optionId": "reject", "kind": "reject_once"}]
+        self.assertEqual(self.run_one({"role": "worker", "cli": "claude"}, req(opts=live))["outcome"]["optionId"],
+                         "allow-once")
+        no_kind = [{"optionId": "allow-with-updates"}, {"optionId": "allow-once"}, {"optionId": "reject"}]
+        self.assertEqual(self.run_one({"role": "worker", "cli": "claude"}, req(opts=no_kind))["outcome"]["optionId"],
+                         "allow-once")
+
     def test_only_always_offered_is_cancelled_and_flagged(self):
         r = self.run_one({"role": "worker", "cli": "claude"}, req(opts=[CLAUDE_OPTS[0]]))
         self.assertEqual(r, {"outcome": {"outcome": "cancelled"}})
