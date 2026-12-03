@@ -8,6 +8,8 @@ Acceptance, one class per point of the issue (each fails on a kit without #166 f
   3 LiveGateTest   a problem line outside an active whosaid call starts no problem probe
   4 MigrationTest  a kit upgraded from #149 (legacy active-repos.json + "repos": "active") polls nothing and asks
                    once, offering the old derived list as the first suggestion
+  5 EmptyScanTest  (#288) a scan that comes back empty for an account offers no drop of its accepted repos, and the
+                   suggestion records why the list is empty (counts only)
 Fake identities (octo-dev, alt-dev), fake gh runner and HTTP, a temp FLEET_STATE and FLEET_LIVE_GLOB.
 Run: python3 -m unittest test/test_watch_repos.py
 """
@@ -31,7 +33,7 @@ sys.path.insert(0, os.path.join(ROOT, "test"))
 
 import fleet_watch_active as A  # noqa: E402
 import fleet_watch_contract as C  # noqa: E402
-from test_watch_active import FakeRun, default_http, NOW  # noqa: E402
+from test_watch_active import FakeRun, FakeHTTP, TOKENS, contrib, default_http, NOW  # noqa: E402
 
 GH = C.load_source("github")
 SENTINEL_CFG = {"sources": [{"name": "github", "kind": "github", "repos": "active"}]}
@@ -356,6 +358,87 @@ class MigrationTest(Base):
         self.loop()
         calls = self.poll()  # control: accepted, now polled
         self.assertTrue(any("/repos/lab/shared/" in u for u in calls))
+
+
+class EmptyScanTest(Base):
+    """Issue #288: an account whose suggestion scan succeeded with no repos ("repos": [] in suggested.json) must not
+    offer to drop every repo the human accepted for it."""
+
+    def accept_all_through_the_desk(self):
+        A.refresh(self.st, FakeRun(), default_http())
+        self.loop()
+        import fleet_mesh as mesh
+        self.answer_as(mesh.desk_name(), self.calls_from_watch()[0]["id"], "a")
+        self.loop()
+        self.assertEqual(sorted(self.accepted()), ["lab/shared", "octo-dev/kit", "octo-dev/tool"])
+
+    def test_empty_scan_offers_no_drop(self):
+        self.accept_all_through_the_desk()
+        doc = A.refresh(self.st, FakeRun(), FakeHTTP({TOKENS["octo-dev"]: contrib(login="octo-dev")}))
+        self.assertEqual(doc["accounts"]["octo-dev"]["repos"], [], "the scan came back empty")
+        self.loop()
+        rows = self.calls_from_watch()
+        self.assertEqual(len(rows), 1, "an empty scan opened a call: %s" % [r["question"] for r in rows[1:]])
+        self.assertEqual(sorted(self.accepted()), ["lab/shared", "octo-dev/kit", "octo-dev/tool"])
+        # control: a non-empty suggestion that leaves out accepted repos still offers to drop them
+        moved = contrib(commits=[("octo-dev/kit", 5), ("octo-dev/new", 3)], login="octo-dev")
+        A.refresh(self.st, FakeRun(), FakeHTTP({TOKENS["octo-dev"]: moved}))
+        self.loop()
+        rows = self.calls_from_watch()
+        self.assertEqual(len(rows), 2, "a real difference is still asked")
+        for r in ("+octo-dev/new", "-octo-dev/tool", "-lab/shared"):
+            self.assertIn(r, rows[1]["question"])
+
+    def test_empty_list_records_why_no_activity(self):
+        doc = A.refresh(self.st, FakeRun(), FakeHTTP({TOKENS["octo-dev"]: contrib(login="octo-dev")}))
+        why = doc["accounts"]["octo-dev"]["empty"]
+        self.assertEqual((why["seen"], why["restricted"], why["searched"], why["incomplete"]), (0, 0, False, False))
+        self.assertIn("octo-dev: 0 repos (no activity in the window)", A.summary(doc))
+        full = A.refresh(self.st, FakeRun(), default_http())  # control: a non-empty list carries no "empty"
+        self.assertNotIn("empty", full["accounts"]["octo-dev"])
+        self.assertNotIn("(", A.summary(full))
+
+    def test_empty_list_records_filtered_repos(self):
+        self.write_local(exclude=["octo-dev/kit"])
+        data = contrib(commits=[("octo-dev/kit", 4), ("octo-dev/old", 2)], archived=("octo-dev/old",), login="octo-dev")
+        doc = A.refresh(self.st, FakeRun(), FakeHTTP({TOKENS["octo-dev"]: data}))
+        why = doc["accounts"]["octo-dev"]["empty"]
+        self.assertEqual((why["seen"], why["excluded"], why["archived"]), (2, 1, 1))
+        self.assertIn("0 repos (2 seen: 1 excluded, 1 archived)", A.summary(doc))
+        self.assertNotIn("octo-dev/kit", json.dumps(why))
+
+    def test_empty_list_records_an_incomplete_search(self):
+        inner = FakeHTTP({TOKENS["octo-dev"]: contrib(login="octo-dev", restricted=3)})
+
+        def http(method, url, headers, body, timeout):
+            st, raw = inner(method, url, headers, body, timeout)
+            if "/search/" in url:
+                d = json.loads(raw)
+                d["incomplete_results"] = True
+                raw = json.dumps(d).encode()
+            return st, raw
+        doc = A.refresh(self.st, FakeRun(), http)
+        why = doc["accounts"]["octo-dev"]["empty"]
+        self.assertEqual((why["restricted"], why["searched"], why["incomplete"]), (3, True, True))
+        self.assertIn("search incomplete", A.summary(doc))
+
+    def test_private_account_reason_names_no_repo(self):
+        self.write_local(accounts=[{"login": "alt-dev", "private": True}], exclude=["alt-dev/secret-notes"])
+        doc = A.refresh(self.st, FakeRun(), default_http())
+        self.assertIn("private account: 0 repos (1 seen: 1 excluded)", A.summary(doc))
+        self.assertNotIn("alt-dev", A.summary(doc))
+        self.assertNotIn("secret-notes", json.dumps(doc["accounts"]["alt-dev"]))
+
+    def test_scheduled_refresh_reason_shows_why(self):
+        ran, why = A.scheduled_refresh(self.st, FakeRun(), FakeHTTP({TOKENS["octo-dev"]: contrib(login="octo-dev")}))
+        self.assertTrue(ran, why)
+        self.assertIn("octo-dev: 0 repos (no activity in the window)", why)
+
+    def write_local(self, **cfg):
+        p = A.paths(self.st)["config"]
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            json.dump(cfg, f)
 
 
 if __name__ == "__main__":

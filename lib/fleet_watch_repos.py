@@ -193,11 +193,12 @@ def sentinel_accounts(state, cfg):
 
 def differences(state, cfg):
     """[{"account", "private", "add": [...], "drop": [...]}] for accounts whose suggestion differs from the accepted
-    list. An account with no suggestion yet has no difference (never offer to drop everything)."""
+    list. An account with no suggestion yet, or an empty one (#288: a scan that found nothing, see the account's
+    "empty" record in suggested.json), has no difference: never offer to drop everything."""
     out = []
     for login in sentinel_accounts(state, cfg):
         sug = A.repos_for(state, login)
-        if sug is None:
+        if not sug:
             continue
         acc = accepted_for(state, login)
         add = [r for r in sug if r not in acc]

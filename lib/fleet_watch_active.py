@@ -25,6 +25,9 @@ The list is the SUGGESTION (#166): $FLEET_STATE/watch/suggested.json (0600), nev
 #149 reads its old watch/active-repos.json until the next refresh writes suggested.json:
   {"at", "windowDays", "cap", "default": LOGIN, "accounts": {LOGIN: {"private", "restricted", "repos": [
    {"repo", "score", "commits", "prs", "reviews"}]}}}
+An account whose list came back empty also carries "empty": {"seen", "excluded", "archived", "restricted",
+"searched", "incomplete"} (#288, counts only), and the refresh summary says why; WATCH never offers to drop the
+accepted repos of an account with an empty suggestion.
 It is never polled as is. A github source with "repos": "accepted" (alias "active", plus "account": LOGIN for a
 non-default account) polls the ACCEPTED list (fleet_watch_repos.py), which only the human writes;
 fleet_watch_contract.source_cfg_with_me resolves it for WATCH, LEARN and the webhook receiver alike.
@@ -259,8 +262,9 @@ def contributions(token, since, until, http=None, api=API):
     return out
 
 
-def _search(path, q, token, http, sort=None):
-    """{repo: n} over at most PAGES pages of GET /search/<path>."""
+def _search(path, q, token, http, sort=None, notes=None):
+    """{repo: n} over at most PAGES pages of GET /search/<path>. Sets notes["incomplete"] when GitHub reports
+    incomplete_results (the search timed out on its side and the counts may be short)."""
     counts = {}
     for page in range(1, PAGES + 1):
         params = {"q": q, "per_page": 100, "page": page}
@@ -269,6 +273,8 @@ def _search(path, q, token, http, sort=None):
         url = "%s/search/%s?%s" % (API, path, urllib.parse.urlencode(params))
         d = _call(http or urllib_http, "GET", url, token)
         items = d.get("items") or []
+        if notes is not None and d.get("incomplete_results"):
+            notes["incomplete"] = True
         for it in items:
             name = (it.get("repository") or {}).get("full_name")
             if not name and it.get("repository_url"):
@@ -280,21 +286,21 @@ def _search(path, q, token, http, sort=None):
     return counts
 
 
-def email_commits(email, token, since, http=None):
+def email_commits(email, token, since, http=None, notes=None):
     """{repo: n}: commits authored with EMAIL since the window start."""
     return _search("commits", "author-email:%s committer-date:>=%s" % (email, since.strftime("%Y-%m-%d")), token,
-                   http, sort="committer-date")
+                   http, sort="committer-date", notes=notes)
 
 
-def search_activity(login, token, since, http=None):
+def search_activity(login, token, since, http=None, notes=None):
     """REST search counts for one login: {"commits", "prs", "reviews"}. Used when GraphQL reports restricted
     contributions, which it does for private repos even to their owner's own token."""
     day = since.strftime("%Y-%m-%d")
     return {"commits": _search("commits", "author:%s committer-date:>=%s" % (login, day), token, http,
-                               sort="committer-date"),
-            "prs": _search("issues", "type:pr author:%s created:>=%s" % (login, day), token, http),
+                               sort="committer-date", notes=notes),
+            "prs": _search("issues", "type:pr author:%s created:>=%s" % (login, day), token, http, notes=notes),
             "reviews": _search("issues", "type:pr reviewed-by:%s -author:%s updated:>=%s" % (login, login, day),
-                               token, http)}
+                               token, http, notes=notes)}
 
 
 def merge_max(data, extra):
@@ -327,6 +333,38 @@ def rank(data, weights=None, cap=CAP, exclude=()):
     return rows[:max(0, int(cap))]
 
 
+def empty_why(data, searched, notes, exclude=()):
+    """Why an account's ranked list is empty (#288), counts only (no repo names, so a private account's entry leaks
+    nothing): "seen" repos with any activity, how many were "excluded" or "archived" (the rest scored 0),
+    "restricted" contributions GraphQL would not name, whether a REST search "searched", and whether GitHub said
+    a search was "incomplete"."""
+    ex = {x.lower() for x in exclude}
+    seen = set(data.get("commits") or {}) | set(data.get("emailCommits") or {}) | set(data.get("prs") or {}) \
+        | set(data.get("reviews") or {})
+    excluded = {r for r in seen if r.lower() in ex}
+    archived = {r for r in seen - excluded if r in (data.get("archived") or ())}
+    return {"seen": len(seen), "excluded": len(excluded), "archived": len(archived),
+            "restricted": int(data.get("restricted") or 0), "searched": bool(searched),
+            "incomplete": bool(notes.get("incomplete"))}
+
+
+def empty_reason(why):
+    """One short phrase for an empty list's "empty" record."""
+    if not isinstance(why, dict):
+        return ""
+    bits = []
+    if why.get("seen"):
+        parts = ["%d %s" % (why[k], k) for k in ("excluded", "archived") if why.get(k)]
+        bits.append("%d seen%s" % (why["seen"], (": " + ", ".join(parts)) if parts else ""))
+    else:
+        bits.append("no activity in the window")
+    if why.get("restricted"):
+        bits.append("%d restricted" % why["restricted"])
+    if why.get("incomplete"):
+        bits.append("search incomplete")
+    return "; ".join(bits)
+
+
 def refresh(state=None, run=None, http=None, at=None):
     """Derive the list now and write it (0600). Returns the document. Raises ActiveError; the old list stays."""
     cfg = local_config(state)
@@ -337,19 +375,25 @@ def refresh(state=None, run=None, http=None, at=None):
            "default": ids["accounts"][0]["login"], "present": ids["present"], "accounts": {}}
     for i, a in enumerate(ids["accounts"]):
         tok = token_for(a["login"], run)
+        notes, searched = {}, False
         try:
             data = contributions(tok, since, at, http)
             if data["restricted"]:
-                merge_max(data, search_activity(a["login"], tok, since, http))
+                searched = True
+                merge_max(data, search_activity(a["login"], tok, since, http, notes))
             if i == 0 and ids["emails"]:
+                searched = True
                 data["emailCommits"] = {}
                 for e in ids["emails"]:
-                    for repo, n in email_commits(e, tok, since, http).items():
+                    for repo, n in email_commits(e, tok, since, http, notes).items():
                         data["emailCommits"][repo] = data["emailCommits"].get(repo, 0) + n
         finally:
             tok = None  # noqa: F841
-        doc["accounts"][a["login"]] = {"private": a["private"], "restricted": data["restricted"],
-                                       "repos": rank(data, cfg["weights"], cfg["cap"], cfg["exclude"])}
+        entry = {"private": a["private"], "restricted": data["restricted"],
+                 "repos": rank(data, cfg["weights"], cfg["cap"], cfg["exclude"])}
+        if not entry["repos"]:  # #288: say why, so an empty scan is never mistaken for "drop everything"
+            entry["empty"] = empty_why(data, searched, notes, cfg["exclude"])
+        doc["accounts"][a["login"]] = entry
     _write_private(paths(state)["list"], doc)
     return doc
 
@@ -485,7 +529,9 @@ def summary(doc):
     parts = []
     for login, a in (doc.get("accounts") or {}).items():
         n = len(a.get("repos") or [])
-        parts.append("private account: %d repos" % n if a.get("private") else "%s: %d repos" % (login, n))
+        line = "private account: %d repos" % n if a.get("private") else "%s: %d repos" % (login, n)
+        why = empty_reason(a.get("empty")) if not n else ""
+        parts.append("%s (%s)" % (line, why) if why else line)
     return "; ".join(parts) or "no accounts"
 
 
