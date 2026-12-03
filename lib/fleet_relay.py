@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""fleet relay core (issue #93): peer_send to NAME@FLEET, a lane in another fleet on another host.
+
+Python 3.8+ stdlib only. Neither fleet opens a listening socket: both reach one store-and-forward relay outbound.
+This module is the part that does not depend on the relay backend:
+
+  - relay.json ($FLEET_STATE/relay.json, or $FLEET_RELAY_CONFIG): this fleet's name and X25519 key file, the relay's
+    kind, endpoint and token file, and the peer fleets (public key, allowlist of local lanes that may receive).
+  - send(): deliver() hands it any `to` with an `@`. It appends a sealed-later item to relay/outbox.jsonl with a
+    message id and a per-pair sequence number. The result says "relayed", never "delivered".
+  - receive(): opens one wire envelope from the relay. A message goes to the local deliver() (so a parked lane
+    reopens), once per id (relay/seen), in send order per peer (relay/held); an ack becomes a RELAY-ACK line in the
+    original sender's inbox.
+  - pump_once(): one push + pull round over any client with send/recv/ack (INTERFACES.md, "Fleet-to-fleet relay").
+    The relay agent (a side run) loops it; the tests drive it over an in-process fake relay.
+
+Keys and tokens are read from files by path only (regular file, owned by you, mode 0600); they never go on argv, in
+env, in logs or in an inbox. Crypto: fleet_seal (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, pure stdlib).
+"""
+import base64
+import fcntl
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import fleet_mesh as mesh  # noqa: E402
+import fleet_seal  # noqa: E402
+
+FLEET_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+DEFAULT_GAP_S = 600          # how long a gap in a peer's sequence holds later messages before they go anyway
+STATUSES = ("delivered", "queued", "refused")
+DETAIL_CAP = 300
+HEADER = fleet_seal.HEADER_FIELDS
+
+
+class RelayError(ValueError):
+    """relay.json, a key file or a token file is missing or wrong."""
+
+
+class RelayHTTPError(Exception):
+    """A relay client call failed with an HTTP status (401 bad token, 403, 404 unknown fleet, 413, 400)."""
+
+    def __init__(self, status, detail=""):
+        Exception.__init__(self, "relay HTTP %s %s" % (status, detail))
+        self.status = status
+        self.detail = detail
+
+
+# ---------------------------------------------------------------- paths
+
+def config_path():
+    return os.environ.get("FLEET_RELAY_CONFIG") or os.path.join(mesh.state_dir(), "relay.json")
+
+
+def relay_dir(*parts):
+    return os.path.join(mesh.state_dir(), "relay", *parts)
+
+
+def outbox_path():
+    return relay_dir("outbox.jsonl")
+
+
+class _Lock(object):
+    """An exclusive flock on relay/lock/<name>."""
+
+    def __init__(self, name):
+        self.path = relay_dir("lock", name)
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.f = open(self.path, "a")
+        fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.f.fileno(), fcntl.LOCK_UN)
+        self.f.close()
+
+
+# ---------------------------------------------------------------- config and secrets
+
+def _secret_file(path, what):
+    """The one-line content of a key or token file. Same rule as fleet feed --token-file: a regular file you own,
+    mode 0600 (no group or other bits). The error names the path, never the content."""
+    if not isinstance(path, str) or not path:
+        raise RelayError("relay.json: %s is required (a file path)" % what)
+    p = os.path.expanduser(path)
+    try:
+        st = os.stat(p)
+    except OSError as e:
+        raise RelayError("cannot read %s %s: %s" % (what, p, e.strerror or e))
+    if not stat.S_ISREG(st.st_mode):
+        raise RelayError("%s %s is not a regular file" % (what, p))
+    if st.st_uid != os.getuid():
+        raise RelayError("%s %s is not owned by you" % (what, p))
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise RelayError("%s %s is mode %o, refused: run chmod 600 %s" % (what, p, stat.S_IMODE(st.st_mode), p))
+    try:
+        with open(p) as f:
+            lines = [ln.strip() for ln in f.read().split("\n") if ln.strip()]
+    except OSError as e:
+        raise RelayError("cannot read %s %s: %s" % (what, p, e.strerror or e))
+    if len(lines) != 1:
+        raise RelayError("%s %s must hold one value on one line" % (what, p))
+    return lines[0]
+
+
+def _b64_32(value, what):
+    try:
+        return fleet_seal.b64_decode(value, 32)
+    except (ValueError, TypeError):
+        raise RelayError("%s must be base64 of 32 bytes" % what)
+
+
+def default_allow():
+    """The kit desks: the default allowlist of local lanes a peer fleet may reach."""
+    try:
+        import fleet_roles
+        return list(fleet_roles.DESKS)
+    except Exception:  # never let a roles problem widen the allowlist
+        return [mesh.orch_name(), mesh.desk_name()]
+
+
+def load_config(path=None):
+    """Parse and check relay.json. Returns a dict; raises RelayError. Reads no key or token (relay_key, relay_token)."""
+    path = path or config_path()
+    try:
+        with open(path) as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        raise RelayError("no relay config (%s): this fleet has no peer fleets" % path)
+    except (OSError, ValueError) as e:
+        raise RelayError("relay config %s is unreadable: %s" % (path, e))
+    if not isinstance(doc, dict):
+        raise RelayError("relay config %s must be a JSON object" % path)
+    me = doc.get("self") if isinstance(doc.get("self"), dict) else {}
+    name = me.get("name")
+    if not isinstance(name, str) or not FLEET_NAME.match(name):
+        raise RelayError("relay.json self.name must match %s" % FLEET_NAME.pattern)
+    if not isinstance(me.get("key_file"), str) or not me.get("key_file"):
+        raise RelayError("relay.json self.key_file is required (a file path)")
+    relay = doc.get("relay") if isinstance(doc.get("relay"), dict) else {}
+    if not isinstance(relay.get("kind"), str) or not relay.get("kind"):
+        raise RelayError("relay.json relay.kind is required")
+    peers = {}
+    raw = doc.get("peers") if isinstance(doc.get("peers"), dict) else {}
+    for fleet, p in sorted(raw.items()):
+        if not FLEET_NAME.match(fleet) or fleet == name:
+            raise RelayError("relay.json peers: bad fleet name %r" % fleet)
+        if not isinstance(p, dict):
+            raise RelayError("relay.json peers.%s must be an object" % fleet)
+        allow = p.get("allow", default_allow())
+        if not isinstance(allow, list) or not all(isinstance(a, str) for a in allow):
+            raise RelayError("relay.json peers.%s.allow must be a list of lane names" % fleet)
+        for a in allow:
+            mesh._check_name(a)
+        peers[fleet] = {"pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": list(allow)}
+    return {"self": {"name": name, "key_file": me["key_file"]},
+            "relay": {"kind": relay["kind"], "endpoint": relay.get("endpoint"), "token_file": relay.get("token_file")},
+            "peers": peers}
+
+
+def relay_key(cfg):
+    """This fleet's X25519 private key (32 bytes), read from self.key_file."""
+    return _b64_32(_secret_file(cfg["self"]["key_file"], "key file"), "key file content")
+
+
+def relay_token(cfg):
+    """This fleet's relay bearer token, read from relay.token_file. Only a relay client should call this."""
+    return _secret_file(cfg["relay"].get("token_file"), "token file")
+
+
+def public_key(private):
+    return fleet_seal.b64_encode(fleet_seal.x25519(private, fleet_seal.BASE_POINT))
+
+
+def _roster(cfg):
+    return {f: p["pub"] for f, p in cfg["peers"].items()}
+
+
+# ---------------------------------------------------------------- addressing and the outbox
+
+def split_address(to):
+    """(lane, fleet) for NAME@FLEET; ValueError for anything else with an @. The lane keeps the local name rule."""
+    if not isinstance(to, str) or to.count("@") != 1:
+        raise ValueError("invalid address %r: use NAME or NAME@FLEET" % (to,))
+    lane, fleet = to.split("@")
+    mesh._check_name(lane)
+    if not FLEET_NAME.match(fleet):
+        raise ValueError("invalid fleet name %r in %r" % (fleet, to))
+    return lane, fleet
+
+
+def _append_item(item):
+    mesh._append_line(outbox_path(), json.dumps(item, sort_keys=True))
+
+
+def read_items(offset=0):
+    """Outbox items from byte offset on: [(end_offset, item)]. A torn last line (no newline yet) is left for later."""
+    try:
+        with open(outbox_path(), "rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except FileNotFoundError:
+        return []
+    out, pos = [], offset
+    for raw in data.split(b"\n")[:-1]:
+        pos += len(raw) + 1
+        try:
+            item = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            mesh.log("relay: skipped an unreadable outbox line ending at byte %d" % pos)
+            continue
+        out.append((pos, item))
+    return out
+
+
+def _next_seq(fleet):
+    path = relay_dir("seq", fleet)
+    try:
+        with open(path) as f:
+            n = int(f.read().strip() or 0)
+    except (FileNotFoundError, ValueError):
+        n = 0
+    mesh._atomic_write(path, "%d\n" % (n + 1))
+    return n + 1
+
+
+def send(frm, to, text):
+    """deliver() for NAME@FLEET: refuse what can't go (no config, unknown fleet, a sender that isn't a local lane),
+    else append the message to the outbox and say so. Nothing is written on a refusal."""
+    lane, fleet = split_address(to)
+    if not isinstance(frm, str) or "@" in frm or "/" in frm:
+        raise ValueError("refused: only a local lane can send to another fleet (sender %r); nothing was written"
+                         % (frm,))
+    mesh._check_name(frm)
+    try:
+        cfg = load_config()
+    except RelayError as e:
+        raise ValueError("refused: %s@%s can't be reached: %s; nothing was written" % (lane, fleet, e))
+    if fleet not in cfg["peers"]:
+        raise ValueError("refused: unknown fleet %r (relay.json peers: %s); nothing was written, and a NAME@FLEET "
+                         "address never falls back to a local lane" % (fleet, ", ".join(cfg["peers"]) or "none"))
+    with _Lock("outbox"):
+        seq = _next_seq(fleet)
+        item = {"kind": "msg", "id": secrets.token_hex(16), "from": cfg["self"]["name"], "to": fleet,
+                "from_lane": frm, "to_lane": lane, "seq": seq, "ts": int(time.time()), "text": text}
+        _append_item(item)
+    mesh.log("relay: queued %s -> %s@%s id %s seq %d" % (frm, lane, fleet, item["id"], seq))
+    return "relayed %s@%s (id %s, seq %d), ack pending" % (lane, fleet, item["id"], seq)
+
+
+def seal(cfg, item, key=None):
+    """The wire body for one outbox item: header {v,id,from,to,ts} in the clear, everything else sealed."""
+    peer = cfg["peers"].get(item.get("to"))
+    if not peer:
+        raise RelayError("outbox item %s is for unknown fleet %r" % (item.get("id"), item.get("to")))
+    header = {"v": 1, "id": item["id"], "from": cfg["self"]["name"], "to": item["to"], "ts": int(time.time())}
+    inner = {k: v for k, v in item.items() if k not in HEADER}
+    return fleet_seal.seal_item(key or relay_key(cfg), peer["pub"], header, inner)
+
+
+# ---------------------------------------------------------------- receive
+
+def _ack(cfg, fleet, of, status, detail, to_lane=None):
+    _append_item({"kind": "ack", "id": secrets.token_hex(16), "of": of, "from": cfg["self"]["name"], "to": fleet,
+                  "to_lane": to_lane, "status": status, "detail": (detail or "")[:DETAIL_CAP],
+                  "ts": int(time.time())})
+
+
+def _seen(fleet):
+    return {r.get("id"): r for r in mesh._parse_lines(relay_dir("seen", "%s.jsonl" % fleet)) if r.get("id")}
+
+
+def _read_int(path, default):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (FileNotFoundError, ValueError):
+        return default
+
+
+def _held_dir(fleet):
+    return relay_dir("held", fleet)
+
+
+def _held(fleet):
+    try:
+        names = os.listdir(_held_dir(fleet))
+    except FileNotFoundError:
+        return {}
+    out = {}
+    for n in names:
+        if n.endswith(".json") and n[:-5].isdigit():
+            out[int(n[:-5])] = os.path.join(_held_dir(fleet), n)
+    return out
+
+
+def _gap_bound():
+    try:
+        return float(os.environ.get("FLEET_RELAY_GAP_S", DEFAULT_GAP_S))
+    except ValueError:
+        return float(DEFAULT_GAP_S)
+
+
+def _process(cfg, fleet, msg_id, inner):
+    """Deliver one in-order message (or refuse it), record it as seen, then ack it. Caller holds the peer lock."""
+    lane, from_lane, text = inner["to_lane"], inner["from_lane"], inner["text"]
+    if lane not in cfg["peers"][fleet]["allow"]:
+        status, detail = "refused", "%s is not on fleet %s's allowlist for fleet %s" % (lane, cfg["self"]["name"],
+                                                                                     fleet)
+        mesh.log("relay: refused %s from %s@%s to %s: not on the allowlist" % (msg_id, from_lane, fleet, lane))
+    else:
+        res = mesh.deliver("%s@%s" % (from_lane, fleet), lane, text)
+        status = "queued" if res.startswith("queued") else "delivered"
+        detail = res
+        mesh.log("relay: %s %s from %s@%s to %s" % (status, msg_id, from_lane, fleet, lane))
+    mesh._append_line(relay_dir("seen", "%s.jsonl" % fleet),
+                      json.dumps({"id": msg_id, "seq": inner["seq"], "status": status, "detail": detail[:DETAIL_CAP],
+                                  "at": mesh.now()}))
+    mesh._atomic_write(relay_dir("next", fleet), "%d\n" % (inner["seq"] + 1))
+    _ack(cfg, fleet, msg_id, status, detail, from_lane)
+    return status, detail
+
+
+def _drain(cfg, fleet):
+    """Process held messages that are now in order; skip a gap that has held them past the bound."""
+    while True:
+        held = _held(fleet)
+        if not held:
+            try:
+                os.unlink(relay_dir("gap", fleet))
+            except FileNotFoundError:
+                pass
+            return
+        nxt = _read_int(relay_dir("next", fleet), 1)
+        if nxt not in held:
+            since = _read_int(relay_dir("gap", fleet), None)
+            if since is None:
+                mesh._atomic_write(relay_dir("gap", fleet), "%d\n" % int(time.time()))
+                return
+            if time.time() - since < _gap_bound():
+                return
+            low = min(held)
+            mesh.log("relay: gap from %s seq %d-%d held past %ds; delivering from seq %d" % (
+                fleet, nxt, low - 1, int(_gap_bound()), low))
+            mesh._atomic_write(relay_dir("next", fleet), "%d\n" % low)
+            nxt = low
+        path = held[nxt]
+        with open(path) as f:
+            rec = json.load(f)
+        if rec["id"] not in _seen(fleet):
+            _process(cfg, fleet, rec["id"], rec["inner"])
+        else:
+            mesh._atomic_write(relay_dir("next", fleet), "%d\n" % (nxt + 1))
+        os.unlink(path)
+        try:
+            os.unlink(relay_dir("gap", fleet))
+        except FileNotFoundError:
+            pass
+
+
+def _valid_msg(inner):
+    try:
+        mesh._check_name(inner.get("to_lane"))
+        mesh._check_name(inner.get("from_lane"))
+    except ValueError:
+        return False
+    return type(inner.get("seq")) is int and inner["seq"] >= 1 and isinstance(inner.get("text"), str)
+
+
+def _on_ack(cfg, fleet, inner):
+    """An ack from `fleet`: a RELAY-ACK line into the inbox of the lane that sent the message, once per status."""
+    of, status = inner.get("of"), inner.get("status")
+    if status not in STATUSES or not isinstance(of, str):
+        mesh.log("relay: dropped a malformed ack from %s" % fleet)
+        return "dropped", "malformed ack"
+    sent = None
+    for _, it in read_items():
+        if it.get("kind") == "msg" and it.get("id") == of and it.get("to") == fleet:
+            sent = it
+            break
+    if not sent:
+        mesh.log("relay: dropped an ack from %s for %s: not a message this fleet sent there" % (fleet, of))
+        return "dropped", "ack for an unknown message"
+    key = "%s %s" % (of, status)
+    acked = relay_dir("acked.jsonl")
+    with _Lock("acked"):
+        if any(r.get("key") == key for r in mesh._parse_lines(acked)):
+            return "dup", "ack already recorded"
+        detail = inner.get("detail") if isinstance(inner.get("detail"), str) else ""
+        text = "RELAY-ACK %s %s %s@%s: %s" % (of, status, sent["to_lane"], fleet, detail[:DETAIL_CAP])
+        frm_lane = sent["from_lane"]
+        rec = {"id": "relay-ack-%s-%s" % (of, status), "at": mesh.now(), "from": "RELAY", "to": frm_lane,
+               "text": text}
+        mesh._append_line(mesh._inbox_path(frm_lane), json.dumps(rec))  # record only: an ack never wakes or reopens
+        mesh._append_line(acked, json.dumps({"key": key, "at": mesh.now()}))
+    mesh.log("relay: ack %s %s from %s for %s" % (status, of, fleet, frm_lane))
+    return "acked", status
+
+
+def receive(cfg, wire, key=None):
+    """Handle one wire envelope pulled from the relay. Returns {"id", "status", "detail"} after every local write.
+
+    status: delivered | queued | refused (acked back), held (waits for an earlier seq), dup (seen: acked again,
+    nothing written), dropped (unknown sender or bad header: no key to ack with), acked / dup for an ack."""
+    wid = wire.get("id") if isinstance(wire, dict) else None
+    me, roster = cfg["self"]["name"], _roster(cfg)
+    try:
+        fleet = fleet_seal.check_header(me, roster, wire)
+    except ValueError as e:
+        mesh.log("relay: dropped envelope %s: %s" % (wid, e))
+        return {"id": wid, "status": "dropped", "detail": str(e)}
+    try:
+        inner = fleet_seal.open_item(key or relay_key(cfg), me, roster, wire)
+    except ValueError as e:  # tampered, wrong key or stale: nothing is written and no seq is used up
+        detail = "refused by fleet %s: the message failed authentication (%s)" % (me, e)
+        mesh.log("relay: refused envelope %s from %s: %s" % (wid, fleet, e))
+        with _Lock("peer-%s" % fleet):
+            _ack(cfg, fleet, wid, "refused", detail)
+        return {"id": wid, "status": "refused", "detail": detail}
+    kind = inner.get("kind")
+    if kind == "ack":
+        st, detail = _on_ack(cfg, fleet, inner)
+        return {"id": wid, "status": st, "detail": detail}
+    if kind != "msg" or not _valid_msg(inner):
+        detail = "refused by fleet %s: malformed message" % me
+        with _Lock("peer-%s" % fleet):
+            _ack(cfg, fleet, wid, "refused", detail)
+        return {"id": wid, "status": "refused", "detail": detail}
+    with _Lock("peer-%s" % fleet):
+        seen = _seen(fleet).get(wid)
+        if seen:
+            _ack(cfg, fleet, wid, seen["status"], seen.get("detail"), inner["from_lane"])
+            return {"id": wid, "status": "dup", "detail": "already %s" % seen["status"]}
+        nxt = _read_int(relay_dir("next", fleet), 1)
+        if inner["seq"] > nxt:
+            mesh._atomic_write(os.path.join(_held_dir(fleet), "%d.json" % inner["seq"]),
+                               json.dumps({"id": wid, "inner": inner}))
+            _drain(cfg, fleet)
+            return {"id": wid, "status": "held", "detail": "waiting for seq %d" % nxt}
+        status, detail = _process(cfg, fleet, wid, inner)
+        _drain(cfg, fleet)
+    return {"id": wid, "status": status, "detail": detail}
+
+
+def flush_gaps(cfg):
+    """Deliver held messages whose gap passed the bound (pump_once calls it every round)."""
+    for fleet in cfg["peers"]:
+        if _held(fleet):
+            with _Lock("peer-%s" % fleet):
+                _drain(cfg, fleet)
+
+
+# ---------------------------------------------------------------- one push + pull round
+
+def _refuse_unsent(cfg, item, detail):
+    """An outbox message the relay will never take: tell the sender with a local RELAY-ACK refused line."""
+    if item.get("kind") != "msg":
+        mesh.log("relay: dropped ack %s for %s: %s" % (item.get("id"), item.get("to"), detail))
+        return
+    fake = {"kind": "ack", "of": item["id"], "status": "refused", "detail": detail}
+    _on_ack(cfg, item["to"], fake)
+
+
+def pump_once(cfg, client, wait=0):
+    """Push every outbox item past relay/outbox.offset, then pull, receive and ack one batch.
+
+    client: send(body) -> dict, recv(after, wait) -> {"messages": [...], "cursor": c}, ack(cursor) -> dict; a
+    non-200 raises RelayHTTPError(status). A 401 or 403 on send refuses that item to its sender (RELAY-ACK
+    refused); 404 too (the relay does not know the fleet). Any other error stops the push and leaves the offset, so
+    the next round retries. A RelayHTTPError on recv ends the round with stats["recv_error"] = status (logged).
+    Returns {"pushed", "refused", "received"[, "recv_error"]}."""
+    key = relay_key(cfg)
+    stats = {"pushed": 0, "refused": 0, "received": []}
+    off_path = relay_dir("outbox.offset")
+    offset = _read_int(off_path, 0)
+    for end, item in read_items(offset):
+        try:
+            client.send(seal(cfg, item, key))
+            stats["pushed"] += 1
+        except RelayHTTPError as e:
+            if e.status not in (401, 403, 404, 413, 400):
+                raise
+            why = {401: "the relay refused this fleet's token", 403: "the relay refused this fleet's token for that "
+                   "sender", 404: "the relay does not know fleet %s" % item.get("to"),
+                   413: "the message is too big for the relay", 400: "the relay called the message malformed"}
+            _refuse_unsent(cfg, item, "refused before sending: %s (HTTP %s)" % (why[e.status], e.status))
+            stats["refused"] += 1
+        except RelayError as e:
+            _refuse_unsent(cfg, item, "refused before sending: %s" % e)
+            stats["refused"] += 1
+        mesh._atomic_write(off_path, "%d\n" % end)  # saved only after the relay took it (or it was refused)
+    cur_path = relay_dir("recv.cursor")
+    try:
+        with open(cur_path) as f:
+            after = f.read().strip()
+    except FileNotFoundError:
+        after = ""
+    try:
+        got = client.recv(after, wait)
+    except RelayHTTPError as e:  # nothing pulled, nothing written; the agent logs it and tries the next round
+        mesh.log("relay: recv refused by the relay: HTTP %s" % e.status)
+        stats["recv_error"] = e.status
+        return stats
+    last = None
+    for w in got.get("messages") or []:
+        body = {k: v for k, v in w.items() if k != "cursor"}
+        stats["received"].append(receive(cfg, body, key))
+        last = w.get("cursor")
+        mesh._atomic_write(cur_path, "%s\n" % last)  # saved only after receive() wrote everything locally
+    if last is not None:
+        client.ack(last)
+    flush_gaps(cfg)
+    # acks written while receiving go out on this same round
+    for end, item in read_items(_read_int(off_path, 0)):
+        try:
+            client.send(seal(cfg, item, key))
+            stats["pushed"] += 1
+        except RelayHTTPError as e:
+            if e.status not in (401, 403, 404, 413, 400):
+                raise
+            _refuse_unsent(cfg, item, "refused before sending (HTTP %s)" % e.status)
+            stats["refused"] += 1
+        mesh._atomic_write(off_path, "%d\n" % end)
+    return stats
+
+
+def keygen():
+    """A new X25519 private key (base64, for self.key_file) and its public key (for the peers' relay.json)."""
+    priv = secrets.token_bytes(32)
+    return fleet_seal.b64_encode(priv), public_key(priv)
+
+
+def main(argv):
+    if argv[:1] == ["pub"]:  # print this fleet's public key from relay.json, for the peer's config
+        print(public_key(relay_key(load_config())))
+        return 0
+    if argv[:1] == ["check"]:
+        cfg = load_config()
+        relay_key(cfg)
+        print("relay.json OK: fleet %s, peers %s" % (cfg["self"]["name"], ", ".join(cfg["peers"]) or "none"))
+        return 0
+    sys.stderr.write("usage: fleet_relay.py pub | check\n")
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (RelayError, ValueError) as e:
+        sys.stderr.write("fleet relay: %s\n" % e)
+        sys.exit(1)

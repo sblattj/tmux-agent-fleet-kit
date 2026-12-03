@@ -1,0 +1,518 @@
+"""Fleet-to-fleet messaging core (issue #93): NAME@FLEET over a fake relay, two FLEET_STATE dirs as two fleets.
+
+Acceptance cases from the issue: 1 (parked lane reached and reopened, RELAY-ACK delivered), 2 (exactly once), 3 (send
+order), 4 (refusals: unknown fleet, allowlist, bad token, tampered ciphertext), 6 (no secret on argv, env, logs,
+inbox; no listening socket), 7 (bare NAME unchanged). Case 5 (agent down, then started) belongs to the relay agent.
+"""
+import base64
+import contextlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(ROOT, "lib"))
+sys.path.insert(0, HERE)
+
+import fleet_mesh as mesh  # noqa: E402
+import fleet_relay as relay  # noqa: E402
+import fleet_seal  # noqa: E402
+from relay_fake import FakeClient, FakeRelay  # noqa: E402
+
+FLEET_FAKE = """#!/bin/sh
+for a in "$@"; do printf '%s\\n' "$a"; done >> "$0.argv"
+printf -- '--END--\\n' >> "$0.argv"
+python3 - "$2" <<'PY'
+import json, os, sys
+p = os.path.join(os.environ["FLEET_STATE"], "roster.json")
+r = json.load(open(p))
+r[sys.argv[1]]["status"] = "live"
+json.dump(r, open(p, "w"))
+PY
+"""
+CODEX_FAKE = "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$0.argv\"\nprintf -- '--END--\\n' >> \"$0.argv\"\n"
+
+# made-up sentinel secrets: if any of these shows up in a file, argv or env, the test fails
+TOKEN_A = "tok-alpha-SENTINEL-7f3e1c"
+TOKEN_B = "tok-bravo-SENTINEL-91ab0d"
+KEY_A = bytes(range(1, 33))
+KEY_B = bytes(range(101, 133))
+
+
+def calls(path):
+    try:
+        with open(path + ".argv") as f:
+            chunks = f.read().split("--END--\n")
+    except FileNotFoundError:
+        return []
+    return [c.split("\n")[:-1] for c in chunks if c]
+
+
+class Fleet(object):
+    """One fleet: its own FLEET_STATE, fake fleet/codex bins, relay.json, key and token files (mode 0600)."""
+
+    def __init__(self, tmp, name, key, token):
+        self.name, self.key, self.token = name, key, token
+        self.root = os.path.join(tmp, name)
+        self.state = os.path.join(self.root, "state")
+        self.bin = os.path.join(self.root, "bin")
+        self.secrets = os.path.join(self.root, "secrets")
+        for d in (self.state, self.bin, self.secrets):
+            os.makedirs(d)
+        self.fleet_bin = os.path.join(self.bin, "fleet")
+        self.codex = os.path.join(self.bin, "codex")
+        for p, body in ((self.fleet_bin, FLEET_FAKE), (self.codex, CODEX_FAKE)):
+            with open(p, "w") as f:
+                f.write(body)
+            os.chmod(p, 0o755)
+        self.key_file = self._secret("key", fleet_seal.b64_encode(key))
+        self.token_file = self._secret("token", token)
+        self.roster = {"cx": {"name": "cx", "cli": "codex", "mode": "prompt", "pane": "%1", "session_id": "thr-1",
+                              "port": None, "status": "parked"},
+                       "alice": {"name": "alice", "cli": "codex", "mode": "prompt", "pane": "%2",
+                                 "session_id": "thr-2", "port": None, "status": "live"},
+                       "bob": {"name": "bob", "cli": "codex", "mode": "prompt", "pane": "%3",
+                               "session_id": "thr-3", "port": None, "status": "live"}}
+        self.write_roster()
+
+    def _secret(self, what, value):
+        p = os.path.join(self.secrets, what)
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(value + "\n")
+        return p
+
+    def pub(self):
+        return relay.public_key(self.key)
+
+    def configure(self, peers):
+        doc = {"self": {"name": self.name, "key_file": self.key_file},
+               "relay": {"kind": "fake", "endpoint": None, "token_file": self.token_file},
+               "peers": peers}
+        with open(os.path.join(self.state, "relay.json"), "w") as f:
+            json.dump(doc, f)
+
+    def write_roster(self):
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+
+    def env(self):
+        return {"FLEET_STATE": self.state, "FLEET_BIN": self.fleet_bin, "FLEET_CODEX_BIN": self.codex,
+                "FLEET_TMUX_SOCKET": "relaytest-%d" % os.getpid(), "FLEET_WAKE_SPAWN": "0", "FLEET_WAKE_QUIET": "0",
+                "CLAUDECODE": "", "FLEET_RELAY_CONFIG": "", "XDG_CONFIG_HOME": os.path.join(self.root, "xdg"),
+                "CODEX_HOME": os.path.join(self.root, "codex"), "KIRO_HOME": os.path.join(self.root, "kiro"),
+                "FLEET_CLAUDE_JSON": os.path.join(self.root, "claude.json"),
+                "FLEET_AGY_HOME": os.path.join(self.root, "agy")}
+
+    def inbox(self, lane):
+        return mesh._parse_lines(os.path.join(self.state, "inbox", "%s.jsonl" % lane))
+
+
+class RelayBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="relaytest-")
+        self._saved = dict(os.environ)
+        self.a = Fleet(self.tmp, "alpha", KEY_A, TOKEN_A)
+        self.b = Fleet(self.tmp, "bravo", KEY_B, TOKEN_B)
+        self.a.configure({"bravo": {"pub": self.b.pub(), "allow": ["cx", "DECIDE"]}})
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx", "DECIDE"]}})
+        self.relay = FakeRelay()
+        self.relay.admit("alpha", TOKEN_A)
+        self.relay.admit("bravo", TOKEN_B)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._saved)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @contextlib.contextmanager
+    def at(self, fleet):
+        """Run as fleet `fleet`: its FLEET_STATE, fake bins, PATH."""
+        old = dict(os.environ)
+        os.environ.update(fleet.env())
+        os.environ.pop("FLEET_RELAY_CONFIG", None)
+        os.environ["PATH"] = fleet.bin + os.pathsep + old.get("PATH", "")
+        try:
+            yield
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+    def send(self, fleet, frm, to, text):
+        with self.at(fleet):
+            return mesh.deliver(frm, to, text)
+
+    def pump(self, fleet, token=None):
+        with self.at(fleet):
+            cfg = relay.load_config()
+            return relay.pump_once(cfg, FakeClient(self.relay, token or relay.relay_token(cfg)))
+
+    def round_trip(self):
+        """A pushes, B pulls and acks, A pulls the ack."""
+        self.pump(self.a)
+        rb = self.pump(self.b)
+        ra = self.pump(self.a)
+        return rb, ra
+
+    def texts(self, fleet, lane):
+        return [m["text"] for m in fleet.inbox(lane)]
+
+    def acks(self, fleet, lane):
+        return [m["text"] for m in fleet.inbox(lane) if m.get("text", "").startswith("RELAY-ACK")]
+
+
+class TestCase1Main(RelayBase):
+    def test_parked_lane_reached_reopened_and_acked(self):
+        res = self.send(self.a, "alice", "cx@bravo", "hello from alpha")
+        self.assertTrue(res.startswith("relayed cx@bravo (id "), res)
+        self.assertIn("ack pending", res)
+        self.assertNotIn("delivered", res)
+        self.assertEqual(self.b.inbox("cx"), [], "nothing reaches B before the relay moves it")
+        rb, ra = self.round_trip()
+        got = self.b.inbox("cx")
+        self.assertEqual([m["text"] for m in got], ["hello from alpha"])
+        self.assertEqual(got[0]["from"], "alice@alpha")
+        self.assertEqual(calls(self.b.fleet_bin), [["reopen", "cx", "--for-message"]], "parked lane not reopened")
+        self.assertEqual(calls(self.a.fleet_bin), [], "control: fleet A reopened nothing")
+        acks = self.acks(self.a, "alice")
+        self.assertEqual(len(acks), 1, acks)
+        self.assertRegex(acks[0], r"^RELAY-ACK [0-9a-f]{32} delivered cx@bravo: ")
+        self.assertEqual([r["status"] for r in rb["received"]], ["delivered"])
+        self.assertEqual([r["status"] for r in ra["received"]], ["acked"])
+        # the ack goes to the sender only, as a record line: no wake typed into alice's lane
+        self.assertEqual(calls(self.a.codex), [])
+
+    def test_queued_when_no_live_lane(self):
+        self.send(self.a, "alice", "DECIDE@bravo", "a call")
+        self.round_trip()
+        self.assertEqual(self.texts(self.b, "DECIDE"), ["a call"])
+        self.assertRegex(self.acks(self.a, "alice")[0], r" queued DECIDE@bravo: ")
+
+    def test_relay_sees_ciphertext_only(self):
+        self.send(self.a, "alice", "cx@bravo", "the secret plan")
+        self.pump(self.a)
+        self.assertEqual(len(self.relay.sent), 1)
+        body = self.relay.sent[0]
+        self.assertEqual(sorted(body), ["ct", "eph", "from", "id", "nonce", "to", "ts", "v"])
+        blob = json.dumps(body)
+        for plain in ("secret plan", "alice", "cx", "seq"):
+            self.assertNotIn(plain, blob)
+        self.assertNotIn(b"secret plan", base64.b64decode(body["ct"]))
+
+
+class TestCase2ExactlyOnce(RelayBase):
+    def test_relay_redelivery_reaches_inbox_once(self):
+        self.send(self.a, "alice", "cx@bravo", "once only")
+        self.pump(self.a)
+        self.relay.duplicate("bravo")
+        self.relay.duplicate("bravo")
+        rb = self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), ["once only"])
+        self.assertEqual([r["status"] for r in rb["received"]], ["delivered", "dup", "dup"])
+        self.pump(self.a)
+        self.assertEqual(len(self.acks(self.a, "alice")), 1, "duplicate acks reach the sender once")
+
+    def test_sender_push_retry_reaches_inbox_once(self):
+        """The agent died after the relay took the item but before saving its offset: it pushes again."""
+        self.send(self.a, "alice", "cx@bravo", "retry me")
+        self.pump(self.a)
+        with self.at(self.a):
+            os.unlink(relay.relay_dir("outbox.offset"))
+        self.pump(self.a)
+        self.pump(self.b)
+        self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), ["retry me"])
+
+    def test_pulled_again_after_lost_cursor(self):
+        self.send(self.a, "alice", "cx@bravo", "pull twice")
+        self.pump(self.a)
+        with self.at(self.b):
+            cfg = relay.load_config()
+            wire = self.relay.recv(TOKEN_B)["messages"][0]
+            body = {k: v for k, v in wire.items() if k != "cursor"}
+            first = relay.receive(cfg, body)
+            second = relay.receive(cfg, body)
+        self.assertEqual((first["status"], second["status"]), ("delivered", "dup"))
+        self.assertEqual(self.texts(self.b, "cx"), ["pull twice"])
+
+
+class TestCase3Order(RelayBase):
+    def test_send_order_kept_when_relay_reorders(self):
+        for i in range(1, 6):
+            self.send(self.a, "alice", "cx@bravo", "m%d" % i)
+        self.pump(self.a)
+        self.relay.reorder("bravo")
+        rb = self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), ["m1", "m2", "m3", "m4", "m5"])
+        self.assertIn("held", [r["status"] for r in rb["received"]], "control: the relay really reordered")
+
+    def test_gap_past_bound_delivers_the_rest(self):
+        for i in range(1, 4):
+            self.send(self.a, "alice", "cx@bravo", "g%d" % i)
+        self.pump(self.a)
+        del self.relay.queues["bravo"][0]  # seq 1 is lost for good
+        self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), [], "later messages wait for the gap")
+        os.environ["FLEET_RELAY_GAP_S"] = "0"
+        self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), ["g2", "g3"])
+
+    def test_per_sender_seq_is_per_pair(self):
+        self.send(self.a, "alice", "cx@bravo", "x")
+        self.send(self.a, "bob", "cx@bravo", "y")
+        with self.at(self.a):
+            seqs = [it["seq"] for _, it in relay.read_items()]
+        self.assertEqual(seqs, [1, 2])
+
+
+class TestCase4Refusals(RelayBase):
+    def outbox(self, fleet):
+        with self.at(fleet):
+            return relay.read_items()
+
+    def test_unknown_fleet_refused_nothing_written(self):
+        with self.at(self.a):
+            with self.assertRaises(ValueError) as cm:
+                mesh.deliver("alice", "cx@charlie", "who?")
+        self.assertIn("unknown fleet 'charlie'", str(cm.exception))
+        self.assertEqual(self.outbox(self.a), [])
+        self.assertFalse(os.path.exists(os.path.join(self.a.state, "inbox", "cx.jsonl")), "no local fallback")
+        self.assertFalse(os.path.exists(os.path.join(self.a.state, "inbox")), "no inbox written at all")
+
+    def test_unknown_fleet_via_peer_send_tool(self):
+        with self.at(self.a):
+            with self.assertRaises(ValueError):
+                mesh.t_peer_send({"from": "alice", "to": "cx@charlie", "text": "x"})
+
+    def test_no_relay_config_refused(self):
+        os.unlink(os.path.join(self.a.state, "relay.json"))
+        with self.at(self.a):
+            with self.assertRaises(ValueError) as cm:
+                mesh.deliver("alice", "cx@bravo", "x")
+        self.assertIn("no relay config", str(cm.exception))
+        self.assertEqual(self.outbox(self.a), [])
+
+    def test_bad_addresses_refused(self):
+        with self.at(self.a):
+            for bad in ("a@b@bravo", "@bravo", "cx@", "c/x@bravo", "cx@Bravo"):
+                with self.assertRaises(ValueError, msg=bad):
+                    mesh.deliver("alice", bad, "x")
+        self.assertEqual(self.outbox(self.a), [])
+
+    def test_lane_outside_allowlist_refused_and_acked(self):
+        self.send(self.a, "alice", "bob@bravo", "not allowed")
+        rb, _ = self.round_trip()
+        self.assertEqual(self.b.inbox("bob"), [])
+        self.assertEqual([r["status"] for r in rb["received"]], ["refused"])
+        acks = self.acks(self.a, "alice")
+        self.assertEqual(len(acks), 1)
+        self.assertRegex(acks[0], r" refused bob@bravo: bob is not on fleet bravo's allowlist")
+
+    def test_bad_token_refused_and_acked(self):
+        self.send(self.a, "alice", "cx@bravo", "bad token")
+        st = self.pump(self.a, token="tok-wrong")
+        self.assertEqual(st["refused"], 1)
+        self.assertEqual(self.relay.sent, [])
+        self.pump(self.b)
+        self.assertEqual(self.b.inbox("cx"), [])
+        acks = self.acks(self.a, "alice")
+        self.assertEqual(len(acks), 1)
+        self.assertRegex(acks[0], r" refused cx@bravo: refused before sending: the relay refused this fleet's token")
+        self.assertNotIn("tok-wrong", json.dumps(self.a.inbox("alice")))
+
+    def test_tampered_ciphertext_refused_and_acked(self):
+        self.send(self.a, "alice", "cx@bravo", "tamper me")
+        self.pump(self.a)
+        self.relay.tamper("bravo")
+        rb, _ = self.round_trip()
+        self.assertEqual(self.b.inbox("cx"), [])
+        self.assertEqual([r["status"] for r in rb["received"]], ["refused"])
+        acks = self.acks(self.a, "alice")
+        self.assertEqual(len(acks), 1)
+        self.assertRegex(acks[0], r" refused cx@bravo: refused by fleet bravo: the message failed authentication")
+
+    def test_tampered_does_not_use_up_the_seq(self):
+        """A forged copy is refused but the genuine message with the same id still gets through."""
+        self.send(self.a, "alice", "cx@bravo", "real one")
+        self.pump(self.a)
+        self.relay.duplicate("bravo")
+        self.relay.tamper("bravo", 0)
+        self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), ["real one"])
+
+    def test_unknown_sender_fleet_dropped(self):
+        """A fleet B has no key for: dropped and logged, nothing written, nothing acked (no key to seal with)."""
+        c = Fleet(self.tmp, "charlie", bytes(range(50, 82)), "tok-charlie-x")
+        c.configure({"bravo": {"pub": self.b.pub(), "allow": ["cx"]}})
+        self.relay.admit("charlie", "tok-charlie-x")
+        self.send(c, "alice", "cx@bravo", "from a stranger")
+        self.pump(c)
+        rb = self.pump(self.b)
+        self.assertEqual([r["status"] for r in rb["received"]], ["dropped"])
+        self.assertEqual(self.b.inbox("cx"), [])
+        with self.at(self.b):
+            self.assertEqual([it for _, it in relay.read_items()], [])
+
+    def test_forged_ack_from_relay_is_dropped(self):
+        """An ack the relay invents (wrong key) never reaches a sender's inbox."""
+        self.send(self.a, "alice", "cx@bravo", "x")
+        with self.at(self.a):
+            cfg = relay.load_config()
+            sent = relay.read_items()[0][1]
+            hdr = {"v": 1, "id": "f" * 32, "from": "bravo", "to": "alpha", "ts": sent["ts"]}
+            forged = fleet_seal.seal_item(bytes(range(200, 232)), self.a.pub_raw(), hdr,
+                                          {"kind": "ack", "of": sent["id"], "status": "delivered", "detail": "x"})
+            r = relay.receive(cfg, forged)
+        self.assertEqual(r["status"], "refused")
+        self.assertEqual(self.acks(self.a, "alice"), [])
+
+    def test_key_file_mode_checked(self):
+        os.chmod(self.a.key_file, 0o644)
+        self.send(self.a, "alice", "cx@bravo", "x")
+        with self.at(self.a):
+            cfg = relay.load_config()
+            with self.assertRaises(relay.RelayError) as cm:
+                relay.relay_key(cfg)
+        self.assertIn("chmod 600", str(cm.exception))
+        self.assertNotIn(fleet_seal.b64_encode(KEY_A), str(cm.exception))
+
+
+def _pub_raw(self):
+    return fleet_seal.x25519(self.key, fleet_seal.BASE_POINT)
+
+
+Fleet.pub_raw = _pub_raw
+
+
+class TestCase6Secrets(RelayBase):
+    def walk(self):
+        for top in (self.a.root, self.b.root):
+            for d, _, files in os.walk(top):
+                if d.endswith("secrets"):
+                    continue
+                for n in files:
+                    p = os.path.join(d, n)
+                    with open(p, "rb") as f:
+                        yield p, f.read()
+
+    def test_no_secret_in_any_state_file_log_argv_or_inbox(self):
+        self.send(self.a, "alice", "cx@bravo", "m1")
+        self.send(self.a, "alice", "bob@bravo", "m2")  # a refusal path too
+        self.round_trip()
+        self.pump(self.a, token="tok-wrong")  # and a bad-token path (logs it)
+        needles = [TOKEN_A, TOKEN_B, fleet_seal.b64_encode(KEY_A), fleet_seal.b64_encode(KEY_B)]
+        files = list(self.walk())
+        self.assertTrue(any(p.endswith("fleet.log") for p, _ in files), "control: a log was written")
+        self.assertTrue(any(p.endswith(".argv") for p, _ in files), "control: argv was recorded")
+        for p, data in files:
+            for n in needles:
+                self.assertNotIn(n.encode(), data, "secret found in %s" % p)
+        # control: the scan finds a planted secret
+        with open(os.path.join(self.a.state, "planted"), "w") as f:
+            f.write(TOKEN_A)
+        self.assertTrue(any(TOKEN_A.encode() in d for _, d in self.walk()), "control: scan must see a plant")
+        for k, v in os.environ.items():
+            for n in needles:
+                self.assertNotIn(n, v, "secret in env %s" % k)
+
+    def test_no_listening_socket(self):
+        real_bind, real_listen = socket.socket.bind, socket.socket.listen
+        opened = []
+
+        def bind(sock, addr):
+            opened.append(("bind", addr))
+            raise AssertionError("relay code bound a socket")
+
+        def listen(sock, *a):
+            opened.append(("listen",))
+            raise AssertionError("relay code listened")
+        socket.socket.bind, socket.socket.listen = bind, listen
+        try:
+            self.send(self.a, "alice", "cx@bravo", "no ports")
+            self.round_trip()
+            # control: the patch really catches a bind
+            with self.assertRaises(AssertionError):
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM).bind(("127.0.0.1", 0))
+        finally:
+            socket.socket.bind, socket.socket.listen = real_bind, real_listen
+        self.assertEqual(opened, [("bind", ("127.0.0.1", 0))])
+        self.assertEqual(self.texts(self.b, "cx"), ["no ports"])
+
+    def test_cli_needs_no_secret_on_argv(self):
+        env = dict(os.environ, **self.a.env())
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "lib", "fleet_relay.py"), "check"], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("fleet alpha, peers bravo", p.stdout)
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "lib", "fleet_relay.py"), "pub"], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(p.stdout.strip(), self.a.pub())
+        self.assertNotIn(fleet_seal.b64_encode(KEY_A), p.stdout + p.stderr)
+
+
+class TestCase7BareName(RelayBase):
+    def test_bare_name_is_local_and_ignores_relay_config(self):
+        with open(os.path.join(self.a.state, "relay.json"), "w") as f:
+            f.write("{ broken")
+        res = self.send(self.a, "alice", "bob", "local hello")
+        self.assertTrue(res.startswith("delivered alice -> bob"), res)
+        self.assertEqual(self.texts(self.a, "bob"), ["local hello"])
+        self.assertFalse(os.path.exists(os.path.join(self.a.state, "relay")), "bare send touched the relay dir")
+
+    def test_bare_invalid_name_still_refused_as_before(self):
+        with self.at(self.a):
+            with self.assertRaises(ValueError) as cm:
+                mesh.deliver("alice", "c/x", "x")
+        self.assertIn("invalid lane name", str(cm.exception))
+
+    def test_remote_sender_never_rearms_a_goal(self):
+        self.assertIsNone(mesh.rearm_reason("ROUTE@alpha", "about Q12", {"calls": ["Q12"]}))
+        self.assertIsNone(mesh.rearm_reason("DECIDE@alpha", "[answer Q12] a", {"calls": ["Q12"]}))
+        self.assertEqual(mesh.rearm_reason("tafk-x", "about Q12", {"calls": ["Q12"]}), "names Q12",
+                         "control: a local sender naming the call still re-arms")
+
+
+class TestSeal(unittest.TestCase):
+    def test_rfc7748_section_6_1(self):
+        a = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        b = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+        shared = bytes.fromhex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+        self.assertEqual(fleet_seal.x25519(a, fleet_seal.x25519(b, fleet_seal.BASE_POINT)), shared)
+        self.assertEqual(fleet_seal.x25519(b, fleet_seal.x25519(a, fleet_seal.BASE_POINT)), shared)
+
+    def test_rfc8439_section_2_8_2(self):
+        key = bytes(range(0x80, 0xa0))
+        nonce = bytes.fromhex("070000004041424344454647")
+        aad = bytes.fromhex("50515253c0c1c2c3c4c5c6c7")
+        pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, " \
+             b"sunscreen would be it."
+        ct = fleet_seal.seal(key, nonce, pt, aad)
+        self.assertEqual(ct[-16:].hex(), "1ae10b594f09e26a7e902ecbd0600691")
+        self.assertEqual(ct[:16].hex(), "d31a8d34648e60db7b86afbc53ef7ec2")
+        self.assertEqual(fleet_seal.open_(key, nonce, ct, aad), pt)
+
+    def test_every_header_field_is_authenticated(self):
+        a, b = KEY_A, KEY_B
+        pub_a = fleet_seal.x25519(a, fleet_seal.BASE_POINT)
+        pub_b = fleet_seal.x25519(b, fleet_seal.BASE_POINT)
+        import time
+        hdr = {"v": 1, "id": "a" * 32, "from": "alpha", "to": "bravo", "ts": int(time.time())}
+        w = fleet_seal.seal_item(a, pub_b, hdr, {"kind": "msg", "text": "x"})
+        roster = {"alpha": pub_a, "zulu": pub_a}
+        self.assertEqual(fleet_seal.open_item(b, "bravo", roster, w)["text"], "x")
+        for field, val in (("id", "b" * 32), ("ts", hdr["ts"] - 1), ("from", "zulu")):
+            bad = dict(w, **{field: val})
+            with self.assertRaises(ValueError, msg=field):
+                fleet_seal.open_item(b, "bravo", roster, bad)
+        with self.assertRaises(ValueError):
+            fleet_seal.open_item(b, "alpha", {"alpha": pub_a}, dict(w, to="alpha"))
+
+
+if __name__ == "__main__":
+    unittest.main()

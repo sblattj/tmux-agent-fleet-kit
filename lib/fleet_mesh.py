@@ -1473,7 +1473,16 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
     act on) to a parked, done or stopped lane writes the inbox line and stops, with no reopen and no wake; the lane
     reads it when it next opens. A desk turned off (fleet desks off, #268) or a lane night mode parked (#269) gets
     the inbox line only, the same way (hold_reason). A retired desk name
-    (RETIRED_DESKS) is delivered to its successor unless a roster lane still has that name."""
+    (RETIRED_DESKS) is delivered to its successor unless a roster lane still has that name.
+
+    NAME@FLEET (issue #93) goes to fleet_relay.send(): the relay outbox, never a local inbox. An unknown fleet is
+    refused; a bare NAME never touches the relay code or relay.json."""
+    if isinstance(to, str) and "@" in to:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import fleet_relay  # lazy: it imports this module
+        return fleet_relay.send(frm, to, text)
     _check_name(to)
     mapped = live_name(to)
     if mapped != to:
@@ -1559,7 +1568,10 @@ def read_goal_wait(name):
 
 
 def rearm_reason(frm, text, marker):
-    """Why a message from `frm` can unblock this wait, or None (peer chatter: no re-arm)."""
+    """Why a message from `frm` can unblock this wait, or None (peer chatter: no re-arm). A sender in another fleet
+    (NAME@FLEET, issue #93) never re-arms: calls and answers are local, whatever its text names."""
+    if "@" in (frm or ""):
+        return None
     if frm in (desk_name(), orch_name()) or frm in RETIRED_DESKS:
         return "from %s" % frm
     pl = marker.get("prLoop")
