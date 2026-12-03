@@ -916,6 +916,21 @@ def bundle_lines(fs):
         return ["WARN bundle check: %s" % e]
 
 
+def acp_perm_lines():
+    """Issue #292: 'WARN acp perm NAME: ...' per ACP lane whose perm log has downgrade, timed-out or no-option rows
+    (lib/fleet_acp_perm.py tick_lines). Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return []
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_acp_perm
+        return fleet_acp_perm.tick_lines(STATE)
+    except Exception as e:  # bookkeeping: never breaks the tick
+        return ["WARN acp perm check: %s" % e]
+
+
 def pr_ledger_tick(args):
     """Issue #213: the PR ledger's daily backfill (lib/fleet_pr_ledger.py tick), outside the roles.toml gate. Bounded by
     FLEET_PR_LEDGER_BUDGET; a line only on news (stderr under --json); --no-hooks skips it. Never fails tick."""
@@ -952,6 +967,8 @@ def cmd_tick_table(args):
         dl = desks_line(load_roster())
         if dl:
             print(dl)
+        for ln in acp_perm_lines():
+            print(ln)
         for ln in stale_mesh_lines():
             print(ln)
         for ln in unread_lines():
@@ -974,6 +991,8 @@ def cmd_tick_table(args):
     if dl:
         print(dl)
     for ln in bundle_lines(fs):
+        print(ln)
+    for ln in acp_perm_lines():
         print(ln)
     for ln in stale_mesh_lines():
         print(ln)
