@@ -380,6 +380,8 @@ printf '{"pid":%s,"name":"ghost"}\n' "$OSPID" > "$FLEET_CLAUDE_HOME/sessions/$OS
 argv_has() { local i; for i in $(seq 100); do ps -p "$1" -o args= 2>/dev/null | grep -qF -- "$2" && return 0; sleep 0.05; done; return 1; }
 argv_has "$GPID" "launch/ghost.sh"; argv_has "$OPID" "launch/ghost.sh"; argv_has "$LPID" "statelink/launch/ghost.sh"
 argv_has "$OCPID" "-n ghost"; argv_has "$SPID" "sleep 300"; argv_has "$OSPID" "sleep 300"
+# cleanup --apply parks quiet1 with a compact, typed only into a drawn prompt: wait for the stub's "> " row
+for _ in $(seq 100); do tm capture-pane -p -t "$p2" | grep -Eq '^> ?$' && break; sleep 0.05; done
 LATER=$(( $(date +%s) + 5 ))
 snap() { (cd "$FLEET_STATE" && find . -type f | sort | while read -r f; do cksum "$f"; done); tm list-windows -t "$FLEET_TMUX_SESSION" -F '#{window_name}' | sort; }
 before=$(snap)
