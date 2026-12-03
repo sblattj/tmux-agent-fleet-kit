@@ -62,7 +62,7 @@ class FileBase(RelayBase):
         self.src = os.path.join(self.tmp, "src")
         os.makedirs(self.src)
         for k in ("FLEET_RELAY_FILE_NACK_S", "FLEET_RELAY_FILE_RETRY_S", "FLEET_RELAY_FILE_ROUNDS",
-                  "FLEET_RELAY_FILE_MAX", "FLEET_RELAY_DROP"):
+                  "FLEET_RELAY_FILE_MAX", "FLEET_RELAY_DROP", "FLEET_RELAY_FILE_WINDOW"):
             os.environ.pop(k, None)
 
     def send_file(self, paths, to="cx@bravo", frm="alice"):
@@ -348,6 +348,36 @@ class TestWindow(FileBase):
         st = self.run_rounds(x)
         self.assertEqual(st["state"], "delivered", st)
         self.assertEqual(st["rounds"], 0)
+
+    def test_lost_last_chunk_is_asked_for_before_the_sender_retry(self):
+        os.environ["FLEET_RELAY_FILE_RETRY_S"] = "3600"  # only the receiver can save it
+        self.addCleanup(os.environ.pop, "FLEET_RELAY_FILE_RETRY_S", None)
+        meta = self.send_file([self.four_mib()])
+        self.relay.drop = {129}  # send 1 is the manifest, 2..129 the chunks: lose chunk 127, the last
+        self.pump(self.a)
+        self.pump(self.b)
+        self.assertEqual(self.dropped(meta["xfer"]), {})
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "0"
+        st = self.run_rounds(meta["xfer"], limit=6)
+        self.assertEqual(st["state"], "delivered", st)
+        self.assertEqual(st["rounds"], 1)
+
+    def test_progress_resets_the_round_count(self):
+        meta = self.send_file([self.four_mib()])
+        x = meta["xfer"]
+        with self.at(self.a):
+            path = rfile.sending_dir(x, "meta.json")
+        with open(path) as f:
+            m = json.load(f)
+        m["rounds"] = rfile.max_rounds()
+        with open(path, "w") as f:
+            json.dump(m, f)
+        self.relay.drop = {40}
+        self.pump(self.a)
+        self.pump(self.b)  # 127 chunks held: progress reports move got forward and clear the old rounds
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "0"
+        st = self.run_rounds(x, limit=6)
+        self.assertEqual(st["state"], "delivered", st)
 
     def test_default_cap_is_4_gib(self):
         os.environ.pop("FLEET_RELAY_FILE_MAX", None)

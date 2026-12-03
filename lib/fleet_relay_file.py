@@ -441,9 +441,15 @@ def on_nack(cfg, fleet, inner):
             return "dup", "transfer already %s" % meta["state"]
         n = meta["manifest"]["chunks"]
         missing = inner.get("missing") if isinstance(inner.get("missing"), list) else []
-        missing = sorted({i for i in missing if type(i) is int and 0 <= i < min(n, meta["next"])})
-        if type(inner.get("got")) is int:
-            meta["got"] = max(meta["got"], min(inner["got"], n))
+        # only chunks already sent, and at most a window of them, so one nack never puts more than the window back
+        missing = sorted({i for i in missing if type(i) is int and 0 <= i < min(n, meta["next"])})[:window()]
+        if type(inner.get("got")) is int and inner["got"] > meta["got"]:
+            meta["got"] = min(inner["got"], n)
+            meta["rounds"] = 0  # the bound is on rounds without progress, so a big transfer survives many losses
+            meta["last"] = time.time()
+        if not missing and not inner.get("manifest"):  # nothing sent is lost: a count report, not a round
+            _write_json(sending_dir(x, "meta.json"), meta)
+            return "progress", "%d chunks held" % meta["got"]
         if meta["rounds"] >= max_rounds():
             _finish_sender(meta, "failed", "fleet %s still misses %d chunks after %d resend rounds" % (
                 fleet, len(missing), meta["rounds"]))
@@ -472,9 +478,11 @@ def on_progress(cfg, fleet, inner):
             return "dropped", "progress for a transfer this fleet did not send there"
         if meta.get("state") in ("delivered", "failed"):
             return "dup", "transfer already %s" % meta["state"]
-        meta["got"] = max(meta["got"], min(got, meta["manifest"]["chunks"]))
-        meta["last"] = time.time()
-        _write_json(sending_dir(x, "meta.json"), meta)
+        if got > meta["got"]:  # only real progress resets the quiet clock and the round bound
+            meta["got"] = min(got, meta["manifest"]["chunks"])
+            meta["rounds"] = 0
+            meta["last"] = time.time()
+            _write_json(sending_dir(x, "meta.json"), meta)
     return "progress", "%d chunks held" % meta["got"]
 
 
@@ -678,7 +686,7 @@ def _on_manifest(cfg, fleet, inner):
             os.unlink(incoming_dir(fleet, x, "c", str(i)))
             have.discard(i)
         rec = {"xfer": x, "from_lane": from_lane, "to_lane": lane, "manifest": inner["manifest"],
-               "progress": now, "nacked": 0, "got": len(have), "top": max(have) + 1 if have else 0}
+               "progress": now, "nacked": 0, "got": len(have)}
         _write_json(path, rec)
     else:
         # the sender went quiet and sent the manifest again: tell it what is missing right away
@@ -722,7 +730,6 @@ def _on_chunk(cfg, fleet, inner):
     if rec is not None:
         rec["progress"] = time.time()
         rec["got"] = rec.get("got", 0) + 1
-        rec["top"] = max(rec.get("top", 0), i + 1)
         _write_json(incoming_dir(fleet, x, "meta.json"), rec)
         if rec["got"] >= n:
             done = _complete(cfg, fleet, x)
@@ -784,19 +791,18 @@ def _receiver_tick(cfg):
                 if quiet < nack_s():
                     continue
                 n = rec["manifest"]["chunks"]
-                missing, got = _missing(fleet, x, rec.get("top", n))
+                # every index not here, the tail included (a lost last chunk has nothing after it to show the gap);
+                # the sender drops the ones it has not sent yet, and with nothing left it takes this as a count report
+                missing, got = _missing(fleet, x, n)
                 rec["got"] = got
                 if got >= n:
                     _complete(cfg, fleet, x)
                     continue
                 rec["nacked"] = now
                 _write_json(path, rec)
-                if missing:
-                    _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": missing, "got": got})
-                    mesh.log("relay: file transfer %s from %s: asked for %d missing chunks" % (
-                        x, fleet, len(missing)))
-                else:  # nothing lost below what came: the sender may be waiting on a report that went missing
-                    _queue(cfg, fleet, {"kind": "file-progress", "xfer": x, "got": got})
+                _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": missing, "got": got})
+                mesh.log("relay: file transfer %s from %s: quiet, asked for chunks not yet here (%d held of %d)" % (
+                    x, fleet, got, n))
 
 
 def tick(cfg):

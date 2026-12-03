@@ -1846,8 +1846,9 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   fresh wire id (the relays dedup by id); `pump_once` long-polls with `wait=0` while chunks are pending. Window: the
   sender pushes fresh chunks only while `next - got < FLEET_RELAY_FILE_WINDOW` (1024), `got` being the receiver's
   last `file-progress` (sent every manifest `report` chunks, 16..256) or nack count; a full window with no report
-  counts as quiet for the retry timer, and a quiet receiver with nothing missing below its highest index re-sends
-  `file-progress` instead of a nack. A nack lists at most 3000 indexes, all below the highest index seen. Receiver:
+  counts as quiet for the retry timer. A quiet receiver nacks every index it lacks, the tail included (at most
+  3000 per nack); the sender resends only those it already sent, at most a window per nack, and a nack with none of
+  those is a count report, not a round. Rounds count losses without progress: a higher `got` resets them. Receiver:
   the peer must allow `to_lane` and not set `"files": false`; size within `FLEET_RELAY_FILE_MAX` (4 GiB); at most 8
   partials per peer. Once every chunk is in and the payload's and each file's SHA-256 match, files are written to
   `<drop>/.staging/<xfer>` and renamed to `<drop>/<fleet>/<xfer>` (`<drop>` = relay.json `self.files_dir`, else
