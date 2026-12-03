@@ -14,11 +14,14 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         read PR snapshots (JSONL, one per PR), evaluate each, start a loop for every PR that waits on us and has no
         loop; wake a parked one. One line per PR: START | LIVE | WAKE | SKIP | OWNED | FAIL. No prompt, no rollup to
         DECIDE. OWNED (issue #277): a live worker lane opened the PR (the PR ledger's opener), so no loop starts.
+        SKIP ... idle (issue #344): the PR is unchanged since the lane's last `update` (same fingerprint) and the lane
+        is on GOAL WAIT with every waiting call still open, so it is not reopened; a change or an answer wakes it.
   fleet pr-loop eval [FILE|-] [--as reviewer|author] [--ticket-re RE] [--json]
         the waiting-on-us predicate on one snapshot: state, reasons, next action. Exit 0 on valid input.
   fleet pr-loop ls [--json]          one line per loop: key as lane state "next action" updated
   fleet pr-loop update <repo>#<n> [FILE|-] [--ticket-re RE]
-        the loop lane records its latest snapshot evaluation (state, reasons, next) in the registry
+        the loop lane records its latest snapshot evaluation (state, reasons, next) and the snapshot's fingerprint
+        (seenFingerprint, issue #344) in the registry
   fleet pr-loop ack <repo>#<n> FILE <thread-id>...
         record threads as seen, nothing to post, at their current last comment (issue #265; local, posts nothing);
         eval, update and sweep read it, and a new comment on the thread raises it again
@@ -43,6 +46,7 @@ import argparse
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -555,6 +559,64 @@ def _apply_eval(entry, ev):
     return entry
 
 
+def fingerprint(snap):
+    """Issue #344: what the PR looks like to a loop pass, as a short hash: head sha, state, build, review state, our
+    stamp and last reviewed sha, each thread's resolved flag and last comment, the open tasks. Fetch noise (a fetch
+    time, field order, comment bodies already pinned by id) never changes it; a new commit, comment, review or build
+    result does."""
+    pr = snap.get("pr") or {}
+    threads = []
+    for th in snap.get("threads") or []:
+        if isinstance(th, dict):
+            last = last_comment(th)
+            threads.append([str(th.get("id") or ""), bool(th.get("resolved")),
+                            [str(last.get("id") or ""), str(last.get("at") or ""), str(last.get("author") or "")]
+                            if last else None, len(th.get("comments") or [])])
+    stamp = snap.get("myStamp") if isinstance(snap.get("myStamp"), dict) else {}
+    doc = {"head": pr.get("headSha") or "", "state": (pr.get("state") or "open").lower(),
+           "build": (pr.get("build") or "").lower(), "review": (pr.get("reviewState") or "").lower(),
+           "stamp": [stamp.get("value") or "", stamp.get("sha") or ""], "lastReviewed": snap.get("lastReviewedSha") or "",
+           "threads": sorted(threads, key=lambda t: t[0]),
+           "tasks": sorted(str(t.get("text") or "") for t in snap.get("tasks") or []
+                           if isinstance(t, dict) and t.get("open"))}
+    return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def idle_wait(entry, fp):
+    """Issue #344: the open call ids a parked loop lane waits on when a wake would find nothing new, else None. All
+    must hold: fp equals the fingerprint the lane recorded at its last `update`; the lane's goal-wait marker
+    ($FLEET_STATE/goal-wait/<lane>.json, written by `fleet-goal wait`) names this loop and at least one call, and its
+    goal file is not edited since; every one of those calls is still open in decisions.jsonl. Any doubt wakes."""
+    try:
+        lane, key = entry.get("lane"), entry.get("key")
+        if not fp or entry.get("seenFingerprint") != fp or not lane or not re.match(r"^[A-Za-z0-9_.-]+$", lane):
+            return None
+        with open(os.path.join(state_dir(), "goal-wait", lane + ".json")) as f:
+            m = json.load(f)
+        calls = [c for c in m.get("calls") or [] if isinstance(c, str) and c]
+        if m.get("prLoop") != key or not calls:
+            return None
+        g = m.get("goal") or ""
+        if not g or m.get("goalMtime") is None or os.path.getmtime(g) > float(m["goalMtime"]) + 1:
+            return None
+        rows = {}
+        with open(os.path.join(state_dir(), "decisions.jsonl")) as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(r, dict):
+                    for i in [r.get("id")] + list(r.get("aliases") or []):
+                        if i:
+                            rows[i] = r  # the last row for an id wins, as in fleet_mesh._find_row
+        if any((rows.get(c) or {}).get("status") != "open" for c in calls):
+            return None
+        return calls
+    except Exception:  # noqa: BLE001  never skip a wake on a bad marker or log
+        return None
+
+
 # ---------------------------------------------------------------- the loop lane's goal
 
 def goal_doc(key, role, lane, url="", host="github"):
@@ -920,6 +982,7 @@ def cmd_update(a):
             return None
         ev = evaluate(with_acks(s, d["loops"]), e.get("as"), a.ticket_re)
         _apply_eval(e, ev)
+        e["seenFingerprint"] = fingerprint(s)  # issue #344: what this pass saw; the sweep skips a wake while unchanged
         return ev
     ev = edit_registry(f)
     if ev is None:
@@ -1038,6 +1101,12 @@ def cmd_sweep(a):
                 was = (cur or {}).get("state")
                 edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
                 if verb == "PARKED" or was != WAITING:
+                    calls = idle_wait(cur or {}, fingerprint(s))
+                    if calls:  # issue #344: nothing new on the PR and the lane waits on open calls: no reopen
+                        print("SKIP %s idle lane=%s as=%s state=%s waiting=%s next=%s" % (
+                            key, lane, ev["as"], ev["state"], ",".join(calls),
+                            json.dumps("unchanged since the lane's last pass; it waits on the open call(s)")))
+                        continue
                     wake(key, "sweep: " + ev["next"])
                     verb = "WAKE"
             print("%s %s lane=%s as=%s state=%s next=%s" % (verb, key, lane, ev["as"], ev["state"],

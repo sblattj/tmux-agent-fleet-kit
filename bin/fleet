@@ -74,7 +74,9 @@
 #                                                       existing loop is not launched twice; a snapshot (FILE|-) lets it
 #                                                       derive --as; ROUTE or the human only
 #   fleet pr-loop sweep [FILE|-] [--as R] [--cli C]     PR snapshots (JSONL) -> start a loop for every PR waiting on us, wake a
-#                                                       parked one; one line per PR, no prompt, no rollup to DECIDE
+#                                                       parked one; one line per PR, no prompt, no rollup to DECIDE;
+#                                                       SKIP idle: PR unchanged since the lane's last pass and it waits
+#                                                       on open calls (#344), so it is not woken
 #   fleet pr-loop eval [FILE|-] [--json]                the waiting-on-us predicate per snapshot (JSON or JSONL): state, reasons, next
 #   fleet pr-loop ls [--json]                           one line per loop: key as lane state next updated
 #   fleet pr-loop update <repo>#<n> [FILE|-]            the loop lane records its latest evaluation in $FLEET_STATE/pr-loops.json

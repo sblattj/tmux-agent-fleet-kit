@@ -535,6 +535,12 @@ fleet pr-loop wake acme/widget#12 --why "new comment"
 fleet pr-loop discover                   # PENDING / TASK-CANDIDATE lines from the prSweep hosts in watch.json
 ```
 
+A parked loop lane whose PR waits on us is woken by the next sweep (`WAKE`), unless nothing changed since its last
+pass and it only waits on open DECIDE calls: then the sweep prints `SKIP acme/widget#12 idle lane=prl-widget-12 ...
+waiting=Q12` and leaves it parked (issue #344). Its `fleet pr-loop update` records the snapshot's fingerprint (head,
+state, build, reviews, each thread's last comment, open tasks); a new commit, comment, review or build result, or an
+answered call, wakes it again.
+
 More than one GitHub account (each owning its own repos)? List each account's owners on its prSweep github entry
 (`{"kind": "github", "account": "<login>", "owners": ["<owner>"]}`): every snapshot, wake re-snapshot and DECIDE
 subject read of that owner's PRs then runs as that account, and a PR by any listed account reads as ours, with no

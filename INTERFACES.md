@@ -1502,7 +1502,11 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
   writes to DECIDE: `START <key> lane=<lane> as=<role> state=waiting-on-us next="..."`, `LIVE <key> lane=<lane> ...` (a
   live loop already working the PR), `WAKE <key> lane=<lane> ...` (a parked loop, or a live one whose last recorded
   state was not waiting-on-us: woken through `fleet send`, never relaunched),
-  `SKIP <key> waiting-on-them|done as=<role> next="..."`, `SKIP <key> not-ours`,
+  `SKIP <key> idle lane=<lane> as=<role> state=waiting-on-us waiting=<call ids> next="..."` (#344: that loop is not
+  woken, because the snapshot's fingerprint equals the `seenFingerprint` its lane recorded at its last `update`, the
+  lane's `goal-wait/<lane>.json` marker names this loop and at least one call with its goal file unedited since, and
+  every one of those calls is still `open` in `decisions.jsonl`; any other case, or a marker or log it can't read,
+  wakes), `SKIP <key> waiting-on-them|done as=<role> next="..."`, `SKIP <key> not-ours`,
   `OWNED <key> lane=<lane> as=<role> state=waiting-on-us next="..."` (#277: a live worker lane opened the PR, so it
   lands it and no loop starts), or `FAIL <key> <why>`. The role is derived per PR (ownership below) unless `--as` is
   given. Exit 1 when any line is FAIL.
@@ -1519,7 +1523,9 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
 - `ls`: header `KEY AS LANE STATE NEXT UPDATED`, then one line per loop (`next` JSON-quoted), or `no pr-loops`.
   `--json`: a list of the registry entries.
 - `update`: evaluates the snapshot whose key matches (one object or JSONL; as the loop's recorded role) and records `state`, `reasons`, `next`, `actions`,
-  `updated` (and `headSha`, `branch`, `url`, `ticket` when known) in the registry. An unregistered key or a snapshot for
+  `updated` (and `headSha`, `branch`, `url`, `ticket` when known) in the registry, plus `seenFingerprint` (#344): a
+  16-hex hash of the snapshot's head sha, state, build, review state, our stamp and last reviewed sha, each thread's id,
+  resolved flag, last comment (id, time, author) and comment count, and the open tasks' text. A sweep never writes it. An unregistered key or a snapshot for
   no snapshot for the key fails (exit 2). Prints `OK updated <key> state=<state> next: <action>`.
 - `wake`: `fleet send <lane> "PR-LOOP WAKE <key> (<why>): refresh the snapshot and run one loop pass ..."`; delivery
   reopens a parked lane (lib/fleet_mesh.py). Unknown key: `FAIL`.

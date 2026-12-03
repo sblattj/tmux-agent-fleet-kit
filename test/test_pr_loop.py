@@ -943,6 +943,25 @@ class TestPerOwnerAccounts(StateCase):
             self.assertEqual(sorted(x.casefold() for x in s["me"]["ids"]), ["acme-one-dev", "acme-two-dev"], k)
             self.assertEqual(P.evaluate(s)["as"], "author", k)
 
+    def test_discover_and_lane_snapshot_fingerprint_alike(self):
+        """Issue #344: the sweep fingerprints discover's rows, the lane records the fingerprint of its own `snapshot
+        github`; for an unchanged PR they must match, or the idle skip never fires."""
+        out = os.path.join(self.state, "sweep.jsonl")
+        r = self.fleet("discover", "--out", out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(out) as f:
+            swept = {s["pr"]["key"]: s for s in map(json.loads, f)}
+        self.assertTrue(swept)
+        for key, s in swept.items():
+            r = self.snap(key)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(P.fingerprint(json.loads(r.stdout)), P.fingerprint(s), key)
+        # control that must differ: a new head on the PR changes the lane's snapshot fingerprint
+        self.stub["prs"]["acme-two/widget#7"]["headRefOid"] = OLD
+        self.write_stub()
+        r = self.snap("acme-two/widget#7")
+        self.assertNotEqual(P.fingerprint(json.loads(r.stdout)), P.fingerprint(swept["acme-two/widget#7"]))
+
     def test_decision_subject_read_runs_as_the_owner_account(self):
         import fleet_stale
         os.environ["PATH"], saved = self.path, os.environ.get("PATH")
@@ -1006,6 +1025,97 @@ class TestWatchWake(StateCase):
     def test_no_registry_no_wake(self):
         self.run_watch([self.ev(1, "acme/widget#12")])
         self.assertFalse(os.path.exists(os.path.join(self.state, "inbox", "prl-widget-12.jsonl")))
+
+
+class TestSweepSkipsIdleLoop(StateCase):
+    """Issue #344: the sweep never wakes a parked loop lane whose PR is unchanged since the lane's last `update` and
+    whose lane is on GOAL WAIT with every waiting call still open. A new head or an answered call still wakes it."""
+    KEY, LANE = "acme/widget#12", "prl-widget-12"
+    FAKE = os.path.join(ROOT, "test", "fixtures", "pr-loop", "fakefleet")
+
+    def setUp(self):
+        super().setUp()
+        P.put_loop({"key": self.KEY, "as": "reviewer", "lane": self.LANE, "state": "waiting-on-us",
+                    "next": "x", "actions": [], "reasons": []})
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump({self.LANE: {"name": self.LANE, "cli": "claude", "role": "worker", "status": "parked"}}, f)
+        self.snap = base_snap(myStamp=None)  # no stamp from us: waits on us
+        self.write("snap.json", self.snap)
+        r = self.fleet("update", self.KEY, os.path.join(self.state, "snap.json"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        os.makedirs(os.path.join(self.state, "pr-loops"), exist_ok=True)
+        self.goal = os.path.join(self.state, "pr-loops", self.LANE + ".goal.json")
+        self.write(self.goal, {"goal": "pr loop"})
+        self.write(os.path.join("goal-wait", self.LANE + ".json"),
+                   {"lane": self.LANE, "goal": self.goal, "calls": ["Q12"], "prLoop": self.KEY,
+                    "prLoopState": "waiting-on-us", "goalMtime": os.path.getmtime(self.goal)})
+        self.decision("open")
+
+    def write(self, rel, obj):
+        p = os.path.join(self.state, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            json.dump(obj, f)
+
+    def decision(self, status):
+        with open(os.path.join(self.state, "decisions.jsonl"), "w") as f:
+            f.write(json.dumps({"id": "Q12", "from": self.LANE, "question": "approve?", "status": status}) + "\n")
+
+    def sweep(self, snap):
+        self.write("sweep.jsonl", snap)
+        r = self.fleet("sweep", os.path.join(self.state, "sweep.jsonl"), FLEET_BIN=self.FAKE)
+        log = os.path.join(self.state, "fake.log")
+        sends = []
+        if os.path.exists(log):
+            with open(log) as f:
+                sends = f.readlines()
+        return r, [ln for ln in sends if ln.startswith("send ")]
+
+    def test_unchanged_pr_and_open_call_is_skip(self):
+        r, sends = self.sweep(self.snap)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 idle lane=prl-widget-12 .*waiting=Q12")
+        self.assertEqual(sends, [])
+
+    def test_new_head_wakes(self):
+        snap = copy.deepcopy(self.snap)
+        snap["pr"]["headSha"] = OLD
+        r, sends = self.sweep(snap)
+        self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
+        self.assertEqual(len(sends), 1, sends)
+
+    def test_new_comment_wakes(self):
+        snap = copy.deepcopy(self.snap)
+        snap["threads"][0]["comments"].append({"author": "dev-example", "at": "2026-11-21T09:00:00Z", "body": "ping"})
+        r, sends = self.sweep(snap)
+        self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
+        self.assertEqual(len(sends), 1, sends)
+
+    def test_answered_call_wakes(self):
+        self.decision("answered")
+        r, sends = self.sweep(self.snap)
+        self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
+        self.assertEqual(len(sends), 1, sends)
+
+    def test_no_goal_wait_marker_wakes(self):
+        os.remove(os.path.join(self.state, "goal-wait", self.LANE + ".json"))
+        r, sends = self.sweep(self.snap)
+        self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
+        self.assertEqual(len(sends), 1, sends)
+
+    def test_goal_edited_after_the_wait_wakes(self):
+        st = os.stat(self.goal)
+        os.utime(self.goal, (st.st_atime, st.st_mtime + 10))
+        r, sends = self.sweep(self.snap)
+        self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
+        self.assertEqual(len(sends), 1, sends)
+
+    def test_fingerprint_ignores_fetch_noise_and_tracks_changes(self):
+        a = P.fingerprint(self.snap)
+        self.assertEqual(a, P.fingerprint(dict(copy.deepcopy(self.snap), fetchedAt="2026-12-01T00:00:00Z")))
+        b = copy.deepcopy(self.snap)
+        b["pr"]["build"] = "failing"
+        self.assertNotEqual(a, P.fingerprint(b))
 
 
 class TestSpendCapYes(unittest.TestCase):
