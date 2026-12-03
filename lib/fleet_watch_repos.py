@@ -373,13 +373,24 @@ def problem_repos(state=None):
     for r in all_accepted(state):
         acc.setdefault(r.lower(), r)
     keys = list(dict.fromkeys(r.lower() for r in narrow)) if narrow else list(acc)
-    return [acc[k] for k in keys if k in acc]
+    found = [acc[k] for k in keys if k in acc]
+    try:  # #327: a work call probes only work owners' repos (fleet_probe_hear.work_filter), the same rule
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fleet_probe_hear", os.path.join(HERE, "fleet_probe_hear.py"))
+        H = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(H)
+        return H.work_filter(pr, found, state=state)
+    except Exception:
+        return []
 
 
 def problem_line(state=None):
     rs = problem_repos(state)
     if rs:
         return "problem probes: %d accepted repo(s), during a live whosaid call only" % len(rs)
+    if all_accepted(state):
+        return ("problem probes: idle, no accepted work repo (a work call probes only repos of probe.workOwners or "
+                "a prSweep github entry marked \"work\": true; probe.callScope \"personal\" lifts that)")
     return ("problem probes: idle, no accepted repo to search (accept repos with `fleet watch repos accept`; "
             "probe.problemRepos in listener.json only narrows that list)")
 

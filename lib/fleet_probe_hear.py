@@ -30,13 +30,20 @@ problemRepos never adds an unaccepted repo and aliases.default adds none. Nothin
 call (#166): between call_started and call_ended on the stream, else while a live transcript ($FLEET_LIVE_GLOB, see
 fleet_live_nudge) is still growing and its meta does not say ended. An explicit call_ended wins; unknown is not live.
 
+Work calls (issue #327): the stream carries no call source, so every call is a work call unless probe.callScope is
+"personal". A work call's problem candidates and PROBE-ASK targets keep only repos of a work owner (probe.workOwners,
+plus the owners of a watch.json prSweep github entry marked "work": true); nothing fits, nothing is sent and a note
+says so, never a fallback to other accepted repos. A call proxied to another box (call_proxied: a `whosaid live pull`
+mirror, or a running `whosaid live serve`) sends nothing at all, whatever the config.
+
 Filter, per call: one ask per target and one problem probe per problem (dedup); at most probe.maxPerCall asks (default 5); at least probe.minGapSec
 seconds between asks (default 60). A target dropped by the cap or the gap is noted once and not queued for later.
 Lines that look like secrets are never sent. It only sends a message: nothing is written to a source system.
 
 Config: the "probe" object of listener.json ($FLEET_STATE/listener.json, or --config FILE):
   {"probe": {"enabled": true, "aliases": {"WID": "acme/widget", "default": "acme/widget"},
-             "problemRepos": ["acme/platform"], "problems": true, "maxPerCall": 5, "minGapSec": 60}}
+             "problemRepos": ["acme/platform"], "problems": true, "maxPerCall": 5, "minGapSec": 60,
+             "workOwners": ["acme"], "callScope": "work"}}
 """
 import argparse
 import json
@@ -57,7 +64,13 @@ R_URL = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,3
 R_REF = re.compile(r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9._-]{0,99})/([A-Za-z0-9._-]{1,100})#(\d+)\b")
 R_BARE = re.compile(r"\b(?:pr|pull request|merge request|mr|build|run|pipeline|issue|ticket)\s*#?\s*(\d+)\b|(?<![\w/])#(\d+)\b",
                     re.I)
-DEFAULTS = {"enabled": True, "aliases": {}, "maxPerCall": 5, "minGapSec": 60, "problems": True, "problemRepos": []}
+DEFAULTS = {"enabled": True, "aliases": {}, "maxPerCall": 5, "minGapSec": 60, "problems": True, "problemRepos": [],
+            "workOwners": [], "callScope": None}
+# Issue #327: the live call stream carries no call source, so a call is a work call unless the box says otherwise
+# (probe.callScope "personal"). The one switch for that default.
+DEFAULT_SCOPE = "work"
+SCOPES = ("work", "personal")
+_OWNER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 
 # Issue #144: a problem statement on the call. Each pattern names the kind of problem it is.
 PROBLEM_PATTERNS = [
@@ -86,7 +99,50 @@ def config(raw):
     c["minGapSec"] = float(c.get("minGapSec", 60))
     c["problems"] = bool(c.get("problems", True))
     c["problemRepos"] = [str(r) for r in list(c.get("problemRepos") or []) if valid_target(str(r))]
+    c["workOwners"] = [str(o) for o in list(c.get("workOwners") or []) if _OWNER.match(str(o))]
+    c["callScope"] = c.get("callScope") if c.get("callScope") in SCOPES else DEFAULT_SCOPE
     return c
+
+
+def _watch_repos_mod():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("fleet_watch_repos", os.path.join(LIB, "fleet_watch_repos.py"))
+    wr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wr)
+    return wr
+
+
+def work_owners(cfg, state=None):
+    """Issue #327: the GitHub owners a work call may probe: probe.workOwners, plus the `owners` of every watch.json
+    prSweep github entry marked "work": true. Lowercased; [] when none, so a work call probes nothing."""
+    out = [o.lower() for o in config(cfg).get("workOwners") or []]
+    try:
+        w = _watch_repos_mod()._watch_cfg(state) or {}
+    except Exception:
+        w = {}
+    for h in ((w.get("prSweep") or {}).get("hosts") or []):
+        if isinstance(h, dict) and h.get("kind") == "github" and h.get("work") is True:
+            out += [str(o).lower() for o in (h.get("owners") or []) if _OWNER.match(str(o))]
+    return list(dict.fromkeys(out))
+
+
+def is_work_repo(repo, owners):
+    return str(repo or "").split("/", 1)[0].lower() in set(owners or [])
+
+
+def work_filter(cfg, repos, owners=None, state=None):
+    """Issue #327: the repos a probe built from this box's call text may aim at. A personal-scope box keeps them all;
+    a work call keeps only work owners' repos. `owners` (work_owners) is read when not given."""
+    if config(cfg)["callScope"] == "personal":
+        return list(repos or [])
+    owners = work_owners(cfg, state) if owners is None else owners
+    return [r for r in repos or [] if is_work_repo(r, owners)]
+
+
+WORK_NOTE = ("not a work repo: a work call probes only repos of probe.workOwners or a prSweep github entry marked "
+             "\"work\": true")
+NO_WORK_NOTE = ("no work repo to search: a work call probes only accepted repos of probe.workOwners or a prSweep "
+                "github entry marked \"work\": true; nothing else is searched")
 
 
 def problem_kind(text):
@@ -182,8 +238,11 @@ class ProbeAsks:
     problem(text, speaker, clock, statement, candidates) starts one problem probe and returns the line it sent
     (issue #144); None (the default) turns problem detection off for this caller."""
 
-    def __init__(self, cfg, send, note=None, now=time.time, is_secret=None, problem=None, live=None, accepted=None):
+    def __init__(self, cfg, send, note=None, now=time.time, is_secret=None, problem=None, live=None, accepted=None,
+                 owners=None, proxied=None):
         self.cfg = config(cfg)
+        self.proxied = proxied or call_proxied  # #327: a proxied call starts no probe at all
+        self.owners = owners or (lambda: work_owners(self.cfg))  # #327: read at each line, like the accepted list
         self.send = send
         self.problem = problem
         self.accepted = accepted or accepted_repos  # #181: read at each problem, so an accept or drop applies at once
@@ -199,6 +258,7 @@ class ProbeAsks:
         self.dropped = set()
         self.last = None
         self.problems = []  # the first line of each problem probed (or dropped) this call
+        self.proxied_noted = False
 
     def hear(self, text, speaker="", clock="", call_id=None):
         """One final line of the call. Returns the PROBE-ASK lines sent for it."""
@@ -206,13 +266,31 @@ class ProbeAsks:
             self.new_call(call_id)
         if not self.cfg["enabled"] or not text or self.is_secret(text):
             return []
+        try:
+            proxied = bool(self.proxied())
+        except Exception:
+            proxied = True
+        if proxied:  # #327: checked before any match, so nothing from a proxied call is sent
+            if not self.proxied_noted:
+                self.proxied_noted = True
+                self.note("probes off: %s" % PROXIED_NOTE)
+            return []
         sent = []
         targets = mentions(text, self.cfg["aliases"])
         if not targets:
             return self._hear_problem(text, speaker, clock)
+        try:
+            owners = self.owners()
+        except Exception:
+            owners = []
         for target in targets:
             if target in self.asked:
                 continue  # dedup: one ask per target per call
+            if not work_filter(self.cfg, [target], owners):  # #327: a work line never goes to a non-work repo
+                if target not in self.dropped:
+                    self.dropped.add(target)
+                    self.note("probe ask for %s not sent (%s)" % (target, WORK_NOTE))
+                continue
             why = self._gate()
             if why:
                 if target not in self.dropped:
@@ -244,11 +322,16 @@ class ProbeAsks:
         self.problems.append(text)
         short = " ".join(text.split())[:60]
         try:
-            cands = problem_candidates(self.cfg, self.accepted())
+            any_cands = problem_candidates(self.cfg, self.accepted())
+        except Exception:
+            any_cands = []
+        try:
+            cands = work_filter(self.cfg, any_cands, self.owners())  # #327: no fallback to non-work repos
         except Exception:
             cands = []
-        why = None if cands else ("no accepted repo to search: the human accepts repos with `fleet watch repos "
-                                  "accept`; probe.problemRepos only narrows that list")
+        why = None if cands else (NO_WORK_NOTE if any_cands else (
+            "no accepted repo to search: the human accepts repos with `fleet watch repos accept`; "
+            "probe.problemRepos only narrows that list"))
         if not why:
             try:
                 live = bool(self.live())
@@ -269,6 +352,42 @@ class ProbeAsks:
         self.asked["problem:%d" % len(self.problems)] = clock
         self.last = self.now()
         return [line]
+
+
+SERVE_PATTERN = r"whosaid[^ ]* +live +serve"
+PROXIED_NOTE = "this call is proxied to another box (whosaid live serve or pull): no probe, whatever the config"
+
+
+def call_proxied(now=None):
+    """Issue #327: the call is proxied to another box, so no probe starts from it, whatever the config. Proxied: a
+    live transcript ($FLEET_LIVE_GLOB) still growing, not ended, whose meta says "source": "remote:<url>" (this box
+    mirrors another one's call with `whosaid live pull`), or a running `whosaid live serve` (this box serves its call
+    to another; $FLEET_LIVE_SERVE_PATTERN, a pgrep -f regex, overrides the match). Doubt (pgrep fails) is proxied."""
+    import subprocess
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fleet_live_nudge", os.path.join(LIB, "fleet_live_nudge.py"))
+        ln = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ln)
+        import glob as _glob
+        t = time.time() if now is None else now
+        for p in _glob.glob(ln.live_glob()):
+            try:
+                m = ln.meta(p)
+                if (os.path.isfile(p) and t - os.path.getmtime(p) <= ln.grow_secs() and not m.get("ended")
+                        and str(m.get("source") or "").startswith("remote:")):
+                    return True
+            except OSError:
+                continue
+    except Exception:
+        return True
+    pat = os.environ.get("FLEET_LIVE_SERVE_PATTERN") or SERVE_PATTERN
+    try:
+        rc = subprocess.run(["pgrep", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=10).returncode
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return rc != 1  # 0: a serve runs; 1: none; anything else: doubt
 
 
 def live_call_active(now=None):
@@ -293,12 +412,13 @@ def live_call_active(now=None):
     return False
 
 
-def start_problem(text, speaker, clock, statement, candidates, cli="claude"):
+def start_problem(text, speaker, clock, statement, candidates, cli="claude", probe_cfg=None):
     """Register one problem probe (fleet_probe.start_problem) and return the PROBE-REQUEST it sent ROUTE, or raise
     with why it didn't start (LISTEN auto off, no live call, nuked, busy)."""
     import fleet_probe
     pid, res = fleet_probe.start_problem(candidates, statement, text, speaker=speaker, clock=clock, cli=cli,
-                                           live_checked=True)  # #208: the caller heard it on a live call
+                                           live_checked=True,  # #208: the caller heard it on a live call
+                                           probe_cfg=probe_cfg)  # #327: the caller's own probe config
     first = (res or "").split("\n")[0]
     if not first.startswith("PROBE-REQUEST"):
         raise ValueError(first[:200] or "not started")
@@ -326,7 +446,7 @@ def read_cfg(path):
     return json.loads(text) if text.strip() else {}
 
 
-def run(stream, cfg, send, note, is_secret, parse, problem=None, live=None, accepted=None):
+def run(stream, cfg, send, note, is_secret, parse, problem=None, live=None, accepted=None, proxied=None):
     """Drive ProbeAsks from a line stream. Returns the count of asks and problem probes sent.
     Issue #166: the stream's own call events say whether a call is active (call_started or an utterance event of a
     session that has not ended: yes; call_ended: no); with no event seen yet, `live` (default live_call_active) does."""
@@ -335,7 +455,7 @@ def run(stream, cfg, send, note, is_secret, parse, problem=None, live=None, acce
     fallback = live or live_call_active
     pa = ProbeAsks(cfg, send, note, is_secret=is_secret, problem=problem,
                    live=lambda: seen["live"] if seen["live"] is not None else fallback(),
-                   accepted=accepted)
+                   accepted=accepted, proxied=proxied)
     n = ended = 0
     for raw in stream:
         line = raw.strip()
@@ -397,7 +517,7 @@ def main(argv):
             print("NOTE " + s, flush=True)
 
     def problem(text, speaker, clock, statement, candidates):
-        line = start_problem(text, speaker, clock, statement, candidates)
+        line = start_problem(text, speaker, clock, statement, candidates, probe_cfg=(raw or {}).get("probe") or {})
         if a.plain and line:
             print(line, flush=True)
         return line

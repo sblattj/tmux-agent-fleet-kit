@@ -686,7 +686,8 @@ class Listener:
 
     def _probe_problem(self, text, speaker, clock, statement, candidates):
         """Issue #144: one problem probe (LISTEN registers it and sends ROUTE the PROBE-REQUEST); raises when refused."""
-        line = probe_hear.start_problem(text, speaker, clock, statement, candidates)
+        line = probe_hear.start_problem(text, speaker, clock, statement, candidates,
+                                        probe_cfg=self.cfg.get("probe"))  # #327: this listener's work owners
         self.probe_asks.append(line)
         return line
 

@@ -194,7 +194,8 @@ that is able to do any of those; changing a DECIDE rule or a deny list. **Not a 
 **Problem probes from WATCH (#144).** A line on a live call that states a problem but names no PR, ticket or repo
 (a timeout, a slowdown, a regression, a failure, an unknown cause) starts one read-only problem probe across
 the repos the human accepted (#181), narrowed to `probe.problemRepos` when that is set; nothing accepted means no
-problem probe. WATCH's `fleet probe hear` registers it and sends ROUTE its
+problem probe. On a work call (every call unless `probe.callScope` is "personal", #327) only work owners' repos
+count, and a call proxied to another box starts no probe at all. WATCH's `fleet probe hear` registers it and sends ROUTE its
 `PROBE-REQUEST`, the only line WATCH ever sends ROUTE; the same caps, dedup and secret filter as PROBE-ASK hold, and
 WATCH auto off stops it. It starts only during an active whosaid call (#166): between `call_started` and `call_ended` on
 the stream, else while a live transcript is still growing and its meta does not say ended. The probe reports up to three solutions; DECIDE shows them as `fix 1..N` (quotes, cost as the

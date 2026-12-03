@@ -284,11 +284,14 @@ class TestSolutionCall(Base):
         os.makedirs(os.path.join(self.state, "watch"), exist_ok=True)  # #181: LISTEN probes only accepted repos
         with open(os.path.join(self.state, "watch", "accepted-repos.json"), "w") as f:
             json.dump({"default": "acme", "accounts": {"acme": ["acme/platform", "acme/widget"]}}, f)
+        with open(os.path.join(self.state, "listener.json"), "w") as f:  # #327: acme is the work owner
+            json.dump({"probe": {"workOwners": ["acme"]}}, f)
         live = os.path.join(self.tmp, "live")  # #166/#208: LISTEN starts problem probes only during a live call
         os.makedirs(live, exist_ok=True)
         with open(os.path.join(live, "call.jsonl"), "w") as f:
             f.write(json.dumps({"meta": {"started": T0}}) + "\n")
         os.environ["FLEET_LIVE_GLOB"] = os.path.join(live, "*.jsonl")
+        os.environ["FLEET_LIVE_SERVE_PATTERN"] = "fleet-test-no-serve-327-zq"  # #327: ignore a real `whosaid live serve`
 
     def solution_probe(self, pick=None, sols=None):
         self.as_role("listen", "LISTEN")

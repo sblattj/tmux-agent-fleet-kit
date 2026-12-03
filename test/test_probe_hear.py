@@ -24,6 +24,7 @@ PFX = os.path.join(ROOT, "test", "fixtures", "listen", "problem-call.jsonl")  # 
 sys.path.insert(0, LIB)
 
 ALIASES = {"WID": "acme/datepicker", "widget": "acme/widget", "gadget": "acme/gadget", "default": "acme/docs"}
+WORK_OWNERS = ["acme", "zeta"]  # #327: the invented work orgs (test_probe_hear_work covers the non-work cases)
 
 
 def load(name):
@@ -48,9 +49,13 @@ class Base(unittest.TestCase):
         self.env = {"FLEET_STATE": self.state, "FLEET_NAME": "LISTEN", "FLEET_DECIDE": "DECISIONS",
                     "FLEET_ROUTE": "ORCHESTRATOR", "FLEET_TMUX_SOCKET": "probehear-none", "FLEET_ROLE": "",
                     # #166: problem probes need an active call; never read the real machine's live transcripts
-                    "FLEET_LIVE_GLOB": os.path.join(self.tmp, "live", "*.jsonl")}
+                    "FLEET_LIVE_GLOB": os.path.join(self.tmp, "live", "*.jsonl"),
+                    # #327: a `whosaid live serve` running on this machine must not turn these probes off
+                    "FLEET_LIVE_SERVE_PATTERN": "fleet-test-no-serve-327-zq"}
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
+        with open(os.path.join(self.state, "listener.json"), "w") as f:  # #327: the invented orgs are work owners
+            json.dump({"probe": {"workOwners": WORK_OWNERS}}, f)
 
     def tearDown(self):
         for k, v in self._saved.items():
@@ -61,6 +66,8 @@ class Base(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def write_cfg(self, probe):
+        probe = dict(probe)
+        probe.setdefault("workOwners", WORK_OWNERS)  # #327: a work call probes only work owners' repos
         p = os.path.join(self.tmp, "listener.json")
         with open(p, "w") as f:
             json.dump({"probe": probe}, f)
@@ -162,7 +169,7 @@ class FilterUnitTest(Base):
         self.sent, self.notes = [], []
 
     def pa(self, **cfg):
-        c = {"aliases": ALIASES}
+        c = {"aliases": ALIASES, "workOwners": WORK_OWNERS}
         c.update(cfg)
         return self.H.ProbeAsks(c, self.sent.append, self.notes.append, now=lambda: self.t[0])
 
@@ -210,7 +217,7 @@ class ListenTest(Base):
 
     def test_listener_sends_probe_asks(self):
         L = load("fleet_listen")
-        cfg = L.load_config({"probe": {"aliases": ALIASES, "minGapSec": 0}, "batchSec": 0})
+        cfg = L.load_config({"probe": {"aliases": ALIASES, "minGapSec": 0, "workOwners": WORK_OWNERS}, "batchSec": 0})
         lis = L.Listener(cfg)
         with open(FX) as f:
             for raw in f:
@@ -225,7 +232,8 @@ class ListenTest(Base):
 
     def test_listener_cap_note(self):
         L = load("fleet_listen")
-        lis = L.Listener(L.load_config({"probe": {"aliases": ALIASES, "minGapSec": 0, "maxPerCall": 1}, "batchSec": 0}))
+        lis = L.Listener(L.load_config({"probe": {"aliases": ALIASES, "minGapSec": 0, "maxPerCall": 1,
+                                                    "workOwners": WORK_OWNERS}, "batchSec": 0}))
         for text in ("acme/widget#12 failed", "and acme/gadget#3 too"):
             lis.feed(L.parse_utterance(json.dumps({"clock": "09:00:01", "speaker": "A", "text": text})))
         lis.flush()
@@ -247,7 +255,8 @@ class ListenProblemTest(Base):
         self.accept(["acme/platform"])  # #181: problem probes search only accepted repos
         self.live_call()  # #166: a live whosaid call is growing
         L = load("fleet_listen")
-        lis = L.Listener(L.load_config({"probe": {"problemRepos": ["acme/platform"], "minGapSec": 0}, "batchSec": 0}))
+        lis = L.Listener(L.load_config({"probe": {"problemRepos": ["acme/platform"], "minGapSec": 0,
+                                                    "workOwners": WORK_OWNERS}, "batchSec": 0}))
         old = os.environ.get("FLEET_ROLE")
         os.environ["FLEET_ROLE"] = "listen"
         try:
@@ -522,7 +531,7 @@ class ProblemFilterTest(Base):
         return "PROBE-REQUEST probe-%d %s" % (len(self.started), cands[0])
 
     def pa(self, **cfg):
-        c = {"aliases": ALIASES, "problemRepos": ["acme/platform"]}
+        c = {"aliases": ALIASES, "problemRepos": ["acme/platform"], "workOwners": WORK_OWNERS}
         c.update(cfg)
         return self.H.ProbeAsks(c, self.sent.append, self.notes.append, now=lambda: self.t[0], problem=self.start,
                                 live=lambda: True, accepted=lambda: ["acme/platform"])  # #166: these lines are heard during an active call
@@ -573,13 +582,13 @@ class ProblemFilterTest(Base):
         self.assertEqual(len(self.started), 1, "a dropped problem is not queued or retried this call")
 
     def test_secret_problem_line_dropped(self):
-        p = self.H.ProbeAsks({"problemRepos": ["acme/platform"], "minGapSec": 0}, self.sent.append,
+        p = self.H.ProbeAsks({"problemRepos": ["acme/platform"], "minGapSec": 0, "workOwners": WORK_OWNERS}, self.sent.append,
                              self.notes.append, is_secret=lambda s: "sk-" in s, problem=self.start)
         p.hear("the key sk-test-FAKE0123 keeps failing", "A", "10:00:00")
         self.assertEqual(self.started, [])
 
     def test_no_problem_callback_means_no_problem_probes(self):
-        p = self.H.ProbeAsks({"problemRepos": ["acme/platform"], "minGapSec": 0}, self.sent.append,
+        p = self.H.ProbeAsks({"problemRepos": ["acme/platform"], "minGapSec": 0, "workOwners": WORK_OWNERS}, self.sent.append,
                              self.notes.append)
         self.assertEqual(p.hear("the nightly build has timed out twice", "A", "10:00:00"), [])
 
@@ -667,12 +676,13 @@ class AcceptedCandidatesTest(Base):
     def test_repos_accepted_reports_the_accepted_candidates(self):
         self.accept(["acme/widget"])
         with open(os.path.join(self.state, "listener.json"), "w") as f:
-            json.dump({"probe": {"problemRepos": ["acme/platform"], "aliases": {"default": "acme/docs"}}}, f)
+            json.dump({"probe": {"problemRepos": ["acme/platform"], "aliases": {"default": "acme/docs"},
+                                 "workOwners": WORK_OWNERS}}, f)
         r = subprocess.run([FLEET, "watch", "repos", "accepted", "--json"], capture_output=True, text=True,
                            timeout=60, env=dict(os.environ))
         self.assertEqual(json.loads(r.stdout)["problemRepos"], [], r.stdout + r.stderr)
         with open(os.path.join(self.state, "listener.json"), "w") as f:
-            json.dump({"probe": {}}, f)
+            json.dump({"probe": {"workOwners": WORK_OWNERS}}, f)
         r = subprocess.run([FLEET, "watch", "repos", "accepted", "--json"], capture_output=True, text=True,
                            timeout=60, env=dict(os.environ))
         self.assertEqual(json.loads(r.stdout)["problemRepos"], ["acme/widget"], r.stdout + r.stderr)

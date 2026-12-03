@@ -878,7 +878,7 @@ def write_problem_brief(pid, candidates, statement, heard):
     return p
 
 
-def start_problem(candidates, statement, text, speaker="", clock="", cli="claude", live_checked=False):
+def start_problem(candidates, statement, text, speaker="", clock="", cli="claude", live_checked=False, probe_cfg=None):
     """Issue #144: LISTEN heard a problem on a live call that names no repo (issue #208: LISTEN took this from WATCH).
     Queue one read-only problem probe across `candidates` (the first is cloned) and send ROUTE the PROBE-REQUEST
     itself, from LISTEN: the one line LISTEN sends ROUTE. Refused while LISTEN auto is off (#142); for LISTEN, refused
@@ -901,12 +901,25 @@ def start_problem(candidates, statement, text, speaker="", clock="", cli="claude
         # call they are reading (live_checked); `fleet probe start --problem` checks the live transcript here.
         if not live_checked and not H0.live_call_active():
             return None, "NO CALL: problem probes run only while a whosaid call is live"
+        if H0.call_proxied():  # #327
+            return None, "PROXIED: %s" % H0.PROXIED_NOTE
         acc = set(r.lower() for r in H0.accepted_repos())
         out = [c for c in cands if c.lower() not in acc]
         cands = [c for c in cands if c.lower() in acc]
         if not cands:
             return None, ("NOT ACCEPTED %s: LISTEN probes only repos the human accepted (`fleet watch repos accept`)"
                           % ", ".join(out))
+        # #327: call text never goes into a probe of a non-work repo. probe_cfg is the caller's listener.json probe
+        # object (fleet probe hear --config, fleet listen); else $FLEET_STATE/listener.json.
+        if probe_cfg is None:
+            try:
+                probe_cfg = (H0.read_cfg(None) or {}).get("probe") or {}
+            except (OSError, ValueError):
+                probe_cfg = {}
+        notw = [c for c in cands if c not in H0.work_filter(probe_cfg, [c])]
+        cands = [c for c in cands if c not in notw]
+        if not cands:
+            return None, "NOT WORK %s: %s" % (", ".join(notw), H0.NO_WORK_NOTE)
     nk = nuked()
     live = [c for c in cands if c not in nk]
     if not live:
@@ -1423,7 +1436,7 @@ def main(argv):
                 pid, line = start_problem(pos, o["problem"], o.get("heard") or o["problem"], o.get("speaker") or "",
                                           o.get("clock") or "", cli=o.get("cli") or "claude")
                 print(line)
-                return 3 if line.startswith(("NUKED", "NOT ACCEPTED", "NO CALL")) else 0
+                return 3 if line.startswith(("NUKED", "NOT ACCEPTED", "NO CALL", "NOT WORK", "PROXIED")) else 0
             if len(pos) != 1:
                 return usage()
             pid, line = start(pos[0], cli=o.get("cli") or "claude", what=o.get("what") or "", eid=o.get("eid"))

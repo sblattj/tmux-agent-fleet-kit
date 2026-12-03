@@ -303,8 +303,13 @@ fleet probe hear [--config F] [--plain]  LISTEN's: stdin: call lines (whosaid li
                                          PROBE-REQUEST + PROBLEM "<line>" (<who>, <clock>) candidates=a,b to ROUTE (#144; the one line LISTEN sends ROUTE);
                                          config probe.problems (default true), probe.problemRepos [owner/repo];
                                          candidates = the accepted repos, narrowed by problemRepos; none accepted, no probe (#181)
+                                         #327: probe.callScope work (default) | personal; on a work call candidates and PROBE-ASK
+                                         targets keep only owners in probe.workOwners or a prSweep github entry with "work": true;
+                                         none: nothing sent, a NOTE. A proxied call (live meta source remote:..., or a running
+                                         whosaid live serve; FLEET_LIVE_SERVE_PATTERN overrides the pgrep -f regex) sends nothing
 fleet probe start <o/r>... --problem TEXT [--heard L --speaker S --clock C]  role listen|decide (or the human); WATCH is refused; refused while LISTEN auto is off;
-                                         with no live whosaid call prints `NO CALL: problem probes run only while a whosaid call is live`, exit 3 (like NUKED / NOT ACCEPTED) (#208)
+                                         with no live whosaid call prints `NO CALL: problem probes run only while a whosaid call is live`, exit 3 (like NUKED / NOT ACCEPTED) (#208);
+                                         LISTEN on a non-work repo: `NOT WORK <repos>: ...`, on a proxied call: `PROXIED: ...`, exit 3 (#327)
 fleet probe report <id> ... --solutions JSON  up to 3 {fix, quotes, cost}: the call's options become fix 1..N, no, nuke;
                                          a fix N pick forwards one TASK probe:<id> <repo> "fix N for <problem>: <fix>" ... by human:<Qn>
 fleet decisions forward                  forward each task call the desk answered yes with decision_answer (log row by == $FLEET_DECIDE), once

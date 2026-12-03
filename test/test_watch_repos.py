@@ -65,7 +65,7 @@ def load(name):
 
 class Base(unittest.TestCase):
     KEYS = ("FLEET_STATE", "FLEET_ACTIVE_NOW", "FLEET_AUTO_NOW", "FLEET_COST_MODE", "FLEET_GH", "FLEET_NAME",
-            "FLEET_ROLE", "FLEET_DECIDE", "FLEET_ORCH", "FLEET_LIVE_GLOB", "FLEET_WATCH_MAX_LOOPS", "WHOSAID_WORKSPACE",
+            "FLEET_ROLE", "FLEET_DECIDE", "FLEET_ORCH", "FLEET_LIVE_GLOB", "FLEET_LIVE_SERVE_PATTERN", "FLEET_WATCH_MAX_LOOPS", "WHOSAID_WORKSPACE",
             "FLEET_TMUX_SOCKET", "TMUX")
 
     def setUp(self):
@@ -76,6 +76,7 @@ class Base(unittest.TestCase):
             os.environ.pop(k, None)
         os.environ.update({"FLEET_STATE": self.st, "FLEET_ACTIVE_NOW": NOW, "FLEET_AUTO_NOW": NOW, "FLEET_GH": "gh",
                            "FLEET_LIVE_GLOB": os.path.join(self.live, "*.jsonl"),
+                           "FLEET_LIVE_SERVE_PATTERN": "fleet-test-no-serve-327-zq",  # #327: ignore a real `whosaid live serve`
                            "FLEET_TMUX_SOCKET": "watchrepos-none"})  # never the live fleet's tmux server
         os.environ.pop("TMUX", None)
         FakeGH.calls = []
@@ -293,7 +294,7 @@ class LiveGateTest(Base):
         def problem(text, speaker, clock, statement, cands):
             started.append(text)
             return "PROBE-REQUEST probe-%d %s" % (len(started), cands[0])
-        H.run(lines, {"problemRepos": ["acme/platform"], "minGapSec": 0}, lambda s: None, lambda s: None,
+        H.run(lines, {"problemRepos": ["acme/platform"], "minGapSec": 0, "workOwners": ["acme"]}, lambda s: None, lambda s: None,
               L.is_secret, lambda line: L.parse_utterance(line, {}), problem=problem,
               accepted=lambda: ["acme/platform"])  # #181: candidates come from the accepted list
         return started
