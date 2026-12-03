@@ -29,8 +29,9 @@ streams every frame record (same shape as the frame log) until the client hangs 
   status                the status record
   subscribe             stream frames
 
-Permission requests get allow_once (never allow_always, design 2.2) and a perm.jsonl row; issue #292 owns the
-per-role policy and replaces answer_permission(). Every other agent-to-client request is refused (-32601): the host
+Permission requests are answered by the role policy in lib/fleet_acp_perm.py (issue #292: allow_once by kind, never
+allow_always; probe rejects; outbox rejects `outbox approve|send`; config perm.deny rejects first), one perm.jsonl
+row each. Every other agent-to-client request is refused (-32601): the host
 declares no fs or terminal capability.
 """
 import fcntl
@@ -46,6 +47,9 @@ import sys
 import tempfile
 import threading
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_acp_perm  # noqa: E402  issue #292
 
 
 
@@ -245,25 +249,23 @@ class Host:
     def notify(self, method, params):
         self.send({"jsonrpc": "2.0", "method": method, "params": params})
 
-    def answer_permission(self, params):
-        """allow_once by kind, never allow_always (design 2.2); issue #292 replaces this with the per-role policy."""
-        opts = params.get("options") or []
-        pick = next((o for o in opts if o.get("kind") == "allow_once"), None)
-        if pick:
-            return {"outcome": {"outcome": "selected", "optionId": pick["optionId"]}}
-        return {"outcome": {"outcome": "cancelled"}}
+    def answer_permission(self, m):
+        """Issue #292: the role policy (lib/fleet_acp_perm.py) answers and logs to NAME.perm.jsonl; a decision that
+        takes longer than its timeout is rejected and flagged. Runs off the reader thread, so frames keep flowing."""
+        try:
+            res = fleet_acp_perm.handle(self.cfg, self.name, m.get("params") or {}, state=os.path.dirname(acp_dir()))
+        except Exception as e:  # noqa: BLE001 - the agent always gets an answer, and never an approval by accident
+            self.log("perm policy failed: %r" % e)
+            res = {"outcome": {"outcome": "cancelled"}}
+        try:
+            self.send({"jsonrpc": "2.0", "id": m["id"], "result": res})
+        except OSError:
+            pass
 
     def on_request(self, m):
-        meth, prm = m.get("method"), m.get("params") or {}
+        meth = m.get("method")
         if meth == "session/request_permission":
-            res = self.answer_permission(prm)
-            with open(self.p["perm"], "a") as f:
-                f.write(json.dumps({"t": now(), "sessionId": prm.get("sessionId"),
-                                    "tool": (prm.get("toolCall") or {}).get("title"),
-                                    "kind": (prm.get("toolCall") or {}).get("kind"),
-                                    "options": [[o.get("optionId"), o.get("kind")] for o in prm.get("options") or []],
-                                    "answer": res}) + "\n")
-            self.send({"jsonrpc": "2.0", "id": m["id"], "result": res})
+            threading.Thread(target=self.answer_permission, args=(m,), daemon=True).start()
         else:
             self.send({"jsonrpc": "2.0", "id": m["id"],
                        "error": {"code": -32601, "message": "%s: not supported by the fleet ACP host" % meth}})
