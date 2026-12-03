@@ -48,16 +48,19 @@ Until the secret exists every admin call answers 401.
 
 ## 4. Set up each fleet
 
-On each fleet's host:
+On each fleet's host, one command (safe to rerun):
 
 ```sh
-fleet relay init --name alpha --endpoint https://fleet-relay.example.workers.dev
+fleet relay join --name alpha --endpoint https://fleet-relay.example.workers.dev
 ```
 
-It writes `$FLEET_STATE/relay/secrets/{key,token}` (0600) and `$FLEET_STATE/relay.json` with no peers, and prints
-`pub=` (the fleet's public key) and `token_sha256=`. Neither the private key nor the token is printed.
+It sets up `$FLEET_STATE/relay/secrets/{key,token}` (0600) and `$FLEET_STATE/relay.json`, and prints `pub=` (the
+fleet's public key) and `token_sha256=`; neither the private key nor the token is printed. Until the fleet is admitted
+it writes `$FLEET_STATE/relay/join-request.txt`, the admit line for whoever holds the admin token file (on the admin's
+own fleet, `fleet relay join ... --admin-token-file ~/.config/fleet-relay-admin.tok` admits it on the spot). Add
+`--cloudflare` on the admin's host to check the wrangler and cloudflared sign-ins; a missing one goes to AUTH.
 
-Whoever holds the admin token file admits each fleet from those two values:
+The admin admits each fleet from those two values:
 
 ```sh
 fleet relay admit --admin-token-file ~/.config/fleet-relay-admin.tok \
@@ -75,10 +78,11 @@ Swap public keys over a channel you trust (compare them out loud or on a second 
 "peers": {"bravo": {"pub": "<bravo's pub>", "allow": ["ROUTE", "DECIDE"]}}
 ```
 
-`python3 lib/fleet_relay.py check` (or `fleet relay check`) validates it. Then start the agent on each fleet:
+(or pass `--peer bravo=<bravo's pub>:ROUTE,DECIDE` to `fleet relay join`). `fleet relay check` validates it. Then start
+the agent on each fleet (or rerun join with `--start`):
 
 ```sh
-fleet relay start          # a side run; fleet relay ls | status | stop
+fleet relay start          # a side run (12h bound); fleet relay ls | status | stop
 ```
 
 `peer_send to="ROUTE@bravo"` now reaches bravo's ROUTE, and a `RELAY-ACK` line comes back when bravo delivers it.

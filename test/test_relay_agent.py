@@ -476,6 +476,75 @@ class TestRelayAgent(RelayAgentBase):
         self.assertTrue(wait_for(lambda: self.delivered(self.a, "ROUTE", text)), c.log())
         self.assertTrue(wait_for(lambda: c.acks("ROUTE")))
 
+    def _kv(self, out):
+        return dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln and " " not in ln.split("=", 1)[0])
+
+    def test_join_without_admin_asks_then_joins_on_rerun_and_messages_flow(self):
+        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        self.addCleanup(c.stop)
+        args = ["relay", "join", "--name", "c", "--endpoint", self.relay.url, "--no-tools",
+                "--peer", "a=%s:ROUTE" % self.a.pub, "--start"]
+        p1 = c.fleet(*args)
+        kv = self._kv(p1.stdout)
+        self.assertIn("STEP init       done", p1.stdout)
+        self.assertIn("STEP registered todo", p1.stdout)
+        self.assertIn("JOIN INCOMPLETE", p1.stdout)
+        self.assertFalse(c.status(), "no agent before admission")
+        with open(os.path.join(c.state, "relay.json")) as f:
+            cfg = json.load(f)
+        with open(cfg["relay"]["token_file"]) as f:
+            tok = f.read().strip()
+        with open(cfg["self"]["key_file"]) as f:
+            priv = f.read().strip()
+        req = os.path.join(c.state, "relay", "join-request.txt")
+        with open(req) as f:
+            line = f.read().strip()
+        for out in (p1.stdout + p1.stderr, line):
+            self.assertNotIn(tok, out)
+            self.assertNotIn(priv, out)
+        self.assertIn("--token-sha256 %s" % hashlib.sha256(tok.encode()).hexdigest(), line)
+        self.assertEqual(cfg["peers"]["a"], {"pub": self.a.pub, "allow": ["ROUTE"]})
+        # the admin runs the requested line as written, with their own admin token file
+        argv = line.replace("<admin token file>", self.relay.admin_file).split()
+        self.assertEqual(argv[:3], ["fleet", "relay", "admit"])
+        self.a.fleet(*argv[1:])
+        p2 = c.fleet(*args)
+        self.assertIn("STEP init       ok", p2.stdout)
+        self.assertIn("STEP registered ok", p2.stdout)
+        self.assertIn("STEP start      done", p2.stdout)
+        self.assertIn("OK joined c on", p2.stdout)
+        self.assertEqual(self._kv(p2.stdout)["pub"], kv["pub"])
+        c.pub = kv["pub"]
+        self.a.configure([(self.b, ["ROUTE"]), (c, ["ROUTE"])])
+        self.assert_started(self.a, self.a.start())
+        self.assertTrue(wait_for(lambda: c.status() == "ok", 30), c.log())
+        text = "joined fleet says hi " + os.urandom(4).hex()
+        self.assertEqual(c.send("ROUTE", "ROUTE@a", text).returncode, 0)
+        self.assertTrue(wait_for(lambda: self.delivered(self.a, "ROUTE", text)), c.log())
+        self.assertTrue(wait_for(lambda: c.acks("ROUTE")))
+        # a third run changes nothing and says so
+        p3 = c.fleet(*args)
+        self.assertIn("STEP start      ok", p3.stdout)
+        self.assertIn("OK joined c", p3.stdout)
+
+    def test_join_as_admin_is_one_command(self):
+        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        self.addCleanup(c.stop)
+        p = c.fleet("relay", "join", "--name", "c", "--endpoint", self.relay.url, "--no-tools",
+                    "--admin-token-file", self.relay.admin_file, "--start")
+        self.assertIn("STEP admit      done", p.stdout)
+        self.assertIn("STEP registered ok", p.stdout)
+        self.assertIn("OK joined c on", p.stdout)
+        self.assertIn("c", self.relay.roster(self.a.token))
+        self.assertTrue(wait_for(lambda: c.status() == "ok", 30), c.log())
+
+    def test_join_refuses_a_relay_json_for_another_fleet(self):
+        p = self.a.fleet("relay", "join", "--name", "zz", "--endpoint", self.relay.url, "--no-tools", check=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("refusing to change it", p.stderr)
+        with open(os.path.join(self.a.state, "relay.json")) as f:
+            self.assertEqual(json.load(f)["self"]["name"], "a")
+
     def test_revoked_token_stops_agent_with_auth_refused(self):
         self.assert_started(self.b, self.b.start())
         p = self.b.fleet("relay", "revoke", "b", "--admin-token-file", self.relay.admin_file)
@@ -526,6 +595,81 @@ class TestRelayAgent(RelayAgentBase):
                      "FLEET_RELAY_TEST_CF_DIR (a deploy/relay/cloudflare checkout with node_modules) not set")
 class TestRelayAgentCloudflare(TestRelayAgent):
     RELAY = CfRelay
+
+
+def _fake_tool(tool):
+    """A stand-in cloudflared or wrangler: records argv and whether CLOUDFLARE_API_TOKEN reached it."""
+    return ("#!/bin/sh\n"
+            "printf '%s|%s\\n' \"$*\" \"${CLOUDFLARE_API_TOKEN:-unset}\" >> \"$0.argv\"\n"
+            "case \"$1\" in\n"
+            "  --version) echo '" + tool + " 9.9.9';;\n"
+            "  whoami) echo 'You are not authenticated. Please run wrangler login.'; exit 1;;\n"
+            "esac\n"
+            "exit 0\n")
+
+
+def _fake_installer(bindir, tool):
+    """A stand-in brew or bun: records argv and drops the fake tool into bindir."""
+    target = os.path.join(bindir, tool)
+    return ("#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> \"$0.argv\"\n"
+            "cat > '" + target + "' <<'EOS'\n" + _fake_tool(tool) + "EOS\n"
+            "chmod 755 '" + target + "'\n")
+
+
+class TestRelayJoinTools(RelayAgentBase):
+    """join installs missing tools with brew/bun, hands Cloudflare sign-ins to AUTH, never logs in itself."""
+
+    def _bin(self):
+        d = os.path.join(self.root, "toolbin")
+        os.makedirs(d)
+        for tool, installer in (("cloudflared", "brew"), ("wrangler", "bun")):
+            with open(os.path.join(d, installer), "w") as f:
+                f.write(_fake_installer(d, tool))
+            os.chmod(os.path.join(d, installer), 0o755)
+        return d
+
+    def test_join_installs_tools_and_hands_logins_to_auth(self):
+        d = self._bin()
+        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        home = os.path.join(self.root, "home-c")
+        os.makedirs(home)
+        c.env.update(PATH=os.pathsep.join([d, os.path.dirname(sys.executable), "/usr/bin", "/bin"]), HOME=home,
+                     CLOUDFLARE_API_TOKEN="not-for-wrangler-" + os.urandom(4).hex())
+        p = c.fleet("relay", "join", "--name", "c", "--endpoint", self.relay.url, "--cloudflare")
+        with open(os.path.join(d, "brew.argv")) as f:
+            self.assertEqual(f.read().split("\n")[0], "install cloudflared")
+        with open(os.path.join(d, "bun.argv")) as f:
+            self.assertEqual(f.read().split("\n")[0], "add -g wrangler@4.166.0")
+        self.assertIn("STEP cloudflared done    installed cloudflared 9.9.9", p.stdout)
+        self.assertIn("STEP wrangler   done    installed wrangler 9.9.9", p.stdout)
+        self.assertIn("STEP wrangler-login todo", p.stdout)
+        self.assertIn("STEP cloudflared-login todo", p.stdout)
+        with open(c.fake_fleet + ".argv") as f:
+            asks = [ln for ln in f.read().splitlines() if ln.startswith("auth ask")]
+        self.assertEqual(len(asks), 2, asks)
+        self.assertIn("wrangler login", asks[0])
+        self.assertIn("cloudflared tunnel login", asks[1])
+        calls = []
+        for tool in ("wrangler", "cloudflared"):
+            with open(os.path.join(d, tool + ".argv")) as f:
+                calls += f.read().splitlines()
+        self.assertFalse([c_ for c_ in calls if "login" in c_.split("|")[0]], calls)
+        self.assertTrue(calls and all(c_.endswith("|unset") for c_ in calls), calls)
+        # second run: tools are there, nothing is installed again
+        os.unlink(os.path.join(d, "brew.argv"))
+        p2 = c.fleet("relay", "join", "--name", "c", "--endpoint", self.relay.url)
+        self.assertIn("STEP cloudflared ok      cloudflared 9.9.9", p2.stdout)
+        self.assertFalse(os.path.exists(os.path.join(d, "brew.argv")))
+
+    def test_no_installer_is_a_todo_not_a_failure(self):
+        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        empty = os.path.join(self.root, "emptybin")
+        os.makedirs(empty)
+        c.env.update(PATH=os.pathsep.join([empty, os.path.dirname(sys.executable), "/usr/bin", "/bin"]))
+        p = c.fleet("relay", "join", "--name", "c", "--endpoint", self.relay.url)
+        self.assertIn("STEP cloudflared todo    cloudflared not found and no brew/bun/npm", p.stdout)
+        self.assertIn("JOIN INCOMPLETE", p.stdout)
 
 
 class _Redirector(http.server.BaseHTTPRequestHandler):

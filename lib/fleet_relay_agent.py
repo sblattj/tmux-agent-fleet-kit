@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """fleet relay: the relay agent that carries NAME@FLEET messages between fleets over an outbound-only relay (#93).
 
+  fleet relay join --name FLEET --endpoint URL [--peer FLEET=PUB[:LANES]]... [--admin-token-file F] [--cloudflare]
+                   [--no-tools] [--start]           (one command: tools, init, peers, admit or request, check, start)
   fleet relay init --name FLEET --endpoint URL      (once per fleet: key, token, relay.json; prints pub and token_sha256)
-  fleet relay start [--wait 25] [--bound 30d] [--parent LANE]
+  fleet relay start [--wait 25] [--bound 12h] [--parent LANE]
   fleet relay ls | status | stop
   fleet relay admit --admin-token-file PATH [--name FLEET --pub B64 --token-sha256 HEX|--token-file PATH]
                                                      (relay operator, once per fleet)
@@ -434,7 +436,7 @@ def _load():
 def cmd_start(argv):
     ap = argparse.ArgumentParser(prog="fleet relay start")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT, help="long-poll seconds per recv (relay caps at 25)")
-    ap.add_argument("--bound", default="30d")
+    ap.add_argument("--bound", default="12h", help="side-run bound (the side supervisor caps it at 12h)")
     ap.add_argument("--parent")
     a = ap.parse_args(argv)
     if not 0 <= a.wait <= 25:
@@ -533,8 +535,6 @@ def cmd_init(argv):
     """Set this fleet up for the relay: key and token files (0600) under $FLEET_STATE/relay/secrets/ and a relay.json
     with no peers yet. Refuses to touch an existing relay.json. Prints the public key and the token's SHA-256, the two
     values the relay admin and the peer fleets need; never the private key or the token."""
-    import hashlib
-    import secrets as _secrets
     core = _core()
     ap = argparse.ArgumentParser(prog="fleet relay init")
     ap.add_argument("--name", required=True, help="this fleet's name ([a-z0-9][a-z0-9-]{0,31})")
@@ -546,6 +546,22 @@ def cmd_init(argv):
     cfg_path = core.config_path()
     if os.path.exists(cfg_path):
         raise AgentError("%s already exists; edit it by hand (or move it away first)" % cfg_path)
+    pub, digest = _init_files(a.name, a.endpoint)
+    print("OK relay.json written: %s" % cfg_path)
+    print("name=%s" % a.name)
+    print("pub=%s" % pub)
+    print("token_sha256=%s" % digest)
+    print("next: the relay admin runs `fleet relay admit --name %s --pub <pub> --token-sha256 <sha>` (or you do, "
+          "holding the admin token file); add each peer under \"peers\" in relay.json; then `fleet relay start`"
+          % a.name)
+    return 0
+
+
+def _init_files(name, endpoint):
+    """Key and token files plus a relay.json with no peers; returns (pub, token sha256)."""
+    import secrets as _secrets
+    core = _core()
+    cfg_path = core.config_path()
     sd = core.relay_dir("secrets")
     os.makedirs(sd, mode=0o700, exist_ok=True)
     os.chmod(sd, 0o700)
@@ -557,17 +573,10 @@ def cmd_init(argv):
     token = _secrets.token_urlsafe(32)
     _new_secret_file(key_file, priv)
     _new_secret_file(token_file, token)
-    cfg = {"self": {"name": a.name, "key_file": key_file},
-           "relay": {"kind": "http", "endpoint": a.endpoint, "token_file": token_file}, "peers": {}}
+    cfg = {"self": {"name": name, "key_file": key_file},
+           "relay": {"kind": "http", "endpoint": endpoint, "token_file": token_file}, "peers": {}}
     _write_atomic(cfg_path, json.dumps(cfg, indent=2) + "\n")
-    print("OK relay.json written: %s" % cfg_path)
-    print("name=%s" % a.name)
-    print("pub=%s" % pub)
-    print("token_sha256=%s" % hashlib.sha256(token.encode()).hexdigest())
-    print("next: the relay admin runs `fleet relay admit --name %s --pub <pub> --token-sha256 <sha>` (or you do, "
-          "holding the admin token file); add each peer under \"peers\" in relay.json; then `fleet relay start`"
-          % a.name)
-    return 0
+    return pub, hashlib.sha256(token.encode()).hexdigest()
 
 
 def cmd_admit(argv):
@@ -636,9 +645,232 @@ def cmd_revoke(argv):
     print("OK revoked %s" % a.name)
 
 
-COMMANDS = {"init": cmd_init, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
+# ---------------------------------------------------------------- join: one-command onboarding
+
+CF_DIR = os.path.join(os.path.dirname(HERE), "deploy", "relay", "cloudflare")
+_CF_ENV_DROP = ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL", "CLOUDFLARE_ACCOUNT_ID")
+
+
+def _cf_env():
+    """The environment for wrangler and cloudflared: no Cloudflare credentials from the shell (they win over a login and
+    may belong to another account), no wrangler metrics."""
+    env = {k: v for k, v in os.environ.items() if k not in _CF_ENV_DROP}
+    env["WRANGLER_SEND_METRICS"] = "false"
+    return env
+
+
+def _wrangler_pin():
+    try:
+        with open(os.path.join(CF_DIR, "package.json")) as f:
+            return json.load(f)["devDependencies"]["wrangler"]
+    except (OSError, ValueError, KeyError):
+        return "latest"
+
+
+def _run_quiet(cmd, timeout):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_cf_env(),
+                           timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, type(e).__name__
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def _tool_version(tool):
+    code, out = _run_quiet([tool, "--version"], 60)
+    if code != 0:
+        return None
+    m = re.search(r"\d+\.\d+(?:\.\d+)?", out)
+    return m.group(0) if m else "?"
+
+
+def _install_cmd(tool):
+    import shutil
+    if tool == "cloudflared":
+        return ["brew", "install", "cloudflared"] if shutil.which("brew") else None
+    pin = _wrangler_pin()
+    if shutil.which("bun"):
+        return ["bun", "add", "-g", "wrangler@%s" % pin]
+    if shutil.which("npm"):
+        return ["npm", "install", "-g", "wrangler@%s" % pin]
+    return None
+
+
+def _step(results, name, state, detail):
+    results.append((name, state))
+    print("STEP %-10s %-7s %s" % (name, state, detail), flush=True)
+
+
+def _auth_ask(what, why):
+    """Hand a sign-in to the AUTH desk (`fleet auth ask`); never a login here. Returns True when AUTH took it."""
+    fb = mesh.fleet_bin()
+    try:
+        r = subprocess.run([fb, "auth", "ask", "--what", what, "--why", why], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def _join_tools(results, install):
+    import shutil
+    for tool in ("cloudflared", "wrangler"):
+        v = _tool_version(tool) if shutil.which(tool) else None
+        if v:
+            _step(results, tool, "ok", "%s %s" % (tool, v))
+            continue
+        cmd = _install_cmd(tool) if install else None
+        if not install:
+            _step(results, tool, "skipped", "%s not found (--no-tools)" % tool)
+            continue
+        if cmd is None:
+            _step(results, tool, "todo", "%s not found and no brew/bun/npm to install it with" % tool)
+            continue
+        code, out = _run_quiet(cmd, 900)
+        v = _tool_version(tool) if code == 0 and shutil.which(tool) else None
+        if v:
+            _step(results, tool, "done", "installed %s %s (%s)" % (tool, v, " ".join(cmd)))
+        else:
+            _step(results, tool, "todo", "`%s` failed (exit %s); install %s by hand" % (" ".join(cmd), code, tool))
+
+
+def _join_logins(results):
+    """Whoever deploys or manages the relay needs Cloudflare sign-ins; a fleet that only joins does not."""
+    import shutil
+    if shutil.which("wrangler"):
+        code, out = _run_quiet(["wrangler", "whoami"], 120)
+        if code == 0 and "not authenticated" not in out.lower() and "you are logged in" in out.lower():
+            _step(results, "wrangler-login", "ok", "wrangler is signed in (check the account with `wrangler whoami`)")
+        elif _auth_ask("wrangler login (Cloudflare) for the fleet relay", "fleet relay join --cloudflare"):
+            _step(results, "wrangler-login", "todo", "handed to AUTH (fleet auth ask); no login was started here")
+        else:
+            _step(results, "wrangler-login", "todo", "run `wrangler login` yourself (no AUTH desk took it)")
+    if shutil.which("cloudflared"):
+        cert = os.path.join(os.path.expanduser("~"), ".cloudflared", "cert.pem")
+        if os.path.exists(cert):
+            _step(results, "cloudflared-login", "ok", "cloudflared has an origin cert")
+        elif _auth_ask("cloudflared tunnel login (Cloudflare) for the fleet relay", "fleet relay join --cloudflare"):
+            _step(results, "cloudflared-login", "todo", "handed to AUTH (fleet auth ask); no login was started here")
+        else:
+            _step(results, "cloudflared-login", "todo", "run `cloudflared tunnel login` yourself (no AUTH desk took it)")
+
+
+def _parse_peer(spec):
+    core = _core()
+    m = re.match(r"^([a-z0-9][a-z0-9-]{0,31})=([A-Za-z0-9+/=]+)(?::([A-Za-z0-9._,-]+))?$", spec)
+    if not m:
+        raise AgentError("bad --peer %r: want FLEET=PUB[:LANE,LANE]" % spec)
+    try:
+        if len(base64.b64decode(m.group(2), validate=True)) != 32:
+            raise ValueError
+    except ValueError:
+        raise AgentError("--peer %s: the public key must be base64 of 32 bytes" % m.group(1))
+    peer = {"pub": m.group(2)}
+    if m.group(3):
+        peer["allow"] = [x for x in m.group(3).split(",") if x]
+    del core
+    return m.group(1), peer
+
+
+def cmd_join(argv):
+    """One command to put this fleet on a relay: tools, (optional) Cloudflare sign-ins via AUTH, init or reuse, peers,
+    admission, a roster check and (optional) start. Safe to rerun; prints one STEP line per step."""
+    core = _core()
+    ap = argparse.ArgumentParser(prog="fleet relay join")
+    ap.add_argument("--name", required=True, help="this fleet's name ([a-z0-9][a-z0-9-]{0,31})")
+    ap.add_argument("--endpoint", required=True, help="the relay URL the relay admin gave you")
+    ap.add_argument("--peer", action="append", default=[], metavar="FLEET=PUB[:LANE,LANE]",
+                    help="a peer fleet and its public key (and the local lanes it may reach; default the desks)")
+    ap.add_argument("--admin-token-file", help="the relay admin token file, if you are the admin: admit right away")
+    ap.add_argument("--no-tools", action="store_true", help="do not check or install cloudflared and wrangler")
+    ap.add_argument("--cloudflare", action="store_true",
+                    help="also check the Cloudflare sign-ins (for whoever deploys or runs the relay); a missing one "
+                         "is handed to AUTH, never logged in here")
+    ap.add_argument("--start", action="store_true", help="start the relay agent once admitted")
+    a = ap.parse_args(argv)
+    if not core.FLEET_NAME.match(a.name):
+        raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.name)
+    endpoint = check_endpoint(a.endpoint)
+    peers = dict(_parse_peer(p) for p in a.peer)
+    results = []
+
+    if a.no_tools:
+        _step(results, "tools", "skipped", "--no-tools: cloudflared and wrangler not checked")
+    else:
+        _join_tools(results, install=True)
+    if a.cloudflare:
+        _join_logins(results)
+
+    cfg_path = core.config_path()
+    if os.path.exists(cfg_path):
+        cfg = core.load_config()
+        if cfg["self"]["name"] != a.name or cfg["relay"]["endpoint"].rstrip("/") != endpoint:
+            raise AgentError("%s is set up for fleet %s on %s; refusing to change it (move it away to start over)"
+                             % (cfg_path, cfg["self"]["name"], safe_url(cfg["relay"]["endpoint"])))
+        pub = self_pub(cfg)
+        digest = hashlib.sha256(core.relay_token(cfg).encode()).hexdigest()
+        _step(results, "init", "ok", "reusing %s (fleet %s)" % (cfg_path, a.name))
+    else:
+        pub, digest = _init_files(a.name, endpoint)
+        _step(results, "init", "done", "wrote %s, key and token (0600) under %s" % (cfg_path, core.relay_dir("secrets")))
+
+    if peers:
+        with open(cfg_path) as f:
+            doc = json.load(f)
+        doc.setdefault("peers", {}).update(peers)
+        _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
+        _step(results, "peers", "done", "set %s" % ", ".join(sorted(peers)))
+    cfg = core.load_config()
+    _step(results, "check", "ok", "relay.json OK: peers %s" % (", ".join(cfg["peers"]) or "none yet"))
+
+    admit_line = ("fleet relay admit --admin-token-file <admin token file> --name %s --pub %s --token-sha256 %s"
+                  % (a.name, pub, digest))
+    if a.admin_token_file:
+        cmd_admit(["--admin-token-file", a.admin_token_file])
+        _step(results, "admit", "done", "admitted %s" % a.name)
+    client = HttpRelayClient(endpoint, core.relay_token(cfg))
+    try:
+        listed = [f.get("name") for f in (client.roster() or {}).get("fleets", [])]
+        admitted = a.name in listed
+    except core.RelayHTTPError as e:
+        admitted = False
+        if getattr(e, "status", None) != 401:
+            _step(results, "relay", "todo", "the relay answered HTTP %s" % getattr(e, "status", "?"))
+    except Unreachable as e:
+        admitted = None
+        _step(results, "relay", "todo", "relay %s" % e)
+    if admitted:
+        _step(results, "registered", "ok", "%s is on the relay's roster at %s" % (a.name, safe_url(endpoint)))
+    else:
+        req = core.relay_dir("join-request.txt")
+        _write_atomic(req, admit_line + "\n", mode=0o644)
+        _step(results, "registered", "todo", "not admitted yet: send the relay admin the line in %s "
+              "(public key and token SHA-256 only, no secret), then rerun this command" % req)
+        print(admit_line)
+
+    if a.start and admitted:
+        if _lock_busy(agent_dir()) or _alive(_row(agent_dir())):
+            _step(results, "start", "ok", "the relay agent is already running")
+        else:
+            cmd_start([])
+            _step(results, "start", "done", "relay agent started (fleet relay status)")
+    elif a.start:
+        _step(results, "start", "todo", "start once admitted: fleet relay start")
+    print("name=%s" % a.name)
+    print("pub=%s" % pub)
+    print("token_sha256=%s" % digest)
+    todo = [n for n, st in results if st == "todo"]
+    if todo:
+        print("JOIN INCOMPLETE: %d to do (%s); rerun `fleet relay join` with the same flags after" % (len(todo), ", ".join(todo)))
+    else:
+        print("OK joined %s on %s" % (a.name, safe_url(endpoint)))
+    return 0
+
+
+COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
             "admit": cmd_admit, "revoke": cmd_revoke}
-USAGE = ("usage: fleet relay init --name N --endpoint URL | start [--wait S] [--bound 30d] | ls | status | stop | "
+USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
+         "[--no-tools] [--start] | init --name N --endpoint URL | start [--wait S] [--bound 12h] | ls | status | stop | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] | "
          "revoke NAME --admin-token-file F | pub | check\n")
 

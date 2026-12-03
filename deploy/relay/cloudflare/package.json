@@ -4,8 +4,7 @@
   "private": true,
   "description": "Fleet-to-fleet sealed message relay: Cloudflare Worker + one Durable Object",
   "scripts": {
-    "dev": "./run_local.sh",
-    "test": "tests/run_all.sh"
+    "dev": "./run_local.sh"
   },
   "devDependencies": {
     "wrangler": "4.166.0"

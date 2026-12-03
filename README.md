@@ -46,7 +46,7 @@ The desks are the default (issue #9): every installer ends with `fleet desks up 
 - `bin/fleet-goal` creates, validates and turns a living goal file into a `/goal` condition.
 - `lib/fleet_mesh.py` is a stdlib-only stdio MCP server (`peer_list`, `peer_send`, `peer_inbox`, `decision_open`, `decision_list`, `decision_answer`) for CLIs without native messaging.
 - `peer_send to="NAME@FLEET"` reaches a lane in another fleet on another host (#93): the message goes to a relay outbox, sealed per fleet pair (X25519 + ChaCha20-Poly1305, stdlib) so the relay sees ciphertext only, and the far fleet delivers it locally once and in send order (a parked lane reopens), then a `RELAY-ACK ... delivered|queued|refused` line lands in the sender's inbox. Peers, keys and the allowlist of lanes each peer may reach (default: the desks) live in `$FLEET_STATE/relay.json`; an unknown fleet is refused, never delivered locally. Neither host opens a port. Contract: INTERFACES.md, Fleet-to-fleet relay.
-- `fleet relay` moves those messages (#93): `fleet relay init --name alpha --endpoint https://relay.example.net` makes this fleet's key, token and relay.json and prints its public key and the token's SHA-256; the relay's admin runs `fleet relay admit` with those two values; `fleet relay start` runs one agent per fleet as a side run (`ls`, `status`, `stop`) that pushes the outbox and long-polls the relay. A message for a fleet whose agent is down waits at the relay and is delivered and acked once that agent starts. Two relays speak the same protocol: `lib/fleet_relay_server.py` (stdlib, SQLite) for any host behind TLS, and a Cloudflare Worker with one Durable Object in `deploy/relay/cloudflare` (setup: its DEPLOY.md). Contract: INTERFACES.md, fleet relay.
+- `fleet relay` moves those messages (#93): `fleet relay join --name alpha --endpoint https://relay.example.net` sets a fleet up in one command (tools, key, token, relay.json, peers, admission or an admit request for the relay's admin, start; see "Fleet to fleet: joining a relay"). Under it, `fleet relay init` makes the key, token and relay.json and prints the public key and the token's SHA-256; the relay's admin runs `fleet relay admit` with those two values; `fleet relay start` runs one agent per fleet as a side run (`ls`, `status`, `stop`) that pushes the outbox and long-polls the relay. A message for a fleet whose agent is down waits at the relay and is delivered and acked once that agent starts. Two relays speak the same protocol: `lib/fleet_relay_server.py` (stdlib, SQLite) for any host behind TLS, and a Cloudflare Worker with one Durable Object in `deploy/relay/cloudflare` (setup: its DEPLOY.md). Contract: INTERFACES.md, fleet relay.
 - `rules/AGENTS.fleet.md` holds the fleet operating rules. They're a layer on top of your home instructions, the way a subclass extends a base class (see [The rules layer](#the-rules-layer-agentsfleetmd)).
 - `skills/` has five skills: running the decisions desk, launching a goal lane, checking a peer before relaying, refuting claims before opening a call, retiring the fleet into handoffs.
 - `.claude-plugin/` (its `plugin.json` carries the MCP servers) and `hooks/hooks.json` make this checkout the Claude Code plugin `fleet` (marketplace `fleet-kit`): the skills load as `fleet:<name>`, with the fleet-mesh and pinned cdp-toolkit MCP servers and the skill add-on hook (#79).
@@ -733,6 +733,28 @@ ssh -N -L 127.0.0.1:7343:127.0.0.1:7343 <user>@<overlay-ip>
 ```
 
 `fleet app tunnel <user>@<overlay-ip>` prints that line with the real port, then the tab URLs (token included) to open in the phone browser. The token changes when the hub restarts. The ssh setup is the one in Remote attach below.
+
+## Fleet to fleet: joining a relay (`fleet relay join`)
+
+Two fleets on different hosts talk through a relay both reach outbound: `peer_send to="ROUTE@bravo"` from fleet `alpha` lands in bravo's ROUTE inbox, and alpha gets a `RELAY-ACK` back. Messages are sealed per fleet pair, so the relay only stores ciphertext. Someone on the team runs the relay once (`deploy/relay/cloudflare/DEPLOY.md`, or `lib/fleet_relay_server.py` behind TLS) and keeps its admin token file. Everyone else needs two things from that person: the relay URL, and the public key of each fleet they will talk to.
+
+To join, run this on your fleet's host (`alpha`, `bravo` and the URL are placeholders):
+
+```bash
+fleet relay join --name alpha --endpoint https://relay.example.net \
+  --peer bravo=<bravo's public key>:ROUTE,DECIDE --start
+```
+
+It prints one `STEP` line per step and is safe to run again with the same flags:
+
+1. **tools**: checks for `cloudflared` and `wrangler` and installs a missing one (`brew install cloudflared`, `bun add -g wrangler@<pinned>`, or `npm install -g`). A fleet that only joins doesn't need them; the relay's owner does. `--no-tools` skips this.
+2. **Cloudflare sign-ins** (only with `--cloudflare`, for whoever deploys or runs the relay): a missing `wrangler` or `cloudflared` login is handed to the AUTH desk with `fleet auth ask`. Join never opens a browser or logs in itself, and it runs both tools with any `CLOUDFLARE_*` credentials removed from the environment.
+3. **init**: makes this fleet's key and relay token (0600, under `$FLEET_STATE/relay/secrets/`) and `$FLEET_STATE/relay.json`, or reuses them on a rerun. It refuses a relay.json set up for another fleet name or relay.
+4. **peers**: adds each `--peer FLEET=PUB[:LANE,LANE]` (the local lanes that fleet may reach; default the desks).
+5. **registered**: asks the relay whether this fleet is admitted. If not, it writes `$FLEET_STATE/relay/join-request.txt`, a ready `fleet relay admit ...` line holding your public key and the token's SHA-256 (never the token). Send that line to the relay admin; once they run it, run join again. If you are the admin, pass `--admin-token-file` and it admits you on the spot.
+6. **start**: with `--start`, starts the relay agent once admitted (`fleet relay status`, `ls`, `stop`).
+
+The output ends with `OK joined alpha on <url>`, or `JOIN INCOMPLETE: N to do (...)` naming what is left. It also prints `pub=`: give it to the fleets you talk to, so they can add you with `--peer alpha=<pub>`. The agent is a side run, so it stops at its 12 h bound; messages wait at the relay (7 days by default) until `fleet relay start` or another `join --start` brings it back.
 
 ## Side runs
 

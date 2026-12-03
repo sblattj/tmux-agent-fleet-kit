@@ -78,6 +78,7 @@ relay/acked.jsonl      {"key":"<msg id> <status>","at"}: RELAY-ACK lines already
 relay/lock/*           flocks (outbox append, one per peer while receiving, acks)
 relay/secrets/{key,token}  0600 files `fleet relay init` creates (relay.json points at them)
 relay/agent/side.json  {"id","nonce"} of the relay agent's side-run row; relay/agent/status: ok | stalled (N: ...) | auth refused | stopped
+relay/join-request.txt the `fleet relay admit ...` line join wrote for the relay admin (public key and token SHA-256 only)
 relay/agent/log        relay agent log (no token, scheme://host only); relay/agent/lock: flock held by the one running agent
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
@@ -1772,12 +1773,27 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   (`secrets.token_urlsafe(32)`), both 0600 and created exclusively, and `relay.json` (0600) with no peers. Refuses an
   existing relay.json, key or token file, a bad FLEET or a bad endpoint. Prints `OK relay.json written: <path>`,
   `name=`, `pub=`, `token_sha256=` and a `next:` line; never the private key or the token.
-- `start [--wait 25] [--bound 30d] [--parent LANE]`: checks relay.json, the token file and the endpoint, then runs
+- `join --name FLEET --endpoint URL [--peer FLEET=PUB[:LANE,LANE]]... [--admin-token-file F] [--cloudflare]
+  [--no-tools] [--start]`: one-command onboarding, safe to rerun. Prints `STEP <name> ok|done|skipped|todo <detail>`
+  per step, then `name=`, `pub=`, `token_sha256=` and a last line `OK joined <fleet> on <url>` or `JOIN INCOMPLETE: N
+  to do (<steps>)`; exit 0 either way, 1 on a refusal. Steps: `cloudflared`, `wrangler` (a missing one is installed
+  with `brew install cloudflared`, `bun add -g wrangler@<deploy/relay/cloudflare/package.json pin>` or `npm install
+  -g`; none available is a todo; `--no-tools` skips both as `tools skipped`); with `--cloudflare`,
+  `wrangler-login` (`wrangler whoami`) and `cloudflared-login` (`~/.cloudflared/cert.pem`), where a missing sign-in is
+  `fleet auth ask --what ... --why "fleet relay join --cloudflare"` (FLEET_BIN) and a todo, never a login; both tools
+  run with `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_API_KEY`, `CLOUDFLARE_EMAIL`, `CLOUDFLARE_ACCOUNT_ID` removed and
+  `WRANGLER_SEND_METRICS=false`. `init` (as `init`, or reuse when relay.json names the same fleet and endpoint; any
+  other relay.json is refused), `peers` (merged into relay.json), `check`, `admit` (with `--admin-token-file`),
+  `registered` (`GET /v1/roster` with this fleet's token lists it; else `relay/join-request.txt`, mode 0644, gets the
+  line `fleet relay admit --admin-token-file <admin token file> --name N --pub B64 --token-sha256 HEX`, also printed),
+  `start` (with `--start`, once registered; an agent already running is `ok`).
+- `start [--wait 25] [--bound 12h] [--parent LANE]`: checks relay.json, the token file and the endpoint, then runs
   `fleet side run --host relay --model <self fleet> --bound <bound> --log relay/agent/log [--parent LANE] -- python3
   lib/fleet_relay_agent.py _run --wait <wait>` and records `{"id","nonce"}` of that row in `relay/agent/side.json`.
   Prints `OK relay agent <fleet> <S#> pid=<pid> via <scheme://host[:port]/path>` and `log=<path>`. Refuses `--wait`
   outside 0..25 and a running agent. `ls` prints `<S#> alive|dead <status>` (or `no relay agent`); `status` prints the
-  status; `stop` sends SIGTERM to the agent's process group and waits up to 10 s.
+  status; `stop` sends SIGTERM to the agent's process group and waits up to 10 s. `--bound` is the side-run bound (at most 12h,
+  the side supervisor's cap); held messages wait at the relay until the next start.
 - `_run`: holds `relay/agent/lock` (flock) for its life; reads the token once. Loop: `pump_once(cfg, client, wait)`
   with SIGTERM/SIGINT/SIGHUP blocked except inside the long-poll, so a stop never lands between a local write and the
   offset or cursor save. Status file `relay/agent/status`: `ok`; `stalled (N: <reason>)` from the 3rd network error or
