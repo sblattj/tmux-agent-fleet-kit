@@ -16,6 +16,7 @@ Every wait is a bounded poll, never a fixed sleep.
 Run: env -u FLEET_ROLE python3 -m unittest test/test_relay_agent.py
 """
 import base64
+import hashlib
 import http.server
 import json
 import os
@@ -28,6 +29,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -91,9 +93,28 @@ class Relay:
             if ln.strip() == "READY":
                 break
         if not self.port:
+            self.p.kill()
+            err = self.p.stderr.read()[-400:]
             self.stop()
-            raise RuntimeError("relay server did not start: %s" % self.p.stderr.read()[-400:])
+            raise RuntimeError("relay server did not start: %s" % err)
         self.url = "http://127.0.0.1:%d" % self.port
+
+    def admit(self, fleet):
+        """Admit a fleet over the server's admin API directly (no kit code), so a run without the agent still sets up."""
+        body = json.dumps({"name": fleet.name, "pub": fleet.pub,
+                           "token_sha256": hashlib.sha256(fleet.token.encode()).hexdigest()}).encode()
+        req = urllib.request.Request(self.url + "/v1/admin/fleets", data=body, method="POST",
+                                     headers={"Authorization": "Bearer " + self.admin,
+                                              "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read() or b"{}")
+
+    def roster(self):
+        db = sqlite3.connect(os.path.join(self.data, "relay.sqlite3"))
+        try:
+            return sorted(r[0] for r in db.execute("SELECT name FROM fleets"))
+        finally:
+            db.close()
 
     def held_for(self, fleet):
         db = sqlite3.connect(os.path.join(self.data, "relay.sqlite3"))
@@ -240,8 +261,8 @@ class RelayAgentBase(unittest.TestCase):
         self.b = Fleet(self.root, "b", self.relay, {"ROUTE": "live", "worker-1": "parked"})
         self.a.configure([(self.b, ["ROUTE"])])
         self.b.configure([(self.a, ["ROUTE", "worker-1"])])
-        self.a.admit()
-        self.b.admit()
+        self.relay.admit(self.a)
+        self.relay.admit(self.b)
 
     def tearDown(self):
         for f in (self.a, self.b):
@@ -341,6 +362,18 @@ class TestRelayAgent(RelayAgentBase):
         self.assertEqual(texts.count(first), 1)
         self.assertEqual(texts.count(second), 1)
         self.assertLess(texts.index(first), texts.index(second))
+
+    def test_admit_cli_registers_fleet_from_relay_json(self):
+        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        c.configure([(self.a, ["ROUTE"])])
+        self.assertNotIn("c", self.relay.roster())
+        p = c.admit()
+        self.assertIn("c", self.relay.roster(), p.stdout + p.stderr)
+        self.assertNotIn(c.token, p.stdout + p.stderr)
+        self.assertNotIn(self.relay.admin, p.stdout + p.stderr)
+        c.configure([(self.a, ["ROUTE"])])
+        self.assertEqual(c.start().returncode, 0)
+        self.assertTrue(wait_for(lambda: c.status() == "ok", 30), c.status() + c.log())
 
     def test_revoked_token_stops_agent_with_auth_refused(self):
         self.assert_started(self.b, self.b.start())
