@@ -39,7 +39,10 @@ if not state:
     sys.exit("stub agy: FLEET_STATE unset")
 with open(os.path.join(state, "stub-agy.argv"), "w") as fh:
     fh.write("".join(a + "\n" for a in argv))
-with open(os.path.join(state, "stub-agy.env"), "w") as fh:
+# issue #321: the env dump is mode 600 before it holds anything, even when an older dump left a 644 file
+_fd = os.open(os.path.join(state, "stub-agy.env"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.fchmod(_fd, 0o600)
+with os.fdopen(_fd, "w") as fh:
     fh.write("".join("%s=%s\n" % kv for kv in sorted(os.environ.items())))
 
 valued = {"--agent", "--model", "--conversation", "--log-file", "--settings", "-i", "--prompt-interactive"}

@@ -15,7 +15,9 @@
              into shards of whole test methods (about 15 s each, at most -j), each in its own process; the file passes only if every shard does).
 
 Each file gets its own TMPDIR (so every mktemp in it lands in a private dir) and runs with the calling fleet's
-FLEET_* and TMUX* variables removed, so a run inside a fleet lane never touches the live fleet. The slowest files
+FLEET_* and TMUX* variables removed, so a run inside a fleet lane never touches the live fleet. Secret-shaped variables
+(a TOKEN, SECRET, KEY, PASSWORD, PAT, AUTH or CREDENTIAL part, see secret_env_name) are removed too, unless named in
+TAFK_TEST_KEEP_ENV, and the runner and every file run under umask 077 (issue #321). The slowest files
 from the last run start first (timings cached in ~/.cache/tafk-tests/timings.tsv), which keeps the tail short.
 Ends with one line per failed or timed-out file and a PASS/FAIL summary; exits 1 if any file failed or timed out.
 
@@ -88,8 +90,24 @@ def save_times(new):
         pass
 
 
+# issue #321: secret-shaped names. A name is secret if one of its _-separated parts is in SECRET_PARTS, or it holds
+# one of SECRET_WORDS anywhere (GITHUBTOKEN, NPM_CONFIG_AUTHTOKEN). PATH, PWD, KEYCHAIN_X and AUTHOR_X stay. Keep this
+# rule in step with test/scrub_secret_env.sh (test/test_run_all_env_secrets.py checks both on one list).
+SECRET_PARTS = {"TOKEN", "TOKENS", "SECRET", "SECRETS", "KEY", "KEYS", "APIKEY", "PASSWORD", "PASSWD", "PAT", "AUTH",
+                "CREDENTIAL", "CREDENTIALS"}
+SECRET_WORDS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY", "CREDENTIAL")
+KEEP_VAR = "TAFK_TEST_KEEP_ENV"  # comma or space list of secret-shaped names a run really needs (opt-in, empty)
+
+
+def secret_env_name(name):
+    u = name.upper()
+    return any(w in u for w in SECRET_WORDS) or any(p in SECRET_PARTS for p in u.split("_"))
+
+
 def clean_env():
-    env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k not in ("TMUX", "TMUX_PANE")}
+    keep = set(os.environ.get(KEEP_VAR, "").replace(",", " ").split())
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k not in ("TMUX", "TMUX_PANE")
+           and (k in keep or not secret_env_name(k))}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # issue #143: never read the box's own roles.toml (a test that wants one sets FLEET_ROLES_FILE)
     env["FLEET_ROLES_FILE"] = os.path.join(tempfile.gettempdir(), "tafk-tests-no-roles", "roles.toml")
@@ -273,6 +291,7 @@ def main():
     ap.add_argument("--no-shard", action="store_true")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
+    os.umask(0o077)  # issue #321: every log, results.tsv and file a test writes is private to this user
     names = pick(discover(), a.names)
     if a.list:
         print("\n".join(names))

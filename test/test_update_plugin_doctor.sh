@@ -7,6 +7,7 @@
 # One PASS/FAIL line per assertion; exit 1 on any FAIL.
 # FLEET_TEST_ROOT=<an older kit tree> runs the same checks against that tree (the red half of red/green).
 set -u
+. "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=${FLEET_TEST_ROOT:-$(cd "$HERE/.." && pwd -P)}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-284.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)

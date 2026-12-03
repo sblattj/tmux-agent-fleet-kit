@@ -13,6 +13,7 @@
 #     `command -v gh` is the shim, a stubbed gh pr create writes a row, and the user's ZDOTDIR is honoured
 # (4) issue #238: `gh pr create` from a terminal (stdin, stdout, stderr a tty) runs gh on a tty and is recorded
 set -u
+. "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 . "$(dirname "$0")/no_host_roles.sh"  # issue #255: the drop above also drops run_all.py's host roles.toml shield
 unset GH_TOKEN GITHUB_TOKEN CLAUDE_CONFIG_DIR ZDOTDIR

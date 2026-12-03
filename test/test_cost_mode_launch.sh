@@ -4,6 +4,7 @@
 #   in a claude lane's script (an --env wins); the spend guard (--yes) on an explicit launch, not on relaunches;
 #   the fleet ls footer. Dry runs show the script; --no-proof launches check the roster. Exit 1 on any FAIL.
 set -u
+. "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 unset OTEL_RESOURCE_ATTRIBUTES CLAUDE_CODE_DISABLE_ARTIFACT
 HERE=$(cd "$(dirname "$0")" && pwd -P)

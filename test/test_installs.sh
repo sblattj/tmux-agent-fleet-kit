@@ -2,6 +2,7 @@
 # test_installs.sh: run each installer against a throwaway HOME with stubbed claude/codex/git on PATH.
 # One PASS/FAIL line per assertion; exits 1 on any FAIL. Never touches the real HOME.
 set -u
+. "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-inst.XXXXXX" | sed 's#//#/#g')
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
@@ -135,9 +136,11 @@ eq "claude: the import line is unchanged by a new name" "$(blockof "$md")" "@~/.
 check "claude: user text still preserved after replace" grep -q 'keep this line' "$md"
 
 h=$(newhome claude-nojson)
+umask 022  # #321 sets 077 for the file; under 077 the umask mode equals mktemp's 600 and this check can't fail
 inst "$h" claude.sh --prefix "$h/.local" >/dev/null 2>&1; rc=$?
 eq "claude: install with no ~/.claude.json exits 0" "$rc" 0
-eq "claude: a new file gets the umask mode, not mktemp's 600" "$(stat -c %a "$h/.claude/CLAUDE.md" 2>/dev/null || stat -f %Lp "$h/.claude/CLAUDE.md")" "$(printf '%o' $(( 0666 & ~0$(umask) )))"
+eq "claude: a new file gets the umask mode, not mktemp's 600" "$(stat -c %a "$h/.claude/CLAUDE.md" 2>/dev/null || stat -f %Lp "$h/.claude/CLAUDE.md")" 644
+umask 077
 check "claude: a missing ~/.claude.json is created with both dialog keys" jq -e '. == {"lspRecommendationDisabled": true, "claudeCodeHints": {"disabled": true}}' "$h/.claude.json"
 h=$(newhome claude-link); mkdir -p "$h/dot"
 printf '{"keep": 1}\n' > "$h/dot/claude.json"; ln -s "$h/dot/claude.json" "$h/.claude.json"

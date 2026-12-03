@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # stub CLI: record argv and env for the fleet tests, then stay alive
 printf '%s\n' "$@" > "${FLEET_STATE:?}/stub-claude.argv"
-env | sort > "$FLEET_STATE/stub-claude.env"
+# issue #321: the dump is mode 600 before it holds anything, even when an older dump left a 644 file
+( umask 077; f=$FLEET_STATE/stub-claude.env; : > "$f"; chmod 600 "$f"; env | sort > "$f" )
 # draw an idle prompt row and redraw it after every submitted line (the launcher's /rename, a wake), so the fleet's
 # guarded typed wake (lib/fleet_mesh.py type_wake) sees an empty input; without a tty the read ends at once
 printf '> '

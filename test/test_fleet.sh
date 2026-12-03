@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for bin/fleet. Private tmux server, temp state, stub CLIs. Exit 1 on any FAIL.
 set -u
+. "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
 # Run inside a fleet lane too: drop the lane's own FLEET_* env (FLEET_ROLE=worker trips the role guard,
 # FLEET_STATE/FLEET_NAME point at the live fleet) before setting the test's own.
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -124,7 +125,7 @@ t "lint control: a valid condition is accepted" "$FLEET" launch --dry-run L8 goa
 # ---- (3) real launch of a stub
 export CLAUDECODE=1 CLAUDE_CODE_CHILD_SESSION=1
 # control: a plain tmux window of this server does inherit the leaking var
-tm new-session -d -s ctl -n ctl "env > $T/leak.env; sleep 300"  # lives the whole run: a pane that ended at 30 s broke the pane-count checks (#290)
+tm new-session -d -s ctl -n ctl "umask 077; env > $T/leak.env; sleep 300"  # lives the whole run: a pane that ended at 30 s broke the pane-count checks (#290)
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/leak.env" ] && break; sleep 0.5; done
 t "control: unstripped tmux window inherits CLAUDECODE=1" grep -q '^CLAUDECODE=1$' "$T/leak.env"
 

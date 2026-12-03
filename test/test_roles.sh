@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for per-role launches. Private tmux server, temp state, stub CLIs. Exit 1 on any FAIL.
 set -u
+. "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet

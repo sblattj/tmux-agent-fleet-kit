@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # stub CLI: record argv and env for the fleet tests, then stay alive
 printf '%s\n' "$@" > "${FLEET_STATE:?}/stub-opencode.argv"
-env | sort > "$FLEET_STATE/stub-opencode.env"
+# issue #321: the dump is mode 600 before it holds anything, even when an older dump left a 644 file
+( umask 077; f=$FLEET_STATE/stub-opencode.env; : > "$f"; chmod 600 "$f"; env | sort > "$f" )
 sleep 300
