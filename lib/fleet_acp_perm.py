@@ -15,7 +15,7 @@ Policy by role (NAME.config.json "role"; design 2.2):
   anything else, or no role                      reject (fail closed)
 Config perm.deny (regexes over the title, the tool kind and the raw input) rejects before the role rule.
 
-Which option: by option kind, allow_once first (option id fallback: allow_once, accept, allow); never allow_always
+Which option: by option kind, allow_once first (option id fallback: allow_once, allow-once, accept, allow); never allow_always
 (on codex it appends a prefix_rule to the global ~/.codex/rules/default.rules). A reject picks reject_once, else the
 request is cancelled. No reject_always either: it would persist too.
 
@@ -38,7 +38,7 @@ import time
 
 APPROVE_ROLES = ("worker", "pr-loop", "route", "decide", "watch", "learn", "listen", "browse", "auth")
 OUTBOX_GUARD = re.compile(r"\boutbox\b\W+(approve|send)\b", re.I)
-ALLOW_IDS = ("allow_once", "accept", "allow")
+ALLOW_IDS = ("allow_once", "allow-once", "accept", "allow")
 REJECT_IDS = ("reject_once", "reject", "deny")
 # CLIs whose ACP adapter asks even with full danger on (claude: the SDK always adds --permission-prompt-tool=stdio)
 EXPECTS_REQUESTS = ("claude",)
