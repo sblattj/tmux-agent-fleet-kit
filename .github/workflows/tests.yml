@@ -1,5 +1,6 @@
 # Runs the kit's full test suite (python3 test/run_all.py) on macOS and Linux for every push and pull request.
 #
+# - Every push to main gets a finished run: pushes never cancel or replace each other (see concurrency below).
 # - Tools the tests use are installed, then checked: a missing one fails the job here instead of letting the tests
 #   that need it skip.
 # - run_all.py keeps its per-file timeout. Logs of every file that did not pass go up as the artifact
@@ -16,9 +17,12 @@ on:
 permissions:
   contents: read
 
+# Only a pull request's newer run cancels its older one. Every push (main included) gets a group of its own, per
+# commit: GitHub keeps one running and one pending run per group and a newly queued run cancels the pending one even
+# with cancel-in-progress false, so a shared main group would leave commits with no finished result (#341).
 concurrency:
-  group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   suite:

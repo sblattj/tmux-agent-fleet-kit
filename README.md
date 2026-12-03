@@ -929,6 +929,8 @@ On SIGTERM, SIGINT or SIGHUP (one signal or a burst, e.g. from `timeout`) no new
 
 Tests never see the caller's secrets (#321). `run_all.py` also drops every secret-shaped variable (a `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, `PAT`, `AUTH` or `CREDENTIAL` part of the name, case-insensitive) and runs under umask 077, so logs, `results.tsv` and every file a test writes are private. A variable a run really needs goes in `TAFK_TEST_KEEP_ENV` (comma or space list), for example an opt-in live test's key: `TAFK_TEST_KEEP_ENV=EXAMPLE_API_KEY python3 test/run_all.py test_x`. A test file that reads stub env dumps sources `test/scrub_secret_env.sh` (same rule, same umask), and the stub CLIs write their env dumps mode 600. Never `bash -x` a test (or run it under any tracer) into a file outside a 0700 dir: a trace prints the values of the variables the test reads and exports, and a 0644 file under `/tmp` is readable by every local user.
 
+CI (`.github/workflows/tests.yml`) runs the suite on macOS and Linux for every push and pull request. Every push, main included, gets a finished run: each commit has a concurrency group of its own, so a later push never cancels or replaces it. Only a pull request's newer run cancels the older one (#341).
+
 A test never reaches the human's screen. Code that notifies (a tmux `display-message -c`, an `osascript` notification) runs against the test's own tmux socket or a stub; with no `FLEET_TMUX_SOCKET` it would reach the default tmux server, which is the human's. `test/test_auth_githost_step.py` stubs `FLEET_AUTH_TMUX` and `FLEET_AUTH_OSASCRIPT` for the whole module and fails if a `tmux` or `osascript` spy on PATH is called (#317).
 
 ### ROUTE lane eval (live, opt-in)
@@ -1022,6 +1024,7 @@ bash test/test_fleet.sh       # fleet launch (dry run + stub CLIs on a private t
 bash test/test_roles.sh       # role files and launch wiring; run with FLEET_* unset
 bash test/test_launch_env.sh  # fleet launch --env, FLEET_STRIP_EXTRA, FLEET_PRELAUNCH_HOOK, env proof (issue #4); on macOS a bash-script stub is a SKIP with the reason, a hidden env on any other process FAILs env-unreadable
 bash test/test_privacy.sh     # no personal data in the repo (FLEET_PRIVACY_TERMS=a|b adds names)
+python3 -m unittest test/test_ci_concurrency.py   # CI concurrency (#341): a push to main never cancels or replaces another push's run; only a PR's newer run cancels its older one
 python3 -m unittest test/test_contracts.py   # four-desks contracts (WATCH, probe) and the watch|learn|probe dispatch
 bash test/test_learn.sh       # fleet learn: ledger, sync, quiz, 24 h proof with an injected clock, export
 bash test/test_learn_lesson.sh   # teach before test: lesson, session, digest, brief, seen gate, guard, rebuild
