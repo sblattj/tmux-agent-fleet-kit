@@ -938,7 +938,7 @@ def _ours(box, want):
 
 def _deliver_text(pane, note, paste):
     if not paste:
-        return _run(_tmux_argv("send-keys", "-t", pane, "-l", tmux_literal(note)))
+        return _run(_tmux_argv("send-keys", "-t", pane, "-l", "--", tmux_literal(note)))
     # bracketed paste: the TUI takes the text as one block, so vim NORMAL mode (or a redraw) can't eat its keys
     buf = "fleet-wake-%d" % os.getpid()
     ok, detail = _run(_tmux_argv("set-buffer", "-b", buf, "--", tmux_literal(note)))
@@ -958,11 +958,16 @@ def _typed_lossy(box, want):
     return all(c in it for c in b)
 
 
-def _clear_ours(pane, want, span=None, lossy=False):
+def _clear_ours(pane, want, span=None, lossy=False, whole=False):
     """Delete a fragment of our own text from the box (C-a C-k in INSERT or a non-vim box; `0 D` in vim NORMAL).
     True once the box reads empty; never touches a box holding anything we did not type. lossy: also clear our own
-    typing with keys missing (_typed_lossy)."""
-    for _ in range(3):
+    typing with keys missing (_typed_lossy). whole (a Claude box): when C-a C-k leaves our text, which it does to a
+    /goal wrapped over many rows (live, Claude Code 2.1.335), send one C-c, which clears the whole box (issue #314).
+    `whole` may be a callable, asked right before the C-c: False (say a turn started) means no C-c, since C-c
+    interrupts a running turn. The C-c goes only after a read shows our text still in the box, and never twice: on
+    an empty box C-c arms "press again to exit"."""
+    ctrl_c = False
+    for n in range(3):
         text, screen, cy = _box(pane, want, span)
         if text is None:
             return False
@@ -970,7 +975,13 @@ def _clear_ours(pane, want, span=None, lossy=False):
             return True
         if not (_ours(text, want) or (lossy and _typed_lossy(text, _squash(want)))):
             return False
-        for k in (["0", "D"] if _vim_normal(screen, cy) else ["C-a", "C-k"]):
+        if _vim_normal(screen, cy):
+            ks = ["0", "D"]
+        elif whole and n > 0 and not ctrl_c and (whole is True or whole()):
+            ks, ctrl_c = ["C-c"], True
+        else:
+            ks = ["C-a", "C-k"]
+        for k in ks:
             _run(_tmux_argv("send-keys", "-t", pane, k))
         end = time.time() + 1.0
         while time.time() < end:
@@ -1745,7 +1756,8 @@ def rearm_condition(marker, old_cond):
 
 def _type_chunks(pane, text):
     for i in range(0, len(text), REARM_CHUNK):
-        ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "-l", tmux_literal(text[i:i + REARM_CHUNK])))
+        # `--`: a chunk starting with `-` is text, not a send-keys flag (issue #314)
+        ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "-l", "--", tmux_literal(text[i:i + REARM_CHUNK])))
         if not ok:
             return False, detail
         time.sleep(_env_float("FLEET_GOAL_REARM_GAP", REARM_GAP))
@@ -1820,18 +1832,27 @@ def _goal_rearm_locked(to, force):
         # A long /goal wraps over many rows and the top ones may scroll off: it landed when the box holds only our
         # text and ends with our last chunk (the Goal set row after Enter is the real proof). The TUI draws the last
         # chunks a moment after send-keys returns, so poll for that (FLEET_GOAL_REARM_LAND seconds).
+        # A failed chunk (issue #314) leaves what went before it, which the TUI may still be drawing: wait for two
+        # equal non-empty reads before deciding what is left, so a late draw is cleared, not left in the box.
         land_by = time.time() + _env_float("FLEET_GOAL_REARM_LAND", 5.0)
+        prev = None
         while True:
             box, _, _ = _box(pane, want, REARM_SPAN)
             landed = bool(ok and box and _ours(box, want) and _squash(box).endswith(want[-REARM_CHUNK:]))
-            if landed or not ok or time.time() > land_by:
+            if landed or time.time() > land_by:
                 break
+            if not ok:
+                if box and _squash(box) and _squash(box) == prev:
+                    break
+                prev = _squash(box or "")
             time.sleep(0.1)
         if not landed:
             # clear against the whole typed text, not the read: the box may still be growing as the TUI catches up.
             # The box read empty under this lock before we typed, so our typing with keys missing is ours too (#310).
             left = bool(box and _squash(box))
-            cleared = _clear_ours(pane, want, REARM_SPAN, lossy=True) if left else True
+            # C-c only while the session is idle: we sent no Enter, but a turn could start from elsewhere (#314)
+            cleared = _clear_ours(pane, want, REARM_SPAN, lossy=True,
+                                  whole=lambda: claude_session_status(sid) == "idle") if left else True
             _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (
                 detail, len(_squash(box or "")), len(want),
                 "; the box was cleared" if left and cleared else "" if cleared else "; text is still in the box"))

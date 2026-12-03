@@ -30,7 +30,7 @@ case "$3" in
   display-message)
     if [ "$4" = "-p" ]; then printf '2\t0\t0\n'; fi ;;
   send-keys)
-    if [ "$6" = "-l" ]; then printf '\342\235\257 %s\n' "$7" > "$0.typed"; elif [ "$6" = "Enter" ]; then rm -f "$0.typed"; fi ;;
+    if [ "$6" = "-l" ]; then lit=$7; [ "$lit" = "--" ] && lit=$8; printf '\342\235\257 %s\n' "$lit" > "$0.typed"; elif [ "$6" = "Enter" ]; then rm -f "$0.typed"; fi ;;
   set-buffer) printf '%s' "$7" > "$0.buf" ;;
   paste-buffer) { printf '\342\235\257 '; cat "$0.buf"; printf '\n'; } > "$0.typed"; rm -f "$0.buf" ;;
   list-panes) if [ -f "$0.panes" ]; then cat "$0.panes"; fi ;;
@@ -245,7 +245,7 @@ class TestDelivery(MeshBase):
         res = mesh.deliver("alpha", "ki", "kiro secret body")
         self.assertTrue(os.path.exists(self.tmux + ".argv"), "control: fake tmux never ran")
         self.assertEqual(keys(self.tmux), [
-            ["-L", "testsock", "send-keys", "-t", "%4", "-l",
+            ["-L", "testsock", "send-keys", "-t", "%4", "-l", "--",
              self.note("alpha", "ki")],
             ["-L", "testsock", "send-keys", "-t", "%4", "Enter"],
         ])
@@ -262,7 +262,7 @@ class TestDelivery(MeshBase):
         self.assertEqual([c for c in calls(self.tmux) if "list-panes" not in c][0],
                          ["-L", "testsock", "capture-pane", "-p", "-t", "%5"])
         self.assertEqual(keys(self.tmux), [
-            ["-L", "testsock", "send-keys", "-t", "%5", "-l",
+            ["-L", "testsock", "send-keys", "-t", "%5", "-l", "--",
              self.note("alpha", "ag")],
             ["-L", "testsock", "send-keys", "-t", "%5", "Enter"],
         ])
@@ -541,7 +541,7 @@ class TestReopen(MeshBase):
         self.assertIn("reopened", res)
         self.assertIn("tmux send-keys", res)
         self.assertEqual(keys(self.tmux), [
-            ["-L", "testsock", "send-keys", "-t", "%4", "-l",
+            ["-L", "testsock", "send-keys", "-t", "%4", "-l", "--",
              self.note("alpha", "ki")],
             ["-L", "testsock", "send-keys", "-t", "%4", "Enter"],
         ])

@@ -29,6 +29,9 @@ spec.loader.exec_module(mesh)
 # Like real tmux (3.6b, issue #310) an argument ending in `;` is a command separator: `send-keys -l 'a;'` types `a`,
 # and `a\;` types `a;`. $0.scroll draws a tall box the way Claude Code 2.1.335 does: the last 5 rows under a
 # `─── ↑ N more ───` rule instead of the prompt row. $0.lose loses the second key of the next typed chunk once.
+# Like real tmux, a literal starting with `-` and no `--` before it is a flag: exit 1 (issue #314). $0.failat N fails
+# the Nth typed chunk. $0.onerow makes C-k kill only one 78-char row, as Claude Code's box does with a wrapped /goal
+# (live, 2.1.335: C-a C-k leaves the rest; one C-c clears the whole box).
 FAKE_TMUX = r"""#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
@@ -55,7 +58,13 @@ case "$3" in
   list-clients) ;;
   send-keys)
     if [ "$6" = "-l" ]; then
-      lit=$7
+      if [ "$7" = "--" ]; then lit=$8
+      else lit=$7; case "$lit" in -?*) echo "command send-keys: unknown flag ${lit%"${lit#??}"}" >&2; exit 1 ;; esac
+      fi
+      if [ -f "$0.failat" ]; then  # the Nth typed chunk fails, the way a tmux error would
+        n=$(( $(cat "$0.failat") - 1 )); echo "$n" > "$0.failat"
+        if [ "$n" -le 0 ]; then rm -f "$0.failat"; echo "fake failure" >&2; exit 1; fi
+      fi
       case "$lit" in *'\;') lit="${lit%??};" ;; *';') lit="${lit%;}" ;; esac
       if [ -f "$0.lose" ]; then rm -f "$0.lose"; lit="${lit%"${lit#?}"}${lit#??}"; fi
       [ -f "$0.drop" ] || printf '%s' "$lit" >> "$0.typed";
@@ -64,7 +73,10 @@ case "$3" in
         printf '{"type":"user","message":{"role":"user","content":"<local-command-stdout>Goal set: x</local-command-stdout>"}}\n' >> "$GOAL_TRANSCRIPT"
       fi
       rm -f "$0.typed"
-    elif [ "$6" = "C-k" ] || [ "$6" = "D" ]; then rm -f "$0.typed" "$0.lag"
+    elif [ "$6" = "C-k" ] && [ -f "$0.onerow" ] && [ -s "$0.typed" ]; then  # kills one wrapped row only
+      head -c "$(( $(wc -c < "$0.typed") > 78 ? $(wc -c < "$0.typed") - 78 : 0 ))" "$0.typed" > "$0.t"; mv "$0.t" "$0.typed"
+      [ -s "$0.typed" ] || rm -f "$0.typed"
+    elif [ "$6" = "C-k" ] || [ "$6" = "D" ] || [ "$6" = "C-c" ]; then rm -f "$0.typed" "$0.lag"
     fi ;;
 esac
 """
@@ -320,6 +332,13 @@ class GoalRearm(RearmBase):
         finally:
             mesh.rearm_condition = saved
 
+    def not_vim(self):
+        """The fake box has no `-- INSERT --` footer; pin a non-vim Claude so a vim user's settings can't turn the
+        clear into `0 D`."""
+        saved = mesh._claude_vim
+        mesh._claude_vim = lambda: False
+        self.addCleanup(setattr, mesh, "_claude_vim", saved)
+
     def alerts(self):
         return [m["text"] for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
 
@@ -360,6 +379,71 @@ class GoalRearm(RearmBase):
         self.assertEqual(len(alerts), 1)
         self.assertIn("the box was cleared", alerts[0])
         self.assertNotIn("still in the box", alerts[0])
+
+    def test_a_chunk_starting_with_a_dash_lands_and_rearms(self):
+        """issue #314: a typed chunk starting with `-g` was read as a send-keys flag (exit 1, unknown flag -g) and the
+        re-arm failed. `--` before every typed chunk lands the whole /goal."""
+        marker = self.wait()
+        self.goal_ended()
+        cond = list(self.long_condition())
+        cond[7 * mesh.REARM_CHUNK:7 * mesh.REARM_CHUNK + 2] = "-g"
+        cond = "".join(cond)
+        self.assertEqual(self.rearm_with(cond), "re-armed: Goal set in lane")
+        self.assertEqual(self.alerts(), [])
+        self.assertFalse(os.path.exists(marker))
+        sent = [c for c in keys(self.tmux) if "-l" in c]
+        self.assertTrue(all(c[c.index("-l") + 1] == "--" for c in sent))
+
+    def test_a_failed_chunk_clears_a_wrapped_box_with_one_ctrl_c(self):
+        """issue #314: the 35th chunk failed, C-a C-k cleared one row of the wrapped half /goal, and the rest was left
+        in the box ("text is still in the box"). One C-c, only after C-a C-k left our own text, clears it whole."""
+        self.not_vim()
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".onerow", "w").close()
+        with open(self.tmux + ".failat", "w") as f:
+            f.write("35")
+        self.assertEqual(self.rearm_with(self.long_condition()), "failed: typed text did not land")
+        self.assertFalse([c for c in keys(self.tmux) if c[-1] == "Enter"])
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))  # the box is empty
+        self.assertEqual(len([c for c in keys(self.tmux) if c[-1] == "C-c"]), 1)  # never a second C-c: that quits
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("the box was cleared", alerts[0])
+        self.assertNotIn("still in the box", alerts[0])
+
+    def test_no_ctrl_c_once_a_turn_is_running(self):
+        """C-c interrupts a running turn: when the session is no longer idle at clear time, the wrapped box gets only
+        C-a C-k, and the alert says the text is still in the box."""
+        self.not_vim()
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".onerow", "w").close()
+        with open(self.tmux + ".failat", "w") as f:
+            f.write("35")
+        saved = mesh._clear_ours
+
+        def busy_then_clear(*a, **kw):
+            self.session_status("busy")
+            return saved(*a, **kw)
+        mesh._clear_ours = busy_then_clear
+        self.addCleanup(setattr, mesh, "_clear_ours", saved)
+        self.assertEqual(self.rearm_with(self.long_condition()), "failed: typed text did not land")
+        self.assertEqual([c for c in keys(self.tmux) if c[-1] == "C-c"], [])
+        self.assertTrue(os.path.exists(self.tmux + ".typed"))
+        self.assertIn("still in the box", self.alerts()[0])
+
+    def test_a_short_box_clears_without_ctrl_c(self):
+        """C-a C-k empties a one-row box, so no C-c is sent."""
+        self.not_vim()
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".onerow", "w").close()
+        with open(self.tmux + ".failat", "w") as f:
+            f.write("2")
+        self.assertEqual(self.rearm_with(self.long_condition()), "failed: typed text did not land")
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))
+        self.assertEqual([c for c in keys(self.tmux) if c[-1] == "C-c"], [])
 
     def test_a_goal_that_ends_right_after_goal_set_still_counts(self):
         """Live finding (#310): Claude printed Goal set, then cleared the goal on an error before the next poll; the

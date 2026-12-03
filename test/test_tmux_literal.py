@@ -88,6 +88,28 @@ class TmuxLiteralLive(unittest.TestCase):
         subprocess.run([TMUX, "-L", self.sock, "send-keys", "-t", self.pane, "-l", "raw;"], env=self.env, check=True)
         self.assertEqual(self.typed(), "raw")
 
+    def test_chunked_typing_keeps_a_chunk_that_starts_with_a_dash(self):
+        """issue #314: a typed chunk starting with `-` (here `-g`) was read as a send-keys flag: exit 1, `unknown
+        flag -g`, half a /goal left in the box. `--` ends the options, so every chunk types literally."""
+        text = "x" * mesh.REARM_CHUNK + "-goal tail " + "y" * (mesh.REARM_CHUNK - 11) + "--" + "z" * 5
+        ok, detail = mesh._type_chunks(self.pane, text)
+        self.assertTrue(ok, detail)
+        self.assertEqual(self.typed(), text)
+
+    def test_a_typed_note_that_starts_with_a_dash(self):
+        ok, detail = mesh._deliver_text(self.pane, "-x typed", False)
+        self.assertTrue(ok, detail)
+        ok, detail = mesh._deliver_text(self.pane, "-y pasted", True)
+        self.assertTrue(ok, detail)
+        self.assertEqual(self.typed(), "-x typed-y pasted")
+
+    def test_bare_tmux_reads_a_leading_dash_as_a_flag(self):
+        """The control: without `--` this tmux really refuses the chunk, so the tests above can fail."""
+        p = subprocess.run([TMUX, "-L", self.sock, "send-keys", "-t", self.pane, "-l", "-gfoo"], env=self.env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("unknown flag -g", p.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

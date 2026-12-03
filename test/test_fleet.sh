@@ -399,7 +399,7 @@ t "agy dry-run with the agent file has --agent fleet-worker --model m1" has "$ou
 t "agy dry-run with the agent file does not warn" bash -c '! printf "%s" "$1" | grep -q "^warn:"' _ "$out"
 out=$(dry agy --dir "$T" A0 goal "$T/good.txt")
 t "agy goal mode passes no -i (agy would send /goal as plain text)" bash -c '! printf "%s" "$1" | grep -q -- " -i "' _ "$out"
-t "agy goal mode types the /goal line after the idle prompt, pause, then Enter" bash -c 'printf "%s" "$1" | grep -qF "? for shortcuts" && printf "%s" "$1" | grep -q "send-keys -t \"\$TMUX_PANE\" -l" && printf "%s" "$1" | grep -q "^agy_type &$"' _ "$out"
+t "agy goal mode types the /goal line after the idle prompt, pause, then Enter" bash -c 'printf "%s" "$1" | grep -qF "? for shortcuts" && printf "%s" "$1" | grep -q "send-keys -t \"\$TMUX_PANE\" -l --" && printf "%s" "$1" | grep -q "^agy_type &$"' _ "$out"
 out=$(dry agy --dir "$T" A0 prompt "$T/prompt.txt")
 t "control: agy prompt mode has no /goal typer" bash -c '! printf "%s" "$1" | grep -q agy_type' _ "$out"
 out=$(dry agy --dir "$T" A0 resume "$ASID")

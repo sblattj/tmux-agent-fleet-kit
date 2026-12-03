@@ -1025,7 +1025,7 @@ agy_type() {
   for i in \$(seq 1 120); do
     sleep 1
     if tmux capture-pane -p -t \"\$TMUX_PANE\" 2>/dev/null | grep -qF '? for shortcuts'; then
-      tmux send-keys -t \"\$TMUX_PANE\" -l \"\$(tr '\\n' ' ' < $q_txt | sed 's/ *\$//; s/;\$/\\\\;/')\"
+      tmux send-keys -t \"\$TMUX_PANE\" -l -- \"\$(tr '\\n' ' ' < $q_txt | sed 's/ *\$//; s/;\$/\\\\;/')\"
       sleep 1
       tmux send-keys -t \"\$TMUX_PANE\" Enter
       fl \"$name typed its /goal\"
@@ -1390,7 +1390,7 @@ proof_codex() { # name pane dir mode marker
   if [ "$st" = trust ]; then
     die "codex asks to trust $dir; run: install/codex.sh --trust $dir, then fleet stop $name and launch again"
   fi
-  tm send-keys -t "$pane" -l "/rename $name"
+  tm send-keys -t "$pane" -l -- "/rename $name"
   sleep 1; tm send-keys -t "$pane" Enter
   sleep 1; tm send-keys -t "$pane" Enter
   poll 'sid=$(codex_find_once "$dir" "$marker"); [ -n "$sid" ]' "$(min 60 "$PROOF_T")" || true
