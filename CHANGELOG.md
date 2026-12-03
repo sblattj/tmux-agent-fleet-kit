@@ -2,11 +2,11 @@
 
 ## Unreleased
 
+## v0.67.0 (2026-12-03)
+
 ### Fixed
 
 - `fleet relay join --peer FLEET=PUB` no longer crashes when relay.json holds a `peers` that is not an object (#336). A hand-edited `"peers": []` (or a non-empty list, `null` or a string) made join die with `AttributeError: 'list' object has no attribute 'update'` and left relay.json as it was, while `fleet relay status` read the same file fine, since the config reader already counts a non-object `peers` as empty. Join now does the same: it replaces such a `peers` with an object holding the new peers and keeps every other key. Nothing in the kit writes `peers` as a list (`init` writes `{}`). `test/test_relay_agent.py` gains a join case over `[]`, a non-empty list, `null` and a string, with `{}` as the control: 4 of 5 red on the old code (each an `AttributeError` at the merge; the control passed), all 5 green after, other keys kept.
-
-### Fixed
 
 - A claude probe lane no longer stops at Claude's workspace-trust dialog on a fresh probe dir, and a launch that does hit that dialog no longer leaves a half-started lane behind (#326). The exact launch ROUTE runs for a `PROBE-REQUEST` (`--role probe --cli claude --dir <FLEET_STATE>/decide/probes/<id>`) failed on every new probe, and the lane it left at the dialog held the name, so a re-run failed `already live` until a hand stop, `install/claude.sh --trust` and a second launch, during a live call. The launcher now marks a probe dir under `$FLEET_STATE/decide/probes/` trusted (`.projects[<dir>].hasTrustDialogAccepted`, the key `install/claude.sh --trust` writes) before Claude starts, staged and renamed over the config as the installer does; a dry run writes nothing and no other dir is trusted. A fresh or resumed launch that still sees the dialog now stops its pane and processes (the `fleet stop` teardown) before it FAILs, and the FAIL says to trust the dir and launch again. `test/test_fleet.sh` section 7b, with a stub that shows the dialog only while its cwd is untrusted: 4 red on the old code (the probe FAILed at the dialog and its dir was not trusted; the worker's pane was left live and the re-run failed `already live`), all 7 green after, with controls that a dry run writes no trust entry and a non-probe dir is never trusted.
 
