@@ -18,7 +18,7 @@ export FLEET_CLAUDE_HOME=$T/claude
 export FLEET_SIDE_WATCH_SPAWN=0
 export FLEET_CDP_URL=http://127.0.0.1:1
 export CDP_ARTIFACT_DIR=$T/cdp
-export FLEET_STOP_WAIT=1
+export FLEET_STOP_WAIT=0  # every stop here ends the stub CLI as a leftover pid after the grace: skip the idle grace (#290)
 export FLEET_BG_SESSION=drcbg
 export XDG_CONFIG_HOME=$T/config FLEET_CONFIG_DIR=$T/config/fleet
 export CODEX_HOME=$T/codex KIRO_HOME=$T/kiro FLEET_AGY_HOME=$T/agy
@@ -45,8 +45,10 @@ t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1"
 
 # one stub for every CLI: an idle desk. Like a REPL it takes each submitted line (the wake a restart's outcome line
 # types into kiro and agy panes) and shows an empty prompt again, so the next restart's idle check (#179) sees one.
+# `codex queue` (the wake a restart's outcome line sends a codex desk, lib/fleet_mesh.py wake) exits 0 at once: as a
+# REPL it never returned, and each codex restart sat out fleet_mesh's 15 s _run timeout (#290).
 for c in codex kiro-cli agy opencode; do
-  printf '#!/usr/bin/env bash\nprintf "> "\nwhile IFS= read -r _; do clear; printf "> "; done\nwhile :; do sleep 1; done\n' > "$T/bin/$c"
+  printf '#!/usr/bin/env bash\n[ "${1:-}" != queue ] || exit 0\nprintf "> "\nwhile IFS= read -r _; do clear; printf "> "; done\nwhile :; do sleep 1; done\n' > "$T/bin/$c"
   chmod +x "$T/bin/$c"
 done
 export FLEET_CODEX_BIN=$T/bin/codex FLEET_KIRO_BIN=$T/bin/kiro-cli FLEET_AGY_BIN=$T/bin/agy FLEET_OPENCODE_BIN=$T/bin/opencode

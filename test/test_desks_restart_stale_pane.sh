@@ -25,7 +25,7 @@ export FLEET_CLAUDE_HOME=$T/claude
 export FLEET_SIDE_WATCH_SPAWN=0
 export FLEET_CDP_URL=http://127.0.0.1:1
 export CDP_ARTIFACT_DIR=$T/cdp
-export FLEET_STOP_WAIT=1
+export FLEET_STOP_WAIT=0  # every stop here ends the stub CLI as a leftover pid after the grace: skip the idle grace (#290)
 export FLEET_BG_SESSION=drspbg
 export FLEET_DESK_PASSTHROUGH=0
 unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_NO_DESKS FLEET_DESKS_LOCK_HOLDER FLEET_DESKS_LOCK_WAIT
