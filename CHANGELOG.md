@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.64.0 (2026-12-03)
+
+### Fixed
+
+- A goal re-arm no longer fails on a typed chunk that starts with `-`, and no longer leaves half a `/goal` in the lane's input box (#314). tmux read such a chunk as a `send-keys` flag (exit 1, unknown flag), so the re-arm stopped partway; `C-a C-k` then cleared only one row of Claude Code's wrapped box. Every typed literal now goes after `--`: the re-arm's chunks and typed wakes in `lib/fleet_mesh.py`, the agy `/goal` typer and the codex `/rename` in `bin/fleet`. When `C-a C-k` leaves our own text, the clear sends one `C-c`, which empties the whole box; it goes only while the session reads idle (a `C-c` would interrupt a running turn) and never twice (on an empty box it arms "press again to exit"). A failed chunk now waits for two equal non-empty box reads before deciding what is left, so text the TUI draws late is cleared too. `test/test_tmux_literal.py` types a dash chunk and a dash note into real tmux on its own socket, with a bare-tmux control that shows the flag error; `test/test_goal_rearm.py` adds a fake tmux that refuses a dash literal without `--`, fails the Nth chunk and clears one row per `C-k`, and checks the one `C-c`, no `C-c` once a turn runs, and none for a short box.
+
 ## v0.63.0 (2026-12-02)
 
 ### Fixed
