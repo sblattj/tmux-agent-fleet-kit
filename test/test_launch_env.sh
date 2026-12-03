@@ -14,7 +14,7 @@ export FLEET_CLAUDE_BIN=$HERE/stubs/claude
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
 export FLEET_CLAUDE_HOME=$T/claude-home
-export FLEET_STOP_WAIT=1  # the stub CLIs never exit on their own: a 1 s grace before TERM, as in test_restore.sh
+export FLEET_STOP_WAIT=0  # the stub CLIs never exit on their own, so any grace only runs out before the TERM (#290)
 # a parent-shell-only var: the tmux server started by the first launch inherits it, so a lane gets it unless stripped
 export HELPER_MARK_X=1
 # section (9) sets the CA variables itself. Unset them before the first launch starts the private tmux server, so the
@@ -113,7 +113,7 @@ t "hook as an executable path gets NAME MODE ARG" bash -c 'printf "%s\n" "$1" | 
   || printf '    launcher said: %s\n' "$(printf '%s\n' "$out" | grep HP_)"
 
 # ---- (7) env proof: a key that never reaches the CLI process fails the launch, naming it
-pr() { FLEET_CLAUDE_BIN=$HERE/stubs/claude-dialog FLEET_PROOF_TIMEOUT=4 "$FLEET" launch --cli claude --dir "$T" "$@" 2>&1; }
+pr() { FLEET_CLAUDE_BIN=$HERE/stubs/claude-dialog FLEET_PROOF_TIMEOUT=3 "$FLEET" launch --cli claude --dir "$T" "$@" 2>&1; }
 out=$(pr --env DROPME_X=1 DENVDROP prompt "$T/prompt.txt"); rc=$?
 t "env proof: a dropped --env key FAILs naming env:DROPME_X" bash -c 'test "$2" = 1 && printf "%s" "$1" | grep -q "^FAIL .*env check failed:.* env:DROPME_X"' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"
