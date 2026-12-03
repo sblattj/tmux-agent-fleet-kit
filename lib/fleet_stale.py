@@ -17,7 +17,7 @@ Call TTL (issue #140): every open call goes stale on time alone, even with no re
   age_info(call, now)         {openedAt, refreshedAt, age, refreshedAgo, ttl, dueAt, stale, text}
   age_text(call, now)         'asked 5h ago, not refreshed' / 'STALE: asked 5h ago, not refreshed, ttl 2h'
   option_irreversible(o, c)   does picking option o post or change something outside the fleet
-  read_subject(ref)           re-read a pinned PR subject (gh pr view): {headSha, state, reviewDecision, updatedAt}
+  read_subject(ref)           re-read a pinned subject: a PR (gh pr view) or an issue (gh issue view, #313)
   subject_moved(pin, now)     what moved between the pin and a fresh read: ['head abc1234 -> def5678', ...]
 
 Matching is on machine refs only, never free text: a claim ref matches an event when it equals the event's ref or
@@ -400,28 +400,56 @@ def _owner_env(repo):
     return dict(os.environ, GH_TOKEN=tok) if tok else None
 
 
-def read_subject(ref, timeout=20):
-    """Re-read a PR subject 'owner/repo#12' with `gh pr view` (read-only; $FLEET_GH_BIN overrides gh, for tests).
-    Returns {ref, headSha, state, reviewDecision, updatedAt}; raises RuntimeError when it can't be read."""
+_NOT_A_PR = re.compile(r"Could not resolve to a PullRequest with the number of", re.I)
+
+
+def _gh_view(kind, p, fields, timeout):
+    """(returncode, stdout, stderr) of `gh KIND view N -R owner/repo --json FIELDS` (read-only)."""
     import subprocess
+    gh = os.environ.get("FLEET_GH_BIN") or "gh"
+    repo = "%s/%s" % (p[0], p[1])
+    try:
+        r = subprocess.run([gh, kind, "view", str(p[2]), "-R", repo, "--json", fields], capture_output=True,
+                           text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=_owner_env(repo))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError("gh %s view %s/%s#%s: %s" % (kind, p[0], p[1], p[2], e))
+    return r.returncode, r.stdout, (r.stderr.strip() or r.stdout.strip())
+
+
+def _json_of(kind, ref, out):
+    try:
+        d = json.loads(out)
+    except ValueError:
+        raise RuntimeError("gh %s view %s: not JSON" % (kind, ref))
+    if not isinstance(d, dict):
+        raise RuntimeError("gh %s view %s: not a JSON object" % (kind, ref))
+    return d
+
+
+def read_subject(ref, timeout=20):
+    """Re-read a subject 'owner/repo#12' (read-only; $FLEET_GH_BIN overrides gh, for tests). A PR is read with
+    `gh pr view`: {ref, kind "pr", headSha, state, reviewDecision, updatedAt}. Issue #313: when gh says the number
+    is not a PullRequest it is read as an issue with `gh issue view`: kind "issue", state and updatedAt, headSha and
+    reviewDecision '' (subject_moved compares an issue on state alone, even when its pin carries a hand-passed
+    head). Raises RuntimeError when it can't be read as either."""
     p = parse_pr_ref(ref)
     if not p:
         raise RuntimeError("subject ref %r is not owner/repo#number" % ref)
-    gh = os.environ.get("FLEET_GH_BIN") or "gh"
-    try:
-        r = subprocess.run([gh, "pr", "view", str(p[2]), "-R", "%s/%s" % (p[0], p[1]), "--json",
-                            "headRefOid,state,reviewDecision,updatedAt"], capture_output=True, text=True,
-                           timeout=timeout, stdin=subprocess.DEVNULL, env=_owner_env("%s/%s" % (p[0], p[1])))
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise RuntimeError("gh pr view %s: %s" % (ref, e))
-    if r.returncode != 0:
-        raise RuntimeError("gh pr view %s: %s" % (ref, (r.stderr.strip() or r.stdout.strip())[-200:]))
-    try:
-        d = json.loads(r.stdout)
-    except ValueError:
-        raise RuntimeError("gh pr view %s: not JSON" % ref)
-    return {"ref": ref.strip(), "headSha": d.get("headRefOid") or "", "state": str(d.get("state") or "").lower(),
-            "reviewDecision": d.get("reviewDecision") or "", "updatedAt": d.get("updatedAt") or ""}
+    ref = ref.strip()
+    rc, out, err = _gh_view("pr", p, "headRefOid,state,reviewDecision,updatedAt", timeout)
+    if rc == 0:
+        d = _json_of("pr", ref, out)
+        return {"ref": ref, "kind": "pr", "headSha": d.get("headRefOid") or "",
+                "state": str(d.get("state") or "").lower(), "reviewDecision": d.get("reviewDecision") or "",
+                "updatedAt": d.get("updatedAt") or ""}
+    if not _NOT_A_PR.search(err):
+        raise RuntimeError("gh pr view %s: %s" % (ref, err[-200:]))
+    rc, out, ierr = _gh_view("issue", p, "state,updatedAt", timeout)
+    if rc != 0:
+        raise RuntimeError("gh issue view %s (not a PR): %s" % (ref, ierr[-200:]))
+    d = _json_of("issue", ref, out)
+    return {"ref": ref, "kind": "issue", "headSha": "", "state": str(d.get("state") or "").lower(),
+            "reviewDecision": "", "updatedAt": d.get("updatedAt") or ""}
 
 
 def _short(v, k):
@@ -453,10 +481,13 @@ def _shown(a, b, k):
 
 def subject_moved(pin, now):
     """['head abc1234 -> def5678', 'state open -> merged', ...] for every pinned field that differs; [] when none.
-    A field the pin never recorded is not compared."""
+    A field the pin never recorded is not compared, nor a PR-only field when NOW was read as an issue (#313: an
+    issue pin opened before the fix carries a hand-passed head)."""
     out = []
     for k, label in _COMPARED:
         if pin.get(k) in (None, ""):
+            continue
+        if now.get("kind") == "issue" and k in ("headSha", "reviewDecision"):
             continue
         if not _same(k, pin.get(k), now.get(k)):
             out.append("%s %s -> %s" % ((label,) + _shown(pin.get(k), now.get(k), k)))

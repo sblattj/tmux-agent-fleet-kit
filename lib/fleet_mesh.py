@@ -2601,7 +2601,8 @@ def _clean_ttl(v, rec):
 
 def _clean_subject(v, rec):
     """Issue #140: the outside thing a call is about, pinned when the call opens: {ref: "owner/repo#12", headSha,
-    state, reviewDecision, updatedAt}. Fields the asker leaves out are read now with `gh pr view` (read-only); a
+    state, reviewDecision, updatedAt}. Fields the asker leaves out are read now with `gh pr view`, or `gh issue view`
+    for an issue (#313, state only, read-only); a
     subject that can't be pinned is refused, so a pick is never checked against nothing."""
     if v is None or v == "":
         return None
@@ -2612,7 +2613,7 @@ def _clean_subject(v, rec):
         raise ValueError("`subject` must be {ref: \"owner/repo#12\", headSha?, state?, reviewDecision?}")
     pin = {k: str(v[k]).strip() for k in st.SUBJECT_KEYS if isinstance(v.get(k), str) and v[k].strip()
            and len(v[k]) <= 200 and "\n" not in v[k]}
-    if not pin.get("headSha"):
+    if not pin.get("headSha"):  # an issue (#313) has none: it is read every time, which pins its state
         try:
             cur = st.read_subject(pin["ref"])
         except RuntimeError as e:
@@ -2630,8 +2631,10 @@ def subject_text(subj):
     """'acme/widget#12 @ abc1234 (open)' for one-line renders."""
     if not isinstance(subj, dict) or not subj.get("ref"):
         return ""
-    return "%s @ %s%s" % (subj["ref"], (subj.get("headSha") or "?")[:7],
-                          (" (%s)" % subj["state"]) if subj.get("state") else "")
+    state = (" (%s)" % subj["state"]) if subj.get("state") else ""
+    if not subj.get("headSha") and subj.get("state"):
+        return subj["ref"] + state  # an issue subject (#313) has no head
+    return "%s @ %s%s" % (subj["ref"], (subj.get("headSha") or "?")[:7], state)
 
 
 def age_suffix(row):
@@ -3014,8 +3017,9 @@ TOOLS = [
                       "else 24h. Past it the call shows STALE and you are pinged to decision_refresh it"},
               "external": {"type": "boolean", "description": "optional: true when a pick acts outside the fleet "
                            "(short TTL); default: inferred from the subject and the option wording"},
-              "subject": {"type": "object", "description": "the PR the call is about, pinned now: ref "
-                          "owner/repo#12 plus headSha, state, reviewDecision (read with gh when left out). An "
+              "subject": {"type": "object", "description": "the PR or issue the call is about, pinned now: "
+                          "ref owner/repo#12 plus headSha, state, reviewDecision (read with gh when left out; an "
+                          "issue has state only). An "
                           "irreversible pick is refused if it moved (subject moved: head abc -> def)",
                           "properties": {"ref": _S, "headSha": _S, "state": _S, "reviewDecision": _S,
                                          "updatedAt": _S}, "required": ["ref"]},

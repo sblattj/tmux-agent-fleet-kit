@@ -514,8 +514,10 @@ anything else refuses the call (issue #63).
 Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
 - `decision_open` also takes `ttl?` (a duration, `30m`..`7d`), `external?` (bool) and `subject?` (`"owner/repo#N"` or
   `{ref, headSha?, state?, reviewDecision?}`). A subject without `headSha` is pinned at open with
-  `gh pr view N -R owner/repo --json headRefOid,state,reviewDecision,updatedAt` (`$FLEET_GH_BIN` overrides gh); a failed
-  read refuses the call. Stored row fields: `ttl`, `external`, `subject {ref, headSha, state, reviewDecision, updatedAt,
+  `gh pr view N -R owner/repo --json headRefOid,state,reviewDecision,updatedAt` (`$FLEET_GH_BIN` overrides gh). When gh
+  says N is not a PullRequest the subject is an issue (#313): it is read with `gh issue view N --json state,updatedAt`,
+  has no `headSha` or `reviewDecision`, and is compared on `state` alone (a hand-passed head on an issue pin is
+  ignored). Any other failed read, or a number that is neither, refuses the call. Stored row fields: `ttl`, `external`, `subject {ref, headSha, state, reviewDecision, updatedAt,
   pinnedAt}`, and once refreshed `refreshedAt`, `refreshedBy`, `refreshes[] {at, by, note?, subject?}`. Options may carry
   `irreversible: bool`.
 - Kind: `external` when `external` is true, a subject is pinned, or an option is irreversible (explicit flag, else its
