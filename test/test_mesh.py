@@ -77,7 +77,8 @@ class MeshBase(unittest.TestCase):
         self.srv = http.server.HTTPServer(("127.0.0.1", 0), Recorder)
         self.srv.posts = []
         self.port = self.srv.server_address[1]
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        # a short poll interval: shutdown() in tearDown blocks until the loop next wakes (default 0.5 s per test)
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.env = {"FLEET_STATE": self.state, "FLEET_CODEX_BIN": self.codex,
                     "FLEET_TMUX_SOCKET": "testsock", "FLEET_NAME": "alpha",
                     "FLEET_DECIDE": "DECISIONS", "FLEET_ROUTE": "ORCHESTRATOR",

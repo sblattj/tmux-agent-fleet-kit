@@ -54,6 +54,8 @@ class TestLiveNudge(unittest.TestCase):
                         CODEX_HOME=os.path.join(self.tmp, "codex"), KIRO_HOME=os.path.join(self.tmp, "kiro"),
                         FLEET_AGY_HOME=os.path.join(self.tmp, "agy"), XDG_CONFIG_HOME=os.path.join(self.tmp, "xdg"),
                         FLEET_WAKE_SPAWN="0", FLEET_WAKE_QUIET="0", CLAUDECODE="",
+                        # the pty-failure retries (#190) keep their order and bound, with 1/20 of the backoff sleeps
+                        FLEET_PANE_RETRY_BACKOFF_SCALE="0.05",
                         PATH=self.bin + os.pathsep + os.environ.get("PATH", ""))
         self.env.pop("FLEET_LIVE_TO", None)
         with open(os.path.join(self.state, "roster.json"), "w") as f:

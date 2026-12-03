@@ -658,8 +658,10 @@ def tmux_new_pane(*args, retry=None):
     pty pool can run dry for a moment and tmux then fails with "fork failed: Device not configured" or "create pty
     failed". A failed call is retried with backoff (0.2, 0.5, 1, then 2 s) until `retry` seconds have passed (default
     FLEET_PANE_RETRY, 30). A taken index, an existing session, a missing target and a 15 s timeout (the pane may exist)
-    are never retried. Only a nonzero exit counts as a failure: exit 0 with no output is returned as is."""
+    are never retried. Only a nonzero exit counts as a failure: exit 0 with no output is returned as is.
+    FLEET_PANE_RETRY_BACKOFF_SCALE (default 1) multiplies each backoff step; tests set it small to skip idle sleeps."""
     end = time.time() + (pane_retry() if retry is None else retry)
+    scale = max(0.0, _env_float("FLEET_PANE_RETRY_BACKOFF_SCALE", 1))
     delay = 0.2
     while True:
         try:
@@ -674,9 +676,9 @@ def tmux_new_pane(*args, retry=None):
         err = " ".join((p.stderr or "").split()) or "tmux exit %d" % p.returncode
         if (" in use" in err and "index " in err) or any(k in err for k in _PANE_PERMANENT):
             return None, err
-        if time.time() + delay > end:
+        if time.time() + delay * scale > end:
             return None, err
-        time.sleep(delay)
+        time.sleep(delay * scale)
         delay = {0.2: 0.5, 0.5: 1.0}.get(delay, 2.0)
 
 

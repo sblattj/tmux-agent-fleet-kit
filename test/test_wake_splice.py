@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
@@ -206,6 +207,15 @@ class WakeSpliceTest(unittest.TestCase):
         os.environ["CLAUDECODE"] = "1"
         os.environ["FLEET_NATIVE_GRACE"] = "2"
 
+    def waker_done(self):
+        """True once a detached `wake-later` has exited: its result line (stdout, flushed at exit) is in its log."""
+        try:
+            with open(os.path.join(self.state, "log", "wake-later.log")) as f:
+                lines = [ln.strip() for ln in f]
+        except OSError:
+            return False
+        return any(ln in ("nothing to wake", "woke", "notice", "gave up") for ln in lines)
+
     def test_claude_to_claude_goes_native_and_types_nothing(self):
         self.claude_sender()
         # control: the `fleet_mesh.py send` / `fleet send` CLI path never goes native (no agent reads its result)
@@ -220,7 +230,9 @@ class WakeSpliceTest(unittest.TestCase):
         out = mesh.mirror({"tool_name": "SendMessage", "tool_input": {"to": "cl", "message": "the body"}})
         self.assertTrue(out.startswith("linked"), out)
         self.assertEqual(len(open(os.path.join(self.state, "inbox", "cl.jsonl")).readlines()), 2)
-        time.sleep(4)  # past the 2s grace: the waker sees the link and types nothing
+        # the waker is the only thing that could type a second pointer: wait (bounded, past the 2s grace plus the
+        # 6s defer bound) until it has exited, i.e. printed its result line ("nothing to wake" when it saw the link)
+        _wait(self.waker_done, timeout=15)
         print("RESULT native: deliver=%r mirror=%r submitted=%r" % (res, out, self.submitted()))
         self.assertEqual(self.submitted(), [self.note()], "no second pointer: the CLI line was already woken")
 
@@ -505,7 +517,10 @@ class VimNormalWakeTest(unittest.TestCase):
     def test_a_tui_that_keeps_eating_keys_is_left_empty(self):
         # never leave a fragment: bounded retries, then the box is cleared; the inbox still holds the message
         self.start("insert", eat=11, vim_config=True)
-        res = mesh.deliver("ORCHESTRATOR", "cl", "the body")
+        # each of the 3 tries waits ECHO_WAIT for the box to read the whole note, which an eating TUI never shows: a
+        # 1 s window (the default is 2 s) still leaves the fragment ample time to draw, so the try fails the same way
+        with mock.patch.dict(os.environ, {"FLEET_WAKE_ECHO_WAIT": "1"}):
+            res = mesh.deliver("ORCHESTRATOR", "cl", "the body")
         print("LABEL eat=11 -> %s | box %r" % (res, self.row()))
         self.assertIn("FAILED", res)
         self.assertIn("input cleared", res)
