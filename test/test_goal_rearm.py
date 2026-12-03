@@ -26,6 +26,9 @@ spec.loader.exec_module(mesh)
 # long /goal spans more rows than a one-line pointer (live finding: an 11-row /goal read as None).
 # $0.screen overrides the screen (a draft in the box); $0.drop makes typed text never land; $0.lag delays drawing the
 # typed text's tail for a few captures (the live TUI lags send-keys).
+# Like real tmux (3.6b, issue #310) an argument ending in `;` is a command separator: `send-keys -l 'a;'` types `a`,
+# and `a\;` types `a;`. $0.scroll draws a tall box the way Claude Code 2.1.335 does: the last 5 rows under a
+# `─── ↑ N more ───` rule instead of the prompt row. $0.lose loses the second key of the next typed chunk once.
 FAKE_TMUX = r"""#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
@@ -33,7 +36,13 @@ drawn() {  # the input text the TUI shows now: the typed text, minus its tail wh
   if [ -s "$0.typed" ] && [ -s "$0.lag" ]; then head -c "$(( $(wc -c < "$0.typed") - 10 ))" "$0.typed"
   else cat "$0.typed" 2>/dev/null; fi
 }
-box() { printf '\342\235\257 %s' "$(drawn)" | fold -w 80 | sed '2,$s/^/  /'; printf '\n'; }
+full() { printf '\342\235\257 %s' "$(drawn)" | fold -w 80 | sed '2,$s/^/  /'; printf '\n'; }
+box() {
+  if [ -f "$0.scroll" ] && [ "$(full | wc -l)" -gt 5 ]; then
+    printf '\342\224\200\342\224\200\342\224\200 \342\206\221 %d more \342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\n' "$(( $(full | wc -l) - 5 ))"
+    full | tail -n 5
+  else full; fi
+}
 case "$3" in
   capture-pane)
     if [ -f "$0.screen" ]; then cat "$0.screen"
@@ -45,7 +54,11 @@ case "$3" in
     fi ;;
   list-clients) ;;
   send-keys)
-    if [ "$6" = "-l" ]; then [ -f "$0.drop" ] || printf '%s' "$7" >> "$0.typed";
+    if [ "$6" = "-l" ]; then
+      lit=$7
+      case "$lit" in *'\;') lit="${lit%??};" ;; *';') lit="${lit%;}" ;; esac
+      if [ -f "$0.lose" ]; then rm -f "$0.lose"; lit="${lit%"${lit#?}"}${lit#??}"; fi
+      [ -f "$0.drop" ] || printf '%s' "$lit" >> "$0.typed";
     elif [ "$6" = "Enter" ]; then
       if [ ! -f "$0.noset" ]; then
         printf '{"type":"user","message":{"role":"user","content":"<local-command-stdout>Goal set: x</local-command-stdout>"}}\n' >> "$GOAL_TRANSCRIPT"
@@ -217,6 +230,7 @@ class GoalRearm(RearmBase):
         typed = [c[-1] for c in keys(self.tmux) if "-l" in c]
         want = subprocess.run([GOAL, "condition", self.goal, "--report-to", "ROUTE", "--turns", "7"],
                               stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        typed = [t[:-2] + ";" if t.endswith("\\;") else t for t in typed]  # tmux_literal's escape (#310)
         self.assertEqual("".join(typed), " ".join(want.split()))
         self.assertTrue(all(len(t) <= mesh.REARM_CHUNK for t in typed))
         self.assertGreater(len(typed), 10)
@@ -286,6 +300,90 @@ class GoalRearm(RearmBase):
         alerts = [m["text"] for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
         self.assertEqual(len(alerts), 1)
         self.assertNotIn("still in the box", alerts[0])
+
+    def long_condition(self):
+        """A made-up /goal of 1946 chars (the size seen live, issue #310) with a `;` closing three typed chunks."""
+        words = ("Tend the garden beds in the order of the plan, water each row after the soil dries, and write "
+                 "what grew in the log. ")
+        text = list(("/goal " + words * 40)[:1946])
+        for k in (5, 12, 29):
+            text[k * mesh.REARM_CHUNK + mesh.REARM_CHUNK - 1] = ";"
+        cond = "".join(text)
+        self.assertEqual(len(cond), 1946)
+        return cond
+
+    def rearm_with(self, cond):
+        saved = mesh.rearm_condition
+        mesh.rearm_condition = lambda marker, old: cond
+        try:
+            return mesh.goal_rearm("lane")
+        finally:
+            mesh.rearm_condition = saved
+
+    def alerts(self):
+        return [m["text"] for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
+
+    def test_a_semicolon_closing_a_chunk_lands_and_rearms(self):
+        """issue #310: tmux ate the `;` that closed a typed chunk, the read was 1940 of 1946 chars, the re-arm said
+        FAILED and left the /goal in the box. The `;` is escaped, so the whole text lands and is submitted."""
+        marker = self.wait()
+        self.goal_ended()
+        cond = self.long_condition()
+        self.assertEqual(self.rearm_with(cond), "re-armed: Goal set in lane")
+        self.assertEqual(self.alerts(), [])
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))  # Enter submitted it: no leftover input
+        self.assertFalse(os.path.exists(marker))
+        sent = [c[-1] for c in keys(self.tmux) if "-l" in c]
+        self.assertEqual(sum(1 for t in sent if t.endswith("\\;")), 3)
+        self.assertEqual("".join(t[:-2] + ";" if t.endswith("\\;") else t for t in sent), cond)
+
+    def test_a_scrolled_box_still_reads_and_rearms(self):
+        """issue #310: Claude Code 2.1.335 scrolls a tall box under a `↑ N more` rule; the read found no prompt row
+        and returned nothing (read 0 of 1946). The rule is the box top."""
+        marker = self.wait()
+        self.goal_ended()
+        open(self.tmux + ".scroll", "w").close()
+        self.assertEqual(self.rearm_with(self.long_condition()), "re-armed: Goal set in lane")
+        self.assertEqual(self.alerts(), [])
+        self.assertFalse(os.path.exists(marker))
+
+    def test_a_lost_key_is_cleared_not_left_in_the_box(self):
+        """issue #310: when a key is really lost, the box is not a piece of what we typed, so the clear was skipped
+        and the half /goal stayed. Our own typing with keys missing is cleared, and the alert says so."""
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".lose", "w").close()
+        self.assertEqual(self.rearm_with(self.long_condition()), "failed: typed text did not land")
+        self.assertFalse([c for c in keys(self.tmux) if c[-1] == "Enter"])
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))  # C-a C-k ran: the box is empty
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("the box was cleared", alerts[0])
+        self.assertNotIn("still in the box", alerts[0])
+
+    def test_a_goal_that_ends_right_after_goal_set_still_counts(self):
+        """Live finding (#310): Claude printed Goal set, then cleared the goal on an error before the next poll; the
+        re-arm waited for an active goal and alerted 'no Goal set row'. The new Goal set row is the proof."""
+        self.wait()
+        self.goal_ended()
+        with open(self.tmux, "a") as f:
+            f.write('if [ "$6" = "Enter" ]; then printf \'{"type":"attachment","attachment":{"type":"goal_status",'
+                    '"met":false,"failed":true}}\\n\' >> "$GOAL_TRANSCRIPT"; fi\n')
+        self.assertEqual(self.rearm_with(self.long_condition()), "re-armed: Goal set in lane")
+        self.assertEqual(self.alerts(), [])
+
+    def test_input_text_reads_a_scrolled_box_below_its_rule(self):
+        rule = "\u2500\u2500\u2500 \u2191 3 more " + "\u2500" * 40
+        screen = "\n".join(["header", "", rule, "  the middle rows", "  and the last row", "\u2500" * 50, "  footer"])
+        self.assertEqual(mesh.input_text(screen, 4, span=mesh.REARM_SPAN), "the middle rows  and the last row")
+        self.assertEqual(mesh._squash(mesh.input_text(screen, 4)), "themiddlerowsandthelastrow")
+
+    def test_typed_lossy_needs_our_keys_in_order(self):
+        want = "abcdefghij"
+        self.assertTrue(mesh._typed_lossy("abcdeghij", want))
+        self.assertFalse(mesh._typed_lossy("abcdejihg", want))  # out of order: not ours
+        self.assertFalse(mesh._typed_lossy("abc", want))        # under half of what we typed
+        self.assertFalse(mesh._typed_lossy("abcdeXghij", want))  # a key we never typed
 
     def test_busy_session_waits_then_alerts(self):
         marker = self.wait()

@@ -1025,7 +1025,7 @@ agy_type() {
   for i in \$(seq 1 120); do
     sleep 1
     if tmux capture-pane -p -t \"\$TMUX_PANE\" 2>/dev/null | grep -qF '? for shortcuts'; then
-      tmux send-keys -t \"\$TMUX_PANE\" -l \"\$(tr '\\n' ' ' < $q_txt | sed 's/ *\$//')\"
+      tmux send-keys -t \"\$TMUX_PANE\" -l \"\$(tr '\\n' ' ' < $q_txt | sed 's/ *\$//; s/;\$/\\\\;/')\"
       sleep 1
       tmux send-keys -t \"\$TMUX_PANE\" Enter
       fl \"$name typed its /goal\"

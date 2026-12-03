@@ -128,12 +128,12 @@ def _send_text(ctx, pane, text, paste):
     """A bracketed paste (Claude panes) or send-keys -l (every other CLI). (ok, detail)."""
     if paste:
         buf = _buffer_name()
-        ok, out = _tmux(ctx, "set-buffer", "-b", buf, "--", text)
+        ok, out = _tmux(ctx, "set-buffer", "-b", buf, "--", ctx.mesh.tmux_literal(text))
         if not ok:
             return False, out
         ok, out = _tmux(ctx, "paste-buffer", "-p", "-d", "-b", buf, "-t", pane)
         return ok, ("ok" if ok else out)
-    ok, out = _tmux(ctx, "send-keys", "-t", pane, "-l", "--", text)
+    ok, out = _tmux(ctx, "send-keys", "-t", pane, "-l", "--", ctx.mesh.tmux_literal(text))
     return ok, ("ok" if ok else out)
 
 
@@ -221,7 +221,7 @@ def keys(ctx, name, keys):
         while i < len(items):
             kind, val = items[i]
             if kind == "literal":
-                ok, detail = _tmux(ctx, "send-keys", "-t", pane, "-l", "--", val)
+                ok, detail = _tmux(ctx, "send-keys", "-t", pane, "-l", "--", ctx.mesh.tmux_literal(val))
                 i += 1
             else:
                 run = []

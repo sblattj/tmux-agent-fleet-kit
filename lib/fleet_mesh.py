@@ -336,6 +336,12 @@ def _pane_text(pane):
     return p.stdout if p.returncode == 0 else None
 
 
+def tmux_literal(text):
+    """`text` as one tmux argument that types or buffers literally (issue #310). tmux reads an argument that ends in
+    `;` as a command separator and drops the `;`, even after `send-keys -l` or `set-buffer --`; `\\;` reads as `;`."""
+    return text[:-1] + "\\;" if text.endswith(";") else text
+
+
 def _tmux_argv(*args):
     argv = ["tmux"]
     sock = os.environ.get("FLEET_TMUX_SOCKET")
@@ -585,6 +591,11 @@ def input_state(screen, cx, cy):
     return "empty", "empty prompt"
 
 
+# issue #310: Claude Code (2.1.335) caps the input box's height; a taller text scrolls and the prompt row turns into
+# a `─── ↑ 3 more ───` rule above the rows still shown.
+_SCROLLED_TOP = re.compile("^\u2500+\\s*\u2191\\s*\\d+\\s+more\\s*\u2500+$")
+
+
 def input_text(screen, cy, every=False, span=None):
     """The solid (non-placeholder) text of the input box holding the cursor row, prompt glyph dropped; or None.
     every=True keeps placeholder-styled cells too: Claude Code draws a typed slash command (`/compact`) in colour.
@@ -593,18 +604,21 @@ def input_text(screen, cy, every=False, span=None):
     lines = screen.split("\n")
     if not 0 <= cy < len(lines):
         return None
-    top = None
+    top, first = None, None
     for r in range(cy, max(-1, cy - (span or 9)), -1):
         t = _plain(screen_cells(lines[r])).strip()
         if t[:1] in PROMPT_GLYPHS:
-            top = r
+            top = first = r
+            break
+        if _SCROLLED_TOP.match(t):  # issue #310: a tall box scrolled under this rule; its text starts on the next row
+            top, first = r, r + 1
             break
         if not t or _is_rule(t):
             return None
     if top is None:
         return None
     out = []
-    for r in range(top, min(len(lines), top + (span or 12))):
+    for r in range(first, min(len(lines), top + (span or 12))):
         cells = screen_cells(lines[r])
         t = _plain(cells)
         if r > top and (not t.strip() or _is_rule(t)):
@@ -924,25 +938,37 @@ def _ours(box, want):
 
 def _deliver_text(pane, note, paste):
     if not paste:
-        return _run(_tmux_argv("send-keys", "-t", pane, "-l", note))
+        return _run(_tmux_argv("send-keys", "-t", pane, "-l", tmux_literal(note)))
     # bracketed paste: the TUI takes the text as one block, so vim NORMAL mode (or a redraw) can't eat its keys
     buf = "fleet-wake-%d" % os.getpid()
-    ok, detail = _run(_tmux_argv("set-buffer", "-b", buf, "--", note))
+    ok, detail = _run(_tmux_argv("set-buffer", "-b", buf, "--", tmux_literal(note)))
     if not ok:
         return ok, detail
     return _run(_tmux_argv("paste-buffer", "-p", "-d", "-b", buf, "-t", pane))
 
 
-def _clear_ours(pane, want, span=None):
+def _typed_lossy(box, want):
+    """True when the box holds our own typing with keys missing (issue #310: tmux ate a `;`): its text is, in order,
+    a subsequence of `want`, at least half as long. Only for a box that read empty under the pane lock before we
+    typed (the goal re-arm), where nobody else's keys can be in it."""
+    b = _squash(box)
+    if not b or len(b) * 2 < len(want):
+        return False
+    it = iter(want)
+    return all(c in it for c in b)
+
+
+def _clear_ours(pane, want, span=None, lossy=False):
     """Delete a fragment of our own text from the box (C-a C-k in INSERT or a non-vim box; `0 D` in vim NORMAL).
-    True once the box reads empty; never touches a box holding anything we did not type."""
+    True once the box reads empty; never touches a box holding anything we did not type. lossy: also clear our own
+    typing with keys missing (_typed_lossy)."""
     for _ in range(3):
         text, screen, cy = _box(pane, want, span)
         if text is None:
             return False
         if not _squash(text):
             return True
-        if not _ours(text, want):
+        if not (_ours(text, want) or (lossy and _typed_lossy(text, _squash(want)))):
             return False
         for k in (["0", "D"] if _vim_normal(screen, cy) else ["C-a", "C-k"]):
             _run(_tmux_argv("send-keys", "-t", pane, k))
@@ -1719,7 +1745,7 @@ def rearm_condition(marker, old_cond):
 
 def _type_chunks(pane, text):
     for i in range(0, len(text), REARM_CHUNK):
-        ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "-l", text[i:i + REARM_CHUNK]))
+        ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "-l", tmux_literal(text[i:i + REARM_CHUNK])))
         if not ok:
             return False, detail
         time.sleep(_env_float("FLEET_GOAL_REARM_GAP", REARM_GAP))
@@ -1802,17 +1828,19 @@ def _goal_rearm_locked(to, force):
                 break
             time.sleep(0.1)
         if not landed:
-            # clear against the whole typed text, not the read: the box may still be growing as the TUI catches up
-            left = bool(box and _ours(box, want))
-            cleared = _clear_ours(pane, want, REARM_SPAN) if left else True
+            # clear against the whole typed text, not the read: the box may still be growing as the TUI catches up.
+            # The box read empty under this lock before we typed, so our typing with keys missing is ours too (#310).
+            left = bool(box and _squash(box))
+            cleared = _clear_ours(pane, want, REARM_SPAN, lossy=True) if left else True
             _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (
-                detail, len(_squash(box or "")), len(want), "" if cleared else "; our text is still in the box"))
+                detail, len(_squash(box or "")), len(want),
+                "; the box was cleared" if left and cleared else "" if cleared else "; text is still in the box"))
             return "failed: typed text did not land"
         ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
     end = time.time() + _env_float("FLEET_GOAL_REARM_CONFIRM", 30)
     while time.time() < end:
-        st, _, n2 = transcript_goal(sid)
-        if n2 > n_set and st == "active":
+        _, _, n2 = transcript_goal(sid)
+        if n2 > n_set:  # the new Goal set row is the proof; the goal may already have ended or failed (#310)
             try:
                 cur = read_goal_wait(to)
                 if cur and cur.get("at") == marker.get("at"):
