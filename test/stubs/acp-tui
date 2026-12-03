@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Stub native TUI for the handoff tests (issue #298): stands in for claude, codex, kiro-cli and opencode resuming a
+session that the stub ACP agent (test/stubs/acp-agent) created, on the same store ($STUB_ACP_STORE/<sid>.json).
+
+The session id comes from the CLI's own resume form: claude --resume SID, codex ... resume [--no-daemon] SID,
+kiro-cli ... --resume-id SID, opencode -s SID. argv goes to $STUB_ACP_STORE/tui.argv (one JSON list per run).
+Commands come from $STUB_TUI_INPUT, a file followed as it grows (else stdin), one per line:
+  remember N    stores N as the session's nonce (the turn lands in the session, like a typed turn)
+  recall        writes "NONCE <n>" to $STUB_ACP_STORE/tui.out
+  exit          quits (so does EOF on stdin)
+With FLEET_CLAUDE_HOME set and the claude form, each turn also appends a user/assistant pair to
+$FLEET_CLAUDE_HOME/projects/stub/<sid>.jsonl, chained on parentUuid from the transcript's last entry.
+While it runs it writes its pid to $STUB_ACP_STORE/tui.pid.
+STUB_TUI_LEAVE_CHILD=S leaves a `sleep S` child running on exit that keeps every inherited fd (the lock too).
+"""
+import json
+import os
+import sys
+import time
+import uuid
+
+STORE = os.environ.get("STUB_ACP_STORE") or os.path.join(os.getcwd(), ".stub-acp")
+os.makedirs(STORE, exist_ok=True)
+argv = sys.argv[1:]
+with open(os.path.join(STORE, "tui.argv"), "a") as f:
+    f.write(json.dumps(argv) + "\n")
+with open(os.path.join(STORE, "tui.pid"), "w") as f:
+    f.write("%d\n" % os.getpid())
+
+sid, form = None, None
+for i, a in enumerate(argv):
+    if a in ("--resume", "--resume-id", "-s") and i + 1 < len(argv):
+        sid, form = argv[i + 1], {"--resume": "claude", "--resume-id": "kiro", "-s": "opencode"}[a]
+    elif a == "resume":
+        rest = [x for x in argv[i + 1:] if x != "--no-daemon"]
+        if rest:
+            sid, form = rest[0], "codex"
+if not sid:
+    sys.exit("acp-tui: no session id in argv %s" % argv)
+spath = os.path.join(STORE, sid + ".json")
+
+
+def load():
+    try:
+        with open(spath) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"history": [], "config": {}}
+
+
+def transcript_turn(text):
+    home = os.environ.get("FLEET_CLAUDE_HOME")
+    if form != "claude" or not home:
+        return
+    d = os.path.join(home, "projects", "stub")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, sid + ".jsonl")
+    last = None
+    if os.path.exists(p):
+        for line in open(p):
+            try:
+                last = json.loads(line).get("uuid") or last
+            except ValueError:
+                pass
+    u1, u2 = str(uuid.uuid4()), str(uuid.uuid4())
+    with open(p, "a") as f:
+        f.write(json.dumps({"type": "user", "uuid": u1, "parentUuid": last, "sessionId": sid,
+                            "message": {"role": "user", "content": text}}) + "\n")
+        f.write(json.dumps({"type": "assistant", "uuid": u2, "parentUuid": u1, "sessionId": sid,
+                            "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}}) + "\n")
+
+
+def turn(line):
+    words = line.split()
+    if not words:
+        return True
+    if words[0] == "exit":
+        return False
+    s = load()
+    s["history"].append(line)
+    if words[0] == "remember" and len(words) > 1:
+        s["nonce"] = words[1]
+    elif words[0] == "recall":
+        with open(os.path.join(STORE, "tui.out"), "a") as f:
+            f.write("NONCE %s\n" % s.get("nonce", "none"))
+    with open(spath, "w") as f:
+        json.dump(s, f)
+    transcript_turn(line)
+    return True
+
+
+src = os.environ.get("STUB_TUI_INPUT")
+if src:
+    pos, until = 0, time.time() + float(os.environ.get("STUB_TUI_MAX", "120"))
+    go = True
+    while go and time.time() < until:
+        try:
+            with open(src) as f:
+                f.seek(pos)
+                chunk = f.read()
+        except OSError:
+            chunk = ""
+        done = chunk.rfind("\n") + 1
+        for line in chunk[:done].splitlines():
+            if not turn(line.strip()):
+                go = False
+                break
+        pos += len(chunk[:done].encode())
+        if go:
+            time.sleep(0.1)
+else:
+    for line in sys.stdin:
+        if not turn(line.strip()):
+            break
+if os.environ.get("STUB_TUI_LEAVE_CHILD"):  # a child left running that inherited every fd, the writer lock's included
+    import subprocess
+    c = subprocess.Popen(["sleep", os.environ["STUB_TUI_LEAVE_CHILD"]], close_fds=False, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(os.path.join(STORE, "tui.child"), "w") as f:
+        f.write("%d\n" % c.pid)
+os.unlink(os.path.join(STORE, "tui.pid"))

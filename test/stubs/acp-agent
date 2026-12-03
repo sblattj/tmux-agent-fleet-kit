@@ -18,6 +18,8 @@ Like an adapter that runs the real CLI below it, it starts a child (sleep) in it
 "<own pid> <child pid>" to $STUB_ACP_STORE/pids.<own pid>, so a test can prove stop leaves no agent processes.
 session/set_config_option answers configOptions with the currentValue, like opencode (issue #293). It errors on
 configId "bad" or on STUB_ACP_REJECT=configId=value; STUB_ACP_STICKY=configId answers OK but keeps the old value.
+session/load answers a thread_active_writer error (as codex does for a while after a headed TUI on the thread quits)
+while $STUB_ACP_STORE/<sid>.busy-until holds an epoch in the future, and counts each refusal in busyRefusals (#298).
 """
 import json
 import os
@@ -157,6 +159,13 @@ def handle(m):
         s = load(p.get("sessionId", ""))
         if s is None:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "no such session"}})
+            return
+        busy = os.path.join(STORE, p.get("sessionId", "") + ".busy-until")  # issue #298: like codex after a TUI quits
+        if os.path.exists(busy) and time.time() < float(open(busy).read().strip() or 0):
+            s.setdefault("busyRefusals", 0)
+            s["busyRefusals"] += 1
+            save(p["sessionId"], s)
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "thread_active_writer: another writer"}})
             return
         for h in s["history"]:
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p["sessionId"], "update": {

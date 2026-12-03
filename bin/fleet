@@ -111,6 +111,9 @@
 #                                                       vs newest vs when each newer one clears the npm age gate; warns
 #                                                       when the bundled CLI is older and CLAUDE_CODE_EXECUTABLE/CODEX_PATH
 #                                                       is unset (lib/fleet_acp_adapters.py)
+#   fleet acp handoff NAME [--stop] [--here] [--no-reopen]  headed mode (issue #298): the lane's native TUI on its
+#                                                       session in window NAME-tui, the host reopened when it exits;
+#                                                       one writer per session (lib/fleet_acp_handoff.py)
 #   fleet skills local <name>                           print the skill's local add-on, ${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md,
 #                                                       or nothing (issue #82); `local --hook` is the PostToolUse Skill hook; `path <name>`
 #   fleet mcp ls|check|path|resolve [...]               direct MCP servers per role from mcp.json (lib/fleet_mcp_direct.py):
@@ -1922,7 +1925,7 @@ case $sub in
   status-label) cmd_status_label "$@" ;;
   stop) cmd_stop "$@" ;;
   acp) case ${1:-} in attach|handoff) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_cli.py" "$@" ;; esac  # #297 mirror, #298 TUI
-    [ $# -ge 2 ] || die "usage: fleet acp NAME prompt [--now] TEXT|cancel|stop|status|subscribe|check [--json] | fleet acp attach NAME [--here] [--focus] [--from LABEL]"  # issue #291
+    [ $# -ge 2 ] || die "usage: fleet acp NAME prompt [--now] TEXT|cancel|stop|status|subscribe|check [--json] | fleet acp attach NAME [--here] [--focus] [--from LABEL] | fleet acp handoff NAME [--stop] [--here] [--no-reopen]"  # issue #291
     case $2 in stop|cancel|prompt) role_guard "acp $2" ;; esac
     # issue #299: the ACP env check of a live lane, read-only (exit 1 and FAIL NAME: misses when it does not hold)
     if [ "$2" = check ]; then exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_check.py" check "$1" "${@:3}"; fi

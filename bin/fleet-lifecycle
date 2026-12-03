@@ -759,7 +759,10 @@ def acp_alive(name):
         sys.path.insert(0, lib)
     try:
         import fleet_acp_host
-        return fleet_acp_host.alive(name)
+        if fleet_acp_host.alive(name):
+            return True
+        import fleet_acp_handoff  # issue #298: a lane handed off to its native TUI is alive while the TUI runs
+        return fleet_acp_handoff.handoff_live(name)
     except Exception:
         return False
 
@@ -1821,10 +1824,13 @@ goal_active() { # name -> 0 when the lane's goal is active now: the state park a
 }
 
 cmd_reopen() {
-  local name= fresh=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout
+  local name= fresh=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout natv=0
   while [ $# -gt 0 ]; do
     case $1 in
       --fresh) fresh=1; shift ;;
+      # issue #298: print the native TUI script that would resume this lane over tmux (the launcher's --dry-run
+      # --transport tmux with the reopen's own flags) and change nothing; fleet acp handoff runs it in a pane
+      --native-script) natv=1; shift ;;
       --for-message) formsg=1; shift ;;  # a message delivery (fleet send, peer_send) from any sender, issue #64
       --no-proof) noproof=--no-proof; shift ;;  # passed to fleet launch (tests with stub CLIs)
       --yes) yes=--yes; shift ;;  # issue #147: past the cost-mode spend guard (cost_cap reached today)
@@ -1846,12 +1852,16 @@ cmd_reopen() {
   ! desk_is_off "$name" || die "$name is off (fleet desks off): fleet desks on $name brings it back"  # issue #268
   status=$(roster_get "$name" status)
   # issue #129: fleet stop kills the pane but leaves the row live; a live row whose pane is gone is a stopped lane
-  case ${status:-live} in
+  # (--native-script reopens nothing, so a live lane may print its script: the handoff checks the writer itself)
+  [ "$natv" = 1 ] || case ${status:-live} in
     parked|done) ;;
     live)
       pane_alive "$(roster_get "$name" pane)" && die "lane $name is live (its pane is alive), only parked, done or stopped lanes reopen"
       if [ "$(roster_get "$name" transport)" = acp ] && FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name"; then
         die "lane $name is live (its ACP host answers), only parked, done or stopped lanes reopen"
+      fi
+      if [ "$(roster_get "$name" transport)" = acp ] && FLEET_STATE=$STATE python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleet_acp_handoff as h; sys.exit(0 if h.handoff_live(sys.argv[2]) else 1)' "$HERE/../lib" "$name" 2>/dev/null; then
+        die "lane $name is handed off to its native TUI (fleet acp handoff), which holds the session's writer lock; it reopens when the TUI exits"
       fi
       flog "$name reopen of a stopped lane (status live, pane gone)" ;;
     *) die "lane $name is $status, only parked, done or stopped lanes reopen" ;;
@@ -1859,7 +1869,7 @@ cmd_reopen() {
   # issue #147: the cost-mode spend guard, on an explicit reopen only. A message-driven reopen (--for-message) and
   # fleet restore's reopens (FLEET_REOPEN_NO_SPEND_GUARD=1) have nobody to type --yes. Its lines go to stderr as they
   # are; only its FAIL refuses, before anything changes (a crashed guard lets the reopen through)
-  if [ "$formsg" = 0 ] && [ "${FLEET_REOPEN_NO_SPEND_GUARD:-0}" != 1 ]; then
+  if [ "$formsg" = 0 ] && [ "$natv" = 0 ] && [ "${FLEET_REOPEN_NO_SPEND_GUARD:-0}" != 1 ]; then
     grc=0; gout=$(python3 "$HERE/../lib/fleet_cost_mode.py" guard $yes 2>&1 >/dev/null) || grc=$?
     [ -z "$gout" ] || printf '%s\n' "$gout" >&2
     if [ "$grc" = 1 ] && printf '%s\n' "$gout" | grep -q '^FAIL spend '; then
@@ -1878,7 +1888,7 @@ cmd_reopen() {
   # issue #147 lever (d): with the cost mode on, a plain reopen of a claude lane past cost_fresh_context_tokens
   # starts fresh from its handoff instead of resuming the whole transcript; any failure here resumes as before.
   # A worker whose goal is active resumes: a fresh start is a plain prompt and would drop its /goal
-  if [ "$fresh" = 0 ] && [ "$cli" = claude ] && ! { [ "$role" = worker ] && goal_active "$name"; }; then
+  if [ "$fresh" = 0 ] && [ "$natv" = 0 ] && [ "$cli" = claude ] && ! { [ "$role" = worker ] && goal_active "$name"; }; then
     reopen_fresh_past_threshold "$name" "$sid" && fresh=1
   fi
   set -- --cli "$cli"
@@ -1886,7 +1896,8 @@ cmd_reopen() {
   set -- "$@" --role "$role" --dir "$dir"
   [ -z "$noproof" ] || set -- "$@" --no-proof
   # issue #291: an ACP lane reopens on ACP (its host re-sends the whole config and loads the session again)
-  [ "$(roster_get "$name" transport)" != acp ] || set -- "$@" --transport acp
+  if [ "$natv" = 1 ]; then set -- "$@" --transport tmux --dry-run
+  elif [ "$(roster_get "$name" transport)" = acp ]; then set -- "$@" --transport acp; fi
   # Keep the lane's tool set: a lane launched before the worker tool block has no blockedTools
   # in the roster and had every tool, so it keeps all of them.
   if [ "$(jq -r --arg n "$name" '.[$n] | has("blockedTools")' "$ROSTER" 2>/dev/null)" = true ]; then
@@ -1907,6 +1918,12 @@ cmd_reopen() {
   fi
   fb=${FLEET_BIN:-$HERE/fleet}
   [ -n "$dir" ] || die "lane $name has no dir in the roster"
+  if [ "$natv" = 1 ]; then
+    [ "$fresh" = 0 ] || die "--native-script resumes the lane's session; --fresh does not apply"
+    [ -n "$sid" ] || die "lane $name has no session id to resume"
+    FLEET_ROLE= "$fb" launch "$@" "$name" resume "$sid"
+    return
+  fi
   local live='{"status":"live","parkedAt":null,"nightParked":false}'  # issue #269: a reopen ends a night park
   case $role in route|decide|watch|learn|auth|browse|listen|outbox) live='{"status":"live","parkedAt":null,"idleParked":false,"nightParked":false}' ;; esac
   if reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb"; then

@@ -19,7 +19,8 @@ Files, all under $FLEET_STATE/acp/:
   NAME.perm.jsonl    every session/request_permission and the answer the host gave
   NAME.status.json   hostPid, agentPid, sessionId, state, turn, queue, lastStop, startedAt, configErrors
   NAME.host.log      the host's own lines; NAME.stderr the agent's stderr
-  <sid>.writer       the one-writer lock (design 2.4): flock held by the host for as long as it owns the session
+  <sid>.writer       the one-writer lock (design 2.4, #298): flock held by the host for as long as it owns the session,
+                     or by a `fleet acp handoff` TUI; JSON {pid, kind: host|tui, name, sessionId, since}
 
 Socket protocol: one request line per connection, JSON ({"verb": "prompt", "text": "...", "now": true}) or plain
 words ("prompt --now reply PONG", "status"). The answer is one JSON line; subscribe instead keeps the connection and
@@ -112,6 +113,54 @@ def pinned_adapter(cli):
         return b if b and os.access(b, os.X_OK) else None
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------- the one-writer lock (design 2.4, issue #298)
+
+def writer_path(sid):
+    """$FLEET_STATE/acp/<sid>.writer: flock'd by whichever process drives the session (host or a handoff TUI)."""
+    safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in sid)
+    return os.path.join(acp_dir(), safe + ".writer")
+
+
+def take_writer(sid, kind, name):
+    """flock the session's writer file without waiting. Returns the held fd, or None when another writer holds it.
+    The file then says who holds it: {pid, kind: host|tui, name, sessionId, since}. The lock lives as long as any
+    process keeps the fd open (a handoff passes it to its TUI), and the kernel drops it when the last one exits."""
+    os.makedirs(acp_dir(), exist_ok=True)
+    fd = os.open(writer_path(sid), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, (json.dumps({"pid": os.getpid(), "kind": kind, "name": name, "sessionId": sid,
+                              "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n").encode())
+    return fd
+
+
+def writer_info(sid):
+    """{held: bool, ...the holder record} for a session's writer lock; held is probed with a non-blocking flock."""
+    p = writer_path(sid)
+    if not os.path.exists(p):
+        return {"held": False}
+    try:
+        with open(p) as f:
+            rec = json.loads(f.read() or "{}")
+    except (OSError, ValueError):
+        rec = {}
+    fd = os.open(p, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)  # shared: a probe never looks like a writer
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        held = False
+    except OSError:
+        held = True
+    finally:
+        os.close(fd)
+    rec["held"] = held
+    return rec
 
 
 # ---------------------------------------------------------------- client side
@@ -344,15 +393,9 @@ class Host:
     # ------------------------------------------------------------ the session
     def acquire_writer(self, sid):
         """design 2.4: one writer per session. A held lock means another host (or a headed TUI) owns it."""
-        safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in sid)
-        fd = os.open(os.path.join(acp_dir(), safe + ".writer"), os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(fd)
+        fd = take_writer(sid, "host", self.name)
+        if fd is None:
             return False
-        os.ftruncate(fd, 0)
-        os.write(fd, ("%d %s\n" % (os.getpid(), self.name)).encode())
         self.writer_fd = fd
         return True
 
@@ -368,7 +411,7 @@ class Host:
         load = self.cfg.get("sessionId")
         if load:
             if not self.acquire_writer(load):
-                raise RuntimeError("session %s has another writer (lock %s.writer)" % (load, load))
+                raise RuntimeError("session %s has another writer (%s: %s)" % (load, writer_path(load), json.dumps(writer_info(load))))
             meth = self.cfg.get("loadMethod") or "session/load"
             params = {"sessionId": load, "cwd": cwd, "mcpServers": mcp}
             if meta:
@@ -400,7 +443,7 @@ class Host:
                 # v2 answers bare uuids and has no goal workflow, allow-all preset or session/load (probe r2, r4)
                 raise RuntimeError("kiro session %s is not a v3 session (sess_...): is --agent-engine v3 in argv?" % sid)
             if not self.acquire_writer(sid):
-                raise RuntimeError("session %s has another writer" % sid)
+                raise RuntimeError("session %s has another writer (%s)" % (sid, json.dumps(writer_info(sid))))
             self.mode_from(r)
             self.sid = sid
         # issue #295: a lane whose danger comes from the agent's start mode (codex: INITIAL_AGENT_MODE, not stored with
