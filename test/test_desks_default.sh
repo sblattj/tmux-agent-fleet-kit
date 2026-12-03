@@ -16,6 +16,10 @@ sock() { printf '%s' "$1"; }
 cleanup() { for s in $SOCKS; do tmux -L "$s" kill-server >/dev/null 2>&1; done; reap_run_procs "$T"; rm -rf "$T"; }
 trap cleanup EXIT
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_DIR=$T
+# issue #290: `fleet tick` backfills the PR ledger from Claude transcripts and reads Chrome's tab list. Point both at
+# this run's temp dir, never the host's ~/.claude/projects (a ~2 s scan per tick) or its live browser on 9222
+export FLEET_CLAUDE_PROJECTS=$T/claude-projects FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp
+mkdir -p "$FLEET_CLAUDE_PROJECTS"
 # issue #255: a box's own roles.toml must not reach this file. Plant one where fleet_roles falls back to (every desk
 # but OUTBOX, the desks list that made the empty-fleet tick case fail on one box); no_host_roles.sh keeps it out
 mkdir -p "$T/hostcfg/fleet"; printf 'desks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "LISTEN", "BROWSE"]\n' > "$T/hostcfg/fleet/roles.toml"
