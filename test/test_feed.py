@@ -419,7 +419,9 @@ class WhosaidTest(Base):
         self.assertEqual(self.utts(d), [], "a line was flushed before the batch interval")
         self.assertTrue(wait_for(lambda: len(self.utts(d)) == 2), self.rows(d))
         self.assertGreater(time.monotonic() - t0, 1.0)
-        self.assertIn("2 line(s)", self.log(d))  # one append for the batch
+        # one append for the batch. flush() writes the transcript first and prints its log line after, so wait for
+        # the line (bounded) instead of reading the log once: a slow runner can read it in between (#342).
+        self.assertTrue(wait_for(lambda: "2 line(s)" in self.log(d), secs=10), self.log(d))
         self.stop(p)
 
     def test_stalled_once_then_ok_again(self):
