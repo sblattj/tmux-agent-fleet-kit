@@ -3,6 +3,7 @@
 #
 #   fleet watch run [--once] [--force] [--source NAME] [--json]   poll due sources; route to DECIDE and LEARN, never ROUTE
 #                                                                   (the loop sleeps while `fleet auto off watch`, #142; --once always polls)
+#                                                                   (re-execs itself between passes when the kit code on disk changes, #315)
 #   fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential;
 #                                                                   --live: per call source, transcript advancing? live capture route?
 #                                                                   (dir mode: {"dir": "/path/calls", "glob": "*.md", "staleSecs": 120,

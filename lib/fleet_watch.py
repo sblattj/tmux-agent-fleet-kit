@@ -46,6 +46,7 @@ import re
 import select
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -1373,13 +1374,120 @@ def reload_if_changed(eng, path, seen):
     return "watch.json changed, reloaded (prSweep %s)" % ("on" if cfg.get("prSweep") is not None else "off")
 
 
+KIT = os.path.dirname(LIB)
+CARRY_ENV = "FLEET_WATCH_CARRY"
+
+
+def kit_fingerprint(kit=None):
+    """Issue #315: '<version> <hash>' of the kit code a `fleet watch run` loop would load: VERSION plus every
+    lib/*.py (names and bytes). A release, a pull or an edit of any lib module changes it."""
+    kit = kit or KIT
+    h = hashlib.sha256()
+    try:
+        with open(os.path.join(kit, "VERSION"), "rb") as f:
+            version = f.read().decode("utf-8", "replace").strip() or "?"
+    except OSError:
+        version = "?"
+    h.update(version.encode() + b"\0")
+    lib = os.path.join(kit, "lib")
+    for name in sorted(n for n in os.listdir(lib) if n.endswith(".py")):
+        try:
+            with open(os.path.join(lib, name), "rb") as f:
+                h.update(name.encode() + b"\0" + f.read() + b"\0")
+        except OSError:
+            h.update(name.encode() + b"\0missing\0")
+    return "v%s %s" % (version, h.hexdigest()[:12])
+
+
+def code_check(config):
+    """`fleet_watch.py code-check [--config P]`: what a re-exec'd loop does before its first pass (import every
+    module, load and validate watch.json). Prints 'ok <fingerprint>', exit 0; anything else is a failed check."""
+    path = config or _config_path(state_dir())
+    cfg = C.load_config(path)
+    errs = C.validate_config(cfg) + rate.config_errors(cfg)
+    if errs:
+        print("watch.json invalid under the new code: %s" % "; ".join(errs)[:300])
+        return 1
+    print("ok %s" % kit_fingerprint())
+    return 0
+
+
+def maybe_reexec(started, a, path, carry, seen):
+    """Between ticks only (the top of a pass, never mid-sweep): when the kit code on disk no longer matches the
+    fingerprint taken at start, check the new code once, then os.execv the same interpreter, script and argv
+    (minus --force, which pass 1 already used), so the pid, the wrapper, `tee` and the log stay. Cursors and dedupe
+    are on disk; the in-memory loop state rides in $FLEET_WATCH_CARRY. Returns a line to print (said once per
+    disk fingerprint) when it stays on the running code, else None. Never returns after a successful exec."""
+    if os.environ.get("FLEET_WATCH_REEXEC", "1") == "0" or a.once:
+        return None
+    try:
+        disk = kit_fingerprint()
+    except OSError:
+        return None
+    if disk == started or disk == seen.get("bad"):
+        return None
+    me = os.path.realpath(os.path.abspath(__file__))
+    if not sys.argv or os.path.realpath(os.path.abspath(sys.argv[0])) != me:
+        seen["bad"] = disk
+        return "kit code changed on disk (%s -> %s) but this loop was not started as fleet_watch.py; " \
+               "restart it by hand to load it" % (started, disk)
+    cmd = [sys.executable, me, "code-check"] + (["--config", path] if path else [])
+    try:
+        got = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        ok = got.returncode == 0 and got.stdout.startswith("ok ")
+        why = (got.stdout.strip() or got.stderr.strip() or "exit %s" % got.returncode).splitlines()[-1][:200]
+    except (OSError, subprocess.SubprocessError) as e:
+        ok, why = False, str(e)[:200]
+    if not ok:
+        seen["bad"] = disk
+        return "kit code changed on disk (%s -> %s) but the new code failed its self-check, keeping the running " \
+               "code until the disk changes again: %s" % (started, disk, why)
+    if kit_fingerprint() != disk:  # still being written (a pull in progress): try again next tick
+        return None
+    print("fleet watch: kit code changed on disk (%s -> %s); re-exec in place (pid %d)" % (started, disk, os.getpid()))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.environ[CARRY_ENV] = json.dumps(carry, sort_keys=True)
+    argv = [x for x in sys.argv[1:] if x != "--force"]
+    try:
+        os.execv(sys.executable, [sys.executable, me] + argv)
+    except OSError as e:
+        os.environ.pop(CARRY_ENV, None)
+        seen["bad"] = disk
+        return "re-exec failed, keeping the running code: %s" % e
+
+
+def _tick_secs(default):
+    """The sleep between passes; $FLEET_WATCH_TICK_SECS (tests) replaces it."""
+    v = os.environ.get("FLEET_WATCH_TICK_SECS")
+    try:
+        return float(v) if v else default
+    except ValueError:
+        return default
+
+
 def run_loop(eng, state, a, path=None):
     """The scheduled path (no --once) polls feed sources only while WATCH automation is on (#142) and the call source
     only while LISTEN's is on (#230); --once always polls. $FLEET_WATCH_MAX_LOOPS bounds the iterations (tests)."""
     max_loops = int(os.environ.get("FLEET_WATCH_MAX_LOOPS") or 0)
     loops, said = 0, {}
+    started, seen_code = kit_fingerprint(), {}
+    carried = os.environ.pop(CARRY_ENV, None)  # popped: source subprocesses never inherit it
+    if carried:
+        try:
+            c = json.loads(carried)
+            loops, said = int(c.get("loops") or 0), dict(c.get("said") or {})
+        except (ValueError, TypeError, AttributeError):
+            pass
+        print("fleet watch: re-exec'd (pid %d), now running %s" % (os.getpid(), started))
+        sys.stdout.flush()
     seen_cfg = {"mtime": _mtime(path)} if path else None
     while True:
+        if loops:  # #315: between ticks, never before the first pass or mid-sweep
+            line = maybe_reexec(started, a, path, {"loops": loops, "said": said}, seen_code)
+            if line:
+                print("fleet watch: " + line)
+                sys.stdout.flush()
         loops += 1
         if seen_cfg is not None:
             line = reload_if_changed(eng, path, seen_cfg)
@@ -1398,7 +1506,7 @@ def run_loop(eng, state, a, path=None):
         if not a.once and not on["watch"] and not on["listen"]:
             if max_loops and loops >= max_loops:
                 return 0
-            time.sleep(60)
+            time.sleep(_tick_secs(60))
             continue
         if not a.once and on["watch"]:  # #149: the derived GitHub repo list, refreshed when stale (skips in cost mode)
             ran, why = fleet_watch_active.scheduled_refresh(state)
@@ -1433,7 +1541,7 @@ def run_loop(eng, state, a, path=None):
         cur = _read_json(paths(state)["cursors"], {})
         nxt = [parse_iso(v.get("nextPollAt")) for v in cur.values() if v.get("nextPollAt") and not v.get("paused")]
         wait = min([(t - utcnow()).total_seconds() for t in nxt if t] or [60])
-        time.sleep(max(5, min(60, wait)))
+        time.sleep(_tick_secs(max(5, min(60, wait))))
 
 
 def cmd_status(a):
@@ -1503,9 +1611,12 @@ def main(argv=None):
         x = sp.add_parser(v)
         x.add_argument("name")
     sp.add_parser("release-held", help="open held quiet-hours asks now, as one decision")
+    k = sp.add_parser("code-check", help="the run loop's self-check of new code before it re-execs (#315)")
+    k.add_argument("--config")
     a = ap.parse_args(argv)
     fn = {"run": cmd_run, "check": cmd_check, "status": cmd_status, "stats": cmd_stats, "snapshot": cmd_snapshot,
-          "poll-now": cmd_verb, "pause": cmd_verb, "resume": cmd_verb, "release-held": cmd_verb}.get(a.cmd)
+          "poll-now": cmd_verb, "pause": cmd_verb, "resume": cmd_verb, "release-held": cmd_verb,
+          "code-check": lambda a: code_check(a.config)}.get(a.cmd)
     if not fn:
         ap.print_help()
         return 2

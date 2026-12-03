@@ -1019,6 +1019,7 @@ python3 -m unittest test.test_fsrs test.test_explain   # FSRS against py-fsrs re
 python3 -m unittest test/test_app.py   # Fleet Desk: human-only verbs, deduped notifications, serve, tunnel (same port, Host check), app vs pane parity
 python3 -m unittest test/test_learn_serve.py   # LEARN page: token/loopback, page answer == TUI answer, score history per topic
 python3 -m unittest test/test_watch.py   # WATCH engine: replay counts, scrub, dedupe, filters, quiet hours, literal-credential refusal
+python3 -m unittest test/test_watch_selfrestart.py   # the watch loop re-execs in place, between passes, when the kit code on disk changes; keeps state; a broken file keeps the old loop (#315)
 python3 -m unittest test/test_watch_rate.py   # WATCH per-source token bucket: wait, defer, X-RateLimit-Remaining drain (injected clock)
 python3 -m unittest test/test_side.py   # side runs: fleet side start|end|ls|show, refusals, 20 parallel starts, idempotent end
 python3 -m unittest test/test_side_mcp.py   # side runs over MCP: side_start|end|list via fleet_mesh.py serve, refusals as isError
@@ -1066,6 +1067,17 @@ fleet watch serve --open             # the hub's WATCH tab, http://127.0.0.1:734
 Run `fleet watch status` as the WATCH window's non-LLM pane, and `fleet watch run` (the poll loop) in its own pane
 or a launchd/systemd job; it sleeps until the next source is due (at most 60 s per sleep). Credentials in
 `$FLEET_STATE/watch.json` are `env:`, `keychain:` or `cmd:` references only; `fleet watch check` exits 1 on a literal.
+
+**The poll loop restarts itself after a kit update (#315).** `fleet watch run` takes a fingerprint of the kit code
+(`VERSION` plus every `lib/*.py`) when it starts. Between passes (never mid-sweep) it compares it with the disk; on a
+change it runs the new code's self-check once (`fleet_watch.py code-check`: import every module, load and validate
+watch.json), then `os.execv`s the same interpreter and argv in place, minus `--force`. The pid stays the same, so a
+wrapper such as `fleet watch run 2>&1 | tee -a <log>` and its log keep going. Cursors, dedupe and health are on disk
+already; the pass count and the once-per-off-period notes ride along in `$FLEET_WATCH_CARRY`. It prints
+`fleet watch: kit code changed on disk (v0.64.0 <hash> -> v0.65.0 <hash>); re-exec in place (pid N)` and, from the
+new process, `fleet watch: re-exec'd (pid N), now running v0.65.0 <hash>`. New code that fails its self-check keeps
+the running loop and says why once, until the disk changes again. `FLEET_WATCH_REEXEC=0` turns it off. A loop
+started before this change still needs one restart by hand to get it.
 
 **Watching the repos you work in (#149, #166).** A `github` source can take `"repos": "accepted"` (or `"active"`, the
 same thing) instead of a list. WATCH keeps a SUGGESTED list of the repos where you are actually active, but it polls
