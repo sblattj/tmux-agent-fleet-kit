@@ -26,6 +26,7 @@ export CDP_ARTIFACT_DIR=$T/cdp
 export FLEET_STOP_WAIT=1
 export FLEET_TICK_NO_MESH_SCAN=1
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_NO_DESKS FLEET_QUIET_SECS FLEET_PARK_WAIT FLEET_TAB_WARN FLEET_COST_MODE FLEET_NOW
+export FLEET_PARK_CC_GAP=0.1  # issue #290: night's parks send their two C-c 0.1 s apart, not 1 s (the stub needs no gap)
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$CODEX_HOME" "$KIRO_HOME" "$W" "$T/bin" "$FLEET_CONFIG_DIR"
 export FLEET_ROLES_FILE=$T/absent/roles.toml

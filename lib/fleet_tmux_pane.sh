@@ -7,7 +7,7 @@
 # machine's pty pool can run dry for a moment and tmux then fails with "fork failed: Device not configured" or "create
 # pty failed": any failure is retried with backoff (0.2, 0.5, 1, then 2 s) for FLEET_PANE_RETRY seconds (default 30),
 # except the ones a retry can't fix, which return at once: a taken index, a session that already exists, and a target
-# tmux can't find.
+# tmux can't find. FLEET_PANE_RETRY_STEP (unset by default) replaces the backoff with one fixed step (tests).
 tm_new_pane() {
   local ef end delay=0.2 out
   PANE= TMERR=
@@ -22,7 +22,7 @@ tm_new_pane() {
       *"duplicate session"*|*"can't find"*) rm -f "$ef"; return 1 ;;
     esac
     [ "$(date +%s)" -lt "$end" ] || { rm -f "$ef"; return 1; }
-    sleep "$delay"
+    sleep "${FLEET_PANE_RETRY_STEP:-$delay}"  # issue #290: a set FLEET_PANE_RETRY_STEP replaces the backoff with a fixed step
     case $delay in 0.2) delay=0.5 ;; 0.5) delay=1 ;; *) delay=2 ;; esac
   done
 }

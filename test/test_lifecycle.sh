@@ -15,6 +15,9 @@ export CODEX_HOME=$T/codex
 export KIRO_HOME=$T/kiro
 export FLEET_AGY_HOME=$T/agy
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_QUIET_SECS FLEET_PARK_WAIT FLEET_TAB_WARN
+# issue #290: tick's PR-ledger backfill reads FLEET_CLAUDE_PROJECTS, not FLEET_CLAUDE_HOME; unset it scanned the real
+# ~/.claude/projects (2 s per fresh state). Park's two C-c and its compact-record reads 0.1 s apart, not 1 s.
+export FLEET_CLAUDE_PROJECTS=$FLEET_CLAUDE_HOME/projects FLEET_PARK_CC_GAP=0.1 FLEET_COMPACT_POLL=0.1
 # issue #125: park checks the lane's CLI binary resolves before it stops anything; never depend on the host's CLIs
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_CODEX_BIN=$HERE/stubs/codex FLEET_OPENCODE_BIN=$HERE/stubs/opencode
 export FLEET_KIRO_BIN=$HERE/stubs/kiro FLEET_AGY_BIN=$HERE/stubs/agy
@@ -372,10 +375,15 @@ OSPID=$(inwrap "$OS" sleep 300)
 mkdir -p "$FLEET_CLAUDE_HOME/sessions"
 printf '{"pid":%s,"name":"ghost"}\n' "$SPID" > "$FLEET_CLAUDE_HOME/sessions/$SPID.json"
 printf '{"pid":%s,"name":"ghost"}\n' "$OSPID" > "$FLEET_CLAUDE_HOME/sessions/$OSPID.json"
-sleep 2
+# issue #290: wait for each process's argv to show what cleanup matches on, then cross the 1 s quiet threshold with a
+# clock 5 s ahead (FLEET_NOW) instead of sleeping past it
+argv_has() { local i; for i in $(seq 100); do ps -p "$1" -o args= 2>/dev/null | grep -qF -- "$2" && return 0; sleep 0.05; done; return 1; }
+argv_has "$GPID" "launch/ghost.sh"; argv_has "$OPID" "launch/ghost.sh"; argv_has "$LPID" "statelink/launch/ghost.sh"
+argv_has "$OCPID" "-n ghost"; argv_has "$SPID" "sleep 300"; argv_has "$OSPID" "sleep 300"
+LATER=$(( $(date +%s) + 5 ))
 snap() { (cd "$FLEET_STATE" && find . -type f | sort | while read -r f; do cksum "$f"; done); tm list-windows -t "$FLEET_TMUX_SESSION" -F '#{window_name}' | sort; }
 before=$(snap)
-dry=$(FLEET_QUIET_SECS=1 "$LC" cleanup 2>&1)
+dry=$(FLEET_NOW=$LATER FLEET_QUIET_SECS=1 "$LC" cleanup 2>&1)
 t "cleanup dry run lists the orphan tmux window" has "$dry" "ORPHAN-WINDOW stray"
 t "cleanup dry run lists the roster entry whose pane is gone" has "$dry" "DEAD-LANE ghost pane=%9999"
 t "cleanup dry run lists a goal-less worker quiet beyond the threshold" has "$dry" "QUIET quiet1"
@@ -393,7 +401,7 @@ t "cleanup dry run: a window with an @fleet-desk pane is not an orphan" hasnt "$
 eq "cleanup dry run writes nothing (state files and windows unchanged)" "$before" "$(snap)"
 t "cleanup dry run created no archive" test ! -d "$FLEET_STATE/archive"
 cp "$FLEET_STATE/roster.json" "$T/roster.before"
-FLEET_QUIET_SECS=1 "$LC" cleanup --apply >/dev/null 2>&1
+FLEET_NOW=$LATER FLEET_QUIET_SECS=1 "$LC" cleanup --apply >/dev/null 2>&1
 ARC=$(ls "$FLEET_STATE"/archive/roster-*.json 2>/dev/null | head -1)
 t "cleanup --apply archived the roster" test -s "${ARC:-/nonexistent}"
 t "cleanup archive is the pre-apply roster (dead entry still live in it)" bash -c 'cmp -s "$1" "$2" && [ "$(jq -r ".ghost.status // \"live\"" "$2")" = live ]' _ "$T/roster.before" "${ARC:-/nonexistent}"
@@ -407,7 +415,7 @@ t "cleanup --apply without --kill-orphans keeps the orphan window" bash -c 'tmux
 t "cleanup --apply without --kill-orphans keeps the orphan process" kill -0 "$GPID"
 "$LC" cleanup --apply --kill-orphans >/dev/null 2>&1
 t "cleanup --apply --kill-orphans kills the orphan window" bash -c '! tmux -L "$1" list-windows -t "$2" -F "#{window_name}" | grep -qx stray' _ "$FLEET_TMUX_SOCKET" "$FLEET_TMUX_SESSION"
-sleep 1
+for _ in $(seq 100); do kill -0 "$GPID" 2>/dev/null || break; sleep 0.05; done  # bounded wait for the kill to land
 t "cleanup --apply --kill-orphans kills the orphan process" bash -c '! kill -0 "$1" 2>/dev/null' _ "$GPID"
 t "cleanup --apply --kill-orphans kills this fleet's wrapper started through a symlinked state path (#304)" bash -c '! kill -0 "$1" 2>/dev/null' _ "$LPID"
 t "cleanup --apply --kill-orphans leaves another fleet's same-named lane wrapper alive (#304)" kill -0 "$OPID"

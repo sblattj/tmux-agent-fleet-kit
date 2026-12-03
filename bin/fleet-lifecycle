@@ -90,7 +90,8 @@
 # env: FLEET_STATE FLEET_TMUX_SESSION FLEET_TMUX_SOCKET FLEET_CLAUDE_HOME (~/.claude) CODEX_HOME (~/.codex)
 #      KIRO_HOME (~/.kiro)  FLEET_AGY_HOME (~/.gemini)
 #      FLEET_CDP_URL (http://127.0.0.1:9222) FLEET_TAB_WARN (50) CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, origin records)
-#      FLEET_BIN (path of `fleet`, default: sibling of this script) FLEET_PARK_WAIT (20 s) FLEET_PARK_CC_GAP (1 s between the two C-c) FLEET_COMPACT_WAIT (600 s) FLEET_QUIET_SECS (7200)
+#      FLEET_BIN (path of `fleet`, default: sibling of this script) FLEET_PARK_WAIT (20 s) FLEET_COMPACT_WAIT (600 s) FLEET_QUIET_SECS (7200)
+#      FLEET_COMPACT_POLL (1 s between compact-record reads) FLEET_PARK_CC_GAP (1 s between park's two C-c)
 #      FLEET_CLAUDE_BIN / FLEET_OPENCODE_BIN / FLEET_CODEX_BIN / FLEET_KIRO_BIN (kiro-cli) / FLEET_AGY_BIN (agy)
 # ---
 set -euo pipefail
@@ -100,8 +101,9 @@ SOCKET=${FLEET_TMUX_SOCKET:-}
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
 ROSTER=$STATE/roster.json
 PARK_WAIT=${FLEET_PARK_WAIT:-20}
-PARK_CC_GAP=${FLEET_PARK_CC_GAP:-1}  # seconds between the two C-c a park sends (tests set it small)
 COMPACT_WAIT=${FLEET_COMPACT_WAIT:-600}
+COMPACT_POLL=${FLEET_COMPACT_POLL:-1}  # issue #290: seconds between transcript reads while park waits for the compact
+PARK_CC_GAP=${FLEET_PARK_CC_GAP:-1}    # issue #290: seconds between park's two C-c keystrokes
 export FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION FLEET_TMUX_SOCKET=$SOCKET
 export FLEET_CLAUDE_HOME=${FLEET_CLAUDE_HOME:-$HOME/.claude} CODEX_HOME=${CODEX_HOME:-$HOME/.codex}
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -1649,7 +1651,7 @@ cmd_park() {
     res=$(python3 "$HERE/../lib/fleet_mesh.py" type "$pane" /compact "$cli" 2>&1) \
       || die "can't type /compact into $name (${res:-no detail}); not parked, try again once its input box is clear (fleet park $name --no-compact parks without the compact)"
     flog "$name compact requested (finished compactions before: $before)"
-    poll 'after=$(pyh compactcount "$name"); [ "$after" -gt "$before" ] 2>/dev/null' "$COMPACT_WAIT" 1 \
+    poll 'after=$(pyh compactcount "$name"); [ "$after" -gt "$before" ] 2>/dev/null' "$COMPACT_WAIT" "$COMPACT_POLL" \
       || die "compact of $name not confirmed in its transcript after ${COMPACT_WAIT}s; not parked (fleet park $name --no-compact parks without it)"
     cjson=$(jq -n --arg t "$(now)" '$t')
     flog "$name compacted (finished compactions: $after)"

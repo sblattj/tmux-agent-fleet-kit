@@ -15,6 +15,8 @@ export CODEX_HOME=$T/codex
 export KIRO_HOME=$T/kiro
 export FLEET_AGY_HOME=$T/agy
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_QUIET_SECS FLEET_PARK_WAIT FLEET_TAB_WARN
+# issue #290: park's two C-c and its compact-record reads 0.1 s apart, not 1 s (the stubs need no gap)
+export FLEET_PARK_CC_GAP=0.1 FLEET_COMPACT_POLL=0.1
 # issue #125: park checks the lane's CLI binary resolves before it stops anything; never depend on the host's CLIs
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_CODEX_BIN=$HERE/stubs/codex FLEET_OPENCODE_BIN=$HERE/stubs/opencode
 export FLEET_KIRO_BIN=$HERE/stubs/kiro FLEET_AGY_BIN=$HERE/stubs/agy
