@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.66.0 (2026-12-03)
+
 ### Added
 
 - `prSweep` sweeps Azure DevOps (#262). A new `ado` host kind finds the active PRs where you are the creator or a reviewer (two project-wide searches, deduped, optionally narrowed by `repos`) and snapshots each one: threads (system comments skipped), reviewer votes, and the build from PR statuses or else the Build API. So ADO PRs now become pr-loop lanes (`fleet pr-loop snapshot ado <org>/<project>/<repo>#<id>`). A new `ado` ticket kind sends work items assigned to you (WIQL then `workitemsbatch`, plus an optional `query` clause) to DECIDE as task candidates. Both need `org` and `project`; `base` defaults to `https://dev.azure.com/<org>`. Auth is `{"type": "pat", "token": <env:|keychain:|cmd: ref>}`, sent as Basic with an empty user in the `Authorization` header only; a literal token is refused, and a 203 or HTML sign-in page is an error, never parsed. Every call reads: GETs, plus the WIQL and batch POSTs. `test/test_pr_sweep.py` covers it with an in-process stub server: the 9 new or extended cases were red on the old code (9 of 32 failing: `kind 'ado' is not one of ...`, `no PR host kind 'ado'`) and all 32 are green after, including a `cmd:` token that never shows up in output or state files on a 401 or a sign-in page.
