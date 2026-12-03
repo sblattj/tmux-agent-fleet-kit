@@ -549,7 +549,8 @@ class FreshBrowser:
     def __init__(self, binary, headed=False):
         self.dir = tempfile.mkdtemp(prefix="fleet-githost-profile-")
         args = [binary, "--user-data-dir=" + self.dir, "--remote-debugging-port=0", "--no-first-run",
-                "--no-default-browser-check", "--disable-sync", "--password-store=basic", "about:blank"]
+                "--no-default-browser-check", "--disable-sync", "--password-store=basic", "--use-mock-keychain",
+                "about:blank"]  # --use-mock-keychain: no macOS keychain dialog (#319); password-store is Linux-only
         if not headed:
             args.insert(1, "--headless=new")
         self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

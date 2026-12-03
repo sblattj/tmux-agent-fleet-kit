@@ -317,7 +317,8 @@ class Browser(object):
         self.proc = subprocess.Popen(
             [binary, "--headless=new", "--remote-debugging-port=0", "--user-data-dir=" + self.profile,
              "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
-             "--disable-background-networking", "--window-size=%d,%d" % (width, height), "about:blank"],
+             "--disable-background-networking", "--use-mock-keychain", "--password-store=basic",
+             "--window-size=%d,%d" % (width, height), "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         atexit.register(self.stop)
         portfile = os.path.join(self.profile, "DevToolsActivePort")
