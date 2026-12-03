@@ -15,6 +15,9 @@
 # The live fleet state is never touched: FLEET_STATE points into the temp dir, and a guard looks in the live state dir
 # for this test's own footprint (lock artifacts naming one of its pids), never for "anything changed": a real fleet
 # rewrites roster.json and takes roster.lock.d whenever a lane launches or parks (issue #264).
+# The freeze fires once per round: once resumed, B may legitimately rename an owner's pid file to a claim again (under
+# load it can judge a stale pid dead: A unlocked and was reaped in between), and a second stop nobody continues hung
+# the file on Linux (issue #343). Every wait is bounded; a writer still running at the end of a round is a FAIL.
 set -u
 LIVE_STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -98,10 +101,12 @@ SHIM=$T/shim; mkdir -p "$SHIM"
 cat > "$SHIM/mv" <<'EOF'
 #!/bin/sh
 # test shim, live only when ROSTER_FREEZE is set: a rename of the lock's pid file to a claim waits (live mode) until
-# another writer owns the lock, does the rename, then stops the calling writer (SIGSTOP) before it can put it back
+# another writer owns the lock, does the rename, then stops the calling writer (SIGSTOP) before it can put it back.
+# Once per round: a later claim rename by the resumed writer is a plain mv (issue #343).
 for last; do :; done
 case ${ROSTER_FREEZE:-}:$last in
   live:*/claim.*|dead:*/claim.*)
+    [ -e "$P/b-in-mv" ] && exec "$REAL_MV" "$@"
     : > "$P/b-in-mv"
     if [ "$ROSTER_FREEZE" = live ]; then
       i=0
@@ -137,6 +142,7 @@ EOF
 cat > "$T/holder.py" <<'EOF'
 # holder NAME HOLD [freeze]: the Python twin of holder.sh. With freeze, os.rename of the lock's pid file to a claim is
 # wrapped here (a test-side driver; lib/ has no hook): wait until another writer owns the lock, rename, then SIGSTOP.
+# Once per round, like the bash shim: a later claim rename by the resumed writer is a plain rename (issue #343).
 import os, signal, sys, time
 sys.path.insert(0, os.path.join(os.environ["ROOT"], "lib"))
 import fleet_roster
@@ -147,7 +153,7 @@ log = lambda s: open(os.path.join(P, "log"), "a").write(s + "\n")
 if len(sys.argv) > 3:
     real_rename = os.rename
     def rename(src, dst):
-        if os.path.basename(str(dst)).startswith("claim."):
+        if os.path.basename(str(dst)).startswith("claim.") and not os.path.exists(os.path.join(P, "b-in-mv")):
             open(os.path.join(P, "b-in-mv"), "w").close()
             for _ in range(100):
                 try:
@@ -190,6 +196,20 @@ wait_for() { # tenths cmd... -> 0 once cmd succeeds, 1 when the bound runs out (
 }
 logged() { grep -q "^$1\$" "$P/log" 2>/dev/null; }
 stopped() { case $(ps -o stat= -p "$1" 2>/dev/null) in *T*) return 0 ;; esac; return 1; }
+gone() { case $(ps -o stat= -p "$1" 2>/dev/null) in ''|Z*) return 0 ;; esac; return 1; }
+reap() { # label tenths pid... -> waits up to tenths for each pid to exit, then reaps it. A writer still running (a
+  # stopped one included) is continued, killed and reported as FAIL, so a round can never hang on it (issue #343).
+  local l=$1 n=$2 p st; shift 2
+  for p; do
+    if ! wait_for "$n" gone "$p"; then
+      st=$(ps -o stat= -p "$p" 2>/dev/null | tr -d ' ')
+      echo "FAIL $l: writer $p still running after the bound (state ${st:-?}), killed"; FAILS=$((FAILS + 1))
+      kill -CONT "$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null
+    fi
+    wait "$p" 2>/dev/null
+  done
+  return 0
+}
 all_done() { local n; for n in "$@"; do logged "done $n" || return 1; done; }
 
 start() { # name lang(sh|py) hold [freeze-mode] -> pid in LAST
@@ -235,8 +255,19 @@ round() { # label taker-lang(sh|py) mode(live|dead) -> PASS/FAIL lines
   eq "$label: no writer timed out" "$(grep -c '^timeout' "$P/log")" 0
   leftover=$(ls -a "$STATE" | grep '^roster\.lock' || true)
   eq "$label: nothing left behind in the state dir" "$leftover" ""
-  for p in ${a:-} $b $w $pw; do wait "$p" 2>/dev/null; done
+  eq "$label: B froze exactly once" "$(grep -c '^frozen' "$P/log")" 1
+  reap "$label: every writer exited" 100 ${a:-} $b $w $pw
 }
+
+# reap controls, in a subshell that owns its writers (its stderr drops bash's "Killed" job note): a stopped writer
+# fails the bound fast instead of hanging, and is gone after it; one that exits reaps quietly
+rc=$( ( exec sh -c 'kill -STOP $$; exit 0' ) & sp=$!; wait_for 50 stopped "$sp" || echo "not-stopped"
+  FAILS=0; reap "inner" 5 "$sp"; gone "$sp" && echo "reaped"; echo "inner_fails=$FAILS" ) 2>/dev/null
+t "control: reap fails on a stopped writer instead of hanging, and kills it" bash -c \
+  'printf "%s" "$1" | grep -q "^FAIL inner: writer .* (state T" && printf "%s\n" "$1" | grep -qx reaped &&
+   printf "%s" "$1" | grep -q "inner_fails=1" && ! printf "%s" "$1" | grep -q not-stopped' _ "$rc"
+rc=$( ( exec sh -c 'exit 0' ) & sp=$!; FAILS=0; reap "inner" 50 "$sp"; echo "inner_fails=$FAILS" ) 2>/dev/null
+eq "control: reap on a writer that exits prints nothing" "$rc" "inner_fails=0"
 
 round "frozen bash taker holding a live holder's pid" sh live
 round "frozen Python taker holding a live holder's pid" py live
