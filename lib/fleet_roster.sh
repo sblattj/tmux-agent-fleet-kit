@@ -7,6 +7,7 @@
 # (macOS) holding an owner pid. lib/fleet_roster.py takes the same lock the same way, so Python writers join it.
 #   FLEET_ROSTER_LOCK=flock|mkdir   force the mechanism (every writer of one fleet must pick the same one)
 #   FLEET_ROSTER_LOCK_TIMEOUT=SECS  how long a writer waits for the lock (default 30), then fails without writing
+#   FLEET_ROSTER_LOCK_NOPID_SECS=N  whole seconds before a pid-less mkdir lock counts as stale (default 5; tests)
 # A mkdir lock whose owner pid is gone is stale and is taken over in place (issue #237): the owner file is always
 # installed by one exclusive hard link of a complete temp file (ln fails if pid exists), and a taker first renames
 # the dead owner's pid file to a claim (only one renamer wins), checks it holds the pid it judged dead, then links its
@@ -52,8 +53,10 @@ roster_live_claim() { # dir -> 0 when a pid-less dir is still held: a taker that
 }
 
 roster_lock() { # -> 0 holding the lock, 1 timed out (nothing held)
-  local kind timeout d pid nopid=0 waited=0 claim
+  local kind timeout d pid nopid=0 waited=0 claim grace
   timeout=${FLEET_ROSTER_LOCK_TIMEOUT:-30}
+  grace=${FLEET_ROSTER_LOCK_NOPID_SECS:-5}  # whole seconds a pid-less dir must stay pid-less before a takeover
+  case $grace in ''|*[!0-9]*) grace=5 ;; esac
   kind=$(roster_lock_kind)
   mkdir -p "$STATE"
   if [ "$kind" = flock ]; then
@@ -89,7 +92,7 @@ roster_lock() { # -> 0 holding the lock, 1 timed out (nothing held)
       nopid=0 # held: its owner's pid file is in a taker's claim, not gone (the taker may be frozen; we put it back)
     elif [ -d "$d" ]; then
       nopid=$((nopid + 1))
-      if [ "$nopid" -ge 50 ]; then
+      if [ "$nopid" -ge $((grace * 10)) ]; then
         nopid=0
         if ! roster_live_claim "$d" && roster_install_pid "$d"; then
           echo "WARN took over a roster lock with no owner pid" >&2

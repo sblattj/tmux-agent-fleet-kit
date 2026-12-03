@@ -9,6 +9,7 @@ The mechanism follows the shell side exactly, so both sides always exclude each 
   FLEET_ROSTER_LOCK=flock|mkdir forces it; else flock when the flock(1) command is on PATH (fcntl.flock on
   $STATE/roster.lock, the same lock flock(1) takes), else the mkdir lock $STATE/roster.lock.d with an owner pid.
   FLEET_ROSTER_LOCK_TIMEOUT (default 30 s) bounds the wait; on timeout RosterLockTimeout is raised, nothing written.
+  FLEET_ROSTER_LOCK_NOPID_SECS (whole seconds, default 5) is the pid-less mkdir lock's grace, as on the shell side.
 
 CLI (for tests and scripts): fleet_roster.py merge NAME JSON-PATCH | del NAME
 """
@@ -43,6 +44,12 @@ def lock_kind():
     if k in ("flock", "mkdir"):
         return k
     return "flock" if shutil.which("flock") else "mkdir"
+
+
+def _nopid_stale_sec():
+    """FLEET_ROSTER_LOCK_NOPID_SECS: whole seconds a pid-less mkdir lock waits before a takeover (default 5, as bash)."""
+    v = os.environ.get("FLEET_ROSTER_LOCK_NOPID_SECS", "")
+    return float(int(v)) if v.isdigit() else NOPID_STALE_SEC
 
 
 def _timeout():
@@ -125,6 +132,7 @@ def _mkdir_acquire(state, timeout):
     d = os.path.join(state, "roster.lock.d")
     deadline = time.monotonic() + timeout
     nopid_since = None
+    nopid_stale = _nopid_stale_sec()
     while True:
         try:
             os.mkdir(d)
@@ -162,7 +170,7 @@ def _mkdir_acquire(state, timeout):
             nopid_since = None  # held: its owner's pid file is in a taker's claim, not gone; we put it back
         elif os.path.isdir(d):
             nopid_since = nopid_since or time.monotonic()
-            if time.monotonic() - nopid_since >= NOPID_STALE_SEC:
+            if time.monotonic() - nopid_since >= nopid_stale:
                 nopid_since = None
                 if not _live_claim(d) and _install_pid(d):
                     sys.stderr.write("WARN took over a roster lock with no owner pid\n")

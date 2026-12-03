@@ -128,7 +128,8 @@ of writers after a crash can never give the lock two holders. A pid-less dir wit
 held (a taker grabbed a new owner's pid and hasn't put it back, maybe because it is frozen): a waiter links that claim
 back as `pid` instead of taking the lock after the 5 s grace (issue #248). `FLEET_ROSTER_LOCK=flock|mkdir`
 forces the mechanism (every writer of one fleet must use the same one); `FLEET_ROSTER_LOCK_TIMEOUT` (30 s) bounds the
-wait, after which the writer FAILs `could not lock ...` and writes nothing. Readers take no lock.
+wait, after which the writer FAILs `could not lock ...` and writes nothing. `FLEET_ROSTER_LOCK_NOPID_SECS` (whole
+seconds, default 5) sets the pid-less grace, for tests. Readers take no lock.
 
 ## bin/fleet
 
