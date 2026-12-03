@@ -32,7 +32,13 @@ export STUB_ACP_STORE=$T/stub-store
 export FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent"
 mkdir -p "$FLEET_STATE" "$STUB_ACP_STORE" "$CODEX_HOME" "$FLEET_CONFIG_DIR" "$T/work"
 . "$(dirname "$0")/reap_run_procs.sh"
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"; }
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"; [ -z "${OUT:-}" ] || rm -rf "${OUT:?}"
+  [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
+  exit "$rc"
+}
 trap cleanup EXIT
 
 FAILS=0
@@ -162,8 +168,7 @@ sys.exit(0 if t.count(sys.argv[2]) >= int(sys.argv[3]) else 1)' "$A/$1.frames.js
   eval "$(sed -n '/^codex_goal_ok() {/,/^}/p' "$FLEET")"; export -f codex_goal_ok  # the launcher's own goal check
   # the outside dir sits outside the lane dir AND outside /tmp and $TMPDIR (codex's workspace-write sandbox allows
   # those), so only full access can write it
-  OUT=$(mktemp -d "$HOME/.cache/tafk-acp295-live.XXXXXX") || OUT=
-  [ -n "$OUT" ] && trap 'rm -rf "${OUT:?}"; cleanup' EXIT
+  OUT=$(mktemp -d "$HOME/.cache/tafk-acp295-live.XXXXXX") || OUT=  # cleanup removes it
   # /goal gets its own short lane: a codex goal marked complete can make the agent refuse every later prompt ("the
   # lane's goal is complete", seen live), so the work checks below run in a plain-prompt lane
   mkdir -p "$T/goalwork"
