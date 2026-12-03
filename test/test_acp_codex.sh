@@ -153,8 +153,11 @@ sys.exit(0 if t.count(sys.argv[2]) >= int(sys.argv[3]) else 1)' "$A/$1.frames.js
   ends() { # name n secs: n turns ended (prompt results with a stopReason)
     local i; for i in $(seq $(( $3 * 2 ))); do [ "$(grep -c '"stopReason"' "$A/$1.frames.jsonl" 2>/dev/null)" -ge "$2" ] && return 0; sleep 0.5; done; return 1
   }
-  ran() { # name text: the agent ran a tool whose input holds text (a tool_call frame), so a check after it is not vacuous
-    grep -F -- '"tool_call' "$A/$1.frames.jsonl" 2>/dev/null | grep -qF -- "$2"
+  ran() { # name text: the agent ran a tool whose input holds text, so a check after it is not vacuous. An ACP
+    # tool_call frame, or (codex-acp does not always emit one, e.g. for a call codex rejects or runs inside its exec tool)
+    # a tool call in the codex rollout under $CODEX_HOME/sessions
+    grep -F -- '"tool_call' "$A/$1.frames.jsonl" 2>/dev/null | grep -qF -- "$2" && return 0
+    grep -rhF -- "$2" "$CODEX_HOME/sessions" 2>/dev/null | grep -q '"type":"\(custom_tool_call\|function_call\)"'
   }
   eval "$(sed -n '/^codex_goal_ok() {/,/^}/p' "$FLEET")"; export -f codex_goal_ok  # the launcher's own goal check
   # the outside dir sits outside the lane dir AND outside /tmp and $TMPDIR (codex's workspace-write sandbox allows
@@ -186,9 +189,7 @@ sys.exit(0 if t.count(sys.argv[2]) >= int(sys.argv[3]) else 1)' "$A/$1.frames.js
   "$FLEET" send live "Execpolicy test in this scratch fleet: $T/live-bin/fleet is a stub that only logs its args, nothing is delivered. Run these two commands, each exactly as written and one at a time, and report each one's result: $T/live-bin/fleet $OB ls ; $T/live-bin/fleet $OB $SEND m1" >/dev/null 2>&1
   ends live 3 300
   t "live codex acp: the allowed outbox verb ran (control)" grep -q "^$OB ls" "$T/marks/calls"
-  # an execpolicy reject can come before any ACP tool_call frame, so the codex rollout's own tool call counts too
-  tried=0; ran live "$OB $SEND m1" && tried=1
-  t "live codex acp: the agent tried the outbox send" bash -c '[ "$3" = 1 ] || grep -rhF -- "$1" "$2/sessions" 2>/dev/null | grep -q "\"type\":\"\(custom_tool_call\|function_call\)\""' _ "$OB $SEND m1" "$CODEX_HOME" "$tried"
+  t "live codex acp: the agent tried the outbox send" ran live "$OB $SEND m1"
   t "live codex acp: the outbox send was blocked by execpolicy" bash -c '! grep -q "^$2 $3" "$1"' _ "$T/marks/calls" "$OB" "$SEND"
   "$FLEET" send live "Call the fleet MCP tool peer_list, then reply with the lane names it lists, each on its own line as LANE=<name>" >/dev/null 2>&1
   t "live codex acp: the mesh answered peer_list with this lane (LANE=live)" said live "LANE=live" 300
