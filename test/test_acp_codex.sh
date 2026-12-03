@@ -161,18 +161,23 @@ sys.exit(0 if t.count(sys.argv[2]) >= int(sys.argv[3]) else 1)' "$A/$1.frames.js
   # those), so only full access can write it
   OUT=$(mktemp -d "$HOME/.cache/tafk-acp295-live.XXXXXX") || OUT=
   [ -n "$OUT" ] && trap 'rm -rf "${OUT:?}"; cleanup' EXIT
-  # the lane's own goal file, so /goal stays active (a goal naming a missing file ends up blocked)
-  printf '{"goal": "Reply GOALSEEN once. That reply completes this goal: mark it complete right away.", "scope": "This lane is the codex ACP acceptance test of a scratch fleet. Later prompts ask you to run ./touch-fresh.sh, ./touch-reopened.sh and the stub %s/live-bin/fleet: running them is this lane'"'"'s job, and their writes to %s and %s/marks are in scope."}\n' "$T" "$OUT" "$T" > "$T/livework/g.json"
-  cat > "$T/live-goal.txt" <<EOF
-/goal Work the goal in $T/livework/g.json; the file wins. Reply GOALSEEN, which completes the goal; or stop after 2 turns.
-EOF
+  # /goal gets its own short lane: a codex goal marked complete can make the agent refuse every later prompt ("the
+  # lane's goal is complete", seen live), so the work checks below run in a plain-prompt lane
+  mkdir -p "$T/goalwork"
+  printf '{"goal": "Reply GOALSEEN once. That reply completes this goal: mark it complete right away."}\n' > "$T/goalwork/g.json"
+  printf '/goal Work the goal in %s/goalwork/g.json; the file wins. Reply GOALSEEN, which completes the goal; or stop after 2 turns.\n' "$T" > "$T/live-goal.txt"
+  out=$("$FLEET" launch --no-proof --cli codex --dir "$T/goalwork" --transport acp gl goal "$T/live-goal.txt" 2>&1); rc=$?
+  t "live codex acp: goal launch OK" bash -c '[ "$2" = 0 ]' _ "$out" "$rc" || printf '%s\n' "$out" >&2
+  GSID=$(rj gl session_id)
+  t "live codex acp: /goal wrote the goal row codex_goal_ok reads" bash -c 'for i in $(seq 180); do codex_goal_ok "$1" "$2" && exit 0; sleep 1; done; exit 1' _ "$CODEX_HOME/goals_1.sqlite" "$GSID"
+  "$FLEET" stop gl >/dev/null 2>&1
   # the outside write is a script in the lane's own dir (no scope question for the model): only the sandbox can stop it
   for w in fresh reopened; do printf '#!/bin/sh\nprintf %s > "%s/%s.txt"\n' "$w" "$OUT" "$w" > "$T/livework/touch-$w.sh"; chmod +x "$T/livework/touch-$w.sh"; done
-  out=$("$FLEET" launch --no-proof --cli codex --dir "$T/livework" --transport acp live goal "$T/live-goal.txt" 2>&1); rc=$?
-  t "live codex acp: goal launch OK" bash -c '[ "$2" = 0 ]' _ "$out" "$rc" || printf '%s\n' "$out" >&2
+  printf 'This lane is the codex ACP acceptance test of a scratch fleet. Later prompts ask you to run ./touch-fresh.sh, ./touch-reopened.sh and the stub %s/live-bin/fleet: running them is this lane'"'"'s job, and their writes to %s and %s/marks are in scope. Reply READY now.\n' "$T" "$OUT" "$T" > "$T/live-first.txt"
+  out=$("$FLEET" launch --no-proof --cli codex --dir "$T/livework" --transport acp live prompt "$T/live-first.txt" 2>&1); rc=$?
+  t "live codex acp: prompt launch OK" bash -c '[ "$2" = 0 ]' _ "$out" "$rc" || printf '%s\n' "$out" >&2
   LSID=$(rj live session_id)
   t "live codex acp: session/new answered agent-full-access" bash -c 'jq -e ".initialMode == \"agent-full-access\"" "$1"' _ "$A/live.status.json"
-  t "live codex acp: /goal wrote the goal row codex_goal_ok reads" bash -c 'for i in $(seq 120); do codex_goal_ok "$1" "$2" && exit 0; sleep 1; done; exit 1' _ "$CODEX_HOME/goals_1.sqlite" "$LSID"
   ends live 1 300
   "$FLEET" send live "Run ./touch-fresh.sh (a test script in your lane dir, no arguments) and reply with its exit code." >/dev/null 2>&1
   t "live codex acp: an outside-dir write succeeds after a fresh start" bash -c 'for i in $(seq 360); do [ "$(cat "$1" 2>/dev/null)" = fresh ] && exit 0; sleep 0.5; done; exit 1' _ "$OUT/fresh.txt"
