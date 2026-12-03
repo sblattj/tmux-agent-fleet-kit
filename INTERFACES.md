@@ -1904,8 +1904,8 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   tafk-relay/<VERSION>`; client timeout = wait + 10 s. A connection error or timeout raises `Unreachable`; a non-200
   raises `fleet_relay.RelayHTTPError(status)`. The token is only ever in the `Authorization` header: never in argv,
   env, the log, the status, `fleet side ls` or an inbox; logs show `scheme://host[:port]/path` only.
-- `send-file LANE@FLEET PATH... [--from LANE] [--wait S]`: queues one file transfer (contract above, "File
-  transfers"); `--from` defaults to `$FLEET_NAME`. Prints `QUEUED <xfer> to L@F: N files, B bytes, C chunks`; with
+- `send-file [LANE@]FLEET PATH... [--from LANE] [--wait S]`: queues one file transfer (contract above, "File
+  transfers"); a bare FLEET means `ROUTE@FLEET` (`DOOR`, #340); `--from` defaults to `$FLEET_NAME`. Prints `QUEUED <xfer> to L@F: N files, B bytes, C chunks`; with
   `--wait`, then `DELIVERED <xfer>: ...` (exit 0), `FAILED <xfer>: ...` (exit 1) or `WAITING <xfer>: ...` (exit 3,
   still in flight). A refusal before queueing is `FAIL send-file: ...`, exit 1; usage, exit 2.
 - `admit --admin-token-file F [--name N --pub B64 (--token-sha256 HEX | --token-file F)] [--endpoint URL]`: admits a

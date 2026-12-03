@@ -796,6 +796,7 @@ fleet relay send-file worker-1@bravo ./call-0001 ./notes.md --wait 120
 ```
 
 - **What goes:** every file named, and every file under a named directory, with the directory's own name kept as the prefix (`call-0001/transcript.md`), all as one transfer. Symlinks are refused, and so are names the receiver would refuse (`..`, a part that starts with `.`, control characters).
+- **To whom:** `LANE@FLEET`, or a bare `FLEET` for that fleet's ROUTE (its door, as with `fleet relay send`).
 - **Who sends:** `--from LANE`, default `$FLEET_NAME`. The relay agent (`fleet relay start`) carries it; with no agent running the transfer waits in `$FLEET_STATE/relay/sending/` until one starts.
 - **`--wait S`:** wait up to S seconds for the far fleet's answer. Exit 0 `DELIVERED` (or queued, with no `--wait`), 1 `FAILED` or refused, 2 usage, 3 `WAITING` (still in flight; the agent keeps going and the answer lands in the sender's inbox as `RELAY-FILE-ACK <id> delivered|failed`).
 - **Where it lands:** on the far fleet, `$FLEET_STATE/relay/files/<from fleet>/<transfer id>/` (or `self.files_dir` in its relay.json, or `$FLEET_RELAY_DROP`), with a `.relay-manifest.json` beside the files and one line per transfer in `index.jsonl` there. The target lane gets `RELAY-FILE <id> from <lane>@<fleet>: N files, B bytes, sha256 <prefix> in <path>`, reopening it if parked.

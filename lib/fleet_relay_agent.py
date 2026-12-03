@@ -875,7 +875,7 @@ USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]]
          "[--no-tools] [--start] | init --name N --endpoint URL | start [--wait S] [--bound 12h] | ls | status | stop | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] | "
          "revoke NAME --admin-token-file F | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
-         "  send-file LANE@FLEET PATH... [--from LANE] [--wait S] | pub | check\n")
+         "  send-file [LANE@]FLEET PATH... [--from LANE] [--wait S] | pub | check\n")
 
 
 def main(argv=None):

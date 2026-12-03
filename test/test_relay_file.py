@@ -398,6 +398,17 @@ class TestRefusals(FileBase):
         self.assertFalse(os.path.exists(os.path.join(self.drop_root(), "alpha", meta["xfer"])))
         self.assertEqual(self.texts(self.b, "cx"), [])
 
+    def test_bare_fleet_goes_to_the_door(self):  # #340: no lane named means that fleet's ROUTE
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx", relay.DOOR]}})
+        meta = self.send_file([self.small()], to="bravo")
+        self.assertEqual((meta["to_lane"], meta["to"]), (relay.DOOR, "bravo"))
+        self.assertEqual(self.run_rounds(meta["xfer"])["state"], "delivered")
+        self.assertTrue(any(t.startswith("RELAY-FILE ") for t in self.texts(self.b, relay.DOOR)))
+
+    def test_bad_bare_target_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.send_file([self.small()], to="no such fleet")
+
     def test_lane_off_the_allowlist(self):
         meta = self.send_file([self.small()], to="bob@bravo")
         self.assert_refused(meta, "not on fleet bravo's allowlist")

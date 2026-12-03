@@ -225,8 +225,13 @@ def collect(paths):
 
 
 def send_file(frm, to, paths):
-    """Queue one transfer of `paths` from local lane `frm` to LANE@FLEET. Returns the transfer meta dict."""
+    """Queue one transfer of `paths` from local lane `frm` to LANE@FLEET, or to a bare FLEET's door (ROUTE, #340).
+    Returns the transfer meta dict."""
     core = _core()
+    if isinstance(to, str) and "@" not in to:
+        if not core.FLEET_NAME.match(to):
+            raise ValueError("invalid fleet name %r: use FLEET or LANE@FLEET" % (to,))
+        to = "%s@%s" % (core.DOOR, to)
     lane, fleet = core.split_address(to)
     mesh._check_name(frm)
     cfg = core.load_config()
@@ -813,8 +818,9 @@ def tick(cfg):
 
 # ---------------------------------------------------------------- CLI: fleet relay send-file
 
-USAGE = ("usage: fleet relay send-file LANE@FLEET PATH... [--from LANE] [--wait SECONDS]\n"
-         "  sends the files (a directory keeps its name as the prefix) as one transfer; exit 0 queued or delivered,\n"
+USAGE = ("usage: fleet relay send-file [LANE@]FLEET PATH... [--from LANE] [--wait SECONDS]\n"
+         "  sends the files (a directory keeps its name as the prefix) as one transfer to LANE, or with no LANE to the\n"
+         "  fleet's ROUTE; exit 0 queued or delivered,\n"
          "  1 refused or failed, 3 still in flight when --wait ran out\n")
 
 
