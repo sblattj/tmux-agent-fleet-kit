@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- ACP probe results for agy and the claude probe role, in `docs/design/acp-probe-agy-claude.md`, with a stdlib ACP probe client (`test/acp_probe_client.py`: frame log, permission approve/reject, `session/load`, child argv snapshot) and `test/test_acp_probe.sh` (offline against a fake agent; live with `FLEET_ACP_LIVE=1`, each CLI skipping with a reason when absent). agy 1.5.21 speaks ACP natively (`agy acp`), and `--dangerously-skip-permissions` holds there (0 permission requests; a reopen keeps it only when the flag is passed again). But `agy acp` refuses `--settings`, and a per-lane `--gemini-dir` settings file's `permissions.deny` does not block, so over ACP the role deny rules must come from the host's policy (#292); agy stays on `--transport tmux` until that is proven. claude-agent-acp 0.112.0 carries the probe role: `_meta.claudeCode.options` `{tools:[Read,Grep,Glob,WebFetch], strictMcpConfig:true}` reaches the claude child as `--tools=Read,Grep,Glob,WebFetch --strict-mcp-config`, and the lane writes nothing even when the client approves every request (control: `--tools=default`, user MCP servers load, writes land). (#301)
+
 ## v0.59.0 (2026-12-02)
 
 ### Added
