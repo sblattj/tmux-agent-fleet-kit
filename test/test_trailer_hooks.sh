@@ -44,6 +44,42 @@ g push -q origin HEAD:refs/heads/side 2>/dev/null && bad "pre-push checks a new 
 g reset -q --hard HEAD~1
 g push -q origin main 2>/dev/null && ok "nothing new to push passes" || bad "nothing new to push passes"
 
+# #312: a push by URL (no remote name) checks only the new range. An old trailer commit already published stays
+# out of the check, for a new annotated tag and a new branch alike; a new trailer commit is still refused.
+g init -q --bare "$T/url.git"
+g init -q -b main "$T/u"
+(
+  cd "$T/u" || exit 1
+  g remote add origin "$T/url.git"
+  g config core.hooksPath "$HOOKS"
+  g commit -q --no-verify --allow-empty -m "old published" -m "$trailer"
+  g push -q --no-verify origin main
+  g commit -q --allow-empty -m "new clean"
+  g push -q origin main 2>/dev/null && ok "url: a clean push by name over an old trailer commit passes" || bad "url: a clean push by name over an old trailer commit passes"
+  g tag -a v1 -m v1
+  if g push -q "$T/url.git" v1 2>"$T/err"; then ok "url: a new annotated tag pushed by URL passes"
+  else bad "url: a new annotated tag pushed by URL passes"; sed 's/^/    /' "$T/err"; fi
+  g tag -a v1b -m v1b
+  g push -q origin v1b 2>/dev/null && ok "url: control, the same tag push by name passes" || bad "url: control, the same tag push by name passes"
+  g push -q "$T/url.git" HEAD:refs/heads/side 2>/dev/null && ok "url: a new clean branch pushed by URL passes" || bad "url: a new clean branch pushed by URL passes"
+  # The release order: main by URL first (origin/main stays stale), then the tag by URL; the range is not empty.
+  before=$(git rev-parse origin/main)
+  g commit -q --allow-empty -m "release clean"
+  g push -q "$T/url.git" main 2>/dev/null && ok "url: a clean main pushed by URL passes" || bad "url: a clean main pushed by URL passes"
+  [ "$(git rev-parse origin/main)" = "$before" ] && ok "url: guard check, the URL push left origin/main stale" || bad "url: guard check, the URL push left origin/main stale"
+  g tag -a v1c -m v1c
+  g push -q "$T/url.git" v1c 2>/dev/null && ok "url: then a new tag by URL over a stale origin/main passes" || bad "url: then a new tag by URL over a stale origin/main passes"
+  g commit -q --no-verify --allow-empty -m "new sneaky" -m "$trailer"
+  g tag -a v2 -m v2
+  if g push -q "$T/url.git" v2 2>"$T/err"; then bad "url: a new tag over a new trailer commit is refused"
+  else grep -q 'REFUSED (pre-push): .* new sneaky' "$T/err" && ok "url: a new tag over a new trailer commit is refused" || bad "url: refusal names the new commit"; fi
+  grep -q 'old published' "$T/err" && bad "url: the refusal leaves the old published commit out" || ok "url: the refusal leaves the old published commit out"
+  g push -q "$T/url.git" main 2>/dev/null && bad "url: a branch push by URL with a new trailer commit is refused" || ok "url: a branch push by URL with a new trailer commit is refused"
+  printf '%s %s\n' "$pass" "$fail" > "$T/u.counts"
+)
+read -r pass fail < "$T/u.counts"
+cd "$T/w" || exit 1
+
 # Pass-through: the clone's own hooks still run and can refuse.
 mkdir -p .git/hooks
 printf '#!/bin/sh\necho own-pre-commit >> "%s/ran"\n' "$T" > .git/hooks/pre-commit
