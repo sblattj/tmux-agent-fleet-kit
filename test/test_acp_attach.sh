@@ -28,7 +28,9 @@ export STUB_ACP_STORE=$T/stub-store
 export FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent"
 mkdir -p "$FLEET_STATE" "$STUB_ACP_STORE"
 . "$(dirname "$0")/reap_run_procs.sh"
-cleanup() { tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"; [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"; }
+cleanup() { local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"; [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"; exit "$rc"; }
 trap cleanup EXIT
 
 FAILS=0

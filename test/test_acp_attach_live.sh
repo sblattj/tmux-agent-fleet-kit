@@ -31,11 +31,12 @@ SLUG=$HOME/.claude/projects/$(printf '%s' "$W" | sed 's#[^A-Za-z0-9]#-#g')
 CONF_FILES="$HOME/.codex/config.toml $HOME/.codex/rules $HOME/.kiro/settings $HOME/.kiro/agents $HOME/.config/opencode"
 manifest() { local f; for f in $CONF_FILES; do [ -e "$f" ] && find "$f" -type f -print0 | sort -z | xargs -0 shasum; done > "$1" 2>/dev/null; }
 manifest "$T/conf-before.txt"
-cleanup() {
+cleanup() { local rc=$?
   for n in att-claude att-kiro att-codex att-opencode; do "$FLEET" stop "$n" >/dev/null 2>&1; done
-  tmux -L "$FLEET_TMUX_SOCKET" kill-server >/dev/null 2>&1; reap_run_procs "$T"
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$T"
   case "$SLUG" in "$HOME/.claude/projects/"*fleetattlive*) rm -rf "${SLUG:?}" ;; esac
-  [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"
+  [ -n "${ACP_KEEP:-}" ] || rm -rf "${T:?}"; echo "T=$T"; exit "$rc"
 }
 trap cleanup EXIT
 FAILS=0
