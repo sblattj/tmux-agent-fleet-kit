@@ -76,6 +76,9 @@ relay/seen/<fleet>.jsonl  {"id","seq","status","detail","at"} per message receiv
 relay/held/<fleet>/<seq>.json  a message that came before an earlier seq; relay/gap/<fleet>: when the gap started
 relay/acked.jsonl      {"key":"<msg id> <status>","at"}: RELAY-ACK lines already written (one per status)
 relay/lock/*           flocks (outbox append, one per peer while receiving, acks)
+relay/secrets/{key,token}  0600 files `fleet relay init` creates (relay.json points at them)
+relay/agent/side.json  {"id","nonce"} of the relay agent's side-run row; relay/agent/status: ok | stalled (N: ...) | auth refused | stopped
+relay/agent/log        relay agent log (no token, scheme://host only); relay/agent/lock: flock held by the one running agent
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
 launch/<name>.resume.txt  a resumed claude session's one-shot first prompt (--resume-prompt, issue #246): the window
@@ -1718,7 +1721,7 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
 
 `peer_send to="NAME@FLEET"` reaches lane NAME in another fleet, on another host, through a store-and-forward relay
 both fleets reach outbound. Neither fleet opens a listening socket. This is the backend-neutral core: the relay agent
-(a side run looping `pump_once`) and the HTTP relay client and server build on it.
+(a side run looping `pump_once`) and the HTTP relay client and servers build on it (next section, "fleet relay").
 
 - **Addressing.** `deliver()` hands any `to` with an `@` to `fleet_relay.send()`. Exactly one `@`; NAME keeps the lane
   rule (`[A-Za-z0-9._-]+`); FLEET matches `^[a-z0-9][a-z0-9-]{0,31}$` and must be a peer in relay.json. Anything else,
@@ -1758,6 +1761,58 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   `stats["recv_error"]`. Returns `{"pushed","refused","received"}`.
 - **Test fixture**: `test/relay_fake.py` (`FakeRelay`, `FakeClient`): the relay protocol in process, no socket, with
   duplicate / reorder / tamper hooks.
+
+## fleet relay (lib/fleet_relay_agent.py, lib/fleet_relay_server.py, deploy/relay/cloudflare, issue #93)
+
+The transport under "Fleet-to-fleet relay": a per-fleet agent that moves the outbox and an HTTP relay both fleets reach
+outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib only). Exit codes: 0 ok, 1 refused
+(`FAIL ...`), 2 usage. Any other subcommand (`pub`, `check`) goes to `lib/fleet_relay.py`.
+
+- `init --name FLEET --endpoint URL`: writes `relay/secrets/key` (a new X25519 private key) and `relay/secrets/token`
+  (`secrets.token_urlsafe(32)`), both 0600 and created exclusively, and `relay.json` (0600) with no peers. Refuses an
+  existing relay.json, key or token file, a bad FLEET or a bad endpoint. Prints `OK relay.json written: <path>`,
+  `name=`, `pub=`, `token_sha256=` and a `next:` line; never the private key or the token.
+- `start [--wait 25] [--bound 30d] [--parent LANE]`: checks relay.json, the token file and the endpoint, then runs
+  `fleet side run --host relay --model <self fleet> --bound <bound> --log relay/agent/log [--parent LANE] -- python3
+  lib/fleet_relay_agent.py _run --wait <wait>` and records `{"id","nonce"}` of that row in `relay/agent/side.json`.
+  Prints `OK relay agent <fleet> <S#> pid=<pid> via <scheme://host[:port]/path>` and `log=<path>`. Refuses `--wait`
+  outside 0..25 and a running agent. `ls` prints `<S#> alive|dead <status>` (or `no relay agent`); `status` prints the
+  status; `stop` sends SIGTERM to the agent's process group and waits up to 10 s.
+- `_run`: holds `relay/agent/lock` (flock) for its life; reads the token once. Loop: `pump_once(cfg, client, wait)`
+  with SIGTERM/SIGINT/SIGHUP blocked except inside the long-poll, so a stop never lands between a local write and the
+  offset or cursor save. Status file `relay/agent/status`: `ok`; `stalled (N: <reason>)` from the 3rd network error or
+  timeout in a row, and at once on an HTTP error other than 401 (backoff 1 s doubling to 30 s, reset on success);
+  `auth refused` on a 401 (the agent exits 3 and stays down until restarted); `stopped` on a clean stop. A crash is
+  one `crashed: <ExceptionType>` log line, never a traceback.
+- HTTP client (`HttpRelayClient`): endpoint `https://host[:port][/path]`, plain `http` only for a loopback host; no
+  userinfo, query or fragment. Redirects are not followed (they would carry the bearer elsewhere). `User-Agent:
+  tafk-relay/<VERSION>`; client timeout = wait + 10 s. A connection error or timeout raises `Unreachable`; a non-200
+  raises `fleet_relay.RelayHTTPError(status)`. The token is only ever in the `Authorization` header: never in argv,
+  env, the log, the status, `fleet side ls` or an inbox; logs show `scheme://host[:port]/path` only.
+- `admit --admin-token-file F [--name N --pub B64 (--token-sha256 HEX | --token-file F)] [--endpoint URL]`: admits a
+  fleet (default: this one, from its key and token files) with `POST /v1/admin/fleets {name,pub,token_sha256}`; only
+  the token's SHA-256 leaves the host. Admitting a name again rotates its token. `revoke NAME --admin-token-file F
+  [--endpoint URL]`: `DELETE /v1/admin/fleets/<name>`. The admin token file follows the token-file rules (regular,
+  owned, 0600).
+- **Wire protocol v1** (both relays; JSON; `Authorization: Bearer <token>` on every route but health):
+  `GET /v1/health` -> `{"ok":true}`; `POST /v1/send <wire body>` -> `{"ok":true,"id"}` (+ `"dup":true` for an id seen
+  within the TTL), 400 malformed, 401 bad token, 403 `from` is not the token's fleet, 404 unknown recipient, 413 body
+  over 64 KiB; `GET /v1/recv?after=C&wait=S` -> `{"messages":[body + "cursor"],"cursor"}`, the token's fleet's
+  unacked messages past C, oldest first, at most 100, held open up to S (capped at 25) seconds when none;
+  `POST /v1/ack {"cursor":C}` drops this fleet's messages up to C; `GET /v1/roster` (fleet token) ->
+  `{"fleets":[{"name","pub","admitted_at"}]}`; admin: `POST /v1/admin/fleets`, `DELETE /v1/admin/fleets/<name>`.
+  A relay stores only token SHA-256s, never logs a body, and drops unacked messages after the TTL (default 7 days).
+- **Python relay** (`lib/fleet_relay_server.py --data DIR [--port 8080] [--bind 127.0.0.1] [--admin-token-file F]
+  [--ttl 604800]`; env twins `RELAY_DATA_DIR`, `PORT`, `RELAY_BIND`, `RELAY_ADMIN_TOKEN_FILE`, `RELAY_TTL_SECONDS`;
+  `RELAY_ADMIN_TOKEN` is read and removed from the environment when no file is given). SQLite at `DIR/relay.sqlite3`.
+  Prints `PORT <n>` then `READY`. Put TLS in front of it on any non-loopback host.
+- **Cloudflare relay** (`deploy/relay/cloudflare`): one Worker and one SQLite-backed Durable Object with the same
+  protocol. `run_local.sh` runs it under `wrangler dev --local` (pinned wrangler, its own config dir, any
+  `CLOUDFLARE_*` credentials unset, metrics off) and prints `READY`; `DEPLOY.md` covers deploy, admin secret,
+  `fleet relay init`/`admit`, peers, revoke and teardown.
+- **Tests**: `test/test_relay_agent.py` runs two fleets (own mktemp `FLEET_STATE`s, a recording fake `fleet` binary)
+  through real agents and the Python relay on loopback. With `FLEET_RELAY_TEST_CF_DIR=<dir with node_modules>` the
+  same cases run again against the Cloudflare relay under `wrangler dev --local`; otherwise those are skipped.
 
 ## Four desks (docs/design/four-desks.md, v0.2.0)
 

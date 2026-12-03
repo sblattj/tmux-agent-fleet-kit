@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """fleet relay: the relay agent that carries NAME@FLEET messages between fleets over an outbound-only relay (#93).
 
+  fleet relay init --name FLEET --endpoint URL      (once per fleet: key, token, relay.json; prints pub and token_sha256)
   fleet relay start [--wait 25] [--bound 30d] [--parent LANE]
   fleet relay ls | status | stop
-  fleet relay admit --admin-token-file PATH [--name FLEET --pub B64 --token-file PATH]   (relay operator, once per fleet)
+  fleet relay admit --admin-token-file PATH [--name FLEET --pub B64 --token-sha256 HEX|--token-file PATH]
+                                                     (relay operator, once per fleet)
   fleet relay revoke FLEET --admin-token-file PATH
 
 Python 3.9+ stdlib only. The relay (lib/fleet_relay_server.py) runs on some host both fleets reach over HTTPS; neither

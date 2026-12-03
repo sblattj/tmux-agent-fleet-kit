@@ -3,8 +3,9 @@
 
   python3 lib/fleet_relay_server.py --data DIR [--port 8080] [--bind 127.0.0.1] [--admin-token-file PATH] [--ttl 604800]
 
-Python 3.9+ stdlib only (sqlite3 + http.server). The same file is the relay a host deploys (deploy/relay/) and the
-relay the tests run on loopback, so CI exercises the deployed code. It runs on the relay host only: a fleet never
+Python 3.9+ stdlib only (sqlite3 + http.server). The same file is the relay a host can run (any box both fleets reach over
+HTTPS, behind a TLS proxy) and the relay the tests run on loopback; deploy/relay/cloudflare holds a Worker that speaks
+the same protocol. It runs on the relay host only: a fleet never
 runs it and never opens a listening socket; each fleet's relay agent (lib/fleet_relay_agent.py) reaches it outbound.
 
 Wire protocol v1 (all JSON; every route but /v1/health needs `Authorization: Bearer <token>`):

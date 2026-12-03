@@ -1,128 +1,101 @@
-# Deploying the relay to a personal Cloudflare account
+# The fleet relay on Cloudflare (Worker + Durable Object)
 
-The relay is one Worker (`fleet-relay`) in front of exactly one SQLite-backed
-Durable Object (`Relay`, addressed as `idFromName("relay")`). SQLite-backed
-Durable Objects are available on the Workers Free plan.
+One Worker (`fleet-relay`) in front of exactly one SQLite-backed Durable Object (`Relay`, addressed as
+`idFromName("relay")`). It speaks the same wire protocol as `lib/fleet_relay_server.py` (INTERFACES.md, Fleet-to-fleet
+relay), so `fleet relay` works with either. SQLite-backed Durable Objects are on the Workers Free plan. The relay only
+stores sealed envelopes: it can't read or forge a message, it only sees which fleet sent to which.
 
-Everything below runs from the repo root. Wrangler is pinned in `package.json`;
-always use the local copy (`npx wrangler`, which resolves `node_modules/.bin/wrangler`).
+Run everything below from this directory (`deploy/relay/cloudflare`). Wrangler is pinned in `package.json`; use the
+local copy (`npx wrangler` resolves `node_modules/.bin/wrangler`). Names like `fleet-relay.example.workers.dev`,
+`alpha` and `bravo` are placeholders.
 
-## 1. Prerequisites
+## 1. Try it locally first
 
 ```sh
-npm ci                          # installs the pinned wrangler (4.166.0)
-npx wrangler login              # opens a browser; sign in to your own account
-npx wrangler whoami             # confirm the account you will deploy to
+npm ci
+PORT=8787 RELAY_ADMIN_TOKEN=dev-admin RELAY_DATA_DIR=/tmp/relay-data ./run_local.sh
 ```
+
+`run_local.sh` runs `wrangler dev --local` on 127.0.0.1, with its own config dir and no Cloudflare account (it unsets
+any `CLOUDFLARE_*` credentials first). It prints `READY` once `GET /v1/health` answers; all state lives in
+`RELAY_DATA_DIR`. The kit's agent tests run against it with
+`FLEET_RELAY_TEST_CF_DIR=$PWD python3 -m unittest test/test_relay_agent.py` from the kit root.
 
 ## 2. Deploy
 
 ```sh
+npx wrangler login      # opens a browser; sign in to the account you mean to use
+npx wrangler whoami     # check it is that account before going on
 npx wrangler deploy --config relay/wrangler.toml
 ```
 
-Wrangler prints the URL, e.g. `https://fleet-relay.<your-subdomain>.workers.dev`.
-The first deploy applies the `v1` migration that creates the `Relay` class.
-
-Optional: change the message TTL / dedup window (seconds) in
-`relay/wrangler.toml` under `[vars] RELAY_TTL_SECONDS` before deploying
-(default `604800`, 7 days).
+Wrangler prints the URL, for example `https://fleet-relay.example.workers.dev`. The first deploy applies the `v1`
+migration that creates the `Relay` class. To change how long an unread message is kept (seconds, default `604800`,
+7 days), edit `[vars] RELAY_TTL_SECONDS` in `relay/wrangler.toml` before deploying.
 
 ## 3. Set the admin token
 
-Generate a long random token and store it as a Worker secret. Wrangler reads
-the value from stdin, so it never lands in shell history or argv:
+Wrangler reads a secret from stdin, so the token never lands in argv or shell history:
 
 ```sh
 umask 077
-python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/.fleet-relay-admin-token
-npx wrangler secret put RELAY_ADMIN_TOKEN --config relay/wrangler.toml < ~/.fleet-relay-admin-token
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > ~/.config/fleet-relay-admin.tok
+npx wrangler secret put RELAY_ADMIN_TOKEN --config relay/wrangler.toml < ~/.config/fleet-relay-admin.tok
+curl -s https://fleet-relay.example.workers.dev/v1/health    # {"ok":true}
 ```
 
-Until this secret exists every admin call answers 401.
+Until the secret exists every admin call answers 401.
 
-Check health:
+## 4. Set up each fleet
+
+On each fleet's host:
 
 ```sh
-curl -s https://fleet-relay.<your-subdomain>.workers.dev/v1/health   # {"ok":true}
+fleet relay init --name alpha --endpoint https://fleet-relay.example.workers.dev
 ```
 
-## 4. Admit each fleet
+It writes `$FLEET_STATE/relay/secrets/{key,token}` (0600) and `$FLEET_STATE/relay.json` with no peers, and prints
+`pub=` (the fleet's public key) and `token_sha256=`. Neither the private key nor the token is printed.
 
-On each fleet machine (stock Python 3.9+, nothing to install):
+Whoever holds the admin token file admits each fleet from those two values:
 
 ```sh
-export FLEET_RELAY_HOME=~/.fleet-relay
-export FLEET_RELAY_URL=https://fleet-relay.<your-subdomain>.workers.dev
-python3 client/fleet_relay.py init --name laptop        # prints name, pub, fingerprint
-umask 077
-python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$FLEET_RELAY_HOME/token"
-python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1]).read().strip().encode()).hexdigest())' "$FLEET_RELAY_HOME/token"
+fleet relay admit --admin-token-file ~/.config/fleet-relay-admin.tok \
+  --name alpha --pub '<pub>' --token-sha256 '<token_sha256>'
 ```
 
-Send the admin the fleet's `name`, `pub` and the token's SHA-256 (never the
-token itself). The admin admits it, keeping the admin token out of argv by
-putting the header in a 0600 file:
+Admitting the same name again with a new `--token-sha256` rotates its token (the old one gets 401 at once).
+
+## 5. Make the fleets peers
+
+Swap public keys over a channel you trust (compare them out loud or on a second channel), then add each peer to
+`relay.json` on both sides, with the local lanes it may reach:
+
+```json
+"peers": {"bravo": {"pub": "<bravo's pub>", "allow": ["ROUTE", "DECIDE"]}}
+```
+
+`python3 lib/fleet_relay.py check` (or `fleet relay check`) validates it. Then start the agent on each fleet:
 
 ```sh
-umask 077
-printf 'Authorization: Bearer %s\n' "$(cat ~/.fleet-relay-admin-token)" > ~/.fleet-relay-admin-header
-curl -s -H @"$HOME/.fleet-relay-admin-header" -H 'Content-Type: application/json' \
-  -X POST https://fleet-relay.<your-subdomain>.workers.dev/v1/admin/fleets \
-  -d '{"name":"laptop","pub":"<pub>","token_sha256":"<sha256>"}'
+fleet relay start          # a side run; fleet relay ls | status | stop
 ```
 
-Re-running the same call with a new `token_sha256` rotates that fleet's token
-(the old one gets 401 at once).
-
-## 5. Trust each other (client side)
-
-Exchange `name`, `pub` and `fingerprint` out of band (compare fingerprints over
-a second channel), then on every fleet, for every peer:
-
-```sh
-python3 client/fleet_relay.py admit --name workbox --pub '<pub>' --fp '<fingerprint>'
-```
-
-Then run the receiver (for example in a tmux pane):
-
-```sh
-python3 client/fleet_relay.py recv --loop
-```
-
-and send with:
-
-```sh
-python3 client/fleet_relay.py send --to workbox --lane ops --text 'hello'
-python3 client/fleet_relay.py flush      # retries anything queued while offline
-```
+`peer_send to="ROUTE@bravo"` now reaches bravo's ROUTE, and a `RELAY-ACK` line comes back when bravo delivers it.
 
 ## 6. Revoke a fleet
 
 ```sh
-curl -s -H @"$HOME/.fleet-relay-admin-header" -X DELETE \
-  https://fleet-relay.<your-subdomain>.workers.dev/v1/admin/fleets/laptop
-python3 client/fleet_relay.py revoke --name laptop     # on every other fleet
+fleet relay revoke alpha --admin-token-file ~/.config/fleet-relay-admin.tok
 ```
+
+alpha's agent stops with status `auth refused`. Remove alpha from every other fleet's `peers` too.
 
 ## 7. Tear down
 
-This deletes the Worker and its Durable Object, including all stored state:
+This deletes the Worker and its Durable Object, including every stored message:
 
 ```sh
 npx wrangler delete --config relay/wrangler.toml
-rm -f ~/.fleet-relay-admin-token ~/.fleet-relay-admin-header
-npx wrangler logout                 # optional: drop the local login
+npx wrangler logout        # optional
 ```
-
-On each fleet machine, remove the client state if you no longer need it:
-`rm -rf ~/.fleet-relay`.
-
-## Running locally instead
-
-```sh
-PORT=8787 RELAY_ADMIN_TOKEN=dev-admin RELAY_DATA_DIR=/tmp/relay-data ./run_local.sh
-```
-
-It prints `READY` once `GET /v1/health` answers; all state lives in
-`RELAY_DATA_DIR`. `tests/run_all.sh` runs the whole local test suite.
