@@ -13,9 +13,9 @@ never knows a file crossed it.
              resend needs a new one).
   receiver   on_item() takes the file-* kinds out of fleet_relay.receive(), so a chunk never enters the per-pair
              message order (a lost chunk can't hold up ordinary messages). Chunks are kept by (transfer, index) in
-             relay/incoming/<fleet>/<xfer>/; once the manifest and every chunk are there, the payload's and every
-             file's SHA-256 are checked, the files are written into <drop>/.staging/<xfer> and that dir is renamed to
-             <drop>/<fleet>/<xfer> in one step. Only then is a line appended to <drop>/index.jsonl, the receiving
+             relay/incoming/<fleet>/<xfer>/; once the manifest and every chunk are there, they are streamed into
+             <drop>/.staging/<xfer> (one chunk in memory at a time) while the payload's and every file's SHA-256 are
+             checked; a mismatch removes the staging dir, a match renames it to <drop>/<fleet>/<xfer> in one step. Only then is a line appended to <drop>/index.jsonl, the receiving
              lane gets a RELAY-FILE notice (deliver(): a parked lane reopens), and a file-ack goes back. A half
              received transfer is never in the drop dir.
   resend     tick() runs every round on both sides. The receiver asks for missing chunks (file-nack) once no chunk
@@ -49,6 +49,7 @@ if HERE not in sys.path:
 
 import fleet_mesh as mesh  # noqa: E402
 
+BLOCK = 1 << 20               # read size when copying a file into the spool
 CHUNK = 32768                 # raw bytes per chunk: sealed, a chunk body is about 58.6 KB, under the 64 KiB cap
 PUSH_PER_ROUND = 64           # chunks pushed per pump round (about 2 MiB)
 MAX_PARTIALS = 8              # transfers in flight per peer on the receiving side
@@ -57,7 +58,9 @@ XFER = re.compile(r"^[0-9a-f]{32}$")
 SHA = re.compile(r"^[0-9a-f]{64}$")
 NAME_PART = re.compile(r"^[^\x00-\x1f\x7f/\\]{1,255}$")
 DETAIL_CAP = 300
-KINDS = ("file-manifest", "file-chunk", "file-nack", "file-ack")
+KINDS = ("file-manifest", "file-chunk", "file-nack", "file-ack", "file-progress")
+PROGRESS_EVERY = 256          # the receiver reports its count every this many new chunks (8 MiB)
+NACK_LIST_MAX = 3000          # missing indexes per nack, so a nack stays far under the 64 KiB message cap
 
 
 def _env_num(name, default):
@@ -84,7 +87,12 @@ def expire_s():
 
 
 def max_bytes():
-    return int(_env_num("FLEET_RELAY_FILE_MAX", 64 * 1024 * 1024))
+    return int(_env_num("FLEET_RELAY_FILE_MAX", 4 * 1024 * 1024 * 1024))
+
+
+def window():
+    """Chunks the sender may have pushed past the receiver's last reported count (default 1024 = 32 MiB raw)."""
+    return max(1, int(_env_num("FLEET_RELAY_FILE_WINDOW", 1024)))
 
 
 def _core():
@@ -225,28 +233,42 @@ def send_file(frm, to, paths):
     if fleet not in cfg["peers"]:
         raise ValueError("refused: unknown fleet %r (relay.json peers: %s)" % (fleet, ", ".join(cfg["peers"]) or "none"))
     files = collect(paths)
-    parts, entries = [], []
-    for name, full in files:
-        with open(full, "rb") as f:
-            data = f.read()
-        parts.append(data)
-        entries.append({"name": name, "size": len(data), "sha256": _sha(data)})
-    payload = b"".join(parts)
-    manifest = {"files": entries, "size": len(payload), "sha256": _sha(payload), "chunk": CHUNK,
-                "chunks": max(1, -(-len(payload) // CHUNK))}
-    check_manifest(manifest)
+    want = sum(os.path.getsize(full) for _, full in files)
+    if want > max_bytes():
+        raise ValueError("transfer of %d bytes is over this fleet's cap of %d bytes" % (want, max_bytes()))
     xfer = secrets.token_hex(16)
-    now = time.time()
-    meta = {"xfer": xfer, "to": fleet, "to_lane": lane, "from_lane": frm, "manifest": manifest, "state": "sending",
-            "manifest_sent": False, "pending": list(range(manifest["chunks"])), "rounds": 0, "created": now,
-            "last": now, "wires": []}
     tmp = sending_dir(".new-%s" % xfer)
     os.makedirs(tmp, mode=0o700)
-    _write_bytes(os.path.join(tmp, "payload"), payload)
-    _write_json(os.path.join(tmp, "meta.json"), meta)
-    os.rename(tmp, sending_dir(xfer))
+    try:
+        # Copy into the spool a block at a time, hashing as we go: memory stays flat whatever the size.
+        entries, whole, size = [], hashlib.sha256(), 0
+        with open(os.path.join(tmp, "payload"), "wb") as out:
+            for name, full in files:
+                h, n = hashlib.sha256(), 0
+                with open(full, "rb") as f:
+                    for block in iter(lambda: f.read(BLOCK), b""):
+                        out.write(block)
+                        h.update(block)
+                        whole.update(block)
+                        n += len(block)
+                entries.append({"name": name, "size": n, "sha256": h.hexdigest()})
+                size += n
+            out.flush()
+            os.fsync(out.fileno())
+        manifest = {"files": entries, "size": size, "sha256": whole.hexdigest(), "chunk": CHUNK,
+                    "chunks": max(1, -(-size // CHUNK)), "report": max(16, min(PROGRESS_EVERY, window() // 4))}
+        check_manifest(manifest)
+        now = time.time()
+        meta = {"xfer": xfer, "to": fleet, "to_lane": lane, "from_lane": frm, "manifest": manifest,
+                "state": "sending", "manifest_sent": False, "next": 0, "pending": [], "got": 0, "rounds": 0,
+                "created": now, "last": now, "wires": []}
+        _write_json(os.path.join(tmp, "meta.json"), meta)
+        os.rename(tmp, sending_dir(xfer))
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     mesh.log("relay: queued file transfer %s %s -> %s@%s: %d files, %d bytes, %d chunks" % (
-        xfer, frm, lane, fleet, len(entries), len(payload), manifest["chunks"]))
+        xfer, frm, lane, fleet, len(entries), size, manifest["chunks"]))
     return meta
 
 
@@ -267,11 +289,21 @@ def transfer_state(xfer):
     return _meta(xfer)
 
 
+def _sendable(meta):
+    """The next chunk index this transfer may push now, or None: resends first, then fresh chunks inside the window."""
+    if meta["pending"]:
+        return meta["pending"][0]
+    if meta["next"] < meta["manifest"]["chunks"] and meta["next"] - meta["got"] < window():
+        return meta["next"]
+    return None
+
+
 def pending():
-    """True when a transfer still has something to push this round (so the agent should not long-poll)."""
+    """True when a transfer has something to push right now (so the agent should not long-poll). A transfer whose
+    window is full waits for the receiver's progress, which a long poll brings, so it does not count."""
     for x in _sending():
         m = _meta(x)
-        if m and m.get("state") == "sending":
+        if m and m.get("state") == "sending" and (not m["manifest_sent"] or _sendable(m) is not None):
             return True
     return False
 
@@ -282,10 +314,12 @@ def _seal(cfg, key, fleet, inner):
     return item["id"], core.seal(cfg, item, key)
 
 
-def _chunk_inner(meta, i, payload):
+def _chunk_inner(meta, i, f):
+    """Chunk i read from the open spool file f (a seek and one read: never the whole payload in memory)."""
     c = meta["manifest"]["chunk"]
+    f.seek(i * c)
     return {"kind": "file-chunk", "xfer": meta["xfer"], "i": i, "n": meta["manifest"]["chunks"],
-            "data": base64.b64encode(payload[i * c:(i + 1) * c]).decode("ascii")}
+            "data": base64.b64encode(f.read(c)).decode("ascii")}
 
 
 def _finish_sender(meta, status, detail):
@@ -338,23 +372,23 @@ def push(cfg, client, key):
                     _write_json(sending_dir(x, "meta.json"), meta)
                     budget -= 1
                     pushed += 1
-                if meta["pending"]:
+                i = _sendable(meta)
+                if i is not None and budget > 0:
                     with open(sending_dir(x, "payload"), "rb") as f:
-                        payload = f.read()
-                    while meta["pending"] and budget > 0:
-                        i = meta["pending"][0]
-                        _, body = _seal(cfg, key, meta["to"], _chunk_inner(meta, i, payload))
-                        client.send(body)
-                        meta["pending"].pop(0)
-                        meta["last"] = time.time()
-                        budget -= 1
-                        pushed += 1
-                    if not meta["pending"]:
-                        meta["state"] = "sent"
-                    _write_json(sending_dir(x, "meta.json"), meta)
-                elif meta["state"] == "sending":
+                        while i is not None and budget > 0:
+                            _, body = _seal(cfg, key, meta["to"], _chunk_inner(meta, i, f))
+                            client.send(body)
+                            if meta["pending"] and meta["pending"][0] == i:
+                                meta["pending"].pop(0)
+                            else:
+                                meta["next"] = i + 1
+                            meta["last"] = time.time()
+                            budget -= 1
+                            pushed += 1
+                            i = _sendable(meta)
+                if not meta["pending"] and meta["next"] >= meta["manifest"]["chunks"]:
                     meta["state"] = "sent"
-                    _write_json(sending_dir(x, "meta.json"), meta)
+                _write_json(sending_dir(x, "meta.json"), meta)
             except core.RelayHTTPError as e:
                 _write_json(sending_dir(x, "meta.json"), meta)
                 if e.status in (400, 401, 403, 404, 413):
@@ -379,7 +413,8 @@ def _sender_tick():
                 if now - meta.get("finished", now) > expire_s():
                     shutil.rmtree(sending_dir(x), ignore_errors=True)
                 continue
-            if meta.get("state") != "sent" or now - meta.get("last", now) < retry_s():
+            stuck = meta.get("state") == "sending" and meta["manifest_sent"] and _sendable(meta) is None
+            if not (meta.get("state") == "sent" or stuck) or now - meta.get("last", now) < retry_s():
                 continue
             if meta["rounds"] >= max_rounds():
                 _finish_sender(meta, "failed", "no answer from fleet %s after %d resend rounds" % (
@@ -406,7 +441,9 @@ def on_nack(cfg, fleet, inner):
             return "dup", "transfer already %s" % meta["state"]
         n = meta["manifest"]["chunks"]
         missing = inner.get("missing") if isinstance(inner.get("missing"), list) else []
-        missing = sorted({i for i in missing if type(i) is int and 0 <= i < n})
+        missing = sorted({i for i in missing if type(i) is int and 0 <= i < min(n, meta["next"])})
+        if type(inner.get("got")) is int:
+            meta["got"] = max(meta["got"], min(inner["got"], n))
         if meta["rounds"] >= max_rounds():
             _finish_sender(meta, "failed", "fleet %s still misses %d chunks after %d resend rounds" % (
                 fleet, len(missing), meta["rounds"]))
@@ -421,6 +458,24 @@ def on_nack(cfg, fleet, inner):
     mesh.log("relay: file transfer %s: %s asks for %d chunks again (round %d)" % (x, fleet, len(missing),
                                                                                  meta["rounds"]))
     return "resend", "%d chunks" % len(missing)
+
+
+def on_progress(cfg, fleet, inner):
+    """file-progress {xfer, got}: the receiver holds `got` distinct chunks. Opens the window; never a resend round."""
+    core = _core()
+    x, got = inner.get("xfer"), inner.get("got")
+    if not isinstance(x, str) or not XFER.match(x) or type(got) is not int:
+        return "dropped", "malformed progress"
+    with core._Lock("files-out"):
+        meta = _meta(x)
+        if not meta or meta.get("to") != fleet:
+            return "dropped", "progress for a transfer this fleet did not send there"
+        if meta.get("state") in ("delivered", "failed"):
+            return "dup", "transfer already %s" % meta["state"]
+        meta["got"] = max(meta["got"], min(got, meta["manifest"]["chunks"]))
+        meta["last"] = time.time()
+        _write_json(sending_dir(x, "meta.json"), meta)
+    return "progress", "%d chunks held" % meta["got"]
 
 
 def on_file_ack(cfg, fleet, inner):
@@ -489,12 +544,33 @@ def _have(fleet, x):
         return set()
 
 
+def _report_every(manifest):
+    """How often to send file-progress: the sender's ask (a quarter of its window), kept within 16..PROGRESS_EVERY."""
+    r = manifest.get("report")
+    return max(16, min(PROGRESS_EVERY, r)) if type(r) is int else PROGRESS_EVERY
+
+
+def _missing(fleet, x, upto):
+    have = _have(fleet, x)
+    return [i for i in range(upto) if i not in have][:NACK_LIST_MAX], len(have)
+
+
 def _refuse(cfg, fleet, x, detail):
     shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
     _record_done(fleet, x, "refused", detail)
     _ack_file(cfg, fleet, x, "refused", detail)
     mesh.log("relay: refused file transfer %s from %s: %s" % (x, fleet, detail))
     return "refused", detail
+
+
+def _read_chunk(fleet, x, i):
+    """Read chunk i and remove it: the staged files grow as the chunks go, so a transfer needs its size on disk once.
+    A mismatch or a crash part way loses nothing that matters: the sender keeps its spool until the file-ack."""
+    path = incoming_dir(fleet, x, "c", str(i))
+    with open(path, "rb") as f:
+        data = f.read()
+    os.unlink(path)
+    return data
 
 
 def _complete(cfg, fleet, x):
@@ -504,29 +580,49 @@ def _complete(cfg, fleet, x):
         return None
     m = rec["manifest"]
     have = _have(fleet, x)
-    missing = [i for i in range(m["chunks"]) if i not in have]
-    if missing:
+    if any(i not in have for i in range(m["chunks"])):
+        if rec.get("got") != len(have):
+            rec["got"] = len(have)
+            _write_json(incoming_dir(fleet, x, "meta.json"), rec)
         return None
-    parts = []
-    for i in range(m["chunks"]):
-        with open(incoming_dir(fleet, x, "c", str(i)), "rb") as f:
-            parts.append(f.read())
-    payload = b"".join(parts)
-    if len(payload) != m["size"] or _sha(payload) != m["sha256"]:
-        return _refuse(cfg, fleet, x, "payload hash or size does not match the manifest")
-    pos, files = 0, []
-    for f in m["files"]:
-        data = payload[pos:pos + f["size"]]
-        pos += f["size"]
-        if _sha(data) != f["sha256"]:
-            return _refuse(cfg, fleet, x, "file %s hash does not match the manifest" % f["name"])
-        files.append((f["name"], data))
     root = drop_dir(cfg)
     stage = os.path.join(root, ".staging", x)
     final = os.path.join(root, fleet, x)
     shutil.rmtree(stage, ignore_errors=True)
-    for name, data in files:
-        _write_bytes(os.path.join(stage, *name.split("/")), data)
+    # Stream the chunks into the staged files, one chunk in memory at a time, hashing each file and the whole.
+    # The staging dir is outside <drop>/<fleet>/, so a mismatch found here never shows a lane anything.
+    whole, size, bad = hashlib.sha256(), 0, None
+    chunks = (_read_chunk(fleet, x, i) for i in range(m["chunks"]))
+    buf = b""
+    for f in m["files"]:
+        path = os.path.join(stage, *f["name"].split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        h, need = hashlib.sha256(), f["size"]
+        with open(path, "wb") as out:
+            while need:
+                if not buf:
+                    buf = next(chunks, b"")
+                    if not buf:
+                        break
+                take, buf = buf[:need], buf[need:]
+                out.write(take)
+                h.update(take)
+                whole.update(take)
+                size += len(take)
+                need -= len(take)
+            out.flush()
+            os.fsync(out.fileno())
+        if need or h.hexdigest() != f["sha256"]:
+            bad = bad or "file %s hash does not match the manifest" % f["name"]
+    for rest in [buf] + list(chunks):
+        whole.update(rest)
+        size += len(rest)
+    if size != m["size"] or whole.hexdigest() != m["sha256"]:
+        bad = "payload hash or size does not match the manifest"
+    if bad:
+        shutil.rmtree(stage, ignore_errors=True)
+        return _refuse(cfg, fleet, x, bad)
+    files = m["files"]
     info = {"xfer": x, "from": fleet, "from_lane": rec["from_lane"], "to_lane": rec["to_lane"],
             "files": m["files"], "size": m["size"], "sha256": m["sha256"], "at": mesh.now()}
     _write_json(os.path.join(stage, ".relay-manifest.json"), info)
@@ -577,23 +673,24 @@ def _on_manifest(cfg, fleet, inner):
             return _refuse(cfg, fleet, x, "fleet %s already has %d transfers from %s in flight" % (
                 cfg["self"]["name"], len(others), fleet))
         now = time.time()
-        rec = {"xfer": x, "from_lane": from_lane, "to_lane": lane, "manifest": inner["manifest"],
-               "progress": now, "nacked": 0}
-        _write_json(path, rec)
         have = _have(fleet, x)
-        for i in [i for i in have if i >= rec["manifest"]["chunks"]]:
+        for i in [i for i in have if i >= inner["manifest"]["chunks"]]:
             os.unlink(incoming_dir(fleet, x, "c", str(i)))
+            have.discard(i)
+        rec = {"xfer": x, "from_lane": from_lane, "to_lane": lane, "manifest": inner["manifest"],
+               "progress": now, "nacked": 0, "got": len(have), "top": max(have) + 1 if have else 0}
+        _write_json(path, rec)
     else:
         # the sender went quiet and sent the manifest again: tell it what is missing right away
-        have = _have(fleet, x)
-        missing = [i for i in range(rec["manifest"]["chunks"]) if i not in have]
+        missing, got = _missing(fleet, x, rec["manifest"]["chunks"])
+        rec["got"] = got
         if missing:
             rec["nacked"] = time.time()
             _write_json(path, rec)
-            _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": missing})
-    got = _complete(cfg, fleet, x)
-    if got:
-        return got
+            _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": missing, "got": got})
+    done = _complete(cfg, fleet, x) if rec["got"] >= rec["manifest"]["chunks"] else None
+    if done:
+        return done
     return "partial", "manifest for %d chunks" % rec["manifest"]["chunks"]
 
 
@@ -624,10 +721,15 @@ def _on_chunk(cfg, fleet, inner):
     _write_bytes(path, raw)
     if rec is not None:
         rec["progress"] = time.time()
+        rec["got"] = rec.get("got", 0) + 1
+        rec["top"] = max(rec.get("top", 0), i + 1)
         _write_json(incoming_dir(fleet, x, "meta.json"), rec)
-        got = _complete(cfg, fleet, x)
-        if got:
-            return got
+        if rec["got"] >= n:
+            done = _complete(cfg, fleet, x)
+            if done:
+                return done
+        elif rec["got"] % _report_every(rec["manifest"]) == 0:
+            _queue(cfg, fleet, {"kind": "file-progress", "xfer": x, "got": rec["got"]})
     else:
         os.utime(incoming_dir(fleet, x), None)
     return "partial", "chunk %d of %d" % (i + 1, n)
@@ -641,6 +743,8 @@ def on_item(cfg, fleet, wid, inner):
         return on_nack(cfg, fleet, inner)
     if kind == "file-ack":
         return on_file_ack(cfg, fleet, inner)
+    if kind == "file-progress":
+        return on_progress(cfg, fleet, inner)
     x = inner.get("xfer")
     if not isinstance(x, str) or not XFER.match(x):
         return "dropped", "malformed transfer id"
@@ -679,15 +783,20 @@ def _receiver_tick(cfg):
                     continue
                 if quiet < nack_s():
                     continue
-                have = _have(fleet, x)
-                missing = [i for i in range(rec["manifest"]["chunks"]) if i not in have]
-                if not missing:
+                n = rec["manifest"]["chunks"]
+                missing, got = _missing(fleet, x, rec.get("top", n))
+                rec["got"] = got
+                if got >= n:
                     _complete(cfg, fleet, x)
                     continue
                 rec["nacked"] = now
                 _write_json(path, rec)
-                _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": missing})
-                mesh.log("relay: file transfer %s from %s: asked for %d missing chunks" % (x, fleet, len(missing)))
+                if missing:
+                    _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": missing, "got": got})
+                    mesh.log("relay: file transfer %s from %s: asked for %d missing chunks" % (
+                        x, fleet, len(missing)))
+                else:  # nothing lost below what came: the sender may be waiting on a report that went missing
+                    _queue(cfg, fleet, {"kind": "file-progress", "xfer": x, "got": got})
 
 
 def tick(cfg):

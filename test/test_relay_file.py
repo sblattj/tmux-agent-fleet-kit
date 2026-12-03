@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import tracemalloc
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -223,6 +224,135 @@ class TestDroppedChunk(FileBase):
         self.assertEqual(len(acks), 1)
         self.assertIn("failed", acks[0])
         self.assertFalse(os.path.exists(os.path.join(self.drop_root(), "alpha", meta["xfer"])))
+
+
+class TestStreaming(FileBase):
+    """Memory stays flat whatever the size: the sender copies into its spool and reads chunks a block at a time, and
+    the receiver streams chunks into the staged files while it hashes (the whole transfer is never in memory)."""
+
+    SIZE = 16 * MIB
+
+    def big(self):
+        p = os.path.join(self.src, "big.bin")
+        block = hashlib.sha256(b"seed").digest() * (MIB // 32)
+        with open(p, "wb") as f:
+            for _ in range(self.SIZE // MIB):
+                f.write(block)
+        return p
+
+    def peak(self, fn):
+        tracemalloc.start()
+        try:
+            out = fn()
+            return out, tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    def test_sender_spools_without_holding_the_file(self):
+        p = self.big()
+        meta, peak = self.peak(lambda: self.send_file([p]))
+        self.assertEqual(meta["manifest"]["size"], self.SIZE)
+        self.assertLess(peak, 4 * MIB, "send_file peaked at %d bytes for a %d byte file" % (peak, self.SIZE))
+
+    def test_receiver_completes_without_holding_the_transfer(self):
+        p = self.big()
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "3600"
+        meta = self.send_file([p])
+        x, n = meta["xfer"], meta["manifest"]["chunks"]
+        self.relay.drop = {n + 1}  # the last chunk is lost, so every other one is stored first
+        for _ in range(n // rfile.PUSH_PER_ROUND + 2):
+            self.pump(self.a)
+            self.pump(self.b)
+        self.assertEqual(len(os.listdir(os.path.join(self.b.state, "relay", "incoming", "alpha", x, "c"))), n - 1)
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "0"
+        self.pump(self.b)  # the nack
+        self.pump(self.a)  # the resend
+        _, peak = self.peak(lambda: self.pump(self.b))  # the last chunk lands and the transfer completes
+        self.assertTrue(os.path.isdir(os.path.join(self.drop_root(), "alpha", x)))
+        self.assertEqual(os.path.getsize(os.path.join(self.drop_root(), "alpha", x, "big.bin")), self.SIZE)
+        self.assertLess(peak, 4 * MIB, "completion peaked at %d bytes for a %d byte transfer" % (peak, self.SIZE))
+
+    def test_corrupt_stored_chunk_is_refused_and_staging_cleaned(self):
+        make_tree(self.src)
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "3600"
+        meta = self.send_file([os.path.join(self.src, "call-0001")])
+        x = meta["xfer"]
+        self.relay.drop = {7}
+        for _ in range(4):
+            self.pump(self.a)
+            self.pump(self.b)
+        c3 = os.path.join(self.b.state, "relay", "incoming", "alpha", x, "c", "3")
+        with open(c3, "r+b") as f:  # same length, different bytes: only the hashes can catch it
+            data = f.read()
+            f.seek(0)
+            f.write(bytes(b ^ 0xFF for b in data))
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "0"
+        st = self.run_rounds(x)
+        self.assertEqual(st["state"], "failed", st)
+        self.assertIn("hash", st["detail"])
+        self.assertFalse(os.path.exists(os.path.join(self.drop_root(), "alpha", x)))
+        self.assertFalse(os.path.exists(os.path.join(self.drop_root(), ".staging", x)))
+        self.assertEqual([t for t in self.texts(self.b, "cx") if t.startswith("RELAY-FILE ")], [])
+
+
+class TestWindow(FileBase):
+    """Q491a: the sender keeps at most FLEET_RELAY_FILE_WINDOW chunks past the receiver's last report, so the relay
+    never holds much of a big transfer, and a lost report only slows it down (never a resend round)."""
+
+    def four_mib(self):
+        p = os.path.join(self.src, "four.bin")
+        with open(p, "wb") as f:
+            f.write(hashlib.sha256(b"w").digest() * (4 * MIB // 32))
+        return p
+
+    def queued(self, fleet="bravo"):
+        return len(self.relay.queues.get(fleet, []))
+
+    def test_relay_never_holds_more_than_the_window(self):
+        os.environ["FLEET_RELAY_FILE_WINDOW"] = "32"
+        self.addCleanup(os.environ.pop, "FLEET_RELAY_FILE_WINDOW", None)
+        meta = self.send_file([self.four_mib()])
+        x = meta["xfer"]
+        self.assertEqual(meta["manifest"]["chunks"], 128)
+        self.assertEqual(meta["manifest"]["report"], 16)
+        most = 0
+        for _ in range(60):
+            self.pump(self.a)
+            most = max(most, self.queued())
+            self.pump(self.b)
+            if (self.state(x) or {}).get("state") in ("delivered", "failed"):
+                break
+        st = self.state(x)
+        self.assertEqual(st["state"], "delivered", st)
+        self.assertEqual(st["rounds"], 0)
+        self.assertLessEqual(most, 32 + 1, "relay held %d items for bravo" % most)  # + the manifest
+
+    def test_without_a_small_window_one_round_pushes_more(self):  # control: the bound above is the window's doing
+        meta = self.send_file([self.four_mib()])
+        self.pump(self.a)
+        self.assertGreater(self.queued(), 33)
+        self.assertEqual(self.run_rounds(meta["xfer"])["state"], "delivered")
+
+    def test_lost_progress_is_reported_again_and_never_a_round(self):
+        os.environ["FLEET_RELAY_FILE_WINDOW"] = "32"
+        self.addCleanup(os.environ.pop, "FLEET_RELAY_FILE_WINDOW", None)
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "3600"
+        meta = self.send_file([self.four_mib()])
+        x = meta["xfer"]
+        self.pump(self.a)  # manifest + 32 chunks: the window is full
+        self.pump(self.b)  # stores them, reports progress twice (every 16)
+        self.relay.queues["alpha"] = []  # both reports lost on the way
+        self.pump(self.a)
+        self.assertEqual(self.queued(), 0, "the sender pushed past its window with no report")
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "0"
+        st = self.run_rounds(x)
+        self.assertEqual(st["state"], "delivered", st)
+        self.assertEqual(st["rounds"], 0)
+
+    def test_default_cap_is_4_gib(self):
+        os.environ.pop("FLEET_RELAY_FILE_MAX", None)
+        self.assertEqual(rfile.max_bytes(), 4 * 1024 * MIB)
+        self.assertEqual(rfile.window(), 1024)
 
 
 class TestRefusals(FileBase):

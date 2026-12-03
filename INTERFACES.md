@@ -1838,13 +1838,17 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
 - **File transfers** (`lib/fleet_relay_file.py`, issue #335): `send_file(from_lane, "LANE@FLEET", paths)` joins the
   files (a directory keeps its own name as the prefix; symlinks refused) into one payload and spools it under
   `relay/sending/<xfer>` (built under a temp name, then renamed in). Manifest: `{"files":[{"name","size","sha256"}],
-  "size","sha256","chunk":32768,"chunks"}`; a name is relative, `/`-separated, no empty, `.`, `..` or dot-leading
-  part, no control character, and no two names may collide case-insensitively or as file and dir. Four kinds ride in
+  "size","sha256","chunk":32768,"chunks","report"}`; a name is relative, `/`-separated, no empty, `.`, `..` or dot-leading
+  part, no control character, and no two names may collide case-insensitively or as file and dir. Five kinds ride in
   sealed items next to `msg` and `ack`, but never take a seq or a `seen` row: `file-manifest {xfer, to_lane,
-  from_lane, manifest}`, `file-chunk {xfer, i, n, data(base64)}`, `file-nack {xfer, missing[], manifest?}` and
-  `file-ack {xfer, status: delivered|failed, detail}`. Chunks are sealed at push time, 64 per pump round, each with a
-  fresh wire id (the relays dedup by id); `pump_once` long-polls with `wait=0` while chunks are pending. Receiver:
-  the peer must allow `to_lane` and not set `"files": false`; size within `FLEET_RELAY_FILE_MAX` (64 MiB); at most 8
+  from_lane, manifest}`, `file-chunk {xfer, i, n, data(base64)}`, `file-nack {xfer, missing[], got?, manifest?}`,
+  `file-progress {xfer, got}` and `file-ack {xfer, status: delivered|failed, detail}`. Chunks are sealed at push time, 64 per pump round, each with a
+  fresh wire id (the relays dedup by id); `pump_once` long-polls with `wait=0` while chunks are pending. Window: the
+  sender pushes fresh chunks only while `next - got < FLEET_RELAY_FILE_WINDOW` (1024), `got` being the receiver's
+  last `file-progress` (sent every manifest `report` chunks, 16..256) or nack count; a full window with no report
+  counts as quiet for the retry timer, and a quiet receiver with nothing missing below its highest index re-sends
+  `file-progress` instead of a nack. A nack lists at most 3000 indexes, all below the highest index seen. Receiver:
+  the peer must allow `to_lane` and not set `"files": false`; size within `FLEET_RELAY_FILE_MAX` (4 GiB); at most 8
   partials per peer. Once every chunk is in and the payload's and each file's SHA-256 match, files are written to
   `<drop>/.staging/<xfer>` and renamed to `<drop>/<fleet>/<xfer>` (`<drop>` = relay.json `self.files_dir`, else
   `$FLEET_RELAY_DROP`, else `relay/files`), then `index.jsonl` gets `{"xfer","from","from_lane","to_lane","files",
