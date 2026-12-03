@@ -165,8 +165,8 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   with `tmux new-session -d -s <session>` if `has-session` fails. Nothing else: no terminal-emulator calls.
 - Any other new-window or split-window failure (e.g. `fork failed: Device not configured` when the machine's pty pool
   runs dry under load) is retried with backoff (0.2, 0.5, 1, then 2 s) for `FLEET_PANE_RETRY` seconds (default 30).
-  The Python twin (`tmux_new_pane` in lib/fleet_mesh.py) multiplies each step by `FLEET_PANE_RETRY_BACKOFF_SCALE`
-  (default 1; tests set it small). If it still fails, `FAIL tmux new-window failed (index N): <tmux's error>` (or `split-window`) carries tmux's own
+  Both the shell helper and the Python twin (`tmux_new_pane` in lib/fleet_mesh.py) multiply each step by
+  `FLEET_PANE_RETRY_BACKOFF_SCALE` (default 1; tests set it small). If it still fails, `FAIL tmux new-window failed (index N): <tmux's error>` (or `split-window`) carries tmux's own
   text (#190).
 - Every pane the kit opens goes through the same bound (#225): shell callers source `lib/fleet_tmux_pane.sh`
   (`tm_new_pane`: bin/fleet, bin/fleet-desks, bin/fleet-desks-restart), Python callers use `fleet_mesh.tmux_new_pane`
@@ -1266,7 +1266,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
     a review session can link one it did not open: these rows say "linked".
 - `fleet park NAME [--no-compact] [--force]`: refuses a lane that owns a pr-loop whose PR waits on us unless `--force`
   (`fleet pr-loop lane-state`). It first types `/compact` (guarded: only into an empty, quiet prompt, else it
-  refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s) for the CLI's
+  refuses with `FAIL can't type /compact into NAME (busy <why>)`) and waits <= FLEET_COMPACT_WAIT (600 s, read every FLEET_COMPACT_POLL, 1 s) for the CLI's
   finished-compaction record (claude `compact_boundary`, codex `compacted`, opencode completed `summary` message, kiro `tombstone` line with `kind` `summarization` in messages.jsonl, agy a
   `SYSTEM` `CHECKPOINT` row starting `# Resuming from a compaction` in transcript_full.jsonl, PROVEN written by `/compact` on 1.5.13),
   refusing to park when it never appears or the transcript is unreadable; roster gets `compactedAt`. Then it stops the CLI cleanly (claude/codex: send `C-c` twice then wait <= 20 s for the pid to exit,

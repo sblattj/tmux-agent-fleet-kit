@@ -272,7 +272,7 @@ EOF
 chmod +x "$T/shim/tmux"
 echo 7 > "$T/ptyfail"  # more than the old 5 back-to-back tries
 # issue #290: a fixed 0.1 s retry step instead of the 0.2/0.5/1/2 s backoff; the burst is counted, not timed
-out8=$(FLEET_PANE_RETRY_STEP=0.1 PATH="$T/shim:$PATH" "$FLEET" launch --no-proof --dir "$W" BURST prompt "$T/prompt.txt" 2>&1); rc=$?
+out8=$(FLEET_PANE_RETRY_BACKOFF_SCALE=0.1 PATH="$T/shim:$PATH" "$FLEET" launch --no-proof --dir "$W" BURST prompt "$T/prompt.txt" 2>&1); rc=$?
 t "#190 launch rides out a burst of 7 pty fork failures" test $rc -eq 0 || printf '    %s\n' "$out8"
 eq "#190 the shim's burst was used up" 0 "$(cat "$T/ptyfail")"
 waitargv BURST
