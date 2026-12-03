@@ -43,6 +43,14 @@ REJECT_IDS = ("reject_once", "reject", "deny")
 # CLIs whose ACP adapter asks even with full danger on (claude: the SDK always adds --permission-prompt-tool=stdio)
 EXPECTS_REQUESTS = ("claude",)
 DEFAULT_TIMEOUT = 30.0
+# the row flags fleet tick reports and the ACP env check (lib/fleet_acp_check.py, issue #299) counts as unexpected
+FLAGS = ("downgrade", "timedOut", "noOption")
+# Issue #299: the canary the host decides at start (status permCanary). The unguarded dangerous rm is the request claude
+# raises live under ACP (its ${D:?} form never asks, tafk-acp-296's live run): a lane whose policy does not approve it
+# has lost the rm waiver its tmux twin has. Decided only, never sent to the agent or run.
+CANARY = {"sessionId": None, "toolCall": {"toolCallId": "fleet-canary", "title": "rm -rf ${D}/*", "kind": "execute",
+                                          "rawInput": {"command": "rm -rf ${D}/*"}},
+          "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]}
 
 
 def now():
@@ -112,6 +120,23 @@ def decide(cfg, params):
             continue  # a bad pattern never opens a door: it just does not match
     v, rule = role_rule(cfg.get("role"), text)
     return {"verdict": v, "rule": rule}
+
+
+def canary(cfg):
+    """Issue #299: decide() on CANARY for this config, plus the option the answer would pick. Never raises: a broken
+    policy is a reject, so the env check fails closed."""
+    try:
+        d = dict(decide(cfg, CANARY))
+    except Exception as e:  # noqa: BLE001
+        d = {"verdict": "reject", "rule": "error: %s" % e}
+    o = pick_option(CANARY["options"], d["verdict"])
+    d["pick"] = o.get("kind") if o else None
+    return d
+
+
+def flagged(row):
+    """The FLAGS set on a perm row (empty: an expected, answered request)."""
+    return [k for k in FLAGS if row.get(k)]
 
 
 def expected(cfg):
@@ -186,7 +211,7 @@ def tick_lines(state=None, window=None):
     out = []
     for p in sorted(glob.glob(os.path.join(state or state_dir(), "acp", "*.perm.jsonl"))):
         name = os.path.basename(p)[:-len(".perm.jsonl")]
-        n = {"downgrade": 0, "timedOut": 0, "noOption": 0}
+        n = dict.fromkeys(FLAGS, 0)
         last = None
         try:
             with open(p) as f:
@@ -197,11 +222,9 @@ def tick_lines(state=None, window=None):
                         continue
                     if (r.get("t") or 0) < cut:
                         continue
-                    hit = False
-                    for k in n:
-                        if r.get(k):
-                            n[k] += 1
-                            hit = True
+                    hit = flagged(r)
+                    for k in hit:
+                        n[k] += 1
                     if hit:
                         last = r
         except OSError:

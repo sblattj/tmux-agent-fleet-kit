@@ -448,25 +448,7 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
       disallowedTools:($deny|split(",")|map(select(.!=""))), env:$env}}}'
 }
 
-proof_claude_acp() { # name: issue #296, the ACP twin of env_check. Under ACP the SDK always adds
-  # --permission-prompt-tool=stdio, which turns CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS off (PROVEN, #301), so
-  # that env var proves nothing here and is not looked at. A claude ACP lane is as dangerous as its tmux twin only when:
-  # the host answers, the agent itself reports bypassPermissions (observedMode, never the config echo), set_mode raised no
-  # error, AskUserQuestion is disallowed, and the role policy (#292) approves the dangerous-rm request claude raises.
-  local name=$1 adir=$STATE/acp miss= st cf v
-  st=$adir/$name.status.json cf=$adir/$name.config.json
-  FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$name" >/dev/null 2>&1 || miss="$miss host-dead"
-  v=$(jq -r '.observedMode // "none"' "$st" 2>/dev/null)
-  [ "$v" = bypassPermissions ] || miss="$miss mode=$v"
-  jq -e '[.configErrors[]? | select(type == "object" and has("mode"))] | length == 0' "$st" >/dev/null 2>&1 || miss="$miss set_mode-error"
-  jq -e '.meta.claudeCode.options.disallowedTools | index("AskUserQuestion")' "$cf" >/dev/null 2>&1 || miss="$miss AskUserQuestion-allowed"
-  v=$(python3 "$ROOT/lib/fleet_acp_perm.py" decide "$(jq -c '{cfg: ., params: {toolCall: {title: "rm -rf ${D:?}/*", kind: "execute",
-      rawInput: {command: "rm -rf ${D:?}/*"}}, options: [{optionId: "allow", kind: "allow_once"}, {optionId: "reject", kind: "reject_once"}]}}' "$cf" 2>/dev/null)" 2>/dev/null \
-      | jq -r '.verdict // "none"' 2>/dev/null)
-  [ "$v" = allow ] || miss="$miss perm-policy=${v:-none}"
-  [ -z "$miss" ] || die "ACP danger proof failed for $name:$miss (see $adir/$name.status.json and $name.host.log); stop the lane and fix"
-  flog "$name acp danger proof ok (observedMode bypassPermissions, policy approves)"
-}
+proof_claude_acp() { proof_acp "$1"; }  # issue #296's claude entry point; the check itself is #299's (lib/fleet_acp_check.py)
 
 acp_start() { # write the script and config, start the host detached (no pane), wait for its session, write the roster
   local adir=$STATE/acp st= hpid wpid
@@ -499,9 +481,6 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     --argjson env "$envj" --arg ctag "$costtag" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
     '{name:$name,cli:$cli,mode:$mode,pane:null,transport:"acp",sessionId:$sid,script:$script,at:$at,env:$env,
       mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end)' > "$ldir/$name.launch.json"
-  # ACP proofs (goal armed, session on disk) are issue #299's; the host's ready state is this launch's proof, plus
-  # for claude the danger proof below (#296)
-  if [ "$cli" = claude ] && [ "$noproof" = 0 ]; then proof_claude_acp "$name"; fi
   # issue #293: an opencode goal lane's goal plugin puts ▶ on the session title, read over the same HTTP port as the
   # tmux proof and fleet-lifecycle's opencode_goal, so goal=active is observed, not assumed
   local gstate=n/a
@@ -513,7 +492,19 @@ acp_start() { # write the script and config, start the host detached (no pane), 
       gstate=active
     fi
   fi
+  # issue #299: the ACP env check is this launch's proof, on a fresh start and a reopen: the live host, its policy, the
+  # mode the agent reports, no unexpected permission requests (lib/fleet_acp_check.py). Never the tmux env_check: its
+  # SKIPVAR test is a false green under ACP. The session id it reports is the claude and kiro proof (no pane, no dialogs).
+  [ "$noproof" = 1 ] || proof_acp "$name"
   printf 'OK %s cli=%s mode=%s pane=none transport=acp session=%s goal=%s\n' "$name" "$cli" "$mode" "${sid:-pending}" "$gstate"
+}
+
+proof_acp() { # name: issue #299, the ACP twin of env_check and the claude/kiro launch proofs (lib/fleet_acp_check.py).
+  # Dies with every miss; the lane's host stays up, as a failed tmux proof leaves its pane, for a look before it is stopped.
+  local name=$1 out
+  out=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_check.py" check "$name" 2>&1) \
+    || die "ACP danger proof failed for $name:${out#FAIL "$name":} (see $STATE/acp/$name.status.json, $name.perm.jsonl and $name.host.log); stop the lane and fix"
+  flog "$name acp danger proof ok: ${out#OK "$name" }"
 }
 
 cmd_launch() {
@@ -1875,8 +1866,10 @@ case $sub in
   layout) cmd_layout ;;
   status-label) cmd_status_label "$@" ;;
   stop) cmd_stop "$@" ;;
-  acp) [ $# -ge 2 ] || die "usage: fleet acp NAME prompt [--now] TEXT|cancel|stop|status|subscribe"  # issue #291
+  acp) [ $# -ge 2 ] || die "usage: fleet acp NAME prompt [--now] TEXT|cancel|stop|status|subscribe|check [--json]"  # issue #291
     case $2 in stop|cancel|prompt) role_guard "acp $2" ;; esac
+    # issue #299: the ACP env check of a live lane, read-only (exit 1 and FAIL NAME: misses when it does not hold)
+    if [ "$2" = check ]; then exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_check.py" check "$1" "${@:3}"; fi
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_host.py" ctl "$@" ;;
   decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ll|ask|find|report|refresh|refresh-call|desk
   doctor) exec python3 "$ROOT/lib/fleet_doctor.py" "$@" ;;  # fleet doctor install [--json] (issue #83), read-only

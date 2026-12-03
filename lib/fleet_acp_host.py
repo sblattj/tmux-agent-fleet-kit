@@ -27,7 +27,8 @@ streams every frame record (same shape as the frame log) until the client hangs 
   cancel                session/cancel for the running turn (the queue stays)
   stop                  cancel, close the agent's stdin, wait FLEET_ACP_STOP_WAIT s (5), then TERM and KILL its
                         process group; the host removes its socket and exits
-  status                the status record (observedMode: the mode the agent reported, issue #296)
+  status                the status record (observedMode: the mode the agent reported, issue #296; permCanary:
+                        this host's policy decision on the rm canary, issue #299)
   subscribe             stream frames
 
 Permission requests are answered by the role policy in lib/fleet_acp_perm.py (issue #292: allow_once by kind, never
@@ -175,6 +176,7 @@ class Host:
         self.config_errors = []
         self.observed_mode = None  # the mode the agent reports (#296), never the config echo
         self.initial_mode = None  # the mode session/new|load came back in, before any set_mode
+        self.perm_canary = fleet_acp_perm.canary(self.cfg)  # issue #299: the policy this host runs, on the rm canary
         self.stopping = False
         self.agent = None
         self.writer_fd = None
@@ -214,7 +216,7 @@ class Host:
                     "queue": len(self.queue), "prompts": self.prompts, "lastStop": self.last_stop,
                     "mode": self.cfg.get("mode"), "config": self.cfg.get("config") or {},
                     "observedMode": self.observed_mode, "initialMode": self.initial_mode,
-                    "configErrors": self.config_errors, "startedAt": self.started}
+                    "configErrors": self.config_errors, "permCanary": self.perm_canary, "startedAt": self.started}
 
     def write_status(self):
         with self.lock:  # one writer at a time: the socket threads and the prompter all update it
