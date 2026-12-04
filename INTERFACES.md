@@ -1726,7 +1726,7 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
                "query": "<optional extra WIQL clause>", "auth": {"type": "pat", "token": "env:ADO_PAT"}}]}
 ```
 
-  `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, an ado entry without `org` or `project` (or with a `repos` entry that holds a `/`), a credential outside `auth`, an `account` that is not a GitHub login or sits on a non-github entry. With WATCH automation on and no `prSweep` block at all, `check` prints `WARN prSweep missing while WATCH is on ...` (exit stays 0): the sweep never runs without it (#247).
+  `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, an ado entry without `org` or `project` (or with a `repos` entry that holds a `/`), a credential outside `auth`, an `account` that is not a GitHub login or sits on a non-github entry. With WATCH automation on and no `prSweep` block at all, `check` prints `WARN prSweep missing while WATCH is on ...` (exit stays 0): the sweep never runs without it (#247). A `prSweep` block with hosts and no or an empty `repos` prints `WARN prSweep.repos is missing or empty ...` (`pr_sweep_warnings`, #354; exit stays 0, wired by #355).
 - Repo list (#354): `prSweep.repos` is the human's explicit list of repo paths (`owner/repo`, an ado
   `org/project/repo`, a gitlab `group/sub/repo`; matched exactly, case-insensitive, no wildcards or prefixes). Nothing
   outside it is babysat:
@@ -1850,7 +1850,8 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
 - `fleet pr-loop babysit FILE` prints one line per snapshot: `QUIET <key> as=<role> state=<state>` (nothing for us),
   `LANE <key> lane=<name> ...` (a worker lane holds it), `OWNED <key> lane=<name> ...` (a live lane opened it, #277),
   `HEAVY <key> as=author next=...` (lane work; left for DECIDE), `SKIP <key> idle as=<role> waiting=<ids> next=...`
-  (unchanged since WATCH's last `update` and every recorded call still open), or `WORK <key> as=<role> next=...`
+  (unchanged since WATCH's last `update` and every recorded call still open), `SKIP <key> off-list repo=<repo>` (not
+  on `prSweep.repos`, #354; never claimed), or `WORK <key> as=<role> next=...`
   followed by `  then: <action>` lines. A `WORK` claims the loop in pr-loops.json with `lane: "WATCH"` (a previous
   worker lane kept as `prevLane`) and prunes `calls` to those still open in decisions.jsonl; last line `OK <n> PRs, <m>
   to work (...)`. WATCH records each call it opens with `fleet pr-loop update <key> FILE --call Qn` (appended to
@@ -2108,7 +2109,7 @@ bound:  killed (process group) after timeoutSec. A model behind the command need
 
 ```
 fleet watch run [--once] [--force] [--source NAME] [--json]   poll due sources; route to DECIDE and LEARN, never ROUTE
-fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential; WARN when prSweep is missing while WATCH is on; --live: call sources, route and transcript liveness
+fleet watch check [--config PATH] [--resolve] [--live]          validate watch.json; exit 1 on a literal credential; WARN when prSweep is missing while WATCH is on or prSweep.repos is missing or empty; --live: call sources, route and transcript liveness
 fleet watch status [--once] [--interval S]                      terminal status pane (j/k select, p poll, z pause, r resume, h release held, q quit)
 fleet watch stats [--json]                                      counts per kind, dropped per rule
 fleet watch snapshot [--compact]                                snapshot() JSON

@@ -281,6 +281,16 @@ class TestWatchRunFlagOn(S.SweepCase):
         with open(os.path.join(self.state, "watch.json"), "w") as f:
             json.dump({"me": {"names": ["Human_Example"]}, "prSweep": ps}, f)
 
+    def test_empty_repo_list_babysits_nothing(self):
+        """#354 with the flag on: no listed repo, so no PR-BABYSIT and no PR-SWEEP."""
+        self.write_on(repos=[])
+        r = self.run_watch()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        sweep = json.loads(r.stdout)["prSweep"]
+        self.assertEqual((sweep["pending"], sweep.get("babysit", 0)), (0, 0), sweep)
+        self.assertNotIn("PR-BABYSIT", self.texts("WATCH"))
+        self.assertNotIn("PR-SWEEP", self.texts("DECIDE"))
+
     def test_cheap_prs_go_to_watch_not_decide(self):
         self.write_on()
         r = self.run_watch()
