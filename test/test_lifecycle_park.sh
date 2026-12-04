@@ -108,6 +108,41 @@ addlane nt claude worker "$(uid 33)" "$pane"
 out=$("$LC" park nt 2>&1); rc=$?
 t "park refuses when the transcript can't be found" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "transcript of nt"' _ "$rc" "$out"
 t "park with no transcript typed nothing" test ! -e "$T/nt.typed"
+# issue #359: the lane's live Claude now runs another session id than the roster's (Claude's 'Copy to <account> and
+# continue'). The /compact lands in the new session, so the roster's old transcript never shows it: park used to wait
+# out the whole compact bound with nothing on screen. It refuses at once instead, names both ids and --no-compact.
+cfix claude-achieved "$(uid 35)"
+cfix claude-achieved "$(uid 36)"
+CFOLD=$FLEET_CLAUDE_HOME/projects/slug/$(uid 35).jsonl
+CFNEW=$FLEET_CLAUDE_HOME/projects/slug/$(uid 36).jsonl
+pane=$(mkwin sw "python3 $HERE/stubs/compactor claude $CFNEW")
+swpid=$(tm display-message -p -t "$pane" '#{pane_pid}')
+mkdir -p "$FLEET_CLAUDE_HOME/sessions"
+printf '{"pid": %s, "sessionId": "%s"}\n' "$swpid" "$(uid 36)" > "$FLEET_CLAUDE_HOME/sessions/$swpid.json"
+addlane sw claude worker "$(uid 35)" "$pane" "{\"pid\": $swpid}"
+s0=$(date +%s)
+out=$(FLEET_COMPACT_WAIT=8 "$LC" park sw 2>&1); rc=$?
+s1=$(date +%s)
+t "issue #359: park refuses a lane whose Claude runs another session (exit != 0)" test "$rc" != 0
+t "issue #359: the refusal names the session change and both ids" bash -c 'printf "%s" "$1" | grep -q "session changed" && printf "%s" "$1" | grep -q "$2" && printf "%s" "$1" | grep -q "$3"' _ "$out" "$(uid 36)" "$(uid 35)"
+t "issue #359: the refusal suggests --no-compact" has "$out" "fleet park sw --no-compact"
+t "issue #359: the refusal comes at once, not after the compact bound ($((s1 - s0))s)" test $((s1 - s0)) -lt 5
+t "issue #359: refused park typed no /compact" test ! -s "$CFNEW.typed"
+t "issue #359: refused park left the pane alive" bash -c 'tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
+eq "issue #359: refused park left sw unparked" live "$(jq -r '.sw.status // "live"' "$FLEET_STATE/roster.json")"
+t "issue #359: refused park leaves no parking signal holding" bash -c '! [ -e "$1" ] || ! kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null' _ "$FLEET_STATE/parking/sw"
+out=$("$LC" park sw --no-compact 2>&1); rc=$?
+eq "issue #359: control: park --no-compact parks the swapped lane" "0 parked" "$rc $(jq -r .sw.status "$FLEET_STATE/roster.json")"
+# control: the same lane shape with a matching sessions file compacts and parks as before
+cfix claude-achieved "$(uid 37)"
+CFM=$FLEET_CLAUDE_HOME/projects/slug/$(uid 37).jsonl
+pane=$(mkwin sm "python3 $HERE/stubs/compactor claude $CFM")
+smpid=$(tm display-message -p -t "$pane" '#{pane_pid}')
+printf '{"pid": %s, "sessionId": "%s"}\n' "$smpid" "$(uid 37)" > "$FLEET_CLAUDE_HOME/sessions/$smpid.json"
+addlane sm claude worker "$(uid 37)" "$pane" "{\"pid\": $smpid}"
+out=$("$LC" park sm 2>&1); rc=$?
+eq "issue #359: control: a lane on its roster session still compacts and parks" "0 parked" "$rc $(jq -r .sm.status "$FLEET_STATE/roster.json")"
+t "issue #359: control: it compacted" has "$out" "OK compacted sm"
 
 # ---- codex and opencode
 # codex: compacted record in the rollout

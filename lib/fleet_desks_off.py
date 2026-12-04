@@ -37,7 +37,8 @@ DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBO
 SWITCHBOARD = ("ROUTE", "DECIDE")
 RUN_TIMEOUT = 600
 COMPACT_WAIT = 120  # seconds `off` waits for a desk's /compact before it parks without one (FLEET_DESKS_OFF_COMPACT_WAIT)
-# every compact refusal in bin/fleet-lifecycle cmd_park (unreadable transcript, busy input box, compact not confirmed)
+# every compact refusal in bin/fleet-lifecycle cmd_park (unreadable transcript, busy input box, compact not confirmed,
+# a Claude session id that changed under the lane, #359)
 # names the no-compact park; other refusals (no CLI binary, a pr-loop lane) do not, and are never retried
 COMPACT_REFUSAL = "--no-compact parks without"
 

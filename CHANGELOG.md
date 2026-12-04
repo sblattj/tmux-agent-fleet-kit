@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet park` on a live Claude lane whose process now runs another session id than the roster's (Claude's "Copy to <account> and continue", tick's `WARN session changed`) refuses at once instead of waiting out the compact bound with nothing on screen (#359). It used to type `/compact`, which landed in the new session, then poll the roster's old transcript for a `compact_boundary` that never came: 600 s by default, so a caller with a shorter timeout saw no output and the lane stayed unparked. Now it checks the lane's `sessions/<pid>.json` before typing anything and exits 1 with `FAIL session changed: <lane>'s Claude now runs session <new>, the roster has <old> ...`, naming `fleet park <lane> --no-compact`, which parks it (its resume line keeps the roster's id; following the new id is a separate decision). `fleet desks off` reads the refusal like its other compact refusals and parks the desk without the compact. Red/green in `test/test_lifecycle_park.sh`: on the old code 3 of the 11 new checks fail (the park waited the full 8 s test bound and typed `/compact`); after the fix all pass, and a lane on its own session still compacts and parks.
+
 ## v0.69.0 (2026-12-04)
 
 ### Added

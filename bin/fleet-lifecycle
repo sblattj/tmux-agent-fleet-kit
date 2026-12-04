@@ -653,6 +653,23 @@ def goal_wait(name):
         return None
 
 
+def cmd_swapped(args):
+    """Issue #359: print the session id the lane's live Claude process runs when it is not the roster's (Claude's
+    'Copy to <account> and continue'); prints nothing when they match or anything is unreadable (fail open)."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or not args:
+        return
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_mesh
+        now = fleet_mesh.swapped_session(load_roster().get(args[0]) or {})
+    except Exception:
+        return
+    if now:
+        print(now)
+
+
 def cmd_goalwait(args):
     d = goal_wait(args[0]) if args else None
     if not d:
@@ -1621,7 +1638,8 @@ def cmd_restoreplan(args):
 
 if __name__ == "__main__":
     {"tick": cmd_tick, "facts": cmd_facts, "scan": cmd_scan, "handoff": cmd_handoff,
-     "compactcount": cmd_compactcount, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait}[sys.argv[1]](sys.argv[2:])
+     "compactcount": cmd_compactcount, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait,
+     "swapped": cmd_swapped}[sys.argv[1]](sys.argv[2:])
 PY
 
 pyh() { FLEET_KIT_LIB=$HERE/../lib python3 -I -c "$PYLIB" "$@"; }
@@ -1697,6 +1715,11 @@ cmd_park() {
   gs=$(printf '%s' "$facts" | jq -r .goalState); last=$(printf '%s' "$facts" | jq -r .lastActive)
   if pane_alive "$pane" && [ "$compact" = 1 ]; then
     # compact before parking, so a reopen resumes the compacted context; never park on an unconfirmed compact
+    # issue #359: Claude's 'Copy to <account> and continue' moves the live process to a new session id. A /compact
+    # would land there while the roster's old transcript never shows it, so park would wait out COMPACT_WAIT silently
+    local swapped
+    swapped=$(pyh swapped "$name" 2>/dev/null || true)
+    [ -z "$swapped" ] || die "session changed: $name's Claude now runs session $swapped, the roster has $(roster_get "$name" session_id), so a /compact can't be confirmed; not parked (fleet park $name --no-compact parks without it; its resume line keeps the roster's id)"
     before=$(pyh compactcount "$name")
     [ "$before" -ge 0 ] 2>/dev/null || die "can't read the transcript of $name to confirm a compact; not parked (fleet park $name --no-compact parks without it)"
     # never splice /compact into text someone is typing (Q158): the mesh's guarded typer types only into an empty,
