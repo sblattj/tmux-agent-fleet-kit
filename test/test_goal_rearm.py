@@ -733,6 +733,140 @@ class ParkRace(RearmBase):
         self.assertTrue(out.startswith("SKIP goal-rearm lane: skipped: the /goal is queued behind a running turn"),
                         out)
 
+# issue #353: Claude's resume dialog for a session started under another account, in the live layout (tmux
+# capture-pane of three lanes on Claude Code 2.1.337, addresses made up): unnumbered options, a footer, and no input
+# box drawn under it. Its selected option row reads like a prompt with text.
+ACCOUNT_SCREEN = (" " + "\u2594" * 60 + "\n This session belongs to another account\n\n Started as    another account\n"
+                  " Logged in as  new@example.com\n\n \u276f Exit Claude Code\n   Change login\n"
+                  "   Copy to new@example.com and continue\n\n Enter to confirm \u00b7 Esc to exit\n")
+ACCOUNT_CONFIRM_SCREEN = (" Continuing this conversation in a new account shares its history, including the files that"
+                          " Claude read, with that account.\n\n   Continue\n \u276f Go Back\n\n"
+                          " Enter to confirm \u00b7 Esc to cancel\n")
+
+
+class AccountDialog(RearmBase):
+    """Issue #353: a lane resumed onto Claude's 'This session belongs to another account' dialog fails the re-arm at
+    once with a named case for AUTH, never presses a choice, and keeps its marker; it never waits out the idle bound."""
+
+    def at_dialog(self, status):
+        marker = self.wait()
+        self.goal_ended()
+        self.session_status(status)
+        with open(self.tmux + ".screen", "w") as f:
+            f.write(ACCOUNT_SCREEN)
+        os.environ["FLEET_GOAL_REARM_WAIT"] = "30"
+        t0 = time.time()
+        out = mesh.goal_rearm("lane")
+        return marker, out, time.time() - t0
+
+    def check_named(self, marker, out, took):
+        self.assertEqual(out, "failed: account dialog")
+        self.assertLess(took, 10, "waited %.1fs: the dialog must fail fast, not wait out the idle bound" % took)
+        self.assertEqual(keys(self.tmux), [])  # no choice pressed, nothing typed
+        self.assertTrue(os.path.exists(marker))  # re-arms once the account is sorted out
+        alerts = [m["text"] for m in mesh.read_inbox("ROUTE", all_msgs=True)
+                  if "GOAL-REARM FAILED lane" in m.get("text", "")]
+        self.assertEqual(len(alerts), 1, alerts)
+        self.assertTrue(alerts[0].startswith("GOAL-REARM FAILED lane: account dialog"), alerts[0])
+        self.assertIn("fleet auth ask", alerts[0])
+        self.assertNotIn("old@example.com", alerts[0])  # never relays the account names on the screen
+        self.assertNotIn("once its input box is empty", alerts[0])
+
+    def test_busy_session_at_the_dialog_fails_named_fast(self):
+        self.check_named(*self.at_dialog("busy"))
+
+    def test_idle_session_at_the_dialog_fails_named_fast(self):
+        self.check_named(*self.at_dialog("idle"))
+
+    def test_the_dialog_is_read_from_whole_rows(self):
+        self.assertTrue(mesh.account_dialog(ACCOUNT_SCREEN))
+        self.assertTrue(mesh.account_dialog(ACCOUNT_CONFIRM_SCREEN))  # the Copy confirm, cursor on Go Back
+        numbered = ACCOUNT_SCREEN.replace("\u276f Exit", "\u276f 1. Exit")
+        self.assertTrue(mesh.account_dialog(numbered))
+        # an API-key session's variant: same title, a `Using` row, only the exit option
+        self.assertTrue(mesh.account_dialog(" This session belongs to another account\n Using   an API key\n"
+                                            " \u276f 1. Exit Claude Code\n"))
+        quoted = ("\u25cf the lane stopped on 'This session belongs to another account / Exit Claude Code / Change "
+                  "login', so I handed it to AUTH\n\u276f \n")
+        self.assertFalse(mesh.account_dialog(quoted))
+        self.assertFalse(mesh.account_dialog(" This session belongs to another account\n"))  # title alone
+        # a quoted copy (a code block in a lane's history) above the lane's own input box is not the dialog
+        rule = "\u2500" * 40
+        self.assertFalse(mesh.account_dialog("\u25cf AUTH saw this:\n" + ACCOUNT_SCREEN + "\n" + rule + "\n\u276f \n"
+                                             + rule + "\n  ? for shortcuts\n"))
+        self.assertFalse(mesh.account_dialog(ACCOUNT_SCREEN + rule + "\n\u276f type here\n" + rule + "\n"))
+
+    def test_a_pane_quoting_the_dialog_still_waits_and_types(self):
+        marker = self.wait()
+        self.goal_ended()
+        with open(self.tmux + ".screen", "w") as f:
+            f.write("\u25cf it said: This session belongs to another account, then Exit Claude Code\n\u276f \n")
+        self.assertNotEqual(mesh.goal_rearm("lane"), "failed: account dialog")
+        self.assertTrue(os.path.exists(marker))
+
+    def test_a_quoted_copy_above_an_empty_prompt_rearms(self):
+        marker = self.wait()
+        self.goal_ended()
+        rule = "\u2500" * 40
+        os.environ["FLEET_GOAL_REARM_WAIT"] = "1"
+        with open(self.tmux + ".screen", "w") as f:
+            f.write("\u25cf AUTH saw this:\n" + ACCOUNT_SCREEN + rule + "\n\u276f \n" + rule + "\n")
+        self.assertNotEqual(mesh.goal_rearm("lane"), "failed: account dialog")
+        self.assertTrue(os.path.exists(marker))
+
+    def test_pane_busy_names_the_dialog(self):
+        self.assertEqual(mesh.input_state(ACCOUNT_SCREEN, 4, 5)[1].split(" (")[0],
+                         "Claude's 'This session belongs to another account' dialog")
+
+
+class SwappedSession(RearmBase):
+    """Issue #353: after AUTH answers the account dialog with 'Copy to <account> and continue', the lane's Claude
+    process runs a new session id; the roster's id has no status at all, so the re-arm must name that at once instead
+    of waiting out its idle bound."""
+
+    NEW = "99999999-8888-4777-8666-555555555555"
+
+    def swapped(self, now_sid, pid_alive=True):
+        marker = self.wait()
+        self.goal_ended()
+        os.remove(os.path.join(self.home, "sessions", "1.json"))
+        pid = os.getpid() if pid_alive else 2 ** 22 + 7
+        with open(os.path.join(self.home, "sessions", "%d.json" % pid), "w") as f:
+            json.dump({"pid": pid, "sessionId": now_sid, "status": "idle", "statusUpdatedAt": 1}, f)
+        self.roster["lane"]["pid"] = pid
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        with open(self.tmux + ".screen", "w") as f:
+            f.write("\u276f \n")
+        os.environ["FLEET_GOAL_REARM_WAIT"] = "20"
+        t0 = time.time()
+        return marker, mesh.goal_rearm("lane"), time.time() - t0
+
+    def test_a_new_session_id_fails_named_fast(self):
+        marker, out, took = self.swapped(self.NEW)
+        self.assertEqual(out, "failed: session changed")
+        self.assertLess(took, 10, "waited %.1fs for a session id Claude no longer runs" % took)
+        self.assertEqual(keys(self.tmux), [])
+        self.assertTrue(os.path.exists(marker))
+        alerts = [m["text"] for m in mesh.read_inbox("ROUTE", all_msgs=True)
+                  if "GOAL-REARM FAILED lane" in m.get("text", "")]
+        self.assertEqual(len(alerts), 1, alerts)
+        self.assertTrue(alerts[0].startswith("GOAL-REARM FAILED lane: session changed"), alerts[0])
+        self.assertIn(self.NEW, alerts[0])
+        self.assertIn(self.sid, alerts[0])
+
+    def test_controls_same_id_or_dead_pid_are_not_a_swap(self):
+        e = {"cli": "claude", "pid": os.getpid(), "session_id": self.sid}
+        with open(os.path.join(self.home, "sessions", "%d.json" % os.getpid()), "w") as f:
+            json.dump({"pid": os.getpid(), "sessionId": self.sid}, f)
+        self.assertIsNone(mesh.swapped_session(e))
+        with open(os.path.join(self.home, "sessions", "%d.json" % os.getpid()), "w") as f:
+            json.dump({"pid": os.getpid(), "sessionId": self.NEW}, f)
+        self.assertEqual(mesh.swapped_session(e), self.NEW)
+        self.assertIsNone(mesh.swapped_session(dict(e, cli="codex")))
+        self.assertIsNone(mesh.swapped_session(dict(e, pid=2 ** 22 + 7)))  # no such process
+
+
 class ManualVerb(RearmBase):
     """Issue #322: `fleet goal-rearm NAME` by hand prints a start line at once, ends with one OK/SKIP/FAIL line well
     inside a caller's command timeout, and exits non-zero when it did not re-arm. Run through bin/fleet."""
@@ -774,6 +908,17 @@ class ManualVerb(RearmBase):
         p = self.run_verb()
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertTrue(p.stdout.strip().splitlines()[-1].startswith("SKIP goal-rearm lane: "), p.stdout)
+
+    def test_account_dialog_prints_a_named_fail_fast(self):  # issue #353
+        self.session_status("busy")
+        with open(self.tmux + ".screen", "w") as f:
+            f.write(ACCOUNT_SCREEN)
+        t0 = time.time()
+        p = self.run_verb(FLEET_GOAL_REARM_NOW_WAIT="30")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertLess(time.time() - t0, 15)
+        self.assertEqual(p.stdout.strip().splitlines()[-1], "FAIL goal-rearm lane: failed: account dialog")
+        self.assertEqual(keys(self.tmux), [])
 
     def test_default_wait_ends_inside_a_two_minute_command_timeout(self):
         self.assertLess(mesh.REARM_NOW_WAIT, 120)

@@ -113,6 +113,22 @@ t "a resume of a bundled lane is not checked (dry run passes)" bash -c '
   "$1" launch --no-proof --dry-run --cli claude --dir "$2" BR resume 11111111-2222-3333-4444-555555555555 >/dev/null 2>&1' _ "$FLEET" "$T"
 t "roster bundleReason unchanged" eq "$(row BR bundleReason)" "both edit lib/x.py"
 
+# ---- issue #353: fleet tick names a parked Claude lane started under another account (the real tick entry point)
+mkdir -p "$FLEET_CLAUDE_HOME/projects/slug"
+printf '{"oauthAccount":{"accountUuid":"aaaaaaaa-0000-4000-8000-000000000001"}}\n' > "$FLEET_CLAUDE_HOME/.claude.json"
+for s in 0000000a-0000-4000-8000-000000000353:bbbbbbbb-0000-4000-8000-000000000002 \
+         0000000b-0000-4000-8000-000000000353:aaaaaaaa-0000-4000-8000-000000000001; do
+  printf '{"type":"session-owner","accountUuid":"%s","sessionId":"%s"}\n' "${s#*:}" "${s%%:*}" \
+    > "$FLEET_CLAUDE_HOME/projects/slug/${s%%:*}.jsonl"
+done
+jq '.ACCTX = {name:"ACCTX",cli:"claude",mode:"goal",role:"worker",status:"parked",pane:null,
+              session_id:"0000000a-0000-4000-8000-000000000353"}
+  | .ACCTS = {name:"ACCTS",cli:"claude",mode:"goal",role:"worker",status:"parked",pane:null,
+              session_id:"0000000b-0000-4000-8000-000000000353"}' "$ROSTER" > "$T/x" && mv "$T/x" "$ROSTER"
+TICK=$("$FLEET" tick --no-hooks 2>&1)
+t "#353 fleet tick: names the parked lane under another account" has "$TICK" "WARN account: 1 parked Claude lane(s) were started under another Claude account; a reopen stops on Claude's account dialog (hand it to AUTH first): ACCTX"
+t "#353 control: no WARN line names the lane under the signed-in account" hasnt "$(printf '%s\n' "$TICK" | grep '^WARN')" "ACCTS"
+
 echo "---"
 [ "$FAILS" = 0 ] && { echo "ALL PASS"; exit 0; }
 echo "$FAILS FAILED"; exit 1

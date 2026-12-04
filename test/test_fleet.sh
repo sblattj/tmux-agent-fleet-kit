@@ -247,6 +247,11 @@ t "LSP dialog on resume: FAIL names it, (resume)" bash -c 'test "$2" -eq 1 && pr
 out=$(dlg DRQUOTEREG resume 00000000-0000-4000-8000-000000000006); rc=$?
 t "control: a resumed pane that only quotes the dialog strings launches OK" bash -c 'test "$2" -eq 0 && printf "%s" "$1" | grep -q "^OK DRQUOTEREG"' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"
+# issue #353: a resume of a session started under another Claude account stops on Claude's account dialog while the
+# session registers; the proof names it (hand it to AUTH) instead of passing, and never answers it
+out=$(DLG_T=20 dlg DRACCTREG resume 00000000-0000-4000-8000-000000000007); rc=$?
+t "#353: account dialog on resume: launch exits 1, FAIL names the account dialog and AUTH, (resume)" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "^FAIL .*session belongs to another account.*fleet auth ask.*(resume)" && ! printf "%s" "$1" | grep -q "^OK "' _ "$out" "$rc" \
+  || printf '    launcher said: %s\n' "$out"
 out=$(DLG_T=3 dlg DNOENV prompt "$T/prompt.txt"); rc=$?
 t "env check: a process really missing the skip var still fails after the retries" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "env check failed: CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS"' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"
@@ -274,7 +279,7 @@ t "#187: a same-argv process outside the pane is not taken for the lane (launch 
   || printf '    launcher said: %s\n' "$out"
 t "#187: the roster pid is the pane's process, not the decoy" bash -c 'p=$(jq .DREGDECOY.pid "$1/roster.json"); test "$p" != "$2" && test -s "$1/claude-home/sessions/$p.json"' _ "$FLEET_STATE" "$DECOY"
 kill "$DECOY" 2>/dev/null; wait "$DECOY" 2>/dev/null
-release_panes DTRUST DBYPASS DRBYPASS DLSP DHINT DRLSP DRQUOTEREG DNOENV DPLAIN DRTRUST DRPLAIN DRREG DREGDECOY
+release_panes DTRUST DBYPASS DRBYPASS DLSP DHINT DRLSP DRQUOTEREG DRACCTREG DNOENV DPLAIN DRTRUST DRPLAIN DRREG DREGDECOY
 
 # ---- (7b) issue #326: a probe launch into a fresh decide/probes/<id> dir pre-trusts it; a launch that still hits the
 # workspace-trust dialog stops its half-started lane, so a re-run is never refused as "already live". The TRUSTCHK

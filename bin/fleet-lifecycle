@@ -964,6 +964,24 @@ def acp_perm_lines():
         return ["WARN acp perm check: %s" % e]
 
 
+def session_owner_lines():
+    """Issue #353: 'WARN account NAME' per parked/stopped Claude lane whose transcript was started under another
+    Claude account (a reopen stops on Claude's account dialog), and 'WARN session changed NAME' per live Claude lane
+    whose process runs another session id than the roster's (lib/fleet_session_owner.py). Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return []
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_session_owner
+        import fleet_mesh
+        return fleet_session_owner.tick_lines(load_roster(), fleet_mesh.swapped_session,
+                                              lambda n: fleet_mesh.read_goal_wait(n) or fleet_mesh.unread_count(n))
+    except Exception as e:  # bookkeeping: never breaks the tick
+        return ["WARN account check: %s" % e]
+
+
 def pr_ledger_tick(args):
     """Issue #213: the PR ledger's daily backfill (lib/fleet_pr_ledger.py tick), outside the roles.toml gate. Bounded by
     FLEET_PR_LEDGER_BUDGET; a line only on news (stderr under --json); --no-hooks skips it. Never fails tick."""
@@ -1026,6 +1044,8 @@ def cmd_tick_table(args):
     for ln in bundle_lines(fs):
         print(ln)
     for ln in acp_perm_lines():
+        print(ln)
+    for ln in session_owner_lines():
         print(ln)
     for ln in stale_mesh_lines():
         print(ln)

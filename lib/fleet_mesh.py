@@ -548,11 +548,55 @@ CLAUDE_INSTALL_DIALOGS = (
 _DIALOG_ROW = re.compile(r"^[\s\u2502\u276f>]*(?:\d+\.\s+)?(.*?)[\s\u2502]*$")
 
 
+# issue #353: a resume of a session started under another Claude account stops on this full-screen dialog (strings
+# from the Claude Code 2.1.337 bundle): a `This session belongs to another account` title, `Started as` / `Logged in
+# as` (or `Using`) rows, and the options `Exit Claude Code`, `Change login`, `Copy to <current> and continue`. Its
+# Copy option opens a confirm (`Continuing this conversation in a new account shares its history...`, Go Back /
+# Continue). Only AUTH answers either: picking an account is a sign-in choice, so the kit names it and never presses one.
+ACCOUNT_DIALOG_WHY = "Claude's 'This session belongs to another account' dialog"
+ACCOUNT_DIALOG_HINT = ("a resume under another Claude login; hand it to AUTH (fleet auth ask), the kit never answers it")
+_ACCOUNT_TITLE = re.compile(r"^This session belongs to another \S+(?: \S+){0,2}$")
+_ACCOUNT_CONFIRM = "Continuing this conversation in a new account"
+
+
+def _dialog_rows(lines):
+    return [_DIALOG_ROW.match(_plain(screen_cells(ln))).group(1) for ln in lines]  # whole rows, not substrings
+
+
+_ACCOUNT_OPTIONS = ("Exit Claude Code", "Change login", "Continue", "Go Back")  # the two dialogs' own option rows
+
+
+def account_dialog(screen):
+    """Issue #353: True when a captured screen shows Claude's account dialog or its Copy confirm. Whole rows only (a
+    title row and an option row), so a transcript that quotes the strings in a sentence is never taken for it; and
+    no prompt row below the title, so a lane whose history shows a quoted copy of the dialog (a code block) above its
+    own input box is not taken for it either: the dialog takes the input box's place."""
+    lines = screen.split("\n") if isinstance(screen, str) else list(screen)
+    rows = _dialog_rows(lines)
+    top = None
+    if "Exit Claude Code" in rows:
+        top = next((i for i, r in enumerate(rows) if _ACCOUNT_TITLE.match(r)), None)
+    if top is None and "Go Back" in rows:
+        top = next((i for i, r in enumerate(rows) if r.startswith(_ACCOUNT_CONFIRM)), None)
+    if top is None:
+        return False
+    for ln in lines[top + 1:]:
+        t = _plain(screen_cells(ln)).strip().lstrip("\u2502").strip()
+        if t[:1] not in PROMPT_GLYPHS:
+            continue
+        opt = re.sub(r"^\d+\.\s+", "", t[1:].strip())
+        if opt not in _ACCOUNT_OPTIONS and not opt.startswith("Copy to "):  # an input box's prompt row, not the
+            return False  # dialog's selected option (live 2.1.337 draws `\u276f Exit Claude Code`, unnumbered)
+    return True
+
+
 def _install_dialog(lines):
-    rows = set(_DIALOG_ROW.match(_plain(screen_cells(ln))).group(1) for ln in lines)  # whole rows, not substrings
+    rows = set(_dialog_rows(lines))
     for marks, why in CLAUDE_INSTALL_DIALOGS:
         if any(m in rows for m in marks):
             return why
+    if account_dialog(lines):
+        return "%s (%s)" % (ACCOUNT_DIALOG_WHY, ACCOUNT_DIALOG_HINT)
     return None
 
 
@@ -2040,15 +2084,51 @@ def _type_chunks(pane, text):
     return True, "typed"
 
 
-def _rearm_alert(to, why, alert=True):
+def _rearm_alert(to, why, alert=True, tail=None):
     log("goal-rearm %s: FAILED: %s" % (to, why))
     if not alert:  # by hand (issue #322): the caller reads the FAIL line, ROUTE needs no second copy
         return
+    if tail is None:
+        tail = ("The lane's goal is not active; re-arm it by hand (fleet goal-rearm %s) once its input box is empty."
+                % to)
     try:
-        deliver("goal-rearm", orch_name(), "GOAL-REARM FAILED %s: %s. The lane's goal is not active; re-arm it by hand "
-                "(fleet goal-rearm %s) once its input box is empty." % (to, why, to))
+        deliver("goal-rearm", orch_name(), "GOAL-REARM FAILED %s: %s. %s" % (to, why, tail))
     except Exception as e:  # the alert must never raise out of the detached process
         log("goal-rearm %s: alert to %s failed: %s" % (to, orch_name(), e))
+
+
+def _account_dialog_on(pane):
+    """Issue #353: the lane's pane shows Claude's account dialog. Read on every poll of the idle wait, ahead of the
+    idle gate: a session stuck at it may never read as idle, and its selected option row reads like typed text."""
+    got = _read_screen(pane)
+    return bool(got and got[0] and account_dialog(got[0]))
+
+
+def swapped_session(entry):
+    """Issue #353: the session id the lane's own Claude process runs now, when it is not the roster's: Claude's
+    'Copy to <account> and continue' (the answer to its account dialog) carries the conversation into a new session,
+    so sessions/<pid>.json of the same live process names another sessionId and the roster's id has no status at all.
+    None when they match, the lane is not a live Claude process, or anything is unreadable (fail open)."""
+    if entry.get("cli", "claude") != "claude" or not entry.get("pid") or not entry.get("session_id"):
+        return None
+    try:
+        pid = int(entry["pid"])
+        os.kill(pid, 0)
+    except PermissionError:
+        pass
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
+    try:
+        with open(os.path.join(_claude_home(), "sessions", "%d.json" % pid)) as f:
+            sess = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(sess, dict) or sess.get("pid", pid) != pid:
+        return None
+    now = sess.get("sessionId")
+    if not isinstance(now, str) or not now or now == entry["session_id"]:
+        return None
+    return now
 
 
 def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None):
@@ -2089,6 +2169,20 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         if _parked_since(entry, start):  # issue #349: a park won the race; the next message reopens and re-arms it
             log("goal-rearm %s: the lane was parked while the re-arm waited; marker kept for the next message" % to)
             return "skipped: %s was parked while the re-arm waited; marker kept" % to
+        if pane and entry.get("status", "live") == "live" and _account_dialog_on(pane):  # issue #353: before idle
+            _rearm_alert(to, "account dialog: the pane shows %s (%s)" % (ACCOUNT_DIALOG_WHY, ACCOUNT_DIALOG_HINT),
+                         alert, tail="Hand it to AUTH: fleet auth ask --what \"%s: Claude account dialog on resume\". "
+                         "The goal-wait marker is kept: once AUTH has cleared the dialog, the next message (or fleet "
+                         "goal-rearm %s) re-arms the lane." % (to, to))
+            return "failed: account dialog"
+        now_sid = swapped_session(entry) if pane and entry.get("status", "live") == "live" else None
+        if now_sid and claude_session_status(sid) is None:  # issue #353: the roster's id is gone from Claude
+            _rearm_alert(to, "session changed: the lane's Claude process now runs session %s, not the roster's %s "
+                         "(Claude's 'Copy to <account> and continue' starts a new session), so the kit can't see it "
+                         "idle" % (now_sid, sid), alert,
+                         tail="The kit does not follow the new id: a reopen would resume the old session and show the "
+                         "account dialog again. The goal-wait marker is kept.")
+            return "failed: session changed"
         parking = lane_parking(to)
         busy_c = None if parking else compaction_busy(sid)
         idle = (not parking and not busy_c and entry.get("status", "live") == "live" and pane
