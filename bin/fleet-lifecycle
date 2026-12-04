@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # fleet-lifecycle: tick / park / reopen / cleanup / handoff for fleet lanes. `fleet` dispatches here.
 #
-#   fleet tick [--json] [--no-hooks]  table: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION; running
+#   fleet tick [--json] [--no-hooks] [--all]  table: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION; old quiet rows
+#                                     hidden as in fleet ls (issue #323, hidden() below) with a footer counting them unless
+#                                     --all; --json lists every row; running
 #                                     side runs as "  -> S1 ..." lines under their lane (ORPHAN when it is parked/gone).
 #                                     Read-only with no roles.toml; with one, the wake and register_renew hooks run
 #                                     after the table (they send WAKE messages and run the renew command; issue #143),
@@ -89,6 +91,7 @@
 # transcript mtime; compact = SYSTEM CHECKPOINT steps starting "# Resuming from a compaction".
 # env: FLEET_STATE FLEET_TMUX_SESSION FLEET_TMUX_SOCKET FLEET_CLAUDE_HOME (~/.claude) CODEX_HOME (~/.codex)
 #      KIRO_HOME (~/.kiro)  FLEET_AGY_HOME (~/.gemini)
+#      FLEET_LS_HIDE_SECS (86400: fleet ls / tick hide quiet rows older than this, issue #323)
 #      FLEET_CDP_URL (http://127.0.0.1:9222) FLEET_TAB_WARN (50) CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, origin records)
 #      FLEET_BIN (path of `fleet`, default: sibling of this script) FLEET_PARK_WAIT (20 s) FLEET_COMPACT_WAIT (600 s) FLEET_QUIET_SECS (7200)
 #      FLEET_COMPACT_POLL (1 s between compact-record reads) FLEET_PARK_CC_GAP (1 s between park's two C-c)
@@ -186,6 +189,9 @@ PROBE_STALL = 900  # Q105: a probe lane with no output for 15 min is parked (lib
 RETIRED_ROLES = ("orchestrator", "desk", "listener")  # renamed route, decide, watch in v0.2.0
 QUIET = int(os.environ.get("FLEET_QUIET_SECS", "7200"))
 STALE = int(os.environ.get("FLEET_STALE_SECS", "86400"))  # cleanup (7): a finished worker row this old is forgotten
+HIDE_AFTER = int(os.environ.get("FLEET_LS_HIDE_SECS", "86400"))  # issue #323: fleet ls / tick hide older quiet rows
+HIDE_ROLES = ("worker", "probe")  # issue #323: the only roles fleet ls / tick may hide; desks and others always show
+LAST_KEYS = ("lastActive", "parkedAt", "resumedAt", "compactedAt", "at")
 
 
 def tm(*a):
@@ -561,28 +567,36 @@ def claude_busy(sid):
 
 
 def inbox(name):
+    ats = unread_ats(name)
+    return len(ats), sum(1 for at in ats if not at or NOW - at < YOUNG)
+
+
+def unread_ats(name):
+    """The 'at' epoch of each unread inbox line of NAME (0 when a line has none or is not JSON)."""
     p = os.path.join(STATE, "inbox", name + ".jsonl")
     cp = os.path.join(STATE, "inbox", name + ".cursor")
     try:
         with open(p) as f:
             lines = [l for l in f.read().splitlines() if l.strip()]
     except OSError:
-        return 0, 0
+        return []
     try:
         with open(cp) as f:
             cur = int(f.read().strip() or 0)
     except (OSError, ValueError):
         cur = 0
-    unread = lines[cur:]
-    young = 0
-    for l in unread:
+    ats = []
+    for l in lines[cur:]:
         try:
-            at = to_epoch(json.loads(l).get("at"))
-        except ValueError:
-            at = 0
-        if not at or NOW - at < YOUNG:
-            young += 1
-    return len(unread), young
+            ats.append(to_epoch(json.loads(l).get("at")))
+        except (ValueError, AttributeError):
+            ats.append(0)
+    return ats
+
+
+def recent_unread(name):
+    """Issue #323: unread inbox lines of NAME newer than FLEET_LS_HIDE_SECS (or with no time): mail still to act on."""
+    return sum(1 for at in unread_ats(name) if not at or NOW - at < HIDE_AFTER)
 
 
 def side_roster():
@@ -805,6 +819,60 @@ def facts(name, e, act):
             "session_id": e.get("session_id"), "sides": sides_by_parent().get(name, [])}
 
 
+def last_seen(e, f=None):
+    """Issue #323: the newest roster timestamp of a row (plus the tick facts' lastActive when given), 0 when none."""
+    ts = [to_epoch(e.get(k)) for k in LAST_KEYS] + [(f or {}).get("lastActive") or 0]
+    return max(ts)
+
+
+def cheap_keep(name, e, act):
+    """Issue #323: True when the roster row alone says fleet ls / tick must show it (no transcript reads)."""
+    if (e.get("role") or "worker") not in HIDE_ROLES or (e.get("status") or "live") == "live":
+        return True
+    if (acp_alive(name) if e.get("transport") == "acp" else (e.get("pane") or "") in act):
+        return True
+    last = last_seen(e)
+    return not last or NOW - last < HIDE_AFTER or recent_unread(name) > 0 or bool(sides_by_parent().get(name))
+
+
+def hidden(f, e):
+    """Issue #323: fleet ls / tick hide a row only when it is a worker or probe that is not live, has no live pane or
+    host, no running side run, no unread inbox line newer than the cutoff (or with no time), goal not active, ACTION -, and its newest timestamp is older than
+    FLEET_LS_HIDE_SECS (a row with no timestamp at all is shown). Desks, live lanes and anything pending always show."""
+    if f["role"] not in HIDE_ROLES or f["status"] == "live" or f["paneAlive"] or f.get("sides"):
+        return False
+    if (f["unread"] and recent_unread(f["name"])) or f["goalState"] == "active" or f["action"] != "-":
+        return False
+    last = last_seen(e, f)
+    return bool(last) and NOW - last >= HIDE_AFTER
+
+
+def hidden_footer(n):
+    """Issue #323: the one footer line under fleet ls / tick when rows were hidden ('' when none)."""
+    if not n:
+        return ""
+    return "(%d quiet lane%s hidden: parked, goal not active, no new mail, idle over %s (FLEET_LS_HIDE_SECS); --all shows them)" % (
+        n, "" if n == 1 else "s", age(NOW - HIDE_AFTER))
+
+
+def cmd_lsfilter(args):
+    """Issue #323, for bin/fleet cmd_ls: one visible roster name per line, then '#footer <line>' when rows were
+    hidden. The roster-only check runs first, so only old quiet rows pay for the goal and transcript reads."""
+    r = load_roster()
+    act = pane_activity()
+    n = 0
+    for name in sorted(r):
+        e = r[name]
+        if not isinstance(e, dict):
+            continue
+        if cheap_keep(name, e, act) or not hidden(facts(name, e, act), e):
+            print(name)
+        else:
+            n += 1
+    if n:
+        print("#footer " + hidden_footer(n))
+
+
 def age(last):
     if not last:
         return "never"
@@ -989,9 +1057,14 @@ def cmd_tick_table(args):
     if "--json" in args:
         print(json.dumps(fs, indent=1))
         return
+    footer = ""
+    if "--all" not in args:  # issue #323: the text table hides old quiet rows like fleet ls; --json never does
+        r = load_roster()
+        keep = [f for f in fs if not hidden(f, r.get(f["name"]) or {})]
+        footer, fs = hidden_footer(len(fs) - len(keep)), keep
     sr = side_roster()
     gone = sr.gone_lines(load_roster(), NOW) if sr else []
-    if not fs:
+    if not fs and not footer:
         print("(no lanes)")
         for ln in gone:
             print(ln)
@@ -1016,6 +1089,8 @@ def cmd_tick_table(args):
         print("  ".join(r[i].ljust(w[i]) for i in range(8)).rstrip())
         for s in (f or {}).get("sides", []):
             print(s["line"])
+    if footer:
+        print(footer)
     for ln in gone:
         print(ln)
     dl = desks_line(load_roster())
@@ -1599,7 +1674,8 @@ def cmd_restoreplan(args):
 
 if __name__ == "__main__":
     {"tick": cmd_tick, "facts": cmd_facts, "scan": cmd_scan, "handoff": cmd_handoff,
-     "compactcount": cmd_compactcount, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait}[sys.argv[1]](sys.argv[2:])
+     "compactcount": cmd_compactcount, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait,
+     "lsfilter": cmd_lsfilter}[sys.argv[1]](sys.argv[2:])
 PY
 
 pyh() { FLEET_KIT_LIB=$HERE/../lib python3 -I -c "$PYLIB" "$@"; }
@@ -2150,6 +2226,7 @@ case $sub in
   handoff) cmd_handoff "$@" ;;
   forget) cmd_forget "$@" ;;
   restore) cmd_restore "$@" ;;
+  lsfilter) need python3; pyh lsfilter "$@" ;;  # issue #323: internal, bin/fleet cmd_ls reads it
   -h|--help|help) usage ;;
   *) usage ;;
 esac

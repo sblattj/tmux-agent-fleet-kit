@@ -140,8 +140,9 @@ seconds, default 5) sets the pid-less grace, for tests. Readers take no lock.
 ```
 fleet launch [--cli claude|codex|opencode|kiro|agy] [--role R] [--model M] [--dir D] [--split right|left|above|below --of NAME [--size PCT] | --split-right-of NAME] [--dry-run] [--no-proof] [--yes]
              <name> goal <condition.txt> | prompt <text|file> | desk [text|file] | resume <session-id>
-fleet ls                      roster + liveness (pane alive?) + mesh=yes|no, one line per lane; items=N bundle="R" or
-                              items=N BUNDLED-NO-REASON when the goal names 2+ issue/PR refs (issue #152)
+fleet ls [--all]              roster + liveness (pane alive?) + mesh=yes|no, one line per lane; items=N bundle="R" or
+                              items=N BUNDLED-NO-REASON when the goal names 2+ issue/PR refs (issue #152). Old quiet
+                              rows are hidden unless --all, with one footer line counting them (issue #323, below)
 fleet attach                  tmux attach -t $FLEET_TMUX_SESSION
 fleet layout                  print the tmux window/pane map
 fleet stop <name>             kill that pane (asks nothing; used by tests and retire)
@@ -1211,7 +1212,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `PLANNER_RESPONSE` containing `<!-- GOAL_COMPLETE -->` -> achieved, `<!-- GOAL_CANCELLED -->` -> stopped (since = that
   row's `created_at`). Only PLANNER_RESPONSE rows count: the USER_INPUT metadata quotes both markers (PROVEN 1.5.13).
   No goal ever set -> `none`.
-- `fleet tick [--json]`: read-only. Prints one row per lane: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION,
+- Hidden rows (issue #323): `fleet ls` and the `fleet tick` text table hide a worker or probe row that is not `live`, has no live pane or ACP host, no running side run, no unread inbox line newer than the cutoff, goal not `active` and ACTION `-`, with its newest roster time (lastActive, parkedAt, resumedAt, compactedAt, at, or tick's last activity) older than `FLEET_LS_HIDE_SECS` (default 86400; a row with no time is shown). Desks and other roles, live lanes, active goals, new mail and any ACTION always show. When rows were hidden, one footer line follows the table: `(N quiet lanes hidden: parked, goal not active, no new mail, idle over 24h (FLEET_LS_HIDE_SECS); --all shows them)`. `--all` shows every row and no footer; `fleet tick --json`, its hooks, cleanup and restore never filter. If the filter fails (`fleet-lifecycle lsfilter`), `fleet ls` shows every row.
+- `fleet tick [--json] [--all]`: read-only. Prints one row per lane (old quiet rows hidden unless `--all`, above): NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION,
   where ACTION is `park` when: role is worker (never a desk, nor a roster entry with a retired role) AND (goal achieved OR goal stopped
   > 600 s) AND no unread inbox line younger than 3600 s. Goal `none` workers: ACTION `orchestrator-decides`. A worker
   that would be `park` but owns a pr-loop in state `waiting-on-us` gets ACTION `keep-pr-loop` (issue #115), unless its
