@@ -1567,8 +1567,28 @@ def live_despite_status(to, entry, roster=None):
         except PermissionError:
             pass  # running, owned by someone else
         except (OSError, ValueError, TypeError, OverflowError):
-            return False
+            # issue #357: the recorded pid is gone while the lane still runs in its pane (the agent restarted under
+            # its wrapper). The launcher refuses a reopen on the pane alone, so ask the pane itself.
+            return pane_runs_lane(pane, to)
     return True
+
+
+def pane_runs_lane(pane, to):
+    """Issue #357: True when `pane`'s own process is <to>'s launch wrapper of this fleet (`<state>/launch/<to>.sh`)
+    and it still has a child (the agent: the wrapper exits when its CLI does). A pane holding a bare shell, another
+    lane's wrapper or another fleet's, or anything tmux or ps can't answer, is False."""
+    out = (_tmux_out("display-message", "-p", "-t", pane, "#{pane_pid}") or "").strip()
+    if not out.isdigit():
+        return False
+    try:
+        cmd = subprocess.run(["ps", "-o", "command=", "-p", out], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=15, universal_newlines=True).stdout.strip()
+        kids = subprocess.run(["pgrep", "-P", out], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=15, universal_newlines=True).stdout.split()
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    want = os.path.realpath(os.path.join(state_dir(), "launch", "%s.sh" % to))
+    return bool(kids) and any(os.path.realpath(a) == want for a in cmd.split()[1:])
 
 
 def heal_live(to):

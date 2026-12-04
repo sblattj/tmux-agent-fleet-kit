@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,7 +29,10 @@ case "$3" in
   capture-pane)
     if [ -f "$0.typed" ]; then cat "$0.typed"; elif [ -f "$0.screen" ]; then cat "$0.screen"; else printf '\342\235\257 \n'; fi ;;
   display-message)
-    if [ "$4" = "-p" ]; then printf '2\t0\t0\n'; fi ;;
+    case "$*" in
+      *pane_pid*) if [ -f "$0.panepid" ]; then cat "$0.panepid"; fi ;;
+      *) if [ "$4" = "-p" ]; then printf '2\t0\t0\n'; fi ;;
+    esac ;;
   send-keys)
     if [ "$6" = "-l" ]; then lit=$7; [ "$lit" = "--" ] && lit=$8; printf '\342\235\257 %s\n' "$lit" > "$0.typed"; elif [ "$6" = "Enter" ]; then rm -f "$0.typed"; fi ;;
   set-buffer) printf '%s' "$7" > "$0.buf" ;;
@@ -688,6 +692,47 @@ class TestReopen(MeshBase):
         res = mesh.deliver("alpha", "cl", "x")
         self.assertEqual(calls(self.fleet), [["reopen", "cl", "--for-message"]])
         self.assertIn("reopened cl", res)
+
+    def _wrapper(self, lane):
+        """issue #357: a running `bash <state>/launch/<lane>.sh` with a child, as the fake pane's own process."""
+        d = os.path.join(self.state, "launch")
+        os.makedirs(d, exist_ok=True)
+        sh = os.path.join(d, "%s.sh" % lane)
+        with open(sh, "w") as f:
+            f.write("sleep 30\nexit 0\n")
+        p = subprocess.Popen(["bash", sh])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        for _ in range(100):  # bounded: the wrapper's child shows up within 5 s
+            if subprocess.run(["pgrep", "-P", str(p.pid)], stdout=subprocess.PIPE).stdout.strip():
+                break
+            time.sleep(0.05)
+        with open(self.tmux + ".panepid", "w") as f:
+            f.write("%d\n" % p.pid)
+        return p
+
+    def test_parked_row_with_a_dead_pid_over_its_running_wrapper_is_woken(self):
+        """#357 acceptance: the recorded pid is gone but the pane still runs the lane's own wrapper and agent."""
+        q = subprocess.Popen(["true"])
+        q.wait()
+        self._parked("cl", pid=q.pid)
+        self.panes("%1", "%3")
+        self._wrapper("cl")
+        os.environ["FAKE_FLEET_FAIL"] = "1"
+        os.environ["FAKE_FLEET_ERR"] = self.ALREADY
+        res = mesh.deliver("alpha", "cl", "wake the desk")
+        self.assertNotIn("FAILED", res)
+        self.assertFalse(os.path.exists(self.fleet + ".argv"), "no reopen for a pane running the lane")
+        self.assertTrue(keys(self.tmux), "the live pane got its typed wake")
+        self.assertEqual(mesh.load_roster()["cl"]["status"], "live")
+
+    def test_parked_row_with_a_dead_pid_over_another_lanes_wrapper_still_reopens(self):
+        q = subprocess.Popen(["true"])
+        q.wait()
+        self._parked("cl", pid=q.pid)
+        self.panes("%1", "%3")
+        self._wrapper("oc")  # the pane runs some other lane's wrapper: never taken for cl
+        res = mesh.deliver("alpha", "cl", "x")
+        self.assertEqual(calls(self.fleet), [["reopen", "cl", "--for-message"]])
 
     def test_reopen_refused_as_already_live_after_a_racing_launch_is_healed(self):
         """The pane is not listed when deliver looks; a launch lands it before the reopen, which then refuses."""
