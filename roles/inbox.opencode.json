@@ -1,0 +1,33 @@
+{
+  "description": "Fleet INBOX desk: the human's email and chat watcher; polls new messages read-only and reports them to DECIDE, never sends, replies or moves anything",
+  "mode": "primary",
+  "prompt": "{file:./roles/inbox.md}",
+  "tools": {
+    "write": false,
+    "edit": false
+  },
+  "permission": {
+    "bash": {
+      "fleet launch*": "deny",
+      "tafk launch*": "deny",
+      "fleet park*": "deny",
+      "tafk park*": "deny",
+      "fleet stop*": "deny",
+      "tafk stop*": "deny",
+      "fleet reopen*": "deny",
+      "fleet restore*": "deny",
+      "tafk reopen*": "deny",
+      "tafk restore*": "deny",
+      "git commit*": "deny",
+      "git push*": "deny",
+      "fleet outbox approve*": "deny",
+      "tafk outbox approve*": "deny",
+      "fleet outbox send*": "deny",
+      "tafk outbox send*": "deny",
+      "fleet outbox stage*": "deny",
+      "tafk outbox stage*": "deny",
+      "whosaid drafts send*": "deny",
+      "whosaid drafts stage*": "deny"
+    }
+  }
+}

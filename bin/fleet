@@ -151,7 +151,7 @@
 #                                 open as a pane on that side of NAME's pane instead of a new window
 #   --split-right-of NAME         same as --split right --of NAME
 #   --size PCT                    with a split: the new pane's share of NAME's pane, 1-99 percent
-#   --role route|decide|watch|learn|auth|browse|listen|outbox|worker|probe
+#   --role route|decide|watch|learn|auth|browse|listen|outbox|inbox|worker|probe
 #                                 role context + deny list (default worker; desk mode defaults to decide)
 #                                 the old names orchestrator, desk and listener are refused in every mode (renamed route, decide, watch)
 #                                 except in resume mode, which fleet reopen uses for live pre-desks lanes;
@@ -738,7 +738,7 @@ cmd_launch() {
     desk) die "role desk is renamed decide (--role decide)" ;;
     listener) die "role listener is renamed watch (--role watch)" ;;
   esac
-  case $role in route|decide|watch|learn|auth|browse|listen|outbox|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|listen|outbox|worker|probe)" ;; esac
+  case $role in route|decide|watch|learn|auth|browse|listen|outbox|inbox|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|listen|outbox|inbox|worker|probe)" ;; esac
   # issue #318: #301 Q2 proved the probe's tools allowlist over ACP for claude (claude-agent-acp, the pinned version) only
   [ "$role" != probe ] || [ "$transport" != acp ] || [ "$cli" = claude ] \
     || die "--transport acp: role probe stays on tmux for --cli $cli (its tool allowlist is proven over ACP for claude only, issues #301, #318)"
@@ -1083,7 +1083,7 @@ cmd_launch() {
       exports="export $SKIPVAR=1 FLEET_MESH=$(printf '%q' "$ROOT/lib/fleet_mesh.py")"  # role hooks: mirror SendMessage, add skill add-ons (#82)
       cenv=("$SKIPVAR=1" "FLEET_MESH=$ROOT/lib/fleet_mesh.py")  # the same env, raw, for the ACP meta (#296)
       # issue #5: a standing desk never hands its session to a background job on exit (that job would keep the name)
-      case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth|*:browse|*:listen|*:outbox) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1"; cenv+=(CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1) ;; esac
+      case $mode:$role in desk:*|*:route|*:decide|*:watch|*:learn|*:auth|*:browse|*:listen|*:outbox|*:inbox) exports="$exports CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1"; cenv+=(CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF=1) ;; esac
       # issue #147: cost mode drops the Artifact tool's schema (about 12-16k tokens a session). Here, before the --env
       # lines, so --env CLAUDE_CODE_DISABLE_ARTIFACT=0 opts a lane back in; never in launch.json, so a reopen after
       # the mode is off goes without it. Mode off: not exported.

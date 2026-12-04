@@ -24,11 +24,11 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   default = "sonnet"     # every role without its own line
   route = "opus"
 
-  [wake]                 # event | cron:30m | expiry (auth only); unset = today's role-file duties
+  [wake]                 # event | cron:30m | expiry (auth only); unset = today's role-file duties (inbox: cron:15m)
   watch = "event"
   auth = "expiry"
 
-  [idle_park]            # a duration or "off" (kit default); auth, watch, learn, browse, outbox only
+  [idle_park]            # a duration or "off" (kit default); auth, watch, learn, browse, outbox, inbox only
   auth = "15m"
 
   [register_renew]       # a hook `fleet tick` runs when due
@@ -44,7 +44,7 @@ preset beats the kit default. No file and the mode off means today's behavior. A
 as a whole (kit defaults, one warning on stderr), so a typo never stops a launch.
 Cost-mode preset (COST_PRESET), in parts (issue #267): model (sonnet for every Claude role; a worker whose goal
 complexity is at least cost_worker_top_model_min_complexity gets opus), wake (event for the desks but auth, expiry),
-idle_park (15m for auth, watch, learn and browse; never listen: LISTEN is never parked, issue #230) and auto (WATCH,
+idle_park (15m for auth, watch, learn, browse and inbox; never listen: LISTEN is never parked, issue #230) and auto (WATCH,
 LEARN and LISTEN automated ticks off, done by fleet cost-mode). Only the parts that are on apply; the default set is
 COST_DEFAULT_PARTS (every part but model, so the mode never changes a model unless asked: `fleet cost-mode on model`
 or `on all`). The mode is $FLEET_COST_MODE (on|off) with $FLEET_COST_MODE_PARTS (a comma list or all; unset: the
@@ -56,18 +56,22 @@ import os
 import re
 import sys
 
-ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox", "worker")
+ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox", "inbox", "worker")
 MODEL_ROLES = ROLES + ("probe",)  # [model] also takes probe (a probe lane resolves its model like any role)
-DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX")
-# issue #230: OUTBOX is a default desk now (it was opt-in under #151); a roles.toml desks line still picks the set
-OPT_IN_DESKS = ()
+DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX", "INBOX")
+# issue #230: OUTBOX is a default desk now (it was opt-in under #151); a roles.toml desks line still picks the set.
+# issue #345: INBOX (mail and chat) is opt-in: only a desks line or `fleet desks up --only INBOX` starts it
+OPT_IN_DESKS = ("INBOX",)
 KIT_DESKS = tuple(d for d in DESKS if d not in OPT_IN_DESKS)
 REQUIRED_DESKS = ("ROUTE", "DECIDE")
 # ROUTE runs the tick, DECIDE is where the human answers, and LISTEN (issue #230) follows live calls: never parked
-PARKABLE = ("auth", "watch", "learn", "browse", "outbox")
+PARKABLE = ("auth", "watch", "learn", "browse", "outbox", "inbox")
 NEVER_PARKED = {"route": "ROUTE runs the tick", "decide": "DECIDE is where answers are typed",
                 "listen": "LISTEN follows live calls as they happen"}
 KIT_MODEL = {"claude": "opus"}
+# issue #345: the kit's own wake per role (unset for the rest: today's role-file duties). INBOX polls, so it needs a
+# timer; the cost-mode wake preset never names it, so the mode never turns its poll into event
+KIT_WAKE = {"inbox": "cron:15m"}
 TABLES = ("model", "wake", "idle_park", "register_renew", "cli")
 # issue #316: [cli] worker, the default CLI of a worker lane; desks keep fleet desks up --cli
 CLIS = ("claude", "codex", "opencode", "kiro", "agy")
@@ -85,7 +89,7 @@ COST_PRESET = {
     "wake": {"route": "event", "decide": "event", "watch": "event", "learn": "event", "browse": "event", "listen": "event",
              "outbox": "event",
              "auth": "expiry"},
-    "idle_park": {"auth": "15m", "watch": "15m", "learn": "15m", "browse": "15m"},  # never listen (#230)
+    "idle_park": {"auth": "15m", "watch": "15m", "learn": "15m", "browse": "15m", "inbox": "15m"},  # never listen (#230)
 }
 COST_TOP_MODEL = "opus"
 # issue #267: the preset's parts, each its own switch. model is off unless asked for, so cost mode never forces sonnet
@@ -543,7 +547,7 @@ def explain(setting, role=None, cli="claude", settings=None, goal=None, mode=Non
                 return v, "cost-mode", why
         if setting == "model":
             return KIT_MODEL.get(cli), "kit", ""
-        return (None, "kit", "") if setting == "wake" else ("off", "kit", "")
+        return (KIT_WAKE.get(role), "kit", "") if setting == "wake" else ("off", "kit", "")
     if setting in KIT_TOP:
         return (s[setting], "file", "") if setting in s else (KIT_TOP[setting], "kit", "")
     v, src = resolve(setting, role, cli=cli, settings=s)

@@ -59,3 +59,13 @@ probes too, each on LISTEN's own auto switch. LISTEN is never parked and sends e
 keeps feeds only, and never messages ROUTE. The same
 CDP tab-hop advice as for `watch` applies to a `listen` session that reads a chat web app. The `SessionStart` hook
 that arms the live-call watch is now `listen.claude.json`, not `watch.claude.json`.
+
+## Note for the `inbox` role (INBOX desk, #345)
+
+INBOX is opt-in: no kit default starts it; a roles.toml `desks` line or `fleet desks up --only INBOX` does. It runs
+`fleet inbox poll` on the kit's `cron:15m` wake (a roles.toml `[wake]` entry beats it; the cost-mode preset never
+turns it into `event`, since a poll needs a timer), reads email and chat read-only (chat from a local cache sync, never
+the chat app), and sends DECIDE only `TASK-CANDIDATE`, `FYI` and ask lines. Its files start from `watch`'s and add
+denies for `fleet outbox stage` and the chat stager's `drafts send` and `drafts stage`, on top of `watch`'s
+`outbox approve|send`: a reply is a draft handed to OUTBOX with `fleet outbox add`. PRs, tickets and feeds stay
+`watch`'s. Idle-parkable like `watch` (roles.toml `idle_park`, 15m under the cost-mode preset); not a night desk.

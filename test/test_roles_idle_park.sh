@@ -56,7 +56,7 @@ action() { # name now-epoch
 
 printf '{}\n' > "$FLEET_STATE/roster.json"
 cp "$FIX/claude-achieved.jsonl" "$FLEET_CLAUDE_HOME/projects/slug/$(uid 81).jsonl"
-for d in route:ROUTE decide:DECIDE auth:AUTH watch:WATCH; do
+for d in route:ROUTE decide:DECIDE auth:AUTH watch:WATCH inbox:INBOX; do  # INBOX: issue #345
   p=$(mkwin "${d#*:}")
   addlane "${d#*:}" claude "${d%%:*}" "$(uid 81)" "$p"
 done
@@ -64,7 +64,7 @@ NOW=$(date +%s)   # every desk was last active at about this second (live pane, 
 IDLE16=$((NOW + 960)); IDLE14=$((NOW + 840))
 
 # ---- no file: today's behavior, every desk `-`, however idle
-for d in ROUTE DECIDE AUTH WATCH; do
+for d in ROUTE DECIDE AUTH WATCH INBOX; do
   eq "no file: $d stays - at 16 min idle" "-" "$(action $d $IDLE16)"
 done
 eq "no file: a desk may not be parked (today's refusal text)" 1 "$("$LC" park AUTH 2>&1 | grep -c 'is a standing desk (role auth) and is never parked')"
@@ -75,12 +75,20 @@ cat > "$T/roles.toml" <<'TOML'
 auth = "15m"
 watch = "off"
 TOML
+# wake event: the kit's cron:15m wake would leave INBOX an unread WAKE line, and an unread line blocks a park
+printf '[idle_park]\ninbox = "15m"\n[wake]\ninbox = "event"\n' > "$T/inbox.toml"
 export FLEET_ROLES_FILE=$T/roles.toml
 eq "AUTH idle_park 15m, idle 16 min: park" park "$(action AUTH $IDLE16)"
 eq "AUTH idle_park 15m, idle 14 min: -" "-" "$(action AUTH $IDLE14)"
 eq "WATCH idle_park off, idle 16 min: -" "-" "$(action WATCH $IDLE16)"
 eq "ROUTE (no idle_park line) stays - at 16 min" "-" "$(action ROUTE $IDLE16)"
 eq "DECIDE (no idle_park line) stays -" "-" "$(action DECIDE $IDLE16)"
+eq "INBOX (no idle_park line) stays - at 16 min (#345)" "-" "$(action INBOX $IDLE16)"
+out=$("$LC" park INBOX 2>&1); rc=$?
+t "park INBOX (no idle_park) refused with the roles.toml hint (#345)" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "is a standing desk (role inbox) and is never parked" && printf "%s" "$2" | grep -qF "(set idle_park in roles.toml"' _ "$rc" "$out"
+rm -f "$FLEET_STATE/inbox/INBOX.jsonl"  # the earlier no-file ticks woke INBOX on the kit's cron:15m; that unread line blocks a park
+eq "INBOX idle_park 15m, idle 16 min: park (#345)" park "$(FLEET_ROLES_FILE=$T/inbox.toml action INBOX $IDLE16)"
+eq "INBOX idle_park 15m, idle 14 min: - (#345)" "-" "$(FLEET_ROLES_FILE=$T/inbox.toml action INBOX $IDLE14)"
 # ROUTE is never parked even if the file asks: the file check refuses the key, so the whole file is ignored (AUTH -)
 cat > "$T/bad.toml" <<'TOML'
 [idle_park]

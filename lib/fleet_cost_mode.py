@@ -52,7 +52,7 @@ import fleet_auto  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_roles  # noqa: E402
 
-DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox")
+DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox", "inbox")
 SOURCE_TIMEOUT = 10
 CACHE_SECS = 60
 WARN_PCT = 80

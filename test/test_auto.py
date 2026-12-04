@@ -146,7 +146,7 @@ class TestAuto(unittest.TestCase):
         p = self.fleet("desks", "status", env={"FLEET_ROLE": "worker", "FLEET_NAME": "lane-a"})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         lines = {ln.split()[0]: ln for ln in p.stdout.splitlines() if ln.strip()}
-        self.assertEqual(set(lines), {"ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX"})  # #230: OUTBOX by default
+        self.assertEqual(set(lines), {"ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX", "INBOX"})  # #230: OUTBOX by default; #345: INBOX gets an opt-in line
         self.assertIn("auto: off (since 14:02, back on at 16:02)", lines["WATCH"])
         self.assertIn("auto: on", lines["LEARN"])
 

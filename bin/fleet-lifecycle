@@ -29,7 +29,7 @@
 #                                     resume. An explicit reopen runs the spend guard: at cost_cap it fails with
 #                                     `FAIL spend N of cap M today (cost mode): pass --yes to launch anyway` unless
 #                                     --yes (a --for-message reopen and fleet restore are never gated). A standing desk
-#                                     (ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX under its own name) comes back through
+#                                     (ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX INBOX under its own name) comes back through
 #                                     `fleet desks up --only NAME --reopen NAME [--resume]`, into its own window
 #                                     (deskA/deskB/deskC) and place; when that brings no new pane (its window partner is down)
 #                                     it warns and falls back to the plain launch, a window of its own (issue #143)
@@ -75,7 +75,7 @@
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
 # tick or cleanup, and fleet park refuses it without --force); orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
 # replaced by the four desks): `fleet forget` it; - = nothing. Workers are parked by goal state; route, decide and listen (#230) never are.
-# A watch/learn/auth/browse/outbox desk is parked (action park, `fleet park NAME`) only when roles.toml sets idle_park for its role
+# A watch/learn/auth/browse/outbox/inbox desk is parked (action park, `fleet park NAME`) only when roles.toml sets idle_park for its role
 # (issue #143), it is live and idle that long, and no unread inbox line is under 3600 s old; a message reopens it. Without
 # idle_park, `fleet park` refuses a standing desk (retire one with `fleet handoff NAME` then `fleet stop NAME`).
 # Stopped-since time, in order: roster goalStoppedAt (epoch secs or ISO), the transcript record's timestamp
@@ -677,10 +677,10 @@ def pr_loop_waiting(name):
 
 def desk_idle_park_secs(role):
     """Issue #143: seconds a standing desk of this role may sit idle before it is parked (roles.toml idle_park), or
-    None. Only auth, watch, learn, browse and outbox can be set; ROUTE (runs the tick), DECIDE (where the human answers)
+    None. Only auth, watch, learn, browse, outbox and inbox can be set; ROUTE (runs the tick), DECIDE (where the human answers)
     and LISTEN (follows live calls, issue #230) are never parked. No file, `off` and any error read as None, so today's
     behavior holds."""
-    if role not in ("auth", "watch", "learn", "browse", "outbox"):
+    if role not in ("auth", "watch", "learn", "browse", "outbox", "inbox"):
         return None
     lib = os.environ.get("FLEET_KIT_LIB")
     if not lib:
@@ -727,7 +727,7 @@ def desk_parked_by_design(e):
     roles.toml. A legacy row with no stamp keeps the #143 rule: parked while idle_park is set now."""
     e = e if isinstance(e, dict) else {}
     role = e.get("role") or ""
-    if e.get("status") != "parked" or role not in ("auth", "watch", "learn", "browse", "outbox"):  # never listen (#230)
+    if e.get("status") != "parked" or role not in ("auth", "watch", "learn", "browse", "outbox", "inbox"):  # never listen (#230)
         return False
     if "idleParked" in e:
         return e.get("idleParked") is True
@@ -891,20 +891,22 @@ def print_chrome_tabs():
 
 
 def desks_line(r):
-    """'WARN desks down: ...' when window deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN) or deskC (LISTEN over BROWSE |
+    """'WARN desks down: ...' when window deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN, INBOX under LEARN once opted in, issue #345) or deskC (LISTEN over BROWSE |
     OUTBOX, issue #208) has a dead or missing desk pane
     (issue #9: lanes report to ROUTE and ask DECIDE, so a fleet without them runs unanswered), else ''."""
     rc, out = tm("list-panes", "-a", "-F", "#{pane_id} #{pane_dead}")
     live = set(ln.split()[0] for ln in (out.splitlines() if rc == 0 else []) if ln.endswith(" 0"))
     bad = []
     fdesks = roles_file_desks()
-    for win, desks in (("deskA", ("ROUTE", "DECIDE", "AUTH")), ("deskB", ("WATCH", "LEARN")),
+    for win, desks in (("deskA", ("ROUTE", "DECIDE", "AUTH")), ("deskB", ("WATCH", "LEARN", "INBOX")),
                        ("deskC", ("LISTEN", "BROWSE", "OUTBOX"))):
         why = []
         for d in desks:
             e = r.get(d) if isinstance(r.get(d), dict) else None
             # issue #143: a desk roles.toml leaves out of desks, or one idle-parked by roles.toml idle_park, is down on purpose
             if (fdesks is not None and d not in fdesks) or desk_off(d) or desk_parked_by_design(e):
+                continue
+            if d == "INBOX" and e is None and fdesks is None:  # issue #345: opt-in; never run here is not down
                 continue
             pane = (e or {}).get("pane") or ""
             if not pane or (e or {}).get("status") in ("parked", "done"):
@@ -1506,7 +1508,7 @@ def cmd_ctxtokens(args):
     print(n)
 
 
-DESK_ROLES = ("route", "decide", "watch", "learn", "auth", "browse", "listen", "outbox")
+DESK_ROLES = ("route", "decide", "watch", "learn", "auth", "browse", "listen", "outbox", "inbox")
 
 
 def pid_alive(pid):
@@ -1648,7 +1650,7 @@ cmd_park() {
   if desk_is_off "$name"; then :  # issue #268: fleet desks off parks any desk it turned off
   else case $(roster_get "$name" role) in  # standing desks are never parked (fleet-rules) unless roles.toml sets idle_park for the role (#143)
     route|decide|listen) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name" ;;
-    watch|learn|auth|browse|outbox)
+    watch|learn|auth|browse|outbox|inbox)
       v=$(python3 "$HERE/../lib/fleet_roles.py" get idle_park "$(roster_get "$name" role)" 2>/dev/null || true)
       case $v in
         ''|off) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name (set idle_park in roles.toml to let it idle-park); fleet desks off $name turns it off until fleet desks on" ;;
@@ -1756,7 +1758,7 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
   # fails, or exits 0 without a new live pane for NAME (its window partner is down: `no live ROUTE: AUTH not
   # launched`), falls back with a WARN.
   local name=$1 role=$2 fresh=$3 cli=$4 dir=$5 model=$6 np=$7 fb=$8 old new file rc=0
-  case $name:$role in ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox) ;; *) return 1 ;; esac
+  case $name:$role in ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox|INBOX:inbox) ;; *) return 1 ;; esac
   old=$(roster_get "$name" pane)
   set -- desks up --only "$name" --reopen "$name" --cli "${cli:-claude}" --dir "$dir"
   if [ "$fresh" = 1 ]; then
@@ -1925,7 +1927,7 @@ cmd_reopen() {
     return
   fi
   local live='{"status":"live","parkedAt":null,"nightParked":false}'  # issue #269: a reopen ends a night park
-  case $role in route|decide|watch|learn|auth|browse|listen|outbox) live='{"status":"live","parkedAt":null,"idleParked":false,"nightParked":false}' ;; esac
+  case $role in route|decide|watch|learn|auth|browse|listen|outbox|inbox) live='{"status":"live","parkedAt":null,"idleParked":false,"nightParked":false}' ;; esac
   if reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb"; then
     roster_merge "$name" "$live"
     flog "$name reopened fresh=$fresh (fleet desks up, its desk window)"
@@ -2118,7 +2120,7 @@ cmd_cleanup() {
     drole=$(roster_get "$n" role); idp=
     case $drole in
       route|decide|listen) idp=false ;;  # listen: never parked (#230)
-      watch|learn|auth|browse|outbox)
+      watch|learn|auth|browse|outbox|inbox)
         case $(python3 "$HERE/../lib/fleet_roles.py" get idle_park "$drole" 2>/dev/null || true) in ''|off) idp=false ;; *) idp=true ;; esac ;;
     esac
     roster_merge "$n" "$(jq -n --arg at "$(now)" --arg r "$(resume_cmd "$n")" --arg idp "$idp" \

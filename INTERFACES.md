@@ -1010,6 +1010,13 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `--only` that leaves it out prints `OUTBOX not in roles.toml desks: left down` (or `not in --only`). It is split
   as the whole right column of deskC (the `--dry-run` line is `window deskC: LISTEN over BROWSE (left) | OUTBOX (right)`), deskC is tidied to
   `OK deskC layout: LISTEN over BROWSE | OUTBOX`, and the last line carries ` | OUTBOX=%N` after BROWSE while it runs. Before #208 it sat below DECIDE in deskA.
+  INBOX (role inbox, issue #345) is opt-in (`fleet_roles.OPT_IN_DESKS`): it is launched only when a `roles.toml` `desks`
+  line or `--only` names it, or, with neither, when the roster already has an INBOX row of role inbox. Otherwise a run
+  prints nothing about it (a desks line or `--only` without it prints `INBOX not in roles.toml desks: left down` or
+  `not in --only`). It is split below LEARN at 40% of the right column of deskB (with LEARN down: right of WATCH; with
+  both down: its own window, named deskB), deskB is tidied to `OK deskB layout: WATCH | LEARN over INBOX`, the
+  `--dry-run` deskB lines append ` over INBOX`, and the last line carries ` / INBOX=%N` after LEARN while it runs.
+  `fleet desks restart INBOX` works; `fleet tick` counts a missing INBOX as down only once it is opted in.
 - Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all seven are live
   nothing changes (no launch, rename or tag). A dead right desk is relaunched split right of the live left one; a dead
   left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB`/`deskC` only
@@ -1042,7 +1049,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 ### fleet desks status (bin/fleet-desks, issue #142)
 - `fleet desks status`: read-only, any role (bin/fleet skips the role guard for it). One line per desk, ROUTE DECIDE
   AUTH WATCH LEARN BROWSE LISTEN: `live (pane %N)`, `down` (roster pane gone), `not in roles.toml desks` or `not launched` (OUTBOX gets
-  a line like every desk since issue #230); WATCH, LEARN and LISTEN add
+  a line like every desk since issue #230; INBOX, issue #345, `not launched (opt-in: name it in desks, or desks up --only INBOX)`); WATCH, LEARN and LISTEN add
   `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
 
 ### fleet desks restart (bin/fleet-desks-restart, issue #161)
@@ -1121,14 +1128,14 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - File: `$FLEET_ROLES_FILE`, else `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/roles.toml`. A TOML
   subset: `[table]`, `key = value`, `"strings"` (JSON escapes) or `'literal'`, integers, booleans, one-line string
   lists (trailing comma allowed), `#` comments outside quotes. Roles: route decide auth watch learn browse outbox worker.
-- Top level: `desks` (list of ROUTE DECIDE AUTH WATCH LEARN BROWSE OUTBOX, no repeats, must hold ROUTE and DECIDE;
-  with no file the default is every desk, OUTBOX included since issue #230),
+- Top level: `desks` (list of ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX INBOX, no repeats, must hold ROUTE and DECIDE;
+  with no file the default is every desk but INBOX, OUTBOX included since issue #230; INBOX, issue #345, is opt-in),
   `cost_tag` (`[A-Za-z0-9._:/#-]+`). Tables: `[model]` (role or `default` = model name; Claude lanes only),
   `[wake]` (role or `default` = `event` | `cron:<D>` | `expiry`, expiry for auth only), `[idle_park]` (auth watch
-  learn browse or `default` = `<D>` | `off`; route, decide and worker are refused), `[register_renew]` (`every` D and
+  learn browse outbox inbox or `default` = `<D>` | `off`; route, decide and worker are refused), `[register_renew]` (`every` D and
   `run` CMD required, `timeout` D optional). D is `<N>m|h|d`, N >= 1. Anything else is an error.
 - Resolution: CLI flag > file > cost-mode preset (issue #147, see Cost mode) > kit. Kit: model `opus` for claude and nothing for other CLIs, desks all six,
-  idle_park `off`, wake / cost_tag / register_renew unset. A file that fails the check is ignored whole: one stderr
+  idle_park `off`, wake unset but `inbox` = `cron:15m` (issue #345, source `kit`, kept under the cost-mode preset), cost_tag / register_renew unset. A file that fails the check is ignored whole: one stderr
   line `fleet: PATH: line N: key K: why; using the kit defaults (fleet roles check)`, then the kit values.
 - CLI: `fleet roles path | show [--json] | get SETTING [ROLE] [--cli C] [--source] | check [--json]`. `get` prints the
   value (lists space-joined, register_renew as JSON, unset as an empty line); `--source` adds TAB `file|kit`. `check`

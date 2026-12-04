@@ -5,7 +5,7 @@ interval here is a floor, not an exact period: a `cron:30m` wake fires on the fi
 the last one, and a register_renew with every = "30m" runs on the first tick that finds the last run 30 minutes old.
 Nothing wakes a lane while ROUTE is not ticking.
 
-  wake cron:D    a live desk lane (route decide auth watch learn browse listen outbox) whose resolved wake is cron:D gets a mesh
+  wake cron:D    a live desk lane (route decide auth watch learn browse listen outbox inbox) whose resolved wake is cron:D gets a mesh
                  message when it has been idle at least D AND the last wake this hook sent it is at least D old
                  (last wakes: $FLEET_STATE/wake.json {NAME: iso}). Idle = the lane's `lastActive` from
                  bin/fleet-lifecycle facts() (newest of the roster lastActive, tmux pane activity, claude busy time),
@@ -28,7 +28,9 @@ held skips the hooks quietly (its table still prints), so a wake is never sent t
 No roles.toml (or one that fails `fleet roles check`, or one with none of these settings) and the cost mode off means
 nothing runs, nothing prints and no state file is written. With `fleet cost-mode on` (issue #147) the preset's wakes
 count as configured (wake.auth = "expiry", the desks "event"): every wake here is read through fleet_roles.resolve,
-the same choke point as `fleet roles get`. Clock: FLEET_NOW (epoch seconds), as bin/fleet-lifecycle.
+the same choke point as `fleet roles get`. The kit's own INBOX wake (cron:15m, issue #345) counts only on a box
+that opted in to INBOX (a roles.toml desks line naming it, or an inbox row in roster.json from `--only INBOX`), so a
+box without INBOX still reads no lane facts on a tick. Clock: FLEET_NOW (epoch seconds), as bin/fleet-lifecycle.
 
 Test seams (env): FLEET_TICK_HOOKS_SEND (a command run as `CMD FROM TO TEXT`, replaces `fleet_mesh.py send`),
 FLEET_TICK_HOOKS_RENEW (an executable replacing `fleet_auth.py renew --events`), FLEET_TICK_HOOKS_EXPIRY_TIMEOUT
@@ -47,8 +49,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_roles  # noqa: E402
 
-DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox")
-# the first %s is where the wake came from: "roles.toml", or "cost mode" when the cost-mode preset set it (issue #147)
+DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox", "inbox")
+# the first %s is where the wake came from: "roles.toml", "cost mode" when the cost-mode preset set it (issue #147), or
+# "kit default" for the kit's own INBOX poll (issue #345)
 WAKE_TEXT = "WAKE (%s wake %s): run your standing duties now, then go back to waiting for messages."
 EXPIRY_TEXT = ("WAKE (%s wake expiry): %s near their renew window; run fleet auth renew.")
 EXPIRY_EVERY = 3600
@@ -163,7 +166,20 @@ def _expiry_what(tokens, keys):
 
 def _src_word(src):
     """Issue #147: the words a message uses for where a setting came from."""
-    return "cost mode" if src == "cost-mode" else "roles.toml"
+    return {"cost-mode": "cost mode", "kit": "kit default"}.get(src, "roles.toml")
+
+
+def _inbox_opted_in(settings):
+    """Issue #345: INBOX is opt-in. True when the desks line names it or roster.json has a lane with role inbox."""
+    if "INBOX" in (fleet_roles.resolve("desks", settings=settings)[0] or []):
+        return True
+    r = _read_json(os.path.join(_state(), "roster.json"), {})
+    return isinstance(r, dict) and any(isinstance(v, dict) and v.get("role") == "inbox" for v in r.values())
+
+
+def _wake_counts(role, src, settings):
+    """A resolved wake counts unless it is the kit's INBOX wake on a box that never opted in to INBOX."""
+    return not (role == "inbox" and src == "kit") or _inbox_opted_in(settings)
 
 
 def _desks_off():
@@ -185,7 +201,7 @@ def _cron_wakes(lanes, settings, now, wake, emit):
         if str(f.get("name") or "").upper() in off:  # issue #279: an off desk gets no wake, even with a live pane
             continue
         v, src = fleet_roles.resolve("wake", role, settings=settings)
-        if not (isinstance(v, str) and v.startswith("cron:")):
+        if not (isinstance(v, str) and v.startswith("cron:")) or not _wake_counts(role, src, settings):
             continue
         d = fleet_roles.duration_secs(v[5:])
         if not d:
@@ -299,8 +315,9 @@ def run(facts_fn, emit):
     try:
         settings = fleet_roles.load()[0]
         mode = fleet_roles.cost_mode()  # issue #147: the cost-mode preset's wakes count as configured
-        wakes = [fleet_roles.resolve("wake", r, settings=settings, mode=mode)[0] for r in DESK_ROLES]
-        wants_wake = any(isinstance(v, str) and (v.startswith("cron:") or v == "expiry") for v in wakes)
+        wakes = [(r,) + tuple(fleet_roles.resolve("wake", r, settings=settings, mode=mode)) for r in DESK_ROLES]
+        wants_wake = any(isinstance(v, str) and (v.startswith("cron:") or v == "expiry") and _wake_counts(r, src, settings)
+                         for r, v, src in wakes)
         conf = settings.get("register_renew")
         if not wants_wake and not conf:
             return

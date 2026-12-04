@@ -7,7 +7,7 @@
   python3 lib/fleet_desks_off.py is-off DESK                 exit 0 when DESK is off, 1 when not
   python3 lib/fleet_desks_off.py describe DESK               `off since HH:MM (by X): ...`, exit 1 when not off
 
-DESK is one of ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX (any case). ROUTE and DECIDE are the switchboard
+DESK is one of ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX INBOX (any case). ROUTE and DECIDE are the switchboard
 (ROUTE runs the tick, DECIDE is where answers are typed), so turning either off needs --yes, and --yes prints a WARN
 line: launches continue and messages to the desk queue (issue #279). Only ROUTE or the human may flip a desk (bin/fleet
 role guard). `off` parks with a /compact first; a desk that is not idle for it (typed text in its input box) or whose
@@ -33,7 +33,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX")
+DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX", "INBOX")
 SWITCHBOARD = ("ROUTE", "DECIDE")
 RUN_TIMEOUT = 600
 COMPACT_WAIT = 120  # seconds `off` waits for a desk's /compact before it parks without one (FLEET_DESKS_OFF_COMPACT_WAIT)

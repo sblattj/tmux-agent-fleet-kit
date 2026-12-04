@@ -31,7 +31,7 @@ class LanesHub(UiCase):
             self.assertEqual(body["desks"]["decide"], "DECIDE")
             self.assertEqual(sorted(body["desks"]), sorted(fleet_ui_lanes.DESKS))
             for slot, name in body["desks"].items():
-                if slot == "outbox":  # issue #151: OUTBOX is opt-in, the demo fleet has none
+                if slot in ("outbox", "inbox"):  # issues #151, #345: opt-in desks, the demo fleet has none
                     self.assertIsNone(name)
                     continue
                 self.assertTrue(name, "desk slot %s is empty" % slot)
