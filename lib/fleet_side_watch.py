@@ -77,6 +77,19 @@ def alive(pid):
     return not out.startswith("Z")
 
 
+def supervisor_records(row):
+    """True while a `fleet side run` supervisor lives to record the row's end (issue #347). It holds the child as a
+    zombie until it has written the exit code, and alive() counts a zombie as dead, so the watcher leaves the row to
+    the supervisor until it is gone. Once it is, the usual close-on-death applies; the bound checks still run."""
+    if row.get("source") != "run":
+        return False
+    try:
+        sup = int(row.get("supervisorPid") or 0)
+    except (TypeError, ValueError):
+        return False
+    return sup > 1 and sup != int(row.get("pid") or 0) and alive(sup)
+
+
 def result_failed(path):
     """True when the result file is an ach RunResult (it has runId) whose exitStatus is not 'success'."""
     try:
@@ -249,7 +262,7 @@ def _loop(id, row):
         if ach_st:
             status = ach_st
             break
-        if not alive(pid):
+        if not alive(pid) and not supervisor_records(row):
             status = "done" if row.get("source") != "ach" else "failed"  # ach died before writing a final status
             break
         # A stable result file ends a `fleet side start` row whose pid may linger after the result is written.

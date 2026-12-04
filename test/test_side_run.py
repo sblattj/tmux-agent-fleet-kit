@@ -8,6 +8,7 @@ The inbox assertion needs the #14 watcher (lib/fleet_side_watch.py) and is skipp
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -212,6 +213,52 @@ class SideRunTest(unittest.TestCase):
         os.kill(sup, 15)
         row = self.wait_ended(sid)
         self.assertEqual((row["status"], row["exit"]), ("killed", 143), row)
+
+    @unittest.skipUnless(HAS_WATCHER, "needs the #14 watcher (lib/fleet_side_watch.py)")
+    def test_8b_watcher_leaves_the_row_to_a_live_supervisor(self):
+        # issue #347: the killed child sits as a zombie until the supervisor records its exit. Freeze the
+        # supervisor so that window stays open: the watcher must not close the row as done with no exit.
+        r, _ = self.run_side("sleep", "30")
+        sid, kv = self.parse_out(r)
+        child = int(kv["pid"])
+        sup = next(x for x in self._rows() if x["id"] == sid)["supervisorPid"]
+        os.kill(sup, signal.SIGSTOP)
+        self.addCleanup(self._cont, sup)
+        os.killpg(child, signal.SIGTERM)
+        end = time.monotonic() + 5
+        while time.monotonic() < end and not self._stat(child).startswith("Z"):
+            time.sleep(0.05)
+        self.assertTrue(self._stat(child).startswith("Z"), "the child never became a zombie")
+        # FLEET_SIDE_POLL is 0.2s: ten watcher polls see the zombie; none may end the row
+        row = self.wait_ended(sid, secs=2.0)
+        self.assertFalse(row.get("endedAt"), row)
+        os.kill(sup, signal.SIGCONT)
+        row = self.wait_ended(sid)
+        self.assertEqual((row["status"], row["exit"]), ("killed", 143), row)
+
+    @unittest.skipUnless(HAS_WATCHER, "needs the #14 watcher (lib/fleet_side_watch.py)")
+    def test_8c_watcher_still_closes_the_row_once_the_supervisor_is_gone(self):
+        # control for #347: with no supervisor left to record, the watcher's close-on-death still ends the row
+        r, _ = self.run_side("sleep", "30")
+        sid, kv = self.parse_out(r)
+        sup = next(x for x in self._rows() if x["id"] == sid)["supervisorPid"]
+        os.kill(sup, signal.SIGKILL)
+        os.killpg(int(kv["pid"]), signal.SIGTERM)
+        row = self.wait_ended(sid, secs=10)
+        self.assertTrue(row.get("endedAt"), row)
+        self.assertEqual(row["status"], "done", row)
+
+    @staticmethod
+    def _cont(pid):
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _stat(pid):
+        return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=10).stdout.strip()
 
     def test_7_refusals(self):
         env = dict(self.env)

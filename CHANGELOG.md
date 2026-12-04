@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A `fleet side run` child killed by a signal is no longer reported to its parent as `done` with no exit code (#347). The supervisor holds the ended child as a zombie until it has written the row's end (status from the signal, exit 128+sig), but the watcher's `alive()` counts a zombie as dead, so a watcher poll landing in that window closed the row as `done`, sent the parent that message, and turned the supervisor's own `side.end` into a no-op. It showed up as a rare `test_side_run.py` `test_8_signals` failure on the Linux CI job (`('done', None) != ('killed', 143)`). Now, for a `fleet side run` row, the watcher leaves the row to the supervisor while the supervisor lives (`supervisor_records` in `lib/fleet_side_watch.py`); once the supervisor is gone the old close-on-death applies, and the bound checks still run. Other rows keep counting a zombie as dead. New `test_8b` freezes the supervisor with SIGSTOP, kills the child and checks the watcher leaves the row open through ten polls, then `killed`/`143` after SIGCONT: red on the old watcher (row `done`, exit none, the CI shape), green after. Control `test_8c`: with the supervisor SIGKILLed the watcher still closes the row. On an Ubuntu VM pinned to one core with 4 nice'd load hogs (2 busy loops, 2 fsync writers), the old `test_8_signals` alone failed 1 of 160 runs with the CI message and 0 of 640 in a second batch, so the window is too short to hit on demand (as in #342); the fixed code passed 640 of 640. With `test_8b` added, the old watcher failed 160 of 160 and the fix passed 160 of 160 under the same load.
+
 ## v0.68.0 (2026-12-04)
 
 ### Added

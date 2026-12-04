@@ -10,8 +10,9 @@ fleet_side.start() (which spawns the #14 watcher), hands the supervisor the row 
 pid back. The supervisor starts CMD in a second new session (no controlling tty, stdin /dev/null, stdout and stderr
 to the log) with the env contract FLEET_SIDE / FLEET_PARENT / FLEET_NAME / FLEET_SIDE_RESULT, points the row's
 pid at the child, then waits. On exit it reads the status with WNOWAIT (the child stays a zombie, so its pid is still
-"alive" to the watcher), records `end` plus tokens from fleet_side_usage, and only then reaps it. So a watcher never
-sees the pid gone before the exit code is in the row. A SIGTERM/SIGINT/SIGHUP to the supervisor goes to the child's
+"alive" to the watcher), records `end` plus tokens from fleet_side_usage, and only then reaps it. The watcher counts that zombie as dead,
+so while this supervisor lives it leaves the row for it to close (fleet_side_watch.supervisor_records, issue #347):
+the exit code is in the row before anyone ends it. A SIGTERM/SIGINT/SIGHUP to the supervisor goes to the child's
 process group.
 """
 import errno
