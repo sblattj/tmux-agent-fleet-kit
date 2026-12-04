@@ -1670,6 +1670,9 @@ cmd_park() {
   if pane_alive "$pane" && [ -n "$cli" ] && ! fleet_cli_bin "$cli" >/dev/null; then
     die "$cli binary not found: $(fleet_cli_binvar "$cli") (set FLEET_$(printf '%s' "$cli" | tr a-z A-Z)_BIN); $name not parked, since fleet reopen could not start it again"
   fi
+  # issue #349: a parking signal for the whole park, from before the /compact, so a goal re-arm never types into a lane
+  # being stopped. It holds this shell's pid: a park that dies leaves a dead pid, which the re-arm ignores
+  mkdir -p "$STATE/parking" && roster_write_owner "$STATE/parking/$name" || true
   facts=$(pyh facts "$name")
   gs=$(printf '%s' "$facts" | jq -r .goalState); last=$(printf '%s' "$facts" | jq -r .lastActive)
   if pane_alive "$pane" && [ "$compact" = 1 ]; then
@@ -1719,6 +1722,7 @@ cmd_park() {
   roster_merge "$name" "$(jq -n --arg at "$(now)" --arg r "$res" --arg gs "$gs" --argjson last "${last:-0}" --argjson c "$cjson" --argjson idp "$idp" \
     --argjson night "$night" \
     '{status:"parked",parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
+  rm -f "${STATE:?}/parking/${name:?}"
   flog "$name parked pane=$pane goal=$gs"
   echo "OK parked $name goal=$gs resume=${res:-none}"
   # issue #84: a parked lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the park

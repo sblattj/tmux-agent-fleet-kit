@@ -10,6 +10,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -34,6 +36,9 @@ spec.loader.exec_module(mesh)
 # (live, 2.1.335: C-a C-k leaves the rest; one C-c clears the whole box). $0.queued makes Enter write what Claude Code
 # writes for a /goal queued behind a running turn (issue #322): a goal_status sentinel and a queued_command attachment
 # whose prompt starts with `Goal set:`, and no <local-command-stdout> row.
+# Issue #349: $0.plain N makes Enter submit the typed text minus its first N chars as a plain user prompt (the head lost
+# while a compaction ended, the tail sent as a turn); $0.enqueue makes Enter write only the queue-operation enqueue of a
+# /goal queued behind a running turn (set later, or never); $0.onenter is a sh script Enter runs (a park landing).
 FAKE_TMUX = r"""#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
@@ -71,7 +76,12 @@ case "$3" in
       if [ -f "$0.lose" ]; then rm -f "$0.lose"; lit="${lit%"${lit#?}"}${lit#??}"; fi
       [ -f "$0.drop" ] || printf '%s' "$lit" >> "$0.typed";
     elif [ "$6" = "Enter" ]; then
-      if [ -f "$0.queued" ]; then  # issue #322: a /goal typed behind a running turn is queued, then set
+      [ -f "$0.onenter" ] && sh "$0.onenter"
+      if [ -f "$0.plain" ]; then  # issue #349: the head is gone, the tail runs as a plain prompt
+        python3 -c 'import json,sys; print(json.dumps({"type":"user","message":{"role":"user","content":open(sys.argv[1]).read()[int(sys.argv[2]):]}}))' "$0.typed" "$(cat "$0.plain")" >> "$GOAL_TRANSCRIPT"
+      elif [ -f "$0.enqueue" ]; then  # issue #349: queued behind a running turn, not set yet
+        printf '{"type":"queue-operation","operation":"enqueue","content":"Goal set: x"}\n' >> "$GOAL_TRANSCRIPT"
+      elif [ -f "$0.queued" ]; then  # issue #322: a /goal typed behind a running turn is queued, then set
         printf '{"type":"attachment","attachment":{"type":"goal_status","met":false,"sentinel":true}}\n' >> "$GOAL_TRANSCRIPT"
         printf '{"type":"attachment","attachment":{"type":"queued_command","prompt":"Goal set: x","commandMode":"prompt"}}\n' >> "$GOAL_TRANSCRIPT"
       elif [ ! -f "$0.noset" ]; then
@@ -532,6 +542,178 @@ class GoalRearm(RearmBase):
                                                                   "prompt": "why no Goal set: row?"}})
         self.assertEqual(mesh.transcript_goal(self.sid)[2], n)
 
+
+class ParkRace(RearmBase):
+    """Issue #349: the park step types /compact, then stops the lane. A re-arm that typed its /goal into that window
+    lost the head (the tail ran as a plain prompt), then reported `no Goal set row within 30s`. A lane being parked is
+    not idle, and one parked after the re-arm started is a SKIP, not a FAILED. A compaction queued or just ended is
+    busy. After Enter the new transcript rows say which case it was."""
+
+    def alerts(self):
+        return [m for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM" in m.get("text", "")]
+
+    def park_signal(self, pid=None):
+        d = os.path.join(self.state, "parking")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "lane"), "w") as f:
+            f.write("%d\n" % (pid or os.getpid()))
+        return os.path.join(d, "lane")
+
+    def set_parked(self):
+        self.roster["lane"]["status"] = "parked"
+        self.roster["lane"]["parkedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+
+    def later(self, secs, fn):
+        t = threading.Timer(secs, fn)
+        t.start()
+        self.addCleanup(t.join)
+        self.addCleanup(t.cancel)
+
+    def test_a_lane_being_parked_is_skipped_not_typed_into(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.park_signal()
+        os.environ["FLEET_GOAL_REARM_WAIT"] = "10"
+        self.later(1.2, self.set_parked)
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane was parked"), out)
+        self.assertEqual(keys(self.tmux), [])
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_park_still_running_at_the_deadline_is_a_skip(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.park_signal()
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane is being parked"), out)
+        self.assertEqual(keys(self.tmux), [])
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_park_that_dies_leaves_the_lane_to_be_re_armed(self):
+        self.wait()
+        self.goal_ended()
+        sig = self.park_signal()
+        os.environ["FLEET_GOAL_REARM_WAIT"] = "10"
+        self.later(0.5, lambda: os.remove(sig))
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+
+    def test_a_stale_park_signal_with_a_dead_pid_is_ignored(self):
+        self.wait()
+        self.goal_ended()
+        p = subprocess.Popen(["true"])
+        p.wait()
+        self.park_signal(p.pid)
+        self.assertFalse(mesh.lane_parking("lane"))
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+
+    def test_parked_while_waiting_for_goal_set_is_a_skip(self):
+        marker = self.wait()
+        self.goal_ended()
+        open(self.tmux + ".noset", "w").close()
+        with open(self.tmux + ".onenter", "w") as f:
+            f.write("python3 -c 'import json,sys,time; p=sys.argv[1]; r=json.load(open(p)); "
+                    "r[\"lane\"].update(status=\"parked\", parkedAt=time.strftime(\"%%Y-%%m-%%dT%%H:%%M:%%SZ\", "
+                    "time.gmtime())); json.dump(r, open(p, \"w\"))' %s\n" % os.path.join(self.state, "roster.json"))
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane was parked before its /goal was set"), out)
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_queued_compact_is_busy(self):
+        self.wait()
+        self.goal_ended()
+        self.transcript_rows({"type": "queue-operation", "operation": "enqueue", "content": "/compact"})
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: not idle before the deadline")
+        self.assertEqual(keys(self.tmux), [])
+        self.assertIn("a /compact is queued or running", self.alerts()[0]["text"])
+
+    def test_a_compaction_that_just_ended_settles_first(self):
+        self.wait()
+        self.goal_ended()
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        self.transcript_rows({"type": "queue-operation", "operation": "enqueue", "content": "/compact"},
+                             {"type": "system", "subtype": "compact_boundary", "timestamp": ts})
+        os.environ["FLEET_GOAL_REARM_SETTLE"] = "30"
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: not idle before the deadline")
+        self.assertEqual(keys(self.tmux), [])
+        self.assertIn("a compaction ended", self.alerts()[0]["text"])
+        os.environ["FLEET_GOAL_REARM_SETTLE"] = "0"
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+
+    def test_a_goal_whose_head_was_lost_says_plain_prompt(self):
+        marker = self.wait()
+        self.goal_ended()
+        with open(self.tmux + ".plain", "w") as f:
+            f.write("150")
+        os.environ["FLEET_GOAL_REARM_CONFIRM"] = "20"
+        t0 = time.time()
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: the /goal ran as a plain prompt")
+        self.assertLess(time.time() - t0, 10)  # no 20 s wait: the plain prompt row settles it
+        a = self.alerts()
+        self.assertEqual(len(a), 1)
+        self.assertIn("reached the session as a plain prompt, not a /goal", a[0]["text"])
+        self.assertIn("its first 150 chars were lost", a[0]["text"])
+        self.assertTrue(os.path.exists(marker))
+
+    def test_a_head_cut_on_a_space_counts_the_space_as_lost(self):
+        self.wait()
+        self.goal_ended()
+        cond = mesh.rearm_condition(mesh.read_goal_wait("lane"), mesh.transcript_goal(self.sid)[1])
+        cut = cond.index(" ", 120)  # the tail starts with a space
+        with open(self.tmux + ".plain", "w") as f:
+            f.write(str(cut))
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: the /goal ran as a plain prompt")
+        self.assertIn("its first %d chars were lost" % cut, self.alerts()[0]["text"])
+
+    def test_a_goal_queued_past_the_confirm_window_still_counts(self):
+        marker = self.wait()
+        self.goal_ended()
+        open(self.tmux + ".enqueue", "w").close()
+        os.environ["FLEET_GOAL_REARM_QUEUED"] = "15"
+
+        def set_later():
+            end = time.time() + 20
+            while time.time() < end and not (os.path.exists(self.transcript)
+                                             and "enqueue" in open(self.transcript).read()):
+                time.sleep(0.05)
+            time.sleep(3)  # past FLEET_GOAL_REARM_CONFIRM=2
+            self.transcript_rows({"type": "attachment", "attachment": {"type": "queued_command",
+                                                                      "prompt": "Goal set: x"}})
+        self.later(0, set_later)
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_goal_queued_and_never_set_says_queued(self):
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".enqueue", "w").close()
+        os.environ["FLEET_GOAL_REARM_QUEUED"] = "3"
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: the /goal stayed queued")
+        self.assertIn("queued behind a running turn and was not set within 3s", self.alerts()[0]["text"])
+
+    def test_keys_that_never_reached_the_transcript_say_so(self):
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".noset", "w").close()
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: no Goal set")
+        self.assertIn("neither a Goal set row nor the typed text reached the transcript within 2s",
+                      self.alerts()[0]["text"])
+
+    def test_manual_rearm_on_a_queued_goal_is_a_skip_inside_its_bound(self):
+        self.roster["lane"]["goalFile"] = self.goal
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        self.goal_ended()
+        open(self.tmux + ".enqueue", "w").close()
+        code, out = mesh.goal_rearm_now("lane")
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith("SKIP goal-rearm lane: skipped: the /goal is queued behind a running turn"),
+                        out)
 
 class ManualVerb(RearmBase):
     """Issue #322: `fleet goal-rearm NAME` by hand prints a start line at once, ends with one OK/SKIP/FAIL line well

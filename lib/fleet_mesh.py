@@ -1712,11 +1712,20 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
 # then polls the transcript for `Goal set:` (either form: a /goal queued behind a running turn is set a moment later
 # and recorded as a queued_command attachment, issue #322). A box holding text is never typed into: the re-arm is
 # skipped, the marker kept for the next message. A failure goes to ROUTE once; nothing retries in a loop.
+# Issue #349: `fleet park` types /compact and then stops the lane; a /goal typed into that window lost its head and ran
+# as a plain prompt. A lane being parked (its parking signal names a live pid) is not idle, and one parked after the
+# re-arm started ends in a SKIP with the marker kept, never a FAILED. A /compact queued with no compact_boundary after
+# it, or a compaction that ended under FLEET_GOAL_REARM_SETTLE s ago, is busy. After Enter only the transcript rows
+# written since (by byte offset) decide: Goal set, a /goal still queued behind a turn (waited for up to
+# FLEET_GOAL_REARM_QUEUED s), a plain user row holding a piece of our /goal (fails at once), or nothing at all.
 
 REARM_CHUNK = 40          # chars per send-keys -l
 REARM_GAP = 0.03          # seconds between chunks (40 chars / 30 ms types as keys, measured 2.1.334)
 REARM_SPAN = 80           # rows a typed /goal may wrap over (4000 chars on a 50-column pane)
 REARM_NOW_WAIT = 90       # seconds `fleet goal-rearm` by hand waits for idle: ends inside a 2-minute command timeout
+REARM_SETTLE = 5          # seconds after a compaction ends before typing (issue #349: the TUI resets the box after it)
+REARM_QUEUED = 600        # seconds a /goal queued behind a running turn may take to be set (issue #349)
+PARK_SIGNAL_MAX = 900     # seconds a parking signal holds at most (fleet park: COMPACT_WAIT 600 + PARK_WAIT 20 + slack)
 
 
 def goal_wait_path(name):
@@ -1864,6 +1873,143 @@ def rearm_condition(marker, old_cond):
     return " ".join(out.split())
 
 
+def parking_path(name):
+    return os.path.join(state_dir(), "parking", _check_name(name))
+
+
+def lane_parking(name):
+    """Issue #349: True while `fleet park NAME` runs. Its signal file holds the park's pid; a signal whose pid is gone
+    (a park that died) or older than FLEET_PARK_SIGNAL_MAX s holds nothing."""
+    p = parking_path(name)
+    try:
+        age = time.time() - os.stat(p).st_mtime
+        with open(p) as f:
+            pid = int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    if age > _env_float("FLEET_PARK_SIGNAL_MAX", PARK_SIGNAL_MAX) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _iso_epoch(ts):
+    """Epoch seconds of an ISO-8601 UTC timestamp (`2026-01-02T03:04:05Z`, with or without .mmm), or None."""
+    if not isinstance(ts, str) or len(ts) < 19:
+        return None
+    try:
+        import calendar
+        return calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def _parked_since(entry, start):
+    """True when the roster says the lane was parked at or after `start` (parkedAt has whole seconds)."""
+    t = _iso_epoch((entry or {}).get("parkedAt"))
+    return (entry or {}).get("status") == "parked" and t is not None and t >= int(start)
+
+
+def compaction_busy(sid):
+    """Issue #349: why a compaction keeps a typed /goal from landing whole, or None. A /compact typed behind a running
+    turn leaves a queue-operation enqueue row at once; compact_boundary is written only when it ends. So: an enqueued
+    /compact with no compact_boundary (or removal) after it, under PARK_SIGNAL_MAX s old, is queued or running; a
+    compact_boundary under FLEET_GOAL_REARM_SETTLE s old has just ended (the TUI resets its input box after it)."""
+    f = _claude_transcript(sid)
+    if not f:
+        return None
+    pending, ended = None, None
+    with open(f, errors="replace") as fh:
+        for line in fh:
+            if "compact" not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(r, dict):
+                continue
+            if r.get("type") == "queue-operation" and (r.get("content") or "").strip() == "/compact":
+                if r.get("operation") == "enqueue":
+                    pending = _iso_epoch(r.get("timestamp")) or time.time()
+                elif r.get("operation") == "remove":
+                    pending = None
+            elif r.get("type") == "system" and r.get("subtype") == "compact_boundary":
+                pending, ended = None, _iso_epoch(r.get("timestamp"))
+    t = time.time()
+    if pending is not None and t - pending < PARK_SIGNAL_MAX:
+        return "a /compact is queued or running"
+    settle = _env_float("FLEET_GOAL_REARM_SETTLE", REARM_SETTLE)
+    if ended is not None and t - ended < settle:
+        return "a compaction ended %ds ago" % max(0, int(t - ended))
+    return None
+
+
+def _transcript_size(sid):
+    f = _claude_transcript(sid)
+    try:
+        return os.path.getsize(f) if f else 0
+    except OSError:
+        return 0
+
+
+def _rows_since(sid, off):
+    """Transcript rows written after byte `off` (rows carry their own, sometimes earlier, timestamps: the file order is
+    the write order, so the offset is the honest cut)."""
+    f = _claude_transcript(sid)
+    rows = []
+    if not f:
+        return rows
+    try:
+        with open(f, "rb") as fh:
+            fh.seek(off)
+            data = fh.read()
+    except OSError:
+        return rows
+    for line in data.decode("utf-8", "replace").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            rows.append(r)
+    return rows
+
+
+def _user_text(r):
+    """The text of a typed user row (str content, or its text blocks), or None for anything else."""
+    if r.get("type") != "user":
+        return None
+    c = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
+    if isinstance(c, list):
+        c = "".join(b.get("text") or "" for b in c if isinstance(b, dict) and b.get("type") == "text") or None
+    return c if isinstance(c, str) else None
+
+
+def _after_enter(rows, want):
+    """(queued, plain): whether a /goal enqueue row is among `rows`, and the text of a plain user row whose squashed
+    form is a piece of our squashed /goal `want` (not a slash command Claude Code ran), else None."""
+    queued, plain = False, None
+    for r in rows:
+        if r.get("type") == "queue-operation" and r.get("operation") == "enqueue":
+            c = (r.get("content") or "").lstrip()
+            if c.startswith("Goal set:") or c.startswith("/goal"):
+                queued = True
+            continue
+        t = _user_text(r)
+        if not t or t.lstrip().startswith("<"):
+            continue
+        q = _squash(t)
+        if len(q) >= min(40, len(want)) and q in want:
+            plain = t
+    return queued, plain
+
+
 def _type_chunks(pane, text):
     for i in range(0, len(text), REARM_CHUNK):
         # `--`: a chunk starting with `-` is text, not a send-keys flag (issue #314)
@@ -1885,9 +2031,11 @@ def _rearm_alert(to, why, alert=True):
         log("goal-rearm %s: alert to %s failed: %s" % (to, orch_name(), e))
 
 
-def goal_rearm(to, force=False, wait=None, alert=True):
+def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None):
     """Detached: wait for the lane to be idle with an empty box, type its /goal back, confirm Goal set. One per lane.
-    wait: seconds to wait for idle (default FLEET_GOAL_REARM_WAIT); alert=False: no GOAL-REARM FAILED to ROUTE."""
+    wait: seconds to wait for idle (default FLEET_GOAL_REARM_WAIT); alert=False: no GOAL-REARM FAILED to ROUTE.
+    queued_wait: seconds a /goal queued behind a running turn may take to be set (default FLEET_GOAL_REARM_QUEUED);
+    0 ends a still-queued /goal as a SKIP at the confirm deadline (the by-hand verb's 2-minute bound)."""
     _check_name(to)
     os.makedirs(os.path.join(state_dir(), "goal-wait"), exist_ok=True)
     lf = open(os.path.join(state_dir(), "goal-wait", ".%s.lock" % to), "w")
@@ -1896,18 +2044,19 @@ def goal_rearm(to, force=False, wait=None, alert=True):
             fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return "skipped: another re-arm for %s is running" % to
-        return _goal_rearm_locked(to, force, wait, alert)
+        return _goal_rearm_locked(to, force, wait, alert, queued_wait)
     finally:
         lf.close()
 
 
-def _goal_rearm_locked(to, force, wait=None, alert=True):
+def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
     marker = read_goal_wait(to)
     if not marker:
         return "skipped: no goal-wait marker for %s" % to
     if wait is None:
         wait = _env_float("FLEET_GOAL_REARM_WAIT", 1800)
-    deadline = time.time() + wait
+    start = time.time()
+    deadline = start + wait
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
     while True:
         entry = load_roster().get(to) or {}
@@ -1917,7 +2066,13 @@ def _goal_rearm_locked(to, force, wait=None, alert=True):
             os.remove(goal_wait_path(to))
             log("goal-rearm %s: the goal is already active (the wait was not accepted, or it was re-armed); marker dropped" % to)
             return "skipped: goal already active; marker dropped"
-        idle = entry.get("status", "live") == "live" and pane and claude_session_status(sid) == "idle"
+        if _parked_since(entry, start):  # issue #349: a park won the race; the next message reopens and re-arms it
+            log("goal-rearm %s: the lane was parked while the re-arm waited; marker kept for the next message" % to)
+            return "skipped: %s was parked while the re-arm waited; marker kept" % to
+        parking = lane_parking(to)
+        busy_c = None if parking else compaction_busy(sid)
+        idle = (not parking and not busy_c and entry.get("status", "live") == "live" and pane
+                and claude_session_status(sid) == "idle")
         if idle:
             busy, why = pane_busy(pane)
             if busy and why == "typed text in the input":
@@ -1926,7 +2081,11 @@ def _goal_rearm_locked(to, force, wait=None, alert=True):
             if not busy:
                 break
         if time.time() > deadline:
-            _rearm_alert(to, "the lane was not idle with an empty prompt within %ds" % int(wait), alert)
+            if parking:  # the park still runs: it stops the lane, the next message reopens and re-arms it
+                log("goal-rearm %s: the lane is being parked; marker kept for the next message" % to)
+                return "skipped: %s is being parked; marker kept" % to
+            _rearm_alert(to, "the lane was not idle with an empty prompt within %ds%s"
+                         % (int(wait), " (%s)" % busy_c if busy_c else ""), alert)
             return "failed: not idle before the deadline"
         time.sleep(poll)
     try:
@@ -1938,6 +2097,11 @@ def _goal_rearm_locked(to, force, wait=None, alert=True):
         if not got:
             return "skipped: another wake is typing into %s; marker kept" % pane
         busy, why = pane_busy(pane)
+        if not busy and lane_parking(to):
+            busy, why = True, "the lane is being parked"
+        if not busy:
+            why = compaction_busy(sid)
+            busy = bool(why)
         if busy:
             log("goal-rearm %s: pane turned busy (%s); marker kept" % (to, why))
             return "skipped: pane busy (%s); marker kept" % why
@@ -1971,9 +2135,13 @@ def _goal_rearm_locked(to, force, wait=None, alert=True):
                 detail, len(_squash(box or "")), len(want),
                 "; the box was cleared" if left and cleared else "" if cleared else "; text is still in the box"), alert)
             return "failed: typed text did not land"
+        off = _transcript_size(sid)  # issue #349: only rows written after Enter say what became of it
         ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
-    end = time.time() + _env_float("FLEET_GOAL_REARM_CONFIRM", 30)
-    while time.time() < end:
+    confirm = _env_float("FLEET_GOAL_REARM_CONFIRM", 30)
+    if queued_wait is None:
+        queued_wait = _env_float("FLEET_GOAL_REARM_QUEUED", REARM_QUEUED)
+    sent = time.time()
+    while True:
         _, _, n2 = transcript_goal(sid)
         if n2 > n_set:  # the new Goal set row is the proof; the goal may already have ended or failed (#310)
             try:
@@ -1984,9 +2152,34 @@ def _goal_rearm_locked(to, force, wait=None, alert=True):
                 pass
             log("goal-rearm %s: Goal set; re-armed" % to)
             return "re-armed: Goal set in %s" % to
+        queued, plain = _after_enter(_rows_since(sid, off), want)
+        if plain:  # the session took our keys as a turn: a /goal with its head lost (issue #349)
+            got = plain.rstrip()  # a cut may land on a space: keep it, so the lost count is exact
+            lost = len(cond.rstrip()) - len(got) if cond.rstrip().endswith(got) else None
+            _rearm_alert(to, "the typed /goal reached the session as a plain prompt, not a /goal (%d of %d chars "
+                         "arrived%s); it runs as a turn and no goal is set" % (
+                             len(got), len(cond.rstrip()),
+                             "; its first %d chars were lost" % lost if lost else ""), alert)
+            return "failed: the /goal ran as a plain prompt"
+        if _parked_since(load_roster().get(to), start):  # parked under us: the next message reopens and re-arms it
+            log("goal-rearm %s: the lane was parked before its /goal was set; marker kept for the next message" % to)
+            return "skipped: %s was parked before its /goal was set; marker kept" % to
+        waited = time.time() - sent
+        if waited >= confirm and not (queued and waited < max(confirm, queued_wait)):
+            break
         time.sleep(0.5)
-    _rearm_alert(to, "Enter was sent but no Goal set row reached the transcript within %ds"
-                 % int(_env_float("FLEET_GOAL_REARM_CONFIRM", 30)), alert)
+    if queued and not queued_wait:
+        log("goal-rearm %s: the /goal is queued behind a running turn; not set yet" % to)
+        return "skipped: the /goal is queued behind a running turn; it is set when that turn ends"
+    if queued:
+        _rearm_alert(to, "the /goal is queued behind a running turn and was not set within %ds"
+                     % int(max(confirm, queued_wait)), alert)
+        return "failed: the /goal stayed queued"
+    if lane_parking(to):
+        log("goal-rearm %s: the lane is being parked before its /goal was set; marker kept" % to)
+        return "skipped: %s is being parked before its /goal was set; marker kept" % to
+    _rearm_alert(to, "Enter was sent but neither a Goal set row nor the typed text reached the transcript within %ds "
+                 "(the keys were lost)" % int(confirm), alert)
     return "failed: no Goal set"
 
 
@@ -2014,7 +2207,7 @@ def goal_rearm_now(to, turns=None, out=None):
         out.write("goal-rearm %s: waiting up to %ds for the lane to be idle with an empty input box (goal in the "
                   "transcript: %s)\n" % (to, int(wait), state))
         out.flush()
-    res = goal_rearm(to, force=True, wait=wait, alert=False)
+    res = goal_rearm(to, force=True, wait=wait, alert=False, queued_wait=0)
     if res.startswith("re-armed"):
         return 0, "OK goal-rearm %s: %s" % (to, res)
     return 1, "%s goal-rearm %s: %s" % ("SKIP" if res.startswith("skipped") else "FAIL", to, res)

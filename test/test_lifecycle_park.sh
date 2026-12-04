@@ -64,12 +64,19 @@ import json,sys
 b=[json.loads(l) for l in open(sys.argv[1]) if "compact_boundary" in l][-1]["timestamp"]
 e=json.load(open(sys.argv[2]))["pk"]
 assert b <= e["compactedAt"] <= e["parkedAt"], (b, e)' "$CF" "$FLEET_STATE/roster.json"
+t "issue #349: a finished park leaves no parking signal" test ! -e "$FLEET_STATE/parking/pk"
 # a lane that never compacts: park refuses, the pane stays, status unchanged
 cfix claude-achieved "$(uid 32)"
 CF2=$FLEET_CLAUDE_HOME/projects/slug/$(uid 32).jsonl
 pane=$(mkwin nc "python3 $HERE/stubs/compactor never $CF2")
 addlane nc claude worker "$(uid 32)" "$pane"
-out=$(FLEET_COMPACT_WAIT=3 "$LC" park nc 2>&1); rc=$?
+lane_parking() { python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleet_mesh; sys.exit(0 if fleet_mesh.lane_parking(sys.argv[2]) else 1)' "$HERE/../lib" "$1"; }
+FLEET_COMPACT_WAIT=3 "$LC" park nc > "$T/nc.out" 2>&1 & ncpid=$!
+seen=1; for _ in $(seq 1 50); do if lane_parking nc; then seen=0; break; fi; sleep 0.05; done
+t "issue #349: a park waiting on its /compact holds a live parking signal" test "$seen" = 0
+wait "$ncpid"; rc=$?; out=$(cat "$T/nc.out")
+lane_parking nc; held=$?
+eq "issue #349: a refused park's signal names a dead pid, so it holds nothing" 1 "$held"
 t "park refuses when the compact is never confirmed" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "compact of nc not confirmed"' _ "$rc" "$out"
 t "refused park left the pane alive" bash -c 'tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
 eq "refused park left the status unparked" live "$(jq -r '.nc.status // "live"' "$FLEET_STATE/roster.json")"
