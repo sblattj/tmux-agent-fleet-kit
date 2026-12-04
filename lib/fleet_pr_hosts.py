@@ -323,8 +323,11 @@ def github_auth_for_repo(cfg, repo, env=None):
 
 
 _PR_NODE = ("... on PullRequest{number updatedAt headRefOid repository{nameWithOwner} "
-            "commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{... on CheckRun{name status "
-            "conclusion} ... on StatusContext{context state}}}}}}} reviewThreads(first:100){nodes{isResolved}}}")
+            "commits(last:1){nodes{commit{statusCheckRollup{state} checks:statusCheckRollup{contexts(first:100){nodes{"
+            "... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}} "
+            "reviewThreads(first:100){nodes{isResolved}}}")
+# issue #350: contexts sit in their own alias; asked for in the same selection, GitHub's statusCheckRollup.state counts
+# superseded runs (a cancelled-then-passed check reads FAILURE), which would change the rollup the fingerprint carries
 _ISSUE_NODE = "... on Issue{number title url updatedAt repository{nameWithOwner}}"
 PR_ROLES = (("qa", "author"), ("qr", "review-requested"), ("qv", "reviewed-by"))
 
@@ -344,7 +347,7 @@ def _pr_fingerprint(n, ids):
     res = "".join("1" if (t or {}).get("isResolved") else "0" for t in (n.get("reviewThreads") or {}).get("nodes") or [])
     # issue #350: which check is red matters (a required one going red under an already red optional one), not only
     # the rollup state; with no contexts the fingerprint is the one it was before
-    ctx = ((((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("contexts") or {}).get(
+    ctx = ((((commits[-1] or {}).get("commit") or {}).get("checks") or {}).get("contexts") or {}).get(
         "nodes") if commits else None
     parts = [str(n.get("updatedAt")), str(n.get("headRefOid")), str(roll), res, ",".join(sorted(ids))]
     if ctx:

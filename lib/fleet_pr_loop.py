@@ -233,11 +233,14 @@ def build_verdict(pr, acked_checks=None):
     (or unknown), only a red required one fails the build and a red non-required one is a note (check-optional); when
     none is required (no branch protection), every red check fails it, as before #350. A red check acked at the
     current head sha (fleet pr-loop check-ack) is a note (check-acked). pr.build failing with no red check in the list
-    (a truncated list) still fails, closed."""
+    (a truncated list) still fails, closed. pr.build not failing is never failing, whatever the list says."""
     head = pr.get("headSha") or ""
     acked = acked_checks if isinstance(acked_checks, dict) else {}
     checks = check_list(pr)
     agg = (pr.get("build") or "unknown").lower() == "failing"
+    if not agg:
+        # the checks only refine a failing aggregate: a PR the host calls green is never made red by its check list
+        return [], []
     if not checks:
         checks = [{"name": "build", "state": "failing" if agg else "passing", "required": None}]
     red = [c for c in checks if c["state"] == "failing"]
@@ -902,9 +905,11 @@ def _check_state(node):
 
 
 def github_checks(roll):
-    """Issue #350: the rollup's contexts as pr.checks [{name, state, required}], one row per name (a name seen twice
-    keeps its worst state; required when any row is). A list GitHub truncated (totalCount above the rows read) marks
-    every row's required unknown (None), so eval fails closed. [] when the rollup lists no contexts."""
+    """Issue #350: the rollup's contexts as pr.checks [{name, state, required}], one row per name. A name seen twice
+    (a re-run, a cancelled run superseded by a new one) keeps its latest run's state, by completedAt/startedAt
+    (CheckRun) or createdAt (StatusContext); with no time to order by, the worst state (fail closed). required when any
+    row is. A list GitHub truncated (totalCount above the rows read) marks every row's required unknown (None), so eval
+    fails closed. [] when the rollup lists no contexts."""
     ctx = (roll or {}).get("contexts") if isinstance(roll, dict) else None
     nodes = [n for n in ((ctx or {}).get("nodes") or []) if isinstance(n, dict)]
     truncated = isinstance((ctx or {}).get("totalCount"), int) and ctx["totalCount"] > len(nodes)
@@ -917,17 +922,21 @@ def github_checks(roll):
         req = n.get("isRequired")
         req = None if truncated or not isinstance(req, bool) else req
         st = _check_state(n)
+        at = str(n.get("completedAt") or n.get("startedAt") or n.get("createdAt") or "")
         cur = by.get(name)
         if cur is None:
-            by[name] = {"name": name, "state": st, "required": req}
+            by[name] = {"name": name, "state": st, "required": req, "_at": at}
             continue
-        if rank[st] > rank[cur["state"]]:
+        if at and cur["_at"] and at != cur["_at"]:
+            if at > cur["_at"]:
+                cur["state"], cur["_at"] = st, at
+        elif rank[st] > rank[cur["state"]]:
             cur["state"] = st
         if req is True or cur["required"] is True:
             cur["required"] = True
         elif req is None or cur["required"] is None:
             cur["required"] = None
-    return [by[k] for k in sorted(by)]
+    return [{k: v for k, v in by[n].items() if k != "_at"} for n in sorted(by)]
 
 GQL = """query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){
 url state merged title body headRefName headRefOid author{login}
@@ -935,9 +944,11 @@ reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{
 reviews(last:100){nodes{state author{login} commit{oid} submittedAt}}
 reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
 comments(last:100){nodes{databaseId author{__typename login} createdAt body}}
-commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){totalCount nodes{__typename
-... on CheckRun{name status conclusion isRequired(pullRequestNumber:$n)}
-... on StatusContext{context state isRequired(pullRequestNumber:$n)}}}}}}}}}}"""
+commits(last:1){nodes{commit{oid statusCheckRollup{state} checks:statusCheckRollup{contexts(first:100){totalCount
+nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt isRequired(pullRequestNumber:$n)}
+... on StatusContext{context state createdAt isRequired(pullRequestNumber:$n)}}}}}}}}}}"""
+# issue #350: the contexts come through their own alias, because GitHub answers statusCheckRollup.state differently
+# (it counts superseded runs, so a cancelled-then-passed check reads FAILURE) when the same selection asks for contexts
 
 
 def _gh(args, token=None):
@@ -1037,7 +1048,7 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     commits = (p.get("commits") or {}).get("nodes") or []
     roll = (((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("state") if commits else None
     build = {"SUCCESS": "passing", "FAILURE": "failing", "ERROR": "failing"}.get(roll or "", "unknown")
-    checks = github_checks(((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") if commits else None)
+    checks = github_checks(((commits[-1] or {}).get("commit") or {}).get("checks") if commits else None)
     tasks = [{"open": m.group(1) == " ", "text": m.group(2).strip()}
              for m in re.finditer(r"^\s*[-*] \[( |x|X)\] (.*)$", p.get("body") or "", re.M)]
     snap = {"pr": {"key": key, "url": p.get("url") or "", "state": st, "author": _login(p.get("author")),

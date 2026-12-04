@@ -1601,8 +1601,12 @@ oid, author, review requests, the last 100 reviews, review threads with comments
 the head commit's `statusCheckRollup`), read-only. Mapping: MERGED -> merged, CLOSED -> declined; review threads ->
 threads; the conversation tab becomes thread `conversation` once we have commented there; a comment whose author's
 `__typename` is `Bot` (GraphQL gives an app's bare slug, no `[bot]` suffix) gets `bot: true`; rollup SUCCESS -> passing,
-FAILURE/ERROR -> failing; the rollup's first 100 contexts -> `pr.checks` (#350), one row per name (CheckRun `name`,
-StatusContext `context`; a name seen twice keeps its worst state and is required when any row is), state from a
+FAILURE/ERROR -> failing (a selection without contexts: asked for alongside them, GitHub counts superseded runs and
+can say FAILURE for a check that was cancelled then passed); the rollup's first 100 contexts, read through their own
+`checks:` alias -> `pr.checks` (#350), one row per name (CheckRun `name`, StatusContext `context`; a name seen twice
+keeps its latest run's state by `completedAt`/`startedAt` or `createdAt`, the worst with no time to order by, and is
+required when any row is). `pr.checks` only refines a failing `pr.build`: a build that is not failing never fails on
+its list. State from a
 CheckRun's conclusion (FAILURE, TIMED_OUT, CANCELLED, ACTION_REQUIRED, STARTUP_FAILURE -> failing; SUCCESS, NEUTRAL,
 SKIPPED -> passing; not COMPLETED -> pending) or a StatusContext's state (FAILURE/ERROR -> failing, SUCCESS -> passing,
 else pending), `required` from `isRequired(pullRequestNumber:)`, null when GitHub gives none or the list was truncated

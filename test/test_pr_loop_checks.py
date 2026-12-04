@@ -70,6 +70,13 @@ class TestRequiredChecks(unittest.TestCase):
         ev = P.evaluate(author_snap([chk("test", "passing", True)], build="passing"))  # control
         self.assertEqual(ev["state"], "waiting-on-them", ev)
 
+    def test_a_green_aggregate_is_never_made_red_by_the_list(self):
+        ev = P.evaluate(author_snap([chk("validate", "failing", True)], build="passing"))
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+        self.assertNotIn("build-failing", codes(ev))
+        ev = P.evaluate(author_snap([chk("validate", "failing", True)], build="failing"))  # control
+        self.assertIn("build-failing", codes(ev))
+
     def test_no_checks_list_is_the_old_aggregate(self):
         self.assertIn("build-failing", codes(P.evaluate(author_snap(None, build="failing"))))
         self.assertEqual(P.evaluate(author_snap(None, build="passing"))["state"], "waiting-on-them")
@@ -138,13 +145,25 @@ class TestGithubChecks(unittest.TestCase):
                                chk("e2e", "pending", True), chk("skip", "passing", False),
                                chk("test", "passing", True)])
 
-    def test_same_name_twice_keeps_the_worst_and_any_required(self):
+    def test_same_name_twice_with_no_times_keeps_the_worst_and_any_required(self):
         out = P.github_checks(self.roll([
             {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS",
              "isRequired": False},
             {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "FAILURE",
              "isRequired": True}]))
         self.assertEqual(out, [chk("test", "failing", True)])
+
+    def test_a_cancelled_run_superseded_by_a_passing_one_is_passing(self):
+        # seen live: a re-run's cancelled first run stays in the contexts next to the run that passed
+        cancelled = {"__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "CANCELLED",
+                     "startedAt": "2026-11-22T18:36:44Z", "completedAt": "2026-11-22T18:36:45Z", "isRequired": False}
+        passed = {"__typename": "CheckRun", "name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS",
+                  "startedAt": "2026-11-22T18:36:48Z", "completedAt": "2026-11-22T18:37:13Z", "isRequired": False}
+        self.assertEqual(P.github_checks(self.roll([cancelled, passed])), [chk("validate", "passing", False)])
+        self.assertEqual(P.github_checks(self.roll([passed, cancelled])), [chk("validate", "passing", False)])
+        # control: the latest run red stays red
+        self.assertEqual(P.github_checks(self.roll([dict(passed, completedAt="2026-11-22T18:30:00Z"), cancelled])),
+                         [chk("validate", "failing", False)])
 
     def test_truncated_or_null_required_is_unknown(self):
         node = {"__typename": "CheckRun", "name": "audit", "status": "COMPLETED", "conclusion": "FAILURE",
@@ -160,6 +179,13 @@ class TestGithubChecks(unittest.TestCase):
     def test_query_asks_for_required_per_pr(self):
         self.assertIn("isRequired(pullRequestNumber:$n)", P.GQL)
 
+    def test_queries_keep_the_plain_rollup_state_apart_from_contexts(self):
+        # GitHub answers statusCheckRollup.state FAILURE for a cancelled-then-passed check when the same selection
+        # asks for contexts, SUCCESS otherwise: the aggregate must come from a selection without them
+        for q in (P.GQL, H._PR_NODE):
+            self.assertIn("statusCheckRollup{state}", q)
+            self.assertIn("checks:statusCheckRollup{contexts", q)
+
 
 class TestFingerprints(unittest.TestCase):
     def test_loop_fingerprint_tracks_which_check_is_red(self):
@@ -172,7 +198,7 @@ class TestFingerprints(unittest.TestCase):
     def test_sweep_fingerprint_tracks_which_check_is_red(self):
         def node(test_conclusion):
             return {"updatedAt": "t", "headRefOid": HEAD, "reviewThreads": {"nodes": []}, "commits": {"nodes": [
-                {"commit": {"statusCheckRollup": {"state": "FAILURE", "contexts": {"nodes": [
+                {"commit": {"statusCheckRollup": {"state": "FAILURE"}, "checks": {"contexts": {"nodes": [
                     {"name": "audit", "status": "COMPLETED", "conclusion": "FAILURE"},
                     {"name": "test", "status": "COMPLETED", "conclusion": test_conclusion}]}}}}]}}
         self.assertNotEqual(H._pr_fingerprint(node("SUCCESS"), [ME]), H._pr_fingerprint(node("FAILURE"), [ME]))
