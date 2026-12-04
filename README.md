@@ -616,7 +616,7 @@ The decision desk pane never gets typed keys at all, empty input or not (`FLEET_
 
 A running fleet-mesh server picks up a kit upgrade by itself. Before its next request, it re-execs in place on the new code, keeping the same MCP session. If it can't, it stops typing wakes and leaves tmux notices instead. `fleet tick` lists any server still on old code, with its lane (INTERFACES.md, lib/fleet_mesh.py).
 
-fleet-mesh types one line into the Claude (or Kiro, or agy) pane: `[fleet] message from X: run peer_inbox to read it`. Claude panes get it as one bracketed paste (`tmux set-buffer` + `paste-buffer -p`), because in Claude Code's vim NORMAL mode typed keys run as vim commands and ate the start of the line (#38); Kiro and agy get `tmux send-keys -l`. If the box then holds only a piece of the line, the kit clears that piece and retries (up to 3 tries), so no fragment is left behind. A lane `fleet ls` shows as `mesh=no` (not started by `fleet launch`, so no fleet MCP and no `peer_inbox`) gets ` (no peer_inbox tool? read $FLEET_STATE/inbox/<name>.jsonl)` appended. It arrives as typed input, so it carries a pointer only, never the message body, and the rules tell lanes to treat it as a pointer. This is the chosen default; a development channel (blocked on managed org plans per the docs) and "no wake, check `peer_inbox` at phase ends" are the alternatives. PROVEN on a live idle Claude 2.1.330 bypass lane: `fleet_mesh.py send` typed the pointer, the lane ran `peer_inbox` (fleet MCP from `--mcp-config`) and repeated the body. Claude's own messaging socket is not used for this: it holds a non-Claude sender's message on a bypass lane (see INTERFACES.md). PROVEN for Kiro: the same typed pointer line plus Enter woke an idle Kiro lane, which ran `peer_inbox` and answered through `peer_send`. agy gets the same line as literal keys (`send-keys -l`) plus a separate Enter; PROVEN by the kit's live proof run (agy 1.5.13): the woken lane ran `peer_inbox` and replied through `peer_send`.
+fleet-mesh types one line into the Claude (or Kiro, or agy) pane: `[fleet] message from X: run peer_inbox to read it`. Claude panes get it as one bracketed paste (`tmux set-buffer` + `paste-buffer -p`), because in Claude Code's vim NORMAL mode typed keys run as vim commands and ate the start of the line (#38); Kiro and agy get `tmux send-keys -l`. If the box then holds only a piece of the line, the kit clears that piece and retries (up to 3 tries), so no fragment is left behind. A lane `fleet ls` shows as `mesh=no` (not started by `fleet launch`, so no fleet MCP and no `peer_inbox`) gets ` (no peer_inbox tool? read $FLEET_STATE/inbox-poll/<name>.jsonl)` appended. It arrives as typed input, so it carries a pointer only, never the message body, and the rules tell lanes to treat it as a pointer. This is the chosen default; a development channel (blocked on managed org plans per the docs) and "no wake, check `peer_inbox` at phase ends" are the alternatives. PROVEN on a live idle Claude 2.1.330 bypass lane: `fleet_mesh.py send` typed the pointer, the lane ran `peer_inbox` (fleet MCP from `--mcp-config`) and repeated the body. Claude's own messaging socket is not used for this: it holds a non-Claude sender's message on a bypass lane (see INTERFACES.md). PROVEN for Kiro: the same typed pointer line plus Enter woke an idle Kiro lane, which ran `peer_inbox` and answered through `peer_send`. agy gets the same line as literal keys (`send-keys -l`) plus a separate Enter; PROVEN by the kit's live proof run (agy 1.5.13): the woken lane ran `peer_inbox` and replied through `peer_send`.
 
 ## Environment
 
@@ -1338,6 +1338,37 @@ Token rules:
 - Rotate a token that was ever pasted into a command (shell history, a chat, a tool call) after the call.
 
 The default classifier is keyword rules (`classifier.rulesFile` adds regexes per `ask|action|decided|question`). A `command` classifier or watcher reads one JSON request on stdin (`utterances`, `tail` bounded to `tailChars`, `speakers`, `me`, `maxTokens`) and prints one item per line: `ASK:`, `ACTION:`, `SAY:`, `DECIDED:` or `NOTE:`, then the text, then optional ` | owner: X`, ` | due: Y`, ` | source: S`, ` | options: a; b`, ` | rec: a`, ` | uncertain`. Other lines are ignored and counted; a run that exits non-zero or times out routes nothing. It runs at most once per `minIntervalSec` (lines in between are batched into the next call), is killed after `timeoutSec`, and its latency shows in the status bar; any model call behind it needs its own token cap and deadline. Watcher triggers: `every Ns`, `on speaker X`, `on keyword K`; `routeTo: "say"` keeps only SAY and NOTE items.
+
+## INBOX sources (`fleet inbox poll`)
+
+The INBOX desk reads new mail and chat messages through `fleet inbox poll`. Poll only collects. It never judges, sends, replies, reacts or marks anything read. The desk's role text decides what goes to DECIDE. The kit has no built-in mail or chat client. Each source is a command the box configures in `inbox.toml`, next to `roles.toml` (`${FLEET_CONFIG_DIR:-~/.config/fleet}/inbox.toml`, or `$FLEET_INBOX_CONFIG`; `fleet inbox path` prints it). See `docs/inbox.example.toml`:
+
+```toml
+[sources.mail]
+cmd = ["my-mail-export", "--unread", "--since", "2d"]   # argv, no shell
+timeout = 60                                            # seconds, default 60
+
+[sources.chat]
+cmd = ["my-chat-cache-export", "--since", "2d"]         # a local cache sync, never the chat app itself
+```
+
+Each command prints one JSON object per line: `id` (required), `time` (ISO 8601), `from`, `subject` (mail) or `chat` (chat name), `body`, `thread` and `link`.
+
+```bash
+fleet inbox poll                    # every configured source; --source mail|chat picks one
+# INBOX mail m1 2026-01-02T03:04:05Z from="Alice Example <alice@example.com>" subject="rollout plan" :: can you look at the rollout plan today
+# INBOX chat c1 2026-01-02T04:00:00Z from="Dana Example" chat="build team" :: the build is green
+fleet inbox poll --json             # one object per line: source id time from subject|chat body thread link (the whole body)
+fleet inbox poll --no-mark          # look without recording them seen
+```
+
+- Each message prints once. Poll records the ids (never the bodies) in `$FLEET_STATE/inbox-poll/seen-<source>.jsonl` (dir 700, files 600), so the next poll prints only what is new. The text line folds whitespace, quotes a value that holds spaces and cuts the body at 200 characters.
+- Sources run at the same time. One that fails, times out or cannot start prints `INBOX-ERR <source> <reason>` on stdout (`timed out after 60s`, `exit 3: <its last stderr line>`, `cannot run ...`), and the others still print. A timeout kills the command's whole process group. With `--json` the error is an object instead, `{"source": "mail", "error": "timed out after 60s"}`, so the stream stays JSONL. A failed source's seen file is untouched, so its messages come next time.
+- On stderr: `INBOX-SKIP <source> no source configured (...)` for a source with no `cmd`, and `INBOX-WARN <source> skipped N bad line(s)` for lines that are not a JSON object with an `id`.
+- Exit 0 whenever the poll ran, a failed source included. Exit 2 on a usage or config error (`INBOX-ERR config ...`).
+- Reading `inbox.toml` uses `tomllib` on python 3.11+. Older python reads the subset the file needs: `[sources.NAME]` tables, strings, numbers and one-line lists.
+
+WATCH keeps PRs, tickets and feeds; mail and chat are INBOX's.
 
 ## Contributing: issue first
 

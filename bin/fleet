@@ -63,6 +63,10 @@
 #                                                       OUTBOX desk: one list of every outbound message to people, one
 #                                                       state each; sending is off by default and needs the human's
 #                                                       per-message "send" (lib/fleet_outbox.py, issue #151)
+#   fleet inbox poll [--source mail|chat|all] [--json] [--no-mark] | path
+#                                                       new mail and chat messages for the INBOX desk from the source
+#                                                       commands in inbox.toml, seen-state per source; never judges or
+#                                                       sends (lib/fleet_inbox.py, issue #346)
 #   fleet side start|end|ls|show|adopt-ach ...          side runs: a lane's child runs outside tmux (lib/fleet_side.py)
 #   fleet feed start URL --token-file PATH [...]|ls|stop N|status N
 #                                                       follow a remote call transcript into a local file for fleet listen (lib/fleet_feed.py)
@@ -2089,6 +2093,7 @@ case $sub in
   side) exec python3 "$ROOT/lib/fleet_side.py" "$@" ;;  # side runs: start|end|ls|show (+ later subcommands)
   browse) exec python3 "$ROOT/lib/fleet_browse.py" "$@" ;;
   outbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_outbox.py" "$@" ;;  # OUTBOX (issue #151): add|verify|stage|drop|mark-sent|ll|show|sync|approve|send|log|config  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
+  inbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_inbox.py" "$@" ;;  # INBOX sources (issue #346): poll|path, read-only toward mail and chat
   who-opened) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" who-opened "$@" ;;  # issue #213: PR -> lane session, read-only
   pr-ledger) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" "$@" ;;  # issue #213: hook|record|backfill|tick|ls|path
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)

@@ -1,0 +1,14 @@
+# The INBOX desk's sources for `fleet inbox poll` (issue #346). Copy to
+# ${FLEET_CONFIG_DIR:-~/.config/fleet}/inbox.toml (next to roles.toml) and point each cmd at your own export tool.
+# Each cmd is argv (no shell) and prints JSONL to stdout, one message per line:
+#   {"id": "...", "time": "2026-01-02T03:04:05Z", "from": "alice@example.com", "subject": "...", "body": "...",
+#    "thread": "...", "link": "https://mail.example.com/..."}
+# A chat source says "chat": "<chat name>" instead of "subject". Only id is required.
+# A source with no cmd is skipped with a note. Nothing is built in: the kit never reads a mailbox or a chat app itself.
+
+[sources.mail]
+cmd = ["my-mail-export", "--unread", "--since", "2d"]
+timeout = 60   # seconds; on timeout the command's whole process group is killed and poll prints INBOX-ERR mail
+
+[sources.chat]
+cmd = ["my-chat-cache-export", "--since", "2d"]   # read a local cache sync; never drive the chat app

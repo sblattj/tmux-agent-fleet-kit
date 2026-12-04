@@ -68,6 +68,7 @@ wake/<name>.lock       flock held by the one deferred waker of a lane (`fleet_me
 wake/pane-<id>.lock    flock held while one wake (or park's /compact) checks, types, verifies and sends Enter
 status-label           the saved `status-left` format of the fleet session, verbatim, no added newline (`fleet status-label FORMAT`; `--reset` deletes it)
 inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
+inbox-poll/seen-<source>.jsonl  ids `fleet inbox poll` printed, per source (issue #346; see `## fleet inbox`)
 relay.json             fleet-to-fleet relay config (issue #93; $FLEET_RELAY_CONFIG overrides the path), see "Fleet-to-fleet relay"
 relay/outbox.jsonl     relay items waiting for the relay agent: {"kind":"msg"|"ack",...}, append-only
 relay/outbox.offset    byte offset of the outbox the relay has taken; relay/recv.cursor: the relay cursor last received
@@ -796,6 +797,28 @@ State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, s
   way the approval stays spent.
 - `log [--json]`, `config`. Env: FLEET_OUTBOX_TIMEOUT (adapter, 120 s), FLEET_NOW (tests).
 
+## fleet inbox (lib/fleet_inbox.py, issue #346; the INBOX desk's sources, umbrella #345)
+Config: `$FLEET_INBOX_CONFIG`, else `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/inbox.toml`
+(`docs/inbox.example.toml`): `[sources.NAME]` with `cmd` (non-empty list of strings, argv, no shell) and `timeout`
+(seconds, default 60); other keys and a bad value: `INBOX-ERR config <path>: ...` on stderr, exit 2. tomllib on 3.11+,
+else a subset parser (`[sources.NAME]`, strings, numbers, one-line lists; `FLEET_INBOX_TOML_SUBSET=1` forces it).
+A source command prints JSONL to stdout: `id` (required; kept as a string), `time`, `from`, `subject` or `chat`, `body`,
+`thread`, `link`. A line that is not a JSON object with an id is a bad line.
+State: `$FLEET_STATE/inbox-poll/` (dir 700; not `inbox/`, the mesh mailboxes): `seen-<source>.jsonl` (600) one `{"id", "at"}` per seen message, ids only;
+compacted to the newest 20000 past 40000. `.lock`: flock held while printing and marking.
+- `fleet inbox poll [--source mail|chat|all|NAME] [--json] [--no-mark]`: `all` = mail, chat, then other configured
+  names. Sources run at once (a timeout kills the command's process group). Per new item, stdout:
+  `INBOX <source> <id> <iso-time> from=<who> subject|chat=<short> :: <body>` (whitespace folded; a value with a space
+  or quote is JSON-quoted; short cut at 80, body at 200; missing values print `-`; mail says `subject=`, chat
+  `chat=`, an item's own `subject`/`chat` key wins), or with `--json` one object `{source, id, time, from,
+  subject|chat, body (whole), thread, link}`. A failed, timed-out or unstartable source: `INBOX-ERR <source>
+  timed out after Ns|exit N[: last stderr line]|cannot run CMD: why` on stdout (`--json`: `{"source", "error"}`), its
+  seen file untouched, the others
+  still polled. Stderr: `INBOX-SKIP <source> no source configured (<path> [sources.<source>] cmd)`,
+  `INBOX-WARN <source> skipped N bad line(s)`. Items are marked seen after they print (`--no-mark`: never). Exit 0
+  when the poll ran, 2 on a usage or config error.
+- `fleet inbox path`: the config path.
+
 ## fleet browse (lib/fleet_browse.py, issue #84; docs/design/browse-desk.md)
 State: `$FLEET_STATE/browse/` (`leases.json` lane -> [{target, backend, lease, at, note}], `reap.jsonl`, `swept.json`,
 `relaunch.lock/`, `fg.lock/`). cdp-toolkit leases are read from `${CDP_ARTIFACT_DIR:-/tmp/cdp-toolkit}/lease-*.json`
@@ -887,7 +910,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   kiro, agy: a `fleet` server in the CLI's global MCP config (`$CODEX_HOME`, `$XDG_CONFIG_HOME/opencode`,
   `$KIRO_HOME`, `$FLEET_AGY_HOME`).
 - Wake line (claude, kiro, agy panes): `[fleet] message from X: run peer_inbox to read it`; a mesh=no lane gets
-  ` (no peer_inbox tool? read $FLEET_STATE/inbox/<to>.jsonl)` appended, the absolute path of its inbox.
+  ` (no peer_inbox tool? read $FLEET_STATE/inbox-poll/<to>.jsonl)` appended, the absolute path of its inbox.
   `fleet reopen` resumes through `fleet launch`, so a reopened claude lane gets `--mcp-config` with the fleet mesh.
 - `--role probe` (issue #86): `bin/fleet` also runs `lib/fleet_probe.py launch-check <name>` and dies unless `<name>`
   is a queued or running row in `probes.jsonl` (`FAIL role probe needs a registered probe: no probe <name> in
@@ -1340,7 +1363,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 
 ## Messaging model
 
-**Mesh is the mailbox, native is the doorbell.** `$FLEET_STATE/inbox/<lane>.jsonl` (lib/fleet_mesh.py) is the single
+**Mesh is the mailbox, native is the doorbell.** `$FLEET_STATE/inbox-poll/<lane>.jsonl` (lib/fleet_mesh.py) is the single
 source of truth for every message to every lane. A native channel only wakes a lane, and a wake carries a pointer
 ("run peer_inbox"), never the body, except where the CLI's own queue is the wake (codex, opencode).
 
