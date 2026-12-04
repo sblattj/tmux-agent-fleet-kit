@@ -88,6 +88,7 @@
 #   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--config F]   a snapshot from GitHub via gh api, as the account prSweep maps to the owner (lib/fleet_pr_loop.py)
 #   fleet pr-loop snapshot bitbucket|gitlab|ado <path>#<n>  the same from Bitbucket Cloud, GitLab or Azure DevOps (host entry from watch.json prSweep)
 #   fleet pr-loop discover [--config F] [--out F]       WATCH's sweep (#206): my review requests, authored PRs and tickets
+#   fleet pr-loop repos ls|accept|drop [REPO...]        the repos the sweep acts on (prSweep.repos, #354); changes: human or DECIDE only
 #   fleet who-opened <pr-url | owner/repo#N> [--json] which lane session opened (or linked) that PR: lane, session id and
 #                                                       transcript path, from the private ledger $FLEET_STATE/pr-ledger.jsonl
 #                                                       (never pushed; lib/fleet_pr_ledger.py, issue #213)

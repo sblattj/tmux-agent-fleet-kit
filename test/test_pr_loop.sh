@@ -21,6 +21,8 @@ export FLEET_SIDE_WATCH_SPAWN=0
 unset FLEET_ROLE FLEET_NAME FLEET_BIN TMUX FLEET_PR_LOOP_TICKET_RE
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$CODEX_HOME" "$KIRO_HOME" "$W"
+# issue #354: the sweep and every loop act only on prSweep.repos
+printf '%s\n' '{"prSweep": {"hosts": [{"kind": "github"}], "repos": ["acme/widget", "acme/gadget", "acme/real"]}}' > "$FLEET_STATE/watch.json"
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() {
   local rc=$?

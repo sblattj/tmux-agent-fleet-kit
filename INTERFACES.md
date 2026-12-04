@@ -1510,6 +1510,7 @@ fleet pr-loop wake <repo>#<n> [--why TEXT]
 fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--config F]
 fleet pr-loop snapshot bitbucket|gitlab|ado <repo path>#<n> [--config F] [--host-name N]
 fleet pr-loop discover [--config F] [--out FILE] [--json] [--ticket-re RX]
+fleet pr-loop repos ls [--json] | accept <repo>... | drop <repo>...   (#354: the human's list of repos the sweep acts on)
 fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>` or nothing; used by fleet park)
 ```
 
@@ -1695,6 +1696,9 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
 
 ```
 "prSweep": {"everyMin": 15,                                   default 15; WATCH runs the sweep when due
+  "repos": ["<owner>/<repo>", "<org>/<project>/<repo>", ...],   #354: the only repos the sweep and loops act on;
+                                                          missing or [] = none (the human's list, below)
+  "suggestedRepos": ["<repo path>", ...],                     #354: written by discover, never read as a list
   "hosts": [{"kind": "github", "name": "gh", "me": "login"},  me optional (else `gh api user`)
             {"kind": "github", "name": "gh-2", "account": "<login>"},  a second gh account: its token
                                                           (`gh auth token --user <login>`) for every read;
@@ -1717,6 +1721,31 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
 ```
 
   `fleet watch check` validates it (`pr_sweep_errors` in lib/fleet_watch_contract.py): unknown kinds, a bitbucket host without `repos`, a jira source without `api`, an ado entry without `org` or `project` (or with a `repos` entry that holds a `/`), a credential outside `auth`, an `account` that is not a GitHub login or sits on a non-github entry. With WATCH automation on and no `prSweep` block at all, `check` prints `WARN prSweep missing while WATCH is on ...` (exit stays 0): the sweep never runs without it (#247).
+- Repo list (#354): `prSweep.repos` is the human's explicit list of repo paths (`owner/repo`, an ado
+  `org/project/repo`, a gitlab `group/sub/repo`; matched exactly, case-insensitive, no wildcards or prefixes). Nothing
+  outside it is babysat:
+  - `discover` and WATCH's pass still run the host searches (read-only), but a PR whose repo is not listed is never
+    snapshotted, evaluated or counted: it adds to `offList` and its repo to `suggested`. A missing or empty list is
+    `noList`: zero PRs, no host error, so WATCH sends no `PR-SWEEP` line. Tickets are not filtered.
+  - `sweep` reads the box's watch.json list (or `--config F`): no list prints `REFUSED sweep: ...` and exits 3 with
+    nothing started; an unlisted PR in the file prints `SKIP <key> off-list repo=<repo> (not on prSweep.repos)`.
+  - `start` and `wake` refuse an unlisted key (or any key with no list): `REFUSED <key>: ...`, exit 3, nothing launched
+    or sent. WATCH's event wake (`loops_for_event`) skips loops whose repo is not listed. A loop already running for a
+    repo later dropped stays until ROUTE parks it; it is just never woken or restarted.
+  - The suggestion: each WATCH pass writes the repos holding the human's open PRs that are not listed to
+    `prSweep.suggestedRepos` (sorted). A suggestion alone babysits nothing. When it holds a repo never offered before,
+    WATCH opens one DECIDE call (`Babysit PRs in these repos? +a/b +c/d ...`, options accept all / pick / keep as is;
+    one call at a time, state in `$FLEET_STATE/pr-sweep/repos-ask.json`). Only the human's answer copies repos into
+    `repos`: a `fleet decisions pick` / UI answer, or DECIDE's own `decision_answer` (its decisions-log row's `by` is
+    the desk); any other answerer writes nothing. `a` takes every offered repo, a typed answer takes the offered repos
+    it names (`+owner/repo`), anything else changes nothing. Once the human answered, those repos are not offered again.
+    `discover --config F` writes and asks nothing.
+  - `fleet pr-loop repos ls|accept|drop` shows or edits the list by hand; only the human's shell or DECIDE
+    (`FLEET_ROLE` empty or `decide`) may change it (else `REFUSED`, exit 3). Every change is logged to
+    `$FLEET_STATE/pr-sweep/repos-log.jsonl` `{at, by, how, added, dropped, callId?, answer?}`. A watch.json with `//`
+    comment lines is never rewritten (`accept` fails and says to edit it by hand; the suggestion is not written).
+  - `fleet watch check` refuses a `repos` or `suggestedRepos` that is not a list of 2 to 4 part repo paths;
+    `pr_sweep_warnings` names a block with hosts but no list.
 - Accounts (#247): a github entry with neither `account` nor `auth` runs `gh` as is, so gh (or a wrapper) picks the account. With `auth` (wins) or `account`, every `gh` read for that entry (`api user`, the searches, the graphql snapshot, the ticket lookup) runs with `GH_TOKEN` set to that token. A bad account is one host error; the other hosts still report.
 - Per-owner accounts (#258): the github host entries are also the one mapping from a repo owner to an account, for every GitHub read a loop makes outside a sweep entry: `fleet pr-loop snapshot github` (so a lane's own refresh and every wake re-snapshot), the ticket lookup inside it, and a DECIDE call's PR subject read (`gh pr view`, `lib/fleet_stale.py`). The entry for `owner/repo` is the first whose `repos` names it, else the first whose `owners` names the owner (case-insensitive). Its `auth` or `account` token is the `GH_TOKEN` of those reads, and `me` is its `me`, else its `account`, else the viewer of the same graphql call, so access and identity come from one account. Every login the github entries name (`me`, `account`) counts as us in `me.ids`, so a PR by either account reads as ours with the right role; `--me LOGIN` pins `me.ids` to exactly that login. No matching entry or no watch.json: gh picks, as before (the graphql variables are named `owner`/`name`, so a gh wrapper that routes by an `owner=` argument sees it). An explicit `GH_TOKEN` or `GITHUB_TOKEN` in the environment wins over the mapping, as it does in gh. A sweep entry with its own `account`/`auth` keeps its token. `fleet watch check` refuses `owners` that is not a list of owner names or sits on a non-github entry, and a github `repos` that is not a list of owner/repo.
 - Reload (#247): a running `fleet watch run` re-reads watch.json before a pass when its mtime changed and prints `fleet watch: watch.json changed, reloaded (prSweep on|off)`. A changed file that fails to load or validate keeps the old config and prints `... is invalid, keeping the old config: <errors>` once per change.
@@ -1775,6 +1804,8 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   `OWNED <key> host=<h> as=<role> lane=<lane> next="<action>" <url>` per PR that waits on us but a live lane opened
   (#277; not counted as pending), `QUIET <key> host=<h>
   as=<role> state=<state>` for the rest, one `TASK-CANDIDATE ticket:<ref> <ref> "<title>" <url>` per assigned ticket,
+  `NOLIST <why>` when the list is missing or empty, `OFFLIST <n> PR(s) ...` and one `SUGGEST <repo>` per unlisted repo
+  (#354), `REPOS <what the ask did>` when WATCH's suggestion step ran,
   `ERROR <host> <why>` per failure (a rate limit: `secondary rate limit, backing off until HH:MMZ`), then `OK <n> PRs, <m> pending, <k> tickets, <e> errors; snapshots in <file>
   (fleet pr-loop sweep <file>)` (with `<o> owned,` after the pending count when any PR is owned). Exit 1 on any error; one host's failure never stops the others.
 - WATCH (`fleet watch run`, step `prSweep`, state `$FLEET_STATE/watch/pr-sweep.json`): when due it runs `discover`

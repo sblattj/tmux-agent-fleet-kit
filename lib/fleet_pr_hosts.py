@@ -1052,8 +1052,12 @@ def token_key(tok):
 
 def sweep(cfg, env=None, state=None, regex=None, now=None):
     """cfg = the prSweep block: {"hosts": [...], "tickets": [...]}. Returns
-    {"snaps", "evals", "tickets", "errors": [(host, msg)], "limited": [{host, until}], "backoff": [{host, until}]}.
-    One host's failure never stops the others.
+    {"snaps", "evals", "tickets", "errors": [(host, msg)], "limited": [{host, until}], "backoff": [{host, until}],
+    "seen": [repo, ...], "offList": n}. One host's failure never stops the others.
+
+    Issue #354: only a PR whose repo is on cfg["repos"] (fleet_pr_repos.is_allowed) is snapshotted and evaluated; a
+    missing or empty list reads none. Every repo the host search found goes in `seen` (the suggestion's input) and
+    each skipped PR counts in `offList`.
 
     Issue #281: a host (or ticket source) whose account is in a rate-limit backoff gets no call at all this pass
     (`backoff`); one that hits the limit now stops for the pass and starts or extends that account's backoff
@@ -1068,7 +1072,9 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
     ident = _load(_ident_path(state))  # account key -> token key, hashes only
     cache_in = _load(cpath)
     cache_out = {}
-    out = {"snaps": [], "evals": [], "tickets": [], "errors": [], "limited": [], "backoff": []}
+    out = {"snaps": [], "evals": [], "tickets": [], "errors": [], "limited": [], "backoff": [], "seen": [],
+           "offList": 0}
+    import fleet_pr_repos as R  # issue #354: only PRs in prSweep.repos are read; missing or [] = none
     hit_now = set()
     ok_keys = set()
     default_tok = []  # [token or None], resolved at most once a pass
@@ -1159,6 +1165,10 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
                 host.want_tickets = bool(mine)
             ids = host.me()
             for key in host.discover(ids):
+                out["seen"].append(R.repo_of(key))
+                if not R.is_allowed(cfg, key):  # issue #354: filtered before any read of the PR itself
+                    out["offList"] += 1
+                    continue
                 try:
                     s = host.snapshot(key, ids)
                 except HostLimited:

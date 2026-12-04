@@ -20,6 +20,7 @@ export FLEET_CONFIG_DIR=$T/config
 export FLEET_CLAUDE_HOME=$T/claude-home
 export FLEET_STOP_WAIT=1
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$KIRO_HOME" "$CODEX_HOME" "$FLEET_AGY_HOME"
+printf '%s\n' '{"prSweep": {"hosts": [{"kind": "github"}], "repos": ["acme/widget"]}}' > "$FLEET_STATE/watch.json"  # issue #354
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?

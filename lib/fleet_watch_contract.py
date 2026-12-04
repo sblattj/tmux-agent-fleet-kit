@@ -545,9 +545,25 @@ def pr_sweep_errors(ps):
                 if key in h:
                     errs.append("%s.%s outside an auth block; credentials go in auth as references" % (where, key))
             errs.extend(auth_errors(h.get("auth"), where))
+    for key in ("repos", "suggestedRepos"):  # issue #354: the allowlist and the sweep's suggestion
+        if key in ps and not (isinstance(ps[key], list) and all(
+                isinstance(r, str) and _SWEEP_REPO.fullmatch(r) for r in ps[key])):
+            errs.append("prSweep.%s must be a list of repo paths (owner/repo; ado org/project/repo)" % key)
     if not ps.get("hosts") and not ps.get("tickets"):
         errs.append("prSweep needs hosts or tickets")
     return errs
+
+
+_SWEEP_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9._ -]{1,100}){1,3}")
+
+
+def pr_sweep_warnings(ps):
+    """Issue #354: a prSweep block with no prSweep.repos (or an empty one) babysits no PR. Not an error: the sweep
+    still runs its searches and suggests repos."""
+    if isinstance(ps, dict) and ps.get("hosts") and not (isinstance(ps.get("repos"), list) and ps["repos"]):
+        return ["prSweep.repos is missing or empty: the PR sweep reads no PR and starts no loop until the human lists "
+                "repos (answer the sweep's DECIDE call, or `fleet pr-loop repos accept owner/repo`)"]
+    return []
 
 
 def source_settings(cfg, src):

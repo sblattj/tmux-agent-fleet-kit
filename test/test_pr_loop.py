@@ -211,6 +211,9 @@ class TestOwnership(unittest.TestCase):
         self.assertEqual(P.ownership(s), "author")
 
 
+ALLOWED = ["acme/widget", "acme-one/widget", "acme-two/widget", "acme-two/open-thing"]
+
+
 class StateCase(unittest.TestCase):
     def setUp(self):
         self.state = tempfile.mkdtemp(prefix="prloop-test-")
@@ -218,6 +221,8 @@ class StateCase(unittest.TestCase):
         os.environ["FLEET_STATE"] = self.state
         for k in ("FLEET_ROLE", "FLEET_BIN", "FLEET_NAME"):
             os.environ.pop(k, None)
+        with open(os.path.join(self.state, "watch.json"), "w") as f:  # issue #354: loops act only on listed repos
+            json.dump({"prSweep": {"hosts": [{"kind": "github"}], "repos": ALLOWED}}, f)
 
     def tearDown(self):
         for k, v in self.saved.items():
@@ -839,7 +844,8 @@ class TestPerOwnerAccounts(StateCase):
         with open(os.path.join(self.state, "watch.json"), "w") as f:
             json.dump({"prSweep": {"hosts": [
                 {"kind": "github", "name": "gh", "account": "acme-one-dev", "owners": ["acme-one"]},
-                {"kind": "github", "name": "gh-2", "account": "acme-two-dev", "owners": ["acme-two"]}]}}, f)
+                {"kind": "github", "name": "gh-2", "account": "acme-two-dev", "owners": ["acme-two"]}],
+                "repos": ALLOWED}}, f)
         self.path = os.pathsep.join([self.bin, os.path.dirname(sys.executable), "/usr/bin", "/bin"])
 
     def write_stub(self):
@@ -979,6 +985,8 @@ class TestPerOwnerAccounts(StateCase):
 
 
 class TestWatchWake(StateCase):
+    repos = ALLOWED
+
     def run_watch(self, events):
         path = os.path.join(self.state, "events.jsonl")
         with open(path, "w") as f:
@@ -986,7 +994,12 @@ class TestWatchWake(StateCase):
                 f.write(json.dumps(e) + "\n")
         cfg = {"me": {"names": ["Human_Example"], "ids": {"replay": "human-example"}}, "defaults": {"pollSec": 900},
                "sources": [{"name": "replay", "kind": "command", "argv": ["cat", path], "timeoutSec": 10}],
-               "filters": [{"kind": "fyi", "when": {"type": ["issue.comment"]}}], "learn": {"minScore": 3}}
+               "filters": [{"kind": "fyi", "when": {"type": ["issue.comment"]}}], "learn": {"minScore": 3},
+               # issue #354: an event wakes only loops on prSweep.repos; the sweep itself is not due (no host call)
+               "prSweep": {"hosts": [{"kind": "github"}], "repos": self.repos}}
+        os.makedirs(os.path.join(self.state, "watch"), exist_ok=True)
+        with open(os.path.join(self.state, "watch", "pr-sweep.json"), "w") as f:
+            json.dump({"nextAt": "2099-01-01T00:00:00Z"}, f)
         with open(os.path.join(self.state, "watch.json"), "w") as f:
             json.dump(cfg, f)
         r = subprocess.run([FLEET, "watch", "run", "--once", "--json"], env=self.env(), capture_output=True,
@@ -1021,6 +1034,19 @@ class TestWatchWake(StateCase):
         self.assertTrue(any(m["text"].startswith("FYI 1 events:") for m in decide), decide)
         self.assertFalse(any("PR-LOOP" in m["text"] for m in decide))
         self.assertFalse(os.path.exists(os.path.join(self.state, "inbox", "ROUTE.jsonl")))
+
+    def test_event_on_a_loop_off_the_list_wakes_nothing(self):
+        """Issue #354: a loop whose repo is not on prSweep.repos is never woken by an event; control: listed is."""
+        P.put_loop({"key": "acme/widget#12", "as": "reviewer", "lane": "prl-widget-12", "state": "waiting-on-them",
+                    "next": "x"})
+        P.put_loop({"key": "acme/gizmo#14", "as": "reviewer", "lane": "prl-gizmo-14", "state": "waiting-on-them",
+                    "next": "x"})
+        self.run_watch([self.ev(1, "acme/widget#12"), self.ev(2, "acme/gizmo#14")])
+        self.assertEqual(len(self.inbox("prl-widget-12")), 1)
+        self.assertEqual(self.inbox("prl-gizmo-14"), [])
+        self.repos = []  # no list at all: nothing is woken
+        self.run_watch([self.ev(5, "acme/widget#12")])
+        self.assertEqual(len(self.inbox("prl-widget-12")), 1)
 
     def test_no_registry_no_wake(self):
         self.run_watch([self.ev(1, "acme/widget#12")])

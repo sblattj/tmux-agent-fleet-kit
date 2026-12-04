@@ -38,6 +38,11 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         WATCH's sweep (issue #206): every open PR where the human is the author or a reviewer on each prSweep host
         (github, bitbucket, gitlab, ado), snapshotted into one JSONL file; one PENDING line per PR that waits on us (OWNED
         instead when a live lane opened it, issue #277), one TASK-CANDIDATE line per assigned ticket. Read-only. ROUTE starts the loops: fleet pr-loop sweep <file>.
+  fleet pr-loop repos ls|accept|drop [repo...]
+        issue #354: prSweep.repos, the only repos the sweep and every loop act on (missing or [] = none), and
+        prSweep.suggestedRepos, the sweep's proposal; accept/drop are the human's (agent roles but DECIDE refused).
+        discover reads only PRs in listed repos; sweep, start and wake refuse a PR off the list (REFUSED, exit 3);
+        an event wakes only listed loops. lib/fleet_pr_repos.py.
   fleet pr-loop lane-state <lane>    internal (fleet-lifecycle park guard): "<state> <key>" of the lane's loop
 
 States: waiting-on-us | waiting-on-them | done. Registry: $FLEET_STATE/pr-loops.json (flock + tmp/rename).
@@ -546,11 +551,15 @@ def lane_waiting(lane):
 
 def loops_for_event(ref, url=""):
     """Keys of loops (not done) an event names: its ref is the key (owner/repo#n), or <owner/repo>@<loop branch>
-    (a push), or its url starts with the loop's PR url. Read-only, never raises on a bad registry."""
+    (a push), or its url starts with the loop's PR url. Only loops whose repo is on prSweep.repos (issue #354).
+    Read-only, never raises on a bad registry."""
     ref, url = ref or "", url or ""
     hits = []
+    cfg = _repos().sweep_block(state_dir()) or {}
     for k, e in sorted(_read()["loops"].items()):
         if not isinstance(e, dict) or e.get("state") == "done" or not e.get("lane"):
+            continue
+        if not _repos().is_allowed(cfg, k):  # issue #354: an event never wakes a loop off prSweep.repos
             continue
         try:
             repo, _n = parse_key(k)
@@ -798,16 +807,30 @@ def launch_argv(lane, cli, cond, dir_=None, no_proof=False, yes=False):
     return a + [lane, "goal", cond]
 
 
+def _repos():
+    import fleet_pr_repos
+    return fleet_pr_repos
+
+
+def allow_gate(key, cfg=None):
+    """Issue #354: raise PermissionError unless KEY's repo is on prSweep.repos (CFG, else the box's watch.json).
+    A missing or empty list refuses every PR."""
+    why = _repos().refusal(key, cfg, state_dir())
+    if why:
+        raise PermissionError("REFUSED %s: %s" % (key, why))
+
+
 def _guard(verb):
     role = os.environ.get("FLEET_ROLE") or ""
     if role not in ("", "route"):
         raise PermissionError("role %s can't pr-loop %s" % (role, verb))
 
 
-def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None, out=print, yes=False):
+def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None, out=print, yes=False, cfg=None):
     """Register and launch a loop. Returns (verb, lane): START, LIVE (exists, not relaunched), DRY. Raises on
-    failure; a failed launch registers nothing."""
+    failure; a failed launch registers nothing. A PR off prSweep.repos raises PermissionError (issue #354)."""
     parse_key(key)
+    allow_gate(key, cfg)
     if role not in ROLES:
         raise ValueError("--as must be reviewer or author")
     cli = cli or default_cli()
@@ -847,7 +870,8 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     return "START", lane
 
 
-def wake(key, why=""):
+def wake(key, why="", cfg=None):
+    allow_gate(key, cfg)  # issue #354
     e = _read()["loops"].get(key)
     if not e or not e.get("lane"):
         raise KeyError("no pr-loop for %s (fleet pr-loop ls)" % key)
@@ -1070,7 +1094,8 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
 # ---------------------------------------------------------------- CLI
 
 def _die(msg, code=1):
-    sys.stderr.write("FAIL %s\n" % msg)
+    msg = str(msg)
+    sys.stderr.write(("%s\n" if msg.startswith("REFUSED ") else "FAIL %s\n") % msg)
     sys.exit(code)
 
 
@@ -1234,7 +1259,7 @@ def cmd_start(a):
     try:
         verb, lane = start(a.key, a.as_ or ev["as"], a.cli, a.dir, a.no_proof, a.dry_run, ev=ev, yes=a.yes)
     except PermissionError as e:
-        _die(str(e))
+        _die(str(e), 3 if str(e).startswith("REFUSED") else 1)
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
         _die("pr-loop start %s: %s" % (a.key, e))
     if verb == "DRY":
@@ -1250,12 +1275,22 @@ def cmd_sweep(a):
         snaps = [check_snap(s) for s in read_snaps(a.file, True)]
     except (ValueError, OSError) as e:
         _die("sweep: %s" % e, 2)
+    try:  # issue #354: only PRs in prSweep.repos; no list = refuse the whole sweep, start nothing
+        cfg = sweep_config(a.config) if a.config else (_repos().sweep_block(state_dir()) or {})
+    except (OSError, ValueError) as e:
+        _die("sweep: --config: %s" % e, 2)
+    if not _repos().allow_list(cfg):
+        print("REFUSED sweep: %s" % _repos().NO_LIST)
+        sys.exit(3)
     fails = 0
     for s in snaps:
         ev = evaluate(with_acks(s), a.as_, a.ticket_re)
         key = ev["key"]
         reg = _read()["loops"]
         cur = reg.get(key)
+        if not _repos().is_allowed(cfg, key):
+            print("SKIP %s off-list repo=%s (not on prSweep.repos)" % (key, _repos().repo_of(key)))
+            continue
         if ev["as"] is None:
             print("SKIP %s not-ours" % key)
             continue
@@ -1270,7 +1305,7 @@ def cmd_sweep(a):
                                                                json.dumps(ev["next"])))
             continue
         try:
-            verb, lane = start(key, ev["as"], a.cli, a.dir, a.no_proof, False, ev=ev, yes=a.yes)
+            verb, lane = start(key, ev["as"], a.cli, a.dir, a.no_proof, False, ev=ev, yes=a.yes, cfg=cfg)
             if verb != "START":
                 was = (cur or {}).get("state")
                 edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
@@ -1281,7 +1316,7 @@ def cmd_sweep(a):
                             key, lane, ev["as"], ev["state"], ",".join(calls),
                             json.dumps("unchanged since the lane's last pass; it waits on the open call(s)")))
                         continue
-                    wake(key, "sweep: " + ev["next"])
+                    wake(key, "sweep: " + ev["next"], cfg=cfg)
                     verb = "WAKE"
             print("%s %s lane=%s as=%s state=%s next=%s" % (verb, key, lane, ev["as"], ev["state"],
                                                             json.dumps(ev["next"])))
@@ -1296,6 +1331,8 @@ def cmd_sweep(a):
 def cmd_wake(a):
     try:
         lane, res = wake(a.key, a.why)
+    except PermissionError as e:
+        _die(str(e), 3)
     except (KeyError, RuntimeError, OSError, subprocess.SubprocessError) as e:
         _die("pr-loop wake %s: %s" % (a.key, e.args[0] if e.args else e))
     print("OK woke %s lane=%s: %s" % (a.key, lane, res))
@@ -1366,9 +1403,16 @@ def pending_line(ev):
                                                      json.dumps(ev["next"]), ev.get("url") or "-")
 
 
-def discover(cfg, out_path=None, regex=None, env=None, keep=20):
+def discover(cfg, out_path=None, regex=None, env=None, keep=20, ask=True):
     """One sweep over cfg's hosts and ticket sources. Writes every snapshot to one JSONL file (the input of
-    `fleet pr-loop sweep`) and returns {file, evals, pending, tickets, errors}. Read-only on every host."""
+    `fleet pr-loop sweep`) and returns {file, evals, pending, tickets, errors, ...}. Read-only on every host.
+
+    Issue #354: only PRs in cfg["repos"] are read (missing or [] = none, `noList` true, no host error, so WATCH
+    stays quiet). `offList` counts PRs skipped, `suggested` lists repos holding the human's PRs that are not on the
+    list. With ASK (WATCH's pass and a plain `discover`; not --config), the suggestion is written to the box's
+    watch.json prSweep.suggestedRepos and one DECIDE call offers it (fleet_pr_repos.reconcile); `repoAsk` says what
+    happened."""
+    R = _repos()
     res = _hosts().sweep(cfg or {}, env, state_dir(), regex)
     os.makedirs(sweep_dir(), exist_ok=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -1388,8 +1432,12 @@ def discover(cfg, out_path=None, regex=None, env=None, keep=20):
         if ev["state"] == WAITING and ev.get("as"):
             ev["owner"] = owner_lane(ev)  # issue #277: decided now, never baked into the snapshot file
             (owned if ev["owner"] else pending).append(ev)
+    seen = res.get("seen") or []
     return {"file": path, "evals": res["evals"], "pending": pending, "owned": owned, "tickets": res["tickets"],
-            "errors": res["errors"], "limited": res.get("limited") or [], "backoff": res.get("backoff") or []}
+            "errors": res["errors"], "limited": res.get("limited") or [], "backoff": res.get("backoff") or [],
+            "noList": not R.allow_list(cfg), "offList": res.get("offList") or 0,
+            "suggested": R.suggest(cfg or {}, seen),
+            "repoAsk": R.reconcile(state_dir(), cfg or {}, seen) if ask else None}
 
 
 def cmd_discover(a):
@@ -1397,7 +1445,7 @@ def cmd_discover(a):
         cfg = sweep_config(a.config)
     except (OSError, ValueError) as e:
         _die("discover: no prSweep config: %s" % e, 2)
-    r = discover(cfg, a.out, a.ticket_re)
+    r = discover(cfg, a.out, a.ticket_re, ask=not a.config)
     if a.json:
         print(json.dumps({k: (v if k != "errors" else [{"host": h, "error": m} for h, m in v])
                           for k, v in r.items()}, indent=1))
@@ -1413,6 +1461,14 @@ def cmd_discover(a):
             else:
                 print("QUIET %s host=%s as=%s state=%s" % (ev["key"], ev.get("host"), ev.get("as") or "none",
                                                           ev["state"]))
+        if r["noList"]:  # issue #354
+            print("NOLIST %s" % _repos().NO_LIST)
+        if r["offList"]:
+            print("OFFLIST %d PR(s) in repos not on prSweep.repos, not read" % r["offList"])
+        for repo in r["suggested"]:
+            print("SUGGEST %s" % repo)
+        if r["repoAsk"]:
+            print("REPOS %s" % r["repoAsk"])
         for t in r["tickets"]:
             print(H.task_candidate(t))
         for h, m in r["errors"]:
@@ -1457,6 +1513,8 @@ def main(argv):
     p.add_argument("--dir")
     p.add_argument("--no-proof", action="store_true")
     p.add_argument("--yes", action="store_true", help="launch past the cost-mode spend cap (issue #147)")
+    p.add_argument("--config", help="watch.json or a bare prSweep block for prSweep.repos (default "
+                                    "$FLEET_STATE/watch.json; issue #354)")
     p.set_defaults(fn=cmd_sweep)
     p = sub.add_parser("eval")
     p.add_argument("file", nargs="?", default="-")
@@ -1506,9 +1564,11 @@ def main(argv):
     p = sub.add_parser("lane-state")
     p.add_argument("lane")
     p.set_defaults(fn=cmd_lane_state)
+    if argv[:1] == ["repos"]:  # issue #354: the allowlist and its suggestion (lib/fleet_pr_repos.py)
+        return _repos().main(argv[1:])
     a = ap.parse_args(argv)
     a.fn(a)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]) or 0)

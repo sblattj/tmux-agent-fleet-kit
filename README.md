@@ -541,6 +541,8 @@ fleet pr-loop ls                         # KEY AS LANE STATE NEXT UPDATED
 fleet pr-loop wake acme/widget#12 --why "new comment"
 fleet pr-loop check-ack acme/widget#12 snap.json audit --call Q12   # the human left this red check as is
 fleet pr-loop discover                   # PENDING / TASK-CANDIDATE lines from the prSweep hosts in watch.json
+fleet pr-loop repos ls                   # the repos the sweep acts on (prSweep.repos) and the suggestion
+fleet pr-loop repos accept acme/widget   # list a repo by hand (your shell or DECIDE only)
 ```
 
 An author loop counts only a red REQUIRED check as a failing build (issue #350): a red check that branch protection
@@ -579,6 +581,7 @@ subject read of that owner's PRs then runs as that account, and a PR by any list
 
 ```json
 "prSweep": {"everyMin": 15,
+  "repos": ["acme/widget", "my-org/my-project/app"],
   "hosts": [{"kind": "github"},
             {"kind": "bitbucket", "repos": ["workspace/repo"],
              "auth": {"type": "basic", "user": "me", "token": "keychain:bitbucket-token"}},
@@ -588,6 +591,11 @@ subject read of that owner's PRs then runs as that account, and a PR by any list
               {"kind": "ado", "org": "my-org", "project": "my-project", "auth": {"type": "pat", "token": "env:ADO_PAT"}}]}
 ```
 
+- Only listed repos are babysat (issue #354): `prSweep.repos` is your explicit list. A PR in any other repo is never
+  snapshotted, started or woken; with no list (missing or `[]`) the sweep acts on nothing, and `fleet pr-loop sweep`,
+  `start` and `wake` refuse. Each pass WATCH writes the repos holding your open PRs that are not listed to
+  `prSweep.suggestedRepos` and asks DECIDE once (`Babysit PRs in these repos? +a/b ...`); only your answer there (or
+  `fleet pr-loop repos accept` in your own shell) copies them into `repos`. Tickets are not filtered.
 - A PR is `waiting-on-us`, `waiting-on-them` or `done`. You are its author when you opened it or its ticket (from the
   title or branch) is yours, so a bot-opened PR on your ticket counts; else its reviewer when you are listed.
 - The loop lane evaluates, asks DECIDE once per item, never posts without your answer, records each pass with

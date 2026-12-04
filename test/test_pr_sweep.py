@@ -24,6 +24,9 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 ME_GH = "human-example"
+# issue #354: every repo these fixtures use is on prSweep.repos (the sweep reads only listed repos)
+REPOS = ["acme/widget", "ws/app", "ws/missing", "sub/svc", "grp/sub/svc", "org-example/proj-example/app",
+         "org-example/proj-example/other", "proj-example/app", "proj-example/other"]
 ME_BB = "{11111111-1111-1111-1111-111111111111}"
 OTHER_BB = "{22222222-2222-2222-2222-222222222222}"
 HEAD_GH = "a" * 40
@@ -291,7 +294,7 @@ class SweepCase(unittest.TestCase):
               "hosts": [{"kind": "github", "name": "gh"},
                         {"kind": "bitbucket", "name": "bb", "api": self.api, "repos": ["ws/app"],
                          "auth": {"type": "basic", "user": "human-example", "token": "env:BB_TEST_TOKEN"}}],
-              "tickets": [{"kind": "github", "name": "gh-issues"}]}
+              "tickets": [{"kind": "github", "name": "gh-issues"}], "repos": list(REPOS)}
         ps.update(kw)
         return ps
 
@@ -309,6 +312,64 @@ class SweepCase(unittest.TestCase):
 
     def texts(self, name):
         return "\n".join(m.get("text") or "" for m in self.inbox(name))
+
+
+class TestRepoAllowlist(SweepCase):
+    """Issue #354: discover reads only PRs in prSweep.repos; no list = nothing, never everything."""
+
+    def run_discover(self, ps):
+        cfg = os.path.join(self.state, "ps.json")
+        with open(cfg, "w") as f:
+            json.dump(ps, f)
+        return subprocess.run([FLEET, "pr-loop", "discover", "--config", cfg], env=self.env(), capture_output=True,
+                              text=True, timeout=60)
+
+    def test_only_listed_repos_are_snapshotted_and_the_rest_suggested(self):
+        r = self.run_discover(self.sweep_cfg(repos=["ws/app"]))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("PENDING ws/app#7 host=bitbucket", r.stdout)
+        self.assertNotIn("acme/widget#12", r.stdout)
+        self.assertIn("OFFLIST 1 PR(s)", r.stdout)
+        self.assertIn("SUGGEST acme/widget", r.stdout)
+        self.assertIn("OK 1 PRs, 1 pending", r.stdout)
+        snap = r.stdout.split("snapshots in ")[1].split(" ")[0]
+        self.assertEqual([s["pr"]["key"] for s in jsonl(snap)], ["ws/app#7"])  # filtered before the snapshot
+
+    def test_missing_or_empty_list_is_zero_prs_and_no_error(self):
+        for ps in (self.sweep_cfg(repos=[]), {k: v for k, v in self.sweep_cfg().items() if k != "repos"}):
+            r = self.run_discover(ps)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertIn("NOLIST ", r.stdout)
+            self.assertIn("OK 0 PRs, 0 pending", r.stdout)
+            self.assertIn(" 0 errors", r.stdout)
+            self.assertNotIn("PENDING ", r.stdout)
+            self.assertIn("SUGGEST acme/widget", r.stdout)
+            self.assertIn("SUGGEST ws/app", r.stdout)
+
+    def test_discover_with_config_never_opens_a_call(self):
+        self.run_discover(self.sweep_cfg(repos=[]))
+        self.assertNotIn("Babysit PRs", self.texts("DECIDE"))
+
+    def test_sweep_skips_off_list_prs_and_starts_nothing(self):
+        r = self.run_discover(self.sweep_cfg())
+        snap = r.stdout.split("snapshots in ")[1].split(" ")[0]
+        self.write_watch(self.sweep_cfg(repos=["zz/unrelated"]))  # the box list moved since the snapshot
+        s = subprocess.run([FLEET, "pr-loop", "sweep", snap], env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(s.returncode, 0, s.stderr + s.stdout)
+        self.assertIn("SKIP acme/widget#12 off-list repo=acme/widget", s.stdout)
+        self.assertIn("SKIP ws/app#7 off-list repo=ws/app", s.stdout)
+        self.assertNotIn("START", s.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "pr-loop", "acme_widget_12")))
+
+    def test_sweep_refuses_with_no_box_list(self):
+        r = self.run_discover(self.sweep_cfg())
+        snap = r.stdout.split("snapshots in ")[1].split(" ")[0]
+        self.write_watch({k: v for k, v in self.sweep_cfg().items() if k != "repos"})
+        s = subprocess.run([FLEET, "pr-loop", "sweep", snap], env=self.env(), capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(s.returncode, 3, s.stderr + s.stdout)
+        self.assertIn("REFUSED sweep", s.stderr + s.stdout)
 
 
 class TestWatchSweep(SweepCase):
@@ -651,6 +712,7 @@ class TestGithubAccount(SweepCase):
 
     def discover(self, ps, **env):
         cfg = os.path.join(self.state, "ps.json")
+        ps = dict(ps, repos=ps.get("repos", list(REPOS)))  # issue #354
         with open(cfg, "w") as f:
             json.dump(ps, f)
         return subprocess.run([FLEET, "pr-loop", "discover", "--config", cfg], env=self.env(**env),
@@ -715,6 +777,7 @@ class TestOwnedByLiveLane(SweepCase):
         self.cfg = os.path.join(self.state, "ps.json")
         with open(self.cfg, "w") as f:
             json.dump(self.sweep_cfg(hosts=[{"kind": "github", "name": "gh"}], tickets=[]), f)
+        self.write_watch(self.sweep_cfg(hosts=[{"kind": "github", "name": "gh"}], tickets=[]))  # sweep reads its list
         # the real recorder writes the ledger row, so the ledger's own key format is what the sweep must match
         r = self.fleet("pr-ledger", "record", self.URL, "--lane", self.OWNER, "--cli", "claude",
                        "--session", "11111111-2222-3333-4444-555555555555")
