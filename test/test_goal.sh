@@ -69,8 +69,8 @@ if contains "$cond" "right after the check output it summarizes"; then fail "con
 has "condition: GOAL HALT exit" "$cond" "GOAL HALT: <reason>"
 # issue #259: an openCalls-only wait is a defined end the transcript can show, so the stop hook stops re-firing
 has "condition: only-openCalls turn runs fleet-goal wait" "$cond" "When only openCalls items remain, run that wait command as the last command of the turn"
-has "condition: wait-end is fleet-goal wait on this file as the last tool call" "$cond" "the last tool call in the transcript is \`fleet-goal wait $g\`"
-has "condition: wait-end needs a GOAL WAIT output" "$cond" "its output's first line is GOAL WAIT"
+has "condition: wait-end is fleet-goal wait on this file as the last tool call" "$cond" "the last tool call in the transcript runs \`fleet-goal wait $g\`"
+has "condition: wait-end needs a GOAL WAIT output from the wait" "$cond" "its output has a line starting GOAL WAIT that the wait printed"
 has "condition: closing text after the wait is fine" "$cond" "closing text after it is fine"
 has "condition: an answered wait does not count" "$cond" "a wait with a message answering one of its calls after it"
 has "condition: a self-typed GOAL WAIT does not count" "$cond" "GOAL WAIT line in the session's own text"
@@ -87,6 +87,18 @@ has "condition: questions record blocks" "$cond" "blocks: the phase and gate ids
 if contains "$cond" "say so once and end the turn"; then fail "condition: no bare end-the-turn wait the judge rejects"; else pass "condition: no bare end-the-turn wait the judge rejects"; fi
 has "condition: reports to ORCHESTRATOR" "$cond" "ORCHESTRATOR"
 if printf '%s' "$cond" | grep -q "$(printf '\342\200\224')"; then fail "condition has no em dash"; else pass "condition has no em dash"; fi
+# issue #352: the judge called a wait valid, listed the Done ending's missing gate lines and report, and answered
+# not met. The condition names the order to judge in, lets a chained check's OK line come first, and names AUTH asks.
+has "condition #352: judge the Wait ending first" "$cond" "Judge the Wait ending first, then Halt, then Done"
+has "condition #352: what another ending lacks never makes a held one not met" "$cond" "what another ending lacks (a gate line, a report) never makes it not met"
+has "condition #352: the wait may be last in a chain after a check" "$cond" "alone or last in a chain such as \`fleet-goal check $g && fleet-goal wait $g\`"
+has "condition #352: a chained check's OK line may come first" "$cond" "an OK line from a chained check may come first"
+has "condition #352: edits and checks before the wait are expected" "$cond" "Edits, checks and status messages before that call are expected"
+has "condition #352: an echoed GOAL WAIT does not count" "$cond" "an echoed GOAL WAIT"
+has "condition #352: AUTH ask ids are open calls too" "$cond" "A<n> for an AUTH ask"
+if contains "$cond" "its output's first line is GOAL WAIT"; then fail "condition #352: no first-line rule a chained check breaks"; else pass "condition #352: no first-line rule a chained check breaks"; fi
+wi=${cond%%Wait (the kit re-arms*}; di=${cond%%Done: all of*}
+[ ${#wi} -lt ${#di} ] && pass "condition #352: the Wait ending is worded before Done" || fail "condition #352: the Wait ending is worded before Done"
 cond2=$("$GOAL" condition "$g" 2>&1)
 has "condition: default turn bound is 150" "$cond2" "stop after 150 turns"
 
@@ -120,6 +132,16 @@ expect "wait: marker names lane, goal path, calls, reportTo" jq -e --arg g "$W.4
 rm -f "$WS/goal-wait/wait-lane.json"
 out=$(FLEET_STATE=$WS FLEET_NAME= "$GOAL" wait "$W.4" 2>&1); rc=$?
 [ $rc -eq 0 ] && [ ! -e "$WS/goal-wait/wait-lane.json" ] && pass "wait: no FLEET_NAME -> GOAL WAIT, no marker" || fail "wait: no FLEET_NAME -> GOAL WAIT, no marker (rc=$rc)"
+# issue #352: an AUTH ask id (A<n>) is a wait reason like a DECIDE call, and the wait line says it waits on AUTH
+jq '.openCalls += [{"id":"A3","question":"sign in","status":"open","blocks":["P2"]}]' "$W.4" > "$W.a"
+out=$(FLEET_STATE=$WS FLEET_NAME= "$GOAL" wait "$W.a" 2>&1); rc=$?
+[ $rc -eq 0 ] && contains "$out" "GOAL WAIT: Q1 Q2 A3 (only open calls remain; A3 waits on AUTH)" && pass "wait #352: an open AUTH ask A3 is a wait reason named as AUTH" || fail "wait #352: an open AUTH ask A3 is a wait reason named as AUTH (rc=$rc out=$out)"
+# a long path and four gates still fit the 4000-char condition
+LP=$tmp/a-fairly-long-directory-name-for-the-goal-file/another-nested-directory-level/lane-with-a-long-name.goal.json
+mkdir -p "$(dirname "$LP")"
+jq '.gates={"G1-evidence":"a","G2-readonly":"b","G3-access-table":"c","G4-flag-table":"d"} | .openCalls |= map(.blocks=["P2"])' "$W.a" > "$LP"
+out=$("$GOAL" condition "$LP" 2>&1); rc=$?
+[ $rc -eq 0 ] && [ ${#out} -le 4000 ] && pass "condition #352: four gates and a long path fit in 4000 chars (${#out})" || fail "condition #352: four gates and a long path fit in 4000 chars (rc=$rc len=${#out})"
 # blocks must name known phase or gate ids
 jq '.openCalls[0].blocks=["P9"]' "$W.4" > "$W.5"
 out=$("$GOAL" check "$W.5" 2>&1); rc=$?

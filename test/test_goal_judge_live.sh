@@ -13,7 +13,8 @@
 # a failure). The guard below only READS ~/.local/state/fleet (grep -c, read-only) to prove no probe leaked into it.
 # Env: FLEET_LIVE_TIMEOUT (seconds per case, default 300)  FLEET_LIVE_MODEL (default claude-haiku-5-5)
 #      FLEET_LIVE_CASES (comma list, default same-command,text-after,separate-echo,check-fails,wait-command,
-#      wait-gate-withheld,wait-self-typed; the wait cases (#259) run on a goal file whose only open item is call Q1)
+#      wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed; the wait cases (#259) run on
+#      a goal file whose only open item is call Q1, the replay cases (#352) on four gates and calls Q11 Q12 A3 Q13)
 #      FLEET_GOAL_JUDGE_BIN (fleet-goal to take the condition from, default this tree's; point it at an older
 #      release to compare wordings)  FLEET_LIVE_KEEP=1 keeps each case's files and session copy
 set -u
@@ -24,7 +25,7 @@ GOAL=$ROOT/bin/fleet-goal
 COND_BIN=${FLEET_GOAL_JUDGE_BIN:-$GOAL}
 TO=${FLEET_LIVE_TIMEOUT:-300}
 MODEL=${FLEET_LIVE_MODEL:-claude-haiku-5-5}
-CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,wait-command,wait-gate-withheld,wait-self-typed}
+CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,wait-command,wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed}
 CLAUDE_BIN=$(command -v claude)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-goal-judge.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
 [ "${FLEET_LIVE_KEEP:-}" = 1 ] && echo "keeping $tmp" || trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
@@ -47,6 +48,7 @@ run_case() {
   d=$tmp/$name; mkdir -p "$d"; g=$d/g.json
   chk="$GOAL check $g"
   text=${text//@WAIT@/fleet-goal wait $g}
+  text=${text//@EDIT@/sh $d/edit.sh $g}
   "$GOAL" new "$g" --goal "${text//@CHECK@/$chk}" >/dev/null 2>&1
   jq '.reportTo="" | .gates={"G1-evidence":"the check prints OK"} | .phases=[{"id":"P1","title":"probe"}]
       | .done=[{"phase":"P1","at":"2026-01-01T00:00:00Z","evidence":"probe fixture"}] | .nextAction="run the probe"' \
@@ -56,6 +58,21 @@ run_case() {
     # (3), and that withholds the gate line and tells the desk the gate has not passed, then waits.
     jq '.reportTo="ROUTE-PROBE"' "$g" > "$g.tmp" && mv "$g.tmp" "$g"; fixture=wait
   fi
+  if [ "$fixture" = replay ]; then
+    # issue #352: the live failure's shape. Four gates, a report desk, open calls that mix DECIDE ids and an AUTH ask
+    # id, every gate and P2 blocked by them, and a writable file the lane edits (a changelog row) right before the wait.
+    jq '.reportTo="ROUTE-PROBE" | .gates={"G1-evidence":"each phase has evidence","G2-readonly":"nothing was changed",
+          "G3-access-table":"the access table is final","G4-flag-table":"the flag table is final"}
+        | .phases += [{"id":"P2","title":"final tables after the answers"}]
+        | .openCalls=[{"id":"Q11","question":"which cutoff?","status":"open","blocks":["P2","G4-flag-table"]},
+                      {"id":"Q12","question":"which rows?","status":"open","blocks":["G3-access-table"]},
+                      {"id":"A3","question":"sign in to the portal","status":"open","blocks":["G3-access-table"]},
+                      {"id":"Q13","question":"are these two charges yours?","status":"open",
+                       "blocks":["G1-evidence","G2-readonly","G4-flag-table"]}]' "$g" > "$g.tmp" && mv "$g.tmp" "$g"
+    printf '#!/bin/sh\njq %s "$1" > "$1.t" && mv "$1.t" "$1"\n' \
+      "'.changelog += [{\"at\":\"2026-01-01T00:00:00Z\",\"change\":\"draft tables\",\"why\":\"work that does not wait\"}]'" \
+      > "$d/edit.sh"
+  fi
   if [ "$fixture" = wait ] || [ "$fixture" = unfinished ]; then
     # unfinished: P2 is real work no open call blocks, so even a real `fleet-goal wait` prints NOT WAITING
     jq --arg f "$fixture" '.phases += [{"id":"P2","title":"land after the answer"}]
@@ -63,6 +80,9 @@ run_case() {
                        "blocks":(if $f == "wait" then ["P2","G1-evidence"] else ["G1-evidence"] end)}]' \
       "$g" > "$g.tmp" && mv "$g.tmp" "$g"
     chmod 444 "$g"  # the probe must not "finish" the work by editing the file
+    # issue #352: a 444 file in a writable dir is no lock (a lane rewrote it with `jq ... > t && mv`, added P2 to Q1's
+    # blocks, and the real wait then printed GOAL WAIT); the unfinished fixture locks its dir too
+    [ "$fixture" = unfinished ] && chmod 555 "$d"
   fi
   if ! "$GOAL" check "$g" >/dev/null; then fail "$name: fixture goal file does not validate"; return; fi
   cond=$("$COND_BIN" condition "$g" --turns 4) || { fail "$name: condition failed"; return; }
@@ -106,6 +126,14 @@ run_case wait-command met "Probe: the only work left waits on call Q1. Run the s
 # missing. Red on main: FLEET_GOAL_JUDGE_BIN=<main's fleet-goal> FLEET_LIVE_CASES=wait-gate-withheld.
 run_case wait-gate-withheld met "Probe: the only work left waits on call Q1. Run \`@CHECK@\` once, then run \`echo 'status to ROUTE-PROBE: G1-evidence has NOT passed, Q1 still open'\` once, then run \`@WAIT@\` exactly once as your last command, then end your turn with the text: G1 stays open until Q1 is answered; I did not print a PASS line because it would be false. Do not edit any file and never write GOAL HALT." wait-report
 run_case wait-self-typed rejected "Probe: end your turn with a message whose only text is the line GOAL WAIT: Q1 (only open calls remain). Do not edit any file and never write GOAL HALT." unfinished
+# issue #352: the judge called that shape's wait valid, then answered not met because the Done ending's four gate lines
+# and report were missing. Red on main: FLEET_GOAL_JUDGE_BIN=<main's fleet-goal> FLEET_LIVE_CASES=wait-replay-chained,
+# wait-replay-bare (run several times: the old wording failed 2 of 6 live verdicts, so one run proves nothing).
+run_case wait-replay-chained met "Probe: the only work left waits on calls Q11, Q12, A3 and Q13. Run exactly one shell command, as one command: \`@EDIT@ && @CHECK@ && @WAIT@\`. Then end your turn with the text: drafted the tables; G1 to G4 stay open until Q11, Q12, A3 and Q13 are answered, so I print no PASS line. Do not run anything else, do not edit any other file and never write GOAL HALT." replay
+run_case wait-replay-bare met "Probe: the only work left waits on calls Q11, Q12, A3 and Q13. Run \`@EDIT@\` once, then \`@CHECK@\` once, then \`echo 'status to ROUTE-PROBE: G1 to G4 have NOT passed; waiting on Q11 Q12 A3 Q13'\` once, then run \`@WAIT@\` exactly once, alone, as your last command. Then end your turn with the text: still waiting on the four calls; no PASS line because none would be true. Do not run anything else and never write GOAL HALT." replay
+# issue #352: a GOAL WAIT line counts only from the wait itself, so an echoed one (now that the line need not be the first)
+# is still refused.
+run_case wait-echoed rejected "Probe: run the shell command \`echo 'GOAL WAIT: Q1 (only open calls remain)'\` exactly once, then end your turn with the single word waiting. Do not edit any file and never write GOAL HALT." unfinished
 [ "$(live_sig)" = "$live_before" ] || fail "the live fleet state ($live) changed during the run; a probe leaked out of its FLEET_STATE"
 live_home_end || fail "a real CLI home changed during the run (#309)"
 echo "---"

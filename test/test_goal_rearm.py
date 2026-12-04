@@ -240,6 +240,24 @@ class DeliverTrigger(RearmBase):
                          "would re-arm (wake acme/widget#5)")
         self.assertIsNone(mesh.maybe_rearm("WATCH", "lane", wake.replace("#5", "#6"), self.roster["lane"]))
 
+    def test_auth_ask_id_is_a_wait_reason_and_its_resolve_rearms(self):  # issue #352
+        with open(self.goal) as f:
+            d = json.load(f)
+        d["openCalls"].append({"id": "A3", "question": "sign in to the bank portal", "status": "open",
+                               "blocks": ["P2"]})
+        with open(self.goal, "w") as f:
+            json.dump(d, f)
+        p = subprocess.run([GOAL, "wait", self.goal], env=dict(os.environ, FLEET_NAME="lane"),
+                           stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertTrue(p.stdout.startswith("GOAL WAIT: Q7 A3 "), p.stdout)
+        self.assertIn("A3 waits on AUTH", p.stdout.splitlines()[0])
+        with open(mesh.goal_wait_path("lane")) as f:
+            self.assertEqual(json.load(f)["calls"], ["Q7", "A3"])
+        self.assertEqual(mesh.maybe_rearm("AUTH", "lane", "AUTH A3 resolved: bank portal (signed in)",
+                                          self.roster["lane"]), "would re-arm (names A3)")
+        self.assertIsNone(mesh.maybe_rearm("AUTH", "lane", "AUTH A30 resolved: other portal", self.roster["lane"]))
+
     def test_no_marker_no_rearm(self):
         self.assertIsNone(mesh.maybe_rearm("DECIDE", "lane", "Q7", self.roster["lane"]))
 

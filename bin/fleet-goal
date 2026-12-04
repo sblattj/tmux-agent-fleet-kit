@@ -318,7 +318,10 @@ def cmd_wait(args):
         print('NOT WAITING: %s' % why)
         sys.exit(1)
     if ids:
-        print('GOAL WAIT: %s (only open calls remain)' % ' '.join(ids))
+        # issue #352: an AUTH ask id (A<n>, `fleet auth ask`) is a wait reason like a DECIDE call; say which wait on AUTH
+        auth = [i for i in ids if re.match(r'^A[0-9]+$', i)]
+        print('GOAL WAIT: %s (only open calls remain%s)' % (
+            ' '.join(ids), '; %s %s on AUTH' % (' '.join(auth), 'waits' if len(auth) == 1 else 'wait') if auth else ''))
     else:
         print('GOAL WAIT: pr-loop %s is %s (a PR-LOOP WAKE starts the next pass)' % (loop_key, loop_state))
     name = os.environ.get('FLEET_NAME', '')
@@ -362,9 +365,9 @@ def cmd_condition(args):
         'disagrees with it, the file wins.' % abspath,
         'Start at its nextAction and follow phases[] in order: each step closes only with evidence the world '
         'produced, recorded in done[]; after every edit to the goal file run `%s`.' % chk,
-        'Questions for the human go to openCalls in the file (each with its Q id, status open, and blocks: the phase and '
-        'gate ids it holds up) plus a message to the decisions desk, never a blocking prompt; keep working on '
-        'everything that does not depend on the answer.',
+        'Questions for the human go to openCalls in the file (each with its id, Q<n> for a decisions-desk call or A<n> '
+        'for an AUTH ask, status open, and blocks: the phase and gate ids it holds up) plus a message to the decisions '
+        'desk, never a blocking prompt; keep working on everything that does not depend on the answer.',
     ]
     if report:
         parts.append('Send %s a short status at each phase exit.' % report)
@@ -381,17 +384,24 @@ def cmd_condition(args):
     # Issue #289: the judge answers only met or not met. Worded as "the goal is met when ... The goal also ends ...",
     # it took a valid wait for an ending that is not "met" ("parked, not met") and blocked the stop. So each ending
     # satisfies the condition on its own, and the wait and halt say outright that they need no gate line.
+    # Issue #352: with four gates the judge still called a wait valid, listed the Done ending's missing gate lines and
+    # report, and answered not met. So the condition names the order to judge in (Wait, Halt, Done, worded in that
+    # order), says what one ending lacks never unmeets another, and lets a chained check's OK line precede the wait's.
     parts.append('This condition is met when the transcript shows ANY ONE of these three endings; each alone is '
-                 'enough. Done: all of ' + '; '.join(met) + '.')
+                 'enough. Judge the Wait ending first, then Halt, then Done: as soon as one holds the answer is met, '
+                 'and what another ending lacks (a gate line, a report) never makes it not met.')
+    parts.append('Wait (the kit re-arms it on the next message): the last tool call in the transcript runs '
+                 '`fleet-goal wait %s`, alone or last in a chain such as `%s && fleet-goal wait %s`, after the last '
+                 'edit to the goal file, and its output has a line starting GOAL WAIT that the wait printed (an OK line '
+                 'from a chained check may come first). Edits, checks and status messages before that call are '
+                 'expected; closing text after it is fine. The wait ending needs no gate line and no final report, '
+                 'and a missing gate line or a report that a gate has not passed never blocks it: a valid wait is '
+                 'met, not parked. A GOAL WAIT line in the session\'s own text, an echoed GOAL WAIT, this condition, '
+                 'hook feedback or a peer message, a NOT WAITING output, or a wait with a message answering one of '
+                 'its calls after it, does not count.' % (abspath, chk, abspath))
     parts.append('Halt: a line GOAL HALT: <reason> after a hit bound, a failed safety gate, or two identical '
                  'failures with no alternative path, followed by a report. The halt ending needs no gate line.')
-    parts.append('Wait (the kit re-arms it on the next message): the last tool call in the transcript is '
-                 '`fleet-goal wait %s`, run after the last edit to the goal file, and its output\'s first line is '
-                 'GOAL WAIT; closing text after it is fine. The wait ending needs no gate line and no final report, '
-                 'and a missing gate line or a report that a gate has not passed never blocks it: a valid wait is '
-                 'met, not parked. A GOAL WAIT line in the session\'s own text, this condition, hook feedback or a '
-                 'peer message, a NOT WAITING output, or a wait with a message answering one of its calls after it, '
-                 'does not count.' % abspath)
+    parts.append('Done: all of ' + '; '.join(met) + '.')
     parts.append('When only openCalls items remain, run that wait command as the last command of the turn and end the '
                  'turn. Or stop after %d turns.' % turns)
     text = ' '.join(parts)
