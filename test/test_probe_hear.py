@@ -51,7 +51,7 @@ class Base(unittest.TestCase):
                     # #166: problem probes need an active call; never read the real machine's live transcripts
                     "FLEET_LIVE_GLOB": os.path.join(self.tmp, "live", "*.jsonl"),
                     # #327: a `whosaid live serve` running on this machine must not turn these probes off
-                    "FLEET_LIVE_SERVE_PATTERN": "fleet-test-no-serve-327-zq"}
+                    "FLEET_LIVE_SERVE_PATTERN": "fleet-test-no-serve-probehear-%d-zq" % os.getpid()}  # #348: unique
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
         with open(os.path.join(self.state, "listener.json"), "w") as f:  # #327: the invented orgs are work owners

@@ -271,6 +271,12 @@ class TestGate(Base):
         self.assertEqual(dec.get("allow"), ["pick"])
 
 
+# #348: this file's own `whosaid live serve` stand-in pattern. call_proxied() runs `pgrep -f` on it, so a pattern another
+# test file also uses matches that file's concurrent pgrep (or any child carrying it) under run_all's pool: PROXIED.
+SERVE_PAT = "fleet-test-no-serve-probe-%d-zq" % os.getpid()
+SHARED_OLD_SERVE_PAT = "fleet-test-no-serve-327-zq"  # the literal three test files once shared
+
+
 class TestSolutionCall(Base):
     """Issue #144: a problem probe's solutions come back as one call: fix 1..N, no, nuke. A fix pick forwards exactly
     one TASK ... by human:<Qn> carrying that fix; no and nuke forward none."""
@@ -291,7 +297,7 @@ class TestSolutionCall(Base):
         with open(os.path.join(live, "call.jsonl"), "w") as f:
             f.write(json.dumps({"meta": {"started": T0}}) + "\n")
         os.environ["FLEET_LIVE_GLOB"] = os.path.join(live, "*.jsonl")
-        os.environ["FLEET_LIVE_SERVE_PATTERN"] = "fleet-test-no-serve-327-zq"  # #327: ignore a real `whosaid live serve`
+        os.environ["FLEET_LIVE_SERVE_PATTERN"] = SERVE_PAT  # #327: ignore a real `whosaid live serve`; #348: unique
 
     def solution_probe(self, pick=None, sols=None):
         self.as_role("listen", "LISTEN")
@@ -968,6 +974,48 @@ class TestCli(Base):
         mesh._atomic_write(os.path.join(self.state, "decide", "probes.json"),
                            json.dumps({"targets": [{"target": "acme/widget", "what": "x"}]}))
         self.assertEqual(self.run_cli("check").returncode, 0)  # control
+
+
+class TestServePatternIsolation(unittest.TestCase):
+    """Issue #348: a process from another test carrying a shared serve pattern made this file's call_proxied() say
+    PROXIED. The decoy holds the old shared literal; this file's pattern must not see it, and a decoy holding this
+    file's own pattern must (the control)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="probe348-")
+        self.saved = {k: os.environ.get(k) for k in ("FLEET_LIVE_GLOB", "FLEET_LIVE_SERVE_PATTERN")}
+        os.environ["FLEET_LIVE_GLOB"] = os.path.join(self.tmp, "*.jsonl")  # no live transcript at all
+        os.environ["FLEET_LIVE_SERVE_PATTERN"] = SERVE_PAT
+        self.H = importlib.import_module("fleet_probe_hear")
+        self.decoys = []
+
+    def tearDown(self):
+        for d in self.decoys:
+            d.kill()
+            d.wait()
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def decoy(self, tag):
+        d = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", tag])
+        self.decoys.append(d)
+        return d
+
+    def test_another_tests_serve_pattern_is_not_proxied(self):
+        self.decoy(SHARED_OLD_SERVE_PAT)
+        got = self.H.call_proxied()
+        print("RESULT decoy-shared-pattern proxied=%r pattern=%r" % (got, SERVE_PAT))
+        self.assertFalse(got, "a process from another test file made this file's call look proxied")
+
+    def test_control_own_pattern_is_proxied(self):
+        self.decoy(SERVE_PAT)
+        got = self.H.call_proxied()
+        print("RESULT decoy-own-pattern proxied=%r" % got)
+        self.assertTrue(got)
 
 
 if __name__ == "__main__":

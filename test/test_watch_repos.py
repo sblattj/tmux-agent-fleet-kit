@@ -76,7 +76,7 @@ class Base(unittest.TestCase):
             os.environ.pop(k, None)
         os.environ.update({"FLEET_STATE": self.st, "FLEET_ACTIVE_NOW": NOW, "FLEET_AUTO_NOW": NOW, "FLEET_GH": "gh",
                            "FLEET_LIVE_GLOB": os.path.join(self.live, "*.jsonl"),
-                           "FLEET_LIVE_SERVE_PATTERN": "fleet-test-no-serve-327-zq",  # #327: ignore a real `whosaid live serve`
+                           "FLEET_LIVE_SERVE_PATTERN": "fleet-test-no-serve-watchrepos-%d-zq" % os.getpid(),  # #327/#348: unique
                            "FLEET_TMUX_SOCKET": "watchrepos-none"})  # never the live fleet's tmux server
         os.environ.pop("TMUX", None)
         FakeGH.calls = []
