@@ -203,6 +203,51 @@ out=$("$FLEET" park prl-widget-2 --no-compact --force 2>&1); rc=$?
 eq "fleet park --force parks it anyway" 0 "$rc"
 eq "the forced lane is parked" parked "$(jq -r '.["prl-widget-2"].status' "$FLEET_STATE/roster.json")"
 
+# ================================================================ 4b. required checks and check-ack (issue #350)
+# The origin case: our PR, blocked only on review, with a non-required check red that the human left. Its loop lane
+# must reach GOAL WAIT and be parkable; a red REQUIRED check must still hold it (NOT WAITING, park refused) until the
+# human waives it with check-ack.
+cp "$HERE/fixtures/lifecycle/claude-achieved.jsonl" "$FLEET_CLAUDE_HOME/projects/slug/$(uid 3).jsonl"
+jq --arg s "$(uid 3)" --arg d "$W" \
+  '.["prl-gadget-9"] = {name:"prl-gadget-9",cli:"claude",role:"worker",mode:"goal",status:"live",pane:"%901",session_id:$s,dir:$d,model:"opus",at:"2026-01-01T00:00:00Z"}' \
+  "$FLEET_STATE/roster.json" > "$T/r" && mv "$T/r" "$FLEET_STATE/roster.json"
+jq '.loops["acme/gadget#9"] = {key:"acme/gadget#9",as:"author",lane:"prl-gadget-9",state:"waiting-on-us",next:"x"}' \
+  "$FLEET_STATE/pr-loops.json" > "$T/p" && mv "$T/p" "$FLEET_STATE/pr-loops.json"
+G9=$T/prl-gadget-9.goal.json
+python3 - "$HERE/../lib" "$G9" <<'PYC'
+import sys, json; sys.path.insert(0, sys.argv[1])
+import fleet_pr_loop as P
+d = P.goal_doc("acme/gadget#9", "author", "prl-gadget-9")
+d.update({"reportTo": "ROUTE", "owner": "ROUTE", "createdAt": "2026-01-01T00:00:00Z", "lastReconciled": "2026-01-01T00:00:00Z",
+          "done": [], "decisions": [], "changelog": [], "openCalls": []})
+json.dump(d, open(sys.argv[2], "w"), indent=2)
+PYC
+csnap() { # checks-json -> an author snapshot of acme/gadget#9 with a failing rollup and those checks
+  snap acme/gadget#9 me-example '["dev-example"]' open "$QUIET_THREAD" '[]' null "" \
+    | jq -c --argjson c "$1" '.pr.build="failing" | .pr.checks=$c'
+}
+gwait() { FLEET_NAME=prl-gadget-9 "$HERE/../bin/fleet-goal" wait "$G9" 2>&1; rm -f "$FLEET_STATE/goal-wait/prl-gadget-9.json"; }
+csnap '[{"name":"audit","state":"failing","required":false},{"name":"test","state":"failing","required":true}]' > "$T/g9-req.json"
+"$FLEET" pr-loop update acme/gadget#9 "$T/g9-req.json" >/dev/null
+eq "control: a red required check -> waiting-on-us" waiting-on-us "$(jq -r '.loops["acme/gadget#9"].state' "$FLEET_STATE/pr-loops.json")"
+t "control: fleet-goal wait says NOT WAITING while a required check is red" bash -c 'printf "%s" "$1" | grep -q "^NOT WAITING: pr-loop acme/gadget#9 waits on us"' _ "$(gwait)"
+eq "control: the lane with a red required check is keep-pr-loop" keep-pr-loop "$(act prl-gadget-9)"
+out=$("$FLEET" park prl-gadget-9 --no-compact 2>&1); rc=$?
+t "control: park refuses the lane while a required check is red" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "waits on us"' _ "$rc" "$out"
+csnap '[{"name":"audit","state":"failing","required":false},{"name":"test","state":"passing","required":true}]' > "$T/g9-opt.json"
+out=$("$FLEET" pr-loop update acme/gadget#9 "$T/g9-opt.json" 2>&1)
+t "origin case: only a non-required check red -> update says waiting-on-them" bash -c 'printf "%s" "$1" | grep -q "state=waiting-on-them"' _ "$out"
+t "origin case: eval shows the red check as a check-optional note" bash -c '"$1" pr-loop eval "$2" | grep -q "reason check-optional: check audit"' _ "$FLEET" "$T/g9-opt.json"
+t "origin case: fleet-goal wait says GOAL WAIT" bash -c 'printf "%s" "$1" | grep -q "^GOAL WAIT"' _ "$(gwait)"
+eq "origin case: the loop lane is park, not keep-pr-loop" park "$(act prl-gadget-9)"
+"$FLEET" pr-loop update acme/gadget#9 "$T/g9-req.json" >/dev/null
+out=$(FLEET_ROLE=worker "$FLEET" pr-loop check-ack acme/gadget#9 "$T/g9-req.json" test --call Q5 2>&1); rc=$?
+t "check-ack of the red required check re-evaluates to waiting-on-them" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "state=waiting-on-them"' _ "$rc" "$out"
+t "after check-ack, fleet-goal wait says GOAL WAIT" bash -c 'printf "%s" "$1" | grep -q "^GOAL WAIT"' _ "$(gwait)"
+out=$("$FLEET" park prl-gadget-9 --no-compact 2>&1); rc=$?
+eq "after check-ack, park takes the lane without --force" 0 "$rc"
+eq "the waived lane is parked" parked "$(jq -r '.["prl-gadget-9"].status' "$FLEET_STATE/roster.json")"
+
 # ================================================================ 5. one real launch of a loop lane (stub claude)
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_NO_DESKS=1
 out=$("$FLEET" pr-loop start acme/real#7 --as reviewer --dir "$W" --no-proof 2>&1); rc=$?

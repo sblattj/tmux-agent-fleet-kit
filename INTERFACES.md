@@ -1504,6 +1504,8 @@ fleet pr-loop sweep [FILE|-] [--as R] [--cli C] [--dir D] [--no-proof]
 fleet pr-loop eval [FILE|-] [--as R] [--json]
 fleet pr-loop ls [--json]
 fleet pr-loop update <repo>#<n> [FILE|-]
+fleet pr-loop ack <repo>#<n> FILE <thread-id>... [--call Qn]
+fleet pr-loop check-ack <repo>#<n> FILE <check-name>... [--call Qn]
 fleet pr-loop wake <repo>#<n> [--why TEXT]
 fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--config F]
 fleet pr-loop snapshot bitbucket|gitlab|ado <repo path>#<n> [--config F] [--host-name N]
@@ -1557,6 +1559,13 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
   16-hex hash of the snapshot's head sha, state, build, review state, our stamp and last reviewed sha, each thread's id,
   resolved flag, last comment (id, time, author) and comment count, and the open tasks' text. A sweep never writes it. An unregistered key or a snapshot for
   no snapshot for the key fails (exit 2). Prints `OK updated <key> state=<state> next: <action>`.
+- `check-ack <key> FILE <check-name>... [--call Qn]` (#350): pins each named check (in `pr.checks`, or `build` when the
+  snapshot has none) at the snapshot's `pr.headSha` in the loop's registry entry `ackedChecks: {"<name>": "<sha>"}`
+  (with `--call`: `{"<name>": {"sha": "<sha>", "call": "Qn"}}`): a red check the human chose to leave red. Local only,
+  it posts nothing. It then re-evaluates the snapshot into the registry as `update` does, so `fleet-goal wait` and the
+  park guard see the new state at once. Prints `OK acked <key> check <name> (<state>) at <sha12>[, waived by human
+  (Qn)]` per check, then `OK updated <key> state=<state> next: <action>`. An unknown check, or no `pr.headSha`, exits
+  2; no loop for the key exits 1.
 - `wake`: `fleet send <lane> "PR-LOOP WAKE <key> (<why>): refresh the snapshot and run one loop pass ..."`; delivery
   reopens a parked lane (lib/fleet_mesh.py). Unknown key: `FAIL`.
 
@@ -1568,6 +1577,8 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
         "author": "login", "title": "...", "branch": "head branch",
         "reviewers": ["login", ...],     requested or past reviewers
         "build": "passing|failing|unknown",
+        "checks": [{"name": "test", "state": "passing|failing|pending", "required": true|false|null}],
+                                         optional (#350): per check; required null = unknown, read as required
         "reviewState": "approved|needs-work|pending",
         "headSha": "full sha",
         "host": "github|bitbucket|gitlab|ado"},     optional, default github; the loop's goal refreshes with `snapshot <host>`
@@ -1590,7 +1601,12 @@ oid, author, review requests, the last 100 reviews, review threads with comments
 the head commit's `statusCheckRollup`), read-only. Mapping: MERGED -> merged, CLOSED -> declined; review threads ->
 threads; the conversation tab becomes thread `conversation` once we have commented there; a comment whose author's
 `__typename` is `Bot` (GraphQL gives an app's bare slug, no `[bot]` suffix) gets `bot: true`; rollup SUCCESS -> passing,
-FAILURE/ERROR -> failing; `- [ ]`/`- [x]` lines in the body -> tasks; our latest APPROVED or CHANGES_REQUESTED review ->
+FAILURE/ERROR -> failing; the rollup's first 100 contexts -> `pr.checks` (#350), one row per name (CheckRun `name`,
+StatusContext `context`; a name seen twice keeps its worst state and is required when any row is), state from a
+CheckRun's conclusion (FAILURE, TIMED_OUT, CANCELLED, ACTION_REQUIRED, STARTUP_FAILURE -> failing; SUCCESS, NEUTRAL,
+SKIPPED -> passing; not COMPLETED -> pending) or a StatusContext's state (FAILURE/ERROR -> failing, SUCCESS -> passing,
+else pending), `required` from `isRequired(pullRequestNumber:)`, null when GitHub gives none or the list was truncated
+(`totalCount` above the rows read); no contexts, no `checks`; `- [ ]`/`- [x]` lines in the body -> tasks; our latest APPROVED or CHANGES_REQUESTED review ->
 `myStamp`, our latest review's commit -> `lastReviewedSha`. A `#N` ticket reads the issue's assignees with `gh api
 repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
 
@@ -1623,7 +1639,7 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   says `declined by human (Qn)`.
   eval, update, start, sweep and discover read it (a snapshot's own `acked` wins): an acked thread is reason
   `thread-acked`, a note, for either role, until a newer comment lands on it.
-- Notes (`thread-others`, `thread-acked`) are shown but never make the state `waiting-on-us`.
+- Notes (`thread-others`, `thread-acked`, `check-optional`, `check-acked`) are shown but never make the state `waiting-on-us`.
 - Open tasks: reason `open-task` each (a checkbox alone never closes an item: the lane checks the code).
 - Reviewer: `new-commits` (head differs from `lastReviewedSha`), `no-stamp`, `stale-stamp` (stamp sha is not the head).
   Any of reply-to-us, fix-claimed, new-commits, no-stamp or stale-stamp collapses into ONE action: `re-review <sha12>
@@ -1631,13 +1647,21 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   gets its own reply action; open tasks get one check action.
 - Author: `build-failing` (fix, ask DECIDE before pushing), `needs-work` (address it), a reply action per waiting
   thread, one action for the open tasks.
+- Checks (#350, author only): with no `pr.checks` the aggregate `pr.build` is one check named `build`. When any check is
+  required (`required` true or null), only a red required check is `build-failing`, and a red non-required check is
+  `check-optional`, a note. When no check is required (`required` false on every one: no branch protection), every red
+  check is `build-failing`, as before. A red check acked at the current `pr.headSha` (`check-ack`, registry
+  `ackedChecks`; a snapshot's own `ackedChecks` wins) is `check-acked`, a note (`waived by human (Qn)` with a call);
+  a new head sha raises it again. `pr.build` failing with no red check in the list is still `build-failing` (fail
+  closed). So a PR whose only red is a non-required or waived check is `waiting-on-them`: `fleet-goal wait` gives
+  GOAL WAIT and the park guard lets the lane go.
 - Any reason but a note -> `waiting-on-us`, `next` = the first action. Otherwise `waiting-on-them` (reason `waiting-on-them`),
   `next` = `wait for a pr-loop wake (new commit, comment or reply)`.
 
 ### Registry and goal
 
 - `$FLEET_STATE/pr-loops.json`: `{"loops": {"<key>": {key, as, lane, cli, goal, createdAt, state, reasons, next,
-  actions, updated, url, branch, headSha, ticket, acked}}}`. Every write is a read-modify-write under an exclusive `flock` on
+  actions, updated, url, branch, headSha, ticket, acked, ackedChecks}}}`. Every write is a read-modify-write under an exclusive `flock` on
   `pr-loops.json.lock`, written to a temp file in the same dir and `os.replace`d (concurrent updates lose nothing).
 - The goal (fleet-goal schema) loops: snapshot -> `fleet pr-loop eval` -> one DECIDE call per item through
   `decision_open` -> act on the answer -> `fleet pr-loop update` -> wait for a `PR-LOOP WAKE`. `mustNot`: never post,

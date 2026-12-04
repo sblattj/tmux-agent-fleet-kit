@@ -25,6 +25,9 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
   fleet pr-loop ack <repo>#<n> FILE <thread-id>...
         record threads as seen, nothing to post, at their current last comment (issue #265; local, posts nothing);
         eval, update and sweep read it, and a new comment on the thread raises it again
+  fleet pr-loop check-ack <repo>#<n> FILE <check-name>... [--call Qn]
+        record red checks the human chose to leave red at the head sha (issue #350; local, posts nothing), then
+        re-evaluate into the registry; a new head sha raises them again. No pr.checks: the aggregate is `build`
   fleet pr-loop wake <repo>#<n> [--why TEXT]
         message the loop lane through `fleet send` (which reopens a parked lane first)
   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--ticket-re RE]
@@ -202,7 +205,57 @@ def issue_level(th):
 
 
 # Reason codes that are notes: shown by eval, but they never make the state waiting-on-us (issue #265).
-NOTE_CODES = ("thread-others", "thread-acked")
+NOTE_CODES = ("thread-others", "thread-acked", "check-optional", "check-acked")
+CHECK_STATES = ("passing", "failing", "pending")
+
+
+def check_list(pr):
+    """pr.checks (issue #350) as [{name, state, required}], or [] when the snapshot has none. required is True, False
+    or None (unknown, read as required: fail closed)."""
+    out = []
+    for c in pr.get("checks") or [] if isinstance(pr.get("checks"), list) else []:
+        if isinstance(c, dict) and str(c.get("name") or ""):
+            st = str(c.get("state") or "").lower()
+            req = c.get("required")
+            out.append({"name": str(c["name"]), "state": st if st in CHECK_STATES else "pending",
+                        "required": req if isinstance(req, bool) else None})
+    return out
+
+
+def check_ack_sha(v):
+    """The head sha a check ack is pinned at: a plain sha or {"sha": sha, "call": "Qn"}."""
+    return str(v.get("sha") or "") if isinstance(v, dict) else str(v or "")
+
+
+def build_verdict(pr, acked_checks=None):
+    """Issue #350: (failing [(name, why)], notes [(code, name, why)]) for an author loop's build.
+    With no pr.checks, the aggregate pr.build is one check named `build`. With pr.checks: when any check is required
+    (or unknown), only a red required one fails the build and a red non-required one is a note (check-optional); when
+    none is required (no branch protection), every red check fails it, as before #350. A red check acked at the
+    current head sha (fleet pr-loop check-ack) is a note (check-acked). pr.build failing with no red check in the list
+    (a truncated list) still fails, closed."""
+    head = pr.get("headSha") or ""
+    acked = acked_checks if isinstance(acked_checks, dict) else {}
+    checks = check_list(pr)
+    agg = (pr.get("build") or "unknown").lower() == "failing"
+    if not checks:
+        checks = [{"name": "build", "state": "failing" if agg else "passing", "required": None}]
+    red = [c for c in checks if c["state"] == "failing"]
+    any_required = any(c["required"] is not False for c in checks)
+    failing, notes = [], []
+    for c in red:
+        pin = acked.get(c["name"])
+        if pin is not None and head and check_ack_sha(pin) == head:
+            q = ack_call(pin)
+            notes.append(("check-acked", c["name"], ("waived by human (%s)" % q) if q else "acked"))
+        elif any_required and c["required"] is False:
+            notes.append(("check-optional", c["name"], "not a required check"))
+        else:
+            failing.append((c["name"], "required" if c["required"] else (
+                "required status unknown" if c["required"] is None and any_required else "no check is required")))
+    if agg and not red and check_list(pr):
+        failing.append(("build", "the rollup is failing but no listed check is red"))
+    return failing, notes
 
 
 def _names_us(cs, ids):
@@ -360,11 +413,15 @@ def evaluate(snap, as_=None, regex=None):
             actions.append("check the %d open task(s) at %s and draft their tick or a comment (one DECIDE call)" % (
                 len(tasks), _short(head)))
     else:
-        build = (pr.get("build") or "unknown").lower()
-        if build == "failing":
-            why("build-failing", "our PR's build is failing at %s" % _short(head))
+        failing, notes = build_verdict(pr, snap.get("ackedChecks"))
+        for code, name, text in notes:
+            why(code, "check %s: red at %s, %s (a note, not waiting on us%s)" % (
+                name, _short(head), text, "; a new commit raises it again" if code == "check-acked" else ""))
+        if failing:
+            why("build-failing", "our PR's build is failing at %s: %s" % (
+                _short(head), ", ".join("%s (%s)" % f for f in failing)))
             actions.append("fix the failing build at %s: find the cause, draft the fix, and ask DECIDE before "
-                           "pushing it" % _short(head))
+                           "pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)" % _short(head))
         if (pr.get("reviewState") or "").lower() in ("needs-work", "changes-requested", "changes_requested"):
             why("needs-work", "a needs-work review is on our PR")
             actions.append("address the needs-work review: draft the change and the reply (one DECIDE call)")
@@ -378,7 +435,7 @@ def evaluate(snap, as_=None, regex=None):
         out.update(state=WAITING, reasons=reasons, actions=actions, next=actions[0] if actions else "look at it")
     else:
         why("waiting-on-them", "every thread's last word is ours%s%s" % (
-            " (or the thread is the author's, or acked)" if reasons else "",
+            " (or the thread is the author's, or acked; a red check is not required or acked)" if reasons else "",
             " and our stamp is current" if role == "reviewer" else ""))
         out.update(state="waiting-on-them", reasons=reasons, actions=[],
                    next="wait for a pr-loop wake (new commit, comment or reply)")
@@ -437,13 +494,18 @@ def _write(d):
 
 
 def with_acks(snap, loops=None):
-    """The snapshot with its loop's acked threads (issue #265) from the registry, unless it carries its own."""
-    if not isinstance(snap, dict) or "acked" in snap:
+    """The snapshot with its loop's acked threads (issue #265) and acked checks (issue #350) from the registry; a
+    snapshot that carries its own `acked` or `ackedChecks` keeps that one."""
+    if not isinstance(snap, dict) or ("acked" in snap and "ackedChecks" in snap):
         return snap
     key = (snap.get("pr") or {}).get("key")
     e = (loops if loops is not None else _read()["loops"]).get(key)
-    acked = e.get("acked") if isinstance(e, dict) else None
-    return dict(snap, acked=acked) if isinstance(acked, dict) and acked else snap
+    add = {}
+    for k in ("acked", "ackedChecks"):
+        v = e.get(k) if isinstance(e, dict) else None
+        if k not in snap and isinstance(v, dict) and v:
+            add[k] = v
+    return dict(snap, **add) if add else snap
 
 
 def load_registry():
@@ -575,6 +637,7 @@ def fingerprint(snap):
     stamp = snap.get("myStamp") if isinstance(snap.get("myStamp"), dict) else {}
     doc = {"head": pr.get("headSha") or "", "state": (pr.get("state") or "open").lower(),
            "build": (pr.get("build") or "").lower(), "review": (pr.get("reviewState") or "").lower(),
+           "checks": sorted([c["name"], c["state"], c["required"]] for c in check_list(pr)),
            "stamp": [stamp.get("value") or "", stamp.get("sha") or ""], "lastReviewed": snap.get("lastReviewedSha") or "",
            "threads": sorted(threads, key=lambda t: t[0]),
            "tasks": sorted(str(t.get("text") or "") for t in snap.get("tasks") or []
@@ -657,7 +720,11 @@ def goal_doc(key, role, lane, url="", host="github"):
              "re-check, then decision_refresh (still holds) or decision_revise (it changed). When the answer is to "
              "post nothing on a thread, run `fleet pr-loop ack %s SNAP.json <thread-id> --call <call id>`: the "
              "thread reads as declined by the human, never as pending work (local, posts nothing; a new comment "
-             "raises it again)." % key + bots},
+             "raises it again)." % key + bots + (
+                 " Only a red REQUIRED check fails the build (a non-required red check is a check-optional note); "
+                 "when the human's answer is to leave a red check as is, run `fleet pr-loop check-ack %s SNAP.json "
+                 "<check-name> --call <call id>`: it reads as waived at this head sha (a new commit raises it "
+                 "again) and the loop re-evaluates." % key if role == "author" else "")},
             {"id": "P5-wait", "title": "When only openCalls remain, run `fleet-goal wait` on this goal file as the "
              "turn's last command and end the turn: the answer re-arms the goal. When the state is "
              "waiting-on-them, say so once, run `fleet-goal wait` on this goal file the same way and end the turn; a "
@@ -812,10 +879,55 @@ def check_snap(s):
     st = (s["pr"].get("state") or "open").lower()
     if st not in ("open", "merged", "declined", "closed"):
         raise ValueError("pr.state must be open, merged or declined, got %r" % st)
+    if "checks" in s["pr"] and not isinstance(s["pr"]["checks"], list):
+        raise ValueError("pr.checks must be a list of {name, state, required}")
     return s
 
 
 # ---------------------------------------------------------------- GitHub producer (gh api, read-only)
+
+# issue #350: a CheckRun conclusion or StatusContext state -> passing | failing | pending
+_RUN_FAIL = ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR")
+_RUN_PASS = ("SUCCESS", "NEUTRAL", "SKIPPED")
+
+
+def _check_state(node):
+    if node.get("__typename") == "StatusContext" or "context" in node:
+        v = str(node.get("state") or "").upper()
+    else:
+        if str(node.get("status") or "COMPLETED").upper() != "COMPLETED":
+            return "pending"
+        v = str(node.get("conclusion") or "").upper()
+    return "failing" if v in _RUN_FAIL else ("passing" if v in _RUN_PASS else "pending")
+
+
+def github_checks(roll):
+    """Issue #350: the rollup's contexts as pr.checks [{name, state, required}], one row per name (a name seen twice
+    keeps its worst state; required when any row is). A list GitHub truncated (totalCount above the rows read) marks
+    every row's required unknown (None), so eval fails closed. [] when the rollup lists no contexts."""
+    ctx = (roll or {}).get("contexts") if isinstance(roll, dict) else None
+    nodes = [n for n in ((ctx or {}).get("nodes") or []) if isinstance(n, dict)]
+    truncated = isinstance((ctx or {}).get("totalCount"), int) and ctx["totalCount"] > len(nodes)
+    rank = {"passing": 0, "pending": 1, "failing": 2}
+    by = {}
+    for n in nodes:
+        name = str(n.get("name") or n.get("context") or "")
+        if not name:
+            continue
+        req = n.get("isRequired")
+        req = None if truncated or not isinstance(req, bool) else req
+        st = _check_state(n)
+        cur = by.get(name)
+        if cur is None:
+            by[name] = {"name": name, "state": st, "required": req}
+            continue
+        if rank[st] > rank[cur["state"]]:
+            cur["state"] = st
+        if req is True or cur["required"] is True:
+            cur["required"] = True
+        elif req is None or cur["required"] is None:
+            cur["required"] = None
+    return [by[k] for k in sorted(by)]
 
 GQL = """query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){
 url state merged title body headRefName headRefOid author{login}
@@ -823,7 +935,9 @@ reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{
 reviews(last:100){nodes{state author{login} commit{oid} submittedAt}}
 reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
 comments(last:100){nodes{databaseId author{__typename login} createdAt body}}
-commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}}"""
+commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){totalCount nodes{__typename
+... on CheckRun{name status conclusion isRequired(pullRequestNumber:$n)}
+... on StatusContext{context state isRequired(pullRequestNumber:$n)}}}}}}}}}}"""
 
 
 def _gh(args, token=None):
@@ -923,11 +1037,13 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     commits = (p.get("commits") or {}).get("nodes") or []
     roll = (((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("state") if commits else None
     build = {"SUCCESS": "passing", "FAILURE": "failing", "ERROR": "failing"}.get(roll or "", "unknown")
+    checks = github_checks(((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") if commits else None)
     tasks = [{"open": m.group(1) == " ", "text": m.group(2).strip()}
              for m in re.finditer(r"^\s*[-*] \[( |x|X)\] (.*)$", p.get("body") or "", re.M)]
     snap = {"pr": {"key": key, "url": p.get("url") or "", "state": st, "author": _login(p.get("author")),
                    "title": p.get("title") or "", "branch": p.get("headRefName") or "", "reviewers": reviewers,
-                   "build": build, "reviewState": review_state, "headSha": p.get("headRefOid") or ""},
+                   "build": build, "reviewState": review_state, "headSha": p.get("headRefOid") or "",
+                   **({"checks": checks} if checks else {})},
             "me": {"ids": me_ids}, "threads": threads, "tasks": tasks,
             "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp}
     tid = ticket_id(snap, regex)
@@ -1026,6 +1142,53 @@ def cmd_ack(a):
         q = ack_call(k)
         print("OK acked %s thread %s at comment %s%s" % (a.key, tid, ack_at(k),
                                                          (", declined by human (%s)" % q) if q else ""))
+
+
+def cmd_check_ack(a):
+    """Issue #350: record red checks the human chose to leave red (waived) at the snapshot's head sha. Local only: it
+    posts nothing on the code host. A new head sha voids the ack. With no pr.checks in the snapshot the aggregate build
+    is one check named `build`. Then it re-evaluates the snapshot into the registry, as `update` does, so
+    `fleet-goal wait` and the park guard see the new state at once."""
+    try:
+        parse_key(a.key)
+        snaps = [check_snap(x) for x in read_snaps(a.file, True)]
+    except (ValueError, OSError) as e:
+        _die("check-ack: %s" % e, 2)
+    mine = [x for x in snaps if x["pr"]["key"] == a.key]
+    if not mine:
+        _die("check-ack: no snapshot for %s on input" % a.key, 2)
+    s = mine[-1]
+    pr = s["pr"]
+    head = pr.get("headSha") or ""
+    if not head:
+        _die("check-ack: the snapshot of %s has no pr.headSha to pin the ack at" % a.key, 2)
+    names = {c["name"]: c["state"] for c in check_list(pr)} or {"build": (pr.get("build") or "unknown").lower()}
+    call = getattr(a, "call", None)
+    pins = {}
+    for name in a.checks:
+        if name not in names:
+            _die("check-ack: no check %r in the snapshot of %s (checks: %s)" % (
+                name, a.key, ", ".join(sorted(names)) or "none"), 2)
+        pins[name] = {"sha": head, "call": call} if call else head
+
+    def f(d):
+        e = d["loops"].get(a.key)
+        if not e:
+            return None
+        acked = e.get("ackedChecks") if isinstance(e.get("ackedChecks"), dict) else {}
+        acked.update(pins)
+        e["ackedChecks"] = acked
+        ev = evaluate(with_acks(s, d["loops"]), e.get("as"), a.ticket_re)
+        _apply_eval(e, ev)
+        return ev
+    ev = edit_registry(f)
+    if ev is None:
+        _die("check-ack: no pr-loop for %s (fleet pr-loop start)" % a.key)
+    for name, k in sorted(pins.items()):
+        q = ack_call(k)
+        print("OK acked %s check %s (%s) at %s%s" % (a.key, name, names[name], _short(head),
+                                                    (", waived by human (%s)" % q) if q else ""))
+    print("OK updated %s state=%s next: %s" % (a.key, ev["state"], ev["next"]))
 
 
 def cmd_ls(a):
@@ -1303,6 +1466,13 @@ def main(argv):
     p.add_argument("threads", nargs="+")
     p.add_argument("--call", help="the human's call that said post nothing on these threads (issue #276)")
     p.set_defaults(fn=cmd_ack)
+    p = sub.add_parser("check-ack")
+    p.add_argument("key")
+    p.add_argument("file")
+    p.add_argument("checks", nargs="+")
+    p.add_argument("--call", help="the human's call that said leave these checks red (issue #350)")
+    common(p, as_=False)
+    p.set_defaults(fn=cmd_check_ack)
     p = sub.add_parser("wake")
     p.add_argument("key")
     p.add_argument("--why", default="")

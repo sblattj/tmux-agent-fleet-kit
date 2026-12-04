@@ -323,7 +323,8 @@ def github_auth_for_repo(cfg, repo, env=None):
 
 
 _PR_NODE = ("... on PullRequest{number updatedAt headRefOid repository{nameWithOwner} "
-            "commits(last:1){nodes{commit{statusCheckRollup{state}}}} reviewThreads(first:100){nodes{isResolved}}}")
+            "commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{... on CheckRun{name status "
+            "conclusion} ... on StatusContext{context state}}}}}}} reviewThreads(first:100){nodes{isResolved}}}")
 _ISSUE_NODE = "... on Issue{number title url updatedAt repository{nameWithOwner}}"
 PR_ROLES = (("qa", "author"), ("qr", "review-requested"), ("qv", "reviewed-by"))
 
@@ -341,7 +342,16 @@ def _pr_fingerprint(n, ids):
     commits = (n.get("commits") or {}).get("nodes") or []
     roll = (((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("state") if commits else None
     res = "".join("1" if (t or {}).get("isResolved") else "0" for t in (n.get("reviewThreads") or {}).get("nodes") or [])
-    raw = "|".join([str(n.get("updatedAt")), str(n.get("headRefOid")), str(roll), res, ",".join(sorted(ids))])
+    # issue #350: which check is red matters (a required one going red under an already red optional one), not only
+    # the rollup state; with no contexts the fingerprint is the one it was before
+    ctx = ((((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("contexts") or {}).get(
+        "nodes") if commits else None
+    parts = [str(n.get("updatedAt")), str(n.get("headRefOid")), str(roll), res, ",".join(sorted(ids))]
+    if ctx:
+        parts.append(",".join(sorted("%s=%s/%s" % (c.get("name") or c.get("context"), c.get("status") or "",
+                                                   c.get("conclusion") or c.get("state") or "")
+                                     for c in ctx if isinstance(c, dict))))
+    raw = "|".join(parts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
