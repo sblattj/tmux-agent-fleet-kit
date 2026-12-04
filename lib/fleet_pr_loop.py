@@ -43,6 +43,14 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         prSweep.suggestedRepos, the sweep's proposal; accept/drop are the human's (agent roles but DECIDE refused).
         discover reads only PRs in listed repos; sweep, start and wake refuse a PR off the list (REFUSED, exit 3);
         an event wakes only listed loops. lib/fleet_pr_repos.py.
+  fleet pr-loop babysit [FILE|-] [--ticket-re RE]
+        WATCH's own pass (issue #355, prSweep.watchBabysits on): per PR one line WORK | SKIP | HEAVY | LANE | OWNED |
+        QUIET; WORK claims the loop for WATCH (registry lane WATCH). WATCH or the human only. Posts nothing.
+  fleet pr-loop update ... --call Qn  records a call WATCH opened on the PR; babysit skips the PR while it is unchanged
+        and every recorded call is still open
+  fleet pr-loop migrate [--apply]   existing loop lanes -> WATCH: MOVE a loop whose lane is parked or gone with no
+        open call (registry only), KEEP the rest, RETIRE <lane> hints for ROUTE. Dry run by default; --apply is ROUTE
+        or the human
   fleet pr-loop lane-state <lane>    internal (fleet-lifecycle park guard): "<state> <key>" of the lane's loop
 
 States: waiting-on-us | waiting-on-them | done. Registry: $FLEET_STATE/pr-loops.json (flock + tmp/rename).
@@ -90,6 +98,8 @@ SHA_RE = re.compile(r"\b([0-9a-f]{7,40})\b")
 GOAL_TURNS = 300
 WAITING = "waiting-on-us"
 SNAPSHOT_HOSTS = ("github", "bitbucket", "gitlab", "ado")
+DESK = "WATCH"  # issue #355: the desk that holds a loop it babysits itself (registry lane), never a worker lane
+HEAVY_CODES = ("build-failing", "needs-work")  # issue #355: on our own PR these need code work, so a lane
 
 
 # ---------------------------------------------------------------- paths, time, keys
@@ -543,6 +553,8 @@ def put_loop(entry):
 
 def lane_waiting(lane):
     """The key of a loop owned by lane whose state is waiting-on-us, else None (the park guard)."""
+    if lane == DESK:  # issue #355: WATCH holding loops is never a reason to keep or refuse parking the desk
+        return None
     for k, e in sorted(_read()["loops"].items()):
         if isinstance(e, dict) and e.get("lane") == lane and e.get("state") == WAITING:
             return k
@@ -674,7 +686,21 @@ def idle_wait(entry, fp):
         g = m.get("goal") or ""
         if not g or m.get("goalMtime") is None or os.path.getmtime(g) > float(m["goalMtime"]) + 1:
             return None
-        rows = {}
+        if open_calls(calls) != calls:
+            return None
+        return calls
+    except Exception:  # noqa: BLE001  never skip a wake on a bad marker or log
+        return None
+
+
+def open_calls(ids):
+    """The ids (in order) whose call is still open in decisions.jsonl; the last row for an id or alias wins, as in
+    fleet_mesh._find_row. A missing log means none is open. Raises nothing."""
+    ids = [i for i in ids or [] if isinstance(i, str) and i]
+    if not ids:
+        return []
+    rows = {}
+    try:
         with open(os.path.join(state_dir(), "decisions.jsonl")) as f:
             for ln in f:
                 try:
@@ -684,12 +710,164 @@ def idle_wait(entry, fp):
                 if isinstance(r, dict):
                     for i in [r.get("id")] + list(r.get("aliases") or []):
                         if i:
-                            rows[i] = r  # the last row for an id wins, as in fleet_mesh._find_row
-        if any((rows.get(c) or {}).get("status") != "open" for c in calls):
-            return None
-        return calls
-    except Exception:  # noqa: BLE001  never skip a wake on a bad marker or log
+                            rows[i] = r
+    except OSError:
+        return []
+    return [c for c in ids if (rows.get(c) or {}).get("status") == "open"]
+
+
+# ---------------------------------------------------------------- WATCH babysits (issue #355)
+
+def heavy(ev):
+    """True when the PR needs code work: our own PR with a failing required check or a needs-work review."""
+    return ev.get("as") == "author" and any(
+        (r or {}).get("code") in HEAVY_CODES for r in ev.get("reasons") or [])
+
+
+def lane_holder(entry):
+    """The worker lane that holds this loop (live or parked, loop not done), else None. WATCH's own hold is not a
+    lane."""
+    if not isinstance(entry, dict) or entry.get("state") == "done":
         return None
+    lane = entry.get("lane")
+    if not lane or lane == DESK:
+        return None
+    return lane if lane_status(lane) in ("live", "parked") else None
+
+
+def split_pending(evs, loops=None):
+    """Pending evals -> (cheap, lanes): lanes are heavy PRs and PRs a worker lane already holds (its open calls
+    answer to that lane), cheap is the rest, for WATCH to babysit itself."""
+    loops = loops if loops is not None else _read()["loops"]
+    cheap, lanes = [], []
+    for ev in evs:
+        (lanes if heavy(ev) or lane_holder(loops.get(ev.get("key"))) else cheap).append(ev)
+    return cheap, lanes
+
+
+def write_subset(src, keys, suffix):
+    """Copy the snapshots of keys from the JSONL file src to <src stem>-<suffix>.jsonl (atomic); returns its path."""
+    keys = set(keys)
+    out = re.sub(r"\.jsonl$", "", src) + "-%s.jsonl" % suffix
+    fd, tmp = tempfile.mkstemp(prefix=".sweep.", dir=os.path.dirname(os.path.abspath(out)))
+    with os.fdopen(fd, "w") as f, open(src) as inp:
+        for ln in inp:
+            try:
+                k = (json.loads(ln).get("pr") or {}).get("key")
+            except (ValueError, AttributeError):
+                continue
+            if k in keys:
+                f.write(ln if ln.endswith("\n") else ln + "\n")
+    os.replace(tmp, out)
+    return out
+
+
+def babysit(snaps, regex=None):
+    """WATCH's pass over snapshots: one (verb, key, detail) per PR. WORK claims the loop for WATCH (lane DESK) and
+    names the next action; SKIP: WATCH saw this PR unchanged at its last update and every call it recorded is still
+    open; HEAVY: code work, the sweep's PR-SWEEP line takes it to a lane; LANE: a worker lane holds it; OWNED: a live
+    lane opened it (#277); QUIET: nothing waits on us."""
+    res = []
+    for s in snaps:
+        ev = evaluate(with_acks(s), None, regex)
+        key = ev["key"]
+        cur = _read()["loops"].get(key)
+        if ev["as"] is None:
+            res.append(("QUIET", key, "as=none state=%s" % ev["state"], ev))
+            continue
+        held = lane_holder(cur)
+        if held:
+            res.append(("LANE", key, "lane=%s as=%s state=%s" % (held, ev["as"], ev["state"]), ev))
+            continue
+        mine = isinstance(cur, dict) and cur.get("lane") == DESK
+        if ev["state"] != WAITING:
+            if mine:
+                edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
+            res.append(("QUIET", key, "as=%s state=%s" % (ev["as"], ev["state"]), ev))
+            continue
+        owner = owner_lane(ev)
+        if owner:
+            res.append(("OWNED", key, "lane=%s as=%s" % (owner, ev["as"]), ev))
+            continue
+        if heavy(ev):
+            res.append(("HEAVY", key, "as=%s next=%s" % (ev["as"], json.dumps(ev["next"])), ev))
+            continue
+        fp = fingerprint(s)
+
+        def claim(d, ev=ev, fp=fp):
+            e = d["loops"].get(ev["key"])
+            if not isinstance(e, dict) or e.get("lane") != DESK:
+                e = {"key": ev["key"], "as": ev["as"], "lane": DESK, "createdAt": now_iso()}
+                if isinstance(d["loops"].get(ev["key"]), dict) and d["loops"][ev["key"]].get("lane"):
+                    e["prevLane"] = d["loops"][ev["key"]]["lane"]
+                d["loops"][ev["key"]] = dict(d["loops"].get(ev["key"]) or {}, **e)
+                e = d["loops"][ev["key"]]
+            was_open = open_calls(e.get("calls"))
+            idle = bool(was_open) and was_open == [c for c in e.get("calls") or [] if c] and \
+                e.get("seenFingerprint") == fp
+            e["calls"] = was_open
+            _apply_eval(e, ev)
+            return was_open if idle else None
+        waiting = edit_registry(claim)
+        if waiting:
+            res.append(("SKIP", key, "idle as=%s waiting=%s next=%s" % (
+                ev["as"], ",".join(waiting), json.dumps("unchanged since WATCH's last update; it waits on the open "
+                                                        "call(s)")), ev))
+            continue
+        res.append(("WORK", key, "as=%s next=%s" % (ev["as"], json.dumps(ev["next"])), ev))
+    return res
+
+
+def goal_open_calls(path):
+    """Open call ids in a loop lane's goal file (openCalls with status open), checked against decisions.jsonl."""
+    try:
+        with open(path) as f:
+            g = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return []
+    ids = [str(c.get("id") or "") for c in g.get("openCalls") or []
+           if isinstance(c, dict) and (c.get("status") or "open") == "open"]
+    return open_calls(ids)
+
+
+def migrate(apply=False):
+    """Existing worker loop lanes -> WATCH. Per loop not done and not WATCH's: KEEP when its lane is live or has an
+    open call (the answer goes to that lane), else MOVE (registry only, with --apply). Then RETIRE <lane> once per
+    lane none of whose loops stays. Never touches tmux, the roster or a lane."""
+    loops = _read()["loops"]
+    plan, keep_lanes, moved_lanes = [], set(), set()
+    for k, e in sorted(loops.items()):
+        if not isinstance(e, dict) or e.get("state") == "done" or not e.get("lane") or e["lane"] == DESK:
+            continue
+        lane = e["lane"]
+        st = lane_status(lane)
+        calls = goal_open_calls(e.get("goal")) if e.get("goal") else []
+        if st == "live":
+            plan.append(("KEEP", k, "lane=%s live (it moves once parked with no open call)" % lane))
+            keep_lanes.add(lane)
+        elif calls:
+            plan.append(("KEEP", k, "lane=%s open-calls=%s" % (lane, ",".join(calls))))
+            keep_lanes.add(lane)
+        else:
+            plan.append(("MOVE", k, "lane=%s (%s) -> %s" % (lane, st or "gone", DESK)))
+            moved_lanes.add(lane)
+    if apply:
+        movers = {k for v, k, _d in plan if v == "MOVE"}
+
+        def f(d):
+            for k in movers:
+                e = d["loops"].get(k)
+                if isinstance(e, dict) and e.get("lane") and e["lane"] != DESK:
+                    e["prevLane"] = e["lane"]
+                    e["lane"] = DESK
+                    e.pop("seenFingerprint", None)  # WATCH has not looked yet: its first pass works the PR
+                    e["calls"] = []
+                    e["updated"] = now_iso()
+        if movers:
+            edit_registry(f)
+    for lane in sorted(moved_lanes - keep_lanes):
+        plan.append(("RETIRE", lane, "no loop left on it: ROUTE may fleet park / fleet forget it"))
+    return plan
 
 
 # ---------------------------------------------------------------- the loop lane's goal
@@ -839,7 +1017,9 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     reg = _read()
     cur = reg["loops"].get(key)
     taken = {e.get("lane"): k for k, e in reg["loops"].items() if isinstance(e, dict)}
-    lane = (cur or {}).get("lane") or lane_for(key, taken)
+    lane = (cur or {}).get("lane")
+    if not lane or lane == DESK:  # issue #355: a loop WATCH holds goes to a new lane when the work is heavy
+        lane = lane_for(key, taken)
     status = lane_status(lane)
     if cur and cur.get("state") != "done" and status in ("live", "parked"):
         return ("LIVE" if status == "live" else "PARKED"), lane
@@ -1135,6 +1315,8 @@ def cmd_update(a):
         ev = evaluate(with_acks(s, d["loops"]), e.get("as"), a.ticket_re)
         _apply_eval(e, ev)
         e["seenFingerprint"] = fingerprint(s)  # issue #344: what this pass saw; the sweep skips a wake while unchanged
+        if getattr(a, "call", None):  # issue #355: the calls WATCH opened on this PR, for babysit's idle skip
+            e["calls"] = list(dict.fromkeys([c for c in e.get("calls") or [] if c] + a.call))
         return ev
     ev = edit_registry(f)
     if ev is None:
@@ -1481,6 +1663,38 @@ def cmd_discover(a):
     sys.exit(1 if r["errors"] else 0)
 
 
+def cmd_babysit(a):
+    r = os.environ.get("FLEET_ROLE") or ""
+    if r not in ("", "watch"):
+        _die("role %s can't pr-loop babysit (WATCH or the human only)" % r)
+    try:
+        snaps = [check_snap(s) for s in read_snaps(a.file, True)]
+    except (ValueError, OSError) as e:
+        _die("babysit: %s" % e, 2)
+    n = 0
+    for verb, key, detail, ev in babysit(snaps, a.ticket_re):
+        print("%s %s %s" % (verb, key, detail))
+        if verb == "WORK":
+            n += 1
+            for x in ev.get("actions", [])[1:]:
+                print("  then: %s" % x)
+    print("OK %d PRs, %d to work (fleet pr-loop update <key> FILE --call Qn after each call)" % (len(snaps), n))
+
+
+def cmd_migrate(a):
+    if a.apply:
+        try:
+            _guard("migrate --apply")
+        except PermissionError as e:
+            _die(str(e))
+    plan = migrate(a.apply)
+    for verb, k, detail in plan:
+        print("%s %s %s" % (verb, k, detail))
+    moves = sum(1 for v, _k, _d in plan if v == "MOVE")
+    print("OK %d to move, %d kept%s" % (moves, sum(1 for v, _k, _d in plan if v == "KEEP"),
+                                         "" if a.apply or not moves else " (dry run: --apply moves them)"))
+
+
 def cmd_lane_state(a):
     k = lane_waiting(a.lane)
     if k:
@@ -1527,6 +1741,7 @@ def main(argv):
     p = sub.add_parser("update")
     p.add_argument("key")
     p.add_argument("file", nargs="?", default="-")
+    p.add_argument("--call", action="append", help="a DECIDE call opened on this PR (issue #355; repeatable)")
     common(p, as_=False)
     p.set_defaults(fn=cmd_update)
     p = sub.add_parser("ack")
@@ -1561,6 +1776,13 @@ def main(argv):
     p.add_argument("--json", action="store_true")
     common(p, as_=False)
     p.set_defaults(fn=cmd_discover)
+    p = sub.add_parser("babysit")
+    p.add_argument("file", nargs="?", default="-")
+    common(p, as_=False)
+    p.set_defaults(fn=cmd_babysit)
+    p = sub.add_parser("migrate")
+    p.add_argument("--apply", action="store_true")
+    p.set_defaults(fn=cmd_migrate)
     p = sub.add_parser("lane-state")
     p.add_argument("lane")
     p.set_defaults(fn=cmd_lane_state)

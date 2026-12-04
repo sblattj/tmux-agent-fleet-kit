@@ -154,7 +154,7 @@ class Case(unittest.TestCase):
         self.write_fake()
         with open(os.path.join(self.state, "watch.json"), "w") as f:
             json.dump({"me": {"names": ["Human_Example"]}, "prSweep": {
-                "everyMin": 15, "repos": ["acme-one/widget", "acme-two/gadget"],  # issue #354
+                "everyMin": 15, "repos": ["acme-one/widget", "acme-two/gadget"], "watchBabysits": False,  # issue #354; #355 pins the per-PR lane path, as before
                 "hosts": [{"kind": "github", "name": "gh-one", "account": "one-dev", "owners": ["acme-one"]},
                           {"kind": "github", "name": "gh-two", "account": "two-dev", "owners": ["acme-two"]}],
                 "tickets": [{"kind": "github", "name": "gh-one-issues", "account": "one-dev"}]}}, f)
@@ -358,7 +358,7 @@ class TestLiveShape(Case):
         super().setUp()
         with open(os.path.join(self.state, "watch.json"), "w") as f:
             json.dump({"me": {"names": ["Human_Example"]}, "prSweep": {
-                "everyMin": 15, "repos": ["acme-one/widget", "acme-two/gadget"],  # issue #354
+                "everyMin": 15, "repos": ["acme-one/widget", "acme-two/gadget"], "watchBabysits": False,  # issue #354; #355 pins the per-PR lane path, as before
                 "hosts": [{"kind": "github", "name": "gh-one", "account": "one-dev", "owners": ["acme-one"]},
                           {"kind": "github", "name": "gh-two", "account": "two-dev", "owners": ["acme-two"]}],
                 "tickets": [{"kind": "github"}, {"kind": "github", "name": "gh-two-issues", "account": "two-dev"}]}},

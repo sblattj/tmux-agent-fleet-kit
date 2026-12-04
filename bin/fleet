@@ -83,7 +83,9 @@
 #                                                       on open calls (#344), so it is not woken
 #   fleet pr-loop eval [FILE|-] [--json]                the waiting-on-us predicate per snapshot (JSON or JSONL): state, reasons, next
 #   fleet pr-loop ls [--json]                           one line per loop: key as lane state next updated
-#   fleet pr-loop update <repo>#<n> [FILE|-]            the loop lane records its latest evaluation in $FLEET_STATE/pr-loops.json
+#   fleet pr-loop update <repo>#<n> [FILE|-] [--call Qn]  the loop lane (or WATCH) records its latest evaluation and calls in $FLEET_STATE/pr-loops.json
+#   fleet pr-loop babysit [FILE|-]                      WATCH only (#355): claim the cheap PRs it babysits in its desk; WORK/SKIP/HEAVY/LANE/QUIET per PR
+#   fleet pr-loop migrate [--apply]                     move parked loop lanes with no open call to WATCH (#355); --apply: ROUTE or the human
 #   fleet pr-loop wake <repo>#<n> [--why TEXT]          fleet send to the loop lane (reopens a parked one)
 #   fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--config F]   a snapshot from GitHub via gh api, as the account prSweep maps to the owner (lib/fleet_pr_loop.py)
 #   fleet pr-loop snapshot bitbucket|gitlab|ado <path>#<n>  the same from Bitbucket Cloud, GitLab or Azure DevOps (host entry from watch.json prSweep)
@@ -2107,7 +2109,8 @@ case $sub in
   pr-ledger) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" "$@" ;;  # issue #213: hook|record|backfill|tick|ls|path
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
   relay) exec python3 "$ROOT/lib/fleet_relay_agent.py" "$@" ;;  # fleet-to-fleet relay agent: NAME@FLEET over an outbound-only relay (issue #93)
-  pr-loop) # PR loops (issue #115): start/sweep launch lanes, so only ROUTE or the human; eval/ls/update/wake/snapshot: any lane
+  pr-loop) # PR loops (issue #115): start/sweep launch lanes, so only ROUTE or the human; eval/ls/update/wake/snapshot: any lane;
+    # babysit (WATCH or the human) and migrate --apply guard themselves in lib/fleet_pr_loop.py (#355)
     case ${1:-} in start|sweep) role_guard "pr-loop $1" ;; esac
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_loop.py" "$@" ;;
   tick|park|reopen|cleanup|handoff|forget|restore)

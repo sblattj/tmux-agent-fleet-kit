@@ -299,6 +299,11 @@ class SweepCase(unittest.TestCase):
         return ps
 
     def write_watch(self, ps):
+        # issue #355: these tests pin the per-PR lane path (flag off), which must stay as before; the flag-on path is
+        # test/test_watch_babysits.py
+        ps = dict(ps) if isinstance(ps, dict) else ps
+        if isinstance(ps, dict):
+            ps.setdefault("watchBabysits", False)
         with open(os.path.join(self.state, "watch.json"), "w") as f:
             json.dump({"me": {"names": ["Human_Example"]}, "prSweep": ps}, f)
 

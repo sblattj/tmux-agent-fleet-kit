@@ -121,7 +121,7 @@ def _loop_lanes():
         return {}
     out = {}
     for k, e in sorted(((d or {}).get("loops") or {}).items()):
-        if isinstance(e, dict) and e.get("lane") and e.get("state") != "done":
+        if isinstance(e, dict) and e.get("lane") and e.get("state") != "done" and e["lane"] != "WATCH":  # #355
             out.setdefault(e["lane"], []).append(k)
     return out
 

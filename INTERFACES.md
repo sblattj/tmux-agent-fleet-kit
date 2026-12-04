@@ -1495,7 +1495,9 @@ A PR loop is a standing goal lane per PR that keeps one PR moving: it evaluates 
 acts on the human's answer, and waits for a wake when the PR waits on the other side. `fleet pr-loop ...` execs
 `python3 lib/fleet_pr_loop.py ...` (stdlib only) with `FLEET_STATE` set. `start` and `sweep` launch lanes, so the same
 role guard as `fleet launch` applies (ROUTE or the human: `FLEET_ROLE` empty or `route`, else `FAIL role R can't
-pr-loop start`); `eval`, `ls`, `update`, `wake`, `snapshot` and `lane-state` run from any lane.
+pr-loop start`); `eval`, `ls`, `update`, `wake`, `snapshot` and `lane-state` run from any lane. `babysit` runs only as
+WATCH or the human (`FLEET_ROLE` empty or `watch`); `migrate` plans from any lane, and `migrate --apply` takes the
+`start` guard (#355).
 
 ### Commands
 
@@ -1504,7 +1506,9 @@ fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode
 fleet pr-loop sweep [FILE|-] [--as R] [--cli C] [--dir D] [--no-proof]
 fleet pr-loop eval [FILE|-] [--as R] [--json]
 fleet pr-loop ls [--json]
-fleet pr-loop update <repo>#<n> [FILE|-]
+fleet pr-loop update <repo>#<n> [FILE|-] [--call Qn]...
+fleet pr-loop babysit [FILE|-] [--ticket-re RX]
+fleet pr-loop migrate [--apply]
 fleet pr-loop ack <repo>#<n> FILE <thread-id>... [--call Qn]
 fleet pr-loop check-ack <repo>#<n> FILE <check-name>... [--call Qn]
 fleet pr-loop wake <repo>#<n> [--why TEXT]
@@ -1700,6 +1704,7 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   "repos": ["<owner>/<repo>", "<org>/<project>/<repo>", ...],   #354: the only repos the sweep and loops act on;
                                                           missing or [] = none (the human's list, below)
   "suggestedRepos": ["<repo path>", ...],                     #354: written by discover, never read as a list
+  "watchBabysits": true,                                      default true: WATCH babysits cheap PRs, lanes only for heavy work (#355)
   "hosts": [{"kind": "github", "name": "gh", "me": "login"},  me optional (else `gh api user`)
             {"kind": "github", "name": "gh-2", "account": "<login>"},  a second gh account: its token
                                                           (`gh auth token --user <login>`) for every read;
@@ -1833,6 +1838,30 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
 - DECIDE: `fleet decisions intake` forwards a PR-SWEEP line to ROUTE at once, once per file, with no call (`PR-SWEEP
   ... -> run \`fleet pr-loop sweep <file>\` decidedBy: decide:probe`, log row action `pr-sweep-forward`). ROUTE runs
   `fleet pr-loop sweep <file>`; each loop lane asks the human before any post.
+- WATCH babysits (#355), `prSweep.watchBabysits` (bool, default true; `fleet watch check` rejects any other type).
+  On, the pass splits the fresh pending PRs with `split_pending`: a PR goes to a lane when it is heavy (author role
+  with a `build-failing` or `needs-work` reason, `HEAVY_CODES`) or a worker lane holds its loop (`lane_holder`: a
+  registry lane other than `WATCH`, `live` or `parked` in the roster, loop not `done`); the rest are cheap. Lane PRs
+  go to DECIDE as the PR-SWEEP line above, its file the full snapshot file when no PR is cheap, else a subset
+  `<stem>-lanes.jsonl` (`write_subset`). Cheap PRs go to WATCH's own inbox as one `PR-BABYSIT <n> pending:
+  <key>(as=<role>,host=<host>) ... file=<snapshots> -> run \`fleet pr-loop babysit <snapshots>\`` line. The run result
+  gains `babysit: <n>` and `sent` counts only the PR-SWEEP PRs; the run line prints ` babysit=<n>` before ` tickets=`
+  when nonzero. Off (`false`): every pending PR goes to DECIDE, exactly as before (no PR-BABYSIT, no `babysit=`).
+- `fleet pr-loop babysit FILE` prints one line per snapshot: `QUIET <key> as=<role> state=<state>` (nothing for us),
+  `LANE <key> lane=<name> ...` (a worker lane holds it), `OWNED <key> lane=<name> ...` (a live lane opened it, #277),
+  `HEAVY <key> as=author next=...` (lane work; left for DECIDE), `SKIP <key> idle as=<role> waiting=<ids> next=...`
+  (unchanged since WATCH's last `update` and every recorded call still open), or `WORK <key> as=<role> next=...`
+  followed by `  then: <action>` lines. A `WORK` claims the loop in pr-loops.json with `lane: "WATCH"` (a previous
+  worker lane kept as `prevLane`) and prunes `calls` to those still open in decisions.jsonl; last line `OK <n> PRs, <m>
+  to work (...)`. WATCH records each call it opens with `fleet pr-loop update <key> FILE --call Qn` (appended to
+  `calls`; the update also stores the fingerprint the SKIP check compares). `start` on a loop held by `WATCH` picks a
+  new `prl-*` lane, so a PR that turns heavy moves to a lane. `lane-state WATCH` prints nothing, so a WATCH-held loop
+  never guards a park, and night mode never counts `WATCH` as a loop lane.
+- `fleet pr-loop migrate [--apply]` (#355) walks every loop not `done` held by a worker lane: `KEEP <key> lane=<name>
+  live ...` (a live lane moves once parked), `KEEP <key> lane=<name> open-calls=<ids>` (its goal file still lists an
+  open DECIDE call), else `MOVE <key> lane=<name> (<status>) -> WATCH`; then `RETIRE <lane> ...` for each lane left
+  with no loop, for ROUTE to park or forget. Dry run by default; `--apply` sets `lane: "WATCH"`, `prevLane`, drops
+  `seenFingerprint` and clears `calls`, so WATCH's next babysit pass works the PR afresh.
 ## fleet feed (lib/fleet_feed.py)
 
 `fleet feed ...` execs `python3 lib/fleet_feed.py ...` (stdlib only, issue #37).

@@ -543,6 +543,8 @@ fleet pr-loop check-ack acme/widget#12 snap.json audit --call Q12   # the human 
 fleet pr-loop discover                   # PENDING / TASK-CANDIDATE lines from the prSweep hosts in watch.json
 fleet pr-loop repos ls                   # the repos the sweep acts on (prSweep.repos) and the suggestion
 fleet pr-loop repos accept acme/widget   # list a repo by hand (your shell or DECIDE only)
+fleet pr-loop babysit /tmp/snaps.jsonl   # WATCH only: WORK / SKIP / HEAVY / LANE / QUIET per PR (issue #355)
+fleet pr-loop migrate                    # dry run: MOVE parked loop lanes with no open call to WATCH, RETIRE hints
 ```
 
 An author loop counts only a red REQUIRED check as a failing build (issue #350): a red check that branch protection
@@ -563,9 +565,12 @@ subject read of that owner's PRs then runs as that account, and a PR by any list
 
 - WATCH sweeps your own work (issue #206): with a `prSweep` block in watch.json it finds, every `everyMin` minutes,
   the PRs that request your review and the PRs you opened, on GitHub (`gh`), Bitbucket Cloud and GitLab, plus the tickets
-  assigned to you (GitHub issues, Jira). New pending PRs go to DECIDE as one `PR-SWEEP` line that DECIDE forwards to
-  ROUTE, which starts the loop lanes with `fleet pr-loop sweep <file>`; each new ticket is a TASK-CANDIDATE call.
-  WATCH never posts or merges.
+  assigned to you (GitHub issues, Jira). WATCH babysits the cheap ones in its own desk (issue #355,
+  `"watchBabysits": true`, the default): it drafts the review, stamp or replies, opens one DECIDE call per post and
+  posts only on your answer. Only heavy work (your own PR with a failing required check or a needs-work review, or a
+  PR a worker lane already holds) goes to DECIDE as one `PR-SWEEP` line that DECIDE forwards to ROUTE, which starts
+  the loop lanes with `fleet pr-loop sweep <file>`. Set `"watchBabysits": false` for the old one lane per PR. Each
+  new ticket is a TASK-CANDIDATE call. WATCH never merges. Moving from lanes: `fleet pr-loop migrate`, then `--apply`.
   Each sweep pass also prints one line to the `fleet watch run` output (and the watch log), so a restarted loop shows
   its first sweep without reading state files (issue #261):
   `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`, plus

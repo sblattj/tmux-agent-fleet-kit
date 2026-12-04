@@ -266,6 +266,8 @@ def sweep_lines(ps):
     out = ["pr-sweep %s hosts=%d prs=%d pending=%d sent=%d tickets=%d errors=%d file=%s"
            % (ps["at"], ps.get("hosts", 0), ps["prs"], ps["pending"], ps["sent"], ps["tickets"], ps["errors"],
               ps["file"])]
+    if ps.get("babysit"):  # issue #355: PRs WATCH babysits itself (sent= counts the PR-SWEEP ones only)
+        out[0] = out[0].replace(" tickets=", " babysit=%d tickets=" % ps["babysit"], 1)
     if ps.get("owned"):  # issue #277: PRs a live lane opened, left out of pending (kept off the fixed line above)
         out[0] = out[0].replace(" sent=", " owned=%d sent=" % ps["owned"], 1)
     for h in ps.get("failedHosts") or []:
@@ -275,6 +277,11 @@ def sweep_lines(ps):
         out.append("pr-sweep host %s backing off until %s (%s)" % (b["host"], b["untilHM"], b.get("reason")
                                                                      or "secondary-rate-limit"))
     return out
+
+
+def babysits(ps):
+    """Issue #355: prSweep.watchBabysits, default on. Only an explicit false brings back one lane per PR."""
+    return not (isinstance(ps, dict) and ps.get("watchBabysits") is False)
 
 
 def _failed_hosts(errors):
@@ -960,9 +967,20 @@ class Engine:
             if sent.get(ev["key"]) != fp:
                 fresh.append(ev)
         desk = mesh.desk_name()
-        if fresh:
-            keys = " ".join("%s(as=%s,host=%s)" % (ev["key"], ev["as"], ev.get("host") or "github") for ev in fresh)
-            _send(desk, "PR-SWEEP %d pending: %s file=%s" % (len(fresh), keys, r["file"]))
+        # Issue #355: with prSweep.watchBabysits on (the default), WATCH moves the cheap PRs along itself: they go to
+        # its own inbox as one PR-BABYSIT line; only heavy PRs (code work) and PRs a worker lane already holds go to
+        # DECIDE as PR-SWEEP, with a snapshot file of just those, so ROUTE's `fleet pr-loop sweep` starts lanes only
+        # for them. Off: every pending PR in one PR-SWEEP line, one lane per PR, as before.
+        cheap, lanes = (prl.split_pending(fresh) if babysits(ps) else ([], fresh))
+
+        def keys_of(evs):
+            return " ".join("%s(as=%s,host=%s)" % (ev["key"], ev["as"], ev.get("host") or "github") for ev in evs)
+        if lanes:
+            f = r["file"] if not cheap else prl.write_subset(r["file"], [ev["key"] for ev in lanes], "lanes")
+            _send(desk, "PR-SWEEP %d pending: %s file=%s" % (len(lanes), keys_of(lanes), f))
+        if cheap:
+            _send(WATCH_NAME, "PR-BABYSIT %d pending: %s file=%s -> run `fleet pr-loop babysit %s`" % (
+                len(cheap), keys_of(cheap), r["file"], r["file"]))
         new_t = [t for t in r["tickets"] if t["ref"] not in tickets]
         if new_t:
             hosts = _load("fleet_pr_hosts")
@@ -1001,7 +1019,8 @@ class Engine:
         st.update({"nextAt": iso(now + datetime.timedelta(minutes=every)), "lastAt": iso(now), "file": r["file"],
                    "sent": live, "tickets": dict(tickets, **{t["ref"]: iso(now) for t in new_t}), "errors": errs})
         _write_json(path, st)
-        result["prSweep"] = {"prs": len(r["evals"]), "pending": len(r["pending"]), "sent": len(fresh),
+        result["prSweep"] = {"prs": len(r["evals"]), "pending": len(r["pending"]), "sent": len(fresh) - len(cheap),
+                             "babysit": len(cheap),
                              "owned": len(r.get("owned") or []),
                              "tickets": len(new_t), "errors": len(r["errors"]), "file": r["file"], "at": iso(now),
                              "hosts": sum(1 for h in ps.get("hosts") or [] if isinstance(h, dict)),
