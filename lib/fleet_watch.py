@@ -1323,7 +1323,8 @@ def cmd_check(a):
         elif not any(note == e for e in errs):
             print("FAIL %s: %s" % (where, note))
     bad = bool(errs) or any(not ok for _, ok, _ in rows)
-    for w in sweep_warnings(cfg):
+    ps = cfg.get("prSweep") if isinstance(cfg, dict) else None
+    for w in sweep_warnings(cfg) + C.pr_sweep_warnings(ps):  # #354: a sweep with no repo list babysits nothing
         print("WARN %s" % w)
     if getattr(a, "live", False):
         for s in calls:

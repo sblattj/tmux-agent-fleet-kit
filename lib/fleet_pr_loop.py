@@ -762,15 +762,20 @@ def write_subset(src, keys, suffix):
     return out
 
 
-def babysit(snaps, regex=None):
+def babysit(snaps, regex=None, cfg=None):
     """WATCH's pass over snapshots: one (verb, key, detail) per PR. WORK claims the loop for WATCH (lane DESK) and
     names the next action; SKIP: WATCH saw this PR unchanged at its last update and every call it recorded is still
-    open; HEAVY: code work, the sweep's PR-SWEEP line takes it to a lane; LANE: a worker lane holds it; OWNED: a live
-    lane opened it (#277); QUIET: nothing waits on us."""
+    open, or its repo is off prSweep.repos (#354; CFG, else the box's watch.json); HEAVY: code work, the sweep's
+    PR-SWEEP line takes it to a lane; LANE: a worker lane holds it; OWNED: a live lane opened it (#277); QUIET:
+    nothing waits on us."""
     res = []
+    cfg = cfg if cfg is not None else (_repos().sweep_block(state_dir()) or {})
     for s in snaps:
         ev = evaluate(with_acks(s), None, regex)
         key = ev["key"]
+        if not _repos().is_allowed(cfg, key):
+            res.append(("SKIP", key, "off-list repo=%s (not on prSweep.repos)" % _repos().repo_of(key), ev))
+            continue
         cur = _read()["loops"].get(key)
         if ev["as"] is None:
             res.append(("QUIET", key, "as=none state=%s" % ev["state"], ev))

@@ -300,8 +300,13 @@ class TestCheck(StateCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("WARN prSweep missing while WATCH is on", r.stdout)
         self.assertIn("fleet watch check: ok", r.stdout)
-        # control: with the block present, no warning
+        # #354: a block with no repo list warns that it babysits nothing (rc still 0)
         self.write_cfg(replay_cfg(prSweep={"everyMin": 15, "hosts": [{"kind": "github"}]}))
+        r = fleet(self.state, "check")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("WARN prSweep.repos is missing or empty", r.stdout)
+        # control: with the block and a repo list present, no warning
+        self.write_cfg(replay_cfg(prSweep={"everyMin": 15, "hosts": [{"kind": "github"}], "repos": ["acme/widget"]}))
         r = fleet(self.state, "check")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertNotIn("WARN prSweep", r.stdout)

@@ -7,6 +7,7 @@ Run: python3 test/test_watch_babysits.py
 import copy
 import json
 import os
+import subprocess
 import sys
 import unittest
 
@@ -151,6 +152,33 @@ class TestHandOffAndGuards(BabysitCase):
         nw["pr"].update(author=T.ME, reviewers=["dev-example"], reviewState="changes-requested", key="acme/widget#14")
         needs = P.evaluate(nw)
         self.assertEqual(P.split_pending([cheap, heavy, needs], loops={}), ([cheap], [heavy, needs]))
+
+
+class TestBabysitAllowlist(BabysitCase):
+    """#354 holds for WATCH's own pass too: a PR off prSweep.repos is never claimed."""
+
+    def test_off_list_pr_is_skipped_and_not_claimed(self):
+        snap = cheap_snap()
+        snap["pr"]["key"] = "acme/elsewhere#12"
+        res = P.babysit([snap])
+        self.assertEqual([(v, k) for v, k, _, _ in res], [("SKIP", "acme/elsewhere#12")])
+        self.assertIn("off-list", res[0][2])
+        self.assertNotIn("acme/elsewhere#12", P.load_registry()["loops"])
+
+    def test_empty_list_skips_everything(self):
+        res = P.babysit([cheap_snap()], cfg={"hosts": [{"kind": "github"}], "repos": []})
+        self.assertEqual(res[0][0], "SKIP")
+        self.assertNotIn(KEY, P.load_registry()["loops"])
+
+    def test_control_listed_pr_is_worked(self):
+        self.assertEqual(P.babysit([cheap_snap()])[0][0], "WORK")
+
+    def test_watch_check_warns_on_a_missing_list(self):
+        self.write("watch.json", {"prSweep": {"hosts": [{"kind": "github"}]}})
+        env = dict(os.environ, FLEET_STATE=self.state)
+        r = subprocess.run([os.path.join(T.ROOT, "bin", "fleet"), "watch", "check"], env=env, capture_output=True,
+                           text=True, timeout=60)
+        self.assertRegex(r.stdout, r"(?m)^WARN prSweep\.repos is missing or empty")
 
 
 class TestSweepHandsHeavyToALane(BabysitCase):
