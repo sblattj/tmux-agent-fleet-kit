@@ -830,10 +830,31 @@ def goal_open_calls(path):
     return open_calls(ids)
 
 
+def forget_swept(keys):
+    """Drop keys from the WATCH sweep's sent map ($FLEET_STATE/watch/pr-sweep.json), so its next pass hands those PRs
+    to WATCH as news even when nothing on them changed (a moved loop is otherwise never announced). Atomic; a missing or
+    bad file is left alone."""
+    path = os.path.join(state_dir(), "watch", "pr-sweep.json")
+    try:
+        with open(path) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return
+    sent = st.get("sent") if isinstance(st, dict) else None
+    if not isinstance(sent, dict) or not any(k in sent for k in keys):
+        return
+    st["sent"] = {k: v for k, v in sent.items() if k not in keys}
+    fd, tmp = tempfile.mkstemp(prefix=".pr-sweep.", dir=os.path.dirname(path))
+    with os.fdopen(fd, "w") as f:
+        json.dump(st, f, indent=2)
+    os.replace(tmp, path)
+
+
 def migrate(apply=False):
     """Existing worker loop lanes -> WATCH. Per loop not done and not WATCH's: KEEP when its lane is live or has an
     open call (the answer goes to that lane), else MOVE (registry only, with --apply). Then RETIRE <lane> once per
-    lane none of whose loops stays. Never touches tmux, the roster or a lane."""
+    lane none of whose loops stays. Never touches tmux, the roster or a lane; --apply also drops the moved keys from
+    the WATCH sweep's sent map, so its next pass hands them to WATCH."""
     loops = _read()["loops"]
     plan, keep_lanes, moved_lanes = [], set(), set()
     for k, e in sorted(loops.items()):
@@ -865,6 +886,7 @@ def migrate(apply=False):
                     e["updated"] = now_iso()
         if movers:
             edit_registry(f)
+            forget_swept(movers)
     for lane in sorted(moved_lanes - keep_lanes):
         plan.append(("RETIRE", lane, "no loop left on it: ROUTE may fleet park / fleet forget it"))
     return plan

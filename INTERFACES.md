@@ -1823,7 +1823,7 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   skipped host stay sent, so they are not news again when it comes back. Owned PRs (#277) are never in the line or its count. Run
   result: `prSweep: {prs, pending, owned, sent, tickets, errors, file, at, hosts, failedHosts: [{host, reasons,
   count}], backoff: [{host, untilHM}]}`, `"skipped"` when not due, `"failed"` when the sweep raised
-  (then `prSweepFailure: {failedAt, reason}`, reason = the exception type). WATCH never sends to ROUTE and never posts.
+  (then `prSweepFailure: {failedAt, reason}`, reason = the exception type). WATCH never sends to ROUTE, and the sweep itself never posts; a babysat PR is posted to only on the human's answer in DECIDE (#355).
 - Run output (#261): each pass that sweeps prints, in plain (non `--json`) mode and to the watch log,
   `fleet watch: pr-sweep <UTC> hosts=<n> prs=<n> pending=<n> sent=<n> tickets=<n> errors=<n> file=<snapshots>`
   (`owned=<n>` before `sent=` when a live lane owns any PR, #277)

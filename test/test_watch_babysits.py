@@ -153,6 +153,31 @@ class TestHandOffAndGuards(BabysitCase):
         self.assertEqual(P.split_pending([cheap, heavy, needs], loops={}), ([cheap], [heavy, needs]))
 
 
+class TestSweepHandsHeavyToALane(BabysitCase):
+    """ROUTE's real path: `fleet pr-loop sweep <-lanes file>` on a PR WATCH holds that turned heavy starts a lane."""
+    FAKE = os.path.join(T.ROOT, "test", "fixtures", "pr-loop", "fakefleet")
+
+    def sweep(self, snap):
+        p = self.write("lanes.jsonl", [snap], jsonl=True)
+        return self.fleet("sweep", p, FLEET_BIN=self.FAKE)
+
+    def test_watch_held_heavy_pr_gets_a_new_lane(self):
+        P.put_loop({"key": KEY, "as": "author", "lane": "WATCH", "state": "waiting-on-us", "calls": ["Q7"]})
+        self.roster(WATCH="live")
+        r = self.sweep(heavy_snap())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"(?m)^START acme/widget#12 lane=prl-widget-12 ")
+        self.assertNotRegex(r.stdout, r"(?m)^(WAKE|LIVE) ")
+        self.assertEqual(self.loop()["lane"], "prl-widget-12")
+
+    def test_control_worker_held_pr_is_woken_not_restarted(self):
+        P.put_loop({"key": KEY, "as": "author", "lane": "prl-widget-12", "state": "waiting-on-us"})
+        self.roster(**{"prl-widget-12": "parked"})
+        r = self.sweep(heavy_snap())
+        self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
+        self.assertNotRegex(r.stdout, r"(?m)^START ")
+
+
 class TestMigrate(BabysitCase):
     def setUp(self):
         super().setUp()
@@ -192,6 +217,19 @@ class TestMigrate(BabysitCase):
         self.decisions(Q13="answered")
         self.fleet("migrate", "--apply")
         self.assertEqual(P.load_registry()["loops"]["acme/widget#13"]["lane"], "WATCH")
+
+    def test_apply_forgets_the_moved_prs_in_the_sweep_state(self):
+        """A moved PR that never changes again is still handed to WATCH: --apply drops it from the sweep's sent map."""
+        sweep = self.write("watch/pr-sweep.json", {"sent": {KEY: "fp12", "acme/widget#13": "fp13"}, "file": "x"})
+        self.fleet("migrate", "--apply")
+        with open(sweep) as f:
+            self.assertEqual(json.load(f)["sent"], {"acme/widget#13": "fp13"})
+
+    def test_control_dry_run_keeps_the_sweep_state(self):
+        sweep = self.write("watch/pr-sweep.json", {"sent": {KEY: "fp12"}})
+        self.fleet("migrate")
+        with open(sweep) as f:
+            self.assertEqual(json.load(f)["sent"], {KEY: "fp12"})
 
     def test_apply_is_route_or_the_human_only(self):
         r = self.fleet("migrate", "--apply", FLEET_ROLE="watch")
