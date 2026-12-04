@@ -1833,7 +1833,7 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   `$FLEET_NAME`, else ROUTE (acks land in that lane's inbox). `peer_send` keeps its grammar: a bare NAME there is
   always a local lane.
 - **relay.json** (`$FLEET_STATE/relay.json`):
-  `{"self":{"name":"alpha","key_file":PATH},"relay":{"kind":"http","endpoint":URL,"token_file":PATH},
+  `{"self":{"name":"alpha","key_file":PATH},"relay":{"kind":"http","endpoint":URL,"token_file":PATH[,"trust_ca_file":PATH]},
   "peers":{"bravo":{"pub":"<base64 X25519 public key>","allow":["ROUTE","DECIDE"]}}}`. One relay per fleet. `allow`
   lists the local lanes that peer may reach, exactly. With no `allow` key the default is every desk
   (`fleet_roles.DESKS`, AUTH and OUTBOX included, plus `$FLEET_ROUTE` and `$FLEET_DECIDE`) plus every lane on the
@@ -1842,6 +1842,10 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   default door with a `refused` ack (#340). The key file holds this
   fleet's X25519 private key (base64 of 32 bytes); the token file holds its relay bearer token. Both: one line, a
   regular file you own, mode 0600, read by path only; never on argv, in env, in logs, in an inbox or in `fleet side ls`.
+  `relay.trust_ca_file` (optional, #356) names ONE CA certificate (PEM, exactly one certificate, else refused): a relay
+  call that fails certificate verification on the default strict context is retried on a context that trusts only
+  that CA with `VERIFY_X509_STRICT` cleared (hostname, expiry and chain still checked; redirects still refused); every
+  other check is unchanged. `--trust-ca-file PEM` on `init`, `join`, `admit` and `revoke` sets or uses it.
   `python3 lib/fleet_relay.py check` validates the config and key; `pub` prints this fleet's public key for the peer.
   Optional: `self.files_dir` (where incoming file transfers land) and per peer `"files": false` (refuse its file
   transfers; default true, a non-bool is a config error).

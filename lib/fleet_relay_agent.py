@@ -37,6 +37,7 @@ import os
 import re
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -168,15 +169,49 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+def trust_ca_context(path):
+    """The one dedicated TLS context for relay.trust_ca_file (#356): it trusts only that one CA and clears
+    VERIFY_X509_STRICT (Python 3.13+ sets it, and OpenSSL then refuses a slightly malformed root such as a
+    TLS-intercepting proxy's). Hostname, expiry and chain checks stay on; verification is never off. A file holding
+    anything but exactly one certificate is refused, so a bundle can never relax the check for many CAs."""
+    try:
+        with open(path) as f:
+            pem = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        raise AgentError("trust_ca_file %s is unreadable (%s)" % (path, type(e).__name__))
+    n = pem.count("-----BEGIN CERTIFICATE-----")
+    if n != 1:
+        raise AgentError("trust_ca_file %s must hold exactly one PEM certificate (found %d)" % (path, n))
+    try:
+        ctx = ssl.create_default_context(cafile=path)  # cafile given: no system roots are loaded
+    except (ssl.SSLError, OSError) as e:
+        raise AgentError("trust_ca_file %s is not a usable CA certificate (%s)" % (path, type(e).__name__))
+    ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def _cert_verify_failed(e):
+    return isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError)
+
+
 class HttpRelayClient:
     """send/recv/ack/roster for relay wire protocol v1. A non-200 raises fleet_relay.RelayHTTPError(status); a
     network failure raises Unreachable. The token lives in this object only."""
 
-    def __init__(self, endpoint, token, timeout=15.0, http_error=None):
+    def __init__(self, endpoint, token, timeout=15.0, http_error=None, trust_ca_file=None):
         self.base = check_endpoint(endpoint)
         self._token = token
         self.timeout = timeout
         self._http_error = http_error
+        # The default strict context first; only a certificate verification failure retries on the one trusted CA's
+        # relaxed context (#356). The one that worked is tried first next time.
+        self._openers = [_OPENER]
+        if trust_ca_file:
+            self._openers.append(urllib.request.build_opener(
+                _NoRedirect, urllib.request.HTTPSHandler(context=trust_ca_context(trust_ca_file))))
+        self._pref = 0
 
     def __repr__(self):
         return "HttpRelayClient(%s)" % safe_url(self.base)
@@ -192,11 +227,20 @@ class HttpRelayClient:
         if body is not None:
             data = json.dumps(body, separators=(",", ":")).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
+        order = self._openers[self._pref:] + self._openers[:self._pref]
         try:
-            with _OPENER.open(req, timeout=timeout or self.timeout) as r:
-                raw = r.read()
-                status = r.status
+            for i, opener in enumerate(order):
+                req = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
+                try:
+                    with opener.open(req, timeout=timeout or self.timeout) as r:
+                        raw = r.read()
+                        status = r.status
+                except urllib.error.URLError as e:
+                    if i + 1 < len(order) and not isinstance(e, urllib.error.HTTPError) and _cert_verify_failed(e):
+                        continue  # the handshake failed before any request byte went out: try the other context
+                    raise
+                self._pref = self._openers.index(opener)
+                break
         except urllib.error.HTTPError as e:
             raise self._err(e.code) from None
         except (socket.timeout, TimeoutError):
@@ -352,7 +396,7 @@ def run_main(argv):
     try:
         cfg = core.load_config()
         token = core.relay_token(cfg)
-        client = HttpRelayClient(cfg["relay"]["endpoint"], token)
+        client = HttpRelayClient(cfg["relay"]["endpoint"], token, trust_ca_file=cfg["relay"].get("trust_ca_file"))
     except (core.RelayError, AgentError) as e:
         print("FAIL %s" % e, flush=True)
         return 2
@@ -514,8 +558,24 @@ def cmd_stop(argv):
     print("OK stopped the relay agent (%s)" % r["id"])
 
 
-def _admin_client(cfg, endpoint):
-    return HttpRelayClient(endpoint or cfg["relay"]["endpoint"], "-")
+def _admin_client(cfg, endpoint, trust_ca_file=None):
+    return HttpRelayClient(endpoint or cfg["relay"]["endpoint"], "-",
+                           trust_ca_file=trust_ca_file or cfg["relay"].get("trust_ca_file"))
+
+
+def _trust_arg(ap):
+    ap.add_argument("--trust-ca-file", metavar="PEM",
+                    help="one CA certificate (PEM) to trust with the strict X.509 check relaxed for it only, e.g. a "
+                         "TLS-intercepting proxy's root; saved as relay.trust_ca_file (#356)")
+
+
+def _checked_trust(path):
+    """--trust-ca-file as an absolute path, checked (exactly one usable CA) before anything is written."""
+    if not path:
+        return None
+    path = os.path.abspath(os.path.expanduser(path))
+    trust_ca_context(path)
+    return path
 
 
 def self_pub(cfg):
@@ -539,14 +599,16 @@ def cmd_init(argv):
     ap = argparse.ArgumentParser(prog="fleet relay init")
     ap.add_argument("--name", required=True, help="this fleet's name ([a-z0-9][a-z0-9-]{0,31})")
     ap.add_argument("--endpoint", required=True, help="relay URL (https; http only on loopback)")
+    _trust_arg(ap)
     a = ap.parse_args(argv)
     if not core.FLEET_NAME.match(a.name):
         raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.name)
     check_endpoint(a.endpoint)
+    trust = _checked_trust(a.trust_ca_file)
     cfg_path = core.config_path()
     if os.path.exists(cfg_path):
         raise AgentError("%s already exists; edit it by hand (or move it away first)" % cfg_path)
-    pub, digest = _init_files(a.name, a.endpoint)
+    pub, digest = _init_files(a.name, a.endpoint, trust)
     print("OK relay.json written: %s" % cfg_path)
     print("name=%s" % a.name)
     print("pub=%s" % pub)
@@ -557,7 +619,7 @@ def cmd_init(argv):
     return 0
 
 
-def _init_files(name, endpoint):
+def _init_files(name, endpoint, trust_ca_file=None):
     """Key and token files plus a relay.json with no peers; returns (pub, token sha256)."""
     import secrets as _secrets
     core = _core()
@@ -575,6 +637,8 @@ def _init_files(name, endpoint):
     _new_secret_file(token_file, token)
     cfg = {"self": {"name": name, "key_file": key_file},
            "relay": {"kind": "http", "endpoint": endpoint, "token_file": token_file}, "peers": {}}
+    if trust_ca_file:
+        cfg["relay"]["trust_ca_file"] = trust_ca_file
     _write_atomic(cfg_path, json.dumps(cfg, indent=2) + "\n")
     return pub, hashlib.sha256(token.encode()).hexdigest()
 
@@ -587,7 +651,9 @@ def cmd_admit(argv):
     ap.add_argument("--token-file", help="its relay token file (default: this fleet's); only its SHA-256 is sent")
     ap.add_argument("--token-sha256", help="the SHA-256 (hex) of its token, as `fleet relay init` printed it")
     ap.add_argument("--endpoint", help="relay URL (default: relay.json's)")
+    _trust_arg(ap)
     a = ap.parse_args(argv)
+    trust = _checked_trust(a.trust_ca_file)
     core = _core()
     try:
         cfg = core.load_config()
@@ -619,7 +685,7 @@ def cmd_admit(argv):
     except ValueError:
         raise AgentError("--pub must be base64 of 32 bytes")
     try:
-        _admin_client(cfg, a.endpoint).admin_admit(admin, name, pub, digest)
+        _admin_client(cfg, a.endpoint, trust).admin_admit(admin, name, pub, digest)
     except core.RelayHTTPError as e:
         raise AgentError("relay refused the admit (HTTP %s)" % getattr(e, "status", "?"))
     except Unreachable as e:
@@ -632,12 +698,14 @@ def cmd_revoke(argv):
     ap.add_argument("name")
     ap.add_argument("--admin-token-file", required=True)
     ap.add_argument("--endpoint")
+    _trust_arg(ap)
     a = ap.parse_args(argv)
+    trust = _checked_trust(a.trust_ca_file)
     core = _core()
     cfg = {"relay": {"endpoint": a.endpoint}} if a.endpoint else core.load_config()
     admin = read_secret_file(a.admin_token_file, "admin token")
     try:
-        _admin_client(cfg, a.endpoint).admin_revoke(admin, a.name)
+        _admin_client(cfg, a.endpoint, trust).admin_revoke(admin, a.name)
     except core.RelayHTTPError as e:
         raise AgentError("relay refused the revoke (HTTP %s)" % getattr(e, "status", "?"))
     except Unreachable as e:
@@ -787,10 +855,12 @@ def cmd_join(argv):
                     help="also check the Cloudflare sign-ins (for whoever deploys or runs the relay); a missing one "
                          "is handed to AUTH, never logged in here")
     ap.add_argument("--start", action="store_true", help="start the relay agent once admitted")
+    _trust_arg(ap)
     a = ap.parse_args(argv)
     if not core.FLEET_NAME.match(a.name):
         raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.name)
     endpoint = check_endpoint(a.endpoint)
+    trust = _checked_trust(a.trust_ca_file)
     peers = dict(_parse_peer(p) for p in a.peer)
     results = []
 
@@ -811,9 +881,18 @@ def cmd_join(argv):
         digest = hashlib.sha256(core.relay_token(cfg).encode()).hexdigest()
         _step(results, "init", "ok", "reusing %s (fleet %s)" % (cfg_path, a.name))
     else:
-        pub, digest = _init_files(a.name, endpoint)
+        pub, digest = _init_files(a.name, endpoint, trust)
         _step(results, "init", "done", "wrote %s, key and token (0600) under %s" % (cfg_path, core.relay_dir("secrets")))
 
+    if trust:
+        with open(cfg_path) as f:
+            doc = json.load(f)
+        if not isinstance(doc.get("relay"), dict):
+            doc["relay"] = {}
+        if doc["relay"].get("trust_ca_file") != trust:
+            doc["relay"]["trust_ca_file"] = trust
+            _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
+            _step(results, "trust", "done", "relay.trust_ca_file set (strict X.509 relaxed for that one CA only)")
     if peers:
         with open(cfg_path) as f:
             doc = json.load(f)
@@ -830,7 +909,7 @@ def cmd_join(argv):
     if a.admin_token_file:
         cmd_admit(["--admin-token-file", a.admin_token_file])
         _step(results, "admit", "done", "admitted %s" % a.name)
-    client = HttpRelayClient(endpoint, core.relay_token(cfg))
+    client = HttpRelayClient(endpoint, core.relay_token(cfg), trust_ca_file=cfg["relay"].get("trust_ca_file"))
     try:
         listed = [f.get("name") for f in (client.roster() or {}).get("fleets", [])]
         admitted = a.name in listed
@@ -872,9 +951,9 @@ def cmd_join(argv):
 COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
             "admit": cmd_admit, "revoke": cmd_revoke}
 USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
-         "[--no-tools] [--start] | init --name N --endpoint URL | start [--wait S] [--bound 12h] | ls | status | stop | "
-         "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] | "
-         "revoke NAME --admin-token-file F | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
+         "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | ls | status | stop | "
+         "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
+         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
          "  send-file [LANE@]FLEET PATH... [--from LANE] [--wait S] | pub | check\n")
 
 

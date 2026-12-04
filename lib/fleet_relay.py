@@ -220,11 +220,15 @@ def load_config(path=None):
             raise RelayError("relay.json peers.%s.files must be true or false" % fleet)
         peers[fleet] = {"pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": allow,
                         "files": files}
+    trust = relay.get("trust_ca_file")
+    if trust is not None and (not isinstance(trust, str) or not trust):
+        raise RelayError("relay.json relay.trust_ca_file must be a CA certificate file path")
     files_dir = me.get("files_dir")
     if files_dir is not None and (not isinstance(files_dir, str) or not files_dir):
         raise RelayError("relay.json self.files_dir must be a directory path")
     return {"self": {"name": name, "key_file": me["key_file"], "files_dir": files_dir},
-            "relay": {"kind": relay["kind"], "endpoint": relay.get("endpoint"), "token_file": relay.get("token_file")},
+            "relay": {"kind": relay["kind"], "endpoint": relay.get("endpoint"), "token_file": relay.get("token_file"),
+                      "trust_ca_file": trust},
             "peers": peers}
 
 

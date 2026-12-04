@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `relay.trust_ca_file` in relay.json, and `--trust-ca-file PEM` on `fleet relay init`, `join`, `admit` and `revoke`, trust one CA the human picks with the strict X.509 check relaxed for that CA only (#356). Behind a TLS-intercepting proxy on Python 3.13+, every relay HTTPS call failed with `certificate verify failed: CA cert does not include key usage extension`: 3.13 sets `VERIFY_X509_STRICT` on the default context and OpenSSL refuses the proxy's slightly malformed root. Each relay call still goes first through the default strict context; only a certificate verification failure retries it on a dedicated context that trusts only that one CA, with `VERIFY_X509_STRICT` cleared and hostname, expiry and chain checks on. The one that worked is tried first next time, so one relay.json works on and off the proxy. A file holding anything but exactly one PEM certificate is refused before anything is written, so a bundle can never relax the check for many CAs. It covers every relay HTTPS path, all through `HttpRelayClient`: the agent's send, recv and ack (which also carry `send-file`), join's registered probe, admit and revoke. Redirects stay refused on the relaxed path. New `test/test_relay_trust_ca.py` (certs made per run with the `openssl` CLI, the trust store replaced with `SSL_CERT_FILE`, through `fleet relay join`): on the old code the control (a well-formed CA) passes and the keyUsage-less CA fails for strictness; 8 of 10 cases fail (no flag); after the fix all 10 pass. The malformed CA still fails without the option, and with it a cert from an unrelated CA, a hostname mismatch and a redirect still fail.
+
 ## v0.68.3 (2026-12-04)
 
 ### Fixed

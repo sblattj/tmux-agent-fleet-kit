@@ -783,6 +783,8 @@ fleet relay join --name alpha --endpoint https://relay.example.net \
   --peer bravo=<bravo's public key>:ROUTE,DECIDE --start
 ```
 
+Behind a TLS-intercepting proxy on Python 3.13 or newer, the relay's HTTPS can fail with `certificate verify failed: CA cert does not include key usage extension`: 3.13 checks certificates strictly by default and the proxy's root CA is slightly malformed. Add `--trust-ca-file <proxy root CA.pem>` (one certificate) to `join` or `init`; it is saved as `relay.trust_ca_file` in relay.json. Every relay call still tries the normal strict check first, and only a certificate failure retries on a context that trusts that one CA with the strict check relaxed; the hostname, expiry and chain are still checked, and a cert from any other CA still fails (#356).
+
 It prints one `STEP` line per step and is safe to run again with the same flags:
 
 1. **tools**: checks for `cloudflared` and `wrangler` and installs a missing one (`brew install cloudflared`, `bun add -g wrangler@<pinned>`, or `npm install -g`). A fleet that only joins doesn't need them; the relay's owner does. `--no-tools` skips this.
@@ -989,6 +991,7 @@ python3 -m unittest test/test_feed.py   # fleet feed: whosaid and ?from=N server
 python3 -m unittest test/test_relay_door.py  # default door ROUTE for a bare peer, NAME@FLEET to a roster lane, live default allowlist, explicit allow narrows
 python3 -m unittest test/test_relay.py  # NAME@FLEET over an in-process fake relay: delivery, reopen, exactly once, order, refusals, no secret leaks, no socket
 python3 -m unittest test/test_relay_file.py  # send-file over the fake relay with its 64 KiB cap: 1 MiB, lost chunk / manifest, resend bound, refusals, never partial
+python3 -m unittest test/test_relay_trust_ca.py  # relay.trust_ca_file (#356): a keyUsage-less CA fails strict on 3.13+, passes with --trust-ca-file; an unrelated CA, a hostname mismatch and a redirect still fail; a two-cert file is refused
 python3 -m unittest test/test_relay_agent.py  # two fleets through real relay agents and the stdlib relay on loopback: held while down, restart, revoke, init, no leaks, a 1 MiB send-file and one with a chunk lost on the wire (FLEET_RELAY_TEST_CF_DIR=<dir with node_modules> reruns them on the Cloudflare relay under wrangler dev --local)
 bash test/test_listen.sh      # LISTEN UI in a real tmux pane on a private socket: layout, live filter, page, quit
 python3 -m unittest test/test_mesh.py   # fleet-mesh delivery, reopen, decisions log
