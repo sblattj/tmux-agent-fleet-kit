@@ -39,6 +39,8 @@ FLEET = os.path.join(ROOT, "bin", "fleet")
 SERVER = os.path.join(LIB, "fleet_relay_server.py")
 AGENT = os.path.join(LIB, "fleet_relay_agent.py")
 sys.path.insert(0, LIB)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bounded_case import BoundedCase  # noqa: E402  per-test bound + TIME line (#366)
 # Optional second backend: a checkout of deploy/relay/cloudflare with node_modules installed (npm ci). When set, the
 # same cases also run against the Cloudflare Worker + Durable Object under `wrangler dev --local` (no account used).
 CF_DIR = os.environ.get("FLEET_RELAY_TEST_CF_DIR", "")
@@ -67,6 +69,17 @@ def _secret(path, value):
     os.chmod(path, 0o600)
 
 
+SLOW_SECS = 3.0
+
+
+def _slow(what, t0):
+    """One SLOW line on stderr for a step over SLOW_SECS, so the file's log shows which wait ate the time (#366)."""
+    secs = time.monotonic() - t0
+    if secs > SLOW_SECS:
+        sys.stderr.write("SLOW %.1fs %s\n" % (secs, what))
+        sys.stderr.flush()
+
+
 def _lines(path):
     try:
         with open(path) as f:
@@ -83,6 +96,7 @@ class Relay:
         self.admin_file = os.path.join(root, "admin.tok")
         self.admin = "admin-" + os.urandom(16).hex()
         _secret(self.admin_file, self.admin)
+        t0 = time.monotonic()
         self.p = subprocess.Popen([sys.executable, SERVER, "--data", self.data, "--port", "0",
                                    "--admin-token-file", self.admin_file],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
@@ -103,6 +117,7 @@ class Relay:
             self.stop()
             raise RuntimeError("relay server did not start: %s" % err)
         self.url = "http://127.0.0.1:%d" % self.port
+        _slow("relay server start", t0)
 
     def admit(self, fleet):
         """Admit a fleet over the server's admin API directly (no kit code), so a run without the agent still sets up."""
@@ -241,8 +256,10 @@ class Fleet:
             json.dump(cfg, f, indent=1)
 
     def fleet(self, *args, check=True):
+        t0 = time.monotonic()
         p = subprocess.run([FLEET] + list(args), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            stdin=subprocess.DEVNULL, universal_newlines=True, timeout=120)
+        _slow("fleet[%s] %s" % (self.name, " ".join(args[:2])), t0)
         if check and p.returncode != 0:
             raise AssertionError("fleet %s -> %d\n%s%s" % (" ".join(args), p.returncode, p.stdout, p.stderr))
         return p
@@ -313,7 +330,7 @@ class Fleet:
         return size > 0 and off >= size
 
 
-class RelayAgentBase(unittest.TestCase):
+class RelayAgentBase(BoundedCase):
     RELAY = Relay
 
     def setUp(self):
@@ -538,7 +555,10 @@ class TestRelayAgent(RelayAgentBase):
         self.assertIn("STEP registered ok", p.stdout)
         self.assertIn("OK joined c on", p.stdout)
         self.assertIn("c", self.relay.roster(self.a.token))
+        t0 = time.monotonic()
         self.assertTrue(wait_for(lambda: c.status() == "ok", 30), c.log())
+        # #366: ok as soon as the relay answered once, not after the first 25s long-poll (join --start's default wait)
+        self.assertLess(time.monotonic() - t0, 10, "status ok took the whole first long-poll:\n%s" % c.log())
 
     def test_join_refuses_a_relay_json_for_another_fleet(self):
         p = self.a.fleet("relay", "join", "--name", "zz", "--endpoint", self.relay.url, "--no-tools", check=False)
@@ -932,7 +952,7 @@ class _Redirector(http.server.BaseHTTPRequestHandler):
     do_POST = do_GET
 
 
-class TestHttpClient(unittest.TestCase):
+class TestHttpClient(BoundedCase):
     def setUp(self):
         import fleet_relay_agent as A
         self.A = A
