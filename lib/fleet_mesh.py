@@ -590,6 +590,58 @@ def account_dialog(screen):
     return True
 
 
+# issue #370: Claude's tool approval dialog (Claude Code 2.1.337): a `Do you want to proceed?` row, numbered option
+# rows (`❯ 1. Yes`, `2. No`, sometimes a `Yes, and ...` row) and an `Esc to cancel` footer, in the input box's
+# place. Bypass mode still shows it for a Bash command Claude can't parse, or a dangerous rm, once any settings scope
+# turns the CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS waiver off; an explicit ask rule shows it too. It
+# auto-blocks after two minutes (a `will automatically block this request in M:SS` row) unless
+# CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT=1 reached the process, and then it waits forever. Matched on its structure,
+# never on the reason text: a lane's transcript quotes that text whenever a hook or a denial repeats it.
+APPROVAL_DIALOG_WHY = "Claude's Yes/No approval dialog"
+APPROVAL_DIALOG_HINT = ("never answer Yes for a lane; fleet approval-decline NAME sends Escape (No), which interrupts "
+                        "the turn, and nudges the lane to go on with a rewrite")
+DECLINE_NUDGE = ("APPROVAL-DECLINED: your last tool call stopped on Claude's Yes/No approval dialog (%s) and was declined "
+                 "with Escape, so your turn was interrupted. Rewrite the command without the shape that raised it (no zsh "
+                 "parameter flags like ${(f)X}, no rm on $(...) or backticks, guard every variable in a recursive rm "
+                 "with ${VAR:?}) and carry on with your goal (issue #370).")
+_APPROVAL_TITLE = "Do you want to proceed?"
+_APPROVAL_COUNTDOWN = re.compile(r"will automatically block this request in \d+:\d\d")
+_APPROVAL_OPTION = re.compile(r"^(?:\d+\.\s+)?(?:Yes|No)\b")
+
+
+def approval_dialog(screen):
+    """Issue #370: {"reason": str, "countdown": bool} when a captured screen ends in Claude's approval dialog, else
+    None. Whole rows only; a `Do you want to proceed?` row, a Yes and a No option row and the `Esc to cancel` footer
+    below it, and no input box row below the title (a quoted copy of the dialog in the transcript sits above one)."""
+    lines = screen.split("\n") if isinstance(screen, str) else list(screen)
+    rows = _dialog_rows(lines)
+    top = max((i for i, r in enumerate(rows) if r == _APPROVAL_TITLE), default=None)
+    if top is None:
+        return None
+    below = rows[top + 1:]
+    if "Yes" not in below or "No" not in below or not any(r.startswith("Esc to cancel") for r in below):
+        return None
+    for ln in lines[top + 1:]:
+        t = _plain(screen_cells(ln)).strip().lstrip("\u2502").strip()
+        if t[:1] in PROMPT_GLYPHS and not _APPROVAL_OPTION.match(t[1:].strip()):
+            return None  # an input box's prompt row: the dialog is not on screen, only quoted
+    reason, countdown = "", False
+    for r in reversed(rows[:top]):
+        if _APPROVAL_COUNTDOWN.search(r):
+            countdown = True
+            continue
+        if not r.strip() or _is_rule(r) or set(r.strip()) <= set("\u254c\u2500"):
+            if reason:
+                break
+            continue
+        if r.startswith("\u26a0"):
+            continue
+        reason = r.strip() + (" " + reason if reason else "")
+        if len(reason) > 300:
+            break
+    return {"reason": reason[:300], "countdown": countdown}
+
+
 def _install_dialog(lines):
     rows = set(_dialog_rows(lines))
     for marks, why in CLAUDE_INSTALL_DIALOGS:
@@ -597,6 +649,8 @@ def _install_dialog(lines):
             return why
     if account_dialog(lines):
         return "%s (%s)" % (ACCOUNT_DIALOG_WHY, ACCOUNT_DIALOG_HINT)
+    if approval_dialog(lines):
+        return "%s (%s)" % (APPROVAL_DIALOG_WHY, APPROVAL_DIALOG_HINT)
     return None
 
 
@@ -2106,6 +2160,103 @@ def _rearm_alert(to, why, alert=True, tail=None):
         deliver("goal-rearm", orch_name(), "GOAL-REARM FAILED %s: %s. %s" % (to, why, tail))
     except Exception as e:  # the alert must never raise out of the detached process
         log("goal-rearm %s: alert to %s failed: %s" % (to, orch_name(), e))
+
+
+def _approval_path(name):
+    return os.path.join(state_dir(), "approval-dialog", "%s.json" % name)
+
+
+def approval_tick_lines(now=None, alert=True):
+    """Issue #370 (fleet tick): a `WARN approval dialog NAME ...` line per live lane whose pane shows Claude's approval
+    dialog. One episode per lane ($FLEET_STATE/approval-dialog/NAME.json, dropped once the dialog is gone): ROUTE gets
+    one APPROVAL-DIALOG line per episode, once a dialog with no countdown (it waits forever) has been seen for
+    FLEET_APPROVAL_DIALOG_MIN seconds (30), or a dialog with a countdown is still there past its two minutes (180).
+    Read-only toward the pane: it never sends a key."""
+    now = time.time() if now is None else now
+    wait_forever = _env_float("FLEET_APPROVAL_DIALOG_MIN", 30)
+    out = []
+    for name, e in sorted(load_roster().items()):
+        if not isinstance(e, dict) or e.get("status", "live") != "live" or not e.get("pane"):
+            continue
+        path = _approval_path(name)
+        got = _read_screen(e["pane"])
+        d = approval_dialog(got[0]) if got and got[0] else None
+        if not d:
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            continue
+        try:
+            with open(path) as f:
+                ep = json.load(f)
+        except (OSError, ValueError):
+            ep = None
+        if not isinstance(ep, dict) or ep.get("reason") != d["reason"] or ep.get("pane") != e["pane"]:
+            ep = {"first": now, "reason": d["reason"], "pane": e["pane"], "alerted": False}
+        ep["countdown"] = d["countdown"]
+        seen = int(now - ep["first"])
+        tail = ("auto-blocks within 2 min" if d["countdown"] else
+                "NO countdown, it waits forever (CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT reached the lane)")
+        line = ("WARN approval dialog %s (pane %s, seen %ds): %s; %s. Never answer Yes: fleet approval-decline %s "
+                "sends Escape" % (name, e["pane"], seen, d["reason"][:160] or "no reason row", tail, name))
+        out.append(line)
+        if alert and not ep["alerted"] and seen >= (180 if d["countdown"] else wait_forever):
+            route = live_name(os.environ.get("FLEET_ROUTE", "ROUTE"))
+            if route != name:
+                try:
+                    deliver("fleet", route, "APPROVAL-DIALOG " + line[len("WARN approval dialog "):] +
+                            ". The lane is stuck until it is declined; approval-decline also nudges it to go on with a rewrite (issue #370).")
+                    ep["alerted"] = True
+                    log("approval-dialog %s -> %s: %s" % (name, route, d["reason"][:80]))
+                except Exception as ex:  # bookkeeping: never breaks the tick
+                    log("approval-dialog %s: alert failed: %s" % (name, ex))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _atomic_write(path, json.dumps(ep) + "\n")
+    return out
+
+
+def approval_decline(name, settle=None):
+    """Issue #370: decline the approval dialog on a lane's pane with Escape (never Enter: the cursor rests on Yes).
+    Re-reads the pane under the pane lock right before the key, so it never presses into anything else.
+    Returns (rc, text)."""
+    _check_name(name)
+    e = load_roster().get(name) or {}
+    pane = e.get("pane")
+    if not pane or e.get("status", "live") != "live":
+        return 1, "FAIL %s has no live pane" % name
+    settle = _env_float("FLEET_APPROVAL_DECLINE_SETTLE", 5.0) if settle is None else settle
+    with _PaneLock(pane) as locked:
+        if not locked:
+            return 1, "FAIL another wake is typing into %s" % pane
+        got = _read_screen(pane)
+        d = approval_dialog(got[0]) if got and got[0] else None
+        if not d:
+            return 1, "SKIP %s: no approval dialog on pane %s" % (name, pane)
+        if _tmux_out("send-keys", "-t", pane, "Escape") is None:
+            return 1, "FAIL send-keys Escape to %s" % pane
+        log("approval-decline %s (pane %s): Escape; %s" % (name, pane, d["reason"][:80]))
+        end, cleared = time.time() + settle, False
+        while time.time() < end:
+            got = _read_screen(pane)
+            if got and got[0] and not approval_dialog(got[0]):
+                cleared = True
+                break
+            time.sleep(0.2)
+    if not cleared:
+        return 1, "FAIL the approval dialog is still on %s after Escape (%ss)" % (pane, settle)
+    try:
+        os.remove(_approval_path(name))
+    except OSError:
+        pass
+    # Escape interrupts the turn ("Interrupted · What should Claude do instead?") and the lane sits idle: nudge it on,
+    # after the pane lock is released (the wake takes it).
+    try:
+        deliver("fleet", name, DECLINE_NUDGE % d["reason"][:200])
+    except Exception as ex:  # the decline itself worked
+        return 0, "OK declined the approval dialog on %s (pane %s); the nudge failed: %s" % (name, pane, ex)
+    return 0, "OK declined the approval dialog on %s (pane %s) and nudged it to go on with a rewrite" % (name, pane)
 
 
 def _account_dialog_on(pane):
@@ -3926,6 +4077,14 @@ def main(argv):
     if cmd == "unread-watch" and len(argv) == 3:  # issue #119: detached alarm (spawn_unread_watch)
         print(unread_watch(argv[2]))
         return 0
+    if cmd == "approval-tick":  # issue #370 (fleet tick): a WARN line per lane on Claude's approval dialog
+        for ln in approval_tick_lines():
+            print(ln)
+        return 0
+    if cmd == "approval-decline" and len(argv) == 3:  # issue #370: Escape only, never Yes
+        code, text = approval_decline(argv[2])
+        print(text)
+        return code
     if cmd == "unread-tick":  # issue #119 (fleet tick): a WARN unread line per no-type lane over the limit, ROUTE told once
         for name, e in sorted(load_roster().items()):
             if isinstance(e, dict) and no_type(e) and e.get("status") not in ("parked", "done"):
@@ -3985,7 +4144,7 @@ def main(argv):
         print(json.dumps(load_roster(), indent=2, sort_keys=True))
         return 0
     sys.stderr.write("usage: fleet_mesh.py serve | send <from> <to> <text> | inbox <name> | roster | mesh | mirror"
-                     " | wake-later <to> | rewake [<name>] | unread-watch <to> | unread-tick | pane-state <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version"
+                     " | wake-later <to> | rewake [<name>] | unread-watch <to> | unread-tick | approval-tick | approval-decline <name> | pane-state <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version"
                      " | decision get|mark|append\n")
     return 2
 

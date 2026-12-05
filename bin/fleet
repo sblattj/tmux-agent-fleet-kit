@@ -18,6 +18,8 @@
 #   fleet stop <name> [--keep-sides]                    kill that lane's pane; its running side runs are killed first
 #                                                       (or kept as status=orphan with --keep-sides)
 #   fleet send <to> <text>                              message a lane (reopens it if parked), sender is $FLEET_NAME
+#   fleet approval-decline <name>                       decline Claude's Yes/No approval dialog on a lane's pane with
+#                                                       Escape (never Yes); fleet tick lists lanes stuck on one (#370)
 #   fleet goal-rearm <name> [--turns N]                 type a Claude goal lane's /goal back from its roster goalFile,
 #                                 fresh from fleet-goal condition (issue #259; ROUTE or the human). Never types over text.
 #                                 Prints a start line, waits up to 90s for idle, ends with OK/SKIP/FAIL; exit 0 only on OK (#322).
@@ -217,7 +219,10 @@ set -euo pipefail
 
 SKIPVAR=CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS
 COST_TAG_SED='s/(^|,)fleet\.cost_tag=[^,]*//g; s/^,//'  # issue #143: drop fleet.cost_tag=... from an OTEL list
-STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH"
+STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT"
+# issue #370: CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT (read from the process env only) removes the two-minute
+# auto-block of the dangerous-rm / parse approval dialog, so an unattended lane would wait on it forever. Lanes
+# drop it even when the human exports it for their own sessions: the dialog then blocks itself and the lane goes on.
 
 SESSION=${FLEET_TMUX_SESSION:-fleet}
 SOCKET=${FLEET_TMUX_SOCKET:-}
@@ -1014,6 +1019,15 @@ cmd_launch() {
         fi
       fi
       rflags=" --settings $(printf '%q' "$rdir/$role.claude.json") --append-system-prompt-file $(printf '%q' "$rprompt")"
+      # issue #370: a deny/ask rule on Bash, Edit or Read in any scope the lane loads (a repo's Read(./.env) deny is
+      # enough) turns the $SKIPVAR waiver off, so a Bash command Claude can't parse stops on a Yes/No dialog
+      if [ "$role" != probe ]; then
+        local wb
+        if wb=$(python3 "$ROOT/lib/fleet_role_guard.py" waiver "$dir" 2>/dev/null); then :; elif [ -n "$wb" ]; then
+          printf 'warn: %s can stop on an approval dialog: the dangerous-rm waiver is off in %s (%s). A Bash command Claude cannot parse, or rm on a command'"'"'s output or an unguarded variable, waits on Yes/No (auto-blocked after 2 min); fleet tick reports a lane stuck on one\n' \
+            "$name" "$dir" "$(printf '%s\n' "$wb" | paste -sd ';' - | sed 's/;/; /g')" >&2
+        fi
+      fi
       # fleet-mesh per launch: peer_inbox is every lane's mailbox; nothing is written to the user's Claude config
       if [ "$role" = probe ]; then # built-ins cut to read tools; MCP: the mesh inbox, the fleet-probe verbs, and
         # roles.probe servers from mcp.json, each behind its tools allowlist proxy (lib/fleet_mcp_filter.py)
@@ -1071,7 +1085,8 @@ cmd_launch() {
       else printf 'warn: agy agent fleet-%s not installed (%s/config/agents/fleet-%s.md); launching without role %s context (deny rules still apply; run install/agy.sh)\n' "$role" "$AGY_HOME" "$role" "$role" >&2; fi ;;
   esac
   if [ "$resume" = 0 ]; then first=" \"\$(cat $q_txt)\""; fi
-  local deny=AskUserQuestion blocked= kept=
+  # issue #370: EnterPlanMode ends in a plan-approval dialog that no one answers in an unattended lane
+  local deny=AskUserQuestion,EnterPlanMode blocked= kept=
   if [ "$cli" = claude ] && [ "$role" = worker ]; then
     worker_block "$mode" "$text" "$keep"
     [ -z "$blocked" ] || deny="$deny,$blocked"
@@ -2087,6 +2102,8 @@ case $sub in
   send)
     [ $# -ge 2 ] || usage
     exec python3 "$ROOT/lib/fleet_mesh.py" send "${FLEET_NAME:-${FLEET_ROUTE:-ROUTE}}" "$1" "${*:2}" ;;
+  approval-decline) role_guard approval-decline; [ $# -eq 1 ] || die "usage: fleet approval-decline <name>"
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_mesh.py" approval-decline "$1" ;;  # issue #370: Escape only, never Yes
   goal-rearm) role_guard goal-rearm; { [ $# -eq 1 ] || { [ $# -eq 3 ] && [ "$2" = --turns ]; }; } || die "usage: fleet goal-rearm <name> [--turns N]"
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_mesh.py" goal-rearm "$1" --now "${@:2}" ;;  # issue #259
   listen) exec python3 "$ROOT/lib/fleet_listen.py" "$@" ;;
