@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.70.1 (2026-12-05)
+
 ### Fixed
 
 - The goal re-arm reads a scrolled input box in a named session (#372). Every kit lane runs `claude -n <lane>`, and Claude Code 2.1.337 draws that name at the right end of the box's top rule; once a long `/goal` scrolled the box, the rule read `─── ↑ 35 more ──── ... ──── <lane> ─`, which the #310 matcher did not take for the box top. The read then met a "rule", returned nothing, and the re-arm failed with `read 0 of ~2500 chars; the box could not be read back (no empty prompt at the cursor)`, leaving the `/goal` unsent in the box. The matcher now accepts a label after the rule's dashes; a plain rule with a label and no `↑ N more` is still a rule. A failed landing also leaves the screen it read (cursor row marked, pane size) in `$FLEET_STATE/goal-wait/<name>.landing-screen.txt`, at most 16 KB, and the alert names it, so the next unexplained failure comes with its screen. Reproduced on a real Claude Code 2.1.337 (own tmux socket, scratch home, a 2.9k-char condition typed the moment a turn ended): unnamed sessions landed in 69 of 69 runs (sizes 60x20 to 120x40, idle or right after a turn, vim and fullscreen), `-n <lane>` read 0; after the fix the named session lands at 80x24 and 78x36. New tests in `test/test_goal_rearm.py`: a screen captured from that real run (`test/fixtures/claude/named-lane-scrolled-box-2.1.337.ansi`) reads its tail (None before), the fake tmux's scrolled box with a label re-arms (before: `failed: typed text did not land`, read 0), a failed landing writes the dump the alert names, and an oversized screen is cut to 16 KB from the top, keeping the cursor row.
