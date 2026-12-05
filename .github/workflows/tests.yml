@@ -84,6 +84,22 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Slow tests
+        if: always()
+        env:
+          OUT: ${{ runner.temp }}/tafk-tests
+        # TIME/SLOW/BOUND lines from test/bounded_case.py users (#366), slowest first: a green run shows where the
+        # time goes too, since only failing files' logs are uploaded
+        run: |
+          [ -d "$OUT" ] || exit 0
+          {
+            echo "### Slow tests on ${{ matrix.os }}"
+            echo '```'
+            grep -h -o -E "(TIME|SLOW) [0-9.]+s .*" "$OUT"/*.log | sort -k2 -t' ' -rn | head -60 || true
+            grep -h -E "^BOUND " "$OUT"/*.log || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Collect logs of failing files
         if: failure()
         env:
