@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.69.3 (2026-12-04)
+
 ### Added
 
 - `fleet relay peer FLEET --files off|on` turns one peer fleet's file transfers off or on (#362). relay.json's per-peer `files` switch (#335) had no command, since `fleet relay join --peer FLEET=PUB[:LANES]` writes only `pub` and `allow`, so refusing one peer's files meant hand-editing relay.json. The new command writes only `peers.<fleet>.files` (atomically, mode 0600, every other key kept), reads no key or token and calls no relay; with no `--files` it prints `peer FLEET: files=on|off allow=...`. An unknown peer or a bad name exits 1 and a bad value exits 2, the file untouched either way.
