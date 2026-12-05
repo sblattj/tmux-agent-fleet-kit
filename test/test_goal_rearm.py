@@ -31,7 +31,8 @@ spec.loader.exec_module(mesh)
 # typed text's tail for a few captures (the live TUI lags send-keys).
 # Like real tmux (3.6b, issue #310) an argument ending in `;` is a command separator: `send-keys -l 'a;'` types `a`,
 # and `a\;` types `a;`. $0.scroll draws a tall box the way Claude Code 2.1.335 does: the last 5 rows under a
-# `─── ↑ N more ───` rule instead of the prompt row. $0.lose loses the second key of the next typed chunk once.
+# `─── ↑ N more ───` rule instead of the prompt row; $0.label adds a session name at the rule's right end, as a named
+# session (`claude -n <lane>`, every kit lane) draws it in 2.1.337 (issue #372). $0.lose loses the second key of the next typed chunk once.
 # Like real tmux, a literal starting with `-` and no `--` before it is a flag: exit 1 (issue #314). $0.failat N fails
 # the Nth typed chunk. $0.onerow makes C-k kill only one 78-char row, as Claude Code's box does with a wrapped /goal
 # (live, 2.1.335: C-a C-k leaves the rest; one C-c clears the whole box). $0.queued makes Enter write what Claude Code
@@ -51,7 +52,9 @@ drawn() {  # the input text the TUI shows now: the typed text, minus its tail wh
 full() { printf '\342\235\257 %s' "$(drawn)" | fold -w 80 | sed '2,$s/^/  /'; printf '\n'; }
 box() {
   if [ -f "$0.scroll" ] && [ "$(full | wc -l)" -gt 5 ]; then
-    printf '\342\224\200\342\224\200\342\224\200 \342\206\221 %d more \342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\n' "$(( $(full | wc -l) - 5 ))"
+    printf '\342\224\200\342\224\200\342\224\200 \342\206\221 %d more \342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200' "$(( $(full | wc -l) - 5 ))"
+    if [ -s "$0.label" ]; then printf '\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200 %s \342\224\200' "$(cat "$0.label")"; fi
+    printf '\n'
     full | tail -n 5
   else full; fi
 }
@@ -453,6 +456,37 @@ class GoalRearm(RearmBase):
         self.assertEqual(self.alerts(), [])
         self.assertFalse(os.path.exists(marker))
 
+    def test_a_scrolled_box_under_a_named_rule_reads_and_rearms(self):
+        """issue #372: a lane runs as a named session (`claude -n <lane>`), and Claude Code 2.1.337 draws the name at
+        the right end of the `↑ N more` rule. The rule did not match, the read hit a 'rule' and returned nothing: read
+        0 of N, the /goal left unsent in the box."""
+        marker = self.wait()
+        self.goal_ended()
+        open(self.tmux + ".scroll", "w").close()
+        with open(self.tmux + ".label", "w") as f:
+            f.write("prl-demo-repo-351")
+        self.assertEqual(self.rearm_with(self.long_condition()), "re-armed: Goal set in lane")
+        self.assertEqual(self.alerts(), [])
+        self.assertFalse(os.path.exists(marker))
+
+    def test_a_failed_landing_dumps_the_screen_it_read(self):
+        """issue #372: a landing that fails leaves the screen it read (cursor row marked) in the goal-wait dir, and
+        the alert names the file, so the next unexplained read is captured instead of guessed at."""
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".hide", "w").close()
+        self.assertEqual(self.rearm_with(self.long_condition()), "failed: typed text did not land")
+        dump = os.path.join(mesh.state_dir(), "goal-wait", "lane.landing-screen.txt")
+        self.assertTrue(os.path.exists(dump))
+        with open(dump) as f:
+            body = f.read()
+        self.assertIn("cursor", body)
+        self.assertIn(">", body)
+        self.assertLessEqual(len(body), mesh.LANDING_DUMP_MAX)
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn(dump, alerts[0])
+
     def test_a_lost_key_is_cleared_not_left_in_the_box(self):
         """issue #310: when a key is really lost, the box is not a piece of what we typed, so the clear was skipped
         and the half /goal stayed. Our own typing with keys missing is cleared, and the alert says so."""
@@ -548,6 +582,36 @@ class GoalRearm(RearmBase):
         screen = "\n".join(["header", "", rule, "  the middle rows", "  and the last row", "\u2500" * 50, "  footer"])
         self.assertEqual(mesh.input_text(screen, 4, span=mesh.REARM_SPAN), "the middle rows  and the last row")
         self.assertEqual(mesh._squash(mesh.input_text(screen, 4)), "themiddlerowsandthelastrow")
+
+    def test_input_text_reads_a_real_named_scrolled_box(self):
+        """issue #372: a screen captured from real Claude Code 2.1.337 (`claude -n prl-demo-repo-351`, 80x24, a 2.9k
+        /goal typed the moment a turn ended; the path line made up). The top rule carries the session name; the read
+        is the box's visible tail, which ends with the typed text."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "fixtures", "claude", "named-lane-scrolled-box-2.1.337.ansi")) as f:
+            screen = f.read()
+        got = mesh.input_text(screen, 21, span=mesh.REARM_SPAN)
+        self.assertIsNotNone(got)
+        self.assertTrue(got.startswith("session's own text"), got)
+        self.assertTrue(mesh._squash(got).endswith(mesh._squash("Or stop after 150 turns.")), got)
+        self.assertEqual(mesh._squash(mesh.input_text(screen, 21)), mesh._squash(got))
+        # a rule with a label but no `↑ N more` is still a rule: the read above the prompt stops there
+        plain = "\u2500" * 60 + " prl-demo-repo-351 \u2500"
+        self.assertIsNone(mesh.input_text("\n".join(["out", plain, "  text"]), 2, span=mesh.REARM_SPAN))
+
+    def test_landing_dump_keeps_the_cursor_row_under_its_bound(self):
+        """issue #372: a wide pane's screen can run past LANDING_DUMP_MAX; the dump keeps its bottom (the box and the
+        cursor row) and stays under the bound."""
+        os.makedirs(os.path.join(mesh.state_dir(), "goal-wait"), exist_ok=True)
+        rows = ["output row %d " % i + "x" * 200 for i in range(200)] + ["\u276f the typed tail"]
+        path = mesh._landing_dump("lane", "%0", "\n".join(rows), 200, 14, 2500)
+        with open(path, "rb") as f:
+            body = f.read()
+        self.assertLessEqual(len(body), mesh.LANDING_DUMP_MAX)
+        self.assertIn(">200|\u276f the typed tail".encode("utf-8"), body)
+        self.assertTrue(body.startswith(b"goal-rearm lane at "))
+        self.assertIn(b"read 14 of 2500 chars", body)
+        self.assertNotIn(b"output row 0 ", body)
 
     def test_typed_lossy_needs_our_keys_in_order(self):
         want = "abcdefghij"

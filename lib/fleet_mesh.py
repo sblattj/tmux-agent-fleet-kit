@@ -636,8 +636,9 @@ def input_state(screen, cx, cy):
 
 
 # issue #310: Claude Code (2.1.335) caps the input box's height; a taller text scrolls and the prompt row turns into
-# a `─── ↑ 3 more ───` rule above the rows still shown.
-_SCROLLED_TOP = re.compile("^\u2500+\\s*\u2191\\s*\\d+\\s+more\\s*\u2500+$")
+# a `─── ↑ 3 more ───` rule above the rows still shown. Issue #372: a named session (`claude -n <lane>`, every kit
+# lane) draws its name at the rule's right end (2.1.337): `─── ↑ 35 more ──── ... ──── <lane> ─`.
+_SCROLLED_TOP = re.compile("^\u2500+\\s*\u2191\\s*\\d+\\s+more\\s*\u2500+(?:\\s+\\S(?:.*\\S)?\\s+\u2500+)?$")
 
 
 def input_text(screen, cy, every=False, span=None):
@@ -1793,6 +1794,7 @@ REARM_SPAN = 80           # rows a typed /goal may wrap over (4000 chars on a 50
 REARM_NOW_WAIT = 90       # seconds `fleet goal-rearm` by hand waits for idle: ends inside a 2-minute command timeout
 REARM_SETTLE = 5          # seconds after a compaction ends before typing (issue #349: the TUI resets the box after it)
 REARM_QUEUED = 600        # seconds a /goal queued behind a running turn may take to be set (issue #349)
+LANDING_DUMP_MAX = 16000   # bytes of the screen a failed landing leaves in goal-wait/<lane>.landing-screen.txt (#372)
 PARK_SIGNAL_MAX = 900     # seconds a parking signal holds at most (fleet park: COMPACT_WAIT 600 + PARK_WAIT 20 + slack)
 
 
@@ -2108,6 +2110,30 @@ def _rearm_alert(to, why, alert=True, tail=None):
         log("goal-rearm %s: alert to %s failed: %s" % (to, orch_name(), e))
 
 
+def _landing_dump(to, pane, screen, cy, got, want):
+    """Issue #372: write the screen a failed landing read (plain text, the cursor row marked `>`, the pane's size) to
+    goal-wait/<lane>.landing-screen.txt, at most LANDING_DUMP_MAX bytes, replacing the last one. The path, or None
+    when there is no screen or the write fails: the dump must never stop the alert."""
+    if not screen:
+        return None
+    size = (_tmux_out("display-message", "-p", "-t", pane, "#{pane_width}x#{pane_height}") or "?").strip()
+    head = "goal-rearm %s at %s: pane %s size %s, cursor row %s, read %d of %d chars\n" % (
+        to, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), pane, size, cy, got, want)
+    rows = ["%s%3d|%s" % (">" if i == cy else " ", i, _plain(screen_cells(ln)).rstrip())
+            for i, ln in enumerate(screen.split("\n"))]
+    body = head + "\n".join(rows) + "\n"
+    if len(body.encode("utf-8")) > LANDING_DUMP_MAX:  # keep the bottom: the box and the cursor sit there
+        body = head + body.encode("utf-8")[-(LANDING_DUMP_MAX - len(head.encode("utf-8"))):].decode("utf-8", "ignore")
+    path = os.path.join(state_dir(), "goal-wait", "%s.landing-screen.txt" % _check_name(to))
+    try:
+        with open(path, "w") as f:
+            f.write(body)
+    except OSError as e:
+        log("goal-rearm %s: could not write the landing screen: %s" % (to, e))
+        return None
+    return path
+
+
 def _account_dialog_on(pane):
     """Issue #353: the lane's pane shows Claude's account dialog. Read on every poll of the idle wait, ahead of the
     idle gate: a session stuck at it may never read as idle, and its selected option row reads like typed text."""
@@ -2240,7 +2266,7 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         land_by = time.time() + _env_float("FLEET_GOAL_REARM_LAND", 5.0)
         prev = None
         while True:
-            box, _, _ = _box(pane, want, REARM_SPAN)
+            box, screen, cy = _box(pane, want, REARM_SPAN)
             landed = bool(ok and box and _ours(box, want) and _squash(box).endswith(want[-REARM_CHUNK:]))
             if landed or time.time() > land_by:
                 break
@@ -2264,6 +2290,9 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
                 busy, why = pane_busy(pane)
                 tail = ("; the box could not be read back (%s): text may still be in the box" % why if busy
                         else "; the box reads empty")
+            dump = _landing_dump(to, pane, screen, cy, len(_squash(box or "")), len(want))
+            if dump:
+                tail += "; the screen it read is in %s" % dump
             _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (
                 detail, len(_squash(box or "")), len(want), tail), alert)
             return "failed: typed text did not land"
