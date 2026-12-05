@@ -598,7 +598,12 @@ def account_dialog(screen):
 # CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT=1 reached the process, and then it waits forever. Matched on its structure,
 # never on the reason text: a lane's transcript quotes that text whenever a hook or a denial repeats it.
 APPROVAL_DIALOG_WHY = "Claude's Yes/No approval dialog"
-APPROVAL_DIALOG_HINT = "never answer Yes for a lane; fleet approval-decline NAME sends Escape (No) and the lane goes on"
+APPROVAL_DIALOG_HINT = ("never answer Yes for a lane; fleet approval-decline NAME sends Escape (No), which interrupts "
+                        "the turn, and nudges the lane to go on with a rewrite")
+DECLINE_NUDGE = ("APPROVAL-DECLINED: your last tool call stopped on Claude's Yes/No approval dialog (%s) and was declined "
+                 "with Escape, so your turn was interrupted. Rewrite the command without the shape that raised it (no zsh "
+                 "parameter flags like ${(f)X}, no rm on $(...) or backticks, guard every variable in a recursive rm "
+                 "with ${VAR:?}) and carry on with your goal (issue #370).")
 _APPROVAL_TITLE = "Do you want to proceed?"
 _APPROVAL_COUNTDOWN = re.compile(r"will automatically block this request in \d+:\d\d")
 _APPROVAL_OPTION = re.compile(r"^(?:\d+\.\s+)?(?:Yes|No)\b")
@@ -2202,7 +2207,7 @@ def approval_tick_lines(now=None, alert=True):
             if route != name:
                 try:
                     deliver("fleet", route, "APPROVAL-DIALOG " + line[len("WARN approval dialog "):] +
-                            ". The lane is stuck until it is declined; send it the rewrite once it goes on (issue #370).")
+                            ". The lane is stuck until it is declined; approval-decline also nudges it to go on with a rewrite (issue #370).")
                     ep["alerted"] = True
                     log("approval-dialog %s -> %s: %s" % (name, route, d["reason"][:80]))
                 except Exception as ex:  # bookkeeping: never breaks the tick
@@ -2232,17 +2237,26 @@ def approval_decline(name, settle=None):
         if _tmux_out("send-keys", "-t", pane, "Escape") is None:
             return 1, "FAIL send-keys Escape to %s" % pane
         log("approval-decline %s (pane %s): Escape; %s" % (name, pane, d["reason"][:80]))
-        end = time.time() + settle
+        end, cleared = time.time() + settle, False
         while time.time() < end:
             got = _read_screen(pane)
             if got and got[0] and not approval_dialog(got[0]):
-                try:
-                    os.remove(_approval_path(name))
-                except OSError:
-                    pass
-                return 0, "OK declined the approval dialog on %s (pane %s)" % (name, pane)
+                cleared = True
+                break
             time.sleep(0.2)
-    return 1, "FAIL the approval dialog is still on %s after Escape (%ss)" % (pane, settle)
+    if not cleared:
+        return 1, "FAIL the approval dialog is still on %s after Escape (%ss)" % (pane, settle)
+    try:
+        os.remove(_approval_path(name))
+    except OSError:
+        pass
+    # Escape interrupts the turn ("Interrupted · What should Claude do instead?") and the lane sits idle: nudge it on,
+    # after the pane lock is released (the wake takes it).
+    try:
+        deliver("fleet", name, DECLINE_NUDGE % d["reason"][:200])
+    except Exception as ex:  # the decline itself worked
+        return 0, "OK declined the approval dialog on %s (pane %s); the nudge failed: %s" % (name, pane, ex)
+    return 0, "OK declined the approval dialog on %s (pane %s) and nudged it to go on with a rewrite" % (name, pane)
 
 
 def _account_dialog_on(pane):

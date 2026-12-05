@@ -181,19 +181,44 @@ class Live(unittest.TestCase):
         mesh.approval_tick_lines(now + 181)
         self.assertEqual(len(self.route_lines()), 1)
 
-    def test_decline_sends_escape_only_and_ends_the_episode(self):
+    def inbox(self, name):
+        p = os.path.join(self.state, "inbox", "%s.jsonl" % name)
+        if not os.path.exists(p):
+            return []
+        with open(p) as f:
+            return [json.loads(ln)["text"] for ln in f]
+
+    def test_decline_sends_escape_first_ends_the_episode_and_nudges(self):
         pane, keylog = self.lane("stuckC", "no-countdown")
         mesh.approval_tick_lines(time.time())
         self.assertTrue(os.path.exists(mesh._approval_path("stuckC")))
         code, text = mesh.approval_decline("stuckC", settle=10)
         self.assertEqual(code, 0, text)
-        self.assertEqual(self.keys(keylog), b"\x1b", "decline sent more than Escape")
+        self.assertEqual(self.keys(keylog)[:1], b"\x1b", "the first key was not Escape")
+        self.assertNotIn(b"\r", self.keys(keylog)[:1], "Enter reached the dialog (it would pick Yes)")
         self.assertEqual(mesh.approval_tick_lines(time.time()), [])
         self.assertFalse(os.path.exists(mesh._approval_path("stuckC")))
+        nudges = [t for t in self.inbox("stuckC") if t.startswith("APPROVAL-DECLINED")]
+        self.assertEqual(len(nudges), 1, "the lane was not nudged to go on after the interrupt")
+        self.assertIn("can't be sure it read this command", nudges[0])
+        before = self.keys(keylog)
         code, text = mesh.approval_decline("stuckC", settle=1)
         self.assertEqual(code, 1)
         self.assertTrue(text.startswith("SKIP"), text)
-        self.assertEqual(self.keys(keylog), b"\x1b", "a decline with no dialog on screen still sent a key")
+        self.assertEqual(self.keys(keylog), before, "a decline with no dialog on screen still sent a key")
+        self.assertEqual(len([t for t in self.inbox("stuckC") if t.startswith("APPROVAL-DECLINED")]), 1)
+
+    def test_fleet_tick_and_decline_end_to_end(self):
+        pane, keylog = self.lane("stuckE", "no-countdown")
+        env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "TMUX", "TMUX_PANE")}
+        p = subprocess.run(["bash", FLEET, "tick"], capture_output=True, text=True, env=env, timeout=120)
+        self.assertIn("WARN approval dialog stuckE (pane %s" % pane, p.stdout, p.stdout[-800:] + p.stderr[-800:])
+        self.assertEqual(self.keys(keylog), b"", "fleet tick sent a key to the pane")
+        p = subprocess.run(["bash", FLEET, "approval-decline", "stuckE"], capture_output=True, text=True, env=env,
+                           timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("OK declined", p.stdout)
+        self.assertEqual(self.keys(keylog)[:1], b"\x1b")
 
     def test_fleet_verb_is_route_only(self):
         self.lane("stuckD", "no-countdown")
