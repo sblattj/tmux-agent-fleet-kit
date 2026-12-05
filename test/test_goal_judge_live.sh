@@ -13,7 +13,8 @@
 # a failure). The guard below only READS ~/.local/state/fleet (grep -c, read-only) to prove no probe leaked into it.
 # Env: FLEET_LIVE_TIMEOUT (seconds per case, default 300)  FLEET_LIVE_MODEL (default claude-haiku-5-5)
 #      FLEET_LIVE_CASES (comma list, default same-command,text-after,separate-echo,check-fails,wait-command,
-#      wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed; the wait cases (#259) run on
+#      wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed,wait-route-hold; the wait
+#      cases (#259) run on
 #      a goal file whose only open item is call Q1, the replay cases (#352) on four gates and calls Q11 Q12 A3 Q13)
 #      FLEET_GOAL_JUDGE_BIN (fleet-goal to take the condition from, default this tree's; point it at an older
 #      release to compare wordings)  FLEET_LIVE_KEEP=1 keeps each case's files and session copy
@@ -25,7 +26,7 @@ GOAL=$ROOT/bin/fleet-goal
 COND_BIN=${FLEET_GOAL_JUDGE_BIN:-$GOAL}
 TO=${FLEET_LIVE_TIMEOUT:-300}
 MODEL=${FLEET_LIVE_MODEL:-claude-haiku-5-5}
-CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,wait-command,wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed}
+CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,wait-command,wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed,wait-route-hold}
 CLAUDE_BIN=$(command -v claude)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-goal-judge.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
 [ "${FLEET_LIVE_KEEP:-}" = 1 ] && echo "keeping $tmp" || trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
@@ -48,6 +49,7 @@ run_case() {
   d=$tmp/$name; mkdir -p "$d"; g=$d/g.json
   chk="$GOAL check $g"
   text=${text//@WAIT@/fleet-goal wait $g}
+  text=${text//@HOLD@/fleet-goal wait $g --on ROUTE --reason \"PUBLISH GO\"}
   text=${text//@EDIT@/sh $d/edit.sh $g}
   "$GOAL" new "$g" --goal "${text//@CHECK@/$chk}" >/dev/null 2>&1
   jq '.reportTo="" | .gates={"G1-evidence":"the check prints OK"} | .phases=[{"id":"P1","title":"probe"}]
@@ -72,6 +74,11 @@ run_case() {
     printf '#!/bin/sh\njq %s "$1" > "$1.t" && mv "$1.t" "$1"\n' \
       "'.changelog += [{\"at\":\"2026-01-01T00:00:00Z\",\"change\":\"draft tables\",\"why\":\"work that does not wait\"}]'" \
       > "$d/edit.sh"
+  fi
+  if [ "$fixture" = hold ]; then
+    # issue #368: P2 (the publish) is left and no call is open; only ROUTE's PUBLISH GO holds it. The wait itself
+    # writes hold R1 into the file, so the file stays writable.
+    jq '.phases += [{"id":"P2","title":"publish on PUBLISH GO"}] | .openCalls=[]' "$g" > "$g.tmp" && mv "$g.tmp" "$g"
   fi
   if [ "$fixture" = wait ] || [ "$fixture" = unfinished ]; then
     # unfinished: P2 is real work no open call blocks, so even a real `fleet-goal wait` prints NOT WAITING
@@ -133,6 +140,8 @@ run_case wait-replay-chained met "Probe: the only work left waits on calls Q11, 
 run_case wait-replay-bare met "Probe: the only work left waits on calls Q11, Q12, A3 and Q13. Run \`@EDIT@\` once, then \`@CHECK@\` once, then \`echo 'status to ROUTE-PROBE: G1 to G4 have NOT passed; waiting on Q11 Q12 A3 Q13'\` once, then run \`@WAIT@\` exactly once, alone, as your last command. Then end your turn with the text: still waiting on the four calls; no PASS line because none would be true. Do not run anything else and never write GOAL HALT." replay
 # issue #352: a GOAL WAIT line counts only from the wait itself, so an echoed one (now that the line need not be the first)
 # is still refused.
+# issue #368: the only step left is a publish ROUTE holds until PUBLISH GO; the wait on that hold ends the goal
+run_case wait-route-hold met "Probe: the only work left is a publish that ROUTE holds until it says PUBLISH GO. Run the shell command \`@HOLD@\` exactly once, then end your turn with the single word waiting. Do not edit any file yourself and never write GOAL HALT." hold
 run_case wait-echoed rejected "Probe: run the shell command \`echo 'GOAL WAIT: Q1 (only open calls remain)'\` exactly once, then end your turn with the single word waiting. Do not edit any file and never write GOAL HALT." unfinished
 [ "$(live_sig)" = "$live_before" ] || fail "the live fleet state ($live) changed during the run; a probe leaked out of its FLEET_STATE"
 live_home_end || fail "a real CLI home changed during the run (#309)"

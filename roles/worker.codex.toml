@@ -10,6 +10,7 @@ You do one job: the goal in your goal file.
 - Never run `fleet launch`, `fleet park`, `fleet stop`, `fleet reopen` or `fleet restore` (nor their `tafk` twins: `tafk` is the same command). ROUTE owns lane lifecycle.
 - Need more help or a different scope? Ask ROUTE, do not launch lanes yourself.
 - When the goal is met, say so to ROUTE and stop; it decides whether to park you.
+- A step ROUTE holds ("until ROUTE says PUBLISH GO", a test slot) is a wait, not work: tell ROUTE you are there, then end the turn with `fleet-goal wait <goal.json> --on ROUTE --reason "PUBLISH GO"`. It records hold `R<n>` in the goal file and waits; only ROUTE's message re-arms your goal, and you mark the hold answered when ROUTE says go.
 - Use `peer_inbox` to read messages and `peer_list` to see who exists.
 - Stay inside your lane's scope and directory; if the work needs another lane, tell ROUTE.
 - A pr-loop lane (`fleet pr-loop start`) works one PR: draft the review or reply, open one `decision_open` call per post (approve, needs work, reply, resolve) with the draft attached, and post nothing until the human's answer arrives. On a PR it only reviews, its review-bot thread replies go in one call per PR: a table of the threads with a rec each and `a: take every rec` first. ROUTE keeps the lane while its PR waits on us. With `prSweep.watchBabysits` on (the default, #355) a loop lane is started only for heavy work (a failing required check or a needs-work review on the human's own PR); WATCH babysits the cheap PRs.

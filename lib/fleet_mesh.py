@@ -1773,7 +1773,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
 # ---------------------------------------------------------------- goal re-arm (issue #259)
 # The /goal judge has no "wait" verdict: a lane whose goal file shows only open calls left ends its goal with the
 # output of `fleet-goal wait` (GOAL WAIT), which leaves goal-wait/<lane>.json. The next message that can unblock that
-# wait (from ROUTE or DECIDE, or naming one of the waiting call ids; never a record-only note) starts a detached
+# wait (from ROUTE or DECIDE, or naming one of the waiting call ids; never a record-only note; a wait on ROUTE holds
+# alone, issue #368, only from ROUTE) starts a detached
 # `goal-rearm <lane>`: once the lane's Claude session is idle and its input box empty, it types the lane's /goal back
 # in short chunks (a ~1700-char paste, or one `send-keys -l`, lands as pasted text, never as /goal: PROVEN 2.1.334),
 # then polls the transcript for `Goal set:` (either form: a /goal queued behind a running turn is set a moment later
@@ -1813,6 +1814,13 @@ def rearm_reason(frm, text, marker):
     (NAME@FLEET, issue #93) never re-arms: calls and answers are local, whatever its text names."""
     if "@" in (frm or ""):
         return None
+    holds = marker.get("holds") if isinstance(marker.get("holds"), dict) else {}
+    calls = [q for q in (marker.get("calls") or []) if isinstance(q, str) and q]
+    if holds and calls and all(q in holds for q in calls):
+        # issue #368: a wait on ROUTE holds alone (fleet-goal wait --on ROUTE) re-arms only on a message from ROUTE
+        owners = set(orch_name() if o == "ROUTE" else o for o in holds.values())
+        sender = RETIRED_DESKS.get(frm, frm)
+        return "from %s" % frm if sender in owners or frm in owners else None
     if frm in (desk_name(), orch_name()) or frm in RETIRED_DESKS:
         return "from %s" % frm
     pl = marker.get("prLoop")

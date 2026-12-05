@@ -136,6 +136,34 @@ out=$(FLEET_STATE=$WS FLEET_NAME= "$GOAL" wait "$W.4" 2>&1); rc=$?
 jq '.openCalls += [{"id":"A3","question":"sign in","status":"open","blocks":["P2"]}]' "$W.4" > "$W.a"
 out=$(FLEET_STATE=$WS FLEET_NAME= "$GOAL" wait "$W.a" 2>&1); rc=$?
 [ $rc -eq 0 ] && contains "$out" "GOAL WAIT: Q1 Q2 A3 (only open calls remain; A3 waits on AUTH)" && pass "wait #352: an open AUTH ask A3 is a wait reason named as AUTH" || fail "wait #352: an open AUTH ask A3 is a wait reason named as AUTH (rc=$rc out=$out)"
+# issue #368: a ROUTE hold is a wait reason: `wait --on ROUTE --reason R` records hold R<n> blocking what is left
+jq '.done=[{"phase":"P1"}] | .openCalls=[]' "$W" > "$W.h"
+rm -f "$WS/goal-wait/wait-lane.json"
+out=$(wait_out "$W.h"); rc=$?
+[ $rc -eq 1 ] && contains "$out" "NOT WAITING: no open call" && pass "wait #368 red case: a ROUTE hold with no call -> NOT WAITING" || fail "wait #368 red case: a ROUTE hold with no call -> NOT WAITING (rc=$rc out=$out)"
+hold_out() { FLEET_STATE=$WS FLEET_NAME=wait-lane "$GOAL" wait "$@" 2>&1; }
+out=$(hold_out "$W.h" --on ROUTE --reason "PUBLISH GO"); rc=$?
+[ $rc -eq 0 ] && contains "$out" "GOAL WAIT: R1 (only open calls remain; R1 waits on ROUTE: PUBLISH GO)" && pass "wait #368: --on ROUTE --reason -> GOAL WAIT R1 on ROUTE exit 0" || fail "wait #368: --on ROUTE --reason -> GOAL WAIT R1 on ROUTE exit 0 (rc=$rc out=$out)"
+expect "wait #368: the hold is in openCalls, on ROUTE, blocking P2 and G1-land" jq -e '.openCalls==[.openCalls[0]] and .openCalls[0].id=="R1" and .openCalls[0].on=="ROUTE" and .openCalls[0].status=="open" and .openCalls[0].question=="PUBLISH GO" and .openCalls[0].blocks==["P2","G1-land"]' "$W.h"
+expect "wait #368: the goal file still checks OK" "$GOAL" check "$W.h"
+expect "wait #368: the marker names R1 as a ROUTE hold and is newer than the goal edit" jq -e --arg g "$W.h" '.calls==["R1"] and .holds=={"R1":"ROUTE"} and .goal==$g' "$WS/goal-wait/wait-lane.json"
+mt=$(python3 -c 'import os,sys;print(os.path.getmtime(sys.argv[1]))' "$W.h")
+expect "wait #368: marker goalMtime matches the edited goal file" jq -e --argjson m "$mt" '.goalMtime==$m' "$WS/goal-wait/wait-lane.json"
+out=$(hold_out "$W.h" --on ROUTE --reason "PUBLISH GO"); rc=$?
+[ $rc -eq 0 ] && [ "$(jq '.openCalls|length' "$W.h")" = 1 ] && pass "wait #368: a second --on ROUTE wait adds no second hold" || fail "wait #368: a second --on ROUTE wait adds no second hold (rc=$rc out=$out)"
+out=$(hold_out "$W.h"); rc=$?
+[ $rc -eq 0 ] && contains "$out" "GOAL WAIT: R1 " && pass "wait #368: a plain wait after the hold also waits" || fail "wait #368: a plain wait after the hold also waits (rc=$rc out=$out)"
+out=$(hold_out "$W.h" --on DECIDE --reason x); rc=$?
+[ $rc -eq 2 ] && contains "$out" "--on takes ROUTE" && pass "wait #368: --on another lane is refused" || fail "wait #368: --on another lane is refused (rc=$rc out=$out)"
+out=$(hold_out "$W.h" --on ROUTE); rc=$?
+[ $rc -eq 2 ] && contains "$out" "--reason" && pass "wait #368: --on ROUTE needs --reason" || fail "wait #368: --on ROUTE needs --reason (rc=$rc out=$out)"
+jq '.done=[] | .openCalls=[]' "$W" > "$W.hb"
+out=$(hold_out "$W.hb" --on ROUTE --reason "PUBLISH GO" --blocks P2); rc=$?
+[ $rc -eq 1 ] && contains "$out" "NOT WAITING: phase P1 is not in done[]" && pass "wait #368: --blocks narrows the hold; unfinished work still refuses" || fail "wait #368: --blocks narrows the hold; unfinished work still refuses (rc=$rc out=$out)"
+# the condition keeps its old length (4000-char cap): the ROUTE hold is worded in the worker role and the rules
+has "roles #368: the worker role says how to wait on a ROUTE hold" "$(cat "$ROOT/roles/worker.md")" "--on ROUTE --reason"
+has "rules #368: the fleet rules say how to wait on a ROUTE hold" "$(cat "$ROOT/rules/AGENTS.fleet.md")" "--on ROUTE --reason"
+rm -f "$W.h" "$W.hb" "$WS/goal-wait/wait-lane.json"
 # a long path and four gates still fit the 4000-char condition
 LP=$tmp/a-fairly-long-directory-name-for-the-goal-file/another-nested-directory-level/lane-with-a-long-name.goal.json
 mkdir -p "$(dirname "$LP")"

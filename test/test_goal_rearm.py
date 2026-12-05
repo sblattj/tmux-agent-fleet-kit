@@ -262,6 +262,38 @@ class DeliverTrigger(RearmBase):
                                           self.roster["lane"]), "would re-arm (names A3)")
         self.assertIsNone(mesh.maybe_rearm("AUTH", "lane", "AUTH A30 resolved: other portal", self.roster["lane"]))
 
+    def hold_wait(self, keep_q7=False):  # issue #368: a ROUTE hold (fleet-goal wait --on ROUTE) is the only wait reason
+        with open(self.goal) as f:
+            d = json.load(f)
+        if not keep_q7:
+            d["openCalls"] = []
+        with open(self.goal, "w") as f:
+            json.dump(d, f)
+        p = subprocess.run([GOAL, "wait", self.goal, "--on", "ROUTE", "--reason", "PUBLISH GO"],
+                           env=dict(os.environ, FLEET_NAME="lane"), stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        return p.stdout
+
+    def test_route_hold_rearms_only_on_route(self):  # issue #368
+        out = self.hold_wait()
+        self.assertTrue(out.startswith("GOAL WAIT: R1 "), out)
+        with open(mesh.goal_wait_path("lane")) as f:
+            m = json.load(f)
+        self.assertEqual((m["calls"], m["holds"]), (["R1"], {"R1": "ROUTE"}))
+        self.assertEqual(mesh.maybe_rearm("ROUTE", "lane", "PUBLISH GO", self.roster["lane"]),
+                         "would re-arm (from ROUTE)")
+        self.assertIsNone(mesh.maybe_rearm("DECIDE", "lane", "Q9 answered", self.roster["lane"]))
+        self.assertIsNone(mesh.maybe_rearm("ui", "lane", "[answer R1] go", self.roster["lane"]))
+        self.assertIsNone(mesh.maybe_rearm("other", "lane", "is R1 still held?", self.roster["lane"]))
+
+    def test_route_hold_beside_a_decide_call_still_rearms_on_decide(self):  # issue #368
+        out = self.hold_wait(keep_q7=True)
+        self.assertTrue(out.startswith("GOAL WAIT: Q7 R1 "), out)
+        self.assertEqual(mesh.maybe_rearm("DECIDE", "lane", "Q7 answered", self.roster["lane"]),
+                         "would re-arm (from DECIDE)")
+        self.assertEqual(mesh.maybe_rearm("ROUTE", "lane", "PUBLISH GO", self.roster["lane"]),
+                         "would re-arm (from ROUTE)")
+
     def test_no_marker_no_rearm(self):
         self.assertIsNone(mesh.maybe_rearm("DECIDE", "lane", "Q7", self.roster["lane"]))
 

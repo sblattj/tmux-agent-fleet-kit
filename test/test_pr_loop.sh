@@ -147,6 +147,13 @@ jq --arg s1 "$(uid 1)" --arg s2 "$(uid 2)" --arg d "$W" \
   "$FLEET_STATE/roster.json" > "$T/r" && mv "$T/r" "$FLEET_STATE/roster.json"
 act() { "$FLEET" tick --json | jq -r --arg n "$1" '.[]|select(.name==$n)|.action'; }
 eq "control: a plain worker with an achieved goal -> park" park "$(act plain)"
+# issue #368: a worker whose goal ended on a ROUTE-hold GOAL WAIT is park (its marker never keeps it)
+GH=$T/plain-hold.goal.json
+"$HERE/../bin/fleet-goal" new "$GH" --goal "hold" --report-to ROUTE >/dev/null
+gw=$(FLEET_NAME=plain "$HERE/../bin/fleet-goal" wait "$GH" --on ROUTE --reason "PUBLISH GO" 2>&1); rc=$?
+t "a ROUTE hold wait prints GOAL WAIT R1 and leaves the marker" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "^GOAL WAIT: R1" && test -s "$3"' _ "$rc" "$gw" "$FLEET_STATE/goal-wait/plain.json"
+eq "a worker on a ROUTE-hold GOAL WAIT is park (#368)" park "$(act plain)"
+rm -f "$FLEET_STATE/goal-wait/plain.json"
 eq "a loop lane whose PR waits on us is never park" keep-pr-loop "$(act prl-widget-2)"
 # issue #259: a loop lane that ended its goal on a GOAL WAIT (only its open calls left); #273: tick parks it
 G=$T/prl-wait.goal.json

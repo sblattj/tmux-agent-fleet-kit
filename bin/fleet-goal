@@ -6,6 +6,10 @@
 #   fleet-goal wait <goal.json>         "GOAL WAIT: <call ids>" (exit 0) when only open calls remain, else
 #                                       "NOT WAITING: <why>" (exit 1); with FLEET_NAME set, GOAL WAIT also leaves
 #                                       $FLEET_STATE/goal-wait/<name>.json so the next message re-arms the /goal (#259)
+#   fleet-goal wait <goal.json> --on ROUTE --reason "<what>" [--blocks ID,ID]
+#                                       a hold from ROUTE (PUBLISH GO, TEST SLOT GO): records open item R<n> (on ROUTE)
+#                                       blocking every phase and gate not in done[] (or --blocks), then waits; only
+#                                       a message from ROUTE re-arms a wait on holds alone (#368)
 # goal: a string, or an object with title/objective. phases[]: each needs an id. openCalls[]: calls waiting on the
 # decisions desk (legacy name openForHuman is still read).
 # Optional keepTools: ["Workflow"|"ScheduleWakeup"|"ReportFindings"|"all"] keeps those tools in a claude
@@ -21,7 +25,7 @@
 # Needs python3 (stdlib only). Portable to bash 3.2 and 5.
 set -eu
 
-usage() { sed -n '2,13p' "$0"; }
+usage() { sed -n '2,17p' "$0"; }
 
 [ $# -ge 1 ] || { usage; exit 2; }
 
@@ -298,16 +302,72 @@ def state_root():
     return os.environ.get('FLEET_STATE') or os.path.join(os.path.expanduser('~'), '.local', 'state', 'fleet')
 
 
+HOLD_ON = ('ROUTE',)  # issue #368: whose hold a lane may wait on with --on (DECIDE calls and AUTH asks have their own)
+
+
+def is_hold(q):
+    return isinstance(q, dict) and str(q.get('on', '')) in HOLD_ON
+
+
+def add_hold(path, d, on, reason, blocks):
+    """Issue #368: record (once) an open hold item R<n> on `on` in the goal file; returns the possibly edited d.
+    Without --blocks it blocks every phase and gate not yet in done[]. An open hold with the same on and reason is
+    reused, so a repeated wait never adds a second one."""
+    ok = open_key(d)
+    items = d.setdefault(ok, [])
+    for q in items:
+        if is_hold(q) and q.get('on') == on and q.get('question') == reason \
+                and str(q.get('status', '')).lower() in WAIT_OPEN:
+            return d
+    done = done_ids(d)
+    if blocks is None:
+        blocks = [i for i in [str(p['id']) for p in d['phases']] + gate_ids(d) if i not in done]
+    n = 1
+    used = set(str(q.get('id')) for q in items if isinstance(q, dict))
+    while 'R%d' % n in used:
+        n += 1
+    t = now()
+    items.append({'id': 'R%d' % n, 'question': reason, 'status': 'open', 'on': on, 'blocks': blocks, 'at': t})
+    d.setdefault('changelog', []).append({'at': t, 'change': 'hold R%d on %s: %s' % (n, on, reason),
+                                         'why': 'fleet-goal wait --on %s' % on})
+    tmp = '%s.%d.tmp' % (path, os.getpid())
+    with open(tmp, 'w') as fh:
+        json.dump(d, fh, indent=2)
+        fh.write('\n')
+    why = validate(tmp)
+    if why:
+        os.remove(tmp)
+        print('NOT WAITING: the hold would break the goal file: %s' % why)
+        sys.exit(1)
+    os.rename(tmp, path)
+    return d
+
+
 def cmd_wait(args):
-    if len(args) != 1:
-        die('usage: fleet-goal wait <goal.json>')
+    if not args or args[0].startswith('--'):
+        die('usage: fleet-goal wait <goal.json> [--on ROUTE --reason "<what>" [--blocks ID,ID]]')
     path = args[0]
+    fl = parse_flags(args[1:], ('--on', '--reason', '--blocks'))
+    if ('--reason' in fl or '--blocks' in fl) and '--on' not in fl:
+        die('--reason and --blocks go with --on ROUTE')
+    if '--on' in fl:
+        if fl['--on'] not in HOLD_ON:
+            die('--on takes ROUTE (a DECIDE call or an AUTH ask goes in openCalls as Q<n> or A<n>), not %s' % fl['--on'])
+        if not fl.get('--reason', '').strip():
+            die('--on ROUTE needs --reason "<what ROUTE must say>", e.g. --reason "PUBLISH GO"')
     why = validate(path)
     if why:
         print('NOT WAITING: the goal file fails its check: %s' % why)
         sys.exit(1)
     with open(path) as fh:
         d = json.load(fh)
+    if '--on' in fl:
+        blocks = None
+        if '--blocks' in fl:
+            blocks = [x.strip() for x in fl['--blocks'].split(',') if x.strip()]
+        d = add_hold(path, d, fl['--on'], fl['--reason'].strip(), blocks)
+    holds = dict((str(q['id']), str(q['on'])) for q in d.get(open_key(d), [])
+                 if is_hold(q) and str(q.get('status', '')).lower() in WAIT_OPEN)
     plw = pr_loop_wait(d)
     if plw:
         loop_key, loop_state, ids, why = plw
@@ -320,8 +380,12 @@ def cmd_wait(args):
     if ids:
         # issue #352: an AUTH ask id (A<n>, `fleet auth ask`) is a wait reason like a DECIDE call; say which wait on AUTH
         auth = [i for i in ids if re.match(r'^A[0-9]+$', i)]
-        print('GOAL WAIT: %s (only open calls remain%s)' % (
-            ' '.join(ids), '; %s %s on AUTH' % (' '.join(auth), 'waits' if len(auth) == 1 else 'wait') if auth else ''))
+        note = '; %s %s on AUTH' % (' '.join(auth), 'waits' if len(auth) == 1 else 'wait') if auth else ''
+        reasons = dict((str(q['id']), q.get('question')) for q in d.get(open_key(d), []) if is_hold(q))
+        for i in ids:  # issue #368: a hold says whose word it waits for
+            if i in holds:
+                note += '; %s waits on %s: %s' % (i, holds[i], reasons.get(i))
+        print('GOAL WAIT: %s (only open calls remain%s)' % (' '.join(ids), note))
     else:
         print('GOAL WAIT: pr-loop %s is %s (a PR-LOOP WAKE starts the next pass)' % (loop_key, loop_state))
     name = os.environ.get('FLEET_NAME', '')
@@ -333,6 +397,8 @@ def cmd_wait(args):
         with open(tmp, 'w') as fh:
             m = {'lane': name, 'goal': os.path.abspath(path), 'calls': ids, 'at': now(),
                  'reportTo': d.get('reportTo') or '', 'goalMtime': os.path.getmtime(path)}
+            if ids and any(i in holds for i in ids):  # issue #368: holds-only waits re-arm only on their owner
+                m['holds'] = dict((i, holds[i]) for i in ids if i in holds)
             if loop_key:  # issues #272, #273: a wake for this loop re-arms; tick parks while the loop still waits
                 m.update({'prLoop': loop_key, 'prLoopState': loop_state})
             json.dump(m, fh)
@@ -402,6 +468,8 @@ def cmd_condition(args):
     parts.append('Halt: a line GOAL HALT: <reason> after a hit bound, a failed safety gate, or two identical '
                  'failures with no alternative path, followed by a report. The halt ending needs no gate line.')
     parts.append('Done: all of ' + '; '.join(met) + '.')
+    # Issue #368: a ROUTE hold (`fleet-goal wait <goal> --on ROUTE --reason R`) is worded in the worker role and the
+    # fleet rules, not here: the condition stays at its old length (4000-char cap) and the wait still starts with the path.
     parts.append('When only openCalls items remain, run that wait command as the last command of the turn and end the '
                  'turn. Or stop after %d turns.' % turns)
     text = ' '.join(parts)
