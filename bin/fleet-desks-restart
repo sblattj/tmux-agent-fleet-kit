@@ -188,8 +188,47 @@ layout_lock() { # deadline -> 0 once this runner holds the desks layout lock; 1 
   [ "$left" -ge 1 ] || left=1
   desks_lock_take $$ "${FLEET_DESKS_LOCK_WAIT:-$left}"
 }
+ACCT_DIALOG="Claude's 'This session belongs to another account' dialog"
+account_dialog_on() { # new pane, desks up output -> prints the dialog when the resumed desk sits at Claude's account
+  # dialog (issue #361); nothing otherwise. The pane is read through lib/fleet_mesh.py restart-idle, whose reason names
+  # the #353 dialog (account_dialog), for up to FLEET_RESTART_SETTLE seconds (5) until it shows an empty prompt, since
+  # a resume without the launch proof (--no-proof) may not have drawn yet. The launcher's own FAIL line counts too.
+  local end=$(( $(date +%s) + ${FLEET_RESTART_SETTLE:-5} )) st
+  while :; do
+    st=$(python3 "$ROOT/lib/fleet_mesh.py" restart-idle "$1" 2>/dev/null || true)
+    case $st in *"belongs to another account"*) echo "$ACCT_DIALOG"; return 0 ;; idle\ *) break ;; esac
+    [ "$(date +%s)" -lt "$end" ] || break
+    sleep 0.3
+  done
+  if grep -q '^FAIL .*belongs to another account' "$2" 2>/dev/null; then echo "$ACCT_DIALOG"; fi
+  return 0
+}
+relay_side_of() { # -> "ID BOUNDSEC" when this fleet's relay agent runs as a live side run of DESK (issue #361): the
+  # stop ends every side run of DESK, the relay agent with them. Nothing otherwise.
+  local f=$STATE/relay/agent/side.json id row pid
+  [ -f "$STATE/relay.json" ] && [ -f "$f" ] && [ -f "$STATE/sides.jsonl" ] || return 0
+  id=$(jq -r '.id // empty' "$f" 2>/dev/null || true); [ -n "$id" ] || return 0
+  row=$(jq -r --arg i "$id" --arg d "$desk" 'select(.id == $i and .parent == $d and .status == "running") | "\(.pid // "") \(.boundSec // "" | if type == "number" then floor else . end)"' "$STATE/sides.jsonl" 2>/dev/null | tail -1 || true)
+  pid=${row%% *}
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
+  printf '%s %s' "$id" "${row#* }"
+}
+relay_again() { # "ID BOUNDSEC" -> starts the relay agent again under DESK; prints the outcome note ("; ..."), never fails
+  local old=${1%% *} bound=${1#* } out new
+  out=$(env -u FLEET_ROLE -u FLEET_NAME "$FLEET" relay start --parent "$desk" ${bound:+--bound "$bound"} 2>&1 || true)
+  case $out in
+    *"already running"*) log "the relay agent is running again already (it was side $old)"; echo "; the relay agent (side $old) is running again" ;;
+    "OK relay agent "*)
+      new=$(printf '%s' "$out" | head -1 | awk '{print $5}')
+      log "OK started the relay agent again: side $old -> ${new:-?} (it stopped with the old pane)"
+      echo "; the relay agent stopped with the old pane and was started again (side $old -> ${new:-?})" ;;
+    *)
+      log "WARN the relay agent (side $old) stopped with the old pane and did not start again: $(printf '%s' "$out" | head -1 | cut -c1-200)"
+      echo "; WARN the relay agent (side $old) stopped with the old pane and did not start again ($(printf '%s' "$out" | head -1 | cut -c1-120)): run fleet relay start --parent $desk" ;;
+  esac
+}
 runner() {
-  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm= lh upwarn= rr= rpf=
+  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm= lh upwarn= rr= rpf= relay= relaynote= upok= dlg=
   trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
   log "restart $desk: session $sid, pane ${pane:-none}, timeout ${timeout}s, runner pid $$"
@@ -247,6 +286,8 @@ runner() {
     else
       log "$desk is idle after $(( $(date +%s) - start ))s; stopping pane $pane"
     fi
+    relay=$(relay_side_of)
+    [ -z "$relay" ] || log "the relay agent (side ${relay%% *}) is a side run of $desk: it stops with the pane and starts again once $desk is back"
     env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || { log "FAIL could not stop $desk"; tell "desk restart of $desk FAILED: stop failed. Log: $LOG"; return 1; }
   else
     log "$desk has no live pane: starting it"
@@ -274,9 +315,20 @@ runner() {
     newp=$(roster_get "$desk" pane); newsid=$(roster_get "$desk" session_id)
   fi
   desks_lock_drop $$
-  if [ "$rc" != 0 ] && pane_alive "$newp" && [ "$newp" != "$pane" ] && [ "$newsid" = "$sid" ]; then
+  [ -z "$relay" ] || relaynote=$(relay_again "$relay")
+  grep -q "^OK $desk cli=" "$upout" 2>/dev/null && upok=1
+  # issue #361: a resumed desk at Claude's account dialog is not back, whatever desks up's exit code and the roster say
+  # (the launcher writes the new pane and session before its resume proof). Its pane is left at the dialog for AUTH.
+  if pane_alive "$newp" && [ "$newp" != "$pane" ]; then dlg=$(account_dialog_on "$newp" "$upout"); fi
+  if [ -n "$dlg" ]; then
+    log "FAIL $desk's resumed session sits at $dlg in pane $newp (desks up exit $rc): not back; the kit never answers it, left for AUTH"
+    tell "desk restart of $desk FAILED: its resumed session sits at $dlg in pane $newp (desks up exit $rc), so $desk is not working. The pane is left at the dialog: hand it to AUTH (fleet auth ask --what \"$desk: Claude account dialog on resume\"), then fleet desks restart $desk$relaynote. Log: $LOG"
+    return 1
+  fi
+  if [ "$rc" != 0 ] && [ -n "$upok" ] && pane_alive "$newp" && [ "$newp" != "$pane" ] && [ "$newsid" = "$sid" ]; then
     # issue #228: the verdict is the desk's own pane, not desks up's exit code: back on a new live pane with its own
-    # session, a later step of desks up that failed (a layout step on another desk's pane) is a warning
+    # session, a later step of desks up that failed (a layout step on another desk's pane) is a warning. Issue #361:
+    # only once the launcher printed this desk's own OK line (its launch proof passed); a proof failure is not back.
     why_up=$(grep -E '^(FAIL |can.t find )' "$upout" 2>/dev/null | tail -1 | cut -c1-200 || true)
     upwarn="; WARN desks up exit $rc after $desk was back${why_up:+ ($why_up)}: the desk windows may need fleet desks up"
     log "WARN desks up exit $rc, but $desk is back on live pane $newp with its own session${why_up:+ ($why_up)}"
@@ -288,23 +340,27 @@ runner() {
     # issue #180: say why, from the launcher's own FAIL line (e.g. which pid holds the name)
     why_up=$(grep '^FAIL ' "$upout" 2>/dev/null | tail -1 | cut -c1-300 || true)
     log "FAIL $desk did not come back (desks up exit $rc, pane ${newp:-none})${why_up:+: $why_up}"
-    tell "desk restart of $desk FAILED: desks up exit $rc, pane ${newp:-none}${why_up:+ ($why_up)}${held:+; holder: $(printf '%s' "$held" | head -1 | tr '\t' ' ')}; $desk is down: run fleet desks up --only $desk --resume once that is fixed. Log: $LOG"
+    if pane_alive "$newp" && [ "$newp" != "$pane" ]; then  # issue #361: a live pane whose launch proof failed
+      tell "desk restart of $desk FAILED: desks up exit $rc, pane $newp is live but its launch proof failed${why_up:+ ($why_up)}, so $desk is not working: look at the pane (fleet attach $desk), then fleet desks restart $desk$relaynote. Log: $LOG"
+      return 1
+    fi
+    tell "desk restart of $desk FAILED: desks up exit $rc, pane ${newp:-none}${why_up:+ ($why_up)}${held:+; holder: $(printf '%s' "$held" | head -1 | tr '\t' ' ')}; $desk is down: run fleet desks up --only $desk --resume once that is fixed$relaynote. Log: $LOG"
     return 1
   fi
   if [ "$newsid" != "$sid" ]; then
     log "FAIL $desk came back on session $newsid, not its own $sid"
-    tell "desk restart of $desk FAILED: new session $newsid instead of $sid. Log: $LOG"
+    tell "desk restart of $desk FAILED: new session $newsid instead of $sid$relaynote. Log: $LOG"
     return 1
   fi
   set +e; rc_line=$(role_current); rc=$?; set -e
   log "$rc_line"
-  if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line$rearm$upwarn. Log: $LOG"; return 1; fi
+  if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line$rearm$upwarn$relaynote. Log: $LOG"; return 1; fi
   if [ "$rc" = 2 ]; then  # issue #172: back, but its role text could not be checked: say so, never plain done
-    tell "desk restart of $desk done, but its role is NOT verified: pane $pane -> $newp, same session $sid, $rc_line$rearm$upwarn. Log: $LOG"
+    tell "desk restart of $desk done, but its role is NOT verified: pane $pane -> $newp, same session $sid, $rc_line$rearm$upwarn$relaynote. Log: $LOG"
     log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s; ROLE-CURRENT unverified"
     return 0
   fi
-  tell "desk restart of $desk done: pane $pane -> $newp, same session $sid, ${rc_line%% (*}$rearm$upwarn. Log: $LOG"
+  tell "desk restart of $desk done: pane $pane -> $newp, same session $sid, ${rc_line%% (*}$rearm$upwarn$relaynote. Log: $LOG"
   log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s"
 }
 if [ "$run_mode" = 1 ]; then runner; exit $?; fi
