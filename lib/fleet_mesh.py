@@ -644,7 +644,8 @@ def input_text(screen, cy, every=False, span=None):
     """The solid (non-placeholder) text of the input box holding the cursor row, prompt glyph dropped; or None.
     every=True keeps placeholder-styled cells too: Claude Code draws a typed slash command (`/compact`) in colour.
     span: how many rows the box may run (default: the prompt within 9 rows above the cursor, 12 rows read); the
-    goal re-arm (#259) reads a /goal that wraps over more rows than that."""
+    goal re-arm (#259) reads a /goal that wraps over more rows than that. With a span, text rows that run up to the
+    screen's first row are a box whose top scrolled off (issue #364): the read is its tail."""
     lines = screen.split("\n")
     if not 0 <= cy < len(lines):
         return None
@@ -659,6 +660,8 @@ def input_text(screen, cy, every=False, span=None):
             break
         if not t or _is_rule(t):
             return None
+        if r == 0 and span:  # issue #364: a box taller than the pane, its prompt row scrolled off the top
+            top = first = 0
     if top is None:
         return None
     out = []
@@ -2245,9 +2248,16 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
             # C-c only while the session is idle: we sent no Enter, but a turn could start from elsewhere (#314)
             cleared = _clear_ours(pane, want, REARM_SPAN, lossy=True,
                                   whole=lambda: claude_session_status(sid) == "idle") if left else True
+            if left:
+                tail = "; the box was cleared" if cleared else "; text is still in the box"
+            else:
+                # issue #364: a read of nothing is not an empty box. Only an empty prompt is; anything else (no box
+                # found at the cursor, an unreadable pane) may hold our text, which is never cleared blind (#314)
+                busy, why = pane_busy(pane)
+                tail = ("; the box could not be read back (%s): text may still be in the box" % why if busy
+                        else "; the box reads empty")
             _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (
-                detail, len(_squash(box or "")), len(want),
-                "; the box was cleared" if left and cleared else "" if cleared else "; text is still in the box"), alert)
+                detail, len(_squash(box or "")), len(want), tail), alert)
             return "failed: typed text did not land"
         off = _transcript_size(sid)  # issue #349: only rows written after Enter say what became of it
         ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))

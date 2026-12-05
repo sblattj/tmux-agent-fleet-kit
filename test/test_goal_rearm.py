@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -36,6 +37,7 @@ spec.loader.exec_module(mesh)
 # (live, 2.1.335: C-a C-k leaves the rest; one C-c clears the whole box). $0.queued makes Enter write what Claude Code
 # writes for a /goal queued behind a running turn (issue #322): a goal_status sentinel and a queued_command attachment
 # whose prompt starts with `Goal set:`, and no <local-command-stdout> row.
+# Issue #364: $0.hide makes a box holding typed text unreadable (no prompt row on screen, the cursor on an output row).
 # Issue #349: $0.plain N makes Enter submit the typed text minus its first N chars as a plain user prompt (the head lost
 # while a compaction ended, the tail sent as a turn); $0.enqueue makes Enter write only the queue-operation enqueue of a
 # /goal queued behind a running turn (set later, or never); $0.onenter is a sh script Enter runs (a park landing).
@@ -56,11 +58,13 @@ box() {
 case "$3" in
   capture-pane)
     if [ -f "$0.screen" ]; then cat "$0.screen"
+    elif [ -f "$0.hide" ] && [ -s "$0.typed" ]; then printf '\noutput row one\noutput row two\n'
     else box; if [ -s "$0.typed" ] && [ -s "$0.lag" ]; then tail -c +2 "$0.lag" > "$0.lag.t"; mv "$0.lag.t" "$0.lag"; fi
     fi ;;
   display-message)
     if [ "$4" = "-p" ]; then
-      if [ -f "$0.screen" ]; then printf '2\t0\t0\n'; else printf '2\t%d\t0\n' "$(( $(box | wc -l) - 1 ))"; fi
+      if [ -f "$0.screen" ]; then printf '2\t0\t0\n'
+      elif [ -f "$0.hide" ] && [ -s "$0.typed" ]; then printf '0\t2\t0\n'; else printf '2\t%d\t0\n' "$(( $(box | wc -l) - 1 ))"; fi
     fi ;;
   list-clients) ;;
   send-keys)
@@ -320,6 +324,24 @@ class GoalRearm(RearmBase):
         self.assertFalse([c for c in keys(self.tmux) if c[-1] == "Enter"])
         alerts = [m for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
         self.assertEqual(len(alerts), 1)
+        self.assertIn("read 0 of", alerts[0]["text"])  # issue #364: an empty prompt really is empty
+        self.assertIn("the box reads empty", alerts[0]["text"])
+        self.assertNotIn("in the box", alerts[0]["text"].split("the box reads empty")[1])
+
+    def test_an_unreadable_box_after_typing_says_text_may_be_left(self):
+        """issue #364: the typed /goal sat in the box, but the read found no box at the cursor, so it said `read 0`
+        and nothing about the text left behind. A box that can't be read back is not an empty one."""
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".hide", "w").close()
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: typed text did not land")
+        self.assertFalse([c for c in keys(self.tmux) if c[-1] == "Enter"])
+        self.assertFalse([c for c in keys(self.tmux) if c[-1] == "C-c"])  # no blind C-c on a box it can't read
+        alerts = [m["text"] for m in mesh.read_inbox("ROUTE", all_msgs=True) if "GOAL-REARM FAILED lane" in m.get("text", "")]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("could not be read back", alerts[0])
+        self.assertIn("text may still be in the box", alerts[0])
+        self.assertIn("no empty prompt at the cursor", alerts[0])
 
     def test_a_tail_drawn_late_still_lands(self):
         """Live finding: the TUI draws the last chunk a moment after send-keys, so one read right away said the /goal
@@ -940,6 +962,94 @@ class ManualVerb(RearmBase):
             p.kill()
             p.wait()
             p.stdout.close()
+
+# issue #364: a TUI with no cap on its input box (each typed key echoed in raw mode, the terminal wraps and scrolls),
+# so a typed text taller than the pane pushes its prompt row off the top of the screen.
+UNCAPPED_TUI = r"""import os, sys, termios, tty
+fd = sys.stdin.fileno()
+tty.setraw(fd)
+os.write(1, b"earlier output\r\n\r\n\xe2\x9d\xaf ")
+while True:
+    b = os.read(fd, 4096)
+    if not b:
+        break
+    os.write(1, b)
+"""
+
+
+class RealShortPane(unittest.TestCase):
+    """issue #364 on a real tmux server (its own TMUX_TMPDIR and socket): a long /goal typed into a pane shorter than
+    the text reads back whole enough to land; the same text in a pane tall enough to hold it is the control."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from own_tmux import kill_own_tmux
+        self.tmp = tempfile.mkdtemp(prefix="rearm364-")
+        self.sock = "rearm364-%d" % os.getpid()
+        self.tui = os.path.join(self.tmp, "tui.py")
+        with open(self.tui, "w") as f:
+            f.write(UNCAPPED_TUI)
+        # the socket path must fit a unix socket name: run_all's nested TMPDIR is too long for it
+        self.tmuxdir = tempfile.mkdtemp(prefix="r364-", dir="/tmp")
+        env = {"TMUX_TMPDIR": self.tmuxdir, "FLEET_TMUX_SOCKET": self.sock, "FLEET_GOAL_REARM_GAP": "0",
+               "FLEET_STATE": os.path.join(self.tmp, "state"), "TMUX": None}
+        self._saved = {k: os.environ.get(k) for k in env}
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(shutil.rmtree, self.tmuxdir, True)
+        self.addCleanup(self._restore)
+        self.addCleanup(kill_own_tmux, self.sock)
+
+    def _restore(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def pane(self, rows, name):
+        out = subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-P", "-F",
+                              "#{pane_id}", "-s", name, "-x", "60", "-y", str(rows),
+                              "%s %s" % (sys.executable, self.tui)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        pane = out.stdout.strip()
+        end = time.time() + 10
+        while time.time() < end:
+            s = mesh._read_screen(pane)
+            if s and s[0] and "\u276f" in s[0]:
+                return pane
+            time.sleep(0.05)
+        self.fail("the TUI never drew its prompt")
+
+    def typed_read(self, rows, name):
+        pane = self.pane(rows, name)
+        cond = ("/goal " + "Tend the garden beds in the order of the plan and log what grew. " * 12)[:700]
+        ok, _ = mesh._type_chunks(pane, cond)
+        self.assertTrue(ok)
+        want = mesh._squash(cond)
+        end = time.time() + 10
+        box = None
+        while time.time() < end:
+            box, _, _ = mesh._box(pane, want, mesh.REARM_SPAN)
+            if box and mesh._squash(box).endswith(want[-mesh.REARM_CHUNK:]):
+                break
+            time.sleep(0.05)
+        return box, want
+
+    def test_control_a_pane_that_holds_the_whole_text_reads_it(self):
+        box, want = self.typed_read(30, "tall")
+        self.assertEqual(mesh._squash(box), want)
+
+    def test_a_pane_shorter_than_the_text_reads_its_tail(self):
+        box, want = self.typed_read(8, "short")
+        print("issue #364 short pane: read %d of %d chars" % (len(mesh._squash(box or "")), len(want)))
+        self.assertTrue(box and mesh._ours(box, want), "read %r" % box)
+        self.assertTrue(mesh._squash(box).endswith(want[-mesh.REARM_CHUNK:]))
+        self.assertNotEqual(mesh._squash(box), want)  # the head scrolled off: a tail read, not the whole text
 
 
 if __name__ == "__main__":
