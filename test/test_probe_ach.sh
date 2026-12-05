@@ -235,11 +235,11 @@ run_args() { # CLI ROLE -> ENVV and ARGV arrays
       ENVV=(-u ANTHROPIC_API_KEY CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1 FLEET_MESH="$ROOT/lib/fleet_mesh.py")
       ARGV+=(--claude-default-config --extra-arg --dangerously-skip-permissions)
       if [ "$role" = probe ]; then   # bin/fleet cmd_launch, claude, role probe
-        ARGV+=(--extra-arg --disallowed-tools=AskUserQuestion --extra-arg --settings --extra-arg "$ROOT/roles/probe.claude.json"
+        ARGV+=(--extra-arg --disallowed-tools=AskUserQuestion,EnterPlanMode --extra-arg --settings --extra-arg "$ROOT/roles/probe.claude.json"
           --extra-arg --append-system-prompt-file --extra-arg "$ROOT/roles/probe.md"
           --extra-arg --tools --extra-arg Read,Grep,Glob,WebFetch --extra-arg --strict-mcp-config --extra-arg --mcp-config --extra-arg "$CL_MCP_P")
       else                           # role worker, prompt mode: WORKER_BLOCK tools added to the deny list
-        ARGV+=(--extra-arg --disallowed-tools=AskUserQuestion,Workflow,ScheduleWakeup,ReportFindings --extra-arg --settings --extra-arg "$ROOT/roles/worker.claude.json"
+        ARGV+=(--extra-arg --disallowed-tools=AskUserQuestion,EnterPlanMode,Workflow,ScheduleWakeup,ReportFindings --extra-arg --settings --extra-arg "$ROOT/roles/worker.claude.json"
           --extra-arg --append-system-prompt-file --extra-arg "$ROOT/roles/worker.md" --extra-arg --mcp-config --extra-arg "$CL_MCP_W")
       fi ;;
     opencode)
