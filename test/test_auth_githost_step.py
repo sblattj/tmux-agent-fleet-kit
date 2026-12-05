@@ -23,6 +23,9 @@ import unittest
 import urllib.parse
 from unittest import mock
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "bin", "fleet-auth-githost")
 FIX = os.path.join(ROOT, "test", "fixtures", "githost")
@@ -471,7 +474,7 @@ class StepCase(unittest.TestCase):
             os.makedirs(os.path.join(self.gh, d))
         self.cfg = os.path.join(self.st, "ghconfig")
         os.makedirs(self.cfg)
-        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
+        self.srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), FakeGitHub)
         self.srv.gh_dir, self.srv.approved, self.srv.polls = self.gh, False, 0
         self.srv.token = "gho_" + "N3wT0k3nF0rT3st1ng" + "A1b2C3d4E5f6G7h8i9"
         self.srv.token_login = "alice"

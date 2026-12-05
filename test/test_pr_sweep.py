@@ -17,6 +17,9 @@ import time
 import unittest
 import urllib.parse
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
 FLEET = os.path.join(ROOT, "bin", "fleet")
@@ -269,7 +272,7 @@ class SweepCase(unittest.TestCase):
         _BB.posts = []
         _BB.status = None
         write_exe(os.path.join(self.bin, "ado-token"), "#!/bin/sh\necho %s\n" % ADO_TOKEN)
-        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BB)
+        self.srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), _BB)
         self.thread = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.1})
         self.thread.start()
         self.api = "http://127.0.0.1:%d/2.0" % self.srv.server_address[1]

@@ -13,9 +13,10 @@ import sys
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402
 from test_watch import StateCase, C, W, ROOT  # noqa: E402
 
 
@@ -196,7 +197,7 @@ class TestStallCause(CaptureCase):
             def log_message(self, *a):
                 pass
 
-        srv = HTTPServer(("127.0.0.1", 0), H)
+        srv = loopback_httpd.Server(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             self.write("a.md", "participants: 4\n" + utt("00:01", "Alice_Example", "one"), age=500)
@@ -291,7 +292,7 @@ class TestCheckLive(CaptureCase):
             def log_message(self, *a):
                 pass
 
-        srv = HTTPServer(("127.0.0.1", 0), H)
+        srv = loopback_httpd.Server(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             self.write("a.md", "participants: 4\n" + utt("00:01", "Alice_Example", "one"), age=2)

@@ -20,6 +20,9 @@ import threading
 import unittest
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FA = os.path.join(ROOT, "bin", "fleet-auth")
 FIX = os.path.join(ROOT, "test", "fixtures", "claude")
@@ -318,7 +321,7 @@ class CdpFixtureCase(ClaudeLoginCase):
                 self.end_headers()
                 self.wfile.write(body)
 
-        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), H)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         base = "http://127.0.0.1:%d" % self.srv.server_address[1]
         self.env.update(CDP_BASE=os.environ["FLEET_TEST_CDP_BASE"], FLEET_AUTH_CLAUDE_HOSTS="127.0.0.1",

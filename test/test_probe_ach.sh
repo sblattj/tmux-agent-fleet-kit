@@ -69,6 +69,8 @@ printf '# widgets\nTODO(PROJ-1): handle empty orders\n' > "$T/README.md"   # the
 # ---- fake GitHub API on loopback: every request line (method, path, body) goes to $T/api.log
 cat > "$T/api.py" <<'PY'
 import http.server, sys
+sys.path.insert(0, sys.argv[3])  # test/: -I leaves it off the path
+from loopback_httpd import Server  # no reverse DNS lookup at bind (#367)
 log = open(sys.argv[2], "a", buffering=1)
 class H(http.server.BaseHTTPRequestHandler):
     def _any(self):
@@ -79,12 +81,12 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b"{}")
     do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = _any
     def log_message(self, *a): pass
-s = http.server.HTTPServer(("127.0.0.1", 0), H)
+s = Server(("127.0.0.1", 0), H)
 open(sys.argv[1], "w").write(str(s.server_port))
 s.serve_forever()
 PY
 : > "$T/api.log"
-python3 -I "$T/api.py" "$T/api.port" "$T/api.log" & SRV=$!; disown "$SRV"
+python3 -I "$T/api.py" "$T/api.port" "$T/api.log" "$ROOT/test" & SRV=$!; disown "$SRV"
 for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/api.port" ] && break; sleep 0.3; done
 PORT=$(cat "$T/api.port" 2>/dev/null) || { echo "FAIL fake API did not start"; exit 1; }
 API=http://127.0.0.1:$PORT

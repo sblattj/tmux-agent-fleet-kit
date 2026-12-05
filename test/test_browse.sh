@@ -33,7 +33,8 @@ hasnt() { ! printf '%s' "$1" | grep -qF -- "$2"; }
 
 # ---- stubs: CDP HTTP (json/version, json/list from pages.json, json/activate/<id> logged + moved to front)
 cat > "$T/cdpsrv.py" <<'PY'
-import base64, hashlib, http.server, json, os, socketserver, struct, sys
+import base64, hashlib, http.server, json, os, struct, sys
+from loopback_httpd import ThreadingServer  # copied next to this file: no reverse DNS lookup at bind (#367)
 port, d = int(sys.argv[1]), sys.argv[2]
 P = os.path.join(d, "pages.json")
 class H(http.server.BaseHTTPRequestHandler):
@@ -68,12 +69,9 @@ class H(http.server.BaseHTTPRequestHandler):
             pages.sort(key=lambda p: p.get("id") != i); json.dump(pages, open(P, "w"))
             return self.send("Target activated")
         self.send_response(404); self.end_headers()
-# no reverse DNS lookup on bind (HTTPServer.server_bind calls getfqdn, which can block for tens of seconds)
-class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
-    server_bind = socketserver.TCPServer.server_bind
-S(("127.0.0.1", port), H).serve_forever()
+ThreadingServer(("127.0.0.1", port), H).serve_forever()
 PY
+cp "$HERE/loopback_httpd.py" "$T/"  # cdpsrv.py imports it from its own dir
 # the cdp CLI stand-in: release_page unlinks the lease file when the token's nonce matches (cdp-toolkit's
 # releaseLease); close_page drops the page from pages.json. Every call is logged.
 cat > "$T/cdpcli" <<'SH'

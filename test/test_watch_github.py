@@ -11,6 +11,9 @@ import sys
 import threading
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
 FIX = os.path.join(ROOT, "test", "fixtures", "watch", "github")
@@ -520,7 +523,7 @@ class RealUrllibLayer(unittest.TestCase):
     """The default HTTP layer (urllib raises HTTPError on 304/429) against a loopback server."""
 
     def setUp(self):
-        self.srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        self.srv = loopback_httpd.Server(("127.0.0.1", 0), _Handler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.api = "http://127.0.0.1:%d" % self.srv.server_port
 

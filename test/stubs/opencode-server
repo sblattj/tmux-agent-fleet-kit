@@ -18,7 +18,9 @@
 # $FLEET_STATE/oc-stub.json ({"OC_STUB_STATUS": "0", ...}) read at start.
 # argv is recorded to $FLEET_STATE/oc-argv/<port>. A tmux pane does not inherit the test's env, so the tests bake
 # FLEET_STATE and OC_STUB_KNOWN into a wrapper that execs this file.
-import http.server, json, os, socketserver, sys, threading, time
+import http.server, json, os, sys, threading, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # test/
+from loopback_httpd import Server  # noqa: E402  (no reverse DNS lookup at bind, #367)
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1])
 given = args[args.index("-s") + 1] if "-s" in args else None
@@ -83,6 +85,4 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, {"id": sid}) if ok else self.reply(404, {"name": "NotFoundError"})
         self.reply(404, {})
 
-# no reverse DNS lookup on bind (HTTPServer.server_bind calls getfqdn, which can block for tens of seconds)
-http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+Server(("127.0.0.1", port), H).serve_forever()
