@@ -31,6 +31,9 @@ import tempfile
 import threading
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FLEET = os.path.join(ROOT, "bin", "fleet")
 LIB = os.path.join(ROOT, "lib")
@@ -97,7 +100,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 class TLSRelay:
     def __init__(self, cert, key):
-        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), _Handler)
         sc = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         sc.load_cert_chain(cert, key)
         self.srv.socket = sc.wrap_socket(self.srv.socket, server_side=True)

@@ -16,6 +16,9 @@ import tempfile
 import threading
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FA = os.path.join(ROOT, "bin", "fleet-auth")
 FIX = os.path.join(ROOT, "test", "fixtures", "githost")
@@ -173,7 +176,7 @@ class GitHostCase(unittest.TestCase):
         self.gh = os.path.join(self.st, "gh")
         for d in ("tokens", "active"):
             os.makedirs(os.path.join(self.gh, d))
-        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAPI)
+        self.srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), FakeAPI)
         self.srv.gh_dir = self.gh
         # shutdown() in tearDown waits up to one poll_interval (0.5 s by default)
         threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()

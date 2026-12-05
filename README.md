@@ -991,6 +991,8 @@ Tests never see the caller's secrets (#321). `run_all.py` also drops every secre
 
 CI (`.github/workflows/tests.yml`) runs the suite on macOS and Linux for every push and pull request. Every push, main included, gets a finished run: each commit has a concurrency group of its own, so a later push never cancels or replaces it. Only a pull request's newer run cancels the older one (#341).
 
+A test's HTTP server binds through `test/loopback_httpd.py` (`Server`, `ThreadingServer`, or `python3 test/loopback_httpd.py --port P --directory D` in place of `python3 -m http.server`), never through `http.server` or `socketserver` directly (#367). The standard library's `server_bind` calls `socket.getfqdn`, a reverse DNS lookup that took about 35 s per bind on GitHub's macOS runner before the port was open. `test/test_loopback_httpd.py` fails on any test file that builds one of those servers itself, and binds the helper with `getfqdn` made to fail.
+
 A test never reaches the human's screen. Code that notifies (a tmux `display-message -c`, an `osascript` notification) runs against the test's own tmux socket or a stub; with no `FLEET_TMUX_SOCKET` it would reach the default tmux server, which is the human's. `test/test_auth_githost_step.py` stubs `FLEET_AUTH_TMUX` and `FLEET_AUTH_OSASCRIPT` for the whole module and fails if a `tmux` or `osascript` spy on PATH is called (#317).
 
 ### ROUTE lane eval (live, opt-in)

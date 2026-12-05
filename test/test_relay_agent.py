@@ -23,7 +23,6 @@ import os
 import re
 import shutil
 import signal
-import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -42,6 +41,7 @@ AGENT = os.path.join(LIB, "fleet_relay_agent.py")
 sys.path.insert(0, LIB)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bounded_case import BoundedCase  # noqa: E402  per-test bound + TIME line (#366)
+from loopback_httpd import ThreadingServer as _LoopbackServer  # noqa: E402  no getfqdn at bind (#366, #367)
 # Optional second backend: a checkout of deploy/relay/cloudflare with node_modules installed (npm ci). When set, the
 # same cases also run against the Cloudflare Worker + Durable Object under `wrangler dev --local` (no account used).
 CF_DIR = os.environ.get("FLEET_RELAY_TEST_CF_DIR", "")
@@ -935,15 +935,6 @@ class TestRelayJoinTools(RelayAgentBase):
         p = c.fleet("relay", "join", "--name", "c", "--endpoint", self.relay.url)
         self.assertIn("STEP cloudflared todo    cloudflared not found and no brew/bun/npm", p.stdout)
         self.assertIn("JOIN INCOMPLETE", p.stdout)
-
-
-class _LoopbackServer(http.server.ThreadingHTTPServer):
-    """A test server with no reverse DNS lookup at bind (#366: socket.getfqdn cost 35 s on macOS CI)."""
-    daemon_threads = True
-
-    def server_bind(self):
-        socketserver.TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
 
 
 class TestRelayServerBind(BoundedCase):

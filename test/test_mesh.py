@@ -10,6 +10,9 @@ import threading
 import time
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
 
@@ -78,7 +81,7 @@ class MeshBase(unittest.TestCase):
             with open(p, "w") as f:
                 f.write(body)
             os.chmod(p, 0o755)
-        self.srv = http.server.HTTPServer(("127.0.0.1", 0), Recorder)
+        self.srv = loopback_httpd.Server(("127.0.0.1", 0), Recorder)
         self.srv.posts = []
         self.port = self.srv.server_address[1]
         # a short poll interval: shutdown() in tearDown blocks until the loop next wakes (default 0.5 s per test)

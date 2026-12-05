@@ -173,7 +173,7 @@ json.dump(pages,open(sys.argv[1],"w"))' "$T/cdpsrv/json/list"
 : > "$CDP_ARTIFACT_DIR/origin-chrome-P0.json"
 : > "$CDP_ARTIFACT_DIR/origin-chrome-GONE.json"
 CDPPORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-python3 -m http.server "$CDPPORT" --bind 127.0.0.1 --directory "$T/cdpsrv" >/dev/null 2>&1 &
+python3 "$HERE/loopback_httpd.py" --port "$CDPPORT" --directory "$T/cdpsrv" >/dev/null 2>&1 &  # no getfqdn at bind (#367)
 CDPPID=$!
 for _ in $(seq 50); do curl -s -m 1 "http://127.0.0.1:$CDPPORT/json/list" >/dev/null 2>&1 && break; sleep 0.1; done
 tabs_txt=$(FLEET_CDP_URL=http://127.0.0.1:$CDPPORT "$LC" tick)

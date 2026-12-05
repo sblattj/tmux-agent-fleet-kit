@@ -20,6 +20,9 @@ import threading
 import types
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
 sys.path.insert(0, LIB)
@@ -663,7 +666,7 @@ class TestReadVerbs(Base):
 class TestGhGet(Base):
     @classmethod
     def setUpClass(cls):
-        cls.srv = http.server.HTTPServer(("127.0.0.1", 0), _GH)
+        cls.srv = loopback_httpd.Server(("127.0.0.1", 0), _GH)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
 
     @classmethod
@@ -730,7 +733,7 @@ class TestProbeAuthIssue138(Base):
 
     @classmethod
     def setUpClass(cls):
-        cls.srv = http.server.HTTPServer(("127.0.0.1", 0), _GH)
+        cls.srv = loopback_httpd.Server(("127.0.0.1", 0), _GH)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
 
     @classmethod
