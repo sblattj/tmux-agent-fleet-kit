@@ -33,6 +33,7 @@ import hmac
 import json
 import os
 import re
+import socketserver
 import sqlite3
 import threading
 import time
@@ -392,6 +393,19 @@ def _admin_token(path):
     return token
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        # http.server.HTTPServer.server_bind calls socket.getfqdn(host), a reverse DNS lookup that took 35 s per
+        # start on GitHub's macOS runners (#366, the same trap as #218). The name is only used in logs, so keep
+        # the address.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(prog="fleet_relay_server.py", description="fleet-to-fleet store-and-forward relay")
@@ -407,8 +421,7 @@ def main(argv=None):
     if a.ttl <= 0:
         raise SystemExit("--ttl must be positive")
     relay = Relay(Path(a.data), a.ttl, _admin_token(a.admin_token_file))
-    with ThreadingHTTPServer((a.bind, a.port), Handler) as server:
-        server.daemon_threads = True
+    with Server((a.bind, a.port), Handler) as server:
         server.relay = relay
         print("PORT %d" % server.server_address[1], flush=True)
         print("READY", flush=True)

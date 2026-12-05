@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import signal
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -690,7 +691,7 @@ class _DropProxy:
             def do_POST(self):
                 self._forward("POST")
 
-        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv = _LoopbackServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True
         self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -936,6 +937,46 @@ class TestRelayJoinTools(RelayAgentBase):
         self.assertIn("JOIN INCOMPLETE", p.stdout)
 
 
+class _LoopbackServer(http.server.ThreadingHTTPServer):
+    """A test server with no reverse DNS lookup at bind (#366: socket.getfqdn cost 35 s on macOS CI)."""
+    daemon_threads = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+class TestRelayServerBind(BoundedCase):
+    """#366: the relay server opens its port without a reverse DNS lookup. http.server's server_bind calls
+    socket.getfqdn(host), which took 35 s per start on GitHub's macOS runner (the same trap as #218)."""
+
+    def test_server_starts_without_getfqdn(self):
+        root = tempfile.mkdtemp(prefix="tafk-relay-bind-")
+        self.addCleanup(shutil.rmtree, root, True)
+        tok = os.path.join(root, "admin.tok")
+        _secret(tok, "admin-" + os.urandom(8).hex())
+        code = ("import socket, runpy, sys\n"
+                "def no(*a):\n"
+                "    raise SystemExit('FAIL socket.getfqdn called')\n"
+                "socket.getfqdn = no\n"
+                "sys.argv = [sys.argv[1], '--data', sys.argv[2], '--port', '0', '--admin-token-file', sys.argv[3]]\n"
+                "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        p = subprocess.Popen([sys.executable, "-c", code, SERVER, os.path.join(root, "data"), tok],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             universal_newlines=True, start_new_session=True)
+        self.addCleanup(p.wait, 10)
+        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
+        out = []
+        for ln in p.stdout:
+            out.append(ln)
+            if ln.strip() == "READY" or ln.startswith("FAIL"):
+                break
+        self.assertIn("READY\n", out, "".join(out))
+        port = int([ln for ln in out if ln.startswith("PORT ")][0].split()[1])
+        with urllib.request.urlopen("http://127.0.0.1:%d/v1/health" % port, timeout=10) as r:  # it serves
+            self.assertEqual(r.status, 200)
+
+
 class _Redirector(http.server.BaseHTTPRequestHandler):
     seen = []
 
@@ -968,7 +1009,7 @@ class TestHttpClient(BoundedCase):
 
     def test_redirect_not_followed_and_user_agent_sent(self):
         A = self.A
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Redirector)
+        srv = _LoopbackServer(("127.0.0.1", 0), _Redirector)
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
