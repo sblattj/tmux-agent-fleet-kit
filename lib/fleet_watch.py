@@ -955,6 +955,17 @@ class Engine:
             result["prSweep"] = "failed"
             result["prSweepFailure"] = {"failedAt": iso(now), "reason": type(e).__name__}
             return
+        try:  # issue #369: refresh the merged-PR ranking when due (prSweep.rankEveryHours), after the sweep so a
+            # limit the sweep hit is in the #281 ledger first; a new ranking re-runs the repo call (no network)
+            rk = _load("fleet_pr_repos_rank")
+            line = rk.refresh_if_due(ps, self.state, env=self.env, now=now)
+            if line:
+                wlog(self.state, line)
+                result["prSweepRank"] = line
+                if line.startswith(rk.SAVED):
+                    r["repoAsk"] = _load("fleet_pr_repos").reconcile(self.state, ps, r.get("seen") or [])
+        except Exception as e:  # noqa: BLE001  the ranking never stops the sweep
+            wlog(self.state, "repos rank failed: %s" % type(e).__name__)
         every = ps.get("everyMin") if isinstance(ps.get("everyMin"), int) and ps["everyMin"] > 0 else 15
         sent = st.get("sent") if isinstance(st.get("sent"), dict) else {}
         tickets = st.get("tickets") if isinstance(st.get("tickets"), dict) else {}

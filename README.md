@@ -545,6 +545,7 @@ fleet pr-loop check-ack acme/widget#12 snap.json audit --call Q12   # the human 
 fleet pr-loop discover                   # PENDING / TASK-CANDIDATE lines from the prSweep hosts in watch.json
 fleet pr-loop repos ls                   # the repos the sweep acts on (prSweep.repos) and the suggestion
 fleet pr-loop repos accept acme/widget   # list a repo by hand (your shell or DECIDE only)
+fleet pr-loop repos suggest              # rank repos by how much lands through merged PRs (read-only; --json)
 fleet pr-loop babysit /tmp/snaps.jsonl   # WATCH only: WORK / SKIP / HEAVY / LANE / QUIET per PR (issue #355)
 fleet pr-loop migrate                    # dry run: MOVE parked loop lanes with no open call to WATCH, RETIRE hints
 ```
@@ -603,6 +604,14 @@ subject read of that owner's PRs then runs as that account, and a PR by any list
   `start` and `wake` refuse. Each pass WATCH writes the repos holding your open PRs that are not listed to
   `prSweep.suggestedRepos` and asks DECIDE once (`Babysit PRs in these repos? +a/b ...`); only your answer there (or
   `fleet pr-loop repos accept` in your own shell) copies them into `repos`. Tickets are not filtered.
+- Ranked suggestions (issue #369): `fleet pr-loop repos suggest` lists the repos on your GitHub accounts pushed in the
+  last 30 days and, per repo, counts default-branch commits, how many of the last 40 came from a merged PR and the open
+  PRs, then ranks repos that mostly land through PRs (`--days`, `--sample`, `--min-share`, `--min-commits`,
+  `--max-repos`, `--owner`, `--deadline`, `--json`, `--no-write`). Run it any time to refresh. WATCH also refreshes it
+  on its own once every `prSweep.rankEveryHours` (default 24, `0` turns it off). The qualifying repos you have not
+  listed join the sweep's DECIDE call, ranked first with their numbers
+  (`+acme/widget (25 commits, 38/40 via merged PRs, 0 open)`). It still only suggests: nothing is added without your
+  answer.
 - A PR is `waiting-on-us`, `waiting-on-them` or `done`. You are its author when you opened it or its ticket (from the
   title or branch) is yours, so a bot-opened PR on your ticket counts; else its reviewer when you are listed.
 - The loop lane evaluates, asks DECIDE once per item, never posts without your answer, records each pass with

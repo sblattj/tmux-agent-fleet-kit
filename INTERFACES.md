@@ -1518,6 +1518,8 @@ fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--config F]
 fleet pr-loop snapshot bitbucket|gitlab|ado <repo path>#<n> [--config F] [--host-name N]
 fleet pr-loop discover [--config F] [--out FILE] [--json] [--ticket-re RX]
 fleet pr-loop repos ls [--json] | accept <repo>... | drop <repo>...   (#354: the human's list of repos the sweep acts on)
+fleet pr-loop repos suggest [--days N] [--sample N] [--min-share P] [--min-commits N] [--max-repos N] [--owner LOGIN]...
+                            [--deadline SEC] [--json] [--no-write] [--config F]   (#369: rank repos by merged-PR share)
 fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>` or nothing; used by fleet park)
 ```
 
@@ -1706,6 +1708,7 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   "repos": ["<owner>/<repo>", "<org>/<project>/<repo>", ...],   #354: the only repos the sweep and loops act on;
                                                           missing or [] = none (the human's list, below)
   "suggestedRepos": ["<repo path>", ...],                     #354: written by discover, never read as a list
+  "rankEveryHours": 24,                                       #369: WATCH re-ranks repos when the ranking is this old; 0 = off
   "watchBabysits": true,                                      default true: WATCH babysits cheap PRs, lanes only for heavy work (#355)
   "hosts": [{"kind": "github", "name": "gh", "me": "login"},  me optional (else `gh api user`)
             {"kind": "github", "name": "gh-2", "account": "<login>"},  a second gh account: its token
@@ -1752,6 +1755,30 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
     (`FLEET_ROLE` empty or `decide`) may change it (else `REFUSED`, exit 3). Every change is logged to
     `$FLEET_STATE/pr-sweep/repos-log.jsonl` `{at, by, how, added, dropped, callId?, answer?}`. A watch.json with `//`
     comment lines is never rewritten (`accept` fails and says to edit it by hand; the suggestion is not written).
+  - Ranking (#369, lib/fleet_pr_repos_rank.py): `fleet pr-loop repos suggest` (any role; read-only on GitHub) reads,
+    per github entry, the logins it names (`account` or `me`, then `owners`; none = gh's own login via `viewer`): one
+    GraphQL page at a time of `repositoryOwner.repositories` by pushed date, forks and archived left out, stopping at
+    the window start (`--days`, default 30) or `--max-repos` (default 60). Then one GraphQL read per repo: the default
+    branch's `history(since:)` totalCount, how many of its last `--sample` (default 40) commits have a merged
+    `associatedPullRequests`, and `pullRequests(states:OPEN)`. A row qualifies at share >= `--min-share` (default 0.5)
+    and commits >= `--min-commits` (default 3); rows sort by share, then commits. A repo with no default branch is a
+    `skipped` row; a non-GitHub host is a `skipped` host. Calls go through the sweep's `gh` wrapper (spacing, 60 s per
+    call); an account resting in the sweep's backoff (#281, `pr-sweep/backoff.json`) gets no call, and a rate limit
+    hit here goes into that ledger and stops every later read on that entry's token; `--deadline` (default 300 s) bounds the run and
+    leaves a partial ranking with a `run` error; any other error is one `errors` row `{scope, error}` and the rest go
+    on. Output: a table (`REPO COMMITS VIA-PR SHARE OPEN TRUNK QUALIFIES`, then `SKIP`, `ERROR` and one `OK` line) or
+    `--json` `{at, since, params, rows: [{repo, commits, viaPR, sampled, share, openPRs, trunk, listed, qualifies}],
+    errors, skipped}`. Unless `--no-write`, `--config` or `--owner` (a narrowed view), the result goes to
+    `$FLEET_STATE/pr-sweep/repos-rank.json`; a run that ranked nothing and hit errors keeps the previous file.
+    WATCH's pass re-ranks after its sweep (so a limit the sweep hit is already in the #281 ledger) when that file is
+    missing or `prSweep.rankEveryHours` old (default 24, 0 = off) and no attempt ran in the last hour
+    (`pr-sweep/repos-rank-attempt.json`), logs `repos rank: saved N repos, Q qualify, E errors`, and on a saved
+    ranking runs the repo call again in the same pass. The repo call reads the file with no network: when it is under
+    7 days old, its qualifying rows not on `repos` (at most 10) join the suggestion, and the question lists them first
+    in rank order with their numbers (`+a/b (25 commits, 38/40 via merged PRs, 0 open)`) and the cached run's window,
+    then the repos holding the
+    human's open PRs. A missing or older file leaves the open-PR suggestion alone. Nothing is ever accepted without the
+    human's answer.
   - `fleet watch check` refuses a `repos` or `suggestedRepos` that is not a list of 2 to 4 part repo paths;
     `pr_sweep_warnings` names a block with hosts but no list.
 - Accounts (#247): a github entry with neither `account` nor `auth` runs `gh` as is, so gh (or a wrapper) picks the account. With `auth` (wins) or `account`, every `gh` read for that entry (`api user`, the searches, the graphql snapshot, the ticket lookup) runs with `GH_TOKEN` set to that token. A bad account is one host error; the other hosts still report.

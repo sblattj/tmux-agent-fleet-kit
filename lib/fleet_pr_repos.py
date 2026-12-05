@@ -20,6 +20,10 @@ The human can also run, in their own shell (agent roles but DECIDE are refused):
   fleet pr-loop repos ls [--json]              the list, the suggestion and the pending call
   fleet pr-loop repos accept <repo>...         add to prSweep.repos (and drop from suggestedRepos)
   fleet pr-loop repos drop <repo>...           remove from prSweep.repos
+  fleet pr-loop repos suggest [--json] ...     issue #369: rank repos by how much lands through merged PRs (read-only
+                                               on GitHub; any role). The ranking (pr-sweep/repos-rank.json) joins the
+                                               suggestion: qualifying repos not on the list are offered first, with
+                                               their numbers (fleet_pr_repos_rank).
 
 State: $FLEET_STATE/pr-sweep/repos-ask.json {"pending": {callId, offered, at}, "offered": [...], "lastCallId",
 "lastOutcome"}. watch.json is rewritten in place (tmp + rename, mode kept); a file with comments is never
@@ -230,9 +234,22 @@ def _save_ask(state, d):
     os.replace(tmp, p)
 
 
-def question(offer):
-    return ("Babysit PRs in these repos? %s. The PR sweep acts only on prSweep.repos; these hold your open PRs "
-            "(authored or reviewing) and are not on it." % " ".join("+" + r for r in offer))
+def _rank():
+    import fleet_pr_repos_rank
+    return fleet_pr_repos_rank
+
+
+def question(offer, rows=()):
+    """The call text. ROWS (issue #369): ranked repos from `fleet pr-loop repos suggest`; those in OFFER come first in
+    rank order with their numbers, then the rest (repos holding the human's open PRs), sorted."""
+    by = {r["repo"].casefold(): r for r in rows}
+    first = [r for r in (x["repo"] for x in rows) if r.casefold() in {o.casefold() for o in offer}]
+    rest = [r for r in offer if r.casefold() not in by]
+    parts = ["+%s (%s)" % (r, _rank().describe(by[r.casefold()])) for r in first] + ["+" + r for r in rest]
+    why = ("these hold your open PRs (authored or reviewing) and are not on it." if not first else
+           "none is on it. Ranked first: repos where most recent commits landed through merged PRs (fleet pr-loop "
+           "repos suggest, last %d days)%s." % (rows[0].get("days") or _rank().DAYS, "; the rest hold your open PRs" if rest else ""))
+    return "Babysit PRs in these repos? %s. The PR sweep acts only on prSweep.repos; %s" % (" ".join(parts), why)
 
 
 def _choice(row):
@@ -277,6 +294,11 @@ def reconcile(state=None, cfg=None, seen=(), may_ask=True):
     try:
         import fleet_mesh as mesh
         cfg = cfg if cfg is not None else (sweep_block(state) or {})
+        try:  # issue #369: the cached ranking (no network); missing or stale = the open-PR suggestion alone
+            rows = _rank().ranked(state, cfg)
+        except Exception:  # noqa: BLE001
+            rows = []
+        seen = list(seen) + [r["repo"] for r in rows]
         sug = suggest(cfg, seen)
         said = []
         ps = sweep_block(state)
@@ -310,7 +332,7 @@ def reconcile(state=None, cfg=None, seen=(), may_ask=True):
         if not new or not may_ask:
             return "; ".join(said) or None
         frm = os.environ.get("FLEET_NAME") or "WATCH"
-        res = mesh.t_decision_open({"from": frm, "question": question(sug), "options": OPTIONS,
+        res = mesh.t_decision_open({"from": frm, "question": question(sug, rows), "options": OPTIONS,
                                     "allow": ["pick", "own", "snooze", "refuse"], "source": "watch"})
         m = re.match(r"opened (Q\d+)", res or "")
         if not m:
@@ -342,6 +364,9 @@ def main(argv):
     for verb in ("accept", "drop"):
         p = sub.add_parser(verb)
         p.add_argument("repos", nargs="+")
+    sub.add_parser("suggest", add_help=False)
+    if argv[:1] == ["suggest"]:  # issue #369: rank repos by merged-PR share (lib/fleet_pr_repos_rank.py)
+        return _rank().main(argv[1:])
     a = ap.parse_args(argv)
     try:
         if a.cmd == "ls":

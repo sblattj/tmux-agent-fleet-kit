@@ -551,6 +551,9 @@ def pr_sweep_errors(ps):
         if key in ps and not (isinstance(ps[key], list) and all(
                 isinstance(r, str) and _SWEEP_REPO.fullmatch(r) for r in ps[key])):
             errs.append("prSweep.%s must be a list of repo paths (owner/repo; ado org/project/repo)" % key)
+    if "rankEveryHours" in ps and (isinstance(ps["rankEveryHours"], bool) or not isinstance(ps["rankEveryHours"], int)
+                                   or ps["rankEveryHours"] < 0):  # issue #369: WATCH's ranking refresh, 0 = off
+        errs.append("prSweep.rankEveryHours must be an int >= 0 (0 turns the automatic ranking off)")
     if not ps.get("hosts") and not ps.get("tickets"):
         errs.append("prSweep needs hosts or tickets")
     return errs

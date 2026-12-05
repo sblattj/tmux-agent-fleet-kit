@@ -43,6 +43,9 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         prSweep.suggestedRepos, the sweep's proposal; accept/drop are the human's (agent roles but DECIDE refused).
         discover reads only PRs in listed repos; sweep, start and wake refuse a PR off the list (REFUSED, exit 3);
         an event wakes only listed loops. lib/fleet_pr_repos.py.
+  fleet pr-loop repos suggest [--json] [--days N] [--min-share P] ...
+        issue #369: rank repos by how much lands through merged PRs (read-only); the sweep's repo call offers the
+        qualifying ones first. lib/fleet_pr_repos_rank.py.
   fleet pr-loop babysit [FILE|-] [--ticket-re RE]
         WATCH's own pass (issue #355, prSweep.watchBabysits on): per PR one line WORK | SKIP | HEAVY | LANE | OWNED |
         QUIET; WORK claims the loop for WATCH (registry lane WATCH). WATCH or the human only. Posts nothing.
@@ -1645,7 +1648,7 @@ def discover(cfg, out_path=None, regex=None, env=None, keep=20, ask=True):
     return {"file": path, "evals": res["evals"], "pending": pending, "owned": owned, "tickets": res["tickets"],
             "errors": res["errors"], "limited": res.get("limited") or [], "backoff": res.get("backoff") or [],
             "noList": not R.allow_list(cfg), "offList": res.get("offList") or 0,
-            "suggested": R.suggest(cfg or {}, seen),
+            "suggested": R.suggest(cfg or {}, seen), "seen": seen,
             "repoAsk": R.reconcile(state_dir(), cfg or {}, seen) if ask else None}
 
 
