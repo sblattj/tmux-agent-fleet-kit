@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.69.2 (2026-12-04)
+
 ### Fixed
 
 - `fleet desks restart` no longer reports `done` and `ROLE-CURRENT ok` when the resumed desk sits at Claude's 'This session belongs to another account' dialog (#361). The #228 verdict took a new live pane with the same session in the roster as "back", but the launcher writes those before its resume proof, so the proof's dialog `FAIL` became a trailing WARN. Now a non-zero `desks up` exit is a WARN only after the launcher printed the desk's own `OK <DESK> cli=` line, and the runner reads the new pane through `lib/fleet_mesh.py restart-idle` (bounded by `FLEET_RESTART_SETTLE`, default 5 s), which also catches the dialog under `--no-proof`. At the dialog the outcome is `FAILED`, names the dialog and pane, leaves the pane for AUTH (`fleet auth ask`), logs no `ROLE-CURRENT ok`, and exits 1. Any other new live pane whose launch proof failed is `FAILED ... live but its launch proof failed`, not done and not `is down`. A relay agent running as a side run of the restarted desk (stopped with its pane) is started again under the same parent and bound, and the outcome line says so, or says why it did not start. Red/green in `test/test_desks_restart_account_dialog.sh`: on the old code 19 checks fail (the dialog cases and a resume that never registered said done, the relay agent stayed down); after the fix all pass, and the #228 control (`desks up` exit 1 after the desk's OK line) is still done with a WARN.
