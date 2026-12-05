@@ -352,9 +352,13 @@ class Agent:
     def run(self):
         core = _core()
         backoff = 1.0
+        first = True
         while True:
             try:
-                self.pump(self.wait)
+                # the first pump of a start does not long-poll, so `ok` shows once the relay answered, not after the
+                # first idle wait (up to 25s, #366); every pump after it long-polls as usual
+                self.pump(0 if first else self.wait)
+                first = False
             except Unreachable as e:
                 self.fails += 1
                 self.set_status("stalled (%d: %s)" % (self.fails, e) if self.fails >= STALL_AFTER else "ok")
