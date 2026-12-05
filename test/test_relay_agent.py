@@ -791,6 +791,76 @@ def _fake_installer(bindir, tool):
             "chmod 755 '" + target + "'\n")
 
 
+class TestRelayPeerFiles(RelayAgentBase):
+    """#362: `fleet relay peer FLEET --files off|on` sets peers.<fleet>.files; join --peer keeps it on a rerun."""
+
+    def _cfg(self):
+        with open(os.path.join(self.a.state, "relay.json")) as f:
+            return json.load(f)
+
+    def _raw(self):
+        with open(os.path.join(self.a.state, "relay.json"), "rb") as f:
+            return f.read()
+
+    def _loaded_files(self):
+        code = "import fleet_relay as r, json; print(json.dumps(r.load_config()['peers']['b']['files']))"
+        p = subprocess.run([sys.executable, "-c", code], env=dict(self.a.env, PYTHONPATH=LIB),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_peer_files_off_then_on_keeps_pub_allow_and_other_keys(self):
+        doc = self._cfg()
+        doc["note"] = "kept"
+        with open(os.path.join(self.a.state, "relay.json"), "w") as f:
+            json.dump(doc, f)
+        self.relay.stop()  # no relay call: the command works with the relay down
+        p = self.a.fleet("relay", "peer", "b", "--files", "off", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("files=off", p.stdout)
+        after = self._cfg()
+        self.assertEqual(after["peers"]["b"], {"pub": self.b.pub, "allow": ["ROUTE"], "files": False})
+        for k in ("self", "relay", "note"):
+            self.assertEqual(after[k], doc[k])
+        self.assertIs(self._loaded_files(), False)
+        show = self.a.fleet("relay", "peer", "b", check=False)
+        self.assertEqual(show.returncode, 0, show.stderr)
+        self.assertIn("files=off", show.stdout)
+        self.assertIn("allow=ROUTE", show.stdout)
+        p = self.a.fleet("relay", "peer", "b", "--files", "on", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIs(self._cfg()["peers"]["b"]["files"], True)
+        self.assertIs(self._loaded_files(), True)
+        self.assertEqual(os.stat(os.path.join(self.a.state, "relay.json")).st_mode & 0o777, 0o600)
+
+    def test_peer_refuses_unknown_peer_and_bad_value_and_leaves_the_file(self):
+        before = self._raw()
+        for args, rc in ((["peer", "zz", "--files", "off"], 1), (["peer", "b", "--files", "maybe"], 2),
+                         (["peer", "Bad_Name", "--files", "off"], 1)):
+            with self.subTest(args=args):
+                p = self.a.fleet("relay", *args, check=False)
+                self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+                self.assertNotIn("Traceback", p.stderr, p.stderr)
+                self.assertEqual(self._raw(), before)
+
+    def test_peer_notes_a_running_agent_must_restart(self):
+        p = self.a.fleet("relay", "peer", "b", "--files", "off")
+        self.assertNotIn("NOTE", p.stdout)  # control: no agent running
+        self.assert_started(self.a, self.a.start())
+        p = self.a.fleet("relay", "peer", "b", "--files", "on")
+        self.assertIn("NOTE the running relay agent still uses the old setting", p.stdout)
+
+    def test_join_peer_rerun_keeps_files_off(self):
+        doc = self._cfg()  # set by hand, so this case is red on the join bug alone
+        doc["peers"]["b"]["files"] = False
+        with open(os.path.join(self.a.state, "relay.json"), "w") as f:
+            json.dump(doc, f)
+        p = self.a.fleet("relay", "join", "--name", "a", "--endpoint", self.relay.url, "--no-tools",
+                         "--peer", "b=%s:ROUTE,DECIDE" % self.b.pub, check=False)
+        self.assertIn("STEP peers      done", p.stdout, p.stdout + p.stderr)
+        self.assertEqual(self._cfg()["peers"]["b"], {"pub": self.b.pub, "allow": ["ROUTE", "DECIDE"], "files": False})
+
+
 class TestRelayJoinTools(RelayAgentBase):
     """join installs missing tools with brew/bun, hands Cloudflare sign-ins to AUTH, never logs in itself."""
 

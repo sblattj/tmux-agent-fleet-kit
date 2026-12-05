@@ -1848,7 +1848,10 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   other check is unchanged. `--trust-ca-file PEM` on `init`, `join`, `admit` and `revoke` sets or uses it.
   `python3 lib/fleet_relay.py check` validates the config and key; `pub` prints this fleet's public key for the peer.
   Optional: `self.files_dir` (where incoming file transfers land) and per peer `"files": false` (refuse its file
-  transfers; default true, a non-bool is a config error).
+  transfers; default true, a non-bool is a config error). `fleet relay peer FLEET --files off|on` sets it (#362): an
+  atomic write of that one key, every other key kept, no key, token or relay call; an unknown peer or bad fleet name
+  is refused with exit 1 and the file untouched; with no `--files` it prints `peer FLEET: files=on|off allow=...`.
+  `join --peer` on a rerun keeps an existing peer's `files` and replaces its `pub` and `allow`.
 - **Outbox items** (`relay/outbox.jsonl`, final when written; seq and append under one flock):
   `{"kind":"msg","id":<32 hex>,"from":FLEET,"to":PEER,"from_lane","to_lane","seq":<per (fleet, peer), from 1>,"ts","text"}`
   and `{"kind":"ack","id":<32 hex>,"of":<msg id>,"from","to","to_lane":<original sender lane or null>,

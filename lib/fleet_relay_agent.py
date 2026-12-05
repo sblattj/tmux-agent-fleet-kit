@@ -9,6 +9,7 @@
   fleet relay admit --admin-token-file PATH [--name FLEET --pub B64 --token-sha256 HEX|--token-file PATH]
                                                      (relay operator, once per fleet)
   fleet relay revoke FLEET --admin-token-file PATH
+  fleet relay peer FLEET [--files on|off]           (show a peer, or accept/refuse its file transfers; no relay call)
 
 Python 3.9+ stdlib only. The relay (lib/fleet_relay_server.py) runs on some host both fleets reach over HTTPS; neither
 fleet opens a listening socket. The local half (relay.json, the outbox, sealing, receive, dedup, order, RELAY-ACK
@@ -898,7 +899,11 @@ def cmd_join(argv):
             doc = json.load(f)
         if not isinstance(doc.get("peers"), dict):
             doc["peers"] = {}  # a list, null or other non-object counts as empty, as load_config reads it (#336)
-        doc["peers"].update(peers)
+        for fleet, peer in peers.items():  # a rerun keeps a peer's files setting (fleet relay peer, #362)
+            prev = doc["peers"].get(fleet)
+            if isinstance(prev, dict) and "files" in prev:
+                peer["files"] = prev["files"]
+            doc["peers"][fleet] = peer
         _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
         _step(results, "peers", "done", "set %s" % ", ".join(sorted(peers)))
     cfg = core.load_config()
@@ -948,12 +953,40 @@ def cmd_join(argv):
     return 0
 
 
+def cmd_peer(argv):
+    """fleet relay peer FLEET [--files on|off]: show a peer's settings, or turn its file transfers on or off (#362).
+    Edits only peers.<fleet>.files in relay.json (atomic, every other key kept); reads no key or token, calls no relay."""
+    core = _core()
+    ap = argparse.ArgumentParser(prog="fleet relay peer")
+    ap.add_argument("fleet", help="a peer fleet already in relay.json")
+    ap.add_argument("--files", choices=("on", "off"), help="accept (on, the default) or refuse (off) its file transfers")
+    a = ap.parse_args(argv)
+    if not core.FLEET_NAME.match(a.fleet):
+        raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.fleet)
+    cfg = core.load_config()  # refuses a broken relay.json before anything is written
+    if a.fleet not in cfg["peers"]:
+        raise AgentError("no peer %s in relay.json (peers: %s); add it with fleet relay join --peer %s=PUB"
+                         % (a.fleet, ", ".join(cfg["peers"]) or "none", a.fleet))
+    if a.files is not None:
+        cfg_path = core.config_path()
+        with open(cfg_path) as f:
+            doc = json.load(f)
+        doc["peers"][a.fleet]["files"] = a.files == "on"
+        _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
+        cfg = core.load_config()
+        if _alive(_row(agent_dir())):  # the agent read relay.json at start (run_main) and keeps that copy
+            print("NOTE the running relay agent still uses the old setting: fleet relay stop, then fleet relay start")
+    p = cfg["peers"][a.fleet]
+    print("peer %s: files=%s allow=%s" % (a.fleet, "on" if p["files"] else "off", ",".join(p["allow"]) or "none"))
+    return 0
+
+
 COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
-            "admit": cmd_admit, "revoke": cmd_revoke}
+            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer}
 USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
          "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | ls | status | stop | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
-         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
+         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
          "  send-file [LANE@]FLEET PATH... [--from LANE] [--wait S] | pub | check\n")
 
 

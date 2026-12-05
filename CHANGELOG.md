@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet relay peer FLEET --files off|on` turns one peer fleet's file transfers off or on (#362). relay.json's per-peer `files` switch (#335) had no command, since `fleet relay join --peer FLEET=PUB[:LANES]` writes only `pub` and `allow`, so refusing one peer's files meant hand-editing relay.json. The new command writes only `peers.<fleet>.files` (atomically, mode 0600, every other key kept), reads no key or token and calls no relay; with no `--files` it prints `peer FLEET: files=on|off allow=...`. An unknown peer or a bad name exits 1 and a bad value exits 2, the file untouched either way.
+
+### Fixed
+
+- A `fleet relay join --peer` rerun no longer drops a peer's `"files": false` (#362): it replaced the whole peer object, so the peer could drop files again. It still replaces `pub` and `allow` and now keeps `files`. Red/green in `test/test_relay_agent.py` (`TestRelayPeerFiles`): on the old code all 4 new cases fail (no `peer` command; the join rerun lost `files`); after the fix all 4 pass, including the running-agent `NOTE`, and the #336 join case still writes a new peer without a `files` key.
+
 ## v0.69.2 (2026-12-04)
 
 ### Fixed
