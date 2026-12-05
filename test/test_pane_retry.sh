@@ -25,11 +25,18 @@ has() { case $1 in *"$2"*) return 0 ;; esac; return 1; }
 
 # the fake tmux: $1 $2 are -L <socket>, $3 the command. Pane-creating calls fail while $T/ptyfail > 0 (text from
 # $T/ptyerr when set); has-session fails while $T/nosession exists; every pane-creating call is counted in $T/calls.
+# With $T/slowfail present, the next pane-creating call waits for the clock's second to tick over, then fails once
+# (issue #365: a failure that comes back in the next second).
 cat > "$T/bin/tmux" <<EOF
 #!/usr/bin/env bash
 case "\$3" in
   new-window|new-session|split-window)
     echo "\$3" >> "$T/calls"
+    if [ -f "$T/slowfail" ]; then
+      rm -f "$T/slowfail"; s=\$(date +%s)
+      while [ "\$(date +%s)" = "\$s" ]; do sleep 0.02; done
+      echo "create window failed: fork failed: Device not configured" >&2; exit 1
+    fi
     k=\$(cat "$T/ptyfail" 2>/dev/null || echo 0)
     if [ "\$k" -gt 0 ]; then
       echo \$((k - 1)) > "$T/ptyfail"
@@ -98,22 +105,35 @@ if [ -f "$ROOT/lib/fleet_tmux_pane.sh" ]; then
   setk 1
   rc=0; tm_new_pane new-session -d -s prs || rc=$?
   t "helper: new-session is retried too" test "$rc/$(ncalls)" = "0/2"
+  # issue #365: the bound is whole seconds, so a failure that comes back after the second ticks over must still be
+  # retried under FLEET_PANE_RETRY=1 (the old helper gave up after 1 try). Start just after a tick, so the helper's
+  # own deadline and the stub's wait share one second.
+  setk 0; touch "$T/slowfail"
+  s=$(date +%s); while [ "$(date +%s)" = "$s" ]; do sleep 0.02; done
+  rc=0; FLEET_PANE_RETRY=1 tm_new_pane new-window -d -P -F '#{pane_id}' -t "=prs:" || rc=$?
+  t "helper: a failure that ends after the second ticks over is retried under FLEET_PANE_RETRY=1 (#365)" \
+    test "$rc/$(ncalls)/$PANE" = "0/2/%77"
+  # FLEET_PANE_RETRY=0 still means no retry at all
+  setk 100000
+  rc=0; FLEET_PANE_RETRY=0 tm_new_pane new-window -d -P -F '#{pane_id}' -t "=prs:" || rc=$?
+  t "helper: FLEET_PANE_RETRY=0 tries once and gives up" test "$rc/$(ncalls)" = "1/1"
 else
   t "helper: lib/fleet_tmux_pane.sh exists" false
 fi
 
-# ---- (5) must-fail control: the pool stays dry past the bound (FLEET_PANE_RETRY=1): each call site gives up within
-# its bound, says why in tmux's own words, and leaves nothing behind
+# ---- (5) must-fail control: the pool stays dry past the bound (FLEET_PANE_RETRY=2): each call site gives up within
+# its bound, says why in tmux's own words, and leaves nothing behind. A 2 s bound and a small backoff scale leave room
+# for several tries even when a loaded CI runner makes the first tmux call slow (issue #365).
 setk 100000
 s=$(date +%s)
-out=$(FLEET_PANE_RETRY=1 "$FLEET" listen --source replay "$T/call.jsonl" --pane-right-of LANEA 2>&1); rc=$?
+out=$(FLEET_PANE_RETRY=2 FLEET_PANE_RETRY_BACKOFF_SCALE=0.1 "$FLEET" listen --source replay "$T/call.jsonl" --pane-right-of LANEA 2>&1); rc=$?
 el=$(( $(date +%s) - s ))
 t "control listen: fails when the pool stays dry (rc $rc)" test $rc -ne 0
 t "control listen: names tmux's error" has "$out" "FAIL tmux: create window failed: fork failed: Device not configured"
 t "control listen: retried, then gave up within its bound (${el}s, $(ncalls) tries)" test "$el" -lt 10 -a "$(ncalls)" -gt 1
 setk 100000
 s=$(date +%s)
-out=$(FLEET_PANE_RETRY=1 "$FLEET" desks restart DECIDE 2>&1); rc=$?
+out=$(FLEET_PANE_RETRY=2 FLEET_PANE_RETRY_BACKOFF_SCALE=0.1 "$FLEET" desks restart DECIDE 2>&1); rc=$?
 el=$(( $(date +%s) - s ))
 t "control restart: fails when the pool stays dry (rc $rc)" test $rc -ne 0
 t "control restart: names tmux's error" has "$out" "could not open a window in tmux session prbg: create window failed: fork failed"

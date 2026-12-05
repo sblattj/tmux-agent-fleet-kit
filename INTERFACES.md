@@ -169,7 +169,8 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   `--split right --of X`. Create the session
   with `tmux new-session -d -s <session>` if `has-session` fails. Nothing else: no terminal-emulator calls.
 - Any other new-window or split-window failure (e.g. `fork failed: Device not configured` when the machine's pty pool
-  runs dry under load) is retried with backoff (0.2, 0.5, 1, then 2 s) for `FLEET_PANE_RETRY` seconds (default 30).
+  runs dry under load) is retried with backoff (0.2, 0.5, 1, then 2 s) for `FLEET_PANE_RETRY` seconds (default 30;
+  0 never retries). The shell helper's clock is whole seconds, so its window is at least N and under N+1 s (#365).
   Both the shell helper and the Python twin (`tmux_new_pane` in lib/fleet_mesh.py) multiply each step by
   `FLEET_PANE_RETRY_BACKOFF_SCALE` (default 1; tests set it small). If it still fails, `FAIL tmux new-window failed (index N): <tmux's error>` (or `split-window`) carries tmux's own
   text (#190).

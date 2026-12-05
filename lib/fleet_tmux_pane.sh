@@ -8,12 +8,15 @@
 # pty failed": any failure is retried with backoff (0.2, 0.5, 1, then 2 s) for FLEET_PANE_RETRY seconds (default 30),
 # except the ones a retry can't fix, which return at once: a taken index, a session that already exists, and a target
 # tmux can't find. FLEET_PANE_RETRY_BACKOFF_SCALE (default 1; tests set it small) multiplies each step, as in the twin.
+# The clock here is whole seconds (bash 3.2 has no EPOCHREALTIME), so the helper gives up only once more than N whole
+# seconds have passed: the window is at least N and under N+1 s, never short of it (issue #365: a whole-second deadline
+# reached with ">=" left 0 to 1 s for N=1, and a failure that came back after the tick got no retry). 0 never retries.
 tm_new_pane() {
-  local ef end delay=0.2 out
+  local ef end delay=0.2 out n=${FLEET_PANE_RETRY:-30}
   PANE= TMERR=
   mkdir -p "$STATE"
   ef=$(mktemp "$STATE/.tmerr.XXXXXX")
-  end=$(( $(date +%s) + ${FLEET_PANE_RETRY:-30} ))
+  end=$(( $(date +%s) + n ))
   while :; do
     if out=$(tm "$@" 2>"$ef"); then PANE=$out; rm -f "$ef"; return 0; fi
     TMERR=$(tr '\n' ' ' < "$ef"); TMERR=${TMERR% }
@@ -21,7 +24,7 @@ tm_new_pane() {
       *"index "*" in use"*) rm -f "$ef"; return 2 ;;
       *"duplicate session"*|*"can't find"*) rm -f "$ef"; return 1 ;;
     esac
-    [ "$(date +%s)" -lt "$end" ] || { rm -f "$ef"; return 1; }
+    [ "$n" -gt 0 ] && [ "$(date +%s)" -le "$end" ] || { rm -f "$ef"; return 1; }
     if [ -n "${FLEET_PANE_RETRY_BACKOFF_SCALE:-}" ]; then  # issue #290: same knob as fleet_mesh.tmux_new_pane
       sleep "$(awk -v d="$delay" -v s="$FLEET_PANE_RETRY_BACKOFF_SCALE" 'BEGIN { print d * s }')"
     else
