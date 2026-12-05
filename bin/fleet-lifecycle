@@ -68,6 +68,7 @@
 # on disk (issue #31; FLEET_TICK_NO_MESH_SCAN=1 skips the ps scan).
 # After the table, roles.toml hooks (issue #143, lib/fleet_tick_hooks.py; none without a file): `WAKE NAME (cron:30m, idle 41m)`,
 # `WAKE AUTH (expiry, N git-host token(s))`, `RENEW ran|failed (rc=N ...)`; stderr under --json; --no-hooks skips them.
+# Then the relay restart (issue #339, outside the gate): `RELAY restarted the relay agent (side S12 pid=4242)` or a WARN.
 # Then `WARN unread: DECIDE has N unread ask(s), oldest Xm (from F); over FLEET_DECIDE_UNREAD_MIN=10` per no-type lane
 # (FLEET_NO_TYPE_ROLES) whose oldest unread ask is past the limit; ROUTE also gets one DECIDE-UNREAD line per oldest
 # ask (issue #119; FLEET_TICK_NO_UNREAD=1 skips it).
@@ -1015,10 +1016,27 @@ def pr_ledger_tick(args):
         print("WARN pr-ledger tick: %s" % e, file=sys.stderr)
 
 
+def relay_tick(args):
+    """Issue #339: restart a dead relay agent (lib/fleet_relay_agent.py tick_lines), backed off, outside the roles.toml
+    gate (a relay fleet may have no roles.toml). Nothing without relay.json; a line only on news (stderr under --json);
+    --no-hooks skips it. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or "--no-hooks" in args or not os.path.isfile(os.path.join(STATE, "relay.json")):
+        return
+    try:
+        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_relay_agent.py"), "tick"], capture_output=True,
+                             text=True, timeout=60, env=dict(os.environ, FLEET_STATE=STATE))
+        for ln in (out.stdout + out.stderr).splitlines():
+            print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN relay tick: %s" % e, file=sys.stderr)
+
+
 def cmd_tick(args):
     cmd_tick_table(args)
     tick_hooks(args)
     pr_ledger_tick(args)
+    relay_tick(args)
 
 
 def cmd_tick_table(args):

@@ -81,6 +81,8 @@ relay/secrets/{key,token}  0600 files `fleet relay init` creates (relay.json poi
 relay/agent/side.json  {"id","nonce"} of the relay agent's side-run row; relay/agent/status: ok | stalled (N: ...) | auth refused | stopped
 relay/join-request.txt the `fleet relay admit ...` line join wrote for the relay admin (public key and token SHA-256 only)
 relay/agent/log        relay agent log (no token, scheme://host only); relay/agent/lock: flock held by the one running agent
+relay/agent/hold      written by `fleet relay stop`, removed by `fleet relay start`: `fleet tick` never restarts a held agent (#339)
+relay/agent/restarts.json  {"n","at"}: tick restarts in a row that found the agent dead again, and the last one's epoch (#339)
 relay/sending/<xfer>/{payload,meta.json}  an outgoing send-file transfer (#335): the joined bytes and its state (sending|sent|delivered|failed, pending chunks, rounds)
 relay/incoming/<fleet>/<xfer>/{meta.json,c/<i>}  chunks of an incoming transfer, held until all are in and the hashes match
 relay/files/<fleet>/<xfer>/  dropped transfers (files plus .relay-manifest.json); relay/files/index.jsonl one line per drop; relay/files/.staging/ build area
@@ -2025,7 +2027,20 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   Prints `OK relay agent <fleet> <S#> pid=<pid> via <scheme://host[:port]/path>` and `log=<path>`. Refuses `--wait`
   outside 0..25 and a running agent. `ls` prints `<S#> alive|dead <status>` (or `no relay agent`); `status` prints the
   status; `stop` sends SIGTERM to the agent's process group and waits up to 10 s. `--bound` is the side-run bound (at most 12h,
-  the side supervisor's cap); held messages wait at the relay until the next start.
+  the side supervisor's cap); held messages wait at the relay until the next start. `stop` also writes `relay/agent/hold`;
+  `start` removes it and `relay/agent/restarts.json`.
+- `tick` (#339; `fleet tick` runs it after the PR ledger tick, outside the roles.toml gate, skipped by `--no-hooks`,
+  lines on stderr under `--json`, never fails the tick): nothing, and nothing written, without relay.json, without
+  `relay/agent/side.json` (never started), with `relay/agent/hold`, or while the agent is alive (which also removes
+  `restarts.json`). Status `auth refused`: never restarted; prints `WARN relay agent stopped: the relay refused its token
+  (auth refused); fix the token, then run fleet relay start`. Otherwise it starts the agent the way `start` does, with
+  the old run's bound, as a side run of the old parent while that lane is live (else `$FLEET_ROUTE`/ROUTE), and prints
+  `RELAY restarted the relay agent (side <S#> pid=<pid>)` or `WARN relay agent restart failed (k of 6): <reason>`. A
+  restart counts as failed when the next tick finds the agent dead again: after k failed in a row the next try waits
+  60*2^(k-1) s (1m, 2m, 4m ... capped at 1h); at 6 it prints `WARN relay agent down: gave up after 6 restarts in a
+  row; see <log>, then run fleet relay start` and tries no more until a `start`. The restart reads relay.json, so
+  `relay.trust_ca_file` (#356) applies with no PATH or `SSL_CERT_FILE` workaround. No scheduler: it runs when
+  `fleet tick` runs, so after a reboot the agent comes back at the first tick once the fleet is up.
 - `_run`: holds `relay/agent/lock` (flock) for its life; reads the token once. Loop: `pump_once(cfg, client, wait)`
   with SIGTERM/SIGINT/SIGHUP blocked except inside the long-poll, so a stop never lands between a local write and the
   offset or cursor save. Status file `relay/agent/status`: `ok`; `stalled (N: <reason>)` from the 3rd network error or

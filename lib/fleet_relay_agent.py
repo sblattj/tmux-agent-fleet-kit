@@ -6,6 +6,7 @@
   fleet relay init --name FLEET --endpoint URL      (once per fleet: key, token, relay.json; prints pub and token_sha256)
   fleet relay start [--wait 25] [--bound 12h] [--parent LANE]
   fleet relay ls | status | stop
+  fleet relay tick                                  (what `fleet tick` runs: restart a dead agent, backed off; #339)
   fleet relay admit --admin-token-file PATH [--name FLEET --pub B64 --token-sha256 HEX|--token-file PATH]
                                                      (relay operator, once per fleet)
   fleet relay revoke FLEET --admin-token-file PATH
@@ -486,6 +487,17 @@ def cmd_start(argv):
     a = ap.parse_args(argv)
     if not 0 <= a.wait <= 25:
         raise AgentError("--wait must be 0..25")
+    d = agent_dir()
+    _start(a.wait, a.bound, a.parent)
+    for n in (HOLD, RESTARTS):  # a start by hand lifts the stop hold and the tick's give-up (#339)
+        try:
+            os.unlink(os.path.join(d, n))
+        except OSError:
+            pass
+
+
+def _start(wait, bound, parent):
+    """Launch `_run` under the side-run supervisor; prints the OK lines. Returns (side id, pid)."""
     cfg = _load()
     d = agent_dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
@@ -495,11 +507,11 @@ def cmd_start(argv):
         os.unlink(os.path.join(d, "status"))
     except OSError:
         pass
-    cmd = [sys.executable, os.path.abspath(__file__), "_run", "--wait", str(a.wait)]
+    cmd = [sys.executable, os.path.abspath(__file__), "_run", "--wait", str(wait)]
     side_cmd = [sys.executable, os.path.join(HERE, "fleet_side.py"), "run", "--host", "relay",
-                "--model", cfg["self"]["name"], "--bound", a.bound, "--log", os.path.join(d, "log")]
-    if a.parent:
-        side_cmd += ["--parent", a.parent]
+                "--model", cfg["self"]["name"], "--bound", str(bound), "--log", os.path.join(d, "log")]
+    if parent:
+        side_cmd += ["--parent", parent]
     r = subprocess.run(side_cmd + ["--"] + cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if r.returncode != 0:
         raise AgentError((r.stderr.strip() or r.stdout.strip() or "fleet side run failed").replace("FAIL ", "", 1))
@@ -511,6 +523,7 @@ def cmd_start(argv):
     print("OK relay agent %s %s pid=%s via %s" % (cfg["self"]["name"], sid, kv.get("pid", "?"),
                                                   safe_url(cfg["relay"]["endpoint"])))
     print("log=%s" % os.path.join(d, "log"))
+    return sid, kv.get("pid", "?")
 
 
 def cmd_ls(argv):
@@ -543,6 +556,8 @@ def cmd_status(argv):
 def cmd_stop(argv):
     argparse.ArgumentParser(prog="fleet relay stop").parse_args(argv)
     d = agent_dir()
+    if os.path.isdir(d):  # hold it down: `fleet tick` never restarts a stopped agent until the next start (#339)
+        _write_atomic(os.path.join(d, HOLD), _now_iso() + "\n")
     r = _row(d)
     if not _alive(r):
         print("OK the relay agent is not running")
@@ -981,10 +996,85 @@ def cmd_peer(argv):
     return 0
 
 
+# ---------------------------------------------------------------- tick restart (#339)
+
+HOLD = "hold"            # written by `fleet relay stop`, cleared by `fleet relay start`
+RESTARTS = "restarts.json"  # {"n": restarts in a row that found the agent dead again, "at": epoch of the last}
+RESTART_BASE_SEC = 60
+RESTART_MAX_SEC = 3600
+RESTART_GIVE_UP = 6
+
+
+def _restart_wait(n):
+    """Seconds to wait after the n-th failed restart in a row: 1m, 2m, 4m ... up to 1h."""
+    return 0 if n <= 0 else min(RESTART_MAX_SEC, RESTART_BASE_SEC * 2 ** (n - 1))
+
+
+def _restart_parent(r):
+    """The lane the restarted agent is a side run of: the old parent while it is live in the roster, else ROUTE."""
+    import fleet_mesh
+    roster = fleet_mesh.load_roster()
+    old = (r or {}).get("parent")
+    if old and (roster.get(old) or {}).get("status") == "live":
+        return old
+    for n in (os.environ.get("FLEET_ROUTE"), "ROUTE", old):
+        if n and n in roster:
+            return n
+    return None
+
+
+def tick_lines(now=None):
+    """`fleet tick`'s relay restart (#339): lines to print, [] when there is nothing to say. Restarts only an agent
+    started before (relay/agent/side.json), never one held by `fleet relay stop` or stopped with `auth refused`, and
+    backs off: a restart counts as failed when the next tick finds the agent dead again; attempts wait 1m, 2m, 4m ...
+    up to 1h; after 6 failed in a row it gives up with a WARN until `fleet relay start`. Writes nothing without
+    relay.json."""
+    st = os.environ.get("FLEET_STATE") or os.path.expanduser("~/.local/state/fleet")
+    if not os.path.isfile(os.path.join(st, "relay.json")):
+        return []
+    d = agent_dir()
+    if not os.path.isfile(os.path.join(d, "side.json")) or os.path.exists(os.path.join(d, HOLD)):
+        return []
+    rpath = os.path.join(d, RESTARTS)
+    r = _row(d)
+    if _alive(r) or _lock_busy(d):
+        if os.path.exists(rpath):
+            os.unlink(rpath)  # alive again: the failure count starts over
+        return []
+    if _status_of(d) == "auth refused":
+        return ["WARN relay agent stopped: the relay refused its token (auth refused); fix the token, then "
+                "run fleet relay start"]
+    now = time.time() if now is None else now
+    doc = _read_json(rpath, {}) or {}
+    n, at = int(doc.get("n") or 0), float(doc.get("at") or 0)
+    if n >= RESTART_GIVE_UP:
+        return ["WARN relay agent down: gave up after %d restarts in a row; see %s, then run fleet relay start"
+                % (n, os.path.join(d, "log"))]
+    if now - at < _restart_wait(n):
+        return []
+    bound = (r or {}).get("boundSec") or "12h"
+    _write_atomic(rpath, json.dumps({"n": n + 1, "at": now}) + "\n")
+    import contextlib
+    import io
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            sid, pid = _start(DEFAULT_WAIT, bound, _restart_parent(r))
+    except (AgentError, _core().RelayError) as e:
+        return ["WARN relay agent restart failed (%d of %d): %s" % (n + 1, RESTART_GIVE_UP, e)]
+    return ["RELAY restarted the relay agent (side %s pid=%s)" % (sid, pid)]
+
+
+def cmd_tick(argv):
+    argparse.ArgumentParser(prog="fleet relay tick").parse_args(argv)
+    for ln in tick_lines():
+        print(ln)
+
+
 COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
-            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer}
+            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer, "tick": cmd_tick}
 USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
-         "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | ls | status | stop | "
+         "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | ls | status | stop | tick | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
          "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
          "  send-file [LANE@]FLEET PATH... [--from LANE] [--wait S] | pub | check\n")
