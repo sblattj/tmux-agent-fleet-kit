@@ -1018,7 +1018,16 @@ cmd_launch() {
           printf 'warn: rules scope is lanes but %s is missing; %s starts without the fleet rules (run: fleet rules refresh --rules-scope lanes)\n' "$fmd" "$name" >&2
         fi
       fi
-      rflags=" --settings $(printf '%q' "$rdir/$role.claude.json") --append-system-prompt-file $(printf '%q' "$rprompt")"
+      local rset=$rdir/$role.claude.json
+      if [ "$transport" != acp ] && [ "$(python3 "$ROOT/lib/fleet_roles.py" get limit_resume 2>/dev/null)" = on ]; then
+        # issue #378: the watcher wakes this lane after a usage limit, one lane at a time and told to check the real state
+        # first. Claude Code's own continue (on when unset) does neither and would be a second wake, so it is off here.
+        rset=$ldir/$name.settings.json
+        if [ "$dry" = 0 ]; then
+          mkdir -p "$ldir"; jq '. + {autoContinueAtUsageLimit: false}' "$rdir/$role.claude.json" > "$rset" || die "could not write $rset"
+        fi
+      fi
+      rflags=" --settings $(printf '%q' "$rset") --append-system-prompt-file $(printf '%q' "$rprompt")"
       # fleet-mesh per launch: peer_inbox is every lane's mailbox; nothing is written to the user's Claude config
       if [ "$role" = probe ]; then # built-ins cut to read tools; MCP: the mesh inbox, the fleet-probe verbs, and
         # roles.probe servers from mcp.json, each behind its tools allowlist proxy (lib/fleet_mcp_filter.py)

@@ -55,6 +55,7 @@ import fleet_mesh as mesh  # noqa: E402
 import fleet_roles  # noqa: E402
 import fleet_session_owner as owner  # noqa: E402
 import fleet_stopped as stopped  # noqa: E402
+import fleet_limit_resume as limit  # noqa: E402
 
 FROM = "account-dialog"
 POLL = 10
@@ -66,7 +67,7 @@ DESK_ORDER = ("AUTH", "ROUTE", "DECIDE") + tuple(d for d in fleet_roles.DESKS if
 PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
             "XDG_CONFIG_HOME", "MACSUB_HOME", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON", "CLAUDE_CONFIG_DIR",
             "FLEET_CLAUDE_BIN", "FLEET_BIN", "FLEET_ROUTE", "FLEET_DECIDE", "FLEET_PROOF_TIMEOUT",
-            "FLEET_ACCOUNT_DIALOG_POLL", "FLEET_ACCOUNT_DIALOG_WOKE")
+            "FLEET_ACCOUNT_DIALOG_POLL", "FLEET_ACCOUNT_DIALOG_WOKE") + limit.PASS_ENV
 
 
 def mode():
@@ -574,7 +575,8 @@ def _watch_lane(name):
 
 # What the watcher looks for: (label, on() -> bool, lane(name) -> "none" or what it did). Another kind of stopped lane is
 # one more row: the watcher runs while any row is on, and per lane the first row that does something ends the round.
-WATCHES = [(FROM, lambda: mode() in MODES, _watch_lane)]
+WATCHES = [(FROM, lambda: mode() in MODES, _watch_lane),
+           (limit.FROM, limit.on, limit.step)]  # issue #378
 
 
 def watches_on():
@@ -600,7 +602,7 @@ def scan(on):
 
 def _stamp():
     out = []
-    for f in (__file__, mesh.__file__, stopped.__file__):
+    for f in (__file__, mesh.__file__, stopped.__file__, limit.__file__):
         try:
             out.append(os.stat(f).st_mtime)
         except OSError:

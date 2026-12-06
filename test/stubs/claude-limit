@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Stub claude for issue #378: stops on a usage limit the way Claude Code 2.1.337 does (seen against a fake API).
+
+$LIM_STUB/blocked.<accountUuid>  while it exists a turn under that login ends on the limit; its text is the reset epoch
+$LIM_STUB/<lane>.nodialog        the limit shows no dialog (a second limit with the same reset)
+$LIM_STUB/<lane>.draft           text that sits unsent in the box when the limit hits (hidden by the dialog)
+$LIM_STUB/<lane>.deaf            the dialog ignores every key
+$LIM_STUB/<lane>.menu            extra option rows, one per line; `NOESC` drops the Esc footer
+$LIM_STUB/<lane>.keys            one line per thing the dialog did: esc, pick:<row>, lost (typed text closed it), acct:<choice>
+$LIM_STUB/<lane>.turns           one line per turn that went through: the submitted text
+A turn under another login than the session's last owner first shows the account dialog (its text is then lost)."""
+import json
+import os
+import select
+import sys
+import time
+import tty
+import uuid
+
+a = sys.argv[1:]
+D = os.environ["LIM_STUB"]
+HOME = os.environ["FLEET_CLAUDE_HOME"]
+name = a[a.index("-n") + 1] if "-n" in a else "unnamed"
+resume = "--resume" in a
+sid = a[a.index("--resume" if resume else "--session-id") + 1]
+TR = os.path.join(HOME, "projects", "slug", sid + ".jsonl")
+SESS = os.path.join(HOME, "sessions", "%d.json" % os.getpid())
+goal = None
+owner = None
+box = ""
+
+
+def flag(kind):
+    return os.path.join(D, "%s.%s" % (name, kind))
+
+
+def note(kind, text):
+    with open(flag(kind), "a") as f:
+        f.write(text.replace("\n", " ") + "\n")
+
+
+def status(s):
+    with open(SESS + ".tmp", "w") as f:
+        json.dump({"pid": os.getpid(), "sessionId": sid, "status": s, "statusUpdatedAt": int(time.time() * 1000)}, f)
+    os.replace(SESS + ".tmp", SESS)
+
+
+def row(**r):
+    r.setdefault("uuid", str(uuid.uuid4()))
+    r.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()))
+    with open(TR, "a") as f:
+        f.write(json.dumps(r) + "\n")
+
+
+def signed_in():
+    with open(os.path.join(HOME, ".claude.json")) as f:
+        return json.load(f)["oauthAccount"]
+
+
+def out(s):
+    sys.stdout.write("\033[2J\033[H" + s)
+    sys.stdout.flush()
+
+
+def draw():
+    rule = "─" * 60
+    out("● stub\n%s\n❯ %s\033[s\n%s\n  ⏵⏵ bypass permissions on\033[u" % (rule, box, rule))
+
+
+def keys(wait=0.1):
+    """The next key or text: esc, enter, up, down, or ("text", s)."""
+    if not select.select([0], [], [], wait)[0]:
+        return None
+    b = os.read(0, 65536)
+    if b.startswith(b"\x1b[200~"):
+        while b"\x1b[201~" not in b:
+            b += os.read(0, 65536)
+        return ("text", b[6:b.index(b"\x1b[201~")].decode())
+    known = {b"\x1b": "esc", b"\r": "enter", b"\n": "enter", b"\x1b[A": "up", b"\x1b[B": "down", b"\x1bOA": "up",
+             b"\x1bOB": "down"}
+    return known.get(b) or ("text", b.decode(errors="replace"))
+
+
+def menu(head, rows, foot, at=0, number=True, deaf=False):
+    """The picked index, or "esc", or "lost"."""
+    while True:
+        body = "".join("  %s %s%s\n" % ("❯" if i == at else " ", "%d. " % (i + 1) if number else "", r)
+                       for i, r in enumerate(rows))
+        out("▔" * 60 + "\n" + head + "\n\n" + body + "\n  " + foot)
+        k = None
+        while k is None:
+            k = keys()
+        if deaf:
+            continue
+        if k in ("esc", "enter"):
+            return "esc" if k == "esc" else at
+        if k in ("up", "down"):
+            at = max(0, at - 1) if k == "up" else min(len(rows) - 1, at + 1)
+        elif number and k[1][:1].isdigit() and 0 < int(k[1][0]) <= len(rows):
+            return int(k[1][0]) - 1
+        else:
+            return "lost"
+
+
+def limit_dialog():
+    rows = ["Stop and wait for limit to reset", "Wait here, then continue automatically at 2:05pm", "Upgrade your plan"]
+    foot = "Enter to confirm · Esc to cancel"
+    if os.path.exists(flag("menu")):
+        with open(flag("menu")) as f:
+            for ln in f.read().splitlines():
+                if ln == "NOESC":
+                    foot = "Enter to confirm"
+                else:
+                    rows.append(ln)
+    got = menu("  What do you want to do?", rows, foot, deaf=os.path.exists(flag("deaf")))
+    note("keys", got if isinstance(got, str) else "pick:" + rows[got])
+
+
+def account_dialog():
+    rows = ["Exit Claude Code", "Change login", "Copy to new@example.com and continue",
+            "Continue, and don't ask again for old@example.com → new@example.com"]
+    while True:
+        at = menu(" This session belongs to another account\n\n Started as    old@example.com\n"
+                  " Logged in as  new@example.com", rows, "Enter to confirm · Esc to exit", number=False)
+        if at == 3:
+            time.sleep(0.5)
+            if menu(" Continue this session as new@example.com?\n\n Continuing this conversation in a new account "
+                    "shares its history", ["Continue", "Go Back"], "Enter to confirm", at=1, number=False) == 0:
+                note("keys", "acct:continued")
+                return
+        elif at not in ("esc", "lost"):
+            note("keys", "acct:" + rows[at])
+
+
+def turn(text):
+    global goal, owner, box
+    me = signed_in()
+    if owner and owner != me["accountUuid"]:
+        status("waiting")
+        account_dialog()
+        owner = me["accountUuid"]
+        row(type="session-owner", sessionId=sid, accountUuid=owner, organizationUuid=me["organizationUuid"])
+        status("idle")
+        return
+    owner = me["accountUuid"]
+    status("busy")
+    row(type="session-owner", sessionId=sid, accountUuid=owner, organizationUuid=me["organizationUuid"])
+    if text.startswith("/goal "):
+        goal = text[6:]
+        row(type="user", message={"role": "user", "content": "<local-command-stdout>Goal set: %s</local-command-stdout>" % goal})
+    else:
+        row(type="user", message={"role": "user", "content": text})
+    blocked = os.path.join(D, "blocked." + owner)
+    if os.path.exists(blocked):
+        with open(blocked) as f:
+            reset = f.read().strip()
+        q = {"status": "rejected", "rateLimitType": "seven_day"}
+        if reset:
+            q["resetsAt"] = int(reset)
+        row(type="assistant", isSidechain=False, apiError="usage_limit_reached", error="rate_limit", isApiErrorMessage=True,
+            apiErrorStatus=429, quotaLimits=q,
+            message={"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "You've hit your limit"}]})
+        if goal:
+            row(type="system", subtype="informational", content="Goal paused · usage limit reached")
+        if os.path.exists(flag("draft")):
+            with open(flag("draft")) as f:
+                box = f.read().strip()
+            os.remove(flag("draft"))
+        if not os.path.exists(flag("nodialog")):
+            status("waiting")
+            limit_dialog()
+        status("idle")
+        return
+    time.sleep(0.2)
+    row(type="assistant", isSidechain=False,
+        message={"role": "assistant", "model": "claude-test", "content": [{"type": "text", "text": "done"}]})
+    if goal:
+        row(type="attachment", attachment={"type": "goal_status", "met": False, "condition": goal})
+    note("turns", "%.1f %s" % (time.time(), text))
+    status("idle")
+
+
+os.makedirs(os.path.dirname(TR), exist_ok=True)
+os.makedirs(os.path.dirname(SESS), exist_ok=True)
+tty.setcbreak(0)  # not raw: raw turns off the newline translation and the rows drift
+sys.stdout.write("\033[?2004h")
+status("idle")
+if not resume:
+    draw()
+    turn(a[-1])
+draw()
+end = time.time() + 900
+while time.time() < end:
+    k = keys()
+    if k is None:
+        continue
+    if k == "enter" and box.strip():
+        t, box = box, ""
+        turn(t)
+    elif isinstance(k, tuple):
+        s = k[1]
+        if s == "\x01":
+            continue
+        if s == "\x0b":
+            box = ""
+        elif s.endswith(("\r", "\n")):
+            t, box = box + s.rstrip("\r\n"), ""
+            turn(t)
+        else:
+            box += s
+    draw()

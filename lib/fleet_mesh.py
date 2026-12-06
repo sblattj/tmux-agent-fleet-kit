@@ -2031,6 +2031,14 @@ def with_check_first(cond):
     return line
 
 
+def _stopped_mid_turn(sid):
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_stopped  # lazy: it imports this module
+    return any(fleet_stopped.stop(sid, e) for e in fleet_stopped.SETTINGS)
+
+
 def rearm_condition(marker, old_cond):
     """The /goal line to type: fleet-goal condition on the marker's goal file, keeping the old turn bound."""
     fg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet-goal")
@@ -2356,6 +2364,8 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         time.sleep(poll)
     try:
         cond = rearm_condition(marker, old_cond)
+        if _stopped_mid_turn(sid):  # issue #378: this /goal is what wakes a session that a usage limit stopped
+            cond = with_check_first(cond)
     except Exception as e:
         _rearm_alert(to, str(e), alert)
         return "failed: %s" % e
