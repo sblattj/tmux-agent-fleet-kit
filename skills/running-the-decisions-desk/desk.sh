@@ -16,6 +16,9 @@
 #   desk.sh revise <id> <new question text> [why]      facts changed the call: a new rev, old text kept (issue #60);
 #                                                      runs `fleet decisions revise`, so decisions.jsonl and this file
 #                                                      get the same revisions[] entry. A different topic is refused.
+#   desk.sh overtaken <id> <reason>                    events overtook the call: close it without an answer (issue #384);
+#                                                      runs `fleet decisions overtaken`. No decision, no log line, no
+#                                                      lane woken; works on a stale call or one whose subject moved.
 #   desk.sh relayto <id> add|set <session...>          second asker (add), or asker stopped (set ROUTE)
 # Ids: one id per call across decisions.jsonl and the goal file (issue #58); an old desk id (an alias) also works.
 # Env: FLEET_DESK_GOAL  the desk goal file (default: $FLEET_STATE/desk.goal.json)
@@ -72,6 +75,19 @@ log='| .changelog += [{at:$now,change:$chg,why:$why}] | .lastReconciled=$now'
 # the goal item for an id or one of its aliases -> its id (empty when none)
 gid() { jq -r --arg id "$1" --arg k "$k" '[(.[$k] // [])[]|select(.id==$id or ((.aliases // [])|index($id)))][0].id // empty' "$f"; }
 need_gid() { local g; g=$(gid "$1"); [ -n "$g" ] || { echo "no desk item $1" >&2; exit 1; }; echo "$g"; }
+# issue #384: a call closed as overtaken (on the desk or in the store) never takes an answer
+not_overtaken() {
+  local w
+  w=$(jq -r --arg id "$1" --arg k "$k" '[(.[$k] // [])[]|select(.id==$id and .status=="overtaken")][0]|select(.!=null)|.overtakenReason // "no reason kept"' "$f")
+  [ -n "$w" ] || w=$(mesh get "$1" 2>/dev/null | jq -r 'select(.status=="overtaken")|.overtakenReason // "no reason kept"') || true
+  [ -z "$w" ] || { echo "refused: $1 was closed as overtaken, not answered: $w" >&2; exit 3; }
+}
+kit_fleet() {  # sets fb
+  if [ -x "$here/../../bin/fleet" ]; then fb=$here/../../bin/fleet  # a kit checkout: its own CLI
+  elif [ -n "${FLEET_BIN:-}" ]; then fb=$FLEET_BIN
+  elif command -v fleet >/dev/null 2>&1; then fb=fleet
+  else echo "fleet not found: install the kit or set FLEET_BIN" >&2; exit 2; fi
+}
 
 case $cmd in
   open) lines=$(jq -r --arg k "$k" '(.[$k] // [])[]|select(.status=="open")|"\(.id)\t\(.from // "?")\t\(.question)"' "$f")
@@ -83,6 +99,7 @@ case $cmd in
         row=$(mesh get "$id") || { echo "refused: $id is not a decisions.jsonl call; a goal-only call uses  desk.sh add" >&2; exit 1; }
         rid=$(jq -r .id <<<"$row")
         [ -z "$(gid "$rid")" ] || { echo "already on the desk: $rid" >&2; exit 1; }
+        not_overtaken "$rid"
         apply --argjson row "$row" --argjson rt "$rt" --arg chg "Took $rid" --arg why "verbatim from decisions.jsonl" \
           ".[\$k] += [{id:\$row.id,at:(\$row.at // \$now),from:\$row.from,status:\$row.status,question:\$row.question,options:(\$row.options // []),relayTo:(([\$row.from]+\$rt)|map(select(.!=null))|unique)} + (if (\$row.aliases // [])|length>0 then {aliases:\$row.aliases} else {} end)] $log" ;;
   add)  id=$1 from=$2 q=$3; shift 3; rt=$(to_json "$@"); given=$id
@@ -98,7 +115,7 @@ case $cmd in
         apply --arg id "$id" --arg from "$from" --arg q "$q" --argjson rt "$rt" --arg chg "Added $id" --arg why "call from $from" \
           ".[\$k] += [{id:\$id,at:\$now,from:\$from,status:\"open\",question:\$q,relayTo:\$rt}] $log" >/dev/null
         if [ "$given" = "-" ]; then echo "$id"; else echo OK; fi ;;  # add - prints the id it got
-  answer) id=$(need_gid "$1") a=$2; shift 2; rt=$(to_json "$@")
+  answer) id=$(need_gid "$1") a=$2; shift 2; rt=$(to_json "$@"); not_overtaken "$id"
         asker=$(jq -r --arg id "$id" --arg k "$k" '(.[$k] // [])[]|select(.id==$id)|.from // empty' "$f" | head -1)
         apply --arg id "$id" --arg a "$a" --argjson rt "$rt" --arg chg "Recorded and relayed $id" --arg why "human typed answer" \
           "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered\"|.answer=\$a|.answeredAt=\$now) | .decisions += [{id:\"D\(.decisions|length+1)\",at:\$now,item:\$id,decision:\$a,answer:\$a,relayedTo:\$rt}] $log" || exit $?
@@ -110,11 +127,11 @@ case $cmd in
           '{id:$id,at:$at,asker:$asker,verbatim:$a,relayedTo:$rt} + $x' >> "$state/decisions-log.jsonl"
         # one answer closes both stores (issue #58); a goal-only legacy item with no row is left as it was
         if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" >/dev/null || echo "WARN decisions.jsonl not marked for $id" >&2; fi ;;
-  elsewhere) id=$(need_gid "$1") a=$2
+  elsewhere) id=$(need_gid "$1") a=$2; not_overtaken "$id"
         apply --arg id "$id" --arg a "$a" --arg chg "$id closed: answered in another session" --arg why "not re-asked" \
           "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=\$now) $log" || exit $?
         if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" answered-elsewhere >/dev/null || echo "WARN decisions.jsonl not marked for $id" >&2; fi ;;
-  amend) id=$(need_gid "$1") a=$2; shift 2
+  amend) id=$(need_gid "$1") a=$2; shift 2; not_overtaken "$id"
         st=$(jq -r --arg id "$id" --arg k "$k" '(.[$k] // [])[]|select(.id==$id or ((.aliases // [])|index($id)))|.status // "open"' "$f" | head -1)
         [ -n "$st" ] || { echo "no desk item $id" >&2; exit 2; }
         # issue #60: amend adds to an answer already given; on an open call it would write an answer nobody gave
@@ -138,18 +155,21 @@ case $cmd in
           '{id:$id,at:$at,asker:($i.from // $p.asker // ""),verbatim:($i.answer // (($p.verbatim // "")+" | amended: "+$a)),
             relayedTo:$rt,amend:true,amended:$a} + ($p|{by,kind,via}|with_entries(select(.value!=null))) + $x' >> "$dl" ;;
   revise) id=$(need_gid "$1") q=$2 w=${3:-desk revise: new facts or the call moved the pick}
-        if [ -x "$here/../../bin/fleet" ]; then fb=$here/../../bin/fleet  # a kit checkout: its own CLI
-        elif [ -n "${FLEET_BIN:-}" ]; then fb=$FLEET_BIN
-        elif command -v fleet >/dev/null 2>&1; then fb=fleet
-        else echo "fleet not found: install the kit or set FLEET_BIN" >&2; exit 2; fi
+        kit_fleet
         out=$(FLEET_DESK_GOAL=$f FLEET_GOAL_BIN=$v "$fb" decisions revise "$id" --question "$q" --why "$w" 2>&1) || { echo "$out" >&2; exit 1; }
         echo OK ;;
   _revised) id=$1 fields=$2  # internal: `fleet decisions revise` mirrors its result here; never call it by hand
         apply --arg id "$id" --argjson x "$fields" --arg chg "Revised $id" --arg why "rev $(jq -r '.rev' <<<"$fields"): $(jq -r '.revisions[-1].why // "?"' <<<"$fields")" \
           "(.[\$k][]|select(.id==\$id)) |= (. + \$x) $log" ;;
+  overtaken) kit_fleet  # any open call, on the desk or not; the role check and both stores are in the CLI
+        FLEET_DESK_GOAL=$f FLEET_GOAL_BIN=$v "$fb" decisions overtaken "${1:-}" --reason "${2:-}" ;;
+  _overtaken) id=$1 fields=$2  # internal: `fleet decisions overtaken` mirrors its result here; never call it by hand
+        mesh may-overtake || exit $?
+        apply --arg id "$id" --argjson x "$fields" --arg chg "$id closed as overtaken, not answered" --arg why "$(jq -r '.overtakenReason' <<<"$fields")" \
+          "(.[\$k][]|select(.id==\$id)) |= (. + (\$x|{status:\"overtaken\",overtakenReason,overtakenBy,overtakenAt})) $log" ;;
   relayto) id=$(need_gid "$1") mode=$2; shift 2; rt=$(to_json "$@")
         case $mode in add) expr='.relayTo=((.relayTo//[])+$rt|unique)';; set) expr='.relayTo=$rt';; *) echo "mode must be add|set"; exit 2;; esac
         apply --arg id "$id" --argjson rt "$rt" --arg chg "Relay targets for $id: $mode $*" --arg why "duplicate asker or stopped session" \
           "(.[\$k][]|select(.id==\$id)) |= ($expr) $log" ;;
-  *) sed -n '2,26p' "$0"; exit 2 ;;
+  *) sed -n '2,29p' "$0"; exit 2 ;;
 esac

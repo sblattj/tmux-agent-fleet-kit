@@ -2094,7 +2094,7 @@ case $sub in
     # issue #299: the ACP env check of a live lane, read-only (exit 1 and FAIL NAME: misses when it does not hold)
     if [ "$2" = check ]; then exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_check.py" check "$1" "${@:3}"; fi
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_host.py" ctl "$@" ;;
-  decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ll|ask|find|report|refresh|refresh-call|desk
+  decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ll|ask|find|report|refresh|refresh-call|overtaken|desk
   doctor) exec python3 "$ROOT/lib/fleet_doctor.py" "$@" ;;  # fleet doctor install [--json] (issue #83), read-only
   skills) exec python3 "$ROOT/lib/fleet_skill_local.py" "$@" ;;  # fleet skills local|path <name> (issue #82), read-only
   mcp) exec python3 "$ROOT/lib/fleet_mcp_direct.py" "$@" ;;  # fleet mcp ls|check|path|resolve (issue #87), read-only

@@ -271,6 +271,8 @@ def _named(repo, answer):
 
 def apply_answer(state, pending, row):
     """Copy what the human's answer names into prSweep.repos. Returns (by, outcome); by None = not the human's."""
+    if row.get("status") == "overtaken":  # issue #384: DECIDE closed it, nobody answered
+        return None, "closed as overtaken, no answer: nothing written"
     ok, by = _authentic(row)
     if not ok:
         return None, "answered by %s, not the human: nothing written" % (by or "an unrecorded sender")

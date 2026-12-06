@@ -1003,6 +1003,22 @@ def session_owner_lines():
         return ["WARN account check: %s" % e]
 
 
+def overtaken_lines():
+    """Issue #384: 'OVERTAKEN NAME: ...' per lane whose GOAL WAIT names a call DECIDE closed as overtaken. That close
+    wakes nobody, so this is how ROUTE sees the wait is over. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return []
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_mesh
+        got = [fleet_mesh.overtaken_wait_line(n, goal_wait(n)) for n in sorted(load_roster())]
+        return [ln for ln in got if ln]
+    except Exception as e:  # bookkeeping: never breaks the tick
+        return ["WARN overtaken check: %s" % e]
+
+
 def pr_ledger_tick(args):
     """Issue #213: the PR ledger's daily backfill (lib/fleet_pr_ledger.py tick), outside the roles.toml gate. Bounded by
     FLEET_PR_LEDGER_BUDGET; a line only on news (stderr under --json); --no-hooks skips it. Never fails tick."""
@@ -1101,6 +1117,8 @@ def cmd_tick_table(args):
     for ln in acp_perm_lines():
         print(ln)
     for ln in session_owner_lines():
+        print(ln)
+    for ln in overtaken_lines():
         print(ln)
     for ln in stale_mesh_lines():
         print(ln)

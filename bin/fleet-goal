@@ -302,6 +302,30 @@ def state_root():
     return os.environ.get('FLEET_STATE') or os.path.join(os.path.expanduser('~'), '.local', 'state', 'fleet')
 
 
+def overtaken_calls(ids):
+    """Issue #384: {id: reason} for the ids DECIDE closed as overtaken ($FLEET_STATE/decisions.jsonl, aliases too). The
+    asker is not woken for that close, so its goal file may still say open. An unreadable store or row is skipped."""
+    out = {}
+    try:
+        with open(os.path.join(state_root(), 'decisions.jsonl')) as fh:
+            lines = fh.read().split('\n')
+    except (OSError, ValueError):
+        return out
+    for ln in lines:
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        for i in [r.get('id')] + list(r.get('aliases') or []):
+            if i in ids:
+                out.pop(i, None)
+                if r.get('status') == 'overtaken':
+                    out[i] = str(r.get('overtakenReason') or 'no reason kept')
+    return out
+
+
 HOLD_ON = ('ROUTE',)  # issue #368: whose hold a lane may wait on with --on (DECIDE calls and AUTH asks have their own)
 
 
@@ -376,6 +400,13 @@ def cmd_wait(args):
         ids, why = wait_state(d)
     if why:
         print('NOT WAITING: %s' % why)
+        sys.exit(1)
+    gone = overtaken_calls([i for i in ids if i not in holds])
+    if gone:
+        for i in ids:
+            if i in gone:
+                print('NOT WAITING: %s was closed as overtaken, not answered: %s' % (i, gone[i]))
+        print('set it to status overtaken in the goal file, then go on without it (no approval was given)')
         sys.exit(1)
     if ids:
         # issue #352: an AUTH ask id (A<n>, `fleet auth ask`) is a wait reason like a DECIDE call; say which wait on AUTH

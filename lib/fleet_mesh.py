@@ -3304,7 +3304,7 @@ def t_decision_refresh(args):
     if by not in (row.get("from"), desk_name()):
         raise ValueError("%s is %s's call: only its asker or the desk refreshes it" % (row.get("id"), row.get("from")))
     if row.get("status") != "open":
-        raise AlreadyAnswered("%s is already %s" % (row.get("id"), row.get("status")))
+        raise closed_error(row)
     st = _stale()
     pin = _clean_subject(args.get("subject"), row) if args.get("subject") else None
     if pin is None and isinstance(row.get("subject"), dict) and row["subject"].get("ref"):
@@ -3322,7 +3322,7 @@ def t_decision_refresh(args):
 
     def fn(r):
         if r.get("status") != "open":
-            raise AlreadyAnswered("%s is already %s" % (r.get("id"), r.get("status")))
+            raise closed_error(r)
         r["refreshedAt"], r["refreshedBy"] = at, by
         if pin:
             r["subject"] = pin
@@ -3394,6 +3394,8 @@ def t_decision_list(args):
             line += " -> " + d["answer"]
         if d.get("status") == "open":
             line += age_suffix(d)
+        elif d.get("status") == OVERTAKEN:
+            line += " (asked %s, %s %s)" % (_ago_iso(d.get("at")), _ago_iso(d.get("overtakenAt")), overtaken_text(d))
         elif d.get("at"):
             line += " (asked %s, answered %s)" % (_ago_iso(d.get("at")), _ago_iso(d.get("answeredAt")))
         out.append(line)
@@ -3411,10 +3413,11 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered"):
     """Mark decision `did` (alias-aware) answered in decisions.jsonl under its file lock. Returns the updated record.
 
     only_open=True refuses an id that is no longer open (raises AlreadyAnswered), so two front ends racing on the
-    same call relay once. `extra` fields (answerKind, via, ...) are merged into the record."""
+    same call relay once. `extra` fields (answerKind, via, ...) are merged into the record. A call closed as overtaken
+    (issue #384) never takes an answer, only_open or not."""
     def fn(target):
-        if only_open and target.get("status") != "open":
-            raise AlreadyAnswered("%s is already %s" % (did, target.get("status")))
+        if target.get("status") == OVERTAKEN or (only_open and target.get("status") != "open"):
+            raise closed_error(target)
         target.update({"status": status, "answer": answer, "answeredAt": now()})
         if extra:
             target.update(extra)
@@ -3423,6 +3426,76 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered"):
 
 class AlreadyAnswered(ValueError):
     pass
+
+
+# ---------------------------------------------------------------- closed as overtaken (issue #384)
+# DECIDE closes a call that events have overtaken (fleet decisions overtaken). It is not an answer: `answer` stays
+# empty, no decisions-log.jsonl row is written, no pick is forwarded and nobody is woken. The fields below sit on the
+# row and on the desk's copy.
+
+OVERTAKEN = "overtaken"
+OVERTAKEN_FIELDS = ("overtakenReason", "overtakenBy", "overtakenAt")
+
+
+class Overtaken(AlreadyAnswered):
+    """The call was closed as overtaken: nobody answered it and nobody can."""
+
+
+def overtaken_text(row):
+    """'closed as overtaken by DECIDE: <reason>' for one-line renders."""
+    return "closed as overtaken by %s: %s" % (row.get("overtakenBy") or "?", row.get("overtakenReason") or "no reason kept")
+
+
+def closed_error(row):
+    """The exception for a write to a call that is no longer open."""
+    if row.get("status") == OVERTAKEN:
+        return Overtaken("%s was %s; nobody answered it, so open a new call if it is still needed" % (
+            row.get("id"), overtaken_text(row)))
+    return AlreadyAnswered("%s is already %s" % (row.get("id"), row.get("status")))
+
+
+def overtaken_fence():
+    """Only DECIDE, or the human in their own shell (no lane name, no role), closes a call as overtaken."""
+    sr = side_run()
+    who, role = os.environ.get("FLEET_NAME") or "", os.environ.get("FLEET_ROLE") or ""
+    if sr:
+        who = "side run %s" % sr[0]
+    elif role in ("", "decide") and who in ("", desk_name()):
+        return
+    raise PermissionError("%s can't close a call as overtaken: only %s or the human does; send %s the reason" % (
+        who or "role %s" % role, desk_name(), desk_name()))
+
+
+def inbox_note(frm, to, text):
+    """Write one inbox line and stop: no reopen, no wake, no typed pointer, no goal re-arm, whatever state the lane is
+    in (deliver's record_only still wakes a live lane). The lane reads it at its next peer_inbox."""
+    if "@" in str(to):
+        return "not told: %s is on another fleet" % to
+    _check_name(to)
+    to = live_name(to)
+    ts = now()
+    msg_id = "%s-%s-%d" % (ts, to, len(_read_lines(_inbox_path(to))) + 1)
+    _append_line(_inbox_path(to), json.dumps({"id": msg_id, "at": ts, "from": frm, "to": to, "text": text}))
+    log("inbox note %s -> %s (no wake)" % (frm, to))
+    return "inbox written, not woken"
+
+
+def overtaken_wait_line(name, marker):
+    """The `fleet tick` line for a lane whose `fleet-goal wait` marker names a call closed as overtaken, else None."""
+    rows = decisions()
+    hit, rest = [], []
+    for c in (marker or {}).get("calls") or []:
+        r = _find_row(rows, c)
+        if r and r.get("status") == OVERTAKEN:
+            hit.append("%s %s" % (c, overtaken_text(r)))
+        else:
+            rest.append(str(c))
+    if not hit:
+        return None
+    if marker.get("prLoopState") == "waiting-on-them":
+        rest.append("pr-loop %s" % marker.get("prLoop"))
+    return "OVERTAKEN %s: %s; %s" % (name, "; ".join(hit), "still waits on %s" % " ".join(rest) if rest else
+                                     "no longer waiting on anything (ROUTE: reopen it if work is left)")
 
 
 def decisions_log_path():
@@ -3442,6 +3515,8 @@ def t_decision_answer(args):
         raise ValueError("`id` and `answer` are required")
     answer = answer_with_text(get_decision(did), answer)  # issue #59: a bare letter relays with its text
     row = get_decision(did)
+    if row is not None and row.get("status") == OVERTAKEN:
+        raise closed_error(row)
     if row is not None and row.get("status") == "open":
         try:  # issue #140: re-check the subject / TTL before an irreversible pick is marked or relayed
             gate_note = pick_check(row, answer, args.get("kind") or "pick")
@@ -3622,8 +3697,8 @@ TOOLS = [
               "subject": {"type": "object", "properties": {"ref": _S, "headSha": _S, "state": _S,
                                                            "reviewDecision": _S, "updatedAt": _S}},
               "from": _S}, ["id"]), t_decision_refresh),
-    ("decision_list", "List decisions, optionally filtered by status (open|answered); each shows its age.",
-     _schema({"status": {"type": "string", "enum": ["open", "answered"]}}), t_decision_list),
+    ("decision_list", "List decisions, optionally filtered by status (open|answered|overtaken); each shows its age.",
+     _schema({"status": {"type": "string", "enum": ["open", "answered", "overtaken"]}}), t_decision_list),
     ("decision_answer", "Answer a decision; delivers to the asker only and appends decisions-log.jsonl.",
      _schema({"id": _S, "answer": _S, "rev": {"type": "integer", "description": "the rev the answer was given "
               "against (default: the current one); an older rev is relayed with a warning"}}, ["id", "answer"]),
@@ -3929,7 +4004,8 @@ def serve():
 def decision_cli(args):
     """desk.sh's door into decisions.jsonl. get <id>: the row as JSON (alias-aware), exit 1 when unknown.
     mark <id> <answer> [answered|answered-elsewhere]: close an open row (exit 0, prints the row id; "already <status>"
-    when it was closed before; exit 1 when unknown). append: a JSON row on stdin, appended with its id when unused,
+    when it was closed before; exit 1 when unknown or closed as overtaken). may-overtake: exit 0 when this caller may
+    close a call as overtaken, else 4 (issue #384). append: a JSON row on stdin, appended with its id when unused,
     else the next id; prints the id (exit 1 when the given id is taken)."""
     verb = args[0] if args else ""
     try:
@@ -3952,10 +4028,19 @@ def decision_cli(args):
                 raise ValueError("status must be answered or answered-elsewhere")
             try:
                 r = mark_decision(args[1], args[2], extra={"via": "desk"}, only_open=True, status=st)
+            except Overtaken:
+                raise
             except AlreadyAnswered as e:
                 print("already %s" % e)
                 return 0
             print(r.get("id"))
+            return 0
+        if verb == "may-overtake" and len(args) == 1:
+            try:
+                overtaken_fence()
+            except PermissionError as e:
+                sys.stderr.write("FAIL %s\n" % e)
+                return 4
             return 0
         if verb == "ages" and len(args) == 1:  # issue #140: desk.sh open lines on stdin, age column appended
             for ln in sys.stdin.read().splitlines():
@@ -3969,6 +4054,8 @@ def decision_cli(args):
             if r is None:
                 sys.stderr.write("no such decision: %s\n" % args[1])
                 return 1
+            if r.get("status") == OVERTAKEN:  # issue #384: never "ok" to relay a pick on it
+                raise closed_error(r)
             ans = answer_with_text(r, args[2])
             try:
                 note = pick_check(r, ans, args[3] if len(args) == 4 else "pick") if r.get("status") == "open" else ""
@@ -3993,7 +4080,7 @@ def decision_cli(args):
         sys.stderr.write("FAIL %s\n" % e)
         return 1
     sys.stderr.write("usage: fleet_mesh.py decision get <id> | same <id> <question> | mark <id> <answer> [status] | "
-                     "append < row.json | ages < open-lines | check <id> <answer> [kind]\n")
+                     "append < row.json | ages < open-lines | check <id> <answer> [kind] | may-overtake\n")
     return 2
 
 

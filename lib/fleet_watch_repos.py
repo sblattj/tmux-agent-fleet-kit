@@ -259,6 +259,8 @@ def apply_answer(state, pending, row):
     """Copy what the answer names into the accepted list. Returns (by, outcome, left): `by` is None when the answer
     was not the human's; `left` is the offered difference the answer did not take (a pick of 2 of 10 leaves 8),
     which counts as answered too, so WATCH does not re-ask it until the suggestion moves."""
+    if row.get("status") == "overtaken":  # issue #384: DECIDE closed it, nobody answered
+        return None, "closed as overtaken, no answer: nothing written", None
     ok, by = _authentic(row)
     if not ok:
         return None, "answered by %s, not the human: nothing written" % (by or "an unrecorded sender"), None

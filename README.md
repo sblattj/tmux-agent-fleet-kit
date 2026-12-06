@@ -707,6 +707,7 @@ fleet-goal new <goal.json> --goal "<text>" [--report-to NAME]
 fleet-goal check <goal.json>        first line OK or FAIL <path>: <why>; exit 0/1
 fleet-goal condition <goal.json> [--report-to NAME] [--turns N]
 fleet-goal wait <goal.json>         GOAL WAIT: <call ids> (exit 0) when only open calls remain (DECIDE calls Q<n>, AUTH asks A<n>, ROUTE holds R<n>), else NOT WAITING: <why>
+                                    (a call DECIDE closed as overtaken is NOT WAITING, with the reason)
 fleet-goal wait <goal.json> --on ROUTE --reason "PUBLISH GO" [--blocks ID,ID]
                                     records hold R<n> (on ROUTE) blocking what is left, then waits as above
 ```
@@ -751,7 +752,8 @@ A second front end on the desk's own state for answering calls without typing in
 fleet decisions serve --open          # the hub's DECIDE tab, http://127.0.0.1:7343/decide/?t=<token> (see Fleet UI hub)
 fleet decisions tui                   # terminal fallback; j/k move, a/b/c pick, o own answer, r refresh all, v called list, ? help
 fleet decisions pick Q12 a            # or --text "own words" | --edit "changed rec" | --refuse "why"
-fleet decisions ask "Ship it?" --options "yes (rec),no" --wait --timeout 30m   # from a lane: exit 0 picked, 1 refused or own answer, 2 no answer
+fleet decisions overtaken Q12 --reason "the PR was closed"   # DECIDE or you: close a call events overtook, without an answer
+fleet decisions ask "Ship it?" --options "yes (rec),no" --wait --timeout 30m   # from a lane: exit 0 picked, 1 refused or own answer, 2 no answer, 3 closed as overtaken
 fleet decisions ll                    # every open call, one block each: age (STALE, ttl, last refresh), rec, asker, full question, options with their downsides; --json
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
 fleet decisions report Q12 ok "merged"   # the asker says whether it acted on the answer
@@ -759,6 +761,7 @@ fleet decisions report Q12 ok "merged"   # the asker says whether it acted on th
 
 - **Open calls** are cards, newest on top: the recommended option first and marked `rec`, each option's downside, an own-answer box (Enter sends), and `also asked by` when other lanes asked the same thing (relay targets plus open duplicates of the same question). A click greys the card at once; a pick is idempotent on the call id, so a second click, a second tab or the desk pane answering first relays nothing more (HTTP 409, CLI exit 3).
 - **Relay at click time** to every asker, and to the asker only: a copy to `$FLEET_ROUTE` only with `copyOrchestrator` on (default off; ROUTE reads `decisions-log.jsonl`). One log line per pick in `decisions-log.jsonl`: `{id, at, asker, verbatim, relayedTo}` plus `via:"ui"`, `frontend` (web, cli or tui), `kind` (pick, own, edit, refuse, found), `copiedTo` and `delivery` (each target's own `deliver()` result string).
+- **Overtaken calls** (#384): when events make a call pointless, `fleet decisions overtaken <id> --reason "<why>"` closes it, also when it is stale or its PR moved and a pick would be refused. It is not your answer: no `decisions-log.jsonl` row, no pick forwarded, nothing approved, and a later answer is refused. No lane is woken; each asker finds one inbox line with the reason, `fleet-goal wait` refuses to wait on the call, and `fleet tick` prints `OVERTAKEN <lane>: ...` for a lane already waiting on it. Only DECIDE, or you in your own shell, can run it (exit 4 otherwise).
 - **Called list** badges come from those strings: `relayed HH:MM`, `queued (no live lane)`, `reopened`, or `relay FAILED` with a Retry button. Retry wakes the failed or queued targets again without writing a second inbox line. `decision_report {id, ok, note}` (or `fleet decisions report`) adds `acted on` / `act failed`.
 - **New calls** slide in, the tab title shows `(n) DECISIONS`, and a desktop notification (Notify button) focuses the card on click. `notifyCommand` in the config runs on each new call while the server is up (`notify: false` turns both off) with `{title}`, `{body}`, `{url}` and `{id}` filled in; `{url}` deep-links to the card (`...?t=<token>#Q12`).
 - **Refresh all** asks ROUTE to have every live lane re-sync, then looks for answers given elsewhere in `refreshSources`. Results go to an A/B page: keep A (the call stays open) or use B (relay the found answer). B needs a second Confirm click, enforced by the server, and rows nobody approves stay open. A B whose quote is not found verbatim in its named source is dropped and counted as `ungrounded: n`.
@@ -1079,6 +1082,7 @@ python3 -m unittest test/test_decisions_claims.py   # claims with sources (#61):
 python3 -m unittest test/test_refute.py   # refute before open (#62): a refuted claim bounces the call back, unchecked claims reach the card
 python3 -m unittest test/test_stale.py   # stale calls (#63): claim refs changed, recheckAfter, card age
 python3 -m unittest test/test_call_ttl.py   # call TTL, age on every surface, PR re-check before a post (#140)
+python3 -m unittest test/test_overtaken.py   # close a call events overtook: no answer, no wake, every reader agrees (#384)
 python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call, one block each, fits 60 and 160 columns (#141, #283)
 python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_learn.py test/test_ui_auto.py   # `fleet auto`: WATCH/LEARN/LISTEN automation on|off, --for, gates, page toggle (#142)
 python3 -m unittest test/test_side_guard.py   # side runs: decision calls refused, peer_send only to the parent as <parent>/<id>

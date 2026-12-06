@@ -11,6 +11,9 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions retry <id>                                      re-wake the targets whose relay failed or queued
   fleet decisions revise <id> [--question Q] [--options-json JSON] --why W [--source S] [--by NAME]
                                                                   new rev of an open call (old text kept, same topic)
+  fleet decisions overtaken <id> --reason "<why>"                 DECIDE: close a call events have overtaken (#384);
+                                                                  not an answer: nothing logged or forwarded, no
+                                                                  lane woken; works on a stale or moved call
   fleet decisions snooze <id> [minutes]                           hide a call for N minutes (default 30)
   fleet decisions state [--json]                                  open cards and the Called list
   fleet decisions ll [--json] [--width N]                         every open call, one block each, fit to the width:
@@ -19,7 +22,8 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions refresh-call <id> [--note N] [--ttl D]          the asker: the call still holds (decision_refresh,
                                                                   #140); restarts its TTL, re-pins its subject
   fleet decisions ask "<q>" [--options a,b] [--allow pick,own] [--wait] [--timeout 30m] [--new]
-                                                                  exit 0 picked, 1 refused / own answer, 2 no answer yet
+                                                                  exit 0 picked, 1 refused / own answer, 2 no answer yet,
+                                                                  3 closed as overtaken (nobody answered)
   fleet decisions find "<text>"                                   past answered calls matching the text
   fleet decisions learn [<id>]                                    learn this: one LEARN row with the human's words
   fleet decisions intake ["<WATCH lines>"|-]                      DECIDE: FYI lines to ROUTE alone; TASK-CANDIDATE
@@ -443,6 +447,9 @@ def find_open(cid):
     for c in cards:
         if c["id"] == cid or cid in c["dupIds"]:
             return c
+    for r in (mesh.get_decision(cid), _goal_item(cid)):
+        if r and r.get("status") == mesh.OVERTAKEN:
+            raise mesh.closed_error(r)
     if cid in all_calls():
         raise AlreadyAnswered("%s is already answered" % cid)
     raise NotFound("no such call: %s" % cid)
@@ -650,6 +657,67 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
             "changed": entry["changed"], "why": entry["why"], "summary": rv.summary(row), "delivery": delivery}
 
 
+def overtaken(cid, reason):
+    """Issue #384: DECIDE closes a call that events have overtaken. Not an answer: the row and the desk's copy get status
+    `overtaken` with the reason, `answer` stays empty, no decisions-log.jsonl row, no pick forwarded. Each asker gets
+    one inbox line and is never reopened, typed into or re-armed. No subject read and no TTL gate: a stale or moved call
+    is what this is for. The same question from several lanes is one card, so it closes whole, as a pick does."""
+    mesh.overtaken_fence()
+    reason = " ".join(str(reason or "").split())
+    if not reason:
+        raise ValueError("a reason is required: fleet decisions overtaken <id> --reason \"<why>\"")
+    by = sender()
+    lk = _lock()
+    try:
+        card = find_open(_row_id(cid))
+        if card.get("conflict"):
+            raise ValueError("%s is ambiguous (%s); fix the desk's copy first" % (card["id"], card["conflict"]))
+        fields = dict(zip(mesh.OVERTAKEN_FIELDS, (reason, by, mesh.now())), status=mesh.OVERTAKEN)
+
+        def fn(r):
+            if r.get("status") != "open":  # a racing decision_answer won
+                raise mesh.closed_error(r)
+            r.update(fields)
+        closed, notes, tell = [], [], {}
+        for i in [card["id"]] + card["dupIds"]:
+            try:
+                if mesh.get_decision(i) is not None:
+                    mesh.update_decision(i, fn)
+            except AlreadyAnswered:
+                if i == card["id"]:
+                    raise
+                continue
+            gi = _goal_item(i) or next((g for g in goal_items() if g.get("id") in
+                                        ((mesh.get_decision(i) or {}).get("aliases") or [])), None)
+            if gi is not None and gi.get("status") == "open":
+                ok, out = _desk_sh(["_overtaken", gi["id"], json.dumps(fields)])
+                if not ok and mesh.get_decision(i) is None:  # the desk's copy is the only one: nothing was closed
+                    raise ValueError("desk.sh _overtaken %s failed: %s" % (gi["id"], out))
+                if not ok:
+                    notes.append("the desk's copy of %s is not closed (%s); run fleet decisions doctor --apply" % (i, out))
+            closed.append(i)
+            for to in card["askerOf"].get(i, []):
+                if to != by:
+                    tell.setdefault(to, []).append(i)
+        told = {}
+        for to, ids in tell.items():
+            try:
+                told[to] = mesh.inbox_note(by, to, "[overtaken %s by %s] closed, not an answer and not an approval: %s. Set it "
+                                           "to status overtaken in your goal file; open a new call if you still need "
+                                           "one." % (" ".join(ids), by, reason.rstrip(".")))
+            except (OSError, ValueError) as e:
+                told[to] = "not told: %s" % e
+        mesh.log("decisions overtaken %s by=%s" % (" ".join(closed), by))
+        return {"ok": True, "id": card["id"], "ids": closed, "reason": reason, "by": by, "told": told, "notes": notes}
+    finally:
+        lk.close()
+
+
+def _row_id(cid):
+    """The row id for an old desk id (issue #58 aliases), else cid itself."""
+    return (mesh.get_decision(cid) or {}).get("id") or cid
+
+
 def _repin(row):
     """Issue #140: a revise re-pins the call's subject when it can be read now; else the old pin stays."""
     subj = (row or {}).get("subject")
@@ -733,6 +801,9 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
     deadline = time.time() + timeout
     while time.time() < deadline:
         row = next((d for d in mesh.decisions() if d.get("id") == did), None)
+        if row and row.get("status") == mesh.OVERTAKEN:  # issue #384: closed, but nobody said yes or no
+            out.write("%s %s\n" % (did, mesh.overtaken_text(row)))
+            return EXIT_ALREADY
         if row and row.get("status") != "open":
             ln = latest_log().get(did) or {}
             kind = row.get("answerKind") or ln.get("kind")
@@ -2252,6 +2323,15 @@ def main(argv):
                 i += 2
             _print(revise(cid, **kw))
             return 0
+        if cmd == "overtaken":  # issue #384; desk.sh overtaken calls this
+            mesh.overtaken_fence()
+            if len(rest) != 3 or rest[1] != "--reason":
+                raise ValueError("a call id and a reason are required: overtaken <id> --reason \"<why>\"")
+            res = overtaken(rest[0], rest[2])
+            print("%s closed as overtaken: %s; told: %s" % (" ".join(res["ids"]), res["reason"], json.dumps(res["told"])))
+            for n in res["notes"]:
+                sys.stderr.write("WARN %s\n" % n)
+            return 0
         if cmd == "snooze":
             human_only("snooze calls")
             _print(snooze(rest[0], float(rest[1]) if len(rest) > 1 else 30))
@@ -2326,6 +2406,9 @@ def main(argv):
                                                                      r["b"]["quote"], r["b"]["source"], r["b"]["at"]))
                 print("  ungrounded: %d" % res["ungrounded"])
             return 0
+    except mesh.Overtaken as e:
+        sys.stderr.write("closed: %s\n" % e)
+        return EXIT_ALREADY
     except AlreadyAnswered as e:
         sys.stderr.write("already answered: %s\n" % e)
         return EXIT_ALREADY

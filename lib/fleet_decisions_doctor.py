@@ -16,7 +16,8 @@ working copy under the same id. The doctor reads both and lists what breaks that
                                      twin -> the desk item takes the row id, its old id goes in `aliases` (both
                                      stores) and its old text in `short`; unrowed -> a row with the item's own id
                                      (origin "desk"); ghost -> the row takes the desk answer; stale -> the row
-                                     reopens (its answer kept in earlierAnswers[]), so no open call is lost;
+                                     reopens (its answer kept in earlierAnswers[]), so no open call is lost,
+                                     unless the row was closed as overtaken (#384): then the desk item closes too;
                                      dropped -> taken verbatim onto the desk.
                                      dupid is reported only. Runs `fleet-goal check` on the goal file after.
 
@@ -36,7 +37,12 @@ import fleet_mesh as mesh  # noqa: E402
 
 KEYS = ("openCalls", "openForHuman")
 _LABEL = re.compile(r"\bmesh (Q\d+)\b")
-CLOSED = ("answered", "answered-elsewhere")
+CLOSED = ("answered", "answered-elsewhere", mesh.OVERTAKEN)
+
+
+def _overtaken_fields(src):
+    """Issue #384: the reason, who and when of a call closed as overtaken ({} for any other call)."""
+    return {k: src.get(k) for k in mesh.OVERTAKEN_FIELDS} if src.get("status") == mesh.OVERTAKEN else {}
 
 
 def goal_path():
@@ -171,17 +177,27 @@ def apply():
                    "options": it.get("options") or [], "status": it.get("status") or "open",
                    "answer": it.get("answer"), "answeredAt": it.get("answeredAt"), "origin": "desk",
                    "migratedAt": stamp}
+            rec.update(_overtaken_fields(it))
             rows.append(rec)
             by_id[rec["id"]] = rec
             actions.append("unrowed %s -> row (origin desk, %s)" % (rec["id"], rec["status"]))
         refind = scan(rows, goal, key)
+        desk = {it.get("id"): it for it in items}  # after the twin renames
         for gh in refind["ghost"]:
             row = by_id[gh["id"]]
+            if gh["deskStatus"] == mesh.OVERTAKEN:  # issue #384: closed without an answer
+                row.update(_overtaken_fields(desk[gh["desk"]]), status=mesh.OVERTAKEN, via="doctor")
+                actions.append("ghost %s closed as overtaken, as on the desk" % gh["id"])
+                continue
             row.update({"status": gh["deskStatus"], "answer": gh.get("answer"), "answeredAt": stamp,
                         "via": "doctor"})
             actions.append("ghost %s closed from the desk answer" % gh["id"])
         for sl in refind["stale"]:  # the desk still holds it open: reopen the row, never drop an open call
             row = by_id[sl["id"]]
+            if row.get("status") == mesh.OVERTAKEN:  # issue #384: DECIDE closed it; only the copy missed it
+                desk[sl["desk"]].update(_overtaken_fields(row), status=mesh.OVERTAKEN)
+                actions.append("stale %s closed as overtaken on the desk" % sl["id"])
+                continue
             row.setdefault("earlierAnswers", []).append(
                 {"answer": row.get("answer"), "answeredAt": row.get("answeredAt"), "reopenedAt": stamp})
             row.update({"status": "open", "answer": None, "answeredAt": None})
