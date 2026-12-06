@@ -8,11 +8,13 @@
   fleet browse release <targetId|lease-token|--all> [--lane NAME]
         drop the record and give the cdp-toolkit lease back with release_page (only while its record still
         carries the token's nonce and its holder is alive)
-  fleet browse leases [--json]       leases per lane: fleet records plus cdp-toolkit leases labelled with a lane name
+  fleet browse leases [--json]       leases per lane: fleet records plus cdp-toolkit leases labelled with a lane name;
+                                     a stale one is marked (stale: expired) or (stale: target-gone)
   fleet browse sweep [--quiet]       a parked, stopped or forgotten lane loses its leases (fleet tick and park run it);
                                      their tabs go on the reap list. Never closes a tab
   fleet browse reap [--dry-run]      BROWSE's job: close the reap list's tabs and the gone lanes' tabs, by target id,
-                                     only when cdp-toolkit's origin record says agent. An unknown-origin tab is never closed
+                                     only when cdp-toolkit's origin record says agent. Hidden tabs count as open. A tab
+                                     with a live lease, a live lane or an unknown origin is never closed
   fleet browse relaunch [--ttl S] [--wait S]
         the debug port is down: one lane relaunches (FLEET_BROWSER_RELAUNCH, a shell command), every other lane
         that arrives meanwhile waits for the port instead of relaunching too. A lock older than --ttl is taken over
@@ -182,6 +184,21 @@ def pid_alive(pid):
         return False
 
 
+def lease_stale(rec, live=None):
+    """Why a cdp-toolkit lease is held by nobody: 'dead-pid', 'expired' or 'target-gone', else None (cdp-toolkit's
+    staleReason, #377). A live pid alone proves nothing: one shared server holds every lane's leases. `live`: ids from
+    targets(), hidden tabs included; None (port down) skips target-gone. Not read from list_leases, which calls another
+    process's hidden tab target-gone. Only the default browser's leases (backend chrome) are checked against `live`."""
+    if not pid_alive(rec.get("pid")):
+        return "dead-pid"
+    used, ttl = rec.get("lastUsedAt"), rec.get("ttlMs")
+    if isinstance(used, (int, float)) and isinstance(ttl, (int, float)) and time.time() * 1000 - used > ttl:
+        return "expired"
+    if live is not None and rec.get("backend", "chrome") == "chrome" and rec.get("targetId") not in live:
+        return "target-gone"
+    return None
+
+
 def cdp_cli():
     """The cdp CLI at the kit's one pin (bin/fleet-cdp-toolkit, issue #79); FLEET_CDP_CLI stands in for tests."""
     o = os.environ.get("FLEET_CDP_CLI")
@@ -216,12 +233,6 @@ def release_token(token):
     return True, "released"
 
 
-def mint_from_record(rec):
-    # The token grammar cdp-toolkit's release_page accepts (backend:targetId:nonce); used only to hand back a lease
-    # whose holder is a gone lane, never to act on a live lane's tab.
-    return "%s:%s:%s" % (rec.get("backend", "chrome"), rec.get("targetId"), rec.get("nonce"))
-
-
 # ------------------------------------------------------------------ CDP HTTP
 def http(path, timeout=1.5, method="GET"):
     req = urllib.request.Request(cdp_url() + path, method=method)
@@ -237,12 +248,19 @@ def port_up():
         return False
 
 
-def pages():
+def targets():
+    """Every target by id, or None when the port does not answer. A hidden tab (cdp-toolkit's CDP_HIDDEN_TABS) is listed
+    as type "other", and so are some of the browser's own targets: ask whether a known id is open, never close by type."""
     try:
         d = json.loads(http("/json/list"))
     except Exception:
         return None
-    return [t for t in d if isinstance(t, dict) and t.get("type") == "page"]
+    return {t.get("id"): t for t in d if isinstance(t, dict)}
+
+
+def pages():
+    d = targets()
+    return None if d is None else [t for t in d.values() if t.get("type") == "page"]
 
 
 def page_eval(ws_url, expr, timeout=1.5):
@@ -402,31 +420,41 @@ def cmd_release(a):
 
 
 def lease_table(r=None):
-    """lane -> {'fleet': [targets], 'cdp': [targets]}, plus '?' for cdp leases whose label is no roster lane."""
+    """lane -> {'fleet': [targets], 'cdp': [targets], 'stale': {target: why}}, plus '?' for cdp leases whose label is
+    no roster lane. 'stale' names the entries of 'cdp' that nobody really holds any more (#377)."""
     r = roster() if r is None else r
     led = load_json(LEDGER, {})
     out = {}
     for lane, rows in led.items():
-        out.setdefault(lane, {"fleet": [], "cdp": []})["fleet"] = [x.get("target") for x in rows]
-    for rec in cdp_leases():
-        if not pid_alive(rec.get("pid")):
+        out[lane] = {"fleet": [x.get("target") for x in rows], "cdp": [], "stale": {}}
+    recs = cdp_leases()
+    live = targets() if recs else None
+    for rec in recs:
+        why = lease_stale(rec, live)
+        if why == "dead-pid":
             continue  # dead holder: stale by cdp-toolkit's dead-pid rule, held by nobody
         lab = rec.get("label") or ""
         key = lab if lab in r or lab in led else "?"
-        out.setdefault(key, {"fleet": [], "cdp": []})["cdp"].append(rec.get("targetId"))
+        row = out.setdefault(key, {"fleet": [], "cdp": [], "stale": {}})
+        row["cdp"].append(rec.get("targetId"))
+        if why:
+            row["stale"][rec.get("targetId")] = why
     return out
 
 
 def leases_summary(r=None):
-    """'leases: A 2, B 1, unlabelled 3' for fleet tick (a tab counted once per lane), or 'leases: none'."""
+    """'leases: A 2 (1 stale), B 1, unlabelled 3' for fleet tick (a tab counted once per lane), or 'leases: none'."""
     tab = lease_table(r)
+
+    def stale(lane):
+        return " (%d stale)" % len(tab[lane]["stale"]) if tab[lane]["stale"] else ""
     parts = []
     for lane in sorted(k for k in tab if k != "?"):
         n = len(set(tab[lane]["fleet"]) | set(tab[lane]["cdp"]))
         if n:
-            parts.append("%s %d" % (lane, n))
+            parts.append("%s %d%s" % (lane, n, stale(lane)))
     if tab.get("?", {}).get("cdp"):
-        parts.append("unlabelled %d" % len(tab["?"]["cdp"]))
+        parts.append("unlabelled %d%s" % (len(tab["?"]["cdp"]), stale("?")))
     return "leases: " + (", ".join(parts) if parts else "none")
 
 
@@ -439,7 +467,9 @@ def cmd_leases(a):
         say("(no leases)")
         return
     for lane in sorted(tab):
-        say("%s fleet=%s cdp=%s" % (lane, ",".join(tab[lane]["fleet"]) or "-", ",".join(tab[lane]["cdp"]) or "-"))
+        st = tab[lane]["stale"]
+        cdp = ["%s(stale: %s)" % (t, st[t]) if t in st else t for t in tab[lane]["cdp"]]
+        say("%s fleet=%s cdp=%s" % (lane, ",".join(tab[lane]["fleet"]) or "-", ",".join(cdp) or "-"))
 
 
 # ------------------------------------------------------------------ sweep / reap
@@ -517,10 +547,9 @@ def cmd_sweep(a):
 
 def cmd_reap(a):
     dry = "--dry-run" in a
-    pg = pages()
-    if pg is None:
+    live = targets()  # hidden tabs too (#377): one that is not a "page" is still open
+    if live is None:
         die("the debug port at %s does not answer; fleet browse relaunch first" % cdp_url())
-    live = {p.get("id"): p for p in pg}
     queued = []
     try:
         with open(REAP) as f:
@@ -549,18 +578,28 @@ def cmd_reap(a):
             say("kept %s (%s): no agent origin record, never closed" % (t, q.get("lane")))
             kept += 1
             continue
-        if dry:
-            say("would close %s (%s, origin agent, label %s)" % (t, q.get("lane"), org.get("label", "?")))
+        lease = read_record("lease", "chrome", t)
+        if lease and not lease_stale(lease):
+            say("kept %s (%s): live lease held by '%s'; retried once it is released or expires"
+                % (t, q.get("lane"), lease.get("label", "?")))
             keep.append(q)
             continue
-        args = ["close_page", "--target", t]
-        lease = read_record("lease", "chrome", t)
-        if lease and not pid_alive(lease.get("pid")):
-            args += ["--lease", mint_from_record(lease)]
-        rc, out = run_cdp(*args)
-        if rc == 0:
+        names = sorted(set(n for n in (q.get("lane"), (lease or {}).get("label")) if n in r))
+        back = [n for n in names if n not in gone_lanes(names, r)]
+        if back:  # reopened, or claimed by a live lane since: an idle lease expires while its lane still works
+            say("kept %s (%s): lane %s is live" % (t, q.get("lane"), back[0]))
+            keep.append(q)
+            continue
+        hidden = "" if live[t].get("type") == "page" else ", hidden"
+        if dry:
+            say("would close %s (%s, origin agent, label %s%s)" % (t, q.get("lane"), org.get("label", "?"), hidden))
+            keep.append(q)
+            continue
+        # No token: cdp-toolkit refuses one for a stale lease, and without one it still refuses a lease taken since
+        rc, out = run_cdp("close_page", "--target", t)
+        if rc == 0 and not re.search(r'"success":\s*false', out):
             closed += 1
-            say("closed %s (%s, origin agent)" % (t, q.get("lane")))
+            say("closed %s (%s, origin agent%s)" % (t, q.get("lane"), hidden))
         else:
             keep.append(q)
             say("WARN could not close %s (%s): %s" % (t, q.get("lane"), out.splitlines()[-1] if out else "rc %d" % rc))

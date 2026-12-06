@@ -834,13 +834,19 @@ command line) or `bin/fleet-cdp-toolkit cli`. The CDP base is `FLEET_CDP_URL` (d
 - `fleet browse release <token|target> [--lane N]` / `release --all --lane N`: drops the record and, for a token whose
   nonce still matches the lease file, runs `release_page --lease <token>`; a lease reclaimed by another holder is
   left alone.
-- `fleet browse leases [--json]`: per lane, fleet records and cdp-toolkit leases held by a live pid.
+- `fleet browse leases [--json]`: per lane, fleet records and cdp-toolkit leases held by a live pid. A stale lease is
+  marked `TARGET(stale: expired)` (idle past its `ttlMs`) or `TARGET(stale: target-gone)` (in no `/json/list` entry of
+  any type; skipped when the port is down). `--json`: lane -> `{fleet: [], cdp: [], stale: {target: reason}}`; `cdp`
+  still lists the stale ones. `fleet tick` prints `LANE N (M stale)` (#377).
 - `fleet browse sweep [--lane N]` (run by `fleet tick`, `fleet park` and `fleet stop`): a lane that is parked, done,
   archived, gone from the roster or whose pane is dead loses its fleet records (`browse: LANE (why) lost N
   lease(s): ...`); a token with a live holder is released through `release_page`; a dead holder's lease is left to
   cdp-toolkit's dead-pid rule. Label-only cdp leases are never released by the sweep. It never closes a tab.
 - `fleet browse reap [--dry-run]` (BROWSE): closes the queued tabs of gone lanes that have an agent origin record, by
-  target id (`close_page --target`); a tab with no origin record is `kept ... never closed`.
+  target id (`close_page --target`, no lease token); a tab with no origin record is `kept ... never closed`. A tab is
+  `gone` only when `/json/list` has no target of any type with its id, so a hidden tab (type `other`) counts as open
+  (#377). A tab with a live lease (`kept ... live lease held by 'LABEL'`) or whose lane or lease label is a live lane
+  (`kept ... lane NAME is live`) stays queued and counts as left to retry.
   Ends `OK reap: closed N, kept M unknown-origin, K left to retry`.
 - `fleet browse relaunch [--ttl S] [--wait S]`: port up prints `nothing to relaunch`. Else one caller takes the
   mkdir lock (TTL `FLEET_BROWSE_LOCK_TTL`, default 120; a stale lock is renamed aside and taken over), re-probes

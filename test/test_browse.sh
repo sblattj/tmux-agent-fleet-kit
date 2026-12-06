@@ -73,12 +73,13 @@ ThreadingServer(("127.0.0.1", port), H).serve_forever()
 PY
 cp "$HERE/loopback_httpd.py" "$T/"  # cdpsrv.py imports it from its own dir
 # the cdp CLI stand-in: release_page unlinks the lease file when the token's nonce matches (cdp-toolkit's
-# releaseLease); close_page drops the page from pages.json. Every call is logged.
+# releaseLease); close_page drops the page from pages.json and its lease file, behind cdp-toolkit's lease gate (#377):
+# a live lease needs its token, and a token for a stale lease (dead pid or expired) is refused. Every call is logged.
 cat > "$T/cdpcli" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$CDP_STUB_LOG"
 python3 - "$@" <<'PY'
-import json, os, re, sys
+import json, os, re, sys, time
 a = sys.argv[1:]; d = os.environ["CDP_ARTIFACT_DIR"]; P = os.environ["CDP_STUB_PAGES"]
 def arg(k): return a[a.index(k) + 1] if k in a else None
 if a[0] == "release_page":
@@ -87,7 +88,17 @@ if a[0] == "release_page":
     if os.path.exists(f) and json.load(open(f)).get("nonce") == n: os.unlink(f); print('{"released":true}')
     else: print('{"released":false}')
 elif a[0] == "close_page":
-    t = arg("--target"); pages = json.load(open(P))
+    t = arg("--target"); pages = json.load(open(P)); f = os.path.join(d, "lease-chrome-%s.json" % t); held = None
+    if os.path.exists(f):
+        held = json.load(open(f))
+        try: os.kill(held["pid"], 0)
+        except OSError: held = None
+        if held and time.time() * 1000 - held["lastUsedAt"] > held["ttlMs"]: held = None
+    tok = arg("--lease")
+    if tok and not held: sys.exit('{"error":"target %s is not leased any more"}' % t)
+    if held and (not tok or not tok.endswith(":" + held["nonce"])): sys.exit('{"error":"target %s is leased by %s"}' % (t, held["label"]))
+    if t == "VF": print(json.dumps({"closed": t, "success": False})); sys.exit(0)  # the browser refused: exit 0, still open
+    if os.path.exists(f): os.unlink(f)
     json.dump([p for p in pages if p.get("id") != t], open(P, "w")); print('{"closed":true}')
 PY
 SH
@@ -101,9 +112,9 @@ start_srv() { # port -> starts the stub, waits until it answers
 }
 pages() { python3 -c 'import json,sys; json.dump([{"id":i,"type":"page","url":"about:blank"} for i in sys.argv[2:]], open(sys.argv[1],"w"))' "$T/srv/pages.json" "$@"; }
 nonce() { printf '%024x' "$1"; }
-lease() { # target label pid n -> a cdp-toolkit lease record
-  jq -n --arg t "$1" --arg l "$2" --argjson p "$3" --arg n "$(nonce "$4")" \
-    '{backend:"chrome",targetId:$t,nonce:$n,pid:$p,label:$l,createdAt:0,lastUsedAt:0,ttlMs:900000,auto:false}' > "$CDP_ARTIFACT_DIR/lease-chrome-$1.json"
+lease() { # target label pid n [idle seconds] -> a cdp-toolkit lease record (ttl 900 s), last used now or that long ago
+  jq -n --arg t "$1" --arg l "$2" --argjson p "$3" --arg n "$(nonce "$4")" --argjson u "$(( ($(date +%s) - ${5:-0}) * 1000 ))" \
+    '{backend:"chrome",targetId:$t,nonce:$n,pid:$p,label:$l,createdAt:$u,lastUsedAt:$u,ttlMs:900000,auto:false}' > "$CDP_ARTIFACT_DIR/lease-chrome-$1.json"
 }
 origin() { jq -n --arg t "$1" --arg l "$2" '{backend:"chrome",targetId:$t,label:$l,pid:1,createdAt:0}' > "$CDP_ARTIFACT_DIR/origin-chrome-$1.json"; }
 
@@ -194,6 +205,55 @@ FLEET_KIT_LIB=$ROOT/lib "$LC" tick >/dev/null 2>&1
 t "control: an unlabelled lease is never released by the sweep" test -e "$CDP_ARTIFACT_DIR/lease-chrome-TC.json"
 t "tick counts it as unlabelled" bash -c 'FLEET_KIT_LIB=$2/lib "$1" tick 2>&1 | grep -q "leases: live1 1, unlabelled 1"' _ "$LC" "$ROOT"
 rm -f "$CDP_ARTIFACT_DIR/lease-chrome-TC.json"
+
+# ---- issue #377: hidden tabs (another process's CDP_HIDDEN_TABS tab is listed as type "other") and stale leases.
+# HX hidden, expired lease of a live pid (the shared server); HL hidden, live lease; HN hidden, no origin record;
+# VD visible, dead holder; VL visible, live lease of another lane; GX really closed
+python3 -c 'import json,sys; json.dump([{"id":i,"type":"page" if i[0] in "TV" else "other","url":"about:blank"} for i in sys.argv[2:]], open(sys.argv[1],"w"))' "$T/srv/pages.json" TC TB TH VD VL HX HL HN
+rm -f "$CDP_ARTIFACT_DIR"/lease-*.json "$CDP_ARTIFACT_DIR"/origin-*.json "$FLEET_STATE/browse/reap.jsonl"
+for x in HX HL VD VL GX; do origin "$x" parked1; done
+lease HX parked1 "$HOLD" 11 3600; lease HL parked1 "$HOLD" 12; lease VD parked1 999999 13; lease VL live1 "$HOLD" 14
+lease GC parked1 "$HOLD" 15  # a live-looking lease on a tab that is not open any more
+for x in HN TH; do printf '{"lane":"parked1","target":"%s","why":"parked"}\n' "$x"; done > "$FLEET_STATE/browse/reap.jsonl"
+t "#377 control: /json/list has HX as type other" bash -c 'curl -s "$1/json/list" | jq -e "any(.[]; .id==\"HX\" and .type==\"other\")"' _ "$FLEET_CDP_URL"
+o=$("$FLEET" browse leases 2>&1)
+t "#377 leases: an expired lease is marked although its pid is alive" has "$o" "HX(stale: expired)"
+t "#377 leases: a lease on a closed tab is marked" has "$o" "GC(stale: target-gone)"
+t "#377 leases: a live lease on a hidden tab is not marked" bash -c 'printf "%s" "$1" | grep -q "HL" && ! printf "%s" "$1" | grep -qF "HL("' _ "$o"
+o=$("$FLEET" browse leases --json 2>&1)
+t "#377 leases --json: a stale map per lane, the cdp list unchanged" jq -e '.parked1.stale=={"HX":"expired","GC":"target-gone"} and (.parked1.cdp|sort)==["GC","HL","HX"] and .live1.stale=={}' <<< "$o"
+o=$(FLEET_CDP_URL=http://127.0.0.1:1 "$FLEET" browse leases 2>&1)
+t "#377 leases with the port down: expired still marked, nothing called target-gone" bash -c 'printf "%s" "$1" | grep -qF "HX(stale: expired)" && ! printf "%s" "$1" | grep -q target-gone' _ "$o"
+o=$(FLEET_KIT_LIB=$ROOT/lib "$LC" tick 2>&1)
+t "#377 tick: the lease count says how many are stale" has "$o" "parked1 3 (2 stale)"
+: > "$CDP_STUB_LOG"
+o=$("$FLEET" browse reap --dry-run 2>&1)
+t "#377 reap --dry-run: the open hidden tab is not called closed" hasnt "$o" "gone HX"
+t "#377 reap --dry-run: would close the hidden agent tab" has "$o" "would close HX (parked1, origin agent, label parked1, hidden)"
+t "#377 reap --dry-run: a hidden tab with a live lease is kept, holder named" has "$o" "kept HL (parked1): live lease held by 'parked1'"
+t "#377 reap --dry-run: a tab that is not listed at all is closed" has "$o" "gone GX (parked1): the tab is already closed"
+t "#377 reap --dry-run closes nothing" test ! -s "$CDP_STUB_LOG"
+o=$("$FLEET" browse reap 2>&1)
+t "#377 reap closes the hidden tab with the expired lease, no token" grep -qx "close_page --target HX" "$CDP_STUB_LOG"
+t "#377 reap closes the dead holder's tab, no token (a stale one is refused)" has "$o" "closed VD (parked1, origin agent)"
+t "#377 reap never asks to close a live lease's tab or an unknown-origin tab" bash -c '! grep -qE "close_page --target (HL|VL|HN|TH|TB|TC)" "$1"' _ "$CDP_STUB_LOG"
+t "#377 reap keeps the hidden tab with no origin record" has "$o" "kept HN (parked1): no agent origin record, never closed"
+t "#377 reap keeps a tab a live lane has claimed since" has "$o" "kept VL (parked1): live lease held by 'live1'"
+t "#377 after reap TC TB TH VL HL HN are open" jq -e 'map(.id)==["TC","TB","TH","VL","HL","HN"]' "$T/srv/pages.json"
+t "#377 reap: the live-lease tabs stay queued" bash -c 'test "$(jq -r .target "$1" | sort | tr "\n" " ")" = "HL VL "' _ "$FLEET_STATE/browse/reap.jsonl"
+t "#377 reap: summary line" has "$o" "OK reap: closed 2, kept 2 unknown-origin, 2 left to retry"
+# a queued tab whose lane is back, or that a live lane claimed and then left idle past the ttl, is not up for reaping
+pages TC TB TH VE VB; origin VE parked1; origin VB live1; lease VE live1 "$HOLD" 16 3600
+rm -f "$CDP_ARTIFACT_DIR"/origin-chrome-{HX,HL,VD,VL,GX}.json; : > "$CDP_STUB_LOG"
+printf '{"lane":"live1","target":"VB","why":"parked"}\n' > "$FLEET_STATE/browse/reap.jsonl"
+o=$("$FLEET" browse reap 2>&1)
+t "#377 reap keeps an expired lease's tab while its lane is live" has "$o" "kept VE (parked1): lane live1 is live"
+t "#377 reap keeps a queued tab whose lane is live again" has "$o" "kept VB (live1): lane live1 is live"
+t "#377 reap asked to close neither" test ! -s "$CDP_STUB_LOG"
+pages TC TB TH VF; origin VF parked1; rm -f "$FLEET_STATE/browse/reap.jsonl"
+o=$("$FLEET" browse reap 2>&1)
+t "#377 reap: a close the browser refused (success false, exit 0) is a WARN and stays queued" bash -c 'printf "%s" "$1" | grep -q "WARN could not close VF" && jq -e "select(.target==\"VF\")" "$2"' _ "$o" "$FLEET_STATE/browse/reap.jsonl"
+rm -f "$CDP_ARTIFACT_DIR"/lease-*.json "$CDP_ARTIFACT_DIR"/origin-*.json "$FLEET_STATE/browse/reap.jsonl"
 
 # ---- relaunch lock: two lanes find the port down at once -> exactly one relaunch, the other waits for the port
 RP=$(freeport)

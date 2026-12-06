@@ -41,6 +41,13 @@ holder is alive. It never closes a tab and never releases a cdp-toolkit lease it
 lease is left to cdp-toolkit's own stale rules). Gone lanes' tabs are queued in `reap.jsonl`; `fleet browse reap`,
 BROWSE's job, closes the ones with an agent origin record and keeps the rest.
 
+Another process's hidden tab (`CDP_HIDDEN_TABS=1`) is listed as type `other`, so reap looks a queued id up among all
+targets before it calls the tab closed (#377). It never picks a tab by type: browsers have `other` targets of their own.
+A lease is stale when its pid is dead, it sat idle past its `ttlMs`, or its target is gone. A live pid is not enough,
+since one shared server holds every lane's leases. The kit works this out from the lease files instead of asking
+`list_leases`, which calls another process's hidden tab `target-gone`. Reap skips a live lease, and also a lane that is
+live (reopened, or it claimed the tab since), because a working lane's lease expires while it is busy elsewhere.
+
 ## Relaunch lock
 
 `$FLEET_STATE/browse/relaunch.lock/` is built aside with its owner file and renamed into place, so a reader never
