@@ -2502,6 +2502,18 @@ Setting: roles.toml top level `account_dialog` = `off` (kit default) | `fresh` |
 - `lib/fleet_stopped.py`, shared by kinds of stopped lanes: `stop(sid, error)` (the transcript's last main-chain row is that `apiError`), `since(sid, row, error)` -> `ok`, `again` or `pending`, `wake(frm, name, entry, sid, pane, error, row, text)` and `hook NAME`, DECIDE's `StopFailure` hook (`asyncRewake`). For a no-type desk `wake` writes the inbox line, then `$FLEET_STATE/wake/NAME.stopped-go` (`{row, text}`); the hook takes it once, only for the stop the session sits at. `SETTINGS` maps an `apiError` to the roles.toml key that turns its wake on; with none on the hook ends at once.
 - Env: `FLEET_ACCOUNT_DIALOG_POLL` (seconds between rounds, default 10), `FLEET_ACCOUNT_DIALOG_WOKE` (seconds the one message has to show an effect, default 30), `FLEET_STOPPED_HOOK_MAX` (seconds the hook waits, default 8 days).
 
+## Usage-limit resume (lib/fleet_limit_resume.py, issue #378)
+
+Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. README "Claude usage limit" says what it does. It is a row of the account-dialog watcher's `WATCHES`.
+
+- Stopped: the transcript ends at an assistant row with `isApiErrorMessage` and `apiError: "usage_limit_reached"`. `quotaLimits.resetsAt` is the reset; without one the account counts as blocked for `FLEET_LIMIT_RETRY`.
+- The wake, the stop check and DECIDE's `StopFailure` hook are `lib/fleet_stopped.py` (above); its `SETTINGS` has a row for `usage_limit_reached`. Re-arming an ended goal is done here.
+- `fleet launch` of a Claude tmux lane with the setting on passes `--settings $FLEET_STATE/launch/NAME.settings.json`: the role's settings plus `autoContinueAtUsageLimit: false`.
+- `fleet_mesh.CHECK_FIRST` is the check-first text. The wake line, a `/goal` re-armed in a session that stopped on the limit or a login change, and the account dialog's messages carry it.
+- Lines: `LIMIT-RESUME NAME: ...` to ROUTE (about ROUTE: to DECIDE), once per stop.
+- State: `$FLEET_STATE/limit-resume/state.json`; accounts are kept as short hashes.
+- Env, in seconds: `FLEET_LIMIT_GRACE` (after the reset, 90), `FLEET_LIMIT_GAP` (between wakes, 15), `FLEET_LIMIT_REPLY` (for an answer, 120), `FLEET_LIMIT_STUCK` (a pane that can't take a line, 120), `FLEET_LIMIT_RETRY` (1800).
+
 ## AUTH desk (docs/design/auth-desk.md, v0.10.0)
 - `fleet auth <verb>` (`bin/fleet-auth` -> `lib/fleet_auth.py`). State under `$FLEET_STATE/auth/`: `auth-log.jsonl`
   (append-only, one JSON row per event, ids `A<n>`), `slot.json` (the one sign-in in progress), `freeze.json`,

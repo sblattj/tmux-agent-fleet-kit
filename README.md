@@ -416,6 +416,7 @@ worker = "codex"   # claude, codex, opencode, kiro or agy
 | `cli` | `claude` | `worker` is the CLI a worker lane gets when `fleet launch` has no `--cli`; desks, the probe and any other `--role` stay claude (desks take `fleet desks up --cli`), a `resume` keeps its roster row's CLI, and `--cli` beats the file. A lane that needs cdp-toolkit or the Monitor tool, which run on Claude Code only, passes `--needs browser` or `--needs monitor` (comma list, repeatable): with no `--cli` it gets claude, and with any other `--cli` the launch is refused. `fleet pr-loop start` and `sweep` read the same default, but a `kiro` or `agy` default gives a loop claude with one stderr note, since pr-loop runs claude, codex and opencode only. `fleet roles check` refuses another key or value | `bin/fleet` (launch), `lib/fleet_pr_loop.py` |
 | `register_renew` | none | `fleet tick` runs `run` with `sh -c` when `every` has passed since the last run, bounded by `timeout` (default 60 s), with the live lanes as JSON on stdin; output goes to `$FLEET_STATE/logs/register-renew.log`, and a failure never fails the tick | `lib/fleet_tick_hooks.py` |
 | `account_dialog` | `off` | what the kit does when a Claude lane stops at "This session belongs to another account": `off`, `fresh` or `continue` ([Claude account dialog](#claude-account-dialog), #374) | `lib/fleet_account_dialog.py` |
+| `limit_resume` | `off` | `on`: a Claude lane or desk that stopped on a usage limit goes on by itself once an account works again ([Claude usage limit](#claude-usage-limit), #378) | `lib/fleet_limit_resume.py`, `bin/fleet` (launch) |
 
 The kit has no scheduler: `wake` and `register_renew` run only when ROUTE runs `fleet tick` (every few turns, by its role file), so a `cron:30m` wake fires on the first tick after 30 minutes, not on the minute. `fleet tick --no-hooks` skips both.
 
@@ -443,6 +444,29 @@ The watcher needs no Claude session awake: it is a plain process, so it also ans
 What was tried on real Claude Code (2.1.337, macOS, fake logins and a fake API, a login change in the middle of a turn, a few runs): the one message, Continue on a goal lane and on DECIDE through its hook, and Exit plus a fresh start with the goal set again. Not proven live yet: two real accounts, a dialog on a resume, growing a small pane, and an idle lane's dialog; for those the tests use a stand-in that draws the same screens. Try it on one throwaway lane with `fleet account-dialog answer NAME --mode continue` before you turn the setting on.
 
 `fleet account-dialog status` shows the setting, the watcher and the failed tries. `fleet account-dialog check NAME` is a dry run: what the dialog offers (`dialog stopped: ...` is a refused turn that still needs a message), whether the accounts are allowed and whether a goal would be set again. The fresh start skips the reopen spend guard, since the lane was already running. `fleet account-dialog answer NAME --mode continue|fresh` does one lane once, also with the setting off (you, ROUTE or AUTH).
+
+### Claude usage limit
+
+A Claude session that hits its usage limit ends the turn, pauses its goal and can open a "What do you want to do?" dialog (#378). The first line typed into that dialog is lost. With one line at the top of roles.toml the kit gets every stopped lane and desk going again:
+
+```toml
+limit_resume = "on"   # off (default) | on
+```
+
+- Which lanes: live Claude tmux lanes whose transcript ends at Claude's own usage-limit error. It does not matter which limit it names. Lanes that stopped for another reason, parked lanes and ACP lanes are left alone.
+- When: 90 seconds after the limit's reset time, or once another account is signed in that the kit has not seen blocked. The kit never swaps the login and never probes the API. macsub is not needed.
+- The dialog gets one key, Esc, and only when it says "Esc to cancel". No option is ever picked, so nothing is bought, upgraded or changed. A dialog without that row is left open and ROUTE is told.
+- The wake is one line: go on, but first check the real state (git remote, sent log, the site, the goal file), never repeat a push, send, payment, submit or release that went out, and ask DECIDE when it can't tell. A paused goal goes on with it. Where a waiting message re-arms an ended goal, the `/goal` carries the same text and is the only wake. DECIDE never gets typed text: it gets an inbox line and a hook starts its turn.
+- One lane at a time, at least 15 seconds apart. The next one is woken only after the last one answered or used up its tries, so a new account that is blocked too costs one try, not one per lane.
+- Unsent text in the input box is never submitted or typed over. ROUTE hears about it once, and the lane goes on when the box is empty.
+- Three tries on a stop, then one `LIMIT-RESUME <lane>` line to ROUTE (about ROUTE itself: to DECIDE).
+- After a login change Claude's account dialog can come next. Set `account_dialog` too ([above](#claude-account-dialog)); without it such a lane is left alone and ROUTE is told.
+
+Claude Code has its own continue after a reset (`autoContinueAtUsageLimit`, on when unset). It has no stagger and does not say to check the real state first. So lanes launched while `limit_resume` is on get it turned off in their own `--settings`; your Claude settings are not touched. Lanes that were already running keep it until their next launch or reopen, and DECIDE needs a restart to get its hook. After you turn `limit_resume` off again, lanes launched under it wait for a message until they are launched again.
+
+It runs in the account dialog's watcher process, so there is no second one. Each action is one line in `$FLEET_STATE/log/fleet.log`.
+
+Not proven live yet: a real limit and a real login change. It was run with Claude Code 2.1.337 against a fake API that answers with a weekly limit and a scripted model.
 
 ## Cost mode (`fleet cost-mode`)
 
@@ -1110,6 +1134,8 @@ bash test/test_account_dialog_answer.sh       # account dialog: off sends no key
 bash test/test_account_dialog_stopped.sh      # account dialog: a login change in the middle of a turn: one message, then the dialog; DECIDE by its hook; unsent text, an unknown account and no effect go to AUTH; a dialog still open after a swap back (#374)
 python3 test/test_account_dialog.py           # account dialog: the screen, options and cursor are read by whole rows; quoted text is no dialog (#374)
 python3 test/test_account_dialog_watch.py     # account dialog: the watcher's list of stopped-lane kinds (#374)
+bash test/test_limit_resume.sh                # usage limit: off sends no key; goal, plain, desk and DECIDE go on once, staggered, told to check first; unsent text, a deaf dialog, a login change, a second blocked account (#378)
+python3 test/test_limit_resume.py             # usage limit: which rows are a stop, when an account is usable again, the dialog by whole rows, DECIDE's hook (#378)
 bash test/test_opencode_resume.sh             # an OpenCode resume keeps its session id and roster mode (#102)
 bash test/test_opencode_fresh.sh              # a fresh OpenCode launch records only a session it created (#104)
 bash test/test_show.sh                        # fleet show: every mode, mosh viewer, shim drops chafa's set-option, FLEET_DESK_PASSTHROUGH default on, =0 opt-out, never off
