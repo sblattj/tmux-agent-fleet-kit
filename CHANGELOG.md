@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- The cdp-toolkit pin goes from 3.7.0 to 3.11.1 (#375). Piped CLI output is no longer cut off, a discarded tab fails in about 1s, and the package has no dependencies. Two behavior changes come with it, both per MCP server process: the server closes the agent tabs it opened when it exits (`CDP_CLOSE_ON_EXIT=0` turns it off), and it refuses a new agent tab at 20 open ones (`CDP_MAX_AGENT_TABS`, `0` = no cap). If one shared HTTP server serves many lanes, raise the cap there. Run `fleet-cdp-toolkit install` before restarting a running server.
+- `deps/cdp-toolkit.json` takes an optional `age_exemption` (`version`, `repository`, `reason`) (#375). `fleet-cdp-toolkit check` then passes a pin younger than `min_age_days` for that exact version only, and says so. It is for the kit author's own package, published with provenance; `min_age_days` stays 7 and `install` passes no age flag.
+
 ### Fixed
 
 - Lanes no longer stall on Claude Code's dangerous-removal prompt for command shapes that raise it even with the rm waiver on (#373). A new deny-only PreToolUse(Bash) hook in the plugin, `lib/fleet_rm_dialog_gate.py`, denies rm on a command substitution, rm on a possibly-empty variable path, and zsh parameter flags, each with a rewrite the prompt does not fire on (all PROVEN live on Claude Code 2.1.337). It fails open, never answers `ask`, and `FLEET_RM_DIALOG_GATE=off` turns it off.

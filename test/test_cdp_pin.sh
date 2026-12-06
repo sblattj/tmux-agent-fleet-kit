@@ -18,8 +18,24 @@ eq "pin file parses as JSON with package, version, published, min_age_days" "$(j
 eq "version is the pin's" "$("$W" version)" "$(jq -r .version "$P")"
 eq "spec is package@version" "$("$W" spec)" "cdp-toolkit@$(jq -r .version "$P")"
 eq "min_age_days is at least 7" "$(jq -r '.min_age_days >= 7' "$P")" true
-"$W" check >/dev/null; eq "check: the committed pin is old enough now" "$?" 0
-FLEET_NOW=$(jq -r .published "$P") "$W" check >/dev/null 2>&1; eq "control: check fails on the publish day" "$?" 1
+"$W" check >/dev/null; eq "check: the committed pin is old enough now, or exempt" "$?" 0
+# #375: an age exemption covers exactly one version of the pin; the age rule stays for every other case. Fixed clock:
+# the pin is 2 days old here. mkpin <file> <jq filter over the base pin>
+mkpin() { jq -n '{package:"cdp-toolkit",version:"9.9.9",published:"2026-01-01T00:00:00Z",integrity:"sha512-x",min_age_days:7,
+  age_exemption:{version:"9.9.9",repository:"https://github.com/example/cdp-toolkit",reason:"own package"}}' | jq "$2" > "$1"; }
+young() { mkpin "$tmp/young.json" "$1"; out=$(FLEET_CDP_PIN=$tmp/young.json FLEET_NOW=2026-01-03T00:00:00Z "$W" check 2>&1); rc=$?; }
+young 'del(.age_exemption)'; eq "control: a young pin with no exemption fails" "$rc" 1
+young .; eq "a young pin with an exemption for its exact version passes" "$rc" 0
+case $out in *"exempt"*"own package"*) pass "the exempt pass says so, with the reason" ;; *) fail "the exempt pass says so, with the reason (got: $out)" ;; esac
+young '.age_exemption.version = "9.9.8"'; eq "an exemption for another version does nothing" "$rc" 1
+young 'del(.integrity)'; eq "an exemption on a pin with no integrity does nothing" "$rc" 1
+young 'del(.age_exemption.repository)'; eq "an exemption with no repository does nothing" "$rc" 1
+young 'del(.age_exemption.reason)'; eq "an exemption with no reason does nothing" "$rc" 1
+young '.age_exemption = true'; eq "an exemption that is not an object does nothing" "$rc" 1
+mkpin "$tmp/old.json" .
+case $(FLEET_CDP_PIN=$tmp/old.json FLEET_NOW=2026-02-01T00:00:00Z "$W" check) in *exempt*) fail "an old pin passes by age, not by exemption" ;; OK*) pass "an old pin passes by age, not by exemption" ;; *) fail "an old pin passes by age, not by exemption" ;; esac
+eq "the committed exemption, if any, names the pinned version" "$(jq -r '(.age_exemption == null) or (.age_exemption.version == .version)' "$P")" true
+if grep -nE -e 'min(imum)?-release-age' "$W" >/dev/null; then fail "install passes no age-gate flag"; else pass "install passes no age-gate flag"; fi
 printf '{"package":"cdp-toolkit","version":"latest","published":"2026-01-01T00:00:00Z","min_age_days":7}\n' > "$tmp/bad.json"
 FLEET_CDP_PIN=$tmp/bad.json "$W" spec >/dev/null 2>&1; r=$?
 if [ "$r" != 0 ]; then pass "a non x.y.z version (latest) is refused"; else fail "a non x.y.z version (latest) is refused"; fi
@@ -62,6 +78,12 @@ if [ "${FLEET_LIVE_CDP_PIN:-0}" = 1 ]; then
   v=$(jq -r .version "$P")
   eq "live: registry publish time matches the pin" "$(npm view "cdp-toolkit@$v" "time[$v]" 2>/dev/null | sed 's/\.[0-9]*Z$/Z/')" "$(jq -r .published "$P")"
   eq "live: registry integrity matches the pin" "$(npm view "cdp-toolkit@$v" dist.integrity 2>/dev/null)" "$(jq -r .integrity "$P")"
+  repo=$(jq -r '.age_exemption.repository // empty' "$P")
+  if [ -n "$repo" ]; then # #375: the exemption's claims, read from the registry
+    src=$(curl -fsS -m 30 "https://registry.npmjs.org/-/npm/v1/attestations/cdp-toolkit@$v" | jq -r '.attestations[] | select(.predicateType | test("slsa.dev/provenance")) | .bundle.dsseEnvelope.payload | @base64d | fromjson | .predicate.buildDefinition.externalParameters.workflow.repository')
+    eq "live: provenance says it was built from the exemption's repository" "$src" "$repo"
+    eq "live: the exempt version has no dependencies to exempt" "$(curl -fsS -m 30 "https://registry.npmjs.org/cdp-toolkit/$v" | jq -r 'select(.version != null) | (.dependencies // {}) + (.optionalDependencies // {}) + (.peerDependencies // {}) | length')" 0
+  fi
   live=$tmp/live-home
   FLEET_CDP_HOME=$live perl -e 'alarm 300; exec @ARGV' "$W" install >/dev/null 2>"$tmp/inst.err"; r=$?
   eq "live: install exit 0" "$r" 0

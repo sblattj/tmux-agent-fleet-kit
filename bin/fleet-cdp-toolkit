@@ -3,7 +3,8 @@
 # Everything in the kit that starts cdp-toolkit goes through here: the plugin's plugin.json mcpServers, the BROWSE desk, docs.
 #   fleet-cdp-toolkit version        print the pinned version
 #   fleet-cdp-toolkit spec           print package@version (for npx / npm i)
-#   fleet-cdp-toolkit check          exit 0 when the pin is at least min_age_days old (by its "published"), else 1
+#   fleet-cdp-toolkit check          exit 0 when the pin is at least min_age_days old (by its "published"), or
+#                                    its age_exemption names exactly that version (#375), else 1
 #   fleet-cdp-toolkit install        install the pinned version once into $FLEET_CDP_HOME/<version> (bun add, else
 #                                    npm install); a second run with the same version does nothing
 #   fleet-cdp-toolkit path           print the installed copy's dir, exit 1 when the pinned version is not installed
@@ -39,6 +40,9 @@ elif what == "check":
     now = datetime.datetime.fromisoformat(now.replace("Z", "+00:00")) if now else datetime.datetime.now(datetime.timezone.utc)
     age = (now - pub).total_seconds() / 86400
     need = float(d.get("min_age_days", 7))
+    ex = d.get("age_exemption")  # issue #375: one exact version, never the package; anything incomplete is ignored
+    if age < need and isinstance(ex, dict) and ex.get("version") == ver and ex.get("repository") and ex.get("reason") and d.get("integrity"):
+        print("OK %s@%s is %.1f days old (needs %g), exempt for this version: %s" % (pkg, ver, age, need, ex["reason"])); sys.exit(0)
     if age < need:
         print("FAIL %s@%s is %.1f days old, the pin needs at least %g" % (pkg, ver, age, need)); sys.exit(1)
     print("OK %s@%s is %.1f days old (needs %g)" % (pkg, ver, age, need))
@@ -142,6 +146,6 @@ case ${1:-} in
     echo "installed: $spec at $dir" ;;
   mcp) shift; run_bin cdp-toolkit "$@" ;;
   cli) shift; run_bin cdp "$@" ;;
-  -h|--help) sed -n '2,20p' "$0" ;;
-  *) sed -n '2,20p' "$0" >&2; exit 2 ;;
+  -h|--help) sed -n '2,21p' "$0" ;;
+  *) sed -n '2,21p' "$0" >&2; exit 2 ;;
 esac
