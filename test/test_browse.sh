@@ -11,7 +11,7 @@ LC=$ROOT/bin/fleet-lifecycle
 T=$(mktemp -d "${TMPDIR:-/tmp}/browsetest.XXXXXX")
 export FLEET_STATE=$T/state CDP_ARTIFACT_DIR=$T/cdp FLEET_TMUX_SOCKET=browsetest-$$ FLEET_TMUX_SESSION=bts
 export FLEET_TICK_NO_MESH_SCAN=1 FLEET_SIDE_WATCH_SPAWN=0 FLEET_CLAUDE_HOME=$T/claude CODEX_HOME=$T/codex
-unset FLEET_ROLE FLEET_NAME TMUX FLEET_BROWSER_RELAUNCH FLEET_TAB_WARN
+unset FLEET_ROLE FLEET_NAME TMUX FLEET_BROWSER_RELAUNCH FLEET_TAB_WARN CDP_BASE CDP_ENDPOINTS CDP_ENDPOINTS_FILE CDP_BROWSER
 mkdir -p "$FLEET_STATE" "$CDP_ARTIFACT_DIR" "$T/srv" "$FLEET_CLAUDE_HOME"
 freeport() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 PIDS=() W=()
@@ -75,6 +75,7 @@ cp "$HERE/loopback_httpd.py" "$T/"  # cdpsrv.py imports it from its own dir
 # the cdp CLI stand-in: release_page unlinks the lease file when the token's nonce matches (cdp-toolkit's
 # releaseLease); close_page drops the page from pages.json and its lease file, behind cdp-toolkit's lease gate (#377):
 # a live lease needs its token, and a token for a stale lease (dead pid or expired) is refused. Every call is logged.
+# Like cdp-toolkit it picks its own browser from CDP_ENDPOINTS_FILE, CDP_ENDPOINTS and CDP_BASE, never FLEET_CDP_URL (#379).
 cat > "$T/cdpcli" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$CDP_STUB_LOG"
@@ -88,6 +89,15 @@ if a[0] == "release_page":
     if os.path.exists(f) and json.load(open(f)).get("nonce") == n: os.unlink(f); print('{"released":true}')
     else: print('{"released":false}')
 elif a[0] == "close_page":
+    eps = dict(e.split("=", 1) for e in os.environ.get("CDP_ENDPOINTS", "").split(",") if e); name = "default"
+    if os.environ.get("CDP_ENDPOINTS_FILE"):
+        c = json.load(open(os.environ["CDP_ENDPOINTS_FILE"])); name = c.get("default", name)
+        eps.update((k, v["base"]) for k, v in c["endpoints"].items())
+    if os.environ.get("CDP_BASE"): eps["default"] = os.environ["CDP_BASE"]
+    base = eps.get(name, "http://127.0.0.1:9222").rstrip("/")
+    if os.environ.get("CDP_BROWSER", "chrome") != "chrome": sys.exit('{"error":"asked to act on %s"}' % os.environ["CDP_BROWSER"])
+    if base == os.environ.get("CDP_STUB_URL2"): P = os.environ["CDP_STUB_PAGES2"]
+    elif base != os.environ["CDP_STUB_URL"]: sys.exit('{"error":"no stub browser at %s"}' % base)
     t = arg("--target"); pages = json.load(open(P)); f = os.path.join(d, "lease-chrome-%s.json" % t); held = None
     if os.path.exists(f):
         held = json.load(open(f))
@@ -105,8 +115,8 @@ SH
 chmod +x "$T/cdpcli"
 export FLEET_CDP_CLI=$T/cdpcli CDP_STUB_LOG=$T/cdp.log CDP_STUB_PAGES=$T/srv/pages.json
 : > "$CDP_STUB_LOG"
-start_srv() { # port -> starts the stub, waits until it answers
-  python3 "$T/cdpsrv.py" "$1" "$T/srv" >/dev/null 2>&1 & echo $! > "$T/srv/$1.pid"
+start_srv() { # port [dir] -> starts the stub, waits until it answers
+  python3 "$T/cdpsrv.py" "$1" "${2:-$T/srv}" >/dev/null 2>&1 & echo $! > "$T/srv/$1.pid"
   for _ in $(seq 50); do curl -s -m 1 "http://127.0.0.1:$1/json/version" >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
@@ -119,6 +129,7 @@ lease() { # target label pid n [idle seconds] -> a cdp-toolkit lease record (ttl
 origin() { jq -n --arg t "$1" --arg l "$2" '{backend:"chrome",targetId:$t,label:$l,pid:1,createdAt:0}' > "$CDP_ARTIFACT_DIR/origin-chrome-$1.json"; }
 
 PORT=$(freeport); export FLEET_CDP_URL=http://127.0.0.1:$PORT
+export CDP_BASE=$FLEET_CDP_URL CDP_STUB_URL=$FLEET_CDP_URL
 pages TA TB TC TH
 start_srv "$PORT" || { echo "FAIL stub CDP server did not start"; exit 1; }
 
@@ -254,6 +265,50 @@ pages TC TB TH VF; origin VF parked1; rm -f "$FLEET_STATE/browse/reap.jsonl"
 o=$("$FLEET" browse reap 2>&1)
 t "#377 reap: a close the browser refused (success false, exit 0) is a WARN and stays queued" bash -c 'printf "%s" "$1" | grep -q "WARN could not close VF" && jq -e "select(.target==\"VF\")" "$2"' _ "$o" "$FLEET_STATE/browse/reap.jsonl"
 rm -f "$CDP_ARTIFACT_DIR"/lease-*.json "$CDP_ARTIFACT_DIR"/origin-*.json "$FLEET_STATE/browse/reap.jsonl"
+
+# ---- issue #379: reap lists and closes in one browser. A = the stub above, B = a second one; the worst case, tab EP is
+# in both. A refusal exits non-zero, calls no tool and leaves the queue and both browsers as they were.
+A=$FLEET_CDP_URL; PB=$(freeport); B=http://127.0.0.1:$PB; mkdir -p "$T/srvb"
+export CDP_STUB_URL2=$B CDP_STUB_PAGES2=$T/srvb/pages.json
+start_srv "$PB" "$T/srvb" || { echo "FAIL second stub CDP server did not start"; exit 1; }
+rm -f "$CDP_ARTIFACT_DIR"/origin-chrome-*.json "$CDP_ARTIFACT_DIR"/lease-chrome-*.json
+eps() { # A and B each get EP, plus EA in A and EB in B; all three queued for a gone lane
+  pages EP EA; cp "$T/srv/pages.json" "$T/a.json"; sed 's/"EA"/"EB"/' "$T/a.json" > "$T/srvb/pages.json"; cp "$T/srvb/pages.json" "$T/b.json"
+  local i; for i in EP EA EB; do origin $i parked1; printf '{"lane":"parked1","target":"%s","why":"parked"}\n' $i; done > "$FLEET_STATE/browse/reap.jsonl"
+  cp "$FLEET_STATE/browse/reap.jsonl" "$T/q.jsonl"; : > "$CDP_STUB_LOG"
+}
+untouched() { cmp "$T/srv/pages.json" "$T/a.json" && cmp "$T/srvb/pages.json" "$T/b.json" && cmp "$FLEET_STATE/browse/reap.jsonl" "$T/q.jsonl" && test ! -s "$CDP_STUB_LOG"; }
+ids() { jq -r 'map(.id)|join(",")' "$1"; }
+refuses() { # label, VAR=... for env
+  local l=$1 rc; shift; eps
+  o=$(env -u CDP_BASE "$@" "$FLEET" browse reap 2>&1); rc=$?
+  t "#379 $l: reap refuses, exit non-zero" bash -c 'test "$1" != 0 && printf "%s" "$2" | grep -q "nothing closed, queue kept"' _ "$rc" "$o"
+  t "#379 $l: both browsers and the queue untouched" untouched
+}
+jq -n --arg b "$B" '{default:"other",endpoints:{other:{base:$b}}}' > "$T/ep-b.json"
+printf '{"default":' > "$T/ep-bad.json"
+refuses "FLEET_CDP_URL=A, CDP_BASE=B" FLEET_CDP_URL="$A" CDP_BASE="$B"
+t "#379 the refusal names both endpoints" bash -c 'printf "%s" "$1" | grep -F "$2" | grep -qF "$3"' _ "$o" "$A" "$B"
+refuses "endpoints file with default B" FLEET_CDP_URL="$A" CDP_ENDPOINTS_FILE="$T/ep-b.json"
+refuses "endpoints file with default B, CDP_BASE=A" FLEET_CDP_URL="$A" CDP_BASE="$A" CDP_ENDPOINTS_FILE="$T/ep-b.json"
+refuses "CDP_ENDPOINTS default=B" FLEET_CDP_URL="$A" CDP_ENDPOINTS="default=$B"
+refuses "unreadable endpoints file" FLEET_CDP_URL="$A" CDP_ENDPOINTS_FILE="$T/ep-bad.json"
+eps; o=$(CDP_BASE=$B "$FLEET" browse reap --dry-run 2>&1); rc=$?
+t "#379 --dry-run refuses too" bash -c 'test "$1" != 0 && printf "%s" "$2" | grep -q "nothing closed"' _ "$rc" "$o"
+eps; o=$(env -u FLEET_CDP_URL CDP_BASE="$B" "$FLEET" browse reap 2>&1)
+t "#379 only CDP_BASE=B: lists and closes in B (EP, EB), A untouched" test "$(ids "$T/srvb/pages.json")/$(ids "$T/srv/pages.json")" = "/EP,EA"
+eps; o=$(env -u CDP_BASE FLEET_CDP_URL="$B" "$FLEET" browse reap 2>&1)
+t "#379 only FLEET_CDP_URL=B: the close goes to B, A untouched" test "$(ids "$T/srvb/pages.json")/$(ids "$T/srv/pages.json")" = "/EP,EA"
+eps; o=$(env -u CDP_BASE -u FLEET_CDP_URL CDP_ENDPOINTS_FILE="$T/ep-b.json" "$FLEET" browse reap 2>&1)
+t "#379 only an endpoints file with default B: lists and closes in B" test "$(ids "$T/srvb/pages.json")/$(ids "$T/srv/pages.json")" = "/EP,EA"
+eps; o=$(FLEET_CDP_URL=$B/ CDP_BASE=$B "$FLEET" browse reap 2>&1)
+t "#379 control: same browser, trailing slash: no refusal" has "$o" "OK reap: closed 2"
+eps; o=$(CDP_BROWSER=firefox FLEET_CDP_URL=$B CDP_BASE=$B "$FLEET" browse reap 2>&1)
+t "#379 CDP_BROWSER=firefox: the close still goes to the Chrome browser that was listed" has "$o" "OK reap: closed 2"
+refuses "localhost and 127.0.0.1 are not assumed to be one browser" FLEET_CDP_URL="$A" CDP_BASE="http://localhost:$PORT"
+o=$(env -u FLEET_CDP_URL CDP_BASE="$B" "$FLEET" browse port 2>&1)
+t "#379 browse port uses CDP_BASE when FLEET_CDP_URL is unset" has "$o" "OK port up at $B"
+rm -f "$CDP_ARTIFACT_DIR"/origin-chrome-E?.json "$FLEET_STATE/browse/reap.jsonl"
 
 # ---- relaunch lock: two lanes find the port down at once -> exactly one relaunch, the other waits for the port
 RP=$(freeport)

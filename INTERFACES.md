@@ -827,7 +827,8 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
 State: `$FLEET_STATE/browse/` (`leases.json` lane -> [{target, backend, lease, at, note}], `reap.jsonl`, `swept.json`,
 `relaunch.lock/`, `fg.lock/`). cdp-toolkit leases are read from `${CDP_ARTIFACT_DIR:-/tmp/cdp-toolkit}/lease-*.json`
 and origin records from `origin-*.json`; the kit never writes either. cdp calls go through `FLEET_CDP_CLI` (a
-command line) or `bin/fleet-cdp-toolkit cli`. The CDP base is `FLEET_CDP_URL` (default `http://127.0.0.1:9222`).
+command line) or `bin/fleet-cdp-toolkit cli`. The CDP base is `FLEET_CDP_URL`, else
+cdp-toolkit's default endpoint (`CDP_ENDPOINTS_FILE`, `CDP_ENDPOINTS`, `CDP_BASE`), else `http://127.0.0.1:9222` (#379).
 - `fleet browse claim <token|target> [--lane N] [--note T]`: records the tab for the lane (`FLEET_NAME` by default; no
   lane exits 2). A `backend:targetId:nonce` token is the lease from cdp-toolkit's `claim_page`; a bare target id gets
   an advisory record and a hint. Another lane's record is a WARN, never a refusal.
@@ -846,7 +847,10 @@ command line) or `bin/fleet-cdp-toolkit cli`. The CDP base is `FLEET_CDP_URL` (d
   target id (`close_page --target`, no lease token); a tab with no origin record is `kept ... never closed`. A tab is
   `gone` only when `/json/list` has no target of any type with its id, so a hidden tab (type `other`) counts as open
   (#377). A tab with a live lease (`kept ... live lease held by 'LABEL'`) or whose lane or lease label is a live lane
-  (`kept ... lane NAME is live`) stays queued and counts as left to retry.
+  (`kept ... lane NAME is live`) stays queued and counts as left to retry. `close_page` runs against the browser that was
+  listed, with `CDP_BROWSER=chrome`. The two URLs are compared as text (a trailing `/` aside), so `localhost` and
+  `127.0.0.1` differ. When `FLEET_CDP_URL` and cdp-toolkit's settings name different browsers, or the settings can't be read, reap
+  and `--dry-run` print `FAIL refusing to reap: ...`, exit 1, close nothing and keep the queue (#379).
   Ends `OK reap: closed N, kept M unknown-origin, K left to retry`.
 - `fleet browse relaunch [--ttl S] [--wait S]`: port up prints `nothing to relaunch`. Else one caller takes the
   mkdir lock (TTL `FLEET_BROWSE_LOCK_TTL`, default 120; a stale lock is renamed aside and taken over), re-probes
@@ -1257,7 +1261,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   that would be `park` but owns a pr-loop in state `waiting-on-us` gets ACTION `keep-pr-loop` (issue #115), unless its
   GOAL WAIT marker holds (issue #273: marker present, goal file not edited since the wait, the loop still waiting).
   After the table (text mode only; `--json` is unchanged) tick prints `chrome tabs: N (agent A, other B)`: N = targets
-  of `type` `page` from a read-only `GET $FLEET_CDP_URL/json/list` (default `http://127.0.0.1:9222`, 1.5 s timeout);
+  of `type` `page` from a read-only `GET <CDP base>/json/list` (the same base as `fleet browse`, 1.5 s timeout);
   A = pages with a cdp-toolkit origin record `origin-chrome-<targetId>.json` in `$CDP_ARTIFACT_DIR` (default
   `/tmp/cdp-toolkit`), B = the rest. No such directory: just `chrome tabs: N`. N > `FLEET_TAB_WARN` (default 50) adds
   `WARN chrome tabs N > T (FLEET_TAB_WARN): close only tabs you opened yourself (origin agent); never an unknown-origin tab`. Chrome unreachable or bad JSON: `chrome tabs:

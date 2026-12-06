@@ -48,6 +48,10 @@ since one shared server holds every lane's leases. The kit works this out from t
 `list_leases`, which calls another process's hidden tab `target-gone`. Reap skips a live lease, and also a lane that is
 live (reopened, or it claimed the tab since), because a working lane's lease expires while it is busy elsewhere.
 
+Reap lists over HTTP and closes through cdp-toolkit, so both must mean the same browser (#379). The kit resolves one
+endpoint and refuses when cdp-toolkit's settings name another: the queued tabs may live there, and reap would call them
+closed and forget them. It reads those settings itself and does not ask `list_pages`, which closes abandoned tabs.
+
 ## Relaunch lock
 
 `$FLEET_STATE/browse/relaunch.lock/` is built aside with its owner file and renamed into place, so a reader never

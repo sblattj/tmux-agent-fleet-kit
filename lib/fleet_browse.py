@@ -14,7 +14,8 @@
                                      their tabs go on the reap list. Never closes a tab
   fleet browse reap [--dry-run]      BROWSE's job: close the reap list's tabs and the gone lanes' tabs, by target id,
                                      only when cdp-toolkit's origin record says agent. Hidden tabs count as open. A tab
-                                     with a live lease, a live lane or an unknown origin is never closed
+                                     with a live lease, a live lane or an unknown origin is never closed. Refuses when
+                                     FLEET_CDP_URL and cdp-toolkit's settings name different browsers (#379)
   fleet browse relaunch [--ttl S] [--wait S]
         the debug port is down: one lane relaunches (FLEET_BROWSER_RELAUNCH, a shell command), every other lane
         that arrives meanwhile waits for the port instead of relaunching too. A lock older than --ttl is taken over
@@ -24,7 +25,8 @@
         first entry of /json/list, which lists a tab an agent just opened in the background first (#111)
   fleet browse port                  exit 0 when the debug port answers
 
-Env: FLEET_STATE, FLEET_CDP_URL (http://127.0.0.1:9222), CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, cdp-toolkit's lease and
+Env: FLEET_STATE, FLEET_CDP_URL (default: cdp-toolkit's default endpoint from CDP_ENDPOINTS_FILE, CDP_ENDPOINTS or
+CDP_BASE, else http://127.0.0.1:9222), CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, cdp-toolkit's lease and
 origin records), FLEET_CDP_CLI (a command that stands in for `fleet-cdp-toolkit cli`; tests), FLEET_BROWSER_RELAUNCH,
 FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_FRONT_PROBE (tabs probed for the front one, 20), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET.
 """
@@ -52,8 +54,55 @@ TOKEN_RE = re.compile(r"^(chrome@[A-Za-z0-9_]+|chrome|firefox):(.+):([0-9a-f]{24
 GONE_STATUS = ("parked", "done", "archived")
 
 
+def toolkit_url():
+    """The browser cdp-toolkit's own settings name as its default endpoint (its src/endpoints.ts), or None when they name
+    none (it then uses port 9222). ValueError when the settings can't be read."""
+    eps, name = {}, "default"
+    for e in filter(None, (x.strip() for x in os.environ.get("CDP_ENDPOINTS", "").split(","))):
+        k, eq, v = e.partition("=")
+        if not eq:
+            raise ValueError("CDP_ENDPOINTS: '%s' is not name=url" % e)
+        eps[k.strip()] = v.strip()
+    path = os.environ.get("CDP_ENDPOINTS_FILE")
+    if path:
+        try:
+            with open(path) as f:
+                d = json.load(f)
+            name = d.get("default", name)
+            eps.update((k, v["base"]) for k, v in d.get("endpoints", {}).items())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            raise ValueError("CDP_ENDPOINTS_FILE: %s" % (e or type(e).__name__))
+    if os.environ.get("CDP_BASE"):
+        eps["default"] = os.environ["CDP_BASE"]
+    if name not in eps:
+        if name != "default":
+            raise ValueError("CDP_ENDPOINTS_FILE: default endpoint '%s' is not defined" % name)
+        return None
+    return str(eps[name]).split("?")[0].rstrip("/")  # ?mode=read is cdp-toolkit's own suffix
+
+
 def cdp_url():
-    return os.environ.get("FLEET_CDP_URL", "http://127.0.0.1:9222").rstrip("/")
+    """The one browser the kit reads and closes in (#379): FLEET_CDP_URL, else cdp-toolkit's default endpoint, else 9222."""
+    u = os.environ.get("FLEET_CDP_URL")
+    if not u:
+        try:
+            u = toolkit_url()
+        except ValueError:  # reap refuses on this; the read-only callers fall back
+            u = None
+    return (u or "http://127.0.0.1:9222").rstrip("/")
+
+
+def close_env():
+    """The environment for close_page, so that it acts on cdp_url(), the browser reap listed. ValueError when cdp-toolkit's
+    own settings name another one: the queue's tabs may live there, and reap would call them closed (#379)."""
+    url, tk = cdp_url(), toolkit_url()
+    env = dict(os.environ, CDP_BROWSER="chrome")
+    if tk is None:
+        env["CDP_BASE"] = url
+    elif tk != url:
+        raise ValueError("FLEET_CDP_URL is %s but cdp-toolkit's settings (CDP_BASE, CDP_ENDPOINTS, CDP_ENDPOINTS_FILE) "
+                         "name %s; make them agree" % (url, tk))
+    return env
 
 
 def art_dir():
@@ -207,9 +256,9 @@ def cdp_cli():
     return [os.path.join(HERE, "..", "bin", "fleet-cdp-toolkit"), "cli"]
 
 
-def run_cdp(*args):
+def run_cdp(*args, env=None):
     try:
-        p = subprocess.run(cdp_cli() + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        p = subprocess.run(cdp_cli() + list(args), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            universal_newlines=True, timeout=120)
         return p.returncode, p.stdout.strip()
     except (OSError, subprocess.SubprocessError) as e:
@@ -547,6 +596,10 @@ def cmd_sweep(a):
 
 def cmd_reap(a):
     dry = "--dry-run" in a
+    try:
+        env = close_env()
+    except ValueError as e:
+        die("refusing to reap: %s. nothing closed, queue kept" % e)
     live = targets()  # hidden tabs too (#377): one that is not a "page" is still open
     if live is None:
         die("the debug port at %s does not answer; fleet browse relaunch first" % cdp_url())
@@ -596,7 +649,7 @@ def cmd_reap(a):
             keep.append(q)
             continue
         # No token: cdp-toolkit refuses one for a stale lease, and without one it still refuses a lease taken since
-        rc, out = run_cdp("close_page", "--target", t)
+        rc, out = run_cdp("close_page", "--target", t, env=env)
         if rc == 0 and not re.search(r'"success":\s*false', out):
             closed += 1
             say("closed %s (%s, origin agent%s)" % (t, q.get("lane"), hidden))

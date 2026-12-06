@@ -186,6 +186,8 @@ tabs_txt=$(FLEET_CDP_URL=http://127.0.0.1:$CDPPORT FLEET_TAB_WARN=3 "$LC" tick)
 t "tick: no WARN when tabs == FLEET_TAB_WARN" hasnt "$tabs_txt" "WARN chrome tabs"
 tabs_txt=$(FLEET_CDP_URL=http://127.0.0.1:$CDPPORT CDP_ARTIFACT_DIR=$T/nosuch "$LC" tick)
 t "tick: no origin dir -> just the count" bash -c 'printf "%s\n" "$1" | grep -qx "chrome tabs: 3"' _ "$tabs_txt"
+tabs_txt=$(env -u FLEET_CDP_URL -u CDP_ENDPOINTS -u CDP_ENDPOINTS_FILE CDP_BASE=http://127.0.0.1:$CDPPORT "$LC" tick)
+t "#379 tick counts the tabs at CDP_BASE when FLEET_CDP_URL is unset" has "$tabs_txt" "chrome tabs: 3 (agent 1, other 2)"
 j=$(FLEET_CDP_URL=http://127.0.0.1:$CDPPORT "$LC" tick --json)
 t "tick --json stays a pure lane list" bash -c 'printf "%s" "$1" | jq -e "type==\"array\"" >/dev/null' _ "$j"
 kill "$CDPPID" 2>/dev/null; wait "$CDPPID" 2>/dev/null

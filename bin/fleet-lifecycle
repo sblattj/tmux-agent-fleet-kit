@@ -90,7 +90,7 @@
 # transcript mtime; compact = SYSTEM CHECKPOINT steps starting "# Resuming from a compaction".
 # env: FLEET_STATE FLEET_TMUX_SESSION FLEET_TMUX_SOCKET FLEET_CLAUDE_HOME (~/.claude) CODEX_HOME (~/.codex)
 #      KIRO_HOME (~/.kiro)  FLEET_AGY_HOME (~/.gemini)
-#      FLEET_CDP_URL (http://127.0.0.1:9222) FLEET_TAB_WARN (50) CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, origin records)
+#      FLEET_CDP_URL (else CDP_BASE, else http://127.0.0.1:9222) FLEET_TAB_WARN (50) CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, origin records)
 #      FLEET_BIN (path of `fleet`, default: sibling of this script) FLEET_PARK_WAIT (20 s) FLEET_COMPACT_WAIT (600 s) FLEET_QUIET_SECS (7200)
 #      FLEET_COMPACT_POLL (1 s between compact-record reads) FLEET_PARK_CC_GAP (1 s between park's two C-c)
 #      FLEET_CLAUDE_BIN / FLEET_OPENCODE_BIN / FLEET_CODEX_BIN / FLEET_KIRO_BIN (kiro-cli) / FLEET_AGY_BIN (agy)
@@ -848,7 +848,8 @@ def chrome_tabs():
     """Read-only count of Chrome page targets from the DevTools /json/list endpoint. Never opens or closes a tab.
     Agent = a page with a cdp-toolkit origin record (origin-chrome-<targetId>.json in CDP_ARTIFACT_DIR).
     Returns (n, agent_or_None) or None when Chrome can't be read (fail open)."""
-    url = os.environ.get("FLEET_CDP_URL", "http://127.0.0.1:9222").rstrip("/") + "/json/list"
+    fb = browse_lib()  # the same browser fleet browse reads and closes in (#379)
+    url = (fb.cdp_url() if fb else os.environ.get("FLEET_CDP_URL") or "http://127.0.0.1:9222").rstrip("/") + "/json/list"
     try:
         with urllib.request.urlopen(url, timeout=1.5) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
