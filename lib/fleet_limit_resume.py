@@ -251,7 +251,7 @@ def step(name):
         return "none"
     if not ad._pane_there(pane):  # parked or stopped: its transcript still ends at the limit
         return "none"
-    if mesh.lane_parking(name) or mesh.claude_session_status(sid) not in ("idle", "waiting"):
+    if mesh.lane_parking(name) or mesh.claude_session_status(sid) not in ("idle", "waiting", "shell"):
         return "none"
     at = time.time()
     now_ids = owner.signed_in_ids()

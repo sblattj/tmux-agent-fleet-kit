@@ -193,6 +193,24 @@ class Setting(unittest.TestCase):
             fleet_roles.validate({"top": {"limit_resume": ("always", 1)}})
 
 
+class Status(unittest.TestCase):
+    def test_a_session_at_its_prompt_is_taken_up_also_with_a_background_command_running(self):
+        """`shell` is idle with a background command or a Monitor running (issue #390)."""
+        import fleet_account_dialog as ad
+        stop = lim.stop_row("s", [user("go"), limit()])
+        for status, want in (("idle", 1), ("waiting", 1), ("shell", 1), ("busy", 0), (None, 0)):
+            with mock.patch.object(ad, "entry_of", lambda n: ({}, "s", "%1")), \
+                    mock.patch.object(ad, "_pane_there", lambda p: True), \
+                    mock.patch.object(lim, "stop_row", lambda sid: stop), \
+                    mock.patch.object(lim.owner, "signed_in_ids", lambda: None), \
+                    mock.patch.object(mesh, "lane_parking", lambda n: False), \
+                    mock.patch.object(mesh, "claude_session_status", lambda sid: status), \
+                    mock.patch.object(lim, "save", lambda d: None), \
+                    mock.patch.object(lim, "_step", return_value="none") as went:
+                lim.step("lane")
+            self.assertEqual(went.call_count, want, status)
+
+
 class Hook(unittest.TestCase):
     """DECIDE's StopFailure hook (fleet_stopped.py) on a usage-limit stop: waits for the signal, never for an unread line."""
 
