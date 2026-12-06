@@ -452,7 +452,7 @@ def _row(name, sid, pane):
 def _refused_turn(sid):
     """The id of the "nothing was sent" stop the session sits at now, or None. Not while it works on a message already."""
     r = stopped.stop(sid, stopped.LOGIN)
-    return stopped.row_id(r) if r and mesh.claude_session_status(sid) in (None, "idle", "waiting") else None
+    return stopped.row_id(r) if r and mesh.claude_session_status(sid) in (None, "idle", "waiting", "shell") else None
 
 
 def _message(name):

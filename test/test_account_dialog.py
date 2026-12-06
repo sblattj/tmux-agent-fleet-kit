@@ -5,8 +5,10 @@ Pure text in, no tmux, no network, no real home."""
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import fleet_account_dialog as ad  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 
 CUR = "❯"
@@ -86,6 +88,23 @@ class Parse(unittest.TestCase):
                   " This session belongs to another account\n"):
             self.assertIsNone(mesh.account_dialog_parse(s), s)
             self.assertFalse(mesh.account_dialog(s), s)
+
+
+class RefusedTurn(unittest.TestCase):
+    """issue #390: a turn the login change stopped is also seen while a background command runs (status `shell`)."""
+
+    def seen(self, status):
+        with mock.patch.object(ad.stopped, "stop", return_value={"uuid": "row-1"}), \
+                mock.patch.object(ad.stopped, "row_id", return_value="row-1"), \
+                mock.patch.object(ad.mesh, "claude_session_status", return_value=status):
+            return ad._refused_turn("sid")
+
+    def test_seen_at_the_prompt(self):
+        for st in (None, "idle", "waiting", "shell"):
+            self.assertEqual(self.seen(st), "row-1", st)
+
+    def test_not_while_a_turn_runs(self):
+        self.assertIsNone(self.seen("busy"))
 
 
 if __name__ == "__main__":

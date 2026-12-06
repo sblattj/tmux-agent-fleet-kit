@@ -13,6 +13,7 @@
 #                                     with --keep-sides left alive as status=orphan; a lane that owns a pr-loop
 #                                     whose PR waits on us ($FLEET_STATE/pr-loops.json, issue #115) is refused
 #                                     unless --force (restore passes it: its park is followed by a reopen);
+#                                     so is a claude worker with a background command running (issue #390);
 #                                     --night (fleet night, #269) implies --force and stamps roster nightParked:true;
 #                                     a desk turned off with fleet desks off (#268) parks even when it is standing
 #   fleet reopen NAME [--fresh] [--yes] [--no-proof]   parked/done lane back: resume the same id, or --fresh from
@@ -74,7 +75,9 @@
 # ask (issue #119; FLEET_TICK_NO_UNREAD=1 skips it).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
-# tick or cleanup, and fleet park refuses it without --force); orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
+# tick or cleanup, and fleet park refuses it without --force); keep-shell = a claude worker that would be park but has a
+# background command running in its session (Claude status `shell`, issue #390; fleet park refuses it without --force,
+# cleanup skips it); orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
 # replaced by the four desks): `fleet forget` it; - = nothing. Workers are parked by goal state; route, decide and listen (#230) never are.
 # A watch/learn/auth/browse/outbox/inbox desk is parked (action park, `fleet park NAME`) only when roles.toml sets idle_park for its role
 # (issue #143), it is live and idle that long, and no unread inbox line is under 3600 s old; a message reopens it. Without
@@ -561,6 +564,23 @@ def claude_busy(sid):
     return best
 
 
+def claude_bg_shell(sid):
+    """issue #390: True when the session's newest status is `shell`: idle with a background command (or a Monitor)
+    running, which ends with the session."""
+    best, st = -1, None
+    for f in glob.glob(os.path.join(CLAUDE_HOME, "sessions", "*.json")):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict) and sid and d.get("sessionId") == sid:
+            t = to_epoch(d.get("statusUpdatedAt"))
+            if t >= best:
+                best, st = t, d.get("status")
+    return st == "shell"
+
+
 def inbox(name):
     p = os.path.join(STATE, "inbox", name + ".jsonl")
     cp = os.path.join(STATE, "inbox", name + ".cursor")
@@ -801,6 +821,8 @@ def facts(name, e, act):
     elif e.get("cli") == "agy":
         last = max(last, agy_activity(e.get("session_id")))
     un, young = inbox(name)
+    # issue #390: workers only. A desk's standing Monitor is status shell too, and a desk is parked with it on purpose
+    shell = bool(alive and role == "worker" and e.get("cli") == "claude" and claude_bg_shell(e.get("session_id")))
     action = "-"
     if status == "live" and role == "worker":
         if gs == "none":
@@ -810,6 +832,8 @@ def facts(name, e, act):
         if action == "park" and pr_loop_waiting(name) and not goal_wait(name):
             action = "keep-pr-loop"             # a loop lane is not parked while its PR waits on us (#115), unless
                                                 # its goal ended on GOAL WAIT: idle until an answer or a wake (#273)
+        if action == "park" and shell:
+            action = "keep-shell"               # issue #390: a park would kill the background command
     elif status == "live" and alive and young == 0 and last and desk_idle_park_secs(role) \
             and NOW - last >= desk_idle_park_secs(role):
         action = "park"                         # issue #143: a desk idle past its roles.toml idle_park, nothing unread
@@ -819,7 +843,7 @@ def facts(name, e, act):
         action = "forget"                       # `fleet forget` without --force refuses a live pane
     return {"name": name, "cli": e.get("cli"), "role": role, "tier": e.get("model") or "-", "status": status,
             "pane": pane, "paneAlive": alive, "goalState": gs, "goalStoppedAt": int(since) if gs == "stopped" else 0,
-            "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action,
+            "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action, "bgShell": shell,
             "session_id": e.get("session_id"), "sides": sides_by_parent().get(name, [])}
 
 
@@ -1140,7 +1164,7 @@ def cmd_scan(args):
     fs = [facts(n, r[n], act) for n in sorted(r) if isinstance(r[n], dict)]
     quiet = [f for f in fs if f["status"] == "live" and f["role"] == "worker" and f["paneAlive"]
              and f["goalState"] == "none" and f["lastActive"] and NOW - f["lastActive"] > QUIET
-             and not pr_loop_waiting(f["name"])]
+             and not pr_loop_waiting(f["name"]) and not f["bgShell"]]
     dead = [{"name": f["name"], "pane": f["pane"]} for f in fs if f["status"] == "live" and not f["paneAlive"]]
     stalled = [f for f in fs if f["action"] == "park-stalled"]
     # (7) a finished worker row: parked or done, pane gone, goal stopped/achieved/none, silent longer than STALE.
@@ -1756,6 +1780,10 @@ cmd_park() {
     # issue #273: unless the lane's goal ended on GOAL WAIT (idle until an answer or a wake, which reopen it)
     if [ -n "$prl" ] && ! pyh goalwait "$name" >/dev/null 2>&1; then
       die "$name owns pr-loop ${prl#* } whose PR waits on us; not parked (fleet park $name --force parks it anyway)"
+    fi
+    # issue #390: ending the session ends its background commands (a test, a CI watch)
+    if [ "$(pyh facts "$name" | jq -r .bgShell)" = true ]; then
+      die "$name has a background command running in its session, which a park would kill; not parked (wait for it, or fleet park $name --force parks it anyway)"
     fi
   fi
   pane=$(roster_get "$name" pane); cli=$(roster_get "$name" cli); pid=$(roster_get "$name" pid)

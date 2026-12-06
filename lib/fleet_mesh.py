@@ -1970,6 +1970,12 @@ def claude_session_status(sid):
     return st
 
 
+def claude_at_prompt(sid):
+    """True when Claude Code says no turn runs: `idle`, or `shell` (idle with a background command running, #390).
+    It does not read the screen: pane_busy still decides on typed text and dialogs."""
+    return claude_session_status(sid) in ("idle", "shell")
+
+
 def _goal_set_row(r):
     """True for a row Claude Code writes when a /goal is set: the `<local-command-stdout>Goal set:` user row of a /goal
     run at an idle prompt, or the `queued_command` attachment (prompt `Goal set: ...`) of a /goal typed while a turn
@@ -2332,7 +2338,7 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         parking = lane_parking(to)
         busy_c = None if parking else compaction_busy(sid)
         idle = (not parking and not busy_c and entry.get("status", "live") == "live" and pane
-                and claude_session_status(sid) == "idle")
+                and claude_at_prompt(sid))
         if idle:
             busy, why = pane_busy(pane)
             if busy and why == "typed text in the input":
@@ -2388,9 +2394,10 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
             # clear against the whole typed text, not the read: the box may still be growing as the TUI catches up.
             # The box read empty under this lock before we typed, so our typing with keys missing is ours too (#310).
             left = bool(box and _squash(box))
-            # C-c only while the session is idle: we sent no Enter, but a turn could start from elsewhere (#314)
+            # C-c only while no turn runs: we sent no Enter, but a turn could start from elsewhere (#314). With text in
+            # the box it clears the box and leaves a background command running (#390)
             cleared = _clear_ours(pane, want, REARM_SPAN, lossy=True,
-                                  whole=lambda: claude_session_status(sid) == "idle") if left else True
+                                  whole=lambda: claude_at_prompt(sid)) if left else True
             if left:
                 tail = "; the box was cleared" if cleared else "; text is still in the box"
             else:

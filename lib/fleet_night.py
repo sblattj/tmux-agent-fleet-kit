@@ -13,7 +13,7 @@ one refuses the whole run before anything changes. Only a desk that is live goes
 idle-parked, never launched) is left alone, so `off` leaves it down too.
 
 A pr-loop lane (a loop in $FLEET_STATE/pr-loops.json that is not done) is idle when its pane is live, nothing in its
-inbox is unread under an hour old, and it has been quiet for roles.toml night_lane_idle (default 15m). It is parked
+inbox is unread under an hour old, no background command runs in its session (#390), and it has been quiet for roles.toml night_lane_idle (default 15m). It is parked
 with `fleet park NAME --night` (past the pr-loop park guard; roster nightParked: true). A busy one stays up and the
 run says why. While night mode is on, a message to a night-parked lane is written to its inbox and held, with no
 reopen (lib/fleet_mesh.py hold_reason); a message to a night desk is held the same way (it is off).
@@ -175,6 +175,8 @@ def plan(flag_desks=None):
             continue
         if f.get("unreadYoung"):
             busy.append((lane, "%d unread message(s) under an hour old" % f["unreadYoung"]))
+        elif f.get("bgShell"):  # issue #390: a park would kill it
+            busy.append((lane, "a background command still runs in its session"))
         elif f.get("lastActive") and now - f["lastActive"] < idle:
             busy.append((lane, "active %s ago (night_lane_idle %s)" % (_age(now - f["lastActive"]), _age(idle))))
         else:

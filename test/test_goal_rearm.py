@@ -629,6 +629,57 @@ class GoalRearm(RearmBase):
         self.assertTrue(os.path.exists(marker))
 
 
+    def test_a_background_shell_at_an_empty_prompt_rearms(self):
+        """issue #390: Claude's status is `shell` while a background command runs at an idle prompt; a /goal typed
+        there is accepted and the command keeps running."""
+        marker = self.wait()
+        self.goal_ended()
+        self.session_status("shell")
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_background_shell_with_typed_text_is_left_alone(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.session_status("shell")
+        with open(self.tmux + ".screen", "w") as f:
+            f.write("\u276f half a thought\n")
+        self.assertEqual(mesh.goal_rearm("lane"), "skipped: the input box holds text; marker kept")
+        self.assertEqual([c for c in keys(self.tmux) if "-l" in c], [])
+        self.assertTrue(os.path.exists(marker))
+
+    def test_a_background_shell_does_not_hide_the_account_dialog(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.session_status("shell")
+        with open(self.tmux + ".screen", "w") as f:
+            f.write(ACCOUNT_SCREEN)
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: account dialog")
+        self.assertEqual([c for c in keys(self.tmux) if "-l" in c], [])
+        self.assertTrue(os.path.exists(marker))
+
+    def test_a_session_waiting_on_a_dialog_still_blocks(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.session_status("waiting")
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: not idle before the deadline")
+        self.assertEqual(keys(self.tmux), [])
+        self.assertTrue(os.path.exists(marker))
+
+    def test_a_failed_chunk_is_cleared_with_a_background_shell_too(self):
+        """issue #390: one C-c on typed text clears the box and leaves the background command running."""
+        self.not_vim()
+        self.wait()
+        self.goal_ended()
+        self.session_status("shell")
+        open(self.tmux + ".onerow", "w").close()
+        with open(self.tmux + ".failat", "w") as f:
+            f.write("35")
+        self.assertEqual(self.rearm_with(self.long_condition()), "failed: typed text did not land")
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))
+        self.assertEqual(len([c for c in keys(self.tmux) if c[-1] == "C-c"]), 1)
+
     def test_manual_rearm_from_roster_goal_file(self):
         """`fleet goal-rearm NAME`: a live lane on an older condition gets the new one, no GOAL WAIT needed."""
         self.roster["lane"]["goalFile"] = self.goal
