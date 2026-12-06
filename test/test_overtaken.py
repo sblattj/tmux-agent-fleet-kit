@@ -17,6 +17,8 @@ import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "test"))
+from no_host_tick import no_host_tick  # noqa: E402
 
 
 def _load(name, path):
@@ -487,9 +489,10 @@ class TestGoalWait(OvertakenBase):
         self.assertEqual(self.wait(p).returncode, 0)
 
     def tick(self):
-        e = {"FLEET_TICK_NO_MESH_SCAN": "1", "FLEET_CDP_URL": "http://127.0.0.1:9", "FLEET_TMUX_SESSION": "nx",
-             "HOME": self.tmp}
-        return self.sh(["bash", os.path.join(ROOT, "bin", "fleet-lifecycle"), "tick"], env=e)
+        e = no_host_tick(TD.scrubbed_env(self.env), self.tmp)  # #383
+        e.update(FLEET_TICK_NO_MESH_SCAN="1", FLEET_TMUX_SESSION="nx")
+        return subprocess.run(["bash", os.path.join(ROOT, "bin", "fleet-lifecycle"), "tick"], env=e, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
 
     def test_tick_names_the_lane_and_the_call(self):
         p = self.lane_goal(["Q1"])

@@ -19,6 +19,8 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=${ACCT_TEST_FLEET:-$HERE/../bin/fleet}
 T=$(mktemp -d "${TMPDIR:-/tmp}/acds.XXXXXX"); T=$(cd "$T" && pwd -P)
 for v in $(env | sed -n 's/^\(FLEET_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 unset TMUX TMUX_PANE MACSUB_HOME CLAUDE_CONFIG_DIR
 export HOME=$T/home FLEET_STATE=$T/state FLEET_TMUX_SOCKET=acds-$$ FLEET_TMUX_SESSION=acds
 export FLEET_CLAUDE_HOME=$HOME/.claude FLEET_CLAUDE_BIN=$HERE/stubs/claude-account ACCT_STUB=$T/stub
