@@ -121,6 +121,10 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
   from the `github-authentication-token-expiration` header, or the mint's own report. For WATCH, add a command
   source: `{"name": "git-host-tokens", "kind": "command", "argv": ["fleet", "auth", "renew", "--events"],
   "timeoutSec": 120}`.
+- The same watch covers AWS SSO sessions (#385), from `expiresAt` in the AWS CLI's cache, 2 hours ahead. It only
+  reports: the sign-in is AUTH's. A login while the portal session is live ends when that portal session does, and one
+  made after it ended gets a full new session. So a session that was renewed inside its lead time and is still inside
+  it is not due again until it expires, and no expiry is asked about more than once per stage (expiring, expired).
 - `fleet auth doctor [--json] [--no-keys]` (anyone): each host and owner, alive as the right login, days to expiry;
   DEAD, WRONG-ACCOUNT, MISSING, SOON, UNKNOWN. Exit 1 on a dead, missing or wrong-account token.
 - Config: `$FLEET_STATE/auth/git-hosts.json` (the human's; `FLEET_AUTH_GIT_HOSTS` overrides), shape in

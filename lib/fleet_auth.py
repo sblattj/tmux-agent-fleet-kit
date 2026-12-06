@@ -67,7 +67,8 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
   fleet auth renew [--events]                           anyone: the expiry watch. AUTH renews a token inside its window;
                                                         any other role files one ask (lib/fleet_auth_githost.py, #77).
                                                         Then every registered API key: one inside its lead time is due
-                                                        (AUTH gets the hint, others file one ask; #158)
+                                                        (AUTH gets the hint, others file one ask; #158), and every AWS
+                                                        SSO session in the AWS CLI's cache (lib/fleet_auth_sso.py, #385)
   fleet auth key set NAME --expires DATE [--lead-days N] [--renew HINT] [--store REF] [--owner LANE] [--note N]
   fleet auth key rm NAME | fleet auth key list [--json]
                                                         anyone: the registry of non-git API keys (names and dates only,
@@ -147,6 +148,8 @@ claude = _load("fleet_auth_claude")
 claude.bind(sys.modules[__name__])
 keys = _load("fleet_auth_keys")
 keys.bind(sys.modules[__name__])
+sso = _load("fleet_auth_sso")
+sso.bind(sys.modules[__name__])
 mcp = _load("fleet_auth_mcp")
 mcp.bind(sys.modules[__name__], claude)
 SLOT_SECS_DEFAULT = 900
@@ -372,13 +375,17 @@ def big(number):
 
 # ---------------------------------------------------------------- verbs
 
-def ask(what, why=""):
+def ask(what, why="", skip=None):
+    """(row, delivery). skip(rows) runs under the log's lock: a text it returns means no ask is filed, (None, text)."""
     what = _clean("what", what)
     if not what:
         raise Refused("--what is empty")
     why = _clean("why", why)
     with _Locked():
         rows = read_log()
+        no = skip(rows) if skip else ""
+        if no:
+            return None, no
         rid = _next_id(rows)
         row = {"id": rid, "at": now_iso(), "event": "requested", "by": me(), "for": me(), "what": what}
         if why:
@@ -1348,6 +1355,11 @@ def main(argv=None):
                 print("FAIL keys: %s" % kerr, file=sys.stderr if args.events else sys.stdout)
             elif not kres and not args.events:
                 print("(no API keys registered: %s)" % keys.path())
+            for s, action in sso.renew(args.events):
+                if not args.events:
+                    print(sso.line(s, action))
+                elif action == "event":
+                    print(sso.event_line(s))
             if kerr and not args.events:
                 return 1
             return 1 if any(a.startswith("not renewed") for _, _, a in res) else 0
@@ -1426,8 +1438,9 @@ def main(argv=None):
                 krows, kerr = [keys.status(e) for e in keys.entries()], ""
             except Refused as ex:
                 krows, kerr = [], str(ex)
+            srows = sso.sessions()
             if args.json:
-                d = {"tokens": rows, "ghFailed": extra, "source": src, "keys": krows, "rc": rc}
+                d = {"tokens": rows, "ghFailed": extra, "source": src, "keys": krows, "awsSso": srows, "rc": rc}
                 if kerr:
                     d["keysError"] = kerr
                 print(json.dumps(d, indent=2))
@@ -1462,6 +1475,10 @@ def main(argv=None):
                 print("API keys (from %s):" % keys.path())
                 for k in krows:
                     print(keys.doctor_line(k))
+            if srows:
+                print("AWS SSO sessions (from %s):" % sso.cache_dir())
+                for s in srows:
+                    print(sso.doctor_line(s))
             if rc:
                 print("restore: fleet auth restore git-host --host H --owner O (AUTH runs it; others: fleet auth ask)")
             return rc

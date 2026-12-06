@@ -184,7 +184,8 @@ class GitHostCase(unittest.TestCase):
                     if not k.startswith(("FLEET_", "GH_", "GITHUB_")) and k not in ("TMUX", "TMUX_PANE")}
         self.env.update(FLEET_STATE=os.path.join(self.st, "state"), FLEET_TMUX_SOCKET="ghtest-%d" % os.getpid(),
                         FLEET_AUTH_GH=os.path.join(FIX, "fake_gh"), FAKE_GH_DIR=self.gh,
-                        FLEET_AUTH_GIT_API="http://127.0.0.1:%d" % self.srv.server_address[1])
+                        FLEET_AUTH_GIT_API="http://127.0.0.1:%d" % self.srv.server_address[1],
+                        FLEET_AUTH_SSO_CACHE=os.path.join(self.st, "no-aws-sso"))  # never the host's (#385)
         self.tokens = []
         self.outs = []
         self.active("bob")

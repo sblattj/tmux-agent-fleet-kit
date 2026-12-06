@@ -196,6 +196,32 @@ class TestExpiry(HookBase):
         self.assertEqual(self.sent(), ["fleet-tick|AUTH|WAKE (roles.toml wake expiry): 1 git-host token(s) and 1 "
                                        "key(s) near their renew window; run fleet auth renew."])
 
+    def sso(self, typ, expires="2027-01-15T10:00:00Z"):
+        ref = "aws-sso:0a1b2c3d"
+        return json.dumps({"at": "2027-01-15T08:00:00Z", "type": typ, "ref": ref, "eid": "%s:%s:%s" % (ref, expires, typ),
+                           "kind": "ask", "title": "AWS SSO session '0a1b2c3d' " + typ}) + "\n"
+
+    def test_an_sso_session_wakes_once_per_stage_and_expiry(self):
+        steps = [(self.sso("auth.sso-expiring"), 1), (self.sso("auth.sso-expiring"), 1),  # still due: no second wake
+                 (self.sso("auth.sso-expired"), 2), (self.sso("auth.sso-expired"), 2),
+                 (self.sso("auth.sso-expiring", "2027-01-16T10:00:00Z"), 3)]  # the next session, never seen OK between
+        for i, (text, wakes) in enumerate(steps):
+            with open(self.renew_out, "w") as f:
+                f.write(text)
+            self.run_hooks([mk("auth", last_ago=60)], now=NOW + 3600 * i)
+            self.assertEqual(len(self.sent()), wakes, "step %d" % i)
+        self.assertIn("1 AWS SSO session(s) near their renew window", self.sent()[0])
+
+    def test_a_smaller_due_set_is_no_wake(self):
+        with open(self.renew_out, "a") as f:
+            f.write(self.sso("auth.sso-expiring"))
+        self.assertEqual(self.run_hooks([mk("auth", last_ago=60)]),
+                         ["WAKE AUTH (expiry, 1 git-host token(s) and 1 AWS SSO session(s))"])
+        with open(self.renew_out, "w") as f:  # the session was renewed, the token is still due
+            f.write(self.EV + "\n")
+        self.assertEqual(self.run_hooks([mk("auth", last_ago=60)], now=NOW + 3600), [])
+        self.assertEqual(self.wake_json()["_expiry_set"], ["githost:github.com/acme"])
+
     def test_only_when_wake_is_expiry(self):
         self.write_roles('[wake]\nauth = "event"\n')
         self.assertEqual(self.run_hooks([mk("auth", last_ago=60)]), [])

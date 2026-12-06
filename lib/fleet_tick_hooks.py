@@ -16,9 +16,10 @@ Nothing wakes a lane while ROUTE is not ticking.
   wake expiry    auth only; a live AUTH (pane alive), else a parked one: the mesh send reopens a parked lane on
                  delivery (lib/fleet_mesh.py deliver), so idle_park.auth pairs with wake.auth = "expiry". At most once an hour (wake.json "_expiry_checked") `fleet auth renew --events` runs
                  in a subprocess (timeout 60 s); each event line is a git-host token near its renew window, or a registered API
-                 key (#158, type auth.key-*) inside its lead time. AUTH is
-                 woken once per due-token set (wake.json "_expiry_set" holds the refs last announced; an empty
-                 result clears it). With no git-host entries the command prints nothing and nothing happens.
+                 key (#158, type auth.key-*) or an AWS SSO session (#385, type auth.sso-*) inside its lead time. AUTH is
+                 woken when something is due that the last wake did not name (wake.json "_expiry_set" holds the refs last
+                 announced, for an SSO session its eid: the ref, expiry and stage); one that is no longer due leaves the
+                 set without a wake. With nothing due the command prints nothing and nothing happens.
   register_renew {every, run, timeout?}: when $FLEET_STATE/register-renew.json {"at": iso, "rc": N} is missing or at
                  least `every` old, run `sh -c RUN` (timeout default 60 s; the live lanes as JSON
                  [{name, role, cli, session_id}] on stdin, FLEET_STATE in env, stdout and stderr appended to
@@ -162,9 +163,10 @@ def _send(frm, to, text, timeout=SEND_TIMEOUT):
 
 # ---- wake cron:D -----------------------------------------------------------------------------------------------
 
-def _expiry_what(tokens, keys):
-    """'1 git-host token(s)', '1 key(s)' or '1 git-host token(s) and 1 key(s)'."""
-    parts = (["%d git-host token(s)" % tokens] if tokens or not keys else []) + (["%d key(s)" % keys] if keys else [])
+def _expiry_what(tokens, keys, sso=0):
+    """'1 git-host token(s)', '1 key(s)', '1 AWS SSO session(s)', or the ones that are due joined with ' and '."""
+    parts = ["%d %s" % (n, w) for n, w in ((tokens, "git-host token(s)"), (keys, "key(s)"), (sso, "AWS SSO session(s)"))
+             if n]
     return " and ".join(parts)
 
 
@@ -264,7 +266,7 @@ def _expiry_wake(lanes, settings, now, wake, emit):
     rc, out = _run(argv, _float_env("FLEET_TICK_HOOKS_EXPIRY_TIMEOUT", EXPIRY_TIMEOUT))
     if rc != 0:
         return  # a slow or broken check says nothing; the next hour tries again
-    refs, key_refs = [], set()
+    refs, key_refs, sso_refs = [], set(), set()
     for ln in out.splitlines():
         try:
             ev = json.loads(ln)
@@ -275,16 +277,22 @@ def _expiry_wake(lanes, settings, now, wake, emit):
             refs.append(ref)
             if str(ev.get("type") or "").startswith("auth.key-"):  # a registered API key (#158), not a token
                 key_refs.add(ref)
+            elif str(ev.get("type") or "").startswith("auth.sso-"):  # an AWS SSO session (#385): its expiry is news too
+                refs[-1] = str(ev.get("eid") or ref)
+                sso_refs.add(refs[-1])
     refs = sorted(set(refs))
-    if refs == (wake.get("_expiry_set") or []):
+    old = wake.get("_expiry_set") or []
+    if refs == old:
         return
-    if not refs:
-        wake.pop("_expiry_set", None)
+    if not set(refs) - set(old):  # only fewer are due: nothing new to wake AUTH for
+        wake["_expiry_set"] = refs
+        if not refs:
+            wake.pop("_expiry_set")
         _write_json(os.path.join(_state(), "wake.json"), wake)
         return
     name = auth[0]["name"]
     timeout = REOPEN_SEND_TIMEOUT if auth[0].get("status") == "parked" else SEND_TIMEOUT
-    what = _expiry_what(len(refs) - len(key_refs), len(key_refs))
+    what = _expiry_what(len(refs) - len(key_refs) - len(sso_refs), len(key_refs), len(sso_refs))
     ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, EXPIRY_TEXT % (_src_word(src), what), timeout)
     if ok:
         wake["_expiry_set"] = refs
