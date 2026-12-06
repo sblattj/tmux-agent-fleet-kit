@@ -333,6 +333,17 @@ def http_json(url, timeout=3):
 OC_TITLE_ICONS = (("\u25b6", "active"), ("\u2713", "achieved"), ("\u23f8", "stopped"), ("\u26d4", "stopped"))
 
 
+def opencode_v2(e):
+    """lib/fleet_opencode for a lane on OpenCode v2 (issue #389), else None: v1's own routes below."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if e.get("opencodeApi") != "v2" or not lib:
+        return None
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    import fleet_opencode
+    return fleet_opencode
+
+
 def opencode_session(port, sid):
     """The session object: GET /session/<id> first (the /session list holds only the newest 100), then the list."""
     try:
@@ -355,7 +366,14 @@ def opencode_goal(e):
     port, sid = e.get("port"), e.get("session_id")
     if not port or not sid:
         return None
-    s = opencode_session(port, sid)
+    v2 = opencode_v2(e)
+    if v2:
+        try:
+            s = v2.get_session(e.get("name"), port, sid, 3)
+        except Exception:
+            s = None
+    else:
+        s = opencode_session(port, sid)
     if s is None:
         return None
     since = to_epoch((s.get("time") or {}).get("updated"))
