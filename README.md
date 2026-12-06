@@ -437,6 +437,10 @@ account_dialog = "continue"   # off (default) | fresh | continue
 - A small pane (a desk's) is grown while its dialog is answered, then the window gets its layout back; the keyboard focus does not move.
 - A key goes out only after the same dialog was read again. Three failed tries on a session, then one ask to AUTH. Each answer is one line in `$FLEET_STATE/log/fleet.log`.
 
+The watcher needs no Claude session awake: it is a plain process, so it also answers when every lane and desk stops at once, one lane at a time.
+
+Not proven live yet: the tests run against a stand-in that draws the dialog of Claude Code 2.1.337. The kit's own key presses (Continue, and Exit plus a fresh start) have not met a real dialog, and neither has growing a small pane. Try it on one throwaway lane with `fleet account-dialog answer NAME --mode continue` before you turn the setting on.
+
 `fleet account-dialog status` shows the setting, the watcher and the failed tries. `fleet account-dialog check NAME` is a dry run: what the dialog offers, whether the accounts are allowed and whether a goal would be set again. The fresh start skips the reopen spend guard, since the lane was already running. `fleet account-dialog answer NAME --mode continue|fresh` does one lane once, also with the setting off (you, ROUTE or AUTH).
 
 ## Cost mode (`fleet cost-mode`)
