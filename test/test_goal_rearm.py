@@ -322,6 +322,25 @@ class GoalRearm(RearmBase):
         self.assertEqual(keys(self.tmux)[-1][-1], "Enter")
         self.assertFalse(os.path.exists(marker))
 
+    def test_after_a_usage_limit_the_goal_itself_is_the_one_wake_and_says_check_first(self):  # issue #378
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import fleet_limit_resume as lim
+        self.wait()
+        self.goal_ended(turns=7)
+        self.transcript_rows({"type": "assistant", "uuid": "L1", "timestamp": "2026-12-06T10:00:00.000Z",
+                              "isApiErrorMessage": True, "apiError": "usage_limit_reached",
+                              "quotaLimits": {"rateLimitType": "seven_day", "resetsAt": 1},
+                              "message": {"model": "<synthetic>", "content": []}})
+        os.makedirs(os.path.join(self.state, "inbox"), exist_ok=True)
+        with open(mesh._inbox_path("lane"), "a") as f:  # the answer came while the lane sat at the limit
+            f.write(json.dumps({"at": "2026-12-06T10:01:00Z", "from": "DECIDE", "to": "lane", "text": "Q7: a"}) + "\n")
+        ok, why = lim.wake("lane", self.roster["lane"], self.sid, "%3", lim.stop_row(self.sid))
+        self.assertEqual((ok, why), (True, "re-armed: Goal set in lane"))
+        typed = "".join(c[-1][:-2] + ";" if c[-1].endswith("\\;") else c[-1] for c in keys(self.tmux) if "-l" in c)
+        self.assertTrue(typed.startswith("/goal "), typed[:40])
+        self.assertTrue(typed.endswith(mesh.CHECK_FIRST), typed[-200:])
+        self.assertEqual([c[-1] for c in keys(self.tmux)].count("Enter"), 1, "one wake, not a goal and a line")
+
     def test_box_with_text_is_never_typed_into(self):
         marker = self.wait()
         self.goal_ended()
