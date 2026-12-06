@@ -419,26 +419,42 @@ def pending(name):
 
 # ---------------------------------------------------------------- the watcher
 
-def scan(how):
+def _watch_lane(name):
+    """The account dialog's step for one lane: "none" when there is nothing to do, else what happened."""
+    got = entry_of(name)
+    if not got:
+        return "none"
+    if gave_up(name, got[1], got[2]):
+        d, busy = _look(got[2])
+        if not d and not busy:  # someone got the session past it: a later dialog is a new one
+            _save_try(name, None)
+        return "none"
+    return handle(name, mode())
+
+
+# What the watcher looks for: (label, on() -> bool, lane(name) -> "none" or what it did). Another kind of stopped lane is
+# one more row: the watcher runs while any row is on, and per lane the first row that does something ends the round.
+WATCHES = [(FROM, lambda: mode() in MODES, _watch_lane)]
+
+
+def watches_on():
+    return [w for w in WATCHES if w[1]()]
+
+
+def scan(on):
     names = mesh.load_roster()
     order = [d for d in DESK_ORDER if d in names] + sorted(n for n in names if n not in DESK_ORDER)
     out = []
     for n in order:
-        try:
-            got = entry_of(n)
-            if not got:
-                continue
-            if gave_up(n, got[1], got[2]):
-                d, busy = _look(got[2])
-                if not d and not busy:  # someone got the session past it: a later dialog is a new one
-                    _save_try(n, None)
-                continue
-            res = handle(n, how)
-        except Exception as e:  # one lane's bad row must not stop the others
-            res = "error: %s" % e
-            mesh.log("account-dialog %s: %s" % (n, res))
-        if res != "none":
-            out.append((n, res))
+        for label, _, lane in on:
+            try:
+                res = lane(n)
+            except Exception as e:  # one lane's bad row must not stop the others
+                res = "error: %s" % e
+                mesh.log("%s %s: %s" % (label, n, res))
+            if res != "none":
+                out.append((n, "%s: %s" % (label, res)))
+                break
     return out
 
 
@@ -463,11 +479,11 @@ def run(once=False, poll=None):
     poll = poll or mesh._env_float("FLEET_ACCOUNT_DIALOG_POLL", POLL)
     born = _stamp()
     while True:
-        how = mode()
-        if how not in MODES:
+        on = watches_on()
+        if not on:
             print("account-dialog: the setting is off; the watcher ends")
             return 0
-        for n, res in scan(how):
+        for n, res in scan(on):
             print("%s %s: %s" % (mesh.now(), n, res))
             sys.stdout.flush()
         if once:
@@ -489,7 +505,7 @@ def running():
 
 
 def ensure():
-    if mode() not in MODES:
+    if not watches_on():
         return "account-dialog: off"
     if running():
         return "account-dialog: already running"
