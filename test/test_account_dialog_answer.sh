@@ -10,7 +10,8 @@
 #   (G) the dialog takes no key: three tries, then one ask to AUTH
 #   (H) a desk goes back through fleet desks up, into its own window
 #   (I) the one-lane verb works with the setting off, and only for the human, ROUTE and AUTH
-#   (J) quoted dialog text in a pane gets no key; the watcher ends when the setting goes off
+#   (J) a whole copy of the dialog above an input box gets no key; the watcher outlives a broken roles.toml and a kill,
+#       and ends when the setting goes off
 #   control: the stub records a Copy when Copy is what the keys pick, so "never Copy" can fail
 # Private tmux server, HOME, FLEET_STATE and macsub vault. Stub claude (stubs/claude-account). Every wait is bounded.
 set -u
@@ -78,6 +79,13 @@ t "A: a resume at the dialog fails its proof and names AUTH" bash -c '[ "$1" != 
 out=$(FLEET_ROLE=worker FLEET_NAME=x "$FLEET" account-dialog answer acda-off --mode continue 2>&1)
 t "I: a worker can't answer" has "$out" "can't account-dialog answer"
 out=$("$FLEET" account-dialog answer acda-off 2>&1)
+for r in route auth; do
+  out2=$(FLEET_ROLE=$r FLEET_NAME=x "$FLEET" account-dialog answer acda-off 2>&1)
+  t "I: role $r is let through (to the off setting)" has "$out2" "the setting is off"
+done
+out2=$("$FLEET" account-dialog check acda-off 2>&1)
+t "I: check says what it would do" has "$out2" "answer would press keys now" || echo "$out2"
+t "I: and pressed nothing" test -z "$(picks acda-off)"
 t "I: without --mode the off setting refuses" has "$out" "the setting is off"
 s0=$(sid acda-off)
 out=$("$FLEET" account-dialog answer acda-off --mode continue 2>&1)
@@ -114,6 +122,19 @@ t "B: the log has no account id or address" not grep -Eq 'acct-|org-|@example' "
 out=$("$FLEET" reopen acda-run 2>&1); rc=$?
 t "C: a resume gets past the dialog and the reopen succeeds" test "$rc" = 0 || echo "$out"
 t "C: Continue only, same session" test "$(picks acda-run)|$(sid acda-run)" = "open-continue CONTINUED |$s0"
+
+# --- (C2) a resume where Continue is not offered, and the fresh setting where it is
+"$FLEET" stop acda-run >/dev/null 2>&1; : > "$ACCT_STUB/acda-run.picks"; dialog acda-run exit login copy
+"$FLEET" reopen acda-run >/dev/null 2>&1
+t "C2: a resume without Continue is exited by the watcher" until_ok 120 grep -qx exit "$ACCT_STUB/acda-run.picks"
+rm -f "$ACCT_STUB/acda-run.dialog"
+t "C2: and started fresh" until_ok 160 grep -q "account-dialog acda-run: fresh" "$FLEET_STATE/log/fleet.log"
+login a; out=$(lane acda-fr); setting fresh; login b; dialog acda-fr $ALL
+t "C2: the fresh setting picks Exit though Continue is offered" until_ok 120 grep -qx exit "$ACCT_STUB/acda-fr.picks"
+rm -f "$ACCT_STUB/acda-fr.dialog"
+t "C2: and starts it fresh" until_ok 160 grep -q "account-dialog acda-fr: fresh" "$FLEET_STATE/log/fleet.log"
+t "C2: Exit only" test "$(picks acda-fr)" = "exit "
+setting continue
 
 # --- (D)
 login x; out=$(lane acda-unk); login b; dialog acda-unk $ALL
@@ -166,12 +187,43 @@ t "H: the desk starts fresh" until_ok 200 grep -q "account-dialog LEARN: fresh" 
 t "H: a new session in window deskB" bash -c '[ "$1" != "$2" ] && [ "$3" = deskB ]' _ "$s0" "$(sid LEARN)" "$(tm display-message -p -t "$(pane LEARN)" '#{window_name}')"
 
 # --- (J)
-tm new-window -d -t keep: -n quote "printf '● it said: This session belongs to another account, Exit Claude Code\n> '; cat > $T/typed"
+# a whole copy of the dialog, its cursor on Exit, above a live input box
+cat > "$T/copy.txt" <<'COPY'
+ This session belongs to another account
+
+ Started as    old@example.com
+ Logged in as  new@example.com
+
+ ❯ Exit Claude Code
+   Change login
+   Copy to new@example.com and continue
+   Continue, and don't ask again for old@example.com → new@example.com
+
+ Enter to confirm · Esc to exit
+
+COPY
+tm new-window -d -t keep: -n quote "cat $T/copy.txt; printf '❯ '; cat > $T/typed"
 qp=$(tm display-message -p -t keep:quote '#{pane_id}')
+t "J: the copy is on screen" until_ok 40 shows "$qp" "Exit Claude Code"
 jq --arg p "$qp" '."acda-quote" = (."acda-run" | .pane = $p | .name = "acda-quote")' "$R" > "$R.n" && mv "$R.n" "$R"
-sleep 2  # four polls of the watcher
-t "J: quoted dialog text gets no key" test ! -s "$T/typed"
-t "J: the watcher still runs" running
+wpid() { cat "$FLEET_STATE/account-dialog/run.pid"; }
+for m in continue fresh; do  # one full round over the whole roster in each mode, in this process
+  setting $m
+  until_ok 80 "$FLEET" account-dialog status; "$FLEET" account-dialog check acda-quote > "$T/check.txt" 2>&1
+  t "J: $m: a whole copy above an input box is no dialog" grep -qx "dialog none" "$T/check.txt" || cat "$T/check.txt"
+  out=$("$FLEET" account-dialog answer acda-quote 2>&1)
+  t "J: $m: answer presses nothing on it" has "$out" "no account dialog in its pane"
+done
+t "J: no key and no reopen for the copy" bash -c '[ ! -s "$1" ] && ! grep -q "account-dialog acda-quote" "$2"' _ "$T/typed" "$FLEET_STATE/log/fleet.log"
+setting continue
+p1=$(wpid); printf 'account_dialog = \n' > "$FLEET_ROLES_FILE"
+t "J: a broken roles.toml reads as off" bash -c '"$1" account-dialog status 2>/dev/null | grep -qx "setting off"' _ "$FLEET"
+sleep 2  # four polls: the old code ended on the first
+t "J: the watcher outlives a broken roles.toml" bash -c '[ "$1" = "$2" ] && kill -0 "$1"' _ "$(wpid)" "$p1"
+setting continue
+kill -9 "$p1"
+back() { [ "$(wpid)" != "$p1" ] && kill -0 "$(wpid)" && running; }
+t "J: a killed watcher is started again by its window" until_ok 80 back
 setting off
 t "J: the watcher ends when the setting goes off" until_ok 80 not running
 t "never Copy, in any lane the kit answered" not grep -lx COPIED "$ACCT_STUB"/acda-run.picks "$ACCT_STUB"/acda-goal.picks "$ACCT_STUB"/LEARN.picks "$ACCT_STUB"/acda-off.picks

@@ -6,6 +6,8 @@ account the session was started under AND the account signed in now are both in 
 
   fleet account-dialog status                  the setting, the watcher and the failed tries per lane
   fleet account-dialog answer NAME [--mode M]  one lane, once (ROUTE, AUTH or the human); --mode works with the setting off
+  fleet account-dialog check NAME              dry run: what the dialog offers, whether the accounts are allowed and what
+                                               each mode would do; presses nothing, writes nothing
   fleet account-dialog ensure                  start the watcher unless it runs or the setting is off
   fleet account-dialog run [--once] [--poll S] the watcher
 
@@ -23,7 +25,8 @@ row or an account outside the vault: no key is sent and AUTH gets one ask.
 
 What drives it: the watcher, a plain process (no model) in the tmux session `<fleet session>-bg`, reads every live
 Claude lane's pane each POLL seconds, desks first. `fleet launch`, `fleet desks up` and `fleet tick` start it when it is
-not running. It stops by itself once the setting is off. The launch proof of a resume also presses Continue itself.
+not running. It stops by itself once the setting is off; a roles.toml that fails its check is not off (it waits for the
+file to be fixed, pressing nothing), and its window starts it again when it dies. The launch proof of a resume also presses Continue itself.
 A key goes out only after the same dialog was read again, under the pane's typing lock, never while a person types
 there. MAX_FAILS failed tries on a session in its pane, then one ask to AUTH and no more keys there until it gets past it.
 State: $FLEET_STATE/account-dialog/{tries.json, run.lock, run.pid}; each answer is one line in the mesh log.
@@ -485,7 +488,7 @@ def run(once=False, poll=None):
     born = _stamp()
     while True:
         on = watches_on()
-        if not on:
+        if not on and (once or not fleet_roles.load(warn=False)[2]):  # a file that fails its check is not "off"
             print("account-dialog: the setting is off; the watcher ends")
             return 0
         for n, res in scan(on):
@@ -517,8 +520,9 @@ def ensure():
     bg = (os.environ.get("FLEET_TMUX_SESSION") or "fleet") + "-bg"
     env = ["FLEET_STATE=%s" % shlex.quote(mesh.state_dir())]
     env += ["%s=%s" % (k, shlex.quote(os.environ[k])) for k in PASS_ENV if os.environ.get(k)]
-    cmd = "env -u FLEET_ROLE -u FLEET_NAME %s %s %s run" % (
+    one = "env -u FLEET_ROLE -u FLEET_NAME %s %s %s run" % (
         " ".join(env), shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)))
+    cmd = "sh -c %s" % shlex.quote("until %s; do sleep 2; done" % one)  # it ends with 0 when off; else start it again
     if mesh._run(mesh._tmux_argv("has-session", "-t", "=" + bg))[0]:
         argv = ("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=%s:" % bg, "-n", FROM, cmd)
     else:
@@ -527,6 +531,30 @@ def ensure():
     if not (out or "").strip():
         return "WARN account-dialog: the watcher did not start in tmux session %s: %s" % (bg, err or "no pane")
     return "account-dialog: started in tmux session %s (pane %s)" % (bg, out.strip())
+
+
+def check(name):
+    """Dry run for one lane: lines to print, and True when `answer` would be allowed to press something now."""
+    e = mesh.load_roster().get(name)
+    if not isinstance(e, dict) or not e.get("session_id"):
+        return ["no session in the roster"], False
+    got = entry_of(name)
+    sid = got[1] if got else e["session_id"]
+    d, busy = _look(got[2]) if got else (None, "not a live Claude tmux lane")
+    why = refusal(sid)
+    same = owner.session_owner_ids(sid) == owner.signed_in_ids()
+    out = ["session %s" % sid,
+           "dialog %s" % ("%s, offers %s, cursor on %s" % (d["kind"], " ".join(d["options"]), d["cursor"]) if d else "none"),
+           "keys %s" % ("held: " + busy if busy else "free"),
+           "accounts %s" % (why or ("allowed; the session's is the signed-in one, so a resume shows no dialog" if same
+                                    else "allowed, two different ones"))]
+    try:
+        cond = goal_condition(name, e, sid) if (e.get("role") or "worker") == "worker" else None
+        goal = "would be set again" if cond else "none active"
+    except Exception as x:
+        goal = "fresh would press nothing: %s" % x
+    out.append("goal %s" % goal)
+    return out, bool(d) and not busy and not why
 
 
 def main(argv):
@@ -540,6 +568,8 @@ def main(argv):
     a = sp.add_parser("answer")
     a.add_argument("name")
     a.add_argument("--mode", choices=MODES)
+    c = sp.add_parser("check")
+    c.add_argument("name")
     p = sp.add_parser("proof", help="bin/fleet's resume proof: Continue only; exit 0 when the lane is past the dialog")
     p.add_argument("name")
     t = sp.add_parser("takes", help="exit 0 while the watcher may still get lane NAME past the dialog, 1 when it is AUTH's")
@@ -557,6 +587,10 @@ def main(argv):
             print("%s: %d failed, %slast %s: %s" % (n, row.get("fails", 0), "handed over, " if row.get("gaveUp") else "",
                                                     row.get("at"), row.get("last")))
         return 0
+    if o.cmd == "check":
+        lines, ready = check(o.name)
+        print("\n".join(lines + ["answer would %s" % ("press keys now" if ready else "press nothing now")]))
+        return 0 if ready else 1
     if o.cmd == "answer":
         how = o.mode or mode()
         if how not in MODES:

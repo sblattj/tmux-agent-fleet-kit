@@ -433,10 +433,10 @@ account_dialog = "continue"   # off (default) | fresh | continue
 - `fresh` writes a new handoff, picks "Exit Claude Code" and starts the lane fresh from it (`fleet reopen --fresh`). An active goal is set again, a desk goes back to its own window.
 - "Copy to <account> and continue" is never confirmed.
 - Only between your own accounts: the account that started the session and the one signed in now must both be in the macsub vault (`$MACSUB_HOME`, default `~/.macsub`). The kit reads only the account and organization ids there. Without macsub, or with an account it does not know, no key is sent and AUTH gets one ask.
-- What drives it: a small watcher process (no model) in the `<fleet session>-bg` tmux session reads every live Claude lane's pane each 10 seconds (`FLEET_ACCOUNT_DIALOG_POLL`), AUTH, ROUTE and DECIDE first. `fleet launch`, `fleet desks up` and `fleet tick` start it when it is not running, and it ends once the setting is off. A resume's launch proof also presses Continue itself.
+- What drives it: a small watcher process (no model) in the `<fleet session>-bg` tmux session reads every live Claude lane's pane each 10 seconds (`FLEET_ACCOUNT_DIALOG_POLL`), AUTH, ROUTE and DECIDE first. `fleet launch`, `fleet desks up` and `fleet tick` start it when it is not running, and it ends once the setting is off. A roles.toml that fails its check does not end it: it presses nothing until the file is fixed. If the process dies its window starts it again. A resume's launch proof also presses Continue itself.
 - A key goes out only after the same dialog was read again. Three failed tries on a session, then one ask to AUTH. Each answer is one line in `$FLEET_STATE/log/fleet.log`.
 
-`fleet account-dialog status` shows the setting, the watcher and the failed tries. `fleet account-dialog answer NAME --mode continue|fresh` does one lane once, also with the setting off (you, ROUTE or AUTH).
+`fleet account-dialog status` shows the setting, the watcher and the failed tries. `fleet account-dialog check NAME` is a dry run: what the dialog offers, whether the accounts are allowed and whether a goal would be set again. The fresh start skips the reopen spend guard, since the lane was already running. `fleet account-dialog answer NAME --mode continue|fresh` does one lane once, also with the setting off (you, ROUTE or AUTH).
 
 ## Cost mode (`fleet cost-mode`)
 

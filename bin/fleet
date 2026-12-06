@@ -18,7 +18,7 @@
 #   fleet stop <name> [--keep-sides]                    kill that lane's pane; its running side runs are killed first
 #                                                       (or kept as status=orphan with --keep-sides)
 #   fleet send <to> <text>                              message a lane (reopens it if parked), sender is $FLEET_NAME
-#   fleet account-dialog status|answer NAME [--mode continue|fresh]|ensure|run
+#   fleet account-dialog status|check NAME|answer NAME [--mode continue|fresh]|ensure|run
 #                                                       get Claude lanes past 'This session belongs to another account',
 #                                                       between the owner's own macsub accounts only (issue #374);
 #                                                       roles.toml account_dialog = off (default) | fresh | continue
