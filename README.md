@@ -865,6 +865,8 @@ fleet side run --host codex --model gpt-x --bound 30m -- codex exec "fix the fla
 fleet side ls          # S3 running ... then done/failed with exit and tokens
 ```
 
+A run paused with SIGSTOP stays `running`, and its bound still counts; its exit is recorded when it really ends (#382).
+
 ## New computer
 
 One command sets up everything that needs no root, then writes the root steps to a script for you to run yourself:
@@ -1121,7 +1123,7 @@ python3 -m unittest test/test_watch_rate.py   # WATCH per-source token bucket: w
 python3 -m unittest test/test_side.py   # side runs: fleet side start|end|ls|show, refusals, 20 parallel starts, idempotent end
 python3 -m unittest test/test_side_mcp.py   # side runs over MCP: side_start|end|list via fleet_mesh.py serve, refusals as isError
 python3 -m unittest test/test_side_watch.py   # side runs: watcher marks done/timeout/failed, kills past the bound, one parent message
-python3 -m unittest test/test_side_run.py   # fleet side run -- CMD: detached, no tty, env contract, exit + tokens recorded
+python3 -m unittest test/test_side_run.py   # fleet side run -- CMD: detached, no tty, env contract, exit + tokens recorded, a paused child stays running
 python3 -m unittest test.test_pr_loop   # PR loops: waiting-on-us predicate, ownership, registry, GitHub producer on a stub gh, WATCH wake
 python3 -m unittest test.test_pr_sweep  # WATCH's own-work sweep on a stub gh and a stub Bitbucket server: review request, authored PR, tickets, intake forward
 bash test/test_pr_loop.sh     # PR loops end to end: sweep, idempotent start, role guard, wake, park guard, a real goal-lane start

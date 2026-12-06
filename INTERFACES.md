@@ -2392,7 +2392,8 @@ returns without waiting (well under 1 s).
 - Supervisor: a small process in its own session (row field `supervisorPid`) waits on CMD. It reads the exit with
   `waitid(WNOWAIT)`, so the child pid stays a zombie (still "alive" to `pid_alive`) until the supervisor has called
   `end` and filled `tokensIn`/`tokensOut` from `fleet_side_usage.usage(row)` where they are null; then it reaps.
-  A watcher therefore never sees the pid gone before `exit` is in the row. Status: exit 0 `done`, non-zero `failed`,
+  A watcher therefore never sees the pid gone before `exit` is in the row. A paused CMD (SIGSTOP) has not ended: the
+  row stays `running`, the bound still counts, and the real exit is recorded when it ends (#382). Status: exit 0 `done`, non-zero `failed`,
   killed by a signal `timeout` when past `startedAt + boundSec`, else `killed`; `exit` is the code, or 128 + signal.
   `end` is idempotent, so a watcher that ended the row first (timeout) wins. SIGTERM, SIGINT or SIGHUP to the
   supervisor is forwarded to CMD's process group.

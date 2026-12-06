@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import sys
 import unittest
@@ -248,6 +249,42 @@ class SideRunTest(unittest.TestCase):
         self.assertTrue(row.get("endedAt"), row)
         self.assertEqual(row["status"], "done", row)
 
+    def _paused_run(self):
+        """A run whose child ends with exit 7 once `go` exists, paused with SIGSTOP. Returns (sid, pid, go)."""
+        go = os.path.join(self.tmp, "go")
+        r, _ = self.run_side("sh", "-c", 'while [ ! -e "$1" ]; do sleep 0.05; done; exit 7', "sh", go)
+        sid, kv = self.parse_out(r)
+        pid = int(kv["pid"])
+        self.addCleanup(self._cont, pid)
+        os.killpg(pid, signal.SIGSTOP)
+        end = time.monotonic() + 5
+        while time.monotonic() < end and not self._stat(pid).startswith("T"):
+            time.sleep(0.05)
+        self.assertTrue(self._stat(pid).startswith("T"), "the child never stopped")
+        return sid, pid, go
+
+    def test_8d_paused_child_stays_running_then_its_real_exit_is_recorded(self):
+        # issue #382: macOS waitid(WEXITED) also returns for a stopped child; the row was closed as killed, exit 145
+        sid, pid, go = self._paused_run()
+        row = self.wait_ended(sid, secs=1.5)
+        self.assertFalse(row.get("endedAt"), row)
+        self.assertEqual(row["status"], "running", row)
+        self.assertTrue(self._stat(pid).startswith("T"), "the child is not paused any more")
+        with open(go, "w"):
+            pass
+        os.killpg(pid, signal.SIGCONT)
+        row = self.wait_ended(sid)
+        self.assertEqual((row["status"], row["exit"]), ("failed", 7), row)
+
+    def test_8e_child_killed_while_paused(self):
+        # issue #382: the recorded signal is the one that ended it, not the stop
+        sid, pid, _ = self._paused_run()
+        row = self.wait_ended(sid, secs=1.0)
+        self.assertFalse(row.get("endedAt"), row)
+        os.killpg(pid, signal.SIGKILL)
+        row = self.wait_ended(sid)
+        self.assertEqual((row["status"], row["exit"]), ("killed", 137), row)
+
     @staticmethod
     def _cont(pid):
         try:
@@ -292,6 +329,37 @@ class WaitExitTest(unittest.TestCase):
             if not reaped:  # still a zombie: the caller reaps after recording
                 os.waitpid(child.pid, 0)
             child.returncode = 0  # already reaped here
+        self._check_paused(expect_reaped)
+
+    def _check_paused(self, expect_reaped):
+        """Issue #382: a stopped child has not ended, twice over; waiting on it costs no CPU; then the real end."""
+        import fleet_side_run as sr
+        for last, want in ((signal.SIGTERM, -15), (signal.SIGKILL, -9)):
+            child = subprocess.Popen(["sleep", "30"])
+            got = []
+            t = threading.Thread(target=lambda: got.append(sr.wait_exit(child.pid)), daemon=True)
+            t.start()
+            try:
+                for _ in range(2):
+                    os.kill(child.pid, signal.SIGCONT)
+                    os.kill(child.pid, signal.SIGSTOP)
+                    cpu = time.process_time()
+                    t.join(0.5)
+                    self.assertEqual(got, [], "wait_exit returned for a paused child")
+                    self.assertLess(time.process_time() - cpu, 0.25, "wait_exit spins on a paused child")
+                os.kill(child.pid, last)
+                if last != signal.SIGKILL:  # SIGKILL ends it while it is still paused
+                    os.kill(child.pid, signal.SIGCONT)
+                t.join(10)
+                self.assertEqual(got, [(want, expect_reaped)])
+            finally:
+                if not (got and got[0][1]):  # not reaped yet
+                    os.kill(child.pid, signal.SIGKILL)
+                    try:
+                        os.waitpid(child.pid, 0)
+                    except ChildProcessError:
+                        pass
+                child.returncode = 0  # already reaped here
 
     def test_waitid_present(self):
         if not hasattr(os, "waitid"):

@@ -12,7 +12,8 @@ to the log) with the env contract FLEET_SIDE / FLEET_PARENT / FLEET_NAME / FLEET
 pid at the child, then waits. On exit it reads the status with WNOWAIT (the child stays a zombie, so its pid is still
 "alive" to the watcher), records `end` plus tokens from fleet_side_usage, and only then reaps it. The watcher counts that zombie as dead,
 so while this supervisor lives it leaves the row for it to close (fleet_side_watch.supervisor_records, issue #347):
-the exit code is in the row before anyone ends it. A SIGTERM/SIGINT/SIGHUP to the supervisor goes to the child's
+the exit code is in the row before anyone ends it. A paused child (SIGSTOP) has not ended: the row stays running and
+the supervisor waits on (issue #382). A SIGTERM/SIGINT/SIGHUP to the supervisor goes to the child's
 process group.
 """
 import errno
@@ -33,6 +34,7 @@ else:
 import fleet_side_usage as usage_mod  # noqa: E402
 
 HANDSHAKE_SEC = 10
+STOP_PAUSE_SEC = 0.1  # between two waits that returned without an end (issue #382)
 
 
 def side_dir(sid):
@@ -77,11 +79,16 @@ def _record(sid, code):
     side.update(sid, fill)
 
 
+DARWIN_WAIT = (0x4, 0x8, 0x20, 0x1)  # macOS sys/wait.h: WEXITED, WSTOPPED, WNOWAIT, WNOHANG
+CLD_EXITED, CLD_KILLED, CLD_DUMPED = 1, 2, 3  # si_code, the same on macOS and Linux; os.CLD_KILLED needs Python 3.9
+
+
 def _load_darwin_waitid():
     """libc waitid via ctypes for a Python without os.waitid (macOS system Python 3.9). None when unavailable.
 
-    Constants and layout from the macOS SDK: sys/wait.h (P_PID = 1, WEXITED 0x4, WNOWAIT 0x20) and
-    sys/signal.h (CLD_EXITED 1; struct __siginfo: si_signo, si_errno, si_code, pid_t si_pid, uid_t si_uid,
+    The returned call(pid, options) gives (si_code, si_status), which mean nothing after a WNOHANG with no report.
+    Constants and layout from the macOS SDK: sys/wait.h (P_PID = 1; options see DARWIN_WAIT) and
+    sys/signal.h (struct __siginfo: si_signo, si_errno, si_code, pid_t si_pid, uid_t si_uid,
     int si_status, void *si_addr, union sigval, long si_band, unsigned long __pad[7]).
     """
     if sys.platform != "darwin":
@@ -100,36 +107,48 @@ def _load_darwin_waitid():
         fn.restype = ctypes.c_int
     except (ImportError, OSError, AttributeError):
         return None
-    p_pid, wexited, wnowait, cld_exited = 1, 0x4, 0x20, 1
+    p_pid = 1
 
-    def call(pid):
+    def call(pid, options):
         info = SigInfo()
-        if fn(p_pid, pid, ctypes.byref(info), wexited | wnowait) != 0:
+        if fn(p_pid, pid, ctypes.byref(info), options) != 0:
             err = ctypes.get_errno()
             if err == errno.EINTR:
                 raise InterruptedError()
             if err == errno.ECHILD:
                 raise ChildProcessError()
             raise OSError(err, os.strerror(err))
-        return info.si_code == cld_exited, info.si_status
+        return info.si_code, info.si_status
     return call
 
 
 def wait_exit(pid):
     """Wait for child `pid` to end. Returns (code, reaped): code is the exit status, or -signal for a signal death
     (-SIGKILL when the child is already gone). reaped is False when the child is still a zombie (waitid with
-    WNOWAIT), so the caller can record first and reap after; True on the plain waitpid fallback."""
+    WNOWAIT), so the caller can record first and reap after; True on the plain waitpid fallback.
+
+    A paused child has not ended (issue #382). macOS waitid(WEXITED) returns for a stopped child too, and with WNOWAIT
+    the report stays, so the next call returns at once again. Taking the stop report (WSTOPPED, no WNOWAIT) makes the
+    next call block; it never reaps a child that ended in between."""
     if hasattr(os, "waitid"):
-        def probe(pid):
-            info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
-            return info.si_code == os.CLD_EXITED, info.si_status
+        wexited, wstopped, wnowait, wnohang = os.WEXITED, os.WSTOPPED, os.WNOWAIT, os.WNOHANG
+
+        def probe(pid, options):
+            info = os.waitid(os.P_PID, pid, options)
+            return (info.si_code, info.si_status) if info else (0, 0)
     else:
+        wexited, wstopped, wnowait, wnohang = DARWIN_WAIT
         probe = _load_darwin_waitid()
     if probe is not None:
         while True:
             try:
-                exited, status = probe(pid)
-                return (status if exited else -status), False
+                code, status = probe(pid, wexited | wnowait)
+                if code == CLD_EXITED:
+                    return status, False
+                if code in (CLD_KILLED, CLD_DUMPED):
+                    return -status, False
+                probe(pid, wstopped | wnohang)
+                time.sleep(STOP_PAUSE_SEC)  # never a busy loop, whatever the report was
             except InterruptedError:
                 continue
             except ChildProcessError:
