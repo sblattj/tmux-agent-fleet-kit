@@ -78,10 +78,11 @@ relay/held/<fleet>/<seq>.json  a message that came before an earlier seq; relay/
 relay/acked.jsonl      {"key":"<msg id> <status>","at"}: RELAY-ACK lines already written (one per status)
 relay/lock/*           flocks (outbox append, one per peer while receiving, acks)
 relay/secrets/{key,token}  0600 files `fleet relay init` creates (relay.json points at them)
-relay/agent/side.json  {"id","nonce"} of the relay agent's side-run row; relay/agent/status: ok | stalled (N: ...) | auth refused | stopped
+relay/agent/side.json  {"id","nonce","code"} of the relay agent's side-run row, code = the kit code it started with (#381); relay/agent/status: ok | stalled (N: ...) | auth refused | stopped
 relay/join-request.txt the `fleet relay admit ...` line join wrote for the relay admin (public key and token SHA-256 only)
 relay/agent/log        relay agent log (no token, scheme://host only); relay/agent/lock: flock held by the one running agent
 relay/agent/hold      written by `fleet relay stop`, removed by `fleet relay start`: `fleet tick` never restarts a held agent (#339)
+relay/agent/change.lock  flock held by one `start`, `stop` or tick restart at a time (#381)
 relay/agent/restarts.json  {"n","at"}: tick restarts in a row that found the agent dead again, and the last one's epoch (#339)
 relay/sending/<xfer>/{payload,meta.json}  an outgoing send-file transfer (#335): the joined bytes and its state (sending|sent|delivered|failed, pending chunks, rounds)
 relay/incoming/<fleet>/<xfer>/{meta.json,c/<i>}  chunks of an incoming transfer, held until all are in and the hashes match
@@ -2061,16 +2062,18 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   `start` (with `--start`, once registered; an agent already running is `ok`).
 - `start [--wait 25] [--bound 12h] [--parent LANE]`: checks relay.json, the token file and the endpoint, then runs
   `fleet side run --host relay --model <self fleet> --bound <bound> --log relay/agent/log [--parent LANE] -- python3
-  lib/fleet_relay_agent.py _run --wait <wait>` and records `{"id","nonce"}` of that row in `relay/agent/side.json`.
+  lib/fleet_relay_agent.py _run --wait <wait>` and records `{"id","nonce","code"}` of that row in `relay/agent/side.json`
+  (`code`: `fleet_kit_code.kit_fingerprint()`, `v<VERSION> <hash>` over VERSION and every lib .py, taken before the launch).
   Prints `OK relay agent <fleet> <S#> pid=<pid> via <scheme://host[:port]/path>` and `log=<path>`. Refuses `--wait`
   outside 0..25 and a running agent. `ls` prints `<S#> alive|dead <status>` (or `no relay agent`); `status` prints the
-  status; `stop` sends SIGTERM to the agent's process group and waits up to 10 s. `--bound` is the side-run bound (at most 12h,
+  status, plus `, OLD CODE` and a WARN line naming both codes and the commands when a live agent's `code` is missing or
+  not the installed kit's (#381); `stop` sends SIGTERM to the agent's process group and waits up to 10 s. `--bound` is the side-run bound (at most 12h,
   the side supervisor's cap); held messages wait at the relay until the next start. `stop` also writes `relay/agent/hold`;
   `start` removes it and `relay/agent/restarts.json`.
 - `tick` (#339; `fleet tick` runs it after the PR ledger tick, outside the roles.toml gate, skipped by `--no-hooks`,
   lines on stderr under `--json`, never fails the tick): nothing, and nothing written, without relay.json, without
-  `relay/agent/side.json` (never started), with `relay/agent/hold`, or while the agent is alive (which also removes
-  `restarts.json`). Status `auth refused`: never restarted; prints `WARN relay agent stopped: the relay refused its token
+  `relay/agent/side.json` (never started), with `relay/agent/hold`, or while the agent is alive on the installed code (which also
+  removes `restarts.json`). Status `auth refused`: never restarted; prints `WARN relay agent stopped: the relay refused its token
   (auth refused); fix the token, then run fleet relay start`. Otherwise it starts the agent the way `start` does, with
   the old run's bound, as a side run of the old parent while that lane is live (else `$FLEET_ROUTE`/ROUTE), and prints
   `RELAY restarted the relay agent (side <S#> pid=<pid>)` or `WARN relay agent restart failed (k of 6): <reason>`. A
@@ -2079,6 +2082,14 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   row; see <log>, then run fleet relay start` and tries no more until a `start`. The restart reads relay.json, so
   `relay.trust_ca_file` (#356) applies with no PATH or `SSL_CERT_FILE` workaround. No scheduler: it runs when
   `fleet tick` runs, so after a reboot the agent comes back at the first tick once the fleet is up.
+- `tick`, agent alive with old code (#381; `code` missing or not the installed kit's, row alive and `relay/agent/lock`
+  held): nothing inside the wait of the last restart (`restarts.json`) or while the kit is still being written. It loads
+  relay.json and the relay modules first; a failure prints `WARN relay agent has old code, and the updated one could not
+  start (<reason>); the old one keeps running`. Then SIGTERM to the agent's pid only (never SIGKILL) and a wait of up to
+  `FLEET_RELAY_STOP_WAIT_S` (30) s; an agent still in a round prints `RELAY the relay agent has old code and is still
+  finishing a round; a later tick starts the updated one`. Otherwise it starts the new one as above, as attempt 1 of the
+  back-off, and prints `RELAY restarted the relay agent on the updated kit code (side <S#> pid=<pid>)`. A `hold` written
+  meanwhile wins. A second tick during a restart does nothing.
 - `_run`: holds `relay/agent/lock` (flock) for its life; reads the token once. Loop: `pump_once(cfg, client, wait)`
   with SIGTERM/SIGINT/SIGHUP blocked except inside the long-poll, so a stop never lands between a local write and the
   offset or cursor save. Status file `relay/agent/status`: `ok`; `stalled (N: <reason>)` from the 3rd network error or
@@ -2087,7 +2098,7 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   one `crashed: <ExceptionType>` log line, never a traceback.
 - HTTP client (`HttpRelayClient`): endpoint `https://host[:port][/path]`, plain `http` only for a loopback host; no
   userinfo, query or fragment. Redirects are not followed (they would carry the bearer elsewhere). `User-Agent:
-  tafk-relay/<VERSION>`; client timeout = wait + 10 s. A connection error or timeout raises `Unreachable`; a non-200
+  tafk-relay/<VERSION>` (the version the process loaded); client timeout = wait + 10 s. A connection error or timeout raises `Unreachable`; a non-200
   raises `fleet_relay.RelayHTTPError(status)`. The token is only ever in the `Authorization` header: never in argv,
   env, the log, the status, `fleet side ls` or an inbox; logs show `scheme://host[:port]/path` only.
 - `send-file [LANE@]FLEET PATH... [--from LANE] [--wait S]`: queues one file transfer (contract above, "File

@@ -6,7 +6,8 @@
   fleet relay init --name FLEET --endpoint URL      (once per fleet: key, token, relay.json; prints pub and token_sha256)
   fleet relay start [--wait 25] [--bound 12h] [--parent LANE]
   fleet relay ls | status | stop
-  fleet relay tick                                  (what `fleet tick` runs: restart a dead agent, backed off; #339)
+  fleet relay tick                                  (what `fleet tick` runs: restart a dead agent, backed off; #339;
+                                                     and one still running the code from before a kit update; #381)
   fleet relay admit --admin-token-file PATH [--name FLEET --pub B64 --token-sha256 HEX|--token-file PATH]
                                                      (relay operator, once per fleet)
   fleet relay revoke FLEET --admin-token-file PATH
@@ -51,6 +52,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_mesh as mesh  # noqa: E402
+from fleet_kit_code import kit_fingerprint  # noqa: E402
 
 STALL_AFTER = 3
 BACKOFF_MAX = 30.0
@@ -83,6 +85,9 @@ def _version():
             return f.read().strip() or "0"
     except OSError:
         return "0"
+
+
+VERSION = _version()  # read once: a process that outlives a kit update keeps naming the version it loaded (#381)
 
 
 def agent_dir():
@@ -225,7 +230,7 @@ class HttpRelayClient:
     def _call(self, method, path, body=None, timeout=None, token=None):
         data = None
         headers = {"Authorization": "Bearer " + (token or self._token), "Accept": "application/json",
-                   "User-Agent": "tafk-relay/" + _version()}  # some edges refuse urllib's default agent
+                   "User-Agent": "tafk-relay/" + VERSION}  # some edges refuse urllib's default agent
         if body is not None:
             data = json.dumps(body, separators=(",", ":")).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -464,6 +469,40 @@ def _alive(r):
     return bool(r) and r.get("status") == "running" and _side().pid_alive(r.get("pid"))
 
 
+def _old_code(d, r):
+    """(started with, installed) when the running agent has other code than the kit on disk, else None (#381). An
+    agent started by a kit that recorded no code is old. The lock must be held too: after a reboot the row's pid can
+    belong to another process."""
+    if not _alive(r) or not _lock_busy(d):
+        return None
+    had, disk = (_read_json(os.path.join(d, "side.json"), {}) or {}).get("code"), kit_fingerprint()
+    return None if had == disk else (had or "not recorded, so from an older kit", disk)
+
+
+class _change:
+    """relay/agent/change.lock: one start, stop or tick restart at a time, so a `fleet relay stop` during a tick
+    restart acts on its outcome. wait=0: self.ok is False when another holds it; else wait up to that long, then go on
+    without it (a stuck holder never blocks a stop)."""
+
+    def __init__(self, d, wait=45.0):
+        self.f, self.wait, self.ok = open(os.path.join(d, "change.lock"), "a"), wait, False
+
+    def __enter__(self):
+        end = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.ok = True
+                return self
+            except OSError:
+                if time.monotonic() >= end:
+                    return self
+                time.sleep(0.1)
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
 def _status_of(d):
     try:
         with open(os.path.join(d, "status")) as f:
@@ -491,13 +530,16 @@ def cmd_start(argv):
     a = ap.parse_args(argv)
     if not 0 <= a.wait <= 25:
         raise AgentError("--wait must be 0..25")
+    _load()  # refuse a bad config before anything is written
     d = agent_dir()
-    _start(a.wait, a.bound, a.parent)
-    for n in (HOLD, RESTARTS):  # a start by hand lifts the stop hold and the tick's give-up (#339)
-        try:
-            os.unlink(os.path.join(d, n))
-        except OSError:
-            pass
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    with _change(d):
+        _start(a.wait, a.bound, a.parent)
+        for n in (HOLD, RESTARTS):  # a start by hand lifts the stop hold and the tick's give-up (#339)
+            try:
+                os.unlink(os.path.join(d, n))
+            except OSError:
+                pass
 
 
 def _start(wait, bound, parent):
@@ -516,6 +558,7 @@ def _start(wait, bound, parent):
                 "--model", cfg["self"]["name"], "--bound", str(bound), "--log", os.path.join(d, "log")]
     if parent:
         side_cmd += ["--parent", parent]
+    code = kit_fingerprint()  # before the launch: never newer than what the agent loads
     r = subprocess.run(side_cmd + ["--"] + cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if r.returncode != 0:
         raise AgentError((r.stderr.strip() or r.stdout.strip() or "fleet side run failed").replace("FAIL ", "", 1))
@@ -523,7 +566,8 @@ def _start(wait, bound, parent):
     sid = parts[0] if parts else "?"
     kv = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
     row = _side().get(sid) or {}
-    _write_atomic(os.path.join(d, "side.json"), json.dumps({"id": sid, "nonce": row.get("nonce")}) + "\n")
+    _write_atomic(os.path.join(d, "side.json"), json.dumps({"id": sid, "nonce": row.get("nonce"),
+                                                                "code": code}) + "\n")
     print("OK relay agent %s %s pid=%s via %s" % (cfg["self"]["name"], sid, kv.get("pid", "?"),
                                                   safe_url(cfg["relay"]["endpoint"])))
     print("log=%s" % os.path.join(d, "log"))
@@ -551,7 +595,12 @@ def cmd_status(argv):
                                                 ", ".join(sorted(cfg.get("peers") or {})) or "none")
     except core.RelayError as e:
         where = "relay.json: %s" % e
-    print("relay agent: %s, status %s" % ("alive" if _alive(r) else "dead", _status_of(d)))
+    old = _old_code(d, r)
+    print("relay agent: %s, status %s%s" % ("alive" if _alive(r) else "dead", _status_of(d),
+                                            ", OLD CODE" if old else ""))
+    if old:
+        print("WARN the running agent has old code (started with: %s; installed: %s): the next fleet tick restarts it, "
+              "or run fleet relay stop, then fleet relay start" % old)
     print("side run %s pid=%s" % ((r or {}).get("id") or "-", (r or {}).get("pid") or "-"))
     print(where)
     print("log %s" % os.path.join(d, "log"))
@@ -560,22 +609,28 @@ def cmd_status(argv):
 def cmd_stop(argv):
     argparse.ArgumentParser(prog="fleet relay stop").parse_args(argv)
     d = agent_dir()
-    if os.path.isdir(d):  # hold it down: `fleet tick` never restarts a stopped agent until the next start (#339)
-        _write_atomic(os.path.join(d, HOLD), _now_iso() + "\n")
-    r = _row(d)
-    if not _alive(r):
+    if not os.path.isdir(d):
         print("OK the relay agent is not running")
         return
-    try:
-        os.killpg(int(r["pid"]), signal.SIGTERM)  # the child leads its own session (fleet side run)
-    except OSError:
-        os.kill(int(r["pid"]), signal.SIGTERM)
-    end = time.monotonic() + 10
-    while time.monotonic() < end:
-        if (_side().get(r["id"]) or {}).get("endedAt"):
-            break
-        time.sleep(0.1)
-    print("OK stopped the relay agent (%s)" % r["id"])
+    # hold it down first: `fleet tick` never restarts a stopped agent until the next start (#339), and a tick that is
+    # restarting it right now sees the hold before it starts the new one (#381)
+    _write_atomic(os.path.join(d, HOLD), _now_iso() + "\n")
+    with _change(d):
+        _write_atomic(os.path.join(d, HOLD), _now_iso() + "\n")  # again: a `start` we waited for removed it
+        r = _row(d)
+        if not _alive(r):
+            print("OK the relay agent is not running")
+            return
+        try:
+            os.killpg(int(r["pid"]), signal.SIGTERM)  # the child leads its own session (fleet side run)
+        except OSError:
+            os.kill(int(r["pid"]), signal.SIGTERM)
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            if (_side().get(r["id"]) or {}).get("endedAt"):
+                break
+            time.sleep(0.1)
+        print("OK stopped the relay agent (%s)" % r["id"])
 
 
 def _admin_client(cfg, endpoint, trust_ca_file=None):
@@ -1027,28 +1082,82 @@ def _restart_parent(r):
     return None
 
 
+def _stop_wait():
+    """Seconds a tick waits for the old agent to finish its round; under fleet tick's 60 s for the whole relay step."""
+    try:
+        return float(os.environ.get("FLEET_RELAY_STOP_WAIT_S") or 30)
+    except ValueError:
+        return 30.0
+
+
+def _stop_old(d, r, now):
+    """The running agent has old code (#381): check that the new code could start, then end the old agent between two
+    pump rounds. Returns (stopped, lines). SIGTERM to the agent alone, not its group (a lane reopen it started goes
+    on), and never SIGKILL: the agent holds the signal while it writes, and its offsets, cursor and file transfers are
+    on disk, so the new one goes on from there."""
+    doc = _read_json(os.path.join(d, RESTARTS), {}) or {}
+    if now - float(doc.get("at") or 0) < _restart_wait(int(doc.get("n") or 0)):
+        return False, []
+    disk = kit_fingerprint()
+    try:
+        _load()
+        _core()._files()
+        if not _restart_parent(r) and os.environ.get("FLEET_NAME") not in mesh.load_roster():
+            raise AgentError("no lane in the roster to run it under")
+    except Exception as e:  # a half-written module can raise anything; the running agent is better than none
+        return False, ["WARN relay agent has old code, and the updated one could not start (%s: %s); the old one keeps "
+                       "running" % (type(e).__name__, str(e)[:200])]
+    if kit_fingerprint() != disk:  # still being written (a pull in progress): the next tick looks again
+        return False, []
+    try:
+        os.kill(int(r["pid"]), signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    end = time.monotonic() + _stop_wait()
+    while _lock_busy(d) or _alive(_row(d)):
+        if time.monotonic() >= end:
+            return False, ["RELAY the relay agent has old code and is still finishing a round; a later tick starts the "
+                           "updated one"]
+        time.sleep(0.1)
+    return True, []
+
+
 def tick_lines(now=None):
-    """`fleet tick`'s relay restart (#339): lines to print, [] when there is nothing to say. Restarts only an agent
-    started before (relay/agent/side.json), never one held by `fleet relay stop` or stopped with `auth refused`, and
-    backs off: a restart counts as failed when the next tick finds the agent dead again; attempts wait 1m, 2m, 4m ...
-    up to 1h; after 6 failed in a row it gives up with a WARN until `fleet relay start`. Writes nothing without
-    relay.json."""
+    """`fleet tick`'s relay restart: lines to print, [] when there is nothing to say. Restarts only an agent started
+    before (relay/agent/side.json), never one held by `fleet relay stop` or stopped with `auth refused`.
+
+    Dead (#339): backs off. A restart counts as failed when the next tick finds the agent dead again; attempts wait
+    1m, 2m, 4m ... up to 1h; after 6 failed in a row it gives up with a WARN until `fleet relay start`.
+    Alive with old code (#381): one restart per kit update (_stop_old), counted as the first attempt of that back-off.
+    Writes nothing without relay.json."""
     st = os.environ.get("FLEET_STATE") or os.path.expanduser("~/.local/state/fleet")
     if not os.path.isfile(os.path.join(st, "relay.json")):
         return []
     d = agent_dir()
     if not os.path.isfile(os.path.join(d, "side.json")) or os.path.exists(os.path.join(d, HOLD)):
         return []
+    with _change(d, wait=0) as c:
+        return _tick_locked(d, time.time() if now is None else now) if c.ok else []
+
+
+def _tick_locked(d, now):
     rpath = os.path.join(d, RESTARTS)
     r = _row(d)
+    updated = False
     if _alive(r) or _lock_busy(d):
+        if _old_code(d, r):
+            updated, lines = _stop_old(d, r, now)
+            if not updated:
+                return lines
         if os.path.exists(rpath):
             os.unlink(rpath)  # alive again: the failure count starts over
+        if not updated:
+            return []
+    if os.path.exists(os.path.join(d, HOLD)):  # a `fleet relay stop` came while the old agent was ending
         return []
     if _status_of(d) == "auth refused":
         return ["WARN relay agent stopped: the relay refused its token (auth refused); fix the token, then "
                 "run fleet relay start"]
-    now = time.time() if now is None else now
     doc = _read_json(rpath, {}) or {}
     n, at = int(doc.get("n") or 0), float(doc.get("at") or 0)
     if n >= RESTART_GIVE_UP:
@@ -1066,7 +1175,8 @@ def tick_lines(now=None):
             sid, pid = _start(DEFAULT_WAIT, bound, _restart_parent(r))
     except (AgentError, _core().RelayError) as e:
         return ["WARN relay agent restart failed (%d of %d): %s" % (n + 1, RESTART_GIVE_UP, e)]
-    return ["RELAY restarted the relay agent (side %s pid=%s)" % (sid, pid)]
+    why = " on the updated kit code" if updated else ""
+    return ["RELAY restarted the relay agent%s (side %s pid=%s)" % (why, sid, pid)]
 
 
 def cmd_tick(argv):

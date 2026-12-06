@@ -57,6 +57,7 @@ if LIB not in sys.path:
 import fleet_watch_contract as C  # noqa: E402
 import fleet_watch_creds as creds_mod  # noqa: E402
 import fleet_watch_rate as rate  # noqa: E402
+from fleet_kit_code import kit_fingerprint  # noqa: E402  (issue #315)
 import fleet_auto  # noqa: E402  (issue #142: the WATCH/LEARN automation switch)
 import fleet_watch_active  # noqa: E402  (issue #149: repos from the developer's activity)
 import fleet_watch_repos  # noqa: E402  (issue #166: suggested vs accepted repos)
@@ -1407,32 +1408,6 @@ def reload_if_changed(eng, path, seen):
 
 KIT = os.path.dirname(LIB)
 CARRY_ENV = "FLEET_WATCH_CARRY"
-
-
-def kit_fingerprint(kit=None):
-    """Issue #315: '<version> <hash>' of the kit code a `fleet watch run` loop would load: VERSION plus every .py
-    under lib/, source plugins included (relative paths and bytes). A release, a pull or an edit of any of them
-    changes it."""
-    kit = kit or KIT
-    h = hashlib.sha256()
-    try:
-        with open(os.path.join(kit, "VERSION"), "rb") as f:
-            version = f.read().decode("utf-8", "replace").strip() or "?"
-    except OSError:
-        version = "?"
-    h.update(version.encode() + b"\0")
-    lib = os.path.join(kit, "lib")
-    names = []
-    for d, dirs, files in os.walk(lib):
-        dirs[:] = [x for x in dirs if x != "__pycache__" and not x.startswith(".")]
-        names += [os.path.relpath(os.path.join(d, n), lib) for n in files if n.endswith(".py")]
-    for name in sorted(names):
-        try:
-            with open(os.path.join(lib, name), "rb") as f:
-                h.update(name.encode() + b"\0" + f.read() + b"\0")
-        except OSError:
-            h.update(name.encode() + b"\0missing\0")
-    return "v%s %s" % (version, h.hexdigest()[:12])
 
 
 def code_check(config):
