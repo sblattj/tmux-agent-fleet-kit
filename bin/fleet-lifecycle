@@ -1515,7 +1515,12 @@ def collect_codex(sid):
 def collect_opencode(e):
     data = None
     port, sid = e.get("port"), e.get("session_id")
-    if port:
+    v2 = opencode_v2(e)
+    if v2:
+        data = v2.messages(e)
+        if data is None:
+            return None
+    elif port:
         try:
             data = http_json("http://127.0.0.1:%s/session/%s/message" % (port, sid), 5)
         except Exception:
@@ -1642,6 +1647,9 @@ def cmd_handoff(args):
 
 
 def opencode_messages(e):
+    v2 = opencode_v2(e)
+    if v2:
+        return v2.messages(e)
     port, sid = e.get("port"), e.get("session_id")
     if port:
         try:
@@ -1962,8 +1970,13 @@ cmd_park() {
     [ "$before" -ge 0 ] 2>/dev/null || die "can't read the transcript of $name to confirm a compact; not parked (fleet park $name --no-compact parks without it)"
     # never splice /compact into text someone is typing (Q158): the mesh's guarded typer types only into an empty,
     # quiet prompt, under the per-pane wake lock, and sends Enter only once the box reads exactly /compact
-    res=$(python3 "$HERE/../lib/fleet_mesh.py" type "$pane" /compact "$cli" 2>&1) \
-      || die "can't type /compact into $name (${res:-no detail}); not parked, try again once its input box is clear (fleet park $name --no-compact parks without the compact)"
+    if [ "$cli" = opencode ] && [ "$(roster_get "$name" opencodeApi)" = v2 ]; then # issue #389: v2 has a route for it, so nothing is typed
+      res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_opencode.py" compact "$name" "$(roster_get "$name" port)" "$(roster_get "$name" session_id)" 2>&1) \
+        || die "can't ask OpenCode to compact $name (${res:-no detail}); not parked (fleet park $name --no-compact parks without the compact)"
+    else
+      res=$(python3 "$HERE/../lib/fleet_mesh.py" type "$pane" /compact "$cli" 2>&1) \
+        || die "can't type /compact into $name (${res:-no detail}); not parked, try again once its input box is clear (fleet park $name --no-compact parks without the compact)"
+    fi
     flog "$name compact requested (finished compactions before: $before)"
     poll 'after=$(pyh compactcount "$name"); [ "$after" -gt "$before" ] 2>/dev/null' "$COMPACT_WAIT" "$COMPACT_POLL" \
       || die "compact of $name not confirmed in its transcript after ${COMPACT_WAIT}s; not parked (fleet park $name --no-compact parks without it)"
