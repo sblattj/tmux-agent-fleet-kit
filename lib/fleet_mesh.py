@@ -467,6 +467,11 @@ _SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESC = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z]|.)")
 
 
+# Claude Code (2.1.337) can draw its own block cursor on a placeholder's first letter: reverse video right after the
+# prompt glyph, then faint text. Typed text with the cursor moved to its start is followed by plain or coloured text.
+_CURSOR_ON_HINT = re.compile("^((?:\x1b\\[[0-9;]*m|\\s)*\u276f\\s)\x1b\\[7m(\\S\x1b\\[0;2m\\S)")
+
+
 def _env_float(name, default):
     try:
         return float(os.environ.get(name, default))
@@ -503,6 +508,7 @@ def _apply_sgr(params, faint, colored):
 def screen_cells(line):
     """One `capture-pane -e` row as [(char, dim, width)]; dim = faint or coloured (placeholder, not typed text)."""
     cells, faint, colored, i = [], False, False, 0
+    line = _CURSOR_ON_HINT.sub("\\1\x1b[2m\\2", line)
     while i < len(line):
         if line[i] == "\x1b":
             m = _SGR.match(line, i)

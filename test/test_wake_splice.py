@@ -401,6 +401,20 @@ class InputStateTest(unittest.TestCase):
         boxed = "\u2502 Install this LSP plugin?          \u2502\n\u2502 \u276f 1. Yes \u2502\n"
         self.assertIn("lspRecommendationDisabled", mesh.input_state(boxed, 4, 1)[1])
 
+    def test_claudes_block_cursor_on_a_placeholder_is_no_typed_text(self):
+        # captured from Claude Code 2.1.337 after a refused turn (2026-12-06, issue #374): its own cursor sits on the
+        # placeholder's first letter (reverse video), the rest is faint
+        rule = "\n\x1b[38;5;244m" + "\u2500" * 40 + "\n"
+        for row in ("\x1b[39m\u276f\xa0\x1b[7mO\x1b[0;2mnce fixed, resend your message\x1b[0m",
+                    "\x1b[39m\u276f\xa0\x1b[7mO\x1b[0;2mnce\x1b[0m \x1b[2mfixed,\x1b[0m \x1b[2mresend\x1b[0m"):
+            self.assertEqual(mesh.input_state(row + rule, 2, 0), ("empty", "empty prompt"))
+            self.assertEqual(mesh.input_text(row + rule, 0), "")
+        # controls: typed text with the cursor moved back to its start
+        for row in ("\u276f\xa0\x1b[7mO\x1b[0mnce fixed", "\u276f\xa0\x1b[7mO\x1b[0m", "\u276f\xa0\x1b[7mO\x1b[0m \x1b[2mhint\x1b[0m",
+                    "\u276f\xa0\x1b[7m/\x1b[0;38;5;153mcompact\x1b[39m", "\u276f\xa0\x1b[7mO\x1b[0;2mnce\x1b[0m typed"):
+            self.assertEqual(mesh.input_state(row + rule, 2, 0)[0], "busy", repr(row))
+        self.assertEqual(mesh.input_state("\u276f\xa0g\x1b[7mi\x1b[0;2mt status\x1b[0m" + rule, 3, 0)[0], "busy")
+
     def test_claude_colours_a_typed_slash_command(self):
         # captured from a live Claude Code 2.1.330 lane after `/mcp` was typed (2026-11-23): the command is colour 153
         screen = "\u276f\xa0\x1b[38;5;153m/mcp\x1b[39m\n\x1b[38;5;244m" + "\u2500" * 40 + "\n"

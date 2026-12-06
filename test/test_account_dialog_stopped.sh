@@ -11,6 +11,8 @@
 #   (G) the message changes nothing: no second one, one ask to AUTH; a session refused again and again ends at AUTH too
 #   (H) DECIDE: no typed message, its StopFailure hook starts the turn, then Continue
 #   (I) the line on screen or in the transcript as quoted text: no message
+#   (J) the login went back while the dialog was open: it still names the other account; the vault check goes by the
+#       accounts' ids, so answer still works, and an account outside the vault is still refused
 # Private tmux server, HOME, FLEET_STATE and macsub vault. Stub claude (stubs/claude-account). Every wait is bounded.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -135,6 +137,18 @@ Q="This session belongs to another account, so nothing was sent. Send a message 
 jq -nc --arg q "$Q stored_login_refused" '{type:"user",uuid:"q1",message:{role:"user",content:$q}}, {type:"assistant",uuid:"q2",message:{role:"assistant",model:"m",content:[{type:"text",text:$q}]}}' >> "$FLEET_CLAUDE_HOME/projects/slug/$(sid acds-quote).jsonl"
 sleep 3
 t "I: quoted text is not the state" bash -c '"$1" account-dialog check acds-quote | grep -qx "dialog none" && ! grep -q "account-dialog acds-quote" "$2"' _ "$FLEET" "$L"
+# --- (J)
+setting off; login a; lane acds-back >/dev/null; lane acds-backx >/dev/null
+login b; dialog acds-back $ALL; dialog acds-backx $ALL
+t "J: the dialog is open under the other login" until_ok 60 at_dialog acds-back
+t "J: and on the second lane" until_ok 60 at_dialog acds-backx
+login a; s0=$(sid acds-back); out=$("$FLEET" account-dialog check acds-back 2>&1)
+t "J: check allows it after the swap back" has "$out" "answer would press keys now" || echo "$out"
+out=$("$FLEET" account-dialog answer acds-back --mode continue 2>&1)
+t "J: answer continues it, same session" test "$(picks acds-back)|$(sid acds-back)" = "open-continue CONTINUED |$s0" || echo "$out"
+login x; out=$("$FLEET" account-dialog answer acds-backx --mode continue 2>&1)
+t "J: signed in to an account outside the vault: no key" test -z "$(picks acds-backx)" || echo "$out"
+
 t "never Copy" not grep -lx COPIED "$ACCT_STUB"/*.picks
 
 echo "fails=$FAILS"

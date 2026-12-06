@@ -175,7 +175,7 @@ def refused(words):
     stop()
     while True:
         sys.stdout.write("\033[2J\033[H∷ %s\n%s\n❯ %s\033[s%s\n%s\n  ⏵⏵ bypass permissions on\033[u" % (
-            LINE, rule, box, "" if box else "\033[2mOnce fixed, resend your message\033[0m", rule))
+            LINE, rule, box, "" if box else "\033[7mO\033[0;2mnce fixed, resend your message\033[0m", rule))
         sys.stdout.flush()
         how, text = "", ""
         while not how:
