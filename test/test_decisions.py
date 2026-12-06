@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -33,10 +34,20 @@ def _load(name, path):
 
 
 mesh = _load("fleet_mesh", MESH)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fake_panes import LIST_PANES  # noqa: E402
 
 # A fake binary: records argv (one arg per line, then --END--); exits 1 while "<self>.fail" exists.
 FAKE = ("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$0.argv\"\n"
         "printf -- '--END--\\n' >> \"$0.argv\"\n[ -e \"$0.fail\" ] && { echo stub-fail >&2; exit 1; }\nexit 0\n")
+# the fake tmux also lists each live row's pane as that lane's own (issue #388)
+FAKE_TMUX = FAKE.replace("exit 0\n", 'case "$3" in\n  list-panes)' + LIST_PANES + "\nesac\nexit 0\n")
+# a fake fleet whose reopen marks the row live, as the real one does
+FAKE_REOPEN = FAKE.replace("exit 0\n", """if [ "$1" = reopen ]; then
+  jq --arg n "$2" '.[$n].status = "live"' "$FLEET_STATE/roster.json" > "$0.tmp" && cat "$0.tmp" > "$FLEET_STATE/roster.json"
+fi
+exit 0
+""")
 
 Q1 = "Retry the flaky migration test once, or quarantine it?"
 Q2 = "Ship the docs fix alone or bundle it with the next release?"
@@ -59,7 +70,7 @@ class Base(unittest.TestCase):
         for b in ("tmux", "codex", "fleet", "notify"):
             p = os.path.join(self.bin, b)
             with open(p, "w") as f:
-                f.write(FAKE)
+                f.write(FAKE_TMUX if b == "tmux" else FAKE)
             os.chmod(p, 0o755)
         self.goal = os.path.join(self.state, "desk.goal.json")
         self.env = {"FLEET_STATE": self.state, "FLEET_DESK_GOAL": self.goal, "FLEET_TMUX_SOCKET": "dectest-none",
@@ -364,6 +375,8 @@ class TestPick(Base):
         del self.roster["lane-a"]
         self.roster["lane-c"]["status"] = "parked"
         self.write_roster()
+        with open(os.path.join(self.bin, "fleet"), "w") as f:
+            f.write(FAKE_REOPEN)
         self.fleet("pick", "Q2", "b")
         c = {c["id"]: c for c in self.state_json()["called"]}["Q2"]
         self.assertIn("queued", c["delivery"]["lane-a"])

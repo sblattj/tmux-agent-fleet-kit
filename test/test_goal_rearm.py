@@ -15,6 +15,9 @@ import threading
 import time
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fake_panes import LIST_PANES  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
 GOAL = os.path.join(ROOT, "bin", "fleet-goal")
@@ -100,8 +103,9 @@ case "$3" in
       [ -s "$0.typed" ] || rm -f "$0.typed"
     elif [ "$6" = "C-k" ] || [ "$6" = "D" ] || [ "$6" = "C-c" ]; then rm -f "$0.typed" "$0.lag"
     fi ;;
+  list-panes)@LIST_PANES@
 esac
-"""
+""".replace("@LIST_PANES@", LIST_PANES)
 
 def calls(path):
     try:

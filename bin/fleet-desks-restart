@@ -63,7 +63,8 @@ die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
 . "$ROOT/lib/fleet_tmux_pane.sh"  # tm_new_pane: bounded retry of a pane tmux fails to fork (#190)
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
-pane_alive() { [ -n "${1:-}" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$1 0"; }
+. "$ROOT/lib/fleet_pane_owner.sh"  # issue #388: lane_alive, never a pane id alone
+pane_alive() { [ -n "${1:-}" ] && lane_alive "$desk" "$1" --no-dead; }  # pane -> 0 when it is live and DESK's own
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 run_mode=0
@@ -291,6 +292,7 @@ runner() {
     env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || { log "FAIL could not stop $desk"; tell "desk restart of $desk FAILED: stop failed. Log: $LOG"; return 1; }
   else
     log "$desk has no live pane: starting it"
+    pane=none  # issue #388: a gone pane's id can come back as the new pane's, so it proves nothing below
     held=$(foreign_holders "")
     [ -z "$held" ] || log "WARN the name $desk is held: $(printf '%s' "$held" | tr '\t\n' ' ;'); the relaunch will likely fail"
     if ! lh=$(layout_lock "$dl"); then

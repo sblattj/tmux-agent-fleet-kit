@@ -156,20 +156,15 @@ def roster():
     return load_json(os.path.join(STATE, "roster.json"), {})
 
 
-def live_panes():
-    sock = os.environ.get("FLEET_TMUX_SOCKET") or ""
-    cmd = ["tmux"] + (["-L", sock] if sock else []) + ["list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"]
-    try:
-        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True).stdout
-    except OSError:
-        return set()
-    return set(ln.split()[0] for ln in out.splitlines() if ln.endswith(" 0"))
-
-
-def gone_lanes(names, r=None, panes=None):
-    """name -> why, for lanes that are parked, done, archived, stopped (pane dead) or not in the roster at all."""
+def gone_lanes(names, r=None):
+    """name -> why, for lanes that are parked, done, archived, stopped (pane dead, or another lane's now: issue #388)
+    or not in the roster at all. A pane tmux can't answer for is not called gone."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_pane_owner as po
     r = roster() if r is None else r
-    panes = live_panes() if panes is None else panes
+    snap = po.snapshot()
     out = {}
     for n in names:
         e = r.get(n)
@@ -177,7 +172,7 @@ def gone_lanes(names, r=None, panes=None):
             out[n] = "not in the roster"
         elif e.get("status") in GONE_STATUS:
             out[n] = e["status"]
-        elif not e.get("pane") or e.get("pane") not in panes:
+        elif po.state(n, e.get("pane"), snap, state_path=STATE, no_dead=True) not in po.ALIVE:
             out[n] = "stopped (pane %s dead)" % (e.get("pane") or "-")
     return out
 

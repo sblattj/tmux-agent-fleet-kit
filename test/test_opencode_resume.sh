@@ -50,7 +50,8 @@ sid() { jq -r --arg n "$1" '.[$n].session_id // ""' "$R"; }
 
 # ---- (1) control: a NEW opencode lane records the session it created, not the newest in its dir (issue #104;
 # ses_NEWEST belongs to OTHER, a live lane; test_opencode_fresh.sh covers the fresh path in full)
-jq -n --arg p "$(tm display-message -p -t "=$FLEET_TMUX_SESSION:home" '#{pane_id}')" \
+. "$(dirname "$0")/lane_pane.sh"
+jq -n --arg p "$(tm new-window -d -P -F '#{pane_id}' -t "=$FLEET_TMUX_SESSION:" -n OTHER "$(lane_cmd "$FLEET_STATE" OTHER)")" \
   '{OTHER: {name:"OTHER", cli:"opencode", mode:"prompt", pane:$p, session_id:"ses_NEWEST"}}' > "$R"
 printf 'work on it\n' > "$T/prompt.txt"
 out=$("$FLEET" launch --cli opencode --dir "$W" NEWL prompt "$T/prompt.txt" 2>&1); rc=$?

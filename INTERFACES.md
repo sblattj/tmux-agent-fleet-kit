@@ -140,6 +140,12 @@ forces the mechanism (every writer of one fleet must use the same one); `FLEET_R
 wait, after which the writer FAILs `could not lock ...` and writes nothing. `FLEET_ROSTER_LOCK_NOPID_SECS` (whole
 seconds, default 5) sets the pid-less grace, for tests. Readers take no lock.
 
+A row's `pane` is a tmux pane id, and those start over when the tmux server does, so an old row can name a pane that is
+now another lane's (issue #388). Never trust the id alone: ask `lib/fleet_pane_owner.py` (`state`, `snapshot`; in bash
+`lane_alive`, `lane_owns_pane` from `lib/fleet_pane_owner.sh`). It compares the pane's `#{pane_start_command}` with the
+lane's launch script, `bash <state>/launch/<NAME>.sh`, and says `own`, `other`, `gone` or `unknown`. Reads count `own`
+and `unknown` as alive; closing a pane or typing into it needs `own`. So a launcher must keep starting panes that way.
+
 ## bin/fleet
 
 ```

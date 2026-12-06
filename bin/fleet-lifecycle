@@ -124,12 +124,7 @@ tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
 flog() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" >> "$STATE/log/fleet.log"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
 
-pane_alive() {
-  local out
-  [ -n "${1:-}" ] || return 1
-  out=$(tm list-panes -a -F '#{pane_id}' 2>/dev/null || true)
-  printf '%s\n' "$out" | grep -qx -- "$1"
-}
+. "$HERE/../lib/fleet_pane_owner.sh"  # issue #388: lane_alive / lane_owns_pane, never a pane id alone
 
 roster_get() {
   [ -s "$ROSTER" ] || return 0
@@ -543,16 +538,24 @@ def goal_state(e):
     return state, since
 
 
+def pane_owner():
+    """lib/fleet_pane_owner (issue #388): whether a recorded pane is still its lane's. Never a pane id alone."""
+    lib = os.environ.get("FLEET_KIT_LIB") or ""
+    if lib and lib not in sys.path:
+        sys.path.insert(0, lib)
+    import fleet_pane_owner
+    return fleet_pane_owner
+
+
 def pane_activity():
-    """pane id -> window_activity, which every pane of the window shares (issue #401; #{pane_activity} prints empty).
-    Its keys say which panes live; its times are only the fallback of own_activity()."""
-    rc, out = tm("list-panes", "-a", "-F", "#{pane_id} #{window_activity}")
-    d = {}
-    for ln in out.splitlines():
-        p = ln.split()
-        if len(p) == 2:
-            d[p[0]] = int(p[1]) if p[1].isdigit() else 0
-    return d
+    """pane id -> its row (lib/fleet_pane_owner), None when tmux can't be listed. `.activity` is window_activity, which
+    every pane of the window shares (issue #401; #{pane_activity} prints empty): only the fallback of own_activity()."""
+    return pane_owner().snapshot()
+
+
+def pane_is_live(name, e, act, no_dead=False):
+    po = pane_owner()
+    return po.state(name, e.get("pane") or "", act, STATE, no_dead) in po.ALIVE
 
 
 def pid_alive(pid):
@@ -940,7 +943,7 @@ def acp_alive(name):
 
 def facts(name, e, act):
     pane = e.get("pane") or ""
-    alive = acp_alive(name) if e.get("transport") == "acp" else pane in act
+    alive = acp_alive(name) if e.get("transport") == "acp" else pane_is_live(name, e, act)
     status = e.get("status") or "live"
     role = e.get("role") or "worker"
     gs, since = goal_state(e)
@@ -954,7 +957,7 @@ def facts(name, e, act):
         if turn is True:
             last = max(last, NOW)
         elif turn is None:                      # can't tell from its records: the window's time, which errs to active
-            last = max(last, act.get(pane, 0))
+            last = max(last, act[pane].activity if pane in (act or {}) else 0)
     un, young = inbox(name)
     # issue #390: workers only. A desk's standing Monitor is status shell too, and a desk is parked with it on purpose
     shell = bool(alive and role == "worker" and e.get("cli") == "claude" and claude_bg_shell(e.get("session_id")))
@@ -1073,8 +1076,7 @@ def desks_line(r):
     """'WARN desks down: ...' when window deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN, INBOX under LEARN once opted in, issue #345) or deskC (LISTEN over BROWSE |
     OUTBOX, issue #208) has a dead or missing desk pane
     (issue #9: lanes report to ROUTE and ask DECIDE, so a fleet without them runs unanswered), else ''."""
-    rc, out = tm("list-panes", "-a", "-F", "#{pane_id} #{pane_dead}")
-    live = set(ln.split()[0] for ln in (out.splitlines() if rc == 0 else []) if ln.endswith(" 0"))
+    act = pane_activity()
     bad = []
     fdesks = roles_file_desks()
     for win, desks in (("deskA", ("ROUTE", "DECIDE", "AUTH")), ("deskB", ("WATCH", "LEARN", "INBOX")),
@@ -1090,7 +1092,7 @@ def desks_line(r):
             pane = (e or {}).get("pane") or ""
             if not pane or (e or {}).get("status") in ("parked", "done"):
                 why.append("%s missing" % d)
-            elif pane not in live:
+            elif not pane_is_live(d, e, act, no_dead=True):
                 why.append("%s dead" % d)
         if why:
             bad.append("%s (%s)" % (win, ", ".join(why)))
@@ -1314,7 +1316,7 @@ def cmd_scan(args):
         last = max(f["lastActive"], to_epoch(r[f["name"]].get("parkedAt")))
         if last and NOW - last > STALE:
             stale.append({"name": f["name"], "status": f["status"], "age": age(last)})
-    live_panes = set(f["pane"] for f in fs if f["status"] == "live" and f["paneAlive"])
+    live_panes = set(f["pane"] for f in fs if f["paneAlive"])  # whatever the row says: the pane is that lane's (#388)
     names = set(r.keys())
     orphans = []
     rc, out = tm("list-panes", "-s", "-t", "=" + SESSION + ":", "-F", "#{window_id}\t#{window_name}\t#{pane_id}")
@@ -1795,8 +1797,7 @@ def last_exit_lines():
 def cmd_restoreplan(args):
     """One JSON object per roster row: what fleet restore does with it (action) and why (reason)."""
     r = load_roster()
-    rc, out = tm("list-panes", "-a", "-F", "#{pane_id} #{pane_dead}")
-    act = {l.split()[0] for l in out.splitlines() if l.split()[1:] == ["0"]}  # remain-on-exit keeps dead panes listed
+    act = pane_activity()
     ends = last_exit_lines()
     fdesks = roles_file_desks()
     for name in sorted(r):
@@ -1804,9 +1805,9 @@ def cmd_restoreplan(args):
         pane = e.get("pane") or ""
         role = e.get("role") or "worker"
         status = e.get("status") or "live"
-        alive = acp_alive(name) if e.get("transport") == "acp" else pane in act  # issue #291
-        # a pane id alone can lie (a restarted tmux server hands out %0, %1 ... again), but parking or relaunching
-        # over a live pane would kill it, so a live pane whose recorded CLI pid is gone is only reported
+        alive = acp_alive(name) if e.get("transport") == "acp" else pane_is_live(name, e, act, no_dead=True)  # issue #291
+        # issue #388: a pane another lane holds now is not live here. The lane's own pane whose recorded CLI pid is gone
+        # is only reported: parking or relaunching over it would kill it
         suspect = alive and bool(e.get("pid")) and not pid_alive(e.get("pid"))
         gs, _ = goal_state(e)
         pend = bool(e.get("restorePending"))
@@ -1923,9 +1924,13 @@ cmd_park() {
     fi
   fi
   pane=$(roster_get "$name" pane); cli=$(roster_get "$name" cli); pid=$(roster_get "$name" pid)
+  # issue #388: a recorded pane that is another lane's now reads as gone, so only the row is parked; when that can't be
+  # told, refuse before the first side effect
+  [ "$(lane_pane_state "$name" "$pane")" != unknown ] \
+    || die "can't tell whether pane $pane is still $name's, so nothing was closed; not parked, look at it with tmux, then retry"
   # issue #125: a lane is only stopped if it can be reopened. Check the CLI binary resolves first, so a shell without
   # it (no PATH entry, no FLEET_<CLI>_BIN) fails here with nothing changed, never after the lane is down
-  if pane_alive "$pane" && [ -n "$cli" ] && ! fleet_cli_bin "$cli" >/dev/null; then
+  if lane_alive "$name" "$pane" && [ -n "$cli" ] && ! fleet_cli_bin "$cli" >/dev/null; then
     die "$cli binary not found: $(fleet_cli_binvar "$cli") (set FLEET_$(printf '%s' "$cli" | tr a-z A-Z)_BIN); $name not parked, since fleet reopen could not start it again"
   fi
   # issue #349: a parking signal for the whole park, from before the /compact, so a goal re-arm never types into a lane
@@ -1933,7 +1938,7 @@ cmd_park() {
   mkdir -p "$STATE/parking" && roster_write_owner "$STATE/parking/$name" || true
   facts=$(pyh facts "$name")
   gs=$(printf '%s' "$facts" | jq -r .goalState); last=$(printf '%s' "$facts" | jq -r .lastActive)
-  if pane_alive "$pane" && [ "$compact" = 1 ]; then
+  if lane_owns_pane "$name" "$pane" && [ "$compact" = 1 ]; then
     # compact before parking, so a reopen resumes the compacted context; never park on an unconfirmed compact
     # issue #359: Claude's 'Copy to <account> and continue' moves the live process to a new session id. A /compact
     # would land there while the roster's old transcript never shows it, so park would wait out COMPACT_WAIT silently
@@ -1963,19 +1968,21 @@ cmd_park() {
       [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || { sleep "${FLEET_ACP_STOP_WAIT:-5}"; kill "$pid" 2>/dev/null || true; }
     fi
   fi
-  if pane_alive "$pane"; then
+  if lane_owns_pane "$name" "$pane"; then
     panepid=$(tm display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)
     if [ -n "$pid" ] && [ "$pid" != "$panepid" ]; then clipid=$pid; fi
     tm send-keys -t "$pane" C-c 2>/dev/null || true
     sleep "$PARK_CC_GAP"
     tm send-keys -t "$pane" C-c 2>/dev/null || true
-    poll '! pane_alive "$pane" || { [ -n "$clipid" ] && ! kill -0 "$clipid" 2>/dev/null; }' "$PARK_WAIT" || true
+    poll '! lane_alive "$name" "$pane" || { [ -n "$clipid" ] && ! kill -0 "$clipid" 2>/dev/null; }' "$PARK_WAIT" || true
     if [ -n "$clipid" ] && kill -0 "$clipid" 2>/dev/null; then
       args=$(ps -p "$clipid" -o args= 2>/dev/null || true)
       case $args in *"$cli"*|*"$name"*|*launch/*) kill "$clipid" 2>/dev/null || true; sleep 1 ;; esac
     fi
-    if pane_alive "$pane"; then tm kill-pane -t "$pane" 2>/dev/null || true; fi
-    pane_alive "$pane" && die "could not close pane $pane of $name"
+    if lane_owns_pane "$name" "$pane"; then tm kill-pane -t "$pane" 2>/dev/null || true; fi
+    lane_alive "$name" "$pane" && die "could not close pane $pane of $name"
+  elif lane_alive "$name" "$pane"; then
+    die "can't tell whether pane $pane is still $name's, so it was not closed; not parked"
   fi
   res=$(resume_cmd "$name")
   # issue #147: a standing desk only gets this far with idle_park set, so it is parked by design; the stamp keeps it so
@@ -2024,9 +2031,10 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
   # lane, issue #147), else the desk's model from roles.toml or the cost mode. A desks up that
   # fails, or exits 0 without a new live pane for NAME (its window partner is down: `no live ROUTE: AUTH not
   # launched`), falls back with a WARN.
-  local name=$1 role=$2 fresh=$3 cli=$4 dir=$5 model=$6 np=$7 fb=$8 old new file rc=0
+  local name=$1 role=$2 fresh=$3 cli=$4 dir=$5 model=$6 np=$7 fb=$8 old new file rc=0 was=0
   case $name:$role in ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox|INBOX:inbox) ;; *) return 1 ;; esac
   old=$(roster_get "$name" pane)
+  ! lane_alive "$name" "$old" || was=1  # issue #388: a gone pane's id can come back as the new pane's
   set -- desks up --only "$name" --reopen "$name" --cli "${cli:-claude}" --dir "$dir"
   if [ "$fresh" = 1 ]; then
     file=$STATE/handoff/$name.md
@@ -2040,7 +2048,7 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
   [ -z "$np" ] || set -- "$@" "$np"
   FLEET_ROLE= "$fb" "$@" || rc=$?  # the reopen guard in cmd_reopen already passed; fleet desks has a role guard
   new=$(roster_get "$name" pane)
-  if [ -n "$new" ] && [ "$new" != "$old" ] && pane_alive "$new"; then
+  if [ -n "$new" ] && { [ "$new" != "$old" ] || [ "$was" = 0 ]; } && lane_alive "$name" "$new"; then
     # it launched: a failure after that (the launch proof) fails the reopen as a failed plain launch would
     [ "$rc" = 0 ] || die "fleet desks up reopened $name in pane $new but exited rc=$rc"
     return 0
@@ -2128,7 +2136,7 @@ cmd_reopen() {
   [ "$natv" = 1 ] || case ${status:-live} in
     parked|done) ;;
     live)
-      pane_alive "$(roster_get "$name" pane)" && die "lane $name is live (its pane is alive), only parked, done or stopped lanes reopen"
+      lane_alive "$name" && die "lane $name is live (its pane is alive), only parked, done or stopped lanes reopen"
       if [ "$(roster_get "$name" transport)" = acp ] && FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name"; then
         die "lane $name is live (its ACP host answers), only parked, done or stopped lanes reopen"
       fi
@@ -2318,7 +2326,7 @@ cmd_forget() {
   need jq
   has_lane "$name" || die "no lane named $name in the roster"
   pane=$(roster_get "$name" pane)
-  if pane_alive "$pane"; then
+  if lane_alive "$name" "$pane"; then
     [ "$force" = 1 ] || die "lane $name is live (pane $pane); fleet stop $name first, or pass --force"
     echo "WARN $name's pane $pane is alive; --force drops the row and leaves the pane running" >&2
   fi

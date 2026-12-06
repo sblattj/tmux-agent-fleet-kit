@@ -385,7 +385,11 @@ class TestTickEndToEnd(unittest.TestCase):
                          "FLEET_NOW": str(int(time.time()) + 7200), "FLEET_TICK_NO_MESH_SCAN": "1",
                          "FLEET_CDP_URL": "http://127.0.0.1:1", "HOME": self.td,
                          "FLEET_ROLES_FILE": os.path.join(self.td, "roles.toml")})
-        subprocess.check_call(["tmux", "-L", self.sock, "new-session", "-d", "-s", "fleet", "sleep 300"])
+        script = os.path.join(self.state, "launch", "WATCH.sh")  # #388: the kit knows a lane's pane by its launch script
+        os.makedirs(os.path.dirname(script))
+        with open(script, "w") as f:
+            f.write("exec sleep 300\n")
+        subprocess.check_call(["tmux", "-L", self.sock, "new-session", "-d", "-s", "fleet", "bash '%s'" % script])
         self.addCleanup(kill_own_tmux, self.sock)  # #305: a surviving server raises, so the test errors instead of leaking
         pane = subprocess.check_output(["tmux", "-L", self.sock, "list-panes", "-a", "-F", "#{pane_id}"]).decode().split()[0]
         roster = {"WATCH": {"name": "WATCH", "cli": "claude", "role": "watch", "pane": pane, "status": "live",

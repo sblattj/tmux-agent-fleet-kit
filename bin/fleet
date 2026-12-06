@@ -270,12 +270,7 @@ role_guard() { # verb : only an unset FLEET_ROLE (the human) or ROUTE may do lan
 }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
 
-pane_alive() {
-  local out
-  [ -n "${1:-}" ] || return 1
-  out=$(tm list-panes -a -F '#{pane_id}' 2>/dev/null || true)
-  printf '%s\n' "$out" | grep -qx -- "$1"
-}
+. "$ROOT/lib/fleet_pane_owner.sh"  # issue #388: lane_alive / lane_owns_pane, never a pane id alone
 
 roster_get() { # name field -> value or empty
   [ -s "$ROSTER" ] || return 0
@@ -416,13 +411,13 @@ desk_off() { # desk -> 0 when `fleet desks off` turned it off (issue #268, $FLEE
 
 desks_ok() { # 0 when ROUTE and DECIDE each have a live pane or are off on purpose (issue #279: off is not missing)
   local d
-  for d in ROUTE DECIDE; do pane_alive "$(roster_get "$d" pane)" || desk_off "$d" || return 1; done
+  for d in ROUTE DECIDE; do lane_alive "$d" || desk_off "$d" || return 1; done
 }
 
 desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has no live pane and is not off, or FAIL
   local d=$1 np=$2 dr=$3 a k
   for k in ROUTE DECIDE; do  # issue #279: an off desk is down on purpose; say so, and never run desks up for it
-    if desk_off "$k" && ! pane_alive "$(roster_get "$k" pane)"; then
+    if desk_off "$k" && ! lane_alive "$k"; then
       echo "WARN $k is off (fleet desks off): the launch goes ahead and messages to $k queue in its inbox until fleet desks on $k" >&2
     fi
   done
@@ -969,7 +964,7 @@ cmd_launch() {
   if [ "$dry" = 0 ]; then
     local oldpane
     oldpane=$(roster_get "$name" pane)
-    if pane_alive "$oldpane"; then die "a lane named $name is already live (pane $oldpane); fleet stop $name first, or pick another name"; fi
+    if lane_alive "$name" "$oldpane"; then die "a lane named $name is already live (pane $oldpane); fleet stop $name first, or pick another name"; fi
     if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$name"; then die "a lane named $name is already live (ACP host, $STATE/acp/$name.sock); fleet stop $name first, or pick another name"; fi
     if [ "$cli" = claude ] && [ "$noproof" = 0 ]; then
       local lp
@@ -1265,7 +1260,7 @@ EOF
   if [ -n "$split" ]; then
     splitpane=$(roster_get "$split" pane)
     if [ "$dry" = 0 ]; then
-      pane_alive "$splitpane" || die "--split ${splitdir:-right} --of $split: no live pane for $split in the roster"
+      lane_owns_pane "$split" "$splitpane" || die "--split ${splitdir:-right} --of $split: no live pane for $split in the roster"
     fi
     tmcmd="$tmprefix split-window -d $splitflags -P -F '#{pane_id}' -t ${splitpane:-<pane of $split>} -c $q_dir bash $q_sh"
   else
@@ -1565,20 +1560,20 @@ proof_codex() { # name pane dir mode marker
 }
 
 live_sid_holders() { # self sid -> names (one per line) of OTHER roster rows holding sid whose pane is live
-  local panes
+  local lanes
   [ -s "$ROSTER" ] && [ -n "$2" ] || return 0
-  panes=$(tm list-panes -a -F '#{pane_id}' 2>/dev/null || true)
-  jq -r --arg me "$1" --arg s "$2" --arg p "$panes" '($p|split("\n")|map(select(.!=""))) as $live
-    | to_entries[] | select(.key!=$me and (.value.session_id // "")==$s and ((.value.pane // "") as $q | $live | any(.==$q))) | .key' \
+  lanes=$(lanes_alive)
+  jq -r --arg me "$1" --arg s "$2" --arg p "$lanes" '($p|split("\n")|map(select(.!=""))) as $live
+    | to_entries[] | select(.key!=$me and (.value.session_id // "")==$s and (.key as $q | $live | any(.==$q))) | .key' \
     "$ROSTER" 2>/dev/null || true
 }
 
 live_held_sids() { # self -> JSON array of the session ids OTHER roster rows with a live pane hold
-  local panes
+  local lanes
   [ -s "$ROSTER" ] || { printf '[]\n'; return 0; }
-  panes=$(tm list-panes -a -F '#{pane_id}' 2>/dev/null || true)
-  jq -c --arg me "$1" --arg p "$panes" '($p|split("\n")|map(select(.!=""))) as $live
-    | [to_entries[] | select(.key!=$me and (.value.session_id // "")!="" and ((.value.pane // "") as $q | $live | any(.==$q))) | .value.session_id]' \
+  lanes=$(lanes_alive)
+  jq -c --arg me "$1" --arg p "$lanes" '($p|split("\n")|map(select(.!=""))) as $live
+    | [to_entries[] | select(.key!=$me and (.value.session_id // "")!="" and (.key as $q | $live | any(.==$q))) | .value.session_id]' \
     "$ROSTER" 2>/dev/null || printf '[]\n'
 }
 
@@ -1852,8 +1847,9 @@ proof_agy() { # name pane mode resume-sid log
 # ---------------------------------------------------------------- other commands
 cmd_ls() {
   [ -s "$ROSTER" ] || { echo "(no lanes)"; cost_ls_line; return 0; }
-  local names n pane alive meshes mesh sides itags itag
+  local names n pane alive meshes mesh sides itags itag lanes
   names=$(jq -r 'keys[]' "$ROSTER")
+  lanes=$(lanes_alive)  # one tmux call: the lanes whose recorded pane is still theirs
   # issue #152: items=N bundle="<reason>" (or BUNDLED-NO-REASON) for a lane whose goal names 2+ issue/PR refs
   itags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_items.py" ls 2>/dev/null || true)
   # mesh=yes: the lane has the fleet MCP (peer_inbox); no: it reads $FLEET_STATE/inbox/<name>.jsonl by hand
@@ -1865,7 +1861,7 @@ cmd_ls() {
     if [ "$(roster_get "$n" transport)" = acp ]; then  # issue #291: no pane; alive means its host answers
       pane=acp
       if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$n"; then alive=alive; else alive=dead; fi
-    elif pane_alive "$pane"; then alive=alive; else alive=dead; fi
+    elif printf '%s\n' "$lanes" | grep -qxF -- "$n"; then alive=alive; else alive=dead; fi
     mesh=$(printf '%s\n' "$meshes" | awk -v n="$n" '$1 == n {print $2; exit}')
     itag=$(printf '%s\n' "$itags" | awk -F '\t' -v n="$n" '$1 == n {print $2; exit}')
     printf '%s cli=%s mode=%s pane=%s %s mesh=%s session=%s%s\n' "$n" "$(roster_get "$n" cli)" "$(roster_get "$n" mode)" \
@@ -1943,6 +1939,7 @@ reap_procs() { # "pid<TAB>args" lines -> waits FLEET_STOP_WAIT (5 s), then TERM,
 stop_lane_pane() { # name pane -> kill the pane, then end the pids it held that outlived it (still the same command
   # line); prints those leftover pids. cmd_stop's teardown, also used by a launch that leaves a half-started lane (#326)
   local panepid procs
+  lane_owns_pane "$1" "$2" || return 1  # issue #388: the last check before the kill
   panepid=$(tm display-message -p -t "$2" '#{pane_pid}' 2>/dev/null || true)
   procs=$(stop_procs "$panepid" "$(roster_get "$1" pid)")
   tm kill-pane -t "$2" || return 1
@@ -1975,7 +1972,12 @@ cmd_stop() {
   if [ "$(roster_get "$name" transport)" = acp ]; then acp_stop "$name" "$keep"; return; fi
   pane=$(roster_get "$name" pane)
   [ -n "$pane" ] || die "no lane named $name in the roster"
-  pane_alive "$pane" || die "lane $name has no live pane ($pane)"
+  case $(lane_pane_state "$name" "$pane") in  # issue #388: before any side effect
+    own) ;;
+    other) die "lane $name has no live pane: $pane now belongs to something else, left alone" ;;
+    unknown) die "can't tell whether pane $pane is still $name's, so nothing was closed; look at it with tmux, then retry" ;;
+    *) die "lane $name has no live pane ($pane)" ;;
+  esac
   # side runs follow the parent (issue #18): killed, or orphan with --keep-sides; never blocks the stop
   python3 "$ROOT/lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
   # A CLI that ignores the pane's SIGHUP (Claude at its workspace-trust dialog did) outlived kill-pane, and the next

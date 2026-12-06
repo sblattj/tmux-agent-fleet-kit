@@ -183,7 +183,11 @@ t "control: that call never touched the fleet ledger" jq -e '.=={}' "$FLEET_STAT
 
 # ---- a parked or stopped lane loses its lease (tick, park, stop), and reap closes agent-origin tabs only
 tmux -L "$FLEET_TMUX_SOCKET" -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -n home -c "$T"
-LIVEP=$(tmux -L "$FLEET_TMUX_SOCKET" display-message -p -t "=$FLEET_TMUX_SESSION:" '#{pane_id}')
+lanepane() { # name -> the id of a new pane started the way the launcher starts lane NAME (issue #388)
+  mkdir -p "$FLEET_STATE/launch"; echo 'exec sleep 300' > "$FLEET_STATE/launch/$1.sh"
+  tmux -L "$FLEET_TMUX_SOCKET" new-window -d -P -F '#{pane_id}' -t "=$FLEET_TMUX_SESSION:" -n "$1" "bash $(printf %q "$FLEET_STATE/launch/$1.sh")"
+}
+LIVEP=$(lanepane live1)
 jq -n --arg p "$LIVEP" '{live1:{cli:"claude",role:"worker",pane:$p},parked1:{cli:"claude",role:"worker",pane:"%nope",status:"parked"},stopped1:{cli:"claude",role:"worker",pane:"%999"}}' > "$FLEET_STATE/roster.json"
 sleep 300 & HOLD=$!; PIDS+=("$HOLD")  # a live lease holder (the parked lane's MCP server outliving it)
 lease TA parked1 "$HOLD" 3
@@ -216,8 +220,7 @@ t "reap never closes the live lane's tab TC or an unknown-origin tab" bash -c '!
 t "after reap the stub lists TB TC TH" jq -e 'map(.id)==["TB","TC","TH"]' "$T/srv/pages.json"
 t "reap: summary line" has "$o" "OK reap: closed 1, kept 2 (0 never in a tab group), 0 left to retry"
 # park and stop release on the spot (fleet stop: kill the pane, then sweep this lane)
-tmux -L "$FLEET_TMUX_SOCKET" new-window -d -t "=$FLEET_TMUX_SESSION:" -n s2 'sleep 300'
-SP=$(tmux -L "$FLEET_TMUX_SOCKET" list-panes -t "=$FLEET_TMUX_SESSION:s2" -F '#{pane_id}')
+SP=$(lanepane stop2)
 jq --arg p "$SP" '.stop2={cli:"claude",role:"worker",pane:$p}' "$FLEET_STATE/roster.json" > "$T/r" && mv "$T/r" "$FLEET_STATE/roster.json"
 "$FLEET" browse claim TC --lane stop2 >/dev/null 2>&1
 o=$("$FLEET" stop stop2 2>&1)

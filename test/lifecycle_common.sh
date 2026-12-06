@@ -22,7 +22,11 @@ reset_state() {
   local w
   for w in $(tm list-windows -t "$FLEET_TMUX_SESSION" -F '#{window_id} #{window_name}' | grep -v ' home$' | cut -d' ' -f1); do tm kill-window -t "$w"; done
 }
-mkwin() { tm new-window -d -P -F '#{pane_id}' -t "$FLEET_TMUX_SESSION:" -n "$1" "${2:-sleep 300}"; }
+mkwin() { # name [cmd]: a window started the way the launcher starts lane NAME (issue #388: that is how the kit knows it)
+  mkdir -p "$FLEET_STATE/launch"
+  printf 'exec sh -c %q\n' "${2:-sleep 300}" > "$FLEET_STATE/launch/$1.sh"
+  tm new-window -d -P -F '#{pane_id}' -t "$FLEET_TMUX_SESSION:" -n "$1" "bash $(printf %q "$FLEET_STATE/launch/$1.sh")"
+}
 addlane() { # name cli role sid pane [extra-json]
   local extra=${6:-'{}'} t2
   t2=$(mktemp "$T/r.XXXXXX")

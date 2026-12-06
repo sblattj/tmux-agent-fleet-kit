@@ -44,7 +44,8 @@ t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; e
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
 has() { printf '%s' "$1" | grep -qF -- "$2"; }
 uid() { printf '00000000-0000-4000-8000-%012d' "$1"; }
-mkwin() { tm new-window -d -P -F '#{pane_id}' -t "$FLEET_TMUX_SESSION:" -n "$1" "${2:-sleep 300}"; }
+. "$(dirname "$0")/lane_pane.sh"
+mkwin() { tm new-window -d -P -F '#{pane_id}' -t "$FLEET_TMUX_SESSION:" -n "$1" "$(lane_cmd "$FLEET_STATE" "$1" "${2:-sleep 300}")"; }
 addlane() { # name cli role sid pane [extra-json]
   local extra=${6:-'{}'} t2
   t2=$(mktemp "$T/r.XXXXXX")

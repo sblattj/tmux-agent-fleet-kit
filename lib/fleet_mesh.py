@@ -400,6 +400,9 @@ def wake(frm, to, text, entry):
         pane = entry.get("pane")
         if not pane:
             return "tmux send-keys", False, "roster entry lacks pane"
+        why = not_own_pane(to, entry)
+        if why and not no_type(entry):  # issue #388: another lane may hold that id now (a no-type row: a notice, below)
+            return "tmux send-keys", False, why
         if cli == "agy":  # look before typing; fail closed when the pane can't be read
             screen = _pane_text(pane)
             if screen is None:
@@ -728,23 +731,39 @@ def input_text(screen, cy, every=False, span=None):
     return text[1:].strip() if text[:1] in PROMPT_GLYPHS else text
 
 
-def pane_gone(pane):
-    """True only when tmux answers list-panes and `pane` is not among them (a lane `fleet stop` killed). Unknown
-    (no pane, tmux fails or lists nothing) is False, so a lane is never reopened on a guess."""
-    if not pane:
-        return False
-    out = _tmux_out("list-panes", "-a", "-F", "#{pane_id}")
-    ids = (out or "").split()
-    return bool(ids) and pane not in ids
+def pane_owner():
+    """lib/fleet_pane_owner.py: does a recorded pane still belong to its lane? (issue #388)"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_pane_owner
+    return fleet_pane_owner
 
 
-def stopped(entry):
-    """issue #131: a live (or status-less) row whose pane tmux no longer lists: fleet stop kills the pane, not the row."""
+def not_own_pane(name, entry):
+    """Issue #388: None when the row's pane is `name`'s own, else why nothing may be typed into it."""
+    po = pane_owner()
+    st = po.entry_state(name, entry)
+    if st == po.OWN:
+        return None
+    return "pane %s %s; not typing into it" % ((entry or {}).get("pane"), {
+        po.OTHER: "belongs to something else now, not to %s" % name, po.GONE: "is gone"}.get(
+            st, "can't be shown to be %s's" % name))
+
+
+def stopped(entry, name=None):
+    """issue #131: a live (or status-less) row whose pane tmux no longer lists (fleet stop kills the pane, not the row)
+    or lists as something else's (issue #388). Unknown (no pane, tmux fails or lists nothing) is False, so a lane is
+    never reopened on a guess."""
     if not entry or entry.get("status") not in (None, "", "live"):
         return False
     if entry.get("transport") == "acp":  # issue #291: no pane; stopped means the host's socket no longer answers
         return bool(entry.get("name")) and not acp_alive(entry["name"])
-    return pane_gone(entry.get("pane"))
+    if not entry.get("pane"):
+        return False
+    po = pane_owner()
+    snap = po.snapshot()
+    return bool(snap) and po.state(name or entry.get("name"), entry["pane"], snap) not in po.ALIVE
 
 
 def _tmux_out(*args):
@@ -1235,6 +1254,8 @@ def settle_box(to, entry=None):
     pane = entry.get("pane")
     if not pane or entry.get("cli") not in ("claude", "kiro", "agy") or no_type(entry) or mesh_stale():
         return True
+    if not_own_pane(to, entry):  # issue #388: the box there is not this lane's
+        return True
     with _PaneLock(pane) as got_lock:
         if not got_lock:
             return False
@@ -1360,7 +1381,7 @@ def notice(to, entry, frm, n, why):
     for c in (_tmux_out("list-clients", "-F", "#{client_name}") or "").splitlines():
         if c:
             _run(_tmux_argv("display-message", "-c", c, "-d", "15000", msg))
-    if pane:
+    if pane and not not_own_pane(to, entry):
         _run(_tmux_argv("set-option", "-p", "-t", pane, "@fleet_unread", "%d from %s" % (n, frm or "?")))
     log("notice %s: %s" % (to, msg))
 
@@ -1374,8 +1395,9 @@ def clear_notice(name):
         os.remove(_noticed_path(name))
     except OSError:
         pass
-    pane = (load_roster().get(name) or {}).get("pane")
-    if pane:
+    entry = load_roster().get(name) or {}
+    pane = entry.get("pane")
+    if pane and not not_own_pane(name, entry):
         _run(_tmux_argv("set-option", "-p", "-u", "-t", pane, "@fleet_unread"))
 
 
@@ -1414,8 +1436,10 @@ def wake_later(to):
                        % entry.get("role"))
                 return "notice"
             if need and entry.get("cli") in ("claude", "kiro", "agy") and entry.get("pane"):
-                ok, why = type_wake(entry["pane"], wake_note(frm or "?", to, entry), entry.get("cli"),
-                                    still=lambda: _wake_needed(to)[0] > 0)
+                ok, why = False, not_own_pane(to, entry)  # issue #388
+                if not why:
+                    ok, why = type_wake(entry["pane"], wake_note(frm or "?", to, entry), entry.get("cli"),
+                                        still=lambda: _wake_needed(to)[0] > 0)
                 if ok:
                     mark_woken(to)
                     if why.startswith("skipped"):
@@ -1645,20 +1669,17 @@ def reopen(to):
 ALREADY_LIVE = "already live"
 
 
-def live_despite_status(to, entry, roster=None):
+def live_despite_status(to, entry):
     """Issue #337: True when a row that says parked or done is in fact a live lane, so a message wakes it instead of
     running a reopen the launcher refuses ("a lane named X is already live"). An ACP row: its host answers. A pane
-    row: tmux lists its pane, no other roster row claims that pane (a stale id can name another lane's pane after a
-    tmux restart), and its recorded pid, if any, is still running. Anything unsure is False: the reopen runs as before."""
+    row: its pane is its own (lib/fleet_pane_owner.py: a stale id can name another lane's pane after a tmux restart),
+    and its recorded pid, if any, is still running. Anything unsure is False: the reopen runs as before."""
     if not isinstance(entry, dict):
         return False
     if entry.get("transport") == "acp":
         return acp_alive(to)
     pane = entry.get("pane")
-    if not pane or pane not in (_tmux_out("list-panes", "-a", "-F", "#{pane_id}") or "").split():
-        return False
-    roster = load_roster() if roster is None else roster
-    if any(n != to and isinstance(e, dict) and e.get("pane") == pane for n, e in roster.items()):
+    if not_own_pane(to, entry):
         return False
     pid = entry.get("pid")
     if pid:
@@ -1779,7 +1800,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
     rec = {"id": msg_id, "at": ts, "from": frm, "to": to, "text": text}
     roster = load_roster()
     entry = roster.get(to)
-    is_stopped = stopped(entry)
+    is_stopped = stopped(entry, to)
     held = hold_reason(to, entry)
     native = (native_ok or _MCP_CALL[0]) and not is_stopped and not held and native_route(frm, to, entry, roster)
     if native:
@@ -2319,6 +2340,8 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         if foreign:
             return "skipped: %s; marker dropped" % foreign
         sid, pane = entry.get("session_id"), entry.get("pane")
+        if pane and not_own_pane(to, entry):  # issue #388: never read or type into a pane that is not this lane's
+            pane = None
         state, old_cond, n_set = transcript_goal(sid)
         if state == "active" and not force:
             os.remove(goal_wait_path(to))
@@ -2377,7 +2400,7 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         if not busy and lane_parking(to):
             busy, why = True, "the lane is being parked"
         if not busy:
-            why = compaction_busy(sid)
+            why = not_own_pane(to, dict(entry, pane=pane)) or compaction_busy(sid)
             busy = bool(why)
         if busy:
             log("goal-rearm %s: pane turned busy (%s); marker kept" % (to, why))
@@ -3981,12 +4004,12 @@ def _lane_of(pid, ppid_of):
     if env:
         return env
     pane_pids = {}
+    po = pane_owner()
+    snap = po.snapshot() or {}
     for name, e in load_roster().items():
-        pane = (e or {}).get("pane") if isinstance(e, dict) else None
-        if pane:
-            got = _tmux_out("display-message", "-p", "-t", pane, "#{pane_pid}")
-            if got and got.strip().isdigit():
-                pane_pids[int(got.strip())] = name
+        pane = e.get("pane") if isinstance(e, dict) else None
+        if pane in snap and snap[pane].pid and po.state(name, pane, snap) == po.OWN:
+            pane_pids[snap[pane].pid] = name
     seen = 0
     while pid and pid > 1 and seen < 64:
         if pid in pane_pids:

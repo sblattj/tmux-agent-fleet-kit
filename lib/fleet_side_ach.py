@@ -84,31 +84,19 @@ def _ps():
     return t
 
 
-def _pane_pids():
-    """{pane_id: pane_pid} from the fleet's tmux server ($FLEET_TMUX_SOCKET), {} when there is none."""
-    try:
-        p = subprocess.run(mesh._tmux_argv("list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"),
-                           capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    out = {}
-    for ln in p.stdout.splitlines() if p.returncode == 0 else []:
-        f = ln.split()
-        if len(f) == 2 and f[1].isdigit():
-            out[f[0]] = int(f[1])
-    return out
-
-
-def lane_pids(roster=None, panes=None):
-    """{pid: lane} for every roster lane's `pid` and its pane's #{pane_pid}."""
+def lane_pids(roster=None):
+    """{pid: lane} for every roster lane's `pid` and the #{pane_pid} of its own pane (issue #388)."""
     roster = mesh.load_roster() if roster is None else roster
-    panes = _pane_pids() if panes is None else panes
+    po = mesh.pane_owner()
+    snap = po.snapshot() or {}
     out = {}
     for name in sorted(roster):
         e = roster[name]
         if not isinstance(e, dict) or e.get("status") in ("parked", "archived"):
             continue
-        for pid in (e.get("pid"), panes.get(e.get("pane") or "")):
+        pane = e.get("pane")
+        own = pane in snap and po.state(name, pane, snap) == po.OWN
+        for pid in (e.get("pid"), snap[pane].pid if own else None):
             try:
                 pid = int(pid)
             except (TypeError, ValueError):

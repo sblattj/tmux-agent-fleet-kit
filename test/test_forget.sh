@@ -26,15 +26,17 @@ t() { local l=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $l"; else echo
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (want '$3' got '$2')"; fails=$((fails + 1)); fi; }
 F=$ROOT/bin/fleet
 
-tmux -L "$SOCK" new-session -d -s forgettest -n home 'sleep 600'
+. "$(dirname "$0")/lane_pane.sh"
+tmux -L "$SOCK" new-session -d -s forgettest -n home "$(lane_cmd "$FLEET_STATE" LIVE1)"
 live=$(tmux -L "$SOCK" list-panes -t forgettest -F '#{pane_id}' | head -1)
+livedesk=$(tmux -L "$SOCK" new-window -d -P -F '#{pane_id}' -t forgettest: "$(lane_cmd "$FLEET_STATE" LIVEDESK)")
 mkdir -p "$FLEET_STATE/inbox"
-jq -n --arg live "$live" '{
+jq -n --arg live "$live" --arg livedesk "$livedesk" '{
   OLDDESK: {name:"OLDDESK", cli:"claude", role:"desk", status:"live", pane:"%9999", session_id:"s1", dir:"/tmp"},
   OLDORCH: {name:"OLDORCH", cli:"claude", role:"orchestrator", status:"live", pane:"%9998", session_id:"s2", dir:"/tmp"},
   LIVE1:   {name:"LIVE1", cli:"claude", role:"worker", status:"live", pane:$live, session_id:"s3", dir:"/tmp"},
   ROUTE:   {name:"ROUTE", cli:"claude", role:"route", status:"live", pane:"%9997", session_id:"s4", dir:"/tmp"},
-  LIVEDESK: {name:"LIVEDESK", cli:"claude", role:"desk", status:"live", pane:$live, session_id:"s5", dir:"/tmp"}
+  LIVEDESK: {name:"LIVEDESK", cli:"claude", role:"desk", status:"live", pane:$livedesk, session_id:"s5", dir:"/tmp"}
 }' > "$FLEET_STATE/roster.json"
 printf '{"from":"x","text":"old mail"}\n' > "$FLEET_STATE/inbox/OLDDESK.jsonl"
 printf '1\n' > "$FLEET_STATE/inbox/OLDDESK.cursor"

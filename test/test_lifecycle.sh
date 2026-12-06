@@ -156,7 +156,7 @@ eq "tick: kiro worker with an active goal -> no action" "-" "$(field kAct action
 neq "tick: kiro orchestrator with achieved goal -> not park" park "$(field kOrch action)"
 # a retired-role row: forget only when its pane is dead (%901 is no pane here); a live one is left alone
 eq "tick: a dead retired orchestrator row -> forget" forget "$(field orch action)"
-pLive=$(mkwin liveorch); addlane orchLive claude orchestrator "$(uid 12)" "$pLive"
+pLive=$(mkwin orchLive); addlane orchLive claude orchestrator "$(uid 12)" "$pLive"
 eq "tick: control: a retired orchestrator row with a live pane -> -" "-" "$(field orchLive action)"
 t "tick text row shows park for wPark" bash -c '"$1" tick | grep "^wPark" | grep -q "park$"' _ "$LC"
 before=$(cksum "$FLEET_STATE/roster.json"); ticks >/dev/null; "$LC" tick >/dev/null

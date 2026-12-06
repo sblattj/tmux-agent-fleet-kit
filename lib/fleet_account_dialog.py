@@ -440,10 +440,12 @@ def _hand_over(name, res):
 
 
 def entry_of(name):
-    """(entry, sid, pane) of a live Claude tmux lane, or None. sid is what its process runs now."""
+    """(entry, sid, pane) of a live Claude tmux lane in its own pane (issue #388), or None. sid is what its process
+    runs now."""
     e = mesh.load_roster().get(name)
     if (not isinstance(e, dict) or (e.get("cli") or "claude") != "claude" or e.get("transport") == "acp"
-            or e.get("status", "live") != "live" or not e.get("pane") or not e.get("session_id")):
+            or e.get("status", "live") != "live" or not e.get("pane") or not e.get("session_id")
+            or mesh.not_own_pane(name, e)):
         return None
     return e, mesh.swapped_session(e) or e["session_id"], e["pane"]
 

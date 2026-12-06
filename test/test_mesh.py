@@ -12,6 +12,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loopback_httpd  # noqa: E402
+from fake_panes import LIST_PANES  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
@@ -40,9 +41,9 @@ case "$3" in
     if [ "$6" = "-l" ]; then lit=$7; [ "$lit" = "--" ] && lit=$8; printf '\342\235\257 %s\n' "$lit" > "$0.typed"; elif [ "$6" = "Enter" ]; then rm -f "$0.typed"; fi ;;
   set-buffer) printf '%s' "$7" > "$0.buf" ;;
   paste-buffer) { printf '\342\235\257 '; cat "$0.buf"; printf '\n'; } > "$0.typed"; rm -f "$0.buf" ;;
-  list-panes) if [ -f "$0.panes" ]; then cat "$0.panes"; fi ;;
+  list-panes)@LIST_PANES@
 esac
-"""
+""".replace("@LIST_PANES@", LIST_PANES)
 
 
 def keys(path):
@@ -485,7 +486,7 @@ class TestMirror(MeshBase):
 
     def test_notice_once_per_unread_count(self):
         """Issue #70: the same unread count leaves one notice, not one per message; reading clears it."""
-        entry = {"pane": "%9", "role": "decide"}
+        entry = {"pane": "%3", "role": "decide"}
 
         def shown():
             return len([c for c in calls(self.tmux) if "set-option" in c and "-u" not in c]) \
@@ -778,7 +779,8 @@ class TestReopen(MeshBase):
         self.assertNotIn("reopened", res)
 
     def test_unknown_pane_list_is_not_a_stop(self):
-        # tmux lists nothing (no .panes file): unknown, so no reopen on a guess
+        # tmux lists nothing: unknown, so no reopen on a guess
+        self.panes()
         res = mesh.deliver("alpha", "oc", "hi")
         self.assertFalse(os.path.exists(self.fleet + ".argv"))
         self.assertNotIn("reopened", res)

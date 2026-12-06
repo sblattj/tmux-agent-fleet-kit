@@ -88,7 +88,8 @@ rhas() { jq -r --arg n "$1" --arg f "$2" '.[$n] | has($f)' "$R"; }
 rset() { jq --arg n "$1" --argjson x "$2" '.[$n] += $x' "$R" > "$R.t" && mv "$R.t" "$R"; }
 rdel() { jq --arg n "$1" --arg f "$2" '.[$n] |= del(.[$f])' "$R" > "$R.t" && mv "$R.t" "$R"; }
 uid() { printf '00000000-0000-4000-8000-%012d' "$1"; }
-mkwin() { tm new-window -d -P -F '#{pane_id}' -t "$FLEET_TMUX_SESSION:" -n "$1" "sleep 600"; }
+. "$(dirname "$0")/lane_pane.sh"
+mkwin() { tm new-window -d -P -F '#{pane_id}' -t "$FLEET_TMUX_SESSION:" -n "$1" "$(lane_cmd "$FLEET_STATE" "$1")"; }
 alive() { tm list-panes -a -F '#{pane_id} #{pane_dead}' | grep -qx "$1 0"; }
 addlane() { # name cli role sid pane [extra-json]
   local x=${6:-}; [ -n "$x" ] || x='{}'
@@ -164,7 +165,7 @@ rset AUTH '{"idleParked":true}'
 
 # roles.toml idle_park, then the user deletes it
 mode_off
-rset AUTH "{\"status\":\"live\",\"pane\":\"$(mkwin AUTH2)\"}"
+rset AUTH "{\"status\":\"live\",\"pane\":\"$(mkwin AUTH)\"}"
 wfile "$T/park.toml" '[idle_park]
 auth = "15m"'
 out=$(FLEET_ROLES_FILE=$T/park.toml "$LC" park AUTH --no-compact 2>&1); rc=$?

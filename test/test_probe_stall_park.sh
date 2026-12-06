@@ -20,9 +20,10 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
-tmux -L "$FLEET_TMUX_SOCKET" new-session -d -s "$FLEET_TMUX_SESSION" -n p 'sleep 600'
-tmux -L "$FLEET_TMUX_SOCKET" new-window -t "$FLEET_TMUX_SESSION" -n w 'sleep 600'
-tmux -L "$FLEET_TMUX_SOCKET" new-window -t "$FLEET_TMUX_SESSION" -n q 'sleep 600'
+. "$(dirname "$0")/lane_pane.sh"
+tmux -L "$FLEET_TMUX_SOCKET" new-session -d -s "$FLEET_TMUX_SESSION" -n p "$(lane_cmd "$FLEET_STATE" probe-1)"
+tmux -L "$FLEET_TMUX_SOCKET" new-window -t "$FLEET_TMUX_SESSION" -n w "$(lane_cmd "$FLEET_STATE" worker-1)"
+tmux -L "$FLEET_TMUX_SOCKET" new-window -t "$FLEET_TMUX_SESSION" -n q "$(lane_cmd "$FLEET_STATE" probe-2)"
 panes=($(tmux -L "$FLEET_TMUX_SOCKET" list-panes -s -t "$FLEET_TMUX_SESSION" -F '#{pane_id}'))
 act=$(tmux -L "$FLEET_TMUX_SOCKET" display -p -t "${panes[0]}" '#{window_activity}')
 cat > "$FLEET_STATE/roster.json" <<EOF

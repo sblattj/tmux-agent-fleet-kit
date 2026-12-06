@@ -47,9 +47,24 @@ def enter(pane):
     pane["cursor"] = [len(prompt), y + 1]
 
 
+def start(pid, p):
+    """The pane's start command: the fixture's "start", else the launch script of the roster lane on this pane id."""
+    if "start" in p:
+        return p["start"]
+    state = os.environ.get("FLEET_STATE") or ""
+    try:
+        with open(os.path.join(state, "roster.json"), encoding="utf-8") as f:
+            rows = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    name = next((n for n, e in rows.items() if isinstance(e, dict) and e.get("pane") == pid), None)
+    return '"bash %s/launch/%s.sh"' % (state, name) if name else ""
+
+
 def fmt(f, pid, p):
     vals = {"pane_id": pid, "cursor_x": str(p["cursor"][0]), "cursor_y": str(p["cursor"][1]), "pane_in_mode": "0",
-            "pane_width": str(p.get("cols", 100)), "pane_height": str(p.get("rows", 40)), "pane_dead": "0"}
+            "pane_width": str(p.get("cols", 100)), "pane_height": str(p.get("rows", 40)), "pane_dead": "0",
+            "pane_pid": "0", "window_activity": "0", "pane_start_command": start(pid, p)}
     for k, v in vals.items():
         f = f.replace("#{%s}" % k, v)
     return f

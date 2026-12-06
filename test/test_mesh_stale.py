@@ -17,6 +17,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fake_panes import LIST_PANES  # noqa: E402
 from no_host_tick import no_host_tick  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,8 +36,9 @@ case "$3" in
     if [ "$6" = "-l" ]; then printf '\342\235\257 %s\n' "$7" > "$0.typed"; elif [ "$6" = "Enter" ]; then rm -f "$0.typed"; fi ;;
   set-buffer) printf '%s' "$7" > "$0.buf" ;;
   paste-buffer) { printf '\342\235\257 '; cat "$0.buf"; printf '\n'; } > "$0.typed"; rm -f "$0.buf" ;;
+  list-panes)@LIST_PANES@
 esac
-"""
+""".replace("@LIST_PANES@", LIST_PANES)
 
 
 def h12(path):

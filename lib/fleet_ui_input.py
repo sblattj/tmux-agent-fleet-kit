@@ -16,6 +16,7 @@ import re
 import threading
 import time
 
+import fleet_pane_owner
 from fleet_ui_api import ApiError
 
 STUBS = ()
@@ -82,9 +83,19 @@ def _pane_info(ctx, pane):
         return None
 
 
+def _check_owner(ctx, name, pane, typing):
+    """Issue #388: 404 no_pane when the recorded pane is something else's now. Typing needs proof that it is name's."""
+    st = fleet_pane_owner.state(name, pane, fleet_pane_owner.snapshot(), state_path=ctx.state)
+    if st == fleet_pane_owner.OTHER:
+        raise ApiError(404, "no_pane", "pane %s of %s is gone (that id is another pane's now)" % (pane, name))
+    if typing and st == fleet_pane_owner.UNKNOWN:
+        raise ApiError(404, "no_pane", "can't tell that pane %s is still %s's; nothing typed" % (pane, name))
+
+
 def _live_pane(ctx, name):
     e = _entry(ctx, name)
     pane = e["pane"]
+    _check_owner(ctx, name, pane, True)
     if _pane_info(ctx, pane) is None:
         raise ApiError(404, "no_pane", "pane %s of %s is gone" % (pane, name))
     return e, pane
@@ -102,6 +113,7 @@ def screen(ctx, name, lines):
     the screen, size and cursor (not `at`), so an unchanged screen answers 304."""
     e = _entry(ctx, name)
     pane = e["pane"]
+    _check_owner(ctx, name, pane, False)
     lines = max(1, min(2000, int(lines or 200)))
     ok, text = _tmux(ctx, "capture-pane", "-p", "-e", "-J", "-t", pane, "-S", "-%d" % lines)
     info = _pane_info(ctx, pane) if ok else None

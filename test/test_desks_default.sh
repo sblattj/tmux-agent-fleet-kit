@@ -11,6 +11,7 @@ ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/deskdefault.XXXXXX")
 . "$(dirname "$0")/no_host_tick.sh"
+. "$(dirname "$0")/lane_pane.sh"
 no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 SOCKS="inst-$$ launch-$$ nodesk-$$ fail-$$ tick-$$ hand-$$"  # every private tmux socket this test uses
 sock() { printf '%s' "$1"; }
@@ -131,7 +132,7 @@ printf 'Was: DECIDE\nopen: Q12 waiting\n' > "$H/DECIDE.md"
 P=$T/pstate; PS=$(sock hand-$$); mkdir -p "$P"
 fp() { env FLEET_STATE=$P FLEET_TMUX_SOCKET=$PS FLEET_TMUX_SESSION=psess "$FLEET" "$@"; }
 # a live pre-kit DECISIONS blocks the handoff migration
-tmux -L "$PS" new-session -d -s psess -n DECISIONS 'sleep 600'
+tmux -L "$PS" new-session -d -s psess -n DECISIONS "$(lane_cmd "$P" DECISIONS)"
 op=$(tmux -L "$PS" list-panes -t "=psess:DECISIONS" -F '#{pane_id}')
 jq -n --arg p "$op" '{DECISIONS:{cli:"claude",role:"decide",mode:"desk",pane:$p}}' > "$P/roster.json"
 out=$(fp desks up --no-proof --dir "$T" --handoff "$H" 2>&1); rc=$?

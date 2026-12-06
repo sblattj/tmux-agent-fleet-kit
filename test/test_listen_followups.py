@@ -338,8 +338,12 @@ class TestE_ListenNeverParked(Base):
                     os.path.join(home, "projects", "slug", uid + ".jsonl"))
         roster = {}
         for name, role in (("LISTEN", "listen"), ("WATCH", "watch")):
+            script = os.path.join(self.state, "launch", name + ".sh")  # #388: how the kit knows a lane's pane
+            os.makedirs(os.path.dirname(script), exist_ok=True)
+            with open(script, "w") as f:
+                f.write("exec sleep 300\n")
             pane = subprocess.run(tm + ["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "lfu:", "-n", name,
-                                        "sleep 300"], capture_output=True, text=True, check=True).stdout.strip()
+                                        "bash '%s'" % script], capture_output=True, text=True, check=True).stdout.strip()
             roster[name] = {"name": name, "cli": "claude", "role": role, "mode": "desk", "pane": pane,
                             "session_id": uid, "port": None, "dir": self.tmp, "model": "sonnet", "pid": None,
                             "at": "2026-01-01T00:00:00Z"}

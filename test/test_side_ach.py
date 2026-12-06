@@ -120,8 +120,12 @@ class AdoptAchTest(unittest.TestCase):
             self.skipTest("no tmux")
         base = ["tmux", "-L", sock]
         pidf = os.path.join(self.state, "pane-kid")
-        subprocess.run(base + ["-f", "/dev/null", "new-session", "-d", "-s", "t",
-                               "sh -c 'sleep 120 & echo $! > %s; wait'" % pidf], check=True, env=self.env)
+        script = os.path.join(self.state, "launch", "P.sh")  # the launcher's start command: how the pane is known as P's
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, "w") as f:
+            f.write("sleep 120 & echo $! > '%s'; wait\n" % pidf)
+        subprocess.run(base + ["-f", "/dev/null", "new-session", "-d", "-s", "t", "bash " + script],
+                       check=True, env=self.env)
         # the server is killed and checked by the addCleanup(kill_own_tmux) in setUp (#305)
         pane = subprocess.run(base + ["list-panes", "-a", "-F", "#{pane_id}"], capture_output=True, text=True,
                               env=self.env).stdout.split()[0]
@@ -137,6 +141,12 @@ class AdoptAchTest(unittest.TestCase):
         r = self.fleet("adopt-ach", "--apply")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("parent=P", r.stdout)
+        # issue #388: an old row that records P's pane id is not the parent
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump({"OLD": {"name": "OLD", "cli": "codex", "status": "live", "pane": pane}}, f)
+        self.record(kid)
+        r = self.fleet("adopt-ach", "--apply")
+        self.assertNotIn("parent=OLD", r.stdout)
 
     def test_2_no_lane_ancestor_skipped_with_reason(self):
         self.record(self.orphan.pid)

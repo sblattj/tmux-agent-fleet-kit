@@ -1300,9 +1300,12 @@ def place_in_tmux(argv, right_of, name):
     cmd = "env %s %s %s %s --here" % (" ".join(env), shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)),
                                       " ".join(shlex.quote(a) for a in argv))
     if right_of:
-        pane = (mesh.load_roster().get(right_of) or {}).get("pane")
+        entry = mesh.load_roster().get(right_of) or {}
+        pane = entry.get("pane")
         if not pane:
             raise SystemExit("FAIL no lane named %s with a pane in the roster" % right_of)
+        if mesh.not_own_pane(right_of, entry):  # issue #388: never split another lane's window
+            raise SystemExit("FAIL pane %s is not %s's (it is gone, another lane's, or tmux can't tell)" % (pane, right_of))
         args = ["split-window", "-h", "-d", "-t", pane, "-c", os.getcwd(), "-P", "-F", "#{pane_id}", cmd]
     else:
         has = subprocess.run(mesh._tmux_argv("has-session", "-t", sess), capture_output=True)

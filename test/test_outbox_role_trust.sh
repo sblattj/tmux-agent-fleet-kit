@@ -100,10 +100,14 @@ env -u FLEET_ROLE -u FLEET_NAME -u TMUX -u TMUX_PANE tmux -L "$SOCK" new-session
 lane_pid=$(tmux -L "$SOCK" display-message -p -t obt:lane1 '#{pane_pid}')
 jq -n --argjson p "$lane_pid" '{lane1: {name: "lane1", role: "worker", pid: $p, cli: "test"}}' > "$FLEET_STATE/roster.json"
 pane_try() { # MSG ROLE|- ENV... : run approve MSG in a new pane of the server (ENV words go before it); with a ROLE,
-  # the new pane is first registered in the roster by pane id only (no pid, like a codex lane). Prints "rc output"
-  local msg=$1 role=$2 id; shift 2
+  # the new pane is first registered in the roster by pane id only (no pid, like a codex lane), and runs that lane's
+  # launch script, or the one of lane $RUNS (issue #388). Prints "rc output"
+  local msg=$1 role=$2 id script; shift 2
   rm -f "$T/pane.out" "$T/pane.rc" "$T/go"
-  id=$(tmux -L "$SOCK" new-window -d -P -F '#{pane_id}' -t obt: "while [ ! -e '$T/go' ]; do sleep 0.1; done; $* '$FLEET' outbox approve $msg --words 'send $msg' > '$T/pane.out' 2>&1; echo \$? > '$T/pane.rc'")
+  script=$FLEET_STATE/launch/${RUNS:-p-$role}.sh; mkdir -p "$FLEET_STATE/launch"
+  printf '%s\n' "while [ ! -e '$T/go' ]; do sleep 0.1; done; $* '$FLEET' outbox approve $msg --words 'send $msg' > '$T/pane.out' 2>&1; echo \$? > '$T/pane.rc'" > "$script"
+  if [ "$role" = - ]; then id=$(tmux -L "$SOCK" new-window -d -P -F '#{pane_id}' -t obt: "$(cat "$script")")
+  else id=$(tmux -L "$SOCK" new-window -d -P -F '#{pane_id}' -t obt: "bash $script"); fi
   if [ "$role" != - ]; then
     jq --arg id "$id" --arg r "$role" '. + {("p-" + $r): {name: ("p-" + $r), role: $r, pane: $id, cli: "codex"}}' \
       "$FLEET_STATE/roster.json" > "$T/r.json" && mv "$T/r.json" "$FLEET_STATE/roster.json"
@@ -129,6 +133,8 @@ out=$(pane_try m10 worker env FLEET_ROLE=outbox)
 eq "a pane-only worker lane + FLEET_ROLE=outbox: refused (exit 1)" 1 "${out%% *}"
 out=$(pane_try m9 outbox env FLEET_ROLE=outbox FLEET_NAME=OUTBOX)
 eq "control: a pane-only OUTBOX lane (no pid, like codex) approves (exit 0)" 0 "${out%% *}"
+out=$(RUNS=other pane_try m10 outbox env FLEET_ROLE=outbox FLEET_NAME=OUTBOX)
+eq "issue #388: another lane on an old OUTBOX row's pane id: refused (exit 1)" 1 "${out%% *}"
 
 echo '{}' > "$FLEET_STATE/roster.json"
 out=$(pane_try m11 worker env -u FLEET_ROLE)

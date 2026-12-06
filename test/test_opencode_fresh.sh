@@ -49,7 +49,8 @@ printf 'work on it\n' > "$T/prompt.txt"
 printf '/goal finish what goal.json says; the file wins; or stop after 3 turns\n' > "$T/goal.txt"
 
 # OTHER: a live lane in the same dir that already holds ses_NEWEST (its pane is a real pane on the private server)
-livepane=$(tm display-message -p -t "=$FLEET_TMUX_SESSION:home" '#{pane_id}')
+. "$(dirname "$0")/lane_pane.sh"
+livepane=$(tm new-window -d -P -F '#{pane_id}' -t "=$FLEET_TMUX_SESSION:" -n OTHER "$(lane_cmd "$FLEET_STATE" OTHER)")
 t "control: OTHER's pane is live" test -n "$livepane"
 printf '{}\n' > "$R"
 other() { jq --arg p "$1" '.OTHER = {name:"OTHER", cli:"opencode", mode:"prompt", pane:$p, session_id:"ses_NEWEST", dir:"x"}' "$R" > "$R.t" && mv "$R.t" "$R"; }

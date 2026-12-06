@@ -194,12 +194,11 @@ def fresh_files(now=None):
 
 
 def target_live(to):
-    """True when the roster row is live and tmux lists its pane (never reopen a stopped or parked desk)."""
+    """True when the roster row is live and its pane is its own (never reopen a stopped or parked desk)."""
     e = mesh.load_roster().get(to) or {}
     if e.get("status") not in (None, "", "live") or not e.get("pane"):
         return False
-    out = mesh._tmux_out("list-panes", "-a", "-F", "#{pane_id}")
-    return out is not None and e["pane"] in out.split()
+    return not mesh.not_own_pane(to, e)
 
 
 def auto_gate():

@@ -16,6 +16,8 @@ import os
 import re
 import subprocess
 
+import fleet_pane_owner
+
 STUBS = ()
 
 DESKS = ("auth", "route", "decide", "watch", "browse", "learn", "listen", "outbox", "inbox")
@@ -161,14 +163,6 @@ def _tmux(ctx, *args):
     return p.stdout if p.returncode == 0 else None
 
 
-def live_panes(ctx):
-    """The set of pane ids tmux has, or None when tmux can't be asked (no server, no binary)."""
-    out = _tmux(ctx, "list-panes", "-a", "-F", "#{pane_id}")
-    if out is None:
-        return None
-    return set(ln.strip() for ln in out.splitlines() if ln.strip())
-
-
 def busy(text):
     low = (text or "").lower()
     return any(b in low for b in BUSY_LINES)
@@ -286,14 +280,14 @@ def lanes(ctx):
     shown = [e for e in entries
              if e["name"] in desk_names or (e.get("role") not in DESKS and e.get("status") == "live")]
     shown.sort(key=_at_key)
-    panes = live_panes(ctx)
+    snap = fleet_pane_owner.snapshot()
     waiting = _waiting_on(ctx)
     out = []
     for e in shown:
         name, pane, cli = e["name"], e.get("pane") or None, e.get("cli") or "claude"
         if e.get("status") != "live":
             status = "parked"
-        elif panes is not None and pane in panes:
+        elif snap and fleet_pane_owner.state(name, pane, snap, state_path=ctx.state) in fleet_pane_owner.ALIVE:
             status = "live"
         else:
             status = "gone"

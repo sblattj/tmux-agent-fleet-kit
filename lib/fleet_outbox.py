@@ -258,7 +258,8 @@ def set_state(m, st):
 #   2. the nearest ancestor that is a live roster lane's CLI process (roster.json "pid") names the lane; a lane with no
 #      recorded pid (codex, opencode, kiro, agy) is named by its roster "pane": the tmux pane id of the chain's pane
 #      process, asked of the tmux server itself (/proc TMUX_PANE on Linux, lsof's socket + list-panes elsewhere; macOS
-#      ps -E can't read a /bin/sh pane's env). Only a lane whose roster role is outbox may approve or send;
+#      ps -E can't read a /bin/sh pane's env), and that process must be the lane's own launch script (a pane id can be
+#      another lane's after a tmux restart, issue #388). Only a lane whose roster role is outbox may approve or send;
 #   3. every ancestor's launch env (ps -E): a FLEET_ROLE there is fleet evidence. It can only refuse, never grant, so
 #      `env -u FLEET_ROLE` (the parent lane still has it) and `FLEET_ROLE=outbox` (no outbox lane above) both fail;
 #   4. a pane of the fleet's tmux server (a server that also hosts a live roster lane) that is no lane is not the
@@ -416,7 +417,7 @@ def _pane_id(pane_pid, server_pid):
 
 
 def _live_lanes(table):
-    """({pid: (name, role)}, {pane: (name, role)}) for roster entries that are not parked: by CLI pid when that
+    """({pid: (name, role)}, {pane: [(name, role)]}) for roster entries that are not parked: by CLI pid when that
     process is alive (claude lanes record it), and by tmux pane id (every lane records it)."""
     try:
         with open(os.path.join(STATE, "roster.json")) as f:
@@ -432,8 +433,19 @@ def _live_lanes(table):
         if isinstance(pid, int) and pid > 1 and pid in table:
             by_pid[pid] = who
         if isinstance(e.get("pane"), str) and PANE_ID.match(e["pane"]):
-            by_pane[e["pane"]] = who
+            by_pane.setdefault(e["pane"], []).append(who)
     return by_pid, by_pane
+
+
+def _pane_lane(pane_pid, rows):
+    """Issue #388: which of the rows recorded on one pane id this pane process belongs to: the one whose launch script
+    (`bash <state>/launch/<NAME>.sh`) it runs. None when it runs none of them."""
+    cmd = _ps(["-ww", "-o", "command=", "-p", str(pane_pid)]).strip().rstrip("'\"")
+    for who in rows:
+        script = os.path.join(STATE, "launch", "%s.sh" % who[0])
+        if any(cmd.endswith(" " + p) for p in (script, os.path.realpath(script))):
+            return who
+    return None
 
 
 def resolve_caller():
@@ -460,7 +472,10 @@ def resolve_caller():
         if pane and (not fleet_servers or server in fleet_servers):
             pid_ = _pane_id(pane, server)
             if pid_ in by_pane:
-                who, top = by_pane[pid_], pane
+                who, top = _pane_lane(pane, by_pane[pid_]), pane
+                if not who:  # recorded for a lane, but not shown to be its pane: never the OUTBOX lane, nor the human
+                    return "lane", "it runs in pane %s, which the roster gives to %s but which does not run its launch " \
+                                   "script" % (pid_, ", ".join(sorted(w[0] for w in by_pane[pid_])))
     envs = _env_roles(chain[:chain.index(top) + 1] if top else chain)
     seen = sorted({r.strip("'\";") for rs in envs.values() for r in rs}, key=lambda r: (r.lower() == "outbox", r))
     if who:

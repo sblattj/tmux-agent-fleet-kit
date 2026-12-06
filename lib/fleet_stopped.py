@@ -107,6 +107,9 @@ def wake(frm, name, entry, sid, pane, error, row, text):
     def still():
         r = stop(sid, error)
         return bool(r) and row_id(r) == row
+    why = mesh.not_own_pane(name, dict(entry, pane=pane))  # issue #388
+    if why:
+        return False, why
     ok, why = mesh.type_wake(pane, text, "claude", still)
     if ok is None and "in flight" in why:  # it was pasted: another try could be a second message
         return False, why

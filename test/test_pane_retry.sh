@@ -45,6 +45,7 @@ case "\$3" in
     fi
     case " \$* " in *" -P "*) echo "%77" ;; esac ;;
   has-session) [ ! -f "$T/nosession" ] || exit 1 ;;
+  list-panes) printf '%%%s\\t0\\t1\\t0\\t"bash %s.sh"\\n' 3 "$FLEET_STATE/launch/LANEA" 5 "$FLEET_STATE/launch/DECIDE" ;;  # issue #388
 esac
 exit 0
 EOF

@@ -111,8 +111,8 @@ die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
 . "$BINDIR/../lib/fleet_tmux_pane.sh"  # tm_new_pane: bounded retry of a pane tmux fails to fork (#190)
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
-pane_alive() { [ -n "${1:-}" ] && tm list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | grep -qx "$1 0"; }
-live() { pane_alive "$(roster_get "$1" pane)"; } # name -> 0 when its roster pane is a live tmux pane
+. "$BINDIR/../lib/fleet_pane_owner.sh"  # issue #388: lane_alive, never a pane id alone
+live() { lane_alive "$1" --no-dead; } # name -> 0 when its roster pane is live and still its own
 # issue #228: another desk's pane can go away between a live check and the tmux call that uses it (a desk stopped or
 # restarted at that moment). A layout step on such a pane is skipped with a WARN, never the end of desks up (set -e).
 # what tmux-args... -> 0 when tmux did it; 1 (after the WARN) when it failed. Always call it as `tsoft ... || ...`.
@@ -165,7 +165,7 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/
     p=$(roster_get "$d" pane)
     ipr=; case $d in AUTH|WATCH|LEARN|BROWSE|OUTBOX|INBOX) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
     ipv=${ipr%%$'\t'*}; ips=; case $ipr in *$'\t'*) ips=${ipr#*$'\t'} ;; esac
-    if pane_alive "$p"; then st="live (pane $p)"
+    if live "$d"; then st="live (pane $p)"
     elif desk_off "$d"; then st=$(FLEET_STATE="$STATE" python3 "$DESKS_OFF_PY" describe "$d")  # issue #268
     elif parked_by_design "$d" "$ipv"; then st="parked ($(park_label "$d" "$ipv" "$ips")): a message reopens it"  # issue #143/#147
     elif [ -n "$p" ]; then st="down"
@@ -365,6 +365,7 @@ watch_column() { # WATCH reopened beside a WATCH status pane that outlived it: m
   local wp sp
   [ "$dry" = 0 ] || return 0
   wp=$(roster_get WATCH pane)
+  lane_owns_pane WATCH "$wp" --no-dead || return 0  # issue #388: never move another lane's pane
   sp=$(tm list-panes -t "$wp" -F '#{pane_id} #{pane_dead} #{@fleet-watch-status}' 2>/dev/null | awk '$2==0 && $3==1 {print $1; exit}' || true)
   [ -n "$sp" ] || return 0
   if tm join-pane -d -v -b -s "$wp" -t "$sp" 2>/dev/null; then
@@ -631,7 +632,7 @@ status_pane() { # the WATCH window's non-LLM pane: `fleet watch status`, split u
     return 0
   fi
   wp=$(roster_get WATCH pane)
-  pane_alive "$wp" || { echo "no live WATCH desk: no WATCH status pane"; return 0; }
+  live WATCH || { echo "no live WATCH desk: no WATCH status pane"; return 0; }
   sp=$(tm list-panes -s -t "=$SESSION" -F '#{pane_id} #{pane_dead} #{@fleet-watch-status}' 2>/dev/null | awk '$2==0 && $3==1 {print $1; exit}' || true)
   if [ -n "$sp" ]; then echo "WATCH status pane already live (pane $sp)"; return 0; fi
   # issue #190: under load the pty pool can run dry for a moment ("fork failed: Device not configured"): tm_new_pane

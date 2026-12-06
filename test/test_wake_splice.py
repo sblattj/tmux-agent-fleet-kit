@@ -38,6 +38,15 @@ done
 _N = [0]
 
 
+def _lane_cmd(state, cmd, name="cl"):
+    """The tmux command that runs cmd in a lane's pane the way the launcher does (issue #388)."""
+    script = os.path.join(state, "launch", name + ".sh")
+    os.makedirs(os.path.dirname(script), exist_ok=True)
+    with open(script, "w") as f:
+        f.write("exec %s\n" % cmd)
+    return "bash '%s'" % script
+
+
 def _wait(pred, timeout=8.0, step=0.1):
     end = time.time() + timeout
     while time.time() < end:
@@ -71,9 +80,9 @@ class WakeSpliceTest(unittest.TestCase):
         os.environ.update(self.env)
         # #305: a refused or failed kill fails the test; registered before the server starts so setUp failures reap too
         self.addCleanup(kill_own_tmux, self.sock)
+        self.prompt_cmd = "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 bash --norc --noprofile %s %s" % (script, self.log)
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "120",
-                        "-y", "30", "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 bash --norc --noprofile %s %s"
-                        % (script, self.log)], check=True)
+                        "-y", "30", _lane_cmd(self.state, self.prompt_cmd)], check=True)
         self.pane = self.tm("display-message", "-p", "-t", "w", "#{pane_id}").strip()
         roster = {"cl": {"name": "cl", "cli": "claude", "mode": "prompt", "pane": self.pane,
                          "session_id": "u-1", "port": None, "status": "running"}}
@@ -94,6 +103,18 @@ class WakeSpliceTest(unittest.TestCase):
     def tm(self, *args):
         return subprocess.run(["tmux", "-L", self.sock] + list(args), stdout=subprocess.PIPE,
                               universal_newlines=True, check=True).stdout
+
+    def become_decisions(self, **kw):
+        """The one lane is DECISIONS instead of cl: its row, and its pane started by its own launch script."""
+        with open(os.path.join(self.state, "roster.json")) as f:
+            roster = json.load(f)
+        roster["DECISIONS"] = dict(roster.pop("cl"), name="DECISIONS", **kw)
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(roster, f)
+        self.tm("respawn-pane", "-k", "-t", self.pane, _lane_cmd(self.state, self.prompt_cmd, "DECISIONS"))
+        self.assertTrue(_wait(lambda: "DECISIONS.sh" in self.tm("display-message", "-p", "-t", self.pane,
+                                                                "#{pane_start_command}")
+                              and self.cursor_line().startswith("❯")), "control: fixture prompt never drew")
 
     def cursor_line(self):
         cy = self.tm("display-message", "-p", "-t", self.pane, "#{cursor_y}").strip()
@@ -243,11 +264,7 @@ class WakeSpliceTest(unittest.TestCase):
 
     def test_decision_tools_go_native_only_over_mcp(self):
         self.claude_sender()
-        with open(os.path.join(self.state, "roster.json")) as f:
-            roster = json.load(f)
-        roster["DECISIONS"] = dict(roster.pop("cl"), name="DECISIONS")
-        with open(os.path.join(self.state, "roster.json"), "w") as f:
-            json.dump(roster, f)
+        self.become_decisions()
         res = mesh.call_tool("decision_open", {"question": "ship it?"})["content"][0]["text"]
         print("RESULT decision native: %r submitted=%r" % (res, self.submitted()))
         self.assertIn("SendMessage", res)
@@ -300,11 +317,7 @@ class WakeSpliceTest(unittest.TestCase):
             os.environ.pop("FLEET_NO_TYPE_ROLES", None)
 
     def test_decision_engine_rewake_types_nothing_into_decide(self):
-        with open(os.path.join(self.state, "roster.json")) as f:
-            roster = json.load(f)
-        roster["DECISIONS"] = dict(roster.pop("cl"), name="DECISIONS", role="decide")
-        with open(os.path.join(self.state, "roster.json"), "w") as f:
-            json.dump(roster, f)
+        self.become_decisions(role="decide")
         res = mesh.t_decision_open({"from": "alpha", "question": "engine q?"})
         time.sleep(1.0)
         print("RESULT decide-engine: %r submitted=%r" % (res, self.submitted()))
@@ -494,8 +507,9 @@ class VimNormalWakeTest(unittest.TestCase):
         # #305: kill_own_tmux fails the test when the server survives the kill
         self.addCleanup(kill_own_tmux, self.sock)
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "120",
-                        "-y", "30", "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 FIXTURE_EAT=%d FIXTURE_PASTE_DELAY=%s %s %s %s %s"
-                        % (eat, paste_delay, sys.executable, VIM_FIXTURE, self.log, mode)], check=True)
+                        "-y", "30", _lane_cmd(self.state, "env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 FIXTURE_EAT=%d "
+                                        "FIXTURE_PASTE_DELAY=%s %s %s %s %s" % (eat, paste_delay, sys.executable, VIM_FIXTURE,
+                                                                                self.log, mode))], check=True)
         self.pane = self.tm("display-message", "-p", "-t", "w", "#{pane_id}").strip()
         roster = {"cl": {"name": "cl", "cli": "claude", "mode": "prompt", "pane": self.pane,
                          "session_id": "u-1", "port": None, "status": "running"}}

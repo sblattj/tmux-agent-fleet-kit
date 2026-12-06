@@ -7,6 +7,7 @@ ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/rolestest.XXXXXX")
 . "$(dirname "$0")/no_host_tick.sh"
+. "$(dirname "$0")/lane_pane.sh"
 no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 export FLEET_TMUX_SOCKET=rolestest-$$
 export FLEET_TMUX_SESSION=rolesess
@@ -634,16 +635,16 @@ tmux -L desks-$$ kill-server >/dev/null 2>&1
 # ---- desks up on a fleet whose deskA/deskB were built by hand (the live fleet): says already live, changes nothing
 HB=$T/byhand; mkdir -p "$HB"
 hb() { env FLEET_STATE=$HB FLEET_TMUX_SOCKET=byhand-$$ FLEET_TMUX_SESSION=hsess "$@"; }
-tmux -L byhand-$$ new-session -d -s hsess -n deskA "sleep 300"
+tmux -L byhand-$$ new-session -d -s hsess -n deskA "$(lane_cmd "$HB" ROUTE)"
 hR=$(tmux -L byhand-$$ display -p -t =hsess:deskA '#{pane_id}')
-hD=$(tmux -L byhand-$$ split-window -d -h -P -F '#{pane_id}' -t "$hR" "sleep 300")
-hA=$(tmux -L byhand-$$ split-window -d -v -b -l 40% -P -F '#{pane_id}' -t "$hR" "sleep 300")   # the live shape: AUTH over ROUTE | DECIDE
+hD=$(tmux -L byhand-$$ split-window -d -h -P -F '#{pane_id}' -t "$hR" "$(lane_cmd "$HB" DECIDE)")
+hA=$(tmux -L byhand-$$ split-window -d -v -b -l 40% -P -F '#{pane_id}' -t "$hR" "$(lane_cmd "$HB" AUTH)")   # the live shape: AUTH over ROUTE | DECIDE
 hlay=$(tmux -L byhand-$$ display -p -t "$hR" '#{window_layout}')
-hW=$(tmux -L byhand-$$ new-window -d -P -F '#{pane_id}' -t =hsess: -n deskB "sleep 300")
-hL=$(tmux -L byhand-$$ split-window -d -h -P -F '#{pane_id}' -t "$hW" "sleep 300")
-hN=$(tmux -L byhand-$$ new-window -d -P -F '#{pane_id}' -t =hsess: -n deskC "sleep 300")   # issue #208: LISTEN over BROWSE
-hB=$(tmux -L byhand-$$ split-window -d -v -l 40% -P -F '#{pane_id}' -t "$hN" "sleep 300")
-hO=$(tmux -L byhand-$$ split-window -d -h -f -P -F '#{pane_id}' -t "$hN" "sleep 300")   # issue #230: OUTBOX, a default desk
+hW=$(tmux -L byhand-$$ new-window -d -P -F '#{pane_id}' -t =hsess: -n deskB "$(lane_cmd "$HB" WATCH)")
+hL=$(tmux -L byhand-$$ split-window -d -h -P -F '#{pane_id}' -t "$hW" "$(lane_cmd "$HB" LEARN)")
+hN=$(tmux -L byhand-$$ new-window -d -P -F '#{pane_id}' -t =hsess: -n deskC "$(lane_cmd "$HB" LISTEN)")   # issue #208: LISTEN over BROWSE
+hB=$(tmux -L byhand-$$ split-window -d -v -l 40% -P -F '#{pane_id}' -t "$hN" "$(lane_cmd "$HB" BROWSE)")
+hO=$(tmux -L byhand-$$ split-window -d -h -f -P -F '#{pane_id}' -t "$hN" "$(lane_cmd "$HB" OUTBOX)")   # issue #230: OUTBOX, a default desk
 jq -n --arg r "$hR" --arg d "$hD" --arg a "$hA" --arg w "$hW" --arg l "$hL" --arg b "$hB" --arg n "$hN" --arg o "$hO" '{OUTBOX:{name:"OUTBOX",cli:"claude",mode:"desk",role:"outbox",pane:$o},LISTEN:{name:"LISTEN",cli:"claude",mode:"desk",role:"listen",pane:$n},BROWSE:{name:"BROWSE",cli:"claude",mode:"desk",role:"browse",pane:$b},ROUTE:{name:"ROUTE",cli:"claude",mode:"desk",role:"route",pane:$r},DECIDE:{name:"DECIDE",cli:"claude",mode:"desk",role:"decide",pane:$d},AUTH:{name:"AUTH",cli:"claude",mode:"desk",role:"auth",pane:$a},WATCH:{name:"WATCH",cli:"claude",mode:"desk",role:"watch",pane:$w},LEARN:{name:"LEARN",cli:"claude",mode:"desk",role:"learn",pane:$l}}' > "$HB/roster.json"
 hids=$(dpanes byhand-$$ hsess); hros=$(jq -cS . "$HB/roster.json")
 hopts=$(tmux -L byhand-$$ list-panes -s -t =hsess -F '#{pane_id}=#{@fleet-desk}' | tr '\n' ' ')
@@ -666,11 +667,11 @@ tmux -L byhand-$$ kill-server >/dev/null 2>&1
 UA=$T/upauth; mkdir -p "$UA"
 ua() { env FLEET_STATE=$UA FLEET_TMUX_SOCKET=upauth-$$ FLEET_TMUX_SESSION=usess "$@"; }
 utm() { tmux -L upauth-$$ "$@"; }
-utm new-session -d -s usess -n deskA "sleep 300"
+utm new-session -d -s usess -n deskA "$(lane_cmd "$UA" ROUTE)"
 uR=$(utm display -p -t =usess:deskA '#{pane_id}')
-uD=$(utm split-window -d -h -P -F '#{pane_id}' -t "$uR" "sleep 300")
-uW=$(utm new-window -d -P -F '#{pane_id}' -t =usess: -n deskB "sleep 300")
-uL=$(utm split-window -d -h -P -F '#{pane_id}' -t "$uW" "sleep 300")
+uD=$(utm split-window -d -h -P -F '#{pane_id}' -t "$uR" "$(lane_cmd "$UA" DECIDE)")
+uW=$(utm new-window -d -P -F '#{pane_id}' -t =usess: -n deskB "$(lane_cmd "$UA" WATCH)")
+uL=$(utm split-window -d -h -P -F '#{pane_id}' -t "$uW" "$(lane_cmd "$UA" LEARN)")
 jq -n --arg r "$uR" --arg d "$uD" --arg w "$uW" --arg l "$uL" '{ROUTE:{name:"ROUTE",cli:"claude",mode:"desk",role:"route",pane:$r},DECIDE:{name:"DECIDE",cli:"claude",mode:"desk",role:"decide",pane:$d},WATCH:{name:"WATCH",cli:"claude",mode:"desk",role:"watch",pane:$w},LEARN:{name:"LEARN",cli:"claude",mode:"desk",role:"learn",pane:$l}}' > "$UA/roster.json"
 uo=$(ua "$FLEET" desks up --no-proof --dir "$T" 2>&1); urc=$?
 t "four-desk fleet: desks up exits 0" test "$urc" = 0
@@ -700,12 +701,12 @@ utm kill-server >/dev/null 2>&1
 UB=$T/upbrowse; mkdir -p "$UB"
 ub() { env FLEET_STATE=$UB FLEET_TMUX_SOCKET=upbrowse-$$ FLEET_TMUX_SESSION=bsess "$@"; }
 btm() { tmux -L upbrowse-$$ "$@"; }
-btm new-session -d -s bsess -n deskA "sleep 300"
+btm new-session -d -s bsess -n deskA "$(lane_cmd "$UB" ROUTE)"
 bR=$(btm display -p -t =bsess:deskA '#{pane_id}')
-bD=$(btm split-window -d -h -P -F '#{pane_id}' -t "$bR" "sleep 300")
-bA=$(btm split-window -d -v -b -l 40% -P -F '#{pane_id}' -t "$bR" "sleep 300")
-bW=$(btm new-window -d -P -F '#{pane_id}' -t =bsess: -n deskB "sleep 300")
-bL=$(btm split-window -d -h -P -F '#{pane_id}' -t "$bW" "sleep 300")
+bD=$(btm split-window -d -h -P -F '#{pane_id}' -t "$bR" "$(lane_cmd "$UB" DECIDE)")
+bA=$(btm split-window -d -v -b -l 40% -P -F '#{pane_id}' -t "$bR" "$(lane_cmd "$UB" AUTH)")
+bW=$(btm new-window -d -P -F '#{pane_id}' -t =bsess: -n deskB "$(lane_cmd "$UB" WATCH)")
+bL=$(btm split-window -d -h -P -F '#{pane_id}' -t "$bW" "$(lane_cmd "$UB" LEARN)")
 jq -n --arg r "$bR" --arg d "$bD" --arg a "$bA" --arg w "$bW" --arg l "$bL" '{ROUTE:{name:"ROUTE",cli:"claude",mode:"desk",role:"route",pane:$r},DECIDE:{name:"DECIDE",cli:"claude",mode:"desk",role:"decide",pane:$d},AUTH:{name:"AUTH",cli:"claude",mode:"desk",role:"auth",pane:$a},WATCH:{name:"WATCH",cli:"claude",mode:"desk",role:"watch",pane:$w},LEARN:{name:"LEARN",cli:"claude",mode:"desk",role:"learn",pane:$l}}' > "$UB/roster.json"
 bids=$(dpanes upbrowse-$$ bsess); blay=$(btm display -p -t "$bR" '#{window_layout}')
 bo=$(ub "$FLEET" desks up --no-proof --dir "$T" 2>&1); brc=$?
@@ -736,14 +737,14 @@ stm() { tmux -L slots-$$ "$@"; }
 stm new-session -d -s ssess -n L0 "sleep 300"
 sL0=$(stm display -p -t =ssess:L0 '#{window_id}')
 sL1=$(stm new-window -d -P -F '#{window_id}' -t =ssess:1 -n L1 "sleep 300")
-sR=$(stm new-window -d -P -F '#{pane_id}' -t =ssess:3 -n deskA "sleep 300")
-sD=$(stm split-window -d -h -P -F '#{pane_id}' -t "$sR" "sleep 300")
-sA=$(stm split-window -d -v -P -F '#{pane_id}' -t "$sD" "sleep 300")
-sW=$(stm new-window -d -P -F '#{pane_id}' -t =ssess:5 -n deskB "sleep 300")
-sLn=$(stm split-window -d -h -P -F '#{pane_id}' -t "$sW" "sleep 300")
-sN=$(stm new-window -d -P -F '#{pane_id}' -t =ssess:7 -n deskC "sleep 300")
-sB=$(stm split-window -d -v -P -F '#{pane_id}' -t "$sN" "sleep 300")
-sO=$(stm split-window -d -h -f -P -F '#{pane_id}' -t "$sN" "sleep 300")   # issue #230: OUTBOX, a default desk
+sR=$(stm new-window -d -P -F '#{pane_id}' -t =ssess:3 -n deskA "$(lane_cmd "$SL" ROUTE)")
+sD=$(stm split-window -d -h -P -F '#{pane_id}' -t "$sR" "$(lane_cmd "$SL" DECIDE)")
+sA=$(stm split-window -d -v -P -F '#{pane_id}' -t "$sD" "$(lane_cmd "$SL" AUTH)")
+sW=$(stm new-window -d -P -F '#{pane_id}' -t =ssess:5 -n deskB "$(lane_cmd "$SL" WATCH)")
+sLn=$(stm split-window -d -h -P -F '#{pane_id}' -t "$sW" "$(lane_cmd "$SL" LEARN)")
+sN=$(stm new-window -d -P -F '#{pane_id}' -t =ssess:7 -n deskC "$(lane_cmd "$SL" LISTEN)")
+sB=$(stm split-window -d -v -P -F '#{pane_id}' -t "$sN" "$(lane_cmd "$SL" BROWSE)")
+sO=$(stm split-window -d -h -f -P -F '#{pane_id}' -t "$sN" "$(lane_cmd "$SL" OUTBOX)")   # issue #230: OUTBOX, a default desk
 jq -n --arg r "$sR" --arg d "$sD" --arg a "$sA" --arg w "$sW" --arg l "$sLn" --arg b "$sB" --arg n "$sN" --arg o "$sO" '{OUTBOX:{name:"OUTBOX",cli:"claude",mode:"desk",role:"outbox",pane:$o},LISTEN:{name:"LISTEN",cli:"claude",mode:"desk",role:"listen",pane:$n},BROWSE:{name:"BROWSE",cli:"claude",mode:"desk",role:"browse",pane:$b},ROUTE:{name:"ROUTE",cli:"claude",mode:"desk",role:"route",pane:$r},DECIDE:{name:"DECIDE",cli:"claude",mode:"desk",role:"decide",pane:$d},AUTH:{name:"AUTH",cli:"claude",mode:"desk",role:"auth",pane:$a},WATCH:{name:"WATCH",cli:"claude",mode:"desk",role:"watch",pane:$w},LEARN:{name:"LEARN",cli:"claude",mode:"desk",role:"learn",pane:$l}}' > "$SL/roster.json"
 stm select-window -t "$sL1"
 sids=$(dpanes slots-$$ ssess); sros=$(jq -cS . "$SL/roster.json")
@@ -795,8 +796,8 @@ t "dry run: no tmux server started, no roster" bash -c '! tmux -L "$1" has-sessi
 AD=$T/beside; mkdir -p "$AD"
 ad() { env FLEET_STATE=$AD FLEET_TMUX_SOCKET=beside-$$ FLEET_TMUX_SESSION=asess "$@"; }
 ad tmux -L beside-$$ new-session -d -s asess -n home "sleep 300"
-pO=$(ad tmux -L beside-$$ new-window -d -P -F '#{pane_id}' -t =asess: -n ORCHESTRATOR "printf \"> \"; exec cat > $AD/o.keys")
-pD=$(ad tmux -L beside-$$ new-window -d -P -F '#{pane_id}' -t =asess: -n DECISIONS "printf \"> \"; exec cat > $AD/d.keys")
+pO=$(ad tmux -L beside-$$ new-window -d -P -F '#{pane_id}' -t =asess: -n ORCHESTRATOR "$(lane_cmd "$AD" ORCHESTRATOR "printf \"> \"; exec cat > $AD/o.keys")")
+pD=$(ad tmux -L beside-$$ new-window -d -P -F '#{pane_id}' -t =asess: -n DECISIONS "$(lane_cmd "$AD" DECISIONS "printf \"> \"; exec cat > $AD/d.keys")")
 jq -n --arg o "$pO" --arg d "$pD" '{ORCHESTRATOR:{name:"ORCHESTRATOR",cli:"claude",mode:"prompt",role:"orchestrator",pane:$o},DECISIONS:{name:"DECISIONS",cli:"claude",mode:"desk",role:"desk",pane:$d}}' > "$AD/roster.json"
 old=$(jq -cS '{ORCHESTRATOR,DECISIONS}' "$AD/roster.json")
 ad "$FLEET" desks up --no-proof --dir "$T" > "$AD/up.out" 2>&1; rc=$?  # as the human runs it (FLEET_ROLE unset)

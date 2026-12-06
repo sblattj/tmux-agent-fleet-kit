@@ -50,7 +50,8 @@ cat > "$T/c.json" <<'EOF'
 EOF
 
 # a stand-in lane pane, registered in the roster the way fleet launch does
-tm new-session -d -s "$FLEET_TMUX_SESSION" -n LANEA -x 220 -y 50 "sleep 600"
+. "$(dirname "$0")/lane_pane.sh"
+tm new-session -d -s "$FLEET_TMUX_SESSION" -n LANEA -x 220 -y 50 "$(lane_cmd "$FLEET_STATE" LANEA)"
 lanepane=$(tm list-panes -t "$FLEET_TMUX_SESSION:LANEA" -F '#{pane_id}' | head -1)
 printf '{"LANEA": {"cli": "claude", "pane": "%s", "status": "active"}}\n' "$lanepane" > "$FLEET_STATE/roster.json"
 
