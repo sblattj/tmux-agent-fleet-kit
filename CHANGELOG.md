@@ -30,6 +30,10 @@
 - `fleet ui serve` no longer loses a SIGTERM (#411). The handler raised an exception, and Python ignores one raised inside a weakref callback, which the import system runs during the hub's first tick. The hub then served on and `ui.url` stayed. The handler now sets a flag that the serve loop checks.
 - Tests: `test/test_ui.py` sends the hub a SIGTERM inside such a callback, and its `Hub.stop()` fails with the hub's stderr when it had to kill the hub (#411).
 
+### Fixed
+
+- OpenCode lanes launch on OpenCode v2 (#389). v2 refuses `--port`, `--agent` and `-m`, so no lane started. A v2 lane now runs its own password-protected `opencode serve` on loopback with the TUI attached, and goal state, wakes, park, reopen and handoff use v2's API. It does not start when the server lacks the role agent or any of its deny rules. v1 still works; the launcher picks by what `opencode --help` offers. `--transport acp` needs v1. Known limit: the goal plugin does not support v2 yet, so a met goal still reads active and `fleet tick` won't show the lane as due to park.
+
 ## v0.71.0 (2026-12-06)
 
 ### Added

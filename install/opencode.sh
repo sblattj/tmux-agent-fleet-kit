@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install/opencode.sh: install the fleet kit for OpenCode v1.
+# install/opencode.sh: install the fleet kit for OpenCode (v1 and v2 read the same config).
 #   - clones the goal plugin (public project) at a pinned tag and lists it in opencode.json and tui.json "plugin"
 #   - clones the compact plugin (public project) at a pinned tag and lists it in opencode.json "plugin" (server
 #     plugin, not in tui.json); it compacts a session when its context reaches a token limit (default 200k)
