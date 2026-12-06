@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- `fleet doctor install` flags `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` (#376). With it set, Claude Code's dangerous-rm prompt loses its 2-minute auto-block and a lane that meets the prompt waits forever; the README said not to set it, but nothing checked. The new `rm-timeout` item is `blocks` (a finding) when the variable is in the `env` of the user or managed Claude settings, or in the environment doctor runs in, and names the fix; `0`, `false`, `no`, `off` and empty count as not set.
 - Lanes no longer stall on Claude Code's dangerous-removal prompt for command shapes that raise it even with the rm waiver on (#373). A new deny-only PreToolUse(Bash) hook in the plugin, `lib/fleet_rm_dialog_gate.py`, denies rm on a command substitution, rm on a possibly-empty variable path, and zsh parameter flags, each with a rewrite the prompt does not fire on (all PROVEN live on Claude Code 2.1.337). It fails open, never answers `ask`, and `FLEET_RM_DIALOG_GATE=off` turns it off.
 
 ## v0.70.1 (2026-12-05)

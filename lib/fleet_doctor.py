@@ -20,7 +20,8 @@ One line per kit file the installers place, with a verdict:
             that were open when the plugin was turned on (issue #95)
   blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
             Claude's rm safety prompt (issue #88: any deny/ask rule on Bash, Edit or Read, a PermissionRequest
-            hook, or blockReadsOutsideWorkingDirectories)
+            hook, or blockReadsOutsideWorkingDirectories), or CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT set in a
+            settings env block or this shell (the prompt then never times out)
 Items: the Claude Code plugin `fleet` (issue #79: the settings keys in ~/.claude/settings.json that make claude load
 it from this checkout; the kit skills are fleet:<name>), any old kit skill copy or link left in ~/.claude/skills
 (stale: the plugin serves it now), the kit skills in the Antigravity config skills dir, any other desk.sh under
@@ -619,17 +620,21 @@ def check_mcp():
                  "runs %s, not this kit" % " ".join([srv.get("command") or ""] + (srv.get("args") or [])))]
 
 
+def claude_settings_paths():
+    """The user and managed Claude settings files every lane inherits."""
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home(), ".claude")
+    return [os.path.join(cfg, "settings.json"), os.path.join(cfg, "settings.local.json"),
+            os.environ.get("FLEET_CLAUDE_MANAGED_SETTINGS")
+            or "/Library/Application Support/ClaudeCode/managed-settings.json"]
+
+
 def check_rm_waiver():
     """issue #88: lanes inherit the user and managed Claude settings; one Bash/Edit/Read deny or ask rule there turns
     off CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS's dangerous-rm waiver in every lane."""
     sys.path.insert(0, HERE)
     import fleet_role_guard
-    cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home(), ".claude")
-    paths = [os.path.join(cfg, "settings.json"), os.path.join(cfg, "settings.local.json"),
-             os.environ.get("FLEET_CLAUDE_MANAGED_SETTINGS")
-             or "/Library/Application Support/ClaudeCode/managed-settings.json"]
     out = []
-    for p in paths:
+    for p in claude_settings_paths():
         if not os.path.isfile(p):
             continue
         bad = fleet_role_guard.waiver_breakers(p)
@@ -640,6 +645,34 @@ def check_rm_waiver():
         else:
             out.append(item("rm-waiver", "Claude settings keep the dangerous-rm waiver", p, "ok"))
     return out
+
+
+RM_TIMEOUT_VAR = "CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT"
+
+
+def check_rm_timeout():
+    """Issue #376: RM_TIMEOUT_VAR turns off the 2-minute auto-block on Claude's rm safety prompt, so a lane that meets the prompt
+    waits forever. Looks in the settings env blocks lanes inherit and in this process's environment."""
+    def on(v):
+        return str("" if v is None else v).strip().lower() not in ("", "0", "false", "no", "off")
+    name = "Claude's rm safety prompt times out"
+    why = "%s is set: the prompt never auto-blocks, so a lane that meets it waits forever" % RM_TIMEOUT_VAR
+    out = []
+    for p in claude_settings_paths():
+        try:
+            with open(p) as f:
+                env = json.load(f).get("env") or {}
+            bad = on(env.get(RM_TIMEOUT_VAR))
+        except (OSError, ValueError, AttributeError):
+            continue
+        if bad:
+            out.append(item("rm-timeout", name, p, "blocks",
+                            "remove %s from env in %s, then restart the lanes" % (RM_TIMEOUT_VAR, tilde(p)), why))
+    if on(os.environ.get(RM_TIMEOUT_VAR)):
+        out.append(item("rm-timeout", name, "environment", "blocks",
+                        "remove the export of %s from your shell startup files, then open a new shell" % RM_TIMEOUT_VAR,
+                        why))
+    return out or [item("rm-timeout", name, "environment", "ok")]
 
 
 def check_desk_goal():
@@ -680,7 +713,7 @@ def doctor():
         items.append(unused_item("agy", agy_config(), why))
     items += check_skills() + check_rules(claude) + check_bins()
     if claude:
-        items += check_mcp() + check_rm_waiver()
+        items += check_mcp() + check_rm_waiver() + check_rm_timeout()
     return items + check_desk_goal() + check_roles()
 
 

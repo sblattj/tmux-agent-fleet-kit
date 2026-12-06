@@ -31,7 +31,7 @@ stubs=$tmp/stubs; mkdir -p "$stubs"
 cp "$SRC/test/stubs/claude-plugin" "$stubs/claude"
 export HOME=$H PATH="$stubs:$PATH" FLEET_STATE=$tmp/state XDG_CONFIG_HOME=$H/.config FLEET_PREFIX=$H/.local
 export FLEET_CDP_INSTALL=0 FLEET_AGY_HOME=$H/.gemini FLEET_AGY_BIN=/nonexistent
-unset FLEET_CONFIG_DIR FLEET_DESK_GOAL FLEET_HUMAN FLEET_DECIDE FLEET_ROUTE XDG_STATE_HOME CLAUDE_CONFIG_DIR
+unset CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT FLEET_CONFIG_DIR FLEET_DESK_GOAL FLEET_HUMAN FLEET_DECIDE FLEET_ROUTE XDG_STATE_HOME CLAUDE_CONFIG_DIR
 mkdir -p "$FLEET_STATE"
 bash "$KIT/install/claude.sh" --prefix "$H/.local" --no-desks > "$tmp/install.log" 2>&1 \
   && pass "install/claude.sh ran in the scratch HOME" || { fail "install/claude.sh ran (see below)"; cat "$tmp/install.log"; }
@@ -159,6 +159,18 @@ if printf '%s' "$o" | jq -e '[.items[]|select(.kind=="rm-waiver" and .verdict=="
 o=$(CLAUDE_CONFIG_DIR=$tmp/w88/good FLEET_CLAUDE_MANAGED_SETTINGS=$tmp/w88/none python3 "$KIT/lib/fleet_doctor.py" install --json)
 if printf '%s' "$o" | jq -e '[.items[]|select(.kind=="rm-waiver")]|map(.verdict)==["ok"]' >/dev/null; then
   pass "control: doctor passes a settings file whose only deny is AskUserQuestion"; else fail "doctor flagged a clean settings file"; fi
+
+# issue #376: CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT removes the 2-minute auto-block on Claude's rm safety prompt, so a lane that
+# meets it waits forever; doctor names it in a settings env block and in its own environment, and passes 0 and unset
+mkdir -p "$tmp/rmt/bad" "$tmp/rmt/zero"
+printf '%s\n' '{"env":{"CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT":"1"}}' > "$tmp/rmt/bad/settings.json"
+printf '%s\n' '{"env":{"CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT":"0"}}' > "$tmp/rmt/zero/settings.json"
+rmt() { CLAUDE_CONFIG_DIR=$tmp/rmt/$1 FLEET_CLAUDE_MANAGED_SETTINGS=$tmp/rmt/none python3 "$KIT/lib/fleet_doctor.py" install --json \
+  | jq -r '[.items[] | select(.kind == "rm-timeout") | "\(.verdict):\(.finding):\(.path)"] | join(",")'; }
+eq "doctor flags the rm timeout var in a settings env block" "$(rmt bad)" "blocks:true:$tmp/rmt/bad/settings.json"
+eq "doctor flags the rm timeout var in its own environment" \
+  "$(export CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT=1; rmt zero)" "blocks:true:environment"
+eq "control: the var at 0 in settings and unset in the environment is ok" "$(rmt zero)" "ok:false:environment"
 
 [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAIL"
 [ "$fails" = 0 ]
