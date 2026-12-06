@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Stub claude for issue #374: draws Claude 2.1.337's account dialog and reacts to keys the way the real one does.
+
+$ACCT_STUB/<lane>.dialog  while it exists the lane shows the dialog. One word per option it offers, in order, out of
+                          exit login copy continue; `deaf` ignores every key; `noexit` stays open after Exit.
+$ACCT_STUB/<lane>.picks   one line per choice: exit, login, open-copy, open-continue, back, COPIED, CONTINUED
+$ACCT_STUB/<lane>.starts  one line per start: "fresh|resume SID"
+The confirm starts on Go Back and ignores keys for its first half second. Addresses are made up."""
+import json
+import os
+import select
+import sys
+import termios
+import time
+import tty
+
+a = sys.argv[1:]
+D = os.environ["ACCT_STUB"]
+HOME = os.environ["FLEET_CLAUDE_HOME"]
+name = a[a.index("-n") + 1] if "-n" in a else "unnamed"
+resume = "--resume" in a
+sid = a[a.index("--resume" if resume else "--session-id") + 1]
+CFG = os.path.join(D, name + ".dialog")
+ROWS = {"exit": "Exit Claude Code", "login": "Change login", "copy": "Copy to new@example.com and continue",
+        "continue": "Continue, and don't ask again for old@example.com → new@example.com"}
+
+
+def note(kind, text):
+    with open(os.path.join(D, "%s.%s" % (name, kind)), "a") as f:
+        f.write(text + "\n")
+
+
+def signed_in():
+    with open(os.path.join(HOME, ".claude.json")) as f:
+        return json.load(f)["oauthAccount"]
+
+
+os.makedirs(os.path.join(HOME, "sessions"), exist_ok=True)
+with open(os.path.join(HOME, "sessions", "%d.json" % os.getpid()), "w") as fh:
+    json.dump({"pid": os.getpid(), "sessionId": sid, "status": "idle"}, fh)
+note("starts", "%s %s" % ("resume" if resume else "fresh", sid))
+if not resume:
+    prompt = a[-1]
+    o = signed_in()
+    rows = [{"type": "session-owner", "sessionId": sid, "accountUuid": o["accountUuid"],
+             "organizationUuid": o["organizationUuid"]},
+            {"type": "user", "timestamp": "2026-01-01T10:00:00Z", "message": {"role": "user", "content": prompt}}]
+    if prompt.startswith("/goal "):
+        rows.append({"type": "user", "timestamp": "2026-01-01T10:00:01Z", "message": {
+            "role": "user", "content": "<local-command-stdout>Goal set: %s</local-command-stdout>" % prompt[6:]}})
+        rows.append({"type": "attachment", "timestamp": "2026-01-01T10:00:02Z", "attachment": {
+            "type": "goal_status", "met": False, "condition": prompt[6:]}})
+    os.makedirs(os.path.join(HOME, "projects", "slug"), exist_ok=True)
+    with open(os.path.join(HOME, "projects", "slug", sid + ".jsonl"), "w") as fh:
+        fh.write("".join(json.dumps(r) + "\n" for r in rows))
+
+tty.setcbreak(0)
+termios.tcflush(0, termios.TCIFLUSH)
+
+
+def key():
+    if not select.select([0], [], [], 0.1)[0]:
+        return None
+    b = os.read(0, 64)
+    return {b"\x1b[A": "up", b"\x1bOA": "up", b"\x1b[B": "down", b"\x1bOB": "down", b"\r": "enter", b"\n": "enter"}.get(b, "?")
+
+
+def draw(title, body, rows, at):
+    s = " " + "▔" * 60 + "\n " + title + "\n\n" + body + "\n"
+    s += "".join(" %s %s\n" % ("❯" if i == at else " ", r) for i, r in enumerate(rows))
+    sys.stdout.write("\033[2J\033[H" + s + "\n Enter to confirm · Esc to exit")
+    sys.stdout.flush()
+
+
+def menu(title, body, rows, at, arm=0.0, deaf=False):
+    born = time.time()
+    draw(title, body, rows, at)
+    while True:
+        k = key()
+        if not os.path.exists(CFG):
+            return None
+        if k is None or deaf or time.time() - born < arm:
+            continue
+        if k == "enter":
+            return at
+        at = max(0, at - 1) if k == "up" else min(len(rows) - 1, at + 1) if k == "down" else at
+        draw(title, body, rows, at)
+
+
+def dialog(words):
+    opts = [w for w in words if w in ROWS]
+    at = 0
+    while True:
+        at = menu("This session belongs to another account",
+                  " Started as    old@example.com\n Logged in as  new@example.com\n",
+                  [ROWS[w] for w in opts], at, deaf="deaf" in words)
+        if at is None:
+            return
+        w = opts[at]
+        if w == "exit":
+            note("picks", "exit")
+            if "noexit" in words:
+                time.sleep(300)
+            sys.exit(0)
+        if w == "login":
+            note("picks", "login")
+            continue
+        note("picks", "open-" + w)
+        title = "Copy this session to new@example.com?" if w == "copy" else "Continue this session as new@example.com?"
+        yes = menu(title, " Continuing this conversation in a new account shares its history, including the files that\n"
+                   " Claude read, with that account.\n", ["Continue", "Go Back"], 1, arm=0.5)
+        if yes == 0:
+            note("picks", "COPIED" if w == "copy" else "CONTINUED")
+            os.remove(CFG)
+            return
+        note("picks", "back")
+
+
+def prompt_box():
+    sys.stdout.write("\033[2J\033[H> ")
+    sys.stdout.flush()
+
+
+prompt_box()
+end = time.time() + 600
+while time.time() < end:
+    if os.path.exists(CFG):
+        with open(CFG) as fh:
+            words = fh.read().split()
+        dialog(words)
+        prompt_box()
+    elif key() == "enter":
+        prompt_box()

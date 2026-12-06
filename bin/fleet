@@ -18,6 +18,10 @@
 #   fleet stop <name> [--keep-sides]                    kill that lane's pane; its running side runs are killed first
 #                                                       (or kept as status=orphan with --keep-sides)
 #   fleet send <to> <text>                              message a lane (reopens it if parked), sender is $FLEET_NAME
+#   fleet account-dialog status|answer NAME [--mode continue|fresh]|ensure|run
+#                                                       get Claude lanes past 'This session belongs to another account',
+#                                                       between the owner's own macsub accounts only (issue #374);
+#                                                       roles.toml account_dialog = off (default) | fresh | continue
 #   fleet goal-rearm <name> [--turns N]                 type a Claude goal lane's /goal back from its roster goalFile,
 #                                 fresh from fleet-goal condition (issue #259; ROUTE or the human). Never types over text.
 #                                 Prints a start line, waits up to 90s for idle, ends with OK/SKIP/FAIL; exit 0 only on OK (#322).
@@ -805,7 +809,8 @@ cmd_launch() {
   # fleet restore, fleet desks up); it and a desk launch are not explicit launches for the spend guard.
   local gpath= relaunch=0 mgoal=
   if [ "$mode" = goal ] && [ "$role" = worker ]; then gpath=$(goal_path_of "$text"); fi
-  if [ "$mode" = resume ] || { [ "$mode" = prompt ] && [ "$arg" = "$STATE/handoff/$name.md" ]; }; then relaunch=1; fi
+  if [ "$mode" = resume ] || { [ "$mode" = prompt ] && [ "$arg" = "$STATE/handoff/$name.md" ]; } \
+     || { [ "$mode" = goal ] && [ "$arg" = "$STATE/handoff/$name.goal.txt" ]; }; then relaunch=1; fi  # goal: fleet reopen --fresh --with-goal (issue #374)
   # the model lookup's goal: this launch's, else (a worker's relaunch) the goalFile its goal launch left in the roster,
   # so a reopen under cost mode keeps the complexity's model instead of falling to the no-goal sonnet
   mgoal=$gpath
@@ -1329,6 +1334,8 @@ EOF
 
   local goal=n/a
   if [ "$mode" = goal ]; then goal=unverified; fi
+  # issue #374: the account-dialog watcher, before the proof (which may stop at that dialog); nothing while it is off
+  if [ "$cli" = claude ]; then acctdlg ensure 2>/dev/null | grep '^WARN' >&2 || true; fi
 
   if [ "$noproof" = 0 ]; then
     case $cli in
@@ -1388,7 +1395,9 @@ env_check() { # pid -> sets $miss (empty = all checks passed) and $envskip (non-
 
 # pane -> 2 workspace-trust dialog, 3 Bypass Permissions accept dialog, 4 LSP plugin recommendation, 5 plugin-hint
 # recommendation, 6 another-account dialog on resume (issue #353), 1 none. 4 and 5 (issue #69) are only named, never
-# answered: install/claude.sh turns them off. 6 is only named too: picking an account is AUTH's sign-in choice.
+# answered: install/claude.sh turns them off. 6 is AUTH's, unless roles.toml account_dialog lets the kit answer it
+# between the owner's own vaulted accounts (issue #374, lib/fleet_account_dialog.py).
+acctdlg() { env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" python3 "$ROOT/lib/fleet_account_dialog.py" "$@"; }
 claude_dialog() {
   local txt
   txt=$(tm capture-pane -p -t "$1" 2>/dev/null || true)
@@ -1414,7 +1423,10 @@ claude_dialog_why() { # code [lane] -> what the pane is waiting at, and the key 
   case $1 in
     4) echo "Claude's LSP plugin recommendation dialog (\"Install this LSP plugin?\"); answer it in the pane (fleet attach), and stop it for good with lspRecommendationDisabled=true in ~/.claude.json (install/claude.sh sets it)" ;;
     5) echo "Claude's plugin recommendation dialog (a command's plugin hint); answer it in the pane (fleet attach), and stop it for good with claudeCodeHints.disabled=true in ~/.claude.json (install/claude.sh sets it)" ;;
-    6) echo "Claude's 'This session belongs to another account' dialog (the session was started under another Claude login); hand it to AUTH: fleet auth ask --what \"$2: Claude account dialog on resume\". The kit never answers it" ;;
+    6) if acctdlg takes "$2" >/dev/null 2>&1; then
+         echo "Claude's 'This session belongs to another account' dialog; the account-dialog watcher takes it from here (fleet account-dialog status)"; return 0
+       fi
+       echo "Claude's 'This session belongs to another account' dialog (the session was started under another Claude login); hand it to AUTH: fleet auth ask --what \"$2: Claude account dialog on resume\". The kit does not answer it here (roles.toml account_dialog, fleet account-dialog status)" ;;
   esac
 }
 
@@ -1465,6 +1477,10 @@ proof_claude() { # name sid pane mode pane_pid
     # <claude home>/sessions/<pid>.json with this pid, which is only written once the session is past both dialogs.
     local reg; reg=$(claude_home)/sessions/$pid.json
     poll 'claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1' "$PROOF_T" || rc=$?
+    if [ "${rc:-0}" = 6 ] && acctdlg proof "$name" >/dev/null 2>&1; then  # issue #374: past it; wait for the registration
+      rc=0
+      poll 'claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1' "$PROOF_T" || rc=$?
+    fi
     case ${rc:-0} in
       0) ;;
       2) trust_dialog_die "$name" "$pid" "$pane" " (resume)" ;;
@@ -2089,6 +2105,9 @@ case $sub in
     exec python3 "$ROOT/lib/fleet_mesh.py" send "${FLEET_NAME:-${FLEET_ROUTE:-ROUTE}}" "$1" "${*:2}" ;;
   goal-rearm) role_guard goal-rearm; { [ $# -eq 1 ] || { [ $# -eq 3 ] && [ "$2" = --turns ]; }; } || die "usage: fleet goal-rearm <name> [--turns N]"
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_mesh.py" goal-rearm "$1" --now "${@:2}" ;;  # issue #259
+  account-dialog) # issue #374: status|answer|ensure|run. Keys into a lane's pane: the human, ROUTE or AUTH
+    case ${1:-}:${FLEET_ROLE:-} in answer:|answer:route|answer:auth|run:|run:route|run:auth) ;; answer:*|run:*) die "role $FLEET_ROLE can't account-dialog $1" ;; esac
+    acctdlg "$@" ;;
   listen) exec python3 "$ROOT/lib/fleet_listen.py" "$@" ;;
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
   desks) case ${1:-} in status|restart|off-list) ;; *) role_guard "desks ${1:-}" ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart guards itself (issue #161)

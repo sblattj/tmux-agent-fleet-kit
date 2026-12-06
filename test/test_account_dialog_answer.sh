@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Tests for issue #374: after a Claude login change between the owner's own macsub accounts no lane stays at Claude's
+# 'This session belongs to another account' dialog, running or resumed, with no human step.
+#   (A) off (the default): the dialog is left alone, no watcher runs, a resume still fails its proof naming AUTH
+#   (B) continue, a running lane: the watcher, started by fleet launch, picks Continue; same session and pane; never Copy
+#   (C) continue, a resumed lane: the launch proof itself gets past it and fleet reopen succeeds
+#   (D) an account outside the vault, another organization, no vault: no key at all, one ask to AUTH
+#   (E) Continue not offered: Exit, then a fresh start from a new handoff, the goal set again, and a note in the inbox
+#   (F) an active goal whose goal file is gone: not exited, AUTH asked
+#   (G) the dialog takes no key: three tries, then one ask to AUTH
+#   (H) a desk goes back through fleet desks up, into its own window
+#   (I) the one-lane verb works with the setting off, and only for the human, ROUTE and AUTH
+#   (J) quoted dialog text in a pane gets no key; the watcher ends when the setting goes off
+#   control: the stub records a Copy when Copy is what the keys pick, so "never Copy" can fail
+# Private tmux server, HOME, FLEET_STATE and macsub vault. Stub claude (stubs/claude-account). Every wait is bounded.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+FLEET=${ACCT_TEST_FLEET:-$HERE/../bin/fleet}
+T=$(mktemp -d "${TMPDIR:-/tmp}/acda.XXXXXX"); T=$(cd "$T" && pwd -P)
+for v in $(env | sed -n 's/^\(FLEET_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
+unset TMUX TMUX_PANE MACSUB_HOME CLAUDE_CONFIG_DIR
+export HOME=$T/home FLEET_STATE=$T/state FLEET_TMUX_SOCKET=acda-$$ FLEET_TMUX_SESSION=acda
+export FLEET_CLAUDE_HOME=$HOME/.claude FLEET_CLAUDE_BIN=$HERE/stubs/claude-account ACCT_STUB=$T/stub
+export FLEET_ROLES_FILE=$T/roles.toml FLEET_ACCOUNT_DIALOG_POLL=0.5 FLEET_PROOF_TIMEOUT=20 FLEET_STOP_WAIT=0
+export FLEET_DESK_PASSTHROUGH=0 FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp FLEET_SIDE_WATCH_SPAWN=0
+export FLEET_BG_SESSION=acdabg
+W=$T/work; V=$HOME/.macsub/accounts; R=$FLEET_STATE/roster.json
+mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$V" "$W" "$ACCT_STUB"
+. "$HERE/reap_run_procs.sh"
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
+  reap_run_procs "$T"
+  if [ -n "${ACCT_KEEP:-}" ]; then echo "kept $T"; else rm -rf "${T:?}"; fi
+  exit "$rc"
+}
+trap cleanup EXIT
+tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
+tm new-session -d -s keep -x 160 -y 50 "sleep 100000"
+
+FAILS=0
+t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi; }
+has() { printf '%s' "$1" | grep -qF -- "$2"; }
+until_ok() { local n=$1; shift; while [ "$n" -gt 0 ]; do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; n=$((n-1)); done; return 1; }
+not() { ! "$@"; }
+pane() { jq -r --arg n "$1" '.[$n].pane // ""' "$R"; }
+sid() { jq -r --arg n "$1" '.[$n].session_id // ""' "$R"; }
+picks() { cat "$ACCT_STUB/$1.picks" 2>/dev/null | tr '\n' ' '; }
+nasks() { cat "$FLEET_STATE"/inbox/*.jsonl 2>/dev/null | grep -F "$1: Claude account dialog" -c; }
+asked_once() { [ "$(nasks "$1")" = 1 ]; }
+shows() { tm capture-pane -p -t "$1" | grep -qF -- "$2"; }
+at_dialog() { shows "$(pane "$1")" "belongs to another account"; }
+running() { "$FLEET" account-dialog status | grep -qx "watcher running"; }
+gave_up() { jq -e --arg n "$1" '.[$n].gaveUp' "$FLEET_STATE/account-dialog/tries.json"; }
+setting() { if [ "$1" = off ]; then : > "$FLEET_ROLES_FILE"; else printf 'account_dialog = "%s"\n' "$1" > "$FLEET_ROLES_FILE"; fi; }
+login() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "${2:-$1}" > "$FLEET_CLAUDE_HOME/.claude.json"; }
+vaulted() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "$1" > "$V/$1.json"; }
+lane() { printf 'work on it\n' > "$T/$1.txt"; "$FLEET" launch --dir "$W" "$1" prompt "$T/$1.txt" 2>&1; }  # started under the login of now
+dialog() { local n=$1; shift; printf '%s\n' "$*" > "$ACCT_STUB/$n.dialog"; }
+ALL="exit login copy continue"
+
+vaulted a; vaulted b; login a
+
+# --- (A)
+setting off
+out=$(lane acda-off); t "A: a lane launches with the setting off" has "$out" "OK acda-off" || echo "$out"
+login b; dialog acda-off $ALL
+t "A: the dialog shows" until_ok 40 at_dialog acda-off
+t "A: no watcher runs" not running
+"$FLEET" tick >/dev/null 2>&1
+t "A: tick starts none either" not running
+t "A: no key was sent" test -z "$(picks acda-off)"
+"$FLEET" stop acda-off >/dev/null 2>&1
+out=$("$FLEET" reopen acda-off 2>&1); rc=$?
+t "A: a resume at the dialog fails its proof and names AUTH" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "fleet auth ask"' _ "$rc" "$out" || echo "$out"
+
+# --- (I), the setting still off
+out=$(FLEET_ROLE=worker FLEET_NAME=x "$FLEET" account-dialog answer acda-off --mode continue 2>&1)
+t "I: a worker can't answer" has "$out" "can't account-dialog answer"
+out=$("$FLEET" account-dialog answer acda-off 2>&1)
+t "I: without --mode the off setting refuses" has "$out" "the setting is off"
+s0=$(sid acda-off)
+out=$("$FLEET" account-dialog answer acda-off --mode continue 2>&1)
+t "I: answer --mode continue gets the one lane past it" has "$out" "OK account-dialog acda-off: continued" || echo "$out"
+t "I: picked Continue and nothing else" test "$(picks acda-off)" = "open-continue CONTINUED "
+t "I: same session id" test "$(sid acda-off)" = "$s0"
+
+# --- control: the stub can be made to Copy
+dialog acda-off $ALL; until_ok 40 at_dialog acda-off
+p=$(pane acda-off); tm send-keys -t "$p" Down; sleep 0.3; tm send-keys -t "$p" Down; sleep 0.3; tm send-keys -t "$p" Enter
+until_ok 40 shows "$p" "Copy this session to"; sleep 0.8; tm send-keys -t "$p" Up; sleep 0.3; tm send-keys -t "$p" Enter
+t "control: keys that pick Copy are recorded as COPIED" until_ok 40 grep -qx COPIED "$ACCT_STUB/acda-off.picks"
+# the kit, finding the Copy confirm open, goes back and takes Continue
+: > "$ACCT_STUB/acda-off.picks"; dialog acda-off $ALL; until_ok 40 at_dialog acda-off
+tm send-keys -t "$p" Down; sleep 0.3; tm send-keys -t "$p" Down; sleep 0.3; tm send-keys -t "$p" Enter
+until_ok 40 shows "$p" "Copy this session to"
+out=$("$FLEET" account-dialog answer acda-off --mode continue 2>&1)
+t "an open Copy confirm is left by Go Back, then Continue" test "$(picks acda-off)" = "open-copy back open-continue CONTINUED " || picks acda-off
+
+# --- (B)
+setting continue; login a
+out=$(lane acda-run); t "B: a lane launches" has "$out" "OK acda-run" || echo "$out"
+t "B: fleet launch started the watcher" until_ok 40 running
+s0=$(sid acda-run); p0=$(pane acda-run)
+login b; dialog acda-run $ALL
+t "B: the running lane gets past it with no human step" until_ok 120 grep -qx CONTINUED "$ACCT_STUB/acda-run.picks"
+t "B: Continue only, never Copy" test "$(picks acda-run)" = "open-continue CONTINUED "
+t "B: same session and pane" test "$(sid acda-run) $(pane acda-run)" = "$s0 $p0"
+t "B: one log line" until_ok 40 bash -c '[ "$(grep -c "account-dialog acda-run: continued" "$1")" = 1 ]' _ "$FLEET_STATE/log/fleet.log"
+t "B: the log has no account id or address" not grep -Eq 'acct-|org-|@example' "$FLEET_STATE/log/fleet.log"
+
+# --- (C)
+"$FLEET" stop acda-run >/dev/null 2>&1; : > "$ACCT_STUB/acda-run.picks"; dialog acda-run $ALL
+out=$("$FLEET" reopen acda-run 2>&1); rc=$?
+t "C: a resume gets past the dialog and the reopen succeeds" test "$rc" = 0 || echo "$out"
+t "C: Continue only, same session" test "$(picks acda-run)|$(sid acda-run)" = "open-continue CONTINUED |$s0"
+
+# --- (D)
+login x; out=$(lane acda-unk); login b; dialog acda-unk $ALL
+t "D: a session of an unknown account goes to AUTH" until_ok 80 gave_up acda-unk
+login a; out=$(lane acda-org); login a other; dialog acda-org $ALL
+t "D: the signed-in account in an organization not in the vault goes to AUTH" until_ok 80 gave_up acda-org
+login b; mv "$V" "$V.off"; login a; out=$(lane acda-nov); login b; dialog acda-nov $ALL
+t "D: no vault goes to AUTH" until_ok 80 gave_up acda-nov
+mv "$V.off" "$V"
+t "D: not one key in any of them" test -z "$(picks acda-unk)$(picks acda-org)$(picks acda-nov)"
+for n in acda-unk acda-org acda-nov; do t "D: $n asked AUTH once" until_ok 40 asked_once $n || nasks $n; done
+
+# --- (E)
+G=$T/lane.goal.json
+"$HERE/../bin/fleet-goal" new "$G" --goal "fix the widget" --report-to ROUTE >/dev/null 2>&1
+"$HERE/../bin/fleet-goal" condition "$G" --turns 77 > "$T/cond.txt"
+login a
+out=$("$FLEET" launch --dir "$W" acda-goal goal "$T/cond.txt" 2>&1); t "E: a goal lane launches" has "$out" "OK acda-goal" || echo "$out"
+s0=$(sid acda-goal); login b; dialog acda-goal exit login copy
+t "E: Exit is picked" until_ok 120 grep -qx exit "$ACCT_STUB/acda-goal.picks"
+rm -f "$ACCT_STUB/acda-goal.dialog"
+t "E: a fresh start follows" until_ok 160 grep -q "account-dialog acda-goal: fresh: .*goal set again" "$FLEET_STATE/log/fleet.log" || tail -5 "$FLEET_STATE/log/fleet.log"
+s1=$(sid acda-goal); TR=$FLEET_CLAUDE_HOME/projects/slug/$s1.jsonl
+t "E: a new session" test -n "$s1" -a "$s1" != "$s0"
+t "E: the goal is set again on the same goal file and turn bound" bash -c 'grep -q "Goal set:" "$1" && grep -qF "$2" "$1" && grep -q "stop after 77 turns" "$1"' _ "$TR" "$G"
+t "E: the new session is pointed at the handoff" grep -qF "$FLEET_STATE/handoff/acda-goal.md" "$TR"
+t "E: the lane has the note in its inbox" until_ok 40 grep -q "fresh start of acda-goal" "$FLEET_STATE/inbox/acda-goal.jsonl"
+t "E: Exit only, never Copy" test "$(picks acda-goal)" = "exit "
+
+# --- (F)
+login a; "$FLEET" launch --dir "$W" acda-lost goal "$T/cond.txt" >/dev/null 2>&1
+mv "$G" "$G.gone"; login b; dialog acda-lost exit login copy
+t "F: an active goal without its goal file ends at AUTH" until_ok 160 gave_up acda-lost
+t "F: and was not exited" test -z "$(picks acda-lost)"
+mv "$G.gone" "$G"
+
+# --- (G)
+login a; out=$(lane acda-deaf); login b; dialog acda-deaf $ALL deaf
+t "G: a dialog that takes no key ends at AUTH" until_ok 480 gave_up acda-deaf
+t "G: after three tries" test "$(jq -r '."acda-deaf".fails' "$FLEET_STATE/account-dialog/tries.json")" = 3
+t "G: AUTH is asked once" until_ok 40 asked_once acda-deaf || nasks acda-deaf
+
+# --- (H)
+login a; out=$("$FLEET" desks up --no-proof --dir "$W" --only learn 2>&1)
+t "H: LEARN is up" test -n "$(pane LEARN)" || echo "$out"
+s0=$(sid LEARN); login b; dialog LEARN exit login copy
+t "H: Exit is picked" until_ok 120 grep -qx exit "$ACCT_STUB/LEARN.picks"
+rm -f "$ACCT_STUB/LEARN.dialog"
+t "H: the desk starts fresh" until_ok 200 grep -q "account-dialog LEARN: fresh" "$FLEET_STATE/log/fleet.log" || tail -5 "$FLEET_STATE/log/fleet.log"
+t "H: a new session in window deskB" bash -c '[ "$1" != "$2" ] && [ "$3" = deskB ]' _ "$s0" "$(sid LEARN)" "$(tm display-message -p -t "$(pane LEARN)" '#{window_name}')"
+
+# --- (J)
+tm new-window -d -t keep: -n quote "printf '● it said: This session belongs to another account, Exit Claude Code\n> '; cat > $T/typed"
+qp=$(tm display-message -p -t keep:quote '#{pane_id}')
+jq --arg p "$qp" '."acda-quote" = (."acda-run" | .pane = $p | .name = "acda-quote")' "$R" > "$R.n" && mv "$R.n" "$R"
+sleep 2  # four polls of the watcher
+t "J: quoted dialog text gets no key" test ! -s "$T/typed"
+t "J: the watcher still runs" running
+setting off
+t "J: the watcher ends when the setting goes off" until_ok 80 not running
+t "never Copy, in any lane the kit answered" not grep -lx COPIED "$ACCT_STUB"/acda-run.picks "$ACCT_STUB"/acda-goal.picks "$ACCT_STUB"/LEARN.picks "$ACCT_STUB"/acda-off.picks
+
+echo "fails=$FAILS"
+[ "$FAILS" = 0 ]

@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""fleet account-dialog (issue #374): get a Claude lane past 'This session belongs to another account', with no human.
+
+After a Claude login change, a running or resumed Claude session stops at that dialog. This answers it, only when the
+account the session was started under AND the account signed in now are both in the owner's own macsub vault.
+
+  fleet account-dialog status                  the setting, the watcher and the failed tries per lane
+  fleet account-dialog answer NAME [--mode M]  one lane, once (ROUTE, AUTH or the human); --mode works with the setting off
+  fleet account-dialog ensure                  start the watcher unless it runs or the setting is off
+  fleet account-dialog run [--once] [--poll S] the watcher
+
+Setting: roles.toml, top level, `account_dialog`:
+  off       (kit default) nothing is pressed; the dialog is AUTH's, as before
+  fresh     Exit Claude Code, then a fresh start from a new handoff (`fleet handoff`, `fleet reopen --fresh`); a goal lane
+            gets its /goal again, a desk goes back to its own place
+  continue  Claude's own 'Continue, and don't ask again for A -> B' where the dialog offers it (same session id; Claude
+            saves the approval and shares the session's history with the signed-in account), else as fresh
+'Copy to <account> and continue' is never confirmed, whatever the setting.
+
+Vault: ${MACSUB_HOME:-~/.macsub}/accounts/*.json; only oauthAccount.accountUuid and organizationUuid are read, compared
+with the last session-owner row of the transcript and with the signed-in account in Claude's config. No vault, no owner
+row or an account outside the vault: no key is sent and AUTH gets one ask.
+
+What drives it: the watcher, a plain process (no model) in the tmux session `<fleet session>-bg`, reads every live
+Claude lane's pane each POLL seconds, desks first. `fleet launch`, `fleet desks up` and `fleet tick` start it when it is
+not running. It stops by itself once the setting is off. The launch proof of a resume also presses Continue itself.
+A key goes out only after the same dialog was read again, under the pane's typing lock, never while a person types
+there. MAX_FAILS failed tries on a session in its pane, then one ask to AUTH and no more keys there until it gets past it.
+State: $FLEET_STATE/account-dialog/{tries.json, run.lock, run.pid}; each answer is one line in the mesh log.
+Python 3.8+ stdlib only.
+"""
+import argparse
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import fleet_mesh as mesh  # noqa: E402
+import fleet_roles  # noqa: E402
+import fleet_session_owner as owner  # noqa: E402
+
+FROM = "account-dialog"
+POLL = 10
+MAX_FAILS = 3
+MODES = ("fresh", "continue")
+DESK_ORDER = ("AUTH", "ROUTE", "DECIDE") + tuple(d for d in fleet_roles.DESKS if d not in ("AUTH", "ROUTE", "DECIDE"))
+# what the watcher's tmux window must see of the starter's environment (the tmux server's own may be older)
+PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
+            "XDG_CONFIG_HOME", "MACSUB_HOME", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON", "CLAUDE_CONFIG_DIR",
+            "FLEET_CLAUDE_BIN", "FLEET_BIN", "FLEET_ROUTE", "FLEET_DECIDE", "FLEET_PROOF_TIMEOUT",
+            "FLEET_ACCOUNT_DIALOG_POLL")
+
+
+def mode():
+    """off, fresh or continue (an invalid roles.toml is off: fleet_roles falls back to the kit default)."""
+    return fleet_roles.resolve("account_dialog")[0] or "off"
+
+
+# ---------------------------------------------------------------- whose accounts
+
+def vault():
+    """{(accountUuid, organizationUuid)} of the owner's macsub accounts; empty without macsub. Nothing else is kept."""
+    home = os.environ.get("MACSUB_HOME") or os.path.join(os.path.expanduser("~"), ".macsub")
+    out = set()
+    for p in glob.glob(os.path.join(glob.escape(home), "accounts", "*.json")):
+        try:
+            with open(p) as f:
+                ids = owner.ids_of((json.load(f) or {}).get("oauthAccount"))
+        except (OSError, ValueError, AttributeError):
+            continue
+        if ids:
+            out.add(ids)
+    return out
+
+
+def refusal(sid):
+    """None when the session's account and the signed-in one are both vaulted, else why not (no ids, no names)."""
+    v = vault()
+    if not v:
+        return "no macsub vault to check the accounts against"
+    started, now = owner.session_owner_ids(sid), owner.signed_in_ids()
+    if not started:
+        return "the session's transcript does not say which account started it"
+    if not now:
+        return "no readable signed-in Claude account"
+    if started not in v:
+        return "the session was started under an account that is not in the macsub vault"
+    if now not in v:
+        return "the signed-in account is not in the macsub vault"
+    return None
+
+
+# ---------------------------------------------------------------- the keys
+
+def _look(pane):
+    """(dialog or None, why no key may be sent or None)."""
+    got = mesh._read_screen(pane)
+    if got is None or got[0] is None:
+        return None, "could not read pane %s" % pane
+    d = mesh.account_dialog_parse(got[0])
+    if got[3]:
+        return d, "the pane is in copy mode"
+    if mesh.human_active(pane):
+        return d, "someone is typing in the pane"
+    return d, None
+
+
+def _key(pane, key):
+    return mesh._run(mesh._tmux_argv("send-keys", "-t", pane, key))[0]
+
+
+def _changed(pane, was, secs):
+    """Poll until the dialog differs from `was`, at most secs. The last one read."""
+    end = time.time() + secs
+    while True:
+        d, _ = _look(pane)
+        if d != was or time.time() > end:
+            return d
+        time.sleep(0.1)
+
+
+CHANGED = "the dialog changed"
+SLOW = "the dialog did not take the keys in time"
+
+
+def _pick(pane, kind, option, end, gate=None):
+    """Put the cursor on `option` of screen `kind`, read it there twice, then (gate() still None) press Enter.
+    None when Enter went out and the screen changed, else why not."""
+    while time.time() < end:
+        d, busy = _look(pane)
+        if busy:
+            return busy
+        if not d or d["kind"] != kind or option not in d["options"]:
+            return CHANGED
+        if d["cursor"] is None:
+            time.sleep(0.1)
+            continue
+        if d["cursor"] != option:
+            down = d["options"].index(option) > d["options"].index(d["cursor"])
+            _key(pane, "Down" if down else "Up")
+            _changed(pane, d, 1.0)
+            continue
+        time.sleep(0.15)
+        why = gate() if gate else None
+        if why:
+            return "refused: " + why
+        again, busy = _look(pane)  # the last read before Enter
+        if busy:
+            return busy
+        if again != d:
+            continue
+        _key(pane, "Enter")
+        if _changed(pane, d, 1.5) != d:
+            return None
+        # Claude ignores keys on the confirm for its first half second: read it again and press again
+    return SLOW
+
+
+def _pane_there(pane):
+    out = mesh._tmux_out("list-panes", "-a", "-F", "#{pane_id}")
+    if out is None:  # no answer is proof only when the server itself is gone (this was its last pane)
+        ok, why = mesh._run(mesh._tmux_argv("list-panes", "-a"))
+        return not (not ok and ("no server running" in why or "error connecting" in why))
+    return pane in out.split()
+
+
+def press(pane, sid, want):
+    """Answer the dialog in `pane` with want = "continue" or "exit". One of: "continued", "exited", "gone" (no dialog),
+    "not-offered" (no Continue option), "busy: ..." (try later), "refused: ..." (accounts), "failed: ..."."""
+    def gate():  # read again right before each Enter: a swap can land in between
+        return refusal(sid)
+    with mesh._PaneLock(pane) as got:
+        if not got:
+            return "busy: another sender is typing into %s" % pane
+        why = gate()
+        if why:
+            return "refused: " + why
+        end, confirmed, last = time.time() + 25, False, SLOW
+        while time.time() < end:
+            d, busy = _look(pane)
+            if not d:
+                if not _pane_there(pane):
+                    return "failed: the pane closed at the dialog"
+                time.sleep(0.5)  # not a redraw between two screens
+                if _look(pane)[0]:
+                    continue
+                return "continued" if confirmed else "gone"
+            if busy:
+                return "busy: " + busy
+            if d["kind"] == "main":
+                if want not in d["options"]:
+                    return "not-offered"
+                r = _pick(pane, "main", want, end, gate)
+                if want == "exit" and r is None:
+                    while time.time() < end + 10:
+                        if not _pane_there(pane):
+                            return "exited"
+                        time.sleep(0.2)
+                    return "failed: Exit was picked but the pane is still there"
+            elif d["kind"] == "confirm-continue" and want == "continue":
+                r = _pick(pane, d["kind"], "yes", end, gate)
+                confirmed = confirmed or r is None
+            else:  # a Copy confirm, one whose title is not known, or any confirm when the answer is Exit
+                r = _pick(pane, d["kind"], "back", end)
+            if r and r.startswith("refused"):
+                return r
+            if r and r != CHANGED:
+                last = r
+        return "failed: " + last
+
+
+# ---------------------------------------------------------------- Exit, then a fresh start
+
+def _fleet_run(*args, timeout=300, **env):
+    fleet = os.environ.get("FLEET_BIN") or os.path.join(os.path.dirname(HERE), "bin", "fleet")
+    e = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME")}
+    e.update(env, FLEET_STATE=mesh.state_dir())
+    try:
+        p = subprocess.run([fleet] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=e,
+                           stdin=subprocess.DEVNULL, timeout=timeout, universal_newlines=True)
+    except (subprocess.TimeoutExpired, OSError) as x:
+        return False, str(x)[:200]
+    lines = [ln for ln in (p.stdout or "").splitlines() if ln.strip()]
+    fail = [ln for ln in lines if ln.startswith("FAIL")]
+    return p.returncode == 0, ((fail or lines or ["exit %d" % p.returncode])[-1])[:300]
+
+
+def handoff_path(name):
+    return os.path.join(mesh.state_dir(), "handoff", mesh._check_name(name) + ".md")
+
+
+def goal_path(name):
+    """The /goal line of a fresh start; bin/fleet takes a launch from this very path as a relaunch."""
+    return os.path.join(mesh.state_dir(), "handoff", mesh._check_name(name) + ".goal.txt")
+
+
+def goal_condition(name, entry, sid):
+    """The /goal line a fresh start of this lane needs, or None when it has no active goal. Raises when the goal is
+    active but its goal file can't be found: exiting then would lose the goal."""
+    state, cond, _ = mesh.transcript_goal(sid)
+    if state != "active":
+        return None
+    m = re.search(r"Work the living goal file (/\S+\.json)\. Read it", cond or "")
+    g = m.group(1) if m else entry.get("goalFile")
+    if not g or not os.path.isfile(g):
+        raise RuntimeError("its goal is active but the goal file was not found")
+    with open(g) as f:
+        rep = (json.load(f) or {}).get("reportTo") or ""
+    line = mesh.rearm_condition({"goal": os.path.abspath(g), "reportTo": rep}, cond)
+    more = " Your predecessor's handoff is %s: read it first." % handoff_path(name)
+    return line + more if len(line) + len(more) <= 4000 else line
+
+
+def _relay_parent(name):
+    """True when the relay agent runs as a side run of this lane: it ends with the lane's pane (issue #361)."""
+    d = mesh.state_dir()
+    try:
+        with open(os.path.join(d, "relay", "agent", "side.json")) as f:
+            side = json.load(f).get("id")
+        row = {}
+        with open(os.path.join(d, "sides.jsonl")) as f:
+            for ln in f:
+                r = json.loads(ln) if ln.strip() else {}
+                if side and r.get("id") == side:
+                    row.update(r)
+        return row.get("parent") == name and row.get("status") == "running"
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def fresh(name, entry, sid, pane):
+    """Write the handoff (and the goal line), pick Exit, reopen fresh. Nothing is pressed unless both are on disk."""
+    why = refusal(sid)
+    if why:
+        return "refused: " + why
+    hp = handoff_path(name)
+    try:
+        cond = goal_condition(name, entry, sid) if (entry.get("role") or "worker") == "worker" else None
+        if os.path.exists(hp):
+            shutil.copy2(hp, hp[:-3] + ".prev.md")
+        t0 = time.time()
+        ok, out = _fleet_run("handoff", name, timeout=120)
+        if not ok or not os.path.isfile(hp) or not os.path.getsize(hp) or os.path.getmtime(hp) < t0 - 2:
+            return "failed: no new handoff, so nothing was pressed (%s)" % out
+        args = ["reopen", name, "--fresh"]
+        if cond:
+            mesh._atomic_write(goal_path(name), cond + "\n")
+            args.append("--with-goal")
+    except Exception as e:
+        return "failed: %s, so nothing was pressed" % e
+    relay = _relay_parent(name)
+    res = press(pane, sid, "exit")
+    if res != "exited":
+        return res
+    for left in (1, 0):  # the ended Claude may hold the lane's name for a moment
+        ok, out = _fleet_run(*args, FLEET_REOPEN_NO_SPEND_GUARD="1")
+        new = (mesh.load_roster().get(name) or {}).get("pane")
+        if ok or not left or (new and new != pane and _pane_there(new)):
+            break
+        time.sleep(3)
+    if relay:
+        rok, rout = _fleet_run("relay", "start", "--parent", name, timeout=60)
+        mesh.log("account-dialog %s: relay agent start: %s" % (name, "ok" if rok else rout))
+    if not ok:
+        return "stopped: Exit was picked and the handoff is %s, but the fresh start failed (%s)" % (hp, out)
+    try:
+        mesh.deliver(FROM, name, "You are a fresh start of %s: the Claude login changed and the old session was closed. "
+                     "Your predecessor's handoff is %s. Read it and your unread inbox, then go on." % (name, hp))
+    except Exception as e:
+        mesh.log("account-dialog %s: the fresh-start note was not sent: %s" % (name, e))
+    return "fresh: new session from %s%s" % (hp, ", goal set again" if cond else "")
+
+
+# ---------------------------------------------------------------- one lane, with its failed tries
+
+def _dir():
+    d = os.path.join(mesh.state_dir(), "account-dialog")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def load_tries():
+    try:
+        with open(os.path.join(_dir(), "tries.json")) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_try(name, row):
+    d = load_tries()
+    if row is None and name not in d:
+        return
+    d.pop(name, None)
+    if row is not None:
+        d[name] = row
+    mesh._atomic_write(os.path.join(_dir(), "tries.json"), json.dumps(d, indent=2, sort_keys=True) + "\n")
+
+
+def gave_up(name, sid, pane):
+    """The tries are per session and pane: a reopen onto the dialog again is a new case."""
+    r = load_tries().get(name) or {}
+    return r.get("sid") == sid and r.get("pane") == pane and bool(r.get("gaveUp"))
+
+
+def _hand_over(name, res):
+    """One ask: to AUTH; to ROUTE when the lane is AUTH, when AUTH can't be asked, or when the lane is simply down."""
+    if res.startswith("stopped"):
+        todo = "Look at it (fleet ls); if it is down: fleet reopen %s --fresh" % name
+    elif name == "AUTH":
+        todo = "AUTH itself is stopped there: answer it in the pane (fleet attach AUTH)"
+    else:
+        ok, out = _fleet_run("auth", "ask", "--what", "%s: Claude account dialog, the kit did not get past it" % name,
+                             "--why", res, timeout=60, FLEET_NAME=name)
+        if ok:
+            return
+        todo = "AUTH could not be asked (%s): hand it over with fleet auth ask" % out
+    to = mesh.orch_name()
+    if name == to:
+        to = os.environ.get("FLEET_DECIDE") or "DECIDE"
+    mesh.deliver(FROM, to, "ACCOUNT-DIALOG %s: %s. %s" % (name, res, todo))
+
+
+def entry_of(name):
+    """(entry, sid, pane) of a live Claude tmux lane, or None. sid is what its process runs now."""
+    e = mesh.load_roster().get(name)
+    if (not isinstance(e, dict) or (e.get("cli") or "claude") != "claude" or e.get("transport") == "acp"
+            or e.get("status", "live") != "live" or not e.get("pane") or not e.get("session_id")):
+        return None
+    return e, mesh.swapped_session(e) or e["session_id"], e["pane"]
+
+
+def handle(name, how, only_continue=False):
+    """Answer lane `name`'s dialog by mode `how`. The result string; "none" when its pane shows no dialog."""
+    got = entry_of(name)
+    if not got:
+        return "none"
+    e, sid, pane = got
+    if not _look(pane)[0]:
+        return "none"
+    if mesh.lane_parking(name):
+        return "busy: the lane is being parked"
+    res = press(pane, sid, "continue") if how == "continue" else "not-offered"
+    if res == "not-offered" and not only_continue:
+        res = fresh(name, e, sid, pane)
+    if res.startswith(("busy", "gone", "not-offered")):
+        return res
+    mesh.log("account-dialog %s: %s" % (name, res))
+    if res.startswith(("continued", "fresh")):
+        _save_try(name, None)
+        return res
+    row = load_tries().get(name) or {}
+    if row.get("sid") != sid or row.get("pane") != pane:
+        row = {"sid": sid, "pane": pane, "fails": 0}
+    told = row.get("gaveUp")
+    row.update(fails=row["fails"] + 1, last=res, at=mesh.now())
+    row["gaveUp"] = res.startswith(("refused", "stopped")) or row["fails"] >= MAX_FAILS  # trying again won't change those
+    _save_try(name, row)
+    if row["gaveUp"] and not told:
+        _hand_over(name, res)
+    return res
+
+
+def pending(name):
+    """True while the watcher may still get lane `name` past the dialog (fleet_mesh's goal re-arm then keeps waiting)."""
+    got = entry_of(name)
+    return bool(got) and mode() in MODES and not gave_up(name, got[1], got[2]) and not ensure().startswith("WARN")
+
+
+# ---------------------------------------------------------------- the watcher
+
+def scan(how):
+    names = mesh.load_roster()
+    order = [d for d in DESK_ORDER if d in names] + sorted(n for n in names if n not in DESK_ORDER)
+    out = []
+    for n in order:
+        try:
+            got = entry_of(n)
+            if not got:
+                continue
+            if gave_up(n, got[1], got[2]):
+                d, busy = _look(got[2])
+                if not d and not busy:  # someone got the session past it: a later dialog is a new one
+                    _save_try(n, None)
+                continue
+            res = handle(n, how)
+        except Exception as e:  # one lane's bad row must not stop the others
+            res = "error: %s" % e
+            mesh.log("account-dialog %s: %s" % (n, res))
+        if res != "none":
+            out.append((n, res))
+    return out
+
+
+def _stamp():
+    out = []
+    for f in (__file__, mesh.__file__):
+        try:
+            out.append(os.stat(f).st_mtime)
+        except OSError:
+            return None
+    return out
+
+
+def run(once=False, poll=None):
+    lk = open(os.path.join(_dir(), "run.lock"), "a+")
+    try:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("account-dialog: another watcher already runs")
+        return 0
+    mesh._atomic_write(os.path.join(_dir(), "run.pid"), "%d\n" % os.getpid())
+    poll = poll or mesh._env_float("FLEET_ACCOUNT_DIALOG_POLL", POLL)
+    born = _stamp()
+    while True:
+        how = mode()
+        if how not in MODES:
+            print("account-dialog: the setting is off; the watcher ends")
+            return 0
+        for n, res in scan(how):
+            print("%s %s: %s" % (mesh.now(), n, res))
+            sys.stdout.flush()
+        if once:
+            return 0
+        time.sleep(poll)
+        now = _stamp()
+        if now and now != born:  # fleet update changed the kit: run the new code
+            lk.close()
+            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), "run", "--poll", str(poll)])
+
+
+def running():
+    with open(os.path.join(_dir(), "run.lock"), "a+") as lk:
+        try:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+    return False
+
+
+def ensure():
+    if mode() not in MODES:
+        return "account-dialog: off"
+    if running():
+        return "account-dialog: already running"
+    bg = (os.environ.get("FLEET_TMUX_SESSION") or "fleet") + "-bg"
+    env = ["FLEET_STATE=%s" % shlex.quote(mesh.state_dir())]
+    env += ["%s=%s" % (k, shlex.quote(os.environ[k])) for k in PASS_ENV if os.environ.get(k)]
+    cmd = "env -u FLEET_ROLE -u FLEET_NAME %s %s %s run" % (
+        " ".join(env), shlex.quote(sys.executable), shlex.quote(os.path.abspath(__file__)))
+    if mesh._run(mesh._tmux_argv("has-session", "-t", "=" + bg))[0]:
+        argv = ("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=%s:" % bg, "-n", FROM, cmd)
+    else:
+        argv = ("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", bg, "-n", FROM, cmd)
+    out, err = mesh.tmux_new_pane(*argv)
+    if not (out or "").strip():
+        return "WARN account-dialog: the watcher did not start in tmux session %s: %s" % (bg, err or "no pane")
+    return "account-dialog: started in tmux session %s (pane %s)" % (bg, out.strip())
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="fleet account-dialog", description=__doc__.split("\n")[0])
+    sp = ap.add_subparsers(dest="cmd")
+    r = sp.add_parser("run")
+    r.add_argument("--once", action="store_true")
+    r.add_argument("--poll", type=float)
+    sp.add_parser("ensure")
+    sp.add_parser("status")
+    a = sp.add_parser("answer")
+    a.add_argument("name")
+    a.add_argument("--mode", choices=MODES)
+    p = sp.add_parser("proof", help="bin/fleet's resume proof: Continue only; exit 0 when the lane is past the dialog")
+    p.add_argument("name")
+    t = sp.add_parser("takes", help="exit 0 while the watcher may still get lane NAME past the dialog, 1 when it is AUTH's")
+    t.add_argument("name")
+    o = ap.parse_args(argv)
+    if o.cmd == "run":
+        return run(o.once, o.poll)
+    if o.cmd == "ensure":
+        print(ensure())
+        return 0
+    if o.cmd == "status":
+        print("setting %s\nwatcher %s\nvaulted accounts %d" % (mode(), "running" if running() else "not running",
+                                                              len(vault())))
+        for n, row in sorted(load_tries().items()):
+            print("%s: %d failed, %slast %s: %s" % (n, row.get("fails", 0), "handed over, " if row.get("gaveUp") else "",
+                                                    row.get("at"), row.get("last")))
+        return 0
+    if o.cmd == "answer":
+        how = o.mode or mode()
+        if how not in MODES:
+            print("FAIL account-dialog %s: the setting is off; pass --mode continue or --mode fresh" % o.name)
+            return 2
+        res = handle(o.name, how)
+        ok = res.startswith(("continued", "fresh"))
+        print("%s account-dialog %s: %s" % ("OK" if ok else "FAIL", o.name,
+                                            "no account dialog in its pane" if res == "none" else res))
+        return 0 if ok else 1
+    if o.cmd == "proof":
+        res, end = "not-offered", time.time() + 30
+        while mode() == "continue":
+            res = handle(o.name, "continue", only_continue=True)
+            if not res.startswith("busy") or time.time() > end:  # busy: the watcher may be at the same pane
+                break
+            time.sleep(0.5)
+        print(res)
+        return 0 if res.startswith(("continued", "gone", "none")) else 1
+    if o.cmd == "takes":
+        return 0 if pending(o.name) else 1
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

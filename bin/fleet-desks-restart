@@ -320,8 +320,14 @@ runner() {
   # issue #361: a resumed desk at Claude's account dialog is not back, whatever desks up's exit code and the roster say
   # (the launcher writes the new pane and session before its resume proof). Its pane is left at the dialog for AUTH.
   if pane_alive "$newp" && [ "$newp" != "$pane" ]; then dlg=$(account_dialog_on "$newp" "$upout"); fi
+  if [ -n "$dlg" ] && FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_account_dialog.py" takes "$desk" >/dev/null 2>&1; then
+    # issue #374: roles.toml account_dialog is on and the watcher has not given up on this pane
+    log "WAIT $desk's resumed session sits at $dlg in pane $newp (desks up exit $rc): the account-dialog watcher takes it"
+    tell "desk restart of $desk NOT DONE: its resumed session sits at $dlg in pane $newp. The account-dialog watcher takes it from here and asks AUTH if it can't (fleet account-dialog status)$relaynote. Log: $LOG"
+    return 1
+  fi
   if [ -n "$dlg" ]; then
-    log "FAIL $desk's resumed session sits at $dlg in pane $newp (desks up exit $rc): not back; the kit never answers it, left for AUTH"
+    log "FAIL $desk's resumed session sits at $dlg in pane $newp (desks up exit $rc): not back; the kit does not answer it here, left for AUTH"
     tell "desk restart of $desk FAILED: its resumed session sits at $dlg in pane $newp (desks up exit $rc), so $desk is not working. The pane is left at the dialog: hand it to AUTH (fleet auth ask --what \"$desk: Claude account dialog on resume\"), then fleet desks restart $desk$relaynote. Log: $LOG"
     return 1
   fi

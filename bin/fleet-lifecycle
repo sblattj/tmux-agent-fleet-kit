@@ -1033,11 +1033,28 @@ def relay_tick(args):
         print("WARN relay tick: %s" % e, file=sys.stderr)
 
 
+def account_dialog_tick(args):
+    """Issue #374: start the account-dialog watcher when roles.toml account_dialog is on and it is not running (a tmux
+    server restart ends it). A line only on news (stderr under --json); --no-hooks skips it. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or "--no-hooks" in args:
+        return
+    try:
+        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_account_dialog.py"), "ensure"],
+                             capture_output=True, text=True, timeout=30, env=dict(os.environ, FLEET_STATE=STATE))
+        for ln in (out.stdout + out.stderr).splitlines():
+            if not ln.endswith((": off", ": already running")):
+                print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN account-dialog tick: %s" % e, file=sys.stderr)
+
+
 def cmd_tick(args):
     cmd_tick_table(args)
     tick_hooks(args)
     pr_ledger_tick(args)
     relay_tick(args)
+    account_dialog_tick(args)
 
 
 def cmd_tick_table(args):
@@ -1892,10 +1909,11 @@ goal_active() { # name -> 0 when the lane's goal is active now: the state park a
 }
 
 cmd_reopen() {
-  local name= fresh=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout natv=0
+  local name= fresh=0 withgoal=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout natv=0
   while [ $# -gt 0 ]; do
     case $1 in
       --fresh) fresh=1; shift ;;
+      --with-goal) withgoal=1; shift ;;  # issue #374: --fresh in goal mode, on the /goal line in handoff/NAME.goal.txt
       # issue #298: print the native TUI script that would resume this lane over tmux (the launcher's --dry-run
       # --transport tmux with the reopen's own flags) and change nothing; fleet acp handoff runs it in a pane
       --native-script) natv=1; shift ;;
@@ -1907,6 +1925,8 @@ cmd_reopen() {
     esac
   done
   [ -n "$name" ] || usage
+  [ "$withgoal" = 0 ] || { [ "$fresh" = 1 ] && [ -s "$STATE/handoff/$name.goal.txt" ]; } \
+    || die "--with-goal needs --fresh and $STATE/handoff/$name.goal.txt"
   # A manual reopen is ROUTE's (or the human's). A message-driven one is any sender's, but only while a fresh unread
   # message waits in the lane's inbox, so --for-message can't stand in for a manual reopen.
   if [ "$formsg" = 1 ] && [ -n "${FLEET_ROLE:-}" ] && [ "$FLEET_ROLE" != route ]; then
@@ -2003,7 +2023,8 @@ cmd_reopen() {
     file=$STATE/handoff/$name.md
     [ -s "$file" ] || cmd_handoff "$name" >/dev/null
     [ -s "$file" ] || die "no handoff for $name"
-    FLEET_ROLE= "$fb" launch "$@" "$name" prompt "$file"  # the reopen guard above already passed
+    if [ "$withgoal" = 1 ]; then FLEET_ROLE= "$fb" launch "$@" "$name" goal "$STATE/handoff/$name.goal.txt"
+    else FLEET_ROLE= "$fb" launch "$@" "$name" prompt "$file"; fi  # the reopen guard above already passed
   else
     [ -n "$sid" ] || die "lane $name has no session id; use: fleet reopen $name --fresh"
     FLEET_ROLE= "$fb" launch "$@" "$name" resume "$sid"

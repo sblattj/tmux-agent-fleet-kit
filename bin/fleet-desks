@@ -690,6 +690,8 @@ tidy_deskb
 tidy_deskc
 status_pane
 live_nudge
+# issue #374: the account-dialog watcher (nothing while roles.toml account_dialog is off)
+[ "$dry" = 1 ] || FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION "$FLEET" account-dialog ensure | grep -v ': off$' || true
 passthrough_desks
 
 # fleet launch opened the session with a `home` window; drop it once the desk windows exist

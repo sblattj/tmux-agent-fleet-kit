@@ -554,7 +554,8 @@ _DIALOG_ROW = re.compile(r"^[\s\u2502\u276f>]*(?:\d+\.\s+)?(.*?)[\s\u2502]*$")
 # Copy option opens a confirm (`Continuing this conversation in a new account shares its history...`, Go Back /
 # Continue). Only AUTH answers either: picking an account is a sign-in choice, so the kit names it and never presses one.
 ACCOUNT_DIALOG_WHY = "Claude's 'This session belongs to another account' dialog"
-ACCOUNT_DIALOG_HINT = ("a resume under another Claude login; hand it to AUTH (fleet auth ask), the kit never answers it")
+ACCOUNT_DIALOG_HINT = ("a resume under another Claude login; hand it to AUTH (fleet auth ask), unless roles.toml "
+                       "account_dialog lets the kit answer it (fleet account-dialog status)")
 _ACCOUNT_TITLE = re.compile(r"^This session belongs to another \S+(?: \S+){0,2}$")
 _ACCOUNT_CONFIRM = "Continuing this conversation in a new account"
 
@@ -2166,6 +2167,16 @@ def _landing_dump(to, pane, screen, cy, got, want):
     return path
 
 
+def _account_dialog_taken(name):
+    """Issue #374: True while the account-dialog watcher may still get the lane past the dialog."""
+    try:
+        import fleet_account_dialog
+        return fleet_account_dialog.pending(name)
+    except Exception as e:
+        log("account-dialog %s: %s" % (name, e))
+        return False
+
+
 def _account_dialog_on(pane):
     """Issue #353: the lane's pane shows Claude's account dialog. Read on every poll of the idle wait, ahead of the
     idle gate: a session stuck at it may never read as idle, and its selected option row reads like typed text."""
@@ -2239,6 +2250,9 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
             log("goal-rearm %s: the lane was parked while the re-arm waited; marker kept for the next message" % to)
             return "skipped: %s was parked while the re-arm waited; marker kept" % to
         if pane and entry.get("status", "live") == "live" and _account_dialog_on(pane):  # issue #353: before idle
+            if time.time() <= deadline and _account_dialog_taken(to):  # issue #374: the watcher is on it
+                time.sleep(poll)
+                continue
             _rearm_alert(to, "account dialog: the pane shows %s (%s)" % (ACCOUNT_DIALOG_WHY, ACCOUNT_DIALOG_HINT),
                          alert, tail="Hand it to AUTH: fleet auth ask --what \"%s: Claude account dialog on resume\". "
                          "The goal-wait marker is kept: once AUTH has cleared the dialog, the next message (or fleet "

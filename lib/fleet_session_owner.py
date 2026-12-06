@@ -31,13 +31,29 @@ def _config_path():
     return os.path.join(os.path.expanduser("~"), ".claude.json")
 
 
-def signed_in_account():
-    """The signed-in Claude account id, or None (no OAuth login: an API key, or an unreadable config)."""
+def ids_of(d):
+    """(accountUuid, organizationUuid), lower case, of an oauthAccount or a session-owner row; None unless both are
+    there (issue #374: one login can be in two organizations, so the account id alone is not enough)."""
+    ids = tuple(d.get(k) for k in ("accountUuid", "organizationUuid")) if isinstance(d, dict) else ()
+    return tuple(i.lower() for i in ids) if ids and all(isinstance(i, str) and i for i in ids) else None
+
+
+def _signed_in():
     try:
         with open(_config_path()) as f:
-            acct = (json.load(f).get("oauthAccount") or {}).get("accountUuid")
+            acct = json.load(f).get("oauthAccount")
     except (OSError, ValueError, AttributeError):
-        return None
+        return {}
+    return acct if isinstance(acct, dict) else {}
+
+
+def signed_in_ids():
+    return ids_of(_signed_in())
+
+
+def signed_in_account():
+    """The signed-in Claude account id, or None (no OAuth login: an API key, or an unreadable config)."""
+    acct = _signed_in().get("accountUuid")
     return acct if isinstance(acct, str) and acct else None
 
 
@@ -49,6 +65,14 @@ def _transcript(sid):
 
 def session_owner(sid):
     """The accountUuid of the transcript's last session-owner row, or None."""
+    return (_owner_row(sid) or {}).get("accountUuid")
+
+
+def session_owner_ids(sid):
+    return ids_of(_owner_row(sid))
+
+
+def _owner_row(sid):
     p = _transcript(sid) if sid else None
     if not p:
         return None
@@ -68,7 +92,7 @@ def session_owner(sid):
         except ValueError:
             continue
         if isinstance(row, dict) and row.get("type") == "session-owner" and isinstance(row.get("accountUuid"), str):
-            last = row["accountUuid"]
+            last = row
     return last
 
 
