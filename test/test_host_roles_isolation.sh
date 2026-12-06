@@ -16,6 +16,7 @@ FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/hostroles.XXXXXX")
 . "$(dirname "$0")/no_host_tick.sh"
 no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
+. "$(dirname "$0")/no_host_roles.sh"  # again: the shield under test here, not no_host_tick's own FLEET_ROLES_FILE
 SOCK=hostroles-$$
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {

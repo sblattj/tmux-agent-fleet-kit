@@ -31,6 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 from loopback_httpd import ThreadingServer  # noqa: E402
+from no_host_tick import DROP, no_host_tick  # noqa: E402
 
 FLEET = os.path.join(ROOT, "bin", "fleet")
 SID = "00000000-0000-4000-8000-000000000383"
@@ -64,7 +65,7 @@ class HostBase(unittest.TestCase):
         self.plant(os.path.join(self.home, ".claude"))
         # the host's environment: what a developer's shell or lane would hand the test
         self.host = {k: v for k, v in os.environ.items()
-                     if not k.startswith(("FLEET_", "CDP_", "CLAUDE", "XDG_")) and k not in ("TMUX", "TMUX_PANE")}
+                     if not k.startswith(("FLEET_", "CDP_", "CLAUDE", "XDG_")) and k not in DROP + ("TMUX", "TMUX_PANE")}
         self.host.update(HOME=self.home, CDP_BASE=self.browser, CDP_ARTIFACT_DIR=os.path.join(self.tmp, "host-cdp"))
 
     def plant(self, claude):
@@ -109,7 +110,6 @@ class TestShield(HostBase):
                     CDP_ENDPOINTS="default=" + self.browser, CDP_ENDPOINTS_FILE=eps)
 
     def test_python_helper(self):
-        from no_host_tick import no_host_tick
         for name, host in (("plain", self.host), ("hostile", self.hostile())):
             with self.subTest(name):
                 env = no_host_tick(dict(host), os.path.join(self.tmp, "own-" + name))
@@ -125,13 +125,12 @@ class TestShield(HostBase):
                 self.assert_not_read(p.stdout + p.stderr)
 
     def test_both_helpers_set_and_drop_the_same_variables(self):
-        import no_host_tick as m
         root = os.path.join(self.tmp, "twin")
-        host = dict(self.hostile(), **{k: "/host" for k in m.DROP})
+        host = dict(self.hostile(), **{k: "/host" for k in DROP})
         p = subprocess.run(["bash", "-euc", '. "$1/no_host_tick.sh"; no_host_tick "$2"; env -0', "_", HERE, root],
                            env=host, capture_output=True, text=True, check=True, timeout=60)
         sh = dict(x.split("=", 1) for x in p.stdout.split("\0") if "=" in x)
-        py = m.no_host_tick(dict(host), root)
+        py = no_host_tick(dict(host), root)
         skip = ("_", "PWD", "OLDPWD", "SHLVL")
         self.assertEqual({k: v for k, v in sh.items() if k not in skip}, {k: v for k, v in py.items() if k not in skip})
 
