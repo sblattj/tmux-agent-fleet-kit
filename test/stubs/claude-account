@@ -6,14 +6,22 @@ $ACCT_STUB/<lane>.dialog  while it exists the lane shows the dialog. One word pe
 $ACCT_STUB/<lane>.picks   one line per choice: exit, login, open-copy, open-continue, back, COPIED, CONTINUED
 $ACCT_STUB/all.order      every lane's choices in one file, "LANE CHOICE", in the order they were made
 $ACCT_STUB/<lane>.starts  one line per start: "fresh|resume SID"
+$ACCT_STUB/<lane>.refuse  the running turn is refused (the login moved in the middle of it): its row goes into the transcript,
+                          the StopFailure hooks of --settings run, and no dialog shows until a message comes. Its words
+                          are that dialog's options; `approved`: no dialog, the message just goes on; `mute`: nothing
+                          happens; `again`: the message is refused too; `draft`: unsent text sits in the box.
+$ACCT_STUB/<lane>.turns   one line per message the session went on with: "typed|hook TEXT"
 The confirm starts on Go Back and ignores keys for its first half second. Addresses are made up."""
 import json
 import os
 import select
+import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
+import uuid
 
 a = sys.argv[1:]
 D = os.environ["ACCT_STUB"]
@@ -124,6 +132,86 @@ def dialog(words):
         note("picks", "back")
 
 
+def row(**r):
+    r.update(uuid=str(uuid.uuid4()), timestamp=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()))
+    with open(os.path.join(HOME, "projects", "slug", sid + ".jsonl"), "a") as f:
+        f.write(json.dumps(r) + "\n")
+
+
+def said(role, text, **more):
+    row(type=role, message={"role": role, "content": [{"type": "text", "text": text}]}, **more)
+
+
+def hooks(woke):
+    """Run the StopFailure hooks of --settings in the background; one that exits 2 is a message, as asyncRewake is."""
+    if "--settings" not in a:
+        return
+    with open(a[a.index("--settings") + 1]) as f:
+        groups = (json.load(f).get("hooks") or {}).get("StopFailure") or []
+
+    def one(cmd):
+        p = subprocess.run(["sh", "-c", cmd], input=json.dumps({"session_id": sid, "hook_event_name": "StopFailure"}),
+                           stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, universal_newlines=True)
+        if p.returncode == 2:
+            woke.append(p.stderr.strip())
+    for g in groups:
+        for h in g["hooks"]:
+            threading.Thread(target=one, args=(h["command"],), daemon=True).start()
+
+
+LINE = "This session belongs to another account, so nothing was sent. Send a message to choose which account to use."
+
+
+def refused(words):
+    """The state after a refused turn, until a message got the session past it."""
+    box, woke, rule = "draft" if "draft" in words else "", [], "─" * 60
+
+    def stop():
+        hooks(woke)  # like the real one, a hook can start before its row is written
+        time.sleep(0.3)
+        row(type="assistant", isApiErrorMessage=True, apiError="stored_login_refused", error="invalid_request",
+            message={"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": LINE}]})
+    sys.stdout.write("\033[?2004h")
+    stop()
+    while True:
+        sys.stdout.write("\033[2J\033[H∷ %s\n%s\n❯ %s\033[s%s\n%s\n  ⏵⏵ bypass permissions on\033[u" % (
+            LINE, rule, box, "" if box else "\033[2mOnce fixed, resend your message\033[0m", rule))
+        sys.stdout.flush()
+        how, text = "", ""
+        while not how:
+            if woke:
+                how, text = "hook", woke.pop(0)
+            elif select.select([0], [], [], 0.1)[0]:
+                b = os.read(0, 65536)
+                if b.startswith(b"\x1b[200~"):
+                    while b"\x1b[201~" not in b:
+                        b += os.read(0, 65536)
+                    b = b[6:b.index(b"\x1b[201~")]
+                if b in (b"\r", b"\n"):
+                    if box:
+                        how, text, box = "typed", box, ""
+                    continue
+                box = "" if b == b"\x0b" else box if b == b"\x01" else box + b.decode(errors="replace")
+                break
+        if not how:
+            continue
+        note("sent", "%s %s" % (how, text))
+        if "mute" in words:
+            continue
+        if "again" in words:
+            said("user", text)
+            stop()
+            continue
+        if "approved" not in words:
+            with open(CFG, "w") as f:
+                f.write(" ".join(words))
+            dialog(words)
+        said("user", text)
+        said("assistant", "going on")
+        note("turns", "%s %s" % (how, text))
+        return
+
+
 def prompt_box():
     sys.stdout.write("\033[2J\033[H> ")
     sys.stdout.flush()
@@ -131,8 +219,15 @@ def prompt_box():
 
 prompt_box()
 end = time.time() + 600
+REFUSE = os.path.join(D, name + ".refuse")
 while time.time() < end:
-    if os.path.exists(CFG):
+    if os.path.exists(REFUSE):
+        with open(REFUSE) as fh:
+            words = fh.read().split()
+        os.remove(REFUSE)
+        refused(words)
+        prompt_box()
+    elif os.path.exists(CFG):
         with open(CFG) as fh:
             words = fh.read().split()
         dialog(words)

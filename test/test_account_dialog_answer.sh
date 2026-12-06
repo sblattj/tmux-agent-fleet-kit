@@ -29,7 +29,7 @@ export FLEET_DESK_PASSTHROUGH=0 FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DI
 export FLEET_BG_SESSION=acdabg
 W=$T/work; V=$HOME/.macsub/accounts; R=$FLEET_STATE/roster.json
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$V" "$W" "$ACCT_STUB"
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1

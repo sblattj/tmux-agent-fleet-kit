@@ -1978,6 +1978,21 @@ def transcript_goal(sid):
     return state, cond, n_set
 
 
+# issues #374, #378: what every wake after a stop in the middle of a turn says. The stop can hit right after a push or a
+# send and before the session wrote it down, so "go on" alone could do that step twice. Short: it is typed into an input box.
+CHECK_FIRST = ("First check the real state (git remote, sent log, the site, your goal file): a push, send, payment, submit "
+               "or release may have gone out right before the stop, so never repeat one that did; if you can't tell, "
+               "don't repeat it and ask DECIDE.")
+
+
+def with_check_first(cond):
+    """The /goal line with CHECK_FIRST at its end; raises when Claude Code's 4000-char cap leaves no room for it."""
+    line = "%s %s" % (cond, CHECK_FIRST)
+    if len(line) > 4000:
+        raise RuntimeError("the /goal has no room for the check-first text (%d chars, cap 4000)" % len(line))
+    return line
+
+
 def rearm_condition(marker, old_cond):
     """The /goal line to type: fleet-goal condition on the marker's goal file, keeping the old turn bound."""
     fg = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet-goal")

@@ -72,6 +72,18 @@
           }
         ]
       }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${FLEET_MESH:-}\" ] && exit 0; exec python3 \"${FLEET_MESH%/*}/fleet_stopped.py\" hook \"${FLEET_NAME:-}\"",
+            "asyncRewake": true,
+            "timeout": 777600
+          }
+        ]
+      }
     ]
   }
 }

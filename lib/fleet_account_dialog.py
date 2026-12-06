@@ -27,6 +27,9 @@ What drives it: the watcher, a plain process (no model) in the tmux session `<fl
 Claude lane's pane each POLL seconds, desks first. `fleet launch`, `fleet desks up` and `fleet tick` start it when it is
 not running. It stops by itself once the setting is off; a roles.toml that fails its check is not off (it waits for the
 file to be fixed, pressing nothing), and its window starts it again when it dies. The launch proof of a resume also presses Continue itself.
+A login that moves in the MIDDLE of a turn shows no dialog: Claude ends the turn with "nothing was sent" and asks only once a
+message comes. The watcher knows that state by the transcript's last row (fleet_stopped), checks the accounts the same way,
+sends one message per stop, then answers the dialog that opens. Nothing is typed over unsent text.
 A key goes out only after the same dialog was read again, under the pane's typing lock, never while a person types
 there. MAX_FAILS failed tries on a session in its pane, then one ask to AUTH and no more keys there until it gets past it.
 State: $FLEET_STATE/account-dialog/{tries.json, run.lock, run.pid}; each answer is one line in the mesh log.
@@ -51,17 +54,19 @@ if HERE not in sys.path:
 import fleet_mesh as mesh  # noqa: E402
 import fleet_roles  # noqa: E402
 import fleet_session_owner as owner  # noqa: E402
+import fleet_stopped as stopped  # noqa: E402
 
 FROM = "account-dialog"
 POLL = 10
 MAX_FAILS = 3
+WOKE = 30  # seconds the one message to a stopped session has to show an effect; FLEET_ACCOUNT_DIALOG_WOKE overrides
 MODES = ("fresh", "continue")
 DESK_ORDER = ("AUTH", "ROUTE", "DECIDE") + tuple(d for d in fleet_roles.DESKS if d not in ("AUTH", "ROUTE", "DECIDE"))
 # what the watcher's tmux window must see of the starter's environment (the tmux server's own may be older)
 PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
             "XDG_CONFIG_HOME", "MACSUB_HOME", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON", "CLAUDE_CONFIG_DIR",
             "FLEET_CLAUDE_BIN", "FLEET_BIN", "FLEET_ROUTE", "FLEET_DECIDE", "FLEET_PROOF_TIMEOUT",
-            "FLEET_ACCOUNT_DIALOG_POLL")
+            "FLEET_ACCOUNT_DIALOG_POLL", "FLEET_ACCOUNT_DIALOG_WOKE")
 
 
 def mode():
@@ -311,6 +316,10 @@ def goal_condition(name, entry, sid):
         rep = (json.load(f) or {}).get("reportTo") or ""
     line = mesh.rearm_condition({"goal": os.path.abspath(g), "reportTo": rep}, cond)
     more = " Your predecessor's handoff is %s: read it first." % handoff_path(name)
+    try:
+        line = mesh.with_check_first(line)
+    except RuntimeError:  # no room: the fresh-start note in its inbox says it too
+        pass
     return line + more if len(line) + len(more) <= 4000 else line
 
 
@@ -368,7 +377,8 @@ def fresh(name, entry, sid, pane):
         return "stopped: Exit was picked and the handoff is %s, but the fresh start failed (%s)" % (hp, out)
     try:
         mesh.deliver(FROM, name, "You are a fresh start of %s: the Claude login changed and the old session was closed. "
-                     "Your predecessor's handoff is %s. Read it and your unread inbox, then go on." % (name, hp))
+                     "Your predecessor's handoff is %s. Read it and your unread inbox, then go on. %s"
+                     % (name, hp, mesh.CHECK_FIRST))
     except Exception as e:
         mesh.log("account-dialog %s: the fresh-start note was not sent: %s" % (name, e))
     return "fresh: new session from %s%s" % (hp, ", goal set again" if cond else "")
@@ -434,31 +444,100 @@ def entry_of(name):
     return e, mesh.swapped_session(e) or e["session_id"], e["pane"]
 
 
+def _row(name, sid, pane):
+    r = load_tries().get(name) or {}
+    return r if r.get("sid") == sid and r.get("pane") == pane else {"sid": sid, "pane": pane, "fails": 0}
+
+
+def _refused_turn(sid):
+    """The id of the "nothing was sent" stop the session sits at now, or None. Not while it works on a message already."""
+    r = stopped.stop(sid, stopped.LOGIN)
+    return stopped.row_id(r) if r and mesh.claude_session_status(sid) in (None, "idle", "waiting") else None
+
+
+def _message(name):
+    return ("[fleet] The Claude login changed in the middle of your turn and stopped it: go on with your work. %s Then read "
+            "peer_inbox." % stopped.check_first(name))
+
+
+def _nudge(name, entry, sid, pane, stop):
+    """One message to a session that sits at stop `stop`. "dialog" when the account dialog is open now, "went on" when the
+    session goes on without one, "busy: ..." when nothing was sent, else why it did not work."""
+    why = refusal(sid)
+    if why:
+        return "refused: " + why
+    if mesh.no_type(entry) and mode() not in MODES:
+        return "busy: its pane never gets typed keys and its hook waits only with the setting on; send it a message"
+    secs, row = mesh._env_float("FLEET_ACCOUNT_DIALOG_WOKE", WOKE), _row(name, sid, pane)
+    if row.get("woke") != stop:
+        if row.get("wakes", 0) >= MAX_FAILS:
+            return "unmoved: its turn was refused again after %d messages" % MAX_FAILS
+        before = dict(row)
+        row.update(woke=stop, wokeAt=time.time(), wakes=row.get("wakes", 0) + 1)
+        _save_try(name, row)  # first: a watcher that dies here must not send a second one
+        ok, why = stopped.wake(FROM, name, entry, sid, pane, stopped.LOGIN, stop, _message(name))
+        if ok is None:
+            before.setdefault("busySince", time.time())
+            stuck = not before.get("told") and time.time() - before["busySince"] >= 4 * secs
+            if stuck:
+                before["told"] = True
+            _save_try(name, before)
+            if stuck:
+                _hand_over(name, "its turn was stopped by the login change and its pane can't take a message (%s); it goes "
+                           "on by itself once the input box is empty" % why)
+            return "busy: " + why
+        row.pop("busySince", None)
+        row.pop("told", None)
+        _save_try(name, row)
+        if not ok:
+            return "unmoved: the one message did not go out right (%s)" % why
+        if why.startswith("skipped"):
+            return "went on"
+        mesh.log("account-dialog %s: sent one message, its turn was stopped by the login change (%s)" % (name, why))
+    while True:
+        if _shows(pane):
+            return "dialog"
+        got = stopped.since(sid, stop, stopped.LOGIN)
+        if got != "pending":
+            return "went on" if got == "ok" else "busy: its turn was refused again"
+        if time.time() - row["wokeAt"] > secs:
+            return "unmoved: one message changed nothing" if stopped.stop(sid, stopped.LOGIN) else "went on"
+        time.sleep(0.3)
+
+
 def handle(name, how, only_continue=False):
-    """Answer lane `name`'s dialog by mode `how`. The result string; "none" when its pane shows no dialog."""
+    """Get lane `name` past the dialog by mode `how`; a lane whose turn was refused gets its one message first. The result
+    string; "none" when there is nothing to do."""
     got = entry_of(name)
     if not got:
         return "none"
     e, sid, pane = got
+    stop = None
     if not _shows(pane):
-        return "none"
+        stop = None if only_continue or not _pane_there(pane) else _refused_turn(sid)
+        if not stop:
+            return "none"
     if mesh.lane_parking(name):
         return "busy: the lane is being parked"
-    res = press(pane, sid, "continue") if how == "continue" else "not-offered"
-    if res == "not-offered" and not only_continue:
-        res = fresh(name, e, sid, pane)
+    res = _nudge(name, e, sid, pane, stop) if stop else "dialog"
+    if res == "dialog":
+        res = press(pane, sid, "continue") if how == "continue" else "not-offered"
+        if res == "not-offered" and not only_continue:
+            res = fresh(name, e, sid, pane)
     if res.startswith(("busy", "gone", "not-offered")):
         return res
     mesh.log("account-dialog %s: %s" % (name, res))
-    if res.startswith(("continued", "fresh")):
-        _save_try(name, None)
+    row = _row(name, sid, pane)
+    if res.startswith(("continued", "fresh", "went on")):
+        # the count of messages ends only once the model answered: a session refused again and again must end at AUTH
+        row.update(fails=0, gaveUp=False)
+        _save_try(name, row if row.get("woke") and not res.startswith("fresh") else None)
         return res
-    row = load_tries().get(name) or {}
-    if row.get("sid") != sid or row.get("pane") != pane:
-        row = {"sid": sid, "pane": pane, "fails": 0}
     told = row.get("gaveUp")
     row.update(fails=row["fails"] + 1, last=res, at=mesh.now())
-    row["gaveUp"] = res.startswith(("refused", "stopped")) or row["fails"] >= MAX_FAILS  # trying again won't change those
+    # trying again won't change those; "unmoved" is only about the message: a dialog that opens later is still answered
+    row["gaveUp"] = "unmoved" if res.startswith("unmoved") else (
+        res.startswith(("refused", "stopped")) or row["fails"] >= MAX_FAILS)
     _save_try(name, row)
     if row["gaveUp"] and not told:
         _hand_over(name, res)
@@ -478,10 +557,18 @@ def _watch_lane(name):
     got = entry_of(name)
     if not got:
         return "none"
-    if gave_up(name, got[1], got[2]):
-        if not _shows(got[2]) and not _look(got[2])[1]:  # someone got the session past it: a later dialog is a new one
-            _save_try(name, None)
-        return "none"
+    _, sid, pane = got
+    row = _row(name, sid, pane)
+    if row.get("woke") and stopped.since(sid, row["woke"], stopped.LOGIN) == "ok" and not _shows(pane):
+        _save_try(name, None)  # it went on: the next refused turn is a new case
+    if gave_up(name, sid, pane):
+        if _shows(pane):
+            if row["gaveUp"] != "unmoved":
+                return "none"
+        else:
+            if not _look(pane)[1] and not stopped.stop(sid, stopped.LOGIN):  # someone got it past: a later dialog is a new one
+                _save_try(name, None)
+            return "none"
     return handle(name, mode())
 
 
@@ -513,7 +600,7 @@ def scan(on):
 
 def _stamp():
     out = []
-    for f in (__file__, mesh.__file__):
+    for f in (__file__, mesh.__file__, stopped.__file__):
         try:
             out.append(os.stat(f).st_mtime)
         except OSError:
@@ -587,11 +674,14 @@ def check(name):
     sid = got[1] if got else e["session_id"]
     d, busy = _look(got[2]) if got else (None, "not a live Claude tmux lane")
     part = bool(got) and not d and _shows(got[2])
+    stop = bool(got) and not d and not part and bool(_refused_turn(sid))
     why = refusal(sid)
     same = owner.session_owner_ids(sid) == owner.signed_in_ids()
     out = ["session %s" % sid,
            "dialog %s" % ("%s, offers %s, cursor on %s" % (d["kind"], " ".join(d["options"]), d["cursor"]) if d else
-                          "cut off by a small pane; answer would grow the pane first" if part else "none"),
+                          "cut off by a small pane; answer would grow the pane first" if part else
+                          "stopped: the turn was refused, the dialog opens on the next message; answer would send one"
+                          if stop else "none"),
            "keys %s" % ("held: " + busy if busy else "free"),
            "accounts %s" % (why or ("allowed; the session's is the signed-in one, so a resume shows no dialog" if same
                                     else "allowed, two different ones"))]
@@ -601,7 +691,7 @@ def check(name):
     except Exception as x:
         goal = "fresh would press nothing: %s" % x
     out.append("goal %s" % goal)
-    return out, bool(d or part) and not busy and not why
+    return out, bool(d or part or stop) and not busy and not why
 
 
 def main(argv):
@@ -631,6 +721,8 @@ def main(argv):
         print("setting %s\nwatcher %s\nvaulted accounts %d" % (mode(), "running" if running() else "not running",
                                                               len(vault())))
         for n, row in sorted(load_tries().items()):
+            if not row.get("last"):
+                continue
             print("%s: %d failed, %slast %s: %s" % (n, row.get("fails", 0), "handed over, " if row.get("gaveUp") else "",
                                                     row.get("at"), row.get("last")))
         return 0
@@ -644,7 +736,7 @@ def main(argv):
             print("FAIL account-dialog %s: the setting is off; pass --mode continue or --mode fresh" % o.name)
             return 2
         res = handle(o.name, how)
-        ok = res.startswith(("continued", "fresh"))
+        ok = res.startswith(("continued", "fresh", "went on"))
         print("%s account-dialog %s: %s" % ("OK" if ok else "FAIL", o.name,
                                             "no account dialog in its pane" if res == "none" else res))
         return 0 if ok else 1
