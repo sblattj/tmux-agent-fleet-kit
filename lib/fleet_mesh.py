@@ -563,31 +563,63 @@ def _dialog_rows(lines):
     return [_DIALOG_ROW.match(_plain(screen_cells(ln))).group(1) for ln in lines]  # whole rows, not substrings
 
 
-_ACCOUNT_OPTIONS = ("Exit Claude Code", "Change login", "Continue", "Go Back")  # the two dialogs' own option rows
+# issue #374: each screen's own option rows. Copy and Continue carry account labels and can wrap, so they match by prefix.
+_ACCOUNT_MAIN = (("Exit Claude Code", "exit", False), ("Change login", "login", False), ("Copy to ", "copy", True),
+                 ("Continue, and don't ask again for ", "continue", True))
+_ACCOUNT_YESNO = (("Continue", "yes", False), ("Go Back", "back", False))
+
+
+def _account_option(row, table):
+    return next((key for text, key, prefix in table if row == text or (prefix and row.startswith(text))), None)
+
+
+def account_dialog_parse(screen):
+    """Issue #353, #374: Claude's account dialog on a captured screen, or None. {"kind", "options", "cursor"}:
+    kind main (options exit, login, copy, continue, as offered), confirm-continue, confirm-copy or confirm-unknown
+    (options yes, back; told apart by the title row, since both show the same body); cursor the selected option or None.
+    Whole rows only (a title row and an option row), so a transcript that quotes the strings in a sentence is never taken
+    for it; and no other prompt row below the title, so a quoted copy (a code block) above a lane's own input box is
+    not taken for it either: the dialog takes the input box's place."""
+    lines = screen.split("\n") if isinstance(screen, str) else list(screen)
+    rows = _dialog_rows(lines)
+    main = max([i for i, r in enumerate(rows) if _ACCOUNT_TITLE.match(r)] or [-1])
+    conf = max([i for i, r in enumerate(rows) if r.startswith(_ACCOUNT_CONFIRM)] or [-1])
+    top = max(main, conf)
+    if top < 0:
+        return None
+    table, kind = (_ACCOUNT_MAIN, "main") if main > conf else (_ACCOUNT_YESNO, "confirm-unknown")
+    if kind != "main":
+        i = top - 1
+        while i >= 0 and not rows[i]:
+            i -= 1
+        title = []
+        while i >= 0 and re.search(r"\w", rows[i]):  # the title, over more rows in a narrow pane; not the rule above it
+            title.insert(0, rows[i])
+            i -= 1
+        title = " ".join(title)
+        if title.endswith("?"):
+            kind = ("confirm-continue" if title.startswith("Continue this session as ")
+                    else "confirm-copy" if title.startswith("Copy this session to ") else kind)
+    options, cursor, seen = [], None, 0
+    for ln, row in zip(lines[top + 1:], rows[top + 1:]):
+        opt = _account_option(row, table)
+        if opt and opt not in options:
+            options.append(opt)
+        t = _plain(screen_cells(ln)).strip().lstrip("\u2502").strip()
+        if t[:1] not in PROMPT_GLYPHS or not t:
+            continue
+        seen += 1
+        if not opt or seen > 1:  # an input box's prompt row, not the dialog's selected option (live 2.1.337 draws
+            return None  # `\u276f Exit Claude Code`, unnumbered)
+        cursor = opt
+    if ("exit" if kind == "main" else "back") not in options:
+        return None
+    return {"kind": kind, "options": options, "cursor": cursor}
 
 
 def account_dialog(screen):
-    """Issue #353: True when a captured screen shows Claude's account dialog or its Copy confirm. Whole rows only (a
-    title row and an option row), so a transcript that quotes the strings in a sentence is never taken for it; and
-    no prompt row below the title, so a lane whose history shows a quoted copy of the dialog (a code block) above its
-    own input box is not taken for it either: the dialog takes the input box's place."""
-    lines = screen.split("\n") if isinstance(screen, str) else list(screen)
-    rows = _dialog_rows(lines)
-    top = None
-    if "Exit Claude Code" in rows:
-        top = next((i for i, r in enumerate(rows) if _ACCOUNT_TITLE.match(r)), None)
-    if top is None and "Go Back" in rows:
-        top = next((i for i, r in enumerate(rows) if r.startswith(_ACCOUNT_CONFIRM)), None)
-    if top is None:
-        return False
-    for ln in lines[top + 1:]:
-        t = _plain(screen_cells(ln)).strip().lstrip("\u2502").strip()
-        if t[:1] not in PROMPT_GLYPHS:
-            continue
-        opt = re.sub(r"^\d+\.\s+", "", t[1:].strip())
-        if opt not in _ACCOUNT_OPTIONS and not opt.startswith("Copy to "):  # an input box's prompt row, not the
-            return False  # dialog's selected option (live 2.1.337 draws `\u276f Exit Claude Code`, unnumbered)
-    return True
+    """True when a captured screen shows Claude's account dialog or one of its confirms (account_dialog_parse)."""
+    return account_dialog_parse(screen) is not None
 
 
 def _install_dialog(lines):
