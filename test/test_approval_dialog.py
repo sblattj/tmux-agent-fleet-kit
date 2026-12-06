@@ -25,6 +25,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+from no_host_tick import no_host_tick  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
 
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
@@ -211,6 +212,7 @@ class Live(unittest.TestCase):
     def test_fleet_tick_and_decline_end_to_end(self):
         pane, keylog = self.lane("stuckE", "no-countdown")
         env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "TMUX", "TMUX_PANE")}
+        no_host_tick(env, self.t)
         p = subprocess.run(["bash", FLEET, "tick"], capture_output=True, text=True, env=env, timeout=120)
         self.assertIn("WARN approval dialog stuckE (pane %s" % pane, p.stdout, p.stdout[-800:] + p.stderr[-800:])
         self.assertEqual(self.keys(keylog), b"", "fleet tick sent a key to the pane")
