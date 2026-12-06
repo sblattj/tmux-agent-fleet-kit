@@ -41,8 +41,13 @@ holder is alive. It never closes a tab and never releases a cdp-toolkit lease it
 lease is left to cdp-toolkit's own stale rules). Gone lanes' tabs are queued in `reap.jsonl`; `fleet browse reap`,
 BROWSE's job, closes the ones with an agent origin record and keeps the rest.
 
-Another process's hidden tab (`CDP_HIDDEN_TABS=1`) is listed as type `other`, so reap looks a queued id up among all
-targets before it calls the tab closed (#377). It never picks a tab by type: browsers have `other` targets of their own.
+Since cdp-toolkit 3.12.0 `CDP_HIDDEN_TABS=1` opens ordinary background tabs, the same as unset (#387): type `page`, in
+the tab strip, and counted by `fleet tick`. They outlive a server that is killed (a normal exit closes them). Reap closes
+such a tab when its label is a gone lane or it is queued. One opened without a lane label (`pid-N`) is on neither list
+and stays open until someone closes it, so claim tabs with the lane name as the label.
+
+Another process's hidden tab (`CDP_HIDDEN_TABS=always`, or `1` before 3.12.0) is listed as type `other`, so reap
+looks a queued id up among all targets before it calls the tab closed (#377). It never picks a tab by type: browsers have `other` targets of their own.
 A lease is stale when its pid is dead, it sat idle past its `ttlMs`, or its target is gone. A live pid is not enough,
 since one shared server holds every lane's leases. The kit works this out from the lease files instead of asking
 `list_leases`, which before cdp-toolkit 3.11.2 called another process's hidden tab `target-gone`. Reap skips a live
@@ -63,8 +68,9 @@ its TTL is renamed aside and taken over.
 
 `fleet browse fg -- CMD` takes `fg.lock`, finds the front tab, runs CMD and activates that tab again. `/json/list`
 lists a tab an agent just opened in the background first, so the first entry is not the front tab (#111). fg asks
-each page in list order (the first 20, `FLEET_BROWSE_FRONT_PROBE`) for `document.visibilityState` and
-`document.hasFocus()` over its page socket: the first visible and focused page wins, else the first visible one (the
-browser is not frontmost, or several windows), else the first page listed. Measured on a Chromium-based browser
+every page (16 at a time, none after 10 s; `FLEET_BROWSE_FRONT_PROBE=N` asks only the first N) for
+`document.visibilityState` and `document.hasFocus()` over its page socket. It used to ask the first 20 and missed the
+front tab behind more agent tabs than that (#387). In list order the first visible and focused page wins, else the first
+visible one (the browser is not frontmost, or several windows), else the first page listed. Measured on a Chromium-based browser
 with 172 tabs: the front tab answered visible and focused, every background tab hidden. The tests prove the restore
 against a stub that lists a new background tab first.

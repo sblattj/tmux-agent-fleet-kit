@@ -28,9 +28,10 @@
 Env: FLEET_STATE, FLEET_CDP_URL (default: cdp-toolkit's default endpoint from CDP_ENDPOINTS_FILE, CDP_ENDPOINTS or
 CDP_BASE, else http://127.0.0.1:9222), CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, cdp-toolkit's lease and
 origin records), FLEET_CDP_CLI (a command that stands in for `fleet-cdp-toolkit cli`; tests), FLEET_BROWSER_RELAUNCH,
-FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_FRONT_PROBE (tabs probed for the front one, 20), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET.
+FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_FRONT_PROBE (probe only the first N tabs for the front one; default all), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET.
 """
 import base64
+import concurrent.futures
 import json
 import os
 import re
@@ -299,8 +300,8 @@ def port_up():
 
 
 def targets():
-    """Every target by id, or None when the port does not answer. A hidden tab (cdp-toolkit's CDP_HIDDEN_TABS) is listed
-    as type "other", and so are some of the browser's own targets: ask whether a known id is open, never close by type."""
+    """Every target by id, or None when the port does not answer. A hidden tab (cdp-toolkit's CDP_HIDDEN_TABS=always,
+    or =1 before 3.12.0) is listed as type "other", and so are some of the browser's own targets: ask whether a known id is open, never close by type."""
     try:
         d = json.loads(http("/json/list"))
     except Exception:
@@ -374,22 +375,28 @@ def page_eval(ws_url, expr, timeout=1.5):
 
 def front_tab(pg):
     """The tab the human sees before a foreground job (#111). /json/list lists a tab an agent just opened in the
-    background FIRST, so pages()[0] is not the front tab. Ask each page (first FLEET_BROWSE_FRONT_PROBE, in list
-    order) whether its document is visible and focused: the first focused visible page wins, else the first visible
-    one (another window, or the browser is not frontmost), else pages()[0] as before."""
+    background FIRST, so pages()[0] is not the front tab, and any number of them can be ahead of it (#387). Ask every
+    page (FLEET_BROWSE_FRONT_PROBE=N: the first N) whether its document is visible and focused: in list order the first
+    focused visible page wins, else the first visible one (another window, or the browser is not frontmost), else
+    pages()[0] as before. 16 at a time, and none is asked after 10 s: a page that does not answer costs 1.5 s."""
     try:
-        cap = int(os.environ.get("FLEET_BROWSE_FRONT_PROBE") or 20)
+        pg_asked = pg[:max(int(os.environ.get("FLEET_BROWSE_FRONT_PROBE") or len(pg)), 0)]
     except ValueError:
-        cap = 20
-    visible = None
-    for t in pg[:max(cap, 0)]:
+        pg_asked = pg
+    end = time.monotonic() + 10
+
+    def ask(t):
         u = t.get("webSocketDebuggerUrl")
-        if not u:
-            continue
+        if not u or time.monotonic() > end:
+            return None
         try:
-            v = page_eval(u, "[document.visibilityState, document.hasFocus()]")
+            return page_eval(u, "[document.visibilityState, document.hasFocus()]")
         except Exception:
-            continue
+            return None
+    with concurrent.futures.ThreadPoolExecutor(16) as ex:
+        answers = list(ex.map(ask, pg_asked))
+    visible = None
+    for t, v in zip(pg_asked, answers):
         if isinstance(v, list) and v and v[0] == "visible":
             if len(v) > 1 and v[1] is True:
                 return t.get("id")

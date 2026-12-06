@@ -219,7 +219,7 @@ t "control: an unlabelled lease is never released by the sweep" test -e "$CDP_AR
 t "tick counts it as unlabelled" bash -c 'FLEET_KIT_LIB=$2/lib "$1" tick 2>&1 | grep -q "leases: live1 1, unlabelled 1"' _ "$LC" "$ROOT"
 rm -f "$CDP_ARTIFACT_DIR/lease-chrome-TC.json"
 
-# ---- issue #377: hidden tabs (another process's CDP_HIDDEN_TABS tab is listed as type "other") and stale leases.
+# ---- issue #377: hidden tabs (another process's CDP_HIDDEN_TABS=always tab, =1 before cdp-toolkit 3.12.0, is listed as type "other") and stale leases.
 # HX hidden, expired lease of a live pid (the shared server); HL hidden, live lease; HN hidden, no origin record;
 # VD visible, dead holder; VL visible, live lease of another lane; GX really closed
 python3 -c 'import json,sys; json.dump([{"id":i,"type":"page" if i[0] in "TV" else "other","url":"about:blank"} for i in sys.argv[2:]], open(sys.argv[1],"w"))' "$T/srv/pages.json" TC TB TH VD VL HX HL HN
@@ -371,7 +371,7 @@ python3 -c 'import json,sys; json.dump([{"id":"TN","type":"page","url":"about:bl
 : > "$T/srv/activate.log"; : > "$T/srv/probe.log"
 t "#111 control: /json/list lists the newest tab TN first, ahead of the focused tab TF" bash -c 'curl -s "$1/json/list" | jq -e ".[0].id==\"TN\" and .[2].id==\"TF\""' _ "$FLEET_CDP_URL"
 o=$("$FLEET" browse fg -- sh -c "curl -s $FLEET_CDP_URL/json/activate/TX >/dev/null" 2>&1)
-t "#111: fg asked the pages in list order (TN first)" bash -c 'test "$(head -n 1 "$1")" = TN' _ "$T/srv/probe.log"
+t "#111: fg asked every page, TN too" bash -c 'test "$(sort "$1" | tr "\n" " ")" = "TF TN TV TX "' _ "$T/srv/probe.log"
 t "#111: fg restores the focused visible tab TF, not the newest tab TN" has "$o" "front tab TF restored"
 t "#111: the last activate is TF" bash -c 'test "$(tail -n 1 "$1")" = TF' _ "$T/srv/activate.log"
 python3 -c 'import json,sys; json.dump([{"id":"TN","type":"page","url":"about:blank"},{"id":"TV","type":"page","url":"about:blank","vis":"visible"},{"id":"TX","type":"page","url":"about:blank"}], open(sys.argv[1],"w"))' "$T/srv/pages.json"
@@ -380,6 +380,21 @@ t "#111: with no focused tab (browser not frontmost) the first visible tab TV co
 pages TN TX
 o=$("$FLEET" browse fg -- true 2>&1)
 t "#111: with no visible tab fg falls back to the first listed tab" has "$o" "front tab TN restored"
+
+# issue #387: more than 20 agent background tabs are listed ahead of the front tab (cdp-toolkit 3.12.0 opens them as pages)
+many() { # FRONT_FOCUS: 25 background tabs BG0..BG24, then FT (visible), then TX
+  python3 -c 'import json,sys; json.dump([{"id":"BG%d"%i,"type":"page","url":"about:blank"} for i in range(25)]+[{"id":"FT","type":"page","url":"about:blank","vis":"visible","focus":sys.argv[2]=="1"},{"id":"TX","type":"page","url":"about:blank"}], open(sys.argv[1],"w"))' "$T/srv/pages.json" "$1"
+}
+many 1; : > "$T/srv/activate.log"
+o=$("$FLEET" browse fg -- sh -c "curl -s $FLEET_CDP_URL/json/activate/TX >/dev/null" 2>&1)
+t "#387: fg restores the focused front tab FT behind 25 background tabs" has "$o" "front tab FT restored"
+t "#387: the last activate is FT" bash -c 'test "$(tail -n 1 "$1")" = FT' _ "$T/srv/activate.log"
+many 0
+o=$("$FLEET" browse fg -- true 2>&1)
+t "#387: the same with the browser not frontmost (FT visible, not focused)" has "$o" "front tab FT restored"
+many 0  # the job above moved FT to the front of the list
+o=$(FLEET_BROWSE_FRONT_PROBE=20 "$FLEET" browse fg -- true 2>&1)
+t "#387 control: FLEET_BROWSE_FRONT_PROBE=20 still limits the search and misses FT" has "$o" "front tab BG0 restored"
 
 # issue #112: fg --help prints usage (exit 0) instead of running --help; a missing command is a FAIL line, rc 127
 o=$("$FLEET" browse fg --help 2>&1); rc=$?

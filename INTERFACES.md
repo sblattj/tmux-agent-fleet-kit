@@ -861,7 +861,7 @@ cdp-toolkit's default endpoint (`CDP_ENDPOINTS_FILE`, `CDP_ENDPOINTS`, `CDP_BASE
   cdp-toolkit's dead-pid rule. Label-only cdp leases are never released by the sweep. It never closes a tab.
 - `fleet browse reap [--dry-run]` (BROWSE): closes the queued tabs of gone lanes that have an agent origin record, by
   target id (`close_page --target`, no lease token); a tab with no origin record is `kept ... never closed`. A tab is
-  `gone` only when `/json/list` has no target of any type with its id, so a hidden tab (type `other`) counts as open
+  `gone` only when `/json/list` has no target of any type with its id, so a hidden tab (type `other`, `CDP_HIDDEN_TABS=always`) counts as open
   (#377). A tab with a live lease (`kept ... live lease held by 'LABEL'`) or whose lane or lease label is a live lane
   (`kept ... lane NAME is live`) stays queued and counts as left to retry. `close_page` runs against the browser that was
   listed, with `CDP_BROWSER=chrome`. The two URLs are compared as text (a trailing `/` aside), so `localhost` and
@@ -875,9 +875,10 @@ cdp-toolkit's default endpoint (`CDP_ENDPOINTS_FILE`, `CDP_ENDPOINTS`, `CDP_BASE
   (`FLEET_BROWSE_WAIT`, default 60).
 - `fleet browse fg [--wait S] [--ttl S] -- CMD...`: one foreground job at a time (lock `fg.lock`); remembers the front
   tab, runs CMD, then `GET /json/activate/<that id>`; exits with CMD's code. The front tab (#111) is the first page, in
-  `/json/list` order among the first `FLEET_BROWSE_FRONT_PROBE` (20), whose `Runtime.evaluate` over its own page
+  `/json/list` order, whose `Runtime.evaluate` over its own page
   socket says `document.visibilityState == "visible"` and `document.hasFocus()`; else the first visible one; else the
-  first page listed. `-h`/`--help` before the command prints usage and exits 0; a command that cannot run is a
+  first page listed. Every page is asked, 16 at a time and none after 10 s; `FLEET_BROWSE_FRONT_PROBE=N` asks only the
+  first N (#387). `-h`/`--help` before the command prints usage and exits 0; a command that cannot run is a
   `FAIL cannot run` line with exit 127 (not found) or 126 (#112).
 - `fleet browse port`: exit 0 when the CDP port answers, else `DOWN` and exit 1.
 - `fleet tick` appends `; leases: LANE N, ..., unlabelled N` (or `; leases: none` when the origin count is shown) to

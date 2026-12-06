@@ -1,12 +1,12 @@
 {
   "package": "cdp-toolkit",
-  "version": "3.11.2",
-  "published": "2026-12-06T20:21:52Z",
-  "integrity": "sha512-+AkA+m3n+gkl8DQR+EmuswLqLkeL7nqPZRy2JtkGApsU5NhvM0m+Iq4OndwOVPDOU9+HOuh+NNZLXa57j600rg==",
+  "version": "3.12.0",
+  "published": "2026-12-06T22:18:43Z",
+  "integrity": "sha512-Jj8ksWZPi+EU9Gg6tJ1nypwspy0rbg7K+dXjnjOZ3azocsFy/eBA7MfKU0bOcEyzecnHYnzS2rlPkTLbI7+7Ug==",
   "min_age_days": 7,
   "age_exemption": {
-    "version": "3.11.2",
+    "version": "3.12.0",
     "repository": "https://github.com/sblattj/cdp-toolkit",
-    "reason": "the kit author's own package, published from that repository by GitHub Actions with provenance, no dependencies (#375, #380)"
+    "reason": "the kit author's own package, published from that repository by GitHub Actions with provenance, no dependencies (#375, #380, #387)"
   }
 }
