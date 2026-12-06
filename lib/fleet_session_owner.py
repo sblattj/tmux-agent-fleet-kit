@@ -99,11 +99,12 @@ def _owner_row(sid):
 SHOW = 5  # names shown on the summary line
 
 
-def tick_lines(roster, swapped=None, pending=None):
+def tick_lines(roster, swapped=None, pending=None, handled=None):
     """WARN lines for fleet tick. swapped: fleet_mesh.swapped_session (entry -> new sid or None) for live lanes.
     pending: name -> True when the lane is likely to be reopened on its own soon (a goal-wait marker or unread mail);
     those get a line each, the other parked lanes under another account share one summary line (after a login change
-    that is most of the roster, and one line each would bury the rest of tick)."""
+    that is most of the roster, and one line each would bury the rest of tick).
+    handled: session id -> True when the kit gets that session past the dialog itself (issue #374): no line."""
     out, quiet = [], []
     acct = None
     for name in sorted(roster):
@@ -124,6 +125,8 @@ def tick_lines(roster, swapped=None, pending=None):
             continue
         owner = session_owner(e["session_id"])
         if not owner or owner.lower() == acct.lower():
+            continue
+        if handled and handled(e["session_id"]):
             continue
         try:
             due = bool(pending and pending(name))

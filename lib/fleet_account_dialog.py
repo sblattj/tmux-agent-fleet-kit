@@ -99,6 +99,11 @@ def refusal(sid):
     return None
 
 
+def handles(sid):
+    """True when the setting is on and session sid's accounts are both vaulted: fleet tick has nothing to warn about."""
+    return mode() in MODES and refusal(sid) is None
+
+
 # ---------------------------------------------------------------- the keys
 
 def _look(pane):

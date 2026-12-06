@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Claude lanes get past "This session belongs to another account" with no human step (#374). After a login change, running and resumed sessions stopped at that dialog until someone answered it. New top-level roles.toml setting `account_dialog`: `off` (default, as before), `continue` (Claude's own "Continue, and don't ask again", same session id; where it is not offered, as `fresh`) or `fresh` (exit, then a fresh start from a new handoff, with an active goal set again and a desk back in its window). Only when both accounts are in the owner's macsub vault; otherwise no key is sent and AUTH gets one ask. "Copy to <account> and continue" is never confirmed. A watcher process started by `fleet launch`, `fleet desks up` and `fleet tick` reads the live Claude panes every 10 seconds. New: `fleet account-dialog status|answer|ensure|run`, `fleet reopen --fresh --with-goal`.
+
 ### Changed
 
 - The cdp-toolkit pin goes from 3.7.0 to 3.11.1 (#375). Piped CLI output is no longer cut off, a discarded tab fails in about 1s, and the package has no dependencies. Two behavior changes come with it, both per MCP server process: the server closes the agent tabs it opened when it exits (`CDP_CLOSE_ON_EXIT=0` turns it off), and it refuses a new agent tab at 20 open ones (`CDP_MAX_AGENT_TABS`, `0` = no cap). If one shared HTTP server serves many lanes, raise the cap there. Run `fleet-cdp-toolkit install` before restarting a running server.

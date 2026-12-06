@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
 import fleet_session_owner as so  # noqa: E402
@@ -77,6 +78,14 @@ class SessionOwner(unittest.TestCase):
         self.assertNotIn("same", summary[0])
         self.assertNotIn("cx", " ".join(lines))
         self.assertEqual(len(lines), 2, lines)
+
+    def test_no_line_for_a_session_the_kit_gets_past_the_dialog(self):
+        """Issue #374."""
+        roster = {"p": {"cli": "claude", "status": "parked", "session_id": "old"}}
+        with mock.patch.object(so, "signed_in_account", lambda: "acct-b"), \
+                mock.patch.object(so, "session_owner", lambda sid: "acct-a"):
+            self.assertEqual(len(so.tick_lines(roster, handled=lambda sid: False)), 1)
+            self.assertEqual(so.tick_lines(roster, handled=lambda sid: sid == "old"), [])
 
     def test_no_line_when_signed_in_account_is_unknown(self):
         self.transcript("old", OTHER)

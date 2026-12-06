@@ -995,8 +995,10 @@ def session_owner_lines():
     try:
         import fleet_session_owner
         import fleet_mesh
+        import fleet_account_dialog
         return fleet_session_owner.tick_lines(load_roster(), fleet_mesh.swapped_session,
-                                              lambda n: fleet_mesh.read_goal_wait(n) or fleet_mesh.unread_count(n))
+                                              lambda n: fleet_mesh.read_goal_wait(n) or fleet_mesh.unread_count(n),
+                                              handled=fleet_account_dialog.handles)
     except Exception as e:  # bookkeeping: never breaks the tick
         return ["WARN account check: %s" % e]
 

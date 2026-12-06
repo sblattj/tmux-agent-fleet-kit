@@ -2468,6 +2468,17 @@ fleet bootstrap ...                                                             
   `! sudo bash <path>` and `fleet bootstrap --verify`. `--verify` execs `fleet remote verify`.
 - Env: `FLEET_BIN` (the fleet binary to call), `FLEET_NO_DESKS`, `FLEET_KIRO_BIN`, `FLEET_AGY_BIN`, `FLEET_BOOTSTRAP_OS`.
 
+## fleet account-dialog (lib/fleet_account_dialog.py, issue #374)
+
+Setting: roles.toml top level `account_dialog` = `off` (kit default) | `fresh` | `continue`. README "Claude account dialog" says what each does.
+
+- `status`: the setting, `watcher running` or not, the failed tries per lane. `ensure`: start the watcher unless it runs or nothing is on. `run [--once] [--poll S]`: the watcher. `answer NAME [--mode continue|fresh]`: one lane, once; `--mode` works with the setting off. `answer` and `run` are for the human, ROUTE and AUTH.
+- Internal, for bin/fleet and bin/fleet-desks-restart: `proof NAME` (a resume's launch proof; Continue only; exit 0 when past the dialog) and `takes NAME` (exit 0 while the watcher may still handle the lane).
+- `WATCHES` is the list of what the watcher looks for, one row per kind of stopped lane: `(label, on() -> bool, lane(name) -> "none" or what it did)`. The watcher runs while any row is on; per lane the first row that does something ends the round.
+- Accounts: the last `session-owner` row of the transcript and `oauthAccount` in Claude's config, each as (accountUuid, organizationUuid), must both be in `${MACSUB_HOME:-~/.macsub}/accounts/*.json`. Nothing else is read from the vault, and no id or address is logged.
+- State: `$FLEET_STATE/account-dialog/tries.json` (per lane: session, pane, fails, gaveUp), `run.lock`, `run.pid`. `$FLEET_STATE/handoff/NAME.goal.txt` is the `/goal` condition that `fleet reopen NAME --fresh --with-goal` starts the lane on; `handoff/NAME.prev.md` is the handoff the new one replaced.
+- Env: `FLEET_ACCOUNT_DIALOG_POLL` (seconds between rounds, default 10).
+
 ## AUTH desk (docs/design/auth-desk.md, v0.10.0)
 - `fleet auth <verb>` (`bin/fleet-auth` -> `lib/fleet_auth.py`). State under `$FLEET_STATE/auth/`: `auth-log.jsonl`
   (append-only, one JSON row per event, ids `A<n>`), `slot.json` (the one sign-in in progress), `freeze.json`,
