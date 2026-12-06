@@ -57,6 +57,14 @@ Reap lists over HTTP and closes through cdp-toolkit, so both must mean the same 
 endpoint and refuses when cdp-toolkit's settings name another: the queued tabs may live there, and reap would call them
 closed and forget them. It reads those settings itself and does not ask `list_pages`, which closes abandoned tabs.
 
+## Topic sort
+
+`fleet browse topics` (#392) groups the human's own tabs, so it is the one browse command no desk, tick or park runs by
+itself. Grouping a pinned tab unpins it, and `list_tab_groups` in cdp-toolkit 3.12.0 does not say which tabs are pinned, so
+the command asks the helper extension and groups nothing without an answer. An origin record or a live lease marks an
+agent's tab. After a browser restart the target ids are new and old records match nothing, so a restored agent tab can be
+sorted too; it is moved into a group, never closed.
+
 ## Relaunch lock
 
 `$FLEET_STATE/browse/relaunch.lock/` is built aside with its owner file and renamed into place, so a reader never

@@ -880,6 +880,16 @@ cdp-toolkit's default endpoint (`CDP_ENDPOINTS_FILE`, `CDP_ENDPOINTS`, `CDP_BASE
   first page listed. Every page is asked, 16 at a time and none after 10 s; `FLEET_BROWSE_FRONT_PROBE=N` asks only the
   first N (#387). `-h`/`--help` before the command prints usage and exits 0; a command that cannot run is a
   `FAIL cannot run` line with exit 127 (not found) or 126 (#112).
+- `fleet browse topics [--dry-run]` (#392; nothing in the kit runs it): reads
+  `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/tab-topics.json`, `{"topics": [{"title", "match", "color"?}]}`
+  (`docs/tab-topics.example.json`). `match` is a Python regex, case ignored, tried on the tab's title and on its URL; the
+  first topic that hits wins. It takes ungrouped tabs only, and skips pinned tabs, tabs with an origin record or a live
+  lease, and tabs with no target id. One `group_tabs` call per window and topic: into the group of that title in that window,
+  else a new one. The only cdp calls are `list_tab_groups`, one `evaluate_script` in cdp-toolkit's helper extension (which
+  tabs are pinned) and `group_tabs`. Prints `grouped N tab(s) in 'TITLE' (window W)`, then
+  `OK topics: grouped N, left M alone, closed none`. `--dry-run` prints `would group ...` with the tab titles. No file: says
+  so, exit 0. A bad file, unreadable tabs or pinned state, or two different browsers (#379): `FAIL`, exit 1, nothing moved.
+  A topic that fails is a `WARN`, the others go on, exit 1.
 - `fleet browse port`: exit 0 when the CDP port answers, else `DOWN` and exit 1.
 - `fleet tick` appends `; leases: LANE N, ..., unlabelled N` (or `; leases: none` when the origin count is shown) to
   its `chrome tabs:` line.

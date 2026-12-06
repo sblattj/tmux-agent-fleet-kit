@@ -1,0 +1,7 @@
+{
+  "topics": [
+    {"title": "Docs", "match": "^https://docs\\.|\\bmanual\\b", "color": "blue"},
+    {"title": "Recipes", "match": "^https://food\\.example\\.com/|recipe", "color": "green"},
+    {"title": "Travel", "match": "flight|hotel|itinerary"}
+  ]
+}

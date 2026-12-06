@@ -80,7 +80,7 @@ cp "$HERE/loopback_httpd.py" "$T/"  # cdpsrv.py imports it from its own dir
 # Like cdp-toolkit it picks its own browser from CDP_ENDPOINTS_FILE, CDP_ENDPOINTS and CDP_BASE, never FLEET_CDP_URL (#379).
 cat > "$T/cdpcli" <<'SH'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$CDP_STUB_LOG"
+printf '%s\n' "$*" | tee -a "$CDP_STUB_LOG.all" >> "$CDP_STUB_LOG"  # .all is never emptied (#392)
 python3 - "$@" <<'PY'
 import json, os, re, sys, time
 a = sys.argv[1:]; d = os.environ["CDP_ARTIFACT_DIR"]; P = os.environ["CDP_STUB_PAGES"]
@@ -426,6 +426,10 @@ FLEET_STATE=$MS python3 "$ROOT/lib/fleet_mesh.py" send DECIDE BROWSE "screenshot
 t "handoff: DECIDE's task lands in BROWSE's inbox" bash -c 'jq -e "select(.from==\"DECIDE\" and .text==\"screenshot the PR page\")" "$1/inbox/BROWSE.jsonl"' _ "$MS"
 FLEET_STATE=$MS python3 "$ROOT/lib/fleet_mesh.py" send BROWSE DECIDE "done: /tmp/shot.png" >/dev/null 2>&1
 t "handoff: BROWSE's result lands in DECIDE's inbox" bash -c 'jq -e "select(.from==\"BROWSE\" and (.text|startswith(\"done:\")))" "$1/inbox/DECIDE.jsonl"' _ "$MS"
+
+# ---- #392: sorting the human's tabs is on demand only
+t "#392 no tick, park, stop, sweep or reap in this file touched the tab groups" bash -c '[ -s "$1" ] && ! grep -qE "tab_groups|group_tabs" "$1"' _ "$CDP_STUB_LOG.all"
+t "#392 no other kit code runs fleet browse topics" bash -c '! grep -rnE "browse[\", ]+topics|cmd_topics" "$1/bin" "$1/lib" --include="*" --exclude=fleet_browse.py --exclude-dir=__pycache__' _ "$ROOT"
 
 echo
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAILED"; exit 1; }

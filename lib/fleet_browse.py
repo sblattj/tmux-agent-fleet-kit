@@ -23,12 +23,18 @@
         run a foreground job (activate, print, window capture) one at a time; the front tab from before the job
         is activated again afterwards. The front tab is the one whose page is visible (focused first), not the
         first entry of /json/list, which lists a tab an agent just opened in the background first (#111)
+  fleet browse topics [--dry-run]    sort the human's own ungrouped tabs into tab groups by topic (#392). Only when someone
+                                     runs it, and it never closes a tab. Topics: tab-topics.json (docs/tab-topics.example.json),
+                                     first match on title or URL wins. Tabs that are grouped, pinned, an agent's or leased stay
+                                     put, and a tab stays in its window. cdp-toolkit's group tools install a small helper
+                                     extension that stays in the browser profile; --dry-run needs it too
   fleet browse port                  exit 0 when the debug port answers
 
 Env: FLEET_STATE, FLEET_CDP_URL (default: cdp-toolkit's default endpoint from CDP_ENDPOINTS_FILE, CDP_ENDPOINTS or
 CDP_BASE, else http://127.0.0.1:9222), CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, cdp-toolkit's lease and
 origin records), FLEET_CDP_CLI (a command that stands in for `fleet-cdp-toolkit cli`; tests), FLEET_BROWSER_RELAUNCH,
-FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_FRONT_PROBE (probe only the first N tabs for the front one; default all), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET.
+FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_FRONT_PROBE (probe only the first N tabs for the front one; default all), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET,
+FLEET_CONFIG_DIR (${XDG_CONFIG_HOME:-~/.config}/fleet, where tab-topics.json lives).
 """
 import base64
 import concurrent.futures
@@ -672,6 +678,118 @@ def cmd_reap(a):
     say("OK reap: closed %d, kept %d unknown-origin, %d left to retry" % (closed, kept, len(keep)))
 
 
+# ------------------------------------------------------------------ topics (#392)
+GROUP_COLORS = ("grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange")
+# cdp-toolkit's tab-group helper extension (its HELPER_EXTENSION_ID, fixed by the manifest key)
+GROUP_HELPER = "worker:chrome-extension://fnoambimeopboidifdmagpjfihclpilo/"
+
+
+def topics_path():
+    d = os.environ.get("FLEET_CONFIG_DIR") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "fleet")
+    return os.path.join(d, "tab-topics.json")
+
+
+def load_topics(p):
+    """[(title, regex, color or None)]. ValueError says what is wrong with the file."""
+    with open(p, encoding="utf-8") as f:
+        cfg = json.load(f)
+    rows = cfg.get("topics") if isinstance(cfg, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('needs {"topics": [{"title": ..., "match": ...}]}')
+    out = []
+    for i, x in enumerate(rows, 1):
+        if not isinstance(x, dict) or not all(isinstance(x.get(k), str) and x[k].strip() for k in ("title", "match")):
+            raise ValueError("topic %d needs a title and a match, both text" % i)
+        if x.get("color") is not None and x["color"] not in GROUP_COLORS:
+            raise ValueError("topic %d: color must be one of %s" % (i, ", ".join(GROUP_COLORS)))
+        try:
+            out.append((x["title"], re.compile(x["match"], re.I), x.get("color")))
+        except re.error as e:
+            raise ValueError("topic %d: match is not a regex: %s" % (i, e))
+    return out
+
+
+def cdp_json(env, tool, **args):
+    """One cdp-toolkit call, its stdout parsed (notes go to stderr). RuntimeError when it fails or prints no JSON."""
+    try:
+        p = subprocess.run(cdp_cli() + [tool, "--json", json.dumps(args)], env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(str(e))
+    if p.returncode != 0:
+        raise RuntimeError(((p.stderr.strip() or p.stdout.strip()).splitlines() or ["rc %d" % p.returncode])[-1])
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        raise RuntimeError("%s printed no JSON" % tool)
+
+
+def cmd_topics(a):
+    if [x for x in a if x != "--dry-run"]:
+        die("usage: fleet browse topics [--dry-run]", 2)
+    p = topics_path()
+    if not os.path.exists(p):
+        say("no topics: write %s first (docs/tab-topics.example.json shows the format). nothing moved" % p)
+        return
+    try:
+        topics = load_topics(p)
+    except (OSError, ValueError) as e:
+        die("%s: %s. nothing moved" % (p, e))
+    try:
+        env = close_env()
+    except ValueError as e:
+        die("refusing to sort: %s. nothing moved" % e)
+    try:
+        wins = cdp_json(env, "list_tab_groups", includeUngrouped=True)["windows"]  # installs the helper when it is missing
+        # the rows don't say which tabs are pinned, and grouping a pinned tab unpins it
+        pinned = cdp_json(env, "evaluate_script", target=GROUP_HELPER,
+                          expression="chrome.tabs.query({pinned: true}).then((t) => t.map((x) => x.id))")
+        if not isinstance(pinned, list):
+            raise RuntimeError("no list of pinned tabs")
+    except (RuntimeError, KeyError, TypeError) as e:
+        die("could not read the tabs and which are pinned: %s. nothing moved" % e)
+    # an agent's: it has an origin record, or a lease someone still holds
+    agents = set(o.get("targetId") for o in cdp_origins()) | set(x["targetId"] for x in cdp_leases() if not lease_stale(x))
+    moved = stay = failed = 0
+    for w in wins:
+        pick = {}
+        for tab in w.get("ungroupedTabs") or []:
+            t = tab.get("targetId")
+            hit = None
+            if t and t not in agents and tab["tabId"] not in pinned:
+                hit = next((x for x in topics if x[1].search(tab.get("title") or "") or x[1].search(tab.get("url") or "")), None)
+            if hit:
+                pick.setdefault(hit[0], (hit[2], []))[1].append(tab)
+            else:
+                stay += 1
+        for title, (color, tabs) in pick.items():
+            args = {"tabIds": [x["tabId"] for x in tabs]}
+            have = next((g for g in w.get("groups") or [] if g.get("title") == title), None)
+            if have:
+                args["groupId"] = have["groupId"]
+            else:
+                args["title"] = title
+                if color:
+                    args["color"] = color
+            if "--dry-run" in a:
+                say("would group %d tab(s) in '%s' (window %s)" % (len(tabs), title, w.get("windowId")))
+                for x in tabs:
+                    say("  %s" % (x.get("title") or x.get("url")))
+                continue
+            try:
+                cdp_json(env, "group_tabs", **args)
+            except RuntimeError as e:
+                failed += len(tabs)
+                say("WARN could not group %d tab(s) in '%s': %s" % (len(tabs), title, e))
+                continue
+            moved += len(tabs)
+            say("grouped %d tab(s) in '%s' (window %s)" % (len(tabs), title, w.get("windowId")))
+    if failed:
+        die("topics: grouped %d, left %d alone, %d not grouped; run it again" % (moved, stay, failed))
+    say("OK topics: grouped %d, left %d alone, closed none" % (moved, stay))
+
+
 # ------------------------------------------------------------------ locks
 def opt(a, flag, default):
     if flag in a:
@@ -853,10 +971,11 @@ def main(argv):
         print(__doc__.strip())
         return 0 if argv else 2
     cmds = {"claim": cmd_claim, "release": cmd_release, "leases": cmd_leases, "sweep": cmd_sweep,
-            "reap": cmd_reap, "relaunch": cmd_relaunch, "fg": cmd_fg, "port": cmd_port}
+            "reap": cmd_reap, "relaunch": cmd_relaunch, "fg": cmd_fg, "topics": cmd_topics,
+            "port": cmd_port}
     f = cmds.get(argv[0])
     if not f:
-        die("unknown verb %s (claim|release|leases|sweep|reap|relaunch|fg|port)" % argv[0], 2)
+        die("unknown verb %s (claim|release|leases|sweep|reap|relaunch|fg|topics|port)" % argv[0], 2)
     f(list(argv[1:]))
     return 0
 
