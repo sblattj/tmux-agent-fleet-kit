@@ -46,6 +46,15 @@ class Parse(unittest.TestCase):
     def test_organization_title(self):
         self.assertEqual(mesh.account_dialog_parse(main_screen(what="organization"))["kind"], "main")
 
+    def test_a_cut_off_dialog_is_seen_but_not_parsed(self):
+        low = "\n".join(main_screen((EXIT, LOGIN, COPY, CONT), at=3).split("\n")[-6:])
+        self.assertNotIn("belongs to another", low)
+        self.assertIsNone(mesh.account_dialog_parse(low))
+        self.assertTrue(mesh.account_dialog_part(low))
+        self.assertTrue(mesh.account_dialog(low))
+        self.assertFalse(mesh.account_dialog(low + "\n\n\u276f "), "a copy above an input box")
+        self.assertFalse(mesh.account_dialog_part("  Continue\n  Go Back\n\u276f type here"))
+
     def test_a_wrapped_continue_row_is_one_option(self):
         wrapped = "Continue, and don't ask again for old@example.com →\n     new@example.com"
         d = mesh.account_dialog_parse(main_screen((EXIT, LOGIN, COPY, wrapped), at=3))

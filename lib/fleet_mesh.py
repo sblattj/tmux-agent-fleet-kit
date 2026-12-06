@@ -618,9 +618,21 @@ def account_dialog_parse(screen):
     return {"kind": kind, "options": options, "cursor": cursor}
 
 
+def account_dialog_part(screen):
+    """True when the screen shows the lower part of the account dialog or of a confirm: its title or text is scrolled off
+    or wrapped in a small pane (a desk's). Two of one screen's option rows, and the only prompt row is one of them."""
+    lines = screen.split("\n") if isinstance(screen, str) else list(screen)
+    rows = _dialog_rows(lines)
+    at = [r for ln, r in zip(lines, rows) if _plain(screen_cells(ln)).strip().lstrip("\u2502").strip()[:1]
+          in tuple(PROMPT_GLYPHS)]
+    return len(at) == 1 and any(
+        _account_option(at[0], t) and len({_account_option(r, t) for r in rows} - {None}) >= 2
+        for t in (_ACCOUNT_MAIN, _ACCOUNT_YESNO))
+
+
 def account_dialog(screen):
-    """True when a captured screen shows Claude's account dialog or one of its confirms (account_dialog_parse)."""
-    return account_dialog_parse(screen) is not None
+    """True when a captured screen shows Claude's account dialog or one of its confirms, whole or cut off."""
+    return account_dialog_parse(screen) is not None or account_dialog_part(screen)
 
 
 def _install_dialog(lines):

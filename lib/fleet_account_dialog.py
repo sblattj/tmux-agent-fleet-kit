@@ -33,6 +33,7 @@ State: $FLEET_STATE/account-dialog/{tries.json, run.lock, run.pid}; each answer 
 Python 3.8+ stdlib only.
 """
 import argparse
+import contextlib
 import fcntl
 import glob
 import json
@@ -122,6 +123,40 @@ def _look(pane):
     return d, None
 
 
+def _shows(pane):
+    """The dialog is in the pane, whole or cut off (a small pane)."""
+    got = mesh._read_screen(pane)
+    return bool(got and got[0] is not None and mesh.account_dialog(got[0]))
+
+
+ROOM = (100, 30)
+
+
+@contextlib.contextmanager
+def _room(pane):
+    """Grow a small pane while its dialog is answered, then put the window's layout back. In a desk's pane the dialog can
+    wrap or lose its title, and then it can't be read. Not a zoom: that would move the keyboard focus to this pane."""
+    got = mesh._tmux_out("display-message", "-p", "-t", pane, "#{pane_width} #{pane_height} #{window_width} "
+                         "#{window_height} #{window_panes} #{window_zoomed_flag} #{window_id} #{window_layout}")
+    f = (got or "").split()
+    grow = False
+    if len(f) == 8 and int(f[4]) > 1 and f[5] == "0":
+        w, h, ww, wh = (int(x) for x in f[:4])
+        grow = w < min(ROOM[0], ww) or h < min(ROOM[1], wh)
+    if not grow:
+        yield
+        return
+    mesh._run(mesh._tmux_argv("resize-pane", "-t", pane, "-x", str(max(w, ROOM[0])), "-y", str(max(h, ROOM[1]))))
+    try:
+        end = time.time() + 2
+        while time.time() < end and not _look(pane)[0]:  # Claude draws it again for the new size
+            time.sleep(0.1)
+        yield
+    finally:
+        if _pane_there(pane):  # an exited lane's pane is gone, and the saved layout with it
+            mesh._run(mesh._tmux_argv("select-layout", "-t", f[6], f[7]))
+
+
 def _key(pane, key):
     return mesh._run(mesh._tmux_argv("send-keys", "-t", pane, key))[0]
 
@@ -192,38 +227,49 @@ def press(pane, sid, want):
         why = gate()
         if why:
             return "refused: " + why
-        end, confirmed, last = time.time() + 25, False, SLOW
-        while time.time() < end:
-            d, busy = _look(pane)
-            if not d:
-                if not _pane_there(pane):
-                    return "failed: the pane closed at the dialog"
-                time.sleep(0.5)  # not a redraw between two screens
-                if _look(pane)[0]:
-                    continue
-                return "continued" if confirmed else "gone"
-            if busy:
-                return "busy: " + busy
-            if d["kind"] == "main":
-                if want not in d["options"]:
-                    return "not-offered"
-                r = _pick(pane, "main", want, end, gate)
-                if want == "exit" and r is None:
-                    while time.time() < end + 10:
-                        if not _pane_there(pane):
-                            return "exited"
-                        time.sleep(0.2)
-                    return "failed: Exit was picked but the pane is still there"
-            elif d["kind"] == "confirm-continue" and want == "continue":
-                r = _pick(pane, d["kind"], "yes", end, gate)
-                confirmed = confirmed or r is None
-            else:  # a Copy confirm, one whose title is not known, or any confirm when the answer is Exit
-                r = _pick(pane, d["kind"], "back", end)
-            if r and r.startswith("refused"):
-                return r
-            if r and r != CHANGED:
-                last = r
-        return "failed: " + last
+        why = _look(pane)[1]
+        if why:
+            return "busy: " + why
+        with _room(pane):
+            return _answer(pane, want, gate)
+
+
+def _answer(pane, want, gate):
+    end, confirmed, last = time.time() + 25, False, SLOW
+    while time.time() < end:
+        d, busy = _look(pane)
+        if not d:
+            if not _pane_there(pane):
+                return "failed: the pane closed at the dialog"
+            time.sleep(0.5)  # not a redraw between two screens
+            if _look(pane)[0]:
+                continue
+            if _shows(pane):
+                last = "the dialog does not fit its pane"
+                continue
+            return "continued" if confirmed else "gone"
+        if busy:
+            return "busy: " + busy
+        if d["kind"] == "main":
+            if want not in d["options"]:
+                return "not-offered"
+            r = _pick(pane, "main", want, end, gate)
+            if want == "exit" and r is None:
+                while time.time() < end + 10:
+                    if not _pane_there(pane):
+                        return "exited"
+                    time.sleep(0.2)
+                return "failed: Exit was picked but the pane is still there"
+        elif d["kind"] == "confirm-continue" and want == "continue":
+            r = _pick(pane, d["kind"], "yes", end, gate)
+            confirmed = confirmed or r is None
+        else:  # a Copy confirm, one whose title is not known, or any confirm when the answer is Exit
+            r = _pick(pane, d["kind"], "back", end)
+        if r and r.startswith("refused"):
+            return r
+        if r and r != CHANGED:
+            last = r
+    return "failed: " + last
 
 
 # ---------------------------------------------------------------- Exit, then a fresh start
@@ -394,7 +440,7 @@ def handle(name, how, only_continue=False):
     if not got:
         return "none"
     e, sid, pane = got
-    if not _look(pane)[0]:
+    if not _shows(pane):
         return "none"
     if mesh.lane_parking(name):
         return "busy: the lane is being parked"
@@ -433,8 +479,7 @@ def _watch_lane(name):
     if not got:
         return "none"
     if gave_up(name, got[1], got[2]):
-        d, busy = _look(got[2])
-        if not d and not busy:  # someone got the session past it: a later dialog is a new one
+        if not _shows(got[2]) and not _look(got[2])[1]:  # someone got the session past it: a later dialog is a new one
             _save_try(name, None)
         return "none"
     return handle(name, mode())
@@ -541,10 +586,12 @@ def check(name):
     got = entry_of(name)
     sid = got[1] if got else e["session_id"]
     d, busy = _look(got[2]) if got else (None, "not a live Claude tmux lane")
+    part = bool(got) and not d and _shows(got[2])
     why = refusal(sid)
     same = owner.session_owner_ids(sid) == owner.signed_in_ids()
     out = ["session %s" % sid,
-           "dialog %s" % ("%s, offers %s, cursor on %s" % (d["kind"], " ".join(d["options"]), d["cursor"]) if d else "none"),
+           "dialog %s" % ("%s, offers %s, cursor on %s" % (d["kind"], " ".join(d["options"]), d["cursor"]) if d else
+                          "cut off by a small pane; answer would grow the pane first" if part else "none"),
            "keys %s" % ("held: " + busy if busy else "free"),
            "accounts %s" % (why or ("allowed; the session's is the signed-in one, so a resume shows no dialog" if same
                                     else "allowed, two different ones"))]
@@ -554,7 +601,7 @@ def check(name):
     except Exception as x:
         goal = "fresh would press nothing: %s" % x
     out.append("goal %s" % goal)
-    return out, bool(d) and not busy and not why
+    return out, bool(d or part) and not busy and not why
 
 
 def main(argv):

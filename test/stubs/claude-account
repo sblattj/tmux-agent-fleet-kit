@@ -4,6 +4,7 @@
 $ACCT_STUB/<lane>.dialog  while it exists the lane shows the dialog. One word per option it offers, in order, out of
                           exit login copy continue; `deaf` ignores every key; `noexit` stays open after Exit.
 $ACCT_STUB/<lane>.picks   one line per choice: exit, login, open-copy, open-continue, back, COPIED, CONTINUED
+$ACCT_STUB/all.order      every lane's choices in one file, "LANE CHOICE", in the order they were made
 $ACCT_STUB/<lane>.starts  one line per start: "fresh|resume SID"
 The confirm starts on Go Back and ignores keys for its first half second. Addresses are made up."""
 import json
@@ -28,6 +29,9 @@ ROWS = {"exit": "Exit Claude Code", "login": "Change login", "copy": "Copy to ne
 def note(kind, text):
     with open(os.path.join(D, "%s.%s" % (name, kind)), "a") as f:
         f.write(text + "\n")
+    if kind == "picks":
+        with open(os.path.join(D, "all.order"), "a") as f:
+            f.write("%s %s\n" % (name, text))
 
 
 def signed_in():
@@ -74,9 +78,13 @@ def draw(title, body, rows, at):
 
 def menu(title, body, rows, at, arm=0.0, deaf=False):
     born = time.time()
+    size = os.get_terminal_size()
     draw(title, body, rows, at)
     while True:
         k = key()
+        if os.get_terminal_size() != size:  # like the real one: drawn again for the pane's new size
+            size = os.get_terminal_size()
+            draw(title, body, rows, at)
         if not os.path.exists(CFG):
             return None
         if k is None or deaf or time.time() - born < arm:
