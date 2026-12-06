@@ -25,7 +25,7 @@ export FLEET_NO_DESKS=1 FLEET_DESK_PASSTHROUGH=0 FLEET_CDP_URL=http://127.0.0.1:
 export FLEET_LIMIT_GRACE=0 FLEET_LIMIT_GAP=2 FLEET_LIMIT_REPLY=4 FLEET_LIMIT_STUCK=1
 W=$T/work; V=$HOME/.macsub/accounts; R=$FLEET_STATE/roster.json
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/projects/slug" "$FLEET_CLAUDE_HOME/sessions" "$V" "$W" "$LIM_STUB"
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
