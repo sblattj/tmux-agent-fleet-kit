@@ -41,6 +41,11 @@ eq "plugin.json mcpServers: one launcher script for both" "$(jq -r '[.mcpServers
 eq "#113: no .mcp.json at the repo root (the servers live in plugin.json)" "$([ -e "$SRC/.mcp.json" ] && echo present || echo absent)" absent
 HC=$(jq -r '.hooks.PostToolUse[] | select(.matcher == "Skill") | .hooks[0].command' "$SRC/hooks/hooks.json")
 has "hooks.json: a PostToolUse Skill hook runs fleet_skill_local" "$HC" 'lib/fleet_skill_local.py" local --hook'
+# issue #373: the rm-dialog gate runs on every Bash call, and its wrapper ends in exit 0 so a missing python3 fails open
+RG=$(jq -r '.hooks.PreToolUse[] | select(.matcher == "Bash") | .hooks[0].command' "$SRC/hooks/hooks.json")
+has "#373: hooks.json: a PreToolUse Bash hook runs fleet_rm_dialog_gate" "$RG" 'lib/fleet_rm_dialog_gate.py" hook; exit 0'
+eq "#373: the rm-dialog gate denies a dialog shape through the plugin wrapper" "$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"rm -rf $(pwd)"}}' | CLAUDE_PLUGIN_ROOT=$SRC sh -c "$RG" | jq -r .hookSpecificOutput.permissionDecision)" deny
+eq "#373: the plugin wrapper stays silent when FLEET_RM_DIALOG_GATE=off" "$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"rm -rf $(pwd)"}}' | FLEET_RM_DIALOG_GATE=off CLAUDE_PLUGIN_ROOT=$SRC sh -c "$RG")" ""
 n=0; for d in "$SRC"/skills/*/; do [ -f "$d/SKILL.md" ] && n=$((n + 1)); done
 eq "every skills/<name>/ has a SKILL.md (the plugin loads skills/ by convention)" "$n" "$(ls -d "$SRC"/skills/*/ | wc -l | tr -d ' ')"
 
