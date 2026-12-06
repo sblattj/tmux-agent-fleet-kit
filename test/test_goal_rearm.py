@@ -1073,6 +1073,202 @@ while True:
 """
 
 
+class WrongSession(RearmBase):
+    """Issue #386: a desk ran `fleet-goal wait` on a worker's goal only to look at it; the marker it left under the desk's
+    name later typed that worker's /goal into the desk. Only the lane that owns a goal may wait on it or be re-armed."""
+    SID2 = "22222222-2222-4333-8444-555555555555"
+
+    def setUp(self):
+        super().setUp()
+        self.other_goal = os.path.join(self.tmp, "other.goal.json")
+        shutil.copy(self.goal, self.other_goal)
+        self.roster["lane"].update(goalFile=self.goal, role="worker", session_id=self.SID2)
+        self.roster["other"] = {"name": "other", "cli": "claude", "mode": "goal", "role": "worker", "pane": "%5",
+                                "session_id": self.SID2, "status": "live", "goalFile": self.other_goal}
+        self.save()
+
+    def save(self):
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+
+    def at_prompt(self, name):
+        """Give `name` the one idle session the fixture has, so nothing but the owner check can stop a re-arm."""
+        for e in self.roster.values():
+            if e.get("session_id") == self.sid:
+                e["session_id"] = self.SID2
+        self.roster[name].update(session_id=self.sid, status="live")
+        self.save()
+        self.goal_ended()
+
+    def old_marker(self, name, goal=None):
+        path = mesh.goal_wait_path(name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"lane": name, "goal": goal or self.goal, "calls": ["Q7"], "at": "2026-01-01T00:00:00Z",
+                       "reportTo": "ROUTE", "goalMtime": os.path.getmtime(self.goal)}, f)
+        return path
+
+    def run_goal(self, name, *args):
+        return subprocess.run([GOAL] + list(args), env=dict(os.environ, FLEET_NAME=name), stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, universal_newlines=True)
+
+    def refused(self, name, *flags):
+        with open(self.goal, "rb") as f:
+            before = f.read()
+        p = self.run_goal(name, "wait", self.goal, *flags)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertTrue(p.stdout.startswith("NOT WAITING: "), p.stdout)
+        self.assertNotIn("GOAL WAIT", p.stdout)
+        self.assertIn("fleet-goal would-wait %s" % self.goal, p.stdout)
+        self.assertFalse(os.path.exists(mesh.goal_wait_path(name)))
+        with open(self.goal, "rb") as f:
+            self.assertEqual(f.read(), before, "a refused wait edited the goal file")
+        return p.stdout
+
+    def test_a_desk_wait_on_a_workers_goal_leaves_no_marker(self):
+        self.assertIn("ROUTE is a standing desk", self.refused("ROUTE"))
+
+    def test_a_desk_hold_wait_does_not_edit_the_workers_goal(self):
+        self.refused("ROUTE", "--on", "ROUTE", "--reason", "PUBLISH GO")
+
+    def test_a_desk_under_another_name_is_known_by_its_role(self):
+        self.roster["front"] = {"name": "front", "cli": "claude", "role": "route", "pane": "%6", "session_id": None}
+        self.save()
+        self.assertIn("front is a standing desk", self.refused("front"))
+
+    def test_another_lanes_wait_leaves_no_marker(self):
+        self.assertIn("lane", self.refused("other"))
+
+    def test_a_lane_with_no_goal_file_cannot_wait_on_a_claimed_goal(self):
+        del self.roster["other"]["goalFile"]
+        self.save()
+        self.refused("other")
+
+    def test_would_wait_says_no_for_an_overtaken_call_like_wait_does(self):
+        self.assertEqual(self.run_goal("ROUTE", "would-wait", self.goal).returncode, 0)
+        with open(os.path.join(self.state, "decisions.jsonl"), "w") as f:
+            f.write(json.dumps({"id": "Q7", "status": "overtaken", "overtakenReason": "the PR was closed"}) + "\n")
+        p = self.run_goal("ROUTE", "would-wait", self.goal)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("WOULD NOT WAIT: Q7 was closed as overtaken, not answered: the PR was closed", p.stdout)
+        self.assertEqual(self.run_goal("lane", "wait", self.goal).returncode, 1)
+
+    def test_without_the_lib_only_wait_refuses(self):
+        bindir = os.path.join(self.tmp, "alone", "bin")
+        os.makedirs(bindir)
+        alone = shutil.copy(GOAL, bindir)
+        def run(verb):
+            return subprocess.run([alone, verb, self.goal], env=dict(os.environ, FLEET_NAME="lane"),
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual(run("check").returncode, 0, run("check").stdout)
+        p = run("wait")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("NOT WAITING: cannot check whose goal this is", p.stdout)
+
+    def test_a_message_to_a_desk_with_an_old_marker_drops_it(self):
+        self.at_prompt("ROUTE")
+        marker = self.old_marker("ROUTE")
+        mesh.deliver("DECIDE", "ROUTE", "Q7 answered: a")
+        self.assertFalse(os.path.exists(marker))
+        self.assertIn("marker dropped", self.mesh_log())
+        self.assertNotIn("would start", self.mesh_log())
+
+    def test_an_old_marker_never_sets_a_goal_in_a_desk(self):
+        self.at_prompt("ROUTE")
+        self.old_marker("ROUTE")
+        self.assertIsNone(mesh.maybe_rearm("DECIDE", "ROUTE", "Q9 answered", self.roster["ROUTE"]))
+        marker = self.old_marker("ROUTE")
+        out = mesh.goal_rearm("ROUTE")
+        self.assertTrue(out.startswith("skipped: "), out)
+        self.assertIn("standing desk", out)
+        self.assertEqual(keys(self.tmux, "%8"), [])
+        self.assertFalse(os.path.exists(marker))
+        self.assertIn("goal-rearm ROUTE: ", self.mesh_log())
+
+    def test_an_old_marker_never_sets_another_lanes_goal(self):
+        self.at_prompt("other")
+        self.old_marker("other")
+        self.assertIsNone(mesh.maybe_rearm("DECIDE", "other", "Q7 answered", self.roster["other"]))
+        marker = self.old_marker("other")
+        out = mesh.goal_rearm("other")
+        self.assertTrue(out.startswith("skipped: "), out)
+        self.assertEqual(keys(self.tmux, "%5"), [])
+        self.assertFalse(os.path.exists(marker))
+
+    def test_a_manual_rearm_of_a_desk_is_refused(self):
+        self.at_prompt("ROUTE")
+        self.roster["ROUTE"]["goalFile"] = self.goal
+        self.save()
+        code, out = mesh.goal_rearm_now("ROUTE")
+        self.assertEqual(code, 2, out)
+        self.assertIn("standing desk", out)
+        self.assertEqual(keys(self.tmux, "%8"), [])
+        self.assertFalse(os.path.exists(mesh.goal_wait_path("ROUTE")))
+
+    def test_would_wait_is_read_only_for_any_session(self):
+        with open(self.goal, "rb") as f:
+            before = f.read()
+        for name in ("ROUTE", "other", "lane", ""):
+            p = self.run_goal(name, "would-wait", self.goal)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            self.assertTrue(p.stdout.startswith("WOULD WAIT: Q7 "), p.stdout)
+            self.assertNotIn("GOAL WAIT", p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "goal-wait")))
+        with open(self.goal, "rb") as f:
+            self.assertEqual(f.read(), before)
+        d = json.loads(before.decode())
+        d["openCalls"] = []
+        with open(self.goal, "w") as f:
+            json.dump(d, f)
+        p = self.run_goal("ROUTE", "would-wait", self.goal)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertTrue(p.stdout.startswith("WOULD NOT WAIT: no open call"), p.stdout)
+
+    # controls: these pass before the fix too
+    def test_control_a_lanes_own_wait_and_rearm(self):
+        self.at_prompt("lane")
+        marker = self.wait("lane")
+        self.assertEqual(mesh.maybe_rearm("DECIDE", "lane", "Q7 answered", self.roster["lane"]),
+                         "would re-arm (from DECIDE)")
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+        self.assertFalse(os.path.exists(marker))
+
+    def test_control_the_same_file_through_a_symlink_is_the_same_goal(self):
+        link = os.path.join(self.tmp, "link.goal.json")
+        os.symlink(self.goal, link)
+        self.roster["lane"]["goalFile"] = link
+        self.save()
+        self.wait("lane")
+
+    def test_control_a_successor_under_a_new_name_owns_its_goal(self):
+        self.roster["lane"]["status"] = "parked"
+        self.roster["lane-2"] = {"name": "lane-2", "cli": "claude", "mode": "goal", "role": "worker", "pane": "%6",
+                                 "session_id": None, "goalFile": self.goal}
+        self.at_prompt("lane-2")
+        self.wait("lane-2")
+        self.assertEqual(mesh.goal_rearm("lane-2"), "re-armed: Goal set in lane-2")
+
+    def test_control_a_fresh_reopen_keeps_its_goal_with_a_new_session(self):
+        self.roster["lane"].update(mode="prompt")  # reopen --fresh is a prompt launch; roster_merge keeps goalFile
+        self.at_prompt("lane")
+        self.wait("lane")
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+
+    def test_control_a_pr_loop_lane_owns_the_goal_its_registry_row_names(self):
+        with open(self.goal) as f:
+            d = json.load(f)
+        d["prLoop"] = {"key": "acme/widget#5"}
+        with open(self.goal, "w") as f:
+            json.dump(d, f)
+        with open(os.path.join(self.state, "pr-loops.json"), "w") as f:
+            json.dump({"loops": {"acme/widget#5": {"lane": "lane", "state": "waiting-on-us"}}}, f)
+        self.roster["lane"]["goalFile"] = self.other_goal  # its last launch was another goal; the registry says this one
+        self.roster["other"].pop("goalFile")
+        self.at_prompt("lane")
+        self.wait("lane")
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+
+
 class RealShortPane(unittest.TestCase):
     """issue #364 on a real tmux server (its own TMUX_TMPDIR and socket): a long /goal typed into a pane shorter than
     the text reads back whole enough to land; the same text in a pane tall enough to hold it is the control."""

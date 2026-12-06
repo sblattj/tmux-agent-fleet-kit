@@ -5,7 +5,10 @@
 #   fleet-goal check <goal.json>        first line "OK" or "FAIL <path>: <why>"; exit 0/1
 #   fleet-goal wait <goal.json>         "GOAL WAIT: <call ids>" (exit 0) when only open calls remain, else
 #                                       "NOT WAITING: <why>" (exit 1); with FLEET_NAME set, GOAL WAIT also leaves
-#                                       $FLEET_STATE/goal-wait/<name>.json so the next message re-arms the /goal (#259)
+#                                       $FLEET_STATE/goal-wait/<name>.json so the next message re-arms the /goal (#259).
+#                                       Only the lane that owns the goal: a desk or another lane gets NOT WAITING (#386)
+#   fleet-goal would-wait <goal.json>   read-only, from any session: "WOULD WAIT: <call ids>" (exit 0) or
+#                                       "WOULD NOT WAIT: <why>" (exit 1); no marker, no edit, never ends a goal (#386)
 #   fleet-goal wait <goal.json> --on ROUTE --reason "<what>" [--blocks ID,ID]
 #                                       a hold from ROUTE (PUBLISH GO, TEST SLOT GO): records open item R<n> (on ROUTE)
 #                                       blocking every phase and gate not in done[] (or --blocks), then waits; only
@@ -25,9 +28,16 @@
 # Needs python3 (stdlib only). Portable to bash 3.2 and 5.
 set -eu
 
-usage() { sed -n '2,17p' "$0"; }
+usage() { sed -n '2,20p' "$0"; }
 
 [ $# -ge 1 ] || { usage; exit 2; }
+
+SELF=$0
+while [ -L "$SELF" ]; do
+  _l=$(readlink "$SELF"); case $_l in /*) SELF=$_l ;; *) SELF=$(dirname "$SELF")/$_l ;; esac
+done
+FLEET_GOAL_LIB=$(dirname "$SELF")/../lib  # only `wait` reads it
+export FLEET_GOAL_LIB
 
 exec python3 - "$@" <<'PY'
 import datetime
@@ -367,6 +377,47 @@ def add_hold(path, d, on, reason, blocks):
     return d
 
 
+def wait_why_not_owner(path):
+    """Issue #386: why the calling session (FLEET_NAME) does not own this goal, or None. No FLEET_NAME: no marker, so
+    nothing to guard."""
+    name = os.environ.get('FLEET_NAME', '')
+    if not name:
+        return None
+    lib = os.path.realpath(os.environ['FLEET_GOAL_LIB'])
+    sys.path.insert(0, lib)
+    try:
+        import fleet_goal_owner
+    except ImportError as e:
+        return 'cannot check whose goal this is (%s; the kit\'s lib is expected at %s)' % (e, lib)
+    st = state_root()
+    return fleet_goal_owner.not_owner(name, os.path.abspath(path), fleet_goal_owner.read_roster(st), st)
+
+
+def cmd_would_wait(args):
+    """Issue #386: the read-only look at another lane's goal. Its words never start with GOAL WAIT, so it ends no goal."""
+    if len(args) != 1 or args[0].startswith('--'):
+        die('usage: fleet-goal would-wait <goal.json>')
+    why = validate(args[0])
+    if why:
+        print('WOULD NOT WAIT: the goal file fails its check: %s' % why)
+        sys.exit(1)
+    with open(args[0]) as fh:
+        d = json.load(fh)
+    plw = pr_loop_wait(d)
+    key, st, ids, why = plw if plw else (None, None) + wait_state(d)
+    if why:
+        print('WOULD NOT WAIT: %s' % why)
+        sys.exit(1)
+    holds = [str(q['id']) for q in d.get(open_key(d), []) if is_hold(q)]
+    gone = overtaken_calls([i for i in ids if i not in holds])  # issue #384: the same verdict as wait
+    if gone:
+        for i in ids:
+            if i in gone:
+                print('WOULD NOT WAIT: %s was closed as overtaken, not answered: %s' % (i, gone[i]))
+        sys.exit(1)
+    print('WOULD WAIT: %s (read-only: no wait was recorded)' % (' '.join(ids) if ids else 'pr-loop %s is %s' % (key, st)))
+
+
 def cmd_wait(args):
     if not args or args[0].startswith('--'):
         die('usage: fleet-goal wait <goal.json> [--on ROUTE --reason "<what>" [--blocks ID,ID]]')
@@ -382,6 +433,10 @@ def cmd_wait(args):
     why = validate(path)
     if why:
         print('NOT WAITING: the goal file fails its check: %s' % why)
+        sys.exit(1)
+    why = wait_why_not_owner(path)  # issue #386: before add_hold, which edits the goal file
+    if why:
+        print('NOT WAITING: %s; nothing was recorded. To only look, run: fleet-goal would-wait %s' % (why, path))
         sys.exit(1)
     with open(path) as fh:
         d = json.load(fh)
@@ -519,10 +574,12 @@ def main(argv):
         cmd_check(args)
     elif cmd == 'wait':
         cmd_wait(args)
+    elif cmd == 'would-wait':
+        cmd_would_wait(args)
     elif cmd in ('-h', '--help', 'help'):
-        print('usage: fleet-goal new|condition|check|wait <goal.json> [flags]')
+        print('usage: fleet-goal new|condition|check|wait|would-wait <goal.json> [flags]')
     else:
-        die('unknown command %s (new|condition|check|wait)' % cmd)
+        die('unknown command %s (new|condition|check|wait|would-wait)' % cmd)
 
 
 main(sys.argv[1:])

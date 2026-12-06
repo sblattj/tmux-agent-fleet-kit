@@ -1838,6 +1838,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
 # it, or a compaction that ended under FLEET_GOAL_REARM_SETTLE s ago, is busy. After Enter only the transcript rows
 # written since (by byte offset) decide: Goal set, a /goal still queued behind a turn (waited for up to
 # FLEET_GOAL_REARM_QUEUED s), a plain user row holding a piece of our /goal (fails at once), or nothing at all.
+# Issue #386: a marker arms only the lane that owns its goal (lib/fleet_goal_owner.py), never a standing desk: any
+# other marker is dropped and logged, so one left by an older kit does nothing.
 
 REARM_CHUNK = 40          # chars per send-keys -l
 REARM_GAP = 0.03          # seconds between chunks (40 chars / 30 ms types as keys, measured 2.1.334)
@@ -1887,12 +1889,36 @@ def rearm_reason(frm, text, marker):
     return "names %s" % ",".join(hit) if hit else None
 
 
+def _not_goal_owner(to, goal, roster=None):
+    """Issue #386: why `goal` may not be set in lane `to` (a standing desk, or another lane's goal), or None."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_goal_owner  # lazy, stdlib only
+    return fleet_goal_owner.not_owner(to, goal or "", load_roster() if roster is None else roster, state_dir())
+
+
+def _drop_foreign_marker(to, marker, roster=None):
+    """Issue #386: drop (and log) a marker whose goal is not this lane's, left by a wait from before the owner check or
+    by a goal that has moved to another lane since. Returns why, or None when the marker stands."""
+    why = _not_goal_owner(to, marker.get("goal"), roster)
+    if why:
+        try:
+            os.remove(goal_wait_path(to))
+        except OSError:
+            pass
+        log("goal-rearm %s: %s; not re-arming, marker dropped (%s)" % (to, why, marker.get("goal")))
+    return why
+
+
 def maybe_rearm(frm, to, text, entry, record_only=False):
     """Called by deliver() after the inbox line is written. Returns a log note, or None when nothing starts."""
     if record_only or not isinstance(entry, dict) or entry.get("cli") != "claude":
         return None
     marker = read_goal_wait(to)
     if not marker:
+        return None
+    if _drop_foreign_marker(to, marker):
         return None
     why = rearm_reason(frm, text, marker)
     if not why:
@@ -2272,7 +2298,11 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
     deadline = start + wait
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
     while True:
-        entry = load_roster().get(to) or {}
+        roster = load_roster()
+        entry = roster.get(to) or {}
+        foreign = _drop_foreign_marker(to, marker, roster)  # issue #386: each round, the goal may move while we wait
+        if foreign:
+            return "skipped: %s; marker dropped" % foreign
         sid, pane = entry.get("session_id"), entry.get("pane")
         state, old_cond, n_set = transcript_goal(sid)
         if state == "active" and not force:
@@ -2432,6 +2462,9 @@ def goal_rearm_now(to, turns=None, out=None):
     g = e.get("goalFile")
     if not g or not os.path.exists(g):
         return 2, "FAIL goal-rearm %s: no goalFile in the roster" % to
+    why = _not_goal_owner(to, g)  # issue #386: a desk never gets a goal, by hand either
+    if why:
+        return 2, "FAIL goal-rearm %s: %s" % (to, why)
     try:
         with open(g) as f:
             rep = (json.load(f) or {}).get("reportTo") or ""
