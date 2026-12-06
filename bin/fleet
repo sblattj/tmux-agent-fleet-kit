@@ -992,8 +992,15 @@ cmd_launch() {
   [ "$resume" = 1 ] || { [ "$cli" != claude ] || sid=$(new_uuid); }
   [ "$cli" != claude ] || [ -n "$sid" ] || sid=$(new_uuid)
 
-  local port=
-  if [ "$cli" = opencode ]; then need python3; port=$(free_port); fi
+  local port= ocgen=
+  if [ "$cli" = opencode ]; then
+    need python3; port=$(free_port)
+    if [ "$transport" != acp ] || [ -z "${FLEET_ACP_AGENT_CMD:-}" ]; then # issue #389: v1 and v2 start differently
+      ocgen=$(python3 "$ROOT/lib/fleet_opencode.py" detect "$bin" 2>&1) || die "opencode: $ocgen"
+      [ "$transport" != acp ] || [ "$ocgen" != v2 ] \
+        || die "--transport acp --cli opencode needs OpenCode v1: on v2, opencode acp has no --port, so fleet can't reach its server; launch without --transport acp"
+    fi
+  fi
 
   local ldir=$STATE/launch
   local sh=$ldir/$name.sh txt=$ldir/$name.txt
@@ -1127,9 +1134,15 @@ cmd_launch() {
       cmd="$cmd -C $q_dir"
       if [ "$resume" = 1 ]; then cmd="$cmd resume $sid"; else cmd="$cmd$first"; fi ;;
     opencode)
+      if [ "$ocgen" = v2 ]; then # issue #389: the lane's own server, its session and the TUI attached to it
+        cmd="python3 $(printf '%q' "$ROOT/lib/fleet_opencode.py") run $name --bin $q_bin --port $port --dir $q_dir$rflags"
+        [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
+        if [ "$resume" = 1 ]; then cmd="$cmd --sid $sid"; else cmd="$cmd --prompt-file $q_txt"; fi
+      else
       cmd="$q_bin --port $port$rflags"
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
-      if [ "$resume" = 1 ]; then cmd="$cmd -s $sid $q_dir"; else cmd="$cmd --prompt \"\$(cat $q_txt)\" $q_dir"; fi ;;
+      if [ "$resume" = 1 ]; then cmd="$cmd -s $sid $q_dir"; else cmd="$cmd --prompt \"\$(cat $q_txt)\" $q_dir"; fi
+      fi ;;
     kiro)
       cmd="$q_bin chat --agent-engine v3 --trust-all-tools --trust-workspace$rflags"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
@@ -1336,6 +1349,8 @@ EOF
     roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
     python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2
   fi
+  # issue #389: which HTTP API the lane's server speaks (null: v1), for goal state, wakes, handoff and the compaction count
+  [ "$cli" != opencode ] || roster_merge "$name" "$(jq -nc --arg g "$ocgen" '{opencodeApi:(if $g=="v2" then $g else null end)}')"
   flog "$name launched cli=$cli mode=$mode pane=$pane"
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
@@ -1353,7 +1368,7 @@ EOF
     case $cli in
       claude) proof_claude "$name" "$sid" "$pane" "$mode" "${panepid:-}" ;;
       codex) proof_codex "$name" "$pane" "$dir" "$mode" "$marker" ;;
-      opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" ;;
+      opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" "$ocgen" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" ;;
       agy) proof_agy "$name" "$pane" "$mode" "$sid" "$agylog" ;;
     esac
@@ -1603,10 +1618,14 @@ opencode_fresh_sid() { # name port dir start-ms -> the session this launch creat
     | .id // empty' <<< "$list" 2>/dev/null || true
 }
 
-proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms]
-  local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} start=${6:-0} sid= holders
+proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms] [v1|v2]
+  local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} start=${6:-0} gen=${7:-v1} sid= holders rc=0
   need curl
-  if [ "$mode" = resume ] && [ -n "$want" ]; then
+  if [ "$gen" = v2 ]; then # issue #389: the lane's runner made or checked the session itself and recorded it, or why not
+    poll 'rc=0; sid=$(python3 "$ROOT/lib/fleet_opencode.py" session "$name" "$port") || rc=$?; [ "$rc" != 1 ]' "$(min 60 "$PROOF_T")" \
+      || die "no opencode session for $name on port $port after $(min 60 "$PROOF_T")s; see $STATE/opencode/$name/serve.log"
+    [ "$rc" = 0 ] || die "opencode for $name: $sid"
+  elif [ "$mode" = resume ] && [ -n "$want" ]; then
     # issue #102: a resume keeps the session id it was given (opencode -s <sid>). The newest session in the lane's
     # dir is the wrong answer here: lanes sharing a dir (four desks in ~/dev) all got the same newest one. So wait
     # until this lane's server answers GET /session/<sid> with that session, and never replace it. (The /session list
@@ -1634,7 +1653,10 @@ proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms]
     die "opencode session $sid for $name is already held by live lane $holders; refusing to share it"
   fi
   roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
-  if [ "$mode" = goal ]; then
+  if [ "$mode" = goal ] && [ "$gen" = v2 ]; then
+    poll 'python3 "$ROOT/lib/fleet_opencode.py" goal-active "$name" "$port" "$sid" 2>/dev/null' "$PROOF_T" \
+      || die "opencode goal for $name not active after ${PROOF_T}s"
+  elif [ "$mode" = goal ]; then
     poll 'curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -e --arg i "$sid" "[.[]|select(.id==\$i)]|first|((.metadata.goal.state // \"\")==\"active\" or ((.title // \"\")|startswith(\"▶\")))" >/dev/null 2>&1' "$PROOF_T" \
       || die "opencode goal for $name not active after ${PROOF_T}s"
   fi

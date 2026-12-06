@@ -22,6 +22,9 @@ import http.server, json, os, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # test/
 from loopback_httpd import Server  # noqa: E402  (no reverse DNS lookup at bind, #367)
 args = sys.argv[1:]
+if args == ["--help"]:  # issue #389: fleet tells v1 from v2 by these; this is v1
+    print("  --port\n  -m, --model\n  -s, --session\n  --prompt\n  --agent")
+    sys.exit(0)
 port = int(args[args.index("--port") + 1])
 given = args[args.index("-s") + 1] if "-s" in args else None
 prompt = args[args.index("--prompt") + 1] if "--prompt" in args else ""
