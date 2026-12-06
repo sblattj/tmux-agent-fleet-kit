@@ -45,8 +45,8 @@ Another process's hidden tab (`CDP_HIDDEN_TABS=1`) is listed as type `other`, so
 targets before it calls the tab closed (#377). It never picks a tab by type: browsers have `other` targets of their own.
 A lease is stale when its pid is dead, it sat idle past its `ttlMs`, or its target is gone. A live pid is not enough,
 since one shared server holds every lane's leases. The kit works this out from the lease files instead of asking
-`list_leases`, which calls another process's hidden tab `target-gone`. Reap skips a live lease, and also a lane that is
-live (reopened, or it claimed the tab since), because a working lane's lease expires while it is busy elsewhere.
+`list_leases`, which before cdp-toolkit 3.11.2 called another process's hidden tab `target-gone`. Reap skips a live
+lease, and also a lane that is live (reopened, or it claimed the tab since), because a working lane's lease expires while it is busy elsewhere.
 
 Reap lists over HTTP and closes through cdp-toolkit, so both must mean the same browser (#379). The kit resolves one
 endpoint and refuses when cdp-toolkit's settings name another: the queued tabs may live there, and reap would call them

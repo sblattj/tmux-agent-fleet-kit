@@ -236,8 +236,9 @@ def pid_alive(pid):
 def lease_stale(rec, live=None):
     """Why a cdp-toolkit lease is held by nobody: 'dead-pid', 'expired' or 'target-gone', else None (cdp-toolkit's
     staleReason, #377). A live pid alone proves nothing: one shared server holds every lane's leases. `live`: ids from
-    targets(), hidden tabs included; None (port down) skips target-gone. Not read from list_leases, which calls another
-    process's hidden tab target-gone. Only the default browser's leases (backend chrome) are checked against `live`."""
+    targets(), hidden tabs included; None (port down) skips target-gone. Not read from list_leases, which before
+    cdp-toolkit 3.11.2 called another process's hidden tab target-gone. Only the default browser's leases (backend
+    chrome) are checked against `live`."""
     if not pid_alive(rec.get("pid")):
         return "dead-pid"
     used, ttl = rec.get("lastUsedAt"), rec.get("ttlMs")
