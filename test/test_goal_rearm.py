@@ -341,6 +341,32 @@ class GoalRearm(RearmBase):
         self.assertTrue(typed.endswith(mesh.CHECK_FIRST), typed[-200:])
         self.assertEqual([c[-1] for c in keys(self.tmux)].count("Enter"), 1, "one wake, not a goal and a line")
 
+    def test_a_goal_with_no_room_for_check_first_gets_the_plain_line_instead(self):  # issue #378
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import fleet_limit_resume as lim
+        self.wait()
+        self.goal_ended(turns=7)
+        self.transcript_rows({"type": "assistant", "uuid": "L1", "timestamp": "2026-12-06T10:00:00.000Z",
+                              "isApiErrorMessage": True, "apiError": "usage_limit_reached",
+                              "quotaLimits": {"rateLimitType": "seven_day", "resetsAt": 1},
+                              "message": {"model": "<synthetic>", "content": []}})
+        os.makedirs(os.path.join(self.state, "inbox"), exist_ok=True)
+        with open(mesh._inbox_path("lane"), "a") as f:
+            f.write(json.dumps({"at": "2026-12-06T10:01:00Z", "from": "DECIDE", "to": "lane", "text": "Q7: a"}) + "\n")
+        sent = []
+        saved = lim.mesh.rearm_condition, lim.mesh.type_wake
+        lim.mesh.rearm_condition = lambda *a: "/goal " + "x" * 3950
+        lim.mesh.type_wake = lambda pane, text, *a: sent.append(text) or (True, "typed")
+        try:
+            ok, _ = lim.wake("lane", self.roster["lane"], self.sid, "%3", lim.stop_row(self.sid))
+        finally:
+            lim.mesh.rearm_condition, lim.mesh.type_wake = saved
+        self.assertTrue(ok)
+        self.assertEqual(sent, [lim.message("lane")])
+        self.assertIn(lim.mesh.CHECK_FIRST, sent[0])
+        self.assertIn("no room for the check-first text", self.mesh_log())
+        self.assertEqual(keys(self.tmux), [], "no part of the /goal was typed")
+
     def test_box_with_text_is_never_typed_into(self):
         marker = self.wait()
         self.goal_ended()
