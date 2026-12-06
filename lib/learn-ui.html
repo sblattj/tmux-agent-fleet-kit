@@ -325,7 +325,7 @@ async function loadLesson() {
   try { L = await api("/api/lessons" + (lessonTopic ? "?topic=" + encodeURIComponent(lessonTopic) : ""), null); }
   catch (e) { box.appendChild(el("div", { class: "err", text: e.message })); return; }
   if (L.waiting.length) box.appendChild(el("div", { class: "card" }, waitingBars(L.waiting, t => { lessonTopic = t; loadLesson(); })));
-  if (!L.lesson) { box.appendChild(el("div", { class: "empty", text: "No new lessons. Cards come due only after their lesson." })); return; }
+  if (!L.lesson) { box.appendChild(el("div", { class: "empty", text: L.held ? "That is today's new lessons. " + L.held + " more wait for another day." : "No new lessons. Cards come due only after their lesson." })); return; }
   box.appendChild(lessonCard(L.lesson, L.waiting.length + " topic(s) waiting", () => { lessonTopic = null; load(); }));
 }
 

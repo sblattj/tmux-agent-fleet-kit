@@ -47,6 +47,18 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
   fleet learn session [--topic T]                  the lesson for T, a quiz on T's cards only, one result line;
                                                    with no --topic, the first topic waiting (manual stack first)
   fleet learn digest [--since ISO|Nd|Nh] [--preview]   lessons for rows newer than the last digest (default 7d)
+                                                   lesson, session and digest teach at most learn.json newPerDay
+                                                   (default 5) new auto rows a local day and say how many wait;
+                                                   manual rows are outside it; --over-cap is the human's way past
+  fleet learn brief [--subject NAME] [--week] [--json]   the page (#394), about 600 words at most: the calls that need
+                                                   an answer, then per subject where it stands, what was decided and what
+                                                   is open. --subject: all of one, with sources and what was only heard.
+                                                   --week: the last 7 days. Any role, writes nothing
+  fleet learn subject set NAME [--match PATTERN ...] [--about-row L<n>] | list [--json] | remove NAME
+                                                   which topics, lanes, repos, tags or row ids belong to a subject
+                                                   (* matches any); --about-row says what it is. Kept by rebuild
+  fleet learn replace L<old> --with L<new> | L<old> --undo   the old row is out of date: it leaves the page and its
+                                                   cards retire; --undo brings both back, schedules intact
   fleet learn brief --for X [--max N] [--json]     read-only brief on X for any role (learn.json brief.selector)
   fleet learn curate <lid> [--title T] [--what W] [--why Y] [--part-of E] [--answer A] [--teach P]   LEARN fills what/why
                                                    (shown only when quote-backed); --title retitles the card prompt;
@@ -2077,7 +2089,8 @@ def make_cards(now=None, formats=None):
     formats = _formats(formats)
     gen = _auto_prompts(items(), {c.get("lid") for c in _cards()})  # a bounded command, so outside the lock
     if _outcome_summary_cfg() and not _OUTCOME_HOLD:  # issue #303: an opt-in bounded command too, so outside the lock
-        pre = [r for r in taught_rows() if stack_of(r) == "auto"]
+        gone = _zoom_mod().replaced()
+        pre = [r for r in taught_rows() if stack_of(r) == "auto" and r["lid"] not in gone]
         _run_outcome_summaries(work_items(pre), now)
     with _Lock():
         cs = _cards()
@@ -2091,7 +2104,7 @@ def make_cards(now=None, formats=None):
                 continue
             pools[r["lid"]] = sorted({o["quote"] for o in rows if o["lid"] != r["lid"] and o.get("quote")
                                       and _norm(o["quote"]) != _norm(r["quote"]) and same_topic(r, o)})
-        changed = False
+        changed = _zoom_mod().retire_replaced(cs, teach)  # issue #394
         calls = [None]  # decisions.jsonl rows, read once on the first picked option (#253)
         for c in cs:
             r = by_lid.get(c.get("lid"))
@@ -2553,7 +2566,8 @@ def _outcome_cards(cs, rows, teach, calls, now):
 def outcome_items(now=None):
     """Read-only: every work item of the confirmed, teachable auto rows with its finished state and outcome card."""
     rows = items()
-    pool = [r for r in taught_rows(rows) if stack_of(r) == "auto"]
+    gone = _zoom_mod().replaced()
+    pool = [r for r in taught_rows(rows) if stack_of(r) == "auto" and r["lid"] not in gone]
     by_key = {}
     for c in _cards():
         if c.get("format") == OUTCOME and not c.get("retired"):
@@ -2851,10 +2865,10 @@ def seen_lids():
     return {r["lid"] for r in seen_rows()}
 
 
-def mark_seen(lids, via="lesson", now=None, human_words=None):
+def mark_seen(lids, via="lesson", now=None, human_words=None, cursor=None):
     """Record the human saw these rows' lessons: the first exposure, so the 24 h proof clock starts here (Q695).
     The human's shell, or LEARN with the human's typed words (attested, issue #275). A digest also writes one
-    marker row (lid null) that is its cursor."""
+    marker row (lid null) that is its cursor: now, or `cursor` when the daily cap held newer rows back (#394)."""
     now = _now(now)
     turn = attest("mark lessons seen", human_words, now)
     extra = {"humanWords": " ".join(human_words.split()), "turnAt": turn["at"]} if turn else {}
@@ -2869,7 +2883,7 @@ def mark_seen(lids, via="lesson", now=None, human_words=None):
                                                   **extra)))
             have.add(lid)
         if via == "digest":
-            _append("seen.jsonl", {"lid": None, "skey": None, "at": _iso(now), "via": "digest-cursor"})
+            _append("seen.jsonl", {"lid": None, "skey": None, "at": _iso(cursor or now), "via": "digest-cursor"})
     write_proof()
     return out
 
@@ -3105,7 +3119,7 @@ def children(eid):
 
 DERIVED_FILES = ("ledger.jsonl", "cards.jsonl", "entities.jsonl", "proof.json", "cursors.json")
 KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl", "drops.jsonl", "adds.jsonl", "sourced.jsonl",
-              "edits.jsonl", "ids.jsonl", "outcomes.jsonl")  # outcomes.jsonl: outcomeSummary results, issue #303  # Q703 (b) the human's
+              "edits.jsonl", "ids.jsonl", "zoom.jsonl", "outcomes.jsonl")  # outcomes.jsonl: outcomeSummary results, issue #303  # Q703 (b) the human's
 # results; Q78 their manual cards; drops.jsonl the tombstones of `fleet learn drop`, so a rebuild does not bring a
 # dropped row back; adds.jsonl the auto rows added by hand, which no source re-derives (issue #235)
 
@@ -3203,6 +3217,11 @@ def rebuild(now=None, source_events=None):
 def _sources_mod():
     import fleet_learn_sources
     return fleet_learn_sources
+
+
+def _zoom_mod():
+    import fleet_learn_zoom
+    return fleet_learn_zoom
 
 
 # ---------------------------------------------------------------- snapshot and export
@@ -3537,10 +3556,25 @@ def _parser():
     dg = sp.add_parser("digest")
     dg.add_argument("--since")
     dg.add_argument("--preview", action="store_true")
+    for f in (le, se, dg):  # issue #394: the human's way past learn.json newPerDay
+        f.add_argument("--over-cap", dest="over_cap", action="store_true")
     bf = sp.add_parser("brief")
-    bf.add_argument("--for", dest="for_", required=True)
+    bf.add_argument("--for", dest="for_")
     bf.add_argument("--max", type=int, default=10)
+    bf.add_argument("--subject")  # issue #394: with no --for, the page by subject
+    bf.add_argument("--week", action="store_true")
     bf.add_argument("--json", action="store_true")
+    sj = sp.add_parser("subject")  # issue #394
+    sj.add_argument("action", choices=("set", "list", "remove"))
+    sj.add_argument("name", nargs="?")
+    sj.add_argument("--match", action="append", default=[])
+    sj.add_argument("--about-row", dest="about_row")
+    sj.add_argument("--json", action="store_true")
+    rp = sp.add_parser("replace")  # issue #394
+    rp.add_argument("lid")
+    g = rp.add_mutually_exclusive_group(required=True)
+    g.add_argument("--with", dest="with_")
+    g.add_argument("--undo", action="store_true")
     cu = sp.add_parser("curate")
     cu.add_argument("lid")
     cu.add_argument("--what")
@@ -3831,10 +3865,10 @@ def main(argv=None):
             if args.json:
                 import io
                 buf = io.StringIO()
-                m = les.lesson(args.topic, max_rows=args.max, preview=args.preview, out=buf)
+                m = les.lesson(args.topic, max_rows=args.max, preview=args.preview, out=buf, over_cap=args.over_cap)
                 print(json.dumps(m, indent=1, sort_keys=True))
             else:
-                les.lesson(args.topic, max_rows=args.max, preview=args.preview)
+                les.lesson(args.topic, max_rows=args.max, preview=args.preview, over_cap=args.over_cap)
         elif args.cmd == "lessons":
             ls = les.lessons(args.topic)
             if args.json:
@@ -3845,11 +3879,35 @@ def main(argv=None):
                                                   else "", ", manual" if d.get("stack") == "manual" else ""))
                 print("%d topic(s) waiting for a lesson" % len(ls))
         elif args.cmd == "session":
-            les.session(args.topic, max_rows=args.max)
+            les.session(args.topic, max_rows=args.max, over_cap=args.over_cap)
         elif args.cmd == "digest":
-            les.digest(args.since, preview=args.preview)
+            les.digest(args.since, preview=args.preview, over_cap=args.over_cap)
         elif args.cmd == "brief":
-            les.brief(args.for_, max_rows=args.max, as_json=args.json)
+            if args.for_ is None:
+                _zoom_mod().brief(subject=args.subject, week=args.week, as_json=args.json)
+            elif args.subject is not None or args.week:
+                raise Refused("--for is the brief on one ticket, PR or topic; it takes no --subject or --week")
+            else:
+                les.brief(args.for_, max_rows=args.max, as_json=args.json)
+        elif args.cmd == "subject":
+            z = _zoom_mod()
+            if args.action == "list":
+                print(json.dumps(z.subject_map(), indent=1, sort_keys=True) if args.json
+                      else "\n".join(z.subject_lines() + ["%d subject(s)" % len(z.subject_map())]))
+            elif args.action == "set":
+                s = z.set_subject(args.name, match=args.match, about_row=args.about_row)
+                print("OK subject %s: %s" % (s["name"], ", ".join(s["match"])))
+            else:
+                z.remove_subject(args.name)
+                print("OK removed subject %s (its rows stay)" % args.name)
+        elif args.cmd == "replace":
+            if args.undo:
+                _zoom_mod().undo_replace(args.lid)
+                print("OK %s is back, with its cards" % args.lid)
+            else:
+                _zoom_mod().replace(args.lid, args.with_)
+                print("OK %s replaced by %s: out of the brief, its cards retired (--undo brings both back)"
+                      % (args.lid, args.with_))
         elif args.cmd == "curate":
             curate(args.lid, what=args.what, why=args.why, part_of=args.part_of, title=args.title,
                    answer=args.answer, teach=args.teach)

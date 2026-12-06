@@ -369,6 +369,19 @@ The launcher warns once and launches without the role when the Codex profile, Op
   digest (default 7 days). `fleet learn brief --for X` is a read-only brief for any role; `learn.json`
   `brief.selector` names an optional command (JSON on stdin, one row id per line out, bounded by
   `brief.timeoutSec`), with a fallback to X's rows, else the most recent.
+- Zoom out on one page. `fleet learn brief` prints at most about 600 words: the calls that need your answer, then per
+  subject one line each for where it stands, what you decided and what is open or at risk. Each line is words from one
+  row and ends with that row's id and date. Open lines and decisions older than 7 days are left out, and a subject with
+  no news in 3 days is only named unless something is open on it.
+  - `--subject NAME` shows all of one subject: what it is, each line's source, older open lines with their age,
+    decisions a lane recorded or the desk settled (marked so), and what was only heard on a call, never as decided.
+  - `--week` shows only the last 7 days. The page writes nothing, and any role may run it.
+  - Name your subjects: `fleet learn subject set "Garden app" --match 'garden-*' --match acme/garden` (a topic, lane,
+    repo, tag or row id; `*` matches any). Without a name, rows group by repo, topic or lane.
+  - When something changed, `fleet learn replace L12 --with L40` takes the old row off the page and retires its cards;
+    `fleet learn replace L12 --undo` brings back the same cards.
+  - At most 5 new rows are taught a day (`learn.json` `newPerDay`); the rest wait. Cards you asked for are outside that,
+    and `--over-cap` on `lesson`, `session` or `digest` teaches more now.
 - Sources: `$FLEET_STATE/sources.json` (else `watch.json`) names the git repos, trackers and call workspaces LEARN
   reads through WATCH's adapter registry, credentials as `env:`, `keychain:` or `cmd:` references only
   (`fleet learn sources` checks them). Generic example: `docs/learn-sources.example.json`. Adapters include

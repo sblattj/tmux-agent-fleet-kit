@@ -117,7 +117,7 @@ def lesson_model(rows):
 def unseen_rows(topic=None):
     """Taught rows (fl.is_taught, issue #396) whose lesson is not seen yet, in serve order: the manual stack first
     (newest request first, then row order), then auto rows near a manual topic, then the rest, oldest first."""
-    seen = fl.seen_lids()
+    seen = fl.seen_lids() | set(fl._zoom_mod().replaced())
     every = fl.items()
     rows = [r for r in fl.taught_rows(every) if r["lid"] not in seen and (topic is None or fl.on_topic(r, topic))]
     sk = fl.serve_order(every)
@@ -136,6 +136,51 @@ def lessons(topic=None):
         d["heard"] += r.get("status") == "heard"
         d["lids"].append(r["lid"])
     return list(by.values())
+
+
+# ---------------------------------------------------------------- the daily cap (issue #394)
+
+NEW_PER_DAY = 5
+
+
+def new_per_day():
+    """learn.json newPerDay: how many new auto rows a lesson, session or digest teaches per local day (default 5)."""
+    cfg = fl._read_json("learn.json", {})
+    v = cfg.get("newPerDay") if isinstance(cfg, dict) else None
+    if v is None:
+        return NEW_PER_DAY
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise fl.Refused("learn.json newPerDay %r (want a whole number, 0 or more)" % (v,))
+    return v
+
+
+def cap_left(now=None):
+    """New auto rows still allowed today, counted from the seen records, so every way of teaching counts."""
+    today = fl._now(now).astimezone().date()
+    auto = {r["lid"] for r in fl.items(include_retired=True) if fl.stack_of(r) != "manual"}
+    done = {s["lid"] for s in fl.seen_rows() if s["lid"] in auto
+            and (fl._parse_ts(s.get("at")) or fl._now(now)).astimezone().date() == today}
+    return max(0, new_per_day() - len(done))
+
+
+def daily_cap(rows, now=None, over_cap=False):
+    """(rows to teach now, rows held for another day), order kept. Manual rows are never held."""
+    if over_cap:
+        return list(rows), []
+    left, take, held = cap_left(now), [], []
+    for r in rows:
+        if fl.stack_of(r) == "manual":
+            take.append(r)
+        elif left > 0:
+            take.append(r)
+            left -= 1
+        else:
+            held.append(r)
+    return take, held
+
+
+def _cap_line(n):
+    return "daily cap (%d new a day): %d more wait for another day; --over-cap teaches them now\n" % (new_per_day(), n)
 
 
 # ---------------------------------------------------------------- render
@@ -190,7 +235,7 @@ def tree_lines(root=None):
 
 # ---------------------------------------------------------------- verbs
 
-def lesson(topic=None, max_rows=MAX_ROWS, preview=False, out=None, via="lesson", now=None):
+def lesson(topic=None, max_rows=MAX_ROWS, preview=False, out=None, via="lesson", now=None, over_cap=False):
     """Teach one topic's unseen rows (a bare lesson takes the first topic waiting). Returns the model with
     "marked" (lids recorded seen) and "waiting" (rows left on other topics)."""
     out = out or sys.stdout
@@ -208,6 +253,10 @@ def lesson(topic=None, max_rows=MAX_ROWS, preview=False, out=None, via="lesson",
     if not rows:
         out.write("no new lessons on %s\n" % topic)
         return {"marked": [], "waiting": len(unseen_rows()), "context": []}
+    rows, held = daily_cap(rows, now, over_cap)
+    if not rows:
+        out.write(_cap_line(len(held)))
+        return {"marked": [], "waiting": len(unseen_rows()), "context": [], "topic": topic, "held": len(held)}
     rows = rows[:max_rows]
     model = lesson_model(rows)
     out.write(render(model, topic) + "\n")
@@ -217,32 +266,37 @@ def lesson(topic=None, max_rows=MAX_ROWS, preview=False, out=None, via="lesson",
     else:
         marked = [r["lid"] for r in fl.mark_seen(model["lids"], via=via, now=now)]
         out.write("OK marked seen: %s\n" % ", ".join(marked))
+    if held:
+        out.write(_cap_line(len(held)))
     waiting = len(unseen_rows()) - (len(rows) if preview else 0)
     if waiting > 0:
         out.write("%d more row%s waiting (fleet learn lessons lists them)\n" % (waiting, "" if waiting == 1 else "s"))
-    model.update(marked=marked, waiting=waiting, topic=topic)
+    model.update(marked=marked, waiting=waiting, topic=topic, held=len(held))
     return model
 
 
-def session(topic=None, inp=None, out=None, max_rows=MAX_ROWS, now=None):
+def session(topic=None, inp=None, out=None, max_rows=MAX_ROWS, now=None, over_cap=False):
     """The lesson for one topic, then a quiz on that topic only, then one result line. With no topic: the first
     topic waiting for a lesson (the manual stack first), else the topic of the first due card."""
     out = out or sys.stdout
     fl.human_only("take a session")
     if not topic:
         ls = lessons()
+        if ls and ls[0]["stack"] != "manual" and not over_cap and not cap_left(now):
+            out.write(_cap_line(sum(d["rows"] for d in ls)))
+            ls = []  # nothing new today: go on to the cards that are due
         ds = [] if ls else fl.due(now)
         if not ls and not ds:
             out.write("no new lessons and nothing due\n")
             return {"lesson": {}, "reviews": [], "learned": 0, "line": "session: nothing waiting"}
         if ls:  # the first waiting lesson, the manual batch on its own when the manual stack leads
-            m = lesson(None, max_rows=max_rows, out=out, via="session", now=now)
+            m = lesson(None, max_rows=max_rows, out=out, via="session", now=now, over_cap=over_cap)
             topic = m.get("topic")
         else:
             topic = fl.topic_of(fl.item(ds[0]["lid"]))
-            m = lesson(topic, max_rows=max_rows, out=out, via="session", now=now)
+            m = lesson(topic, max_rows=max_rows, out=out, via="session", now=now, over_cap=over_cap)
     else:
-        m = lesson(topic, max_rows=max_rows, out=out, via="session", now=now)
+        m = lesson(topic, max_rows=max_rows, out=out, via="session", now=now, over_cap=over_cap)
     revs = fl.quiz(inp=inp, out=out, topic=topic, now=now)
     pf = fl.rebuild_proof()
     lids = {r["lid"] for r in fl.items() if fl.on_topic(r, topic)}
@@ -268,7 +322,7 @@ def parse_since(text, now=None):
     return ts
 
 
-def digest(since=None, preview=False, out=None, now=None, max_rows=50):
+def digest(since=None, preview=False, out=None, now=None, max_rows=50, over_cap=False):
     """Lessons for the taught rows newer than the last digest (or --since, else 7 days), grouped by topic; records them seen
     and moves the digest cursor (the latest digest-cursor row in seen.jsonl)."""
     out = out or sys.stdout
@@ -280,9 +334,13 @@ def digest(since=None, preview=False, out=None, now=None, max_rows=50):
     else:
         cur = fl.digest_cursor()
         start = fl._parse_ts(cur) if cur else now - DIGEST_DEFAULT
-    seen = fl.seen_lids()
+    seen = fl.seen_lids() | set(fl._zoom_mod().replaced())
     rows = [r for r in fl.taught_rows() if r["lid"] not in seen and (fl._parse_ts(r.get("at")) or now) > start]
     rows = sorted(rows, key=lambda r: (r.get("at") or "", fl._idnum(r["lid"])))[:max_rows]
+    rows, held = daily_cap(rows, now, over_cap)
+    if held and not rows:
+        out.write(_cap_line(len(held)))
+        return {"marked": [], "topics": [], "held": len(held)}  # the cursor stays, so the next digest has them
     if not rows:
         out.write("nothing new since %s\n" % fl._iso(start))
         if not preview:
@@ -296,10 +354,14 @@ def digest(since=None, preview=False, out=None, now=None, max_rows=50):
     if preview:
         out.write("preview: nothing recorded\n")
     else:
-        marked = [r["lid"] for r in fl.mark_seen([r["lid"] for r in rows], via="digest", now=now)]
+        first = min([fl._parse_ts(r.get("at")) or now for r in held] or [now])
+        cur_at = first - datetime.timedelta(seconds=1) if held else now  # the next digest starts at the held rows
+        marked = [r["lid"] for r in fl.mark_seen([r["lid"] for r in rows], via="digest", now=now, cursor=cur_at)]
         out.write("OK digest since %s: %d row(s) on %d topic(s) marked seen\n" % (fl._iso(start), len(marked),
                                                                                  len(topics)))
-    return {"marked": marked, "topics": topics}
+    if held:
+        out.write(_cap_line(len(held)))
+    return {"marked": marked, "topics": topics, "held": len(held)}
 
 
 def _brief_cfg():

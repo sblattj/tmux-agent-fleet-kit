@@ -101,16 +101,20 @@ def cli(argv):
 
 
 def lessons_state(now=None, topic=None):
-    """GET /api/lessons[?topic=T]: the topics waiting, and the first one (or T) as a preview model (nothing recorded)."""
+    """GET /api/lessons[?topic=T]: the topics waiting, and the first one the daily cap lets through (or T) as a preview
+    model (nothing recorded). held: rows of the topics looked at that wait for another day."""
     import fleet_learn_lesson as les
     ls = les.lessons()
     pick = [d for d in ls if d["topic"] == topic] if topic else ls
-    first = None
-    if pick:
-        rows = [fl.item(l) for l in pick[0]["lids"]][:les.MAX_ROWS]
-        first = les.lesson_model(rows)
-        first["topic"] = pick[0]["topic"]
-    return {"waiting": ls, "lesson": first}
+    first, held = None, 0
+    for d in pick:
+        rows, over = les.daily_cap([fl.item(l) for l in d["lids"]], now)
+        held += len(over)
+        if rows:
+            first = les.lesson_model(rows[:les.MAX_ROWS])
+            first["topic"] = d["topic"]
+            break
+    return {"waiting": ls, "lesson": first, "held": held}
 
 
 def session_state(topic, since=None, now=None):

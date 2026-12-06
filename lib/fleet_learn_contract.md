@@ -36,6 +36,9 @@ $FLEET_STATE/learn/
                   takes the oldest id registered for its key that nothing current uses, else max(every id ever
                   issued) + 1, so a number is never reused. Kept by rebuild, which first seeds it from the old ledger
                   and cards: every surviving row keeps its lid and card its cid (issue #252)
+  zoom.jsonl      append-only subject map and replaced rows (#394) {at, op: subject|subject-remove, name, match, about}
+                  and {at, op: replace|replace-undo, skey, with}; keyed by skey, the latest record wins, kept by
+                  rebuild. Read and written by lib/fleet_learn_zoom.py only
   outcomes.jsonl  append-only results of the optional learn.json outcomeSummary command {key, members, answer, cited,
                   dropped, at} (key = the work item's key, members = a hash of its rows' skeys, cited = the skeys of
                   the rows whose quotes back the kept lines, dropped = lines no member quote backs); kept by rebuild,
@@ -43,7 +46,8 @@ $FLEET_STATE/learn/
   cursors.json    sync cursors {"watch-events": <lines read>, "goals": {lane: "achieved"}}; decisions-log.jsonl is
                   re-read whole each sync (small; idempotent by source ref, so the latest answer per id wins)
   learn.json      optional config {"scheduler": "fsrs"|"fixed" (default fsrs), "cardFormats": [...], "firstDueHours": 24, "learn": {"minScore": 1}, "fsrs": {...},
-                  "cardLevel": "outcome"|"detail"|"both" (default outcome, #303), "outcomeSummary": {"run": CMD, ...}}
+                  "cardLevel": "outcome"|"detail"|"both" (default outcome, #303), "outcomeSummary": {"run": CMD, ...},
+                  "newPerDay": 5 (new auto rows taught per local day, #394)}
   turns.jsonl     prompts LEARN's Claude session received (#275), from the roles/learn.claude.json UserPromptSubmit hook
                   (lib/fleet_learn_turns.py): {"at", "session", "text", "human": bool, "why"}
   export/         default target of export(): one markdown file per topic
@@ -222,7 +226,7 @@ add_item(*, kind, origin, quote, source, title="", what="", why="", status="conf
 #                       (LEARN may call mark_seen(lids, human_words=...) with the human's typed words, #275)
 # Rebuild (Q703 b):      rebuild() regenerates ledger, cards, entities, proof, cursors from the sources; keeps only
 #                       reviews.jsonl, seen.jsonl, manual.jsonl, drops.jsonl, adds.jsonl, sourced.jsonl,
-#                       edits.jsonl and ids.jsonl (rows and cards keep their ids, #252); reviews and seen
+#                       edits.jsonl, zoom.jsonl and ids.jsonl (rows and cards keep their ids, #252); reviews and seen
 #                       re-attach by source key (skey) and card key (ckey),
 #                       sourced.jsonl replays the polled events the feeds no longer serve, adds.jsonl re-adds the
 #                       hand-added auto rows, drops.jsonl drops the returning rows again, edits.jsonl re-applies
@@ -311,6 +315,6 @@ Origins are never blended: no top-level total. `items`, `byStack` and `topics` c
 
 ## CLI (`bin/fleet-learn`, `fleet learn` once the lander adds the dispatch line)
 
-`add` (`--manual`, `--teach`), `waiting`, `sort` (`--apply`), `stack`, `examples`, `list`, `show`, `confirm`, `drop`, `sync`, `due`, `quiz`, `review`, `proof`, `snapshot`, `export`, and
+`add` (`--manual`, `--teach`), `waiting`, `sort` (`--apply`), `stack`, `examples`, `list`, `show`, `confirm`, `drop`, `sync`, `due`, `quiz`, `review`, `proof`, `snapshot`, `export`, `brief`, `subject`, `replace`, and
 `serve` (dispatched to `lib/fleet_learn_serve.py` main(argv) before argparse; phase 7). `fleet-learn -h` is the
 reference. `FLEET_LEARN_NOW=<ISO UTC>` pins the clock for every verb.
