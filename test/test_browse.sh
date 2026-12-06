@@ -90,7 +90,7 @@ if a[0] == "release_page":
     f = os.path.join(d, "lease-%s-%s.json" % (b, t))
     if os.path.exists(f) and json.load(open(f)).get("nonce") == n: os.unlink(f); print('{"released":true}')
     else: print('{"released":false}')
-elif a[0] == "close_page":
+elif a[0] in ("close_page", "list_tab_groups"):
     eps = dict(e.split("=", 1) for e in os.environ.get("CDP_ENDPOINTS", "").split(",") if e); name = "default"
     if os.environ.get("CDP_ENDPOINTS_FILE"):
         c = json.load(open(os.environ["CDP_ENDPOINTS_FILE"])); name = c.get("default", name)
@@ -100,6 +100,16 @@ elif a[0] == "close_page":
     if os.environ.get("CDP_BROWSER", "chrome") != "chrome": sys.exit('{"error":"asked to act on %s"}' % os.environ["CDP_BROWSER"])
     if base == os.environ.get("CDP_STUB_URL2"): P = os.environ["CDP_STUB_PAGES2"]
     elif base != os.environ["CDP_STUB_URL"]: sys.exit('{"error":"no stub browser at %s"}' % base)
+    if a[0] == "list_tab_groups":  # a tab is where its record says it was put, unless pages.json has "group" ("" = dragged out) (#391)
+        if os.environ.get("STUB_GROUPS") == "fail": sys.exit('{"error":"the helper did not start"}')
+        if os.environ.get("STUB_GROUPS") == "odd": print('{"windows":null}'); sys.exit(0)
+        gs = {}
+        for p in json.load(open(P)):
+            f = os.path.join(d, "origin-chrome-%s.json" % p["id"])
+            g = p.get("group", json.load(open(f)).get("group") if os.path.exists(f) else None)
+            if g: gs.setdefault(g, []).append({"tabId": 1, "targetId": p["id"]})
+        print(json.dumps({"windows": [{"windowId": 1, "groups": [{"groupId": i, "title": g, "tabs": v} for i, (g, v) in enumerate(gs.items())]}]}))
+        sys.exit(0)
     t = arg("--target"); pages = json.load(open(P)); f = os.path.join(d, "lease-chrome-%s.json" % t); held = None
     if os.path.exists(f):
         held = json.load(open(f))
@@ -128,7 +138,9 @@ lease() { # target label pid n [idle seconds] -> a cdp-toolkit lease record (ttl
   jq -n --arg t "$1" --arg l "$2" --argjson p "$3" --arg n "$(nonce "$4")" --argjson u "$(( ($(date +%s) - ${5:-0}) * 1000 ))" \
     '{backend:"chrome",targetId:$t,nonce:$n,pid:$p,label:$l,createdAt:$u,lastUsedAt:$u,ttlMs:900000,auto:false}' > "$CDP_ARTIFACT_DIR/lease-chrome-$1.json"
 }
-origin() { jq -n --arg t "$1" --arg l "$2" '{backend:"chrome",targetId:$t,label:$l,pid:1,createdAt:0}' > "$CDP_ARTIFACT_DIR/origin-chrome-$1.json"; }
+origin() { # target label [jq filter]: a cdp-toolkit record of a background tab a server opened and put in its label's group (#391); pid 1 is alive
+  jq -n --arg t "$1" --arg l "$2" '{backend:"chrome",targetId:$t,label:$l,pid:1,createdAt:0,openedBy:"server",kept:false,group:$l}'" | ${3:-.}" > "$CDP_ARTIFACT_DIR/origin-chrome-$1.json"
+}
 
 PORT=$(freeport); export FLEET_CDP_URL=http://127.0.0.1:$PORT
 export CDP_BASE=$FLEET_CDP_URL CDP_STUB_URL=$FLEET_CDP_URL
@@ -194,7 +206,7 @@ t "tick never closes a tab" bash -c '! grep -q close_page "$1"' _ "$CDP_STUB_LOG
 tk2=$(FLEET_KIT_LIB=$ROOT/lib "$LC" tick 2>&1)
 t "a second tick finds nothing more to release" hasnt "$tk2" "lost"
 o=$("$FLEET" browse reap --dry-run 2>&1)
-t "reap --dry-run: would close the parked lane's agent tab" has "$o" "would close TA (parked1, origin agent"
+t "reap --dry-run: would close the parked lane's agent tab" has "$o" "would close TA (parked1, group 'parked1')"
 t "reap --dry-run closes nothing" bash -c '! grep -q close_page "$1"' _ "$CDP_STUB_LOG"
 o=$("$FLEET" browse reap 2>&1)
 t "reap closes the agent-origin tab TA by target id" grep -qx "close_page --target TA" "$CDP_STUB_LOG"
@@ -202,7 +214,7 @@ t "reap keeps TB (no agent origin) and says so" has "$o" "kept TB (stopped1): no
 t "reap keeps TH (no agent origin)" has "$o" "kept TH (stopped1)"
 t "reap never closes the live lane's tab TC or an unknown-origin tab" bash -c '! grep -qE "close_page --target (TB|TC|TH)" "$1"' _ "$CDP_STUB_LOG"
 t "after reap the stub lists TB TC TH" jq -e 'map(.id)==["TB","TC","TH"]' "$T/srv/pages.json"
-t "reap: summary line" has "$o" "OK reap: closed 1, kept 2 unknown-origin, 0 left to retry"
+t "reap: summary line" has "$o" "OK reap: closed 1, kept 2 (0 never in a tab group), 0 left to retry"
 # park and stop release on the spot (fleet stop: kill the pane, then sweep this lane)
 tmux -L "$FLEET_TMUX_SOCKET" new-window -d -t "=$FLEET_TMUX_SESSION:" -n s2 'sleep 300'
 SP=$(tmux -L "$FLEET_TMUX_SOCKET" list-panes -t "=$FLEET_TMUX_SESSION:s2" -F '#{pane_id}')
@@ -224,7 +236,8 @@ rm -f "$CDP_ARTIFACT_DIR/lease-chrome-TC.json"
 # VD visible, dead holder; VL visible, live lease of another lane; GX really closed
 python3 -c 'import json,sys; json.dump([{"id":i,"type":"page" if i[0] in "TV" else "other","url":"about:blank"} for i in sys.argv[2:]], open(sys.argv[1],"w"))' "$T/srv/pages.json" TC TB TH VD VL HX HL HN
 rm -f "$CDP_ARTIFACT_DIR"/lease-*.json "$CDP_ARTIFACT_DIR"/origin-*.json "$FLEET_STATE/browse/reap.jsonl"
-for x in HX HL VD VL GX; do origin "$x" parked1; done
+for x in VD VL GX; do origin "$x" parked1; done
+for x in HX HL; do origin "$x" parked1 'del(.group)'; done  # a hidden tab is not in the tab strip, so in no group
 lease HX parked1 "$HOLD" 11 3600; lease HL parked1 "$HOLD" 12; lease VD parked1 999999 13; lease VL live1 "$HOLD" 14
 lease GC parked1 "$HOLD" 15  # a live-looking lease on a tab that is not open any more
 for x in HN TH; do printf '{"lane":"parked1","target":"%s","why":"parked"}\n' "$x"; done > "$FLEET_STATE/browse/reap.jsonl"
@@ -242,19 +255,19 @@ t "#377 tick: the lease count says how many are stale" has "$o" "parked1 3 (2 st
 : > "$CDP_STUB_LOG"
 o=$("$FLEET" browse reap --dry-run 2>&1)
 t "#377 reap --dry-run: the open hidden tab is not called closed" hasnt "$o" "gone HX"
-t "#377 reap --dry-run: would close the hidden agent tab" has "$o" "would close HX (parked1, origin agent, label parked1, hidden)"
+t "#391 reap --dry-run: a hidden tab is in no group, so it is kept" has "$o" "kept HX (parked1): never in a tab group"
+t "#377 reap --dry-run: would close the dead holder's tab" has "$o" "would close VD (parked1, group 'parked1')"
 t "#377 reap --dry-run: a hidden tab with a live lease is kept, holder named" has "$o" "kept HL (parked1): live lease held by 'parked1'"
 t "#377 reap --dry-run: a tab that is not listed at all is closed" has "$o" "gone GX (parked1): the tab is already closed"
-t "#377 reap --dry-run closes nothing" test ! -s "$CDP_STUB_LOG"
+t "#377 reap --dry-run closes nothing" bash -c '! grep -q close_page "$1"' _ "$CDP_STUB_LOG"
 o=$("$FLEET" browse reap 2>&1)
-t "#377 reap closes the hidden tab with the expired lease, no token" grep -qx "close_page --target HX" "$CDP_STUB_LOG"
-t "#377 reap closes the dead holder's tab, no token (a stale one is refused)" has "$o" "closed VD (parked1, origin agent)"
-t "#377 reap never asks to close a live lease's tab or an unknown-origin tab" bash -c '! grep -qE "close_page --target (HL|VL|HN|TH|TB|TC)" "$1"' _ "$CDP_STUB_LOG"
+t "#377 reap closes the dead holder's tab, no token (a stale one is refused)" bash -c 'printf "%s" "$1" | grep -qF "closed VD (parked1, group" && grep -qx "close_page --target VD" "$2"' _ "$o" "$CDP_STUB_LOG"
+t "#377 reap never asks to close a live lease's tab or an unknown-origin tab" bash -c '! grep -qE "close_page --target (HX|HL|VL|HN|TH|TB|TC)" "$1"' _ "$CDP_STUB_LOG"
 t "#377 reap keeps the hidden tab with no origin record" has "$o" "kept HN (parked1): no agent origin record, never closed"
 t "#377 reap keeps a tab a live lane has claimed since" has "$o" "kept VL (parked1): live lease held by 'live1'"
-t "#377 after reap TC TB TH VL HL HN are open" jq -e 'map(.id)==["TC","TB","TH","VL","HL","HN"]' "$T/srv/pages.json"
+t "#377 after reap TC TB TH VL HX HL HN are open" jq -e 'map(.id)==["TC","TB","TH","VL","HX","HL","HN"]' "$T/srv/pages.json"
 t "#377 reap: the live-lease tabs stay queued" bash -c 'test "$(jq -r .target "$1" | sort | tr "\n" " ")" = "HL VL "' _ "$FLEET_STATE/browse/reap.jsonl"
-t "#377 reap: summary line" has "$o" "OK reap: closed 2, kept 2 unknown-origin, 2 left to retry"
+t "#377 reap: summary line" has "$o" "OK reap: closed 1, kept 3 (1 never in a tab group), 2 left to retry"
 # a queued tab whose lane is back, or that a live lane claimed and then left idle past the ttl, is not up for reaping
 pages TC TB TH VE VB; origin VE parked1; origin VB live1; lease VE live1 "$HOLD" 16 3600
 rm -f "$CDP_ARTIFACT_DIR"/origin-chrome-{HX,HL,VD,VL,GX}.json; : > "$CDP_STUB_LOG"
@@ -266,6 +279,58 @@ t "#377 reap asked to close neither" test ! -s "$CDP_STUB_LOG"
 pages TC TB TH VF; origin VF parked1; rm -f "$FLEET_STATE/browse/reap.jsonl"
 o=$("$FLEET" browse reap 2>&1)
 t "#377 reap: a close the browser refused (success false, exit 0) is a WARN and stays queued" bash -c 'printf "%s" "$1" | grep -q "WARN could not close VF" && jq -e "select(.target==\"VF\")" "$2"' _ "$o" "$FLEET_STATE/browse/reap.jsonl"
+rm -f "$CDP_ARTIFACT_DIR"/lease-*.json "$CDP_ARTIFACT_DIR"/origin-*.json "$FLEET_STATE/browse/reap.jsonl"
+
+# ---- issue #391: a killed server's background tabs. Reap closes a tab only when its record says a server opened it and it
+# was not kept, it is still in the group it was put in, its opener is gone, no live lease holds it and nobody is looking at it.
+DEADPID=$(bash -c 'echo $$')  # a process that has exited
+o391() { origin "$1" "pid-$DEADPID" ".pid=$DEADPID | .group=\"agents\" | ${2:-.}"; }
+o391 L1                                        # the leftover: the one tab to close
+o391 L2 '.label="solo" | .group="solo"'        # a label that is no fleet lane, its server dead: a leftover too
+o391 K1 '.kept=true | .keptWhy="shown" | .group="For you"'  # opened or shown for the human
+o391 K2 '.kept=true | .keptWhy="released"'     # released open on purpose, still in the agents' group
+o391 K3 '.openedBy="cli"'                      # a one-off CLI call: its pid is always dead
+o391 K4; o391 K5                               # dragged out of the group; dragged into another one
+o391 K6 'del(.openedBy,.kept,.group)'          # a record from before this release
+o391 K7 'del(.kept)'; o391 K8 'del(.group)'; o391 K9 'del(.openedBy)'; o391 KA 'del(.pid)'  # one field missing
+o391 KB ".pid=$HOLD | .label=\"pid-$HOLD\""    # its server is alive
+o391 KC; lease KC other "$HOLD" 21             # a live lease since
+o391 KD '.label="live1" | .group="live1"'      # its server died, its lane works on
+o391 KE                                        # the human has it in front right now
+o391 KF '.kept="no"'                           # a value that is not a boolean
+t391() { python3 - "$T/srv/pages.json" <<'PY'
+import json, sys
+ids = "L1 L2 K1 K2 K3 K4 K5 K6 K7 K8 K9 KA KB KC KD KE KF HU".split()
+extra = {"K4": {"group": ""}, "K5": {"group": "Reading"}, "KE": {"vis": "visible"}, "HU": {"group": "agents"}}
+json.dump([dict({"id": i, "type": "page", "url": "about:blank"}, **extra.get(i, {})) for i in ids], open(sys.argv[1], "w"))
+PY
+}
+t391; cp "$T/srv/pages.json" "$T/p391.json"; : > "$CDP_STUB_LOG"; rm -f "$FLEET_STATE/browse/reap.jsonl"
+for m in fail odd; do
+  o=$(STUB_GROUPS=$m "$FLEET" browse reap 2>&1); rc=$?
+  t "#391 the groups can't be read ($m): exit non-zero, nothing closed" bash -c 'test "$1" != 0 && printf "%s" "$2" | grep -q "nothing closed, queue kept" && cmp "$3" "$4"' _ "$rc" "$o" "$T/srv/pages.json" "$T/p391.json"
+done
+o=$("$FLEET" browse reap --dry-run 2>&1)
+t "#391 --dry-run names both leftovers and nothing else" test "$(printf '%s\n' "$o" | sed -n 's/^would close \([^ ]*\) .*/\1/p' | tr '\n' ' ')" = "L1 L2 "
+t "#391 --dry-run closes nothing" cmp "$T/srv/pages.json" "$T/p391.json"
+o=$("$FLEET" browse reap 2>&1)
+t "#391 reap closes the dead server's leftovers" bash -c 'grep -qx "close_page --target L1" "$1" && grep -qx "close_page --target L2" "$1"' _ "$CDP_STUB_LOG"
+t "#391 and only those: every control and the human's own tab HU are open" jq -e 'map(.id)|join(" ")=="K1 K2 K3 K4 K5 K6 K7 K8 K9 KA KB KC KD KE KF HU"' "$T/srv/pages.json"
+t "#391 a tab kept for the human says so" has "$o" "kept K1 (pid-$DEADPID): kept on purpose (shown)"
+t "#391 a CLI-opened tab says so" has "$o" "kept K3 (pid-$DEADPID): a server did not open it"
+t "#391 a dragged-out tab says so" has "$o" "kept K4 (pid-$DEADPID): no longer in its group 'agents'"
+t "#391 the tab in front says so" has "$o" "kept KE (pid-$DEADPID): someone may be looking at it"
+t "#391 a live server's tab is not even listed" hasnt "$o" "KB"
+t "#391 an old record says never grouped" has "$o" "kept K6 (pid-$DEADPID): never in a tab group"
+t "#391 the last line counts the never-grouped tabs (K6 K8), not the kept, CLI or dragged-out ones" has "$o" "(2 never in a tab group)"
+# the same rule for a queued tab: being queued for a gone lane proves nothing
+t391; : > "$CDP_STUB_LOG"; for x in L1 K1 K2 K3 K4 K6 KB; do printf '{"lane":"parked1","target":"%s","why":"parked"}\n' "$x"; done > "$FLEET_STATE/browse/reap.jsonl"
+o=$("$FLEET" browse reap 2>&1)
+t "#391 queued: only the leftovers are closed" test "$(sed -n 's/^close_page --target //p' "$CDP_STUB_LOG" | sort | tr '\n' ' ')" = "L1 L2 "
+t "#391 queued: a live server's tab stays queued" bash -c 'jq -e "select(.target==\"KB\")" "$1" && printf "%s" "$2" | grep -q "kept KB (parked1): its opener is still running"' _ "$FLEET_STATE/browse/reap.jsonl" "$o"
+# no candidate left: the groups are not read, since that call installs the helper extension when it is missing
+pages HU K6; rm -f "$FLEET_STATE/browse/reap.jsonl"; : > "$CDP_STUB_LOG"; "$FLEET" browse reap >/dev/null 2>&1
+t "#391 with no candidate reap never asks for the groups" test ! -s "$CDP_STUB_LOG"
 rm -f "$CDP_ARTIFACT_DIR"/lease-*.json "$CDP_ARTIFACT_DIR"/origin-*.json "$FLEET_STATE/browse/reap.jsonl"
 
 # ---- issue #379: reap lists and closes in one browser. A = the stub above, B = a second one; the worst case, tab EP is
@@ -428,7 +493,7 @@ FLEET_STATE=$MS python3 "$ROOT/lib/fleet_mesh.py" send BROWSE DECIDE "done: /tmp
 t "handoff: BROWSE's result lands in DECIDE's inbox" bash -c 'jq -e "select(.from==\"BROWSE\" and (.text|startswith(\"done:\")))" "$1/inbox/DECIDE.jsonl"' _ "$MS"
 
 # ---- #392: sorting the human's tabs is on demand only
-t "#392 no tick, park, stop, sweep or reap in this file touched the tab groups" bash -c '[ -s "$1" ] && ! grep -qE "tab_groups|group_tabs" "$1"' _ "$CDP_STUB_LOG.all"
+t "#392 no tick, park, stop, sweep or reap in this file moved a tab (reap only reads the groups)" bash -c '[ -s "$1" ] && ! grep -qE "group_tabs" "$1"' _ "$CDP_STUB_LOG.all"
 t "#392 no other kit code runs fleet browse topics" bash -c '! grep -rnE "browse[\", ]+topics|cmd_topics" "$1/bin" "$1/lib" --include="*" --exclude=fleet_browse.py --exclude-dir=__pycache__' _ "$ROOT"
 
 echo

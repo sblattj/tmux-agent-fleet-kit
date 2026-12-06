@@ -12,9 +12,10 @@
                                      a stale one is marked (stale: expired) or (stale: target-gone)
   fleet browse sweep [--quiet]       a parked, stopped or forgotten lane loses its leases (fleet tick and park run it);
                                      their tabs go on the reap list. Never closes a tab
-  fleet browse reap [--dry-run]      BROWSE's job: close the reap list's tabs and the gone lanes' tabs, by target id,
-                                     only when cdp-toolkit's origin record says agent. Hidden tabs count as open. A tab
-                                     with a live lease, a live lane or an unknown origin is never closed. Refuses when
+  fleet browse reap [--dry-run]      BROWSE's job: close leftover agent tabs, by target id. Only a tab whose cdp-toolkit
+                                     record says a server opened it and it was not kept, that is still in the tab group
+                                     it was put in, whose opener is gone, with no live lease or live lane, and not on
+                                     screen (#391). Needs CDP_TAB_GROUPS=1 where the tabs are opened. Refuses when
                                      FLEET_CDP_URL and cdp-toolkit's settings name different browsers (#379)
   fleet browse relaunch [--ttl S] [--wait S]
         the debug port is down: one lane relaunches (FLEET_BROWSER_RELAUNCH, a shell command), every other lane
@@ -608,7 +609,54 @@ def cmd_sweep(a):
     sweep(only=only, quiet="--quiet" in a)
 
 
+def opener_gone(org, r):
+    """Is whoever opened this tab gone? A label that is a roster lane: that lane (one shared server outlives its lanes, and
+    a lane outlives a server that died). Any other label: the process that wrote the record. No pid: unknown, so no."""
+    lab = org.get("label")
+    if lab in r:
+        return lab in gone_lanes([lab], r)
+    return isinstance(org.get("pid"), int) and not pid_alive(org["pid"])
+
+
+NEVER_GROUPED = "never in a tab group, so nothing proves it is a leftover"  # counted in reap's last line
+
+
+def not_leftover(org):
+    """Why a tab's record does not prove it is a leftover, or None when it does (#391). cdp-toolkit writes openedBy, kept and
+    group; a missing or odd value is unknown, and unknown stays open."""
+    if org.get("kept") is True:
+        return "kept on purpose (%s)" % org.get("keptWhy", "?")
+    if org.get("openedBy") == "cli":  # a CLI call's pid is always dead, so it proves nothing
+        return "a server did not open it"
+    if not isinstance(org.get("group"), str) or not org["group"]:
+        return NEVER_GROUPED
+    if org.get("openedBy") != "server":
+        return "its record does not say a server opened it"
+    if org.get("kept") is not False:
+        return "its record does not say whether it was kept on purpose"
+    return None
+
+
+def grouped_now(env):
+    """targetId -> the title of the tab group it is in right now. RuntimeError when the browser does not say."""
+    try:
+        return {t["targetId"]: g.get("title") for w in cdp_json(env, "list_tab_groups")["windows"]
+                for g in w["groups"] for t in g["tabs"] if t.get("targetId")}
+    except (KeyError, TypeError, AttributeError) as e:
+        raise RuntimeError("list_tab_groups: unexpected answer (%r)" % e)
+
+
+def in_view(target):
+    """Is this tab on screen? A page that does not answer counts as on screen: closing is what can't be undone."""
+    try:
+        return page_eval(target["webSocketDebuggerUrl"], "[document.visibilityState]")[0] != "hidden"
+    except Exception:
+        return True
+
+
 def cmd_reap(a):
+    """Closes proven leftovers only (#391): the record says a server opened the tab and it was not kept, the tab is still in
+    the group it was put in, its opener is gone, no live lease or live lane holds it, and it is not on screen."""
     dry = "--dry-run" in a
     try:
         env = close_env()
@@ -623,15 +671,13 @@ def cmd_reap(a):
             queued = [json.loads(ln) for ln in f if ln.strip()]
     except (OSError, ValueError):
         queued = []
-    # tabs a gone lane opened but never claimed: origin records labelled with that lane's name
-    origins = cdp_origins()
+    # tabs nobody queued: a gone lane's that it never claimed, and open ones whose server died (#391)
     r = roster()
-    labels = sorted(set(o.get("label") or "" for o in origins) & set(r))
-    gone = gone_lanes(labels, r)
-    for o in origins:
-        if o.get("label") in gone:
-            queued.append({"lane": o["label"], "target": o.get("targetId"), "why": gone[o["label"]]})
-    seen, keep, closed, kept = set(), [], 0, 0
+    for o in cdp_origins():
+        lab = o.get("label")
+        if (lab in r or (o["backend"] == "chrome" and o["targetId"] in live)) and opener_gone(o, r):
+            queued.append({"lane": lab, "target": o["targetId"], "why": "opener gone"})
+    seen, keep, ready, closed, kept, never = set(), [], [], 0, 0, 0
     for q in queued:
         t = q.get("target")
         if not t or t in seen:
@@ -657,16 +703,40 @@ def cmd_reap(a):
             say("kept %s (%s): lane %s is live" % (t, q.get("lane"), back[0]))
             keep.append(q)
             continue
-        hidden = "" if live[t].get("type") == "page" else ", hidden"
+        why = not_leftover(org)
+        if why:
+            say("kept %s (%s): %s" % (t, q.get("lane"), why))
+            kept += 1
+            never += why == NEVER_GROUPED
+            continue
+        if not opener_gone(org, r):
+            say("kept %s (%s): its opener is still running" % (t, q.get("lane")))
+            keep.append(q)
+            continue
+        ready.append((q, t, org["group"]))
+    # only with a candidate: list_tab_groups installs cdp-toolkit's helper extension in a browser that lacks it
+    try:
+        now_in = grouped_now(env) if ready else {}
+    except RuntimeError as e:
+        die("could not read the tab groups: %s. nothing closed, queue kept" % e)
+    for q, t, group in ready:
+        if now_in.get(t) != group:
+            say("kept %s (%s): no longer in its group '%s'" % (t, q.get("lane"), group))
+            kept += 1
+            continue
+        if in_view(live[t]):
+            say("kept %s (%s): someone may be looking at it" % (t, q.get("lane")))
+            keep.append(q)
+            continue
         if dry:
-            say("would close %s (%s, origin agent, label %s%s)" % (t, q.get("lane"), org.get("label", "?"), hidden))
+            say("would close %s (%s, group '%s')" % (t, q.get("lane"), group))
             keep.append(q)
             continue
         # No token: cdp-toolkit refuses one for a stale lease, and without one it still refuses a lease taken since
         rc, out = run_cdp("close_page", "--target", t, env=env)
         if rc == 0 and not re.search(r'"success":\s*false', out):
             closed += 1
-            say("closed %s (%s, origin agent%s)" % (t, q.get("lane"), hidden))
+            say("closed %s (%s, group '%s')" % (t, q.get("lane"), group))
         else:
             keep.append(q)
             say("WARN could not close %s (%s): %s" % (t, q.get("lane"), out.splitlines()[-1] if out else "rc %d" % rc))
@@ -675,7 +745,7 @@ def cmd_reap(a):
         with open(REAP, "w") as f:
             for q in keep:
                 f.write(json.dumps(q, sort_keys=True) + "\n")
-    say("OK reap: closed %d, kept %d unknown-origin, %d left to retry" % (closed, kept, len(keep)))
+    say("OK reap: closed %d, kept %d (%d never in a tab group), %d left to retry" % (closed, kept, never, len(keep)))
 
 
 # ------------------------------------------------------------------ topics (#392)

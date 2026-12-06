@@ -859,15 +859,23 @@ cdp-toolkit's default endpoint (`CDP_ENDPOINTS_FILE`, `CDP_ENDPOINTS`, `CDP_BASE
   archived, gone from the roster or whose pane is dead loses its fleet records (`browse: LANE (why) lost N
   lease(s): ...`); a token with a live holder is released through `release_page`; a dead holder's lease is left to
   cdp-toolkit's dead-pid rule. Label-only cdp leases are never released by the sweep. It never closes a tab.
-- `fleet browse reap [--dry-run]` (BROWSE): closes the queued tabs of gone lanes that have an agent origin record, by
-  target id (`close_page --target`, no lease token); a tab with no origin record is `kept ... never closed`. A tab is
+- `fleet browse reap [--dry-run]` (BROWSE): closes proven leftovers (#391) among the queued tabs, the tabs labelled with a gone
+  lane and the open tabs whose opener is gone, by target id (`close_page --target`, no lease token). Proven: the origin record
+  has `openedBy: "server"`, `kept: false` and a `group`, and `list_tab_groups` has the tab in a group with that title now. The
+  opener is the lane when the record's `label` is in the roster, else the record's `pid`. A missing or odd field, a hidden tab
+  (in no group), `openedBy: "cli"`, `kept: true` or a tab moved out of its group is `kept ...: <why>` and leaves the queue; so
+  is a tab with no origin record (`never closed`). A running opener (`its opener is still running`) or a page that is on
+  screen or does not answer (`someone may be looking at it`) stays queued. The groups are read only when there is a
+  candidate, since that call installs cdp-toolkit's helper extension when it is missing; if it fails, `FAIL could not read
+  the tab groups: ...`, exit 1, nothing closed, queue kept. A tab is
   `gone` only when `/json/list` has no target of any type with its id, so a hidden tab (type `other`, `CDP_HIDDEN_TABS=always`) counts as open
   (#377). A tab with a live lease (`kept ... live lease held by 'LABEL'`) or whose lane or lease label is a live lane
   (`kept ... lane NAME is live`) stays queued and counts as left to retry. `close_page` runs against the browser that was
   listed, with `CDP_BROWSER=chrome`. The two URLs are compared as text (a trailing `/` aside), so `localhost` and
   `127.0.0.1` differ. When `FLEET_CDP_URL` and cdp-toolkit's settings name different browsers, or the settings can't be read, reap
   and `--dry-run` print `FAIL refusing to reap: ...`, exit 1, close nothing and keep the queue (#379).
-  Ends `OK reap: closed N, kept M unknown-origin, K left to retry`.
+  Ends `OK reap: closed N, kept M (G never in a tab group), K left to retry`; G is part of M and counts tabs whose record has no
+  `group` and does not say kept or CLI-opened, so old leftovers show up.
 - `fleet browse relaunch [--ttl S] [--wait S]`: port up prints `nothing to relaunch`. Else one caller takes the
   mkdir lock (TTL `FLEET_BROWSE_LOCK_TTL`, default 120; a stale lock is renamed aside and taken over), re-probes
   the port, runs `FLEET_BROWSER_RELAUNCH` and waits for the port (`OK relaunched; port up at URL`); the others print

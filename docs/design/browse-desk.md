@@ -39,12 +39,16 @@ right) by pane id, so a relaunched LEARN or BROWSE lands back in its cell; a des
 The sweep (`fleet browse sweep`, run by tick, park and stop) only drops fleet records and releases tokens whose
 holder is alive. It never closes a tab and never releases a cdp-toolkit lease it did not record (a label-only
 lease is left to cdp-toolkit's own stale rules). Gone lanes' tabs are queued in `reap.jsonl`; `fleet browse reap`,
-BROWSE's job, closes the ones with an agent origin record and keeps the rest.
+BROWSE's job, closes the proven leftovers and keeps the rest.
 
 Since cdp-toolkit 3.12.0 `CDP_HIDDEN_TABS=1` opens ordinary background tabs, the same as unset (#387): type `page`, in
-the tab strip, and counted by `fleet tick`. They outlive a server that is killed (a normal exit closes them). Reap closes
-such a tab when its label is a gone lane or it is queued. One opened without a lane label (`pid-N`) is on neither list
-and stays open until someone closes it, so claim tabs with the lane name as the label.
+the tab strip, and counted by `fleet tick`. They outlive a server that is killed (a normal exit closes them).
+An origin record alone can't tell such a leftover from a tab opened for the human, so reap needs proof (#391): the record
+says a server opened it (a CLI call's pid is always dead) and that it was not kept, and the tab is still in the group
+cdp-toolkit put it in (`CDP_TAB_GROUPS=1`). Moving a tab out of its group is how the human keeps it. The opener is the lane
+when the label is a roster lane, because one shared server outlives its lanes; otherwise it is the recorded process. A tab on
+screen is kept too. Anything missing or unreadable means keep. So with grouping off reap closes nothing, and after a browser
+restart the ids are new, so restored tabs stay.
 
 Another process's hidden tab (`CDP_HIDDEN_TABS=always`, or `1` before 3.12.0) is listed as type `other`, so reap
 looks a queued id up among all targets before it calls the tab closed (#377). It never picks a tab by type: browsers have `other` targets of their own.
