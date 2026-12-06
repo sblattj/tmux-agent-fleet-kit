@@ -34,6 +34,9 @@ export FLEET_STATE=$T/state
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
 export FLEET_CLAUDE_HOME=$T/claude-home
+# issue #383: the real kiro-cli needs the real HOME, so no no_host_tick here; fleet tick still never reads the host's
+# browser, its lease files, its transcripts or its roles.toml
+export FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp FLEET_CLAUDE_PROJECTS=$T/claude-home/projects FLEET_ROLES_FILE=$T/no-roles.toml
 . "$HERE/live_home.sh"
 live_home_begin "$T"
 export FLEET_STOP_WAIT=1

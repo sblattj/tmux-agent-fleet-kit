@@ -9,6 +9,8 @@ ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 LC=$ROOT/bin/fleet-lifecycle
 T=$(mktemp -d "${TMPDIR:-/tmp}/browsetest.XXXXXX")
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 export FLEET_STATE=$T/state CDP_ARTIFACT_DIR=$T/cdp FLEET_TMUX_SOCKET=browsetest-$$ FLEET_TMUX_SESSION=bts
 export FLEET_TICK_NO_MESH_SCAN=1 FLEET_SIDE_WATCH_SPAWN=0 FLEET_CLAUDE_HOME=$T/claude CODEX_HOME=$T/codex
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BROWSER_RELAUNCH FLEET_TAB_WARN CDP_BASE CDP_ENDPOINTS CDP_ENDPOINTS_FILE CDP_BROWSER

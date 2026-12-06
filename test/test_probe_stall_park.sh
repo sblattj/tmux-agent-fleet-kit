@@ -9,6 +9,8 @@ pass=0 fail=0
 ok() { if [ "$1" = "$2" ]; then echo "PASS $3"; pass=$((pass+1)); else echo "FAIL $3 (want $2, got $1)"; fail=$((fail+1)); fi; }
 command -v tmux >/dev/null || { echo "SKIP no tmux"; exit 0; }
 export FLEET_STATE=$(mktemp -d) FLEET_TMUX_SOCKET=fd-p4-stall-$$ FLEET_TMUX_SESSION=fd-p4-stall-$$
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$FLEET_STATE"  # issue #383: fleet tick never reads the host's browser or home
 export FLEET_CLAUDE_HOME=$(mktemp -d) CODEX_HOME=$(mktemp -d) KIRO_HOME=$(mktemp -d) FLEET_AGY_HOME=$(mktemp -d)
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() {

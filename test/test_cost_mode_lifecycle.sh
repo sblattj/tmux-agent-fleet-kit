@@ -20,6 +20,8 @@ FLEET=$KIT/bin/fleet
 LC=$KIT/bin/fleet-lifecycle
 FIX=$HERE/fixtures/lifecycle
 T=$(mktemp -d "${TMPDIR:-/tmp}/costlc.XXXXXX")
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 export FLEET_TMUX_SOCKET=costlc-$$
 export FLEET_TMUX_SESSION=cml
 export FLEET_STATE=$T/state

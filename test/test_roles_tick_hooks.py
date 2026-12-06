@@ -16,6 +16,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from no_host_tick import no_host_tick  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
 
 NOW = 1800000000  # FLEET_NOW for every test
@@ -378,6 +379,7 @@ class TestTickEndToEnd(unittest.TestCase):
         # #308: drop TMUX and TMUX_PANE only. TMUX_TMPDIR stays, so `fleet tick` finds this test's -L server in the same
         # socket dir the test started it in, never in the default /tmp/tmux-UID one.
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k not in ("TMUX", "TMUX_PANE")}
+        no_host_tick(self.env, self.td)  # #383
         self.env.update({"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_TMUX_SESSION": "fleet",
                          "FLEET_CLAUDE_HOME": os.path.join(self.td, "claude"), "CODEX_HOME": os.path.join(self.td, "codex"),
                          "FLEET_NOW": str(int(time.time()) + 7200), "FLEET_TICK_NO_MESH_SCAN": "1",

@@ -6,6 +6,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required"; exit 1; }
 command -v tmux >/dev/null 2>&1 || { echo "FAIL tmux is required"; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-forget.XXXXXX")
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 SOCK=fleet-test-forget-$$
 export FLEET_STATE=$T/state FLEET_TMUX_SOCKET=$SOCK FLEET_TMUX_SESSION=forgettest
 unset FLEET_ROLE FLEET_NAME

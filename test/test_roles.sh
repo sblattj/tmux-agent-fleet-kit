@@ -6,6 +6,8 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/rolestest.XXXXXX")
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 export FLEET_TMUX_SOCKET=rolestest-$$
 export FLEET_TMUX_SESSION=rolesess
 export FLEET_STATE=$T/state

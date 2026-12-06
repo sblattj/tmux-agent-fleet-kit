@@ -32,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import test_relay_agent as ra  # noqa: E402
 from loopback_httpd import ThreadingServer  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
 
 RESTARTED = r"(?m)^RELAY restarted the relay agent on the updated kit code \(side S\d+ pid=\d+\)$"
 
@@ -62,14 +63,9 @@ class StaleBase(ra.RelayAgentBase):
     def setUp(self):
         super().setUp()
         self.kit = copy_kit(os.path.join(self.root, "kit"))
-        home = os.path.join(self.root, "home")
-        os.makedirs(home)
         for f in (self.a, self.b):
             f.fleet = self._runner(f)
-            # a full `fleet tick` also counts browser tabs and scans transcripts: never this machine's
-            for k in [k for k in f.env if k.startswith(("CDP_", "XDG_", "CLAUDE")) or k == "FLEET_CLAUDE_PROJECTS"]:
-                del f.env[k]
-            f.env.update(HOME=home, FLEET_CDP_URL="http://127.0.0.1:1", FLEET_PR_LEDGER="off")
+            no_host_tick(f.env, self.root)  # #383: a full tick also reads the browser and the home
 
     def _runner(self, f):
         def run(*args, check=True):

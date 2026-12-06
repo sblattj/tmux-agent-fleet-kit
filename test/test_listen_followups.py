@@ -24,6 +24,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from no_host_tick import no_host_tick  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,7 +59,8 @@ class Base(unittest.TestCase):
         os.makedirs(self.cfgdir)
         self.sock = "listenfu-%d-%s" % (os.getpid(), self._testMethodName[-12:])
         self.addCleanup(kill_own_tmux, self.sock)  # #305: a refused kill fails the test, never leaks silently
-        self.env = clean_env({"FLEET_STATE": self.state, "FLEET_CONFIG_DIR": self.cfgdir,
+        self.env = no_host_tick(clean_env(), self.tmp)  # #383
+        self.env.update({"FLEET_STATE": self.state, "FLEET_CONFIG_DIR": self.cfgdir,
                               "FLEET_ROLES_FILE": os.path.join(self.cfgdir, "roles.toml"),
                               "FLEET_TMUX_SOCKET": self.sock, "FLEET_TMUX_SESSION": "lfu", "TZ": "UTC",
                               "FLEET_DECIDE": "DECIDE", "FLEET_ROUTE": "ROUTE", "FLEET_SIDE_WATCH_SPAWN": "0",

@@ -12,6 +12,8 @@ for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; do
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=$HERE/../bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetacpk.XXXXXX")
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 export HOME=$T/home XDG_CONFIG_HOME=$T/home/.config
 unset KIRO_HOME
 export KIRO_API_KEY=stub-not-a-key  # the host must drop it, as the human's kiro-cli wrapper does

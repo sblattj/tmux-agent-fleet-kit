@@ -8,6 +8,8 @@
 set -u
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-pr-ledger.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$tmp"  # issue #383: fleet tick never reads the host's browser or home
 trap 'rm -rf "$tmp"' EXIT
 fails=0
 pass() { printf 'PASS %s\n' "$1"; }

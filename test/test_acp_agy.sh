@@ -20,6 +20,8 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=$HERE/../bin/fleet
 HOST=$HERE/../lib/fleet_acp_host.py
 T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/fleetacpa.XXXXXX")" && pwd -P)
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 export HOME=$T/home XDG_CONFIG_HOME=$T/home/.config
 export FLEET_TMUX_SOCKET=fleetacpa-$$
 export FLEET_TMUX_SESSION=acpasess

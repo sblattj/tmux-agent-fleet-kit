@@ -16,6 +16,9 @@ import tempfile
 import time
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from no_host_tick import no_host_tick  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPLY_BOUND = 60  # seconds one reply may take; a poll bound (read() returns as soon as the line is there), not a wait
 
@@ -137,6 +140,7 @@ class StaleBase(unittest.TestCase):
                        "alpha": {"name": "alpha", "cli": "claude", "mode": "prompt", "pane": None, "session_id": None,
                                  "port": None}}, f)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}
+        no_host_tick(self.env, self.tmp)  # #383
         self.env.update({"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": "testsock", "FLEET_NAME": "alpha",
                          "FLEET_CLAUDE_JSON": os.path.join(self.tmp, "claude.json"),
                          "CODEX_HOME": os.path.join(self.tmp, "codex"), "KIRO_HOME": os.path.join(self.tmp, "kiro"),

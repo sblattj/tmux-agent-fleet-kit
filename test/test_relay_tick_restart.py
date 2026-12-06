@@ -34,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import test_relay_agent as ra  # noqa: E402
 import test_relay_trust_ca as tc  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
 
 
 def _pid(fleet):
@@ -63,6 +64,11 @@ def _relay_lines(out):
 
 
 class TickRestartBase(ra.RelayAgentBase):
+    def setUp(self):
+        super().setUp()
+        for f in (self.a, self.b):
+            no_host_tick(f.env, self.root)  # #383: a full tick also reads the browser and the home
+
     def restarts(self, fleet):
         return os.path.join(fleet.agent_dir(), "restarts.json")
 

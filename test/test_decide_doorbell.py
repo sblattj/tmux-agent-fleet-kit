@@ -20,6 +20,9 @@ import tempfile
 import time
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from no_host_tick import no_host_tick  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
 LIFE = os.path.join(ROOT, "bin", "fleet-lifecycle")
@@ -273,7 +276,7 @@ class Alarm(Base):
         self.assertEqual(self.cli("unread-tick").stdout, "", "control: a parked desk is not alarmed")
         self.roster({"DECIDE": {"name": "DECIDE", "cli": "claude", "role": "decide", "status": "live"},
                      "ROUTE": {"name": "ROUTE", "cli": "claude", "role": "route", "status": "live"}})
-        e = dict(os.environ, FLEET_TICK_NO_MESH_SCAN="1", FLEET_CDP_URL="http://127.0.0.1:9", FLEET_TMUX_SESSION="nx")
+        e = no_host_tick(dict(os.environ, FLEET_TICK_NO_MESH_SCAN="1", FLEET_TMUX_SESSION="nx"), self.tmp)  # #383
         p = subprocess.run(["bash", LIFE, "tick"], capture_output=True, text=True, env=e, timeout=60)
         self.assertIn("WARN unread: DECIDE has 1 unread ask(s), oldest 20m (from WATCH)", p.stdout, p.stderr)
         e["FLEET_TICK_NO_UNREAD"] = "1"

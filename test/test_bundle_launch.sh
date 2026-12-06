@@ -8,6 +8,8 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=$HERE/../bin/fleet
 GOALBIN=$HERE/../bin/fleet-goal
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetbundle.XXXXXX")
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 export FLEET_TMUX_SOCKET=fleetbundle-$$
 export FLEET_TMUX_SESSION=bundlesess
 export FLEET_STATE=$T/state

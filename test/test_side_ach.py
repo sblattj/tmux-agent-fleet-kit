@@ -22,6 +22,7 @@ FIX = os.path.join(ROOT, "test", "fixtures", "side", "ach-run-running.json")
 HAS_WATCHER = os.path.exists(os.path.join(ROOT, "lib", "fleet_side_watch.py"))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from no_host_tick import no_host_tick  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
 
 
@@ -38,6 +39,7 @@ class AdoptAchTest(unittest.TestCase):
             json.dump({"L": {"name": "L", "cli": "claude", "status": "live", "pid": self.lane.pid}}, f)
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith("FLEET_") and k != "AGENTIC_CODING_HARNESS_STATE_DIR"}
+        no_host_tick(self.env, self.state)  # #383
         self.env.update(FLEET_STATE=self.state, AGENTIC_CODING_HARNESS_STATE_DIR=self.ach,
                         FLEET_TMUX_SOCKET="fleet-side-ach-%d" % os.getpid(), FLEET_SIDE_POLL="0.2",
                         FLEET_WAKE_SPAWN="0", FLEET_SIDE_WATCH_SPAWN="0")  # test_3 turns the watcher on

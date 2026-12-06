@@ -20,6 +20,9 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=$HERE/../bin/fleet
 HOST=$HERE/../lib/fleet_acp_host.py
 T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/fleetperm.XXXXXX")" && pwd -P)
+HOST_HOME=$HOME  # the opt-in live section runs the real CLI
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 export FLEET_TMUX_SOCKET=fleetperm-$$
 export FLEET_TMUX_SESSION=permsess
 export FLEET_STATE=$T/state
@@ -101,6 +104,7 @@ t "fleet tick: WARN acp perm cx ... (downgrade)" bash -c 'printf "%s" "$1" | gre
 t "fleet tick: no line for the claude worker" bash -c '! printf "%s" "$1" | grep -q "WARN acp perm wk"' _ "$out"
 
 # ---- (3) live claude (ACP_LIVE=1 and an adapter), the issue's acceptance
+export HOME=$HOST_HOME  # the real CLI and its adapter; no fleet tick below this line
 ADAPTER=${LIVE_ADAPTER:-$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleet_acp_adapters as a; print(a.adapter_bin("claude"))' "$HERE/../lib" 2>/dev/null)}
 if [ "${ACP_LIVE:-}" != 1 ]; then echo "SKIP live claude acceptance: set ACP_LIVE=1 (it runs real claude turns)"
 elif [ -z "$ADAPTER" ] || [ ! -x "$ADAPTER" ]; then echo "SKIP live claude acceptance: no claude-agent-acp (set FLEET_CLAUDE_ACP_BIN or install the #300 pin)"

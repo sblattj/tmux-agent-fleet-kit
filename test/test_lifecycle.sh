@@ -6,6 +6,8 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 LC=$HERE/../bin/fleet-lifecycle
 FIX=$HERE/fixtures/lifecycle
 T=$(mktemp -d "${TMPDIR:-/tmp}/lctest.XXXXXX")
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 export FLEET_TMUX_SOCKET=lctest-$$
 export FLEET_SIDE_WATCH_SPAWN=0  # park/cleanup checks drive sides.jsonl themselves; the watcher has its own suite
 export FLEET_TMUX_SESSION=lcs

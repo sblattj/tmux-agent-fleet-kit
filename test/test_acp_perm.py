@@ -10,7 +10,9 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleet_acp_perm as P  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
 
 CLAUDE_OPTS = [{"optionId": "allow_always", "name": "Always", "kind": "allow_always"},
                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
@@ -154,6 +156,7 @@ class TestLogAndFlags(Base):
         self.run_one({"role": "worker", "cli": "codex"}, req(opts=CODEX_OPTS), name="cx")
         tmx = tempfile.mkdtemp(prefix="acp-perm-tmux-")
         env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE", "FLEET_NAME")}
+        no_host_tick(env, tmx)  # #383
         env.update({"FLEET_STATE": self.st, "TMUX_TMPDIR": tmx, "FLEET_TICK_NO_MESH_SCAN": "1"})
         out = subprocess.run([os.path.join(ROOT, "bin", "fleet"), "tick", "--no-hooks"], capture_output=True,
                              text=True, env=env, timeout=120).stdout

@@ -12,6 +12,8 @@ KIT=${PARKED_DESKS_TEST_KIT:-$HERE/..}
 FLEET=$KIT/bin/fleet
 LC=$KIT/bin/fleet-lifecycle
 T=$(mktemp -d "${TMPDIR:-/tmp}/pkdesk.XXXXXX")
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 export FLEET_TMUX_SOCKET=pkdesk-$$
 export FLEET_TMUX_SESSION=pkd
 export FLEET_STATE=$T/state

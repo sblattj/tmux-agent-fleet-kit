@@ -1009,6 +1009,8 @@ CI (`.github/workflows/tests.yml`) runs the suite on macOS and Linux for every p
 
 A test's HTTP server binds through `test/loopback_httpd.py` (`Server`, `ThreadingServer`, or `python3 test/loopback_httpd.py --port P --directory D` in place of `python3 -m http.server`), never through `http.server` or `socketserver` directly (#367). The standard library's `server_bind` calls `socket.getfqdn`, a reverse DNS lookup that took about 35 s per bind on GitHub's macOS runner before the port was open. `test/test_loopback_httpd.py` fails on any test file that builds one of those servers itself, and binds the helper with `getfqdn` made to fail.
 
+A test that runs `fleet tick` calls `no_host_tick` first (#383): `test/no_host_tick.sh` in a shell test, right after the temp dir is made, `test/no_host_tick.py` in a Python one. Tick also reads the browser's tabs, cdp-toolkit's lease files, the transcripts and sessions under `~/.claude`, `roles.toml` and ach's run records; the helper gives the test a `HOME` in its own temp dir and a dead browser port, and drops every variable that would lead back to the host. `test/test_no_host_tick.py` fails on a test file that runs `fleet tick` without it. A test that wants one of those things sets it after the call.
+
 A test never reaches the human's screen. Code that notifies (a tmux `display-message -c`, an `osascript` notification) runs against the test's own tmux socket or a stub; with no `FLEET_TMUX_SOCKET` it would reach the default tmux server, which is the human's. `test/test_auth_githost_step.py` stubs `FLEET_AUTH_TMUX` and `FLEET_AUTH_OSASCRIPT` for the whole module and fails if a `tmux` or `osascript` spy on PATH is called (#317).
 
 ### ROUTE lane eval (live, opt-in)
@@ -1066,6 +1068,7 @@ bash test/test_forget.sh                      # fleet forget archives one row; a
 bash test/test_status_label.sh               # fleet status-label: default, set, sizing, reset, env, server restart (private tmux server)
 bash test/test_desks_default.sh               # desks by default: installer step, launch guard, tick desks down, desks up --handoff
 bash test/test_host_roles_isolation.sh        # #255: a test that drops FLEET_* sources test/no_host_roles.sh, so the box's own roles.toml never reaches it (lint + tick case)
+env -u FLEET_ROLE python3 -m unittest test/test_no_host_tick.py  # #383: a test that runs fleet tick never reads the host's browser or home (planted host, both helpers, the relay fixtures, lint)
 bash test/test_desks_only.sh                  # desks up --only: named desks only, placement, --resume one desk, unknown name (#101)
 bash test/test_desks_restart.sh               # desks restart: a desk restarts itself from its own pane, detached, same session, ROLE-CURRENT, timeout (#161), a typed draft in the input box (#171) or a dialog on screen (#179) keeps the desk; a name held outside the pane stops nothing, one retry, the holder named (#180)
 bash test/test_desks_restart_clis.sh          # desks restart: ROLE-CURRENT on codex, kiro, agy, opencode desks: current ok, stale or missing FAIL (#172)
