@@ -51,7 +51,8 @@ REFRESH_HOURS = 24
 SHOWN = 20  # conversations one call offers; "accept all" never takes one the human did not see
 DOWNSIDE = "lets in messages from people you never picked"
 _NUM = r"[+-]?\d{1,3}"
-_PICK = re.compile(r"^(?:\(?b\)?\s*:\s*)?(?:pick\s*:?\s*)?(%s(?:(?:\s*,\s*|\s+)(?:and\s+)?%s)*)$" % (_NUM, _NUM), re.I)
+_PICK = re.compile(r"^(?:\(?b\)?\s*:?\s*)?(?:pick\s*:?\s*)?(%s(?:(?:\s*,\s*|\s+)(?:and\s+)?%s)*)$" % (_NUM, _NUM), re.I)
+_ALL = re.compile(r"^(?:\(?a\)?\s*:?\s*)?accept all\.?$", re.I)  # the option's name typed, not its letter
 
 
 class ListError(Exception):
@@ -383,17 +384,22 @@ def _settle(cfg):
             said = "answered by %s, not the human: nothing written" % (by or "an unrecorded sender")
         else:
             choice, answer = W._choice(row), row.get("answer") or ""
+            if choice == "own" and _ALL.match(answer.strip()):
+                choice = "accept"
             take = pend["rows"] if choice == "accept" else picked(answer, pend["rows"]) if choice == "own" else []
             if take:
                 _change(cfg, take, by, "call", cid, answer)
                 said = "%s (%s): %d change(s) made" % (choice, by, len(take))
-            elif take is None or choice == "pick":
+            elif choice == "pick":
+                said = "pick (%s) without row numbers: nothing changed, will ask again" % by
+            elif take is None:
                 said = ("(%s): no row numbers in the answer, so nothing changed; the human can still run `fleet inbox "
                         "sources accept`" % by)
             else:
                 said = "%s (%s): nothing changed" % (choice, by)
             # only the human's answer settles it; what they saw and did not take is not asked again
-            ask["settled"] = sorted(set(ask.get("settled") or []) | set(pend.get("keys") or []))
+            if choice != "pick":
+                ask["settled"] = sorted(set(ask.get("settled") or []) | set(pend.get("keys") or []))
     ask.pop("pending")
     ask.update(lastCallId=cid, lastOutcome=said)
     A._write_private(paths()["ask"], ask)

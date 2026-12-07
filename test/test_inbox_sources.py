@@ -267,6 +267,21 @@ class AskTest(Base):
         self.assertIn("Newest", rows[1]["question"])
         self.assertNotIn("Alice", rows[1]["question"], "seen and not taken: not asked again")
 
+    def test_the_ways_to_type_an_answer(self):
+        for text, want in (("accept all", 3), ("a: accept all", 3), ("b: +1 +3", 2), ("b +2", 1), ("(b) 2", 1),
+                           ("1, 3", 2), ("pick 2", 1), ("accept all but 2", 0)):
+            with self.subTest(text):
+                self.setUp()
+                self.answer(self.ask()[0]["id"], text)
+                self.assertEqual(len(self.ids(self.poll())), want)
+
+    def test_pick_without_numbers_asks_again(self):
+        self.answer(self.ask()[0]["id"], "b")
+        rows = self.ask()
+        self.assertEqual(len(rows), 2, "the human wants some of them, so the call comes back for the numbers")
+        self.answer(rows[1]["id"], "+2")
+        self.assertEqual(self.ids(self.poll()), ["texts m2"])
+
     def test_keep_and_free_text_change_nothing_and_are_not_reasked(self):
         for text in ("c", "maybe the 2 newest ones", "1-3", "-1"):
             with self.subTest(text):

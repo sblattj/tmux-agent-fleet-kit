@@ -868,7 +868,7 @@ is accepted per conversation, and its `cmd` is not run while none is. The two ar
   `new-senders` with its downside, then accepted conversations gone from the list (`-N`; an empty list offers none).
   Options accept all (the shown rows only), pick (`+N`/`-N`/`N`), keep as is. The rows are frozen when the call opens.
   Only an answer by the human or the DECIDE desk counts (the check of `fleet watch repos`). It settles every difference
-  of that moment, shown or not, also when it holds no row numbers and so changes nothing. An overtaken call or another
+  of that moment, shown or not, also when it is free text and so changes nothing. A bare pick, an overtaken call or another
   sender's answer writes nothing and settles nothing.
 - Upgrade: with neither `accepted.json` nor `sources-log.jsonl` there, configured sources without `list_cmd` start out
   accepted (logged `how: upgrade`). A later one is a suggestion.
