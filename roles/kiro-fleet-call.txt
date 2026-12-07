@@ -1,2 +1,2 @@
 
-On Kiro, use the fleet MCP tool fleet_call for every fleet operation named above. Load fleet_call once, then reuse it with operation set to the tool name and arguments set to its inputs. For example, operation=peer_inbox takes no arguments.
+On Kiro, use the fleet MCP tool fleet_call for every fleet operation named above. Load fleet_call once with the resource ID tool::fleet::fleet_call, then reuse it with operation set to the tool name and arguments set to its inputs. For example, operation=peer_inbox takes no arguments.

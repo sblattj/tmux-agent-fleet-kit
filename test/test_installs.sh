@@ -474,7 +474,7 @@ check "kiro: cli.json disables the trust-all confirmation, keeps other keys" jq 
 check "kiro: the install prints the trust-all note" bash -c "printf '%s' \"\$1\" | grep -q 'chat.disableTrustAllConfirmation=true'" _ "$out"
 check "kiro: the shared mesh leaves fleet_call to opt-in roles" jq -e --arg m "$ROOT/lib/fleet_mesh.py" '.mcpServers.fleet == {"command":"python3","args":[$m,"serve"]}' "$kh/settings/mcp.json"
 check "kiro: the unrestricted worker has its own fleet_call server" jq -e --arg m "$ROOT/lib/fleet_mesh.py" '.mcpServers.fleet == {"command":"python3","args":[$m,"serve","--kiro"]}' "$kh/agents/fleet-worker.json"
-check "kiro: the fleet-worker prompt explains how to reuse fleet_call" jq -e '.prompt | contains("Load fleet_call once")' "$kh/agents/fleet-worker.json"
+check "kiro: the fleet-worker prompt explains how to reuse fleet_call" jq -e '.prompt | contains("Load fleet_call once with the resource ID tool::fleet::fleet_call")' "$kh/agents/fleet-worker.json"
 check "kiro: existing mcp server preserved" jq -e '.mcpServers.other.url == "http://127.0.0.1:1/mcp"' "$kh/settings/mcp.json"
 check "kiro: steering AGENTS.fleet.md says it extends the home rules" grep -q 'extend your home instructions' "$kh/steering/AGENTS.fleet.md"
 eq "kiro: steering has no unreplaced placeholders" "$(count '{{' "$kh/steering/AGENTS.fleet.md")" 0
