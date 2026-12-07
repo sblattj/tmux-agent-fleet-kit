@@ -20,7 +20,7 @@ unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_NOW
 W=$T/work SRVPID= HOSTPID=
 SK=$(mktemp -d /tmp/wakeidle.XXXXXX)  # short: AF_UNIX paths stop at 104 bytes
 mkdir -p "$FLEET_STATE/inbox" "$T/claude/sessions" "$T/claude/projects/slug" "$T/codex/sessions/2026/01/01" "$T/kiro/sessions" "$W"
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
   [ -z "$SRVPID" ] || kill "$SRVPID" 2>/dev/null
