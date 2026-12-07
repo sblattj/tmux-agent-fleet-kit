@@ -150,7 +150,7 @@ heredoc body with a lone quote|cat <<EOF\nit's\nEOF\nfleet stop x|deny
 quoted heredoc body with a lone quote|cat <<'EOF'\nit's\nEOF\nfleet stop x|deny
 <<- heredoc with a tab-indented terminator|cat <<-EOF\n\tit's\n\tEOF\nfleet stop x|deny
 substitution in an unquoted heredoc body|cat <<EOF\n$(fleet stop x)\nEOF|deny
-heredoc body line is still checked (as before #132)|cat <<'EOF'\nfleet stop x\nEOF|deny
+quoted heredoc body is literal input to cat (#432)|cat <<'EOF'\nfleet stop x\nEOF|allow
 GUARD2
 
 # ---- issue #163: outbox approve and send reach a person, so every role but OUTBOX fences them in its role files too,

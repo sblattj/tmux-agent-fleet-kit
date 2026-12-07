@@ -29,13 +29,15 @@ import re
 import shlex
 import sys
 
+from fleet_guard_heredoc import literal_commands
+
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 # Claude's waiver check (k0s -> Nl in the 2.1.332 bundle) looks for rules matching these tools; Write,
 # NotebookEdit and MultiEdit are checked too because Claude maps file-edit rules onto the Edit tool.
 WAIVER_TOOLS = ("Bash", "Edit", "Read", "Write", "NotebookEdit", "MultiEdit")
 RULE = re.compile(r"^([A-Za-z0-9_]+)(?:\((.*)\))?$", re.S)
 SEPARATORS = ("||", "&&", ";", "|", "&", "\n", "(", ")", "{", "}")
-NAIVE_SPLIT = re.compile(r"\|\||&&|[;|&\n]|\$\(|`|\(|\)|\{|\}")
+UNREADABLE_BASH = "Bash(unrecognized shell syntax or executable input)"
 
 
 def guard_file(role):
@@ -87,12 +89,6 @@ def program_words(ws):
     return out
 
 
-def _naive(s):
-    """The pre-#132 split: every separator, backtick and $( splits, quoted or not. Used where the scanner cannot
-    be sure how the shell reads the text (an unterminated quote, a heredoc body), so the guard fails closed."""
-    return NAIVE_SPLIT.split(s)
-
-
 def _sub_end(s, i, closer):
     """The substitution body starting at s[i] and the index just past it: a backtick body ends at the next
     unescaped backtick, a $( body at its matching ) (single-quoted text inside it is skipped).
@@ -135,22 +131,9 @@ def _ansi_c_end(s, i):
     return None
 
 
-def _heredoc_word(s, i):
-    """After a << at s[i-2:i]: -> (delimiter, strip_tabs, end index), or None when no delimiter word follows."""
-    strip = s.startswith("-", i)
-    j = i + (1 if strip else 0)
-    while j < len(s) and s[j] in " \t":
-        j += 1
-    k = j
-    while k < len(s) and s[k] not in " \t\n;|&()<>":
-        k += 1
-    word = s[j:k].replace("'", "").replace('"', "").replace("\\", "")
-    return (word, strip, k) if word else None
-
-
 def _scan(s):
-    """-> list of simple-command strings, or None when a quote, $'...' string or substitution never closes."""
-    out, buf, i, dq, pending = [], [], 0, False, []
+    """Return simple commands, or None when shell syntax cannot be verified."""
+    out, buf, i, dq = [], [], 0, False
     while i < len(s):
         c = s[i]
         if c == "\\":
@@ -190,32 +173,16 @@ def _scan(s):
             k = s.find("\n", i)
             i = len(s) if k < 0 else k
             continue
-        if not dq and s.startswith("<<", i) and not s.startswith("<<<", i):
-            hd = _heredoc_word(s, i + 2)
-            if hd:
-                pending.append(hd[:2])
-                buf.append(s[i:hd[2]])
-                i = hd[2]
-                continue
+        if not dq and s.startswith("<<", i):
+            # The whole call did not match a literal data form, so we cannot establish
+            # where the input goes. This includes here-strings, pipes and trailing commands.
+            return None
         if not dq:
             sep = next((x for x in SEPARATORS if s.startswith(x, i)), None)
             if sep:
                 out.append("".join(buf))
                 buf = []
                 i += len(sep)
-                if sep == "\n" and pending:
-                    for delim, strip in pending:
-                        body = []
-                        while i < len(s):
-                            e = s.find("\n", i)
-                            e = len(s) if e < 0 else e
-                            line = s[i:e]
-                            i = e + 1
-                            if (line.lstrip("\t") if strip else line) == delim:
-                                break
-                            body.append(line)
-                        out.extend(_naive("\n".join(body)))
-                    pending = []
                 continue
         buf.append(c)
         i += 1
@@ -225,24 +192,44 @@ def _scan(s):
     return out
 
 
-def segments(command):
-    """Split a shell command into simple-command strings, reading quotes the way the shell does (issue #132).
-
-    Separators (; | & || && newline ( ) { }) split only outside quotes. Single-quoted and $'...' text is literal: a
-    backtick or $( inside it is not substitution. A backtick or $( outside single quotes (unquoted or inside double
-    quotes) is a command of its own: its body is split the same way. A # at the start of a word starts a comment.
-    Heredoc bodies, and any command with a quote or substitution that never closes, get the strict pre-#132 split,
-    so text the scanner cannot place is checked as commands (fail closed)."""
-    s = command or ""
-    out = _scan(s)
-    return _naive(s) if out is None else out
+def _inline_code(ws):
+    """Recognize explicit source text arguments to common shell and language runtimes."""
+    name, *args = ws
+    if name == "eval":
+        return bool(args)
+    if name in ("ssh", "xargs"):
+        # A compound argument can become a remote command or an argument to a child interpreter.
+        return any(re.search(r"[\s;&|<>$`()]", arg) for arg in args)
+    if name in ("sh", "bash", "zsh", "dash", "ksh", "fish"):
+        for arg in args:
+            if arg == "--" or not arg.startswith("-"):
+                break
+            if arg == "--command" or (not arg.startswith("--") and "c" in arg[1:]):
+                return True
+    if re.fullmatch(r"python(?:[23](?:\.\d+)?)?|pypy[23]?", name):
+        return any(arg.startswith("-c") for arg in args)
+    if name in ("perl", "ruby", "node", "bun", "php"):
+        return any(arg in ("-e", "-E", "--eval", "-r") or arg.startswith("--eval=") for arg in args)
+    return False
 
 
 def simple_commands(command):
-    for seg in segments(command):
-        ws = program_words(words(seg.strip()))
+    """Return normalized commands, or None if the scanner cannot establish the input is safe."""
+    source = command or ""
+    try:
+        segments = literal_commands(source) or _scan(source)
+    except RecursionError:
+        return None
+    if segments is None:
+        return None
+    commands = []
+    for segment in segments:
+        ws = program_words(words(segment.strip()))
         if ws:
-            yield " ".join(ws)
+            if _inline_code(ws):
+                return None
+            commands.append(" ".join(ws))
+    return commands
 
 
 def prefix_hit(cmd, prefix):
@@ -252,6 +239,7 @@ def prefix_hit(cmd, prefix):
 
 def decide(role, tool, command=None):
     """-> the matching deny rule, or None."""
+    commands = None
     for rule in load_rules(role):
         m = RULE.match(rule.strip())
         if not m or m.group(1) != tool:
@@ -260,8 +248,12 @@ def decide(role, tool, command=None):
         if content is None or content in ("", "*"):
             return rule
         if tool == "Bash":
+            if commands is None:
+                commands = simple_commands(command)
+                if commands is None:
+                    return UNREADABLE_BASH
             prefix = content[:-2] if content.endswith(":*") else content
-            if any(prefix_hit(c, prefix) for c in simple_commands(command)):
+            if any(prefix_hit(c, prefix) for c in commands):
                 return rule
     return None
 
@@ -275,9 +267,10 @@ def hook(role):
     command = (call.get("tool_input") or {}).get("command") if tool == "Bash" else None
     rule = decide(role, tool, command)
     if rule:
+        reason = (rule if rule == UNREADABLE_BASH else f"{rule} in roles/{role}.guard.json")
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": "fleet role %s denies this (%s in roles/%s.guard.json)" % (role, rule, role)}}))
+            "permissionDecisionReason": f"fleet role {role} denies this ({reason})"}}))
     return 0
 
 

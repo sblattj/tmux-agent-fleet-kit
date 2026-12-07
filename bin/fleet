@@ -18,7 +18,7 @@
 #                                                       FLEET_STATUS_LABEL overrides the file
 #   fleet stop <name> [--keep-sides]                    kill that lane's pane; its running side runs are killed first
 #                                                       (or kept as status=orphan with --keep-sides)
-#   fleet send <to> <text>                              message a lane (reopens it if parked), sender is $FLEET_NAME
+#   fleet send <to> <text>|--file PATH|-                 message a lane (reopens it if parked); - reads stdin
 #   fleet account-dialog status|check NAME|answer NAME [--mode continue|fresh]|ensure|run
 #                                                       get Claude lanes past 'This session belongs to another account',
 #                                                       between the owner's own macsub accounts only (issue #374);
@@ -2207,9 +2207,7 @@ case $sub in
   mcp) exec python3 "$ROOT/lib/fleet_mcp_direct.py" "$@" ;;  # fleet mcp ls|check|path|resolve (issue #87), read-only
   app) exec python3 "$ROOT/lib/fleet_app.py" "$@" ;;
   ui) exec python3 "$ROOT/lib/fleet_ui.py" "$@" ;;  # fleet ui [open|build|serve|url]: the fleet UI (#124) and its hub: one port, one token
-  send)
-    [ $# -ge 2 ] || usage
-    exec python3 "$ROOT/lib/fleet_mesh.py" send "${FLEET_NAME:-${FLEET_ROUTE:-ROUTE}}" "$1" "${*:2}" ;;
+  send) exec python3 "$ROOT/lib/fleet_send_cli.py" "$@" ;;
   goal-rearm) role_guard goal-rearm; { [ $# -eq 1 ] || { [ $# -eq 3 ] && [ "$2" = --turns ]; }; } || die "usage: fleet goal-rearm <name> [--turns N]"
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_mesh.py" goal-rearm "$1" --now "${@:2}" ;;  # issue #259
   account-dialog) # issue #374: status|answer|ensure|run. Keys into a lane's pane: the human, ROUTE or AUTH

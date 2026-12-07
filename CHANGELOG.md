@@ -4,6 +4,8 @@
 
 ### Added
 
+- `fleet send NAME --file PATH` and `fleet send NAME -` read a UTF-8 message from a file or stdin and preserve trailing newlines (#432).
+
 - Set the CLI for desks and lanes in `roles.toml` with `[cli] desks`. Workers inherit it unless `[cli] worker` is set. Set CLI-wide defaults in `[model]` and `[effort]`. New Codex workers default to `gpt-6.2-sol` at medium effort. Launch flags take precedence, `fleet roles show` and `get` report where defaults come from, and a resume keeps the lane’s CLI, effort and any model selected by a flag or file. Claude kit models still follow cost mode. Desk bring-up checks unsupported OUTBOX and resume CLI combinations before starting desks. (#418)
 - `fleet table` saves calls or work with a reason and context until a time, a named account reset, an answered call, a completed lane goal, or a closed GitHub issue (#416). The watcher brings each item back once, including overdue entries after restart. `fleet table ls --json` shows the wait state, and `resume` and `drop` handle items early.
 
@@ -13,6 +15,7 @@
 ### Fixed
 
 - A deferred pane wake no longer recreates removed fleet state (#434). The sender prepares the wake directory before starting the child, and the child writes only into directories that still exist. The decisions parity test uses independent fixtures for the two answer paths.
+- Claude's role guard accepts standalone literal heredocs sent to `cat`, `tee` or `fleet send NAME -`, and quoted `cat` substitutions in `fleet send`. It refuses heredocs with interpreter input, shell expansion, pipelines, trailing commands or unrecognized syntax (#432).
 
 - Codex tmux launch proves a prompt or resume session from its pane's own process instead of a shared workspace's latest rollout (#428). If Fleet cannot prove the ID it reports it as pending.
 
