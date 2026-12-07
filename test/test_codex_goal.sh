@@ -33,6 +33,38 @@ verdict() {
   else printf 'FAIL %s\n' "$label"; fails=$((fails + 1)); fi
 }
 
+verdict 'Codex classifies wide and narrow composer screens and refuses occupied input' \
+  env PYTHONPATH="$HERE/../lib" python3 - <<'PY_SCREEN'
+from unittest.mock import patch
+
+import fleet_codex_goal as goal
+
+placeholder = "› \x1b[2mAsk Codex to do anything\x1b[0m"
+wide_footer = "\n\n  GPT-6.2-Sol default · /test/work · lane\n  ? for shortcuts    1 warning"
+narrow_footer = ("\n\n  GPT-6.2-Sol default · /test/path/that/needs/to/wrap/onto/another/row/"
+                 "\n  work · lane\n  ← for agents         Goal stalled (/goal resume) · 1 warning · f2 to view")
+cases = [
+    ("wide idle", placeholder + wide_footer, 2, 0, "empty", "empty"),
+    ("narrow idle without a hint", placeholder + "\n\n  GPT-6.2-Sol default", 2, 0, "empty", "empty"),
+    ("narrow stalled", placeholder + narrow_footer, 2, 0, "empty", "empty"),
+    ("narrow running", "  Working (esc to interrupt)\n\n" + placeholder + narrow_footer,
+     2, 2, "other", "busy"),
+    ("narrow typed exact placeholder", "› Ask Codex to do anything" + narrow_footer, 2, 0, "other", "busy"),
+]
+failed = False
+for label, screen, x, y, want_screen, want_report in cases:
+    with patch.object(goal.mesh, "_read_screen", return_value=(screen, x, y, False)):
+        result = goal._screen("%test")[0]
+        try:
+            reported = goal._reported_ui("%test", lambda: True, 0)
+        except RuntimeError:
+            reported = "undrawn"
+    ok = (result, reported) == (want_screen, want_report)
+    failed |= not ok
+    print(f"{'PASS' if ok else 'FAIL'} {label}: composer={result}, startup={reported}")
+raise SystemExit(failed)
+PY_SCREEN
+
 check_active() {
   local lane=$1 condition=$2 sid
   sid=$(jq -er --arg n "$lane" '.[$n].session_id' "$FLEET_STATE/roster.json") || return 1

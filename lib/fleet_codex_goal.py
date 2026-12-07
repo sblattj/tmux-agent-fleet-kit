@@ -30,9 +30,9 @@ def _screen(pane):
         return "workspace trust", lines, x, y
     if not 0 <= y < len(lines):
         return "unknown", lines, x, y
-    footer = lines[y + 1:]
-    if (x == 2 and lines[y] == PLACEHOLDER and any("? for shortcuts" in line for line in footer)
-            and not mesh._solid(cells[y][2:])
+    # The shortcuts hint can disappear at narrow widths. The dim placeholder
+    # at the prompt cursor identifies the empty composer independently of the footer.
+    if (x == 2 and lines[y] == PLACEHOLDER and not mesh._solid(cells[y][2:])
             and not any("esc to interrupt" in line or "Pursuing goal" in line for line in lines[max(0, y - 2):])):
         return "empty", lines, x, y
     return "other", lines, x, y
@@ -251,11 +251,13 @@ def _reported_ui(pane, owned, wait):
     def drawn():
         if not owned():
             raise RuntimeError("Codex UI did not start in a live pane")
-        state, lines, _, _ = _screen(pane)
+        state, lines, _, y = _screen(pane)
         if state in ("update menu", "workspace trust"):
             raise RuntimeError("Codex shows its %s" % state)
         if state == "empty":
             return "empty"
+        if 0 <= y < len(lines) and lines[y].startswith("› "):
+            return "busy"
         if any(line.startswith("  >_ OpenAI Codex") or "? for shortcuts" in line for line in lines):
             return "busy"
         return None
