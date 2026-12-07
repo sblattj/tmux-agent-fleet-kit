@@ -24,7 +24,8 @@ Like an adapter that runs the real CLI below it, it starts a child (sleep) in it
 session/set_config_option answers configOptions with the currentValue, like opencode (issue #293). It errors on
 configId "bad" or on STUB_ACP_REJECT=configId=value; STUB_ACP_STICKY=configId answers OK but keeps the old value.
 session/load answers a thread_active_writer error (as codex does for a while after a headed TUI on the thread quits)
-while $STUB_ACP_STORE/<sid>.busy-until holds an epoch in the future, and counts each refusal in busyRefusals (#298).
+for the first N loads, N from $STUB_ACP_STORE/<sid>.busy-loads, and counts each refusal in busyRefusals (#298). A count,
+not a time: the busy state ends on the Nth refusal, however late the first load comes (#410).
 """
 import json
 import os
@@ -220,9 +221,9 @@ def handle(m):
         if s is None:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "no such session"}})
             return
-        busy = os.path.join(STORE, p.get("sessionId", "") + ".busy-until")  # issue #298: like codex after a TUI quits
-        if os.path.exists(busy) and time.time() < float(open(busy).read().strip() or 0):
-            s.setdefault("busyRefusals", 0)
+        busy = os.path.join(STORE, p.get("sessionId", "") + ".busy-loads")  # issue #298: like codex after a TUI quits
+        s.setdefault("busyRefusals", 0)
+        if os.path.exists(busy) and s["busyRefusals"] < int(open(busy).read().strip() or 0):
             s["busyRefusals"] += 1
             save(p["sessionId"], s)
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "thread_active_writer: another writer"}})

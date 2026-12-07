@@ -165,13 +165,14 @@ out=$(STUB_ACP_NEW_MODE=agent-full-access "$FLEET" launch --no-proof --cli codex
 t "launch codex ACP lane C1" bash -c '[ "$2" = 0 ] && printf "%s" "$1" | grep -q "^OK C1 .*transport=acp"' _ "$out" "$rc" || printf '%s\n' "$out" >&2
 CSID=$(sid_of C1)
 t "C1: the host turn remembered N-1" agent_said C1 "OK remembered"
-echo $(( $(date +%s) + 4 )) > "$STUB_ACP_STORE/$CSID.busy-until"   # like codex for a while after a TUI quits
+echo 1 > "$STUB_ACP_STORE/$CSID.busy-loads"   # like codex for a while after a TUI quits: refuse the first load, whenever it comes (#410)
 printf 'recall\nremember C-2\nexit\n' > "$T/cin.txt"
 out=$(STUB_TUI_INPUT=$T/cin.txt "$FLEET" acp handoff C1 --stop --here --no-proof 2>&1); rc=$?
 t "codex handoff --here: done, the host reopened" bash -c '[ "$2" = 0 ] && [ "$(jq -r .state "$3")" = done ]' _ "$out" "$rc" "$A/C1.handoff.json" || printf '%s\n' "$out" >&2
 t "  the codex TUI got resume --no-daemon SID" bash -c 'tail -1 "$1" | jq -e --arg s "$2" "(index(\"resume\") as \$i | .[\$i+1:\$i+3]) == [\"--no-daemon\", \$s]"' _ "$STUB_ACP_STORE/tui.argv" "$CSID"
 t "  codex keeps --dangerously-bypass-approvals-and-sandbox" argv_has --dangerously-bypass-approvals-and-sandbox
-t "  the reopen met thread_active_writer and retried through it" bash -c '[ "$(jq -r ".busyRefusals // 0" "$1")" -ge 1 ]' _ "$STUB_ACP_STORE/$CSID.json"
+t "  the reopen met thread_active_writer" jq -e '.busyRefusals == 1' "$STUB_ACP_STORE/$CSID.json"
+t "  and the same host retried through it" bash -c 'grep -q "session/load $3: the session has another writer, retrying" "$2" && jq -e ".loads == 1" "$1"' _ "$STUB_ACP_STORE/$CSID.json" "$A/C1.host.log" "$CSID"
 t "  ACP turn -> codex TUI: N-1" grep -qx 'NONCE N-1' "$STUB_ACP_STORE/tui.out"
 "$FLEET" acp C1 prompt recall >/dev/null 2>&1
 t "  codex TUI turn -> ACP: C-2" agent_said C1 "NONCE C-2"
