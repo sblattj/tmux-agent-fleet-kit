@@ -3907,7 +3907,9 @@ def schema_error(value, schema, path="arguments"):
             if len(names) == 1:
                 return "%s.%s is required" % (path, required[0])
             return "%s: %s and %s are required" % (path, ", ".join(names[:-1]), names[-1])
-        children = ((key, value[key], child) for key, child in schema.get("properties", {}).items() if key in value)
+        # Existing callers use null for omitted optional properties. Required properties still run their type checks.
+        children = ((key, value[key], child) for key, child in schema.get("properties", {}).items()
+                    if key in value and (value[key] is not None or key in required))
     elif kind == "array" and "items" in schema:
         children = ((idx, item, schema["items"]) for idx, item in enumerate(value))
     else:

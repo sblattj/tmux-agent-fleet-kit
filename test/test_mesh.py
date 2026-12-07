@@ -956,6 +956,46 @@ class TestRetiredNameStillInRoster(MeshBase):
 
 
 class TestStdio(MeshBase):
+    def test_direct_calls_accept_null_optional_arguments(self):
+        for name, arguments in [
+            ("peer_inbox", {"name": None, "all": None}),
+            ("side_list", {"parent": None, "all": None}),
+        ]:
+            with self.subTest(name=name):
+                response = mesh.call_tool(name, arguments)
+                self.assertFalse(response["isError"], response)
+                self.assertEqual(response, mesh.call_tool(name, {}))
+
+    def test_kiro_wrapper_accepts_null_at_each_optional_property_level(self):
+        self.enlist("alpha")
+        for arguments in [
+            {"operation": "peer_inbox", "describe": None, "arguments": None},
+            {"operation": "peer_inbox", "arguments": {"name": None, "all": None}},
+            {"operation": "decision_open", "arguments": {
+                "question": "Which option?",
+                "subject": {"ref": "example/project#1", "headSha": "abc1234", "state": None},
+            }},
+        ]:
+            with self.subTest(arguments=arguments):
+                response = mesh.handle({"id": 1, "method": "tools/call", "params": {
+                    "name": "fleet_call", "arguments": arguments,
+                }}, kiro=True)["result"]
+                self.assertFalse(response["isError"], response)
+
+    def test_required_null_properties_are_refused(self):
+        for name, arguments, path in [
+            ("peer_send", {"to": "cx", "text": None}, "arguments.text"),
+            ("decision_open", {"question": "Which option?", "subject": {"ref": None}}, "arguments.subject.ref"),
+        ]:
+            with self.subTest(name=name):
+                direct = mesh.call_tool(name, arguments)
+                self.assertTrue(direct["isError"], direct)
+                self.assertIn(path, direct["content"][0]["text"])
+                wrapped = mesh.handle({"id": 1, "method": "tools/call", "params": {
+                    "name": "fleet_call", "arguments": {"operation": name, "arguments": arguments},
+                }}, kiro=True)["result"]
+                self.assertEqual(wrapped, direct)
+
     def test_kiro_wrapper_checks_the_same_arguments_as_direct_calls(self):
         self.enlist("alpha")
         for operation, args, problem in [
