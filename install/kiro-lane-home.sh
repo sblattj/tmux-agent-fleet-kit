@@ -5,7 +5,7 @@
 # scope. User scope in the shared ~/.kiro would make the human's own kiro allow-all too, so every ACP kiro lane gets
 # its own home (login lives outside KIRO_HOME, so it carries over). Written on every launch and reopen:
 #   settings/permissions.yaml  policies: [allow-all]          (the danger setting; outside writes and shell, no asks)
-#   settings/mcp.json          SOURCE_HOME's servers + fleet  (fleet = python3 <repo>/lib/fleet_mesh.py serve)
+#   settings/mcp.json          SOURCE_HOME's servers + fleet  (fleet = python3 <repo>/lib/fleet_mesh.py serve --kiro)
 #   settings/cli.json          SOURCE_HOME's settings + chat.defaultAgent fleet-ROLE, chat.disableTrustAllConfirmation
 #   agents/fleet-<role>.json   from roles/<role>.kiro.json, as install/kiro.sh writes them (deny rules included)
 #   steering/AGENTS.fleet.md   the fleet rules (rules scope global; lanes scope puts them in the agent prompts)
@@ -34,7 +34,7 @@ mkdir -p "$LH/settings" "$LH/agents" "$LH/steering"
     fi
   done
   fc_jq_edit "$LH/settings/mcp.json" "fleet MCP" --arg m "$FC_REPO/lib/fleet_mesh.py" \
-    '.mcpServers.fleet = {command:"python3",args:[$m,"serve"]}'
+    '.mcpServers.fleet = {command:"python3",args:[$m,"serve","--kiro"]}'
   fc_jq_edit "$LH/settings/cli.json" "lane cli.json" --arg a "fleet-$ROLE" \
     '."chat.defaultAgent" = $a | ."chat.disableTrustAllConfirmation" = true'
 

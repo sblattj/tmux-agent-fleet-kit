@@ -395,7 +395,7 @@ env_add() { # KEY=VALUE source : append to ENVK/ENVV (a later KEY replaces an ea
   case $kv in *=*) ;; *) die "$src: want KEY=VALUE: $kv" ;; esac
   k=${kv%%=*} v=${kv#*=}
   valid_env_name "$k" || die "$src: not an env var name: $k"
-  case " FLEET_NAME FLEET_ROLE FLEET_STATE FLEET_TMUX_SESSION FLEET_MESH $SKIPVAR " in
+  case " FLEET_NAME FLEET_ROLE FLEET_STATE FLEET_TMUX_SESSION FLEET_GOAL_FILE FLEET_MESH $SKIPVAR " in
     *" $k "*) die "$src: $k is set by fleet launch itself" ;;
   esac
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do
@@ -405,7 +405,7 @@ env_add() { # KEY=VALUE source : append to ENVK/ENVV (a later KEY replaces an ea
 }
 
 goal_path_of() { # condition text -> the goal JSON path fleet-goal condition names, or nothing
-  printf '%s' "$1" | sed -n 's|^/goal Work the living goal file \(/[^ ]*\.json\)\. Read it.*|\1|p' | head -1
+  printf '%s' "$1" | sed -nE 's|^/goal (--max [0-9]+ )?Work the living goal file (/.*\.json)\. Read it.*|\2|p' | head -1
 }
 
 desk_off() { # desk -> 0 when `fleet desks off` turned it off (issue #268, $FLEET_STATE/desks-off.json)
@@ -503,7 +503,7 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
       if [ "$cli" = opencode ]; then acp_opencode; fi
       if jq -e 'has("mode")' <<< "$acfg" >/dev/null; then req='["mode"]'; fi ;;
   esac
-  if [ "$resume" = 0 ]; then prompt=$text; elif [ -n "$rpin" ]; then prompt=$(cat "$rpin"); fi
+  if [ "$resume" = 0 ]; then prompt=$text; else prompt=$resume_text; fi
   extra="$extra FLEET_TRANSPORT=acp"
   acpcfg=$(jq -n --argjson argv "$argv" --arg cwd "$dir" --argjson mcp "$mcp" --argjson cfg "$acfg" --arg mode "$amode" \
     --arg sid "$([ "$resume" = 1 ] && printf '%s' "$sid")" --arg prompt "$prompt" --arg cli "$cli" --arg name "$name" \
@@ -606,7 +606,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
     --argjson pid "$hpid" --argjson wpid "$wpid" --arg at "$at" --arg rs "$resume" --arg msrc "$modelsrc" --arg gfile "$gpath" \
     --arg kept "$kept" --arg blocked "$blocked" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $gfile=="" then {} else {goalFile:$gfile} end)')"
+    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
   if [ -n "$itemsjson" ]; then
     roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
     python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2
@@ -808,14 +808,28 @@ cmd_launch() {
   # issue #147: a goal-mode worker's goal file (from the condition fleet-goal writes): its costTag and, under cost
   # mode, its complexity. A relaunch is a resume or a fresh start from the lane's own handoff (fleet reopen,
   # fleet restore, fleet desks up); it and a desk launch are not explicit launches for the spend guard.
-  local gpath= relaunch=0 mgoal=
-  if [ "$mode" = goal ] && [ "$role" = worker ]; then gpath=$(goal_path_of "$text"); fi
+  local gpath= relaunch=0 mgoal= goal_note= resume_text=
+  if [ "$mode" = goal ]; then gpath=$(goal_path_of "$text"); fi
   if [ "$mode" = resume ] || { [ "$mode" = prompt ] && [ "$arg" = "$STATE/handoff/$name.md" ]; } \
      || { [ "$mode" = goal ] && [ "$arg" = "$STATE/handoff/$name.goal.txt" ]; }; then relaunch=1; fi  # goal: fleet reopen --fresh --with-goal (issue #374)
-  # the model lookup's goal: this launch's, else (a worker's relaunch) the goalFile its goal launch left in the roster,
-  # so a reopen under cost mode keeps the complexity's model instead of falling to the no-goal sonnet
-  mgoal=$gpath
-  if [ -z "$mgoal" ] && [ "$relaunch" = 1 ] && [ "$role" = worker ]; then mgoal=$(roster_get "$name" goalFile); fi
+  # On resume or a fresh handoff, the roster owns the path. A new prompt never borrows a previous lane's goal.
+  if [ -z "$gpath" ] && [ "$relaunch" = 1 ]; then
+    gpath=$(roster_get "$name" goalFile)
+    # Older Kiro launches saved the rewritten condition but failed to extract its goal path.
+    local previous_prompt=$STATE/launch/$name.txt
+    if [ -z "$gpath" ] && [ -r "$previous_prompt" ] && [ "$(roster_get "$name" mode)" = goal ]; then
+      gpath=$(goal_path_of "$(cat "$previous_prompt")")
+    fi
+  fi
+  [ "$role" != worker ] || mgoal=$gpath
+  if [ -n "$gpath" ] && [ "$mode" != goal ]; then
+    goal_note="FLEET_GOAL_FILE names $gpath. Read that living goal file before taking another action."
+    if [ "$resume" = 0 ]; then text="$goal_note"$'\n\n'"$text"; fi
+  fi
+  if [ "$resume" = 1 ]; then
+    resume_text=$goal_note
+    if [ -n "$rpin" ]; then resume_text="${goal_note:+$goal_note$'\n\n'}$(cat "$rpin")"; fi
+  fi
   # issue #152: one lane per independent item. A new worker launch (goal or prompt, not a relaunch) whose goal statement
   # or prompt names 2+ issue/PR refs is refused without --bundle-reason (or the goal JSON's bundleReason), dry runs too.
   local items= itemsjson=
@@ -1106,6 +1120,8 @@ cmd_launch() {
     worker_block "$mode" "$text" "$keep"
     [ -z "$blocked" ] || deny="$deny,$blocked"
   fi
+  local resume_arg=
+  [ -z "$resume_text" ] || resume_arg=" $(printf '%q' "$resume_text")"
   local agyset= agylog= agytype=
   if [ "$cli" = agy ]; then
     agyset=$ldir/$name.agy-settings.json agylog=$STATE/log/$name.agy.log
@@ -1130,7 +1146,7 @@ cmd_launch() {
           local q_rp; q_rp=$(printf '%q' "$ldir/$name.resume.txt")
           pre="rp=\$(cat $q_rp 2>/dev/null); rm -f $q_rp"
           cmd="$cmd \${rp:+-- \"\$rp\"}"
-        fi
+        elif [ -n "$resume_arg" ]; then cmd="$cmd --$resume_arg"; fi
       else
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny$rflags --session-id $sid --$first"
       fi ;;
@@ -1145,21 +1161,26 @@ cmd_launch() {
           cmd="$cmd --enable goals -c disable_paste_burst=true"
         fi
       fi
-      if [ "$resume" = 1 ]; then cmd="$cmd resume $sid"
+      if [ "$resume" = 1 ]; then cmd="$cmd resume $sid$resume_arg"
       elif [ "$mode" != goal ] || [ "$transport" != tmux ]; then cmd="$cmd$first"; fi ;;
     opencode)
       cmd="$q_bin --port $port$rflags"
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
-      if [ "$resume" = 1 ]; then cmd="$cmd -s $sid $q_dir"; else cmd="$cmd --prompt \"\$(cat $q_txt)\" $q_dir"; fi ;;
+      if [ "$resume" = 1 ]; then
+        [ -z "$resume_arg" ] || cmd="$cmd --prompt$resume_arg"
+        cmd="$cmd -s $sid $q_dir"
+      else cmd="$cmd --prompt \"\$(cat $q_txt)\" $q_dir"; fi ;;
     kiro)
       cmd="$q_bin chat --agent-engine v3 --trust-all-tools --trust-workspace$rflags"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
-      if [ "$resume" = 1 ]; then cmd="$cmd --resume-id $sid"; else cmd="$cmd$first"; fi ;;
+      if [ "$resume" = 1 ]; then cmd="$cmd --resume-id $sid$resume_arg"; else cmd="$cmd$first"; fi ;;
     agy)
       # per-lane --settings (never saved): trust the dir, no prompts, role deny rules; --log-file names the conversation
       cmd="$q_bin --dangerously-skip-permissions --settings $(printf '%q' "$agyset") --log-file $(printf '%q' "$agylog")$rflags"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
-      if [ "$resume" = 1 ]; then cmd="$cmd --conversation $sid"
+      if [ "$resume" = 1 ]; then
+        cmd="$cmd --conversation $sid"
+        [ -z "$resume_arg" ] || cmd="$cmd -i$resume_arg"
       elif [ -z "$agytype" ]; then cmd="$cmd -i \"\$(cat $q_txt)\""; fi ;;
   esac
   if [ "$cli" = opencode ] && [ -n "$mcpnames" ]; then # issue #87: opencode merges OPENCODE_CONFIG_CONTENT over its config
@@ -1195,6 +1216,10 @@ agy_type() {
 agy_type &"
     fi
   fi
+
+  # The wrapper runs for tmux and ACP. Strip the caller's path even when the lane has no goal.
+  strip="$strip FLEET_GOAL_FILE"
+  [ -z "$gpath" ] || extra="$extra FLEET_GOAL_FILE=$(printf '%q' "$gpath")"
 
   local acpcfg=
   [ "$transport" != acp ] || acp_config
@@ -1298,7 +1323,7 @@ EOF
     printf '## script %s\n%s\n' "$sh" "$body"
     [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" "$acpcfg"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
-    [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$(cat "$rpin")"
+    [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$resume_text"
     if [ "$cli" = agy ] && [ "$transport" != acp ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir"; fi
     printf '## tmux %s\n' "$tmcmd"
     return 0
@@ -1308,7 +1333,7 @@ EOF
   need tmux
   mkdir -p "$ldir" "$STATE/log"
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
-  [ -z "$rpin" ] || cp "$rpin" "$ldir/$name.resume.txt" || die "could not write $ldir/$name.resume.txt"
+  [ -z "$rpin" ] || printf '%s\n' "$resume_text" > "$ldir/$name.resume.txt" || die "could not write $ldir/$name.resume.txt"
   [ "$cli" != agy ] || agy_settings "$rdir/$role.agy.json" "$dir" > "$agyset" || die "could not write $agyset"
   printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
 
@@ -1349,7 +1374,7 @@ EOF
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
     --arg msrc "$modelsrc" --arg gfile "$gpath" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + (if $gfile=="" then {} else {goalFile:$gfile} end)')"
+    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
   if [ -n "$itemsjson" ]; then # issue #152: the items and bundle reason in the roster and the routing log
     roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
     python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2

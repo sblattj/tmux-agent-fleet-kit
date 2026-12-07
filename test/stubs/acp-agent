@@ -18,7 +18,7 @@ Prompt texts it understands (anything else answers "ECHO: <text>"):
 kiro mode (issue #294): STUB_ACP_SID_PREFIX=sess_ makes v3-shaped session ids; _kiro/workflow/new and invoke run a
 fake goal workflow that notifies run_start, writes kiro's steer marker lines to
 $KIRO_HOME/sessions/stub/<sid>/messages.jsonl, and notifies run_complete after $STUB_WF_SECS (default 1) seconds.
-session/new records env (KIRO_HOME, and whether KIRO_API_KEY is set) in the session store.
+session/new records env (KIRO_HOME, FLEET_GOAL_FILE, and whether KIRO_API_KEY is set) in the session store.
 Like an adapter that runs the real CLI below it, it starts a child (sleep) in its own process group and writes
 "<own pid> <child pid>" to $STUB_ACP_STORE/pids.<own pid>, so a test can prove stop leaves no agent processes.
 session/set_config_option answers configOptions with the currentValue, like opencode (issue #293). It errors on
@@ -212,7 +212,8 @@ def handle(m):
         sid = os.environ.get("STUB_ACP_SID_PREFIX", "") + str(uuid.uuid4())  # a uuid, as claude resume requires
         save(sid, {"history": [], "config": {}, "cwd": p.get("cwd"), "mcp": p.get("mcpServers"),
                    "metas": [["new", p.get("_meta")]],
-                   "env": {"KIRO_HOME": os.environ.get("KIRO_HOME"), "KIRO_API_KEY_set": "KIRO_API_KEY" in os.environ}})
+                   "env": {"KIRO_HOME": os.environ.get("KIRO_HOME"), "KIRO_API_KEY_set": "KIRO_API_KEY" in os.environ,
+                           "FLEET_GOAL_FILE": os.environ.get("FLEET_GOAL_FILE")}})
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid,
                                                       "modes": {"currentModeId": os.environ.get("STUB_ACP_NEW_MODE") or "default", "availableModes": [
                                                           {"id": "default", "name": "Default"}, {"id": "yolo", "name": "Yolo"}]}}})

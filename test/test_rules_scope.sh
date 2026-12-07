@@ -131,7 +131,8 @@ check "to global: codex fleet-worker profile is the plain role file again" cmp -
 check "to global: opencode instructions list the rules again" jq -e --arg f "$fmd" '.instructions == ["/elsewhere/mine.md", $f]' "$oj"
 check "to global: opencode fleet-worker prompt is roles/worker.md" jq -e --arg p "{file:$ROOT/roles/worker.md}" '.agent["fleet-worker"].prompt == $p' "$oj"
 check "to global: the lanes dir is gone" test ! -e "$lanes"
-check "to global: kiro fleet-worker prompt is roles/worker.md alone" jq -e --rawfile p "$ROOT/roles/worker.md" '.prompt == $p' "$h/.kiro/agents/fleet-worker.json"
+check "to global: Kiro keeps the role and tool instructions and drops the inline rules" jq -e --rawfile p "$ROOT/roles/worker.md" --arg c "$CANARY" \
+  '.prompt | startswith($p) and contains("Load fleet_call once") and (contains($c) | not)' "$h/.kiro/agents/fleet-worker.json"
 check "to global: rules.env records global" grep -qx 'FLEET_RULES_SCOPE=global' "$h/.config/fleet/rules.env"
 
 before=$(cat "$md")
@@ -162,7 +163,8 @@ cp "$tmp/md.keep" "$md"
 # ======================================================= uninstall takes the rules out of the role prompts too
 rules "$h" uninstall >/dev/null 2>&1; eq "uninstall exits 0" "$?" 0
 check "uninstall: codex fleet-worker profile is the plain role file" cmp -s "$ROOT/roles/worker.codex.toml" "$h/.codex/fleet-worker.config.toml"
-check "uninstall: kiro fleet-worker prompt is roles/worker.md alone" jq -e --rawfile p "$ROOT/roles/worker.md" '.prompt == $p' "$h/.kiro/agents/fleet-worker.json"
+check "uninstall: Kiro keeps the role and tool instructions and drops the inline rules" jq -e --rawfile p "$ROOT/roles/worker.md" --arg c "$CANARY" \
+  '.prompt | startswith($p) and contains("Load fleet_call once") and (contains($c) | not)' "$h/.kiro/agents/fleet-worker.json"
 check "uninstall: opencode fleet-worker prompt is roles/worker.md" jq -e --arg p "{file:$ROOT/roles/worker.md}" '.agent["fleet-worker"].prompt == $p' "$oj"
 check "uninstall: the lanes dir is gone" test ! -e "$lanes"
 check "uninstall: rules.env is gone" test ! -e "$h/.config/fleet/rules.env"

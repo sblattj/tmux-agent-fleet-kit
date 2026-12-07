@@ -956,6 +956,31 @@ class TestRetiredNameStillInRoster(MeshBase):
 
 
 class TestStdio(MeshBase):
+    def test_kiro_dispatches_multiple_operations_through_one_tool(self):
+        self.enlist("alpha")
+        reqs = [
+            ("tools/list", {}),
+            ("tools/call", {"name": "fleet_call", "arguments": {"operation": "peer_list"}}),
+            ("tools/call", {"name": "fleet_call", "arguments": {
+                "operation": "peer_send", "arguments": {"to": "cx", "text": "via kiro"},
+            }}),
+            ("tools/call", {"name": "fleet_call", "arguments": {"operation": "peer_send", "describe": True}}),
+            ("tools/call", {"name": "fleet_call", "arguments": {"operation": "fleet_call"}}),
+        ]
+        rows = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
+                       for i, (method, params) in enumerate(reqs))
+        run = subprocess.run([sys.executable, MESH, "serve", "--kiro"], input=rows, text=True,
+                             capture_output=True, check=True, timeout=15)
+        listed, roster, send, describe, bad = [json.loads(line)["result"] for line in run.stdout.splitlines()]
+        tool = next(t for t in listed["tools"] if t["name"] == "fleet_call")
+        self.assertEqual(set(tool["inputSchema"]["properties"]["operation"]["enum"]), set(mesh.TOOL_MAP))
+        self.assertIn("alpha", roster["content"][0]["text"])
+        self.assertFalse(send["isError"])
+        self.assertEqual(calls(self.codex),
+                         [["queue", "--thread", "thr-1", "--message", "[fleet message from alpha] via kiro"]])
+        self.assertEqual(json.loads(describe["content"][0]["text"])["inputSchema"], mesh.TOOL_MAP["peer_send"][2])
+        self.assertTrue(bad["isError"])
+
     def test_full_session(self):
         self.enlist("alpha")
         env = dict(os.environ)

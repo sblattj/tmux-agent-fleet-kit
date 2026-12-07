@@ -634,6 +634,9 @@ fc_install_kiro_roles() {
     jq -e . "$f" >/dev/null 2>&1 || fc_die "$f is not valid JSON"
     [ -f "$FC_ROLES_DIR/$role.md" ] || fc_die "missing $FC_ROLES_DIR/$role.md (prompt text for kiro agent fleet-$role)"
     fc_lane_prompt "$FC_ROLES_DIR/$role.md"; p=$FC_TMP  # issue #94: + the rules in lanes scope
+    if [ "$role" != probe ]; then
+      printf '\nOn Kiro, use the fleet MCP tool fleet_call for every fleet operation named above. Load fleet_call once, then reuse it with operation set to the tool name and arguments set to its inputs. For example, operation=peer_inbox takes no arguments.\n' >> "$p"
+    fi
     fc_jq_edit "$dir/fleet-$role.json" "kiro agent fleet-$role" --arg n "fleet-$role" \
       --rawfile p "$p" --slurpfile a "$f" \
       --arg m "$FC_REPO/lib/fleet_mesh.py" --arg q "$FC_REPO/lib/fleet_probe.py" \

@@ -472,7 +472,8 @@ out=$(inst "$h" kiro.sh --prefix "$h/.local" 2>&1); rc=$?
 eq "kiro.sh first run exits 0" "$rc" 0
 check "kiro: cli.json disables the trust-all confirmation, keeps other keys" jq -e '."chat.disableTrustAllConfirmation" == true and ."chat.defaultModel" == "keep-me"' "$kh/settings/cli.json"
 check "kiro: the install prints the trust-all note" bash -c "printf '%s' \"\$1\" | grep -q 'chat.disableTrustAllConfirmation=true'" _ "$out"
-check "kiro: mcp.json fleet server is python3 <repo>/lib/fleet_mesh.py serve" jq -e --arg m "$ROOT/lib/fleet_mesh.py" '.mcpServers.fleet == {"command":"python3","args":[$m,"serve"]}' "$kh/settings/mcp.json"
+check "kiro: mcp.json enables fleet_call" jq -e --arg m "$ROOT/lib/fleet_mesh.py" '.mcpServers.fleet == {"command":"python3","args":[$m,"serve","--kiro"]}' "$kh/settings/mcp.json"
+check "kiro: the fleet-worker prompt explains how to reuse fleet_call" jq -e '.prompt | contains("Load fleet_call once")' "$kh/agents/fleet-worker.json"
 check "kiro: existing mcp server preserved" jq -e '.mcpServers.other.url == "http://127.0.0.1:1/mcp"' "$kh/settings/mcp.json"
 check "kiro: steering AGENTS.fleet.md says it extends the home rules" grep -q 'extend your home instructions' "$kh/steering/AGENTS.fleet.md"
 eq "kiro: steering has no unreplaced placeholders" "$(count '{{' "$kh/steering/AGENTS.fleet.md")" 0
@@ -481,7 +482,7 @@ check "kiro: no old fleet-rules.md steering file" test ! -e "$kh/steering/fleet-
 for r in route decide watch auth worker; do
   af=$kh/agents/fleet-$r.json
   check "kiro: agent fleet-$r valid JSON named fleet-$r" jq -e --arg n "fleet-$r" '.name == $n and .tools == ["*"] and .includeMcpJson == true' "$af"
-  check "kiro: agent fleet-$r prompt is the inline text of roles/$r.md" jq -e --rawfile p "$ROOT/roles/$r.md" '.prompt == $p and (.prompt | startswith("file:") | not)' "$af"
+  check "kiro: fleet-$r keeps the inline role text and adds fleet_call instructions" jq -e --rawfile p "$ROOT/roles/$r.md" '.prompt | startswith($p) and (ltrimstr($p) | contains("Load fleet_call once"))' "$af"
 done
 for r in worker decide watch auth; do
   for v in launch park stop reopen; do
@@ -541,7 +542,7 @@ printf '{"name":"x","description":"gamma","tools":["*"],"permissions":{"rules":[
 printf 'Gamma "role" text\nline two\n' > "$fx/gamma.md"
 FLEET_ROLES_DIR="$fx" inst "$h" kiro.sh --prefix "$h/.local" >/dev/null 2>&1; rc=$?
 eq "kiro roles (fixture dir) exits 0" "$rc" 0
-check "kiro roles: fixture prompt is the exact inline md text, name overwritten" jq -e --rawfile p "$fx/gamma.md" '.name == "fleet-gamma" and .prompt == $p' "$h/.kiro/agents/fleet-gamma.json"
+check "kiro roles: fixture prompt keeps the inline md text and adds fleet_call instructions" jq -e --rawfile p "$fx/gamma.md" '.name == "fleet-gamma" and (.prompt | startswith($p) and (ltrimstr($p) | contains("Load fleet_call once")))' "$h/.kiro/agents/fleet-gamma.json"
 rm -f "$fx/gamma.md"; h=$(newhome kiro-roles-nomd)
 out=$(FLEET_ROLES_DIR="$fx" inst "$h" kiro.sh --prefix "$h/.local" 2>&1); rc=$?
 eq "kiro roles: a role json without its .md fails" "$rc" 1

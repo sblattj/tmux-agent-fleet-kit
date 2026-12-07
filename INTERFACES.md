@@ -29,6 +29,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_HUMAN | `the human` | who answers DECIDE calls |
 | FLEET_DECIDE / FLEET_ROUTE | `DECIDE` / `ROUTE` | desk lane names; a send to the retired `DECISIONS` / `ORCHESTRATOR` goes to `DECIDE` / `ROUTE` when the roster has the new desk and no lane under the old name |
 | FLEET_NAME | set by the launcher inside each window | the lane's own name (fleet_mesh.py reads it as the sender) |
+| FLEET_GOAL_FILE | set by the launcher for a lane with a goal file | absolute path from `fleet-goal condition` on launch and the roster on reopen or resume. The path appears in the lane's first prompt. The launcher clears any inherited value. |
 | FLEET_CLAUDE_BIN / FLEET_CODEX_BIN / FLEET_OPENCODE_BIN | `claude` / `codex` / `opencode` on PATH | binaries (tests point them at stubs). Resolution (`lib/fleet_cli_bin.sh`, all five CLIs): the variable (a name or a path), then PATH, then, for a bare name only, `~/.<cli>/bin/<name>` and `~/.local/bin/<name>`. Park refuses a live lane whose binary does not resolve (exit 1, nothing changed) and records the resolved absolute path in `resume` (issue #125) |
 | FLEET_KIRO_BIN | `kiro-cli` | Kiro binary (tests point it at a stub) |
 | KIRO_HOME | `~/.kiro` | Kiro's global dir (sessions, leases, agents, settings, steering); passed to kiro lanes when set; read by install/kiro.sh and bin/fleet-lifecycle |
@@ -199,7 +200,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
 - claude: `export CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1`;
   `claude --dangerously-skip-permissions -n <name> --model <m> --disallowed-tools=AskUserQuestion --session-id <uuid> -- "$(cat <txt>)"`
   (a worker lane: `--disallowed-tools=AskUserQuestion,Workflow,ScheduleWakeup,ReportFindings`, minus any tool in the goal JSON's `keepTools` or `--keep-tools`; roster fields `keepTools` and `blockedTools`)
-  (resume: `--resume <id>` and no prompt). Proof: pid by `pgrep -f -- "-n <name> .*<uuid>"`; env from
+  (resume: `--resume <id>` and a first prompt if there is a goal file or an explicit resume prompt). Proof: pid by `pgrep -f -- "-n <name> .*<uuid>"`; env from
   `/proc/<pid>/environ` (Linux) or `ps eww -o command= -p <pid>` (macOS) must contain the skip var and lack
   CLAUDE_CODE_CHILD_SESSION; goal mode waits <= 90 s for `Goal set:` in `~/.claude/projects/*/<uuid>.jsonl`.
 - codex: `codex --dangerously-bypass-approvals-and-sandbox [-m <m>] [-C <dir>] "$(cat <txt>)"` (resume: `codex resume <id>`
@@ -221,7 +222,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   naming both lanes, and is not kept in the roster. Goal proof (goal mode): that session's
   `.metadata.goal.state == "active"` or its title starts with `▶`, wait <= 90 s.
 - kiro: `kiro-cli chat --agent-engine v3 --trust-all-tools --trust-workspace [--agent fleet-<role>] [--model <m>] "$(cat <txt>)"`
-  (resume: `... --resume-id sess_<uuid>`, no prompt). Goal mode: the first prompt's leading `/goal ` becomes
+  (resume: `... --resume-id sess_<uuid>`, followed by the goal file prompt if a goal file exists). Goal mode: the first prompt's leading `/goal ` becomes
   `/goal --max $FLEET_KIRO_GOAL_MAX ` (default 20; the `/goal ` prefix check runs on the original text, the length check on the rewritten text). Session id: poll (<= 60 s)
   `$KIRO_HOME/session-leases/<sid>.lease` (JSON with `pid`) for a pid that is a descendant of the pane pid (pane shell ->
   kiro-cli -> bun -> node, not the direct child); goal workflow child sessions (session.json `rootConversationId` set,
@@ -231,7 +232,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   `install/kiro.sh`, then `fleet stop <name>` and relaunch). PROVEN on kiro-cli 3.5.0.
 - agy: `agy --dangerously-skip-permissions --settings $FLEET_STATE/launch/<name>.agy-settings.json --log-file
   $FLEET_STATE/log/<name>.agy.log [--agent fleet-<role>] [--model <m>] -i "$(cat <txt>)"` (resume: `... --conversation <uuid>`,
-  no prompt; a non-uuid resume id is refused). The settings file is generated per launch: `toolPermission` always-proceed,
+  with `-i` for the goal file prompt if a goal file exists; a non-uuid resume id is refused). The settings file is generated per launch: `toolPermission` always-proceed,
   `trustedWorkspaces` [dir], merged with `roles/<role>.agy.json` (role keys win). The log is truncated before each start.
   Goal mode passes no `-i` (agy sends an `-i` prompt as plain text, never as a slash command: PROVEN); a background
   helper in the window waits <= 120 s for the idle footer `? for shortcuts`, types the `/goal ...` line with

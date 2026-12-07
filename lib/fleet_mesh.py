@@ -3864,6 +3864,19 @@ TOOLS = [
                              "all": {"type": "boolean"}}), t_side_list),
 ]
 TOOL_MAP = {t[0]: t for t in TOOLS}
+KIRO_TOOL = {
+    "name": "fleet_call",
+    "description": (
+        "Run any fleet operation through this single tool. Reuse fleet_call for each operation. "
+        "Set describe=true to get an operation's exact argument schema. Operations: "
+        + "; ".join("%s(%s)" % (name, ", ".join(schema["properties"])) for name, _, schema, _ in TOOLS)
+    ),
+    "inputSchema": _schema({
+        "operation": {"type": "string", "enum": list(TOOL_MAP)},
+        "arguments": {"type": "object"},
+        "describe": {"type": "boolean"},
+    }, ["operation"]),
+}
 
 
 _MCP_CALL = [False]  # True while an MCP tools/call runs: its result goes back to the calling agent
@@ -3884,9 +3897,21 @@ def call_tool(name, args):
         return {"content": [{"type": "text", "text": "error: %s" % e}], "isError": True}
 
 
+def call_kiro_tool(args):
+    operation = args.get("operation") if isinstance(args, dict) else None
+    if not isinstance(operation, str) or operation not in TOOL_MAP:
+        return {"content": [{"type": "text", "text": "Choose a listed fleet operation."}], "isError": True}
+    if args.get("describe") is True:
+        _, description, schema, _ = TOOL_MAP[operation]
+        return {"content": [{"type": "text", "text": json.dumps({
+            "description": description, "inputSchema": schema,
+        })}], "isError": False}
+    return call_tool(operation, args.get("arguments"))
+
+
 # ---------------------------------------------------------------- JSON-RPC
 
-def handle(msg):
+def handle(msg, kiro=False):
     """Return a response dict, or None for notifications."""
     if not isinstance(msg, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
@@ -3902,8 +3927,14 @@ def handle(msg):
         result = {}
     elif method == "tools/list":
         result = {"tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS]}
+        if kiro:
+            result["tools"].append(KIRO_TOOL)
     elif method == "tools/call":
-        result = call_tool(params.get("name"), params.get("arguments"))
+        name, args = params.get("name"), params.get("arguments")
+        if kiro and name == KIRO_TOOL["name"]:
+            result = call_kiro_tool(args)
+        else:
+            result = call_tool(name, args)
     elif is_note:
         return None
     else:
@@ -3990,7 +4021,7 @@ def try_reexec(pending):
     sys.stdout.flush()
     sys.stderr.flush()
     try:
-        os.execv(sys.executable, [sys.executable, MESH_FILE, "serve"])
+        os.execv(sys.executable, [sys.executable, MESH_FILE, "serve", *sys.argv[2:]])
     except OSError as e:
         return "exec failed: %s" % e
 
@@ -4115,7 +4146,7 @@ def _keep_watcher():
         log("watcher check failed: %s" % e)
 
 
-def serve():
+def serve(kiro=False):
     global LOADED_HASH
     LOADED_HASH = code_hash()
     carry = base64.b64decode(os.environ.pop("FLEET_MESH_CARRY", "") or b"")
@@ -4140,7 +4171,7 @@ def serve():
             resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
         else:
             try:
-                resp = handle(msg)
+                resp = handle(msg, kiro=kiro)
             except Exception as e:
                 log("internal error: %s" % e)
                 resp = {"jsonrpc": "2.0", "id": msg.get("id") if isinstance(msg, dict) else None,
@@ -4239,7 +4270,7 @@ def decision_cli(args):
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     if cmd == "serve":
-        serve()
+        serve(kiro="--kiro" in argv[2:])
         return 0
     if cmd == "send" and len(argv) >= 5:
         print(deliver(argv[2], argv[3], " ".join(argv[4:])))
