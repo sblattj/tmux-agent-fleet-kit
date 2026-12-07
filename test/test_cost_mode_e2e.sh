@@ -139,7 +139,7 @@ eq "(A) legacy desk DECIDE: modelSource cost-mode" cost-mode "$(rget DECIDE mode
 eq "(A) legacy desk DECIDE: it resumed its session" "$SAD" "$(argresume DECIDE)"
 
 # desks up --resume: the desk back to a legacy row, its pane gone
-killlane DECIDE; rset DECIDE '{"model":"opus","status":"live"}'; rdel DECIDE modelSource
+killlane DECIDE; rset DECIDE '{"model":"opus","status":"live"}'; rdel DECIDE modelSource; rdel DECIDE effortSource
 OUT=$("$FLEET" desks up --resume --only DECIDE --no-proof --dir "$W" 2>&1); RC=$?; waitcalls DECIDE 2
 eq "(A) desks up --resume, legacy desk opus, mode on: exits 0" 0 "$RC"; [ "$RC" = 0 ] || printf '    %s\n' "$OUT"
 eq "(A) desks up --resume, legacy desk opus, mode on: claude got --model sonnet" sonnet "$(argmodel DECIDE)"
@@ -149,7 +149,7 @@ mode_off
 reopen LW4; waitcalls LW4 1
 eq "(A) mode off, legacy worker opus: claude got --model opus" opus "$(argmodel LW4)"
 eq "(A) mode off, legacy worker opus: roster model opus" opus "$(rget LW4 model)"
-killlane DECIDE; rset DECIDE '{"model":"opus","status":"live"}'; rdel DECIDE modelSource
+killlane DECIDE; rset DECIDE '{"model":"opus","status":"live"}'; rdel DECIDE modelSource; rdel DECIDE effortSource
 OUT=$("$FLEET" desks up --resume --only DECIDE --no-proof --dir "$W" 2>&1); RC=$?; waitcalls DECIDE 3
 eq "(A) mode off, desks up --resume, legacy desk opus: claude got --model opus" opus "$(argmodel DECIDE)"
 eq "(A) mode off, legacy desk: roster model opus" opus "$(rget DECIDE model)"

@@ -99,10 +99,10 @@ chmod +x "$T/shim/python3"
 PATH="$T/shim:$PATH" real claude W4 prompt "$T/prompt.txt"
 t "lookup fails: the opus fallback" eq "$(row W4 model)" opus
 t "lookup fails: the opus fallback counts as kit" eq "$(row W4 modelSource)" kit
-# a relaunch (resume, as fleet reopen and desks up do) passes the row's model as --model: the row's source is kept
+# An ordinary resume uses the stored launch model and retains its original source.
 SID=$(row R1 session_id)
 killpane R1
-real claude --model sonnet --role route R1 resume "$SID"
+real claude --role route R1 resume "$SID"
 t "resume with the row's model: launch succeeded" eq "$RC" 0
 t "resume with the row's model: modelSource cost-mode is kept" eq "$(row R1 modelSource)" cost-mode
 killpane R1
@@ -156,11 +156,12 @@ real claude G9 resume "$SID"
 t "that resume: modelSource cost-mode" eq "$(row G9 modelSource)" cost-mode
 t "that resume: goalFile kept" eq "$(row G9 goalFile)" "$G9PATH"
 dry claude W1 resume "$(row W1 session_id)"
-t "mode on, resume of a worker with no goalFile: sonnet (control)" has "$OUT" '--model sonnet'
+t "mode on, resume of a worker with no goalFile: retains opus" has "$OUT" '--model opus'
 t "mode on, a resume prints no complexity note" hasnt "$ERR" 'note: goal has no complexity'
 printf '[model]\nworker = \n' > "$FILE"; export FLEET_ROLES_FILE=$FILE
 dry claude --model haiku W8 prompt "$T/prompt.txt"
-t "explicit --model with a broken roles.toml: no roles warning (no lookup, as in v0.38.0)" hasnt "$ERR" 'roles.toml'
+t "a broken roles.toml is reported when looking up effort" has "$ERR" 'roles.toml'
+t "explicit --model wins even with a broken roles.toml" has "$OUT" '--model haiku'
 export FLEET_ROLES_FILE=$NOFILE
 export FLEET_COST_MODE=off
 dry claude G3 goal "$T/cond-g3.json.txt"

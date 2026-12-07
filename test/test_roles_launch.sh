@@ -69,7 +69,7 @@ dry claude --role route R1 prompt "$T/prompt.txt"
 t "file: a role with no line gets opus (kit)" has "$OUT" '--model opus'
 t "file: that role's notice says role route" has "$ERR" 'kit default for role route'
 dry codex C1 prompt "$T/prompt.txt"
-t "file: a codex launch gets no -m" hasnt "$OUT" ' -m '
+t "Claude role model does not replace the Codex worker kit model" has "$OUT" ' -m gpt-6.2-sol '
 t "file: a codex launch prints no notice" hasnt "$ERR" 'kit default'
 
 printf '[model]\nworker = \n' > "$FILE"
@@ -85,7 +85,7 @@ t "non-UTF-8 file: the launch still succeeds" test "$rc" = 0
 t "non-UTF-8 file: a claude lane gets --model opus" has "$OUT" '--model opus'
 t "non-UTF-8 file: the roles warning is on stderr" has "$ERR" "can't read"
 dry codex C1 prompt "$T/prompt.txt"
-t "non-UTF-8 file: a codex lane still gets no -m" hasnt "$OUT" ' -m '
+t "non-UTF-8 file: a Codex worker gets the kit model" has "$OUT" ' -m gpt-6.2-sol '
 # the same with a valid file: a python3 shim makes only `fleet_roles.py get model` fail (exit 3), then print nothing (exit 0)
 printf '[model]\nworker = "sonnet"\n' > "$FILE"
 REALPY=$(command -v python3)

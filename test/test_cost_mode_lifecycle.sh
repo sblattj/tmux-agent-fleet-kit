@@ -239,7 +239,7 @@ out=$(up_dry --resume --only AUTH)
 t "(2) desks up --resume, legacy row haiku: resume line keeps --model haiku" bash -c 'printf "%s\n" "$1" | grep -q "^would run: .*--model haiku .* AUTH resume "' _ "$out"
 rset AUTH '{"model":"opus"}'
 
-# real launches through bin/fleet with the stub claude: mode on -> sonnet, flag -> kept, mode off -> opus
+# First reopen resolves legacy settings. A later reopen preserves the recorded model.
 SR=$(uid 83); mkt "$SR" "$(asst 100 1000 100)"
 addlane R1 claude worker "$SR" "" '{"status":"parked","mode":"goal","model":"opus","modelSource":"kit"}'
 SR2=$(uid 84); mkt "$SR2" "$(asst 100 1000 100)"
@@ -254,11 +254,11 @@ eq "(2) real reopen R1, cost mode on: claude got --model sonnet" sonnet "$(argmo
 rm -f "$T/argv/R2"; out=$(FLEET_NO_DESKS=1 "$LC" reopen R2 --no-proof 2>&1); rc=$?
 waitargv R2
 eq "(2) real reopen R2 (explicit --model lane), mode on: keeps opus" opus "$(argmodel R2)"
-tm kill-pane -t "$(rget R1 pane)" 2>/dev/null; rset R1 '{"status":"parked","modelSource":"kit"}'
+tm kill-pane -t "$(rget R1 pane)" 2>/dev/null; rset R1 '{"status":"parked"}'
 mode_off
 rm -f "$T/argv/R1"; out=$(FLEET_NO_DESKS=1 "$LC" reopen R1 --no-proof 2>&1); rc=$?
 waitargv R1
-eq "(2) real reopen R1, cost mode off again: claude got --model opus" opus "$(argmodel R1)"
+eq "(2) real reopen R1, cost mode off again: Claude kept sonnet" sonnet "$(argmodel R1)"
 
 # ============================================================ (3) fresh past the context threshold
 mode_on

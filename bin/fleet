@@ -43,8 +43,7 @@
 #   fleet desks restart DESK [--timeout S] [--no-proof] [--wait] [--dry-run]
 #                                                       restart one desk on its own session, detached, once it is idle;
 #                                                       a desk on itself, or ROUTE on any desk (bin/fleet-desks-restart)
-#   (desks up --model: the default comes from roles.toml [model], then opus)
-#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
+#   fleet desks up [--cli C] [--model M] [--effort E] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
 #                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
 #   fleet tick|park|reopen|cleanup|handoff|forget|restore ...   lifecycle, handled by bin/fleet-lifecycle
 #                                                       (fleet restore [--dry-run]: a fleet back after a mass death)
@@ -143,13 +142,11 @@
 #
 # launch opts:
 #   --cli claude|codex|opencode|kiro|agy  which CLI (agy = Antigravity CLI). Default: a resume keeps its roster row's CLI, a worker
-#                                 lane gets roles.toml [cli] worker (issue #316), anything else claude
+#                                 lane gets roles.toml [cli] worker, then [cli] desks, then claude
 #   --needs browser,monitor       the lane needs cdp-toolkit (browser) or the Monitor tool, which run on Claude Code only: no --cli
 #                                 means claude, and any other --cli is refused (repeatable)
-#   --model M                     model (claude default: roles.toml [model] for the role, then the cost-mode preset, then opus, also when
-#                                 that lookup fails; others: the CLI default). Under cost mode a goal-mode worker gets opus when its goal
-#                                 complexity is at least roles.toml cost_worker_top_model_min_complexity (4), else sonnet. The roster
-#                                 records modelSource: flag, file, cost-mode or kit (issue #147)
+#   --model M                     override the model from roles.toml, the cost-mode preset or the kit default
+#   --effort E                    override the reasoning effort for the selected CLI (see fleet roles show)
 #   --yes                         launch past the cost-mode spend guard (cost_cap reached today); a resume, a fresh reopen from the
 #                                 lane's handoff, a desk launch and a dry run are not guarded. Cost mode on also exports
 #                                 CLAUDE_CODE_DISABLE_ARTIFACT=1 in a claude lane (--env CLAUDE_CODE_DISABLE_ARTIFACT=0 wins)
@@ -521,8 +518,8 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
   for kv in ${cenv[@]+"${cenv[@]}"}; do envj=$(jq -c --arg k "${kv%%=*}" --arg v "${kv#*=}" '. + {($k): $v}' <<< "$envj"); done
   for kv in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$kv]}" --arg v "${ENVV[$kv]}" '. + {($k): $v}' <<< "$envj"); done  # --env wins
   jq -cn --arg s "$rdir/$role.claude.json" --arg p "$rprompt" --arg d "$ROOT" --arg n "$name" --arg deny "$deny" \
-    --argjson env "$envj" --arg role "$role" '{claudeCode:{options:({
-      extraArgs:({settings:$s, "append-system-prompt-file":$p, name:$n} + (if $role == "probe" then {} else {"plugin-dir":$d} end)),
+    --argjson env "$envj" --arg role "$role" --arg effort "$effort" '{claudeCode:{options:({
+      extraArgs:({settings:$s, "append-system-prompt-file":$p, name:$n} + (if $effort == "" then {} else {effort:$effort} end) + (if $role == "probe" then {} else {"plugin-dir":$d} end)),
       disallowedTools:($deny|split(",")|map(select(.!=""))), env:$env}
       + (if $role == "probe" then {tools:["Read","Grep","Glob","WebFetch"], strictMcpConfig:true} else {} end))}}'
 }
@@ -578,6 +575,9 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   if [ "$(rules_scope)" = lanes ] && [ -f "$FLEET_CONFIG_DIR/AGENTS.fleet.md" ]; then rules=$FLEET_CONFIG_DIR/AGENTS.fleet.md; fi
   ccfg=$(python3 "$ROOT/lib/fleet_acp_codex.py" config --role "$role" --name "$name" --state "$STATE" \
     --mesh "$ROOT/lib/fleet_mesh.py" ${rules:+--rules "$rules"}) || die "--transport acp --cli codex: no CODEX_CONFIG for role $role"
+  if [ -n "$effort" ]; then
+    ccfg=$(jq -c --arg effort "$effort" '.model_reasoning_effort = $effort' <<< "$ccfg")
+  fi
   acpcfg=$(jq -c --arg cc "$ccfg" --arg cp "$bin" '. + {env: ((.env // {}) + {CODEX_CONFIG: $cc, CODEX_PATH: $cp,
       INITIAL_AGENT_MODE: "agent-full-access"}), requireMode: "agent-full-access",
       requireModeWhy: "codex keeps no mode with the session: INITIAL_AGENT_MODE must be set on every start and reopen"}' <<< "$acpcfg")
@@ -598,10 +598,10 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   sid=$(jq -r '.sessionId // empty' "$adir/$name.status.json"); hpid=$(jq -r '.hostPid' "$adir/$name.status.json")
   local at rmode=${resumed_mode:-$mode}; at=$(now)
   roster_merge "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" \
-    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
+    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" --arg effort "$effort" --arg esrc "$effortsrc" \
     --argjson pid "$hpid" --argjson wpid "$wpid" --arg at "$at" --arg rs "$resume" --arg msrc "$modelsrc" --arg gfile "$gpath" \
     --arg kept "$kept" --arg blocked "$blocked" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
+    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
   if [ -n "$itemsjson" ]; then
     roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
     python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2
@@ -652,13 +652,14 @@ proof_acp() { # name: issue #299, the ACP twin of env_check and the claude/kiro 
 }
 
 cmd_launch() {
-  local cli= needs= model= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
-  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 bundlereason= bundleset=0 rpin= transport=
+  local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
+  local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 rpin= transport= reuse_settings=0
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
       --needs) [ $# -ge 2 ] || usage; needs=${needs:+$needs,}$2; shift 2 ;;  # issue #316
       --model) [ $# -ge 2 ] || usage; model=$2; modelflag=1; shift 2 ;;
+      --effort) [ $# -ge 2 ] && [ -n "$2" ] || die "--effort needs a level"; effort=$2; effortflag=1; shift 2 ;;
       --dir) [ $# -ge 2 ] || usage; dir=$2; shift 2 ;;
       --split-right-of) [ $# -ge 2 ] || usage; split=$2; splitdir=${splitdir:-right}; shift 2 ;;
       --split) [ $# -ge 2 ] || usage; splitdir=$2; shift 2 ;;
@@ -675,6 +676,7 @@ cmd_launch() {
       --dry-run) dry=1; shift ;;
       --no-proof) noproof=1; shift ;;
       --no-desks) nodesks=1; shift ;;
+      --reuse-settings) reuse_settings=1; shift ;;  # desks up replacing an existing desk session
       --resume-prompt) [ $# -ge 2 ] || usage; rpin=$2; shift 2 ;;  # issue #246
       --transport) [ $# -ge 2 ] || usage; transport=$2; shift 2 ;;  # issue #291
       --yes) yes=1; shift ;;
@@ -700,11 +702,11 @@ cmd_launch() {
     fi
   fi
   local name=$1 mode=$2 arg=${3:-}
+  [ "$reuse_settings" = 0 ] || [ "$mode" = desk ] || die "--reuse-settings is for desk replacements"
   printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]+$' || die "name must match [A-Za-z0-9._-]+: $name"
-  # issue #316: no --cli means a resume keeps its roster row's CLI (else claude, as before), --needs browser|monitor means claude (cdp-toolkit
-  # and the Monitor tool run on Claude Code only), a worker gets roles.toml [cli] worker, and any other role claude
-  local clirole=$role need1 clisrc=flag
-  [ -n "$clirole" ] || { if [ "$mode" = desk ]; then clirole=decide; else clirole=worker; fi; }
+  # A resume keeps its roster CLI. Browser and Monitor work requires Claude.
+  local clirole=${role:-worker} need1 clisrc=flag
+  [ "$mode" != desk ] || clirole=${role:-decide}
   for need1 in ${needs//,/ }; do
     case $need1 in browser|monitor) ;; *) die "unknown --needs $need1 (browser, monitor)" ;; esac
   done
@@ -712,11 +714,10 @@ cmd_launch() {
     clisrc=kit
     if [ "$mode" = resume ]; then cli=$(roster_get "$name" cli); clisrc=roster; cli=${cli:-claude}  # a session id never changes CLI
     elif [ -n "${needs//,/}" ]; then cli=claude
-    elif [ "$clirole" = worker ]; then
-      cli=$(python3 "$ROOT/lib/fleet_roles.py" get cli worker 2>/dev/null) || cli=
-      clisrc="roles.toml [cli] worker"
-      case $cli in claude|codex|opencode|kiro|agy) ;; *) cli=claude ;; esac
-    else cli=claude; fi
+    else
+      cli=$(python3 "$ROOT/lib/fleet_roles.py" get cli "$clirole" 2>/dev/null) || cli=
+      cli=${cli:-claude}
+    fi
   fi
   if [ -n "${needs//,/}" ] && [ "$cli" != claude ]; then
     case $clisrc in
@@ -805,7 +806,7 @@ cmd_launch() {
   # fleet restore, fleet desks up); it and a desk launch are not explicit launches for the spend guard.
   local gpath= relaunch=0 mgoal= goal_note= resume_text= resumed_mode= previous=
   if [ "$mode" = goal ]; then gpath=$(python3 "$ROOT/lib/fleet_items.py" condition-path <<< "$text"); fi
-  if [ "$mode" = resume ] || { [ "$mode" = prompt ] && [ "$arg" = "$STATE/handoff/$name.md" ]; } \
+  if [ "$reuse_settings" = 1 ] || [ "$mode" = resume ] || { [ "$mode" = prompt ] && [ "$arg" = "$STATE/handoff/$name.md" ]; } \
      || { [ "$mode" = goal ] && [ "$arg" = "$STATE/handoff/$name.goal.txt" ]; }; then relaunch=1; fi  # goal: fleet reopen --fresh --with-goal (issue #374)
   # A same-session resume or a fresh handoff can carry the previous goal. The lane name alone is insufficient.
   if [ "$relaunch" = 1 ]; then
@@ -847,12 +848,36 @@ cmd_launch() {
     items=$(sed -n 's/^FAIL //p' "$ierr" | head -1); rm -f "$ierr"
     [ "$irc" = 0 ] || die "${items:-bundle check failed (exit $irc)}"
   fi
-  # issue #143: --model beats roles.toml [model], which beats the cost-mode preset (#147), which beats the kit default
-  # (opus, claude only). The roster's modelSource says which: flag, file, cost-mode or kit (#147).
-  local mrow= msrc= mrc=0 modelsrc=kit
-  if [ "$modelflag" = 0 ]; then
+  # A recorded effortSource marks rows that pin both launch values, including an unset value. Legacy
+  # rows still use their old model fallback. Never apply settings from a row belonging to a different CLI.
+  local mrow= msrc= mrc=0 modelsrc=kit effortsrc=kit saved=0 erow=
+  if [ "$relaunch" = 1 ] && [ "$cli" = "$(roster_get "$name" cli)" ] && [ -n "$(roster_get "$name" effortSource)" ]; then
+    saved=1
+  fi
+  if [ "$effortflag" = 1 ]; then
+    effortsrc=flag
+  elif [ "$saved" = 1 ]; then
+    effort=$(roster_get "$name" effort)
+    effortsrc=$(roster_get "$name" effortSource)
+  else
+    local eqerr=/dev/stderr
+    [ "$modelflag" = 1 ] || eqerr=/dev/null  # the model lookup will report an invalid file
+    erow=$(python3 "$ROOT/lib/fleet_roles.py" get effort "$role" --cli "$cli" --source 2>"$eqerr") || die "could not resolve effort for $role ($cli)"
+    effort=${erow%%$'\t'*}
+    effortsrc=${erow#*$'\t'}
+  fi
+  if [ -n "$effort" ]; then
+    [[ "$effort" =~ ^[a-z][a-z0-9_-]*$ ]] || die "invalid effort level: $effort"
+    case $cli:$transport in
+      opencode:*) die "$cli does not support a launch effort setting" ;;
+      kiro:acp|agy:acp) die "$cli does not support a launch effort setting on ACP; use --transport tmux" ;;
+    esac
+  fi
+  if [ "$modelflag" = 0 ] && [ "$saved" = 1 ]; then
+    mrow="$(roster_get "$name" model)"$'\t'"$(roster_get "$name" modelSource)"
+  elif [ "$modelflag" = 0 ]; then
     mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" ${mgoal:+--goal "$mgoal"} --source) || mrc=$?
-  elif [ "$relaunch" = 1 ] || [ "$mode" = desk ]; then # only to name the source of a relayed --model (below), quietly
+  elif [ "$relaunch" = 1 ] && [ "$saved" = 0 ]; then # identify a relayed legacy model
     mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" ${mgoal:+--goal "$mgoal"} --source 2>/dev/null) || mrc=$?
   fi
   [ "$mrc" = 0 ] || mrow=
@@ -861,9 +886,9 @@ cmd_launch() {
     modelsrc=flag
     # fleet reopen, restore and desks up pass the row's (or roles.toml's) model as --model: a relaunch keeps the row's
     # source, and a relaunch or desk launch whose --model is what the lookup gives takes the lookup's source
-    if [ "$relaunch" = 1 ] && [ "$model" = "$(roster_get "$name" model)" ] && [ -n "$(roster_get "$name" modelSource)" ]; then
+    if [ "$relaunch" = 1 ] && [ "$saved" = 0 ] && [ "$model" = "$(roster_get "$name" model)" ] && [ -n "$(roster_get "$name" modelSource)" ]; then
       modelsrc=$(roster_get "$name" modelSource)
-    elif { [ "$relaunch" = 1 ] || [ "$mode" = desk ]; } && [ -n "$msrc" ] && [ "$model" = "${mrow%%$'\t'*}" ]; then
+    elif [ "$relaunch" = 1 ] && [ -n "$msrc" ] && [ "$model" = "${mrow%%$'\t'*}" ]; then
       modelsrc=$msrc
     fi
   else
@@ -1137,6 +1162,8 @@ cmd_launch() {
     # goal mode types /goal into the TUI: agy sends an -i first prompt as plain text, never as a slash command (PROVEN)
     [ "$mode" != goal ] || agytype=1
   fi
+  local eflag=
+  [ -z "$effort" ] || eflag=" --effort $(printf '%q' "$effort")"
   case $cli in
     claude)
       exports="export $SKIPVAR=1 FLEET_MESH=$(printf '%q' "$ROOT/lib/fleet_mesh.py")"  # role hooks: mirror SendMessage, add skill add-ons (#82)
@@ -1148,7 +1175,7 @@ cmd_launch() {
       # the mode is off goes without it. Mode off: not exported.
       if python3 "$ROOT/lib/fleet_cost_mode.py" is-on 2>/dev/null; then exports="$exports CLAUDE_CODE_DISABLE_ARTIFACT=1"; cenv+=(CLAUDE_CODE_DISABLE_ARTIFACT=1); fi
       if [ "$resume" = 1 ]; then
-        cmd="$q_bin --dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny$rflags --resume $sid"
+        cmd="$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --resume $sid"
         if [ -n "$rpin" ]; then
           # issue #246: the prompt is read and removed by this run of the script, so it is the resumed session's first
           # turn once; a later rerun of the script resumes plainly
@@ -1157,11 +1184,12 @@ cmd_launch() {
           cmd="$cmd \${rp:+-- \"\$rp\"}"
         elif [ -n "$resume_arg" ]; then cmd="$cmd --$resume_arg"; fi
       else
-        cmd="$q_bin --dangerously-skip-permissions -n $name --model $model --disallowed-tools=$deny$rflags --session-id $sid --$first"
+        cmd="$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --session-id $sid --$first"
       fi ;;
     codex)
       cmd="$q_bin --dangerously-bypass-approvals-and-sandbox$rflags"
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
+      [ -z "$effort" ] || cmd="$cmd -c $(printf '%q' "model_reasoning_effort=$effort")"
       cmd="$cmd -C $q_dir"
       # Keep the session writer in the pane process tree so its rollout can establish the session ID.
       if [ "$transport" = tmux ]; then
@@ -1182,11 +1210,13 @@ cmd_launch() {
     kiro)
       cmd="$q_bin chat --agent-engine v3 --trust-all-tools --trust-workspace$rflags"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
+      cmd="$cmd$eflag"
       if [ "$resume" = 1 ]; then cmd="$cmd --resume-id $sid$resume_arg"; else cmd="$cmd$first"; fi ;;
     agy)
       # per-lane --settings (never saved): trust the dir, no prompts, role deny rules; --log-file names the conversation
       cmd="$q_bin --dangerously-skip-permissions --settings $(printf '%q' "$agyset") --log-file $(printf '%q' "$agylog")$rflags"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
+      cmd="$cmd$eflag"
       if [ "$resume" = 1 ]; then
         cmd="$cmd --conversation $sid"
         [ -z "$resume_arg" ] || cmd="$cmd -i$resume_arg"
@@ -1378,10 +1408,10 @@ EOF
   # so a merge without a status left it parked over a live pane and every message then failed a reopen.
   local rmode=${resumed_mode:-$mode}
   roster_merge "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
-    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
+    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" --arg effort "$effort" --arg esrc "$effortsrc" \
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
     --arg msrc "$modelsrc" --arg gfile "$gpath" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
+    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
   if [ -n "$itemsjson" ]; then # issue #152: the items and bundle reason in the roster and the routing log
     roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
     python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2

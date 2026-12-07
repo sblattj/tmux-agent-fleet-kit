@@ -16,7 +16,7 @@ export FLEET_KIRO_BIN=$HERE/stubs/kiro FLEET_AGY_BIN=$HERE/stubs/agy
 export KIRO_HOME=$T/kiro CODEX_HOME=$T/codex FLEET_AGY_HOME=$T/agy
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
-export FLEET_CONFIG_DIR=$T/config
+export FLEET_CONFIG_DIR=$T/config XDG_CONFIG_HOME=$T/xdg
 export FLEET_CLAUDE_HOME=$T/claude-home
 export FLEET_STOP_WAIT=1
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$KIRO_HOME" "$CODEX_HOME" "$FLEET_AGY_HOME"
@@ -117,6 +117,117 @@ POUT=$("$FLEET" pr-loop start acme/widget#7 --as reviewer --dry-run 2>&1)
 echo "pr-loop dry (file kiro): $(printf '%s\n' "$POUT" | grep -E 'would run|note' | head -2 | tr '\n' ' ')"
 t "pr-loop under [cli] worker=kiro falls back to claude" has "$POUT" "launch --cli claude"
 t "pr-loop says why it fell back" has "$POUT" "which pr-loop does not run"
+
+# ---- Shared desk CLI and per-CLI defaults (issue #418).
+printf '[cli]\ndesks = "codex"\n' > "$FILE"
+dry D10 prompt "$T/prompt.txt"
+t "desk CLI alone: a worker runs codex" uses codex
+t "codex worker kit model reaches the command line" has "$OUT" "-m gpt-6.2-sol"
+t "codex worker kit effort reaches the command line" has "$OUT" "model_reasoning_effort=medium"
+DOUT=$("$FLEET" desks up --no-proof --dir "$T" --only ROUTE,DECIDE --dry-run 2>&1)
+t "desks up uses the configured CLI without a flag" has "$DOUT" "launch --cli codex"
+
+t "roles get names the inherited desk CLI" test "$("$FLEET" roles get cli worker --source --why)" = "$(printf 'codex\tfile\tinherits desks CLI')"
+t "roles get reports the Codex worker effort by default" test "$("$FLEET" roles get effort worker --source)" = "$(printf 'medium\tkit')"
+
+cat > "$FILE" <<'TOML'
+desks = ["ROUTE", "DECIDE"]
+[cli]
+desks = "codex"
+worker = "kiro"
+[model]
+claude = "test-claude"
+codex = "test-codex"
+kiro = "test-kiro"
+[effort]
+claude = "high"
+codex = "medium"
+kiro = "low"
+TOML
+shows_defaults() {
+  "$FLEET" roles show --json | jq -e '
+    .cli.desks.value == "codex" and .cli.worker.value == "kiro"
+    and .cliDefaults.kiro.worker.effort == {value:"low", source:"file", why:""}
+  '
+}
+t "roles show reports both CLI choices and effort provenance" shows_defaults
+dry D11 prompt "$T/prompt.txt" --cli opencode --effort medium
+t "a CLI without a launch effort setting refuses the flag" has "$ERR" "opencode does not support a launch effort setting"
+mkdir -p "$CODEX_HOME/rules"
+cp "$HERE/../roles/codex-outbox-deny.rules" "$CODEX_HOME/rules/fleet-outbox.rules"
+dry D12 desk "Run the desk." --role outbox
+t "the configured desk CLI preserves the Codex OUTBOX refusal" has "$ERR" "role outbox can't run on codex"
+
+# Record argv per lane so ROUTE and DECIDE cannot overwrite each other's evidence.
+CLI_TEST_ARGV=$T/argv
+mkdir -p "$CLI_TEST_ARGV"
+# Wrapper paths also carry the fixture paths into the private tmux server's existing environment.
+for cli in claude codex kiro; do
+  wrapper=$T/stub-$cli
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > %q/"${FLEET_NAME:?}"\nexec %q "$@"\n' "$CLI_TEST_ARGV" "$HERE/stubs/$cli" > "$wrapper"
+  chmod +x "$wrapper"
+done
+export FLEET_CLAUDE_BIN=$T/stub-claude FLEET_CODEX_BIN=$T/stub-codex FLEET_KIRO_BIN=$T/stub-kiro
+await_argv() {
+  local name=$1 i
+  for i in $(seq 1 100); do
+    [ -s "$CLI_TEST_ARGV/$name" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+arg_is() {
+  local name=$1 flag=$2 value=$3
+  await_argv "$name" && awk -v flag="$flag" -v value="$value" '
+    last == flag && $0 == value { found=1 } { last=$0 } END { exit !found }
+  ' "$CLI_TEST_ARGV/$name"
+}
+start() { local name=$1; shift; "$FLEET" launch --no-proof --dir "$T" "$@" "$name" prompt "$T/prompt.txt" >"$T/start.log" 2>&1 || { cat "$T/start.log"; return 1; }; }
+up() { "$FLEET" desks up --no-proof --dir "$T" "$@" >"$T/desk.log" 2>&1 || { cat "$T/desk.log"; return 1; }; }
+
+t "launch Kiro worker using file defaults" start FWK
+t "Kiro stub receives the file model" arg_is FWK --model test-kiro
+t "Kiro stub receives the file effort" arg_is FWK --effort low
+t "launch worker with all flags overriding the file" start FWC --cli claude --model flag-model --effort max
+t "Claude stub receives the flag model" arg_is FWC --model flag-model
+t "Claude stub receives the flag effort" arg_is FWC --effort max
+t "desks up launches configured Codex desks without a CLI flag" up
+t "Codex ROUTE stub receives the file model" arg_is ROUTE -m test-codex
+t "Codex DECIDE stub receives the file effort" arg_is DECIDE -c model_reasoning_effort=medium
+
+printf '[cli]\ndesks = "codex"\n' > "$FILE"
+t "launch a Codex worker with inherited CLI and kit defaults" start FKX
+t "Codex worker stub receives the kit model" arg_is FKX -m gpt-6.2-sol
+t "Codex worker stub receives the kit effort" arg_is FKX -c model_reasoning_effort=medium
+
+# Launch with file defaults, then change the file before reopening.
+# The Codex stub has no transcript, so give its roster rows synthetic session ids.
+sid=11111111-2222-4333-8444-555555555555
+printf '[cli]\ndesks = "codex"\n[model]\ncodex = "old-model"\n[effort]\ncodex = "low"\n' > "$FILE"
+t "launch inherited Codex worker using file defaults" start FCX
+t "Codex worker stub receives original file model" arg_is FCX -m old-model
+t "Codex worker stub receives original file effort" arg_is FCX -c model_reasoning_effort=low
+for name in FCX DECIDE; do
+  tmux -L "$FLEET_TMUX_SOCKET" kill-pane -t "$(jq -r --arg n "$name" '.[$n].pane' "$FLEET_STATE/roster.json")"
+  jq --arg n "$name" --arg sid "$sid" '.[$n].session_id = $sid | .[$n].status = "parked"' "$FLEET_STATE/roster.json" > "$T/roster.json"
+  mv "$T/roster.json" "$FLEET_STATE/roster.json"
+  rm -f "$CLI_TEST_ARGV/$name"
+done
+printf '[cli]\ndesks = "claude"\nworker = "kiro"\n[model]\ncodex = "new-model"\n[effort]\ncodex = "high"\n' > "$FILE"
+t "reopen Codex worker after editing settings" "$FLEET" reopen FCX --no-proof
+t "reopened Codex worker receives its original model" arg_is FCX -m old-model
+t "reopened Codex worker receives its original effort" arg_is FCX -c model_reasoning_effort=low
+t "reopened Codex worker resumes the roster session" arg_is FCX resume "$sid"
+t "restart Codex desk after editing settings" up --resume --only DECIDE --reopen DECIDE
+t "restarted Codex desk receives its original model" arg_is DECIDE -m test-codex
+t "restarted Codex desk receives its original effort" arg_is DECIDE -c model_reasoning_effort=medium
+t "restarted Codex desk resumes the roster session" arg_is DECIDE resume "$sid"
+t "launch a new Codex worker after editing settings" start FNX --cli codex
+t "new Codex stub receives the revised model" arg_is FNX -m new-model
+t "new Codex stub receives the revised effort" arg_is FNX -c model_reasoning_effort=high
+t "launch a desk with flags overriding the file" up --only LEARN --cli claude --model desk-model --effort low
+t "Claude desk stub receives the flag model" arg_is LEARN --model desk-model
+t "Claude desk stub receives the flag effort" arg_is LEARN --effort low
 
 [ "$FAILS" = 0 ] || { echo "$FAILS FAILED"; exit 1; }
 echo "ALL PASS"

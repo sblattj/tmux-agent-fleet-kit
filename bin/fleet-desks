@@ -2,7 +2,7 @@
 # fleet-desks: bring up the standing desks in three split windows (docs/design/four-desks.md section 5.1,
 # docs/design/auth-desk.md). Dispatched as `fleet desks`.
 #
-#   fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
+#   fleet desks up [--cli C] [--model M] [--effort E] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
 #   fleet desks status   one line per desk: live or down (its roster pane; parked when it was idle-parked: `parked
 #                        (roles.toml idle_park|cost mode idle_park|idle-parked): a message reopens it`),
 #                        and WATCH/LEARN/LISTEN `auto: on|off (...)`
@@ -67,12 +67,9 @@
 # --resume-prompt FILE (issue #246, used by fleet desks restart): with --resume and --reopen D, D's resume gets FILE as
 # its first prompt (fleet launch --resume-prompt), e.g. the standing Monitors that stopped with its old pane to re-arm.
 # roles.toml (issue #143, `fleet roles`; the file is $FLEET_ROLES_FILE, else $FLEET_CONFIG_DIR/roles.toml):
-#   model   with no --model flag and --cli claude, each desk this run launches fresh gets its own `--model` from
-#           [model] (role line, else default, else the kit's opus), so --dry-run shows each desk's model. --model beats
-#           the file for every desk. With no model line anywhere it prints ONE line first: `models: kit default opus for
-#           every desk (roles.toml: PATH)`. A resumed desk keeps its roster model only when that model came from
-#           --model (roster modelSource flag), or the row predates modelSource and its model differs from the mode-off
-#           lookup; otherwise fleet launch resolves it again (roles.toml, then the cost-mode preset; issue #147).
+#   cli     [cli] desks selects the CLI for new desks (claude by default); --cli overrides it.
+#   model, effort  New desks use [model] and [effort] for the chosen CLI. Claude also uses its per-role model.
+#                  --model and --effort override the defaults. A resumed desk keeps its recorded settings.
 #   desks   `desks = [...]` restricts the desks this run may start, the same set as --only ('<D> not in roles.toml
 #           desks: left down'); --only beats it. Missing desks leave their pair's window with the desks that are there
 #           (deskA with AUTH ROUTE DECIDE keeps its layout; deskB with WATCH alone gets its status pane, no tidy); the
@@ -183,11 +180,12 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/
 fi
 [ "${1:-}" = up ] || usage
 shift
-cli=claude model= dir= noproof=0 dry=0 hdir= resume=0 only= reopen= rprompt=
+cli= model= effort= dir= noproof=0 dry=0 hdir= resume=0 only= reopen= rprompt=
 while [ $# -gt 0 ]; do
   case $1 in
     --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
     --model) [ $# -ge 2 ] || usage; model=$2; shift 2 ;;
+    --effort) [ $# -ge 2 ] && [ -n "$2" ] || die "--effort needs a level"; effort=$2; shift 2 ;;
     --dir) [ $# -ge 2 ] || usage; dir=$2; shift 2 ;;
     --handoff) [ $# -ge 2 ] || usage; hdir=$2; shift 2 ;;
     --no-proof) noproof=1; shift ;;
@@ -247,12 +245,14 @@ if [ "$dry" = 0 ] && [ "$(desks_lock_holder)" != "${FLEET_DESKS_LOCK_HOLDER:-non
   trap 'desks_lock_drop $$' EXIT
 fi
 
+# Read roles.toml before choosing the desk CLI and its per-role defaults.
+rolesjson=$(python3 "$ROLES_PY" show --json ${cli:+--cli "$cli"}) || die "could not resolve desk defaults (check --cli or fleet roles check)"
+cli=${cli:-$(jq -r '.cli.desks.value' <<< "$rolesjson")}
 lopts=(--cli "$cli" --dir "$dir")
 [ -z "$model" ] || lopts+=(--model "$model")
+[ -z "$effort" ] || lopts+=(--effort "$effort")
 [ "$noproof" = 0 ] || lopts+=(--no-proof)
 
-# issue #143: one read of roles.toml (one warning when the file fails its check, then the kit defaults)
-rolesjson=$(python3 "$ROLES_PY" show --json) || rolesjson=
 role_val() { # role setting -> the resolved value, or nothing
   [ -n "$rolesjson" ] || return 0
   printf '%s' "$rolesjson" | jq -r --arg r "$1" --arg k "$2" '.roles[] | select(.role == $r) | .[$k].value // empty' 2>/dev/null || true
@@ -315,20 +315,21 @@ resumable() { # desk -> its roster session id when it can be resumed (claude: th
 }
 
 launch_desk() { # desk [extra fleet launch args...]
-  local d=$1 r b text hf sid dcli dmodel wk ws dm; shift
+  local d=$1 r b text hf sid dcli dmodel wk ws dm reuse= deff=; shift
   r=$(printf '%s' "$d" | tr A-Z a-z); b=brief_$d; text=${!b}
   if [ "$resume" = 1 ]; then
     sid=$(resumable "$d")
     if [ -n "$sid" ]; then
-      dcli=$(roster_get "$d" cli); dmodel=$(roster_get "$d" model)
-      # issue #147: only an explicit --model desk (modelSource flag) keeps its model, and a row from before modelSource
-      # only when its model differs from the mode-off lookup (a legacy opus desk would otherwise be pinned as flag
-      # under the cost mode); otherwise fleet launch resolves it again (roles.toml, the cost mode)
-      case $(roster_get "$d" modelSource) in
-        flag) ;;
-        '') if [ -n "$dmodel" ] && [ "$dmodel" = "$(FLEET_COST_MODE=off python3 "$BINDIR/../lib/fleet_roles.py" get model "$r" --cli "${dcli:-$cli}" 2>/dev/null || echo "<lookup failed>")" ]; then dmodel=; fi ;;
-        *) dmodel= ;;
-      esac
+      dcli=$(roster_get "$d" cli)
+      dmodel=
+      if [ -z "$model" ] && [ -z "$(roster_get "$d" effortSource)" ]; then
+        dmodel=$(roster_get "$d" model)
+        case $(roster_get "$d" modelSource) in
+          flag) ;;
+          '') if [ -n "$dmodel" ] && [ "$dmodel" = "$(FLEET_COST_MODE=off python3 "$ROLES_PY" get model "$r" --cli "${dcli:-$cli}" 2>/dev/null || echo "<lookup failed>")" ]; then dmodel=; fi ;;
+          *) dmodel= ;;
+        esac
+      fi
       echo "$d resumes its own session $sid"
       # --no-desks: the desks are what this run brings up, so a resumed desk must not ask for them first
       local rp=; [ "$d" != "$reopen" ] || rp=$rprompt  # issue #246: the re-arm prompt reaches the reopened desk only
@@ -340,6 +341,11 @@ launch_desk() { # desk [extra fleet launch args...]
     fi
     echo "$d has no session to resume; it starts a new one"
   fi
+  if { [ "$resume" = 1 ] || [ "$reopen" = "$d" ]; } && [ -n "$(roster_get "$d" effortSource)" ]; then
+    # The replacement still belongs to the existing desk when its transcript is gone.
+    dcli=$(roster_get "$d" cli)
+    reuse=--reuse-settings
+  fi
   # roles.toml wake sentence (issue #143): it is part of the brief, so only a FRESH desk gets it; a resumed desk
   # (branch above) keeps the brief its session already holds
   wk=$(role_val "$r" wake); ws=$(src_word "$(role_src "$r" wake)")  # issue #147: "cost mode" when the preset set it
@@ -348,14 +354,16 @@ launch_desk() { # desk [extra fleet launch args...]
     cron:*) text="$text Wake ($ws): $wk. fleet tick sends you a WAKE message after ${wk#cron:} idle; between wakes act on inbox messages only and arm no timers of your own." ;;
     expiry) text="$text Wake ($ws): expiry. fleet tick wakes you before a git-host token reaches its renew window; otherwise act on inbox messages only." ;;
   esac
-  # per-desk model: the --model flag (in lopts) beats the file; only a claude desk has a roles.toml model
-  dm=; if [ -z "$model" ] && [ "$cli" = claude ]; then dm=$(role_val "$r" model); fi
+  # On a real start fleet launch resolves file and kit values itself, preserving their source.
+  dm=
+  if [ "$dry" = 1 ] && [ -z "$model$reuse" ]; then dm=$(role_val "$r" model); fi
   hf=$(handoff_for "$d")
   if [ -n "$hf" ]; then
     text="$text Your predecessor's handoff is $hf: read it first and carry on from it (open items, routes, pending answers)."
     echo "$d picks up handoff $hf"
   fi
-  run "$FLEET" launch "${lopts[@]}" ${dm:+--model "$dm"} --role "$r" "$@" "$d" desk "$text"
+  if [ "$dry" = 1 ] && [ -z "$effort$reuse" ]; then deff=$(role_val "$r" effort); fi
+  run "$FLEET" launch "${lopts[@]}" ${dcli:+--cli "$dcli"} ${dm:+--model "$dm"} ${deff:+--effort "$deff"} ${reuse:+"$reuse"} --role "$r" "$@" "$d" desk "$text"
   [ "$d" != WATCH ] || watch_launched=1
   case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|INBOX) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
   [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true

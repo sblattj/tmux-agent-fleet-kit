@@ -121,7 +121,7 @@ install/claude.sh --no-cdp-toolkit                # skip installing the pinned c
 fleet desks up --dir ~/work/project              # the seven desks (the installer already ran it; rerun for another --dir): deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN), deskC (LISTEN over BROWSE | OUTBOX); OUTBOX (deskC, right column) is opt-in
 fleet-goal new /tmp/lane-a.goal.json --goal "..." --report-to ROUTE
 fleet-goal condition /tmp/lane-a.goal.json --report-to ROUTE > /tmp/lane-a.cond.txt
-fleet launch lane-a goal /tmp/lane-a.cond.txt     # roles.toml [cli] worker, else claude; --cli C picks one, --needs browser,monitor forces claude
+fleet launch lane-a goal /tmp/lane-a.cond.txt     # roles.toml [cli] worker, then desks, then claude; --cli C picks one, --needs browser,monitor forces claude
 ```
 
 Claude Code skills come from the plugin, so nothing is copied into `~/.claude/skills`: the installer runs `claude plugin marketplace add <this checkout>` and `claude plugin install fleet@fleet-kit --scope user`, and the plugin reads `skills/` straight from this checkout, so `fleet update` moves them. A rerun sees the plugin and runs nothing. Each `claude` call is bounded by `FLEET_CLAUDE_CALL_TIMEOUT` (default 60 seconds); a failed or timed-out call, or no `claude` on PATH, is a WARN with the command to run by hand, and the rest of the install goes on. If the plugin's checkout was moved or deleted (the `fleet-kit` marketplace dir is gone, and Claude Code keeps serving its cached copy of the old plugin), the installer re-points it here with `claude plugin marketplace add <this checkout>`, which re-points the marketplace in place, no `marketplace remove` needed. If the plugin loads from another checkout that still exists, or is disabled, the installer says so, leaves it, and prints the one command that moves it. `--link` has no effect for Claude Code (it still applies to Antigravity).
@@ -413,10 +413,14 @@ One file per box tunes the desks and lanes instead of the kit's hard-coded defau
 desks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LISTEN"]   # what `fleet desks up` starts; ROUTE and DECIDE are required
 cost_tag = "acme-ops"                          # desks only; a worker's tag comes from its goal file's costTag
 
-[model]            # Claude lanes only; other CLIs keep their own default
+[model]            # role/default keys are for Claude; CLI keys set a model across roles
 default = "sonnet"
 route = "opus"
 decide = "opus"
+codex = "gpt-6.2-sol"
+
+[effort]           # model reasoning effort by CLI
+codex = "medium"
 
 [wake]             # event | cron:<D> | expiry (auth only)
 watch = "event"
@@ -432,27 +436,31 @@ every = "30m"
 run = "acme-register --renew"
 timeout = "2m"
 
-[cli]              # the CLI of a worker lane started with no --cli (issue #316)
-worker = "codex"   # claude, codex, opencode, kiro or agy
+[cli]              # claude, codex, opencode, kiro or agy
+desks = "claude"   # workers inherit this unless worker is set
+worker = "codex"   # optional worker override
 ```
 
 | Setting | Kit default (no file) | What the file changes | Where |
 |---|---|---|---|
-| `model` | `opus` for every Claude lane; other CLIs pass no model | the `--model` of a Claude lane per role (`default` for the rest). With no flag and no file, `fleet launch` prints one stderr line saying the model came from the kit default, and `fleet desks up` prints one `models:` line | `bin/fleet` (launch), `bin/fleet-desks` (each desk's own `--model`, shown by `--dry-run`); `fleet restore` no longer passes ROUTE's model to every desk |
+| `model` | `opus` for Claude, `gpt-6.2-sol` for Codex workers | CLI keys set a default across roles. Claude role keys and `default` take precedence over the `claude` key. The Claude cost-mode preset applies after the file. | `fleet launch`, `fleet desks up` |
+| `effort` | `medium` for Codex workers. Other lanes use their CLI defaults. | CLI keys set the effort across roles. Claude, Codex, Kiro and agy accept effort in tmux. With ACP, Claude and Codex accept it. Unsupported combinations give a reason. | `fleet launch`, `fleet desks up` |
 | `desks` | `ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX` (every desk but the opt-in INBOX, #345; OUTBOX since #230) | the desks `fleet desks up` starts; `--only` beats it; `fleet desks status` marks the rest `not in roles.toml desks` | `bin/fleet-desks` |
 | `idle_park` | `off`: a desk is never parked | `fleet tick` shows `park` for a live auth, watch, learn, browse, outbox or inbox desk idle that long with no unread message under 1 hour old, and `fleet park` accepts it (`fleet cleanup` lists it as `IDLE-DESK`, `--apply` parks it); a message reopens it like any parked lane | `bin/fleet-lifecycle` |
 | `wake` | none: a desk acts on messages; INBOX `cron:15m` (#345) | `event`: the desk's brief says to act on messages only and arm no timers (LISTEN also skips the live-nudge watcher). `cron:D`: `fleet tick` sends the desk a WAKE message once it has been idle D, at most every D; what else runs in its tmux window does not matter, and a desk with a turn open is not woken (#401). `expiry`: `fleet tick` checks git-host tokens (`fleet auth renew --events`, at most hourly) and wakes AUTH when one is near its renew window | `bin/fleet-desks` (brief), `lib/fleet_tick_hooks.py` |
 | `cost_tag` | none | `FLEET_COST_TAG` and `fleet.cost_tag=<tag>` in `OTEL_RESOURCE_ATTRIBUTES` for every desk launch. A worker takes `costTag` from its goal file, and `fleet launch --cost-tag T` beats both. The tag is kept in the roster, so a resume keeps it. A lane carries only its own tag: a `fleet.cost_tag` it would inherit from a tagged desk's shell or the tmux server is dropped, and an untagged lane gets no `FLEET_COST_TAG` | `bin/fleet` |
-| `cli` | `claude` | `worker` is the CLI a worker lane gets when `fleet launch` has no `--cli`; desks, the probe and any other `--role` stay claude (desks take `fleet desks up --cli`), a `resume` keeps its roster row's CLI, and `--cli` beats the file. A lane that needs cdp-toolkit or the Monitor tool, which run on Claude Code only, passes `--needs browser` or `--needs monitor` (comma list, repeatable): with no `--cli` it gets claude, and with any other `--cli` the launch is refused. `fleet pr-loop start` and `sweep` read the same default, but a `kiro` or `agy` default gives a loop claude with one stderr note, since pr-loop runs claude, codex and opencode only. `fleet roles check` refuses another key or value | `bin/fleet` (launch), `lib/fleet_pr_loop.py` |
+| `cli` | `claude` | `desks` sets the CLI for desks and lanes. `worker` overrides it for workers. `--needs browser` or `--needs monitor` selects Claude and refuses an incompatible explicit CLI. PR loops use the worker default when they support it, or report that they are using Claude. | `fleet launch`, `fleet desks up`, `fleet pr-loop` |
 | `register_renew` | none | `fleet tick` runs `run` with `sh -c` when `every` has passed since the last run, bounded by `timeout` (default 60 s), with the live lanes as JSON on stdin; output goes to `$FLEET_STATE/logs/register-renew.log`, and a failure never fails the tick | `lib/fleet_tick_hooks.py` |
 | `account_dialog` | `off` | what the kit does when a Claude lane stops at "This session belongs to another account": `off`, `fresh` or `continue` ([Claude account dialog](#claude-account-dialog), #374) | `lib/fleet_account_dialog.py` |
 | `limit_resume` | `off` | `on`: a Claude lane or desk that stopped on a usage limit goes on by itself once an account works again ([Claude usage limit](#claude-usage-limit), #378) | `lib/fleet_limit_resume.py`, `bin/fleet` (launch) |
+
+Pass `--cli`, `--model` or `--effort` to override the file for a launch. To run desks on Codex, choose a desk set that excludes OUTBOX, which needs a different CLI to send approved messages. A lane or desk launched with this version keeps its recorded CLI, model and effort when it reopens or restarts. Edits to `roles.toml` apply to new launches.
 
 The kit has no scheduler: `wake` and `register_renew` run only when ROUTE runs `fleet tick` (every few turns, by its role file), so a `cron:30m` wake fires on the first tick after 30 minutes, not on the minute. `fleet tick --no-hooks` skips both. When a desk's `cron:` wake has not fired for 4 intervals (counted from its last wake, or its launch when that is newer), every tick prints `WARN wake NAME: cron:15m is overdue, ...` with the reason until one fires (#401).
 
 LAST-ACTIVE in `fleet tick`, which `wake`, `idle_park`, `fleet cleanup` and `fleet night` all read, is the lane's own (#401): now while a turn runs, else the newest of its launch and its CLI's session record (Claude's session status and subagent transcripts, the Codex rollout, the OpenCode server, the Kiro session, the agy transcript, an ACP lane's host status). tmux has one activity time for all panes of a window, so it is used only when those records can't say whether a turn runs; the lane then looks active rather than idle.
 
-`fleet roles show [--json]` prints the resolved setting per role and where it came from (`file`, `cost-mode` or `kit`), `fleet roles get SETTING [ROLE] [--source]` prints one, and `fleet roles check` (or `fleet doctor roles`, which also prints the table) validates the file and fails with `roles.toml:LINE: key KEY: why` on a typo, an unknown key, a bad duration, `idle_park` for ROUTE, DECIDE or a worker, `expiry` for a desk other than AUTH, or a `desks` list without ROUTE and DECIDE. `fleet doctor install` lists it as one item (`invalid` is a finding). A launch, `fleet desks up` or tick that finds a bad file warns once on stderr and uses the kit defaults for every setting; it never half-applies a file. The parser is a small TOML subset (tables, strings, integers, booleans, one-line string lists, comments) that runs on python 3.8+ without `tomllib`.
+`fleet roles show [--json]` prints the resolved settings per role and model and effort defaults per CLI. `fleet roles get SETTING [ROLE] [--cli C] [--source] [--why]` reads one setting, with its source and reason on request, and `fleet roles check` (or `fleet doctor roles`, which also prints the table) validates the file and fails with `roles.toml:LINE: key KEY: why` on a typo, an unknown key, a bad duration, `idle_park` for ROUTE, DECIDE or a worker, `expiry` for a desk other than AUTH, or a `desks` list without ROUTE and DECIDE. `fleet doctor install` lists it as one item (`invalid` is a finding). A launch, `fleet desks up` or tick that finds a bad file warns once on stderr and uses the kit defaults for every setting; it never half-applies a file. The parser is a small TOML subset (tables, strings, integers, booleans, one-line string lists, comments) that runs on python 3.8+ without `tomllib`.
 
 ### Claude account dialog
 
@@ -525,7 +533,7 @@ Parts are `model`, `wake`, `idle_park` and `auto` (aliases `idle-park`, and `loo
 | long contexts (any parts) | a plain `fleet reopen` of a Claude lane whose last context is over `cost_fresh_context_tokens` (default 120000) starts fresh from its handoff instead of resuming the whole transcript |
 | spend cap (any parts) | with roles.toml `cost_cap` and `cost_source` (a command printing today's spend on line 1, then optional `<lane> N` lines, in whatever unit you track, e.g. tokens), status shows spend against the cap and the top 3 lanes; from 80% `fleet ls` and launches warn, and from 100% an explicit `fleet launch` or `fleet reopen` needs `--yes`. Messages, restore and desks up are never blocked, and a failing source reads as "spend unknown" |
 
-Off restores exactly what was there before: the preset layer goes away, and WATCH, LEARN and LISTEN auto get back their saved state (a `fleet auto off --for 2h` comes back with its original end time). If you changed `fleet auto` by hand while the mode was on, `off` keeps your change and says so. Running lanes keep their model both ways; the mode applies to new launches and reopens, and a lane launched with an explicit `--model` keeps it. A desk the preset parked stays parked by design after `off` until a message reopens it. `fleet ls` adds one `cost mode: on (..., parts ...)` line while the mode is on, and with the `model` part status lists running lanes whose model differs from what the mode would pick. With the mode on, status warns about a `cron:D` wake between 5m and 15m (too frequent to save much, too slow to feel live).
+Off restores exactly what was there before: the preset layer goes away, and WATCH, LEARN and LISTEN auto get back their saved state (a `fleet auto off --for 2h` comes back with its original end time). If you changed `fleet auto` by hand while the mode was on, `off` keeps your change and says so. The model preset applies to new launches. Recorded launch settings stay with the lane on reopen. Rows from kit versions before #418 use the prior reopen rules until their next launch records a snapshot. A desk the preset parked stays parked by design after `off` until a message reopens it. `fleet ls` adds one `cost mode: on (..., parts ...)` line while the mode is on, and with the `model` part status lists running lanes whose model differs from what the mode would pick. With the mode on, status warns about a `cron:D` wake between 5m and 15m (too frequent to save much, too slow to feel live).
 
 ## Token burn (`fleet burn`)
 

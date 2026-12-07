@@ -19,10 +19,8 @@
 #   fleet reopen NAME [--fresh] [--yes] [--no-proof]   parked/done lane back: resume the same id, or --fresh from
 #                                     handoff/NAME.md; --no-proof is passed to fleet launch (tests with stub CLIs).
 #                                     A desk that is off is refused: fleet desks on NAME brings it back (#268).
-#                                     The roster model is kept only for a lane launched with --model (modelSource flag,
-#                                     or a row from before modelSource whose model differs from the mode-off lookup);
-#                                     otherwise fleet launch resolves it again, so roles.toml and the cost mode apply
-#                                     (issue #147). Cost mode on: a claude lane (not a worker whose goal is active)
+#                                     The roster keeps the launch's CLI, model and effort across reopen.
+#                                     Cost mode on: a claude lane (not a worker whose goal is active)
 #                                     whose last turn's context (input + cache read + cache creation tokens, after the
 #                                     last compact) is over cost_fresh_context_tokens reopens fresh from its handoff
 #                                     (written when missing or older than the transcript): `reopen NAME fresh: context N
@@ -2041,7 +2039,7 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
     [ -s "$file" ] || cmd_handoff "$name" >/dev/null
     [ -s "$file" ] || die "no handoff for $name"
     set -- "$@" --handoff "$STATE/handoff"
-    [ -z "$model" ] || set -- "$@" --model "$model"   # an explicit --model lane keeps it, as the plain launch below does
+    [ -z "$model" ] || set -- "$@" --model "$model"  # legacy explicit model
   else
     set -- "$@" --resume
   fi
@@ -2159,12 +2157,13 @@ cmd_reopen() {
   fi
   cli=$(roster_get "$name" cli); role=$(roster_get "$name" role); role=${role:-worker}
   dir=$(roster_get "$name" dir); sid=$(roster_get "$name" session_id)
-  # issue #147: keep the lane's model only when it was chosen with --model (modelSource flag), or for a row from
-  # before modelSource only when it differs from the mode-off lookup (legacy_model); a model from roles.toml, the
-  # cost-mode preset or the kit default is resolved again by fleet launch, so the cost mode (on or off) and roles.toml
-  # edits reach a reopened lane
-  model=$(roster_get "$name" model); msrc=$(roster_get "$name" modelSource)
-  case $msrc in flag) ;; '') model=$(legacy_model "$name" "$role" "$cli" "$model") ;; *) model= ;; esac
+  # Modern launch rows carry their own setting snapshot. fleet launch reads it directly.
+  # Keep forwarding explicit and custom models from legacy rows.
+  model=
+  if [ -z "$(roster_get "$name" effortSource)" ]; then
+    model=$(roster_get "$name" model); msrc=$(roster_get "$name" modelSource)
+    case $msrc in flag) ;; '') model=$(legacy_model "$name" "$role" "$cli" "$model") ;; *) model= ;; esac
+  fi
   # issue #147 lever (d): with the cost mode on, a plain reopen of a claude lane past cost_fresh_context_tokens
   # starts fresh from its handoff instead of resuming the whole transcript; any failure here resumes as before.
   # A worker whose goal is active resumes: a fresh start is a plain prompt and would drop its /goal
