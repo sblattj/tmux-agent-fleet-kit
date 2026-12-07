@@ -54,6 +54,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -1917,25 +1918,25 @@ def serve(port, bind, open_page):
     url = url_for()
     urlfile = state_path("decisions-ui.url")
     os.makedirs(os.path.dirname(urlfile), exist_ok=True)
-    fd = os.open(urlfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(url + "\n")
-    sys.stdout.write("DECISIONS UI: %s\n" % url)
-    sys.stdout.flush()
+    # SIGTERM (kill, tmux kill-pane) cleans up like Ctrl-C: the URL file goes away. The handler sets a flag and never
+    # raises (issues #411, #412).
+    # Installed before the URL file is written and announced: a TERM sent as soon as the URL shows up must still
+    # remove the file.
+    signal.signal(signal.SIGTERM, srv.request_stop)
     stop = threading.Event()
-    srv.on_close.append(hub.wake)
-    hub.tick()
-    threading.Thread(target=hub.loop, args=(stop,), daemon=True).start()
-    if open_page:
-        opener = os.environ.get("FLEET_OPEN_CMD") or ("open -g" if sys.platform == "darwin" else "xdg-open")
-        subprocess.Popen(shlex.split(opener) + [url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    import signal
-
-    def _term(signum, frame):  # SIGTERM (kill, tmux kill-pane) cleans up like Ctrl-C: the URL file goes away
-        raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, _term)
     try:
-        srv.serve_forever()
+        fd = os.open(urlfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(url + "\n")
+        sys.stdout.write("DECISIONS UI: %s\n" % url)
+        sys.stdout.flush()
+        srv.on_close.append(hub.wake)
+        hub.tick()
+        threading.Thread(target=hub.loop, args=(stop,), daemon=True).start()
+        if open_page:
+            opener = os.environ.get("FLEET_OPEN_CMD") or ("open -g" if sys.platform == "darwin" else "xdg-open")
+            subprocess.Popen(shlex.split(opener) + [url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        srv.serve_until_stopped()
     except KeyboardInterrupt:
         pass
     finally:

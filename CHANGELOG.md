@@ -5,6 +5,7 @@
 ### Fixed
 
 - Three tests no longer fail on and off (#406, #399); tests only, and no check is looser. `test_acp_agy.sh` took the reply to the first command for the reply to the second. `test_update_plugin_doctor.sh` failed when the caller had `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` set. `test_goal_rearm.py` gave a late-drawn `/goal` 1 second for four screen reads, too little on a busy machine.
+- The standalone DECISIONS, LEARN and WATCH servers no longer lose a SIGTERM (#412), the same fix as for the hub in #411. DECISIONS also installs its handler before it writes `decisions-ui.url`; before, a SIGTERM right after the URL was printed killed it and left the file. `test/test_serve_shutdown.py` forces both in every server.
 
 ## v0.72.0 (2026-12-06)
 

@@ -458,7 +458,7 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
 - A second front end on the WATCH desk: reads `fleet_watch.snapshot()` and calls the status pane's verbs
   (`poll_now`, `pause`, `resume`, `release_held`), so a page action and the same pane key end in the same state.
   `release_held` returns a list of Q ids, one per held ask.
-- Default port 7342. `$FLEET_STATE/watch-ui.url` (0600) holds the URL while it runs.
+- Default port 7342. `$FLEET_STATE/watch-ui.url` (0600) holds the URL while it runs (removed on exit, SIGTERM included).
 - HTTP: `GET /`, `/api/state` need `?t=` or `X-Fleet-Token`; `POST /api/poll {source}`, `/api/pause {source}`,
   `/api/resume {source}`, `/api/release {}` need the `X-Fleet-Token` header (a `?t=` query is not enough). Wrong or
   missing token, a Host other than `127.0.0.1:P` / `localhost:P` / `[::1]:P`, or a foreign `Origin` -> 403. Unknown

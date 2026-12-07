@@ -223,11 +223,11 @@ def serve(port, bind, open_page, out=sys.stdout):
     urlfile = os.path.join(state, URL_FILE)
     os.makedirs(state, exist_ok=True)
 
-    def _term(signum, frame):  # SIGTERM (kill, tmux kill-pane) cleans up like Ctrl-C: the URL file goes away
-        raise KeyboardInterrupt
+    # SIGTERM (kill, tmux kill-pane) cleans up like Ctrl-C: the URL file goes away. The handler sets a flag and never
+    # raises (issues #411, #412).
     # installed before the URL file is written and announced: a TERM sent as soon as the URL shows up must still
     # remove the file
-    signal.signal(signal.SIGTERM, _term)
+    signal.signal(signal.SIGTERM, srv.request_stop)
     try:
         fd = os.open(urlfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
@@ -237,7 +237,7 @@ def serve(port, bind, open_page, out=sys.stdout):
         if open_page:
             opener = os.environ.get("FLEET_OPEN_CMD") or ("open -g" if sys.platform == "darwin" else "xdg-open")
             subprocess.Popen(shlex.split(opener) + [url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        srv.serve_forever()
+        srv.serve_until_stopped()
     except KeyboardInterrupt:
         pass
     finally:

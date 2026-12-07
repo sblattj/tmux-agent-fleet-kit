@@ -198,6 +198,86 @@ class TestCleanStop(Base):
         self.assertLess(time.time() - t0, 2.0, "the SSE handler held the stop")
 
 
+# Runs one real server and raises SIGTERM inside a weakref callback, where Python ignores an exception (issue #411).
+# argv: lib dir, module, when: "handler" = right after the server installs its SIGTERM handler, "url" = right after it
+# announces its URL.
+TERM_IN_CALLBACK = """
+import importlib, signal, sys, weakref
+lib, module, when = sys.argv[1:4]
+sys.path.insert(0, lib)
+real_signal, real_out, fired = signal.signal, sys.stdout, []
+
+class Thing:
+    pass
+
+def fire(point):
+    if point != when or fired:
+        return
+    fired.append(1)
+    sys.stderr.write("SIGTERM at %s\\n" % point)
+    sys.stderr.flush()
+    thing = Thing()
+    ref = weakref.ref(thing, lambda r: signal.raise_signal(signal.SIGTERM))
+    del thing
+
+def install(num, handler):
+    old = real_signal(num, handler)
+    if num == signal.SIGTERM:
+        fire("handler")
+    return old
+
+class Out:
+    def write(self, s):
+        return real_out.write(s)
+
+    def flush(self):
+        real_out.flush()
+        fire("url")
+
+signal.signal, sys.stdout = install, Out()
+rc = importlib.import_module(module).serve(0, "127.0.0.1", False)
+sys.stdout = real_out
+sys.exit(rc)
+"""
+
+
+class TestLostSignal(Base):
+    """A SIGTERM that lands inside a callback, or as soon as the URL is out, still stops the server and removes its
+    URL file."""
+
+    def check(self, module, urlfile):
+        for when in ("handler", "url"):
+            with self.subTest(when):
+                state = os.path.join(self.tmp, when)
+                os.makedirs(state)
+                p = subprocess.Popen([sys.executable, "-c", TERM_IN_CALLBACK, LIB, module, when],
+                                     env=scrubbed_env(state), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, universal_newlines=True)
+                hung = False
+                try:
+                    out, err = p.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    hung = True
+                    p.kill()
+                    out, err = p.communicate()
+                got = "rc %s, hung %s, %s left %s" % (p.returncode, hung, urlfile,
+                                                      os.path.exists(os.path.join(state, urlfile)))
+                self.assertIn("SIGTERM at %s" % when, err)  # the signal was sent where this case says
+                self.assertEqual(got, "rc 0, hung False, %s left False" % urlfile, err[-1500:])
+
+    def test_ui_hub(self):
+        self.check("fleet_ui", "ui.url")
+
+    def test_decisions_page(self):
+        self.check("fleet_decisions", "decisions-ui.url")
+
+    def test_watch_page(self):
+        self.check("fleet_watch_serve", "watch-ui.url")
+
+    def test_learn_page(self):
+        self.check("fleet_learn_serve", "learn-ui.url")
+
+
 class TestServerClass(unittest.TestCase):
     """fleet_httpd.Server in process: close joins live handlers; handle_error stays quiet for hung-up clients."""
 
