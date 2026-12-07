@@ -32,7 +32,21 @@ if [ "${1:-}" = mcp ] && [ "${2:-}" = list ]; then cat "$STUB_STATE/codex_mcp" 2
 if [ "${1:-}" = mcp ] && [ "${2:-}" = add ]; then
   echo "fleet  python3  enabled" >> "$STUB_STATE/codex_mcp"
   ch=${CODEX_HOME:-$HOME/.codex}; mkdir -p "$ch"
-  printf '[mcp_servers.fleet]\ncommand = "python3"\nargs = ["x", "serve"]\n' >> "$ch/config.toml"
+  python3 - "$ch/config.toml" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+old = path.read_bytes() if path.exists() else b""
+entry = b'[mcp_servers.fleet]\ncommand = "python3"\nargs = ["x", "serve"]\n'
+# Codex 0.174.0 inserts before the final comment, splitting this fixture's other-tool block.
+marker = b"# sample:end"
+if old.endswith(marker):
+    old = old[:-len(marker)] + entry + marker
+else:
+    old += entry
+path.write_bytes(old)
+PY
   exit 0
 fi
 exit 0
@@ -157,6 +171,77 @@ check "claude --dry-run prints the mcp command" bash -c "printf '%s' \"\$1\" | g
 eq "claude --dry-run did not run mcp add again" "$(count 'claude mcp add' "$STUB_LOG")" 1
 
 # =========================================================== codex.sh
+h=$(newhome codex-preserve)
+cfg=$h/.codex/config.toml
+mkdir -p "$h/.codex"
+printf '# sample:begin\r\n[mcp_servers.sample]\r\ncommand = "sample"\r\nenabled = true\r\nstartup_timeout_sec = 1_000\r\n# sample:end' > "$cfg"
+cp "$cfg" "$tmp/codex-original"
+inst "$h" codex.sh --prefix "$h/.local" >/dev/null 2>&1
+eq "#421: install into an existing Codex config exits 0" "$?" 0
+bytes=$(wc -c < "$tmp/codex-original")
+dd if="$cfg" of="$tmp/codex-prefix" bs=1 count="$bytes" 2>/dev/null
+check "#421: install preserves the original bytes, including CRLF and the final marker" cmp -s "$tmp/codex-original" "$tmp/codex-prefix"
+cp "$cfg" "$tmp/codex-installed"
+inst "$h" codex.sh --prefix "$h/.local" >/dev/null 2>&1
+check "#421: reinstall leaves config bytes identical" cmp -s "$tmp/codex-installed" "$cfg"
+inst "$h" codex.sh --uninstall --dry-run >/dev/null 2>&1
+eq "#421: Codex uninstall dry run exits 0" "$?" 0
+check "#421: uninstall dry run leaves config bytes identical" cmp -s "$tmp/codex-installed" "$cfg"
+inst "$h" codex.sh --uninstall >/dev/null 2>&1
+eq "#421: Codex uninstall exits 0" "$?" 0
+check "#421: uninstall restores the exact original config" cmp -s "$tmp/codex-original" "$cfg"
+
+h=$(newhome codex-legacy)
+cfg=$h/.codex/config.toml
+mkdir -p "$h/.codex"
+cat > "$cfg" <<'EOF'
+developer_instructions = """
+[mcp_servers.fleet]
+command = "fiction"
+# fleet-mcp:begin
+"""
+# sample:begin
+[mcp_servers.sample]
+command = "sample"
+startup_timeout_sec = 1_000
+# sample:end
+EOF
+cp "$cfg" "$tmp/codex-original"
+cat >> "$cfg" <<'EOF'
+[mcp_servers.fleet]
+command = "python3"
+args = ["/old-kit/lib/fleet_mesh.py", "serve"]
+env_vars = ["FLEET_NAME"]
+[mcp_servers.fleet.env]
+FLEET_STATE = "/old-state"
+EOF
+python3 - "$cfg" "$tmp/codex-expected" "$ROOT" "$h" <<'PY'
+from pathlib import Path
+import sys
+
+config, expected, root, home = sys.argv[1:]
+Path(expected).write_bytes(Path(config).read_bytes()
+    .replace(b"/old-kit/lib/", (root + "/lib/").encode())
+    .replace(b"/old-state", (home + "/.local/state/fleet").encode()))
+PY
+inst "$h" codex.sh >/dev/null 2>&1
+eq "#421: upgrade of a legacy entry exits 0" "$?" 0
+check "#421: upgrade changes only the old mesh path and state in place" cmp -s "$cfg" "$tmp/codex-expected"
+inst "$h" codex.sh --uninstall >/dev/null 2>&1
+eq "#421: removal of a legacy entry exits 0" "$?" 0
+check "#421: removal of a legacy entry keeps unrelated tables and multiline strings" cmp -s "$cfg" "$tmp/codex-original"
+
+cat >> "$cfg" <<'EOF'
+[mcp_servers.fleet]
+command = "custom-server"
+EOF
+cp "$cfg" "$tmp/codex-custom"
+out=$(inst "$h" codex.sh --uninstall 2>&1); rc=$?
+eq "#421: uninstall refuses a user-defined Fleet entry" "$rc" 1
+check "#421: uninstall leaves the user-defined entry byte-identical" cmp -s "$cfg" "$tmp/codex-custom"
+: > "$STUB_STATE/codex_mcp"
+: > "$STUB_LOG"
+
 h=$(newhome codex)
 out=$(inst "$h" codex.sh --trust "$proj" --prefix "$h/.local" 2>&1); rc=$?
 eq "codex.sh first run exits 0" "$rc" 0
@@ -164,7 +249,8 @@ md=$h/.codex/AGENTS.md; cfg=$h/.codex/config.toml
 eq "codex: begin marker once" "$(count 'fleet-rules:begin' "$md")" 1
 eq "codex: end marker once" "$(count 'fleet-rules:end' "$md")" 1
 check "codex: placeholder substituted" grep -q 'DESKX' "$md"
-check "codex: mcp add argv has --env FLEET_STATE and the server command" grep -qE "codex mcp add fleet --env FLEET_STATE=.*/fleet -- python3 $ROOT/lib/fleet_mesh.py serve" "$STUB_LOG"
+check "codex: config points to the current fleet mesh server" grep -Fxq "args = [\"$ROOT/lib/fleet_mesh.py\", \"serve\"]" "$cfg"
+check "codex: config sets the default fleet state" grep -Fxq "FLEET_STATE = \"$h/.local/state/fleet\"" "$cfg"
 eq "codex: env_vars forwarded once" "$(count 'env_vars = ["FLEET_NAME"]' "$cfg")" 1
 check "codex: env_vars sits under [mcp_servers.fleet]" bash -c "awk '/^\\[/{s=(\$0==\"[mcp_servers.fleet]\")} s&&/env_vars/{f=1} END{exit !f}' \"\$1\"" _ "$cfg"
 eq "codex: trust header once" "$(count "[projects.\"$projreal\"]" "$cfg")" 1
@@ -195,7 +281,7 @@ inst "$h" codex.sh --trust "$proj" --prefix "$h/.local" >/dev/null 2>&1; rc=$?
 eq "codex.sh second run exits 0" "$rc" 0
 eq "codex: second run leaves config.toml byte-identical" "$(cksum < "$cfg")" "$before"
 eq "codex: markers once after second run" "$(count 'fleet-rules:begin' "$md")" 1
-eq "codex: mcp add ran exactly once across two runs" "$(count 'codex mcp add' "$STUB_LOG")" 1
+eq "codex: CLI did not rewrite config across two installs" "$(count 'codex mcp add' "$STUB_LOG")" 0
 eq "codex: env_vars still once after second run" "$(count 'env_vars = ["FLEET_NAME"]' "$cfg")" 1
 eq "codex: trust header still once after second run" "$(count "[projects.\"$projreal\"]" "$cfg")" 1
 
@@ -204,8 +290,8 @@ h=$(newhome codex-dry)
 out=$(inst "$h" codex.sh --dry-run --trust "$proj" --prefix "$h/.local" 2>&1); rc=$?
 eq "codex --dry-run exits 0" "$rc" 0
 eq "codex --dry-run wrote nothing under HOME" "$(nfiles "$h")" 0
-check "codex --dry-run prints the mcp add command" bash -c "printf '%s' \"\$1\" | grep -q 'would run: codex mcp add fleet'" _ "$out"
-eq "codex --dry-run did not run mcp add" "$(count 'codex mcp add' "$STUB_LOG")" 1
+check "codex --dry-run prints the config edit" bash -c "printf '%s' \"\$1\" | grep -q 'would write: Codex fleet MCP entry'" _ "$out"
+eq "codex --dry-run did not run mcp add" "$(count 'codex mcp add' "$STUB_LOG")" 0
 
 # =========================================================== opencode.sh
 h=$(newhome opencode)

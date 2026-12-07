@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Codex install and `fleet install codex --uninstall` edit the Fleet MCP entry without rewriting other settings, formatting or comments in `config.toml` (#421). Reinstall updates an older kit path in place.
 - A deferred pane wake no longer recreates removed fleet state (#434). The sender prepares the wake directory before starting the child, and the child writes only into directories that still exist. The decisions parity test uses independent fixtures for the two answer paths.
 - Claude's role guard accepts standalone literal heredocs sent to `cat`, `tee` or `fleet send NAME -`, and quoted `cat` substitutions in `fleet send`. Heredocs with interpreter input, shell expansion, pipelines, trailing commands or unrecognized syntax still get checked against the role’s deny rules (#432).
 
