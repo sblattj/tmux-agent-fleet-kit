@@ -45,14 +45,20 @@ os.fchmod(_fd, 0o600)
 with os.fdopen(_fd, "w") as fh:
     fh.write("".join("%s=%s\n" % kv for kv in sorted(os.environ.items())))
 
-valued = {"--agent", "--model", "--conversation", "--log-file", "--settings", "-i", "--prompt-interactive"}
+valued = {"--agent", "--model", "--conversation", "--log-file", "--settings", "-i", "--prompt-interactive", "--effort"}
 opts, i = {}, 0
 while i < len(argv):
     a = argv[i]
-    if a in valued and i + 1 < len(argv):
+    if a in valued:
+        if i + 1 == len(argv):
+            sys.exit("stub agy: expected a value for " + a)
         opts[a] = argv[i + 1]; i += 2
-    else:
+    elif a == "--dangerously-skip-permissions":
         opts[a] = True; i += 1
+    else:
+        sys.exit("stub agy: unknown switch " + a)
+if "--effort" in opts and opts["--effort"] not in {"low", "medium", "high", "xhigh", "max"}:
+    sys.exit("stub agy: invalid effort: " + opts["--effort"])
 name = os.environ.get("FLEET_NAME", "")
 
 if "TRUST" in name:

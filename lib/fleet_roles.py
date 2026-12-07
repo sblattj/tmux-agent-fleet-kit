@@ -84,6 +84,7 @@ TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli")
 CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 CLI_ROLES = ("desks", "worker")
 EFFORT_CLIS = ("claude", "codex", "kiro", "agy")
+_KIRO_AGY_EFFORT = ("low", "medium", "high", "xhigh", "max")
 _EFFORT = re.compile(r"^[a-z][a-z0-9_-]*$")
 KIT_CLI = "claude"
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
@@ -366,6 +367,8 @@ def validate(doc):
                 raise RolesError(n, "effort.%s" % k, "%s does not support a launch effort setting" % k)
             if not isinstance(v, str) or not _EFFORT.fullmatch(v):
                 raise RolesError(n, "effort.%s" % k, 'an effort level such as "medium"')
+            if k in ("kiro", "agy") and v not in _KIRO_AGY_EFFORT:
+                raise RolesError(n, "effort.%s" % k, "one of %s" % ", ".join(_KIRO_AGY_EFFORT))
         s["effort"] = {k: v for k, (v, _) in t.items()}
     if "wake" in doc:
         t = doc["wake"]

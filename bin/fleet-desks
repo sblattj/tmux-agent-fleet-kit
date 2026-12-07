@@ -217,10 +217,6 @@ if [ -n "$only" ]; then
   [ -n "$only_set" ] || die "--only: no desk named"
 fi
 only_src=--only
-if [ -z "$only_set" ]; then # issue #143: roles.toml desks is the default for --only (the flag wins)
-  for d in $(file_desks); do only_set="$only_set $d "; done
-  [ -z "$only_set" ] || only_src="roles.toml desks"
-fi
 wanted() { # desk -> 0 when this run may launch it (every desk, OUTBOX too since issue #230, unless --only or roles.toml desks
   # narrows it; INBOX, issue #345, is opt-in: only a set that names it, or with no set an INBOX row in the roster, so a
   # box that once ran `--only INBOX` gets it back from a plain desks up or fleet restore)
@@ -248,15 +244,23 @@ if [ "$dry" = 0 ] && [ "$(desks_lock_holder)" != "${FLEET_DESKS_LOCK_HOLDER:-non
 fi
 
 # Read roles.toml before choosing the desk CLI and its per-role defaults.
-if ! rolesjson=$(python3 "$ROLES_PY" show --json ${cli:+--cli "$cli"}) || [ -z "$rolesjson" ]; then
-  printf 'fleet: could not resolve desk defaults; using CLI %s\n' "${cli:-claude}" >&2
-  rolesjson=
+requested_cli=$cli
+if ! rolesjson=$(python3 "$ROLES_PY" show --json ${requested_cli:+--cli "$requested_cli"}) ||
+   ! configured_cli=$(jq -er '
+     select((.roles | type) == "array" and (.desks.value | type) == "array") | .cli.desks.value
+     | select(. == "claude" or . == "codex" or . == "opencode" or . == "kiro" or . == "agy")
+   ' <<< "$rolesjson" 2>/dev/null); then
+  printf 'fleet: could not resolve desk defaults; using CLI %s\n' "${requested_cli:-claude}" >&2
+  rolesjson= configured_cli=claude
 fi
-if [ -z "$cli" ] && [ -n "$rolesjson" ]; then
-  cli=$(jq -r '.cli.desks.value // empty' <<< "$rolesjson")
+if [ -z "$only_set" ] && [ -n "$rolesjson" ]; then
+  for d in $(jq -r 'select(.desks.source == "file") | .desks.value[]' <<< "$rolesjson"); do
+    only_set="$only_set $d "
+  done
+  [ -z "$only_set" ] || only_src="roles.toml desks"
 fi
-cli=${cli:-claude}
-lopts=(--cli "$cli" --dir "$dir")
+cli=${requested_cli:-$configured_cli}
+lopts=(--dir "$dir")
 [ -z "$model" ] || lopts+=(--model "$model")
 [ -z "$effort" ] || lopts+=(--effort "$effort")
 [ "$noproof" = 0 ] || lopts+=(--no-proof)
@@ -324,11 +328,12 @@ resumable() { # desk -> its roster session id when it can be resumed (claude: th
 
 launch_desk() { # desk [extra fleet launch args...]
   local d=$1 r b text hf sid dcli dmodel wk ws dm reuse= deff=; shift
+  local cli_key=planned_cli_$d
+  dcli=${!cli_key:-$cli}
   r=$(printf '%s' "$d" | tr A-Z a-z); b=brief_$d; text=${!b}
   if [ "$resume" = 1 ]; then
     sid=$(resumable "$d")
     if [ -n "$sid" ]; then
-      dcli=$(roster_get "$d" cli)
       dmodel=
       if [ -z "$model" ] && [ -z "$(roster_get "$d" effortSource)" ]; then
         dmodel=$(roster_get "$d" model)
@@ -341,7 +346,7 @@ launch_desk() { # desk [extra fleet launch args...]
       echo "$d resumes its own session $sid"
       # --no-desks: the desks are what this run brings up, so a resumed desk must not ask for them first
       local rp=; [ "$d" != "$reopen" ] || rp=$rprompt  # issue #246: the re-arm prompt reaches the reopened desk only
-      run "$FLEET" launch "${lopts[@]}" ${dcli:+--cli "$dcli"} ${dmodel:+--model "$dmodel"} ${rp:+--resume-prompt "$rp"} --no-desks --role "$r" "$@" "$d" resume "$sid"
+      run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dmodel:+--model "$dmodel"} ${rp:+--resume-prompt "$rp"} --no-desks --role "$r" "$@" "$d" resume "$sid"
       [ "$d" != WATCH ] || watch_launched=1
       case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|INBOX) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
       [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true
@@ -351,7 +356,6 @@ launch_desk() { # desk [extra fleet launch args...]
   fi
   if { [ "$resume" = 1 ] || [ "$reopen" = "$d" ]; } && [ -n "$(roster_get "$d" effortSource)" ]; then
     # The replacement still belongs to the existing desk when its transcript is gone.
-    dcli=$(roster_get "$d" cli)
     reuse=--reuse-settings
   fi
   # roles.toml wake sentence (issue #143): it is part of the brief, so only a FRESH desk gets it; a resumed desk
@@ -371,7 +375,7 @@ launch_desk() { # desk [extra fleet launch args...]
     echo "$d picks up handoff $hf"
   fi
   if [ "$dry" = 1 ] && [ -z "$effort$reuse" ]; then deff=$(role_val "$r" effort); fi
-  run "$FLEET" launch "${lopts[@]}" ${dcli:+--cli "$dcli"} ${dm:+--model "$dm"} ${deff:+--effort "$deff"} ${reuse:+"$reuse"} --role "$r" "$@" "$d" desk "$text"
+  run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dm:+--model "$dm"} ${deff:+--effort "$deff"} ${reuse:+"$reuse"} --role "$r" "$@" "$d" desk "$text"
   [ "$d" != WATCH ] || watch_launched=1
   case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|INBOX) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
   [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true
@@ -696,6 +700,27 @@ passthrough_desks() { # FLEET_DESK_PASSTHROUGH unset or 1 (default): allow-passt
   else echo "WARN could not set allow-passthrough on (tmux older than 3.3?)"
   fi
 }
+
+# Validate every selected launch before bringing up the first desk. Existing live or parked desks
+# do not get this invocation's flags.
+for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
+  up_ok "$d" && ! live "$d" || continue
+  dcli=$cli
+  saved_cli=
+  if { [ "$resume" = 1 ] && [ -n "$(resumable "$d")" ]; } ||
+     { { [ "$resume" = 1 ] || [ "$reopen" = "$d" ]; } && [ -n "$(roster_get "$d" effortSource)" ]; }; then
+    saved_cli=$(roster_get "$d" cli)
+  fi
+  if [ -n "$saved_cli" ]; then
+    [ -z "$requested_cli" ] || [ "$requested_cli" = "$saved_cli" ] ||
+      die "$d keeps its saved CLI $saved_cli; omit --cli $requested_cli to resume it"
+    dcli=$saved_cli
+  fi
+  if [ "$d:$dcli" = OUTBOX:codex ]; then
+    die "role outbox can't run on codex: Codex cannot grant OUTBOX separate approval and send permissions; use --only to start other desks, then fleet desks up --only OUTBOX --cli claude"
+  fi
+  printf -v "planned_cli_$d" '%s' "$dcli"
+done
 
 pair deskA ROUTE DECIDE AUTH
 above deskA AUTH ROUTE

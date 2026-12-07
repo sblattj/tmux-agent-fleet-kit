@@ -2225,7 +2225,7 @@ cmd_reopen() {
 }
 
 cmd_restore() {
-  local dry=0 np= plan fb n failed= desks ref dcli ddir rc
+  local dry=0 np= plan fb n failed= desks ref ddir rc
   while [ $# -gt 0 ]; do
     case $1 in
       --dry-run) dry=1; shift ;;
@@ -2256,14 +2256,13 @@ cmd_restore() {
   if [ -z "${desks// /}" ]; then
     echo "every desk is live"
   else
-    # the desks come back with the CLI, model and dir they ran with (ROUTE's row first), not the caller's, and each
-    # resumes its own session id (Q31b); the handoffs are the fallback for a desk with no session left to resume
+    # Desks up resumes each desk with its own CLI, model and session id. Use ROUTE's directory first
+    # and let desks up pick the configured defaults for any fresh desk.
     ref=$(printf '%s\n' "$plan" | jq -s -c '([.[] | select(.name == "ROUTE")] + [.[] | select(.action == "desk")])[0]')
-    dcli=$(printf '%s' "$ref" | jq -r '.cli // "claude"')
     ddir=$(printf '%s' "$ref" | jq -r '.dir // ""')
     # no --model (issue #143): a resumed desk keeps its own roster model (bin/fleet-desks launch_desk) and a fresh one
     # follows roles.toml, where ROUTE's row model would flatten every desk to ROUTE's
-    set -- desks up --resume --handoff "$STATE/handoff" --cli "$dcli"
+    set -- desks up --resume --handoff "$STATE/handoff"
     [ -z "$ddir" ] || set -- "$@" --dir "$ddir"
     [ -z "$np" ] || set -- "$@" "$np"
     if [ "$dry" = 1 ]; then

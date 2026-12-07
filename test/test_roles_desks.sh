@@ -46,7 +46,7 @@ t "no file: no wake sentence in any brief" hasnot "$out" "Wake (roles.toml)"
 t "no file: nothing mentions roles.toml desks" hasnot "$out" "not in roles.toml desks"
 base=$(printf '%s\n' "$out" | grep -v '^models: ' | sed 's/ --model opus//')
 # a non-claude CLI keeps its own model: no --model, no models line
-cx=$(up --cli codex)
+cx=$(up --cli codex --only ROUTE,DECIDE)
 eq "no file, --cli codex: no --model on a desk" "" "$(model_of "$cx" route)"
 t "no file, --cli codex: no models line" hasnot "$cx" "models:"
 

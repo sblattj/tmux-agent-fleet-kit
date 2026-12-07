@@ -716,8 +716,21 @@ cmd_launch() {
     elif [ -n "${needs//,/}" ]; then cli=claude
     else
       cli=$(python3 "$ROOT/lib/fleet_roles.py" get cli "$clirole" 2>/dev/null) || cli=
-      cli=${cli:-claude}
+      case $cli in
+        claude|codex|opencode|kiro|agy) ;;
+        *) printf 'fleet: could not resolve CLI for %s; using claude\n' "$clirole" >&2; cli=claude ;;
+      esac
     fi
+  fi
+  if [ "$mode" = resume ] && [ "$clisrc" = flag ]; then
+    case $(roster_get "$name" role) in
+      route|decide|watch|learn|auth|browse|listen|outbox|inbox)
+        local desk_cli
+        desk_cli=$(roster_get "$name" cli)
+        [ -z "$desk_cli" ] || [ "$desk_cli" = "$cli" ] ||
+          die "$name keeps its saved CLI $desk_cli; omit --cli $cli to resume it"
+        ;;
+    esac
   fi
   if [ -n "${needs//,/}" ] && [ "$cli" != claude ]; then
     case $clisrc in
@@ -744,6 +757,9 @@ cmd_launch() {
     listener) die "role listener is renamed watch (--role watch)" ;;
   esac
   case $role in route|decide|watch|learn|auth|browse|listen|outbox|inbox|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|listen|outbox|inbox|worker|probe)" ;; esac
+  if [ "$role:$cli" = outbox:codex ]; then
+    die "role outbox can't run on codex: Codex cannot grant OUTBOX separate approval and send permissions; use fleet desks up --only OUTBOX --cli claude"
+  fi
   # issue #318: #301 Q2 proved the probe's tools allowlist over ACP for claude (claude-agent-acp, the pinned version) only
   [ "$role" != probe ] || [ "$transport" != acp ] || [ "$cli" = claude ] \
     || die "--transport acp: role probe stays on tmux for --cli $cli (its tool allowlist is proven over ACP for claude only, issues #301, #318)"
@@ -853,7 +869,7 @@ cmd_launch() {
   if [ "$relaunch" = 1 ] && [ "$cli" = "$(roster_get "$name" cli)" ]; then
     saved_model_source=$(roster_get "$name" modelSource)
     [ -z "$(roster_get "$name" effortSource)" ] || saved=1
-    case $cli:$saved_model_source in claude:kit|claude:cost-mode) cost_model=--skip-file-model ;; esac
+    case $saved:$cli:$saved_model_source in 1:claude:kit|1:claude:cost-mode) cost_model=--skip-file-model ;; esac
   fi
   if [ "$effortflag" = 1 ]; then
     effortsrc=flag
@@ -875,6 +891,11 @@ cmd_launch() {
     case $cli:$transport in
       opencode:*) die "$cli does not support a launch effort setting" ;;
       kiro:acp|agy:acp) die "$cli does not support a launch effort setting on ACP; use --transport tmux" ;;
+      kiro:tmux|agy:tmux)
+        case $effort in
+          low|medium|high|xhigh|max) ;;
+          *) die "invalid effort level for $cli: $effort (low, medium, high, xhigh, max)" ;;
+        esac ;;
     esac
   fi
   if [ "$modelflag" = 0 ] && [ "$saved" = 1 ] && [ -n "$saved_model_source" ] && [ -z "$cost_model" ]; then
@@ -884,8 +905,15 @@ cmd_launch() {
   elif [ "$relaunch" = 1 ] && [ "$saved" = 0 ]; then # identify a relayed legacy model
     mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" ${mgoal:+--goal "$mgoal"} --source 2>/dev/null) || mrc=$?
   fi
-  [ "$mrc" = 0 ] || mrow=
-  case $mrow in *$'\t'*) msrc=${mrow#*$'\t'} ;; esac
+  case $mrow in *$'\t'file|*$'\t'cost-mode|*$'\t'kit|*$'\t'flag) msrc=${mrow#*$'\t'} ;; esac
+  if [ "$mrc" != 0 ] || { [ "$modelflag" = 0 ] && [ -z "$msrc" ]; }; then
+    mrow= msrc=
+    if [ "$modelflag" = 1 ]; then
+      printf 'fleet: could not resolve the model source for %s (%s); keeping --model\n' "$role" "$cli" >&2
+    elif [ "$cli" != claude ]; then
+      printf 'fleet: could not resolve the model for %s (%s); using the CLI default\n' "$role" "$cli" >&2
+    fi
+  fi
   if [ "$modelflag" = 1 ]; then
     modelsrc=flag
     # Replaying the same model on a resume keeps the source stored with that model.
@@ -1117,11 +1145,6 @@ cmd_launch() {
         rflags="$rflags --plugin-dir $(printf '%q' "$ROOT")"
       fi ;;
     codex)
-      # issue #175: install/codex.sh puts an execpolicy rule in $CODEX_HOME/rules that forbids outbox approve/send in
-      # every codex session (codex has no per-profile rules, and forbidden beats allow), so OUTBOX cannot send on codex
-      if [ "$role" = outbox ] && [ -f "$codex_home/rules/fleet-outbox.rules" ]; then
-        die "role outbox can't run on codex: $codex_home/rules/fleet-outbox.rules forbids outbox approve and send in every codex session (codex rules are global, not per profile); launch OUTBOX with --cli claude, opencode, kiro or agy"
-      fi
       if [ -f "$codex_home/fleet-$role.config.toml" ]; then rflags=" -p fleet-$role"
       elif [ "$role" = probe ]; then die "codex profile fleet-probe not installed (run install/codex.sh); a probe lane never launches without its allowlist"
       elif [ "$transport" != acp ]; then printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "$codex_home" "$role" "$role" >&2; fi  # acp: lib/fleet_acp_codex.py falls back to the kit profile and warns

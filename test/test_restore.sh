@@ -142,10 +142,10 @@ t "dry run skips PARKD (status parked)" bash -c 'printf "%s\n" "$1" | grep -q "^
 t "dry run skips DONEG (goal achieved)" bash -c 'printf "%s\n" "$1" | grep -q "^DONEG  skip  goal achieved"' _ "$dry"
 t "dry run skips LIVE (live)" bash -c 'printf "%s\n" "$1" | grep -q "^LIVE  skip  live$"' _ "$dry"
 t "dry run plans the dead desks" bash -c 'printf "%s\n" "$1" | grep -q "^ROUTE  desk  desk pane dead"' _ "$dry"
-t "dry run would run desks up --resume --handoff" bash -c 'printf "%s\n" "$1" | grep -q "^would run: fleet desks up --resume --handoff .*/handoff --cli claude"' _ "$dry"
+t "dry run would run desks up --resume --handoff" bash -c 'printf "%s\n" "$1" | grep -q "^would run: fleet desks up --resume --handoff .*/handoff"' _ "$dry"
 # issue #143: ROUTE's row model no longer rides on desks up (it flattened every desk's own model)
 t "control: ROUTE's roster row carries a model" test -n "$(jq -r '.ROUTE.model // empty' "$R")"
-t "dry run passes no --model to desks up --resume" bash -c 'l=$(printf "%s\n" "$1" | grep "^would run: fleet desks up --resume"); [ -n "$l" ] && ! printf "%s" "$l" | grep -q -- "--model"' _ "$dry"
+t "dry run leaves per-desk CLI and model to desks up --resume" bash -c 'l=$(printf "%s\n" "$1" | grep "^would run: fleet desks up --resume"); [ -n "$l" ] && ! printf "%s" "$l" | grep -Eq -- "--(model|cli)"' _ "$dry"
 t "dry run would park and reopen ACT" bash -c 'printf "%s\n" "$1" | grep -q "^would run: fleet park ACT --no-compact; fleet reopen ACT"' _ "$dry"
 t "dry run ends with fleet ls" bash -c 'printf "%s\n" "$1" | grep -q "^ACT .*claude"' _ "$dry"
 [ "$FAILS" -eq "$f3" ] || printf 'dry run output:\n%s\n' "$dry"

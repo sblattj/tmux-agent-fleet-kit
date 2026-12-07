@@ -71,7 +71,6 @@ export FLEET_CLAUDE_BIN=$T/bin/claude
 R() { printf '%s/roster.json' "$FLEET_STATE"; }
 rget() { jq -r --arg n "$1" --arg f "$2" '.[$n][$f] | if . == null then "" else tostring end' "$(R)"; }
 rset() { jq --arg n "$1" --argjson x "$2" '.[$n] += $x' "$(R)" > "$(R).t" && mv "$(R).t" "$(R)"; }
-rdel() { jq --arg n "$1" --arg f "$2" '.[$n] |= del(.[$f])' "$(R)" > "$(R).t" && mv "$(R).t" "$(R)"; }
 rrow() { jq -S -c --arg n "$1" '.[$n]' "$(R)"; }
 uid() { printf '00000000-0000-4000-8000-%012d' "$1"; }
 addlane() { # name role sid [extra-json]: a legacy row (no modelSource), model opus, status parked
@@ -139,7 +138,7 @@ eq "(A) legacy desk DECIDE: modelSource cost-mode" cost-mode "$(rget DECIDE mode
 eq "(A) legacy desk DECIDE: it resumed its session" "$SAD" "$(argresume DECIDE)"
 
 # desks up --resume: the desk back to a legacy row, its pane gone
-killlane DECIDE; rset DECIDE '{"model":"opus","status":"live"}'; rdel DECIDE modelSource
+killlane DECIDE; addlane DECIDE decide "$SAD" '{"mode":"desk","status":"live"}'
 OUT=$("$FLEET" desks up --resume --only DECIDE --no-proof --dir "$W" 2>&1); RC=$?; waitcalls DECIDE 2
 eq "(A) desks up --resume, legacy desk opus, mode on: exits 0" 0 "$RC"; [ "$RC" = 0 ] || printf '    %s\n' "$OUT"
 eq "(A) desks up --resume, legacy desk opus, mode on: claude got --model sonnet" sonnet "$(argmodel DECIDE)"
@@ -149,11 +148,35 @@ mode_off
 reopen LW4; waitcalls LW4 1
 eq "(A) mode off, legacy worker opus: claude got --model opus" opus "$(argmodel LW4)"
 eq "(A) mode off, legacy worker opus: roster model opus" opus "$(rget LW4 model)"
-killlane DECIDE; rset DECIDE '{"model":"opus","status":"live"}'; rdel DECIDE modelSource
+killlane DECIDE; addlane DECIDE decide "$SAD" '{"mode":"desk","status":"live"}'
 OUT=$("$FLEET" desks up --resume --only DECIDE --no-proof --dir "$W" 2>&1); RC=$?; waitcalls DECIDE 3
 eq "(A) mode off, desks up --resume, legacy desk opus: claude got --model opus" opus "$(argmodel DECIDE)"
 eq "(A) mode off, legacy desk: roster model opus" opus "$(rget DECIDE model)"
 for n in LW1 LW2 LW3 LW4 DECIDE; do killlane "$n"; done
+
+# Pre-#418 rows recorded modelSource without effortSource. Seed one per case before its first reopen.
+for preset in on off; do
+  "mode_$preset"
+  for defaults in file kit; do
+    name=Legacy-$preset-$defaults
+    if [ "$defaults" = file ]; then
+      export FLEET_ROLES_FILE=$T/legacy-model.toml
+      printf '[model]\nworker = "haiku"\n' > "$FLEET_ROLES_FILE"
+      expected=haiku
+    else
+      export FLEET_ROLES_FILE=$NOFILE
+      expected=opus; [ "$preset" != on ] || expected=sonnet
+    fi
+    addlane "$name" worker "$SA4" '{"modelSource":"kit","status":"live"}'
+    predicted=$("$FLEET" cost-mode status --json | jq -r --arg name "$name" '.lanes[] | select(.name == $name) | .wants')
+    report=; [ "$expected" != sonnet ] || report=sonnet
+    eq "(A) $name: cost mode reports a change only when it selects one" "$report" "$predicted"
+    reopen "$name"; waitcalls "$name" 1
+    eq "(A) $name: old row uses the current configured model on reopen" "$expected" "$(argmodel "$name")"
+    killlane "$name"; rset "$name" '{"status":"parked"}'
+  done
+done
+export FLEET_ROLES_FILE=$NOFILE
 
 # Modern worker and desk rows retain effort while their inherited model follows cost mode.
 SMS=$(uid 16); mkt "$SMS" "$(asst 100 1000 100)"
@@ -167,6 +190,10 @@ for pass in on off; do
   expected=opus; [ "$pass" != on ] || expected=sonnet
   for name in MW DECIDE; do
     starts=$(ncalls "$name")
+    rset "$name" '{"status":"live"}'
+    predicted=$("$FLEET" cost-mode status --json | jq -r --arg name "$name" '.lanes[] | select(.name == $name) | .wants')
+    report=; [ "$pass" != on ] || report=sonnet
+    eq "(A) tracked $name, mode $pass: cost mode reports its own choice" "$report" "$predicted"
     reopen "$name"; waitcalls "$name" "$((starts+1))"
     eq "(A) tracked $name, mode $pass: reopen exits 0" 0 "$RC"
     eq "(A) tracked $name, mode $pass: stub model" "$expected" "$(argmodel "$name")"

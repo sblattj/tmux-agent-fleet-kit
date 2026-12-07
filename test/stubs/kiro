@@ -30,16 +30,23 @@ if not home:
     time.sleep(300)
     sys.exit(1)
 
-valued = {"--agent-engine", "--agent", "--model", "--resume-id"}
+valued = {"--agent-engine", "--agent", "--model", "--resume-id", "--effort"}
+flags = {"--trust-all-tools", "--trust-workspace"}
 opts, pos, i = {}, [], 1 if argv[:1] == ["chat"] else 0
 while i < len(argv):
     a = argv[i]
-    if a in valued and i + 1 < len(argv):
+    if a in valued:
+        if i + 1 == len(argv):
+            sys.exit("stub kiro: expected a value for " + a)
         opts[a] = argv[i + 1]; i += 2
-    elif a.startswith("--"):
+    elif a in flags:
         opts[a] = True; i += 1
+    elif a.startswith("-"):
+        sys.exit("stub kiro: unknown switch " + a)
     else:
         pos.append(a); i += 1
+if "--effort" in opts and opts["--effort"] not in {"low", "medium", "high", "xhigh", "max"}:
+    sys.exit("stub kiro: invalid effort: " + opts["--effort"])
 text = pos[-1] if pos else ""
 name = os.environ.get("FLEET_NAME", "")
 

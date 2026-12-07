@@ -419,9 +419,16 @@ def status():
             source = e.get("modelSource")
             if source == "flag" or (source == "file" and e.get("effortSource")):
                 continue
+            # Rows from before modelSource keep a custom model distinct from the mode-off default.
+            if not source and not e.get("effortSource") and e.get("model"):
+                off, _ = fleet_roles.resolve(
+                    "model", role, cli=cli, settings=s, mode={"on": False}, goal=e.get("goalFile"),
+                )
+                if e["model"] != off:
+                    continue
             want, chosen, _ = fleet_roles.explain(
                 "model", role, cli=cli, settings=s, mode=mode, goal=e.get("goalFile"),
-                file_model=source not in ("kit", "cost-mode"),
+                file_model=not e.get("effortSource") or source not in ("kit", "cost-mode"),
             )
             if chosen == "cost-mode" and e.get("model") != want:
                 out["lanes"].append({"name": name, "role": role, "model": e.get("model"), "wants": want})

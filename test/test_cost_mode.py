@@ -426,6 +426,8 @@ class TestStatus(Base):
                                  "status": "live"},
                      "WATCH": {"name": "WATCH", "role": "watch", "cli": "claude", "model": "sonnet"},
                      "AUTH": {"name": "AUTH", "role": "auth", "cli": "claude", "model": "opus", "status": "parked"},
+                     "acme-legacy-custom": {"name": "acme-legacy-custom", "role": "worker", "cli": "claude",
+                                            "model": "haiku"},
                      "acme-file": {"name": "acme-file", "role": "worker", "cli": "claude", "model": "haiku",
                                    "modelSource": "file", "effortSource": "kit"},
                      "acme-flag": {"name": "acme-flag", "role": "worker", "cli": "claude", "model": "haiku",

@@ -153,10 +153,19 @@ shows_defaults() {
 t "roles show reports both CLI choices and effort provenance" shows_defaults
 dry D11 prompt "$T/prompt.txt" --cli opencode --effort medium
 t "a CLI without a launch effort setting refuses the flag" has "$ERR" "opencode does not support a launch effort setting"
+outbox_preflight() {
+  local output rc=0
+  output=$("$FLEET" desks up --no-proof --dir "$T" --only ROUTE,DECIDE,OUTBOX --dry-run 2>&1) || rc=$?
+  [ "$rc" != 0 ] && has "$output" "role outbox can't run on codex" && hasnt "$output" "would run:"
+}
+dry D12 desk "Run the desk." --role outbox
+t "direct Codex OUTBOX is refused without the rules file" has "$ERR" "role outbox can't run on codex"
+t "desks up preflights Codex OUTBOX without the rules file" outbox_preflight
 mkdir -p "$CODEX_HOME/rules"
 cp "$HERE/../roles/codex-outbox-deny.rules" "$CODEX_HOME/rules/fleet-outbox.rules"
 dry D12 desk "Run the desk." --role outbox
 t "the configured desk CLI preserves the Codex OUTBOX refusal" has "$ERR" "role outbox can't run on codex"
+t "desks up preflights Codex OUTBOX with the rules file" outbox_preflight
 
 # A failed resolver is distinct from an invalid launch flag.
 mkdir -p "$T/shim"
@@ -177,16 +186,48 @@ t "roles show failure uses Claude without a flag" has "$DOUT" "launch --cli clau
 DOUT=$(PATH="$T/shim:$PATH" "$FLEET" desks up --no-proof --dir "$T" --only ROUTE --cli codex --dry-run 2>&1)
 t "roles show failure honors the explicit desk CLI" has "$DOUT" "launch --cli codex"
 
+cat > "$T/shim/python3" <<SHIM
+#!/usr/bin/env bash
+case " \$* " in
+  *fleet_roles.py\ get\ cli\ *|*fleet_roles.py\ get\ model\ *) exit 3 ;;
+  *fleet_roles.py\ show\ --json*) echo 'invalid json'; exit 0 ;;
+esac
+exec "$REALPY" "\$@"
+SHIM
+PATH="$T/shim:$PATH" dry D14 prompt "$T/prompt.txt"
+t "worker CLI lookup failure warns" has "$ERR" "could not resolve CLI"
+t "worker CLI lookup failure falls back to Claude" uses claude
+PATH="$T/shim:$PATH" dry D15 prompt "$T/prompt.txt" --cli codex
+t "Codex model lookup failure warns" has "$ERR" "could not resolve the model"
+t "Codex model lookup failure uses the native model" hasnt "$OUT" " -m "
+DOUT=$(PATH="$T/shim:$PATH" "$FLEET" desks up --no-proof --dir "$T" --only ROUTE --dry-run 2>&1)
+t "malformed desk JSON warns" has "$DOUT" "could not resolve desk defaults"
+t "malformed desk JSON uses Claude" has "$DOUT" "launch --cli claude"
+
+stub_rejects() {
+  python3 -c '
+import subprocess, sys
+result = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, capture_output=True, timeout=3)
+sys.exit(not (result.returncode != 0 and b"unknown switch" in result.stderr))
+' "$@"
+}
+t "Kiro stub refuses an unknown flag" stub_rejects "$HERE/stubs/kiro" chat --unexpected-switch < /dev/null
+t "agy stub refuses an unknown flag" stub_rejects "$HERE/stubs/agy" --unexpected-switch < /dev/null
+dry D16 prompt "$T/prompt.txt" --cli kiro --effort bogus
+t "Kiro invalid effort has a fleet-level refusal" has "$ERR" "invalid effort level for kiro"
+dry D17 prompt "$T/prompt.txt" --cli agy --effort bogus
+t "agy invalid effort has a fleet-level refusal" has "$ERR" "invalid effort level for agy"
+
 # Record argv per lane so ROUTE and DECIDE cannot overwrite each other's evidence.
 CLI_TEST_ARGV=$T/argv
 mkdir -p "$CLI_TEST_ARGV"
 # Wrapper paths also carry the fixture paths into the private tmux server's existing environment.
-for cli in claude codex kiro; do
+for cli in claude codex kiro agy; do
   wrapper=$T/stub-$cli
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > %q/"${FLEET_NAME:?}"\nexec %q "$@"\n' "$CLI_TEST_ARGV" "$HERE/stubs/$cli" > "$wrapper"
   chmod +x "$wrapper"
 done
-export FLEET_CLAUDE_BIN=$T/stub-claude FLEET_CODEX_BIN=$T/stub-codex FLEET_KIRO_BIN=$T/stub-kiro
+export FLEET_CLAUDE_BIN=$T/stub-claude FLEET_CODEX_BIN=$T/stub-codex FLEET_KIRO_BIN=$T/stub-kiro FLEET_AGY_BIN=$T/stub-agy
 await_argv() {
   local name=$1 i
   for i in $(seq 1 100); do
@@ -201,12 +242,25 @@ arg_is() {
     last == flag && $0 == value { found=1 } { last=$0 } END { exit !found }
   ' "$CLI_TEST_ARGV/$name"
 }
+stub_ready() {
+  local name=$1 pattern=$2 pane i
+  pane=$(jq -r --arg name "$name" '.[$name].pane' "$FLEET_STATE/roster.json")
+  for i in $(seq 1 100); do
+    if tmux -L "$FLEET_TMUX_SOCKET" capture-pane -p -t "$pane" 2>/dev/null | grep -qF "$pattern"; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
 start() { local name=$1; shift; "$FLEET" launch --no-proof --dir "$T" "$@" "$name" prompt "$T/prompt.txt" >"$T/start.log" 2>&1 || { cat "$T/start.log"; return 1; }; }
 up() { "$FLEET" desks up --no-proof --dir "$T" "$@" >"$T/desk.log" 2>&1 || { cat "$T/desk.log"; return 1; }; }
 
 t "launch Kiro worker using file defaults" start FWK
 t "Kiro stub receives the file model" arg_is FWK --model test-kiro
 t "Kiro stub receives the file effort" arg_is FWK --effort low
+t "Kiro stub starts a session after parsing effort" stub_ready FWK "stub kiro: session"
+t "agy accepts a supported effort flag" start FWA --cli agy --effort xhigh
+t "agy stub receives the explicit effort" arg_is FWA --effort xhigh
+t "agy stub starts a conversation after parsing effort" stub_ready FWA "stub agy: conversation"
 t "launch worker with all flags overriding the file" start FWC --cli claude --model flag-model --effort max
 t "Claude stub receives the flag model" arg_is FWC --model flag-model
 t "Claude stub receives the flag effort" arg_is FWC --effort max
@@ -237,6 +291,13 @@ t "reopen Codex worker after editing settings" "$FLEET" reopen FCX --no-proof
 t "reopened Codex worker receives its original model" arg_is FCX -m old-model
 t "reopened Codex worker receives its original effort" arg_is FCX -c model_reasoning_effort=low
 t "reopened Codex worker resumes the roster session" arg_is FCX resume "$sid"
+desk_rc=0
+desk_out=$("$FLEET" desks up --no-proof --dir "$T" --resume --only DECIDE --reopen DECIDE --cli claude --model opus --effort high --dry-run 2>&1) || desk_rc=$?
+t "conflicting desk resume CLI fails" test "$desk_rc" != 0
+t "conflicting desk resume names the saved CLI" has "$desk_out" "DECIDE keeps its saved CLI codex"
+t "conflicting desk resume prints no launch" hasnt "$desk_out" "would run:"
+dry DECIDE resume "$sid" --cli claude --role decide --model opus --effort high
+t "direct desk resume also rejects a conflicting CLI" has "$ERR" "DECIDE keeps its saved CLI codex"
 t "restart Codex desk after editing settings" up --resume --only DECIDE --reopen DECIDE
 t "restarted Codex desk receives its original model" arg_is DECIDE -m test-codex
 t "restarted Codex desk receives its original effort" arg_is DECIDE -c model_reasoning_effort=medium
