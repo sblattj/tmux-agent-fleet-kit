@@ -24,14 +24,15 @@ missing = name.endswith("MISSING")
 startup = argv[-1] if argv and argv[-1].startswith("/goal ") else ""
 path = home / "sessions" / f"rollout-stub-{sid}.jsonl"
 path.parent.mkdir(parents=True, exist_ok=True)
+with sqlite3.connect(home / "goals_1.sqlite") as db:
+    db.execute("create table if not exists thread_goals (thread_id text primary key, status text, objective text, goal_id text)")
 if missing:
-    # Give the workspace scan a newer, unrelated active goal. The real pane never records a goal.
+    # Give the workspace scan an unrelated active goal with the same objective.
     decoy = str(uuid.uuid4())
     objective = (state / "launch" / f"{name}.txt").read_text().strip().removeprefix("/goal ")
     (path.parent / f"rollout-decoy-{decoy}.jsonl").write_text(
         json.dumps({"payload": {"cwd": os.getcwd(), "id": decoy}}) + "\n")
     with sqlite3.connect(home / "goals_1.sqlite") as db:
-        db.execute("create table if not exists thread_goals (thread_id text primary key, status text, objective text, goal_id text)")
         db.execute("insert into thread_goals values (?, 'active', ?, ?)", (decoy, objective, decoy))
 rollout = path.open("a")
 rollout.write(json.dumps({"type": "session_meta", "payload": {"cwd": os.getcwd(), "id": sid}}) + "\n")
@@ -85,7 +86,6 @@ while True:
             continue
         if draft.startswith("/goal ") and not missing:
             with sqlite3.connect(home / "goals_1.sqlite") as db:
-                db.execute("create table if not exists thread_goals (thread_id text primary key, status text, objective text, goal_id text)")
                 db.execute("insert or replace into thread_goals values (?, 'active', ?, ?)", (sid, draft[6:], str(uuid.uuid4())))
         draft = ""
     draw()

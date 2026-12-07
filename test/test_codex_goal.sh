@@ -60,7 +60,7 @@ if [ "$rc" -ne 0 ]; then printf '%s\n' "$out"; fi
 
 rc=0
 out=$("$FLEET" launch --cli codex --dir "$T/work" CX424UPDATE goal "$T/condition.txt" 2>&1) || rc=$?
-verdict 'launch reports the update menu' grep -qi '^FAIL .*update' <<< "$out"
+verdict 'launch reports the update menu' grep -q '^FAIL .*Codex shows its update menu$' <<< "$out"
 verdict 'update menu receives no input' test ! -s "$FLEET_STATE/CX424UPDATE.keys"
 verdict 'failed activation leaves no live pane' no_live_pane CX424UPDATE
 if [ "$rc" -ne 0 ]; then printf '%s\n' "$out"; fi
