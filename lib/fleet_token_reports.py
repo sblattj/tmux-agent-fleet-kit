@@ -1,6 +1,6 @@
 """Local reports over the existing fleet burn readers (issue #420)."""
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import os
 import re
@@ -14,6 +14,7 @@ from fleet_side_usage import result_tokens
 
 ACCOUNT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 READABLE = ("claude", "codex")
+TOP_LIMIT = 20
 HISTORY_LIMIT = 30
 RESET_JITTER_SECONDS = 60
 CODEX_STALE_POINTS = 1
@@ -128,9 +129,13 @@ def role_kind(lane):
     return "desk" if lane.get("role") in burn.DESK_ROLES else "lane"
 
 
-def user_rank(row):
+def user_output(row):
     tokens = row["tokens"]
-    out = tokens["out"] if tokens is not None else row.get("sideUsage", {}).get("out")
+    return tokens["out"] if tokens is not None else row.get("sideUsage", {}).get("out")
+
+
+def user_rank(row):
+    out = user_output(row)
     return out is None, -(out or 0), row["kind"], row["name"] or ""
 
 
@@ -196,18 +201,24 @@ def projection_segment(history, resets, stale_points):
     return segment, stale
 
 
+def estimate(status, basis, run_out_at=None):
+    return {"status": status, "runOutAt": run_out_at, "basis": basis}
+
+
 def project(segment):
     at, used, resets = segment[-1]
     if used >= 100:
-        return {"runOutAt": None, "basis": "already exhausted at the latest reading"}
+        return estimate("exhausted", "share spent at the latest reading")
     if len(segment) < 2:
-        return {"runOutAt": None, "basis": "needs two readings in the current usage segment"}
+        return estimate("unknown", "needs two readings in the current usage segment")
     first_at, first_used, _ = segment[0]
     if first_used == used:
-        return {"runOutAt": None, "basis": "no increase measured"}
+        return estimate("unknown", "no increase measured")
     projected = at + (100 - used) * (at - first_at) / (used - first_used)
-    return {"runOutAt": burn.iso(projected) if projected < resets else None,
-            "basis": "rate from " + burn.iso(first_at) + ("; beyond reset" if projected >= resets else "")}
+    basis = "rate from " + burn.iso(first_at)
+    if projected >= resets:
+        return estimate("lasts_until_reset", basis)
+    return estimate("runs_out_before_reset", basis, burn.iso(projected))
 
 
 def recent_changes(history):
@@ -251,7 +262,7 @@ def weekly_report(since, until, now, source, all_history):
         shown = history if all_history else recent_changes(history)
         item = {"history": [sample_row(s) for s in shown], "historyOmitted": len(history) - len(shown),
                 "latest": None, "remainingPercent": None, "staleReadingsIgnored": 0,
-                "estimate": {"runOutAt": None, "basis": "no reading for the current weekly window"}}
+                "estimate": estimate("unknown", "no reading for the current weekly window")}
         active = [s for s in history if s[2] > until]
         if active:
             segment, stale = projection_segment(history, active[-1][2], CODEX_STALE_POINTS if name == "codex" else 0)
@@ -262,7 +273,7 @@ def weekly_report(since, until, now, source, all_history):
     return d
 
 
-def show(mode, d):
+def show(mode, d, top_limit):
     print("%s | %s to %s UTC" % (d["fleet"] or "unnamed fleet", d["range"]["since"], d["range"]["until"]))
     if mode == "weekly":
         if d["historyLimit"] is None:
@@ -273,7 +284,9 @@ def show(mode, d):
             left, estimate = account["remainingPercent"], account["estimate"]
             print("%s weekly share left: %s | run-out estimate: %s (%s)" % (
                 name, "unknown" if left is None else "%g%%" % left,
-                estimate["runOutAt"] or "unknown", estimate["basis"]))
+                estimate["runOutAt"] or {"lasts_until_reset": "lasts until the reset",
+                                         "exhausted": "already exhausted",
+                                         "unknown": "unknown"}[estimate["status"]], estimate["basis"]))
             for row in account["history"]:
                 print("  %s: %g%% left, resets %s" % (row["at"], row["remainingPercent"], row["resetsAt"]))
             if account["historyOmitted"]:
@@ -289,8 +302,10 @@ def show(mode, d):
         for row in d["hours"]:
             print("%s | %s" % (row["hour"], burn.cells(row["observed"])))
     else:
+        ranked = [row for row in d["users"] if user_output(row) is not None]
+        shown = ranked[:top_limit]
         print("Ranked by output tokens")
-        for row in d["users"]:
+        for row in shown:
             label = " ".join(x for x in (row["kind"], row["name"]) if x)
             if "sideUsage" in row:
                 side = row["sideUsage"]
@@ -299,6 +314,14 @@ def show(mode, d):
                     side["out"] if side["out"] is not None else "unknown", side["unknownRuns"]))
             else:
                 print("%s | %s" % (label, burn.cells(row["tokens"])))
+        if len(shown) < len(ranked):
+            print("Showing %d of %d ranked rows; use --limit N or --all" % (len(shown), len(ranked)))
+        unknown = Counter(row["kind"] for row in d["users"] if user_output(row) is None)
+        names = (("lane", "lane"), ("desk", "desk"), ("sides", "side-run row"))
+        if unknown:
+            print("Unknown usage: " + ", ".join(
+                "%d %s%s" % (unknown[kind], name, "s" if unknown[kind] != 1 else "")
+                for kind, name in names if unknown[kind]))
     print("Total | %s" % burn.cells(d["observed"]))
     print("Claude counts are a floor. Unreadable CLIs: %s. Side runs without timed usage: %d." % (
         ", ".join(d["coverage"]["unreadableClis"]), d["coverage"]["unbucketedSideRuns"]))
@@ -321,13 +344,25 @@ def main(argv, now):
     parser.add_argument("--since", default="14d" if mode == "weekly" else "24h",
                         help="ISO timestamp or duration before --until (e.g. 48h, 7d, 2w; default: %(default)s)")
     parser.add_argument("--until", help="ISO timestamp (default: now)")
-    parser.add_argument("--json", action="store_true", help="machine-readable report; null is unknown")
+    if mode == "top":
+        parser.add_argument("--json", action="store_true", help="complete report, including all unknown rows; null is unknown")
+        listing = parser.add_mutually_exclusive_group()
+        listing.add_argument("--limit", type=int, metavar="N", default=TOP_LIMIT,
+                             help="limit ranked text rows (default: %(default)s); JSON always includes every row")
+        listing.add_argument("--all", action="store_true", help="show every ranked row in text")
+    else:
+        parser.add_argument("--json", action="store_true", help="machine-readable report; null is unknown")
     if mode == "weekly":
         parser.add_argument("--source", help="optional JSONL history file; records have account, at, usedPercent, resetsAt")
         parser.add_argument("--all-history", action="store_true",
                             help="show every deduplicated reading in text and JSON (default: up to %d changes per account)"
                                  % HISTORY_LIMIT)
     args = parser.parse_args(rest)
+    top_limit = None
+    if mode == "top":
+        if args.limit < 1:
+            parser.error("--limit must be positive; see --help")
+        top_limit = None if args.all else args.limit
     since, until = select_window(args, parser, now)
     if mode == "weekly":
         d = weekly_report(since, until, now, args.source, args.all_history)
@@ -336,5 +371,5 @@ def main(argv, now):
     if args.json:
         print(json.dumps(d, indent=1, allow_nan=False))
     else:
-        show(mode, d)
+        show(mode, d, top_limit)
     return 0

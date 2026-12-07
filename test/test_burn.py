@@ -414,7 +414,7 @@ class TokenReports(Base):
             ("desk", "WATCH", k(7, 0, 3, 8)),
             ("lane", "opaque", None),
         ])
-        self.assertIn("opaque", self.cli("top", "--since", "26h"))
+        self.assertIn("Unknown usage: 1 lane", self.cli("top", "--since", "26h"))
 
     def test_empty_usage_is_unknown_and_invalid_ranges_have_help(self):
         d = json.loads(self.cli("hourly", "--json"))
@@ -437,6 +437,7 @@ class TokenReports(Base):
         self.assertEqual(d["accounts"]["sample"]["remainingPercent"], 40)
         self.assertEqual([r["remainingPercent"] for r in d["accounts"]["sample"]["history"]], [60, 40])
         self.assertEqual(d["accounts"]["sample"]["estimate"]["runOutAt"], "2026-12-02T08:00:00Z")
+        self.assertEqual(d["accounts"]["sample"]["estimate"]["status"], "runs_out_before_reset")
         self.assertIsNone(d["accounts"]["claude"]["remainingPercent"])
         self.assertIsNone(d["accounts"]["codex"]["remainingPercent"])
         self.assertIn("estimate", self.cli("weekly").lower())
@@ -473,7 +474,7 @@ class TokenReports(Base):
         d = json.loads(self.cli("weekly", "--source", source, "--json"))
         self.assertEqual(d["accounts"]["sample"]["remainingPercent"], 89)
         self.assertIsNone(d["accounts"]["sample"]["estimate"]["runOutAt"])
-        self.assertIn("beyond reset", d["accounts"]["sample"]["estimate"]["basis"])
+        self.assertEqual(d["accounts"]["sample"]["estimate"]["status"], "lasts_until_reset")
         self.assertIsNone(d["accounts"]["retired"]["remainingPercent"])
         self.assertEqual(d["accounts"]["retired"]["history"][0]["remainingPercent"], 45)
         d = json.loads(self.cli("weekly", "--source", source + ".missing", "--json"))
@@ -556,6 +557,39 @@ class TokenReports(Base):
         a = json.loads(self.cli("weekly", "--json"))["accounts"]["codex"]
         self.assertEqual(a["remainingPercent"], 80)
         self.assertEqual(a["estimate"]["runOutAt"], "2026-12-01T20:00:00Z")
+
+
+    def test_top_text_limits_ranked_rows_and_summarizes_unknowns_while_json_is_complete(self):
+        for n in range(1, 23):
+            name = "example-%02d" % n
+            self.lane(name, name)
+            self.claude_file(name, [self.msg(name, 600, o=n)])
+        self.lane("opaque-a", "missing-a")
+        self.lane("opaque-b", "missing-b", status="parked")
+        self.lane("WATCH", "missing-desk", role="watch", cli="kiro")
+
+        text = self.cli("top")
+        ranked = [line.split(" |", 1)[0] for line in text.splitlines() if line.startswith("lane example-")]
+        self.assertEqual(ranked, ["lane example-%02d" % n for n in range(22, 2, -1)])
+        self.assertIn("2 lanes, 1 desk", text)
+        self.assertNotIn("opaque-", text)
+        self.assertEqual(int(next(l for l in text.splitlines() if l.startswith("Total |")).split()[-1]), 253)
+        self.assertEqual(self.cli("top", "--limit", "2").count("lane example-"), 2)
+        self.assertEqual(self.cli("top", "--all").count("lane example-"), 22)
+        d = json.loads(self.cli("top", "--limit", "2", "--json"))
+        self.assertEqual(len(d["users"]), 25)
+        self.assertEqual(d["observed"], k(o=253))
+        self.assertIsNone(next(row for row in d["users"] if row["name"] == "opaque-a")["tokens"])
+        self.assertIn("complete", self.cli("top", "--help"))
+        self.assertIn("--limit", self.cli("top", "--limit", "0", rc=2))
+
+    def test_weekly_distinguishes_lasts_until_reset_from_unavailable_estimate(self):
+        self.rollout("s1", [self.count(7200, 0, 0, 0, pct=5), self.count(0, 0, 0, 0, pct=6)])
+        d = json.loads(self.cli("weekly", "--json"))["accounts"]
+        self.assertEqual(d["codex"]["estimate"]["status"], "lasts_until_reset")
+        self.assertIsNone(d["codex"]["estimate"]["runOutAt"])
+        self.assertEqual(d["claude"]["estimate"]["status"], "unknown")
+        self.assertIn("run-out estimate: lasts until the reset", self.cli("weekly"))
 
 
 if __name__ == "__main__":
