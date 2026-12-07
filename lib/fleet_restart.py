@@ -611,7 +611,13 @@ class Restart:
         return not e or (e.get("status") in ("parked", "done") and not e.get("restorePending"))
 
     def back_command(self, name, e):
-        return "fleet reopen %s%s" % (name, "" if e.get("session_id") else " --fresh")
+        """What brings it back as things stand now: fleet reopen refuses a missing folder, and a row whose pane is open."""
+        cmd = "un: fleet reopen %s%s" % (name, "" if e.get("session_id") else " --fresh")
+        if e.get("dir") and not os.path.isdir(e["dir"]):
+            return "Put %s back, then r%s" % (e["dir"], cmd)
+        if e.get("transport") != "acp" and e.get("pane") in self.panes():
+            return "Its pane %s is open with something else in it: look, close it if it is not needed, then r%s" % (e["pane"], cmd)
+        return "R" + cmd
 
     def desk_lines(self):
         """The lines about desks and lanes: [(result, text, does running it again help)]"""
@@ -625,7 +631,7 @@ class Restart:
                 noted.append("%s is parked" % n if e else "%s has no roster row" % n)
                 continue
             if not self.alive(n, e, panes, table):
-                bad.append(("%s is down: %s. Run: %s" % (n, self.why_not(n, e), self.back_command(n, e)), True))
+                bad.append(("%s is down: %s. %s" % (n, self.why_not(n, e), self.back_command(n, e)), True))
                 continue
             up += 1
             was = (self.rec["live"].get(n) or {}).get("session_id")
@@ -652,7 +658,7 @@ class Restart:
             elif self.gone_on_purpose(e):
                 noted.append("%s was parked since" % n if e else "%s was forgotten since" % n)
             else:
-                bad.append("%s is not back: %s. Run: %s" % (n, self.why_not(n, e), self.back_command(n, e)))
+                bad.append("%s is not back: %s. %s" % (n, self.why_not(n, e), self.back_command(n, e)))
         note = " (%s)" % ", ".join(noted) if noted else ""
         out += [("FAIL", "lane " + t, True) for t in bad] or \
             [("PASS", "every lane that was live is back: %d of %d%s" % (up, len(lanes), note), False)]
