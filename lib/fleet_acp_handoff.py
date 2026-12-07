@@ -25,7 +25,6 @@ import collections
 import glob
 import json
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -171,7 +170,7 @@ def claude_transcript(sid):
 
 
 # ------------------------------------------------------------------ the native script
-def native_script(name, cli, noproof):
+def native_script(name, noproof):
     """The tmux transport's window script for this lane, from fleet reopen NAME --native-script (it calls the launcher
     with --dry-run --transport tmux and the reopen's own flags, so today's danger, role and env flags all come along)."""
     argv = [fleet_bin(), "reopen", name, "--native-script"] + (["--no-proof"] if noproof else [])
@@ -190,13 +189,9 @@ def native_script(name, cli, noproof):
             body.append(line)
     if not body:
         die("fleet reopen %s --native-script printed no script" % name)
-    text = "\n".join(body) + "\n"
-    if cli == "codex":
-        # design 2.4: a daemon-backed codex TUI leaves thread_active_writer for ~2 min after it exits, --no-daemon ~4 s
-        text, n = re.subn(r"(?m)^(.*\S) resume (\S+)$", r"\1 resume --no-daemon \2", text, count=1)
-        if n != 1:
-            die("codex native script has no 'resume SID' line to add --no-daemon to")
-    return text
+    # Codex's native launcher already disables the daemon, so the writer is released when its pane exits.
+    return "\n".join(body) + "\n"
+
 
 
 # ------------------------------------------------------------------ handoff (caller side)
@@ -242,7 +237,7 @@ def handoff(argv):
     if live and not stop:
         die("%s's ACP host is live and holds the writer lock on session %s; handoff refused "
             "(fleet acp handoff %s --stop ends the host first)" % (name, sid, name))
-    script = native_script(name, cli, noproof)  # before anything stops: a failure here changes nothing
+    script = native_script(name, noproof)  # before anything stops: a failure here changes nothing
     if live:
         try:
             H.request(name, {"verb": "stop"}, 30.0)

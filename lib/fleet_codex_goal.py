@@ -38,10 +38,11 @@ def _screen(pane):
     return "other", lines, x, y
 
 
-def _draft(pane, command):
+def _draft(pane):
+    """Visible composer text and whether its first rows are clipped."""
     state, lines, x, y = _screen(pane)
     if state != "other" or x < 2 or not lines[y]:
-        return False
+        return "", False
     rows = []
     for line in reversed(lines[:y + 1]):
         if line.startswith("› "):
@@ -49,13 +50,11 @@ def _draft(pane, command):
             # Codex redraws the prompt glyph on the first visible row and puts ↑ at its right edge.
             clipped = text.endswith("↑")
             rows.append(text.removesuffix("↑") if clipped else text)
-            visible = "".join("".join(reversed(rows)).split())
-            want = "".join(command.split())
-            return want.endswith(visible) and len(visible) >= 32 if clipped else want == visible
+            return mesh._squash("".join(reversed(rows))), clipped
         if not line.startswith("  "):
-            return False
+            break
         rows.append(line[2:])
-    return False
+    return "", False
 
 
 def _poll(check, seconds):
@@ -82,7 +81,9 @@ def _submit(pane, command, wait, permitted):
     def landed(text):
         if not permitted() or mesh.human_active(pane):
             raise RuntimeError("the input box is no longer available")
-        return _draft(pane, text)
+        visible, clipped = _draft(pane)
+        want = mesh._squash(text)
+        return want.endswith(visible) and len(visible) >= 32 if clipped else want == visible
 
     if not _poll(ready, wait):
         raise RuntimeError("Codex did not show an empty input box")
@@ -90,15 +91,28 @@ def _submit(pane, command, wait, permitted):
         if not locked or not ready():
             raise RuntimeError("the input box became busy before typing")
         prefix, rest = command.split(" ", 1)
-        ok, _ = mesh._deliver_text(pane, prefix + " ", paste=False)
-        if not ok or not _poll(lambda: landed(prefix), 5):
-            raise RuntimeError("Codex did not display the typed slash command prefix")
-        ok, _ = mesh._deliver_text(pane, rest, paste=False)
-        if not ok or not _poll(lambda: landed(command), 5):
-            raise RuntimeError("Codex did not display the typed slash command")
-        ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "Enter"))
-        if not ok:
-            raise RuntimeError("could not submit the Codex slash command")
+        attempted = prefix
+        draw_wait = mesh._env_float("FLEET_GOAL_REARM_LAND", 5)
+        try:
+            ok, _ = mesh._deliver_text(pane, prefix + " ", paste=False)
+            if not ok or not _poll(lambda: landed(prefix), draw_wait):
+                raise RuntimeError("Codex did not display the typed slash command prefix")
+            attempted = command
+            ok, _ = mesh._deliver_text(pane, rest, paste=False)
+            if not ok or not _poll(lambda: landed(command), draw_wait):
+                raise RuntimeError("Codex did not display the typed slash command")
+            ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "Enter"))
+            if not ok:
+                raise RuntimeError("could not submit the Codex slash command")
+        except RuntimeError as error:
+            # The composer was empty under our lock. Clear only a visible, unclipped prefix of our typing.
+            if permitted() and not mesh.human_active(pane):
+                visible, clipped = _draft(pane)
+                if not clipped and visible.startswith(prefix) and mesh._squash(attempted).startswith(visible):
+                    ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "C-u"))
+                    if ok and _poll(lambda: _screen(pane)[0] == "empty", 1):
+                        raise RuntimeError(f"{error}; cleared its partial Codex draft") from error
+            raise
 
 
 def codex_home(name):
@@ -110,13 +124,16 @@ def codex_home(name):
     return Path(override or os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
 
 
-def goal_row(name, sid):
-    db = codex_home(name) / "goals_1.sqlite"
+def read_goal_row(db, sid):
     try:
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
             return conn.execute("select status, objective, goal_id from thread_goals where thread_id=?", (sid,)).fetchone()
     except sqlite3.Error:
         return None
+
+
+def goal_row(name, sid):
+    return read_goal_row(codex_home(name) / "goals_1.sqlite", sid)
 
 
 def _processes(root):
@@ -138,21 +155,32 @@ def _open_files(root):
             try:
                 for fd in Path("/proc", str(pid), "fd").iterdir():
                     try:
-                        yield os.readlink(fd)
-                    except OSError:
+                        info = fd.parent.parent / "fdinfo" / fd.name
+                        flags = next(line.split()[1] for line in info.read_text().splitlines()
+                                     if line.startswith("flags:"))
+                        if (int(flags, 8) & os.O_ACCMODE) in (os.O_WRONLY, os.O_RDWR):
+                            yield os.readlink(fd)
+                    except (OSError, StopIteration):
                         continue
             except OSError:
                 continue
     else:
         if not shutil.which("lsof"):
             raise RuntimeError("lsof is required to identify the Codex session on this host")
-        out = subprocess.run(["lsof", "-nP", "-Fn", "-p", ",".join(map(str, pids))],
+        out = subprocess.run(["lsof", "-nP", "-Ffan", "-p", ",".join(map(str, pids))],
                              capture_output=True, text=True, timeout=4).stdout
-        yield from (line[1:] for line in out.splitlines() if line.startswith("n"))
+        writable = False
+        for line in out.splitlines():
+            if line.startswith(("f", "p")):
+                writable = False
+            elif line.startswith("a"):
+                writable = line[1:] in ("w", "u")
+            elif line.startswith("n") and writable:
+                yield line[1:]
 
 
 def pane_session(name, pane):
-    """Use Codex's open rollout, tied to this pane's process tree. Another lane can share its cwd and goal."""
+    """Use the writable rollout in this pane's tree. Readers and other panes cannot establish its session ID."""
     root = mesh._tmux_out("display-message", "-p", "-t", pane, "#{pane_pid}")
     if not root or not root.strip().isdigit():
         return None
@@ -185,7 +213,15 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None)
                 return expected_sid
             raise RuntimeError("the session already has a different active goal")
 
-    _submit(pane, command, wait, permitted)
+    def same_session():
+        return permitted() and (not expected_sid or pane_session(name, pane) == expected_sid)
+
+    try:
+        _submit(pane, command, wait, same_session)
+    except RuntimeError as error:
+        if expected_sid and permitted() and pane_session(name, pane) != expected_sid:
+            raise RuntimeError("the Codex pane switched away from the roster session during re-arm") from error
+        raise
 
     def confirmed():
         if not permitted():
@@ -204,21 +240,49 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None)
     return sid
 
 
+def _reported_ui(pane, owned, wait):
+    def drawn():
+        if not owned():
+            raise RuntimeError("Codex UI did not start in a live pane")
+        state, lines, _, _ = _screen(pane)
+        if state in ("update menu", "workspace trust"):
+            raise RuntimeError("Codex shows its %s" % state)
+        if state == "empty":
+            return "empty"
+        if any(line.startswith("  >_ OpenAI Codex") or "? for shortcuts" in line for line in lines):
+            return "busy"
+        return None
+
+    state = _poll(drawn, wait)
+    if not state:
+        raise RuntimeError("Codex UI did not draw before the startup deadline")
+    return state
+
+
 def main(argv):
+    if argv[0] == "check-db":
+        row = read_goal_row(Path(argv[1]), argv[2])
+        return 0 if row and row[0] in ("active", "complete") else 1
+
     action, name, pane, wait, *extra = argv
 
     def owned():
         entry = mesh.load_roster().get(name) or {}
-        return entry.get("pane") == pane and not mesh.not_own_pane(name, entry)
+        po = mesh.pane_owner()
+        return entry.get("pane") == pane and po.entry_state(name, entry, no_dead=True) == po.OWN
 
     try:
         if action == "session":
+            if _reported_ui(pane, owned, float(wait)) == "empty":
+                try:
+                    _submit(pane, "/rename " + name, 0, owned)
+                except RuntimeError:
+                    _reported_ui(pane, owned, 0)
             sid = _poll(lambda: pane_session(name, pane) if owned() else None, float(wait))
-            if not sid:
-                return 1
-            print(sid)
-        elif action == "rename":
-            _submit(pane, "/rename " + name, float(wait), owned)
+            if not owned():
+                raise RuntimeError("Codex UI exited before session discovery finished")
+            if sid:
+                print(sid)
         else:
             condition_file, confirm = extra
             _submit(pane, "/rename " + name, float(wait), owned)

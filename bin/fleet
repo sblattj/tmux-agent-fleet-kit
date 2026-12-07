@@ -906,6 +906,21 @@ cmd_launch() {
     done <<< "$hout"
   fi
   for e in ${envs[@]+"${envs[@]}"}; do env_add "$e" "--env"; done
+  local codex_home=${CODEX_HOME:-$HOME/.codex}
+  if [ "$cli" = codex ] && [ "$transport" = tmux ]; then
+    local lane_home=$HOME ce
+    codex_home=${CODEX_HOME:-}
+    for ce in ${ENVK[@]+"${!ENVK[@]}"}; do
+      case ${ENVK[$ce]} in
+        HOME) lane_home=${ENVV[$ce]} ;;
+        CODEX_HOME) codex_home=${ENVV[$ce]} ;;
+      esac
+    done
+    # Reopen already reapplies launch.env. Store the exact home used after cd into the lane directory.
+    codex_home=$(python3 -c 'from pathlib import Path; import sys; print((Path(sys.argv[1]) / sys.argv[2]).resolve())' \
+      "$dir" "${codex_home:-$lane_home/.codex}")
+    env_add "CODEX_HOME=$codex_home" "Codex home"
+  fi
   # issue #99: CA bundle variables from the launching shell, else from FLEET_ENV_FILE (KEY=VALUE lines, read as text, never
   # sourced; only these keys). Kept in CAK/CAV, not ENVK, so launch.json never stores them; --env and the hook win.
   local CAK=() CAV=() ck cv cl chit ci
@@ -1053,12 +1068,12 @@ cmd_launch() {
     codex)
       # issue #175: install/codex.sh puts an execpolicy rule in $CODEX_HOME/rules that forbids outbox approve/send in
       # every codex session (codex has no per-profile rules, and forbidden beats allow), so OUTBOX cannot send on codex
-      if [ "$role" = outbox ] && [ -f "${CODEX_HOME:-$HOME/.codex}/rules/fleet-outbox.rules" ]; then
-        die "role outbox can't run on codex: ${CODEX_HOME:-$HOME/.codex}/rules/fleet-outbox.rules forbids outbox approve and send in every codex session (codex rules are global, not per profile); launch OUTBOX with --cli claude, opencode, kiro or agy"
+      if [ "$role" = outbox ] && [ -f "$codex_home/rules/fleet-outbox.rules" ]; then
+        die "role outbox can't run on codex: $codex_home/rules/fleet-outbox.rules forbids outbox approve and send in every codex session (codex rules are global, not per profile); launch OUTBOX with --cli claude, opencode, kiro or agy"
       fi
-      if [ -f "${CODEX_HOME:-$HOME/.codex}/fleet-$role.config.toml" ]; then rflags=" -p fleet-$role"
+      if [ -f "$codex_home/fleet-$role.config.toml" ]; then rflags=" -p fleet-$role"
       elif [ "$role" = probe ]; then die "codex profile fleet-probe not installed (run install/codex.sh); a probe lane never launches without its allowlist"
-      elif [ "$transport" != acp ]; then printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "${CODEX_HOME:-$HOME/.codex}" "$role" "$role" >&2; fi  # acp: lib/fleet_acp_codex.py falls back to the kit profile and warns
+      elif [ "$transport" != acp ]; then printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "$codex_home" "$role" "$role" >&2; fi  # acp: lib/fleet_acp_codex.py falls back to the kit profile and warns
       if [ -n "$mcpnames" ]; then # issue #87: -c mcp_servers.<name>.* overrides, one per key
         local citem
         while IFS= read -r -d '' citem; do rflags="$rflags $(printf '%q' "$citem")"; done < <(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex "${mcpargs[@]}"; printf '\0')
@@ -1153,7 +1168,6 @@ cmd_launch() {
     exports="export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
   fi
   [ -z "$SOCKET" ] || extra="$extra FLEET_TMUX_SOCKET=$(printf '%q' "$SOCKET")"
-  [ "$cli" != codex ] || [ -z "${CODEX_HOME:-}" ] || extra="$extra CODEX_HOME=$(printf '%q' "$CODEX_HOME")"
   [ -z "${FLEET_CODEX_BIN:-}" ] || extra="$extra FLEET_CODEX_BIN=$(printf '%q' "$FLEET_CODEX_BIN")"
   [ -z "${FLEET_KIRO_BIN:-}" ] || extra="$extra FLEET_KIRO_BIN=$(printf '%q' "$FLEET_KIRO_BIN")"
   [ -z "${KIRO_HOME:-}" ] || extra="$extra KIRO_HOME=$(printf '%q' "$KIRO_HOME")"
@@ -1517,17 +1531,22 @@ proof_codex() { # name pane dir mode requested-session condition-file
     if ! sid=$(python3 "$ROOT/lib/fleet_codex_goal.py" goal "$name" "$pane" "$ui" "$condition" "$PROOF_T" 2>&1); then
       why=$sid
       stop_lane_pane "$name" "$pane" >/dev/null 2>&1 || true
-      die "codex goal for $name failed: $why"
+      local listing
+      if listing=$(tm list-panes -a -F '#{pane_id}' 2>/dev/null); then
+        if grep -qxF -- "$pane" <<< "$listing"; then
+          die "codex goal for $name failed: $why; pane $pane is still open; run fleet stop $name"
+        fi
+        die "codex goal for $name failed: $why; pane $pane was closed"
+      fi
+      die "codex goal for $name failed: $why; could not verify whether pane $pane was closed (fleet ls)"
     fi
   else
-    # Prompt and resume can already be working. If the composer is busy, skip the cosmetic rename.
-    why=$(python3 "$ROOT/lib/fleet_codex_goal.py" rename "$name" "$pane" "$ui" 2>&1) || {
-      case $why in
-        "Codex shows its workspace trust") die "codex asks to trust $dir; run: install/codex.sh --trust $dir, then fleet stop $name and launch again" ;;
-        "Codex shows its update menu") die "codex shows its update menu in pane $pane" ;;
-      esac
-    }
-    sid=$(python3 "$ROOT/lib/fleet_codex_goal.py" session "$name" "$pane" "$ui" 2>/dev/null) || sid=
+    if ! sid=$(python3 "$ROOT/lib/fleet_codex_goal.py" session "$name" "$pane" "$ui" 2>&1); then
+      if [ "$sid" = "Codex shows its workspace trust" ]; then
+        die "codex asks to trust $dir; run: install/codex.sh --trust $dir, then fleet stop $name and launch again"
+      fi
+      die "codex $mode for $name failed: $sid"
+    fi
     if [ "$mode" = resume ] && [ -n "$sid" ] && [ "$sid" != "$expected" ]; then
       roster_merge "$name" '{"session_id":null}'
       die "codex resume for $name drew a different session than requested"

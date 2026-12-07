@@ -6,7 +6,7 @@
 # (a reopen that comes back in another mode fails loudly, before any set_mode).
 # Live part (ACP_LIVE=1 with codex and codex-acp installed; it spends tokens): the real adapter in a scratch CODEX_HOME:
 # an outside-dir write after a fresh start and after fleet reopen, the reopen with INITIAL_AGENT_MODE missing caught by
-# the host, /goal writing the row codex_goal_ok reads, the outbox execpolicy deny, the mesh's peer_list.
+# the host, /goal writing a row in Codex's goal database, the outbox execpolicy deny, the mesh's peer_list.
 # #309: the live part writes only scratch homes: CODEX_HOME is $T/live-cxhome with a COPY of auth.json (test/live_home.sh,
 # or CODEX_LIVE_AUTH copied with mode 600; never a link, so no token refresh can reach the real login), and the real
 # ~/.claude, ~/.codex, ~/.kiro and ~/.config are fingerprinted before and checked at exit (a change fails the test).
@@ -130,6 +130,16 @@ out=$(STUB_ACP_NEW_MODE=default "$FLEET" launch --no-proof --cli claude --dir "$
 t "no requireMode for claude: a default start is set to bypassPermissions as before" bash -c '[ "$2" = 0 ] && jq -e ".initialMode == \"default\" and .observedMode == \"bypassPermissions\"" "$1"' _ "$A/cl.status.json" "$rc" || printf '%s\n' "$out" >&2
 "$FLEET" stop cl >/dev/null 2>&1
 
+# Exercise the same read-only assertion even when the live adapter is unavailable.
+python3 - "$T/goal-proof.sqlite" <<'PY_DB'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("create table thread_goals (thread_id text primary key, status text, objective text, goal_id text)")
+    db.execute("insert into thread_goals values ('target', 'active', 'test', 'id')")
+PY_DB
+t "goal proof accepts the requested session" python3 "$ROOT/lib/fleet_codex_goal.py" check-db "$T/goal-proof.sqlite" target
+t "goal proof refuses an unrelated session" bash -c '! python3 "$1" check-db "$2" absent' _ "$ROOT/lib/fleet_codex_goal.py" "$T/goal-proof.sqlite"
+
 # ---- (4) live: the real codex-acp in a scratch CODEX_HOME, only on request
 CX_ACP=${CODEX_LIVE_ACP_BIN:-$(python3 "$HOST" agent-argv codex 2>/dev/null | head -1)}
 REAL_CODEX=${CODEX_LIVE_BIN:-$(command -v codex 2>/dev/null)}
@@ -179,7 +189,6 @@ sys.exit(0 if t.count(sys.argv[2]) >= int(sys.argv[3]) else 1)' "$A/$1.frames.js
     grep -F -- '"tool_call' "$A/$1.frames.jsonl" 2>/dev/null | grep -qF -- "$2" && return 0
     grep -rhF -- "$2" "$CODEX_HOME/sessions" 2>/dev/null | grep -q '"type":"\(custom_tool_call\|function_call\)"'
   }
-  eval "$(sed -n '/^codex_goal_ok() {/,/^}/p' "$FLEET")"; export -f codex_goal_ok  # the launcher's own goal check
   # the outside dir sits outside the lane dir AND outside /tmp and $TMPDIR (codex's workspace-write sandbox allows
   # those), so only full access can write it
   LIVE_OUT=$(mktemp -d "$HOME/.cache/tafk-acp295-live.XXXXXX") || LIVE_OUT=  # cleanup removes it
@@ -191,7 +200,7 @@ sys.exit(0 if t.count(sys.argv[2]) >= int(sys.argv[3]) else 1)' "$A/$1.frames.js
   out=$("$FLEET" launch --no-proof --cli codex --dir "$T/goalwork" --transport acp gl goal "$T/live-goal.txt" 2>&1); rc=$?
   t "live codex acp: goal launch OK" bash -c '[ "$2" = 0 ]' _ "$out" "$rc" || printf '%s\n' "$out" >&2
   GSID=$(rj gl session_id)
-  t "live codex acp: /goal wrote the goal row codex_goal_ok reads" bash -c 'for i in $(seq 180); do codex_goal_ok "$1" "$2" && exit 0; sleep 1; done; exit 1' _ "$CODEX_HOME/goals_1.sqlite" "$GSID"
+  t "live codex acp: /goal wrote the requested goal row" bash -c 'for i in $(seq 180); do python3 "$1" check-db "$2" "$3" && exit 0; sleep 1; done; exit 1' _ "$ROOT/lib/fleet_codex_goal.py" "$CODEX_HOME/goals_1.sqlite" "$GSID"
   "$FLEET" stop gl >/dev/null 2>&1
   # the outside write is a script in the lane's own dir (no scope question for the model): only the sandbox can stop it
   for w in fresh reopened; do printf '#!/bin/sh\nprintf %s > "%s/%s.txt"\n' "$w" "$LIVE_OUT" "$w" > "$T/livework/touch-$w.sh"; chmod +x "$T/livework/touch-$w.sh"; done

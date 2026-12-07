@@ -6,7 +6,9 @@ import os
 import pathlib
 import re
 import sqlite3
+import subprocess
 import sys
+import time
 import tty
 import uuid
 
@@ -15,6 +17,11 @@ state = pathlib.Path(os.environ["FLEET_STATE"])
 home = pathlib.Path(os.environ["CODEX_HOME"])
 argv = sys.argv[1:]
 if argv[:1] == ["queue"]:
+    sys.exit(0)
+if name.endswith("DEAD"):
+    sys.exit(1)
+if name.endswith("BLANK"):
+    time.sleep(30)
     sys.exit(0)
 sid = argv[-1] if len(argv) >= 2 and argv[-2] == "resume" else str(uuid.uuid4())
 (state / f"{name}.sid").write_text(sid)
@@ -42,13 +49,26 @@ if name.endswith(("PROMPT", "NOSID")):
     with (home / "sessions" / f"rollout-stub-{sibling}.jsonl").open("a") as other:
         other.write("{}\n")
 
+reader = None
+if name.endswith("READER"):
+    decoy = path.with_name(f"rollout-reader-{uuid.uuid4()}.jsonl")
+    decoy.write_text("{}\n")
+    reader = subprocess.Popen(
+        [sys.executable, "-c", "import sys,time; f=open(sys.argv[1]); print('ready',flush=True); time.sleep(60)",
+         str(decoy)], stdout=subprocess.PIPE, text=True,
+    )
+    assert reader.stdout.readline().strip() == "ready"
+
 tty.setraw(sys.stdin.fileno())
 draft = ""
+switched = False
 
 
 def draw():
     if update:
         print("\x1b[2J\x1b[H>_ OpenAI Codex\r\n  > Update now\r\n    Skip\x1b[2;4H", end="", flush=True)
+    elif name.endswith("BUSY"):
+        print("\x1b[2J\x1b[H  >_ OpenAI Codex\r\n  Working (esc to interrupt)", end="", flush=True)
     elif trust:
         print("\x1b[2J\x1b[HDo you trust this directory?\r\n  1. Yes\r\n  2. No\x1b[2;4H", end="", flush=True)
     else:
@@ -84,9 +104,20 @@ while True:
         keys.write(data)
     if update or trust:
         continue
-    for part in re.split(r"(\r)", data):
+    for part in re.split(r"(\r|\x15)", data):
+        if part == "\x15":
+            draft = ""
+            continue
         if part != "\r":
+            if (state / f"{name}.drop").exists() and draft.startswith("/goal ") and part:
+                continue
             draft += part
+            if (state / f"{name}.switch").exists() and draft == "/goal " and not switched:
+                rollout.close()
+                sid = str(uuid.uuid4())
+                rollout = path.with_name(f"rollout-stub-{sid}.jsonl").open("a")
+                (state / f"{name}.switched").write_text(sid)
+                switched = True
             continue
         if draft.startswith("/goal ") and not missing:
             with sqlite3.connect(home / "goals_1.sqlite") as db:

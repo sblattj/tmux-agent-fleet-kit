@@ -10,7 +10,7 @@
 
 - Codex tmux launch proves a prompt or resume session from its pane's own process instead of a shared workspace's latest rollout (#428). If Fleet cannot prove the ID it reports it as pending.
 
-- Codex tmux goal launches and fresh reopens set `/goal` in the TUI and prove the full objective in the pane's own session database (#424). Update and trust screens receive no keys, and a failed goal launch closes its pane. Codex lanes also verify their database row when re-armed by hand or by an answer to a wait.
+- Codex tmux goal launches and fresh reopens set `/goal` in the TUI and prove the full objective in the pane's own session database (#424). The launcher checks for an empty composer before typing and reports whether teardown closed the pane if activation fails. Codex re-arm checks the pane’s session before sending the command and verifies its database row afterward.
 
 - Three tests no longer fail on and off (#406, #399); tests only, and no check is looser. `test_acp_agy.sh` took the reply to the first command for the reply to the second. `test_update_plugin_doctor.sh` failed when the caller had `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` set. `test_goal_rearm.py` gave a late-drawn `/goal` 1 second for four screen reads, too little on a busy machine.
 - The standalone DECISIONS, LEARN and WATCH servers no longer lose a SIGTERM (#412), the same fix as for the hub in #411. DECISIONS also installs its handler before it writes `decisions-ui.url`; before, a SIGTERM right after the URL was printed killed it and left the file. `test/test_serve_shutdown.py` forces both in every server.

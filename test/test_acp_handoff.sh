@@ -169,7 +169,7 @@ echo 1 > "$STUB_ACP_STORE/$CSID.busy-loads"   # like codex for a while after a T
 printf 'recall\nremember C-2\nexit\n' > "$T/cin.txt"
 out=$(STUB_TUI_INPUT=$T/cin.txt "$FLEET" acp handoff C1 --stop --here --no-proof 2>&1); rc=$?
 t "codex handoff --here: done, the host reopened" bash -c '[ "$2" = 0 ] && [ "$(jq -r .state "$3")" = done ]' _ "$out" "$rc" "$A/C1.handoff.json" || printf '%s\n' "$out" >&2
-t "  the codex TUI got resume --no-daemon SID" bash -c 'tail -1 "$1" | jq -e --arg s "$2" "(index(\"resume\") as \$i | .[\$i+1:\$i+3]) == [\"--no-daemon\", \$s]"' _ "$STUB_ACP_STORE/tui.argv" "$CSID"
+t "  the Codex native resume passes --no-daemon once and keeps the session ID" bash -c 'tail -1 "$1" | jq -e --arg s "$2" "([.[] | select(.==\"--no-daemon\")] | length)==1 and .[-2:]==[\"resume\", \$s]"' _ "$STUB_ACP_STORE/tui.argv" "$CSID"
 t "  codex keeps --dangerously-bypass-approvals-and-sandbox" argv_has --dangerously-bypass-approvals-and-sandbox
 t "  the reopen met thread_active_writer" jq -e '.busyRefusals == 1' "$STUB_ACP_STORE/$CSID.json"
 t "  and the same host retried through it" bash -c 'grep -q "session/load $3: the session has another writer, retrying" "$2" && jq -e ".loads == 1" "$1"' _ "$STUB_ACP_STORE/$CSID.json" "$A/C1.host.log" "$CSID"

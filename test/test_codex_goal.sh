@@ -17,7 +17,7 @@ cleanup() {
 trap cleanup EXIT
 export FLEET_STATE=$T/state FLEET_CONFIG_DIR=$T/config CODEX_HOME=$T/codex
 export FLEET_NO_DESKS=1 FLEET_PROOF_TIMEOUT=5 FLEET_WAKE_QUIET=0 FLEET_STOP_WAIT=0
-export FLEET_GOAL_REARM_NOW_WAIT=4 FLEET_GOAL_REARM_CONFIRM=4 FLEET_GOAL_REARM_WAIT=4 FLEET_GOAL_REARM_POLL=0.1
+export FLEET_GOAL_REARM_NOW_WAIT=4 FLEET_GOAL_REARM_CONFIRM=4 FLEET_GOAL_REARM_LAND=2 FLEET_GOAL_REARM_WAIT=4 FLEET_GOAL_REARM_POLL=0.1
 export FLEET_CODEX_BIN=$HERE/stubs/codex-goal
 FLEET=$HERE/../bin/fleet
 mkdir -p "$CODEX_HOME" "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$T/work"
@@ -46,9 +46,11 @@ assert row == ("active", pathlib.Path(condition).read_text().strip().removeprefi
 PY
 }
 no_live_pane() {
-  local pane
+  local pane listing
   pane=$(jq -r --arg lane "$1" '.[$lane].pane // empty' "$FLEET_STATE/roster.json")
-  [ -z "$pane" ] || ! tmux -L "$FLEET_TMUX_SOCKET" list-panes -s -t "=$FLEET_TMUX_SESSION" -F '#{pane_id}' | grep -qx "$pane"
+  [ -n "$pane" ] || return 1
+  listing=$(tmux -L "$FLEET_TMUX_SOCKET" list-panes -s -t "=$FLEET_TMUX_SESSION" -F '#{pane_id}') || return 1
+  ! grep -qx "$pane" <<< "$listing"
 }
 
 rc=0
@@ -78,7 +80,8 @@ verdict 'simultaneous goal activates the pane session' check_active CX424PARGOAL
 
 rc=0
 out=$("$FLEET" launch --cli codex --dir "$T/work" CX424UPDATE goal "$T/condition.txt" 2>&1) || rc=$?
-verdict 'launch reports the update menu' grep -q '^FAIL .*Codex shows its update menu$' <<< "$out"
+verdict 'launch reports the update menu' grep -q '^FAIL .*Codex shows its update menu' <<< "$out"
+verdict 'failed launch reports the confirmed closure' grep -q '^FAIL .*pane .* was closed$' <<< "$out"
 verdict 'update menu receives no input' test ! -s "$FLEET_STATE/CX424UPDATE.keys"
 verdict 'failed activation leaves no live pane' no_live_pane CX424UPDATE
 if [ "$rc" -ne 0 ]; then printf '%s\n' "$out"; fi
@@ -90,6 +93,46 @@ out=$("$FLEET" launch --cli codex --dir "$T/work" CX424MISSING goal "$T/conditio
 verdict 'an unrelated active goal cannot prove this pane' grep -q '^FAIL .*not recorded in the pane session' <<< "$out"
 verdict 'a pane with an unproven goal is closed' no_live_pane CX424MISSING
 
+# A tmux observation failure is not proof that a pane disappeared. A failed teardown is reported.
+mkdir -p "$T/tmux-shim"
+real_tmux=$(command -v tmux)
+cat > "$T/tmux-shim/tmux" <<'SHIM'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case $arg in list-panes|kill-pane) [ "${CX424_FAIL_TMUX:-}" != "$arg" ] || exit 1 ;; esac
+done
+exec "$CX424_REAL_TMUX" "$@"
+SHIM
+chmod +x "$T/tmux-shim/tmux"
+export CX424_REAL_TMUX=$real_tmux
+if PATH="$T/tmux-shim:$PATH" CX424_FAIL_TMUX=list-panes no_live_pane CX424UPDATE; then
+  verdict 'pane absence requires a successful tmux listing' false
+else
+  verdict 'pane absence requires a successful tmux listing' true
+fi
+out=$(PATH="$T/tmux-shim:$PATH" CX424_FAIL_TMUX=kill-pane "$FLEET" launch --cli codex --dir "$T/work" CX424STOPUPDATE goal "$T/condition.txt" 2>&1) || true
+verdict 'failed teardown names the surviving pane and recovery command' grep -q '^FAIL .*pane .* is still open; run fleet stop CX424STOPUPDATE' <<< "$out"
+if no_live_pane CX424STOPUPDATE; then
+  verdict 'failed teardown control left a pane alive' false
+else
+  verdict 'failed teardown control left a pane alive' true
+fi
+
+for suffix in DEAD BLANK; do
+  out=$(FLEET_PROOF_TIMEOUT=2 "$FLEET" launch --cli codex --dir "$T/work" "CX424PROMPT$suffix" prompt 'Echo ready.' 2>&1) || true
+  verdict "prompt rejects Codex startup $suffix" grep -q '^FAIL .*Codex UI' <<< "$out"
+  out=$(FLEET_PROOF_TIMEOUT=2 "$FLEET" launch --cli codex --dir "$T/work" "CX424RESUME$suffix" resume 00000000-0000-4000-8000-000000000424 2>&1) || true
+  verdict "resume rejects Codex startup $suffix" grep -q '^FAIL .*Codex UI' <<< "$out"
+done
+
+out=$("$FLEET" launch --cli codex --dir "$T/work" CX424BUSY prompt 'Echo ready.' 2>&1) || true
+verdict 'busy Codex startup still proves its session' \
+  grep -q "^OK CX424BUSY .*session=$(cat "$FLEET_STATE/CX424BUSY.sid") " <<< "$out"
+verdict 'busy startup skips the cosmetic rename' test ! -e "$FLEET_STATE/CX424BUSY.keys"
+
+out=$("$FLEET" launch --cli codex --dir "$T/work" CX424READER goal "$T/condition.txt" 2>&1) || true
+verdict 'descendant reading another rollout does not obscure the Codex writer' check_active CX424READER "$T/condition.txt"
+
 if [ -s "$FLEET_STATE/CX424.sid" ] && ! no_live_pane CX424; then
   original=$(cat "$FLEET_STATE/CX424.sid")
   pane=$(jq -r .CX424.pane "$FLEET_STATE/roster.json")
@@ -97,11 +140,25 @@ if [ -s "$FLEET_STATE/CX424.sid" ] && ! no_live_pane CX424; then
   mkdir -p "$FLEET_STATE/handoff"
   printf 'Test handoff\n' > "$FLEET_STATE/handoff/CX424.md"
   cp "$T/condition.txt" "$FLEET_STATE/handoff/CX424.goal.txt"
+  saved_home=$(cd "$CODEX_HOME" && pwd -P)
+  verdict 'launch persists the effective absolute Codex home' \
+    test "$(jq -r .env.CODEX_HOME "$FLEET_STATE/launch/CX424.launch.json")" = "$saved_home"
+  mkdir -p "$T/other-codex"
   out=$("$FLEET" reopen CX424 --fresh --with-goal 2>&1) || true
   verdict 'fresh reopen sets an active goal in its new pane' grep -q '^OK CX424 .*goal=active$' <<< "$out"
   current=$(cat "$FLEET_STATE/CX424.sid")
   verdict 'fresh reopen has a new session' test "$current" != "$original"
   verdict 'fresh reopen proves the new session own goal' check_active CX424 "$T/condition.txt"
+
+  out=$("$FLEET" launch --cli codex --env CODEX_HOME=../codex --dir "$T/work" CX424HOME prompt 'Echo ready.' 2>&1) || true
+  verdict 'explicit relative home resolves against the lane directory' \
+    test "$(jq -r .env.CODEX_HOME "$FLEET_STATE/launch/CX424HOME.launch.json")" = "$saved_home"
+  pane=$(jq -r .CX424HOME.pane "$FLEET_STATE/roster.json")
+  tmux -L "$FLEET_TMUX_SOCKET" kill-pane -t "$pane"
+  printf 'Test handoff\n' > "$FLEET_STATE/handoff/CX424HOME.md"
+  out=$(CODEX_HOME="$T/other-codex" "$FLEET" reopen CX424HOME --fresh 2>&1) || true
+  verdict 'reopen restores the recorded home for its own session' \
+    test -s "$CODEX_HOME/sessions/rollout-stub-$(cat "$FLEET_STATE/CX424HOME.sid").jsonl"
 
   mark_complete() {
     python3 - "$current" <<'PY_DB'
@@ -112,6 +169,9 @@ PY_DB
   }
   mark_complete
   "$HERE/../bin/fleet-goal" condition "$goal" --turns 11 > "$T/rearm.txt"
+  out=$(CODEX_HOME="$T/other-codex" "$FLEET" goal-rearm CX424 --turns 11 2>&1) || true
+  verdict 're-arm uses the recorded Codex home from a different caller' grep -q '^OK goal-rearm CX424:' <<< "$out"
+  mark_complete
   out=$("$FLEET" goal-rearm CX424 --turns 11 2>&1) || true
   verdict 'manual re-arm proves it set the goal on the same session' grep -q "^OK goal-rearm CX424: .*$current" <<< "$out"
   verdict 'manual re-arm stores the regenerated condition' check_active CX424 "$T/rearm.txt"
@@ -126,6 +186,31 @@ PY_DB
   done
   verdict 'answer re-arms and clears the wait marker' test ! -e "$FLEET_STATE/goal-wait/CX424.json"
   verdict 'answer restores goal in the same session with its turn bound' check_active CX424 "$T/rearm.txt"
+
+  mark_complete
+  : > "$FLEET_STATE/CX424.drop"
+  out=$("$FLEET" goal-rearm CX424 --turns 12 2>&1) || true
+  verdict 'failed re-arm reports clearing its partial draft' grep -q '^FAIL .*cleared its partial Codex draft' <<< "$out"
+  pane=$(jq -r .CX424.pane "$FLEET_STATE/roster.json")
+  verdict 'failed re-arm restores the empty composer' grep -q '^› Ask Codex to do anything$' \
+    <<< "$(tmux -L "$FLEET_TMUX_SOCKET" capture-pane -p -t "$pane")"
+  rm -f "$FLEET_STATE/CX424.drop"
+  # If red left a partial draft, clear it inside this test's pane so the switch case can still run.
+  if ! tmux -L "$FLEET_TMUX_SOCKET" capture-pane -p -t "$pane" | grep -q '^› Ask Codex to do anything$'; then
+    tmux -L "$FLEET_TMUX_SOCKET" send-keys -t "$pane" C-u
+  fi
+  : > "$FLEET_STATE/CX424.switch"
+  out=$("$FLEET" goal-rearm CX424 --turns 12 2>&1) || true
+  verdict 'same-pane switch really happened during re-arm' test -s "$FLEET_STATE/CX424.switched"
+  verdict 're-arm reports the session switch' grep -q '^FAIL .*switched away from the roster session' <<< "$out"
+  if [ -s "$FLEET_STATE/CX424.switched" ]; then
+    verdict 'same-pane switch refuses to set the other session goal' \
+      python3 - "$CODEX_HOME/goals_1.sqlite" "$(cat "$FLEET_STATE/CX424.switched")" <<'PY_DB'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("select 1 from thread_goals where thread_id=?", (sys.argv[2],)).fetchone() is None
+PY_DB
+  fi
 else
   verdict 'reopen and re-arm checks require a live baseline lane' false
 fi
