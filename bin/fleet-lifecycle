@@ -4,8 +4,8 @@
 #   fleet tick [--json] [--no-hooks]  table: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION; running
 #                                     side runs as "  -> S1 ..." lines under their lane (ORPHAN when it is parked/gone).
 #                                     Read-only with no roles.toml; with one, the wake and register_renew hooks run
-#                                     after the table (they send WAKE messages and run the renew command; issue #143),
-#                                     and --no-hooks skips them
+#                                     after the table (they send WAKE messages, print WARN wake for a cron wake 4 intervals
+#                                     overdue (issue #401) and run the renew command; issue #143), and --no-hooks skips them
 #   fleet park NAME [--no-compact] [--keep-sides] [--force]   type /compact and wait for the CLI's own compact record in the transcript,
 #                                     then stop the CLI, kill its pane, roster status=parked + resume command;
 #                                     an unconfirmed compact refuses to park (--no-compact skips the compact);
