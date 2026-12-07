@@ -986,7 +986,8 @@ cmd_launch() {
     fi
     case $cli in kiro|agy) [ -z "$mcpnames" ] || printf 'warn: direct MCP servers (%s) are not attached on --cli %s: add them to its own MCP config\n' "$mcpnames" "$cli" >&2; mcpnames= ;; esac
   fi
-  local strip=$STRIP
+  # Each lane gets its own goal file path, so strip an inherited value before applying the lane environment.
+  local strip="$STRIP FLEET_GOAL_FILE"
   for k in ${FLEET_STRIP_EXTRA:-}; do
     valid_env_name "$k" || die "FLEET_STRIP_EXTRA: not an env var name: $k"
     strip="$strip $k"
@@ -1217,8 +1218,7 @@ agy_type &"
     fi
   fi
 
-  # The wrapper runs for tmux and ACP. Strip the caller's path even when the lane has no goal.
-  strip="$strip FLEET_GOAL_FILE"
+  # The wrapper exports the lane's goal path for both tmux and ACP.
   [ -z "$gpath" ] || extra="$extra FLEET_GOAL_FILE=$(printf '%q' "$gpath")"
 
   local acpcfg=

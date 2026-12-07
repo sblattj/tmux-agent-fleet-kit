@@ -13,7 +13,7 @@ export HOME=$T/home FLEET_STATE=$T/state FLEET_CONFIG_DIR=$T/config
 export FLEET_TMUX_SOCKET=goalfile-$$ FLEET_TMUX_SESSION=goalfile FLEET_NO_DESKS=1 FLEET_STOP_WAIT=0
 export FLEET_GOAL_FILE=$T/parent.json
 mkdir -p "$HOME" "$FLEET_STATE" "$T/work"
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
