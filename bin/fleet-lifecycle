@@ -1235,6 +1235,18 @@ def cmd_tick(args):
     account_dialog_tick(args)
 
 
+def restart_lines():
+    """Issue #404: a `fleet restart` that is running, or that stopped halfway. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or not any(os.path.exists(os.path.join(STATE, f)) for f in ("restart.json", "restart-hold.json")):
+        return []
+    try:
+        return subprocess.run([sys.executable, os.path.join(lib, "fleet_restart_hold.py"), "tick"], capture_output=True,
+                              text=True, timeout=30, env=dict(os.environ, FLEET_STATE=STATE)).stdout.splitlines()
+    except Exception as e:  # bookkeeping: never breaks the tick
+        return ["WARN restart lines: %s" % e]
+
+
 def cmd_tick_table(args):
     fs = all_facts()
     if "--json" in args:
@@ -1249,6 +1261,8 @@ def cmd_tick_table(args):
         dl = desks_line(load_roster())
         if dl:
             print(dl)
+        for ln in restart_lines():
+            print(ln)
         for ln in acp_perm_lines():
             print(ln)
         for ln in stale_mesh_lines():
@@ -1272,6 +1286,8 @@ def cmd_tick_table(args):
     dl = desks_line(load_roster())
     if dl:
         print(dl)
+    for ln in restart_lines():
+        print(ln)
     for ln in bundle_lines(fs):
         print(ln)
     for ln in acp_perm_lines():
@@ -1799,6 +1815,7 @@ def cmd_restoreplan(args):
     act = {l.split()[0] for l in out.splitlines() if l.split()[1:] == ["0"]}  # remain-on-exit keeps dead panes listed
     ends = last_exit_lines()
     fdesks = roles_file_desks()
+    was_live = set((os.environ.get("FLEET_RESTORE_WAS_LIVE") or "").split())  # issue #404: fleet restart's list
     for name in sorted(r):
         e = r[name] or {}
         pane = e.get("pane") or ""
@@ -1830,6 +1847,8 @@ def cmd_restoreplan(args):
             action, why = "reopen", "parked by an earlier restore that did not finish"
         elif status != "live":
             action, why = "skip", "status " + status
+        elif name in was_live:
+            action, why = "restore", "live when the restart began (goal %s)" % gs
         elif role != "worker":
             action, why = "skip", "role " + role
         elif gs == "active":
@@ -2274,7 +2293,7 @@ cmd_restore() {
     fi
   fi
 
-  echo "== lanes (live worker, goal active, pane dead: park, then reopen on its own session id)"
+  echo "== lanes (live worker, goal active or on fleet restart's list, pane dead: park, then reopen on its own session id)"
   for n in $(printf '%s\n' "$plan" | jq -r 'select(.action == "restore" or .action == "reopen" or .action == "clear") | .name'); do
     case $(printf '%s\n' "$plan" | jq -r --arg n "$n" 'select(.name == $n) | .action') in
       restore)

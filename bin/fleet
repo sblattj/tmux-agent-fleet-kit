@@ -46,6 +46,10 @@
 #                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
 #   fleet tick|park|reopen|cleanup|handoff|forget|restore ...   lifecycle, handled by bin/fleet-lifecycle
 #                                                       (fleet restore [--dry-run]: a fleet back after a mass death)
+#   fleet restart [--check] [--fresh]                   replace the fleet's tmux server, bring desks and lanes back, then print a
+#                                                       pass/fail list (exit 1 on a fail). From a plain terminal outside tmux.
+#                                                       --check changes nothing. Stopped halfway: run it again, it goes on from
+#                                                       there; --fresh stops the server again instead (lib/fleet_restart.py, #404)
 #   fleet watch run|check|status|stats|serve|webhook ...  WATCH engine: poll sources, route events to DECIDE/LEARN (bin/fleet-watch)
 #   fleet ui [open|build] [--browser]                  the fleet UI app (#124): starts the hub, opens the app or /app/
 #   fleet ui serve|url [--port P] [--tab T]             one loopback page for every desk: /decide /learn /watch /route,
@@ -2093,6 +2097,15 @@ sub=$1; shift
 case $sub:${1:-} in
   decisions:serve|learn:serve|watch:serve) shift; exec python3 "$ROOT/lib/fleet_ui.py" alias "$sub" "$@" ;;
 esac
+# issue #404: a running `fleet restart` brings the lanes and desks up itself; nothing else does until it is done
+case $sub:${1:-} in
+  launch:*|reopen:*|restore:*|desks:up|desks:on|desks:restart)
+    case " $* " in
+      *" --dry-run "*) ;;
+      *" --for-message "*) ! restart_held --no-token || die "$HELD" ;;
+      *) ! restart_held || die "$HELD" ;;
+    esac ;;
+esac
 case $sub in
   launch) cmd_launch "$@" ;;
   ls) cmd_ls ;;
@@ -2154,6 +2167,7 @@ case $sub in
     [ -f "$BINDIR/fleet-lifecycle" ] || die "fleet-lifecycle missing"
     if [ -x "$BINDIR/fleet-lifecycle" ]; then exec "$BINDIR/fleet-lifecycle" "$sub" "$@"; fi
     exec bash "$BINDIR/fleet-lifecycle" "$sub" "$@" ;;
+  restart) exec python3 "$ROOT/lib/fleet_restart.py" "$@" ;;  # issue #404; guards itself
   update) exec bash "$BINDIR/fleet-update" "$@" ;;  # latest release tag: ff a git checkout, swap a copied tree, relink
   install) # fleet install <claude|codex|opencode|kiro|agy> [installer flags]: run that CLI's installer
     c=${1:-}

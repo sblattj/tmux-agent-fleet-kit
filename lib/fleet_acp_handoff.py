@@ -226,6 +226,10 @@ def handoff(argv):
     role = os.environ.get("FLEET_ROLE") or ""
     if role and role != "route":  # it stops and reopens a lane: ROUTE's (or the human's) call, like fleet reopen
         die("role %s can't hand off %s (ROUTE or the human only)" % (role, name))
+    import fleet_restart_hold
+    why = fleet_restart_hold.reason()  # issue #404: before the host is stopped
+    if why:
+        die("handoff refused: " + why)
     e = roster().get(name)
     if not e:
         die("no lane named %s in the roster" % name)

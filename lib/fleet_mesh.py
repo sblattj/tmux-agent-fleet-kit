@@ -767,6 +767,17 @@ def pane_retry():
         return 30.0
 
 
+def restart_hold(token=True):
+    """Why no lane may be brought up right now: a `fleet restart` is on (issue #404), or None."""
+    if not os.path.exists(os.path.join(state_dir(), "restart-hold.json")):
+        return None
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_restart_hold
+    return fleet_restart_hold.reason(token=token)
+
+
 def tmux_new_pane(*args, retry=None):
     """Run tmux new-window|split-window|new-session args (with -P) and return (pane_output, None) or (None, error).
     Issue #190's bound for Python callers (twin of tm_new_pane in lib/fleet_tmux_pane.sh): under load the machine's
@@ -779,6 +790,9 @@ def tmux_new_pane(*args, retry=None):
     scale = max(0.0, _env_float("FLEET_PANE_RETRY_BACKOFF_SCALE", 1))
     delay = 0.2
     while True:
+        why = restart_hold()  # issue #404: a running `fleet restart` makes every pane itself
+        if why:
+            return None, why
         try:
             p = subprocess.run(_tmux_argv(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
                                universal_newlines=True)
@@ -1625,6 +1639,9 @@ def fleet_bin():
 def reopen(to):
     """Run `fleet reopen <to> --for-message` (timeout 180 s): allowed for any sender while the message just written
     waits unread in <to>'s inbox (issue #64). Returns (ok, detail)."""
+    why = restart_hold(token=False)
+    if why:
+        return False, why
     try:
         p = subprocess.run([fleet_bin(), "reopen", to, "--for-message"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=180, universal_newlines=True)
@@ -1746,6 +1763,48 @@ def hold_reason(to, entry):
     return None
 
 
+def restart_held(entry):
+    """Issue #404: the reason when a running `fleet restart` holds a message to this lane in its inbox, or None. Only a
+    lane that would have to be brought up is held; one whose pane (or ACP host) is there is woken as usual."""
+    why = restart_hold(token=False)
+    if not why or not isinstance(entry, dict):
+        return None
+    if entry.get("status") in (None, "", "live"):
+        if entry.get("transport") == "acp":
+            if not stopped(entry):
+                return None
+        elif entry.get("pane") in (_tmux_out("list-panes", "-a", "-F", "#{pane_id}") or "").split():
+            return None
+    return why
+
+
+def wake_held(since):
+    """Issue #404: once a restart let go, wake every lane that got a message after `since` (epoch) and has not read it,
+    with the newest one: a lane that is down is reopened, as deliver() would have. Record-only notes, desks that are off
+    and lanes parked for the night stay as they are. Returns [(lane, result)]. Reading the inbox ends it, so a second
+    run wakes nobody who has read theirs."""
+    out = []
+    for to, entry in sorted(load_roster().items()):
+        if not isinstance(entry, dict) or hold_reason(to, entry):
+            continue
+        recs = [r for r in unread_asks(to) if not r.get("recordOnly") and _parse_ts(r.get("at")) >= int(since)]
+        if not recs:
+            continue
+        prefix, frm, text = "", recs[-1].get("from") or "?", recs[-1].get("text") or ""
+        for r in reversed(recs):  # the newest one that can unblock a goal wait, as deliver() would have
+            if maybe_rearm(r.get("from") or "?", to, r.get("text") or "", entry):
+                break
+        if entry.get("status") in ("parked", "done") or stopped(entry):
+            prefix, entry, detail = reopen_or_heal(frm, to, entry)
+            if prefix is None:
+                out.append((to, "reopen FAILED: %s" % detail))
+                continue
+        how, ok, detail = wake(frm, to, text, entry)
+        log("restart wake %s wake=%s ok=%s %s" % (to, how, ok, detail))
+        out.append((to, "%s%s" % (prefix, "woken" if ok else "wake via %s FAILED: %s" % (how, detail))))
+    return out
+
+
 def deliver(frm, to, text, native_ok=False, record_only=False):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
@@ -1757,7 +1816,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
     (`fleet reopen <to>`), then woken as usual. record_only (issue #244: a refresh or revise note the lane need not
     act on) to a parked, done or stopped lane writes the inbox line and stops, with no reopen and no wake; the lane
     reads it when it next opens. A desk turned off (fleet desks off, #268) or a lane night mode parked (#269) gets
-    the inbox line only, the same way (hold_reason). A retired desk name
+    the inbox line only, the same way (hold_reason). While `fleet restart` runs (#404) so does any lane that is down;
+    the restart wakes it at the end (wake_held). A retired desk name
     (RETIRED_DESKS) is delivered to its successor unless a roster lane still has that name.
 
     NAME@FLEET (issue #93) goes to fleet_relay.send(): the relay outbox, never a local inbox. An unknown fleet is
@@ -1779,12 +1839,15 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
     roster = load_roster()
     entry = roster.get(to)
     is_stopped = stopped(entry)
-    held = hold_reason(to, entry)
+    restarting = restart_held(entry)
+    held = hold_reason(to, entry) or restarting
+    if record_only and restart_hold(token=False):
+        rec["recordOnly"] = True  # wake_held leaves it alone
     native = (native_ok or _MCP_CALL[0]) and not is_stopped and not held and native_route(frm, to, entry, roster)
     if native:
         rec["native"] = "pending"
     _append_line(_inbox_path(to), json.dumps(rec))
-    if frm != to:
+    if frm != to and not restarting:  # wake_held does it once the lane is back
         maybe_rearm(frm, to, text, entry, record_only)  # issue #259: a message that can unblock a GOAL WAIT re-arms
     if held:
         log("deliver %s -> %s held: %s" % (frm, to, held))
