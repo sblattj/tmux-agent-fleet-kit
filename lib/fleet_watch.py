@@ -445,9 +445,17 @@ def well_typed(ev):
     return bool(ev.eid and ev.type and ev.ref)
 
 
+TEAMS_GROUP_CHAT_ID = re.compile(r"19:[A-Za-z0-9_-]{32,}@thread\.v2")
+
+
 def has_secret(ev):
     """Checked on the full, uncapped event (a cap could cut a secret in half and hide it from the patterns)."""
-    return any(is_secret(s) for s in _strings(ev.to_dict()))
+    data = ev.to_dict()
+    chat_id = data["fields"].get("chatId")
+    if isinstance(chat_id, str) and TEAMS_GROUP_CHAT_ID.fullmatch(chat_id):
+        # Ignore the mixed-case heuristic for this opaque ID. Credential signatures are case-insensitive.
+        data["fields"]["chatId"] = chat_id.lower()
+    return any(is_secret(s) for s in _strings(data))
 
 
 def normalize(ev, src, settings, me, names=()):

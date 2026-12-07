@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- WATCH accepts Teams group chat IDs in event metadata while continuing to drop messages that contain secrets.
+
 ## v0.73.0 (2026-12-07)
 
 ### Added

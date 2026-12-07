@@ -192,6 +192,37 @@ class TestReplay(StateCase):
         plain = b"can you pick a retry cap"
         self.assertTrue(any(plain in data for _p, data in walk_bytes(self.state)))
 
+    def test_teams_group_id_in_metadata_keeps_secret_checks_on_message_text(self):
+        chat_id = "19:" + "Ab3d" * 8 + "@thread.v2"
+        base = {"type": "chat.message", "ref": "fixture-chat", "fields": {"chatId": chat_id}}
+        rows = [
+            dict(base, at="2026-11-20T11:00:00Z", quote="A harmless fixture message."),
+            dict(base, at="2026-11-20T11:00:01Z", quote="Fixture token = abcd_12345678"),
+            dict(base, at="2026-11-20T11:00:02Z", quote=chat_id),
+            dict(base, at="2026-11-20T11:00:03Z", quote="No token here.",
+                 fields={"chatId": chat_id, "body": "Fixture token = abcd_12345678"}),
+            dict(base, at="2026-11-20T11:00:04Z", quote="No token here.",
+                 fields={"chatId": chat_id + " token = abcd_12345678"}),
+            dict(base, at="2026-11-20T11:00:05Z", quote="No token here.",
+                 fields={"chatId": "19:" + "ghp_" + "Ab3d" * 8 + "@thread.v2"}),
+        ]
+        fixture = self.p("teams-events.jsonl")
+        with open(fixture, "w") as out:
+            for row in rows:
+                out.write(json.dumps(row) + "\n")
+        self.write_cfg(replay_cfg(sources=[{"name": "fixture", "kind": "command", "argv": ["cat", fixture]}]))
+
+        result = fleet(self.state, "run", "--once", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual(summary["dropped"], {"secret": 5})
+        accepted, = jsonl(self.p("watch", "events.jsonl"))
+        self.assertEqual(accepted["ref"], base["ref"])
+        self.assertEqual(accepted["fields"]["chatId"], chat_id)
+        self.assertEqual(accepted["quote"], rows[0]["quote"])
+        self.assertFalse(accepted["secretDropped"])
+        self.assertFalse(any(b"abcd_12345678" in data for _, data in walk_bytes(self.p("watch"))))
+
     def test_second_run_dedupes_through_seen_db(self):
         self.run_replay()
         n1 = len(jsonl(self.p("watch", "events.jsonl")))
