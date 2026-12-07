@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.73.0 (2026-12-07)
+
 ### Added
 
 - Set a model and effort per role on CLIs other than Claude with `[model.CLI]` and `[effort.CLI]` tables in `roles.toml`, for example `[model.agy]` with `route`, `worker` and `default`. The values stay on that CLI, so a `--needs browser` lane that runs on Claude keeps its Claude model. `fleet roles check` and the launcher refuse an agy model id that ends in one effort with a different effort. (#437)
