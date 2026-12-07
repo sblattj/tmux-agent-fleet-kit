@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet burn [--all] [--json]` shows which lanes and desks are using tokens (#415). Each lane has its state, the last hour, the tokens so far and an estimate of what it still uses, with its basis or `unknown`. Each desk has the last hour, the last 24 hours, how many of those hours it was active, and what woke it. Fresh input, cache writes, cache reads and output stay apart. Helpers and side runs count toward their lane. It is read-only and makes no model call. opencode, kiro and agy usage can't be read and says `unknown`, and Claude rows are a floor, since Claude Code writes no usage for some background calls. The Claude weekly limit needs your status line command to save it (README, "Token burn").
+
 ### Fixed
 
 - Three tests no longer fail on and off (#406, #399); tests only, and no check is looser. `test_acp_agy.sh` took the reply to the first command for the reply to the second. `test_update_plugin_doctor.sh` failed when the caller had `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` set. `test_goal_rearm.py` gave a late-drawn `/goal` 1 second for four screen reads, too little on a busy machine.

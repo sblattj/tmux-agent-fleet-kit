@@ -525,6 +525,24 @@ Parts are `model`, `wake`, `idle_park` and `auto` (aliases `idle-park`, and `loo
 
 Off restores exactly what was there before: the preset layer goes away, and WATCH, LEARN and LISTEN auto get back their saved state (a `fleet auto off --for 2h` comes back with its original end time). If you changed `fleet auto` by hand while the mode was on, `off` keeps your change and says so. Running lanes keep their model both ways; the mode applies to new launches and reopens, and a lane launched with an explicit `--model` keeps it. A desk the preset parked stays parked by design after `off` until a message reopens it. `fleet ls` adds one `cost mode: on (..., parts ...)` line while the mode is on, and with the `model` part status lists running lanes whose model differs from what the mode would pick. With the mode on, status warns about a `cron:D` wake between 5m and 15m (too frequent to save much, too slow to feel live).
 
+## Token burn (`fleet burn`)
+
+Which lanes and desks are using tokens, now and around the clock (#415). It reads the CLIs' own session files, changes nothing, makes no model call and prints no message text. Tokens only, never money.
+
+```bash
+fleet burn            # live lanes, the 5 busiest parked ones, every desk, totals, the weekly limit
+fleet burn --all      # every parked lane with use in the last 24 hours too
+fleet burn --json     # the same for other tools; null is unknown, 0 is a real zero
+```
+
+- **Four kinds, never one sum:** fresh input, cache writes, cache reads and output. Cache reads are by far the largest number.
+- **Lanes** show their state (`working`, `waiting` at a dialog, `idle`, `parked`, `stopped`), the last hour, the tokens so far and an estimate of what they still use. The estimate names its basis: the goal file (tokens since it was created, times phases left over phases done), else the median of what at least 5 finished lanes used past this point, else `unknown`.
+- **Desks** show the last hour, the last 24 hours, in how many of those 24 hours they used tokens, and what woke them: `timer` (a `cron:` wake or Claude's own schedule), `message` (a lane or desk), `feed` (a background task or monitor) or `human`. A desk with many active hours and no `human` wakes is what idling costs.
+- **Helpers** count toward the lane that started them, and so do side runs. A side run with no session to read shows as its own in and out figure, since it has no cache split.
+- **Other CLIs:** Claude and Codex usage is read. opencode, kiro and agy rows say `unknown`.
+- **A floor for Claude:** Claude Code writes no usage for some background calls, so its rows are roughly 10 to 30% under its own counters. Advisor calls are counted.
+- **Weekly limit:** Codex records its share in the session files. Claude Code gives it only to your status line command, so it is `unknown` until that command saves it, for example with `jq -c '{rate_limits}' <<<"$input" > ~/.local/state/fleet/claude-limits.json`, where `$input` is the JSON it got on stdin. `FLEET_BURN_LIMITS` names another file. Whether it lasts until the reset is an estimate from the recent or average rate.
+
 ## Desks off and night mode (`fleet desks off`, `fleet night`)
 
 Turn one desk off until you turn it back on (issue #268):
