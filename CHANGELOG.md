@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Codex tmux launch proves a prompt or resume session from its pane's own process instead of a shared workspace's latest rollout (#428). If Fleet cannot prove the ID it reports it as pending.
+
 - Codex tmux goal launches and fresh reopens set `/goal` in the TUI and prove the full objective in the pane's own session database (#424). Update and trust screens receive no keys, and a failed goal launch closes its pane. Codex lanes also verify their database row when re-armed by hand or by an answer to a wait.
 
 - Three tests no longer fail on and off (#406, #399); tests only, and no check is looser. `test_acp_agy.sh` took the reply to the first command for the reply to the second. `test_update_plugin_doctor.sh` failed when the caller had `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` set. `test_goal_rearm.py` gave a late-drawn `/goal` 1 second for four screen reads, too little on a busy machine.

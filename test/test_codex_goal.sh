@@ -57,6 +57,25 @@ verdict 'typed /goal activates the pane session with the complete condition' che
 verdict 'launcher reports the verified session as active' grep -q '^OK CX424 .*goal=active$' <<< "$out"
 if [ "$rc" -ne 0 ]; then printf '%s\n' "$out"; fi
 
+out=$("$FLEET" launch --cli codex --dir "$T/work" CX424PROMPT prompt 'Echo ready.' 2>&1) || true
+verdict 'prompt records its own session over a newer sibling in the same directory' \
+  test "$(jq -r .CX424PROMPT.session_id "$FLEET_STATE/roster.json")" = "$(cat "$FLEET_STATE/CX424PROMPT.sid")"
+out=$("$FLEET" launch --cli codex --dir "$T/work" CX424NOSID prompt 'Echo ready.' 2>&1) || true
+verdict 'prompt leaves id empty when only a sibling session can be found' \
+  test "$(jq -r .CX424NOSID.session_id "$FLEET_STATE/roster.json")" = null
+verdict 'prompt reports when the session id is pending' grep -q '^OK CX424NOSID .*session=pending ' <<< "$out"
+
+# These launches share a directory and each starts before the other has finished.
+"$FLEET" launch --cli codex --dir "$T/work" CX424PARPROMPT prompt 'Echo ready.' > "$T/parallel-prompt" 2>&1 &
+prompt_pid=$!
+"$FLEET" launch --cli codex --dir "$T/work" CX424PARGOAL goal "$T/condition.txt" > "$T/parallel-goal" 2>&1 &
+goal_pid=$!
+verdict 'simultaneous prompt launch succeeds' wait "$prompt_pid"
+verdict 'simultaneous goal launch succeeds' wait "$goal_pid"
+verdict 'simultaneous prompt records the pane session' \
+  test "$(jq -r .CX424PARPROMPT.session_id "$FLEET_STATE/roster.json")" = "$(cat "$FLEET_STATE/CX424PARPROMPT.sid")"
+verdict 'simultaneous goal activates the pane session' check_active CX424PARGOAL "$T/condition.txt"
+
 rc=0
 out=$("$FLEET" launch --cli codex --dir "$T/work" CX424UPDATE goal "$T/condition.txt" 2>&1) || rc=$?
 verdict 'launch reports the update menu' grep -q '^FAIL .*Codex shows its update menu$' <<< "$out"

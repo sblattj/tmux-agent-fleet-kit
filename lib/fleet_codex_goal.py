@@ -212,7 +212,12 @@ def main(argv):
         return entry.get("pane") == pane and not mesh.not_own_pane(name, entry)
 
     try:
-        if action == "rename":
+        if action == "session":
+            sid = _poll(lambda: pane_session(name, pane) if owned() else None, float(wait))
+            if not sid:
+                return 1
+            print(sid)
+        elif action == "rename":
             _submit(pane, "/rename " + name, float(wait), owned)
         else:
             condition_file, confirm = extra

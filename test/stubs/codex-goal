@@ -34,9 +34,13 @@ if missing:
         json.dumps({"payload": {"cwd": os.getcwd(), "id": decoy}}) + "\n")
     with sqlite3.connect(home / "goals_1.sqlite") as db:
         db.execute("insert into thread_goals values (?, 'active', ?, ?)", (decoy, objective, decoy))
-rollout = path.open("a")
+rollout = (pathlib.Path(os.devnull) if name.endswith("NOSID") else path).open("a")
 rollout.write(json.dumps({"type": "session_meta", "payload": {"cwd": os.getcwd(), "id": sid}}) + "\n")
 rollout.flush()
+if name.endswith(("PROMPT", "NOSID")):
+    sibling = (state / "CX424.sid").read_text()
+    with (home / "sessions" / f"rollout-stub-{sibling}.jsonl").open("a") as other:
+        other.write("{}\n")
 
 tty.setraw(sys.stdin.fileno())
 draft = ""

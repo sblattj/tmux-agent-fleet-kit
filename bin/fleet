@@ -1123,9 +1123,12 @@ cmd_launch() {
       cmd="$q_bin --dangerously-bypass-approvals-and-sandbox$rflags"
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
       cmd="$cmd -C $q_dir"
-      if [ "$transport" = tmux ] && { [ "$mode" = goal ] || { [ "$resume" = 1 ] && [ "$(roster_get "$name" mode)" = goal ]; }; }; then
-        # Keep the session writer in the pane process tree and literal goal input out of Codex's paste buffer.
-        cmd="$cmd --no-daemon --enable goals -c disable_paste_burst=true"
+      # Keep the session writer in the pane process tree so its rollout can establish the session ID.
+      if [ "$transport" = tmux ]; then
+        cmd="$cmd --no-daemon"
+        if [ "$mode" = goal ] || { [ "$resume" = 1 ] && [ "$(roster_get "$name" mode)" = goal ]; }; then
+          cmd="$cmd --enable goals -c disable_paste_burst=true"
+        fi
       fi
       if [ "$resume" = 1 ]; then cmd="$cmd resume $sid"
       elif [ "$mode" != goal ] || [ "$transport" != tmux ]; then cmd="$cmd$first"; fi ;;
@@ -1295,9 +1298,6 @@ EOF
   [ "$cli" != agy ] || agy_settings "$rdir/$role.agy.json" "$dir" > "$agyset" || die "could not write $agyset"
   printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
 
-  local marker=
-  [ "$cli" != codex ] || [ "$mode" = goal ] || marker=$(mktemp "$STATE/.marker.XXXXXX")
-
   if ! tm has-session -t "=$SESSION" 2>/dev/null; then
     tm_new_pane new-session -d -s "$SESSION" -n home -c "$dir" \
       || die "could not create tmux session $SESSION: ${TMERR:-no error text}"
@@ -1356,7 +1356,7 @@ EOF
   if [ "$noproof" = 0 ] || { [ "$cli" = codex ] && [ "$mode" = goal ]; }; then
     case $cli in
       claude) proof_claude "$name" "$sid" "$pane" "$mode" "${panepid:-}" ;;
-      codex) proof_codex "$name" "$pane" "$dir" "$mode" "$marker" "$txt" ;;
+      codex) proof_codex "$name" "$pane" "$dir" "$mode" "$sid" "$txt" ;;
       opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" ;;
       agy) proof_agy "$name" "$pane" "$mode" "$sid" "$agylog" ;;
@@ -1364,7 +1364,6 @@ EOF
     [ "$mode" != goal ] || goal=active
     sid=$(roster_get "$name" session_id)
   fi
-  [ -z "$marker" ] || rm -f "$marker"
   printf 'OK %s cli=%s mode=%s pane=%s session=%s goal=%s\n' "$name" "$cli" "$mode" "$pane" "${sid:-pending}" "$goal"
 }
 
@@ -1511,21 +1510,8 @@ proof_claude() { # name sid pane mode pane_pid
   fi
 }
 
-codex_find_once() { # dir marker -> prints thread id or nothing
-  local dir=$1 marker=$2 home=${CODEX_HOME:-$HOME/.codex} files f c id
-  files=$(find "$home/sessions" -name 'rollout-*.jsonl' -newer "$marker" 2>/dev/null || true)
-  [ -n "$files" ] || return 0
-  for f in $(ls -t $files 2>/dev/null); do
-    c=$(head -1 "$f" | jq -r '.payload.cwd // empty' 2>/dev/null || true)
-    if [ "$c" = "$dir" ]; then
-      id=$(head -1 "$f" | jq -r '.payload.id // empty' 2>/dev/null || true)
-      if [ -n "$id" ]; then printf '%s' "$id"; return 0; fi
-    fi
-  done
-}
-
-proof_codex() { # name pane dir mode marker condition-file
-  local name=$1 pane=$2 dir=$3 mode=$4 marker=$5 condition=$6 sid= why= ui
+proof_codex() { # name pane dir mode requested-session condition-file
+  local name=$1 pane=$2 dir=$3 mode=$4 expected=$5 condition=$6 sid= why= ui
   ui=$(min 30 "$PROOF_T")
   if [ "$mode" = goal ]; then
     if ! sid=$(python3 "$ROOT/lib/fleet_codex_goal.py" goal "$name" "$pane" "$ui" "$condition" "$PROOF_T" 2>&1); then
@@ -1541,8 +1527,15 @@ proof_codex() { # name pane dir mode marker condition-file
         "Codex shows its update menu") die "codex shows its update menu in pane $pane" ;;
       esac
     }
-    if [ "$mode" = resume ]; then return 0; fi
-    poll 'sid=$(codex_find_once "$dir" "$marker"); [ -n "$sid" ]' "$(min 60 "$PROOF_T")" || true
+    sid=$(python3 "$ROOT/lib/fleet_codex_goal.py" session "$name" "$pane" "$ui" 2>/dev/null) || sid=
+    if [ "$mode" = resume ] && [ -n "$sid" ] && [ "$sid" != "$expected" ]; then
+      roster_merge "$name" '{"session_id":null}'
+      die "codex resume for $name drew a different session than requested"
+    fi
+    if [ -z "$sid" ]; then
+      roster_merge "$name" '{"session_id":null}'
+      printf 'WARN codex session for %s could not be proved from pane %s (session pending)\n' "$name" "$pane" >&2
+    fi
   fi
   if [ -n "$sid" ]; then roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"; fi
 }
