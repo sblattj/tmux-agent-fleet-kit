@@ -6,9 +6,11 @@ A plain owner/repo#N names no host. where(ref, host) looks, in this order, and n
   2. the pr-loop registry ($FLEET_STATE/pr-loops.json): the loop for this PR, when its host is not github (github is
      also what a loop started by hand gets by default, so it proves nothing)
   3. the prSweep hosts in $FLEET_STATE/watch.json: an entry whose `repos` list names the repo, then a github entry
-     whose `owners` names the owner, then a bitbucket entry on the "accepted" list. A repo listed on two hosts is
+     whose `owners` names the owner, then a bitbucket entry on the "accepted" list
+     (its own account's list, or any when there is no github entry: the default list is shared with GitHub). A repo listed on two hosts is
      refused, not guessed.
-  4. a path of three or more parts is never GitHub: the ado entry for that org and project, else GitLab
+  4. a path of three or more parts is never GitHub: the ado entry for that org and project, else GitLab; refused
+     when only the org fits and there is a gitlab entry too
   5. GitHub, as before #405
 
 read(entry, ref) is one GET of the pull request with the entry's own credentials. Every failure is a RuntimeError that
@@ -90,9 +92,15 @@ def where(ref, host=None):
                                    "without a subject" % e["host"])
             return e["host"], _entry(e["host"], repo, hosts), True
     if repo.count("/") > 1:
-        org = repo.split("/")[0]
-        ado = any(h["kind"] == "ado" and str(h.get("org") or "").casefold() == org for h in hosts)
-        kind = "ado" if ado and repo.count("/") == 2 else "gitlab"
+        org, project = repo.split("/")[:2]
+        ado = [h for h in hosts if h["kind"] == "ado" and str(h.get("org") or "").casefold() == org
+               and repo.count("/") == 2]
+        sure = any(str(h.get("project") or "").casefold() == project for h in ado)
+        lab = [h for h in hosts if h["kind"] == "gitlab"]
+        if ado and not sure and lab and not any(_names(h, "repos", repo) for h in lab):
+            raise RuntimeError("%s fits both the GitLab and the Azure DevOps entry in prSweep.hosts; set subject.host "
+                               "to the one it is on" % repo)
+        kind = "ado" if sure or (ado and not lab) else "gitlab"
         return kind, _entry(kind, repo, hosts), True
     hit = [h for h in hosts if h["kind"] != "ado" and _names(h, "repos", repo)]
     if len({h["kind"] for h in hit}) > 1:
@@ -101,7 +109,9 @@ def where(ref, host=None):
     if not hit:
         hit = [h for h in hosts if h["kind"] == "github" and _names(h, "owners", repo.split("/")[0])]
     if not hit:
-        hit = [h for h in hosts if _accepts(h, repo)]
+        # the default account's accepted list is GitHub's too: with a github entry it does not say which host
+        gh = any(h["kind"] == "github" for h in hosts)
+        hit = [h for h in hosts if (h.get("account") or not gh) and _accepts(h, repo)]
     if not hit:
         return "github", None, False
     return hit[0]["kind"], (None if hit[0]["kind"] == "github" else hit[0]), True

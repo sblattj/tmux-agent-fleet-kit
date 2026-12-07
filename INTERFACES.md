@@ -542,8 +542,9 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   recheck) goes to the host the PR is on. In order: `subject.host` (`github`, `bitbucket`, `gitlab`, `ado` or the `name`
   of a prSweep host entry; one that can't be used refuses the call at open); the PR's pr-loop registry entry when its
   host is not github (a host the kit has no reader for refuses); a `prSweep.hosts` entry whose `repos` lists the repo (listed on two kinds of host: refused, set
-  `subject.host`); a github entry whose `owners` has the owner; a bitbucket entry on `"accepted"` whose list has it; else
-  GitHub. A ref of three or more parts is never GitHub: `org/project/repo#N` with an ado entry for that org, else GitLab.
+  `subject.host`); a github entry whose `owners` has the owner; a bitbucket entry on `"accepted"` whose list has it
+  (only with its own `account` when there is a github entry too, since the default list is shared); else GitHub. A ref of three or more parts is never GitHub: `org/project/repo#N` with an ado entry for that org and project, else GitLab
+  (only the org fits and there is a gitlab entry: refused, set `subject.host`).
   This runs at read time, so calls opened before #405 get it too. Bitbucket, GitLab and Azure DevOps are read with one
   GET and the entry's own `auth`; the head and the state (open, merged, declined) are compared, `reviewDecision` is not.
   A failed read, or an answer with no state or no head on an open PR, refuses and names that host. A failed GitHub read

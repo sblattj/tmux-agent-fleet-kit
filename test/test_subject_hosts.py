@@ -305,6 +305,24 @@ class TestWhichHost(HostBase):
         self.passes(self.open_call())
         self.assertEqual(self.seen, [])
 
+    def test_shared_accepted_list_does_not_take_a_github_pr(self):
+        os.makedirs(os.path.join(self.state, "watch"), exist_ok=True)
+        with open(os.path.join(self.state, "watch", "accepted-repos.json"), "w") as f:
+            json.dump({"default": "human-example", "accounts": {"human-example": ["acme/widget"],
+                                                                "bb-example": ["acme/widget"]}}, f)
+        self.hosts({"kind": "github"}, self.bitbucket(repos="accepted"))
+        self.passes(self.open_call())
+        self.assertEqual(self.seen, [])
+        self.hosts({"kind": "github"}, self.bitbucket(repos="accepted", account="bb-example"))
+        self.passes(self.open_call())
+        self.assertEqual(set(self.seen), {BB})
+
+    def test_three_parts_that_fit_ado_and_gitlab_are_not_guessed(self):
+        self.hosts(self.gitlab(), self.ado())
+        cid = self.open_pr_call(subject={"ref": "acme/sub/widget#3", "headSha": TT.HEAD1, "state": "open"})
+        self.refused(cid, "subject.host", "GitLab", "Azure DevOps")
+        self.assertEqual((self.gh_calls(), self.seen), ("", []))
+
     def test_entry_name_picks_one_of_two(self):
         self.hosts(self.bitbucket(name="one", repos=["acme/a"], api=self.url + "/wrong"),
                    self.bitbucket(name="two", repos=["acme/b"]))
