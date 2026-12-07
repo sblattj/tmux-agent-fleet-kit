@@ -80,8 +80,12 @@ def load_goal(path):
 
 
 def condition_goal(text):
-    """The goal JSON a /goal condition names (the first *.json path that exists), or None."""
-    for m in re.finditer(r'(/[^\s\'"`]+\.json)\b', text or ''):
+    """Resolve the generated header (including spaces), or the first existing path in handwritten text."""
+    text = text or ''
+    generated = re.match(r'^/goal (?:--max [0-9]+ )?Work the living goal file (/[^\n]*?\.json)\. Read it\b', text)
+    if generated:
+        return generated.group(1)
+    for m in re.finditer(r'(/[^\s\'"`]+\.json)\b', text):
         if os.path.isfile(m.group(1)):
             return m.group(1)
     return None
@@ -196,6 +200,11 @@ def main(argv):
         sys.stderr.write(__doc__)
         return 2
     cmd, rest = argv[0], argv[1:]
+    if cmd == 'condition-path':
+        path = condition_goal(sys.stdin.read())
+        if path:
+            print(path)
+        return 0
     if cmd == 'refs':
         t = sys.stdin.read() if not rest or rest[0] == '-' else ' '.join(rest)
         for k in refs(t):

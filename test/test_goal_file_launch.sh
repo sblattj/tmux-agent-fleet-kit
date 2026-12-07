@@ -101,10 +101,18 @@ for cli in claude codex opencode kiro agy; do
     patch="{\"session_id\":\"$target\",\"goalFile\":null}"
   fi
   python3 "$HERE/../lib/fleet_roster.py" merge "$lane" "$patch" >/dev/null
+  jq '.env.FLEET_GOAL_FILE = "/old/override.json"' "$FLEET_STATE/launch/$lane.launch.json" > "$T/launch.json"
+  mv "$T/launch.json" "$FLEET_STATE/launch/$lane.launch.json"
 
-  "$FLEET" reopen "$lane" --no-proof >/dev/null
-  observe "$cli reopen carries path in environment and first prompt" "$lane" "$goal"
-  end_lane "$lane"
+  if "$FLEET" reopen "$lane" --no-proof >/dev/null; then
+    observe "$cli reopen carries the path and ignores the obsolete saved override" "$lane" "$goal"
+    end_lane "$lane"
+  else
+    echo "FAIL $cli reopen accepts an old saved FLEET_GOAL_FILE"
+    fails=$((fails + 1))
+    jq 'del(.env.FLEET_GOAL_FILE)' "$FLEET_STATE/launch/$lane.launch.json" > "$T/launch.json"
+    mv "$T/launch.json" "$FLEET_STATE/launch/$lane.launch.json"
+  fi
   "$FLEET" launch --no-proof --cli "$cli" --dir "$T/work" "$lane" resume "$target" >/dev/null
   observe "$cli direct resume carries path in environment and first prompt" "$lane" "$goal"
   end_lane "$lane"
@@ -115,6 +123,12 @@ for cli in claude codex opencode kiro agy; do
   observe "$cli fresh reopen carries path in environment and first prompt" "$lane" "$goal"
   end_lane "$lane"
 
+  other=99999999-2222-4333-8444-555555555555
+  [ "$cli" != kiro ] || other=sess_$other
+  "$FLEET" launch --no-proof --cli "$cli" --dir "$T/work" "$lane" resume "$other" >/dev/null
+  observe "$cli different session never receives the previous session's goal" "$lane" ''
+  end_lane "$lane"
+
   "$FLEET" launch --no-proof --cli "$cli" --dir "$T/work" "$lane" prompt 'A new task.' >/dev/null
   observe "$cli new prompt strips parent goal even on a reused lane name" "$lane" ''
   end_lane "$lane"
@@ -122,4 +136,10 @@ for cli in claude codex opencode kiro agy; do
   observe "$cli goalless resume strips parent goal" "$lane" ''
   end_lane "$lane"
 done
+hand="$T/handwritten.json"
+"$GOAL" new "$hand" --goal 'Verify a handwritten condition.' >/dev/null
+printf '/goal Work from %s. The file wins, or stop after 5 turns.\n' "$hand" > "$T/handwritten.txt"
+"$FLEET" launch --no-proof --cli kiro --dir "$T/work" gf-hand goal "$T/handwritten.txt" >/dev/null
+observe 'handwritten goal carries the same path in its prompt and environment' gf-hand "$hand" 'Work from '
+end_lane gf-hand
 [ "$fails" -eq 0 ]

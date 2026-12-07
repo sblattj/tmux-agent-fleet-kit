@@ -2,7 +2,7 @@
 # install/kiro.sh: install the fleet kit for Kiro CLI (v3 engine). Uses jq only, never calls kiro-cli.
 # Everything lands under ${KIRO_HOME:-$HOME/.kiro}:
 #   - steering/AGENTS.fleet.md     the fleet rules (Kiro loads global steering *.md)
-#   - settings/mcp.json            .mcpServers.fleet = python3 <repo>/lib/fleet_mesh.py serve --kiro
+#   - settings/mcp.json            .mcpServers.fleet = python3 <repo>/lib/fleet_mesh.py serve
 #   - agents/fleet-<role>.json     from roles/<role>.kiro.json, prompt = inline text of roles/<role>.md
 #   - settings/cli.json            "chat.disableTrustAllConfirmation": true (lanes always run trust-all)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
@@ -30,7 +30,7 @@ fc_jq_edit "$KH/settings/cli.json" "kiro cli.json trust-all confirmation off" '.
 
 mesh_path="$FC_REPO/lib/fleet_mesh.py"
 fc_jq_edit "$KH/settings/mcp.json" "fleet MCP in kiro mcp.json" --arg m "$mesh_path" \
-  '.mcpServers.fleet = {command:"python3",args:[$m,"serve","--kiro"]}'
+  '.mcpServers.fleet = {command:"python3",args:[$m,"serve"]}'
 
 fc_install_kiro_roles "$KH/agents"
 

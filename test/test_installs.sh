@@ -472,7 +472,8 @@ out=$(inst "$h" kiro.sh --prefix "$h/.local" 2>&1); rc=$?
 eq "kiro.sh first run exits 0" "$rc" 0
 check "kiro: cli.json disables the trust-all confirmation, keeps other keys" jq -e '."chat.disableTrustAllConfirmation" == true and ."chat.defaultModel" == "keep-me"' "$kh/settings/cli.json"
 check "kiro: the install prints the trust-all note" bash -c "printf '%s' \"\$1\" | grep -q 'chat.disableTrustAllConfirmation=true'" _ "$out"
-check "kiro: mcp.json enables fleet_call" jq -e --arg m "$ROOT/lib/fleet_mesh.py" '.mcpServers.fleet == {"command":"python3","args":[$m,"serve","--kiro"]}' "$kh/settings/mcp.json"
+check "kiro: the shared mesh leaves fleet_call to opt-in roles" jq -e --arg m "$ROOT/lib/fleet_mesh.py" '.mcpServers.fleet == {"command":"python3","args":[$m,"serve"]}' "$kh/settings/mcp.json"
+check "kiro: the unrestricted worker has its own fleet_call server" jq -e --arg m "$ROOT/lib/fleet_mesh.py" '.mcpServers.fleet == {"command":"python3","args":[$m,"serve","--kiro"]}' "$kh/agents/fleet-worker.json"
 check "kiro: the fleet-worker prompt explains how to reuse fleet_call" jq -e '.prompt | contains("Load fleet_call once")' "$kh/agents/fleet-worker.json"
 check "kiro: existing mcp server preserved" jq -e '.mcpServers.other.url == "http://127.0.0.1:1/mcp"' "$kh/settings/mcp.json"
 check "kiro: steering AGENTS.fleet.md says it extends the home rules" grep -q 'extend your home instructions' "$kh/steering/AGENTS.fleet.md"
@@ -482,7 +483,8 @@ check "kiro: no old fleet-rules.md steering file" test ! -e "$kh/steering/fleet-
 for r in route decide watch auth worker; do
   af=$kh/agents/fleet-$r.json
   check "kiro: agent fleet-$r valid JSON named fleet-$r" jq -e --arg n "fleet-$r" '.name == $n and .tools == ["*"] and .includeMcpJson == true' "$af"
-  check "kiro: fleet-$r keeps the inline role text and adds fleet_call instructions" jq -e --rawfile p "$ROOT/roles/$r.md" '.prompt | startswith($p) and (ltrimstr($p) | contains("Load fleet_call once"))' "$af"
+  check "kiro: fleet-$r prompt is exactly the role and fleet_call text" jq -e \
+    --rawfile p "$ROOT/roles/$r.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" '.prompt == ($p + $s)' "$af"
 done
 for r in worker decide watch auth; do
   for v in launch park stop reopen; do
@@ -540,9 +542,36 @@ h=$(newhome kiro-roles-fixture)
 fx=$tmp/kiroroles; mkdir -p "$fx"
 printf '{"name":"x","description":"gamma","tools":["*"],"permissions":{"rules":[]}}\n' > "$fx/gamma.kiro.json"
 printf 'Gamma "role" text\nline two\n' > "$fx/gamma.md"
+printf '{"tools":["@fleet/peer_inbox","@fleet/fleet_call"],"includeMcpJson":true}\n' > "$fx/limited.kiro.json"
+printf 'Limited role\n' > "$fx/limited.md"
 FLEET_ROLES_DIR="$fx" inst "$h" kiro.sh --prefix "$h/.local" >/dev/null 2>&1; rc=$?
 eq "kiro roles (fixture dir) exits 0" "$rc" 0
-check "kiro roles: fixture prompt keeps the inline md text and adds fleet_call instructions" jq -e --rawfile p "$fx/gamma.md" '.name == "fleet-gamma" and (.prompt | startswith($p) and (ltrimstr($p) | contains("Load fleet_call once")))' "$h/.kiro/agents/fleet-gamma.json"
+check "kiro roles: fixture prompt is exactly the role and fleet_call text" jq -e \
+  --rawfile p "$fx/gamma.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" \
+  '.name == "fleet-gamma" and .prompt == ($p + $s)' "$h/.kiro/agents/fleet-gamma.json"
+check "kiro roles: restricted role cannot list, describe or call the shared wrapper" python3 - "$h/.kiro" <<'PY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+home = Path(sys.argv[1])
+agent = json.loads((home / 'agents/fleet-limited.json').read_text())
+assert agent['prompt'] == 'Limited role\n'
+shared = json.loads((home / 'settings/mcp.json').read_text())['mcpServers']
+server = agent.get('mcpServers', {}).get('fleet', shared['fleet'])
+requests = ['{"id":1,"method":"tools/list"}']
+for describe in (True, False):
+    requests.append(json.dumps({'id': len(requests) + 1, 'method': 'tools/call', 'params': {
+        'name': 'fleet_call', 'arguments': {'operation': 'peer_list', 'describe': describe},
+    }}))
+out = subprocess.run([server['command'], *server['args']], input='\n'.join(requests) + '\n',
+                     text=True, capture_output=True, check=True, timeout=5)
+listed, describe, call = [json.loads(line)['result'] for line in out.stdout.splitlines()]
+names = {tool['name'] for tool in listed['tools']}
+assert 'peer_inbox' in names and 'fleet_call' not in names
+assert describe['isError'] and call['isError']
+PY
 rm -f "$fx/gamma.md"; h=$(newhome kiro-roles-nomd)
 out=$(FLEET_ROLES_DIR="$fx" inst "$h" kiro.sh --prefix "$h/.local" 2>&1); rc=$?
 eq "kiro roles: a role json without its .md fails" "$rc" 1

@@ -76,7 +76,7 @@ t "lane home: allow-all preset at user scope" test "$(cat "$LH/settings/permissi
 t "lane home: role agent fleet-worker with its deny rules" jq -e '[.permissions.rules[] | select(.effect == "deny") | .match[]] | index("fleet launch*")' "$LH/agents/fleet-worker.json"
 t "lane home: every role agent (a mode switch finds them)" test "$(ls "$LH/agents" | grep -c '^fleet-.*\.json$')" -ge 9
 t "lane home: steering carries the fleet rules" grep -q 'Fleet operating rules' "$LH/steering/AGENTS.fleet.md"
-t "lane home: fleet mesh MCP enables fleet_call" jq -e '.mcpServers.fleet.args | (.[0] | endswith("lib/fleet_mesh.py")) and .[1:] == ["serve","--kiro"]' "$LH/settings/mcp.json"
+t "lane home: fleet-worker's server enables fleet_call" jq -e '.mcpServers.fleet.args | (.[0] | endswith("lib/fleet_mesh.py")) and .[1:] == ["serve","--kiro"]' "$LH/agents/fleet-worker.json"
 t "lane home: the human's own MCP server kept" jq -e '.mcpServers.theirs' "$LH/settings/mcp.json"
 t "lane home: chat.defaultAgent is the role" jq -e '."chat.defaultAgent" == "fleet-worker" and ."chat.defaultModel" == "some-model"' "$LH/settings/cli.json"
 t "host config: env KIRO_HOME is the lane home" test "$(cj k1 .env.KIRO_HOME)" = "$LH"
@@ -96,11 +96,12 @@ t "mode set on the session" wait_for '[ "$(store "$SID1" .config.mode)" = fleet-
 # ---- (2) reopen keeps the home and rebuilds the preset (a deleted preset never leaves the lane asking)
 "$FLEET" stop k1 >/dev/null 2>&1
 rm -f "$LH/settings/permissions.yaml"
-out=$("$FLEET" reopen --no-proof k1 2>&1); rc=$?
+out=$(FLEET_GOAL_FILE="$T/parent.json" "$FLEET" reopen --no-proof k1 2>&1); rc=$?
 t "reopen exits 0" test "$rc" = 0 || echo "$out" | sed 's/^/  | /'
 t "reopen keeps the same lane home" test "$(cj k1 .kiroHome)" = "$LH"
 t "reopen rebuilt the allow-all preset" grep -qx '  - allow-all' "$LH/settings/permissions.yaml"
 t "reopen loads the same session" wait_for '[ "$(store "$SID1" ".loads // 0")" -ge 1 ]'
+t "goalless ACP reopen drops the caller's goal file" test "$(store "$SID1" .loadEnv.FLEET_GOAL_FILE)" = null
 "$FLEET" stop k1 >/dev/null 2>&1
 
 # ---- (3) goal: kiro's bundled goal workflow, the run_start marker where kiro_probe goal looks, lifecycle sees it
@@ -127,9 +128,12 @@ t "run_start marker in the lane home's messages.jsonl" grep -q 'workflow/run_sta
 t "lifecycle reads the goal from the lane home (roster kiroHome)" \
   bash -c "'$FLEET' tick 2>/dev/null | grep -E '(^|[^a-z0-9])k2([^a-z0-9]|$)' | grep -q achieved"
 "$FLEET" stop k2 >/dev/null 2>&1
+SID2=$(rj k2 session_id)
 out=$("$FLEET" reopen --no-proof k2 2>&1); rc=$?
 t "ACP goal reopen exits 0" test "$rc" = 0 || echo "$out"
-t "ACP resume prompt names the goal file" bash -c '[[ "$1" == "FLEET_GOAL_FILE names $2."* ]]' _ "$(cj k2 .prompt)" "$GOAL_PATH"
+t "ACP goal reopen loads the same session" test "$(rj k2 session_id)" = "$SID2"
+t "ACP reopened process gets the goal environment and its first prompt names the path" wait_for \
+  'jq -e --arg p "$GOAL_PATH" '"'"'.loadEnv.FLEET_GOAL_FILE == $p and (.history[0] | startswith("FLEET_GOAL_FILE names " + $p + "."))'"'"' "$STUB_ACP_STORE/$SID2.json" >/dev/null'
 "$FLEET" stop k2 >/dev/null 2>&1
 
 # ---- (4) a v2 session id (no sess_ prefix) fails the start: no goal workflow, no preset, no session/load on v2

@@ -165,11 +165,14 @@ out=$(STUB_ACP_NEW_MODE=agent-full-access "$FLEET" launch --no-proof --cli codex
 t "launch codex ACP lane C1" bash -c '[ "$2" = 0 ] && printf "%s" "$1" | grep -q "^OK C1 .*transport=acp"' _ "$out" "$rc" || printf '%s\n' "$out" >&2
 CSID=$(sid_of C1)
 t "C1: the host turn remembered N-1" agent_said C1 "OK remembered"
+"$HERE/../bin/fleet-goal" new "$T/codex goal.json" --goal "Verify native handoff" >/dev/null
+python3 "$HERE/../lib/fleet_roster.py" merge C1 "$(jq -nc --arg p "$T/codex goal.json" '{goalFile:$p}')" >/dev/null
 echo 1 > "$STUB_ACP_STORE/$CSID.busy-loads"   # like codex for a while after a TUI quits: refuse the first load, whenever it comes (#410)
 printf 'recall\nremember C-2\nexit\n' > "$T/cin.txt"
 out=$(STUB_TUI_INPUT=$T/cin.txt "$FLEET" acp handoff C1 --stop --here --no-proof 2>&1); rc=$?
 t "codex handoff --here: done, the host reopened" bash -c '[ "$2" = 0 ] && [ "$(jq -r .state "$3")" = done ]' _ "$out" "$rc" "$A/C1.handoff.json" || printf '%s\n' "$out" >&2
-t "  the Codex native resume passes --no-daemon once and keeps the session ID" bash -c 'tail -1 "$1" | jq -e --arg s "$2" "([.[] | select(.==\"--no-daemon\")] | length)==1 and .[-2:]==[\"resume\", \$s]"' _ "$STUB_ACP_STORE/tui.argv" "$CSID"
+t "  the codex TUI got the goal notice as its resume prompt" jq -se --arg p "$T/codex goal.json" \
+  'last | index("resume") as $i | .[$i+3] | startswith("FLEET_GOAL_FILE names " + $p + ".")' "$STUB_ACP_STORE/tui.argv"
 t "  codex keeps --dangerously-bypass-approvals-and-sandbox" argv_has --dangerously-bypass-approvals-and-sandbox
 t "  the reopen met thread_active_writer" jq -e '.busyRefusals == 1' "$STUB_ACP_STORE/$CSID.json"
 t "  and the same host retried through it" bash -c 'grep -q "session/load $3: the session has another writer, retrying" "$2" && jq -e ".loads == 1" "$1"' _ "$STUB_ACP_STORE/$CSID.json" "$A/C1.host.log" "$CSID"

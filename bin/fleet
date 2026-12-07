@@ -404,10 +404,6 @@ env_add() { # KEY=VALUE source : append to ENVK/ENVV (a later KEY replaces an ea
   ENVK+=("$k"); ENVV+=("$v")
 }
 
-goal_path_of() { # condition text -> the goal JSON path fleet-goal condition names, or nothing
-  printf '%s' "$1" | sed -nE 's|^/goal (--max [0-9]+ )?Work the living goal file (/.*\.json)\. Read it.*|\2|p' | head -1
-}
-
 desk_off() { # desk -> 0 when `fleet desks off` turned it off (issue #268, $FLEET_STATE/desks-off.json)
   [ -s "$STATE/desks-off.json" ] && jq -e --arg d "$1" 'has($d)' "$STATE/desks-off.json" >/dev/null 2>&1
 }
@@ -600,8 +596,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     die "the ACP host for $name did not start (state ${st:-none}); $adir/$name.host.log: $(tail -3 "$adir/$name.host.log" 2>/dev/null | tr '\n' ' ')"
   fi
   sid=$(jq -r '.sessionId // empty' "$adir/$name.status.json"); hpid=$(jq -r '.hostPid' "$adir/$name.status.json")
-  local at rmode=$mode rprev; at=$(now)
-  if [ "$mode" = resume ]; then rprev=$(roster_get "$name" mode); [ -z "$rprev" ] || [ "$rprev" = resume ] || rmode=$rprev; fi
+  local at rmode=${resumed_mode:-$mode}; at=$(now)
   roster_merge "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" \
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
     --argjson pid "$hpid" --argjson wpid "$wpid" --arg at "$at" --arg rs "$resume" --arg msrc "$modelsrc" --arg gfile "$gpath" \
@@ -808,17 +803,20 @@ cmd_launch() {
   # issue #147: a goal-mode worker's goal file (from the condition fleet-goal writes): its costTag and, under cost
   # mode, its complexity. A relaunch is a resume or a fresh start from the lane's own handoff (fleet reopen,
   # fleet restore, fleet desks up); it and a desk launch are not explicit launches for the spend guard.
-  local gpath= relaunch=0 mgoal= goal_note= resume_text=
-  if [ "$mode" = goal ]; then gpath=$(goal_path_of "$text"); fi
+  local gpath= relaunch=0 mgoal= goal_note= resume_text= resumed_mode=
+  if [ "$resume" = 1 ] && [ "$(roster_get "$name" cli)" = "$cli" ] && [ "$(roster_get "$name" session_id)" = "$sid" ]; then
+    resumed_mode=$(roster_get "$name" mode)
+  fi
+  if [ "$mode" = goal ]; then gpath=$(python3 "$ROOT/lib/fleet_items.py" condition-path <<< "$text"); fi
   if [ "$mode" = resume ] || { [ "$mode" = prompt ] && [ "$arg" = "$STATE/handoff/$name.md" ]; } \
      || { [ "$mode" = goal ] && [ "$arg" = "$STATE/handoff/$name.goal.txt" ]; }; then relaunch=1; fi  # goal: fleet reopen --fresh --with-goal (issue #374)
-  # On resume or a fresh handoff, the roster owns the path. A new prompt never borrows a previous lane's goal.
-  if [ -z "$gpath" ] && [ "$relaunch" = 1 ]; then
+  # A same-session resume or a fresh handoff can carry the previous goal. The lane name alone is insufficient.
+  if [ -z "$gpath" ] && [ "$relaunch" = 1 ] && { [ "$resume" = 0 ] || [ -n "$resumed_mode" ]; }; then
     gpath=$(roster_get "$name" goalFile)
     # Older Kiro launches saved the rewritten condition but failed to extract its goal path.
     local previous_prompt=$STATE/launch/$name.txt
     if [ -z "$gpath" ] && [ -r "$previous_prompt" ] && [ "$(roster_get "$name" mode)" = goal ]; then
-      gpath=$(goal_path_of "$(cat "$previous_prompt")")
+      gpath=$(python3 "$ROOT/lib/fleet_items.py" condition-path < "$previous_prompt")
     fi
   fi
   [ "$role" != worker ] || mgoal=$gpath
@@ -904,7 +902,7 @@ cmd_launch() {
   # (fleet reopen passes it as --env). FLEET_PRELAUNCH_HOOK prints more KEY=VALUE lines; --env wins on a clash.
   local ENVK=() ENVV=() e k
   if [ "$resume" = 1 ] && [ "${#envs[@]}" = 0 ] && [ -s "$STATE/launch/$name.launch.json" ]; then
-    while IFS= read -r -d '' e; do envs+=("$e"); done < <(jq -j '(.env // {}) | to_entries[] | "\(.key)=\(.value)\u0000"' "$STATE/launch/$name.launch.json" 2>/dev/null)
+    while IFS= read -r -d '' e; do envs+=("$e"); done < <(jq -j '(.env // {}) | del(.FLEET_GOAL_FILE) | to_entries[] | "\(.key)=\(.value)\u0000"' "$STATE/launch/$name.launch.json" 2>/dev/null)
   fi
   if [ -n "${FLEET_PRELAUNCH_HOOK:-}" ]; then
     local hout hrc=0  # an executable path gets NAME MODE ARG; other text runs in bash -c with $1 $2 $3 set to them
@@ -960,7 +958,13 @@ cmd_launch() {
   # issue #143: cost tag. --cost-tag, else a goal-mode worker's goal file costTag, else a non-worker role's roles.toml
   # cost_tag, else (resume only) the launch record's costTag. Nothing found means no export (today's behavior).
   if [ -z "$costtag" ] && [ "$mode" = goal ] && [ "$role" = worker ]; then
-    [ -z "$gpath" ] || costtag=$(jq -r 'if (.costTag|type)=="string" then .costTag else empty end' "$gpath" 2>/dev/null || true)
+    # Preserve the original tag source: a generated condition with a space-free path before Kiro's --max form.
+    case $text in
+      "/goal Work the living goal file $gpath. Read it"*)
+        if [ -n "$gpath" ] && [ "${gpath// /}" = "$gpath" ]; then
+          costtag=$(jq -r 'if (.costTag|type)=="string" then .costTag else empty end' "$gpath" 2>/dev/null || true)
+        fi ;;
+    esac
   elif [ -z "$costtag" ] && [ "$role" != worker ]; then
     costtag=$(python3 "$ROOT/lib/fleet_roles.py" get cost_tag "$role" || true)
   fi
@@ -1368,8 +1372,7 @@ EOF
   # a resume keeps the row's earlier mode (a desk stays mode desk in fleet ls) and stamps resumedAt (issue #102).
   # Issue #337: the row is live now. fleet desks up relaunches a desk cleanup parked through here, not fleet reopen,
   # so a merge without a status left it parked over a live pane and every message then failed a reopen.
-  local rmode=$mode rprev
-  if [ "$mode" = resume ]; then rprev=$(roster_get "$name" mode); [ -z "$rprev" ] || [ "$rprev" = resume ] || rmode=$rprev; fi
+  local rmode=${resumed_mode:-$mode}
   roster_merge "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" \
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \

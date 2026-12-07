@@ -106,8 +106,9 @@ import sys; t = open(sys.argv[1]).read(); assert t.startswith(open(sys.argv[2]).
 
 inst "$h" kiro.sh >/dev/null 2>&1; eq "lanes: kiro.sh exits 0" "$?" 0
 check "lanes: no Kiro steering copy" test ! -e "$h/.kiro/steering/AGENTS.fleet.md"
-check "lanes: kiro fleet-worker prompt is roles/worker.md then the rules" jq -e --rawfile p "$ROOT/roles/worker.md" --arg c "$CANARY" \
-  '(.prompt | startswith($p)) and (.prompt | contains($c))' "$h/.kiro/agents/fleet-worker.json"
+check "lanes: Kiro prompt equals the role, rendered rules and fleet_call text" jq -e \
+  --rawfile p "$ROOT/roles/worker.md" --rawfile r "$fmd" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" \
+  '.prompt == ($p + "\n" + $r + $s)' "$h/.kiro/agents/fleet-worker.json"
 
 inst "$h" agy.sh >/dev/null 2>&1; eq "lanes: agy.sh exits 0" "$?" 0
 check "lanes: no agy global rule" test ! -e "$h/.gemini/config/rules/fleet-rules.md"
@@ -124,6 +125,10 @@ rules "$g" uninstall >/dev/null 2>&1
 eq "global: uninstall does not rewrite a codex role profile" "$(cksum < "$g/.codex/fleet-worker.config.toml")" "$gck"
 
 # ======================================================= refresh moves the scope back and forth
+# Recreate a pre-#423 Kiro role and check the refresh installs its prompt and server together.
+kagent=$h/.kiro/agents/fleet-worker.json
+jq --rawfile p "$ROOT/roles/worker.md" 'del(.mcpServers) | .prompt = $p' "$kagent" > "$tmp/legacy-kiro.json"
+mv "$tmp/legacy-kiro.json" "$kagent"
 rules "$h" refresh --rules-scope global >/dev/null 2>&1; eq "to global: refresh --rules-scope global exits 0" "$?" 0
 eq "to global: CLAUDE.md imports the rules once" "$(count '@~/.config/fleet/AGENTS.fleet.md' "$md")" 1
 check "to global: codex home block is back" grep -qF "$CANARY" "$h/.codex/AGENTS.md"
@@ -131,8 +136,9 @@ check "to global: codex fleet-worker profile is the plain role file again" cmp -
 check "to global: opencode instructions list the rules again" jq -e --arg f "$fmd" '.instructions == ["/elsewhere/mine.md", $f]' "$oj"
 check "to global: opencode fleet-worker prompt is roles/worker.md" jq -e --arg p "{file:$ROOT/roles/worker.md}" '.agent["fleet-worker"].prompt == $p' "$oj"
 check "to global: the lanes dir is gone" test ! -e "$lanes"
-check "to global: Kiro keeps the role and tool instructions and drops the inline rules" jq -e --rawfile p "$ROOT/roles/worker.md" --arg c "$CANARY" \
-  '.prompt | startswith($p) and contains("Load fleet_call once") and (contains($c) | not)' "$h/.kiro/agents/fleet-worker.json"
+check "to global: Kiro updates the legacy agent with both the exact prompt and its fleet_call server" jq -e \
+  --rawfile p "$ROOT/roles/worker.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" --arg m "$ROOT/lib/fleet_mesh.py" \
+  '.prompt == ($p + $s) and .mcpServers.fleet == {command:"python3",args:[$m,"serve","--kiro"]}' "$kagent"
 check "to global: rules.env records global" grep -qx 'FLEET_RULES_SCOPE=global' "$h/.config/fleet/rules.env"
 
 before=$(cat "$md")
@@ -146,7 +152,9 @@ eq "to lanes: codex home block removed" "$(cat "$h/.codex/AGENTS.md")" "my codex
 check "to lanes: codex fleet-worker profile carries the rules" grep -qF "$CANARY" "$h/.codex/fleet-worker.config.toml"
 check "to lanes: opencode instructions drop the rules" jq -e '.instructions == ["/elsewhere/mine.md"]' "$oj"
 check "to lanes: opencode fleet-worker prompt is the lane copy" jq -e --arg p "{file:$lanes/worker.md}" '.agent["fleet-worker"].prompt == $p' "$oj"
-check "to lanes: kiro fleet-worker prompt carries the rules" jq -e --arg c "$CANARY" '.prompt | contains($c)' "$h/.kiro/agents/fleet-worker.json"
+check "to lanes: Kiro prompt equals the role, rendered rules and fleet_call text" jq -e \
+  --rawfile p "$ROOT/roles/worker.md" --rawfile r "$fmd" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" \
+  '.prompt == ($p + "\n" + $r + $s)' "$kagent"
 check "to lanes: agy fleet-worker carries the rules" grep -qF "$CANARY" "$h/.gemini/config/agents/fleet-worker.md"
 out=$(rules "$h" refresh --rules-scope bogus 2>&1); rc=$?
 check "a bad scope fails" test "$rc" != 0
@@ -163,8 +171,8 @@ cp "$tmp/md.keep" "$md"
 # ======================================================= uninstall takes the rules out of the role prompts too
 rules "$h" uninstall >/dev/null 2>&1; eq "uninstall exits 0" "$?" 0
 check "uninstall: codex fleet-worker profile is the plain role file" cmp -s "$ROOT/roles/worker.codex.toml" "$h/.codex/fleet-worker.config.toml"
-check "uninstall: Kiro keeps the role and tool instructions and drops the inline rules" jq -e --rawfile p "$ROOT/roles/worker.md" --arg c "$CANARY" \
-  '.prompt | startswith($p) and contains("Load fleet_call once") and (contains($c) | not)' "$h/.kiro/agents/fleet-worker.json"
+check "uninstall: Kiro prompt equals the role and fleet_call text" jq -e \
+  --rawfile p "$ROOT/roles/worker.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" '.prompt == ($p + $s)' "$kagent"
 check "uninstall: opencode fleet-worker prompt is roles/worker.md" jq -e --arg p "{file:$ROOT/roles/worker.md}" '.agent["fleet-worker"].prompt == $p' "$oj"
 check "uninstall: the lanes dir is gone" test ! -e "$lanes"
 check "uninstall: rules.env is gone" test ! -e "$h/.config/fleet/rules.env"

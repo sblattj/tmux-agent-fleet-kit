@@ -625,7 +625,7 @@ $missing"
 # fleet-probe sets includeMcpJson false, so it gets its servers here: the mesh (inbox) and the read-only
 # fleet-probe verbs (docs/design/four-desks.md 2.5).
 fc_install_kiro_roles() {
-  local dir=$1 f role found=0 p
+  local dir=$1 f role found=0 p fleet_call
   fc_retire_role_files "$dir" .json "kiro agent"
   for f in "$FC_ROLES_DIR"/*.kiro.json; do
     [ -f "$f" ] || continue
@@ -634,14 +634,21 @@ fc_install_kiro_roles() {
     jq -e . "$f" >/dev/null 2>&1 || fc_die "$f is not valid JSON"
     [ -f "$FC_ROLES_DIR/$role.md" ] || fc_die "missing $FC_ROLES_DIR/$role.md (prompt text for kiro agent fleet-$role)"
     fc_lane_prompt "$FC_ROLES_DIR/$role.md"; p=$FC_TMP  # issue #94: + the rules in lanes scope
-    if [ "$role" != probe ]; then
-      printf '\nOn Kiro, use the fleet MCP tool fleet_call for every fleet operation named above. Load fleet_call once, then reuse it with operation set to the tool name and arguments set to its inputs. For example, operation=peer_inbox takes no arguments.\n' >> "$p"
+    fleet_call=false
+    # Only unrestricted roles get the alternate server. Restricted roles keep the normal per-tool filtering.
+    if [ "$role" != probe ] && jq -e '
+      .tools == ["*"] and .includeMcpJson != false and ((.mcpServers // {}) | has("fleet") | not)
+      and all(.permissions.rules[]?; .capability != "mcp" and .capability != "all")
+    ' "$f" >/dev/null; then
+      fleet_call=true
+      cat "$FC_REPO/roles/kiro-fleet-call.txt" >> "$p"
     fi
     fc_jq_edit "$dir/fleet-$role.json" "kiro agent fleet-$role" --arg n "fleet-$role" \
       --rawfile p "$p" --slurpfile a "$f" \
-      --arg m "$FC_REPO/lib/fleet_mesh.py" --arg q "$FC_REPO/lib/fleet_probe.py" \
+      --arg m "$FC_REPO/lib/fleet_mesh.py" --arg q "$FC_REPO/lib/fleet_probe.py" --argjson fleet_call "$fleet_call" \
       '$a[0] | .name = $n | .prompt = $p
-       | if $n == "fleet-probe" then .mcpServers = {fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$q,"serve"]}} else . end'
+       | if $n == "fleet-probe" then .mcpServers = {fleet:{command:"python3",args:[$m,"serve"]},"fleet-probe":{command:"python3",args:[$q,"serve"]}}
+         elif $fleet_call then .mcpServers.fleet = {command:"python3",args:[$m,"serve","--kiro"]} else . end'
     rm -f "$p"
   done
   if [ "$found" = 0 ]; then fc_say "no role agents found in $FC_ROLES_DIR (roles/*.kiro.json); skipping"; fi

@@ -956,6 +956,21 @@ class TestRetiredNameStillInRoster(MeshBase):
 
 
 class TestStdio(MeshBase):
+    def test_kiro_wrapper_checks_the_same_arguments_as_direct_calls(self):
+        for operation, args in [
+            ("peer_inbox", {"all": "false"}),
+            ("peer_send", {"to": "cx"}),
+            ("decision_open", {"question": "Choose?", "options": [{"text": "yes", "rec": 1}]}),
+            ("decision_list", {"status": "wrong"}),
+        ]:
+            def rpc(name, arguments):
+                return mesh.handle({"id": 1, "method": "tools/call",
+                                    "params": {"name": name, "arguments": arguments}}, kiro=True)["result"]
+            with self.subTest(operation=operation):
+                direct = rpc(operation, args)
+                self.assertTrue(direct["isError"], direct)
+                self.assertEqual(rpc("fleet_call", {"operation": operation, "arguments": args}), direct)
+
     def test_kiro_dispatches_multiple_operations_through_one_tool(self):
         self.enlist("alpha")
         reqs = [

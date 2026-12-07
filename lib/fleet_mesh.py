@@ -3882,13 +3882,45 @@ KIRO_TOOL = {
 _MCP_CALL = [False]  # True while an MCP tools/call runs: its result goes back to the calling agent
 
 
+def schema_error(value, schema, path="arguments"):
+    """Validate the types, required properties and alternatives used by the mesh tool schemas."""
+    if "anyOf" in schema:
+        if all(schema_error(value, option, path) for option in schema["anyOf"]):
+            return "%s does not match any allowed schema" % path
+        return None
+    kind = schema.get("type")
+    types = {"object": dict, "array": list, "string": str, "boolean": bool, "integer": int}
+    if kind in types and type(value) is not types[kind]:
+        return "%s must be a JSON %s" % (path, kind)
+    if "enum" in schema and value not in schema["enum"]:
+        return "%s must be one of %s" % (path, ", ".join(map(str, schema["enum"])))
+    if kind == "object":
+        for key in schema.get("required", ()):
+            if key not in value:
+                return "%s.%s is required" % (path, key)
+        children = ((key, value[key], child) for key, child in schema.get("properties", {}).items() if key in value)
+    elif kind == "array" and "items" in schema:
+        children = ((idx, item, schema["items"]) for idx, item in enumerate(value))
+    else:
+        return None
+    for key, child_value, child_schema in children:
+        error = schema_error(child_value, child_schema, "%s.%s" % (path, key))
+        if error:
+            return error
+    return None
+
+
 def call_tool(name, args):
-    if name not in TOOL_MAP:
+    if not isinstance(name, str) or name not in TOOL_MAP:
         return {"content": [{"type": "text", "text": "unknown tool: %s" % name}], "isError": True}
+    args = {} if args is None else args
+    error = schema_error(args, TOOL_MAP[name][2])
+    if error:
+        return {"content": [{"type": "text", "text": error}], "isError": True}
     try:
         _MCP_CALL[0] = True
         try:
-            text = TOOL_MAP[name][3](args or {})
+            text = TOOL_MAP[name][3](args)
         finally:
             _MCP_CALL[0] = False
         return {"content": [{"type": "text", "text": text}], "isError": False}
@@ -3898,9 +3930,10 @@ def call_tool(name, args):
 
 
 def call_kiro_tool(args):
-    operation = args.get("operation") if isinstance(args, dict) else None
-    if not isinstance(operation, str) or operation not in TOOL_MAP:
-        return {"content": [{"type": "text", "text": "Choose a listed fleet operation."}], "isError": True}
+    error = schema_error(args, KIRO_TOOL["inputSchema"])
+    if error:
+        return {"content": [{"type": "text", "text": error}], "isError": True}
+    operation = args["operation"]
     if args.get("describe") is True:
         _, description, schema, _ = TOOL_MAP[operation]
         return {"content": [{"type": "text", "text": json.dumps({

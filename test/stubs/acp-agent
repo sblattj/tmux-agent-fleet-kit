@@ -234,6 +234,7 @@ def handle(m):
                 "sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": h}}}})
         s.setdefault("loads", 0)
         s["loads"] += 1
+        s["loadEnv"] = {"FLEET_GOAL_FILE": os.environ.get("FLEET_GOAL_FILE")}
         s.setdefault("metas", []).append([meth, p.get("_meta")])
         save(p["sessionId"], s)
         # a reopened session comes back in its saved mode unless STUB_ACP_LOAD_MODE overrides it (issue #296)

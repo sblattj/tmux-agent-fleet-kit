@@ -2188,7 +2188,7 @@ cmd_reopen() {
   # issue #4: the lane's --env set from its last launch record, reapplied on both resume and --fresh
   local kv
   if [ -s "$STATE/launch/$name.launch.json" ]; then
-    while IFS= read -r -d '' kv; do set -- "$@" --env "$kv"; done < <(jq -j '(.env // {}) | to_entries[] | "\(.key)=\(.value)\u0000"' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
+    while IFS= read -r -d '' kv; do set -- "$@" --env "$kv"; done < <(jq -j '(.env // {}) | del(.FLEET_GOAL_FILE) | to_entries[] | "\(.key)=\(.value)\u0000"' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
     # issue #87: the lane's direct MCP choice (--mcp / --mcp-only), reapplied on --fresh too
     local madd monly
     madd=$(jq -r '.mcp.add // ""' "$STATE/launch/$name.launch.json" 2>/dev/null || true)
