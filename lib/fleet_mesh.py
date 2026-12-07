@@ -101,7 +101,6 @@ def log(msg):
     stderr_write("fleet-mesh: %s\n" % msg)
     try:
         d = os.path.join(state_dir(), "log")
-        os.makedirs(d, exist_ok=True)
         _append_line(os.path.join(d, "fleet.log"), line)
     except Exception:
         pass
@@ -109,8 +108,18 @@ def log(msg):
 
 # ---------------------------------------------------------------- file store
 
+# The sender prepares the directories before detaching a waker. A late waker must
+# only write into those directories while they exist, including during cleanup.
+_WAKE_EXISTING_DIRS_ONLY = False
+
+
+def _ensure_write_dir(path):
+    if not _WAKE_EXISTING_DIRS_ONLY:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+
+
 def _append_line(path, line):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _ensure_write_dir(path)
     with open(path, "a") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
         try:
@@ -122,7 +131,7 @@ def _append_line(path, line):
 
 def _atomic_write(path, text):
     d = os.path.dirname(path)
-    os.makedirs(d, exist_ok=True)
+    _ensure_write_dir(path)
     tmp = os.path.join(d, ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
     with open(tmp, "w") as f:
         f.write(text)
@@ -952,7 +961,7 @@ class _PaneLock(object):
         self.wait, self.f = wait, None
 
     def __enter__(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        _ensure_write_dir(self.path)
         self.f = open(self.path, "a")
         end = time.time() + self.wait
         while True:
@@ -1001,7 +1010,6 @@ def _set_inflight(pane, on):
     path = _inflight_path(pane)
     try:
         if on:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
             _atomic_write(path, "%d\n" % time.time())
         elif os.path.exists(path):
             os.remove(path)
@@ -1289,6 +1297,7 @@ def spawn_waker(to):
     try:
         d = os.path.join(state_dir(), "log")
         os.makedirs(d, exist_ok=True)
+        _ensure_write_dir(_waker_lock_path(to))
         with open(os.path.join(d, "wake-later.log"), "a") as errf:
             subprocess.Popen([sys.executable, os.path.abspath(__file__), "wake-later", to], stdin=subprocess.DEVNULL,
                              stdout=errf, stderr=errf, start_new_session=True, close_fds=True)
@@ -1313,10 +1322,11 @@ def _woken_path(to):
 def mark_woken(to):
     """Record that a typed pointer reached `to` covering every inbox line so far (no second pointer for them)."""
     try:
-        os.makedirs(os.path.dirname(_woken_path(to)), exist_ok=True)
-        with open(_woken_path(to) + ".tmp", "w") as f:
+        path = _woken_path(to)
+        _ensure_write_dir(path)
+        with open(path + ".tmp", "w") as f:
             f.write(str(len(_read_lines(_inbox_path(to)))))
-        os.replace(_woken_path(to) + ".tmp", _woken_path(to))
+        os.replace(path + ".tmp", path)
     except OSError as e:
         log("mark_woken %s: %s" % (to, e))
 
@@ -1406,7 +1416,7 @@ def wake_later(to):
     passes; then leave a notice. One per target (flock); returns a short result string."""
     _check_name(to)
     path = _waker_lock_path(to)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _ensure_write_dir(path)
     lk = open(path, "a")
     try:
         fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4327,6 +4337,7 @@ def decision_cli(args):
 
 
 def main(argv):
+    global _WAKE_EXISTING_DIRS_ONLY
     cmd = argv[1] if len(argv) > 1 else ""
     if cmd == "serve":
         serve(kiro="--kiro" in argv[2:])
@@ -4382,7 +4393,13 @@ def main(argv):
         print(goal_rearm(argv[2]))
         return 0
     if cmd == "wake-later" and len(argv) == 3:  # detached deferred waker (spawn_waker)
-        print(wake_later(argv[2]))
+        _WAKE_EXISTING_DIRS_ONLY = True
+        try:
+            print(wake_later(argv[2]))
+        except FileNotFoundError:
+            print("state removed")
+        finally:
+            _WAKE_EXISTING_DIRS_ONLY = False
         return 0
     if cmd == "pane-state" and len(argv) == 3:  # "empty <why>" (exit 0) or "busy <why>" (exit 1) for a pane
         busy, why = pane_busy(argv[2])

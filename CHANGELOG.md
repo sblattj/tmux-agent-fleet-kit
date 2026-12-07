@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- A deferred pane wake no longer recreates removed fleet state (#434). The sender prepares the wake directory before starting the child, and the child writes only into directories that still exist. The decisions parity test uses independent fixtures for the two answer paths.
+
 - Codex tmux launch proves a prompt or resume session from its pane's own process instead of a shared workspace's latest rollout (#428). If Fleet cannot prove the ID it reports it as pending.
 
 - Codex tmux goal launches and fresh reopens set `/goal` in the TUI and prove the full objective in the pane's own session database (#424). The launcher checks for an empty composer before typing and reports whether teardown closed the pane if activation fails. Codex re-arm checks the pane’s session before sending the command and verifies its database row afterward. A matching blocked goal is resumed in place.

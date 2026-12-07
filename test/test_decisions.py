@@ -76,6 +76,8 @@ class Base(unittest.TestCase):
         self.env = {"FLEET_STATE": self.state, "FLEET_DESK_GOAL": self.goal, "FLEET_TMUX_SOCKET": "dectest-none",
                     "FLEET_CODEX_BIN": os.path.join(self.bin, "codex"), "FLEET_BIN": os.path.join(self.bin, "fleet"),
                     "FLEET_GOAL_BIN": GOAL, "FLEET_DECIDE": "DECISIONS", "FLEET_ROUTE": "ORCHESTRATOR",
+                    # The stub panes never render a prompt. The wake tests own detached retries.
+                    "FLEET_WAKE_SPAWN": "0", "FLEET_GOAL_REARM_SPAWN": "0",
                     "PATH": self.bin + os.pathsep + os.environ.get("PATH", "")}
         self._saved = {k: os.environ.get(k) for k in list(self.env) + ["FLEET_NAME", "FLEET_ROLE"]}
         os.environ.update(self.env)
@@ -97,7 +99,7 @@ class Base(unittest.TestCase):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        shutil.rmtree(self.tmp)
 
     # ---- helpers
     def write_roster(self):
@@ -402,6 +404,21 @@ class TestPick(Base):
 # ------------------------------------------------------------------ same state as the desk pane
 
 class TestSameStateAsDesk(Base):
+    def test_delayed_waker_leaves_removed_state_absent(self):
+        # Run the same entry point a deferred pick spawns, after its state has gone away.
+        state = os.path.join(self.tmp, "removed-state")
+        wake = os.path.join(state, "wake")
+        os.makedirs(wake)
+        cmd = [sys.executable, MESH, "wake-later", "lane-a"]
+        env = {"FLEET_STATE": state}
+        self.assertIn("nothing to wake", self.run_ok(cmd, env=env).stdout)
+        self.assertTrue(os.path.isfile(os.path.join(wake, "lane-a.lock")))
+        shutil.rmtree(state)
+
+        late = self.run_ok(cmd, env=env)
+        self.assertFalse(os.path.exists(state), late.stdout + late.stderr)
+        self.assertIn("state removed", late.stdout)
+
     def snapshot(self):
         rows = {k: {f: v for f, v in r.items() if f not in ("at", "answeredAt", "answerKind", "via")}
                 for k, r in self.rows().items()}
@@ -419,9 +436,11 @@ class TestSameStateAsDesk(Base):
         # path 1: the UI
         self.assertEqual(self.fleet("pick", "Q2", "a").returncode, 0)
         ui = self.snapshot()
-        # path 2: a fresh copy of the same fixture, answered the desk-pane way (decision_answer + peer_send + desk.sh)
-        shutil.rmtree(self.state)
-        os.makedirs(self.state)
+        # path 2: an independent copy, answered the desk-pane way (decision_answer + peer_send + desk.sh)
+        self.state = tempfile.mkdtemp(prefix="desk-state-", dir=self.tmp)
+        self.goal = os.path.join(self.state, "desk.goal.json")
+        self.env.update(FLEET_STATE=self.state, FLEET_DESK_GOAL=self.goal)
+        os.environ.update(self.env)
         self.write_roster()
         self.fixture()
         os.environ["FLEET_NAME"] = "DECISIONS"

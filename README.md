@@ -1211,7 +1211,7 @@ python3 -m unittest test/test_wake_splice.py   # typed wakes: input-box guard, a
 bash test/test_remote.sh     # fleet remote: sandboxed sshd/firewall stubs, tripwire sudo, private tmux socket; never touches this host
 bash test/test_bootstrap.sh  # fleet bootstrap / curl|bash: throwaway HOME, stub brew and CLIs, tripwire sudo, root script run in a sandbox
 python3 -m unittest test/test_mesh_stale.py   # stale mesh servers: re-exec in place keeps the stdio session, refuse typed wakes, tick lists them
-python3 -m unittest test/test_decisions.py   # DECISIONS UI: cards, pick relay, badges, refresh A/B, server auth, tmux fallback
+python3 -m unittest test/test_decisions.py   # DECISIONS UI: cards, pick relay, badges, refresh A/B, server auth, tmux fallback, removed state
 python3 -m unittest test/test_decisions_store.py   # one store, one id (#58): desk take/add, aliases, answer closes both, fleet decisions doctor
 python3 -m unittest test/test_decisions_letters.py   # fixed option letters (#59): asker's order, rec a flag, a bare letter relays with its text
 python3 -m unittest test/test_revisions.py   # versioned revisions (#60): rev N with a diff and a reason, topic guard, answeredRev
