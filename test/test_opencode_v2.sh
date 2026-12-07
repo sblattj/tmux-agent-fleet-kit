@@ -9,13 +9,15 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=${OC2_TEST_FLEET:-$HERE/../bin/fleet}
 LIB=$HERE/../lib/fleet_opencode.py
 T=$(mktemp -d "${TMPDIR:-/tmp}/oc2test.XXXXXX"); T=$(cd "$T" && pwd -P)
+. "$(dirname "$0")/no_host_tick.sh"
+no_host_tick "$T"
 export FLEET_TMUX_SOCKET=oc2test-$$ FLEET_TMUX_SESSION=oc2 FLEET_STATE=$T/state
-export FLEET_NO_DESKS=1 FLEET_SIDE_WATCH_SPAWN=0 FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp
+export FLEET_NO_DESKS=1 FLEET_SIDE_WATCH_SPAWN=0
 export FLEET_PROOF_TIMEOUT=20 FLEET_STOP_WAIT=1 XDG_CONFIG_HOME=$T/xdg
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_PASSWORD FLEET_ACP_AGENT_CMD
 W=$T/work; OC=$T/oc
 mkdir -p "$FLEET_STATE" "$W" "$OC" "$T/bin" "$XDG_CONFIG_HOME/opencode"
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1

@@ -49,7 +49,8 @@ t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; p
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
 row() { jq -r --arg k "$1" '.OCLIVE[$k] // ""' "$FLEET_STATE/roster.json" 2>/dev/null; }
 . "$ROOT/test/live_home.sh"
-. "$ROOT/test/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
+. "$(dirname "$0")/no_host_tick.sh"
 live_home_begin "$T"
 OC=$T/xdg/opencode/opencode.json
 cleanup() {
@@ -103,7 +104,11 @@ for m in oc.messages(e) or []:
 PY
 }
 ended() { calls "$1" | grep -qE '^(error|completed)'; }
-goal_state() { "$FLEET" tick --json 2>/dev/null | jq -r '[.. | objects | select(.name? == "OCLIVE") | .goalState // empty] | first // ""'; }
+# a subshell: only the tick loses the host's home, the real OpenCode still needs it
+goal_state() (
+no_host_tick "$T"
+"$FLEET" tick --json 2>/dev/null | jq -r '[.. | objects | select(.name? == "OCLIVE") | .goalState // empty] | first // ""'
+)
 goal_over() { case $(goal_state) in ''|active) return 1 ;; esac; }
 idle() { # no new message for 10 s and the last one finished
   local a b; a=$(calls "" | shasum; tm capture-pane -p -t "$(row pane)" | shasum); sleep 10
