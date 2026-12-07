@@ -656,7 +656,7 @@ cmd_launch() {
   local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 rpin= transport= reuse_settings=0
   while [ $# -gt 0 ]; do
     case $1 in
-      --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
+      --cli) [ $# -ge 2 ] && [ -n "$2" ] || die "--cli needs a value"; cli=$2; shift 2 ;;
       --needs) [ $# -ge 2 ] || usage; needs=${needs:+$needs,}$2; shift 2 ;;  # issue #316
       --model) [ $# -ge 2 ] || usage; model=$2; modelflag=1; shift 2 ;;
       --effort) [ $# -ge 2 ] && [ -n "$2" ] || die "--effort needs a level"; effort=$2; effortflag=1; shift 2 ;;
@@ -848,11 +848,12 @@ cmd_launch() {
     items=$(sed -n 's/^FAIL //p' "$ierr" | head -1); rm -f "$ierr"
     [ "$irc" = 0 ] || die "${items:-bundle check failed (exit $irc)}"
   fi
-  # A recorded effortSource marks rows that pin both launch values, including an unset value. Legacy
-  # rows still use their old model fallback. Never apply settings from a row belonging to a different CLI.
-  local mrow= msrc= mrc=0 modelsrc=kit effortsrc=kit saved=0 erow=
-  if [ "$relaunch" = 1 ] && [ "$cli" = "$(roster_get "$name" cli)" ] && [ -n "$(roster_get "$name" effortSource)" ]; then
-    saved=1
+  # Keep recorded effort even when unset. Keep the model unless cost mode owns the Claude default.
+  local mrow= msrc= mrc=0 modelsrc=kit effortsrc=kit saved=0 erow= saved_model_source= cost_model=
+  if [ "$relaunch" = 1 ] && [ "$cli" = "$(roster_get "$name" cli)" ]; then
+    saved_model_source=$(roster_get "$name" modelSource)
+    [ -z "$(roster_get "$name" effortSource)" ] || saved=1
+    case $cli:$saved_model_source in claude:kit|claude:cost-mode) cost_model=--skip-file-model ;; esac
   fi
   if [ "$effortflag" = 1 ]; then
     effortsrc=flag
@@ -862,9 +863,12 @@ cmd_launch() {
   else
     local eqerr=/dev/stderr
     [ "$modelflag" = 1 ] || eqerr=/dev/null  # the model lookup will report an invalid file
-    erow=$(python3 "$ROOT/lib/fleet_roles.py" get effort "$role" --cli "$cli" --source 2>"$eqerr") || die "could not resolve effort for $role ($cli)"
-    effort=${erow%%$'\t'*}
-    effortsrc=${erow#*$'\t'}
+    if erow=$(python3 "$ROOT/lib/fleet_roles.py" get effort "$role" --cli "$cli" --source 2>"$eqerr") && [[ "$erow" == *$'\t'* ]]; then
+      effort=${erow%%$'\t'*}
+      effortsrc=${erow#*$'\t'}
+    else
+      printf 'fleet: could not resolve effort for %s (%s); using the CLI default\n' "$role" "$cli" >&2
+    fi
   fi
   if [ -n "$effort" ]; then
     [[ "$effort" =~ ^[a-z][a-z0-9_-]*$ ]] || die "invalid effort level: $effort"
@@ -873,10 +877,10 @@ cmd_launch() {
       kiro:acp|agy:acp) die "$cli does not support a launch effort setting on ACP; use --transport tmux" ;;
     esac
   fi
-  if [ "$modelflag" = 0 ] && [ "$saved" = 1 ]; then
-    mrow="$(roster_get "$name" model)"$'\t'"$(roster_get "$name" modelSource)"
+  if [ "$modelflag" = 0 ] && [ "$saved" = 1 ] && [ -n "$saved_model_source" ] && [ -z "$cost_model" ]; then
+    mrow="$(roster_get "$name" model)"$'\t'"$saved_model_source"
   elif [ "$modelflag" = 0 ]; then
-    mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" ${mgoal:+--goal "$mgoal"} --source) || mrc=$?
+    mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" ${mgoal:+--goal "$mgoal"} ${cost_model:+"$cost_model"} --source) || mrc=$?
   elif [ "$relaunch" = 1 ] && [ "$saved" = 0 ]; then # identify a relayed legacy model
     mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" ${mgoal:+--goal "$mgoal"} --source 2>/dev/null) || mrc=$?
   fi
@@ -884,10 +888,9 @@ cmd_launch() {
   case $mrow in *$'\t'*) msrc=${mrow#*$'\t'} ;; esac
   if [ "$modelflag" = 1 ]; then
     modelsrc=flag
-    # fleet reopen, restore and desks up pass the row's (or roles.toml's) model as --model: a relaunch keeps the row's
-    # source, and a relaunch or desk launch whose --model is what the lookup gives takes the lookup's source
-    if [ "$relaunch" = 1 ] && [ "$saved" = 0 ] && [ "$model" = "$(roster_get "$name" model)" ] && [ -n "$(roster_get "$name" modelSource)" ]; then
-      modelsrc=$(roster_get "$name" modelSource)
+    # Replaying the same model on a resume keeps the source stored with that model.
+    if [ -n "$saved_model_source" ] && [ "$model" = "$(roster_get "$name" model)" ]; then
+      modelsrc=$saved_model_source
     elif [ "$relaunch" = 1 ] && [ -n "$msrc" ] && [ "$model" = "${mrow%%$'\t'*}" ]; then
       modelsrc=$msrc
     fi

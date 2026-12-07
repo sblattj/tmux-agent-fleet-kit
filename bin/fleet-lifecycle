@@ -19,7 +19,7 @@
 #   fleet reopen NAME [--fresh] [--yes] [--no-proof]   parked/done lane back: resume the same id, or --fresh from
 #                                     handoff/NAME.md; --no-proof is passed to fleet launch (tests with stub CLIs).
 #                                     A desk that is off is refused: fleet desks on NAME brings it back (#268).
-#                                     The roster keeps the launch's CLI, model and effort across reopen.
+#                                     A reopen keeps the CLI, effort and file/flag model. Claude kit models follow cost mode.
 #                                     Cost mode on: a claude lane (not a worker whose goal is active)
 #                                     whose last turn's context (input + cache read + cache creation tokens, after the
 #                                     last compact) is over cost_fresh_context_tokens reopens fresh from its handoff

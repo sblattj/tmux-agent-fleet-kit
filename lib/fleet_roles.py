@@ -563,7 +563,7 @@ def preset(setting, role, cli="claude", settings=None, goal=None):
 
 # ---- resolution ----------------------------------------------------------------------------------------------------
 
-def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None):
+def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, file_model=True):
     """(value, source, why): the one choke point every reader goes through. source identifies the resolution layer or unsupported capability.
     value None means unset; why provides optional detail. mode: a cost_mode() dict (default: read it)."""
     s = load()[0] if settings is None else settings
@@ -577,11 +577,11 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None):
             return s["effort"][cli], "file", ""
         return ("medium" if cli == "codex" and role == "worker" else None), "kit", ""
     if setting in ("model", "wake", "idle_park"):
-        if setting != "model" or cli == "claude":
+        if setting != "model" or (file_model and cli == "claude"):
             v = _per_role(s, setting, role)
             if v:
                 return v, "file", ""
-        if setting == "model" and cli in s.get("model", {}):
+        if setting == "model" and file_model and cli in s.get("model", {}):
             return s["model"][cli], "file", ""
         if part_on(setting, mode):  # issue #267: only the parts of the preset that are on
             v, why = preset(setting, role, cli=cli, settings=s, goal=goal)
@@ -707,7 +707,7 @@ def main(argv):
         return 0 if ok else 1
     if verb == "show":
         if rest and (len(rest) != 2 or rest[0] != "--cli" or rest[1] not in CLIS):
-            sys.stderr.write("usage: fleet roles show [--json] [--cli C] [--cli C]\n")
+            sys.stderr.write("usage: fleet roles show [--json] [--cli C]\n")
             return 2
         out = show(cli=rest[1] if rest else None)
         if as_json:
@@ -735,7 +735,7 @@ def main(argv):
             {"env": "FLEET_COST_MODE", "state": "cost-mode.json", "default": "never switched"}[cm["source"]]))
         return 0
     if verb == "get":
-        cli, source, why, goal = None, False, False, None
+        cli, source, why, goal, file_model = None, False, False, None, True
         pos = []
         i = 0
         while i < len(rest):
@@ -746,6 +746,8 @@ def main(argv):
                     return 2
             elif rest[i] == "--goal" and i + 1 < len(rest):
                 goal, i = rest[i + 1], i + 2
+            elif rest[i] == "--skip-file-model":  # a resumed cost-mode-managed Claude lane
+                file_model, i = False, i + 1
             elif rest[i] == "--source":
                 source, i = True, i + 1
             elif rest[i] == "--why":
@@ -760,7 +762,7 @@ def main(argv):
             sys.stderr.write("usage: fleet roles get SETTING [ROLE] [--cli C] [--goal FILE] [--source] [--why]\n")
             return 2
         try:
-            v, src, reason = explain(pos[0], pos[1] if len(pos) > 1 else None, cli=cli, goal=goal)
+            v, src, reason = explain(pos[0], pos[1] if len(pos) > 1 else None, cli=cli, goal=goal, file_model=file_model)
         except ValueError as e:
             sys.stderr.write("fleet roles: %s\n" % e)
             return 2

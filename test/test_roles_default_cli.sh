@@ -158,6 +158,25 @@ cp "$HERE/../roles/codex-outbox-deny.rules" "$CODEX_HOME/rules/fleet-outbox.rule
 dry D12 desk "Run the desk." --role outbox
 t "the configured desk CLI preserves the Codex OUTBOX refusal" has "$ERR" "role outbox can't run on codex"
 
+# A failed resolver is distinct from an invalid launch flag.
+mkdir -p "$T/shim"
+REALPY=$(command -v python3)
+cat > "$T/shim/python3" <<SHIM
+#!/usr/bin/env bash
+case " \$* " in *fleet_roles.py\ get\ effort\ *|*fleet_roles.py\ show\ --json*) exit 3 ;; esac
+exec "$REALPY" "\$@"
+SHIM
+chmod +x "$T/shim/python3"
+PATH="$T/shim:$PATH" dry D13 prompt "$T/prompt.txt" --cli codex
+t "effort lookup failure still launches" uses codex
+t "effort lookup failure warns about the missing override" has "$ERR" "could not resolve effort"
+t "effort lookup failure omits the effort override" hasnt "$OUT" "model_reasoning_effort="
+DOUT=$(PATH="$T/shim:$PATH" "$FLEET" desks up --no-proof --dir "$T" --only ROUTE --dry-run 2>&1)
+t "roles show failure warns about the missing desk configuration" has "$DOUT" "could not resolve desk defaults"
+t "roles show failure uses Claude without a flag" has "$DOUT" "launch --cli claude"
+DOUT=$(PATH="$T/shim:$PATH" "$FLEET" desks up --no-proof --dir "$T" --only ROUTE --cli codex --dry-run 2>&1)
+t "roles show failure honors the explicit desk CLI" has "$DOUT" "launch --cli codex"
+
 # Record argv per lane so ROUTE and DECIDE cannot overwrite each other's evidence.
 CLI_TEST_ARGV=$T/argv
 mkdir -p "$CLI_TEST_ARGV"

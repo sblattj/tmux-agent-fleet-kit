@@ -69,7 +69,7 @@
 # roles.toml (issue #143, `fleet roles`; the file is $FLEET_ROLES_FILE, else $FLEET_CONFIG_DIR/roles.toml):
 #   cli     [cli] desks selects the CLI for new desks (claude by default); --cli overrides it.
 #   model, effort  New desks use [model] and [effort] for the chosen CLI. Claude also uses its per-role model.
-#                  --model and --effort override the defaults. A resumed desk keeps its recorded settings.
+#                  --model and --effort override the defaults. A resumed desk keeps recorded settings; Claude kit models follow cost mode.
 #   desks   `desks = [...]` restricts the desks this run may start, the same set as --only ('<D> not in roles.toml
 #           desks: left down'); --only beats it. Missing desks leave their pair's window with the desks that are there
 #           (deskA with AUTH ROUTE DECIDE keeps its layout; deskB with WATCH alone gets its status pane, no tidy); the
@@ -183,7 +183,7 @@ shift
 cli= model= effort= dir= noproof=0 dry=0 hdir= resume=0 only= reopen= rprompt=
 while [ $# -gt 0 ]; do
   case $1 in
-    --cli) [ $# -ge 2 ] || usage; cli=$2; shift 2 ;;
+    --cli) [ $# -ge 2 ] && [ -n "$2" ] || die "--cli needs a value"; cli=$2; shift 2 ;;
     --model) [ $# -ge 2 ] || usage; model=$2; shift 2 ;;
     --effort) [ $# -ge 2 ] && [ -n "$2" ] || die "--effort needs a level"; effort=$2; shift 2 ;;
     --dir) [ $# -ge 2 ] || usage; dir=$2; shift 2 ;;
@@ -198,6 +198,8 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument $1" ;;
   esac
 done
+case $cli in ""|claude|codex|opencode|kiro|agy) ;; *) die "unknown --cli $cli (claude|codex|opencode|kiro|agy)" ;; esac
+[[ -z "$effort" || "$effort" =~ ^[a-z][a-z0-9_-]*$ ]] || die "invalid effort level: $effort"
 command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
 # issue #279: --reopen never brings back a desk fleet desks off turned off (as fleet reopen refuses it); desks on
 # clears the record before it reopens, so it is not refused here
@@ -246,8 +248,14 @@ if [ "$dry" = 0 ] && [ "$(desks_lock_holder)" != "${FLEET_DESKS_LOCK_HOLDER:-non
 fi
 
 # Read roles.toml before choosing the desk CLI and its per-role defaults.
-rolesjson=$(python3 "$ROLES_PY" show --json ${cli:+--cli "$cli"}) || die "could not resolve desk defaults (check --cli or fleet roles check)"
-cli=${cli:-$(jq -r '.cli.desks.value' <<< "$rolesjson")}
+if ! rolesjson=$(python3 "$ROLES_PY" show --json ${cli:+--cli "$cli"}) || [ -z "$rolesjson" ]; then
+  printf 'fleet: could not resolve desk defaults; using CLI %s\n' "${cli:-claude}" >&2
+  rolesjson=
+fi
+if [ -z "$cli" ] && [ -n "$rolesjson" ]; then
+  cli=$(jq -r '.cli.desks.value // empty' <<< "$rolesjson")
+fi
+cli=${cli:-claude}
 lopts=(--cli "$cli" --dir "$dir")
 [ -z "$model" ] || lopts+=(--model "$model")
 [ -z "$effort" ] || lopts+=(--effort "$effort")
