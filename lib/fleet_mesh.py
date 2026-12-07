@@ -1854,6 +1854,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
 # then polls the transcript for `Goal set:` (either form: a /goal queued behind a running turn is set a moment later
 # and recorded as a queued_command attachment, issue #322). A box holding text is never typed into: the re-arm is
 # skipped, the marker kept for the next message. A failure goes to ROUTE once; nothing retries in a loop.
+# Codex tmux lanes use their own guarded composer and database proof (#424).
 # Issue #349: `fleet park` types /compact and then stops the lane; a /goal typed into that window lost its head and ran
 # as a plain prompt. A lane being parked (its parking signal names a live pid) is not idle, and one parked after the
 # re-arm started ends in a SKIP with the marker kept, never a FAILED. A /compact queued with no compact_boundary after
@@ -1935,7 +1936,7 @@ def _drop_foreign_marker(to, marker, roster=None):
 
 def maybe_rearm(frm, to, text, entry, record_only=False):
     """Called by deliver() after the inbox line is written. Returns a log note, or None when nothing starts."""
-    if record_only or not isinstance(entry, dict) or entry.get("cli") != "claude":
+    if record_only or not isinstance(entry, dict) or entry.get("cli") not in ("claude", "codex") or entry.get("transport") == "acp":
         return None
     marker = read_goal_wait(to)
     if not marker:
@@ -2324,12 +2325,62 @@ def goal_rearm(to, force=False, wait=None, alert=True, queued_wait=None):
         lf.close()
 
 
+def _goal_rearm_codex(to, marker, wait, alert):
+    from fleet_codex_goal import goal_row, set_goal
+
+    # A message to a parked lane may start this runner before delivery has reopened its Codex pane.
+    start = time.time()
+    deadline = time.monotonic() + wait
+    while True:
+        roster = load_roster()
+        foreign = _drop_foreign_marker(to, marker, roster)
+        if foreign:
+            return "skipped: %s; marker dropped" % foreign
+        entry = roster.get(to) or {}
+        pane, sid = entry.get("pane"), entry.get("session_id")
+        if (pane and sid and entry.get("status", "live") == "live"
+                and not lane_parking(to) and not not_own_pane(to, entry)):
+            break
+        if time.monotonic() >= deadline:
+            _rearm_alert(to, "the Codex lane did not have a live pane and session before the deadline", alert)
+            return "failed: Codex pane or session unavailable"
+        time.sleep(_env_float("FLEET_GOAL_REARM_POLL", 1.0))
+
+    def permitted():
+        roster = load_roster()
+        current = roster.get(to) or {}
+        return (current.get("pane") == pane and current.get("session_id") == sid
+                and current.get("status", "live") == "live" and not lane_parking(to)
+                and not _not_goal_owner(to, marker.get("goal"), roster) and not not_own_pane(to, current))
+
+    try:
+        previous = goal_row(to, sid)
+        cond = rearm_condition(marker, "/goal " + previous[1] if previous else None)
+        set_goal(to, pane, cond, max(0, deadline - time.monotonic()),
+                 _env_float("FLEET_GOAL_REARM_CONFIRM", 30), permitted, expected_sid=sid)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        if lane_parking(to) or _parked_since(load_roster().get(to), start):
+            return "skipped: %s is parking or parked; marker kept" % to
+        _rearm_alert(to, str(e), alert)
+        return "failed: %s" % e
+    try:
+        current = read_goal_wait(to)
+        if current == marker:
+            os.remove(goal_wait_path(to))
+    except OSError:
+        pass
+    log("goal-rearm %s: verified Codex goal in %s" % (to, sid))
+    return "re-armed: verified Codex goal in %s" % sid
+
+
 def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
     marker = read_goal_wait(to)
     if not marker:
         return "skipped: no goal-wait marker for %s" % to
     if wait is None:
         wait = _env_float("FLEET_GOAL_REARM_WAIT", 1800)
+    if (load_roster().get(to) or {}).get("cli") == "codex":
+        return _goal_rearm_codex(to, marker, wait, alert)
     start = time.time()
     deadline = start + wait
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
@@ -2503,6 +2554,8 @@ def goal_rearm_now(to, turns=None, out=None):
     g = e.get("goalFile")
     if not g or not os.path.exists(g):
         return 2, "FAIL goal-rearm %s: no goalFile in the roster" % to
+    if e.get("cli") == "codex" and e.get("transport") == "acp":
+        return 2, "FAIL goal-rearm %s: Codex re-arm requires a tmux pane" % to
     why = _not_goal_owner(to, g)  # issue #386: a desk never gets a goal, by hand either
     if why:
         return 2, "FAIL goal-rearm %s: %s" % (to, why)
@@ -2517,9 +2570,15 @@ def goal_rearm_now(to, turns=None, out=None):
                    "turns": int(turns) if turns else None}, f)
     wait = _env_float("FLEET_GOAL_REARM_NOW_WAIT", REARM_NOW_WAIT)
     if out is not None:
-        state = transcript_goal(e.get("session_id"))[0]
-        out.write("goal-rearm %s: waiting up to %ds for the lane to be idle with an empty input box (goal in the "
-                  "transcript: %s)\n" % (to, int(wait), state))
+        sid = e.get("session_id")
+        if e.get("cli") == "codex":
+            from fleet_codex_goal import goal_row
+            row = goal_row(to, sid)
+            state = row[0] if row else "none"
+        else:
+            state = transcript_goal(sid)[0]
+        out.write("goal-rearm %s: waiting up to %ds for the lane to be idle with an empty input box (goal: %s)\n"
+                  % (to, int(wait), state))
         out.flush()
     res = goal_rearm(to, force=True, wait=wait, alert=False, queued_wait=0)
     if res.startswith("re-armed"):

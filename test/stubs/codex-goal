@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Codex's startup text is a regular turn. Only a submitted /goal command writes the goal row."""
+import codecs
+import json
+import os
+import pathlib
+import re
+import sqlite3
+import sys
+import tty
+import uuid
+
+name = os.environ["FLEET_NAME"]
+state = pathlib.Path(os.environ["FLEET_STATE"])
+home = pathlib.Path(os.environ["CODEX_HOME"])
+argv = sys.argv[1:]
+if argv[:1] == ["queue"]:
+    sys.exit(0)
+sid = argv[-1] if len(argv) >= 2 and argv[-2] == "resume" else str(uuid.uuid4())
+(state / f"{name}.sid").write_text(sid)
+update = name.endswith("UPDATE")
+trust = name.endswith("TRUST")
+missing = name.endswith("MISSING")
+startup = argv[-1] if argv and argv[-1].startswith("/goal ") else ""
+path = home / "sessions" / f"rollout-stub-{sid}.jsonl"
+path.parent.mkdir(parents=True, exist_ok=True)
+if missing:
+    # Give the workspace scan a newer, unrelated active goal. The real pane never records a goal.
+    decoy = str(uuid.uuid4())
+    objective = (state / "launch" / f"{name}.txt").read_text().strip().removeprefix("/goal ")
+    (path.parent / f"rollout-decoy-{decoy}.jsonl").write_text(
+        json.dumps({"payload": {"cwd": os.getcwd(), "id": decoy}}) + "\n")
+    with sqlite3.connect(home / "goals_1.sqlite") as db:
+        db.execute("create table if not exists thread_goals (thread_id text primary key, status text, objective text, goal_id text)")
+        db.execute("insert into thread_goals values (?, 'active', ?, ?)", (decoy, objective, decoy))
+rollout = path.open("a")
+rollout.write(json.dumps({"type": "session_meta", "payload": {"cwd": os.getcwd(), "id": sid}}) + "\n")
+rollout.flush()
+
+tty.setraw(sys.stdin.fileno())
+draft = ""
+
+
+def draw():
+    if update:
+        print("\x1b[2J\x1b[H>_ OpenAI Codex\r\n  > Update now\r\n    Skip\x1b[2;4H", end="", flush=True)
+    elif trust:
+        print("\x1b[2J\x1b[HDo you trust this directory?\r\n  1. Yes\r\n  2. No\x1b[2;4H", end="", flush=True)
+    else:
+        text = draft or "Ask Codex to do anything"
+        size = os.get_terminal_size()
+        width = size.columns - 3
+        lines = [text[i:i + width] for i in range(0, len(text), width)]
+        last = len(lines[-1])
+        if len(lines) > size.lines - 2:
+            clipped = lines[-(size.lines - 2):]
+            visible = ["› " + clipped[0] + "↑", *["  " + line for line in clipped[1:]]]
+        else:
+            first = lines[0] if draft else "\x1b[2m" + lines[0] + "\x1b[0m"
+            visible = ["  >_ OpenAI Codex", "› " + first, *["  " + line for line in lines[1:]]]
+        cursor = f"\x1b[{len(visible)};{last + 3 if draft else 3}H"
+        print("\x1b[2J\x1b[H" + "\r\n".join(visible) + "\r\n  ? for shortcuts" + cursor,
+              end="", flush=True)
+
+
+
+draw()
+if startup:
+    rollout.write(json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": startup}}) + "\n")
+    rollout.flush()
+
+decode = codecs.getincrementaldecoder("utf-8")()
+while True:
+    raw = os.read(sys.stdin.fileno(), 4096)
+    if not raw:
+        break
+    data = decode.decode(raw)
+    with (state / f"{name}.keys").open("a") as keys:
+        keys.write(data)
+    if update or trust:
+        continue
+    for part in re.split(r"(\r)", data):
+        if part != "\r":
+            draft += part
+            continue
+        if draft.startswith("/goal ") and not missing:
+            with sqlite3.connect(home / "goals_1.sqlite") as db:
+                db.execute("create table if not exists thread_goals (thread_id text primary key, status text, objective text, goal_id text)")
+                db.execute("insert or replace into thread_goals values (?, 'active', ?, ?)", (sid, draft[6:], str(uuid.uuid4())))
+        draft = ""
+    draw()

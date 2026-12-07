@@ -22,7 +22,7 @@
 #                                                       get Claude lanes past 'This session belongs to another account',
 #                                                       between the owner's own macsub accounts only (issue #374);
 #                                                       roles.toml account_dialog = off (default) | fresh | continue
-#   fleet goal-rearm <name> [--turns N]                 type a Claude goal lane's /goal back from its roster goalFile,
+#   fleet goal-rearm <name> [--turns N]                 type a Claude or Codex goal lane's /goal back from its roster goalFile,
 #                                 fresh from fleet-goal condition (issue #259; ROUTE or the human). Never types over text.
 #                                 Prints a start line, waits up to 90s for idle, ends with OK/SKIP/FAIL; exit 0 only on OK (#322).
 #   fleet listen [--source NAME [ARG]] [--speakers "A,B"] [--page] [--pane-right-of NAME | --here]
@@ -1122,7 +1122,12 @@ cmd_launch() {
       cmd="$q_bin --dangerously-bypass-approvals-and-sandbox$rflags"
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
       cmd="$cmd -C $q_dir"
-      if [ "$resume" = 1 ]; then cmd="$cmd resume $sid"; else cmd="$cmd$first"; fi ;;
+      if [ "$transport" = tmux ] && { [ "$mode" = goal ] || { [ "$resume" = 1 ] && [ "$(roster_get "$name" mode)" = goal ]; }; }; then
+        # Keep the session writer in the pane process tree and literal goal input out of Codex's paste buffer.
+        cmd="$cmd --no-daemon --enable goals -c disable_paste_burst=true"
+      fi
+      if [ "$resume" = 1 ]; then cmd="$cmd resume $sid"
+      elif [ "$mode" != goal ] || [ "$transport" != tmux ]; then cmd="$cmd$first"; fi ;;
     opencode)
       cmd="$q_bin --port $port$rflags"
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
@@ -1144,6 +1149,7 @@ cmd_launch() {
     exports="export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
   fi
   [ -z "$SOCKET" ] || extra="$extra FLEET_TMUX_SOCKET=$(printf '%q' "$SOCKET")"
+  [ "$cli" != codex ] || [ -z "${CODEX_HOME:-}" ] || extra="$extra CODEX_HOME=$(printf '%q' "$CODEX_HOME")"
   [ -z "${FLEET_CODEX_BIN:-}" ] || extra="$extra FLEET_CODEX_BIN=$(printf '%q' "$FLEET_CODEX_BIN")"
   [ -z "${FLEET_KIRO_BIN:-}" ] || extra="$extra FLEET_KIRO_BIN=$(printf '%q' "$FLEET_KIRO_BIN")"
   [ -z "${KIRO_HOME:-}" ] || extra="$extra KIRO_HOME=$(printf '%q' "$KIRO_HOME")"
@@ -1289,7 +1295,7 @@ EOF
   printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
 
   local marker=
-  [ "$cli" != codex ] || marker=$(mktemp "$STATE/.marker.XXXXXX")
+  [ "$cli" != codex ] || [ "$mode" = goal ] || marker=$(mktemp "$STATE/.marker.XXXXXX")
 
   if ! tm has-session -t "=$SESSION" 2>/dev/null; then
     tm_new_pane new-session -d -s "$SESSION" -n home -c "$dir" \
@@ -1346,10 +1352,10 @@ EOF
   # issue #374: the account-dialog watcher, before the proof (which may stop at that dialog); nothing while it is off
   if [ "$cli" = claude ]; then acctdlg ensure 2>/dev/null | grep '^WARN' >&2 || true; fi
 
-  if [ "$noproof" = 0 ]; then
+  if [ "$noproof" = 0 ] || { [ "$cli" = codex ] && [ "$mode" = goal ]; }; then
     case $cli in
       claude) proof_claude "$name" "$sid" "$pane" "$mode" "${panepid:-}" ;;
-      codex) proof_codex "$name" "$pane" "$dir" "$mode" "$marker" ;;
+      codex) proof_codex "$name" "$pane" "$dir" "$mode" "$marker" "$txt" ;;
       opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" ;;
       agy) proof_agy "$name" "$pane" "$mode" "$sid" "$agylog" ;;
@@ -1504,27 +1510,6 @@ proof_claude() { # name sid pane mode pane_pid
   fi
 }
 
-codex_pane_state() { # pane -> prints trust|ready|wait
-  local txt
-  txt=$(tm capture-pane -p -t "$1" 2>/dev/null || true)
-  if printf '%s' "$txt" | grep -Eqi 'trust (this|the) (folder|directory)|do you trust'; then echo trust
-  elif printf '%s' "$txt" | grep -Eq '›|OpenAI Codex|>_'; then echo ready
-  else echo wait; fi
-}
-
-codex_goal_ok() { # db thread
-  [ -f "$1" ] || return 1
-  python3 - "$1" "$2" <<'PY'
-import sqlite3, sys
-try:
-    c = sqlite3.connect(sys.argv[1])
-    r = c.execute("select status from thread_goals where thread_id=?", (sys.argv[2],)).fetchone()
-except Exception:
-    r = None
-sys.exit(0 if r and r[0] in ("active", "complete") else 1)
-PY
-}
-
 codex_find_once() { # dir marker -> prints thread id or nothing
   local dir=$1 marker=$2 home=${CODEX_HOME:-$HOME/.codex} files f c id
   files=$(find "$home/sessions" -name 'rollout-*.jsonl' -newer "$marker" 2>/dev/null || true)
@@ -1538,27 +1523,27 @@ codex_find_once() { # dir marker -> prints thread id or nothing
   done
 }
 
-proof_codex() { # name pane dir mode marker
-  local name=$1 pane=$2 dir=$3 mode=$4 marker=$5 sid= ui st=wait
+proof_codex() { # name pane dir mode marker condition-file
+  local name=$1 pane=$2 dir=$3 mode=$4 marker=$5 condition=$6 sid= why= ui
   ui=$(min 30 "$PROOF_T")
-  poll 'st=$(codex_pane_state "$pane"); [ "$st" != wait ]' "$ui" || die "codex UI not up in pane $pane after ${ui}s"
-  if [ "$st" = trust ]; then
-    die "codex asks to trust $dir; run: install/codex.sh --trust $dir, then fleet stop $name and launch again"
-  fi
-  tm send-keys -t "$pane" -l -- "/rename $name"
-  sleep 1; tm send-keys -t "$pane" Enter
-  sleep 1; tm send-keys -t "$pane" Enter
-  poll 'sid=$(codex_find_once "$dir" "$marker"); [ -n "$sid" ]' "$(min 60 "$PROOF_T")" || true
-  if [ -n "$sid" ]; then
-    roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
-    if [ "$mode" = goal ]; then
-      need python3
-      local db=${CODEX_HOME:-$HOME/.codex}/goals_1.sqlite
-      poll 'codex_goal_ok "$db" "$sid"' "$PROOF_T" || die "codex goal for $name not active in $db after ${PROOF_T}s; look at pane $pane"
+  if [ "$mode" = goal ]; then
+    if ! sid=$(python3 "$ROOT/lib/fleet_codex_goal.py" goal "$name" "$pane" "$ui" "$condition" "$PROOF_T" 2>&1); then
+      why=$sid
+      stop_lane_pane "$name" "$pane" >/dev/null 2>&1 || true
+      die "codex goal for $name failed: $why"
     fi
-  elif [ "$mode" = goal ]; then
-    die "codex session id for $name not found after launch; cannot prove the goal; look at pane $pane"
+  else
+    # Prompt and resume can already be working. If the composer is busy, skip the cosmetic rename.
+    why=$(python3 "$ROOT/lib/fleet_codex_goal.py" rename "$name" "$pane" "$ui" 2>&1) || {
+      case $why in
+        "Codex shows its workspace trust") die "codex asks to trust $dir; run: install/codex.sh --trust $dir, then fleet stop $name and launch again" ;;
+        "Codex shows its update menu") die "codex shows its update menu in pane $pane" ;;
+      esac
+    }
+    if [ "$mode" = resume ]; then return 0; fi
+    poll 'sid=$(codex_find_once "$dir" "$marker"); [ -n "$sid" ]' "$(min 60 "$PROOF_T")" || true
   fi
+  if [ -n "$sid" ]; then roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"; fi
 }
 
 live_sid_holders() { # self sid -> names (one per line) of OTHER roster rows holding sid whose pane is live

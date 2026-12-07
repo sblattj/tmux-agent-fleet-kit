@@ -304,9 +304,14 @@ class DeliverTrigger(RearmBase):
     def test_no_marker_no_rearm(self):
         self.assertIsNone(mesh.maybe_rearm("DECIDE", "lane", "Q7", self.roster["lane"]))
 
-    def test_non_claude_lane_no_rearm(self):
+    def test_codex_lane_rearms_from_decide(self):
         self.wait("cx")
-        self.assertIsNone(mesh.maybe_rearm("DECIDE", "cx", "Q7", self.roster["cx"]))
+        self.assertEqual(mesh.maybe_rearm("DECIDE", "cx", "Q7", self.roster["cx"]),
+                         "would re-arm (from DECIDE)")
+
+    def test_codex_acp_lane_does_not_rearm_through_tmux(self):
+        self.wait("cx")
+        self.assertIsNone(mesh.maybe_rearm("DECIDE", "cx", "Q7", dict(self.roster["cx"], transport="acp")))
 
 
 class GoalRearm(RearmBase):
