@@ -289,6 +289,11 @@ def default_label():
 
 
 def open_window(name, label, replay, focus):
+    import fleet_restart_hold
+    why = fleet_restart_hold.reason()  # issue #404
+    if why:
+        print("FAIL could not open a tmux window for %s: %s" % (name, why), file=sys.stderr)
+        return 1
     sess = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
     py = shlex.quote(os.path.join(LIB, "fleet_acp_attach.py"))
     envs = "FLEET_STATE=%s" % shlex.quote(os.path.dirname(host.acp_dir()))

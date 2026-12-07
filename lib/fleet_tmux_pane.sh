@@ -11,6 +11,14 @@
 # The clock here is whole seconds (bash 3.2 has no EPOCHREALTIME), so the helper gives up only once more than N whole
 # seconds have passed: the window is at least N and under N+1 s, never short of it (issue #365: a whole-second deadline
 # reached with ">=" left 0 to 1 s for N=1, and a failure that came back after the tick got no retry). 0 never retries.
+# Issue #404: while `fleet restart` holds lane starts, no pane is made but its own (checked before every try).
+restart_held() { # [--no-token] -> 0 and the reason in HELD while a fleet restart holds lane starts
+  HELD=
+  [ -e "$STATE/restart-hold.json" ] || return 1
+  HELD=$(FLEET_STATE=$STATE python3 "${BASH_SOURCE[0]%/*}/fleet_restart_hold.py" check "$@") && return 1
+  [ -n "$HELD" ]
+}
+
 tm_new_pane() {
   local ef end delay=0.2 out n=${FLEET_PANE_RETRY:-30}
   PANE= TMERR=
@@ -18,6 +26,7 @@ tm_new_pane() {
   ef=$(mktemp "$STATE/.tmerr.XXXXXX")
   end=$(( $(date +%s) + n ))
   while :; do
+    if restart_held; then TMERR=$HELD; rm -f "$ef"; return 1; fi
     if out=$(tm "$@" 2>"$ef"); then PANE=$out; rm -f "$ef"; return 0; fi
     TMERR=$(tr '\n' ' ' < "$ef"); TMERR=${TMERR% }
     case $TMERR in

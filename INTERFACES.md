@@ -1085,6 +1085,27 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   the pane's recorded process tree (and the roster pid) still alive with the same args; prints
   `OK stopped NAME pane=%N (ended leftover pid P...)`, logs `stopped pane=%N leftover=P...`.
 
+### fleet restart (lib/fleet_restart.py, issue #404)
+- `fleet restart [--check|--dry-run] [--fresh] [--no-proof]` (`--no-proof` goes to `fleet restore`, for stub CLIs). Refused
+  with `TMUX`, `TMUX_TMPDIR`, `FLEET_ROLE` or `FLEET_NAME` set, under a tmux process, over ssh on macOS, or with no
+  terminal on stdin; also when the server on the socket runs no lane of this state dir. Exit 0 with no FAIL line, 1 on a
+  FAIL or a STOP, 130 when interrupted, 2 on a bad argument.
+- `$FLEET_STATE/restart-hold.json` `{owner: {pid, start}, token, since, expiresAt, stage, socket}` (lib/fleet_restart_hold.py):
+  while it holds, `fleet launch|reopen|restore|desks up|on|restart` fail, no lane pane is made, and a message to a lane that
+  is down is only written to its inbox. `expiresAt` is 600 s ahead and moved on every 20 s, so a dead owner's hold ends by
+  itself. `FLEET_RESTART_TOKEN` lets the restart's own `fleet restore` through, never a reopen for a message.
+- `$FLEET_STATE/restart.json`: `since`, `stage`, `socket`, `live` (name to role and session_id), `desks`, `old` and `new`
+  servers, `procs`, `others`, `relayWasUp`, `backup`, `result`, `finishedAt`. Without `finishedAt` and under 24 h old, the
+  next run goes on from it: the server it started is kept, no server means start one, another server with a lane of
+  this fleet in it is replaced after the typed word, and one without is refused (the STOP says how to end it). A stop before the old server is touched removes the record and the hold and starts the relay agent again.
+- Stages: `relay`, `stop`, `end-old-lanes`, `start`, `pane-ids`, `restore`, `relay-start`, `wake`, `list`.
+- `FLEET_RESTORE_WAS_LIVE="A B"` (env of `fleet restore`): these lanes are restored whatever their goal state.
+- `fleet tick` prints `RESTART running ...`, or `WARN fleet restart stopped halfway ...` / `WARN the fleet restart of ... did not finish ...`.
+- `gateway.json` in the fleet config dir: `address` (HOST:PORT or a URL), `model` (what `opencode run -m` takes), `timeout`
+  (5 to 600 s, default 120). `FLEET_OPENCODE_BIN` names the OpenCode binary. OpenCode has no token-limit option, so the
+  timeout is the only bound on the call.
+- `FLEET_RESTART_TEST=DIR`: for the tests only, refused on the default socket or state dir.
+
 ### fleet desks up (bin/fleet-desks)
 - `fleet desks up [--cli C] [--model M] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]`, role-guarded like launch.
   `--resume-prompt F` (issue #246) needs `--resume` and `--reopen D` (else FAIL, exit 1) and passes
