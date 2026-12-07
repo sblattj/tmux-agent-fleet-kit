@@ -4,6 +4,8 @@
 #   {"id": "...", "time": "2026-01-02T03:04:05Z", "from": "alice@example.com", "subject": "...", "body": "...",
 #    "thread": "...", "link": "https://mail.example.com/..."}
 # A chat source says "chat": "<chat name>" instead of "subject". Only id is required.
+# INBOX reads only what you accept (issue #402). Sources already here when you upgrade start out accepted; one you add
+# later waits for your yes, in INBOX's DECIDE call or with `fleet inbox sources accept NAME` in your own shell.
 # A source with no cmd is skipped with a note. Nothing is built in: the kit never reads a mailbox or a chat app itself.
 
 [sources.mail]
@@ -12,3 +14,13 @@ timeout = 60   # seconds; on timeout the command's whole process group is killed
 
 [sources.chat]
 cmd = ["my-chat-cache-export", "--since", "2d"]   # read a local cache sync; never drive the chat app
+
+# A source that can list its conversations: each one is accepted on its own, and cmd is not run until one is.
+# list_cmd is argv too and prints JSONL, names, counts and dates only, never message text:
+#   {"id": "t-1", "label": "Alice Example", "count": 12, "last": "2026-01-02T03:04:05Z"}
+# A row with id "new-senders" stands for conversations that start later; accepting it lets in people you never picked.
+# cmd finds the accepted ids in the JSON file $FLEET_INBOX_ACCEPTED names, and gives each message its conversation's id
+# as "thread" (plus "via": "new-senders" when only that row lets it in). Poll drops every other message.
+# [sources.texts]
+# cmd = ["my-texts-export"]
+# list_cmd = ["my-texts-export", "--list"]

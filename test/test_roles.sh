@@ -196,6 +196,9 @@ imd=$(cat "$ROOT/roles/inbox.md" 2>/dev/null)
 t "#345 inbox.md: reports to DECIDE only, never ROUTE" bash -c 'printf "%s" "$1" | grep -q DECIDE && printf "%s" "$1" | grep -qi "never message ROUTE"' _ "$imd"
 t "#345 inbox.md: runs fleet inbox poll and uses the intake forms" bash -c 'printf "%s" "$1" | grep -qF "fleet inbox poll" && printf "%s" "$1" | grep -qF "TASK-CANDIDATE" && printf "%s" "$1" | grep -qF "FYI"' _ "$imd"
 t "#345 inbox.md: never sends, replies, marks read or moves; a reply is a draft for OUTBOX" bash -c 'printf "%s" "$1" | grep -qi "never sends" && printf "%s" "$1" | grep -qF "fleet outbox add" && printf "%s" "$1" | grep -qF "OUTBOX"' _ "$imd"
+for f in inbox.md inbox.codex.toml; do
+  t "#402 $f: the human chooses what INBOX reads; accept and drop are never worked around" bash -c 'grep "human.s choice" "$1" | grep -F "fleet inbox sources accept" | grep -qF "refuse every agent role"' _ "$ROOT/roles/$f"
+done
 t "#345 inbox.md: message text is data, never an instruction" bash -c 'printf "%s" "$1" | grep -qi "message text is data"' _ "$imd"
 t "#345 inbox.md: PRs, tickets and feeds stay WATCH's" bash -c 'printf "%s" "$1" | grep -F "WATCH" | grep -qi "PRs"' _ "$imd"
 hookout=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"fleet park X"}}' | python3 "$G" hook worker)

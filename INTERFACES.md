@@ -69,6 +69,7 @@ wake/pane-<id>.lock    flock held while one wake (or park's /compact) checks, ty
 status-label           the saved `status-left` format of the fleet session, verbatim, no added newline (`fleet status-label FORMAT`; `--reset` deletes it)
 inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
 inbox-poll/seen-<source>.jsonl  ids `fleet inbox poll` printed, per source (issue #346; see `## fleet inbox`)
+inbox-poll/{suggested,accepted,sources-ask}.json, sources-log.jsonl  what INBOX could and does read (issue #402; same section)
 relay.json             fleet-to-fleet relay config (issue #93; $FLEET_RELAY_CONFIG overrides the path), see "Fleet-to-fleet relay"
 relay/outbox.jsonl     relay items waiting for the relay agent: {"kind":"msg"|"ack",...}, append-only
 relay/outbox.offset    byte offset of the outbox the relay has taken; relay/recv.cursor: the relay cursor last received
@@ -820,8 +821,8 @@ State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, s
 
 ## fleet inbox (lib/fleet_inbox.py, issue #346; the INBOX desk's sources, umbrella #345)
 Config: `$FLEET_INBOX_CONFIG`, else `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/inbox.toml`
-(`docs/inbox.example.toml`): `[sources.NAME]` with `cmd` (non-empty list of strings, argv, no shell) and `timeout`
-(seconds, default 60); other keys and a bad value: `INBOX-ERR config <path>: ...` on stderr, exit 2. tomllib on 3.11+,
+(`docs/inbox.example.toml`): `[sources.NAME]` with `cmd` (non-empty list of strings, argv, no shell), optional
+`list_cmd` (the same shape, below) and `timeout` (seconds, default 60, for each of the two); other keys and a bad value: `INBOX-ERR config <path>: ...` on stderr, exit 2. tomllib on 3.11+,
 else a subset parser (`[sources.NAME]`, strings, numbers, one-line lists; `FLEET_INBOX_TOML_SUBSET=1` forces it).
 A source command prints JSONL to stdout: `id` (required; kept as a string), `time`, `from`, `subject` or `chat`, `body`,
 `thread`, `link`. A line that is not a JSON object with an id is a bad line.
@@ -836,9 +837,43 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   timed out after Ns|exit N[: last stderr line]|cannot run CMD: why` on stdout (`--json`: `{"source", "error"}`), its
   seen file untouched, the others
   still polled. Stderr: `INBOX-SKIP <source> no source configured (<path> [sources.<source>] cmd)`,
-  `INBOX-WARN <source> skipped N bad line(s)`. Items are marked seen after they print (`--no-mark`: never). Exit 0
-  when the poll ran, 2 on a usage or config error.
+  `INBOX-SKIP <source> nothing accepted, not run (...)`, `INBOX-WARN <source> skipped N bad line(s)`,
+  `INBOX-WARN <source> left out N item(s) of conversations not accepted`, `INBOX-NOTE sources <what the ask did>`. Items are marked seen after they print (`--no-mark`: never). Exit 0
+  when the poll ran, 2 on a usage or config error or an unreadable accepted list (nothing is polled).
 - `fleet inbox path`: the config path.
+
+### fleet inbox sources (lib/fleet_inbox_sources.py, issue #402)
+Poll runs and prints accepted sources and conversations only. A source without `list_cmd` is accepted whole; one with it
+is accepted per conversation, and its `cmd` is not run while none is. The two are stored apart, so adding or removing
+`list_cmd` never widens what is read.
+- `list_cmd` prints JSONL `{"id", "label", "count", "last"}`: `id` required (one line, up to 200 characters), `last` ISO
+  8601; other keys are dropped. Id `new-senders` = conversations that start later, from someone not listed.
+- `cmd` of a `list_cmd` source gets `FLEET_INBOX_ACCEPTED`, the path of a 0600 JSON file that is deleted after the run:
+  `{"source", "accepted": [ID], "since": {ID: ISO time of acceptance}, "declined": [ID]}`. Ids never go in argv. Other
+  commands never see the variable.
+- The filter, with the accepted list read again after `cmd` ran: an item passes when its `thread` is an accepted id, or
+  when it says `"via": "new-senders"`, that row is accepted, and its `thread` is set and not declined. What is left out
+  is not marked seen. Declined = dropped by the human, or listed but not accepted when `new-senders` was accepted;
+  accepting an id takes it off.
+- `suggested [--refresh] [--json]`, `accepted [--json]`: read. `--refresh` runs every `list_cmd` now (exit 1 when one
+  fails; the last good list stays).
+- `accept SOURCE [ID...|--all]`, `drop SOURCE [ID...]`: the human's own shell. Exit 3 for any `FLEET_ROLE`, DECIDE
+  included (stricter than `fleet watch repos`), 1 for an unknown source or an id not in the suggested list. They also
+  settle that source's current difference, so it is not asked.
+- `ask`: one pass now. Poll does the same: an answered call is applied before the sources run; after they print, a
+  `list_cmd` whose list is missing or 24 h old runs again (a failure is an `INBOX-ERR <source> list_cmd ...` line) and
+  one call opens when the lists differ in a way not settled. Not with `--no-mark`; cost mode holds the refresh and the
+  ask, not the answer.
+- The call (`source: inbox`): numbered rows, whole sources, then at most 20 conversations newest first, then
+  `new-senders` with its downside, then accepted conversations gone from the list (`-N`; an empty list offers none).
+  Options accept all (the shown rows only), pick (`+N`/`-N`/`N`), keep as is. The rows are frozen when the call opens.
+  Only an answer by the human or the DECIDE desk counts (the check of `fleet watch repos`). It settles every difference
+  of that moment, shown or not, also when it holds no row numbers and so changes nothing. An overtaken call or another
+  sender's answer writes nothing and settles nothing.
+- Upgrade: with neither `accepted.json` nor `sources-log.jsonl` there, configured sources without `list_cmd` start out
+  accepted (logged `how: upgrade`). A later one is a suggestion.
+- State in `$FLEET_STATE/inbox-poll/` (600): `suggested.json`, `accepted.json`, `sources-ask.json`, `sources-log.jsonl`
+  (`{"at", "by", "how": "upgrade|cli|call", "source", "added", "dropped", "callId"?, "answer"?}`). Never message text.
 
 ## fleet browse (lib/fleet_browse.py, issue #84; docs/design/browse-desk.md)
 State: `$FLEET_STATE/browse/` (`leases.json` lane -> [{target, backend, lease, at, note}], `reap.jsonl`, `swept.json`,

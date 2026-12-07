@@ -4,6 +4,10 @@
   fleet inbox poll [--source mail|chat|all|NAME] [--json] [--no-mark]
       Run each configured source command, print the messages not seen before, then record them seen. A second poll
       prints nothing new. Poll never judges: what goes to DECIDE is the desk's call.
+  fleet inbox sources suggested|accepted|accept|drop|ask
+      What INBOX could read and what it does read (issue #402, fleet_inbox_sources.py). Poll reads accepted sources and
+      conversations only; only the human accepts one. Poll also applies the human's answer to INBOX's call first, and
+      at its end refreshes the suggested list and asks DECIDE when it differs (never with --no-mark).
   fleet inbox path        print the config file path
 
 Text line, one per new message (whitespace collapsed, the body cut at 200 chars):
@@ -12,7 +16,7 @@ Text line, one per new message (whitespace collapsed, the body cut at 200 chars)
 
 Notes: `INBOX-ERR <source> <reason>` on stdout (--json: {"source", "error"}) when a source command fails or times out;
 the other sources are still polled and the failed one's seen file is not touched. On stderr: `INBOX-SKIP <source>
-...` for a source with no command configured, `INBOX-WARN <source> skipped N bad line(s)` for lines that are not a
+...` for a source with no command configured or nothing accepted, `INBOX-NOTE sources ...` for the ask, `INBOX-WARN <source> skipped N bad line(s)` for lines that are not a
 JSON object with an id. Exit 0 when the poll ran (a failed source included), 2 on a usage or config error.
 
 Config: $FLEET_INBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/inbox.toml (the dir
@@ -22,6 +26,9 @@ roles.toml lives in). Each source is a command, never built in:
   timeout = 60                                # seconds, default 60
   [sources.chat]
   cmd = ["my-chat-export"]
+  [sources.texts]
+  cmd = ["my-texts-export"]
+  list_cmd = ["my-texts-export", "--list"]    # optional: lists the conversations, so each is accepted on its own
 Each output line: {"id": "...", "time": "ISO 8601", "from": "...", "subject": "..." or "chat": "...", "body": "...",
 "thread": "...", "link": "..."}; only id is required. Lines without one are counted and skipped.
 
@@ -96,7 +103,7 @@ def parse_subset(text):
 
 
 def load_config(path):
-    """{name: {"cmd": [argv], "timeout": secs}}; {} with no file. ConfigError names the problem."""
+    """{name: {"cmd": [argv], "timeout": secs, "list_cmd": [argv] or None}}; {} with no file. ConfigError names the problem."""
     if not os.path.exists(path):
         return {}
     tomllib = None
@@ -126,21 +133,25 @@ def load_config(path):
         cmd = t.get("cmd")
         if not (isinstance(cmd, list) and cmd and all(isinstance(a, str) and a for a in cmd)):
             raise ConfigError("%s: [sources.%s] cmd must be a non-empty list of strings (argv, no shell)" % (path, name))
+        lc = t.get("list_cmd")
+        if "list_cmd" in t and not (isinstance(lc, list) and lc and all(isinstance(a, str) and a for a in lc)):
+            raise ConfigError("%s: [sources.%s] list_cmd must be a non-empty list of strings (argv, no shell)" % (path, name))
         to = t.get("timeout", DEFAULT_TIMEOUT)
         if isinstance(to, bool) or not isinstance(to, (int, float)) or to <= 0:
             raise ConfigError("%s: [sources.%s] timeout must be a positive number of seconds" % (path, name))
-        extra = sorted(set(t) - {"cmd", "timeout"})
+        extra = sorted(set(t) - {"cmd", "list_cmd", "timeout"})
         if extra:
-            raise ConfigError("%s: [sources.%s]: unknown key(s) %s (known: cmd, timeout)" % (path, name, ", ".join(extra)))
-        out[name] = {"cmd": [os.path.expanduser(cmd[0])] + list(cmd[1:]), "timeout": float(to)}
+            raise ConfigError("%s: [sources.%s]: unknown key(s) %s (known: cmd, list_cmd, timeout)" % (path, name, ", ".join(extra)))
+        out[name] = {"cmd": [os.path.expanduser(cmd[0])] + list(cmd[1:]), "timeout": float(to),
+                     "list_cmd": [os.path.expanduser(lc[0])] + list(lc[1:]) if lc else None}
     return out
 
 
-def run_source(cmd, timeout):
+def run_source(cmd, timeout, env=None):
     """(stdout text, error or None). The command runs in its own process group so a timeout kills its children too."""
     try:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             start_new_session=True)
+                             start_new_session=True, env=env)
     except OSError as e:
         return "", "cannot run %s: %s" % (cmd[0], e.strerror or e)
     try:
@@ -253,6 +264,7 @@ def json_line(source, o):
 
 
 def poll(which, as_json=False, mark=True, out=sys.stdout, err=sys.stderr):
+    import fleet_inbox_sources as S  # here, not at the top: it imports this module
     try:
         cfg = load_config(config_path())
     except ConfigError as e:
@@ -264,17 +276,42 @@ def poll(which, as_json=False, mark=True, out=sys.stdout, err=sys.stderr):
         names = [which]
     d = state_dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
+    said = S.settle(cfg) if mark else None  # the human's answer counts from this poll on
+    if said:
+        print("INBOX-NOTE sources %s" % said, file=err)
+    try:
+        if mark:
+            with S.locked():
+                doc = S._ensure(cfg)
+        else:
+            doc, _ = S.load(cfg)
+    except S.ListError as e:
+        print("INBOX-ERR sources nothing read, the accepted list is unreadable: %s" % e, file=err)
+        return 2
     todo = []
     for n in names:
-        if n in cfg:
-            todo.append(n)
-        else:
+        if n not in cfg:
             print("INBOX-SKIP %s no source configured (%s [sources.%s] cmd)" % (n, config_path(), n), file=err)
+        elif not S.is_read(doc, n, cfg[n]):
+            print("INBOX-SKIP %s nothing accepted, not run (fleet inbox sources suggested)" % n, file=err)
+        else:
+            todo.append(n)
+
+    def failed(n, e):
+        if as_json:  # a JSONL stream stays JSONL, so a jq reader never stops before later items
+            print(json.dumps({"source": n, "error": e}, ensure_ascii=False), file=out)
+        else:
+            print("INBOX-ERR %s %s" % (n, e), file=out)
+
     # every source at once, so a hung one costs its own timeout and never delays the others' output
     results = {}
 
     def work(n):
-        results[n] = run_source(cfg[n]["cmd"], cfg[n]["timeout"])
+        try:
+            with S.handed(doc, n, cfg[n]) as env:
+                results[n] = run_source(cfg[n]["cmd"], cfg[n]["timeout"], env)
+        except OSError as e:
+            results[n] = "", "cannot hand over the accepted list: %s" % (e.strerror or e)
 
     threads = [threading.Thread(target=work, args=(n,), daemon=True) for n in todo]
     for t in threads:
@@ -283,20 +320,26 @@ def poll(which, as_json=False, mark=True, out=sys.stdout, err=sys.stderr):
         t.join()
     with open(os.path.join(d, ".lock"), "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)  # two polls at once never both print the same message
+        try:
+            doc, _ = S.load(cfg)  # again: a drop made while the commands ran counts
+        except S.ListError as e:
+            print("INBOX-ERR sources nothing read, the accepted list is unreadable: %s" % e, file=err)
+            return 2
         for n in todo:
             text, e = results[n]
             if e:
-                if as_json:  # a JSONL stream stays JSONL, so a jq reader never stops before later items
-                    print(json.dumps({"source": n, "error": e}, ensure_ascii=False), file=out)
-                else:
-                    print("INBOX-ERR %s %s" % (n, e), file=out)
+                failed(n, e)
                 continue
             items, bad = parse_items(text)
             if bad:
                 print("INBOX-WARN %s skipped %d bad line(s)" % (n, bad), file=err)
+            kept = [o for o in items if S.lets_through(doc, n, cfg[n], o)]
+            if len(kept) < len(items):
+                print("INBOX-WARN %s left out %d item(s) of conversations not accepted" % (n, len(items) - len(kept)),
+                      file=err)
             seen = load_seen(n)
             new = []
-            for o in items:
+            for o in kept:
                 if o["id"] in seen:
                     continue
                 seen.add(o["id"])
@@ -305,6 +348,12 @@ def poll(which, as_json=False, mark=True, out=sys.stdout, err=sys.stderr):
             out.flush()
             if mark:
                 mark_seen(n, [o["id"] for o in new])
+    if mark:
+        said, errs = S.scheduled(cfg, names)
+        for n, e in errs:
+            failed(n, e)
+        if said:
+            print("INBOX-NOTE sources %s" % said, file=err)
     return 0
 
 
@@ -320,8 +369,11 @@ def main(argv):
     if verb == "path":
         print(config_path())
         return 0
+    if verb == "sources":
+        import fleet_inbox_sources
+        return fleet_inbox_sources.main(rest)
     if verb != "poll":
-        print("fleet inbox: unknown verb %s (poll|path)" % verb, file=sys.stderr)
+        print("fleet inbox: unknown verb %s (poll|sources|path)" % verb, file=sys.stderr)
         return 2
     which, as_json, mark = "all", False, True
     i = 0

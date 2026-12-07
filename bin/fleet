@@ -71,6 +71,9 @@
 #                                                       new mail and chat messages for the INBOX desk from the source
 #                                                       commands in inbox.toml, seen-state per source; never judges or
 #                                                       sends (lib/fleet_inbox.py, issue #346)
+#   fleet inbox sources suggested [--refresh] [--json] | accepted [--json] | accept SOURCE [ID...|--all] |
+#                       drop SOURCE [ID...] | ask       what INBOX could read and what it does read; only the human
+#                                                       accepts or drops (lib/fleet_inbox_sources.py, issue #402)
 #   fleet side start|end|ls|show|adopt-ach ...          side runs: a lane's child runs outside tmux (lib/fleet_side.py)
 #   fleet feed start URL --token-file PATH [...]|ls|stop N|status N
 #                                                       follow a remote call transcript into a local file for fleet listen (lib/fleet_feed.py)
