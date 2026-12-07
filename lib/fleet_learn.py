@@ -5,10 +5,12 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
 
   fleet learn add --kind K --origin fleet|outside --source TYPE:REF --quote TEXT|--quote -|--quote-file PATH
                   [--status confirmed|heard]
-                  [--title T] [--what W] [--why Y] [--topic T] [--tag T ...] [--teach] [--manual] [--priority N]
+                  [--title T] [--what W] [--why Y] [--topic T] [--tag T ...] [--teach [WHY]] [--manual] [--priority N]
                                                    add a ledger row; prints "OK added L<n>". A route-done, goal or
                                                    decisions-log row with no question --title that is fleet plumbing or holds
                                                    no answer prints "SKIP ..." and adds nothing (--teach keeps it).
+                                                   Any other row the rule does not teach is added as history and
+                                                   says so; --teach [decide|own|pay|explain] teaches it (#396)
                                                    --manual puts it on the manual stack (a card the human asked for);
                                                    --priority N (default 0) serves it ahead of lower rows in its stack
   fleet learn stack [L<n>|L<a>-L<b> ... --manual|--auto] [--json]   list the manual stack, or move rows between
@@ -46,11 +48,18 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
                                                    with no --topic, the first topic waiting (manual stack first)
   fleet learn digest [--since ISO|Nd|Nh] [--preview]   lessons for rows newer than the last digest (default 7d)
   fleet learn brief --for X [--max N] [--json]     read-only brief on X for any role (learn.json brief.selector)
-  fleet learn curate <lid> [--title T] [--what W] [--why Y] [--part-of E] [--answer A]   LEARN fills what/why
+  fleet learn curate <lid> [--title T] [--what W] [--why Y] [--part-of E] [--answer A] [--teach P]   LEARN fills what/why
                                                    (shown only when quote-backed); --title retitles the card prompt;
                                                    --answer sets the short fact a card expects (words from the
                                                    quote, 80 chars at most: the recall answer and a short card).
+                                                   --teach decide|own|pay|explain teaches the row and says why,
+                                                   no keeps it as history, auto goes back to the rule (#396).
                                                    All kept by rebuild
+  fleet learn waiting [--json]                     rows heard on a call and not confirmed: never taught, and outside
+                                                   the lessons, cards and counts until `confirm` (#396)
+  fleet learn sort [--apply] [--json]              which rows are taught and which are history, and why; a dry run
+                                                   unless --apply, which re-makes the cards. No row is dropped, a
+                                                   retired card keeps its schedule and reviews (LEARN or the human)
   fleet learn entity list [--json] | entity tree [ROOT]   the entity graph (typed links from the sources)
   fleet learn rebuild [--json]                     regenerate every derived file from the sources; keeps the
                                                    human's results and the kept files (adds, sourced, edits,
@@ -113,6 +122,7 @@ sys.path.insert(0, HERE)
 import fleet_mesh as mesh  # noqa: E402
 import fleet_auto  # noqa: E402
 import fleet_call_lines  # noqa: E402
+import fleet_learn_taught
 
 ORIGINS = ("fleet", "outside")
 KINDS = ("decision", "change", "closed", "doc", "done")  # Q694: "done" was "lesson" (a goal done line), no compat
@@ -520,7 +530,7 @@ def ids_summary():
 
 def add_item(kind, origin, quote, source, title="", what="", why="", status="confirmed", links=None, tags=None,
              topic=None, by="manual", supersedes=None, now=None, edges=None, stack="auto", record=True, priority=0,
-             priority_until=None, keep=False):
+             priority_until=None, keep=False, teach=None):
     """Append a new ledger row and return it. Refuses a row with no quote, no source, or a bad origin/kind/status.
     stack "manual" marks a card the human asked for (served first); every other row is "auto". priority (default 0)
     sorts the row ahead of lower ones inside its stack (see bump()). keep=True (`fleet learn add`, DECIDE's learn
@@ -556,6 +566,8 @@ def add_item(kind, origin, quote, source, title="", what="", why="", status="con
                 row["priorityUntil"] = priority_until
         if edges:
             row["edges"] = {k: [str(x) for x in v] for k, v in edges.items() if k in EDGES and isinstance(v, list)}
+        if teach:
+            row["teach"] = teach
         _append("ledger.jsonl", row)
         if stack == "manual" and record:
             _append("manual.jsonl", _manual_record(row, "manual", row["at"]))
@@ -603,7 +615,9 @@ def supersede(lid, quote, source, by="sync", now=None):
                    why=old.get("why"), status="confirmed" if old.get("status") == "confirmed" else "heard",
                    links=old.get("links"), tags=old.get("tags"), topic=old.get("topic"), by=by, supersedes=lid,
                    now=now, stack=stack_of(old), priority=old.get("priority") or 0,
-                   priority_until=old.get("priorityUntil"))
+                   priority_until=old.get("priorityUntil"), teach=old.get("teach"))
+    if old.get("teach") and old["teach"] != "lane":  # a pick is kept by source key, and the new words have a new one
+        _append("edits.jsonl", _edit_record(new, "curate", new["at"], teach=old["teach"]))
     _append("ledger.jsonl", dict(old, at=_iso(_now(now)), status="superseded", supersededBy=new["lid"], by=by))
     _retire_cards(lid)
     return new
@@ -650,16 +664,22 @@ def drop(lid, reason, now=None):
     return row
 
 
-def curate(lid, what=None, why=None, part_of=None, now=None, record=True, title=None, answer=None):
+TEACH_PICKS = fleet_learn_taught.PICKS + ("yes", "no", "auto")
+
+
+def curate(lid, what=None, why=None, part_of=None, now=None, record=True, title=None, answer=None, teach=None):
     """LEARN fills a row's what and why (and its topic's part-of edge), or retitles it (title: the card prompt,
     verbatim; the quote, and so the source key and lid, never change). A new version of the row. Kept through a
     rebuild by source key (edits.jsonl, issue #243, title #253; record=False is the rebuild's own replay); lessons
-    show what/why only when verbatim from the quote (Q696)."""
+    show what/why only when verbatim from the quote (Q696). teach (issue #396) picks the row for teaching and says
+    why (decide, own, pay, explain, or a plain yes), "no" keeps it as history, "auto" goes back to the rule."""
     r = item(lid)
     if r.get("status") not in LIVE:
         raise Refused("%s is %s; only a live row can be curated" % (lid, r.get("status")))
-    if what is None and why is None and not part_of and title is None and answer is None:
-        raise Refused("curate needs --title, --what, --why, --answer or --part-of")
+    if what is None and why is None and not part_of and title is None and answer is None and teach is None:
+        raise Refused("curate needs --title, --what, --why, --answer, --teach or --part-of")
+    if teach is not None and teach not in TEACH_PICKS:
+        raise Refused("--teach must be one of %s, got %r" % ("|".join(TEACH_PICKS), teach))
     if title is not None:
         title = " ".join(title.split())
         if not title:
@@ -681,11 +701,15 @@ def curate(lid, what=None, why=None, part_of=None, now=None, record=True, title=
         new["why"] = why
     if part_of:
         new["edges"] = dict(r.get("edges") or {}, **{"part-of": [part_of]})
+    if teach == "auto":
+        new.pop("teach", None)
+    elif teach is not None:
+        new["teach"] = teach
     with _Lock():
         _append("ledger.jsonl", new)
         if record:
             _append("edits.jsonl", _edit_record(new, "curate", new["at"], what=what, why=why, partOf=part_of or None,
-                                                title=title, answer=answer))
+                                                title=title, answer=answer, teach=teach))
     refresh_entities()
     return new
 
@@ -967,7 +991,7 @@ def _replay_manual(now):
 # sources brought back (same skey, or a source the sources key by type:ref) is not added twice, and a drop tombstone
 # newer than the record wins.
 
-ADD_SPEC = MANUAL_SPEC + ("priority", "priorityUntil", "confirmedBy", "by")
+ADD_SPEC = MANUAL_SPEC + ("priority", "priorityUntil", "confirmedBy", "by", "teach")
 
 
 def _add_record(r, at):
@@ -994,6 +1018,8 @@ def _replay_adds(now, synced):
         spec = dict(rec["row"])
         src = spec.get("source") or {}
         d = drops.get(k)
+        if k in km and spec.get("teach"):  # a source brought the row back: its pick is still the human's (#396)
+            curate(km[k], teach=spec["teach"], now=now, record=False)
         if k in km or (str(src.get("type")), str(src.get("ref"))) in synced or (d and (d.get("at") or "") >= (rec.get("at") or "")):
             res["skipped"] += 1
             continue
@@ -1003,7 +1029,7 @@ def _replay_adds(now, synced):
             r = add_item(spec.pop("kind", None), spec.pop("origin", None), spec.pop("quote", None),
                          spec.pop("source", None), by=spec.pop("by", None) or "manual", now=at, record=False,
                          priority=spec.pop("priority", 0) or 0, priority_until=spec.pop("priorityUntil", None),
-                         **{x: spec[x] for x in spec if x in MANUAL_SPEC})
+                         teach=spec.pop("teach", None), **{x: spec[x] for x in spec if x in MANUAL_SPEC})
         except (Refused, TypeError):
             res["skipped"] += 1
             continue
@@ -1055,7 +1081,7 @@ def _replay_edits(now):
                 raise Refused("no live row")
             if op == "curate":
                 curate(lid, what=rec.get("what"), why=rec.get("why"), part_of=rec.get("partOf"), now=at, record=False,
-                       title=rec.get("title"), answer=rec.get("answer"))
+                       title=rec.get("title"), answer=rec.get("answer"), teach=rec.get("teach"))
             elif op == "bump":
                 bump(lid, rec.get("priority") or 0, rec.get("priorityUntil"), now=at, record=False)
             elif op == "confirm":
@@ -1094,11 +1120,13 @@ def _history_edits(hist, adds):
         if prev is not None:
             ch = lambda k: h.get(k) != prev.get(k)  # noqa: E731
             po, pp = (h.get("edges") or {}).get("part-of"), (prev.get("edges") or {}).get("part-of")
-            if h.get("by") == "curate" and (ch("what") or ch("why") or ch("title") or po != pp):
+            if h.get("by") == "curate" and (ch("what") or ch("why") or ch("title") or ch("teach")
+                                                or po != pp):
                 out.append(_edit_record(h, "curate", h.get("at"), what=h.get("what") if ch("what") else None,
                                         why=h.get("why") if ch("why") else None,
                                         partOf=po[0] if po and po != pp else None,
-                                        title=h.get("title") if ch("title") else None))
+                                        title=h.get("title") if ch("title") else None,
+                                        teach=(h.get("teach") or "auto") if ch("teach") else None))
             if ch("bumpedAt") or ch("priority") or ch("priorityUntil"):
                 out.append(_edit_record(h, "bump", h.get("bumpedAt") or h.get("at"),
                                         priority=int(h.get("priority") or 0), priorityUntil=h.get("priorityUntil")))
@@ -1520,7 +1548,8 @@ def _sync_decisions(res, now):
         old = have.get(("decisions-log", did))
         if old is None:
             row = add_item("decision", "fleet", v, src, title=decision_title(q, lane=asker), links=links,
-                           topic=subj[0] if subj else (asker or did), by="sync", now=now)
+                           topic=subj[0] if subj else (asker or did), by="sync", now=now,
+                           teach="lane" if overrides[asker] == "teach" else None)
             res["added"].append(row["lid"])
         elif old.get("status") in LIVE and old.get("quote") != v:
             row = supersede(old["lid"], v, src, now=now)
@@ -1739,7 +1768,8 @@ def sync_goal(path, lane, now=None, res=None):
                 continue
             subj = subjects(text) or gsubj
             row = add_item(kind, "fleet", text, {"type": "goal", "ref": ref, "path": path, "lane": lane},
-                           title="", topic=subj[0] if subj else lane, by="sync", now=now)
+                           title="", topic=subj[0] if subj else lane, by="sync", now=now,
+                           teach="lane" if lane_ov == "teach" else None)
             out.append(row["lid"])
     return out
 
@@ -1833,9 +1863,9 @@ def _curated(r):
     return (r.get("title") or "").strip().endswith("?")
 
 
-def teachable(r):
-    """("teach"|"skip", reason) for a ledger row, the same rules sync uses. A row whose title is a question is a
-    curated card and is always taught; manual, decide-learn-this and watch rows are not filtered."""
+def recordable(r):
+    """("teach"|"skip", reason): may `fleet learn add` put this row in the ledger without --teach? Fleet plumbing,
+    answerless lines and call chatter stay out of it. Whether a ledger row is taught is teachable()."""
     s = r.get("source") or {}
     if stack_of(r) == "manual":
         return "teach", "manual"
@@ -1858,6 +1888,91 @@ def teachable(r):
     if not answer_bearing(r.get("quote")) and not _OVERRIDE_RE.search(r.get("quote") or ""):
         return "skip", "answerless"
     return v
+
+
+def _teach_subjects():
+    """learn.json {"teach": {"subjects": [...]}}: this box's own subjects, taught when a title or topic names one."""
+    cfg = _read_json("learn.json", {})
+    t = cfg.get("teach") if isinstance(cfg, dict) else None
+    v = t.get("subjects") if isinstance(t, dict) else None
+    return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, list) else []
+
+
+def teachable(r, subjects_=None):
+    """("teach"|"skip", reason): is this ledger row taught (issue #396)? The one answer every surface uses: cards,
+    outcome cards, lessons, digest and counts. The default is skip: the row stays in the ledger as history. A heard
+    row never is; then the human's or LEARN's word wins (manual stack, DECIDE's learn this, curate --teach, learn:
+    teach|skip in the line); then fleet plumbing is out; then fleet_learn_taught.verdict(). Derived from the row,
+    so a rebuild and a sync agree. subjects_ = _teach_subjects() when the caller asks about many rows."""
+    s, quote = r.get("source") or {}, r.get("quote") or ""
+    if r.get("status") == "heard":
+        return "skip", "heard, not confirmed"
+    if stack_of(r) == "manual":
+        return "teach", "manual"
+    pick = r.get("teach")
+    if pick:
+        return ("skip", "picked: no") if pick == "no" else ("teach", "picked: %s" % pick)
+    if s.get("type") == "decide-learn-this":
+        return "teach", "the human asked to learn this"
+    m = _OVERRIDE_RE.search(quote)
+    if m:
+        return m.group(1).lower(), "learn: %s in the line" % m.group(1).lower()
+    if s.get("kind") == "decided-on-call" or s.get("sourceKind") == "whosaid":
+        why = fleet_call_lines.verdict(quote)
+        if why:
+            return "skip", "call line: %s" % why
+    if not r.get("answer") and s.get("type") in FILTERED_SOURCES:
+        lane = row_lane(r)
+        if lane not in DESKS and _plumbing_lane(lane):
+            return "skip", "plumbing lane"
+        if _STRONG_RE.search(_BOILER_RE.sub("", quote, count=1)):
+            return "skip", "fleet kit or tooling setup"
+        if not answer_bearing(quote):
+            return "skip", "answerless"
+    return fleet_learn_taught.verdict(r, _teach_subjects() if subjects_ is None else subjects_)
+
+
+def is_taught(r, subjects_=None):
+    """True for a confirmed row that gets lessons and cards. A heard row waits in waiting(); the rest is history."""
+    return r.get("status") == "confirmed" and teachable(r, subjects_)[0] == "teach"
+
+
+def taught_rows(rows=None):
+    """The rows LEARN teaches, in ledger order."""
+    sub = _teach_subjects()
+    return [r for r in (items() if rows is None else rows) if is_taught(r, sub)]
+
+
+def waiting():
+    """Live rows heard on a call and not confirmed yet: their own list, outside lessons, cards and counts."""
+    return items(status="heard")
+
+
+def sort_rows(apply=False, now=None):
+    """Sort the existing rows by the rule (issue #396). A dry run unless apply: which rows are taught, which are
+    history and why, and which would leave teaching (they hold a live card) or join it (they hold none). apply
+    re-makes the cards; a card that leaves is retired with its schedule and reviews and comes back if its row is
+    taught again. No row is dropped; manual cards, reviews and seen lessons are not touched."""
+    if apply:
+        learn_or_human("sort the ledger")
+    sub, why = _teach_subjects(), {}
+    rows = items()
+    live = {c.get("lid") for c in _cards() if not c.get("retired") and c.get("format") != OUTCOME}
+    out = {"applied": bool(apply), "taught": 0, "history": 0, "waiting": 0, "reasons": why, "leave": [], "join": []}
+    for r in rows:
+        if r.get("status") == "heard":
+            out["waiting"] += 1
+            continue
+        v, reason = teachable(r, sub)
+        yes = v == "teach"
+        out["taught" if yes else "history"] += 1
+        d = why.setdefault("taught" if yes else "history", {})
+        d[reason] = d.get(reason, 0) + 1
+        if yes != (r["lid"] in live):
+            out["join" if yes else "leave"].append(r["lid"])
+    if apply:
+        make_cards(now)
+    return out
 
 
 def topic_of(r):
@@ -1954,22 +2069,22 @@ def make_cards(now=None, formats=None):
     curated answer (curate --answer). choice needs 3 or more other rows on the same topic; explain needs the row's `what`, apply
     its `why`. Heard rows get no cards: they are never taught as decided. Distractors are other live rows' quotes
     on the same topic. Live cards are refreshed in place (cid and schedule kept): the prompt follows card_prompt(),
-    a choice card whose distractors left the topic is redrawn or retired, and a row that is not teachable
-    (plumbing, answerless) has its cards retired. Then one outcome card per finished work item (issue #303,
+    a choice card whose distractors left the topic is redrawn or retired, and a row that is not taught
+    (teachable(), issue #396) has its cards retired, and they come back if it is taught again. Then one outcome card per finished work item (issue #303,
     _outcome_cards), made whatever the formats; the row cards stay, served only at cardLevel detail or both."""
     now = _now(now)
     keep = set(_formats(None)) | set(_formats(formats))  # explicit formats add to the configured ones, never retire
     formats = _formats(formats)
     gen = _auto_prompts(items(), {c.get("lid") for c in _cards()})  # a bounded command, so outside the lock
     if _outcome_summary_cfg() and not _OUTCOME_HOLD:  # issue #303: an opt-in bounded command too, so outside the lock
-        pre = [r for r in items() if r.get("status") == "confirmed" and stack_of(r) == "auto"
-               and teachable(r)[0] == "teach"]
+        pre = [r for r in taught_rows() if stack_of(r) == "auto"]
         _run_outcome_summaries(work_items(pre), now)
     with _Lock():
         cs = _cards()
         rows = items()
         by_lid = {r["lid"]: r for r in rows}
-        teach = {r["lid"]: teachable(r)[0] == "teach" for r in rows}
+        sub = _teach_subjects()
+        teach = {r["lid"]: is_taught(r, sub) for r in rows}
         pools = {}
         for r in rows:
             if r.get("status") != "confirmed":
@@ -2012,6 +2127,9 @@ def make_cards(now=None, formats=None):
                         c["retired"] = True
                     changed = True
         have = {(c.get("lid"), c.get("format")) for c in cs}
+        alive = {(c.get("lid"), c.get("format")) for c in cs if not c.get("retired")}
+        retired = {(c.get("lid"), c.get("format")): c for c in cs if c.get("retired") and c.get("format") != OUTCOME
+                   and (c.get("lid"), c.get("format")) not in alive}
         new = []
         for r in rows:
             if r.get("status") != "confirmed" or not teach.get(r["lid"]):
@@ -2030,6 +2148,15 @@ def make_cards(now=None, formats=None):
             if len(others) >= 3:
                 specs.append(("choice", _choice_opts(r, others), r["quote"]))
             for fmt, opts, answer in specs:
+                if fmt in formats and answer and (r["lid"], fmt) in retired:  # taught again (#396): the same card,
+                    c = retired[(r["lid"], fmt)]                               # its schedule and reviews intact
+                    del c["retired"]
+                    c.update(stack=stack_of(r), prompt=_card_prompt_for(fmt, r, c.get("genPrompt")), answer=answer,
+                             skey=skey(r), grounding=grounding)
+                    if opts:
+                        c["options"] = opts
+                    changed = True
+                    continue
                 if fmt not in formats or (r["lid"], fmt) in have:
                     continue
                 c = {"cid": _assign_id("cid", "%s/%s" % (skey(r), fmt), {x.get("cid") for x in cs + new},
@@ -2426,8 +2553,7 @@ def _outcome_cards(cs, rows, teach, calls, now):
 def outcome_items(now=None):
     """Read-only: every work item of the confirmed, teachable auto rows with its finished state and outcome card."""
     rows = items()
-    pool = [r for r in rows if r.get("status") == "confirmed" and stack_of(r) == "auto"
-            and teachable(r)[0] == "teach"]
+    pool = [r for r in taught_rows(rows) if stack_of(r) == "auto"]
     by_key = {}
     for c in _cards():
         if c.get("format") == OUTCOME and not c.get("retired"):
@@ -3085,13 +3211,15 @@ def snapshot(now=None):
     """Read-only view for status lines and the phase 7 page. Origins are never blended."""
     now = _now(now)
     pf = rebuild_proof()
-    rows = items()
+    every = items()
+    rows = taught_rows(every)  # items, stacks and topics count taught rows; heard and history rows are apart (#396)
     ds = due(now)
     by_origin = {}
     for o in ORIGINS:
         mine = [r for r in rows if r.get("origin") == o]
-        by_origin[o] = {"items": len(mine), "confirmed": sum(1 for r in mine if r["status"] == "confirmed"),
-                        "heard": sum(1 for r in mine if r["status"] == "heard"),
+        conf = sum(1 for r in every if r.get("origin") == o and r["status"] == "confirmed")
+        by_origin[o] = {"items": len(mine), "confirmed": conf, "history": conf - len(mine),
+                        "heard": sum(1 for r in every if r.get("origin") == o and r["status"] == "heard"),
                         "learned": sum(1 for r in mine if (pf.get(r["lid"]) or {}).get("learned")),
                         "due": sum(1 for c in ds if c.get("origin") == o)}
     by_stack = {}
@@ -3114,7 +3242,7 @@ def snapshot(now=None):
     return {"at": _iso(now), "dir": learn_dir(), "byOrigin": by_origin, "byStack": by_stack, "topics": tl,
             "due": [{"cid": c["cid"], "lid": c["lid"], "format": c["format"], "prompt": c["prompt"],
                      "origin": c.get("origin"), "stack": c.get("stack", "auto")} for c in ds],
-            "heard": [{"lid": r["lid"], "quote": r["quote"], "source": r.get("source")} for r in rows
+            "heard": [{"lid": r["lid"], "quote": r["quote"], "source": r.get("source")} for r in every
                       if r["status"] == "heard"],
             "recent": recent, "auto": fleet_auto.state("learn"), "cardLevel": card_level(),
             "outcomeCards": sum(1 for c in _cards() if c.get("format") == OUTCOME and not c.get("retired"))}
@@ -3258,8 +3386,9 @@ def quiz(inp=None, out=None, max_cards=30, now=None, topic=None, tags=None, lids
 
 def _status_line(now=None):
     s = snapshot(now)
-    line = "; ".join("%s: %d of %d learned, %d due, %d heard only" % (
-        o, s["byOrigin"][o]["learned"], s["byOrigin"][o]["items"], s["byOrigin"][o]["due"], s["byOrigin"][o]["heard"])
+    line = "; ".join("%s: %d of %d learned, %d due, %d heard only, %d history" % (
+        o, s["byOrigin"][o]["learned"], s["byOrigin"][o]["items"], s["byOrigin"][o]["due"], s["byOrigin"][o]["heard"],
+        s["byOrigin"][o]["history"])
         for o in ORIGINS)
     return line if s["auto"]["on"] else "%s; LEARN %s" % (line, s["auto"]["text"])
 
@@ -3311,7 +3440,7 @@ def _parser():
     for f in ("title", "what", "why", "topic"):
         a.add_argument("--" + f, default="")
     a.add_argument("--tag", action="append", default=[])
-    a.add_argument("--teach", action="store_true")
+    a.add_argument("--teach", nargs="?", const="yes", choices=fleet_learn_taught.PICKS + ("yes",))
     a.add_argument("--manual", action="store_true")
     a.add_argument("--priority", type=int, default=0)
     st = sp.add_parser("stack")
@@ -3419,6 +3548,12 @@ def _parser():
     cu.add_argument("--part-of", dest="part_of")
     cu.add_argument("--title")
     cu.add_argument("--answer")
+    cu.add_argument("--teach", choices=TEACH_PICKS)
+    wt = sp.add_parser("waiting")  # issue #396
+    wt.add_argument("--json", action="store_true")
+    srt = sp.add_parser("sort")  # issue #396
+    srt.add_argument("--apply", action="store_true")
+    srt.add_argument("--json", action="store_true")
     en = sp.add_parser("entity")
     en.add_argument("action", choices=("list", "tree"))
     en.add_argument("root", nargs="?")
@@ -3460,7 +3595,7 @@ def main(argv=None):
             src = parse_source(args.source)
             cand = {"kind": args.kind, "quote": args.quote, "title": args.title, "source": src,
                     "topic": args.topic, "by": "manual"}
-            verdict, why = teachable(cand) if args.quote.strip() else ("teach", "")
+            verdict, why = recordable(cand) if args.quote.strip() else ("teach", "")
             noise = git_event_noise(quote=args.quote)
             if noise and verdict != "skip":
                 verdict, why = "skip", "bare git event: %s" % noise
@@ -3471,10 +3606,14 @@ def main(argv=None):
             subj = subjects(args.quote)
             r = add_item(args.kind, args.origin, args.quote, src, title=args.title, what=args.what, why=args.why,
                          status=args.status, tags=args.tag, stack="manual" if args.manual else "auto",
-                         priority=args.priority, keep=True,
+                         priority=args.priority, keep=True, teach=args.teach,
                          topic=args.topic or (subj[0] if subj and src.get("type") in FILTERED_SOURCES else None))
             make_cards()
-            print("OK added %s (%s, %s%s)" % (r["lid"], r["origin"], r["status"], ", manual" if args.manual else ""))
+            v, why = teachable(r)
+            print("OK added %s (%s, %s%s)%s" % (
+                r["lid"], r["origin"], r["status"], ", manual" if args.manual else "",
+                "" if v == "teach" or r["status"] == "heard" else "; history, not taught: %s (fleet learn curate %s "
+                "--teach decide|own|pay|explain teaches it)" % (why, r["lid"])))
         elif args.cmd == "stack":
             if not args.to:
                 rows = sorted([r for r in items() if stack_of(r) == "manual"], key=serve_order())
@@ -3713,10 +3852,36 @@ def main(argv=None):
             les.brief(args.for_, max_rows=args.max, as_json=args.json)
         elif args.cmd == "curate":
             curate(args.lid, what=args.what, why=args.why, part_of=args.part_of, title=args.title,
-                   answer=args.answer)
-            if args.title is not None or args.answer is not None:
+                   answer=args.answer, teach=args.teach)
+            if args.title is not None or args.answer is not None or args.teach is not None:
                 make_cards()  # live cards take the new prompt in place (cid and schedule kept)
             print("OK curated %s" % args.lid)
+        elif args.cmd == "waiting":
+            rows = waiting()
+            if args.json:
+                print(json.dumps(rows, indent=1, sort_keys=True))
+            else:
+                for r in rows:
+                    print(_one_line(r))
+                print("%d heard row(s) waiting for a confirm (fleet learn confirm), not taught" % len(rows))
+        elif args.cmd == "sort":
+            res = sort_rows(apply=args.apply)
+            if args.json:
+                print(json.dumps(res, indent=1, sort_keys=True))
+            else:
+                print("%s: %d taught, %d history, %d waiting (heard)" % (
+                    "OK sorted" if args.apply else "dry run, nothing changed", res["taught"], res["history"],
+                    res["waiting"]))
+                for k in ("taught", "history"):
+                    for reason, n in sorted((res["reasons"].get(k) or {}).items(), key=lambda x: (-x[1], x[0])):
+                        print("  %-7s %4d  %s" % (k, n, reason))
+                by = {r["lid"]: r for r in items()}
+                for k, what in (("leave", "leaves teaching"), ("join", "joins teaching")):
+                    print("%d row(s): %s" % (len(res[k]), what))
+                    for lid in res[k]:
+                        print("  %s  [%s]" % (_one_line(by[lid]), teachable(by[lid])[1]))
+                if not args.apply:
+                    print("fleet learn sort --apply re-makes the cards; fleet learn curate L<n> --teach ... overrides a row")
         elif args.cmd == "entity":
             if args.action == "list":
                 es = entities()

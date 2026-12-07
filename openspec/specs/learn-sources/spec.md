@@ -44,7 +44,7 @@ rebuild that hits the bound SHALL fail closed; a sync SHALL report the source as
 
 #### Scenario: whosaid decisions arrive heard
 - **WHEN** the whosaid adapter reports a decision from a call
-- **THEN** its row is `heard`, its lesson line reads "not decided yet", and it gets no cards
+- **THEN** its row is `heard`, `fleet learn waiting` lists it, and it gets no lesson and no cards
 
 #### Scenario: Linear links
 - **WHEN** a Linear issue has a project and a blocking issue

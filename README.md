@@ -297,10 +297,25 @@ The launcher warns once and launches without the role when the Codex profile, Op
   split?") and a call with no short question still names its subject. An answer that names its pick by letter
   only ("12a but be careful") shows that option's text on the answer side (`[picked a: ...]`), never in the prompt. `fleet learn curate <lid> --title "<text>"`
   retitles a card by hand; like the other curate edits it is kept through a rebuild.
+- Only rows the human needs are taught (#396): a row that changes something they decide, own, pay for or have to
+  explain. The default is no. Repo feed events, lane logs, notes agents wrote for agents and one-off approvals stay in
+  the ledger as history: `list`, `show` and `brief` still find them, but they get no lesson and no card, and the
+  counts leave them out. A row is taught when the human asked for it (the manual stack, DECIDE's learn this), when it
+  has a curated `--answer`, when its title or topic names something a person owns or pays for, or when it is a
+  decision in the human's own words, five or more; a bare option pick is not. `fleet learn curate <lid> --teach
+  decide|own|pay|explain` teaches any confirmed row and says why, `--teach no` keeps it as history, `--teach auto` goes
+  back to the rule, and a rebuild keeps the pick. `learn.json` `{"teach": {"subjects": ["boat"]}}` adds subjects of
+  your own.
+- `fleet learn waiting` lists the lines heard on a call and not confirmed yet. They are in no lesson, card or lesson
+  count until `fleet learn confirm`, and then the same rule decides whether they are taught.
+- `fleet learn sort` shows how the rule sorts the rows you already have: how many are taught or history and why, and
+  which ones would leave or join teaching. It changes nothing until `--apply` (LEARN or the human). No row is dropped,
+  manual cards, reviews and seen lessons stay, and a card that leaves keeps its schedule and comes back if its row is
+  taught again. The rule also applies at the next `sync`, so run the dry run first after an upgrade.
 - Teach before test. `fleet learn lesson [--topic T]` leads with a short plain summary, then the terms (each work
   subject with its definition and typed links), then each row in context: one plain line (its title, `what` or short
   answer) with its quote shortened underneath as the source. A what/why line its quote does not back is dropped and
-  counted, never reworded. Heard rows show "not decided yet".
+  counted, never reworded. Heard rows are in no lesson.
   Showing a lesson records it seen (`learn/seen.jsonl`, the human only); only then do that row's cards come due, and
   the 24 h proof clock starts there; a card's first due is never sooner than 24 h after it
   (`learn.json` `firstDueHours` changes the 24 h). `--preview` records
@@ -350,7 +365,7 @@ The launcher warns once and launches without the role when the Codex profile, Op
   `--until` the row serves as priority 0 again, and `--priority 0` clears it. A rebuild does not keep a bump.
 - `fleet learn session [--topic T]` is the lesson for T, a quiz on T's cards only, and one result line (with no
   `--topic`, the first lesson waiting: the manual stack first); a first
-  exposure is never graded as learned. `fleet learn digest [--since ISO|Nd|Nh]` teaches the rows newer than the last
+  exposure is never graded as learned. `fleet learn digest [--since ISO|Nd|Nh]` teaches the taught rows newer than the last
   digest (default 7 days). `fleet learn brief --for X` is a read-only brief for any role; `learn.json`
   `brief.selector` names an optional command (JSON on stdin, one row id per line out, bounded by
   `brief.timeoutSec`), with a fallback to X's rows, else the most recent.

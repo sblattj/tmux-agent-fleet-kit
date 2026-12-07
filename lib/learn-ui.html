@@ -152,13 +152,13 @@ function spark(points) {
 function renderOrigins(s) {
   const box = document.getElementById("origins"); clear(box);
   for (const o of ["fleet", "outside"]) {
-    const b = s.byOrigin[o] || { items: 0, learned: 0, due: 0, heard: 0, confirmed: 0 };
+    const b = s.byOrigin[o] || { items: 0, learned: 0, due: 0, heard: 0, history: 0 };
     const pct = b.items ? Math.round(100 * b.learned / b.items) : 0;
     box.appendChild(el("div", { class: "card" },
       el("div", { class: "top" }, originTag(o), el("span", { text: ORIGIN_TEXT[o] })),
       el("div", { class: "big", text: b.learned + " of " + b.items + " learned" }),
       el("div", { class: "bar" }, el("i", { style: "width:" + pct + "%" })),
-      el("div", { class: "dim", text: b.due + " due, " + b.confirmed + " confirmed, " + b.heard + " heard only" })));
+      el("div", { class: "dim", text: b.due + " due, " + b.heard + " heard only, " + (b.history || 0) + " history (not taught)" })));
   }
 }
 
@@ -169,7 +169,7 @@ function renderTopics(st) {
   const hist = {};
   for (const h of st.history) hist[h.origin + "\u0000" + h.topic] = h.points;
   if (!st.snapshot.topics.length) {
-    t.appendChild(el("tr", {}, el("td", { colspan: 5, class: "empty", text: "No ledger rows yet." })));
+    t.appendChild(el("tr", {}, el("td", { colspan: 5, class: "empty", text: "No taught rows yet." })));
   }
   for (const tp of st.snapshot.topics) {
     const pts = hist[tp.origin + "\u0000" + tp.topic] || [];

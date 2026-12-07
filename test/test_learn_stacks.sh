@@ -37,7 +37,7 @@ has "-h says session --topic is optional" "$out" "fleet learn session [--topic T
 
 # ================================================================ add --manual, stack field on rows and cards
 S1=$tmp/s1; new_state "$S1"
-for i in 1 2 3; do at "$S1" 2026-01-0${i}T00:00:00Z add --kind decision --origin fleet --source manual:a$i --topic widget --quote "widget fact $i holds for every upload" >/dev/null; done
+for i in 1 2 3; do at "$S1" 2026-01-0${i}T00:00:00Z add --kind decision --origin fleet --source manual:a$i --topic widget --quote "widget fact $i holds for every upload" --teach >/dev/null; done
 out=$(at "$S1" 2026-01-04T00:00:00Z add --kind doc --origin fleet --source manual:m1 --topic gadget --title "What is gadget rule one?" --quote "gadget rule one says the lid stays shut" --manual 2>&1); rc=$?
 rc_is "add --manual exits 0" $rc 0
 has "add --manual says manual" "$out" "OK added L4 (fleet, confirmed, manual)"
@@ -77,11 +77,11 @@ expect "a row moved back to auto drops stackAt" bash -c 'FLEET_STATE=$2 "$1" sho
 # S2: 3 auto rows on topic old (oldest), a manual request on topic first-ask, then a newer manual request on
 # topic second-ask, then an auto row that shares a subject with a manual row (topic signal), then an unrelated auto row.
 S2=$tmp/s2; new_state "$S2"
-for i in 1 2 3; do at "$S2" 2026-02-01T00:00:0${i}Z add --kind decision --origin fleet --source manual:o$i --topic old --quote "old auto fact $i about the dock" >/dev/null; done
+for i in 1 2 3; do at "$S2" 2026-02-01T00:00:0${i}Z add --kind decision --origin fleet --source manual:o$i --topic old --quote "old auto fact $i about the dock" --teach >/dev/null; done
 for i in 1 2; do at "$S2" 2026-02-02T00:00:0${i}Z add --kind doc --origin fleet --source manual:f$i --topic first-ask --title "First ask question $i?" --quote "first ask fact $i about PROJ-9 handling" --manual >/dev/null; done
 for i in 1 2; do at "$S2" 2026-02-03T00:00:0${i}Z add --kind doc --origin fleet --source manual:s$i --topic second-ask --title "Second ask question $i?" --quote "second ask fact $i about the crane" --manual >/dev/null; done
-at "$S2" 2026-02-04T00:00:00Z add --kind change --origin outside --source manual:near --topic other --quote "PROJ-9 gets a new retry window" >/dev/null
-at "$S2" 2026-02-04T00:00:01Z add --kind change --origin outside --source manual:far --topic zzz --quote "an unrelated outside change happened" >/dev/null
+at "$S2" 2026-02-04T00:00:00Z add --kind change --origin outside --source manual:near --topic other --quote "PROJ-9 gets a new retry window" --teach >/dev/null
+at "$S2" 2026-02-04T00:00:01Z add --kind change --origin outside --source manual:far --topic zzz --quote "an unrelated outside change happened" --teach >/dev/null
 got=$(lesson_lids "$S2")
 want="L6,L7 L4,L5 L8 L1,L2,L3 L9"
 [ "$got" = "$want" ] && pass "lessons: newest manual request, older manual request, auto near a manual subject, other auto (oldest first)" || fail "lessons serve order (got: $got; want: $want)"
@@ -91,7 +91,7 @@ out=$(at "$S2" 2026-02-05T00:00:00Z lesson --preview 2>&1)
 has "a bare lesson takes the newest manual request" "$out" "Lesson: second-ask (2 rows)"
 hasnt "  control: and not the oldest auto topic" "$out" "Lesson: old"
 # a manual topic that also has an auto row: the manual batch is taught on its own
-at "$S2" 2026-02-05T00:00:00Z add --kind change --origin fleet --source manual:mix --topic second-ask --quote "second ask auto follow-up about the crane" >/dev/null
+at "$S2" 2026-02-05T00:00:00Z add --kind change --origin fleet --source manual:mix --topic second-ask --quote "second ask auto follow-up about the crane" --teach >/dev/null
 got=$(lesson_lids "$S2" | cut -d' ' -f1)
 [ "$got" = "L6,L7" ] && pass "a topic on both stacks: its manual rows are their own first lesson" || fail "manual batch alone (got: $got)"
 # re-asking an older request moves it to the top again (the unshift)
@@ -102,7 +102,7 @@ got=$(lesson_lids "$S2" | cut -d' ' -f1)
 
 # due order: manual cards ahead of auto cards that came due earlier
 S3=$tmp/s3; new_state "$S3"
-for i in 1 2; do at "$S3" 2026-03-01T00:00:0${i}Z add --kind decision --origin fleet --source manual:x$i --topic early --quote "early auto fact $i about the hull" >/dev/null; done
+for i in 1 2; do at "$S3" 2026-03-01T00:00:0${i}Z add --kind decision --origin fleet --source manual:x$i --topic early --quote "early auto fact $i about the hull" --teach >/dev/null; done
 at "$S3" 2026-03-02T00:00:00Z add --kind doc --origin fleet --source manual:y --topic late --title "Late manual question?" --quote "late manual fact about the mast" --manual >/dev/null
 for i in 1 2 3; do at "$S3" 2026-03-03T00:00:00Z lesson >/dev/null; done
 got=$(due_lids "$S3" 2026-03-04T00:00:00Z)
@@ -113,7 +113,7 @@ expect "snapshot counts per stack" bash -c 'FLEET_STATE=$2 FLEET_LEARN_NOW=2026-
 
 # ================================================================ session: bare session serves the manual stack first
 S4=$tmp/s4; new_state "$S4"
-for i in 1 2 3; do at "$S4" 2026-04-01T00:00:0${i}Z add --kind decision --origin fleet --source manual:p$i --topic auto-topic --quote "auto topic fact $i about the pier" >/dev/null; done
+for i in 1 2 3; do at "$S4" 2026-04-01T00:00:0${i}Z add --kind decision --origin fleet --source manual:p$i --topic auto-topic --quote "auto topic fact $i about the pier" --teach >/dev/null; done
 # a manual request of 10 rows: more than one session (MAX_ROWS 8)
 for i in 0 1 2 3 4 5 6 7 8 9; do at "$S4" 2026-04-02T00:00:0${i}Z add --kind doc --origin fleet --source manual:q$i --topic asked --title "Asked question $i?" --quote "asked fact $i about the gangway" --manual >/dev/null; done
 out=$(printf 'q\n' | at "$S4" 2026-04-03T00:00:00Z session 2>&1); rc=$?
@@ -196,20 +196,20 @@ print("Too late to count here?")
 PY
 cfg() { printf '{"scheduler":"fixed","cardFormats":["recall","source","choice"],"firstDueHours":0,"cardLevel":"detail","autoPrompt":{"run":"python3 -I %s","timeoutSec":%s}}\n' "$1" "$2" > "$S6/learn/learn.json"; }
 cfg "$tmp/gen.py" 5
-FLEET_STATE=$S6 "$FL" add --kind decision --origin fleet --source manual:pre --topic t --quote "Prelude fact with no manual stack yet" >/dev/null
+FLEET_STATE=$S6 "$FL" add --kind decision --origin fleet --source manual:pre --topic t --quote "Prelude fact with no manual stack yet" --teach >/dev/null
 expect "  control: autoPrompt is off while the manual stack is empty" bash -c 'jq -se "map(select(.lid==\"L1\" and .format==\"recall\"))[0] | .prompt==\"What was decided here?\" and (has(\"genPrompt\")|not)" "$1"' _ "$S6/learn/cards.jsonl"
 FLEET_STATE=$S6 "$FL" add --kind doc --origin fleet --source manual:man --topic t --title "Which rule covers the dock?" --quote "the dock rule covers every berth" --manual >/dev/null
-FLEET_STATE=$S6 "$FL" add --kind decision --origin fleet --source manual:gen --topic t --quote "Berthing moves to the north quay" >/dev/null
+FLEET_STATE=$S6 "$FL" add --kind decision --origin fleet --source manual:gen --topic t --quote "Berthing moves to the north quay" --teach >/dev/null
 expect "autoPrompt: a new untitled auto card takes the command's question" bash -c 'jq -se "map(select(.lid==\"L3\" and .format==\"recall\"))[0] | .prompt==\"Which rule now covers Berthing?\" and .genPrompt==\"Which rule now covers Berthing?\"" "$1"' _ "$S6/learn/cards.jsonl"
 FLEET_STATE=$S6 "$FL" sync >/dev/null 2>&1
 expect "  the generated prompt survives a card refresh" bash -c 'jq -se "map(select(.lid==\"L3\" and .format==\"recall\"))[0].prompt==\"Which rule now covers Berthing?\"" "$1"' _ "$S6/learn/cards.jsonl"
 expect "  control: a manual row keeps its own title" bash -c 'jq -se "map(select(.lid==\"L2\" and .format==\"recall\"))[0].prompt==\"Which rule covers the dock?\"" "$1"' _ "$S6/learn/cards.jsonl"
 cfg "$tmp/bad.py" 5
-FLEET_STATE=$S6 "$FL" add --kind decision --origin fleet --source manual:bad --topic t --quote "Mooring lines are checked hourly" >/dev/null
+FLEET_STATE=$S6 "$FL" add --kind decision --origin fleet --source manual:bad --topic t --quote "Mooring lines are checked hourly" --teach >/dev/null
 expect "  control: a line that is not a question leaves the template prompt" bash -c 'jq -se "map(select(.lid==\"L4\" and .format==\"recall\"))[0] | .prompt==\"What was decided here?\" and (has(\"genPrompt\")|not)" "$1"' _ "$S6/learn/cards.jsonl"
 cfg "$tmp/slow.py" 1
 t0=$(date +%s)
-FLEET_STATE=$S6 "$FL" add --kind decision --origin fleet --source manual:slow --topic t --quote "Tugs wait at the outer mark" >/dev/null
+FLEET_STATE=$S6 "$FL" add --kind decision --origin fleet --source manual:slow --topic t --quote "Tugs wait at the outer mark" --teach >/dev/null
 t1=$(date +%s)
 [ $((t1 - t0)) -lt 4 ] && pass "  control: a slow autoPrompt command is killed at timeoutSec" || fail "autoPrompt timeout bound ($((t1 - t0))s)"
 expect "  and the card keeps the template prompt" bash -c 'jq -se "map(select(.lid==\"L5\" and .format==\"recall\"))[0].prompt==\"What was decided here?\"" "$1"' _ "$S6/learn/cards.jsonl"

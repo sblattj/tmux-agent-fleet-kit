@@ -69,7 +69,7 @@ class Base(unittest.TestCase):
 
     def lesson(self, title, topic):
         p = self.run_fleet("learn", "add", "--kind", "doc", "--origin", "fleet", "--source", "s-%s" % title,
-                           "--quote", "quote for %s" % title, "--title", title, "--topic", topic)
+                           "--quote", "quote for %s" % title, "--title", title, "--topic", topic, "--teach", "explain")
         self.assertEqual(p.returncode, 0, p.stderr)
 
     def notify(self, *extra):

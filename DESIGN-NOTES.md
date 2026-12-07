@@ -21,7 +21,7 @@ background: red }. a card couple be a tuple basically lesson->quiz, let's think 
 - **lesson -> quiz is a tuple per row.** The lesson half is done when the human marks it seen (`seen.jsonl`). Only
   then do that row's cards come due. The quiz half is the existing cards and proof. The tuple's key is the row's
   source key, so it survives a rebuild.
-- Heard rows show in a lesson as "not decided yet" and never get cards.
+- Heard rows are in no lesson and never get cards; they wait in `fleet learn waiting` until confirmed (#396).
 
 **Rejected:**
 

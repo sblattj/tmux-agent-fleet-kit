@@ -83,7 +83,7 @@ class Base(unittest.TestCase):
         self.pin_legacy(state)
         for kind, origin, src, quote, title, topic in ROWS:
             p = self.learn("add", "--kind", kind, "--origin", origin, "--source", src, "--quote", quote,
-                           "--title", title, "--topic", topic, state=state)
+                           "--title", title, "--topic", topic, "--teach", state=state)
             self.assertEqual(p.returncode, 0, p.stderr)
         self.see_all(state)
 
@@ -346,7 +346,7 @@ class TestLessonPage(Base):
         self.pin_legacy()
         for kind, origin, src, quote, title, topic in ROWS:
             p = self.learn("add", "--kind", kind, "--origin", origin, "--source", src, "--quote", quote,
-                           "--title", title, "--topic", topic)
+                           "--title", title, "--topic", topic, "--teach")
             self.assertEqual(p.returncode, 0, p.stderr)
         self.s = Server(self)
 
@@ -564,7 +564,7 @@ class TestPaneParity(Base):
         self.pin_legacy()
         for kind, origin, src, quote, title, topic in ROWS:
             p = self.learn("add", "--kind", kind, "--origin", origin, "--source", src, "--quote", quote,
-                           "--title", title, "--topic", topic)
+                           "--title", title, "--topic", topic, "--teach")
             self.assertEqual(p.returncode, 0, p.stderr)
         self.s = Server(self)
 

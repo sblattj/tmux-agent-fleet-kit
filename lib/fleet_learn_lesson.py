@@ -3,7 +3,7 @@
 A lesson follows the human's model: terms first (each work subject with a definition), then each row as an example
 of the term in context. A lesson leads with a short plain summary, and each row shows one plain line (its title,
 grounded `what` or short fact) with its quote shortened underneath as the source (issue #275). A what/why line that
-is not backed by its row's quote is dropped and counted (Q696). Heard rows show "not decided yet" and get no cards.
+is not backed by its row's quote is dropped and counted (Q696). Only taught rows are in a lesson; heard rows wait (#396).
 
 Showing a lesson records it seen (seen.jsonl, the human only, Q695): the 24 h proof clock starts there and only then
 do that row's cards come due. --preview shows the same lesson and records nothing.
@@ -115,11 +115,11 @@ def lesson_model(rows):
 
 
 def unseen_rows(topic=None):
-    """Rows whose lesson is not seen yet, in serve order: the manual stack first (newest request first, then row
-    order), then auto rows near a manual topic, then the rest, oldest first."""
+    """Taught rows (fl.is_taught, issue #396) whose lesson is not seen yet, in serve order: the manual stack first
+    (newest request first, then row order), then auto rows near a manual topic, then the rest, oldest first."""
     seen = fl.seen_lids()
     every = fl.items()
-    rows = [r for r in every if r["lid"] not in seen and (topic is None or fl.on_topic(r, topic))]
+    rows = [r for r in fl.taught_rows(every) if r["lid"] not in seen and (topic is None or fl.on_topic(r, topic))]
     sk = fl.serve_order(every)
     return sorted(rows, key=lambda r: sk(r) + (r.get("at") or "", fl._idnum(r["lid"])))
 
@@ -269,7 +269,7 @@ def parse_since(text, now=None):
 
 
 def digest(since=None, preview=False, out=None, now=None, max_rows=50):
-    """Lessons for the rows newer than the last digest (or --since, else 7 days), grouped by topic; records them seen
+    """Lessons for the taught rows newer than the last digest (or --since, else 7 days), grouped by topic; records them seen
     and moves the digest cursor (the latest digest-cursor row in seen.jsonl)."""
     out = out or sys.stdout
     if not preview:
@@ -281,7 +281,7 @@ def digest(since=None, preview=False, out=None, now=None, max_rows=50):
         cur = fl.digest_cursor()
         start = fl._parse_ts(cur) if cur else now - DIGEST_DEFAULT
     seen = fl.seen_lids()
-    rows = [r for r in fl.items() if r["lid"] not in seen and (fl._parse_ts(r.get("at")) or now) > start]
+    rows = [r for r in fl.taught_rows() if r["lid"] not in seen and (fl._parse_ts(r.get("at")) or now) > start]
     rows = sorted(rows, key=lambda r: (r.get("at") or "", fl._idnum(r["lid"])))[:max_rows]
     if not rows:
         out.write("nothing new since %s\n" % fl._iso(start))

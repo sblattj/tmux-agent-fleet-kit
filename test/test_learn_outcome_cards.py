@@ -94,7 +94,7 @@ class Tmp(unittest.TestCase):
         lids = {}
         for i, (item, kind, source, quote, title) in enumerate(rows):
             r = fl.add_item(kind=kind, origin="fleet", quote=quote, source=dict(source), title=title,
-                            now=T0 + datetime.timedelta(minutes=i), keep=True)
+                            now=T0 + datetime.timedelta(minutes=i), keep=True, teach="yes")
             lids.setdefault(item, []).append(r["lid"])
         return lids
 
@@ -333,7 +333,7 @@ class TestStableThroughRebuild(Tmp):
         new = fl.add_item(kind="done", origin="fleet", quote="Each retry is logged with its delay in ms (acme/widget#10).",
                           source={"type": "goal", "ref": "widget-retry-lane.goal.json:done[1]",
                                   "lane": "widget-retry-lane"},
-                          now=T0 + datetime.timedelta(hours=26), keep=True)
+                          now=T0 + datetime.timedelta(hours=26), keep=True, teach="yes")
         fl.make_cards(now=T0 + datetime.timedelta(hours=26))
         a2 = self.card_of(lids["A"])
         self.assertEqual(a2["cid"], cid)
@@ -366,6 +366,9 @@ class TestStableThroughRebuild(Tmp):
                                 "type": "pr-merged", "ref": "acme/widget#9", "source": "github",
                                 "quote": "acme/widget#9 merged: jittered retries for the upload client."}) + "\n")
         fl.sync(now=T0 + datetime.timedelta(hours=1))
+        pr = [r["lid"] for r in fl.items() if r["source"].get("itemRef") == "acme/widget#9"][0]
+        fl.curate(pr, teach="explain", now=T0 + datetime.timedelta(hours=1))  # a feed event is history until picked
+        fl.make_cards(now=T0 + datetime.timedelta(hours=1))
         c = self.card_of([lane])
         self.assertEqual((c["cid"], len(c["lids"])), (cid, 2), c)
         for _ in range(2):

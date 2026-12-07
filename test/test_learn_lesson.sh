@@ -30,8 +30,8 @@ case $tmp in "${TMPDIR:-/tmp}"*|/tmp/*|/private/*|/var/*) ;; *) echo "FAIL refus
 seed() {
   local s=$1; mkdir -p "$s"
   cat > "$s/decisions-log.jsonl" <<'EOF'
-{"id":"Q1","at":"2026-01-08T09:00:00Z","asker":"lane-a","verbatim":"a: cap upload retries at 3, jittered","relayedTo":["lane-a"]}
-{"id":"Q2","at":"2026-01-08T09:05:00Z","asker":"lane-a","verbatim":"b: retries log one line each","relayedTo":["lane-a"]}
+{"id":"Q1","at":"2026-01-08T09:00:00Z","asker":"lane-a","verbatim":"cap upload retries at 3, jittered","relayedTo":["lane-a"]}
+{"id":"Q2","at":"2026-01-08T09:05:00Z","asker":"lane-a","verbatim":"retries log one line each","relayedTo":["lane-a"]}
 {"id":null,"at":"2026-01-08T09:10:00Z","asker":"SPEAKER_01","verbatim":"we move the retry work to next sprint","relayedTo":["ROUTE"],"kind":"decided-on-call","confirmed":false,"from":"WATCH"}
 EOF
   cat > "$s/decisions.jsonl" <<'EOF'
@@ -39,7 +39,7 @@ EOF
 {"id":"Q2","at":"2026-01-08T08:01:00Z","from":"lane-a","question":"acme/widget#7: how do retries log?","options":["a","b"],"status":"answered","answer":"b"}
 EOF
   st "$s" sync >/dev/null 2>&1
-  st "$s" add --kind decision --origin fleet --source manual:docs --topic docs --quote "setup needs Python 3.8" >/dev/null
+  st "$s" add --kind decision --origin fleet --source manual:docs --topic docs --quote "setup needs Python 3.8" --teach >/dev/null
 }
 
 # ================================================================ help
@@ -93,10 +93,10 @@ has "a quote-backed what line is shown" "$out" 'what: cap upload retries at 3'
 has "an unbacked why line is dropped and counted" "$out" "1 line dropped (not backed by its quote)"
 hasnt "  control: the unbacked why text never appears" "$out" "a fourth try never worked"
 out=$(st "$S" lessons --json 2>&1)
-heard_topic=$(printf '%s' "$out" | python3 -I -c 'import json,sys; print([d["topic"] for d in json.load(sys.stdin) if d["heard"]][0])')
-out=$(st "$S" lesson --topic "$heard_topic" --preview 2>&1)
-has "a heard call line shows as not decided yet" "$out" "heard, not decided yet"
-has "  and still quotes the call verbatim" "$out" '"we move the retry work to next sprint"'
+hasnt "a heard call line is in no lesson (#396)" "$out" '"heard": 1'
+out=$(st "$S" waiting 2>&1)
+has "  it waits in its own list, quoted verbatim" "$out" 'we move the retry work to next sprint'
+has "  and the list says it is not taught" "$out" "1 heard row(s) waiting for a confirm"
 
 # ================================================================ only the human takes lessons and quizzes
 S=$tmp/s3; seed "$S"

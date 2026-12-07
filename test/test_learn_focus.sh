@@ -47,11 +47,11 @@ has "-h lists add --priority" "$out" "[--priority N]"
 # ================================================================ filters: --tag, --lid, --cid, with --topic
 # L1 demo+prep, L2 demo+other, L3 widget+prep, L4 widget (no tag), L5..L8 more due cards on topic bulk
 S1=$tmp/s1; new_state "$S1"
-at "$S1" 2026-01-01T00:00:01Z add --kind decision --origin fleet --source manual:a1 --topic demo --tag prep --quote "demo fact one holds for every upload" >/dev/null
-at "$S1" 2026-01-01T00:00:02Z add --kind decision --origin fleet --source manual:a2 --topic demo --tag other --quote "demo fact two holds for every upload" >/dev/null
-at "$S1" 2026-01-01T00:00:03Z add --kind decision --origin fleet --source manual:a3 --topic widget --tag prep --tag Other2 --quote "widget fact three holds for every upload" >/dev/null
-at "$S1" 2026-01-01T00:00:04Z add --kind decision --origin fleet --source manual:a4 --topic widget --quote "widget fact four holds for every upload" >/dev/null
-for i in 5 6 7 8; do at "$S1" 2026-01-01T00:00:0${i}Z add --kind decision --origin fleet --source manual:b$i --topic bulk --quote "bulk fact $i holds for every upload" >/dev/null; done
+at "$S1" 2026-01-01T00:00:01Z add --kind decision --origin fleet --source manual:a1 --topic demo --tag prep --quote "demo fact one holds for every upload" --teach >/dev/null
+at "$S1" 2026-01-01T00:00:02Z add --kind decision --origin fleet --source manual:a2 --topic demo --tag other --quote "demo fact two holds for every upload" --teach >/dev/null
+at "$S1" 2026-01-01T00:00:03Z add --kind decision --origin fleet --source manual:a3 --topic widget --tag prep --tag Other2 --quote "widget fact three holds for every upload" --teach >/dev/null
+at "$S1" 2026-01-01T00:00:04Z add --kind decision --origin fleet --source manual:a4 --topic widget --quote "widget fact four holds for every upload" --teach >/dev/null
+for i in 5 6 7 8; do at "$S1" 2026-01-01T00:00:0${i}Z add --kind decision --origin fleet --source manual:b$i --topic bulk --quote "bulk fact $i holds for every upload" --teach >/dev/null; done
 seen_all "$S1" "$T0"
 N=2026-01-01T06:00:00Z
 eq "  control: unfocused due serves every row" "$(due_lids "$S1" "$N")" "L1 L2 L3 L4 L5 L6 L7 L8"
@@ -107,12 +107,12 @@ expect "export --topic widget --tag prep: AND, L3 only" bash -c 'grep -q "^## L3
 
 # ================================================================ --include-not-due (teach-first still holds)
 S2=$tmp/s2; new_state "$S2"
-at "$S2" "$T0" add --kind decision --origin fleet --source manual:n1 --topic demo --tag prep --quote "demo early fact one holds for every upload" >/dev/null
-at "$S2" "$T0" add --kind decision --origin fleet --source manual:n2 --topic demo --quote "demo early fact two holds for every upload" >/dev/null
+at "$S2" "$T0" add --kind decision --origin fleet --source manual:n1 --topic demo --tag prep --quote "demo early fact one holds for every upload" --teach >/dev/null
+at "$S2" "$T0" add --kind decision --origin fleet --source manual:n2 --topic demo --quote "demo early fact two holds for every upload" --teach >/dev/null
 seen_all "$S2" "$T0"
 r1=$(cid_of "$S2" L1 recall); s1=$(cid_of "$S2" L1 source)
 at "$S2" "$T0" review "$r1" --answer "fact one" --rating good >/dev/null
-at "$S2" "$T0" add --kind decision --origin fleet --source manual:n3 --topic demo --tag prep --quote "demo unseen fact three holds for every upload" >/dev/null
+at "$S2" "$T0" add --kind decision --origin fleet --source manual:n3 --topic demo --tag prep --quote "demo unseen fact three holds for every upload" --teach >/dev/null
 N2=2026-01-01T06:00:00Z
 eq "  control: without --include-not-due the reviewed (not due) card is absent" "$(due_cids "$S2" "$N2" --tag prep)" "$s1"
 eq "due --tag prep --include-not-due adds the not-due card" "$(due_cids "$S2" "$N2" --tag prep --include-not-due)" "$s1 $r1"
@@ -132,8 +132,8 @@ has "  control: quiz --cid on the not-due card without the flag has nothing due"
 
 # ================================================================ priority: bump and add --priority
 S3=$tmp/s3; new_state "$S3"
-at "$S3" 2026-01-01T00:00:00Z add --kind decision --origin fleet --source manual:p1 --topic demo --quote "demo older fact one holds for every upload" >/dev/null
-at "$S3" 2026-01-01T01:00:00Z add --kind decision --origin fleet --source manual:p2 --topic demo --quote "demo newer fact two holds for every upload" >/dev/null
+at "$S3" 2026-01-01T00:00:00Z add --kind decision --origin fleet --source manual:p1 --topic demo --quote "demo older fact one holds for every upload" --teach >/dev/null
+at "$S3" 2026-01-01T01:00:00Z add --kind decision --origin fleet --source manual:p2 --topic demo --quote "demo newer fact two holds for every upload" --teach >/dev/null
 seen_all "$S3" 2026-01-01T02:00:00Z
 N3=2026-01-01T03:00:00Z
 eq "  control: without a bump the older row serves first" "$(due_lids "$S3" "$N3")" "L1 L2"
@@ -164,7 +164,7 @@ expect "show --json carries the bump in history" bash -c 'FLEET_STATE=$2 "$1" sh
 out=$(at "$S3" "$N3" show L1 2>&1)
 hasnt "  control: an unbumped row shows no bump" "$out" " bump "
 # add --priority, and bump without --until
-at "$S3" 2026-01-01T02:30:00Z add --kind decision --origin fleet --source manual:p3 --topic demo --priority 3 --quote "demo newest fact three holds for every upload" >/dev/null
+at "$S3" 2026-01-01T02:30:00Z add --kind decision --origin fleet --source manual:p3 --topic demo --priority 3 --quote "demo newest fact three holds for every upload" --teach >/dev/null
 seen_all "$S3" 2026-01-01T02:40:00Z
 expect "add --priority stores the priority on the row" bash -c 'FLEET_STATE=$2 "$1" show L3 --json | jq -e ".priority==3 and (has(\"priorityUntil\")|not)"' _ "$FL" "$S3"
 expect "  control: a plain add stores no priority field" bash -c 'FLEET_STATE=$2 "$1" show L1 --json | jq -e "has(\"priority\")|not"' _ "$FL" "$S3"

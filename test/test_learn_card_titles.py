@@ -85,6 +85,7 @@ class Tmp(unittest.TestCase):
 class TestDecisionTitles(Tmp):
     def test_a_generic_question_keeps_its_subject(self):
         fl.sync()
+        fl.curate(self.row("Q1")["lid"], teach="decide")  # a bare "accept as written" is history otherwise (#396)
         fl.make_cards()
         r = self.row("Q1")
         # main: "Accept, edit, drop or split?" alone, which says nothing about what was accepted
@@ -139,8 +140,9 @@ class TestPickedOption(Tmp):
 class TestCurateTitle(Tmp):
     def test_a_title_edit_survives_a_rebuild(self):
         fl.sync()
-        fl.make_cards()
         lid = self.row("Q1")["lid"]
+        fl.curate(lid, teach="decide")
+        fl.make_cards()
         self.cli("curate", lid, "--title", "Widget export EX-02: keep the header row on an empty sheet?")
         self.assertEqual(fl.item(lid)["title"], "Widget export EX-02: keep the header row on an empty sheet?")
         self.assertEqual(self.recall_prompt(lid), "Widget export EX-02: keep the header row on an empty sheet?")

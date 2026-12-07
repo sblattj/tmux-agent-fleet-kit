@@ -75,13 +75,14 @@ refused with `Refused`. `export(to=DIR)` is the one exception: the human may exp
 | `kind` | `decision`, `change`, `closed`, `doc`, `done` (a lane's goal-file `done[]` line; the old kind `lesson` is refused, Q694) |
 | `origin` | `fleet` or `outside`; required, never inferred |
 | `status` | `confirmed`, `heard`, `superseded`, `dropped`. `heard` = unconfirmed (a `decided-on-call` row); it becomes `confirmed` only through `confirm()` with a source other than its own, or a sync where a desk answer quotes it |
-| `source` | object, `type` and `ref` required. Types in use: `decisions-log`, `watch`, `goal`, `route-done`, `decide-learn-this`, `manual`. Rows from `decisions-log`, `goal` and `route-done` with no `title` pass `teachable()`: fleet plumbing (lane lifecycle, desk or kit setup, routing, launch or park, tooling) and answerless lines (bare option letters, step names) are skipped by sync and `add`, and their cards retire. `learn: teach` / `learn: skip` in the line, or `"learn"` in the lane's goal file, overrides |
+| `source` | object, `type` and `ref` required. Types in use: `decisions-log`, `watch`, `goal`, `route-done`, `decide-learn-this`, `manual`. Rows from `decisions-log`, `goal` and `route-done` with no `title` pass `recordable()` in `add`: fleet plumbing (lane lifecycle, desk or kit setup, routing, launch or park, tooling) and answerless lines (bare option letters, step names) are not added. Whether a ledger row is taught is `teachable()` (below). `learn: teach` / `learn: skip` in the line, or `"learn"` in the lane's goal file, overrides |
 | `quote` | required, non-empty, verbatim from the source. Every grade is computed against it |
 | `topic` | grouping key (same PR, call or lane share one); defaults to the first tag, else the source ref |
 | `supersedes` | lid of the row this one replaces (a newer answer to the same call), or null |
 | `by` | who wrote it: `sync`, `manual`, `decide`, `watch`, `route` |
 | `confirmedBy` | `{source, quote}` when a heard row was confirmed |
-| `stack` | `auto` (sync, sources, rebuild, a plain `add`) or `manual` (a card the human asked for: `add --manual`, `stack --manual`). Missing = `auto`. Manual rows are always teachable |
+| `stack` | `auto` (sync, sources, rebuild, a plain `add`) or `manual` (a card the human asked for: `add --manual`, `stack --manual`). Missing = `auto`. Confirmed manual rows are always taught |
+| `teach` | the pick (#396): `decide`, `own`, `pay`, `explain` or `yes` = taught, `no` = history, `lane` = the lane's goal file says `"learn": "teach"` (set by sync). Missing = the rule decides. Set by `add --teach` (kept in adds.jsonl) and `curate --teach` (edits.jsonl) |
 | `stackAt` | manual rows only: when the human asked for it (the request time that orders the manual stack) |
 | `priority` | integer serve priority inside the row's stack (`add --priority N`, `bump`). Missing = 0; stored only when non-zero |
 | `priorityUntil` | optional ISO-8601 UTC time; at or after it the row serves as priority 0 again |
@@ -132,7 +133,7 @@ when an autoPrompt command wrote the question, `genPrompt`.
 learning step), `stability`, `difficulty`. Each scheduler leaves the other's keys untouched.
 
 Outcome cards (#303): one card of format `outcome` per finished work item, made by `make_cards` whatever
-`cardFormats` says. Confirmed, teachable auto rows join into items: a worker lane (route-done, goal and decisions-log
+`cardFormats` says. Taught auto rows join into items: a worker lane (route-done, goal and decisions-log
 rows; a desk or the human is never an item; a route-done ref `lane@time` keys by the lane), a PR or issue
 (`owner/repo#N` watch itemRef), a release (`owner/repo@vX.Y.Z`), a doc path, else the row alone. A row naming a full
 `owner/repo#N` joins that item, a release naming `#N` joins its repo's `#N`, and a version exactly one lane names
@@ -236,12 +237,21 @@ add_item(*, kind, origin, quote, source, title="", what="", why="", status="conf
 confirm(lid, *, source, quote, by="manual") -> dict   # heard -> confirmed; kept by rebuild (adds.jsonl or edits.jsonl)
 supersede(lid, *, quote, source, by="sync") -> dict   # new row, old one status superseded
 drop(lid, *, reason) -> dict     # every drop writes a drops.jsonl tombstone, so a rebuild does not bring the row back
+teachable(row) -> ("teach"|"skip", reason)   # #396, derived, never stored: heard = skip; then the manual stack, the
+#                       `teach` pick, decide-learn-this and learn: teach|skip in the line; then fleet plumbing and
+#                       answerless lines = skip; then fleet_learn_taught.verdict(), whose default is skip
+is_taught(row) -> bool          # confirmed and teachable; taught_rows(rows=None) -> the rows lessons, cards, digest and
+#                       the counts use. learn.json {"teach": {"subjects": [...]}} adds subjects
+waiting() -> list               # live heard rows, outside lessons, cards and counts until confirm()
+sort_rows(apply=False) -> {applied, taught, history, waiting, reasons, leave: [lid], join: [lid]}
+#                       apply (LEARN or the human) runs make_cards(); no row is dropped, a retired card keeps its
+#                       schedule and is un-retired when its row is taught again
 set_stack(lids, stack, now=None) -> list   # auto|manual, a new row version per changed lid + a manual.jsonl record;
                                 # LEARN or the human. add_item(..., stack="manual") makes a manual row directly
 stack_of(row) -> "auto"|"manual"
 serve_order(rows=None, now=None) -> key fn  # the two-stack sort key lessons and due() use; priority first in a stack
 bump(lid, priority, until=None, now=None) -> dict   # LEARN or the human; a new row version with priority/priorityUntil;
-#                       kept by rebuild (edits.jsonl), like curate(lid, what=None, why=None, part_of=None, title=None)
+#                       kept by rebuild (edits.jsonl), like curate(lid, what=None, why=None, part_of=None, title=None, teach=None)
 #                       (title: the card prompt, whitespace-folded, never empty; the quote, skey and lid stay, #253)
 # decision_title(question, lane=None) -> str   a decisions-log row's title from the call's first paragraph (#253):
 #                       a generic "?" sentence led by its subject sentence, a "label:" kept, else the subject asked
@@ -288,18 +298,19 @@ export(to=None, topic=None, tags=None, lids=None, cids=None) -> list[str]
 ```json
 {"at": "...", "dir": "$FLEET_STATE/learn",
  "byStack": {"manual": {"items": 18, "learned": 0, "due": 4}, "auto": {"items": 120, "learned": 9, "due": 3}},
- "byOrigin": {"fleet":   {"items": 15, "confirmed": 12, "heard": 3, "learned": 12, "due": 2},
-              "outside": {"items": 20, "confirmed": 20, "heard": 0, "learned": 4,  "due": 5}},
+ "byOrigin": {"fleet":   {"items": 15, "confirmed": 40, "history": 25, "heard": 3, "learned": 12, "due": 2},
+              "outside": {"items": 20, "confirmed": 90, "history": 70, "heard": 0, "learned": 4, "due": 5}},
  "topics": [{"topic": "widget", "origin": "fleet", "items": 3, "learned": 2, "pct": 67}],
  "due": [{"cid": "C88", "lid": "L42", "format": "recall", "prompt": "...", "origin": "fleet"}],
  "heard": [{"lid": "L7", "quote": "...", "source": {...}}],
  "recent": [{"cid": "C88", "at": "...", "grade": "pass"}]}
 ```
 
-Origins are never blended: no top-level total.
+Origins are never blended: no top-level total. `items`, `byStack` and `topics` count taught rows only (#396);
+`history` = confirmed rows that are not taught, `heard` = rows waiting for a confirm.
 
 ## CLI (`bin/fleet-learn`, `fleet learn` once the lander adds the dispatch line)
 
-`add` (`--manual`), `stack`, `examples`, `list`, `show`, `confirm`, `drop`, `sync`, `due`, `quiz`, `review`, `proof`, `snapshot`, `export`, and
+`add` (`--manual`, `--teach`), `waiting`, `sort` (`--apply`), `stack`, `examples`, `list`, `show`, `confirm`, `drop`, `sync`, `due`, `quiz`, `review`, `proof`, `snapshot`, `export`, and
 `serve` (dispatched to `lib/fleet_learn_serve.py` main(argv) before argparse; phase 7). `fleet-learn -h` is the
 reference. `FLEET_LEARN_NOW=<ISO UTC>` pins the clock for every verb.

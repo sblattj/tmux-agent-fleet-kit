@@ -2165,8 +2165,8 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   decisions-log rows with `decidedBy: decide:probe`, `human: false` for alone actions).
 - `fleet learn` (bin/fleet-learn -> lib/fleet_learn.py). State: `$FLEET_STATE/learn/{ledger.jsonl, cards.jsonl,
   reviews.jsonl, proof.json, cursors.json, learn.json, export/}`; every write resolves inside `learn/`.
-  Schemas and the Python API (add_item, add_learn_item, confirm, supersede, drop, items, item, sync, make_cards,
-  due, review, reviews, use_scheduler, rebuild_proof, snapshot, export): lib/fleet_learn_contract.md.
+  Schemas and the Python API (add_item, add_learn_item, confirm, supersede, drop, items, item, teachable, is_taught,
+  taught_rows, waiting, sort_rows, sync, make_cards, due, review, reviews, use_scheduler, rebuild_proof, snapshot, export): lib/fleet_learn_contract.md.
   `FLEET_LEARN_NOW=<ISO UTC>` pins the clock. Exit codes: 0 ok, 1 refused (`FAIL ...`), 2 usage.
 
 ### fleet learn grader and scheduler (lib/fleet_learn_explain.py, lib/fleet_fsrs.py)

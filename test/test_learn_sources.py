@@ -291,26 +291,28 @@ class TestRebuild(Tmp):
         fl.sync()
         self.assertEqual(len(fl.items()), n)
 
-    def test_heard_rows_teach_as_not_decided_and_get_no_cards(self):
+    def test_heard_rows_wait_in_their_own_list_with_no_lesson_and_no_cards(self):
         fl.sync()
         fl.make_cards()
         heard = {r["lid"] for r in fl.items() if r["status"] == "heard"}
         self.assertTrue(heard)
         self.assertFalse([c for c in fl._cards() if c["lid"] in heard and not c.get("retired")])
+        self.assertEqual({r["lid"] for r in fl.waiting()}, heard)
+        self.assertIn("let's cap upload retries at 3", [r["quote"] for r in fl.waiting()])
         out = []
 
         class W:
             def write(self, s):
                 out.append(s)
         les.lesson("upload retries", out=W())
-        text = "".join(out)
-        self.assertIn("heard, not decided yet", text)
-        self.assertIn('"let\'s cap upload retries at 3" [watch:whosaid:calls:', text)
+        self.assertIn("no new lessons", "".join(out))
 
     def test_links_and_results_come_back_after_a_rebuild(self):
         fl.sync()
         fl.make_cards()
         lid = [r["lid"] for r in fl.items() if r["source"].get("itemRef") == "ENG-12"][0]
+        fl.curate(lid, teach="explain")  # a tracker event is history until someone picks it (#396)
+        fl.make_cards()
         fl.mark_seen([lid])
         c = [c for c in fl.due() if c["lid"] == lid and c["format"] == "source"][0]
         fl.review(c["cid"], c["answer"])
@@ -711,6 +713,8 @@ class TestReviewGuard(Tmp):
             json.dump({"sources": [{"name": "tracker", "kind": "linear", "teams": ["ENG"]}]}, f)
         S.OVERRIDES["linear"] = linear_class(FakeHttp())
         fl.sync()
+        for r in fl.items():
+            fl.curate(r["lid"], teach="explain")  # tracker events are history until someone picks them (#396)
         fl.make_cards()
         fl.mark_seen([r["lid"] for r in fl.items()])
         cs = [c for c in fl._cards() if not c.get("retired")]

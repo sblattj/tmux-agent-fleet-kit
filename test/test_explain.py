@@ -258,7 +258,7 @@ class Submit(Base):
         try:
             fleet_learn.add_item(kind="decision", origin="fleet", quote=QUOTE,
                                  source={"type": "manual", "ref": "Q12"}, title="ACME upload retry cap",
-                                 what="Upload retries stop after 3 tries, jittered.", now=self.NOW)
+                                 what="Upload retries stop after 3 tries, jittered.", teach="explain", now=self.NOW)
             cards = [c for c in fleet_learn.make_cards(now=self.NOW) if c.get("format") == "explain"]
             self.assertEqual(len(cards), 1)
             row = X.submit(fleet_learn, cards[0], GOOD_ANSWER, cfg=X.load_config(), now=self.NOW)

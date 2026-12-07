@@ -20,7 +20,7 @@ record and the card's scheduled due time has passed.
 - **THEN** `fleet learn due` lists its cards
 
 ### Requirement: Lessons due are listed
-`fleet learn lessons [--topic T] [--json]` SHALL list teachable live rows with no seen record, by topic, and
+`fleet learn lessons [--topic T] [--json]` SHALL list taught rows with no seen record, by topic, and
 `fleet learn quiz` with nothing due SHALL say how many lessons are waiting.
 
 #### Scenario: Quiz points at waiting lessons

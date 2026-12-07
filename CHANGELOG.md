@@ -6,6 +6,11 @@
 
 - Claude lanes and desks that stopped on a usage limit go on by themselves once an account works again (#378). Before, the turn ended, the goal paused, and the first line typed into the "What do you want to do?" dialog was lost. New top-level roles.toml setting `limit_resume`: `off` (default, as before) or `on`. After the reset, or once another account is signed in, the account-dialog watcher closes the dialog with Esc (it never picks an option) and wakes one lane at a time. The wake says to check the real state first and never repeat a push, send, payment, submit or release that went out. Unsent text is never submitted. Three tries, then one `LIMIT-RESUME` line to ROUTE. Lanes launched with it on have Claude Code's own `autoContinueAtUsageLimit` turned off for that session.
 
+### Changed
+
+- LEARN teaches only what the human needs (#396): a row that changes something they decide, own, pay for or have to explain. Before, nearly every confirmed row became a lesson and cards, so feed events, lane logs and one-off approvals buried the rest. Those now stay in the ledger as history, still found by `list`, `show` and `brief`, with no lesson, no card and no place in the counts. `fleet learn curate <lid> --teach decide|own|pay|explain|no|auto` overrides the rule for a row and is kept through a rebuild, and `learn.json` `teach.subjects` adds subjects of your own. A plain `fleet learn add` can now go in as history and says so; `--teach` (optionally with the reason) or `--manual` teaches it. After upgrading, run `fleet learn sort` before the next `sync`: it is a dry run of what leaves and joins teaching, and `--apply` does it. No row is dropped; manual cards, reviews and seen lessons stay, and a card that leaves comes back with its schedule if its row is taught again.
+- Lines heard on a call wait in their own list, `fleet learn waiting`, until they are confirmed (#396). Before, they showed up in lessons as "not decided yet" and counted as lessons waiting.
+
 ## v0.71.0 (2026-12-06)
 
 ### Added

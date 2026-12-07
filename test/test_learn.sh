@@ -68,7 +68,7 @@ expect_not "control: empty source refused" fl add --kind decision --origin fleet
 [ "$(nlines "$LED")" = "$n0" ] && pass "control: refused adds wrote nothing" || fail "control: refused adds wrote nothing"
 
 # ================================================================ heard -> confirmed needs another source
-fl add --kind decision --origin fleet --status heard --source call:standup-1 --quote "we ship friday" >/dev/null
+fl add --kind decision --origin fleet --status heard --source call:standup-1 --quote "we ship friday" --teach >/dev/null
 expect "a heard row gets no cards (never taught as decided)" bash -c '! jq -e "select(.lid==\"L2\")" "$1" >/dev/null 2>&1' _ "$L/cards.jsonl"
 expect_not "control: confirm with its own heard source refused" fl confirm L2 --source call:standup-1 --quote "we ship friday"
 expect_not "control: confirm with an empty quote refused" fl confirm L2 --source decisions-log:Q40 --quote ""
@@ -146,7 +146,7 @@ expect "  control: the active lane's goal file was not read" bash -c 'FLEET_STAT
 
 # ================================================================ ACCEPTANCE: multiple-choice distractors are other rows' text
 for q in "PR 7 adds jittered backoff" "PR 7 keeps the old port" "PR 7 needs two approvals"; do
-  jqs "$S2" add --kind change --origin outside --source manual:notes --topic acme/widget#7 --quote "$q" >/dev/null; done
+  jqs "$S2" add --kind change --origin outside --source manual:notes --topic acme/widget#7 --quote "$q" --teach >/dev/null; done
 expect "ACCEPT phase3: every choice distractor is another ledger row's quote" python3 -I - "$S2/learn" <<'PY'
 import json, sys, os
 d = sys.argv[1]
@@ -165,14 +165,14 @@ for c in choice:
     assert all(tops[o].lower() == me["topic"].lower() for o in ds), ("distractor off topic", c["cid"], ds)
 PY
 S5=$tmp/s5
-for q in "one fact here" "two facts here" "three facts here"; do jqs "$S5" add --kind decision --origin fleet --source manual:x --quote "$q" >/dev/null; done
+for q in "one fact here" "two facts here" "three facts here"; do jqs "$S5" add --kind decision --origin fleet --source manual:x --quote "$q" --teach >/dev/null; done
 expect "  control: with only 2 other rows there is no choice card (never an invented distractor)" bash -c '! grep -q "\"format\": \"choice\"" "$1"' _ "$S5/learn/cards.jsonl"
-jqs "$S5" add --kind decision --origin fleet --source manual:x --quote "four facts here" >/dev/null
+jqs "$S5" add --kind decision --origin fleet --source manual:x --quote "four facts here" --teach >/dev/null
 expect "  control: a 4th row makes choice cards" grep -q '"format": "choice"' "$S5/learn/cards.jsonl"
 
 # ================================================================ ACCEPTANCE: source check is a verbatim substring
 S3=$tmp/s3
-jqs "$S3" add --kind decision --origin fleet --source decisions-log:Q7 --quote "a: cap retries at 3, jittered 1 s to 8 s" --title "Retry cap" >/dev/null
+jqs "$S3" add --kind decision --origin fleet --source decisions-log:Q7 --quote "a: cap retries at 3, jittered 1 s to 8 s" --title "Retry cap" --teach >/dev/null
 src=$(jq -r 'select(.format=="source")|.cid' "$S3/learn/cards.jsonl")
 rec=$(jq -r 'select(.format=="recall")|.cid' "$S3/learn/cards.jsonl")
 out=$(jqs "$S3" review "$src" --answer "cap retries at three" 2>&1)
@@ -186,7 +186,7 @@ expect_not "control: recall needs a rating" jqs "$S3" review "$rec" --answer "ca
 # ================================================================ ACCEPTANCE: 24 h spacing with an injected clock
 S4=$tmp/s4
 export FLEET_LEARN_NOW=2026-03-01T09:00:00Z
-jqs "$S4" add --kind decision --origin fleet --source decisions-log:Q8 --quote "uploads stop after 3 tries" --title "Upload retries" >/dev/null
+jqs "$S4" add --kind decision --origin fleet --source decisions-log:Q8 --quote "uploads stop after 3 tries" --title "Upload retries" --teach >/dev/null
 src=$(jq -r 'select(.format=="source")|.cid' "$S4/learn/cards.jsonl")
 rec=$(jq -r 'select(.format=="recall")|.cid' "$S4/learn/cards.jsonl")
 jqs "$S4" review "$rec" --answer "3 tries" --rating good >/dev/null
@@ -199,7 +199,7 @@ FLEET_LEARN_NOW=2026-03-03T10:00:00Z jqs "$S4" review "$src" --answer "nope, not
 expect "a lapse after the last pass unmarks learned" jq -e '.L1.learned==false and .L1.lapsedAt=="2026-03-03T10:00:00Z"' "$S4/learn/proof.json"
 # control: two passes 25 h apart but only checkable ones: not learned (needs a generative pass too)
 S6=$tmp/s6
-FLEET_LEARN_NOW=2026-03-01T09:00:00Z jqs "$S6" add --kind decision --origin fleet --source manual:x --quote "only checkable passes here" >/dev/null
+FLEET_LEARN_NOW=2026-03-01T09:00:00Z jqs "$S6" add --kind decision --origin fleet --source manual:x --quote "only checkable passes here" --teach >/dev/null
 s6=$(jq -r 'select(.format=="source")|.cid' "$S6/learn/cards.jsonl")
 FLEET_LEARN_NOW=2026-03-01T09:00:00Z jqs "$S6" review "$s6" --answer "only checkable passes" >/dev/null
 FLEET_LEARN_NOW=2026-03-02T10:00:00Z jqs "$S6" review "$s6" --answer "checkable passes here" >/dev/null
@@ -242,7 +242,7 @@ hasnt "#105 a matching proof prints no count" "$out" "differ:"
 
 # ================================================================ quiz TUI (stdin-driven)
 S7=$tmp/s7
-for q in "alpha fact one" "beta fact two" "gamma fact three" "delta fact four"; do jqs "$S7" add --kind decision --origin fleet --source manual:x --quote "$q" >/dev/null; done
+for q in "alpha fact one" "beta fact two" "gamma fact three" "delta fact four"; do jqs "$S7" add --kind decision --origin fleet --source manual:x --quote "$q" --teach >/dev/null; done
 seen_all "$S7"
 c1=$(jq -r 'select(.lid=="L1" and .format=="recall")|.cid' "$S7/learn/cards.jsonl")
 out=$(printf '\ng\nq\n' | FLEET_STATE=$S7 "$FL" quiz 2>&1); rc=$?
@@ -307,7 +307,7 @@ import fleet_learn as fl
 fl.use_scheduler(fl.fixed_schedule)
 t0 = datetime.datetime(2026, 4, 1, 9, tzinfo=datetime.timezone.utc)
 r = fl.add_item(kind="decision", origin="fleet", quote="cap at 3", what="retries stop at three", why="a 4th never worked",
-                source={"type": "manual", "ref": "x"}, now=t0)
+                source={"type": "manual", "ref": "x"}, now=t0, teach="yes")
 fl.mark_seen([r["lid"]], now=t0)
 assert [c for c in fl.make_cards(now=t0) if c["format"] in ("explain", "apply")] == [], "phase 3 default made explain"
 new = {c["format"]: c for c in fl.make_cards(now=t0, formats=["explain", "apply"])}
@@ -329,7 +329,7 @@ SL=$tmp/stublib; mkdir -p "$SL/lib" "$SL/bin"; cp "$ROOT/lib/"*.py "$SL/lib/"; c
 rm -f "$SL/lib/fleet_learn_explain.py" "$SL/lib/fleet_fsrs.py"
 S11=$tmp/s11; pin_fixed "$S11"
 python3 -I -c 'import sys, os; sys.path.insert(0, sys.argv[1]); os.environ["FLEET_STATE"]=sys.argv[2]; import fleet_learn as f
-f.add_item(kind="decision", origin="fleet", quote="cap at 3", what="retries stop at three", source={"type": "manual", "ref": "x"})
+f.add_item(kind="decision", origin="fleet", quote="cap at 3", what="retries stop at three", source={"type": "manual", "ref": "x"}, teach="yes")
 f.make_cards(formats=["explain"]); f.mark_seen(["L1"])' "$SL/lib" "$S11"
 out=$(printf 'q\n' | FLEET_STATE=$S11 "$SL/bin/fleet-learn" quiz 2>&1)
 has "  control: without lib/fleet_learn_explain.py the quiz skips explain cards" "$out" "skipped: explain cards need"
@@ -380,7 +380,7 @@ sys.path.insert(0, sys.argv[1])
 import fleet_learn as fl
 t = datetime.datetime(2026, 5, 1, 9, tzinfo=datetime.timezone.utc)
 for i in range(6):
-    fl.add_item(kind="decision", origin="fleet", quote="row number %d here" % i, source={"type": "manual", "ref": "x"}, now=t)
+    fl.add_item(kind="decision", origin="fleet", quote="row number %d here" % i, source={"type": "manual", "ref": "x"}, now=t, teach="yes")
 fl.make_cards(now=t)
 fl.mark_seen([r["lid"] for r in fl.items()], now=t)
 ids = [c["cid"] for c in fl.due(now=t + datetime.timedelta(hours=25))]  # past the 24 h first due (#275)
@@ -393,7 +393,7 @@ PY
 rm -f "$SL/lib/fleet_fsrs.py"
 S12=$tmp/s12
 python3 -I -c 'import sys, os; sys.path.insert(0, sys.argv[1]); os.environ["FLEET_STATE"]=sys.argv[2]; import fleet_learn as f
-f.add_item(kind="decision", origin="fleet", quote="default sched row", source={"type": "manual", "ref": "x"}); f.make_cards()' "$SL/lib" "$S12"
+f.add_item(kind="decision", origin="fleet", quote="default sched row", source={"type": "manual", "ref": "x"}, teach="yes"); f.make_cards()' "$SL/lib" "$S12"
 c=$(jq -r 'select(.format=="recall")|.cid' "$S12/learn/cards.jsonl")
 out=$(FLEET_STATE=$S12 "$SL/bin/fleet-learn" review "$c" --answer "default sched row" --rating good 2>&1); rc=$?
 rc_is "default scheduler is fsrs: with no lib/fleet_fsrs.py a review fails loudly (exit 1)" $rc 1
@@ -464,7 +464,7 @@ has "#24 a second sync adds nothing" "$out" "added 0, superseded 0, confirmed 0,
 
 # ---- title verbatim
 S21=$tmp/s21
-jqs "$S21" add --kind change --origin fleet --source route-done:widget-retry-lane --quote "acme/widget#9 adds jittered retries to the upload client" --title "Which PR adds X?" >/dev/null
+jqs "$S21" add --kind change --origin fleet --source route-done:widget-retry-lane --quote "acme/widget#9 adds jittered retries to the upload client" --title "Which PR adds X?" --teach >/dev/null
 expect "#23 a card with --title uses it verbatim as the prompt" jq -se 'map(select(.format!="outcome")) | length>=2 and all(.prompt=="Which PR adds X?")' "$S21/learn/cards.jsonl"
 
 # ---- overrides: learn: teach / learn: skip
@@ -510,9 +510,9 @@ expect "#24 that row's topic is PROJ-7" bash -c 'FLEET_STATE=$2 "$1" list --json
 # ---- same-topic distractors and quiz --topic
 S24=$tmp/s24
 for q in "PROJ-1 retries cap at 3" "PROJ-1 backoff is jittered" "PROJ-1 fails loudly after the cap" "PROJ-1 logs each retry"; do
-  jqs "$S24" add --kind decision --origin fleet --source manual:a --topic PROJ-1 --quote "$q" >/dev/null; done
+  jqs "$S24" add --kind decision --origin fleet --source manual:a --topic PROJ-1 --quote "$q" --teach >/dev/null; done
 for q in "PROJ-2 moves the login page" "PROJ-2 drops the old theme" "PROJ-2 ships behind a flag"; do
-  jqs "$S24" add --kind decision --origin fleet --source manual:b --topic PROJ-2 --quote "$q" >/dev/null; done
+  jqs "$S24" add --kind decision --origin fleet --source manual:b --topic PROJ-2 --quote "$q" --teach >/dev/null; done
 expect "#24 choice distractors come from the same topic only" python3 -I - "$S24/learn" <<'PY'
 import json, os, sys
 d = sys.argv[1]

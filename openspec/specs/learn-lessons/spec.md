@@ -48,12 +48,31 @@ and those words are a normalized substring of the row's quote.
 - **WHEN** a row's `what` is `cap at 3` and its quote is `a: cap at 3, jittered`
 - **THEN** the lesson shows `what: cap at 3` with the row's source
 
-### Requirement: Heard rows show as not decided yet
-A row with status `heard` SHALL appear in a lesson marked `not decided yet`, never as a decision.
+### Requirement: Heard rows wait in their own list
+A row with status `heard` SHALL be in no lesson, card or lesson count until it is confirmed. `fleet learn waiting` SHALL
+list every live heard row.
 
-#### Scenario: Heard row in a lesson
-- **WHEN** a heard row is in a lesson
-- **THEN** its line contains `not decided yet` and it gets no quiz card
+#### Scenario: Heard row is not taught
+- **WHEN** a call line is heard and not confirmed
+- **THEN** `fleet learn waiting` lists it, no lesson shows it and it gets no quiz card
+
+### Requirement: Only rows the human needs are taught
+Lessons, cards, the digest and the counts SHALL use only taught rows: confirmed rows that change something the human
+decides, owns, pays for or has to explain. Any other confirmed row SHALL stay in the ledger as history. The answer
+SHALL be derived from the row, so a rebuild and a sync give the same one, and a pick made with `add --teach` or
+`curate --teach` SHALL win over the rule and survive a rebuild.
+
+#### Scenario: Feed event stays history
+- **WHEN** WATCH brings a merged pull request nobody picked
+- **THEN** `fleet learn list` shows the row, and it has no lesson and no card
+
+#### Scenario: Existing rows are sorted
+- **WHEN** `fleet learn sort` runs without `--apply`
+- **THEN** it lists which rows would leave or join teaching and changes nothing
+
+#### Scenario: A card that leaves keeps its results
+- **WHEN** `fleet learn sort --apply` takes a reviewed row out of teaching and `curate --teach own` brings it back
+- **THEN** the same card id is live again with its schedule and reviews
 
 ### Requirement: Lesson records the rows as seen
 `fleet learn lesson` SHALL append one seen record per shown row to `learn/seen.jsonl` with the time and the row's

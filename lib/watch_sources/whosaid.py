@@ -18,7 +18,7 @@ Config: {"name": "calls", "kind": "whosaid", "workspace": "~/meetings", "meeting
 - Only real decisions become events (lib/fleet_call_lines.py): a line that is bare agreement or filler after its
   cue ("So let's do this.") or that is personal, health or family talk is skipped, counted in health()
   skippedWhy by label; its text goes nowhere.
-- Call decisions are heard, not confirmed: LEARN shows them as "not decided yet" until a desk answer quotes them.
+- Call decisions are heard, not confirmed: they wait in `fleet learn waiting` until a desk answer quotes them.
 """
 import datetime
 import json
