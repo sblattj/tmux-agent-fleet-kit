@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import time
@@ -3915,8 +3916,9 @@ def try_reexec(pending):
 class _Lines:
     """Unbuffered line reader on fd 0: the bytes not yet handled are always in .buf, so a re-exec loses nothing."""
 
-    def __init__(self, carry=b""):
-        self.buf = carry
+    def __init__(self, carry=b"", every=0, idle=None):
+        self.buf, self.every, self.idle = carry, every, idle
+        self.at = time.monotonic() + every
 
     def readline(self):
         while True:
@@ -3924,6 +3926,9 @@ class _Lines:
             if i >= 0:
                 line, self.buf = self.buf[:i], self.buf[i + 1:]
                 return line
+            while self.every > 0 and not select.select([0], [], [], max(0, self.at - time.monotonic()))[0]:
+                self.idle()
+                self.at = time.monotonic() + self.every
             chunk = os.read(0, 65536)
             if not chunk:
                 line, self.buf = self.buf, b""
@@ -4019,12 +4024,21 @@ def stale_servers():
     return out
 
 
+def _keep_watcher():
+    """serve() had no message for a while: see that the account-dialog watcher still runs. Never waits, never raises."""
+    try:
+        import fleet_watcher_check
+        fleet_watcher_check.check(state_dir(), load_roster(), _env_float("FLEET_WATCHER_CHECK", 60))
+    except Exception as e:
+        log("watcher check failed: %s" % e)
+
+
 def serve():
     global LOADED_HASH
     LOADED_HASH = code_hash()
     carry = base64.b64decode(os.environ.pop("FLEET_MESH_CARRY", "") or b"")
     write_mesh_record()
-    rd = _Lines(carry)
+    rd = _Lines(carry, _env_float("FLEET_WATCHER_CHECK", 60), _keep_watcher)
     stuck = None
     while True:
         raw = rd.readline()

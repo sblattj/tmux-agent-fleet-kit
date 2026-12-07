@@ -45,6 +45,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -709,7 +710,8 @@ def main(argv):
     r = sp.add_parser("run")
     r.add_argument("--once", action="store_true")
     r.add_argument("--poll", type=float)
-    sp.add_parser("ensure")
+    e = sp.add_parser("ensure")
+    e.add_argument("--max", type=int, default=0, help="end after this many seconds (the mesh servers' check)")
     sp.add_parser("status")
     a = sp.add_parser("answer")
     a.add_argument("name")
@@ -724,6 +726,7 @@ def main(argv):
     if o.cmd == "run":
         return run(o.once, o.poll)
     if o.cmd == "ensure":
+        signal.alarm(o.max)
         print(ensure())
         return 0
     if o.cmd == "status":
