@@ -627,12 +627,12 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   kh=$(jq -r '.kiroHome // empty' <<< "$acpcfg")  # issue #294: lifecycle reads this lane's sessions from its own home
   [ -z "$kh" ] || roster_merge "$name" "$(jq -nc --arg h "$kh" '{kiroHome:$h}')"
   if [ -n "$kh" ] && [ "$mode" = goal ] && [ "$resume" = 0 ] && [ "$noproof" = 0 ]; then # the goal workflow's run_start, where kiro_probe looks
-    if poll 'kiro_probe goal "$kh" "$sid" "$offset"' "$PROOF_T"; then kgoal=armed
+    if poll 'kiro_probe goal "$kh" "$sid"' "$PROOF_T"; then kgoal=armed
     else die "kiro goal for $name not started: no goal workflow run_start in $kh/sessions/*/$sid/messages.jsonl after ${PROOF_T}s; see $adir/$name.host.log"; fi
   fi
   if [ "$cli" = agy ] && [ "$mode" = goal ] && [ "$resume" = 0 ] && [ "$noproof" = 0 ]; then # issue #320: agy over ACP expands
     # a /goal prompt like a typed one (live 1.5.22: the slash marker in brain/<sid>), so the tmux path's agy_probe proves it
-    if poll 'agy_probe goal "$AGY_HOME" "$sid" "$offset"' "$PROOF_T"; then kgoal=armed
+    if poll 'agy_probe goal "$AGY_HOME" "$sid"' "$PROOF_T"; then kgoal=armed
     else die "agy goal for $name not started: no /goal slash-command turn in $AGY_HOME/antigravity-cli/brain/$sid after ${PROOF_T}s; see $adir/$name.host.log"; fi
   fi
   flog "$name launched cli=$cli mode=$mode transport=acp host=$hpid session=$sid"
@@ -1889,7 +1889,7 @@ proof_kiro() { # name pane pane_pid mode resume-sid
     esac
   fi
   if [ "$mode" = goal ]; then
-    poll 'kiro_probe goal "$kh" "$sid"' "$PROOF_T" \
+    poll 'kiro_probe goal "$kh" "$sid" "$offset"' "$PROOF_T" \
       || die "kiro goal for $name not started: no goal workflow run_start in $kh/sessions/*/$sid/messages.jsonl after ${PROOF_T}s; look at pane $pane"
   fi
 }
@@ -1985,7 +1985,7 @@ proof_agy() { # name pane mode resume-sid log
     *) die "agy conversation $sid for $name has no user turn answered by the model after ${PROOF_T}s; look at pane $pane" ;;
   esac
   if [ "$mode" = goal ]; then
-    poll 'agy_probe goal "$AGY_HOME" "$sid"' "$PROOF_T" \
+    poll 'agy_probe goal "$AGY_HOME" "$sid" "$offset"' "$PROOF_T" \
       || die "agy goal for $name not started: no /goal slash-command turn in $AGY_HOME/antigravity-cli/brain/$sid after ${PROOF_T}s; look at pane $pane"
   fi
 }
