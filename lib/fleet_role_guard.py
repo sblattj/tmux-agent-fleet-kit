@@ -15,6 +15,9 @@ enforces the rest. It only ever answers "deny" or stays silent: a hook "ask" tur
   fleet_role_guard.py check <settings.json>...
                                             list the deny/ask rules in Claude settings files that turn the
                                             dangerous-rm waiver off; exit 1 when there is one
+  fleet_role_guard.py waiver <dir>          the same for every settings scope a Claude session started in <dir>
+                                            loads: user ($FLEET_CLAUDE_HOME, $CLAUDE_CONFIG_DIR or ~/.claude), managed,
+                                            and .claude/settings{,.local}.json in <dir> and its git root (#370)
 
 Guard file (roles/<role>.guard.json): {"deny": ["Edit", "Bash(fleet launch:*)", ...]} in Claude's rule syntax.
 A bare name denies that tool. Bash(<prefix>:*) denies a command whose any simple command starts with <prefix>
@@ -311,6 +314,35 @@ def check(paths):
     return 1 if bad else 0
 
 
+MANAGED = ("/Library/Application Support/ClaudeCode/managed-settings.json", "/etc/claude-code/managed-settings.json")
+
+
+def git_root(d):
+    p = os.path.abspath(d)
+    while True:
+        if os.path.exists(os.path.join(p, ".git")):
+            return p
+        up = os.path.dirname(p)
+        if up == p:
+            return None
+        p = up
+
+
+def scopes(d):
+    """The settings files a Claude session started in d reads, most general first, deduped."""
+    home = os.environ.get("FLEET_CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    managed = os.environ.get("FLEET_CLAUDE_MANAGED_SETTINGS")
+    out = [os.path.join(home, "settings.json")] + ([managed] if managed else list(MANAGED))
+    for base in (git_root(d), os.path.abspath(d)):
+        if base:
+            out += [os.path.join(base, ".claude", n) for n in ("settings.json", "settings.local.json")]
+    seen = []
+    for p in out:
+        if p not in seen:
+            seen.append(p)
+    return seen
+
+
 def main(argv):
     a = argv[1:]
     if len(a) == 2 and a[0] == "hook":
@@ -321,6 +353,8 @@ def main(argv):
         return 0
     if len(a) >= 2 and a[0] == "check":
         return check(a[1:])
+    if len(a) == 2 and a[0] == "waiver":
+        return check([p for p in scopes(a[1]) if os.path.isfile(p)])
     sys.stderr.write(__doc__)
     return 2
 

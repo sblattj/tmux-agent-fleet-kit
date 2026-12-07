@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A lane no longer sits unseen on Claude's "Do you want to proceed?" dialog (#370), the backstop behind the rm-dialog gate (#373) and the doctor check (#376). The launcher drops `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` from lanes, so the dialog keeps its 2-minute auto-block, warns when a settings scope the lane loads (the repo's own included) turns the rm waiver off, and denies `EnterPlanMode`. `fleet tick` prints `WARN approval dialog NAME` and tells ROUTE once per episode; it sends no key. `fleet approval-decline NAME` (ROUTE or the human) sends Escape, never Yes, then messages the lane to rewrite the command, since Escape interrupts its turn.
+
 ## v0.72.0 (2026-12-06)
 
 ### Added

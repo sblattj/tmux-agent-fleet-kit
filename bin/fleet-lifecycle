@@ -75,6 +75,9 @@
 # Then `WARN unread: DECIDE has N unread ask(s), oldest Xm (from F); over FLEET_DECIDE_UNREAD_MIN=10` per no-type lane
 # (FLEET_NO_TYPE_ROLES) whose oldest unread ask is past the limit; ROUTE also gets one DECIDE-UNREAD line per oldest
 # ask (issue #119; FLEET_TICK_NO_UNREAD=1 skips it).
+# Before those, `WARN approval dialog NAME (pane %N, seen Ns): <reason>; ...` per live lane whose pane shows Claude's
+# Yes/No approval dialog; ROUTE gets one APPROVAL-DIALOG line per episode (issue #370; FLEET_TICK_NO_APPROVAL=1 skips
+# it). Tick never sends a key; `fleet approval-decline NAME` sends Escape.
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
 # tick or cleanup, and fleet park refuses it without --force); keep-shell = a claude worker that would be park but has a
@@ -777,6 +780,21 @@ def unread_lines():
     return [ln for ln in out.splitlines() if ln.startswith("WARN unread: ")]
 
 
+def approval_lines():
+    """Issue #370: 'WARN approval dialog NAME ...' per live lane whose pane shows Claude's Yes/No approval dialog
+    (fleet_mesh.py approval-tick, which also tells ROUTE once per episode). Read-only toward panes.
+    FLEET_TICK_NO_APPROVAL=1 skips it."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or os.environ.get("FLEET_TICK_NO_APPROVAL") == "1":
+        return []
+    try:
+        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_mesh.py"), "approval-tick"], capture_output=True,
+                             text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [ln for ln in out.splitlines() if ln.startswith("WARN approval dialog ")]
+
+
 _SIDES = None
 
 
@@ -1279,6 +1297,8 @@ def cmd_tick_table(args):
     for ln in session_owner_lines():
         print(ln)
     for ln in overtaken_lines():
+        print(ln)
+    for ln in approval_lines():
         print(ln)
     for ln in stale_mesh_lines():
         print(ln)
