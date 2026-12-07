@@ -933,14 +933,14 @@ def goal_doc(key, role, lane, url="", host="github"):
              "claimed fix at that sha, read the thread; then draft the exact post (approve, needs work, reply, "
              "resolve)"},
             {"id": "P4-decide", "title": "Open exactly ONE DECIDE call per item (decision_open) with the draft "
-             "text attached and `subject: {ref: \"<owner/repo>#<n>\", headSha: \"<the sha you reviewed>\"}`, so a pick "
-             "is refused if the PR moves before the answer (#140); record it in openCalls with status open and blocks "
+             "text attached and `subject: {ref: \"<owner/repo>#<n>\", headSha: \"<the sha you reviewed>\"%s}`, so a "
+             "pick is refused if the PR moves before the answer (#140); record it in openCalls with status open and blocks "
              "[\"P4-decide\", \"P5-wait\", \"G1-pr-loop-eval-done\"]; post on the code host "
              "only after the human's answer. A `[refresh Qn]` message means the PR moved or the call went stale: "
              "re-check, then decision_refresh (still holds) or decision_revise (it changed). When the answer is to "
              "post nothing on a thread, run `fleet pr-loop ack %s SNAP.json <thread-id> --call <call id>`: the "
              "thread reads as declined by the human, never as pending work (local, posts nothing; a new comment "
-             "raises it again)." % key + bots + (
+             "raises it again)." % (", host: \"%s\"" % host if host in ("bitbucket", "gitlab", "ado") else "", key) + bots + (
                  " Only a red REQUIRED check fails the build (a non-required red check is a check-optional note); "
                  "when the human's answer is to leave a red check as is, run `fleet pr-loop check-ack %s SNAP.json "
                  "<check-name> --call <call id>`: it reads as waived at this head sha (a new commit raises it "

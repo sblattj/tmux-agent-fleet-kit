@@ -10,6 +10,8 @@ Host adapter shape (one class per kind, same three methods):
   me()              -> the ids that mean "the human" on this host (login, uuid, account id ...)
   discover(ids)     -> [key, ...]   open PRs where the human is the author or a reviewer (requested or reviewed)
   snapshot(key,ids) -> one pr-loop snapshot dict (pr.host = the kind)
+  subject(key)      -> {headSha, state, updatedAt} from one GET, for a decision call's pinned PR (issue #405; not on
+                       github, which fleet_stale.read_subject reads with gh)
 
 Kinds:
   github     through `gh` (its own auth; GH_HOST for Enterprise). Search (issue #281): ONE GraphQL request per
@@ -451,6 +453,7 @@ def _bb_user(u):
 class BitbucketHost:
     kind = "bitbucket"
     API = "https://api.bitbucket.org/2.0"
+    STATES = {"open": "open", "merged": "merged"}
 
     def __init__(self, cfg, env=None, state=None):
         self.cfg = cfg
@@ -474,14 +477,19 @@ class BitbucketHost:
                     keys.append("%s#%d" % (repo, int(v["id"])))
         return keys
 
+    def subject(self, key):
+        repo, n = _prl().parse_key(key)
+        p = self.http.get("/repositories/%s/pullrequests/%d" % (repo, n)) or {}
+        return {"headSha": ((p.get("source") or {}).get("commit") or {}).get("hash") or "",
+                "state": host_state(self.STATES, p.get("state")), "updatedAt": p.get("updated_on") or ""}
+
     def snapshot(self, key, ids):
         prl = _prl()
         repo, n = prl.parse_key(key)
         base = "/repositories/%s/pullrequests/%d" % (repo, n)
         p = self.http.get(base) or {}
         idset = {i.casefold() for i in ids}
-        st = (p.get("state") or "OPEN").upper()
-        state = {"OPEN": "open", "MERGED": "merged"}.get(st, "declined")
+        state = host_state(self.STATES, p.get("state") or "open")
         head = ((p.get("source") or {}).get("commit") or {}).get("hash") or ""
         author = _bb_user(p.get("author"))
         parts = [x for x in p.get("participants") or [] if isinstance(x, dict)]
@@ -546,6 +554,7 @@ _TASK_BOX = re.compile(r"^\s*[-*] \[( |x|X)\] (.*)$", re.M)
 class GitlabHost:
     kind = "gitlab"
     API = "https://gitlab.com/api/v4"
+    STATES = {"opened": "open", "merged": "merged"}
 
     def __init__(self, cfg, env=None, state=None):
         self.cfg = cfg
@@ -585,13 +594,19 @@ class GitlabHost:
                         keys.append(k)
         return keys
 
+    def subject(self, key):
+        repo, n = _prl().parse_key(key)
+        p = self.http.get("/projects/%s/merge_requests/%d" % (urllib.parse.quote(repo, safe=""), n)) or {}
+        return {"headSha": p.get("sha") or "", "state": host_state(self.STATES, p.get("state")),
+                "updatedAt": p.get("updated_at") or ""}
+
     def snapshot(self, key, ids):
         prl = _prl()
         repo, n = prl.parse_key(key)
         base = "/projects/%s/merge_requests/%d" % (urllib.parse.quote(repo, safe=""), n)
         p = self.http.get(base) or {}
         idset = {str(i).casefold() for i in ids}
-        state = {"opened": "open", "merged": "merged"}.get(p.get("state") or "opened", "declined")
+        state = host_state(self.STATES, p.get("state") or "opened")
         head = p.get("sha") or ""
         author = (p.get("author") or {}).get("username") or ""
         reviewers = []
@@ -688,6 +703,7 @@ def ado_entry_for(hosts, repo):
 
 class AdoHost:
     kind = "ado"
+    STATES = {"active": "open", "completed": "merged"}
 
     def __init__(self, cfg, env=None, state=None):
         self.cfg = cfg
@@ -780,6 +796,16 @@ class AdoHost:
         return "passing" if res == "succeeded" else ("failing" if res in ("failed", "canceled", "partiallysucceeded")
                                                      else "unknown")
 
+    def subject(self, key):
+        repo, n = _prl().parse_key(key)
+        parts = repo.split("/")
+        if len(parts) != 3:
+            raise HostError("an ado PR key is <org>/<project>/<repo>#<id>")
+        p = self.http.get("/%s/_apis/git/repositories/%s/pullRequests/%d" % (_ado_q(parts[1]), _ado_q(parts[2]), n),
+                          self._v()) or {}
+        return {"headSha": (p.get("lastMergeSourceCommit") or {}).get("commitId") or "",
+                "state": host_state(self.STATES, p.get("status")), "updatedAt": ""}
+
     def snapshot(self, key, ids):
         prl = _prl()
         repo_path, n = prl.parse_key(key)
@@ -790,7 +816,7 @@ class AdoHost:
         base = "/%s/_apis/git/repositories/%s/pullRequests/%d" % (_ado_q(proj), _ado_q(rname), n)
         p = self.http.get(base, self._v()) or {}
         idset = {str(i).casefold() for i in ids}
-        state = {"active": "open", "completed": "merged"}.get(str(p.get("status") or "active"), "declined")
+        state = host_state(self.STATES, p.get("status") or "active")
         head = (p.get("lastMergeSourceCommit") or {}).get("commitId") or ""
         author = (p.get("createdBy") or {}).get("id") or ""
         reviewers, votes, my_stamp = [], [], None
@@ -842,6 +868,12 @@ class AdoHost:
 
 
 HOSTS = {"github": GithubHost, "bitbucket": BitbucketHost, "gitlab": GitlabHost, "ado": AdoHost}
+
+
+def host_state(states, raw):
+    """A host's own PR state as open, merged or declined; '' stays '' (the caller decides what a missing one means)."""
+    raw = str(raw or "").lower()
+    return states.get(raw, "declined") if raw else ""
 
 
 def host_for(cfg, env=None, state=None):

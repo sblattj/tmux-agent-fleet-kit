@@ -531,13 +531,23 @@ anything else refuses the call (issue #63).
 
 Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
 - `decision_open` also takes `ttl?` (a duration, `30m`..`7d`), `external?` (bool) and `subject?` (`"owner/repo#N"` or
-  `{ref, headSha?, state?, reviewDecision?}`). A subject without `headSha` is pinned at open with
+  `{ref, headSha?, state?, reviewDecision?, host?}`). A subject without `headSha` is pinned at open; on GitHub with
   `gh pr view N -R owner/repo --json headRefOid,state,reviewDecision,updatedAt` (`$FLEET_GH_BIN` overrides gh). When gh
   says N is not a PullRequest the subject is an issue (#313): it is read with `gh issue view N --json state,updatedAt`,
   has no `headSha` or `reviewDecision`, and is compared on `state` alone (a hand-passed head on an issue pin is
-  ignored). Any other failed read, or a number that is neither, refuses the call. Stored row fields: `ttl`, `external`, `subject {ref, headSha, state, reviewDecision, updatedAt,
+  ignored). Any other failed read, or a number that is neither, refuses the call. Stored row fields: `ttl`, `external`, `subject {ref, host?, headSha, state, reviewDecision, updatedAt,
   pinnedAt}`, and once refreshed `refreshedAt`, `refreshedBy`, `refreshes[] {at, by, note?, subject?}`. Options may carry
   `irreversible: bool`.
+- Subject host (issue #405, `lib/fleet_subject_host.py`): every subject read (open, pick gate, refresh, revise, WATCH's
+  recheck) goes to the host the PR is on. In order: `subject.host` (`github`, `bitbucket`, `gitlab`, `ado` or the `name`
+  of a prSweep host entry; one that can't be used refuses the call at open); the PR's pr-loop registry entry when its
+  host is not github (a host the kit has no reader for refuses); a `prSweep.hosts` entry whose `repos` lists the repo (listed on two kinds of host: refused, set
+  `subject.host`); a github entry whose `owners` has the owner; a bitbucket entry on `"accepted"` whose list has it; else
+  GitHub. A ref of three or more parts is never GitHub: `org/project/repo#N` with an ado entry for that org, else GitLab.
+  This runs at read time, so calls opened before #405 get it too. Bitbucket, GitLab and Azure DevOps are read with one
+  GET and the entry's own `auth`; the head and the state (open, merged, declined) are compared, `reviewDecision` is not.
+  A failed read, or an answer with no state or no head on an open PR, refuses and names that host. A failed GitHub read
+  that was only the default also says to pass `subject.host`.
 - Kind: `external` when `external` is true, a subject is pinned, or an option is irreversible (explicit flag, else its
   text names a post: post, approve, needs work, request changes, reply, comment, resolve, merge, push, rebase, force,
   send, publish, close, reopen, delete, tag, release, deploy, file an issue; an option starting `no`/`not`/`hold`/`skip`/
@@ -1870,7 +1880,7 @@ WATCH's sweep of the human's own PRs and tickets. Read-only on every host: GET r
   - `fleet watch check` refuses a `repos` or `suggestedRepos` that is not a list of 2 to 4 part repo paths;
     `pr_sweep_warnings` names a block with hosts but no list.
 - Accounts (#247): a github entry with neither `account` nor `auth` runs `gh` as is, so gh (or a wrapper) picks the account. With `auth` (wins) or `account`, every `gh` read for that entry (`api user`, the searches, the graphql snapshot, the ticket lookup) runs with `GH_TOKEN` set to that token. A bad account is one host error; the other hosts still report.
-- Per-owner accounts (#258): the github host entries are also the one mapping from a repo owner to an account, for every GitHub read a loop makes outside a sweep entry: `fleet pr-loop snapshot github` (so a lane's own refresh and every wake re-snapshot), the ticket lookup inside it, and a DECIDE call's PR subject read (`gh pr view`, `lib/fleet_stale.py`). The entry for `owner/repo` is the first whose `repos` names it, else the first whose `owners` names the owner (case-insensitive). Its `auth` or `account` token is the `GH_TOKEN` of those reads, and `me` is its `me`, else its `account`, else the viewer of the same graphql call, so access and identity come from one account. Every login the github entries name (`me`, `account`) counts as us in `me.ids`, so a PR by either account reads as ours with the right role; `--me LOGIN` pins `me.ids` to exactly that login. No matching entry or no watch.json: gh picks, as before (the graphql variables are named `owner`/`name`, so a gh wrapper that routes by an `owner=` argument sees it). An explicit `GH_TOKEN` or `GITHUB_TOKEN` in the environment wins over the mapping, as it does in gh. A sweep entry with its own `account`/`auth` keeps its token. `fleet watch check` refuses `owners` that is not a list of owner names or sits on a non-github entry, and a github `repos` that is not a list of owner/repo.
+- Per-owner accounts (#258): the github host entries are also the one mapping from a repo owner to an account, for every GitHub read a loop makes outside a sweep entry: `fleet pr-loop snapshot github` (so a lane's own refresh and every wake re-snapshot), the ticket lookup inside it, and a DECIDE call's GitHub subject read (`gh pr view`, `lib/fleet_stale.py`; other hosts: Subject host, #405). The entry for `owner/repo` is the first whose `repos` names it, else the first whose `owners` names the owner (case-insensitive). Its `auth` or `account` token is the `GH_TOKEN` of those reads, and `me` is its `me`, else its `account`, else the viewer of the same graphql call, so access and identity come from one account. Every login the github entries name (`me`, `account`) counts as us in `me.ids`, so a PR by either account reads as ours with the right role; `--me LOGIN` pins `me.ids` to exactly that login. No matching entry or no watch.json: gh picks, as before (the graphql variables are named `owner`/`name`, so a gh wrapper that routes by an `owner=` argument sees it). An explicit `GH_TOKEN` or `GITHUB_TOKEN` in the environment wins over the mapping, as it does in gh. A sweep entry with its own `account`/`auth` keeps its token. `fleet watch check` refuses `owners` that is not a list of owner names or sits on a non-github entry, and a github `repos` that is not a list of owner/repo.
 - Reload (#247): a running `fleet watch run` re-reads watch.json before a pass when its mtime changed and prints `fleet watch: watch.json changed, reloaded (prSweep on|off)`. A changed file that fails to load or validate keeps the old config and prints `... is invalid, keeping the old config: <errors>` once per change.
 - Discovery: GitHub sends one GraphQL request per account per pass (#281) with three aliased searches
   (`is:pr is:open author:LOGIN`, `review-requested:LOGIN`, `reviewed-by:LOGIN`, LOGIN = the entry's `me`, else its
@@ -2273,7 +2283,7 @@ Stale open calls (issue #63, lib/fleet_stale.py):
   `watch/stale.jsonl`; one `RECHECK <Qn> from <asker>: recheckAfter <iso> passed` line per (call, recheckAfter),
   ledger `watch/recheck.jsonl`. All of a run's lines go to DECIDE in one message; `run --json` adds `stale` and
   `recheck` counts.
-- Issue #280: a due call that pins a PR `subject` is re-read first (`gh pr view`, the same read and comparison as the
+- Issue #280: a due call that pins a PR `subject` is re-read first (on its own host, #405; the same read and comparison as the
   #140 pick gate). Head and state unchanged: WATCH sets the row's `refreshedAt` (`refreshedBy: WATCH`) and
   `subject.pinnedAt` to now, drops a passed `recheckAfter`, sends DECIDE nothing and writes one
   `recheck <Qn>: subject <ref> unchanged ...` line to `watch/watch.log` (`run --json` adds `recheckRefreshed`). Moved

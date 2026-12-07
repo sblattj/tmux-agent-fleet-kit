@@ -3230,8 +3230,8 @@ def _clean_ttl(v, rec):
 
 def _clean_subject(v, rec):
     """Issue #140: the outside thing a call is about, pinned when the call opens: {ref: "owner/repo#12", headSha,
-    state, reviewDecision, updatedAt}. Fields the asker leaves out are read now with `gh pr view`, or `gh issue view`
-    for an issue (#313, state only, read-only); a
+    state, reviewDecision, updatedAt, host?}. Fields the asker leaves out are read now on the host it is on (#405;
+    an issue, #313, has state only); a re-pin of the same ref keeps its host. A
     subject that can't be pinned is refused, so a pick is never checked against nothing."""
     if v is None or v == "":
         return None
@@ -3239,17 +3239,22 @@ def _clean_subject(v, rec):
     if isinstance(v, str):
         v = {"ref": v}
     if not isinstance(v, dict) or not st.parse_pr_ref(v.get("ref")):
-        raise ValueError("`subject` must be {ref: \"owner/repo#12\", headSha?, state?, reviewDecision?}")
+        raise ValueError("`subject` must be {ref: \"owner/repo#12\", headSha?, state?, reviewDecision?, host?}")
+    old = rec.get("subject") if isinstance(rec, dict) else None
+    if isinstance(old, dict) and old.get("host") and not v.get("host") and old.get("ref") == v["ref"].strip():
+        v = dict(v, host=old["host"])
     pin = {k: str(v[k]).strip() for k in st.SUBJECT_KEYS if isinstance(v.get(k), str) and v[k].strip()
            and len(v[k]) <= 200 and "\n" not in v[k]}
     if not pin.get("headSha"):  # an issue (#313) has none: it is read every time, which pins its state
         try:
-            cur = st.read_subject(pin["ref"])
+            cur = st.read_subject(pin["ref"], pin.get("host"))
         except RuntimeError as e:
             raise ValueError("could not pin subject %s (%s); pass subject.headSha and state yourself" % (pin["ref"], e))
-        for k in ("headSha", "state", "reviewDecision", "updatedAt"):
+        for k in ("host", "headSha", "state", "reviewDecision", "updatedAt"):
             if cur.get(k) and not pin.get(k):
                 pin[k] = cur[k]
+    elif pin.get("host"):
+        st.check_host(pin["ref"], pin["host"])
     if pin.get("state"):
         pin["state"] = pin["state"].lower()
     pin["pinnedAt"] = now()
@@ -3313,7 +3318,7 @@ def pick_check(row, answer, kind="pick", read=None):
     subj = row.get("subject")
     if isinstance(subj, dict) and subj.get("ref"):
         try:
-            cur = (read or st.read_subject)(subj["ref"])
+            cur = (read or st.read_subject)(subj["ref"], subj.get("host"))
         except RuntimeError as e:
             raise Refused("%s not forwarded: subject %s could not be re-read (%s); refresh the call" % (
                 did, subj["ref"], e))
@@ -3359,7 +3364,7 @@ def t_decision_refresh(args):
     pin = _clean_subject(args.get("subject"), row) if args.get("subject") else None
     if pin is None and isinstance(row.get("subject"), dict) and row["subject"].get("ref"):
         try:
-            cur = st.read_subject(row["subject"]["ref"])
+            cur = st.read_subject(row["subject"]["ref"], row["subject"].get("host"))
         except RuntimeError as e:
             raise ValueError("could not re-read subject %s (%s); pass subject with the version you checked"
                              % (row["subject"]["ref"], e))
@@ -3722,10 +3727,11 @@ TOOLS = [
               "external": {"type": "boolean", "description": "optional: true when a pick acts outside the fleet "
                            "(short TTL); default: inferred from the subject and the option wording"},
               "subject": {"type": "object", "description": "the PR or issue the call is about, pinned now: "
-                          "ref owner/repo#12 plus headSha, state, reviewDecision (read with gh when left out; an "
-                          "issue has state only). An "
+                          "ref owner/repo#12 plus headSha, state, reviewDecision (read when left out; an "
+                          "issue has state only). host: github, bitbucket, gitlab, ado or a prSweep host name, when "
+                          "watch.json does not list the repo. An "
                           "irreversible pick is refused if it moved (subject moved: head abc -> def)",
-                          "properties": {"ref": _S, "headSha": _S, "state": _S, "reviewDecision": _S,
+                          "properties": {"ref": _S, "host": _S, "headSha": _S, "state": _S, "reviewDecision": _S,
                                          "updatedAt": _S}, "required": ["ref"]},
               "watch": {"type": "object", "description": "WATCH source of the call: sourceKind, source, ref, url "
                         "(http/https only), eid. Other keys are dropped.",
@@ -3744,7 +3750,7 @@ TOOLS = [
     ("decision_refresh", "You re-checked your open call and it still holds: restarts its TTL, re-pins its subject "
      "(given, else read now) and tells the desk. Use decision_revise instead if anything changed.",
      _schema({"id": _S, "note": _S, "ttl": _S, "recheckAfter": _S,
-              "subject": {"type": "object", "properties": {"ref": _S, "headSha": _S, "state": _S,
+              "subject": {"type": "object", "properties": {"ref": _S, "host": _S, "headSha": _S, "state": _S,
                                                            "reviewDecision": _S, "updatedAt": _S}},
               "from": _S}, ["id"]), t_decision_refresh),
     ("decision_list", "List decisions, optionally filtered by status (open|answered|overtaken); each shows its age.",

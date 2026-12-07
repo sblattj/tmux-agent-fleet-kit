@@ -647,6 +647,12 @@ More than one GitHub account (each owning its own repos)? List each account's ow
 subject read of that owner's PRs then runs as that account, and a PR by any listed account reads as ours, with no
 `GH_TOKEN` by hand (issue #258).
 
+A DECIDE call that pins a pull request is re-read on the host the PR is on before an irreversible pick (issue #405):
+GitHub, Bitbucket, GitLab or Azure DevOps. The kit knows the host from the PR's loop or from the prSweep host entry that
+lists the repo in `repos`, and reads it with that entry's login. For a repo no entry lists, the asker passes
+`subject: {ref: "acme/widget#12", host: "bitbucket"}`. If the host can't be read, the pick is refused and the message
+names the host.
+
 - WATCH sweeps your own work (issue #206): with a `prSweep` block in watch.json it finds, every `everyMin` minutes,
   the PRs that request your review and the PRs you opened, on GitHub (`gh`), Bitbucket Cloud and GitLab, plus the tickets
   assigned to you (GitHub issues, Jira). WATCH babysits the cheap ones in its own desk (issue #355,

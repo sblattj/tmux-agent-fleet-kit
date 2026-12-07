@@ -17,7 +17,8 @@ Call TTL (issue #140): every open call goes stale on time alone, even with no re
   age_info(call, now)         {openedAt, refreshedAt, age, refreshedAgo, ttl, dueAt, stale, text}
   age_text(call, now)         'asked 5h ago, not refreshed' / 'STALE: asked 5h ago, not refreshed, ttl 2h'
   option_irreversible(o, c)   does picking option o post or change something outside the fleet
-  read_subject(ref)           re-read a pinned subject: a PR (gh pr view) or an issue (gh issue view, #313)
+  read_subject(ref, host)     re-read a pinned subject on the host it is on (#405): GitHub with gh, a PR or an issue
+                              (#313); Bitbucket, GitLab and Azure DevOps through their prSweep entry
   subject_moved(pin, now)     what moved between the pin and a fresh read: ['head abc1234 -> def5678', ...]
 
 Matching is on machine refs only, never free text: a claim ref matches an event when it equals the event's ref or
@@ -251,8 +252,10 @@ _POST = re.compile(r"\b(approve[sd]?|needs[ -]work|request(ing)?[ -]changes|repl
                    r"rebase|force|reopen|file (an |the )?issue|deploy)\b", re.I)
 _SAFE = re.compile(r"^\s*(\(?[a-z]\)\s*|[a-z]:\s*)?(no\b|not\b|hold|skip|wait|don'?t|do not|never|drop|later|"
                    r"snooze|ignore|leave|keep (it )?open|nothing)", re.I)
-_PR_REF = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,99})/([A-Za-z0-9._-]{1,100})#(\d{1,9})$")
-SUBJECT_KEYS = ("ref", "headSha", "state", "reviewDecision", "updatedAt", "pinnedAt")
+# owner/repo#12; more parts for a GitLab subgroup or an Azure DevOps org/project/repo (#405)
+_PR_REF = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9._-]{1,100}){0,8})/([A-Za-z0-9._-]{1,100})"
+                     r"#(\d{1,9})$")
+SUBJECT_KEYS = ("ref", "host", "headSha", "state", "reviewDecision", "updatedAt", "pinnedAt")
 _COMPARED = (("headSha", "head"), ("state", "state"), ("reviewDecision", "review"))
 
 
@@ -426,15 +429,44 @@ def _json_of(kind, ref, out):
     return d
 
 
-def read_subject(ref, timeout=20):
-    """Re-read a subject 'owner/repo#12' (read-only; $FLEET_GH_BIN overrides gh, for tests). A PR is read with
+def read_subject(ref, host=None, timeout=20):
+    """Re-read a subject 'owner/repo#12' on the host it is on (issue #405, fleet_subject_host.where: HOST from the
+    subject, else the box's own config, else GitHub). Raises RuntimeError when it can't be read there; the message
+    names that host. A given HOST is kept in the result, so a re-pin stays on it (an entry's name for a github entry
+    becomes "github")."""
+    if not parse_pr_ref(ref):
+        raise RuntimeError("subject ref %r is not owner/repo#number" % ref)
+    import fleet_subject_host as sh
+    kind, entry, sure = sh.where(ref, host)
+    if kind != "github":
+        got = sh.read(entry, ref)
+    else:
+        try:
+            got = _read_github(ref, timeout)
+        except RuntimeError as e:
+            if sure:
+                raise
+            raise RuntimeError("%s; read on GitHub because nothing in watch.json names another host for it: if it is "
+                               "on one, pass subject.host" % e)
+    return dict(got, host="github" if kind == "github" else host) if host else got
+
+
+def check_host(ref, host):
+    """ValueError when a subject's given HOST can't be used for REF: such a call could never be picked (#405)."""
+    import fleet_subject_host as sh
+    try:
+        sh.where(ref, host)
+    except RuntimeError as e:
+        raise ValueError(str(e))
+
+
+def _read_github(ref, timeout=20):
+    """Read 'owner/repo#12' with gh (read-only; $FLEET_GH_BIN overrides gh, for tests). A PR is read with
     `gh pr view`: {ref, kind "pr", headSha, state, reviewDecision, updatedAt}. Issue #313: when gh says the number
     is not a PullRequest it is read as an issue with `gh issue view`: kind "issue", state and updatedAt, headSha and
     reviewDecision '' (subject_moved compares an issue on state alone, even when its pin carries a hand-passed
     head). Raises RuntimeError when it can't be read as either."""
     p = parse_pr_ref(ref)
-    if not p:
-        raise RuntimeError("subject ref %r is not owner/repo#number" % ref)
     ref = ref.strip()
     rc, out, err = _gh_view("pr", p, "headRefOid,state,reviewDecision,updatedAt", timeout)
     if rc == 0:
@@ -479,11 +511,20 @@ def _shown(a, b, k):
     return (fa, fb) if fa.lower() != fb.lower() else (json.dumps(a), json.dumps(b))
 
 
+# the hosts' own words for a state, as an asker may have pinned them (#405)
+_STATE_WORDS = {"opened": "open", "active": "open", "completed": "merged", "closed": "declined",
+                "superseded": "declined", "abandoned": "declined"}
+
+
 def subject_moved(pin, now):
     """['head abc1234 -> def5678', 'state open -> merged', ...] for every pinned field that differs; [] when none.
     A field the pin never recorded is not compared, nor a PR-only field when NOW was read as an issue (#313: an
-    issue pin opened before the fix carries a hand-passed head)."""
+    issue pin opened before the fix carries a hand-passed head). A PR on another host than GitHub (#405) has no
+    reviewDecision either, and its pinned state may be in the host's own words."""
     out = []
+    if now.get("host") not in (None, "", "github"):
+        st = str(pin.get("state") or "").strip().lower()
+        pin = dict(pin, state=_STATE_WORDS.get(st, st), reviewDecision="")
     for k, label in _COMPARED:
         if pin.get(k) in (None, ""):
             continue
@@ -563,7 +604,7 @@ def check_pinned(call, read=None):
     if not isinstance(subj, dict) or not subj.get("ref"):
         return None, None
     try:
-        cur = (read or read_subject)(subj["ref"])
+        cur = (read or read_subject)(subj["ref"], subj.get("host"))
     except RuntimeError as e:
         return "failed", " ".join(str(e).split())[:200]
     moved = subject_moved(subj, cur)

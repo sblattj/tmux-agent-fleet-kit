@@ -724,7 +724,7 @@ def _repin(row):
     if not isinstance(subj, dict) or not subj.get("ref"):
         return None
     try:
-        cur = stale.read_subject(subj["ref"])
+        cur = stale.read_subject(subj["ref"], subj.get("host"))
     except RuntimeError:
         return None
     pin = {k: v for k, v in cur.items() if v}
