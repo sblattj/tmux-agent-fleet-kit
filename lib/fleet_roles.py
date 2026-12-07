@@ -622,7 +622,7 @@ def resolve(setting, role=None, cli=None, settings=None, goal=None, mode=None):
         if role != "desks" and role.upper() not in DESKS and "worker" in t:
             return t["worker"], "file"
         return (t["desks"], "file") if "desks" in t else (KIT_CLI, "kit")
-    raise ValueError("unknown setting %s (cli, model, effort, wake, idle_park, cost_tag, desks, register_renew)" % setting)
+    raise ValueError("unknown setting %s (model, wake, idle_park, cost_tag, desks, register_renew, cli, effort)" % setting)
 
 
 def idle_park_secs(role, settings=None, mode=None):

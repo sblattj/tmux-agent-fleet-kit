@@ -426,6 +426,10 @@ class TestStatus(Base):
                                  "status": "live"},
                      "WATCH": {"name": "WATCH", "role": "watch", "cli": "claude", "model": "sonnet"},
                      "AUTH": {"name": "AUTH", "role": "auth", "cli": "claude", "model": "opus", "status": "parked"},
+                     "acme-file": {"name": "acme-file", "role": "worker", "cli": "claude", "model": "haiku",
+                                   "modelSource": "file", "effortSource": "kit"},
+                     "acme-flag": {"name": "acme-flag", "role": "worker", "cli": "claude", "model": "haiku",
+                                   "modelSource": "flag", "effortSource": "kit"},
                      "acme-x": {"name": "acme-x", "role": "worker", "cli": "codex", "model": None,
                                 "status": "live"}})
         self.ok(self.fleet("cost-mode", "on", "all", extra={"FLEET_NAME": "ROUTE"}))
@@ -565,7 +569,7 @@ class TestSpendGuard(Base):
 
 
 class TestCompat(Base):
-    def test_mode_off_no_roles_toml_is_byte_identical_to_v038(self):
+    def test_mode_off_no_roles_toml_matches_v038_except_for_new_defaults(self):
         old = os.path.join(self.dir, "old", "fleet_roles.py")
         os.makedirs(os.path.dirname(old))
         try:
@@ -595,10 +599,13 @@ class TestCompat(Base):
                 if c[:2] == ["get", "desks"]:  # #208 adds LISTEN, #230 OUTBOX: the intended changes to the default desks
                     self.assertIn("BROWSE", want, c + extra)
                     want = want.replace("BROWSE", "BROWSE LISTEN OUTBOX", 1)
+                if c == ["get", "model", "worker", "--cli", "codex"]:
+                    self.assertEqual(want, "\tkit\n" if extra else "\n", c + extra)
+                    want = "gpt-6.2-sol" + want
                 werr = a.stderr
-                if c[:2] == ["get", "bogus"]:  # #316 adds the [cli] setting: the unknown-setting list names it
+                if c[:2] == ["get", "bogus"]:  # The setting list includes cli and effort.
                     self.assertIn("register_renew)", werr, c + extra)
-                    werr = werr.replace("register_renew)", "register_renew, cli)", 1)
+                    werr = werr.replace("register_renew)", "register_renew, cli, effort)", 1)
                 self.assertEqual((a.returncode, want, werr), (b.returncode, b.stdout, b.stderr), c + extra)
 
     @unittest.skipUnless(os.path.exists(SYS_PY), "no /usr/bin/python3")

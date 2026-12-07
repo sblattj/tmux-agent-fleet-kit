@@ -399,7 +399,7 @@ def status():
                 pv, why = fleet_roles.preset(setting, role, settings=s)
                 if pv is None:
                     continue
-                v, src = fleet_roles.resolve(setting, role, settings=s, mode=mode)
+                v, src = fleet_roles.resolve(setting, role, cli="claude", settings=s, mode=mode)
                 note = "cost-mode" if src == "cost-mode" else (
                     "roles.toml beats cost-mode" if src == "file" else src)
                 if role == "worker" and setting == "model" and src == "cost-mode":
@@ -414,10 +414,16 @@ def status():
             if not isinstance(e, dict) or (e.get("status") or "live") != "live":
                 continue
             role, cli = e.get("role"), e.get("cli") or "claude"
-            if role not in fleet_roles.MODEL_ROLES or "model" not in parts:
+            if cli != "claude" or role not in fleet_roles.MODEL_ROLES or "model" not in parts:
                 continue
-            want = fleet_roles.resolve("model", role, cli=cli, settings=s, mode=mode)[0]
-            if want and e.get("model") != want:
+            source = e.get("modelSource")
+            if source == "flag" or (source == "file" and e.get("effortSource")):
+                continue
+            want, chosen, _ = fleet_roles.explain(
+                "model", role, cli=cli, settings=s, mode=mode, goal=e.get("goalFile"),
+                file_model=source not in ("kit", "cost-mode"),
+            )
+            if chosen == "cost-mode" and e.get("model") != want:
                 out["lanes"].append({"name": name, "role": role, "model": e.get("model"), "wants": want})
         for role in DESK_ROLES:
             v = fleet_roles.resolve("wake", role, settings=s, mode=mode)[0]
