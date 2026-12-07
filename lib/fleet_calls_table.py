@@ -67,13 +67,15 @@ def call_entry(row):
     """One call as a dict: the --json shape, and what the table draws."""
     question, opts = _options(row)
     info = stale.age_info(dict(row, status=row.get("status") or "open"))
+    table = row.get("table") or {}
     rec = next((o["letter"] for o in opts if o["rec"]), None)
     return {"id": row.get("id"), "at": row.get("at"), "asker": row.get("from"), "sourceTag": mesh.source_tag(row),
             "question": re.sub(r"\s+", " ", question).strip(),
             "options": [dict(o, tradeoff=o.get("downside") or None) for o in opts], "rec": rec,
             "age": info["age"], "ageText": info["text"], "openedAt": info["openedAt"],
             "refreshedAt": info["refreshedAt"], "refreshedAgo": info["refreshedAgo"], "ttl": info["ttl"],
-            "stale": info["stale"], "dueAt": info["dueAt"], "subject": mesh.subject_text(row.get("subject")) or None}
+            "stale": info["stale"], "dueAt": info["dueAt"], "subject": mesh.subject_text(row.get("subject")) or None,
+            **({"returnedFromTable": table} if table.get("state") == "returned" else {})}
 
 
 def closed_on_desk():
@@ -135,6 +137,13 @@ def _option_text(o):
 def _block(e, width):
     out = _header(e, width)
     out += _wrap(e["question"], width, INDENT)
+    table = e.get("returnedFromTable")
+    if table:
+        for label, field in (("Returned from table", "reason"), ("Saved note", "note"), ("Next step", "next")):
+            if table.get(field):
+                out += _wrap(label + ": " + table[field], width, INDENT)
+        if table["files"]:
+            out += _wrap("Files: " + ", ".join(table["files"]), width, INDENT)
     if not e["options"]:
         out += _wrap("(no options: answer in your own words)", width, INDENT)
     for o in e["options"]:

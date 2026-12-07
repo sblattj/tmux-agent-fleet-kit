@@ -245,6 +245,13 @@ function revBlock(c) {
 function staleBlock(c) {
   const lines = [];
   // issue #140: every card says how old it is and when it was last refreshed (STALE past its TTL), and its pinned PR
+  const table = c.returnedFromTable;
+  if (table) {
+    for (const [label, value] of [["Returned from table", table.reason], ["Saved note", table.note],
+         ["Next step", table.next], ["Files", table.files.join(", ")]]) {
+      if (value) lines.push(el("div", { class: "src", text: label + ": " + value }));
+    }
+  }
   if (c.ageText) lines.push(el("div", { class: c.staleTtl ? "err" : "src", text: c.ageText }));
   if (c.subjectText) lines.push(el("div", { class: "src", text: "subject: " + c.subjectText + " (re-checked before an irreversible pick)" }));
   if (c.recheck) lines.push(el("div", { class: "err", text: "recheck: open " + (c.age || "?") + ", recheck time " + c.recheckAfter + " passed" }));

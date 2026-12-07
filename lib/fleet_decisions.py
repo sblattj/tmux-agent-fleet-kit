@@ -449,7 +449,7 @@ def find_open(cid):
         if c["id"] == cid or cid in c["dupIds"]:
             return c
     for r in (mesh.get_decision(cid), _goal_item(cid)):
-        if r and r.get("status") == mesh.OVERTAKEN:
+        if r and r.get("status") in (mesh.OVERTAKEN, mesh.TABLED, mesh.TABLE_DROPPED):
             raise mesh.closed_error(r)
     if cid in all_calls():
         raise AlreadyAnswered("%s is already answered" % cid)
@@ -805,7 +805,10 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
         if row and row.get("status") == mesh.OVERTAKEN:  # issue #384: closed, but nobody said yes or no
             out.write("%s %s\n" % (did, mesh.overtaken_text(row)))
             return EXIT_ALREADY
-        if row and row.get("status") != "open":
+        if row and row.get("status") == mesh.TABLE_DROPPED:
+            out.write("%s\n" % mesh.closed_error(row))
+            return EXIT_ALREADY
+        if row and row.get("status") not in ("open", mesh.TABLED):
             ln = latest_log().get(did) or {}
             kind = row.get("answerKind") or ln.get("kind")
             out.write("%s answered: %s\n" % (did, row.get("answer")))
@@ -1019,6 +1022,7 @@ def stale_fields(call):
     row.setdefault("at", call.get("at"))
     row.setdefault("status", "open")
     sec, age = _age(call.get("at"))
+    table = row.get("table") or {}
     ra = row.get("recheckAfter")
     t = _parse_at(ra)
     rows = stale.stale_by_call(_stale_paths()["stale"], {call["id"]}).get(call["id"], [])
@@ -1028,11 +1032,20 @@ def stale_fields(call):
             "openedAt": info["openedAt"], "refreshedAt": info["refreshedAt"], "refreshedAgo": info["refreshedAgo"],
             "ttl": info["ttl"], "ttlSource": info["ttlSource"], "kind": info["kind"], "dueAt": info["dueAt"],
             "staleTtl": info["stale"], "ageText": info["text"], "subject": row.get("subject"),
-            "subjectText": mesh.subject_text(row.get("subject"))}
+            "subjectText": mesh.subject_text(row.get("subject")),
+            "returnedFromTable": table if table.get("state") == "returned" else None}
 
 
 def stale_card_lines(c):
     out = []
+    table = c.get("returnedFromTable")
+    if table:
+        out.append("    returned from table: " + table["reason"])
+        for label, field in (("saved note", "note"), ("next step", "next")):
+            if table.get(field):
+                out.append("    %s: %s" % (label, table[field]))
+        if table["files"]:
+            out.append("    files: " + ", ".join(table["files"]))
     if c.get("ageText"):  # issue #140: every card says how old it is and when it was last refreshed
         out.append("    %s%s" % ("!! " if c.get("staleTtl") else "", c["ageText"]))
     if c.get("subjectText"):
@@ -2407,6 +2420,9 @@ def main(argv):
                                                                      r["b"]["quote"], r["b"]["source"], r["b"]["at"]))
                 print("  ungrounded: %d" % res["ungrounded"])
             return 0
+    except mesh.TabledDecision as e:
+        sys.stderr.write("refused: %s\n" % e)
+        return EXIT_ALREADY
     except mesh.Overtaken as e:
         sys.stderr.write("closed: %s\n" % e)
         return EXIT_ALREADY

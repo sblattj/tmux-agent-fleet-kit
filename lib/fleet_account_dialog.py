@@ -58,6 +58,7 @@ import fleet_roles  # noqa: E402
 import fleet_session_owner as owner  # noqa: E402
 import fleet_stopped as stopped  # noqa: E402
 import fleet_limit_resume as limit  # noqa: E402
+import fleet_table  # noqa: E402
 
 FROM = "account-dialog"
 POLL = 10
@@ -70,7 +71,7 @@ DESK_ORDER = ("AUTH", "ROUTE", "DECIDE") + tuple(d for d in fleet_roles.DESKS if
 PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
             "XDG_CONFIG_HOME", "MACSUB_HOME", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON", "CLAUDE_CONFIG_DIR",
             "FLEET_CLAUDE_BIN", "FLEET_BIN", "FLEET_ROUTE", "FLEET_DECIDE", "FLEET_PROOF_TIMEOUT",
-            "FLEET_ACCOUNT_DIALOG_POLL", "FLEET_ACCOUNT_DIALOG_WOKE") + limit.PASS_ENV
+            "FLEET_ACCOUNT_DIALOG_POLL", "FLEET_ACCOUNT_DIALOG_WOKE", "FLEET_GH_BIN") + limit.PASS_ENV
 
 
 def mode():
@@ -608,7 +609,7 @@ def scan(on):
 
 def _stamp():
     out = []
-    for f in (__file__, mesh.__file__, stopped.__file__, limit.__file__):
+    for f in (__file__, mesh.__file__, stopped.__file__, limit.__file__, fleet_table.__file__):
         try:
             out.append(os.stat(f).st_mtime)
         except OSError:
@@ -628,13 +629,16 @@ def run(once=False, poll=None):
     born, off = _stamp(), None
     while True:
         on = watches_on()
-        if on or (not once and fleet_roles.load(warn=False)[2]):  # a file that fails its check is not "off"
+        tabled = fleet_table.pending()
+        if on or tabled or (not once and fleet_roles.load(warn=False)[2]):  # a file that fails its check is not "off"
             off = None
         else:
             off = time.monotonic() if off is None else off
             if once or time.monotonic() - off >= OFF_FOR:
                 print("account-dialog: the setting is off; the watcher ends")
                 return 0
+        if tabled:
+            fleet_table.sweep(tabled)
         for n, res in scan(on):
             print("%s %s: %s" % (mesh.now(), n, res))
             sys.stdout.flush()
@@ -657,7 +661,7 @@ def running():
 
 
 def ensure():
-    if not watches_on():
+    if not watches_on() and not fleet_table.pending():
         return "account-dialog: off"
     if running():
         return "account-dialog: already running"

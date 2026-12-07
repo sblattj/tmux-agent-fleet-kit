@@ -1,0 +1,365 @@
+"""Durable reminders for calls and work (issue #416)."""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+import uuid
+
+import fleet_mesh as mesh
+import fleet_stale as stale
+
+FROM = "table"
+WORK_ID = re.compile(r"T[0-9a-f]{32}")
+CALL_ID = re.compile(r"Q[1-9][0-9]*")
+ISSUE_POLL = 60
+_issue_cache = {}
+
+
+def _root():
+    return Path(mesh.state_dir()) / "table"
+
+
+def _read(path, default=None):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+def _write(path, value):
+    mesh._atomic_write(str(path), json.dumps(value, ensure_ascii=True) + "\n")
+
+
+def _lock():
+    _root().mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = (_root() / "lock").open("a")
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _work_path(item_id):
+    return _root() / (item_id + ".json")
+
+
+def _calls():
+    return [dict(row["table"], id=row["id"], title=row["question"], options=row.get("options", []))
+            for row in mesh.decisions() if row.get("status") == mesh.TABLED and isinstance(row.get("table"), dict)]
+
+
+def pending():
+    items = _calls()
+    for path in _root().glob("T*.json"):
+        try:
+            item = _read(path)
+            if item and item.get("state") == "tabled":
+                items.append(item)
+        except (OSError, ValueError, AttributeError) as exc:
+            mesh.log("table could not read %s: %s" % (path.name, exc))
+    return items
+
+
+def _clock(value):
+    # An unspecified zone would read differently after moving state to another machine.
+    value = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if value.utcoffset() is None:
+        raise ValueError("give a date and time with a timezone, e.g. 2030-01-05T17:00:00Z")
+    return value.astimezone(dt.timezone.utc)
+
+
+def _named(value):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", value):
+        raise ValueError("use a local lane or reset name (letters, numbers, dots, underscores or hyphens)")
+    return value
+
+
+def _trigger(args):
+    if args.until:
+        return {"kind": "time", "ref": _clock(args.until).isoformat()}
+    kind, _, ref = args.event.partition(":")
+    if kind in ("account-reset", "goal-done"):
+        _named(ref)
+    elif kind == "call-answered" and CALL_ID.fullmatch(ref):
+        ref = mesh.canonical_id(ref)
+    elif kind != "issue-closed" or not stale.parse_pr_ref(ref):
+        raise ValueError("use --event account-reset:NAME, call-answered:Qn, goal-done:LANE or issue-closed:OWNER/REPO#N")
+    return {"kind": kind, "ref": ref}
+
+
+def _due(value):
+    return "ready" if _clock(value) <= dt.datetime.now(dt.timezone.utc) else "waiting"
+
+
+def _goal(ref):
+    goal_path = (mesh.load_roster().get(ref) or {}).get("goalFile")
+    if not goal_path:
+        return "unknown"
+    goal = _read(Path(goal_path))
+    if not isinstance(goal, dict) or not goal.get("phases") or not isinstance(goal.get("done"), list):
+        return "unknown"
+    required = [p["id"] for p in goal["phases"]]
+    gates = goal.get("gates", {})
+    required.extend(gates if isinstance(gates, dict) else [g["id"] for g in gates])
+    done = {e.get(k) for e in goal["done"] if isinstance(e, dict) for k in ("id", "phase", "step", "gate")}
+    calls = goal.get("openCalls", goal.get("openForHuman", []))
+    return "ready" if set(required) <= done and not any(c["status"] == "open" for c in calls) else "waiting"
+
+
+def _issue(ref, cached):
+    now = time.monotonic()
+    if cached and ref in _issue_cache and now - _issue_cache[ref][0] < ISSUE_POLL:
+        return _issue_cache[ref][1]
+    try:
+        rc, out, _ = stale._gh_view("issue", stale.parse_pr_ref(ref), "state", 5)
+        state = json.loads(out).get("state") if rc == 0 else None
+        result = {"OPEN": "waiting", "CLOSED": "ready"}.get(state, "unknown")
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        result = "unknown"
+    if cached and result != "ready":
+        _issue_cache[ref] = (now, result)
+    return result
+
+
+def status(item, cached=False):
+    kind, ref = item["trigger"]["kind"], item["trigger"]["ref"]
+    try:
+        if kind == "time":
+            return _due(ref)
+        if kind == "account-reset":
+            reset = _read(_root() / ("reset-" + ref + ".json"), {})
+            at = reset.get("at")
+            if at is None or max(_clock(at), _clock(reset["reportedAt"])) < _clock(item["at"]):
+                return "unknown"
+            return _due(at)
+        if kind == "call-answered":
+            row = mesh.get_decision(ref)
+            if not row:
+                return "unknown"
+            return "ready" if row.get("status") in ("answered", "answered-elsewhere") and row.get("answer") else "waiting"
+        if kind == "goal-done":
+            return _goal(ref)
+        if kind == "issue-closed":
+            return _issue(ref, cached)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return "unknown"
+    return "unknown"
+
+
+def _state(args, kind, owner):
+    if not args.reason.strip() or (kind == "work" and (not args.title.strip() or not args.next.strip())):
+        raise ValueError("give a reason and, for work, a title and next step")
+    return dict(kind=kind, owner=mesh._check_name(owner), token=uuid.uuid4().hex, at=dt.datetime.now(dt.timezone.utc).isoformat(),
+                trigger=_trigger(args), reason=args.reason, note=args.note, next=args.next, files=args.file)
+
+
+def table_call(args):
+    import fleet_decisions as decisions
+
+    mesh.overtaken_fence("table a call")
+    if not CALL_ID.fullmatch(args.id):
+        raise ValueError("use a decision ID such as Q12 (see fleet decisions ll)")
+    item = _state(args, "call", mesh.desk_name())
+    with _lock(), decisions._lock():
+        cid = mesh.canonical_id(args.id)
+        card = decisions.find_open(cid)
+        if card.get("conflict"):
+            raise ValueError("%s has conflicting versions; run fleet decisions doctor" % cid)
+        if not mesh.get_decision(cid):
+            # Legacy desk-only call. Keep its id; the desk's original stays an open mirror.
+            source = decisions._goal_item(cid)
+            question, inline = decisions.split_inline(source["question"])
+            mesh.append_decision(dict(id=cid, question=question, options=source.get("options") or inline,
+                                      status="open", at=source.get("at"), **{"from": source.get("from")}))
+
+        def save(row):
+            if row["status"] != "open":
+                raise mesh.closed_error(row)
+            if row.get("allow") and "snooze" not in row["allow"]:
+                raise ValueError("%s does not allow deferral" % cid)
+            row.update(status=mesh.TABLED, table=item)
+
+        mesh.update_decision(cid, save)
+        ui = decisions.ui_state()
+        if cid in (ui.get("snoozed") or {}):
+            del ui["snoozed"][cid]
+            decisions._save_ui_state(ui)
+        return cid
+
+
+def _work_fence(owner):
+    mesh.side_refuse("table work")
+    name, role = os.environ.get("FLEET_NAME"), os.environ.get("FLEET_ROLE")
+    if role != "route" and (name or role) and (not name or name != owner or role == "probe"):
+        raise PermissionError("you can table your own work; ask ROUTE to manage work for another lane")
+
+
+def table_work(args):
+    owner = args.owner or os.environ.get("FLEET_NAME") or mesh.orch_name()
+    _work_fence(owner)
+    item = _state(args, "work", owner)
+    item.update(id="T" + item["token"], title=args.title, state="tabled")
+    with _lock():
+        _write(_work_path(item["id"]), item)
+    return item["id"]
+
+
+def _write_notice(item):
+    owner = mesh.live_name(item["owner"])
+    stamp = mesh.now()
+    lines = ["[table %s returned] %s" % (item["id"], item["title"]), "Reason: " + item["reason"]]
+    if item["note"]:
+        lines.append("Saved note: " + item["note"])
+    if item["next"]:
+        lines.append("Next step: " + item["next"])
+    if item["files"]:
+        lines.append("Files: " + ", ".join(item["files"]))
+    # The item token doubles as the inbox id. If the watcher dies after appending the
+    # notice and before committing the return, its replacement can safely retry.
+    key = "table-" + item["token"]
+    path = Path(mesh._inbox_path(owner))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        if not any(row.get("id") == key for row in mesh._locked_rows(f)):
+            f.write(json.dumps(dict(id=key, at=stamp, **{"from": FROM}, to=owner, text="\n".join(lines))) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    return owner
+
+
+def _finish(item_id, action, expected=None):
+    with _lock():
+        if CALL_ID.fullmatch(item_id):
+            row = mesh.get_decision(item_id)
+            item = dict(row["table"], id=row["id"], title=row["question"]) if (
+                row and row.get("status") == mesh.TABLED and row.get("table")) else None
+        elif WORK_ID.fullmatch(item_id):
+            item = _read(_work_path(item_id))
+            if item and item.get("state") != "tabled":
+                item = None
+        else:
+            raise ValueError("use a Q or T id from fleet table ls")
+        if not item or (expected and expected != item["token"]):
+            if expected:
+                return False
+            raise ValueError("%s is no longer tabled; run fleet table ls" % item_id)
+        if not expected:
+            if item["kind"] == "call":
+                mesh.overtaken_fence("resume a tabled call" if action == "returned" else "drop a tabled call")
+            else:
+                _work_fence(item["owner"])
+
+        owner = _write_notice(item) if action == "returned" else None
+        if item["kind"] == "call":
+            def save(row):
+                if row["status"] != mesh.TABLED:
+                    raise mesh.closed_error(row)
+                row.update(status="open" if owner else mesh.TABLE_DROPPED,
+                           table=dict(row["table"], state=action, resolvedAt=mesh.now()))
+            mesh.update_decision(item_id, save)
+        else:
+            item.update(state=action, resolvedAt=mesh.now())
+            _write(_work_path(item_id), item)
+
+    if owner:
+        # A live recipient may get the normal inbox pointer. Parked recipients
+        # already have their durable note; never enter deliver's reopen/re-arm path.
+        entry = mesh.load_roster().get(owner)
+        if entry and not mesh.stopped(entry, owner) and not mesh.hold_reason(owner, entry):
+            if entry.get("status") not in ("parked", "done"):
+                mesh.wake(FROM, owner, "[fleet table] Read peer_inbox for %s" % item_id, entry)
+    return True
+
+
+def sweep(items):
+    checks = {}
+    for item in items:
+        trigger = item["trigger"]
+        key = (trigger["kind"], trigger["ref"], item["at"] if trigger["kind"] == "account-reset" else None)
+        if key not in checks:
+            checks[key] = status(item, cached=True)
+        if checks[key] == "ready":
+            try:
+                if _finish(item["id"], "returned", expected=item["token"]):
+                    print("%s returned to %s" % (item["id"], item["owner"]), flush=True)
+            except (OSError, ValueError) as exc:
+                mesh.log("table %s: %s" % (item["id"], exc))
+
+
+def _arg_parser():
+    parser = argparse.ArgumentParser(prog="fleet table", description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    ls = sub.add_parser("ls", help="list tabled items and their trigger status")
+    ls.add_argument("--json", action="store_true")
+    for cmd, label in (("call", "id"), ("work", "title")):
+        p = sub.add_parser(cmd, help="table a " + cmd)
+        p.add_argument(label)
+        when = p.add_mutually_exclusive_group(required=True)
+        when.add_argument("--until", metavar="ISO-TIME", help="date and time with a timezone")
+        when.add_argument("--event", metavar="KIND:REF",
+                          help="account-reset:NAME, call-answered:Qn, goal-done:LANE, issue-closed:OWNER/REPO#N")
+        p.add_argument("--reason", required=True, help="why this is tabled")
+        p.add_argument("--note", default="", help="saved context or current state")
+        p.add_argument("--next", default="", required=cmd == "work", help="next action on return")
+        p.add_argument("--file", action="append", default=[], help="associated path (repeatable)")
+        if cmd == "work":
+            p.add_argument("--owner", help="destination lane (default your own lane, or ROUTE from a human shell)")
+    for cmd, helptext in (("resume", "bring back an item now"), ("drop", "drop an item without answering it")):
+        sub.add_parser(cmd, help=helptext).add_argument("id")
+    reset = sub.add_parser("reset", help="AUTH or the human records a named account's reset time")
+    reset.add_argument("name")
+    reset.add_argument("--at", required=True, metavar="ISO-TIME")
+    return parser
+
+
+def main(argv=None):
+    args = _arg_parser().parse_args(argv)
+    try:
+        if args.cmd == "ls":
+            items = pending()
+            for item in items:
+                item["status"] = status(item)
+            if args.json:
+                print(json.dumps(items))
+            else:
+                for item in items:
+                    trigger = item["trigger"]
+                    print("{id} {kind} {owner} [{status}] {title} | {event} | {reason}".format(
+                        **item, event=trigger["kind"] + ":" + trigger["ref"]))
+                if not items:
+                    print("No tabled items")
+        elif args.cmd in ("resume", "drop"):
+            action = "returned" if args.cmd == "resume" else "dropped"
+            _finish(args.id, action)
+            print("%s %s" % (args.id, action))
+        elif args.cmd == "reset":
+            mesh.side_refuse("record an account reset")
+            role = os.environ.get("FLEET_ROLE")
+            if role != "auth" and (role or os.environ.get("FLEET_NAME")):
+                raise PermissionError("only AUTH or the human records reset times")
+            name, at = _named(args.name), _clock(args.at).isoformat()
+            with _lock():
+                _write(_root() / ("reset-" + name + ".json"), dict(at=at, reportedAt=dt.datetime.now(dt.timezone.utc).isoformat()))
+            print("%s resets at %s" % (name, at))
+        else:
+            item_id = (table_call if args.cmd == "call" else table_work)(args)
+            print("%s tabled" % item_id)
+            import fleet_account_dialog
+            started = fleet_account_dialog.ensure()
+            if started.startswith("WARN"):
+                print(started + "; retry with fleet account-dialog ensure", file=sys.stderr)
+    except PermissionError as exc:
+        print("FAIL %s" % exc, file=sys.stderr)
+        return 4
+    except (OSError, ValueError) as exc:
+        print("FAIL %s" % exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

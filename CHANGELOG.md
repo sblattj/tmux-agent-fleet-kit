@@ -5,6 +5,8 @@
 ### Added
 
 - Set the CLI for desks and lanes in `roles.toml` with `[cli] desks`. Workers inherit it unless `[cli] worker` is set. Set CLI-wide defaults in `[model]` and `[effort]`. New Codex workers default to `gpt-6.2-sol` at medium effort. Launch flags take precedence, `fleet roles show` and `get` report where defaults come from, and a resume keeps the lane’s CLI, effort and any model selected by a flag or file. Claude kit models still follow cost mode. Desk bring-up checks unsupported OUTBOX and resume CLI combinations before starting desks. (#418)
+- `fleet table` saves calls or work with a reason and context until a time, a named account reset, an answered call, a completed lane goal, or a closed GitHub issue (#416). The watcher brings each item back once, including overdue entries after restart. `fleet table ls --json` shows the wait state, and `resume` and `drop` handle items early.
+
 - `fleet burn [--all] [--json]` shows which lanes and desks are using tokens (#415). Each lane has its state, the last hour, the tokens so far and an estimate of what it still uses, with its basis or `unknown`. Each desk has the last hour, the last 24 hours, how many of those hours it was active, and what woke it. Fresh input, cache writes, cache reads and output stay apart. Helpers and side runs count toward their lane. It is read-only and makes no model call. opencode, kiro and agy usage can't be read and says `unknown`, and Claude rows are a floor, since Claude Code writes no usage for some background calls. The Claude weekly limit needs your status line command to save it (README, "Token burn").
 
 ### Fixed

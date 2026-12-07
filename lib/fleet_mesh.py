@@ -3554,7 +3554,7 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered"):
     same call relay once. `extra` fields (answerKind, via, ...) are merged into the record. A call closed as overtaken
     (issue #384) never takes an answer, only_open or not."""
     def fn(target):
-        if target.get("status") == OVERTAKEN or (only_open and target.get("status") != "open"):
+        if target.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED) or (only_open and target.get("status") != "open"):
             raise closed_error(target)
         target.update({"status": status, "answer": answer, "answeredAt": now()})
         if extra:
@@ -3572,6 +3572,12 @@ class AlreadyAnswered(ValueError):
 # row and on the desk's copy.
 
 OVERTAKEN = "overtaken"
+TABLED = "tabled"
+TABLE_DROPPED = "table-dropped"
+
+
+class TabledDecision(AlreadyAnswered):
+    """A tabled or dropped call cannot be answered."""
 OVERTAKEN_FIELDS = ("overtakenReason", "overtakenBy", "overtakenAt")
 
 
@@ -3589,10 +3595,14 @@ def closed_error(row):
     if row.get("status") == OVERTAKEN:
         return Overtaken("%s was %s; nobody answered it, so open a new call if it is still needed" % (
             row.get("id"), overtaken_text(row)))
+    if row.get("status") == TABLED:
+        return TabledDecision("%s is tabled; use fleet table resume %s before answering" % (row.get("id"), row.get("id")))
+    if row.get("status") == TABLE_DROPPED:
+        return TabledDecision("%s was dropped from the table without an answer" % row.get("id"))
     return AlreadyAnswered("%s is already %s" % (row.get("id"), row.get("status")))
 
 
-def overtaken_fence():
+def overtaken_fence(verb="close a call as overtaken"):
     """Only DECIDE, or the human in their own shell (no lane name, no role), closes a call as overtaken."""
     sr = side_run()
     who, role = os.environ.get("FLEET_NAME") or "", os.environ.get("FLEET_ROLE") or ""
@@ -3600,8 +3610,8 @@ def overtaken_fence():
         who = "side run %s" % sr[0]
     elif role in ("", "decide") and who in ("", desk_name()):
         return
-    raise PermissionError("%s can't close a call as overtaken: only %s or the human does; send %s the reason" % (
-        who or "role %s" % role, desk_name(), desk_name()))
+    raise PermissionError("%s can't %s: only %s or the human does; send %s the reason" % (
+        who or "role %s" % role, verb, desk_name(), desk_name()))
 
 
 def inbox_note(frm, to, text):
@@ -3621,18 +3631,20 @@ def inbox_note(frm, to, text):
 def overtaken_wait_line(name, marker):
     """The `fleet tick` line for a lane whose `fleet-goal wait` marker names a call closed as overtaken, else None."""
     rows = decisions()
-    hit, rest = [], []
+    hit, dropped, rest = [], [], []
     for c in (marker or {}).get("calls") or []:
         r = _find_row(rows, c)
         if r and r.get("status") == OVERTAKEN:
             hit.append("%s %s" % (c, overtaken_text(r)))
+        elif r and r.get("status") == TABLE_DROPPED:
+            dropped.append("%s dropped from the table without an answer" % c)
         else:
             rest.append(str(c))
-    if not hit:
+    if not hit and not dropped:
         return None
     if marker.get("prLoopState") == "waiting-on-them":
         rest.append("pr-loop %s" % marker.get("prLoop"))
-    return "OVERTAKEN %s: %s; %s" % (name, "; ".join(hit), "still waits on %s" % " ".join(rest) if rest else
+    return "%s %s: %s; %s" % ("OVERTAKEN" if hit else "TABLE DROPPED", name, "; ".join(hit + dropped), "still waits on %s" % " ".join(rest) if rest else
                                      "no longer waiting on anything (ROUTE: reopen it if work is left)")
 
 
@@ -3653,7 +3665,7 @@ def t_decision_answer(args):
         raise ValueError("`id` and `answer` are required")
     answer = answer_with_text(get_decision(did), answer)  # issue #59: a bare letter relays with its text
     row = get_decision(did)
-    if row is not None and row.get("status") == OVERTAKEN:
+    if row is not None and row.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED):
         raise closed_error(row)
     if row is not None and row.get("status") == "open":
         try:  # issue #140: re-check the subject / TTL before an irreversible pick is marked or relayed
@@ -4256,7 +4268,7 @@ def decision_cli(args):
                 raise ValueError("status must be answered or answered-elsewhere")
             try:
                 r = mark_decision(args[1], args[2], extra={"via": "desk"}, only_open=True, status=st)
-            except Overtaken:
+            except (Overtaken, TabledDecision):
                 raise
             except AlreadyAnswered as e:
                 print("already %s" % e)
@@ -4275,6 +4287,8 @@ def decision_cli(args):
                 if not ln.strip():
                     continue
                 r = get_decision(ln.split("\t", 1)[0])
+                if r and r.get("status") in (TABLED, TABLE_DROPPED):
+                    continue
                 print("%s\t%s" % (ln, _stale().age_text(r) if r and r.get("at") else "age unknown"))
             return 0
         if verb == "check" and len(args) in (3, 4):  # issue #140: desk.sh check <id> <answer> [kind]
@@ -4282,7 +4296,7 @@ def decision_cli(args):
             if r is None:
                 sys.stderr.write("no such decision: %s\n" % args[1])
                 return 1
-            if r.get("status") == OVERTAKEN:  # issue #384: never "ok" to relay a pick on it
+            if r.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED):
                 raise closed_error(r)
             ans = answer_with_text(r, args[2])
             try:

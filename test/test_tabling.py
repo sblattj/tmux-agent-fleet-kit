@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Exercise fleet table through the real CLI and background watcher on a private socket."""
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from no_host_tick import no_host_tick
+from own_tmux import kill_own_tmux
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def stamp(seconds=0):
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=seconds)).isoformat()
+
+
+class TableTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.state = Path(temp.name)
+        self.socket = "table-test-" + uuid.uuid4().hex
+        self.addCleanup(kill_own_tmux, self.socket)
+        self.env = no_host_tick(dict(os.environ), temp.name)
+        for key in ("FLEET_NAME", "FLEET_ROLE", "FLEET_SIDE_ID", "FLEET_DESK_GOAL", "FLEET_DECIDE",
+                    "FLEET_ROUTE", "TMUX", "TMUX_PANE"):
+            self.env.pop(key, None)
+        self.env.update(FLEET_STATE=temp.name, FLEET_TMUX_SOCKET=self.socket, FLEET_TMUX_SESSION="table-test",
+                        FLEET_ACCOUNT_DIALOG_POLL="0.15", FLEET_MESH_PY=str(ROOT / "lib/fleet_mesh.py"),
+                        FLEET_GOAL_BIN=str(ROOT / "bin/fleet-goal"))
+
+    def run_cmd(self, cmd, expected=0, data=None, **env):
+        p = subprocess.run(cmd, env=dict(self.env, **env), input=data, capture_output=True, text=True, timeout=12)
+        self.assertEqual(p.returncode, expected, p.stdout + p.stderr)
+        return p.stdout
+
+    def fleet(self, *args, **kw):
+        return self.run_cmd([str(ROOT / "bin/fleet"), *args], **kw)
+
+    def decision(self, *args, **kw):
+        return self.run_cmd([sys.executable, str(ROOT / "lib/fleet_mesh.py"), "decision", *args], **kw)
+
+    def items(self):
+        return json.loads(self.fleet("table", "ls", "--json"))
+
+    def inbox(self, owner):
+        path = self.state / "inbox" / (owner + ".jsonl")
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def poll(self, condition, limit=8):
+        deadline = time.monotonic() + limit
+        value = condition()
+        while not value and time.monotonic() < deadline:
+            time.sleep(.05)
+            value = condition()
+        self.assertTrue(value, "timed out waiting for condition")
+        return value
+
+    def test_call_survives_downtime_with_options_and_note(self):
+        self.fleet("table", "--help")
+        options = ["(a) Keep", "(b) Change"]
+        cid = self.decision("append", data=json.dumps({
+            "from": "example-lane", "question": "Which example?", "options": options,
+        })).strip()
+        self.assertIn(cid, self.fleet("decisions", "ll"))
+        until = stamp(4)
+        self.fleet("decisions", "snooze", cid, "30")
+        self.assertEqual(json.loads(self.fleet("decisions", "state", "--json"))["snoozed"], 1)
+        self.fleet("table", "call", cid, "--until", until, "--reason", "Waiting on a quota",
+                   "--note", "Keep the two options", "--next", "Review both options")
+        self.assertNotIn(cid, self.fleet("decisions", "ll"))
+        self.assertEqual(self.items()[0]["reason"], "Waiting on a quota")
+        self.fleet("decisions", "pick", cid, "a", expected=3)
+        self.decision("mark", cid, "Keep", expected=1)
+        kill_own_tmux(self.socket)
+        self.poll(lambda: stamp() >= until)
+        self.assertEqual(self.items()[0]["status"], "ready")
+        self.assertFalse(self.inbox("DECIDE"))
+        self.fleet("account-dialog", "ensure")
+        notice = self.poll(lambda: self.inbox("DECIDE"))
+        self.assertEqual(len(notice), 1)
+        self.assertIn("Keep the two options", notice[0]["text"])
+        self.assertIn("Keep the two options", self.fleet("decisions", "ll", "--width", "120"))
+        row = json.loads(self.decision("get", cid))
+        self.assertEqual((row["status"], row["options"], row["answer"]), ("open", options, None))
+        self.assertEqual(self.items(), [])
+        self.fleet("account-dialog", "run", "--once")
+        self.assertEqual(self.inbox("DECIDE"), notice)
+        self.assertFalse((self.state / "decisions-log.jsonl").exists())
+        self.assertEqual(json.loads(self.fleet("decisions", "state", "--json"))["openCount"], 1)
+        self.fleet("decisions", "snooze", cid, "30")
+        self.assertEqual(json.loads(self.fleet("decisions", "state", "--json"))["snoozed"], 1)
+        self.assertEqual(self.items(), [])
+
+    def test_work_waits_for_known_reset_and_returns_to_parked_owner(self):
+        (self.state / "roster.json").write_text(json.dumps({
+            "example-lane": {"status": "parked", "cli": "codex"},
+        }))
+        self.fleet("table", "work", "Check the examples", "--owner", "example-lane",
+                   "--event", "account-reset:examples", "--reason", "Waiting on quota",
+                   "--note", "Draft saved", "--next", "Compare the examples", "--file", "examples.md")
+        item, = self.items()
+        self.assertEqual(item["status"], "unknown")
+        self.fleet("table", "reset", "examples", "--at", stamp(-1), expected=4,
+                   FLEET_ROLE="worker", FLEET_NAME="example-lane")
+        self.fleet("table", "reset", "examples", "--at", stamp(-1))
+        notice, = self.poll(lambda: self.inbox("example-lane"))
+        for part in ("Check the examples", "Draft saved", "Compare the examples", "examples.md"):
+            self.assertIn(part, notice["text"])
+        self.assertEqual(json.loads((self.state / "roster.json").read_text())["example-lane"]["status"], "parked")
+        self.poll(lambda: self.items() == [])
+        self.fleet("account-dialog", "run", "--once")
+        self.assertEqual(len(self.inbox("example-lane")), 1)
+        self.fleet("table", "work", "Next quota cycle", "--owner", "example-lane",
+                   "--event", "account-reset:examples", "--reason", "Waiting on quota", "--next", "Check again")
+        self.assertEqual(self.items()[0]["status"], "unknown")
+
+    def test_call_answer_event_and_manual_actions(self):
+        def call(question):
+            return self.decision("append", data=json.dumps({"from": "example-lane", "question": question,
+                                                           "options": ["(a) Keep", "(b) Change"]})).strip()
+
+        source = call("Has the check finished?")
+        target = call("Which plan should we use?")
+        args = ("table", "call", target, "--event", "call-answered:" + source, "--reason", "Wait for the check")
+        self.fleet(*args, expected=4, FLEET_ROLE="worker", FLEET_NAME="example-lane")
+        self.fleet(*args)
+        self.assertEqual(self.items()[0]["status"], "waiting")
+        self.fleet("decisions", "pick", source, "a")
+        self.poll(lambda: self.inbox("DECIDE"))
+        self.poll(lambda: self.items() == [])
+        self.assertIn(target, self.fleet("decisions", "ll"))
+
+        dropped = call("Do we still need this?")
+        self.fleet("table", "call", dropped, "--until", stamp(60), "--reason", "Decide later")
+        self.fleet("table", "drop", dropped)
+        self.fleet("decisions", "pick", dropped, "a", expected=3)
+        self.assertNotIn(dropped, self.fleet("decisions", "ll"))
+        self.assertEqual(self.items(), [])
+
+        item = self.fleet("table", "work", "Read the draft", "--until", stamp(60), "--owner", "example-lane",
+                          "--reason", "Do it later", "--next", "Open the draft").split()[0]
+        self.fleet("table", "resume", item, expected=4, FLEET_ROLE="worker", FLEET_NAME="other-lane")
+        self.fleet("table", "resume", item, FLEET_ROLE="worker", FLEET_NAME="example-lane")
+        self.fleet("table", "resume", item, expected=1)
+        returned = [row for row in self.inbox("example-lane") if row["from"] == "table"]
+        self.assertEqual(len(returned), 1)
+        self.assertIn("Open the draft", returned[0]["text"])
+
+    def test_goal_and_issue_evidence_fail_closed(self):
+        goal_file = self.state / "example-goal.json"
+        (self.state / "roster.json").write_text(json.dumps({
+            "example-lane": {"status": "parked", "goalFile": str(goal_file)},
+        }))
+        gh = self.state / "gh"
+        gh.write_text("#!/bin/sh\n[ \"$*\" = 'issue view 42 -R demo/examples --json state' ] || exit 8\n"
+                      "cat \"$FLEET_STATE/issue.json\"\n")
+        gh.chmod(0o700)
+        self.env["FLEET_GH_BIN"] = str(gh)
+        for title, event in (("Goal follow-up", "goal-done:example-lane"),
+                             ("Issue follow-up", "issue-closed:demo/examples#42")):
+            self.fleet("table", "work", title, "--event", event, "--reason", "Wait for evidence",
+                       "--next", "Follow up")
+        self.assertEqual([i["status"] for i in self.items()], ["unknown", "unknown"])
+        self.assertFalse(self.inbox("ROUTE"))
+        kill_own_tmux(self.socket)
+        goal = {"phases": [{"id": "P1"}], "gates": {"G1": "proof"}, "done": [{"phase": "P1"}], "openCalls": []}
+        goal_file.write_text(json.dumps(goal))
+        (self.state / "issue.json").write_text('{"state": "OPEN"}')
+        self.assertEqual([i["status"] for i in self.items()], ["waiting", "waiting"])
+        goal["done"].append({"gate": "G1"})
+        goal_file.write_text(json.dumps(goal))
+        (self.state / "issue.json").write_text('{"state": "CLOSED"}')
+        self.fleet("account-dialog", "ensure")
+        self.poll(lambda: len(self.inbox("ROUTE")) == 2)
+        self.assertEqual(self.items(), [])
+
+    def test_desk_mirror_cannot_answer_a_tabled_call(self):
+        goal_file = self.state / "desk.json"
+        self.env["FLEET_DESK_GOAL"] = str(goal_file)
+        self.run_cmd([str(ROOT / "bin/fleet-goal"), "new", str(goal_file), "--goal", "Review examples"])
+        cid = self.fleet("decisions", "desk", "add", "-", "example-lane", "Can we proceed?").strip()
+        self.assertIn(cid, self.fleet("decisions", "desk", "open"))
+        self.fleet("table", "call", cid, "--until", stamp(60), "--reason", "Wait for evidence")
+        self.assertNotIn(cid, self.fleet("decisions", "desk", "open"))
+        self.fleet("decisions", "desk", "answer", cid, "yes", expected=3)
+        self.assertFalse((self.state / "decisions-log.jsonl").exists())
+        self.fleet("table", "resume", cid)
+        self.assertIn(cid, self.fleet("decisions", "desk", "open"))
+        self.fleet("decisions", "desk", "answer", cid, "yes")
+        self.assertEqual(json.loads(self.decision("get", cid))["answer"], "yes")
+
+
+if __name__ == "__main__":
+    unittest.main()

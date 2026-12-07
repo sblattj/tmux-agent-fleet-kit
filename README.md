@@ -861,6 +861,7 @@ fleet decisions report Q12 ok "merged"   # the asker says whether it acted on th
 - **Open calls** are cards, newest on top: the recommended option first and marked `rec`, each option's downside, an own-answer box (Enter sends), and `also asked by` when other lanes asked the same thing (relay targets plus open duplicates of the same question). A click greys the card at once; a pick is idempotent on the call id, so a second click, a second tab or the desk pane answering first relays nothing more (HTTP 409, CLI exit 3).
 - **Relay at click time** to every asker, and to the asker only: a copy to `$FLEET_ROUTE` only with `copyOrchestrator` on (default off; ROUTE reads `decisions-log.jsonl`). One log line per pick in `decisions-log.jsonl`: `{id, at, asker, verbatim, relayedTo}` plus `via:"ui"`, `frontend` (web, cli or tui), `kind` (pick, own, edit, refuse, found), `copiedTo` and `delivery` (each target's own `deliver()` result string).
 - **Overtaken calls** (#384): when events make a call pointless, `fleet decisions overtaken <id> --reason "<why>"` closes it, also when it is stale or its PR moved and a pick would be refused. It is not your answer: no `decisions-log.jsonl` row, no pick forwarded, nothing approved, and a later answer is refused. No lane is woken; each asker finds one inbox line with the reason, `fleet-goal wait` refuses to wait on the call, and `fleet tick` prints `OVERTAKEN <lane>: ...` for a lane already waiting on it. Only DECIDE, or you in your own shell, can run it (exit 4 otherwise).
+- **Table a call** with `fleet table call` to keep its options and a note while it waits for a time or event. See [Tabling calls and work](#tabling-calls-and-work).
 - **Called list** badges come from those strings: `relayed HH:MM`, `queued (no live lane)`, `reopened`, or `relay FAILED` with a Retry button. Retry wakes the failed or queued targets again without writing a second inbox line. `decision_report {id, ok, note}` (or `fleet decisions report`) adds `acted on` / `act failed`.
 - **New calls** slide in, the tab title shows `(n) DECISIONS`, and a desktop notification (Notify button) focuses the card on click. `notifyCommand` in the config runs on each new call while the server is up (`notify: false` turns both off) with `{title}`, `{body}`, `{url}` and `{id}` filled in; `{url}` deep-links to the card (`...?t=<token>#Q12`).
 - **Refresh all** asks ROUTE to have every live lane re-sync, then looks for answers given elsewhere in `refreshSources`. Results go to an A/B page: keep A (the call stays open) or use B (relay the found answer). B needs a second Confirm click, enforced by the server, and rows nobody approves stay open. A B whose quote is not found verbatim in its named source is dropped and counted as `ungrounded: n`.
@@ -882,6 +883,24 @@ Config `$FLEET_STATE/decisions-ui.json` (all optional):
 ```
 
 `jsonl` and `command` sources yield lines (JSON with `text`, `at`, `id`, or plain text) that name a call id; `candidates` yields `{id, quote, path, kind}` rows whose quote must appear verbatim in `path`. Python 3.8+ stdlib only, one static HTML file (`lib/decisions-ui.html`).
+
+### Tabling calls and work
+
+```bash
+fleet table call Q12 --until 2030-01-05T17:00:00Z --reason "Review next week" --note "Keep both options"
+fleet table work "Review the examples" --event account-reset:examples --reason "Quota" \
+  --note "Draft saved" --next "Compare the examples" --file examples.md
+fleet table reset examples --at 2030-01-05T17:00:00Z
+fleet table ls --json
+fleet table resume Q12
+fleet table drop Q12
+```
+
+- `--until` takes a date and time with a timezone. `--event` also accepts `call-answered:Q12`, `goal-done:example-lane`, and `issue-closed:owner/repo#42`. Quote issue refs in the shell. The goal event reads the lane's roster goal file for completed phases and gates and no open calls. The issue event reads GitHub via the existing `gh` account selection.
+- `account-reset:NAME` uses a named reset time recorded by AUTH or the human. It works with any provider that reports a reset time. Record a fresh time for a later reset cycle. A missing, stale, or unreadable reset, goal, call or issue shows `unknown` and stays tabled.
+- A tabled call leaves the open list. DECIDE or the human can table, resume or drop it. On return it opens under its original ID with its options and saved note. Dropping it closes it without an answer. The existing short `fleet decisions snooze` still uses its own timer.
+- Lanes can table, resume and drop their own work. The human and ROUTE can also use `--owner LANE` to assign work to a recipient. The fleet stores the reason, note, next step and file paths in its local state.
+- The background watcher checks tabled items while the fleet is running. It checks overdue entries on restart and writes one inbox message per return. A parked recipient gets the message in `peer_inbox` when it next opens. Returning an item leaves lane lifecycle and approval decisions with their owners.
 
 ## LEARN page
 

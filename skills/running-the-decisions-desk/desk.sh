@@ -82,6 +82,15 @@ not_overtaken() {
   [ -n "$w" ] || w=$(mesh get "$1" 2>/dev/null | jq -r 'select(.status=="overtaken")|.overtakenReason // "no reason kept"') || true
   [ -z "$w" ] || { echo "refused: $1 was closed as overtaken, not answered: $w" >&2; exit 3; }
 }
+not_tabled() {
+  local row st
+  row=$(mesh get "$1" 2>/dev/null) || return 0
+  st=$(jq -r .status <<<"$row")
+  case $st in
+    tabled) echo "refused: $1 is tabled; use fleet table resume $1" >&2; exit 3 ;;
+    table-dropped) echo "refused: $1 was dropped from the table without an answer" >&2; exit 3 ;;
+  esac
+}
 kit_fleet() {  # sets fb
   if [ -x "$here/../../bin/fleet" ]; then fb=$here/../../bin/fleet  # a kit checkout: its own CLI
   elif [ -n "${FLEET_BIN:-}" ]; then fb=$FLEET_BIN
@@ -99,7 +108,7 @@ case $cmd in
         row=$(mesh get "$id") || { echo "refused: $id is not a decisions.jsonl call; a goal-only call uses  desk.sh add" >&2; exit 1; }
         rid=$(jq -r .id <<<"$row")
         [ -z "$(gid "$rid")" ] || { echo "already on the desk: $rid" >&2; exit 1; }
-        not_overtaken "$rid"
+        not_overtaken "$rid"; not_tabled "$rid"
         apply --argjson row "$row" --argjson rt "$rt" --arg chg "Took $rid" --arg why "verbatim from decisions.jsonl" \
           ".[\$k] += [{id:\$row.id,at:(\$row.at // \$now),from:\$row.from,status:\$row.status,question:\$row.question,options:(\$row.options // []),relayTo:(([\$row.from]+\$rt)|map(select(.!=null))|unique)} + (if (\$row.aliases // [])|length>0 then {aliases:\$row.aliases} else {} end)] $log" ;;
   add)  id=$1 from=$2 q=$3; shift 3; rt=$(to_json "$@"); given=$id
@@ -115,8 +124,9 @@ case $cmd in
         apply --arg id "$id" --arg from "$from" --arg q "$q" --argjson rt "$rt" --arg chg "Added $id" --arg why "call from $from" \
           ".[\$k] += [{id:\$id,at:\$now,from:\$from,status:\"open\",question:\$q,relayTo:\$rt}] $log" >/dev/null
         if [ "$given" = "-" ]; then echo "$id"; else echo OK; fi ;;  # add - prints the id it got
-  answer) id=$(need_gid "$1") a=$2; shift 2; rt=$(to_json "$@"); not_overtaken "$id"
+  answer) id=$(need_gid "$1") a=$2; shift 2; rt=$(to_json "$@"); not_overtaken "$id"; not_tabled "$id"
         asker=$(jq -r --arg id "$id" --arg k "$k" '(.[$k] // [])[]|select(.id==$id)|.from // empty' "$f" | head -1)
+        if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" >/dev/null || exit $?; fi
         apply --arg id "$id" --arg a "$a" --argjson rt "$rt" --arg chg "Recorded and relayed $id" --arg why "human typed answer" \
           "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered\"|.answer=\$a|.answeredAt=\$now) | .decisions += [{id:\"D\(.decisions|length+1)\",at:\$now,item:\$id,decision:\$a,answer:\$a,relayedTo:\$rt}] $log" || exit $?
         # shared append-only log ROUTE reads (same line shape as fleet_mesh decision_answer)
@@ -125,13 +135,12 @@ case $cmd in
         extra=${FLEET_DECISION_EXTRA:-}; [ -n "$extra" ] || extra='{}'
         jq -cn --arg id "$id" --arg at "$now" --arg asker "$asker" --arg a "$a" --argjson rt "$rt" --argjson x "$extra" \
           '{id:$id,at:$at,asker:$asker,verbatim:$a,relayedTo:$rt} + $x' >> "$state/decisions-log.jsonl"
-        # one answer closes both stores (issue #58); a goal-only legacy item with no row is left as it was
-        if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" >/dev/null || echo "WARN decisions.jsonl not marked for $id" >&2; fi ;;
-  elsewhere) id=$(need_gid "$1") a=$2; not_overtaken "$id"
+        ;;
+  elsewhere) id=$(need_gid "$1") a=$2; not_overtaken "$id"; not_tabled "$id"
+        if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" answered-elsewhere >/dev/null || exit $?; fi
         apply --arg id "$id" --arg a "$a" --arg chg "$id closed: answered in another session" --arg why "not re-asked" \
-          "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=\$now) $log" || exit $?
-        if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" answered-elsewhere >/dev/null || echo "WARN decisions.jsonl not marked for $id" >&2; fi ;;
-  amend) id=$(need_gid "$1") a=$2; shift 2; not_overtaken "$id"
+          "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=\$now) $log" || exit $? ;;
+  amend) id=$(need_gid "$1") a=$2; shift 2; not_overtaken "$id"; not_tabled "$id"
         st=$(jq -r --arg id "$id" --arg k "$k" '(.[$k] // [])[]|select(.id==$id or ((.aliases // [])|index($id)))|.status // "open"' "$f" | head -1)
         [ -n "$st" ] || { echo "no desk item $id" >&2; exit 2; }
         # issue #60: amend adds to an answer already given; on an open call it would write an answer nobody gave
