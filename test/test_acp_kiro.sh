@@ -101,7 +101,8 @@ t "reopen exits 0" test "$rc" = 0 || echo "$out" | sed 's/^/  | /'
 t "reopen keeps the same lane home" test "$(cj k1 .kiroHome)" = "$LH"
 t "reopen rebuilt the allow-all preset" grep -qx '  - allow-all' "$LH/settings/permissions.yaml"
 t "reopen loads the same session" wait_for '[ "$(store "$SID1" ".loads // 0")" -ge 1 ]'
-t "goalless ACP reopen drops the caller's goal file" test "$(store "$SID1" .loadEnv.FLEET_GOAL_FILE)" = null
+t "goalless ACP reopen drops the caller's goal file" jq -e \
+  '.loadEnv | has("FLEET_GOAL_FILE") and .FLEET_GOAL_FILE == null' "$STUB_ACP_STORE/$SID1.json"
 "$FLEET" stop k1 >/dev/null 2>&1
 
 # ---- (3) goal: kiro's bundled goal workflow, the run_start marker where kiro_probe goal looks, lifecycle sees it

@@ -29,7 +29,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_HUMAN | `the human` | who answers DECIDE calls |
 | FLEET_DECIDE / FLEET_ROUTE | `DECIDE` / `ROUTE` | desk lane names; a send to the retired `DECISIONS` / `ORCHESTRATOR` goes to `DECIDE` / `ROUTE` when the roster has the new desk and no lane under the old name |
 | FLEET_NAME | set by the launcher inside each window | the lane's own name (fleet_mesh.py reads it as the sender) |
-| FLEET_GOAL_FILE | set by the launcher for a lane with a goal file | absolute path from `fleet-goal condition` on launch and the roster on reopen or resume. The path appears in the lane's first prompt. The launcher clears any inherited value. |
+| FLEET_GOAL_FILE | reserved by the launcher | absolute goal path from the condition on launch or the matching CLI and session's roster entry on resume. The path appears in the lane's first prompt. The launcher clears any inherited value and ignores old overrides saved in a launch record. |
 | FLEET_CLAUDE_BIN / FLEET_CODEX_BIN / FLEET_OPENCODE_BIN | `claude` / `codex` / `opencode` on PATH | binaries (tests point them at stubs). Resolution (`lib/fleet_cli_bin.sh`, all five CLIs): the variable (a name or a path), then PATH, then, for a bare name only, `~/.<cli>/bin/<name>` and `~/.local/bin/<name>`. Park refuses a live lane whose binary does not resolve (exit 1, nothing changed) and records the resolved absolute path in `resume` (issue #125) |
 | FLEET_KIRO_BIN | `kiro-cli` | Kiro binary (tests point it at a stub) |
 | KIRO_HOME | `~/.kiro` | Kiro's global dir (sessions, leases, agents, settings, steering); passed to kiro lanes when set; read by install/kiro.sh and bin/fleet-lifecycle |
@@ -203,7 +203,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   (resume: `--resume <id>` and a first prompt if there is a goal file or an explicit resume prompt). Proof: pid by `pgrep -f -- "-n <name> .*<uuid>"`; env from
   `/proc/<pid>/environ` (Linux) or `ps eww -o command= -p <pid>` (macOS) must contain the skip var and lack
   CLAUDE_CODE_CHILD_SESSION; goal mode waits <= 90 s for `Goal set:` in `~/.claude/projects/*/<uuid>.jsonl`.
-- codex: `codex --dangerously-bypass-approvals-and-sandbox [-m <m>] [-C <dir>] "$(cat <txt>)"` (resume: `codex resume <id>`
+- codex: `codex --dangerously-bypass-approvals-and-sandbox [-m <m>] [-C <dir>] "$(cat <txt>)"` (resume: `codex resume <id> [<goal file prompt>]`
   with the same bypass flag). After the TUI is up (pane shows a prompt; wait <= 30 s), the launcher runs
   `tmux send-keys -t <pane> -l "/rename <name>"`, sleeps 1, then sends `Enter` twice with a 1 s gap
   (PROVEN locally: the first Enter can be eaten by the slash-command popup). Session id: newest
@@ -213,7 +213,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   If the folder is untrusted Codex shows "Trust this folder?"; the launcher fails loud with the fix
   (`install/codex.sh --trust <dir>`), it never presses Enter for you.
 - opencode: pick a free port (python3 socket bind 0), `opencode --port <p> [-m <m>] --prompt "$(cat <txt>)" <dir>`
-  (resume: `opencode --port <p> -s <id> <dir>`). Session id: a resume keeps the `<id>` it was given once
+  (resume: `opencode --port <p> [--prompt "<goal file prompt>"] -s <id> <dir>`). Session id: a resume keeps the `<id>` it was given once
   `GET /session/<id>` serves it (#102). A fresh launch (#104) polls `GET http://127.0.0.1:<p>/session` (<= 60 s) for a
   session this launch created: a root session (no `parentID`) whose `directory` is the real path of dir, with
   `time.created` (ms) at or after the launch start, that no other live roster row holds, newest first. A root session

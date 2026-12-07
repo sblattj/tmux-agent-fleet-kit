@@ -803,19 +803,23 @@ cmd_launch() {
   # issue #147: a goal-mode worker's goal file (from the condition fleet-goal writes): its costTag and, under cost
   # mode, its complexity. A relaunch is a resume or a fresh start from the lane's own handoff (fleet reopen,
   # fleet restore, fleet desks up); it and a desk launch are not explicit launches for the spend guard.
-  local gpath= relaunch=0 mgoal= goal_note= resume_text= resumed_mode=
-  if [ "$resume" = 1 ] && [ "$(roster_get "$name" cli)" = "$cli" ] && [ "$(roster_get "$name" session_id)" = "$sid" ]; then
-    resumed_mode=$(roster_get "$name" mode)
-  fi
+  local gpath= relaunch=0 mgoal= goal_note= resume_text= resumed_mode= previous=
   if [ "$mode" = goal ]; then gpath=$(python3 "$ROOT/lib/fleet_items.py" condition-path <<< "$text"); fi
   if [ "$mode" = resume ] || { [ "$mode" = prompt ] && [ "$arg" = "$STATE/handoff/$name.md" ]; } \
      || { [ "$mode" = goal ] && [ "$arg" = "$STATE/handoff/$name.goal.txt" ]; }; then relaunch=1; fi  # goal: fleet reopen --fresh --with-goal (issue #374)
   # A same-session resume or a fresh handoff can carry the previous goal. The lane name alone is insufficient.
-  if [ -z "$gpath" ] && [ "$relaunch" = 1 ] && { [ "$resume" = 0 ] || [ -n "$resumed_mode" ]; }; then
-    gpath=$(roster_get "$name" goalFile)
+  if [ "$relaunch" = 1 ]; then
+    previous=$(jq -c --arg n "$name" --arg cli "$cli" --arg sid "$sid" --argjson r "$resume" \
+      '.[$n] | select(.cli == $cli and ($r == 0 or .session_id == $sid))' "$ROSTER" 2>/dev/null || true)
+  fi
+  if [ -n "$previous" ]; then
+    local previous_mode
+    previous_mode=$(jq -r '.mode // empty' <<< "$previous")
+    [ "$resume" = 0 ] || resumed_mode=$previous_mode
+    [ -n "$gpath" ] || gpath=$(jq -r '.goalFile // empty' <<< "$previous")
     # Older Kiro launches saved the rewritten condition but failed to extract its goal path.
     local previous_prompt=$STATE/launch/$name.txt
-    if [ -z "$gpath" ] && [ -r "$previous_prompt" ] && [ "$(roster_get "$name" mode)" = goal ]; then
+    if [ -z "$gpath" ] && [ -r "$previous_prompt" ] && [ "$previous_mode" = goal ]; then
       gpath=$(python3 "$ROOT/lib/fleet_items.py" condition-path < "$previous_prompt")
     fi
   fi
@@ -1162,7 +1166,7 @@ cmd_launch() {
       # Keep the session writer in the pane process tree so its rollout can establish the session ID.
       if [ "$transport" = tmux ]; then
         cmd="$cmd --no-daemon"
-        if [ "$mode" = goal ] || { [ "$resume" = 1 ] && [ "$(roster_get "$name" mode)" = goal ]; }; then
+        if [ "$mode" = goal ] || [ "$resumed_mode" = goal ]; then
           cmd="$cmd --enable goals -c disable_paste_burst=true"
         fi
       fi
