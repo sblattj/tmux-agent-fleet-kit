@@ -51,12 +51,19 @@ L="interrupted before the stop"; bg stop restart; t "$L: the relay agent is stop
 eq "$L: exit code" 130 "$RC"; t "$L: says the server was not stopped" said "The server was not stopped"
 t "$L: the relay agent is back" test -e "$T/relay.up"; t "$L: no hold, no record" test ! -e "$FLEET_STATE/restart-hold.json" -a ! -e "$FLEET_STATE/restart.json"
 eq "$L: same server" "$old" "$(srv)"; t "$L: the fleet is up" allup
+L="interrupted right before the kill, slow relay"; touch "$T/relay.slow"; bg kill restart; kill -TERM "$BG"; go; rm -f "$T/relay.slow"
+eq "$L: exit code" 130 "$RC"; t "$L: says the server was not stopped" said "The server was not stopped"; t "$L: the relay agent is back" test -e "$T/relay.up"
+t "$L: no hold, no record" test ! -e "$FLEET_STATE/restart-hold.json" -a ! -e "$FLEET_STATE/restart.json"; eq "$L: same server" "$old" "$(srv)"; t "$L: the fleet is up" allup
+L="background command"; mkdir -p "$FLEET_CLAUDE_HOME/sessions"
+printf '{"sessionId":"%s","status":"shell","statusUpdatedAt":2}\n' "$(get ${P}GOAL session_id)" > "$FLEET_CLAUDE_HOME/sessions/1.json"
+rr 0 "" --check; t "$L: the plan names the lane" said "ends with the server: ${P}GOAL"; rm -f "$FLEET_CLAUDE_HOME/sessions/1.json"
 
 echo "---- a side run ends in the middle of a restart"
 notified() { [ -n "$("$FLEET" side show "$1" | jq -r '.notifiedAt // ""')" ]; }
 logged() { grep -q "side watch $1: notified" "$FLEET_STATE"/log/*; }
 inbox() { grep -c "side:$1" "$FLEET_STATE/inbox/ROUTE.jsonl" 2>/dev/null; }
 side() { sleep 900 & SP=$!; SIDE=$("${RST_KIT:-$KIT}/bin/fleet" side start --parent ROUTE --host test --pid $SP --bound 20m); }
+sleep 901 & KP=$!; KEEP=$("$FLEET" side start --parent ${P}GOAL --host test --pid $KP --bound 20m); KEEP=${KEEP%% *}
 L="side run"; side; rm -f "$T/relay.log"; bg pane-ids restart
 kill $SP; wait $SP 2>/dev/null; t "$L: its message was handled" waitfor logged "$SIDE"
 eq "$L: the message is in ROUTE's inbox" 1 "$(inbox "$SIDE")"
@@ -67,6 +74,8 @@ FLEET_RESTART_TEST=$G "$FLEET" restart --no-proof < /dev/null > "$T/o2" 2>&1; t 
 go; eq "$L: exit code" 0 "$RC" || cat "$T/o"; good
 t "$L: a new server" test "$(srv)" != "$old"; t "$L: ROUTE was woken for the message" said "messages waited for ROUTE"
 eq "$L: the message came once" 1 "$(inbox "$SIDE")"
+t "$L: a lane's own side run goes on" kill -0 $KP; kill $KP; wait $KP 2>/dev/null
+t "$L: and the lane hears when it ends" waitfor grep -q "side:$KEEP" "$FLEET_STATE/inbox/${P}GOAL.jsonl"
 eq "$L: the relay agent was stopped and started" "stop start --parent ROUTE " "$(tr '\n' ' ' < "$T/relay.log")"
 for x in "the old server is gone (pid $old)" "one process per desk (3 running)" "every desk is alive on its own session" "no live pane id is shared" \
   "every lane that was live is back: 2 of 2" "the relay agent is back" "the other tmux servers are still there" "the gateway answered a model call from the new server"; do t "$L: PASS $x" said "PASS $x"; done

@@ -2300,7 +2300,7 @@ cmd_restore() {
         if [ "$dry" = 1 ]; then echo "would run: fleet park $n --no-compact; fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
         # the marker makes a rerun finish a lane whose park worked but whose reopen did not
         roster_merge "$n" '{"restorePending":true}'
-        if FLEET_ROLE= bash "$HERE/fleet-lifecycle" park "$n" --no-compact --force && FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
+        if FLEET_ROLE= bash "$HERE/fleet-lifecycle" park "$n" --no-compact --force ${FLEET_RESTORE_WAS_LIVE:+--keep-sides} && FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
           roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
         else echo "FAIL $n not restored"; failed="$failed $n"
         fi ;;

@@ -62,8 +62,8 @@ F=$T/relay
 case \$2 in
   status) if [ -f \$F.up ]; then echo "relay agent: alive, status ok"; else echo "relay agent: dead, status stopped"; fi ;;
   stop) [ ! -f \$F.nostop ] || { echo "will not stop"; exit 1; }
-    echo stop >> \$F.log; rm -f \$F.up ;;
-  start) echo "start \$3 \$4" >> \$F.log; [ ! -f \$F.nostart ] || exit 1; touch \$F.up ;;
+    echo stop >> \$F.log; if [ -f \$F.slow ]; then (sleep 3; rm -f \$F.up) > /dev/null 2>&1 & else rm -f \$F.up; fi ;;
+  start) [ ! -f \$F.up ] || { echo "already running"; exit 1; }; echo "start \$3 \$4" >> \$F.log; [ ! -f \$F.nostart ] || exit 1; touch \$F.up ;;
 esac
 EOF
 chmod +x "$T/bin"/*

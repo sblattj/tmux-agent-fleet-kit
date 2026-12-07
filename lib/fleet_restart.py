@@ -115,7 +115,8 @@ class Restart:
         self.rec, self.before = {}, {}  # this restart's record, and the unfinished one it found
         self.stage = "look"
         self.touched = False            # the old server was stopped, or there was none: from here on a rerun goes on
-        self.relay_stopped = False
+        self.relay_stopped, self.relay_wait = False, 45
+        self.stopping = None            # (the old server, its panes) once kill-server is next
         self.beat_stop = threading.Event()
         self.hold_lock = threading.Lock()
         self.child = None
@@ -224,6 +225,17 @@ class Restart:
                 out.append("%s  %s" % (p["where"], pane))
         return out
 
+    def background(self, live):
+        """The live Claude lanes whose session says a background command runs (issue #390): it ends with the server."""
+        home = os.environ.get("FLEET_CLAUDE_HOME") or os.path.expanduser("~/.claude")
+        last = {}
+        for f in glob.glob(os.path.join(home, "sessions", "*.json")):
+            d = hold.read_json(f)
+            t = str(d.get("statusUpdatedAt") or "")
+            if t >= last.get(d.get("sessionId"), ("", ""))[0]:
+                last[d.get("sessionId")] = (t, d.get("status"))
+        return sorted(n for n, e in live.items() if e["session_id"] and last.get(e["session_id"], ("", ""))[1] == "shell")
+
     def no_prompts(self):
         hit = self.prompts()
         if hit:
@@ -244,6 +256,15 @@ class Restart:
     def relay_up(self):
         return os.path.isfile(os.path.join(self.state, "relay.json")) and \
             self.run_fleet("relay", "status")[1].startswith("relay agent: alive")
+
+    def relay_down(self, secs=45):
+        """fleet relay stop can return while the agent still finishes its last round."""
+        until = time.time() + secs
+        while self.relay_up():
+            if time.time() > until:
+                return False
+            time.sleep(0.3)
+        return True
 
     def relay_start(self):
         route = [n for n, e in sorted(self.roster().items()) if e.get("role") == "route"]
@@ -393,6 +414,9 @@ class Restart:
             say("panes that will be stopped:")
             for p, d in panes.items():
                 say("  %s  %s" % (d["where"], p))
+            bg = self.background(live)
+            if bg:
+                say("WARN a background command runs in these and ends with the server: %s" % " ".join(bg))
         back = dict(live, **self.before.get("live", {}))
         desks = sorted(n for n, d in back.items() if d["role"] in DESK_ROLES)
         say("desks that come back: %s" % (" ".join(desks) or "those fleet restore finds dead"))
@@ -448,7 +472,8 @@ class Restart:
         self.save(relayWasUp=True)
         self.relay_stopped = True
         rc, out = self.run_fleet("relay", "stop")
-        if rc != 0 or self.relay_up():
+        if rc != 0 or not self.relay_down():
+            self.relay_wait = 0
             raise Stop("the relay agent did not stop: %s" % (out.strip().splitlines() or ["no output"])[-1])
         say("stopped")
 
@@ -463,7 +488,9 @@ class Restart:
         now = self.server()
         if not now or now["pid"] != cur["pid"]:
             raise Stop("the server changed while we looked. Run fleet restart again.")
+        self.stopping = (cur, set(self.panes()))
         self.touched = True
+        self.pause("kill")
         ok, err = self.tm("kill-server")
         until = time.time() + 30
         while hold.runs(cur) and time.time() < until:
@@ -474,7 +501,24 @@ class Restart:
 
     def end_old_lanes(self):
         """A CLI can ignore the hang-up, and two copies of one session must never run."""
-        left = [p for p in self.rec["procs"] if hold.runs(p)]
+        self.end(self.rec["procs"])
+
+    def end_half_started(self):
+        """A restore that was cut off can leave a lane's pane that no roster row names yet (the row comes last). The next
+        restore would start a second copy on the same session, so end that one first."""
+        table, rows, procs = ps_table(), self.roster(), []
+        for pane, p in self.panes().items():
+            cmd = table.get(p["pid"], (0, ""))[1]
+            n = next((n for n, e in rows.items() if e.get("pane") != pane and e.get("transport") != "acp"
+                      and self.script_of(n).search(cmd)), None)
+            if n:
+                say("%s was only half started (pane %s): ending that copy" % (n, pane))
+                procs += [proc(q) for q, (pp, _) in table.items() if q == p["pid"] or pp == p["pid"]]
+                self.tm("kill-pane", "-t", pane)
+        self.end([p for p in procs if p])
+
+    def end(self, procs):
+        left = [p for p in procs if hold.runs(p)]
         try:
             first = float(os.environ.get("FLEET_STOP_WAIT") or 10)
         except ValueError:
@@ -548,6 +592,7 @@ class Restart:
 
     def restore(self):
         step("fleet restore: desks, then the lanes that were live")
+        self.end_half_started()
         log = os.path.join(self.rec["backup"], "restore.log")
         say("The first minutes can print nothing while it plans. Leave it running.\nlog: %s" % log)
         env = dict(self.env, FLEET_RESTART_TOKEN=self.token, FLEET_RESTORE_WAS_LIVE=" ".join(sorted(self.rec["live"])))
@@ -640,8 +685,12 @@ class Restart:
             copies = self.copies(n, e, table)
             if copies != 1 and e.get("transport") != "acp":
                 many.append("%s has %d" % (n, copies))
-        out.append(("FAIL", "not one process per desk: " + ", ".join(many), False) if many
-                   else ("PASS", "one process per desk (%d running)" % up, False))
+        for n in lanes:
+            e = rows.get(n) or {}
+            if e.get("transport") != "acp" and self.on_server(n, e, panes, table) and self.copies(n, e, table) != 1:
+                many.append("%s has %d" % (n, self.copies(n, e, table)))
+        out.append(("FAIL", "not one process per desk and lane: " + ", ".join(many), False) if many
+                   else ("PASS", "one process per desk (%d running) and per lane" % up, False))
         note = " (%s)" % ", ".join(noted) if noted else ""
         out += [("FAIL", "desk " + t, again) for t, again in bad] or \
             [("PASS", "every desk is alive on its own session%s" % note, False)]
@@ -826,12 +875,22 @@ class Restart:
         """A stop on the way. Before the old server was touched everything is put back; after that a rerun goes on."""
         self.end_child()
         say("\nSTOP: %s" % why)
+        if self.touched and self.stopping and self.stage == "stop":
+            cur, panes = self.stopping
+            until = time.time() + 5
+            while hold.runs(cur) and time.time() < until:
+                time.sleep(0.1)
+            now = self.server()
+            # kill-server was not sent, or did nothing: the old fleet runs on
+            self.touched = not (now and now["pid"] == cur["pid"] and panes and panes <= set(self.panes()))
         if not self.rec or not hasattr(self, "me"):
             say("Nothing was stopped or changed.")
         elif not self.touched:
             back = True
-            if self.relay_stopped and not self.relay_up():
-                back = self.relay_start()[0] == 0
+            if self.relay_stopped:
+                # one that was told to stop can still be up for a moment, and only a start lifts the relay's own stop hold
+                self.relay_down(self.relay_wait)
+                back = self.relay_start()[0] == 0 or self.relay_up()
             self.hold_off()
             if self.before:
                 hold.write_json(hold.run_path(), self.before)
