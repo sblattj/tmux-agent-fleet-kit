@@ -513,5 +513,50 @@ class TokenReports(Base):
         self.assertIsNone(hourly["hours"][-1]["observed"])
 
 
+    def test_weekly_history_is_bounded_in_text_and_json_with_opt_in_for_all(self):
+        self.rollout("s1", [self.count((41 - i) * 60, 0, 0, 0, pct=i // 2) for i in range(42)])
+        d = json.loads(self.cli("weekly", "--json"))
+        self.assertEqual(d["accounts"]["codex"]["historyOmitted"], 21)
+        self.assertEqual(len(d["accounts"]["codex"]["history"]), 21)
+        self.write(os.path.join(self.state, "burn-weekly.jsonl"), [
+            {"account": "sample", "at": iso(NOW - 3600 + i * 60), "usedPercent": i,
+             "resetsAt": iso(NOW + 86400)} for i in range(41)
+        ])
+        d = json.loads(self.cli("weekly", "--json"))["accounts"]["sample"]
+        self.assertEqual((len(d["history"]), d["historyOmitted"]), (30, 11))
+        self.assertEqual(d["history"][-1], d["latest"])
+        self.assertIn("30 changes", self.cli("weekly"))
+        d = json.loads(self.cli("weekly", "--all-history", "--json"))["accounts"]["sample"]
+        self.assertEqual((len(d["history"]), d["historyOmitted"]), (41, 0))
+        self.assertIn("--all-history", self.cli("weekly", "--help"))
+
+    def test_codex_groups_reset_jitter_and_ignores_small_interleaved_stale_snapshots(self):
+        def reading(ago, used, jitter):
+            row = self.count(ago, 0, 0, 0, pct=used)
+            row["payload"]["rate_limits"]["primary"]["resets_at"] += jitter
+            return row
+
+        self.rollout("s1", [reading(36000, 40, 2), reading(7200, 59, 5), reading(0, 60, 0)])
+        self.rollout("s2", [reading(36000, 40, 4), reading(3600, 58, 4)])
+        a = json.loads(self.cli("weekly", "--json"))["accounts"]["codex"]
+        self.assertEqual(a["remainingPercent"], 40)
+        self.assertEqual(a["estimate"]["runOutAt"], "2026-12-02T08:00:00Z")
+        self.assertEqual(len({r["resetsAt"] for r in a["history"]}), 1)
+        self.assertEqual(len([r for r in a["history"] if r["at"] == iso(NOW - 36000).replace(".000", "")]), 1)
+
+    def test_codex_large_drop_starts_a_new_segment_without_averaging_previous_account(self):
+        self.rollout("s1", [self.count(36000, 0, 0, 0, pct=80), self.count(18000, 0, 0, 0, pct=85),
+                            self.count(3600, 0, 0, 0, pct=20), self.count(0, 0, 0, 0, pct=10)])
+        a = json.loads(self.cli("weekly", "--json"))["accounts"]["codex"]
+        self.assertEqual(a["remainingPercent"], 90)
+        self.assertIsNone(a["estimate"]["runOutAt"])
+        self.assertIn("two readings", a["estimate"]["basis"])
+        self.rollout("s1", [self.count(36000, 0, 0, 0, pct=80), self.count(18000, 0, 0, 0, pct=85),
+                            self.count(3600, 0, 0, 0, pct=10), self.count(0, 0, 0, 0, pct=20)])
+        a = json.loads(self.cli("weekly", "--json"))["accounts"]["codex"]
+        self.assertEqual(a["remainingPercent"], 80)
+        self.assertEqual(a["estimate"]["runOutAt"], "2026-12-01T20:00:00Z")
+
+
 if __name__ == "__main__":
     unittest.main()

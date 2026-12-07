@@ -14,6 +14,9 @@ from fleet_side_usage import result_tokens
 
 ACCOUNT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 READABLE = ("claude", "codex")
+HISTORY_LIMIT = 30
+RESET_JITTER_SECONDS = 60
+CODEX_STALE_POINTS = 1
 
 
 def fleet_name():
@@ -165,16 +168,41 @@ def record(account, now, parser):
         parser.error("cannot write the weekly history; check FLEET_STATE permissions")
 
 
-def project(latest, window):
-    at, used, resets = latest
+def normalize_history(samples, since, until):
+    """Group resets that wobble by seconds and keep one reading per timestamp in each window."""
+    valid = [s for s in samples if since <= s[0] <= until and s[2] - burn.WEEK <= s[0] <= s[2]]
+    resets = {}
+    anchor = None
+    for reset in sorted({s[2] for s in valid}):
+        if anchor is None or reset - anchor > RESET_JITTER_SECONDS:
+            anchor = reset
+        resets[reset] = anchor
+    unique = {(at, resets[reset]): (at, used, resets[reset]) for at, used, reset in valid}
+    return sorted(unique.values(), key=lambda s: (s[0], s[2]))
+
+
+def projection_segment(history, resets, stale_points):
+    """Ignore small Codex regressions from stale rollouts. A larger drop starts a new segment."""
+    segment, stale = [], 0
+    for reading in history:
+        if reading[2] != resets:
+            continue
+        if segment and reading[1] < segment[-1][1]:
+            if segment[-1][1] - reading[1] <= stale_points:
+                stale += 1
+                continue
+            segment = []
+        segment.append(reading)
+    return segment, stale
+
+
+def project(segment):
+    at, used, resets = segment[-1]
     if used >= 100:
         return {"runOutAt": None, "basis": "already exhausted at the latest reading"}
-    valid = [s for s in window if s[2] == resets]
-    if len(valid) < 2:
-        return {"runOutAt": None, "basis": "needs two readings for the current reset"}
-    if any(a[1] > b[1] for a, b in zip(valid, valid[1:])):
-        return {"runOutAt": None, "basis": "readings for the current reset went down"}
-    first_at, first_used, _ = valid[0]
+    if len(segment) < 2:
+        return {"runOutAt": None, "basis": "needs two readings in the current usage segment"}
+    first_at, first_used, _ = segment[0]
     if first_used == used:
         return {"runOutAt": None, "basis": "no increase measured"}
     projected = at + (100 - used) * (at - first_at) / (used - first_used)
@@ -182,7 +210,17 @@ def project(latest, window):
             "basis": "rate from " + burn.iso(first_at) + ("; beyond reset" if projected >= resets else "")}
 
 
-def weekly_report(since, until, now, source):
+def recent_changes(history):
+    changes = []
+    for sample in history:
+        if changes and changes[-1][1:] == sample[1:]:
+            changes[-1] = sample
+        else:
+            changes.append(sample)
+    return changes[-HISTORY_LIMIT:]
+
+
+def weekly_report(since, until, now, source, all_history):
     _, _, codex = burn.codex_read(set(), now, since=since, include_archive=True, usage=False)
     claude = burn.claude_limit_sample()
     accounts = {"codex": codex, "claude": [claude] if claude else []}
@@ -205,18 +243,21 @@ def weekly_report(since, until, now, source):
 
     d = envelope(since, until)
     d["sourceUnavailable"] = unavailable
+    d["historyMode"] = "all" if all_history else "changes"
+    d["historyLimit"] = None if all_history else HISTORY_LIMIT
     d["accounts"] = {}
     for name, samples in sorted(accounts.items()):
-        # A last-written correction for one reading wins. Do not average readings across a reset.
-        unique = {(s[0], s[2]): s for s in samples if since <= s[0] <= until and s[2] - burn.WEEK <= s[0] <= s[2]}
-        history = sorted(unique.values(), key=lambda s: (s[0], s[2]))
-        active = [s for s in history if s[2] > until]
-        latest = active[-1] if active else None
-        item = {"history": [sample_row(s) for s in history], "latest": None, "remainingPercent": None,
+        history = normalize_history(samples, since, until)
+        shown = history if all_history else recent_changes(history)
+        item = {"history": [sample_row(s) for s in shown], "historyOmitted": len(history) - len(shown),
+                "latest": None, "remainingPercent": None, "staleReadingsIgnored": 0,
                 "estimate": {"runOutAt": None, "basis": "no reading for the current weekly window"}}
-        if latest is not None:
+        active = [s for s in history if s[2] > until]
+        if active:
+            segment, stale = projection_segment(history, active[-1][2], CODEX_STALE_POINTS if name == "codex" else 0)
+            latest = segment[-1]
             item.update(latest=sample_row(latest), remainingPercent=max(0, 100 - latest[1]),
-                        estimate=project(latest, history))
+                        staleReadingsIgnored=stale, estimate=project(segment))
         d["accounts"][name] = item
     return d
 
@@ -224,6 +265,10 @@ def weekly_report(since, until, now, source):
 def show(mode, d):
     print("%s | %s to %s UTC" % (d["fleet"] or "unnamed fleet", d["range"]["since"], d["range"]["until"]))
     if mode == "weekly":
+        if d["historyLimit"] is None:
+            print("History: all readings after deduplication")
+        else:
+            print("History: up to %d changes per account; use --all-history for every reading" % d["historyLimit"])
         for name, account in d["accounts"].items():
             left, estimate = account["remainingPercent"], account["estimate"]
             print("%s weekly share left: %s | run-out estimate: %s (%s)" % (
@@ -231,6 +276,10 @@ def show(mode, d):
                 estimate["runOutAt"] or "unknown", estimate["basis"]))
             for row in account["history"]:
                 print("  %s: %g%% left, resets %s" % (row["at"], row["remainingPercent"], row["resetsAt"]))
+            if account["historyOmitted"]:
+                print("  %d older or repeated readings omitted" % account["historyOmitted"])
+            if account["staleReadingsIgnored"]:
+                print("  Ignored %d stale readings for the current share and estimate" % account["staleReadingsIgnored"])
         for label in d["sourceUnavailable"]:
             print("%s unavailable; see fleet burn weekly --help" % label)
         return
@@ -275,9 +324,15 @@ def main(argv, now):
     parser.add_argument("--json", action="store_true", help="machine-readable report; null is unknown")
     if mode == "weekly":
         parser.add_argument("--source", help="optional JSONL history file; records have account, at, usedPercent, resetsAt")
+        parser.add_argument("--all-history", action="store_true",
+                            help="show every deduplicated reading in text and JSON (default: up to %d changes per account)"
+                                 % HISTORY_LIMIT)
     args = parser.parse_args(rest)
     since, until = select_window(args, parser, now)
-    d = weekly_report(since, until, now, args.source) if mode == "weekly" else usage_report(mode, since, until, now)
+    if mode == "weekly":
+        d = weekly_report(since, until, now, args.source, args.all_history)
+    else:
+        d = usage_report(mode, since, until, now)
     if args.json:
         print(json.dumps(d, indent=1, allow_nan=False))
     else:
