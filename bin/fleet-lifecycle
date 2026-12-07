@@ -130,6 +130,9 @@ roster_get() {
 }
 
 . "$HERE/../lib/fleet_roster.sh"  # issue #224: roster_merge / roster_del, every roster write under one lock
+FLEET_MOVE_LIB=$HERE/../lib
+. "$FLEET_MOVE_LIB/fleet_move.sh"
+
 
 poll() { # "<shell command>" seconds [step]: run it every step seconds (default 0.2) until it succeeds or time is up
   local cmd=$1 secs=$2 step=${3:-0.2} end
@@ -1341,7 +1344,9 @@ def cmd_scan(args):
         ps = subprocess.run(["ps", "-axo", "pid=,args="], stdout=subprocess.PIPE, universal_newlines=True).stdout
     except OSError:
         ps = ""
-    gone = [f for f in fs if not f["paneAlive"]]
+    # The move transaction owns cleanup of its provisional pane while the roster still points at the source.
+    gone = [f for f in fs if not f["paneAlive"] and not os.path.isfile(
+        os.path.join(STATE, "moves", f["name"], "transaction.json"))]
     # issue #304: a hit must be THIS fleet's. The wrapper matches by its full canonical path <state>/launch/<lane>.sh,
     # never a bare "/launch/<lane>.sh" substring; any other hit is dropped on positive evidence that it belongs to
     # another fleet (its FLEET_STATE env or an ancestor wrapper under another state dir, lib/fleet_name_holder.py #167).
@@ -1619,8 +1624,9 @@ def cmd_handoff(args):
     for i, a in enumerate(last, 1):
         lines.append("%d. %s" % (i, clip(a).replace("\n", "\n   ")))
     lines += ["", "## Files touched"] + (["- " + x for x in files] or ["(none recorded)"])
-    with open(out, "w") as fh:
-        fh.write("\n".join(lines) + "\n")
+    if out != "-":
+        with open(out, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
 
 
 def opencode_messages(e):
@@ -1852,6 +1858,10 @@ def cmd_restoreplan(args):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "move-goal-state":
+        with open(os.environ["FLEET_MOVE_STAGE"]) as f:
+            print(goal_state(json.load(f)[sys.argv[2]])[0])
+        sys.exit()
     {"tick": cmd_tick, "facts": cmd_facts, "scan": cmd_scan, "handoff": cmd_handoff,
      "compactcount": cmd_compactcount, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait,
      "swapped": cmd_swapped}[sys.argv[1]](sys.argv[2:])
@@ -1873,10 +1883,15 @@ cmd_tick() {
 }
 
 cmd_handoff() {
-  [ $# -ge 1 ] || usage
+  [ $# -ge 1 ] && [ $# -le 2 ] || usage
   local name=$1 out
   need jq; need python3
   has_lane "$name" || die "no lane named $name in the roster"
+  if [ "${2:-}" = --check ]; then
+    pyh handoff "$name" - || die "could not build a handoff for $name"
+    return
+  fi
+  [ $# = 1 ] || usage
   mkdir -p "$STATE/handoff"
   out=$STATE/handoff/$name.md
   pyh handoff "$name" "$out" || die "could not build a handoff for $name"
@@ -1885,6 +1900,7 @@ cmd_handoff() {
 }
 
 cmd_park() {
+  local original_argv=("$@")
   local name= compact=1 keep= force=0 night=false v prl pane cli pid panepid clipid= facts gs last res args before after= cjson=null
   while [ $# -gt 0 ]; do
     case $1 in
@@ -1898,6 +1914,7 @@ cmd_park() {
   done
   [ -n "$name" ] || usage
   role_guard park
+  lock_lane_command "$name" "$HERE/fleet-lifecycle" park "${original_argv[@]}"
   need jq; need python3
   has_lane "$name" || die "no lane named $name in the roster"
   if desk_is_off "$name"; then :  # issue #268: fleet desks off parks any desk it turned off
@@ -2099,6 +2116,7 @@ goal_active() { # name -> 0 when the lane's goal is active now: the state park a
 }
 
 cmd_reopen() {
+  local original_argv=("$@")
   local name= fresh=0 withgoal=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout natv=0
   while [ $# -gt 0 ]; do
     case $1 in
@@ -2127,6 +2145,7 @@ cmd_reopen() {
   fi
   need jq
   has_lane "$name" || die "no lane named $name in the roster"
+  [ "$natv" = 1 ] || lock_lane_command "$name" "$HERE/fleet-lifecycle" reopen "${original_argv[@]}"
   ! desk_is_off "$name" || die "$name is off (fleet desks off): fleet desks on $name brings it back"  # issue #268
   status=$(roster_get "$name" status)
   # issue #129: fleet stop kills the pane but leaves the row live; a live row whose pane is gone is a stopped lane
@@ -2311,6 +2330,7 @@ cmd_restore() {
 }
 
 cmd_forget() {
+  local original_argv=("$@")
   local name= force=0 pane ts d f t
   while [ $# -gt 0 ]; do
     case $1 in
@@ -2323,6 +2343,7 @@ cmd_forget() {
   role_guard forget
   need jq
   has_lane "$name" || die "no lane named $name in the roster"
+  lock_lane_command "$name" "$HERE/fleet-lifecycle" forget "${original_argv[@]}"
   pane=$(roster_get "$name" pane)
   if lane_alive "$name" "$pane"; then
     [ "$force" = 1 ] || die "lane $name is live (pane $pane); fleet stop $name first, or pass --force"
@@ -2427,6 +2448,10 @@ case $sub in
   reopen) cmd_reopen "$@" ;;
   cleanup) cmd_cleanup "$@" ;;
   handoff) cmd_handoff "$@" ;;
+  move-goal-state)
+    [ $# = 1 ] && lane_lock_inherited "$1" && [ "${FLEET_MOVE_STAGE:-}" -ef "$STATE/moves/$1/roster.json" ] \
+      || die "move-goal-state is internal to CLI moves"
+    pyh move-goal-state "$@" ;;
   forget) cmd_forget "$@" ;;
   restore) cmd_restore "$@" ;;
   -h|--help|help) usage ;;

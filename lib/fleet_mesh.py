@@ -1740,6 +1740,8 @@ def reopen_or_heal(frm, to, entry):
     detail) when it could not be brought back. Issue #337: a row that only says parked over a live lane is healed and
     woken with no reopen; a reopen the launcher refuses as already live is checked the same way (a launch can land
     between the read and the reopen). Shared by deliver() and fleet_decisions.rewake()."""
+    if move_pending(to):
+        return None, entry, "CLI move in progress; queued in the lane inbox"
     if live_despite_status(to, entry):
         heal_live(to)
         log("deliver %s -> %s row said %s, lane is live: healed, no reopen" % (frm, to, entry.get("status") or "live"))
@@ -1748,9 +1750,9 @@ def reopen_or_heal(frm, to, entry):
     log("deliver %s -> %s reopen ok=%s %s" % (frm, to, ok, detail))
     if ok:
         return "reopened %s; " % to, load_roster().get(to) or entry, None
-    if detail.startswith(ALREADY_LIVE):
-        fresh = load_roster().get(to) or entry
-        if live_despite_status(to, fresh):
+    fresh = load_roster().get(to) or entry
+    if detail.startswith(ALREADY_LIVE) or fresh.get("lastCliMove") != entry.get("lastCliMove"):
+        if not move_pending(to) and live_despite_status(to, fresh):
             heal_live(to)
             log("deliver %s -> %s reopen refused as already live and the lane is: healed" % (frm, to))
             return "", load_roster().get(to) or fresh, None
@@ -1766,10 +1768,16 @@ def _read_state_json(fname):
         return {}
 
 
+def move_pending(to):
+    return os.path.isfile(os.path.join(state_dir(), "moves", _check_name(to), "transaction.json"))
+
+
 def hold_reason(to, entry):
     """Why a message to <to> is held in its inbox with no reopen and no wake, or None. Issue #268: a desk turned off
     with `fleet desks off` stays off until `fleet desks on`. Issue #269: a lane `fleet night on` parked (roster
     nightParked) stays parked while night mode is on; `fleet night off` brings it back."""
+    if move_pending(to):
+        return "%s has a CLI move in progress; queued in the lane inbox" % to
     if str(to).upper() in _read_state_json("desks-off.json"):
         return "%s is off (fleet desks off): queued, no reopen; fleet desks on %s brings it back" % (to, to)
     if isinstance(entry, dict) and entry.get("nightParked") is True and entry.get("status") == "parked" \
@@ -1816,8 +1824,13 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
     if native:
         rec["native"] = "pending"
     _append_line(_inbox_path(to), json.dumps(rec))
-    if frm != to:
+    if frm != to and not move_pending(to):
         maybe_rearm(frm, to, text, entry, record_only)  # issue #259: a message that can unblock a GOAL WAIT re-arms
+    if held and "CLI move in progress" in held and not move_pending(to):
+        # The roster commit may have completed while the inbox append was waiting on its lock.
+        entry = load_roster().get(to) or entry
+        is_stopped = stopped(entry, to)
+        held = hold_reason(to, entry)
     if held:
         log("deliver %s -> %s held: %s" % (frm, to, held))
         return "delivered %s -> %s (inbox written; %s)" % (frm, to, held)

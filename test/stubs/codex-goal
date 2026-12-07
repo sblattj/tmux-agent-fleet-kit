@@ -12,12 +12,14 @@ import time
 import tty
 import uuid
 
-name = os.environ["FLEET_NAME"]
 state = pathlib.Path(os.environ["FLEET_STATE"])
 home = pathlib.Path(os.environ["CODEX_HOME"])
 argv = sys.argv[1:]
 if argv[:1] == ["queue"]:
+    with (state / "stub-codex.queue.jsonl").open("a") as log:
+        log.write(json.dumps(argv) + "\n")
     sys.exit(0)
+name = os.environ["FLEET_NAME"]
 if name.endswith("DEAD"):
     sys.exit(1)
 if name.endswith("BLANK"):
@@ -122,7 +124,9 @@ while True:
             continue
         if draft.startswith("/goal ") and not missing:
             with sqlite3.connect(home / "goals_1.sqlite") as db:
-                if draft == "/goal resume":
+                if draft == "/goal clear":
+                    db.execute("delete from thread_goals where thread_id=?", (sid,))
+                elif draft == "/goal resume":
                     db.execute("update thread_goals set status='active' where thread_id=? and status='blocked'", (sid,))
                 else:
                     db.execute("insert or replace into thread_goals values (?, 'active', ?, ?)", (sid, draft[6:], str(uuid.uuid4())))

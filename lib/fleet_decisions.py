@@ -557,6 +557,8 @@ def rewake(frm, to, text):
     entry = mesh.load_roster().get(to)
     if not entry:
         return "queued (no live lane): %s -> %s" % (frm, to)
+    if mesh.move_pending(to):
+        return "delivered %s -> %s (inbox written; CLI move in progress)" % (frm, to)
     prefix = ""
     if entry.get("status") in ("parked", "done"):
         prefix, entry, detail = mesh.reopen_or_heal(frm, to, entry)  # issue #337: a live lane's stale row is healed

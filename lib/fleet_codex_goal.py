@@ -194,7 +194,7 @@ def pane_session(name, pane):
     return next(iter(found)) if len(found) == 1 else None
 
 
-def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None):
+def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None, moving=False):
     # Codex accepts /goal as a slash command in the composer, but treats a startup /goal as ordinary text.
     command = " ".join(condition.strip().splitlines())
     if not command.startswith("/goal "):
@@ -211,7 +211,11 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None)
         if previous and previous[0] == "active":
             if previous[1] == objective:
                 return expected_sid
-            raise RuntimeError("the session already has a different active goal")
+            if not moving:
+                raise RuntimeError("the session already has a different active goal")
+            _submit(pane, "/goal clear", wait, permitted)
+            if not _poll(lambda: goal_row(name, expected_sid) is None, confirm):
+                raise RuntimeError("the archived Codex session did not clear its prior goal")
 
     # A queued wake can start a turn while the native goal stays blocked. Resume that same objective in place.
     resume_existing = bool(previous and previous[:2] == ("blocked", objective))
@@ -235,7 +239,7 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None)
         if not sid or (expected_sid and sid != expected_sid):
             return None
         row = goal_row(name, sid)
-        if row and row[0] in ("active", "complete") and row[1] == objective:
+        if row and (row[0] == "active" or not moving and row[0] == "complete") and row[1] == objective:
             # Resume proves a status transition from blocked. Setting a new goal proves a new row identity.
             if resume_existing or not previous or row[2] != previous[2]:
                 return sid
@@ -274,9 +278,11 @@ def main(argv):
         return 0 if row and row[0] in ("active", "complete") else 1
 
     action, name, pane, wait, *extra = argv
+    stage = os.environ.get("FLEET_MOVE_STAGE")
 
     def owned():
-        entry = mesh.load_roster().get(name) or {}
+        rows = json.loads(Path(stage).read_text()) if stage else mesh.load_roster()
+        entry = rows.get(name) or {}
         po = mesh.pane_owner()
         return entry.get("pane") == pane and po.entry_state(name, entry, no_dead=True) == po.OWN
 
@@ -293,9 +299,11 @@ def main(argv):
             if sid:
                 print(sid)
         else:
-            condition_file, confirm = extra
+            condition_file, confirm, *saved = extra
             _submit(pane, "/rename " + name, float(wait), owned)
-            print(set_goal(name, pane, Path(condition_file).read_text(), float(wait), float(confirm), owned))
+            expected = saved[0] if saved and saved[0] else None
+            print(set_goal(name, pane, Path(condition_file).read_text(), float(wait), float(confirm), owned,
+                           expected_sid=expected, moving=bool(stage)))
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         print(str(e), file=sys.stderr)
         return 1

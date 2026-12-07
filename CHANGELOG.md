@@ -5,6 +5,7 @@
 ### Added
 
 - `fleet send NAME --file PATH` and `fleet send NAME -` read a UTF-8 message from a file or stdin and preserve trailing newlines (#432).
+- `fleet move NAME --cli CLI` continues a parked tmux worker on another supported CLI with its existing goal file and a fresh transcript handoff. It keeps the lane inbox and open calls, queues messages during startup and publishes the new roster row after active goal proof. `--dry-run` previews the move, `--back` resumes the prior session with a new handoff and `--recover` handles an interrupted move. (#419)
 
 - Set the CLI for desks and lanes in `roles.toml` with `[cli] desks`. Workers inherit it unless `[cli] worker` is set. Set CLI-wide defaults in `[model]` and `[effort]`. New Codex workers default to `gpt-6.2-sol` at medium effort. Launch flags take precedence, `fleet roles show` and `get` report where defaults come from, and a resume keeps the lane’s CLI, effort and any model selected by a flag or file. Claude kit models still follow cost mode. Desk bring-up checks unsupported OUTBOX and resume CLI combinations before starting desks. (#418)
 - `fleet table` saves calls or work with a reason and context until a time, a named account reset, an answered call, a completed lane goal, or a closed GitHub issue (#416). The watcher brings each item back once, including overdue entries after restart. `fleet table ls --json` shows the wait state, and `resume` and `drop` handle items early.
