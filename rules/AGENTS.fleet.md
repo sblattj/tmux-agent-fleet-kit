@@ -50,4 +50,5 @@ Placeholders: {{HUMAN}} is the person who answers calls, {{DECIDE}} is the decis
 
 ### Reporting
 - Send {{ROUTE}} a short status at each phase exit, with the deliverable paths and the gate lines.
+- A lane whose goal is met closes in this order: last edit to the goal file, one full report to {{ROUTE}} (deliverable paths, gate lines, openCalls), `fleet-goal check <goal.json> && echo "GATE <id> PASS"` (one echo per gate) as the last command, then the turn ends with a line saying so. No GOAL WAIT or GOAL HALT line is needed.
 - Before relaying a go-ahead, check that the work is not already done (`checking-a-peer-before-relaying` skill, `fleet:checking-a-peer-before-relaying` in Claude Code).

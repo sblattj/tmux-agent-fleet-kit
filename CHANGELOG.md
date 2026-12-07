@@ -16,6 +16,10 @@
 - The cdp-toolkit pin goes on to 3.13.0 (#391), and the `age_exemption` names 3.13.0 only. With `CDP_TAB_GROUPS=1` (off by default) agent tabs go in a tab group per label and tabs opened for you in `For you` (`CDP_TAB_GROUP_PERSON` renames it). cdp-toolkit's own cleanups now leave open any tab whose record does not say whether it was kept. Run `fleet-cdp-toolkit install` before restarting a running server.
 - `fleet browse reap` closes only proven leftovers, and now finds the unlabelled tabs of a killed cdp-toolkit server (#391). The tab's record must say a server opened it and it was not kept on purpose, the tab must still be in the group cdp-toolkit put it in, its opener must be gone, no live lease or lane may hold it, and it must not be on screen. Drag a tab out of its group to keep it. This needs `CDP_TAB_GROUPS=1` on the cdp-toolkit servers: tabs opened without it, hidden tabs and tabs opened before this release are left open, also when their lane is gone. The last line is now `OK reap: closed N, kept M (G never in a tab group), K left to retry`, so leftovers it can't prove still show up.
 
+### Fixed
+
+- Finished lanes get one closing order, so the `/goal` check sends them back less often (#395). Lanes whose check, gate lines and report were all there were sent back for a GOAL WAIT or GOAL HALT line they did not need, or over the order of report and check. The worker role and the fleet rules now say: last edit to the goal file, one full report, `fleet-goal check` with the gate lines echoed as the last command, then a closing line. The text the judge reads is unchanged, and the judge is a model, so it can still refuse a finished lane.
+
 ## v0.71.0 (2026-12-06)
 
 ### Added

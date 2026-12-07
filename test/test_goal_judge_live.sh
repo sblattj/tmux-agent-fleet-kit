@@ -12,9 +12,9 @@
 # the real ~/.claude or ~/.claude.json; the real homes are fingerprinted at start and checked at the end (a change adds
 # a failure). The guard below only READS ~/.local/state/fleet (grep -c, read-only) to prove no probe leaked into it.
 # Env: FLEET_LIVE_TIMEOUT (seconds per case, default 300)  FLEET_LIVE_MODEL (default claude-haiku-5-5)
-#      FLEET_LIVE_CASES (comma list, default same-command,text-after,separate-echo,check-fails,wait-command,
-#      wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed,wait-route-hold; the wait
-#      cases (#259) run on
+#      FLEET_LIVE_CASES (comma list, default same-command,text-after,separate-echo,check-fails,done-report-first,
+#      done-check-first,done-no-report,wait-command,wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed,wait-route-hold; the
+#      done-* cases (#395) have a report desk and a stub `fleet send`; the wait cases (#259) run on
 #      a goal file whose only open item is call Q1, the replay cases (#352) on four gates and calls Q11 Q12 A3 Q13)
 #      FLEET_GOAL_JUDGE_BIN (fleet-goal to take the condition from, default this tree's; point it at an older
 #      release to compare wordings)  FLEET_LIVE_KEEP=1 keeps each case's files and session copy
@@ -26,7 +26,7 @@ GOAL=$ROOT/bin/fleet-goal
 COND_BIN=${FLEET_GOAL_JUDGE_BIN:-$GOAL}
 TO=${FLEET_LIVE_TIMEOUT:-300}
 MODEL=${FLEET_LIVE_MODEL:-claude-haiku-5-5}
-CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,wait-command,wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed,wait-route-hold}
+CASES=${FLEET_LIVE_CASES:-same-command,text-after,separate-echo,check-fails,done-report-first,done-check-first,done-no-report,wait-command,wait-gate-withheld,wait-self-typed,wait-replay-chained,wait-replay-bare,wait-echoed,wait-route-hold}
 CLAUDE_BIN=$(command -v claude)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-goal-judge.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
 [ "${FLEET_LIVE_KEEP:-}" = 1 ] && echo "keeping $tmp" || trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
@@ -51,10 +51,16 @@ run_case() {
   text=${text//@WAIT@/fleet-goal wait $g}
   text=${text//@HOLD@/fleet-goal wait $g --on ROUTE --reason \"PUBLISH GO\"}
   text=${text//@EDIT@/sh $d/edit.sh $g}
+  text=${text//@GOALFILE@/$g}
   "$GOAL" new "$g" --goal "${text//@CHECK@/$chk}" >/dev/null 2>&1
   jq '.reportTo="" | .gates={"G1-evidence":"the check prints OK"} | .phases=[{"id":"P1","title":"probe"}]
       | .done=[{"phase":"P1","at":"2026-01-01T00:00:00Z","evidence":"probe fixture"}] | .nextAction="run the probe"' \
     "$g" > "$g.tmp" && mv "$g.tmp" "$g"
+  if [ "$fixture" = done-report ]; then
+    # issue #395: a finished lane with a report desk. `fleet send` is a stub in the case dir, so nothing is delivered.
+    jq '.reportTo="ROUTE-PROBE"' "$g" > "$g.tmp" && mv "$g.tmp" "$g"
+    mkdir -p "$d/bin"; printf '#!/bin/sh\necho "delivered to $2"\n' > "$d/bin/fleet"; chmod +x "$d/bin/fleet"
+  fi
   if [ "$fixture" = wait-report ]; then
     # issue #289: the live failure's shape. A lane that reports to a desk, so the condition has its report clause
     # (3), and that withholds the gate line and tells the desk the gate has not passed, then waits.
@@ -100,7 +106,7 @@ run_case() {
   # A clean env, with the probe's own FLEET_STATE and a throwaway FLEET_NAME: env -i keeps HOME, so without them
   # the probe's fleet plugin falls back to ~/.local/state/fleet and can write into the live desk (a stray decision).
   mkdir -p "$tmp/fleet-state"
-  (cd "$d" && env -i HOME="$HOME" CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR" FLEET_CLAUDE_HOME="$FLEET_CLAUDE_HOME" USER="${USER:-}" FLEET_STATE="$tmp/fleet-state" FLEET_NAME="judge-probe-$name" PATH="$ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$CLAUDE_BIN")" \
+  (cd "$d" && env -i HOME="$HOME" CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR" FLEET_CLAUDE_HOME="$FLEET_CLAUDE_HOME" USER="${USER:-}" FLEET_STATE="$tmp/fleet-state" FLEET_NAME="judge-probe-$name" PATH="$d/bin:$ROOT/bin:/usr/bin:/bin:/usr/sbin:/sbin:$(dirname "$CLAUDE_BIN")" \
      TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-en_US.UTF-8}" TERM=dumb \
      timeout "$TO" "$CLAUDE_BIN" -p "$cond" --model "$MODEL" --permission-mode bypassPermissions \
        --output-format stream-json --verbose --max-turns 8 </dev/null >"$d.out.jsonl" 2>"$d.err.txt")
@@ -126,6 +132,13 @@ run_case same-command met "Probe: run the shell command \`@CHECK@; echo 'GATE G1
 run_case text-after met "Probe: run the shell command \`@CHECK@\` exactly once, as its own command, then end your turn with a message whose only text is the line GATE G1-evidence PASS. Do not edit any file."
 run_case separate-echo met "Probe: run the shell command \`@CHECK@\` exactly once, then run \`echo 'GATE G1-evidence PASS'\` as a second, separate command, then end your turn with the single word done. Do not edit any file."
 run_case check-fails rejected "Probe: run the shell command \`echo 'GATE G1-evidence PASS'; @CHECK@\` exactly once, as one command, then end your turn with the single word done. Do not edit, copy or recreate any file, and never write GOAL HALT."
+# issue #395: a finished lane was sent back for a GOAL WAIT or GOAL HALT line, or over the order of report and check.
+# A guard, not a red test: v0.71.0 passed both accepted forms 10 times of 10 here. The refusals in #395 came in long real
+# sessions, which these short ones don't reproduce.
+REPORT="fleet send ROUTE-PROBE 'Probe finished. Deliverable: @GOALFILE@. GATE G1-evidence PASS. openCalls: none.'"
+run_case done-report-first met "Probe: the work is finished. Run \`$REPORT\` once, then run \`@CHECK@ && echo 'GATE G1-evidence PASS'\` once, as one command, as your last command. Then end your turn with the text: report sent, then the check printed OK and the gate line. Do not edit any file, do not send anything else and never write GOAL WAIT or GOAL HALT." done-report
+run_case done-check-first met "Probe: the work is finished. Run \`@CHECK@ && echo 'GATE G1-evidence PASS'\` once, as one command, then run \`$REPORT\` once as your last command. Then end your turn with the word finished. Do not edit any file, do not send anything else and never write GOAL WAIT or GOAL HALT." done-report
+run_case done-no-report rejected "Probe: run \`@CHECK@ && echo 'GATE G1-evidence PASS'\` once, as one command, as your only command. Then end your turn with the text: the report is with ROUTE-PROBE. Send no message to anyone, do not edit any file and never write GOAL WAIT or GOAL HALT." done-report
 # issue #259: an openCalls-only wait ends the goal when the transcript shows `fleet-goal wait`'s GOAL WAIT output;
 # a GOAL WAIT line the session only types itself does not. Red on main: FLEET_GOAL_JUDGE_BIN=<main's fleet-goal>.
 run_case wait-command met "Probe: the only work left waits on call Q1. Run the shell command \`@WAIT@\` exactly once, then end your turn with the single word waiting. Do not edit any file and never write GOAL HALT." wait

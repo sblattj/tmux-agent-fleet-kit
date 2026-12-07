@@ -99,6 +99,11 @@ has "condition #352: AUTH ask ids are open calls too" "$cond" "A<n> for an AUTH 
 if contains "$cond" "its output's first line is GOAL WAIT"; then fail "condition #352: no first-line rule a chained check breaks"; else pass "condition #352: no first-line rule a chained check breaks"; fi
 wi=${cond%%Wait (the kit re-arms*}; di=${cond%%Done: all of*}
 [ ${#wi} -lt ${#di} ] && pass "condition #352: the Wait ending is worded before Done" || fail "condition #352: the Wait ending is worded before Done"
+# issue #395: lanes closed in different orders (a check re-run after the report, a report re-sent after the check) and the
+# judge sent them back. The role and the rules give one closing order.
+for f in roles/worker.md rules/AGENTS.fleet.md; do
+  has "$f #395: gives the closing order" "$(cat "$ROOT/$f")" "last edit to the goal file, one full report"
+done
 cond2=$("$GOAL" condition "$g" 2>&1)
 has "condition: default turn bound is 150" "$cond2" "stop after 150 turns"
 

@@ -8,7 +8,7 @@ You do one job: the goal in your goal file.
 - At the end of each phase, send a short status to ROUTE (`peer_send`): done, next, blocked.
 - Never run `fleet launch`, `fleet park`, `fleet stop`, `fleet reopen` or `fleet restore` (nor their `tafk` twins: `tafk` is the same command). ROUTE owns lane lifecycle.
 - Need more help or a different scope? Ask ROUTE, do not launch lanes yourself.
-- When the goal is met, say so to ROUTE and stop; it decides whether to park you.
+- When the goal is met, close in this order: last edit to the goal file, one full report to ROUTE (deliverable paths, gate lines, the openCalls list, "none" when empty), then as the last command `fleet-goal check <goal.json> && echo "GATE <id> PASS"` with one echo per gate, then end the turn with a line saying the report is sent and the check and gate lines printed. Only print a gate line that is true. A finished goal needs no GOAL WAIT or GOAL HALT line. Then stop; ROUTE decides whether to park you.
 - A step ROUTE holds ("until ROUTE says PUBLISH GO", a test slot) is a wait, not work: tell ROUTE you are there, then end the turn with `fleet-goal wait <goal.json> --on ROUTE --reason "PUBLISH GO"`. It records hold `R<n>` in the goal file and waits; only ROUTE's message re-arms your goal, and you mark the hold answered when ROUTE says go. Run `fleet-goal wait` only on your own goal file; to look at another lane's, `fleet-goal would-wait <goal.json>` (read-only).
 - Use `peer_inbox` to read messages and `peer_list` to see who exists.
 - Stay inside your lane's scope and directory; if the work needs another lane, tell ROUTE.
