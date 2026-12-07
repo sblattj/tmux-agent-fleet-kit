@@ -957,11 +957,15 @@ class TestRetiredNameStillInRoster(MeshBase):
 
 class TestStdio(MeshBase):
     def test_kiro_wrapper_checks_the_same_arguments_as_direct_calls(self):
-        for operation, args in [
-            ("peer_inbox", {"all": "false"}),
-            ("peer_send", {"to": "cx"}),
-            ("decision_open", {"question": "Choose?", "options": [{"text": "yes", "rec": 1}]}),
-            ("decision_list", {"status": "wrong"}),
+        self.enlist("alpha")
+        for operation, args, problem in [
+            ("peer_inbox", {"all": "false"}, "arguments.all must be a JSON boolean"),
+            ("peer_send", {"to": "cx"}, "`to` and `text` are required"),
+            ("decision_open", {"question": "Choose?", "options": [1]}, "`options` must be a list"),
+            ("decision_open", {"question": "Choose?", "subject": {"ref": "example/project#1", "headSha": "abc1234", "state": 1}},
+             "arguments.subject.state must be a JSON string"),
+            ("decision_revise", {"id": "Q1"}, "`id` and `why` are required"),
+            ("decision_list", {"status": "wrong"}, "arguments.status must be one of"),
         ]:
             def rpc(name, arguments):
                 return mesh.handle({"id": 1, "method": "tools/call",
@@ -969,7 +973,19 @@ class TestStdio(MeshBase):
             with self.subTest(operation=operation):
                 direct = rpc(operation, args)
                 self.assertTrue(direct["isError"], direct)
+                self.assertIn(problem, direct["content"][0]["text"])
                 self.assertEqual(rpc("fleet_call", {"operation": operation, "arguments": args}), direct)
+
+    def test_kiro_wrapper_accepts_legacy_unsourced_claims(self):
+        self.enlist("alpha")
+        args = {"question": "Which option?", "claims": [{"text": "One dependency", "source": None},
+                                                       "The second claim uses the short form"]}
+        response = mesh.handle({"id": 1, "method": "tools/call", "params": {
+            "name": "fleet_call", "arguments": {"operation": "decision_open", "arguments": args},
+        }}, kiro=True)["result"]
+        self.assertFalse(response["isError"], response)
+        claims = mesh.decisions()[0]["claims"]
+        self.assertEqual([claim["source"] for claim in claims], [None, None])
 
     def test_kiro_dispatches_multiple_operations_through_one_tool(self):
         self.enlist("alpha")

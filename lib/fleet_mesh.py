@@ -3864,6 +3864,12 @@ TOOLS = [
                              "all": {"type": "boolean"}}), t_side_list),
 ]
 TOOL_MAP = {t[0]: t for t in TOOLS}
+# The decision cleaners validate these fields and accept legacy input such as a claim without a source.
+DECISION_OPEN_SCHEMA = TOOL_MAP["decision_open"][2]
+DECISION_OPEN_DISPATCH_SCHEMA = {**DECISION_OPEN_SCHEMA, "properties": {
+    key: value for key, value in DECISION_OPEN_SCHEMA["properties"].items()
+    if key not in ("options", "claims", "verified")
+}}
 KIRO_TOOL = {
     "name": "fleet_call",
     "description": (
@@ -3895,9 +3901,12 @@ def schema_error(value, schema, path="arguments"):
     if "enum" in schema and value not in schema["enum"]:
         return "%s must be one of %s" % (path, ", ".join(map(str, schema["enum"])))
     if kind == "object":
-        for key in schema.get("required", ()):
-            if key not in value:
-                return "%s.%s is required" % (path, key)
+        required = schema.get("required", ())
+        if any(key not in value for key in required):
+            names = ["`%s`" % key for key in required]
+            if len(names) == 1:
+                return "%s.%s is required" % (path, required[0])
+            return "%s: %s and %s are required" % (path, ", ".join(names[:-1]), names[-1])
         children = ((key, value[key], child) for key, child in schema.get("properties", {}).items() if key in value)
     elif kind == "array" and "items" in schema:
         children = ((idx, item, schema["items"]) for idx, item in enumerate(value))
@@ -3914,7 +3923,8 @@ def call_tool(name, args):
     if not isinstance(name, str) or name not in TOOL_MAP:
         return {"content": [{"type": "text", "text": "unknown tool: %s" % name}], "isError": True}
     args = {} if args is None else args
-    error = schema_error(args, TOOL_MAP[name][2])
+    schema = DECISION_OPEN_DISPATCH_SCHEMA if name == "decision_open" else TOOL_MAP[name][2]
+    error = schema_error(args, schema)
     if error:
         return {"content": [{"type": "text", "text": error}], "isError": True}
     try:
