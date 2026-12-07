@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.72.0 (2026-12-06)
+
 ### Added
 
 - INBOX has a suggested and an accepted list of what it reads, and only the human moves something to accepted (#402). `fleet inbox sources suggested|accepted|accept|drop|ask` shows and changes them; `accept` and `drop` refuse every agent role. When the lists differ, `fleet inbox poll` opens one DECIDE call (accept all, pick, keep as is) and applies the answer on a later poll. A source in `inbox.toml` may have a `list_cmd` that lists its conversations: each is then accepted on its own, its `cmd` is not run until one is, and poll drops messages of any other conversation. Upgrading needs no step: sources already configured without a `list_cmd` start out accepted. One added later waits for the human's yes.
