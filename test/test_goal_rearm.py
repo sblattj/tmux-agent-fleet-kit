@@ -428,6 +428,9 @@ class GoalRearm(RearmBase):
         did not land. The check polls until the box ends with the last chunk."""
         marker = self.wait()
         self.goal_ended()
+        # issue #399: the tail shows on the 4th read, and on a busy machine three reads alone can pass setUp's 1 s.
+        # The poll ends as soon as the text has landed, so the long bound costs nothing and a tail never drawn still fails.
+        os.environ["FLEET_GOAL_REARM_LAND"] = "30"
         with open(self.tmux + ".lag", "w") as f:
             f.write("xxx")
         self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")

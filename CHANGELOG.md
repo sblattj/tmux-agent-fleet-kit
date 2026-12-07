@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Three tests no longer fail on and off (#406, #399); tests only, and no check is looser. `test_acp_agy.sh` took the reply to the first command for the reply to the second. `test_update_plugin_doctor.sh` failed when the caller had `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` set. `test_goal_rearm.py` gave a late-drawn `/goal` 1 second for four screen reads, too little on a busy machine.
+
 ## v0.72.0 (2026-12-06)
 
 ### Added
