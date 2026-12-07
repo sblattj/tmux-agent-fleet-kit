@@ -201,6 +201,7 @@
 #                                 The choice is stored in launch/<name>.launch.json; a resume reapplies it. See `fleet mcp`.
 #   --dry-run                     print the window script, prompt and tmux command; touch nothing
 #   --no-proof                    skip the pid / goal / session waits (tests with stub CLIs); roster is still written
+#                                 Codex tmux goal launches still set and verify their goal.
 #   --resume-prompt FILE          resume mode, claude only (issue #246): FILE is the resumed session's first prompt, once
 #                                 (the window script reads and removes launch/<name>.resume.txt). fleet desks restart
 #                                 passes the standing Monitors that stopped with the old pane, to re-arm
