@@ -207,9 +207,7 @@ def table_work(args):
     return item["id"]
 
 
-def _write_notice(item):
-    owner = mesh.live_name(item["owner"])
-    stamp = mesh.now()
+def _return_text(item):
     lines = ["[table %s returned] %s" % (item["id"], item["title"]), "Reason: " + item["reason"]]
     if item["note"]:
         lines.append("Saved note: " + item["note"])
@@ -217,18 +215,53 @@ def _write_notice(item):
         lines.append("Next step: " + item["next"])
     if item["files"]:
         lines.append("Files: " + ", ".join(item["files"]))
+    return "\n".join(lines)
+
+
+def _owner_unavailable(name, entry):
+    if not entry:
+        return "owner is no longer on the roster"
+    if entry.get("status") in ("parked", "done"):
+        return "owner is %s" % entry["status"]
+    held = mesh.hold_reason(name, entry)
+    if held:
+        return "owner is held (%s)" % held
+    if mesh.stopped(entry, name):
+        return "owner is stopped"
+    return None
+
+
+def _write_notice(to, key, text):
     # The item token doubles as the inbox id. If the watcher dies after appending the
     # notice and before committing the return, its replacement can safely retry.
-    key = "table-" + item["token"]
-    path = Path(mesh._inbox_path(owner))
+    path = Path(mesh._inbox_path(to))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
         if not any(row.get("id") == key for row in mesh._locked_rows(f)):
-            f.write(json.dumps(dict(id=key, at=stamp, **{"from": FROM}, to=owner, text="\n".join(lines))) + "\n")
+            f.write(json.dumps(dict(id=key, at=mesh.now(), **{"from": FROM}, to=to, text=text)) + "\n")
             f.flush()
             os.fsync(f.fileno())
-    return owner
+
+
+def _notify_return(item):
+    roster = mesh.load_roster()
+    owner = mesh.live_name(item["owner"], roster)
+    route = mesh.live_name(mesh.orch_name(), roster)
+    key = "table-" + item["token"]
+    unavailable = _owner_unavailable(owner, roster.get(owner))
+    _write_notice(owner, key, _return_text(item))
+    if not unavailable:
+        return owner
+    if item["kind"] == "work" and owner != route:
+        if unavailable in ("owner is parked", "owner is stopped"):
+            next_step = "reopen it when you want this to go on"
+        else:
+            next_step = "route the work when you want it to go on"
+        _write_notice(route, key + "-route", "[table %s returned] %s (%s). %s: %s." %
+                      (item["id"], item["title"], owner, unavailable, next_step))
+        return route
+    return None
 
 
 def _finish(item_id, action, expected=None):
@@ -253,25 +286,23 @@ def _finish(item_id, action, expected=None):
             else:
                 _work_fence(item["owner"])
 
-        owner = _write_notice(item) if action == "returned" else None
+        recipient = _notify_return(item) if action == "returned" else None
         if item["kind"] == "call":
             def save(row):
                 if row["status"] != mesh.TABLED:
                     raise mesh.closed_error(row)
-                row.update(status="open" if owner else mesh.TABLE_DROPPED,
+                row.update(status="open" if action == "returned" else mesh.TABLE_DROPPED,
                            table=dict(row["table"], state=action, resolvedAt=mesh.now()))
             mesh.update_decision(item_id, save)
         else:
             item.update(state=action, resolvedAt=mesh.now())
             _write(_work_path(item_id), item)
 
-    if owner:
-        # A live recipient may get the normal inbox pointer. Parked recipients
-        # already have their durable note; never enter deliver's reopen/re-arm path.
-        entry = mesh.load_roster().get(owner)
-        if entry and not mesh.stopped(entry, owner) and not mesh.hold_reason(owner, entry):
-            if entry.get("status") not in ("parked", "done"):
-                mesh.wake(FROM, owner, "[fleet table] Read peer_inbox for %s" % item_id, entry)
+    if recipient:
+        # Wakes use the committed inbox entry. Keep out of deliver's reopen/re-arm path.
+        entry = mesh.load_roster().get(recipient)
+        if not _owner_unavailable(recipient, entry):
+            mesh.wake(FROM, recipient, "[fleet table] Read peer_inbox for %s" % item_id, entry)
     return True
 
 

@@ -66,6 +66,15 @@ class TableTest(unittest.TestCase):
         self.assertTrue(value, "timed out waiting for condition")
         return value
 
+    def stub_codex(self):
+        stub = self.state / "bin"
+        stub.mkdir()
+        exe = stub / "codex"
+        exe.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FLEET_STATE/queue.log"\n')
+        exe.chmod(0o700)
+        self.env["PATH"] = str(stub) + os.pathsep + self.env["PATH"]
+        return self.state / "queue.log"
+
     def test_call_survives_downtime_with_options_and_note(self):
         self.fleet("table", "--help")
         options = ["(a) Keep", "(b) Change"]
@@ -103,8 +112,10 @@ class TableTest(unittest.TestCase):
         self.assertEqual(self.items(), [])
 
     def test_work_waits_for_known_reset_and_returns_to_parked_owner(self):
+        queue = self.stub_codex()
         (self.state / "roster.json").write_text(json.dumps({
             "example-lane": {"status": "parked", "cli": "codex"},
+            "ROUTE": {"status": "live", "cli": "codex", "session_id": "route-session"},
         }))
         self.fleet("table", "work", "Check the examples", "--owner", "example-lane",
                    "--event", "account-reset:examples", "--reason", "Waiting on quota",
@@ -119,8 +130,22 @@ class TableTest(unittest.TestCase):
             self.assertIn(part, notice["text"])
         self.assertEqual(json.loads((self.state / "roster.json").read_text())["example-lane"]["status"], "parked")
         self.poll(lambda: self.items() == [])
-        self.fleet("account-dialog", "run", "--once")
-        self.assertEqual(len(self.inbox("example-lane")), 1)
+        route_notice, = self.inbox("ROUTE")
+        for part in (item["id"], "Check the examples", "example-lane", "owner is parked: reopen it"):
+            self.assertIn(part, route_notice["text"])
+        self.poll(lambda: queue.exists() and "queue --thread route-session" in queue.read_text())
+
+        # Replay the durable state left by a crash after the two appends and before work is marked returned.
+        kill_own_tmux(self.socket)
+        row_path = self.state / "table" / (item["id"] + ".json")
+        row = json.loads(row_path.read_text())
+        self.assertEqual(row["state"], "returned")
+        row.update(state="tabled")
+        row_path.write_text(json.dumps(row))
+        self.fleet("account-dialog", "ensure")
+        self.poll(lambda: self.items() == [])
+        self.assertEqual(self.inbox("example-lane"), [notice])
+        self.assertEqual(self.inbox("ROUTE"), [route_notice])
         self.fleet("table", "work", "Next quota cycle", "--owner", "example-lane",
                    "--event", "account-reset:examples", "--reason", "Waiting on quota", "--next", "Check again")
         self.assertEqual(self.items()[0]["status"], "unknown")
@@ -156,6 +181,31 @@ class TableTest(unittest.TestCase):
         returned = [row for row in self.inbox("example-lane") if row["from"] == "table"]
         self.assertEqual(len(returned), 1)
         self.assertIn("Open the draft", returned[0]["text"])
+
+    def test_only_unavailable_work_owners_notify_route(self):
+        queue = self.stub_codex()
+        (self.state / "roster.json").write_text(json.dumps({
+            "live-lane": {"status": "live", "cli": "codex", "session_id": "live-session"},
+            "stopped-lane": {"status": "live", "cli": "codex", "transport": "acp", "name": "stopped-lane"},
+            "held-desk": {"status": "live", "cli": "codex", "session_id": "held-session"},
+            "ROUTE": {"status": "live", "cli": "codex", "session_id": "route-session"},
+        }))
+        (self.state / "desks-off.json").write_text(json.dumps({"HELD-DESK": {"why": "on hold"}}))
+        for owner, unavailable in (("live-lane", None), ("stopped-lane", "owner is stopped"),
+                                   ("held-desk", "owner is held"), ("absent-lane", "no longer on the roster")):
+            before = len(self.inbox("ROUTE"))
+            self.fleet("table", "work", "Read the draft", "--until", stamp(-1), "--owner", owner,
+                       "--reason", "Deferred", "--next", "Open the draft")
+            self.poll(lambda: self.inbox(owner))
+            self.poll(lambda: self.items() == [])
+            notes = self.inbox("ROUTE")
+            self.assertEqual(len(notes), before + bool(unavailable))
+            if unavailable:
+                self.assertIn(unavailable, notes[-1]["text"])
+        self.poll(lambda: queue.exists() and len(queue.read_text().splitlines()) == 4)
+        wakes = queue.read_text().splitlines()
+        self.assertIn("queue --thread live-session", wakes[0])
+        self.assertTrue(all("queue --thread route-session" in wake for wake in wakes[1:]))
 
     def test_goal_and_issue_evidence_fail_closed(self):
         goal_file = self.state / "example-goal.json"

@@ -900,7 +900,7 @@ fleet table drop Q12
 - `account-reset:NAME` uses a named reset time recorded by AUTH or the human. It works with any provider that reports a reset time. Record a fresh time for a later reset cycle. A missing, stale, or unreadable reset, goal, call or issue shows `unknown` and stays tabled.
 - A tabled call leaves the open list. DECIDE or the human can table, resume or drop it. On return it opens under its original ID with its options and saved note. Dropping it closes it without an answer. The existing short `fleet decisions snooze` still uses its own timer.
 - Lanes can table, resume and drop their own work. The human and ROUTE can also use `--owner LANE` to assign work to a recipient. The fleet stores the reason, note, next step and file paths in its local state.
-- The background watcher checks tabled items while the fleet is running. It checks overdue entries on restart and writes one inbox message per return. A parked recipient gets the message in `peer_inbox` when it next opens. Returning an item leaves lane lifecycle and approval decisions with their owners.
+- The background watcher checks tabled items while the fleet is running. It checks overdue entries on restart and writes one inbox message per return. A parked, stopped, held or absent work owner gets the message in `peer_inbox` when it next opens. ROUTE also gets one notice that the work is due and can decide how to route it. Returning an item leaves lane lifecycle and approval decisions with their owners.
 
 ## LEARN page
 
