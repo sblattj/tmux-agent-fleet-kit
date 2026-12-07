@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+# stub OpenCode v2 for test_opencode_v2.sh (issue #389). It takes only the flags the real v2 takes and refuses any other
+# the way v2 does ("Unrecognized flag: --port in command opencode", exit 1), so a v1 command line can't pass here.
+#   --help                        the root flags of v2
+#   serve --port P --hostname H   the server: /api/* behind basic auth (opencode:$OPENCODE_PASSWORD); every other path
+#                                 answers 200 with an HTML page, like v2 does for the old v1 routes
+#         [--stdio]               v2 drops the password from its environment and exits once stdin closes. Without it the
+#                                 agent's shell commands inherit the password: $OC2_DIR/shellenv.<pid> is what they get
+#   --server U --session S [DIR]  the TUI: reads its session from the server, then stays up until it is stopped
+#   session export --standalone S the stored session as JSON
+# The store is $OC2_DIR/store.json, shared by every server, like v2's. Agents come from $OC2_DIR/agents.json
+# ([{id, permissions: [{effect, ...}]}]). Like v2, POST /api/session accepts an agent that does not exist. A prompt that
+# starts with /goal sets the play-icon title only when $XDG_STATE_HOME/opencode/service.json names this server and its
+# password, which is how the goal plugin finds it. Each start is recorded in $OC2_DIR/argv.<serve|tui>.<pid>.
+import base64, http.server, json, os, sys, threading, time, urllib.parse, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # test/
+from loopback_httpd import Server  # noqa: E402  (no reverse DNS lookup at bind, #367)
+
+D = os.environ["OC2_DIR"]
+STORE = os.path.join(D, "store.json")
+ROOT_FLAGS = {"--standalone": 0, "--server": 1, "--auto": 0, "--continue": 0, "-c": 0, "--session": 1, "-s": 1, "--prompt": 1}
+SERVE_FLAGS = {"--port": 1, "--hostname": 1, "--stdio": 0, "--service": 0}
+EXPORT_FLAGS = {"--standalone": 0}
+
+
+def parse(argv, flags, command):
+    opts, rest, bad, i = {}, [], [], 0
+    while i < len(argv):
+        a = argv[i]
+        if not a.startswith("-"):
+            rest.append(a)
+        elif a not in flags:
+            bad.append(a)
+        elif flags[a]:
+            i += 1
+            opts[a] = argv[i]
+        else:
+            opts[a] = True
+        i += 1
+    if bad:
+        for b in bad:
+            print("Unrecognized flag: %s in command %s" % (b, command), file=sys.stderr)
+        sys.exit(1)
+    return opts, rest
+
+
+def load(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def save(store):
+    with open(STORE + ".t%d" % os.getpid(), "w") as fh:
+        json.dump(store, fh)
+    os.replace(STORE + ".t%d" % os.getpid(), STORE)
+
+
+def record(kind, argv):
+    with open(os.path.join(D, "argv.%s.%d" % (kind, os.getpid())), "w") as fh:
+        fh.write("\n".join(argv) + "\n")
+
+
+def serve(argv):
+    o, _ = parse(argv, SERVE_FLAGS, "opencode serve")
+    port, password = int(o["--port"]), os.environ["OPENCODE_PASSWORD"]
+    record("serve", argv)
+    if "--stdio" in o:
+        del os.environ["OPENCODE_PASSWORD"]
+        threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
+    with open(os.path.join(D, "shellenv.%d" % os.getpid()), "w") as fh:
+        fh.write("".join("%s=%s\n" % kv for kv in os.environ.items()))
+    want = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
+
+    def goal_plugin_sees_us():
+        svc = load(os.path.join(os.environ.get("XDG_STATE_HOME", "/nonexistent"), "opencode", "service.json"), {})
+        return svc.get("url") == "http://127.0.0.1:%d" % port and svc.get("password") == password
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, body=None, ctype="application/json"):
+            b = b"" if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def handle_any(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n)
+            u = urllib.parse.urlsplit(self.path)
+            q = dict(urllib.parse.parse_qsl(u.query))
+            if not u.path.startswith("/api/"):
+                return self.reply(200, b"<!doctype html><title>OpenCode</title>", "text/html")
+            if self.headers.get("Authorization") != want:
+                return self.reply(401, {"_tag": "Unauthorized"})
+            body, p, get = json.loads(raw or b"{}"), u.path[len("/api/"):].split("/"), self.command == "GET"
+            store = load(STORE, {})
+            if p == ["info"]:
+                return self.reply(200, {"version": "2.stub"})
+            if p == ["agent"]:
+                return self.reply(200, {"data": load(os.path.join(D, "agents.json"), [])})
+            if p == ["session"] and not get:
+                sid = "ses_V2%d" % (len(store) + 1)
+                store[sid] = {"info": {"id": sid, "title": None, "agent": body.get("agent"), "model": body.get("model"),
+                                       "location": body["location"], "time": {"created": 1, "updated": int(time.time() * 1000)}},
+                              "messages": []}
+                save(store)
+                return self.reply(200, {"data": store[sid]["info"]})
+            if p == ["session", "active"]:
+                return self.reply(200, {"data": load(os.path.join(D, "active.json"), {})})
+            s = store.get(p[1]) if p[0] == "session" and len(p) > 1 else None
+            if s is None:
+                return self.reply(404, {"_tag": "SessionNotFoundError"})
+            if len(p) == 2 and get:
+                return self.reply(200, {"data": s["info"]})
+            if p[2:] == ["message"] and get:  # two a page, whatever the limit, so a reader that ignores the cursor fails
+                at = int(q.get("cursor", "0"))
+                page = s["messages"][at:at + 2]
+                nxt = str(at + 2) if at + 2 < len(s["messages"]) else None
+                return self.reply(200, {"data": page, "cursor": {"previous": None, "next": nxt}})
+            if p[2:] in (["agent"], ["model"]):
+                s["info"][p[2]] = body[p[2]]
+                save(store)
+                return self.reply(204)
+            if p[2:] == ["prompt"]:
+                s["messages"].append({"id": "msg_%d" % len(s["messages"]), "type": "user", "text": body["text"], "time": {"created": 1}})
+                if body["text"].startswith("/goal ") and goal_plugin_sees_us():
+                    s["info"]["title"] = "▶ goal"
+                save(store)
+                return self.reply(200, {"data": {}})
+            if p[2:] == ["compact"]:  # ends in a finished compaction message
+                s["messages"].append({"id": "k1", "type": "compaction", "status": "completed", "reason": "manual",
+                                      "summary": "so far", "time": {"created": 9}})
+                save(store)
+                return self.reply(200, {"data": {}})
+            self.reply(404, {})
+
+        do_GET = do_POST = handle_any
+
+    Server((o["--hostname"], port), H).serve_forever()
+
+
+def tui(argv):
+    o, _ = parse(argv, ROOT_FLAGS, "opencode")
+    tok = base64.b64encode(("opencode:" + os.environ.get("OPENCODE_PASSWORD", "")).encode()).decode()
+    req = urllib.request.Request("%s/api/session/%s" % (o["--server"], o["--session"]), headers={"Authorization": "Basic " + tok})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        json.load(r)
+    record("tui", argv)
+    print("stub TUI on", o["--session"], flush=True)
+    time.sleep(300)
+
+
+args = sys.argv[1:]
+if args == ["--help"]:
+    print("USAGE\n  opencode <subcommand> [flags] [<directory>]\n\nFLAGS\n  --standalone\n  --server string\n  --auto\n"
+          "  --continue, -c\n  --session, -s string\n  --prompt string")
+elif args[:1] == ["serve"]:
+    serve(args[1:])
+elif args[:2] == ["session", "export"]:
+    _, rest = parse(args[2:], EXPORT_FLAGS, "opencode session export")
+    print(json.dumps(load(STORE, {})[rest[0]]))
+else:
+    tui(args)

@@ -50,7 +50,8 @@ t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1"
 # `codex queue` (the wake a restart's outcome line sends a codex desk, lib/fleet_mesh.py wake) exits 0 at once: as a
 # REPL it never returned, and each codex restart sat out fleet_mesh's 15 s _run timeout (#290).
 for c in codex kiro-cli agy opencode; do
-  printf '#!/usr/bin/env bash\n[ "${1:-}" != queue ] || exit 0\nprintf "> "\nwhile IFS= read -r _; do clear; printf "> "; done\nwhile :; do sleep 1; done\n' > "$T/bin/$c"
+  # --help answers with OpenCode v1's flags: fleet reads them to tell v1 from v2 (#389)
+  printf '#!/usr/bin/env bash\n[ "${1:-}" != queue ] || exit 0\n[ "${1:-}" != --help ] || { echo "--port --agent --model"; exit 0; }\nprintf "> "\nwhile IFS= read -r _; do clear; printf "> "; done\nwhile :; do sleep 1; done\n' > "$T/bin/$c"
   chmod +x "$T/bin/$c"
 done
 export FLEET_CODEX_BIN=$T/bin/codex FLEET_KIRO_BIN=$T/bin/kiro-cli FLEET_AGY_BIN=$T/bin/agy FLEET_OPENCODE_BIN=$T/bin/opencode

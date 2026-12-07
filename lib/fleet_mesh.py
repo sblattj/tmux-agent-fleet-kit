@@ -385,6 +385,14 @@ def wake(frm, to, text, entry):
         port, sid = entry.get("port"), entry.get("session_id")
         if not port or not sid:
             return "opencode prompt_async", False, "roster entry lacks port or session_id"
+        if entry.get("opencodeApi") == "v2":  # issue #389: its own route, behind the lane server's password
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import fleet_opencode
+            try:
+                fleet_opencode.send_prompt(to, port, sid, "[fleet message from %s] %s" % (frm, text))
+                return "opencode prompt", True, "sent"
+            except Exception as e:
+                return "opencode prompt", False, str(e)
         url = "http://127.0.0.1:%s/session/%s/prompt_async" % (port, sid)
         body = json.dumps({"parts": [{"type": "text",
                                       "text": "[fleet message from %s] %s" % (frm, text)}]}).encode("utf-8")

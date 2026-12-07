@@ -71,6 +71,7 @@ EOF
 # run bash -c
 cat > "$T/clis/agent" <<'EOF'
 #!/usr/bin/env bash
+[ "${1:-}" != --help ] || { echo "--port --agent --model"; exit 0; }  # OpenCode v1's flags: fleet reads them (#389)
 kind=${0##*/}
 cmd=${STUB_CMD:-gh pr create --title t --body b}
 sh=(bash -c)
