@@ -23,6 +23,7 @@ if name.endswith("DEAD"):
 if name.endswith("BLANK"):
     time.sleep(30)
     sys.exit(0)
+(state / f"{name}.argv.json").write_text(json.dumps(argv))
 sid = argv[-1] if len(argv) >= 2 and argv[-2] == "resume" else str(uuid.uuid4())
 (state / f"{name}.sid").write_text(sid)
 update = name.endswith("UPDATE")

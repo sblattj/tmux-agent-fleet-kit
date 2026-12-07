@@ -865,17 +865,19 @@ cmd_launch() {
     [ "$irc" = 0 ] || die "${items:-bundle check failed (exit $irc)}"
   fi
   # Keep recorded effort even when unset. Keep the model unless cost mode owns the Claude default.
-  local mrow= msrc= mrc=0 modelsrc=kit effortsrc=kit saved=0 erow= saved_model_source= cost_model=
-  if [ "$relaunch" = 1 ] && [ "$cli" = "$(roster_get "$name" cli)" ]; then
-    saved_model_source=$(roster_get "$name" modelSource)
-    [ -z "$(roster_get "$name" effortSource)" ] || saved=1
+  local mrow= msrc= mrc=0 modelsrc=kit effortsrc=kit saved=0 erow= saved_model= saved_model_source= saved_effort_source= cost_model=
+  if [ -n "$previous" ]; then
+    saved_model=$(jq -r '.model // empty' <<< "$previous")
+    saved_model_source=$(jq -r '.modelSource // empty' <<< "$previous")
+    saved_effort_source=$(jq -r '.effortSource // empty' <<< "$previous")
+    [ -z "$saved_effort_source" ] || saved=1
     case $saved:$cli:$saved_model_source in 1:claude:kit|1:claude:cost-mode) cost_model=--skip-file-model ;; esac
   fi
   if [ "$effortflag" = 1 ]; then
     effortsrc=flag
   elif [ "$saved" = 1 ]; then
-    effort=$(roster_get "$name" effort)
-    effortsrc=$(roster_get "$name" effortSource)
+    effort=$(jq -r '.effort // empty' <<< "$previous")
+    effortsrc=$saved_effort_source
   else
     local eqerr=/dev/stderr
     [ "$modelflag" = 1 ] || eqerr=/dev/null  # the model lookup will report an invalid file
@@ -899,7 +901,7 @@ cmd_launch() {
     esac
   fi
   if [ "$modelflag" = 0 ] && [ "$saved" = 1 ] && [ -n "$saved_model_source" ] && [ -z "$cost_model" ]; then
-    mrow="$(roster_get "$name" model)"$'\t'"$saved_model_source"
+    mrow="$saved_model"$'\t'"$saved_model_source"
   elif [ "$modelflag" = 0 ]; then
     mrow=$(python3 "$ROOT/lib/fleet_roles.py" get model "$role" --cli "$cli" ${mgoal:+--goal "$mgoal"} ${cost_model:+"$cost_model"} --source) || mrc=$?
   elif [ "$relaunch" = 1 ] && [ "$saved" = 0 ]; then # identify a relayed legacy model
@@ -917,7 +919,7 @@ cmd_launch() {
   if [ "$modelflag" = 1 ]; then
     modelsrc=flag
     # Replaying the same model on a resume keeps the source stored with that model.
-    if [ -n "$saved_model_source" ] && [ "$model" = "$(roster_get "$name" model)" ]; then
+    if [ -n "$saved_model_source" ] && [ "$model" = "$saved_model" ]; then
       modelsrc=$saved_model_source
     elif [ "$relaunch" = 1 ] && [ -n "$msrc" ] && [ "$model" = "${mrow%%$'\t'*}" ]; then
       modelsrc=$msrc

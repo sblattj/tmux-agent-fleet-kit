@@ -18,6 +18,7 @@ trap cleanup EXIT
 export FLEET_STATE=$T/state FLEET_CONFIG_DIR=$T/config CODEX_HOME=$T/codex
 export FLEET_NO_DESKS=1 FLEET_PROOF_TIMEOUT=5 FLEET_WAKE_QUIET=0 FLEET_STOP_WAIT=0
 export FLEET_GOAL_REARM_NOW_WAIT=4 FLEET_GOAL_REARM_CONFIRM=4 FLEET_GOAL_REARM_LAND=2 FLEET_GOAL_REARM_WAIT=4 FLEET_GOAL_REARM_POLL=0.1
+export FLEET_ROLES_FILE=$T/roles.toml
 export FLEET_CODEX_BIN=$HERE/stubs/codex-goal
 FLEET=$HERE/../bin/fleet
 mkdir -p "$CODEX_HOME" "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$T/work"
@@ -85,10 +86,21 @@ no_live_pane() {
   ! grep -qx "$pane" <<< "$listing"
 }
 
+has_codex_settings() {
+  jq -e --arg model "$1" --arg effort "model_reasoning_effort=$2" '
+    (index("-m") as $i | $i != null and .[$i + 1] == $model)
+    and (index($effort) as $i | $i != null and .[$i - 1] == "-c")
+  ' "$FLEET_STATE/CX424.argv.json" >/dev/null
+}
+
+printf '[cli]\ndesks = "codex"\n' > "$FLEET_ROLES_FILE"
 rc=0
-out=$("$FLEET" launch --cli codex --dir "$T/work" CX424 goal "$T/condition.txt" 2>&1) || rc=$?
+out=$("$FLEET" launch --dir "$T/work" CX424 goal "$T/condition.txt" 2>&1) || rc=$?
 verdict 'typed /goal activates the pane session with the complete condition' check_active CX424 "$T/condition.txt"
 verdict 'launcher reports the verified session as active' grep -q '^OK CX424 .*goal=active$' <<< "$out"
+verdict 'goal launch inherits and records the Codex desk CLI' \
+  test "$(jq -r .CX424.cli "$FLEET_STATE/roster.json")" = codex
+verdict 'inherited Codex goal launch passes the kit model and effort' has_codex_settings gpt-6.2-sol medium
 if [ "$rc" -ne 0 ]; then printf '%s\n' "$out"; fi
 
 out=$("$FLEET" launch --cli codex --dir "$T/work" CX424PROMPT prompt 'Echo ready.' 2>&1) || true
@@ -176,11 +188,16 @@ if [ -s "$FLEET_STATE/CX424.sid" ] && ! no_live_pane CX424; then
   verdict 'launch persists the effective absolute Codex home' \
     test "$(jq -r .env.CODEX_HOME "$FLEET_STATE/launch/CX424.launch.json")" = "$saved_home"
   mkdir -p "$T/other-codex"
+  printf '[cli]\ndesks = "claude"\n[model]\ncodex = "new-model"\n[effort]\ncodex = "high"\n' > "$FLEET_ROLES_FILE"
+  out=$("$FLEET" launch --dry-run --cli codex --dir "$T/work" CX424 resume 00000000-0000-4000-8000-000000000424 2>&1) || true
+  verdict 'a different session under the same name uses current settings' \
+    grep -Eq -- '-m new-model .*model_reasoning_effort=high' <<< "$out"
   out=$("$FLEET" reopen CX424 --fresh --with-goal 2>&1) || true
   verdict 'fresh reopen sets an active goal in its new pane' grep -q '^OK CX424 .*goal=active$' <<< "$out"
   current=$(cat "$FLEET_STATE/CX424.sid")
   verdict 'fresh reopen has a new session' test "$current" != "$original"
   verdict 'fresh reopen proves the new session own goal' check_active CX424 "$T/condition.txt"
+  verdict 'goal reopen keeps its saved Codex model and effort after defaults change' has_codex_settings gpt-6.2-sol medium
 
   out=$("$FLEET" launch --cli codex --env CODEX_HOME=../codex --dir "$T/work" CX424HOME prompt 'Echo ready.' 2>&1) || true
   verdict 'explicit relative home resolves against the lane directory' \
