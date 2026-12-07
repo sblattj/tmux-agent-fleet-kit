@@ -10,7 +10,9 @@ A v2 lane is `run`: its own loopback server, a session made with the lane's role
 to it. The server stops when the TUI does. The lane's files are in $FLEET_STATE/opencode/<lane>/ (dir 0700):
   opencode/service.json  0600 {url, password}. OpenCode's own file name and place under XDG_STATE_HOME, because the
                          goal plugin finds its server there; a private `serve` does not write it. The password is
-                         made per start and is nowhere else: not in argv, a log, the roster or the pane.
+                         made per start. The server and the TUI get it through their environment; the server runs
+                         with --stdio, which drops it there, so the agent's shell commands don't inherit it. The kit
+                         never puts it in argv, a log, the roster or the pane.
   lane.json              {port, serverPid, sid} or {port, error}: what the launch proof reads
   serve.log              the server's output
 
@@ -333,8 +335,10 @@ def run(o):
     try:
         fd = os.open(os.path.join(d, "serve.log"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as log:
-            server = subprocess.Popen([o.bin, "serve", "--port", str(o.port), "--hostname", "127.0.0.1"], cwd=o.dir,
-                                      env=senv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+            # --stdio: the server drops the password from its environment once read, so the agent's shell commands don't
+            # inherit it (a plain `env` would print it). It also exits when this pipe closes, so it can't outlive us.
+            server = subprocess.Popen([o.bin, "serve", "--port", str(o.port), "--hostname", "127.0.0.1", "--stdio"], cwd=o.dir,
+                                      env=senv, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
         rec = {"port": o.port, "serverPid": server.pid}
         write_private(lane, rec)
         try:

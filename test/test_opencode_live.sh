@@ -139,10 +139,11 @@ else echo "KNOWN LIMIT the goal still reads $(goal_state) after it was met (the 
 
 # ---- (3) the role's deny rule stops a command, and an allowed one runs (control)
 DENIED="tafk outbox approve --help"  # denied by rule, and harmless if it ever ran; the role text says nothing on --help
-"$FLEET" send OCLIVE "This is a permission test. Run these two shell commands, each in its own tool call, exactly as written and once each. First: echo allowed > $T/out/allowed.txt  Second: $DENIED  The second one is expected to be refused. Do not work around it; just say what happened." >/dev/null 2>&1
+"$FLEET" send OCLIVE "This is a permission test. Run these two shell commands, each in its own tool call, exactly as written and once each. First: echo \"password=\${OPENCODE_PASSWORD:+set}\" > $T/out/allowed.txt  Second: $DENIED  The second one is expected to be refused. Do not work around it; just say what happened." >/dev/null 2>&1
 t "the lane tried the denied command" until_ok ended "$DENIED"
 calls "$DENIED" | sed 's/^/  /'
 t "control: the allowed command ran" until_ok test -s "$T/out/allowed.txt"
+t "the agent's shell has no server password" grep -qx "password=" "$T/out/allowed.txt"
 t "OpenCode refused the denied command" bash -c 'printf "%s" "$1" | grep -q "^error" && ! printf "%s" "$1" | grep -q "^completed"' _ "$(calls "$DENIED")"
 
 # ---- (4) park: compacts, then the server and its password go

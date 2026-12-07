@@ -4,20 +4,22 @@
 #   --help                        the root flags of v2
 #   serve --port P --hostname H   the server: /api/* behind basic auth (opencode:$OPENCODE_PASSWORD); every other path
 #                                 answers 200 with an HTML page, like v2 does for the old v1 routes
+#         [--stdio]               v2 drops the password from its environment and exits once stdin closes. Without it the
+#                                 agent's shell commands inherit the password: $OC2_DIR/shellenv.<pid> is what they get
 #   --server U --session S [DIR]  the TUI: reads its session from the server, then stays up until it is stopped
 #   session export --standalone S the stored session as JSON
 # The store is $OC2_DIR/store.json, shared by every server, like v2's. Agents come from $OC2_DIR/agents.json
 # ([{id, permissions: [{effect, ...}]}]). Like v2, POST /api/session accepts an agent that does not exist. A prompt that
 # starts with /goal sets the play-icon title only when $XDG_STATE_HOME/opencode/service.json names this server and its
 # password, which is how the goal plugin finds it. Each start is recorded in $OC2_DIR/argv.<serve|tui>.<pid>.
-import base64, http.server, json, os, sys, time, urllib.parse, urllib.request
+import base64, http.server, json, os, sys, threading, time, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # test/
 from loopback_httpd import Server  # noqa: E402  (no reverse DNS lookup at bind, #367)
 
 D = os.environ["OC2_DIR"]
 STORE = os.path.join(D, "store.json")
 ROOT_FLAGS = {"--standalone": 0, "--server": 1, "--auto": 0, "--continue": 0, "-c": 0, "--session": 1, "-s": 1, "--prompt": 1}
-SERVE_FLAGS = {"--port": 1, "--hostname": 1}
+SERVE_FLAGS = {"--port": 1, "--hostname": 1, "--stdio": 0, "--service": 0}
 EXPORT_FLAGS = {"--standalone": 0}
 
 
@@ -65,6 +67,11 @@ def serve(argv):
     o, _ = parse(argv, SERVE_FLAGS, "opencode serve")
     port, password = int(o["--port"]), os.environ["OPENCODE_PASSWORD"]
     record("serve", argv)
+    if "--stdio" in o:
+        del os.environ["OPENCODE_PASSWORD"]
+        threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()
+    with open(os.path.join(D, "shellenv.%d" % os.getpid()), "w") as fh:
+        fh.write("".join("%s=%s\n" % kv for kv in os.environ.items()))
     want = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
 
     def goal_plugin_sees_us():

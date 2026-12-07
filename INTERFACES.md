@@ -216,11 +216,12 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   `.metadata.goal.state == "active"` or its title starts with `▶`, wait <= 90 s.
 - opencode v2 (#389; `lib/fleet_opencode.py detect BIN` reads `--help` and prints `v1` or `v2`, else the launch fails): the lane script
   runs `fleet_opencode.py run NAME --bin B --port P --dir D [--agent fleet-<role>] [--model M] (--prompt-file F | --sid ID)`. It starts
-  `opencode serve` on 127.0.0.1:P with a fresh password in `OPENCODE_PASSWORD`, checks that `GET /api/agent` has the role agent and enforces
-  each deny and turned-off tool of its `opencode.json` entry (else the lane does not start), creates or checks the session, and attaches the
+  `opencode serve --stdio` on 127.0.0.1:P with a fresh password in `OPENCODE_PASSWORD` (`--stdio` drops it from the server's environment, so
+  shell tools don't inherit it, and ends the server when the runner's pipe closes), checks that the rules in `GET /api/agent` have the role agent
+  and each deny and turned-off tool of its `opencode.json` entry (else the lane does not start; no `--agent`: no check), creates or checks the session, and attaches the
   TUI (`--server URL --session ID`). Lane files, `$FLEET_STATE/opencode/NAME/` (0700): `opencode/service.json` (url and password, 0600, removed
   at lane end; the dir is the lane's `XDG_STATE_HOME`), `lane.json` (the session, or why there is none; what the proof reads), `serve.log`.
-  The password is never in argv, the roster, a log or the pane. The server stops with the TUI or its pane. Roster: `opencodeApi: "v2"` (null: v1).
+  The kit never puts the password in argv, the roster, a log or the pane. The server stops with the TUI or its pane. Roster: `opencodeApi: "v2"` (null: v1).
   Goal proof: same title and metadata rule. `--transport acp` is refused on v2.
 - kiro: `kiro-cli chat --agent-engine v3 --trust-all-tools --trust-workspace [--agent fleet-<role>] [--model <m>] "$(cat <txt>)"`
   (resume: `... --resume-id sess_<uuid>`, no prompt). Goal mode: the first prompt's leading `/goal ` becomes

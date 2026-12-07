@@ -86,6 +86,8 @@ printf '%s' "$PW" > "$T/pw"  # patterns come from a file, so the check's own arg
 eq "no other file under FLEET_STATE has it" "$SVC" "$(grep -rlFf "$T/pw" "$FLEET_STATE")"
 t "no process has it in its argv" bash -c '! ps -axww -o args= | grep -qFf "$1"' _ "$T/pw"
 t "the pane does not show it" bash -c '! tmux -L "$1" capture-pane -p -S -200 -t "$2" | grep -qFf "$3"' _ "$FLEET_TMUX_SOCKET" "$(row OCG2 pane)" "$T/pw"
+t "control: the stub recorded the environment of the agent's shell" grep -q '^PATH=' "$OC/shellenv.$(srvpid OCG2)"
+t "the agent's shell does not get it" bash -c '! grep -qFf "$1" "$2"' _ "$T/pw" "$OC/shellenv.$(srvpid OCG2)"
 t "the server was told to listen on 127.0.0.1" grep -qx 127.0.0.1 "$OC"/argv.serve.*
 eq "control: the API refuses a call without it" 401 "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$(row OCG2 port)/api/info")"
 
