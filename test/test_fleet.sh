@@ -435,7 +435,7 @@ t "agy dry-run with the agent file has --agent fleet-worker --model m1" has "$ou
 t "agy dry-run with the agent file does not warn" bash -c '! printf "%s" "$1" | grep -q "^warn:"' _ "$out"
 out=$(dry agy --dir "$T" A0 goal "$T/good.txt")
 t "agy goal mode passes no -i (agy would send /goal as plain text)" bash -c '! printf "%s" "$1" | grep -q -- " -i "' _ "$out"
-t "agy goal mode types the /goal line after the idle prompt, pause, then Enter" bash -c 'printf "%s" "$1" | grep -qF "? for shortcuts" && printf "%s" "$1" | grep -q "send-keys -t \"\$TMUX_PANE\" -l --" && printf "%s" "$1" | grep -q "^agy_type &$"' _ "$out"
+t "agy goal mode types the /goal line after the idle prompt, pause, then Enter" bash -c 'printf "%s" "$1" | grep -qF "fleet_mesh.py agy-ready" && printf "%s" "$1" | grep -q "send-keys -t \"\$TMUX_PANE\" -l --" && printf "%s" "$1" | grep -q "^agy_type &$"' _ "$out"
 out=$(dry agy --dir "$T" A0 prompt "$T/prompt.txt")
 t "control: agy prompt mode has no /goal typer" bash -c '! printf "%s" "$1" | grep -q agy_type' _ "$out"
 out=$(dry agy --dir "$T" A0 resume "$ASID")
@@ -466,6 +466,12 @@ out=$("$FLEET" launch --cli agy --dir "$T" A3 resume "$a1sid" 2>&1); rc=$?
 t "agy resume A3 prints OK session=<A1 conversation>" bash -c 'test "$2" -eq 0 && printf "%s\n" "$1" | grep -Eqx "OK A3 cli=agy mode=resume pane=%[0-9]+ session=$3 goal=n/a"' _ "$out" "$rc" "$a1sid" \
   || printf '    launcher said: %s\n' "$out"
 t "agy stub argv has --conversation then the A1 id" bash -c 'grep -A1 -x -e --conversation "$1" | grep -qx "$2"' _ "$FLEET_STATE/stub-agy.argv" "$a1sid"
+
+# a custom statusLine in agy's settings replaces the `? for shortcuts` footer
+out=$(FLEET_PROOF_TIMEOUT=15 "$FLEET" launch --cli agy --dir "$T" ASTATUSLINE1 goal "$T/good.txt" 2>&1); rc=$?
+t "agy with a custom status line: the /goal is typed (goal=active)" bash -c 'test "$2" -eq 0 && printf "%s\n" "$1" | grep -q "^OK ASTATUSLINE1 cli=agy mode=goal .*goal=active"' _ "$out" "$rc" || printf '%s\n' "$out"
+out=$(FLEET_PROOF_TIMEOUT=15 "$FLEET" launch --cli agy --dir "$T" ASTATUSLINE2 resume "$a1sid" 2>&1); rc=$?
+t "agy with a custom status line: resume sees the idle prompt" bash -c 'test "$2" -eq 0 && printf "%s\n" "$1" | grep -q "^OK ASTATUSLINE2 cli=agy mode=resume "' _ "$out" "$rc" || printf '%s\n' "$out"
 
 out=$(FLEET_PROOF_TIMEOUT=5 "$FLEET" launch --cli agy --dir "$T" ATRUST prompt "$T/prompt.txt" 2>&1); rc=$?
 t "agy trust dialog: launch exits 1 with FAIL naming the dialog" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "^FAIL agy workspace trust dialog in pane"' _ "$out" "$rc" \

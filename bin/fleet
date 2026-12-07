@@ -1382,13 +1382,15 @@ cmd_launch() {
   if [ "$cli" = agy ]; then
     pre=": > $(printf '%q' "$agylog")"   # a fresh log per launch, so the proof never reads a stale conversation id
     if [ -n "$agytype" ]; then
-      # wait for agy's idle prompt in this pane, type the /goal line, pause so the slash picker settles, then Enter
+      # wait for agy's idle prompt in this pane, let agy load its slash commands (a /goal typed the moment the input box
+      # shows is sent as plain text: measured on 1.5.25), look again, type the /goal line, pause so the slash picker settles, then Enter
       pre="$pre
 agy_type() {
   local i
   for i in \$(seq 1 120); do
     sleep 1
-    if tmux capture-pane -p -t \"\$TMUX_PANE\" 2>/dev/null | grep -qF '? for shortcuts'; then
+    if python3 $(printf '%q' "$ROOT/lib/fleet_mesh.py") agy-ready \"\$TMUX_PANE\" >/dev/null 2>&1 && sleep 3 &&
+      python3 $(printf '%q' "$ROOT/lib/fleet_mesh.py") agy-ready \"\$TMUX_PANE\" >/dev/null 2>&1; then
       tmux send-keys -t \"\$TMUX_PANE\" -l -- \"\$(tr '\\n' ' ' < $q_txt | sed 's/ *\$//; s/;\$/\\\\;/')\"
       sleep 1
       tmux send-keys -t \"\$TMUX_PANE\" Enter
@@ -2045,7 +2047,7 @@ PY
 }
 
 proof_agy() { # name pane mode resume-sid log
-  local name=$1 pane=$2 mode=$3 want=$4 log=$5 offset=${6:-0} sid= rc=0 t
+  local name=$1 pane=$2 mode=$3 want=$4 log=$5 offset=${6:-0} sid= rc=0 t ready=
   need python3
   local hint2="agy workspace trust dialog in pane $pane; the lane passes trustedWorkspaces in $STATE/launch/$name.agy-settings.json, so check that file, then fleet stop $name and relaunch"
   local hint3="agy first-run screens (color scheme / terms) in pane $pane; run agy once by hand to finish onboarding, then fleet stop $name and relaunch"
@@ -2066,9 +2068,9 @@ proof_agy() { # name pane mode resume-sid log
   esac
   roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
   if [ "$mode" = resume ]; then
-    # the log names the conversation before the TUI takes input; a wake typed earlier is lost, so wait for the idle footer
-    poll 'tm capture-pane -p -t "$pane" 2>/dev/null | grep -qF "? for shortcuts"' "$t" \
-      || die "agy lane $name opened conversation $want but its prompt never went idle ('? for shortcuts') after ${t}s; look at pane $pane"
+    # the log names the conversation before the TUI takes input; a wake typed earlier is lost, so wait for the idle prompt
+    poll 'ready=$(python3 "$ROOT/lib/fleet_mesh.py" agy-ready "$pane" 2>&1)' "$t" \
+      || die "agy lane $name opened conversation $want but its prompt never went idle after ${t}s (${ready:-no answer}); look at pane $pane"
     return 0
   fi
   rc=0

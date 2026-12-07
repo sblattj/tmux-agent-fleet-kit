@@ -235,9 +235,9 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   with `-i` for the goal file prompt if a goal file exists; a non-uuid resume id is refused). The settings file is generated per launch: `toolPermission` always-proceed,
   `trustedWorkspaces` [dir], merged with `roles/<role>.agy.json` (role keys win). The log is truncated before each start.
   Goal mode passes no `-i` (agy sends an `-i` prompt as plain text, never as a slash command: PROVEN); a background
-  helper in the window waits <= 120 s for the idle footer `? for shortcuts`, types the `/goal ...` line with
+  helper in the window waits <= 120 s for the idle prompt (`fleet_mesh.py agy-ready`), waits 3 s and looks again (agy drops a `/goal` typed the moment its box shows), types the `/goal ...` line with
   `send-keys -l`, waits 1 s, then sends Enter. Session id: poll (<= 60 s) the log for `Created conversation <uuid>`
-  (resume: `found conversation <uuid>` naming the wanted id, then wait for `? for shortcuts` so a wake typed right after
+  (resume: `found conversation <uuid>` naming the wanted id, then wait for `agy-ready` so a wake typed right after
   is not lost). Proof: a `USER_INPUT` row answered by a `PLANNER_RESPONSE` in
   `$FLEET_AGY_HOME/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`; goal mode also waits for
   a `USER_INPUT` whose metadata contains `/goal is a [Slash Command]`. Fails loud on agy's workspace-trust dialog,
@@ -488,6 +488,8 @@ python3 lib/fleet_mesh.py roster                print roster.json
 python3 lib/fleet_mesh.py mirror                PostToolUse hook: copy a native SendMessage into the mesh (stdin = hook JSON, exit 0)
 python3 lib/fleet_mesh.py wake-later <name>     deferred waker (started detached by a deferred wake; one per lane)
 python3 lib/fleet_mesh.py pane-state <pane>     "empty <why>" exit 0, or "busy <why>" exit 1: may a wake be typed now
+python3 lib/fleet_mesh.py agy-ready <pane>      "ready <why>" exit 0, or "wait <why>" exit 1: agy's footer `? for shortcuts`, or an
+                                               empty input box (a custom statusLine replaces the footer)
 python3 lib/fleet_mesh.py stale                 "STALE mesh <lane> pid N: <why>" per serve process of this kit on older code (exit 0)
 python3 lib/fleet_mesh.py version               the content hash (sha256, 12 hex) of lib/fleet_mesh.py
 python3 lib/fleet_mesh.py type <pane> <text>    guarded type + Enter (the same checks, lock and Enter rule as a typed

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- agy lanes launch and resume when agy has a custom `statusLine`. The launcher waited for agy's own footer, which a custom status line replaces, so `/goal` was never typed and `fleet desks restart` failed after 60 s. It now also accepts an empty input box (`fleet_mesh.py agy-ready`). Goal mode also waits 3 s before typing, because agy sends a `/goal` typed the moment its box shows as plain text. (#439)
+
 ## v0.73.1 (2026-12-07)
 
 ### Fixed

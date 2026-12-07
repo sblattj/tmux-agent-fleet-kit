@@ -3,7 +3,7 @@
 
 Python 3.8+ stdlib only. See INTERFACES.md for the contract.
   fleet_mesh.py serve | send <from> <to> <text> | inbox <name> | roster | mirror (hook JSON on stdin)
-                | wake-later <to> | pane-state <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version
+                | wake-later <to> | pane-state <pane> | agy-ready <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version
                 | decision get <id> | decision mark <id> <answer> [status] | decision append < row.json
 """
 import base64
@@ -866,6 +866,24 @@ def pane_busy(pane):
     # commands (`[fleet] mes` eaten up to the `s`, issue #38), but a Claude pane gets its wake as one bracketed paste,
     # which lands verbatim in NORMAL mode too, and Enter submits from NORMAL mode (both measured on 2.1.332).
     return state != "empty", why
+
+
+def agy_ready(pane):
+    """(ready, why): does agy's prompt take input? Its own footer says so, but a custom statusLine in agy's settings
+    replaces that footer, so an empty input box counts too. Fails closed on an unreadable pane or a first-run screen."""
+    text = _pane_text(pane)
+    if text is None:
+        return False, "could not read pane %s" % pane
+    if "? for shortcuts" in text:
+        return True, "idle footer"
+    hit = next((m for m in AGY_BLOCKING_SCREENS if m in text), None)
+    if hit:
+        return False, "%r screen" % hit
+    got = _read_screen(pane)
+    if got is None or got[0] is None:
+        return False, "could not read pane %s" % pane
+    state, why = input_state(*got[:3])
+    return state == "empty", why
 
 
 def draft_reason(screen, cx, cy):
@@ -4418,6 +4436,10 @@ def main(argv):
         busy, why = pane_busy(argv[2])
         print("%s %s" % ("busy" if busy else "empty", why))
         return 1 if busy else 0
+    if cmd == "agy-ready" and len(argv) == 3:  # "ready <why>" (exit 0) or "wait <why>" (exit 1): agy's prompt takes input
+        ok, why = agy_ready(argv[2])
+        print("%s %s" % ("ready" if ok else "wait", why))
+        return 0 if ok else 1
     if cmd == "restart-idle" and len(argv) == 3:  # issue #171: "idle <why>" (exit 0) or "busy <why>" (exit 1)
         ok, why = restart_idle(argv[2])
         print("%s %s" % ("idle" if ok else "busy", why))
@@ -4452,7 +4474,7 @@ def main(argv):
         print(json.dumps(load_roster(), indent=2, sort_keys=True))
         return 0
     sys.stderr.write("usage: fleet_mesh.py serve | send <from> <to> <text> | inbox <name> | roster | mesh | mirror"
-                     " | wake-later <to> | rewake [<name>] | unread-watch <to> | unread-tick | pane-state <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version"
+                     " | wake-later <to> | rewake [<name>] | unread-watch <to> | unread-tick | pane-state <pane> | agy-ready <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version"
                      " | decision get|mark|append\n")
     return 2
 

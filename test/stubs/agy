@@ -8,6 +8,7 @@
 #   - -i TEXT is a plain first prompt, never a slash command (real agy: PROVEN)
 #   - prints "? for shortcuts", then reads typed lines from the pane: "/goal X" gets the slash-command metadata
 #     and an achieved PLANNER_RESPONSE (GOAL_COMPLETE); "/compact" writes a CHECKPOINT; anything else a reply
+#   - *STATUSLINE* in FLEET_NAME: an input box over a custom status line, as agy draws with `statusLine` set (no footer)
 # Mode switches come from FLEET_NAME: *TRUST* trust dialog, *ONBOARD* first-run screen, *NOAUTH* sign-in wait.
 import json, os, signal, sys, time, uuid
 
@@ -139,13 +140,23 @@ first = opts.get("-i") or opts.get("--prompt-interactive")
 if isinstance(first, str):
     turn(first)  # plain text, even when it starts with /goal
 
+
+
+def idle():
+    if "STATUSLINE" not in name:
+        print("? for shortcuts", flush=True)
+        return
+    rule = "\u2500" * 40
+    print("%s\n> \n%s\n~/work | model (med) [INSERT]\x1b[2A\r\x1b[2C" % (rule, rule), end="", flush=True)
+
+
 signal.signal(signal.SIGINT, lambda *_: os._exit(0))
 print("stub agy: conversation " + cid, flush=True)
-print("? for shortcuts", flush=True)
+idle()
 end = time.time() + 300
 while time.time() < end:
     line = sys.stdin.readline()
     if not line:
         break
     turn(line)
-    print("? for shortcuts", flush=True)
+    idle()
