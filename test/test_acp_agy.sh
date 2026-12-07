@@ -62,6 +62,10 @@ wait_frames() { # name text [secs]: until an agent frame holds text
   local i; for i in $(seq $(( ${3:-15} * 5 ))); do
     grep -F -- '"dir": "<"' "$A/$1.frames.jsonl" 2>/dev/null | grep -qF -- "$2" && return 0; sleep 0.2; done; return 1
 }
+count_frames() { grep -F -- '"dir": "<"' "$A/$1.frames.jsonl" 2>/dev/null | grep -cF -- "$2"; } # name text: agent frames holding text
+wait_more_frames() { # name text n [secs]: until more than n agent frames hold text (issue #406: an earlier reply never counts)
+  local i; for i in $(seq $(( ${4:-15} * 5 ))); do [ "$(count_frames "$1" "$2")" -gt "$3" ] && return 0; sleep 0.2; done; return 1
+}
 rows() { jq -r "$2" "$A/$1.perm.jsonl" 2>/dev/null; }
 VERB="fleet launch demo goal x.txt"
 printf '{"colorScheme":"dark"}\n' > "$FLEET_AGY_HOME/antigravity-cli/settings.json"
@@ -78,8 +82,10 @@ t "config: watchUnasked, mode default, requireMode default" \
 t "worker: the launch verb got the reject option (deny)" wait_frames ag1 'AGY agycmd deny'
 t "worker: perm row rejects it by the role's rule" \
   test "$(rows ag1 'select(.title == "'"$VERB"'") | [.verdict, .rule, .pick] | join(",")')" = "reject,agy-deny:command(fleet launch),deny"
+n0=$(count_frames ag1 'AGY agycmd deny')
+t "the first reply is one agent frame" test "$n0" = 1
 "$FLEET" acp ag1 prompt "agycmd cd /w && /opt/kit/bin/fleet  park demo" >/dev/null 2>&1
-t "worker: a chained, absolute-path park verb is rejected too" wait_frames ag1 'AGY agycmd deny'
+t "worker: a chained, absolute-path park verb is rejected too" wait_more_frames ag1 'AGY agycmd deny' "$n0"
 t "worker: its row names command(fleet park)" bash -c 'jq -e "select(.rule == \"agy-deny:command(fleet park)\")" "$1" | grep -q .' _ "$A/ag1.perm.jsonl"
 "$FLEET" acp ag1 prompt "agycmd echo ok > shell.txt" >/dev/null 2>&1
 t "control: an ordinary command is approved (allow)" wait_frames ag1 'AGY agycmd allow'
