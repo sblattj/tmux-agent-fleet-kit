@@ -52,8 +52,10 @@
 #   fleet forget NAME [--force]       archive the roster row, inbox and cursor under archive/forgotten/NAME-<ts>/
 #                                     and drop the row; refuses a lane whose pane is alive unless --force
 #
-# Columns: TIER = the lane's roster model (or -); LAST-ACTIVE = age of the newest of tmux window_activity,
-# the claude sessions/<pid>.json statusUpdatedAt, roster lastActive; UNREAD = unread/young (young = under 3600 s old).
+# Columns: TIER = the lane's roster model (or -); LAST-ACTIVE = the lane's own last activity (issue #401): now while a
+# turn runs, else the newest of its CLI's session record, its launch and the roster lastActive. tmux window_activity is
+# one value for every pane of a window, so it counts only for a lane whose own record can't be read;
+# UNREAD = unread/young (young = under 3600 s old).
 # After the table, text tick prints `chrome tabs: N (agent A, other B)` (read-only GET FLEET_CDP_URL/json/list,
 # type page; agent = a cdp-toolkit origin record exists; just N when CDP_ARTIFACT_DIR is absent), then on the same line
 # `; leases: LANE N, ..., unlabelled M` (fleet browse records plus cdp-toolkit leases labelled with a lane name, issue
@@ -542,6 +544,8 @@ def goal_state(e):
 
 
 def pane_activity():
+    """pane id -> window_activity, which every pane of the window shares (issue #401; #{pane_activity} prints empty).
+    Its keys say which panes live; its times are only the fallback of own_activity()."""
     rc, out = tm("list-panes", "-a", "-F", "#{pane_id} #{window_activity}")
     d = {}
     for ln in out.splitlines():
@@ -551,17 +555,146 @@ def pane_activity():
     return d
 
 
-def claude_busy(sid):
-    best = 0
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError, OverflowError):
+        return False
+    return True
+
+
+def mtime(f):
+    try:
+        return os.path.getmtime(f)
+    except OSError:
+        return 0
+
+
+def claude_activity(sid):
+    """(last, turn) of a Claude session. statusUpdatedAt moves only when the status changes, so `busy` since an hour is
+    a turn that still runs. `idle` and `shell` (a background command runs) are the prompt; any other status (a dialog)
+    is an open turn, but not one that is doing something now."""
+    best, d = -1, None
     for f in glob.glob(os.path.join(CLAUDE_HOME, "sessions", "*.json")):
         try:
             with open(f) as fh:
-                d = json.load(fh)
+                x = json.load(fh)
         except (OSError, ValueError):
             continue
-        if d.get("sessionId") == sid:
-            best = max(best, to_epoch(d.get("statusUpdatedAt")))
-    return best
+        if isinstance(x, dict) and sid and x.get("sessionId") == sid and to_epoch(x.get("statusUpdatedAt")) >= best:
+            best, d = to_epoch(x.get("statusUpdatedAt")), x
+    if d is None:
+        return 0, None
+    # a background subagent writes its own transcript while the session sits at its prompt
+    for f in glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", sid, "subagents", "**", "*.jsonl"), recursive=True):
+        best = max(best, mtime(f))
+    st = d.get("status")
+    if not st or (d.get("pid") and not pid_alive(d["pid"])):
+        return best, None
+    return best, {"idle": False, "shell": False, "busy": True}.get(st, "waiting")
+
+
+def last_turn_row(f, start, end):
+    """(is open, epoch) of the newest turn marker in a jsonl transcript (payload.type in start or end), or (None, 0).
+    Reads the last 256 KB first, the whole file only when no marker is in there."""
+    try:
+        size = os.path.getsize(f)
+        for back in ((262144, size) if size > 262144 else (size,)):
+            with open(f, "rb") as fh:
+                fh.seek(size - back)
+                lines = fh.read().splitlines()
+            for ln in reversed(lines):
+                try:
+                    r = json.loads(ln.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                p = r.get("payload") if isinstance(r, dict) else None
+                t = p.get("type") if isinstance(p, dict) else None
+                if t in start or t in end:
+                    return t in start, to_epoch(r.get("timestamp"))
+    except OSError:
+        pass
+    return None, 0
+
+
+def codex_activity(sid, launched):
+    fs = glob.glob(os.path.join(CODEX_HOME, "sessions", "**", "rollout-*%s.jsonl" % sid), recursive=True) if sid else []
+    if not fs:
+        return 0, None
+    f = max(fs, key=mtime)
+    turn, at = last_turn_row(f, ("task_started", "turn_started"), ("task_complete", "turn_complete", "turn_aborted"))
+    return mtime(f), turn if not turn or at >= launched else False  # a turn a dead process left open is not running
+
+
+def opencode_activity(e):
+    port, sid = e.get("port"), e.get("session_id")
+    s = opencode_session(port, sid) if port and sid else None
+    if s is None:
+        return 0, None
+    last = to_epoch((s.get("time") or {}).get("updated"))
+    try:
+        st = http_json("http://127.0.0.1:%s/session/status" % port)
+    except Exception:
+        return last, None
+    if isinstance(st, dict) and isinstance(st.get("data"), dict):
+        st = st["data"]
+    if not isinstance(st, dict):
+        return last, None
+    row = st.get(sid)  # the map holds only the sessions that are not idle
+    return last, bool(row) and (row.get("type") if isinstance(row, dict) else row) != "idle"
+
+
+def kiro_turn(sid, launched):
+    f = kiro_msgs(sid)
+    turn, at = last_turn_row(f, ("turn_start",), ("turn_end",)) if f else (None, 0)
+    return turn if not turn or at >= launched else False
+
+
+def agy_turn(sid):
+    """False when the newest row is a finished answer with no tool call. agy writes no turn markers, so anything else
+    (a running turn, or one the human stopped) is None: unknown."""
+    f, r = agy_file(sid), None
+    for r in agy_rows(f) if f else ():
+        pass
+    done = r and r.get("type") == "PLANNER_RESPONSE" and r.get("status") == "DONE" and not r.get("tool_calls")
+    return False if done else None
+
+
+def acp_activity(name):
+    """(last, turn) from an ACP lane's host ($FLEET_STATE/acp/NAME.status.json, written at each turn's start and end);
+    turn is None when no host runs (the lane is handed off to its TUI)."""
+    f = os.path.join(STATE, "acp", name + ".status.json")
+    try:
+        with open(f) as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return 0, None
+    if not isinstance(d, dict) or not pid_alive(d.get("hostPid")):
+        return 0, None
+    return mtime(f), d.get("turn") == "busy"
+
+
+def own_activity(name, e, launched):
+    """Issue #401: (last, turn) of the lane from its own records, never its tmux window. turn: True = a turn runs,
+    "waiting" = one is open in a dialog, False = at its prompt, None = can't tell."""
+    cli, sid = e.get("cli"), e.get("session_id")
+    last, turn = 0, None
+    if cli == "claude":
+        last, turn = claude_activity(sid)
+    elif cli == "codex":
+        last, turn = codex_activity(sid, launched)
+    elif cli == "opencode":
+        last, turn = opencode_activity(e)
+    elif cli == "kiro":
+        last, turn = kiro_activity(sid), kiro_turn(sid, launched)
+    elif cli == "agy":
+        last, turn = agy_activity(sid), agy_turn(sid)
+    if e.get("transport") == "acp":
+        alast, aturn = acp_activity(name)
+        last, turn = max(last, alast), turn if aturn is None else aturn
+    return last, turn
 
 
 def claude_bg_shell(sid):
@@ -811,15 +944,17 @@ def facts(name, e, act):
     status = e.get("status") or "live"
     role = e.get("role") or "worker"
     gs, since = goal_state(e)
-    last = to_epoch(e.get("lastActive"))
-    if alive and pane in act:
-        last = max(last, act[pane])
-    if e.get("cli") == "claude":
-        last = max(last, claude_busy(e.get("session_id")))
-    elif e.get("cli") == "kiro":
-        last = max(last, kiro_activity(e.get("session_id")))
-    elif e.get("cli") == "agy":
-        last = max(last, agy_activity(e.get("session_id")))
+    launched = max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt")))
+    own, turn = own_activity(name, e, launched)
+    last = max(to_epoch(e.get("lastActive")), own)
+    if not alive:
+        turn = False
+    else:
+        last = max(last, launched)              # a lane just reopened has old records, and is not idle since then
+        if turn is True:
+            last = max(last, NOW)
+        elif turn is None:                      # can't tell from its records: the window's time, which errs to active
+            last = max(last, act.get(pane, 0))
     un, young = inbox(name)
     # issue #390: workers only. A desk's standing Monitor is status shell too, and a desk is parked with it on purpose
     shell = bool(alive and role == "worker" and e.get("cli") == "claude" and claude_bg_shell(e.get("session_id")))
@@ -834,7 +969,7 @@ def facts(name, e, act):
                                                 # its goal ended on GOAL WAIT: idle until an answer or a wake (#273)
         if action == "park" and shell:
             action = "keep-shell"               # issue #390: a park would kill the background command
-    elif status == "live" and alive and young == 0 and last and desk_idle_park_secs(role) \
+    elif status == "live" and alive and not turn and young == 0 and last and desk_idle_park_secs(role) \
             and NOW - last >= desk_idle_park_secs(role):
         action = "park"                         # issue #143: a desk idle past its roles.toml idle_park, nothing unread
     elif status == "live" and role == "probe" and alive and last and NOW - last > PROBE_STALL:
@@ -844,6 +979,7 @@ def facts(name, e, act):
     return {"name": name, "cli": e.get("cli"), "role": role, "tier": e.get("model") or "-", "status": status,
             "pane": pane, "paneAlive": alive, "goalState": gs, "goalStoppedAt": int(since) if gs == "stopped" else 0,
             "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action, "bgShell": shell,
+            "turnOpen": bool(turn), "launchedAt": int(launched),
             "session_id": e.get("session_id"), "sides": sides_by_parent().get(name, [])}
 
 
@@ -1164,7 +1300,7 @@ def cmd_scan(args):
     fs = [facts(n, r[n], act) for n in sorted(r) if isinstance(r[n], dict)]
     quiet = [f for f in fs if f["status"] == "live" and f["role"] == "worker" and f["paneAlive"]
              and f["goalState"] == "none" and f["lastActive"] and NOW - f["lastActive"] > QUIET
-             and not pr_loop_waiting(f["name"]) and not f["bgShell"]]
+             and not pr_loop_waiting(f["name"]) and not f["bgShell"] and not f["turnOpen"]]
     dead = [{"name": f["name"], "pane": f["pane"]} for f in fs if f["status"] == "live" and not f["paneAlive"]]
     stalled = [f for f in fs if f["action"] == "park-stalled"]
     # (7) a finished worker row: parked or done, pane gone, goal stopped/achieved/none, silent longer than STALE.

@@ -20,6 +20,11 @@
 
 - Finished lanes get one closing order, so the `/goal` check sends them back less often (#395). Lanes whose check, gate lines and report were all there were sent back for a GOAL WAIT or GOAL HALT line they did not need, or over the order of report and check. The worker role and the fleet rules now say: last edit to the goal file, one full report, `fleet-goal check` with the gate lines echoed as the last command, then a closing line. The text the judge reads is unchanged, and the judge is a model, so it can still refuse a finished lane.
 
+### Fixed
+
+- A desk that shares a tmux window gets its `cron:` wake (#401). Idle time was read from tmux's `window_activity`, one value for all panes of a window, so INBOX next to busier desks never looked idle and was never woken; `idle_park`, `fleet cleanup` and LAST-ACTIVE were off the same way, and a lane alone in its window could look active too, since any redraw of its screen counts. Each lane's time now comes from its own CLI's session record, for every CLI, and a running turn counts as active however long it runs. The tmux time is only the fallback when the record can't be read. An idle desk with `idle_park` set is therefore parked on time now, where a busy neighbor used to keep it up.
+- `fleet tick` prints `WARN wake NAME: ... is overdue` when a desk's `cron:` wake has not fired for 4 intervals (#401). Before, a wake that stopped firing said nothing.
+
 ## v0.71.0 (2026-12-06)
 
 ### Added

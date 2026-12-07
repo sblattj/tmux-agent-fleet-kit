@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Issue #401: a lane's idle time is its own, not its tmux window's. Every lane here sits in ONE window with a pane that
+# prints all the time, and the real `fleet tick` runs: the idle desk gets its cron wake, a desk with a turn running gets
+# none (its status stamp is older than the interval, as Claude writes it only when the status changes) and is not
+# idle-parked, each CLI's lastActive comes from its own records, and an overdue cron wake prints a WARN.
+# Private tmux socket, temp state and homes, a fake mesh send. Exit 1 on any FAIL.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+LC=$HERE/../bin/fleet-lifecycle
+FIX=$HERE/fixtures/lifecycle
+command -v tmux >/dev/null || { echo "SKIP no tmux"; exit 0; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/wakeidle.XXXXXX")
+. "$HERE/no_host_tick.sh"
+no_host_tick "$T"
+export FLEET_TMUX_SOCKET=wakeidle-$$ FLEET_TMUX_SESSION=wakeidle FLEET_STATE=$T/state
+export FLEET_CLAUDE_HOME=$T/claude CODEX_HOME=$T/codex KIRO_HOME=$T/kiro FLEET_AGY_HOME=$T/agy
+export FLEET_CLAUDE_PROJECTS=$T/claude/projects FLEET_ROLES_FILE=$T/roles.toml FLEET_TICK_HOOKS_SEND=$T/send
+export FLEET_TICK_NO_MESH_SCAN=1 FLEET_TICK_NO_UNREAD=1
+unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_NOW
+W=$T/work SRVPID=
+mkdir -p "$FLEET_STATE/inbox" "$T/claude/sessions" "$T/claude/projects/slug" "$T/codex/sessions/2026/01/01" "$T/kiro/sessions" "$W"
+. "$HERE/reap_run_procs.sh"
+cleanup() {
+  local rc=$?
+  [ -z "$SRVPID" ] || kill "$SRVPID" 2>/dev/null
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
+}
+trap cleanup EXIT
+tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
+tmux -L "$FLEET_TMUX_SOCKET" -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -n home -x 200 -y 60 -c "$T" || { echo "FAIL could not start private tmux"; exit 1; }
+. "$HERE/lifecycle_common.sh"
+ticks() { "$LC" tick --json --no-hooks; }  # reading a field sends no wake
+printf '#!/bin/sh\nprintf "%%s\\n" "$2" >> "%s/sent"\n' "$T" > "$T/send"; chmod +x "$T/send"
+
+NOISY=$(mkwin desks 'while :; do date; sleep 0.2; done')
+IDLE=$(tm split-window -d -P -F '#{pane_id}' -t "$NOISY" 'sleep 600')
+BUSY=$(tm split-window -d -P -F '#{pane_id}' -t "$NOISY" 'sleep 600')
+OWNPID=$$   # a live pid for the session files
+sess() { # sid status secs-ago [pid]: Claude's sessions/<pid>.json (ms epochs)
+  jq -n --arg s "$1" --arg st "$2" --argjson t "$(ago "$3")" --argjson p "${4:-$OWNPID}" \
+    '{pid:$p,sessionId:$s,kind:"interactive",status:$st,statusUpdatedAt:($t*1000),updatedAt:($t*1000)}' > "$T/claude/sessions/$1.json"
+}
+near() { [ "$(( $1 > $2 ? $1 - $2 : $2 - $1 ))" -le 20 ]; }  # two epochs within 20 s
+sent() { grep -cx "$1" "$T/sent" 2>/dev/null || true; }
+fresh() { printf '{}\n' > "$FLEET_STATE/roster.json"; : > "$T/sent"; rm -f "$FLEET_STATE/wake.json" "$T"/claude/sessions/*.json; }
+
+# ---- the issue's failure case, and its control
+fresh
+printf '[wake]\nlearn = "cron:1m"\nwatch = "cron:1m"\n[idle_park]\nlearn = "5m"\nwatch = "5m"\n' > "$FLEET_ROLES_FILE"
+addlane LEARN claude learn "$(uid 1)" "$IDLE"; sess "$(uid 1)" idle 600
+addlane WATCH claude watch "$(uid 2)" "$BUSY"; sess "$(uid 2)" busy 600
+wact=$(tm display -p -t "$IDLE" '#{window_activity}')
+t "the idle desk's window is active now (the noisy pane)" near "$wact" "$(ago 0)"
+out=$("$LC" tick 2>&1)
+eq "idle desk beside a noisy pane gets its wake" 1 "$(sent LEARN)"
+t "tick prints the wake with the desk's own idle time" has "$out" "WAKE LEARN (cron:1m, idle 10m)"
+eq "control: a desk with a turn running gets none" 0 "$(sent WATCH)"
+t "idle desk's lastActive is its own status time" near "$(field LEARN lastActive)" "$(ago 600)"
+t "a running turn counts as active now" near "$(field WATCH lastActive)" "$(ago 0)"
+eq "idle desk past idle_park -> park" park "$(field LEARN action)"
+eq "control: a desk busy longer than idle_park is not parked" - "$(field WATCH action)"
+sess "$(uid 1)" shell 600
+t "shell (idle with a background command) keeps its own time" near "$(field LEARN lastActive)" "$(ago 600)"
+sess "$(uid 1)" waiting 600; : > "$T/sent"; rm -f "$FLEET_STATE/wake.json"; "$LC" tick >/dev/null 2>&1
+eq "a desk stopped in a dialog mid-turn gets no wake" 0 "$(sent LEARN)"
+eq "a desk stopped in a dialog mid-turn is not parked" - "$(field LEARN action)"
+sess "$(uid 1)" idle 600; mkdir -p "$T/claude/projects/slug/$(uid 1)/subagents"; echo '{}' > "$T/claude/projects/slug/$(uid 1)/subagents/agent-a.jsonl"
+t "a subagent still writing counts as activity" near "$(field LEARN lastActive)" "$(ago 0)"
+rm -rf "${T:?}/claude/projects/slug/$(uid 1)"
+rm -f "$T"/claude/sessions/*.json
+t "no session record: the window time is the fallback (looks active)" near "$(field LEARN lastActive)" "$(ago 0)"
+
+# ---- the other CLIs, idle and mid-turn, in the same noisy window
+fresh
+roll() { # sid secs-ago rows...: a codex rollout whose last write is secs-ago
+  local f=$T/codex/sessions/2026/01/01/rollout-2026-01-01T00-00-00-$1.jsonl s=$2 r; shift 2; : > "$f"
+  for r in "$@"; do printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"%s"}}\n' "$(iso_ago "$s")" "$r" >> "$f"; done
+  python3 -c 'import os,sys;os.utime(sys.argv[1],(float(sys.argv[2]),)*2)' "$f" "$(ago "$s")"
+}
+roll cx-idle 600 task_started task_complete; roll cx-abort 600 task_started turn_aborted; roll cx-busy 600 task_started
+for s in idle abort busy; do addlane "x$s" codex learn "cx-$s" "$IDLE"; done
+addlane xold codex learn cx-busy "$IDLE" "{\"at\":\"$(iso_ago 300)\"}"
+t "codex idle: its rollout time" near "$(field xidle lastActive)" "$(ago 600)"
+t "codex interrupted turn: idle" near "$(field xabort lastActive)" "$(ago 600)"
+t "codex open turn: active now" near "$(field xbusy lastActive)" "$(ago 0)"
+t "codex turn left open before the lane's last launch is not running; idle counts from that launch" near "$(field xold lastActive)" "$(ago 300)"
+
+kdir() { # sid rows...: a kiro session last written 600 s ago
+  local d=$KIRO_HOME/sessions/h/$1 r; shift; mkdir -p "$d"; : > "$d/messages.jsonl"
+  for r in "$@"; do printf '{"timestamp":"%s","payload":{"type":"%s"}}\n' "$(iso_ago 600)" "$r" >> "$d/messages.jsonl"; done
+  printf '{"lastModifiedAt":"%s"}\n' "$(iso_ago 600)" > "$d/session.json"
+}
+kdir sess_idle turn_start assistant turn_end; kdir sess_busy turn_start tool_call
+addlane kidle kiro learn sess_idle "$IDLE"; addlane kbusy kiro learn sess_busy "$IDLE"
+t "kiro idle: its session time" near "$(field kidle lastActive)" "$(ago 600)"
+t "kiro open turn: active now" near "$(field kbusy lastActive)" "$(ago 0)"
+
+aconv() { # cid last-row-json
+  local d; d=$(afix agy-none "$1"); printf '%s\n' "$2" > "$d/transcript_full.jsonl"
+  python3 -c 'import os,sys;os.utime(sys.argv[1],(float(sys.argv[2]),)*2)' "$d/transcript_full.jsonl" "$(ago 600)"
+}
+aconv "$(uid 11)" "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"done\",\"created_at\":\"$(iso_ago 600)\"}"
+aconv "$(uid 12)" "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"run\"}],\"created_at\":\"$(iso_ago 600)\"}"
+addlane aidle agy learn "$(uid 11)" "$IDLE"; addlane abusy agy learn "$(uid 12)" "$IDLE"
+t "agy idle: its transcript time" near "$(field aidle lastActive)" "$(ago 600)"
+t "agy tool call with no answer yet: active now" near "$(field abusy lastActive)" "$(ago 0)"
+
+cat > "$T/oc2.py" <<'PY'
+import http.server, json, sys, time
+from loopback_httpd import Server
+up = int((time.time() - 600) * 1000)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/session/status":
+            body = {"ses_busy": {"type": "busy"}}
+        elif self.path in ("/session/ses_idle", "/session/ses_busy"):
+            body = {"id": self.path.split("/")[2], "title": "x", "time": {"created": up, "updated": up}}
+        else:
+            self.send_response(404); self.end_headers(); return
+        self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(body).encode())
+    def log_message(self, *a): pass
+s = Server(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(s.server_address[1]))
+s.serve_forever()
+PY
+kill "$SRVPID" 2>/dev/null; python3 "$T/oc2.py" "$T/oc2_port" >/dev/null 2>&1 & SRVPID=$!
+for _ in $(seq 100); do [ -s "$T/oc2_port" ] && break; sleep 0.1; done
+P2=$(cat "$T/oc2_port")
+addlane oidle opencode learn ses_idle "$IDLE" "{\"port\":$P2}"; addlane obusy opencode learn ses_busy "$IDLE" "{\"port\":$P2}"
+addlane onone opencode learn ses_idle "$IDLE" '{"port":1}'
+t "opencode idle: its session time" near "$(field oidle lastActive)" "$(ago 600)"
+t "opencode busy: active now" near "$(field obusy lastActive)" "$(ago 0)"
+t "opencode server unreachable: the window time is the fallback" near "$(field onone lastActive)" "$(ago 0)"
+
+# ---- WARN: a cron wake that has not fired for several intervals
+fresh
+warns() { "$LC" tick 2>&1 | grep -c "^WARN wake LEARN" || true; }
+addlane LEARN claude learn "$(uid 1)" "$BUSY" "{\"at\":\"$(iso_ago 3600)\"}"; sess "$(uid 1)" busy 600
+eq "never woken since its launch 60 intervals ago, still busy -> WARN" 1 "$(warns)"
+eq "and again on the next tick" 1 "$(warns)"
+eq "control: the lane that runs the tick is not warned about" 0 "$(FLEET_NAME=LEARN warns)"
+printf '{"LEARN":"%s"}\n' "$(iso_ago 120)" > "$FLEET_STATE/wake.json"
+eq "control: woken two intervals ago -> no WARN" 0 "$(warns)"
+printf '{"LEARN":"%s"}\n' "$(iso_ago 3600)" > "$FLEET_STATE/wake.json"
+eq "last wake 60 intervals ago -> WARN" 1 "$(warns)"
+sess "$(uid 1)" idle 600
+eq "control: the wake fires on this tick -> no WARN" 0 "$(warns)"
+addlane LEARN claude learn "$(uid 1)" "$BUSY" "{\"at\":\"$(iso_ago 120)\"}"; sess "$(uid 1)" busy 60; rm -f "$FLEET_STATE/wake.json"
+eq "control: launched two intervals ago, never woken -> no WARN" 0 "$(warns)"
+
+echo "desk wake idle: $FAILS failed"
+[ "$FAILS" = 0 ]

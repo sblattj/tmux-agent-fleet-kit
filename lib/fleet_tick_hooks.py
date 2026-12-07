@@ -8,8 +8,11 @@ Nothing wakes a lane while ROUTE is not ticking.
   wake cron:D    a live desk lane (route decide auth watch learn browse listen outbox inbox) whose resolved wake is cron:D gets a mesh
                  message when it has been idle at least D AND the last wake this hook sent it is at least D old
                  (last wakes: $FLEET_STATE/wake.json {NAME: iso}). Idle = the lane's `lastActive` from
-                 bin/fleet-lifecycle facts() (newest of the roster lastActive, tmux pane activity, claude busy time),
-                 the same number the tick table prints as LAST-ACTIVE; 0 (never) counts as idle.
+                 bin/fleet-lifecycle facts() (the lane's own session record, now while a turn runs; never the other
+                 panes of its tmux window, issue #401), the same number the tick table prints as LAST-ACTIVE; 0 (never)
+                 counts as idle. A lane with an open turn (turnOpen, a dialog too) is never woken. A desk whose last
+                 wake (or launch, when that is newer) is OVERDUE intervals old and that gets none on this tick prints
+                 `WARN wake NAME: ...` on every tick until one fires.
   wake expiry    auth only; a live AUTH (pane alive), else a parked one: the mesh send reopens a parked lane on
                  delivery (lib/fleet_mesh.py deliver), so idle_park.auth pairs with wake.auth = "expiry". At most once an hour (wake.json "_expiry_checked") `fleet auth renew --events` runs
                  in a subprocess (timeout 60 s); each event line is a git-host token near its renew window, or a registered API
@@ -59,6 +62,7 @@ EXPIRY_TIMEOUT = 60
 SEND_TIMEOUT = 30
 REOPEN_SEND_TIMEOUT = 240  # a send to a parked lane runs `fleet reopen --for-message` first, which the mesh bounds at 180 s
 RENEW_TIMEOUT = 60
+OVERDUE = 4  # issue #401: intervals without a cron wake before tick warns
 
 
 # ---- small helpers ---------------------------------------------------------------------------------------------
@@ -209,7 +213,8 @@ def _cron_wakes(lanes, settings, now, wake, emit):
         name = f["name"]
         idle = now - (f.get("lastActive") or 0)
         last = _epoch(wake.get(name))
-        if idle < d or (last is not None and now - last < d):
+        if f.get("turnOpen") or idle < d or (last is not None and now - last < d):
+            _overdue(f, v, d, last, idle, now, emit)
             continue
         ok, detail = _send(frm, name, WAKE_TEXT % (_src_word(src), v))
         if ok:
@@ -218,6 +223,21 @@ def _cron_wakes(lanes, settings, now, wake, emit):
             emit("WAKE %s (%s, idle %s)" % (name, v, _age(idle)))
         else:
             emit("WAKE %s failed (%s)" % (name, detail))
+            _overdue(f, v, d, last, idle, now, emit)
+
+
+def _overdue(f, v, d, last, idle, now, emit):
+    """Issue #401: one WARN line when the desk's cron wake has not fired for OVERDUE intervals. A desk never woken
+    counts from its launch, so a wake that never fires at all is seen too. The lane that runs this tick (ROUTE) is in a
+    turn by definition, so it is not warned about."""
+    if f["name"] == os.environ.get("FLEET_NAME"):
+        return
+    since = max(last or 0, f.get("launchedAt") or 0)
+    if not since or now - since < OVERDUE * d:
+        return
+    emit("WARN wake %s: %s is overdue, %s; %s" % (
+        f["name"], v, "last wake %s ago" % _age(now - last) if last else "none since its launch %s ago" % _age(now - since),
+        "a turn is open" if f.get("turnOpen") else "last active %s ago" % _age(idle)))
 
 
 # ---- wake expiry (auth) ----------------------------------------------------------------------------------------
