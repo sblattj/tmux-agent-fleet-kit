@@ -121,6 +121,9 @@ while True:
             continue
         if draft.startswith("/goal ") and not missing:
             with sqlite3.connect(home / "goals_1.sqlite") as db:
-                db.execute("insert or replace into thread_goals values (?, 'active', ?, ?)", (sid, draft[6:], str(uuid.uuid4())))
+                if draft == "/goal resume":
+                    db.execute("update thread_goals set status='active' where thread_id=? and status='blocked'", (sid,))
+                else:
+                    db.execute("insert or replace into thread_goals values (?, 'active', ?, ?)", (sid, draft[6:], str(uuid.uuid4())))
         draft = ""
     draw()

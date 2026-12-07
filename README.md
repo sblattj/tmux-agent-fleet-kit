@@ -784,7 +784,7 @@ The format is saved verbatim (a trailing space stays). `status-left-length` is s
 
 For Codex tmux lanes, `fleet launch --cli codex NAME goal CONDITION` and `fleet reopen NAME --fresh --with-goal` open the TUI and wait for its empty composer. Fleet types the slash command, checks the draft before pressing Enter, and uses the rollout file held open by the pane's process to find the session. The launcher verifies the exact objective in that session's `thread_goals` row in `$CODEX_HOME/goals_1.sqlite` (default `~/.codex`). If the goal cannot be verified, Fleet attempts to close the pane and reports whether it could verify the closure. Fleet withholds keys when its screen check sees the update or trust menu. Codex tmux goal mode still sets and verifies the goal with `--no-proof`. The proof uses `lsof` on macOS and `/proc` on Linux.
 
-`fleet goal-rearm NAME` and an answer that unblocks a `fleet-goal wait` can also re-arm Codex tmux lanes. Re-arm uses the existing session and verifies the regenerated objective in its database. It leaves the wait marker in place on failure. The transcript-based re-arm checks below apply to Claude.
+`fleet goal-rearm NAME` and an answer that unblocks a `fleet-goal wait` can also re-arm Codex tmux lanes. Re-arm uses the existing session and verifies the regenerated objective in its database. When that objective already exists as a blocked goal, Fleet uses `/goal resume` to continue it. It leaves the wait marker in place on failure. The transcript-based re-arm checks below apply to Claude.
 
 ```
 fleet-goal new <goal.json> --goal "<text>" [--report-to NAME]

@@ -213,6 +213,11 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None)
                 return expected_sid
             raise RuntimeError("the session already has a different active goal")
 
+    # A queued wake can start a turn while the native goal stays blocked. Resume that same objective in place.
+    resume_existing = bool(previous and previous[:2] == ("blocked", objective))
+    if resume_existing:
+        command = "/goal resume"
+
     def same_session():
         return permitted() and (not expected_sid or pane_session(name, pane) == expected_sid)
 
@@ -230,8 +235,10 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None)
         if not sid or (expected_sid and sid != expected_sid):
             return None
         row = goal_row(name, sid)
-        if row and (not previous or row[2] != previous[2]) and row[0] in ("active", "complete") and row[1] == objective:
-            return sid
+        if row and row[0] in ("active", "complete") and row[1] == objective:
+            # Resume proves a status transition from blocked. Setting a new goal proves a new row identity.
+            if resume_existing or not previous or row[2] != previous[2]:
+                return sid
         return None
 
     sid = _poll(confirmed, confirm)

@@ -176,7 +176,13 @@ PY_DB
   verdict 'manual re-arm proves it set the goal on the same session' grep -q "^OK goal-rearm CX424: .*$current" <<< "$out"
   verdict 'manual re-arm stores the regenerated condition' check_active CX424 "$T/rearm.txt"
 
-  mark_complete
+  blocked_goal_id=$(python3 - "$current" <<'PY_DB'
+import os, pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(os.environ["CODEX_HOME"]) / "goals_1.sqlite") as db:
+    db.execute("update thread_goals set status='blocked' where thread_id=?", (sys.argv[1],))
+    print(db.execute("select goal_id from thread_goals where thread_id=?", (sys.argv[1],)).fetchone()[0])
+PY_DB
+  )
   FLEET_NAME=CX424 "$HERE/../bin/fleet-goal" wait "$goal" --on ROUTE --reason "PUBLISH GO" > "$T/wait.txt"
   verdict 'Codex lane registered its wait' grep -q '^GOAL WAIT' "$T/wait.txt"
   FLEET_NAME=ROUTE "$FLEET" send CX424 'PUBLISH GO' > "$T/wake.txt"
@@ -185,7 +191,13 @@ PY_DB
     sleep 0.1
   done
   verdict 'answer re-arms and clears the wait marker' test ! -e "$FLEET_STATE/goal-wait/CX424.json"
-  verdict 'answer restores goal in the same session with its turn bound' check_active CX424 "$T/rearm.txt"
+  verdict 'answer resumes the blocked goal in the same session with its turn bound' check_active CX424 "$T/rearm.txt"
+  verdict 'answer uses the native resume command' grep -q '/goal resume' "$FLEET_STATE/CX424.keys"
+  verdict 'answer preserves the blocked goal ID' python3 - "$current" "$blocked_goal_id" <<'PY_DB'
+import os, pathlib, sqlite3, sys
+with sqlite3.connect(pathlib.Path(os.environ["CODEX_HOME"]) / "goals_1.sqlite") as db:
+    assert db.execute("select goal_id from thread_goals where thread_id=?", (sys.argv[1],)).fetchone() == (sys.argv[2],)
+PY_DB
 
   mark_complete
   : > "$FLEET_STATE/CX424.drop"
