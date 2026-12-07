@@ -27,6 +27,8 @@
 - Tests: `test/test_account_dialog_answer.sh` C2 empties roles.toml for a moment on purpose, and on the old watcher it fails the same three checks as the CI run. Its stand-in for Claude could also read a half-written dialog file and draw a dialog with no options; the file is now moved into place whole, here and in `test/test_account_dialog_stopped.sh`.
 - A dead account-dialog watcher comes back by itself (#408). When its window was gone too, it stayed dead until a tick, a lane's start, desks up or a goal re-arm check, and ROUTE at the dialog runs no tick. Now the mesh servers that every desk and lane already runs look about once a minute, one server per fleet, and start it again. With `account_dialog` and `limit_resume` both off nothing is started. A mesh server that is already running has this only after its lane's next fleet tool call.
 - Tests: `test/test_acp_handoff.sh` no longer fails on a slow machine (#410). The stub agent was busy for 4 seconds from before the handoff started, so a slow handoff came too late to be refused. It now refuses the first load, however late it comes, and the test checks the refusal and the retry separately.
+- `fleet ui serve` no longer loses a SIGTERM (#411). The handler raised an exception, and Python ignores one raised inside a weakref callback, which the import system runs during the hub's first tick. The hub then served on and `ui.url` stayed. The handler now sets a flag that the serve loop checks.
+- Tests: `test/test_ui.py` sends the hub a SIGTERM inside such a callback, and its `Hub.stop()` fails with the hub's stderr when it had to kill the hub (#411).
 
 ## v0.71.0 (2026-12-06)
 

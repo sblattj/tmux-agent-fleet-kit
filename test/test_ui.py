@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -49,6 +50,32 @@ class Base(unittest.TestCase):
                               universal_newlines=True, timeout=timeout)
 
 
+# The real hub, with a SIGTERM that lands inside a weakref callback right after the banner. Python drops an exception
+# raised there ("Exception ignored while calling weakref callback"), as it does in the import system's own callbacks,
+# which the hub's first tick runs (issue #411).
+TERM_IN_CALLBACK = """
+import signal, sys, weakref
+sys.path.insert(0, sys.argv[1])
+import fleet_ui
+
+class Thing:
+    pass
+
+class Out:
+    def write(self, s):
+        sys.stdout.write(s)
+
+    def flush(self):
+        sys.stdout.flush()
+        thing = Thing()
+        ref = weakref.ref(thing, lambda r: signal.raise_signal(signal.SIGTERM))
+        del thing
+        sys.stderr.write("SIGTERM handled in a callback\\n")
+
+sys.exit(fleet_ui.serve(0, "127.0.0.1", False, out=Out()))
+"""
+
+
 class Hub:
     def __init__(self, t, *argv):
         self.errpath = os.path.join(t.tmp, "hub-%d.err" % time.time_ns())
@@ -85,14 +112,21 @@ class Hub:
         return r.status, data, dict(r.getheaders())
 
     def stop(self):
+        """SIGTERM, then a bounded wait. A hub that had to be killed fails the test with its stderr (issue #411)."""
         self.p.terminate()
+        killed = False
         try:
             self.p.wait(timeout=10)
         except subprocess.TimeoutExpired:
+            killed = True
             self.p.kill()
             self.p.wait(timeout=10)
         self.p.stdout.close()
         self.err.close()
+        if killed:
+            with open(self.errpath) as f:
+                raise AssertionError("the hub (pid %d) was still up 10 s after SIGTERM, so it was killed and could not "
+                                     "remove ui.url; its stderr: %s" % (self.p.pid, f.read()[-3000:] or "(empty)"))
 
 
 class TestHub(Base):
@@ -108,8 +142,10 @@ class TestHub(Base):
         self.h = Hub(self)
 
     def tearDown(self):
-        self.h.stop()
-        super().tearDown()
+        try:
+            self.h.stop()
+        finally:
+            super().tearDown()
 
     def test_each_tab_answers_200_with_the_token_and_403_without(self):
         for tab in TABS:
@@ -232,6 +268,30 @@ class TestHub(Base):
         p = self.run_fleet("ui", "url")
         self.assertEqual(p.returncode, 3)
         self.h = Hub(self)  # for tearDown
+
+
+class TestStop(Base):
+    def test_sigterm_inside_a_callback_still_stops_the_hub(self):
+        p = subprocess.Popen([sys.executable, "-c", TERM_IN_CALLBACK, LIB], env=self.env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True)
+        try:
+            out, err = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+            self.fail("the hub lost the SIGTERM and kept serving (ui.url left: %s): %s" % (
+                os.path.exists(os.path.join(self.state, "ui.url")), err))
+        self.assertIn("FLEET UI: http://127.0.0.1:", out)
+        self.assertIn("SIGTERM handled in a callback", err)  # the signal did land there
+        self.assertEqual(p.returncode, 0, err)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "ui.url")))
+
+    def test_stop_says_when_it_had_to_kill_the_hub(self):
+        h = Hub(self)
+        os.kill(h.p.pid, signal.SIGSTOP)  # a stopped process can't act on SIGTERM
+        with self.assertRaisesRegex(AssertionError, "still up 10 s after SIGTERM, so it was killed"):
+            h.stop()
+        self.assertEqual(h.p.returncode, -signal.SIGKILL)
 
 
 class TestGuards(Base):

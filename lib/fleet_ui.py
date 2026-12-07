@@ -424,9 +424,9 @@ def serve(port, bind, open_page, tab=None, out=sys.stdout):
         allowed.add("%s:%d" % (h, holder["port"]))
     url = url_for()
 
-    def _term(signum, frame):  # SIGTERM cleans up like Ctrl-C: the URL file goes away. Set before the file is
-        raise KeyboardInterrupt  # written, so a kill right after the banner still removes it.
-    signal.signal(signal.SIGTERM, _term)
+    # SIGTERM cleans up like Ctrl-C: the URL file goes away. Set before the file is written, so a kill right after the
+    # banner still removes it. The handler sets a flag and never raises (issue #411).
+    signal.signal(signal.SIGTERM, srv.request_stop)
     urlfile = _state(URL_FILE)
     os.makedirs(os.path.dirname(urlfile), exist_ok=True)
     tmp = "%s.%d.tmp" % (urlfile, os.getpid())  # write then rename: a reader never sees a half-written file
@@ -449,7 +449,7 @@ def serve(port, bind, open_page, tab=None, out=sys.stdout):
                                  stderr=subprocess.DEVNULL)
             except OSError as e:
                 sys.stderr.write("could not open a browser (%s); the URL is above\n" % e)
-        srv.serve_forever()
+        srv.serve_until_stopped()
     except KeyboardInterrupt:
         pass
     finally:

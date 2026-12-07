@@ -278,8 +278,9 @@ fleet ui build                bun install --frozen-lockfile, bun run build, bun 
   `notifyCommand`, `{url}` pointing at `/decide/?t=TOKEN#<id>`).
 - Guard: `fleet_learn_serve.human_only`, so any `FLEET_ROLE` exits 4 (`decide` and `watch` included). Non-loopback
   `--bind` or a busy port: exit 1, one line.
-- `$FLEET_STATE/ui.url` (0600) holds the URL while it runs (removed on exit, SIGTERM included). Port: `--port`, else
-  `app.json` `{"ports": {"ui": N}}`, else 7343. A tab whose core fails to import answers 503; the others stay up.
+- `$FLEET_STATE/ui.url` (0600) holds the URL while it runs (removed on exit, SIGTERM included: the handler only sets a
+  flag, which the serve loop checks every 0.1 s while idle). Port: `--port`, else `app.json` `{"ports": {"ui": N}}`,
+  else 7343. A tab whose core fails to import answers 503; the others stay up.
 
 ## DECISIONS UI (lib/fleet_decisions.py; `fleet decisions ...`)
 

@@ -35,6 +35,7 @@ class Server(http.server.ThreadingHTTPServer):
 
     def __init__(self, *a, **kw):
         self._closing = False
+        self._stop_requested = False
         self._live = set()
         self._live_lock = threading.Lock()
         self.on_close = []  # callables run once closing is set, before the join: wake handlers parked on a wait
@@ -48,6 +49,17 @@ class Server(http.server.ThreadingHTTPServer):
         host, port = self.server_address[:2]
         self.server_name = host
         self.server_port = port
+
+    def request_stop(self, signum=None, frame=None):
+        """A signal handler that only sets a flag. One that raises can be lost: Python ignores an exception raised
+        inside a weakref callback or __del__, and the server would serve on (issue #411)."""
+        self._stop_requested = True
+
+    def serve_until_stopped(self, poll=0.1):
+        """Serve until request_stop(), also one that came before this call. A stop is seen within `poll` seconds."""
+        self.timeout = poll
+        while not self._stop_requested:
+            self.handle_request()
 
     @property
     def closing(self):
