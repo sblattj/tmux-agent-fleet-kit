@@ -370,6 +370,19 @@ class AskTest(Base):
         self.refresh()
         self.assertEqual(len(self.ask()), 2, "seen and not taken by now")
 
+    def test_several_active_again_share_one_call_after_the_open_one(self):
+        people = [conv("t-%02d" % i, "Person %02d" % i, 1, "2026-01-%02dT00:00:00Z" % (i + 1)) for i in range(25)]
+        self.rows(people)
+        rows = self.ask()
+        self.rows([dict(p, last="2026-02-01T00:00:00Z") if i < 3 else p for i, p in enumerate(people)])
+        self.refresh()
+        self.assertEqual(len(self.ask()), 1, "the first call is still open")
+        self.answer(rows[0]["id"], "c")
+        rows = self.ask()
+        self.assertEqual(len(rows), 2, "one call for all three")
+        self.assertEqual(re.findall(r"Person \d\d", rows[1]["question"]), ["Person 00", "Person 01", "Person 02"])
+        self.assertEqual(len(self.ask()), 2)
+
     def test_cost_mode_and_no_mark_hold_the_ask(self):
         self.poll(FLEET_COST_MODE="on")
         self.poll("--no-mark")
