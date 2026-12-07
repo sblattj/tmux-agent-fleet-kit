@@ -59,6 +59,19 @@ out=$(up)
 eq "file: ROUTE is opus" opus "$(model_of "$out" route)"
 for r in decide auth watch learn browse listen; do eq "file: $r is sonnet" sonnet "$(model_of "$out" $r)"; done
 t "file: no models line when the file sets a model" hasnot "$out" "models: kit default"
+# ---- (2b) [model.agy]: each desk gets its own model on that CLI
+wfile "$T/agy.toml" '[cli]
+desks = "agy"
+[model.agy]
+default = "small-medium"
+route = "big-medium"
+[effort.agy]
+default = "medium"'
+ag=$(FLEET_ROLES_FILE=$T/agy.toml up)
+eq "agy file: ROUTE has its own model" big-medium "$(model_of "$ag" route)"
+for r in decide auth watch learn browse listen outbox; do eq "agy file: $r has the agy default" small-medium "$(model_of "$ag" $r)"; done
+eq "agy file: every desk launches at effort medium" 8 "$(printf '%s\n' "$ag" | grep '^would run: .* launch ' | grep -c -- '--effort medium')"
+eq "agy file, --cli claude: ROUTE keeps the Claude kit model" opus "$(model_of "$(FLEET_ROLES_FILE=$T/agy.toml up --cli claude)" route)"
 # ---- (3) --model beats the file for every desk
 out=$(up --model haiku)
 for r in route decide auth watch learn browse listen; do eq "--model haiku: $r is haiku" haiku "$(model_of "$out" $r)"; done

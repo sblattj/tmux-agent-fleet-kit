@@ -976,6 +976,17 @@ cmd_launch() {
     fi
   fi
 
+  # agy refuses a model id that ends in one effort (gemini-4-carbon-medium) next to a different --effort. A --model
+  # flag's own effort beats a default; an --effort flag can't change a model id, so say what to pass.
+  if [ "$cli" = agy ] && [ -n "$effort" ]; then
+    case ${model##*-} in
+      "$effort") ;;
+      low|medium|high|xhigh|max)
+        [ "$effortflag" = 0 ] || die "agy model $model already sets its effort, so --effort $effort conflicts; pass --model with effort $effort or with none in its name"
+        effort= effortsrc=$modelsrc ;;
+    esac
+  fi
+
   # issue #147: the cost-mode spend guard. An explicit launch (not a relaunch, a desk launch or a dry run) past
   # cost_cap needs --yes; the guard's lines go to stderr as they are, and only its FAIL refuses (a crash does not).
   if [ "$dry" = 0 ] && [ "$relaunch" = 0 ] && [ "$mode" != desk ]; then

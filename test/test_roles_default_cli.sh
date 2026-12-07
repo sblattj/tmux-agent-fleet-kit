@@ -309,5 +309,33 @@ t "launch a desk with flags overriding the file" up --only LEARN --cli claude --
 t "Claude desk stub receives the flag model" arg_is LEARN --model desk-model
 t "Claude desk stub receives the flag effort" arg_is LEARN --effort low
 
+# ---- [model.agy] and [effort.agy]: per-role values for one CLI
+cat > "$FILE" <<'TOML'
+[cli]
+desks = "agy"
+[model.agy]
+default = "small-medium"
+route = "big-medium"
+worker = "big-medium"
+[effort.agy]
+default = "medium"
+TOML
+t "roles check accepts per-role agy values" "$FLEET" roles check
+t "launch an agy worker using per-role values" start FPA
+t "agy worker stub receives its role's model" arg_is FPA --model big-medium
+t "agy worker stub receives its effort" arg_is FPA --effort medium
+dry D30 prompt "$T/prompt.txt" --needs browser
+t "--needs browser with an agy default runs claude" has "$OUT" "$T/stub-claude --dangerously-skip-permissions -n "
+t "--needs browser: claude gets its own model" has "$OUT" "--model opus"
+t "--needs browser: no agy model reaches claude" hasnt "$OUT" "big-medium"
+dry D31 prompt "$T/prompt.txt" --model other-high
+t "a --model flag with its own effort launches" test "$RC" = 0
+t "a --model flag with its own effort drops the file effort" hasnt "$OUT" "--effort"
+dry D32 prompt "$T/prompt.txt" --effort high
+t "an --effort flag against the model's own effort is refused" test "$RC" != 0
+t "the refusal names the model" has "$ERR" "agy model big-medium already sets its effort"
+dry D33 prompt "$T/prompt.txt" --model big --effort high
+t "a model without an effort in its name takes --effort" has "$OUT" "--effort high"
+
 [ "$FAILS" = 0 ] || { echo "$FAILS FAILED"; exit 1; }
 echo "ALL PASS"

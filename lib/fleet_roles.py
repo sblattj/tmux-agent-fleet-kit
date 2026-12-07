@@ -28,8 +28,15 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   route = "opus"
   codex = "gpt-6.2-sol"
 
+  [model.agy]            # per role on one CLI other than Claude (codex, opencode, kiro, agy); instead of [model] agy
+  default = "gemini-4-hydrogen"
+  route = "gemini-4-carbon"
+
   [effort]               # CLI-wide effort defaults; --effort overrides
   codex = "medium"
+
+  [effort.agy]           # per role on one CLI (claude, codex, kiro, agy); instead of [effort] agy
+  route = "medium"
 
   [wake]                 # event | cron:30m | expiry (auth only); unset = today's role-file duties (inbox: cron:15m)
   watch = "event"
@@ -85,6 +92,8 @@ CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 CLI_ROLES = ("desks", "worker")
 EFFORT_CLIS = ("claude", "codex", "kiro", "agy")
 _KIRO_AGY_EFFORT = ("low", "medium", "high", "xhigh", "max")
+# [model.CLI] and [effort.CLI]: role or default keys for one CLI. Claude's per-role models are [model]'s own role keys.
+CLI_TABLES = tuple("model.%s" % c for c in CLIS if c != "claude") + tuple("effort.%s" % c for c in EFFORT_CLIS)
 _EFFORT = re.compile(r"^[a-z][a-z0-9_-]*$")
 KIT_CLI = "claude"
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
@@ -218,12 +227,12 @@ def parse(text):
         if not s:
             continue
         if s.startswith("["):
-            m = re.match(r"^\[\s*([A-Za-z0-9_-]+)\s*\]$", s)
+            m = re.match(r"^\[\s*([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)\s*\]$", s)
             if not m:
                 raise RolesError(n, s, "a table header is [name]")
             table = m.group(1)
-            if table not in TABLES:
-                raise RolesError(n, "[%s]" % table, "unknown table (known: %s)" % ", ".join(TABLES))
+            if table not in TABLES + CLI_TABLES:
+                raise RolesError(n, "[%s]" % table, "unknown table (known: %s)" % ", ".join(TABLES + CLI_TABLES))
             if table in out:
                 raise RolesError(n, "[%s]" % table, "table defined twice")
             out[table] = {}
@@ -323,6 +332,51 @@ def _validate_night_keys(top, s):
         s[k] = v
 
 
+def agy_tier(model):
+    """The effort an agy model id ends in (gemini-4-carbon-medium -> medium), or None (gemini-4-carbon)."""
+    t = (model or "").rsplit("-", 1)
+    return t[1] if len(t) == 2 and t[1] in _KIRO_AGY_EFFORT else None
+
+
+def _check_effort(cli, v, n, key):
+    if not isinstance(v, str) or not _EFFORT.fullmatch(v):
+        raise RolesError(n, key, 'an effort level such as "medium"')
+    if cli in ("kiro", "agy") and v not in _KIRO_AGY_EFFORT:
+        raise RolesError(n, key, "one of %s" % ", ".join(_KIRO_AGY_EFFORT))
+
+
+def _validate_cli_tables(doc, s):
+    """[model.CLI] and [effort.CLI]: per-role values for one CLI."""
+    for name in CLI_TABLES:
+        if name not in doc:
+            continue
+        setting, cli = name.split(".")
+        t = doc[name]
+        if cli in doc.get(setting, {}):
+            raise RolesError(doc[setting][cli][1], "%s.%s" % (setting, cli),
+                             "set it here or in [%s] (its default key), not both" % name)
+        _role_keys(t, name, MODEL_ROLES)
+        for k, (v, n) in t.items():
+            if setting == "effort":
+                _check_effort(cli, v, n, "%s.%s" % (name, k))
+            elif not isinstance(v, str) or not _MODEL.match(v):
+                raise RolesError(n, "%s.%s" % (name, k), "a model name")
+        s[name] = {k: v for k, (v, _) in t.items()}
+
+
+def _check_agy_tiers(doc, s):
+    """agy refuses a model id that ends in one effort next to a different --effort, so the file may not pair them."""
+    def line(setting, role):
+        t = doc.get("%s.agy" % setting, {})
+        return (t.get(role) or t.get("default") or doc.get(setting, {}).get("agy") or (None, 0))[1]
+    for role in MODEL_ROLES:
+        model, effort = _cli_value(s, "model", role, "agy"), _cli_value(s, "effort", role, "agy")
+        if effort and agy_tier(model) not in (None, effort):
+            raise RolesError(line("effort", role), "effort.agy",
+                             "%s would get effort %s with model %s (line %d), which agy refuses; use the same effort "
+                             "or a model id without one" % (role, effort, model, line("model", role)))
+
+
 def validate(doc):
     """The checked settings dict, or RolesError naming the first bad line and key."""
     s = {}
@@ -365,11 +419,10 @@ def validate(doc):
                 raise RolesError(n, "effort.%s" % k, "one of %s" % ", ".join(CLIS))
             if k not in EFFORT_CLIS:
                 raise RolesError(n, "effort.%s" % k, "%s does not support a launch effort setting" % k)
-            if not isinstance(v, str) or not _EFFORT.fullmatch(v):
-                raise RolesError(n, "effort.%s" % k, 'an effort level such as "medium"')
-            if k in ("kiro", "agy") and v not in _KIRO_AGY_EFFORT:
-                raise RolesError(n, "effort.%s" % k, "one of %s" % ", ".join(_KIRO_AGY_EFFORT))
+            _check_effort(k, v, n, "effort.%s" % k)
         s["effort"] = {k: v for k, (v, _) in t.items()}
+    _validate_cli_tables(doc, s)
+    _check_agy_tiers(doc, s)
     if "wake" in doc:
         t = doc["wake"]
         _role_keys(t, "wake", ROLES)
@@ -452,6 +505,11 @@ def _per_role(s, setting, role):
             return None
         return t["default"]
     return None
+
+
+def _cli_value(s, setting, role, cli):
+    """The file's model or effort for a role on one CLI: [SETTING.CLI] role, its default, then [SETTING] CLI."""
+    return _per_role(s, "%s.%s" % (setting, cli), role) or (s.get(setting) or {}).get(cli)
 
 
 # ---- cost mode (issue #147): is the preset on? -------------------------------------------------------------------
@@ -576,16 +634,19 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
     if setting == "effort":
         if cli not in EFFORT_CLIS:
             return None, "unsupported", "%s does not support a launch effort setting" % cli
-        if cli in s.get("effort", {}):
-            return s["effort"][cli], "file", ""
+        v = _cli_value(s, "effort", role, cli)
+        if v:
+            return v, "file", ""
         return ("medium" if cli == "codex" and role == "worker" else None), "kit", ""
     if setting in ("model", "wake", "idle_park"):
         if setting != "model" or (file_model and cli == "claude"):
             v = _per_role(s, setting, role)
             if v:
                 return v, "file", ""
-        if setting == "model" and file_model and cli in s.get("model", {}):
-            return s["model"][cli], "file", ""
+        if setting == "model" and file_model:
+            v = _cli_value(s, "model", role, cli)
+            if v:
+                return v, "file", ""
         if part_on(setting, mode):  # issue #267: only the parts of the preset that are on
             v, why = preset(setting, role, cli=cli, settings=s, goal=goal)
             if v:

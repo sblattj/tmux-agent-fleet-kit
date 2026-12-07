@@ -4,6 +4,7 @@
 
 ### Added
 
+- Set a model and effort per role on CLIs other than Claude with `[model.CLI]` and `[effort.CLI]` tables in `roles.toml`, for example `[model.agy]` with `route`, `worker` and `default`. The values stay on that CLI, so a `--needs browser` lane that runs on Claude keeps its Claude model. `fleet roles check` and the launcher refuse an agy model id that ends in one effort with a different effort. (#437)
 - `fleet send NAME --file PATH` and `fleet send NAME -` read a UTF-8 message from a file or stdin and preserve trailing newlines (#432).
 - `fleet move NAME --cli CLI` continues a parked tmux worker on another supported CLI with its existing goal file and a fresh transcript handoff. It keeps the lane inbox and open calls, queues messages during startup and publishes the new roster row after active goal proof. `--dry-run` previews the move, `--back` resumes the prior session with a new handoff and `--recover` handles an interrupted move. (#419)
 

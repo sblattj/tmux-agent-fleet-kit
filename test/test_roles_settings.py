@@ -56,7 +56,35 @@ BAD = [  # (text, line, key) the check must name
     ('[register_renew]\nevery = "30m"\n', 2, "register_renew"),
     ('[model]\nauth = "a"\nauth = "b"\n', 3, "model.auth"),
     ('cost_tag = "two words"\n', 1, "cost_tag"),
+    ('[model.claude]\nroute = "opus"\n', 1, "[model.claude]"),  # Claude's per-role models are [model]'s own keys
+    ('[effort.opencode]\nroute = "low"\n', 1, "[effort.opencode]"),
+    ('[wake.agy]\nroute = "event"\n', 1, "[wake.agy]"),
+    ('[model.agy]\nchef = "m"\n', 2, "model.agy.chef"),
+    ('[model.agy]\nroute = 3\n', 2, "model.agy.route"),
+    ('[effort.agy]\nroute = "huge"\n', 2, "effort.agy.route"),
+    ('[model]\nagy = "m"\n[model.agy]\nroute = "n"\n', 2, "model.agy"),
+    ('[model.agy]\nroute = "m-high"\n[effort.agy]\ndefault = "low"\n', 4, "effort.agy"),
+    ('[model.agy]\nroute = "m-high"\n[effort]\nagy = "low"\n', 4, "effort.agy"),
 ]
+
+PER_CLI = """[model]
+default = "sonnet"
+codex = "codex-wide"
+
+[model.agy]
+default = "small-medium"
+route = "big-medium"
+worker = "big-medium"
+
+[effort]
+codex = "high"
+
+[effort.agy]
+default = "medium"
+
+[effort.claude]
+route = "max"
+"""
 
 
 class TestRolesSettings(unittest.TestCase):
@@ -113,6 +141,29 @@ class TestRolesSettings(unittest.TestCase):
         self.assertEqual(rr, {"every": "30m", "run": "acme-register --renew # not a comment"})
         p = self.run_("roles", "check")
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "%s: valid" % self.file))
+
+    def test_per_role_values_for_one_cli(self):
+        self.write(PER_CLI)
+        p = self.run_("roles", "check")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        agy = ("--cli", "agy")
+        self.assertEqual(self.get("model", "route", *agy), ("big-medium", "file"))
+        self.assertEqual(self.get("model", "worker", *agy), ("big-medium", "file"))
+        self.assertEqual(self.get("model", "auth", *agy), ("small-medium", "file"))  # its default, not [model] default
+        self.assertEqual(self.get("effort", "auth", *agy), ("medium", "file"))
+        # no leak to another CLI, in either direction
+        for role in ("route", "worker", "auth"):
+            self.assertEqual(self.get("model", role, "--cli", "claude"), ("sonnet", "file"))
+            self.assertEqual(self.get("model", role, "--cli", "codex"), ("codex-wide", "file"))
+            self.assertEqual(self.get("effort", role, "--cli", "codex"), ("high", "file"))
+            self.assertEqual(self.get("model", role, "--cli", "kiro"), ("", "kit"))
+        self.assertEqual(self.get("effort", "route", "--cli", "claude"), ("max", "file"))
+        self.assertEqual(self.get("effort", "worker", "--cli", "claude"), ("", "kit"))
+
+    def test_an_agy_model_without_an_effort_in_its_name_takes_any_effort(self):
+        self.write('[model.agy]\nroute = "big"\n[effort.agy]\nroute = "low"\n')
+        p = self.run_("roles", "check")
+        self.assertEqual(p.returncode, 0, p.stdout)
 
     def test_a_bad_file_names_the_line_and_key(self):
         for text, line, key in BAD:

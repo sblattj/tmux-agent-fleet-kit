@@ -421,8 +421,16 @@ route = "opus"
 decide = "opus"
 codex = "gpt-6.2-sol"
 
+[model.agy]        # per role on one CLI other than Claude: codex, opencode, kiro or agy
+default = "gemini-4-hydrogen"
+route = "gemini-4-carbon"
+worker = "gemini-4-carbon"
+
 [effort]           # model reasoning effort by CLI
 codex = "medium"
+
+[effort.agy]       # per role on one CLI: claude, codex, kiro or agy
+default = "medium"
 
 [wake]             # event | cron:<D> | expiry (auth only)
 watch = "event"
@@ -445,8 +453,8 @@ worker = "codex"   # optional worker override
 
 | Setting | Kit default (no file) | What the file changes | Where |
 |---|---|---|---|
-| `model` | `opus` for Claude, `gpt-6.2-sol` for Codex workers | CLI keys set a default across roles. Claude role keys and `default` take precedence over the `claude` key. The Claude cost-mode preset applies after the file. | `fleet launch`, `fleet desks up` |
-| `effort` | `medium` for Codex workers. Other lanes use their CLI defaults. | CLI keys set the effort across roles. Claude, Codex, Kiro and agy accept effort in tmux. With ACP, Claude and Codex accept it. Unsupported combinations give a reason. | `fleet launch`, `fleet desks up` |
+| `model` | `opus` for Claude, `gpt-6.2-sol` for Codex workers | CLI keys set a default across roles. Claude role keys and `default` take precedence over the `claude` key. `[model.CLI]` sets role keys and `default` for one other CLI, and they never reach a lane on a different CLI (a `--needs browser` lane on Claude keeps its Claude model). Use `[model] agy` or `[model.agy]`, not both. The Claude cost-mode preset applies after the file. | `fleet launch`, `fleet desks up` |
+| `effort` | `medium` for Codex workers. Other lanes use their CLI defaults. | CLI keys set the effort across roles, and `[effort.CLI]` sets role keys and `default` for one CLI. An agy model id that ends in an effort (`gemini-4-carbon-medium`) must match the effort set for that role. Claude, Codex, Kiro and agy accept effort in tmux. With ACP, Claude and Codex accept it. Unsupported combinations give a reason. | `fleet launch`, `fleet desks up` |
 | `desks` | `ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX` (every desk but the opt-in INBOX, #345; OUTBOX since #230) | the desks `fleet desks up` starts; `--only` beats it; `fleet desks status` marks the rest `not in roles.toml desks` | `bin/fleet-desks` |
 | `idle_park` | `off`: a desk is never parked | `fleet tick` shows `park` for a live auth, watch, learn, browse, outbox or inbox desk idle that long with no unread message under 1 hour old, and `fleet park` accepts it (`fleet cleanup` lists it as `IDLE-DESK`, `--apply` parks it); a message reopens it like any parked lane | `bin/fleet-lifecycle` |
 | `wake` | none: a desk acts on messages; INBOX `cron:15m` (#345) | `event`: the desk's brief says to act on messages only and arm no timers (LISTEN also skips the live-nudge watcher). `cron:D`: `fleet tick` sends the desk a WAKE message once it has been idle D, at most every D; what else runs in its tmux window does not matter, and a desk with a turn open is not woken (#401). `expiry`: `fleet tick` checks git-host tokens (`fleet auth renew --events`, at most hourly) and wakes AUTH when one is near its renew window | `bin/fleet-desks` (brief), `lib/fleet_tick_hooks.py` |

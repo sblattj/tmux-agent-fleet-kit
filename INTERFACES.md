@@ -1235,11 +1235,15 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   lists (trailing comma allowed), `#` comments outside quotes. Roles: route decide auth watch learn browse outbox worker.
 - Top level: `desks` (list of ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX INBOX, no repeats, must hold ROUTE and DECIDE;
   with no file the default is every desk but INBOX, OUTBOX included since issue #230; INBOX, issue #345, is opt-in),
-  `cost_tag` (`[A-Za-z0-9._:/#-]+`). Tables: `[model]` (role or `default` = model name; Claude lanes only),
+  `cost_tag` (`[A-Za-z0-9._:/#-]+`). Tables: `[model]` (role or `default` = model name, Claude lanes only; a CLI name = that CLI's model for every role),
+  `[model.CLI]` (codex opencode kiro agy; role or `default` = model name on that CLI only), `[effort]` (a CLI name = its
+  effort), `[effort.CLI]` (claude codex kiro agy; role or `default` = effort on that CLI only). `[model] agy` with
+  `[model.agy]` is an error, and so is an agy model id ending in one effort where the role's effort is another. Also
   `[wake]` (role or `default` = `event` | `cron:<D>` | `expiry`, expiry for auth only), `[idle_park]` (auth watch
   learn browse outbox inbox or `default` = `<D>` | `off`; route, decide and worker are refused), `[register_renew]` (`every` D and
   `run` CMD required, `timeout` D optional). D is `<N>m|h|d`, N >= 1. Anything else is an error.
-- Resolution: CLI flag > file > cost-mode preset (issue #147, see Cost mode) > kit. Kit: model `opus` for claude and nothing for other CLIs, desks all six,
+- Resolution: CLI flag > file > cost-mode preset (issue #147, see Cost mode) > kit. Within the file, a CLI's model or
+  effort is `[SETTING.CLI]` role, its `default`, then `[SETTING]` CLI (Claude models: `[model]` role, `default`, `claude`). Kit: model `opus` for claude and nothing for other CLIs, desks all six,
   idle_park `off`, wake unset but `inbox` = `cron:15m` (issue #345, source `kit`, kept under the cost-mode preset), cost_tag / register_renew unset. A file that fails the check is ignored whole: one stderr
   line `fleet: PATH: line N: key K: why; using the kit defaults (fleet roles check)`, then the kit values.
 - CLI: `fleet roles path | show [--json] | get SETTING [ROLE] [--cli C] [--source] | check [--json]`. `get` prints the
