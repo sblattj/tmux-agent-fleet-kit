@@ -25,8 +25,9 @@ row or an account outside the vault: no key is sent and AUTH gets one ask.
 
 What drives it: the watcher, a plain process (no model) in the tmux session `<fleet session>-bg`, reads every live
 Claude lane's pane each POLL seconds, desks first. `fleet launch`, `fleet desks up` and `fleet tick` start it when it is
-not running. It stops by itself once the setting is off; a roles.toml that fails its check is not off (it waits for the
-file to be fixed, pressing nothing), and its window starts it again when it dies. The launch proof of a resume also presses Continue itself.
+not running. It stops by itself once the setting has been off for OFF_FOR seconds (a file being rewritten is empty for a
+moment, issue #403); a roles.toml that fails its check is not off (it waits for the file to be fixed, pressing nothing),
+and its window starts it again when it dies. The launch proof of a resume also presses Continue itself.
 A login that moves in the MIDDLE of a turn shows no dialog: Claude ends the turn with "nothing was sent" and asks only once a
 message comes. The watcher knows that state by the transcript's last row (fleet_stopped), checks the accounts the same way,
 sends one message per stop, then answers the dialog that opens. Nothing is typed over unsent text.
@@ -60,6 +61,7 @@ import fleet_limit_resume as limit  # noqa: E402
 FROM = "account-dialog"
 POLL = 10
 MAX_FAILS = 3
+OFF_FOR = 5  # seconds the setting must read off, with no other reading in between, before the watcher ends (issue #403)
 WOKE = 30  # seconds the one message to a stopped session has to show an effect; FLEET_ACCOUNT_DIALOG_WOKE overrides
 MODES = ("fresh", "continue")
 DESK_ORDER = ("AUTH", "ROUTE", "DECIDE") + tuple(d for d in fleet_roles.DESKS if d not in ("AUTH", "ROUTE", "DECIDE"))
@@ -570,7 +572,8 @@ def _watch_lane(name):
             if not _look(pane)[1] and not stopped.stop(sid, stopped.LOGIN):  # someone got it past: a later dialog is a new one
                 _save_try(name, None)
             return "none"
-    return handle(name, mode())
+    how = mode()  # read again per lane: off by now, or a file read in the middle of a rewrite, presses nothing (issue #403)
+    return handle(name, how) if how in MODES else "none"
 
 
 # What the watcher looks for: (label, on() -> bool, lane(name) -> "none" or what it did). Another kind of stopped lane is
@@ -619,18 +622,22 @@ def run(once=False, poll=None):
         return 0
     mesh._atomic_write(os.path.join(_dir(), "run.pid"), "%d\n" % os.getpid())
     poll = poll or mesh._env_float("FLEET_ACCOUNT_DIALOG_POLL", POLL)
-    born = _stamp()
+    born, off = _stamp(), None
     while True:
         on = watches_on()
-        if not on and (once or not fleet_roles.load(warn=False)[2]):  # a file that fails its check is not "off"
-            print("account-dialog: the setting is off; the watcher ends")
-            return 0
+        if on or (not once and fleet_roles.load(warn=False)[2]):  # a file that fails its check is not "off"
+            off = None
+        else:
+            off = time.monotonic() if off is None else off
+            if once or time.monotonic() - off >= OFF_FOR:
+                print("account-dialog: the setting is off; the watcher ends")
+                return 0
         for n, res in scan(on):
             print("%s %s: %s" % (mesh.now(), n, res))
             sys.stdout.flush()
         if once:
             return 0
-        time.sleep(poll)
+        time.sleep(poll if off is None else min(poll, 0.5))
         now = _stamp()
         if now and now != born:  # fleet update changed the kit: run the new code
             lk.close()

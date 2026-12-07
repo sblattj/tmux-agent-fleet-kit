@@ -59,7 +59,7 @@ setting() { if [ "$1" = off ]; then : > "$FLEET_ROLES_FILE"; else printf 'accoun
 login() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "${2:-$1}" > "$FLEET_CLAUDE_HOME/.claude.json"; }
 vaulted() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "$1" > "$V/$1.json"; }
 lane() { printf 'work on it\n' > "$T/$1.txt"; "$FLEET" launch --dir "$W" "$1" prompt "$T/$1.txt" 2>&1; }  # started under the login of now
-dialog() { local n=$1; shift; printf '%s\n' "$*" > "$ACCT_STUB/$n.dialog"; }
+dialog() { local n=$1; shift; printf '%s\n' "$*" > "$T/d.$n"; mv "$T/d.$n" "$ACCT_STUB/$n.dialog"; }  # whole at once (#403): the stub reads it once, and an empty one is a dialog with no options
 ALL="exit login copy continue"
 refuse() { local n=$1; shift; printf '%s\n' "$*" > "$ACCT_STUB/$n.refuse.tmp"; mv "$ACCT_STUB/$n.refuse.tmp" "$ACCT_STUB/$n.refuse"; }
 sent() { grep -c . "$ACCT_STUB/$1.sent" 2>/dev/null || true; }

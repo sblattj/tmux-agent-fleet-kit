@@ -4,6 +4,8 @@
 #   (A) off (the default): the dialog is left alone, no watcher runs, a resume still fails its proof naming AUTH
 #   (B) continue, a running lane: the watcher, started by fleet launch, picks Continue; same session and pane; never Copy
 #   (C) continue, a resumed lane: the launch proof itself gets past it and fleet reopen succeeds
+#   (C2) a resume where Continue is not offered; the fresh setting, with roles.toml empty for a moment while it is
+#       rewritten (issue #403): the same watcher goes on and takes the dialog
 #   (D) an account outside the vault, another organization, no vault: no key at all, one ask to AUTH
 #   (E) Continue not offered: Exit, then a fresh start from a new handoff, the goal set again, and a note in the inbox
 #   (F) an active goal whose goal file is gone: not exited, AUTH asked
@@ -56,12 +58,13 @@ asked_once() { [ "$(nasks "$1")" = 1 ]; }
 shows() { tm capture-pane -p -t "$1" | grep -qF -- "$2"; }
 at_dialog() { shows "$(pane "$1")" "belongs to another account"; }
 running() { "$FLEET" account-dialog status | grep -qx "watcher running"; }
+wpid() { cat "$FLEET_STATE/account-dialog/run.pid"; }
 gave_up() { jq -e --arg n "$1" '.[$n].gaveUp' "$FLEET_STATE/account-dialog/tries.json"; }
 setting() { if [ "$1" = off ]; then : > "$FLEET_ROLES_FILE"; else printf 'account_dialog = "%s"\n' "$1" > "$FLEET_ROLES_FILE"; fi; }
 login() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "${2:-$1}" > "$FLEET_CLAUDE_HOME/.claude.json"; }
 vaulted() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "$1" > "$V/$1.json"; }
 lane() { printf 'work on it\n' > "$T/$1.txt"; "$FLEET" launch --dir "$W" "$1" prompt "$T/$1.txt" 2>&1; }  # started under the login of now
-dialog() { local n=$1; shift; printf '%s\n' "$*" > "$ACCT_STUB/$n.dialog"; }
+dialog() { local n=$1; shift; printf '%s\n' "$*" > "$T/d.$n"; mv "$T/d.$n" "$ACCT_STUB/$n.dialog"; }  # whole at once (#403): the stub reads it once, and an empty one is a dialog with no options
 ALL="exit login copy continue"
 
 vaulted a; vaulted b; login a
@@ -133,11 +136,14 @@ t "C: Continue only, same session" test "$(picks acda-run)|$(sid acda-run)" = "o
 t "C2: a resume without Continue is exited by the watcher" until_ok 120 grep -qx exit "$ACCT_STUB/acda-run.picks"
 rm -f "$ACCT_STUB/acda-run.dialog"
 t "C2: and started fresh" until_ok 160 grep -q "account-dialog acda-run: fresh" "$FLEET_STATE/log/fleet.log"
-login a; out=$(lane acda-fr); setting fresh; login b; dialog acda-fr $ALL
+login a; out=$(lane acda-fr); until_ok 40 running; w0=$(wpid)
+: > "$FLEET_ROLES_FILE"; sleep 1.2; setting fresh  # issue #403: a rewrite the watcher reads while the file is empty (two polls)
+login b; dialog acda-fr $ALL
 t "C2: the fresh setting picks Exit though Continue is offered" until_ok 120 grep -qx exit "$ACCT_STUB/acda-fr.picks"
 rm -f "$ACCT_STUB/acda-fr.dialog"
 t "C2: and starts it fresh" until_ok 160 grep -q "account-dialog acda-fr: fresh" "$FLEET_STATE/log/fleet.log"
 t "C2: Exit only" test "$(picks acda-fr)" = "exit "
+t "C2: the watcher outlived the rewrite of roles.toml" bash -c '[ -n "$1" ] && [ "$1" = "$2" ] && kill -0 "$1"' _ "$w0" "$(wpid)"
 setting continue
 
 # --- (D)
@@ -228,7 +234,6 @@ tm new-window -d -t keep: -n quote "cat $T/copy.txt; printf '❯ '; cat > $T/typ
 qp=$(tm display-message -p -t keep:quote '#{pane_id}')
 t "J: the copy is on screen" until_ok 40 shows "$qp" "Exit Claude Code"
 jq --arg p "$qp" '."acda-quote" = (."acda-run" | .pane = $p | .name = "acda-quote")' "$R" > "$R.n" && mv "$R.n" "$R"
-wpid() { cat "$FLEET_STATE/account-dialog/run.pid"; }
 for m in continue fresh; do  # one full round over the whole roster in each mode, in this process
   setting $m
   until_ok 80 "$FLEET" account-dialog status; "$FLEET" account-dialog check acda-quote > "$T/check.txt" 2>&1
