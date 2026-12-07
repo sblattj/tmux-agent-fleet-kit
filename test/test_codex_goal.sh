@@ -5,7 +5,7 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 . "$HERE/scrub_secret_env.sh"
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 T=$(mktemp -d "${TMPDIR:-/tmp}/codex-goal.XXXXXX")
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 export FLEET_TMUX_SOCKET=codex-goal-$$ FLEET_TMUX_SESSION=codex-goal
 cleanup() {
   local rc=$?
