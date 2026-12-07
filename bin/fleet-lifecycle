@@ -1973,7 +1973,8 @@ cmd_park() {
     echo "OK compacted $name"
   fi
   # side runs follow the parent (issue #18); a failure here warns and never blocks the park
-  python3 "$HERE/../lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
+  # issue #404: inside fleet restart the lane comes right back, so its side runs go on and stay its own
+  [ -n "${FLEET_RESTART_TOKEN:-}" ] || python3 "$HERE/../lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
   if [ "$(roster_get "$name" transport)" = acp ]; then  # issue #291: no pane (and no /compact to type); the host ends it
     if FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name"; then
       FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" ctl "$name" stop >/dev/null 2>&1 || true
@@ -2300,7 +2301,7 @@ cmd_restore() {
         if [ "$dry" = 1 ]; then echo "would run: fleet park $n --no-compact; fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi
         # the marker makes a rerun finish a lane whose park worked but whose reopen did not
         roster_merge "$n" '{"restorePending":true}'
-        if FLEET_ROLE= bash "$HERE/fleet-lifecycle" park "$n" --no-compact --force ${FLEET_RESTORE_WAS_LIVE:+--keep-sides} && FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
+        if FLEET_ROLE= bash "$HERE/fleet-lifecycle" park "$n" --no-compact --force && FLEET_ROLE= FLEET_REOPEN_NO_SPEND_GUARD=1 bash "$HERE/fleet-lifecycle" reopen "$n" $np; then
           roster_merge "$n" '{"restorePending":null}'; echo "OK restored $n session $(roster_get "$n" session_id)"
         else echo "FAIL $n not restored"; failed="$failed $n"
         fi ;;

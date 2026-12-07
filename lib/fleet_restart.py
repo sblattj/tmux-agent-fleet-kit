@@ -165,6 +165,8 @@ class Restart:
         import fleet_mesh
         try:
             return bool(fleet_mesh.acp_alive(name))
+        except Interrupted:
+            raise
         except Exception:
             return False
 
@@ -506,7 +508,7 @@ class Restart:
     def end_half_started(self):
         """A restore that was cut off can leave a lane's pane that no roster row names yet (the row comes last). The next
         restore would start a second copy on the same session, so end that one first."""
-        table, rows, procs = ps_table(), self.roster(), []
+        table, rows, procs, panes = ps_table(), self.roster(), [], []
         for pane, p in self.panes().items():
             cmd = table.get(p["pid"], (0, ""))[1]
             n = next((n for n, e in rows.items() if e.get("pane") != pane and e.get("transport") != "acp"
@@ -514,8 +516,11 @@ class Restart:
             if n:
                 say("%s was only half started (pane %s): ending that copy" % (n, pane))
                 procs += [proc(q) for q, (pp, _) in table.items() if q == p["pid"] or pp == p["pid"]]
-                self.tm("kill-pane", "-t", pane)
-        self.end([p for p in procs if p])
+                panes.append(pane)
+        self.save(procs=self.rec["procs"] + procs)  # first, so that a rerun still finds one that ignores the hang-up
+        for pane in panes:
+            self.tm("kill-pane", "-t", pane)
+        self.end(self.rec["procs"])
 
     def end(self, procs):
         left = [p for p in procs if hold.runs(p)]
@@ -716,7 +721,7 @@ class Restart:
     def copies(self, name, e, table):
         """Processes that run this desk: its pane wrapper, plus any CLI on its session that is not under that wrapper."""
         script, sid = self.script_of(name), e.get("session_id")
-        resumes = re.compile(r"(?:resume|--session|-s|-r)[ =]%s(?=$|\s)" % re.escape(sid)) if sid else None
+        resumes = re.compile(r"(?:resume|--resume-id|--conversation|--session|-s|-r)[ =]%s(?=$|\s)" % re.escape(sid)) if sid else None
         mine = {p for p, (_, c) in table.items() if script.search(c) or (resumes and resumes.search(c))}
 
         def under(p):
@@ -882,7 +887,7 @@ class Restart:
                 time.sleep(0.1)
             now = self.server()
             # kill-server was not sent, or did nothing: the old fleet runs on
-            self.touched = not (now and now["pid"] == cur["pid"] and panes and panes <= set(self.panes()))
+            self.touched = not (now and now["pid"] == cur["pid"] and panes & set(self.panes()))
         if not self.rec or not hasattr(self, "me"):
             say("Nothing was stopped or changed.")
         elif not self.touched:
@@ -890,14 +895,15 @@ class Restart:
             if self.relay_stopped:
                 # one that was told to stop can still be up for a moment, and only a start lifts the relay's own stop hold
                 self.relay_down(self.relay_wait)
-                back = self.relay_start()[0] == 0 or self.relay_up()
+                back = self.relay_start()[0] == 0
             self.hold_off()
             if self.before:
                 hold.write_json(hold.run_path(), self.before)
             elif os.path.exists(hold.run_path()):
                 os.unlink(hold.run_path())
             say("The server was not stopped and the hold is off.%s" % (
-                "" if back else " The relay agent did not come back. Run: fleet relay start --parent ROUTE"))
+                "" if back else " The relay agent was told to stop and could not be started again yet. "
+                "When fleet relay status says dead, run: fleet relay start --parent ROUTE"))
         else:
             self.beat_stop.set()
             say("It got to stage %s. %s" % (self.stage, AGAIN))

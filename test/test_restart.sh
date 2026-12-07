@@ -46,7 +46,7 @@ t "check: the relay agent was left alone" test ! -e "$T/relay.log"; t "check: no
 
 echo "---- a stop before the server is touched is undone"
 L="relay won't stop"; touch "$T/relay.nostop"; rr 1 restart; rm -f "$T/relay.nostop"
-t "$L: says so" said "the relay agent did not stop"; t "$L: the hold is off" test ! -e "$FLEET_STATE/restart-hold.json"
+t "$L: says so" said "the relay agent did not stop"; t "$L: and how to start it" said "run: fleet relay start --parent ROUTE"; t "$L: the hold is off" test ! -e "$FLEET_STATE/restart-hold.json"
 L="interrupted before the stop"; bg stop restart; t "$L: the relay agent is stopped" test ! -e "$T/relay.up"; kill -INT "$BG" 2>/dev/null; kill -TERM "$BG"; go
 eq "$L: exit code" 130 "$RC"; t "$L: says the server was not stopped" said "The server was not stopped"
 t "$L: the relay agent is back" test -e "$T/relay.up"; t "$L: no hold, no record" test ! -e "$FLEET_STATE/restart-hold.json" -a ! -e "$FLEET_STATE/restart.json"
@@ -74,7 +74,7 @@ FLEET_RESTART_TEST=$G "$FLEET" restart --no-proof < /dev/null > "$T/o2" 2>&1; t 
 go; eq "$L: exit code" 0 "$RC" || cat "$T/o"; good
 t "$L: a new server" test "$(srv)" != "$old"; t "$L: ROUTE was woken for the message" said "messages waited for ROUTE"
 eq "$L: the message came once" 1 "$(inbox "$SIDE")"
-t "$L: a lane's own side run goes on" kill -0 $KP; kill $KP; wait $KP 2>/dev/null
+t "$L: a lane's own side run goes on" kill -0 $KP; eq "$L: and is still the lane's" running "$("$FLEET" side show "$KEEP" | jq -r .status)"; kill $KP; wait $KP 2>/dev/null
 t "$L: and the lane hears when it ends" waitfor grep -q "side:$KEEP" "$FLEET_STATE/inbox/${P}GOAL.jsonl"
 eq "$L: the relay agent was stopped and started" "stop start --parent ROUTE " "$(tr '\n' ' ' < "$T/relay.log")"
 for x in "the old server is gone (pid $old)" "one process per desk (3 running)" "every desk is alive on its own session" "no live pane id is shared" \
