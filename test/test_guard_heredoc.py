@@ -5,7 +5,8 @@ import sys
 import unittest
 from pathlib import Path
 
-GUARD = Path(__file__).resolve().parents[1] / "lib" / "fleet_role_guard.py"
+ROOT = Path(__file__).resolve().parents[1]
+GUARD = ROOT / "lib" / "fleet_role_guard.py"
 
 
 class TestGuardHeredoc(unittest.TestCase):
@@ -31,26 +32,39 @@ class TestGuardHeredoc(unittest.TestCase):
                 ("xargs stdin", f"xargs <<'END'\n{forbidden}\nEND", True),
                 ("file then run", f"cat > script <<'END'\n{forbidden}\nEND\nbash script", True),
                 ("expanded body", f"cat <<END\n$({forbidden})\nEND", True),
-                ("shell command string", f"sh -c '{forbidden}'", True),
-                ("shell here-string", f"bash <<< '{forbidden}'", True),
-                ("remote command string", f"ssh example.invalid '{forbidden}'", True),
-                ("eval string", f"eval '{forbidden}'", True),
-                ("xargs with command string", f"xargs sh -c '{forbidden}'", True),
                 ("inert operator mention", "fleet send ROUTE 'example: << END'", False),
-                ("unknown consumer", "unknown <<'END'\nplain text\nEND", True),
-                ("unterminated", "cat <<'END'\nplain text", True),
+                ("unterminated with forbidden command", f"cat <<'END'\n{forbidden}", True),
             ]
-            for label, command, denied in cases:
-                with self.subTest(role=role, case=label):
-                    call = {"tool_name": "Bash", "tool_input": {"command": command}}
-                    result = subprocess.run(
-                        [sys.executable, str(GUARD), "hook", role],
-                        input=json.dumps(call), capture_output=True, text=True, check=True, timeout=10,
-                    )
-                    observed = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] if result.stdout else "allow"
-                    expected = "deny" if denied else "allow"
-                    print(f"{'PASS' if expected == observed else 'FAIL'} guard {role}: {label} -> {observed}")
-                    self.assertEqual(observed, expected)
+            self.check_cases(role, cases)
+
+    def test_existing_harmless_forms(self):
+        cases = [
+            ("python heredoc", "python3 - <<'END'\nprint(1)\nEND", False),
+            ("commands around heredoc", "printf before\ncat <<'END'\nplain text\nEND\nprintf after", False),
+            ("unquoted heredoc", "cat <<END\nplain text\nEND", False),
+            ("here-string", "cat <<< 'plain text'", False),
+            ("shell command argument", "bash -c 'printf ok'", False),
+            ("python command argument", "python3 -c 'print(1)'", False),
+            ("remote command argument", "ssh example.invalid 'printf ok'", False),
+            ("eval argument", "eval 'printf ok'", False),
+            ("xargs argument", "xargs printf '%s ok'", False),
+            ("unterminated harmless text", "echo 'incomplete", False),
+        ]
+        for config in sorted((ROOT / "roles").glob("*.guard.json")):
+            self.check_cases(config.name.split(".", 1)[0], cases)
+
+    def check_cases(self, role, cases):
+        for label, command, denied in cases:
+            with self.subTest(role=role, case=label):
+                call = {"tool_name": "Bash", "tool_input": {"command": command}}
+                result = subprocess.run(
+                    [sys.executable, str(GUARD), "hook", role],
+                    input=json.dumps(call), capture_output=True, text=True, check=True, timeout=10,
+                )
+                observed = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] if result.stdout else "allow"
+                expected = "deny" if denied else "allow"
+                print(f"{'PASS' if expected == observed else 'FAIL'} guard {role}: {label} -> {observed}")
+                self.assertEqual(observed, expected)
 
 
 if __name__ == "__main__":

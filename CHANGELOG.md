@@ -15,7 +15,7 @@
 ### Fixed
 
 - A deferred pane wake no longer recreates removed fleet state (#434). The sender prepares the wake directory before starting the child, and the child writes only into directories that still exist. The decisions parity test uses independent fixtures for the two answer paths.
-- Claude's role guard accepts standalone literal heredocs sent to `cat`, `tee` or `fleet send NAME -`, and quoted `cat` substitutions in `fleet send`. It refuses heredocs with interpreter input, shell expansion, pipelines, trailing commands or unrecognized syntax (#432).
+- Claude's role guard accepts standalone literal heredocs sent to `cat`, `tee` or `fleet send NAME -`, and quoted `cat` substitutions in `fleet send`. Heredocs with interpreter input, shell expansion, pipelines, trailing commands or unrecognized syntax still get checked against the role’s deny rules (#432).
 
 - Codex tmux launch proves a prompt or resume session from its pane's own process instead of a shared workspace's latest rollout (#428). If Fleet cannot prove the ID it reports it as pending.
 
