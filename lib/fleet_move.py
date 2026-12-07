@@ -44,7 +44,7 @@ def read(path, default=None):
 def lane_lock(name):
     if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", ".."):
         raise Refused("invalid lane name")
-    locks = state() / "moves"
+    locks = state() / "move-locks"
     locks.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (locks / (name + ".lock")).open("a") as lock:
         try:
@@ -200,7 +200,7 @@ def perform(name, path, args, fd):
         print(f"DRY RUN {name} from={prev} to={cli} goal={old['goalFile']} "
               f"session={saved.get('session_id', 'new')} handoff=regenerate return={return_cmd}")
         return
-    path.mkdir(mode=0o700)
+    path.mkdir(mode=0o700, parents=True)
     for i, file in enumerate(launch_files(name)):
         if file.is_file():
             shutil.copy2(file, path / str(i))
@@ -216,7 +216,8 @@ def perform(name, path, args, fd):
         rows[name].update(saved)
     stage.write_text(json.dumps(rows))
     try:
-        subprocess.run([BIN / "fleet", "handoff", name], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([BIN / "fleet", "handoff", name], env=locked_env(name, fd), pass_fds=(fd,),
+                       check=True, stdout=subprocess.DEVNULL)
         handoff, goal_condition = launch_files(name)[-2:]
         goal_condition.write_text(condition + "\n")
         launch = read(state() / "launch" / (name + ".launch.json"), {})

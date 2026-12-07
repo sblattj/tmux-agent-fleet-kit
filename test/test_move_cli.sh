@@ -102,6 +102,11 @@ out=$("$FLEET" send MV419 '[answer Q419] continue the work' 2>&1) || true
 verdict 'answer during move waits in lane inbox' grep -q 'CLI move in progress' <<< "$out"
 out=$("$FLEET" reopen MV419 2>&1) || true
 verdict 'concurrent reopen cannot start the source session' grep -q 'lifecycle command in progress' <<< "$out"
+out=$("$FLEET" handoff MV419 2>&1) || true
+verdict 'concurrent handoff cannot overwrite the transaction handoff' grep -q 'lifecycle command in progress' <<< "$out"
+# Both characters are valid in a lane name, so its transaction path must differ from another lane's lock.
+verdict 'transaction and lock namespaces are distinct' test -f "$FLEET_STATE/move-locks/MV419.lock"
+
 touch "$FLEET_STATE/MV419.release"
 verdict 'running move exits successfully' wait "$move_pid"
 out=$(cat "$T/move.out")

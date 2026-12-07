@@ -4,7 +4,7 @@ lane_lock_inherited() {
   case ${FLEET_LIFECYCLE_LOCK:-} in
     "$1":*) local fd=${FLEET_LIFECYCLE_LOCK##*:}
       python3 -c 'import os,sys; sys.exit(not os.path.samestat(os.fstat(int(sys.argv[1])), os.stat(sys.argv[2])))' \
-        "$fd" "$STATE/moves/$1.lock" 2>/dev/null ;;
+        "$fd" "$STATE/move-locks/$1.lock" 2>/dev/null ;;
     *) return 1 ;;
   esac
 }

@@ -1892,6 +1892,7 @@ cmd_handoff() {
     return
   fi
   [ $# = 1 ] || usage
+  lock_lane_command "$name" "$HERE/fleet-lifecycle" handoff "$name"
   mkdir -p "$STATE/handoff"
   out=$STATE/handoff/$name.md
   pyh handoff "$name" "$out" || die "could not build a handoff for $name"
