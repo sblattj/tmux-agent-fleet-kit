@@ -1530,7 +1530,7 @@ fleet inbox sources drop texts t-1      # stops at the next poll; without an id 
 fleet inbox sources ask                 # apply an answered call or open one now, instead of at the next poll
 ```
 
-- When the lists differ, `fleet inbox poll` opens one DECIDE call with numbered rows: accept all, pick (`+1 +3`), or keep as is. The next poll applies the answer. One call is open at a time, and what you saw and did not take is not asked again. Free text changes nothing, and "pick" without numbers asks again. A call shows at most 20 conversations, newest first, and "accept all" takes only those.
+- When the lists differ, `fleet inbox poll` opens one DECIDE call with numbered rows: accept all, pick (`+1 +3`), or keep as is. The next poll applies the answer. One call is open at a time, and what you saw and did not take is not asked again. Free text changes nothing, and "pick" without numbers asks again. A call shows at most 20 conversations, newest first, and "accept all" takes only those. One the call did not show is offered once it gets a new message.
 - `accept` and `drop` refuse every agent role, DECIDE included. Each change is logged with who made it.
 - Upgrading: sources already in `inbox.toml` with no `list_cmd` start out accepted and keep running. One you add later waits for your yes.
 - A source with a `list_cmd` is accepted per conversation. The command prints one JSON object per line: `id`, `label`, `count` and `last`. Any other key is thrown away, so the lists never hold message text. It runs again when its list is 24 hours old. Until a conversation is accepted, the source's `cmd` is not run at all.

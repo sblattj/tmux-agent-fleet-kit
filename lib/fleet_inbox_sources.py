@@ -24,7 +24,9 @@ State, all 0600 in $FLEET_STATE/inbox-poll/:
                      after 24 h. A failed one keeps the last good list.
   accepted.json      {"sources": {NAME: at}, "conversations": {NAME: {ID: {"at", "label"}}}, "declined": {NAME: [ID]},
                      "at", "by"}. One that can't be read stops the poll: nothing is read on a guess.
-  sources-ask.json   {"pending": {"callId", "at", "rows", "keys"}, "settled": [key], "lastCallId", "lastOutcome"}
+  sources-ask.json   {"pending": {"callId", "at", "rows", "unseen"}, "settled": [key], "unseen": {key: last},
+                     "lastCallId", "lastOutcome"}. settled: the human saw the row or named it, never asked again.
+                     unseen: no call showed it, so it is asked once its "last" moves.
   sources-log.jsonl  one row per change: {"at", "by", "how": "upgrade"|"cli"|"call", "source", "added", "dropped",
                      "callId"?, "answer"?}
 """
@@ -362,6 +364,19 @@ def _load_ask():
     return A._read_json(paths()["ask"]) or {}
 
 
+def _mark_settled(ask, seen, unseen):
+    """seen: keys the human saw or named. unseen: {key: last} of the rest of that difference."""
+    done = set(ask.get("settled") or []) | set(seen)
+    ask["settled"] = sorted(done)
+    ask["unseen"] = {k: v for k, v in dict(ask.get("unseen") or {}, **unseen).items() if k not in done}
+
+
+def _to_ask(ask, diffs):
+    done, unseen = set(ask.get("settled") or []), ask.get("unseen") or {}
+    return [r for r in diffs if _key(r) not in done
+            and not (_key(r) in unseen and (r.get("last") or "") <= (unseen[_key(r)] or ""))]
+
+
 def _settle(cfg):
     """Apply an answered call. Returns a line, or None with no answer waiting. Call it under locked()."""
     import fleet_mesh as mesh
@@ -399,7 +414,7 @@ def _settle(cfg):
                 said = "%s (%s): nothing changed" % (choice, by)
             # only the human's answer settles it; what they saw and did not take is not asked again
             if choice != "pick":
-                ask["settled"] = sorted(set(ask.get("settled") or []) | set(pend.get("keys") or []))
+                _mark_settled(ask, [_key(r) for r in pend["rows"]], pend.get("unseen") or {})
     ask.pop("pending")
     ask.update(lastCallId=cid, lastOutcome=said)
     A._write_private(paths()["ask"], ask)
@@ -423,17 +438,19 @@ def ask_now(cfg):
             ask = _load_ask()
             if ask.get("pending"):
                 return None  # one call at a time
-            diffs = [r for r in differences(cfg, _ensure(cfg)) if _key(r) not in set(ask.get("settled") or [])]
+            diffs = _to_ask(ask, differences(cfg, _ensure(cfg)))
             if not diffs:
                 return None
             rows, more = offer(diffs)
+            shown = {_key(r) for r in rows}
             res = mesh.t_decision_open({"from": os.environ.get("FLEET_NAME") or "INBOX", "source": "inbox",
                                         "question": question(rows, more), "options": options(rows),
                                         "allow": ["pick", "own", "snooze", "refuse"]})
             m = re.match(r"opened (Q\d+)", res or "")
             if not m:
                 return "ask not opened: %s" % (res or "")[:160]
-            ask["pending"] = {"callId": m.group(1), "at": _now(), "rows": rows, "keys": [_key(r) for r in diffs]}
+            ask["pending"] = {"callId": m.group(1), "at": _now(), "rows": rows,
+                              "unseen": {_key(r): r.get("last") for r in diffs if _key(r) not in shown}}
             A._write_private(paths()["ask"], ask)
             return "asked DECIDE %s: update what INBOX reads" % m.group(1)
     except Exception as e:
@@ -490,8 +507,10 @@ def curate(cfg, op, name, ids=(), every=False):
                 rows.append({"op": op, "source": name, "id": None})
         doc = _change(cfg, rows, "human:" + (os.environ.get("USER") or "shell"), "cli")
         ask = _load_ask()
-        left = {_key(r) for r in differences(cfg, doc) if r["source"] == name}
-        ask["settled"] = sorted(set(ask.get("settled") or []) | left)
+        named = {(r["source"], r["id"]) for r in rows}
+        left = [r for r in _to_ask(ask, differences(cfg, doc)) if r["source"] == name]
+        seen = [_key(dict(r, op="+")) for r in rows] if op == "-" else []  # a dropped row is not offered back
+        _mark_settled(ask, seen, {_key(r): r.get("last") for r in left if (r["source"], r["id"]) not in named})
         A._write_private(paths()["ask"], ask)
     return doc
 

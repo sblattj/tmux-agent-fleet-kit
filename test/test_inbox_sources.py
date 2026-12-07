@@ -345,6 +345,31 @@ class AskTest(Base):
         self.assertEqual(self.ids(self.poll()), ["texts y"], "accept all takes only the rows the human saw")
         self.assertEqual(len(self.ask()), 1)
 
+    def test_one_not_shown_is_asked_once_it_gets_a_new_message(self):
+        people = [conv("t-%02d" % i, "Person %02d" % i, 1, "2026-01-%02dT00:00:00Z" % (i + 1)) for i in range(25)]
+        self.rows(people)
+        self.answer(self.ask()[0]["id"], "+1")
+        self.refresh()
+        self.assertEqual(len(self.ask()), 1, "nothing moved")
+        self.ok("drop", "texts", "t-01")  # the human's own no is final, and leaves the others as they were
+        for i in (0, 1, 23):  # not shown, dropped, shown and not taken
+            people[i] = dict(people[i], count=2, last="2026-02-01T00:00:00Z")
+        self.rows(people)
+        self.refresh()
+        rows = self.ask()
+        self.assertEqual(len(rows), 2)
+        self.assertIn("Person 00", rows[1]["question"])
+        for label in ("Person 01", "Person 02", "Person 23"):
+            self.assertNotIn(label, rows[1]["question"])
+        self.msgs([msg("x", "t-00")])
+        self.assertEqual(self.ids(self.poll()), [], "a suggestion is not read")
+        self.answer(rows[1]["id"], "c")
+        self.ask()
+        people[0] = dict(people[0], last="2026-03-01T00:00:00Z")
+        self.rows(people)
+        self.refresh()
+        self.assertEqual(len(self.ask()), 2, "seen and not taken by now")
+
     def test_cost_mode_and_no_mark_hold_the_ask(self):
         self.poll(FLEET_COST_MODE="on")
         self.poll("--no-mark")
