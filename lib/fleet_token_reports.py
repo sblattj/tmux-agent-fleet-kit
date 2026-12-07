@@ -1,0 +1,285 @@
+"""Local reports over the existing fleet burn readers (issue #420)."""
+import argparse
+from collections import defaultdict
+import json
+import os
+import re
+import sys
+
+import fleet_burn as burn
+import fleet_mesh as mesh
+from fleet_probe import to_epoch
+from fleet_relay import FLEET_NAME, config_path
+from fleet_side_usage import result_tokens
+
+ACCOUNT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+READABLE = ("claude", "codex")
+
+
+def fleet_name():
+    # Only the identity is needed. A local report does not need working relay keys or peers.
+    me = burn._json(config_path()).get("self")
+    name = me.get("name") if isinstance(me, dict) else None
+    return name if isinstance(name, str) and FLEET_NAME.fullmatch(name) else None
+
+
+def envelope(since, until):
+    return {"fleet": fleet_name(), "range": {"since": burn.iso(since), "until": burn.iso(until)}}
+
+
+def select_window(args, parser, now):
+    until = to_epoch(args.until) if args.until else int(now)
+    if until <= 0 or until > now:
+        parser.error("--until must be an ISO timestamp at or before now; see --help")
+    relative = re.fullmatch(r"([0-9]{1,8})([hdw])", args.since)
+    if relative:
+        count, unit = relative.groups()
+        since = until - int(count) * {"h": burn.HOUR, "d": burn.DAY, "w": burn.WEEK}[unit]
+    else:
+        since = to_epoch(args.since)
+    if not 0 < since < until:
+        parser.error("--since must be before --until (e.g. 48h or an ISO timestamp); see --help")
+    return since, until
+
+
+def side_totals(sides, readable, since, until):
+    """Side runs with no timed events have separate totals, with no known cache split."""
+    groups = {}
+    for row in sides:
+        if row.get("host") == "relay" or row.get("sessionId") in readable:
+            continue
+        start, end = to_epoch(row.get("startedAt")), to_epoch(row.get("endedAt"))
+        if start >= until or (end and end <= since):
+            continue
+        counts = groups.setdefault(row.get("parent"), {"runs": 0, "unknownRuns": 0, "in": None, "out": None})
+        counts["runs"] += 1
+        tin, tout = row.get("tokensIn"), row.get("tokensOut")
+        if not all(type(n) is int and n >= 0 for n in (tin, tout)):
+            tin, tout, _ = result_tokens(row.get("result"))
+        if tin is None or tout is None or not (since <= start <= end <= until):
+            counts["unknownRuns"] += 1
+            continue
+        counts["in"] = (counts["in"] or 0) + tin
+        counts["out"] = (counts["out"] or 0) + tout
+    return groups
+
+
+def usage_report(mode, since, until, now):
+    roster, sides, owners, side_sids, cx_sids = burn.usage_scope()
+    cl = burn.Claude(now)
+    cl.scan(lambda path, sid, helper, mt: mt >= since)
+    cx, _, _ = burn.codex_read(cx_sids, now, since=since, include_archive=True)
+    events = list(cl.msgs.values()) + cx
+    per_side = side_totals(sides, {e.sid for e in events} & side_sids, since, until)
+    selected = [e for e in events if since <= e.ts < until]
+
+    d = envelope(since, until)
+    d["observed"] = burn.add(selected) if selected else None
+    d["coverage"] = {
+        "complete": None,
+        "readableClis": list(READABLE),
+        "unreadableClis": sorted({"kiro", "opencode", "agy"} | {
+            e["cli"] for e in roster.values() if e.get("cli") and e["cli"] not in READABLE}),
+        "claudeUsageIsFloor": True,
+        "unbucketedSideRuns": sum(x["runs"] for x in per_side.values()),
+        "unknownSideRuns": sum(x["unknownRuns"] for x in per_side.values()),
+    }
+
+    if mode == "hourly":
+        hours = defaultdict(list)
+        for e in selected:
+            hours[int(e.ts // burn.HOUR) * burn.HOUR].append(e)
+        first_hour = int(since // burn.HOUR) * burn.HOUR
+        d["hours"] = [
+            {"hour": burn.iso(hour), "observed": burn.add(hours[hour]) if selected else None}
+            for hour in range(first_hour, int(until), burn.HOUR)
+        ]
+        return d
+
+    groups = defaultdict(list)
+    for e in selected:
+        name = owners.get(e.sid) or cl.names.get(e.sid)
+        if name not in roster:
+            groups["other", None].append(e)
+        elif e.helper or e.sid in side_sids:
+            groups["helpers", name].append(e)
+        else:
+            groups[role_kind(roster[name]), name].append(e)
+    for name, lane in roster.items():
+        groups.setdefault((role_kind(lane), name), [])
+    users = []
+    for (kind, name), rows in groups.items():
+        item = {"kind": kind, "name": name, "tokens": burn.add(rows) if rows else None}
+        if not rows:
+            cli = roster[name].get("cli") or "claude"
+            item["why"] = "no timed usage in range" if cli in READABLE else "no usage reader for " + cli
+        users.append(item)
+    for name, counts in per_side.items():
+        users.append({"kind": "sides", "name": name if name in roster else None, "tokens": None, "sideUsage": counts})
+    d["rankedBy"] = "out"
+    d["users"] = sorted(users, key=user_rank)
+    return d
+
+
+def role_kind(lane):
+    return "desk" if lane.get("role") in burn.DESK_ROLES else "lane"
+
+
+def user_rank(row):
+    tokens = row["tokens"]
+    out = tokens["out"] if tokens is not None else row.get("sideUsage", {}).get("out")
+    return out is None, -(out or 0), row["kind"], row["name"] or ""
+
+
+def store_path():
+    return os.path.join(mesh.state_dir(), "burn-weekly.jsonl")
+
+
+def account_sample(row):
+    if isinstance(row, dict):
+        return burn.limit_sample(row.get("at"), row.get("usedPercent"), row.get("resetsAt"))
+    return None
+
+
+def sample_row(sample):
+    at, used, resets = sample
+    return {"at": burn.iso(at), "usedPercent": used, "remainingPercent": max(0, 100 - used),
+            "resetsAt": burn.iso(resets)}
+
+
+def record(account, now, parser):
+    if not ACCOUNT_NAME.fullmatch(account):
+        parser.error("--account must be a lowercase account label; see --help")
+    try:
+        row = json.load(sys.stdin)
+    except (UnicodeError, ValueError):
+        parser.error("expected a JSON reading on stdin; see --help")
+    sample = account_sample(row)
+    if sample is None and account == "claude" and isinstance(row, dict):
+        sample = burn.statusline_sample(row, int(now))
+    if sample is None or not sample[2] - burn.WEEK <= sample[0] <= min(sample[2], now):
+        parser.error("expected a weekly used percentage, a reading time and a weekly reset; see --help")
+    try:
+        mesh._append_line(store_path(), json.dumps(dict(sample_row(sample), account=account)))
+    except OSError:
+        parser.error("cannot write the weekly history; check FLEET_STATE permissions")
+
+
+def project(latest, window):
+    at, used, resets = latest
+    if used >= 100:
+        return {"runOutAt": None, "basis": "already exhausted at the latest reading"}
+    valid = [s for s in window if s[2] == resets]
+    if len(valid) < 2:
+        return {"runOutAt": None, "basis": "needs two readings for the current reset"}
+    if any(a[1] > b[1] for a, b in zip(valid, valid[1:])):
+        return {"runOutAt": None, "basis": "readings for the current reset went down"}
+    first_at, first_used, _ = valid[0]
+    if first_used == used:
+        return {"runOutAt": None, "basis": "no increase measured"}
+    projected = at + (100 - used) * (at - first_at) / (used - first_used)
+    return {"runOutAt": burn.iso(projected) if projected < resets else None,
+            "basis": "rate from " + burn.iso(first_at) + ("; beyond reset" if projected >= resets else "")}
+
+
+def weekly_report(since, until, now, source):
+    _, _, codex = burn.codex_read(set(), now, since=since, include_archive=True, usage=False)
+    claude = burn.claude_limit_sample()
+    accounts = {"codex": codex, "claude": [claude] if claude else []}
+    unavailable = []
+    for path, label in ((store_path(), "local history"), (source, "external source")):
+        if not path:
+            continue
+        try:
+            rows = mesh._parse_lines(path)
+        except (OSError, UnicodeError):
+            unavailable.append(label)
+            continue
+        if not rows and source == path and not os.path.isfile(path):
+            unavailable.append(label)
+        for row in rows:
+            account = row.get("account") if isinstance(row, dict) else None
+            sample = account_sample(row)
+            if isinstance(account, str) and ACCOUNT_NAME.fullmatch(account) and sample is not None:
+                accounts.setdefault(account, []).append(sample)
+
+    d = envelope(since, until)
+    d["sourceUnavailable"] = unavailable
+    d["accounts"] = {}
+    for name, samples in sorted(accounts.items()):
+        # A last-written correction for one reading wins. Do not average readings across a reset.
+        unique = {(s[0], s[2]): s for s in samples if since <= s[0] <= until and s[2] - burn.WEEK <= s[0] <= s[2]}
+        history = sorted(unique.values(), key=lambda s: (s[0], s[2]))
+        active = [s for s in history if s[2] > until]
+        latest = active[-1] if active else None
+        item = {"history": [sample_row(s) for s in history], "latest": None, "remainingPercent": None,
+                "estimate": {"runOutAt": None, "basis": "no reading for the current weekly window"}}
+        if latest is not None:
+            item.update(latest=sample_row(latest), remainingPercent=max(0, 100 - latest[1]),
+                        estimate=project(latest, history))
+        d["accounts"][name] = item
+    return d
+
+
+def show(mode, d):
+    print("%s | %s to %s UTC" % (d["fleet"] or "unnamed fleet", d["range"]["since"], d["range"]["until"]))
+    if mode == "weekly":
+        for name, account in d["accounts"].items():
+            left, estimate = account["remainingPercent"], account["estimate"]
+            print("%s weekly share left: %s | run-out estimate: %s (%s)" % (
+                name, "unknown" if left is None else "%g%%" % left,
+                estimate["runOutAt"] or "unknown", estimate["basis"]))
+            for row in account["history"]:
+                print("  %s: %g%% left, resets %s" % (row["at"], row["remainingPercent"], row["resetsAt"]))
+        for label in d["sourceUnavailable"]:
+            print("%s unavailable; see fleet burn weekly --help" % label)
+        return
+
+    print("Observed tokens | fresh in   cache write   cache read     out")
+    if mode == "hourly":
+        for row in d["hours"]:
+            print("%s | %s" % (row["hour"], burn.cells(row["observed"])))
+    else:
+        print("Ranked by output tokens")
+        for row in d["users"]:
+            label = " ".join(x for x in (row["kind"], row["name"]) if x)
+            if "sideUsage" in row:
+                side = row["sideUsage"]
+                print("%s | %s in, %s out (%d runs unknown, cache split unknown)" % (
+                    label, side["in"] if side["in"] is not None else "unknown",
+                    side["out"] if side["out"] is not None else "unknown", side["unknownRuns"]))
+            else:
+                print("%s | %s" % (label, burn.cells(row["tokens"])))
+    print("Total | %s" % burn.cells(d["observed"]))
+    print("Claude counts are a floor. Unreadable CLIs: %s. Side runs without timed usage: %d." % (
+        ", ".join(d["coverage"]["unreadableClis"]), d["coverage"]["unbucketedSideRuns"]))
+
+
+def main(argv, now):
+    mode, *rest = argv
+    if mode == "weekly" and rest[:1] == ["record"]:
+        parser = argparse.ArgumentParser(prog="fleet burn weekly record",
+                                         description="Append one numeric weekly reading from JSON stdin.")
+        parser.add_argument("--account", required=True, help="source label; claude also accepts status-line JSON")
+        args = parser.parse_args(rest[1:])
+        record(args.account, now, parser)
+        return 0
+    parser = argparse.ArgumentParser(prog="fleet burn " + mode, description={
+        "hourly": "Observed tokens by UTC hour, with missing coverage.",
+        "top": "Lanes, desks and helpers ranked by observed output tokens.",
+        "weekly": "Weekly quota share left, history and a run-out estimate. Use weekly record --help to save readings.",
+    }[mode])
+    parser.add_argument("--since", default="14d" if mode == "weekly" else "24h",
+                        help="ISO timestamp or duration before --until (e.g. 48h, 7d, 2w; default: %(default)s)")
+    parser.add_argument("--until", help="ISO timestamp (default: now)")
+    parser.add_argument("--json", action="store_true", help="machine-readable report; null is unknown")
+    if mode == "weekly":
+        parser.add_argument("--source", help="optional JSONL history file; records have account, at, usedPercent, resetsAt")
+    args = parser.parse_args(rest)
+    since, until = select_window(args, parser, now)
+    d = weekly_report(since, until, now, args.source) if mode == "weekly" else usage_report(mode, since, until, now)
+    if args.json:
+        print(json.dumps(d, indent=1, allow_nan=False))
+    else:
+        show(mode, d)
+    return 0

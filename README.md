@@ -555,6 +555,23 @@ fleet burn --json     # the same for other tools; null is unknown, 0 is a real z
 - **A floor for Claude:** Claude Code writes no usage for some background calls, so its rows are roughly 10 to 30% under its own counters. Advisor calls are counted.
 - **Weekly limit:** Codex records its share in the session files. Claude Code gives it only to your status line command, so it is `unknown` until that command saves it, for example with `jq -c '{rate_limits}' <<<"$input" > ~/.local/state/fleet/claude-limits.json`, where `$input` is the JSON it got on stdin. `FLEET_BURN_LIMITS` names another file. Whether it lasts until the reset is an estimate from the recent or average rate.
 
+### Local token reports
+
+```bash
+fleet burn hourly --since 48h --json
+fleet burn top --since 2w --until 2026-12-01T12:00:00Z
+fleet burn weekly --since 2w --json
+fleet burn weekly --source ./weekly-quota.jsonl --json
+```
+
+Open any report's `--help` for its options. The usage reports default to 24 hours. `--since` takes a duration in hours, days or weeks before `--until`, or an ISO timestamp. The usage interval includes its start and excludes its end. Hourly rows start at the UTC clock hour and count only events inside the selected interval. The top report ranks by output tokens. It lists a lane or desk's own calls separately from its helpers, grouped by their owner. Unattributed sessions are grouped as `other`. Side runs without timed usage are listed separately when their full duration is in the range and the source has totals. Their cache split and hourly distribution are unknown.
+
+JSON includes the relay fleet name when configured, the UTC range, and coverage. A usage report with no timed events has `null` observed counts. In a report with timed events, an empty hour has zero **observed** tokens. Claude counts are a floor, and OpenCode, Kiro and Antigravity transcript usage is unavailable. The reports read state and return counts locally.
+
+Weekly history defaults to 14 days. Codex logs its own weekly samples during use. For Claude, `weekly` reads the latest saved status-line snapshot described above. To keep Claude history, call `fleet burn weekly record --account claude` with status-line JSON on stdin from your existing status-line command whenever the weekly reading changes, or on a cadence you choose. That command appends only the numeric reading and timestamps to `$FLEET_STATE/burn-weekly.jsonl`. To use any other quota source, have it write a JSONL file and pass `--source FILE`, or pipe a reading to `fleet burn weekly record --account NAME`. Each file record has a lowercase `account` label, ISO `at` and `resetsAt` timestamps, and a numeric `usedPercent` (for example `60`). Use distinct account labels for distinct quotas. The CLI installs no scheduler.
+
+The weekly share is unknown without a reading from the current reset cycle in the requested history. The run-out estimate uses the change between the first and latest readings for that reset in the selected history. It gives a run-out time only when the measured rate is positive and would exhaust the share before reset. The report says why when the estimate is unavailable. For a historical report, the selected end time is the point at which the share is evaluated.
+
 ## Desks off and night mode (`fleet desks off`, `fleet night`)
 
 Turn one desk off until you turn it back on (issue #268):

@@ -37,6 +37,7 @@
 #                                                       on [PART...]: model wake idle_park auto | all; no PART keeps every model (#267)
 #   fleet burn [--all] [--json]                         tokens per lane and desk: last hour, 24 hours, so far, and an estimate of
 #                                                       what is left; read-only, no model call (lib/fleet_burn.py, #415)
+#   fleet burn hourly|top|weekly --help                local hourly use, biggest users, or weekly share history (#420)
 #   fleet night on|off|status [--json]                  night mode: night desks off, idle pr-loop lanes parked, auto off,
 #                                                       every model kept; off brings back what on took (lib/fleet_night.py, #269)
 #   fleet desks status   each desk live/down/off + WATCH/LEARN auto (any role)

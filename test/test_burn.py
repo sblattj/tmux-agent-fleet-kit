@@ -363,5 +363,155 @@ class Safe(Base):
         self.assertLess(time.time() - t, 15)  # about 1 s alone; the bound leaves room for a busy parallel run
 
 
+
+class TokenReports(Base):
+    count = Codex.count
+    rollout = Codex.rollout
+
+    def cli(self, *args, data=None, rc=0):
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        p = subprocess.run([FLEET, "burn", *args], env=self.env(), input=data, capture_output=True,
+                           text=True, timeout=10)
+        self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+        self.assertNotIn(SECRET, p.stdout + p.stderr)
+        return p.stdout if rc == 0 else p.stderr
+
+    def fixture(self):
+        self.lane("widget", "s1", status="parked")
+        self.lane("WATCH", "s2", role="watch", cli="codex")
+        self.lane("opaque", "s3", cli="kiro")
+        self.claude_file("s1", [self.msg("m1", 90000, 5, 2, 300, 20),
+                                self.msg("m1", 89999, 5, 2, 300, 20),
+                                self.msg("m2", 600, 1, 0, 10, 3),
+                                self.msg("future", -1, 99, 99, 99, 99)])
+        self.claude_file("s1", [self.msg("helper", 1000, 2, 1, 5, 9)], helper="made-up")
+        self.rollout("s2", [self.count(108000, 100, 25, 16), self.count(3600, 110, 28, 24)])
+        relay = {"self": {"name": "demo"}, "relay": {"kind": "test"}}
+        with open(os.path.join(self.state, "relay.json"), "w") as f:
+            json.dump(relay, f)
+
+    def test_hourly_uses_utc_and_counts_old_usage_without_copy_or_future(self):
+        self.fixture()
+        d = json.loads(self.cli("hourly", "--since", "26h", "--json"))
+        self.assertEqual((d["fleet"], d["range"]), ("demo", {
+            "since": "2026-11-30T10:00:00Z", "until": "2026-12-01T12:00:00Z"}))
+        self.assertEqual(len(d["hours"]), 26)
+        self.assertEqual(d["hours"][1]["observed"], k(5, 2, 300, 20))
+        self.assertEqual(d["hours"][2]["observed"], k())
+        self.assertEqual(d["hours"][-1]["observed"], k(10, 1, 18, 20))
+        self.assertEqual(d["observed"], k(15, 3, 318, 40))
+        self.assertIn("kiro", d["coverage"]["unreadableClis"])
+        self.assertIsNone(d["coverage"]["complete"])
+
+    def test_top_ranks_lanes_desks_and_helpers_and_keeps_unknown_separate(self):
+        self.fixture()
+        d = json.loads(self.cli("top", "--since", "26h", "--json"))
+        self.assertEqual(d["observed"], k(15, 3, 318, 40))
+        self.assertEqual([(r["kind"], r["name"], r["tokens"]) for r in d["users"]], [
+            ("lane", "widget", k(6, 2, 310, 23)),
+            ("helpers", "widget", k(2, 1, 5, 9)),
+            ("desk", "WATCH", k(7, 0, 3, 8)),
+            ("lane", "opaque", None),
+        ])
+        self.assertIn("opaque", self.cli("top", "--since", "26h"))
+
+    def test_empty_usage_is_unknown_and_invalid_ranges_have_help(self):
+        d = json.loads(self.cli("hourly", "--json"))
+        self.assertIsNone(d["observed"])
+        self.assertIsNone(d["hours"][0]["observed"])
+        self.assertIn("--help", self.cli("top", "--since", "banana", rc=2))
+        self.assertIn("--help", self.cli("hourly", "--since", "2026-12-02T12:00:00Z", rc=2))
+
+    def test_weekly_records_numeric_history_and_estimates_from_two_readings(self):
+        reset = "2026-12-02T12:00:00Z"
+        for at, used in (("2026-12-01T02:00:00Z", 40), ("2026-12-01T12:00:00Z", 60)):
+            record = {"at": at, "resetsAt": reset, "usedPercent": used, "text": SECRET}
+            self.cli("weekly", "record", "--account", "sample", data=json.dumps(record))
+        path = os.path.join(self.state, "burn-weekly.jsonl")
+        with open(path) as f:
+            saved = f.read()
+        self.assertNotIn(SECRET, saved)
+        self.assertEqual(len(saved.splitlines()), 2)
+        d = json.loads(self.cli("weekly", "--json"))
+        self.assertEqual(d["accounts"]["sample"]["remainingPercent"], 40)
+        self.assertEqual([r["remainingPercent"] for r in d["accounts"]["sample"]["history"]], [60, 40])
+        self.assertEqual(d["accounts"]["sample"]["estimate"]["runOutAt"], "2026-12-02T08:00:00Z")
+        self.assertIsNone(d["accounts"]["claude"]["remainingPercent"])
+        self.assertIsNone(d["accounts"]["codex"]["remainingPercent"])
+        self.assertIn("estimate", self.cli("weekly").lower())
+        with open(path) as f:
+            self.assertEqual(f.read(), saved)  # a report does not write samples
+
+    def test_codex_weekly_history_includes_previous_reset_and_real_zero(self):
+        self.lane("widget", "s1", cli="codex")
+        old = self.count(90000, 2, 1, 1, pct=100)
+        old["payload"]["rate_limits"]["primary"]["resets_at"] = NOW - 86400
+        self.rollout("s1", [old, self.count(0, 3, 1, 2, pct=0)])
+        a = json.loads(self.cli("weekly", "--json"))["accounts"]["codex"]
+        self.assertEqual(a["remainingPercent"], 100)
+        self.assertEqual([r["remainingPercent"] for r in a["history"]], [0, 100])
+        self.assertIsNone(a["estimate"]["runOutAt"])
+
+
+    def test_chosen_partial_hours_use_a_half_open_range(self):
+        self.claude_file("s1", [self.msg("before", 2701, o=50), self.msg("start", 2700, o=3),
+                                self.msg("inside", 1801, o=5), self.msg("end", 1800, o=50)])
+        d = json.loads(self.cli("hourly", "--since", "2026-12-01T11:15:00Z",
+                                "--until", "2026-12-01T11:30:00Z", "--json"))
+        self.assertEqual(d["hours"], [{"hour": "2026-12-01T11:00:00Z", "observed": k(o=8)}])
+        self.assertIsNone(d["fleet"])
+
+    def test_weekly_reads_external_source_and_keeps_expired_share_unknown(self):
+        source = self.write(os.path.join(self.dir, "provider.jsonl"), [
+            {"account": "retired", "at": iso(NOW - 7200), "usedPercent": 55, "resetsAt": iso(NOW - 3600)},
+            {"account": "sample", "at": iso(NOW - 7200), "usedPercent": 10, "resetsAt": iso(NOW + 7200)},
+            {"account": "sample", "at": iso(NOW - 3600), "usedPercent": 11, "resetsAt": iso(NOW + 7200),
+             "text": SECRET},
+            {"account": "sample", "at": iso(NOW), "usedPercent": "NaN", "resetsAt": iso(NOW + 7200)},
+        ])
+        d = json.loads(self.cli("weekly", "--source", source, "--json"))
+        self.assertEqual(d["accounts"]["sample"]["remainingPercent"], 89)
+        self.assertIsNone(d["accounts"]["sample"]["estimate"]["runOutAt"])
+        self.assertIn("beyond reset", d["accounts"]["sample"]["estimate"]["basis"])
+        self.assertIsNone(d["accounts"]["retired"]["remainingPercent"])
+        self.assertEqual(d["accounts"]["retired"]["history"][0]["remainingPercent"], 45)
+        d = json.loads(self.cli("weekly", "--source", source + ".missing", "--json"))
+        self.assertEqual(d["sourceUnavailable"], ["external source"])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "burn-weekly.jsonl")))
+
+    def test_archived_codex_usage_is_counted_once_and_older_mtime_is_respected(self):
+        self.rollout("s1", [self.count(90000, 12, 2, 5)])
+        path = os.path.join(self.codex, "sessions", "2026", "12", "01", "rollout-x-s1.jsonl")
+        archived = os.path.join(self.codex, "archived_sessions")
+        os.makedirs(archived)
+        os.utime(path, (NOW - 89999, NOW - 89999))
+        copy = os.path.join(archived, os.path.basename(path))
+        shutil.copy2(path, copy)
+        d = json.loads(self.cli("top", "--since", "26h", "--json"))
+        self.assertEqual(d["observed"], k(10, 0, 2, 5))
+        os.unlink(path)
+        d = json.loads(self.cli("top", "--since", "26h", "--json"))
+        self.assertEqual(d["observed"], k(10, 0, 2, 5))
+        self.assertIsNone(json.loads(self.cli("top", "--since", "24h", "--json"))["observed"])
+
+    def test_side_runs_without_timed_usage_report_known_totals_and_partial_unknown(self):
+        self.lane("widget", "s1")
+        base = {"parent": "widget", "host": "agy", "startedAt": iso(NOW - 900), "endedAt": iso(NOW - 800)}
+        self.write(os.path.join(self.state, "sides.jsonl"), [
+            dict(base, id="S1", tokensIn=12, tokensOut=3),
+            dict(base, id="S2", tokensIn=8, tokensOut=9, startedAt=iso(NOW - 90000)),
+            dict(base, id="S3", tokensIn=8, tokensOut=9, startedAt=iso(NOW + 1), endedAt=iso(NOW + 5)),
+            dict(base, id="S4", host="relay"),
+        ])
+        top = json.loads(self.cli("top", "--json"))
+        self.assertIsNone(top["observed"])
+        self.assertEqual(top["users"][0]["sideUsage"], {"runs": 2, "unknownRuns": 1, "in": 12, "out": 3})
+        hourly = json.loads(self.cli("hourly", "--json"))
+        self.assertEqual(hourly["coverage"]["unbucketedSideRuns"], 2)
+        self.assertEqual(hourly["coverage"]["unknownSideRuns"], 1)
+        self.assertIsNone(hourly["hours"][-1]["observed"])
+
+
 if __name__ == "__main__":
     unittest.main()

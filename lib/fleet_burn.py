@@ -33,6 +33,7 @@ Clock: $FLEET_BURN_NOW (ISO) overrides now, for tests.
 """
 import glob
 import json
+import math
 import os
 import statistics
 import sys
@@ -230,11 +231,20 @@ def claude_states():
 
 # ---------------------------------------------------------------- Codex rollouts
 
-def codex_read(sids, now):
-    """(events, states, limit samples) of the rollouts of `sids` and their helpers; the event's sid is the lane's."""
+def codex_read(sids, now, *, since=None, include_archive=False, usage=True):
+    """Read token deltas and weekly samples; roll a helper's events up to its known owner.
+
+    The default keeps all history for known sessions and one day for others. A report can
+    supply a common cutoff and include archived rollouts, or request only quota samples.
+    """
     events, states, limits = [], {}, []
     files, parent = {}, {}
-    for p in glob.glob(os.path.join(glob.escape(_codex_home()), "sessions", "**", "*.jsonl"), recursive=True):
+    paths = glob.glob(os.path.join(glob.escape(_codex_home()), "sessions", "**", "*.jsonl"), recursive=True)
+    if include_archive:
+        active = {os.path.basename(p) for p in paths}
+        paths.extend(p for p in glob.glob(os.path.join(glob.escape(_codex_home()), "archived_sessions", "*.jsonl"))
+                     if os.path.basename(p) not in active)
+    for p in paths:
         m = side_usage._meta(p)
         me = m and (m.get("id") or m.get("session_id"))
         if me:
@@ -248,15 +258,16 @@ def codex_read(sids, now):
         ours = top in sids
         for p in files[me]:
             try:
-                if not ours and os.path.getmtime(p) < now - DAY:
+                cutoff = (0 if ours else now - DAY) if since is None else since
+                if os.path.getmtime(p) < cutoff:
                     continue
-                _rollout(p, me, top if ours else None, events, states, limits)
+                _rollout(p, me, top if ours else None, events, states, limits, usage)
             except OSError:
                 continue
     return events, states, limits
 
 
-def _rollout(path, me, top, events, states, limits):
+def _rollout(path, me, top, events, states, limits, usage):
     prev = [0, 0, 0, 0]
     with open(path, "rb") as f:
         for ln in f:
@@ -275,8 +286,12 @@ def _rollout(path, me, top, events, states, limits):
                 continue
             lim = p.get("rate_limits")
             for w in (lim.get("primary"), lim.get("secondary")) if isinstance(lim, dict) else ():
-                if isinstance(w, dict) and w.get("window_minutes") == WEEK // 60 and w.get("used_percent") is not None:
-                    limits.append((ts, float(w["used_percent"]), to_epoch(w.get("resets_at"))))
+                if isinstance(w, dict) and w.get("window_minutes") == WEEK // 60:
+                    sample = limit_sample(ts, w.get("used_percent"), w.get("resets_at"))
+                    if sample:
+                        limits.append(sample)
+            if not usage:
+                continue
             info = p.get("info")
             tot = info.get("total_token_usage") if isinstance(info, dict) else None
             if not isinstance(tot, dict) or not ts:
@@ -292,6 +307,21 @@ def _rollout(path, me, top, events, states, limits):
 
 
 # ---------------------------------------------------------------- account share
+
+def limit_sample(at, used, resets):
+    """Normalize one numeric weekly reading. Keep over-limit readings for the existing burn estimate."""
+    if not isinstance(used, (int, float, str)) or isinstance(used, bool):
+        return None
+    try:
+        used = float(used)
+        at, resets = to_epoch(at), to_epoch(resets)
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        return None
+    if (math.isfinite(used) and used >= 0 and math.isfinite(at) and 0 < at < 253402300800
+            and math.isfinite(resets) and 0 < resets < 253402300800):
+        return at, used, resets
+    return None
+
 
 def pace(used, at, resets, now, older=None):
     """The share now, and at the reset if the rate holds: the rate since `older` (ts, used), else the window's average."""
@@ -310,13 +340,27 @@ def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
-def claude_account(now):
-    p = os.environ.get("FLEET_BURN_LIMITS") or os.path.join(mesh.state_dir(), "claude-limits.json")
-    d = _json(p)
+def statusline_sample(d, at):
     w = (d.get("rate_limits") if isinstance(d.get("rate_limits"), dict) else d).get("seven_day")
-    if not isinstance(w, dict) or not isinstance(w.get("used_percentage"), (int, float)):
+    if isinstance(w, dict):
+        return limit_sample(at, w.get("used_percentage"), w.get("resets_at"))
+    return None
+
+
+def claude_limit_sample():
+    p = os.environ.get("FLEET_BURN_LIMITS") or os.path.join(mesh.state_dir(), "claude-limits.json")
+    try:
+        return statusline_sample(_json(p), os.path.getmtime(p))
+    except OSError:
+        return None
+
+
+def claude_account(now):
+    sample = claude_limit_sample()
+    if sample is None:
         return {"usedPercent": None, "why": "Claude Code gives it only to the status line; see README, Token burn"}
-    return pace(float(w["used_percentage"]), os.path.getmtime(p), to_epoch(w.get("resets_at")), now)
+    at, used, resets = sample
+    return pace(used, at, resets, now)
 
 
 def codex_account(samples, now):
@@ -397,12 +441,20 @@ def desk_wakes(name, sids, wakes):
     return out
 
 
-def report(now):
+def usage_scope():
+    """Roster, side runs, and the session owners shared by the usage reports."""
     roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict)}
     sides = [r for r in mesh._parse_lines(os.path.join(mesh.state_dir(), "sides.jsonl")) if isinstance(r, dict)]
     owner = {r["sessionId"]: r.get("parent") for r in sides if r.get("sessionId") and r.get("parent") in roster}
     side_sids = set(owner)
     owner.update({e["session_id"]: n for n, e in roster.items() if e.get("session_id")})
+    cx_sids = {e["session_id"] for e in roster.values() if e.get("cli") == "codex" and e.get("session_id")}
+    cx_sids |= {r["sessionId"] for r in sides if r.get("host") == "codex" and r.get("sessionId")}
+    return roster, sides, owner, side_sids, cx_sids
+
+
+def report(now):
+    roster, sides, owner, side_sids, cx_sids = usage_scope()
     cl = Claude(now)
     cl.scan(lambda p, sid, helper, mt: mt > now - DAY)
 
@@ -420,8 +472,6 @@ def report(now):
                 cl.names[sid] = n
     cl.scan(lambda p, sid, helper, mt: lane_of(sid) in shown)
 
-    cx_sids = {e["session_id"] for e in roster.values() if e.get("cli") == "codex" and e.get("session_id")}
-    cx_sids |= {r["sessionId"] for r in sides if r.get("host") == "codex" and r.get("sessionId")}
     cx_events, cx_states, cx_limits = codex_read(cx_sids, now)
 
     by, other, every = {}, [], list(cl.msgs.values()) + cx_events
@@ -563,9 +613,14 @@ def show(d, every):
 
 
 def main(argv):
+    if argv and argv[0] in ("hourly", "top", "weekly"):
+        import fleet_token_reports
+
+        return fleet_token_reports.main(argv, to_epoch(os.environ.get("FLEET_BURN_NOW")) or time.time())
     if any(a not in ("--json", "--all") for a in argv):
         ok = argv in (["-h"], ["--help"], ["help"])
-        print("usage: fleet burn [--all] [--json]   (read-only: tokens per lane and desk, no model call)",
+        print("usage: fleet burn [--all] [--json]   (read-only: tokens per lane and desk, no model call)\n"
+              "       fleet burn hourly|top|weekly --help",
               file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 2
     d = report(to_epoch(os.environ.get("FLEET_BURN_NOW")) or time.time())
