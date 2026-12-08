@@ -359,7 +359,10 @@ class GitHub:
     hostname = "github.com"
 
     def gh(self, cmd, data=None, *, cwd=None, checks=False, owner=None):
-        env = dict(os.environ, GH_DEBUG="", GH_PROMPT_DISABLED="1", GH_HOST=self.hostname)
+        # An inherited Git hook environment can redirect an owner-aware gh wrapper
+        # to another repository, even when the /user lookup runs from /.
+        env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        env.update(GH_DEBUG="", GH_PROMPT_DISABLED="1", GH_HOST=self.hostname)
         if owner is not None:
             env["GH_OWNER"] = owner
         try:
@@ -750,7 +753,11 @@ def run(db, authority, key, options, host):
     marker = (retry_marker or uuid4().hex) if action not in WRITES_BASE else None
     author_id = host.posting_account(key) if marker else None
     if retry_marker and author_id != previous["author_id"]:
-        raise Refused("GitHub posting account changed since the previous attempt")
+        receipt_id = previous["id"]
+        raise Refused(f"action {receipt_id} refused: GitHub posting account changed. "
+                      "Switch back to the earlier GitHub account and retry, or check GitHub and, "
+                      f"if nothing was posted, use fleet pr-grant resolve {key} {receipt_id} --outcome not-posted "
+                      "and run again with the same request ID.")
     event = "APPROVE" if action == "approve" else options.event
     # Reopen under the receipt lock. A connection from before preflight can still write after chmod.
     with write(db, busy_message=RECEIPTS_BUSY), connect_authority() as current_authority, \

@@ -50,6 +50,14 @@ if "--repo" in args:
     owner = args[args.index("--repo") + 1].split("/")[0]
 elif args[-1] == "user":
     assert Path.cwd() == Path("/")
+    # An owner-aware wrapper tries the current Git remote before GH_OWNER.
+    if os.environ.get("GIT_DIR"):
+        import subprocess
+        remote = subprocess.check_output(["git", "remote", "get-url", "origin"], text=True)
+        owner = remote.split("/")[-2]
+        if owner == "other-owner":
+            print(json.dumps({"id": 78}))
+            sys.exit(0)
     owner = os.environ["GH_OWNER"]
 elif args[:2] == ["api", "graphql"]:
     owner = next(arg.split("=", 1)[1] for arg in args if arg.startswith("owner="))
@@ -1254,6 +1262,24 @@ class GrantCLI(unittest.TestCase):
                 self.assertEqual(self.cli(*args)["host_id"], "7")
                 self.assertEqual(len(self.mutations()), before)
 
+    def test_posting_account_ignores_git_hook_repository(self):
+        self.grant()
+        git_dir = self.root / "other.git"
+        git_env = {name: value for name, value in self.env.items() if not name.startswith("GIT_")}
+        subprocess.run(["git", "init", "--bare", str(git_dir)], capture_output=True,
+                       env=git_env, check=True)
+        subprocess.run(["git", "--git-dir", str(git_dir), "remote", "add", "origin",
+                        "https://github.com/other-owner/fixture.git"], env=git_env, check=True)
+        env = {"GIT_DIR": str(git_dir)}
+        endpoint = f"{REPO}/issues/12/comments"
+        args = ("run", PR, "comment", "--body-file", str(self.body), "--request-id", "hook")
+        self.failures[f"POST {endpoint}"] = 502
+        self.cli(*args, error="action 1 unknown", env=env)
+        (_, _, post), = self.mutations()
+        self.responses[f"GET {endpoint}?per_page=100"] = [[dict(post, id=7, user=POSTER)]]
+        self.assertEqual(self.cli(*args, env=env)["host_id"], "7")
+        self.assertEqual(len(self.mutations()), 1)
+
     def test_unreadable_or_changed_posting_account_cannot_send(self):
         self.grant()
         endpoint = f"{REPO}/issues/12/comments"
@@ -1271,7 +1297,10 @@ class GrantCLI(unittest.TestCase):
         del self.failures["POST " + endpoint]
         self.responses[f"GET {endpoint}?per_page=100"] = [[]]
         self.responses["GET user"] = {"id": 78}
-        self.cli(*args, error="posting account changed")
+        reason = self.cli(*args, error="action 1 refused: GitHub posting account changed")
+        self.assertIn("Switch back to the earlier GitHub account", reason)
+        self.assertIn(f"fleet pr-grant resolve {PR} 1 --outcome not-posted", reason)
+        self.assertIn("run again with the same request ID", reason)
         self.assertEqual(len(self.mutations()), 1)
 
     def test_parallel_retry_after_4xx_resends_each_action_once(self):
