@@ -12,6 +12,11 @@ from threading import Event, Thread
 import unittest
 from uuid import uuid4
 
+if __package__:
+    from .own_tmux import kill_own_tmux
+else:
+    from own_tmux import kill_own_tmux
+
 
 FLEET = Path(__file__).resolve().parents[1] / "bin/fleet"
 
@@ -25,7 +30,7 @@ class LaneViewTest(unittest.TestCase):
         self.env = dict(os.environ, FLEET_STATE=str(self.root), FLEET_TMUX_SOCKET=self.socket)
         for key in ("TMUX", "TMUX_PANE", "FLEET_LIFECYCLE_LOCK", "COLUMNS"):
             self.env.pop(key, None)
-        self.addCleanup(self.tmux, "kill-server", check=False)
+        self.addCleanup(kill_own_tmux, self.socket)
         (self.root / "launch").mkdir()
         (self.root / "goal-wait").mkdir()
 
