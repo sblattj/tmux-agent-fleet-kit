@@ -127,16 +127,31 @@ class Handoff(Box, unittest.TestCase):
         self.assertEqual(p.returncode, 0, out + err)
         self.assertEqual((self.owner(), self.row()["calls"]), (AUTHORED, ["Q7"]))
 
-    def test_a_store_that_cannot_be_recovered_holds_the_handoff(self):
+    def test_an_unusable_recovery_copy_does_not_hold_the_handoff(self):
         self.failing()
         self.decision("Q7", AUTHORED)
         pending = self.state / "decisions.jsonl.pending"
         pending.write_text(json.dumps({"token": "0" * 32, "old_size": 0, "old": "", "new": ""}) + "\ndamaged")
-        self.assertIn("the decisions store can't be read", self.dedicate(rc=75).stderr)
-        self.assertEqual((self.owner(), self.row()["handoff"]["step"]), (AUTHORED, "begun"))
-        pending.unlink()
-        self.lanes("sync", env=self.as_route())
+        self.dedicate()
         self.assertEqual((self.owner(), self.row()["calls"]), (self.own(), ["Q7"]))
+
+    def test_a_store_that_cannot_be_read_holds_the_handoff(self):
+        script = """
+import errno, sys
+sys.path.insert(0, sys.argv[1])
+import fleet_mesh, fleet_pr_lanes
+def recover(*a, **kw):
+    raise OSError(errno.EMFILE, "too many open files")
+fleet_mesh.decision_store.recover = recover
+try:
+    with fleet_pr_lanes.receipts_after_decisions("example/project#1"):
+        print("moved")
+except fleet_pr_lanes.Held as e:
+    print("held:", e)
+"""
+        p = subprocess.run([sys.executable, "-c", script, str(ROOT / "lib")], env=self.env, text=True,
+                           capture_output=True, timeout=30)
+        self.assertIn("held: the decisions store can't be read", p.stdout, p.stderr)
 
     def test_watch_reads_the_calls_before_it_locks_the_registry(self):
         # A handoff locks the store and then the registry, so the other order could block both for good.
