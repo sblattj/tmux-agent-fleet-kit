@@ -581,17 +581,27 @@ class TestDecideLessons(Base):
         self.assertIn("Lesson:", self.type("learn"))
         self.assertEqual(self.route(), [])
 
-    def test_deeply_nested_ledger_row_never_stops_a_call(self):
+    def test_learn_right_after_an_answered_call_shows_a_card(self):
         self.add("Alpha")
+        self.add("Beta")
+        self.lessons_on()
+        screen = self.type("learn")
+        self.assertIn("Lesson:", screen)
+        self.type("10b", screen)
+        self.assertEqual(self.status(10), "answered")
+        self.assertIn("Lesson:", self.type("learn"))
+
+    def test_deeply_nested_row_stops_neither_lessons_nor_calls(self):
+        for name in ("Alpha", "Beta", "Gamma"):
+            self.add(name)
         self.lessons_on()
         for number, name in ((10, "ledger.jsonl"), (11, "cards.jsonl"), (12, "practice.jsonl")):
             path = self.learn / name
             before = path.read_bytes() if path.exists() else b""
-            path.write_bytes(before + b"[" * 100000 + b"\n")
-            self.type("learn")
+            path.write_bytes(before + b"[" * 100000 + b"]" * 100000 + b"\n")
+            self.assertIn("Lesson:", self.type("learn"), name)
             self.assert_calls_work(number)
-            path.write_bytes(before)
-        self.assertLessEqual(len(self.route()), 1)
+        self.assertEqual(self.route(), [])
 
     def test_busy_locks_give_up_and_keep_the_card(self):
         screen = self.quiz()

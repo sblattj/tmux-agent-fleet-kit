@@ -621,7 +621,8 @@ def ask_next(typed=False):
             if not state["on"]:
                 print("Lessons are off. Type lessons on.")
                 return 1
-            if not up(state):
+            # A lesson comes down at the next draw once a call was answered, so it doesn't count as up here.
+            if not up(state) or state["card"]["kind"] == "lesson" and count(state):
                 state["want"] = True
                 save(state)
     except Unreadable as exc:

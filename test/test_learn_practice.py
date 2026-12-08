@@ -1336,6 +1336,24 @@ print(fl.topic_of(fl.item("L1")))
             actual = (self.state / name).read_bytes()
             self.assertEqual(actual[:len(original)] if name == "practice.jsonl" else actual, original)
 
+    def test_deeply_nested_rows_are_skipped_and_kept(self):
+        self.add("tin trays", "packing")
+        card = self.next()
+        nested = b"[" * 100000 + b"]" * 100000 + b"\n"  # valid JSON, too deep for every supported Python
+        contents = {}
+        for name in ("cards.jsonl", "practice.jsonl", "seen.jsonl", "reviews.jsonl"):
+            path = self.state / name
+            contents[name] = nested + (path.read_bytes() if path.exists() else b"")
+            path.write_bytes(contents[name])
+            self.assertEqual(self.next(), card, name)
+        self.act(card, "seen")
+        history = self.practice("history")
+        for key in ("skippedCardRows", "skippedPracticeRows", "skippedSeenRows", "skippedReviewRows"):
+            self.assertEqual(history[key], 1, key)
+        self.assertEqual([row["cid"] for row in history["practice"]], [card["cid"]])
+        for name, original in contents.items():
+            self.assertTrue((self.state / name).read_bytes().startswith(original), name)
+
     def test_damaged_scope_and_overflow_date_are_skipped_and_ckey_can_stand_alone(self):
         for case in ("bad practice lid", "overflowing legacy date", "legacy missing cid"):
             with self.subTest(case=case):

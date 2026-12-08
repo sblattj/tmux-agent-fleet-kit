@@ -55,7 +55,7 @@ def _read_rows(name, valid_row):
                 if not line.strip():
                     continue
                 try:
-                    row = json.loads(line.decode("utf-8"))
+                    row = mesh.decode_json(line.decode("utf-8"))
                 except ValueError:
                     skipped += 1
                     continue
