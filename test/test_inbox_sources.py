@@ -951,6 +951,56 @@ fleet_inbox.main(["poll", "--json"])
         self.assertFalse(os.path.exists(path))
         self.assertFalse(os.path.exists(path + ".outage"))
 
+    def test_poll_reports_cleanup_hold_after_reporting_queue_outage(self):
+        self.refresh()
+        self.ok("accept", "texts", "t-a", "t-b")
+        self.msgs([msg("held-a", "t-a", category="update"), msg("held-b", "t-b", category="update")])
+        self.poll()
+        path = os.path.join(self.lists, "deferred-texts.json")
+        os.rename(path, path + ".saved")
+        os.mkdir(path)
+        first = self.poll("--json")
+        self.assertIn(path, json.loads(first.stdout)["error"])
+        self.ok("drop", "texts", "t-a")
+        self.msgs([msg("during-hold", "t-b"), msg("dropped-conversation", "t-a")])
+        held = self.poll("--json")
+        self.assertEqual(self.records(held), [])
+        notice = json.loads(held.stdout or "{}")
+        self.assertEqual(notice.get("source"), "texts")
+        self.assertIn("source on hold until preview cleanup finishes", notice.get("error", ""))
+        self.assertEqual(self.poll("--json").stdout, "")
+        os.rmdir(path)
+        os.rename(path + ".saved", path)
+        self.assertEqual(self.records(self.poll("--json")), [("texts", "during-hold", "task")])
+        self.assertEqual(self.records(self.poll("--json")), [])
+
+    def test_successful_drop_and_digest_cleanup_clear_prior_queue_outage(self):
+        for finish in ("sources drop", "what-changed"):
+            with self.subTest(finish=finish):
+                self.config(texts=False, plain=["mail"])
+                self.poll()
+                path = os.path.join(self.lists, "deferred-mail.json")
+                os.mkdir(path)
+                try:
+                    self.assertIn(path, self.poll("--json").stdout)
+                    if finish == "what-changed":
+                        self.ok("drop", "mail")
+                    os.rmdir(path)
+                    if finish == "sources drop":
+                        self.ok("drop", "mail")
+                    else:
+                        recovery = self.fleet("what-changed", "--json")
+                        self.assertEqual((recovery.returncode, recovery.stdout), (0, ""))
+                    self.ok("accept", "mail")
+                    os.mkdir(path)
+                    result = self.poll("--json")
+                    self.assertIn(path, result.stdout)
+                    self.assertNotIn(path, self.poll("--json").stdout)
+                finally:
+                    if os.path.isdir(path):
+                        os.rmdir(path)
+                    self.poll()
+
     def test_unreadable_queue_raises_requests_and_retries_deferred_items(self):
         self.config(texts=False, plain=["mail", "chat"])
         path = os.path.join(self.lists, "deferred-mail.json")
