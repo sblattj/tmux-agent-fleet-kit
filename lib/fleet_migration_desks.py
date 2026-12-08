@@ -243,6 +243,10 @@ def above():
     return found
 
 
+def claude_home(ctx):
+    return Path(ctx.env.get("FLEET_CLAUDE_HOME") or ctx.env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
 def pane_sessions(ctx, desk, home):
     """The session ids that Claude's own files name for the processes in DESK's pane."""
     top = (ctx.tmux("display-message", "-p", "-t", row(ctx, desk)["pane"], "#{pane_pid}") or "").strip()
@@ -255,6 +259,10 @@ def pane_sessions(ctx, desk, home):
     return found - {None}
 
 
+def has_transcript(ctx, session):
+    return any(claude_home(ctx).glob(f"projects/*/{glob.escape(session)}.jsonl"))
+
+
 def check_session(ctx, desk):
     """Refuse to stop a live DESK that could not come back on the session it runs now."""
     found = row(ctx, desk)
@@ -264,8 +272,8 @@ def check_session(ctx, desk):
         raise core.Refusal(f"{desk} has no session id in the roster, so it could not come back; {anew}")
     if (found.get("cli") or "claude") != "claude":
         return
-    home = Path(ctx.env.get("FLEET_CLAUDE_HOME") or ctx.env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    if not any(home.glob(f"projects/*/{glob.escape(session)}.jsonl")):
+    home = claude_home(ctx)
+    if not has_transcript(ctx, session):
         raise core.Refusal(f"{desk}'s transcript {session}.jsonl is gone, so it could not come back; {anew}")
     runs = pane_sessions(ctx, desk, home)
     if session not in runs:
@@ -286,6 +294,10 @@ def started_here(ctx, desk):
 def stays_down(ctx, desk):
     """The human turned DESK off or parked it, maybe since the update began. It stays that way."""
     return desk in off_entries(ctx)[0] or row(ctx, desk).get("status") in DOWN
+
+
+def queued(ctx, desk):
+    return ctx.roots.work / f"restart-queued-{desk}"
 
 
 class Restart(core.Unit):
@@ -316,23 +328,53 @@ class Restart(core.Unit):
         """`fleet desks restart` has checked the pane and the session. Later the human may turn the desk off."""
         return bool(self.record.get("back"))
 
+    def other_session(self):
+        """Why the desk is not on its own session, or None. Once its restart was finished, the human may have moved it to a new
+        one. A session whose transcript is gone can't come back, so then any session will do."""
+        desk, session = self.plan["desk"], self.plan["session"]
+        if self.record.get("back") and not queued(self.ctx, desk).exists():
+            session = self.record.get("undo_session")
+        found = row(self.ctx, desk)
+        if not session or (found.get("cli") or "claude") == "claude" and not has_transcript(self.ctx, session):
+            return None
+        runs = pane_sessions(self.ctx, desk, claude_home(self.ctx)) if is_live(self.ctx, desk) else set()
+        if found.get("session_id") == session and (not runs or session in runs):
+            return None
+        return (f"{desk} is on another session than its own, {session}; run fleet stop {desk}, put that session_id in its row "
+                f"in {self.ctx.roots.state / 'roster.json'}, then run the rollback again")
+
     def preflight_undo(self):
-        is_live(self.ctx, self.plan["desk"])
+        desk = self.plan["desk"]
+        down = stays_down(self.ctx, desk)  # first: it reads desks-off.json, and refuses when that can't be read
+        is_live(self.ctx, desk)
+        why = not down and self.other_session()
+        if why:
+            raise core.Refusal(why)
 
     def undo(self):
         """A live desk stays as it is. One that is down, maybe from a restart that was cut off, comes back."""
         desk = self.plan["desk"]
         wait_restart(self.ctx, desk)
         with lane(desk, "then run the rollback again"):
-            if self.undone():
+            if stays_down(self.ctx, desk):
                 return
+            why = self.other_session()
+            if why:
+                raise core.Refusal(why)
+            if is_live(self.ctx, desk):
+                return
+            self.remember(undo_session=self.record.get("undo_session") or row(self.ctx, desk).get("session_id"))
         code, why = restart(self.ctx, desk, "--wait")
-        if code and not self.undone():
-            raise core.Refusal(f"{desk} is down and did not come back: {why}; run fleet desks up --only {desk}, or fleet desks "
-                               f"off {desk} if it should stay down, then run the rollback again")
+        if code and is_live(self.ctx, desk):
+            raise core.Refusal(f"{desk} has a pane again, but its restart failed: {why}; look at the pane (fleet attach {desk}), "
+                               "then run the rollback again")
+        if code and not stays_down(self.ctx, desk):
+            raise core.Refusal(f"{desk} is down and did not come back: {why}; run fleet desks up --only {desk} --resume, or "
+                               f"fleet desks off {desk} if it should stay down, then run the rollback again")
 
     def undone(self):
-        return stays_down(self.ctx, self.plan["desk"]) or is_live(self.ctx, self.plan["desk"])
+        desk = self.plan["desk"]
+        return stays_down(self.ctx, desk) or (is_live(self.ctx, desk) and not self.other_session())
 
 
 def restart_now(ctx, desk):
@@ -349,11 +391,8 @@ def restart_now(ctx, desk):
 class RestartLast(core.Unit):
     """Restart the kept desks that are still in the pane they had when the update was planned. Stopping the pane the update
     runs in ends the update, so that restart is queued: a process outside the pane does it once the update has ended and the
-    desk is idle. The desk and ROUTE get its outcome as a message. The file queued() is there from then until a restart has
+    desk is idle. The desk and ROUTE get its outcome as a message. The file queued() names is there from then until a restart has
     brought the desk back, so that the next update sees one that failed or was killed."""
-
-    def queued(self, desk):
-        return self.ctx.roots.work / f"restart-queued-{desk}"
 
     def waiting(self):
         return [plan["desk"] for plan in self.plan["desks"] if not stays_down(self.ctx, plan["desk"]) and
@@ -361,13 +400,13 @@ class RestartLast(core.Unit):
 
     def lost(self, desk):
         """A queued restart has stopped DESK and not brought it back."""
-        return self.queued(desk).exists() and not is_live(self.ctx, desk)
+        return queued(self.ctx, desk).exists() and not is_live(self.ctx, desk)
 
     def unfinished(self):
         """Not with is_live(), which can take seconds. A desk in a new pane was brought back by hand."""
         for plan in self.plan["desks"]:
             desk = plan["desk"]
-            if not self.queued(desk).exists() or stays_down(self.ctx, desk) or restarting(self.ctx, desk):
+            if not queued(self.ctx, desk).exists() or stays_down(self.ctx, desk) or restarting(self.ctx, desk):
                 continue
             pane = row(self.ctx, desk).get("pane")
             if pane == plan["pane"] or pane not in (self.ctx.tmux("list-panes", "-a", "-F", "#{pane_id}") or "").split():
@@ -389,7 +428,7 @@ class RestartLast(core.Unit):
                 restart_now(self.ctx, desk)
         for desk in here:
             # fleet-update still has steps of its own after the migration
-            core.atomic_file(self.queued(desk), b"", 0o600)
+            core.atomic_file(queued(self.ctx, desk), b"", 0o600)
             pids = [os.getpid()] + [pid for pid, command in above() if "fleet-update" in command or "fleet_update" in command]
             code, why = restart(self.ctx, desk, "--timeout", "3600",
                                 env=["FLEET_RESTART_AFTER_PIDS=" + " ".join(map(str, pids))])
