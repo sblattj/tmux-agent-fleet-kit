@@ -182,11 +182,19 @@ def _read_lines(path, *, errors=None):
     return [ln for ln in text.split("\n") if ln.strip()]
 
 
+def decode_json(data):
+    """Decode persisted JSON, treating excessive nesting as malformed data."""
+    try:
+        return json.loads(data)
+    except RecursionError as exc:
+        raise ValueError("JSON is nested too deeply") from exc
+
+
 def _parse_lines(path):
     out = []
     for ln in _read_lines(path):
         try:
-            out.append(json.loads(ln))
+            out.append(decode_json(ln))
         except ValueError:
             continue
     return out
@@ -2981,7 +2989,7 @@ def _locked_rows(f):
     for ln in f.read().split("\n"):
         if ln.strip():
             try:
-                rows.append(json.loads(ln))
+                rows.append(decode_json(ln))
             except ValueError:
                 pass
     return rows
@@ -3214,9 +3222,10 @@ def _open_fields(args, rec):
     send_approval = args.get("sendApproval")
     if send_approval is not None and not isinstance(send_approval, bool):
         raise ValueError("`sendApproval` must be true or false")
+    choices = [option["text"] for option in rec["options"] if not declines_send(option["text"])]
     if (send_approval or send_request(rec.get("question")) or
-            any(send_request(option["text"]) for option in rec["options"]) or
-            str(rec["source"]).casefold() == "outbox"):
+            choices and all(send_request(choice) for choice in choices) or
+            any(str(rec.get(key) or "").casefold() == "outbox" for key in ("from", "source"))):
         rec["sendApproval"] = True
     return rec
 
@@ -3678,8 +3687,8 @@ def _picked_option(row, answer):
 
 
 def decision_version(row):
-    """Bind the proposition and pin, independent of recipient joins."""
-    content = {key: value for key, value in row.items() if key != "askers"}
+    """Bind the proposition and pin, independent of recipient joins and pending notices."""
+    content = {key: value for key, value in row.items() if key not in ("askers", "pendingNotices")}
     return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:32]
 
 
@@ -3711,28 +3720,35 @@ def check_answer_version(row, rev=None, version=None, *, irreversible=False):
                                    (row["id"], required))
 
 
+# Match communication requests, not mentions of communication in questions about code or PRs.
+_CHAT = r"(?:(?:the\s+)?(?:[\w-]+\s+){0,2}(?:chat|channel|slack|teams|discord)\b|#[\w-]+)"
+_PERSON = r"(?:(?-i:[A-Z][a-z]+)(?:\s+(?-i:[A-Z][a-z]+))?\b(?![/#-])|@[\w.-]+|[\w.+-]+@[\w.-]+\.[a-z]+)"
+_MESSAGE = r"(?:(?:the|this|a|our|your|staged)\s+){0,3}(?:message|draft|note|e-?mail|reply|update)\b"
 _SEND = re.compile(
-    r"\b(?:send(?:ing)?|e-mail|email|reply(?:ing)?|respond(?:ing)?|"
-    r"post(?:ing)?\s+(?:it\s+|(?:the|this|a)\s+\w+\s+)?(?:to|in|on)\s+"
-    r"(?:(?:the\s+)?(?:chat|slack|teams|discord|channel|thread)\b|#[\w-]+)|"
-    r"deliver\s+(?:the\s+|a\s+)?draft)\b",
+    r"\b(?:send(?:ing)?|deliver(?:ing)?)\s+" + _MESSAGE +
+    r"|\b(?:send(?:ing)?|post(?:ing)?)\s+(?:(?:it|" + _MESSAGE + r")\s+)?(?:to|in|on)\s+" + _CHAT +
+    r"|\b(?:send(?:ing)?|post(?:ing)?)\s+(?:it|this|" + _MESSAGE + r")\s+to\s+" + _PERSON +
+    r"|\b(?:reply(?:ing)?|respond(?:ing)?)\s+to\s+(?:" + _PERSON + "|" + _CHAT + ")" +
+    r"|\b(?:message|e-?mail)(?:\s+to)?\s+" + _PERSON,
     re.I)
 _NO_SEND = re.compile(
     r"\b(?:do not|don['’]t|never|cannot|can['’]t|decline(?: to)?|refuse(?: to)?|"
-    r"avoid|hold off(?: on)?)\s+(?:send(?:ing)?|e-?mail(?:ing)?|reply(?:ing)?|post(?:ing)?|respond(?:ing)?)\b",
+    r"avoid|hold off(?: on)?)\s+(?P<verb>send(?:ing)?|message|e-?mail(?:ing)?|reply(?:ing)?|post(?:ing)?|respond(?:ing)?)\b",
     re.I)
-_PR_REVIEW = re.compile(
-    r"\bsend\s+(?:(?:the|this|a)\s+)?(?:PR(?:\s*#?[0-9]+)?|pull request(?:\s*#?[0-9]+)?)"
-    r"\s+(?:out\s+)?for\s+(?:a\s+)?review\b", re.I)
 _DECLINE = re.compile(r"^\s*(?:no\b|decline\b|refuse\b|hold\b|skip\b|cancel\b)", re.I)
 
 
-_SEND_FEATURE = re.compile(r"\b(?:the|a|this)\s+send\s+(?:feature|path|guard|button|command)\b", re.I)
-
-
 def send_request(text):
-    text = _SEND_FEATURE.sub("", text or "")
-    return bool(_SEND.search(_PR_REVIEW.sub("", _NO_SEND.sub("", text))))
+    text = text if isinstance(text, str) else ""
+    negated = {match.start("verb") for match in _NO_SEND.finditer(text)}
+    if any(match.start() not in negated for match in _SEND.finditer(text)):
+        return True
+    return bool(re.search(r"\bdraft\b", text, re.I) and
+                any(match.start() not in negated for match in re.finditer(r"\bsend it\b", text, re.I)))
+
+
+def declines_send(text):
+    return bool((_DECLINE.match(text) or _NO_SEND.search(text)) and not send_request(text))
 
 
 def check_send_answer(row, answer, kind, chosen=None):
@@ -3741,12 +3757,13 @@ def check_send_answer(row, answer, kind, chosen=None):
     option = _picked_option(row, answer)
     if chosen is None:
         chosen = option["text"] if option else answer
-    if (_DECLINE.match(chosen) or _NO_SEND.search(chosen)) and not send_request(chosen):
+    if declines_send(chosen):
         return
     if (row.get("sendApproval") or any(str(row.get(key) or "").casefold() == "outbox"
                                        for key in ("from", "source")) or
             send_request(row.get("question")) or send_request(chosen)):
-        raise Refused("%s requires the explicit send path. In OUTBOX, type send for that draft." %
+        raise Refused("%s requires the explicit send path. In OUTBOX, type send for that draft. "
+                      "If there is no staged draft, ask the lane to stage it first." %
                       (row.get("id") or "This call"))
 
 
@@ -3918,6 +3935,30 @@ def _ago_iso(at):
     return "%s ago" % _stale().short_dur((_stale().utcnow() - t).total_seconds())
 
 
+_ANSWER_FIELDS = ("shownVersion", "subjectCheck", "answerDelivery", "via", "answerFrontend", "answerKind", "answeredRev")
+
+
+def clear_decision_answer_fields(row):
+    for field in _ANSWER_FIELDS:
+        row.pop(field, None)
+
+
+def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=None):
+    """Start a new answer generation on a row held under the store lock."""
+    clear_decision_answer_fields(row)
+    row.update(status=status, answer=answer, answeredAt=stamp or now())
+    row.update(fields or {})
+
+
+def reopen_decision(row, stamp=None):
+    """Reopen a locked row, retaining the answer history and clearing active proof."""
+    if row.get("answer") is not None or row.get("answeredAt") is not None:
+        row.setdefault("earlierAnswers", []).append(
+            {"answer": row.get("answer"), "answeredAt": row.get("answeredAt"), "reopenedAt": stamp or now()})
+    clear_decision_answer_fields(row)
+    row.update(status="open", answer=None, answeredAt=None)
+
+
 def mark_decision(did, answer, extra=None, only_open=False, status="answered",
                   *, checked=None, answer_delivery=None, askers=None, desk_relay=False, relayed_to=()):
     """Mark decision `did` (alias-aware) answered in decisions.jsonl under its file lock. Returns the updated record.
@@ -3930,9 +3971,7 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered",
             raise closed_error(target)
         if checked is not None:
             check_answer_version(target, version=decision_version(checked))
-        target.update({"status": status, "answer": answer, "answeredAt": now()})
-        if extra:
-            target.update(extra)
+        set_decision_answer(target, answer, extra, status=status)
         if answer_delivery is not None:
             queue_decision_delivery(target, *answer_delivery, askers=askers,
                                     desk_relay=desk_relay, relayed_to=relayed_to)
@@ -4100,11 +4139,13 @@ def retry_decision_delivery(did, *, retry_wakes=False):
         results = {}
         for lane, saved in receipt["lanes"].items():
             result = saved["result"]
-            if not saved["inbox"] or retry_wakes and not saved["wake"]:
+            if not saved.get("handoff") and (not saved["inbox"] or retry_wakes and not saved["wake"]):
                 message_id = "decision-answer-" + receipt["key"]
+                handoff = False
                 try:
                     result = deliver(receipt["from"], lane, receipt["text"], message_id=message_id, wake_duplicate=True)
-                    inbox = True
+                    handoff = "@" in lane and result.startswith("relayed ") and result.endswith(", ack pending")
+                    inbox = "@" not in lane
                     wake = result.startswith(("delivered", "reopened")) and "FAILED" not in result
                 except Exception as exc:
                     inbox = saved["inbox"]
@@ -4114,6 +4155,8 @@ def retry_decision_delivery(did, *, retry_wakes=False):
                     delivery = target.get("answerDelivery") or {}
                     if delivery.get("key") == receipt["key"] and target.get("status") == "answered":
                         delivery["lanes"][lane] = {"inbox": inbox, "wake": wake, "result": result}
+                        if handoff:
+                            delivery["lanes"][lane]["handoff"] = True
                 update_decision(did, save_lane)
             results[lane] = result
         if retry_wakes:

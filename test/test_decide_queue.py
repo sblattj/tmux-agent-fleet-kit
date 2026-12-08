@@ -187,9 +187,9 @@ class TestDecideQueue(Base):
         config.write_text('{"quietQueue": true}')
         self.assertEqual(self.ids(self.queue()), ["Q10"])
 
-    def mcp(self, name, **arguments):
+    def mcp(self, name, caller=None, **arguments):
         env = scrubbed_env(self.env)
-        env["FLEET_NAME"] = "lane-a"
+        env.update({"FLEET_NAME": "lane-a"} if caller is None else caller)
         req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
         init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
         p = subprocess.run([sys.executable, str(Path(ROOT, "lib/fleet_mesh.py")), "serve"], env=env,
@@ -253,8 +253,15 @@ class TestDecideQueue(Base):
         self.opened("Q10")
         self.opened("Q11", **{"from": "lane-b"})
         self.store_rows()
-        for fields in ({"options": [{"text": "one", "downside": 5}]}, {"ttl": "9999999d"}):
-            self.assertFalse(self.mcp("decision_open", question="Example", **fields).get("isError"))
+        self.assertFalse(self.mcp("decision_open", question="Example",
+                                  options=[{"text": "one", "downside": 5}]).get("isError"))
+        self.assertFalse(self.mcp("decision_open", question="Example 2").get("isError"))
+        lines = self.store.read_text().splitlines()
+        ttl_row = json.loads(lines[-1])
+        self.assertEqual(ttl_row["id"], "Q13")
+        ttl_row["ttl"] = "9999999d"
+        lines[-1] = json.dumps(ttl_row)
+        self.store.write_text("\n".join(lines) + "\n")
         template = self.rows_to_write[0]
         for bad in (False, {"id": 5}, {"id": ["Q14"]}, {"id": "Q15", "aliases": 5},
                     {"id": "Q16", "from": []}, {"id": "Q17", "options": 5}, {"id": "Q18", "table": "bad"}):
@@ -264,6 +271,7 @@ class TestDecideQueue(Base):
             store.write("{broken\n")
         self.roster["lane-b"] = 7
         self.write_roster()
+        stored = self.store.read_bytes()
         out = self.queue()
         self.assertEqual(self.ids(out), ["Q10", "Q11"])
         self.assertIn("Ignored malformed fields in decision row Q12", out)
@@ -271,7 +279,10 @@ class TestDecideQueue(Base):
         full = json.loads(self.fleet("ll", "--json").stdout)
         self.assertEqual([call["id"] for call in full["calls"]],
                          ["Q10", "Q11", "Q15", "Q16", "Q17", "Q18", "Q12", "Q13"])
-        self.assertEqual(len(full["warnings"]), 10)
+        legacy = next(call for call in full["calls"] if call["id"] == "Q13")
+        self.assertEqual(legacy["ttl"], "366d")
+        self.assertEqual(self.store.read_bytes(), stored)
+        self.assertEqual(len(full["warnings"]), 9)
         self.assertIn("Skipped malformed decision row line 12", full["warnings"])
 
     def test_unambiguous_long_options_and_wide_control_text_fit(self):
@@ -460,7 +471,7 @@ class TestDecideQueue(Base):
         self.assertIn("RecursionError", probe.stderr)
 
     def test_over_nested_config_warns_and_keeps_calls(self):
-        self.opened("Q10")
+        self.opened("Q10", ttl=None)
         self.store_rows()
         nested = '{"nested":' + "[" * 2500 + "0" + "]" * 2500 + "}"
         self.require_depth_limit(nested)
@@ -473,6 +484,34 @@ class TestDecideQueue(Base):
         self.assertIn("Could not read", refused.stderr + refused.stdout)
         answer = self.operator_input("Q10a", self.receipt())
         self.assertEqual(answer.returncode, 0, answer.stderr + answer.stdout)
+        self.assertEqual(len(self.answers_in("lane-a")), 1)
+
+    def test_nested_persisted_rows_do_not_block_a_pick_or_its_log(self):
+        nested = '{"nested":' + "[" * 2500 + "0" + "]" * 2500 + "}\n"
+        self.require_depth_limit(nested)
+        self.opened("Q10", ttl=None)
+        self.store_rows()
+        with self.store.open("a") as stream:
+            stream.write(nested)
+        for name in ("watch/stale.jsonl", "decisions-log.jsonl", "decisions-ui-state.json"):
+            path = Path(self.state, name)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(nested)
+        self.assertIn("Q10", self.fleet("queue", "--receipt").stdout)
+        picked = self.fleet("pick", "Q10", "b")
+        self.assertEqual(picked.returncode, 0, picked.stdout + picked.stderr)
+        self.assertEqual(len(self.answers_in("lane-a")), 1)
+        log = decisions.latest_log()["Q10"]
+        self.assertEqual(log["deliveryId"], self.rows()["Q10"]["answerDelivery"]["key"])
+
+    def test_invalid_stored_ttl_uses_default_when_answering(self):
+        self.opened("Q10", ttl="99999999999d")
+        self.store_rows()
+        listed = self.fleet("ll")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("Q10: malformed stored TTL", listed.stdout + listed.stderr)
+        picked = self.fleet("pick", "Q10", "b")
+        self.assertEqual(picked.returncode, 0, picked.stderr)
         self.assertEqual(len(self.answers_in("lane-a")), 1)
 
     def test_over_nested_goals_warn_and_keep_calls(self):
@@ -1165,11 +1204,117 @@ class TestDecideQueue(Base):
         self.assertEqual(self.log_lines(), [])
         self.assertEqual(self.answers_in("lane-a"), [])
 
+    def test_doctor_reopen_clears_proof_before_a_pick_without_version(self):
+        self.opened("Q10", options=["Yes", "No"])
+        self.store_rows()
+        self.run_ok([GOAL, "new", self.goal, "--goal", "Run the decisions desk"])
+        self.run_ok([FLEET, "decisions", "desk", "add", "Q10", "lane-a", "Choose for Q10", "lane-a"])
+        open_goal = Path(self.goal).read_bytes()
+        version = json.loads(self.fleet("ll", "--json").stdout)["calls"][0]["pickVersion"]
+        picked = self.fleet("pick", "Q10", "--version", version, "b")
+        self.assertEqual(picked.returncode, 0, picked.stderr + picked.stdout)
+        old = self.rows()["Q10"]
+        self.assertEqual(old["shownVersion"], version)
+        self.assertEqual(self.log_lines()[-1]["shownVersion"], version)
+        # Reproduce a desk mirror that missed the store's answered transition.
+        Path(self.goal).write_bytes(open_goal)
+        repaired = self.fleet("doctor", "--apply")
+        self.assertEqual(repaired.returncode, 0, repaired.stderr + repaired.stdout)
+        self.assertIn("stale Q10 reopened", repaired.stdout)
+        reopened = self.rows()["Q10"]
+        self.assertEqual(reopened["earlierAnswers"][0]["answer"], "b: No")
+        self.assertEqual(reopened["earlierAnswers"][0]["answeredAt"], old["answeredAt"])
+        fields = ("shownVersion", "subjectCheck", "answerDelivery", "via", "answerFrontend", "answerKind", "answeredRev")
+        yes = self.fleet("pick", "Q10", "a")
+        self.assertEqual(yes.returncode, 0, yes.stderr + yes.stdout)
+        self.assertEqual(self.rows()["Q10"]["answer"], "a: Yes")
+        self.assertEqual(self.log_lines()[-1]["verbatim"], "a: Yes")
+        self.assertNotIn("shownVersion", self.rows()["Q10"])
+        self.assertNotIn("shownVersion", self.log_lines()[-1])
+        self.assertTrue(set(fields).isdisjoint(reopened))
+
+    def test_pick_without_version_does_not_inherit_old_open_row_proof(self):
+        self.opened("Q10", options=["Yes", "No"], shownVersion="4" * 32, subjectCheck="old check")
+        self.store_rows()
+        picked = self.fleet("pick", "Q10", "a")
+        self.assertEqual(picked.returncode, 0, picked.stderr + picked.stdout)
+        for record in (self.rows()["Q10"], self.log_lines()[-1]):
+            self.assertNotIn("shownVersion", record)
+            self.assertNotIn("subjectCheck", record)
+
+    def test_pending_notice_removal_does_not_invalidate_a_shown_answer(self):
+        for route in ("pick", "queue"):
+            with self.subTest(route=route):
+                self.rows_to_write = []
+                row = self.opened("Q10", pendingNotices=[{"text": "fixture notice"}])
+                self.store_rows()
+                version = json.loads(self.fleet("ll", "--json").stdout)["calls"][0]["pickVersion"]
+                shown = self.receipt()
+                row.pop("pendingNotices")
+                self.store_rows()
+                if route == "pick":
+                    result = self.fleet("pick", "Q10", "--version", version, "b")
+                else:
+                    result = self.operator_input("Q10b", shown)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(self.rows()["Q10"]["shownVersion"], version)
+
+    def test_review_clipped_card_background_gives_a_working_pick(self):
+        question = "Which plan? " + "Read all the details before deciding. " * 20
+        self.opened("Q10", question=question, options=["First option", "Second option"])
+        self.store_rows()
+        size = {"LINES": "9", "COLUMNS": "60"}
+        shown = self.receipt(env=size)
+        refused = self.operator_input("Q10b", shown, env=size)
+        self.assertIn("versioned pick command shown there", refused.stderr)
+        self.assertEqual(self.log_lines(), [])
+        full = self.operator_input("Q10", shown, env=size)
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertIn("b: Second option", full.stdout)
+        command = re.search(r"fleet decisions pick Q10 --version ([0-9a-f]{32}) LETTER", full.stdout)
+        self.assertIsNotNone(command, full.stdout)
+        picked = self.fleet("pick", "Q10", "--version", command[1], "b")
+        self.assertEqual(picked.returncode, 0, picked.stderr)
+        self.assertEqual(self.answers_in("lane-a"), ["[answer Q10] b: Second option"])
+
+    def test_review_ordinary_reply_api_and_email_calls_can_be_answered(self):
+        row = self.opened("Q10", options=["Approve", "Decline"])
+        mesh_script = str(Path(ROOT, "lib/fleet_mesh.py"))
+        for question in ("Post this reply on example/widget#12?",
+                         "Should the API respond with 404 or 410?",
+                         "Should the email validator accept plus signs?",
+                         "Retry sending webhooks?",
+                         "Reply to Acme/widget#12?"):
+            for route in ("queue", "letter", "text", "mark", "mcp"):
+                with self.subTest(question=question, route=route):
+                    row["question"] = question
+                    self.store_rows()
+                    version = decisions.mesh.decision_version(row)
+                    if route == "mcp":
+                        result = self.mcp("decision_answer", caller={}, id="Q10", answer="a", version=version)
+                        self.assertFalse(result.get("isError"), result)
+                    else:
+                        if route == "queue":
+                            result = self.operator_input("Q10a", self.receipt())
+                        elif route == "letter":
+                            result = self.fleet("pick", "Q10", "--version", version, "a")
+                        elif route == "text":
+                            result = self.fleet("pick", "Q10", "--version", version, "--text", "Approve")
+                        else:
+                            result = self.sh([sys.executable, mesh_script, "decision", "mark", "Q10", "a",
+                                              "--version", version])
+                        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    self.assertEqual(self.rows()["Q10"]["status"], "answered")
+
     def test_review_send_question_and_option_are_guarded(self):
         row = self.opened("Q12", question="Post the draft to #chat?", options=["Yes", "Decline"])
         self.store_rows()
         for question, choice in (
             ("Draft ready for Dana. Send it?", "Approve"),
+            ("Post the staged draft to the team chat?", "Approve"),
+            ("Ready: message to Dana", "Deliver it"),
+            ("Okay to message Dana?", "OK"),
+            ("Send this to Dana?", "Approve"),
             ("Reply to Dana with the draft?", "Approve"),
             ("Ready to post the update to #channel?", "Approve"),
             ("Proceed with the plan?", "Approve and send the message"),
@@ -1204,6 +1349,35 @@ class TestDecideQueue(Base):
                 denied = self.operator_input(cid + "a", self.receipt())
                 self.assertIn("In OUTBOX, type send", denied.stderr)
                 self.assertEqual(self.log_lines(), [])
+
+    def test_watch_delayed_events_use_source_time_through_pick(self):
+        stale = decisions.stale
+        ref = "example/widget#1"
+        row = self.opened("Q10", claims=[{"id": "c1", "text": "Relevant change", "refs": [ref]}])
+        row["refreshedAt"] = stale.iso(self.at + datetime.timedelta(minutes=5))
+        ledger = Path(self.state, "watch", "stale.jsonl")
+        old = {"eid": "old", "ref": ref, "type": "pr-updated",
+               "at": stale.iso(self.at + datetime.timedelta(minutes=1))}
+        current = dict(old, eid="current", at=stale.iso(self.at + datetime.timedelta(minutes=6)))
+        before_open = dict(old, eid="preopen", at=stale.iso(self.at - datetime.timedelta(minutes=1)))
+        self.assertEqual(stale.match([row], [before_open]), [])
+        unknown = dict(old, eid="unknown", at="invalid")
+        untimed = dict(old, eid="untimed", at=None)
+        for events, answerable in (([old], True), ([current, old], False), ([old, current], False),
+                                   ([unknown], False), ([untimed], False)):
+            with self.subTest(events=events):
+                self.store_rows()
+                ledger.unlink(missing_ok=True)
+                for event in events:
+                    hits = stale.match([row], [event])
+                    self.assertEqual(len(stale.new_stale(str(ledger), hits, stale.utcnow())), 1)
+                with ledger.open("a") as stream:
+                    stream.write(json.dumps({"id": "Q10", "claim": [], "ref": ref, "at": stale.iso(stale.utcnow())}) + "\n")
+                self.assertEqual(stale.read_jsonl(ledger)[0].get("eventAt"), events[0]["at"])
+                self.assertEqual("Q10" in self.ids(self.queue()), answerable)
+                picked = self.fleet("pick", "Q10", "b")
+                self.assertEqual(picked.returncode == 0, answerable, picked.stderr + picked.stdout)
+                self.assertEqual(self.rows()["Q10"]["status"], "answered" if answerable else "open")
 
     def test_review_delivery_failure_does_not_lose_another_answer(self):
         self.opened("Q10")

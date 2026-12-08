@@ -163,7 +163,8 @@ def match(calls, events):
                     continue
                 key = (call["id"], k, ref)
                 prev = hits.get(key)
-                if prev and (prev["at"] or "") > (_get(ev, "at") or ""):
+                previous_time = parse_iso(prev["at"]) if prev else None
+                if previous_time and (not at or previous_time > at):
                     continue
                 hits[key] = {"id": call["id"], "from": call.get("from"), "claim": k, "ref": ref, "eid": eid,
                              "type": _get(ev, "type") or "changed", "at": _get(ev, "at"), "url": _get(ev, "url") or ""}
@@ -246,6 +247,7 @@ def recheck_text(call, note=None):
 # Everything is computed when read, so calls opened before #140 go stale too.
 
 DEFAULT_TTL = {"external": "2h", "local": "24h"}
+_MAX_TTL = datetime.timedelta(days=366)
 # words that make an option an outside post or change; SAFE wins (hold, skip, do not post ...)
 _POST = re.compile(r"\b(approve[sd]?|needs[ -]work|request(ing)?[ -]changes|repl(y|ies)|resolve[sd]?|merge[sd]?|"
                    r"post(s|ed)?|send|publish(es|ed)?|comment|push(es|ed)?|close[sd]?|delete[sd]?|tag|release|"
@@ -262,10 +264,14 @@ _COMPARED = (("headSha", "head"), ("state", "state"), ("reviewDecision", "review
 def parse_duration(value):
     """'30m', '4h', '2d' -> timedelta (None for anything else)."""
     m = _DUR.match(value) if isinstance(value, str) else None
-    if not m or int(m.group(1)) <= 0:
+    if not m:
         return None
-    n, unit = int(m.group(1)), m.group(2).lower()
-    return {"m": datetime.timedelta(minutes=n), "h": datetime.timedelta(hours=n), "d": datetime.timedelta(days=n)}[unit]
+    unit = {"m": "minutes", "h": "hours", "d": "days"}[m.group(2).lower()]
+    try:
+        count = int(m.group(1))
+        return datetime.timedelta(**{unit: count}) if count > 0 else None
+    except (ValueError, OverflowError):
+        return None
 
 
 def short_dur(sec):
@@ -284,12 +290,14 @@ def _ttl_config():
     out = dict(DEFAULT_TTL)
     try:
         with open(os.path.join(_mesh().state_dir(), "decisions-ui.json")) as f:
-            user = (json.load(f) or {}).get("callTtl")
-    except (OSError, ValueError, AttributeError):
+            config = _mesh().decode_json(f.read())
+            user = config.get("callTtl") if isinstance(config, dict) else None
+    except (OSError, ValueError):
         user = None
     if isinstance(user, dict):
         for k in out:
-            if parse_duration(user.get(k)):
+            duration = parse_duration(user.get(k))
+            if duration and duration <= _MAX_TTL:
                 out[k] = user[k]
     return out
 
@@ -326,11 +334,13 @@ def call_kind(call):
 
 
 def ttl_of(call):
-    """(seconds, text, source): the call's own `ttl`, else the default for its kind."""
+    """(seconds, text, source): the call's own TTL (capped at 366 days), else its kind default."""
     own = call.get("ttl") if isinstance(call, dict) else None
-    d = parse_duration(own)
-    if d:
-        return int(d.total_seconds()), own, "asker"
+    duration = parse_duration(own)
+    if duration:
+        if duration > _MAX_TTL:
+            return int(_MAX_TTL.total_seconds()), "%dd" % _MAX_TTL.days, "asker (capped)"
+        return int(duration.total_seconds()), own, "asker"
     kind = call_kind(call)
     txt = _ttl_config()[kind]
     return int(parse_duration(txt).total_seconds()), txt, "default %s" % kind
@@ -338,14 +348,15 @@ def ttl_of(call):
 
 def due_at(call):
     """When the call goes stale: its recheckAfter when set, else (refreshedAt or at) + ttl. None without a time."""
-    t = parse_iso(call.get("recheckAfter")) if isinstance(call, dict) else None
+    if not isinstance(call, dict):
+        return None
+    t = parse_iso(call.get("recheckAfter"))
     if t:
         return t
-    base = parse_iso(call.get("refreshedAt")) or parse_iso(call.get("at")) if isinstance(call, dict) else None
+    base = parse_iso(call.get("refreshedAt")) or parse_iso(call.get("at"))
     if not base:
         return None
     return base + datetime.timedelta(seconds=ttl_of(call)[0])
-
 
 def due_iso(call):
     t = due_at(call)
@@ -546,7 +557,7 @@ def read_jsonl(path):
                 if not ln:
                     continue
                 try:
-                    rec = json.loads(ln)
+                    rec = _mesh().decode_json(ln)
                 except ValueError:
                     continue
                 if isinstance(rec, dict):
@@ -585,7 +596,7 @@ def new_stale(ledger_path, hits, now=None):
             continue
         seen.add(k)
         fresh.append(h)
-        recs.append({"at": at, "id": h["id"], "from": h.get("from"), "claim": h["claim"], "ref": h["ref"],
+        recs.append({"at": at, "eventAt": h.get("at"), "id": h["id"], "from": h.get("from"), "claim": h["claim"], "ref": h["ref"],
                      "eid": h["eid"], "type": h["type"], "url": h.get("url") or "", "line": stale_line(h)})
     append_jsonl(ledger_path, recs)
     return fresh
@@ -630,18 +641,25 @@ def new_recheck(ledger_path, calls, now=None, notes=None):
 
 
 def stale_by_call(ledger_path, open_ids=None):
-    """{id: [{claim, ref, type, at, eid, url}]} from the WATCH ledger, latest per (claim, ref)."""
+    """Return the newest source event per call, claim and ref from the WATCH ledger."""
     out = {}
-    for r in read_jsonl(ledger_path):
-        cid = r.get("id")
-        if not cid or (open_ids is not None and cid not in open_ids):
+    for row in read_jsonl(ledger_path):
+        cid = row.get("id")
+        if not isinstance(cid, str) or not cid or (open_ids is not None and cid not in open_ids):
             continue
-        rows = out.setdefault(cid, [])
-        rows[:] = [x for x in rows if (x["claim"], x["ref"]) != (r.get("claim"), r.get("ref"))]
-        rows.append({k: r.get(k) for k in ("claim", "ref", "type", "at", "eid", "url")})
-    for rows in out.values():
-        rows.sort(key=lambda x: (str(x["claim"] or ""), x["ref"] or ""))
-    return out
+        key = (row.get("claim"), row.get("ref"))
+        if any(part is not None and not isinstance(part, str) for part in key):
+            continue
+        hits = out.setdefault(cid, {})
+        event = parse_iso(row.get("eventAt")) or parse_iso(row.get("at"))
+        if key in hits:
+            previous, _ = hits[key]
+            if previous and (not event or event < previous):
+                continue
+        fields = ("claim", "ref", "type", "at", "eid", "url", "eventAt")
+        hits[key] = (event, {field: row.get(field) for field in fields if field in row or field != "eventAt"})
+    return {cid: sorted((row for _, row in hits.values()), key=lambda row: (str(row["claim"] or ""), row["ref"] or ""))
+            for cid, hits in out.items()}
 
 
 def candidates(ledger_path, open_ids):

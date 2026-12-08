@@ -71,13 +71,13 @@ def clean_fields(record, warning, warnings, *, texts=(), lists=(), objects=()):
 def read_display_object(path, warnings, warning):
     try:
         with open(path, encoding="utf-8") as source:
-            data = json.load(source)
+            data = mesh.decode_json(source.read())
         if not isinstance(data, dict):
             raise ValueError("expected an object")
         return data
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError):
         warnings.add(warning)
         return {}
 
@@ -136,7 +136,7 @@ def display_rows(warnings, rows=None):
                 if not raw.strip():
                     continue
                 line = raw.decode("utf-8", errors="surrogateescape")
-                row = json.loads(line)
+                row = mesh.decode_json(line)
                 if SURROGATES.search(line):
                     warnings.add("Invalid UTF-8 in decision row %s (%s)" % (
                         row.get("id") if isinstance(row, dict) else "unknown", label))
@@ -173,10 +173,9 @@ def display_rows(warnings, rows=None):
             warnings.add(warning)
         for option in mesh.option_list(row):
             clean_fields(option, warning, warnings, texts=("letter", "text", "downside"))
+        if row.get("ttl") is not None and stale.parse_duration(row["ttl"]) is None:
+            warnings.add("%s: malformed stored TTL, using the default TTL" % row["id"])
         try:
-            duration = stale.parse_duration(row.get("ttl"))
-            if duration:
-                (stale.parse_iso(row.get("refreshedAt") or row.get("at")) or stale.utcnow()) + duration
             stale.due_at(row)
         except (ValueError, OverflowError):
             row.pop("ttl", None)

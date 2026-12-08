@@ -101,10 +101,10 @@ def load_config():
            "refreshSources": [{"kind": "jsonl", "path": "$FLEET_STATE/decisions-log.jsonl", "label": "decisions log"}]}
     try:
         with open(state_path("decisions-ui.json")) as f:
-            user = json.load(f)
+            user = mesh.decode_json(f.read())
         if isinstance(user, dict):
             cfg.update(user)
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError):
         pass
     return cfg
 
@@ -117,8 +117,8 @@ def expand(p):
 def _read_json(path, default):
     try:
         with open(path) as f:
-            return json.load(f)
-    except (FileNotFoundError, ValueError):
+            return mesh.decode_json(f.read())
+    except (OSError, ValueError):
         return default
 
 
@@ -386,7 +386,7 @@ def classify(result):
     r = result or ""
     if "FAILED" in r:
         return "failed"
-    if r.startswith("queued"):
+    if r.startswith("queued") or r.startswith("relayed ") and r.endswith(", ack pending"):
         return "queued"
     if r.startswith("reopened"):
         return "reopened"
