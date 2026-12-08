@@ -138,6 +138,8 @@ MASK_CASES = [
     ('password: "option2 where we discuss the change"', None, None),
     ("password: fake2&https://example.invalid", None, None),
     ("https://example.invalid/ghp_abcd1234EFGH", None, None),
+    ("See example.invalid/?token=ghp_fixtureabc123.", None, None),
+    ("See example.invalid/path->ghp_fixtureabc123.", None, None),
     ("Your code is: 482913", "482913", "code"),
     ("The password is: hunter2", "hunter2", "password"),
     ("482913 is your Acme verification code", "482913", "code"),
@@ -209,7 +211,7 @@ class MaskTests(unittest.TestCase):
                   "AKIA" + "A" * 16, "eyJhbGciOiJIUzI1NiJ9.e30.Signature123__", "eyJabc.letters.________")
         wrappers = (("", ""), ("(", ")"), ("**", "**"), ("_", "_"), ("__", "__"), ("~", "~"),
                     ("|", "|"), ('"', '".'), ("[x](", ")."), ("link=", ""), ("a->", "!"),
-                    ("[x](**", "**)."), ("token=", ""), ("[x](_", "_),"))
+                    ("[docs.example](", ")."), ("docs.example->", "."), ("[x](**", "**)."), ("token=", ""), ("[x](_", "_),"))
         for prefix in ("See ", "token: "):
             for left, right in wrappers:
                 for token in tokens:

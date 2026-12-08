@@ -1025,19 +1025,15 @@ def token_with_edges_removed(part):
     return leading, token
 
 
-def looks_like_link(run):
+def looks_like_link(part):
     # Normalize punctuation and wrapping in one pass so their order does
-    # not matter. Only explicit joins can introduce a new link target.
-    for part in (run, *LINK_JOIN.split(run)):
-        unwrapped = part.lstrip(RUN_EDGES)
-        if unwrapped[:5].lower() == "link=":
-            part = unwrapped[5:]
-        core = part.strip(RUN_EDGES)
-        if core.lower().startswith(("www.", "//")):
-            return True
-        if WEB_HOST.fullmatch(core) and not TOKENS.fullmatch(token_with_edges_removed(part)[1]):
-            return True
-    return False
+    # not matter.
+    unwrapped = part.lstrip(RUN_EDGES)
+    if unwrapped[:5].lower() == "link=":
+        part = unwrapped[5:]
+    core = part.strip(RUN_EDGES)
+    return (core.lower().startswith(("www.", "//"))
+            or (WEB_HOST.fullmatch(core) and not TOKENS.fullmatch(token_with_edges_removed(part)[1])))
 
 
 def known_token_spans(run):
@@ -1089,6 +1085,8 @@ def credential_spans(text):
         if known:
             for left, right in known:
                 yield start + left, start + right, kind or "token"
+            continue
+        if any(looks_like_link(part) for part in LINK_JOIN.split(value)):
             continue
 
         start = cue_start if cue else start
