@@ -198,6 +198,15 @@ if { [ "${3:-}" = source-file ] && [ "${4:-}" = - ]; } ||
       "$LAYOUT_REAL_TMUX" "$@" || exit
       kill -KILL "$PPID"
       exit 0 ;;
+    place-conflict)
+      commands=$(cat)
+      case "$commands" in
+        *"'swap-window'"*|*"'move-window'"*)
+          printf 'retry\n'
+          exit 0 ;;
+      esac
+      printf '%s\n' "$commands" | "$LAYOUT_REAL_TMUX" "$@"
+      exit $? ;;
     focus)
       : > "$LAYOUT_SHIM_STATE/batch-ready"
       for ((n=0; n<100; n++)); do
@@ -245,6 +254,7 @@ t "parallel requests preserve all three shown panes" all_visible
 
 python3 - "$FLEET" "$W" "$(pane ROUTE)" "$(pane DECIDE)" "$(pane AUTH)" "$(pane INBOX)" "$(pane OUTBOX)" <<'PYCLIENT'
 import fcntl
+import json
 import os
 import pty
 import signal
@@ -325,6 +335,18 @@ class Client:
 
 def layout(*args):
     return subprocess.check_output([fleet, "desks", "layout", *args], text=True).strip()
+
+
+def layout_flag():
+    return tm("show-options", "-qv", "-t", session, "@fleet-desk-layout")
+
+
+def watcher_pids():
+    server = tm("display-message", "-p", "-t", session + ":", "#{pid}")
+    processes = subprocess.check_output(["ps", "-axo", "pid=,command="], text=True)
+    return [int(pid) for row in processes.splitlines()
+            for pid, command in [row.strip().split(maxsplit=1)]
+            if "fleet_desk_layout.py watch " in command and command.endswith(" " + server)]
 
 
 def typing(client, desk, action, popup, marker):
@@ -500,6 +522,94 @@ try:
     poll("resize burst converges without queued global hooks", lambda: shown("OUTBOX")
          and "fleet_desk_layout" not in tm("show-hooks", "-g"))
 
+    # Witness that a conflict changes neither the journal nor live focus.
+    tm("select-pane", "-t", panes["DECIDE"])
+    layout("hide", "AUTH")
+    tm("new-session", "-d", "-s", "rollback-conflict", "-t", session)
+    tm("select-window", "-t", "rollback-conflict:" + geo("AUTH", "window_id"))
+    mirror = Client("rollback-conflict", 170, 40)
+    before = tm("show-options", "-t", session)
+    refused = subprocess.run([fleet, "desks", "layout", "disable"], capture_output=True, text=True)
+    assert refused.returncode == 1 and "two attached sessions" in refused.stderr, refused
+    if tm("show-options", "-t", session) != before:
+        print("FAIL refused rollback changed session options", flush=True)
+        open(work + "/review3-failed", "a").close()
+    else:
+        print("PASS refused rollback leaves session options untouched", flush=True)
+
+    # Model a previous rollback interrupted after starting. Up must launch a
+    # missing desk even while the same focus conflict prevents completion.
+    tm("set-option", "-t", session, "@fleet-desk-layout", "disabling")
+    tm("kill-pane", "-t", panes["OUTBOX"])
+    up_command = [fleet, "desks", "up", "--no-proof", "--dir", work, "--only", ",".join(panes)]
+    result = subprocess.run(up_command, capture_output=True, text=True)
+    with open(os.path.join(os.environ["FLEET_STATE"], "roster.json")) as source:
+        replacement = json.load(source)["OUTBOX"]["pane"]
+    if result.returncode or replacement == panes["OUTBOX"]:
+        print("FAIL pending rollback prevented OUTBOX launch", flush=True)
+        open(work + "/review3-failed", "a").close()
+    else:
+        print("PASS pending rollback still starts missing OUTBOX", flush=True)
+        panes["OUTBOX"] = replacement
+    mirror.close()
+    mirror = None
+    tm("kill-session", "-t", "rollback-conflict")
+    layout("disable")
+    subprocess.run(up_command, check=True, env={**os.environ, "FLEET_DESK_LAYOUT": "1"},
+                   stdout=subprocess.DEVNULL)
+    with open(os.path.join(os.environ["FLEET_STATE"], "roster.json")) as source:
+        panes["OUTBOX"] = json.load(source)["OUTBOX"]["pane"]
+    for desk in ("AUTH", "INBOX", "OUTBOX"):
+        layout("show", desk)
+
+    def probe(label, predicate):
+        try:
+            poll(label, predicate)
+        except AssertionError:
+            print("FAIL", label, flush=True)
+            open(work + "/review3-failed", "a").close()
+
+    tm("rename-window", "-t", window, "operator-desk")
+    # Let the watcher observe the rename before sending a separate resize.
+    time.sleep(2)
+    first.resize(110, 29)
+    probe("renamed deskA still reconciles on resize",
+          lambda: int(geo("DECIDE", "pane_width")) >= 80 and not shown("OUTBOX"))
+    tm("rename-window", "-t", window, "deskA")
+    first.resize(170, 40)
+    layout("refresh")
+
+    roster = os.path.join(os.environ["FLEET_STATE"], "roster.json")
+    os.rename(roster, roster + ".held")
+    try:
+        first.resize(111, 29)
+        time.sleep(2)
+    finally:
+        os.rename(roster + ".held", roster)
+    probe("restored roster retries the same resize without another event",
+          lambda: int(geo("DECIDE", "pane_width")) >= 80 and not shown("OUTBOX"))
+    first.resize(170, 40)
+    layout("refresh")
+
+    # Freeze only this test's private tmux server long enough to time out.
+    server = int(tm("display-message", "-p", "-t", session + ":", "#{pid}"))
+    os.kill(server, signal.SIGSTOP)
+    try:
+        time.sleep(12)
+    finally:
+        os.kill(server, signal.SIGCONT)
+    first.resize(110, 29)
+    probe("watcher survives a real tmux timeout and repairs geometry",
+          lambda: int(geo("DECIDE", "pane_width")) >= 80 and not shown("OUTBOX"))
+
+    for action in (("refresh",), ("hide", "AUTH"), ("show", "AUTH")):
+        for pid in watcher_pids():
+            os.kill(pid, signal.SIGKILL)
+        layout(*action)
+        probe(action[0] + " revives the watcher", lambda: len(watcher_pids()) == 1)
+
+    first.resize(170, 40)
+    layout("refresh")
     for desk, marker in (("INBOX", "w"), ("OUTBOX", "x")):
         tm("select-pane", "-t", panes[desk])
         typing(first, desk, "disable", None, marker)
@@ -527,9 +637,25 @@ t "turn off restores optional window slots with a mirror linked" test "$(tm list
 t "turn off keeps ROUTE identity" test "$(pane ROUTE)" = "$route_id"
 t "turn off removes adaptive status" test -z "$(summary)"
 t "turn off restores prior status position and text" test "$(tm show-options -v -t "$FLEET_TMUX_SESSION" status-position) $(tm show-options -v -t "$FLEET_TMUX_SESSION" status-right)" = 'top test prior status'
-t "turn off removes layout hooks" bash -c '! tmux -L "$1" show-hooks -g | grep -q fleet_desk_layout' _ "$FLEET_TMUX_SOCKET"
+watcher_stopped() {
+  python3 - "$FLEET_STATE/desk-layout.watch.lock" <<'PYLOCK'
+import fcntl
+import sys
 
+with open(sys.argv[1], "r") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PYLOCK
+}
+t "turn off releases the watcher lock" await_geometry watcher_stopped
+t "third review attached-client checks passed" test ! -e "$W/review3-failed"
+
+tm move-window -d -s "=$FLEET_TMUX_SESSION:0" -t "=$FLEET_TMUX_SESSION:21"
+placement=$(PATH="$T/shim:$PATH" LAYOUT_SHIM_MODE=place-conflict FLEET_DESK_LAYOUT=1 up 2>&1)
+placement_rc=$?
+t "placement contention warns and lets up finish" has "$placement" "WARN window deskA: not placed"
+eq "placement contention still reaches adaptive enable" "0 1" "$placement_rc $(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)"
 FLEET_DESK_LAYOUT=1 up || exit 1
+t "next up completes the deferred placement" test "$(geo DECIDE window_index)" = 0
 tm resize-window -t "$(pane DECIDE)" -x 83 -y 40
 layout refresh || exit 1
 tm kill-pane -t "$(pane DECIDE)"
@@ -580,6 +706,7 @@ t "disable removes the startup flag from the tmux environment" bash -c '! tmux -
 printf -v inherited 'FLEET_DESK_LAYOUT=1 %q desks up --no-proof --dir %q --only ROUTE,DECIDE,AUTH,INBOX,OUTBOX >%q 2>&1; echo $? >%q' "$FLEET" "$W" "$T/inherited.log" "$T/inherited.rc"
 tm new-window -d -t "=$FLEET_TMUX_SESSION:20" "$inherited"
 t "an already running pane with the inherited flag can run desks up" await_geometry test -s "$T/inherited.rc"
+t "inside tmux, opt-in explains how to re-enable" grep -q 'from outside tmux to re-enable' "$T/inherited.log"
 t "the inherited pane flag does not re-enable the layout" test "$(cat "$T/inherited.rc") $(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)" = '0 0'
 
 decide_before=$(pane DECIDE)
@@ -588,4 +715,51 @@ printf '{"type":"user","timestamp":"2026-01-01T10:00:00Z","message":{"role":"use
 "$FLEET" desks restart DECIDE --wait --no-proof --poll .5 --timeout 30 || exit 1
 t "DECIDE restarted into the ordinary desk layout" test "$(pane DECIDE)" != "$decide_before"
 t "the restart runner did not reactivate the startup flag" test "$(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)" = 0
+# Compare all WATCH/LEARN/INBOX combinations with the regular launcher.
+# Keep the OUTBOX and core panes between cases; reset only deskB.
+deskb_geometry() {
+  local desk wp
+  for desk in WATCH LEARN INBOX; do
+    wp=$(pane "$desk")
+    [ "$wp" != null ] || continue
+    tm display-message -p -t "$wp" "$desk #{pane_left} #{pane_top} #{pane_width} #{pane_height}" 2>/dev/null || true
+  done
+  tm list-panes -s -t "$FLEET_TMUX_SESSION" -F '#{@fleet-watch-status} #{pane_left} #{pane_top} #{pane_width} #{pane_height}' |
+    awk '$1 == 1 { print "status", $2, $3, $4, $5 }'
+}
+deskb_matches() {
+  python3 - "$1" "$2" <<'PYGEOMETRY'
+import sys
+
+def rows(text):
+    return {name: list(map(int, geometry)) for name, *geometry in
+            (line.split() for line in text.splitlines())}
+
+before, after = map(rows, sys.argv[1:])
+assert before.keys() == after.keys()
+for name, bounds in before.items():
+    assert all(abs(a - b) <= 1 for a, b in zip(bounds, after[name])), (before, after)
+PYGEOMETRY
+}
+tm set-option -g default-size 170x40
+tm resize-window -t "$(pane DECIDE)" -x 170 -y 40
+for desks in '' WATCH LEARN INBOX WATCH,LEARN WATCH,INBOX LEARN,INBOX WATCH,LEARN,INBOX; do
+  while IFS= read -r wp; do
+    [ -z "$wp" ] || tm kill-pane -t "$wp"
+  done < <(tm list-panes -s -t "$FLEET_TMUX_SESSION" -F '#{pane_id} #{@fleet-desk} #{@fleet-watch-status}' |
+    awk '$2 ~ /^(watch|learn|inbox)$/ || $2 == 1 || $3 == 1 { print $1 }')
+  only="ROUTE,DECIDE${desks:+,$desks}"
+  "$FLEET" desks up --no-proof --dir "$W" --only "$only" >"$T/deskb.log" 2>&1 || { cat "$T/deskb.log"; exit 1; }
+  deskb=$(tm list-windows -t "$FLEET_TMUX_SESSION" -F '#{window_id} #{window_name}' | awk '$2 == "deskB" { print $1 }')
+  [ -z "$deskb" ] || tm resize-window -t "$deskb" -x 170 -y 40
+  before=$(deskb_geometry)
+  FLEET_DESK_LAYOUT=1 "$FLEET" desks up --no-proof --dir "$W" --only "$only" >"$T/deskb.log" 2>&1 || { cat "$T/deskb.log"; exit 1; }
+  layout disable || exit 1
+  deskb=$(tm list-windows -t "$FLEET_TMUX_SESSION" -F '#{window_id} #{window_name}' | awk '$2 == "deskB" { print $1 }')
+  [ -z "$deskb" ] || tm resize-window -t "$deskb" -x 170 -y 40
+  after=$(deskb_geometry)
+  if ! t "rollback restores deskB with ${desks:-none}" deskb_matches "$before" "$after"; then
+    printf 'Expected deskB bounds:\n%s\nActual deskB bounds:\n%s\n' "$before" "$after"
+  fi
+done
 exit "$((FAILS != 0))"

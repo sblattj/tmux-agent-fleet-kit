@@ -127,8 +127,17 @@ def install(target):
         # Launches and restarts use the persisted session setting instead.
         tm("set-environment", "-gu", "FLEET_DESK_LAYOUT")
         tm("set-option", "-t", target, ENABLED, "1")
+
+
+def ensure_watcher(target):
+    state = owner.state_dir()
+    with open(os.path.join(state, "desk-layout.watch.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
     env = {
-        "FLEET_STATE": owner.state_dir(),
+        "FLEET_STATE": state,
         "FLEET_TMUX_SOCKET": os.environ.get("FLEET_TMUX_SOCKET", ""),
         "FLEET_TMUX_SESSION": os.environ.get("FLEET_TMUX_SESSION", "fleet"),
     }
@@ -140,7 +149,7 @@ def install(target):
 
 FOCUS_ROW = "#{session_id}/#{window_id}/#{pane_id}/#{session_attached}|"
 FOCUS = "#{S:" + FOCUS_ROW + "}"
-DESK_WINDOW = "#{m/r:^(deskA|hidden-(auth|inbox|outbox))$,#{window_name}}"
+DESK_WINDOW = "#{P:#{?#{m/r:^(route|decide|auth|inbox|outbox)$,#{@fleet-desk}},1,}}"
 
 
 def matching_loop(scope, condition, body):
@@ -249,7 +258,7 @@ def reconcile(target, action, desk):
     for _ in range(4):
         desks = live_desks()
         if not {"ROUTE", "DECIDE"} <= desks.keys():
-            return
+            return False
         decide, route = desks["DECIDE"], desks["ROUTE"]
         window, width, height, zoom, base, previous = fmt(
             decide, "#{window_id} #{window_width} #{window_height} #{window_zoomed_flag} "
@@ -337,6 +346,7 @@ def reconcile(target, action, desk):
             break
     else:
         note("desk layout deferred while the operator changed focus")
+        return False
 
     shown = shown_desks(window, desks, fmt(window, "#{window_zoomed_flag}") == "1")
     layout_summary(target, requested, shown)
@@ -344,6 +354,7 @@ def reconcile(target, action, desk):
         print(f"{desk}: {'visible' if desk in shown else 'deferred'}")
     if action == "hide":
         print(f"{desk}: {'deferred' if desk in shown else 'hidden'}")
+    return True
 
 
 def place(target, window, index):
@@ -370,7 +381,9 @@ def place(target, window, index):
 
 def restore_panes(target):
     desks = live_desks()
-    commands = []
+    # Journal rollback only after checking conflicts, in the same guarded
+    # command list as the pane moves. A rejected batch changes nothing.
+    commands = [["set-option", "-t", target, ENABLED, "disabling"]]
     snapshot, focus, attached = focus_snapshot(target)
     indexes, groups = session_windows()
     affected = set()
@@ -398,7 +411,7 @@ def restore_panes(target):
                     flags = ["-f", "-v", "-b", "-l", "40%"]
                 elif host_name == "LEARN":
                     flags = ["-v", "-l", "40%"]
-                elif name == "OUTBOX":
+                elif name in ("INBOX", "OUTBOX"):
                     flags = ["-f", "-h"]
                 commands.append(["join-pane", "-d", *flags, "-s", pane, "-t", host])
                 for session, selection in focus.items():
@@ -472,7 +485,6 @@ def disable(target):
     prior = option(target, SAVED)
     if not prior:
         return
-    tm("set-option", "-t", target, ENABLED, "disabling")
     desks = restore_panes(target)
     restore_deska(target, desks)
     for index, hosts in enumerate((("ROUTE", "DECIDE", "AUTH"), ("WATCH", "LEARN", "INBOX"),
@@ -508,25 +520,30 @@ def watch(target, state, server_pid):
         except BlockingIOError:
             return
         previous = None
+        outage = False
         while True:
-            time.sleep(.5)
+            time.sleep(2 if outage else .5)
             with open(os.path.join(state, "desk-layout.lock"), "a") as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
                 try:
-                    identity, _, fingerprint = fmt(target + ":", template).partition("\t")
-                except subprocess.CalledProcessError:
-                    return
-                if identity != f"{server_pid}/1":
-                    return
-                if fingerprint != previous:
                     try:
-                        reconcile(target, "refresh", None)
+                        identity, _, fingerprint = fmt(target + ":", template).partition("\t")
+                    except subprocess.CalledProcessError:
+                        # The target session or server no longer exists.
+                        return
+                    if identity != f"{server_pid}/1":
+                        return
+                    if (fingerprint != previous or outage) and reconcile(target, "refresh", None):
                         previous = fingerprint
-                    except (OSError, ValueError, subprocess.SubprocessError) as err:
+                except (OSError, ValueError, subprocess.SubprocessError) as err:
+                    if not outage:
                         note(getattr(err, "stderr", None) or str(err))
+                    outage = True
+                else:
+                    outage = False
 
 
 def main():
@@ -566,6 +583,7 @@ def main():
                 return 0
             elif not enabled:
                 raise ValueError("adaptive desk layout is disabled; set FLEET_DESK_LAYOUT=1 for fleet desks up")
+            ensure_watcher(target)
             reconcile(target, args.action, desk)
     except (OSError, ValueError, subprocess.SubprocessError) as err:
         message = (getattr(err, "stderr", None) or str(err)).strip()

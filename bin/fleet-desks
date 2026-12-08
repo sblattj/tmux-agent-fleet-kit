@@ -749,8 +749,8 @@ slot() { # window index desk...: move the window of the first live desk named to
   wid=$(tm display-message -p -t "$(roster_get "$d" pane)" '#{window_id}' 2>/dev/null) \
     || { echo "WARN window $w: $d's pane changed under this run; not placed"; return 0; }
   if [ "${adaptive:-0}" = 1 ] || [ -n "${layout_saved:-}" ]; then
-    desk_layout place "$wid" "$idx"
-    return
+    desk_layout place "$wid" "$idx" || echo "WARN window $w: not placed; fleet desks up can retry"
+    return 0
   fi
   cur=$(tm display-message -p -t "$wid" '#{window_index}' 2>/dev/null) \
     || { echo "WARN window $w: $d's pane changed under this run; not placed"; return 0; }
@@ -793,6 +793,7 @@ for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
 done
 
 adaptive=0
+layout_rollback_pending=0
 layout_active=
 layout_saved=
 if [ "$dry" = 0 ]; then
@@ -800,10 +801,14 @@ if [ "$dry" = 0 ]; then
   layout_saved=$(tm show-options -qv -t "=$SESSION:" @fleet-desk-layout-saved-status 2>/dev/null || true)
 fi
 if [ "$layout_active" = disabling ] || { [ -n "$layout_saved" ] && [ "${FLEET_DESK_LAYOUT:-}" = 0 ]; }; then
-  desk_layout disable
-# Inside tmux a shell may still carry the original opt-in after disable.
-elif [ -n "$layout_saved" ] ||
-     { [ "${FLEET_DESK_LAYOUT:-$layout_active}" = 1 ] && { [ "$layout_active" != 0 ] || [ -z "${TMUX:-}" ]; }; }; then
+  if ! desk_layout disable; then
+    echo "WARN desk layout rollback pending; desks will still start"
+    adaptive=1
+    layout_rollback_pending=1
+  fi
+elif [ "$layout_active" = 0 ] && [ "${FLEET_DESK_LAYOUT:-}" = 1 ] && [ -n "${TMUX:-}" ]; then
+  echo "WARN run FLEET_DESK_LAYOUT=1 fleet desks up from outside tmux to re-enable the layout"
+elif [ -n "$layout_saved" ] || [ "${FLEET_DESK_LAYOUT:-$layout_active}" = 1 ]; then
   adaptive=1
 fi
 
@@ -859,7 +864,7 @@ if [ "$adaptive" = 0 ] && [ -z "$layout_saved" ]; then
 elif [ "$created" = 1 ] && [ "$dry" = 0 ]; then
   tm select-window -t "=$SESSION:0" 2>/dev/null || true
 fi
-if [ "$adaptive" = 1 ] && [ "$dry" = 0 ]; then
+if [ "$adaptive" = 1 ] && [ "$dry" = 0 ] && [ "$layout_rollback_pending" = 0 ]; then
   desk_layout enable
 fi
 pn() { if idle_parked "$1"; then printf parked; else roster_get "$1" pane; fi; } # an idle-parked desk's pane id is stale
