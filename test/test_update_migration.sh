@@ -44,10 +44,28 @@ cat > "$tmp/src/lib/fleet_update_migration.py" <<'PY'
 import argparse
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
 from update_fixture import DESTINATION
+
+if sys.argv[1:] == ["--fixture-writer"]:
+    state = Path(os.environ["FLEET_STATE"])
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    (state / "writer-ready").write_text(f"{os.getpid()}\n")
+    if os.environ["FIXTURE_MODE"] == "pane-close":
+        subprocess.run(["tmux", "-L", os.environ["FIXTURE_SOCKET"], "kill-pane",
+                        "-t", os.environ["TMUX_PANE"]], check=True)
+    end = time.monotonic() + 60
+    while not (state / "writer-proceed").exists() and time.monotonic() < end:
+        time.sleep(0.02)
+    assert (state / "writer-proceed").exists(), "writer was not released"
+    for fd in (1, 2):
+        for _ in range(32):
+            os.write(fd, b"ongoing migration\n" * 200)
+    (state / "migrated").write_text("complete\n")
+    sys.exit(0)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--from", dest="source", required=True)
@@ -91,6 +109,13 @@ if args.dry_run and (settings / "ignore-timeout").exists():
         time.sleep(120)
     time.sleep(120)
 if not args.dry_run:
+    if os.environ.get("FIXTURE_MODE"):
+        child = subprocess.Popen([sys.executable, __file__, "--fixture-writer"],
+                                 start_new_session=True, stdin=subprocess.DEVNULL)
+        def stop(_signum, _frame):
+            child.terminate()
+        signal.signal(signal.SIGTERM, stop)
+        raise SystemExit(child.wait())
     if (settings / "pause").exists():
         (state / "child-pid").write_text(str(os.getpid()) + "\n")
         time.sleep(30)
@@ -580,6 +605,123 @@ PY_SIGNAL
   update
   assert 'retry after TERM finishes migration' test "$rc" = 0 -a -e "$case_dir/state/migrated"
   assert 'retry after TERM refreshes rules' grep -q '^These rules extend' "$case_dir/config/AGENTS.fleet.md"
+}
+
+terminal_signals() {
+  local mode
+  for mode in pane-close terminal-loss interrupt; do
+    bridge_case git "$mode"
+    rc=0
+    out=$(case_env python3 - "$ROOT/test" "$mode" "$kit" 2>&1 <<'PY_TERMINAL'
+import errno
+import os
+from pathlib import Path
+import pty
+import select
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+test_dir, mode, root = sys.argv[1:]
+sys.path.insert(0, test_dir)
+from own_tmux import kill_own_tmux
+
+state = Path(os.environ["FLEET_STATE"])
+sock = "update-test-" + uuid.uuid4().hex[:10]
+os.environ.update(FIXTURE_MODE=mode, FIXTURE_SOCKET=sock)
+argv = [str(Path(root) / "bin/fleet"), "update"]
+tmux = ["tmux", "-L", sock]
+ready = state / "writer-ready"
+done = state / "migrated"
+pty_pid, master, writer_pid = None, None, None
+
+def until(condition, description):
+    end = time.monotonic() + 60
+    while not condition():
+        if time.monotonic() >= end:
+            raise AssertionError(description)
+        time.sleep(0.02)
+
+def running(pid):
+    result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    info = result.stdout.strip()
+    return bool(info and not info.startswith("Z"))
+
+def wait_pty():
+    global pty_pid
+    waited, status = os.waitpid(pty_pid, os.WNOHANG)
+    if waited == pty_pid:
+        pty_pid = None
+        return status
+    return None
+
+try:
+    if mode == "pane-close":
+        subprocess.run([*tmux, "-f", "/dev/null", "new-session", "-d", "-s", "update"], check=True)
+        pane = subprocess.check_output([*tmux, "new-window", "-d", "-P", "-F", "#{pane_id}",
+                                        "-t", "update:", f"exec {shlex.join(argv)}"], text=True).strip()
+    else:
+        pty_pid, master = pty.fork()
+        if pty_pid == 0:
+            os.execv(argv[0], argv)
+
+    until(lambda: ready.is_file() and ready.stat().st_size, "migration writer did not start")
+    writer_pid = int(ready.read_text())
+    if mode == "interrupt":
+        os.write(master, b"\x03")
+        output = b""
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break
+                if not chunk:
+                    break
+                output += chunk
+        status = None
+        def reaped():
+            global status
+            status = wait_pty()
+            return status is not None
+        until(reaped, "interrupted updater did not exit")
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 130, (status, output)
+        assert output.count(b"migration interrupted (exit 130)") == 1, output
+        assert not done.exists(), "migration completed after Ctrl-C"
+    else:
+        if mode == "pane-close":
+            def pane_gone():
+                panes = subprocess.check_output([*tmux, "list-panes", "-a", "-F", "#{pane_id}"], text=True)
+                return pane not in panes.splitlines()
+            until(pane_gone, "migration did not close the invoking pane")
+        else:
+            os.close(master)
+            master = None
+            until(lambda: wait_pty() is not None, "updater did not exit when the terminal closed")
+        (state / "writer-proceed").touch()
+        until(lambda: done.exists() or not running(writer_pid), "migration writer did not finish")
+        assert done.is_file() and done.read_text() == "complete\n", "migration did not finish after terminal loss"
+    until(lambda: not running(writer_pid), "migration writer stayed alive")
+finally:
+    if master is not None:
+        os.close(master)
+    if pty_pid:
+        os.kill(pty_pid, signal.SIGKILL)
+        os.waitpid(pty_pid, 0)
+    if writer_pid and running(writer_pid):
+        os.kill(writer_pid, signal.SIGKILL)
+    if mode == "pane-close":
+        kill_own_tmux(sock)
+PY_TERMINAL
+    ) || rc=$?
+    assert "$mode preserves migration signal and output semantics" test "$rc" = 0
+  done
 }
 
 older_git_no_hook() {
@@ -1174,7 +1316,7 @@ PY_GROUP
 if [ "$#" = 0 ]; then
   set -- matrix git_settings global_gitdir global_onbranch older_git_no_hook tag_clash tag_movement shared_store \
     legacy_parent missing_ps missing_python preview_timeout timeout_ignores_signals migration_stdin \
-    retry_housekeeping offline_retry check_release signal_retry no_origin preview_config_after_kill preview_git_paths \
+    retry_housekeeping offline_retry check_release signal_retry terminal_signals no_origin preview_config_after_kill preview_git_paths \
     real_partial_clone real_shallow_clone real_safe_bare real_file_never real_ssh_only real_env_protocol \
     real_include_gitdir real_filemode_false real_unusual_order preview_refusal_messages scratch_failure_plan preview_tree_warning \
     preview_shallow_warning archive_padding \

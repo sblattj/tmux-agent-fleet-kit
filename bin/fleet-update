@@ -207,6 +207,12 @@ print(s.get("path","") if s.get("source")=="directory" else (json.dumps(s) if s 
 
 # The destination release owns the migration. A same-version call lets it resume
 # an interrupted migration after the tree has already been moved into place.
+drain_migration_output() {
+  trap '' HUP INT TERM
+  # Keep reading if the original terminal closes while the writer is active.
+  cat 2>/dev/null || cat >/dev/null
+}
+
 run_migration() {
   local tree=$1 from=$2 to=$3
   shift 3
@@ -223,9 +229,15 @@ run_migration() {
       refuse "migration $operation failed ($from -> $to, exit $status)"
       ;;
     *)
-      python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" </dev/null &
+      local apply=(python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT")
+      if [ -t 1 ] || [ -t 2 ]; then
+        "${apply[@]}" </dev/null 2> >(drain_migration_output >&2) > >(drain_migration_output) &
+      else
+        "${apply[@]}" </dev/null &
+      fi
       MIGRATION_PID=$!
-      trap 'stop_migration 129' HUP
+      # The destination may close the pane that started its detached writer.
+      trap 'exit 129' HUP
       trap 'stop_migration 130' INT
       trap 'stop_migration 143' TERM
       wait "$MIGRATION_PID" || status=$?
