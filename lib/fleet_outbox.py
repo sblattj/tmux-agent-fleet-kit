@@ -751,7 +751,7 @@ def normalize(fmt, raw):
     compose = []
     if isinstance(data, dict):
         compose = [] if data.get("compose") is None else data["compose"]
-        data = data.get("messages") or []
+        data = [] if data.get("messages") is None else data["messages"]
     if not isinstance(compose, list):
         compose = None  # nobody knows what is in the compose boxes, which isn't the same as empty
     if not isinstance(data, list):
@@ -782,7 +782,9 @@ def normalize(fmt, raw):
             if m["state"] not in STATES:
                 m["state"] = "drafted"
         m["odd"] = living.odd(dict(m, state=r.get("state")))
+        hashed = m["sha"] is not None
         if living.clean_row(m)["id"]:
+            m["shaUnreadable"] = hashed and m["sha"] is None
             out.append(m)
     if compose is not None:
         # A row without a usable chat stays, as a box nobody can name: sync_once then clears no box.
@@ -1093,7 +1095,9 @@ def sync_once(cfg, timeout=None, wait=None):
                     m.setdefault("sentAt", iso())
                     m.setdefault("sentBy", "reconciled")
             thread_changed = whosaid and r.get("threadId") != m.get("threadId")
-            if thread_changed or any(r.get(k) is not None and r[k] != m.get(k) for k in ("chat", "sha", "threadId")):
+            # A text hash nobody can read may stand for another text, so it voids an approval like a changed one.
+            if (thread_changed or r["shaUnreadable"]
+                    or any(r.get(k) is not None and r[k] != m.get(k) for k in ("chat", "sha", "threadId"))):
                 m["sendRevision"] = uuid.uuid4().hex
             if thread_changed:
                 m["threadId"] = r.get("threadId")
@@ -1766,17 +1770,27 @@ def live_approval(mid, shown, fingerprint, require_typed_turn):
 SNAPSHOT_NAME = re.compile(r"send-[a-z0-9_]{8}")
 
 
+def open_lease(snapshot):
+    """A lease that isn't a file is an OSError here, like any other lease nobody can open."""
+    fd = os.open(snapshot / ".lease", os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        return os.fdopen(fd, "rb")
+    except OSError:
+        os.close(fd)
+        raise
+
+
 def snapshot_active(m):
     name = m.get("sendSnapshot") or ""
     if not SNAPSHOT_NAME.fullmatch(name):
         return False
     try:
-        fd = os.open(Path(ODIR) / name / ".lease", os.O_RDONLY | os.O_NOFOLLOW)
+        lease = open_lease(Path(ODIR) / name)
     except FileNotFoundError:
         return False
     except OSError:
         raise Fail("cannot check the active send snapshot")
-    with os.fdopen(fd, "rb") as f:
+    with lease as f:
         try:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -1791,13 +1805,13 @@ def clean_snapshots():
         if not SNAPSHOT_NAME.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
             continue
         try:
-            lease = os.open(path / ".lease", os.O_RDONLY | os.O_NOFOLLOW)
+            lease = open_lease(path)
         except FileNotFoundError:
             shutil.rmtree(path, ignore_errors=True)
             continue
         except OSError:
             continue
-        with os.fdopen(lease, "rb") as f:
+        with lease as f:
             try:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

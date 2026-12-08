@@ -502,6 +502,23 @@ class Living(unittest.TestCase):
         self.assertEqual(self.row("d1")["attachments"], [])
         self.assertEqual(self.sent(), [])
 
+    def test_a_replaced_file_does_not_come_back_with_the_combined_text(self):
+        path = {name: self.root / (name + ".txt") for name in "abc"}
+        for name in path:
+            path[name].write_text(name)
+        self.add("d1", "one", "--attachment", str(path["a"]))
+        self.add("d2", "two", "--attachment", str(path["b"]))
+        self.combine("d1", "both")
+        self.assertEqual(self.row("d1")["attachments"], [str(path["a"]), str(path["b"])])  # control: b was there
+        self.add("d3", "three")
+        self.add("d2", "two", "--attachment", str(path["c"]))
+        self.combine("d1", "all three")
+        self.assertEqual(self.row("d1")["attachments"], [str(path["a"]), str(path["c"])])
+        self.fleet("verify", "d1")
+        self.approve("d1")
+        self.send("d1")
+        self.assertEqual([json.loads(x) for x in self.lines("files")], [["a", "c"]])
+
     def test_another_place_for_a_merged_draft_voids_it_and_moves_nothing(self):
         for name, kw in (("thread", {"thread": "elsewhere"}), ("app", {"app": "messages", "thread": "app"})):
             for who in ("", "-2"):
@@ -1403,6 +1420,41 @@ class Living(unittest.TestCase):
         self.tick()
         self.assertEqual((self.row("d1")["state"], len(self.questions())), ("sent", 2))
 
+    def test_a_send_that_cannot_be_looked_at_after_the_check_is_asked_about_later(self):
+        self.unclear("d1")
+        lease = self.odir / "send-aaaaaaaa" / ".lease"
+        lease.parent.mkdir()
+        self.edit("d1", sendSnapshot=lease.parent.name)
+        # fine when the tick starts, unreadable when the adapter is done
+        self.configure(adapter={"list": [self.script("list.sh", 'ln -s nowhere "%s"\necho "[]"\n' % lease)]})
+        self.assertIn("WARN d1: cannot check the active send snapshot", self.tick())
+        self.assertEqual(self.questions(), [])
+        lease.unlink()
+        self.configure()
+        self.tick()
+        self.assertEqual(len(self.questions()), 1)
+        self.decide(self.questions()[0]["id"], "b")
+        self.tick()
+        self.assertEqual((self.row("d1")["state"], len(self.sent())), ("verified", 1))
+
+    def test_a_lease_that_is_a_folder_stops_only_its_own_draft(self):
+        self.unclear("d1", thread="a", chat="A")
+        self.add("d2", "two", thread="b", chat="B")
+        odd, done = self.odir / "send-aaaaaaaa", self.odir / "send-bbbbbbbb"
+        (odd / ".lease").mkdir(parents=True)
+        done.mkdir()
+        (done / ".lease").touch()
+        self.edit("d1", sendSnapshot=odd.name)
+        out = self.fleet("ll")
+        self.assertRegex(out, r"(?m)^d1\s")
+        self.assertRegex(out, r"(?m)^d2\s")
+        self.assertEqual((odd.exists(), done.exists()), (True, False))  # control: a finished send is still cleaned up
+        for mid in ("d1", "d2"):
+            self.fleet("show", mid)
+        self.assertIn("cannot check the active send snapshot", self.fleet("drop", "d1", "--reason", "test", rc=1))
+        self.fleet("drop", "d2", "--reason", "test")
+        self.assertEqual((self.row("d1")["state"], self.row("d2")["state"]), ("delivery-unclear", "dropped"))
+
     def test_a_list_with_odd_rows_shows_every_row(self):
         for mid in ("good", "line", "flag", "flags", "half", "chat"):
             self.add(mid, "text of " + mid, thread=mid, chat=mid)
@@ -1469,6 +1521,111 @@ class Living(unittest.TestCase):
             self.tick(t + hours * HOUR)
             self.assertEqual(len(self.inbox("DECIDE", "reminder")), 1)
         self.assertEqual(len(self.inbox("ROUTE", "damage")), 1)
+
+    def test_an_inbox_that_can_be_read_again_during_a_tick_gets_no_second_line(self):
+        t = int(time.time())
+        self.old("d1", t)
+        self.tick(t + 5 * HOUR)
+        # killed after the delivery, before it was noted
+        saved = json.loads((self.odir / "living.json").read_text())
+        key = self.inbox("DECIDE", "reminder")[0].split("]")[0].split()[-1]
+        rec = saved["drafts"]["d1"]
+        saved["out"][key] = {"to": "DECIDE", "apply": {"remind": {"d1": dict(rec)}}}
+        saved["drafts"]["d1"] = dict(rec, next=t + 4 * HOUR, count=0)
+        self.unclear("d2", thread="b", chat="B")  # so that the tick runs the adapter, which makes the inbox readable
+        (self.odir / "living.json").write_text(json.dumps(saved))
+        box = self.state / "inbox" / "DECIDE.jsonl"
+        box.chmod(0o200)
+        self.configure(adapter={"list": [self.script("list.sh", 'chmod 600 "%s"\necho "[]"\n' % box)]})
+        out = self.tick(t + 5 * HOUR)
+        self.assertIn("the inbox of DECIDE can't be read", out)
+        self.assertEqual(len(self.inbox("DECIDE", "reminder")), 1)
+        self.tick(t + 6 * HOUR)
+        self.assertEqual(len(self.inbox("DECIDE", "reminder")), 1)
+        self.tick(t + 30 * HOUR)  # control: the next day's line comes
+        self.assertEqual(len(self.inbox("DECIDE", "reminder")), 2)
+
+    def test_direction_marks_in_a_label_are_shown_escaped(self):
+        marks = "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+        family = "\U0001f469\u200d\U0001f467"  # control: the joiner inside an emoji stays
+        t = int(time.time())
+        for n, mark in enumerate(marks):
+            self.old("d%d" % n, t, chat="%s%d %s" % (mark, n, family))
+        self.unclear("stuck", thread="s", chat="Pat %s \u202e" % family)
+        self.tick(t + 5 * HOUR)
+        said = {"question": self.questions()[0]["question"], "reminder": self.inbox("DECIDE", "reminder")[0],
+                "ll": self.fleet("ll")}
+        for name, text in said.items():
+            with self.subTest(name):
+                self.assertEqual([hex(ord(x)) for x in marks if x in text], [])
+                self.assertIn(family, text)
+                for mark in "\u202e" if name == "question" else marks:
+                    self.assertIn("\\u%04x" % ord(mark), text)
+
+    def test_a_hash_nobody_can_read_voids_the_approval(self):
+        self.ready("d1")
+        sha = self.row("d1")["sha"]
+
+        def sync(**fields):
+            (self.root / "list.json").write_text(json.dumps([dict({"id": "d1", "state": "verified"}, **fields)]))
+            self.fleet("sync")
+
+        for odd in ("new hash words", "", ["x"], {}, False):
+            with self.subTest(odd=odd):
+                self.approve("d1")
+                sync(sha=odd)
+                self.assertIn("draft changed", self.send("d1", rc=1))
+                self.assertEqual((self.row("d1")["sha"], self.sent()), (sha, []))
+        self.approve("d1")
+        for same in ({}, {"sha": None}, {"sha": sha}):  # control: no hash, or the same one, changes nothing
+            sync(**same)
+        self.send("d1")
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_messages_that_are_not_a_list_mean_the_chat_was_not_checked(self):
+        self.unclear("d1")
+        t = int(time.time())
+        for n, odd in enumerate((0, "", False, {}, 5, "x")):
+            with self.subTest(odd=odd):
+                (self.root / "list.json").write_text(json.dumps({"messages": odd}))
+                self.assertIn("expected a JSON list", self.tick(t + n))
+                self.assertEqual(self.questions(), [])
+                self.assertIn("expected a JSON list", self.fleet("sync", rc=1))
+        self.tick(t + 1801)
+        self.assertIn("couldn't be checked", self.questions()[0]["question"])
+        for n, empty in enumerate(({"messages": []}, {"messages": None}, {})):  # control: these say there are none
+            with self.subTest(empty=empty):
+                self.unclear("e%d" % n, thread="e%d" % n, chat="E")
+                (self.root / "list.json").write_text(json.dumps(empty))
+                self.tick(t)
+                self.assertIn("doesn't confirm it", self.questions()[-1]["question"])
+        self.assertEqual(len(self.questions()), 4)
+
+    def test_a_stopped_copy_leaves_no_process_and_no_text_behind(self):
+        self.addCleanup(lambda: [os.kill(int(pid), signal.SIGKILL) for pid in self.alive(self.lines("pids"))])
+        temp = self.root / "temp"
+        temp.mkdir()
+        self.configure(copy={"command": [self.script("copy.sh", 'sleep 300 &\necho $! >> "$FIXTURE/pids"\n'
+                                                     'echo $$ >> "$FIXTURE/pids"\nwait\n'), "{body_file}"]})
+        self.ready("d1")
+        for n, sent in enumerate(((signal.SIGTERM,), (signal.SIGHUP,), (signal.SIGHUP, signal.SIGTERM)), 1):
+            with self.subTest(sent=sent):
+                p = subprocess.Popen(self.argv("copy", "d1"), env=dict(self.env, TMPDIR=str(temp)),
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.addCleanup(lambda p=p: p.poll() is None and p.kill())
+                due = time.monotonic() + 20
+                while len(self.lines("pids")) < 2 * n and time.monotonic() < due:
+                    time.sleep(.05)
+                # control: until the signal both run, and the text is in the folder
+                self.assertEqual(len(self.alive(self.lines("pids"))), 2)
+                self.assertEqual(len(list(temp.glob("fleet-copy-*/draft.md"))), 1)
+                for x in sent:
+                    p.send_signal(x)
+                self.assertIn(p.wait(timeout=10), [128 + x for x in sent])
+                due = time.monotonic() + 5
+                while self.alive(self.lines("pids")) and time.monotonic() < due:
+                    time.sleep(.05)
+                self.assertEqual((self.alive(self.lines("pids")), list(temp.iterdir())), ([], []))
 
     def test_an_adapter_that_ends_by_itself_leaves_no_process_behind(self):
         self.addCleanup(lambda: [os.kill(int(pid), signal.SIGKILL) for pid in self.alive(self.lines("pids"))])
