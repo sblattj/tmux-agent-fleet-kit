@@ -775,6 +775,27 @@ esac
         self.fleet("browse", "claim", "A", lane=OTHER)
         self.assertEqual(self.targets(), {"A"})
 
+    def test_legacy_roster_without_a_stamp_cannot_adopt_or_drop_a_pending_reservation(self):
+        _, key = self.interrupted_handover()
+        rows = json.loads(self.roster.read_text())
+        entry = rows[OWNER]
+        entry.pop("browseHandover", None)
+        entry["session_id"] = "old-session"
+        self.roster.write_text(json.dumps(rows))
+        self.fleet("tick")
+        self.assertEqual(self.list_tabs()[key]["target"], "A")
+        self.assertEqual(self.command("reserve", "A"), key)
+        self.assertIn(OWNER, self.fleet("ls"))
+
+        # A launcher without the stamp has no proof it continued the reservation.
+        self.edit_roster_lane(OWNER, session_id="legacy-next-session")
+        self.fleet("tick", now=NOW + 60)
+        self.assertEqual(self.list_tabs(), {})
+        self.assertIn(key, self.private_records(), "an unstamped roster row must preserve the pending reservation")
+        self.assertEqual(self.private_records()[key]["session"], "old-session")
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
+        self.assertEqual(self.targets(), {"A"})
+
     def test_unrelated_name_reuse_releases_without_adopting_old_launch_stamp(self):
         _, key = self.interrupted_handover("desk")
         # A new launch can replace the session before tick sees the prior owner finish.

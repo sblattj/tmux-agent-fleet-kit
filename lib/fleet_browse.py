@@ -1413,7 +1413,13 @@ def prune_tabs(rows, only, stopped_lane, goal_state):
         if status == "parked" or stopped:
             state = goal_state(entry)[0] if goal_state else entry.get("goalState")
             goal_ended = state in ("stopped", "achieved")
-        unrelated = bool(entry.get("session_id") and row["session"] and not owns_lane(row, entry))
+        pending = handovers.get(lane, ())
+        # An old launcher can publish a session without a stamp. A pending source must stay
+        # protected until there is proof of continuity, a different launch, or a confirmed end.
+        unverified = not entry.get("browseHandover") and any(
+            row["session"] in attempt["sources"] for attempt in pending)
+        unrelated = bool(entry.get("session_id") and row["session"] and not owns_lane(row, entry)
+                         and not unverified)
         ended = lane not in r or status in ("done", "archived") or goal_ended or unrelated
         if not ended and (not stopped or row["state"] == "parked"):
             continue

@@ -128,8 +128,9 @@ enabled.
 A parked lane with unfinished work keeps its reservations. Before a fresh reopen or CLI move,
 Fleet records which session the launch continues. The launch publishes its identity with the assigned
 session. Fleet can then transfer the reservations even if the launch or its wrapper exits early.
-A busy reservation write can finish on the next tick or tab command. A new lane using the same name
-does not inherit the reservation. A confirmed stop yields the live target and keeps the saved address
+A busy reservation write can finish on the next tick or tab command. If a roster row has a new session
+but no launch identity, Fleet keeps the pending reservation protected under the original session.
+A new lane using the same name does not inherit the reservation. A confirmed stop yields the live target and keeps the saved address
 for reopen while the lane has unfinished work. A confirmed lane exit or a parked lane whose goal has
 ended retires the reservation. Reap keeps the retired target's protection even when a listing omits it.
 Lease release and reap also protect exact matches to a pending reopen's marker across endpoint spellings.
