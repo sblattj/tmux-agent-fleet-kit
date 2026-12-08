@@ -456,6 +456,16 @@ class Intake:
             self._forward_later(call_id, meta, now)
 
     @staticmethod
+    def _owed(meta, rows):
+        """True while the destination fleet has not confirmed every row, so retention can't lose the call."""
+        if not meta["destination"]:
+            return False
+        delivered = meta.get("delivered_seq", -1)
+        if meta.get("transfer") and (relay_file.transfer_state(meta["transfer"]) or {}).get("state") == "delivered":
+            delivered = max(delivered, meta["transfer_seq"])  # a paused source has not recorded it yet
+        return rows[-1]["seq"] > delivered
+
+    @staticmethod
     def _permanent_refusal(detail):
         return any(part in detail for part in ("allowlist", "does not take files", "malformed message",
                                                "invalid live transcript", "transcript conflicts",
@@ -526,7 +536,7 @@ class Intake:
         retained_at = max(snapshot_at, activity)
         if end:
             retained_at = max(snapshot_at, dict(meta.get("relay_gaps", [])).get(len(source_rows), 0))
-        if now - retained_at > self.retention:
+        if now - retained_at > self.retention and not self._owed(meta, source_rows):
             self._delete_call(call_id, meta)
             return
         if not enabled:

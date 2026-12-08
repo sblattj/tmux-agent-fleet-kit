@@ -1070,6 +1070,32 @@ class TestLiveIntake(FileBase):
             self.assertEqual(list(self.calls_dir().glob("*.jsonl")), [])
         self.assertEqual(self.starts(), [])
 
+    def test_forwarded_call_is_kept_until_its_fleet_has_all_of_it(self):
+        self.set_clock(-16 * 86400)  # the relay also checks real file times, so delivery has to happen today
+        started = self.clock - 30
+        self.write_source(turn(0, 1, "for the other fleet"), ended=True, started=started)
+        sent = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        local = Path(self.src, "local-call.jsonl")
+        local.write_text(self.source.read_text(encoding="utf-8").replace("other fleet", "local desk"), encoding="utf-8")
+        os.utime(local, (self.clock, self.clock))
+        stays = self.cli("ingest", str(local)).strip()
+        self.source.unlink()
+        self.set_clock()
+        self.cli("intake", "--once")
+        # Control: a local call of the same age expires.
+        self.assertEqual([p.stem for p in self.calls_dir().glob("*.jsonl")], [sent])
+        self.assertNotEqual(sent, stays)
+        for _ in range(2):
+            self.cli("intake", "--once")
+            self.pump(self.a)
+            self.pump(self.b)
+            self.cli("intake", "--once", "--relay-only", fleet=self.b)
+            self.pump(self.b)
+            self.pump(self.a)
+        self.assertIn("for the other fleet", json.dumps(self.following(sent, fleet=self.b)))
+        self.cli("intake", "--once")
+        self.assertEqual(list(self.calls_dir().glob("*.jsonl")), [])
+
     def test_old_open_local_ingest_has_full_retention_from_arrival(self):
         self.set_clock()
         self.write_source(turn(0, 4, "An old open transcript"))
@@ -1133,6 +1159,7 @@ class TestLiveIntake(FileBase):
         call_id = self.cli("ingest", str(self.source), "--to", "bravo").strip()
         self.round_trip()
         self.cli("intake", "--once", fleet=self.b)
+        self.round_trip()  # the receipt arrives; the paused sender never scans it in
         for fleet in (self.a, self.b):
             Path(fleet.state, "test-switch").write_text("1")
         for days, expected in ((13, True), (15, False)):
