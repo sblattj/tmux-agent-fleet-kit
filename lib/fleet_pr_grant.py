@@ -92,19 +92,20 @@ def verify_pick_scope(call, decisions, row, log, answered):
         shown = row.get("shownVersion")
         if (not exact_rev or not isinstance(shown, str) or not re.fullmatch(r"[a-f0-9]{64}", shown)
                 or shown != call.get("shownVersion") or row.get("kind") != call.get("answerKind")):
-            raise Refused("decision answer is missing a matching shown version; open a fresh call")
+            raise Refused("decision answer is missing a matching shown version; open a fresh call and answer "
+                          "from the web or terminal UI, or pass --version with the displayed version to "
+                          "fleet decisions pick")
         return
     if exact_rev and (row.get("via") == "quiet-queue" or (row.get("via") == "ui" and not row.get("warning"))):
         # The old UI picker included a revision in the log only with a warning.
         return
-    question = mesh._norm(call["question"])
+    question = mesh._norm(split_inline(call["question"])[0])
     # The DECIDE store records picks to whole seconds. Include calls opened in
     # that same second even if their source supplied a fractional timestamp.
     second = answered[:19]
     neighbors = set()
     ids = {cid for decision in decisions for cid in [decision.get("id"), *(decision.get("aliases") or [])]}
-    desk_only = [dict(item, question=split_inline(item.get("question") or "")[0])
-                 for item in goal_items() if item.get("id") not in ids]
+    desk_only = [item for item in goal_items() if item.get("id") not in ids]
     for other in decisions + desk_only:
         if other.get("id") == call["id"]:
             continue
@@ -115,7 +116,7 @@ def verify_pick_scope(call, decisions, row, log, answered):
         for entry in other.get("revisions") or []:
             if isinstance(entry, dict) and isinstance(entry.get("old"), dict):
                 questions.append(entry["old"].get("question"))
-        if not any(mesh._norm(value) == question for value in questions if isinstance(value, str)):
+        if not any(mesh._norm(split_inline(value)[0]) == question for value in questions if isinstance(value, str)):
             continue
         neighbors.add(other.get("id"))
         closed = timestamp(other.get("answeredAt") or other.get("overtakenAt"))
@@ -251,8 +252,9 @@ def receipt_path():
 
 
 def connect():
-    db = open_database(receipt_path(), SCHEMA)
+    db = None
     try:
+        db = open_database(receipt_path(), SCHEMA)
         db.execute("PRAGMA foreign_keys = ON")
         with write(db):
             columns = {row["name"] for row in db.execute("PRAGMA table_info(actions)")}
@@ -260,8 +262,14 @@ def connect():
                 if name not in columns:
                     db.execute(f"ALTER TABLE actions ADD COLUMN {name} TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS action_requests ON actions(pr, request_key)")
-    except (sqlite3.Error, OSError):
-        db.close()
+    except (sqlite3.Error, Refused) as exc:
+        if db is not None:
+            db.close()
+        raise Refused(f"PR grant receipts are damaged or unreadable: {exc}. "
+                      "Do not delete it. Preserve the file and restore it from a trusted backup.") from exc
+    except OSError:
+        if db is not None:
+            db.close()
         raise
     return db
 
