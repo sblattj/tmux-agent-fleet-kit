@@ -241,5 +241,43 @@ eq "a park inside the lane finishes" parked "$(row SELF status)"
 t "and the lane's CLI is gone" gone "$tool"
 mv "$T/cli0.py" "$T/cli.py"
 
+# ---- (9) --keep-sides keeps a side run that is the CLI's own child and what that run started, for park and for stop. Without
+# the flag it goes with the lane
+cat > "$T/side.py" <<'PY'
+import subprocess, sys, time
+subprocess.Popen([sys.executable, sys.argv[0].replace("side.py", "tool.py"), "stubborn", sys.argv[2] + ".child"])
+exec(compile(open(sys.argv[0].replace("side.py", "tool.py")).read(), "tool.py", "exec"))
+PY
+mv "$T/cli.py" "$T/cli0.py"
+cat > "$T/cli.py" <<'PY'
+import subprocess, sys, time
+subprocess.Popen([sys.executable] + sys.argv[1:], start_new_session=True)
+subprocess.Popen([sys.executable, sys.argv[1].replace("tool.py", "side.py"), "stubborn", sys.argv[3] + ".side"], start_new_session=True)
+try:
+    time.sleep(300)
+except KeyboardInterrupt:
+    pass
+PY
+export FLEET_SIDE_KILL_GRACE=1
+for how in park-keep stop-keep park-end; do
+  lane "S-$how" codex stubborn
+  side=$(waitpid "$T/S-$how.pid.side"); child=$(waitpid "$T/S-$how.pid.side.child")
+  python3 "$HERE/../lib/fleet_side.py" start --parent "S-$how" --host codex --pid "$side" > /dev/null
+  case $how in
+    park-keep) "$LC" park "S-$how" --no-compact --keep-sides > "$T/side.out" 2>&1 ;;
+    stop-keep) "${LC%-lifecycle}" stop "S-$how" --keep-sides > "$T/side.out" 2>&1 ;;
+    park-end) "$LC" park "S-$how" --no-compact > "$T/side.out" 2>&1 ;;
+  esac
+  eq "side run, $how: exits 0" 0 "$?"
+  t "side run, $how: the lane's other command is gone" gone "$tool"
+  if [ "$how" = park-end ]; then
+    t "side run, $how: it is gone" gone "$side"
+  else
+    t "side run, $how: it still runs" kill -0 "$side"; t "side run, $how: so does what it started" kill -0 "$child"
+  fi
+  for p in "$side" "$child"; do builtin kill -KILL "$p" 2>/dev/null; done
+done
+mv "$T/cli0.py" "$T/cli.py"
+
 echo "---"
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAIL"; exit 1; }

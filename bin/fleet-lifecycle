@@ -2147,7 +2147,7 @@ cmd_park() {
     v=$(roster_get "$name" status)
     if [ "$(roster_get "$name" transport)" = acp ]; then  # issue #494: a failed reopen can leave its host or agent running
       local brc=0
-      res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name") || brc=$?
+      res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name" --tree $keep) || brc=$?
       case $brc in
         3) ;;
         0) flog "$name was already $v, its host or agent still ran and was ended"
@@ -2242,8 +2242,13 @@ cmd_park() {
   [ "${FLEET_PARK_IF_IDLE:-}" = 1 ] || park_sides "$name" $keep
   if [ "$(roster_get "$name" transport)" = acp ]; then  # issue #291: no pane (and no /compact to type); the host ends it
     local arc=0  # issue #494: 0 ended, 3 nothing was running, else something still runs or can't be confirmed
-    res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name") || arc=$?
-    case $arc in 0|3) ;; *) die "$name not parked: $res" ;; esac
+    res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name" --tree $keep) || arc=$?
+    case $arc in 0|3) ;; *)
+      case $res in *" still runs: pid "*)  # issue #479: once the host is gone only this record ties them to the lane
+        roster_merge "$name" "$(jq -n --arg l "$(record_procs ${res##* still runs: pid })" '{parkLeft:$l}')" ;;
+      esac
+      die "$name not parked: $res" ;;
+    esac
   fi
   if [ "$name" = BROWSER-JOBS ]; then FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_browser_job.py" finish-tabs >&2 || true; fi
   local procs left= ended=  # issue #479 (end_tree sets all three): the lane's own processes; what an earlier park could not end is checked again
@@ -2276,9 +2281,11 @@ cmd_park() {
   fi
   [ "${FLEET_PARK_IF_IDLE:-}" != 1 ] || park_sides "$name" $keep
   # never this park itself, started inside the lane, nor the parent that holds its lane lock (lock_lane_command)
-  procs=$(printf '%s\n' "$procs" | awk -F '\t' -v me="$$" -v up="$PPID" '$1 != "" && $1 != me && $1 != up && !seen[$0]++')
+  local skip="$$ $PPID"
+  if [ -n "$keep" ]; then skip="$skip $(kept_sides "$name")" || die "can't tell which side runs of $name to keep, so its leftover processes were not ended; not parked"; fi
+  procs=$(drop_procs "$procs" "$skip")
   if [ -n "$procs" ]; then
-    end_tree "$procs" "$$ $PPID"
+    end_tree "$procs" "$skip"
     if [ -n "$left" ]; then
       procs=$(printf '%s\n' "$procs" | awk -F '\t' -v l=" $left " 'index(l, " " $1 " ")')
       roster_merge "$name" "$(jq -n --arg l "$procs" '{parkLeft:$l}')"

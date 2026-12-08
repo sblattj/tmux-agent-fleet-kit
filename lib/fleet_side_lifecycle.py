@@ -16,6 +16,7 @@ kill_run(row, grace=None)         -> True|False|None   SIGTERM the run's process
 
 CLI (through `fleet side`, see COMMANDS in lib/fleet_side.py):
   fleet side stop-parent NAME [--keep-sides]   prints "OK stopped N side run(s) of NAME" or "OK kept N ..."
+  fleet side kept NAME                         the pids --keep-sides leaves running, on one line (park and stop read it)
   fleet side orphans [--dead A,B] [--json] [--kill]   one ORPHAN-SIDE line per run
 A killed run gets endedAt and notifiedAt, so the watcher never sends the parent (going away) a completion message.
 """
@@ -121,6 +122,23 @@ def stop_for_parent(name, keep=False):
     return out
 
 
+def kept(name, t=None):
+    """The processes that --keep-sides leaves running: NAME's live runs (running, or marked orphan) that are not known to be gone, with their
+    supervisors and everything below them (issue #479: park and stop end the rest of the lane's process tree)."""
+    import fleet_acp_host
+    t = fleet_acp_host.proc_table() if t is None else t
+    todo, out = [], set()
+    for r in side.rows(parent=name):
+        if r.get("status") in LIVE and side.whose(r, t) is not False:
+            todo += [p for p in (r["pid"], r.get("supervisorPid")) if p == r["pid"] or p == t[r["pid"]][0]]
+    while todo:
+        p = todo.pop()
+        if p not in out:
+            out.add(p)
+            todo += [c for c in t if t[c][0] == p]
+    return out
+
+
 def _age(r, now):
     try:
         import calendar
@@ -187,6 +205,10 @@ def cmd_stop_parent(argv):
     verb = "kept" if a.keep_sides else "stopped"
     print("OK %s %d side run%s of %s%s" % (verb, len(rs), "" if len(rs) == 1 else "s", a.name,
                                            (" (" + " ".join(r["id"] for r in rs) + ")") if rs else ""))
+
+
+def cmd_kept(argv):
+    print(" ".join(map(str, sorted(kept(argv[0])))))
 
 
 def cmd_orphans(argv):

@@ -2434,13 +2434,14 @@ cmd_layout() {
   tm list-panes -s -t "=$SESSION:" -F '#{session_name}:#{window_index}.#{pane_index} window=#{window_name} pane=#{pane_id} title=#{pane_title} cmd=#{pane_current_command}'
 }
 
-stop_lane_pane() { # name pane -> kill the pane, then end the pids it held that outlived it (still the same command
+stop_lane_pane() { # name pane [--keep-sides] -> kill the pane, then end the pids it held that outlived it (still the same command
   # line); prints those leftover pids. cmd_stop's teardown, also used by a launch that leaves a half-started lane (#326)
-  local panepid procs
+  local panepid procs kept=
   if [ "$1" = BROWSER-JOBS ]; then FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_browser_job.py" finish-tabs >&2 || true; fi
   lane_owns_pane "$1" "$2" || return 1  # issue #388: the last check before the kill
   panepid=$(live_pane_pid "$2")  # none for a dead pane: the row's pid is as old as the pane's then, so no process is ended
   procs=$(stop_procs "$panepid" "${panepid:+$(roster_get "$1" pid)}")
+  if [ -n "${3:-}" ]; then kept=$(kept_sides "$1") || return 1; procs=$(drop_procs "$procs" "$kept"); fi
   tm kill-pane -t "$2" || return 1
   reap_procs "$procs" || true
 }
@@ -2484,7 +2485,7 @@ cmd_stop() {
   python3 "$ROOT/lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
   if [ "$pane_state" = own ]; then
     # A CLI can outlive the pane's SIGHUP. Stop only the captured process tree.
-    left=$(stop_lane_pane "$name" "$pane") || die "could not kill pane $pane"
+    left=$(stop_lane_pane "$name" "$pane" $keep) || die "could not kill pane $pane"
   fi
   flog "$name stopped pane=$pane${left:+ leftover=$left}"
   echo "OK stopped $name pane=$pane${left:+ (ended leftover pid $left)}"
@@ -2501,7 +2502,7 @@ acp_stop() { # issue #291: name [--keep-sides] -> the host's stop verb (cancel, 
   [ "$rc" != 3 ] || die "lane $name has no live ACP host ($STATE/acp/$name.sock)"
   [ "$rc" = 0 ] || die "$name not stopped: $left"
   python3 "$ROOT/lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
-  left=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" end "$name" --tree) || rc=$?
+  left=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" end "$name" --tree $keep) || rc=$?
   case $rc in 0|3) ;; *) die "$name not stopped: $left" ;; esac
   flog "$name stopped transport=acp host=$hpid${left:+ leftover=$left}"
   echo "OK stopped $name transport=acp host=$hpid${left:+ (ended leftover pid $left)}"

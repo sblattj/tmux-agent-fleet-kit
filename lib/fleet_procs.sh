@@ -34,6 +34,12 @@ record_procs() { # pids... -> their lines for a record
     [ -z "$id" ] || printf '%s\t%s\n' "$p" "$id"
   done
 }
+kept_sides() { # lane -> the pids that --keep-sides leaves running, on one line
+  python3 "${BASH_SOURCE[0]%/*}/fleet_side.py" kept "$1"
+}
+drop_procs() { # a record, pids -> the record without those pids, each line once
+  printf '%s\n' "$1" | awk -F '\t' -v no=" $2 " '$1 != "" && !index(no, " " $1 " ") && !seen[$0]++'
+}
 same_proc() { # pid start args -> 0 while that pid is the recorded process: the same start time, or the same command line
   # `sh -c "a; b"` can turn into b: the same process with another command line. (Linux can be a second off in a start time.)
   local now

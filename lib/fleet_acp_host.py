@@ -5,7 +5,7 @@ writer (fleet send, the mesh wake, fleet stop, a human) goes through the lane's 
     fleet_acp_host.py serve NAME            run the host for lane NAME (fleet launch --transport acp starts it detached)
     fleet_acp_host.py ctl NAME VERB [ARGS]  one request to a running host, its JSON answer on stdout
     fleet_acp_host.py alive NAME            exit 0 when NAME's host answers status, else 1
-    fleet_acp_host.py end NAME [--check] [--tree]   end NAME's host and agent, see end() (stop and park use it, #494)
+    fleet_acp_host.py end NAME [--check] [--tree] [--keep-sides]   end NAME's host and agent, see end() (stop and park use it, #494)
     fleet_acp_host.py agent-argv CLI        the default ACP agent command for a CLI, one argv item per line
 
 Files, all under $FLEET_STATE/acp/:
@@ -462,13 +462,14 @@ def find_procs(name):
     return t, st, host, agent, None
 
 
-def end(name, check=False, tree=False):
+def end(name, check=False, tree=False, keep=False):
     """End NAME's host, its agent and the agent's process group -> (code, text). 0: none of them runs any more (text:
     the pids that had to be ended from here), 3: none was running, 1: text says what still runs or can't be confirmed.
     The host gets the stop verb (TERM when it does not answer) and the time its own shutdown needs; only then is the
     group ended from here, and after it the host. Every signal goes to a process that is confirmed right before it.
     check: only say which of the three it is (0: something to end). tree: also end what is left of the host's
-    descendants and its wrapper script."""
+    descendants (the agent's, when the host is gone) and its wrapper script, but never this process and the commands it runs
+    in when the lane itself started it. keep: nor the lane's kept side runs (issue #479)."""
     t, st, host, agent, doubt = find_procs(name)
     if doubt:
         return 1, "can't confirm that %s still belongs to %s, so nothing was ended. Look at it with ps: a retry says the same while " \
@@ -485,12 +486,24 @@ def end(name, check=False, tree=False):
     hstart = t[host][2] if host else None
     astart = t[agent][2] if agent in t else None
     snap, forced = {}, []
-    if tree and host:
-        wrapper = t[host][0]
-        todo = [wrapper if wrapper in t and wrapper == roster_row(name).get("wrapperPid") else host]
+    if tree and (host or agent in t):
+        root, kept, mine = host or agent, set(), set()
+        if host and t[host][0] in t and t[host][0] == roster_row(name).get("wrapperPid"):
+            root = t[host][0]
+        if keep:
+            import fleet_side_lifecycle
+            kept = fleet_side_lifecycle.kept(name, t)
+        p = os.getpid()
+        while p in t and p not in (root, host, agent) and p not in mine:
+            mine.add(p)
+            p = t[p][0]
+        todo = [root]
         while todo:
             p = todo.pop()
-            snap[p] = t[p][2]
+            if p in kept:
+                continue
+            if p not in mine:
+                snap[p] = t[p][2]
             todo += [c for c in t if t[c][0] == p and c not in snap]
 
     def hosts(t):
@@ -1351,7 +1364,7 @@ def main(argv):
         return 0 if alive(argv[1]) else 1
     elif cmd == "end":
         try:
-            rc, text = end(argv[1], "--check" in argv[2:], "--tree" in argv[2:])
+            rc, text = end(argv[1], "--check" in argv[2:], "--tree" in argv[2:], "--keep-sides" in argv[2:])
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             rc, text = 1, "could not tell whether %s still runs: %s" % (argv[1], e)
         if text:

@@ -27,9 +27,10 @@ cleanup() {
   [ -z "$BYSTANDER" ] || kill "$BYSTANDER" 2>/dev/null
   # an agent whose host is gone names no path under $T: end this run's own pids, still the stub or the host
   for p in $PIDS; do case $(ps -p "$p" -o args= 2>/dev/null) in
-    *acp-agent-stubborn*) kill -KILL -- "-$p" 2>/dev/null ;;  # it leads its group
+    *acp-agent-stubborn*|*/agent-tool*) kill -KILL -- "-$p" 2>/dev/null ;;  # it leads its group
     *fleet_acp_host.py*) kill -KILL "$p" 2>/dev/null ;;
   esac; done
+  for p in ${TOOLPIDS:-}; do case $(ps -p "$p" -o args= 2>/dev/null) in *"$T/store-"*) kill -KILL "$p" 2>/dev/null ;; esac; done
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
   reap_run_procs "$T"; rm -rf "${T:?}"
   exit "$rc"
@@ -130,6 +131,62 @@ t "unclear holder of the agent's lock: not OK" [ "$rc:$(row b3)" = 1:live ]; t "
 t "unclear holder: it was left alone" runs "$BYSTANDER"
 kill "$BYSTANDER"; wait "$BYSTANDER" 2>/dev/null; BYSTANDER=
 out=$(lane park b3 --no-compact); t "unclear holder, once it is gone: OK" has "$out" "OK parked b3"
+
+# ---- (2b) issue #479: a command the agent runs in its own process group and that ignores TERM, which ending the agent's
+# group doesn't reach. tool.pid is that command; "side" mode also starts one that is registered as a side run
+cat > "$T/agent-tool" <<'X'
+#!/usr/bin/env python3
+import os, subprocess, sys
+TOOL = "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(300)"
+store = os.environ["STUB_ACP_STORE"]
+for name in ["tool"] + (["side"] if os.environ.get("TOOLS") == "side" else []):
+    subprocess.Popen([sys.executable, "-c", TOOL, os.path.join(store, name + ".pid")], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if os.environ.get("TOOLS") == "park":  # a park that this lane starts itself, in its own process group
+    env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME")}
+    subprocess.Popen(["bash", "-c", 'while [ ! -e "$1/go" ]; do sleep 0.1; done; "$0" park "$2" --no-compact > "$1/self.out" 2>&1',
+                      os.environ["PARK_FLEET"], store, os.environ["PARK_NAME"]], env=env, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+sys.argv = [os.environ["STUB_AGENT"]]
+exec(compile(open(sys.argv[0]).read(), sys.argv[0], "exec"), dict(globals(), __file__=sys.argv[0]))
+X
+OLD_AGENT=$FLEET_ACP_AGENT_CMD; export FLEET_ACP_AGENT_CMD="python3 $T/agent-tool" STUB_AGENT=$HERE/stubs/acp-agent-stubborn
+TOOLPIDS=
+pidof() { local i; for i in $(seq 100); do [ -s "$STUB_ACP_STORE/$1.pid" ] && break; sleep 0.1; done; cat "$STUB_ACP_STORE/$1.pid"; }
+tup() { up "$1" "${2:-reads}" 10; TOOL=$(pidof tool); TOOLPIDS="$TOOLPIDS $TOOL"; t "$1: control, the agent's command runs" runs "${TOOL:-0}"; }
+tup d1; out=$(lane park d1 --no-compact); rc=$?
+t "command in its own group: park says OK" [ "$rc:$(row d1)" = 0:parked ]; ended "command in its own group"
+t "command in its own group: it is gone" gone "$TOOL"
+tup d2; mark d2 parked; out=$(lane park d2 --no-compact)
+t "the same, already marked parked: says it was ended" has "$out" "still ran and was ended"; t "the same, already marked parked: it is gone" gone "$TOOL"
+tup d3 late; kill -KILL "$HPID"; gone "$HPID"; t "host dead: control, the agent outlived it" runs "$APID"
+out=$(lane park d3 --no-compact); rc=$?
+t "host dead: park says OK" [ "$rc:$(row d3)" = 0:parked ]; ended "host dead"; t "host dead: the command is gone" gone "$TOOL"
+# --keep-sides keeps a side run that is the agent's own child, for park and for stop, and nothing else of the lane
+for verb in park marked stop; do
+  export TOOLS=side; tup "k$verb"; unset TOOLS; SIDE=$(pidof side); TOOLPIDS="$TOOLPIDS $SIDE"
+  python3 "$HERE/../lib/fleet_side.py" start --parent "k$verb" --host codex --pid "$SIDE" > /dev/null
+  [ "$verb" != marked ] || mark kmarked parked  # the side run's row still says running then
+  if [ "$verb" = stop ]; then out=$(lane stop kstop --keep-sides); else out=$(lane park "k$verb" --no-compact --keep-sides); fi
+  t "$verb --keep-sides: says OK" has "$out" "OK "; t "$verb --keep-sides: the side run still runs" runs "$SIDE"
+  t "$verb --keep-sides: the other command is gone" gone "$TOOL"
+done
+# a park the lane starts itself ends the lane and not itself
+export TOOLS=park PARK_FLEET=$FLEET PARK_NAME=e1; tup e1; unset TOOLS; : > "$STUB_ACP_STORE/go"
+for i in $(seq 300); do [ "$(row e1)" = parked ] && break; sleep 0.1; done
+t "a park inside the lane finishes" [ "$(row e1)" = parked ]; ended "a park inside the lane"; t "a park inside the lane: the command is gone" gone "$TOOL"
+# a command that can't be ended (the fake os.kill leaves it alone): no OK, and the next park looks at it again
+tup g1; mkdir -p "$T/site"; cat > "$T/site/sitecustomize.py" <<X
+import os
+real = os.kill
+os.kill = lambda p, s: None if p == $TOOL and s else real(p, s)
+X
+out=$(PYTHONPATH=$T/site lane park g1 --no-compact); rc=$?
+t "command that can't be ended: not OK, names it" [ "$rc:$(row g1):$(printf '%s' "$out" | grep -c "still runs: pid.* $TOOL")" = 1:live:1 ]
+t "command that can't be ended: control, it runs" runs "$TOOL"
+out=$(lane park g1 --no-compact); rc=$?
+t "the next park: OK" [ "$rc:$(row g1)" = 0:parked ]; t "the next park: the command is gone" gone "$TOOL"
+export FLEET_ACP_AGENT_CMD=$OLD_AGENT
 
 # ---- (3) a reopen replaces the files that lead to the last start's agent, so it ends that agent first
 again() { # label: reopen the lane in $L, whose old agent is $APID, then park it
