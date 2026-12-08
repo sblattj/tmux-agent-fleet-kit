@@ -60,29 +60,49 @@ stub_pids() { cat "$STUB_ACP_STORE"/pids.* 2>/dev/null | tr ' ' '\n' | grep . | 
 none_alive() { local p; for p in "$@"; do kill -0 "$p" 2>/dev/null && return 1; done; return 0; }
 printf '%s\n' 'reply STARTED' > "$T/first.txt"
 
+# The host and fixtures can use Python 3.9. Use the same candidates as
+# the launcher for the test's direct calls to the TOML builder.
+profile_python=
+while IFS= read -r candidate; do
+  if [ -x "$candidate" ] && "$candidate" -c 'import tomllib' >/dev/null 2>&1; then
+    profile_python=$candidate
+    break
+  fi
+done < <(type -aP python3; printf '%s\n' /opt/homebrew/bin/python3 /usr/local/bin/python3)
+if [ -z "$profile_python" ]; then
+  out=$("$FLEET" launch --dry-run --cli codex --dir "$T/work" --transport acp X1 prompt "$T/first.txt" 2>&1); rc=$?
+  t "Codex ACP requires Python 3.11+ when no TOML-capable Python is available" bash -c '
+    [ "$2" = 1 ] && [ "$(printf "%s\n" "$1" | wc -l)" -eq 1 ] &&
+      printf "%s\n" "$1" | grep -Fq "Python 3.11+ is required to read the Codex role profile"
+  ' _ "$out" "$rc"
+  t "ordinary Codex launch is still available" "$FLEET" launch --dry-run --cli codex --dir "$T/work" X1 prompt "$T/first.txt"
+  [ "$FAILS" = 0 ]
+  exit $?
+fi
+
 # ---- (1) the CODEX_CONFIG builder
-out=$(python3 "$CC" config --role worker --name w1 --state /st --mesh "$ROOT/lib/fleet_mesh.py" 2>"$T/cc.err"); rc=$?
+out=$("$profile_python" "$CC" config --role worker --name w1 --state /st --mesh "$ROOT/lib/fleet_mesh.py" 2>"$T/cc.err"); rc=$?
 t "builder: kit profile when none is installed (exit 0, a warning)" bash -c '[ "$1" = 0 ] && grep -q "not installed" "$2"' _ "$rc" "$T/cc.err"
 t "builder: role text from roles/worker.codex.toml" bash -c 'printf "%s" "$1" | jq -e ".developer_instructions | length > 100"' _ "$out"
 t "builder: the mesh is a full stdio server (this checkout's fleet_mesh.py serve)" bash -c 'printf "%s" "$1" | jq -e --arg m "$2" ".mcp_servers.fleet.args == [\$m, \"serve\"] and (.mcp_servers.fleet.command | length > 0)"' _ "$out" "$ROOT/lib/fleet_mesh.py"
 t "builder: the mesh env names the fleet, the lane and the role" bash -c 'printf "%s" "$1" | jq -e ".mcp_servers.fleet.env == {FLEET_STATE: \"/st\", FLEET_NAME: \"w1\", FLEET_ROLE: \"worker\"}"' _ "$out"
-want=$(python3 -c 'import sys, tomllib, json; print(json.dumps(tomllib.load(open(sys.argv[1], "rb"))["mcp_servers"]["fleet"]["enabled_tools"]))' "$ROOT/roles/worker.codex.toml")
+want=$("$profile_python" -c 'import sys, tomllib, json; print(json.dumps(tomllib.load(open(sys.argv[1], "rb"))["mcp_servers"]["fleet"]["enabled_tools"]))' "$ROOT/roles/worker.codex.toml")
 t "builder: the role's enabled_tools allowlist rides on the mesh" bash -c 'printf "%s" "$1" | jq -e --argjson w "$2" ".mcp_servers.fleet.enabled_tools == \$w and (\$w | length > 0)"' _ "$out" "$want"
 printf 'BOX RULES LINE\n' > "$T/rules.md"
-out=$(python3 "$CC" config --role worker --name w1 --state /st --mesh "$ROOT/lib/fleet_mesh.py" --rules "$T/rules.md" 2>/dev/null)
+out=$("$profile_python" "$CC" config --role worker --name w1 --state /st --mesh "$ROOT/lib/fleet_mesh.py" --rules "$T/rules.md" 2>/dev/null)
 t "builder: lanes-scope rules are appended to the kit profile's role text" bash -c 'printf "%s" "$1" | jq -e ".developer_instructions | endswith(\"BOX RULES LINE\n\")"' _ "$out"
 cat > "$CODEX_HOME/fleet-worker.config.toml" <<'TOML'
 developer_instructions = "INSTALLED ROLE TEXT"
 [mcp_servers.fleet]
 enabled_tools = ["peer_list"]
 TOML
-out=$(python3 "$CC" config --role worker --name w1 --state /st --mesh "$ROOT/lib/fleet_mesh.py" --rules "$T/rules.md" 2>"$T/cc.err")
+out=$("$profile_python" "$CC" config --role worker --name w1 --state /st --mesh "$ROOT/lib/fleet_mesh.py" --rules "$T/rules.md" 2>"$T/cc.err")
 t "builder: an installed profile wins (no warning, rules not appended twice)" bash -c 'printf "%s" "$1" | jq -e ".developer_instructions == \"INSTALLED ROLE TEXT\" and .mcp_servers.fleet.enabled_tools == [\"peer_list\"]" && ! grep -q . "$2"' _ "$out" "$T/cc.err"
 printf 'sandbox_mode = "read-only"\ndeveloper_instructions = "x"\n' > "$CODEX_HOME/fleet-worker.config.toml"
-out=$(python3 "$CC" config --role worker --name w1 --state /st --mesh "$ROOT/lib/fleet_mesh.py" 2>&1); rc=$?
+out=$("$profile_python" "$CC" config --role worker --name w1 --state /st --mesh "$ROOT/lib/fleet_mesh.py" 2>&1); rc=$?
 t "builder: a profile that sets sandbox_mode is refused (exit 2, FAIL)" bash -c '[ "$2" = 2 ] && printf "%s" "$1" | grep -q "^FAIL .*sandbox_mode"' _ "$out" "$rc"
 printf 'developer_instructions = "x\n' > "$CODEX_HOME/fleet-worker.config.toml"
-out=$(python3 "$CC" config --role worker --name w1 --state /st --mesh "$ROOT/lib/fleet_mesh.py" 2>&1); rc=$?
+out=$("$profile_python" "$CC" config --role worker --name w1 --state /st --mesh "$ROOT/lib/fleet_mesh.py" 2>&1); rc=$?
 t "builder: a broken profile fails loudly (exit 2)" bash -c '[ "$2" = 2 ] && printf "%s" "$1" | grep -q "^FAIL codex role profile"' _ "$out" "$rc"
 out=$("$FLEET" launch --dry-run --cli codex --dir "$T/work" --transport acp X1 prompt "$T/first.txt" 2>&1); rc=$?
 t "launch: a broken role profile stops the ACP launch" bash -c '[ "$2" != 0 ] && printf "%s" "$1" | grep -q "no CODEX_CONFIG for role"' _ "$out" "$rc"

@@ -187,7 +187,10 @@ def _default_relay_opener():
     ctx.verify_flags = ssl.create_default_context().verify_flags
     # OpenSSL's default-path loader ignores missing or unreadable sources and
     # still uses the other source. Never replace a failed override with system roots.
-    for name, path in (("cafile", paths.cafile), ("capath", paths.capath)):
+    # get_default_verify_paths() treats a directory list as a single path.
+    # OpenSSL treats SSL_CERT_DIR as a list on Unix.
+    directories = os.environ.get("SSL_CERT_DIR", paths.openssl_capath).split(os.pathsep)
+    for name, path in [("cafile", paths.cafile)] + [("capath", directory) for directory in directories]:
         if path:
             try:
                 ctx.load_verify_locations(**{name: path})

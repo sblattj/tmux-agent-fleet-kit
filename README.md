@@ -4,6 +4,8 @@ Run a small fleet of coding-agent sessions in tmux: a **ROUTE** desk that routes
 
 Needs: bash 3.2+, tmux 3.0+, jq, Python 3.9 or newer as `python3` on PATH (stdlib only), and the CLI you launch. The outer terminal does not matter: the kit only talks to tmux.
 
+Installers, update and doctor use Perl to enforce the Python startup deadline.
+
 Codex with `--transport acp` or `--needs browser` also needs Python 3.11 or newer to read TOML configuration.
 
 ## The layout

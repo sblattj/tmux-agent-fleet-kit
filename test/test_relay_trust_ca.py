@@ -219,6 +219,32 @@ class TrustOneCA(unittest.TestCase):
                 _, out = self.join("goodca", store, capath=capath)
                 self.assertJoined(out)
 
+    def test_default_directory_can_be_a_list(self):
+        empty_dir = os.path.join(self.state, "empty-dir")
+        ca_dir = os.path.join(self.state, "ca-dir")
+        for directory in (empty_dir, ca_dir):
+            os.mkdir(directory)
+        ca_hash = subprocess.check_output([OPENSSL, "x509", "-subject_hash", "-noout", "-in", self.good_ca],
+                                          text=True, timeout=30).strip()
+        shutil.copyfile(self.good_ca, os.path.join(ca_dir, ca_hash + ".0"))
+        _, out = self.join("goodca", self.empty, capath=empty_dir)
+        self.assertNotJoined(out, "certificate verify failed")
+        _, out = self.join("goodca", self.empty, capath=os.pathsep.join((empty_dir, ca_dir)))
+        self.assertJoined(out)
+
+    def test_private_file_replaces_default_roots(self):
+        code = """import sys, ssl, urllib.request
+sys.path.insert(0, sys.argv[1])
+from fleet_relay_agent import _default_relay_opener
+handler = next(h for h in _default_relay_opener().handlers if isinstance(h, urllib.request.HTTPSHandler))
+context = handler._context if handler._context is not None else ssl.create_default_context()
+expected = ssl.PEM_cert_to_DER_cert(open(sys.argv[2]).read())
+assert context.get_ca_certs(binary_form=True) == [expected], context.cert_store_stats()
+"""
+        p = subprocess.run([sys.executable, "-c", code, LIB, self.good_ca],
+                           env=self.env(self.good_ca), capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
     def test_green_malformed_ca_passes_with_option(self):
         _, out = self.join("badca", self.store_bad, "--trust-ca-file", self.bad_ca)
         self.assertJoined(out)

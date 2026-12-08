@@ -29,19 +29,77 @@
 
 # This check lives here so curl | bash can run it before cloning the checkout.
 # Installed entry points source this file for the same check.
-# Resolve and probe the python3 that the shell entry points will use.
-# The probe must run even on versions too old to load the kit's Python modules.
 fleet_python_check() {
-  local python result version
+  local python result version status=0 line count=0
+  # Startup can be slow on a busy machine. Give the version probe 15 seconds.
+  local limit=15
   python=$(type -P python3) || {
     printf 'python3 is missing from PATH (Python 3.9 or newer is required)\n' >&2
     return 1
   }
-  if result=$("$python" -B -c '
+  # Drain the probe streams inside the deadline: a shim can exit while one
+  # of its children still has the pipes open. Only Perl writes to $(...).
+  result=$(perl -MIO::Select -MPOSIX=setpgid,WNOHANG -e '
+    my $limit = shift;
+    pipe(my $out, my $stdout) or die "cannot capture version probe output: $!";
+    pipe(my $err, my $stderr) or die "cannot capture version probe errors: $!";
+    my $pid = fork();
+    defined $pid or die "cannot start version probe: $!";
+    if (!$pid) {
+      setpgid(0, 0) == 0 or die "cannot isolate version probe: $!";
+      close $out;
+      close $err;
+      open STDOUT, ">&", $stdout or die "cannot redirect version probe output: $!";
+      open STDERR, ">&", $stderr or die "cannot redirect version probe errors: $!";
+      close $stdout;
+      close $stderr;
+      exec @ARGV or exit 127;
+    }
+    close $stdout;
+    close $stderr;
+    setpgid($pid, $pid);
+    my $stop = sub {
+      kill "KILL", -$pid;
+      waitpid $pid, WNOHANG;
+      exit shift;
+    };
+    $SIG{ALRM} = sub { $stop->(124) };
+    $SIG{HUP}  = sub { $stop->(129) };
+    $SIG{INT}  = sub { $stop->(130) };
+    $SIG{TERM} = sub { $stop->(143) };
+    alarm $limit;
+    my $streams = IO::Select->new($out, $err);
+    my %captured = map { fileno($_) => "" } ($out, $err);
+    while ($streams->count) {
+      for my $stream ($streams->can_read) {
+        my $buffer = \$captured{fileno($stream)};
+        if (sysread($stream, my $chunk, 4096)) {
+          $$buffer .= substr($chunk, 0, 4096 - length($$buffer));
+        } else {
+          $streams->remove($stream);
+        }
+      }
+    }
+    waitpid $pid, 0;
+    my $result = $?;
+    alarm 0;
+    # Also clean up descendants that closed their output but kept running.
+    kill "KILL", -$pid;
+    my $code = ($result & 127) ? 128 + ($result & 127) : $result >> 8;
+    my $output = $captured{fileno($out)};
+    my $errors = $captured{fileno($err)};
+    print $code ? ($errors || $output) : $output;
+    exit($code == 124 ? 1 : $code);
+  ' "$limit" "$python" -B -c '
 import sys
 print("supported" if sys.version_info >= (3, 9) else "unsupported",
       ".".join(map(str, sys.version_info[:3])))
-' </dev/null 2>/dev/null); then
+' </dev/null 2>&1) || status=$?
+  if [ "$status" = 124 ]; then
+    printf 'python3 at %s did not answer within %s seconds (Python 3.9 or newer is required)\n' "$python" "$limit" >&2
+    return 1
+  fi
+  if [ "$status" = 0 ]; then
     version=${result#* }
     if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       case $result in
@@ -54,6 +112,11 @@ print("supported" if sys.version_info >= (3, 9) else "unsupported",
     fi
   fi
   printf 'python3 at %s could not report its version (Python 3.9 or newer is required)\n' "$python" >&2
+  while IFS= read -r line; do
+    [ -z "$line" ] || printf '%s\n' "$line" >&2
+    count=$((count + 1))
+    [ "$count" -lt 3 ] || break
+  done <<< "$result"
   return 1
 }
 
