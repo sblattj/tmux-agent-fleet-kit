@@ -22,7 +22,7 @@ CLI (the shell callers, through lib/fleet_pane_owner.sh):
   fleet_pane_owner.py alive               prints the name of every roster lane whose pane is own or unknown
   --no-dead                               a pane kept by remain-on-exit after its process ended counts as gone
 
-Env: FLEET_STATE, FLEET_TMUX_SOCKET. Python 3.8+, stdlib only."""
+Env: FLEET_STATE, FLEET_TMUX_SOCKET. Python 3.9+, stdlib only."""
 import collections
 import json
 import os

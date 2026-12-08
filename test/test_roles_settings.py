@@ -2,7 +2,7 @@
 
 No file means the kit defaults (today's behavior); a file beats the kit; a bad file fails `fleet roles check` and
 `fleet doctor roles` with the line and key, and is ignored whole (kit defaults) everywhere else. The parser runs on
-python 3.8+ without tomllib, so this file also runs the core under /usr/bin/python3 when it is there.
+python 3.9+ without tomllib, so this file also runs the core under /usr/bin/python3 when it is there.
 The launch, desks, idle_park and tick wiring are in test_roles_launch.sh, test_roles_desks.sh,
 test_roles_idle_park.sh and test_roles_tick_hooks.py.
 

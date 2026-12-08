@@ -69,7 +69,7 @@ Every claim cites `file:LINE (symbol)` on a05a595.
   - "the only place the human answers" is DECISIONS (README.md:3, `roles/desk.md:3`);
   - every role denies AskUserQuestion (README.md:72);
   - "the only network call is the plugin `git clone`" (README.md:204);
-  - Python 3.8+ stdlib only (INTERFACES.md:4).
+  - Python 3.9+ stdlib only (INTERFACES.md:4).
 
 ## 2. The four desks
 

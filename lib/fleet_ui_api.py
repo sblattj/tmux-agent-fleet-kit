@@ -19,7 +19,7 @@ keeps its function signature. A function named in its module's STUBS tuple raise
   fleet_ui_auto.set_auto(ctx, body)                          POST /api/v1/auto
 
 Each function returns (status, body dict). ApiError(status, code, detail) is the way to refuse. ctx is a Ctx: the
-state dir and helpers, so tests and modules never read the live fleet by accident. Python 3.8+ stdlib only.
+state dir and helpers, so tests and modules never read the live fleet by accident. Python 3.9+ stdlib only.
 """
 import hashlib
 import json

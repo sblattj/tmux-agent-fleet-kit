@@ -7,7 +7,7 @@ this module is the one place the hub (GET/POST /api/v1/auto) and the standalone 
   flip(body, only=None)           POST body {"desk": "watch"|"learn"|"listen"|"all", "on": bool, "for": "2h"?} -> same shape
                                   `only` pins a standalone page to its own desk (a body naming another desk is a 400)
 
-Every flip is by "ui". Bad input raises ValueError (the callers answer 400). Python 3.8+ stdlib only.
+Every flip is by "ui". Bad input raises ValueError (the callers answer 400). Python 3.9+ stdlib only.
 """
 import os
 import sys

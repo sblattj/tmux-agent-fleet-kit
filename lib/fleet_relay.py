@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet relay core (issue #93): peer_send to NAME@FLEET, a lane in another fleet on another host.
 
-Python 3.8+ stdlib only. Neither fleet opens a listening socket: both reach one store-and-forward relay outbound.
+Python 3.9+ stdlib only. Neither fleet opens a listening socket: both reach one store-and-forward relay outbound.
 This module is the part that does not depend on the relay backend:
 
   - relay.json ($FLEET_STATE/relay.json, or $FLEET_RELAY_CONFIG): this fleet's name and X25519 key file, the relay's

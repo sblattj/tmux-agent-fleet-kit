@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet decisions: the DECISIONS UI. A second front end on the desk's state, never a new source of truth.
 
-Python 3.8+ stdlib only. Reads decisions.jsonl, the desk goal file (openCalls[], or legacy openForHuman[]), decisions-log.jsonl,
+Python 3.9+ stdlib only. Reads decisions.jsonl, the desk goal file (openCalls[], or legacy openForHuman[]), decisions-log.jsonl,
 decisions-reports.jsonl and the roster; writes only through the desk's own paths (fleet_mesh mark/deliver,
 desk.sh answer/revise), so the desk pane and the UI end in the same state.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Side runs follow their parent's lifecycle (issue #18). Python 3.8+ stdlib only.
+"""Side runs follow their parent's lifecycle (issue #18). Python 3.9+ stdlib only.
 
 stop_for_parent(name, keep=False) -> [rows]   park/stop: kill every running side run of NAME (status=killed), or with
                                               keep=True leave them alive and mark them status=orphan.

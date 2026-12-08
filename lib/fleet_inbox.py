@@ -74,7 +74,7 @@ def config_path():
 
 
 def parse_subset(text):
-    """The TOML this file needs, for python3 without tomllib (3.8-3.10): [sources.NAME] headers, key = a string, a
+    """The TOML this file needs, for python3 without tomllib (3.9-3.10): [sources.NAME] headers, key = a string, a
     number or a one-line list of strings. ValueError names the line."""
     doc, cur = {}, None
     for n, raw in enumerate(text.splitlines(), 1):

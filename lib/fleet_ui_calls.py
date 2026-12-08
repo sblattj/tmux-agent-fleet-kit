@@ -4,7 +4,7 @@
 calls lists the open rows of decisions.jsonl, oldest first, with their options parsed into cards. answer types the
 human's short answer into the decide desk's pane through fleet_ui_input.type_input, the same path as /input. This
 module never writes decisions.jsonl or decisions-log.jsonl: DECIDE records the answer as it does for anything the
-human types (Q339). Python 3.8+ stdlib only. Reads state only through ctx (ctx.state, ctx.mesh)."""
+human types (Q339). Python 3.9+ stdlib only. Reads state only through ctx (ctx.state, ctx.mesh)."""
 import json
 import os
 import sys

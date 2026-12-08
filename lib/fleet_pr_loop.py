@@ -59,7 +59,7 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
 States: waiting-on-us | waiting-on-them | done. Registry: $FLEET_STATE/pr-loops.json (flock + tmp/rename).
 Snapshot schema: INTERFACES.md "PR loops". Env: FLEET_PR_LOOP_TICKET_RE (default [A-Z][A-Z0-9]+-\\d+|#\\d+),
 FLEET_BIN (the fleet command; default bin/fleet next to this lib).
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import argparse
 import contextlib

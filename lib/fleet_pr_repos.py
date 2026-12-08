@@ -28,7 +28,7 @@ The human can also run, in their own shell (agent roles but DECIDE are refused):
 State: $FLEET_STATE/pr-sweep/repos-ask.json {"pending": {callId, offered, at}, "offered": [...], "lastCallId",
 "lastOutcome"}. watch.json is rewritten in place (tmp + rename, mode kept); a file with comments is never
 rewritten: the suggestion still shows in `repos ls` and the call, and accept says to edit the file by hand.
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import datetime
 import json

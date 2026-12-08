@@ -8,7 +8,7 @@ is not backed by its row's quote is dropped and counted (Q696). Only taught rows
 Showing a lesson records it seen (seen.jsonl, the human only, Q695): the 24 h proof clock starts there and only then
 do that row's cards come due. --preview shows the same lesson and records nothing.
 
-Python 3.8+ stdlib only. Reads and writes only through lib/fleet_learn.py.
+Python 3.9+ stdlib only. Reads and writes only through lib/fleet_learn.py.
 """
 import datetime
 import json

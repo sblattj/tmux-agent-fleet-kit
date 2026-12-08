@@ -9,7 +9,7 @@ LEARN keeps two small things no source can derive, in zoom.jsonl (append-only, k
 the subject map (which topics, lanes, repos, tags or rows belong to "Garden app") and the replaced rows (L12 is out
 of date, L40 says how it is now).
 
-Python 3.8+ stdlib only. Reads and writes only through lib/fleet_learn.py.
+Python 3.9+ stdlib only. Reads and writes only through lib/fleet_learn.py.
 """
 import datetime
 import fnmatch

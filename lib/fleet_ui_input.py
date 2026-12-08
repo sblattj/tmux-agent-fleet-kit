@@ -8,7 +8,7 @@
 
 /input is the human's own input, so FLEET_NO_TYPE_ROLES does not apply (it types into DECIDE's pane, Q339), but it
 never types over the human's keys: it takes the pane lock, refuses a pane whose input box is not empty, and presses
-Enter only once the box reads back exactly the text. Python 3.8+ stdlib only. Lanes come from ctx's roster."""
+Enter only once the box reads back exactly the text. Python 3.9+ stdlib only. Lanes come from ctx's roster."""
 import hashlib
 import json
 import os

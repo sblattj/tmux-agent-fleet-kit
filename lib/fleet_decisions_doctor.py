@@ -21,7 +21,7 @@ working copy under the same id. The doctor reads both and lists what breaks that
                                      dropped -> taken verbatim onto the desk.
                                      dupid is reported only. Runs `fleet-goal check` on the goal file after.
 
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import datetime
 import json

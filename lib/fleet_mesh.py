@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet-mesh: stdio MCP server + CLI for peer messaging and decisions between fleet lanes.
 
-Python 3.8+ stdlib only. See INTERFACES.md for the contract.
+Python 3.9+ stdlib only. See INTERFACES.md for the contract.
   fleet_mesh.py serve | send <from> <to> <text> | inbox <name> | roster | mirror (hook JSON on stdin)
                 | wake-later <to> | pane-state <pane> | agy-ready <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version
                 | decision get <id> | decision mark <id> <answer> [status] | decision append < row.json

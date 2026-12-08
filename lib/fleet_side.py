@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet side: track runs a lane starts outside the fleet's tmux panes (codex, agy, gemini, ach run, ...).
 
-Python 3.8+ stdlib only. See INTERFACES.md ("Side runs") for the contract.
+Python 3.9+ stdlib only. See INTERFACES.md ("Side runs") for the contract.
   fleet_side.py start --parent NAME --host H [--model M] --pid PID [--log P] [--result P] [--bound 30m]
                 [--session-id ID]
               | end ID [--status done|failed] [--exit N]

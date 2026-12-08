@@ -15,7 +15,7 @@ Guards:
 An answer records the rev it was given against (`answeredRev`); stale_note() words the "answered rev 1, now rev 2"
 warning the relay carries. count_by_lane_day() is LEARN's per-asker-lane signal (a signal, never a block).
 
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 
   python3 lib/fleet_revisions.py count [--days N] [--json]   revisions per asker lane per day, from decisions.jsonl
                                                              and the desk goal file

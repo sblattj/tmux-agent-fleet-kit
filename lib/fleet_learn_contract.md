@@ -2,7 +2,7 @@
 
 The LEARN ledger's on-disk layout, row schemas, `snapshot()` shape and the Python API other lanes call.
 Source: docs/design/four-desks.md 4.1 to 4.5. Owner: the phase 3 lane (`lib/fleet_learn*.py`, `bin/fleet-learn`).
-Python 3.8+ stdlib only. Everything lives under `$FLEET_STATE/learn/`; no other module writes there directly.
+Python 3.9+ stdlib only. Everything lives under `$FLEET_STATE/learn/`; no other module writes there directly.
 Other lanes call the API below (import `fleet_learn` from `lib/`) or the CLI; they never append to these files.
 
 ## Files (4.5)

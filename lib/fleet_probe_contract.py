@@ -2,7 +2,7 @@
 decisions-log rows DECIDE writes alone, and the fixed `fleet probe` read verbs.
 
 Spec: docs/design/four-desks.md section 2.5 and the phase 4 row of section 7. Owner: kit-lander; phase 4 builds
-against it. Python 3.8+ stdlib only, no I/O.
+against it. Python 3.9+ stdlib only, no I/O.
 """
 import os
 import re

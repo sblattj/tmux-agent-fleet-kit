@@ -33,7 +33,7 @@ Ledgers (append-only JSONL, each key once):
   python3 lib/fleet_stale.py candidates    JSON lines for a `candidates` refresh source (kind "stale")
   python3 lib/fleet_stale.py scan          what WATCH would flag now, without writing (debug)
 
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import datetime
 import json

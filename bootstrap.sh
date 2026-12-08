@@ -25,7 +25,37 @@
 # Piped from curl there is no checkout: the kit is cloned to $FLEET_KIT_DIR (default ~/.local/share/tmux-agent-fleet-kit)
 # from $FLEET_KIT_REPO, and that clone's bootstrap.sh takes over. An existing clone is reused, never pulled.
 #
-# Safe for curl | bash: everything sits in one function called on the last line, so a cut-off download runs nothing.
+# Safe for curl | bash: the entry point runs at the end, so a cut-off download runs nothing.
+
+# This check lives here so curl | bash can run it before cloning the checkout.
+# Installed entry points source this file for the same check.
+# Resolve and probe the python3 that the shell entry points will use.
+# The probe must run even on versions too old to load the kit's Python modules.
+fleet_python_check() {
+  local python result version
+  python=$(type -P python3) || {
+    printf 'python3 is missing from PATH (Python 3.9 or newer is required)\n' >&2
+    return 1
+  }
+  if result=$("$python" -B -c '
+import sys
+print("supported" if sys.version_info >= (3, 9) else "unsupported",
+      ".".join(map(str, sys.version_info[:3])))
+' </dev/null 2>/dev/null); then
+    version=${result#* }
+    if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      case $result in
+        "supported $version") return 0 ;;
+        "unsupported $version")
+          printf 'python3 at %s is Python %s (Python 3.9 or newer is required)\n' "$python" "$version" >&2
+          return 1
+          ;;
+      esac
+    fi
+  fi
+  printf 'python3 at %s could not report its version (Python 3.9 or newer is required)\n' "$python" >&2
+  return 1
+}
 
 fleet_bootstrap() {
   set -u
@@ -42,6 +72,11 @@ fleet_bootstrap() {
       *) echo "ERROR: unknown arg $1 (see --help)" >&2; return 2 ;;
     esac
   done
+
+  local python_error
+  if [ "$verify" = 0 ]; then
+    python_error=$(fleet_python_check 2>&1) || { fb_fail "$python_error"; return 1; }
+  fi
 
   # ---- the kit: this checkout, or a clone when piped from curl
   local src=${BASH_SOURCE[0]:-} kit=
@@ -70,6 +105,10 @@ fleet_bootstrap() {
   if [ "$verify" = 1 ]; then "$fleet" remote verify; return $?; fi
 
   local state=${FLEET_STATE:-$HOME/.local/state/fleet} bad=0
+  # Markers that mean "a dotfiles tool owns this file": never edit it, print the line instead.
+  local FB_MANAGED_RE='dotfiles|chezmoi|yadm|home-manager|nix-darwin|stow|managed by|do not edit'
+  local FB_BEGIN='# >>> fleet bootstrap: brew bin on the non-interactive ssh PATH (tmux-agent-fleet-kit) >>>'
+  local FB_END='# <<< fleet bootstrap <<<'
   local root_script=$state/bootstrap-root.sh
   [ "$dry" = 0 ] || echo "==> dry run: every step is printed, nothing is written"
 
@@ -168,11 +207,6 @@ fb_plan() { printf '    [dry-run] %s\n' "$*"; }
 fb_fail() { printf 'FAIL %s\n' "$*" >&2; }
 fb_usage() { sed -n '2,29p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | sed 's/^# \{0,1\}//' | grep . || echo "usage: bootstrap.sh [--dry-run] [--verify] [--no-desks] [--cli C] [--pubkey KEY|FILE]"; }
 
-# Markers that mean "a dotfiles tool owns this file": never edit it, print the line instead.
-FB_MANAGED_RE='dotfiles|chezmoi|yadm|home-manager|nix-darwin|stow|managed by|do not edit'
-FB_BEGIN='# >>> fleet bootstrap: brew bin on the non-interactive ssh PATH (tmux-agent-fleet-kit) >>>'
-FB_END='# <<< fleet bootstrap <<<'
-
 fb_ssh_path() { # fleet dry: tmux and mosh-server on the ssh PATH, via ~/.zshenv when needed
   local fleet=$1 dry=$2 bin sh line f=$HOME/.zshenv
   if "$fleet" remote ssh-path --check >/dev/null 2>&1; then
@@ -207,4 +241,7 @@ fb_ssh_path() { # fleet dry: tmux and mosh-server on the ssh PATH, via ~/.zshenv
   return 0
 }
 
-fleet_bootstrap "$@"
+# Run as a file or on stdin, and only define helpers when sourced.
+if [ -z "${BASH_SOURCE[0]:-}" ] || [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  fleet_bootstrap "$@"
+fi

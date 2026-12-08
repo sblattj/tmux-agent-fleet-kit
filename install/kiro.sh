@@ -20,6 +20,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+fc_require_python
 fc_need jq
 KH=${KIRO_HOME:-$HOME/.kiro}
 

@@ -14,7 +14,7 @@ A plain owner/repo#N names no host. where(ref, host) looks, in this order, and n
   5. GitHub, as before #405
 
 read(entry, ref) is one GET of the pull request with the entry's own credentials. Every failure is a RuntimeError that
-names the host, since that is what each caller turns into a refusal. Python 3.8+ stdlib only.
+names the host, since that is what each caller turns into a refusal. Python 3.9+ stdlib only.
 """
 import os
 import sys

@@ -24,7 +24,7 @@ that ledger. Cache: $FLEET_STATE/pr-sweep/repos-rank.json (the last result; a ru
 and --no-write leave it alone). WATCH refreshes it in its pass when older than
 prSweep.rankEveryHours (default 24, 0 = off; refresh_if_due), and fleet_pr_repos.reconcile reads it (ranked(), no
 network) so the sweep's repo call is ordered by rank and shows the numbers. A cache older than MAX_AGE_DAYS is ignored.
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import datetime
 import json

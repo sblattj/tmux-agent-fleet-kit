@@ -30,7 +30,7 @@ path, and appended to the route's spool $FLEET_STATE/watch/webhook/<name>.jsonl.
 source like any other: poll() drains the spool (cursor = byte offset) into the normal pipeline, so seen.db dedupe on
 the eid makes webhook plus poll yield one event (the poll becomes a catch-up).
 
-Python 3.8+ stdlib only. CLI: python3 lib/watch_sources/webhook.py serve [--config watch.json]
+Python 3.9+ stdlib only. CLI: python3 lib/watch_sources/webhook.py serve [--config watch.json]
 """
 import argparse
 import base64

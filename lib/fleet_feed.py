@@ -6,7 +6,7 @@
                    [--parent LANE] [--bound 12h]
   fleet feed ls | stop N | status N
 
-Python 3.8+ stdlib only. `start` checks the token file, writes $FLEET_STATE/feeds/<name>/config.json (no token, only
+Python 3.9+ stdlib only. `start` checks the token file, writes $FLEET_STATE/feeds/<name>/config.json (no token, only
 its path) and launches the poller detached under the side-run supervisor (`fleet side run --host feed --model <name>
 -- python3 lib/fleet_feed.py _run --dir <feed dir>`), so it outlives the pane or tool call that started it and shows in
 `fleet side ls`. The poller (`_run`) appends each new line to feeds/<name>/transcript.jsonl in a shape

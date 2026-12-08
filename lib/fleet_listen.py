@@ -2,7 +2,7 @@
 """fleet-listen: the LISTEN UI (issue #208; the WATCH UI before it). A tmux pane that follows a live call or chat
 and routes what it hears.
 
-Python 3.8+ stdlib only. Contract in INTERFACES.md ("LISTEN UI").
+Python 3.9+ stdlib only. Contract in INTERFACES.md ("LISTEN UI").
 
   fleet_listen.py [--source file|stdin|command|replay] [ARG] [--speakers "A,B"] [--config FILE]
                   [--speed N] [--poll SEC] [--title T] [--name NAME] [--page] [--port N]

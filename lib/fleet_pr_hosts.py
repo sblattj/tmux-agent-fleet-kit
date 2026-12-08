@@ -54,7 +54,7 @@ assignee = currentUser() AND resolution = Unresolved over REST, same auth block 
 workitemsbatch for the fields; the two-step pattern and UTC dates of watch_sources/ado.py). Every ado call is a GET,
 or a POST that only reads (WIQL, batch): no votes, comments or completes.
 
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import base64
 import contextlib

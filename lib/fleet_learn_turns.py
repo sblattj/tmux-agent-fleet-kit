@@ -15,7 +15,7 @@ Like the role check, this is a norm, not a security boundary: an agent that can 
 turn. A CLI with no UserPromptSubmit hook (codex, kiro, opencode, agy) logs no turns, so LEARN's verbs fail closed
 there and the human runs them in their own shell.
 
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import json
 import os

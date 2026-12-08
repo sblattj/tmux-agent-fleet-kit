@@ -2,7 +2,7 @@
 
 Run a small fleet of coding-agent sessions in tmux: a **ROUTE** desk that routes work and never asks questions, a **DECIDE** desk that is the only place the human answers, **WATCH**, **LEARN** and **LISTEN** desks, and **goal lanes** that each start inside a goal locked to a living goal file. Works with Claude Code, Codex CLI, OpenCode v1, Kiro CLI (v3 engine) and Antigravity CLI (`agy`), alone or mixed.
 
-Needs: bash 3.2+, tmux 3.0+, jq, python3 (stdlib only), and the CLI you launch. The outer terminal does not matter: the kit only talks to tmux.
+Needs: bash 3.2+, tmux 3.0+, jq, Python 3.9 or newer as `python3` on PATH (stdlib only), and the CLI you launch. The outer terminal does not matter: the kit only talks to tmux.
 
 ## The layout
 
@@ -192,6 +192,10 @@ tafk update                                       # move to the latest release, 
 ```
 
 `fleet update` is the same command. It finds the latest release tag (the highest `vX.Y.Z`; prerelease tags like `v1.0.0-rc.1` don't count) and never moves backwards: a kit already at or past it prints `already at vX.Y.Z`, exits 0 and changes nothing.
+
+Before updating from an older release, run `python3 -c 'import sys; print(sys.executable, sys.version.split()[0])'` in the shell that will run the update. If it reports anything below 3.9 or fails, put a working Python 3.9 or newer first on PATH and repeat the check before running `fleet update`.
+
+An older updater can fetch the tag and move Git HEAD and the kit files, or swap in a copied tree and keep a `<dir>.prev-vOLD` backup. It refreshes the bin links before the new kit's rules refresh checks Python. The rules and migration state stay as they were if that check refuses, even if the older updater still prints `updated:`. After fixing PATH, run `fleet update --check`. If it reports a pending migration, run `fleet update` to finish it and refresh the rules. Otherwise run `fleet rules refresh` to finish the skipped rules refresh.
 
 - **A git checkout** (the clone the Quick start makes): the current version is the nearest `vX.Y.Z` tag at HEAD, the latest is the highest one on `origin` (`git ls-remote`, no GitHub login needed). It fetches that tag and fast-forwards the current branch to it (`git merge --ff-only`; a detached HEAD moves to the tag). It refuses, exits 1 and changes nothing when the tree is dirty (anything in `git status --porcelain`, untracked files too), when HEAD isn't an ancestor of the tag (diverged: rebase or reset it yourself), or when `origin` can't be reached.
 - **A copied tree** (no `.git`, for example an unpacked release tarball): the current version is its `VERSION` file, the latest is the GitHub releases API's `tag_name`. It downloads that tag's tarball next to the tree, checks the `VERSION` inside, then swaps it in with two renames and keeps the old tree beside it as `<dir>.prev-vOLD` (the swap rolls back if the second rename fails). Offline or a bad tarball: exit 1, nothing changed. A tree with neither `.git` nor `VERSION` can't tell its version, so reinstall it: clone the repo and run its `install/<cli>.sh`.
@@ -494,7 +498,7 @@ The kit has no scheduler: `wake` and `register_renew` run only when ROUTE runs `
 
 LAST-ACTIVE in `fleet tick`, which `wake`, `idle_park`, `fleet cleanup` and `fleet night` all read, is the lane's own (#401): now while a turn runs, else the newest of its launch and its CLI's session record (Claude's session status and subagent transcripts, the Codex rollout, the OpenCode server, the Kiro session, the agy transcript, an ACP lane's host status). tmux has one activity time for all panes of a window, so it is used only when those records can't say whether a turn runs; the lane then looks active rather than idle.
 
-`fleet roles show [--json]` prints the resolved settings per role and model and effort defaults per CLI. `fleet roles get SETTING [ROLE] [--cli C] [--source] [--why]` reads one setting, with its source and reason on request, and `fleet roles check` (or `fleet doctor roles`, which also prints the table) validates the file and fails with `roles.toml:LINE: key KEY: why` on a typo, an unknown key, a bad duration, `idle_park` for ROUTE, DECIDE or a worker, `expiry` for a desk other than AUTH, or a `desks` list without ROUTE and DECIDE. `fleet doctor install` lists it as one item (`invalid` is a finding). A launch, `fleet desks up` or tick that finds a bad file warns once on stderr and uses the kit defaults for every setting; it never half-applies a file. The parser is a small TOML subset (tables, strings, integers, booleans, one-line string lists, comments) that runs on python 3.8+ without `tomllib`.
+`fleet roles show [--json]` prints the resolved settings per role and model and effort defaults per CLI. `fleet roles get SETTING [ROLE] [--cli C] [--source] [--why]` reads one setting, with its source and reason on request, and `fleet roles check` (or `fleet doctor roles`, which also prints the table) validates the file and fails with `roles.toml:LINE: key KEY: why` on a typo, an unknown key, a bad duration, `idle_park` for ROUTE, DECIDE or a worker, `expiry` for a desk other than AUTH, or a `desks` list without ROUTE and DECIDE. `fleet doctor install` lists it as one item (`invalid` is a finding). A launch, `fleet desks up` or tick that finds a bad file warns once on stderr and uses the kit defaults for every setting; it never half-applies a file. The parser is a small TOML subset (tables, strings, integers, booleans, one-line string lists, comments) that runs on python 3.9+ without `tomllib`.
 
 ### Claude account dialog
 
@@ -959,7 +963,7 @@ Config `$FLEET_STATE/decisions-ui.json` (all optional):
                     {"kind": "candidates", "run": "my-matcher", "label": "matcher"}]}
 ```
 
-`jsonl` and `command` sources yield lines (JSON with `text`, `at`, `id`, or plain text) that name a call id; `candidates` yields `{id, quote, path, kind}` rows whose quote must appear verbatim in `path`. Python 3.8+ stdlib only, one static HTML file (`lib/decisions-ui.html`).
+`jsonl` and `command` sources yield lines (JSON with `text`, `at`, `id`, or plain text) that name a call id; `candidates` yields `{id, quote, path, kind}` rows whose quote must appear verbatim in `path`. Python 3.9+ stdlib only, one static HTML file (`lib/decisions-ui.html`).
 
 ### Tabling calls and work
 
@@ -1098,7 +1102,7 @@ curl -fsSL https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/b
 curl -fsSL https://raw.githubusercontent.com/sblattj/tmux-agent-fleet-kit/main/bootstrap.sh | bash -s -- --dry-run   # print every step, change nothing
 ```
 
-Piped from curl, it clones the kit to `~/.local/share/tmux-agent-fleet-kit` (`FLEET_KIT_DIR` overrides it; an existing clone is reused, never pulled), then runs that clone's `bootstrap.sh`. The whole script is one function called on its last line, so a cut-off download runs nothing. From a checkout, `fleet bootstrap` runs the same steps with the same flags: `--dry-run`, `--verify`, `--no-desks`, `--cli C`, `--pubkey KEY|FILE`. It is idempotent and prints every step.
+Bootstrap requires a working Python 3.9 or newer as `python3` on PATH before it installs anything. Piped from curl, it clones the kit to `~/.local/share/tmux-agent-fleet-kit` (`FLEET_KIT_DIR` overrides it; an existing clone is reused, never pulled), then runs that clone's `bootstrap.sh`. Bootstrap starts at the end of the script, so a cut-off download runs nothing. From a checkout, `fleet bootstrap` runs the same steps with the same flags: `--dry-run`, `--verify`, `--no-desks`, `--cli C`, `--pubkey KEY|FILE`. It is idempotent and prints every step.
 
 **The no-sudo half**, in order:
 1. `brew install` whichever of `tmux`, `mosh` and `jq` are missing. No Docker: if you want containers, use OrbStack.

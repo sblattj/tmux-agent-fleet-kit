@@ -34,7 +34,9 @@ g checkout -q -B fixture "$(git -C "$ROOT" rev-parse 'v0.73.1^{commit}')"
 cp "$bridge/bin/fleet-update" "$tmp/src/bin/fleet-update"
 cp "$bridge/install/rules.sh" "$tmp/src/install/rules.sh"
 printf '0.99.0\n' > "$tmp/src/VERSION"
-g add VERSION bin/fleet-update install/rules.sh
+cp "$bridge/bootstrap.sh" "$tmp/src/bootstrap.sh"
+cp "$bridge/install/common.sh" "$tmp/src/install/common.sh"
+g add VERSION bin/fleet-update bootstrap.sh install/common.sh install/rules.sh
 g commit -qm bridge
 g tag -a v0.99.0 -m bridge
 
@@ -457,7 +459,7 @@ missing_python() {
   rc=0
   out=$(case_env bash "$kit/bin/fleet-update" 2>&1) || rc=$?
   assert 'missing Python fails before Git update' test "$rc" = 1
-  assert 'missing Python identifies the preflight failure' has "$out" 'migration preview failed'
+  assert 'missing Python identifies the preflight failure' has "$out" 'python3 is missing from PATH'
   assert 'missing Python leaves the kit and state byte for byte unchanged' test "$(snapshot kit-state)" = "$before"
 }
 

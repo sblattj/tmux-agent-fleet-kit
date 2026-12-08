@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+fc_require_python
 CXH=${CODEX_HOME:-$HOME/.codex}
 CFG=$CXH/config.toml
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}

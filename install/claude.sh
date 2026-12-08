@@ -50,6 +50,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+fc_require_python
 fc_need jq
 CLAUDE_BIN=${FLEET_CLAUDE_BIN:-claude}
 

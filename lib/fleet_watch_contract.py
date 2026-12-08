@@ -3,7 +3,7 @@
 Spec: docs/design/four-desks.md sections 3.1 (interface, Event), 3.3 (config), 3.4 (credentials), 3.6 (dedupe, bounds)
 and 6 (state files). Every WATCH lane builds against this file; change it only through kit-lander.
 
-Python 3.8+ stdlib only. Nothing here does network or file I/O except load_config (reads one file) and
+Python 3.9+ stdlib only. Nothing here does network or file I/O except load_config (reads one file) and
 load_source (imports a module).
 
 Naming note: the 3.1 example Event has the key "kind" twice (source kind "jira" and routing kind "fyi"). Here the

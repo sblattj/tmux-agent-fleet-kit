@@ -3,7 +3,7 @@
 
   fleet side run [--parent NAME] --host H [--model M] [--bound 30m] [--log P] [--result P] -- CMD [ARGS...]
 
-Prints `S7 pid=1234 log=... result=...` and returns at once. Python 3.8+ stdlib only.
+Prints `S7 pid=1234 log=... result=...` and returns at once. Python 3.9+ stdlib only.
 
 Flow: the CLI starts a supervisor (this file, `_supervise`) in its own session, registers the supervisor pid with
 fleet_side.start() (which spawns the #14 watcher), hands the supervisor the row over a pipe, and gets the child

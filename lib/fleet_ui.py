@@ -28,7 +28,7 @@ every tab, DECIDE answers included, so no lane role serves it, not even decide o
 
 The URL goes to $FLEET_STATE/ui.url (mode 0600) and stdout; the file is removed on exit.
 Port: --port, else $FLEET_STATE/app.json {"ports": {"ui": N}}, else 7343 (the standalone pages use 7340-7342).
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import argparse
 import hmac

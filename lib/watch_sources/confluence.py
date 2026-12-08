@@ -24,7 +24,7 @@ Tags: mention (a comment's storage body names my accountId), my-page (someone ch
 created). Event.me: version.by.accountId == me.id, or its displayName/publicName is in me.names.
 
 Credentials come in `creds` ({"token", "user"}) already resolved by the engine; auth.type bearer or basic.
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import base64
 import datetime as _dt

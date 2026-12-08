@@ -16,6 +16,7 @@ set -eu
 [ $# -ge 2 ] || { sed -n '2,3p' "$0" >&2; exit 2; }
 LH=$1 ROLE=$2 SRC=${3:-${KIRO_HOME:-$HOME/.kiro}}
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
+fc_require_python
 fc_need jq
 case $LH in /*) ;; *) fc_die "lane home must be an absolute path: $LH" ;; esac
 [ "$(cd "$SRC" 2>/dev/null && pwd -P || printf '%s' "$SRC")" != "$(mkdir -p "$LH" && cd "$LH" && pwd -P)" ] \

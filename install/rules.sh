@@ -121,6 +121,7 @@ case $cmd in
   path) printf '%s\n' "$FC_FLEET_MD" ;;
   scope) printf '%s\n' "$FC_RULES_SCOPE" ;;
   refresh)
+    fc_require_python
     refresh_migration
     if [ -z "$NEW_SCOPE" ] && [ ! -f "$FC_FLEET_MD" ] && ! has_block "$CODEX_MD" && [ ! -f "$KIRO_STEER" ] && [ ! -f "$AGY_RULE" ]; then
       fc_say "no fleet rules layer installed; nothing to refresh (run an installer, or: fleet rules refresh --rules-scope lanes)"; exit 0
@@ -152,6 +153,7 @@ case $cmd in
     fc_say "done: fleet rules refreshed ($FC_FLEET_MD, scope $FC_RULES_SCOPE)"
     ;;
   uninstall)
+    fc_require_python
     if want claude; then fc_claude_unimport "$CLAUDE_MD"; fi  # issue #80: same rule as the install
     if want codex; then fc_remove_block "$CODEX_MD"; fi
     if want opencode; then

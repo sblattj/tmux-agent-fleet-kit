@@ -9,7 +9,7 @@ resolve_auth() turns one auth block into {"type", "token", "user", ...} for a si
 memory only; nothing here logs, prints or stores a value. A literal value is refused (Refused), and the error text
 names the key only, never the value.
 
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import os
 import shlex

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet learn: the LEARN desk's ledger, cards, terminal quiz and proof of learning. Contract: lib/fleet_learn_contract.md
 
-Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR by the human aside).
+Python 3.9+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR by the human aside).
 
   fleet learn add --kind K --origin fleet|outside --source TYPE:REF --quote TEXT|--quote -|--quote-file PATH
                   [--status confirmed|heard]

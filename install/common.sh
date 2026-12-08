@@ -29,6 +29,13 @@ fc_say() {
 fc_warn() { printf 'WARN: %s\n' "$*" >&2; }
 fc_die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 
+. "$FC_REPO/bootstrap.sh"
+
+fc_require_python() {
+  local error
+  error=$(fleet_python_check 2>&1) || fc_die "$error"
+}
+
 fc_need() {
   command -v "$1" >/dev/null 2>&1 || fc_die "$1 is required but not on PATH"
 }

@@ -34,7 +34,7 @@ sends one message per stop, then answers the dialog that opens. Nothing is typed
 A key goes out only after the same dialog was read again, under the pane's typing lock, never while a person types
 there. MAX_FAILS failed tries on a session in its pane, then one ask to AUTH and no more keys there until it gets past it.
 State: $FLEET_STATE/account-dialog/{tries.json, run.lock, run.pid}; each answer is one line in the mesh log.
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import argparse
 import contextlib

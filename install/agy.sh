@@ -26,6 +26,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+fc_require_python
 fc_need jq
 AH=${FLEET_AGY_HOME:-$HOME/.gemini}
 CFG=$AH/config

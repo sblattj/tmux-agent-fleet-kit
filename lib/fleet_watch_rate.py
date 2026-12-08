@@ -13,7 +13,7 @@ defers instead of spending a request the server will refuse. Retry-After and X-P
 (SourceError.retry_after, next_poll_sec), as the contract says.
 
 The bucket state is numbers only ({"tokens", "at"}), kept in cursors.json[name].bucket between runs.
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import threading
 import urllib.error

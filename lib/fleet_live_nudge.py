@@ -28,7 +28,7 @@ Config: $FLEET_LIVE_GLOB, else "glob" in $FLEET_STATE/live-nudge.json, else ~/Re
 (default 900), so a restart neither re-fires on old calls nor misses one in progress.
 State: $FLEET_STATE/live-nudge/{seen.json, nudged.json, heartbeat, run.pid, run.lock}; log lines go to the mesh log.
 While LISTEN is stopped or parked (an account swap in progress) a new file stays pending and is announced once LISTEN
-is live again: the watcher never reopens a desk. Python 3.8+ stdlib only.
+is live again: the watcher never reopens a desk. Python 3.9+ stdlib only.
 
 Opt in to versioned INBOX intake with "inbox": true in live-nudge.json, or run
 `fleet watch live-nudge intake` as a separate poller. "inboxLocal": false

@@ -17,7 +17,7 @@ checks Host, and refuses a cross-origin Origin. Only the human serves it: a lane
 
 Also GET/POST /api/auto: LEARN's automation switch (issue #142), the text line and toggle at the top of the page.
 
-Port: --port, else learn.json {"servePort": N}, else 7341 (decisions serve uses 7340). Python 3.8+ stdlib only.
+Port: --port, else learn.json {"servePort": N}, else 7341 (decisions serve uses 7340). Python 3.9+ stdlib only.
 """
 import argparse
 import contextlib

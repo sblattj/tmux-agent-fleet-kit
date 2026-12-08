@@ -18,7 +18,7 @@ It is one row of the account-dialog watcher (fleet_account_dialog.WATCHES), so t
 After a login change Claude's account dialog comes next. That is `account_dialog`'s; with that off, or an account outside
 the vault, the lane is left alone and ROUTE is told once.
 State: $FLEET_STATE/limit-resume/state.json (accounts as short hashes); each action is one line in the mesh log.
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import hashlib
 import json

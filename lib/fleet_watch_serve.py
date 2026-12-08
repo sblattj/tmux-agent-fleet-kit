@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet watch serve: the WATCH web page. A second front end on the WATCH desk's state, never a new source of truth.
 
-Python 3.8+ stdlib only. Reads fleet_watch.snapshot() and calls the same verbs as the terminal status pane
+Python 3.9+ stdlib only. Reads fleet_watch.snapshot() and calls the same verbs as the terminal status pane
 (fleet_watch.poll_now, pause, resume, release_held), so a page action and the same pane key end in the same state.
 
   fleet watch serve [--port P] [--bind 127.0.0.1] [--open]   local web page (loopback + per-launch token)

@@ -6,7 +6,7 @@ Reads $FLEET_STATE/auth/auth-log.jsonl (through ctx.state) and never writes it (
             FLEET_UI_BANNER_SEC (default 300), else null
   signin    the newest started row with no later ended (or slot-broken) row, else null
   openAsks  the count of open asks (fleet_auth.open_asks over the same rows)
-Python 3.8+ stdlib only."""
+Python 3.9+ stdlib only."""
 import datetime
 import json
 import os

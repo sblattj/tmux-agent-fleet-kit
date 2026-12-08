@@ -5,7 +5,7 @@ A row is taught only when it changes something the human decides, owns, pays for
 default is no: a repo feed event, a lane log line, a note agents wrote for agents or a one-off approval stays in the
 ledger as history. The answer is worked out from the row every time and never stored, so a rebuild and a sync agree.
 The word list is generic; a box adds its own subjects in learn.json {"teach": {"subjects": ["boat"]}}.
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import re
 

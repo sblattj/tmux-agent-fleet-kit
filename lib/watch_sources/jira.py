@@ -15,7 +15,7 @@ Webhooks: the receiver (watch_sources/webhook.py) alone verifies the signature. 
 `X-Hub-Signature: sha256=<hex HMAC>`, which its generic "hmac" verifier covers with `"header": "X-Hub-Signature"`.
 accept_webhook here only normalizes.
 
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import base64
 import datetime as _dt

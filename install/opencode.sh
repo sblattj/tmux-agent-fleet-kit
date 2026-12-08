@@ -33,6 +33,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+fc_require_python
 fc_need jq
 URL=${FLEET_OC_GOAL_PLUGIN_URL:-https://github.com/sblattj/opencode-goal-pro-max-complete-plugin}
 REF=${FLEET_OC_GOAL_PLUGIN_REF:-v1.5.3}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet probe: DECIDE's read-only probes (docs/design/four-desks.md section 2.5, phase 4 of section 7).
 
-Python 3.8+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths, row and log-row shapes).
+Python 3.9+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths, row and log-row shapes).
 
   fleet_probe.py serve                      stdio MCP server a probe lane loads as `fleet-probe`: the read verbs
                                             plus probe_report, nothing else (a probe lane has no Bash)

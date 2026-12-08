@@ -15,7 +15,7 @@ Every desk is a tab of the one `fleet ui serve` hub (lib/fleet_ui.py, Q700): one
   fleet app build                  build the unsigned local Fleet UI app: the same steps as `fleet ui build`
   fleet app open                   open the built app (in the background); fails when it is not built
 
-Every verb is the human's: any FLEET_ROLE is refused (the URLs carry the page tokens). Python 3.8+ stdlib only.
+Every verb is the human's: any FLEET_ROLE is refused (the URLs carry the page tokens). Python 3.9+ stdlib only.
 """
 import argparse
 import datetime

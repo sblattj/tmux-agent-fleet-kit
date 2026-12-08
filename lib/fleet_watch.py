@@ -30,7 +30,7 @@ Verbs shared by the status pane and `fleet watch serve` (same function, same sta
   release_held(state, now=None)  held.jsonl -> one decision_open per held ask; returns the Q ids
   pane_key(state, key, selected) p poll_now, z pause, r resume, h release_held, a auto on/off (#142)
 
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import argparse
 import contextlib

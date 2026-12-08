@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet relay files (issue #335): send files bigger than the relay's 64 KiB message cap to a lane in another fleet.
 
-Python 3.8+ stdlib only. The relay (lib/fleet_relay_server.py and the Cloudflare Worker) still takes one sealed
+Python 3.9+ stdlib only. The relay (lib/fleet_relay_server.py and the Cloudflare Worker) still takes one sealed
 envelope of at most 64 KiB; this module splits a payload into chunks that each seal under that cap, and the relay
 never knows a file crossed it.
 

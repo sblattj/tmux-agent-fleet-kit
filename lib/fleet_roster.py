@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Roster writes from Python, under the same lock as lib/fleet_roster.sh (issue #224).
 
-Python 3.8+ stdlib only. Any Python code that changes $FLEET_STATE/roster.json goes through merge() or delete()
+Python 3.9+ stdlib only. Any Python code that changes $FLEET_STATE/roster.json goes through merge() or delete()
 (or holds locked() around its own read-modify-write), so it never races bin/fleet's launches, parks and reopens.
 Readers need no lock: every write lands as one atomic os.replace of a complete file.
 

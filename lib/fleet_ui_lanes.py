@@ -7,7 +7,7 @@ transcript timestamp. Reads only the state dir and projects root on ctx, plus tm
 capture-pane per live pane that is not already waiting). Writes nothing. The router (lib/fleet_ui_api.py) adds `rev`
 and the ETag; nothing in the body depends on the clock, so an unchanged fleet answers 304.
 
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import datetime
 import glob

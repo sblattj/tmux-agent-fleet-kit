@@ -9,7 +9,7 @@
                   inbox line plus a signal file that its StopFailure hook waits for
   hook NAME       that hook (asyncRewake: exit 2 starts a turn with the text). It waits only for its own signal, so an
                   unread inbox line can't start turns into the same error.
-Python 3.8+ stdlib only.
+Python 3.9+ stdlib only.
 """
 import contextlib
 import io

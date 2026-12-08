@@ -6,7 +6,7 @@ block of each main-chain user or assistant record, tool results folded into thei
 the tool_use was on an earlier page). The cursor is "<sessionId>:<byte offset just past the last whole line read>",
 so a poll with after=<cursor> reads only the lines appended since.
 
-Python 3.8+ stdlib only. Reads state only through ctx (ctx.state, ctx.projects): never the live fleet in tests.
+Python 3.9+ stdlib only. Reads state only through ctx (ctx.state, ctx.projects): never the live fleet in tests.
 """
 import glob
 import json
