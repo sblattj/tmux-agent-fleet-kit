@@ -2778,17 +2778,18 @@ def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail
     return row
 
 
-def _resolve(rows, keyfield="skey"):
+def _resolve(rows, keyfield="skey", cards=None):
     """The record keeps the lid and cid it was written with; after a rebuild those ids may name other rows. A row
     that carries a key resolves through it to the current lid (and cid by ckey); one whose key is gone is an
     orphan (lid None). Rows with no key (written before keys) keep their ids, unless `fleet learn reattach-review`
     gave them a key or marked them unrecoverable (lid None), issue #252."""
     km = _key_map()
     cm = {}
-    for c in _cards():
+    cards = _cards() if cards is None else cards
+    for c in cards:
         if c.get("skey"):
             cm.setdefault("%s/%s" % (c["skey"], c.get("format")), c["cid"])
-    for c in sorted(_cards(), key=lambda c: (bool(c.get("retired")), _idnum(c.get("cid")))):
+    for c in sorted(cards, key=lambda c: (bool(c.get("retired")), _idnum(c.get("cid")))):
         if c.get("format") == OUTCOME:  # issue #303: outcome keys resolve through every key the item holds
             for k in c.get("keys") or []:
                 km.setdefault("outcome:%s" % k, c.get("lid"))
