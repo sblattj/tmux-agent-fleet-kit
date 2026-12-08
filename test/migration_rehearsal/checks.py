@@ -52,6 +52,23 @@ def sessions(before, fleet, names):
             for n in names if now.get(n, {}).get("session_id") != before[n].get("session_id")]
 
 
+def retired(fleet, want=True):
+    """The old desks are recorded as retired, or, after the way back, none is."""
+    off = read_json(fleet.state / "desks-off.json", {})
+    return ["%s is %sretired in desks-off.json" % (d, "not " if want else "still ") for d in RETIRED
+            if ((off.get(d) or {}).get("retired") is True) != want]
+
+
+def schedule(fleet, want=True):
+    """The program that polls instead of the old desks runs, or is stopped again."""
+    r = fleet.fleet("schedule", "status", "--json", code=None)
+    try:
+        up = json.loads(r.stdout)["running"]
+    except (ValueError, KeyError):
+        return [] if not want else ["no answer: %s" % (r.stdout + r.stderr).strip()[:200]]
+    return [] if up == want else ["it %s" % ("runs" if up else "doesn't run")]
+
+
 def lanes(before, panes, fleet, names):
     """Worker lanes go on in the same pane with the same process."""
     now, after = fleet.roster(), fleet.panes()

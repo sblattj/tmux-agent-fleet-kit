@@ -278,6 +278,36 @@ class Rehearsal(unittest.TestCase):
         self.after(f, roster, panes, "pane closed")
         self.verdict()
 
+    def test_a_message_during_the_update(self):
+        """A message for an old desk arrives after the first check. It is either named as not saved, and the update
+        goes on once it is saved, or it goes to the desk that took over. It is never lost."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        roster, panes, journal = f.roster(), f.panes(), f.state / "migration-1.0/journal.json"
+        p, end = f.start("update"), time.monotonic() + 300
+        while time.monotonic() < end and p.poll() is None and not journal.exists():
+            time.sleep(0.01)
+        phase = seed.read_json(journal, {}).get("phase")
+        key = seed.message(f, "LEARN", "seed-during")
+        self.check("the message arrives during the update", [] if phase == "applying" else ["journal: %s" % phase])
+        code = p.wait(600)
+        got = [b.stem for b in sorted((f.state / "inbox").glob("*.jsonl")) if "seed-during" in b.read_text()]
+        print("a message during the update: exit %d, it is in the inbox of %s" % (code, got), flush=True)
+        self.check("the message is in one inbox", [] if len(got) == 1 else ["in %s" % got])
+        self.old = checks.files(f, checks.OLD_FILES)
+        if got == ["LEARN"]:
+            said = (f.log / "started.txt").read_text()
+            self.check("the update stops and names it", [] if code and key in said else ["exit %d: %s" % (code, said[-600:])])
+            self.check("LEARN stays open", checks.desks(f, ("LEARN",)))
+            seed.add(self.items, "LEARN", "message", key, "DECIDE")
+            seed.save(f, self.items)
+            f.fleet("update", timeout=600)
+        else:
+            self.check("the update goes through", ["exit %d" % code] if code else [])
+        self.after(f, roster, panes, "message during the update")
+        self.verdict()
+
     def test_a_undo_and_forward_again(self):
         f = self.claude_fleet("A", "v0.73.1")
         self.to_bridge(f)
@@ -290,6 +320,8 @@ class Rehearsal(unittest.TestCase):
         self.go_back(f, r.stdout + r.stderr, bridge, "undo")
         self.check("undone: the old desks are back", checks.desks(f, seed.KEPT + seed.RETIRED))
         self.check("undone: every desk has its session", checks.sessions(roster, f, seed.KEPT + seed.RETIRED))
+        self.check("undone: no desk is recorded as retired", checks.retired(f, False))
+        self.check("undone: the schedule is stopped", checks.schedule(f, False))
         self.check("undone: lanes go on", checks.lanes(roster, panes, f, [n for n, _ in WORKERS]))
         self.unchanged(f, "undone")
         self.check("undone: desks answer a message", checks.answers(f, seed.KEPT))
@@ -475,7 +507,9 @@ class Rehearsal(unittest.TestCase):
 
     def after(self, f, roster, panes, when):
         self.check(when + ": the desks are the 1.0 set", checks.desks(f, seed.DESKS_10, gone=seed.RETIRED))
-        self.check(when + ": kept desks have their sessions", checks.sessions(roster, f, seed.KEPT))
+        self.check(when + ": kept and closed desks have their sessions", checks.sessions(roster, f, seed.KEPT + seed.RETIRED))
+        self.check(when + ": the old desks are recorded as retired", checks.retired(f))
+        self.check(when + ": the schedule runs", checks.schedule(f))
         self.check(when + ": lanes go on", checks.lanes(roster, panes, f, [n for n, _ in WORKERS]))
         self.unchanged(f, when)
         self.check(when + ": one read-back message per desk", checks.read_back(f, self.items))
