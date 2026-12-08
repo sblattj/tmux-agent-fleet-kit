@@ -33,10 +33,10 @@ INDENT = "  "  # question and option lines
 DOWN_INDENT = INDENT + "   "  # a downside sits under its option's text
 
 
-def open_rows():
+def open_rows(rows=None):
     """The open decisions.jsonl rows, oldest first (by at, then file order). A later row for the same id wins."""
     latest, order = {}, []
-    for r in mesh.decisions():
+    for r in mesh.decisions() if rows is None else rows:
         cid = r.get("id")
         if not cid:
             continue
@@ -63,10 +63,10 @@ def _options(row):
     return question, opts
 
 
-def call_entry(row):
+def call_entry(row, now=None):
     """One call as a dict: the --json shape, and what the table draws."""
     question, opts = _options(row)
-    info = stale.age_info(dict(row, status=row.get("status") or "open"))
+    info = stale.age_info(dict(row, status=row.get("status") or "open"), now)
     table = row.get("table") or {}
     rec = next((o["letter"] for o in opts if o["rec"]), None)
     return {"id": row.get("id"), "at": row.get("at"), "asker": row.get("from"), "sourceTag": mesh.source_tag(row),

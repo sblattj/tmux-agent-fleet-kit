@@ -920,6 +920,7 @@ fleet decisions tui                   # terminal fallback; j/k move, a/b/c pick,
 fleet decisions pick Q12 a            # or --text "own words" | --edit "changed rec" | --refuse "why"
 fleet decisions overtaken Q12 --reason "the PR was closed"   # DECIDE or you: close a call events overtook, without an answer
 fleet decisions ask "Ship it?" --options "yes (rec),no" --wait --timeout 30m   # from a lane: exit 0 picked, 1 refused or own answer, 2 no answer, 3 closed as overtaken
+fleet decisions queue                 # DECIDE pane: up to two stable pending calls and a remaining count
 fleet decisions ll                    # every open call, one block each: age (STALE, ttl, last refresh), rec, asker, full question, options with their downsides; --json
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
 fleet decisions report Q12 ok "merged"   # the asker says whether it acted on the answer
@@ -939,11 +940,19 @@ fleet decisions report Q12 ok "merged"   # the asker says whether it acted on th
 - **Same id, two calls**: if the desk goal file and `decisions.jsonl` hold different questions under one id, the card says so and offers no answer buttons; answer it in the desk pane.
 - **Limits**: the role guard reads `FLEET_ROLE`, so it stops mistakes, not a lane that clears its own env on purpose. Refresh approvals in the TUI go through `fleet decisions refresh choose <id> B` then `refresh confirm <id>` (the `r` key prints both).
 
+DECIDE's pane uses the quiet queue by default. Empty slots fill by the existing TTL or recheck deadline, then by
+whether a worker goal marks the call as blocking unfinished work, then oldest first. Calls keep their slots across
+refreshes and desk restarts while eligible. Expired and snoozed calls stay in the full list and return to the compact
+queue when eligible for a free slot. Type `ll` in DECIDE for the full list or include a call ID when answering, such as
+`12b`. Urgent AUTH notices appear independently. Set `"quietQueue": false` to return to the one-call-at-a-time pane
+prompt. The setting is read on the next queue command.
+
 Config `$FLEET_STATE/decisions-ui.json` (all optional):
 
 ```json
 {"port": 7340, "notify": true, "notifyCommand": ["terminal-notifier", "-title", "{title}", "-message", "{body}", "-open", "{url}"],
  "copyOrchestrator": false,
+ "quietQueue": true,
  "refreshSources": [{"kind": "jsonl", "path": "$FLEET_STATE/decisions-log.jsonl", "label": "decisions log"},
                     {"kind": "command", "run": "my-chat-export --since 1d", "label": "chat"},
                     {"kind": "candidates", "run": "my-matcher", "label": "matcher"}]}

@@ -16,6 +16,7 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   lane woken; works on a stale or moved call
   fleet decisions snooze <id> [minutes]                           hide a call for N minutes (default 30)
   fleet decisions state [--json]                                  open cards and the Called list
+  fleet decisions queue [--width N]                                DECIDE pane: up to two stable call cards
   fleet decisions ll [--json] [--width N]                         every open call, one block each, fit to the width:
                                                                   age (STALE, ttl, last refresh), rec, asker, the
                                                                   full question, options with their downsides (#141)
@@ -41,7 +42,7 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions refresh [--json] | refresh choose <id> A|B | refresh confirm <id>
                                                                   ask every lane to re-sync, look for answers given
                                                                   elsewhere; B rows relay only after choose B + confirm
-Config: $FLEET_STATE/decisions-ui.json  {port, notify, notifyCommand, copyOrchestrator, refreshSources}
+Config: $FLEET_STATE/decisions-ui.json  {port, notify, notifyCommand, copyOrchestrator, refreshSources, quietQueue}
 """
 import datetime
 import fcntl
@@ -93,7 +94,7 @@ def goal_path():
 
 
 def load_config():
-    cfg = {"port": 7340, "notify": True, "notifyCommand": None, "copyOrchestrator": False,
+    cfg = {"port": 7340, "notify": True, "notifyCommand": None, "copyOrchestrator": False, "quietQueue": True,
            "refreshSources": [{"kind": "jsonl", "path": "$FLEET_STATE/decisions-log.jsonl", "label": "decisions log"}]}
     try:
         with open(state_path("decisions-ui.json")) as f:
@@ -2310,6 +2311,9 @@ def main(argv):
             res = retry(rest[0])
             print("%s %s: %s" % (res["id"], res["status"], json.dumps(res["delivery"])))
             return 0
+        if cmd == "queue":
+            import fleet_decide_queue
+            return fleet_decide_queue.main(rest)
         if cmd == "ll":  # issue #141/#283: every open call, one block each (read-only, any role)
             import fleet_calls_table
             return fleet_calls_table.main(rest)
