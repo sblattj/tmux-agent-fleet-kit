@@ -106,12 +106,23 @@ class AnswerHistory(unittest.TestCase):
                     self.assertIsNone(mesh.effective_answer_row(rows[0]).get("answer"))
                     self.assertEqual(mesh.latest_decision_answers()["Q2"]["verbatim"], "b: Wait")
 
+    def test_undated_legacy_amendment_stays_in_history_without_replacing_answer(self):
+        row = {"id": "Q1", "status": "answered", "answer": "a: Yes",
+               "answeredAt": "2026-01-01T00:01:00Z"}
+        for timestamp in ({}, {"at": None}, {"at": ""}):
+            with self.subTest(timestamp=timestamp):
+                amendment = {"id": "Q1", "amend": True, "verbatim": "No, withdraw it", **timestamp}
+                self.seed(row, [amendment])
+                self.assertEqual(mesh.latest_decision_answers()["Q1"], amendment)
+                self.assertEqual(mesh.latest_decision_answers()["Q2"]["verbatim"], "b: Wait")
+                self.assertEqual(mesh.effective_answer_row(mesh.decisions()[0]), row)
+
     def test_unverifiable_amendment_does_not_hide_good_answer_or_show_old_one(self):
         row = {"id": "Q1", "aliases": ["Q3"], "status": "answered", "answer": "a: Yes",
                "answeredAt": "2026-01-01T00:01:00Z", "question": "Continue?"}
         self.seed(row, [
             {"id": "Q1", "verbatim": "a: Yes"},
-            {"id": "Q3", "amend": True, "verbatim": "No, withdraw it"},
+            {"id": "Q3", "at": 5, "amend": True, "verbatim": "No, withdraw it"},
         ])
         rows = mesh.decisions()
         self.assertEqual([r["id"] for r in rows], ["Q1", "Q2"])
@@ -127,7 +138,7 @@ class AnswerHistory(unittest.TestCase):
 
     def test_batch_log_recovery_leaves_unverified_answer_unlogged(self):
         self.seed({"id": "Q1", "status": "answered", "answer": "a: Yes"},
-                  [{"id": "Q1", "amend": True, "verbatim": "No, withdraw it"}])
+                  [{"id": "Q1", "at": 5, "amend": True, "verbatim": "No, withdraw it"}])
 
         def owed(row):
             row["answeredAt"] = "2026-01-01T00:03:00Z"
@@ -143,7 +154,7 @@ class AnswerHistory(unittest.TestCase):
 
     def test_doctor_leaves_only_the_unverifiable_call_for_repair(self):
         self.seed({"id": "Q1", "status": "answered", "answer": "a: Yes"},
-                  [{"id": "Q1", "amend": True, "verbatim": "No, withdraw it"}])
+                  [{"id": "Q1", "at": 5, "amend": True, "verbatim": "No, withdraw it"}])
         goal = self.state / "desk.goal.json"
         goal.write_text(json.dumps({"openCalls": [{"id": cid, "status": "open"}
                                                 for cid in ("Q1", "Q2")]}), encoding="utf-8")

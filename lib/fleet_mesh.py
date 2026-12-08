@@ -4837,9 +4837,12 @@ def current_answer_amendment(row, entries=None):
                     or (reference is not None and not isinstance(reference, str))):
                 raise damaged("delivery key")
             return line if key and reference == key else None
+        logged_at = line.get("at")
+        if logged_at is None or logged_at == "":
+            continue  # An undated legacy amendment cannot identify the answer generation.
         answered_at = row.get("answeredAt")
         stamp = _stale().parse_iso(answered_at)
-        at = _stale().parse_iso(line.get("at"))
+        at = _stale().parse_iso(logged_at)
         if not at or (stamp is None and answered_at not in (None, "")):
             raise damaged("legacy amendment timestamp")
         if not stamp or at >= stamp:
