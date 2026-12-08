@@ -188,8 +188,8 @@ kept "desks restart"
 
 # ---- fleet restore after a server restart: old rows on ids that new panes get, before or during that restore
 rm -rf "${FLEET_STATE:?}"; mkdir -p "$FLEET_STATE/inbox"
-printf 'desks = ["ROUTE", "DECIDE", "WATCH"]\n' > "$T/roles.toml"; export FLEET_ROLES_FILE=$T/roles.toml
-RDESKS="ROUTE DECIDE WATCH"; RLANES="pwa pwb"
+printf 'desks = ["ROUTE", "DECIDE", "OUTBOX"]\n' > "$T/roles.toml"; export FLEET_ROLES_FILE=$T/roles.toml
+RDESKS="ROUTE DECIDE OUTBOX"; RLANES="pwa pwb"
 own() { tm list-panes -a -F '#{pane_id} #{pane_dead} #{pane_start_command}' | grep "^$(rget "$1" pane) 0 " | grep -qF "/launch/$1.sh"; }
 goal_on() { printf '{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"role":"user","content":"<local-command-stdout>Goal set: work the goal file</local-command-stdout>"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$(rget "$1" session_id).jsonl"; }
 all_own() { local n; for n in $RDESKS $RLANES; do t "$1: $n is in its own pane" own "$n"; done; }
@@ -199,13 +199,13 @@ server; "$FLEET" desks up --no-proof --dir "$W" >/dev/null 2>&1
 for n in $RDESKS pwa pwb pwp; do case $n in pw*) launch "$n" ;; esac; goal_on "$n"; done
 jq 'to_entries | to_entries | map(.value.value.pane = "%\(.key + 900)" | .value) | from_entries | .pwp.status = "parked" | map_values(del(.pid))' "$R" > "$T/base.json"
 before; restore "control, no id shared"
-idA=$(rget pwa pane); idW=$(rget WATCH pane)
+idA=$(rget pwa pane); idO=$(rget OUTBOX pane)
 before; rset pwb "{\"pane\":\"$idA\"}"
 restore "an active row on the id another worker gets"
 eq "setup: that worker did get the id" "$idA" "$(rget pwa pane)"
-before; rset pwa "{\"pane\":\"$idW\"}"
-restore "an active row on the id WATCH gets"
-eq "setup: WATCH did get the id" "$idW" "$(rget WATCH pane)"
+before; rset pwa "{\"pane\":\"$idO\"}"
+restore "an active row on the id OUTBOX gets"
+eq "setup: OUTBOX did get the id" "${idO:-no pane}" "$(rget OUTBOX pane)"
 before; launch pwnew; P=$(rget pwnew pane); PP=$(ppid_of "$P"); rset pwa "{\"pane\":\"$P\",\"pid\":999999}"
 restore "an active row on the id of a lane started before the restore"
 kept "restore"

@@ -234,7 +234,9 @@ t "1.x: a second run starts no second one" hasnot "$out" "schedule: started"
 t "after a stop it is gone" bash -c '! "$1" schedule status' _ "$FLEET"
 out=$(up --only ROUTE)
 t "a stopped timer process stays down" hasnot "$out" "schedule: started"
-eq "nothing of it is left running" "" "$(ps -axww -o command= | grep -F "$T/kit-1.0.0/lib/fleet_schedule.py" | grep -v grep)"
+left() { ps -axww -o command= | grep -F "$T/kit-1.0.0/lib/fleet_schedule.py" | grep -v grep; }
+i=0; while [ -n "$(left)" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done # its restart loop pauses 2 s before it ends
+eq "nothing of it is left running" "" "$(left)"
 
 echo "---"
 if [ "$FAILS" = 0 ]; then echo "PASS test_desks_retired_set.sh: all assertions"; exit 0; fi

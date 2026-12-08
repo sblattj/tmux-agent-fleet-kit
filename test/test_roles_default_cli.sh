@@ -305,9 +305,9 @@ t "restarted Codex desk resumes the roster session" arg_is DECIDE resume "$sid"
 t "launch a new Codex worker after editing settings" start FNX --cli codex
 t "new Codex stub receives the revised model" arg_is FNX -m new-model
 t "new Codex stub receives the revised effort" arg_is FNX -c model_reasoning_effort=high
-t "launch a desk with flags overriding the file" up --only LEARN --cli claude --model desk-model --effort low
-t "Claude desk stub receives the flag model" arg_is LEARN --model desk-model
-t "Claude desk stub receives the flag effort" arg_is LEARN --effort low
+t "launch a desk with flags overriding the file" up --only INBOX --cli claude --model desk-model --effort low
+t "Claude desk stub receives the flag model" arg_is INBOX --model desk-model
+t "Claude desk stub receives the flag effort" arg_is INBOX --effort low
 
 # ---- [model.agy] and [effort.agy]: per-role values for one CLI
 cat > "$FILE" <<'TOML'

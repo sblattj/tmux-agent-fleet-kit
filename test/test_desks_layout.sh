@@ -888,7 +888,9 @@ PYGEOMETRY
 }
 tm set-option -g default-size 170x40
 tm resize-window -t "$(pane DECIDE)" -x 170 -y 40
-for desks in '' WATCH LEARN INBOX WATCH,LEARN WATCH,INBOX LEARN,INBOX WATCH,LEARN,INBOX; do
+combos=('' WATCH LEARN INBOX WATCH,LEARN WATCH,INBOX LEARN,INBOX WATCH,LEARN,INBOX)
+case $(cat "$HERE/../VERSION") in 0.*) ;; *) combos=('' INBOX) ;; esac # 1.x has no WATCH and LEARN
+for desks in "${combos[@]}"; do
   while IFS= read -r wp; do
     [ -z "$wp" ] || tm kill-pane -t "$wp"
   done < <(tm list-panes -s -t "$FLEET_TMUX_SESSION" -F '#{pane_id} #{@fleet-desk} #{@fleet-watch-status}' |
@@ -934,7 +936,8 @@ eq "resumed install activates adaptive layout" "0 1" "$(cat "$T/inherited.rc") $
 # Restore the setup on the old head so the late-failure control also runs.
 FLEET_DESK_LAYOUT=1 up || exit 1
 layout show INBOX || exit 1
-tm move-window -d -s "=$FLEET_TMUX_SESSION:1" -t "=$FLEET_TMUX_SESSION:25" || exit 1
+# Not window 1: on 1.x deskB is only INBOX, which is in deskA now.
+tm move-window -d -s "$(geo OUTBOX window_id)" -t "=$FLEET_TMUX_SESSION:25" || exit 1
 late=$(PATH="$T/shim:$PATH" LAYOUT_SHIM_MODE=place-conflict layout disable 2>&1)
 late_rc=$?
 eq "placement failure during disable returns failure" 1 "$late_rc"
