@@ -462,6 +462,7 @@ class OpenCodeRead(MeshBase):
         live = {"cli": "opencode", "status": "live", "role": "worker"}
         for bad in ("junk", None, [1], dict(live, port=[1], session_id="s"), dict(live, port=1, session_id={"a": 1}),
                     dict(live, port={"a": 1}, session_id=["s"]), dict(live, port="x y", session_id="s"),
+                    dict(live, port=1, session_id={}), dict(live, port=[1], session_id={}),
                     dict(live, port=1, session_id=7), dict(live, port=1, sidSince={"a": 1}), dict(live, port=[1], sidSince=5, dir=3)):
             with open(os.path.join(self.state, "roster.json"), "w") as f:
                 json.dump({"BAD": bad, "oc": good}, f)
