@@ -397,6 +397,25 @@ class TestCalls(RoutingBase):
         self.assertEqual(self.stored(), [None, None, None])
         self.assertEqual([r["settled"] for r in json.loads(self.routing_cli("status", "--json"))["accounts"]], [False])
 
+    def test_kill_at_every_step_of_intake(self):
+        self.claim()
+        Path(self.src, "crash").mkdir()
+        Path(self.src, "crash", "sitecustomize.py").write_text(CRASH)
+        kills = 0
+        for at in range(1, 80):
+            self.write_call(THEIRS, live.turn(0, 1, "Line %d" % at), name="killed-%d" % at)
+            run = subprocess.run(live.COMMAND + ["run", "--once"], text=True, capture_output=True, timeout=30,
+                                 env=dict(self.cli_env(self.a), CRASH_AT=str(at), PYTHONPATH=str(Path(self.src, "crash"))))
+            self.assertIn(run.returncode, (0, 99), run.stderr)
+            kills += run.returncode == 99
+            self.rounds(2)
+            self.assertEqual((self.stored(), self.stored(self.b)), (["bravo"] * at, [None] * at), at)
+            self.assertEqual((self.starts(self.a), len(self.starts(self.b)), self.questions()), ([], at, []), at)
+            if run.returncode == 0:
+                break
+        self.assertEqual(run.returncode, 0)
+        self.assertGreater(kills, 4)
+
 
 CRASH = """
 import os, pathlib, sys
@@ -404,7 +423,7 @@ left = [int(os.environ["CRASH_AT"])]
 def wrap(name):
     real = getattr(os, name)
     def call(*a, **k):
-        if "account-routing" in str(a[0]) or "inbox-poll" in str(a[0]):
+        if any(part in str(a[0]) for part in ("account-routing", "inbox-poll", "live-intake")):
             left[0] -= 1
             if left[0] == 0:
                 sys.stdout.flush()
