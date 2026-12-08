@@ -109,10 +109,10 @@ refresh_migration() {
   [ -f "$migration" ] && [ "${FLEET_UPDATE_MIGRATION_HANDLED:-0}" != 1 ] || return 0
   version=v$(tr -d ' \n' < "$FC_REPO/VERSION")
   if [ "$FC_DRY" = 0 ] && legacy_updater_parent; then
-    python3 -B "$migration" --from legacy --to "$version" --install-root "$FC_REPO" \
+    python3 -B "$migration" --from legacy --to "$version" --install-root "$FC_REPO" </dev/null \
       || fc_die "migration failed; fix the error and rerun fleet update from the installed release"
   else
-    python3 -B "$migration" --from "$version" --to "$version" --install-root "$FC_REPO" --check \
+    python3 -B "$migration" --from "$version" --to "$version" --install-root "$FC_REPO" --check </dev/null \
       || fc_warn "could not check for pending migration; run fleet update"
   fi
 }

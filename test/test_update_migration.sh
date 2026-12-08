@@ -41,6 +41,8 @@ g tag -a v0.99.0 -m bridge
 cat > "$tmp/src/lib/fleet_update_migration.py" <<'PY'
 import argparse
 import os
+import signal
+import sys
 import time
 from pathlib import Path
 from update_fixture import DESTINATION
@@ -62,6 +64,8 @@ assert args.to == f"v{DESTINATION}"
 settings = Path(os.environ["FLEET_CONFIG_DIR"])
 state = Path(os.environ["FLEET_STATE"])
 stamp = state / "migrated"
+if (settings / "test-stdin").exists():
+    assert sys.stdin.read() == "", "migration received operator input"
 if args.check:
     if (settings / "reject-check").exists():
         raise SystemExit(19)
@@ -77,6 +81,10 @@ if (settings / ("reject-preview" if args.dry_run else "reject")).exists():
     raise SystemExit(19)
 if args.dry_run and (settings / "delay-preview").exists():
     time.sleep(30)
+if args.dry_run and (settings / "ignore-timeout").exists():
+    signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(10)
 if not args.dry_run:
     if (settings / "pause").exists():
         (state / "child-pid").write_text(str(os.getpid()) + "\n")
@@ -296,10 +304,28 @@ bridge_case() {
   available_major
 }
 
-git_settings() {
-  bridge_case git git-settings
+git_settings() { git_conditional local; }
+global_gitdir() { git_conditional gitdir; }
+global_onbranch() { git_conditional onbranch; }
+
+git_conditional() {
+  local condition=$1
+  bridge_case git "git-settings-$condition"
   git -C "$kit" remote set-url origin "fixture.invalid:$tmp/origin.git"
-  git -C "$kit" config "includeIf.gitdir:$kit/.git.path" ../../ssh-config
+  case $condition in
+    local)
+      git -C "$kit" config "includeIf.gitdir:$kit/.git.path" ../../ssh-config
+      ;;
+    gitdir|onbranch)
+      printf '[core]\n  sshCommand = false\n' > "$case_dir/home/.gitconfig"
+      local include="gitdir:$kit/.git"
+      if [ "$condition" = onbranch ]; then
+        isolated git -C "$kit" checkout -qb fixture-transport
+        include=onbranch:fixture-transport
+      fi
+      git config --file "$case_dir/home/.gitconfig" "includeIf.$include.path" ../ssh-config
+      ;;
+  esac
   cat > "$case_dir/ssh-config" <<CONFIG
 [core]
   sshCommand = "$case_dir/ssh"
@@ -317,11 +343,11 @@ SSH
   case_path="$case_dir/path:$PATH"
   before=$(snapshot)
   update --dry-run
-  assert 'preview uses checkout SSH config from a conditional include' test "$rc" = 0
-  assert 'checkout SSH preview prints the staged migration' has "$out" '(staged)'
-  assert 'checkout SSH preview preserves the checkout byte for byte' test "$(snapshot)" = "$before"
+  assert "$condition conditional SSH settings allow preview" test "$rc" = 0
+  assert "$condition conditional SSH preview runs staged migration" has "$out" '(staged)'
+  assert "$condition conditional SSH preview preserves the checkout byte for byte" test "$(snapshot)" = "$before"
   update
-  assert 'apply uses the same checkout SSH config' has "$out" 'updated: v0.99.0 -> v1.0.0'
+  assert "$condition conditional SSH settings allow apply" has "$out" 'updated: v0.99.0 -> v1.0.0'
 }
 
 tag_clash() {
@@ -331,6 +357,7 @@ tag_clash() {
   for mode in --dry-run apply; do
     if [ "$mode" = apply ]; then update; else update "$mode"; fi
     assert "clashing local tag refuses $mode" test "$rc" = 1
+    assert "clashing local tag names the tag and reason in $mode" has "$out" 'local tag v1.0.0 differs from origin'
     assert "clashing local tag skips migration in $mode" lacks "$out" '(staged)'
     assert "clashing local tag leaves $mode byte for byte unchanged" test "$(snapshot)" = "$before"
   done
@@ -370,9 +397,9 @@ legacy_parent() {
   out=$(fleet_case rules refresh 2>&1)
   assert 'manual rules refresh reports pending migration' has "$out" 'migration pending: run fleet update'
   assert 'manual rules refresh does not migrate' test ! -e "$case_dir/state/migrated"
-  mkdir "$case_dir/lookalike"
-  printf 'bash "$1" refresh\ntrue\n' > "$case_dir/lookalike/fleet-update"
-  out=$(case_env bash "$case_dir/lookalike/fleet-update" "$kit/install/rules.sh" 2>&1)
+  mkdir -p "$case_dir/lookalike/bin"
+  printf 'bash install/rules.sh refresh\ntrue\n' > "$case_dir/lookalike/bin/fleet-update"
+  out=$(cd "$kit" && case_env bash "$case_dir/lookalike/bin/fleet-update" 2>&1)
   assert 'lookalike updater only reports pending migration' has "$out" 'migration pending'
   assert 'lookalike updater does not migrate' test ! -e "$case_dir/state/migrated"
   printf 'STALE\n' > "$case_dir/config/AGENTS.fleet.md"
@@ -422,7 +449,8 @@ preview_timeout() {
   before=$(snapshot)
   update --dry-run
   assert 'slow preview times out' test "$rc" = 1
-  assert 'slow preview reports the timeout' has "$out" 'migration preview failed'
+  assert 'slow preview reports the timeout' has "$out" 'migration preview timed out after 5 seconds'
+  assert 'slow preview has no shell alarm diagnostic' lacks "$out" 'Alarm clock'
   assert 'slow preview leaves the install byte for byte unchanged' test "$(snapshot)" = "$before"
 }
 
@@ -454,7 +482,9 @@ offline_retry() {
     assert "$kind offline check reports pending migration and failed release check" test "$rc" = 1
     assert "$kind offline check prints pending migration" has "$out" 'migration pending'
     update
-    assert "$kind offline retry finishes local migration" test "$rc" = 0 -a -e "$case_dir/state/migrated"
+    assert "$kind offline retry finishes local migration" test -e "$case_dir/state/migrated"
+    assert "$kind offline retry still fails the release check" test "$rc" = 1
+    assert "$kind offline retry explains the release check failed" has "$out" 'local migration recovery finished, release check failed'
   done
 }
 
@@ -495,7 +525,7 @@ import time
 
 kit, pidfile = map(Path, sys.argv[1:])
 with subprocess.Popen(["bash", kit / "bin/fleet-update"], stdout=subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL) as updater:
+                      stderr=subprocess.PIPE, text=True) as updater:
     pid = None
     try:
         deadline = time.monotonic() + 15
@@ -512,6 +542,8 @@ with subprocess.Popen(["bash", kit / "bin/fleet-update"], stdout=subprocess.DEVN
             pid = None
         assert pid is None, "migration child survived updater TERM"
         assert status == 143, f"expected updater exit 143, got {status}"
+        interruption = updater.stderr.read().splitlines()
+        assert interruption == ["fleet update: migration interrupted (exit 143); rerun fleet update"], interruption
     finally:
         if pid is not None:
             try:
@@ -529,8 +561,98 @@ PY_SIGNAL
   assert 'retry after TERM refreshes rules' grep -q '^These rules extend' "$case_dir/config/AGENTS.fleet.md"
 }
 
+older_git_no_hook() {
+  bridge_case git older-git
+  g push -q "$tmp/origin.git" :refs/tags/v1.0.0
+  g push -q "$tmp/origin.git" 'v0.99.0^{}:refs/tags/v0.99.1'
+  mkdir "$case_dir/path"
+  printf '[core]\n  quotePath = true\n' > "$case_dir/home/.gitconfig"
+  cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+for arg do
+  [ "$arg" != --show-scope ] || exit 129
+done
+unset GIT_CONFIG_GLOBAL
+if [ "${3:-}" = fetch ] && [ "${5:-}" = origin ]; then
+  printf 'origin\n' > "$FLEET_STATE/normal-fetch"
+fi
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+  chmod +x "$case_dir/path/git"
+  case_path="$case_dir/path:$PATH"
+  before=$(snapshot)
+  update --dry-run
+  assert 'preview succeeds on Git without show-scope' test "$rc" = 0
+  assert 'preview on older Git leaves the checkout unchanged' test "$(snapshot)" = "$before"
+  update
+  assert 'ordinary update succeeds on Git without show-scope' has "$out" 'updated: v0.99.0 -> v0.99.1'
+  assert 'ordinary real update fetches from origin with checkout config' test -f "$case_dir/state/normal-fetch"
+  g push -q "$tmp/origin.git" :refs/tags/v0.99.1
+}
+
+shared_store() {
+  bridge_case git shared-store
+  mv "$kit/.git/objects" "$case_dir/borrowed-objects"
+  mkdir -p "$kit/.git/objects/info" "$case_dir/path"
+  printf '%s\n' "$case_dir/borrowed-objects" > "$kit/.git/objects/info/alternates"
+  cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+for arg do
+  case $arg in
+    --git-dir=*/repo)
+      dir=${arg#--git-dir=}
+      [ ! -e "$dir/objects/info/alternates" ] || {
+        echo 'scratch fetch still borrows installed objects' >&2
+        exit 81
+      }
+      ;;
+  esac
+done
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+  chmod +x "$case_dir/path/git"
+  case_path="$case_dir/path:$PATH"
+  before=$(snapshot)
+  update --dry-run
+  assert 'preview from an alternate store fetches with independent objects' test "$rc" = 0
+  assert 'preview leaves the checkout and borrowed objects unchanged' test "$(snapshot)" = "$before"
+}
+
+timeout_ignores_signals() {
+  bridge_case tree ignores-timeout
+  touch "$case_dir/config/ignore-timeout"
+  before=$(snapshot)
+  case_timeout=2
+  local start=$SECONDS
+  update --dry-run
+  assert 'preview that ignores ALRM and TERM exits nonzero' test "$rc" = 1
+  assert 'preview that ignores signals times out after configured limit' has "$out" 'migration preview timed out after 2 seconds'
+  assert 'preview that ignores signals is killed before its own exit' test "$((SECONDS - start))" -lt 8
+  assert 'timed out preview leaves the checkout unchanged' test "$(snapshot)" = "$before"
+}
+
+migration_stdin() {
+  bridge_case git migration-stdin
+  touch "$case_dir/config/test-stdin"
+  rc=0
+  out=$(printf 'operator input\n' | fleet_case update --dry-run 2>&1) || rc=$?
+  assert 'migration preview receives empty stdin' test "$rc" = 0
+  rc=0
+  out=$(printf 'operator input\n' | fleet_case update 2>&1) || rc=$?
+  assert 'migration preflight and apply receive empty stdin' test "$rc" = 0 -a -f "$case_dir/state/migrated"
+}
+
+no_origin() {
+  bridge_case git no-origin
+  isolated git -C "$kit" remote remove origin
+  update
+  assert 'no origin refuses with base message' has "$out" 'has no origin remote to update from; nothing changed'
+  assert 'no origin returns failure' test "$rc" = 1
+}
+
 if [ "$#" = 0 ]; then
-  set -- matrix git_settings tag_clash tag_movement legacy_parent missing_ps missing_python preview_timeout \
-    retry_housekeeping offline_retry check_release signal_retry
+  set -- matrix git_settings global_gitdir global_onbranch older_git_no_hook tag_clash tag_movement shared_store \
+    legacy_parent missing_ps missing_python preview_timeout timeout_ignores_signals migration_stdin \
+    retry_housekeeping offline_retry check_release signal_retry no_origin
 fi
 for scenario in "$@"; do "$scenario"; done

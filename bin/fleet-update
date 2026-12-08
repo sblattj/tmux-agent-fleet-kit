@@ -60,6 +60,37 @@ update_main() {
 refuse() { echo "fleet update: $*; nothing changed" >&2; exit 1; }
 bounded() { perl -e 'alarm shift; exec @ARGV or exit 127' "$T" "$@"; }  # macOS has no timeout(1)
 
+# Enforce a deadline even if the hook ignores TERM or starts other processes.
+bounded_migration() {
+  perl -MPOSIX=setpgid -e '
+    my $limit = shift;
+    my $pid = fork();
+    defined $pid or die "cannot start migration: $!";
+    if (!$pid) {
+      setpgid(0, 0) == 0 or die "cannot isolate migration: $!";
+      exec @ARGV or exit 127;
+    }
+    setpgid($pid, $pid);
+    my $stop = sub {
+      alarm 0;
+      kill "TERM", -$pid;
+      select undef, undef, undef, 1;
+      kill "KILL", -$pid;
+      waitpid $pid, 0;
+      exit shift;
+    };
+    local $SIG{ALRM} = sub { $stop->(124) };
+    local $SIG{HUP} = sub { $stop->(129) };
+    local $SIG{INT} = sub { $stop->(130) };
+    local $SIG{TERM} = sub { $stop->(143) };
+    alarm $limit;
+    waitpid $pid, 0;
+    my $result = $?;
+    alarm 0;
+    exit(($result & 127) ? 128 + ($result & 127) : $result >> 8);
+  ' "$T" "$@"
+}
+
 # ver_gt A B: A > B for X.Y.Z (a leading v ignored).
 ver_gt() {
   local a=${1#v} b=${2#v} i x y
@@ -137,14 +168,15 @@ run_migration() {
   [ -f "$hook" ] || return 0
   case ${1:-} in
     --check|--dry-run)
-      bounded python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" "$@" || status=$?
+      bounded_migration python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" "$@" </dev/null || status=$?
       [ "$status" = 0 ] && return 0
       local operation=check
       [ "$1" = --check ] || operation=preview
+      [ "$status" != 124 ] || refuse "migration $operation timed out after $T seconds ($from -> $to)"
       refuse "migration $operation failed ($from -> $to, exit $status)"
       ;;
     *)
-      python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" &
+      python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" </dev/null &
       MIGRATION_PID=$!
       trap 'stop_migration 129' HUP
       trap 'stop_migration 130' INT
@@ -162,6 +194,7 @@ run_migration() {
 stop_migration() {
   kill -TERM "$MIGRATION_PID" 2>/dev/null || true
   wait "$MIGRATION_PID" 2>/dev/null || true
+  printf 'fleet update: migration interrupted (exit %s); rerun fleet update\n' "$1" >&2
   exit "$1"
 }
 
@@ -199,7 +232,8 @@ update_offline() {
   fi
   recover_migration "$cur" 0
   refresh_plugin 0
-  printf 'fleet update: %s; local migration recovery finished\n' "$error" >&2
+  printf 'fleet update: %s; local migration recovery finished, release check failed\n' "$error" >&2
+  exit 1
 }
 
 new_stage() {
@@ -220,55 +254,89 @@ check_ancestor() {
     || refuse "$label has diverged from $tag (HEAD is not an ancestor of the tag); fast-forward only, so rebase or reset it yourself"
 }
 
-# Resolve includes against the installed Git directory, then copy the effective
-# repository and worktree settings into scratch. Keep the clone's repository
-# layout and do not run the installed checkout's ref hooks against scratch refs.
-copy_fetch_config() {
+# Resolve the entire configuration in the installed checkout. The scratch Git
+# must see its values in the same order, including multivalued settings.
+resolve_fetch_config() {
+  local effective=$STAGE/effective-config ambient=$STAGE/ambient-config
   git -C "$STAGE/repo" config --remove-section remote.origin 2>/dev/null || true
-  git -C "$ROOT" config --null --show-scope --includes --list |
-    perl -0ne '
-      sub quote {
-        my ($value) = @_;
-        $value =~ s/([\\"])/\\$1/g;
-        $value =~ s/\n/\\n/g;
-        $value =~ s/\t/\\t/g;
-        $value =~ s/\x08/\\b/g;
-        return qq{"$value"};
+  (umask 077; unset GIT_CONFIG; git -C "$ROOT" config --null --includes --list > "$effective") || return 1
+
+  # Git 2.32 added the global-config override. On older Git, retain the real
+  # system and global config when it is the same prefix as in the checkout.
+  printf '[fleet-update]\n\tscratch = yes\n' > "$STAGE/global-probe"
+  : > "$ambient"
+  STAGE_GLOBAL=
+  if [ "$(GIT_CONFIG_GLOBAL="$STAGE/global-probe" git config --global --get fleet-update.scratch 2>/dev/null)" = yes ]; then
+    STAGE_GLOBAL=/dev/null
+  else
+    (unset GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+     git -C "$ROOT" --git-dir="$STAGE/repo" config --null --includes --list) > "$ambient" || return 1
+  fi
+  perl -0 -e '
+    sub entries {
+      my ($file) = @_;
+      open my $stream, "<", $file or die "$file: $!";
+      my @entries;
+      while (<$stream>) {
+        chomp;
+        my ($key) = split /\n/, $_, 2;
+        next if $key =~ /^(?:include(?:if)?\.|extensions\.|core\.(?:bare|worktree|hookspath|repositoryformatversion|logallrefupdates)$)/;
+        push @entries, $_;
       }
-      chomp;
-      my $scope = $_;
-      $_ = <>;
-      defined $_ or die "invalid git config output";
-      next unless $scope eq "local" || $scope eq "worktree";
-      chomp;
-      my ($key, $value) = split /\n/, $_, 2;
-      next if $key =~ /^(?:include(?:if)?\.|extensions\.|core\.(?:bare|worktree|hookspath|repositoryformatversion|logallrefupdates)$)/;
+      return @entries;
+    }
+    sub quote {
+      my ($value) = @_;
+      $value =~ s/([\\"])/\\$1/g;
+      $value =~ s/\n/\\n/g;
+      $value =~ s/\t/\\t/g;
+      $value =~ s/\x08/\\b/g;
+      return qq{"$value"};
+    }
+    my @effective = entries($ARGV[0]);
+    for my $seen (entries($ARGV[1])) {
+      my $expected = shift @effective;
+      defined $expected && $seen eq $expected
+        or die "this Git cannot replay checkout-specific system or global configuration; use Git 2.32 or newer\n";
+    }
+    for my $entry (@effective) {
+      my ($key, $value) = split /\n/, $entry, 2;
       my ($section, $sub, $name) = $key =~ /^([^.]+)(?:\.(.*))?\.([^.]+)$/;
       defined $name or die "invalid git config key";
       print "[", $section, defined($sub) ? " " . quote($sub) : "", "]\n", $name;
       print " = ", quote($value) if defined $value;
       print "\n";
-    ' >> "$STAGE/repo/config"
+    }
+  ' "$effective" "$ambient" >> "$STAGE/repo/config"
 }
 
 stage_git() {
-  local latest=$1 sha=$2 head=$3 label=$4 out
+  local latest=$1 sha=$2 head=$3 label=$4 out hook_entry
   new_stage "${TMPDIR:-/tmp}"
-  # Fetch can refresh the mtime of an existing object. Use independent storage,
-  # including when the installed checkout itself has an alternate object store.
+  # Fetch can refresh an existing object. Borrow neither hardlinks nor alternates.
   bounded git clone -q --bare --no-hardlinks --dissociate -- "$ROOT" "$STAGE/repo" \
     || refuse "can't prepare a scratch checkout for $latest"
-  copy_fetch_config || refuse "can't copy checkout Git settings into scratch"
-  # Resolve relative paths and run transport helpers from ROOT, as a real fetch would.
-  if ! out=$(bounded git -C "$ROOT" --git-dir="$STAGE/repo" -c core.hooksPath=/dev/null \
-      fetch -q --no-tags origin "refs/tags/$latest:refs/tags/$latest" 2>&1); then
-    refuse "scratch fetch of $latest from origin failed: $out"
+  resolve_fetch_config || refuse "can't resolve checkout Git settings for scratch"
+  if ! out=$(
+    unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+    if [ -n "$STAGE_GLOBAL" ]; then
+      export GIT_CONFIG_GLOBAL=$STAGE_GLOBAL GIT_CONFIG_NOSYSTEM=1
+    fi
+    # Resolve relative paths and run transport helpers from ROOT.
+    bounded git -C "$ROOT" --git-dir="$STAGE/repo" -c core.hooksPath=/dev/null \
+      fetch --no-tags origin "refs/tags/$latest:refs/tags/$latest" 2>&1
+  ); then
+    refuse "scratch fetch of $latest from origin failed: ${out:-Git did not report a reason}"
   fi
   check_tag "$STAGE/repo" "$latest" "$sha"
   check_ancestor "$STAGE/repo" "$head" "$latest" "$label"
   mkdir "$STAGE/tree"
-  git -C "$STAGE/repo" archive "refs/tags/$latest^{commit}" | tar -xf - -C "$STAGE/tree" \
-    || refuse "can't extract $latest for the migration preview"
+  hook_entry=$(git -C "$STAGE/repo" ls-tree "refs/tags/$latest^{commit}" -- lib/fleet_update_migration.py) \
+    || refuse "can't inspect $latest for a migration hook"
+  if [ -n "$hook_entry" ]; then
+    git -C "$STAGE/repo" archive "refs/tags/$latest^{commit}" | tar -xf - -C "$STAGE/tree" \
+      || refuse "can't extract $latest for the migration preview"
+  fi
 }
 
 refresh_rules() {
@@ -278,14 +346,14 @@ refresh_rules() {
 }
 
 update_git() {
-  local check=$1 dry=$2 cur latest sha out branch head
+  local check=$1 dry=$2 cur latest sha out branch head origin local_tag source
   cur=$(git -C "$ROOT" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' 2>/dev/null || true)
   [ -n "$cur" ] || { [ -f "$ROOT/VERSION" ] && cur=v$(tr -d ' \n' < "$ROOT/VERSION"); }
   [ -n "$cur" ] || refuse "can't read the current version of $ROOT (no vX.Y.Z tag reachable from HEAD, no VERSION file)"
+  origin=$(git -C "$ROOT" remote get-url origin 2>/dev/null) \
+    || refuse "$ROOT has no origin remote to update from"
   if ! out=$(bounded git -C "$ROOT" ls-remote --tags --refs origin 'v*' 2>&1); then
-    local origin
-    origin=$(git -C "$ROOT" remote get-url origin 2>/dev/null || true)
-    update_offline "$check" "$dry" "$cur" "can't reach origin ${origin:+($origin)}: offline? $(printf '%s' "$out" | tail -1)"
+    update_offline "$check" "$dry" "$cur" "can't reach origin ($origin): offline? $(printf '%s' "$out" | tail -1)"
     return 0
   fi
   latest=$(printf '%s\n' "$out" | awk '{sub("refs/tags/","",$2); print $2}' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
@@ -306,6 +374,9 @@ update_git() {
     || refuse "$ROOT has uncommitted or untracked changes (git status --porcelain); commit or move them, then rerun"
   branch=$(git -C "$ROOT" symbolic-ref -q --short HEAD || true)
   head=$(git -C "$ROOT" rev-parse HEAD)
+  if local_tag=$(git -C "$ROOT" rev-parse --verify "refs/tags/$latest" 2>/dev/null) && [ "$local_tag" != "$sha" ]; then
+    refuse "local tag $latest differs from origin (would clobber existing tag)"
+  fi
   stage_git "$latest" "$sha" "$head" "${branch:-HEAD}"
   if [ "$dry" = 1 ]; then
     echo "would fetch: tag $latest from origin ($sha)"
@@ -317,9 +388,15 @@ update_git() {
     echo "dry run: $cur -> $latest, nothing changed"
     return 0
   fi
-  run_migration "$STAGE/tree" "$cur" "$latest" --dry-run
-  if ! out=$(bounded git -C "$ROOT" fetch -q --no-tags "$STAGE/repo" "refs/tags/$latest:refs/tags/$latest" 2>&1); then
-    refuse "can't import staged tag $latest: $out"
+  source=origin
+  if [ -f "$STAGE/tree/lib/fleet_update_migration.py" ]; then
+    run_migration "$STAGE/tree" "$cur" "$latest" --dry-run
+    source=$STAGE/repo
+  fi
+  local -a fetch_config=(-C "$ROOT")
+  [ "$source" = origin ] || fetch_config+=(-c protocol.file.allow=always)
+  if ! out=$(bounded git "${fetch_config[@]}" fetch --no-tags "$source" "refs/tags/$latest:refs/tags/$latest" 2>&1); then
+    refuse "fetch of $latest failed: ${out:-Git did not report a reason}"
   fi
   check_tag "$ROOT" "$latest" "$sha"
   check_ancestor "$ROOT" "$head" "$latest" "${branch:-HEAD}"
