@@ -1395,7 +1395,8 @@ esac
         self.end_server_with_the_pane()
         Path(self.env["FLEET_ROLES_FILE"]).write_text('[idle_park]\nbrowse = "10m"\n')
         self.edit_roster_lane(self.JOBS, cli="claude", dir=str(self.root))
-        self.fleet("park", self.JOBS, "--no-compact", lane="", FLEET_PARK_WAIT="2", FLEET_PARK_CC_GAP="0")
+        self.fleet("park", self.JOBS, "--no-compact", lane="", FLEET_PARK_WAIT="2", FLEET_PARK_CC_GAP="0",
+                   FLEET_CLAUDE_BIN=str(ROOT / "test" / "stubs" / "claude"))
         self.assertEqual(self.targets(), {"A"})
         self.assertEqual(self.command("reopen", key), "A")
 
