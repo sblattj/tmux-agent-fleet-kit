@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run the real fleet CLI against an isolated registry, snapshot fixtures and fake host/CLI."""
 
+import base64
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 import json
@@ -155,7 +157,7 @@ class PollerCLI(unittest.TestCase):
     def inbox(self, lane):
         return [json.loads(line) for line in self.lines("inbox/" + lane + ".jsonl")]
 
-    def http(self, queries=None):
+    def http(self, queries=None, *, authorizations=None):
         routes, hits = {}, []
 
         class Handler(BaseHTTPRequestHandler):
@@ -167,6 +169,8 @@ class PollerCLI(unittest.TestCase):
                 hits.append(path)
                 if queries is not None:
                     queries.append(self.path)
+                if authorizations is not None:
+                    authorizations.append(self.headers.get("Authorization"))
                 response = routes.get(path, (404, {}))
                 if callable(response):
                     response = response()
@@ -350,7 +354,7 @@ class PollerCLI(unittest.TestCase):
     def test_closed_survives_kill(self):
         self.wake_flow("closed", "kill", "state=done")
 
-    def compatibility_host(self, kind, role, *, with_bot=False, with_url=False):
+    def compatibility_host(self, kind, role, *, with_bot=False, with_url=False, authorizations=None):
         """Mutable source shared by the poller, direct snapshots, and discovery."""
         repo = "example/" + kind if kind != "ado" else "example/project/ado"
         key = repo + "#1"
@@ -376,7 +380,7 @@ class PollerCLI(unittest.TestCase):
 
             return key, publish
 
-        url, routes, _hits = self.http()
+        url, routes, _hits = self.http(authorizations=authorizations)
         config = {"kind": kind, "org": "example", "project": "project", "base": url, "repos": ["ado"]} if kind == "ado" else {
             "kind": kind, "api": url, "repos": [repo]}
         self.put("watch.json", {"prSweep": {"repos": [repo], "hosts": [config]}})
@@ -1091,10 +1095,17 @@ class PollerCLI(unittest.TestCase):
 
     def same_server_repo_hints(self, kind, named, url_only):
         shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
-        key, publish = self.compatibility_host(kind, "author", with_url=True)
+        authorizations = []
+        key, publish = self.compatibility_host(kind, "author", with_url=True, authorizations=authorizations)
         cfg = self.get("watch.json")
         host = cfg["prSweep"]["hosts"][0]
         other = dict(host, repos=["other" if kind == "ado" else "example/other"])
+        auth_type = "pat" if kind == "ado" else "bearer"
+        self.env.update(POLLER_FIXTURE_FIRST="fixture-first", POLLER_FIXTURE_SECOND="fixture-second")
+        host["auth"] = {"type": auth_type, "token": "env:POLLER_FIXTURE_FIRST"}
+        other["auth"] = {"type": auth_type, "token": "env:POLLER_FIXTURE_SECOND"}
+        expected = ("Basic " + base64.b64encode(b":fixture-first").decode("ascii")
+                    if kind == "ado" else "Bearer fixture-first")
         if named:
             host["name"], other["name"] = "first", "second"
         cfg["prSweep"]["hosts"] = [other, host]
@@ -1102,11 +1113,16 @@ class PollerCLI(unittest.TestCase):
         self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
         publish(0)
         self.assertEqual(self.fleet("once")["checked"], 1)
+        self.assertEqual(set(authorizations), {expected})
+        authorizations.clear()
         saved = self.get("pr-loops.json")["loops"][key]
         if url_only:
             self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a", "url": saved["url"]}))
         self.assertEqual(self.fleet("once")["checked"], 1)
+        self.assertEqual(set(authorizations), {expected})
+        authorizations.clear()
         snap = json.loads(self.loop("snapshot", kind, key))
+        self.assertEqual(set(authorizations), {expected})
         self.assertEqual(snap["pr"]["url"], saved["url"])
         self.assertEqual(snap["pr"].get("hostName"), "first" if named else None)
 
@@ -1287,6 +1303,44 @@ class PollerCLI(unittest.TestCase):
                     self.assertEqual(json.loads(self.loop(*discover))["backoff"], [])
                     self.assertGreater(len(hits), before)
                     self.assertEqual(self.get(path), {})
+
+    def test_watch_save_keeps_backoff_repaired_during_the_sweep(self):
+        _key, _pr_path, _api, routes, _hits, _pr = self.gitlab()
+        cfg = self.get("watch.json")
+        cfg["prSweep"]["hosts"] = [cfg["prSweep"]["hosts"][-1]]
+        self.put("watch.json", cfg)
+        discover = ("discover", "--config", str(self.state / "watch.json"), "--json")
+        path = "pr-sweep/backoff.json"
+        routes["/merge_requests"] = (429, {})
+        self.loop(*discover, rc=1)
+        expired = self.get(path)
+        account, = expired
+        expired[account]["until"] = "2000-01-01T00:00:00Z"
+        self.put(path, expired)
+
+        reading = threading.Event()
+        resume = threading.Event()
+
+        def finish_discovery():
+            reading.set()
+            if not resume.wait(10):
+                return 500, {}
+            return 200, [{"references": {"full": "example/lab!9"}}]
+
+        routes["/merge_requests"] = finish_discovery
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            sweep = executor.submit(self.loop, *discover)
+            try:
+                self.assertTrue(reading.wait(5), "WATCH did not reach the host after loading the expired row")
+                self.put(path, {account: 5})
+                self.assertEqual(self.fleet("once")["limited"], 1)
+                repaired = self.get(path)
+                self.assertNotEqual(repaired, expired)
+            finally:
+                resume.set()
+            result = json.loads(sweep.result(timeout=15))
+        self.assertEqual(len(result["evals"]), 1)
+        self.assertEqual(self.get(path), repaired)
 
     def test_unnamed_host_move_explains_how_to_rebind(self):
         key, _path, api, _routes, _hits, pr = self.gitlab()
