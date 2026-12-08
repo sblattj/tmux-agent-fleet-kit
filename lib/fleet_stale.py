@@ -348,6 +348,8 @@ def ttl_of(call):
     d = supported_ttl(own)
     if d:
         return int(d.total_seconds()), own, "asker"
+    if own is not None:
+        raise ValueError("call TTL must be a positive duration up to 366d")
     kind = call_kind(call)
     txt = _ttl_config()[kind]
     return int(parse_duration(txt).total_seconds()), txt, "default %s" % kind
