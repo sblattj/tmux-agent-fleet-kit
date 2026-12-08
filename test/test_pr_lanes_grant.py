@@ -32,8 +32,7 @@ class GrantAcrossLanes(Box, unittest.TestCase):
         grants.GrantCLI.setUp(self)
         fake = self.env
         Box.setUp(self)
-        self.assertEqual(grants.FAKE.count("monotonic() + 4"), 1)
-        (self.bin / "gh").write_text(grants.FAKE.replace("monotonic() + 4", "monotonic() + 15"))  # a handoff fits in the hold
+        (self.bin / "gh").write_text(grants.FAKE)  # it holds a request long enough for a handoff
         self.env.update({k: fake[k] for k in ("GH_HOST", "FIXTURE", "REQUESTS", "READY", "RELEASE")})
         self.put("watch.json", {"prSweep": {"repos": ["example-lab/fixture"]}})
         self.responses["POST " + COMMENTS] = {"id": 41}
