@@ -5796,7 +5796,7 @@ def decision_cli(args):
                 relayed_to = json.loads(os.environ.get("FLEET_DECISION_RELAYED_TO") or "[]")
                 if not isinstance(relayed_to, list) or not all(isinstance(x, str) for x in relayed_to):
                     raise ValueError("desk relay recipients must be a JSON list of lane names")
-                recipients = decision_askers(row)
+                recipients = _delivery_askers(row, relayed_to)
                 confirmed = set(_desk_answer_lines(dict(row, answer=normalized), sender, recipients, relayed_to))
                 already_relayed = bool(recipients) and confirmed == set(recipients)
             if verb == "check" or parsed.status == "answered":
@@ -5829,7 +5829,7 @@ def decision_cli(args):
                 delivery = (sender, note)
             marked = mark_decision(row["id"], answer, extra=fields, only_open=True, status=parsed.status, checked=row,
                                    answer_delivery=delivery, desk_relay=delivery is not None,
-                                   relayed_to=relayed_to, already_relayed=already_relayed)
+                                   relayed_to=relayed_to, already_relayed=already_relayed, askers=relayed_to)
             if delivery is not None:
                 results = retry_decision_delivery(marked["id"]) or {}
                 record_answer_delivery_log(marked, results)
