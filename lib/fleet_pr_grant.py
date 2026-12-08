@@ -16,7 +16,9 @@ from uuid import uuid4
 from urllib.parse import quote
 
 import fleet_mesh as mesh
+import fleet_pr_loop as pr_loop
 import fleet_stale as stale
+import fleet_subject_host as subject_host
 from fleet_revisions import REVISABLE, changed_fields
 
 
@@ -93,6 +95,65 @@ def verify_pick_binding(call, row):
                       "with the displayed version to fleet decisions pick")
 
 
+def verify_subject_host(key, subject):
+    name = None
+    if subject is not None:
+        ref = subject.get("ref") if isinstance(subject, dict) else None
+        if not isinstance(ref, str) or ref.lower() != key:
+            raise Refused(f"grant call subject does not match {key}; open a fresh call")
+        name = subject.get("host")
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise Refused("cannot resolve the grant PR host from the subject; open a fresh call")
+
+    # The normal resolver tolerates unreadable files by falling back to GitHub.
+    # A grant needs to distinguish that from a box with no host configuration.
+    try:
+        try:
+            config = pr_loop.sweep_config()
+        except FileNotFoundError:
+            if os.path.lexists(Path(pr_loop.state_dir()) / "watch.json"):
+                raise
+            config = None
+        pr_loop._read(strict=True)
+        hosts = config.get("hosts", []) if isinstance(config, dict) else []
+        if ((config is not None and not isinstance(config, dict)) or not isinstance(hosts, list)
+                or any(not isinstance(entry, dict) or entry.get("kind") not in subject_host.LABEL
+                       for entry in hosts)):
+            raise ValueError("invalid prSweep host list")
+    except (OSError, ValueError, TypeError) as exc:
+        raise Refused(f"cannot read PR host configuration: {exc}. Repair it and open a fresh call.") from exc
+
+    try:
+        if name and name not in subject_host.LABEL and sum(entry.get("name") == name for entry in hosts) > 1:
+            raise RuntimeError(f"more than one prSweep host entry is named {name!r}")
+        kind, _, _ = subject_host.where(key, name)
+    except (RuntimeError, OSError, ValueError, TypeError) as exc:
+        raise Refused(f"cannot resolve the grant PR host: {exc}. Open a fresh call for github.com.") from exc
+    if kind != "github":
+        raise Refused(f"grant call PR {key} resolves to {kind} and does not resolve to github.com; "
+                      "open a fresh call for github.com")
+
+
+def latest_answer(call):
+    rows, damaged = mesh.read_decision_file(mesh.decisions_log_path())
+    cid = call["id"]
+    identities = set(mesh._decision_identities(call))
+    for item in damaged:
+        _, raw, detail = item
+        named = mesh.damaged_decision_ids([item]) & identities
+        # The appenders put the primary ID first. A torn object with no
+        # intact primary ID could have superseded this answer.
+        primary = re.match(rb'\s*\{\s*"id"\s*:\s*"(Q[1-9][0-9]*)"', raw)
+        if primary and primary[1].decode("ascii") in identities:
+            named = True
+        possible = not primary and (raw.lstrip().startswith(b"{")
+                                    or re.search(rb'"(?:id|amend|amended|verbatim)"\s*:', raw))
+        if named or possible:
+            raise Refused(f"decisions-log.jsonl line {detail['line']} may affect {cid} ({detail['issue']}). "
+                          "Preserve the log and restore the damaged record from a trusted backup before retrying.")
+    return next((row for row in reversed(rows) if row["id"] == cid), {})
+
+
 def verify_notes(call, row, answered):
     subject = call.get("subject")
     pinned = isinstance(subject, dict) and bool(subject.get("ref"))
@@ -125,8 +186,7 @@ def decision(key, cid):
     if call.get("answeredRev", call.get("rev", 1)) != call.get("rev", 1):
         raise Refused("grant answer was for a previous call revision")
     verify_call_history(call)
-    rows = [r for r in mesh._parse_lines(mesh.decisions_log_path()) if r.get("id") == cid]
-    row = rows[-1] if rows else {}
+    row = latest_answer(call)
     verify_pick_binding(call, row)
     via, frontend = row.get("via"), row.get("frontend")
     delivery = call.get("answerDelivery")
@@ -143,6 +203,7 @@ def decision(key, cid):
             or expanded.strip().lower() not in ({"yes", YES.lower()} | picks.keys())):
         raise Refused("missing an explicit current grant answer from DECIDE; open a fresh call")
     verify_notes(call, row, answered)
+    verify_subject_host(key, call.get("subject"))
     return picks.get(words.strip().lower(), words), call["answeredAt"], answered
 
 

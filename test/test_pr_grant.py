@@ -218,6 +218,172 @@ class GrantCLI(unittest.TestCase):
         return subprocess.run([str(FLEET), "decisions", *args], env=dict(self.env, **env),
                               capture_output=True, text=True, timeout=8, check=True).stdout
 
+    def reset_grant_records(self):
+        for name in ("decisions.jsonl", "decisions-log.jsonl", "pr-grants.sqlite3", "pr-grant-authority.sqlite3"):
+            (self.state / name).unlink(missing_ok=True)
+
+    def pick_grant_call(self, subject=None):
+        script = """
+import json
+import sys
+from unittest.mock import patch
+import fleet_mesh as mesh
+
+with patch.object(mesh, 'deliver', return_value='local fixture'):
+    mesh.t_decision_open(json.loads(sys.argv[1]))
+print(mesh.decision_version(mesh.decisions()[0]))
+"""
+        args = {"question": f"Authorize standing PR actions for {PR} until stopped or closed?",
+                "options": [YES, "Decline the grant"]}
+        if subject is not None:
+            args["subject"] = subject
+        lib = str(FLEET.parents[1] / "lib")
+        token = subprocess.run([sys.executable, "-c", script, json.dumps(args)],
+                               env=dict(self.env, PYTHONPATH=lib, FLEET_NAME="fixture-lane"),
+                               capture_output=True, text=True, timeout=8, check=True).stdout.strip()
+        self.decisions("pick", "Q1", "--version", token, "a")
+
+    def test_subject_host_and_ref_bind_grant_to_the_github_pr(self):
+        seen = []
+
+        class Bitbucket(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                payload = json.dumps({"state": "OPEN", "source": {"commit": {"hash": HEAD}}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        with Server(("127.0.0.1", 0), Bitbucket) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                watch = self.state / "watch.json"
+                bitbucket = {"kind": "bitbucket", "name": "bb", "repos": ["example-lab/fixture", "other-org/other"],
+                             "api": f"http://127.0.0.1:{server.server_port}"}
+                watch.write_text(json.dumps({"prSweep": {"hosts": [bitbucket]}}))
+                wrong_ref = "other-org/other#99"
+                for fields, expected, reads in (
+                    ({"ref": PR}, "does not resolve to github.com", 2),
+                    ({"ref": PR, "host": "bb"}, "does not resolve to github.com", 2),
+                    ({"ref": PR, "headSha": HEAD, "state": "open"}, "does not resolve to github.com", 1),
+                    ({"ref": wrong_ref}, "subject does not match", 2),
+                ):
+                    with self.subTest(subject=fields):
+                        self.reset_grant_records()
+                        seen.clear()
+                        self.pick_grant_call(fields)
+                        self.assertEqual(seen, ["/repositories/" + fields["ref"].replace("#", "/pullrequests/")] * reads)
+                        if "headSha" in fields:
+                            row = json.loads((self.state / "decisions.jsonl").read_text())
+                            self.assertNotIn("host", row["subject"])
+                        self.cli("grant", PR, "--call", "Q1", error=expected)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertFalse(self.requests.exists())
+
+    def test_unpinned_grant_refuses_non_github_ambiguous_and_unreadable_host(self):
+        watch = self.state / "watch.json"
+        bb = {"kind": "bitbucket", "name": "bb", "repos": ["example-lab/fixture"]}
+        gh = {"kind": "github", "name": "gh", "repos": ["example-lab/fixture"]}
+        for index, (config, error) in enumerate((
+            (json.dumps({"prSweep": {"hosts": [bb]}}), "does not resolve to github.com"),
+            (json.dumps({"prSweep": {"hosts": [bb, gh]}}), "cannot resolve the grant PR host"),
+            ("{", "cannot read PR host configuration"),
+            ('{"prSweep":{"hosts":"invalid"}}', "cannot read PR host configuration"),
+        ), 1):
+            with self.subTest(config=config):
+                call = f"Q{index}"
+                watch.write_text(config)
+                self.answer(call)
+                self.cli("grant", PR, "--call", call, error=error)
+        self.assertFalse(self.requests.exists())
+
+    def test_github_grant_host_stays_pinned_after_configuration_changes(self):
+        watch = self.state / "watch.json"
+        bb = {"kind": "bitbucket", "name": "bb", "repos": ["example-lab/fixture"]}
+        gh = {"kind": "github", "name": "gh", "repos": ["example-lab/fixture"]}
+        watch.write_text(json.dumps({"prSweep": {"hosts": [bb, gh]}}))
+        self.answer(subject={"ref": PR, "host": "github", "headSha": HEAD, "state": "open"})
+        self.cli("grant", PR, "--call", "Q1")
+        watch.write_text(json.dumps({"prSweep": {"hosts": [bb]}}))
+        endpoint = f"{REPO}/issues/12/comments"
+        self.responses[f"POST {endpoint}"] = {"id": 7}
+        self.assertEqual(self.cli("run", PR, "comment", "--body-file", str(self.body))["host_id"], "7")
+        self.assertEqual([(method, path) for method, path, _ in self.mutations()], [("POST", endpoint)])
+
+    def test_real_github_pick_grants_with_and_without_subject(self):
+        subject_reader = self.root / "subject-reader"
+        subject_reader.write_text("""#!/usr/bin/env python3
+import json
+import sys
+assert sys.argv[1:] == ["pr", "view", "12", "-R", "example-lab/fixture",
+                        "--json", "headRefOid,state,reviewDecision,updatedAt"]
+print(json.dumps({"headRefOid": "a" * 40, "state": "OPEN", "reviewDecision": ""}))
+""")
+        subject_reader.chmod(0o700)
+        self.env["FLEET_GH_BIN"] = str(subject_reader)
+        for subject in (None, {"ref": PR}):
+            with self.subTest(subject=subject):
+                self.reset_grant_records()
+                self.pick_grant_call(subject)
+                self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
+
+    def test_github_grant_refuses_unresolved_subject_host(self):
+        self.answer(subject={"ref": PR, "headSha": HEAD, "host": "missing-host"})
+        self.cli("grant", PR, "--call", "Q1", error="cannot resolve the grant PR host")
+
+    def test_unrelated_decision_log_damage_does_not_block_grants(self):
+        damage = (b'[]', b'"hi"', b'7', b'null', b'\xff', b'{"id":"Q99","amend":')
+        for raw in damage:
+            with self.subTest(raw=raw):
+                self.reset_grant_records()
+                self.answer()
+                with (self.state / "decisions-log.jsonl").open("ab") as log:
+                    log.write(raw + b"\n")
+                self.cli("grant", PR, "--call", "Q1")
+
+    def test_decision_log_damage_for_this_call_reports_line_and_refuses(self):
+        damage = (b'{"id":"Q1","amend":', b'{"id":"Q1","amended":"\xff"}',
+                  b'{"id":"Q', b'["Q1"]', b'{"amend":true}')
+        for raw in damage:
+            with self.subTest(raw=raw):
+                self.reset_grant_records()
+                self.answer()
+                with (self.state / "decisions-log.jsonl").open("ab") as log:
+                    log.write(b"\n" + raw + b"\n")
+                reason = self.cli("grant", PR, "--call", "Q1", error="decisions-log.jsonl line 3")
+                self.assertIn("trusted backup", reason)
+        self.assertFalse(self.requests.exists())
+
+    def test_torn_real_desk_amendment_cannot_resurrect_yes(self):
+        self.pick_grant_call()
+        root = FLEET.parents[1]
+        goal = self.state / "desk.goal.json"
+        log = self.state / "decisions-log.jsonl"
+        subprocess.run([str(root / "bin/fleet-goal"), "new", str(goal), "--goal", "Run the decisions desk"],
+                       env=self.env, capture_output=True, text=True, timeout=8, check=True)
+        initial = log.read_bytes()
+        desk = ["bash", str(root / "skills/running-the-decisions-desk/desk.sh")]
+        env = dict(self.env, FLEET_GOAL_BIN=str(root / "bin/fleet-goal"))
+        for action in (("take", "Q1"), ("amend", "Q1", "Withdraw the grant")):
+            result = subprocess.run([*desk, *action], env=env, capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        appended = log.read_bytes()[len(initial):]
+        amendment = json.loads(appended)
+        self.assertEqual((amendment["id"], amendment["amended"]), ("Q1", "Withdraw the grant"))
+        self.assertTrue(amendment["amend"])
+        torn = appended[:appended.index(b'"amend":') + len(b'"amend":')]
+        log.write_bytes(initial + torn)
+        line = len(initial.splitlines()) + 1
+        self.cli("grant", PR, "--call", "Q1", error=f"decisions-log.jsonl line {line}")
+
     def test_bound_picks_from_cli_web_tui_and_quiet_queue(self):
         if not hasattr(mesh, "decision_version"):
             self.skipTest("requires the #470 producer")
