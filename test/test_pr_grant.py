@@ -1,7 +1,7 @@
 """Exercise the real fleet dispatch with isolated state and a fake gh executable."""
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -19,9 +19,11 @@ from unittest.mock import patch
 
 FLEET = Path(__file__).resolve().parents[1] / "bin" / "fleet"
 sys.path.insert(0, str(FLEET.parents[1] / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fleet_mesh as mesh
 from fleet_pr_grant import GitHub, HostError
 from fleet_revisions import apply_revision
+from loopback_httpd import Server
 
 
 PR = "example-lab/fixture#12"
@@ -1030,7 +1032,7 @@ class GitHubError(unittest.TestCase):
             def log_message(self, *_):
                 pass
 
-        with HTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as config:
+        with Server(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as config:
             worker = Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
