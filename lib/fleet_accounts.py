@@ -157,6 +157,14 @@ def exclusions(cfg):
         return all_names, all_keys
 
 
+def record_exclusions_for_inspection(cfg):
+    """Report a failed exclusion write without suppressing the requested relay information."""
+    try:
+        exclusions(cfg)
+    except _STATE_ERRORS:
+        print("WARN cannot record account claim exclusions; check private relay state", file=sys.stderr)
+
+
 def _participants(cfg):
     names, keys = exclusions(cfg)
     return [name for name, peer in cfg["peers"].items()
@@ -171,8 +179,8 @@ def _eligible_peers(cfg):
         current = relay.load_config()
         same_identity = (current["self"]["name"] == name
                          and current["self"]["key_file"] == cfg["self"]["key_file"])
-        names = _participants(current) if same_identity else []
-        if names and not _enabled(current):
+        names = _participants(current)
+        if not same_identity or (names and not _enabled(current)):
             names = []
     except _STATE_ERRORS:
         _problem(name, "policy", "cannot read account claim policy; check relay.json and private state permissions")
@@ -434,6 +442,10 @@ class Publisher:
     def __init__(self):
         self.settings_problem = None
 
+    def observe_policy(self, cfg):
+        # Record exclusions even when the round cannot reach the relay.
+        _eligible_peers(cfg)
+
     def publish(self, cfg, client):
         peers = _eligible_peers(cfg)
         if not peers:
@@ -487,7 +499,9 @@ class Publisher:
                 return
             wire = state.get("wire")
             next_try = state.get("retry_at", 0)
-            if next_try > now + _MAX_RETRY_SECONDS:
+            # A delivered receipt cleared the pending wire and reset the timer to a normal renewal.
+            max_delay = _MAX_RETRY_SECONDS if wire is not None or state.get("refused") else RENEW_SECONDS
+            if next_try > now + max_delay:
                 next_try = now
             replace_at = state.get("replace_at", wire["ts"] + _LEASE_SECONDS) if wire is not None else 0
             clock_changed = wire is not None and (

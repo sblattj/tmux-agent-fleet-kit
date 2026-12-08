@@ -670,7 +670,9 @@ def main(argv):
         print(public_key(relay_key(load_config())))
         return 0
     if argv[:1] == ["check"]:
+        from fleet_accounts import record_exclusions_for_inspection
         cfg = load_config()
+        record_exclusions_for_inspection(cfg)
         relay_key(cfg)
         print("relay.json OK: fleet %s, peers %s" % (cfg["self"]["name"], ", ".join(cfg["peers"]) or "none"))
         return 0

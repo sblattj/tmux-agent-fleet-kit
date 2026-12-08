@@ -350,6 +350,7 @@ class Agent:
     def pump(self, wait):
         core = _core()
         with _held():
+            self.accounts.observe_policy(self.cfg)
             stats = core.pump_once(self.cfg, self.client, wait=wait)
         rerr = (stats or {}).get("recv_error")
         if rerr is not None:  # pump_once swallows a recv refusal (nothing was written); the agent still acts on it
@@ -1056,7 +1057,8 @@ def cmd_join(argv):
 
 def cmd_peer(argv):
     """fleet relay peer FLEET [--files on|off]: show a peer's settings, or turn its file transfers on or off (#362).
-    Edits only peers.<fleet>.files in relay.json (atomic, every other key kept); reads no key or token, calls no relay."""
+    Records account exclusions and changes only peers.<fleet>.files in relay.json. Reads no secret and calls no relay."""
+    from fleet_accounts import record_exclusions_for_inspection
     core = _core()
     ap = argparse.ArgumentParser(prog="fleet relay peer")
     ap.add_argument("fleet", help="a peer fleet already in relay.json")
@@ -1077,6 +1079,7 @@ def cmd_peer(argv):
         cfg = core.load_config()
         if _alive(_row(agent_dir())):  # the agent read relay.json at start (run_main) and keeps that copy
             print("NOTE the running relay agent still uses the old setting: fleet relay stop, then fleet relay start")
+    record_exclusions_for_inspection(cfg)
     p = cfg["peers"][a.fleet]
     print("peer %s: files=%s allow=%s" % (a.fleet, "on" if p["files"] else "off", ",".join(p["allow"]) or "none"))
     return 0
