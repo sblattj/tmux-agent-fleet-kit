@@ -241,7 +241,7 @@ def _authentic(row):
     if row.get("via") and row.get("via") != "desk" and row.get("answerKind"):
         return True, "human via %s" % row["via"]
     by = None
-    for rec in mesh._parse_lines(mesh.decisions_log_path()):
+    for rec in mesh.decision_log_rows():
         if rec.get("id") == row.get("id") and not rec.get("action"):
             by = rec.get("by")
     if by and by == mesh.desk_name():

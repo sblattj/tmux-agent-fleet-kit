@@ -565,19 +565,19 @@ def answer(letter, shown, target=None, targets=None):
             if quiet_setting(set()).get("quietQueue") is False:
                 raise Changed(CLASSIC)
 
-            def commit(store):
+            def commit(store, damaged):
                 # Re-read both versions under the same lock used by revisers and all store writers.
                 meta = decisions.calls_meta()
                 require_view(store, state, shown, meta)
                 marked = {}
                 for card, verbatim, fields, note in prepared:
-                    row = mesh._find_row(store, card["id"])
+                    row = mesh.decision_store_row(store, damaged, card["id"], require_row=True)
                     mesh.set_decision_answer(row, verbatim, fields)
                     decisions.queue_pick_delivery(row, note, card["relayTo"])
                     marked[card["id"]] = row
                 return meta, marked
 
-            task_meta, marked = mesh._with_decisions(commit)
+            task_meta, marked = mesh._with_decisions(commit, with_damage=True)
         cfg = decisions.load_config()
         for card, verbatim, fields, note in prepared:
             cid = card["id"]
@@ -596,7 +596,7 @@ def answer(letter, shown, target=None, targets=None):
 
 
 def background(cid):
-    row = mesh.get_decision(cid) or decisions._goal_item(cid)
+    row = mesh.decision_write_target(cid) or decisions._goal_item(cid)
     if not row:
         raise ValueError("No call %s." % cid)
     entry = table.call_entry(row)

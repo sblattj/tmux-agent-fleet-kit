@@ -138,22 +138,11 @@ def route_state(limit=ROUTE_LOG_ROWS):
         lanes.append({"name": name, "role": e.get("role") or "", "cli": e.get("cli") or "",
                       "status": e.get("status") or "", "pane": e.get("pane") or "",
                       "goal": e.get("goal") or e.get("goalFile") or "", "dir": e.get("dir") or ""})
-    rows = []
-    try:
-        with open(mesh.decisions_log_path()) as f:
-            for line in f:
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(r, dict):
-                    rows.append({"id": str(r.get("id") or ""), "at": str(r.get("at") or ""),
-                                 "asker": str(r.get("asker") or r.get("by") or ""),
-                                 # a `fleet auto` flip (#142) has no verbatim: show its text
-                                 "verbatim": str(r.get("verbatim") or r.get("text") or ""),
-                                 "by": str(r.get("by") or "")})
-    except OSError:
-        pass
+    rows = [{"id": str(r.get("id") or ""), "at": str(r.get("at") or ""),
+             "asker": str(r.get("asker") or r.get("by") or ""),
+             # A `fleet auto` flip has no verbatim: show its text.
+             "verbatim": str(r.get("verbatim") or r.get("text") or ""), "by": str(r.get("by") or "")}
+            for r in mesh.decision_log_rows()]
     return {"lanes": lanes, "log": rows[-limit:][::-1]}
 
 

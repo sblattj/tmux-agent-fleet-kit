@@ -43,7 +43,7 @@ if [ -z "$mesh_py" ] && command -v fleet >/dev/null 2>&1; then
   fb=$(command -v fleet); while [ -L "$fb" ]; do l=$(readlink "$fb"); case $l in /*) fb=$l;; *) fb=$(dirname "$fb")/$l;; esac; done
   [ -f "$(dirname "$fb")/../lib/fleet_mesh.py" ] && mesh_py=$(dirname "$fb")/../lib/fleet_mesh.py
 fi
-mesh() { [ -n "$mesh_py" ] || { echo "fleet_mesh.py not found: set FLEET_MESH_PY" >&2; return 2; }; FLEET_STATE=$state python3 "$mesh_py" decision "$@"; }
+mesh() { [ -n "$mesh_py" ] || { echo "fleet_mesh.py not found: set FLEET_MESH_PY" >&2; return 2; }; FLEET_STATE=$state FLEET_DESK_GOAL=$f python3 "$mesh_py" decision "$@"; }
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 cmd=${1:-open}; shift || true
 
@@ -105,6 +105,7 @@ case $cmd in
         # issue #140: a 4th column with the call's age and last refresh; without the store, the 3 columns as before
         if [ -n "$mesh_py" ]; then mesh ages <<<"$lines" || printf '%s\n' "$lines"; else printf '%s\n' "$lines"; fi ;;
   check) id=$1 a=$2; shift 2
+        mesh check-store "$id" || exit $?
         if [ -n "$mesh_py" ] && closed=$(FLEET_STATE=$state python3 "$(dirname "$mesh_py")/fleet_calls_table.py" --desk-closed "$id" "$f"); then
           echo "refused: $id $closed" >&2
           exit 4
@@ -136,7 +137,7 @@ case $cmd in
         while [[ "${1:-}" == --rev || "${1:-}" == --version ]]; do
           proof+=("$1" "${2:?missing shown revision or version}"); shift 2
         done
-        rt=$(to_json "$@"); not_overtaken "$id"; not_tabled "$id"
+        rt=$(to_json "$@"); mesh check-store "$id" || exit $?; not_overtaken "$id"; not_tabled "$id"
         asker=$(jq -r --arg id "$id" --arg k "$k" '(.[$k] // [])[]|select(.id==$id)|.from // empty' "$f" | head -1)
         have_row=0
         if row=$(mesh get "$id" 2>/dev/null); then
@@ -159,15 +160,15 @@ case $cmd in
         # FLEET_DECISION_EXTRA: optional JSON object merged into the log line (the DECISIONS UI adds via, kind, delivery)
         extra=${FLEET_DECISION_EXTRA:-}; [ -n "$extra" ] || extra='{}'
         jq -cn --arg id "$id" --arg at "$now" --arg asker "$asker" --arg a "$a" --argjson rt "$rt" --argjson x "$extra" \
-          '{id:$id,at:$at,asker:$asker,verbatim:$a,relayedTo:$rt} + $x' >> "$state/decisions-log.jsonl"
+          '{id:$id,at:$at,asker:$asker,verbatim:$a,relayedTo:$rt} + $x' | mesh append-log
         ;;
   elsewhere) mesh may-answer || exit $?
-        id=$(need_gid "$1") a=$2; not_overtaken "$id"; not_tabled "$id"
+        id=$(need_gid "$1") a=$2; mesh check-store "$id" || exit $?; not_overtaken "$id"; not_tabled "$id"
         if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" answered-elsewhere >/dev/null || exit $?; fi
         apply --arg id "$id" --arg a "$a" --arg chg "$id closed: answered in another session" --arg why "not re-asked" \
           "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=\$now) $log" || exit $? ;;
   amend) mesh may-answer || exit $?
-        id=$(need_gid "$1") a=$2; shift 2; not_overtaken "$id"; not_tabled "$id"
+        id=$(need_gid "$1") a=$2; shift 2; mesh check-amend "$id" || exit $?; not_overtaken "$id"; not_tabled "$id"
         st=$(jq -r --arg id "$id" --arg k "$k" '(.[$k] // [])[]|select(.id==$id or ((.aliases // [])|index($id)))|.status // "open"' "$f" | head -1)
         [ -n "$st" ] || { echo "no desk item $id" >&2; exit 2; }
         # issue #60: amend adds to an answer already given; on an open call it would write an answer nobody gave
@@ -177,33 +178,35 @@ case $cmd in
         # issue #207: ROUTE reads only decisions-log.jsonl, so an amend appends a row there too. Readers keep the last
         # row per id, so verbatim is the whole amended answer and the human's added words go in `amended`. `kind`
         # stays the answer kind (pick/own/...) and `by`/`via` carry over from the answer row (WATCH checks `by`).
-        mkdir -p "$state"; dl=$state/decisions-log.jsonl
-        prev='{}'
-        if [ -f "$dl" ]; then
-          p=$(jq -cR --arg id "$id" 'fromjson? | select(type=="object" and .id==$id and (.action|not))' "$dl" | tail -n 1)
-          [ -z "$p" ] || prev=$p
-        fi
+        prev=$(mesh latest-log "$id") || exit $?
         item=$(jq -c --arg id "$id" --arg k "$k" '[(.[$k] // [])[]|select(.id==$id)][0] // {}' "$f")
         if [ $# -gt 0 ]; then rt=$(to_json "$@")
         else rt=$(jq -cn --argjson p "$prev" --argjson i "$item" '$p.relayedTo // ([$i.from // $p.asker]|map(select(.!=null and .!="")))'); fi
         extra=${FLEET_DECISION_EXTRA:-}; [ -n "$extra" ] || extra='{}'
         jq -cn --arg id "$id" --arg at "$now" --arg a "$a" --argjson rt "$rt" --argjson p "$prev" --argjson i "$item" --argjson x "$extra" \
           '{id:$id,at:$at,asker:($i.from // $p.asker // ""),verbatim:($i.answer // (($p.verbatim // "")+" | amended: "+$a)),
-            relayedTo:$rt,amend:true,amended:$a} + ($p|{by,kind,via}|with_entries(select(.value!=null))) + $x' >> "$dl" ;;
+            relayedTo:$rt,amend:true,amended:$a} + ($p|{by,kind,via}|with_entries(select(.value!=null))) + $x' | mesh append-log ;;
   revise) id=$(need_gid "$1") q=$2 w=${3:-desk revise: new facts or the call moved the pick}
         kit_fleet
         out=$(FLEET_DESK_GOAL=$f FLEET_GOAL_BIN=$v "$fb" decisions revise "$id" --question "$q" --why "$w" 2>&1) || { echo "$out" >&2; exit 1; }
         echo OK; jq -rR 'fromjson? | objects | .subjectUnread // empty | "NOTE " + .' <<<"$out" ;;  # issue #471
-  _revised) id=$1 fields=$2  # internal: `fleet decisions revise` mirrors its result here; never call it by hand
+  _revised) id=$1 fields=$2  # internal: `fleet decisions revise` mirrors its committed result here
+        mesh check-store "$id" || exit $?
+        row=$(mesh get "$id") || exit $?
+        filter='{question,options,claims,rev,revisions,factsRefreshedAt} | with_entries(select(.value != null))'
+        [ "$(jq -cS "$filter" <<<"$row")" = "$(jq -cS "$filter" <<<"$fields")" ] || exit 4
+        fields=$(jq -c '{question,options,claims,rev,revisions,factsRefreshedAt} | with_entries(select(.value != null))' <<<"$row")
         apply --arg id "$id" --argjson x "$fields" --arg chg "Revised $id" --arg why "rev $(jq -r '.rev' <<<"$fields"): $(jq -r '.revisions[-1].why // "?"' <<<"$fields")" \
           "(.[\$k][]|select(.id==\$id)) |= (. + \$x) $log" ;;
   overtaken) kit_fleet  # any open call, on the desk or not; the role check and both stores are in the CLI
         FLEET_DESK_GOAL=$f FLEET_GOAL_BIN=$v "$fb" decisions overtaken "${1:-}" --reason "${2:-}" ;;
   _overtaken) id=$1 fields=$2  # internal: `fleet decisions overtaken` mirrors its result here; never call it by hand
         mesh may-overtake || exit $?
+        mesh check-store "$id" || exit $?
         apply --arg id "$id" --argjson x "$fields" --arg chg "$id closed as overtaken, not answered" --arg why "$(jq -r '.overtakenReason' <<<"$fields")" \
           "(.[\$k][]|select(.id==\$id)) |= (. + (\$x|{status:\"overtaken\",overtakenReason,overtakenBy,overtakenAt})) $log" ;;
   relayto) id=$(need_gid "$1") mode=$2; shift 2; rt=$(to_json "$@")
+        mesh check-store "$id" || exit $?
         if row=$(mesh get "$id" 2>/dev/null) && jq -e '.laneCall' <<<"$row" >/dev/null; then
           echo "refused: $id uses the store's asker list. Ask ROUTE to route the existing call." >&2
           exit 4

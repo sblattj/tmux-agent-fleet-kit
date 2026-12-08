@@ -724,7 +724,7 @@ def shared_lock(f):
 
 def read_calls():
     """(rows, why, fix) of decisions.jsonl. `why` is set when any of it can't be read: a line nobody can parse may be an
-    open call, and `fleet decisions doctor --apply` rewrites the store without such lines, so it is no fix then."""
+    open call. `fleet decisions doctor --apply` preserves the unreadable line for repair."""
     p = os.path.join(state_dir(), "decisions.jsonl")
     try:
         os.lstat(p)
