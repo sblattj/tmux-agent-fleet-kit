@@ -120,7 +120,7 @@ def _used():
         return False
     try:
         return bool(json.loads(raw.decode("utf-8")).get("lanesUsed"))
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         return b'"lanesUsed"' in raw
 
 
@@ -130,7 +130,7 @@ def setup():
         doc = json.loads(repos._strip(repos._read_text(repos.watch_path(None))))
         if not isinstance(doc, dict):
             raise ValueError("not an object")
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, RecursionError) as e:
         return Setup("broken", None, None, None, "watch.json can't be read (%s)" % e) if _used() else OFF
     ps = doc.get("prSweep")
     if not isinstance(ps, dict) or "lanes" not in ps:
@@ -169,70 +169,189 @@ def is_boss():
     return is_operator() or caller()[1] == "route"
 
 
-def find(rows, key):
-    """(registry key, row) for KEY in any case, or (None, None). Two rows for one PR are damage: either could own it."""
-    hits = [k for k in rows if k.casefold() == key.casefold()]
-    if len(hits) > 1:
-        raise Damaged("%d registry rows name this PR" % len(hits))
-    return (hits[0], rows[hits[0]]) if hits else (None, None)
+def is_text(v):
+    """A str that can be printed, hashed and written. A lone surrogate from a \\ud800 escape can't."""
+    try:
+        return isinstance(v, str) and v.encode("utf-8") is not None
+    except UnicodeEncodeError:
+        return False
 
 
-def fault(row):
-    """Why this row can't be trusted, or None."""
+def is_name(v):
+    return isinstance(v, str) and bool(NAME.fullmatch(v))
+
+
+def is_key(v):
+    return is_text(v) and v.isascii() and bool(loops().KEY_RE.fullmatch(v))
+
+
+def label(key):
+    """A registry key for output. One that is no PR key is quoted."""
+    return key if is_key(key) else json.dumps(key[:200])
+
+
+def plain(v):
+    return v is None or isinstance(v, (bool, int, float)) or is_text(v)
+
+
+TEXTS = ("key", "state", "branch", "headSha", "url", "host", "hostName", "cli", "goal", "updated", "closedAt", "lanesSince")
+
+
+def fault(key, row):
+    """Why this row can't be trusted, or None. Everything the rest of this module reads from a row is checked here."""
+    if not is_key(key):
+        return "its key is not a PR key"
+    if isinstance(row, Deep):
+        return "the row is nested too deep"
     if not isinstance(row, dict):
         return "the row is not an object"
-    lane = row.get("lane")
-    if not isinstance(lane, str) or not NAME.fullmatch(lane):
+    if not is_name(row.get("lane")):
         return "the row names no valid lane"
-    if row.get("as") not in SHARED:
+    if not is_text(row.get("as")) or row["as"] not in SHARED:
         return "the row has no valid role"
-    if not isinstance(row.get("pastLanes", {}), dict):
-        return "pastLanes is not an object"
+    for field in TEXTS:
+        if row.get(field) is not None and not is_text(row[field]):
+            return "%s is not text" % field
+    reasons = row.get("reasons")
+    if reasons is not None and not (isinstance(reasons, list) and all(
+            isinstance(x, dict) and (x.get("code") is None or is_text(x["code"])) for x in reasons)):
+        return "reasons is not a list of reasons"
+    past = row.get("pastLanes", {})
+    if not isinstance(past, dict) or not all(is_name(n) and is_text(at) for n, at in past.items()):
+        return "pastLanes is not an object of lanes and times"
     for field in ("calls", "settled"):
         v = row.get(field, [])
-        if not isinstance(v, list) or not all(isinstance(c, str) for c in v):
+        if not isinstance(v, list) or not all(is_text(c) for c in v):
             return "%s is not a list of call ids" % field
     for field in ("notes", "posts"):
         v = row.get(field, [])
-        if not isinstance(v, list) or not all(isinstance(x, dict) for x in v):
-            return "%s is not a list of objects" % field
+        if not isinstance(v, list) or not all(isinstance(x, dict) and all(plain(y) for y in x.values()) for x in v):
+            return "%s is not a list of plain objects" % field
+    code = row.get("code")
+    if code is not None and not (isinstance(code, dict) and all(plain(x) for x in code.values())):
+        return "code is not a plain object"
     if "handoff" not in row:
         return None
     h = row["handoff"]
-    if not isinstance(h, dict) or not all(isinstance(h.get(k), str) and NAME.fullmatch(h[k]) for k in ("id", "to")) \
-            or isinstance(h.get("tries", 0), bool) or not isinstance(h.get("tries", 0), int):
+    if not isinstance(h, dict) or not is_name(h.get("id")) or not is_name(h.get("to")) \
+            or not (h.get("from") is None or is_name(h["from"])) or not all(plain(x) for x in h.values()) \
+            or isinstance(h.get("tries", 0), bool) or not isinstance(h.get("tries", 0), int) \
+            or h.get("step") not in ("begun", "moved"):
         return "the handoff is malformed"
-    owner = {"begun": h.get("from"), "moved": h["to"]}.get(h.get("step"))
-    if owner != lane:
-        return "the handoff is at step %s, which does not fit owner %s" % (json.dumps(h.get("step")), lane)
+    if row["lane"] != (h.get("from") if h["step"] == "begun" else h["to"]):
+        return "the handoff is at step %s, which does not fit owner %s" % (h["step"], row["lane"])
     return None
+
+
+class Rows(dict):
+    """The registry's sound rows. `aside` says why each other row can't be trusted, `kept` has those rows as they are."""
+
+    def __init__(self, raw):
+        super().__init__()
+        self.aside, self.kept = {}, {}
+        seen = collections.Counter(k.casefold() for k in raw)
+        for k, row in raw.items():
+            n = seen[k.casefold()]  # two rows for one PR: either could own it
+            why = "%d registry rows name this PR" % n if n > 1 else fault(k, row)
+            if why:
+                self.aside[k], self.kept[k] = why, row
+            else:
+                self[k] = row
+
+    def all(self):
+        return dict(self.kept, **self)
+
+
+def split(rows):
+    return rows if isinstance(rows, Rows) else Rows(rows)
+
+
+def find(rows, key):
+    """(registry key, row) for KEY in any case, or (None, None). Damaged when its row is set aside: that is not "no row"."""
+    rows, want = split(rows), key.casefold()
+    for k, why in rows.aside.items():
+        if k.casefold() == want:
+            raise Damaged("%s is set aside: %s" % (label(k), why))
+    return next(((k, row) for k, row in rows.items() if k.casefold() == want), (None, None))
 
 
 def sound(doc, key):
     k, row = find(doc["loops"], key)
     if k is None:
         raise Refused("no pr-loop for %s" % key)
-    why = fault(row)
-    if why:
-        raise Damaged("%s is set aside: %s" % (k, why))
     return k, row
 
 
-def registry():
-    """A strict read. An unreadable registry holds everything."""
+DEPTH = 100  # far above any real row, far below what Python's JSON code can handle
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', re.S)
+
+
+class Deep(str):
+    """The JSON text of a row nested deeper than DEPTH. It is set aside and written back as it was."""
+
+
+def parse(text):
+    """json.loads for the registry. One row nested too deep would otherwise make the whole file unreadable."""
+    depth = most = start = 0
+    last = top = None
+    spans, marks = [], {}
+    for m in TOKEN.finditer(text):
+        c = m.group()
+        if c[0] == '"':
+            last = c
+        elif c in "[{":
+            if depth == 1:
+                top = last
+            depth += 1
+            if depth == 3:
+                start, most = m.start(), 3
+            most = max(most, depth)
+        else:
+            if depth == 3 and top == '"loops"' and most > DEPTH:
+                spans.append((start, m.end()))
+            depth -= 1
+    for a, b in reversed(spans):
+        mark = uuid.uuid4().hex
+        marks[mark] = Deep(text[a:b])
+        text = text[:a] + json.dumps(mark) + text[b:]
     try:
-        return loops().load_registry(strict=True)
-    except (OSError, ValueError) as e:
+        doc = json.loads(text)
+    except RecursionError as e:
+        raise ValueError("it is nested too deep") from e
+    if marks and isinstance(doc, dict) and isinstance(doc.get("loops"), dict):
+        doc["loops"] = {k: marks.get(v, v) if isinstance(v, str) else v for k, v in doc["loops"].items()}
+    return doc
+
+
+def dump(doc):
+    """The registry's text, with each Deep row as it was read."""
+    marks = {k: uuid.uuid4().hex for k, v in doc["loops"].items() if isinstance(v, Deep)}
+    text = json.dumps(dict(doc, loops=dict(doc["loops"], **marks)) if marks else doc, indent=1, sort_keys=True)
+    for k, mark in marks.items():
+        text = text.replace(json.dumps(mark), doc["loops"][k])
+    return text
+
+
+def registry():
+    """A strict read, with the damaged rows set aside. An unreadable registry holds everything."""
+    try:
+        doc = loops().load_registry(strict=True)
+    except (OSError, ValueError, RecursionError) as e:
         raise Held("the PR registry can't be read: %s" % e) from e
+    doc["loops"] = split(doc["loops"])
+    if "lanesSession" in doc:  # only a count of PRs since the last fresh session; a bad entry starts again
+        s = doc["lanesSession"]
+        doc["lanesSession"] = {k: v for k, v in s.items() if is_text(v)} if isinstance(s, dict) else {}
+    return doc
 
 
 def edit(fn):
-    """fn(doc) under the registry lock. Only a failed read of the file itself becomes Held."""
+    """fn(doc) under the registry lock; it sees the sound rows, the others are written back untouched."""
     L = loops()
     with L._locked():
         doc = registry()
         out = fn(doc)
-        L._write(doc)
+        L._write(dict(doc, loops=doc["loops"].all()))
         return out
 
 
@@ -243,12 +362,9 @@ def not_owner(rows, key, route_ok=False):
     try:
         k, row = find(rows, key)
     except Damaged as e:
-        return "%s is set aside: %s" % (key, e)
+        return str(e)
     if k is None:
         return None
-    why = fault(row)
-    if why:
-        return "%s is set aside: %s" % (k, why)
     name = caller()[0]
     if row["lane"] != name:
         return "%s belongs to %s, not %s; don't act on it (fleet pr-lanes brief)" % (k, row["lane"], name or "this caller")
@@ -272,7 +388,7 @@ def writing(key):
     with loops()._locked():
         try:
             rows = loops().load_registry(strict=True)["loops"]
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, RecursionError) as e:
             raise NotOwner("the PR registry can't be read, so the owner of %s is unknown: %s" % (key, e)) from e
         why = not_owner(rows, key)
         if why:
@@ -293,10 +409,10 @@ def dedicated_name(key, rows):
     """lane_for(key), never a name another PR holds, held before or has a goal file under."""
     L = loops()
     taken = {}
-    for k, e in rows.items():
+    for k, e in split(rows).all().items():  # a damaged row still holds the names that can be read
         if isinstance(e, dict) and k.casefold() != key.casefold():
             past = e.get("pastLanes") if isinstance(e.get("pastLanes"), dict) else {}
-            taken.update((n, k) for n in [e.get("lane")] + list(past) if n)
+            taken.update((n, k) for n in [e.get("lane")] + list(past) if is_name(n))
     name = L.lane_for(key, taken)
     try:
         with open(goal_path(name)) as f:
@@ -367,14 +483,15 @@ def pending_calls(key, row, rows):
 def redirect(call, asker, rows):
     """Who gets what is meant for ASKER about this call: the PR's current owner when ASKER is a past one, else ASKER.
     It follows the row and not the setting, so calls opened before `off` still reach the owner."""
-    for key, row in rows.items():
-        if fault(row) is None and asker != row["lane"] and asker in row.get("pastLanes", {}) and about(call, key, row):
+    for key, row in split(rows).items():
+        if asker != row["lane"] and asker in row.get("pastLanes", {}) and about(call, key, row):
             return row["lane"]
     return asker
 
 
 def recipients(call, askers, rows):
     """ASKERS with past owners replaced by the current one, each lane once, in order."""
+    rows = split(rows)
     return list(dict.fromkeys(redirect(call, a, rows) for a in askers if a))
 
 
@@ -532,7 +649,7 @@ def working(what):
     """One process at a time per PR or per target lane. The kernel drops the lock when the process dies."""
     d = os.path.join(state_dir(), "pr-lanes")
     os.makedirs(d, exist_ok=True)
-    with open(os.path.join(d, hashlib.sha256(what.casefold().encode()).hexdigest()[:24] + ".lock"), "a") as f:
+    with open(os.path.join(d, hashlib.sha256(what.casefold().encode("utf-8", "backslashreplace")).hexdigest()[:24] + ".lock"), "a") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as e:
@@ -770,8 +887,6 @@ def move(key, to, why, expect, code=None, check=None, **launch):
 def place(key, role, cur, rows, dry_run=False):
     """Where `pr-loop start` puts KEY while on: (verb, lane). verb None: a new row goes to lane."""
     s = need("on", "draining")
-    if cur is not None and fault(cur):
-        raise Damaged("%s is set aside: %s" % (key, fault(cur)))
     if cur is None or cur.get("state") == "done":
         return None, target_for(s, role, key, rows) if s.state == "on" else dedicated_name(key, rows)
     entry = roster().get(cur["lane"])
@@ -801,12 +916,8 @@ def register(entry, launched):
 
     def f(doc):
         k, cur = find(doc["loops"], key)
-        if k is not None:
-            why = fault(cur)
-            if why:
-                raise Damaged("%s is set aside: %s" % (k, why))
-            if cur.get("state") != "done":
-                raise Refused("%s already belongs to %s" % (k, cur["lane"]))
+        if k is not None and cur.get("state") != "done":
+            raise Refused("%s already belongs to %s" % (k, cur["lane"]))
         row = dict(cur or {}, **entry)
         row["key"] = k or key
         past = dict(row.get("pastLanes") or {})
@@ -845,7 +956,7 @@ def shared_wait(lane, held=()):
     """(open call ids, why not): may this shared lane sleep? Only when each PR it owns may."""
     ids, calls = [], decision_rows()
     for k, row in sorted(registry()["loops"].items()):
-        if fault(row) or row["lane"] != lane or row.get("state") == "done":
+        if row["lane"] != lane or row.get("state") == "done":
             continue
         got, why = row_wait(k, row, calls, held)
         if why:
@@ -867,7 +978,7 @@ def goal_wait(goal, held):
         if not isinstance(loop, dict) or not isinstance(loop.get("key"), str):
             return None
         k, row = find(registry()["loops"], loop["key"])
-        if k is None or fault(row) or "lanesSince" not in row:
+        if k is None or "lanesSince" not in row:
             return None
         if row["lane"] != loop.get("lane"):
             return k, "moved", [], None, None
@@ -875,7 +986,9 @@ def goal_wait(goal, held):
             return None
         ids, why = row_wait(k, row, decision_rows(), [k] if held else ())
         return k, row.get("state"), ids, why, None
-    except (Held, Damaged) as e:
+    except Damaged:
+        return None  # nothing here can be trusted: the loop's own wait decides, as without PR lanes
+    except Held as e:
         return (None, None, None, str(e), None) if shared or checks_on() else None
 
 
@@ -894,14 +1007,12 @@ def owns_wake(lane, text):
         k, row = find(registry()["loops"], m.group(1))
     except (Held, Damaged):
         return None
-    return k if k and fault(row) is None and row["lane"] == lane else None
+    return k if k and row["lane"] == lane else None
 
 
 def gone_since(lane, since, rows):
     n = 0
     for row in rows.values():
-        if fault(row):
-            continue
         left = row.get("pastLanes", {}).get(lane)
         closed = (row.get("closedAt") or row.get("updated")) if row["lane"] == lane and row.get("state") == "done" else None
         n += any(isinstance(t, str) and t > since for t in (left, closed))
@@ -999,33 +1110,30 @@ def brief_text(lane, key=None):
             return "%s is not yours: it belongs to %s%s. Do nothing to it.\n" % (
                 k, row["lane"], " and is on its way to you; a wake tells you when it is yours" if h.get("to") == lane else "")
         return "\n".join(out + lines(facts(k, row, calls))) + "\n"
-    mine = [(k, r) for k, r in sorted(rows.items()) if not fault(r) and r["lane"] == lane and r.get("state") != "done"]
+    mine = [(k, r) for k, r in sorted(rows.items()) if r["lane"] == lane and r.get("state") != "done"]
     for k, r in mine:
         out += lines(facts(k, r, calls))
     return "\n".join(out if mine else out + ["none: nothing to do until a wake"]) + "\n"
 
 
-def aside(rows):
-    """{key: why} for rows that can't be trusted, two rows for one PR included."""
-    out = {k: fault(r) for k, r in rows.items() if fault(r)}
-    seen = collections.Counter(k.casefold() for k in rows)
-    out.update((k, "%d registry rows name this PR" % seen[k.casefold()]) for k in rows if seen[k.casefold()] > 1)
-    return out
-
-
 def tell_aside(rows):
-    for k, why in sorted(aside(rows).items()):
-        tell_route("aside-" + hashlib.sha256((k + why).encode()).hexdigest()[:20],
+    for k, why in sorted(rows.aside.items()):
+        tell_route("aside-" + hashlib.sha256((k + why).encode("utf-8", "backslashreplace")).hexdigest()[:20],
                    "PR %s is set aside: %s. Nothing moves it or writes to it until its row in pr-loops.json is repaired." % (
                        json.dumps(k[:200]), why))
 
 
+def print_aside(rows):
+    for k, why in sorted(rows.aside.items()):
+        print("ASIDE %s: %s" % (label(k), why))
+
+
 def idle_lanes(rows):
     """Roster lanes that held a PR and hold none now: ROUTE may park or forget them."""
-    sound_rows = [r for r in rows.values() if not fault(r)]
-    busy = {r["lane"] for r in sound_rows if r.get("state") != "done"}
-    back = {n for r in sound_rows if r.get("state") != "done" for n in r.get("pastLanes", {})}  # may get its PR again
-    past = {n for r in sound_rows for n in r.get("pastLanes", {})} | {r["lane"] for r in sound_rows if "lanesSince" in r}
+    busy = {r["lane"] for r in rows.values() if r.get("state") != "done"}
+    back = {n for r in rows.values() if r.get("state") != "done" for n in r.get("pastLanes", {})}  # may get its PR again
+    past = {n for r in rows.values() for n in r.get("pastLanes", {})}
+    past |= {r["lane"] for r in rows.values() if "lanesSince" in r}
     return sorted(n for n in past - busy - back - set(SHARED.values()) - {loops().DESK} if n in roster())
 
 
@@ -1162,11 +1270,9 @@ def cmd_adopt(a):
     s, rows, desk, plan = need("on"), registry()["loops"], loops().DESK, []
     lanes = roster()
     tell_aside(rows)
-    bad = aside(rows)
+    print_aside(rows)
     for k, row in sorted(rows.items()):
-        if k in bad:
-            print("ASIDE %s: %s" % (k, bad[k]))
-        elif row.get("state") == "done":
+        if row.get("state") == "done":
             continue
         elif row["lane"] != desk and row["lane"] in lanes:
             print("KEEP %s: %s has it until it closes or is returned" % (k, row["lane"]))
@@ -1208,7 +1314,7 @@ def cmd_off(_a):
         write_setting(lambda ps: ps["lanes"].update(state="draining"))
     L, rows = loops(), registry()["loops"]
     tell_aside(rows)
-    bad = aside(rows)
+    print_aside(rows)
     babysits = (repos.sweep_block(None) or {}).get("watchBabysits") is not False
 
     def go(k):
@@ -1225,10 +1331,10 @@ def cmd_off(_a):
         to = L.DESK if babysits else dedicated_name(k, doc["loops"])
         code = code_facts(k, row, [(roster().get(row["lane"]) or {}).get("dir")])
         return move(k, to, "pr-lanes off", row["lane"], code)
-    code = each([k for k, r in sorted(rows.items()) if k not in bad and (
+    code = each([k for k, r in sorted(rows.items()) if (
         r.get("handoff") or (r["lane"] in SHARED.values() and r.get("state") != "done"))], go)
     rows = registry()["loops"]
-    left = [k for k, r in sorted(rows.items()) if isinstance(r, dict) and (
+    left = [label(k) for k, r in sorted(rows.all().items()) if isinstance(r, dict) and (
         "handoff" in r or (r.get("lane") in SHARED.values() and r.get("state") != "done"))]
     if left or code:
         print("DRAINING: %s left; run `fleet pr-lanes off` again" % (", ".join(left) or "nothing"))
@@ -1243,15 +1349,14 @@ def cmd_off(_a):
 
 def cmd_status(a):
     s, doc, calls = setup(), registry(), decision_rows()
-    rows, bad = doc["loops"], aside(doc["loops"])
+    rows = doc["loops"]
     if a.key:
-        k, _row = find(rows, a.key)
-        if k is None:
+        rows = split({k: r for k, r in rows.all().items() if k.casefold() == a.key.casefold()})
+        if not rows.all():
             raise Refused("no pr-loop for %s" % a.key)
-        rows = {k: rows[k]}
-    prs = [facts(k, r, calls) for k, r in sorted(rows.items()) if k not in bad and (a.key or r.get("state") != "done")]
+    prs = [facts(k, r, calls) for k, r in sorted(rows.items()) if a.key or r.get("state") != "done"]
     res = {"state": s.state, "why": s.why, "author": s.author, "reviewer": s.reviewer, "rebuildAfter": s.rebuildAfter,
-           "prs": prs, "aside": {k: w for k, w in bad.items() if k in rows}, "idleLanes": idle_lanes(doc["loops"])}
+           "prs": prs, "aside": rows.aside, "idleLanes": idle_lanes(doc["loops"])}
     if a.json:
         print(json.dumps(res, indent=1, sort_keys=True))
         return 0
@@ -1259,8 +1364,7 @@ def cmd_status(a):
         "" if s.state == "off" else " (author=%s reviewer=%s)" % (s.author, s.reviewer))))
     for f in prs:
         print("\n".join(lines(f)))
-    for k, why in sorted(res["aside"].items()):
-        print("ASIDE %s: %s" % (k, why))
+    print_aside(rows)
     for lane in res["idleLanes"]:
         print("RETIRE %s: its PR is closed; ROUTE may park or forget it" % lane)
     return 0
@@ -1386,10 +1490,8 @@ def cmd_sync(_a):
     need("on", "draining")
     rows = registry()["loops"]
     tell_aside(rows)
-    bad = aside(rows)
-    for k, why in sorted(bad.items()):
-        print("ASIDE %s: %s" % (k, why))
-    return each([k for k, r in sorted(rows.items()) if k not in bad and r.get("handoff")], finish)
+    print_aside(rows)
+    return each([k for k, r in sorted(rows.items()) if r.get("handoff")], finish)
 
 
 def parser():

@@ -385,6 +385,101 @@ class Code(Box, unittest.TestCase):
         self.assertEqual(self.row()["code"]["unpushed"], "unknown")
 
 
+WRONG = [None, True, 5, 1.5, "x", "\ud800", [], ["x"], [5], [["x"]], {}, {"x": 5}, {"x": ["y"]}, {"\ud800": "x"}]
+SOUND = {  # per field, the values above that a sound row may have
+    "lane": ["x"], "as": [], "state": [None, "x"], "branch": [None, "x"], "headSha": [None, "x"], "url": [None, "x"],
+    "host": [None, "x"], "hostName": [None, "x"], "cli": [None, "x"], "goal": [None, "x"], "updated": [None, "x"],
+    "lanesSince": [None, "x"], "reasons": [None, []], "pastLanes": [{}], "calls": [[], ["x"]], "settled": [[], ["x"]],
+    "notes": [[]], "posts": [[]], "code": [None, {}, {"x": 5}, {"\ud800": "x"}], "handoff": [],
+}
+DEEP = "[" * 5000 + "]" * 5000
+
+
+class Damage(Box, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.on()
+        self.start(ONE)
+        self.start(TWO)
+        self.failing()
+
+    def damage(self):
+        """A registry with one sound row per PR above and one damaged row per field and wrong value."""
+        doc = self.get("pr-loops.json")
+        row = dict(doc["loops"][TWO], state="waiting-on-them", reasons=[])
+        bad = {}
+        for field, fine in SOUND.items():
+            for v in WRONG:
+                if not any(type(v) is type(x) and v == x for x in fine):
+                    bad["example/one#%d" % (100 + len(bad))] = dict(row, **{field: v})
+        for field in ("as", "lane"):
+            bad["example/one#%d" % (100 + len(bad))] = {k: v for k, v in row.items() if k != field}
+        handoff = {"id": "prh-1", "from": AUTHORED, "to": "x", "step": "begun", "tries": 0}
+        for field, fine in (("id", "x"), ("from", AUTHORED), ("to", "x"), ("step", "begun"), ("tries", 5), ("hold", None)):
+            for v in WRONG:
+                if v != fine and not (field == "hold" and (v is None or isinstance(v, (int, float)) or v == "x")):
+                    bad["example/one#%d" % (100 + len(bad))] = dict(row, handoff=dict(handoff, **{field: v}))
+        for v in WRONG:
+            bad["example/one#%d" % (100 + len(bad))] = v
+        bad.update({"example/\ud800#1": row, "no key": row, "": row})
+        doc["loops"].update(bad, **{"example/one#99": "DEEP"})
+        (self.state / "pr-loops.json").write_text(json.dumps(doc).replace('"DEEP"', '{"lane": "x", "y": %s}' % DEEP))
+        return bad
+
+    def ran(self, p):
+        self.assertNotIn("Traceback", p.stderr, p.args)
+        return p
+
+    def test_a_row_damaged_in_any_way_is_set_aside_and_the_others_go_on(self):
+        self.update(AUTHORED, TWO)
+        bad = self.damage()
+        out = self.ran(self.lanes("status")).stdout
+        self.assertEqual(out.count("\nASIDE "), len(bad) + 1, "each damaged row and no other")
+        for k in (ONE, TWO):
+            self.assertIn("\n%s as=author owner=%s" % (k, AUTHORED), out)
+        self.ran(self.lanes("status", "--json"))
+        self.assertIn(ONE, self.ran(self.lanes("brief", lane=AUTHORED)).stdout)
+        for _ in range(2):
+            self.ran(self.lanes("sync", env=self.as_route()))
+        told = [m["text"] for m in self.inbox("ROUTE") if "is set aside" in m["text"]]
+        self.assertEqual((len(told), len(set(told))), (len(bad) + 1,) * 2, "ROUTE hears once per row")
+        self.ran(self.goal("wait", AUTHORED, rc=1))
+        self.failing()
+        self.ran(self.dedicate())
+        self.assertEqual(self.owner_of(ONE), self.own_name())
+        self.ran(self.start(THREE))
+        self.assertEqual(self.owner_of(THREE), AUTHORED)
+        self.ran(self.lanes("adopt", "--apply", rc=None))
+        self.ran(self.lanes("off", rc=None))
+        self.assertEqual([self.owner_of(k) for k in (TWO, THREE)], ["WATCH"] * 2)
+        text = (self.state / "pr-loops.json").read_text()
+        self.assertIn(DEEP, text, "the deep row keeps its text")
+        rows = json.loads(text.replace(DEEP, "0"))["loops"]
+        self.assertEqual({k: rows[k] for k in bad}, bad, "a damaged row is written back as it was")
+
+    def owner_of(self, key):
+        return json.loads((self.state / "pr-loops.json").read_text().replace(DEEP, "0"))["loops"][key]["lane"]
+
+    def own_name(self):
+        name, = [n for n in self.get("roster.json") if n != AUTHORED]
+        return name
+
+    def test_no_row_the_kit_writes_is_damaged(self):
+        self.assertNotIn("ASIDE", self.lanes("status").stdout)
+        self.dedicate()
+        self.lanes("adopt", "--apply")
+        self.assertNotIn("ASIDE", self.lanes("status").stdout)
+
+    def test_a_damaged_row_changes_nothing_for_a_loop_lanes_wait_while_off(self):
+        self.lanes("off")
+        self.start(THREE, rc=None)
+        row = self.row(THREE)
+        for v in (["author"], {"x": 1}, 5):
+            self.edit_row(THREE, **{"as": v, "state": "waiting-on-them"})
+            p = self.ran(self.goal("wait", row["lane"], rc=0))
+            self.assertIn("GOAL WAIT: pr-loop " + THREE, p.stdout)
+
+
 class Owners(Box, unittest.TestCase):
     def setUp(self):
         super().setUp()

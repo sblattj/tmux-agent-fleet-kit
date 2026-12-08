@@ -507,7 +507,7 @@ def _locked():
 def _read(strict=False):
     try:
         with open(registry_path()) as f:
-            d = json.load(f)
+            d = _lanes().parse(f.read()) if _lanes().checks_on() else json.load(f)
     except FileNotFoundError:
         d = {"loops": {}}
     except (OSError, ValueError):
@@ -529,8 +529,7 @@ def _write(d):
     fd, tmp = tempfile.mkstemp(prefix=".pr-loops.", suffix=".tmp", dir=os.path.dirname(p))
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(d, f, indent=1, sort_keys=True)
-            f.write("\n")
+            f.write(_lanes().dump(d) + "\n")
         os.replace(tmp, p)
     except BaseException:
         with contextlib.suppress(OSError):
