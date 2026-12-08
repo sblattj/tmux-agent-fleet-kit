@@ -57,7 +57,7 @@ class FakeRelay(object):
 
     def _cursor(self):
         self.counter += 1
-        return "%012d" % self.counter
+        return "%020d" % self.counter
 
     def send(self, token, body):
         fleet = self._who(token)

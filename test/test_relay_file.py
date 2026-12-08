@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.join(ROOT, "lib"))
 sys.path.insert(0, HERE)
 
 import fleet_relay as relay  # noqa: E402
+from fleet_relay_agent import Agent  # noqa: E402
 import fleet_relay_file as rfile  # noqa: E402
 from relay_fake import BODY_LIMIT, FakeClient  # noqa: E402
 from test_relay import Fleet, RelayBase, mesh  # noqa: E402
@@ -169,6 +170,61 @@ class TestOrdinaryStorageRecovery(FileBase):
         self.round(self.b)
         with self.at(self.b):
             self.assertEqual(count(), 2)
+
+    def test_huge_sequence_does_not_block_other_peers_or_files(self):
+        with self.at(self.a):
+            cfg = relay.load_config()
+            body = relay.seal(cfg, {"kind": "msg", "id": "1" * 32, "to": "bravo",
+                                    "to_lane": "bob", "from_lane": "alice",
+                                    "text": "invalid sequence", "seq": 10 ** 240})
+            FakeClient(self.relay, self.a.token).send(body)
+        xfer, expected = self.send_fixture()
+        received = self.pump(self.b)["received"]
+        self.assertEqual([row["status"] for row in received if row["id"] == body["id"]], ["refused"])
+        self.settle_and_check(xfer, expected)
+
+    def test_local_capability_state_fault_policy(self):
+        for store in ("live-capabilities", "live-advertised"):
+            for fault in (b"[1]", b"\xff", "read", "write"):
+                with self.subTest(store=store, fault=fault):
+                    self.tearDown()
+                    self.setUp()
+                    self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx", "bob", "LIVE-INTAKE"]},
+                                      "charlie": {"pub": self.c.pub(), "allow": ["bob"]}})
+                    path = Path(self.b.state, "relay", store, "alpha")
+                    path.parent.mkdir(parents=True)
+                    if store == "live-capabilities":
+                        with self.at(self.a):
+                            rfile._queue(relay.load_config(), "bravo", {"kind": "live-intake-capability",
+                                         "version": 1, "permitted": True, "generation": "1" * 32})
+                    if isinstance(fault, bytes):
+                        path.write_bytes(fault)
+                    hits = []
+                    original_open, original_write = builtins.open, rfile._write_json
+
+                    def read_state(name, mode="r", *args, **kwargs):
+                        if fault == "read" and not isinstance(name, int) and Path(name) == path and "r" in mode:
+                            hits.append(name)
+                            raise PermissionError(errno.EACCES, "fixture read error")
+                        return original_open(name, mode, *args, **kwargs)
+
+                    def write_state(name, value):
+                        if fault == "write" and Path(name) == path:
+                            hits.append(name)
+                            raise PermissionError(errno.EACCES, "fixture write error")
+                        return original_write(name, value)
+
+                    xfer, expected = self.send_fixture()
+                    with patch.object(builtins, "open", read_state), patch.object(rfile, "_write_json", write_state):
+                        self.round(self.b, self.a, self.c)
+                    if isinstance(fault, bytes):
+                        self.assertIn(fault, [p.read_bytes() for p in Path(self.b.state, "relay/damaged").iterdir()])
+                    else:
+                        self.assertTrue(hits)
+                        self.assertFalse(path.exists())
+                    self.assertEqual(sorted(self.texts(self.b, "bob")), ["alpha text", "charlie text"])
+                    self.settle_and_check(xfer, expected)
+                    self.assertIsInstance(json.loads(path.read_bytes()), dict)
 
     def test_file_receipt_survives_blocked_notices_at_both_ends(self):
         xfer, expected = self.send_fixture()
@@ -376,6 +432,65 @@ class TestOrdinaryStorageRecovery(FileBase):
                 self.assertEqual(hits, [str(target)])
                 self.assertIn(self.state(xfer)["state"], ("sending", "sent"))
                 self.settle_and_check(xfer, expected)
+
+    def test_sender_unwritable_transfer_waits_across_agent_rounds(self):
+        os.environ["FLEET_RELAY_FILE_RETRY_S"] = "10"
+        expected = make_tree(self.src, 68000)
+        source = os.path.join(self.src, "call-0001")
+        xfer = self.send_file([source])["xfer"]
+        other = self.send_file([source])["xfer"]
+        self.send(self.a, "alice", "bob@bravo", "alpha text")
+        self.send(self.c, "alice", "bob@bravo", "charlie text")
+        with self.at(self.a):
+            agent = Agent(self.a.state, relay.load_config(), FakeClient(self.relay, self.a.token))
+        target = Path(self.a.state, "relay", "sending", xfer, "meta.json")
+        write = rfile._write_json
+        attempts = []
+
+        def deny(path, value):
+            if Path(path) == target:
+                attempts.append(self.clock)
+                raise OSError(errno.EACCES, "transfer state temporarily unwritable")
+            return write(path, value)
+
+        def pump(*fleets):
+            with patch.object(time, "time", return_value=self.clock), \
+                    patch.object(time, "monotonic", return_value=self.clock), self.at(self.a):
+                agent.pump(25)
+                for fleet in fleets:
+                    self.pump(fleet)
+
+        def sizes():
+            return [sum(p.stat().st_size for p in Path(fleet.state, "relay").rglob("*") if p.is_file())
+                    for fleet in (self.a, self.b)]
+
+        with patch.object(rfile, "_write_json", deny):
+            pump(self.c, self.b)
+            pump(self.c, self.b)
+            self.assertEqual(self.state(other)["state"], "delivered")
+            self.assertEqual(len(self.acks(self.a, "alice")), 1)
+            self.assertEqual(len(self.acks(self.c, "alice")), 1)
+            self.assertEqual(sorted(self.texts(self.b, "bob")), ["alpha text", "charlie text"])
+            before, sends = sizes(), self.relay.sends
+            for _ in range(40):
+                self.clock += 1
+                pump(self.b)
+            self.assertEqual(sizes(), before)
+            self.assertEqual(self.relay.sends, sends)
+            self.assertEqual(len(attempts), 5)
+            self.assertTrue(all(b - a >= rfile.retry_s() for a, b in zip(attempts, attempts[1:])))
+            log = Path(self.a.state, "log", "fleet.log").read_text()
+            self.assertEqual(log.count("file transfer %s will retry local storage" % xfer), 1)
+            self.assertEqual(self.dropped(xfer), {})
+
+        self.clock += 10
+        for _ in range(3):
+            pump(self.b)
+        self.assertEqual(self.dropped(xfer), expected)
+        self.assertEqual(sum(xfer in row for row in self.texts(self.b, "cx")), 1)
+        receipts = [row for row in self.texts(self.a, "alice") if xfer in row]
+        self.assertEqual(len(receipts), 1)
+        self.assertIn(" delivered ", receipts[0])
 
     def test_outbox_torn_tail_preserves_later_messages(self):
         target = Path(self.a.state, "relay", "outbox.jsonl")

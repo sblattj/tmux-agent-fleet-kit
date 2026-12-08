@@ -337,6 +337,7 @@ class Agent:
         self.accounts = Publisher()
         self.status = None
         self.fails = 0
+        self.sender_retries = {}
 
     def say(self, msg):
         print("%s relay %s" % (_now_iso(), msg), flush=True)
@@ -351,7 +352,7 @@ class Agent:
         core = _core()
         with _held():
             self.accounts.observe_policy(self.cfg)
-            stats = core.pump_once(self.cfg, self.client, wait=wait)
+            stats = core.pump_once(self.cfg, self.client, wait=wait, sender_retries=self.sender_retries)
         rerr = (stats or {}).get("recv_error")
         if rerr is not None:  # pump_once swallows a recv refusal (nothing was written); the agent still acts on it
             raise core.RelayHTTPError(rerr)

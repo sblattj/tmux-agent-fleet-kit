@@ -190,14 +190,20 @@ def check_header(recipient_name, roster, envelope, now=None):
     return sender
 
 
+class ExpiredEnvelope(ValueError):
+    """The relay returned an envelope older than the acceptance window."""
+
+
 def open_item(recipient_private, recipient_name, roster, envelope, now=None):
     """Open a wire envelope sealed by seal_item; return the inner dict. Raises ValueError on any failure:
     bad header, unknown sender, timestamp outside the window, or a tag that does not verify."""
     sender = check_header(recipient_name, roster, envelope)
     timestamp = envelope.get("ts")
     now = int(time.time() if now is None else now)
-    if type(timestamp) is not int or timestamp < now - 86400 or timestamp > now + 300:
+    if type(timestamp) is not int or timestamp > now + 300:
         raise ValueError("Timestamp outside acceptance window")
+    if timestamp < now - 86400:
+        raise ExpiredEnvelope("Timestamp outside acceptance window")
     sender_pub = roster[sender]
     recipient_pub = x25519(recipient_private, BASE_POINT)
     ephemeral_pub = b64_decode(envelope.get("eph"), 32)

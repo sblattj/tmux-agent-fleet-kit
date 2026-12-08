@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -267,6 +269,46 @@ class TestCase1Main(RelayBase):
 
 
 class TestCase2ExactlyOnce(RelayBase):
+    def test_damaged_receive_position_replays_without_delivery_or_refusal(self):
+        for invalid in (b"{bad", b"[1]", b"7", b"999999999", b"\xff", b"\0"):
+            with self.subTest(position=invalid):
+                self.tearDown()
+                self.setUp()
+                old = time.time() - 2 * 86400
+                with patch.object(time, "time", return_value=old):
+                    self.send(self.a, "alice", "cx@bravo", "already arrived")
+                    self.pump(self.a)
+                    old_envelope = self.relay.queues["bravo"][0]
+                    self.pump(self.b)
+                    self.pump(self.a)
+                self.relay.queues["bravo"].append(old_envelope)
+                path = Path(self.b.state, "relay", "recv.cursor")
+                path.write_bytes(invalid)
+                self.send(self.a, "alice", "cx@bravo", "new arrival")
+                self.round_trip()
+                self.assertEqual(self.texts(self.b, "cx"), ["already arrived", "new arrival"])
+                self.assertEqual(len(self.acks(self.a, "alice")), 2)
+                self.assertTrue(all(" delivered " in ack for ack in self.acks(self.a, "alice")))
+                self.assertEqual([p.read_bytes() for p in path.with_name("damaged").iterdir()], [invalid])
+
+    def test_damaged_outbox_position_replays_with_receiver_deduplication(self):
+        for invalid in (b"bad", b"-1", b"999999999", b"1", b"\xff"):
+            with self.subTest(position=invalid):
+                self.tearDown()
+                self.setUp()
+                self.send(self.a, "alice", "cx@bravo", "already arrived")
+                self.round_trip()
+                first = next(body for body in self.relay.sent if body["from"] == "alpha")
+                self.relay.accepted.remove(first["id"])  # the relay forgot it, so the receiving fleet must dedup
+                path = Path(self.a.state, "relay", "outbox.offset")
+                path.write_bytes(invalid)
+                self.send(self.a, "alice", "cx@bravo", "new arrival")
+                rb, _ = self.round_trip()
+                self.assertEqual([item["status"] for item in rb["received"]], ["dup", "delivered"])
+                self.assertEqual(self.texts(self.b, "cx"), ["already arrived", "new arrival"])
+                self.assertEqual(len(self.acks(self.a, "alice")), 2)
+                self.assertEqual([p.read_bytes() for p in path.with_name("damaged").iterdir()], [invalid])
+
     def test_relay_redelivery_reaches_inbox_once(self):
         self.send(self.a, "alice", "cx@bravo", "once only")
         self.pump(self.a)

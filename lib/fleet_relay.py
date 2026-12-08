@@ -45,6 +45,9 @@ RETRY_MAX_ITEMS = 128         # per peer, including texts waiting behind another
 RETRY_EXPIRE_S = 6 * 3600
 RETRY_MAX_DELAY_S = 300
 HEADER = fleet_seal.HEADER_FIELDS
+MAX_SEQUENCE = (1 << 63) - 1
+# Both the SQLite relay and the Cloudflare relay use 20 decimal digits.
+RECV_POSITION = re.compile(rb"[0-9]{20}")
 
 
 class RelayError(ValueError):
@@ -298,16 +301,31 @@ def _valid_outbox_item(item):
             and isinstance(item.get("kind"), str) and (item["kind"] != "msg" or _valid_msg(item)))
 
 
-def read_items(offset=0):
+def read_items(offset=0, *, checkpoint=None):
     """Outbox items from byte offset on. Leave an unterminated row out of the send batch."""
     path = outbox_path()
     try:
-        with open(path, "rb") as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
-            f.seek(offset)
-            data = f.read()
+        stream = open(path, "rb")
     except FileNotFoundError:
+        if checkpoint is not None:
+            _read_int(checkpoint, 0, valid=lambda value: value == 0)
         return []
+    with stream as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+        if checkpoint is not None:
+            size = f.seek(0, os.SEEK_END)
+
+            def at_boundary(value):
+                if not 0 <= value <= size:
+                    return False
+                if value == 0:
+                    return True
+                f.seek(value - 1)
+                return f.read(1) == b"\n"
+
+            offset = _read_int(checkpoint, 0, valid=at_boundary)
+        f.seek(offset)
+        data = f.read()
     out, pos = [], offset
     lines = data.split(b"\n")
     for raw in lines[:-1]:
@@ -430,7 +448,7 @@ def _seen(fleet):
     return {row["id"]: row for row in state_rows(path, valid)}
 
 
-def _read_int(path, default):
+def _read_int(path, default, *, valid=None):
     try:
         with open(path, "rb") as f:
             raw = f.read()
@@ -438,10 +456,28 @@ def _read_int(path, default):
         return default
     if raw.strip():
         try:
-            return int(raw)
+            value = int(raw)
         except ValueError:
             preserve_damage(path, raw)
+        else:
+            if valid is None or valid(value):
+                return value
+            preserve_damage(path, raw)
     return default
+
+
+def _read_recv_position(path):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return ""
+    value = raw.strip()
+    if RECV_POSITION.fullmatch(value):
+        return value.decode("ascii")
+    if value:
+        preserve_damage(path, raw)
+    return ""
 
 
 def _held_dir(fleet):
@@ -721,7 +757,8 @@ def _valid_msg(inner):
         mesh._check_name(inner.get("from_lane"))
     except ValueError:
         return False
-    return type(inner.get("seq")) is int and inner["seq"] >= 1 and isinstance(inner.get("text"), str)
+    return (type(inner.get("seq")) is int and 1 <= inner["seq"] <= MAX_SEQUENCE
+            and isinstance(inner.get("text"), str))
 
 
 def _on_ack(cfg, fleet, inner):
@@ -822,7 +859,11 @@ def receive(cfg, wire, key=None):
     try:
         key = key or relay_key(cfg)
         inner = fleet_seal.open_item(key, me, roster, wire)
-    except ValueError as e:  # tampered, wrong key or stale: nothing is written and no seq is used up
+    except fleet_seal.ExpiredEnvelope:
+        # A rewind can fetch an already delivered envelope past its lifetime.
+        # Advance the transport without delivering it or sending a new refusal.
+        return {"id": wid, "status": "dropped", "detail": "expired envelope"}
+    except ValueError as e:  # nothing is written and no sequence is used up
         detail = "refused by fleet %s: the message failed authentication (%s)" % (me, e)
         mesh.log("relay: refused envelope %s from %s: %s" % (wid, fleet, e))
         with _Lock("peer-%s" % fleet):
@@ -898,7 +939,7 @@ def _refuse_unsent(cfg, item, detail):
     _on_ack(cfg, item["to"], fake)
 
 
-def pump_once(cfg, client, wait=0):
+def pump_once(cfg, client, wait=0, *, sender_retries=None):
     """Push every outbox item past relay/outbox.offset, then pull, receive and ack one batch.
 
     client: send(body) -> dict, recv(after, wait) -> {"messages": [...], "cursor": c}, ack(cursor) -> dict; a
@@ -911,10 +952,10 @@ def pump_once(cfg, client, wait=0):
     files = _files()
     files.advertise_live_intake(cfg)
     cfg = dict(cfg, _live_enabled=None)
-    blocked_files = set()
+    if sender_retries is None:
+        sender_retries = {}
     off_path = relay_dir("outbox.offset")
-    offset = _read_int(off_path, 0)
-    for end, item in read_items(offset):
+    for end, item in read_items(checkpoint=off_path):
         try:
             client.send(seal(cfg, item, key))
             stats["pushed"] += 1
@@ -930,15 +971,11 @@ def pump_once(cfg, client, wait=0):
             _refuse_unsent(cfg, item, "refused before sending: %s" % e)
             stats["refused"] += 1
         mesh._atomic_write(off_path, "%d\n" % end)  # saved only after the relay took it (or it was refused)
-    stats["pushed"] += files.push(cfg, client, key, blocked_files)
-    if files.pending(blocked_files):  # only transfers that can make progress should bypass long polling
+    stats["pushed"] += files.push(cfg, client, key, sender_retries)
+    if files.pending(sender_retries):  # only transfers that can make progress should bypass long polling
         wait = 0
     cur_path = relay_dir("recv.cursor")
-    try:
-        with open(cur_path) as f:
-            after = f.read().strip()
-    except FileNotFoundError:
-        after = ""
+    after = _read_recv_position(cur_path)
     try:
         got = client.recv(after, wait)
     except RelayHTTPError as e:  # nothing pulled, nothing written; the agent logs it and tries the next round
@@ -955,14 +992,14 @@ def pump_once(cfg, client, wait=0):
             last = cursor
         flush_gaps(cfg)
         _flush_retries(cfg, key)
-        files.tick(cfg)
+        files.tick(cfg, sender_retries)
     except Exception as exc:
         raise RelayReceiveError("could not record incoming relay state (%s)" % type(exc).__name__) from exc
     finally:
         if last is not None:
             client.ack(last)
     # acks written while receiving go out on this same round
-    for end, item in read_items(_read_int(off_path, 0)):
+    for end, item in read_items(checkpoint=off_path):
         try:
             client.send(seal(cfg, item, key))
             stats["pushed"] += 1
@@ -975,7 +1012,7 @@ def pump_once(cfg, client, wait=0):
             _refuse_unsent(cfg, item, "refused before sending: %s" % e)
             stats["refused"] += 1
         mesh._atomic_write(off_path, "%d\n" % end)
-    stats["pushed"] += files.push(cfg, client, key, blocked_files)
+    stats["pushed"] += files.push(cfg, client, key, sender_retries)
     return stats
 
 

@@ -36,6 +36,7 @@ Drop dir: relay.json self.files_dir, else $FLEET_RELAY_DROP, else $FLEET_STATE/r
 import base64
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -149,7 +150,7 @@ def _read_json(path, default=None, *, required_object=False, valid=None, rebuild
         value = json.loads(raw.decode("utf-8"))
         if required_object and (not isinstance(value, dict) or (valid and not valid(value))):
             raise ValueError("invalid file state")
-    except (ValueError, RecursionError):
+    except (ValueError, OverflowError, RecursionError):
         _core().preserve_damage(path, raw)
         if rebuild:
             os.unlink(path)
@@ -345,12 +346,14 @@ def _meta(xfer):
     return _read_json(sending_dir(xfer, "meta.json"), required_object=True, valid=valid)
 
 
-def _scan_meta(xfer):
-    try:
-        return _meta(xfer)
-    except _core().LocalStateError as exc:
-        mesh.log("relay: could not read sender transfer %s (%s)" % (xfer, exc))
-        return None
+def _storage_wait(retries, xfer):
+    return time.monotonic() < retries.get(xfer, 0)
+
+
+def _retry_storage(retries, xfer, exc):
+    if xfer not in retries:
+        mesh.log("relay: file transfer %s will retry local storage (%s)" % (xfer, type(exc).__name__))
+    retries[xfer] = time.monotonic() + max(1, retry_s())
 
 
 def transfer_state(xfer):
@@ -367,13 +370,17 @@ def _sendable(meta):
     return None
 
 
-def pending(blocked):
+def pending(retries):
     """True when a transfer has something to push right now (so the agent should not long-poll). A transfer whose
     window is full waits for the receiver's progress, which a long poll brings, so it does not count."""
     for x in _sending():
-        if x in blocked:
+        if _storage_wait(retries, x):
             continue
-        m = _scan_meta(x)
+        try:
+            m = _meta(x)
+        except OSError as exc:
+            _retry_storage(retries, x, exc)
+            continue
         if m and m.get("state") == "sending" and (not m["manifest_sent"] or _sendable(m) is not None):
             return True
     return False
@@ -429,113 +436,130 @@ def _finish_sender(meta, status, detail):
     return True
 
 
-def push(cfg, client, key, blocked):
-    """Push what the spooled transfers still owe: manifest first, then pending chunks, PUSH_PER_ROUND at most.
-
-    Returns the number of envelopes pushed. A 4xx from the relay fails that transfer (RELAY-FILE-ACK failed); any
-    other transport error is raised. A local storage error postpones only that transfer for this round."""
+def push(cfg, client, key, retries):
+    """Push a bounded batch. A local storage error delays only the affected transfer."""
     core = _core()
-    budget, pushed = PUSH_PER_ROUND, 0
+    pushed = 0
     live_enabled = None
-    for x in _sending():
-        if budget <= 0:
+    transfers = _sending()
+    for x in retries.keys() - set(transfers):
+        del retries[x]
+    for x in transfers:
+        if pushed >= PUSH_PER_ROUND:
             break
-        if x in blocked:
+        if _storage_wait(retries, x):
             continue
         with core._Lock("files-out"):
-            meta = _scan_meta(x)
-            if not meta or meta.get("state") != "sending":
-                continue
-            if meta["to"] not in cfg["peers"]:
-                _finish_sender(meta, "failed", "fleet %s is no longer a peer in relay.json" % meta["to"])
-                continue
-            if meta["to_lane"] == LIVE_INTAKE:
-                if live_enabled is None:
-                    live_enabled = _live_enabled(cfg, refresh=True)
-                if not live_enabled:
-                    _finish_sender(meta, "failed", LIVE_PAUSED)
-                    continue
             try:
-                if not meta["manifest_sent"]:
-                    wid, body = _seal(cfg, key, meta["to"], {"kind": "file-manifest", "xfer": x,
-                                                             "from_lane": meta["from_lane"],
-                                                             "to_lane": meta["to_lane"],
-                                                             "manifest": meta["manifest"]})
-                    client.send(body)
-                    meta["manifest_sent"] = True
-                    meta["wires"] = (meta.get("wires") or [])[-20:] + [wid]
-                    meta["last"] = time.time()
-                    budget -= 1
-                    pushed += 1
-                    _write_json(sending_dir(x, "meta.json"), meta)
-                i = _sendable(meta)
-                if i is not None and budget > 0:
-                    with open(sending_dir(x, "payload"), "rb") as f:
-                        while i is not None and budget > 0:
-                            _, body = _seal(cfg, key, meta["to"], _chunk_inner(meta, i, f))
-                            client.send(body)
-                            if meta["pending"] and meta["pending"][0] == i:
-                                meta["pending"].pop(0)
-                            else:
-                                meta["next"] = i + 1
-                            meta["last"] = time.time()
-                            budget -= 1
-                            pushed += 1
-                            i = _sendable(meta)
-                if not meta["pending"] and meta["next"] >= meta["manifest"]["chunks"]:
-                    meta["state"] = "sent"
-                _write_json(sending_dir(x, "meta.json"), meta)
-            except core.RelayHTTPError as e:
-                _write_json(sending_dir(x, "meta.json"), meta)
-                if e.status in (400, 401, 403, 404, 413):
-                    _finish_sender(meta, "failed", "refused by the relay before delivery (HTTP %s)" % e.status)
+                meta = _meta(x)
+                if not meta or meta.get("state") != "sending":
                     continue
-                raise
+                if meta["to"] not in cfg["peers"]:
+                    _finish_sender(meta, "failed", "fleet %s is no longer a peer in relay.json" % meta["to"])
+                    continue
+                if meta["to_lane"] == LIVE_INTAKE:
+                    if live_enabled is None:
+                        live_enabled = _live_enabled(cfg, refresh=True)
+                    if not live_enabled:
+                        _finish_sender(meta, "failed", LIVE_PAUSED)
+                        continue
+                path = sending_dir(x, "meta.json")
+                before = pushed
+                try:
+                    if not meta["manifest_sent"]:
+                        wid, body = _seal(cfg, key, meta["to"], {"kind": "file-manifest", "xfer": x,
+                                                                "from_lane": meta["from_lane"],
+                                                                "to_lane": meta["to_lane"],
+                                                                "manifest": meta["manifest"]})
+                        meta["manifest_sent"] = True
+                        meta["wires"] = (meta.get("wires") or [])[-20:] + [wid]
+                        meta["last"] = time.time()
+                        # The timer retries a manifest if the process stops before the send.
+                        _write_json(path, meta)
+                        client.send(body)
+                        pushed += 1
+                    elif _sendable(meta) is not None:
+                        # Verify that progress can be persisted before sending more chunks.
+                        _write_json(path, meta)
+                    i = _sendable(meta)
+                    if i is not None and pushed < PUSH_PER_ROUND:
+                        with open(sending_dir(x, "payload"), "rb") as f:
+                            while i is not None and pushed < PUSH_PER_ROUND:
+                                _, body = _seal(cfg, key, meta["to"], _chunk_inner(meta, i, f))
+                                client.send(body)
+                                if meta["pending"] and meta["pending"][0] == i:
+                                    meta["pending"].pop(0)
+                                else:
+                                    meta["next"] = i + 1
+                                meta["last"] = time.time()
+                                pushed += 1
+                                i = _sendable(meta)
+                    if not meta["pending"] and meta["next"] >= meta["manifest"]["chunks"]:
+                        meta["state"] = "sent"
+                        _write_json(path, meta)
+                    elif pushed != before:
+                        _write_json(path, meta)
+                except core.RelayHTTPError as exc:
+                    if exc.status in (400, 401, 403, 404, 413):
+                        _finish_sender(meta, "failed", "refused by the relay before delivery (HTTP %s)" % exc.status)
+                    else:
+                        if pushed != before:
+                            _write_json(path, meta)
+                        raise
+                except core.RelayError as exc:
+                    _finish_sender(meta, "failed", "could not push: %s" % exc)
             except OSError as exc:
-                blocked.add(x)
-                mesh.log("relay: file transfer %s will retry local storage (%s)" % (x, type(exc).__name__))
-            except core.RelayError as e:
-                _finish_sender(meta, "failed", "could not push: %s" % e)
+                _retry_storage(retries, x, exc)
+                continue
+            retries.pop(x, None)
     return pushed
 
 
-def _sender_tick():
+def _sender_tick(retries):
     """Re-push the manifest of a transfer that went quiet; give up past the round bound."""
     core = _core()
     now = time.time()
     for x in _sending():
+        if _storage_wait(retries, x):
+            continue
         with core._Lock("files-out"):
-            meta = _scan_meta(x)
-            if not meta:
+            try:
+                meta = _meta(x)
+                if meta:
+                    _tick_sender_transfer(meta, now)
+            except OSError as exc:
+                _retry_storage(retries, x, exc)
                 continue
-            if meta.get("state") in ("delivered", "failed"):
-                if meta.get("receipt_pending"):
-                    try:
-                        _write_sender_receipt(meta)
-                    except OSError:
-                        continue
-                expiry = expire_s()
-                if meta["state"] == "delivered" and meta["to_lane"] == LIVE_INTAKE:
-                    settings = _read_json(os.path.join(mesh.state_dir(), "live-nudge.json"), {})
-                    days = settings.get("inboxRetentionDays") if isinstance(settings, dict) else None
-                    days = days if type(days) is int and days > 0 else LIVE_RETENTION_DAYS
-                    expiry = max(expiry, 86400 * days)
-                if now - meta.get("finished", now) > expiry:
-                    shutil.rmtree(sending_dir(x), ignore_errors=True)
-                continue
-            stuck = meta.get("state") == "sending" and meta["manifest_sent"] and _sendable(meta) is None
-            if not (meta.get("state") == "sent" or stuck) or now - meta.get("last", now) < retry_s():
-                continue
-            if meta["rounds"] >= max_rounds():
-                _finish_sender(meta, "failed", "no answer from fleet %s after %d resend rounds" % (
-                    meta["to"], meta["rounds"]))
-                continue
-            meta["rounds"] += 1
-            meta["manifest_sent"] = False
-            meta["state"] = "sending"
-            _write_json(sending_dir(x, "meta.json"), meta)
-            mesh.log("relay: file transfer %s quiet for %ds: manifest again (round %d)" % (
-                x, int(retry_s()), meta["rounds"]))
+            retries.pop(x, None)
+
+
+def _tick_sender_transfer(meta, now):
+    x = meta["xfer"]
+    if meta.get("state") in ("delivered", "failed"):
+        if meta.get("receipt_pending"):
+            _write_sender_receipt(meta)
+        expiry = expire_s()
+        if meta["state"] == "delivered" and meta["to_lane"] == LIVE_INTAKE:
+            settings = _read_json(os.path.join(mesh.state_dir(), "live-nudge.json"), {})
+            days = settings.get("inboxRetentionDays") if isinstance(settings, dict) else None
+            days = days if type(days) is int and days > 0 else LIVE_RETENTION_DAYS
+            expiry = max(expiry, 86400 * days)
+        if now - meta.get("finished", now) > expiry:
+            shutil.rmtree(sending_dir(x), ignore_errors=True)
+        return
+    stuck = meta.get("state") == "sending" and meta["manifest_sent"] and _sendable(meta) is None
+    if not (meta.get("state") == "sent" or stuck) or now - meta.get("last", now) < retry_s():
+        return
+    if meta["rounds"] >= max_rounds():
+        _finish_sender(meta, "failed", "no answer from fleet %s after %d resend rounds" % (
+            meta["to"], meta["rounds"]))
+        return
+    meta["rounds"] += 1
+    meta["manifest_sent"] = False
+    meta["state"] = "sending"
+    _write_json(sending_dir(x, "meta.json"), meta)
+    mesh.log("relay: file transfer %s quiet for %ds: manifest again (round %d)" % (
+        x, int(retry_s()), meta["rounds"]))
 
 
 def on_nack(cfg, fleet, inner):
@@ -727,8 +751,24 @@ def _read_chunk(fleet, x, i, keep):
     return data
 
 
+def _valid_capability(record):
+    return (type(record.get("version")) is int and record["version"] >= 1
+            and type(record.get("permitted")) is bool
+            and isinstance(record.get("generation"), str) and XFER.fullmatch(record["generation"])
+            and type(record.get("revision", 0)) is int and record.get("revision", 0) >= 0)
+
+
 def peer_live_capability(fleet):
-    return _read_json(_core().relay_dir("live-capabilities", fleet))
+    return _read_json(_core().relay_dir("live-capabilities", fleet), required_object=True,
+                      valid=_valid_capability)
+
+
+def _valid_advertisement(record):
+    return (isinstance(record.get("policy"), dict)
+            and isinstance(record.get("generation"), str) and XFER.fullmatch(record["generation"])
+            and type(record.get("attempts")) is int and record["attempts"] >= 0
+            and type(record.get("revision")) is int and record["revision"] >= 0
+            and type(record.get("next_at")) in (int, float) and math.isfinite(record["next_at"]))
 
 
 def advertise_live_intake(cfg):
@@ -742,7 +782,7 @@ def advertise_live_intake(cfg):
             if not permitted and not os.path.exists(path):
                 continue
             with core._Lock("live-advertise-%s" % fleet):
-                previous = _read_json(path) or {}
+                previous = _read_json(path, required_object=True, valid=_valid_advertisement) or {}
                 if previous.get("policy") != policy:
                     previous = {"policy": policy, "generation": secrets.token_hex(16), "attempts": 0,
                                 "revision": max(time.time_ns(), previous.get("revision", 0) + 1), "next_at": now}
@@ -1132,7 +1172,7 @@ def on_item(cfg, fleet, wid, inner):
             value = {"version": version, "permitted": permitted, "generation": generation}
             if revision:
                 value["revision"] = revision
-            previous = _read_json(path) or {}
+            previous = peer_live_capability(fleet) or {}
             if value != previous and revision >= previous.get("revision", 0):
                 _write_json(path, value)
         return "acked", "live intake capability recorded"
@@ -1229,9 +1269,9 @@ def _receiver_tick(cfg):
                     mesh.log("relay: could not maintain file transfer %s from %s (%s)" % (x, fleet, type(exc).__name__))
 
 
-def tick(cfg):
+def tick(cfg, retries):
     """One round of timers on both sides (pump_once calls it)."""
-    _sender_tick()
+    _sender_tick(retries)
     _receiver_tick(cfg)
 
 
