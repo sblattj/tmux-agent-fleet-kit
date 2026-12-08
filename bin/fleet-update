@@ -271,9 +271,17 @@ stop_migration() {
   exit "$1"
 }
 
+installed_migration() {
+  [ -f "$ROOT/lib/fleet_update_migration.py" ] || return 1
+  if [ -r "$ROOT/VERSION" ]; then
+    case $(tr -d ' \n' < "$ROOT/VERSION") in 0.*|v0.*) return 1 ;; esac
+  fi
+  return 0
+}
+
 recover_migration() {
   local cur=$1 dry=$2
-  [ -f "$ROOT/lib/fleet_update_migration.py" ] || return 0
+  installed_migration || return 0
   if [ "$dry" = 1 ]; then
     run_migration "$ROOT" "$cur" "$cur" --dry-run
   else
@@ -297,7 +305,7 @@ update_current() {
 
 update_offline() {
   local check=$1 dry=$2 cur=$3 error=$4
-  [ -f "$ROOT/lib/fleet_update_migration.py" ] || refuse "$error"
+  installed_migration || refuse "$error"
   if [ "$check" = 1 ] || [ "$dry" = 1 ]; then
     if [ "$dry" = 1 ]; then
       printf 'fleet update: %s; nothing changed\n' "$error" >&2
