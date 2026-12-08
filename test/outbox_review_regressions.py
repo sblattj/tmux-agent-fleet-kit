@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Run the second review's regressions via fleet and local fake adapters."""
+"""Run the OUTBOX review regressions via fleet and local fake adapters."""
 import importlib.util
 import json
 import os
 from pathlib import Path
-from functools import lru_cache
 import random
-import re
 import subprocess
 import sys
 import tempfile
@@ -79,22 +77,63 @@ MASK_CASES = [
     ("Login code: 482913", "482913", "code"),
     ("482913 is your code", "482913", "code"),
     ("482913 is your OTP", "482913", "otp"),
-    ("For the code, use 482913.", "482913", "code"),
+    ("For the code, use 482913.", None, None),
     ("Use 482913 for your OTP", "482913", "otp"),
     ("PIN = 4829", "4829", "pin"),
+    ("Your one-time code is Bt58", "Bt58", "code"),
+    ("password: do[not](hide)-this", None, None),
     ("password: Tr0ub4dor&3", "Tr0ub4dor&3", "password"),
     ("password: p#ss%w^rd", "p#ss%w^rd", "password"),
     ("password: abc.def.ghi1", "abc.def.ghi1", "password"),
     ("token: sample.dotted.value1", "sample.dotted.value1", "token"),
     ("pwd: monkey&moon", "monkey&moon", "password"),
-    ("passwd=simplevalue", "simplevalue", "password"),
-    ("secret: simplevalue", "simplevalue", "secret"),
+    ("passwd=simplevalue", None, None),
+    ("secret: simplevalue", None, None),
     ("DB_PASSWORD=the%whole#value", "the%whole#value", "password"),
-    ("apikey: simplevalue", "simplevalue", "api key"),
+    ("apikey: simplevalue", None, None),
     ("Password is `fake&value`.", "fake&value", "password"),
     ('Password is "n0spaces!", please use it', "n0spaces!", "password"),
     ("Visit https://sample:bad%24idea@example.invalid/path.", "sample:bad%24idea", "URL credentials"),
     ("Use ghp_abcd1234EFGH.", "ghp_abcd1234EFGH", "token"),
+    ("Please reset your password: https://example.invalid/login", None, None),
+    ("Good news, the password isn't compromised", None, None),
+    ("We will pay 50000 for the code", None, None),
+    ("$50000 for the code review", None, None),
+    ("zip code 94105", None, None),
+    ("Meeting in 2026 code freeze", None, None),
+    ("password:I-quit-effective-today", None, None),
+    ("password:I-quit-effective-today…", None, None),
+    ("password: 不要隐藏这句话", None, None),
+    ("password: visible2\u2800words3", None, None),
+    ("password: visible2\u200bwords3", None, None),
+    ("password: " + "word9" * 1000, None, None),
+    ("Password: @operator99", None, None),
+    ("Password: <@operator99>", None, None),
+    ("code: (555) 234 5678", None, None),
+    ("password: 13:45:01", None, None),
+    ("PIN: 01/02/2026", None, None),
+    ("code: 2026-12-07T13:45:00Z", None, None),
+    ("code: +1-555-234-5678", None, None),
+    ("token: USD 50000", None, None),
+    ("pay: token 50000", None, None),
+    ("$ code: 50000", None, None),
+    ("₽ code: 50000", None, None),
+    ("password: 2026-12-07T13:45:00.123Z", None, None),
+    ("The password is (letters-only)", None, None),
+    ("passphrase: example2 words with spaces", None, None),
+    ('password: "option2 where we discuss the change"', None, None),
+    ("password: fake2&https://example.invalid", None, None),
+    ("https://example.invalid/ghp_abcd1234EFGH", None, None),
+    ("Your code is: 482913", "482913", "code"),
+    ("The password is: hunter2", "hunter2", "password"),
+    ("482913 is your Acme verification code", "482913", "code"),
+    ("Your verification code for Acme is 482913", "482913", "code"),
+    ("use 482913 for your code", "482913", "code"),
+    ("password - hunter2", "hunter2", "password"),
+    ("passwd=hunter2", "hunter2", "password"),
+    ("secret: fake#value", "fake#value", "secret"),
+    ("apikey: fake.example123", "fake.example123", "api key"),
+    ("Standalone " + "github_pat_" + "a1" * 42, "github_pat_" + "a1" * 42, "token"),
 ]
 
 
@@ -109,36 +148,42 @@ class MaskTests(unittest.TestCase):
                 wanted = (body.replace(secret, expected_mask(secret, kind), 1), 1) if secret else (body, 0)
                 self.assertEqual(OUTBOX.mask_preview(body), wanted)
 
-    def test_masks_preserve_every_other_character_in_order(self):
+    def test_random_visible_and_secret_runs(self):
         rng = random.Random(670)
-        placeholder = re.compile(r"\[masked [^,]+, ([0-9]+) characters\]")
-        alphabet = 'ab2!?#&.\n\t \u2003\u200d[]"' + "⚙"
-        texts = [row[0] for row in MASK_CASES]
-        for _ in range(600):
-            noise = lambda: "".join(rng.choices(alphabet, k=rng.randrange(30)))
-            texts.append(noise() + rng.choice(texts[:len(MASK_CASES)]) + noise())
-        texts += ["[masked password, 11 characters]", "password: swordfish9 [masked code, 4 characters]",
-                  "[masked code, 4 characters] code: 4829"]
-        for body in texts:
-            card, count = OUTBOX.mask_preview(body)
-
-            @lru_cache(maxsize=None)
-            def matches(original, visible, remaining):
-                marker = placeholder.search(card, visible)
-                if not marker:
-                    return remaining == 0 and card[visible:] == body[original:]
-                prefix = card[visible:marker.start()]
-                if not body.startswith(prefix, original):
-                    return False
-                start = original + len(prefix)
-                if body.startswith(marker[0], start) and matches(start + len(marker[0]), marker.end(), remaining):
-                    return True
-                end = start + int(marker[1])
-                return (remaining > 0 and start < end <= len(body)
-                        and not any(c.isspace() for c in body[start:end])
-                        and matches(end, marker.end(), remaining - 1))
-
-            self.assertTrue(matches(0, 0, count), (body, card, count))
+        for _ in range(400):
+            suffix = str(rng.randrange(100000, 999999))
+            known = "ghp_fixture" + suffix
+            # Independent span oracle. Each tuple is a prefix, protected or
+            # secret run, suffix and expected kind. Generated context makes
+            # a wrongly classified run fail even if all the other bytes match.
+            runs = [
+                ("password: ", "run&" + suffix, " next", "password"),
+                ("use ", suffix, " for your verification code", "code"),
+                ("password: ", "https://example.invalid/" + known, "", None),
+                ("visit https://", "guest:p" + suffix, "@example.invalid/path", "URL credentials"),
+                ("use ", known, ".", "token"),
+                ("password: ", "(keep-it's-visible)", "", None),
+                ("pin: ", "@operator" + suffix, "", None),
+                ("we will pay ", suffix, " for the code", None),
+                ("password: $ ", suffix, "", None),
+                ("code: ", "$" + suffix + ".00", "", None),
+                ("code: ", "2026-12-07T13:45:00Z", "", None),
+                ("password: ", "part" + suffix + rng.choice(["\u2800", "\u200b", "\u00a0", "è", "\x07", "\x1c"]) + "two", "", None),
+                ("password: ", "value" * rng.randint(13, 32) + suffix, "", None),
+                ("code: ", "555-234-5678", "", None),
+                ("Password: ", '"example2 some ordinary words"', "", None),
+            ]
+            rng.shuffle(runs)
+            runs = runs[:rng.randint(5, len(runs))]
+            original, wanted, count = [], [], 0
+            for prefix, run, suffix, kind in runs:
+                original.append(prefix + run + suffix)
+                if kind:
+                    self.assertFalse(any(char.isspace() for char in run))
+                    count += 1
+                wanted.append(prefix + (expected_mask(run, kind) if kind else run) + suffix)
+            separator = rng.choice(["\n", "\n\n", ".\n", "\t;\t"])
+            self.assertEqual(OUTBOX.mask_preview(separator.join(original)), (separator.join(wanted), count))
 
 
 class FleetTests(unittest.TestCase):
@@ -394,7 +439,133 @@ class FleetTests(unittest.TestCase):
         self.list_rows(row)
         reason = self.run_fleet("preview", "duplicate", desk="decide", rc=1)
         self.assertIn("use a new ID in whosaid, then sync", reason)
-        self.assertEqual(self.row("duplicate")["chat"], "duplicate")
+        self.assertEqual(self.row("duplicate")["chat"], row["to"])
+
+    def test_whosaid_collision_still_syncs_with_sending_off(self):
+        self.draft("shared")
+        row = self.whosaid("shared")
+        config = json.loads(self.config.read_text())
+        config["send"]["enabled"] = False
+        self.config.write_text(json.dumps(config))
+        for upstream, local, sha, extra in (
+            ("verified", "verified", "hash1", {}),
+            ("staged", "staged", "hash1", {"staged_hash": "hash1", "replied_since_staged": True}),
+            ("verified, changed since staged", "stale", "hash2", {"staged_hash": "hash1", "replied_since_staged": True}),
+            ("dropped", "dropped", "hash2", {}),
+        ):
+            with self.subTest(upstream=upstream):
+                self.list_rows({**row, **extra, "state": upstream, "content_hash": sha})
+                current = json.loads(self.run_fleet("show", "shared", "--json"))
+                self.assertEqual((current["state"], current["sha"]), (local, sha))
+                self.assertTrue(current["whosaidCollision"])
+                if local in ("staged", "stale"):
+                    self.assertIn("replied-since-staged", current["flags"])
+                if local == "stale":
+                    self.assertIn("changed-since-staged", current["flags"])
+
+    def test_new_stray_compose_after_drop_is_flagged_without_empty_sync(self):
+        def sync(sha):
+            item = {"chat": "inbox", "sha": sha, "line": "Compose " + sha}
+            (self.root / "list.json").write_text(json.dumps({"compose": [item]}))
+            self.run_fleet("sync")
+        sync("one")
+        self.run_fleet("drop", "compose:inbox")
+        sync("one")
+        self.assertEqual(self.row("compose:inbox")["state"], "dropped")
+        sync("two")
+        self.assertEqual(self.row("compose:inbox")["sha"], "two")
+        rows = json.loads(self.run_fleet("ll", "--json"))
+        self.assertEqual(rows[0]["flags"], ["orphan-compose"])
+        self.assertEqual(rows[0]["line"], "Compose two")
+
+    def test_whosaid_send_requires_staging_before_spend(self):
+        row = {**self.whosaid("verified"), "state": "verified"}
+        draft = self.root / "verified.json"
+        draft.write_text(json.dumps(row))
+        self.list_rows(row)
+        self.approve("verified")
+        before = self.ledger.read_bytes(), self.history.read_bytes()
+        reason = self.run_fleet("send", "verified", desk="outbox", rc=1)
+        self.assertIn("stage", reason)
+        self.assertEqual((self.ledger.read_bytes(), self.history.read_bytes()), before)
+        self.assertFalse((self.root / "dispatches").exists())
+        row["state"] = "staged"
+        draft.write_text(json.dumps(row))
+        self.list_rows(row)
+        self.run_fleet("send", "verified", desk="outbox")
+        self.assertEqual((self.root / "dispatches").read_text(), "verified\n")
+
+    def test_local_preview_under_whosaid_requires_thread(self):
+        self.mode("whosaid")
+        self.draft("local")
+        before = self.ledger.read_bytes()
+        reason = self.run_fleet("preview", "local", desk="decide", rc=1)
+        self.assertIn("thread", reason)
+        self.assertEqual(self.ledger.read_bytes(), before)
+        self.assertFalse(self.history.exists())
+
+    def test_environment_cannot_revive_expired_preview_or_approval(self):
+        expired = time.time() - 3 * 3600
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expired))
+        self.draft("expired-send")
+        self.approve("expired-send")
+        approvals = [json.loads(line) for line in self.history.read_text().splitlines()]
+        self.history.write_text("".join(json.dumps({**row, "at": stamp}) + "\n" for row in approvals))
+        self.draft("expired-preview")
+        card = json.loads(self.run_fleet("preview", "expired-preview", desk="decide"))
+        ledger = json.loads(self.ledger.read_text())
+        ledger["expired-preview"]["sendPreview"]["at"] = stamp
+        self.ledger.write_text(json.dumps(ledger))
+        self.env["FLEET_NOW"] = str(expired + 1)
+        with self.subTest(verb="send"):
+            self.assertIn("approval expired", self.run_fleet("send", "expired-send", desk="outbox", rc=1))
+            self.assertFalse((self.root / "dispatches").exists())
+        with self.subTest(verb="approve"):
+            self.assertIn("current preview", self.run_fleet("approve", "expired-preview", "--version",
+                         card["version"], "--words", "send %s" % card["number"], desk="decide", rc=1))
+        del self.env["FLEET_NOW"]
+
+    def test_bad_timeout_does_not_spend(self):
+        self.draft("timeout")
+        self.approve("timeout")
+        before = self.ledger.read_bytes(), self.history.read_bytes()
+        for value in ("nonsense", "nan", "inf", "-1", "0", "1e300"):
+            with self.subTest(value=value):
+                self.env["FLEET_OUTBOX_TIMEOUT"] = value
+                reason = self.run_fleet("send", "timeout", desk="outbox", rc=1)
+                self.assertIn("FLEET_OUTBOX_TIMEOUT", reason)
+                self.assertNotIn("Traceback", reason)
+                self.assertEqual((self.ledger.read_bytes(), self.history.read_bytes()), before)
+                self.assertFalse((self.root / "dispatches").exists())
+
+    def test_error_shaped_message_ids_leave_delivery_unclear(self):
+        for index, output in enumerate(("ERR-500", "timeout_30s", '{"mid":"ERR-500"}',
+                                        '{"ok":true,"sent":true,"mid":"timeout_30s"}')):
+            with self.subTest(output=output):
+                draft = "bad-id-%s" % index
+                self.draft(draft)
+                self.approve(draft)
+                (self.root / "receipt-output").write_text(output)
+                self.run_fleet("send", draft, desk="outbox", rc=1)
+                self.assertEqual(self.row(draft)["state"], "delivery-unclear")
+                self.assertIsNone(self.row(draft).get("messageId"))
+
+    def test_preview_number_survives_ledger_loss_without_an_approval(self):
+        self.draft("first")
+        first = json.loads(self.run_fleet("preview", "first", desk="decide"))
+        same = json.loads(self.run_fleet("preview", "first", desk="decide"))
+        self.assertEqual(same["number"], first["number"])
+        # Model a pre-upgrade preview whose number lives only in the ledger.
+        sequence = self.odir / "preview-sequence"
+        sequence.unlink(missing_ok=True)
+        migrated = json.loads(self.run_fleet("preview", "first", desk="decide"))
+        self.assertEqual(migrated["number"], first["number"])
+        self.ledger.unlink()
+        self.draft("second")
+        second = json.loads(self.run_fleet("preview", "second", desk="decide"))
+        self.assertGreater(second["number"], first["number"])
+        self.run_fleet("approve", "second", "--version", second["version"], "--words",
+                       "send %s" % first["number"], desk="decide", rc=1)
 
 
 if __name__ == "__main__":

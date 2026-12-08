@@ -129,7 +129,7 @@ refused "send.enabled as a string leaves sending off" send m1
 config true false
 refused "legacy adapter configuration cannot dispatch" send m1
 config true true
-printf 'First line.\nPassword: example-secret please store it\nYour security code is 813297\nWifi password hunter2, use this tonight\npasscode: 4821\nYour code 4821\ntoken: ghp_abcd1234EFGH\napi key: sk-example9876543\nPassword:\n\n    hello123\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line.\n' > "$T/m1c.txt"
+printf 'First line.\nPassword: example-secret9 please store it\nYour security code is 813297\nWifi password hunter2, use this tonight\npasscode: 4821\nYour code 4821\ntoken: ghp_abcd1234EFGH\napi key: sk-example9876543\nPassword:\n\n    hello123\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line.\n' > "$T/m1c.txt"
 printf old > "$T/note.txt"
 ob add m1 --app teams --chat 5551234 --text-file "$T/m1c.txt" --attachment "$T/note.txt" >/dev/null
 ob verify m1 >/dev/null
@@ -139,7 +139,7 @@ first_number=$number
 old_version=$version
 t "DECIDE card masks only eight credential values and preserves every other field" jq -e \
   '.app=="teams" and .destination=="5551234" and .attachments==["note.txt"] and .maskedCount==8
-   and .text=="First line.\nPassword: [masked password, 14 characters] please store it\nYour security code is [masked code, 6 characters]\nWifi password [masked password, 8 characters] use this tonight\npasscode: [masked passcode, 4 characters]\nYour code [masked code, 4 characters]\ntoken: [masked token, 16 characters]\napi key: [masked api key, 17 characters]\nPassword:\n\n    [masked password, 8 characters]\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line.\n"' <<<"$card"
+   and .text=="First line.\nPassword: [masked password, 15 characters] please store it\nYour security code is [masked code, 6 characters]\nWifi password [masked password, 8 characters] use this tonight\npasscode: [masked passcode, 4 characters]\nYour code [masked code, 4 characters]\ntoken: [masked token, 16 characters]\napi key: [masked api key, 17 characters]\nPassword:\n\n    [masked password, 8 characters]\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line.\n"' <<<"$card"
 preview m1
 eq "an unchanged card keeps its send number" "$first_number" "$number"
 eq "an unchanged card keeps its version" "$old_version" "$version"
@@ -217,18 +217,18 @@ add_fixture() {
     ob verify "$1" >/dev/null
 }
 add_fixture expiry
-export FLEET_NOW=1796694000
 preview expiry
 t "DECIDE can grant a time-bounded approval" approve expiry
 expired_number=$number
-FLEET_NOW=$((FLEET_NOW + 7200)) refused "an approval expires at two hours" send expiry
-export FLEET_NOW=$((FLEET_NOW + 7200))
+AP=$FLEET_STATE/outbox/approvals.jsonl
+jq -c 'if .id == "expiry" then .at = "2000-01-01T00:00:00Z" else . end' "$AP" > "$T/aged-history"
+mv "$T/aged-history" "$AP"
+refused "an approval expires at two hours" send expiry
 preview expiry
 t "expiry rotates the preview number" test "$number" -gt "$expired_number"
 refused "expired words cannot authorize the replacement preview" as_decide approve expiry --version "$version" --words "send $expired_number"
 t "fresh words authorize the replacement preview" approve expiry
 t "the replacement approval dispatches" send expiry
-unset FLEET_NOW
 add_fixture dropped
 preview dropped
 t "DECIDE can approve before the test drop" approve dropped
@@ -297,6 +297,8 @@ t "the snapshot adapter got both hashes and the exact whosaid routing" jq -se \
   'last | .id=="w-send" and .hash=="cafedadebafedade" and .bodyHash!=.hash and .destination=="5551234"
    and .threadId=="19:example@thread.v2" and .turn=="typed-turn"' "$T/sent.log"
 t "the whosaid attachment snapshot has its exact bytes" cmp "$T/page.html" "$T/snapshot-attachment"
+jq '.adapter.format="fleet"' "$CFG" > "$T/set-config"
+mv "$T/set-config" "$CFG"
 add_fixture reused
 preview reused
 refused "an earlier valid typed turn cannot authorize another card" approve reused --turn typed-turn
