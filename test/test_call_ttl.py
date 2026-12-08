@@ -308,10 +308,10 @@ class TestFreeText(TtlBase):
     def test_own_words_on_a_moved_pr_are_refused(self):
         cid = self.open_pr_call()
         self.pr(HEAD2)
-        for words in ("yes post it", "go ahead"):
+        for words, reason in (("yes post it", "subject moved"), ("go ahead", "has changed facts")):
             res = self.answer(cid, words)
             self.assertTrue(res["isError"], (words, res))
-            self.assertIn("subject moved", self.text(res))
+            self.assertIn(reason, self.text(res))
         self.assertEqual(self.rows()[cid]["status"], "open")
 
     def _check_cli_pick_refused_on_moved_pr(self, flag):
