@@ -103,7 +103,16 @@ case $cmd in
         [ -n "$lines" ] || exit 0
         # issue #140: a 4th column with the call's age and last refresh; without the store, the 3 columns as before
         if [ -n "$mesh_py" ]; then mesh ages <<<"$lines" || printf '%s\n' "$lines"; else printf '%s\n' "$lines"; fi ;;
-  check) id=$1 a=$2; mesh check "$id" "$a" ;;
+  check) id=$1 a=$2
+        if [ -f "$f" ] && jq -e --arg k "$k" --arg id "$id" '
+            any((.[$k] | arrays)[]?; type == "object"
+                and (.id == $id or ((.aliases | arrays) // [] | index($id)))
+                and (.status == "answered" or .status == "answered-elsewhere"
+                     or .status == "overtaken" or .status == "tabled" or .status == "table-dropped"))' "$f" >/dev/null; then
+          echo "refused: $id is already closed on the desk" >&2
+          exit 4
+        fi
+        mesh check "$id" "$a" ;;
   take) id=$1; shift; rt=$(to_json "$@")
         row=$(mesh get "$id") || { echo "refused: $id is not a decisions.jsonl call; a goal-only call uses  desk.sh add" >&2; exit 1; }
         rid=$(jq -r .id <<<"$row")

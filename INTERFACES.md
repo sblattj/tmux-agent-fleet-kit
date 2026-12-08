@@ -299,6 +299,7 @@ fleet decisions pick <id> <letter|--text T|--edit T|--refuse [why]>   exit 0 rel
 fleet decisions retry <id> | snooze <id> [minutes] | state [--json] | find "<text>" | report <id> ok|fail [note]
 fleet decisions ask "<q>" [--options a,b] [--allow ...] [--wait] [--timeout 30m] [--new]   exit 0 picked, 1 refused/own/changes, 2 no answer
 fleet decisions refresh [--json] | refresh choose <id> A|B | refresh confirm <id>   confirm needs a prior "choose B"
+fleet decisions queue mode [quiet|classic]  switch pane view (no argument toggles).
 fleet decisions queue [--width N]        DECIDE pane view, up to two open calls with stable slots and a count of the rest.
                                          Shortened text is marked with …; ll shows the full calls. In classic mode, reports
                                          that classic mode is enabled.

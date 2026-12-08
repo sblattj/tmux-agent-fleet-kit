@@ -1,12 +1,15 @@
 """Use the production fleet CLI with isolated desk, decisions, and worker-goal state."""
 
 import datetime
+import fcntl
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 import unittest
 
-from test.test_decisions import Base, FLEET
+from test.test_decisions import Base, FLEET, ROOT, scrubbed_env
 
 
 class TestDecideQueue(Base):
@@ -126,8 +129,9 @@ class TestDecideQueue(Base):
                 out = self.queue()
                 self.assertEqual(self.ids(out), ["Q10", "Q20"])
                 self.assertEqual(out.count("Skipped malformed goal file"), 2)
-                self.assertIn(str(worker), out)
-                self.assertIn(str(self.goal), out)
+                compact = out.replace("\n", "")
+                self.assertIn(str(worker), compact)
+                self.assertIn(str(self.goal), compact)
 
     def test_long_cards_fit_and_keep_every_option_and_rec(self):
         for cid in ("Q10", "Q20"):
@@ -157,7 +161,7 @@ class TestDecideQueue(Base):
     def test_queue_docs_use_real_ids_and_put_detail_in_background(self):
         repo = Path(FLEET).resolve().parents[1]
         skill = (repo / "skills/running-the-decisions-desk/SKILL.md").read_text()
-        self.assertNotIn("fixed offset", skill)
+        self.assertIn("In classic mode only", skill)
         self.assertIn("Use the real Q id", skill)
         self.assertIn("age and claim sources in background", skill)
         text = (repo / "INTERFACES.md").read_text()
@@ -174,6 +178,148 @@ class TestDecideQueue(Base):
         self.assertEqual(self.ids(self.run_ok([FLEET, "decisions", "ll"]).stdout), ["Q10"])
         config.write_text('{"quietQueue": true}')
         self.assertEqual(self.ids(self.queue()), ["Q10"])
+
+    def mcp(self, name, **arguments):
+        env = scrubbed_env(self.env)
+        env["FLEET_NAME"] = "lane-a"
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        p = subprocess.run([sys.executable, str(Path(ROOT, "lib/fleet_mesh.py")), "serve"], env=env,
+                           input=json.dumps(init) + "\n" + json.dumps(req) + "\n",
+                           capture_output=True, text=True, timeout=10, check=True)
+        return json.loads(p.stdout.splitlines()[-1])["result"]
+
+    def test_mcp_call_already_closed_on_desk_stays_hidden_and_check_refuses(self):
+        self.opened("Q9", status="answered")
+        self.store_rows()
+        result = self.mcp("decision_open", question="Which local option?", options=["one", "two"])
+        self.assertIn("opened Q10", result["content"][0]["text"])
+        goal = {"done": ["old recorded action"], "openCalls": [
+            {"id": "Q10", "status": "answered", "answer": "b: two"},
+            {"id": "Q12", "short": 5},
+        ]}
+        Path(self.goal).write_text(json.dumps(goal))
+        out = self.queue()
+        self.assertEqual(self.ids(out), [])
+        self.assertIn("Already closed on the desk: Q10", out)
+        self.assertIn("Skipped malformed goal file item 2", out)
+        result = self.fleet("desk", "check", "Q10", "a")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertIn("already closed on the desk", result.stderr)
+        self.assertEqual(self.answers_in("lane-a"), [])
+
+    def test_ranking_honors_deadline_then_unfinished_work_with_mixed_legacy_done(self):
+        for cid, ttl in (("Q10", "2h"), ("Q20", "30m"), ("Q30", "2h"), ("Q40", "2h")):
+            self.opened(cid, ttl=ttl)
+        self.store_rows()
+        self.block_work("Q10", "Q30", "Q40")
+        worker = Path(self.roster["lane-a"]["goalFile"])
+        goal = json.loads(worker.read_text())
+        goal["done"] = ["legacy", {"phase": "P1"}]
+        goal["openCalls"][1]["blocks"] = ["P2"]
+        goal["openCalls"].insert(0, "bad sibling")
+        worker.write_text(json.dumps(goal))
+        self.assertEqual(self.ids(self.queue()), ["Q20", "Q30"])
+
+    def test_queue_uses_lock_and_rejects_non_string_saved_slots(self):
+        self.opened("Q10")
+        self.opened("Q20")
+        self.store_rows()
+        self.slots.write_text('{"slots": [{"invalid": true}, "Q20"]}')
+        with open(str(self.slots) + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.Popen([FLEET, "decisions", "queue"], env=scrubbed_env(self.env),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    p.communicate(timeout=1)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(self.ids(out), ["Q10", "Q20"])
+        self.assertIn("Invalid saved queue slots", out)
+        self.assertEqual(json.loads(self.slots.read_text())["slots"], ["Q10", "Q20"])
+
+    def test_malformed_store_and_roster_entries_keep_other_cards_visible(self):
+        self.opened("Q10")
+        self.opened("Q11", **{"from": "lane-b"})
+        self.store_rows()
+        for fields in ({"options": [{"text": "one", "downside": 5}]}, {"ttl": "9999999d"}):
+            self.assertFalse(self.mcp("decision_open", question="Example", **fields).get("isError"))
+        template = self.rows_to_write[0]
+        for bad in (False, {"id": 5}, {"id": ["Q14"]}, {"id": "Q15", "aliases": 5},
+                    {"id": "Q16", "from": []}, {"id": "Q17", "options": 5}, {"id": "Q18", "table": "bad"}):
+            with self.store.open("a") as store:
+                store.write(json.dumps(dict(template, **bad) if isinstance(bad, dict) else bad) + "\n")
+        with self.store.open("a") as store:
+            store.write("{broken\n")
+        self.roster["lane-b"] = 7
+        self.write_roster()
+        out = self.queue()
+        self.assertEqual(self.ids(out), ["Q10", "Q11"])
+        self.assertIn("Skipped malformed decision row Q12", out)
+        self.assertIn("More notices", out)
+        full = json.loads(self.fleet("ll", "--json").stdout)
+        self.assertEqual([call["id"] for call in full["calls"]], ["Q10", "Q11"])
+        self.assertEqual(len(full["warnings"]), 10)
+        self.assertIn("Skipped malformed decision row line 12", full["warnings"])
+
+    def test_unambiguous_long_options_and_wide_control_text_fit(self):
+        prefix = "Post the change to the release branch and tell reviewers to check the latest change "
+        self.opened("Q10", question="First line " + "詳細" * 35 + "\x1b[2J final question",
+                    rev="1\nQ99", source="example\nQ98",
+                    options=[prefix + "on staging", prefix + "on production"])
+        self.opened("Q20", question="Second question")
+        self.store_rows()
+        out = self.queue()
+        self.assertIn("on staging", out)
+        self.assertIn("on production", out)
+        self.assertIn("final question", out)
+        self.assertNotIn("\x1b", out)
+        self.assertEqual(self.ids(out), ["Q10", "Q20"])
+        for line in out.splitlines():
+            width = sum(2 if char in "詳細" else 1 for char in line)
+            self.assertLessEqual(width, 80)
+
+    def test_seven_options_and_two_long_conflicts_fit_pane(self):
+        for cid in ("Q10", "Q20"):
+            self.opened(cid, options=[str(n) for n in range(7)])
+        self.store_rows()
+        goal = {"openCalls": [{"id": cid, "status": "open", "question": "My other question " * 40}
+                              for cid in ("Q10", "Q20")]}
+        Path(self.goal).write_text(json.dumps(goal))
+        out = self.queue()
+        self.assertLessEqual(len(out.splitlines()), 18)
+        self.assertEqual(out.count("Warning:"), 2)
+        self.assertIn("full options", out)
+        self.assertTrue(all(len(line) <= 80 for line in out.splitlines()))
+
+    def test_urgent_overflow_names_call_without_moving_slots(self):
+        self.opened("Q10", ttl="1h")
+        self.opened("Q20", ttl="2h")
+        self.store_rows()
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q20"])
+        self.opened("Q30", ttl="15m")
+        self.store_rows()
+        out = self.queue()
+        self.assertEqual(self.ids(out), ["Q10", "Q20"])
+        self.assertRegex(out, r"1 more open\. Due Q30 in [0-9]+m")
+
+    def test_mode_command_and_invalid_config_messages(self):
+        self.opened("Q10")
+        self.store_rows()
+        path = Path(self.state, "decisions-ui.json")
+        for broken in ('{"quietQueue":"false","notify":false}', '{"quietQueue":0}', '{"quietQueue":null}', '{bad'):
+            path.write_text(broken)
+            out = self.queue()
+            self.assertIn("Using the quiet view", out)
+            self.assertEqual(self.ids(out), ["Q10"])
+        path.write_text('{"notify":false}')
+        self.assertIn("Classic DECIDE view", self.fleet("queue", "mode", "classic").stdout)
+        self.assertEqual(json.loads(path.read_text()), {"notify": False, "quietQueue": False})
+        self.assertEqual(self.ids(self.fleet("queue", "mode").stdout), ["Q10"])
+        self.assertEqual(json.loads(path.read_text()), {"notify": False, "quietQueue": True})
 
     def test_legacy_open_call_keeps_its_existing_desk_path(self):
         Path(self.goal).write_text(json.dumps({"openForHuman": [

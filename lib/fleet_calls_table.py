@@ -33,6 +33,79 @@ INDENT = "  "  # question and option lines
 DOWN_INDENT = INDENT + "   "  # a downside sits under its option's text
 
 
+def string_list(value):
+    return value is None or isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def read_goal(path, warnings):
+    """Keep valid desk and worker entries even when a sibling entry is corrupt."""
+    try:
+        with open(path) as source:
+            goal = json.load(source)
+        if not isinstance(goal, dict):
+            raise ValueError("goal is not an object")
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError):
+        warnings.add("Skipped malformed goal file: " + path)
+        return {}, None
+    key = next((name for name in ("openCalls", "openForHuman") if name in goal), None)
+    done = goal.get("done", [])
+    if not isinstance(done, list):
+        warnings.add("Skipped malformed goal file done list: " + path)
+        done = []
+    goal["done"] = [item for item in done if isinstance(item, dict)]
+    if key is None:
+        return goal, None
+    items = goal[key]
+    if not isinstance(items, list):
+        warnings.add("Skipped malformed goal file call list: " + path)
+        items = []
+    valid = []
+    for position, item in enumerate(items, 1):
+        if (isinstance(item, dict)
+                and all(item.get(field) is None or isinstance(item[field], str)
+                        for field in ("id", "from", "short", "question"))
+                and all(string_list(item.get(field)) for field in ("blocks", "aliases"))):
+            valid.append(item)
+        else:
+            warnings.add("Skipped malformed goal file item %d: %s" % (position, path))
+    goal[key] = valid
+    return goal, key
+
+
+def display_rows(warnings):
+    """Read the real decision store with line-level diagnostics for the display paths."""
+    rows = []
+    for position, line in enumerate(mesh._read_lines(mesh._decisions_path()), 1):
+        label = "line %d" % position
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"].strip():
+                raise ValueError("invalid row ID")
+            label = "%s (line %d)" % (row["id"], position)
+            if (not string_list(row.get("aliases"))
+                    or row.get("from") is not None and not isinstance(row["from"], str)
+                    or row.get("options") is not None and not isinstance(row["options"], list)
+                    or row.get("table") is not None and not isinstance(row["table"], dict)):
+                raise ValueError("invalid row field")
+            if row.get("status") == "open":
+                entry = call_entry(row)
+                if any(opt["tradeoff"] is not None and not isinstance(opt["tradeoff"], str)
+                       for opt in entry["options"]):
+                    raise ValueError("invalid downside")
+                saved = entry.get("returnedFromTable") or {}
+                if (not string_list(saved.get("files"))
+                        or any(saved.get(field) and not isinstance(saved[field], str)
+                               for field in ("reason", "note", "next"))):
+                    raise ValueError("invalid return from table")
+        except (ValueError, TypeError, OverflowError):
+            warnings.add("Skipped malformed decision row " + label)
+            continue
+        rows.append(row)
+    return rows
+
+
 def open_rows(rows=None):
     """The open decisions.jsonl rows, oldest first (by at, then file order). A later row for the same id wins."""
     latest, order = {}, []
@@ -78,19 +151,20 @@ def call_entry(row, now=None):
             **({"returnedFromTable": table} if table.get("state") == "returned" else {})}
 
 
-def closed_on_desk():
-    """Ids whose store row is still open but the desk goal file already closed (the doctor's "ghost"s). They are not
-    waiting on the human, so `ll` leaves them out and names them; `fleet decisions doctor --apply` closes the rows."""
-    try:
-        import fleet_decisions_doctor as doctor
-        return [g["id"] for g in doctor.scan()["ghost"]]
-    except Exception:  # no or unreadable desk goal file: the store alone decides
-        return []
+def closed_on_desk(rows=None, warnings=None):
+    """IDs whose store row is open but the desk already closed."""
+    import fleet_decisions_doctor as doctor
+    warnings = warnings if warnings is not None else set()
+    store = rows if rows is not None else display_rows(warnings)
+    goal, key = read_goal(doctor.goal_path(), warnings)
+    return [g["id"] for g in doctor.scan(store, goal, key)["ghost"]]
 
 
-def calls():
-    hide = set(closed_on_desk())
-    return [call_entry(r) for r in open_rows() if r.get("id") not in hide], sorted(hide)
+def calls(warnings=None):
+    warnings = warnings if warnings is not None else set()
+    rows = display_rows(warnings)
+    hide = set(closed_on_desk(rows, warnings))
+    return [call_entry(r) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
 
 
 def _wrap(text, width, indent="", sub=None):
@@ -142,7 +216,7 @@ def _block(e, width):
         for label, field in (("Returned from table", "reason"), ("Saved note", "note"), ("Next step", "next")):
             if table.get(field):
                 out += _wrap(label + ": " + table[field], width, INDENT)
-        if table["files"]:
+        if table.get("files"):
             out += _wrap("Files: " + ", ".join(table["files"]), width, INDENT)
     if not e["options"]:
         out += _wrap("(no options: answer in your own words)", width, INDENT)
@@ -202,11 +276,18 @@ def main(args):
             i += 2
         else:
             raise ValueError("usage: ll [--json] [--width N]")
-    entries, hidden = calls()
+    warnings = set()
+    entries, hidden = calls(warnings)
     if as_json:
-        print(json.dumps({"calls": entries, "closedOnDesk": hidden}, indent=1))
+        result = {"calls": entries, "closedOnDesk": hidden}
+        if warnings:
+            result["warnings"] = sorted(warnings)
+        print(json.dumps(result, indent=1))
     else:
-        print(render(entries, width or term_width(), hidden))
+        width = width or term_width()
+        print(render(entries, width, hidden))
+        for warning in sorted(warnings):
+            print("\n".join(_wrap(warning, width)))
     return 0
 
 

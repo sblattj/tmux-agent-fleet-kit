@@ -921,6 +921,7 @@ fleet decisions pick Q12 a            # or --text "own words" | --edit "changed 
 fleet decisions overtaken Q12 --reason "the PR was closed"   # DECIDE or you: close a call events overtook, without an answer
 fleet decisions ask "Ship it?" --options "yes (rec),no" --wait --timeout 30m   # from a lane: exit 0 picked, 1 refused or own answer, 2 no answer, 3 closed as overtaken
 fleet decisions queue                 # DECIDE pane: up to two stable pending calls and a remaining count
+fleet decisions queue mode quiet      # switch from classic to the quiet pane
 fleet decisions ll                    # every open call, one block each: age (STALE, ttl, last refresh), rec, asker, full question, options with their downsides; --json
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
 fleet decisions report Q12 ok "merged"   # the asker says whether it acted on the answer
@@ -944,7 +945,7 @@ DECIDE's pane uses the quiet queue by default. Empty slots fill by the existing 
 whether a worker goal marks the call as blocking unfinished work, then oldest first. Calls keep their slots across
 refreshes and desk restarts while eligible. Expired and snoozed calls stay in the full list and return to the compact
 queue when eligible for a free slot. Type `ll` in DECIDE for the full list or include a call ID when answering, such as
-`12b`. Urgent AUTH notices appear independently. Set `"quietQueue": false` to return to the one-call-at-a-time pane
+`12b`. Urgent AUTH notices appear independently. Run `fleet decisions queue mode classic` to return to the one-call-at-a-time pane
 prompt. The setting is read on the next queue command.
 
 Config `$FLEET_STATE/decisions-ui.json` (all optional):

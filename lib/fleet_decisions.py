@@ -16,6 +16,7 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   lane woken; works on a stale or moved call
   fleet decisions snooze <id> [minutes]                           hide a call for N minutes (default 30)
   fleet decisions state [--json]                                  open cards and the Called list
+  fleet decisions queue mode [quiet|classic]                      switch pane view (no argument toggles)
   fleet decisions queue [--width N]                                DECIDE pane: up to two stable call cards
   fleet decisions ll [--json] [--width N]                         every open call, one block each, fit to the width:
                                                                   age (STALE, ttl, last refresh), rec, asker, the

@@ -1,6 +1,6 @@
 ---
 name: running-the-decisions-desk
-description: "Run the decisions desk: take lane calls into the desk goal file, dedupe, show the human the numbered queue, map terse answers (1a2a3a) to item ids, relay verbatim to the asker only, record with desk.sh (which also appends the shared decisions log) and print the GATE line. Triggers on: calls?, what are the calls, ll, list the calls in a table, 1a 2a 3a, new call for the human, record the answer, relay my answers, decisions desk, needs id and decision, answered it in ROUTE, one call at a time, what's the difference, relay failed not reachable, already answered, queued no live lane."
+description: "Run the decisions desk: take lane calls into the desk goal file, dedupe, show the human the numbered queue, map terse answers (367a 364b) to item ids, relay verbatim to the asker only, record with desk.sh (which also appends the shared decisions log) and print the GATE line. Triggers on: calls?, what are the calls, ll, list the calls in a table, 1a 2a 3a, new call for the human, record the answer, relay my answers, decisions desk, needs id and decision, answered it in ROUTE, one call at a time, what's the difference, relay failed not reachable, already answered, queued no live lane."
 ---
 
 # running-the-decisions-desk
@@ -33,6 +33,7 @@ One session (the desk, `$FLEET_DECIDE`, default DECIDE) is the only place the hu
 - One store, one id: every call is a `decisions.jsonl` row, and `desk.sh answer` / `elsewhere` close the row and the goal item together, so you never need a second `decision_answer` for the same answer. Old desk ids (from before the one store) still work as aliases. `fleet decisions doctor` lists calls open in one store only, dropped calls and desk items without a row; `fleet decisions doctor --apply` backs both stores up and reconciles them (it never closes a call the desk still has open, except the desk's copy of one you closed as overtaken).
 
 ## Rules of the desk
+- Switch views with `fleet decisions queue mode classic` or `fleet decisions queue mode quiet`. In classic mode only, ask one call at a time in few words. Number continuously with a fixed offset from Q ids, preserve the shown-number map, and read a number followed by text as an own-words answer.
 - Option letters are fixed when a call opens, in the asker's order; `(rec)` is a flag, never a position. Show and relay a pick as the letter plus its text (`b: retry once`), never a bare letter.
 - "What's the difference", "are they approved", "check how X deploys first" mean look it up (gh, git, the repo's CI file), answer in a few lines, then re-ask the same call. Never answer for the human.
 - Duplicates: ROUTE may forward a call the asker already sent. Match on content and say "already item N"; do not add a second id.
