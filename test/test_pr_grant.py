@@ -488,11 +488,11 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 self.amend_grant_call()
                 self.decisions("queue", "--receipt")
                 lines = log.read_bytes().splitlines()
-                self.assertEqual(len(lines), 3 if torn else 2)
-                amendment, recovered = map(json.loads, lines[-2:])
+                # The amendment cancels the pick's unfinished delivery, so recovery adds no Yes after it.
+                self.assertEqual(len(lines), 2 if torn else 1)
+                amendment = json.loads(lines[-1])
                 self.assertEqual((amendment["id"], amendment["amend"]), ("Q1", True))
-                self.assertEqual((recovered["id"], recovered["kind"], recovered["shownVersion"]),
-                                 ("Q1", "pick", token))
+                self.assertNotIn("shownVersion", amendment)
                 self.cli("grant", PR, "--call", "Q1", error="Open a fresh call and answer it again")
         self.assertFalse(self.requests.exists())
 
