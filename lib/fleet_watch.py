@@ -698,7 +698,10 @@ class Engine:
         self._route(routed, min_score, hold, result)
         if gate is None or gate["watch"]:  # #230: a scheduled pass with WATCH off runs only LISTEN's call source
             self._stale(pool, now, result, hits=hits)
-            mesh.retry_pending_decision_deliveries()
+            try:
+                mesh.retry_pending_decision_deliveries()
+            except Exception as e:
+                wlog(self.state, "decision recovery failed: %s" % type(e).__name__, now)
             self._wake_pr_loops(pool, result)
             if not only or "prSweep" in only:
                 self._pr_sweep(now, force, result)

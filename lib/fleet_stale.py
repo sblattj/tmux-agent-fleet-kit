@@ -350,7 +350,7 @@ def call_kind(call):
     return "external" if any(option_irreversible(o, call) for o in (call.get("options") or [])) else "local"
 
 
-def _supported_ttl(value):
+def supported_ttl(value):
     duration = parse_duration(value)
     return duration if duration and duration <= datetime.timedelta(days=366) else None
 
