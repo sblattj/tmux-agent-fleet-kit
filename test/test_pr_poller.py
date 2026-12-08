@@ -914,29 +914,144 @@ class PollerCLI(unittest.TestCase):
         self.assertEqual(registry[key]["url"], pr["web_url"])
         self.assertEqual(registry[SECOND]["headSha"], SHA)
 
-    def test_status_and_next_pass_agree_on_damaged_attempt_history_and_red_facts(self):
-        key, _path, _api, _routes, _hits, pr = self.gitlab()
-        pr["head_pipeline"] = {"status": "failed"}
-        self.assertEqual(self.fleet("once")["checked"], 1)
+    def gitlab_pair(self):
+        key, path, api, routes, hits, pr = self.gitlab()
+        other = "example/second#9"
+        other_path = "/projects/example%2Fsecond/merge_requests/9"
+        other_pr = dict(pr, web_url=api + "/example/second/-/merge_requests/9")
+        routes.update({other_path: (200, other_pr),
+                       other_path + "/approvals": routes[path + "/approvals"],
+                       other_path + "/discussions": routes[path + "/discussions"]})
+        self.tracks(*[(item, {"host": "gitlab", "as": "author", "lane": "test-poll-a"})
+                      for item in (key, other)])
+        self.put("watch.json", {"prSweep": {"repos": ["example/lab", "example/second"],
+                                          "hosts": [{"kind": "gitlab", "api": api}]}})
+        return key, other, pr, other_pr, hits
+
+    def test_damaged_attempt_history_recovers_without_losing_wakes(self):
+        key, other, pr, other_pr, _hits = self.gitlab_pair()
+        self.assertEqual(self.fleet("once")["checked"], 2)
         self.assertEqual(self.fleet("status", "--json")["status"], "ok")
-        path = "pr-poller/checkpoints.json"
-        good = self.get(path)
+        checkpoint = "pr-poller/checkpoints.json"
+        good = self.get(checkpoint)
         cases = (("attemptOrder", None), ("attemptOrder", []), ("attemptOrder", {"a": 5}),
-                 ("attempted", None), ("attempted", 5), ("attempted", []), ("redFacts", [1]))
+                 ("attempted", None), ("attempted", 5), ("attempted", []),
+                 (key, 5), (key, None), (key, {"order": "x"}), (key, {"order": 1.0}),
+                 (key, {"at": 5}), ("gone/repo#1", 5))
         for field, value in cases:
             with self.subTest(field=field, value=value):
-                self.put(path, good)
-                damaged = self.get(path)
-                target = damaged["prs"][key] if field == "redFacts" else damaged
+                self.put(checkpoint, good)
+                damaged = self.get(checkpoint)
+                target = damaged["attempted"] if "#" in field else damaged
                 target[field] = value
-                self.put(path, damaged)
-                self.assertEqual(self.fleet("status", "--json", rc=1)["status"], "degraded")
-                self.assertGreaterEqual(self.fleet("once", rc=1)["errors"], 1)
-                lane = json.loads(self.loop("snapshot", "gitlab", key))
-                self.assertNotIn("wakeReasons", lane)
-        self.put(path, good)
+                self.put(checkpoint, damaged)
+                health = self.fleet("status", "--json", rc=1)
+                self.assertEqual(health["status"], "degraded")
+                self.assertEqual(self.get(checkpoint), damaged)
+                before = len(self.inbox("test-poll-a"))
+                for candidate in (pr, other_pr):
+                    candidate["head_pipeline"] = {"status": "failed"}
+                report = self.fleet("once")
+                self.assertEqual((report["checked"], report["errors"], report["sent"]), (2, 0, 2))
+                wakes = self.inbox("test-poll-a")[before:]
+                self.assertTrue(any(other in row["text"] for row in wakes))
+                self.assertTrue(health["checkpointRepairs"])
+                self.assertEqual(self.fleet("status", "--json", rc=1)["checkpointRepairs"],
+                                 report["checkpointRepairs"])
+                self.assertEqual(self.fleet("once")["sent"], 0)
+                self.assertEqual(self.fleet("status", "--json")["status"], "ok")
+
+    def test_pending_events_and_valid_prs_survive_checkpoint_damage(self):
+        key, other, pr, other_pr, _hits = self.gitlab_pair()
+        self.assertEqual(self.fleet("once")["checked"], 2)
+        checkpoint = "pr-poller/checkpoints.json"
+        roster = self.get("roster.json")
+        self.put("roster.json", {})
+        for candidate in (pr, other_pr):
+            candidate["head_pipeline"] = {"status": "failed"}
+        self.assertEqual(self.fleet("once")["waiting"], 2)
+        doc = self.get(checkpoint)
+        saved = (self.state / checkpoint).read_text()
+        self.assertTrue(doc["prs"][other]["pending"])
+        self.put("roster.json", roster)
+        (self.state / checkpoint).write_text(saved[:-4])
+        self.assertEqual(self.fleet("status", "--json", rc=1)["status"], "degraded")
+        failed = self.fleet("once", rc=1)
+        self.assertEqual((failed["checked"], failed["sent"]), (0, 0))
+        self.assertEqual((self.state / checkpoint).read_text(), saved[:-4])
+        self.assert_seen(0)
+
+        doc["attempted"][key] = 5
+        doc["prs"][key]["redFacts"] = [1]
+        self.put(checkpoint, doc)
+        health = self.fleet("status", "--json", rc=1)
+        self.assertIn("checkpoints.json", health["checkpointError"])
+        self.assertNotIn("wakeReasons", json.loads(self.loop("snapshot", "gitlab", key)))
+        report = self.fleet("once", rc=1)
+        self.assertEqual((report["checked"], report["sent"]), (1, 1))
+        self.assertTrue(health["checkpointRepairs"])
+        self.assertIn(other, self.inbox("test-poll-a")[0]["text"])
+        self.assertEqual(self.get(checkpoint)["prs"][key]["redFacts"], [1])
+
+    def test_malformed_host_only_blocks_prs_that_may_belong_to_it(self):
+        key, other, pr, other_pr, hits = self.gitlab_pair()
+        cfg = self.get("watch.json")
+        self.assertEqual(self.fleet("once")["checked"], 2)
+        checkpoint = "pr-poller/checkpoints.json"
+        good = self.get(checkpoint)
+
+        for bad_fields in ({"api": "http://bad.invalid:bad"}, {"api": "http://[bad"},
+                           {"api": 5}, {"api": 0}, {"web": 5}, {"web": "http://bad.invalid:bad"}):
+            with self.subTest(bad_fields=bad_fields):
+                self.put(checkpoint, good)
+                cfg["prSweep"]["hosts"] = [dict({"kind": "gitlab", "repos": ["example/unrelated"]}, **bad_fields),
+                                            cfg["prSweep"]["hosts"][-1]]
+                self.put("watch.json", cfg)
+                for candidate in (pr, other_pr):
+                    candidate["head_pipeline"] = {"status": "failed"}
+                report = self.fleet("once")
+                self.assertEqual((report["checked"], report["errors"], report["sent"]), (2, 0, 2))
+                health = self.fleet("status", "--json", rc=1)
+                self.assertEqual(health["hostConfigErrors"], ["gitlab (prSweep.hosts entry 1)"])
+                snap = json.loads(self.loop("snapshot", "gitlab", key))
+                self.assertEqual(snap["pr"]["url"], pr["web_url"])
+
+        for claim, checked in ((["example/lab"], 1), (None, 0)):
+            with self.subTest(claim=claim):
+                old_hits = len(hits)
+                cfg["prSweep"]["hosts"][0]["repos"] = claim
+                self.put("watch.json", cfg)
+                report = self.fleet("once", rc=1)
+                self.assertEqual(report["checked"], checked)
+                self.assertNotIn("/projects/example%2Flab/merge_requests/9", hits[old_hits:])
+                if checked:
+                    self.assertEqual(json.loads(self.loop("snapshot", "gitlab", other))["pr"]["url"],
+                                     other_pr["web_url"])
+
+    def test_unnamed_host_move_explains_how_to_rebind(self):
+        key, _path, api, _routes, _hits, pr = self.gitlab()
+        cfg = self.get("watch.json")
+        host = {"kind": "gitlab", "api": api, "web": "http://before.example.invalid"}
+        cfg["prSweep"]["hosts"] = [host]
+        self.put("watch.json", cfg)
+        suffix = "/example/lab/-/merge_requests/9"
+        pr["web_url"] = host["web"] + suffix
         self.assertEqual(self.fleet("once")["checked"], 1)
-        self.assertEqual(self.fleet("status", "--json")["status"], "ok")
+        host["web"] = "http://after.example.invalid"
+        pr["web_url"] = host["web"] + suffix
+        self.put("watch.json", cfg)
+        hint = "add a name to the host in the config, then rebind"
+        for args in (("snapshot", "gitlab", key),
+                     ("rebind", key, "gitlab", "--host-name", "gitlab", "--url", pr["web_url"])):
+            proc = self.parity_capture(FLEET, [], *args)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(hint, proc.stderr)
+        host["name"] = "moved"
+        self.put("watch.json", cfg)
+        self.assertIn("OK rebound", self.loop("rebind", key, "gitlab", "--host-name", "moved",
+                                               "--url", pr["web_url"]))
+        self.assertEqual(self.fleet("once")["checked"], 1)
+        self.assertEqual(json.loads(self.loop("snapshot", "gitlab", key))["pr"]["url"], pr["web_url"])
 
     def test_checkpointed_github_sweep_ignores_tracked_only_facts(self):
         key, publish = self.compatibility_host("github", "author")

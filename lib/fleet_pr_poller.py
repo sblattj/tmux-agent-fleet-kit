@@ -133,13 +133,28 @@ def read_checkpoints(path, *, missing_ok=True):
         return {"prs": {}, "backoff": {}}
     if not isinstance(doc, dict) or not isinstance(doc.get("prs"), dict) or not isinstance(doc.get("backoff"), dict):
         raise ValueError("invalid poller checkpoints")
-    attempted = doc.get("attempted", {})
-    if (type(doc.get("attemptOrder", 0)) is not int or not isinstance(attempted, dict)
-            or any(not isinstance(value, dict) or type(value.get("order", 0)) is not int
-                   or (value.get("at") is not None and not isinstance(value["at"], str))
-                   for value in attempted.values())):
-        raise ValueError("invalid poller attempt history")
     return doc
+
+
+def repair_attempt_history(doc):
+    """Recover scheduling metadata independently of observations and deliveries."""
+    repairs = []
+    attempted = doc.get("attempted", {})
+    if not isinstance(attempted, dict):
+        doc["attempted"] = attempted = {}
+        repairs.append("reset attempted")
+    else:
+        damaged = [key for key, row in attempted.items() if not isinstance(row, dict)
+                   or type(row.get("order", 0)) is not int
+                   or (row.get("at") is not None and not hosts._parse(row["at"]))]
+        for key in damaged:
+            del attempted[key]
+        if damaged:
+            repairs.append("reset %d invalid attempted row(s)" % len(damaged))
+    if type(doc.get("attemptOrder", 0)) is not int:
+        doc["attemptOrder"] = max((row.get("order", 0) for row in attempted.values()), default=0)
+        repairs.append("reset attemptOrder")
+    return repairs
 
 
 def checkpoint(key):
@@ -293,6 +308,7 @@ class Poller:
     def load(self):
         self.doc = read_checkpoints(self.doc_path)
         self.records = self.doc["prs"]
+        return repair_attempt_history(self.doc)
 
     def save(self):
         with self.save_lock:
@@ -625,8 +641,11 @@ class Poller:
             flush(key, allow_work=True)
 
         try:
-            if self.doc is None:
-                self.load()
+            repairs = self.load() if self.doc is None else []
+            if repairs:
+                report["checkpointRepairs"] = repairs
+                print("PR poller: checkpoints.json: " + ", ".join(repairs), file=sys.stderr)
+                self.save()
             cfg = loops.sweep_config(config)
             if not isinstance(cfg, dict):
                 raise ValueError("missing prSweep configuration")
@@ -662,6 +681,8 @@ class Poller:
                 source = hosts.TrackedSnapshots(cfg, loops.state_dir(), self.doc["backoff"], self.save,
                                                lock=self.save_lock)
                 self.poll_hosts(source, tracked, observation, failed, report)
+                if source.invalid_hosts:
+                    report["hostConfigErrors"] = sorted(source.invalid_hosts)
         except Exception as e:
             failed("pass", e)
         report["waiting"] = len(retrying)
@@ -753,10 +774,19 @@ def status(directory, args):
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         data, last, state = {}, {}, "missing"
     try:
-        invalid = any(not valid_record(record) for record in
-                      read_checkpoints(directory / "checkpoints.json", missing_ok=not last)["prs"].values())
+        doc = read_checkpoints(directory / "checkpoints.json", missing_ok=not last)
+        invalid = any(not valid_record(record) for record in doc["prs"].values())
+        repairs = repair_attempt_history(doc)
     except (OSError, ValueError):
-        invalid = True
+        invalid, repairs = True, []
+    notices = list(dict.fromkeys(repairs + last.get("checkpointRepairs", [])))
+    bad_hosts = last.get("hostConfigErrors", [])
+    if (notices or bad_hosts) and state == "ok":
+        state = "degraded"
+    if notices:
+        data["checkpointRepairs"] = notices
+    if bad_hosts:
+        data["hostConfigErrors"] = bad_hosts
     if invalid:
         state = "degraded"
         data["checkpointError"] = "invalid or unreadable checkpoints.json"
@@ -766,6 +796,10 @@ def status(directory, args):
         print("PR poller: " + state)
         if invalid:
             print("  " + data["checkpointError"])
+        for repair in notices:
+            print("  checkpoints.json: " + repair)
+        for host in bad_hosts:
+            print("  invalid host configuration: " + host)
         for key in sorted(last.get("partialPRs", [])):
             print("  %s partly read" % key)
         for key, owner in sorted(last.get("waitingOwners", {}).items()):

@@ -1489,26 +1489,44 @@ def origin(url):
     return parsed.scheme.lower(), parsed.netloc.lower()
 
 
+def configured_url(value):
+    if not isinstance(value, str):
+        raise ValueError("expected an HTTP URL")
+    url = urllib.parse.urlsplit(value)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise ValueError("expected an HTTP URL")
+    _ = url.port  # urllib validates the configured port on access
+    return url
+
+
+def host_endpoint(cfg):
+    kind = cfg["kind"]
+    if kind == "github":
+        return "https://github.com"
+    value = cfg.get("base" if kind == "ado" else "api")
+    if value is not None and not isinstance(value, str):
+        raise ValueError("expected an HTTP URL")
+    return _ado_base(cfg) if kind == "ado" else value or HOSTS[kind].API
+
+
 def web_origins(cfg):
     kind = cfg["kind"]
     if kind == "github":
         return {("https", "github.com")}
-    if kind == "ado":
-        values = [_ado_base(cfg)]
-    else:
-        values = [cfg.get("api") or HOSTS[kind].API]
-    if cfg.get("web"):
-        values.append(cfg["web"])
-    if kind == "bitbucket" and origin(values[0]) == ("https", "api.bitbucket.org"):
-        values.append("https://bitbucket.org")
-    return {origin(url) for url in values}
+    endpoint = configured_url(host_endpoint(cfg))
+    api_origin = (endpoint.scheme, endpoint.netloc.lower())
+    origins = {api_origin}
+    if cfg.get("web") not in (None, ""):
+        web = configured_url(cfg["web"])
+        origins.add((web.scheme, web.netloc.lower()))
+    if kind == "bitbucket" and api_origin == ("https", "api.bitbucket.org"):
+        origins.add(("https", "bitbucket.org"))
+    return origins
 
 
 def server_key(cfg):
     kind = cfg["kind"]
-    endpoint = "https://github.com" if kind == "github" else (
-        _ado_base(cfg) if kind == "ado" else cfg.get("api") or HOSTS[kind].API)
-    url = urllib.parse.urlsplit(endpoint)
+    url = configured_url(host_endpoint(cfg))
     return hashlib.sha256(json.dumps([kind, url.scheme, url.hostname, url.port, url.path.rstrip("/")]).encode()).hexdigest()
 
 
@@ -1529,19 +1547,19 @@ class TrackedSnapshots:
         self.default_token = None
         self.default_token_read = False
         self.identity_errors = {}
+        self.invalid_hosts = set()
 
     def config_for(self, key, entry, *, name=None):
         prl = _prl()
         kind = entry.get("host") or "github"
         repo, _ = prl.parse_key(key)
-        choices = [h for h in self.cfg.get("hosts") or [] if isinstance(h, dict) and h.get("kind") == kind]
+        candidates = [(index, host) for index, host in enumerate(self.cfg.get("hosts") or [], 1)
+                      if isinstance(host, dict) and host.get("kind") == kind]
         saved = entry.get("hostName")
         requested = name or saved
 
-        def validate(cfg):
-            prl.require_same_server(entry, server_binding(cfg), allowed_origins=web_origins(cfg))
-
         if kind == "github":
+            choices = [host for _, host in candidates]
             named = [h for h in choices if requested and h.get("name") == requested]
             if len(named) > 1 or (name and not named):
                 raise HostError("ambiguous PR server" if named else "configured PR server does not match")
@@ -1550,33 +1568,55 @@ class TrackedSnapshots:
                 selected = choices[0]
             selected = selected or {"kind": kind}
             try:
-                validate(selected)
+                prl.require_same_server(entry, server_binding(selected), allowed_origins=web_origins(selected))
             except prl.ServerMismatch as error:
                 raise HostError(str(error)) from error
             return selected
 
-        if requested:
-            choices = [h for h in choices if h.get("name") == requested]
-        matching = []
-        for cfg in choices:
+        if kind == "ado":
+            org, project, repo_slug = repo.casefold().split("/")
+        else:
+            repo_slug = repo.casefold()
+        unnamed = any(not host.get("name") for _, host in candidates)
+        matching, invalid = [], False
+        for index, cfg in candidates:
+            selected_name = not requested or cfg.get("name") == requested
+            selected_org = kind != "ado" or str(cfg.get("org") or "").casefold() == org
             try:
-                validate(cfg)
+                binding, origins = server_binding(cfg), web_origins(cfg)
+            except ValueError:
+                label = "%s (prSweep.hosts entry %d)" % (kind, index)
+                if label not in self.invalid_hosts:
+                    print("PR poller: invalid host configuration: " + label, file=sys.stderr)
+                    self.invalid_hosts.add(label)
+                listed = cfg.get("repos")
+                repo_hints = {str(item).casefold() for item in listed} if isinstance(listed, list) else set()
+                # An unqualified malformed row could own this repo. Never select a fallback in that case.
+                claims_repo = not repo_hints or bool(repo_hints & {"accepted", repo.casefold(), repo_slug})
+                invalid |= selected_name and selected_org and (bool(requested) or claims_repo)
+                continue
+            if not (selected_name and selected_org):
+                continue
+            try:
+                prl.require_same_server(entry, binding, allowed_origins=origins)
             except prl.ServerMismatch:
                 continue
             matching.append(cfg)
+        if invalid:
+            raise HostError("invalid host configuration for registered PR")
         choices = matching
-        if kind == "ado":
-            org, project, _ = repo.casefold().split("/")
-            choices = [h for h in choices if str(h.get("org") or "").casefold() == org]
-            if not requested:
-                project_choices = [h for h in choices if str(h.get("project") or "").casefold() == project]
-                choices = project_choices or choices
+        if kind == "ado" and not requested:
+            project_choices = [h for h in choices if str(h.get("project") or "").casefold() == project]
+            choices = project_choices or choices
         direct = [h for h in choices if repo.casefold() in
                   {str(r).casefold() for r in (h.get("repos") or [])}]
         if direct and not requested:
             choices = direct
-        if len(choices) != 1:
-            raise HostError("ambiguous PR server" if choices else "configured PR server does not match")
+        if len(choices) > 1:
+            raise HostError("ambiguous PR server")
+        if not choices:
+            hint = "; add a name to the host in the config, then rebind" if unnamed else ""
+            raise HostError("configured PR server does not match" + hint)
         return choices[0]
 
     def prior_limit(self, keys):
