@@ -252,12 +252,13 @@ case $ash in
 esac
 rm -f "$H/.profile"; SH=/bin/bash AC= LIMIT=2
 
-# ---- (2e) the list skips what can't be used
+# ---- (2e) the list skips what can't be used. The shell exists and finds none: with no usable shell the host's own
+# /bin/sh is asked, and that finds a node on a Mac with Homebrew's
 mkdir -p "$T/dirnode/node" "$T/co:lon/fnm/node-versions/v22.0.0/installation/bin"
 cp "$UN/node" "$T/co:lon/fnm/node-versions/v22.0.0/installation/bin/node"
 mv "$T/fnm.off" "$H/.local/share/fnm"
 got=$(env -i HOME="$H" PATH="$T/dirnode:$BASE" FNM_DIR="$T/co:lon/fnm" FLEET_CDP_BREW_PREFIXES="$T/brew" \
-  SHELL="$T/no-such-shell" FLEET_ACCOUNT_SHELL="$T/no-such-shell" \
+  SHELL="$T/sh-none" FLEET_ACCOUNT_SHELL="$T/sh-none" \
   bash -c '. "$1/lib/fleet_node_candidates.sh"; fleet_node_find "$1/lib"' _ "$KIT")
 eq "the list skips a directory named node and a dir with a colon" "list $FNM" "$got"
 
