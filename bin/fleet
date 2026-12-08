@@ -2434,7 +2434,7 @@ case $sub in
   decisions) exec python3 "$ROOT/lib/fleet_decisions.py" "$@" ;;  # DECISIONS UI: serve|tui|pick|ll|ask|find|report|refresh|refresh-call|overtaken|desk
   doctor)  # fleet doctor install [--json] (issue #83), read-only
     . "$ROOT/bootstrap.sh"
-    python_error=$(fleet_python_check 2>&1) || die "$python_error"
+    fleet_python_check "FAIL " || exit $?
     exec python3 "$ROOT/lib/fleet_doctor.py" "$@" ;;
   skills) exec python3 "$ROOT/lib/fleet_skill_local.py" "$@" ;;  # fleet skills local|path <name> (issue #82), read-only
   mcp) exec python3 "$ROOT/lib/fleet_mcp_direct.py" "$@" ;;  # fleet mcp ls|check|path|resolve (issue #87), read-only

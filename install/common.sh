@@ -32,8 +32,7 @@ fc_die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 . "$FC_REPO/bootstrap.sh"
 
 fc_require_python() {
-  local error
-  error=$(fleet_python_check 2>&1) || fc_die "$error"
+  fleet_python_check "FAIL " || exit $?
 }
 
 fc_need() {

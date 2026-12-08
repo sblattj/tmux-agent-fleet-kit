@@ -28,97 +28,116 @@
 # Safe for curl | bash: the entry point runs at the end, so a cut-off download runs nothing.
 
 # This check lives here so curl | bash can run it before cloning the checkout.
-# Installed entry points source this file for the same check.
-fleet_python_check() {
-  local python result version status=0 line count=0
+# Keep traps and job control local to this subshell.
+fleet_python_check() (
+  local python result= version status=0 line count=0
+  local prefix=${1:-} suffix=${2:-}
+  python_check_error() { printf '%s%s (Python 3.9 or newer is required)%s\n' "$prefix" "$1" "$suffix" >&2; }
   # Startup can be slow on a busy machine. Give the version probe 15 seconds.
   local limit=15
   python=$(type -P python3) || {
-    printf 'python3 is missing from PATH (Python 3.9 or newer is required)\n' >&2
+    python_check_error "python3 is missing from PATH"
     return 1
   }
-  # Drain the probe streams inside the deadline: a shim can exit while one
-  # of its children still has the pipes open. Only Perl writes to $(...).
-  result=$(perl -MIO::Select -MPOSIX=setpgid,WNOHANG -e '
-    my $limit = shift;
-    pipe(my $out, my $stdout) or die "cannot capture version probe output: $!";
-    pipe(my $err, my $stderr) or die "cannot capture version probe errors: $!";
-    my $pid = fork();
-    defined $pid or die "cannot start version probe: $!";
-    if (!$pid) {
-      setpgid(0, 0) == 0 or die "cannot isolate version probe: $!";
-      close $out;
-      close $err;
-      open STDOUT, ">&", $stdout or die "cannot redirect version probe output: $!";
-      open STDERR, ">&", $stderr or die "cannot redirect version probe errors: $!";
-      close $stdout;
-      close $stderr;
-      exec @ARGV or exit 127;
-    }
-    close $stdout;
-    close $stderr;
-    setpgid($pid, $pid);
-    my $stop = sub {
-      kill "KILL", -$pid;
-      waitpid $pid, WNOHANG;
-      exit shift;
-    };
-    $SIG{ALRM} = sub { $stop->(124) };
-    $SIG{HUP}  = sub { $stop->(129) };
-    $SIG{INT}  = sub { $stop->(130) };
-    $SIG{TERM} = sub { $stop->(143) };
-    alarm $limit;
-    my $streams = IO::Select->new($out, $err);
-    my %captured = map { fileno($_) => "" } ($out, $err);
-    while ($streams->count) {
-      for my $stream ($streams->can_read) {
-        my $buffer = \$captured{fileno($stream)};
-        if (sysread($stream, my $chunk, 4096)) {
-          $$buffer .= substr($chunk, 0, 4096 - length($$buffer));
-        } else {
-          $streams->remove($stream);
-        }
-      }
-    }
-    waitpid $pid, 0;
-    my $result = $?;
-    alarm 0;
-    # Also clean up descendants that closed their output but kept running.
-    kill "KILL", -$pid;
-    my $code = ($result & 127) ? 128 + ($result & 127) : $result >> 8;
-    my $output = $captured{fileno($out)};
-    my $errors = $captured{fileno($err)};
-    print $code ? ($errors || $output) : $output;
-    exit($code == 124 ? 1 : $code);
-  ' "$limit" "$python" -B -c '
+  # Bash 3.2 clears function locals before running the EXIT trap.
+  probe= timer=
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/fleet-python.XXXXXXXX") || return 1
+
+  stop_probe() {
+    local child=
+    [ -n "$probe" ] || return 0
+    if ! kill -KILL -- "-$probe" 2>/dev/null; then
+      # If job control failed, stop the worker by PID as well as its wrapper.
+      if [ -f "$scratch/python-pid" ]; then
+        IFS= read -r child < "$scratch/python-pid" || :
+        [ -z "$child" ] || kill -KILL "$child" 2>/dev/null || :
+      fi
+      kill -KILL "$probe" 2>/dev/null || :
+    fi
+  }
+  clean_up_probe() {
+    if [ -n "$timer" ]; then
+      kill -KILL "$timer" 2>/dev/null || :
+      wait "$timer" 2>/dev/null || :
+      timer=
+    fi
+    stop_probe
+    [ -z "$probe" ] || wait "$probe" 2>/dev/null || :
+    probe=
+  }
+  trap 'clean_up_probe 2>/dev/null; rm -r "$scratch"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  mkfifo "$scratch/out" "$scratch/err" "$scratch/deadline" || return 1
+
+  # Both streams must reach EOF and the interpreter must exit. Drain past
+  # the captured bytes so a noisy shim cannot fill a pipe or a temporary file.
+  {
+    set -m
+    (
+      set +m
+      { head -c 4096 > "$scratch/answer"; cat >/dev/null; } < "$scratch/out" &
+      local output=$!
+      { head -c 4096 > "$scratch/errors"; cat >/dev/null; } < "$scratch/err" &
+      local errors=$!
+      "$python" -B -c '
 import sys
 print("supported" if sys.version_info >= (3, 9) else "unsupported",
       ".".join(map(str, sys.version_info[:3])))
-' </dev/null 2>&1) || status=$?
-  if [ "$status" = 124 ]; then
-    printf 'python3 at %s did not answer within %s seconds (Python 3.9 or newer is required)\n' "$python" "$limit" >&2
+' </dev/null > "$scratch/out" 2> "$scratch/err" &
+      local child=$!
+      printf '%s\n' "$child" > "$scratch/python-pid"
+      wait "$child" || status=$?
+      wait "$output" "$errors"
+      exit "$status"
+    ) &
+    probe=$!
+    (
+      # Opening both ends keeps the FIFO open until Bash's read deadline.
+      IFS= read -r -t "$limit" unused <> "$scratch/deadline" || :
+      : > "$scratch/expired" || :
+      stop_probe
+    ) &
+    timer=$!
+    wait "$probe" || status=$?
+    clean_up_probe
+    set +m
+  } 2>/dev/null
+
+  local expired=
+  [ ! -f "$scratch/expired" ] || expired=1
+  if [ -f "$scratch/answer" ]; then
+    result=$(<"$scratch/answer")
+  fi
+  if [ "$status" != 0 ] && [ -s "$scratch/errors" ]; then
+    result=$(<"$scratch/errors")
+  fi
+  if [ -n "$expired" ]; then
+    python_check_error "python3 at $python did not answer within $limit seconds"
     return 1
   fi
+  case $status in 129|130|143) return "$status" ;; esac
   if [ "$status" = 0 ]; then
     version=${result#* }
     if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       case $result in
         "supported $version") return 0 ;;
         "unsupported $version")
-          printf 'python3 at %s is Python %s (Python 3.9 or newer is required)\n' "$python" "$version" >&2
+          python_check_error "python3 at $python is Python $version"
           return 1
           ;;
       esac
     fi
   fi
-  printf 'python3 at %s could not report its version (Python 3.9 or newer is required)\n' "$python" >&2
+  python_check_error "python3 at $python could not report its version"
   while IFS= read -r line; do
-    [ -z "$line" ] || printf '%s\n' "$line" >&2
+    [ -z "$line" ] || printf '%s\n' "${line:0:240}" >&2
     count=$((count + 1))
     [ "$count" -lt 3 ] || break
   done <<< "$result"
   return 1
-}
+)
 
 fleet_bootstrap() {
   set -u
@@ -136,9 +155,8 @@ fleet_bootstrap() {
     esac
   done
 
-  local python_error
   if [ "$verify" = 0 ]; then
-    python_error=$(fleet_python_check 2>&1) || { fb_fail "$python_error"; return 1; }
+    fleet_python_check "FAIL " || return $?
   fi
 
   # ---- the kit: this checkout, or a clone when piped from curl

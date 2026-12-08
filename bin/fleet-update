@@ -45,8 +45,9 @@ update_main() {
   while [ -L "$self" ]; do l=$(readlink "$self"); case $l in /*) self=$l ;; *) self=$(dirname "$self")/$l ;; esac; done
   ROOT=$(cd "$(dirname "$self")/.." && pwd -P)
   . "$ROOT/bootstrap.sh"
-  local python_error
-  python_error=$(fleet_python_check 2>&1) || refuse "$python_error"
+  local python_prefix="fleet update: "
+  [ "$dry" = 0 ] || python_prefix="fleet update: real update would refuse: "
+  fleet_python_check "$python_prefix" "; nothing changed" || return $?
   STAGE=
   T=${FLEET_UPDATE_TIMEOUT:-20}
   REPO=${FLEET_UPDATE_REPO:-sblattj/tmux-agent-fleet-kit}

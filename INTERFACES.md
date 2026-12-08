@@ -2,7 +2,7 @@
 
 Portability: every script is `#!/usr/bin/env bash` and must run on bash 3.2 (macOS /bin/bash) and bash 5 (Linux).
 No associative arrays, no `mapfile`, no `${x,,}`, no GNU-only flags (`sed -i` without suffix, `date -d`, `grep -P`).
-Python 3.9+ stdlib only. Runtime deps: bash, tmux >= 3.0, jq, `python3` on PATH, and the CLI being launched. Installers, update and doctor use Perl to limit Python version checks to 15 seconds.
+Python 3.9+ stdlib only. Runtime deps: bash, tmux >= 3.0, jq, `python3` on PATH, and the CLI being launched. Installers, update and doctor limit Python version checks to 15 seconds.
 Codex ACP and Codex browser preflight require a Python 3.11+ interpreter for TOML configuration.
 Installers, the updater and `fleet doctor` probe the first `python3` on PATH before loading Python modules or making changes. A missing, broken or too-old interpreter exits 1 on stderr. An older interpreter is reported with its version and path. An older updater can still move the kit before the destination rules refresh checks Python. Fix PATH and rerun `fleet rules refresh`, or run `fleet update` if a migration is pending.
 No personal data anywhere: no person names, emails, home-directory paths, account names, employer names.

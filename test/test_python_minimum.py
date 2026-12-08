@@ -53,7 +53,7 @@ class PythonMinimum(unittest.TestCase):
 
             # Prevent fallback to a system Python, real CLIs, network or tmux.
             path = scratch / "path"
-            for tool in ("bash", "date", "dirname", "perl", "readlink", "sed"):
+            for tool in ("bash", "cat", "date", "dirname", "head", "mkfifo", "mktemp", "readlink", "rm", "sed"):
                 (path / tool).symlink_to(shutil.which(tool))
             python = path / "python3"
             env = {
@@ -90,7 +90,8 @@ class PythonMinimum(unittest.TestCase):
                 elif kind != "missing":
                     body = {
                         "broken": (
-                            "printf '%s\\n' 'developer tools are missing' second third fourth >&2; exit 1"
+                            "printf '%s\\n' 'developer tools are missing' "
+                            f"'second{'x' * 3000}width marker' third fourth >&2; exit 1"
                         ),
                         "invalid output": "echo unexpected",
                         "old": self.version_stub((3, 8, 20)),
@@ -113,6 +114,9 @@ class PythonMinimum(unittest.TestCase):
                             self.assertIn("developer tools are missing", result.stderr)
                             self.assertIn("third", result.stderr)
                             self.assertNotIn("fourth", result.stderr)
+                            self.assertIn("second" + "x" * 234, result.stderr)
+                            self.assertNotIn("x" * 235, result.stderr)
+                            self.assertNotIn("width marker", result.stderr)
                         if args and args[0] == "update":
                             self.assertIn("nothing changed", result.stderr)
                         else:
@@ -150,7 +154,40 @@ class PythonMinimum(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result)
                     self.assertEqual(result.stderr, "")
 
-    def test_deadline_cleans_up_the_probe_group(self):
+    def test_environment_does_not_interfere_with_the_version_probe(self):
+        with tempfile.TemporaryDirectory(prefix="fleet-test-python-environment-") as directory:
+            path = Path(directory)
+            for tool in ("cat", "head", "mkfifo", "mktemp", "rm", "sleep"):
+                (path / tool).symlink_to(shutil.which(tool))
+            (path / "python3").symlink_to(sys.executable)
+            perl = path / "perl"
+            env = dict(os.environ, PATH=directory, LC_ALL="C")
+            command = ["/bin/bash", "-c", '. "$1"; fleet_python_check', "_", ROOT / "bootstrap.sh"]
+            for kind, probe in (
+                ("missing", None),
+                ("fails", "exit 1"),
+                ("noisy", "echo 'Perl startup noise' >&2; exec /usr/bin/perl \"$@\""),
+                ("hangs", "sleep 3; exit 1"),
+            ):
+                with self.subTest(perl=kind):
+                    if probe:
+                        perl.write_text("#!/bin/sh\n" + probe + "\n")
+                        perl.chmod(0o755)
+                    result = subprocess.run(command, env=env, capture_output=True,
+                                            text=True, timeout=45, start_new_session=True)
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertEqual(result.stdout + result.stderr, "")
+            for variable in ("LANG", "LC_ALL", "LC_CTYPE"):
+                with self.subTest(locale=variable):
+                    locale_env = {key: value for key, value in os.environ.items()
+                                  if key != "LANG" and not key.startswith("LC_")}
+                    locale_env[variable] = "fleet_TEST.UTF-8"
+                    result = subprocess.run(command, env=locale_env, capture_output=True,
+                                            text=True, timeout=45)
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertNotIn("could not report", result.stderr)
+
+    def test_deadline_and_interrupt_clean_up_the_probe_group(self):
         with tempfile.TemporaryDirectory(prefix="fleet-test-python-deadline-") as directory:
             scratch = Path(directory).resolve()
             home = scratch / "home"
@@ -164,29 +201,48 @@ class PythonMinimum(unittest.TestCase):
             pids = scratch / "pids"
             env = dict(os.environ, PATH=str(scratch) + os.pathsep + os.environ["PATH"],
                        HOME=str(home), FLEET_STATE=str(home / "state"), PROBE_PIDS=str(pids))
-            for command, probe in (
+            for command, probe, interrupt in (
                 (("bin/fleet", "update", "--check"),
-                 'echo "$$" > "$PROBE_PIDS"; exec sleep 120'),
+                 'echo "$$" > "$PROBE_PIDS"; exec sleep 120', False),
                 (("bin/fleet", "doctor", "install"),
-                 "trap '' TERM; sleep 120 2>/dev/null & echo \"$$ $!\" > \"$PROBE_PIDS\"; exit 0"),
+                 "trap '' TERM; sleep 120 2>/dev/null & echo \"$$ $!\" > \"$PROBE_PIDS\"; exit 0", False),
+                (("bin/fleet", "update", "--check"),
+                 'sleep 120 & echo "$$ $!" > "$PROBE_PIDS"; wait', True),
             ):
-                with self.subTest(command=command):
+                with self.subTest(command=command, interrupt=interrupt):
                     python.write_text("#!/bin/sh\n" + probe + "\n")
                     python.chmod(0o755)
                     before = (snapshot(home), snapshot(kit))
                     exe, *args = command
                     try:
-                        result = subprocess.run(
-                            ["/bin/bash", kit / exe, *args], cwd=kit, env=env,
-                            capture_output=True, text=True, timeout=60,
-                        )
-                        self.assertEqual(result.returncode, 1, result)
-                        self.assertIn(f"python3 at {python} did not answer within 15 seconds", result.stderr)
-                        self.assertEqual((snapshot(home), snapshot(kit)), before)
-                        if args[0] == "update":
-                            self.assertIn("nothing changed", result.stderr)
+                        cmd = ["/bin/bash", kit / exe, *args]
+                        if interrupt:
+                            with subprocess.Popen(
+                                cmd, cwd=kit, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True,
+                            ) as process:
+                                try:
+                                    end = time.monotonic() + 60
+                                    while not pids.is_file() and process.poll() is None and time.monotonic() < end:
+                                        time.sleep(0.05)
+                                    self.assertTrue(pids.is_file(), "the shim must have started")
+                                    os.killpg(process.pid, signal.SIGINT)
+                                    stdout, stderr = process.communicate(timeout=10)
+                                    self.assertIn(process.returncode, (130, -signal.SIGINT))
+                                    self.assertEqual(stdout + stderr, "")
+                                finally:
+                                    if process.poll() is None:
+                                        process.kill()
                         else:
-                            self.assertTrue(result.stderr.startswith("FAIL "), result)
+                            result = subprocess.run(cmd, cwd=kit, env=env, capture_output=True,
+                                                    text=True, timeout=60)
+                            self.assertEqual(result.returncode, 1, result)
+                            self.assertIn(f"python3 at {python} did not answer within 15 seconds", result.stderr)
+                            if args[0] == "update":
+                                self.assertIn("nothing changed", result.stderr)
+                            else:
+                                self.assertTrue(result.stderr.startswith("FAIL "), result)
+                        self.assertEqual((snapshot(home), snapshot(kit)), before)
                         self.assertTrue(pids.is_file(), "the shim must have started")
                         for pid in pids.read_text().split():
                             # A killed orphan can briefly remain as a zombie until reaped.
