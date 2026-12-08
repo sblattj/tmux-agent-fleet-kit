@@ -122,7 +122,7 @@ if not args.dry_run:
         status = child.wait()
         if status == 143:  # stopped: what it says last has to be there before the updater's own line
             time.sleep(0.5)
-            print("last line of the hook", flush=True)
+            print("more than a terminal holds at once\n" * 1000 + "last line of the hook", flush=True)
             print("last error of the hook", file=sys.stderr, flush=True)
         raise SystemExit(status)
     if (settings / "pause").exists():
@@ -686,7 +686,8 @@ try:
         while time.monotonic() < deadline:
             if select.select([master], [], [], 0.05)[0]:
                 try:
-                    chunk = os.read(master, 4096)
+                    time.sleep(0.002)  # a slow terminal
+                    chunk = os.read(master, 256)
                 except OSError as error:
                     if error.errno != errno.EIO:
                         raise
@@ -703,7 +704,8 @@ try:
         assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 130, (status, output)
         assert output.count(b"migration interrupted (exit 130)") == 1, output
         order = [output.find(text) for text in (b"last line of the hook", b"last error of the hook", b"migration interrupted")]
-        assert -1 not in order and order == sorted(order), output
+        assert -1 not in order and order == sorted(order), output[-2000:]
+        assert output.count(b"more than a terminal holds at once") == 1000, "lines are missing"
         assert not done.exists(), "migration completed after Ctrl-C"
     else:
         if mode == "pane-close":
