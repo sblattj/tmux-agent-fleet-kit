@@ -1,6 +1,6 @@
 """Browser requirements through bin/fleet with synthetic homes and inert CLI/MCP stand-ins."""
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from loopback_httpd import ThreadingServer
 from own_tmux import kill_own_tmux
 
 FLEET = HERE.parent / "bin/fleet"
@@ -79,7 +80,7 @@ def gateway(tool_names, *, sse=False, fault=None):
             self.send_response(200 if self.headers.get("Mcp-Session-Id") == "fixture-session" else 400)
             self.end_headers()
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with ThreadingServer(("127.0.0.1", 0), Handler) as server:
         runner = threading.Thread(target=server.serve_forever, daemon=True)
         runner.start()
         try:
