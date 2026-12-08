@@ -54,6 +54,10 @@ CHUNK = 32768                 # raw bytes per chunk: sealed, a chunk body is abo
 PUSH_PER_ROUND = 64           # chunks pushed per pump round (about 2 MiB)
 MAX_PARTIALS = 8              # transfers in flight per peer on the receiving side
 MAX_FILES = 10000
+LIVE_INTAKE = "LIVE-INTAKE"
+LIVE_TRANSCRIPT = "live-transcript.jsonl"
+LIVE_MAX_BYTES = 16 * 1024 * 1024
+LIVE_MAX_DROPS = 16
 XFER = re.compile(r"^[0-9a-f]{32}$")
 SHA = re.compile(r"^[0-9a-f]{64}$")
 NAME_PART = re.compile(r"^[^\x00-\x1f\x7f/\\]{1,255}$")
@@ -224,7 +228,7 @@ def collect(paths):
     return out
 
 
-def send_file(frm, to, paths):
+def send_file(frm, to, paths, *, xfer=None):
     """Queue one transfer of `paths` from local lane `frm` to LANE@FLEET, or to a bare FLEET's door (ROUTE, #340).
     Returns the transfer meta dict."""
     core = _core()
@@ -241,13 +245,16 @@ def send_file(frm, to, paths):
     want = sum(os.path.getsize(full) for _, full in files)
     if want > max_bytes():
         raise ValueError("transfer of %d bytes is over this fleet's cap of %d bytes" % (want, max_bytes()))
-    xfer = secrets.token_hex(16)
-    tmp = sending_dir(".new-%s" % xfer)
+    if xfer is not None and (lane != LIVE_INTAKE or not XFER.fullmatch(xfer)):
+        raise ValueError("reserved transfer id is only for live intake")
+    xfer = xfer or secrets.token_hex(16)
+    tmp = sending_dir(".new-%s-%s" % (xfer, secrets.token_hex(8)))
     os.makedirs(tmp, mode=0o700)
     try:
         # Copy into the spool a block at a time, hashing as we go: memory stays flat whatever the size.
         entries, whole, size = [], hashlib.sha256(), 0
-        with open(os.path.join(tmp, "payload"), "wb") as out:
+        fd = os.open(os.path.join(tmp, "payload"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
             for name, full in files:
                 h, n = hashlib.sha256(), 0
                 with open(full, "rb") as f:
@@ -342,7 +349,8 @@ def _finish_sender(meta, status, detail):
     text = "RELAY-FILE-ACK %s %s %s@%s: %s" % (meta["xfer"], status, meta["to_lane"], meta["to"], meta["detail"])
     rec = {"id": "relay-file-ack-%s-%s" % (meta["xfer"], status), "at": mesh.now(), "from": "RELAY",
            "to": meta["from_lane"], "text": text}
-    mesh._append_line(mesh._inbox_path(meta["from_lane"]), json.dumps(rec))  # record only, like RELAY-ACK
+    if meta["to_lane"] != LIVE_INTAKE:
+        mesh._append_line(mesh._inbox_path(meta["from_lane"]), json.dumps(rec))  # record only, like RELAY-ACK
     mesh.log("relay: file transfer %s %s: %s" % (meta["xfer"], status, meta["detail"]))
     return True
 
@@ -586,6 +594,21 @@ def _read_chunk(fleet, x, i):
     return data
 
 
+def live_drop_root(cfg, fleet):
+    return os.path.join(drop_dir(cfg), ".live-intake", fleet)
+
+
+def live_drops(cfg, fleet):
+    root = live_drop_root(cfg, fleet)
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return
+    for name in names:
+        if XFER.fullmatch(name) and os.path.isdir(os.path.join(root, name)):
+            yield os.path.join(root, name)
+
+
 def _complete(cfg, fleet, x):
     """Assemble, verify and drop a transfer whose manifest and chunks are all here. Caller holds the lock."""
     rec = _read_json(incoming_dir(fleet, x, "meta.json"))
@@ -599,9 +622,14 @@ def _complete(cfg, fleet, x):
             _write_json(incoming_dir(fleet, x, "meta.json"), rec)
         return None
     root = drop_dir(cfg)
-    stage = os.path.join(root, ".staging", x)
-    final = os.path.join(root, fleet, x)
+    stage = os.path.join(root, ".staging", fleet, x)
+    private = rec["to_lane"] == LIVE_INTAKE
+    target_dir = live_drop_root(cfg, fleet) if private else os.path.join(root, fleet)
+    final = os.path.join(target_dir, x)
     shutil.rmtree(stage, ignore_errors=True)
+    if private and not os.path.isdir(final) and sum(1 for _ in live_drops(cfg, fleet)) >= LIVE_MAX_DROPS:
+        return _refuse(cfg, fleet, x, "live transcript backlog is full")
+    os.makedirs(stage, mode=0o700)
     # Stream the chunks into the staged files, one chunk in memory at a time, hashing each file and the whole.
     # The staging dir is outside <drop>/<fleet>/, so a mismatch found here never shows a lane anything.
     whole, size, bad = hashlib.sha256(), 0, None
@@ -611,7 +639,8 @@ def _complete(cfg, fleet, x):
         path = os.path.join(stage, *f["name"].split("/"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         h, need = hashlib.sha256(), f["size"]
-        with open(path, "wb") as out:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as out:
             while need:
                 if not buf:
                     buf = next(chunks, b"")
@@ -638,19 +667,26 @@ def _complete(cfg, fleet, x):
     files = m["files"]
     info = {"xfer": x, "from": fleet, "from_lane": rec["from_lane"], "to_lane": rec["to_lane"],
             "files": m["files"], "size": m["size"], "sha256": m["sha256"], "at": mesh.now()}
-    _write_json(os.path.join(stage, ".relay-manifest.json"), info)
-    os.makedirs(os.path.dirname(final), exist_ok=True)
+    manifest_path = os.path.join(stage, ".relay-manifest.json")
+    if private:
+        _write_bytes(manifest_path, json.dumps(info, sort_keys=True).encode("utf-8"))
+    else:
+        _write_json(manifest_path, info)
+    if private:
+        os.makedirs(os.path.dirname(target_dir), mode=0o700, exist_ok=True)
+    os.makedirs(target_dir, mode=0o700, exist_ok=True)
     if os.path.exists(final):  # a crash after the rename: the drop is whole, only the bookkeeping is missing
         shutil.rmtree(stage, ignore_errors=True)
     else:
         os.rename(stage, final)
-    mesh._append_line(os.path.join(root, "index.jsonl"), json.dumps(dict(info, path=final)))
+    if not private:
+        mesh._append_line(os.path.join(root, "index.jsonl"), json.dumps(dict(info, path=final)))
     shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
     detail = "%d files, %d bytes, sha256 %s" % (len(files), m["size"], m["sha256"][:16])
     _record_done(fleet, x, "delivered", detail)
     note = "RELAY-FILE %s from %s@%s: %s in %s" % (x, rec["from_lane"], fleet, detail, final)
     try:
-        res = mesh.deliver("%s@%s" % (rec["from_lane"], fleet), rec["to_lane"], note)
+        res = "stored for live intake" if private else mesh.deliver("%s@%s" % (rec["from_lane"], fleet), rec["to_lane"], note)
     except Exception as e:  # the files are dropped either way; the notice is a convenience
         res = "notice failed: %s" % e
     _ack_file(cfg, fleet, x, "delivered", detail)
@@ -672,6 +708,11 @@ def _on_manifest(cfg, fleet, inner):
         check_manifest(inner.get("manifest"))
     except ValueError as e:
         return _refuse(cfg, fleet, x, "refused by fleet %s: %s" % (cfg["self"]["name"], e))
+    if lane == LIVE_INTAKE:
+        files = inner["manifest"]["files"]
+        if (len(files) != 1 or files[0]["name"] != LIVE_TRANSCRIPT
+                or files[0]["size"] > LIVE_MAX_BYTES):
+            return _refuse(cfg, fleet, x, "invalid live transcript name, count or size")
     if not peer.get("files", True):
         return _refuse(cfg, fleet, x, "fleet %s does not take files from fleet %s (relay.json peers.%s.files)" % (
             cfg["self"]["name"], fleet, fleet))
@@ -774,6 +815,13 @@ def _receiver_tick(cfg):
     core = _core()
     now = time.time()
     for fleet in cfg["peers"]:
+        with core._Lock("files-in-%s" % fleet):
+            for path in live_drops(cfg, fleet):
+                try:
+                    if now - os.stat(path).st_mtime > 14 * 86400:
+                        shutil.rmtree(path)
+                except FileNotFoundError:
+                    pass
         for x in _partials(fleet):
             with core._Lock("files-in-%s" % fleet):
                 path = incoming_dir(fleet, x, "meta.json")

@@ -815,6 +815,9 @@ cmd_launch() {
   local name=$1 mode=$2 arg=${3:-}
   [ "$reuse_settings" = 0 ] || [ "$mode" = desk ] || die "--reuse-settings is for desk replacements"
   printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]+$' || die "name must match [A-Za-z0-9._-]+: $name"
+  case "$name" in
+    [Ll][Ii][Vv][Ee]-[Ii][Nn][Tt][Aa][Kk][Ee]) die "lane name $name is reserved for live transcript intake" ;;
+  esac
   # Browser follows normal CLI selection. Monitor picks Claude for a fresh implicit launch.
   local clirole=${role:-worker} need1 clisrc=flag browser_needed=0 monitor_needed=0
   [ "$mode" != desk ] || clirole=${role:-decide}

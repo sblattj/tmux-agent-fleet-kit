@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import time
 import uuid
@@ -19,9 +20,11 @@ import fleet_relay_file as relay_file
 
 SENDER = "live-intake"
 TARGET = "INBOX"
-RELAY_TARGET = "LIVE-INTAKE"
-RELAY_FILE = "live-transcript.jsonl"
+RELAY_TARGET = relay_file.LIVE_INTAKE
+RELAY_FILE = relay_file.LIVE_TRANSCRIPT
 FOLLOW = "fleet watch live-nudge follow"
+STALE_SECONDS = 900  # whosaid live.STALE_SECONDS
+STATE_MAX_BYTES = 1 << 20
 UTC = dt.timezone.utc
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z\Z")
 
@@ -56,20 +59,38 @@ def encode(rows):
 def decode(lines):
     try:
         rows = [json.loads(line) for line in lines]
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ValueError("invalid transcript JSONL") from None
     if not rows or any(not isinstance(record, dict) for record in rows):
         raise ValueError("invalid transcript snapshot")
     return rows
 
 
+def limited_read(path):
+    if path.stat().st_size > relay_file.LIVE_MAX_BYTES:
+        raise ValueError("transcript exceeds the 16 MiB limit")
+    with path.open("rb") as stream:
+        data = stream.read(relay_file.LIVE_MAX_BYTES + 1)
+    if len(data) > relay_file.LIVE_MAX_BYTES:
+        raise ValueError("transcript exceeds the 16 MiB limit")
+    return data
+
+
+def decode_bytes(data):
+    return decode(data.decode("utf-8").removesuffix("\n").split("\n"))
+
+
 def read_snapshot(path):
-    with path.open(encoding="utf-8") as stream:
-        return decode(stream)
+    return decode_bytes(limited_read(path))
+
+
+def timestamp(record):
+    return dt.datetime.fromisoformat(record["time"][:-1] + "+00:00").timestamp()
 
 
 def validate(rows):
     call_id = str(as_uuid(rows[0].get("call_id")))
+    ended = False
     for seq, r in enumerate(rows):
         event = r.get("event")
         base = {"version", "call_id", "seq", "event", "time"}
@@ -85,23 +106,34 @@ def validate(rows):
             raise ValueError("invalid transcript timestamp at row %d" % seq) from None
         if seq == 0 and event == "start" and r.keys() == base:
             continue
-        if seq and event == "end" and seq == len(rows) - 1 and r.keys() == base:
+        if seq and not ended and event == "end" and (r.keys() == base or
+                (r.keys() == base | {"reason"} and r["reason"] == "lost")):
+            ended = True
             continue
-        if (seq and event == "line" and r.keys() == base | {"speaker", "text"}
-                and all(isinstance(r[k], str) and r[k].strip() for k in ("speaker", "text"))):
+        if ended and event == "resume" and r.keys() == base:
+            ended = False
             continue
+        if seq and not ended and event in ("line", "revision"):
+            keys = base | {"speaker", "text"}
+            if event == "revision":
+                keys.add("revises")
+                ref = r.get("revises")
+                if type(ref) is not int or not 0 < ref < seq or rows[ref]["event"] != "line":
+                    raise ValueError("revision must reference an earlier line")
+            if r.keys() == keys and all(isinstance(r[k], str) and r[k].strip() for k in ("speaker", "text")):
+                continue
         raise ValueError("invalid transcript event at row %d" % seq)
     return call_id
 
 
-def whosaid_rows(raw, namespace, path, previous):
+def whosaid_rows(raw, namespace, path, previous, mtime):
     meta = raw[0].get("meta")
     if not isinstance(meta, dict) or type(meta.get("ended")) is not bool:
         raise ValueError("missing whosaid lifecycle metadata")
     started = meta.get("started")
     start_time = stamp(started)
     call_id = str(uuid.uuid5(namespace, path.name + ":" + start_time))
-    prior = previous(call_id)
+    prior, prior_mtime = previous(call_id)
     entries = raw[1:]
     if all("n" not in entry for entry in entries):
         # Older snapshots are in file order. Current whosaid sorts by time for
@@ -109,36 +141,55 @@ def whosaid_rows(raw, namespace, path, previous):
         entries = [dict(entry, n=i) for i, entry in enumerate(entries)]
     if any(type(entry.get("n")) is not int for entry in entries):
         raise ValueError("invalid whosaid source sequence")
-    rows = [row(call_id, 0, "start", started)]
+    base = [r for r in prior if r["event"] == "line"]
+    revisions = {r["revises"]: r for r in prior if r["event"] == "revision"}
+    rows = list(prior) or [row(call_id, 0, "start", started)]
+    changes = []
     for i, entry in enumerate(sorted(entries, key=lambda entry: entry["n"])):
         offset, body = entry.get("t"), entry.get("text")
         if (entry["n"] != i or type(offset) not in (float, int)
                 or not isinstance(body, str) or not body.strip()):
             raise ValueError("invalid whosaid turn at source sequence %d" % i)
         speaker = "me" if entry.get("who") == "me" else (entry.get("name") or entry.get("who") or "unknown")
-        try:
-            at = started + offset
-        except OverflowError:
-            raise ValueError("invalid whosaid turn time at source sequence %d" % i) from None
-        item = row(call_id, i + 1, "line", at, speaker=speaker, text=body)
-        if i + 1 < len(prior) and prior[i + 1]["event"] == "line":
-            # whosaid can backfill voice names. Preserve the published label,
-            # while the store still checks the source sequence, time and text.
-            item["speaker"] = prior[i + 1]["speaker"]
-        rows.append(item)
-    if meta["ended"]:
-        ended = row(call_id, len(rows), "end", meta.get("updated"))
-        if prior and prior[-1]["event"] == "end" and prior[-1]["seq"] == ended["seq"]:
-            ended = prior[-1]
-        rows.append(ended)
+        at = started + offset
+        if i >= len(base):
+            changes.append(("line", at, {"speaker": speaker, "text": body}))
+        else:
+            original = base[i]
+            current = revisions.get(original["seq"], original)
+            # Name backfills alone do not change a published speaker label.
+            if (current["text"], current["time"]) != (body, stamp(at)):
+                changes.append(("revision", at, {"speaker": current["speaker"], "text": body,
+                                                 "revises": original["seq"]}))
+    if mtime < prior_mtime:
+        return rows
+    ended = rows[-1]["event"] == "end"
+    recovered = (ended and rows[-1].get("reason") == "lost" and not meta["ended"]
+                 and mtime > prior_mtime and len(entries) >= len(base))
+    explicit_end = meta["ended"] and len(entries) >= len(base)
+    stale = meta.get("stale") is True
+    finalized = explicit_end and not stale and rows[-1].get("reason") == "lost"
+    if ended and (changes or recovered or finalized):
+        rows.append(row(call_id, len(rows), "resume", mtime))
+    for event, at, fields in changes:
+        rows.append(row(call_id, len(rows), event, at, **fields))
+    if explicit_end and rows[-1]["event"] != "end":
+        reason = {"reason": "lost"} if stale else {}
+        rows.append(row(call_id, len(rows), "end", meta.get("updated"), **reason))
+
     return rows
 
 
+class ForwardStopped(ValueError):
+    pass
+
+
 class Intake:
-    def __init__(self, target_live, renudge=600):
+    def __init__(self, target_live, renudge=600, retention_days=14):
         self.root = Path(mesh.state_dir()) / "live-intake"
         self.target_live = target_live
         self.renudge = renudge
+        self.retention = retention_days * 86400
 
     @contextmanager
     def locked(self):
@@ -149,7 +200,11 @@ class Intake:
 
     def _json(self, path, default):
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            with path.open("rb") as stream:
+                data = stream.read(STATE_MAX_BYTES + 1)
+            if len(data) > STATE_MAX_BYTES:
+                raise ValueError("intake state exceeds its size limit")
+            return json.loads(data)
         except FileNotFoundError:
             return default
 
@@ -177,7 +232,10 @@ class Intake:
         return self.root / "heartbeats" / call_id
 
     def _meta(self, call_id):
-        return self._json(self._meta_path(call_id), {})
+        value = self._json(self._meta_path(call_id), {})
+        if not isinstance(value, dict) or (value and not {"origin", "destination"} <= value.keys()):
+            raise ValueError("invalid call metadata")
+        return value
 
     def _save(self, call_id, meta):
         self._write(self._meta_path(call_id), json.dumps(meta) + "\n")
@@ -205,23 +263,41 @@ class Intake:
             raise ValueError("call identity or route conflicts with stored stream")
         previous = self._rows(call_id)
         prefix = min(len(rows), len(previous))
-        if previous[:prefix] != rows[:prefix] or (previous and previous[-1]["event"] == "end"
-                                                   and len(rows) > len(previous)):
+        if previous[:prefix] != rows[:prefix]:
             raise ValueError("transcript conflicts with stored stream")
         if not meta:
             self._save(call_id, identity)
         if len(rows) > len(previous):
-            self._write(self._call_path(call_id), encode(rows))
+            content = encode(rows)
+            if len(content) > relay_file.LIVE_MAX_BYTES:
+                raise ValueError("canonical transcript exceeds the 16 MiB limit")
+            self._write(self._call_path(call_id), content)
         return call_id
 
-    def _local(self, path, destination=None):
+    def _local(self, path, destination=None, retain_route=False):
         if destination is not None:
             if not relay.FLEET_NAME.fullmatch(destination):
                 raise ValueError("invalid destination fleet")
             if destination not in relay.load_config()["peers"]:
                 raise ValueError("unknown destination fleet")
-        rows = whosaid_rows(read_snapshot(path), self._namespace(), path, self._rows)
-        return self._store(rows, "whosaid", destination)
+        mtime = path.stat().st_mtime
+        raw = read_snapshot(path)
+        namespace = self._namespace()
+
+        def previous(call_id):
+            return self._rows(call_id), self._meta(call_id).get("source_mtime", 0)
+
+        rows = whosaid_rows(raw, namespace, path, previous, mtime)
+        call_id = rows[0]["call_id"]
+        meta = self._meta(call_id)
+        if retain_route and meta:
+            destination = meta["destination"]
+        call_id = self._store(rows, "whosaid", destination)
+        if mtime > meta.get("source_mtime", 0):
+            meta = self._meta(call_id)
+            meta["source_mtime"] = mtime
+            self._save(call_id, meta)
+        return call_id
 
     def ingest(self, path, destination=None):
         with self.locked():
@@ -229,45 +305,94 @@ class Intake:
             self._dispatch(call_id)
             return call_id
 
-    def _forward(self, call_id, meta):
+    def _forward(self, call_id, meta, rows, now):
+        if meta.get("forward_failed"):
+            return
         xfer = meta.get("transfer")
         if xfer:
             state = (relay_file.transfer_state(xfer) or {}).get("state")
-            if state == "sending":
+            if state in ("sending", "sent"):
                 return
             if state == "delivered":
-                meta["delivered_seq"] = meta["transfer_seq"]
-            meta.pop("transfer")
-            meta.pop("transfer_seq")
-            self._save(call_id, meta)
-        rows = self._rows(call_id)
-        if not rows or rows[-1]["seq"] <= meta.get("delivered_seq", -1):
+                meta["delivered_seq"] = meta.pop("transfer_seq")
+                meta.pop("transfer")
+                meta.pop("transfer_at", None)
+                meta.pop("queue_attempts", None)
+                self._save(call_id, meta)
+                xfer = None
+            elif state == "failed" or now - meta.get("transfer_at", now) >= relay_file.expire_s():
+                return self._forward_failed(call_id, meta)
+        if rows[-1]["seq"] <= meta.get("delivered_seq", -1):
             return
-        with tempfile.TemporaryDirectory(dir=str(self.root)) as stage:
-            path = Path(stage) / RELAY_FILE
-            self._write(path, encode(rows))
-            transfer = relay_file.send_file(SENDER, RELAY_TARGET + "@" + meta["destination"], [str(path)])
-        meta.update(transfer=transfer["xfer"], transfer_seq=rows[-1]["seq"])
-        self._save(call_id, meta)
+        if not xfer:
+            # Persist the selected prefix and transfer id before publishing the spool.
+            # A crash on either side of the spool rename recovers that same transfer.
+            xfer = uuid.uuid4().hex
+            meta.update(transfer=xfer, transfer_seq=rows[-1]["seq"], transfer_at=now)
+            self._save(call_id, meta)
+        attempts = meta.get("queue_attempts", 0)
+        if now < meta.get("queue_after", 0):
+            return
+        if attempts >= 3:
+            return self._forward_failed(call_id, meta)
+        try:
+            with tempfile.TemporaryDirectory(dir=self.root) as stage:
+                path = Path(stage) / RELAY_FILE
+                self._write(path, encode(rows[:meta["transfer_seq"] + 1]))
+                relay_file.send_file(SENDER, RELAY_TARGET + "@" + meta["destination"], [str(path)], xfer=xfer)
+        except (ValueError, OSError):
+            meta.update(queue_attempts=attempts + 1, queue_after=now + 30 * 2 ** attempts)
+            self._save(call_id, meta)
 
-    def _dispatch(self, call_id):
+    def _forward_failed(self, call_id, meta):
+        meta["forward_failed"] = True
+        self._save(call_id, meta)
+        raise ForwardStopped("forwarding stopped after a refused or expired transfer, or repeated queue failures")
+
+    def _dispatch(self, call_id, enabled=True):
+        as_uuid(call_id)
         meta = self._meta(call_id)
+        rows = self._rows(call_id)
+        if not rows:
+            return  # Crash after saving the route and before storing its first snapshot.
+        now = time.time()
+        end = rows[-1]["event"] == "end"
+        if end and now - min(timestamp(rows[-1]), self._call_path(call_id).stat().st_mtime) > self.retention:
+            self._call_path(call_id).unlink(missing_ok=True)
+            self._heartbeat(call_id).unlink(missing_ok=True)
+            self._meta_path(call_id).unlink(missing_ok=True)
+            return
+        if not enabled:
+            return
+        latest = max(timestamp(r) for r in rows)
+        activity = meta.get("source_mtime", latest)
+        if not end and meta["origin"] == "whosaid" and now - activity >= STALE_SECONDS:
+            rows.append(row(call_id, len(rows), "end", activity + STALE_SECONDS, reason="lost"))
+            self._store(rows, meta["origin"], meta["destination"])
+            end = True
         if meta["destination"]:
-            self._forward(call_id, meta)
+            self._forward(call_id, meta, rows, now)
+            return
+        if end or now - activity >= STALE_SECONDS or not self.target_live(TARGET):
+            return
+        # Require recent canonical data as well as a recently copied source file.
+        if now - latest >= STALE_SECONDS:
             return
         cli = mesh.load_roster().get(TARGET, {}).get("cli")
         command = "%s %s" % (FOLLOW, call_id)
-        if meta.get("announced"):
+        resumed = next((r["seq"] for r in reversed(rows) if r["event"] == "resume"), 0)
+        noticed = meta.get("announced_seq", 0)
+        if meta.get("announced") and resumed <= noticed:
             if cli == "claude":
                 self._rearm(call_id, meta, command)
             return
-        if not self.target_live(TARGET) or not self._call_path(call_id).is_file():
-            return
         how = "Run this in Monitor" if cli == "claude" else "Run this poller"
-        notice = "LIVE-CALL start %s. %s: %s" % (call_id, how, command)
-        # Recover if the process exited after mesh recorded the notice but before
-        # this metadata was saved. Match the identity even if the CLI changed.
         prefix = "LIVE-CALL start %s." % call_id
+        if resumed and meta.get("announced"):
+            prefix = "LIVE-CALL resume %s at %d." % (call_id, resumed)
+            command += " --after SEQ (use your last applied sequence, or omit --after to replay)"
+        notice = "%s %s: %s" % (prefix, how, command)
+        # A recorded notice may survive a crash before the wake or metadata write.
         for message in mesh._parse_lines(mesh._inbox_path(TARGET)):
             if (isinstance(message, dict) and message.get("from") == SENDER
                     and str(message.get("text", "")).startswith(prefix)):
@@ -280,7 +405,7 @@ class Intake:
             result = mesh.deliver(SENDER, TARGET, notice, record_only=True)
             if result.startswith("queued") or "FAILED" in result or "not reopened" in result:
                 return
-        meta["announced"] = time.time()
+        meta.update(announced=now, announced_seq=resumed)
         self._save(call_id, meta)
 
     def _rearm(self, call_id, meta, command):
@@ -310,68 +435,115 @@ class Intake:
         manifest = self._json(path.parent / ".relay-manifest.json", {})
         if (manifest.get("from") != fleet or manifest.get("to_lane") != RELAY_TARGET
                 or manifest.get("xfer") != path.parent.name):
-            return
-        entry = next((e for e in manifest.get("files", []) if e.get("name") == RELAY_FILE), None)
-        if entry is None or path.is_symlink():
-            return
-        data = path.read_bytes()
+            raise ValueError("invalid authenticated transcript manifest")
+        entry, = manifest["files"]
+        if entry.get("name") != RELAY_FILE or path.is_symlink():
+            raise ValueError("invalid transcript drop")
+        data = limited_read(path)
         if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
             raise ValueError("relay transcript does not match manifest")
-        self._store(decode(data.splitlines()), "relay:" + fleet)
+        self._store(decode_bytes(data), "relay:" + fleet)
+
+    def _scan_time(self, path, default, errors):
+        try:
+            value = self._json(path, default)
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                raise ValueError("invalid time")
+            return value
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            errors.append("%s: damaged scan state reset" % path.name)
+            path.unlink(missing_ok=True)
+            return default
+
+    @staticmethod
+    def _file_key(path):
+        try:
+            stat = path.stat()
+            return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+        except OSError:
+            return []
+
+    def _scan_local(self, local_files, start_at, errors):
+        rejected = self.root / "rejected-local"
+        for _, source in local_files(start_at):
+            path = Path(source)
+            marker = rejected / hashlib.sha256(os.fsencode(path)).hexdigest()
+            key = self._file_key(path)
+            try:
+                if marker.exists() and self._json(marker, None) == key:
+                    continue
+                self._local(path, retain_route=True)
+                marker.unlink(missing_ok=True)
+            except Exception as exc:  # A bad snapshot must not short circuit the scan.
+                errors.append("local transcript rejected: %s" % type(exc).__name__)
+                self._write(marker, json.dumps(key))
+
+    def _scan_relay(self, errors):
+        if not os.path.isfile(relay.config_path()):
+            return
+        cfg = relay.load_config()
+        for fleet, peer in cfg["peers"].items():
+            if not peer["files"] or RELAY_TARGET not in peer["allow"]:
+                continue
+            with relay._Lock("files-in-%s" % fleet):
+                for folder in relay_file.live_drops(cfg, fleet):
+                    path = Path(folder)
+                    marker = path / ".intake-processed"
+                    if not marker.exists():
+                        try:
+                            self._relay_drop(path / RELAY_FILE, fleet)
+                        except OSError as exc:
+                            if not isinstance(exc, (FileNotFoundError, PermissionError)):
+                                errors.append("relay %s storage failure: %s" % (path.name, type(exc).__name__))
+                                continue
+                            errors.append("relay %s unreadable: %s" % (path.name, type(exc).__name__))
+                            self._write(marker, "rejected\n")
+                        except Exception as exc:
+                            errors.append("relay %s rejected: %s" % (path.name, type(exc).__name__))
+                            self._write(marker, "rejected\n")
+                        else:
+                            self._write(marker, "stored\n")
+                    # Canonical application and its marker are durable before deletion.
+                    shutil.rmtree(path)
 
     def scan(self, local_files, enabled):
         errors = []
         with self.locked():
+            now = time.time()
             paused = self.root / "paused.json"
-            since = self._json(paused, None)
-            if not enabled:
-                if since is None:
-                    self._write(paused, json.dumps(time.time()) + "\n")
-                return errors
-            if local_files:
-                scan_started = time.time()
-                local_scan = self.root / "local-scan.json"
-                last_scan = self._json(local_scan, scan_started)
-                # Re-read snapshots retained during a stop or pause. Use the
-                # beginning of the previous scan so writes racing it overlap.
-                start_at = min(last_scan, since) if since is not None else last_scan
-                for _, path in local_files(start_at):
-                    try:
-                        self._local(Path(path))
-                    except (ValueError, OSError) as exc:
-                        errors.append("local: %s" % exc)
-                if not errors:
-                    self._write(local_scan, json.dumps(scan_started) + "\n")
-            if os.path.isfile(relay.config_path()):
+            since = self._scan_time(paused, None, errors)
+            if not enabled and since is None:
+                self._write(paused, json.dumps(now) + "\n")
+            if enabled:
+                if local_files:
+                    local_scan = self.root / "local-scan.json"
+                    previous = self._scan_time(local_scan, now, errors)
+                    self._scan_local(local_files, min(previous, since) if since is not None else previous, errors)
+                    self._write(local_scan, json.dumps(now) + "\n")
                 try:
-                    cfg = relay.load_config()
-                    drop = Path(relay_file.drop_dir(cfg))
-                    for fleet, peer in cfg["peers"].items():
-                        if not peer["files"] or RELAY_TARGET not in peer["allow"]:
-                            continue
-                        for path in (drop / fleet).glob("*/" + RELAY_FILE):
-                            xfer = path.parent.name
-                            if not relay_file.XFER.fullmatch(xfer):
-                                continue
-                            seen = self.root / "relayed" / fleet / xfer
-                            if seen.exists():
-                                continue
-                            try:
-                                self._relay_drop(path, fleet)
-                            except ValueError as exc:
-                                errors.append("relay %s: %s" % (xfer, exc))
-                                self._write(seen, "rejected\n")
-                            else:
-                                self._write(seen, "scanned\n")
-                except (ValueError, OSError) as exc:
-                    errors.append("relay: %s" % exc)
+                    self._scan_relay(errors)
+                except Exception as exc:
+                    errors.append("relay scan: %s" % type(exc).__name__)
             for path in (self.root / "meta").glob("*.json"):
+                marker = self.root / "rejected-state" / path.name
+                key = [self._file_key(path), self._file_key(self._call_path(path.stem))]
                 try:
-                    self._dispatch(path.stem)
-                except (ValueError, OSError) as exc:
-                    errors.append("call %s: %s" % (path.stem, exc))
-            if since is not None and not errors:
-                paused.unlink()
+                    if self._json(marker, None) == key:
+                        continue
+                    self._dispatch(path.stem, enabled)
+                    marker.unlink(missing_ok=True)
+                except Exception as exc:
+                    reason = str(exc) if isinstance(exc, ForwardStopped) else type(exc).__name__
+                    errors.append("call %s: %s" % (path.stem, reason))
+                    # Use the pre-scan version so a transient write that did change
+                    # state is retried; unchanged damaged state is reported once.
+                    self._write(marker, json.dumps(key))
+            for directory in ("rejected-local", "rejected-state"):
+                for marker in (self.root / directory).glob("*"):
+                    if now - marker.stat().st_mtime > self.retention:
+                        marker.unlink(missing_ok=True)
+            if enabled and since is not None:
+                paused.unlink(missing_ok=True)
         return errors
 
     def follow(self, call_id, after, once, poll, enabled):

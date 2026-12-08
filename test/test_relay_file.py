@@ -291,7 +291,7 @@ class TestStreaming(FileBase):
         self.assertEqual(st["state"], "failed", st)
         self.assertIn("hash", st["detail"])
         self.assertFalse(os.path.exists(os.path.join(self.drop_root(), "alpha", x)))
-        self.assertFalse(os.path.exists(os.path.join(self.drop_root(), ".staging", x)))
+        self.assertFalse(os.path.exists(os.path.join(self.drop_root(), ".staging", "alpha", x)))
         self.assertEqual([t for t in self.texts(self.b, "cx") if t.startswith("RELAY-FILE ")], [])
 
 

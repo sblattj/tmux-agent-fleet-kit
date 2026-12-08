@@ -308,7 +308,10 @@ def run(once=False, poll=POLL):
             mesh.log("live-nudge: scan failed: %s" % e)
         cfg = _cfg()
         if cfg.get("inbox") is True:
-            scan_intake(cfg.get("inboxLocal") is False)
+            try:
+                scan_intake(cfg.get("inboxLocal") is False)
+            except Exception as exc:
+                mesh.log("live-nudge: intake scan failed: %s" % type(exc).__name__)
         if once:
             return 0
         time.sleep(poll)
@@ -319,23 +322,24 @@ def inbox_enabled():
     try:
         result = subprocess.run([fleet, "inbox", "source-enabled", "live"], capture_output=True,
                                 text=True, timeout=5)
-    except subprocess.TimeoutExpired:
-        raise ValueError("INBOX live switch check timed out") from None
-    if result.returncode == 0:
-        return True
-    if result.returncode == 1:
+    except (OSError, subprocess.SubprocessError):
         return False
-    # Before the INBOX switches ship, this exact response means the verb is absent.
-    if result.returncode == 2 and result.stderr.strip() == "fleet inbox: unknown verb source-enabled (poll|sources|path)":
-        return True
-    raise ValueError("INBOX live switch is unreadable (fleet inbox source-enabled live)")
+    # The source-enabled exit-status contract is 0 for enabled and 1 for off.
+    return result.returncode == 0 and not result.stdout.strip() and not result.stderr.strip()
+
+
+def live_intake():
+    days = _cfg().get("inboxRetentionDays", 14)
+    if type(days) is not int or days < 1:
+        raise ValueError("inboxRetentionDays must be a positive integer")
+    return Intake(target_live, renudge_secs(), days)
 
 
 def scan_intake(relay_only):
     try:
         local_files = None if relay_only else fresh_files
-        errors = Intake(target_live, renudge_secs()).scan(local_files, inbox_enabled())
-    except (ValueError, OSError) as exc:
+        errors = live_intake().scan(local_files, inbox_enabled())
+    except Exception as exc:
         errors = [str(exc)]
     for error in errors:
         print("live-intake: %s" % error, file=sys.stderr, flush=True)
@@ -451,10 +455,10 @@ def main(argv):
             if not inbox_enabled():
                 print("live-intake: INBOX live source is paused", file=sys.stderr)
                 return 1
-            print(Intake(target_live, renudge_secs()).ingest(a.whosaid_path, a.to))
+            print(live_intake().ingest(a.whosaid_path, a.to))
             return 0
         if a.cmd == "follow":
-            Intake(target_live, renudge_secs()).follow(a.call_id, a.after, a.once, a.poll, inbox_enabled)
+            live_intake().follow(a.call_id, a.after, a.once, a.poll, inbox_enabled)
             return 0
     except (ValueError, OSError) as exc:
         print("live-intake: %s" % exc, file=sys.stderr)

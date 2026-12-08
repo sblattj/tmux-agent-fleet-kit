@@ -2012,6 +2012,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
         import fleet_relay  # lazy: it imports this module
         return fleet_relay.send(frm, to, text)
     _check_name(to)
+    if to.upper() == "LIVE-INTAKE":
+        raise ValueError("LIVE-INTAKE is reserved for live transcript files")
     mapped = live_name(to)
     if mapped != to:
         log("deliver %s -> %s mapped to %s (retired desk name)" % (frm, to, mapped))
