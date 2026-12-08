@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The 1.0 migration's journal and settings, in this process. A stop at every single write has to be recoverable."""
 
+import fcntl
 import io
 import json
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 import pty
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -97,6 +99,28 @@ class Case(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         return module
+
+
+class Run(Case):
+    def test_a_command_keeps_a_lock_it_was_given(self):
+        path = self.state / "lock"
+
+        def held_after(given):
+            """Is the lock still held by what the command left running, once this process has let go of it?"""
+            with open(path, "w") as lock, open(path) as other:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                argv = ["sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"]
+                _, pid, _ = core.Ctx(core.Roots(), ROOT, "apply").run(argv, 10, **({"fds": (lock.fileno(),)} if given else {}))
+                lock.close()
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return False
+                except BlockingIOError:
+                    return True
+                finally:
+                    os.kill(int(pid), signal.SIGKILL)
+
+        self.assertEqual((held_after(True), held_after(False)), (True, False))
 
 
 class Stop(Case):

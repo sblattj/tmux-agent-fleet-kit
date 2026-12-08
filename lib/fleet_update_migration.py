@@ -298,12 +298,13 @@ class Ctx:
             raise Refusal(f"{path}: {error}; correct it (fleet roles check) and run the update again")
         return settings
 
-    def run(self, argv, timeout):
-        """Run one command with its own process group. Returns (exit code, stdout, stderr)."""
+    def run(self, argv, timeout, fds=()):
+        """Run one command with its own process group. Returns (exit code, stdout, stderr). It inherits FDS: a lock among
+        them stays held until the command ends, also when this process is killed."""
         # Files, not pipes: a service the command leaves running would hold a pipe open.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             child = subprocess.Popen(list(map(str, argv)), env=self.env, stdin=subprocess.DEVNULL,
-                                     stdout=out, stderr=err, start_new_session=True)
+                                     stdout=out, stderr=err, start_new_session=True, pass_fds=fds)
             try:
                 code = child.wait(timeout)
             except BaseException as exc:
