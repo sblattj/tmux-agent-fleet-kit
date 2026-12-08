@@ -130,5 +130,47 @@ for verb in park stop; do
 done
 tm set -g remain-on-exit off
 
+# ---- (4) a command that starts another one while park is ending it: the new one is ended too, or park says it still runs
+cat > "$T/late.py" <<'PY'
+# on TERM: start a stubborn command and wait for it, as a script's cleanup step does
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+def term(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # inherited, so the new command ignores TERM from its first moment
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)", sys.argv[3]], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(sys.argv[3] + ".err", "w"))  # the pane is closed
+    with open(sys.argv[3] + ".late", "w") as f:
+        f.write(str(p.pid))
+    p.wait()
+signal.signal(signal.SIGTERM, term)
+with open(sys.argv[3] + ".tmp", "w") as f:
+    f.write(str(os.getpid()))
+os.rename(sys.argv[3] + ".tmp", sys.argv[3])
+while True:
+    time.sleep(1)
+PY
+mv "$T/cli.py" "$T/cli0.py"
+sed "s#\[sys.executable\] + sys.argv\[1:\]#[sys.executable, '$T/late.py'] + sys.argv[1:]#" "$T/cli0.py" > "$T/cli.py"
+lane LATE codex plain
+out=$("$LC" park LATE --no-compact 2>&1); rc=$?
+late=$(cat "$T/LATE.pid.late" 2>/dev/null)
+t "late command: setup: it was started during the park" test -n "$late"
+eq "late command: park exits 0" "0 parked" "$rc $(row LATE status)"
+t "late command: the first command is gone" gone "$tool"
+t "late command: the one it started is gone" gone "${late:-$$}"
+t "late command: park names it" has "$out" "${late:-no pid}"
+# the same with a late command that can't be ended
+lane LATE2 codex plain
+kill() { local l; l=$(cat "$LATE_FILE" 2>/dev/null); case "$*" in "-TERM $l"|"-KILL $l") return 0 ;; esac; builtin kill "$@"; }
+export -f kill; export LATE_FILE=$T/LATE2.pid.late
+out=$("$LC" park LATE2 --no-compact 2>&1); rc=$?
+unset -f kill
+late=$(cat "$LATE_FILE" 2>/dev/null)
+t "late survivor: park exits non-zero" test "$rc" -ne 0
+t "late survivor: park names it" has "$out" "pid ${late:-not known}"
+t "late survivor: the row is not parked" test "$(row LATE2 status)" != parked
+[ -z "$late" ] || kill -KILL "$late" 2>/dev/null
+mv "$T/cli0.py" "$T/cli.py"
+
 echo "---"
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAIL"; exit 1; }

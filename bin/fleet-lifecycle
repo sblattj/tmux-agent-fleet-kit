@@ -2229,7 +2229,7 @@ cmd_park() {
     case $arc in 0|3) ;; *) die "$name not parked: $res" ;; esac
   fi
   if [ "$name" = BROWSER-JOBS ]; then FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_browser_job.py" finish-tabs >&2 || true; fi
-  local procs left= ended=  # issue #479: the lane's own processes; what an earlier park could not end is checked again
+  local procs left= ended=  # issue #479 (end_tree sets all three): the lane's own processes; what an earlier park could not end is checked again
   procs=$(roster_get "$name" parkLeft)
   if lane_owns_pane "$name" "$pane"; then
     panepid=$(live_pane_pid "$pane")  # none for a dead pane: its pid and the row's can be any process by now
@@ -2258,16 +2258,16 @@ cmd_park() {
     die "can't tell whether pane $pane is still $name's, so it was not closed; not parked"
   fi
   [ "${FLEET_PARK_IF_IDLE:-}" != 1 ] || park_sides "$name" $keep
-  procs=$(printf '%s\n' "$procs" | awk -F '\t' -v me="$$" '$1 != "" && $1 != me && !seen[$0]++')  # never this park itself
+  # never this park itself, started inside the lane, nor the parent that holds its lane lock (lock_lane_command)
+  procs=$(printf '%s\n' "$procs" | awk -F '\t' -v me="$$" -v up="$PPID" '$1 != "" && $1 != me && $1 != up && !seen[$0]++')
   if [ -n "$procs" ]; then
-    ended=$(reap_procs "$procs" || true)
-    poll 'reap_left "$procs"; [ -z "$left" ]' 2 || true
+    end_tree "$procs" "$$ $PPID"
     if [ -n "$left" ]; then
       procs=$(printf '%s\n' "$procs" | awk -F '\t' -v l=" $left " 'index(l, " " $1 " ")')
       roster_merge "$name" "$(jq -n --arg l "$procs" '{parkLeft:$l}')"
       flog "$name not parked, still running:$left"
       die "$name's pane is closed but these processes of it are still running; not parked (end them, then run fleet park $name again):
-$(printf '%s\n' "$procs" | awk -F '\t' '{ print "  pid " $1 ": " substr($2, 1, 160) }')"
+$(printf '%s\n' "$procs" | awk -F '\t' '{ print "  pid " $1 ": " substr($3, 1, 160) }')"
     fi
   fi
   res=$(resume_cmd "$name")
@@ -2286,8 +2286,8 @@ $(printf '%s\n' "$procs" | awk -F '\t' '{ print "  pid " $1 ": " substr($2, 1, 1
     '{status:"parked",launchPending:false,parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + $capture + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
   [ -z "$(roster_get "$name" parkLeft)" ] || roster_merge "$name" '{"parkLeft":null}'
   rm -f "${STATE:?}/parking/${name:?}"
-  flog "$name parked pane=$pane goal=$gs${ended:+ leftover=$ended}"
-  echo "OK parked $name goal=$gs resume=${res:-none}${ended:+ (ended leftover pid $ended)}"
+  flog "$name parked pane=$pane goal=$gs${ended:+ leftover=${ended# }}"
+  echo "OK parked $name goal=$gs resume=${res:-none}${ended:+ (ended leftover pid ${ended# })}"
   # issue #84: a parked lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the park
   python3 "$HERE/../lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
 }
