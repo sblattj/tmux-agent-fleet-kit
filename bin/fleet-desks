@@ -848,6 +848,9 @@ status_pane
 live_nudge
 # issue #374: the account-dialog watcher (nothing while roles.toml account_dialog is off)
 [ "$dry" = 1 ] || FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION "$FLEET" account-dialog ensure | grep -v ': off$' || true
+# issue #505: the timer jobs of a 1.x fleet (PR lanes and poller, learn sync, call upkeep); nothing on a 0.x kit
+[ "$dry" = 1 ] || FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION python3 "$BINDIR/../lib/fleet_schedule.py" ensure \
+  | grep -E '^(WARN|schedule: started)' || true
 passthrough_desks
 
 # fleet launch opened the session with a `home` window; drop it once the desk windows exist

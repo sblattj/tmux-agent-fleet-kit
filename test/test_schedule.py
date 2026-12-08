@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Part of #505: the timer jobs of a 1.x fleet (lib/fleet_schedule.py), run for real against a stub `fleet`.
+Temp state, a copied kit with its own VERSION and a private tmux server. FLEET_SCHEDULE_SCALE=0.01: 180 s is 1.8 s."""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIB = os.path.join(HERE, "..", "lib")
+
+STUB = r'''#!/bin/sh
+# one line per start in calls; a file named like the verb says what to do: fail, hang (its child too), slow, held, srcerr
+v=$1; [ "$v" = pr-loop ] && v=poll
+echo "$v $$ [$*] role=${FLEET_ROLE-unset} name=${FLEET_NAME-unset}" >> "$STUB_DIR/calls"
+[ "$v" = learn ] && echo '{"sources": {}}' > "$STUB_DIR/out.$$"
+case $(cat "$STUB_DIR/$v" 2>/dev/null) in
+  fail) echo broken >&2; exit 1 ;;
+  held) exit 75 ;;
+  hang) trap '' TERM; sleep 300 & echo $! >> "$STUB_DIR/children"; wait; sleep 300 ;;
+  slow) sleep 4 ;;
+  srcerr) echo '{"sources": {"error": "feed x is down"}}'; exit 0 ;;
+esac
+[ "$v" = learn ] && cat "$STUB_DIR/out.$$"
+echo "$v $$" >> "$STUB_DIR/ends"
+'''
+
+
+def alive(pid):
+    out = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True).stdout.strip()
+    return bool(out) and not out.startswith("Z")
+
+
+class Schedule(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fleet-sched-")
+        self.state, self.stub = os.path.join(self.tmp, "state"), os.path.join(self.tmp, "stub")
+        self.kit = os.path.join(self.tmp, "kit")
+        for d in (self.state, self.stub, os.path.join(self.tmp, "home"), os.path.join(self.kit, "bin")):
+            os.makedirs(d)
+        shutil.copytree(LIB, os.path.join(self.kit, "lib"), ignore=shutil.ignore_patterns("__pycache__"))
+        self.version("1.0.0")
+        fleet = os.path.join(self.kit, "bin", "fleet")
+        with open(fleet, "w") as f:
+            f.write(STUB)
+        os.chmod(fleet, 0o755)
+        self.sock = "fleet-sched-%d-%d" % (os.getpid(), time.monotonic_ns() % 10 ** 6)
+        self.env = {"PATH": os.environ["PATH"], "HOME": os.path.join(self.tmp, "home"), "TMPDIR": self.tmp,
+                    "FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_TMUX_SESSION": "t",
+                    "FLEET_SCHEDULE_SCALE": "0.01", "STUB_DIR": self.stub, "FLEET_ROLE": "", "LC_ALL": "C"}
+        self.roster({"ROUTE": {"cli": "claude", "status": "live"}})
+        self.put("watch.json", {"prSweep": {"lanes": True}})
+        self.py = os.path.join(self.kit, "lib", "fleet_schedule.py")
+        self.procs = []
+        self.addCleanup(self.clean)
+
+    def clean(self):
+        subprocess.run([sys.executable, self.py, "stop"], env=self.env, capture_output=True, timeout=90)
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+        subprocess.run(["tmux", "-L", self.sock, "kill-server"], env=self.env, capture_output=True)
+        for ln in self.lines("children"):
+            if alive(ln):
+                os.kill(int(ln), signal.SIGKILL)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def put(self, name, val):
+        with open(os.path.join(self.state, name), "w") as f:
+            json.dump(val, f)
+
+    def version(self, v):
+        with open(os.path.join(self.kit, "VERSION"), "w") as f:
+            f.write(v + "\n")
+
+    def roster(self, rows, off=None):
+        for name, val in (("roster.json", rows), ("desks-off.json", off or {})):
+            with open(os.path.join(self.state, name), "w") as f:
+                json.dump(val, f)
+
+    def does(self, verb, what):
+        with open(os.path.join(self.stub, verb), "w") as f:
+            f.write(what)
+
+    def lines(self, name):
+        try:
+            with open(os.path.join(self.stub, name)) as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def count(self, verb, name="calls"):
+        return sum(ln.split()[0] == verb for ln in self.lines(name))
+
+    def until(self, what, fn, sec=40):
+        end = time.monotonic() + sec
+        while time.monotonic() < end:
+            if fn():
+                return
+            time.sleep(0.05)
+        self.fail("not within %d s: %s\n%s" % (sec, what, "\n".join(self.lines("calls"))))
+
+    def fleet(self, *args, **env):
+        r = subprocess.run([sys.executable, self.py] + list(args), env=dict(self.env, **env), capture_output=True,
+                           text=True, timeout=90)
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    def run_it(self):
+        p = subprocess.Popen([sys.executable, self.py, "run"], env=self.env, stdout=subprocess.DEVNULL)
+        self.procs.append(p)
+        return p
+
+    def told(self):
+        try:
+            with open(os.path.join(self.state, "inbox", "ROUTE.jsonl")) as f:
+                return [json.loads(ln)["text"] for ln in f]
+        except OSError:
+            return []
+
+    def rec(self, job):
+        with open(os.path.join(self.state, "schedule", job + ".json")) as f:
+            return json.load(f)
+
+    def test_all_jobs_run_with_no_pr_tracked_and_sync_comes_first(self):
+        self.run_it()
+        self.until("two polls", lambda: self.count("poll") >= 2)
+        self.until("the others", lambda: self.count("learn") and self.count("decisions"))
+        self.assertEqual(self.count("learn"), 1, "learn has its own, longer interval")
+        order = [ln.split()[0] for ln in self.lines("calls") if ln.split()[0] in ("pr-lanes", "poll")]
+        self.assertEqual(order[:2], ["pr-lanes", "poll"])
+        self.assertTrue(any("[pr-loop poll once]" in ln for ln in self.lines("calls")))
+
+    def test_no_poll_without_settings_and_prs_but_one_for_a_tracked_pr(self):
+        os.unlink(os.path.join(self.state, "watch.json"))
+        self.run_it()
+        self.until("three upkeeps", lambda: self.count("decisions") >= 3)
+        self.assertEqual(self.count("poll"), 0)
+        self.put("pr-loops.json", {"loops": {"o/r#1": {"lane": "w"}}})
+        self.until("a poll, which reports the missing settings", lambda: self.count("poll"))
+
+    def test_interval_comes_from_the_settings_file(self):
+        os.makedirs(os.path.join(self.state, "pr-poller"))
+        with open(os.path.join(self.state, "pr-poller", "schedule.json"), "w") as f:
+            json.dump({"intervalSec": 86400}, f)
+        self.run_it()
+        self.until("three upkeeps", lambda: self.count("decisions") >= 3)
+        self.assertEqual((self.count("pr-lanes"), self.count("poll")), (1, 1))
+
+    def test_a_hanging_job_holds_up_nothing_and_is_ended_with_its_children(self):
+        self.does("decisions", "hang")  # limit 600 s, here 6 s
+        self.run_it()
+        self.until("the hang", lambda: self.lines("children"))
+        child = self.lines("children")[0]
+        n = self.count("poll")
+        self.until("polls go on", lambda: self.count("poll") >= n + 2, 15)
+        self.assertEqual(self.count("decisions"), 1, "never two of one job")
+        self.until("its child is gone", lambda: not alive(child), 20)
+        self.until("the record", lambda: "was stopped" in (self.rec("decisions").get("result") or ""))
+
+    def test_a_long_sync_only_gives_the_poll_a_short_wait(self):
+        self.does("pr-lanes", "slow")  # 4 s; the head start is 0.6 s here
+        self.run_it()
+        self.until("a poll", lambda: self.count("poll"))
+        self.assertEqual(self.count("pr-lanes", "ends"), 0, "the poll started while the sync ran")
+
+    def test_three_failures_tell_route_once_and_again_only_after_a_success(self):
+        self.does("decisions", "fail")
+        self.does("learn", "srcerr")
+        self.does("pr-lanes", "held")
+        self.run_it()
+        self.until("five failures", lambda: self.count("decisions") >= 6, 60)
+        self.assertEqual(len(self.told()), 1, self.told())
+        self.assertIn("fleet decisions upkeep has failed 3 times", self.told()[0])
+        self.assertEqual(self.rec("pr-lanes").get("fails") or 0, 0, "75 is not a failure")
+        self.assertEqual(self.rec("learn")["fails"], 1, "exit 0 with a failed source is a failure")
+        self.does("decisions", "")
+        self.until("a success", lambda: self.rec("decisions").get("result") == "ok")
+        self.does("decisions", "fail")
+        self.until("the second message", lambda: len(self.told()) == 2, 60)
+
+    def test_one_per_fleet_and_a_killed_supervisor_leaves_no_second_copy(self):
+        self.does("learn", "slow")
+        a = self.run_it()
+        self.until("learn", lambda: self.count("learn") == 1)
+        rc, out = self.fleet("run")
+        self.assertEqual((rc, out), (0, "schedule: already running"))
+        a.send_signal(signal.SIGKILL)
+        a.wait()
+        rc, out = self.fleet("job", "learn")
+        self.assertIn("already running", out)
+        self.assertEqual(self.count("learn"), 1)
+
+    def test_a_job_whose_keeper_was_killed_is_not_started_twice(self):
+        self.does("learn", "slow")
+        p = subprocess.Popen([sys.executable, self.py, "job", "learn"], env=self.env)
+        self.procs.append(p)
+        lock = os.path.join(self.state, "schedule", "learn.lock")
+        self.until("the child is noted", lambda: os.path.exists(lock) and "until" in open(lock).read())
+        p.send_signal(signal.SIGKILL)
+        p.wait()
+        rc, _ = self.fleet("job", "learn")
+        self.assertEqual((rc, self.count("learn")), (1, 1))
+        self.does("learn", "")
+        self.assertEqual(self.fleet("job", "learn")[0], 0, "control: with nothing left running it starts")
+        self.assertEqual(self.count("learn"), 2)
+
+    def test_start_in_tmux_then_stop_stays_down(self):
+        rc, out = self.fleet("ensure", FLEET_ROLE="watch", FLEET_NAME="w1")
+        self.assertIn("schedule: started in tmux session t-bg", out)
+        self.assertEqual(self.fleet("ensure")[1], "schedule: already running")
+        self.until("a call", lambda: self.count("decisions"))
+        self.assertTrue(all("role=unset name=unset" in ln for ln in self.lines("calls")), self.lines("calls"))
+        self.does("pr-lanes", "hang")
+        n = len(self.lines("children"))
+        self.until("a hanging sync", lambda: len(self.lines("children")) > n)
+        self.assertEqual(self.fleet("stop", FLEET_ROLE="worker")[0], 1, "a lane may not stop it")
+        self.assertEqual(self.fleet("stop"), (0, "OK schedule stopped"))
+        self.assertFalse(any(alive(c) for c in self.lines("children")), "its jobs ended with it")
+        n = len(self.lines("calls"))
+        self.assertIn("stopped", self.fleet("ensure")[1])
+        time.sleep(3)
+        self.assertEqual(len(self.lines("calls")), n)
+        self.does("pr-lanes", "")
+        self.assertIn("started", self.fleet("start")[1])
+
+    def test_it_does_not_run_before_1_0_or_before_the_old_desks_are_retired(self):
+        self.version("0.74.0")
+        self.assertEqual(self.fleet("ensure"), (0, "schedule: off: this kit is older than 1.0"))
+        self.assertFalse(os.path.exists(os.path.join(self.state, "schedule")), "a 0.x fleet gets no new files")
+        self.version("1.0.0")
+        rows = {"ROUTE": {"status": "live"}, "WATCH": {"status": "live"}, "LEARN": {"status": "parked"}}
+        off = {"since": "2026-01-01T00:00:00Z", "by": "human", "why": None}
+        self.roster(rows, {"LEARN": off})
+        self.assertIn("has not retired WATCH, LEARN yet", self.fleet("ensure")[1])
+        self.roster(rows, {"WATCH": dict(off, retired=True), "LEARN": dict(off, retired=True)})
+        self.assertIn("started", self.fleet("ensure")[1])
+
+    def test_fleet_tick_starts_it(self):
+        shutil.copytree(os.path.join(HERE, "..", "bin"), os.path.join(self.kit, "real"))
+        stub = os.path.join(self.kit, "bin", "fleet")
+        os.rename(stub, os.path.join(self.tmp, "stub-fleet"))
+        os.rmdir(os.path.join(self.kit, "bin"))
+        os.rename(os.path.join(self.kit, "real"), os.path.join(self.kit, "bin"))
+        self.env["FLEET_BIN"] = os.path.join(self.tmp, "stub-fleet")
+
+        def tick(*args):
+            r = subprocess.run([stub, "tick"] + list(args), env=self.env, capture_output=True, text=True, timeout=90)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout + r.stderr
+        self.version("0.74.0")
+        self.assertNotIn("schedule", tick())
+        self.version("1.0.0")
+        self.assertNotIn("schedule", tick("--no-hooks"))
+        self.assertIn("schedule: started in tmux session t-bg", tick())
+        self.until("a call", lambda: self.count("decisions"))
+        self.assertNotIn("schedule", tick(), "nothing to say while it runs")
+
+    def test_it_ends_when_the_kit_goes_back_to_0_x(self):
+        p = self.run_it()
+        self.until("a call", lambda: self.lines("calls"))
+        self.version("0.74.0")
+        self.until("the end", lambda: p.poll() is not None, 10)
+        self.assertEqual(p.returncode, 0)
+
+    def test_new_kit_code_is_loaded(self):
+        p = self.run_it()
+        self.until("a call", lambda: self.count("decisions"))
+        with open(self.py) as f:
+            src = f.read()
+        with open(self.py, "w") as f:
+            f.write(src.replace('"decisions": ("decisions", "upkeep")', '"decisions": ("newverb", "upkeep")'))
+        self.until("the new code runs", lambda: self.count("newverb"))
+        self.assertIsNone(p.poll(), "the same process")
+
+
+if __name__ == "__main__":
+    unittest.main()

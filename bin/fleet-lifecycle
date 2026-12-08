@@ -1337,6 +1337,22 @@ def account_dialog_tick(args):
         print("WARN account-dialog tick: %s" % e, file=sys.stderr)
 
 
+def schedule_tick(args):
+    """Part of issue #505: start the timer jobs of a 1.x fleet (lib/fleet_schedule.py) when they are not running, for
+    example after a reboot. A line only on news (stderr under --json); --no-hooks skips it. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or "--no-hooks" in args:
+        return
+    try:
+        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_schedule.py"), "ensure"], capture_output=True,
+                             text=True, timeout=60, env=dict(os.environ, FLEET_STATE=STATE))
+        for ln in (out.stdout + out.stderr).splitlines():
+            if ln.startswith(("WARN", "schedule: started", "Traceback")):
+                print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN schedule tick: %s" % e, file=sys.stderr)
+
+
 def cmd_tick(args):
     cmd_tick_table(args)
     tick_hooks(args)
@@ -1344,6 +1360,7 @@ def cmd_tick(args):
     relay_tick(args)
     outbox_tick(args)
     account_dialog_tick(args)
+    schedule_tick(args)
 
 
 def cmd_tick_table(args):

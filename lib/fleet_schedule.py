@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""fleet schedule (part of issue #505): the jobs a 1.x fleet runs on a timer, with no desk and no model.
+
+  fleet schedule status [--json]   is it running, and each job's last run; exit 1 when it is not running or a job fails
+  fleet schedule start             start it, also after a stop
+  fleet schedule stop              end it and its running jobs; it stays down until `start`
+  fleet schedule ensure            start it unless it runs, was stopped, or must not run yet (`fleet tick`, `desks up`)
+
+Jobs (JOBS below), each in its own process with its own time limit, never two of the same job at once:
+  pr-lanes   fleet pr-lanes sync          every pr-poller/schedule.json intervalSec (180)
+  pr-poll    fleet pr-loop poll once      the same, once that sync has ended or has run for 60 s;
+                                          not on a fleet with neither watch.json nor a tracked PR
+  learn      fleet learn sync --json      every 30 minutes; `fleet auto off learn` makes it do nothing
+  decisions  fleet decisions upkeep       every 180 s
+
+The supervisor is one plain loop in the tmux session `<fleet session>-bg`. It only starts `job NAME` processes, so a job
+that hangs or fails never holds up another one. The `job` process keeps the time limit, also when the supervisor dies.
+Three failures in a row send ROUTE one message; the next one comes only after a success in between.
+
+It never runs on a kit before 1.0, nor while the roster has a desk that 1.0 retires and `fleet update` has not retired yet.
+After a reboot the first `fleet tick` or `fleet desks up` starts it.
+State: $FLEET_STATE/schedule/ {run.lock, hold, NAME.lock, NAME.json, NAME.out, NAME.err}. Python 3.9+ stdlib only.
+"""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import fleet_desks_retired as retired  # noqa: E402
+import fleet_mesh as mesh  # noqa: E402
+from fleet_kit_code import KIT, kit_fingerprint  # noqa: E402
+
+SENDER = "schedule"
+INTERVAL = 180
+SYNC_HEAD_START = 60
+TELL_AFTER = 3
+CODE_CHECK = 30
+GRACE = 10
+JOBS = {
+    "pr-lanes": ("pr-lanes", "sync"),
+    "pr-poll": ("pr-loop", "poll", "once"),
+    "learn": ("learn", "sync", "--json"),
+    "decisions": ("decisions", "upkeep"),
+}
+PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
+            "XDG_CONFIG_HOME", "XDG_STATE_HOME", "CLAUDE_CONFIG_DIR", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON",
+            "FLEET_CLAUDE_BIN", "FLEET_BIN", "FLEET_ROUTE", "FLEET_DECIDE", "FLEET_GH_BIN", "FLEET_SCHEDULE_SCALE")
+
+
+# ---------------------------------------------------------------- state
+
+def path(name):
+    d = os.path.join(mesh.state_dir(), "schedule")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return os.path.join(d, name)
+
+
+def read(name):
+    try:
+        with open(path(name)) as f:
+            got = json.load(f)
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def scaled(seconds):
+    """Tests shorten every time with FLEET_SCHEDULE_SCALE."""
+    return seconds * mesh._env_float("FLEET_SCHEDULE_SCALE", 1.0)
+
+
+def stamp(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t else "never"
+
+
+def _sources():
+    """How many sources `fleet learn sync` may poll: those in sources.json, else in watch.json."""
+    for name in ("sources.json", "watch.json"):
+        try:
+            with open(os.path.join(mesh.state_dir(), name)) as f:
+                got = json.load(f).get("sources")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(got, (list, dict)):
+            return len(got)
+    return 0
+
+
+def interval(job):
+    if job == "learn":
+        return scaled(1800)
+    if job == "decisions":
+        return scaled(INTERVAL)
+    try:
+        with open(os.path.join(mesh.state_dir(), "pr-poller", "schedule.json")) as f:
+            sec = json.load(f).get("intervalSec")
+    except (OSError, ValueError, AttributeError):
+        sec = None
+    ok = isinstance(sec, (int, float)) and not isinstance(sec, bool) and 30 <= sec <= 86400
+    return scaled(sec if ok else INTERVAL)
+
+
+def limit(job):
+    """Seconds a run may take. A sync that starts a lane may need 900 s for each, a poll 180 s for each reopened lane."""
+    return scaled({"pr-lanes": 3600, "pr-poll": 1800, "decisions": 600}.get(job) or 300 * (_sources() + 1))
+
+
+# ---------------------------------------------------------------- locks: who runs
+
+@contextlib.contextmanager
+def holding(name):
+    """The lock file NAME with this process in it, or None when another process has it."""
+    f = open(path(name), "a+")
+    try:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield None
+            return
+        f.seek(0)
+        try:
+            before = json.loads(f.read() or "{}")
+        except ValueError:
+            before = {}
+        note(f, pid=os.getpid())
+        yield f, before
+        note(f)
+    finally:
+        f.close()
+
+
+def note(f, **facts):
+    f.seek(0)
+    f.truncate()
+    f.write(json.dumps(facts))
+    f.flush()
+
+
+def holder(name):
+    """The pid that holds lock NAME now, 0 when it has not written its pid yet, None when nobody holds it."""
+    try:
+        f = open(path(name), "r+")
+    except OSError:
+        return None
+    with f:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.seek(0)
+            try:
+                return int(json.loads(f.read()).get("pid") or 0)
+            except (ValueError, AttributeError):
+                return 0
+    return None
+
+
+def born(pid):
+    """When process PID started, as ps says it; None when there is none. With the pid it names one process."""
+    try:
+        out = subprocess.run(["ps", "-p", str(int(pid)), "-o", "lstart="], capture_output=True, text=True, timeout=10,
+                             env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout.strip()
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return None
+    return out or None
+
+
+def end_group(pid, grace):
+    """End the process group PID leads: TERM, then KILL after GRACE seconds."""
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2)):
+        try:
+            os.killpg(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+            try:
+                os.killpg(pid, 0)
+            except (ProcessLookupError, PermissionError):
+                return
+            time.sleep(0.05)
+
+
+# ---------------------------------------------------------------- one job
+
+class Stopped(Exception):
+    pass
+
+
+def _stop_signal(*_a):
+    raise Stopped()
+
+
+def command(job):
+    return [os.environ.get("FLEET_BIN") or os.path.join(KIT, "bin", "fleet")] + list(JOBS[job])
+
+
+def verdict(job, rc, out):
+    """"ok", "held" (neither a success nor a failure: try again) or why it failed. `learn sync` exits 0 with a failed
+    source, so its JSON decides."""
+    if job == "pr-lanes" and rc == 75:
+        return "held"
+    if rc != 0:
+        return "exit %s" % rc
+    if job == "learn":
+        try:
+            got = json.loads(out)
+            src = got.get("sources") or {}
+        except (ValueError, AttributeError):
+            return "no JSON result"
+        if isinstance(src, dict) and src.get("error"):
+            return "a source failed: %s" % " ".join(str(src["error"]).split())[:200]
+    return "ok"
+
+
+def run_job(job):
+    """Run JOB once in this process: the lock, the time limit and the record. Exit code 0 unless it did not run."""
+    signal.signal(signal.SIGTERM, _stop_signal)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # its time limit must outlive the supervisor's pane
+    os.umask(0o077)
+    with holding(job + ".lock") as held:
+        if not held:
+            print("schedule: %s is already running" % job)
+            return 1
+        f, before = held
+        child = before.get("child")
+        if child and before.get("born") and born(child) == before["born"]:  # its `job` process was killed, it was not
+            if time.time() < before.get("until", 0):
+                note(f, pid=os.getpid(), **{k: before[k] for k in ("child", "born", "until")})
+                try:
+                    while born(child) == before["born"] and time.time() < before["until"]:
+                        time.sleep(0.5)
+                except Stopped:
+                    pass
+            if born(child) == before["born"]:
+                end_group(child, scaled(GRACE))
+            return 1
+        rec = read(job + ".json")
+        most, began = limit(job), time.time()
+        rec.update(startedAt=began, endedAt=None)
+        mesh._atomic_write(path(job + ".json"), json.dumps(rec))
+        why, p = None, None
+        with open(path(job + ".out"), "w+") as out, open(path(job + ".err"), "w+") as err:
+            try:
+                p = subprocess.Popen(command(job), stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                     start_new_session=True)
+                note(f, pid=os.getpid(), child=p.pid, born=born(p.pid), until=began + most)
+                rc = p.wait(timeout=most)
+                out.seek(0)
+                why = verdict(job, rc, out.read())
+            except subprocess.TimeoutExpired:
+                end_group(p.pid, scaled(GRACE))
+                why = "no end after %d s, so it was stopped" % most
+            except Stopped:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                if p:
+                    end_group(p.pid, scaled(GRACE))
+                why = "stopped"
+            except OSError as e:
+                why = "did not start: %s" % e
+        record(job, rec, why)
+    return 0
+
+
+def record(job, rec, why):
+    rec.update(endedAt=time.time(), result=why)
+    if why == "ok":
+        rec.update(okAt=rec["endedAt"], fails=0, since=None, told=False)
+    elif why not in ("held", "stopped"):
+        rec["fails"] = int(rec.get("fails") or 0) + 1
+        rec["since"] = rec.get("since") or rec["endedAt"]
+    mesh._atomic_write(path(job + ".json"), json.dumps(rec))
+    if int(rec.get("fails") or 0) < TELL_AFTER or rec.get("told"):
+        return
+    text = ("SCHEDULE %s has failed %d times in a row since %s: %s. Its output is in %s and .err. It keeps trying; the "
+            "next message about it comes only after it has worked again." % (
+                " ".join(("fleet",) + JOBS[job]), rec["fails"], stamp(rec["since"]), why, path(job + ".out")))
+    try:  # the id is fixed per streak, so a kill before `told` is saved can't put the message there twice
+        mesh.deliver(SENDER, mesh.orch_name(), text, message_id="schedule-%s-%d" % (job, int(rec["since"])))
+    except Exception as e:  # the next failure tries again
+        print("schedule: could not tell %s: %s" % (mesh.orch_name(), e), file=sys.stderr)
+        return
+    rec["told"] = True
+    mesh._atomic_write(path(job + ".json"), json.dumps(rec))
+
+
+# ---------------------------------------------------------------- the supervisor
+
+def version():
+    try:
+        with open(os.path.join(KIT, "VERSION")) as f:
+            return int(f.read().strip().split(".")[0])
+    except (OSError, ValueError):
+        return 0
+
+
+def blocked():
+    """Why it must not run now, or None."""
+    if version() < 1:
+        return "off: this kit is older than 1.0"
+    roster = mesh.load_roster()
+    left = [d for d in retired.RETIRED if d in roster and not retired.entry(d)]
+    if left:
+        return "waits: fleet update has not retired %s yet" % ", ".join(left)
+    if os.path.exists(path("hold")):
+        return "stopped: fleet schedule start brings it back"
+    return None
+
+
+def nothing_to_poll():
+    """No watch.json and no tracked PR: `poll once` would fail on the missing file. With a tracked PR it must say so."""
+    if os.path.exists(os.path.join(mesh.state_dir(), "watch.json")):
+        return False
+    try:
+        with open(os.path.join(mesh.state_dir(), "pr-loops.json")) as f:
+            return json.load(f)["loops"] == {}
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def due(job, now):
+    if job == "pr-poll" and nothing_to_poll():
+        return False
+    rec = read(job + ".json")
+    last = rec.get("startedAt") or 0
+    if 0 <= now - last < interval(job):
+        return False
+    if job == "pr-poll":  # after this round's sync, but never more than SYNC_HEAD_START later
+        sync = read("pr-lanes.json")
+        at = sync.get("startedAt") or 0
+        if at > last and not sync.get("endedAt") and 0 <= now - at < scaled(SYNC_HEAD_START):
+            return False
+    return True
+
+
+def run():
+    with holding("run.lock") as held:
+        if not held:
+            print("schedule: already running")
+            return 0
+        signal.signal(signal.SIGTERM, _stop_signal)
+        signal.signal(signal.SIGHUP, _stop_signal)
+        code, seen, looked = kit_fingerprint(), None, time.monotonic()
+        started, at = {}, {}  # at: also when the `job` process could not write its record, no new one every second
+        try:
+            while True:
+                why = blocked()
+                if why:
+                    print("schedule: %s" % why)
+                    return 0
+                for job in JOBS:  # in order: the sync before the poll
+                    p = started.get(job)
+                    if p and (p.poll() is None or time.monotonic() - at[job] < interval(job)):
+                        continue
+                    if holder(job + ".lock") is None and due(job, time.time()):
+                        started[job] = subprocess.Popen([sys.executable, os.path.abspath(__file__), "job", job],
+                                                        stdin=subprocess.DEVNULL, start_new_session=True)
+                        at[job] = time.monotonic()
+                        if job == "pr-lanes":  # its record must say "started" before the poll looks at it
+                            _wait_started(job, started[job])
+                if time.monotonic() - looked >= scaled(CODE_CHECK):
+                    looked, now = time.monotonic(), kit_fingerprint()
+                    if now != code and now == seen:  # the same twice: not in the middle of an update
+                        break
+                    seen = now
+                time.sleep(min(1.0, scaled(5)))
+        except Stopped:
+            return 0
+    print("schedule: the kit code changed, starting again with it")
+    sys.stdout.flush()
+    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), "run"])
+
+
+def _wait_started(job, p):
+    began, end = time.time(), time.monotonic() + 5
+    while time.monotonic() < end and p.poll() is None and (read(job + ".json").get("startedAt") or 0) < began - 1:
+        time.sleep(0.05)
+
+
+def running():
+    return holder("run.lock") is not None
+
+
+def ensure():
+    why = blocked()
+    if why:
+        return "schedule: %s" % why
+    if running():
+        return "schedule: already running"
+    bg = (os.environ.get("FLEET_TMUX_SESSION") or "fleet") + "-bg"
+    env = ["FLEET_STATE=%s" % shlex.quote(mesh.state_dir())]
+    env += ["%s=%s" % (k, shlex.quote(os.environ[k])) for k in PASS_ENV if os.environ.get(k)]
+    me = shlex.quote(os.path.abspath(__file__))
+    one = "env -u FLEET_ROLE -u FLEET_NAME %s %s %s run" % (" ".join(env), shlex.quote(sys.executable), me)
+    # exit 0 is a wanted end; after a crash it starts again, but not once the kit on disk has no schedule (a rollback)
+    cmd = "sh -c %s" % shlex.quote("while [ -f %s ]; do %s && break; sleep 2; done" % (me, one))
+    if mesh._run(mesh._tmux_argv("has-session", "-t", "=" + bg))[0]:
+        argv = ("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=%s:" % bg, "-n", SENDER, cmd)
+    else:
+        argv = ("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", bg, "-n", SENDER, cmd)
+    out, err = mesh.tmux_new_pane(*argv)
+    if not (out or "").strip():
+        return "WARN schedule: did not start in tmux session %s: %s" % (bg, err or "no pane")
+    end = time.monotonic() + 15
+    while time.monotonic() < end:
+        if running():
+            return "schedule: started in tmux session %s (pane %s)" % (bg, out.strip())
+        time.sleep(0.1)
+    return "WARN schedule: pane %s in tmux session %s opened, but the schedule is not running" % (out.strip(), bg)
+
+
+def start():
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path("hold"))
+    return ensure()
+
+
+def stop(wait=60):
+    """End the supervisor, then its jobs. `hold` comes first, so a `fleet tick` in between does not start it again.
+    Returns (stopped, line)."""
+    mesh._atomic_write(path("hold"), mesh.now() + "\n")
+    was = running()
+    end = time.monotonic() + wait
+    asked = set()
+    names = ["run"] + list(JOBS)
+    while time.monotonic() < end:
+        live = {n: holder(n + ".lock") for n in names}
+        live = {n: pid for n, pid in live.items() if pid is not None}
+        if not live:
+            return True, "OK schedule %s" % ("stopped" if was else "is not running")
+        for n, pid in live.items():
+            if pid and (n, pid) not in asked:
+                asked.add((n, pid))
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGTERM)
+        time.sleep(0.1)
+    return False, "FAIL schedule: still running after %d s: %s" % (wait, ", ".join(sorted(live)))
+
+
+def status():
+    up, why, now, jobs = running(), blocked(), time.time(), {}
+    for job in JOBS:
+        rec = read(job + ".json")
+        jobs[job] = {"running": holder(job + ".lock") is not None, "startedAt": rec.get("startedAt"),
+                     "endedAt": rec.get("endedAt"), "okAt": rec.get("okAt"), "result": rec.get("result"),
+                     "fails": int(rec.get("fails") or 0), "everySec": interval(job), "limitSec": limit(job)}
+    ok = up and not any(j["fails"] for j in jobs.values())
+    return {"ok": ok, "running": up, "why": why, "at": stamp(now), "jobs": jobs}
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="fleet schedule", description=__doc__.split("\n")[0])
+    sp = ap.add_subparsers(dest="cmd")
+    sp.add_parser("status").add_argument("--json", action="store_true")
+    for n in ("start", "stop", "ensure", "run"):
+        sp.add_parser(n)
+    sp.add_parser("job").add_argument("name", choices=list(JOBS))
+    o = ap.parse_args(argv)
+    if o.cmd in ("start", "stop") and os.environ.get("FLEET_ROLE", "") not in ("", "route"):
+        print("FAIL schedule %s: only ROUTE or the human does that" % o.cmd, file=sys.stderr)
+        return 1
+    if o.cmd == "run":
+        return run()
+    if o.cmd == "job":
+        return run_job(o.name)
+    if o.cmd in ("ensure", "start"):
+        line = ensure() if o.cmd == "ensure" else start()
+        print(line)
+        return 1 if line.startswith("WARN") or (o.cmd == "start" and not running()) else 0
+    if o.cmd == "stop":
+        ok, line = stop()
+        print(line)
+        return 0 if ok else 1
+    if o.cmd == "status":
+        st = status()
+        if o.json:
+            print(json.dumps(st, sort_keys=True))
+            return 0 if st["ok"] else 1
+        print("schedule %s" % ("running" if st["running"] else "not running" + (" (%s)" % st["why"] if st["why"] else "")))
+        for n, j in st["jobs"].items():
+            print("%-9s every %d s, %s, last ok %s, last result %s%s" % (
+                n, j["everySec"], "running since %s" % stamp(j["startedAt"]) if j["running"] else "idle",
+                stamp(j["okAt"]), j["result"] or "none", ", %d failed in a row" % j["fails"] if j["fails"] else ""))
+        return 0 if st["ok"] else 1
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
