@@ -456,8 +456,10 @@ class CallUpkeep(TtlBase):
         result = self.rpc("decision_open", "lane-b", question="Which icon?", options=["round", "line"], ttl="9999999d")
         self.assertTrue(result["isError"], result)
         self.assertIn("366d", self.text(result))
-        self.set_row(good, ttl="9999999d")
+        self.set_row(good, ttl="9999999d", recheckAfter="2030-01-01T00:00:00Z")
         self.assertIsNone(mesh.get_decision(good))
+        with self.assertRaisesRegex(ValueError, "366d"):
+            stale.due_at(self.rows()[good])
         self.assertEqual(self.ask("Which icon fits?", "lane-a", "round,line"), f"Q{int(good[1:]) + 1}")
 
     def test_send_approval_calls_cannot_join_ordinary_calls(self):
