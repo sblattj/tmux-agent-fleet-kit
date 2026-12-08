@@ -1886,9 +1886,10 @@ def cmd_rebind(a):
             doc = goal_doc(a.key, rebound["as"], rebound["lane"], a.url, a.host, a.host_name)
             with open(target) as f:
                 goal = json.load(f)
-            goal["prLoop"] = doc["prLoop"]
-            goal["phases"][0] = doc["phases"][0]
-            goal["nextAction"] = doc["nextAction"]
+            if not _lanes().rebind_goal(goal, a.key, rebound):
+                goal["prLoop"] = doc["prLoop"]
+                goal["phases"][0] = doc["phases"][0]
+                goal["nextAction"] = doc["nextAction"]
             from fleet_mesh import _atomic_write
             _atomic_write(target, json.dumps(goal, indent=2) + chr(10))
         print("OK rebound %s host=%s" % (a.key, a.host_name))

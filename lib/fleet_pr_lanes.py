@@ -490,11 +490,18 @@ def call_ids(r):
     return [i for i in [r.get("id")] + list(r.get("aliases") or []) if isinstance(i, str) and i]
 
 
+def call_host(row):
+    """The host a call about this PR names: the registered one, by its name when it has one. Every GitHub entry is
+    github.com, and its name is only an account."""
+    host = row.get("host") or "github"
+    return "github" if host in ("github", "github.com") else row.get("hostName") or host
+
+
 def about(r, key, row):
     """Does this call belong to this PR: its pinned subject names it, or its id is in the row's calls."""
     subject = r.get("subject") if isinstance(r.get("subject"), dict) else {}
     ref, host = str(subject.get("ref") or ""), subject.get("host")
-    if ref.casefold() == key.casefold() and (not host or host in (row.get("host") or "github", row.get("hostName"))):
+    if ref.casefold() == key.casefold() and (not host or host in (call_host(row), row.get("host"), row.get("hostName"))):
         return True
     return bool(set(call_ids(r)) & set(row.get("calls") or []))
 
@@ -611,8 +618,28 @@ def goal_path(lane):
     return os.path.join(loops().loop_dir(), lane + ".goal.json")
 
 
+def call_subject(key, row):
+    """The `subject` of a call about this PR. A grant needs its host."""
+    return '{ref: %s, headSha: "<the sha you reviewed>", host: %s}' % (json.dumps(key), json.dumps(call_host(row)))
+
+
+def rebind_goal(goal, key, row):
+    """After `fleet pr-loop rebind`: bring this module's goal up to date. False when the goal is not one of ours."""
+    if goal.get("prLanes"):
+        return True  # a shared goal names no PR
+    if WRITE_RULE not in (goal.get("mustNot") or []):
+        return False
+    new = dedicated_doc(key, row, row["lane"])
+    phases = {p["id"]: p["title"] for p in new["phases"]}
+    for p in goal["phases"]:
+        if p.get("id") in ("P1-snapshot", "P4-decide"):
+            p["title"] = phases[p["id"]]
+    goal.update(prLoop=new["prLoop"], nextAction=new["nextAction"])
+    return True
+
+
 def dedicated_doc(key, row, lane):
-    """Today's loop goal, with the owner check, grants and the way back."""
+    """Today's loop goal, with the owner check, grants, the PR's host in each call and the way back."""
     doc = loops().goal_doc(key, row["as"], lane, plain_url(row), row.get("host") or "github", row.get("hostName"))
     doc["phases"][0]["title"] = (
         "Run `fleet pr-lanes brief %s` first, on every wake. If it says the PR is not yours, do nothing to it and run "
@@ -624,6 +651,9 @@ def dedicated_doc(key, row, lane):
         "pushed and no failing check or needs-work review is left, run `fleet pr-lanes return %s --worktree DIR`; a "
         "refusal that says this role uses dedicated lanes means you keep the PR. " % (key, key)
         + doc["phases"][-1]["title"])
+    for p in doc["phases"]:
+        if p["id"] == "P4-decide":
+            p["title"] = re.sub(r"`subject: \{[^`]*\}`", lambda m: "`subject: %s`" % call_subject(key, row), p["title"])
     doc["mustNot"] = [WRITE_RULE, MERGE_RULE, DATA_RULE] + doc["mustNot"][1:]
     return doc
 
@@ -642,7 +672,8 @@ def shared_doc(role):
              "pr-loop eval SNAP.json`, do the work, then `fleet pr-loop update KEY SNAP.json` (add `--call QN` for each "
              "call you opened). Keep the branch current and resolve a simple merge conflict yourself"},
             {"id": "P3-calls", "title": "Without an active grant, open ONE DECIDE call per post with the draft attached "
-             "and `subject: {ref: KEY, headSha: SHA}`. Calls belong to the PR, not to openCalls in this file. Recheck an "
+             "and `subject: {ref: KEY, headSha: SHA, host: HOST}`, as `fleet pr-lanes brief` prints it for "
+             "that PR. Calls belong to the PR, not to openCalls in this file. Recheck an "
              "answered call against a fresh snapshot before you act, then run `fleet pr-lanes settle KEY QN`"},
             {"id": "P4-code", "title": "A failing check or a needs-work review that needs real code work: `fleet pr-lanes "
              "dedicate KEY --why TEXT --worktree DIR`. Anything wider goes to ROUTE by message"},
@@ -1164,6 +1195,11 @@ def lines(f):
     return out
 
 
+def brief_lines(key, row, calls):
+    out = lines(facts(key, row, calls))
+    return out[:1] + ["  subject for a call: " + call_subject(key, row)] + out[1:]
+
+
 def brief_text(lane, key=None):
     rows, calls = registry()["loops"], decision_rows()
     out = ["PRs of %s, from the records. Take a fresh snapshot of a PR before you act on it." % lane]
@@ -1173,10 +1209,10 @@ def brief_text(lane, key=None):
             h = row.get("handoff") or {}
             return "%s is not yours: it belongs to %s%s. Do nothing to it.\n" % (
                 k, row["lane"], " and is on its way to you; a wake tells you when it is yours" if h.get("to") == lane else "")
-        return "\n".join(out + lines(facts(k, row, calls))) + "\n"
+        return "\n".join(out + brief_lines(k, row, calls)) + "\n"
     mine = [(k, r) for k, r in sorted(rows.items()) if r["lane"] == lane and r.get("state") != "done"]
     for k, r in mine:
-        out += lines(facts(k, r, calls))
+        out += brief_lines(k, r, calls)
     return "\n".join(out if mine else out + ["none: nothing to do until a wake"]) + "\n"
 
 
