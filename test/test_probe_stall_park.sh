@@ -132,5 +132,19 @@ done > "$FLEET_STATE/decide/probes.jsonl"
 clean 1500 --apply > /dev/null
 ok "$(row probe-9)" stalled "control: the open row of the parked probe is closed"
 ok "$(jq -r '."probe-4".status' "$FLEET_STATE/roster.json") $(row probe-4)" "live running" "the silent worker named probe-4 is not parked"
+# #479: a park that fails leaves the probe's row open, so no second probe starts beside it. Here the lane's CLI is missing
+tmux -L "$FLEET_TMUX_SOCKET" new-window -t "$FLEET_TMUX_SESSION" -n probe-5 "$(lane_cmd "$FLEET_STATE" probe-5)"
+pane5=$(tmux -L "$FLEET_TMUX_SOCKET" display -p -t "$FLEET_TMUX_SESSION:probe-5" '#{pane_id}')
+act=$(tmux -L "$FLEET_TMUX_SOCKET" display -p -t "$pane5" '#{window_activity}')
+jq --arg p "$pane5" '."probe-5" = {cli: "opencode", role: "probe", status: "live", pane: $p}' \
+  "$FLEET_STATE/roster.json" > "$FLEET_STATE/roster.tmp" && mv "$FLEET_STATE/roster.tmp" "$FLEET_STATE/roster.json"
+echo '{"id": "probe-5", "lane": "probe-5", "target": "acme/probe-5", "cli": "opencode", "status": "running", "startedAt": "2026-01-01T00:00:00Z", "lastSeenAt": null}' > "$FLEET_STATE/decide/probes.jsonl"
+start5() { FLEET_ROLE=decide FLEET_NAME=DECIDE FLEET_NOW=$((act + 700)) FLEET_PROBE_NOW=$((act + 700)) "$ROOT/bin/fleet" probe start acme/probe-5 2>&1 | grep -o '^BUSY\|^PROBE-REQUEST'; }
+out=$(FLEET_OPENCODE_BIN=$FLEET_STATE/none clean 660 --apply)
+ok "$(printf '%s\n' "$out" | grep -c 'WARN could not park stalled probe probe-5')" 1 "control: the park of the silent probe fails"
+ok "$(jq -r '."probe-5".status' "$FLEET_STATE/roster.json") $(row probe-5)" "live running" "its row stays open"
+ok "$(start5)" BUSY "no second probe starts beside it"
+clean 680 --apply > /dev/null
+ok "$(jq -r '."probe-5".status' "$FLEET_STATE/roster.json") $(row probe-5)" "parked stalled" "once the park works, its row is closed"
 echo "probe stall park: $pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -649,6 +649,42 @@ class TestStall(Base):
         self.assertEqual(C.validate_row(P.row(pid)), [])
         self.assertEqual(P.stalled(), [])  # parked once
 
+    def park_does(self, sh):
+        with open(self.stub) as f:
+            s = f.read()
+        mark = ' park) '
+        self.assertEqual(s.count(mark), 1)
+        with open(self.stub, "w") as f:
+            f.write(s.replace(mark, mark + sh + "; "))
+        return lambda: mesh._atomic_write(self.stub, s) or os.chmod(self.stub, 0o755)
+
+    def test_a_failed_park_leaves_the_row_open(self):
+        pid, _ = P.start("acme/widget")
+        self.tick(pid, T0)
+        self.at(3600)
+        os.makedirs(P.scratch(pid), exist_ok=True)
+        undo = self.park_does("exit 1")
+        self.as_role("route")
+        self.assertEqual([(x["id"], x["parked"]) for x in P.stalled(apply=True)], [(pid, False)])
+        self.assertEqual(P.row(pid)["status"], "queued")
+        self.assertTrue(os.path.isdir(P.scratch(pid)))
+        self.as_role("decide")
+        self.assertTrue(P.start("acme/widget")[1].startswith("BUSY"))  # no second probe beside it
+        undo()  # control: the park works
+        self.as_role("route")
+        self.assertEqual([(x["id"], x["parked"]) for x in P.stalled(apply=True)], [(pid, True)])
+        self.assertEqual(P.row(pid)["status"], "stalled")
+        self.assertFalse(os.path.isdir(P.scratch(pid)))
+
+    def test_a_report_during_the_park_is_kept(self):
+        pid, _ = P.start("acme/widget")
+        self.tick(pid, T0)
+        self.at(3600)
+        self.park_does("sed -i.bak 's/\"status\": *\"queued\"/\"status\": \"done\"/' '%s'" % P.paths()["rows"])
+        self.as_role("route")
+        P.stalled(apply=True)
+        self.assertEqual(P.row(pid)["status"], "done")
+
     def test_recent_lane_output_or_verb_call_resets_the_clock(self):
         pid, _ = P.start("acme/widget")
         self.tick(pid, T0 + 300)  # the pane printed at 5 min

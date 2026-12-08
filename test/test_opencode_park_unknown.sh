@@ -106,5 +106,24 @@ park GONE
 eq "a lane whose pane is gone parks" "0/parked/" "$rc/$(row GONE status)/$(row GONE session_id)" || printf '    %s\n' "$out"
 t "and says the reopen needs --fresh" has "$out" "fleet reopen GONE needs --fresh" || printf '    %s\n' "$out"
 
+# ---- (7) a probe is disposable: it is parked without its id after one look. The role counts, not the name
+export FLEET_OPENCODE_SID_WAIT=60
+quick() { local s; s=$(date +%s); park "$1"; s=$(( $(date +%s) - s )); t "  after one look, not the wait (${s}s)" test "$s" -lt 50; }
+for why in silent older; do
+  n=probe-$why; start "$n" "look at $why"; p=$(row "$n" port); pid=$(tm display-message -p -t "$(row "$n" pane)" '#{pane_pid}')
+  case $why in silent) printf '500 /session' > "$FLEET_STATE/oc-bad" ;; older) change ".\"$n\".sidSince = null" ;; esac
+  FLEET_OPENCODE_SID_WAIT=0 park "$n"; refused "a worker named $n ($why)" "$n" "session of $n is unknown"
+  change ".\"$n\".role = \"probe\""
+  quick "$n"
+  eq "a probe ($why) parks without its id" "0/parked/" "$rc/$(row "$n" status)/$(row "$n" session_id)" || printf '    %s\n' "$out"
+  t "  it says the id is unknown and the reopen needs --fresh" has "$out" "parking it without its session id, so fleet reopen $n needs --fresh" || printf '    %s\n' "$out"
+  t "  its process is gone" bash -c '! kill -0 "$1"' _ "$pid"
+  t "  its server is gone" bash -c '! curl -s --max-time 2 "http://127.0.0.1:$1/session"' _ "$p"
+  rm -f "$FLEET_STATE/oc-bad"
+done
+start probe-done "a finished probe"; p=$(row probe-done port); change '."probe-done".role = "probe"'
+park probe-done
+eq "control: a probe whose server answers keeps its id" "0/parked/ses_MINE$p" "$rc/$(row probe-done status)/$(row probe-done session_id)" || printf '    %s\n' "$out"
+
 echo "---"
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAIL"; exit 1; fi

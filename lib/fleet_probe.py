@@ -1337,6 +1337,20 @@ def stalled(apply=False):
             continue
         item = {"id": r["id"], "lane": r["lane"], "target": r["target"], "idleSec": idle, "parked": None}
         if apply:
+            cur = row(r["id"]) or {}
+            if cur.get("status") not in ("queued", "running") or cur.get("lastSeenAt") != r.get("lastSeenAt"):
+                continue  # it reported or read something while we looked
+            if f and f.get("status") == "live":
+                try:
+                    p = subprocess.run([mesh.fleet_bin(), "park", r["lane"], "--no-compact"], stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, universal_newlines=True, timeout=180)
+                    item["parked"] = p.returncode == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    item["parked"] = False
+                if not item["parked"]:  # its row stays open, so no second probe starts beside it (#479)
+                    mesh.log("probe %s stalled (idle %ds), parked=False: its row stays open" % (r["id"], idle))
+                    out.append(item)
+                    continue
             if r.get("liveCall"):  # keeps what it found and tells DECIDE
                 import fleet_call_probes
                 try:
@@ -1349,17 +1363,12 @@ def stalled(apply=False):
             et = iso()
 
             def mark(x):
+                if x.get("status") not in ("queued", "running"):
+                    return  # closed by the stop above, or it reported during the park
                 x.update({"status": "stalled", "endedAt": et})
                 if tin is not None:
                     x["tokensIn"], x["tokensOut"] = tin, tout
             update_row(r["id"], mark)
-            if f and f.get("status") == "live":
-                try:
-                    p = subprocess.run([mesh.fleet_bin(), "park", r["lane"], "--no-compact"], stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, universal_newlines=True, timeout=180)
-                    item["parked"] = p.returncode == 0
-                except (OSError, subprocess.TimeoutExpired):
-                    item["parked"] = False
             remove_scratch(r["id"])
             mesh.log("probe %s stalled (idle %ds), parked=%s" % (r["id"], idle, item["parked"]))
         out.append(item)

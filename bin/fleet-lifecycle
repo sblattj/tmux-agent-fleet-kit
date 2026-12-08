@@ -2184,9 +2184,12 @@ cmd_park() {
   # issue #479: an OpenCode lane whose session appeared after its launch gave up; only its running server can tell. Park
   # goes on without an id only when that server proves there is none (exit 119), or when the lane's pane is gone. While the
   # id is unknown it waits a limited time, under this lane's own lock only, then refuses. An explicit --force parks
-  # without the id; --night (nobody asked to lose it) does not
+  # without the id; --night (nobody asked to lose it) does not. A probe is read-only and disposable: one look, then it is
+  # parked either way, or a silent one would stay up after every cleanup
   if [ "$cli" = opencode ] && [ "$(roster_get "$name" transport)" != acp ] && [ -z "$(roster_get "$name" session_id)" ]; then
-    local said sidrc why sidend=$(( $(date +%s) + OPENCODE_SID_WAIT ))
+    local said sidrc why sidwait=$OPENCODE_SID_WAIT sidend probe=0
+    if [ "$(roster_get "$name" role)" = probe ]; then probe=1 sidwait=0; fi
+    sidend=$(( $(date +%s) + sidwait ))
     while :; do
       case $(lane_pane_state "$name" "$pane") in
         own) ;;
@@ -2201,8 +2204,8 @@ cmd_park() {
     done
     case $sidrc in 0|119) ;; *)
       why=$(printf '%s\n' "$said" | tail -1); why=${why#WARN }; why=${why#FAIL }; why=${why%; fleet tick looks again}
-      [ "$sidrc" = 4 ] || why="${why:-no answer} (looked for ${OPENCODE_SID_WAIT}s); try again later"
-      [ "$force" = 1 ] && [ "$night" = false ] \
+      [ "$sidrc" = 4 ] || why="${why:-no answer} (looked for ${sidwait}s); try again later"
+      [ "$probe" = 1 ] || { [ "$force" = 1 ] && [ "$night" = false ]; } \
         || die "the opencode session of $name is unknown, not parked: $why (fleet park $name --force parks it anyway: the session id is then lost and fleet reopen $name needs --fresh)"
       said="WARN the opencode session of $name is unknown: ${why%; try again later}; parking it without its session id, so fleet reopen $name needs --fresh" ;;
     esac

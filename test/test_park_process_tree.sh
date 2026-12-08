@@ -100,6 +100,17 @@ t "survivor: park names the pid" has "$out" "pid $STUCK_PID"
 t "survivor: the row is not parked" test "$(row STUCK status)" != parked
 out=$("$LC" park STUCK --no-compact 2>&1); rc=$?
 t "survivor: a second park still refuses, with the pane gone" test "$rc" -ne 0
+# a probe parks without a provable session id, but not past a survivor
+lane probe-1 opencode stubborn
+jq '."probe-1" |= (.role = "probe" | .session_id = null)' "$R" > "$R.t" && mv "$R.t" "$R"
+first=$STUCK_PID; STUCK_PID=$tool
+out=$("$LC" park probe-1 --no-compact 2>&1); rc=$?
+t "survivor of a probe with no id: park fails and names it" bash -c '[ "$1" -ne 0 ] && printf "%s" "$2" | grep -q "pid $3"' _ "$rc" "$out" "$tool"
+eq "survivor of a probe with no id: the row is not parked" live "$(row probe-1 status)"
+STUCK_PID=$first
+out=$("$LC" park probe-1 --no-compact 2>&1); rc=$?
+eq "survivor of a probe with no id: once it can be ended, park finishes" "0 parked" "$rc $(row probe-1 status)"
+t "survivor of a probe with no id: and it is gone" gone "$tool"
 unset -f kill
 out=$("$LC" park STUCK --no-compact 2>&1); rc=$?
 eq "survivor: once it can be ended, park finishes" "0 parked" "$rc $(row STUCK status)"

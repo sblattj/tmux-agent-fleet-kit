@@ -431,6 +431,23 @@ class Stuck(Base):
         self.tick()
         self.assertEqual(len(self.got("DECIDE", "CALL-PROBE-STOPPED")), 1)
 
+    def test_a_stuck_call_probe_that_cannot_be_parked_is_not_stopped(self):
+        stub = Path(self.a.bin, "inbox-switch")
+        tried = '  park*) echo "$*" >> "$FLEET_STATE/park.log"; exit %s ;;\nesac'
+        stub.write_text(WRAPPER.replace("esac", tried % 1), encoding="utf-8")
+        t0 = self.clock
+        self.set_clock(11 * MINUTE)
+        self.lanes({self.one: t0, self.two: self.clock})
+        self.switch_on()
+        self.fleet_cmd("probe", "stalled", "--apply", role="route", name="ROUTE", want=None)
+        self.assertEqual(Path(self.a.state, "park.log").read_text().split()[1], self.one)
+        self.assertEqual([r["status"] for r in self.rows()], ["queued", "queued"])
+        self.assertEqual(self.got("DECIDE", "CALL-PROBE-STOPPED") + self.got("ROUTE", "PROBE-DONE"), [])
+        stub.write_text(WRAPPER.replace("esac", tried % 0), encoding="utf-8")  # control: the next park works
+        self.fleet_cmd("probe", "stalled", "--apply", role="route", name="ROUTE")
+        self.assertEqual([r["status"] for r in self.rows()], ["stalled", "queued"])
+        self.assertEqual(len(self.got("DECIDE", "CALL-PROBE-STOPPED")), 1)
+
     def test_a_tool_call_while_it_is_judged_keeps_it_alive(self):
         """The probe's tool call comes in between the look at the lanes and the stop."""
         self.set_clock(11 * MINUTE)
