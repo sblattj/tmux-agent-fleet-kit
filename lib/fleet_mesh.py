@@ -3227,14 +3227,21 @@ def update_decision(did, fn, *, desk_item=None):
     return _with_decisions(go, with_damage=True)
 
 
-def append_decision(rec):
-    """Append a new row under the lock with the next id (rec["id"] kept when given and unused). Returns the row."""
+def append_decision(rec, *, desk_item=None):
+    """Append a row under the lock. Tabling may restore an existing desk item under its own id."""
     def go(rows, damaged):
         want = rec.get("id")
         if want:
             logged, damaged_log = _decision_log()
-            occupied = rows + logged + decision_desk_items()
-            if (_find_row(occupied, want) is not None or
+            desk = decision_desk_items()
+            existing = None
+            if desk_item is not None:
+                if desk_item.get("id") != want or desk_item not in desk:
+                    raise Refused("%s: the desk call changed; show it again before tabling" % want)
+                existing = decision_store_row(rows, damaged, want, _decision_identities(desk_item))
+                desk.remove(desk_item)
+            occupied = rows + logged + desk
+            if (existing is not None or _find_row(occupied, want) is not None or
                     want in damaged_decision_ids(damaged) | damaged_decision_ids(damaged_log)):
                 raise ValueError("%s is already a decision id or appears in a damaged row" % want)
         if not want:

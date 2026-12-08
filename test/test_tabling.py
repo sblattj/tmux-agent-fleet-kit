@@ -235,6 +235,28 @@ class TableTest(unittest.TestCase):
         self.poll(lambda: len(self.inbox("ROUTE")) == 2)
         self.assertEqual(self.items(), [])
 
+    def test_table_restores_legacy_desk_call_under_its_id(self):
+        goal_file = self.state / "desk.json"
+        self.env["FLEET_DESK_GOAL"] = str(goal_file)
+        self.run_cmd([str(ROOT / "bin/fleet-goal"), "new", str(goal_file), "--goal", "Review examples"])
+        cid = self.fleet("decisions", "desk", "add", "-", "example-lane", "Which layout should we keep?").strip()
+        store = self.state / "decisions.jsonl"
+        store.unlink()
+
+        self.decision("append", data=json.dumps({"id": cid, "question": "A different call"}), expected=1)
+        table = ("table", "call", cid, "--until", stamp(60), "--reason", "Wait for evidence")
+        damaged = ('{"id":"%s","question":' % cid).encode("utf-8")
+        store.write_bytes(damaged)
+        self.fleet(*table, expected=1)
+        self.assertEqual(store.read_bytes(), damaged)
+        store.unlink()
+
+        self.fleet(*table)
+        saved = json.loads(self.decision("get", cid))
+        self.assertEqual((saved["id"], saved["status"], saved["question"], saved["from"]),
+                         (cid, "tabled", "Which layout should we keep?", "example-lane"))
+        self.assertEqual([item["id"] for item in self.items()], [cid])
+
     def test_desk_mirror_cannot_answer_a_tabled_call(self):
         goal_file = self.state / "desk.json"
         self.env["FLEET_DESK_GOAL"] = str(goal_file)

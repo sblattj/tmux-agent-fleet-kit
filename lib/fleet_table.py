@@ -171,9 +171,12 @@ def table_call(args):
         if not mesh.get_decision(cid):
             # Legacy desk-only call. Keep its id; the desk's original stays an open mirror.
             source = decisions._goal_item(cid)
+            if source is None:
+                raise ValueError("%s: the desk call changed; show it again before tabling" % cid)
             question, inline = decisions.split_inline(source["question"])
             mesh.append_decision(dict(id=cid, question=question, options=source.get("options") or inline,
-                                      status="open", at=source.get("at"), **{"from": source.get("from")}))
+                                      status="open", at=source.get("at"), **{"from": source.get("from")}),
+                                 desk_item=source)
 
         def save(row):
             if row["status"] != "open":
