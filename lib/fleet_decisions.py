@@ -747,13 +747,13 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     gi = _goal_item(cid)
     current = mesh.decision_write_target(cid, gi, require_row=True)
     if current.get("status") != "open":
-        raise mesh.closed_error(current)
+        raise rv.closed_revision(current)
     got = {}
     pin, unread = _repin(current)
 
     def fn(r):
         if r.get("status") != "open":
-            raise mesh.closed_error(r)
+            raise rv.closed_revision(r)
         r["factsRefreshedAt"] = stale.facts_refreshed_at(r)
         got.update(e=rv.apply_revision(r, changes, why, by, source))
         if unread:
