@@ -81,6 +81,17 @@ def move(desk, pane, old, new, script):
         self.assertFalse(any(self.live(desk) for desk in OLD))
         self.assertTrue(self.live("ROUTE"))
 
+    def test_a_row_with_the_pane_of_another_desk(self):
+        roster = self.state / "roster.json"
+        good, pane = roster.read_text(), self.roster()["WATCH"]["pane"]
+        roster.write_text(json.dumps({**json.loads(good), "WATCH": {**json.loads(good)["WATCH"], "pane": self.roster()["LEARN"]["pane"]}}))
+        before = self.files(), self.panes()
+        self.refused("WATCH runs, but not in the pane its roster row names")
+        self.assertEqual((self.files(), self.panes()), before)
+        roster.write_text(good)
+        self.ok()  # the control: the right pane
+        self.assertNotIn(pane, self.panes())
+
     def test_a_row_that_says_parked(self):
         rows = self.roster()
         rows["WATCH"]["status"] = "parked"
