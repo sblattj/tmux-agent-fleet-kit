@@ -12,6 +12,10 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from no_host_tick import no_host_tick  # noqa: E402
+from own_tmux import kill_own_tmux  # noqa: E402
+
 LIB = os.path.join(HERE, "..", "lib")
 
 STUB = r'''#!/bin/sh
@@ -41,7 +45,7 @@ class Schedule(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="fleet-sched-")
         self.state, self.stub = os.path.join(self.tmp, "state"), os.path.join(self.tmp, "stub")
         self.kit = os.path.join(self.tmp, "kit")
-        for d in (self.state, self.stub, os.path.join(self.tmp, "home"), os.path.join(self.kit, "bin")):
+        for d in (self.state, self.stub, os.path.join(self.kit, "bin")):
             os.makedirs(d)
         shutil.copytree(LIB, os.path.join(self.kit, "lib"), ignore=shutil.ignore_patterns("__pycache__"))
         self.version("1.0.0")
@@ -50,9 +54,9 @@ class Schedule(unittest.TestCase):
             f.write(STUB)
         os.chmod(fleet, 0o755)
         self.sock = "fleet-sched-%d-%d" % (os.getpid(), time.monotonic_ns() % 10 ** 6)
-        self.env = {"PATH": os.environ["PATH"], "HOME": os.path.join(self.tmp, "home"), "TMPDIR": self.tmp,
-                    "FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_TMUX_SESSION": "t",
-                    "FLEET_SCHEDULE_SCALE": "0.01", "STUB_DIR": self.stub, "FLEET_ROLE": "", "LC_ALL": "C"}
+        self.env = no_host_tick({"PATH": os.environ["PATH"], "TMPDIR": self.tmp}, self.tmp)
+        self.env.update({"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_TMUX_SESSION": "t",
+                         "FLEET_SCHEDULE_SCALE": "0.01", "STUB_DIR": self.stub, "FLEET_ROLE": "", "LC_ALL": "C"})
         self.roster({"ROUTE": {"cli": "claude", "status": "live"}})
         self.put("watch.json", {"prSweep": {"lanes": True}})
         self.py = os.path.join(self.kit, "lib", "fleet_schedule.py")
@@ -65,11 +69,11 @@ class Schedule(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
             p.wait()
-        subprocess.run(["tmux", "-L", self.sock, "kill-server"], env=self.env, capture_output=True)
         for ln in self.lines("children"):
             if alive(ln):
                 os.kill(int(ln), signal.SIGKILL)
         shutil.rmtree(self.tmp, ignore_errors=True)
+        kill_own_tmux(self.sock)
 
     def put(self, name, val):
         with open(os.path.join(self.state, name), "w") as f:
