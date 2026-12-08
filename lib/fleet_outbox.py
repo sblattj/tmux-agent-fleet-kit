@@ -831,17 +831,21 @@ def cmd_sync(a):
             if not r.get("flag"):
                 m.pop("flag", None)
         # compose-box text no draft owns: one orphan row per chat, cleared once nothing sits there
-        owned = {(m.get("chat"), m.get("sha")) for m in d.values() if m.get("state") == "staged"}
+        owned = {(m.get("chat"), m.get("sha")) for m in d.values()
+                 if m.get("state") == "staged" and not m.get("orphan")}
+        staged_chats = {chat for chat, _ in owned}
         live = set()
         for c in compose:
-            if (c.get("chat"), c.get("sha")) in owned or (not c.get("sha") and any(
-                    m.get("chat") == c["chat"] and m.get("state") == "staged" for m in d.values())):
+            if ((c["chat"], c.get("sha")) in owned
+                    or (not c.get("sha") and c["chat"] in staged_chats)):
                 continue
             oid = "compose:%s" % re.sub(r"[^A-Za-z0-9._@-]", "_", c["chat"])[:100]
             live.add(oid)
             previous = d.get(oid)
-            if (not previous or previous.get("composeCleared")
-                    or (previous.get("orphan") and c.get("sha") and c["sha"] != previous.get("sha"))):
+            sha = c.get("sha")
+            changed_or_unknown = previous and previous.get("orphan") and (
+                sha != previous.get("sha") if sha else previous["state"] == "dropped")
+            if not previous or previous.get("composeCleared") or changed_or_unknown:
                 d[oid] = {"id": oid, "chat": c["chat"], "state": "staged", "orphan": True, "sha": c.get("sha"),
                           "line": (c.get("line") or "")[:80], "createdAt": iso(), "updatedAt": iso(),
                           "source": "compose"}
@@ -975,6 +979,9 @@ TOKENS = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|"
     r"sk-(?:proj-)?[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
     r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)")
+WEB_HOST = re.compile(
+    r"(?i)(?:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})|"
+    r"(?:[0-9]{1,3}\.){3}[0-9]{1,3})(?::[0-9]{1,5})?(?:[/?#].*)?")
 URL_AUTH = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://(?P<value>[^\s/@:]+:[^\s/@]+)@")
 TERMINAL = ".!?,;:"
 WRAPPERS = "'\x22\x60([{<"
@@ -1017,7 +1024,7 @@ def credential_spans(text):
         in_amount = (payment_context or bool(AMOUNT_CONTEXT.search(token))
                      or any(unicodedata.category(char) == "Sc" for char in token))
         payment_context = in_amount and token[-1] not in ".!?;"
-        if not printable_ascii(token) or in_amount or token.lstrip(WRAPPERS).startswith("@"):
+        if not printable_ascii(token) or in_amount:
             continue
         if "://" in token:
             credentials = URL_AUTH.search(token)
@@ -1031,7 +1038,7 @@ def credential_spans(text):
         cue = cues.get(cue_start)
         value = text[cue_start:end] if cue else token
         start = cue_start if cue else start
-        if value.lstrip(WRAPPERS).startswith("@"):
+        if "@" in token or value.lstrip(WRAPPERS).lower().startswith(("www.", "//")):
             continue
         trimmed = value.rstrip(TERMINAL)
         quoted = value[0] in "'\x22\x60"
@@ -1041,7 +1048,7 @@ def credential_spans(text):
             start += 1
             value = trimmed[1:-1]
         core = value.strip(WRAPPERS + "])}>" + TERMINAL)
-        if (not core or ORDINARY_WORD.fullmatch(value.rstrip(TERMINAL))
+        if (not core or WEB_HOST.fullmatch(core) or ORDINARY_WORD.fullmatch(value.rstrip(TERMINAL))
                 or (ORDINARY_NUMBER.fullmatch(core) and not CODE_NUMBER.fullmatch(core))):
             continue
         known = TOKENS.fullmatch(core)
@@ -1430,7 +1437,14 @@ def prepare_snapshot(stack, ap, text, files):
     return receipt, lease.fileno()
 
 
-ERROR_ID = re.compile(r"(?i)^(?:err(?:or)?|timeout|timed[-_ ]out|fail(?:ed|ure)?|warn(?:ing)?)(?![a-z])")
+ERROR_PREFIX = re.compile(r"(?i)^(?:err(?:or)?|timeout|timed[-_ ]*out|fail(?:ed|ure)?|warn(?:ing)?)(?![a-z])")
+ERROR_WORD = re.compile(
+    r"(?i)(?<![a-z])(?:err(?:or)?|http|status|denied|unauthori[sz]ed|not[-_. ]*sent|"
+    r"cancel(?:l?ed)?|exit|timeout|timed[-_. ]*out|fail(?:ed|ure)?|warn(?:ing)?)(?![a-z])")
+
+
+def error_id(value):
+    return ERROR_PREFIX.match(value.lstrip()) or (any(c.isdigit() for c in value) and ERROR_WORD.search(value))
 
 
 def confirmed_message(out):
@@ -1438,18 +1452,20 @@ def confirmed_message(out):
     try:
         result = json.loads(last)
     except ValueError:
-        if (not ERROR_ID.match(last) and re.fullmatch(r"[A-Za-z0-9:@.#/_-]{1,200}", last)
+        if (not error_id(last) and re.fullmatch(r"[A-Za-z0-9:@.#/_-]{1,200}", last)
                 and any(c.isdigit() for c in last)):
             return last
     else:
         if type(result) is int and result >= 0:
             return last
         if isinstance(result, dict) and result.get("ok") is not False and result.get("sent") is not False:
-            for key in ("messageId", "message_id", "mid"):
-                mid = result.get(key)
+            if any(key.lower() in ("error", "errors") for key in result):
+                raise Fail("send adapter did not confirm delivery")
+            ids = [result.get(key) for key in ("messageId", "message_id", "mid")]
+            if any(isinstance(mid, str) and error_id(mid) for mid in ids):
+                raise Fail("send adapter did not confirm delivery")
+            for mid in ids:
                 if isinstance(mid, str) and mid.strip():
-                    if ERROR_ID.match(mid.lstrip()):
-                        raise Fail("send adapter did not confirm delivery")
                     return mid
                 if type(mid) is int and mid >= 0:
                     return str(mid)
