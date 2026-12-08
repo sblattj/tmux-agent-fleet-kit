@@ -430,7 +430,7 @@ def settle(cfg):
         return "answer not applied: %s: %s" % (type(e).__name__, str(e)[:160])
 
 
-def ask_now(cfg):
+def ask_now(cfg, names=None):
     """Open one call when the lists differ in a way not asked before. Returns a line or None. Never raises."""
     try:
         import fleet_mesh as mesh
@@ -438,7 +438,9 @@ def ask_now(cfg):
             ask = _load_ask()
             if ask.get("pending"):
                 return None  # one call at a time
-            diffs = _to_ask(ask, differences(cfg, _ensure(cfg)))
+            doc = _ensure(cfg)
+            active = cfg if names is None else {n: cfg[n] for n in names if n in cfg}
+            diffs = _to_ask(ask, differences(active, doc))
             if not diffs:
                 return None
             rows, more = offer(diffs)
@@ -467,7 +469,7 @@ def scheduled(cfg, names):
     except Exception:
         pass
     errs = refresh(cfg, names)
-    return ask_now(cfg), errs
+    return ask_now(cfg, names), errs
 
 
 # --- the human's own verbs -------------------------------------------------------------------------------------
@@ -567,18 +569,19 @@ def main(argv):
     sp.add_parser("ask")
     a = ap.parse_args(argv)
     try:
-        cfg = I.load_config(I.config_path())
+        cfg, switches = I.load_config(I.config_path())
+        enabled = [n for n, src in cfg.items() if switches[src["kind"]]]
         if a.cmd in ("accept", "drop"):
             doc = curate(cfg, "+" if a.cmd == "accept" else "-", a.source, a.ids, getattr(a, "all", False))
             print("\n".join(render_accepted(cfg, doc)))
             return 0
         rc = 0
         if a.cmd == "ask" or (a.cmd == "suggested" and a.refresh):
-            for n, e in refresh(cfg, force=a.cmd == "suggested"):
+            for n, e in refresh(cfg, enabled, force=a.cmd == "suggested"):
                 sys.stderr.write("INBOX-ERR %s %s\n" % (n, e))
                 rc = 0 if a.cmd == "ask" else 1
         if a.cmd == "ask":
-            said = [x for x in (settle(cfg), ask_now(cfg)) if x]
+            said = [x for x in (settle(cfg), ask_now(cfg, enabled)) if x]
             print("\n".join(said) or "nothing to ask")
             return rc
         doc, _ = load(cfg)
