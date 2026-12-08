@@ -156,7 +156,8 @@ CREATE TABLE IF NOT EXISTS actions (
     id INTEGER PRIMARY KEY, pr TEXT NOT NULL, call TEXT NOT NULL REFERENCES grants(call),
     action TEXT NOT NULL, head TEXT NOT NULL, rulesets TEXT, at TEXT NOT NULL,
     outcome TEXT NOT NULL, finished_at TEXT, host_id TEXT, detail TEXT,
-    request_key TEXT, intent_hash TEXT, body_hash TEXT, event TEXT, marker TEXT, classic_protection TEXT, base TEXT
+    request_key TEXT, intent_hash TEXT, body_hash TEXT, event TEXT, marker TEXT,
+    author_id INTEGER, classic_protection TEXT, base TEXT
 );
 CREATE INDEX IF NOT EXISTS action_requests ON actions(pr, request_key);
 """
@@ -218,6 +219,8 @@ def connect():
             for name in ("request_key", "intent_hash", "body_hash", "event", "marker", "classic_protection", "base"):
                 if name not in columns:
                     db.execute(f"ALTER TABLE actions ADD COLUMN {name} TEXT")
+            if "author_id" not in columns:
+                db.execute("ALTER TABLE actions ADD COLUMN author_id INTEGER")
             db.execute("CREATE INDEX IF NOT EXISTS action_requests ON actions(pr, request_key)")
     except (sqlite3.Error, Refused) as exc:
         if db is not None:
@@ -355,8 +358,10 @@ class Closed(Refused):
 class GitHub:
     hostname = "github.com"
 
-    def gh(self, cmd, data=None, *, cwd=None, checks=False):
+    def gh(self, cmd, data=None, *, cwd=None, checks=False, owner=None):
         env = dict(os.environ, GH_DEBUG="", GH_PROMPT_DISABLED="1", GH_HOST=self.hostname)
+        if owner is not None:
+            env["GH_OWNER"] = owner
         try:
             result = subprocess.run(["gh", *cmd], input=json.dumps(data) if data is not None else "",
                                     capture_output=True, text=True, timeout=20, env=env, cwd=cwd)
@@ -380,14 +385,15 @@ class GitHub:
                             status=int(statuses[-1]) if statuses else 0)
         return result.stdout
 
-    def api(self, endpoint, method="GET", data=None, pages=False):
+    def api(self, endpoint, method="GET", data=None, pages=False, *, owner=None):
         cmd = ["api", "--hostname", self.hostname, "--method", method,
                "-H", "X-GitHub-Api-Version: 2026-03-10", endpoint]
         if pages:
             cmd.extend(["--paginate", "--slurp"])
         if data is not None:
             cmd.extend(["--input", "-"])
-        raw = self.gh(cmd, data)
+        # For /user, give owner-aware wrappers the PR owner without a cwd remote taking precedence.
+        raw = self.gh(cmd, data, owner=owner, cwd="/" if owner is not None else None)
         try:
             out = json.loads(raw)
             if pages:
@@ -397,6 +403,17 @@ class GitHub:
             return out
         except ValueError as exc:
             raise HostError("GitHub returned an unreadable response") from exc
+
+    def posting_account(self, key):
+        owner = key.split("/", 1)[0]
+        try:
+            user = self.api("user", owner=owner)
+        except HostError as exc:
+            raise HostError(f"GitHub could not verify the posting account: {exc}") from exc
+        author_id = user.get("id") if isinstance(user, dict) else None
+        if type(author_id) is not int or author_id < 1:
+            raise HostError("GitHub could not verify the posting account")
+        return author_id
 
     def open_pr(self, key, since):
         repo, number = key.split("#")
@@ -542,6 +559,9 @@ class GitHub:
         if not receipt["marker"]:
             # A matching base ref, or a closed PR, alone cannot identify who wrote it.
             return None
+        expected_author = receipt["author_id"]
+        if type(expected_author) is not int or expected_author < 1:
+            raise HostError("receipt has no verified posting account; check GitHub and use resolve")
         marker = marked_body(None, receipt["marker"])
         target = {}
         if action in ("review", "approve"):
@@ -560,6 +580,12 @@ class GitHub:
         if len(matches) != 1:
             raise HostError("GitHub returned an ambiguous match for the action marker")
         match = matches[0]
+        user = match.get("user")
+        author_id = user.get("id") if isinstance(user, dict) else None
+        if type(author_id) is not int or author_id < 1:
+            raise HostError("GitHub could not verify the author of the marked post")
+        if author_id != expected_author:
+            raise HostError("the marked post's author differs from the posting account")
         host_id = match.get("id")
         if type(host_id) is not int or host_id < 1 or any(match.get(k) != v for k, v in target.items()):
             raise HostError("no matching GitHub confirmation for the action marker")
@@ -722,6 +748,9 @@ def run(db, authority, key, options, host):
         raise
 
     marker = (retry_marker or uuid4().hex) if action not in WRITES_BASE else None
+    author_id = host.posting_account(key) if marker else None
+    if retry_marker and author_id != previous["author_id"]:
+        raise Refused("GitHub posting account changed since the previous attempt")
     event = "APPROVE" if action == "approve" else options.event
     # Reopen under the receipt lock. A connection from before preflight can still write after chmod.
     with write(db, busy_message=RECEIPTS_BUSY), connect_authority() as current_authority, \
@@ -747,10 +776,10 @@ def run(db, authority, key, options, host):
             raise Refused("PR head differs from the head supplied by the caller")
         receipt = db.execute(
             """INSERT INTO actions (pr, call, action, head, base, rulesets, classic_protection, at, outcome,
-                                    request_key, intent_hash, body_hash, event, marker)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?, ?, ?)""",
+                                    request_key, intent_hash, body_hash, event, marker, author_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?, ?, ?, ?)""",
             (key, original["call"], action, head, base, json.dumps(rulesets), json.dumps(classic),
-             now(), options.request_id, intent, body_hash, event, marker)).lastrowid
+             now(), options.request_id, intent, body_hash, event, marker, author_id)).lastrowid
 
     try:
         host_id = host.submit(key, action, head, base, options, marker)

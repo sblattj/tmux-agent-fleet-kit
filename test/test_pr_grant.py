@@ -36,6 +36,7 @@ HEAD = "a" * 40
 NEXT = "b" * 40
 THEN = "2026-01-01T00:00:00Z"
 YES = "Yes, grant standing PR actions"
+POSTER = {"id": 31}
 
 
 FAKE = """#!/usr/bin/env python3
@@ -47,6 +48,9 @@ assert os.environ["GH_HOST"] == "github.com"
 args = sys.argv[1:]
 if "--repo" in args:
     owner = args[args.index("--repo") + 1].split("/")[0]
+elif args[-1] == "user":
+    assert Path.cwd() == Path("/")
+    owner = os.environ["GH_OWNER"]
 elif args[:2] == ["api", "graphql"]:
     owner = next(arg.split("=", 1)[1] for arg in args if arg.startswith("owner="))
 else:
@@ -115,7 +119,7 @@ class GrantCLI(unittest.TestCase):
         self.env.update(PATH=f"{self.root}:{os.environ['PATH']}", FLEET_STATE=str(self.state),
                         GH_HOST="elsewhere.invalid", FIXTURE=str(self.fixture), REQUESTS=str(self.requests), READY=str(self.ready),
                         RELEASE=str(self.release))
-        self.responses = {}
+        self.responses = {"GET user": POSTER}
         self.failures = {}
         self.pr_path = f"{REPO}/pulls/12"
         self.rules_path = f"{REPO}/rules/branches/release%2Fv1?per_page=100"
@@ -757,7 +761,9 @@ class GrantCLI(unittest.TestCase):
         self.responses[f"GET {path}?per_page=100"] = [[{"id": 94, "body": self.body.read_text()}]]
         self.set_pr(NEXT)
         self.cli(*args, error="no matching GitHub confirmation")
-        self.responses[f"GET {path}?per_page=100"][0].append({"id": 95, "body": "Edited on GitHub.\r\n" + posted.splitlines()[-1]})
+        self.responses[f"GET {path}?per_page=100"][0].append({
+            "id": 95, "user": POSTER, "body": "Edited on GitHub.\r\n" + posted.splitlines()[-1],
+        })
         reused = self.cli(*args)
         self.assertEqual(reused, self.cli(*args))
         receipt, = self.cli("log", PR)
@@ -776,7 +782,7 @@ class GrantCLI(unittest.TestCase):
         self.failures.clear()
         posted = self.mutations()[0][2]["body"]
         self.set_pr(NEXT)
-        row = {"id": 95, "body": posted, "state": "APPROVED", "commit_id": NEXT}
+        row = {"id": 95, "body": posted, "user": POSTER, "state": "APPROVED", "commit_id": NEXT}
         self.responses[f"GET {path}?per_page=100"] = [[row]]
         self.cli(*args, error="no matching GitHub confirmation")
         row.update(commit_id=HEAD, state="COMMENTED")
@@ -1139,7 +1145,7 @@ class GrantCLI(unittest.TestCase):
             self.assertIn("action 1 may have been sent", err)
             self.assertIn("retry with the same request ID", err)
         (_, _, posted), = self.mutations()
-        self.responses[f"GET {endpoint}?per_page=100"] = [[{"id": 7, "body": posted["body"]}]]
+        self.responses[f"GET {endpoint}?per_page=100"] = [[dict(id=7, body=posted["body"], user=POSTER)]]
         self.assertEqual(self.cli(*args)["outcome"], "succeeded")
         self.assertEqual(len(self.mutations()), 1)
 
@@ -1178,25 +1184,27 @@ class GrantCLI(unittest.TestCase):
                     with self.subTest("ambiguous marker search"):
                         self.cli(*args, request_id, error="ambiguous match")
                         self.assertEqual(len(self.mutations()), before)
-                self.responses[listing] = [[{"id": 7, "body": body}]] if posted else [[]]
+                self.responses[listing] = [[{"id": 7, "body": body, "user": POSTER}]] if posted else [[]]
                 result = self.cli(*args, request_id)
                 self.assertEqual(result["host_id"], "7" if posted else "8")
                 self.assertEqual(len(self.mutations()), before if posted else before + 1)
                 if not posted:
                     self.assertEqual(self.mutations()[-1][2]["body"], body)
 
-    def test_refused_replies_reviews_and_approvals_check_the_marker(self):
-        self.grant()
+    def review_post_cases(self):
         replies = f"{self.pr_path}/comments"
         reviews = f"{self.pr_path}/reviews"
-        cases = (
+        return (
             ("reply", ("--comment-id", "11", "--body-file", str(self.body)),
              f"{replies}/11/replies", replies, {"in_reply_to_id": 11}),
             ("review", ("--head", HEAD, "--event", "COMMENT", "--body-file", str(self.body)),
              reviews, reviews, {"commit_id": HEAD, "state": "COMMENTED"}),
             ("approve", ("--head", HEAD), reviews, reviews, {"commit_id": HEAD, "state": "APPROVED"}),
         )
-        for action, flags, endpoint, listing, fields in cases:
+
+    def test_refused_replies_reviews_and_approvals_check_the_marker(self):
+        self.grant()
+        for action, flags, endpoint, listing, fields in self.review_post_cases():
             with self.subTest(action=action):
                 args = ("run", PR, action, *flags, "--request-id", action)
                 submit = f"POST {endpoint}"
@@ -1213,12 +1221,87 @@ class GrantCLI(unittest.TestCase):
                     self.assertEqual(len(self.mutations()), before)
                 del self.failures[search]
                 mismatched = {"in_reply_to_id": 12} if action == "reply" else {"commit_id": NEXT}
-                self.responses[search] = [[{**fields, **mismatched, "id": 7, "body": body}]]
+                self.responses[search] = [[{**fields, **mismatched, "id": 7, "body": body, "user": POSTER}]]
                 self.cli(*args, error="no matching GitHub confirmation")
                 self.assertEqual(len(self.mutations()), before)
-                self.responses[search] = [[dict(fields, id=7, body=body)]]
+                self.responses[search] = [[dict(fields, id=7, body=body, user=POSTER)]]
                 self.assertEqual(self.cli(*args)["host_id"], "7")
                 self.assertEqual(len(self.mutations()), before)
+
+    def test_copied_marker_with_original_deleted_cannot_settle_receipt(self):
+        self.grant()
+        comments = f"{REPO}/issues/12/comments"
+        cases = (("comment", ("--body-file", str(self.body)), comments, comments, {}),
+                 *self.review_post_cases())
+        for action, flags, endpoint, listing, fields in cases:
+            with self.subTest(action=action):
+                args = ("run", PR, action, *flags, "--request-id", action)
+                submit = f"POST {endpoint}"
+                search = f"GET {listing}?per_page=100"
+                self.failures[submit] = 422
+                self.cli(*args, error="refused")
+                del self.failures[submit]
+                before = len(self.mutations())
+                original = dict(fields, id=7, body=self.mutations()[-1][2]["body"], user=POSTER)
+                copied = dict(original, id=99, user={"id": 78})
+                self.responses[search] = [[copied]]
+                self.cli(*args, error="author differs from the posting account")
+                self.responses[search] = [[dict(copied, user=None)]]
+                self.cli(*args, error="could not verify the author")
+                self.assertEqual(self.cli("log", PR)[-1]["outcome"], "refused")
+                self.assertEqual(len(self.mutations()), before)
+                self.responses[search] = [[original]]
+                self.assertEqual(self.cli(*args)["host_id"], "7")
+                self.assertEqual(len(self.mutations()), before)
+
+    def test_unreadable_or_changed_posting_account_cannot_send(self):
+        self.grant()
+        endpoint = f"{REPO}/issues/12/comments"
+        args = ("run", PR, "comment", "--body-file", str(self.body), "--request-id", "identity")
+        self.responses["GET user"] = {"id": True}
+        self.cli(*args, error="could not verify the posting account")
+        self.assertEqual(self.mutations(), [])
+        self.failures["GET user"] = 502
+        self.cli(*args, error="could not verify the posting account")
+        self.assertEqual(self.mutations(), [])
+        del self.failures["GET user"]
+        self.responses["GET user"] = POSTER
+        self.failures["POST " + endpoint] = 422
+        self.cli(*args, error="refused")
+        del self.failures["POST " + endpoint]
+        self.responses[f"GET {endpoint}?per_page=100"] = [[]]
+        self.responses["GET user"] = {"id": 78}
+        self.cli(*args, error="posting account changed")
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_parallel_retry_after_4xx_resends_each_action_once(self):
+        self.grant()
+        for action, flags, endpoint, listing, _ in self.review_post_cases():
+            with self.subTest(action=action):
+                args = ("run", PR, action, *flags, "--request-id", action)
+                submit = f"POST {endpoint}"
+                self.failures[submit] = 422
+                self.cli(*args, error="refused")
+                del self.failures[submit]
+                before = len(self.mutations())
+                body = self.mutations()[-1][2]["body"]
+                self.responses[f"GET {listing}?per_page=100"] = [[]]
+                self.responses[submit] = {"id": 8, "commit_id": HEAD}
+                with self.held_cli(args, endpoint) as retry:
+                    cmd = [str(FLEET), "pr-grant", *args]
+                    with subprocess.Popen(cmd, env=self.env, text=True, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE) as concurrent:
+                        out, err = concurrent.communicate(timeout=3)
+                    self.assertNotEqual(concurrent.returncode, 0, out)
+                    self.assertIn("no matching GitHub confirmation", err)
+                    self.release.touch()
+                    out, err = retry.communicate(timeout=3)
+                    self.assertEqual(retry.returncode, 0, err)
+                result = json.loads(out)
+                self.assertEqual(result["host_id"], "8")
+                self.assertEqual(self.cli(*args), result)
+                self.assertEqual(len(self.mutations()), before + 1)
+                self.assertEqual(self.mutations()[-1][2]["body"], body)
 
     def test_operator_resolves_ambiguous_refused_comment_without_sending(self):
         self.grant()
