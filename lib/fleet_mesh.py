@@ -8,11 +8,13 @@ Python 3.9+ stdlib only. See INTERFACES.md for the contract.
 """
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import datetime
+import errno
 import fcntl
 import hashlib
 import http.client
+import io
 import json
 import math
 import os
@@ -28,6 +30,12 @@ from functools import lru_cache
 import unicodedata
 import urllib.request
 import uuid
+
+# Some callers load this file by absolute path rather than as a package.
+_lib = os.path.dirname(os.path.abspath(__file__))
+if _lib not in sys.path:
+    sys.path.insert(0, _lib)
+import fleet_decision_store as decision_store
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL = "2025-06-18"
@@ -3032,8 +3040,8 @@ def _decisions_path():
     return os.path.join(state_dir(), "decisions.jsonl")
 
 
-def decisions(*, path=None):
-    return _with_decisions(lambda rows: rows, write=False, path=path)
+def decisions(*, path=None, repair=True):
+    return _with_decisions(lambda rows: rows, write=False, path=path, repair=repair)
 
 
 def _idnum(did):
@@ -3288,7 +3296,7 @@ def _notify_decision_damage(damaged):
                 pass
 
 
-def _with_decisions(fn, write=True, *, with_damage=False, path=None):
+def _with_decisions(fn, write=True, *, with_damage=False, path=None, repair=True):
     """Take the stable lock first, then the inode lock used by older servers."""
     path = os.fspath(_decisions_path() if path is None else path)
     if not write and not os.path.exists(path):
@@ -3297,29 +3305,39 @@ def _with_decisions(fn, write=True, *, with_damage=False, path=None):
     try:
         if write:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path + ".lock", "a") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            lock_file = open(path + ".lock", "a" if write or repair else "rb")
+        except OSError as exc:
+            if write or exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM, errno.EROFS, errno.ENOSPC, errno.EDQUOT):
+                raise
+            # A read can still use the shared legacy inode lock when the
+            # directory cannot create the 1.0 sidecar lock file.
+            lock_file = nullcontext()
+        with lock_file as lock:
+            if lock is not None:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             if write:
-                stream = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+b")
+                stream = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+b", buffering=0)
             else:
                 try:
-                    stream = open(path, "rb")
+                    stream = open(path, "r+b" if repair else "rb", buffering=0)
                 except FileNotFoundError:
                     return fn([], []) if with_damage else fn([])
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                        raise
+                    stream = open(path, "rb", buffering=0)
             with stream:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-                rows, damaged = _read_decision_rows(stream, path=path)
+                original = decision_store.recover(stream, path, repair=stream.writable(), report=log, required=write)
+                rows, damaged = _read_decision_rows(io.BytesIO(original), path=path)
                 out = fn(rows, damaged) if with_damage else fn(rows)
                 if write:
                     try:
                         data = _decision_store_text(rows, damaged)
                     except (RecursionError, ValueError, TypeError) as exc:
                         raise Refused("could not serialize decisions.jsonl. Store left unchanged: %s" % exc) from exc
-                    stream.seek(0)
-                    stream.write(data)
-                    stream.truncate()
-                    stream.flush()
-                    os.fsync(stream.fileno())
+                    decision_store.commit(stream, path, original, data, log)
                 return out
     finally:
         if write and damaged:

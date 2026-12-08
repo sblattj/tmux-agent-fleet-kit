@@ -788,16 +788,12 @@ def open_calls(ids):
         return []
     rows = {}
     try:
-        with open(os.path.join(state_dir(), "decisions.jsonl")) as f:
-            for ln in f:
-                try:
-                    r = json.loads(ln)
-                except ValueError:
-                    continue
-                if isinstance(r, dict):
-                    for i in [r.get("id")] + list(r.get("aliases") or []):
-                        if i:
-                            rows[i] = r
+        import fleet_mesh
+        for row in fleet_mesh.decisions(path=os.path.join(state_dir(), "decisions.jsonl"), repair=False):
+            if isinstance(row, dict):
+                for cid in [row.get("id")] + list(row.get("aliases") or []):
+                    if cid:
+                        rows[cid] = row
     except OSError:
         return []
     return [c for c in ids if (rows.get(c) or {}).get("status") == "open"]

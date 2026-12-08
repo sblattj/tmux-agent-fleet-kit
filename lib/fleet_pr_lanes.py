@@ -469,20 +469,16 @@ def target_for(s, role, key, rows):
 def decision_rows():
     """The calls, each line on its own: one that can't be read is skipped, and a field of the wrong type is empty."""
     try:
-        with open(os.path.join(state_dir(), "decisions.jsonl"), "rb") as f:
-            lines = f.read().splitlines()
-    except FileNotFoundError:
-        return []
-    except OSError as e:
-        raise Held("the decisions store can't be read: %s" % e) from e
+        import fleet_mesh
+        rows = fleet_mesh.decisions(path=os.path.join(state_dir(), "decisions.jsonl"), repair=False)
+    except OSError as exc:
+        raise Held("the decisions store can't be read: %s" % exc) from exc
     out = []
-    for ln in lines:
-        with contextlib.suppress(ValueError, RecursionError):
-            r = json.loads(ln.decode("utf-8"))
-            if isinstance(r, dict) and is_text(r.get("id")):
-                lists = {k: [v for v in r[k] if is_text(v)] if isinstance(r.get(k), list) else [] for k in ("aliases", "askers")}
-                texts = {k: r[k] if is_text(r.get(k)) else "" for k in ("from", "status", "at", "answeredAt")}
-                out.append(dict(r, **lists, **texts))
+    for r in rows:
+        if isinstance(r, dict) and is_text(r.get("id")):
+            lists = {k: [v for v in r[k] if is_text(v)] if isinstance(r.get(k), list) else [] for k in ("aliases", "askers")}
+            texts = {k: r[k] if is_text(r.get(k)) else "" for k in ("from", "status", "at", "answeredAt")}
+            out.append(dict(r, **lists, **texts))
     return out
 
 

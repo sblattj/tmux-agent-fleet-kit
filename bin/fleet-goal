@@ -350,15 +350,12 @@ def closed_without_answer(ids):
     """Closed-as-overtaken or dropped tabled calls (including aliases); the asker's goal may still say open."""
     out = {}
     try:
-        with open(os.path.join(state_root(), 'decisions.jsonl')) as fh:
-            lines = fh.read().split('\n')
+        sys.path.insert(0, os.path.realpath(os.environ['FLEET_GOAL_LIB']))
+        import fleet_mesh
+        rows = fleet_mesh.decisions(path=os.path.join(state_root(), 'decisions.jsonl'), repair=False)
     except (OSError, ValueError):
         return out
-    for ln in lines:
-        try:
-            r = json.loads(ln)
-        except ValueError:
-            continue
+    for r in rows:
         if not isinstance(r, dict):
             continue
         for i in [r.get('id')] + list(r.get('aliases') or []):
