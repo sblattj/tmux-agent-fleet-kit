@@ -217,6 +217,9 @@ class ReplayCallBesideClaims(BoundedCase):
         box.start(self.there)
         box.expect(self.here, A.OTHER, "owner", self.there.name)
 
+        sent = box.cache(self.there, self.here, "outgoing.json")
+        self.assertTrue(A.wait_for(lambda: "wire" not in json.loads(sent.read_text())
+                                   and json.loads(sent.read_text()).get("refused") is False, 30), self.there.log())
         box.stop(self.here)
         checkpoint = box.cache(self.here, self.there, "checkpoint.json")
         kept = checkpoint.read_bytes()
