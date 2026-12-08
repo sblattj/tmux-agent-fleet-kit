@@ -68,6 +68,11 @@ FAKE_CODEX = r'''#!/bin/sh
 if test -f "$FLEET_STATE/reject-wakes"; then
     exit 1
 fi
+if test -f "$FLEET_STATE/block-wake"; then
+    touch "$FLEET_STATE/wake-entered"
+    while test -f "$FLEET_STATE/block-wake"; do sleep 0.05; done
+    exit 1
+fi
 printf '%s\n' "$*" >> "$FLEET_STATE/transport"
 '''
 
@@ -185,6 +190,341 @@ class PollerCLI(unittest.TestCase):
     def assert_seen(self, count):
         self.assertEqual(len(self.inbox("test-poll-a")), count)
 
+    def loop(self, *args, rc=0):
+        proc = subprocess.run([str(FLEET), "pr-loop", *args], env=self.env, capture_output=True,
+                              text=True, timeout=15)
+        self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def goal_pass(self, key, *, host="gitlab", host_name="lab"):
+        import inspect
+        import re
+        import shlex
+        import sys
+        sys.path.insert(0, str(ROOT / "lib"))
+        import fleet_pr_loop
+        named = {"host_name": host_name} if "host_name" in inspect.signature(fleet_pr_loop.goal_doc).parameters else {}
+        goal = fleet_pr_loop.goal_doc(key, "author", "test-poll-a", host=host, **named)
+        title = goal["phases"][0]["title"]
+        snapshot_command = shlex.split(re.search(r"`([^`]+) > SNAP.json`", title)[1])
+        snap = json.loads(self.loop(*snapshot_command[2:]))
+        self.put("lane-snap", snap)
+        update = re.search(r"`fleet pr-loop (update [^`]+)`", goal["phases"][1]["title"])[1]
+        return snap, self.loop(*shlex.split(update.replace("SNAP.json", str(self.state / "lane-snap"))))
+
+    def kill_before_delivery(self):
+        block = self.state / "block-wake"
+        block.touch()
+        proc = subprocess.Popen([str(FLEET), "pr-loop", "poll", "run", "--interval", "2"],
+                                env=self.env, start_new_session=True,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 5
+            while not (self.state / "wake-entered").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue((self.state / "wake-entered").exists())
+            self.assertFalse(self.lines("transport"))
+        finally:
+            import signal
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+            block.unlink()
+
+    def wake_flow(self, reason, failure, expected):
+        key, path, url, routes, _hits, pr = self.gitlab(
+            role="reviewer" if reason == "new-commit-after-approval" else "author")
+        wrong, wrong_routes, wrong_hits = self.http()
+        self.add_host("gitlab", api=wrong, name="other")
+        wrong_routes[path] = (200, {"state": "merged", "sha": SHA})
+        registry = self.get("pr-loops.json")
+        registry["loops"][key].update(hostName="lab", url=pr["web_url"])
+        self.put("pr-loops.json", registry)
+        if reason == "new-commit-after-approval":
+            routes[path + "/approvals"] = (200, {"approved_by": [
+                {"user": {"username": "fixture-author"}, "commit_sha": SHA}]})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        before, _ = self.goal_pass(key)
+        if reason == "first-comment":
+            routes[path + "/discussions"] = (200, [{"id": "note", "individual_note": True, "notes": [
+                {"id": 1, "body": "Follow up", "author": {"username": "reviewer"}}]}])
+        elif reason == "new-commit-after-approval":
+            pr["sha"] = "b" * 40
+        elif reason == "needs-work":
+            pr["detailed_merge_status"] = "requested_changes"
+        elif reason == "checks-red":
+            pr["head_pipeline"] = {"status": "failed"}
+        elif reason == "ready":
+            pr.update(detailed_merge_status="mergeable", head_pipeline={"status": "success"})
+            routes[path + "/approvals"] = (200, {"approved_by": [{"user": {"username": "reviewer"}}]})
+        else:
+            pr["state"] = "closed"
+
+        if failure == "reject":
+            (self.state / "reject-wakes").touch()
+            self.assertGreater(self.fleet("once")["waiting"], 0)
+            (self.state / "reject-wakes").unlink()
+        elif failure == "kill":
+            self.kill_before_delivery()
+
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.assertEqual(len(self.lines("transport")), 1)
+        self.assertTrue(self.inbox("test-poll-a")[0]["text"].endswith(": " + reason))
+        stale = self.state / "before"
+        self.put("before", before)
+        old = self.loop("update", key, str(stale))
+        self.assertIn("state=done" if reason == "closed" else "state=waiting-on-us", old)
+        self.assertIn("reason " + reason, old)
+        after, updated = self.goal_pass(key)
+        self.assertEqual(after.get("wakeReasons"), [reason])
+        self.assertIn("reason " + reason, updated)
+        self.assertIn(expected, updated)
+        fresh = json.loads(self.loop("snapshot", "gitlab", key))
+        self.assertEqual(fresh["wakeEvents"], [])
+        self.assertEqual(wrong_hits, [])
+        self.loop("snapshot", "gitlab", key, "--host-name", "other", rc=1)
+        if reason != "closed":
+            after["pr"]["url"] = wrong + "/example/lab/-/merge_requests/9"
+            self.put("wrong-server", after)
+            self.loop("update", key, str(self.state / "wrong-server"), rc=1)
+        self.assertEqual(self.get("pr-loops.json")["loops"][key]["hostName"], "lab")
+
+    def test_first_comment_round_trip(self):
+        self.wake_flow("first-comment", "reject", "reply on thread")
+
+    def test_reviewed_commit_round_trip(self):
+        self.wake_flow("new-commit-after-approval", "reject", "re-review")
+
+    def test_needs_work_round_trip(self):
+        self.wake_flow("needs-work", "reject", "address the needs-work review")
+
+    def test_checks_red_round_trip(self):
+        self.wake_flow("checks-red", "reject", "fix the failing build")
+
+    def test_ready_round_trip(self):
+        self.wake_flow("ready", "reject", "prepare the merge decision")
+
+    def test_closed_round_trip(self):
+        self.wake_flow("closed", "reject", "state=done")
+
+    def test_first_comment_survives_kill(self):
+        self.wake_flow("first-comment", "kill", "reply on thread")
+
+    def test_reviewed_commit_survives_kill(self):
+        self.wake_flow("new-commit-after-approval", "kill", "re-review")
+
+    def test_needs_work_survives_kill(self):
+        self.wake_flow("needs-work", "kill", "address the needs-work review")
+
+    def test_checks_red_survives_kill(self):
+        self.wake_flow("checks-red", "kill", "fix the failing build")
+
+    def test_ready_survives_kill(self):
+        self.wake_flow("ready", "kill", "prepare the merge decision")
+
+    def test_closed_survives_kill(self):
+        self.wake_flow("closed", "kill", "state=done")
+
+    def test_future_heartbeat_and_active_healthy_pass(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        self.put("api-mode", {})
+        self.fleet("once")
+        healthy = self.get("pr-poller/heartbeat.json")
+        future = dict(healthy, finishedAt="2999-01-01T00:00:00Z")
+        self.put("pr-poller/heartbeat.json", future)
+        self.assertEqual(self.fleet("status", "--max-age", "60", "--json", rc=1)["status"], "degraded")
+
+        import fcntl
+        with (self.state / "pr-poller" / "poll.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            active = dict(healthy, finishedAt=None, lastFinished=healthy)
+            self.put("pr-poller/heartbeat.json", active)
+            self.assertEqual(self.fleet("status", "--json")["status"], "ok")
+        self.assertEqual(self.fleet("status", "--json", rc=1)["status"], "degraded")
+
+    def test_unknown_merge_readiness_retry_roster_and_owner_change(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        pr = {"mergeStateStatus": "UNKNOWN", "reviewDecision": "APPROVED",
+              "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}}
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        snap = json.loads(self.loop("snapshot", "github", FIRST))
+        self.put("normal-pass", snap)
+        self.loop("update", FIRST, str(self.state / "normal-pass"))
+        pr["mergeStateStatus"] = "CLEAN"
+        self.put("api-mode", {"extra": {"1": pr}})
+        roster = self.get("roster.json")
+        (self.state / "roster.json").write_text("{")
+        self.assertGreater(self.fleet("once", rc=1)["errors"], 0)
+        self.put("roster.json", {k: v for k, v in roster.items() if k != "test-poll-a"})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.put("roster.json", roster)
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        registry = self.get("pr-loops.json")
+        registry["loops"][FIRST]["lane"] = "test-poll-b"
+        self.put("pr-loops.json", registry)
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.assertTrue(self.inbox("test-poll-b")[0]["text"].endswith(": ready"))
+
+    def test_reopened_pr_is_read_after_the_low_rate_interval(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        self.put("api-mode", {"1": "CLOSED"})
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        pr = {"commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]}}
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["checked"], 0)
+        doc = self.get("pr-poller/checkpoints.json")
+        doc.setdefault("attempted", {})[FIRST] = {"at": "2000-01-01T00:00:00Z", "order": 1}
+        self.put("pr-poller/checkpoints.json", doc)
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertNotEqual(self.get("pr-loops.json")["loops"][FIRST]["state"], "done")
+        self.assertTrue(self.inbox("test-poll-a")[-1]["text"].endswith(": checks-red"))
+
+    def test_review_bodies_edits_and_no_repeat_when_reviewer_or_page_changes(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        rows = [{"id": "note", "state": "COMMENTED", "body": "Please review this",
+                 "author": {"login": "commenter"}},
+                {"id": "first", "state": "CHANGES_REQUESTED", "author": {"login": "r1"}},
+                {"id": "second", "state": "CHANGES_REQUESTED", "author": {"login": "r2"}}]
+        pr = {"reviews": {"nodes": []}}
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        pr["reviews"]["nodes"] = rows
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertTrue(self.inbox("test-poll-a")[0]["text"].endswith(": first-comment, needs-work"))
+        snap = json.loads(self.loop("snapshot", "github", FIRST))
+        self.put("comment-pass", snap)
+        self.loop("update", FIRST, str(self.state / "comment-pass"))
+        rows[1]["state"] = "APPROVED"
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        pr["reviews"]["nodes"] = rows[1:]
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        pr["reviews"]["nodes"] = rows
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        rows[0]["body"] = "Please review the changed behavior"
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertTrue(self.inbox("test-poll-a")[-1]["text"].endswith(": first-comment"))
+
+    def test_comment_edit_wakes_after_lane_already_replied(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        comments = [{"databaseId": 1, "body": "External comment", "author": {"login": "reviewer"},
+                     "createdAt": "2026-01-01"}, {"databaseId": 2, "body": "Our answer",
+                                                  "author": {"login": "first"}, "createdAt": "2026-01-02"}]
+        pr = {"comments": {"nodes": comments}}
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        comments[0]["body"] = "External comment with a new question"
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        snap = json.loads(self.loop("snapshot", "github", FIRST))
+        self.assertEqual(snap["wakeReasons"], ["first-comment"])
+        self.put("edit-snapshot", snap)
+        result = self.loop("update", FIRST, str(self.state / "edit-snapshot"))
+        self.assertIn("read the comment and draft any reply", result)
+        self.assertEqual(self.fleet("once")["sent"], 0)
+
+    def test_rebind_is_the_only_way_to_change_registered_server(self):
+        key, path, url, routes, hits, pr = self.gitlab()
+        other, other_routes, other_hits = self.http()
+        self.add_host("gitlab", api=other, name="other")
+        registry = self.get("pr-loops.json")
+        registry["loops"][key].update(hostName="lab", url=pr["web_url"])
+        self.put("pr-loops.json", registry)
+        self.assertEqual(self.fleet("once")["checked"], 1)
+        other_url = pr["web_url"].replace(url, other)
+        other_routes.update({"/user": routes["/user"], path + "/approvals": routes[path + "/approvals"],
+                             path + "/discussions": routes[path + "/discussions"],
+                             path: (200, dict(pr, web_url=other_url))})
+        self.loop("snapshot", "gitlab", key, "--host-name", "other", rc=1)
+        self.assertEqual(other_hits, [])
+        self.loop("rebind", key, "gitlab", "--host-name", "other", "--url", other_url)
+        self.assertEqual(json.loads(self.loop("snapshot", "gitlab", key))["pr"]["url"], other_url)
+        self.assertIn(path, other_hits)
+        self.assertEqual(hits.count(path), 1)
+
+    def test_same_host_queue_gives_late_prs_a_turn(self):
+        key, path, url, routes, hits, pr = self.gitlab()
+        keys = ["example/lab#10", "example/lab#11", key]
+        self.tracks(*[(item, {"host": "gitlab", "hostName": "lab", "url": pr["web_url"],
+                              "as": "author", "lane": "test-poll-a"}) for item in keys])
+        for item in keys:
+            ref = path.rsplit("/", 1)[0] + "/" + item.rsplit("#", 1)[1]
+            if item == keys[-1]:
+                routes[ref] = (200, {"state": "merged", "sha": SHA})
+                continue
+
+            def slow_open():
+                time.sleep(0.7)
+                return 200, pr
+            routes.update({ref: slow_open, ref + "/approvals": (200, {"approved_by": []}),
+                           ref + "/discussions": (200, [])})
+
+        # Run the actual poll entry point with the deadline shortened for this fixture.
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import fleet_pr_poller as p; "
+                "p.HOST_BUDGET = 1.1; p.PASS_BUDGET = 2; import fleet_pr_loop as l; l.main(['poll', 'once'])")
+        for _ in keys:
+            proc = subprocess.run(["python3", "-c", code, str(ROOT / "lib")], env=self.env,
+                                  capture_output=True, text=True, timeout=8)
+            self.assertTrue(proc.stdout, proc.stderr)
+        self.assertTrue(all(path.rsplit("/", 1)[0] + "/" + item.rsplit("#", 1)[1] in hits for item in keys))
+        self.assertEqual(self.get("pr-loops.json")["loops"][keys[-1]]["state"], "done")
+
+    def test_repeated_gitlab_page_retains_known_red_check(self):
+        key, path, _url, routes, hits, pr = self.gitlab()
+        pr["head_pipeline"] = {"status": "failed"}
+        repeated = [{"id": str(n), "notes": []} for n in range(100)]
+        routes[path + "/discussions"] = (200, repeated)
+        report = self.fleet("once")
+        self.assertEqual((report["partial"], report["sent"]), (1, 1))
+        self.assertEqual(hits.count(path + "/discussions"), 2)
+        self.assertTrue(self.inbox("test-poll-a")[0]["text"].endswith(": checks-red"))
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        snap = json.loads(self.loop("snapshot", "gitlab", key))
+        self.assertTrue(snap["partialRead"])
+
+    def test_azure_threads_without_paging_retains_known_red_check(self):
+        url, routes, hits = self.http()
+        key, path = "example/project/repo#6", "/project/_apis/git/repositories/repo/pullRequests/6"
+        self.add_host("ado", base=url, org="example", project="project")
+        self.tracks((key, {"host": "ado", "as": "author", "lane": "test-poll-a"}))
+        routes.update({"/_apis/connectionData": (200, {"authenticatedUser": {"id": "fixture-author"}}),
+                       path: (200, {"status": "active", "lastMergeSourceCommit": {"commitId": SHA},
+                                    "createdBy": {"id": "fixture-author"}}),
+                       path + "/threads": (200, {"value": [{"id": n, "comments": []} for n in range(100)]}),
+                       path + "/statuses": (200, {"value": []}),
+                       "/project/_apis/build/builds": (200, {"value": [{"result": "failed"}]})})
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertEqual(hits.count(path + "/threads"), 1)
+        self.assertTrue(self.inbox("test-poll-a")[0]["text"].endswith(": checks-red"))
+
+    def test_pending_ready_is_cancelled_by_definitive_new_facts(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        pr = {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+              "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]}}
+        self.put("api-mode", {"extra": {"1": pr}})
+        (self.state / "reject-wakes").touch()
+        self.assertEqual(self.fleet("once")["waiting"], 1)
+        (self.state / "reject-wakes").unlink()
+        pr["mergeStateStatus"] = "UNKNOWN"
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.assertEqual(len(self.get("pr-poller/checkpoints.json")["prs"][FIRST]["pending"]), 1)
+        pr["mergeStateStatus"] = "DIRTY"
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.assertEqual(self.get("pr-poller/checkpoints.json")["prs"][FIRST]["pending"], [])
+        pr["mergeStateStatus"] = "CLEAN"
+        self.put("api-mode", {"extra": {"1": pr}})
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertEqual(self.fleet("once")["sent"], 0)
+
     def test_gitlab_strict_reads_and_same_head_review_revision(self):
         key, path, _url, routes, _hits, pr = self.gitlab()
         pr["detailed_merge_status"] = "requested_changes"
@@ -233,14 +573,14 @@ class PollerCLI(unittest.TestCase):
                        path + "/activity": (200, {"values": [], "next": url + "/activity-older"}),
                        "/activity-older": (200, {"values": [{"approval": {"user": me, "date": "1"}}]}),
                        **{path + "/" + sub: (200, {"values": []}) for sub in ("comments", "tasks", "statuses")}})
-        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.assertEqual(self.fleet("once")["sent"], 1)
         pr["source"]["commit"]["hash"] = "b" * 40
         self.assertEqual(self.fleet("once")["sent"], 1)
         self.assertEqual(self.fleet("once")["sent"], 0)
         routes[path + "/comments"] = (200, {"values": "incomplete"})
         self.assertEqual(self.fleet("once", rc=1)["errors"], 1)
         self.assertIn("/activity-older", hits)
-        self.assert_seen(1)
+        self.assert_seen(2)
 
     def test_azure_build_unknown_preserves_checkpoint_and_new_vote_wakes(self):
         url, routes, _hits = self.http()
@@ -274,7 +614,7 @@ class PollerCLI(unittest.TestCase):
 
         self.tracks((key, {"host": "ado", "as": "reviewer", "lane": "test-poll-b"}))
         pr = routes[base][1]
-        pr["reviewers"] = [{"id": "fixture-author", "vote": 10}]
+        pr["reviewers"] = [{"id": "fixture-author", "vote": 10, "commitId": SHA}]
         self.assertEqual(self.fleet("once")["sent"], 0)
         pr["lastMergeSourceCommit"]["commitId"] = "b" * 40
         self.assertEqual(self.fleet("once")["sent"], 1)
@@ -289,11 +629,11 @@ class PollerCLI(unittest.TestCase):
         comment = {"databaseId": 10, "author": {"login": "reviewer"}, "body": "please review"}
         pr["comments"] = {"totalCount": 2, "nodes": [comment]}
         self.put("api-mode", modes)
-        self.assertEqual(self.fleet("once", rc=1)["errors"], 1)
-        self.assert_seen(0)
+        self.assertEqual(self.fleet("once")["partial"], 1)
+        self.assert_seen(1)
         pr["comments"]["totalCount"] = 1
         self.put("api-mode", modes)
-        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertEqual(self.fleet("once")["sent"], 0)
         pr["reviews"] = {"nodes": [{"state": "APPROVED", "author": {"login": "reviewer"}}]}
         self.put("api-mode", modes)
         self.assertEqual(self.fleet("once")["sent"], 0)
@@ -301,6 +641,7 @@ class PollerCLI(unittest.TestCase):
                  "status": "COMPLETED", "conclusion": "SUCCESS"}
         head = {"oid": SHA, "checks": {"contexts": {"totalCount": 1, "nodes": [check]}}}
         pr["commits"] = {"nodes": [{"commit": head}]}
+        pr["mergeStateStatus"] = "CLEAN"
         self.put("api-mode", modes)
         self.assertEqual(self.fleet("once")["sent"], 1)
         check.update(conclusion="FAILURE")
@@ -319,7 +660,7 @@ class PollerCLI(unittest.TestCase):
         gh = {"reviews": {"nodes": [{"id": "stamp", "state": "APPROVED", "author": {"login": "first"},
                                      "commit": {"oid": SHA}}]}}
         self.put("api-mode", {"extra": {"1": gh}})
-        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.assertEqual(self.fleet("once")["sent"], 1)
         pr["sha"] = gh["headRefOid"] = "b" * 40
         self.put("api-mode", {"extra": {"1": gh}})
         self.assertEqual(self.fleet("once")["sent"], 2)
@@ -526,7 +867,7 @@ class PollerCLI(unittest.TestCase):
         self.assertEqual(self.fleet("once")["sent"], 1)
         self.assertEqual(self.get("pr-loops.json")["loops"][FIRST]["state"], "done")
         self.assertNotIn(["fixture-first", "1"], [json.loads(line) for line in self.lines("api")])
-        self.assertIn("PR is merged.", self.inbox("test-poll-a")[0]["text"])
+        self.assertIn(": closed", self.inbox("test-poll-a")[0]["text"])
         self.assertEqual(self.fleet("once")["sent"], 0)
 
     def test_direct_host_detects_terminal_but_missing_pr_stays_tracked(self):
@@ -537,8 +878,8 @@ class PollerCLI(unittest.TestCase):
         self.assertEqual(registry[FIRST]["state"], "done")
         self.assertEqual(registry[THIRD]["state"], "done")
         self.assertEqual(registry[SECOND]["state"], "waiting-on-them")
-        self.assertIn("PR is declined.", self.inbox("test-poll-a")[0]["text"])
-        self.assertIn("PR is merged.", self.inbox("test-poll-c")[0]["text"])
+        self.assertIn(": closed", self.inbox("test-poll-a")[0]["text"])
+        self.assertIn(": closed", self.inbox("test-poll-c")[0]["text"])
         self.assertEqual(self.inbox("test-poll-b"), [])
         self.put("api-mode", {})
         self.fleet("once")

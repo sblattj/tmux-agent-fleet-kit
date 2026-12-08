@@ -352,7 +352,7 @@ def evaluate(snap, as_=None, regex=None):
     Each action is one item: one DECIDE call when it ends in a post."""
     pr = snap.get("pr") or {}
     ids = _ids(snap)
-    role = as_ or ownership(snap, regex)
+    role = as_ or snap.get("registeredRole") or ownership(snap, regex)
     head = pr.get("headSha") or ""
     out = {"key": pr.get("key"), "as": role, "url": pr.get("url") or "", "branch": pr.get("branch") or "",
            "headSha": head, "ticket": ticket_id(snap, regex), "host": pr.get("host") or "github",
@@ -362,7 +362,13 @@ def evaluate(snap, as_=None, regex=None):
     def why(code, text):
         reasons.append({"code": code, "text": text})
 
+    wake_reasons = snap.get("wakeReasons") or []
+    for code in wake_reasons:
+        why(code, wake_next(code))
     st = (pr.get("state") or "open").lower()
+    if st not in ("merged", "declined", "closed"):
+        reasons = [reason for reason in reasons if reason["code"] != "closed"]
+        wake_reasons = [code for code in wake_reasons if code != "closed"]
     if st in ("merged", "declined", "closed"):
         code = "merged" if st == "merged" else "declined"
         why(code, "the PR is %s: nothing waits on us" % code)
@@ -408,6 +414,8 @@ def evaluate(snap, as_=None, regex=None):
     if role == "reviewer":
         last_rev = snap.get("lastReviewedSha")
         stamp = snap.get("myStamp")
+        if snap.get("voteHeadUnknown"):
+            why("vote-head-unknown", "the host did not identify the commit covered by our vote")
         if last_rev and head and last_rev != head:
             why("new-commits", "commits since our last review: %s -> %s" % (_short(last_rev), _short(head)))
         if not stamp:
@@ -417,7 +425,7 @@ def evaluate(snap, as_=None, regex=None):
             why("stale-stamp", "our %s stamp is on %s, the head is %s" % (
                 stamp.get("value") or "stamp", _short(stamp.get("sha")), _short(head)))
         codes = {r["code"] for r in reasons}
-        if codes & {"reply-to-us", "fix-claimed", "new-commits", "no-stamp", "stale-stamp"}:
+        if codes & {"reply-to-us", "fix-claimed", "new-commits", "no-stamp", "stale-stamp", "vote-head-unknown"}:
             # one review pass = one item = one DECIDE call: re-review, verify claimed fixes, stamp + resolve together
             text = "re-review %s" % _short(head)
             if fixes:
@@ -453,6 +461,10 @@ def evaluate(snap, as_=None, regex=None):
         if tasks:
             actions.append("do the %d open task(s), then draft their tick (one DECIDE call)" % len(tasks))
 
+    for code in wake_reasons:
+        step = wake_next(code)
+        if step not in actions and (code == "ready" or not actions):
+            actions.append(step)
     if any(r["code"] not in NOTE_CODES for r in reasons):
         out.update(state=WAITING, reasons=reasons, actions=actions, next=actions[0] if actions else "look at it")
     else:
@@ -462,6 +474,11 @@ def evaluate(snap, as_=None, regex=None):
         out.update(state="waiting-on-them", reasons=reasons, actions=[],
                    next="wait for a pr-loop wake (new commit, comment or reply)")
     return out
+
+
+def wake_next(code):
+    from fleet_pr_poller import REASON_NEXT
+    return REASON_NEXT.get(code, "refresh the PR and review the pending wake")
 
 
 def eval_lines(ev):
@@ -595,12 +612,16 @@ def loops_for_event(ref, url=""):
     return hits
 
 
-def _roster():
+def _roster(strict=False):
     try:
         with open(os.path.join(state_dir(), "roster.json")) as f:
             r = json.load(f)
-        return r if isinstance(r, dict) else {}
+        if not isinstance(r, dict):
+            raise ValueError("invalid roster")
+        return r
     except (OSError, ValueError):
+        if strict:
+            raise
         return {}
 
 
@@ -649,8 +670,11 @@ def owner_lane(ev):
 def _apply_eval(entry, ev):
     entry.update({"state": ev["state"], "reasons": ev["reasons"], "next": ev["next"], "actions": ev["actions"],
                   "updated": now_iso()})
-    for k in ("headSha", "branch", "url", "ticket", "host", "hostName"):
+    for k in ("headSha", "branch", "ticket"):
         if ev.get(k):
+            entry[k] = ev[k]
+    for k in ("url", "host", "hostName"):
+        if ev.get(k) and not entry.get(k):
             entry[k] = ev[k]
     return entry
 
@@ -658,20 +682,22 @@ def _apply_eval(entry, ev):
 def fingerprint(snap):
     """Issue #344: what the PR looks like to a loop pass, as a short hash: head sha, state, build, review state, our
     stamp and last reviewed sha, each thread's resolved flag and last comment, the open tasks. Fetch noise (a fetch
-    time, field order, comment bodies already pinned by id) never changes it; a new commit, comment, review or build
-    result does."""
+    time or field order) never changes it; edited comments, decisions and merge eligibility do."""
     pr = snap.get("pr") or {}
     threads = []
     for th in snap.get("threads") or []:
         if isinstance(th, dict):
             last = last_comment(th)
             threads.append([str(th.get("id") or ""), bool(th.get("resolved")),
-                            [str(last.get("id") or ""), str(last.get("at") or ""), str(last.get("author") or "")]
-                            if last else None, len(th.get("comments") or [])])
+                            [[comment_key(c), c.get("body") or ""] for c in th.get("comments") or []
+                             if isinstance(c, dict)], comment_key(last) if last else None])
     stamp = snap.get("myStamp") if isinstance(snap.get("myStamp"), dict) else {}
     doc = {"head": pr.get("headSha") or "", "state": (pr.get("state") or "open").lower(),
            "build": (pr.get("build") or "").lower(), "review": (pr.get("reviewState") or "").lower(),
            "checks": sorted([c["name"], c["state"], c["required"]] for c in check_list(pr)),
+           "merge": [pr.get("draft"), pr.get("reviewDecision"), pr.get("mergeBlocked")],
+           "reviewRevision": pr.get("reviewRevision"), "vote": snap.get("myVoteRevision"),
+           "voteHeadUnknown": snap.get("voteHeadUnknown"),
            "stamp": [stamp.get("value") or "", stamp.get("sha") or ""], "lastReviewed": snap.get("lastReviewedSha") or "",
            "threads": sorted(threads, key=lambda t: t[0]),
            "tasks": sorted(str(t.get("text") or "") for t in snap.get("tasks") or []
@@ -909,7 +935,7 @@ def migrate(apply=False):
 
 # ---------------------------------------------------------------- the loop lane's goal
 
-def goal_doc(key, role, lane, url="", host="github"):
+def goal_doc(key, role, lane, url="", host="github", host_name=None):
     """The living goal JSON for a loop lane (fleet-goal schema). The gate id names the exit, so its PASS line can
     only honestly be printed once `fleet pr-loop eval` says done."""
     repo, n = parse_key(key)
@@ -925,7 +951,9 @@ def goal_doc(key, role, lane, url="", host="github"):
              "report instead of the call") if role == "reviewer" else (
              "never batch several posts into one DECIDE call, and never send DECIDE a rollup or a report instead of "
              "the call")
-    gh = "fleet pr-loop snapshot %s %s > SNAP.json" % (host, key)
+    import shlex
+    host_arg = " --host-name " + shlex.quote(host_name) if host_name else ""
+    gh = "fleet pr-loop snapshot %s %s%s > SNAP.json" % (host, key, host_arg)
     return {
         "goal": ("PR loop for %s as %s (%s). Keep this PR moving until `fleet pr-loop eval SNAP.json` says done "
                  "(merged or declined). This is a standing loop: it is never achieved while the state is "
@@ -971,7 +999,8 @@ def goal_doc(key, role, lane, url="", host="github"):
         ],
         "nextAction": "P1-snapshot: refresh the snapshot of %s (%s), evaluate it, and record it with "
                       "`fleet pr-loop update %s`." % (key, url or "%s/pull/%d" % (repo, n), key),
-        "prLoop": {"key": key, "as": role, "lane": lane, "url": url, "host": host},
+        "prLoop": {"key": key, "as": role, "lane": lane, "url": url, "host": host,
+                   **({"hostName": host_name} if host_name else {})},
     }
 
 
@@ -979,13 +1008,13 @@ def _run(argv, **kw):
     return subprocess.run(argv, capture_output=True, text=True, **kw)
 
 
-def _write_goal(key, role, lane, url, host="github"):
+def _write_goal(key, role, lane, url, host="github", host_name=None):
     """Create (or reuse) the goal file and the condition file. Returns (goal path, condition path)."""
     os.makedirs(loop_dir(), exist_ok=True)
     goal = os.path.join(loop_dir(), lane + ".goal.json")
     cond = os.path.join(loop_dir(), lane + ".cond.txt")
     fg = os.path.join(ROOT, "bin", "fleet-goal")
-    doc = goal_doc(key, role, lane, url, host)
+    doc = goal_doc(key, role, lane, url, host, host_name)
     if not os.path.exists(goal):
         r = _run(["bash", fg, "new", goal, "--goal", doc["goal"], "--report-to", "ROUTE"])
         if r.returncode != 0:
@@ -1058,10 +1087,23 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     if not lane or lane == DESK:  # issue #355: a loop WATCH holds goes to a new lane when the work is heavy
         lane = lane_for(key, taken)
     status = lane_status(lane)
+    if cur and ev:
+        require_same_server(cur, ev)
     if cur and cur.get("state") != "done" and status in ("live", "parked"):
         return ("LIVE" if status == "live" else "PARKED"), lane
     url = (ev or {}).get("url") or (cur or {}).get("url") or ""
     host = (ev or {}).get("host") or (cur or {}).get("host") or "github"
+    host_name = (cur or {}).get("hostName") or (ev or {}).get("hostName")
+    server_key = (cur or {}).get("serverKey")
+    if host != "github" or not url or url.startswith("https://github.com/"):
+        source = _hosts().TrackedSnapshots(cfg or sweep_config() or {}, state_dir(), {}, lambda: None)
+        try:
+            binding = source.config_for(key, {"host": host, "url": url, "hostName": host_name,
+                                              "serverKey": server_key})
+            host_name = binding.get("name")
+            server_key = _hosts().server_key(binding)
+        except _hosts().HostError as error:
+            raise ValueError(str(error)) from error
     if dry_run:
         out("would run: fleet-goal new %s/%s.goal.json --goal <pr-loop goal for %s> --report-to ROUTE" % (
             loop_dir(), lane, key))
@@ -1069,10 +1111,10 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
             loop_dir(), lane, GOAL_TURNS))
         out("would run: %s" % " ".join(["fleet"] + launch_argv(lane, cli, "%s/%s.cond.txt" % (
             loop_dir(), lane), dir_, no_proof, yes)[1:]))
-        out("goal: %s" % goal_doc(key, role, lane, url, host)["goal"])
+        out("goal: %s" % goal_doc(key, role, lane, url, host, host_name)["goal"])
         return "DRY", lane
     _guard("start")
-    _goal, cond = _write_goal(key, role, lane, url, host)
+    _goal, cond = _write_goal(key, role, lane, url, host, host_name)
     r = _run(launch_argv(lane, cli, cond, dir_, no_proof, yes), stdin=subprocess.DEVNULL, timeout=900)
     if r.returncode != 0:
         raise RuntimeError("fleet launch %s: %s" % (lane, (r.stderr.strip() or r.stdout.strip())[-400:]))
@@ -1081,8 +1123,10 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
              "reasons": [{"code": "started", "text": "loop started; first pass pending"}], "actions": []}
     if url:
         entry["url"] = url
-    if cur and cur.get("hostName"):
-        entry["hostName"] = cur["hostName"]
+    if host_name:
+        entry["hostName"] = host_name
+    if server_key:
+        entry["serverKey"] = server_key
     if ev:
         _apply_eval(entry, ev)
         if ev["state"] != WAITING:  # started by hand on a quiet PR: still run the first pass before parking
@@ -1186,7 +1230,7 @@ def github_checks(roll):
 GQL = """query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){
 url state merged title body headRefName headRefOid isDraft mergeStateStatus reviewDecision author{login}
 reviewRequests(first:50){totalCount nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
-reviews(last:100){totalCount nodes{id state author{login} commit{oid} submittedAt}}
+reviews(last:100){totalCount nodes{id state body author{login} commit{oid} submittedAt}}
 reviewThreads(first:100){totalCount nodes{id isResolved comments(first:100){totalCount nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
 comments(last:100){totalCount nodes{databaseId author{__typename login} createdAt body}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state} checks:statusCheckRollup{contexts(first:100){totalCount
@@ -1221,10 +1265,9 @@ def _bot_author(o):
 
 def github_tracked_rows(connection):
     if connection is None:
-        return
+        return False
     nodes = _hosts().checked_rows(connection.get("nodes"), "GitHub GraphQL page")
-    if (connection.get("totalCount") or 0) > len(nodes):
-        raise ValueError("GitHub GraphQL response exceeds read limit")
+    return (connection.get("totalCount") or 0) > len(nodes)
 
 
 def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False, gh=None, tracked=False):
@@ -1249,6 +1292,7 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
         raise RuntimeError("gh api graphql: no pull request %s" % key)
     st = "merged" if p.get("merged") or p.get("state") == "MERGED" else (
         "declined" if p.get("state") == "CLOSED" else "open")
+    partial = False
     if tracked:
         if d.get("errors") or p.get("state") not in ("OPEN", "CLOSED", "MERGED"):
             raise RuntimeError("gh api graphql: incomplete pull request response")
@@ -1257,9 +1301,9 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
         for field in ("reviewRequests", "reviews", "reviewThreads", "comments", "commits"):
             if not isinstance(p.get(field), dict):
                 raise ValueError("GitHub GraphQL connection missing")
-            github_tracked_rows(p[field])
+            partial |= github_tracked_rows(p[field])
         for thread in (p.get("reviewThreads") or {}).get("nodes") or []:
-            github_tracked_rows(thread.get("comments"))
+            partial |= github_tracked_rows(thread.get("comments"))
     if not me:
         me = _login((d.get("data") or {}).get("viewer"))
         if tracked and not me:
@@ -1309,6 +1353,12 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
                 item["bot"] = True
             cs.append(item)
         threads.append({"id": t.get("id"), "resolved": bool(t.get("isResolved")), "comments": cs})
+    if tracked:
+        for review in reviews:
+            if review.get("body") and review.get("state") in ("COMMENTED", "APPROVED", "CHANGES_REQUESTED"):
+                threads.append({"id": "review-" + str(review.get("id")), "resolved": False,
+                                "comments": [{"id": str(review.get("id")), "author": _login(review.get("author")),
+                                              "at": review.get("submittedAt"), "body": review["body"]}]})
     conv = [dict({"id": str(c.get("databaseId")), "author": _login(c.get("author")), "at": c.get("createdAt"),
                   "body": c.get("body") or ""}, **({"bot": True} if _bot_author(c.get("author")) else {}))
             for c in (p.get("comments") or {}).get("nodes") or [] if c]
@@ -1328,10 +1378,16 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
             "me": {"ids": me_ids}, "threads": threads, "tasks": tasks,
             "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp}
     if tracked:
-        if commits:
-            github_tracked_rows((((commits[-1] or {}).get("commit") or {}).get("checks") or {}).get("contexts"))
+        merge = p.get("mergeStateStatus")
+        truncated_checks = commits and github_tracked_rows(
+            (((commits[-1] or {}).get("commit") or {}).get("checks") or {}).get("contexts"))
+        partial |= bool(truncated_checks)
+        unknown = merge in (None, "UNKNOWN") or truncated_checks
         snap["pr"].update(reviewRevision=needs_work, draft=bool(p.get("isDraft")),
-                          mergeBlocked=p.get("mergeStateStatus") in ("DIRTY", "BEHIND", "BLOCKED", "DRAFT"))
+                          mergeBlocked=None if unknown else merge not in ("CLEAN", "HAS_HOOKS", "UNSTABLE"))
+        if partial:
+            snap["partialRead"] = True
+            snap["pr"]["partialRead"] = True
         if p.get("reviewDecision"):
             snap["pr"]["reviewDecision"] = {"APPROVED": "approved", "CHANGES_REQUESTED": "needs-work"}.get(
                 p["reviewDecision"], "pending")
@@ -1387,16 +1443,37 @@ def cmd_update(a):
         e = d["loops"].get(a.key)
         if not e:
             return None
-        ev = evaluate(with_acks(s, d["loops"]), e.get("as"), a.ticket_re)
+        from fleet_pr_poller import checkpoint, lane_facts, record_for_entry, visible_events
+        require_same_server(e, s["pr"])
+        record = record_for_entry(checkpoint(a.key), e) if e.get("lane") else {}
+        visible = visible_events(record, e)
+        acknowledged = set(s.get("wakeEvents") or []) & visible.keys()
+        if acknowledged:
+            live_ids = {event["id"] for event in record.get("pending", []) + record.get("delivered", [])}
+            e["seenWakeEvents"] = sorted((set(e.get("seenWakeEvents") or []) & live_ids) | acknowledged)
+        normalized = lane_facts(with_acks(s, d["loops"]), record)
+        if e.get("state") == "done" and record.get("terminalState") and "closed" in visible.values():
+            normalized = dict(normalized, pr=dict(normalized["pr"], state=record["terminalState"]))
+        reasons = sorted(set(visible.values())) if visible else normalized.get("wakeReasons", [])
+        ev = evaluate(dict(normalized, wakeReasons=reasons), e.get("as"), a.ticket_re)
+        if e.get("host"):
+            ev["host"] = e["host"]
         _apply_eval(e, ev)
-        e["seenFingerprint"] = fingerprint(s)  # issue #344: what this pass saw; the sweep skips a wake while unchanged
+        e["seenFingerprint"] = fingerprint(normalized)
         if getattr(a, "call", None):  # issue #355: the calls WATCH opened on this PR, for babysit's idle skip
             e["calls"] = list(dict.fromkeys([c for c in e.get("calls") or [] if c] + a.call))
         return ev
-    ev = edit_registry(f)
+    try:
+        ev = edit_registry(f)
+    except (OSError, ValueError, KeyError) as error:
+        _die("update: %s" % error)
     if ev is None:
         _die("no pr-loop for %s (fleet pr-loop start)" % a.key)
     print("OK updated %s state=%s next: %s" % (a.key, ev["state"], ev["next"]))
+    from fleet_pr_poller import REASON_NEXT as reasons_for_output
+    for reason in ev["reasons"]:
+        if reason["code"] in reasons_for_output:
+            print("  reason " + reason["code"])
 
 
 def cmd_ack(a):
@@ -1595,11 +1672,81 @@ def cmd_wake(a):
     print("OK woke %s lane=%s: %s" % (a.key, lane, res))
 
 
+def require_same_server(entry, pr):
+    H = _hosts()
+    if entry.get("host") and pr.get("host") and pr["host"] != entry["host"]:
+        raise ValueError("registered PR server kind cannot change")
+    if entry.get("hostName") and pr.get("hostName") and pr["hostName"] != entry["hostName"]:
+        raise ValueError("registered PR server name cannot change")
+    if entry.get("serverKey") and pr.get("serverKey") and pr["serverKey"] != entry["serverKey"]:
+        raise ValueError("registered PR API endpoint cannot change")
+    if entry.get("url") and pr.get("url") and H.origin(entry["url"]) != H.origin(pr["url"]):
+        raise ValueError("registered PR server URL cannot change")
+
+
+def cmd_rebind(a):
+    """Explicit ROUTE operation for relocating a registry entry to a configured server."""
+    import uuid
+    try:
+        _guard("rebind")
+        cfg = sweep_config(a.config) or {}
+        allow_gate(a.key, cfg)
+        proposed = {"host": a.host, "hostName": a.host_name, "url": a.url}
+        source = _hosts().TrackedSnapshots(cfg, state_dir(), {}, lambda: None)
+        selected = source.config_for(a.key, proposed)
+        proposed["serverKey"] = _hosts().server_key(selected)
+
+        def replace(registry):
+            entry = registry["loops"].get(a.key)
+            if not isinstance(entry, dict):
+                raise ValueError("no pr-loop for " + a.key)
+            entry.update(proposed, bindingRevision=uuid.uuid4().hex, state=WAITING,
+                         updated=now_iso(), reasons=[], actions=[],
+                         next="refresh the snapshot on the registered server")
+            for field in ("headSha", "seenFingerprint", "seenWakeEvents", "acked", "ackedChecks", "calls"):
+                entry.pop(field, None)
+            return entry
+
+        rebound = edit_registry(replace, strict=True)
+        if rebound.get("goal"):
+            # Preserve the living goal's evidence and regenerate its server-specific instructions.
+            target = rebound["goal"]
+            doc = goal_doc(a.key, rebound["as"], rebound["lane"], a.url, a.host, a.host_name)
+            with open(target) as f:
+                goal = json.load(f)
+            goal["prLoop"] = doc["prLoop"]
+            goal["phases"][0] = doc["phases"][0]
+            goal["nextAction"] = doc["nextAction"]
+            from fleet_mesh import _atomic_write
+            _atomic_write(target, json.dumps(goal, indent=2) + chr(10))
+        print("OK rebound %s host=%s" % (a.key, a.host_name))
+    except (OSError, ValueError, RuntimeError, _hosts().HostError) as error:
+        _die("rebind: %s" % error)
+
+
 def cmd_snapshot(a):
     if a.host not in SNAPSHOT_HOSTS:
         _die("snapshot: producers ship for %s; fill the schema by hand for other hosts" % ", ".join(SNAPSHOT_HOSTS), 2)
     try:
-        if a.host == "github":
+        entry = load_registry(strict=True)["loops"].get(a.key)
+        if isinstance(entry, dict) and entry.get("lane"):
+            from fleet_pr_poller import checkpoint, lane_facts, observed_snapshot, record_for_entry, visible_events
+            supplied = {"host": a.host, "hostName": a.host_name}
+            require_same_server(entry, supplied)
+            source = _hosts().TrackedSnapshots(sweep_config(a.config) or {}, state_dir(), {}, lambda: None)
+            bound = source.config_for(a.key, dict(entry, host=entry.get("host") or a.host))
+            if a.host_name and _hosts().host_name(bound) != a.host_name:
+                raise ValueError("requested host is not the registered PR server")
+            raw = source.snapshot(a.key, entry, cfg=bound)
+            if raw is None:
+                raise ValueError("registered PR server is rate limited")
+            snap = observed_snapshot(raw, a.key, entry.get("host") or a.host)
+            record = record_for_entry(checkpoint(a.key), entry)
+            snap = lane_facts(with_acks(snap), record)
+            visible = visible_events(record, entry)
+            snap.update(wakeReasons=sorted(set(visible.values())), wakeEvents=sorted(visible),
+                        registeredRole=entry.get("as"))
+        elif a.host == "github":
             try:  # the per-owner account mapping (issue #258); none (no watch.json) = gh picks, as before
                 cfg = sweep_config(a.config)
             except (OSError, ValueError):
@@ -1838,6 +1985,13 @@ def main(argv):
     p.add_argument("key")
     p.add_argument("--why", default="")
     p.set_defaults(fn=cmd_wake)
+    p = sub.add_parser("rebind")
+    p.add_argument("key")
+    p.add_argument("host", choices=SNAPSHOT_HOSTS)
+    p.add_argument("--host-name", required=True)
+    p.add_argument("--url", required=True)
+    p.add_argument("--config")
+    p.set_defaults(fn=cmd_rebind)
     p = sub.add_parser("snapshot")
     p.add_argument("host")
     p.add_argument("key")

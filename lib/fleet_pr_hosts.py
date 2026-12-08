@@ -104,6 +104,22 @@ def request_timeout(default):
     return min(default, remaining)
 
 
+_partial_reads = threading.local()
+
+
+def mark_partial():
+    _partial_reads.value = True
+
+
+def vote_commit(vote):
+    """Read an explicit vote commit, never substitute the PR's current head."""
+    commit = vote.get("commit")
+    if isinstance(commit, dict):
+        return commit.get("hash") or commit.get("sha") or commit.get("commitId")
+    return (vote.get("commit_sha") or vote.get("commitId") or vote.get("lastReviewedCommit")
+            or (commit if isinstance(commit, str) else None))
+
+
 def checked_rows(value, label):
     if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
         raise HostError("malformed " + label)
@@ -275,10 +291,19 @@ class _Http:
 
     def pages(self, path, params=None, tracked=False):
         out, nxt, n = [], None, 0
+        seen_urls, seen_pages = set(), set()
         while n < MAX_PAGES:
+            if tracked and nxt in seen_urls:
+                break
+            seen_urls.add(nxt)
             d = self.get(nxt or path, None if nxt else params) or {}
             if tracked:
-                out.extend(checked_rows(d.get("values"), "paginated response"))
+                rows = checked_rows(d.get("values"), "paginated response")
+                page = json.dumps(rows, sort_keys=True)
+                if page in seen_pages:
+                    break
+                seen_pages.add(page)
+                out.extend(rows)
             else:
                 out.extend(v for v in d.get("values") or [] if isinstance(v, dict))
             nxt = d.get("next")
@@ -286,7 +311,7 @@ class _Http:
             if not nxt:
                 break
         if tracked and nxt:
-            raise HostError("paginated response exceeds read limit")
+            mark_partial()
         return out
 
 
@@ -559,9 +584,10 @@ class BitbucketHost:
                 my_stamp = {"value": "approved" if v == "approved" else "needs-work", "sha": head}
             if x.get("participated_on"):
                 last_rev = head
-        revisions, vote_revision = {}, None
+        revisions, vote_revision, reviewed_commit = {}, None, None
         if tracked:
-            votes = self.http.pages(base + "/activity", {"pagelen": 100}, tracked=True)
+            # Bitbucket Cloud REST pagination documents 10–100; use the minimum for activity.
+            votes = self.http.pages(base + "/activity", {"pagelen": 10}, tracked=True)
             for activity in reversed(votes):  # most recent first on the wire
                 for action in ("approval", "changes_requested", "request_changes"):
                     event = activity.get(action)
@@ -572,6 +598,11 @@ class BitbucketHost:
                             revisions[who] = revision
                         if who.casefold() in idset:
                             vote_revision = revision
+                            reviewed_commit = vote_commit(event)
+            if my_stamp:
+                reviewed_commit = reviewed_commit or next((vote_commit(x) for x in mine if vote_commit(x)), None)
+                if reviewed_commit:
+                    my_stamp["sha"], last_rev = reviewed_commit, reviewed_commit
         comments = [c for c in self.http.pages(base + "/comments", {"pagelen": 100}, tracked=tracked) if not c.get("deleted")]
         by_id = {c.get("id"): c for c in comments}
 
@@ -598,16 +629,33 @@ class BitbucketHost:
         statuses = self.http.pages(base + "/statuses", {"pagelen": 100}, tracked=tracked)
         sv = {(s.get("state") or "").upper() for s in statuses}
         build = "failing" if sv & {"FAILED", "STOPPED"} else ("passing" if sv == {"SUCCESSFUL"} else "unknown")
+        merge_blocked = None
+        if tracked and build == "passing" and review_state == "approved":
+            try:
+                data = self.http.get(base + "/mergeability/checks")
+                checks = checked_rows(data.get("values"), "Bitbucket mergeability checks")
+                if (_int(data.get("size")) or 0) > len(checks):
+                    mark_partial()
+                elif all(isinstance(check.get("blocking"), bool) for check in checks):
+                    if any(check["blocking"] for check in checks):
+                        merge_blocked = True
+                    elif {"pullrequest_state_check", "git_mergeability_check"} <= {check.get("type") for check in checks}:
+                        merge_blocked = False
+            except HostError as error:
+                if error.status not in (404, 405, 501):
+                    raise
         tasks = [{"open": (t.get("state") or "").upper() != "RESOLVED", "text": (t.get("content") or {}).get("raw")
                   or ""} for t in self.http.pages(base + "/tasks", {"pagelen": 100}, tracked=tracked)]
         return {"pr": {"key": key, "host": self.kind, "url": ((p.get("links") or {}).get("html") or {}).get("href")
                        or "", "state": state, "author": author, "title": p.get("title") or "",
                        "branch": ((p.get("source") or {}).get("branch") or {}).get("name") or "",
                        "reviewers": reviewers, "build": build, "reviewState": review_state, "headSha": head,
-                       **({"reviewRevision": revisions, "draft": bool(p.get("draft"))} if tracked else {})},
+                       **({"reviewRevision": revisions, "draft": bool(p.get("draft")),
+                           "mergeBlocked": merge_blocked}
+                          if tracked else {})},
                 "me": {"ids": list(ids)}, "threads": list(threads.values()), "tasks": tasks,
                 "lastReviewedSha": last_rev, "myStamp": my_stamp,
-                **({"myVoteRevision": vote_revision} if tracked else {})}
+                **({"myVoteRevision": vote_revision} if tracked and not reviewed_commit else {})}
 
 
 # ---------------------------------------------------------------- GitLab (REST v4)
@@ -627,16 +675,21 @@ class GitlabHost:
 
     def _list(self, path, params=None, tracked=False):
         """GitLab pages by ?page=N (no next link in the body): stop at a short page or MAX_PAGES."""
-        out = []
+        out, seen = [], set()
         for page in range(1, MAX_PAGES + 1):
             d = self.http.get(path, dict(params or {}, per_page=100, page=page))
             rows = checked_rows(d, "GitLab page") if tracked else (
                 [v for v in d if isinstance(v, dict)] if isinstance(d, list) else [])
+            if tracked:
+                encoded = json.dumps(rows, sort_keys=True)
+                if encoded in seen:
+                    break
+                seen.add(encoded)
             out.extend(rows)
             if len(rows) < 100:
                 return out
         if tracked:
-            raise HostError("GitLab pagination exceeds read limit")
+            mark_partial()
         return out
 
     def me(self):
@@ -703,7 +756,10 @@ class GitlabHost:
                 reviewers.append(who)
         changes = (p.get("detailed_merge_status") == "requested_changes")
         review_state = "needs-work" if changes else ("approved" if approvers else "pending")
-        my_stamp = {"value": "approved", "sha": head} if any(a.casefold() in idset for a in approvers if a) else None
+        my_vote = next((a for a in ap.get("approved_by") or [] if
+                        ((a.get("user") or {}).get("username") or "").casefold() in idset), None)
+        reviewed_commit = vote_commit(my_vote) if my_vote else None
+        my_stamp = {"value": "approved", "sha": reviewed_commit or head} if my_vote else None
         threads, conv, spoke = [], [], False
         revisions, vote_evidence = {}, []
         for d in self._list(base + "/discussions", tracked=tracked):
@@ -746,11 +802,12 @@ class GitlabHost:
                        "author": author, "title": p.get("title") or "", "branch": p.get("source_branch") or "",
                        "reviewers": reviewers, "build": build, "reviewState": review_state, "headSha": head,
                        **({"reviewRevision": revisions, "draft": bool(p.get("draft")),
-                           "mergeBlocked": p.get("detailed_merge_status") not in (None, "mergeable")}
+                           "mergeBlocked": None if p.get("detailed_merge_status") in (None, "unchecked", "checking")
+                           else p["detailed_merge_status"] != "mergeable"}
                           if tracked else {})},
                 "me": {"ids": list(ids)}, "threads": threads, "tasks": tasks,
-                "lastReviewedSha": head if (spoke or my_stamp) else None, "myStamp": my_stamp,
-                **({"myVoteRevision": max(vote_evidence, default=None)} if tracked else {})}
+                "lastReviewedSha": reviewed_commit or (head if (spoke or my_stamp) else None), "myStamp": my_stamp,
+                **({"myVoteRevision": max(vote_evidence, default=None)} if tracked and not reviewed_commit else {})}
 
 
 # ---------------------------------------------------------------- Azure DevOps (REST 7.1, issue #262)
@@ -930,7 +987,7 @@ class AdoHost:
             if state in ("merged", "declined"):
                 return {"pr": {"key": key, "host": self.kind, "state": state, "headSha": head}}
         author = (p.get("createdBy") or {}).get("id") or ""
-        reviewers, votes, my_stamp = [], [], None
+        reviewers, votes, my_stamp, reviewed_commit = [], [], None, None
         for r in p.get("reviewers") or []:
             who = (r or {}).get("id")
             vote = _int((r or {}).get("vote")) or 0
@@ -938,12 +995,21 @@ class AdoHost:
             if who and who not in reviewers and who != author:
                 reviewers.append(who)
             if who and str(who).casefold() in idset and vote:
-                my_stamp = {"value": "approved" if vote > 0 else "needs-work", "sha": head}
+                reviewed_commit = vote_commit(r)
+                my_stamp = {"value": "approved" if vote > 0 else "needs-work", "sha": reviewed_commit or head}
         review_state = "needs-work" if any(v < 0 for v in votes) else (
             "approved" if any(v > 0 for v in votes) else "pending")
         threads, spoke = [], False
         revisions, vote_evidence = {}, []
-        for t in self._list(base + "/threads", tracked=tracked):
+        if tracked:
+            # The Azure 7.1 threads endpoint lists all threads and exposes no paging parameters.
+            data = self.http.get(base + "/threads", self._v()) or {}
+            thread_rows = checked_rows(data.get("value"), "Azure DevOps threads")
+            if (_int(data.get("count")) or 0) > len(thread_rows):
+                mark_partial()
+        else:
+            thread_rows = self._list(base + "/threads")
+        for t in thread_rows:
             if t.get("isDeleted"):
                 continue
             if tracked:
@@ -987,10 +1053,11 @@ class AdoHost:
                        "title": p.get("title") or "", "branch": branch, "reviewers": reviewers,
                        "build": self._build(base, p, proj, n, tracked=tracked), "reviewState": review_state, "headSha": head,
                        **({"reviewRevision": revisions, "draft": bool(p.get("isDraft")),
-                           "mergeBlocked": p.get("mergeStatus") not in (None, "succeeded")} if tracked else {})},
+                           "mergeBlocked": None if p.get("mergeStatus") in (None, "notSet", "queued")
+                           else p["mergeStatus"] != "succeeded"} if tracked else {})},
                 "me": {"ids": list(ids)}, "threads": threads, "tasks": tasks,
-                "lastReviewedSha": head if (spoke or my_stamp) else None, "myStamp": my_stamp,
-                **({"myVoteRevision": max(vote_evidence, default=None)} if tracked else {})}
+                "lastReviewedSha": reviewed_commit or (head if (spoke or my_stamp) else None), "myStamp": my_stamp,
+                **({"myVoteRevision": max(vote_evidence, default=None)} if tracked and not reviewed_commit else {})}
 
 
 HOSTS = {"github": GithubHost, "bitbucket": BitbucketHost, "gitlab": GitlabHost, "ado": AdoHost}
@@ -1414,6 +1481,14 @@ def web_origins(cfg):
     return {origin(url) for url in values}
 
 
+def server_key(cfg):
+    kind = cfg["kind"]
+    endpoint = "https://github.com" if kind == "github" else (
+        _ado_base(cfg) if kind == "ado" else cfg.get("api") or HOSTS[kind].API)
+    url = urllib.parse.urlsplit(endpoint)
+    return hashlib.sha256(json.dumps([kind, url.scheme, url.hostname, url.port, url.path.rstrip("/")]).encode()).hexdigest()
+
+
 class TrackedSnapshots:
     """Read known PRs directly, including terminal PRs omitted by the discovery sweep."""
     def __init__(self, cfg, state, backoff, save_backoff, lock=None):
@@ -1437,7 +1512,10 @@ class TrackedSnapshots:
             if url and origin(url) != ("https", "github.com"):
                 raise HostError("unsupported GitHub PR URL")
             if not saved:
-                return (None if github_env_token() else github_entry_for(self.cfg, repo)) or {"kind": kind}
+                selected = (None if github_env_token() else github_entry_for(self.cfg, repo)) or {"kind": kind}
+                if entry.get("serverKey") and entry["serverKey"] != server_key(selected):
+                    raise HostError("configured PR server changed")
+                return selected
         if kind == "ado":
             org, project, _ = repo.casefold().split("/")
             choices = [h for h in choices if str(h.get("org") or "").casefold() == org]
@@ -1454,6 +1532,8 @@ class TrackedSnapshots:
             choices = direct
         if len(choices) != 1:
             raise HostError("ambiguous PR server" if choices else "configured PR server does not match")
+        if entry.get("serverKey") and entry["serverKey"] != server_key(choices[0]):
+            raise HostError("configured PR server changed")
         return choices[0]
 
     def prior_limit(self, keys):
@@ -1471,6 +1551,7 @@ class TrackedSnapshots:
         if _active_limit(prior):
             return None
         try:
+            _partial_reads.value = False
             config_id = json.dumps(cfg, sort_keys=True)
             if config_id in self.identity_errors:
                 raise self.identity_errors[config_id]
@@ -1514,11 +1595,14 @@ class TrackedSnapshots:
                         raise
                 snap = host.snapshot(key, ids, tracked=True)
             request_timeout(1)
+            if _partial_reads.value:
+                snap["partialRead"] = snap["pr"]["partialRead"] = True
             url = snap["pr"].get("url")
             if url and origin(url) not in web_origins(cfg):
                 raise HostError("snapshot returned a URL for another server")
             if cfg.get("name"):
                 snap["pr"]["hostName"] = cfg["name"]
+            snap["pr"]["serverKey"] = server_key(cfg)
             with self.lock:
                 expired = [k for k in keys if k in self.backoff and not _active_limit(self.backoff[k])]
                 for k in expired:
