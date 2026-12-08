@@ -246,7 +246,7 @@ def decision_askers(row):
 
 def include_marked_askers(card, marked):
     """Join store membership at the commit point with explicit desk relay targets."""
-    askers = _uniq(decision_askers(marked) + ([] if marked.get("laneCall") else card["relayTo"]))
+    askers = mesh.current_askers(marked, decision_askers(marked) + ([] if marked.get("laneCall") else card["relayTo"]))
     card["askers"] = askers
     card["askerOf"][marked["id"]] = askers
 
@@ -790,7 +790,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
         got.update(e=rv.apply_revision(r, changes, why, by, source))
         if unread:
             return
-        stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in decision_askers(r))
+        stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in mesh.current_askers(r))
         r.pop("subjectChangedAt", None)
         r.pop("recheckAfter", None)
         if pin:
@@ -804,7 +804,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
         ok, out = _desk_sh(["_revised", gi["id"], json.dumps(fields)])
         if not ok:
             raise ValueError("desk.sh _revised %s failed: %s" % (gi["id"], out))
-    askers = decision_askers(row)
+    askers = mesh.current_askers(row)
     desk = mesh.desk_name()
     recipients = _uniq(askers + ([desk] if by in askers else []))
     text = "[revised %s rev %d by %s] changed: %s; why: %s%s; now: %s" % (
@@ -1257,7 +1257,7 @@ def ask_revise(cid, b):
     row = mesh.get_decision(cid)
     if not row or row.get("status") != "open":
         raise AlreadyAnswered("%s is no longer open" % cid)
-    asker = row.get("from")
+    asker = next(iter(mesh.current_askers(row, [row.get("from")])), None)
     if not asker:
         raise ValueError("%s has no asker to ping" % cid)
     res = mesh.deliver(sender(), asker, b["text"])
@@ -1282,7 +1282,7 @@ def _stale_intake(line, out, desk):
     if key in {stale.recheck_key(x) for x in stale.read_jsonl(lp)}:
         _skip(out, "%s (already pinged)" % line[:80], "already pinged")
         return True
-    asker = row.get("from")
+    asker = next(iter(mesh.current_askers(row, [row.get("from")])), None)
     res = mesh.deliver(desk, asker, stale.recheck_text(row, r.get("note"))) if asker else "no asker"
     stale.append_jsonl(lp, [{"at": mesh.now(), "id": r["id"], "recheckAfter": r["recheckAfter"], "to": asker,
                              "result": res}])

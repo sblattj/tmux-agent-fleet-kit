@@ -262,6 +262,19 @@ class GrantAcrossLanes(Box, unittest.TestCase):
                     self.post(own)
         self.assertEqual(len(self.mutations()), 1)
 
+    def test_a_yes_to_a_call_asked_before_the_handoff_backs_the_new_owners_grant(self):
+        self.reader()
+        cid = self.ask(AUTHORED, self.lanes("brief", PR, lane=AUTHORED).stdout)
+        self.dedicate(PR)
+        own = self.owner(PR)
+        self.pick(cid, "a")
+        self.assertEqual(self.cli("grant", PR, "--call", cid, env=dict(FLEET_NAME=own, FLEET_ROLE="worker"))["state"],
+                         "active")
+        self.post(AUTHORED, error="belongs to " + own)
+        self.assertEqual(self.mutations(), [])
+        self.post(own, "r2")
+        self.assertEqual(len(self.mutations()), 1)
+
     def test_a_pr_registered_on_another_host_gets_no_grant(self):
         self.reader()
         brief = self.lanes("brief", PR, lane=AUTHORED).stdout

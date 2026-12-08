@@ -1036,7 +1036,7 @@ class Calls(Box, unittest.TestCase):
         self.assertEqual(self.pending(), [("Q7", "answered")])
 
     def test_who_gets_an_answer(self):
-        """The lookup the answer delivery will use (not connected yet)."""
+        """The lookup the decisions store uses. test_pr_lanes_answers.py drives it through the commands."""
         call = {"id": "Q7", "from": "a", "subject": {"ref": ONE}}
 
         def rows(lane, *past):

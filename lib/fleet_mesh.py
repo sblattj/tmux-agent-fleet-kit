@@ -3525,6 +3525,24 @@ def decision_askers(row):
     return _uniq_keep(a for a in names if isinstance(a, str) and a)
 
 
+def current_askers(row, askers=None):
+    """Who acts on this call now: its askers, with a lane that handed the call's PR over replaced by the PR's owner.
+    The stored names stay as they are. An answer must reach someone, so when the PR registry can't be read the stored
+    askers get it, and the owner still finds the call in `fleet pr-lanes brief`."""
+    askers = decision_askers(row) if askers is None else _uniq_keep(a for a in askers if isinstance(a, str) and a)
+    if not askers or not os.path.lexists(os.path.join(state_dir(), "pr-loops.json")):
+        return askers
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import fleet_pr_lanes  # lazy: it uses this module
+        return fleet_pr_lanes.recipients(row, askers, fleet_pr_lanes.registry()["loops"])
+    except Exception as e:
+        log("decision %s: PR owner unknown, using the stored askers: %s" % (row.get("id"), type(e).__name__))
+        return askers
+
+
 def decision_upkeep(row, now=None):
     """Read-only freshness and membership for DECIDE's call selection."""
     st = _stale()
@@ -4396,7 +4414,7 @@ def ask_refresh(row, why, frm=None):
             "moved; the human sees the updated call." % (did, why, did, did, did))
     sender = frm or os.environ.get("FLEET_NAME") or desk_name()
     results = []
-    for asker in decision_askers(row or {}):
+    for asker in current_askers(row or {}):
         try:
             results.append(deliver(sender, asker, text))
         except (OSError, ValueError, RuntimeError) as exc:
@@ -4415,8 +4433,9 @@ def t_decision_refresh(args):
     row = decision_write_target(did)
     if row is None:
         raise ValueError("no such decision: %s" % did)
-    if by not in decision_askers(row) and by != desk_name():
-        raise ValueError("%s is %s's call: only its asker or the desk refreshes it" % (row.get("id"), row.get("from")))
+    askers = current_askers(row)
+    if by not in askers and by != desk_name():
+        raise ValueError("%s is %s's call: only its asker or the desk refreshes it" % (row.get("id"), ", ".join(askers)))
     if row.get("status") != "open":
         raise closed_error(row)
     st = _stale()
@@ -4439,13 +4458,16 @@ def t_decision_refresh(args):
             raise closed_error(r)
         if any(r.get(k) != row.get(k) for k in ("question", "options", "claims", "subject", "refreshedAt")):
             raise ValueError("%s changed while it was being re-checked; retry the refresh" % r["id"])
-        if pin and len(decision_askers(r)) > 1:
+        askers = current_askers(r)
+        if by not in askers and by != desk_name():
+            raise Refused("%s moved to %s while it was being re-checked" % (r["id"], ", ".join(askers)))
+        if pin and len(askers) > 1:
             prior = r.get("subject") or {}
             # Older pins may lack a host. A refresh can fill it in without changing the ref.
             host_changed = prior.get("host") and pin.get("host") != prior["host"]
             if pin.get("ref") != prior.get("ref") or host_changed or st.subject_moved(prior, pin):
                 raise Refused("%s has other askers on the prior subject; revise the call or open a new one" % r["id"])
-        st.record_refresh(r, at, by, checked_claims=by in decision_askers(r))
+        st.record_refresh(r, at, by, checked_claims=by in askers)
         r.pop("subjectChangedAt", None)
         if pin:
             r["subject"] = pin
@@ -4465,7 +4487,7 @@ def t_decision_refresh(args):
     text = "[refreshed %s by %s] still holds%s%s%s" % (
         row["id"], by, (": " + note) if note else "", ("; subject " + subject_text(row.get("subject")))
         if row.get("subject") else "", age_suffix(row))
-    recipients = _uniq_keep([desk_name()] + decision_askers(row))
+    recipients = _uniq_keep([desk_name()] + current_askers(row))
     delivery = [deliver(by, to, text, record_only=True) for to in recipients if to != by]  # issue #244
     res = "; ".join(delivery) or "no one to tell"
     return "refreshed %s%s; %s" % (row["id"], age_suffix(row), res)
@@ -4647,7 +4669,7 @@ def _desk_answer_lines(row, sender, askers, relayed_to=()):
 
 def _delivery_askers(row, askers):
     recipients = decision_askers(row)
-    return recipients if row.get("laneCall") else _uniq_keep(recipients + list(askers or []))
+    return current_askers(row, recipients if row.get("laneCall") else recipients + list(askers or []))
 
 
 def queue_decision_delivery(row, sender, note="", *, desk_relay=False, relayed_to=(), askers=None):
@@ -4818,7 +4840,7 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         unsafe = {"shownVersion", "subjectCheck", "answeredRev", "deliveryId", "frontend", "delivery", "action"}
         line.update({k: v for k, v in extra.items() if k not in unsafe})
         if row.get("laneCall"):
-            recipients = decision_askers(row)
+            recipients = current_askers(row)
         line.update(id=cid, at=now(), asker=row.get("from") or "", amend=True, amended=addendum,
                     verbatim=original + " | amended: " + addendum, amendmentId=uuid.uuid4().hex,
                     amendsDeliveryId=receipt.get("key"),
@@ -5346,8 +5368,14 @@ def _split_revised_call(rows, damaged, prior, current):
     if len(askers) < 2 or not revisions or current.get("rev") == prior.get("rev"):
         return None
     by = revisions[-1]["by"]
-    actor = by if by in askers else prior["from"]
-    remaining = [lane for lane in askers if lane != actor]
+    # A PR's new owner speaks for the past owner that asked.
+    acting = {lane: current_askers(prior, [lane])[0] for lane in askers}
+    reviser = by if by in acting.values() else acting[askers[0]]
+    mine = [lane for lane in askers if acting[lane] == reviser]
+    actor = by if by in mine else mine[0]
+    remaining = [lane for lane in askers if lane not in mine]
+    if not remaining:
+        return None
     split = dict(prior, id=next_decision_id(rows, damaged), askers=remaining)
     split["from"] = remaining[0]
     for key in ("aliases", "answerDelivery", "pendingNotices"):
@@ -5363,7 +5391,7 @@ def _split_revised_call(rows, damaged, prior, current):
         split["source"] = remaining[0]
     desk = desk_name()
     text = "[decision %s split from %s] Prior question kept: %s" % (split["id"], current["id"], split["question"])
-    for lane in _uniq_keep([desk] + remaining):
+    for lane in _uniq_keep([desk] + current_askers(split)):
         _queue_decision_notice(split, by, lane, text, relay_to=current["id"] if lane == desk else None)
     return split
 
@@ -5381,9 +5409,10 @@ def t_decision_revise(args):
     import fleet_decisions  # lazy: it imports this module
     by = _sender(args)
     row = decision_write_target(did)
-    if row is not None and by not in decision_askers(row) and by != desk_name():
+    askers = current_askers(row) if row is not None else []
+    if row is not None and by not in askers and by != desk_name():
         raise ValueError("%s is %s's call: only its asker or the desk revises it; send %s the correction"
-                         % (row.get("id"), row.get("from"), row.get("from")))
+                         % (row.get("id"), ", ".join(askers), askers[0] if askers else "the desk"))
     res = fleet_decisions.revise(did, question=args.get("question"), options=args.get("options"),
                                  claims=args.get("claims"), why=why, source=args.get("source"), by=by)
     unread = res.get("subjectUnread")
