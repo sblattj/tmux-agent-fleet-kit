@@ -478,47 +478,59 @@ def preflight_all(units, action="preflight"):
         raise Refusal("\n".join(reasons))
 
 
-def watch_config(roots):
+def watch_configs(roots):
+    """Every feed settings file there is. WATCH reads the first one, LEARN reads sources.json when it exists."""
+    found = []
     for name in ("watch.json", "sources.json"):
         path = roots.target("state", name)
         cfg, image = read_object(path, comments=True)
         if image is not None:
-            return cfg, path
-    return {}, None
+            sources = cfg.get("sources", [])
+            if not isinstance(sources, list) or any(not isinstance(row, dict) for row in sources):
+                raise Refusal(f"invalid sources list in {path}")
+            found.append((path, cfg))
+    return found
 
 
-def watch_commands(cfg, path):
-    sources = cfg.get("sources", [])
-    if not isinstance(sources, list) or any(not isinstance(row, dict) for row in sources):
-        raise Refusal(f"invalid sources list in {path}")
-    commands = [repr(row.get("name") or "(unnamed)") for row in sources if row.get("kind") == "command"]
-    if commands:
-        raise Refusal(f"WATCH command source {', '.join(commands)} in {path} needs a verified INBOX adapter; "
-                      "leave the feed on WATCH and retry after arranging the handoff")
+def command_sources(cfg):
+    return [repr(row.get("name") or "(unnamed)") for row in cfg.get("sources", []) if row.get("kind") == "command"]
+
+
+def refuse_command_sources(roots):
+    for path, cfg in watch_configs(roots):
+        commands = command_sources(cfg)
+        if commands:
+            raise Refusal(f"WATCH command source {', '.join(commands)} in {path} needs a verified INBOX adapter; "
+                          "leave the feed on WATCH and retry after arranging the handoff")
 
 
 def require_layout_off():
     if os.environ.get("FLEET_DESK_LAYOUT") == "1":
         raise Refusal("adaptive desk layout is enabled; run fleet desks layout disable and unset FLEET_DESK_LAYOUT")
     socket = os.environ.get("FLEET_TMUX_SOCKET")
-    tmux = ["tmux", "-L", socket] if socket else ["tmux"]
-    target = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
-    try:
-        result = subprocess.run(
-            [*tmux, "list-sessions", "-F",
-             "#{session_name}\t#{@fleet-desk-layout}\t#{@fleet-desk-layout-saved-status}"],
-            capture_output=True, text=True, timeout=4, check=False,
-        )
-    except FileNotFoundError:
+    base = ["tmux", "-L", socket] if socket else ["tmux"]
+    session = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
+
+    def read(*args, absent=()):
+        try:
+            result = subprocess.run([*base, *args], capture_output=True, encoding="utf-8", errors="replace",
+                                    timeout=4, check=False)
+        except FileNotFoundError:
+            return None
+        except subprocess.TimeoutExpired as exc:
+            raise Refusal("cannot verify the existing desk layout: tmux did not answer; run fleet update again") from exc
+        if result.returncode == 0:
+            return result.stdout.strip()
+        if any(text in result.stderr for text in ("no server running", "No such file or directory", *absent)):
+            return None
+        raise Refusal("cannot verify the existing desk layout: " + (result.stderr.strip() or "tmux failed"))
+
+    if read("has-session", "-t", f"={session}", absent=("can't find session",)) is None:
         return
-    if result.returncode != 0:
-        if any(word in result.stderr for word in ("no server running", "No such file or directory")):
-            return
-        raise Refusal("cannot verify the existing desk layout: " + result.stderr.strip())
-    for line in result.stdout.splitlines():
-        name, _, options = line.partition("\t")
-        if name == target and any(value and value != "0" for value in options.split("\t")):
-            raise Refusal(f"adaptive desk layout is active in {target}; run fleet desks layout disable before updating")
+    # One option per call. Without UTF-8, tmux prints _ for a tab between two values.
+    for option in ("@fleet-desk-layout", "@fleet-desk-layout-saved-status"):
+        if read("show-options", "-qv", "-t", f"={session}:", option) not in (None, "", "0"):
+            raise Refusal(f"adaptive desk layout is active in {session}; run fleet desks layout disable before updating")
 
 
 def browser_jobs(roots):
@@ -542,19 +554,16 @@ def pr_schedule(roots):
 
 def legacy_state(roots):
     roster, _ = read_object(roots.target("state", "roster.json"))
-    cfg, path = watch_config(roots)
-    sources = cfg.get("sources", [])
-    if not isinstance(sources, list) or any(not isinstance(row, dict) for row in sources):
-        raise Refusal(f"invalid sources list in {path}")
+    configs = [cfg for _, cfg in watch_configs(roots)]
     loops_path = roots.target("state", "pr-loops.json")
     registry, image = read_object(loops_path)
     loops = registry.get("loops", {}) if image is None else registry.get("loops")
     if not isinstance(loops, dict):
         raise Refusal(f"invalid PR loop registry in {loops_path}")
     old_owners = any(isinstance(row, dict) and row.get("lane") == "WATCH" for row in loops.values())
-    return bool(RETIRED_DESKS.intersection(roster) or "prSweep" in cfg or old_owners
+    return bool(RETIRED_DESKS.intersection(roster) or "prSweep" in (configs or [{}])[0] or old_owners
                 or roots.target("state", "watch/pr-sweep.json").exists()
-                or any(row.get("kind") == "command" for row in sources))
+                or any(map(command_sources, configs)))
 
 
 def preserve_file(roots, key, label, name):
@@ -564,8 +573,7 @@ def preserve_file(roots, key, label, name):
 
 
 def validate_environment(roots):
-    cfg, path = watch_config(roots)
-    watch_commands(cfg, path)
+    refuse_command_sources(roots)
     require_layout_off()
 
 

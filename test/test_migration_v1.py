@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import uuid
 
 from own_tmux import kill_own_tmux
@@ -88,10 +89,15 @@ class Migration(unittest.TestCase):
         (root / "lib/fleet_update_migration.py").write_text(source)
         return root
 
+    def stop_tmux(self):
+        # The socket is in the fixture's directory, which need not be the caller's.
+        with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.env["TMUX_TMPDIR"]}):
+            kill_own_tmux(self.socket)
+
     def start_tmux(self, clis):
         if shutil.which("tmux") is None:
             self.skipTest("tmux is required for the isolated pane fixture")
-        self.addCleanup(kill_own_tmux, self.socket)
+        self.addCleanup(self.stop_tmux)
         roles = {}
         for index, (name, cli) in enumerate(clis):
             stub = self.tmp / f"stub-{cli}"
@@ -411,6 +417,166 @@ def put_image(path, image):
         self.assertNotIn("migration pending", self.update(tree, "--check").stdout)
         self.update(tree)
         self.assertEqual((prefix_bin / "tafk").resolve(), tree / "bin/fleet")
+
+    def layout(self, option, *value):
+        self.command(*self.tmux, "set-option", *([] if value else ["-u"]), "-t", "fixture", option, *value)
+
+    def test_active_layout_refuses_without_utf8(self):
+        install, target = self.release("v0.73.1")
+        self.state_fixture()
+        self.start_tmux([("ROUTE", "claude")])
+        before = self.git(install, "rev-parse", "HEAD")
+        state = snapshot(self.state)
+
+        def refused(text):
+            result = self.update(install, code=1)
+            self.assertIn(text, result.stdout + result.stderr)
+            self.assertEqual(self.git(install, "rev-parse", "HEAD"), before)
+            self.assertEqual(snapshot(self.state), state)
+            self.assertFalse(self.config.exists())
+
+        saved = "@fleet-desk-layout-saved-status"
+        for locale in ("C", "POSIX"):
+            self.env["LC_ALL"] = locale
+            for option, value in (("@fleet-desk-layout", "1"), ("@fleet-desk-layout", "disabling"), (saved, "on")):
+                with self.subTest(locale=locale, option=option, value=value):
+                    self.layout(option, value)
+                    refused("adaptive desk layout is active in fixture")
+                    self.layout(option)
+        self.env["FLEET_DESK_LAYOUT"] = "1"
+        refused("unset FLEET_DESK_LAYOUT")
+        del self.env["FLEET_DESK_LAYOUT"]
+        self.update(install)
+        self.assertEqual(self.git(install, "rev-parse", "HEAD"), target)
+        self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
+
+    def test_unreadable_tmux_answer_refuses(self):
+        tree = self.hook_tree()
+        self.state_fixture()
+        state = snapshot(self.state)
+        fake = self.tmp / "python-bin/tmux"
+        for call in ("has-session", "show-options"):
+            fake.write_text(f'#!/bin/sh\ncase "$*" in *{call}*) echo "protocol mismatch" >&2; exit 1 ;; esac\n')
+            fake.chmod(0o700)
+            result = self.run_hook(tree, code=1)
+            self.assertIn("cannot verify the existing desk layout: protocol mismatch", result.stderr)
+            self.assertEqual({k: v for k, v in snapshot(self.state).items() if k.name != "lock"}, state)
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        self.run_hook(tree)
+
+    def test_command_feed_is_found_in_both_files(self):
+        tree = self.hook_tree()
+        feed = {"sources": [{"kind": "command", "name": "fixture-feed", "argv": ["false"]}]}
+        plain = {"prSweep": {"everyMin": 15}, "sources": [{"kind": "github", "name": "plain"}]}
+        for watch, sources, named in ((None, feed, "sources.json"), (plain, feed, "sources.json"),
+                                      ({"sources": []}, feed, "sources.json"), (feed, plain, "watch.json")):
+            with self.subTest(watch=watch, sources=sources):
+                for name, doc in (("watch.json", watch), ("sources.json", sources)):
+                    (self.state / name).unlink(missing_ok=True)
+                    if doc is not None:
+                        write_json(self.state / name, doc)
+                self.assertIn("migration pending", self.run_hook(tree, "--check").stdout)
+                for mode in (("--dry-run",), ()):
+                    result = self.run_hook(tree, *mode, code=1)
+                    self.assertIn(f"'fixture-feed' in {self.state / named}", result.stderr)
+                self.assertFalse((self.work / "backup.json").exists())
+                self.assertFalse(self.config.exists())
+        (self.state / "watch.json").unlink()
+        write_json(self.state / "sources.json", plain)
+        self.assertIn("migration pending", self.run_hook(tree, "--check").stdout)
+        self.run_hook(tree)
+        self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
+
+    def test_backup_journal_and_settings_are_private(self):
+        tree = self.hook_tree()
+        self.state_fixture()
+        self.work.mkdir(mode=0o755)
+        self.assertIn("must be a private directory", self.run_hook(tree, code=1).stderr)
+        self.assertEqual(list(self.work.iterdir()), [])
+        self.work.rmdir()
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        self.work.symlink_to(elsewhere)
+        self.assertIn("unsafe migration workspace", self.run_hook(tree, code=1).stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.work.unlink()
+        self.run_hook(tree)
+        self.assertEqual(self.work.stat().st_mode & 0o777, 0o700)
+        for path in (self.work / "backup.json", self.work / "journal.json", self.config / "browser-jobs.json",
+                     self.state / "pr-poller/schedule.json"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
+
+    def killed_after_first_change(self):
+        """A migration killed right after it wrote browser-jobs.json."""
+        tree = self.waiting_hook()
+        pause = self.state / "pause"
+        pause.touch()
+        front = subprocess.Popen(self.hook_argv(tree), env=self.env)
+        self.addCleanup(self.clean_child, front)
+        pid = int(self.await_file(self.state / "writer-pid"))
+        self.clean_writer(pid)
+        self.assertNotEqual(front.wait(timeout=5), 0)
+        pause.unlink()
+        self.assertTrue((self.config / "browser-jobs.json").exists())
+        self.assertFalse((self.state / "pr-poller/schedule.json").exists())
+        return tree
+
+    def test_backup_comes_first_and_a_retry_keeps_it(self):
+        tree = self.killed_after_first_change()
+        backup = (self.work / "backup.json").read_bytes()
+        steps = {row["key"]: row for row in json.loads(backup)["steps"]}
+        self.assertIsNone(steps["browser-jobs"]["before"])
+        self.assertEqual(base64.b64decode(steps["old-sweep"]["before"]["data"]),
+                         (self.state / "watch/pr-sweep.json").read_bytes())
+        self.run_hook(tree)
+        self.assertEqual((self.work / "backup.json").read_bytes(), backup)
+        self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
+
+    def test_retry_keeps_a_user_edit(self):
+        tree = self.killed_after_first_change()
+        browser = self.config / "browser-jobs.json"
+        ours = browser.read_bytes()
+        browser.write_text('{"enabled": false}\n')
+        for mode in (("--dry-run",), ()):
+            self.assertIn(f"{browser} changed outside migration", self.run_hook(tree, *mode, code=1).stderr)
+            self.assertEqual(browser.read_text(), '{"enabled": false}\n')
+            self.assertFalse((self.state / "pr-poller/schedule.json").exists())
+        browser.write_bytes(ours)
+        self.run_hook(tree)
+
+    def test_retry_checks_layout_and_feeds_again(self):
+        tree = self.killed_after_first_change()
+        self.start_tmux([("ROUTE", "claude")])
+        journal = (self.work / "journal.json").read_bytes()
+        self.layout("@fleet-desk-layout", "1")
+        for mode in (("--dry-run",), ()):
+            self.assertIn("adaptive desk layout is active", self.run_hook(tree, *mode, code=1).stderr)
+        self.layout("@fleet-desk-layout")
+        write_json(self.state / "watch.json", {"sources": [{"kind": "command", "name": "late-feed"}]})
+        for mode in (("--dry-run",), ()):
+            self.assertIn("'late-feed'", self.run_hook(tree, *mode, code=1).stderr)
+        self.assertEqual((self.work / "journal.json").read_bytes(), journal)
+        self.assertFalse((self.state / "pr-poller/schedule.json").exists())
+        write_json(self.state / "watch.json", {"sources": []})
+        self.run_hook(tree)
+        self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
+
+    def test_rollback_after_a_partial_apply(self):
+        tree = self.killed_after_first_change()
+        self.run_hook(tree, "--rollback")
+        self.assertFalse((self.config / "browser-jobs.json").exists())
+        self.assertFalse((self.state / "pr-poller/schedule.json").exists())
+        self.assertIn('"phase": "rolled-back"', (self.work / "journal.json").read_text())
+
+    def test_rollback_finds_a_conflict_before_it_changes_anything(self):
+        tree = self.hook_tree()
+        self.state_fixture()
+        self.run_hook(tree)
+        browser = self.config / "browser-jobs.json"  # the last file a rollback gets to
+        browser.write_text('{"enabled": false}\n')
+        before = snapshot(self.state)
+        self.assertIn(str(browser), self.run_hook(tree, "--rollback", code=1).stderr)
+        self.assertEqual(snapshot(self.state), before)
 
     def test_rollback_retries_after_writer_kill(self):
         tree = self.waiting_hook()
