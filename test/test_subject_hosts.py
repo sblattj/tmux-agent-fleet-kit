@@ -221,6 +221,11 @@ class TestOtherReaders(HostBase):
         self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
         self.bb()
         p = self.fleet("pick", cid, "a")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("tracked facts changed", p.stderr + p.stdout)
+        refreshed = self.tool("decision_refresh", {"id": cid})
+        self.assertFalse(refreshed["isError"], refreshed)
+        p = self.fleet("pick", cid, "a")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.gh_calls(), "")
 
@@ -362,6 +367,9 @@ class TestWhichHost(HostBase):
         self.refused(cid, "Azure DevOps", "HTTP 401")
         self.code = None
         self.routes[ADO]["lastMergeSourceCommit"] = {"commitId": TT.HEAD1}
+        self.refused(cid, "tracked facts changed")
+        refreshed = self.tool("decision_refresh", {"id": cid})
+        self.assertFalse(refreshed["isError"], refreshed)
         self.passes(cid)
         self.assertEqual(self.gh_calls(), "")
 

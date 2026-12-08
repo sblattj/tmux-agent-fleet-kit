@@ -138,16 +138,19 @@ def is_open(call):
 
 
 def match(calls, events):
-    """One hit per (call id, claim, ref): the latest event whose ref or url equals the claim ref and that happened at
-    or after the call opened. Calls that are not open, and events without an eid, are skipped."""
+    """Latest event per claim ref or pinned subject, since the current version of an open call."""
     hits = {}
     for call in calls:
         if not is_open(call) or not call.get("id"):
             continue
         refs = claim_refs(call)
-        if not refs:
+        subject = call.get("subject")
+        subject = subject if isinstance(subject, dict) else {}
+        pin = norm_ref(subject.get("ref"))
+        if not refs and not pin:
             continue
         opened = parse_iso(call.get("at"))
+        refreshed = parse_iso(call.get("refreshedAt"))
         for ev in events:
             eid = _get(ev, "eid")
             if not eid:
@@ -156,9 +159,12 @@ def match(calls, events):
             if not keys:
                 continue
             at = parse_iso(_get(ev, "at"))
-            if opened and at and at < opened:
-                continue  # the call was asked after this change: its claims already saw it
-            for k, ref in refs:
+            if at and ((opened and at < opened) or (refreshed and at <= refreshed)):
+                continue  # The active version of the call already accounted for this event.
+            subject_host = subject.get("host") or "github"
+            pin_hit = (pin in keys and subject_host in (_get(ev, "sourceKind"), _get(ev, "source"))
+                       and str(_get(ev, "type") or "").startswith(("pr.", "issue.")))
+            for k, ref in refs + ([("subject", pin)] if pin_hit else []):
                 if ref not in keys:
                     continue
                 key = (call["id"], k, ref)
@@ -320,7 +326,7 @@ def call_kind(call):
         return "local"
     if isinstance(call.get("external"), bool):
         return "external" if call["external"] else "local"
-    if call.get("subject"):
+    if call.get("subject") or claim_refs(call):
         return "external"
     return "external" if any(option_irreversible(o, call) for o in (call.get("options") or [])) else "local"
 
@@ -586,9 +592,33 @@ def new_stale(ledger_path, hits, now=None):
         seen.add(k)
         fresh.append(h)
         recs.append({"at": at, "id": h["id"], "from": h.get("from"), "claim": h["claim"], "ref": h["ref"],
-                     "eid": h["eid"], "type": h["type"], "url": h.get("url") or "", "line": stale_line(h)})
+                     "eid": h["eid"], "type": h["type"], "url": h.get("url") or "", "eventAt": h.get("at"),
+                     "line": stale_line(h)})
     append_jsonl(ledger_path, recs)
     return fresh
+
+
+def facts_changed(call, state_dir):
+    """Whether a live subject check or WATCH found a change since the current call version."""
+    opened = parse_iso(call.get("at"))
+    refreshed = parse_iso(call.get("refreshedAt"))
+    moved = parse_iso(call.get("subjectChangedAt"))
+    if moved and (not refreshed or moved > refreshed):
+        return True
+    refs = set(claim_refs(call))
+    subject = call.get("subject")
+    pin = norm_ref(subject.get("ref")) if isinstance(subject, dict) else None
+    if pin:
+        refs.add(("subject", pin))
+    if not refs:
+        return False
+    for hit in read_jsonl(ledger_paths(state_dir)["stale"]):
+        if hit.get("id") != call.get("id") or (hit.get("claim"), hit.get("ref")) not in refs:
+            continue
+        when = parse_iso(hit.get("eventAt")) or parse_iso(hit.get("at"))
+        if when and (not opened or when >= opened) and (not refreshed or when > refreshed):
+            return True
+    return False
 
 
 def recheck_unflagged(ledger_path, calls):
@@ -608,7 +638,11 @@ def check_pinned(call, read=None):
     except RuntimeError as e:
         return "failed", " ".join(str(e).split())[:200]
     moved = subject_moved(subj, cur)
-    return ("moved", "; ".join(moved)) if moved else ("unchanged", cur)
+    if moved:
+        return "moved", "; ".join(moved)
+    if facts_changed(call, _mesh().state_dir()):
+        return "moved", "WATCH recorded a change to tracked facts"
+    return "unchanged", cur
 
 
 def new_recheck(ledger_path, calls, now=None, notes=None):

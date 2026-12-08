@@ -2822,12 +2822,53 @@ def update_decision(did, fn):
     return _with_decisions(go)
 
 
-def append_decision(rec):
-    """Append a new row under the lock with the next id (rec["id"] kept when given and unused). Returns the row."""
+def decision_askers(row):
+    """Original asker first, followed by each distinct lane that joined the same call."""
+    return _uniq_keep(a for a in [row.get("from")] + (row.get("askers") or []) if a)
+
+
+def decision_upkeep(row, now=None):
+    """Read-only freshness and membership for DECIDE's call selection."""
+    st = _stale()
+    info = st.age_info(row, now)
+    reasons = []
+    if info["stale"]:
+        reasons.append("ttl")
+    if st.is_open(row) and st.facts_changed(row, state_dir()):
+        reasons.append("facts-changed")
+    askers = decision_askers(row)
+    return {"state": ("stale" if reasons else "fresh") if st.is_open(row) else "closed",
+            "reasons": reasons, "dueAt": info["dueAt"], "ttl": info["ttl"],
+            "askers": askers, "askerCount": len(askers)}
+
+
+def decision_equivalence(row):
+    """Compare the proposition, choices and facts exactly. A pin timestamp is bookkeeping."""
+    subject = row.get("subject") or {}
+    source = row.get("source")
+    return (row.get("question", "").strip(), row.get("options") or [],
+            {k: v for k, v in subject.items() if k not in ("pinnedAt", "kind")},
+            row.get("claims") or [], row.get("verified") or [], row.get("allow"),
+            row.get("watch"), row.get("external"), row.get("ttl"), row.get("recheckAfter"),
+            source if source != row.get("from") else None)
+
+
+def append_decision(rec, *, join=False):
+    """Append a new row, or join an equivalent open lane call under the same store lock."""
     def go(rows):
         want = rec.get("id")
         if want and _find_row(rows, want) is not None:
             raise ValueError("%s is already a decision id" % want)
+        if join and not want:
+            key = decision_equivalence(rec)
+            # Only lane calls can join. Imported, proxied and desk-authored rows have their own routing.
+            candidates = (r for r in rows if r.get("status") == "open" and r.get("laneCall")
+                          and decision_equivalence(r) == key)
+            old = min(candidates, key=lambda r: _idnum(r["id"]), default=None)
+            if old is not None:
+                old["askers"] = _uniq_keep(decision_askers(old) + [rec["from"]])
+                return old
+            rec["laneCall"] = True
         if not want:
             rec["id"] = next_decision_id(rows)
         out = {"id": rec["id"]}
@@ -3444,17 +3485,35 @@ def pick_check(row, answer, kind="pick", read=None):
     info = st.age_info(row)
     did = row.get("id")
     if not irrev:
+        if st.facts_changed(row, state_dir()):
+            return "answered while STALE: tracked facts changed"
         return ("answered while %s" % info["text"]) if info["stale"] else ""
     subj = row.get("subject")
-    if isinstance(subj, dict) and subj.get("ref"):
+    ref = subj.get("ref") if isinstance(subj, dict) else None
+    if ref:
         try:
-            cur = (read or st.read_subject)(subj["ref"], subj.get("host"))
+            cur = (read or st.read_subject)(ref, subj.get("host"))
         except RuntimeError as e:
             raise Refused("%s not forwarded: subject %s could not be re-read (%s); refresh the call" % (
-                did, subj["ref"], e))
+                did, ref, e))
         moved = st.subject_moved(subj, cur)
         if moved:
+            observed = st.utcnow().isoformat()
+
+            def note_change(current):
+                if (st.is_open(current) and current.get("subject") == subj
+                        and current.get("refreshedAt") == row.get("refreshedAt")):
+                    current["subjectChangedAt"] = observed
+
+            if did:
+                try:
+                    update_decision(did, note_change)
+                except ValueError:
+                    pass  # A snapshot with no stored row can still be refused.
             raise Refused("%s not forwarded: subject moved: %s, refresh the call" % (did, "; ".join(moved)))
+    if st.facts_changed(row, state_dir()):
+        raise Refused("%s not forwarded: tracked facts changed; refresh the call" % did)
+    if ref:
         return "subject %s re-checked: unchanged" % subject_text(subj)
     if info["stale"]:
         raise Refused("%s not forwarded: the call is %s; an irreversible pick needs %s to refresh it "
@@ -3486,11 +3545,12 @@ def t_decision_refresh(args):
     row = get_decision(did)
     if row is None:
         raise ValueError("no such decision: %s" % did)
-    if by not in (row.get("from"), desk_name()):
+    if by not in decision_askers(row) and by != desk_name():
         raise ValueError("%s is %s's call: only its asker or the desk refreshes it" % (row.get("id"), row.get("from")))
     if row.get("status") != "open":
         raise closed_error(row)
     st = _stale()
+    at = st.utcnow().isoformat()
     pin = _clean_subject(args.get("subject"), row) if args.get("subject") else None
     if pin is None and isinstance(row.get("subject"), dict) and row["subject"].get("ref"):
         try:
@@ -3503,11 +3563,12 @@ def t_decision_refresh(args):
     ttl = _clean_ttl(args.get("ttl"), row)
     ra = _clean_recheck(args.get("recheckAfter"), row)
     note = " ".join(str(args.get("note") or "").split())[:300]
-    at = now()
 
     def fn(r):
         if r.get("status") != "open":
             raise closed_error(r)
+        if any(r.get(k) != row.get(k) for k in ("question", "options", "claims", "subject", "refreshedAt")):
+            raise ValueError("%s changed while it was being re-checked; retry the refresh" % r["id"])
         r["refreshedAt"], r["refreshedBy"] = at, by
         if pin:
             r["subject"] = pin
@@ -3527,8 +3588,9 @@ def t_decision_refresh(args):
     text = "[refreshed %s by %s] still holds%s%s%s" % (
         row["id"], by, (": " + note) if note else "", ("; subject " + subject_text(row.get("subject")))
         if row.get("subject") else "", age_suffix(row))
-    to = desk_name() if by == row.get("from") else row.get("from")
-    res = deliver(by, to, text, record_only=True) if to and to != by else "no one to tell"  # issue #244
+    recipients = _uniq_keep([desk_name()] + decision_askers(row))
+    delivery = [deliver(by, to, text, record_only=True) for to in recipients if to != by]  # issue #244
+    res = "; ".join(delivery) or "no one to tell"
     return "refreshed %s%s; %s" % (row["id"], age_suffix(row), res)
 
 
@@ -3550,7 +3612,10 @@ def t_decision_open(args):
         rec["allow"] = allow
     if watch:
         rec["watch"] = watch
-    rec = append_decision(rec)
+    saved = append_decision(rec, join=asker not in (desk_name(), "human") and "@" not in asker)
+    if not rec.get("id"):  # joined under the existing id; the desk already has the original ask
+        return "opened %s; joined existing call" % saved["id"]
+    rec = saved
     tag = source_tag(rec)
     text = "[decision %s from %s%s] %s" % (rec["id"], asker, (" (" + tag + ")") if tag else "", q)
     if rec["options"]:
@@ -3594,7 +3659,7 @@ def _ago_iso(at):
     return "%s ago" % _stale().short_dur((_stale().utcnow() - t).total_seconds())
 
 
-def mark_decision(did, answer, extra=None, only_open=False, status="answered"):
+def mark_decision(did, answer, extra=None, only_open=False, status="answered", checked=None):
     """Mark decision `did` (alias-aware) answered in decisions.jsonl under its file lock. Returns the updated record.
 
     only_open=True refuses an id that is no longer open (raises AlreadyAnswered), so two front ends racing on the
@@ -3603,6 +3668,10 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered"):
     def fn(target):
         if target.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED) or (only_open and target.get("status") != "open"):
             raise closed_error(target)
+        if checked is not None and (decision_equivalence(target) != decision_equivalence(checked)
+                                    or target.get("refreshedAt") != checked.get("refreshedAt")
+                                    or target.get("subjectChangedAt") != checked.get("subjectChangedAt")):
+            raise Refused("%s changed while the answer was checked; read the current call before answering" % did)
         target.update({"status": status, "answer": answer, "answeredAt": now()})
         if extra:
             target.update(extra)
@@ -3710,8 +3779,8 @@ def t_decision_answer(args):
     did, answer = args.get("id"), args.get("answer")
     if not did or not answer:
         raise ValueError("`id` and `answer` are required")
-    answer = answer_with_text(get_decision(did), answer)  # issue #59: a bare letter relays with its text
     row = get_decision(did)
+    answer = answer_with_text(row, answer)  # issue #59: a bare letter relays with its text
     if row is not None and row.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED):
         raise closed_error(row)
     if row is not None and row.get("status") == "open":
@@ -3723,23 +3792,25 @@ def t_decision_answer(args):
     else:
         gate_note = ""
     rv = _revisions()  # issue #60: record the rev the answer was given against (`rev` arg, else the current one)
-    arev = rv.answered_rev(args.get("rev"), get_decision(did) or {})
-    target = mark_decision(did, answer, extra={"answeredRev": arev})
+    arev = rv.answered_rev(args.get("rev"), row or {})
+    target = mark_decision(did, answer, extra={"answeredRev": arev},
+                           only_open=bool(row and row.get("laneCall")), checked=row)
     did = target.get("id") or did  # issue #58: an alias answers the one row, logged under its id
     frm = os.environ.get("FLEET_NAME") or desk_name()
     asker = target.get("from")
     stale = rv.stale_note(arev, target)
-    line = {"id": did, "at": now(), "asker": asker, "verbatim": answer, "relayedTo": [asker] if asker else [], "by": frm}
+    recipients = decision_askers(target)
+    line = {"id": did, "at": now(), "asker": asker, "verbatim": answer, "relayedTo": recipients, "by": frm}
     if stale:  # issue #60: the row always records answeredRev; the log line only when it is behind
         line.update(answeredRev=arev, warning=stale)
     if gate_note:
         line["check"] = gate_note
         stale = "; ".join(x for x in (stale, gate_note) if x)
     _append_line(decisions_log_path(), json.dumps(line))
-    if not asker:
-        return "answered %s; no asker to deliver to" % did
-    return "answered %s%s; %s" % (did, " (%s)" % stale if stale else "", deliver(
-        frm, asker, "[answer %s]%s %s" % (did, " (%s)" % stale if stale else "", answer)))
+    suffix = " (%s)" % stale if stale else ""
+    text = "[answer %s]%s %s" % (did, suffix, answer)
+    delivery = [deliver(frm, to, text) for to in recipients]
+    return "answered %s%s; %s" % (did, suffix, "; ".join(delivery) or "no asker to deliver to")
 
 
 def _revisions():
