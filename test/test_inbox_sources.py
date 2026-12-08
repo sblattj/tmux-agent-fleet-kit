@@ -444,11 +444,13 @@ class FilterTest(Base):
         with open(mail, "w") as f:
             f.write("{broken")
         self.jsonl("chat.jsonl", [{"id": "after", "category": "task"}, {"id": "held", "category": "update"}])
-        for r in (self.poll("--json"), self.fleet("what-changed", "--json")):
-            self.assertEqual(r.returncode, 0, r.stderr)
-            rows = [json.loads(line) for line in r.stdout.splitlines()]
-            self.assertTrue(any(row["source"] == "mail" and mail in row.get("error", "") for row in rows))
-            self.assertTrue(any(row.get("id") in ("after", "held") for row in rows))
+        r = self.poll("--json")
+        self.assertEqual(self.records(r), [("chat", "after", "task")])
+        self.assertTrue(any(row["source"] == "mail" and mail in row.get("error", "")
+                            for row in map(json.loads, r.stdout.splitlines())))
+        r = self.fleet("what-changed", "--json")
+        self.assertEqual(self.records(r), [("chat", "held", "update")])
+        self.assertFalse(any("error" in row for row in map(json.loads, r.stdout.splitlines())))
         self.ok("drop", "mail")
         self.assertFalse(os.path.exists(mail))
 
@@ -642,12 +644,7 @@ class FilterTest(Base):
         self.assertLessEqual(len(row["body"]), 200)
 
     def poll_at(self, wall, elapsed):
-        code = ("import sys; sys.path.insert(0,sys.argv[1]); import fleet_inbox as I; "
-                "I.time.time=lambda:float(sys.argv[2]); I.expiry_tick=lambda:int(sys.argv[3]); "
-                "sys.exit(I.main(['poll','--json']))")
-        p = subprocess.run([sys.executable, "-c", code, LIB, str(wall), str(elapsed)],
-                           env=self.env, text=True, capture_output=True, timeout=10)
-        self.assertEqual(p.returncode, 0, p.stderr)
+        self.inbox_at("poll", wall, elapsed)
 
     def test_one_clock_jump_does_not_expire_previews(self):
         self.config(texts=False, plain=["mail"])
@@ -683,6 +680,111 @@ class FilterTest(Base):
             f.write(text[:text.index('"z-torn":') + 12])
         self.ok("drop", "texts", "t-a")
         self.assertEqual(self.digest(), [("texts", "a-keep", "update")])
+
+    def inbox_at(self, verb, wall, tick=None, boot=None):
+        code = ("import sys;sys.path.insert(0,sys.argv[1]);import fleet_inbox as I;"
+                "I.time.time=lambda:float(sys.argv[3]);"
+                "I.expiry_tick=(lambda:int(sys.argv[4])) if sys.argv[4] else I.expiry_tick;"
+                "I.expiry_boot=(lambda:sys.argv[5]) if sys.argv[5] else getattr(I,'expiry_boot',lambda:None);"
+                "sys.exit(I.main([sys.argv[2],'--json']))")
+        p = subprocess.run([sys.executable, "-c", code, LIB, verb, str(wall),
+                            "" if tick is None else str(tick), boot or ""],
+                           env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p
+
+    def test_listed_no_reply_survives_45_days_of_counted_mail(self):
+        self.config(texts=False, plain=["mail"])
+        missed = []
+        for day in range(45):
+            item_id = "payment-%d" % day
+            rows = [{"id": item_id, "from": "no-reply@example.com", "body": "Votre paiement est attendu"}]
+            rows += [{"id": "newsletter-%d-%d" % (day, i), "category": "newsletter", "body": "Please join our webinar"}
+                     for i in range(60)]
+            self.jsonl("mail.jsonl", rows)
+            elapsed = day * 86400
+            self.inbox_at("poll", 1700000000 + elapsed, 1000 + elapsed)
+            digest = self.inbox_at("what-changed", 1700007200 + elapsed, 8200 + elapsed)
+            if self.records(digest) != [("mail", item_id, "automated")]:
+                missed.append(day + 1)
+        self.assertEqual(missed, [])
+
+    def test_over_capacity_listed_items_are_evicted_by_age(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "old", "category": "update", "body": "Deadline Friday"}])
+        self.inbox_at("poll", 1700000000, 1000)
+        self.jsonl("mail.jsonl", [{"id": "new-%d" % i, "category": "update"} for i in range(1000)])
+        self.inbox_at("poll", 1700000060, 1060)
+        r = self.fleet("what-changed", "--json")
+        self.assertEqual({i for _, i, _ in self.records(r)}, {"new-%d" % i for i in range(1000)})
+        self.assertEqual(json.loads(r.stdout.splitlines()[-1])["summary"], {"expired": 1})
+
+    def test_expiry_after_reboot_uses_persisted_wall_observation(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "held", "category": "update"}])
+        ov = 1700000000
+        day = 86400
+        boot = "old-boot"
+        self.inbox_at("poll", ov, 5 * day, boot)
+        self.inbox_at("poll", ov + 30 * day, 35 * day, boot)
+        # Reopen persisted state with the real boot identity and uptime of this host.
+        self.inbox_at("poll", ov + 31 * day)
+        self.assertEqual(self.digest("--no-mark"), [])
+        self.assertEqual(json.loads(self.fleet("what-changed", "--json").stdout)["summary"], {"expired": 1})
+
+    def test_a_large_wall_jump_during_reboot_needs_fresh_confirmation(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "held", "category": "update"}])
+        ov = 1700000000
+        day = 86400
+        self.inbox_at("poll", ov, day, "boot-a")
+        self.inbox_at("poll", ov + 30 * day, 31 * day, "boot-a")
+        self.inbox_at("poll", ov + 60 * day, 60, "boot-b")
+        self.assertEqual(self.digest("--no-mark"), [("mail", "held", "update")])
+        self.inbox_at("poll", ov + 31 * day, 120, "boot-b")
+        self.assertEqual(self.digest("--no-mark"), [("mail", "held", "update")])
+        self.inbox_at("poll", ov + 32 * day, 60, "boot-c")
+        self.assertEqual(self.digest("--no-mark"), [])
+
+    def test_poll_repairs_a_torn_queue_while_raising_people(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "held", "category": "update"}])
+        self.poll()
+        p = os.path.join(self.lists, "deferred-mail.json")
+        with open(p, "r+") as f:
+            contents = f.read()
+            f.seek(len(contents) - 2)
+            f.truncate()
+        self.jsonl("mail.jsonl", [{"id": "question", "body": "Sign pls"}])
+        r = self.poll("--json")
+        self.assertEqual(self.records(r), [("mail", "question", "attention")])
+        self.assertTrue(any(p in row.get("error", "") for row in map(json.loads, r.stdout.splitlines())))
+        self.assertEqual(self.digest(), [("mail", "held", "update")])
+
+    def test_list_display_name_needs_mailbox_evidence(self):
+        self.config(texts=False, plain=["mail"])
+        headers = {"list_id": "<team.example.com>", "list_unsubscribe": "<mailto:team@example.com>"}
+        self.jsonl("mail.jsonl", [
+            {"id": "paper", "from": "The Morning Post <hello@post.example>", "body": "Please subscribe", **headers},
+            {"id": "shop", "from": "Shop Deals <deals@shop.example>", "body": "Please subscribe", **headers},
+            {"id": "notifications", "from": "Alex Example <notifications@code.example>", "body": "Can you sign?", **headers},
+            {"id": "via", "from": "Alex Example via Team <team@example.com>", "body": "Can you sign?", **headers},
+            {"id": "person", "from": "Alex Example <alex@example.com>", "body": "Can you sign?", **headers},
+            {"id": "direct", "for_operator": True, "body": "Need it today", **headers},
+        ])
+        self.assertEqual([i for _, i, _ in self.records(self.poll("--json"))], ["via", "person", "direct"])
+        self.assertEqual({i for _, i, _ in self.digest()}, {"paper", "shop", "notifications"})
+
+    def test_cut_digest_subject_marks_cut_and_keeps_reference(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "long", "category": "update", "subject": "x" * 81,
+                                  "body": "short", "link": "https://example.com/message/long"}])
+        self.poll()
+        row = json.loads(self.fleet("what-changed", "--json", "--no-mark").stdout)
+        self.assertTrue(row.get("truncated"))
+        self.assertEqual(row["link"], "https://example.com/message/long")
+        self.assertEqual(len(row["subject"]), 80)
+        self.assertIn("[excerpt] https://example.com/message/long", self.fleet("what-changed").stdout)
 
     def test_invalid_switch_is_an_error_in_both_parsers(self):
         self.switches(mail=1)
