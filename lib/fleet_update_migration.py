@@ -458,6 +458,8 @@ def unit_module(name):
         raise Refusal(f"migration backup names an unknown unit module {name}")
     try:
         return importlib.import_module(name)
+    except Interrupted:  # the caller's time limit, not a broken file
+        raise
     except Exception as exc:
         raise Refusal(f"cannot load {MODULE.parent / (name + '.py')} ({type(exc).__name__}); "
                       "restore the released file and run the update again") from exc
@@ -782,7 +784,15 @@ class Journal:
         """The units of a finished migration that have to be applied again. A module this release no longer has isn't asked."""
         modules = {entry.partition(":")[0] for entry in UNIT_MODULES}
         rows = [row for row in self.rows if row["module"] in modules] if self.phase == "complete" else []
-        return [unit for unit in self.load_units(ctx, rows) if unit_call(unit, "unfinished")]
+        units = []
+        for row in rows:  # a finished unit that a later release renamed or rebuilt did its work; only a rollback needs it
+            try:
+                units += self.load_units(ctx, [row])
+            except Interrupted:
+                raise
+            except Exception:
+                continue
+        return [unit for unit in units if unit_call(unit, "unfinished")]
 
     def reopen(self, units):
         """Go back to applying for these units, in one write. The others stay finished."""
@@ -950,7 +960,8 @@ def restarted_desks(roots, args, old):
             return {}
         panes, tabs, owner = map(importlib.import_module, ("fleet_migration_panes", "fleet_desk_tabs", "fleet_pane_owner"))
         ctx = Ctx(roots, args.install_root, "rollback", old)
-        names = [name for name in ctx.roster() if name in DESKS]
+        rows = [name for name in ctx.roster() if name in DESKS]
+        names = rows + sorted(DESKS.difference(rows))  # a desk can run without its row
     except Interrupted:
         raise
     except Exception as exc:
@@ -1080,6 +1091,8 @@ def main(argv=None):
     modes.add_argument("--check", action="store_true")
     modes.add_argument("--rollback", action="store_true")
     args = parser.parse_args(argv)
+    if args.limit and not args.check:
+        parser.error("--limit only goes with --check")
 
     def expired(number, _frame):
         raise Interrupted(number)

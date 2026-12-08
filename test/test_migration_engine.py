@@ -359,6 +359,22 @@ class Journal(Case):
         with mock.patch.object(core, "UNIT_MODULES", self.modules), mock.patch.dict(sys.modules, {"fleet_migration_late": None}):
             self.assertEqual((self.run_it(check=True), self.run_it()), ("", ""))
 
+    def test_a_later_release_that_renamed_or_rebuilt_the_unit_does_not_ask(self):
+        """A finished unit did its work. Renaming its class or changing its constructor in a later release must not stop
+        updates of the fleets that ran it (review-engine-9097668, follow-up 1)."""
+        self.lost_unit().lost = True
+        late = sys.modules["fleet_migration_late"]
+
+        class Rebuilt(core.Unit):
+            def __init__(self, ctx, key, label, plan, more):
+                raise AssertionError("never called with four arguments")
+        for change in ({"Late": None, "Later": late.Late}, {"Late": Rebuilt}):
+            with self.subTest(change=sorted(change)), mock.patch.dict(vars(late), change):
+                if change.get("Late") is None:
+                    del vars(late)["Late"]
+                self.assertEqual((self.run_it(check=True), self.run_it()), ("", ""))
+        self.assertEqual(self.run_it(check=True), core.PENDING + "\n")  # the released class still asks
+
     def test_space(self):
         with mock.patch.object(core.shutil, "disk_usage", return_value=SimpleNamespace(free=5 * 2**20)):
             for mode in ({"dry_run": True}, {}):
@@ -418,6 +434,24 @@ class Journal(Case):
                 code = core.main(["--from", "legacy", "--to", "v1.0.0", "--install-root", str(ROOT), "--check"])
         self.assertEqual((code, out.getvalue()), (0, core.PENDING + "\n"))
         self.assertIn(str(self.state / "roster.json"), err.getvalue())
+
+    def test_a_time_limit_while_a_unit_module_loads_is_not_a_broken_file(self):
+        """review-engine-9097668, follow-up 2: fleet ls's limit firing in an import showed a false pending line."""
+        def slow(name):
+            raise core.Interrupted(signal.SIGALRM)
+        with mock.patch.object(core, "UNIT_MODULES", ("fleet_migration_slow",)), \
+                mock.patch.object(core.importlib, "import_module", slow):
+            with self.assertRaises(core.Interrupted):
+                core.unit_module("fleet_migration_slow")
+
+    def test_limit_goes_only_with_check(self):
+        """review-engine-9097668, follow-up 4: --limit on a plain run ended it with exit 142 half way."""
+        for mode in ([], ["--dry-run"], ["--rollback"], ["--worker"]):
+            with self.subTest(mode=mode), redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stop:
+                core.main(["--from", "v0.74.0", "--to", "v1.0.0", "--install-root", str(ROOT), "--limit", "2", *mode])
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn("--limit only goes with --check", err.getvalue())
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
 
 
 class Pending(unittest.TestCase):
@@ -523,6 +557,12 @@ class WayBack(Case):
         for row in ({"pane": self.rows["ROUTE"]["pane"]}, {"pane": ""}, {}, None, "text"):  # the desk's own pane counts
             with self.subTest(row=row):
                 self.assertEqual(self.printed({**self.rows, "AUTH": row}), {"ROUTE": None, "AUTH": "AUTH has a tab"})
+
+    def test_a_running_desk_without_its_row(self):
+        """review-unitlist-231d7e8, medium: a desk that runs is restarted after a rollback, row or not."""
+        self.desk("INBOX")
+        self.tabs["INBOX"] = "INBOX has a tab"
+        self.assertEqual(self.printed(), {"ROUTE": None, "AUTH": None, "INBOX": "INBOX has a tab"})
 
     def test_a_roster_that_cannot_be_read(self):
         for text in ("{", "[]"):
