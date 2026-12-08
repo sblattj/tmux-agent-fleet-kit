@@ -355,7 +355,8 @@ def evaluate(snap, as_=None, regex=None):
     role = as_ or ownership(snap, regex)
     head = pr.get("headSha") or ""
     out = {"key": pr.get("key"), "as": role, "url": pr.get("url") or "", "branch": pr.get("branch") or "",
-           "headSha": head, "ticket": ticket_id(snap, regex), "host": pr.get("host") or "github"}
+           "headSha": head, "ticket": ticket_id(snap, regex), "host": pr.get("host") or "github",
+           **({"hostName": pr["hostName"]} if pr.get("hostName") else {})}
     reasons, actions = [], []
 
     def why(code, text):
@@ -486,12 +487,18 @@ def _locked():
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-def _read():
+def _read(strict=False):
     try:
         with open(registry_path()) as f:
             d = json.load(f)
+    except FileNotFoundError:
+        d = {"loops": {}}
     except (OSError, ValueError):
+        if strict:
+            raise
         d = {}
+    if strict and (not isinstance(d, dict) or not isinstance(d.get("loops"), dict)):
+        raise ValueError("invalid PR loop registry")
     if not isinstance(d, dict):
         d = {}
     if not isinstance(d.get("loops"), dict):
@@ -529,14 +536,14 @@ def with_acks(snap, loops=None):
     return dict(snap, **add) if add else snap
 
 
-def load_registry():
-    return _read()
+def load_registry(strict=False):
+    return _read(strict=strict)
 
 
-def edit_registry(fn):
+def edit_registry(fn, strict=False):
     """Read-modify-write under an exclusive flock; fn(d) mutates d. Returns fn's result."""
     with _locked():
-        d = _read()
+        d = _read(strict=strict)
         res = fn(d)
         _write(d)
         return res
@@ -642,7 +649,7 @@ def owner_lane(ev):
 def _apply_eval(entry, ev):
     entry.update({"state": ev["state"], "reasons": ev["reasons"], "next": ev["next"], "actions": ev["actions"],
                   "updated": now_iso()})
-    for k in ("headSha", "branch", "url", "ticket", "host"):
+    for k in ("headSha", "branch", "url", "ticket", "host", "hostName"):
         if ev.get(k):
             entry[k] = ev[k]
     return entry
@@ -1072,6 +1079,10 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     entry = {"key": key, "as": role, "lane": lane, "cli": cli, "host": host, "goal": _goal, "createdAt": now_iso(),
              "state": WAITING, "next": "refresh the snapshot and run one loop pass",
              "reasons": [{"code": "started", "text": "loop started; first pass pending"}], "actions": []}
+    if url:
+        entry["url"] = url
+    if cur and cur.get("hostName"):
+        entry["hostName"] = cur["hostName"]
     if ev:
         _apply_eval(entry, ev)
         if ev["state"] != WAITING:  # started by hand on a quiet PR: still run the first pass before parking
@@ -1173,11 +1184,11 @@ def github_checks(roll):
     return [{k: v for k, v in by[n].items() if k != "_at"} for n in sorted(by)]
 
 GQL = """query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){
-url state merged title body headRefName headRefOid author{login}
-reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
-reviews(last:100){nodes{state author{login} commit{oid} submittedAt}}
-reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
-comments(last:100){nodes{databaseId author{__typename login} createdAt body}}
+url state merged title body headRefName headRefOid isDraft mergeStateStatus reviewDecision author{login}
+reviewRequests(first:50){totalCount nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
+reviews(last:100){totalCount nodes{id state author{login} commit{oid} submittedAt}}
+reviewThreads(first:100){totalCount nodes{id isResolved comments(first:100){totalCount nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
+comments(last:100){totalCount nodes{databaseId author{__typename login} createdAt body}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state} checks:statusCheckRollup{contexts(first:100){totalCount
 nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt isRequired(pullRequestNumber:$n)}
 ... on StatusContext{context state createdAt isRequired(pullRequestNumber:$n)}}}}}}}}}}"""
@@ -1208,6 +1219,14 @@ def _bot_author(o):
     return isinstance(o, dict) and o.get("__typename") == "Bot"
 
 
+def github_tracked_rows(connection):
+    if connection is None:
+        return
+    nodes = _hosts().checked_rows(connection.get("nodes"), "GitHub GraphQL page")
+    if (connection.get("totalCount") or 0) > len(nodes):
+        raise ValueError("GitHub GraphQL response exceeds read limit")
+
+
 def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False, gh=None, tracked=False):
     """One GitHub snapshot. Issue #258: with no explicit token, CFG (a prSweep block) maps the repo's owner to the
     account every read runs as (fleet_pr_hosts.github_auth_for_repo); `me` is the given one, else that entry's, else
@@ -1231,13 +1250,21 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     st = "merged" if p.get("merged") or p.get("state") == "MERGED" else (
         "declined" if p.get("state") == "CLOSED" else "open")
     if tracked:
-        if p.get("state") in ("CLOSED", "MERGED"):
-            return {"pr": {"key": key, "state": st, "headSha": p.get("headRefOid") or ""}}
-        if d.get("errors") or p.get("state") != "OPEN":
+        if d.get("errors") or p.get("state") not in ("OPEN", "CLOSED", "MERGED"):
             raise RuntimeError("gh api graphql: incomplete pull request response")
+        if p["state"] in ("CLOSED", "MERGED"):
+            return {"pr": {"key": key, "state": st, "headSha": p.get("headRefOid") or ""}}
+        for field in ("reviewRequests", "reviews", "reviewThreads", "comments", "commits"):
+            if not isinstance(p.get(field), dict):
+                raise ValueError("GitHub GraphQL connection missing")
+            github_tracked_rows(p[field])
+        for thread in (p.get("reviewThreads") or {}).get("nodes") or []:
+            github_tracked_rows(thread.get("comments"))
     if not me:
-        me = _login((d.get("data") or {}).get("viewer")) or run(["api", "user", "--jq", ".login"],
-                                                                 token=token).strip()
+        me = _login((d.get("data") or {}).get("viewer"))
+        if tracked and not me:
+            raise ValueError("GitHub GraphQL viewer missing")
+        me = me or run(["api", "user", "--jq", ".login"], token=token).strip()
     me_ids = [me] + ([] if pinned else [x for x in H.github_logins(cfg) if x.casefold() != me.casefold()])
     ids = {x.casefold() for x in me_ids}
     reviews = sorted((r for r in (p.get("reviews") or {}).get("nodes") or [] if r),
@@ -1250,7 +1277,7 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
             if tracked:
                 needs_work.pop(who, None)
                 if r["state"] == "CHANGES_REQUESTED":
-                    needs_work[who] = [r.get("submittedAt"), (r.get("commit") or {}).get("oid")]
+                    needs_work[who] = [r.get("id"), r.get("submittedAt"), (r.get("commit") or {}).get("oid")]
     states = set(latest.values())
     review_state = "needs-work" if "CHANGES_REQUESTED" in states else ("approved" if "APPROVED" in states
                                                                         else "pending")
@@ -1285,7 +1312,7 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     conv = [dict({"id": str(c.get("databaseId")), "author": _login(c.get("author")), "at": c.get("createdAt"),
                   "body": c.get("body") or ""}, **({"bot": True} if _bot_author(c.get("author")) else {}))
             for c in (p.get("comments") or {}).get("nodes") or [] if c]
-    if any(c["author"].casefold() in ids for c in conv):
+    if conv and (tracked or any(c["author"].casefold() in ids for c in conv)):
         # the conversation tab counts as one thread once we have spoken in it: a later comment is a reply to us
         threads.append({"id": "conversation", "resolved": False, "comments": conv})
     commits = (p.get("commits") or {}).get("nodes") or []
@@ -1301,7 +1328,13 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
             "me": {"ids": me_ids}, "threads": threads, "tasks": tasks,
             "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp}
     if tracked:
-        snap["pr"]["reviewRevision"] = needs_work
+        if commits:
+            github_tracked_rows((((commits[-1] or {}).get("commit") or {}).get("checks") or {}).get("contexts"))
+        snap["pr"].update(reviewRevision=needs_work, draft=bool(p.get("isDraft")),
+                          mergeBlocked=p.get("mergeStateStatus") in ("DIRTY", "BEHIND", "BLOCKED", "DRAFT"))
+        if p.get("reviewDecision"):
+            snap["pr"]["reviewDecision"] = {"APPROVED": "approved", "CHANGES_REQUESTED": "needs-work"}.get(
+                p["reviewDecision"], "pending")
         return snap  # the tracked registry already knows ownership, so skip ticket lookup
     tid = ticket_id(snap, regex)
     if tid and tid.startswith("#"):
@@ -1589,6 +1622,8 @@ def cmd_snapshot(a):
                 cfg = next((h for h in hosts if isinstance(h.get("repos"), list) and repo in h["repos"]), hosts[0])
             host = H.host_for(cfg, state=state_dir())
             snap = host.snapshot(a.key, [a.me] if a.me else host.me())
+            if cfg.get("name"):
+                snap["pr"]["hostName"] = cfg["name"]
         print(json.dumps(snap))  # one line: appends to JSONL
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
         _die("snapshot: %s" % e)

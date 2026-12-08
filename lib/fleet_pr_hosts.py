@@ -59,12 +59,14 @@ Python 3.8+ stdlib only.
 import base64
 import datetime
 import hashlib
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -87,6 +89,26 @@ TICKET_KINDS = ("github", "jira", "ado")
 class HostError(Exception):
     """A host could not be read. The message never carries a credential."""
 
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+_request_deadline = threading.local()
+
+
+def request_timeout(default):
+    remaining = getattr(_request_deadline, "at", float("inf")) - time.monotonic()
+    if remaining <= 0:
+        raise HostError("host read deadline expired")
+    return min(default, remaining)
+
+
+def checked_rows(value, label):
+    if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+        raise HostError("malformed " + label)
+    return value
+
 
 class HostRedirected(HostError):
     """The host answered with a redirect that was not followed. An optional read must not treat it as empty."""
@@ -106,6 +128,7 @@ LIMIT_RE = re.compile(r"secondary rate limit|abuse detection|scraping github|api
 SECONDARY_RE = re.compile(r"secondary rate limit|abuse detection|scraping github", re.I)
 GAP_SEC = 1.0  # spacing between two GitHub API calls in one sweep (FLEET_PR_SWEEP_GAP_SEC overrides)
 _last_call = [0.0]
+_gap_lock = threading.Lock()
 
 
 class HostLimited(HostError):
@@ -147,10 +170,12 @@ def _gap():
         gap = float(os.environ.get("FLEET_PR_SWEEP_GAP_SEC", GAP_SEC))
     except ValueError:
         gap = GAP_SEC
-    wait = _last_call[0] + gap - time.monotonic()
-    if wait > 0:
-        time.sleep(wait)
-    _last_call[0] = time.monotonic()
+    with _gap_lock:
+        wait = _last_call[0] + gap - time.monotonic()
+        if wait > 0:
+            time.sleep(request_timeout(wait))
+            request_timeout(1)
+        _last_call[0] = time.monotonic()
 
 
 def _gh(args, timeout=120, token=None):
@@ -161,7 +186,7 @@ def _gh(args, timeout=120, token=None):
     if api:
         _gap()
     env = dict(os.environ, GH_TOKEN=token) if token else None
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=request_timeout(timeout), stdin=subprocess.DEVNULL, env=env)
     status, hdrs, body = _split_include(r.stdout or "") if api else (None, {}, r.stdout)
     full = "%s\n%s" % (r.stderr or "", body or "")
     limited = (status == 429 or LIMIT_RE.search(full) is not None
@@ -187,6 +212,11 @@ def _auth_header(auth, creds):
         raw = ("%s:%s" % (creds.get("user") or "" if typ == "basic" else "", creds["token"])).encode("utf-8")
         return {"Authorization": "Basic " + base64.b64encode(raw).decode("ascii")}
     return {"Authorization": "Bearer " + creds["token"]}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 class _Http:
@@ -225,7 +255,9 @@ class _Http:
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         where = "%s %s" % (method, urllib.parse.urlsplit(url).path)
         try:
-            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+            opener = urllib.request.build_opener(NoRedirect()).open if hasattr(_request_deadline, "at") else (
+                urllib.request.urlopen)
+            with opener(req, timeout=request_timeout(HTTP_TIMEOUT)) as r:
                 raw = r.read()
                 # a bad or expired credential can come back as a 203 (or 200) HTML sign-in page (Azure DevOps)
                 if r.status == 203 or raw[:1] == b"<" or "html" in (r.headers.get("Content-Type") or ""):
@@ -235,21 +267,26 @@ class _Http:
         except urllib.error.HTTPError as e:
             if e.code == 429:  # issue #281: the host asked us to slow down
                 raise HostLimited(_int((e.headers or {}).get("Retry-After")), None, "rate")
-            raise (HostRedirected if 300 <= e.code < 400 else HostError)("%s: HTTP %d" % (where, e.code))
+            raise (HostRedirected if 300 <= e.code < 400 else HostError)("%s: HTTP %d" % (where, e.code), status=e.code)
         except fleet_http.RedirectRefused as e:
             raise HostRedirected("%s: %s" % (where, type(e).__name__))
-        except (urllib.error.URLError, OSError, ValueError) as e:
+        except (http.client.HTTPException, OSError, ValueError) as e:
             raise HostError("%s: %s" % (where, type(e).__name__))
 
-    def pages(self, path, params=None):
+    def pages(self, path, params=None, tracked=False):
         out, nxt, n = [], None, 0
         while n < MAX_PAGES:
             d = self.get(nxt or path, None if nxt else params) or {}
-            out.extend(v for v in d.get("values") or [] if isinstance(v, dict))
+            if tracked:
+                out.extend(checked_rows(d.get("values"), "paginated response"))
+            else:
+                out.extend(v for v in d.get("values") or [] if isinstance(v, dict))
             nxt = d.get("next")
             n += 1
             if not nxt:
                 break
+        if tracked and nxt:
+            raise HostError("paginated response exceeds read limit")
         return out
 
 
@@ -522,7 +559,20 @@ class BitbucketHost:
                 my_stamp = {"value": "approved" if v == "approved" else "needs-work", "sha": head}
             if x.get("participated_on"):
                 last_rev = head
-        comments = [c for c in self.http.pages(base + "/comments", {"pagelen": 100}) if not c.get("deleted")]
+        revisions, vote_revision = {}, None
+        if tracked:
+            votes = self.http.pages(base + "/activity", {"pagelen": 100}, tracked=True)
+            for activity in reversed(votes):  # most recent first on the wire
+                for action in ("approval", "changes_requested", "request_changes"):
+                    event = activity.get(action)
+                    if isinstance(event, dict):
+                        who = _bb_user(event.get("user"))
+                        revision = event.get("date") or event.get("id")
+                        if action != "approval" and revision:
+                            revisions[who] = revision
+                        if who.casefold() in idset:
+                            vote_revision = revision
+        comments = [c for c in self.http.pages(base + "/comments", {"pagelen": 100}, tracked=tracked) if not c.get("deleted")]
         by_id = {c.get("id"): c for c in comments}
 
         def root(c):
@@ -545,17 +595,19 @@ class BitbucketHost:
             if (c.get("parent") or {}).get("id") is not None:
                 item["replyTo"] = str(c["parent"]["id"])  # the evaluator matches it against our comment ids
             th["comments"].append(item)
-        statuses = self.http.pages(base + "/statuses", {"pagelen": 100})
+        statuses = self.http.pages(base + "/statuses", {"pagelen": 100}, tracked=tracked)
         sv = {(s.get("state") or "").upper() for s in statuses}
         build = "failing" if sv & {"FAILED", "STOPPED"} else ("passing" if sv == {"SUCCESSFUL"} else "unknown")
         tasks = [{"open": (t.get("state") or "").upper() != "RESOLVED", "text": (t.get("content") or {}).get("raw")
-                  or ""} for t in self.http.pages(base + "/tasks", {"pagelen": 100})]
+                  or ""} for t in self.http.pages(base + "/tasks", {"pagelen": 100}, tracked=tracked)]
         return {"pr": {"key": key, "host": self.kind, "url": ((p.get("links") or {}).get("html") or {}).get("href")
                        or "", "state": state, "author": author, "title": p.get("title") or "",
                        "branch": ((p.get("source") or {}).get("branch") or {}).get("name") or "",
-                       "reviewers": reviewers, "build": build, "reviewState": review_state, "headSha": head},
+                       "reviewers": reviewers, "build": build, "reviewState": review_state, "headSha": head,
+                       **({"reviewRevision": revisions, "draft": bool(p.get("draft"))} if tracked else {})},
                 "me": {"ids": list(ids)}, "threads": list(threads.values()), "tasks": tasks,
-                "lastReviewedSha": last_rev, "myStamp": my_stamp}
+                "lastReviewedSha": last_rev, "myStamp": my_stamp,
+                **({"myVoteRevision": vote_revision} if tracked else {})}
 
 
 # ---------------------------------------------------------------- GitLab (REST v4)
@@ -573,15 +625,18 @@ class GitlabHost:
         self.http = _Http(cfg.get("api") or self.API, cfg.get("auth"), env)
         self.uid = None
 
-    def _list(self, path, params=None):
+    def _list(self, path, params=None, tracked=False):
         """GitLab pages by ?page=N (no next link in the body): stop at a short page or MAX_PAGES."""
         out = []
         for page in range(1, MAX_PAGES + 1):
             d = self.http.get(path, dict(params or {}, per_page=100, page=page))
-            rows = [v for v in d if isinstance(v, dict)] if isinstance(d, list) else []
+            rows = checked_rows(d, "GitLab page") if tracked else (
+                [v for v in d if isinstance(v, dict)] if isinstance(d, list) else [])
             out.extend(rows)
             if len(rows) < 100:
-                break
+                return out
+        if tracked:
+            raise HostError("GitLab pagination exceeds read limit")
         return out
 
     def me(self):
@@ -632,11 +687,16 @@ class GitlabHost:
             if who and who not in reviewers and who != author:
                 reviewers.append(who)
         try:
-            ap = self.http.get(base + "/approvals") or {}
+            ap = self.http.get(base + "/approvals")
+            if tracked:
+                checked_rows(ap.get("approved_by"), "GitLab approvals")
+            ap = ap or {}
         except (HostLimited, HostRedirected):
             raise
-        except HostError:
-            ap = {}  # approvals can be off on a plan or project; the MR still evaluates
+        except HostError as e:
+            if tracked and e.status not in (404, 405, 501):
+                raise
+            ap = {}  # the endpoint can be unavailable on a plan or project
         approvers = [((a or {}).get("user") or {}).get("username") or "" for a in ap.get("approved_by") or []]
         for who in approvers:
             if who and who not in reviewers and who != author:
@@ -645,7 +705,19 @@ class GitlabHost:
         review_state = "needs-work" if changes else ("approved" if approvers else "pending")
         my_stamp = {"value": "approved", "sha": head} if any(a.casefold() in idset for a in approvers if a) else None
         threads, conv, spoke = [], [], False
-        for d in self._list(base + "/discussions"):
+        revisions, vote_evidence = {}, []
+        for d in self._list(base + "/discussions", tracked=tracked):
+            if tracked:
+                for note in checked_rows(d.get("notes"), "GitLab discussion notes"):
+                    if not note.get("system"):
+                        continue
+                    body = (note.get("body") or "").casefold()
+                    who = (note.get("author") or {}).get("username") or ""
+                    order = [str(note.get("created_at") or ""), _int(note.get("id")) or 0]
+                    if "requested changes" in body:
+                        revisions[who] = max(order, revisions.get(who, order))
+                    if who.casefold() in idset and body.startswith(("approved", "requested changes")):
+                        vote_evidence.append(order)
             notes = [x for x in d.get("notes") or [] if isinstance(x, dict) and not x.get("system")]
             if not notes:
                 continue
@@ -663,7 +735,7 @@ class GitlabHost:
                 threads.append({"id": str(d.get("id")), "resolved": all(x.get("resolved") for x in notes
                                                                          if x.get("resolvable")),
                                 "comments": items})
-        if conv and any(c["author"].casefold() in idset for c in conv):
+        if conv and (tracked or any(c["author"].casefold() in idset for c in conv)):
             threads.append({"id": "conversation", "resolved": False,
                             "comments": sorted(conv, key=lambda c: str(c.get("at") or ""))})
         pipe = ((p.get("head_pipeline") or {}).get("status") or "").lower()
@@ -672,9 +744,13 @@ class GitlabHost:
                  for m in _TASK_BOX.finditer(p.get("description") or "")]
         return {"pr": {"key": key, "host": self.kind, "url": p.get("web_url") or "", "state": state,
                        "author": author, "title": p.get("title") or "", "branch": p.get("source_branch") or "",
-                       "reviewers": reviewers, "build": build, "reviewState": review_state, "headSha": head},
+                       "reviewers": reviewers, "build": build, "reviewState": review_state, "headSha": head,
+                       **({"reviewRevision": revisions, "draft": bool(p.get("draft")),
+                           "mergeBlocked": p.get("detailed_merge_status") not in (None, "mergeable")}
+                          if tracked else {})},
                 "me": {"ids": list(ids)}, "threads": threads, "tasks": tasks,
-                "lastReviewedSha": head if (spoke or my_stamp) else None, "myStamp": my_stamp}
+                "lastReviewedSha": head if (spoke or my_stamp) else None, "myStamp": my_stamp,
+                **({"myVoteRevision": max(vote_evidence, default=None)} if tracked else {})}
 
 
 # ---------------------------------------------------------------- Azure DevOps (REST 7.1, issue #262)
@@ -737,15 +813,18 @@ class AdoHost:
     def _v(self, params=None):
         return dict(params or {}, **{"api-version": ADO_API_VERSION})
 
-    def _list(self, path, params=None):
+    def _list(self, path, params=None, tracked=False):
         """ADO pages by $top/$skip (`value` + `count`): stop at a short page or MAX_PAGES."""
         out = []
         for page in range(MAX_PAGES):
             d = self.http.get(path, self._v(dict(params or {}, **{"$top": ADO_PAGE, "$skip": page * ADO_PAGE}))) or {}
-            rows = [v for v in d.get("value") or [] if isinstance(v, dict)]
+            rows = checked_rows(d.get("value"), "Azure DevOps page") if tracked else (
+                [v for v in d.get("value") or [] if isinstance(v, dict)])
             out.extend(rows)
             if len(rows) < ADO_PAGE:
-                break
+                return out
+        if tracked:
+            raise HostError("Azure DevOps pagination exceeds read limit")
         return out
 
     def me(self):
@@ -789,12 +868,14 @@ class AdoHost:
                     keys.append(k)
         return keys
 
-    def _build(self, base, p, proj, n):
+    def _build(self, base, p, proj, n, tracked=False):
         try:
-            statuses = self._list(base + "/statuses")
+            statuses = self._list(base + "/statuses", tracked=tracked)
         except (HostLimited, HostRedirected):
             raise
-        except HostError:
+        except HostError as e:
+            if tracked and e.status not in (404, 405, 501):
+                raise
             statuses = []
         sv = {str(x.get("state") or "").lower() for x in statuses} - {"notapplicable", "notset", ""}
         if sv:
@@ -808,8 +889,14 @@ class AdoHost:
                 **({"repositoryId": rid, "repositoryType": "TfsGit"} if rid else {})))) or {}
         except HostLimited:
             raise
-        except HostError:
-            return "unknown"  # no Build read scope, a redirect, or no pipeline: the PR still evaluates
+        except HostRedirected:
+            return "unknown"
+        except HostError as e:
+            if tracked and e.status not in (403, 404, 405, 501):
+                raise
+            return "unknown"  # no Build read scope, or no pipeline: the PR still evaluates
+        if tracked:
+            checked_rows(d.get("value"), "Azure DevOps builds")
         b = next((x for x in d.get("value") or [] if isinstance(x, dict)), None) or {}
         res = str(b.get("result") or "").lower()
         return "passing" if res == "succeeded" else ("failing" if res in ("failed", "canceled", "partiallysucceeded")
@@ -855,9 +942,21 @@ class AdoHost:
         review_state = "needs-work" if any(v < 0 for v in votes) else (
             "approved" if any(v > 0 for v in votes) else "pending")
         threads, spoke = [], False
-        for t in self._list(base + "/threads"):
+        revisions, vote_evidence = {}, []
+        for t in self._list(base + "/threads", tracked=tracked):
             if t.get("isDeleted"):
                 continue
+            if tracked:
+                checked_rows(t.get("comments"), "Azure DevOps thread comments")
+                props = t.get("properties") or {}
+                if (props.get("CodeReviewThreadType") or {}).get("$value") == "VoteUpdate":
+                    who = (props.get("CodeReviewVotedByTfId") or {}).get("$value") or ""
+                    vote = _int((props.get("CodeReviewVoteResult") or {}).get("$value"))
+                    order = _int(t.get("id")) or 0
+                    if vote is not None and vote < 0:
+                        revisions[who] = max(order, revisions.get(who, 0))
+                    if who.casefold() in idset:
+                        vote_evidence.append(order)
             cs = [c for c in t.get("comments") or [] if isinstance(c, dict) and not c.get("isDeleted")
                   and str(c.get("commentType") or "text").lower() != "system"]
             if not cs:
@@ -886,9 +985,12 @@ class AdoHost:
                  for m in _TASK_BOX.finditer(p.get("description") or "")]
         return {"pr": {"key": key, "host": self.kind, "url": url, "state": state, "author": author,
                        "title": p.get("title") or "", "branch": branch, "reviewers": reviewers,
-                       "build": self._build(base, p, proj, n), "reviewState": review_state, "headSha": head},
+                       "build": self._build(base, p, proj, n, tracked=tracked), "reviewState": review_state, "headSha": head,
+                       **({"reviewRevision": revisions, "draft": bool(p.get("isDraft")),
+                           "mergeBlocked": p.get("mergeStatus") not in (None, "succeeded")} if tracked else {})},
                 "me": {"ids": list(ids)}, "threads": threads, "tasks": tasks,
-                "lastReviewedSha": head if (spoke or my_stamp) else None, "myStamp": my_stamp}
+                "lastReviewedSha": head if (spoke or my_stamp) else None, "myStamp": my_stamp,
+                **({"myVoteRevision": max(vote_evidence, default=None)} if tracked else {})}
 
 
 HOSTS = {"github": GithubHost, "bitbucket": BitbucketHost, "gitlab": GitlabHost, "ado": AdoHost}
@@ -1234,6 +1336,8 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
                     continue
                 if isinstance(host, GithubHost) and key in host.cache:
                     cache_out[key] = host.cache[key]
+                if h.get("name"):
+                    s["pr"]["hostName"] = h["name"]
                 s = prl.with_acks(s)  # issue #265: a thread the loop acked stays quiet in the sweep too
                 out["snaps"].append(s)
                 ev = prl.evaluate(s, None, regex)
@@ -1290,41 +1394,76 @@ def _active_limit(record):
     return until is not None and until > _now()
 
 
+def origin(url):
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.scheme.lower(), parsed.netloc.lower()
+
+
+def web_origins(cfg):
+    kind = cfg["kind"]
+    if kind == "github":
+        return {("https", "github.com")}
+    if kind == "ado":
+        values = [_ado_base(cfg)]
+    else:
+        values = [cfg.get("api") or HOSTS[kind].API]
+    if cfg.get("web"):
+        values.append(cfg["web"])
+    if kind == "bitbucket" and origin(values[0]) == ("https", "api.bitbucket.org"):
+        values.append("https://bitbucket.org")
+    return {origin(url) for url in values}
+
+
 class TrackedSnapshots:
     """Read known PRs directly, including terminal PRs omitted by the discovery sweep."""
-    def __init__(self, cfg, state, backoff, save_backoff):
+    def __init__(self, cfg, state, backoff, save_backoff, lock=None):
         self.cfg = cfg
         self.state = state
         self.backoff = backoff
         self.save_backoff = save_backoff
+        self.lock = lock or threading.RLock()
         self.clients = {}
         self.default_token = None
         self.default_token_read = False
+        self.identity_errors = {}
 
     def config_for(self, key, entry):
         kind = entry.get("host") or "github"
         repo, _ = _prl().parse_key(key)
-        hosts = [h for h in self.cfg.get("hosts") or [] if isinstance(h, dict) and h.get("kind") == kind]
-        if entry.get("hostName"):
-            matches = [h for h in hosts if host_name(h) == entry["hostName"]]
-            if not matches:
-                raise HostError("configured PR host is missing")
-            return matches[0]
+        choices = [h for h in self.cfg.get("hosts") or [] if isinstance(h, dict) and h.get("kind") == kind]
+        saved = entry.get("hostName")
+        url = entry.get("url")
         if kind == "github":
-            return (None if github_env_token() else github_entry_for(self.cfg, repo)) or {"kind": kind}
-        if not hosts:
-            raise HostError("configured PR host is missing")
+            if url and origin(url) != ("https", "github.com"):
+                raise HostError("unsupported GitHub PR URL")
+            if not saved:
+                return (None if github_env_token() else github_entry_for(self.cfg, repo)) or {"kind": kind}
         if kind == "ado":
-            return ado_entry_for(hosts, repo)
-        return next((h for h in hosts if repo in (h.get("repos") or [])), hosts[0])
+            org, project, _ = repo.casefold().split("/")
+            choices = [h for h in choices if str(h.get("org") or "").casefold() == org]
+        if saved:
+            choices = [h for h in choices if host_name(h) == saved]
+        if url:
+            choices = [h for h in choices if origin(url) in web_origins(h)]
+        if kind == "ado" and not saved:
+            project_choices = [h for h in choices if str(h.get("project") or "").casefold() == project]
+            choices = project_choices or choices
+        direct = [h for h in choices if repo.casefold() in
+                  {str(r).casefold() for r in (h.get("repos") or [])}]
+        if direct and not saved:
+            choices = direct
+        if len(choices) != 1:
+            raise HostError("ambiguous PR server" if choices else "configured PR server does not match")
+        return choices[0]
 
     def prior_limit(self, keys):
         sweep_limits = _load(_paths(self.state)[1])
-        return max((limits.get(key) or {} for limits in (self.backoff, sweep_limits) for key in keys),
-                   key=lambda item: item.get("until") or "")
+        with self.lock:
+            return max((limits.get(key) or {} for limits in (self.backoff, sweep_limits) for key in keys),
+                       key=lambda item: item.get("until") or "")
 
-    def snapshot(self, key, entry):
-        cfg = self.config_for(key, entry)
+    def snapshot(self, key, entry, cfg=None):
+        cfg = cfg or self.config_for(key, entry)
         account = account_key(cfg)
         known_token = _load(_ident_path(self.state)).get(account)
         keys = [account] + ([known_token] if known_token else [])
@@ -1333,8 +1472,14 @@ class TrackedSnapshots:
             return None
         try:
             config_id = json.dumps(cfg, sort_keys=True)
+            if config_id in self.identity_errors:
+                raise self.identity_errors[config_id]
             if config_id not in self.clients:
-                self.clients[config_id] = [host_for(cfg, state=self.state), None]
+                try:
+                    self.clients[config_id] = [host_for(cfg, state=self.state), None]
+                except Exception as e:
+                    self.identity_errors[config_id] = e
+                    raise
             client = self.clients[config_id]
             host, ids = client
             if isinstance(host, GithubHost):
@@ -1354,24 +1499,39 @@ class TrackedSnapshots:
                     return None
                 # Using the direct producer gets the viewer from the same request if no identity is configured.
                 me = cfg.get("me") or cfg.get("account")
-                snap = _prl().snapshot_github(key, me, token=host.token, cfg=self.cfg, gh=host._gh_for_snapshot,
-                                               tracked=True)
+                def gh(args, token=None):
+                    return host._gh_for_snapshot(args + ["--hostname", "github.com"], token=token)
+                snap = _prl().snapshot_github(key, me, token=host.token, cfg=self.cfg, gh=gh, tracked=True)
                 snap["pr"]["host"] = "github"
             else:
                 if ids is None:
-                    ids = client[1] = host.me()
+                    try:
+                        ids = client[1] = host.me()
+                    except HostLimited:
+                        raise
+                    except Exception as e:
+                        self.identity_errors[config_id] = e
+                        raise
                 snap = host.snapshot(key, ids, tracked=True)
-            expired = self.backoff.keys() & set(keys)
-            for k in expired:
-                del self.backoff[k]
-            if expired:
-                self.save_backoff()
+            request_timeout(1)
+            url = snap["pr"].get("url")
+            if url and origin(url) not in web_origins(cfg):
+                raise HostError("snapshot returned a URL for another server")
+            if cfg.get("name"):
+                snap["pr"]["hostName"] = cfg["name"]
+            with self.lock:
+                expired = [k for k in keys if k in self.backoff and not _active_limit(self.backoff[k])]
+                for k in expired:
+                    del self.backoff[k]
+                if expired:
+                    self.save_backoff()
             return snap
         except HostLimited as e:
             now = _now()
             record = {"until": _iso(backoff_until(e, prior, now)), "at": _iso(now),
                       "streak": int(prior.get("streak") or 0) + 1, "kind": e.kind}
-            for k in keys:
-                self.backoff[k] = record
-            self.save_backoff()
+            with self.lock:
+                for k in keys:
+                    self.backoff[k] = record
+                self.save_backoff()
             return None
