@@ -253,6 +253,18 @@ def result_for(verdict, options):
     return {"outcome": {"outcome": "cancelled"}}, None, verdict == "allow"
 
 
+def add_row(p, row):
+    """Append one row, on a line of its own also when a full disk cut the last one short."""
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "ab+") as f:
+        line = json.dumps(row).encode() + b"\n"
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                line = b"\n" + line
+        f.write(line)
+
+
 def row_lost(p, e):
     """Say so on stderr, which for a host is a file on the same disk. Never raises: that would change the answer in
     handle(), and end the host's reader in unasked_row()."""
@@ -291,9 +303,7 @@ def handle(cfg, name, params, decider=None, state=None):
            "downgrade": not expected(cfg), "timedOut": timed_out, "noOption": no_opt}
     p = perm_path(name, state)
     try:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "a") as f:
-            f.write(json.dumps(row) + "\n")
+        add_row(p, row)
     except OSError as e:
         row_lost(p, e)
     return res
@@ -307,9 +317,7 @@ def unasked_row(cfg, name, sid, tc, state=None):
            "downgrade": False, "timedOut": False, "noOption": False, "unasked": True}
     p = perm_path(name, state)
     try:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "a") as f:
-            f.write(json.dumps(row) + "\n")
+        add_row(p, row)
     except OSError as e:
         row_lost(p, e)
     return row

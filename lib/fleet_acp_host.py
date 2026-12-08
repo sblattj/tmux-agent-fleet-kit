@@ -688,6 +688,31 @@ class Host:
             self.send({"jsonrpc": "2.0", "id": m["id"],
                        "error": {"code": -32601, "message": "%s: not supported by the fleet ACP host" % meth}})
 
+    def take(self, m):
+        """One frame from the agent. It may raise when the frame is not what ACP says."""
+        self.frame("<", m)
+        if not isinstance(m, dict):
+            return
+        self.watch_mode(m)
+        self.watch_unasked(m)
+        if "id" in m and "method" in m:
+            try:
+                self.on_request(m)
+            except OSError:
+                pass
+            except Exception as e:  # noqa: BLE001 - the agent waits for an answer
+                self.log("%s from the agent not handled: %r" % (m["method"], e))
+                self.send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32602, "message": "invalid params"}})
+        elif "id" in m:
+            with self.lock:
+                q = self.pending.pop(m["id"], None)
+            if not isinstance(m.get("result") or {}, dict):  # whoever waits reads fields of it
+                m = {"error": {"code": -32603, "message": "the agent's result is not an object"}}
+            if q:
+                q.put(m)
+        elif m.get("method") == "_kiro/workflow/run_complete":
+            self.on_workflow_complete(m.get("params") or {})
+
     def reader(self):
         for line in self.agent.stdout:
             line = line.strip()
@@ -695,26 +720,13 @@ class Host:
                 continue
             try:
                 m = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 self.frame("<raw", line)
                 continue
-            self.frame("<", m)
-            if not isinstance(m, dict):
-                continue
-            self.watch_mode(m)
-            self.watch_unasked(m)
-            if "id" in m and "method" in m:
-                try:
-                    self.on_request(m)
-                except OSError:
-                    pass
-            elif "id" in m:
-                with self.lock:
-                    q = self.pending.pop(m["id"], None)
-                if q:
-                    q.put(m)
-            elif m.get("method") == "_kiro/workflow/run_complete":
-                self.on_workflow_complete(m.get("params") or {})
+            try:
+                self.take(m)
+            except Exception as e:  # noqa: BLE001 - without this thread no turn ends and nothing says why
+                self.log("frame from the agent not handled: %r" % e)
         # the agent's stdout closed: it exited (or is about to)
         with self.lock:
             if self.wf:
@@ -1076,7 +1088,8 @@ class Host:
         self.log("starting %s in %s" % (shlex.join(argv), self.cfg.get("cwd")))
         self.agent = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=open(self.p["stderr"], "a"), cwd=self.cfg.get("cwd") or None, env=env,
-                                      text=True, bufsize=1, start_new_session=True)
+                                      encoding="utf-8", errors="replace",  # one bad byte must not end the reader
+                                      bufsize=1, start_new_session=True)
         self.agent_start = proc_start(self.agent.pid)
         threading.Thread(target=self.reader, daemon=True).start()
         self.write_status()
