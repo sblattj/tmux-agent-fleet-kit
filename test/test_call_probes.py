@@ -55,13 +55,27 @@ if os.environ.get("CALL_PROBE_CRASH"):
 
 class GitHub(http.server.BaseHTTPRequestHandler):
     status = {}  # repo -> HTTP status; 404 for any other
+    moved = {}  # repo -> the name it has now: a redirect on the same host, as after a rename or a transfer
+    body = {}  # repo -> the body it answers with
+    broken = set()  # repos whose answer is no HTTP
     seen = []
 
     def do_GET(self):
         GitHub.seen.append(self.path)
-        m = re.match(r"/repos/([^/?]+/[^/?]+)", self.path)
-        code = GitHub.status.get(m.group(1), 404) if m else 404
-        body = b'{"message":"made up"}'
+        m = re.match(r"/(repos|moved)/([^/?]+/[^/?]+)", self.path)
+        repo = m.group(2) if m else ""
+        if repo in GitHub.broken:
+            self.wfile.write(b"NOT HTTP AT ALL\r\n\r\n")
+            return
+        if m and m.group(1) == "repos" and repo in GitHub.moved:
+            self.send_response(301)
+            self.send_header("Location", "/moved/" + GitHub.moved[repo])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        code = 200 if m and m.group(1) == "moved" else GitHub.status.get(repo, 404)
+        body = GitHub.body.get(repo) or json.dumps(
+            {"full_name": repo} if code == 200 else {"message": "made up"}).encode()
         self.send_response(code)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -84,7 +98,7 @@ class Base(live.TestLiveIntake):
 
     def setUp(self):
         super().setUp()
-        GitHub.seen = []
+        GitHub.seen, GitHub.moved, GitHub.body, GitHub.broken = [], {}, {}, set()
         GitHub.status = {"acme/widget": 200, "acme/gadget": 200, "acme/docs": 200}
         self.switch.write_text(WRAPPER, encoding="utf-8")
         with open(self.clock_path, "a", encoding="utf-8") as f:
@@ -95,6 +109,7 @@ class Base(live.TestLiveIntake):
             fleet.write_roster()
             Path(fleet.bin, "tmux.panes").write_text("%5\n%6\n%7\n%8\n", encoding="utf-8")
             self.lanes({}, fleet)
+            self.serving(False, fleet)
         self.set_clock()
         self.said = []
 
@@ -105,11 +120,16 @@ class Base(live.TestLiveIntake):
         rows = [{"name": "ROUTE", "lastActive": 0}] + [{"name": k, "status": "live", "lastActive": v} for k, v in active.items()]
         Path((fleet or self.a).state, "lanes.json").write_text(json.dumps(rows), encoding="utf-8")
 
+    def serving(self, yes, fleet=None):
+        """Whether `whosaid live serve` runs. The host's own pgrep can fail on another process's arguments."""
+        pgrep = Path((fleet or self.a).bin, "pgrep")
+        pgrep.write_text("#!/bin/sh\nexit %d\n" % (not yes), encoding="utf-8")
+        pgrep.chmod(0o755)
+
     def env(self, fleet=None, role="", name="", crash=0):
         e = no_host_tick(self.cli_env(fleet or self.a), self.tmp)  # #383
         e.update(FLEET_PROBE_GH_API="http://127.0.0.1:%d" % self.srv.server_address[1], FLEET_PROBE_NOW=str(self.clock),
-                 FLEET_LIVE_SERVE_PATTERN="no-such-process-%d" % os.getpid(), FLEET_ROLE=role, FLEET_NAME=name,
-                 PYTHONPATH=self.src, FLEET_TMUX_SESSION="none")
+                 FLEET_ROLE=role, FLEET_NAME=name, PYTHONPATH=self.src, FLEET_TMUX_SESSION="none")
         e["CALL_PROBE_CRASH"] = str(crash) if crash else ""
         return e
 
@@ -164,6 +184,26 @@ class Base(live.TestLiveIntake):
 
     def found(self, pid, summary="The cache is never emptied", **kw):
         return self.report(pid, "--found", "--summary", summary, "--quote", "cache = {}", **kw)
+
+    def tokens(self, **by_owner):
+        """The probe credentials: {owner: reference}."""
+        Path(self.a.state, "probe.json").write_text(json.dumps({"probe": {"authByOwner": {
+            k: {"type": "bearer", "token": v} for k, v in by_owner.items()}}}), encoding="utf-8")
+
+    def marks(self, text=None):
+        """The private marks: account `hidden` with shared/listed, or this text."""
+        p = Path(self.a.state, "watch", "suggested.json")
+        p.parent.mkdir(exist_ok=True)
+        p.write_text(json.dumps({"accounts": {"hidden": {"private": True, "repos": [{"repo": "shared/listed"}]}}})
+                     if text is None else text, encoding="utf-8")
+
+    def ledger(self):
+        p, = Path(self.a.state, "call-probes", "calls").glob("*.json")
+        return p
+
+    def everything_said(self):
+        """Every byte the fleet has stored."""
+        return b"".join(p.read_bytes() for p in Path(self.a.state).rglob("*") if p.is_file())
 
 
 # the intake's own tests run in test_live_intake
@@ -256,14 +296,59 @@ class Starting(Base):
 
     def test_mirrored_call_without_the_relay_waits(self):
         self.call("Look at acme/widget#12")
-        self.switch_on()
-        env = dict(self.env(role="inbox", name="INBOX"), FLEET_LIVE_SERVE_PATTERN="python|Python")  # this process
-        r = subprocess.run([FLEET, "probe", "call", "tick"], env=env, capture_output=True, text=True, timeout=60)
-        self.assertIn("waits", r.stderr)
+        self.serving(True)
+        self.assertIn("waits", self.tick(want=None).stderr)
         self.assertEqual(self.rows(), [])
+        self.serving(False)
         self.set_clock(31)
         self.tick()  # control: no such server
         self.assertEqual(len(self.rows()), 1)
+
+    def test_only_true_switches_it_on(self):
+        self.call("Look at acme/widget#12")
+        for value in ("false", "true", 1, [0], {"on": True}):
+            with self.subTest(value=value):
+                self.switch_on(False, inboxProbes=value)
+                self.fleet_cmd("probe", "call", "tick")
+                self.assertEqual(self.rows(), [])
+                self.assertFalse(Path(self.a.state, "call-probes").exists())
+        self.tick()  # control
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_a_line_with_a_secret_is_not_used(self):
+        self.call("Look at acme/widget#1, the password is made-up-1!", "Look at acme/gadget#2",
+                  "Look at acme/widget#3, the pass\x07word is made-up-3!")  # a control character hides no secret
+        self.tick()
+        self.assertEqual(self.things(), ["acme/gadget#2"])  # control: the line without one
+        kept = b"".join(p.read_bytes() for d in ("call-probes", "decide", "inbox")
+                        for p in Path(self.a.state, d).rglob("*") if p.is_file())
+        self.assertNotIn(b"made-up-", kept)
+
+    def test_files_with_call_text_are_private(self):
+        self.call("Look at acme/widget#12")
+        old = os.umask(0o022)
+        try:
+            self.tick()
+        finally:
+            os.umask(old)
+        brief, = Path(self.a.state, "decide").rglob("probe-1.md")
+        for p in (self.ledger(), brief):
+            self.assertEqual((p.name, oct(p.stat().st_mode & 0o777)), (p.name, "0o600"))
+
+    def test_text_that_cannot_be_written_or_printed_is_cleaned(self):
+        self.call(*["Look at acme/widget#%d \ud800 now" % n for n in range(1, 9)],
+                  "The nightly \x1b]0;owned\x07import keeps failing \udfff\x9b31m with a timeout")
+        self.tick(inboxProbesParallel=9)
+        self.assertEqual([r["status"] for r in self.rows()], ["queued"] * 9)
+        self.assertEqual(len(self.got("ROUTE", "PROBE-REQUEST")), 9)
+        self.found(self.rows()[8]["id"], "It \x1b[31mfails\x07 here")
+        out = self.fleet_cmd("probe", "call", "status").stdout + self.fleet_cmd("probe", "call", "findings").stdout
+        kept = out + "".join(self.texts(self.a, "DECIDE") + self.texts(self.a, "ROUTE")) + "".join(
+            p.read_text(encoding="utf-8") for p in Path(self.a.state, "decide").rglob("*.md"))
+        kept += json.dumps(json.loads(self.ledger().read_text(encoding="utf-8")), ensure_ascii=False)
+        self.assertEqual(re.findall("[\x00-\x08\x0e-\x1f\x7f-\x9f\ud800-\udfff]", kept), [])
+        self.assertIn("import keeps failing", kept)  # control: the words are there
+        self.assertIn("fails here", kept.replace("[31m", ""))
 
 
 class Repos(Base):
@@ -325,6 +410,145 @@ class Repos(Base):
         self.tick()
         self.assertEqual(self.rows(), [])
         self.assertEqual(len(self.got("DECIDE", "CALL-PROBE-NONE")), 1)
+
+    def bad_owner_first(self, want="waiting", **tick):
+        """bad/one is named before acme/gadget, and its fault is its own."""
+        self.call("Look at bad/one#1", "Look at bad/two#2", "Look at acme/gadget#3")
+        out = self.tick(want=1, **tick).stderr
+        self.assertEqual(self.things(), ["acme/gadget#3"])
+        self.assertEqual(self.states()["bad/one#1"], want)
+        return out
+
+    def test_answer_that_is_no_http_holds_only_its_item(self):
+        GitHub.status["bad/one"] = 200
+        GitHub.broken = {"bad/one"}
+        self.bad_owner_first()
+        GitHub.broken = set()
+        self.set_clock(31)
+        self.tick()  # control: it starts when the host is well again
+        self.assertEqual(self.things(), ["acme/gadget#3", "bad/one#1"])
+
+    def test_token_command_that_hangs_costs_one_wait_for_its_owner(self):
+        GitHub.status.update({"bad/one": 200, "bad/two": 200})
+        mark = Path(self.tmp, "asked")
+        self.tokens(bad="cmd:echo x >> '%s'; sleep 30" % mark)
+        self.bad_owner_first()
+        self.assertEqual(mark.read_text(encoding="utf-8"), "x\n")  # two items, one wait
+        self.tokens(bad="cmd:echo made-up-token")
+        self.set_clock(31)
+        self.tick()
+        self.assertEqual(self.things(), ["acme/gadget#3", "bad/one#1", "bad/two#2"])
+
+    def test_a_bad_token_is_never_shown(self):
+        GitHub.status.update({"bad/one": 200, "bad/two": 200})
+        self.tokens(bad="cmd:printf 'CANARY%s\\nCANARY%s\\n' ONE TWO")
+        err = self.bad_owner_first()
+        self.assertIn("bad", err)  # control: it says whose credential it is
+        self.assertFalse([x for x in GitHub.seen if "bad" in x])
+        self.switch_on(inbox=True)
+        self.set_clock(31)
+        r = subprocess.run([FLEET, "watch", "live-nudge", "intake", "--once"], env=self.env(), capture_output=True,
+                           text=True, timeout=60)
+        log = Path(self.a.state, "call-probes", "last-tick.log")
+        until = time.monotonic() + 30
+        while not (log.exists() and "bad/one" in log.read_text(encoding="utf-8")) and time.monotonic() < until:
+            time.sleep(0.05)
+        with open(Path(self.a.state, "call-probes", "tick.lock"), "a") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        self.assertIn("bad", log.read_text(encoding="utf-8"))
+        for said in (err.encode(), (r.stdout + r.stderr).encode(), self.everything_said()):
+            self.assertNotIn(b"CANARYONE", said)
+            self.assertNotIn(b"CANARYTWO", said)
+
+    def test_rate_limits_hold_and_an_unclear_403_is_a_no_only_after_ten(self):
+        GitHub.status.update({"acme/widget": 429, "acme/gadget": 403, "acme/docs": 403})
+        GitHub.body.update({"acme/gadget": b'{"message":"API rate limit exceeded"}'})
+        self.call("Look at acme/widget#1", "Look at acme/gadget#2", "Look at acme/docs#3")
+        for n in range(11):
+            self.set_clock(31 * n)
+            self.assertEqual(set(self.states().values()) or {"waiting"}, {"waiting"})
+            self.tick(want=1)
+        self.assertEqual(self.states(), {"acme/widget#1": "waiting", "acme/gadget#2": "waiting",
+                                         "acme/docs#3": "unreadable"})
+        GitHub.status.update({"acme/widget": 200, "acme/gadget": 200})
+        GitHub.body = {}
+        self.set_clock(31 * 11)
+        self.tick()
+        self.assertEqual(self.things(), ["acme/widget#1", "acme/gadget#2"])
+
+    def test_private_repo_under_its_old_name_stays_out(self):
+        self.marks()
+        GitHub.status.update({"hidden/thing": 200})
+        GitHub.moved = {"oldname/thing": "hidden/thing", "oldname/listed": "Shared/Listed", "oldname/open": "acme/open"}
+        self.call("Look at oldname/thing#1", "Look at hidden/thing#2", "Look at oldname/listed#3",
+                  "Look at oldname/open#4", "The nightly import keeps failing with a timeout")
+        self.tick()
+        self.assertEqual(self.things()[0], "oldname/open#4")  # control: renamed, and not private
+        self.assertEqual([r["candidates"] for r in self.rows()], [["oldname/open"]] * 2)  # the problem's too
+
+    def test_private_repo_stays_out_of_every_list_a_problem_uses(self):
+        self.marks()
+        GitHub.status.update({"hidden/thing": 200, "shared/listed": 200})
+        GitHub.moved = {"oldname/thing": "hidden/thing"}
+        Path(self.a.state, "listener.json").write_text(json.dumps({"probe": {
+            "problemRepos": ["hidden/thing", "shared/listed", "oldname/thing", "acme/docs"]}}), encoding="utf-8")
+        self.call("The nightly import keeps failing with a timeout")
+        self.tick()
+        self.assertEqual([r["candidates"] for r in self.rows()], [["acme/docs"]])  # control: the last one
+        self.assertFalse([x for x in GitHub.seen if x.startswith(("/repos/hidden", "/repos/shared"))])
+
+    def test_answer_that_names_no_repo_holds(self):
+        GitHub.body = {"acme/widget": b'{"full_name": "acme/wid'}
+        self.call("Look at acme/widget#1", "Look at acme/gadget#2")
+        self.tick(want=1)
+        self.assertEqual((self.things(), self.states()["acme/widget#1"]), (["acme/gadget#2"], "waiting"))
+
+    def test_nuked_in_any_case_and_under_its_old_name(self):
+        GitHub.moved = {"oldname/thing": "acme/widget"}
+        self.fleet_cmd("probe", "nuke", "acme/widget", role="decide", name="DECIDE")
+        self.call("Look at Acme/Widget#1", "Look at oldname/thing#2", "Look at acme/gadget#3")
+        self.tick()
+        self.assertEqual(self.things(), ["acme/gadget#3"])
+        self.assertEqual({k.lower(): v for k, v in self.states().items()}, {
+            "acme/widget#1": "nuked", "oldname/thing#2": "nuked", "acme/gadget#3": "running"})
+
+    def test_nuked_repo_stays_out_of_the_lists_a_problem_uses(self):
+        GitHub.moved = {"oldname/thing": "acme/widget", "acme/gadget": "acme/newname"}
+        for r in ("acme/widget", "acme/gadget"):
+            self.fleet_cmd("probe", "nuke", r, role="decide", name="DECIDE")
+        Path(self.a.state, "listener.json").write_text(json.dumps({"probe": {
+            "problemRepos": ["oldname/thing", "acme/gadget", "acme/docs"]}}), encoding="utf-8")
+        self.call("The nightly import keeps failing with a timeout")
+        self.tick()
+        self.assertEqual([r["candidates"] for r in self.rows()], [["acme/docs"]])  # control: the last one
+
+    def test_unreadable_private_marks_stop_only_new_starts(self):
+        self.call("Look at acme/widget#1", "Look at acme/widget#2")
+        self.tick()
+        one, two = [r["id"] for r in self.rows()]
+        self.found(two)
+        self.lanes({one: self.clock})
+        for text in ("{", '{"accounts": {"hidden": {"private": true, "repos": 5}}}'):
+            self.marks(text)
+            self.call("Look at acme/widget#1", "Look at acme/widget#2", "Look at acme/widget#3")
+            self.set_clock(11 * MINUTE)
+            self.assertIn("nothing new starts", self.tick(want=1).stderr)
+            self.assertEqual([r["status"] for r in self.rows()], ["stalled", "done"])
+            self.assertEqual(len(self.got("DECIDE", "CALL-PROBE-STOPPED")), 1)
+        self.call("Look at acme/widget#1", "Look at acme/widget#2", ended=True)
+        self.tick(want=1)
+        self.assertEqual(len(self.got("DECIDE", "CALL-FINDINGS")), 1)
+
+    def test_bad_parallel_setting_stops_only_new_starts(self):
+        self.call("Look at acme/widget#1")
+        self.tick()
+        self.lanes({self.rows()[0]["id"]: self.clock})
+        self.set_clock(11 * MINUTE)
+        self.call("Look at acme/widget#1", "Look at acme/widget#2")
+        self.tick(want=1, inboxProbesParallel="many")
+        self.assertEqual([r["status"] for r in self.rows()], ["stalled"])
+        self.tick()  # control
+        self.assertEqual(len(self.rows()), 2)
 
 
 class Relayed(Base):
@@ -419,6 +643,48 @@ class WithListen(Base):
         self.assertNotIn("liveCall", self.rows()[0])
         self.assertFalse(Path(self.a.state, "call-probes").exists())
 
+    def test_listen_waits_for_the_pass(self):
+        self.call("Look at acme/widget#12")
+        self.tick()
+        with open(Path(self.a.state, "call-probes", "lock"), "a") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            p = subprocess.Popen([FLEET, "decisions", "intake", "-"], env=self.env(role="decide", name="DECIDE"),
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            p.stdin.write('PROBE-ASK acme/gadget "Look at acme/gadget#13" (Speaker A, 00:01)\n')
+            p.stdin.close()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                p.wait(timeout=4)
+            self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(p.wait(timeout=60), 0)  # control: it goes on when the lock is free
+        p.stdout.close()
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_damage_here_never_ends_the_intake_batch(self):
+        self.call("Look at acme/widget#12")
+        self.tick()
+        good = self.ledger().read_text(encoding="utf-8")
+
+        def ask(*things):
+            text = "".join('PROBE-ASK %s "Look at %s" (Speaker A, 00:01)\n' % (t.split("#")[0], t) for t in things)
+            r = self.fleet_cmd("decisions", "intake", "-", role="decide", name="DECIDE", text=text)
+            return [x["result"].split()[0] for x in json.loads(r.stdout)["probes"]], len(self.rows())
+        saved = Path(self.tmp, "kept")
+        shutil.copytree(self.a.state, saved)
+
+        with self.subTest("an item without its probe"):
+            doc = json.loads(good)
+            del doc["items"][0]["probe"]
+            self.ledger().write_text(json.dumps(doc), encoding="utf-8")
+            (first, _), n = ask("acme/widget#12", "acme/docs#1")
+            self.assertEqual((first, n), ("COVERED:", 2))  # still not twice, and the second line starts
+        shutil.rmtree(self.a.state)
+        shutil.copytree(saved, self.a.state)
+        with self.subTest("no ledger folder"):
+            shutil.rmtree(Path(self.a.state, "call-probes"))
+            Path(self.a.state, "call-probes").write_text("", encoding="utf-8")
+            results, n = ask("acme/gadget#1", "acme/docs#1")
+            self.assertEqual((len(results), n), (2, 3))  # LISTEN goes on as it does without INBOX
+
 
 class AfterTheCall(Base):
     def test_named_after_the_end_starts_nothing_and_running_goes_on(self):
@@ -465,7 +731,8 @@ class AfterTheCall(Base):
     def test_lost_call_that_resumes_is_the_same_call(self):
         self.call("Look at acme/widget#1")
         self.tick()
-        self.write_source(turn(0, 3, "Look at acme/widget#1"), turn(1, 4, "Look at acme/widget#2"), ended=True, stale=True)
+        self.write_source(turn(0, 3, "Look at acme/widget#1"), turn(1, 4, "Look at acme/widget#2"),
+                          ended=True, stale=True)
         self.intake()
         self.tick()
         self.assertEqual(len(self.rows()), 1)
@@ -539,6 +806,26 @@ class Stuck(Base):
         self.tick()
         self.assertEqual(len(self.got("DECIDE", "CALL-PROBE-STOPPED")), 1)
 
+    def test_a_tool_call_while_it_is_judged_keeps_it_alive(self):
+        """The probe's tool call comes in between the look at the lanes and the stop."""
+        self.set_clock(11 * MINUTE)
+        self.lanes({self.one: self.clock - 11 * MINUTE, self.two: self.clock})
+        touch = ("import json, os; p = os.environ['FLEET_STATE'] + '/decide/probes.jsonl'; "
+                 "rows = [json.loads(x) for x in open(p)]; rows[0].update(lastSeenAt=%r, status='running'); "
+                 "open(p, 'w').write(''.join(json.dumps(r) + chr(10) for r in rows))" % self.clock)
+        Path(self.a.state, "touch.py").write_text(touch, encoding="utf-8")
+        cat = 'cat "$FLEET_STATE/lanes.json"'
+        stub = WRAPPER.replace(cat, 'python3 "$FLEET_STATE/touch.py"; ' + cat)
+        self.assertNotEqual(stub, WRAPPER)
+        self.switch.write_text(stub, encoding="utf-8")
+        self.tick(want=None)
+        self.assertEqual([r["status"] for r in self.rows()], ["running", "queued"])
+        self.switch.write_text(WRAPPER, encoding="utf-8")
+        self.set_clock(23 * MINUTE)
+        self.lanes({self.one: 0, self.two: self.clock})
+        self.tick()  # control: no tool call this time
+        self.assertEqual([r["status"] for r in self.rows()], ["stalled", "queued"])
+
 
 class Findings(Base):
     def setUp(self):
@@ -568,6 +855,15 @@ class Findings(Base):
         self.call("Look at acme/widget#1", "Look at acme/widget#2", ended=True)
         self.tick()
         self.assertEqual(self.got("DECIDE", "CALL-FINDINGS"), [])  # opened already, nothing left to list
+
+    def test_nuked_meanwhile_in_another_case(self):
+        self.found(self.two)
+        fid = self.got("DECIDE", "CALL-FINDING ")[0].split()[1]
+        Path(self.a.state, "decide", "probes-nuked.json").write_text(json.dumps({"ACME/Widget": {}}), encoding="utf-8")
+        self.found(self.one)
+        self.assertEqual(len(self.got("DECIDE", "CALL-FINDING ")), 1)  # no second line
+        self.fleet_cmd("probe", "call", "open", fid, role="decide", name="DECIDE")
+        self.assertEqual(self.calls_opened(), [])
 
 
 class Damage(Base):
@@ -603,6 +899,118 @@ class Damage(Base):
         self.assertEqual(aside.read_text(encoding="utf-8"), '{"version": 1')
         self.found(self.rows()[0]["id"])  # its probe goes on
         self.assertEqual(len(self.got("DECIDE", "CALL-FINDING ")), 1)
+
+    def test_row_that_is_no_text_is_set_aside(self):
+        self.call("Look at acme/widget#1")
+        self.tick()
+        bad = b'{"id":"probe-x","status":"done","what":"\xff\xfe"}'
+        p = Path(self.a.state, "decide", "probes.jsonl")
+        with open(p, "ab") as f:
+            f.write(bad + b"\n")
+        self.call("Look at acme/widget#1", "Look at acme/widget#2")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.things(), ["acme/widget#1", "acme/widget#2"])
+        self.assertIn(bad, Path(str(p) + ".damaged").read_bytes())
+        self.assertEqual(len(self.got("ROUTE", "CALL-PROBE-DAMAGED")), 1)
+
+    def test_damaged_transcript_stops_only_its_own_call(self):
+        self.call("Look at acme/widget#1", "Look at acme/widget#2")
+        self.tick(inboxProbesParallel=1)
+        bad, = self.calls_dir().glob("*.jsonl")
+        self.source = self.source.with_name("other-" + self.source.name)
+        self.write_source(turn(0, 3, "Look at acme/gadget#3"), started=STARTED + 5)
+        self.intake()
+        self.assertEqual(len(list(self.calls_dir().glob("*.jsonl"))), 2)
+        bad.write_bytes(bad.read_bytes()[:-20])
+        self.tick(want=1)
+        self.tick(want=1)
+        self.assertEqual(self.things(), ["acme/widget#1", "acme/gadget#3"])
+        told, = self.got("ROUTE", "CALL-PROBE-DAMAGED")
+        self.assertIn(bad.stem, told)
+        self.found(self.rows()[0]["id"])  # its probe goes on
+        self.assertEqual(len(self.got("DECIDE", "CALL-FINDING ")), 1)
+
+    def test_every_damaged_key_is_set_aside_and_the_others_go_on(self):
+        self.call("Look at acme/widget#1", "Look at acme/gadget#2")
+        self.tick()
+        self.found(self.rows()[0]["id"])
+        good = json.loads(self.ledger().read_text(encoding="utf-8"))
+        saved = Path(self.tmp, "kept")
+        shutil.copytree(self.a.state, saved)
+        cases = [("item", k, None) for k in good["items"][0] if k != "settled"] + [("ledger", k, None) for k in good]
+        cases += [("finding", k, None) for k in good["items"][0]["finding"]]
+        cases += [("item", "finding", {}), ("item", "n", True), ("item", "texts", []), ("item", "sent", 1),
+                  ("item", "candidates", ["../x"]), ("item", "held", {}), ("item", "at", "now"),
+                  ("ledger", "lists", [1]),
+                  ("ledger", "end", "x"), ("ledger", "items", {}), ("item", "thing", "a\x1bb")]
+        for where, key, value in cases:
+            with self.subTest(where=where, key=key, value=value):
+                shutil.rmtree(self.a.state)
+                shutil.copytree(saved, self.a.state)
+                doc = json.loads(json.dumps(good))
+                at = {"item": doc["items"][0], "ledger": doc, "finding": doc["items"][0]["finding"]}[where]
+                if value is None:
+                    del at[key]
+                else:
+                    at[key] = value
+                bad = json.dumps(doc)
+                self.ledger().write_text(bad, encoding="utf-8")
+                self.fleet_cmd("probe", "call", "status")
+                self.fleet_cmd("probe", "call", "findings")
+                self.tick()
+                self.tick()
+                self.assertEqual(len(self.got("ROUTE", "CALL-PROBE-DAMAGED")), 1)
+                aside, = Path(self.a.state, "call-probes", "aside").iterdir()
+                self.assertEqual(aside.read_text(encoding="utf-8"), bad)
+                self.assertEqual(len(self.rows()), 2)
+                self.found(self.rows()[1]["id"], "The other one")
+                self.assertEqual(len([x for x in self.got("DECIDE", "CALL-FINDING ") if "The other one" in x]), 1)
+
+    def test_a_start_that_always_fails_is_given_up_and_frees_its_slot(self):
+        self.call("Look at acme/widget#1", "Look at acme/gadget#2")
+        brief = Path(self.a.state, "decide", "probe-briefs", "probe-1.md")
+        brief.mkdir(parents=True)  # the brief of the first one can't be written
+        for n in range(11):
+            self.set_clock(31 * n)
+            self.tick(want=None, inboxProbesParallel=1)
+        self.assertEqual(self.states(), {"acme/widget#1": "failed", "acme/gadget#2": "running"})
+        self.assertEqual([r["status"] for r in self.rows()], ["failed", "queued"])
+        self.assertEqual(len(self.got("ROUTE", "CALL-PROBE-FAILED")), 1)
+        self.assertEqual(len(self.got("ROUTE", "PROBE-REQUEST")), 1)
+        self.tick(inboxProbesParallel=1)  # nothing is left of it
+
+    def test_a_stray_file_is_no_call(self):
+        self.call("Look at acme/widget#1")
+        self.tick()
+        self.call("Look at acme/widget#1", "Look at acme/widget#2")
+        (self.calls_dir() / "notes.jsonl").write_text("made up\n", encoding="utf-8")
+        Path(self.a.state, "call-probes", "calls", "notes.json").write_text("{", encoding="utf-8")
+        self.tick()
+        self.assertEqual(len(self.rows()), 2)
+        self.assertEqual(self.got("ROUTE", "CALL-PROBE-DAMAGED"), [])
+
+    def test_intake_goes_on_when_the_pass_cannot_start(self):
+        Path(self.a.state, "call-probes").write_text("", encoding="utf-8")
+        self.write_source(turn(0, 3, "Look at acme/widget#1"))
+        self.switch_on(inbox=True)
+        p = subprocess.Popen([FLEET, "watch", "live-nudge", "intake", "--poll", "1"], env=self.env(),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            lines = []
+            t = threading.Thread(target=lambda: lines.extend(iter(p.stderr.readline, "")), daemon=True)
+            t.start()
+            until = time.monotonic() + 30
+            while sum("call probes" in x for x in lines) < 2 and p.poll() is None and time.monotonic() < until:
+                time.sleep(0.05)
+            self.assertIsNone(p.poll(), "".join(lines))
+            self.assertGreaterEqual(sum("call probes" in x for x in lines), 2)  # it came round again
+            self.assertEqual(len(list(self.calls_dir().glob("*.jsonl"))), 1)  # and stored the call
+        finally:
+            p.terminate()
+            p.wait(timeout=30)
+            t.join(timeout=30)
+            p.stderr.close()
 
     def test_busy_lock_holds(self):
         self.call("Look at acme/widget#1")
@@ -735,6 +1143,34 @@ class Restart(Base):
             self.assertEqual(len(self.got("DECIDE", "CALL-PROBE-STOPPED")), 1)
             self.assertEqual(len(self.got("ROUTE", "PROBE-DONE")), 1)
         self.every_crash(lambda n: self.tick(want=None, crash=n), again, check)
+
+    def test_giving_up(self):
+        self.call("Look at acme/widget#1", "Look at acme/gadget#2")
+        self.tick(inboxProbesParallel=1)
+        doc = json.loads(self.ledger().read_text(encoding="utf-8"))
+        doc["items"][0].update(faults={"n": 9, "until": 0, "why": "made up"}, sent={})
+        self.ledger().write_text(json.dumps(doc), encoding="utf-8")
+        brief, = Path(self.a.state, "decide").rglob("probe-1.md")
+        brief.unlink()
+        brief.mkdir()
+
+        def again():
+            self.set_clock(31)
+            for _ in range(3):
+                self.tick(want=None)
+            self.set_clock()
+
+        def check():
+            again()
+            self.assertEqual(self.states(), {"acme/widget#1": "failed", "acme/gadget#2": "running"})
+            self.assertEqual([r["status"] for r in self.rows()], ["failed", "queued"])
+            self.assertEqual(len(self.got("ROUTE", "CALL-PROBE-FAILED")), 1)
+
+        def act(n):
+            r = self.tick(want=None, crash=n)
+            r.returncode = 0 if r.returncode == 1 else r.returncode  # the fault itself is an error
+            return r
+        self.every_crash(act, again, check)
 
     def test_list_after_the_call(self):
         self.call("Look at acme/widget#1")

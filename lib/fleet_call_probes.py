@@ -15,8 +15,13 @@ State: $FLEET_STATE/call-probes/calls/<call id>.json, one ledger per call this f
 there before it acts and every message has a fixed id, so a pass that dies is finished by the next one. Lock order:
 call-probes/lock, then the intake lock or probes.jsonl. Call text is data: it goes into a brief and the ledger, never
 into a file name or an argument. Python 3.8+ stdlib only.
+
+Faults: every item, every call and every phase of a pass has its own boundary (Pass.attempt, Pass.step). What can clear
+by itself is Held: it waits and is tried again. What keeps failing is given up after TRIES, frees its slot, and ROUTE is
+told once. An error is logged by its type and place, never by its text, which can hold a credential or the call's words.
 """
 import contextlib
+import copy
 import fcntl
 import hashlib
 import json
@@ -25,7 +30,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import urllib.error
 
 LIB = os.path.dirname(os.path.abspath(__file__))
 if LIB not in sys.path:
@@ -38,7 +42,8 @@ import fleet_probe_hear as H  # noqa: E402
 SENDER = "INBOX"
 PARALLEL = 8
 CANDIDATES = 8  # repos one problem probe is given
-RETRY_SEC = 30  # between two reads of a repo whose host did not answer
+RETRY_SEC = 30  # between two tries of an item that waits on a fault
+TRIES = 10  # an item whose own step fails this often is given up, and an unclear answer of the host counts as a no
 RECENT_SEC = 3600  # a LISTEN request can reach DECIDE this long after its call ended
 ACTIVITY_SEC = 60  # between two `fleet tick` runs of the stuck check
 STATES = ("waiting", "starting", "running", "done", "stalled", "failed", "dropped", "covered", "unreadable", "nuked",
@@ -46,12 +51,39 @@ STATES = ("waiting", "starting", "running", "done", "stalled", "failed", "droppe
 ACTIVE = ("starting", "running")
 R_URL_NUMBER = re.compile(r"/(?:pull|pulls|issues|actions/runs)/(\d+)")
 R_GLUED = re.compile(r"[-# ]{1,2}(\d+)\b")  # WID-42, widget #42, widget 42
-R_ITEM = re.compile(r"ci-[0-9a-f]{8}-([1-9]\d*)")
-R_FINDING = re.compile(r"cf-[0-9a-f]{8}-([1-9]\d*)")
+R_ITEM = re.compile(r"ci-[0-9a-f]{8}-([1-9][0-9]{0,8})")
+R_FINDING = re.compile(r"cf-[0-9a-f]{8}-([1-9][0-9]{0,8})")
+# control characters that are no white space, lone surrogates, and marks that reorder the text around them
+R_UNCLEAN = re.compile("[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 
 
-class Held(Exception):
+class Held(RuntimeError):
     """A fault that can clear by itself: the item waits and a later pass tries again."""
+
+
+class Doubt(Held):
+    """An answer of the host that may or may not mean no. After TRIES of them it counts as no."""
+
+
+class Damaged(RuntimeError):
+    """The stored call can't be read, and trying again won't change that."""
+
+
+def clean(value):
+    """Outside text (a call line, a probe's report) as one line that can be stored, written and printed. It is used
+    once, where the text comes in."""
+    return " ".join(R_UNCLEAN.sub("", str(value or "")).split())
+
+
+def fault(e):
+    """What went wrong, for a log: the type and our own line."""
+    where, tb = "", e.__traceback__
+    while tb:
+        if os.path.dirname(os.path.abspath(tb.tb_frame.f_code.co_filename)) == LIB:
+            where = " at %s:%d" % (os.path.basename(tb.tb_frame.f_code.co_filename), tb.tb_lineno)
+        tb = tb.tb_next
+    why = getattr(e, "strerror", None) or getattr(getattr(e, "reason", None), "strerror", None)
+    return type(e).__name__ + where + (": " + clean(why) if why else "")
 
 
 # ---------------------------------------------------------------- switch and paths
@@ -89,7 +121,7 @@ def enabled():
 def parallel():
     n = _nudge()._cfg().get("inboxProbesParallel", PARALLEL)
     if type(n) is not int or n < 1:
-        raise ValueError("inboxProbesParallel must be a positive integer")
+        raise Held("inboxProbesParallel must be a positive integer")
     return n
 
 
@@ -120,13 +152,13 @@ def locked(name="lock", wait=True):
         yield True
 
 
-def _write(path, doc):
+def _write(path, text):
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     tmp = path.with_name(".%s.%d" % (path.name, os.getpid()))
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
         os.replace(str(tmp), str(path))
@@ -135,24 +167,36 @@ def _write(path, doc):
             tmp.unlink()
 
 
+def _dump(doc):
+    return json.dumps(doc, indent=1, sort_keys=True) + "\n"
+
+
 def save(doc):
-    _write(ledger_path(doc["callId"]), doc)
+    _write(ledger_path(doc["callId"]), _dump(doc))
+
+
+def call_ids(folder, suffix):
+    """The calls that have a file in the folder. Any other file there is not ours to read."""
+    return sorted(p.stem for p in folder.glob("*" + suffix) if P.R_CALL.fullmatch(p.stem))
 
 
 def one_line(value, size):
-    return " ".join(str(value or "").replace('"', "'").split())[:size]
+    return clean(value).replace('"', "'")[:size]
 
 
 # ---------------------------------------------------------------- messages, each sent once
 
 def send(to, text, message_id):
     """One inbox line with a fixed id. A repeat after a crash writes no second line, but still wakes the lane."""
-    res = mesh.deliver(SENDER, to, text, message_id=message_id)
-    if "inbox already written" in res:
-        entry = mesh.load_roster().get(to)
-        if entry and entry.get("status") == "live" and not mesh.hold_reason(to, entry):
-            mesh.wake(SENDER, to, text, entry)
-    return res
+    try:
+        res = mesh.deliver(SENDER, to, text, message_id=message_id)
+        if "inbox already written" in res:
+            entry = mesh.load_roster().get(to)
+            if entry and entry.get("status") == "live" and not mesh.hold_reason(to, entry):
+                mesh.wake(SENDER, to, text, entry)
+        return res
+    except Exception as e:  # the lines are ours and clean, so this is the mailbox, and that can clear
+        raise Held("%s can't be told now (%s)" % (to, fault(e))) from None
 
 
 def send_once(doc, holder, key, to, text, message_id):
@@ -164,33 +208,120 @@ def send_once(doc, holder, key, to, text, message_id):
     save(doc)
 
 
+def _records(path):
+    """The objects of a shared log. A line that can't be read is left out; its neighbors are not."""
+    out = []
+    for ln in mesh._read_lines(path, errors="replace"):
+        try:
+            r = json.loads(ln)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(r, dict):
+            out.append(r)
+    return out
+
+
 def log_once(action, target, verbatim, relayed_to=None):
-    for r in mesh._parse_lines(mesh.decisions_log_path()):
-        if isinstance(r, dict) and r.get("action") == action and r.get("verbatim") == verbatim:
+    for r in _records(mesh.decisions_log_path()):
+        if r.get("action") == action and r.get("verbatim") == verbatim:
             return
     P.log_decision(action, target, verbatim=verbatim, relayed_to=relayed_to, asker=SENDER)
 
 
 # ---------------------------------------------------------------- the ledger
 
-def _valid_item(x):
-    return (isinstance(x, dict) and isinstance(x.get("id"), str) and R_ITEM.fullmatch(x["id"])
-            and x.get("state") in STATES and x.get("kind") in ("target", "problem")
-            and isinstance(x.get("thing"), str) and isinstance(x.get("texts"), list)
-            and all(isinstance(t, str) for t in x["texts"]) and isinstance(x.get("at"), (int, float))
-            and (x.get("finding") is None or isinstance(x["finding"], dict))
-            and (x["kind"] == "problem" or H.valid_target(x.get("target"))))
+def _str(v):
+    return isinstance(v, str) and not R_UNCLEAN.search(v)
 
 
-def _valid(doc, call_id):
-    return (isinstance(doc, dict) and doc.get("version") == 1 and doc.get("callId") == call_id
-            and isinstance(doc.get("items"), list) and isinstance(doc.get("start"), (int, float))
-            and isinstance(doc.get("lists"), list))
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 1e12  # NaN is not
+
+
+def _count(v):
+    return type(v) is int and 0 <= v < 1e9
+
+
+def _bool(v):
+    return isinstance(v, bool)
+
+
+def _repo(v):
+    return isinstance(v, str) and bool(P._TARGET.fullmatch(v)) and ".." not in v
+
+
+def _probe_id(v):
+    return isinstance(v, str) and bool(C._ID.fullmatch(v))
+
+
+def _or_none(test):
+    return lambda v: v is None or test(v)
+
+
+def _list(test):
+    return lambda v: isinstance(v, list) and all(map(test, v))
+
+
+def _sent(v):
+    return isinstance(v, dict) and all(map(_str, v.values()))
+
+
+def _has(keys, more=None):
+    """A test for an object with all these keys, and with the others only as they should be."""
+    def test(v):
+        return (isinstance(v, dict) and all(k in v and ok(v[k]) for k, ok in keys.items())
+                and all(ok(v[k]) for k, ok in (more or {}).items() if k in v))
+    return test
+
+
+# Every key the code reads, and what it has to be. A key that is added to a ledger is added here too.
+FINDING = {
+    "id": _str, "callId": _str, "thing": _str, "probe": _probe_id, "state": lambda v: v in C.PROBE_STATUS,
+    "found": _bool, "partial": _bool, "summary": _str, "quotes": _list(_str),
+    "solutions": _list(_has({"fix": _str, "quotes": _list(_str), "cost": _str})), "lookedAt": _list(_str),
+    "url": _or_none(_str), "at": _str, "openedAt": _or_none(_str), "decisionId": _or_none(_str)}
+ITEM = {
+    "id": _str, "n": _count, "kind": lambda v: v in ("target", "problem"), "thing": _str, "target": _or_none(_repo),
+    "seq": _or_none(_count), "texts": lambda v: _list(_str)(v) and bool(v), "speaker": _str, "at": _num,
+    "state": lambda v: v in STATES, "probe": _or_none(_probe_id), "candidates": _list(_repo),
+    "finding": _or_none(_has(FINDING)), "sent": _sent}
+ITEM_MORE = {
+    "held": _has({"why": _str, "until": _num, "doubts": _count}),
+    "faults": _has({"n": _count, "until": _num, "why": _str}),
+    "manual": _bool, "settled": _bool, "coveredBy": _str, "why": _str}
+LEDGER = {
+    "version": lambda v: v == 1, "callId": _str, "start": _num, "end": _or_none(_num), "ends": _count, "damaged": _bool,
+    "items": lambda v: isinstance(v, list), "noRepo": _bool, "sent": _sent,
+    "lists": _list(lambda v: _has({"ends": _count, "ids": _list(_str), "text": _or_none(_str), "sent": _bool})(v)
+                   and (v["sent"] or v["text"] is not None))}
+
+
+def _valid_item(x, call_id):
+    if not _has(ITEM, ITEM_MORE)(x) or x["id"] != "ci-%s-%d" % (call_id[:8], x["n"]) or not x["n"]:
+        return False
+    f, state = x["finding"], x["state"]
+    return ((x["kind"] == "problem" or x["target"] is not None)
+            and (bool(x["candidates"]) or not (f or state in ACTIVE))
+            and (x["probe"] is not None or not (f or state == "running"))
+            and (f is not None or state not in ("done", "stalled"))
+            and (f is None or (f["id"], f["callId"], f["probe"]) == ("cf-" + x["id"][3:], call_id, x["probe"])))
+
+
+def _good_items(doc, call_id):
+    out = {}
+    for x in doc["items"] if isinstance(doc.get("items"), list) else []:
+        if _valid_item(x, call_id):
+            out.setdefault(x["id"], x)
+    return list(out.values())
 
 
 def call_rows(call_id=None):
-    return [r for r in P.rows() if isinstance(r, dict) and r.get("liveCall") and r.get("status") in C.PROBE_STATUS
-            and (call_id is None or r["liveCall"] == call_id)]
+    """The probe rows of live calls. P.parse_rows sets a row aside that lacks what is read from it here."""
+    return [r for r in P.rows() if r.get("liveCall") and (call_id is None or r["liveCall"] == call_id)]
+
+
+def busy():
+    return sum(r["status"] in ("queued", "running") for r in call_rows())
 
 
 def new_ledger(call_id, start):
@@ -203,18 +334,41 @@ def _rebuild(call_id, start=0):
     from adding anything: a thing it can't remember would be probed twice."""
     doc = new_ledger(call_id, start)
     doc["damaged"] = True
+    items = {}
     for r in call_rows(call_id):
-        m = R_ITEM.fullmatch(str(r.get("callItem")))
-        if not m:
-            continue
-        doc["start"] = min(doc["start"] or P.to_epoch(r.get("startedAt")), P.to_epoch(r.get("startedAt")))
-        doc["items"].append({
-            "id": r["callItem"], "n": int(m.group(1)), "kind": "problem" if r.get("kind") == "problem" else "target",
-            "thing": r.get("callThing") or r["target"], "target": r["target"], "seq": None,
-            "texts": [(r.get("heard") or {}).get("text") or ""], "speaker": "", "at": P.to_epoch(r.get("startedAt")),
-            "state": "running", "probe": r["id"], "candidates": r.get("candidates") or [r["target"]],
-            "finding": None, "sent": {}})
+        at = P.to_epoch(r["startedAt"])
+        doc["start"] = min(doc["start"] or at, at)
+        items.setdefault(r["callItem"], {
+            "id": r["callItem"], "n": int(R_ITEM.fullmatch(r["callItem"]).group(1)),
+            "kind": "problem" if r.get("kind") == "problem" else "target",
+            "thing": clean(r.get("callThing")) or r["target"], "target": r["target"], "seq": None, "texts": [clean((r.get("heard") or {}).get("text"))], "speaker": "",
+            "at": at, "state": "running", "probe": r["id"], "candidates": r["candidates"], "finding": None, "sent": {}})
+    doc["items"] = list(items.values())
     return doc
+
+
+def _parse(data):
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _whole(doc, call_id):
+    """Nothing in the ledger is damaged, and no probe of the call is missing from it."""
+    return (_has(LEDGER)(doc) and doc["callId"] == call_id and len(_good_items(doc, call_id)) == len(doc["items"])
+            and {r["callItem"] for r in call_rows(call_id)} <= {x["id"] for x in doc["items"]})
+
+
+def _repair(doc, call_id):
+    """What can be used of a damaged ledger, with the rest made again from the probe rows."""
+    new = _rebuild(call_id)
+    if isinstance(doc, dict) and doc.get("callId") == call_id and doc.get("version") == 1:
+        new.update({k: doc[k] for k, ok in LEDGER.items() if k not in ("items", "damaged") and k in doc and ok(doc[k])})
+        items = {x["id"]: x for x in new["items"]}
+        items.update({x["id"]: x for x in _good_items(doc, call_id)})
+        new["items"] = sorted(items.values(), key=lambda x: x["n"])
+    return new
 
 
 def set_aside(name, data):
@@ -238,40 +392,29 @@ def load(call_id):
         doc = _rebuild(call_id)
         save(doc)
         return doc
-    try:
-        doc = json.loads(data.decode("utf-8"))
-    except (ValueError, RecursionError):
-        doc = None
-    if _valid(doc, call_id) and all(_valid_item(x) for x in doc["items"]):
+    doc = _parse(data)
+    if _whole(doc, call_id):
         return doc
     aside, digest = set_aside("ledger-" + call_id, data)
-    if _valid(doc, call_id):
-        good = [x for x in doc["items"] if _valid_item(x)]
-        have = {x["id"] for x in good}
-        doc["items"] = good + [x for x in _rebuild(call_id)["items"] if x["id"] not in have]
-        doc["damaged"] = True
-    else:
-        doc = _rebuild(call_id)
+    doc = _repair(doc, call_id)
     # tell ROUTE before the repaired ledger replaces the evidence: a crash in between tells it again under the same id
-    send(mesh.orch_name(), "CALL-PROBE-DAMAGED %s its ledger was damaged and is kept at %s. Its probes go on, and "
-         "nothing new starts from this call." % (call_id, aside), "call-probe-damaged-" + digest)
+    send(mesh.orch_name(), "CALL-PROBE-DAMAGED %s its ledger was damaged and is kept at %s. The items that can be read "
+         "go on, and nothing the call names from now on is started." % (call_id, aside), "call-probe-damaged-" + digest)
     save(doc)
     return doc
 
 
 def ledgers():
-    """Every readable ledger, without changing a damaged one."""
+    """Every ledger. A damaged one is repaired in what is returned, not on disk."""
     out = []
-    for path in sorted((root() / "calls").glob("*.json")):
-        if path.name.startswith("."):
-            continue
+    for call_id in call_ids(root() / "calls", ".json"):
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
+            doc = _parse(ledger_path(call_id).read_bytes())
+        except FileNotFoundError:
             continue
-        if _valid(doc, path.stem):
-            doc["items"] = [x for x in doc["items"] if _valid_item(x)]
-            out.append(doc)
+        except OSError:
+            doc = None
+        out.append(doc if _whole(doc, call_id) else _repair(doc, call_id))
     return out
 
 
@@ -296,6 +439,15 @@ def item_of(doc, item_id):
 
 def view(intake, call_id):
     """What the call says now: its active lines, whether it is open, and the fleet it was sent to. None: not stored."""
+    try:
+        return _view(intake, call_id)
+    except OSError as e:
+        raise Held("the stored call can't be read now (%s)" % fault(e)) from None
+    except Exception as e:
+        raise Damaged("the stored call is damaged (%s)" % fault(e)) from None
+
+
+def _view(intake, call_id):
     from listen_sources.live_intake import timestamp, validate
     with intake.locked():
         source = intake._rows(call_id)
@@ -307,10 +459,9 @@ def view(intake, call_id):
     rows = intake._view(source, meta)
     lines = {}
     for r in rows:
-        if r["event"] == "line":
-            lines[r["seq"]] = {"speaker": r["speaker"], "text": r["text"], "time": r["time"]}
-        elif r["event"] == "revision":
-            lines[r["revises"]] = {"speaker": r["speaker"], "text": r["text"], "time": r["time"]}
+        if r["event"] in ("line", "revision"):
+            lines[r["seq" if r["event"] == "line" else "revises"]] = {
+                "speaker": clean(r["speaker"]), "text": clean(r["text"]), "time": r["time"]}
         elif r["event"] == "withdraw":
             lines.pop(r["revises"], None)
     ended = rows[-1]["event"] == "end"
@@ -414,15 +565,19 @@ def private_repos():
     return lambda repo: repo.lower() in repos or repo.split("/")[0].lower() in logins
 
 
-def update(doc, v, cfg, is_secret, private):
-    """Bring the ledger up to what the call says now. Returns True when something changed."""
-    before = json.dumps(doc, sort_keys=True)
+def update_call(doc, v):
+    """Whether the call goes on, and whether it is this fleet's to probe. It needs nothing but the stored call."""
     doc.update(start=v["start"], end=v["end"], ends=v["ends"])
     if v["destination"]:  # the receiving fleet probes it
         for x in doc["items"]:
             if x["state"] in ("waiting", "unreadable"):
                 x["state"] = "forwarded"
-        return json.dumps(doc, sort_keys=True) != before
+
+
+def update_items(doc, v, cfg, is_secret, private):
+    """Bring the items up to what the call's lines say now."""
+    if v["destination"]:
+        return
     still = set()
     for d in detect(v["lines"], cfg, is_secret):
         if d["kind"] == "target" and private(d["target"]):
@@ -448,45 +603,82 @@ def update(doc, v, cfg, is_secret, private):
     for x in doc["items"]:
         if x["state"] == "waiting" and x["id"] not in still:
             x["state"] = "dropped"  # withdrawn, or corrected to something else
-    return json.dumps(doc, sort_keys=True) != before
 
 
 # ---------------------------------------------------------------- may this fleet read the repo
 
-def readable(repo, memo):
-    """True or False for a repo the probe credentials can or can't read; Held while the host gives no answer."""
-    key = repo.lower()
+def credential(owner, memo):
+    """The probe token for this owner, or None. One that can't be had is asked for once per pass."""
+    by = P._probe_cfg().get("authByOwner")
+    own = isinstance(by, dict) and any(a and k.lower() == owner.lower() for k, a in by.items())
+    key = ("token", owner.lower() if own else None)
     if key not in memo:
         try:
-            status, text = P.gh_get("/repos/" + repo, P._owner(repo))
-            limited = status == 429 or (status == 403 and "rate limit" in text.lower())
-            memo[key] = (Held("GitHub answered %d for %s" % (status, repo))
-                         if limited or status >= 500 else status == 200)
-        except (urllib.error.URLError, OSError, RuntimeError) as e:
-            memo[key] = Held("could not read %s: %s" % (repo, e))
+            memo[key] = P.probe_token(owner)
+        except Exception as e:  # fleet_probe's own RuntimeError says which setting it is, never its value
+            memo[key] = Held("the probe credential for %s can't be used: %s" % (
+                owner, clean(e) if type(e) is RuntimeError else fault(e)))
     if isinstance(memo[key], Held):
         raise memo[key]
     return memo[key]
 
 
-def problem_repos(doc, cfg, private, memo):
-    """Where to look for a problem that names no repo: the first of these lists with a readable repo in it."""
+def _ask_host(repo, memo):
+    owner = P._owner(repo)
+    status, text = P.gh_get("/repos/" + repo, owner, credential(owner, memo))
+    if status in (401, 404, 410, 451):
+        return None
+    if status == 429 or status >= 500 or (status == 403 and "rate limit" in text.lower()):
+        raise Held("GitHub answered %d for %s" % (status, repo))
+    if status != 200:
+        raise Doubt("GitHub answered %d for %s" % (status, repo))
+    try:
+        return P.check_target(json.loads(text)["full_name"])
+    except Exception:  # cut off, or no repo: without its name nobody knows whose it is
+        raise Doubt("GitHub's answer for %s does not name the repo" % repo) from None
+
+
+def readable(repo, memo):
+    """The name the host has for a repo the probe credentials can read: another one after a rename or a transfer. None
+    when they can't read it, Held while the host gives no answer."""
+    key = repo.lower()
+    if key not in memo:
+        try:
+            memo[key] = _ask_host(repo, memo)
+        except Held as e:
+            memo[key] = e
+        except Exception as e:  # whatever the host or the network does, it can clear
+            memo[key] = Held("%s could not be read (%s)" % (repo, fault(e)))
+    if isinstance(memo[key], Held):
+        raise memo[key]
+    return memo[key]
+
+
+def _problem_lists(doc, cfg):
     import fleet_watch_active as A
+    yield [x["target"] for x in doc["items"] if x["kind"] == "target" and x["state"] != "dropped"]
+    yield cfg["problemRepos"]
+    yield H.accepted_repos()
     accounts = (A.load_list(P.state()) or {}).get("accounts") or {}
-    lists = ([x["target"] for x in doc["items"] if x["kind"] == "target" and x["state"] != "dropped"],
-             cfg["problemRepos"], H.accepted_repos(),
-             [r for login in sorted(accounts) for r in A.repos_for(P.state(), login) or []])
+    yield [r for login in sorted(accounts) for r in A.repos_for(P.state(), login) or []]
+
+
+def problem_repos(doc, cfg, private, memo, sure):
+    """Where to look for a problem that names no repo: the first of these lists with a readable repo in it."""
     nuked = P.nuked()
-    for repos in lists:
+    for repos in _problem_lists(doc, cfg):
         out, held = {}, None
         for r in repos:
-            if not H.valid_target(r) or r.lower() in out or P.is_nuked(r, nuked) or private(r):
+            if not _repo(r) or P.is_nuked(r, nuked) or private(r):
                 continue
             try:
-                if readable(r, memo):
-                    out[r.lower()] = r
+                name = readable(r, memo)
             except Held as e:
-                held = e
+                if not (sure and isinstance(e, Doubt)) and (held is None or isinstance(held, Doubt)):
+                    held = e
+                continue
+            if name and not P.is_nuked(name, nuked) and not private(name):
+                out.setdefault(name.lower(), r)
             if len(out) == CANDIDATES:
                 break
         if out:
@@ -497,9 +689,19 @@ def problem_repos(doc, cfg, private, memo):
 
 
 def repos_for(doc, x, cfg, private, memo):
+    """The repos to look in: [] when this fleet may read none, None when the repo is nuked under the name it has now."""
+    sure = (x.get("held") or {}).get("doubts", 0) >= TRIES
     if x["kind"] == "problem":
-        return problem_repos(doc, cfg, private, memo)
-    return [x["target"]] if readable(x["target"], memo) else []
+        return problem_repos(doc, cfg, private, memo, sure)
+    try:
+        name = readable(x["target"], memo)
+    except Doubt:
+        if not sure:
+            raise
+        name = None
+    if not name or private(name):
+        return []
+    return None if P.is_nuked(name) else [x["target"]]
 
 
 # ---------------------------------------------------------------- never twice
@@ -556,11 +758,11 @@ def _heard_elsewhere(target, text):
                     return "COVERED: INBOX has this as %s%s" % (x["id"], " (%s)" % x["probe"] if x["probe"] else "")
     intake, is_secret = _nudge().live_intake(), H._load_listen().is_secret
     views = []
-    for path in (intake.root / "calls").glob("*.jsonl"):
+    for call_id in call_ids(intake.root / "calls", ".jsonl"):
         try:
-            if now - path.stat().st_mtime < 86400:
-                views.append(view(intake, path.stem))
-        except (OSError, ValueError, TypeError, KeyError):
+            if now - intake._call_path(call_id).stat().st_mtime < 86400:
+                views.append(view(intake, call_id))
+        except (OSError, Held, Damaged):
             continue
     views = [v for v in views if v and (v["open"] or v["end"] > now - RECENT_SEC)]
     sent = [v for v in views if v["destination"]]
@@ -574,12 +776,17 @@ def _heard_elsewhere(target, text):
 @contextlib.contextmanager
 def listening(target, text):
     """LISTEN's start of a probe runs inside this: it yields the reason to start nothing, or None. With inboxProbes
-    off it yields None and touches nothing. The lock keeps `tick` from starting the same thing in between."""
-    if not enabled():
-        yield None
-        return
-    with locked():
-        yield _heard_elsewhere(target, text)
+    off it yields None and touches nothing. The lock keeps `tick` from starting the same thing in between. A fault in
+    this check is logged and LISTEN goes on as it does without INBOX."""
+    with contextlib.ExitStack() as held:
+        try:
+            why = None
+            if enabled():
+                held.enter_context(locked())
+                why = _heard_elsewhere(target, clean(text))
+        except Exception as e:
+            mesh.log("call-probes: LISTEN's probe was not checked against INBOX's: %s" % fault(e))
+        yield why
 
 
 def start_heard(target, quote, what):
@@ -615,7 +822,7 @@ def write_brief(pid, doc, x):
         % P.MAX_SOLUTIONS,
         "Nothing found is a fine answer: found false. Then stop and wait."])
     path = P.brief_path(pid)
-    mesh._atomic_write(path, text + "\n")
+    _write(Path(path), text + "\n")  # 0600: it holds the call's words
     return path
 
 
@@ -655,7 +862,7 @@ def _in_damaged_row(item_id):
 def push(doc, x):
     """Take a `starting` or `running` item to a probe ROUTE knows about. Safe to repeat from any point."""
     if x["state"] == "starting":
-        have = any(r.get("callItem") == x["id"] for r in call_rows(doc["callId"]))
+        have = any(r["callItem"] == x["id"] for r in call_rows(doc["callId"]))
         if not have and _in_damaged_row(x["id"]):
             return fail(doc, x, "its probe row is damaged")
         if not have and doc["end"] is not None and not x.get("manual"):
@@ -672,6 +879,7 @@ def push(doc, x):
         brief = write_brief(r["id"], doc, x)
         log_once("probe-start", r["target"], "call probe %s queued for %s" % (r["id"], x["id"]), [mesh.orch_name()])
         line = P.request_line(r["id"], r["target"], brief, r["cli"]) + "\nFrom a live call through INBOX, item " + x["id"]
+        x.pop("faults", None)
         send_once(doc, x, "request", mesh.orch_name(), line, "call-probe-request-" + x["id"])
     else:
         x["sent"]["request"] = P.iso()
@@ -680,10 +888,44 @@ def push(doc, x):
 
 
 def fail(doc, x, why):
+    """Give an item up for good: its slot is free again and ROUTE hears of it once."""
     x.update(state="failed", why=why)
     save(doc)
+    give_up(doc, x)
+
+
+def give_up(doc, x):
+    """The rest of `fail`. Safe to repeat from any point."""
+    r = next((r for r in call_rows(doc["callId"]) if r["callItem"] == x["id"]), None)
+    if r:
+        x["probe"] = r["id"]
+        if r["status"] in ("queued", "running"):
+            P.update_row(r["id"], lambda row: row.update(status="failed", endedAt=P.iso()))
+        P.remove_scratch(r["id"])
+    if x["probe"] and x["sent"].get("request"):  # it can have a lane, which ROUTE parks on this line
+        send_once(doc, x, "done", mesh.orch_name(), "PROBE-DONE %s found=no call=-" % x["probe"],
+                  "call-probe-done-" + x["id"])
     send_once(doc, x, "failed", mesh.orch_name(), "CALL-PROBE-FAILED %s %s: %s. It is not started again; the other "
-              "probes go on." % (x["id"], x.get("probe") or "-", why), "call-probe-failed-" + x["id"])
+              "probes go on." % (x["id"], x["probe"] or "-", x["why"]), "call-probe-failed-" + x["id"])
+
+
+def strike(doc, x, e):
+    """The item's own step failed. It is tried again, and given up when it keeps failing."""
+    n = 1 + (x.get("faults") or {}).get("n", 0)
+    x["faults"] = {"n": n, "until": P.now_epoch() + RETRY_SEC, "why": fault(e)}
+    save(doc)
+    if n >= TRIES and x["state"] != "failed":
+        fail(doc, x, "it failed %d times (%s)" % (n, fault(e)))
+
+
+def waits(x, now):
+    return any(0 < (x.get(k) or {}).get("until", 0) - now <= RETRY_SEC for k in ("held", "faults"))
+
+
+def unfinished(x):
+    """A later pass still has something to do for this item, whether or not the call goes on."""
+    return (x["state"] in ACTIVE or (x["state"] == "waiting" and bool(x.get("manual")))
+            or (x["state"] == "failed" and "why" in x and not x["sent"].get("failed")))
 
 
 def begin(pass_, call_id, item_id, repos):
@@ -691,7 +933,9 @@ def begin(pass_, call_id, item_id, repos):
     with locked():
         doc = load(call_id)
         v = view(pass_.intake, call_id)
-        if v and update(doc, v, pass_.cfg, pass_.is_secret, pass_.private):
+        if v:
+            update_call(doc, v)
+            update_items(doc, v, pass_.cfg, pass_.is_secret, pass_.private)
             save(doc)
         x = item_of(doc, item_id)
         if x["state"] not in ("waiting", "unreadable") or not (x.get("manual") or (v and v["open"])):
@@ -699,12 +943,12 @@ def begin(pass_, call_id, item_id, repos):
         twin = covered_by(doc, x, pass_.cfg)
         if twin:
             x.update(state="covered", coveredBy=twin)
-        elif x["kind"] == "target" and P.is_nuked(x["target"]):
+        elif repos is None or (x["kind"] == "target" and P.is_nuked(x["target"])):
             x["state"] = "nuked"
         elif not repos:
             x.update(state="unreadable", manual=False)
             doc["noRepo"] = True
-        elif not x.get("manual") and sum(r["status"] in ("queued", "running") for r in call_rows()) >= pass_.limit:
+        elif not x.get("manual") and busy() >= pass_.limit:
             return x
         else:
             x.update(state="starting", candidates=repos)
@@ -722,8 +966,8 @@ def probe_reads(pid):
     """(what the probe read, the repos it looked at), from the calls in probe.log that succeeded."""
     target = (P.row(pid) or {}).get("target")
     reads, repos = [], []
-    for r in mesh._parse_lines(P.paths()["log"]):
-        if not isinstance(r, dict) or r.get("id") != pid or not r.get("ok"):
+    for r in _records(P.paths()["log"]):
+        if r.get("id") != pid or not r.get("ok"):
             continue
         args = r.get("args") if isinstance(r.get("args"), dict) else {}
         text = one_line(" ".join([str(r.get("verb"))] + [str(args[k]) for k in sorted(args)]), 200)
@@ -731,16 +975,19 @@ def probe_reads(pid):
         repo = m.group(1) if m else None if r.get("verb") in ("gh-get", "ado-get") else target
         if text not in reads:
             reads.append(text)
+        repo = clean(repo)
         if repo and repo.lower() not in [x.lower() for x in repos]:
             repos.append(repo)
     return reads, repos
 
 
 def finding(doc, x, state, found, summary, quotes=(), solutions=(), url=None, partial=False, looked=()):
+    fixes = [{"fix": clean(s["fix"]), "quotes": [clean(q) for q in s["quotes"]], "cost": clean(s["cost"])}
+             for s in solutions]
     return {"id": "cf-" + x["id"][3:], "callId": doc["callId"], "thing": x["thing"], "probe": x["probe"],
-            "state": state, "found": bool(found), "partial": bool(partial), "summary": summary or "",
-            "quotes": list(quotes), "solutions": list(solutions), "lookedAt": list(looked), "url": url,
-            "at": P.iso(), "openedAt": None, "decisionId": None}
+            "state": state, "found": bool(found), "partial": bool(partial), "summary": clean(summary),
+            "quotes": [q for q in map(clean, quotes) if q], "solutions": [s for s in fixes if s["fix"]],
+            "lookedAt": list(looked), "url": clean(url) or None, "at": P.iso(), "openedAt": None, "decisionId": None}
 
 
 def settle(doc, x):
@@ -781,7 +1028,7 @@ def _open_item(pid):
     x = item_of(doc, r["callItem"])
     if x["finding"]:
         raise ValueError("probe %s is already %s" % (pid, x["finding"]["state"]))
-    x["probe"] = pid
+    x.update(probe=pid, candidates=x["candidates"] or r["candidates"])
     return r, doc, x
 
 
@@ -859,6 +1106,8 @@ def start_item(item_id):
         raise ValueError("call probes are off (inboxProbes)")
     call_id, item_id = find(item_id, R_ITEM, "an item")
     pass_ = Pass()
+    if pass_.stops:
+        raise ValueError("nothing new starts: " + "; ".join(pass_.stops))
     with locked():
         doc = load(call_id)
         x = item_of(doc, item_id)
@@ -877,7 +1126,7 @@ def start_item(item_id):
     except Held as e:
         raise ValueError("%s: try again later" % e)
     if not repos:
-        raise ValueError("%s: no repo this fleet can read" % item_id)
+        raise ValueError("%s: %s" % (item_id, "its repo is nuked" if repos is None else "no repo this fleet can read"))
     with locked():
         doc = load(call_id)
         x = item_of(doc, item_id)
@@ -892,31 +1141,70 @@ def start_item(item_id):
 
 # ---------------------------------------------------------------- one pass
 
+UNREAD = object()  # the stored call is there and can't be read
+
+
 class Pass:
     def __init__(self):
-        self.intake = _nudge().live_intake()
-        self.cfg = probe_cfg()
-        self.is_secret = H._load_listen().is_secret
-        self.private = private_repos()
-        self.limit = parallel()
+        self.errors = []
+        self.stops = []  # why nothing new starts; what already started goes on without these
+        nudge = _nudge()
+        intake = self.need("the intake's settings", nudge.live_intake)
+        self.intake = intake or nudge.Intake(nudge.target_live)
+        self.may_expire = intake is not None
+        self.cfg = self.need("the probe settings", probe_cfg)
+        self.is_secret = self.need("the secret check", lambda: H._load_listen().is_secret)
+        self.private = self.need("the private accounts", private_repos)
+        self.limit = self.need("inboxProbesParallel", parallel)
+        self.need("the nuked list", P.nuked)
+        self.proxied = None
+        self.views, self.stamps = {}, {}
         self.index_path = root() / "index.json"
         try:
-            self.index = json.loads(self.index_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            self.index = {}
-        if not isinstance(self.index, dict) or not isinstance(self.index.get("quiet", {}), dict):
-            self.index = {}  # a cache: without it every call is read once more
-        self.index.setdefault("quiet", {})
-        self.errors = []
+            self.index = _parse(self.index_path.read_bytes())
+        except OSError:
+            self.index = None
+        if not _has({"quiet": lambda v: isinstance(v, dict)}, {"activityAt": _num, "told": _list(_str)})(self.index):
+            self.index = {"quiet": {}}  # a cache: without it every call is read once more
+
+    def need(self, what, fn):
+        try:
+            return fn()
+        except Held as e:
+            self.stops.append(str(e))
+        except Exception as e:
+            self.stops.append("%s can't be read (%s)" % (what, fault(e)))
+        return None
 
     def attempt(self, what, fn, *args):
+        """The boundary of a call or of a phase: True when it went through. Its fault never reaches the next one."""
         try:
-            return fn(*args)
-        except Held as e:
+            fn(*args)
+            return True
+        except (Held, Damaged) as e:
             self.errors.append("%s: %s" % (what, e))
-        except Exception as e:  # one call's damage never stops the others
-            self.errors.append("%s: %s: %s" % (what, type(e).__name__, e))
-        return None
+        except Exception as e:
+            self.errors.append("%s: %s" % (what, fault(e)))
+        return False
+
+    def step(self, doc, x):
+        """The boundary of one item. Needs the lock."""
+        if (x.get("faults") or {}).get("until", 0) and waits({"faults": x["faults"]}, P.now_epoch()):
+            return
+        try:
+            self.finish(doc, x)
+        except Held as e:
+            self.errors.append("%s: %s" % (x["id"], e))
+        except Exception as e:
+            self.errors.append("%s: %s" % (x["id"], fault(e)))
+            self.attempt(x["id"], strike, doc, x, e)
+
+    def tell(self, key, text):
+        """One line to ROUTE about damage that stays."""
+        told = self.index.setdefault("told", [])
+        if key not in told:
+            send(mesh.orch_name(), "CALL-PROBE-DAMAGED " + text, "call-probe-" + key)
+            told.append(key)
 
     def stamp(self, call_id):
         out = []
@@ -929,34 +1217,58 @@ class Pass:
         return out
 
     def calls(self):
-        ids = {p.stem for p in (self.intake.root / "calls").glob("*.jsonl")}
-        ids |= {p.stem for p in (root() / "calls").glob("*.json") if not p.name.startswith(".")}
+        ids = set(call_ids(self.intake.root / "calls", ".jsonl")) | set(call_ids(root() / "calls", ".json"))
         self.index["quiet"] = {k: v for k, v in self.index["quiet"].items() if k in ids}
-        return sorted(i for i in ids if self.index["quiet"].get(i) != self.stamp(i))
+        self.stamps = {i: self.stamp(i) for i in sorted(ids)}  # before the call is read: what comes later is seen later
+        return [i for i, stamp in self.stamps.items() if self.index["quiet"].get(i) != stamp]
+
+    def look(self, call_id):
+        try:
+            return view(self.intake, call_id)
+        except Held as e:
+            self.errors.append("%s: %s" % (call_id, e))
+        except Damaged as e:
+            self.errors.append("%s: %s" % (call_id, e))
+            self.attempt(call_id, self.tell, "transcript-" + call_id, "%s its stored transcript can't be read. Its "
+                         "probes go on, and nothing new starts from it until it can." % call_id)
+        return UNREAD
 
     def follow(self, call_id):
         """Record what the call says now, then finish whatever an earlier pass left undone."""
         with locked():
-            v = view(self.intake, call_id)
-            known = ledger_path(call_id).exists()
-            if not known and (not v or not v["open"] or v["destination"]) and not call_rows(call_id):
+            v = self.views[call_id] = self.look(call_id)
+            if not ledger_path(call_id).exists() and not call_rows(call_id) and (
+                    v is UNREAD or not v or not v["open"] or v["destination"]):
                 return  # never seen open here, or the receiving fleet's to probe
             doc = load(call_id)
             if doc is None:
                 doc = new_ledger(call_id, v["start"])
                 save(doc)
-            if v and update(doc, v, self.cfg, self.is_secret, self.private):
-                save(doc)
-            if not v and doc["end"] is None:
-                doc["end"] = P.now_epoch()  # the stored call is gone, so it can't go on
-                save(doc)
+            if v is not UNREAD:
+                doc = self.record(doc, v)
             for x in doc["items"]:
-                self.attempt(x["id"], self.finish, doc, x)
+                self.step(doc, x)
+
+    def record(self, doc, v):
+        before = _dump(doc)
+        if v:
+            update_call(doc, v)
+            if not self.stops:  # without the private marks no name may be kept
+                new = copy.deepcopy(doc)
+                if self.attempt(doc["callId"], update_items, new, v, self.cfg, self.is_secret, self.private):
+                    doc = new
+        elif doc["end"] is None:
+            doc["end"] = P.now_epoch()  # the stored call is gone, so it can't go on
+        if _dump(doc) != before:
+            save(doc)
+        return doc
 
     def finish(self, doc, x):
+        if x["state"] == "failed" and unfinished(x):
+            return give_up(doc, x)
         if x["state"] in ACTIVE:
             push(doc, x)
-        if x["state"] != "running" or x.get("settled"):
+        if x["state"] != "running":
             return
         if not x["finding"]:
             r = P.row(x["probe"])
@@ -970,36 +1282,52 @@ class Pass:
         settle(doc, x)
 
     def start(self):
-        now, memo = P.now_epoch(), {}
+        if self.stops:
+            raise Held("nothing new starts: " + "; ".join(self.stops))
+        memo = {}
         queue = [(x["at"], x["n"], d["callId"], x["id"]) for d in ledgers() for x in d["items"]
                  if x["state"] == "waiting" and (d["end"] is None or x.get("manual"))]
-        proxied = None
         for _, _, call_id, item_id in sorted(queue):
-            with locked():
-                doc = load(call_id)
-                x = item_of(doc, item_id)
-                if not x.get("manual") and sum(r["status"] in ("queued", "running") for r in call_rows()) >= self.limit:
-                    continue
-                if (x.get("held") or {}).get("until", 0) > now:
-                    continue
-            try:
-                v = view(self.intake, call_id)
-                if v and v["origin"] == "whosaid" and not x.get("manual"):
-                    proxied = H.call_proxied() if proxied is None else proxied
-                    if proxied:  # #327: another box mirrors this call without the relay, and may probe it
-                        raise Held(H.PROXIED_NOTE)
-                repos = repos_for(doc, x, self.cfg, self.private, memo)
-            except Held as e:
-                self.hold(call_id, item_id, str(e), now)
-                continue
-            self.attempt(item_id, begin, self, call_id, item_id, repos)
+            self.attempt(item_id, self.start_one, call_id, item_id, memo)
 
-    def hold(self, call_id, item_id, why, now):
-        self.errors.append("%s waits: %s" % (item_id, why))
+    def start_one(self, call_id, item_id, memo):
         with locked():
             doc = load(call_id)
-            item_of(doc, item_id)["held"] = {"why": one_line(why, 200), "until": now + RETRY_SEC}
-            save(doc)
+            x = item_of(doc, item_id)
+            if x["state"] != "waiting" or waits(x, P.now_epoch()) or (not x.get("manual") and busy() >= self.limit):
+                return
+        try:
+            v = view(self.intake, call_id)
+            if v and v["origin"] == "whosaid" and not x.get("manual") and self.mirrored():
+                raise Held(H.PROXIED_NOTE)  # #327: another box mirrors this call without the relay, and may probe it
+            begin(self, call_id, item_id, repos_for(doc, x, self.cfg, self.private, memo))
+        except Held as e:
+            self.errors.append("%s waits: %s" % (item_id, e))
+            self.hold(call_id, item_id, e)
+        except Damaged:
+            raise  # the call's fault, not the item's: it starts when the call can be read again
+        except Exception as e:
+            self.errors.append("%s: %s" % (item_id, fault(e)))
+            with locked():
+                doc = load(call_id)
+                strike(doc, item_of(doc, item_id), e)
+
+    def mirrored(self):
+        if self.proxied is None:
+            try:
+                self.proxied = bool(H.call_proxied())
+            except Exception as e:
+                raise Held("nobody can say whether another box mirrors this call (%s)" % fault(e)) from None
+        return self.proxied
+
+    def hold(self, call_id, item_id, e):
+        with locked():
+            doc = load(call_id)
+            x = item_of(doc, item_id)
+            if x["state"] == "waiting":
+                x["held"] = {"why": one_line(e, 200), "until": P.now_epoch() + RETRY_SEC,
+                             "doubts": (x.get("held") or {}).get("doubts", 0) + int(isinstance(e, Doubt))}
+                save(doc)
 
     def stuck(self):
         """Stop call probes that make no progress. `fleet tick` is slow, so it runs only for a probe that is quiet."""
@@ -1013,11 +1341,14 @@ class Pass:
         if not act:
             raise Held("fleet tick gave no lanes, so no probe is judged")
         for r in quiet:
-            idle = P.idle_for(r, act, now)
-            if idle is None:
-                self.attempt(r["id"], self.remind, r)
-            elif idle > C.STALL_SEC:
-                self.attempt(r["id"], stop, r["id"], r.get("lastSeenAt"))
+            self.attempt(r["id"], self.judge, r, act, now)
+
+    def judge(self, r, act, now):
+        idle = P.idle_for(r, act, now)
+        if idle is None:
+            self.remind(r)
+        elif idle > C.STALL_SEC:
+            stop(r["id"], r.get("lastSeenAt"))
 
     def remind(self, r):
         with locked():
@@ -1032,17 +1363,17 @@ class Pass:
         """The lines a whole call gets, and whether a later pass has anything left to do for it."""
         with locked():
             doc = load(call_id) if ledger_path(call_id).exists() else None
+            v = self.views.get(call_id, UNREAD)
             if doc is None:
-                v = view(self.intake, call_id)
-                done = not v or not v["open"] or bool(v["destination"])
+                done = ("transcript-" + call_id in self.index.get("told", []) if v is UNREAD
+                        else not v or not v["open"] or bool(v["destination"]))
             else:
-                self.no_repo(doc)
-                self.list_findings(doc)
-                done = doc["end"] is not None and all(
-                    x["state"] not in ACTIVE and not x.get("manual") or x.get("settled") for x in doc["items"])
-                done = done and all(entry["sent"] for entry in doc["lists"])
+                done = self.attempt(call_id, self.no_repo, doc)
+                done = self.attempt(call_id, self.list_findings, doc) and done
+                done = (done and v is not UNREAD and not self.stops and doc["end"] is not None
+                        and not any(map(unfinished, doc["items"])) and all(entry["sent"] for entry in doc["lists"]))
             if done:
-                self.index["quiet"][call_id] = self.stamp(call_id)
+                self.index["quiet"][call_id] = self.stamps[call_id][:2] + self.stamp(call_id)[2:]
 
     def no_repo(self, doc):
         if doc["noRepo"] and not any(x["candidates"] for x in doc["items"]):
@@ -1088,27 +1419,29 @@ class Pass:
                 lines = [ln for ln in f.read().split(b"\n") if ln.strip()]
         except FileNotFoundError:
             return
-        told = self.index.setdefault("told", [])
         for ln in lines:
-            digest = hashlib.sha256(ln).hexdigest()[:12]
-            if digest not in told:
-                send(mesh.orch_name(), "CALL-PROBE-DAMAGED a probe row can't be read and is kept in %s.damaged. The "
-                     "other probes go on." % path, "call-probe-row-" + digest)
-                told.append(digest)
+            self.tell("row-" + hashlib.sha256(ln).hexdigest()[:12], "a probe row can't be read and is kept in "
+                      "%s.damaged. The other probes go on." % path)
 
     def expire(self):
         """A ledger goes with its call, never while a probe of it is open."""
+        if self.may_expire:
+            for call_id in call_ids(root() / "calls", ".json"):
+                self.attempt(call_id, self.expire_one, call_id)
+
+    def expire_one(self, call_id):
         import time
-        for path in (root() / "calls").glob("*.json"):
-            if (not self.intake._call_path(path.stem).exists()
+        path = ledger_path(call_id)
+        with locked():
+            if (not self.intake._call_path(call_id).exists()
                     and time.time() - path.stat().st_mtime > self.intake.retention
-                    and not any(r["status"] in ("queued", "running") for r in call_rows(path.stem))):
-                with locked():
-                    path.unlink()
+                    and not any(r["status"] in ("queued", "running") for r in call_rows(call_id))):
+                path.unlink()
 
     def run(self):
         self.attempt("probes.jsonl", self.damaged_rows)
-        calls = self.calls()
+        calls = []
+        self.attempt("calls", lambda: calls.extend(self.calls()))
         for call_id in calls:
             self.attempt(call_id, self.follow, call_id)
         self.attempt("start", self.start)
@@ -1116,7 +1449,7 @@ class Pass:
         for call_id in calls:
             self.attempt(call_id, self.close, call_id)
         self.attempt("expire", self.expire)
-        _write(self.index_path, self.index)
+        self.attempt("index", lambda: _write(self.index_path, _dump(self.index)))
         return self.errors
 
 

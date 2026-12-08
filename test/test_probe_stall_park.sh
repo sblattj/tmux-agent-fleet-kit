@@ -63,7 +63,7 @@ ok "$(action $((act + 3600)) probe-1)" - "control: an hour-long turn with output
 # #493: the same open turn through the real `fleet probe stalled`, for a probe row of a live call
 python3 -c 'import os, sys; os.utime(sys.argv[1], (int(sys.argv[2]),) * 2)' "$FLEET_CLAUDE_HOME/projects/p/$sid.jsonl" "$act"
 mkdir -p "$FLEET_STATE/decide"
-echo '{"id": "probe-1", "lane": "probe-1", "target": "acme/widget", "cli": "claude", "status": "running", "startedAt": "2026-01-01T00:00:00Z", "lastSeenAt": null, "liveCall": "3c952b2a-4452-4bcf-ac2f-f42157967724", "callItem": "ci-3c952b2a-1", "callThing": "acme/widget"}' > "$FLEET_STATE/decide/probes.jsonl"
+echo '{"id": "probe-1", "lane": "probe-1", "target": "acme/widget", "candidates": ["acme/widget"], "cli": "claude", "status": "running", "startedAt": "2026-01-01T00:00:00Z", "endedAt": null, "tokensIn": null, "tokensOut": null, "found": false, "callId": null, "lastSeenAt": null, "liveCall": "3c952b2a-4452-4bcf-ac2f-f42157967724", "callItem": "ci-3c952b2a-1", "callThing": "acme/widget"}' > "$FLEET_STATE/decide/probes.jsonl"
 stalled() { FLEET_NOW=$1 FLEET_PROBE_NOW=$1 "$ROOT/bin/fleet" probe stalled --json | jq length; }
 ok "$(stalled $((act + 1199)))" 0 "call probe in an open turn silent for 19m59s is not stuck"
 ok "$(stalled $((act + 1201)))" 1 "call probe in a hung turn is stuck after 20 min"

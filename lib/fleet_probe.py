@@ -182,6 +182,18 @@ ROW_KEYS = dict({k: _text for k in ("target", "lane", "cli", "what", "kind", "st
                                                                                       "lastSeenAt")})
 
 
+R_CALL = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+R_CALL_ITEM = re.compile(r"ci-([0-9a-f]{8})-[1-9][0-9]{0,8}")
+
+
+def _whole_call_row(r):
+    """Everything fleet_call_probes reads from the row of a live call's probe is there (#493)."""
+    m = R_CALL_ITEM.fullmatch(r.get("callItem") or "")
+    return bool(m and "status" in r and not C.validate_row(r) and R_CALL.fullmatch(r["liveCall"])
+                and r["liveCall"].startswith(m.group(1)) and r.get("candidates")
+                and all(_TARGET.fullmatch(t) and ".." not in t for t in [r["target"]] + r["candidates"]))
+
+
 def parse_rows(data):
     """(probe rows, damaged lines) in the bytes of probes.jsonl (#493)."""
     good, bad = [], []
@@ -193,7 +205,8 @@ def parse_rows(data):
         except (ValueError, RecursionError):
             r = None
         ok = (isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("status", "done") in C.PROBE_STATUS
-              and all(test(r.get(k)) for k, test in ROW_KEYS.items()))
+              and all(test(r.get(k)) for k, test in ROW_KEYS.items())
+              and (not r.get("liveCall") or _whole_call_row(r)))
         (good if ok else bad).append(r if ok else ln)
     return good, bad
 
@@ -643,10 +656,10 @@ def _http_get(url, headers, tok):
     return status, cap(text, HTTP_CAP)
 
 
-def gh_get(path, owner=None):
+def gh_get(path, owner=None, tok=None):
     if not isinstance(path, str) or not _GHPATH.match(path) or path.startswith("//") or ".." in path:
         raise ValueError("gh-get path must be an API path like /repos/acme/widget/issues")
-    tok = probe_token(owner)
+    tok = tok or probe_token(owner)
     status, text = _http_get(gh_api_base() + path, {
         "Accept": "application/vnd.github+json", "User-Agent": "fleet-probe", "X-GitHub-Api-Version": "2022-11-28"},
         tok)
@@ -1302,7 +1315,11 @@ def stalled(apply=False):
         if apply:
             if r.get("liveCall"):  # keeps what it found and tells DECIDE
                 import fleet_call_probes
-                if not fleet_call_probes.stop(r["id"], r.get("lastSeenAt")):
+                try:
+                    if not fleet_call_probes.stop(r["id"], r.get("lastSeenAt")):
+                        continue
+                except Exception as e:  # the other stuck probes are still parked
+                    mesh.log("probe %s could not be stopped: %s" % (r["id"], fleet_call_probes.fault(e)))
                     continue
             tin, tout = lane_tokens(r["lane"])
             et = iso()
