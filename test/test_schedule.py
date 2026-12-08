@@ -239,6 +239,20 @@ class Schedule(unittest.TestCase):
             kill_own_tmux(self.sock)
             os.rmdir(os.path.join(self.state, "schedule", "run.lock"))
 
+    def test_status_does_not_report_an_unopenable_run_lock_as_running(self):
+        lock = os.path.join(self.state, "schedule", "run.lock")
+        os.makedirs(lock)
+        try:
+            rc, out = self.fleet("status")
+            self.assertEqual(rc, 1, out)
+            self.assertIn("schedule not running", out)
+            self.assertIn("cannot check run.lock", out)
+            rc, out = self.fleet("status", "--json")
+            self.assertEqual(rc, 1, out)
+            self.assertFalse(json.loads(out)["running"])
+        finally:
+            os.rmdir(lock)
+
     def test_unreadable_roster_blocks_supervisor_before_start(self):
         for damaged in ('{"WATCH":', '[]', '{"WATCH": false}'):
             with self.subTest(roster=damaged):
@@ -283,6 +297,73 @@ class Schedule(unittest.TestCase):
         self.assertEqual(self.count("decisions"), 1, "never two of one job")
         self.until("its child is gone", lambda: not alive(child), 20)
         self.until("the record", lambda: "was stopped" in (self.rec("decisions").get("result") or ""))
+
+    def test_stop_during_timeout_grace_kills_the_job_group(self):
+        self.check_stop_during_grace(orphan=False)
+
+    def test_stop_during_expired_orphan_cleanup_kills_the_job_group(self):
+        self.check_stop_during_grace(orphan=True)
+
+    def check_stop_during_grace(self, *, orphan):
+        # The job ignores TERM but leaves a marker when cleanup begins.
+        with open(os.path.join(self.kit, "bin", "fleet"), "w") as f:
+            f.write("#!" + sys.executable + "\n" + """
+import os
+import signal
+import time
+from pathlib import Path
+
+here = Path(os.environ["STUB_DIR"])
+signal.signal(signal.SIGTERM, lambda *_: (here / "term").touch())
+(here / "leader").write_text(str(os.getpid()))
+time.sleep(300)
+""")
+        env = dict(self.env, PYTHONPATH=os.path.dirname(self.py))
+        driver = """
+import fleet_schedule as s
+import sys
+
+s.limit = lambda _: int(sys.argv[1])
+s.GRACE = 400  # four seconds at the fixture's scale
+sys.exit(s.main(["job", "decisions"]))
+"""
+        keeper = subprocess.Popen([sys.executable, "-c", driver, "30" if orphan else "2"], env=env)
+        self.procs.append(keeper)
+        leader = os.path.join(self.stub, "leader")
+        self.until("job PID", lambda: os.path.exists(leader) and os.path.getsize(leader), 10)
+        with open(leader) as f:
+            pid = int(f.read())
+        try:
+            if orphan:
+                lock = os.path.join(self.state, "schedule", "decisions.lock")
+
+                def noted_child():
+                    with open(lock) as f:
+                        try:
+                            return json.load(f).get("child") == pid
+                        except ValueError:
+                            return False
+
+                self.until("the child is recorded", noted_child, 5)
+                keeper.kill()
+                keeper.wait(timeout=5)
+                with open(lock) as f:
+                    prior = json.load(f)
+                self.put("schedule/decisions.lock", dict(prior, until=0))
+                keeper = subprocess.Popen([sys.executable, "-c", driver, "2"], env=env)
+                self.procs.append(keeper)
+            self.until("cleanup sent TERM", lambda: os.path.exists(os.path.join(self.stub, "term")), 10)
+            self.assertTrue(alive(pid), "the TERM-resistant job is still in its grace period")
+            self.assertEqual(self.fleet("stop")[0], 0)
+            self.assertFalse(alive(pid), "stop reported success before the job group was killed")
+            self.assertEqual(keeper.wait(timeout=5), 1 if orphan else 0)
+            if not orphan:
+                self.assertEqual(self.rec("decisions")["result"], "no end after 2 s, so it was stopped")
+        finally:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
     def test_a_long_sync_only_gives_the_poll_a_short_wait(self):
         self.does("pr-lanes", "slow")  # 4 s; the head start is 0.6 s here

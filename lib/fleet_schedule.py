@@ -176,7 +176,7 @@ def note(f, **facts):
     f.flush()
 
 
-def holder(name, *, create=False, verified=False):
+def holder(name, *, create=False, verified=False, raise_on_error=False):
     """Return None for a free lock or 0 for a held lock without a usable owner."""
     try:
         f = open(path(name), "a+" if create else "r+")
@@ -185,7 +185,7 @@ def holder(name, *, create=False, verified=False):
             raise
         return None
     except OSError:
-        if create:
+        if create or raise_on_error:
             raise
         return 0
     with f:
@@ -293,13 +293,14 @@ def run_job(job):
         f, before, identity = held
         child = before.get("child")
         if child and before.get("born") and born(child) == before["born"]:  # its `job` process was killed, it was not
+            note(f, **identity, child=child, born=before["born"], until=before.get("until", 0))
             if time.time() < before.get("until", 0):
-                note(f, **identity, **{k: before[k] for k in ("child", "born", "until")})
                 try:
                     while born(child) == before["born"] and time.time() < before["until"]:
                         time.sleep(0.5)
                 except Stopped:
                     pass
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             if born(child) == before["born"]:
                 end_group(child, scaled(GRACE))
             return 1
@@ -319,6 +320,7 @@ def run_job(job):
             except UnicodeDecodeError:
                 why = "invalid UTF-8 in job output (exit %s)" % rc
             except subprocess.TimeoutExpired:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 end_group(p.pid, scaled(GRACE))
                 why = "no end after %d s, so it was stopped" % most
             except Stopped:
@@ -521,7 +523,12 @@ def stop(wait=60):
 
 
 def status():
-    up, why, now, jobs = running(), blocked(), time.time(), {}
+    why, now, jobs = blocked(), time.time(), {}
+    try:
+        up = holder("run.lock", raise_on_error=True) is not None
+    except OSError as e:
+        up = False
+        why = "cannot check run.lock: %s" % e
     for job in JOBS:
         rec = read(job + ".json")
         jobs[job] = {"running": holder(job + ".lock") is not None, "startedAt": rec.get("startedAt"),
