@@ -48,12 +48,14 @@ import calendar
 import fcntl
 import hashlib
 import json
+import math
 import os
 import queue
 import select
 import shlex
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -172,13 +174,34 @@ def writer_info(sid):
 
 # ---------------------------------------------------------------- client side
 
-def request(name, req, timeout=30.0):
-    """Send one request to NAME's host and return its parsed answer (raises OSError when no host listens)."""
+def secs(v, default=5.0):
+    """A wait in seconds from the environment or a status record: default when it is unset, empty, not a number, not
+    finite or below 0."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) and v >= 0 else default
+
+
+def peer(s):
+    """(pid, uid) of the process that listens on the other end of a unix socket, from the kernel."""
+    if hasattr(socket, "SO_PEERCRED"):  # Linux: struct ucred
+        return struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[:2]
+    # macOS: SOL_LOCAL 0, LOCAL_PEERPID 2, LOCAL_PEERCRED 1 (struct xucred: version, uid, groups)
+    return (struct.unpack("i", s.getsockopt(0, 2, 4))[0], struct.unpack("2I", s.getsockopt(0, 1, 76)[:8])[1])
+
+
+def request(name, req, timeout=30.0, confirm=False):
+    """Send one request to NAME's host and return its parsed answer (raises OSError when no host listens). confirm: for
+    an answer whose hostPid gets signalled. Raises unless it is NAME's and the kernel says that this user's process
+    hostPid gave it; a long state path puts the socket under a /tmp name that another user could take first."""
     p = paths(name)["sock"]
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
         s.connect(os.path.realpath(p) if os.path.islink(p) else p)
+        who = peer(s) if confirm else None
         s.sendall((json.dumps(req) + "\n").encode())
         buf = b""
         while not buf.endswith(b"\n"):
@@ -190,7 +213,10 @@ def request(name, req, timeout=30.0):
         s.close()
     if not buf.strip():
         raise OSError("no answer from the %s host" % name)
-    return json.loads(buf.decode())
+    ans = json.loads(buf.decode())
+    if confirm and (not isinstance(ans, dict) or ans.get("name") != name or who != (ans.get("hostPid"), os.getuid())):
+        raise OSError("the answer is not from the %s host" % name)
+    return ans
 
 
 def alive(name, timeout=3.0):
@@ -268,14 +294,14 @@ def find_procs(name):
     doubt names a running process that could be the lane's but is not confirmed."""
     row, host, agent, st = roster_row(name), None, None, {}
     try:
-        st = request(name, {"verb": "status"}, 3.0)
+        st = request(name, {"verb": "status"}, 3.0, confirm=True)
         host = st.get("hostPid") if st.get("ok") else None
     except (OSError, ValueError):
         pass
     if not host:
         st = read_json(paths(name)["status"])
     t = proc_table()
-    if host not in t:
+    if host not in t or st.get("hostStart") not in (None, t[host][2]):
         host = None
         for sid in (st.get("sessionId"), read_json(paths(name)["config"]).get("sessionId")):
             w = writer_info(sid) if sid else {}
@@ -313,7 +339,8 @@ def end(name, check=False, tree=False):
     descendants and its wrapper script."""
     t, st, host, agent, doubt = find_procs(name)
     if doubt:
-        return 1, "can't confirm that %s still belongs to %s, so nothing was ended; look at it with ps, then retry" % (doubt, name)
+        return 1, "can't confirm that %s still belongs to %s, so nothing was ended. Look at it with ps: a retry says the same while " \
+                  "that process runs, so if it is %s's, end it yourself, then retry" % (doubt, name, name)
     if not host and not agent:
         return 3, ""
     if check:
@@ -381,7 +408,7 @@ def end(name, check=False, tree=False):
                 time.sleep(0.1)
         return False
 
-    own = float(os.environ.get("FLEET_STOP_WAIT") or 5)
+    own = secs(os.environ.get("FLEET_STOP_WAIT"))
     if host:
         try:
             took = request(name, {"verb": "stop"}, 5.0).get("ok")
@@ -392,7 +419,7 @@ def end(name, check=False, tree=False):
                 os.kill(host, signal.SIGTERM)  # a host that is only busy shuts down on this as on the verb
             except OSError:
                 pass
-        agent_wait = max(float(st.get("stopWait") or 0), float(os.environ.get("FLEET_ACP_STOP_WAIT") or 5))
+        agent_wait = max(secs(st.get("stopWait"), 0.0), secs(os.environ.get("FLEET_ACP_STOP_WAIT")))
         wait_gone(hosts, agent_wait + HOST_GRACE + own)
     # the group before the host: while the host runs the group id is its agent's, so a group that could not be ended
     # keeps its host, and the next call still knows whose it is
@@ -462,7 +489,7 @@ class Host:
         self.agent = None
         self.agent_start = None
         self.host_start = proc_start(os.getpid())
-        self.stop_wait = float(os.environ.get("FLEET_ACP_STOP_WAIT", "5"))
+        self.stop_wait = secs(os.environ.get("FLEET_ACP_STOP_WAIT"))
         self.writer_fd = None
         self.started = now()
         self.framef = open(self.p["frames"], "a")

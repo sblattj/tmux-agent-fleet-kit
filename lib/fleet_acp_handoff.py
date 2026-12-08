@@ -244,7 +244,7 @@ def handoff(argv):
         except (OSError, ValueError):
             pass
         # the socket closes before the host process exits: wait for the lock too (the host lets go of it on exit)
-        until = time.time() + float(os.environ.get("FLEET_ACP_STOP_WAIT", "5")) + 15
+        until = time.time() + H.secs(os.environ.get("FLEET_ACP_STOP_WAIT")) + 15
         while (H.alive(name) or H.writer_info(sid).get("kind") == "host" and H.writer_info(sid).get("held")) \
                 and time.time() < until:
             time.sleep(0.1)
