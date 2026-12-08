@@ -13,7 +13,7 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loopback_httpd  # noqa: E402
-import no_host_tick  # noqa: E402,F401  (fails early when the helper moves; the tick test below uses its shell twin)
+from no_host_tick import no_host_tick  # noqa: E402
 from test_mesh import ROOT, MeshBase, mesh  # noqa: E402
 
 
@@ -251,10 +251,10 @@ class OpenCodeRead(MeshBase):
 
     def tick(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") or k in self.env}
+        env = no_host_tick(env, self.tmp)
         env.update(FLEET_NAME="", FLEET_TICK_NO_MESH_SCAN="1", FLEET_NO_DESKS="1")
-        p = subprocess.run(["bash", "-c", '. "$1/test/no_host_tick.sh"; no_host_tick "$2"; '
-                            'exec "$1/bin/fleet" tick --no-hooks', "tick", ROOT, self.tmp], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           universal_newlines=True, timeout=60)
+        p = subprocess.run([os.path.join(ROOT, "bin", "fleet"), "tick", "--no-hooks"], env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
         rows = [ln.split() for ln in p.stdout.splitlines()]
         head = [r for r in rows if r[:1] == ["NAME"]]
         row = [r for r in rows if r[:1] == ["oc"]]
