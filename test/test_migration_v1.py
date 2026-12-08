@@ -248,9 +248,9 @@ class Migration(unittest.TestCase):
         said = self.run_hook(install, "--rollback").stdout
         self.assertIn("the fleet's state is the earlier one again", said)
         commands = [line.strip() for line in said.splitlines() if line.startswith("  ")]
-        self.assertEqual(commands[-1], "fleet rules refresh")
+        self.assertTrue(commands[-1].endswith("/bin/fleet rules refresh"), commands)
         for line in commands:
-            self.command("sh", "-c", line.replace("fleet rules", f"{install}/bin/fleet rules"))
+            self.command("sh", "-c", line)
         self.assertEqual(self.git(install, "rev-parse", "HEAD"), before)
         self.assertEqual(self.git(install, "status", "--porcelain"), "")
         self.assertFalse((self.config / "browser-jobs.json").exists())
@@ -692,9 +692,10 @@ def wait_at(path):
                 refusal = self.run_hook(install, code=1).stderr
                 self.assertIn("desk ROUTE runs on kiro", refusal)
                 self.assertIn("the fleet's state is unchanged", refusal)
-                for line in refusal.splitlines():
-                    if line.startswith("  git "):
-                        self.command("sh", "-c", line)
+                commands = [line for line in refusal.splitlines() if line.startswith("  ")]
+                self.assertTrue(commands[-1].endswith("/bin/fleet rules refresh"), commands)
+                for line in commands:
+                    self.command("sh", "-c", line)
                 self.assertEqual(self.git(install, "rev-parse", "HEAD"), before)
                 self.assertEqual(self.git(install, "status", "--porcelain"), "")
                 self.assertEqual({k: v for k, v in snapshot(self.state).items() if k.name != "lock"}, state)

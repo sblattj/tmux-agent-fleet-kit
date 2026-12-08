@@ -869,7 +869,8 @@ def way_back(roots, root, rolled_back=False):
     if not commands:
         return [f"{start} The earlier version was not found there; install it again to go back."]
     return [f"{start} To go back to the earlier version, run:", *(f"  {line}" for line in commands),
-            *(["  fleet rules refresh"] if rolled_back else ["Run the update again only after solving the reason above."])]
+            f"  {shlex.quote(str(root / 'bin/fleet'))} rules refresh",
+            *([] if rolled_back else ["Run the update again only after solving the reason above."])]
 
 
 def detached(argv):
