@@ -610,6 +610,8 @@ t "tick: watch lane never shows park" bash -c 'printf "%s\n" "$1" | grep "^w1 " 
 t "tick: learn lane never shows park" bash -c 'printf "%s\n" "$1" | grep "^l1 " | grep -vq "park$"' _ "$tk"
 t "control: tick: worker with the same goal shows park" bash -c 'printf "%s\n" "$1" | grep "^k1 " | grep -q "park$"' _ "$tk"
 
+. "$HERE/kit_0x.sh"  # the old desks: a 0.x kit, also when this tree is 1.x
+FLEET1=$FLEET; FLEET=$(kit_0x "$FLEET" "$T")
 # ---- fleet desks up: 3 split windows deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN) and deskC (LISTEN over BROWSE | OUTBOX, #230), idempotent, private socket
 DS=$T/desks; mkdir -p "$DS"
 dsk() { env FLEET_STATE=$DS FLEET_TMUX_SOCKET=desks-$$ FLEET_TMUX_SESSION=dsess "$FLEET" desks "$@"; }
@@ -882,6 +884,7 @@ cl=$(ad "$FLEET" cleanup 2>&1)
 t "beside: cleanup calls no window an orphan" bash -c '! printf "%s" "$1" | grep -q ORPHAN' _ "$cl"
 tmux -L beside-$$ kill-server >/dev/null 2>&1
 
+FLEET=$FLEET1
 # ---- installers write fleet-<role> for the new roles and no profile for the retired ones (throwaway HOME, no network)
 IH=$T/insthome; mkdir -p "$IH/.local/share/opencode-goal-pro-max-complete-plugin"
 printf '{"name":"fixture"}\n' > "$IH/.local/share/opencode-goal-pro-max-complete-plugin/package.json"

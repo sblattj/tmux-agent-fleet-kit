@@ -289,8 +289,8 @@ eq "reopen with no node anywhere: the lane still starts" "$KIT/lib/pr-shim" "$(s
 out=$(fleet desks up --only DECIDE --no-proof)
 t "desk start with no node anywhere: the warning is shown" has "$out" "$WARN for DECIDE"
 eq "desk start with no node anywhere: the desk still starts" "$KIT/lib/pr-shim" "$(seen DECIDE first)"
-rm -f "$T/bogus.ran"; SH=$T/sh-bogus; out=$(fleet desks up --only WATCH,LEARN --no-proof)
-t "two desks in one run: both warn" bash -c 'case $1 in *"$2 for WATCH"*) case $1 in *"$2 for LEARN"*) exit 0 ;; esac ;; esac; exit 1' _ "$out" "$WARN"
+rm -f "$T/bogus.ran"; SH=$T/sh-bogus; out=$(fleet desks up --only AUTH,OUTBOX --no-proof)
+t "two desks in one run: both warn" bash -c 'case $1 in *"$2 for AUTH"*) case $1 in *"$2 for OUTBOX"*) exit 0 ;; esac ;; esac; exit 1' _ "$out" "$WARN"
 eq "two desks in one run: the login shell is asked once" 1 "$(grep -c ran "$T/bogus.ran")"
 mv "$T/fnm.off" "$H/.local/share/fnm"; SH=/bin/bash
 fleet desks up --only ROUTE --no-proof >/dev/null

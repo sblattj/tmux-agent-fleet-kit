@@ -14,6 +14,8 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/hostroles.XXXXXX")
+. "$HERE/kit_0x.sh"  # the old desks: a 0.x kit, also when this tree is 1.x
+FLEET=$(kit_0x "$FLEET" "$T")
 . "$(dirname "$0")/no_host_tick.sh"
 no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
 . "$(dirname "$0")/no_host_roles.sh"  # again: the shield under test here, not no_host_tick's own FLEET_ROLES_FILE

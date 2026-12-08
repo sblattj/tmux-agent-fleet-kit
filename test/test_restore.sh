@@ -81,10 +81,10 @@ unargv() { local n; for n in "$@"; do rm -f "$T/argv/$n"; done; }
 printf '/goal Work the living goal file %s; the file wins, or stop after 5 turns.\n' "$T/g.json" > "$T/cond.txt"
 printf 'work on it\n' > "$T/prompt.txt"
 
-# ---- (1) a fleet: six desks, four workers
+# ---- (1) a fleet: the desks every kit version has, four workers
 out=$("$FLEET" desks up --no-proof --dir "$W" 2>&1); rc=$?
 t "desks up (stub claude) exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
-DESKS="ROUTE DECIDE WATCH LEARN AUTH BROWSE"
+DESKS="ROUTE DECIDE AUTH OUTBOX"
 for n in ACT PARKD DONEG LIVE; do
   lo=$("$FLEET" launch --no-proof --dir "$W" "$n" goal "$T/cond.txt" 2>&1) || printf '    launch %s failed:\n%s\n' "$n" "$lo"
 done
@@ -105,9 +105,9 @@ plugcheck() { # path-label lane...
 plugcheck "fresh (desks up / fleet launch)" $DESKS ACT
 t "#120: the kit root has no .mcp.json (a session whose cwd is the checkout would load it as a project config, #113)" \
   test ! -e "$KIT/.mcp.json"
-# five desks have a transcript, so they resume their own session (and get a handoff written as the fallback); BROWSE
+# three desks have a transcript, so they resume their own session (and get a handoff written as the fallback); OUTBOX
 # has none, so it is the control that starts a new session
-for n in ROUTE DECIDE WATCH LEARN AUTH; do
+for n in ROUTE DECIDE AUTH; do
   printf '{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$(sid "$n").jsonl"
 done
 for n in $DESKS; do eval "dsid_$n=\$(sid $n)"; done
@@ -118,7 +118,7 @@ jq '.PARKD.status = "parked"' "$R" > "$R.t" && mv "$R.t" "$R"
 # ---- (2) mass death: SIGTERM every desk's and worker's process tree except LIVE (captured pids only)
 victims=$(panepids $DESKS ACT PARKD DONEG)
 printf '%s\n' $victims >> "$T/pids"
-t "captured the pids to kill (wrapper + CLI per lane)" test "$(printf '%s\n' $victims | wc -l)" -ge 18
+t "captured the pids to kill (wrapper + CLI per lane)" test "$(printf '%s\n' $victims | wc -l)" -ge 14
 deadpanes=$(for n in $DESKS ACT PARKD DONEG; do pane "$n"; done)
 kill -TERM $victims 2>/dev/null
 for p in $deadpanes; do waitgone "$p" || echo "    pane $p still there"; done
@@ -176,19 +176,19 @@ for n in $DESKS; do
   t "$n desk is back (role desk, live pane)" test -n "$(pane "$n")"
 done
 t "restore wrote ROUTE's handoff" test -s "$FLEET_STATE/handoff/ROUTE.md"
-for n in ROUTE DECIDE WATCH LEARN AUTH; do
+for n in ROUTE DECIDE AUTH; do
   v=dsid_$n
   eq "$n desk keeps its session id in the roster" "${!v}" "$(sid "$n")"
   eq "$n desk's new CLI was started with --resume" "--resume" "$(argmode "$n")"
   eq "$n desk resumed its own session id" "${!v}" "$(argsid "$n")"
 done
 t "restore said ROUTE resumes its own session" bash -c 'printf "%s\n" "$1" | grep -q "^ROUTE resumes its own session $2"' _ "$out" "$dsid_ROUTE"
-t "control: BROWSE (no transcript) says it starts a new session" bash -c 'printf "%s\n" "$1" | grep -q "^BROWSE has no session to resume"' _ "$out"
-eq "control: BROWSE's new CLI was started with --session-id" "--session-id" "$(argmode BROWSE)"
-t "control: BROWSE got a new session id" test "$dsid_BROWSE" != "$(sid BROWSE)"
+t "control: OUTBOX (no transcript) says it starts a new session" bash -c 'printf "%s\n" "$1" | grep -q "^OUTBOX has no session to resume"' _ "$out"
+eq "control: OUTBOX's new CLI was started with --session-id" "--session-id" "$(argmode OUTBOX)"
+t "control: OUTBOX got a new session id" test "$dsid_OUTBOX" != "$(sid OUTBOX)"
 t "restore ended with fleet ls" bash -c 'printf "%s\n" "$1" | grep -q "^== now"' _ "$out"
 t "fleet.log has restore done" grep -q "restore done$" "$FLEET_STATE/log/fleet.log"
-plugcheck "resume (desks up --resume)" ROUTE DECIDE WATCH LEARN AUTH
+plugcheck "resume (desks up --resume)" ROUTE DECIDE AUTH
 plugcheck "resume (reopen)" ACT
 
 # ---- (4b) issue #120: a message to a parked lane reopens it (fleet send -> fleet reopen --for-message -> fleet launch

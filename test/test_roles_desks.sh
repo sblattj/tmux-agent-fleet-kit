@@ -6,6 +6,12 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=${ROLES_DESKS_TEST_FLEET:-$HERE/../bin/fleet}
 T=$(mktemp -d "${TMPDIR:-/tmp}/rolesdesks.XXXXXX")
+. "$HERE/kit_0x.sh"  # the old desks: a 0.x kit, also when this tree is 1.x
+FLEET1=$FLEET; FLEET=$(kit_0x "$FLEET" "$T"); FLEET0=$FLEET
+case $(cat "$(dirname "$FLEET1")/../VERSION") in
+  0.*) REST="decide auth watch learn browse listen outbox" N=8 ;;
+  *) REST="decide auth outbox inbox" N=5 ;;
+esac
 trap 'rm -rf "$T"' EXIT
 export FLEET_TMUX_SOCKET=rd-$$
 export FLEET_TMUX_SESSION=rds
@@ -50,14 +56,15 @@ cx=$(up --cli codex --only ROUTE,DECIDE)
 eq "no file, --cli codex: no --model on a desk" "" "$(model_of "$cx" route)"
 t "no file, --cli codex: no models line" hasnot "$cx" "models:"
 
-# ---- (2) [model] default and a per-role line
+# ---- (2) [model] default and a per-role line, on this kit (2 to 3)
+FLEET=$FLEET1
 F=$T/roles.toml; export FLEET_ROLES_FILE=$F
 wfile "$F" '[model]
 default = "sonnet"
 route = "opus"'
 out=$(up)
 eq "file: ROUTE is opus" opus "$(model_of "$out" route)"
-for r in decide auth watch learn browse listen; do eq "file: $r is sonnet" sonnet "$(model_of "$out" $r)"; done
+for r in $REST; do eq "file: $r is sonnet" sonnet "$(model_of "$out" $r)"; done
 t "file: no models line when the file sets a model" hasnot "$out" "models: kit default"
 # ---- (2b) [model.agy]: each desk gets its own model on that CLI
 wfile "$T/agy.toml" '[cli]
@@ -69,16 +76,17 @@ route = "big-medium"
 default = "medium"'
 ag=$(FLEET_ROLES_FILE=$T/agy.toml up)
 eq "agy file: ROUTE has its own model" big-medium "$(model_of "$ag" route)"
-for r in decide auth watch learn browse listen outbox; do eq "agy file: $r has the agy default" small-medium "$(model_of "$ag" $r)"; done
-eq "agy file: every desk launches at effort medium" 8 "$(printf '%s\n' "$ag" | grep '^would run: .* launch ' | grep -c -- '--effort medium')"
+for r in $REST; do eq "agy file: $r has the agy default" small-medium "$(model_of "$ag" $r)"; done
+eq "agy file: every desk launches at effort medium" $N "$(printf '%s\n' "$ag" | grep '^would run: .* launch ' | grep -c -- '--effort medium')"
 eq "agy file, --cli claude: ROUTE keeps the Claude kit model" opus "$(model_of "$(FLEET_ROLES_FILE=$T/agy.toml up --cli claude)" route)"
 # ---- (3) --model beats the file for every desk
 out=$(up --model haiku)
-for r in route decide auth watch learn browse listen; do eq "--model haiku: $r is haiku" haiku "$(model_of "$out" $r)"; done
+for r in route $REST; do eq "--model haiku: $r is haiku" haiku "$(model_of "$out" $r)"; done
 eq "--model haiku: one --model per launch line" 0 "$(printf '%s\n' "$out" | grep '^would run: .* launch ' | while read -r l; do printf '%s\n' "$l" | tr ' ' '\n' | grep -cx -- '--model'; done | grep -vc '^1$')"
 t "--model haiku: no models line" hasnot "$out" "models:"
 
 # ---- (4) desks list
+FLEET=$FLEET0
 wfile "$F" 'desks = ["ROUTE", "DECIDE", "AUTH"]'
 out=$(up)
 eq "desks list: three launches" 3 "$(nlaunch "$out")"

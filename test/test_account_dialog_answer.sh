@@ -188,19 +188,19 @@ t "G: after three tries" test "$(jq -r '."acda-deaf".fails' "$FLEET_STATE/accoun
 t "G: AUTH is asked once" until_ok 40 asked_once acda-deaf || nasks acda-deaf
 
 # --- (H)
-login a; out=$("$FLEET" desks up --no-proof --dir "$W" --only learn 2>&1)
-t "H: LEARN is up" test -n "$(pane LEARN)" || echo "$out"
-s0=$(sid LEARN); login b; dialog LEARN exit login copy
-t "H: Exit is picked" until_ok 120 grep -qx exit "$ACCT_STUB/LEARN.picks"
-rm -f "$ACCT_STUB/LEARN.dialog"
-t "H: the desk starts fresh" until_ok 200 grep -q "account-dialog LEARN: fresh" "$FLEET_STATE/log/fleet.log" || tail -5 "$FLEET_STATE/log/fleet.log"
-t "H: a new session in window deskB" bash -c '[ "$1" != "$2" ] && [ "$3" = deskB ]' _ "$s0" "$(sid LEARN)" "$(tm display-message -p -t "$(pane LEARN)" '#{window_name}')"
+login a; out=$("$FLEET" desks up --no-proof --dir "$W" --only inbox 2>&1)
+t "H: INBOX is up" test -n "$(pane INBOX)" || echo "$out"
+s0=$(sid INBOX); login b; dialog INBOX exit login copy
+t "H: Exit is picked" until_ok 120 grep -qx exit "$ACCT_STUB/INBOX.picks"
+rm -f "$ACCT_STUB/INBOX.dialog"
+t "H: the desk starts fresh" until_ok 200 grep -q "account-dialog INBOX: fresh" "$FLEET_STATE/log/fleet.log" || tail -5 "$FLEET_STATE/log/fleet.log"
+t "H: a new session in window deskB" bash -c '[ "$1" != "$2" ] && [ "$3" = deskB ]' _ "$s0" "$(sid INBOX)" "$(tm display-message -p -t "$(pane INBOX)" '#{window_name}')"
 
 # --- (K)
 rm -f "$ACCT_STUB"/*.dialog; login a
-"$FLEET" desks up --no-proof --dir "$W" --only route,decide,auth,watch > "$T/desks.txt" 2>&1
+"$FLEET" desks up --no-proof --dir "$W" --only route,decide,auth,outbox > "$T/desks.txt" 2>&1
 for n in acda-k1 acda-k2 acda-k3 acda-k4; do lane $n >/dev/null; done
-KS="AUTH ROUTE DECIDE WATCH acda-k1 acda-k2 acda-k3 acda-k4"
+KS="AUTH ROUTE DECIDE OUTBOX acda-k1 acda-k2 acda-k3 acda-k4"
 sids() { local n; for n in $KS; do printf '%s=%s=%s ' "$n" "$(sid "$n")" "$(pane "$n")"; done; }
 t "K: the desks and workers are up, with the watcher" bash -c '! printf "%s" "$1" | grep -q "==" && [ "$2" = 0 ]' _ "$(sids)" "$(running; echo $?)" || { cat "$T/desks.txt"; sids; }
 before=$(sids); asks0=$(cat "$FLEET_STATE"/inbox/*.jsonl | grep -c "account dialog"); : > "$ACCT_STUB/all.order"
@@ -253,7 +253,7 @@ back() { [ "$(wpid)" != "$p1" ] && kill -0 "$(wpid)" && running; }
 t "J: a killed watcher is started again by its window" until_ok 80 back
 setting off
 t "J: the watcher ends when the setting goes off" until_ok 80 not running
-t "never Copy, in any lane the kit answered" not grep -lx COPIED "$ACCT_STUB"/acda-run.picks "$ACCT_STUB"/acda-goal.picks "$ACCT_STUB"/LEARN.picks "$ACCT_STUB"/acda-off.picks
+t "never Copy, in any lane the kit answered" not grep -lx COPIED "$ACCT_STUB"/acda-run.picks "$ACCT_STUB"/acda-goal.picks "$ACCT_STUB"/INBOX.picks "$ACCT_STUB"/acda-off.picks
 
 echo "fails=$FAILS"
 [ "$FAILS" = 0 ]

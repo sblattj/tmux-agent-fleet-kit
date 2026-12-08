@@ -10,6 +10,10 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/deskdefault.XXXXXX")
+case $(cat "$ROOT/VERSION") in
+  0.*) DESKS="ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX" ;;
+  *) DESKS="ROUTE DECIDE AUTH OUTBOX INBOX" ;;
+esac
 . "$(dirname "$0")/no_host_tick.sh"
 . "$(dirname "$0")/lane_pane.sh"
 no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home
@@ -83,7 +87,7 @@ out=$(fl launch --dry-run --no-desks --dir "$T" W0 prompt "$T/prompt.txt" 2>&1)
 t "launch --dry-run --no-desks prints no desks step" hasnot "$out" "desks up"
 out=$(fl launch --no-proof --dir "$T" W1 prompt "$T/prompt.txt" 2>&1); rc=$?
 t "launch into a fleet with no desks exits 0 and launches the lane" bash -c 'test "$1" = 0 && printf "%s" "$2" | grep -q "^OK W1 "' _ "$rc" "$out"
-t "launch brought all six desks up first (live panes)" bash -c 'for d in ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN; do p=$(jq -r --arg d $d ".[\$d].pane // empty" "$1/roster.json"); tmux -L "$2" list-panes -a -F "#{pane_id} #{pane_dead}" | grep -qx "$p 0" || exit 1; done' _ "$L" "$LS"
+t "launch brought every desk up first (live panes)" bash -c 'for d in $3; do p=$(jq -r --arg d $d ".[\$d].pane // empty" "$1/roster.json"); tmux -L "$2" list-panes -a -F "#{pane_id} #{pane_dead}" | grep -qx "$p 0" || exit 1; done' _ "$L" "$LS" "$DESKS"
 t "launch: desks at windows 0 deskA, 1 deskB and 2 deskC, the lane at 3 (got: $(wins "$LS" lsess))" test "$(wins "$LS" lsess)" = "0:deskA 1:deskB 2:deskC 3:W1 "
 t "launch says why it brought the desks up" has "$out" "no live ROUTE or DECIDE: bringing the desks up first"
 r1=$(rget "$L" ROUTE pane); d1=$(rget "$L" DECIDE pane)
@@ -109,7 +113,9 @@ t "launch FAILs with the no-desks hint when desks up fails" bash -c 'test "$1" !
 t "issue #180: the no-desks FAIL carries the reason desks up gave" bash -c 'printf "%s" "$1" | grep "^FAIL no desks: " | grep -q "(FAIL claude binary not found: .*no-such-claude"' _ "$out"
 t "the failed guard launched no lane" bash -c '! jq -e ".W1" "$1/roster.json"' _ "$F"
 
-# =========================================================== 3. fleet tick flags desks down
+# =========================================================== 3. fleet tick flags desks down (the 0.x desks)
+. "$HERE/kit_0x.sh"  # the old desks: a 0.x kit, also when this tree is 1.x
+FLEET1=$FLEET; FLEET=$(kit_0x "$FLEET" "$T")
 K=$T/kstate; KS=$(sock tick-$$); mkdir -p "$K"
 fk() { env FLEET_STATE=$K FLEET_TMUX_SOCKET=$KS FLEET_TMUX_SESSION=ksess "$FLEET" "$@"; }
 tk0=$(env -u FLEET_ROLES_FILE FLEET_STATE=$K FLEET_TMUX_SOCKET=$KS FLEET_TMUX_SESSION=ksess "$FLEET" tick 2>/dev/null)
@@ -126,6 +132,7 @@ tj=$(fk tick --json 2>/dev/null)
 t "tick --json stays pure JSON (no warning line)" bash -c 'printf "%s" "$1" | jq -e . && ! printf "%s" "$1" | grep -q "desks down"' _ "$tj"
 
 # =========================================================== 4. desks up --handoff DIR
+FLEET=$FLEET1
 H=$T/handoffs; mkdir -p "$H"
 printf 'Was: ORCHESTRATOR\nopen: route PROJ-1 to lane-a\n' > "$H/ORCHESTRATOR.md"
 printf 'Was: DECIDE\nopen: Q12 waiting\n' > "$H/DECIDE.md"
@@ -145,7 +152,7 @@ out=$(fp desks up --no-proof --dir "$T" --handoff "$H" 2>&1); rc=$?
 t "desks up --handoff exits 0" test "$rc" = 0
 t "ROUTE starts on its predecessor ORCHESTRATOR's handoff" bash -c 'grep -q "predecessor.s handoff is .*/handoffs/ORCHESTRATOR.md: read it first" "$1/launch/ROUTE.txt"' _ "$P"
 t "DECIDE starts on DECIDE.md (own name wins)" bash -c 'grep -q "handoffs/DECIDE.md: read it first" "$1/launch/DECIDE.txt"' _ "$P"
-t "WATCH and LEARN have no handoff in DIR: plain brief" bash -c '! grep -q "predecessor" "$1/launch/WATCH.txt" && ! grep -q "predecessor" "$1/launch/LEARN.txt"' _ "$P"
+t "AUTH and OUTBOX have no handoff in DIR: plain brief" bash -c '! grep -q "predecessor" "$1/launch/AUTH.txt" && ! grep -q "predecessor" "$1/launch/OUTBOX.txt"' _ "$P"
 t "a desk brief with a handoff still never starts with /goal" bash -c '! head -c 5 "$1/launch/ROUTE.txt" | grep -q "^/goal"' _ "$P"
 cp "$P/launch/ROUTE.txt" "$T/route1.txt"
 out=$(fp desks up --no-proof --dir "$T" --handoff "$H" 2>&1); rc=$?

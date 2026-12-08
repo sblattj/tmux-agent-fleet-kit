@@ -142,6 +142,8 @@ class TestAuto(unittest.TestCase):
         self.assertFalse(self.status()["learn"]["on"])
 
     def test_desks_status_shows_auto_and_a_lane_may_read_it(self):
+        with open(os.path.join(self.state, "roster.json"), "w") as f:  # 1.x lists an old desk while it has a row
+            json.dump({d: {"name": d, "role": d.lower()} for d in ("WATCH", "LEARN", "BROWSE", "LISTEN")}, f)
         self.fleet("auto", "off", "watch", "--for", "2h")
         p = self.fleet("desks", "status", env={"FLEET_ROLE": "worker", "FLEET_NAME": "lane-a"})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)

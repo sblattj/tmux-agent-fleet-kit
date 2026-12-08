@@ -18,6 +18,8 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=${DESKS_RESTART_TEST_FLEET:-$HERE/../bin/fleet}
 TREE=$(cd "$(dirname "$FLEET")/.." && pwd -P)
 T=$(mktemp -d "${TMPDIR:-/tmp}/drsp.XXXXXX")
+. "$HERE/kit_0x.sh"  # the old desks: a 0.x kit, also when this tree is 1.x
+FLEET1=$FLEET; FLEET=$(kit_0x "$FLEET" "$T")
 export FLEET_TMUX_SOCKET=drsp-$$
 export FLEET_TMUX_SESSION=drsp
 export FLEET_STATE=$T/state
@@ -180,26 +182,27 @@ t "the log has the desks up WARN" grep -q "WARN desks up exit 1, but WATCH is ba
 t "ROUTE's outcome line is done, with the WARN" bash -c 'grep "desk restart of WATCH done" "$1" | grep -q "WARN desks up exit 1"' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
 eq "ROUTE never heard WATCH is down" 0 "$(grep -c "WATCH is down" "$FLEET_STATE/inbox/ROUTE.jsonl" 2>/dev/null || true)"
 
-# ---- (D) the layout lock itself
+# ---- (D) the layout lock itself, on this kit
+FLEET=$FLEET1
 echo "== (D) the desks layout lock"
 L=$FLEET_STATE/locks/desks-layout
 mkdir -p "$FLEET_STATE/locks"
 sleep 30 & holder=$!
 ln -s "$holder" "$L"
-out=$(FLEET_DESKS_LOCK_WAIT=2 "$FLEET" desks up --no-proof --dir "$W" --only watch,learn 2>&1); rc=$?
+out=$(FLEET_DESKS_LOCK_WAIT=2 "$FLEET" desks up --no-proof --dir "$W" --only auth 2>&1); rc=$?
 t "a desks up gives up on a live holder after FLEET_DESKS_LOCK_WAIT" test $rc -eq 1
 t "it names the holder pid and the lock" has "$out" "(pid $holder) still holds the desks layout lock"
 eq "the holder's lock is untouched" "$holder" "$(readlink "$L")"
-out=$(FLEET_DESKS_LOCK_HOLDER=$holder "$FLEET" desks up --no-proof --dir "$W" --only watch,learn 2>&1); rc=$?
+out=$(FLEET_DESKS_LOCK_HOLDER=$holder "$FLEET" desks up --no-proof --dir "$W" --only auth 2>&1); rc=$?
 t "the holder's own desks up (FLEET_DESKS_LOCK_HOLDER) runs" test $rc -eq 0 || printf '    %s\n' "$out"
 eq "and leaves the holder's lock in place" "$holder" "$(readlink "$L")"
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
-out=$("$FLEET" desks up --no-proof --dir "$W" --only watch,learn 2>&1); rc=$?
+out=$("$FLEET" desks up --no-proof --dir "$W" --only auth 2>&1); rc=$?
 t "a dead holder's lock is taken over" test $rc -eq 0 || printf '    %s\n' "$out"
 t "and released at the end" test ! -L "$L"
 sleep 30 & holder=$!; ln -s "$holder" "$L"
 ( sleep 2; rm -f "$L" ) &
-out=$(FLEET_DESKS_LOCK_WAIT=20 "$FLEET" desks up --no-proof --dir "$W" --only watch,learn 2>&1); rc=$?
+out=$(FLEET_DESKS_LOCK_WAIT=20 "$FLEET" desks up --no-proof --dir "$W" --only auth 2>&1); rc=$?
 t "a desks up waits for a live holder to finish, then runs" test $rc -eq 0 || printf '    %s\n' "$out"
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
 out=$("$FLEET" desks up --dry-run --dir "$W" 2>&1); rc=$?

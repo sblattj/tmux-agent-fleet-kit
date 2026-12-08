@@ -10,7 +10,7 @@ export FLEET_COMPACT_WAIT=3  # the red run against main: bound its compact wait 
 
 out=$(desks_up); rc=$?
 t "setup: desks up exits 0" test $rc -eq 0 || show "$out"
-seed_transcripts AUTH WATCH BROWSE
+seed_transcripts AUTH OUTBOX
 
 # ---- busy: half-typed text in AUTH's input box, so /compact can't be typed
 APANE=$(rget AUTH pane)
@@ -25,19 +25,19 @@ t "AUTH pane is gone" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | gr
 eq "AUTH recorded off" true "$(jq 'has("AUTH")' "$FLEET_STATE/desks-off.json")"
 t "the final line is OK AUTH off" bash -c 'printf "%s\n" "$1" | tail -1 | grep -q "^OK AUTH off"' _ "$out" || show "$out"
 
-# ---- idle, but the compact never confirms within the bounded wait
-WPANE=$(rget WATCH pane)
-out=$("$FLEET" desks off WATCH 2>&1); rc=$?
-t "desks off WATCH with an unconfirmed compact exits 0" test $rc -eq 0 || show "$out"
-t "it says WATCH was parked without the compact" has "$out" "parking it without the compact" || show "$out"
-eq "WATCH parked" parked "$(st WATCH)"
-t "WATCH pane is gone" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$WPANE"
-
 # ---- control: a refusal that is not about the compact is not retried
-out=$(FLEET_CLAUDE_BIN=$T/no/such/claude "$FLEET" desks off BROWSE 2>&1); rc=$?
-t "control: desks off BROWSE with no CLI binary fails" test $rc -ne 0 || show "$out"
+out=$(FLEET_CLAUDE_BIN=$T/no/such/claude "$FLEET" desks off OUTBOX 2>&1); rc=$?
+t "control: desks off OUTBOX with no CLI binary fails" test $rc -ne 0 || show "$out"
 t "control: no no-compact retry for it" hasnot "$out" "parking it without the compact" || show "$out"
-t "control: BROWSE still has a live pane" alive "$(rget BROWSE pane)"
-eq "control: BROWSE not recorded off" false "$(jq 'has("BROWSE")' "$FLEET_STATE/desks-off.json")"
+t "control: OUTBOX still has a live pane" alive "$(rget OUTBOX pane)"
+eq "control: OUTBOX not recorded off" false "$(jq 'has("OUTBOX")' "$FLEET_STATE/desks-off.json")"
+
+# ---- idle, but the compact never confirms within the bounded wait
+WPANE=$(rget OUTBOX pane)
+out=$("$FLEET" desks off OUTBOX 2>&1); rc=$?
+t "desks off OUTBOX with an unconfirmed compact exits 0" test $rc -eq 0 || show "$out"
+t "it says OUTBOX was parked without the compact" has "$out" "parking it without the compact" || show "$out"
+eq "OUTBOX parked" parked "$(st OUTBOX)"
+t "OUTBOX pane is gone" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$WPANE"
 
 finish

@@ -78,18 +78,18 @@ runs_for() { printf '%s\n' "$1" | grep '^would run' | grep -cw -- "$2"; }
 
 out=$("$FLEET" desks up --no-proof --dir "$W" 2>&1); rc=$?
 t "setup: desks up (stub claude) exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
-for n in ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX; do
+for n in ROUTE DECIDE AUTH OUTBOX; do
   printf '{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' \
     > "$FLEET_CLAUDE_HOME/projects/slug/$(rget "$n" session_id).jsonl"
 done
-WSID=$(rget WATCH session_id); LSID=$(rget LISTEN session_id)
-eq "control: WATCH live before off" live "$(st WATCH)"
+WSID=$(rget OUTBOX session_id); LSID=$(rget AUTH session_id)
+eq "control: OUTBOX live before off" live "$(st OUTBOX)"
 eq "control: no desks-down warning with every desk live" "" "$(tickw)"
 
 # ---- guards
-out=$(FLEET_ROLE=watch "$FLEET" desks off LEARN 2>&1); rc=$?
+out=$(FLEET_ROLE=outbox "$FLEET" desks off AUTH 2>&1); rc=$?
 t "a desk other than ROUTE may not turn a desk off" bash -c '[ "$1" != 0 ]' _ "$rc"
-eq "refused off left LEARN live" live "$(st LEARN)"
+eq "refused off left AUTH live" live "$(st AUTH)"
 out=$("$FLEET" desks off ROUTE --no-compact 2>&1); rc=$?
 t "ROUTE off without --yes is refused" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q -- "--yes"' _ "$rc" "$out"
 t "ROUTE still live after the refusal" alive "$(rget ROUTE pane)"
@@ -97,57 +97,57 @@ out=$("$FLEET" desks off NOPE 2>&1); rc=$?
 t "an unknown desk is refused" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "unknown desk"' _ "$rc" "$out"
 
 # ---- off
-WOLD=$(rget WATCH pane)
-out=$("$FLEET" desks off WATCH --why "quiet tonight" --no-compact 2>&1); rc=$?
-t "desks off WATCH exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
-t "desks off WATCH names how to bring it back" has "$out" "fleet desks on WATCH"
-eq "WATCH roster status parked" parked "$(st WATCH)"
-t "WATCH pane is gone" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$WOLD"
-eq "WATCH keeps its session id" "$WSID" "$(rget WATCH session_id)"
-eq "desks-off.json records WATCH with its why" "quiet tonight" "$(jq -r '.WATCH.why // ""' "$FLEET_STATE/desks-off.json" 2>/dev/null)"
+WOLD=$(rget OUTBOX pane)
+out=$("$FLEET" desks off OUTBOX --why "quiet tonight" --no-compact 2>&1); rc=$?
+t "desks off OUTBOX exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+t "desks off OUTBOX names how to bring it back" has "$out" "fleet desks on OUTBOX"
+eq "OUTBOX roster status parked" parked "$(st OUTBOX)"
+t "OUTBOX pane is gone" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$WOLD"
+eq "OUTBOX keeps its session id" "$WSID" "$(rget OUTBOX session_id)"
+eq "desks-off.json records OUTBOX with its why" "quiet tonight" "$(jq -r '.OUTBOX.why // ""' "$FLEET_STATE/desks-off.json" 2>/dev/null)"
 t "decisions log has a desks-off row" bash -c 'grep -q "\"kind\": \"desks-off\"" "$1"' _ "$FLEET_STATE/decisions-log.jsonl"
-out=$("$FLEET" desks off LISTEN --no-compact 2>&1); rc=$?
-t "desks off LISTEN (never idle-parked) exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
-out=$("$FLEET" desks off WATCH --no-compact 2>&1); rc=$?
+out=$("$FLEET" desks off AUTH --no-compact 2>&1); rc=$?
+t "desks off AUTH, a second desk, exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+out=$("$FLEET" desks off OUTBOX --no-compact 2>&1); rc=$?
 t "a second off is a no-op that exits 0" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "already off"' _ "$rc" "$out"
 
 # ---- while off
 eq "tick: no desks-down warning for the off desks" "" "$(tickw)"
 out=$(up_dry)
-t "desks up leaves WATCH down and says why" has "$out" "WATCH off (fleet desks off): fleet desks on WATCH brings it back"
-eq "desks up plans no launch for WATCH" 0 "$(runs_for "$out" WATCH)"
-eq "desks up plans no launch for LISTEN" 0 "$(runs_for "$out" LISTEN)"
-out=$(up_dry --resume --only WATCH)
-eq "desks up --resume --only WATCH plans no launch" 0 "$(runs_for "$out" WATCH)"
+t "desks up leaves OUTBOX down and says why" has "$out" "OUTBOX off (fleet desks off): fleet desks on OUTBOX brings it back"
+eq "desks up plans no launch for OUTBOX" 0 "$(runs_for "$out" OUTBOX)"
+eq "desks up plans no launch for AUTH" 0 "$(runs_for "$out" AUTH)"
+out=$(up_dry --resume --only OUTBOX)
+eq "desks up --resume --only OUTBOX plans no launch" 0 "$(runs_for "$out" OUTBOX)"
 out=$(plan)
-t "restore plan skips the off WATCH" bash -c 'printf "%s\n" "$1" | grep -q "^WATCH  skip  desk off (fleet desks off)"' _ "$out"
+t "restore plan skips the off OUTBOX" bash -c 'printf "%s\n" "$1" | grep -q "^OUTBOX  skip  desk off (fleet desks off)"' _ "$out"
 out=$("$FLEET" desks status 2>&1)
-t "desks status: WATCH off since" bash -c 'printf "%s\n" "$1" | grep -q "^WATCH  *off since"' _ "$out"
-out=$("$FLEET" desks restart WATCH --no-proof --dry-run 2>&1); rc=$?
-t "fleet desks restart WATCH is refused and names desks on" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "fleet desks on WATCH"' _ "$rc" "$out"
-out=$("$FLEET" reopen WATCH --no-proof 2>&1); rc=$?
-t "fleet reopen WATCH is refused and names desks on" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "fleet desks on WATCH"' _ "$rc" "$out"
-out=$(FLEET_BIN=$T/bin/fleetnp FLEET_NAME=ROUTE "$FLEET" send WATCH "new review request" 2>&1); rc=$?
-t "a message to the off WATCH exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
-t "the send result says WATCH is off and queued" has "$out" "WATCH is off (fleet desks off): queued"
-eq "the message did not reopen WATCH" parked "$(st WATCH)"
-eq "the message is in WATCH's inbox" 1 "$(grep -c 'new review request' "$FLEET_STATE/inbox/WATCH.jsonl" 2>/dev/null)"
+t "desks status: OUTBOX off since" bash -c 'printf "%s\n" "$1" | grep -q "^OUTBOX  *off since"' _ "$out"
+out=$("$FLEET" desks restart OUTBOX --no-proof --dry-run 2>&1); rc=$?
+t "fleet desks restart OUTBOX is refused and names desks on" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "fleet desks on OUTBOX"' _ "$rc" "$out"
+out=$("$FLEET" reopen OUTBOX --no-proof 2>&1); rc=$?
+t "fleet reopen OUTBOX is refused and names desks on" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "fleet desks on OUTBOX"' _ "$rc" "$out"
+out=$(FLEET_BIN=$T/bin/fleetnp FLEET_NAME=ROUTE "$FLEET" send OUTBOX "new review request" 2>&1); rc=$?
+t "a message to the off OUTBOX exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+t "the send result says OUTBOX is off and queued" has "$out" "OUTBOX is off (fleet desks off): queued"
+eq "the message did not reopen OUTBOX" parked "$(st OUTBOX)"
+eq "the message is in OUTBOX's inbox" 1 "$(grep -c 'new review request' "$FLEET_STATE/inbox/OUTBOX.jsonl" 2>/dev/null)"
 
 # ---- on
-rm -f "$T/argv/WATCH"
-out=$("$FLEET" desks on WATCH --no-proof 2>&1); rc=$?
-t "desks on WATCH exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
-for i in $(seq 1 50); do [ -s "$T/argv/WATCH" ] && break; sleep 0.2; done
-eq "WATCH live again" live "$(st WATCH)"
-t "WATCH has a live pane" alive "$(rget WATCH pane)"
-eq "WATCH is back in window deskB" deskB "$(winof "$(rget WATCH pane)")"
-t "WATCH resumed its own session id" grep -qx -- "$WSID" "$T/argv/WATCH"
+rm -f "$T/argv/OUTBOX"
+out=$("$FLEET" desks on OUTBOX --no-proof 2>&1); rc=$?
+t "desks on OUTBOX exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+for i in $(seq 1 50); do [ -s "$T/argv/OUTBOX" ] && break; sleep 0.2; done
+eq "OUTBOX live again" live "$(st OUTBOX)"
+t "OUTBOX has a live pane" alive "$(rget OUTBOX pane)"
+eq "OUTBOX is back in window deskC" deskC "$(winof "$(rget OUTBOX pane)")"
+t "OUTBOX resumed its own session id" grep -qx -- "$WSID" "$T/argv/OUTBOX"
 t "desks on says how many messages wait" has "$out" "1 queued"
-eq "desks-off.json no longer has WATCH" false "$(jq 'has("WATCH")' "$FLEET_STATE/desks-off.json")"
-out=$("$FLEET" desks on LISTEN --no-proof 2>&1); rc=$?
-t "desks on LISTEN exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
-eq "LISTEN live again" live "$(st LISTEN)"
-out=$("$FLEET" desks on LISTEN --no-proof 2>&1); rc=$?
+eq "desks-off.json no longer has OUTBOX" false "$(jq 'has("OUTBOX")' "$FLEET_STATE/desks-off.json")"
+out=$("$FLEET" desks on AUTH --no-proof 2>&1); rc=$?
+t "desks on AUTH exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+eq "AUTH live again" live "$(st AUTH)"
+out=$("$FLEET" desks on AUTH --no-proof 2>&1); rc=$?
 t "on for a desk that is not off is a no-op that exits 0" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "not off"' _ "$rc" "$out"
 eq "tick clean again" "" "$(tickw)"
 

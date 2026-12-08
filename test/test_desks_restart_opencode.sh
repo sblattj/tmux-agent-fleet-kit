@@ -25,7 +25,7 @@ cleanup() {
 }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
-tm -f /dev/null new-session -d -s keep -x 180 -y 50 "sleep 100000"  # keeps the server up while LEARN is the only desk
+tm -f /dev/null new-session -d -s keep -x 180 -y 50 "sleep 100000"  # keeps the server up while OUTBOX is the only desk
 tm set-option -g default-size 180x50
 
 FAILS=0
@@ -39,7 +39,7 @@ chmod +x "$T/bin/opencode"
 export FLEET_OPENCODE_BIN=$T/bin/opencode
 ( . "$KIT/install/common.sh"; fc_install_opencode_roles "$XDG_CONFIG_HOME/opencode/opencode.json" ) >/dev/null
 R=$FLEET_STATE/roster.json
-row() { jq -r --arg k "$1" '.LEARN[$k] // ""' "$R"; }
+row() { jq -r --arg k "$1" '.OUTBOX[$k] // ""' "$R"; }
 show() { # version screen server [more keys as JSON]: switch the desk, and wait until its pane shows that screen (cursor included)
   jq -n --arg v "$1" --arg s "$2" --arg r "$3" --argjson m "${4:-null}" '{version:$v, screen:$s, server:$r} + $m' > "$T/d.json"; mv "$T/d.json" "$FLEET_STATE/oc-desk.json"
   python3 - "$HERE/fixtures/opencode_screens.json" "$1" "$2" "$FLEET_TMUX_SOCKET" "$(row pane)" <<'PY'
@@ -59,15 +59,15 @@ PY
 }
 
 SID=ses_testdesk0001
-out=$("$FLEET" desks up --no-proof --dir "$W" --cli opencode --only learn 2>&1); rc=$?
-t "setup: LEARN is up on opencode" test $rc -eq 0 || printf '    %s\n' "$out"
-jq --arg s "$SID" '.LEARN.session_id = $s' "$R" > "$T/r.json" && mv "$T/r.json" "$R"
+out=$("$FLEET" desks up --no-proof --dir "$W" --cli opencode --only outbox 2>&1); rc=$?
+t "setup: OUTBOX is up on opencode" test $rc -eq 0 || printf '    %s\n' "$out"
+jq --arg s "$SID" '.OUTBOX.session_id = $s' "$R" > "$T/r.json" && mv "$T/r.json" "$R"
 
 for v in 1.18.18 1.19.0; do
   while IFS='|' read -r label screen server more why; do
     t "$v: setup: the pane shows $screen" show "$v" "$screen" "$server" "$more"
     p0=$(row pane); pid0=$(tm display-message -p -t "$p0" '#{pane_pid}')
-    out=$("$FLEET" desks restart LEARN --no-proof --poll 0.2 --timeout 2 --wait 2>&1); rc=$?
+    out=$("$FLEET" desks restart OUTBOX --no-proof --poll 0.2 --timeout 2 --wait 2>&1); rc=$?
     eq "$v: $label: refused" 1 "$rc"
     t "$v: $label: it says why ($why)" grep -qF "$why): nothing stopped" <<< "$out" || printf '    %s\n' "$out"
     eq "$v: $label: the same process still runs in the same pane" "$p0 $pid0" "$(row pane) $(tm display-message -p -t "$p0" '#{pane_pid}')"
@@ -92,7 +92,7 @@ CASES
   t "$v: setup: the pane shows idle over a slow server" show "$v" idle idle '{"slow":true}'
   p0=$(row pane); out=$(python3 - "$FLEET" <<'PY'
 import subprocess, sys
-p = subprocess.Popen([sys.argv[1], "desks", "restart", "LEARN", "--no-proof", "--poll", "0.2", "--timeout", "2", "--wait"],
+p = subprocess.Popen([sys.argv[1], "desks", "restart", "OUTBOX", "--no-proof", "--poll", "0.2", "--timeout", "2", "--wait"],
                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 try:
     print(p.communicate(timeout=60)[0].decode("utf-8", "replace"))
@@ -104,13 +104,13 @@ PY
 )
   t "$v: a slow server: refused in time" grep -qF "the OpenCode server did not answer in time): nothing stopped" <<< "$out" || printf '    %s\n' "$out"
   eq "$v: a slow server: the desk keeps its pane" "$p0" "$(row pane)"
-  rm -rf "${FLEET_STATE:?}/locks/desk-restart-LEARN"  # left over only when the runner had to be killed
+  rm -rf "${FLEET_STATE:?}/locks/desk-restart-OUTBOX"  # left over only when the runner had to be killed
   # idle, with two more directories loaded
   t "$v: setup: the pane shows idle" show "$v" idle idle '{"at":{"/old dir":"idle","/third":"idle"}}'
   p0=$(row pane)
-  out=$("$FLEET" desks restart LEARN --no-proof --poll 0.2 --timeout 30 --wait 2>&1); rc=$?
+  out=$("$FLEET" desks restart OUTBOX --no-proof --poll 0.2 --timeout 30 --wait 2>&1); rc=$?
   eq "$v: idle: the restart exits 0" 0 "$rc"; [ "$rc" = 0 ] || printf '    %s\n' "$out"
-  t "$v: idle: LEARN came back on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(row pane)" "$p0"
+  t "$v: idle: OUTBOX came back on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(row pane)" "$p0"
   eq "$v: idle: the roster keeps the session" "$SID" "$(row session_id)"
   t "$v: idle: the new opencode was started on that session" bash -c 'for i in $(seq 50); do grep -A1 -x -e "-s" "$1" 2>/dev/null | grep -qx "$2" && exit 0; sleep 0.2; done; exit 1' _ "$FLEET_STATE/oc-argv/$(row port)" "$SID"
 done

@@ -81,7 +81,7 @@ repark_auth() {
 # ---- the fleet: six live desks, each with a transcript so a resume has something to resume
 out=$("$FLEET" desks up --no-proof --dir "$W" 2>&1); rc=$?
 t "desks up (stub claude) exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
-for n in ROUTE DECIDE AUTH WATCH LEARN BROWSE; do
+for n in ROUTE DECIDE AUTH OUTBOX; do
   printf '{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' \
     > "$FLEET_CLAUDE_HOME/projects/slug/$(rget "$n" session_id).jsonl"
 done
@@ -113,16 +113,16 @@ auth = "off"
 watch = "15m"'
 eq "(1) idle_park off for auth: the parked AUTH still warns" "WARN desks down: deskA (AUTH missing); run fleet desks up" \
   "$(FLEET_ROLES_FILE=$T/off.toml tickw)"
-# BROWSE goes down; a desks list without BROWSE does not count it
-tm kill-pane -t "$(rget BROWSE pane)"
-eq "(1) no file: dead BROWSE warns" "WARN desks down: deskA (AUTH missing); deskC (BROWSE dead); run fleet desks up" \
+# OUTBOX goes down; a desks list without OUTBOX does not count it
+tm kill-pane -t "$(rget OUTBOX pane)"
+eq "(1) no file: dead OUTBOX warns" "WARN desks down: deskA (AUTH missing); deskC (OUTBOX dead); run fleet desks up" \
   "$(FLEET_ROLES_FILE=$NOFILE tickw)"
-wfile "$F" 'desks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN"]
+wfile "$F" 'desks = ["ROUTE", "DECIDE", "AUTH", "INBOX"]
 [idle_park]
 auth = "15m"'
-eq "(1) BROWSE not in roles.toml desks and AUTH idle-parked: no warning" "" "$(tickw)"
-wfile "$T/nb.toml" 'desks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN"]'
-eq "(1) desks list without idle_park: AUTH warns, BROWSE does not" "WARN desks down: deskA (AUTH missing); run fleet desks up" \
+eq "(1) OUTBOX not in roles.toml desks and AUTH idle-parked: no warning" "" "$(tickw)"
+wfile "$T/nb.toml" 'desks = ["ROUTE", "DECIDE", "AUTH", "INBOX"]'
+eq "(1) desks list without idle_park: AUTH warns, OUTBOX does not" "WARN desks down: deskA (AUTH missing); run fleet desks up" \
   "$(FLEET_ROLES_FILE=$T/nb.toml tickw)"
 
 # ---- (2) desks up leaves an idle-parked desk parked
@@ -141,17 +141,17 @@ out=$("$FLEET" desks up --no-proof --dir "$W" 2>&1); rc=$?
 t "(2) real desks up exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
 eq "(2) real desks up: AUTH still parked" parked "$(rget AUTH status)"
 eq "(2) real desks up: AUTH's roster pane untouched" "$AUTH_OLD" "$(rget AUTH pane)"
-t "(2) real desks up: BROWSE left down by the file" has "$out" "BROWSE not in roles.toml desks: left down"
+t "(2) real desks up: OUTBOX left down by the file" has "$out" "OUTBOX not in roles.toml desks: left down"
 
 # ---- (3) restore plan
 repark_auth; AUTH_OLD=$(rget AUTH pane)
 out=$(plan)
 t "(3) restore: AUTH skip, parked by design" bash -c 'printf "%s\n" "$1" | grep -qx "AUTH  skip  desk parked (roles.toml idle_park); a message reopens it"' _ "$out"
-t "(3) restore: BROWSE skip, not in roles.toml desks" bash -c 'printf "%s\n" "$1" | grep -qx "BROWSE  skip  not in roles.toml desks"' _ "$out"
+t "(3) restore: OUTBOX skip, not in roles.toml desks" bash -c 'printf "%s\n" "$1" | grep -qx "OUTBOX  skip  not in roles.toml desks"' _ "$out"
 t "(3) restore: no desks up run" hasnot "$out" "would run: fleet desks up"
 out=$(FLEET_ROLES_FILE=$NOFILE plan)
 t "(3) control, no file: AUTH desk pane dead" bash -c 'printf "%s\n" "$1" | grep -q "^AUTH  desk  desk pane dead"' _ "$out"
-t "(3) control, no file: BROWSE desk pane dead" bash -c 'printf "%s\n" "$1" | grep -q "^BROWSE  desk  desk pane dead"' _ "$out"
+t "(3) control, no file: OUTBOX desk pane dead" bash -c 'printf "%s\n" "$1" | grep -q "^OUTBOX  desk  desk pane dead"' _ "$out"
 out=$(FLEET_ROLES_FILE=$T/off.toml plan)
 t "(3) control, idle_park off: AUTH desk pane dead" bash -c 'printf "%s\n" "$1" | grep -q "^AUTH  desk  desk pane dead"' _ "$out"
 
@@ -208,6 +208,8 @@ eq "(4c) reopen --fresh: keeps the roster model" opus "$(awk 'p {print; exit} $0
 
 # ---- (5) dry-run layout steps with idle-parked AUTH and WATCH and nothing live: no deskA/deskB tidy. LISTEN is never
 # parked (issue #230): its parked row still comes back up, and a roles.toml listen idle_park is refused
+. "$HERE/kit_0x.sh"  # the old desks: a 0.x kit, also when this tree is 1.x
+FLEET=$(kit_0x "$FLEET" "$T")
 S5=$T/state5; mkdir -p "$S5"
 printf '{"AUTH":{"name":"AUTH","cli":"claude","role":"auth","status":"parked","pane":"%%990","dir":"%s"},"WATCH":{"name":"WATCH","cli":"claude","role":"watch","status":"parked","pane":"%%991","dir":"%s"},"LISTEN":{"name":"LISTEN","cli":"claude","role":"listen","status":"parked","pane":"%%992","dir":"%s"}}\n' "$W" "$W" "$W" > "$S5/roster.json"
 wfile "$T/p5.toml" '[idle_park]

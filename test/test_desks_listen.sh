@@ -11,6 +11,9 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=${DESKS_LISTEN_TEST_ROOT:-$(cd "$HERE/.." && pwd -P)}
 FLEET=$ROOT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/dltest.XXXXXX")
+. "$HERE/kit_0x.sh"  # the old desks: a 0.x kit, also when this tree is 1.x
+ROOT=$(kit_0x "$ROOT" "$T")
+FLEET=$ROOT/bin/fleet
 export FLEET_TMUX_SOCKET=dltest-$$
 export FLEET_TMUX_SESSION=dls
 export FLEET_STATE=$T/state

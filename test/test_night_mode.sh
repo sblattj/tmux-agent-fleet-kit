@@ -41,6 +41,12 @@ trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
 tm -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -n home -x 200 -y 50 -c "$T" || { echo "FAIL could not start private tmux"; exit 1; }
 
+# the old night desks on 0.x, OUTBOX on 1.x; ND one of them, HAND the desk turned off by hand
+case $(cat "$KIT/VERSION") in
+  0.*) NIGHT="WATCH LEARN LISTEN OUTBOX" ND=WATCH HAND=BROWSE UP="ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX" ;;
+  *) NIGHT=OUTBOX ND=OUTBOX HAND=INBOX UP="ROUTE DECIDE AUTH OUTBOX INBOX" ;;
+esac
+old() { [ "$ND" = WATCH ]; }
 FAILS=0
 t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi; }
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
@@ -74,7 +80,7 @@ t "setup: desks up (stub claude) exits 0" test $rc -eq 0 || printf '    %s\n' "$
 for n in loopA loopB plain; do
   out=$("$FLEET" launch --no-proof --dir "$W" "$n" prompt "work" 2>&1) || printf '    %s\n' "$out"
 done
-for n in ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX loopA loopB plain; do
+for n in $UP loopA loopB plain; do
   printf '{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"role":"user","content":"work"}}\n' \
     > "$FLEET_CLAUDE_HOME/projects/slug/$(rget "$n" session_id).jsonl"
 done
@@ -84,11 +90,11 @@ printf '{"loops": {"o/r#1": {"lane": "loopA", "state": "waiting-on-us"}, "o/r#2"
 mkdir -p "$FLEET_STATE/inbox"
 printf '{"id":"m1","at":"%s","from":"ROUTE","to":"loopB","text":"new review"}\n' \
   "$(python3 -c 'import time;print(time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()))')" > "$FLEET_STATE/inbox/loopB.jsonl"
-ASID=$(rget loopA session_id); WSID=$(rget WATCH session_id)
+ASID=$(rget loopA session_id); WSID=$(rget $ND session_id)
 M0=$(models)
-eq "control: WATCH auto on before night" true "$(autotext watch)"
-# BROWSE turned off by hand first: night must not bring it back
-out=$("$FLEET" desks off BROWSE --no-compact 2>&1) || printf '    %s\n' "$out"
+old && eq "control: WATCH auto on before night" true "$(autotext watch)"
+# $HAND turned off by hand first: night must not bring it back
+out=$("$FLEET" desks off $HAND --no-compact 2>&1) || printf '    %s\n' "$out"
 
 # ---- guards
 out=$(FLEET_ROLE=worker "$FLEET" night on 2>&1); rc=$?
@@ -99,7 +105,7 @@ for d in ROUTE DECIDE AUTH; do
   out=$("$FLEET" night on --desks "$d" --no-compact 2>&1); rc=$?
   t "night on --desks $d is refused" bash -c '[ "$1" != 0 ]' _ "$rc"
 done
-eq "the refusals changed nothing (WATCH live)" live "$(st WATCH)"
+eq "the refusals changed nothing ($ND live)" live "$(st $ND)"
 printf 'night_desks = ["WATCH", "DECIDE"]\n' > "$T/bad.toml"
 out=$(FLEET_ROLES_FILE=$T/bad.toml "$FLEET" roles check 2>&1); rc=$?
 t "roles check refuses DECIDE in night_desks" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q night_desks' _ "$rc" "$out"
@@ -108,12 +114,12 @@ out=$(FLEET_ROLES_FILE=$T/good.toml "$FLEET" roles check 2>&1); rc=$?
 t "roles check accepts night_desks and night_lane_idle" test $rc -eq 0 || printf '    %s\n' "$out"
 out=$("$FLEET" night on --dry-run --no-compact 2>&1); rc=$?
 t "night on --dry-run exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
-eq "dry run changed nothing (WATCH live)" live "$(st WATCH)"
+eq "dry run changed nothing ($ND live)" live "$(st $ND)"
 
 # ---- on (the clock 20 minutes ahead, so the pr-loop lanes have been quiet past the 15m default)
 out=$(FLEET_NOW=$(( $(date +%s) + 1200 )) "$FLEET" night on --no-compact 2>&1); rc=$?
 t "night on exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
-for d in WATCH LEARN LISTEN OUTBOX; do
+for d in $NIGHT; do
   eq "night: $d parked" parked "$(st "$d")"
   eq "night: $d is off by night" night "$(jq -r --arg d "$d" '.[$d].by // ""' "$FLEET_STATE/desks-off.json")"
 done
@@ -123,8 +129,8 @@ eq "night: loopA carries the nightParked stamp" true "$(rget loopA nightParked)"
 eq "night: the busy pr-loop lane loopB stays live" live "$(st loopB)"
 t "night on says why loopB stayed up" has "$out" "loopB"
 eq "night: a lane with no pr-loop stays live" live "$(st plain)"
-eq "night: WATCH auto off" false "$(autotext watch)"
-eq "night: LISTEN auto off" false "$(autotext listen)"
+old && eq "night: WATCH auto off" false "$(autotext watch)"
+old && eq "night: LISTEN auto off" false "$(autotext listen)"
 eq "night: every model unchanged" "$M0" "$(models)"
 out=$("$FLEET" night status --json 2>&1)
 eq "status --json: on" true "$(printf '%s' "$out" | jq -r .on)"
@@ -136,23 +142,23 @@ t "the send result says it is held for the night" has "$out" "held for the night
 eq "the message did not reopen loopA" parked "$(st loopA)"
 
 # ---- off
-rm -f "$T/argv/WATCH" "$T/argv/loopA"
+rm -f "$T/argv/$ND" "$T/argv/loopA"
 out=$("$FLEET" night off --no-proof 2>&1); rc=$?
 t "night off exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
 t "night off points loopA at the message held overnight" has "$out" "loopA reopened on its own session; 1 queued"
 t "loopA's inbox has the NIGHT-OFF pointer" grep -q NIGHT-OFF "$FLEET_STATE/inbox/loopA.jsonl"
-for i in $(seq 1 50); do [ -s "$T/argv/WATCH" ] && [ -s "$T/argv/loopA" ] && break; sleep 0.2; done
-for d in WATCH LEARN LISTEN OUTBOX loopA; do
+for i in $(seq 1 50); do [ -s "$T/argv/$ND" ] && [ -s "$T/argv/loopA" ] && break; sleep 0.2; done
+for d in $NIGHT loopA; do
   eq "morning: $d live" live "$(st "$d")"
   t "morning: $d has a live pane" alive "$(rget "$d" pane)"
 done
-t "morning: WATCH resumed its own session" grep -qx -- "$WSID" "$T/argv/WATCH"
+t "morning: $ND resumed its own session" grep -qx -- "$WSID" "$T/argv/$ND"
 t "morning: loopA resumed its own session" grep -qx -- "$ASID" "$T/argv/loopA"
 eq "morning: loopA stamp cleared" false "$(jq -r .loopA.nightParked "$R")"
-eq "morning: BROWSE (off by hand) stays off" parked "$(st BROWSE)"
-eq "morning: desks-off.json keeps only BROWSE" '["BROWSE"]' "$(jq -c 'keys' "$FLEET_STATE/desks-off.json")"
-eq "morning: WATCH auto back on" true "$(autotext watch)"
-eq "morning: LISTEN auto back on" true "$(autotext listen)"
+eq "morning: $HAND (off by hand) stays off" parked "$(st $HAND)"
+eq "morning: desks-off.json keeps only $HAND" "[\"$HAND\"]" "$(jq -c 'keys' "$FLEET_STATE/desks-off.json")"
+old && eq "morning: WATCH auto back on" true "$(autotext watch)"
+old && eq "morning: LISTEN auto back on" true "$(autotext listen)"
 eq "morning: night status off" false "$("$FLEET" night status --json | jq -r .on)"
 eq "morning: every model unchanged" "$M0" "$(models | jq -c '.')"
 t "decisions log has night rows" bash -c 'grep -q "\"kind\": \"night\"" "$1"' _ "$FLEET_STATE/decisions-log.jsonl"

@@ -8,30 +8,30 @@ GAP=2
 
 out=$(desks_up); rc=$?
 t "setup: desks up exits 0" test $rc -eq 0 || show "$out"
-seed_transcripts LEARN
-LSID=$(rget LEARN session_id)
+seed_transcripts OUTBOX
+LSID=$(rget OUTBOX session_id)
 
-out=$("$FLEET" desks off LEARN --no-compact 2>&1); rc=$?
-t "desks off LEARN exits 0" test $rc -eq 0 || show "$out"
-eq "LEARN parked" parked "$(st LEARN)"
+out=$("$FLEET" desks off OUTBOX --no-compact 2>&1); rc=$?
+t "desks off OUTBOX exits 0" test $rc -eq 0 || show "$out"
+eq "OUTBOX parked" parked "$(st OUTBOX)"
 
-rm -f "$T/argv/LEARN"
-out=$(desks_up --reopen LEARN --dry-run); rc=$?
-t "desks up --reopen LEARN --dry-run is refused" test $rc -ne 0 || show "$out"
-t "the dry-run refusal names fleet desks on LEARN" has "$out" "fleet desks on LEARN" || show "$out"
-t "the dry run plans no LEARN launch" bash -c '! printf "%s\n" "$1" | grep "^would run" | grep -qw LEARN' _ "$out"
-out=$(desks_up --reopen LEARN); rc=$?
-t "desks up --reopen LEARN is refused" test $rc -ne 0 || show "$out"
-t "the refusal names fleet desks on LEARN" has "$out" "fleet desks on LEARN" || show "$out"
-eq "LEARN still parked" parked "$(st LEARN)"
-t "no LEARN claude was started" test ! -e "$T/argv/LEARN"
-eq "LEARN still recorded off" true "$(jq 'has("LEARN")' "$FLEET_STATE/desks-off.json")"
+rm -f "$T/argv/OUTBOX"
+out=$(desks_up --reopen OUTBOX --dry-run); rc=$?
+t "desks up --reopen OUTBOX --dry-run is refused" test $rc -ne 0 || show "$out"
+t "the dry-run refusal names fleet desks on OUTBOX" has "$out" "fleet desks on OUTBOX" || show "$out"
+t "the dry run plans no OUTBOX launch" bash -c '! printf "%s\n" "$1" | grep "^would run" | grep -qw OUTBOX' _ "$out"
+out=$(desks_up --reopen OUTBOX); rc=$?
+t "desks up --reopen OUTBOX is refused" test $rc -ne 0 || show "$out"
+t "the refusal names fleet desks on OUTBOX" has "$out" "fleet desks on OUTBOX" || show "$out"
+eq "OUTBOX still parked" parked "$(st OUTBOX)"
+t "no OUTBOX claude was started" test ! -e "$T/argv/OUTBOX"
+eq "OUTBOX still recorded off" true "$(jq 'has("OUTBOX")' "$FLEET_STATE/desks-off.json")"
 
 # ---- control: desks on brings it back on its own session
-out=$("$FLEET" desks on LEARN --no-proof 2>&1); rc=$?
-t "control: desks on LEARN exits 0" test $rc -eq 0 || show "$out"
-for i in $(seq 1 50); do [ -s "$T/argv/LEARN" ] && break; sleep 0.2; done
-t "control: LEARN has a live pane" alive "$(rget LEARN pane)"
-t "control: LEARN resumed its own session id" grep -qx -- "$LSID" "$T/argv/LEARN"
+out=$("$FLEET" desks on OUTBOX --no-proof 2>&1); rc=$?
+t "control: desks on OUTBOX exits 0" test $rc -eq 0 || show "$out"
+for i in $(seq 1 50); do [ -s "$T/argv/OUTBOX" ] && break; sleep 0.2; done
+t "control: OUTBOX has a live pane" alive "$(rget OUTBOX pane)"
+t "control: OUTBOX resumed its own session id" grep -qx -- "$LSID" "$T/argv/OUTBOX"
 
 finish

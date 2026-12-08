@@ -382,6 +382,8 @@ eq "(4) control, under the cap: reopen exits 0" 0 "$rc"
 export FLEET_ROLES_FILE=$NOFILE
 
 # ============================================================ (5) wording
+. "$HERE/kit_0x.sh"  # the old desks: a 0.x kit, also when this tree is 1.x
+FLEET=$(kit_0x "$FLEET" "$T")
 S6=$T/state6; mkdir -p "$S6"; printf '{}\n' > "$S6/roster.json"
 printf '{"on": true}\n' > "$S6/cost-mode.json"
 out=$(FLEET_STATE=$S6 up_dry --only WATCH)

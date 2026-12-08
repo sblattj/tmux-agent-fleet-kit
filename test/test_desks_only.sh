@@ -6,6 +6,8 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=${DESKS_ONLY_TEST_FLEET:-$HERE/../bin/fleet}
 T=$(mktemp -d "${TMPDIR:-/tmp}/dotest.XXXXXX")
+. "$HERE/kit_0x.sh"  # the old desks: a 0.x kit, also when this tree is 1.x
+FLEET=$(kit_0x "$FLEET" "$T")
 export FLEET_TMUX_SOCKET=dotest-$$
 export FLEET_TMUX_SESSION=dos
 export FLEET_STATE=$T/state

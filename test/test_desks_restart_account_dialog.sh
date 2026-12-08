@@ -43,7 +43,7 @@ cleanup() {
 }
 trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
-# keep the private server up while LEARN is its only pane
+# keep the private server up while OUTBOX is its only pane
 tm new-session -d -s keep "sleep 100000"
 
 FAILS=0
@@ -85,47 +85,47 @@ export FLEET_CLAUDE_BIN=$T/bin/claude
 R=$FLEET_STATE/roster.json
 pane() { jq -r --arg n "$1" '.[$n].pane // ""' "$R" 2>/dev/null; }
 sid() { jq -r --arg n "$1" '.[$n].session_id // ""' "$R"; }
-LOG=$FLEET_STATE/log/desk-restart-LEARN.log
+LOG=$FLEET_STATE/log/desk-restart-OUTBOX.log
 IN=$FLEET_STATE/inbox/ROUTE.jsonl
-out=$("$FLEET" desks up --no-proof --dir "$W" --only learn 2>&1); rc=$?
-t "setup: LEARN is up" test $rc -eq 0 || printf '    %s\n' "$out"
-printf '{"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$(sid LEARN).jsonl"
-fresh() { # back to a live LEARN at an empty prompt, clean log and inbox
+out=$("$FLEET" desks up --no-proof --dir "$W" --only outbox 2>&1); rc=$?
+t "setup: OUTBOX is up" test $rc -eq 0 || printf '    %s\n' "$out"
+printf '{"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$(sid OUTBOX).jsonl"
+fresh() { # back to a live OUTBOX at an empty prompt, clean log and inbox
   rm -f "$T/dialog"
-  "$FLEET" stop LEARN >/dev/null 2>&1
-  "$FLEET" desks up --no-proof --dir "$W" --only learn --resume >/dev/null 2>&1
+  "$FLEET" stop OUTBOX >/dev/null 2>&1
+  "$FLEET" desks up --no-proof --dir "$W" --only outbox --resume >/dev/null 2>&1
   rm -f "$LOG" "$IN"
-  until_ok 40 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^> "' _ "$FLEET_TMUX_SOCKET" "$(pane LEARN)"
+  until_ok 40 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^> "' _ "$FLEET_TMUX_SOCKET" "$(pane OUTBOX)"
 }
 verdict_failed() { # label: the restart's verdict is FAILED at the account dialog
   t "$1: the restart exits 1" test "$rc" -eq 1 || printf '    %s\n' "$(tail -6 "$LOG")"
-  t "$1: ROUTE hears FAILED" grep -q "desk restart of LEARN FAILED" "$IN" || sed 's/^/    inbox: /' "$IN"
-  t "$1: the outcome names the account dialog and AUTH" bash -c 'grep "desk restart of LEARN FAILED" "$1" | grep "belongs to another account" | grep -q "fleet auth ask"' _ "$IN"
-  t "$1: ROUTE never hears done" bash -c '! grep -q "desk restart of LEARN done" "$1"' _ "$IN"
+  t "$1: ROUTE hears FAILED" grep -q "desk restart of OUTBOX FAILED" "$IN" || sed 's/^/    inbox: /' "$IN"
+  t "$1: the outcome names the account dialog and AUTH" bash -c 'grep "desk restart of OUTBOX FAILED" "$1" | grep "belongs to another account" | grep -q "fleet auth ask"' _ "$IN"
+  t "$1: ROUTE never hears done" bash -c '! grep -q "desk restart of OUTBOX done" "$1"' _ "$IN"
   t "$1: the log has no ROLE-CURRENT ok" bash -c '! grep -q "ROLE-CURRENT ok" "$1"' _ "$LOG"
-  t "$1: the log has no OK restarted" bash -c '! grep -q "OK restarted LEARN" "$1"' _ "$LOG"
-  t "$1: the new pane is left at the dialog for AUTH (still live)" bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "belongs to another account"' _ "$FLEET_TMUX_SOCKET" "$(pane LEARN)"
+  t "$1: the log has no OK restarted" bash -c '! grep -q "OK restarted OUTBOX" "$1"' _ "$LOG"
+  t "$1: the new pane is left at the dialog for AUTH (still live)" bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "belongs to another account"' _ "$FLEET_TMUX_SOCKET" "$(pane OUTBOX)"
 }
 
 echo "== (A) proof on, the resume sits at the account dialog"
 fresh; : > "$T/dialog"
-out=$("$FLEET" desks restart LEARN --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
-t "A: desks up itself exited 1 with the launcher's dialog FAIL" grep -q "^FAIL .*belongs to another account" "$FLEET_STATE/log/desk-restart-LEARN.up.out"
+out=$("$FLEET" desks restart OUTBOX --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
+t "A: desks up itself exited 1 with the launcher's dialog FAIL" grep -q "^FAIL .*belongs to another account" "$FLEET_STATE/log/desk-restart-OUTBOX.up.out"
 verdict_failed A
 
 echo "== (B) --no-proof: desks up exits 0 at the dialog"
 fresh; : > "$T/dialog"
-out=$("$FLEET" desks restart LEARN --no-proof --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
+out=$("$FLEET" desks restart OUTBOX --no-proof --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
 verdict_failed B
 
 echo "== (C) control: proof on, no dialog"
 fresh
-out=$("$FLEET" desks restart LEARN --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
+out=$("$FLEET" desks restart OUTBOX --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
 t "C: the restart exits 0" test $rc -eq 0 || printf '    %s\n' "$(tail -6 "$LOG")"
-t "C: ROUTE hears done with ROLE-CURRENT ok" grep -q "desk restart of LEARN done.*ROLE-CURRENT ok" "$IN"
+t "C: ROUTE hears done with ROLE-CURRENT ok" grep -q "desk restart of OUTBOX done.*ROLE-CURRENT ok" "$IN"
 t "C: no FAILED" bash -c '! grep -q FAILED "$1"' _ "$IN"
 
-echo "== (D) control (#228): desks up exits 1 after LEARN printed its own OK line"
+echo "== (D) control (#228): desks up exits 1 after OUTBOX printed its own OK line"
 fresh
 C=$T/tree
 mkdir -p "$C"
@@ -138,38 +138,38 @@ if [ "${1:-}" = up ]; then echo "can't find pane: %9999"; exit 1; fi
 exit $rc
 EOS
 chmod +x "$C/bin/fleet-desks"
-out=$("$C/bin/fleet" desks restart LEARN --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
+out=$("$C/bin/fleet" desks restart OUTBOX --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
 t "D: the restart exits 0" test $rc -eq 0 || printf '    %s\n' "$(tail -6 "$LOG")"
-t "D: ROUTE hears done with the desks up WARN" bash -c 'grep "desk restart of LEARN done" "$1" | grep -q "WARN desks up exit 1"' _ "$IN"
+t "D: ROUTE hears done with the desks up WARN" bash -c 'grep "desk restart of OUTBOX done" "$1" | grep -q "WARN desks up exit 1"' _ "$IN"
 
 echo "== (F) proof on, the resume never registers (no dialog, no OK line)"
 fresh; : > "$T/noreg"
-out=$("$FLEET" desks restart LEARN --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
+out=$("$FLEET" desks restart OUTBOX --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
 rm -f "$T/noreg"
 t "F: the restart exits 1" test "$rc" -eq 1 || printf '    %s\n' "$(tail -6 "$LOG")"
-t "F: ROUTE hears FAILED, a live pane whose launch proof failed" grep -q "desk restart of LEARN FAILED.*live but its launch proof failed" "$IN" || sed 's/^/    inbox: /' "$IN"
-t "F: ROUTE never hears done" bash -c '! grep -q "desk restart of LEARN done" "$1"' _ "$IN"
-t "F: the log has no ROLE-CURRENT ok and no OK restarted" bash -c '! grep -qE "ROLE-CURRENT ok|OK restarted LEARN" "$1"' _ "$LOG"
+t "F: ROUTE hears FAILED, a live pane whose launch proof failed" grep -q "desk restart of OUTBOX FAILED.*live but its launch proof failed" "$IN" || sed 's/^/    inbox: /' "$IN"
+t "F: ROUTE never hears done" bash -c '! grep -q "desk restart of OUTBOX done" "$1"' _ "$IN"
+t "F: the log has no ROLE-CURRENT ok and no OK restarted" bash -c '! grep -qE "ROLE-CURRENT ok|OK restarted OUTBOX" "$1"' _ "$LOG"
 
-echo "== (E) the relay agent, a side run of LEARN, runs again after the restart"
+echo "== (E) the relay agent, a side run of OUTBOX, runs again after the restart"
 fresh
 mkdir -p "$T/sec"; chmod 700 "$T/sec"
 ( umask 077; head -c 32 /dev/urandom | base64 > "$T/sec/key"; printf 'tok-made-up-%s\n' "$$" > "$T/sec/token" )
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 jq -n --arg k "$T/sec/key" --arg tk "$T/sec/token" --arg e "http://127.0.0.1:$port" \
   '{self:{name:"alpha",key_file:$k},relay:{kind:"http",endpoint:$e,token_file:$tk},peers:{}}' > "$FLEET_STATE/relay.json"
-out=$("$FLEET" relay start --wait 1 --bound 10m --parent LEARN 2>&1); rc=$?
-t "E: setup: the relay agent starts as a side run of LEARN" test $rc -eq 0 || printf '    %s\n' "$out"
+out=$("$FLEET" relay start --wait 1 --bound 10m --parent OUTBOX 2>&1); rc=$?
+t "E: setup: the relay agent starts as a side run of OUTBOX" test $rc -eq 0 || printf '    %s\n' "$out"
 relay_id() { jq -r '.id // ""' "$FLEET_STATE/relay/agent/side.json" 2>/dev/null; }
 t "E: setup: fleet relay ls says alive" until_ok 80 bash -c '"$1" relay ls | grep -q alive' _ "$FLEET"
 s0=$(relay_id)
-out=$("$FLEET" desks restart LEARN --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
+out=$("$FLEET" desks restart OUTBOX --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
 t "E: the restart exits 0" test $rc -eq 0 || printf '    %s\n' "$(tail -6 "$LOG")"
-t "E: the restart stopped the old relay side run" grep -q "stopped 1 side run of LEARN ($s0)" "$LOG"
+t "E: the restart stopped the old relay side run" grep -q "stopped 1 side run of OUTBOX ($s0)" "$LOG"
 t "E: the relay agent is alive again after the restart" until_ok 80 bash -c '"$1" relay ls | grep -q alive' _ "$FLEET" \
   || "$FLEET" relay ls | sed 's/^/    /'
 t "E: on a new side run" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(relay_id)" "$s0"
-t "E: ROUTE hears the relay agent was started again" bash -c 'grep "desk restart of LEARN done" "$1" | grep -q "relay agent"' _ "$IN"
+t "E: ROUTE hears the relay agent was started again" bash -c 'grep "desk restart of OUTBOX done" "$1" | grep -q "relay agent"' _ "$IN"
 "$FLEET" relay stop >/dev/null 2>&1
 
 echo "---"
