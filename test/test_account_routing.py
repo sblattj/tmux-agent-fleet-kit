@@ -1,5 +1,6 @@
 """Account routing through bin/fleet: scratch fleets, made-up accounts, the sealed relay protocol in memory."""
 # own-tmux: the binaries are fakes on PATH; each fleet has private state.
+import base64
 import json
 import os
 from pathlib import Path
@@ -500,8 +501,10 @@ class TestItems(RoutingBase):
         return [t for t in self.texts(self.a, "DECIDE") if t.startswith("ACCOUNT-ROUTE " + word)]
 
     def files_with(self, text, fleet):
+        """Files that hold the text, as it is or in base64 at any offset."""
+        forms = [text.encode()] + [base64.b64encode(b" " * n + text.encode())[4 if n else 0:-4] for n in range(3)]
         return sorted(str(p.relative_to(fleet.state)) for p in Path(fleet.state).rglob("*")
-                      if p.is_file() and text.encode() in p.read_bytes())
+                      if p.is_file() and any(form in p.read_bytes() for form in forms))
 
     def test_owned_items_arrive_once_at_the_owner_and_local_ones_stay(self):
         self.claim()
@@ -770,7 +773,8 @@ class TestItems(RoutingBase):
                                  env=dict(self.cli_env(self.a), CRASH_AT=str(at),
                                           FLEET_INBOX_CONFIG=str(Path(self.a.root, "inbox.toml")), **env))
             self.assertEqual(run.stdout, "")
-            kills += run.returncode != 0
+            self.assertIn(run.returncode, (0, 99), run.stderr)
+            kills += run.returncode == 99
             self.assertEqual(self.poll(self.a), [])
             self.relay_rounds(2)
             self.assertEqual([r["id"].split("~")[0] for r in self.poll(self.b)], ["m-k%d" % at], at)
@@ -778,6 +782,52 @@ class TestItems(RoutingBase):
                 break
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertGreater(kills, 4)
+
+    def test_kill_at_every_step_of_the_owners_poll(self):
+        self.claim()
+        Path(self.src, "crash").mkdir()
+        Path(self.src, "crash", "sitecustomize.py").write_text(CRASH)
+        kills = 0
+        for at in range(1, 80):
+            self.export(self.a, "mail", self.mail("k%d" % at, THEIRS))
+            self.poll(self.a)
+            self.relay_rounds(2)
+            run = subprocess.run([live.COMMAND[0], "inbox", "poll", "--json"], text=True, capture_output=True, timeout=60,
+                                 env=dict(self.cli_env(self.b), CRASH_AT=str(at), PYTHONPATH=str(Path(self.src, "crash")),
+                                          FLEET_INBOX_CONFIG=str(Path(self.b.root, "inbox.toml"))))
+            self.assertIn(run.returncode, (0, 99), run.stderr)
+            kills += run.returncode == 99
+            before = [json.loads(line)["id"].split("~")[0] for line in run.stdout.splitlines()]
+            after = [r["id"].split("~")[0] for r in self.poll(self.b)]
+            # Never lost. It can show again only if the poll was killed between printing it and recording that,
+            # as with a source this fleet reads itself.
+            self.assertEqual(set(before + after), {"m-k%d" % at}, at)
+            self.assertEqual(self.poll(self.b), [])
+            if run.returncode == 0:
+                break
+        self.assertEqual((run.returncode, before, after), (0, ["m-k%d" % at], []))
+        self.assertGreater(kills, 4)
+
+    def test_an_owner_with_no_inbox_settings_still_gets_its_items(self):
+        self.claim()
+        Path(self.b.root, "inbox.toml").unlink()
+        self.export(self.a, "mail", self.mail(1, THEIRS))
+        self.poll(self.a)
+        self.relay_rounds()
+        self.assertEqual([r["id"].split("~")[0] for r in self.poll(self.b)], ["m-1"])
+        self.assertEqual(self.poll(self.b), [])
+
+    def test_a_retry_time_from_a_wrong_clock_is_not_waited_for(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS))
+        self.poll(self.a)
+        Path(self.a.state, "account-routing", "owners.json").write_text('{"bravo": {}}')
+        self.edit_owner(next=time.time() + 600)
+        self.relay_rounds()
+        self.assertEqual(len(self.outgoing()), 1)  # a normal retry time is kept
+        self.edit_owner(next=time.time() + 36000)
+        self.relay_rounds()
+        self.assertEqual((self.outgoing(), len(self.poll(self.b))), ([], 1))
 
     def test_kill_at_every_step_of_the_relay(self):
         self.claim()

@@ -511,7 +511,7 @@ def send_waiting():
             owner.update(attempts=min(attempts + 1, 8), next=now + min(RETRY_MAX, RETRY_SECONDS * 2 ** attempts))
         for fleet, rows in ready.items():
             owner = _owner(owners, fleet)
-            if not on or not owner.get("next", 0) - RETRY_MAX <= now or now < owner.get("next", 0):
+            if not on or 0 < owner.get("next", 0) - now <= RETRY_MAX:  # further off than that: the clock was set back
                 continue
             rows.sort(key=lambda row: row[:3])
             for _, _, path, doc in rows[:max(0, IN_FLIGHT - flying.get(fleet, 0))]:
