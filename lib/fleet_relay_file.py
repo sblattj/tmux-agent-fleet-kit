@@ -476,7 +476,14 @@ def push(cfg, client, key, retries):
                         meta["last"] = time.time()
                         # The timer retries a manifest if the process stops before the send.
                         _write_json(path, meta)
-                        client.send(body)
+                        try:
+                            client.send(body)
+                        except Exception:
+                            # A lost reply can also mean the relay accepted it.
+                            # Retain the wire ID and retry the same logical transfer.
+                            meta["manifest_sent"] = False
+                            _write_json(path, meta)
+                            raise
                         pushed += 1
                     elif _sendable(meta) is not None:
                         # Verify that progress can be persisted before sending more chunks.

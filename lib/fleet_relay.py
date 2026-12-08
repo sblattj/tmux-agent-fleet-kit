@@ -62,6 +62,10 @@ class LocalStateError(OSError):
     """A local state operation failed. The incoming item may still be valid."""
 
 
+class ControlRecordError(LocalStateError):
+    """The control was handled, but its wire ID could not be recorded."""
+
+
 class DeliveryStorageError(Exception):
     """A single mailbox could not store a message."""
 
@@ -569,6 +573,7 @@ def _retry_items(fleet):
                     or not all(type(record.get(k)) in (int, float) and math.isfinite(record[k])
                                for k in ("first", "retry_at"))
                     or type(record.get("failures", 0)) is not int
+                    or type(record.get("accepted", False)) is not bool
                     or ("message" in record and (not isinstance(record["message"], dict)
                                                   or not _valid_msg(record["message"])))
                     or ("message" not in record and (not isinstance(record.get("wire"), dict)
@@ -608,6 +613,8 @@ def _defer(fleet, msg_id, items, *, inner=None, wire=None, error=None, receipt=F
         rec["message"] = inner
     else:
         rec["wire"] = wire
+        if isinstance(error, ControlRecordError):
+            rec["accepted"] = True
     if error is not None:
         storage_backoff(rec, now)
     _files()._write_json(path, rec)
@@ -669,7 +676,7 @@ def _flush_retries(cfg, key):
                     continue
                 if inner is None:
                     # Retry only authenticated control/file messages. The envelope is kept sealed on disk.
-                    settled = _retry_control(cfg, fleet, rec["wire"], key, expired)
+                    settled = _retry_control(cfg, fleet, rec, key, expired)
                     if not settled:
                         storage_backoff(rec, now)
                         _files()._write_json(path, rec)
@@ -805,22 +812,58 @@ def _refuse_control(cfg, fleet, wid, inner, detail, storage=False):
     return "refused", detail
 
 
-def _handle_control(cfg, fleet, wid, inner, key):
+def _control_seen_path(fleet):
+    return relay_dir("seen-control", "%s.jsonl" % fleet)
+
+
+def _was_delivered(fleet, wid):
+    seen = _seen(fleet).get(wid)
+    if seen and seen["status"] in ("delivered", "queued"):
+        return True
+    return any(row["id"] == wid for row in state_rows(
+        _control_seen_path(fleet), lambda row: isinstance(row.get("id"), str)
+        and fleet_seal.MESSAGE_ID.fullmatch(row["id"])))
+
+
+def _record_control_delivery(fleet, wid):
+    # Other ledgers identify logical transfers or receipts, rather than wire IDs.
     try:
-        if inner["kind"] == "ack":
-            import fleet_accounts
+        mesh._append_line(_control_seen_path(fleet), json.dumps({"id": wid}))
+    except OSError as exc:
+        raise ControlRecordError("could not record control delivery") from exc
+
+
+def _handle_control(cfg, fleet, wid, inner, key):
+    import fleet_accounts
+    try:
+        kind = inner["kind"]
+        if kind == fleet_accounts.KIND:
+            status, detail = fleet_accounts.accept(cfg, fleet, inner, key, wid)
+        elif kind == "ack":
             if fleet_accounts.acknowledge(cfg, fleet, inner, key):
-                return "acked", "account claim snapshot receipt"
-            return _on_ack(cfg, fleet, inner)
-        return _files().on_item(cfg, fleet, wid, inner)
+                status, detail = "acked", "account claim snapshot receipt"
+            else:
+                status, detail = _on_ack(cfg, fleet, inner)
+        else:
+            status, detail = _files().on_item(cfg, fleet, wid, inner)
+        if status in ("acked", "delivered", "dup", "failed", "partial", "progress", "resend", "stored"):
+            _record_control_delivery(fleet, wid)
+        return status, detail
     except OSError:
         raise
     except Exception as exc:
         raise LocalStateError("could not handle relay control (%s)" % type(exc).__name__) from exc
 
 
-def _retry_control(cfg, fleet, wire, key, expired):
+def _retry_control(cfg, fleet, rec, key, expired):
+    wire = rec["wire"]
     wid = wire["id"]
+    if rec.get("accepted"):
+        try:
+            _record_control_delivery(fleet, wid)
+        except ControlRecordError:
+            return False
+        return True
     try:
         # A previously authenticated envelope can be retried after an agent outage.
         inner = fleet_seal.open_item(key, cfg["self"]["name"], _roster(cfg), wire, now=wire["ts"])
@@ -829,6 +872,9 @@ def _retry_control(cfg, fleet, wire, key, expired):
         return True
     try:
         _handle_control(cfg, fleet, wid, inner, key)
+    except ControlRecordError:
+        rec["accepted"] = True
+        return False
     except LocalStateError:
         return False
     except OSError as exc:
@@ -859,11 +905,12 @@ def receive(cfg, wire, key=None):
     try:
         key = key or relay_key(cfg)
         inner = fleet_seal.open_item(key, me, roster, wire)
-    except fleet_seal.ExpiredEnvelope:
-        # A rewind can fetch an already delivered envelope past its lifetime.
-        # Advance the transport without delivering it or sending a new refusal.
-        return {"id": wid, "status": "dropped", "detail": "expired envelope"}
     except ValueError as e:  # nothing is written and no sequence is used up
+        if isinstance(e, fleet_seal.ExpiredEnvelope):
+            # A rewind can fetch envelopes that were accepted before they expired.
+            with _Lock("peer-%s" % fleet):
+                if _was_delivered(fleet, wid):
+                    return {"id": wid, "status": "dropped", "detail": "expired envelope already delivered"}
         detail = "refused by fleet %s: the message failed authentication (%s)" % (me, e)
         mesh.log("relay: refused envelope %s from %s: %s" % (wid, fleet, e))
         with _Lock("peer-%s" % fleet):
@@ -871,10 +918,7 @@ def receive(cfg, wire, key=None):
         return {"id": wid, "status": "refused", "detail": detail}
     kind = inner.get("kind")
     import fleet_accounts
-    if kind == fleet_accounts.KIND:
-        st, detail = fleet_accounts.accept(cfg, fleet, inner, key, wid)
-        return {"id": wid, "status": st, "detail": detail}
-    if kind in _files().KINDS or kind == "ack":
+    if kind in _files().KINDS or kind in ("ack", fleet_accounts.KIND):
         try:
             st, detail = _handle_control(cfg, fleet, wid, inner, key)
         except OSError as exc:

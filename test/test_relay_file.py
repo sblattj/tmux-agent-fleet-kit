@@ -32,8 +32,10 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 sys.path.insert(0, HERE)
 
+import fleet_accounts  # noqa: E402
 import fleet_relay as relay  # noqa: E402
-from fleet_relay_agent import Agent  # noqa: E402
+import fleet_seal  # noqa: E402
+from fleet_relay_agent import Agent, Unreachable  # noqa: E402
 import fleet_relay_file as rfile  # noqa: E402
 from relay_fake import BODY_LIMIT, FakeClient  # noqa: E402
 from test_relay import Fleet, RelayBase, mesh  # noqa: E402
@@ -106,6 +108,197 @@ class FileBase(RelayBase):
 
 class SimulatedStop(BaseException):
     pass
+
+
+class TestExpiredEnvelopes(FileBase):
+    def old_traffic(self):
+        now = int(time.time())
+        old = now - 30 * 3600
+        for fleet in (self.a, self.b):
+            path = Path(fleet.state, "relay.json")
+            config = json.loads(path.read_text())
+            config["self"]["account_claims"] = True
+            for peer in config["peers"].values():
+                peer["allow"].append("LIVE-INTAKE")
+            path.write_text(json.dumps(config))
+
+        data = Path(self.src, "ordinary.txt")
+        data.write_bytes(b"ordinary file")
+        transcript = Path(self.src, rfile.LIVE_TRANSCRIPT)
+        transcript.write_text(json.dumps({"version": 1, "call_id": "01234567-89ab-cdef-0123-456789abcdef",
+                                          "seq": 0, "event": "start",
+                                          "time": "2020-01-01T00:00:00Z"}) + "\n")
+        with patch.object(time, "time", return_value=old), patch.object(time, "time_ns", return_value=old * 10**9), \
+                patch.object(rfile, "inbox_enabled", return_value=True):
+            self.send(self.a, "alice", "cx@bravo", "old text")
+            file_xfer = self.send_file([str(data)])["xfer"]
+            live_xfer = self.send_file([str(transcript)], to="LIVE-INTAKE@bravo")["xfer"]
+            with self.at(self.a):
+                relay._append_item({"kind": fleet_accounts.KIND, "to": "bravo", "issued_ns": old * 10**9,
+                                    "id": "a" * 32, "claims": []})
+            self.pump(self.a)
+            # Both controls apply to an existing sender before it receives the final file receipt.
+            with self.at(self.b):
+                config = relay.load_config()
+                rfile._queue(config, "alpha", {"kind": "file-nack", "xfer": file_xfer,
+                                                "missing": [0], "got": 0})
+                rfile._queue(config, "alpha", {"kind": "file-progress", "xfer": file_xfer, "got": 1})
+            received = self.pump(self.b)["received"]
+            results = {result["id"]: result["status"] for result in received}
+            received = self.pump(self.a)["received"]
+            results.update((result["id"], result["status"]) for result in received)
+        fleets = {fleet.name: fleet for fleet in (self.a, self.b)}
+        by_kind = {}
+        for wire in self.relay.sent:
+            receiver, sender = fleets[wire["to"]], fleets[wire["from"]]
+            inner = fleet_seal.open_item(receiver.key, receiver.name, {sender.name: fleet_seal.b64_decode(sender.pub(), 32)}, wire, now=old)
+            kind = inner["kind"]
+            if inner.get("xfer") == live_xfer and kind in ("file-manifest", "file-chunk"):
+                kind = "live-" + kind
+            if wire["id"] in results:
+                by_kind.setdefault(kind, (receiver, wire, inner, results[wire["id"]]))
+        expected = {"msg": "delivered", "ack": "acked", "file-manifest": "partial", "file-chunk": "delivered",
+                    "file-ack": "acked", "file-nack": "resend", "file-progress": "progress",
+                    "live-file-manifest": "partial", "live-file-chunk": "partial",
+                    "live-intake-capability": "acked", fleet_accounts.KIND: "stored"}
+        self.assertEqual({kind: entry[3] for kind, entry in by_kind.items()}, expected)
+        self.assertEqual(self.dropped(file_xfer), {data.name: data.read_bytes()})
+        self.assertEqual(self.state(file_xfer)["state"], "delivered")
+        self.assertEqual(self.texts(self.b, "cx").count("old text"), 1)
+        return now, by_kind
+
+    def test_control_ledger_write_retry_does_not_repeat_a_file_request(self):
+        data = Path(self.src, "retry.txt")
+        data.write_bytes(b"one request")
+        xfer = self.send_file([str(data)])["xfer"]
+        self.pump(self.a)
+        # Leave only the request in flight, with no completed file or receipt.
+        self.relay.queues["bravo"].clear()
+        with self.at(self.b):
+            rfile._queue(relay.load_config(), "alpha",
+                         {"kind": "file-nack", "xfer": xfer, "missing": [0], "got": 0})
+        self.pump(self.b)
+        request, = (wire for wire in self.relay.sent if wire["from"] == "bravo")
+        now = time.time()
+        real_append = mesh._append_line
+
+        def blocked_ledger(path, entry):
+            if Path(path).parent.name == "seen-control":
+                raise PermissionError(errno.EACCES, "control ledger temporarily unwritable")
+            return real_append(path, entry)
+
+        with patch.object(mesh, "_append_line", side_effect=blocked_ledger):
+            received, = self.pump(self.a)["received"]
+            self.assertEqual(received["status"], "held")
+            with patch.object(time, "time", return_value=now + 60):
+                self.pump(self.a)
+            self.assertEqual(self.state(xfer)["rounds"], 1)
+        with patch.object(time, "time", return_value=now + 120):
+            self.pump(self.a)
+        self.assertEqual(self.state(xfer)["rounds"], 1)
+        with self.at(self.a), patch.object(time, "time", return_value=now + 30 * 3600), \
+                patch.object(mesh, "log") as log:
+            self.assertEqual(relay.receive(relay.load_config(), request)["status"], "dropped")
+            log.assert_not_called()
+
+    def test_first_delivery_of_expired_envelopes_is_refused_and_logged(self):
+        now, cases = self.old_traffic()
+        for number, (kind, (receiver, wire, inner, _)) in enumerate(cases.items(), start=1):
+            # Same valid payload and logical transfer, but an ID that never reached the receiver.
+            with self.subTest(kind=kind), self.at(receiver), patch.object(time, "time", return_value=now), \
+                    patch.object(mesh, "log") as log:
+                config = relay.load_config()
+                sender = self.a if receiver is self.b else self.b
+                new_id = "%032x" % number
+                header = {name: wire[name] for name in ("v", "from", "to", "ts")}
+                unseen = fleet_seal.seal_item(sender.key, fleet_seal.b64_decode(receiver.pub(), 32),
+                                              dict(header, id=new_id), inner)
+                self.assertEqual(relay.receive(config, unseen)["status"], "refused")
+                ack = [item for _, item in relay.read_items() if item.get("of") == new_id]
+                self.assertEqual(len(ack), 1)
+                self.assertEqual(ack[0]["status"], "refused")
+                self.assertIn("Timestamp outside acceptance window", ack[0]["detail"])
+                log.assert_called_once()
+                self.assertIn("Timestamp outside acceptance window", log.call_args.args[0])
+
+    def test_first_expired_text_reaches_sender_as_refusal(self):
+        now = int(time.time())
+        with patch.object(time, "time", return_value=now - 30 * 3600):
+            self.send(self.a, "alice", "cx@bravo", "receiver was offline")
+            self.pump(self.a)
+        with patch.object(time, "time", return_value=now):
+            self.pump(self.b)
+            self.pump(self.a)
+        self.assertEqual(self.texts(self.b, "cx"), [])
+        receipts = self.acks(self.a, "alice")
+        self.assertEqual(len(receipts), 1)
+        receipt = receipts[0]
+        self.assertIn(" refused ", receipt)
+        self.assertIn("Timestamp outside acceptance window", receipt)
+
+    def test_expired_replays_of_delivered_envelopes_are_quiet(self):
+        now, cases = self.old_traffic()
+        for kind, (receiver, wire, _, _) in cases.items():
+            with self.subTest(kind=kind), self.at(receiver), patch.object(time, "time", return_value=now), \
+                    patch.object(mesh, "log") as log:
+                config = relay.load_config()
+                items = list(relay.read_items())
+                notes = self.texts(receiver, "cx") + self.texts(receiver, "alice")
+                self.assertEqual(relay.receive(config, wire)["status"], "dropped")
+                log.assert_not_called()
+                self.assertEqual(list(relay.read_items()), items)
+                self.assertEqual(self.texts(receiver, "cx") + self.texts(receiver, "alice"), notes)
+
+
+class TestManifestTransportRecovery(FileBase):
+    def transfer(self):
+        payload = Path(self.src, "short.bin")
+        payload.write_bytes(b"manifest retry")
+        xfer = self.send_file([str(payload)])["xfer"]
+        return payload, xfer
+
+    def assert_delivered_once(self, payload, xfer):
+        self.assertEqual(self.state(xfer)["state"], "delivered")
+        self.assertEqual(self.dropped(xfer), {payload.name: payload.read_bytes()})
+        self.assertEqual(sum(xfer in note for note in self.texts(self.b, "cx")), 1)
+        self.assertEqual(sum(xfer in note for note in self.texts(self.a, "alice")), 1)
+
+    def test_manifest_transport_error_retries_without_waiting_for_file_timer(self):
+        for error, accepted in ((relay.RelayHTTPError(503), False), (Unreachable("offline"), False),
+                                (Unreachable("lost reply"), True)):
+            with self.subTest(error=type(error).__name__, accepted=accepted):
+                self.tearDown()
+                self.setUp()
+                payload, xfer = self.transfer()
+                now = time.time()
+
+                def broken_send(token, body):
+                    if accepted:
+                        send(token, body)
+                    raise error
+
+                send = self.relay.send
+                with patch.object(time, "time", return_value=now):
+                    with patch.object(self.relay, "send", side_effect=broken_send):
+                        with self.assertRaises(type(error)):
+                            self.pump(self.a)
+                    for _ in range(3):
+                        self.round_trip()
+                    self.assert_delivered_once(payload, xfer)
+
+    def test_stop_after_manifest_record_before_send_recovers_once(self):
+        payload, xfer = self.transfer()
+        now = time.time()
+        with patch.object(time, "time", return_value=now), \
+                patch.object(self.relay, "send", side_effect=SimulatedStop):
+            with self.assertRaises(SimulatedStop):
+                self.pump(self.a)
+        self.assertEqual(self.relay.sent, [])
+        self.round_trip()
+        with patch.object(time, "time", return_value=now + rfile.retry_s() + 1):
+            for _ in range(3):
+                self.round_trip()
+        self.assert_delivered_once(payload, xfer)
 
 
 class TestOrdinaryStorageRecovery(FileBase):
