@@ -33,11 +33,14 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
 1. Drafts for automatic delivery need an explicit app, destination and full body. Use
    `fleet outbox add ID --app APP --chat DESTINATION --text-file FILE` and repeat `--attachment FILE` for
    attachments. Attachments must be regular files. Use `--clear-attachments` to remove the attachment list.
-2. DECIDE runs `fleet outbox preview ID` for a verified or staged draft and renders the JSON. It shows the body,
-   app, destination, thread if available, attachment names and any mentions. Each mask covers one whitespace-free
-   value and gives its kind and length, such as `[masked password, 11 characters]`. `maskedCount` gives the number
-   of values replaced. Quoted sentences and passphrases with spaces remain visible. Each changed or expired preview gets
-   a new number. Reopening an unchanged current preview keeps its number and version.
+2. DECIDE runs `fleet outbox preview ID` for a verified or staged draft and displays a plain-text card showing the
+   body, app, destination, thread if available, attachment names and any mentions. Each mask covers one
+   whitespace-free credential value and gives its kind and length, such as `[masked password, 11 characters]`.
+   `maskedCount` gives the number of values replaced. Ordinary or ambiguous text stays visible, including links
+   apart from recognizable URL credentials, mentions, amounts, dates, times, letters-only passwords and
+   passphrases with spaces. Changed or expired previews get a new number. Reopening an unchanged current preview
+   keeps its number and version. `outbox/preview-sequence` stores the highest reserved number alongside the
+   approvals journal, so loss of the draft ledger cannot reuse a number.
 3. DECIDE records the exact local human command with
    `fleet outbox approve ID --version VERSION --words 'send NUMBER' --turn TURN_ID`. The turn reference points to a
    record in `$FLEET_STATE/outbox/decide-turns.jsonl` containing `id`, `at` (UTC ISO 8601), exact `text` and
@@ -48,7 +51,8 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
 5. Sending requires literal JSON `send.enabled: true` and `send.snapshot: true`, and an adapter command that
    receives `{approval_file}`. The receipt binds the current number and version to the body, app, destination,
    thread, attachment names and bytes, and adapter configuration. The preview can be approved for two hours, and
-   the approval can be dispatched for two hours from approval. A drop voids the approval permanently. Confirmed
+   the approval can be dispatched for two hours from approval, using the system clock. Invalid adapter timeout settings
+   are refused before the approval is spent. A drop voids the approval permanently. Confirmed
    delivery from the adapter or a later sync can still mark it sent.
 
 The private receipt contains `id`, `hash`, `bodyHash`, `words`, `by`, `decision_id`, `at`, `approval`,
@@ -56,7 +60,8 @@ The private receipt contains `id`, `hash`, `bodyHash`, `words`, `by`, `decision_
 `mentions`, and an `attachments` array with filenames, hashes and snapshot paths. The adapter must use this
 snapshot and finish processing it before returning. A confirmed send reports its message ID in its last stdout line
 as a string or integer under `messageId`, `message_id` or `mid`, or returns JSON with `ok: true` and `sent: true`.
-A plain numeric or structured message ID also works.
+A plain numeric or structured message ID also works. Error indicators such as `ERR-500` and `timeout_30s` leave
+delivery unclear.
 
 OUTBOX durably spends the approval and sets the state to `delivery-unclear` before releasing the ledger lock and
 starting the adapter. Failures, process termination and configured unconfirmed exits leave that state visible in
@@ -90,10 +95,12 @@ never message text; the adapter's error output is not logged either, because it 
 line}]}`; `format: whosaid` reads `whosaid drafts list --json` (`to` is the chat, `content_hash`/`staged_hash`, a
 `sent_message.mid`). Configure `adapter.show` with `whosaid drafts show ID --json` to read the latest verified or
 staged text, attachment paths, mentions, destination and opaque content hash. A missing thread must be set in
-whosaid before preview, and a draft with an ID already owned locally needs a new whosaid ID. The send receipt distinguishes
-that hash from the body SHA-256. The example whosaid configuration stays disabled. A whosaid send adapter needs
-to consume the receipt snapshot or enforce equality of its payload and routing under its own lock. Without an
-outbox config, fleet uses the local ledger and leaves sending off.
+whosaid before preview. When both apps have the same ID, sync still tracks whosaid's current state and flags.
+For automated preview, approval or send, use a whosaid ID that the local ledger does not already own. The live
+whosaid draft must be staged before dispatch. The send receipt distinguishes its opaque hash from the body SHA-256.
+The example whosaid configuration stays disabled. A whosaid send adapter needs to consume the receipt snapshot or
+enforce equality of its payload and routing under its own lock. Without an outbox config, fleet uses the local
+ledger and leaves sending off.
 
 ## Tests
 

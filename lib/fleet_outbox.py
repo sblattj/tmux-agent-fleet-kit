@@ -37,7 +37,7 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
   {approval_file} points to the approved snapshot receipt, valid for the duration of the send command.
   No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json has a whosaid example.
 State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md).
-Env: FLEET_STATE, FLEET_ROLE (can refuse, never grants), FLEET_NAME, FLEET_NOW (a fixed clock, tests),
+Env: FLEET_STATE, FLEET_ROLE (can refuse, never grants), FLEET_NAME,
 FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
 """
 import argparse
@@ -46,6 +46,7 @@ from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -54,6 +55,7 @@ import subprocess
 import sys
 import time
 import tempfile
+import unicodedata
 from pathlib import Path
 import uuid
 
@@ -63,6 +65,7 @@ ODIR = os.path.join(STATE, "outbox")
 LEDGER = os.path.join(ODIR, "ledger.json")
 LOG = os.path.join(ODIR, "log.jsonl")
 APPROVALS = os.path.join(ODIR, "approvals.jsonl")
+PREVIEW_SEQUENCE = Path(ODIR, "preview-sequence")
 DECIDE_TURNS = os.path.join(ODIR, "decide-turns.jsonl")
 AUTHORITY_TTL = 2 * 60 * 60
 UNCLEAR = "delivery-unclear"
@@ -80,8 +83,7 @@ class Fail(Exception):
 
 
 def now():
-    v = os.environ.get("FLEET_NOW")
-    return float(v) if v else time.time()
+    return time.time()
 
 
 def iso(t=None):
@@ -537,12 +539,24 @@ def require_sender(verb):
 
 # ---- adapter ------------------------------------------------------------------------------------------------
 
-def run_adapter(argv, mid=None, approval=None, approval_file=None, ok=(0,), with_rc=False, pass_fds=()):
+def adapter_timeout():
+    try:
+        value = float(os.environ.get("FLEET_OUTBOX_TIMEOUT", "120"))
+        # poll() accepts at most a signed 32-bit number of milliseconds.
+        if math.isfinite(value) and 0 < value < (2**31 - 1) / 1000:
+            return value
+    except ValueError:
+        pass
+    raise Fail("FLEET_OUTBOX_TIMEOUT must be a positive number of seconds below the adapter polling limit")
+
+
+def run_adapter(argv, mid=None, approval=None, approval_file=None, ok=(0,), with_rc=False, pass_fds=(), timeout=None):
+    timeout = adapter_timeout() if timeout is None else timeout
     argv = [a.replace("{id}", mid or "").replace("{approval_file}", approval_file or "")
             .replace("{approval}", approval or "") for a in argv]
     try:
         p = subprocess.run(argv, capture_output=True, encoding="utf-8", pass_fds=pass_fds,
-                           timeout=float(os.environ.get("FLEET_OUTBOX_TIMEOUT", "120")))
+                           timeout=timeout)
     except (OSError, UnicodeError, subprocess.TimeoutExpired) as e:
         raise Fail("adapter command %s: %s" % (argv[0], e))
     if p.returncode not in ok:
@@ -786,11 +800,10 @@ def cmd_sync(a):
                     m["sendRevision"] = uuid.uuid4().hex
         for r in msgs:
             m = d.get(r["id"])
-            if m and m["state"] in ("dropped", UNCLEAR, "sent") and r["state"] != "sent":
-                continue
-            if whosaid and m and m.get("source") != "adapter" and r["state"] != "sent":
-                if not m.get("whosaidCollision"):
-                    m.update(whosaidCollision=True, sendRevision=uuid.uuid4().hex)
+            if whosaid and m and m.get("source") != "adapter" and not m.get("whosaidCollision"):
+                m.update(whosaidCollision=True, sendRevision=uuid.uuid4().hex)
+            if m and r["state"] != "sent" and (
+                    m["state"] in (UNCLEAR, "sent") or (m["state"] == "dropped" and m.get("droppedReason"))):
                 continue
             if not m:
                 m = {"id": r["id"], "createdAt": r.get("updatedAt") or iso(), "state": r["state"], "source": "adapter"}
@@ -826,7 +839,9 @@ def cmd_sync(a):
                 continue
             oid = "compose:%s" % re.sub(r"[^A-Za-z0-9._@-]", "_", c["chat"])[:100]
             live.add(oid)
-            if oid not in d or d[oid].get("composeCleared"):
+            previous = d.get(oid)
+            if (not previous or previous.get("composeCleared")
+                    or (previous.get("orphan") and c.get("sha") and c["sha"] != previous.get("sha"))):
                 d[oid] = {"id": oid, "chat": c["chat"], "state": "staged", "orphan": True, "sha": c.get("sha"),
                           "line": (c.get("line") or "")[:80], "createdAt": iso(), "updatedAt": iso(),
                           "source": "compose"}
@@ -850,7 +865,7 @@ def cmd_sync(a):
 
 # Adapters are trusted local programs. Dispatch receives a private copy of
 # the approved input, so later mutations to the source cannot change it.
-def whosaid_payload(m, adapter):
+def whosaid_payload(m, adapter, verb):
     if not adapter["show"]:
         raise Fail("whosaid preview requires adapter.show to read the current draft")
     try:
@@ -861,6 +876,8 @@ def whosaid_payload(m, adapter):
         raise Fail("whosaid adapter.show returned the wrong draft")
     if row.get("state") not in ("verified", "staged"):
         raise Fail("whosaid draft must be verified or staged")
+    if verb == "send" and row["state"] != "staged":
+        raise Fail("send: stage the draft in whosaid before sending it")
     chat, thread = row.get("to"), row.get("thread_id")
     if not isinstance(thread, str) or not thread.strip():
         raise Fail("whosaid draft has no thread; set it to the intended chat in whosaid, then sync and preview again")
@@ -893,7 +910,7 @@ def read_attachment(path):
         return f.read()
 
 
-def send_payload(m, cfg):
+def send_payload(m, cfg, verb):
     adapter = cfg["adapter"]
     if adapter["format"] == "whosaid" and m.get("whosaidCollision"):
         raise Fail("this ID belongs to a local draft and also exists in whosaid; use a new ID in whosaid, then sync")
@@ -902,10 +919,12 @@ def send_payload(m, cfg):
     extra = {}
     try:
         if m.get("source") == "adapter" and adapter["format"] == "whosaid":
-            app, chat, thread, text, paths, extra = whosaid_payload(m, adapter)
+            app, chat, thread, text, paths, extra = whosaid_payload(m, adapter, verb)
             body = text.encode("utf-8")
         else:
             app, chat, thread = m.get("app"), m.get("chat"), m.get("threadId")
+            if adapter["format"] == "whosaid" and (not isinstance(thread, str) or not thread.strip()):
+                raise Fail("local draft has no whosaid thread; create it in whosaid, then sync and preview again")
             body = Path(body_path(m["id"])).read_bytes()
             text = body.decode("utf-8")
             paths = m.get("attachments", [])
@@ -927,74 +946,135 @@ def send_payload(m, cfg):
     return binding, text, files, hashlib.sha256(encoded).hexdigest()
 
 
-# Context identifies a credential, but the redaction span is always one
-# whitespace-free value. Quoted prose is left intact.
+# First protect ordinary content. Context alone cannot turn it into a
+# credential. Each candidate is a single run or the userinfo inside a URL.
 CREDENTIAL = re.compile(
-    r"(?i)\b(?:[a-z0-9]+_)*(?P<kind>password|passwd|pwd|passphrase|secret|token|api[ _-]?key)"
-    r"(?:_[a-z0-9]+)*\b(?:[ \t]*(?P<assign>[:=])\s*|[ \t]+(?:is[ \t]+)?)")
-CODE = re.compile(r"(?i)\b(?P<kind>passcode|code|pin|otp)\b")
-NUMBER = r"(?<![\w@+./-])[0-9]{4,8}(?!\w|[./-][0-9]|[ \t][0-9])"
-CODE_AFTER = re.compile(r"(?i)(?:[ \t]*[:=][ \t]*|,?[ \t]+(?:you(?:'ll| will) need[ \t]+|"
-                        r"for (?:today|this login)[ \t]+)?(?:(?:is|use)[ \t]+)?)(" + NUMBER + r")")
-CODE_BEFORE = re.compile(
-    r"(?i)(" + NUMBER + r")[ \t]+(?:(?:is|as|for)[ \t]+)?(?:(?:your|the|my|one-time|login|security|"
-    r"verification|access)[ \t]+)*$")
+    r"(?i)\b(?:[a-z0-9]+_)*(?P<kind>password|passwd|pwd|passphrase|secret|token|api[ _-]?key|passcode|code|pin|otp)"
+    r"(?:_[a-z0-9]+)*\b"
+    r"(?:[ \t]*[:=]\s*|[ \t]+(?:-[ \t]+|(?:for[ \t]+[a-z0-9_-]+[ \t]+)?is(?:[ \t]*:\s*|[ \t]+))?)")
+CODE_KIND = r"passcode|code|pin|otp"
+CODE_CUE = r"(?P<kind>" + CODE_KIND + r")"
+CODE_NAME = r"(?:[a-z][a-z'-]*[ \t]+){0,4}"
+NUMBER_FIRST = (
+    re.compile(r"(?i)[ \t]+is[ \t]+your[ \t]+" + CODE_NAME + CODE_CUE + r"\b"),
+    re.compile(r"(?i)[ \t]+for[ \t]+your[ \t]+" + CODE_NAME + CODE_CUE + r"\b"),
+)
+NON_SECRET_CODE = re.compile(
+    r"(?i)\b(?:zip|postal|area|country|dialing|product|promo|discount|source|dress|error|tax|building|"
+    r"status|diagnostic|color|colour)[ \t]+code\b|\bcode[ \t]+(?:review|freeze|coverage|of[ \t]+conduct)\b")
+ORDINARY_WORD = re.compile(r"[a-zA-Z'\[\](){}<>-]+")
+# Only examine shaped numbers here. Unadorned short numbers can be codes.
+ORDINARY_NUMBER = re.compile(
+    r"(?:[+-]?(?:\d{1,3}(?:,\d{3})+|\d+[.,]\d{1,3})(?:\.\d{2})?|"
+    r"\d{1,4}[-/.]\d{1,2}(?:[-/.]\d{1,4})?(?:T\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?)?|"
+    r"\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:[aApP][mM]|[Zz])?|\d{1,2}[aApP][mM]|[+-]\d+|\d+%|"
+    r"[+]?(?=(?:\D*\d){7})[\d().-]+)")
 AMOUNT_UNIT = re.compile(r"(?i)[ \t]+(?:dollars?|euros?|pounds?|cents?|usd|eur|gbp|cad|aud)\b")
-ORDINARY_NUMBER = re.compile(r"(?:[€£$]?[0-9]+[.,][0-9]{2,3}|[€£$][0-9]+|"
-                             r"[0-9]{1,4}[-/][0-9]{1,2}[-/][0-9]{1,4}|"
-                             r"(?:\+?[0-9]{1,3}[-.])?(?:[0-9]{2,4}[-.]){1,2}[0-9]{4}|\+?[0-9]{10,15})")
+AMOUNT_CONTEXT = re.compile(r"(?i)\bpay\b|\b(?:usd|eur|gbp|cad|aud)\b")
 TOKENS = re.compile(
-    r"(?<![\w-])(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|"
+    r"(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|"
     r"sk-(?:proj-)?[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
-    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?![\w-])")
+    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)")
 URL_AUTH = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://(?P<value>[^\s/@:]+:[^\s/@]+)@")
+TERMINAL = ".!?,;:"
+WRAPPERS = "'\x22\x60([{<"
+CODE_NUMBER = re.compile(r"[0-9]{4,8}")
+
+
+def printable_ascii(value):
+    return all("!" <= char <= "~" for char in value)
+
+
+def ordinary_code(text, start, end):
+    # Only nearby words can make this an ordinary use of "code".
+    return any(match.start() <= start and match.end() >= end for match in
+               NON_SECRET_CODE.finditer(text, max(0, start - 32), min(len(text), end + 28)))
+
+
+def named_code(text, start, end):
+    before = text[max(0, start - 12):start]
+    for index, pattern in enumerate(NUMBER_FIRST):
+        if index == 1 and not re.search(r"(?i)\buse[ \t]+$", before):
+            continue
+        match = pattern.match(text, end)
+        if match and not ordinary_code(text, match.start("kind"), match.end("kind")):
+            return match["kind"].lower()
+    return None
 
 
 def credential_spans(text):
-    for match in CREDENTIAL.finditer(text):
-        start = match.end()
-        if start == len(text):
+    cues = {match.end(): match for match in CREDENTIAL.finditer(text)}
+    payment_context = False
+    prior_end = 0
+    # Treat hidden separators as part of the run so visible fragments on
+    # either side of them cannot be mistaken for standalone credentials.
+    for match in re.finditer(r"[^ \t\r\n]+", text):
+        start, end = match.span()
+        token = match[0]
+        if "\n" in text[prior_end:start] or "\r" in text[prior_end:start]:
+            payment_context = False
+        prior_end = end
+        in_amount = (payment_context or bool(AMOUNT_CONTEXT.search(token))
+                     or any(unicodedata.category(char) == "Sc" for char in token))
+        payment_context = in_amount and token[-1] not in ".!?;"
+        if not printable_ascii(token) or in_amount or token.lstrip(WRAPPERS).startswith("@"):
             continue
-        quote = text[start] if text[start] in ("'", '"', "`") else ""
-        value = re.match(r"\S+", text[start + bool(quote):])
-        if not value:
+        if "://" in token:
+            credentials = URL_AUTH.search(token)
+            if credentials and len(credentials["value"]) <= 64:
+                yield start + credentials.start("value"), start + credentials.end("value"), "URL credentials"
             continue
-        start += bool(quote)
-        token = value[0]
-        if quote:
-            end = token.rfind(quote)
-            if end <= 0:
-                continue
-            token = token[:end]
-        core = token.rstrip("?!.,;:)]}")
-        if not match["assign"] and not any(c.isdigit() or not c.isalpha() for c in core):
-            continue
-        end = start + len(token)
-        if (not match["assign"] and ORDINARY_NUMBER.fullmatch(core)
-                or core.isdecimal() and AMOUNT_UNIT.match(text, end)):
-            continue
-        kind = match["kind"].lower()
-        if kind == "passphrase" and not quote and re.match(r"[ \t]+\S", text[end:]):
-            continue
-        kind = {"pwd": "password", "passwd": "password", "apikey": "api key"}.get(kind, kind.replace("_", " ").replace("-", " "))
-        yield start, end, kind
 
-    for match in CODE.finditer(text):
-        kind = match["kind"].lower()
-        after = CODE_AFTER.match(text, match.end())
-        before = CODE_BEFORE.search(text, max(0, match.start() - 100), match.start())
-        for value in (after, before):
-            if value and not AMOUNT_UNIT.match(text, value.end(1)):
-                yield *value.span(1), kind
-    for match in TOKENS.finditer(text):
-        yield *match.span(), "token"
-    for match in URL_AUTH.finditer(text):
-        yield *match.span("value"), "URL credentials"
+        # A cue can end inside the run only at an explicit separator, as
+        # in DB_PASSWORD=hunter2. Inspect the value without its cue.
+        cue_start = next((pos for pos in range(start, end) if pos in cues), None)
+        cue = cues.get(cue_start)
+        value = text[cue_start:end] if cue else token
+        start = cue_start if cue else start
+        if value.lstrip(WRAPPERS).startswith("@"):
+            continue
+        trimmed = value.rstrip(TERMINAL)
+        quoted = value[0] in "'\x22\x60"
+        if quoted:
+            if len(trimmed) < 3 or trimmed[-1] != value[0]:
+                continue
+            start += 1
+            value = trimmed[1:-1]
+        core = value.strip(WRAPPERS + "])}>" + TERMINAL)
+        if (not core or ORDINARY_WORD.fullmatch(value.rstrip(TERMINAL))
+                or (ORDINARY_NUMBER.fullmatch(core) and not CODE_NUMBER.fullmatch(core))):
+            continue
+        known = TOKENS.fullmatch(core)
+        if len(value) > 64 and not known:
+            continue
+        if core.isdecimal() and (AMOUNT_UNIT.match(text, end) or re.match(r"[ \t]+[0-9]", text[end:])):
+            continue
+        kind = cue["kind"].lower() if cue else None
+        is_code_number = CODE_NUMBER.fullmatch(core)
+        has_letter = any(char.isalpha() for char in core)
+        shaped = any(char.isdigit() for char in core) or (has_letter and not ORDINARY_WORD.fullmatch(core))
+        if kind in ("passcode", "code", "pin", "otp"):
+            if (not (is_code_number or (has_letter and shaped))
+                    or ordinary_code(text, cue.start("kind"), cue.end("kind"))):
+                kind = None
+        elif kind and (not shaped or (kind == "passphrase" and not quoted
+                       and re.match(r"[ \t]+[^.!?\r\n\s]", text[end:]))):
+            kind = None
+        if not kind and is_code_number:
+            kind = named_code(text, start, end)
+        if not (kind or known):
+            continue
+        if (kind in ("passcode", "code", "pin", "otp") and is_code_number) or (known and not quoted):
+            # Keep surrounding punctuation around a recognized fixed format.
+            start += value.index(core)
+            value = core
+        kind = {"pwd": "password", "passwd": "password", "apikey": "api key"}.get(kind, kind)
+        yield start, start + len(value), (kind or "token").replace("_", " ").replace("-", " ")
 
 
 def mask_preview(value):
     parts, cursor, count = [], 0, 0
-    for start, end, kind in sorted(credential_spans(value), key=lambda span: (span[0], -span[1])):
+    for start, end, kind in credential_spans(value):
         secret = value[start:end]
         if start < cursor or not secret or any(char.isspace() for char in secret):
             continue
@@ -1019,7 +1099,7 @@ def checked_payload(mid, cfg, verb):
         read_send_approvals(mid)
         if verb == "send" and before["state"] == UNCLEAR:
             raise Fail("send: a previous attempt is spent; reconcile delivery before any further send")
-    payload = send_payload(before, cfg)
+    payload = send_payload(before, cfg, verb)
     with Locked():
         ledger = load_ledger()
         current = get(ledger, mid)
@@ -1033,6 +1113,42 @@ def fresh(at):
     return t is not None and 0 <= now() - t < AUTHORITY_TTL
 
 
+def save_preview_sequence(ledger, approvals, allocate):
+    # Keep the high-water mark alongside the approval journal so replacing
+    # or losing ledger.json cannot reuse a displayed number. The ledger and
+    # approval maxima also migrate drafts from before this file existed.
+    latest = max((max(row.get("sendNumber", 0), (row.get("sendPreview") or {}).get("number", 0))
+                  for row in ledger.values()), default=0)
+    latest = max(latest, max((row.get("number", 0) for row in approvals), default=0))
+    try:
+        try:
+            sequence = PREVIEW_SEQUENCE.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            sequence = "0"
+        if not re.fullmatch(r"[0-9]+", sequence):
+            raise ValueError("invalid preview sequence")
+        previous = int(sequence)
+        number = max(latest, previous) + int(allocate)
+        if number == previous:
+            return number
+        with tempfile.NamedTemporaryFile(dir=ODIR, prefix=".preview-sequence-", delete=False) as f:
+            try:
+                f.write(("%d\n" % number).encode("ascii"))
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(f.name, PREVIEW_SEQUENCE)
+                directory = os.open(ODIR, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                Path(f.name).unlink(missing_ok=True)
+    except (OSError, ValueError):
+        raise Fail("cannot durably reserve a preview number in %s" % PREVIEW_SEQUENCE)
+    return number
+
+
 def cmd_preview(a):
     require_sender("preview")
     cfg = load_config()
@@ -1042,12 +1158,11 @@ def cmd_preview(a):
         approved = next((r for r in reversed(approvals)
                          if r.get("id") == a.id and r.get("version") == shown.get("version")), None)
         needs_turn = cfg["send"]["require_typed_turn"]
-        if (shown.get("fingerprint") != fingerprint or not fresh((approved or shown).get("at"))
-                or (approved and needs_turn and not approved.get("turn"))):
-            latest = max((max(row.get("sendNumber", 0), (row.get("sendPreview") or {}).get("number", 0))
-                          for row in ledger.values()), default=0)
-            latest = max(latest, max((row.get("number", 0) for row in approvals), default=0))
-            shown = {"number": latest + 1, "fingerprint": fingerprint, "version": uuid.uuid4().hex, "at": iso()}
+        new_version = (shown.get("fingerprint") != fingerprint or not fresh((approved or shown).get("at"))
+                       or (approved is not None and needs_turn and not approved.get("turn")))
+        number = save_preview_sequence(ledger, approvals, allocate=new_version)
+        if new_version:
+            shown = {"number": number, "fingerprint": fingerprint, "version": uuid.uuid4().hex, "at": iso()}
             m["sendPreview"] = shown
             save_ledger(ledger)
     text, masked = mask_preview(text)
@@ -1315,12 +1430,16 @@ def prepare_snapshot(stack, ap, text, files):
     return receipt, lease.fileno()
 
 
+ERROR_ID = re.compile(r"(?i)^(?:err(?:or)?|timeout|timed[-_ ]out|fail(?:ed|ure)?|warn(?:ing)?)(?![a-z])")
+
+
 def confirmed_message(out):
     last = (out.strip().splitlines() or [""])[-1].strip()
     try:
         result = json.loads(last)
     except ValueError:
-        if re.fullmatch(r"[A-Za-z0-9:@.#/_-]{1,200}", last) and any(c.isdigit() for c in last):
+        if (not ERROR_ID.match(last) and re.fullmatch(r"[A-Za-z0-9:@.#/_-]{1,200}", last)
+                and any(c.isdigit() for c in last)):
             return last
     else:
         if type(result) is int and result >= 0:
@@ -1329,6 +1448,8 @@ def confirmed_message(out):
             for key in ("messageId", "message_id", "mid"):
                 mid = result.get(key)
                 if isinstance(mid, str) and mid.strip():
+                    if ERROR_ID.match(mid.lstrip()):
+                        raise Fail("send adapter did not confirm delivery")
                     return mid
                 if type(mid) is int and mid >= 0:
                     return str(mid)
@@ -1346,6 +1467,7 @@ def cmd_send(a):
     if not (settings["snapshot"] and any("{approval_file}" in arg for arg in settings["command"])):
         raise Fail("send adapter must accept the approved snapshot via {approval_file}")
     unconfirmed = tuple(settings["unconfirmed_exit"])
+    timeout = adapter_timeout()
     with ExitStack() as snapshot:
         with checked_payload(a.id, cfg, "send") as (d, m, (_, text, files, fingerprint)):
             clean_snapshots()
@@ -1365,7 +1487,7 @@ def cmd_send(a):
         try:
             rc, out = run_adapter(settings["command"], mid=a.id, approval=ap["approval"],
                                   approval_file=str(receipt), ok=(0,) + unconfirmed, with_rc=True,
-                                  pass_fds=(lease_fd,))
+                                  pass_fds=(lease_fd,), timeout=timeout)
             mid = confirmed_message(out) if rc == 0 else None
         except Fail:
             with Locked():
