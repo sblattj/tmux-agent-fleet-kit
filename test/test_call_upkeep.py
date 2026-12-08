@@ -319,15 +319,32 @@ class CallUpkeep(TtlBase):
         cid = self.pin_ask("lane-b")
         self.assert_crashed(self.crash("m.deliver=lambda *a, **k: os._exit(37)\n" + self.mesh_answer_script(cid)))
         attempts = []
+        lock_busy = threading.Event()
 
-        def overlapping(*args):
-            attempts.append(args[1])
-            if len(attempts) == 1:
+        def retry_from_another_worker():
+            with self.assertRaises(BlockingIOError):
+                with mesh.decision_delivery_lock(cid, blocking=False):
+                    pass
+            lock_busy.set()
+            return mesh.retry_decision_delivery(cid, retry_wakes=True)
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            overlapping_retry = None
+
+            def overlapping(*args):
+                nonlocal overlapping_retry
+                attempts.append(args[1])
+                if overlapping_retry is None:
+                    overlapping_retry = worker.submit(retry_from_another_worker)
+                    self.assertTrue(lock_busy.wait(5), "second retry never reached the held lock")
+                return "stub", False, "wake failed"
+
+            with patch.object(mesh, "wake", side_effect=overlapping):
                 mesh.retry_decision_delivery(cid, retry_wakes=True)
-            return "stub", False, "wake failed"
-
-        with patch.object(mesh, "wake", side_effect=overlapping):
-            mesh.retry_decision_delivery(cid, retry_wakes=True)
+                self.assertIsNotNone(overlapping_retry)
+                overlapping_retry.result(timeout=5)
+        self.assertEqual(attempts, ["lane-b", "lane-b"])
+        self.assertFalse(mesh.get_decision(cid)["answerDelivery"]["lanes"]["lane-b"]["wake"])
         with patch.object(mesh, "wake", return_value=("stub", True, "ok")) as wake:
             mesh.retry_decision_delivery(cid, retry_wakes=True)
             mesh.retry_decision_delivery(cid, retry_wakes=True)
