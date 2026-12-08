@@ -79,6 +79,19 @@ tm select-window -t '=legacy-mirror:terminal' || exit 1
 eq "default: detached mirror starts in terminal" terminal "$(tm display-message -p -t '=legacy-mirror:' '#{window_name}')"
 up || exit 1
 eq "default: desks up preserves the detached mirror's selection" terminal "$(tm display-message -p -t '=legacy-mirror:' '#{window_name}')"
+desk_a=$(geo DECIDE window_id)
+desk_b=$(geo INBOX window_id)
+tm swap-window -d -s "=$FLEET_TMUX_SESSION:0" -t "=$FLEET_TMUX_SESSION:1" || exit 1
+tm link-window -d -s "=$FLEET_TMUX_SESSION:$desk_b" -t '=legacy-mirror:8' || exit 1
+mirror_windows() { tm list-windows -t '=legacy-mirror' -F '#{window_index}:#{window_id}:#{window_active}'; }
+mirror_before=$(mirror_windows)
+up || exit 1
+eq "default: swap restores the fleet slots" "$desk_a $desk_b" "$(tm display-message -p -t "=$FLEET_TMUX_SESSION:0" '#{window_id}') $(tm display-message -p -t "=$FLEET_TMUX_SESSION:1" '#{window_id}')"
+eq "default: swap leaves linked mirror slots and focus alone" "$mirror_before" "$(mirror_windows)"
+tm move-window -d -s "=$FLEET_TMUX_SESSION:$desk_a" -t "=$FLEET_TMUX_SESSION:30" || exit 1
+up || exit 1
+eq "default: move puts deskA at index 0 exactly once" "0" "$(tm list-windows -t "=$FLEET_TMUX_SESSION" -F '#{window_id} #{window_index}' | awk -v id="$desk_a" '$1 == id {print $2}')"
+eq "default: move leaves linked mirror slots and focus alone" "$mirror_before" "$(mirror_windows)"
 tm kill-session -t '=legacy-mirror' || exit 1
 
 tm set-option -t "$FLEET_TMUX_SESSION" status-right 'test prior status'
@@ -232,11 +245,14 @@ if { [ "${3:-}" = source-file ] && [ "${4:-}" = - ]; } ||
     place-conflict)
       commands=$(cat)
       case "$commands" in
-        *"'swap-window'"*|*"'move-window'"*)
+        *"'swap-window'"*|*"'move-window'"*|*"'unlink-window'"*)
           printf 'retry\n'
           exit 0 ;;
       esac
       printf '%s\n' "$commands" | "$LAYOUT_REAL_TMUX" "$@"
+      exit $? ;;
+    join-failure)
+      sed "/^'join-pane'/s/'-s' '%[0-9][0-9]*'/'-s' '%99999'/" | "$LAYOUT_REAL_TMUX" "$@"
       exit $? ;;
     focus)
       : > "$LAYOUT_SHIM_STATE/batch-ready"
@@ -512,6 +528,82 @@ try:
          lambda: geo("DECIDE", "window_width") == "110" and int(geo("DECIDE", "pane_width")) >= 80)
     tm("kill-session", "-t", "linked")
 
+    # Hold the watcher while arranging two hidden desks by hand. Each show
+    # and refresh below reconciles the same topology an operator can create.
+    first.resize(170, 40)
+    poll("wide window ready for shared optional windows", lambda: geo("DECIDE", "window_width") == "170")
+    poll("watcher ready for shared optional windows", lambda: len(watcher_pids()) == 1)
+    paused = watcher_pids()[0]
+    with open(os.path.join(os.environ["FLEET_STATE"], "desk-layout.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        os.kill(paused, signal.SIGSTOP)
+    try:
+        for grouped in (False, True):
+            for attached in (False, True):
+                kind = ("grouped" if grouped else "linked") + (" attached" if attached else " detached")
+                for action, selected in ((("show", "OUTBOX"), "INBOX"), (("refresh",), "OUTBOX")):
+                    layout("hide", "INBOX")
+                    layout("hide", "OUTBOX")
+                    tm("join-pane", "-d", "-s", panes["INBOX"], "-t", panes["OUTBOX"])
+                    shared = geo("OUTBOX", "window_id")
+                    assert geo("INBOX", "window_id") == shared
+                    if grouped:
+                        tm("new-session", "-d", "-s", "shared", "-t", session)
+                    else:
+                        tm("new-session", "-d", "-s", "shared", "sleep 90")
+                        tm("link-window", "-d", "-k", "-s", shared, "-t", "shared:0")
+                    tm("select-window", "-t", "shared:" + shared)
+                    tm("select-pane", "-t", panes[selected])
+                    if attached:
+                        mirror = Client("shared", 170, 40)
+                    try:
+                        layout(*action)
+                        assert geo("DECIDE", "pid") == server_pid
+                        assert tm("display-message", "-p", "-t", "shared:", "#{pane_id}") == panes[selected]
+                        assert shown("OUTBOX") == (action[0] == "show")
+                        assert geo("INBOX", "window_id") != geo("OUTBOX", "window_id")
+                        if action[0] == "refresh":
+                            assert geo("OUTBOX", "window_id") == shared
+                        if attached:
+                            assert tm("list-clients", "-t", "shared")
+                        print(f"PASS shared optional window {kind}, {action[0]} keeps server and focus", flush=True)
+                    finally:
+                        if mirror:
+                            mirror.close()
+                            mirror = None
+                    tm("kill-session", "-t", "shared")
+
+        tm("new-session", "-d", "-s", "failed-join", "sleep 90")
+        hidden = geo("OUTBOX", "window_id")
+        tm("link-window", "-d", "-s", hidden, "-t", "failed-join:7")
+        tm("select-window", "-t", "failed-join:7")
+        shim = os.path.join(os.environ["LAYOUT_SHIM_STATE"], "shim")
+        failed = subprocess.run([fleet, "desks", "layout", "show", "OUTBOX"], capture_output=True,
+                                text=True, env={**os.environ, "PATH": shim + ":" + os.environ["PATH"],
+                                                "LAYOUT_SHIM_MODE": "join-failure"})
+        assert failed.returncode == 1 and "99999" in failed.stderr, failed
+        assert tm("display-message", "-p", "-t", "failed-join:", "#{window_id}") == hidden
+        assert geo("OUTBOX", "window_id") == hidden
+        assert geo("DECIDE", "pid") == server_pid
+        print("PASS failed join returns the mirror to its original pane", flush=True)
+        tm("kill-session", "-t", "failed-join")
+    finally:
+        os.kill(paused, signal.SIGCONT)
+
+    # Recreate the shared window while the watcher is the only layout caller.
+    layout("hide", "INBOX")
+    layout("show", "OUTBOX")
+    inbox_window = geo("INBOX", "window_id")
+    tm("new-session", "-d", "-s", "watched-shared", "sleep 90")
+    tm("link-window", "-d", "-k", "-s", inbox_window, "-t", "watched-shared:0")
+    tm("join-pane", "-d", "-s", panes["OUTBOX"], "-t", panes["INBOX"])
+    poll("watcher repairs shared optional window and retains mirror focus",
+         lambda: geo("DECIDE", "pid") == server_pid and shown("OUTBOX")
+         and tm("display-message", "-p", "-t", "watched-shared:", "#{pane_id}") == panes["INBOX"])
+    tm("kill-session", "-t", "watched-shared")
+
+    layout("show", "INBOX")
+    layout("show", "OUTBOX")
     first.resize(170, 40)
     poll("wide window restores popups", lambda: shown("OUTBOX"))
     layout("hide", "INBOX")

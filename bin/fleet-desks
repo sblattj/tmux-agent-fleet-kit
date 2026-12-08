@@ -752,11 +752,12 @@ slot() { # window index desk...: move the window of the first live desk named to
     desk_layout place "$wid" "$idx" || echo "WARN window $w: not placed; fleet desks up can retry"
     return 0
   fi
-  cur=$(tm display-message -p -t "$wid" '#{window_index}' 2>/dev/null) \
+  src="=$SESSION:$wid"
+  cur=$(tm display-message -p -t "$src" '#{window_index}' 2>/dev/null) \
     || { echo "WARN window $w: $d's pane changed under this run; not placed"; return 0; }
   [ "$cur" != "$idx" ] || { echo "window $w already at index $idx"; return 0; }
   occ=$(tm list-windows -t "=$SESSION" -F '#{window_index} #{window_id}' 2>/dev/null | awk -v i="$idx" '$1==i {print $2; exit}' || true)
-  src=$wid; dst=$occ
+  dst="=$SESSION:$occ"
   if [ -n "$occ" ]; then tsoft "window $w" swap-window -d -s "$src" -t "$dst" || return 0  # the window that sat there takes the desk's old index
   else tsoft "window $w" move-window -d -s "$src" -t "=$SESSION:$idx" || return 0
   fi

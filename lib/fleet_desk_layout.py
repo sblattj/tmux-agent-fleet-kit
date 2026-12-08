@@ -13,7 +13,12 @@ import time
 import fleet_pane_owner as owner
 
 
-OPTIONAL = ("AUTH", "INBOX", "OUTBOX")
+OPTIONAL_DESKS = {
+    "AUTH": (("ROUTE", "DECIDE"), "deskA"),
+    "INBOX": (("LEARN", "WATCH"), "deskB"),
+    "OUTBOX": (("LISTEN", "BROWSE"), "deskC"),
+}
+OPTIONAL = tuple(OPTIONAL_DESKS)
 ENABLED = "@fleet-desk-layout"
 REQUEST = "@fleet-desk-layout-request-"
 SUMMARY = "@fleet-desk-layout-summary"
@@ -149,7 +154,8 @@ def ensure_watcher(target):
 
 FOCUS_ROW = "#{session_id}/#{window_id}/#{pane_id}/#{session_attached}|"
 FOCUS = "#{S:" + FOCUS_ROW + "}"
-DESK_WINDOW = "#{P:#{?#{m/r:^(route|decide|auth|inbox|outbox)$,#{@fleet-desk}},1,}}"
+DESK_NAMES = "|".join(name.lower() for name in ("ROUTE", "DECIDE", *OPTIONAL))
+DESK_WINDOW = "#{P:#{?#{m/r:^(" + DESK_NAMES + ")$,#{@fleet-desk}},1,}}"
 
 
 def matching_loop(scope, condition, body):
@@ -196,16 +202,39 @@ def script_line(command):
     return " ".join(map(tmux_quote, command))
 
 
+WINDOW_MOVES = {"join-pane", "move-pane", "move-window", "swap-window", "kill-window", "unlink-window"}
+
+
+def batch_script(commands):
+    moved = False
+    lines = []
+    for command in commands:
+        verb = command[0]
+        if moved and verb == "select-window":
+            raise ValueError("select-window must precede window moves in a desk layout batch")
+        moved = moved or verb in WINDOW_MOVES
+        line = script_line(command)
+        if verb == "break-pane":
+            # Recheck at execution time in case another tmux command removed
+            # a pane after planning. Breaking the last pane moves the window.
+            pane = command[command.index("-s") + 1]
+            check = script_line(["if-shell", "-F", "-t", pane, "#{>:#{window_panes},1}"])
+            line = check + " { " + line + " } { display-message -p retry }"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
 def batch(commands, target, snapshot, windows, geometry=None):
     """Validate once in the server, then apply the entire command list."""
     if not commands:
         return True
+    body = batch_script(commands)
     windows = {window for window in windows if window}
     pattern = "|".join(sorted(windows))
     relevant = f"#{{m/r:^({pattern})$,#{{window_id}}}}"
     current = matching_loop("S", relevant, FOCUS_ROW)
     expected = "".join(row + "|" for row in snapshot.rstrip("|").split("|")
-                       if row.split("/")[1] in windows)
+                       if row and row.split("/")[1] in windows)
     guard = f"#{{==:{current},{expected}}}"
     if geometry:
         window, width, height = geometry
@@ -213,10 +242,50 @@ def batch(commands, target, snapshot, windows, geometry=None):
         dimensions = f"#{{==:#{{window_width}}x#{{window_height}},{width}x{height}}}"
         zoom = "#{==:#{window_zoomed_flag},0}"
         guard = f"#{{&&:{guard},#{{&&:{dimensions},{zoom}}}}}"
-    body = "\n".join(script_line(command) for command in commands)
     script = (script_line(["if-shell", "-F", "-t", target, guard]) +
-              " {\n" + body + "\n} { display-message -p retry }\n")
-    return tm("source-file", "-", stdin=script) != "retry"
+              " {\n" + body + "} { display-message -p retry }\n")
+    return "retry" not in tm("source-file", "-", stdin=script).splitlines()
+
+
+def select_join_destination(commands, recovery, indexes, session, source, pane, dest):
+    if dest not in indexes[session].values():
+        slot = allocate(indexes, session)
+        commands.append(["link-window", "-d", "-s", dest, "-t", slot])
+        indexes[session][int(slot.split(":")[1])] = dest
+    target = session + ":" + dest
+    commands.append(["select-window", "-t", target])
+    commands.append(["display-message", "-p", "-t", target, "selected " + session + " #{pane_id}"])
+    recovery[session] = (source, pane, dest)
+
+
+def apply_moves(commands, target, snapshot, affected, recovery, geometry=None):
+    try:
+        return batch(commands, target, snapshot, affected, geometry)
+    except subprocess.CalledProcessError as failure:
+        if recovery:
+            try:
+                current, focus, _ = focus_snapshot(target)
+                selections = dict(line.split()[1:] for line in (failure.stdout or "").splitlines()
+                                  if line.startswith("selected "))
+                restore = []
+                for session, (source, pane, dest) in recovery.items():
+                    # A completed join or a change of focus after the error
+                    # takes precedence over our preselection.
+                    if focus.get(session) == (dest, selections.get(session)) and fmt(pane, "#{window_id}") == source:
+                        restore.append(["select-window", "-t", session + ":" + source])
+                batch(restore, target, current, affected)
+            except (OSError, ValueError, subprocess.SubprocessError) as err:
+                note(f"could not restore focus after a failed desk move: {err}")
+        raise
+
+
+def can_break(remaining, window):
+    if window not in remaining:
+        remaining[window] = len(panes_in(window))
+    if remaining[window] <= 1:
+        return False
+    remaining[window] -= 1
+    return True
 
 
 def live_desks():
@@ -275,10 +344,10 @@ def reconcile(target, action, desk):
         if unrelated or zoom == "1":
             break
         layout = checksum(body)
-        commands = []
+        commands, joins = [], []
         snapshot, focus, attached = focus_snapshot(target)
         indexes, groups = session_windows()
-        destinations = {}
+        remaining, recovery = {}, {}
         affected = {window}
         for name in OPTIONAL:
             pane = desks.get(name)
@@ -286,7 +355,7 @@ def reconcile(target, action, desk):
                 continue
             home = fmt(pane, "#{window_id}")
             affected.add(home)
-            if home == window or len(panes_in(home)) > 1:
+            if can_break(remaining, home):
                 dest = allocate(indexes, target)
                 commands.append(["break-pane", "-d", "-s", pane, "-t", dest,
                                  "-n", "hidden-" + name.lower()])
@@ -299,7 +368,7 @@ def reconcile(target, action, desk):
                         commands.append(["link-window", "-d", "-s", dest, "-t", mirror])
                     elif session != target:
                         mirror = session + ":" + dest.split(":")[1]
-                    destinations[session] = mirror
+                    commands.append(["select-window", "-t", mirror])
             elif fmt(pane, "#{window_name}") != "hidden-" + name.lower():
                 commands.append(["rename-window", "-t", home, "hidden-" + name.lower()])
         followers = set()
@@ -311,14 +380,10 @@ def reconcile(target, action, desk):
             for session, (active_window, selected) in focus.items():
                 if (active_window, selected) != (src, pane) or session not in indexes:
                     continue
-                if window not in indexes[session].values():
-                    commands.append(["link-window", "-d", "-s", window, "-t", allocate(indexes, session)])
-                # Select the destination before join-pane can destroy the source
-                # window. tmux 3.8 may use the freed window in a later select hook.
-                commands.append(["select-window", "-t", session + ":" + window])
+                select_join_destination(commands, recovery, indexes, session, src, pane, window)
                 followers.add(session)
             join_target = route if pane == desks.get("AUTH") else decide
-            commands.append(["join-pane", "-d", "-f", "-v", "-l", "1", "-s", pane, "-t", join_target])
+            joins.append(["join-pane", "-d", "-f", "-v", "-l", "1", "-s", pane, "-t", join_target])
 
         occupants = {pane for session, (active_window, pane) in focus.items()
                      if session in attached and active_window == window and pane in wanted}
@@ -327,6 +392,7 @@ def reconcile(target, action, desk):
         # until every affected session agrees on which pane should receive keys.
         if followed and len(occupants | followed) > 1:
             break
+        commands.extend(joins)
         if current != wanted or previous != layout:
             if current != wanted:
                 for index, pane in enumerate(wanted, int(base)):
@@ -339,9 +405,7 @@ def reconcile(target, action, desk):
             if not attached and target in followers:
                 selected = focus[target][1]
             commands.append(["select-pane", "-t", selected if selected in wanted else decide])
-        for dest in destinations.values():
-            commands.append(["select-window", "-t", dest])
-        if batch(commands, target, snapshot, affected, (window, width, height)):
+        if apply_moves(commands, target, snapshot, affected, recovery, (window, width, height)):
             break
     else:
         note("desk layout deferred while the operator changed focus")
@@ -366,13 +430,20 @@ def place(target, window, index):
             return
         source, dest = f"{target}:{old_index}", f"{target}:{index}"
         displaced = slots.get(index)
-        command = "swap-window" if displaced else "move-window"
-        commands = [[command, "-d", "-s", source, "-t", dest]]
+        commands = [] if displaced else [["link-window", "-d", "-s", source, "-t", dest]]
         for session, (active, _) in focus.items():
             if session != target and (not groups[target] or groups[session] != groups[target]):
                 continue
-            if active in (window, displaced):
-                commands.append(["select-window", "-t", session + ":" + active])
+            if active == window:
+                commands.append(["select-window", "-t", f"{session}:{index}"])
+            elif active == displaced:
+                commands.append(["select-window", "-t", f"{session}:{old_index}"])
+        # Without -d, swap-window keeps the active slot. A move links the
+        # new slot before releasing the old one, so neither needs a late select.
+        if displaced:
+            commands.append(["swap-window", "-s", source, "-t", dest])
+        else:
+            commands.append(["unlink-window", "-t", source])
         if batch(commands, target, snapshot, {window, displaced}):
             return
     raise ValueError("focus changed while placing desk windows; retry")
@@ -388,10 +459,8 @@ def plan_restore(target):
     snapshot, focus, attached = focus_snapshot(target)
     indexes, groups = session_windows()
     affected = set()
-    for name, hosts, window_name in (
-            ("AUTH", ("ROUTE", "DECIDE"), "deskA"),
-            ("INBOX", ("LEARN", "WATCH"), "deskB"),
-            ("OUTBOX", ("LISTEN", "BROWSE"), "deskC")):
+    joins, remaining, recovery = [], {}, {}
+    for name, (hosts, window_name) in OPTIONAL_DESKS.items():
         pane = desks.get(name)
         if not pane:
             continue
@@ -415,18 +484,14 @@ def plan_restore(target):
                 elif name in ("INBOX", "OUTBOX"):
                     flags = ["-f", "-h"]
                 restore_focus = False
-                # As in reconcile, move followers before a join can close their window.
                 for session, selection in focus.items():
                     if selection == (source, pane) and session in indexes:
-                        if dest not in indexes[session].values():
-                            commands.append(["link-window", "-d", "-s", dest,
-                                             "-t", allocate(indexes, session)])
-                        commands.append(["select-window", "-t", session + ":" + dest])
+                        select_join_destination(commands, recovery, indexes, session, source, pane, dest)
                         restore_focus = not watching or pane in watching
-                commands.append(["join-pane", "-d", *flags, "-s", pane, "-t", host])
+                joins.append(["join-pane", "-d", *flags, "-s", pane, "-t", host])
                 if restore_focus:
-                    commands.append(["select-pane", "-t", pane])
-        elif len(panes_in(source)) == 1:
+                    joins.append(["select-pane", "-t", pane])
+        elif not can_break(remaining, source):
             commands.append(["rename-window", "-t", source, window_name])
         else:
             destination = allocate(indexes, target)
@@ -441,7 +506,7 @@ def plan_restore(target):
                 elif session != target:
                     mirror = session + ":" + destination.split(":")[1]
                 commands.append(["select-window", "-t", mirror])
-    return desks, commands, snapshot, affected
+    return desks, commands + joins, snapshot, affected, recovery
 
 
 def restore_deska(target, desks):
@@ -489,9 +554,9 @@ def disable(target):
         return
     prior = json.loads(prior)
     enabled = option(target, ENABLED)
-    desks, commands, snapshot, affected = plan_restore(target)
+    desks, commands, snapshot, affected, recovery = plan_restore(target)
     try:
-        if batch(commands, target, snapshot, affected):
+        if apply_moves(commands, target, snapshot, affected, recovery):
             finish_disable(target, desks, prior)
             return
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -527,7 +592,7 @@ def finish_disable(target, desks, prior):
         commands.append(["set-option", "-u", "-t", target, name])
     commands.append(["set-option", "-t", target, ENABLED, "0"])
     tm("set-environment", "-gu", "FLEET_DESK_LAYOUT")
-    tm("source-file", "-", stdin="\n".join(map(script_line, commands)) + "\n")
+    tm("source-file", "-", stdin=batch_script(commands))
 
 
 def watch(target, state, server_pid):
