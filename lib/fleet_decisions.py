@@ -234,6 +234,15 @@ def _uniq(xs):
     return out
 
 
+def question_conflict(cid, store_question, desk_question):
+    """Report a material difference between two copies of a call's question."""
+    gq = mesh._norm(split_inline(desk_question or "")[0])
+    mq = mesh._norm(store_question or "")
+    if gq and mq and gq not in mq and mq not in gq:
+        return "the desk goal file has a different call under %s: %s" % (cid, desk_question)
+    return None
+
+
 def all_calls():
     """Every call keyed by id, merged across decisions.jsonl and the desk goal file."""
     calls = {}
@@ -263,10 +272,9 @@ def all_calls():
                     c["rawOptions"] = inline
                     if mesh._norm(c["question"]) == mesh._norm(g.get("question") or ""):
                         c["question"] = q
-            gq = mesh._norm(split_inline(g.get("question") or "")[0])
-            mq = mesh._norm(c["question"])
-            if gq and mq and not (gq == mq or gq in mq or mq in gq):
-                c["conflict"] = "the desk goal file has a different call under %s: %s" % (gid, g.get("question"))
+            conflict = question_conflict(gid, c["question"], g.get("question"))
+            if conflict:
+                c["conflict"] = conflict
         c["goal"] = g.get("status")
         c["relayTo"] = list(g.get("relayTo") or [])
         if c["answer"] is None:

@@ -299,6 +299,9 @@ fleet decisions pick <id> <letter|--text T|--edit T|--refuse [why]>   exit 0 rel
 fleet decisions retry <id> | snooze <id> [minutes] | state [--json] | find "<text>" | report <id> ok|fail [note]
 fleet decisions ask "<q>" [--options a,b] [--allow ...] [--wait] [--timeout 30m] [--new]   exit 0 picked, 1 refused/own/changes, 2 no answer
 fleet decisions refresh [--json] | refresh choose <id> A|B | refresh confirm <id>   confirm needs a prior "choose B"
+fleet decisions queue [--width N]        DECIDE pane view, up to two open calls with stable slots and a count of the rest.
+                                         Shortened text is marked with …; ll shows the full calls. In classic mode, reports
+                                         that classic mode is enabled.
 fleet decisions ll [--json] [--width N]   read-only, any role (#141): open calls (latest row per id, status open) oldest
                                          first, one block each, blank line between (#283). Header: id, age, STALE, "ttl Xh",
                                          "refreshed <ago> ago"|"not refreshed" (#140), "rec <letter>"|"no rec", "by <asker>",
@@ -428,8 +431,10 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
 - `decisions-reports.jsonl`: `{id, at, from, ok, note}` from `decision_report`; the latest per id sets `acted`.
 - `decisions-ui-state.json`: `{snoozed: {id: untilISO}, closed: {id: verbatim}}`. `decisions-refresh.json`: `{at, request, rows:[{id, from,
   question, b:{kind, quote, text, at, source}, choice, state}], ungrounded, errors}`.
+- `decisions-queue.json`: `{slots: [id|null, id|null]}` records the quiet pane's two positions. Calls remain in
+  `decisions.jsonl`; the renderer resolves each position against the current open rows.
 - `decisions-ui.json` (config): `{port: 7340, notify, notifyCommand: [argv with {title} {body} {url} {id}],
-  copyOrchestrator: false, refreshSources: [{kind: jsonl|file|command|candidates, path|run, label}]}`.
+  copyOrchestrator: false, quietQueue: true, refreshSources: [{kind: jsonl|file|command|candidates, path|run, label}]}`.
 - HTTP: `GET /`, `/refresh`, `/api/state`, `/api/refresh`, `/events` (SSE, `event: state`) need `?t=` or `X-Fleet-Token`;
   `POST /api/pick {id, option|text, kind?, refuse?}`, `/api/retry {id}`, `/api/snooze {id, minutes}`, `/api/refresh`,
   `/api/refresh/choose {id, choice}`, `/api/refresh/confirm {id}` need the `X-Fleet-Token` header (a `?t=` query is not

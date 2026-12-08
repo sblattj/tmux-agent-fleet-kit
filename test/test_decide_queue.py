@@ -96,8 +96,73 @@ class TestDecideQueue(Base):
             {"snoozed": {"Q20": (self.at + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}}))
         out = self.queue()
         self.assertEqual(self.ids(out), ["Q50"])
-        self.assertIn("2 more open.", out)
+        self.assertIn("2 more open (1 stale).", out)
         self.assertEqual(self.ids(self.run_ok([FLEET, "decisions", "ll"]).stdout), ["Q10", "Q20", "Q50"])
+
+    def test_empty_first_slot_stays_visible_until_filled(self):
+        self.opened("Q10", ttl="1h")
+        self.opened("Q20", ttl="2h")
+        self.store_rows()
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q20"])
+        self.run_ok([FLEET, "decisions", "pick", "Q10", "b"])
+        out = self.queue()
+        self.assertTrue(out.startswith("First slot empty."))
+        self.assertEqual(self.ids(out), ["Q20"])
+        self.opened("Q30", ttl="15m")
+        self.store_rows()
+        self.assertEqual(self.ids(self.queue()), ["Q30", "Q20"])
+
+    def test_bad_goal_files_leave_store_calls_visible(self):
+        self.opened("Q10")
+        self.opened("Q20")
+        self.store_rows()
+        self.block_work("Q10")
+        worker = Path(self.roster["lane-a"]["goalFile"])
+        for invalid in ({"done": 5}, {"openCalls": 7},
+                        {"openCalls": [{"id": "Q10", "blocks": [{"id": "P1"}]}]}):
+            with self.subTest(worker=invalid):
+                worker.write_text(json.dumps(invalid))
+                Path(self.goal).write_text('{"openCalls": ["not an item"]}')
+                out = self.queue()
+                self.assertEqual(self.ids(out), ["Q10", "Q20"])
+                self.assertEqual(out.count("Skipped malformed goal file"), 2)
+                self.assertIn(str(worker), out)
+                self.assertIn(str(self.goal), out)
+
+    def test_long_cards_fit_and_keep_every_option_and_rec(self):
+        for cid in ("Q10", "Q20"):
+            self.opened(cid, question="A long question " * 17, options=[
+                {"letter": letter, "text": "Choose this " * 7, "downside": "Long downside " * 12,
+                 "rec": letter == "c"} for letter in "abc"])
+        self.store_rows()
+        out = self.queue()
+        self.assertLessEqual(len(out.splitlines()), 18)
+        self.assertTrue(all(len(line) <= 80 for line in out.splitlines()))
+        for letter in "abc":
+            self.assertEqual(len(re.findall(r"^  " + letter + ": ", out, re.M)), 2)
+        self.assertEqual(out.count("(rec)"), 2)
+        self.assertIn("…", out)
+        self.assertIn("ll for the full", out)
+        self.assertIn("Long downside Long downside", self.run_ok([FLEET, "decisions", "ll"]).stdout)
+
+    def test_store_and_goal_question_conflict_is_visible(self):
+        self.opened("Q10")
+        self.store_rows()
+        Path(self.goal).write_text(json.dumps({"openCalls": [
+            {"id": "Q10", "status": "open", "question": "A different proposition"}]}))
+        out = self.queue()
+        self.assertIn("desk goal file has a different call under Q10", out)
+        self.assertIn("Choose for Q10", out)
+
+    def test_queue_docs_use_real_ids_and_put_detail_in_background(self):
+        repo = Path(FLEET).resolve().parents[1]
+        skill = (repo / "skills/running-the-decisions-desk/SKILL.md").read_text()
+        self.assertNotIn("fixed offset", skill)
+        self.assertIn("Use the real Q id", skill)
+        self.assertIn("age and claim sources in background", skill)
+        text = (repo / "INTERFACES.md").read_text()
+        for token in ("fleet decisions queue", "decisions-queue.json", "quietQueue"):
+            self.assertIn(token, text)
 
     def test_classic_mode_leaves_slot_state_alone_and_ll_still_shows_calls(self):
         self.opened("Q10")
