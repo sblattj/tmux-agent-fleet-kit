@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- A new lane window now opens right after the desk windows, at tmux index 3, instead of at the first free index from 3 (#333). On a busy fleet that put the newest lane at the far end of the window list, or in whatever gap an old lane left. When 3 is taken, `fleet launch` (and so `fleet reopen` and `fleet restore`) uses `new-window -b`, and tmux shifts the lane windows from 3 up to the first gap one index to the right, in the same order; pane and window ids never change, and a fleet with no desks still keeps 0, 1 and 2 free. tmux older than 3.2 (no `-b`) keeps the old placement. `fleet restore` now relaunches lanes in reverse name order so they still end up in name order. `test/test_roles.sh` slot checks: the shift, the stop at a gap, two launches at once, the no-desks case and the old-tmux fallback.
+
 ### Fixed
 
 - agy lanes launch and resume when agy has a custom `statusLine`. The launcher waited for agy's own footer, which a custom status line replaces, so `/goal` was never typed and `fleet desks restart` failed after 60 s. It now also accepts an empty input box (`fleet_mesh.py agy-ready`). Goal mode also waits 3 s before typing, because agy sends a `/goal` typed the moment its box shows as plain text. (#439)

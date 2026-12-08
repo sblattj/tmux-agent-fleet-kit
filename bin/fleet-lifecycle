@@ -2301,7 +2301,9 @@ cmd_restore() {
   fi
 
   echo "== lanes (live worker, goal active, pane dead: park, then reopen on its own session id)"
-  for n in $(printf '%s\n' "$plan" | jq -r 'select(.action == "restore" or .action == "reopen" or .action == "clear") | .name'); do
+  # issue #333: each reopen opens its window at index 3 and shifts the others right, so the lanes go in reverse name
+  # order and end up in name order left to right
+  for n in $(printf '%s\n' "$plan" | jq -r 'select(.action == "restore" or .action == "reopen" or .action == "clear") | .name' | sort -r); do
     case $(printf '%s\n' "$plan" | jq -r --arg n "$n" 'select(.name == $n) | .action') in
       restore)
         if [ "$dry" = 1 ]; then echo "would run: fleet park $n --no-compact; fleet reopen $n  (session $(roster_get "$n" session_id))"; continue; fi

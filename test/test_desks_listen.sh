@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for issue #208: the LISTEN desk and window deskC. `fleet desks up` brings up deskA unchanged (AUTH over ROUTE |
 # DECIDE), deskB = WATCH | LEARN, and deskC = LISTEN over BROWSE (left column) | OUTBOX (whole right column, opt-in);
-# lanes open from window index 3. A fleet from before deskC gets its live BROWSE (and OUTBOX) moved into deskC with the
+# lanes open from window index 3 (#333: a new lane window always opens at 3). A fleet from before deskC gets its live BROWSE (and OUTBOX) moved into deskC with the
 # same pane ids. WATCH's role text no longer carries the live-call duty; LISTEN's does. Private tmux server, temp
 # FLEET_STATE and FLEET_CLAUDE_HOME, a stub claude; never the live fleet.
 # DESKS_LISTEN_TEST_ROOT: run against an older tree for a red run. Exit 1 on any FAIL.

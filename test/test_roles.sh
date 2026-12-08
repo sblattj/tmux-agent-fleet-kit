@@ -765,17 +765,35 @@ stm swap-window -d -s "$(stm display -p -t "$sR" '#{window_id}')" -t "$(stm disp
 t "control: deskA and deskB swapped" bash -c 'printf "%s" "$1" | grep -q "^0:deskB 1:deskA "' _ "$(widx slots-$$ ssess)"
 sl "$FLEET" desks up --no-proof --dir "$T" >/dev/null 2>&1
 t "slots: swapped desks put back to 0:deskA 1:deskB 2:deskC" bash -c 'printf "%s" "$1" | grep -q "^0:deskA 1:deskB 2:deskC "' _ "$(widx slots-$$ ssess)"
-# a lane launched on this fleet opens at the first free index from 3, even with 3 free below a busy 4
+# issue #333: a lane launched on this fleet opens right after the desks, at index 3; when 3 is taken it is inserted there
+# and the lane windows from 3 up to the first gap shift one to the right, in the same order
 stm kill-window -t "$sL0"; stm kill-window -t "$sL1"; stm new-window -d -t =ssess:4 -n L4 "sleep 300"
 sl "$FLEET" launch --no-proof --dir "$T" LN1 prompt "$T/prompt.txt" >/dev/null 2>&1
 t "slots: a lane launch lands at index 3 (got: $(widx slots-$$ ssess))" bash -c 'printf "%s" "$1" | grep -q " 3:LN1 "' _ "$(widx slots-$$ ssess)"
+sLN1=$(jq -r .LN1.pane "$SL/roster.json")
 sl "$FLEET" launch --no-proof --dir "$T" LN2 prompt "$T/prompt.txt" >/dev/null 2>&1
-t "slots: the next lane skips the busy 4 and lands at 5 (got: $(widx slots-$$ ssess))" bash -c 'printf "%s" "$1" | grep -q " 5:LN2 "' _ "$(widx slots-$$ ssess)"
+t "slots: the next lane takes index 3 and the lanes after it shift right in order (got: $(widx slots-$$ ssess))" test "$(widx slots-$$ ssess)" = "0:deskA 1:deskB 2:deskC 3:LN2 4:LN1 5:L4 "
+t "slots: the shifted lane keeps its pane id, and the roster pane still resolves to it" test "$(stm display -p -t "$sLN1" '#{window_name}')" = LN1
+stm new-window -d -t =ssess:7 -n L7 "sleep 300"
+sl "$FLEET" launch --no-proof --dir "$T" LN3 prompt "$T/prompt.txt" >/dev/null 2>&1
+t "slots: the shift stops at the first gap, the window past it stays put (got: $(widx slots-$$ ssess))" test "$(widx slots-$$ ssess)" = "0:deskA 1:deskB 2:deskC 3:LN3 4:LN2 5:LN1 6:L4 7:L7 "
+sdry=$(sl "$FLEET" launch --dry-run --no-proof --dir "$T" LNX prompt "$T/prompt.txt" 2>&1)
+t "slots: the dry run names index 3 and the -b insert" has "$sdry" "-t =ssess:3 (with -b when 3 is taken"
+# two launches at once both land right after the desks, in two distinct windows
+sl "$FLEET" launch --no-proof --dir "$T" LC1 prompt "$T/prompt.txt" >/dev/null 2>&1 & scp1=$!
+sl "$FLEET" launch --no-proof --dir "$T" LC2 prompt "$T/prompt.txt" >/dev/null 2>&1 & scp2=$!
+wait "$scp1" "$scp2"
+t "slots: two launches at once take 3 and 4, the older lanes shift in order (got: $(widx slots-$$ ssess))" bash -c 'printf "%s" "$1" | grep -Eq "^0:deskA 1:deskB 2:deskC 3:LC[12] 4:LC[12] 5:LN3 6:LN2 7:LN1 8:L4 9:L7 $"' _ "$(widx slots-$$ ssess)"
+# tmux without new-window -b (older than 3.2, faked here) keeps the first free index from 3
+sl env FLEET_TMUX_NO_INSERT=1 "$FLEET" launch --no-proof --dir "$T" LO prompt "$T/prompt.txt" >/dev/null 2>&1
+t "slots: tmux without -b appends at the first free index (got: $(widx slots-$$ ssess))" bash -c 'printf "%s" "$1" | grep -q " 10:LO $"' _ "$(widx slots-$$ ssess)"
 stm kill-server >/dev/null 2>&1
-# no desks at all: a lane launch on a new session still leaves 1 and 2 free
+# no desks at all: a lane launch on a new session still leaves 1 and 2 free, and the next lane goes in front of it
 NL=$T/nodesks; mkdir -p "$NL"
 env FLEET_STATE=$NL FLEET_TMUX_SOCKET=nodesks-$$ FLEET_TMUX_SESSION=nsess "$FLEET" launch --no-proof --dir "$T" LZ prompt "$T/prompt.txt" >/dev/null 2>&1
 t "no desks: the first lane opens at index 3, beside home at 0 (got: $(widx nodesks-$$ nsess))" test "$(widx nodesks-$$ nsess)" = "0:home 3:LZ "
+env FLEET_STATE=$NL FLEET_TMUX_SOCKET=nodesks-$$ FLEET_TMUX_SESSION=nsess "$FLEET" launch --no-proof --dir "$T" LZ2 prompt "$T/prompt.txt" >/dev/null 2>&1
+t "no desks: the next lane opens at 3 and the first shifts to 4 (got: $(widx nodesks-$$ nsess))" test "$(widx nodesks-$$ nsess)" = "0:home 3:LZ2 4:LZ "
 tmux -L nodesks-$$ kill-server >/dev/null 2>&1
 
 # ---- desks up --dry-run shows the three split windows and touches nothing
