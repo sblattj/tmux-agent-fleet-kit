@@ -295,7 +295,7 @@ class Fleet(unittest.TestCase):
                                      ttl="24h")
                 self.mesh.update_decision(cid, lambda row: row.update(
                     at=_iso(now - datetime.timedelta(minutes=120)),
-                    refreshedAt=_iso(now - datetime.timedelta(minutes=60))))
+                    factsRefreshedAt=_iso(now - datetime.timedelta(minutes=60))))
                 committed = _iso(now - datetime.timedelta(minutes=minutes))
                 payload = {"ref": "refs/heads/" + branch, "before": "a" * 40, "after": "b" * 40,
                            "repository": {"full_name": "acme/widget"}, "sender": {"login": "bob"},
@@ -318,7 +318,7 @@ class Fleet(unittest.TestCase):
                 cid = self.open_call(refs=(ref,), question="Accept changes on " + ref + "?", ttl="24h")
                 self.mesh.update_decision(cid, lambda row: row.update(
                     at=_iso(now - datetime.timedelta(minutes=120)),
-                    refreshedAt=_iso(now - datetime.timedelta(minutes=60))))
+                    factsRefreshedAt=_iso(now - datetime.timedelta(minutes=60))))
                 older = dict(self.event(ref, "pr.updated"), eid="command:oss:older-" + ref,
                              at=_iso(now - datetime.timedelta(minutes=70)))
                 untimed = dict(self.event(ref, "pr.merged"), eid="command:oss:untimed-" + ref, at=missing)

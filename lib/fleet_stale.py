@@ -167,8 +167,11 @@ def match(calls, events, now=None):
                 continue  # the call was asked after this change: its claims already saw it
             event_type = str(_get(ev, "type") or "changed")
             matched_refs = refs
-            if (pinned in keys and event_type.startswith(("pr.comment", "pr.review", "pr.approved", "pr.changes_requested"))
-                    and not any(ref == pinned for _, ref in refs)):
+            if pinned in keys and event_type == "pr.review_requested":
+                matched_refs = [(claim, ref) for claim, ref in refs if ref != pinned]
+            pin_activity = event_type == "pr.review" or event_type.startswith(
+                ("pr.comment", "pr.review.", "pr.approved", "pr.changes_requested"))
+            if pinned in keys and pin_activity and not any(ref == pinned for _, ref in refs):
                 matched_refs = refs + [("subject", pinned)]
             for k, ref in matched_refs:
                 if ref not in keys:
@@ -677,17 +680,24 @@ def stale_by_call(ledger_path, open_ids=None):
 
 def facts_refreshed_at(row):
     """A WATCH pin check does not verify the claims that support the call."""
-    if row.get("refreshedBy") == "WATCH":
-        return row.get("factsRefreshedAt")
-    return row.get("factsRefreshedAt", row.get("refreshedAt"))
+    if "factsRefreshedAt" in row:
+        return row["factsRefreshedAt"]
+    # Older explicit refreshes and revisions have an audit entry. An older
+    # automatic pin check left only refreshedAt, which cannot prove a claim check.
+    joined = row.get("askers")
+    askers = [row.get("from"), *(joined if isinstance(joined, list) else [])]
+    checked = []
+    for key in ("refreshes", "revisions"):
+        entries = row.get(key)
+        if isinstance(entries, list):
+            checked.extend(entry["at"] for entry in entries if isinstance(entry, dict) and entry.get("by")
+                           and entry["by"] in askers and parse_iso(entry.get("at")))
+    return max(checked, key=parse_iso, default=None)
 
 
 def record_refresh(row, at, by, *, checked_claims=False):
     """Restart the TTL while retaining the facts baseline unless the asker rechecked it."""
-    if checked_claims:
-        row.pop("factsRefreshedAt", None)
-    else:
-        row["factsRefreshedAt"] = facts_refreshed_at(row)
+    row["factsRefreshedAt"] = at if checked_claims else facts_refreshed_at(row)
     row["refreshedAt"], row["refreshedBy"] = at, by
 
 

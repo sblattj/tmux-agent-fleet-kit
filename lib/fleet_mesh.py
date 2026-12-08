@@ -3943,7 +3943,11 @@ def clear_decision_answer_fields(row):
 
 def check_answer_facts(row, kind="pick"):
     if kind != "refuse" and _stale().current_fact_changes(row):
-        raise Refused("%s has changed facts. Review the card and ask for a revision." % row["id"])
+        did = row["id"]
+        raise Refused("%s has changed facts. The asker must recheck the claims, then run "
+                      "`fleet decisions refresh-call %s` if they still hold, or "
+                      "`fleet decisions revise %s ... --why ...` to update the call. Review the new card before answering."
+                      % (did, did, did))
 
 
 def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=None, recorded=False):
@@ -4101,6 +4105,12 @@ def answer_delivery_identity(row):
             len(row.get("earlierAnswers") or [])]
 
 
+def decision_answer_line(cid, answer, note="", kind=None):
+    labels = (["refused"] if kind == "refuse" else []) + ([note] if note else [])
+    suffix = " (%s)" % "; ".join(labels) if labels else ""
+    return "[answer %s]%s %s" % (cid, suffix, answer)
+
+
 def queue_decision_delivery(row, sender, note="", *, desk_relay=False, relayed_to=(), askers=None):
     """Capture the answer and all owed inbox writes in the caller's store transaction."""
     identity = answer_delivery_identity(row)
@@ -4116,7 +4126,7 @@ def queue_decision_delivery(row, sender, note="", *, desk_relay=False, relayed_t
                 lanes[lane].update(inbox=True, wake=True, result="delivered manually to " + lane)
     row["answerDelivery"] = {
         "key": uuid.uuid4().hex, "identity": identity, "from": sender, "note": note,
-        "text": "[answer %s]%s %s" % (row["id"], " (%s)" % note if note else "", row["answer"]),
+        "text": decision_answer_line(row["id"], row["answer"], note, row.get("answerKind")),
         "lanes": lanes,
     }
 

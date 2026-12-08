@@ -455,6 +455,7 @@ class TestWatchRechecksPinnedPr(TtlBase):
         self.assertEqual(row["refreshedBy"], "WATCH")
         self.assertEqual(row["subject"]["headSha"], HEAD1)
         self.assertEqual(row["subject"]["pinnedAt"], row["refreshedAt"])
+        self.assertIsNone(row.get("factsRefreshedAt"))
         self.assertEqual(res.get("recheckRefreshed"), 1, res)
         self.assertIn("recheck %s: subject acme/widget#12 unchanged" % cid, self.watch_log())
 
@@ -480,7 +481,8 @@ class TestWatchRechecksPinnedPr(TtlBase):
         cid = self.open_pinned()
         ref = "acme/other#9"
         self.set_row(cid, claims=[{"id": "c1", "text": "Related PR", "refs": [ref]}],
-                     refreshedAt=iso_ago(4), refreshedBy="pr-acme-widget-12")
+                     refreshedAt=iso_ago(4), refreshedBy="pr-acme-widget-12",
+                     factsRefreshedAt=iso_ago(4))
         self.assertEqual(self.run_stale().get("recheckRefreshed"), 1)
         now = stale.utcnow()
         event = {"ref": ref, "eid": "delayed", "type": "pr.updated", "at": iso_ago(1)}
@@ -492,6 +494,45 @@ class TestWatchRechecksPinnedPr(TtlBase):
             self.assertFalse(result["isError"], result)
             result = self.answer(cid, "a")
             self.assertEqual(not result["isError"], answerable, result)
+
+    def test_asker_refresh_and_revise_clear_checked_claims(self):
+        self.roster["WATCH"] = {"name": "WATCH", "cli": "claude", "mode": "watch", "pane": "%7"}
+        self.write_roster()
+        ref = "acme/other#9"
+        for asker in ("WATCH", "lane-a", "DECISIONS"):
+            for pinned in (False, True):
+                for verb in ("refresh", "revise"):
+                    with self.subTest(asker=asker, pinned=pinned, verb=verb):
+                        question = "Review the related request"
+                        cid = self.open_pr_call(subject=pinned, hours=1, question=question, **{"from": asker})
+                        self.set_row(cid, claims=[{"id": "c1", "text": "Related PR", "refs": [ref]}])
+                        now = stale.utcnow()
+                        self.eng._stale([{"ref": ref, "eid": cid + "-change", "type": "pr.updated",
+                                          "at": stale.iso(now - datetime.timedelta(minutes=1))}], now, {})
+                        refused = self.answer(cid, "a")
+                        self.assertTrue(refused["isError"], refused)
+                        self.assertIn("changed facts", self.text(refused))
+                        args = {"id": cid, "from": asker}
+                        if verb == "revise":
+                            args.update(question=question + " after checking the new commit.", why="Checked the new commit")
+                        checked = mesh.call_tool("decision_" + verb, args)
+                        self.assertFalse(checked["isError"], checked)
+                        row = self.rows()[cid]
+                        self.assertFalse(stale.current_fact_changes(row))
+                        self.assertEqual(row.get("factsRefreshedAt"), row["refreshedAt"])
+                        answered = self.answer(cid, "a")
+                        self.assertFalse(answered["isError"], answered)
+
+    def test_reviewer_request_does_not_block_a_pinned_call(self):
+        for claims in ([], [{"id": "c1", "text": "Pinned PR", "refs": ["acme/widget#12"]}]):
+            with self.subTest(claims=claims):
+                cid = self.open_pr_call(hours=1)
+                self.set_row(cid, claims=claims)
+                now = stale.utcnow()
+                self.eng._stale([{"ref": "acme/widget#12", "eid": cid + "-reviewer-added",
+                                  "type": "pr.review_requested", "at": stale.iso(now)}], now, {})
+                result = self.answer(cid, "a")
+                self.assertFalse(result["isError"], result)
 
     def test_new_head_sends_a_recheck_naming_the_change(self):
         cid = self.open_pinned()
