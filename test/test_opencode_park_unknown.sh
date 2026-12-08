@@ -62,6 +62,8 @@ bad "a list of numbers for the status" "[1] /session/status" "no readable sessio
 bad "HTTP error for the messages" "500 /message" "can't be read yet"
 bad "a web page for the messages" "html /message" "can't be read yet"
 bad "no user message yet" "[] /message" "can't be read yet"
+printf '/session/status' > "$FLEET_STATE/oc-stall"; park ONE; rm -f "$FLEET_STATE/oc-stall"
+refused "a status that never comes" ONE "didn't answer"
 full=$(jq -nc '[range(100) | {id:"ses_F\(.)", directory:"/elsewhere", time:{created:9999999999999}}]')
 bad "a full list that doesn't reach back to the launch" "$full /session" "lists only newer sessions"
 mv "$FLEET_STATE/launch/ONE.txt" "$T/ONE.kept"; park ONE; mv "$T/ONE.kept" "$FLEET_STATE/launch/ONE.txt"

@@ -34,6 +34,11 @@ row() { jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$R"; }
 
 cat > "$T/tool.py" <<'PY'
 import os, signal, sys, time
+if sys.argv[1] == "tidy":  # cleans up after itself on TERM, which a KILL would not let it
+    def term(*_):
+        open(sys.argv[2] + ".tidied", "w").close()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, term)
 if sys.argv[1] == "stubborn":
     for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(s, signal.SIG_IGN)
@@ -170,6 +175,70 @@ t "late survivor: park exits non-zero" test "$rc" -ne 0
 t "late survivor: park names it" has "$out" "pid ${late:-not known}"
 t "late survivor: the row is not parked" test "$(row LATE2 status)" != parked
 [ -z "$late" ] || kill -KILL "$late" 2>/dev/null
+mv "$T/cli0.py" "$T/cli.py"
+
+# ---- (5) a recorded pid that is another process by now is not the lane's. The same process keeps its start time when it turns
+# into another command, and its command line when the start time reads a second off
+. "$(dirname "$LC")/../lib/fleet_procs.sh"
+sleep 300 & by=$!
+for i in $(seq 1 100); do id=$(proc_id "$by"); case $id in *$'\tsleep 300') break ;; esac; sleep 0.1; done  # bash until it runs sleep
+start=${id%%$'\t'*} args=${id#*$'\t'}
+t "same process: same start time, another command line" same_proc "$by" "$start" "another command"
+t "same process: same command line, another start time" same_proc "$by" "Thu Jan 1 00:00:00 2026" "$args"
+t "another process: neither is the same" bash -c '. "$1"; ! same_proc "$2" "Thu Jan 1 00:00:00 2026" "another command"' _ "$(dirname "$LC")/../lib/fleet_procs.sh" "$by"
+lane OLD codex plain
+jq --arg l "$by"$'\tThu Jan 1 00:00:00 2026\tanother command' '.OLD.parkLeft = $l' "$R" > "$R.t" && mv "$R.t" "$R"
+out=$("$LC" park OLD --no-compact 2>&1); rc=$?
+eq "a pid from an earlier park that is another process now: park exits 0" "0 parked" "$rc $(row OLD status)"
+t "and that process still runs" builtin kill -0 "$by"
+builtin kill -KILL "$by" 2>/dev/null; wait "$by" 2>/dev/null
+
+# ---- (6) a command gets TERM and time to clean up before it gets KILL
+lane TIDY codex tidy
+out=$("$LC" park TIDY --no-compact 2>&1); rc=$?
+eq "tidy command: park exits 0" "0 parked" "$rc $(row TIDY status)"
+t "tidy command: it could clean up" test -e "$T/TIDY.pid.tidied"
+
+# ---- (7) a command the CLI starts after the first look, when it gets the C-c, and whose CLI only goes with its pane
+mv "$T/cli.py" "$T/cli0.py"
+cat > "$T/cli.py" <<'PY'
+import signal, subprocess, sys, time
+def start(*_):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    subprocess.Popen([sys.executable] + sys.argv[1:3] + [sys.argv[3] + ".second"], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+signal.signal(signal.SIGINT, start)
+open(sys.argv[3], "w").write("0")
+while True:
+    time.sleep(1)
+PY
+lane AFTER codex stubborn
+out=$("$LC" park AFTER --no-compact 2>&1); rc=$?
+second=$(waitpid "$T/AFTER.pid.second")
+t "command started on the C-c: setup: it was started" test -n "$second"
+eq "command started on the C-c: park exits 0" "0 parked" "$rc $(row AFTER status)"
+t "command started on the C-c: it is gone" gone "${second:-$$}"
+[ -z "$second" ] || builtin kill -KILL "$second" 2>/dev/null
+
+# ---- (8) a park started inside the lane ends the lane and not itself
+cat > "$T/cli.py" <<PY
+import os, subprocess, sys, time
+open(sys.argv[3], "w").write(str(os.getpid()))
+while not os.path.exists("$T/go"):
+    time.sleep(0.1)
+env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME", "TMUX", "TMUX_PANE")}
+subprocess.Popen(["bash", "-c", '"\$0" park SELF --no-compact > "$T/self.out" 2>&1; echo \$? > "$T/self.rc"', "$LC"], env=env,
+                 start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    time.sleep(300)
+except KeyboardInterrupt:
+    pass
+PY
+lane SELF codex plain
+: > "$T/go"
+for i in $(seq 1 300); do [ "$(row SELF status)" != parked ] && [ ! -s "$T/self.rc" ] || break; sleep 0.1; done
+eq "a park inside the lane finishes" parked "$(row SELF status)"
+t "and the lane's CLI is gone" gone "$tool"
 mv "$T/cli0.py" "$T/cli.py"
 
 echo "---"
