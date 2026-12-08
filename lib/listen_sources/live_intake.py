@@ -455,14 +455,15 @@ class Intake:
             if state == "delivered":
                 meta["delivered_seq"] = meta["transfer_seq"]
                 self._clear_transfer(meta)
-                meta.pop("retry_count", None)
-                meta.pop("queue_after", None)
+                for field in ("retry_count", "queue_after", "owed_since", "forward_detail"):
+                    meta.pop(field, None)
                 self._save(call_id, meta)
                 xfer = None
             elif state == "failed" or now - meta.get("transfer_at", now) >= relay_file.expire_s():
                 offered_to = meta.get("transfer_capability", capability)
                 self._clear_transfer(meta)
                 detail = receipt.get("detail", "")
+                meta["forward_detail"] = detail or "no answer"
                 if self._permanent_refusal(detail):
                     meta["refused_capability"] = offered_to
                     self._save(call_id, meta)
@@ -475,14 +476,46 @@ class Intake:
             # Persist the selected prefix and transfer id before publishing the spool.
             xfer = uuid.uuid4().hex
             meta.update(transfer=xfer, transfer_seq=rows[-1]["seq"], transfer_at=now, transfer_capability=capability)
+            meta.setdefault("owed_since", now)
             self._save(call_id, meta)
         try:
             with tempfile.TemporaryDirectory(dir=self.root) as stage:
                 path = Path(stage) / RELAY_FILE
                 self._write(path, encode(rows[:meta["transfer_seq"] + 1]))
                 relay_file.send_file(SENDER, RELAY_TARGET + "@" + destination, [str(path)], xfer=xfer)
-        except (ValueError, OSError):
+        except (ValueError, OSError) as exc:
+            meta["forward_detail"] = str(exc)
             self._forward_later(call_id, meta, now)
+
+    def waiting(self):
+        """[(call_id, fleet, since, detail)] of calls another fleet has not confirmed. Damaged ones are left out."""
+        found = []
+        for path in sorted((self.root / "meta").glob("*.json")):
+            try:
+                meta = self._meta(path.stem)
+                rows = self._rows(path.stem) if meta and meta["destination"] else None
+                if rows and self._owed(meta, rows):
+                    since = meta.get("owed_since", self._call_path(path.stem).stat().st_mtime)
+                    found.append((path.stem, meta["destination"], since, meta.get("forward_detail")))
+            except (OSError, *CONTENT_ERRORS):
+                continue
+        return found
+
+    def keep_here(self, fleet):
+        """Stop waiting for a fleet. Its unconfirmed calls become this fleet's own. Returns their ids."""
+        with self.locked():
+            kept = [call_id for call_id, owner, _, _ in self.waiting() if owner == fleet]
+            for call_id in kept:
+                meta = self._meta(call_id)
+                if meta.get("transfer"):
+                    relay_file.stop_transfer(meta["transfer"], "kept on this fleet")
+                self._clear_transfer(meta)
+                for field in ("queue_after", "retry_count", "forward_failed", "refused_capability", "owed_since",
+                              "forward_detail"):
+                    meta.pop(field, None)
+                meta.update(destination=None, kept_at=time.time())  # retention counts from here
+                self._save(call_id, meta)
+        return kept
 
     @staticmethod
     def _owed(meta, rows):
@@ -565,6 +598,7 @@ class Intake:
         retained_at = max(snapshot_at, activity)
         if end:
             retained_at = max(snapshot_at, dict(meta.get("relay_gaps", [])).get(len(source_rows), 0))
+        retained_at = max(retained_at, meta.get("kept_at", 0))
         if now - retained_at > self.retention and not self._owed(meta, source_rows):
             self._delete_call(call_id, meta)
             return

@@ -2052,6 +2052,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     _check_name(to)
     if to.upper() == "LIVE-INTAKE":
         raise ValueError("LIVE-INTAKE is reserved for live transcript files")
+    if to.upper() == "INBOX-INTAKE":
+        raise ValueError("INBOX-INTAKE is reserved for routed mail and chat")
     mapped = live_name(to)
     if mapped != to:
         log("deliver %s -> %s mapped to %s (retired desk name)" % (frm, to, mapped))

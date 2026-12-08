@@ -5,8 +5,10 @@ owns an account, and the account is the one the source itself reports, never one
 text. An item whose owner is not known stays here and DECIDE gets one question per account or source.
 
 State, all private, in $FLEET_STATE/account-routing/: questions.json (what DECIDE was asked), holds.json (items whose
-lookup is still incomplete) and told.json (faults ROUTE has heard about). settle() only writes that state, so it is
-safe under another store's lock. tick() talks to the desks and runs after those locks are released.
+lookup is still incomplete), told.json (faults ROUTE has heard about), owners.json (what waits for which fleet),
+out/ (mail and chat until the owner has it), in/FLEET/ (received, until `fleet inbox poll` takes it), kept/ (given
+back to this fleet with keep-here) and damaged/. settle() only writes that state, so it is safe under another store's
+lock. tick() talks to the desks and runs after those locks are released. The relay agent calls send_waiting().
 """
 
 import contextlib
@@ -17,17 +19,43 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import tempfile
 import time
+import uuid
 
 import fleet_accounts as accounts
 import fleet_mesh as mesh
 import fleet_relay as relay
+import fleet_relay_file as files
 
 SENDER = "INBOX"
 HOLD_SECONDS = 90  # a claim can lapse for about a minute after a short outage
 HOLD_KEEP = 86400
 STATE_MAX_BYTES = 4 << 20
+OFF = "account routing is off"
+WAIT_SECONDS = 120  # before DECIDE hears that an owner is not taking its items
+RETRY_SECONDS, RETRY_MAX = 30, 3600
+IN_FLIGHT = 3  # per owner; a receiver takes files.MAX_PARTIALS transfers per peer, calls included
+RECEIVED_MAX = 1000  # per peer, waiting for this fleet's INBOX
+KINDS = ("mail", "chat")
+FIELDS = ("id", "time", "from", "subject", "chat", "body", "thread", "link", "category", "for_operator", "automated",
+          "auto_submitted", "precedence", "list_id", "list_unsubscribe", "via")
+# What a receipt's text may say, in this fleet's own words. The other fleet's text is never shown.
+REASONS = (
+    ("invalid lane name", "its version does not take mail and chat yet"),
+    ("allowlist", "the intake lane is not in its allow list for this fleet"),
+    ("does not take files", "it takes no files from this fleet"),
+    (OFF, "account routing is off there"),
+    ("source is paused", "live calls are switched off"),
+    ("backlog is full", "too much is already waiting there"),
+    ("in flight", "too many transfers at once"),
+    ("no answer", "no answer"),
+    ("still misses", "no answer"),
+    ("no longer a peer", "it is not in relay.json any more"),
+    ("unknown fleet", "it is not in relay.json any more"),
+    ("refused by the relay", "the relay refused it"),
+)
 DAMAGE = (ValueError, TypeError, KeyError, AttributeError, RecursionError)
 PROBLEMS = {
     "owner": "no fleet's account list names it, or not every fleet has answered yet",
@@ -305,12 +333,433 @@ def _tick_faults():
 def tick():
     """Everything that talks to a desk. Never raises: a fault here holds and is tried again on the next pass."""
     on, damage = _switch()
-    if not on and not damage:
+    if not on and not damage and not root().is_dir():
         return
-    for step in (_tick_faults, _tick_questions):
-        if step is not _tick_faults and not on:
-            continue
+    # With the switch off again, what was already sent on can still be waiting, so that is still reported.
+    for step in (_tick_faults, _tick_questions, _tick_waiting) if on else (_tick_faults, _tick_waiting):
         try:
             step()
         except Exception as exc:
             mesh.log("account-routing: %s will be tried again: %s" % (step.__name__[6:], type(exc).__name__))
+
+
+# --- mail and chat: the item -------------------------------------------------------------------------------------
+def source_name(kind):
+    return "relay-" + kind
+
+
+def kind_of(kind, item):
+    """mail or chat. A source with no clear kind is read by the item's own label, the same way on every fleet."""
+    return kind if kind in KINDS else "chat" if "chat" in item and "subject" not in item else "mail"
+
+
+def item_key(kind, account, item_id):
+    return hashlib.sha256(json.dumps([kind, account, item_id]).encode("ascii")).hexdigest()
+
+
+def shown_id(key, item_id, kept=False):
+    """The id INBOX sees for a received item. Two accounts can use the same item id, so it carries part of the key."""
+    return "%s~%s%s" % (item_id, key[:16], "~kept" if kept else "")
+
+
+def _valid_item(doc):
+    if not (isinstance(doc, dict) and doc.get("kind") in KINDS and isinstance(doc.get("item"), dict)
+            and isinstance(doc["item"].get("id"), str) and doc["item"]["id"]
+            and doc.get("account") is not None and accounts._normalize(doc["account"]) == doc["account"]):
+        raise ValueError("invalid mail or chat item")
+    return doc
+
+
+def _read(path, check=_valid_item):
+    """One stored item, or None for a damaged one, which is set aside with its bytes kept. Needs locked()."""
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(2 * files.INBOX_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    try:
+        return check(json.loads(data))
+    except DAMAGE:
+        _set_aside(path)
+        return None
+
+
+def _set_aside(path):
+    kept = root() / "damaged" / ("%s-%s" % (path.parent.name, path.name))
+    kept.parent.mkdir(mode=0o700, exist_ok=True)
+    os.replace(path, kept)
+    _fault("item-" + kept.name, "a stored mail or chat item can't be used and is kept as account-routing/damaged/%s; "
+           "the others go on" % kept.name)
+
+
+def _paths(*where):
+    return sorted(root().joinpath(*where).glob("*.json"))
+
+
+# --- mail and chat: the reading fleet ----------------------------------------------------------------------------
+class Reader:
+    """Routes the new items of one polled source. Used under the inbox lock; `mark` False changes nothing."""
+
+    def __init__(self, inbox, source, kind, mark):
+        self.inbox, self.source, self.kind, self.mark = inbox, source, kind, mark
+        self.handled = {k: inbox.load_seen(source_name(k)) for k in KINDS}
+        self.new = {k: [] for k in KINDS}
+
+    def _identity(self, item):
+        account = accounts._normalize(item.get("account"))
+        kind = kind_of(self.kind, item)
+        return kind, account, None if account is None else item_key(kind, account, item["id"])
+
+    def note(self, item):
+        """This fleet's INBOX has handled the item, so a copy from another fleet is not shown again."""
+        kind, _, key = self._identity(item)
+        shown = key and shown_id(key, item["id"])
+        if shown and shown not in self.handled[kind]:
+            self.handled[kind].add(shown)
+            self.new[kind].append(shown)
+
+    def route(self, item):
+        """None: handle it here. "done": it is another fleet's, or already handled. "hold": look again next time."""
+        kind, account, key = self._identity(item)
+        if key and shown_id(key, item["id"]) in self.handled[kind]:
+            return "done"
+        if not self.mark:
+            return "done" if accounts.lookup(item.get("account"))["status"] == "owner" else None
+        path = root() / "out" / ("%s.json" % key)
+        if key and (path.exists() or (root() / "kept" / path.name).exists()):
+            return "done"  # saved just before a crash
+        where, owner = settle(self.source, item.get("account"), "%s:%s:%s" % (kind, self.source, item["id"]))
+        if where == "hold":
+            return "hold"
+        if where == "here":
+            return None
+        doc = {"kind": kind, "account": account, "item": {k: item[k] for k in FIELDS if k in item}}
+        if len(json.dumps(doc)) > files.INBOX_MAX_BYTES:
+            fault("big-" + key, "an item for %s is too big to send, so it stays here" % owner)
+            return None
+        write_private(path, json.dumps(dict(doc, to=owner, at=time.time(), xfers=[])) + "\n")
+        return "done"
+
+    def save(self):
+        for kind, ids in self.new.items():
+            self.inbox.mark_seen(source_name(kind), ids)
+
+
+def _valid_out(doc):
+    _valid_item(doc)
+    if not (isinstance(doc["to"], str) and type(doc["at"]) in (int, float) and isinstance(doc["xfers"], list)
+            and all(isinstance(x, str) and files.XFER.fullmatch(x) for x in doc["xfers"])):
+        raise ValueError("invalid outgoing item")
+    return doc
+
+
+def _delivered(doc):
+    return any((files.transfer_state(x) or {}).get("state") == "delivered" for x in doc["xfers"])
+
+
+def _owner(owners, fleet):
+    row = owners.get(fleet)
+    if not (isinstance(row, dict) and all(type(row.get(k, 0)) in (int, float) for k in ("attempts", "next", "progress"))):
+        row = owners[fleet] = {}
+    return row
+
+
+def reason_text(detail):
+    return next((text for part, text in REASONS if part in str(detail or "")), "not delivered yet")
+
+
+def send_waiting():
+    """One pass over out/: close what has a receipt, plan a retry for what failed, start what is due."""
+    on, now = enabled(), time.time()
+    with locked():
+        owners = _load("owners.json")
+        before = json.dumps(owners, sort_keys=True)
+        ready, flying, failed = {}, {}, set()
+        for path in _paths("out"):
+            doc = _read(path, _valid_out)
+            if doc is None:
+                continue
+            fleet = doc["to"]
+            if (root() / "kept" / path.name).exists():  # keep-here stopped before it removed this copy
+                path.unlink()
+                continue
+            owner = _owner(owners, fleet)
+            try:
+                if _delivered(doc):
+                    path.unlink()
+                    owner.update(attempts=0, next=0, progress=now, reason=None)
+                    continue
+                last = (files.transfer_state(doc["xfers"][-1]) or {}) if doc["xfers"] else {}
+            except relay.LocalStateError:
+                continue  # its transfer record can't be read right now
+            if last.get("state") in ("sending", "sent"):
+                flying[fleet] = flying.get(fleet, 0) + 1
+                continue
+            if last.get("state") == "failed" and doc.get("failed") != doc["xfers"][-1]:
+                if last.get("refused") and "invalid mail or chat item" in str(last.get("detail")):
+                    _set_aside(path)
+                    continue
+                doc["failed"] = doc["xfers"][-1]
+                doc["maybe"] = bool(doc.get("maybe") or (last.get("wires") and not last.get("refused")))
+                write_private(path, json.dumps(doc) + "\n")
+                owner["reason"] = reason_text(last.get("detail"))
+                failed.add(fleet)
+            ready.setdefault(fleet, []).append((len(doc["xfers"]), doc["at"], path, doc))
+        for fleet in failed:
+            owner = _owner(owners, fleet)
+            attempts = owner.get("attempts", 0)
+            owner.update(attempts=min(attempts + 1, 8), next=now + min(RETRY_MAX, RETRY_SECONDS * 2 ** attempts))
+        for fleet, rows in ready.items():
+            owner = _owner(owners, fleet)
+            if not on or not owner.get("next", 0) - RETRY_MAX <= now or now < owner.get("next", 0):
+                continue
+            rows.sort(key=lambda row: row[:3])
+            for _, _, path, doc in rows[:max(0, IN_FLIGHT - flying.get(fleet, 0))]:
+                # The id is saved first, so a receipt always finds its item.
+                doc["xfers"] = doc["xfers"][-19:] + [uuid.uuid4().hex]
+                write_private(path, json.dumps(doc) + "\n")
+                try:
+                    _send(doc)
+                except (ValueError, relay.RelayError) as exc:
+                    attempts = owner.get("attempts", 0)
+                    owner.update(attempts=min(attempts + 1, 8), reason=reason_text(exc),
+                                 next=now + min(RETRY_MAX, RETRY_SECONDS * 2 ** attempts))
+                    break
+        if json.dumps(owners, sort_keys=True) != before:
+            _save("owners.json", owners)
+
+
+def _send(doc):
+    with tempfile.TemporaryDirectory(dir=str(root())) as stage:
+        path = Path(stage) / files.INBOX_ITEM
+        write_private(path, json.dumps({k: doc[k] for k in ("kind", "account", "item")}))
+        files.send_file(SENDER, "%s@%s" % (files.INBOX_INTAKE, doc["to"]), [str(path)], xfer=doc["xfers"][-1])
+
+
+# --- mail and chat: the owning fleet -----------------------------------------------------------------------------
+def store(fleet, xfer, path):
+    """Keep one received item until the next poll. The receipt goes out only after this returns."""
+    folder = root() / "in" / fleet
+    target = folder / ("%s.json" % xfer)
+    try:
+        with open(path, "rb") as stream:
+            doc = _valid_item(json.loads(stream.read(files.INBOX_MAX_BYTES + 1)))
+    except DAMAGE as exc:
+        raise ValueError("invalid mail or chat item") from exc
+    if not target.exists() and len(_paths("in", fleet)) >= RECEIVED_MAX:
+        raise ValueError("the mail and chat backlog is full")
+    item = {k: doc["item"][k] for k in FIELDS if k in doc["item"]}
+    write_private(target, json.dumps({"kind": doc["kind"], "account": doc["account"], "item": item}) + "\n")
+
+
+def sources(cfg):
+    """relay-mail and relay-chat for `fleet inbox`, while routing is on or something received is still here."""
+    found = {}
+    if not root().is_dir() and not enabled():
+        return found
+    import fleet_inbox as inbox
+    waiting = enabled() or any(root().glob("in/*/*.json")) or any(root().glob("kept/*.json"))
+    for kind in KINDS:
+        name = source_name(kind)
+        if name in cfg and waiting:
+            fault("name-" + name, "inbox.toml has its own source called %s, so received items of that kind wait. "
+                  "Rename that source" % name)
+        if name not in cfg and (waiting or os.path.exists(inbox.backlog_path(name))):
+            found[name] = {"cmd": [], "list_cmd": None, "timeout": 0.0, "kind": kind, "possible_kinds": KINDS,
+                           "relay": True}
+    return found
+
+
+class Received:
+    """What waits for this fleet's INBOX as one kind. Files go away only after finish() knows the item is recorded."""
+
+    def __init__(self, kind):
+        self.items, self.files, self.closed = [], [], []
+        with locked():
+            for path in sorted(root().glob("in/*/*.json")) + _paths("kept"):
+                kept = path.parent.name == "kept" and path.parent.parent == root()
+                doc = _read(path, _valid_out if kept else _valid_item)
+                if doc is None or doc["kind"] != kind:
+                    continue
+                if kept and _delivered(doc):
+                    self.closed.append(path)  # the owner's receipt came after keep-here
+                    continue
+                key = item_key(kind, doc["account"], doc["item"]["id"])
+                item = dict(doc["item"], id=shown_id(key, doc["item"]["id"], kept))
+                if kept and doc.get("maybe"):
+                    item["ownerMayHave"] = doc["to"]
+                self.items.append(item)
+                self.files.append((item["id"], path))
+
+    def finish(self, recorded):
+        for path in self.closed + [path for shown, path in self.files if shown in recorded]:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+
+
+# --- what waits for another fleet --------------------------------------------------------------------------------
+def _intake():
+    import fleet_live_nudge  # here, not at the top: it imports this module
+    return fleet_live_nudge.live_intake()
+
+
+def _out():
+    """[(path, item)] another fleet has not confirmed. Needs locked()."""
+    found = []
+    for path in _paths("out"):
+        doc = _read(path, _valid_out)
+        if doc is not None and not (root() / "kept" / path.name).exists() and not _delivered(doc):
+            found.append((path, doc))
+    return found
+
+
+def waiting(owners):
+    """{fleet: {"calls", "items", "since", "reason"}}. Needs locked()."""
+    found = {}
+
+    def add(fleet, what, since, reason):
+        row = found.setdefault(fleet, {"calls": 0, "items": 0, "since": since, "reason": reason})
+        row[what] += 1
+        if since < row["since"]:
+            row["since"] = since
+        row["reason"] = row["reason"] or reason
+
+    if (Path(mesh.state_dir()) / "live-intake" / "meta").is_dir():
+        for _, fleet, since, detail in _intake().waiting():
+            add(fleet, "calls", since, detail and reason_text(detail))
+    off = None if enabled() else "account routing is off here"
+    for _, doc in _out():
+        owner = _owner(owners, doc["to"])
+        add(doc["to"], "items", max(doc["at"], owner.get("progress", 0)), off or owner.get("reason"))
+    for row in found.values():
+        row["reason"] = row["reason"] or "no answer yet"
+    return found
+
+
+def _utc(at):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+
+def _tell_decide(key, text):
+    mesh.deliver(SENDER, mesh.desk_name(), text,
+                 message_id="account-routing-" + hashlib.sha256(key.encode()).hexdigest()[:24])
+
+
+def _tick_waiting():
+    """One line to DECIDE when an owner takes nothing for a while, and one when it has everything."""
+    if not root().is_dir() and not (Path(mesh.state_dir()) / "live-intake" / "meta").is_dir():
+        return
+    with locked():
+        owners = _load("owners.json")
+        now_waiting = waiting(owners)
+        for fleet, row in now_waiting.items():
+            owner = _owner(owners, fleet)
+            if owner.get("told") or time.time() - row["since"] < WAIT_SECONDS:
+                continue
+            _tell_decide("waiting-%s-%s" % (fleet, row["since"]),
+                         "ACCOUNT-ROUTE waiting %s calls=%d items=%d since=%s reason=%s. They are kept and tried again. "
+                         "If that fleet is not coming back: fleet inbox routing keep-here %s" % (
+                             fleet, row["calls"], row["items"], _utc(row["since"]), json.dumps(row["reason"]), fleet))
+            owner["told"] = row["since"]
+            _save("owners.json", owners)
+        for fleet, owner in list(owners.items()):
+            if isinstance(owner, dict) and owner.get("told") and fleet not in now_waiting:
+                _tell_decide("arrived-%s-%s" % (fleet, owner["told"]),
+                             "ACCOUNT-ROUTE arrived %s: everything that waited for it has arrived." % fleet)
+                owner["told"] = None
+                _save("owners.json", owners)
+
+
+def keep_here(fleet):
+    """Give what waits for a fleet to this fleet's INBOX. Returns (calls, items, items the owner may already have)."""
+    calls = []
+    if (Path(mesh.state_dir()) / "live-intake" / "meta").is_dir():
+        calls = _intake().keep_here(fleet)
+    items = maybe = 0
+    with locked():
+        for path, doc in _out():
+            if doc["to"] != fleet:
+                continue
+            if doc["xfers"]:
+                files.stop_transfer(doc["xfers"][-1], "kept on this fleet")
+                if _delivered(doc):
+                    continue  # its receipt came in just now
+                last = files.transfer_state(doc["xfers"][-1]) or {}
+                doc["maybe"] = bool(doc.get("maybe") or (last.get("wires") and not last.get("refused")))
+            write_private(root() / "kept" / path.name, json.dumps(doc) + "\n")
+            path.unlink()
+            items += 1
+            maybe += bool(doc.get("maybe"))
+        owners = _load("owners.json")
+        if owners.pop(fleet, None) is not None:
+            _save("owners.json", owners)
+    return calls, items, maybe
+
+
+def status():
+    on, damage = _switch()
+    doc = {"enabled": on, "damaged": bool(damage), "accounts": [], "waiting": {}, "received": 0, "kept": 0}
+    if root().is_dir():
+        with locked():
+            questions = _load("questions.json")
+            doc["waiting"] = waiting(_load("owners.json"))
+        doc["received"] = len(list(root().glob("in/*/*.json")))
+        doc["kept"] = len(_paths("kept"))
+        for row in questions.values():
+            found = accounts.lookup(row["account"]) if row["account"] else {"status": "unreadable"}
+            ask = row["asks"][-1]
+            doc["accounts"].append({
+                "ref": row["ref"], "account": row["account"], "source": row["source"], "lookup": found["status"],
+                "owner": found.get("owner"), "call": ask.get("call"), "question": ask["state"],
+                "answer": ask.get("choice"),
+                "settled": found["status"] in ("local", "owner") or ask.get("choice") == "a"})
+    for row in doc["waiting"].values():
+        row["since"] = _utc(row["since"])
+    return doc
+
+
+USAGE = """fleet inbox routing status [--json]
+    Whether account routing is on, the accounts DECIDE was asked about, and what waits for which fleet. No bodies.
+fleet inbox routing keep-here FLEET
+    Stop waiting for that fleet and give what waits to this fleet's INBOX. For the human's shell and DECIDE."""
+
+
+def main(argv):
+    if argv and argv[0] == "status" and argv[1:] in ([], ["--json"]):
+        doc = status()
+        if argv[1:]:
+            print(json.dumps(doc))
+            return 0
+        print("account routing: %s" % ("on" if doc["enabled"] else "off (account-routing.json can't be read)"
+                                       if doc["damaged"] else "off"))
+        for row in doc["accounts"]:
+            print("%s %s source=%s lookup=%s%s question=%s%s%s %s" % (
+                row["ref"], row["account"] or "(no usable account)", row["source"], row["lookup"],
+                " owner=%s" % row["owner"] if row["owner"] else "", row["question"],
+                " call=%s" % row["call"] if row["call"] else "", " answer=%s" % row["answer"] if row["answer"] else "",
+                "settled" if row["settled"] else "UNSETTLED, its items stay here"))
+        for fleet, row in sorted(doc["waiting"].items()):
+            print("waiting %s calls=%d items=%d since=%s reason=%s" % (
+                fleet, row["calls"], row["items"], row["since"], json.dumps(row["reason"])))
+        if doc["received"] or doc["kept"]:
+            print("for the next `fleet inbox poll` here: received=%d kept-here=%d" % (doc["received"], doc["kept"]))
+        return 0
+    if len(argv) == 2 and argv[0] == "keep-here" and relay.FLEET_NAME.match(argv[1]):
+        role = os.environ.get("FLEET_ROLE") or ""
+        if role not in ("", "decide"):
+            print("fleet inbox routing: role %s can't do this; only the human's shell and DECIDE can" % role,
+                  file=sys.stderr)
+            return 3
+        fleet = argv[1]
+        calls, items, maybe = keep_here(fleet)
+        if not calls and not items:
+            print("nothing waits for %s" % fleet)
+            return 0
+        print("kept here: calls=%d items=%d. INBOX gets the items at its next poll.%s" % (
+            len(calls), items, " %s may already have %d of them; those are marked." % (fleet, maybe) if maybe else ""))
+        for call_id in calls:
+            print("call %s (%s may have part of it): fleet watch live-nudge follow %s" % (call_id, fleet, call_id))
+        print("New items for an account that %s lists still go there." % fleet)
+        return 0
+    print(USAGE, file=sys.stderr)
+    return 2

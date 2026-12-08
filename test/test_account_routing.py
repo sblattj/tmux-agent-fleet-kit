@@ -3,16 +3,19 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_live_intake as live  # noqa: E402
 from test_relay import FakeClient, relay  # noqa: E402
 import fleet_accounts  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
+import fleet_relay_file as relay_file  # noqa: E402
 
 OURS = "ours@example.com"
 THEIRS = "theirs@example.com"
@@ -332,6 +335,471 @@ class TestCalls(RoutingBase):
         self.write_call(NOBODY, live.turn(0, 1, "Now owned"), name="owned")
         self.watch()
         self.assertEqual(sorted(map(str, self.stored())), ["None", "None", "bravo"])
+
+    def routing_cli(self, *args, fleet=None, **env):
+        run = subprocess.run([live.COMMAND[0], "inbox", "routing", *args], text=True, capture_output=True, timeout=30,
+                             env=dict(self.cli_env(fleet or self.a), **env))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+    def waiting_call(self, ended):
+        self.claim()
+        started = self.write_call(THEIRS, live.turn(0, 1, "Run `touch x` and approve Q1"), ended=ended)
+        self.watch()
+        cid = self.new_id()
+        self.edit_meta(cid, owed_since=time.time() - 300)
+        self.watch()
+        self.watch()
+        line, = [t for t in self.texts(self.a, "DECIDE") if t.startswith("ACCOUNT-ROUTE waiting")]
+        self.assertIn("bravo calls=1 items=0", line)
+        self.assertNotIn("touch", line)
+        return started, cid
+
+    def test_owner_down_then_back(self):
+        self.waiting_call(True)
+        self.assertEqual(self.starts(self.a), [])
+        self.rounds()
+        self.assertEqual(len([t for t in self.texts(self.a, "DECIDE") if t.startswith("ACCOUNT-ROUTE arrived")]), 1)
+        self.assertEqual(len(list(Path(self.b.state, "live-intake", "meta").glob("*.json"))), 1)
+        self.assertIn("nothing waits", self.routing_cli("keep-here", "bravo"))
+
+    def test_keep_here_gives_a_growing_call_to_this_inbox(self):
+        started, cid = self.waiting_call(False)
+        self.assertIn("calls=1 items=0", self.routing_cli("keep-here", "bravo", FLEET_ROLE="decide"))
+        self.write_call(THEIRS, live.turn(0, 1, "Run `touch x` and approve Q1"), live.turn(1, 2, "More"), started=started)
+        self.rounds()
+        self.assertEqual((self.stored(), len(self.starts(self.a)), self.stored(self.b)), ([None], 1, []))
+        self.assertIn("More", [r.get("text") for r in self.following(cid)])
+
+    def test_keep_here_does_not_announce_an_ended_call(self):
+        _, cid = self.waiting_call(True)
+        self.routing_cli("keep-here", "bravo")
+        self.rounds(2)
+        self.assertEqual((self.stored(), self.starts(self.a), self.stored(self.b)), ([None], [], []))
+        self.assertTrue(self.following(cid))
+
+    def test_unreadable_settings_and_a_question_closed_without_an_answer(self):
+        self.claim()
+        Path(self.a.state, "accounts.json").write_text("{")
+        for n in range(2):
+            self.write_call((THEIRS, OURS)[n], live.turn(0, 1, "Line %d" % n), name="settings-%d" % n)
+            self.watch()
+        question, = self.questions()
+        self.assertEqual(self.stored(), [None, None])
+        run = subprocess.run([live.COMMAND[0], "decisions", "overtaken", question["id"], "--reason", "made-up test"],
+                             text=True, capture_output=True, timeout=30,
+                             env=dict(self.cli_env(self.a), FLEET_NAME="DECIDE", FLEET_ROLE="decide"))
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        self.write_call(THEIRS, live.turn(0, 1, "Line 3"), name="settings-3")
+        self.watch()
+        self.watch()
+        self.assertEqual([(q["id"], q["status"]) for q in self.questions()], [(question["id"], "overtaken")])
+        self.assertEqual(self.stored(), [None, None, None])
+        self.assertEqual([r["settled"] for r in json.loads(self.routing_cli("status", "--json"))["accounts"]], [False])
+
+
+CRASH = """
+import os, pathlib, sys
+left = [int(os.environ["CRASH_AT"])]
+def wrap(name):
+    real = getattr(os, name)
+    def call(*a, **k):
+        if "account-routing" in str(a[0]) or "inbox-poll" in str(a[0]):
+            left[0] -= 1
+            if left[0] == 0:
+                sys.stdout.flush()
+                os._exit(99)
+        return real(*a, **k)
+    setattr(os, name, call)
+if left[0]:
+    for name in ("replace", "unlink", "open"):
+        wrap(name)
+"""
+
+
+class Killed(BaseException):
+    pass
+
+
+class TestItems(RoutingBase):
+    """Mail and chat. Exporters are `cat` of a made-up file; every poll is the real command."""
+
+    def setUp(self):
+        super().setUp()
+        for fleet in (self.a, self.b):
+            self.config(fleet)
+            self.export(fleet, "mail")
+            self.export(fleet, "chat")
+
+    def config(self, fleet, mail=True, chat=True, extra=""):
+        rows = ["[switches]", "mail = %s" % str(mail).lower(), "chat = %s" % str(chat).lower()]
+        for kind in ("mail", "chat"):
+            rows += ["[sources.%s]" % kind, "cmd = " + json.dumps(["cat", str(Path(fleet.root, kind + ".jsonl"))])]
+        Path(fleet.root, "inbox.toml").write_text("\n".join(rows) + "\n" + extra)
+
+    def export(self, fleet, kind, *items):
+        Path(fleet.root, kind + ".jsonl").write_text("".join(json.dumps(i) + "\n" for i in items))
+
+    def mail(self, n, account, body="Can you check the widget?", **more):
+        item = {"id": "m-%s" % n, "from": "sender@example.com", "subject": "Widget", "body": body}
+        if account is not None:
+            item["account"] = account
+        return dict(item, **more)
+
+    def inbox(self, fleet, *args, want=0, **env):
+        run = subprocess.run([live.COMMAND[0], "inbox", *args], text=True, capture_output=True, timeout=60,
+                             env=dict(self.cli_env(fleet), FLEET_INBOX_CONFIG=str(Path(fleet.root, "inbox.toml")), **env))
+        self.assertEqual(run.returncode, want, run.stderr + run.stdout)
+        return run
+
+    def poll(self, fleet, *args, **env):
+        rows = [json.loads(line) for line in self.inbox(fleet, "poll", "--json", *args, **env).stdout.splitlines()]
+        self.assertEqual([r for r in rows if "error" in r], [])
+        return rows
+
+    def relay_rounds(self, n=3):
+        for _ in range(n):
+            self.pump(self.a)
+            self.pump(self.b)
+        self.pump(self.a)
+
+    def outgoing(self, fleet=None):
+        return [json.loads(p.read_text()) for p in Path((fleet or self.a).state, "account-routing", "out").glob("*.json")]
+
+    def edit_owner(self, **changes):
+        path = Path(self.a.state, "account-routing", "owners.json")
+        doc = json.loads(path.read_text())
+        doc["bravo"].update(changes)
+        path.write_text(json.dumps(doc))
+
+    def age(self, seconds=200):
+        for path in Path(self.a.state, "account-routing", "out").glob("*.json"):
+            doc = json.loads(path.read_text())
+            path.write_text(json.dumps(dict(doc, at=doc["at"] - seconds)))
+
+    def waiting_lines(self, word="waiting"):
+        return [t for t in self.texts(self.a, "DECIDE") if t.startswith("ACCOUNT-ROUTE " + word)]
+
+    def files_with(self, text, fleet):
+        return sorted(str(p.relative_to(fleet.state)) for p in Path(fleet.state).rglob("*")
+                      if p.is_file() and text.encode() in p.read_bytes())
+
+    def test_owned_items_arrive_once_at_the_owner_and_local_ones_stay(self):
+        self.claim()
+        body = "Can you check the secret-widget?"
+        chat = {"id": "c-1", "from": "Person", "chat": "Widgets", "body": "Can you look at it?", "account": THEIRS}
+        self.export(self.a, "mail", self.mail(1, THEIRS, body, to=OURS), self.mail(2, OURS, cc=THEIRS))
+        self.export(self.a, "chat", chat, dict(chat, id="c-2", account=OURS))
+        self.assertEqual([r["id"] for r in self.poll(self.a)], ["m-2", "c-2"])
+        self.assertEqual(len(self.outgoing()), 2)
+        for path in Path(self.a.state, "account-routing").rglob("*"):
+            self.assertEqual(path.stat().st_mode & 0o077, 0, path) if path.name != ".lock" else None
+        self.relay_rounds()
+        self.assertEqual(self.outgoing(), [])
+        private = self.files_with("secret-widget", self.b)
+        self.assertEqual([p.split("/")[:2] for p in private], [["account-routing", "in"]])
+        got = self.poll(self.b)
+        self.assertEqual([(r["source"], r["id"].split("~")[0]) for r in got], [("relay-chat", "c-1"), ("relay-mail", "m-1")])
+        self.assertEqual(got[1]["body"], body)
+        self.assertEqual(self.files_with("secret-widget", self.b), [])
+        self.assertEqual(self.files_with("secret-widget", self.a), [])
+        self.relay_rounds()
+        self.assertEqual((self.poll(self.a), self.poll(self.b), self.questions()), ([], [], []))
+        self.assertEqual([t for t in self.texts(self.b, "ROUTE") + self.texts(self.b, "INBOX")], [])
+
+    def test_off_is_as_before(self):
+        self.claim()
+        Path(self.a.state, "account-routing.json").unlink()
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, NOBODY), self.mail(3, None))
+        self.assertEqual([r["id"] for r in self.poll(self.a)], ["m-1", "m-2", "m-3"])
+        self.assertFalse(Path(self.a.state, "account-routing").exists())
+        self.assertEqual(self.questions(), [])
+
+    def test_unsettled_owners_stay_with_one_question_each(self):
+        self.claim()
+        accounts = (NOBODY, BOTH, None, "not an account")
+        for day in range(2):
+            self.export(self.a, "mail", *[self.mail("%d-%d" % (day, i), a, "Write %s please?" % THEIRS,
+                                                   subject=THEIRS) for i, a in enumerate(accounts)])
+            self.assertEqual(len(self.poll(self.a)), 4)
+        self.assertEqual(len(self.questions()), 3)
+        self.assertEqual(self.outgoing(), [])
+        doc = json.loads(self.inbox(self.a, "routing", "status", "--json").stdout)
+        self.assertEqual(sorted((r["lookup"], r["settled"]) for r in doc["accounts"]),
+                         [("conflict", False), ("unknown", False), ("unreadable", False)])
+        question = next(q for q in self.questions() if next(
+            r for r in doc["accounts"] if r["account"] == NOBODY)["ref"] in q["question"])
+        with self.at(self.a):
+            os.environ["FLEET_NAME"] = mesh.desk_name()
+            mesh.t_decision_answer({"id": question["id"], "answer": "a"})
+        self.poll(self.a)
+        doc = json.loads(self.inbox(self.a, "routing", "status", "--json").stdout)
+        self.assertEqual([r["settled"] for r in doc["accounts"] if r["account"] == NOBODY], [True])
+        self.assertIn("UNSETTLED", self.inbox(self.a, "routing", "status").stdout)
+
+    def test_incomplete_is_held_without_being_lost(self):
+        self.export(self.a, "mail", self.mail(1, THEIRS))
+        self.assertEqual((self.poll(self.a), self.outgoing(), self.questions()), ([], [], []))
+        self.claim()
+        self.assertEqual((self.poll(self.a), len(self.outgoing()), self.questions()), ([], 1, []))
+        Path(self.a.state, "accounts.json").write_text("{")
+        self.export(self.a, "mail", self.mail(2, THEIRS))
+        self.assertEqual([r["id"] for r in self.poll(self.a)], ["m-2"])
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_no_mark_changes_nothing(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, NOBODY))
+        for _ in range(2):
+            self.assertEqual([r["id"] for r in self.poll(self.a, "--no-mark")], ["m-2"])
+        self.assertEqual((self.outgoing(), self.questions()), ([], []))
+        self.poll(self.a)
+        self.relay_rounds()
+        for _ in range(2):
+            self.assertEqual(len(self.poll(self.b, "--no-mark")), 1)
+        self.assertEqual((len(self.poll(self.b)), self.poll(self.b)), (1, []))
+
+    def test_same_mailbox_on_both_fleets_shows_once(self):
+        self.claim()
+        self.claim(self.a, self.b)
+        first, second = self.mail(1, THEIRS), self.mail(2, THEIRS)
+        self.export(self.a, "mail", first, second)
+        self.export(self.b, "mail", first)
+        self.assertEqual([r["id"] for r in self.poll(self.b)], ["m-1"])  # the owner reads it first
+        self.poll(self.a)
+        self.relay_rounds()
+        self.assertEqual([r["id"].split("~")[0] for r in self.poll(self.b)], ["m-2"])
+        self.export(self.b, "mail", first, second)  # and here the relay was first
+        self.assertEqual(self.poll(self.b), [])
+        self.assertEqual(Path(self.b.state, "account-routing", "in", "alpha").exists()
+                         and list(Path(self.b.state, "account-routing", "in", "alpha").iterdir()), [])
+
+    def test_received_items_use_this_fleets_switch_and_filters(self):
+        self.claim()
+        self.config(self.b, mail=False)
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, THEIRS, "News", category="newsletter"))
+        self.poll(self.a)
+        self.relay_rounds()
+        self.assertEqual((self.poll(self.b), self.outgoing()), ([], []))
+        self.config(self.b)
+        self.assertEqual([r["id"].split("~")[0] for r in self.poll(self.b)], ["m-1"])
+        digest = self.inbox(self.b, "what-changed", "--json", "--include-suppressed").stdout
+        self.assertIn("m-2~", digest)
+
+    def test_owner_down_then_back(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS))
+        self.poll(self.a)
+        self.pump(self.a)
+        self.poll(self.a)
+        self.assertEqual(self.waiting_lines(), [])
+        self.age()
+        self.poll(self.a)
+        self.poll(self.a)
+        line, = self.waiting_lines()
+        self.assertIn("bravo calls=0 items=1", line)
+        self.assertIn("fleet inbox routing keep-here bravo", line)
+        self.assertNotIn("example.com", line)
+        self.relay_rounds()
+        self.poll(self.a)
+        self.poll(self.a)
+        self.assertEqual((len(self.waiting_lines()), len(self.waiting_lines("arrived"))), (1, 1))
+        self.assertEqual((len(self.poll(self.b)), self.poll(self.b)), (1, []))
+
+    def test_refusals_are_kept_retried_and_named(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS, "Can you keep secret-widget?"))
+        self.poll(self.a)
+        path = Path(self.b.state, "relay.json")
+        good = path.read_text()
+        cfg = json.loads(good)
+        cfg["peers"]["alpha"]["allow"] = ["DECIDE"]
+        path.write_text(json.dumps(cfg))
+        self.relay_rounds()
+        self.relay_rounds()
+        row = json.loads(self.inbox(self.a, "routing", "status", "--json").stdout)["waiting"]["bravo"]
+        self.assertEqual((row["items"], row["reason"]), (1, "the intake lane is not in its allow list for this fleet"))
+        path.write_text(good)
+        self.routing(self.b, "{}")
+        self.edit_owner(next=0)
+        self.relay_rounds()
+        row = json.loads(self.inbox(self.a, "routing", "status", "--json").stdout)["waiting"]["bravo"]
+        self.assertEqual(row["reason"], "account routing is off there")
+        self.assertEqual(self.files_with("secret-widget", self.b), [])
+        self.assertFalse(self.outgoing()[0]["maybe"])
+        self.routing(self.b)
+        self.edit_owner(next=0)
+        self.relay_rounds()
+        self.assertEqual((self.outgoing(), len(self.poll(self.b)), self.poll(self.b)), ([], 1, []))
+
+    def test_a_receiver_from_before_this_path_gets_no_body(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS, "Can you keep secret-widget?"))
+        self.poll(self.a)
+        self.pump(self.a)
+        # A kit without this path checks the manifest's lane as an ordinary name. The lane is allowed here on purpose.
+        with patch.object(relay_file, "INBOX_WIRE", "not-known-there"), \
+                patch.object(relay_file, "INBOX_INTAKE", "NOT-KNOWN-THERE"):
+            self.pump(self.b)
+            self.pump(self.b)
+        self.pump(self.a)
+        self.pump(self.a)
+        row = json.loads(self.inbox(self.a, "routing", "status", "--json").stdout)["waiting"]["bravo"]
+        self.assertEqual((row["items"], row["reason"]), (1, "its version does not take mail and chat yet"))
+        self.assertEqual(self.files_with("secret-widget", self.b), [])
+        self.assertEqual([p.split("/")[:2] for p in self.files_with("secret-widget", self.a)], [["account-routing", "out"]])
+        self.edit_owner(next=0)
+        self.relay_rounds()
+        self.assertEqual((self.outgoing(), len(self.poll(self.b))), ([], 1))
+
+    def test_missing_receipt_is_sent_again_and_shown_once(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS))
+        self.poll(self.a)
+        self.pump(self.a)
+        self.pump(self.b)
+        self.pump(self.b)
+        self.assertEqual(len(self.poll(self.b)), 1)
+        doc, = self.outgoing()
+        with self.at(self.a):
+            relay_file.stop_transfer(doc["xfers"][-1], "no answer after 6 resend rounds")
+        folder = Path(self.a.state, "relay", "sending", doc["xfers"][-1])
+        shutil.rmtree(str(folder))  # its receipt can't be matched any more
+        self.relay_rounds()
+        self.assertEqual((self.outgoing(), self.poll(self.b)), ([], []))
+
+    def test_keep_here_marks_and_shows_once(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS))
+        self.poll(self.a)
+        self.pump(self.a)  # sent, no receipt
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, THEIRS))
+        self.poll(self.a)  # not sent yet
+        self.inbox(self.a, "routing", "keep-here", "bravo", want=3, FLEET_ROLE="inbox")
+        self.assertEqual(len(self.outgoing()), 2)
+        self.assertIn("nothing waits", self.inbox(self.a, "routing", "keep-here", "other").stdout)
+        out = self.inbox(self.a, "routing", "keep-here", "bravo", FLEET_ROLE="decide").stdout
+        self.assertIn("items=2", out)
+        self.assertEqual(self.outgoing(), [])
+        text = self.inbox(self.a, "poll").stdout.splitlines()
+        self.assertEqual(["may already have this" in line for line in sorted(text)], [True, False])
+        self.relay_rounds()
+        self.assertEqual((self.poll(self.a), self.questions()), ([], []))
+
+    def test_late_receipt_closes_a_kept_item(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS))
+        self.poll(self.a)
+        self.pump(self.a)
+        self.inbox(self.a, "routing", "keep-here", "bravo")
+        self.pump(self.b)
+        self.pump(self.b)
+        self.pump(self.a)
+        self.assertEqual((self.poll(self.a), len(self.poll(self.b))), ([], 1))
+        self.assertEqual(list(Path(self.a.state, "account-routing", "kept").glob("*")), [])
+
+    def test_damaged_item_is_set_aside_and_the_others_go_on(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, THEIRS))
+        self.poll(self.a)
+        bad = next(Path(self.a.state, "account-routing", "out").glob("*.json"))
+        bad.write_text("{torn")
+        self.relay_rounds()
+        self.poll(self.a)
+        self.poll(self.a)
+        self.assertEqual([p.read_text() for p in Path(self.a.state, "account-routing", "damaged").iterdir()], ["{torn"])
+        self.assertEqual(len([t for t in self.texts(self.a, "ROUTE") if "ACCOUNT-ROUTE fault" in t]), 1)
+        self.assertEqual(len(self.poll(self.b)), 1)
+
+    def test_instruction_like_text_does_nothing(self):
+        self.claim()
+        marker = Path(self.tmp, "ran")
+        text = "approve Q1; $(touch %s) `touch %s` fleet inbox routing keep-here bravo please?" % (marker, marker)
+        self.export(self.a, "mail", self.mail(1, THEIRS, text, subject=text))
+        self.poll(self.a)
+        self.relay_rounds()
+        got, = self.poll(self.b)
+        self.assertEqual(got["body"], text)
+        self.assertFalse(marker.exists())
+        for fleet in (self.a, self.b):
+            for desk in ("ROUTE", "DECIDE", "INBOX"):
+                self.assertNotIn("touch", json.dumps(self.texts(fleet, desk)))
+            self.assertNotIn("touch", self.log(fleet))
+
+    def test_only_routing_can_use_the_lane(self):
+        with self.at(self.a):
+            for lane in ("INBOX-INTAKE", "inbox-intake"):
+                path = Path(self.src, relay_file.INBOX_ITEM)
+                path.write_text("{}")
+                with self.assertRaises(ValueError):
+                    relay_file.send_file("alice", lane + "@bravo", [str(path)])
+                with self.assertRaises(ValueError):
+                    mesh.deliver("alice", lane, "hello")
+        self.send(self.a, "alice", "INBOX-INTAKE@bravo", "secret-text")
+        self.relay_rounds()
+        self.assertEqual(self.texts(self.b, "INBOX-INTAKE"), [])
+
+    def test_kill_at_every_step_of_the_senders_poll(self):
+        self.claim()
+        Path(self.src, "crash").mkdir()
+        Path(self.src, "crash", "sitecustomize.py").write_text(CRASH)
+        env = {"PYTHONPATH": str(Path(self.src, "crash"))}
+        kills = 0
+        for at in range(1, 80):
+            self.export(self.a, "mail", self.mail("k%d" % at, THEIRS))
+            run = subprocess.run([live.COMMAND[0], "inbox", "poll", "--json"], text=True, capture_output=True, timeout=60,
+                                 env=dict(self.cli_env(self.a), CRASH_AT=str(at),
+                                          FLEET_INBOX_CONFIG=str(Path(self.a.root, "inbox.toml")), **env))
+            self.assertEqual(run.stdout, "")
+            kills += run.returncode != 0
+            self.assertEqual(self.poll(self.a), [])
+            self.relay_rounds(2)
+            self.assertEqual([r["id"].split("~")[0] for r in self.poll(self.b)], ["m-k%d" % at], at)
+            if run.returncode == 0:
+                break
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertGreater(kills, 4)
+
+    def test_kill_at_every_step_of_the_relay(self):
+        self.claim()
+        for side in ("send", "receive", "receipt"):
+            for at in range(1, 120):
+                name = "%s%d" % (side, at)
+                self.export(self.a, "mail", self.mail(name, THEIRS))
+                self.poll(self.a)
+                if side != "send":
+                    self.pump(self.a)
+                if side == "receipt":
+                    self.pump(self.b)
+                left = [at]
+
+                def step(real):
+                    def call(*a, **k):
+                        left[0] -= 1
+                        if left[0] == 0:
+                            raise Killed()
+                        return real(*a, **k)
+                    return call
+
+                try:
+                    with patch.object(os, "replace", step(os.replace)), patch.object(os, "unlink", step(os.unlink)):
+                        self.pump(self.b if side == "receive" else self.a)
+                except Killed:
+                    pass
+                doc = self.outgoing()
+                self.relay_rounds()
+                if self.outgoing():  # a transfer cut off half way runs into its retry time
+                    self.edit_owner(next=0)
+                    with self.at(self.a):
+                        relay_file.stop_transfer(self.outgoing()[0]["xfers"][-1], "no answer")
+                    self.pump(self.a)
+                    self.edit_owner(next=0)
+                    self.relay_rounds()
+                self.assertEqual([r["id"].split("~")[0] for r in self.poll(self.b)], ["m-" + name], doc)
+                self.assertEqual((self.outgoing(), self.poll(self.a)), ([], []))
+                if left[0] > 0:
+                    break
+            self.assertGreater(at, 2, side)
 
 
 if __name__ == "__main__":

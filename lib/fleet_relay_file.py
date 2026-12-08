@@ -62,6 +62,12 @@ LIVE_TRANSCRIPT = "live-transcript.jsonl"
 LIVE_MAX_BYTES = 16 * 1024 * 1024
 LIVE_MAX_DROPS = 16
 LIVE_RETENTION_DAYS = 14
+INBOX_INTAKE = "INBOX-INTAKE"        # the lane a peer's `allow` names for routed mail and chat (issue #495)
+INBOX_WIRE = INBOX_INTAKE + ":1"     # its name in a manifest: a kit without this path calls that an invalid lane name
+                                     # and refuses, instead of announcing a private body as an ordinary file
+INBOX_ITEM = "inbox-item.json"
+INBOX_MAX_BYTES = 4 * 1024 * 1024
+PRIVATE_LANES = (LIVE_INTAKE, INBOX_WIRE)  # no notice in any lane's inbox, on either side
 XFER = re.compile(r"^[0-9a-f]{32}$")
 SHA = re.compile(r"^[0-9a-f]{64}$")
 NAME_PART = re.compile(r"^[^\x00-\x1f\x7f/\\]{1,255}$")
@@ -121,6 +127,11 @@ def _core():
     return fleet_relay
 
 
+def _routing():
+    import fleet_account_routing  # it imports fleet_relay, so not at the top
+    return fleet_account_routing
+
+
 # ---------------------------------------------------------------- paths and small stores
 
 def sending_dir(*parts):
@@ -165,7 +176,8 @@ def _incoming_meta(fleet, xfer):
         if record.get("xfer") != xfer:
             return False
         mesh._check_name(record.get("from_lane"))
-        mesh._check_name(record.get("to_lane"))
+        if record.get("to_lane") != INBOX_WIRE:
+            mesh._check_name(record.get("to_lane"))
         check_manifest(record.get("manifest"))
         return all(type(record.get(k, 0)) in (int, float)
                    for k in ("progress", "nacked", "got", "failures", "retry_at"))
@@ -291,8 +303,12 @@ def send_file(frm, to, paths, *, xfer=None):
     want = sum(os.path.getsize(full) for _, full in files)
     if want > max_bytes():
         raise ValueError("transfer of %d bytes is over this fleet's cap of %d bytes" % (want, max_bytes()))
-    if xfer is not None and (lane != LIVE_INTAKE or not XFER.fullmatch(xfer)):
-        raise ValueError("reserved transfer id is only for live intake")
+    if xfer is not None and (lane not in (LIVE_INTAKE, INBOX_INTAKE) or not XFER.fullmatch(xfer)):
+        raise ValueError("reserved transfer id is only for live intake and routed mail and chat")
+    if lane.upper() == INBOX_INTAKE:
+        if xfer is None:
+            raise ValueError("refused: %s takes mail and chat from account routing only" % INBOX_INTAKE)
+        lane = INBOX_WIRE
     xfer = xfer or secrets.token_hex(16)
     tmp = sending_dir(".new-%s-%s" % (xfer, secrets.token_hex(8)))
     os.makedirs(tmp, mode=0o700)
@@ -419,7 +435,7 @@ def _finish_sender(meta, status, detail):
     if meta.get("state") in ("delivered", "failed"):
         return False
     meta.update(state=status, detail=(detail or "")[:DETAIL_CAP], finished=time.time())
-    if meta["to_lane"] != LIVE_INTAKE:
+    if meta["to_lane"] not in PRIVATE_LANES:
         meta["receipt_pending"] = True
     _write_json(sending_dir(meta["xfer"], "meta.json"), meta)
     try:
@@ -552,6 +568,8 @@ def _tick_sender_transfer(meta, now):
             days = settings.get("inboxRetentionDays") if isinstance(settings, dict) else None
             days = days if type(days) is int and days > 0 else LIVE_RETENTION_DAYS
             expiry = max(expiry, 86400 * days)
+        elif meta["to_lane"] == INBOX_WIRE:  # a receipt can still come in after the sender gave up on the transfer
+            expiry = max(expiry, 86400 * LIVE_RETENTION_DAYS)
         if now - meta.get("finished", now) > expiry:
             shutil.rmtree(sending_dir(x), ignore_errors=True)
         return pending_receipt
@@ -639,8 +657,32 @@ def on_file_ack(cfg, fleet, inner):
         if not meta or meta.get("to") != fleet:
             return "dropped", "file ack for a transfer this fleet did not send there"
         detail = inner.get("detail") if isinstance(inner.get("detail"), str) else ""
+        if meta.get("to_lane") == INBOX_WIRE:
+            if status == "refused":
+                meta["refused"] = True  # the owner does not have this copy
+            elif meta["state"] == "failed":
+                meta["state"] = "delivered"
+                _write_json(sending_dir(x, "meta.json"), meta)
+                return "acked", "late receipt"
         done = _finish_sender(meta, "delivered" if status == "delivered" else "failed", detail)
     return ("acked" if done else "dup"), status
+
+
+def send_routed_items():
+    """Give account routing its turn in a pump round. A fault there never stops the relay."""
+    try:
+        if os.path.isdir(os.path.join(mesh.state_dir(), "account-routing", "out")):
+            _routing().send_waiting()
+    except Exception as exc:
+        mesh.log("relay: routed mail and chat will be tried again (%s)" % type(exc).__name__)
+
+
+def stop_transfer(xfer, detail):
+    """Send no more of a transfer. A receipt that still arrives is recorded."""
+    with _core()._Lock("files-out"):
+        meta = _meta(xfer)
+        if meta:
+            _finish_sender(meta, "failed", detail)
 
 
 def on_refused_wire(fleet, of, detail):
@@ -922,6 +964,7 @@ def _complete(cfg, fleet, x):
     m = rec["manifest"]
     root = drop_dir(cfg)
     stage = os.path.join(root, ".staging", fleet, x)
+    inbox = rec["to_lane"] == INBOX_WIRE
     private = rec["to_lane"] == LIVE_INTAKE
     target_dir = live_drop_root(cfg, fleet) if private else os.path.join(root, fleet)
     final = os.path.join(target_dir, x)
@@ -941,12 +984,14 @@ def _complete(cfg, fleet, x):
     shutil.rmtree(stage, ignore_errors=True)
     if private and not _live_enabled(cfg, refresh=True):
         return _refuse(cfg, fleet, x, LIVE_PAUSED)
+    if inbox and not _routing().enabled():
+        return _refuse(cfg, fleet, x, _routing().OFF)
     for directory in (root, os.path.join(root, ".staging"), os.path.dirname(stage), stage):
         os.makedirs(directory, mode=0o700, exist_ok=True)
     # Stream the chunks into the staged files, one chunk in memory at a time, hashing each file and the whole.
     # The staging dir is outside <drop>/<fleet>/, so a mismatch found here never shows a lane anything.
     whole, size, bad = hashlib.sha256(), 0, None
-    chunks = (_read_chunk(fleet, x, i, keep=private) for i in range(m["chunks"]))
+    chunks = (_read_chunk(fleet, x, i, keep=private or inbox) for i in range(m["chunks"]))
     buf = b""
     for f in m["files"]:
         parent = stage
@@ -981,6 +1026,15 @@ def _complete(cfg, fleet, x):
     if bad:
         shutil.rmtree(stage, ignore_errors=True)
         return _refuse(cfg, fleet, x, bad)
+    if inbox:
+        try:
+            _routing().store(fleet, x, os.path.join(stage, INBOX_ITEM))
+        except ValueError as exc:
+            return _refuse(cfg, fleet, x, str(exc))
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        _record_done(fleet, x, "delivered", "stored for INBOX")
+        return _finish_incoming(cfg, fleet, x, "delivered", "stored for INBOX", rec)
     info = {"xfer": x, "from": fleet, "from_lane": rec["from_lane"], "to_lane": rec["to_lane"],
             "files": m["files"], "size": m["size"], "sha256": m["sha256"], "at": mesh.now()}
     manifest_path = os.path.join(stage, ".relay-manifest.json")
@@ -1016,7 +1070,7 @@ def _finish_incoming(cfg, fleet, x, status, detail, rec):
     # The partial record survives until the local notice is durable as well.
     if not rec or not rec.get("receipt_queued"):
         _ack_file(cfg, fleet, x, status, detail, once=True)
-    if status == "delivered" and rec and rec["to_lane"] != LIVE_INTAKE:
+    if status == "delivered" and rec and rec["to_lane"] not in PRIVATE_LANES:
         final = os.path.join(drop_dir(cfg), fleet, x)
         note = "RELAY-FILE %s from %s@%s: %s in %s" % (x, rec["from_lane"], fleet, detail, final)
         res = mesh.deliver("%s@%s" % (rec["from_lane"], fleet), rec["to_lane"], note,
@@ -1046,8 +1100,10 @@ def _on_manifest(cfg, fleet, inner):
         return "dup", "already %s" % done["status"]
     peer = cfg["peers"][fleet]
     lane, from_lane = inner.get("to_lane"), inner.get("from_lane")
+    inbox = lane == INBOX_WIRE
     try:
-        mesh._check_name(lane)
+        if not inbox:
+            mesh._check_name(lane)
         mesh._check_name(from_lane)
         check_manifest(inner.get("manifest"))
     except ValueError as e:
@@ -1057,6 +1113,12 @@ def _on_manifest(cfg, fleet, inner):
         if (len(files) != 1 or files[0]["name"] != LIVE_TRANSCRIPT
                 or files[0]["size"] > LIVE_MAX_BYTES):
             return _refuse(cfg, fleet, x, "invalid live transcript name, count or size")
+    if inbox:
+        lane, files = INBOX_INTAKE, inner["manifest"]["files"]
+        if len(files) != 1 or files[0]["name"] != INBOX_ITEM or files[0]["size"] > INBOX_MAX_BYTES:
+            return _refuse(cfg, fleet, x, "invalid mail or chat item name, count or size")
+    elif lane.upper() == INBOX_INTAKE:
+        return _refuse(cfg, fleet, x, "%s takes mail and chat from account routing only" % INBOX_INTAKE)
     if not peer.get("files", True):
         return _refuse(cfg, fleet, x, "fleet %s does not take files from fleet %s (relay.json peers.%s.files)" % (
             cfg["self"]["name"], fleet, fleet))
@@ -1065,6 +1127,8 @@ def _on_manifest(cfg, fleet, inner):
             lane, cfg["self"]["name"], fleet))
     if lane == LIVE_INTAKE and not _live_enabled(cfg):
         return _refuse(cfg, fleet, x, LIVE_PAUSED)
+    if inbox and not _routing().enabled():
+        return _refuse(cfg, fleet, x, _routing().OFF)
     if lane == LIVE_INTAKE and _staged_live(cfg, fleet, x):
         return "partial", "waiting for live intake"
     path = incoming_dir(fleet, x, "meta.json")
@@ -1079,7 +1143,7 @@ def _on_manifest(cfg, fleet, inner):
         for i in [i for i in have if i >= inner["manifest"]["chunks"]]:
             os.unlink(incoming_dir(fleet, x, "c", str(i)))
             have.discard(i)
-        rec = {"xfer": x, "from_lane": from_lane, "to_lane": lane, "manifest": inner["manifest"],
+        rec = {"xfer": x, "from_lane": from_lane, "to_lane": INBOX_WIRE if inbox else lane, "manifest": inner["manifest"],
                "progress": now, "nacked": 0, "got": len(have)}
         _make_private_incoming(fleet, x)
         _write_json(path, rec)

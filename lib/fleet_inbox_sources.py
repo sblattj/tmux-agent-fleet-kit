@@ -125,6 +125,8 @@ def _ensure(cfg):
 
 def is_read(doc, name, src):
     """The poll may run this source's cmd."""
+    if src.get("relay"):  # a peer's items: claiming the account and allowing the lane is the acceptance
+        return True
     return bool(doc["conversations"].get(name)) if src.get("list_cmd") else name in doc["sources"]
 
 

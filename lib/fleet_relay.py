@@ -519,6 +519,8 @@ def _process(cfg, fleet, msg_id, inner, refusal=None):
             detail = "%s is not on fleet %s's allowlist for fleet %s" % (lane, cfg["self"]["name"], fleet)
         elif lane.upper() == _files().LIVE_INTAKE:
             status, detail = "refused", "LIVE-INTAKE accepts transcript files only"
+        elif lane.upper() == _files().INBOX_INTAKE:
+            status, detail = "refused", "INBOX-INTAKE takes mail and chat from account routing only"
         else:
             to = mesh.orch_name() if lane == DOOR else lane
             detail = mesh.deliver("%s@%s" % (from_lane, fleet), to, text, message_id="relay-%s-%s" % (fleet, msg_id))
@@ -1011,6 +1013,7 @@ def pump_once(cfg, client, wait=0, *, sender_retries=None):
     stats = {"pushed": 0, "refused": 0, "received": []}
     files = _files()
     files.advertise_live_intake(cfg)
+    files.send_routed_items()
     cfg = dict(cfg, _live_enabled=None)
     if sender_retries is None:
         sender_retries = {}

@@ -9,6 +9,8 @@
       Exit 0 if enabled, 1 if paused, 2 on usage or config error. Live adapters can check before consuming.
   fleet inbox sources suggested|accepted|accept|drop|ask
       Inspect or manage source and conversation approval.
+  fleet inbox routing status [--json] | keep-here FLEET
+      Account routing: accounts with no settled owner, what waits for another fleet, and giving that to this INBOX.
   fleet inbox path
       Print the config path. See docs/inbox.example.toml for the config and JSONL source contract.
 
@@ -34,6 +36,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_roles  # noqa: E402  (config_dir: the box's own config dir)
 from fleet_watch_active import _write_private  # noqa: E402
+
+
+def _routing():
+    import fleet_account_routing  # here, not at the top: it loads the relay, which most verbs don't need
+    return fleet_account_routing
+
 
 KNOWN = ("mail", "chat")
 KINDS = ("live", "mail", "chat")
@@ -306,6 +314,11 @@ def text_line(source, o):
         one_line(o.get("body"), BODY_CUT))
 
 
+def owner_mark(o):
+    """The fleet that may already have an item given back with keep-here, else None."""
+    return one_line(o.get("ownerMayHave"), SHORT_CUT) or None
+
+
 def item_record(source, o):
     d = {"source": source, "id": o["id"], "time": o.get("time"), "from": o.get("from")}
     if "subject" in o or ("chat" not in o and LABEL.get(source) == "subject"):
@@ -313,6 +326,8 @@ def item_record(source, o):
     if "chat" in o or ("subject" not in o and LABEL.get(source) == "chat"):
         d["chat"] = o.get("chat")
     d.update({"body": o.get("body"), "thread": o.get("thread"), "link": o.get("link")})
+    if owner_mark(o):
+        d["ownerMayHave"] = owner_mark(o)
     return d
 
 
@@ -329,6 +344,8 @@ def emit(source, item, category, as_json, out, preview=False):
             line += " [%s]" % category
         if cut:
             line += " [excerpt] %s" % token(item.get("link") or item["id"], 1024)
+        if owner_mark(item):
+            line += " [fleet %s may already have this]" % owner_mark(item)
     print(line, file=out)
 
 
@@ -663,6 +680,7 @@ def what_changed(names, as_json, mark, include_suppressed, out, err):
                 report_error(n, e, as_json, out)
             for n, e in expire_backlogs(now):
                 report_error(n, e, as_json, out)
+        cfg = {**cfg, **_routing().sources(cfg)}
         shown, updates = [], {}
         for n in names:
             if n not in cfg or n in doc.get("previewDrops", []) or not S.is_read(doc, n, cfg[n]):
@@ -728,6 +746,8 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
     except S.ListError as e:
         print("INBOX-ERR sources nothing read, the accepted list is unreadable: %s" % e, file=err)
         return 2
+    routing = _routing()
+    cfg = {**cfg, **routing.sources(cfg)}
     todo, failed = [], set()
     for n in names:
         if n not in cfg:
@@ -753,6 +773,8 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
     results = {}
 
     def work(n):
+        if cfg[n].get("relay"):
+            return  # read below, under the lock
         try:
             with S.handed(doc, n, cfg[n]) as env:
                 results[n] = run_source(cfg[n]["cmd"], cfg[n]["timeout"], env)
@@ -766,17 +788,18 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
         t.join()
     with open(os.path.join(d, ".lock"), "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)  # two polls at once never both print the same message
-        current, switches = load_config(config_path())
+        own, switches = load_config(config_path())
+        current = {**own, **routing.sources(own)}
         active = [n for n in names if n in current and current[n] == cfg.get(n)
                   and switch_status(current[n], switches)[0]]
         try:
-            doc, _ = S.load(current)  # a drop made while the commands ran counts
+            doc, _ = S.load(own)  # a drop made while the commands ran counts
         except S.ListError as e:
             print("INBOX-ERR sources nothing read, the accepted list is unreadable: %s" % e, file=err)
             return 2
         now = int(time.time())
         if mark:
-            for n, error in S.finish_preview_drops(current, doc).items():
+            for n, error in S.finish_preview_drops(own, doc).items():
                 report_queue_outage(n, "source on hold until preview cleanup finishes: %s" % error, as_json, out)
                 failed.add(n)
             for n, e in expire_backlogs(now):
@@ -789,6 +812,16 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                         report_error(n, why, as_json, out)
                 continue
             if n in doc.get("previewDrops", []) or not S.is_read(doc, n, current[n]):
+                continue
+            received = reader = None
+            try:
+                if current[n].get("relay"):
+                    received = routing.Received(current[n]["kind"])
+                    results[n] = "\n".join(map(json.dumps, received.items)), None
+                elif current[n]["kind"] != "live" and routing.active():
+                    reader = routing.Reader(sys.modules[__name__], n, current[n]["kind"], mark)
+            except (OSError, ValueError) as e:
+                report_error(n, "account routing: %s; tried again at the next poll" % type(e).__name__, as_json, out)
                 continue
             text, e = results[n]
             if e:
@@ -831,7 +864,21 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             new, added = [], {}
             for o in kept:
                 if o["id"] in seen:
+                    if reader:
+                        reader.note(o)
                     continue
+                if reader and o["id"] not in pending:
+                    try:
+                        where = reader.route(o)
+                    except (OSError, ValueError) as e:
+                        report_error(n, "account routing: %s; tried again at the next poll" % type(e).__name__,
+                                     as_json, out)
+                        break
+                    if where:
+                        if where == "done":
+                            seen.add(o["id"])
+                            new.append(o["id"])
+                        continue
                 seen.add(o["id"])
                 if o["id"] not in pending:
                     category, priority = category_of(cfg[n]["kind"], o)
@@ -842,6 +889,8 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                     else:
                         continue  # leave a preview eligible for retry until it can be saved
                 new.append(o["id"])
+                if reader:
+                    reader.note(o)
             out.flush()
             if mark:
                 try:
@@ -849,11 +898,17 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                     if repaired or added or evicted:
                         save_backlog(n, remaining, expired + len(evicted))
                     mark_seen(n, new + sorted(evicted - seen))
-                except OSError as e:
+                    if reader:
+                        reader.save()
+                    if received:
+                        received.finish(load_seen(n))
+                except (OSError, ValueError) as e:
                     report_error(n, str(e), as_json, out)
+    if mark:
+        routing.tick()
     active = [n for n in active if n not in failed]
     if mark and active:
-        said, errs = S.scheduled(current, active)
+        said, errs = S.scheduled(own, [n for n in active if n in own])
         for n, e in errs:
             report_error(n, e, as_json, out)
         if said:
@@ -876,13 +931,15 @@ def main(argv):
     if verb == "sources":
         import fleet_inbox_sources
         return fleet_inbox_sources.main(rest)
+    if verb == "routing":
+        return _routing().main(rest)
     if verb == "source-enabled":
         if len(rest) != 1 or rest[0] not in KINDS:
             return usage()
         _, switches = load_config(config_path())
         return 0 if switches[rest[0]] else 1
     if verb not in ("poll", "what-changed"):
-        print("fleet inbox: unknown verb %s (poll|what-changed|source-enabled|sources|path)" % verb, file=sys.stderr)
+        print("fleet inbox: unknown verb %s (poll|what-changed|source-enabled|sources|routing|path)" % verb, file=sys.stderr)
         return 2
     which, as_json, mark, include_suppressed = "all", False, True, False
     i = 0
@@ -907,7 +964,9 @@ def main(argv):
         print("fleet inbox poll: --source is mail, chat, all or a configured source name", file=sys.stderr)
         return 2
     cfg, switches = load_config(config_path())
-    names = list(KNOWN) + sorted(n for n in cfg if n not in KNOWN) if which == "all" else [which]
+    names = [which]
+    if which == "all":
+        names = list(KNOWN) + sorted(n for n in cfg if n not in KNOWN) + sorted(_routing().sources(cfg))
     if verb == "what-changed":
         return what_changed(names, as_json, mark, include_suppressed, sys.stdout, sys.stderr)
     return poll(cfg, names, switches, as_json, mark)
