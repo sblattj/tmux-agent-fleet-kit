@@ -3768,8 +3768,10 @@ def t_decision_revise(args):
                          % (row.get("id"), row.get("from"), row.get("from")))
     res = fleet_decisions.revise(did, question=args.get("question"), options=args.get("options"),
                                  claims=args.get("claims"), why=why, source=args.get("source"), by=by)
-    return "revised %s to rev %d (changed: %s); %s" % (res["id"], res["rev"], ", ".join(res["changed"]),
-                                                       res.get("delivery") or "no one to tell")
+    unread = res.get("subjectUnread")
+    return "revised %s to rev %d (changed: %s); %s%s" % (res["id"], res["rev"], ", ".join(res["changed"]),
+                                                         (unread + "; ") if unread else "",
+                                                         res.get("delivery") or "no one to tell")
 
 
 def t_decision_report(args):

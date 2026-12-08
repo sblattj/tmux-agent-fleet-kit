@@ -232,6 +232,90 @@ class TestOtherReaders(HostBase):
         self.assertEqual(self.gh_calls(), "")
 
 
+class TestHostFromTheShellAndUnreadRevise(HostBase):
+    """Issue #471: refresh-call can name the host, and a revise says when it could not read the subject."""
+
+    def cli(self, *args):
+        return self.sh([TD.FLEET, "decisions"] + list(args), env=dict(self.env, FLEET_NAME=ASKER, FLEET_ROLE="worker"))
+
+    def revise(self, cid, words):
+        res = self.tool("decision_revise", {"id": cid, "question": TT.PRQ + words, "why": "more findings"})
+        self.assertFalse(res["isError"], res)
+        return self.text(res)
+
+    def revised_lines(self, cid):
+        return [m["text"] for m in self.inbox("DECISIONS") if m["text"].startswith("[revised %s " % cid)]
+
+    def test_refresh_call_names_the_host_of_an_unlisted_repo(self):
+        self.hosts(self.bitbucket(repos=["acme/other"]))
+        cid = self.open_call(hours=5, headSha=H1, state="open")
+        open(self.gh + ".fail", "w").close()
+        p = self.cli("refresh-call", cid)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("--host", p.stderr)
+        self.assertNotIn("refreshedAt", self.rows()[cid])
+        os.unlink(self.gh + ".argv")
+        self.bb(head=H2)
+        p = self.cli("refresh-call", cid, "--host", "bitbucket", "--note", "still holds")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        subj = self.rows()[cid]["subject"]
+        self.assertEqual((subj["host"], subj["headSha"]), ("bitbucket", H2))
+        self.assertEqual(self.cli("refresh-call", cid).returncode, 0)  # the host stays on the call
+        self.passes(cid)
+        self.assertEqual(self.gh_calls(), "")
+
+    def test_refresh_call_host_errors(self):
+        cid = self.open_call(headSha=H1, state="open")
+        self.assertIn("svn", self.cli("refresh-call", cid, "--host", "svn").stderr)
+        self.code = 401
+        p = self.cli("refresh-call", cid, "--host", "bitbucket")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("HTTP 401", p.stderr)
+        self.assertNotIn("refreshedAt", self.rows()[cid])
+        p = self.cli("refresh-call", self.open_pr_call(subject=False), "--host", "bitbucket")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no subject", p.stderr)
+
+    def test_revise_says_the_subject_was_not_read_and_is_no_refresh(self):
+        cid = self.open_call(hours=5, headSha=H1, state="open", host="bitbucket")
+        self.set_row(cid, recheckAfter="2030-01-02T10:00:00Z")
+        self.code = 401
+        out = self.revise(cid, " Two findings.")
+        row = self.rows()[cid]
+        self.assertTrue(row["question"].endswith("Two findings."))
+        self.assertEqual((row["subject"]["headSha"], row["recheckAfter"]), (H1, "2030-01-02T10:00:00Z"))
+        self.assertNotIn("refreshedAt", row)
+        for text in [out] + self.revised_lines(cid):
+            self.assertIn("subject acme/widget#39 not re-read", text)
+            self.assertIn("HTTP 401", text)
+        self.assertEqual(len(self.revised_lines(cid)), 1)
+        p = self.cli("revise", cid, "--question", TT.PRQ + " Three findings.", "--why", "more")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("HTTP 401", json.loads(p.stdout)["subjectUnread"])
+        self.run_ok([TD.DESK, "take", cid, ASKER])
+        out = self.run_ok([TD.DESK, "revise", cid, TT.PRQ + " Still three findings."]).stdout
+        self.assertRegex(out, r"(?m)^OK\nNOTE subject acme/widget#39 not re-read.*HTTP 401")
+        self.code = None  # control: a readable host re-pins and refreshes, with no warning
+        self.bb(head=H2)
+        self.assertNotIn("not re-read", self.revise(cid, " Four findings."))
+        row = self.rows()[cid]
+        self.assertEqual((row["subject"]["headSha"], row["refreshedBy"]), (H2, ASKER))
+        self.assertNotIn("recheckAfter", row)
+
+    def test_revise_unread_on_the_other_hosts(self):
+        self.hosts(self.gitlab(), self.ado())
+        for subj, label in (({"ref": "acme/widget#12", "host": "github"}, "gh pr view"),
+                            ({"ref": "acme/sub/widget#3", "host": "gitlab"}, "GitLab"),
+                            ({"ref": "acme/proj/widget#5", "host": "ado"}, "Azure DevOps")):
+            cid = self.open_pr_call(subject=dict(subj, headSha=TT.HEAD1, state="open"))
+            self.code = 401
+            open(self.gh + ".fail", "w").close()
+            out = self.revise(cid, " Findings for %s." % label)
+            self.assertIn("not re-read", out)
+            self.assertIn(label, out)
+            self.assertNotIn("refreshedAt", self.rows()[cid])
+
+
 class TestWhichHost(HostBase):
     def test_pr_loop_registry_names_the_host(self):
         self.hosts(self.bitbucket(repos=["acme/other"]))

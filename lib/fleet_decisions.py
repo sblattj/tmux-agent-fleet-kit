@@ -22,7 +22,8 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   age (STALE, ttl, last refresh), rec, asker, the
                                                                   full question, options with their downsides (#141)
   fleet decisions refresh-call <id> [--note N] [--ttl D]          the asker: the call still holds (decision_refresh,
-                                                                  #140); restarts its TTL, re-pins its subject
+      [--host H]                                                  #140); restarts its TTL, re-pins its subject (read
+                                                                  on host H: bitbucket, gitlab, ado, github, #471)
   fleet decisions ask "<q>" [--options a,b] [--allow pick,own] [--wait] [--timeout 30m] [--new]
                                                                   exit 0 picked, 1 refused / own answer, 2 no answer yet,
                                                                   3 closed as overtaken (nobody answered)
@@ -635,17 +636,19 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     gi = _goal_item(cid)
     if mesh.get_decision(cid) is not None:
         got = {}
-        pin = _repin(mesh.get_decision(cid))
+        pin, unread = _repin(mesh.get_decision(cid))
 
         def fn(r):
             got.update(e=rv.apply_revision(r, changes, why, by, source))
+            if unread:  # issue #471: nobody saw the subject, so this is no refresh (decision_refresh refuses here)
+                return
             r["refreshedAt"], r["refreshedBy"] = got["e"].get("at") or mesh.now(), by  # issue #140: TTL restarts
             r.pop("recheckAfter", None)
             if pin:
                 r["subject"] = pin
         row = mesh.update_decision(cid, fn)
     elif gi is not None:  # a desk-only item from before #58's one store
-        row = json.loads(json.dumps(gi))
+        row, unread = json.loads(json.dumps(gi)), ""
         got = {"e": rv.apply_revision(row, changes, why, by, source)}
     else:
         raise NotFound("no such call: %s" % cid)
@@ -660,6 +663,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     text = "[revised %s rev %d by %s] changed: %s; why: %s%s; now: %s" % (
         row.get("id") or cid, entry["rev"], by, ", ".join(entry["changed"]), entry["why"],
         ("; source: " + entry["source"]) if entry.get("source") else "", row.get("question"))
+    text += (" (%s)" % unread) if unread else ""
     opts = mesh.option_list(row)
     if opts:
         text += " options: " + " | ".join(mesh.option_text(o) for o in opts)
@@ -667,7 +671,8 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     mesh.log("decisions revise %s rev=%d by=%s changed=%s" % (row.get("id") or cid, entry["rev"], by,
                                                                ",".join(entry["changed"])))
     return {"ok": True, "id": row.get("id") or cid, "question": row.get("question"), "rev": entry["rev"],
-            "changed": entry["changed"], "why": entry["why"], "summary": rv.summary(row), "delivery": delivery}
+            "changed": entry["changed"], "why": entry["why"], "summary": rv.summary(row), "delivery": delivery,
+            **({"subjectUnread": unread} if unread else {})}
 
 
 def overtaken(cid, reason):
@@ -732,17 +737,18 @@ def _row_id(cid):
 
 
 def _repin(row):
-    """Issue #140: a revise re-pins the call's subject when it can be read now; else the old pin stays."""
+    """(pin, unread). Issue #140: a revise re-pins the call's subject when it can be read now; else the old pin stays
+    and UNREAD says why (issue #471)."""
     subj = (row or {}).get("subject")
     if not isinstance(subj, dict) or not subj.get("ref"):
-        return None
+        return None, ""
     try:
         cur = stale.read_subject(subj["ref"], subj.get("host"))
-    except RuntimeError:
-        return None
+    except RuntimeError as e:
+        return None, "subject %s not re-read, so this is no refresh: %s" % (subj["ref"], " ".join(str(e).split()))
     pin = {k: v for k, v in cur.items() if v}
     pin["pinnedAt"] = mesh.now()
-    return pin
+    return pin, ""
 
 
 # ---------------------------------------------------------------- find / ask / report
@@ -2328,14 +2334,22 @@ def main(argv):
             return fleet_calls_table.main(rest)
         if cmd == "refresh-call":  # issue #140: decision_refresh from a shell (a lane started before the tool existed)
             if not rest:
-                raise ValueError("usage: refresh-call <id> [--note N] [--ttl D] [--recheck-after T] [--by NAME]")
+                raise ValueError("usage: refresh-call <id> [--note N] [--host H] [--ttl D] "
+                                 "[--recheck-after T] [--by NAME]")
             args, i = {"id": rest[0]}, 1
-            flags = {"--note": "note", "--ttl": "ttl", "--recheck-after": "recheckAfter", "--by": "from"}
+            flags = {"--note": "note", "--host": "host", "--ttl": "ttl", "--recheck-after": "recheckAfter",
+                     "--by": "from"}
             while i < len(rest):
                 if rest[i] not in flags or i + 1 >= len(rest):
                     raise ValueError("refresh-call: unknown or empty flag %s" % rest[i])
                 args[flags[rest[i]]] = rest[i + 1]
                 i += 2
+            host = args.pop("host", None)
+            if host:  # issue #471: re-read the pinned ref on this host and keep the host on the call
+                subj = (mesh.get_decision(rest[0]) or {}).get("subject")
+                if not isinstance(subj, dict) or not subj.get("ref"):
+                    raise ValueError("refresh-call --host: %s has no subject to read" % rest[0])
+                args["subject"] = {"ref": subj["ref"], "host": host}
             print(mesh.t_decision_refresh(args))
             return 0
         if cmd == "revise":  # issue #60: the one revise path; desk.sh revise calls this

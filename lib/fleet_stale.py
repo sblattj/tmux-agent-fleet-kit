@@ -447,7 +447,7 @@ def read_subject(ref, host=None, timeout=20):
             if sure:
                 raise
             raise RuntimeError("%s; read on GitHub because nothing in watch.json names another host for it: if it is "
-                               "on one, pass subject.host" % e)
+                               "on one, pass subject.host (fleet decisions refresh-call: --host)" % e)
     return dict(got, host="github" if kind == "github" else host) if host else got
 
 

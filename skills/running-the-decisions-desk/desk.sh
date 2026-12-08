@@ -171,7 +171,7 @@ case $cmd in
   revise) id=$(need_gid "$1") q=$2 w=${3:-desk revise: new facts or the call moved the pick}
         kit_fleet
         out=$(FLEET_DESK_GOAL=$f FLEET_GOAL_BIN=$v "$fb" decisions revise "$id" --question "$q" --why "$w" 2>&1) || { echo "$out" >&2; exit 1; }
-        echo OK ;;
+        echo OK; jq -rR 'fromjson? | objects | .subjectUnread // empty | "NOTE " + .' <<<"$out" ;;  # issue #471
   _revised) id=$1 fields=$2  # internal: `fleet decisions revise` mirrors its result here; never call it by hand
         apply --arg id "$id" --argjson x "$fields" --arg chg "Revised $id" --arg why "rev $(jq -r '.rev' <<<"$fields"): $(jq -r '.revisions[-1].why // "?"' <<<"$fields")" \
           "(.[\$k][]|select(.id==\$id)) |= (. + \$x) $log" ;;
