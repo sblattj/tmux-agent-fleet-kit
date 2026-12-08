@@ -585,6 +585,35 @@ class AccountClaims(BoundedCase):
             self.assertEqual(len(wires), 2)
             self.assertNotEqual(wires[1]["id"], first["id"])
 
+    def test_oversized_stored_delays_do_not_stall_claims(self):
+        self.settings(self.a, LOCAL)
+        with patch.dict(os.environ, {"FLEET_STATE": self.a.state}):
+            cfg = fleet_relay.load_config()
+            key = fleet_relay.relay_key(cfg)
+            client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.a.token)
+            sender = fleet_accounts.Publisher()
+            now = int(time.time())
+            with patch("fleet_accounts.time.time", return_value=now):
+                sender.publish(cfg, client)
+                for peer, status, seconds in ((self.b, "delivered", 10**9), (self.c, "refused", 86400)):
+                    first = self.queued_wire(peer)
+                    receipt = {"status": status, "of": first["id"]}
+                    self.assertTrue(fleet_accounts.acknowledge(cfg, peer.name, receipt, key))
+                    path = self.cache(self.a, peer, "outgoing.json")
+                    state = json.loads(path.read_text())
+                    state.update(delay=seconds, retry_at=now + seconds)
+                    path.write_text(json.dumps(state))
+                sender.publish(cfg, client)
+
+            for peer in (self.b, self.c):
+                with self.subTest(peer=peer.name):
+                    wires = self.queued_wires(peer)
+                    self.assertEqual(len(wires), 2)
+                    self.assertNotEqual(wires[0]["id"], wires[1]["id"])
+                    updated = json.loads(self.cache(self.a, peer, "outgoing.json").read_text())
+                    self.assertEqual(updated["retry_at"], now + 3600)
+                    self.assertEqual(updated["delay"], 3600)
+
     def test_clock_correction_after_skew_refusal_keeps_normal_backoff(self):
         self.settings(self.a, LOCAL)
         now = int(time.time())

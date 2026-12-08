@@ -498,7 +498,7 @@ class Publisher:
             if state.get("legacy"):
                 return
             wire = state.get("wire")
-            delay = state.get("delay", RENEW_SECONDS)
+            delay = min(state.get("delay", RENEW_SECONDS), _MAX_RETRY_SECONDS)
             next_try = state.get("retry_at", 0)
             # A retry further away than its stored delay means the wall clock moved back.
             if next_try > now + delay:
