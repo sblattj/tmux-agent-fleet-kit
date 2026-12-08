@@ -1,14 +1,23 @@
 """Exercise the real fleet dispatch with isolated state and a fake gh executable."""
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
+from threading import Thread
 import time
 import unittest
+from unittest.mock import patch
 
 
 FLEET = Path(__file__).resolve().parents[1] / "bin" / "fleet"
+sys.path.insert(0, str(FLEET.parents[1] / "lib"))
+from fleet_pr_grant import GitHub, HostError
+
+
 PR = "example-lab/fixture#12"
 REPO = "repos/example-lab/fixture"
 BASE = "release/v1"
@@ -23,6 +32,10 @@ import json, os, sys, time
 from pathlib import Path
 
 cfg = json.loads(Path(os.environ["FIXTURE"]).read_text())
+if sys.argv[1:3] == ["pr", "view"]:
+    assert sys.argv[3:7] == ["12", "--repo", "example-lab/fixture", "--json"]
+    print(json.dumps(cfg["merge_view"]))
+    sys.exit(0)
 assert sys.argv[1:5] == ["api", "--hostname", "github.com", "--method"], sys.argv
 method, endpoint = sys.argv[5], sys.argv[8]
 assert "--admin" not in sys.argv
@@ -40,7 +53,8 @@ if cfg.get("hold") == endpoint:
 
 key = method + " " + endpoint
 if key in cfg.get("failures", {}):
-    print("gh: rules violation (HTTP %s)" % cfg["failures"][key], file=sys.stderr)
+    failure = cfg["failures"][key]
+    print(failure if isinstance(failure, str) else "gh: rules violation (HTTP %s)" % failure, file=sys.stderr)
     sys.exit(1)
 if key not in cfg["responses"]:
     sys.exit("unexpected request: " + key)
@@ -74,6 +88,12 @@ class GrantCLI(unittest.TestCase):
         self.pr_path = f"{REPO}/pulls/12"
         self.rules_path = f"{REPO}/rules/branches/release%2Fv1?per_page=100"
         self.events_path = f"{REPO}/issues/12/events?per_page=100"
+        self.branch_path = f"{REPO}/branches/release%2Fv1"
+        self.responses[f"GET {self.branch_path}"] = {
+            "name": BASE, "protected": False, "protection": {"enabled": False},
+        }
+        self.merge_view = {"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "baseRefName": BASE,
+                           "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}
         self.set_pr()
         self.responses[f"GET {self.events_path}"] = [[]]
         self.responses[f"GET {self.rules_path}"] = [[]]
@@ -96,7 +116,7 @@ class GrantCLI(unittest.TestCase):
             print(json.dumps({"id": call, "at": at, "verbatim": words, "by": by}), file=f)
 
     def configure(self, **extra):
-        self.fixture.write_text(json.dumps(dict(responses=self.responses, failures=self.failures, **extra)))
+        self.fixture.write_text(json.dumps(dict(responses=self.responses, failures=self.failures, merge_view=self.merge_view, **extra)))
 
     def cli(self, *args, error=None, env=None):
         self.configure()
@@ -105,7 +125,7 @@ class GrantCLI(unittest.TestCase):
         if error:
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(error, result.stderr)
-            return
+            return result.stderr
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -149,7 +169,8 @@ class GrantCLI(unittest.TestCase):
         self.cli("grant", PR, "--call", "Q1", error="no answered standing grant")
         result = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=8)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.cli("grant", PR, "--call", "Q1")
+        self.cli("grant", PR, "--call", "Q1", error="must have a role", env={"FLEET_NAME": "roleless"})
+        self.cli("grant", PR, "--call", "Q1", env={"FLEET_NAME": "fixture-lane", "FLEET_ROLE": "worker"})
         self.assertEqual(self.cli("status", PR)["words"], "a")
 
     def test_actions_cover_later_head_and_log_across_processes(self):
@@ -164,15 +185,18 @@ class GrantCLI(unittest.TestCase):
         self.grant()
         self.cli("run", PR, "comment", "--body-file", body)
         self.set_pr(NEXT)
-        self.cli("run", "example-lab/fixture#13", "approve", error="no active")
+        self.cli("run", "example-lab/fixture#13", "approve", "--head", NEXT, error="no active")
         self.cli("run", PR, "reply", "--comment-id", "24", "--body-file", body)
-        self.cli("run", PR, "review", "--event", "REQUEST_CHANGES", "--body-file", body)
+        self.cli("run", PR, "review", "--head", NEXT, "--event", "REQUEST_CHANGES", "--body-file", body)
+        self.cli("run", PR, "approve", error="--head is required")
+        self.cli("run", PR, "review", "--event", "COMMENT", "--body-file", body, error="--head is required")
         self.cli("run", PR, "approve", "--head", HEAD, error="differs from the head")
         self.cli("run", PR, "approve", "--head", NEXT)
         self.cli("run", PR, "nudge", error="invalid choice")
         self.body.write_text("@reviewer please review")
         self.cli("run", PR, "comment", "--body-file", body, error="mention notifications")
         actions = self.cli("log", PR)
+        self.assertEqual([r["event"] for r in actions], [None, None, "REQUEST_CHANGES", "APPROVE"])
         self.assertEqual([(r["call"], r["action"], r["head"], r["outcome"]) for r in actions],
                          [("Q1", action, sha, "succeeded") for action, sha in
                           [("comment", HEAD), ("reply", NEXT), ("review", NEXT), ("approve", NEXT)]])
@@ -183,7 +207,7 @@ class GrantCLI(unittest.TestCase):
     def test_stop_during_host_read_prevents_write(self):
         self.grant()
         self.configure(hold=self.events_path)
-        command = [str(FLEET), "pr-grant", "run", PR, "approve"]
+        command = [str(FLEET), "pr-grant", "run", PR, "approve", "--head", HEAD]
         with subprocess.Popen(command, env=self.env, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as pending:
             try:
@@ -211,21 +235,21 @@ class GrantCLI(unittest.TestCase):
             [{"event": "closed", "created_at": "2026-01-02T00:00:00Z"},
              {"event": "reopened", "created_at": "2026-01-03T00:00:00Z"}],
         ]
-        self.cli("run", PR, "approve", error="closed after the grant answer")
+        self.cli("run", PR, "approve", "--head", HEAD, error="closed after the grant answer")
         self.assertEqual(self.cli("status", PR)["state"], "closed")
         self.answer("Q2", at="2026-01-04T00:00:00Z")
         self.cli("grant", PR, "--call", "Q2")
         self.set_pr(state="closed")
-        self.cli("run", PR, "approve", error="PR has closed")
+        self.cli("run", PR, "approve", "--head", HEAD, error="PR has closed")
         self.set_pr()
-        self.cli("run", PR, "approve", error="no active PR grant")
+        self.cli("run", PR, "approve", "--head", HEAD, error="no active PR grant")
         self.assertEqual(self.mutations(), [])
 
     def test_grant_cannot_be_reused_for_replacement_pr_at_same_address(self):
         self.grant()
         self.assertEqual(self.cli("status", PR)["pr_id"], 34)
         self.set_pr(pr_id=90)
-        self.cli("run", PR, "approve", error="different PR at this address")
+        self.cli("run", PR, "approve", "--head", HEAD, error="different PR at this address")
         self.assertEqual(self.cli("status", PR)["state"], "closed")
         self.assertEqual(self.mutations(), [])
 
@@ -233,14 +257,16 @@ class GrantCLI(unittest.TestCase):
         self.grant()
         self.set_pr(NEXT)
         self.responses[f"GET {self.rules_path}"] = [[{"type": "pull_request", "ruleset_id": 52}]]
+        self.responses[f"GET {self.branch_path}"]["protected"] = True
         rule = f"{REPO}/rulesets/52?includes_parents=true"
         ref = f"{REPO}/git/refs/heads/{BASE}"
         merge = f"{self.pr_path}/merge"
-        self.responses[f"GET {rule}"] = {"id": 52, "enforcement": "active", "bypass_actors": [{"actor_type": "RepositoryRole"}]}
+        self.responses[f"GET {rule}"] = {"id": 52, "enforcement": "active", "current_user_can_bypass": "always"}
         self.cli("run", PR, "push-base", error="without bypass")
-        self.cli("run", PR, "merge", "--method", "squash", error="without bypass")
+        self.cli("run", PR, "merge", "--method", "squash", error="exact PR head")
         self.assertEqual(self.mutations(), [])
-        self.responses[f"GET {rule}"]["bypass_actors"] = []
+        # GitHub can enforce the applicable rule for this user even when it hides the bypass list.
+        self.responses[f"GET {rule}"]["current_user_can_bypass"] = "never"
         self.failures[f"GET {self.rules_path}"] = 503
         self.cli("run", PR, "push-base", error="HTTP 503")
         self.cli("run", PR, "merge", "--method", "squash", error="HTTP 503")
@@ -251,10 +277,10 @@ class GrantCLI(unittest.TestCase):
         self.cli("run", PR, "merge", "--method", "squash", error="rules violation (HTTP 405)")
         self.assertEqual(self.mutations(), [
             ["PATCH", ref, {"sha": NEXT, "force": False}],
-            ["PUT", merge, {"sha": NEXT, "merge_method": "squash", "bypass_rules": False}],
+            ["PUT", merge, {"sha": NEXT, "merge_method": "squash"}],
         ])
         self.assertEqual([(r["rulesets"], r["outcome"]) for r in self.cli("log", PR)],
-                         [([52], "rejected"), ([52], "rejected")])
+                         [([52], "refused"), ([52], "refused")])
         self.failures.clear()
         self.responses[f"PATCH {ref}"] = {"ref": f"refs/heads/{BASE}", "object": {"sha": NEXT}}
         self.responses[f"PUT {merge}"] = {"merged": True, "sha": HEAD}
@@ -274,6 +300,10 @@ class GrantCLI(unittest.TestCase):
         self.cli("run", PR, "merge", "--method", "squash", error="did not confirm the push ruleset source")
         self.assertEqual(self.mutations(), [])
         self.responses[f"GET {REPO}"] = {"fork": False}
+        self.responses[f"GET {self.branch_path}"]["protected"] = True
+        self.cli("run", PR, "push-base", error="did not confirm branch protection")
+        self.assertEqual(self.mutations(), [])
+        self.responses[f"GET {self.branch_path}"]["protected"] = False
         ref = f"{REPO}/git/refs/heads/{BASE}"
         merge = f"{self.pr_path}/merge"
         self.responses[f"PATCH {ref}"] = {"ref": f"refs/heads/{BASE}", "object": {"sha": HEAD}}
@@ -286,29 +316,187 @@ class GrantCLI(unittest.TestCase):
     def test_fork_push_ruleset_must_be_verified(self):
         self.grant()
         self.responses[f"GET {self.rules_path}"] = [[{"type": "pull_request", "ruleset_id": 52}]]
+        self.responses[f"GET {self.branch_path}"]["protected"] = True
         self.responses[f"GET {REPO}/rulesets/52?includes_parents=true"] = {
-            "id": 52, "enforcement": "active", "bypass_actors": [],
+            "id": 52, "enforcement": "active", "current_user_can_bypass": "never",
         }
         source = "repos/example-root/upstream"
         self.responses[f"GET {REPO}"] = {"fork": True, "source": {"full_name": "example-root/upstream"}}
         sets = f"{source}/rulesets?includes_parents=true&targets=push&per_page=100"
         rule = f"{source}/rulesets/86?includes_parents=true"
         self.responses[f"GET {sets}"] = [[{"id": 86, "enforcement": "active"}]]
-        self.responses[f"GET {rule}"] = {"id": 86, "enforcement": "active"}
+        self.responses[f"GET {rule}"] = {"id": 86, "enforcement": "active", "current_user_can_bypass": "never"}
         self.cli("run", PR, "push-base", error="without bypass")
         self.assertEqual(self.mutations(), [])
-        self.responses[f"GET {sets}"] = [[]]
         ref = f"{REPO}/git/refs/heads/{BASE}"
         self.responses[f"PATCH {ref}"] = {"ref": f"refs/heads/{BASE}", "object": {"sha": HEAD}}
-        self.cli("run", PR, "push-base")
-        self.assertEqual(self.cli("log", PR)[0]["rulesets"], [52])
+        self.cli("run", PR, "push-base", env={"GH_TOKEN": "fixture"})
+        self.assertEqual(self.cli("log", PR)[0]["rulesets"], [52, 86])
 
-    def test_unconfirmed_action_stays_auditable(self):
+    def test_merge_eligibility_with_unreadable_ruleset_bypass(self):
         self.grant()
-        self.failures[f"POST {self.pr_path}/reviews"] = 503
-        self.cli("run", PR, "approve", error="unknown")
+        self.responses[f"GET {self.rules_path}"] = [[{"ruleset_id": 52}]]
+        self.responses[f"GET {REPO}/rulesets/52?includes_parents=true"] = {"id": 52, "enforcement": "active"}
+        self.responses[f"GET {self.branch_path}"] = {
+            "name": BASE, "protected": True, "protection": {"enabled": False},
+        }
+        self.cli("run", PR, "push-base", error="without bypass")
+        for state in ("BLOCKED", "BEHIND", "UNKNOWN", "UNSTABLE"):
+            self.merge_view["mergeStateStatus"] = state
+            self.cli("run", PR, "merge", "--method", "squash", error="exact PR head")
+        self.merge_view.update(mergeStateStatus="CLEAN", reviewDecision="REVIEW_REQUIRED")
+        self.cli("run", PR, "merge", "--method", "squash", error="exact PR head")
+        self.assertEqual(self.mutations(), [])
+        self.merge_view["reviewDecision"] = "APPROVED"
+        self.responses[f"PUT {self.pr_path}/merge"] = {"merged": True, "sha": NEXT}
+        self.cli("run", PR, "merge", "--method", "squash")
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_classic_protection_controls_both_base_write_paths(self):
+        self.grant()
+        protection = f"{self.branch_path}/protection"
+        self.responses[f"GET {self.branch_path}"] = {
+            "name": BASE, "protected": True, "protection": {"enabled": True},
+        }
+        self.failures[f"GET {protection}"] = 403
+        self.cli("run", PR, "push-base", error="HTTP 403")
+        self.cli("run", PR, "merge", "--method", "squash", error="HTTP 403")
+        self.failures.clear()
+        self.responses[f"GET {protection}"] = {"enforce_admins": {"enabled": False}}
+        self.cli("run", PR, "push-base", error="without bypass")
+        self.merge_view["mergeStateStatus"] = "BLOCKED"
+        self.cli("run", PR, "merge", "--method", "squash", error="exact PR head")
+        self.assertEqual(self.mutations(), [])
+        self.responses[f"GET {protection}"]["enforce_admins"]["enabled"] = True
+        self.responses[f"GET {protection}"]["required_pull_request_reviews"] = {
+            "bypass_pull_request_allowances": {"teams": [{"slug": "fixture-team"}]},
+        }
+        self.cli("run", PR, "push-base", error="without bypass")
+        self.assertEqual(self.mutations(), [])
+        self.merge_view["mergeStateStatus"] = "CLEAN"
+        self.responses[f"PUT {self.pr_path}/merge"] = {"merged": True, "sha": NEXT}
+        self.cli("run", PR, "merge", "--method", "squash")
         receipt, = self.cli("log", PR)
-        self.assertEqual((receipt["outcome"], receipt["head"], receipt["call"]), ("unknown", HEAD, "Q1"))
+        self.assertTrue(receipt["classic_protection"])
+        self.assertEqual(receipt["rulesets"], [])
+
+    def test_unconfirmed_action_reconciles_without_reposting_after_head_moves(self):
+        self.grant()
+        path = f"{REPO}/issues/12/comments"
+        args = ("run", PR, "comment", "--body-file", str(self.body))
+        self.failures[f"POST {path}"] = 502
+        self.cli(*args, error="action 1 unknown")
+        self.failures.clear()
+        posted = self.mutations()[0][2]["body"]
+        self.responses[f"GET {path}?per_page=100"] = [[{"id": 94, "body": self.body.read_text()}]]
+        self.set_pr(NEXT)
+        self.cli(*args, error="no matching GitHub confirmation")
+        self.responses[f"GET {path}?per_page=100"][0].append({"id": 95, "body": posted})
+        reused = self.cli(*args)
+        self.assertEqual(reused, self.cli(*args))
+        receipt, = self.cli("log", PR)
+        self.assertEqual((receipt["outcome"], receipt["head"], receipt["call"], receipt["host_id"]),
+                         ("succeeded", HEAD, "Q1", "95"))
+        self.assertTrue(receipt["request_key"])
+        self.assertTrue(receipt["body_hash"])
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_ambiguous_approval_reconciles_the_pinned_commit(self):
+        self.grant()
+        path = f"{self.pr_path}/reviews"
+        args = ("run", PR, "approve", "--head", HEAD)
+        self.failures[f"POST {path}"] = 503
+        self.cli(*args, error="action 1 unknown")
+        self.failures.clear()
+        posted = self.mutations()[0][2]["body"]
+        self.set_pr(NEXT)
+        row = {"id": 95, "body": posted, "state": "APPROVED", "commit_id": NEXT}
+        self.responses[f"GET {path}?per_page=100"] = [[row]]
+        self.cli(*args, error="no matching GitHub confirmation")
+        row.update(commit_id=HEAD, state="COMMENTED")
+        self.cli(*args, error="no matching GitHub confirmation")
+        row["state"] = "APPROVED"
+        self.assertEqual(self.cli(*args)["head"], HEAD)
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_concurrent_submission_reserves_one_receipt(self):
+        self.grant()
+        path = f"{REPO}/issues/12/comments"
+        args = ("run", PR, "comment", "--body-file", str(self.body))
+        self.responses[f"POST {path}"] = {"id": 94}
+        self.responses[f"GET {path}?per_page=100"] = [[]]
+        self.configure(hold=path)
+        command = [str(FLEET), "pr-grant", *args]
+        with subprocess.Popen(command, env=self.env, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as pending:
+            try:
+                deadline = time.monotonic() + 3
+                while not self.ready.exists() and pending.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(self.ready.exists())
+                self.cli(*args, error="action 1 started")
+            finally:
+                self.release.touch()
+            stdout, err = pending.communicate(timeout=5)
+            self.assertEqual(pending.returncode, 0, err)
+        self.assertEqual(self.cli(*args), json.loads(stdout))
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_mentions_hidden_in_formatting_are_refused_and_code_allowed(self):
+        self.grant()
+        path = f"{REPO}/issues/12/comments"
+        self.responses[f"POST {path}"] = {"id": 94}
+        args = ("run", PR, "comment", "--body-file", str(self.body))
+        for body in ("_@octocat_ please look", "&#64;octocat please look", "` @octocat", "&#96;@octocat&#96;"):
+            self.body.write_text(body)
+            self.cli(*args, error="mention notifications")
+        self.assertEqual(self.mutations(), [])
+        self.body.write_text("Use `@types/node` for the runtime declarations.")
+        self.cli(*args)
+        self.assertTrue(self.mutations()[0][2]["body"].startswith(self.body.read_text()))
+
+    def test_multiline_refusal_keeps_the_full_reason_in_the_receipt(self):
+        self.grant()
+        message = "gh: Repository rule violations found\n\nAt least 1 approving review is required (HTTP 405)"
+        self.failures[f"PUT {self.pr_path}/merge"] = message
+        stderr = self.cli("run", PR, "merge", "--method", "squash", error=message)
+        self.assertIn("action 1 refused", stderr)
+        receipt, = self.cli("log", PR)
+        self.assertEqual((receipt["outcome"], receipt["detail"]), ("refused", message))
+
+
+class GitHubError(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("gh"), "GitHub CLI is unavailable")
+    def test_actual_cli_reports_multiline_refusal(self):
+        reason = "Repository rule violations found\n\nAt least 1 approving review is required"
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_PUT(self):
+                self.send_response(405)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"message": reason}).encode())
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory() as config:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                proxy = f"http://127.0.0.1:{server.server_port}"
+                env = dict(GH_CONFIG_DIR=config, GH_ENTERPRISE_TOKEN="fixture", GH_TOKEN="fixture",
+                           HTTP_PROXY=proxy, http_proxy=proxy, https_proxy=proxy, HTTPS_PROXY=proxy,
+                           NO_PROXY="", no_proxy="")
+                host = GitHub()
+                host.hostname = "github.localhost"
+                with patch.dict(os.environ, env), self.assertRaises(HostError) as caught:
+                    host.api("repos/example-lab/fixture/pulls/12/merge", "PUT", {"sha": HEAD})
+                self.assertTrue(caught.exception.rejected, str(caught.exception))
+                self.assertEqual(str(caught.exception), f"gh: {reason} (HTTP 405)")
+            finally:
+                server.shutdown()
+                worker.join(timeout=2)
 
 
 if __name__ == "__main__":

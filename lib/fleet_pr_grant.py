@@ -2,6 +2,8 @@
 import argparse
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
+from html import unescape
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from uuid import uuid4
 from urllib.parse import quote
 
 import fleet_mesh as mesh
@@ -107,6 +110,12 @@ def connect():
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     db.executescript(SCHEMA)
+    with write(db):
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(actions)")}
+        for name in ("request_key", "body_hash", "event", "marker", "classic_protection"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE actions ADD COLUMN {name} TEXT")
+        db.execute("CREATE INDEX IF NOT EXISTS action_requests ON actions(pr, request_key)")
     return db
 
 
@@ -125,6 +134,8 @@ def active(db, key):
 
 
 def grant(db, key, cid, host):
+    if os.environ.get("FLEET_NAME") and not os.environ.get("FLEET_ROLE"):
+        raise Refused("named fleet callers must have a role to record a grant")
     words, raw_time, answered = decision(key, cid)
     _, _, pr_id = host.open_pr(key, answered)
     with write(db):
@@ -157,25 +168,31 @@ class Closed(Refused):
 
 
 class GitHub:
+    hostname = "github.com"
+
+    def gh(self, cmd, data=None):
+        try:
+            result = subprocess.run(["gh", *cmd], input=json.dumps(data) if data is not None else "",
+                                    capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise HostError(f"GitHub request could not be confirmed ({type(exc).__name__})") from exc
+        if result.returncode:
+            detail = result.stderr.rstrip("\n") or "GitHub provided no error detail"
+            match = re.search(r"\(HTTP ([1-5][0-9]{2})\)\s*$", detail)
+            code = int(match[1]) if match else 0
+            raise HostError(detail, rejected=400 <= code < 500 and code != 408)
+        return result.stdout
+
     def api(self, endpoint, method="GET", data=None, pages=False):
-        cmd = ["gh", "api", "--hostname", "github.com", "--method", method,
+        cmd = ["api", "--hostname", self.hostname, "--method", method,
                "-H", "X-GitHub-Api-Version: 2026-03-10", endpoint]
         if pages:
             cmd.extend(["--paginate", "--slurp"])
         if data is not None:
             cmd.extend(["--input", "-"])
+        raw = self.gh(cmd, data)
         try:
-            result = subprocess.run(cmd, input=json.dumps(data) if data is not None else "",
-                                    capture_output=True, text=True, timeout=20)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise HostError(f"GitHub request could not be confirmed ({type(exc).__name__})") from exc
-        if result.returncode:
-            match = re.search(r"^gh: (.+) \(HTTP ([1-5][0-9][0-9])\)$", result.stderr, re.MULTILINE)
-            code = int(match[2]) if match else 0
-            detail = f"{match[1][:500]} (HTTP {code})" if match else "no HTTP status"
-            raise HostError(f"GitHub request failed: {detail}", rejected=400 <= code < 500 and code != 408)
-        try:
-            out = json.loads(result.stdout)
+            out = json.loads(raw)
             if pages:
                 if not isinstance(out, list) or not out or any(not isinstance(page, list) for page in out):
                     raise ValueError("invalid pagination")
@@ -207,10 +224,10 @@ class GitHub:
             raise HostError("GitHub did not confirm the PR head and base")
         return head, base, pr_id
 
-    def rulesets(self, repo, base):
-        active_rules = self.api(f"repos/{repo}/rules/branches/{quote(base, safe='')}?per_page=100", pages=True)
+    def base_policy(self, repo, base):
+        branch = quote(base, safe="")
+        active_rules = self.api(f"repos/{repo}/rules/branches/{branch}?per_page=100", pages=True)
         branch_ids = {r["ruleset_id"] for r in active_rules}
-        # Also verify push rules, which apply to the network even when the base branch is in a fork.
         repository = self.api(f"repos/{repo}")
         fork = repository.get("fork")
         root = repository.get("source") or {}
@@ -218,22 +235,85 @@ class GitHub:
         if type(fork) is not bool or not re.fullmatch(REPO, push_repo):
             raise HostError("GitHub did not confirm the push ruleset source")
         sets = self.api(f"repos/{push_repo}/rulesets?includes_parents=true&targets=push&per_page=100", pages=True)
+        if any(r["enforcement"] not in ("active", "evaluate", "disabled") for r in sets):
+            raise HostError("GitHub did not confirm push ruleset enforcement")
         push_ids = {r["id"] for r in sets if r["enforcement"] == "active"}
         details = {(repo, rid) for rid in branch_ids} | {(push_repo, rid) for rid in push_ids}
+        if any(type(rid) is not int or rid < 1 for _, rid in details):
+            raise HostError("GitHub did not confirm ruleset identities")
+
+        same_account = (push_repo.split("/")[0] == repo.split("/")[0] or bool(os.environ.get("GH_TOKEN")))
+        branch_bypass = False
+        push_bypass = False
         for source, rid in sorted(details):
             rule = self.api(f"repos/{source}/rulesets/{rid}?includes_parents=true")
-            if rule.get("id") != rid or rule.get("enforcement") != "active" or rule.get("bypass_actors") != []:
-                raise Refused(f"cannot verify enforcement without bypass for GitHub ruleset {rid}")
-        return sorted(branch_ids | push_ids)
+            if rule.get("id") != rid or rule.get("enforcement") != "active":
+                raise HostError(f"GitHub did not confirm active ruleset {rid}")
+            bypass = rule.get("current_user_can_bypass")
+            branch_bypass |= source == repo and rid in branch_ids and bypass != "never"
+            # An owner-aware gh wrapper can select a different account at a fork's root.
+            push_bypass |= source == push_repo and rid in push_ids and (not same_account or bypass != "never")
 
-    def submit(self, key, action, head, base, options):
+        endpoint = f"repos/{repo}/branches/{branch}"
+        result = self.api(endpoint)
+        protected = result.get("protected")
+        classic = (result.get("protection") or {}).get("enabled")
+        if (result.get("name") != base or type(protected) is not bool
+                or (classic is not None and type(classic) is not bool)
+                or (not protected and (classic is True or branch_ids))
+                or (protected and classic is False and not (branch_ids or push_ids))):
+            raise HostError("GitHub did not confirm branch protection")
+        classic_bypass = False
+        if protected and classic is not False:
+            protection = self.api(f"{endpoint}/protection")
+            admins = (protection.get("enforce_admins") or {}).get("enabled")
+            if type(admins) is not bool:
+                raise HostError("GitHub did not confirm classic branch protection")
+            reviews = protection.get("required_pull_request_reviews") or {}
+            allowances = reviews.get("bypass_pull_request_allowances") or {}
+            classic = True
+            classic_bypass = not admins or any(allowances.values())
+        return sorted(branch_ids | push_ids), bool(classic), branch_bypass or classic_bypass, push_bypass
+
+    def require_clean_merge(self, key, head, base):
+        repo, number = key.split("#")
+        result = json.loads(self.gh(["pr", "view", number, "--repo", repo, "--json",
+                                    "headRefOid,baseRefName,mergeStateStatus,reviewDecision,isDraft,state"]))
+        if (result.get("headRefOid") != head or result.get("baseRefName") != base
+                or result.get("state") != "OPEN" or result.get("isDraft") is not False
+                or result.get("mergeStateStatus") != "CLEAN"
+                or result.get("reviewDecision") not in ("APPROVED", "")):
+            raise Refused("GitHub did not report a clean merge at the exact PR head")
+
+    def reconcile(self, key, receipt, options):
+        repo, number = key.split("#")
+        path = f"repos/{repo}/pulls/{number}"
+        action = receipt["action"]
+        if not receipt["marker"]:
+            # A matching base ref, or a closed PR, alone cannot identify who wrote it.
+            return None
+        body = marked_body(options.body, receipt["marker"])
+        if action in ("review", "approve"):
+            rows = self.api(f"{path}/reviews?per_page=100", pages=True)
+            expected = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED",
+                        "REQUEST_CHANGES": "CHANGES_REQUESTED"}[receipt["event"]]
+            rows = [row for row in rows if row.get("commit_id") == receipt["head"] and row.get("state") == expected]
+        elif action == "reply":
+            rows = self.api(f"{path}/comments?per_page=100", pages=True)
+            rows = [row for row in rows if row.get("in_reply_to_id") == options.comment_id]
+        else:
+            rows = self.api(f"repos/{repo}/issues/{number}/comments?per_page=100", pages=True)
+        ids = [row["id"] for row in rows if row.get("body") == body and type(row.get("id")) is int]
+        return ids[0] if len(ids) == 1 else None
+
+    def submit(self, key, action, head, base, options, marker):
         repo, number = key.split("#")
         path = f"repos/{repo}/pulls/{number}"
         if action == "merge":
             response = self.api(f"{path}/merge", "PUT",
-                                {"sha": head, "merge_method": options.method, "bypass_rules": False})
+                                {"sha": head, "merge_method": options.method})
             if response.get("merged") is not True:
-                message = str(response.get("message") or "GitHub did not confirm the merge")[:500]
+                message = str(response.get("message") or "GitHub did not confirm the merge")
                 raise HostError(message, rejected=response.get("merged") is False)
             return response["sha"]
         if action == "push-base":
@@ -246,15 +326,42 @@ class GitHub:
         if action in ("review", "approve"):
             event = "APPROVE" if action == "approve" else options.event
             data = {"event": event, "commit_id": head}
-            if options.body is not None:
-                data["body"] = options.body
+            data["body"] = marked_body(options.body, marker)
             response = self.api(f"{path}/reviews", "POST", data)
             if response.get("commit_id") != head:
                 raise HostError("GitHub did not confirm the reviewed commit")
             return response["id"]
         if action == "reply":
-            return self.api(f"{path}/comments/{options.comment_id}/replies", "POST", {"body": options.body})["id"]
-        return self.api(f"repos/{repo}/issues/{number}/comments", "POST", {"body": options.body})["id"]
+            return self.api(f"{path}/comments/{options.comment_id}/replies", "POST", {"body": marked_body(options.body, marker)})["id"]
+        return self.api(f"repos/{repo}/issues/{number}/comments", "POST", {"body": marked_body(options.body, marker)})["id"]
+
+
+def marked_body(body, marker):
+    return (body + "\n\n" if body else "") + f"<!-- fleet-pr-grant:{marker} -->"
+
+
+def request_key(options, pr_id, head):
+    body_hash = sha256(options.body.encode()).hexdigest() if options.body is not None else None
+    action = options.action
+    intent_head = head if action in WRITES_BASE else options.head if action in ("review", "approve") else None
+    intent = (pr_id, action, options.event, options.comment_id, options.method, intent_head, body_hash)
+    return sha256(json.dumps(intent).encode()).hexdigest(), body_hash
+
+
+def receipt_result(row):
+    return {field: row[field] for field in ("id", "pr", "action", "head", "host_id", "outcome")}
+
+
+def finish(db, receipt, host_id):
+    with write(db):
+        at = now()
+        db.execute("UPDATE actions SET outcome = 'succeeded', finished_at = ?, host_id = ?, detail = NULL WHERE id = ?",
+                   (at, str(host_id), receipt))
+        row = db.execute("SELECT * FROM actions WHERE id = ?", (receipt,)).fetchone()
+        if row["action"] == "merge":
+            db.execute("UPDATE grants SET state = 'closed', ended_at = ? WHERE call = ? AND state = 'active'",
+                       (at, row["call"]))
+    return receipt_result(row)
 
 
 def run(db, key, options, host):
@@ -266,8 +373,15 @@ def run(db, key, options, host):
         if pr_id != original["pr_id"]:
             raise Closed("GitHub reports a different PR at this address")
         rulesets = None
+        classic = None
         if action in WRITES_BASE:
-            rulesets = host.rulesets(key.split("#")[0], base)
+            if options.head and options.head != head:
+                raise Refused("PR head differs from the head supplied by the caller")
+            rulesets, classic, branch_bypass, push_bypass = host.base_policy(key.split("#")[0], base)
+            if push_bypass or (action == "push-base" and branch_bypass):
+                raise Refused("cannot verify this base write without bypass")
+            if branch_bypass:
+                host.require_clean_merge(key, head, base)
             after_head, after_base, after_id = host.open_pr(key, since)
             if after_id != pr_id:
                 raise Closed("GitHub reports a different PR at this address")
@@ -278,33 +392,47 @@ def run(db, key, options, host):
             db.execute("UPDATE grants SET state = 'closed', ended_at = ? WHERE call = ? AND state = 'active'",
                        (now(), original["call"]))
         raise
-    if options.head and options.head != head:
-        raise Refused("PR head differs from the head supplied by the caller")
-    # Commit the receipt and recheck the same grant immediately before submission. Stop does not
-    # wait for a host read/write. An action whose receipt has started can already be in flight.
+
+    request, body_hash = request_key(options, pr_id, head)
+    marker = uuid4().hex if action not in WRITES_BASE else None
+    event = "APPROVE" if action == "approve" else options.event
+    # Reserve the attempt before sending. The final grant check and reservation share the stop lock.
     with write(db):
         if active(db, key)["call"] != original["call"]:
             raise Refused("PR grant changed during preflight")
-        receipt = db.execute(
-            "INSERT INTO actions (pr, call, action, head, rulesets, at, outcome) VALUES (?, ?, ?, ?, ?, ?, 'started')",
-            (key, original["call"], action, head, json.dumps(rulesets), now())).lastrowid
+        previous = db.execute(
+            "SELECT * FROM actions WHERE pr = ? AND request_key = ? AND outcome IN ('started', 'unknown', 'succeeded')",
+            (key, request)).fetchone()
+        if previous is None:
+            if options.head and options.head != head:
+                raise Refused("PR head differs from the head supplied by the caller")
+            receipt = db.execute(
+                """INSERT INTO actions (pr, call, action, head, rulesets, classic_protection, at, outcome,
+                                        request_key, body_hash, event, marker)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?, ?)""",
+                (key, original["call"], action, head, json.dumps(rulesets), json.dumps(classic),
+                 now(), request, body_hash, event, marker)).lastrowid
+    if previous is not None:
+        if previous["outcome"] == "succeeded":
+            return receipt_result(previous)
+        try:
+            host_id = host.reconcile(key, previous, options)
+        except (HostError, AttributeError, KeyError, TypeError) as exc:
+            raise Refused(f"action {previous['id']} {previous['outcome']}: {exc}") from exc
+        if host_id is None:
+            raise Refused(f"action {previous['id']} {previous['outcome']}: no matching GitHub confirmation")
+        return finish(db, previous["id"], host_id)
+
     try:
-        host_id = host.submit(key, action, head, base, options)
+        host_id = host.submit(key, action, head, base, options, marker)
     except (HostError, AttributeError, KeyError, TypeError) as exc:
-        outcome = "rejected" if isinstance(exc, HostError) and exc.rejected else "unknown"
+        outcome = "refused" if isinstance(exc, HostError) and exc.rejected else "unknown"
         detail = str(exc) if isinstance(exc, HostError) else "GitHub did not confirm the action"
-        with db:
-            db.execute("UPDATE actions SET outcome = ?, finished_at = ?, detail = ? WHERE id = ?",
+        with write(db):
+            db.execute("UPDATE actions SET outcome = ?, finished_at = ?, detail = ? WHERE id = ? AND outcome = 'started'",
                        (outcome, now(), detail, receipt))
         raise Refused(f"action {receipt} {outcome}: {detail}") from exc
-    with write(db):
-        at = now()
-        db.execute("UPDATE actions SET outcome = 'succeeded', finished_at = ?, host_id = ? WHERE id = ?",
-                   (at, str(host_id), receipt))
-        if action == "merge":
-            db.execute("UPDATE grants SET state = 'closed', ended_at = ? WHERE call = ? AND state = 'active'",
-                       (at, original["call"]))
-    return {"id": receipt, "pr": key, "action": action, "head": head, "host_id": host_id, "outcome": "succeeded"}
+    return finish(db, receipt, host_id)
 
 
 def parser():
@@ -333,13 +461,18 @@ def validate_run(args):
         raise Refused("--method is required for merge and applies to merge")
     if args.head is not None and not SHA.fullmatch(args.head):
         raise Refused("--head must be a full lowercase GitHub commit SHA")
+    if action in ("review", "approve") and not args.head:
+        raise Refused("--head is required for reviews and approvals")
     args.body = args.body_file.read_text(encoding="utf-8") if args.body_file else None
     if action in WRITES_BASE and args.body is not None:
         raise Refused("--body-file applies to comments, replies and reviews")
     if action in ("comment", "reply", "review") and not (args.body or "").strip():
         raise Refused("this action requires a nonempty --body-file")
     # Mentions can notify a reviewer without a review-request API call.
-    if args.body and re.search(r"(?<![\w@])@[a-zA-Z0-9_-]", args.body):
+    source = args.body or ""
+    # Strip matched Markdown backtick spans. Incomplete delimiters never suppress a mention.
+    source = re.sub(r"(?<![\\`])(`+)(?!`)[^\n]*?(?<!`)\1(?!`)", " ", source)
+    if re.search(r"(?<![a-zA-Z0-9@])@[a-zA-Z0-9_-]", unescape(source)):
         raise Refused("PR grant actions do not send mention notifications")
 
 
@@ -362,7 +495,8 @@ def main(argv=None):
                 result = dict(row) if row else None
             else:
                 rows = db.execute("SELECT * FROM actions WHERE pr = ? ORDER BY id", (key,))
-                result = [dict(row, rulesets=json.loads(row["rulesets"])) for row in rows]
+                result = [dict(row, rulesets=json.loads(row["rulesets"]),
+                               classic_protection=json.loads(row["classic_protection"] or "null")) for row in rows]
         print(json.dumps(result))
     except (ValueError, OSError, sqlite3.Error, AttributeError, KeyError, TypeError) as exc:
         print(f"pr-grant: {exc}", file=sys.stderr)
