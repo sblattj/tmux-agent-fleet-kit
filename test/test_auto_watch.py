@@ -174,10 +174,12 @@ class TestLearnHandoff(WatchCase):
         return W.Engine(self.state, cfg, now=Clock(), sources={"command": Fake}).run_once(force=True)
 
     def test_handoff_sent_when_learn_on(self):
+        self.learn_row()
         self.run_engine()
         self.assertEqual(len(jsonl(self.p("inbox", "LEARN.jsonl"))), 1)
 
     def test_handoff_skipped_while_learn_off_but_persisted_for_sync(self):
+        self.learn_row()
         write_auto(self.state, off("learn"))
         res = self.run_engine()
         self.assertEqual(jsonl(self.p("inbox", "LEARN.jsonl")), [])
@@ -185,6 +187,7 @@ class TestLearnHandoff(WatchCase):
         self.assertEqual(len(jsonl(self.p("watch", "events.jsonl"))), 1)  # `fleet learn sync` reads this file
 
     def test_watch_off_alone_does_not_stop_the_handoff(self):
+        self.learn_row()
         write_auto(self.state, off("watch"))
         self.run_engine()
         self.assertEqual(len(jsonl(self.p("inbox", "LEARN.jsonl"))), 1)

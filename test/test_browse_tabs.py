@@ -836,7 +836,7 @@ os.read(r, 1)
     def continuation_fixture(self, lane, *, status="parked", legacy=False):
         # Fake only the seat launcher and tmux; lifecycle, roster publication and handoff run normally.
         state = self.state
-        row = dict(name=lane, role="browse" if lane == "BROWSE" else "worker", cli="claude", pane=None,
+        row = dict(name=lane, role={"BROWSE": "browse", "OUTBOX": "outbox"}.get(lane, "worker"), cli="claude", pane=None,
                    dir=str(self.root), status=status, session_id="old-session", goalFile="fixture.json")
         if not legacy:
             row["laneId"] = f"fixture-{lane}"
@@ -1148,7 +1148,7 @@ esac
         self.assert_unrelated_launch_after_forget(OWNER, fail_after_publish=False)
 
     def test_real_desk_name_reuse_after_interrupted_launch(self):
-        self.assert_unrelated_launch_after_forget("BROWSE", fail_after_publish=True)
+        self.assert_unrelated_launch_after_forget("OUTBOX", fail_after_publish=True)
 
     def test_resumable_codex_goal_states_keep_tabs(self):
         self.continuation_fixture(OWNER, status="live")
