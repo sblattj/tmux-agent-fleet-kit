@@ -348,6 +348,30 @@ class TestWebhooks(unittest.TestCase):
         _routes, errs = WH.routes_from_config(self.cfg("gitlab", signature="gitlab-nope"))
         self.assertTrue(any("signature" in e for e in errs), errs)
 
+    def test_opening_snapshot_is_shared_by_hook_and_poll(self):
+        for flavor in ("gitlab", "gitea"):
+            with self.subTest(flavor=flavor):
+                source = make(flavor=flavor)
+                at = "2026-11-20T10:00:00Z"
+                updated = "2026-11-20T10:01:00Z"
+                row = {"iid": 17, "number": 17, "state": "open", "title": "First look",
+                       "sha": "a" * 40, "head": {"sha": "a" * 40}, "created_at": at, "updated_at": updated}
+                repo = "acme/widget"
+                pr = source._norm(repo, row)
+                observed = next(e for e in source._changes(pr, None, at) if e.type == "pr.opened")
+                def hook(changes):
+                    if flavor == "gitlab":
+                        body = {"object_kind": "merge_request", "project": {"path_with_namespace": repo},
+                                "object_attributes": dict(row, action="open", **changes)}
+                    else:
+                        body = {"action": "opened", "repository": {"full_name": repo},
+                                "pull_request": dict(row, **changes)}
+                    return source.accept_webhook({}, json.dumps(body))[0]
+                self.assertEqual(hook({}).eid, observed.eid)
+                self.assertEqual(observed.fields["changeAt"], updated)
+                self.assertNotEqual(hook({"updated_at": at}).eid, observed.eid)
+                self.assertNotEqual(hook({"updated_at": None}).eid, observed.eid)
+
     def test_accept_webhook_never_reads_creds(self):
         """Normalize-only: empty creds, and a creds object that fails on any read, give the same events."""
         fx = fixture("gitlab_hook_merge.json")

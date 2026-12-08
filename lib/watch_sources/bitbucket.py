@@ -367,8 +367,17 @@ class BitbucketSource(Source):
             url=self._pr_url(repo, pr), actor=self._actor(user), me=self._is_me(user),
             title=pr.get("title") or "", quote=cap_quote(quote or pr.get("title") or ""), fields=f, tags=tags)
 
-    def _opened(self, repo, pr):
-        return self._ev(repo, pr, "pr.opened", pr.get("created_on"), "opened", pr.get("created_on"), pr.get("author"),
+    def _opened(self, repo, pr, *, ingress):
+        created, updated = parse_time(pr.get("created_on")), parse_time(pr.get("updated_on"))
+        head = ((pr.get("source") or {}).get("commit") or {}).get("hash") or ""
+        fields, identity, change = {}, pr.get("created_on"), "opened"
+        if created is None or updated != created:
+            observed = iso_utc(pr.get("updated_on")) if created and updated and updated > created else ""
+            fields["changeAt"] = observed
+            identity = observed or pr.get("created_on")
+            change = "opened:" + (head if observed and head else ingress + ":" + head)
+        return self._ev(repo, pr, "pr.opened", identity, change, pr.get("created_on") if created else self.now(),
+                        pr.get("author"), fields=fields,
                         quote=((pr.get("summary") or {}).get("raw")) or pr.get("title") or "")
 
     def _review_requested(self, repo, pr):
@@ -438,13 +447,7 @@ class BitbucketSource(Source):
         evs = []
         created = parse_time(full.get("created_on"))
         if prev is None and created is not None and created >= since_dt:
-            opened = self._opened(repo, full)
-            updated = parse_time(full.get("updated_on"))
-            if updated != created:
-                observed = iso_utc(full.get("updated_on")) if updated and updated > created else ""
-                opened.fields["changeAt"] = observed
-                opened.eid = make_eid(KIND, self.instance, opened.ref, observed or opened.at, "first-observed")
-            evs.append(opened)
+            evs.append(self._opened(repo, full, ingress="poll"))
         reviewers = [self._uid(u) for u in (full.get("reviewers") or [])]
         me_reviewer = full.get("state") == "OPEN" and any(self._is_me(u) for u in (full.get("reviewers") or []))
         if me_reviewer and not (prev or {}).get("meReviewer"):
@@ -480,7 +483,7 @@ class BitbucketSource(Source):
         actor = self._actor(user) or (author.get("raw") or "")
         href = (((tgt.get("links") or {}).get("html") or {}).get("href")) or "%s/%s/commits/%s" % (self.web, repo, tgt.get("hash"))
         return Event(
-            eid=make_eid(KIND, self.instance, ref, occurrence or before or "", "pushed:" + (tgt.get("hash") or "")),
+            eid=make_eid(KIND, self.instance, ref, occurrence or self.now(), "pushed:" + (tgt.get("hash") or "")),
             source=self.cfg.get("name") or KIND, sourceKind=KIND, at=self.now(), type="branch.pushed",
             ref=ref, url=href, actor=actor, me=self._is_me(user), title="%s %s" % (repo, branch),
             quote=cap_quote((tgt.get("message") or "").strip()),
@@ -532,7 +535,7 @@ class BitbucketSource(Source):
         if not pr.get("id"):
             return []
         if key == "pullrequest:created":
-            out = [self._opened(repo, pr)]
+            out = [self._opened(repo, pr, ingress="hook")]
             if any(self._is_me(u) for u in (pr.get("reviewers") or [])):
                 out.append(self._review_requested(repo, pr))
             return out

@@ -306,6 +306,10 @@ class Seen:
     def __init__(self, path):
         self.db = sqlite3.connect(path)
         self.db.execute("CREATE TABLE IF NOT EXISTS seen (k TEXT PRIMARY KEY, at INTEGER NOT NULL)")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS push_observations (
+            branch TEXT PRIMARY KEY, transition TEXT, ingress TEXT, at INTEGER,
+            source_time TEXT, occurrence TEXT, matched INTEGER
+        )""")
 
     @staticmethod
     def key(eid):
@@ -317,8 +321,39 @@ class Seen:
     def add(self, eid, at):
         self.db.execute("INSERT OR IGNORE INTO seen (k, at) VALUES (?, ?)", (self.key(eid), int(at)))
 
+    def match_push(self, ev, ingress, received, poll_interval):
+        """Pair the opposite feed's last observation once, without hiding an intervening ref move."""
+        if (ev.sourceKind, ev.type) == ("github", "push"):
+            before, after = ev.fields.get("before"), ev.fields.get("head")
+        elif (ev.sourceKind, ev.type) == ("bitbucket", "branch.pushed"):
+            before, after = ev.fields.get("from"), ev.fields.get("to")
+        else:
+            return False
+        branch = self.key(json.dumps([ev.sourceKind, ev.source, ev.ref]))
+        transition = self.key(json.dumps([before, after])) if before and after and before != after else None
+        occurrence = self.key(str(ev.fields["pushId"])) if ev.fields.get("pushId") else None
+        previous = self.db.execute(
+            "SELECT transition, ingress, source_time, occurrence, matched, at FROM push_observations WHERE branch = ?",
+            (branch,)).fetchone()
+        matched = False
+        if transition and previous:
+            old_transition, old_ingress, old_at, old_occurrence, paired, old_received = previous
+            # Outside the next polling interval there is no evidence the feeds saw the same move.
+            nearby = 0 <= received - old_received <= poll_interval
+            if nearby and old_transition == transition and old_ingress != ingress and not paired:
+                # The poll must describe a change that had already happened at webhook receipt.
+                times = (parse_iso(ev.at), parse_iso(old_at))
+                ordered = all(times) and (times[0] <= times[1] if ingress == "poll" else times[1] <= times[0])
+                known_distinct = occurrence and old_occurrence and occurrence != old_occurrence
+                matched = not known_distinct and (ev.sourceKind == "bitbucket" or ordered)
+        self.db.execute("INSERT OR REPLACE INTO push_observations VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (branch, transition, ingress, int(received), ev.at, occurrence, matched))
+        return matched
+
     def purge(self, now_epoch, days=C.SEEN_DAYS):
-        cur = self.db.execute("DELETE FROM seen WHERE at < ?", (int(now_epoch - days * 86400),))
+        cutoff = int(now_epoch - days * 86400)
+        cur = self.db.execute("DELETE FROM seen WHERE at < ?", (cutoff,))
+        self.db.execute("DELETE FROM push_observations WHERE at < ?", (cutoff,))
         return cur.rowcount
 
     def count(self):
@@ -653,6 +688,7 @@ class Engine:
                 seen.add(ev.eid, now.timestamp())
             for eid in result.pop("_seen_extra", []):
                 seen.add(eid, now.timestamp())
+            result.pop("_batch_eids", None)
         finally:
             seen.close()
         self._route(routed, min_score, hold, result)
@@ -793,10 +829,12 @@ class Engine:
     def _pipeline(self, evs, src, settings, seen, filters, min_score, now, result, secret_sources):
         dropped = result["dropped"]
         extra = result.setdefault("_seen_extra", [])
-        batch_eids = set()
+        batch_eids = result.setdefault("_batch_eids", set())
+        ingress = "hook" if src["kind"] == "webhook" else "poll"
         bursts = {}
         out = []
-        names = {s.get("name") for s in self.cfg.get("sources") or []}
+        sources = {s.get("name"): s for s in self.cfg.get("sources") or []}
+        poll_intervals = {name: C.source_settings(self.cfg, entry)["pollSec"] for name, entry in sources.items()}
 
         def drop(rule):
             dropped[rule] = dropped.get(rule, 0) + 1
@@ -812,7 +850,7 @@ class Engine:
                 drop("invalid")
                 continue
             try:
-                ev = normalize(ev, src, settings, self.me, names)
+                ev = normalize(ev, src, settings, self.me, sources)
                 secret = has_secret(ev)
             except Exception:  # never let one odd event end the run
                 drop("invalid")
@@ -831,6 +869,10 @@ class Engine:
                 drop("duplicate")
                 continue
             batch_eids.add(ev.eid)
+            if seen.match_push(ev, ingress, now.timestamp(), poll_intervals.get(ev.source, settings["pollSec"])):
+                drop("duplicate")
+                extra.append(ev.eid)
+                continue
             result.setdefault("_stale_pool", []).append(ev)  # #63: filter drops still count as a changed ref
             kind, label = classify(filters, ev, self.me)
             if kind == C.KIND_DROP:
