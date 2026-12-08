@@ -124,7 +124,7 @@ class Case(unittest.TestCase):
                         FLEET_TMUX_SESSION="md", FLEET_BG_SESSION="md-restarts", FLEET_CLAUDE_HOME=str(self.tmp / "claude"),
                         FLEET_CLAUDE_BIN=str(stub), FLEET_SIDE_WATCH_SPAWN="0", FLEET_STOP_WAIT="0", FLEET_RESTART_SETTLE="1",
                         FLEET_MIGRATION_IDLE_WAIT="30", FLEET_MIGRATION_NO_PROOF="1",
-                         FLEET_LIVE_GLOB=str(self.tmp / "live/*.jsonl"))
+                        FLEET_LIVE_GLOB=str(self.tmp / "live/*.jsonl"))
         self.addCleanup(kill_own_tmux, self.sock)
         self.addCleanup(self.fleet, "schedule", "stop")
         if self.desks:
@@ -160,6 +160,24 @@ class Case(unittest.TestCase):
         code, out = self.run_it(*mode, **more)
         self.assertEqual(code, 1, out)
         self.assertRegex(out, "REFUSED (?s:.)*" + text)
+
+    def fake_tabs(self):
+        """Open tabs as files: tabs/<DESK> has what fleet_desk_tabs.refusal says. The real one has its own test."""
+        (self.tmp / "tabs").mkdir()
+        (self.kit / "lib/fleet_desk_tabs.py").write_text(f"""
+from pathlib import Path
+def refusal(desk, pane_pid):
+    int(pane_pid)
+    path = Path({str(self.tmp / "tabs")!r}) / desk
+    text = path.read_text() if path.exists() else None
+    if text == "broken":
+        raise RuntimeError
+    return text
+""")
+
+    def tab(self, desk, text=None):
+        """A hook's action: DESK opens a tab."""
+        return f"lambda: Path({str(self.tmp / 'tabs' / desk)!r}).write_text({text or desk + ' has 1 open tab'!r})"
 
     def get(self, name):
         path = self.state / name
@@ -200,13 +218,15 @@ class Case(unittest.TestCase):
         return json.loads(self.fleet("schedule", "status", "--json")[1])["running"]
 
     def damaged_off_file_refuses(self, *mode):
-        """A desks-off.json that can't be read: nothing is changed, and the file stays as it is."""
+        """A desks-off.json that can't be read: nothing is changed, and the file stays as it is. The schedule doesn't count: it
+        ends by itself when it can't see which desks are retired."""
         path = self.state / "desks-off.json"
         good = path.read_bytes() if path.exists() else None
         path.write_text('{"WATCH": {"ret')
-        before = self.panes(), self.roster(), self.schedule_runs()
+        now = lambda: (self.roster(), [d for d in self.roster() if self.live(d)], self.phase())
+        before = now()
         self.refused("desks-off.json", *mode)
-        self.assertEqual((path.read_text(), (self.panes(), self.roster(), self.schedule_runs())), ('{"WATCH": {"ret', before))
+        self.assertEqual((path.read_text(), now()), ('{"WATCH": {"ret', before))
         path.unlink() if good is None else path.write_bytes(good)
 
     def phase(self):
@@ -284,6 +304,21 @@ class Close(Case):
         self.ok("rollback")
         self.assertEqual(([d for d in OLD if self.live(d)], self.get("desks-off.json"), self.sessions()), (list(OLD), {}, before))
 
+    def test_open_tabs_are_not_closed(self):
+        self.fake_tabs()
+        for desk in ("WATCH", "BROWSE"):
+            (self.tmp / "tabs" / desk).write_text(f"{desk} has 2 open tabs")
+        for mode in (("dry_run",), ()):
+            self.refused("WATCH has 2 open tabs(?s:.)*BROWSE has 2 open tabs", *mode)
+        self.assertEqual((self.get("desks-off.json"), [d for d in OLD if self.live(d)]), ({}, list(OLD)))
+        for desk in ("WATCH", "BROWSE"):
+            (self.tmp / "tabs" / desk).unlink()
+        self.refused("WATCH has 1 open tab", hook=f'at("_idle WATCH", {self.tab("WATCH")})')  # after the first check
+        self.assertEqual((self.get("desks-off.json"), self.live("WATCH")), ({}, True))
+        (self.tmp / "tabs/WATCH").unlink()
+        self.ok()
+        self.assertEqual([d for d in OLD if self.live(d)], [])
+
     def test_turned_off_after_a_rollback_that_could_not_bring_it_back(self):
         before = self.sessions()
         self.ok()
@@ -312,8 +347,9 @@ class Close(Case):
         late = f'at("_idle WATCH", lambda: Path({str(inbox)!r}).write_text({json.dumps(row) + chr(10)!r}))'
         self.refused("inbox/WATCH.jsonl#late-1", hook=late)
         self.assertEqual((self.live("WATCH"), self.get("desks-off.json")), (True, {}))
-        self.save({"desk": "WATCH", "id": "w1", "kind": "message", "source": "inbox/WATCH.jsonl#late-1", "what": "late work",
-                   "next": "do it", "to": "ROUTE"})
+        late = {"desk": "WATCH", "id": "w1", "kind": "message", "source": "inbox/WATCH.jsonl#late-1", "what": "late work",
+                "next": "do it", "to": "ROUTE"}
+        self.save(late)
         (self.state / "browse/fg.lock").mkdir(parents=True)
         job = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", self.tmp / "fleet_browse.py", "fg"])
         self.addCleanup(job.wait)
@@ -325,6 +361,10 @@ class Close(Case):
         self.refused("a call is live")
         self.assertTrue(all(map(self.live, OLD)))
         shutil.rmtree(self.tmp / "live")
+        told = self.state / "inbox/LISTEN.jsonl"  # the call watcher may have announced that call by now
+        self.save(late, *({"desk": "LISTEN", "id": f"l{n}", "kind": "message", "what": "a call", "next": "nothing", "to": "ROUTE",
+                           "source": "inbox/LISTEN.jsonl#" + json.loads(ln)["id"]}
+                          for n, ln in enumerate(told.read_text().splitlines() if told.exists() else ())))
         (self.state / "browse/fg.lock/owner").write_text(f"w1 pid {os.getpid()} on here\n2026-12-01T00:00:00Z\n")  # reused
         roster = self.state / "roster.json"
         good = roster.read_text()
@@ -469,6 +509,27 @@ at("desks restart ROUTE", off("AUTH"))"""
         self.assertTrue(all(self.panes_of()[d] != panes[d] for d in ("ROUTE", "DECIDE")))
         starts = [ln.split()[0] for ln in (self.tmp / "starts").read_text().splitlines()]
         self.assertEqual(sorted(starts[4:]), ["AUTH", "DECIDE", "INBOX", "ROUTE"])  # each once, and OUTBOX not again
+
+    def test_open_tabs_are_not_closed(self):
+        self.fake_tabs()
+        before, panes = self.sessions(), self.panes_of()
+        for desk in ("DECIDE", "ROUTE"):
+            (self.tmp / "tabs" / desk).write_text(f"{desk} has 2 open tabs")
+        self.refused("DECIDE has 2 open tabs(?s:.)*ROUTE has 2 open tabs")
+        self.assertEqual(self.panes_of(), panes)
+        for desk in ("DECIDE", "ROUTE"):
+            (self.tmp / "tabs" / desk).unlink()
+        for text, says in (("DECIDE has 1 open tab", "DECIDE has 1 open tab"), ("broken", "can't tell whether DECIDE has open")):
+            self.refused("DECIDE was not restarted: .*" + says, hook=f'at("desks restart DECIDE", {self.tab("DECIDE", text)})')
+            self.assertEqual(self.panes_of(), panes)
+            (self.tmp / "tabs/DECIDE").unlink()
+        # ROUTE's restart is queued, and the tab is there by the time it would be stopped
+        code, out = self.in_route(hook=f'at("desks restart ROUTE", {self.tab("ROUTE")})')
+        self.assertEqual((code, self.phase()), (0, "complete"), out)
+        inbox = self.state / "inbox/ROUTE.jsonl"
+        self.until(lambda: "restart of ROUTE FAILED: ROUTE has 1 open tab" in inbox.read_text(), 60)
+        self.assertEqual((self.panes_of()["ROUTE"], self.live("ROUTE"), self.sessions()), (panes["ROUTE"], True, before))
+        self.assertNotEqual(self.panes_of()["DECIDE"], panes["DECIDE"])
 
     def test_from_routes_own_pane(self):
         before, panes = self.sessions(), self.panes_of()

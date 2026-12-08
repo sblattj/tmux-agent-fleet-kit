@@ -16,6 +16,7 @@ import time
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
+import fleet_desk_tabs
 import fleet_desks_off
 import fleet_live_nudge
 import fleet_migration_panes as panes
@@ -118,6 +119,9 @@ def running_work(ctx, desk):
     if desk == "LISTEN" and any(not fleet_live_nudge.meta(path).get("ended") for _, path in fleet_live_nudge.fresh_files()):
         return (f"a call is live, or its transcript changed less than {fleet_live_nudge.fresh_secs() / 60:.0f} minutes ago; "
                 "wait until it is over")
+    if is_live(ctx, desk):
+        return fleet_desk_tabs.refusal(desk, (ctx.tmux("display-message", "-p", "-t", row(ctx, desk)["pane"], "#{pane_pid}")
+                                              or "").strip())
     return None
 
 
@@ -170,11 +174,11 @@ def end_pane(ctx, desk, fd, *command, again=AGAIN):
 
 
 def restart(ctx, desk, *args, env=()):
-    """`fleet desks restart`: it waits until DESK is idle, stops it and checks that the same session is back. A desk that
-    is down is only started."""
+    """`fleet desks restart`: it waits until DESK is idle, looks for open tabs once more, stops it and checks that the same
+    session is back. A desk that is down is only started."""
     limit = int(idle_limit())
-    # a restart that has to start the tmux server would leave these two in that server's environment
-    keep = [] if pane_state(ctx, desk) == owner.GONE else ["FLEET_BROWSE_KEEP_TABS=1"]
+    # a restart that has to start the tmux server would leave these in that server's environment
+    keep = [] if pane_state(ctx, desk) == owner.GONE else ["FLEET_BROWSE_KEEP_TABS=1", "FLEET_RESTART_CHECK_TABS=1"]
     code, out, err = ctx.run(["env", "-u", "FLEET_UPDATE_MIGRATION_HANDLED", *keep, *env, ctx.install_root / "bin/fleet", "desks",
                               "restart", desk, "--timeout", max(1, limit), *no_proof(), *args], limit + 600)
     return code, (err.strip() or out.strip()).split("\n")[-1]

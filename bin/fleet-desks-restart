@@ -246,7 +246,16 @@ relay_again() { # "ID BOUNDSEC" -> starts the relay agent again under DESK; prin
       echo "; WARN the relay agent (side $old) stopped with the old pane and did not start again ($(printf '%s' "$out" | head -1 | cut -c1-120)): run fleet relay start --parent $desk" ;;
   esac
 }
+open_tabs() { # pane -> prints why the stop would close browser tabs, or that it can't tell; nothing when it would not
+  python3 - "$ROOT/lib" "$desk" "$(tm display-message -p -t "$1" '#{pane_pid}' 2>/dev/null)" <<'PY' 2>/dev/null || echo "can't tell whether $desk has open browser tabs"
+import sys
+sys.path.insert(0, sys.argv[1])
+import fleet_desk_tabs
+print(fleet_desk_tabs.refusal(sys.argv[2], sys.argv[3]) or "")
+PY
+}
 runner() {
+  local tabs=${FLEET_RESTART_CHECK_TABS:-}; unset FLEET_RESTART_CHECK_TABS  # only `fleet update` sets it; not for the desk
   local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm= lh upwarn= rr= rpf= relay= relaynote= upok= dlg=
   trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
@@ -285,6 +294,14 @@ runner() {
       log "FAIL the name $desk is held outside its pane by pid $(printf '%s' "$held" | tr '\t\n' ' ;'); nothing was stopped"
       tell "desk restart of $desk FAILED: the name $desk is held by pid $(printf '%s' "$held" | head -1 | tr '\t' ' ') outside its pane, so a relaunch would fail; nothing was stopped. Stop that process, then restart again. Log: $LOG"
       return 1
+    fi
+    if [ -n "$tabs" ]; then
+      tabs=$(open_tabs "$pane")
+      if [ -n "$tabs" ]; then
+        tell "desk restart of $desk FAILED: $tabs; nothing was stopped. Then run fleet desks restart $desk. Log: $LOG"
+        log "FAIL $tabs; nothing was stopped"
+        return 1
+      fi
     fi
     if [ -n "$bgseen" ]; then
       # issue #204: a background task (a standing Monitor, a background shell) dies with the stop; the stop reaps the
