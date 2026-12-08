@@ -9,7 +9,12 @@ import errno
 import hashlib
 import json
 import os
+import re
+import stat
 import uuid
+
+# These say nothing about the file itself, so a good recovery copy must stay where it is.
+TEMPORARY = {errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EINTR, errno.EAGAIN}
 
 
 def _digest(data):
@@ -75,24 +80,110 @@ def _mark(stream, size, offset, token):
     _sync(stream)
 
 
+def _load(pending):
+    """The recovery copy as (meta, rows), None without one. ValueError says why it can never be applied."""
+    try:
+        fd = os.open(pending, os.O_RDONLY | os.O_NONBLOCK)  # a named pipe must not block the open
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("not a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as journal:
+                head, new = journal.readline(), journal.read()
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in TEMPORARY:
+            raise
+        raise ValueError(exc.strerror) from exc
+    try:
+        meta = json.loads(head.decode("ascii"))
+    except (ValueError, RecursionError):
+        raise ValueError("its first line can't be read") from None
+    if not (isinstance(meta, dict) and all(isinstance(meta.get(k), str) for k in ("token", "old", "new"))
+            and re.fullmatch("[0-9a-f]{32}", meta["token"]) and type(meta.get("old_size")) is int
+            and meta["old_size"] >= 0):
+        raise ValueError("its first line has missing or wrong fields")
+    if _digest(new) != meta["new"]:
+        raise ValueError("its rows are damaged")
+    return meta, new
+
+
+def _torn(current):
+    """Whether the store may hold an unfinished write: a line that is no row, or the blank padding and marker."""
+    for line in current.split(b"\n"):
+        try:
+            if line and not isinstance(json.loads(line.decode("utf-8")), dict):
+                return True
+        except (ValueError, RecursionError):
+            return True
+    return False
+
+
+def _keep(path, current):
+    """Save the store's raw bytes next to it. The name is their digest, so a repeat finds the same copy."""
+    target = path + ".torn-" + _digest(current)
+    try:
+        with open(target, "rb") as saved:
+            if saved.read() == current:
+                return target
+        target += "-" + uuid.uuid4().hex
+    except FileNotFoundError:
+        pass
+    tmp = path + ".torn.tmp"
+    try:
+        _remove(tmp)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb", buffering=0) as stream:
+            _write(stream, 0, current)
+            _sync(stream)
+        os.rename(tmp, target)
+    except OSError:
+        try:
+            _remove(tmp)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _set_aside(path, current, why, report, required):
+    """Move an unusable recovery copy out of the way. A torn store is saved first: once the copy is gone, nothing tells
+    the next writer that the store's bytes may be all that is left."""
+    pending = _pending(path)
+    aside = pending + ".unusable-" + uuid.uuid4().hex
+    try:
+        kept = _keep(path, current) if _torn(current) else None
+        os.rename(pending, aside)
+    except OSError as exc:
+        if required:
+            raise OSError(exc.errno, "decisions.jsonl was not changed: its recovery copy is unusable (%s) and could not "
+                          "be set aside safely (%s)" % (why, exc), pending) from exc
+        return
+    report("the recovery copy of decisions.jsonl is unusable (%s); kept the current store and moved the copy to %s%s" % (
+        why, aside, "; the store has an unfinished write, its raw bytes are in %s" % kept if kept else ""))
+
+
 def recover(stream, path, *, repair, report, required=False):
     """Return a full snapshot, repairing it when the caller can write."""
     stream.seek(0)
     current = stream.read()
     pending = _pending(path)
     try:
-        with open(pending, "rb") as journal:
-            meta = json.loads(journal.readline())
-            new = journal.read()
-    except FileNotFoundError:
+        journal = _load(pending)
+    except ValueError as exc:
+        if repair:
+            _set_aside(path, current, exc, report, required)
+        return current
+    if journal is None:
         return current
 
+    meta, new = journal
     token = meta["token"]
     old_size = meta["old_size"]
     offset = max(old_size, len(new)) + 1
     old = current[:old_size]
-    if _digest(new) != meta["new"]:
-        raise OSError(errno.EIO, "damaged decisions-store recovery copy", pending)
 
     if current[:len(new)] == new and not current[len(new):].strip():
         snapshot = new
