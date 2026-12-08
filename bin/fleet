@@ -2038,6 +2038,9 @@ proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms]
     # issue #104: a fresh launch records only a session it created (opencode_fresh_sid), never the newest in the dir
     if ! poll 'sid=$(opencode_fresh_sid "$name" "$port" "$dir" "$start"); [ -n "$sid" ]' "$(min 60 "$PROOF_T")"; then
       local taken noid="; $name is running with no session id, fleet tick or fleet park records its session if it appears"
+      # seen when several first-ever launches create opencode's store at once: the TUI stays up blank, its server never starts
+      curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/session" 2>/dev/null \
+        || die "opencode for $name never answered on port $port after $(min 60 "$PROOF_T")s$noid; if its pane stays blank, stop it and launch it again"
       taken=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -r --arg d "$dir" --argjson t "${start:-0}" \
         '[.[] | select(.directory==$d and (.parentID // null)==null and (.time.created // 0) >= $t) | .id] | .[]' 2>/dev/null || true)
       for sid in $taken; do

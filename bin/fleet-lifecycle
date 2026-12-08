@@ -642,22 +642,41 @@ def codex_activity(sid, launched):
     return mtime(f), turn if not turn or at >= launched else False  # a turn a dead process left open is not running
 
 
+OPENCODE_TURNS = {}  # (port, session id) -> opencode_turn, read once per command
+
+
+def opencode_turn(key):
+    """Issue #479: does this lane's server run anything? Anything it can't read is an open turn: a guess of idle could park
+    a working lane."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if lib and lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_opencode_idle
+        return bool(fleet_opencode_idle.running_sessions(*key))
+    except Exception:
+        return True
+
+
+def read_opencode_turns(r):
+    """Every OpenCode lane's turn, four at a time: one read takes over a second, so one after another would slow each tick.
+    Not more: each read scans OpenCode's whole log, and 16 at once on a 114 MB log all timed out, which reads as working."""
+    keys = list({(e["port"], e["session_id"]) for e in r.values()
+                 if isinstance(e, dict) and e.get("cli") == "opencode" and e.get("port") and e.get("session_id")})
+    if keys:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(4) as pool:
+            OPENCODE_TURNS.update(zip(keys, pool.map(opencode_turn, keys)))
+
+
 def opencode_activity(e):
     port, sid = e.get("port"), e.get("session_id")
-    s = opencode_session(port, sid) if port and sid else None
-    if s is None:
+    if not port or not sid:
         return 0, None
-    last = to_epoch((s.get("time") or {}).get("updated"))
-    try:
-        st = http_json("http://127.0.0.1:%s/session/status" % port)
-    except Exception:
-        return last, None
-    if isinstance(st, dict) and isinstance(st.get("data"), dict):
-        st = st["data"]
-    if not isinstance(st, dict):
-        return last, None
-    row = st.get(sid)  # the map holds only the sessions that are not idle
-    return last, bool(row) and (row.get("type") if isinstance(row, dict) else row) != "idle"
+    s = opencode_session(port, sid) or {}
+    if (port, sid) not in OPENCODE_TURNS:
+        OPENCODE_TURNS[port, sid] = opencode_turn((port, sid))
+    return to_epoch((s.get("time") or {}).get("updated")), OPENCODE_TURNS[port, sid]
 
 
 def kiro_turn(sid, launched):
@@ -1062,6 +1081,7 @@ def age(last):
 def all_facts():
     r = load_roster()
     act = pane_activity()
+    read_opencode_turns(r)
     return [facts(n, r[n], act) for n in sorted(r) if isinstance(r[n], dict)]
 
 
@@ -1376,6 +1396,7 @@ def left_open_probes(fs):
 def cmd_scan(args):
     r = load_roster()
     act = pane_activity()
+    read_opencode_turns(r)
     fs = [facts(n, r[n], act) for n in sorted(r) if isinstance(r[n], dict)]
     quiet = [f for f in fs if f["status"] == "live" and f["role"] == "worker" and f["paneAlive"]
              and f["goalState"] == "none" and f["lastActive"] and NOW - f["lastActive"] > QUIET

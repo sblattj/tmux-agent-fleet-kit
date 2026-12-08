@@ -17,13 +17,14 @@ export FLEET_CLAUDE_HOME=$T/claude CODEX_HOME=$T/codex KIRO_HOME=$T/kiro FLEET_A
 export FLEET_CLAUDE_PROJECTS=$T/claude/projects FLEET_ROLES_FILE=$T/roles.toml FLEET_TICK_HOOKS_SEND=$T/send
 export FLEET_TICK_NO_MESH_SCAN=1 FLEET_TICK_NO_UNREAD=1
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN FLEET_NOW
-W=$T/work SRVPID= HOSTPID=
+W=$T/work SRVPID= OCPIDS= HOSTPID=
 SK=$(mktemp -d /tmp/wakeidle.XXXXXX)  # short: AF_UNIX paths stop at 104 bytes
 mkdir -p "$FLEET_STATE/inbox" "$T/claude/sessions" "$T/claude/projects/slug" "$T/codex/sessions/2026/01/01" "$T/kiro/sessions" "$W"
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
   [ -z "$SRVPID" ] || kill "$SRVPID" 2>/dev/null
+  [ -z "$OCPIDS" ] || kill $OCPIDS 2>/dev/null
   [ -z "$HOSTPID" ] || kill "$HOSTPID" 2>/dev/null
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
   reap_run_procs "$T"; rm -rf "${T:?}" "${SK:?}"
@@ -130,32 +131,73 @@ addlane aidle agy learn "$(uid 11)" "$(lane_split aidle)"; addlane abusy agy lea
 eq "agy idle: its transcript time" "$(ago 600)" "$(field aidle lastActive)"
 t "agy tool call with no answer yet: active now" now_ish "$(field abusy lastActive)"
 
+# OpenCode answers /session/status for one directory, its own or the one asked for, and names each directory it loads in
+# its log. One server per lane, as in a fleet: argv is the port file, the session's time, its directory, the directory
+# that runs a turn ("-" for none), the one with an unreadable status ("-" for none)
+export XDG_DATA_HOME=$T/ocdata
+mkdir -p "$XDG_DATA_HOME/opencode/log"; : > "$XDG_DATA_HOME/opencode/log/opencode.log"
 cat > "$T/oc2.py" <<'PY'
-import http.server, json, sys
+import http.server, json, os, sys
+from urllib.parse import parse_qs, urlsplit
 from loopback_httpd import Server
-up = int(sys.argv[2]) * 1000
+up, home, busy, odd = int(sys.argv[2]) * 1000, sys.argv[3], sys.argv[4], sys.argv[5]
+LOG, ORDER = os.environ["XDG_DATA_HOME"] + "/opencode/log/opencode.log", os.path.dirname(sys.argv[1]) + "/oc.order"
+def add(path, line):
+    with open(path, "a") as fh:
+        fh.write(line + "\n")
+def log(text):
+    add(LOG, "timestamp=2026-01-01T00:00:00.000Z level=INFO run=r%d message=%s" % (os.getpid(), text))
 class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/session/status":
-            body = {"ses_busy": {"type": "busy"}}
-        elif self.path in ("/session/ses_idle", "/session/ses_busy"):
-            body = {"id": self.path.split("/")[2], "title": "x", "time": {"created": up, "updated": up}}
-        else:
-            self.send_response(404); self.end_headers(); return
+    def out(self, body):
         self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(body).encode())
+    def do_GET(self):
+        u = urlsplit(self.path); d = parse_qs(u.query).get("directory", ["/srv"])[0]
+        if u.path == "/session/status":
+            add(ORDER, "status")
+            return self.out("not a map" if d == odd else {"ses_x": {"type": "busy"}} if d == busy else {})
+        if u.path == "/path":
+            return self.out({"directory": "/srv"})
+        if u.path == "/session/ses_lane":
+            return self.out({"id": "ses_lane", "title": "x", "directory": home, "time": {"created": up, "updated": up}})
+        self.send_response(404); self.end_headers()
+    def do_POST(self):
+        m = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())["message"]
+        add(ORDER, "mark")
+        log(m + " service=fleet"); self.out(True)
     def log_message(self, *a): pass
+for d in dict.fromkeys(["/srv", home, busy, odd]):
+    if d != "-":
+        log('"creating instance" directory=' + d)
 s = Server(("127.0.0.1", 0), H)
 open(sys.argv[1], "w").write(str(s.server_address[1]))
 s.serve_forever()
 PY
-kill "$SRVPID" 2>/dev/null; python3 "$T/oc2.py" "$T/oc2_port" "$(ago 600)" >/dev/null 2>&1 & SRVPID=$!
-for _ in $(seq 100); do [ -s "$T/oc2_port" ] && break; sleep 0.1; done
-P2=$(cat "$T/oc2_port")
-addlane oidle opencode learn ses_idle "$(lane_split oidle)" "{\"port\":$P2}"; addlane obusy opencode learn ses_busy "$(lane_split obusy)" "{\"port\":$P2}"
-addlane onone opencode learn ses_idle "$(lane_split onone)" '{"port":1}'
+kill "$SRVPID" 2>/dev/null; SRVPID=
+oclane() { # name session-directory busy-directory odd-directory
+  python3 "$T/oc2.py" "$T/$1.port" "$(ago 600)" "$2" "$3" "$4" >/dev/null 2>&1 & OCPIDS="$OCPIDS $!"
+  for _ in $(seq 100); do [ -s "$T/$1.port" ] && break; sleep 0.1; done
+  addlane "$1" opencode learn ses_lane "$(lane_split "$1")" "{\"port\":$(cat "$T/$1.port")}"
+}
+oclane oidle /srv - -; oclane obusy /srv /srv -; oclane omoved /moved /moved -; oclane ostill /still - -
+oclane ochild /still /third -; oclane oodd /odd - /odd
+addlane onone opencode learn ses_lane "$(lane_split onone)" '{"port":1}'
 eq "opencode idle: its session time" "$(ago 600)" "$(field oidle lastActive)"
 t "opencode busy: active now" now_ish "$(field obusy lastActive)"
-t "opencode server unreachable: the window time is the fallback" now_ish "$(field onone lastActive)"
+# issue #479: a lane resumed in another folder keeps its session's old directory, and its turn shows only there
+eq "opencode busy in its session's own directory: the turn is open" true "$(field omoved turnOpen)"
+t "opencode busy in its session's own directory: active now" now_ish "$(field omoved lastActive)"
+eq "control, idle in another directory: no open turn" false "$(field ostill turnOpen)"
+eq "control, idle in another directory: its session time" "$(ago 600)" "$(field ostill lastActive)"
+eq "opencode child session busy in a third directory: the turn is open" true "$(field ochild turnOpen)"
+eq "opencode status unreadable: counts as an open turn" true "$(field oodd turnOpen)"
+eq "opencode server unreachable: counts as an open turn" true "$(field onone turnOpen)"
+t "opencode server unreachable: active now" now_ish "$(field onone lastActive)"
+# a read takes over a second, so one command asks four servers at a time: of the six marks, four come before the first status
+for c in "tick --json --no-hooks" cleanup; do
+  : > "$T/oc.order"; "$LC" $c >/dev/null 2>&1
+  eq "fleet ${c%% *} reads four opencode lanes at a time" 4 "$(sed '/status/,$d' "$T/oc.order" | grep -c mark)"
+done
+kill $OCPIDS 2>/dev/null; OCPIDS=
 
 # ---- an ACP lane has no pane: its host's status file says whether a turn runs
 mkdir -p "$FLEET_STATE/acp"

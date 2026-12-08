@@ -95,5 +95,13 @@ jq --arg s "ses_EARLY$p" '.GONE = {name:"GONE", cli:"opencode", status:"parked",
 "$FLEET" tick >/dev/null 2>&1
 eq "one of them is a parked lane's: the other is this lane's (also a --no-proof launch)" "ses_MINE$p" "$(row TWO session_id)"
 
+# ---- (6) a server that never answers (opencode's TUI can stay up blank): the launch says that, not only "no session"
+printf '#!/usr/bin/env bash\n# %s\nexec sleep 300\n' "$T" > "$T/bin/opencode-silent"; chmod +x "$T/bin/opencode-silent"
+printf 'nobody home\n' > "$T/MUTE.txt"
+out=$(FLEET_OPENCODE_BIN=$T/bin/opencode-silent "$FLEET" launch --cli opencode --dir "$W" MUTE prompt "$T/MUTE.txt" 2>&1); rc=$?
+t "a silent server: the launch fails and says it never answered" has "$rc $out" "opencode for MUTE never answered on port" || printf '    %s\n' "$out"
+t "and that the lane has no session id" has "$out" "MUTE is running with no session id"
+eq "and its row holds no id" "1/" "$rc/$(row MUTE session_id)"
+
 echo "---"
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAIL"; exit 1; fi
