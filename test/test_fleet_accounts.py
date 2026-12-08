@@ -49,9 +49,10 @@ class AccountClaims(BoundedCase):
         self.configure(self.a, self.b, self.c)
         self.configure(self.b, self.a)
         self.configure(self.c, self.a)
+        self.agents = {}
         for fleet in (self.a, self.b, self.c):
             self.relay.admit(fleet)
-            self.addCleanup(fleet.stop)
+            self.addCleanup(self.stop, fleet)
 
     def configure(self, fleet, *peers, excluded=(), included=()):
         fleet.configure([(peer, []) for peer in peers])
@@ -88,28 +89,31 @@ class AccountClaims(BoundedCase):
                         f"{fleet.name}: expected {expected}, got {self.lookup(fleet, address)}")
 
     def start(self, fleet):
-        result = fleet.start()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def start_foreground_agent(self, fleet):
         # Own the process so a detached side-run supervisor cannot write during scratch cleanup.
-        log = Path(fleet.agent_dir(), "log")
-        log.parent.mkdir(parents=True)
-        with log.open("w") as output:
-            process = subprocess.Popen([sys.executable, AGENT, "_run", "--wait", "1"], env=fleet.env,
-                                       stdin=subprocess.DEVNULL, stdout=output, stderr=output)
-
-        def stop():
-            if process.poll() is None:
-                process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
-
-        self.addCleanup(stop)
+        self.assertNotIn(fleet, self.agents)
+        agent_dir = Path(fleet.agent_dir())
+        agent_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (agent_dir / "status").unlink(missing_ok=True)
+        with (agent_dir / "log").open("ab") as output:
+            self.agents[fleet] = subprocess.Popen(
+                [sys.executable, AGENT, "_run", "--wait", "1"], env=fleet.env,
+                stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+            )
         self.assertTrue(wait_for(lambda: fleet.status() == "ok", 8), fleet.log())
+
+    def stop(self, fleet):
+        process = self.agents.pop(fleet, None)
+        if process is None:
+            return
+        if process.poll() is None:
+            process.terminate()
+        try:
+            code = process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+            self.fail("relay agent failed to stop:\n" + fleet.log())
+        self.assertEqual(code, 0, fleet.log())
 
     def send_wire(self, sender, target, inner):
         with patch.dict(os.environ, {"FLEET_STATE": sender.state}):
@@ -188,7 +192,7 @@ class AccountClaims(BoundedCase):
         self.expect(self.a, SHARED, "conflict")
         self.settings(self.a, LOCAL, OTHER)
         self.expect(self.a, SHARED, "owner", "b")
-        self.assertEqual(self.a.stop().returncode, 0)
+        self.stop(self.a)
         self.expect(self.a, SHARED, "owner", "b")
         self.start(self.a)
         self.expect(self.a, SHARED, "owner", "b")
@@ -217,7 +221,7 @@ class AccountClaims(BoundedCase):
         self.settings(self.a, LOCAL)
         self.expect(self.a, LOCAL, "local", "a")
         for fleet in (self.a, self.b, self.c):
-            fleet.stop()
+            self.stop(fleet)
             for path in Path(fleet.state).rglob("*"):
                 if path.is_file() and path.name != "accounts.json":
                     payload = path.read_bytes()
@@ -264,7 +268,7 @@ class AccountClaims(BoundedCase):
         self.expect(self.a, LOCAL, "local", "a")
         self.send_wire(self.c, self.a, self.claim(self.c, self.a, None))
         self.expect(self.a, SHARED, "owner", "b")
-        self.assertEqual(self.a.stop().returncode, 0)
+        self.stop(self.a)
         b_cache = self.cache(self.a, self.b, "snapshot.json")
         b_cache.write_text("damaged")
         self.expect(self.a, SHARED, "incomplete", missing=["b"])
@@ -328,7 +332,7 @@ class AccountClaims(BoundedCase):
                                        "detail": "refused by fleet b: malformed message"})
         outgoing = self.cache(self.a, self.b, "outgoing.json")
         self.assertTrue(wait_for(lambda: json.loads(outgoing.read_text()).get("legacy"), 8))
-        self.a.stop()
+        self.stop(self.a)
         with patch.dict(os.environ, {"FLEET_STATE": self.a.state}), patch(
             "fleet_accounts.time.time", return_value=now + 2 * 86400
         ):
@@ -342,7 +346,7 @@ class AccountClaims(BoundedCase):
         self.assertTrue(wait_for(lambda: not json.loads(outgoing.read_text()).get("wire"), 8))
         snap = self.cache(self.b, self.a, "snapshot.json")
         issued = json.loads(snap.read_text())["issued_ns"]
-        self.a.stop()
+        self.stop(self.a)
         with patch.dict(os.environ, {"FLEET_STATE": self.a.state}):
             retry_at = json.loads(outgoing.read_text())["retry_at"]
             with patch("fleet_accounts.time.time", return_value=retry_at - 1):
@@ -374,14 +378,14 @@ class AccountClaims(BoundedCase):
         self.settings(self.a, LOCAL)
         self.a.fleet("relay", "join", "--name", "a", "--endpoint", self.relay.url,
                      "--no-tools", "--peer", "b=%s:ROUTE" % self.b.pub)
-        self.start_foreground_agent(self.a)
+        self.start(self.a)
         self.assertTrue(wait_for(lambda: self.relay.held_for("c") == 1, 8))
         self.assertEqual(self.relay.held_for("b"), 0)
         self.assertIs(json.loads(Path(self.a.state, "relay.json").read_text())["peers"]["b"]["account_claims"], False)
 
     def test_offline_agent_records_hand_opt_out(self):
         self.a.configure([(self.b, [])])
-        self.start_foreground_agent(self.a)
+        self.start(self.a)
         self.relay.stop()
         path = Path(self.a.state, "relay.json")
         config = json.loads(path.read_text())
@@ -580,19 +584,57 @@ class AccountClaims(BoundedCase):
             wires = self.queued_wires(self.b)
             self.assertEqual(len(wires), 2)
             self.assertNotEqual(wires[1]["id"], first["id"])
-            refusal = {"status": "refused", "of": wires[1]["id"], "detail": "account claim state is unwritable"}
-            with patch("fleet_accounts.time.time", return_value=now + 20 * 60):
-                self.assertTrue(fleet_accounts.acknowledge(cfg, "b", refusal, key))
-            with patch("fleet_accounts.time.time", return_value=now):
-                sender.publish(cfg, client)
-            self.assertEqual(self.queued_wires(self.b), wires)
+
+    def test_clock_correction_after_skew_refusal_keeps_normal_backoff(self):
+        self.settings(self.a, LOCAL)
+        now = int(time.time())
+        for minutes, peer in ((20, self.b), (50, self.c)):
+            with self.subTest(minutes=minutes), patch.dict(os.environ, {"FLEET_STATE": self.a.state}):
+                self.configure(self.a, peer)
+                cfg = fleet_relay.load_config()
+                client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.a.token)
+                sender = fleet_accounts.Publisher()
+                skewed = now + minutes * 60
+                with patch("fleet_accounts.time.time", return_value=skewed), patch(
+                    "fleet_accounts.time.time_ns", return_value=skewed * 10**9
+                ):
+                    sender.publish(cfg, client)
+                first = self.queued_wire(peer)
+                with patch.dict(os.environ, {"FLEET_STATE": peer.state}):
+                    receiver = fleet_relay.load_config()
+                    result = fleet_relay.receive(receiver, first)
+                    self.assertEqual(result["status"], "refused")
+                    self.assertIn("Timestamp outside acceptance window", result["detail"])
+                    (_, receipt), = fleet_relay.read_items()
+                    self.assertEqual(receipt["of"], first["id"])
+                    wire = fleet_relay.seal(receiver, receipt)
+                with patch("fleet_accounts.time.time", return_value=skewed):
+                    self.assertEqual(fleet_relay.receive(cfg, wire)["status"], "acked")
+                outgoing = self.cache(self.a, peer, "outgoing.json")
+                retry = json.loads(outgoing.read_text())
+                self.assertTrue(retry["refused"])
+                self.assertEqual(retry["retry_at"], skewed + 120)
+                with patch("fleet_accounts.time.time", return_value=retry["retry_at"] - 1):
+                    sender.publish(cfg, client)
+                self.assertEqual(json.loads(outgoing.read_text()), retry)
+                self.assertEqual(self.queued_wires(peer), [first])
+
+                with patch("fleet_accounts.time.time", return_value=now):
+                    sender.publish(cfg, client)
+                wires = self.queued_wires(peer)
+                self.assertEqual(len(wires), 2, "clock correction should send a fresh claim immediately")
+                renewed = wires[1]
+                self.assertNotEqual(renewed["id"], first["id"])
+                with patch.dict(os.environ, {"FLEET_STATE": peer.state}):
+                    self.assertEqual(fleet_relay.receive(receiver, renewed)["status"], "stored")
+                self.expect(peer, LOCAL, "owner", "a")
 
     def test_peer_state_errors_do_not_starve_other_traffic(self):
         self.settings(self.a, LOCAL)
         self.start(self.a)
         self.send_wire(self.b, self.a, self.claim(self.b, self.a, OTHER))
         self.assertTrue(wait_for(lambda: self.relay.held_for("a") == 0, 8))
-        self.assertEqual(self.a.stop().returncode, 0)
+        self.stop(self.a)
         checkpoint = self.cache(self.a, self.b, "checkpoint.json")
         checkpoint.unlink()
         checkpoint.mkdir()

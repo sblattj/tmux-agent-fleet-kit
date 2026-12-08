@@ -498,10 +498,10 @@ class Publisher:
             if state.get("legacy"):
                 return
             wire = state.get("wire")
+            delay = state.get("delay", RENEW_SECONDS)
             next_try = state.get("retry_at", 0)
-            # A delivered receipt cleared the pending wire and reset the timer to a normal renewal.
-            max_delay = _MAX_RETRY_SECONDS if wire is not None or state.get("refused") else RENEW_SECONDS
-            if next_try > now + max_delay:
+            # A retry further away than its stored delay means the wall clock moved back.
+            if next_try > now + delay:
                 next_try = now
             replace_at = state.get("replace_at", wire["ts"] + _LEASE_SECONDS) if wire is not None else 0
             clock_changed = wire is not None and (
@@ -520,7 +520,6 @@ class Publisher:
                 }, key)
                 lease = _QUIET_PROBE_SECONDS if rotating else _LEASE_SECONDS
                 state.update(wire=wire, batch=batch, replace_at=now + lease)
-            delay = state.get("delay", RENEW_SECONDS)
             state.update(retry_at=now + delay, delay=min(2 * delay, _MAX_RETRY_SECONDS))
             # The relay remembers IDs through retention, even after delivery. Reuse this ID
             # between probes; after the first lease, rotate at most once a day without a receipt.
