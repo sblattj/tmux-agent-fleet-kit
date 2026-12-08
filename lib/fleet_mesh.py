@@ -8,7 +8,7 @@ Python 3.9+ stdlib only. See INTERFACES.md for the contract.
 """
 import argparse
 import base64
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import datetime
 import errno
 import fcntl
@@ -4768,24 +4768,38 @@ def decision_delivery_lock(did, *, blocking=True):
 def current_answer_amendment(row, entries=None):
     if row.get("status") not in ("answered", "answered-elsewhere"):
         return None
-    if isinstance(row.get("answerAmendment"), dict):
-        return row["answerAmendment"]
+    stored = row.get("answerAmendment")
+    if not isinstance(stored, dict):
+        stored = None
     # Older desks only recorded amendments in the log. A delayed answer logger can
     # have appended the original answer after the amendment, so check its generation.
     ids = tuple(_decision_identities(row))
     stamp = _stale().parse_iso(row.get("answeredAt"))
     key = (row.get("answerDelivery") or {}).get("key")
-    for line in reversed(_cached_answer_amendments() if entries is None else entries):
+    if entries is None:
+        try:
+            entries = _cached_answer_amendments()
+        except OSError:
+            if stored is not None:
+                return stored
+            raise
+    for line in reversed(entries):
         if (line.get("id") not in ids or not line.get("amend") or
                 not isinstance(line.get("verbatim"), str)):
             continue
+        if "amendsIdentity" in line:
+            if line["amendsIdentity"] == answer_delivery_identity(row):
+                return line
+            continue
+        if stored is not None:
+            break
         if line.get("amendmentId"):
             # A durable entry for another generation also bounds older unkeyed entries.
             return line if key and line.get("amendsDeliveryId") == key else None
         at = _stale().parse_iso(line.get("at"))
         if at and (not stamp or at >= stamp):
             return line
-    return None
+    return stored
 
 
 def decision_answer_history(rows=None):
@@ -4825,16 +4839,20 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
     """Commit the replacement and cancel the old receipt before returning to the desk."""
     row = decision_write_target(did, require_row=True)
     cid = row["id"]
-    with decision_delivery_lock(cid):
+    with ExitStack() as locks:
+        lock_error = None
+        try:
+            locks.enter_context(decision_delivery_lock(cid))
+        except OSError as exc:
+            lock_error = exc
         row = decision_write_target(cid, require_row=True)
         if row.get("status") not in ("answered", "answered-elsewhere"):
             raise Refused("%s is %s: amend adds to an answer already given" % (cid, row.get("status")))
         entries = decision_log_rows()
-        previous = current_answer_amendment(row, entries)
-        if previous is None:
-            previous = next((line for line in reversed(entries)
-                             if line.get("id") == cid and not line.get("action")
-                             and line.get("verbatim") == row.get("answer")), {})
+        prior_amendment = current_answer_amendment(row, entries)
+        previous = prior_amendment or next(
+            (line for line in reversed(entries) if line.get("id") == cid and not line.get("action")
+             and line.get("verbatim") == row.get("answer")), {})
         receipt = row.get("answerDelivery") or {}
         original = previous.get("verbatim") or row.get("answer") or ""
         line = {field: previous[field] for field in ("by", "kind", "via") if field in previous}
@@ -4845,7 +4863,8 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         if not isinstance(extra, dict):
             raise ValueError("amendment log metadata must be an object")
         # An addendum does not inherit the original pick's grant or delivery proof.
-        unsafe = {"shownVersion", "subjectCheck", "answeredRev", "deliveryId", "frontend", "delivery", "action"}
+        unsafe = {"shownVersion", "subjectCheck", "answeredRev", "deliveryId", "frontend", "delivery", "action",
+                  "amendsIdentity"}
         line.update({k: v for k, v in extra.items() if k not in unsafe})
         if row.get("laneCall"):
             recipients = current_askers(row)
@@ -4857,14 +4876,37 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         if legacy is not None:
             line.update({k: legacy[k] for k in ("by", "kind", "via") if k in legacy})
 
+        def check_target(target):
+            if (answer_delivery_identity(target) != answer_delivery_identity(row)
+                    or target.get("status") != row.get("status")
+                    or current_answer_amendment(target) != prior_amendment):
+                raise AnswerVersionChanged("%s changed before the amendment could be saved" % cid)
+
         def commit(target):
-            if answer_delivery_identity(target) != answer_delivery_identity(row) or target.get("status") != row.get("status"):
-                raise Refused("%s changed before the amendment could be saved" % cid)
+            check_target(target)
             _save_amendment(target, line)
+
         try:
+            if lock_error is not None:
+                raise lock_error
             update_decision(cid, commit)
-        except (OSError, Refused) as exc:
-            raise Refused("%s amendment could not be saved: %s" % (cid, exc)) from exc
+        except (OSError, Refused) as store_error:
+            def log_only(rows, damaged):
+                target = decision_store_row(rows, damaged, cid, require_row=True)
+                check_target(target)
+                fallback = dict(line, amendsIdentity=answer_delivery_identity(target))
+                append_once(decisions_log_path(), fallback, "amendmentId")
+
+            try:
+                # Use the store's read lock to fence the log append against
+                # delivery and recovered answer logs even if the call lock failed.
+                _with_decisions(log_only, write=False, with_damage=True, repair=False)
+            except (OSError, Refused) as log_error:
+                raise Refused("%s: nothing was saved and the old answer can still go out. "
+                              "Store: %s. Amendment log: %s" % (cid, store_error, log_error)) from log_error
+            print("WARN %s amendment saved only in the decisions log. Store: %s" % (cid, store_error),
+                  file=sys.stderr)
+            return
         try:
             _flush_amendment(line)
             if desk_script is not None:
@@ -4928,7 +4970,8 @@ def _recover_answer_logs(rows, results=None, extra=None):
                 amendment = row.get("answerAmendment")
                 if (amendment and not row.get("answerAmendmentLogged")
                         and amendment["amendmentId"] == pending_amendments.get(row["id"])):
-                    if amendment["amendmentId"] not in amendment_ids:
+                    if (amendment["amendmentId"] not in amendment_ids
+                            and current_answer_amendment(row, amendments) == amendment):
                         _append_record(f, json.dumps(amendment))
                     row["answerAmendmentLogged"] = True
                 if row["id"] not in pending:
@@ -4987,13 +5030,19 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
     did = row["id"]
     amendment = current_answer_amendment(row)
     if amendment:
-        if not row.get("answerAmendment"):
-            amendment = dict(amendment, id=did, amendmentId=uuid.uuid4().hex,
-                             amendsDeliveryId=(row.get("answerDelivery") or {}).get("key"))
+        if row.get("answerAmendment") != amendment:
+            logged_amendment = amendment
+            if "amendsIdentity" not in amendment:
+                amendment = dict(amendment, id=did, amendmentId=uuid.uuid4().hex,
+                                 amendsDeliveryId=(row.get("answerDelivery") or {}).get("key"))
             def adopt(target):
-                if target == row:
+                if target == row and current_answer_amendment(target) == logged_amendment:
                     _save_amendment(target, amendment)
-            updated = update_decision(did, adopt)
+            try:
+                updated = update_decision(did, adopt)
+            except OSError as exc:
+                log("%s amendment is in the log; store recovery is pending: %s" % (did, exc))
+                return {}
             if updated.get("answerAmendment") != amendment:
                 return {}
         elif row.get("answerAmendmentLogged"):

@@ -684,20 +684,24 @@ def recover_answer_deliveries():
     amendments = {line.get("amendmentId") for line in entries}
     with _lock():
         for row in mesh.decisions():
-            amendment = mesh.current_answer_amendment(row, entries)
-            if amendment:
-                if not row.get("answerAmendment") or amendment.get("amendmentId") not in amendments:
-                    retry_store_delivery(row["id"])
-                continue
-            receipt = row.get("answerDelivery")
-            if not receipt or row.get("status") != "answered":
-                continue
-            pending = any(not lane["inbox"] and not lane.get("handoff")
-                          for lane in (receipt.get("lanes") or {}).values())
-            if pending or receipt["key"] not in logged:
-                results = retry_store_delivery(row["id"])
-                if results is not None:
-                    mesh.record_answer_delivery_log(row, results)
+            try:
+                amendment = mesh.current_answer_amendment(row, entries)
+                if amendment:
+                    if row.get("answerAmendment") != amendment or amendment.get("amendmentId") not in amendments:
+                        retry_store_delivery(row["id"])
+                    continue
+                receipt = row.get("answerDelivery")
+                if not receipt or row.get("status") != "answered":
+                    continue
+                pending = any(not lane["inbox"] and not lane.get("handoff")
+                              for lane in (receipt.get("lanes") or {}).values())
+                if pending or receipt["key"] not in logged:
+                    results = retry_store_delivery(row["id"])
+                    if results is not None:
+                        mesh.record_answer_delivery_log(row, results)
+            except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+                print("WARN %s answer recovery: %s. Use fleet decisions retry %s." %
+                      (row["id"], exc, row["id"]), file=sys.stderr)
 
 
 def retry_store_delivery(cid, *, retry_wakes=False):

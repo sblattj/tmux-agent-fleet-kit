@@ -50,7 +50,7 @@ class AmendmentDelivery(unittest.TestCase):
     def read_rows(self, path):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def answer(self, route, fault):
+    def answer(self, route, fault, cid=None):
         hook = {
             "die-before": "m.deliver=lambda *a,**k: os._exit(17)",
             "die-wake": "m.wake=lambda *a,**k: os._exit(17)",
@@ -73,7 +73,7 @@ from pathlib import Path
 sys.path.insert(0, {str(ROOT / 'lib')!r})
 import fleet_mesh as m
 import fleet_decisions as d
-cid = {self.cid!r}
+cid = {cid or self.cid!r}
 root = Path(os.environ["FLEET_STATE"])
 def delay(fn):
     def wrapped(*args, **kwargs):
@@ -186,26 +186,112 @@ def delay(fn):
                 self.recover(recovery)
                 self.assert_amended(0)
 
-    def test_store_save_failure_leaves_log_and_desk_unchanged(self):
-        self.fixture()
-        self.invoke(*self.answer("pick", "finished"))
+    def owed_answer(self):
+        self.invoke(*self.answer("pick", "inbox-fail"))
         self.invoke(DESK, "take", self.cid)
+        self.assertEqual(self.read_rows(self.inbox), [])
+        self.assertIn("answerDelivery", self.read_rows(self.store)[-1])
+
+    def test_read_only_store_records_the_withdrawal_in_the_log(self):
+        self.fixture()
+        self.owed_answer()
+        before = [path.read_bytes() for path in (self.store, self.goal)]
+        self.store.chmod(0o400)
+        try:
+            amended = self.invoke(DESK, "amend", self.cid, ADDENDUM)
+            self.assertIn("saved only in the decisions log", amended.stdout + amended.stderr)
+            self.assertEqual([path.read_bytes() for path in (self.store, self.goal)], before)
+            self.assertEqual(self.read_rows(self.log)[-1]["verbatim"], AMENDED)
+            self.recover("queue")
+            self.recover("retry")
+            self.assertEqual(self.read_rows(self.inbox), [])
+        finally:
+            self.store.chmod(0o600)
+        self.recover("queue")
+        self.recover("retry")
+        self.assertEqual(self.read_rows(self.inbox), [])
+        self.assertEqual(self.read_rows(self.store)[-1]["answer"], AMENDED)
+        self.assertEqual(self.read_rows(self.log)[-1]["verbatim"], AMENDED)
+
+    def test_bad_delivery_lock_records_the_withdrawal_in_the_log(self):
+        self.fixture()
+        self.owed_answer()
+        lock = self.state / (".decision-delivery-%s.lock" % self.cid)
+        lock.unlink()
+        lock.mkdir()
+        amended = self.invoke(DESK, "amend", self.cid, ADDENDUM)
+        self.assertIn("saved only in the decisions log", amended.stdout + amended.stderr)
+        self.assertEqual(self.read_rows(self.log)[-1]["verbatim"], AMENDED)
+        lock.rmdir()
+        self.recover("queue")
+        self.recover("retry")
+        self.assertEqual(self.read_rows(self.inbox), [])
+        self.assertEqual(self.read_rows(self.store)[-1]["answer"], AMENDED)
+
+    def test_a_log_only_addendum_supersedes_an_earlier_store_amendment(self):
+        self.fixture()
+        self.owed_answer()
+        self.invoke(DESK, "amend", self.cid, ADDENDUM)
+        self.assertEqual(self.read_rows(self.store)[-1]["answer"], AMENDED)
+        last = "keep it withdrawn"
+        self.store.chmod(0o400)
+        try:
+            self.invoke(DESK, "amend", self.cid, last)
+            expected = AMENDED + " | amended: " + last
+            self.assertEqual(self.read_rows(self.log)[-1]["verbatim"], expected)
+            found = self.invoke(FLEET, "decisions", "find", QUESTION).stdout
+            self.assertIn(expected, found)
+        finally:
+            self.store.chmod(0o600)
+        self.recover("queue")
+        self.recover("retry")
+        self.assertEqual(self.read_rows(self.store)[-1]["answer"], expected)
+        amendments = [line["verbatim"] for line in self.read_rows(self.log) if line.get("amend")]
+        self.assertEqual(amendments, [AMENDED, expected])
+        self.assertEqual(self.read_rows(self.inbox), [])
+
+    def test_failed_store_and_log_warn_that_the_original_is_still_live(self):
+        self.fixture()
+        self.owed_answer()
         before = [path.read_bytes() for path in (self.store, self.log, self.goal)]
-        shim = self.state / "fail-store.py"
-        shim.write_text(f"""
-import sys
-sys.path.insert(0, {str(ROOT / 'lib')!r})
-import fleet_mesh as m
-def fail(*args, **kwargs):
-    raise OSError("injected store save failure")
-m.update_decision = fail
-raise SystemExit(m.main(sys.argv))
-""")
-        out = self.invoke(DESK, "amend", self.cid, ADDENDUM, ok=None,
-                          env={**self.env, "FLEET_MESH_PY": str(shim)})
-        self.assertNotEqual(out.returncode, 0)
-        self.assertIn("amendment could not be saved", out.stderr)
-        self.assertEqual([path.read_bytes() for path in (self.store, self.log, self.goal)], before)
+        for path in (self.store, self.log):
+            path.chmod(0o400)
+        try:
+            out = self.invoke(DESK, "amend", self.cid, ADDENDUM, ok=4)
+            self.assertRegex(out.stderr.splitlines()[0], r"nothing was saved.*old answer can still go out")
+            self.assertEqual([path.read_bytes() for path in (self.store, self.log, self.goal)], before)
+        finally:
+            for path in (self.store, self.log):
+                path.chmod(0o600)
+
+    def test_read_only_store_cannot_send_an_owed_answer(self):
+        self.fixture()
+        self.owed_answer()
+        self.store.chmod(0o400)
+        try:
+            self.recover("queue")
+            retry = self.invoke(FLEET, "decisions", "retry", self.cid, ok=None)
+            self.assertIn("Permission denied", retry.stdout + retry.stderr)
+            self.assertEqual(self.read_rows(self.inbox), [])
+        finally:
+            self.store.chmod(0o600)
+        self.recover("retry")
+        self.assertEqual(len(self.read_rows(self.inbox)), 1)
+
+    def test_queue_recovers_later_answers_when_one_delivery_lock_is_bad(self):
+        self.fixture()
+        self.owed_answer()
+        lock = self.state / (".decision-delivery-%s.lock" % self.cid)
+        lock.unlink()
+        lock.mkdir()
+        opened = self.invoke(FLEET, "decisions", "ask", "A separate question?", "--options", "Yes,No",
+                             env={**self.env, "FLEET_NAME": "ASK", "FLEET_ROLE": "worker"})
+        second = re.search(r"opened (Q\d+)", opened.stdout).group(1)
+        self.invoke(*self.answer("pick", "inbox-fail", cid=second))
+        out = self.invoke(FLEET, "decisions", "queue", "--receipt")
+        self.assertEqual([row["text"] for row in self.read_rows(self.inbox)], ["[answer %s] %s" % (second, ANSWER)])
+        self.assertIn(self.cid + " answer recovery", out.stderr)
+        self.assertEqual(self.read_rows(self.log)[-1]["id"], second)
 
     def test_old_log_ingress_cannot_append_a_superseded_answer(self):
         self.fixture()
