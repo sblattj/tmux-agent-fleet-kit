@@ -4,6 +4,10 @@
 #   {"id": "...", "time": "2026-01-02T03:04:05Z", "from": "alice@example.com", "subject": "...", "body": "...",
 #    "thread": "...", "link": "https://mail.example.com/..."}
 # A chat source says "chat": "<chat name>" instead of "subject". Only id is required.
+# Optional account: the account signed in where the message was read, as an email address, an E.164 phone number or
+# teams:<tenant uuid>/<user uuid>. Never a sender, recipient or chat name. Only account routing uses it (off by default,
+# see `fleet inbox routing status`): the message then goes to the fleet that owns the account. Without it the message
+# stays here. Two fleets that read the same mailbox need the same id for the same message, or it shows on both.
 # Optional category: question, task, deadline, update, recruiter, newsletter or automated.
 # Exporters should label known recruiter outreach and newsletters with category. Mark machine-generated mail with
 # automated = true or the JSON auto_submitted field (boolean or the header value). A boolean for_operator can
