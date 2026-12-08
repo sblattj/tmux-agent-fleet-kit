@@ -281,7 +281,7 @@ class Mirror:
 
 def tmux(*args):
     sock = os.environ.get("FLEET_TMUX_SOCKET")
-    return ["tmux"] + (["-L", sock] if sock else []) + list(args)
+    return ["tmux"] + (["-uL", sock] if sock else ["-u"]) + list(args)
 
 
 def default_label():

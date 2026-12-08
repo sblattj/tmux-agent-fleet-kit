@@ -106,6 +106,8 @@ DF=$(start "$T/deflt" default); SOCKS+=("$DF")
 dlane() { env PATH="$SHIM:$BASEPATH" TMUX_TMPDIR="$T/deflt" FLEET_NAME=lane-285 FLEET_STATE="$T/state" FLEET_TMUX_SOCKET_PATH="$DF" "$@"; }
 dlane env -u TMUX tmux kill-server 2>/dev/null; eq "default-socket fleet: env -u TMUX tmux kill-server refused" "$?" 1
 dlane tmux -L default kill-server 2>/dev/null; eq "default-socket fleet: -L default refused" "$?" 1
+dlane tmux -uL default kill-server 2>/dev/null; eq "default-socket fleet: -uL default (the kit's own form) refused" "$?" 1
+dlane env -u TMUX tmux -u kill-server 2>/dev/null; eq "default-socket fleet: -u kill-server refused" "$?" 1
 alive "$DF" && pass "default-socket fleet survives" || fail "default-socket fleet died"
 # a lane started before the guard has no FLEET_TMUX_SOCKET_PATH: TMUX alone still refuses the bare form
 env PATH="$SHIM:$BASEPATH" TMUX="$FS,1,0" tmux kill-server 2>/dev/null
@@ -116,6 +118,9 @@ alive "$FS" && pass "no FLEET_STATE: no log needed, fleet survives" || fail "fle
 OS=$(start "$T/own" mine285); SOCKS+=("$OS")
 lane env TMUX_TMPDIR="$T/own" tmux -L mine285 kill-server 2>/dev/null
 gone "$OS" && pass "-L own name: kills the own server" || fail "-L own: own server survived"
+OSU=$(start "$T/own" mineu); SOCKS+=("$OSU")
+lane env TMUX_TMPDIR="$T/own" tmux -uL mineu kill-server 2>/dev/null
+gone "$OSU" && pass "-uL own name: kills the own server" || fail "-uL own: own server survived"
 OS2=$(start "$T/own" mine2); SOCKS+=("$OS2")
 lane tmux -S "$OS2" kill-session -t mine2 2>/dev/null
 gone "$OS2" && pass "-S own path kill-session: kills the own session" || fail "-S own: survived"

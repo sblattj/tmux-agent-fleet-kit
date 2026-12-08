@@ -566,11 +566,10 @@ def tmux_literal(text):
 
 
 def _tmux_argv(*args):
-    argv = ["tmux"]
+    """-u: without a UTF-8 locale (LC_ALL=C, or none set) tmux prints _ for each tab and non-ASCII character of a format
+    or an option. Don't use it to attach a client: there -u changes what the human's terminal gets."""
     sock = os.environ.get("FLEET_TMUX_SOCKET")
-    if sock:
-        argv += ["-L", sock]
-    return argv + list(args)
+    return ["tmux"] + (["-uL", sock] if sock else ["-u"]) + list(args)
 
 
 def acp_wake(frm, to, text, entry):

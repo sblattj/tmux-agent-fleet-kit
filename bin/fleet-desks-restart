@@ -60,7 +60,7 @@ CHOME=${FLEET_CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
-tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
+tm() { if [ -n "$SOCKET" ]; then tmux -uL "$SOCKET" "$@"; else tmux -u "$@"; fi; } # -u: see _tmux_argv in lib/fleet_mesh.py
 . "$ROOT/lib/fleet_tmux_pane.sh"  # tm_new_pane: bounded retry of a pane tmux fails to fork (#190)
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
 . "$ROOT/lib/fleet_pane_owner.sh"  # issue #388: lane_alive, never a pane id alone

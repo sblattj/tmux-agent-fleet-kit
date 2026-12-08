@@ -23,7 +23,7 @@ FAILS=0
 t() { local d=$1; shift; if "$@"; then echo "PASS $d"; else echo "FAIL $d"; FAILS=$((FAILS + 1)); return 1; fi; }
 has() { case $1 in *"$2"*) return 0 ;; esac; return 1; }
 
-# the fake tmux: $1 $2 are -L <socket>, $3 the command. Pane-creating calls fail while $T/ptyfail > 0 (text from
+# the fake tmux: $1 $2 are -uL <socket>, $3 the command. Pane-creating calls fail while $T/ptyfail > 0 (text from
 # $T/ptyerr when set); has-session fails while $T/nosession exists; every pane-creating call is counted in $T/calls.
 # With $T/slowfail present, the next pane-creating call waits for the clock's second to tick over, then fails once
 # (issue #365: a failure that comes back in the next second).

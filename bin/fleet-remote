@@ -69,7 +69,7 @@ tool() { # tool <name>: the absolute path to a system tool (sandbox: DIR/bin/<na
   printf '%s\n' "$p"
 }
 have() { if [ -n "$SB" ]; then [ -x "$SB/bin/$1" ]; else command -v "$1" >/dev/null 2>&1; fi; }
-tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
+tm() { if [ -n "$SOCKET" ]; then tmux -uL "$SOCKET" "$@"; else tmux -u "$@"; fi; } # -u: see _tmux_argv in lib/fleet_mesh.py
 
 DRY=0
 SUDO_READY=0

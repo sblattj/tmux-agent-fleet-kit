@@ -120,7 +120,7 @@ if [ -z "${FLEET_OPENCODE_BIN:-}" ] && _ocb=$(fleet_cli_bin opencode); then expo
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
+tm() { if [ -n "$SOCKET" ]; then tmux -uL "$SOCKET" "$@"; else tmux -u "$@"; fi; } # -u: see _tmux_argv in lib/fleet_mesh.py
 flog() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" >> "$STATE/log/fleet.log"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
 
@@ -192,7 +192,7 @@ STALE = int(os.environ.get("FLEET_STALE_SECS", "86400"))  # cleanup (7): a finis
 
 
 def tm(*a):
-    cmd = ["tmux"] + (["-L", SOCK] if SOCK else []) + list(a)
+    cmd = ["tmux"] + (["-uL", SOCK] if SOCK else ["-u"]) + list(a)
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
         return p.returncode, p.stdout

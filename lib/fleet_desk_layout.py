@@ -34,7 +34,7 @@ POPUP_HEIGHT = 6
 
 def tm(*args, stdin=None):
     socket = os.environ.get("FLEET_TMUX_SOCKET")
-    command = ["tmux", *(["-L", socket] if socket else []), *args]
+    command = ["tmux", *(["-uL", socket] if socket else ["-u"]), *args]
     return subprocess.run(command, check=True, capture_output=True, text=True,
                           timeout=10, input=stdin).stdout.removesuffix("\n")
 

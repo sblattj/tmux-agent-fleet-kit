@@ -21,7 +21,7 @@ spec = importlib.util.spec_from_file_location("fleet_mesh", MESH)
 mesh = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mesh)
 
-FAKE = "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$0.argv\"\nprintf -- '--END--\\n' >> \"$0.argv\"\nif [ \"$1 $2 $3\" = \"-L testsock capture-pane\" ] && [ -f \"$0.screen\" ]; then cat \"$0.screen\"; fi\n"
+FAKE = "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$0.argv\"\nprintf -- '--END--\\n' >> \"$0.argv\"\nif [ \"$1 $2 $3\" = \"-uL testsock capture-pane\" ] && [ -f \"$0.screen\" ]; then cat \"$0.screen\"; fi\n"
 
 # a fake tmux that behaves like an idle prompt: capture-pane shows `❯ ` (or $0.screen), display-message reports the
 # cursor right after the glyph, `send-keys -l` (or set-buffer + paste-buffer) makes the input row read the typed
@@ -240,9 +240,9 @@ class TestDelivery(MeshBase):
         self.assertTrue(os.path.exists(self.tmux + ".argv"), "control: fake tmux never ran")
         buf = "fleet-wake-%d" % os.getpid()  # a Claude pane gets one bracketed paste, then Enter (issue #38)
         self.assertEqual(keys(self.tmux), [
-            ["-L", "testsock", "set-buffer", "-b", buf, "--", self.note("alpha", "cl")],
-            ["-L", "testsock", "paste-buffer", "-p", "-d", "-b", buf, "-t", "%3"],
-            ["-L", "testsock", "send-keys", "-t", "%3", "Enter"],
+            ["-uL", "testsock", "set-buffer", "-b", buf, "--", self.note("alpha", "cl")],
+            ["-uL", "testsock", "paste-buffer", "-p", "-d", "-b", buf, "-t", "%3"],
+            ["-uL", "testsock", "send-keys", "-t", "%3", "Enter"],
         ])
         with open(self.tmux + ".argv") as fh:
             self.assertNotIn("secret body", fh.read())
@@ -253,9 +253,9 @@ class TestDelivery(MeshBase):
         res = mesh.deliver("alpha", "ki", "kiro secret body")
         self.assertTrue(os.path.exists(self.tmux + ".argv"), "control: fake tmux never ran")
         self.assertEqual(keys(self.tmux), [
-            ["-L", "testsock", "send-keys", "-t", "%4", "-l", "--",
+            ["-uL", "testsock", "send-keys", "-t", "%4", "-l", "--",
              self.note("alpha", "ki")],
-            ["-L", "testsock", "send-keys", "-t", "%4", "Enter"],
+            ["-uL", "testsock", "send-keys", "-t", "%4", "Enter"],
         ])
         with open(self.tmux + ".argv") as fh:
             self.assertNotIn("kiro secret body", fh.read())
@@ -268,11 +268,11 @@ class TestDelivery(MeshBase):
         self.assertTrue(os.path.exists(self.tmux + ".argv"), "control: fake tmux never ran")
         # the first call after the #131 stopped-lane probe (list-panes) is the read before typing
         self.assertEqual([c for c in calls(self.tmux) if "list-panes" not in c][0],
-                         ["-L", "testsock", "capture-pane", "-p", "-t", "%5"])
+                         ["-uL", "testsock", "capture-pane", "-p", "-t", "%5"])
         self.assertEqual(keys(self.tmux), [
-            ["-L", "testsock", "send-keys", "-t", "%5", "-l", "--",
+            ["-uL", "testsock", "send-keys", "-t", "%5", "-l", "--",
              self.note("alpha", "ag")],
-            ["-L", "testsock", "send-keys", "-t", "%5", "Enter"],
+            ["-uL", "testsock", "send-keys", "-t", "%5", "Enter"],
         ])
         with open(self.tmux + ".argv") as fh:
             self.assertNotIn("agy secret body", fh.read())
@@ -550,9 +550,9 @@ class TestReopen(MeshBase):
         self.assertIn("reopened", res)
         self.assertIn("tmux send-keys", res)
         self.assertEqual(keys(self.tmux), [
-            ["-L", "testsock", "send-keys", "-t", "%4", "-l", "--",
+            ["-uL", "testsock", "send-keys", "-t", "%4", "-l", "--",
              self.note("alpha", "ki")],
-            ["-L", "testsock", "send-keys", "-t", "%4", "Enter"],
+            ["-uL", "testsock", "send-keys", "-t", "%4", "Enter"],
         ])
         self.assertEqual(mesh.load_roster()["ki"]["status"], "live")
 

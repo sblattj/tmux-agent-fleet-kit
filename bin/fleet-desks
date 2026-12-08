@@ -114,7 +114,7 @@ desk_layout() {
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
-tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
+tm() { if [ -n "$SOCKET" ]; then tmux -uL "$SOCKET" "$@"; else tmux -u "$@"; fi; } # -u: see _tmux_argv in lib/fleet_mesh.py
 . "$BINDIR/../lib/fleet_tmux_pane.sh"  # tm_new_pane: bounded retry of a pane tmux fails to fork (#190)
 . "$BINDIR/../lib/fleet_node_candidates.sh"  # fleet_node_find (issue #473)
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }

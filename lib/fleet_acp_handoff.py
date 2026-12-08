@@ -275,7 +275,7 @@ def handoff(argv):
     if here:
         return run(run_argv[3:])
     sock, sess = os.environ.get("FLEET_TMUX_SOCKET", ""), os.environ.get("FLEET_TMUX_SESSION", "fleet")
-    tm = ["tmux"] + (["-L", sock] if sock else [])
+    tm = ["tmux"] + (["-uL", sock] if sock else ["-u"])
     envs = []
     for k, v in os.environ.items():
         if k.startswith(("FLEET_", "STUB_")) or k in PASS_ENV:

@@ -268,17 +268,17 @@ rules_scope() {
   if [ -z "$s" ] && [ -f "$FLEET_CONFIG_DIR/rules.env" ]; then s=$(LC_ALL=C sed -n 's/^FLEET_RULES_SCOPE=//p' "$FLEET_CONFIG_DIR/rules.env" | tail -1); fi
   printf '%s' "${s:-global}"
 }
-tm() {
+tm() { # -u: see _tmux_argv in lib/fleet_mesh.py. Never attach a client with it.
   if [ -n "${FLEET_LIFECYCLE_LOCK:-}" ]; then
     # tmux can inherit extra descriptors when it starts the server. The CLI must not hold the command's lock.
     (
       fd=${FLEET_LIFECYCLE_LOCK##*:}
       case $fd in ''|*[!0-9]*) ;; *) eval "exec $fd>&-" ;; esac
       unset FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME
-      if [ -n "$SOCKET" ]; then exec tmux -L "$SOCKET" "$@"; else exec tmux "$@"; fi
+      if [ -n "$SOCKET" ]; then exec tmux -uL "$SOCKET" "$@"; else exec tmux -u "$@"; fi
     )
-  elif [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"
-  else tmux "$@"; fi
+  elif [ -n "$SOCKET" ]; then tmux -uL "$SOCKET" "$@"
+  else tmux -u "$@"; fi
 }
 LANE_MIN_INDEX=3 # tmux window indexes 0, 1 and 2 are kept for deskA, deskB and deskC (bin/fleet-desks, #208)
 lane_index() { # the first window index from LANE_MIN_INDEX that no window in $SESSION uses
@@ -2332,7 +2332,7 @@ cost_ls_line() { # issue #147: the cost-mode footer of fleet ls (`cost mode: on 
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_night.py" ls-line 2>/dev/null || true  # issue #269: `night mode: on (...)`
 }
 
-cmd_attach() { tm attach -t "=$SESSION"; }
+cmd_attach() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" attach -t "=$SESSION"; else tmux attach -t "=$SESSION"; fi; }
 
 cmd_layout() {
   tm has-session -t "=$SESSION" 2>/dev/null || { echo "(no tmux session $SESSION)"; return 0; }
