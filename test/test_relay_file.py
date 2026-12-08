@@ -441,8 +441,9 @@ class TestOrdinaryStorageRecovery(FileBase):
         other = self.send_file([source])["xfer"]
         self.send(self.a, "alice", "bob@bravo", "alpha text")
         self.send(self.c, "alice", "bob@bravo", "charlie text")
+        client = FakeClient(self.relay, self.a.token)
         with self.at(self.a):
-            agent = Agent(self.a.state, relay.load_config(), FakeClient(self.relay, self.a.token))
+            agent = Agent(self.a.state, relay.load_config(), client)
         target = Path(self.a.state, "relay", "sending", xfer, "meta.json")
         write = rfile._write_json
         attempts = []
@@ -453,10 +454,20 @@ class TestOrdinaryStorageRecovery(FileBase):
                 raise OSError(errno.EACCES, "transfer state temporarily unwritable")
             return write(path, value)
 
-        def pump(*fleets):
-            with patch.object(time, "time", return_value=self.clock), \
-                    patch.object(time, "monotonic", return_value=self.clock), self.at(self.a):
-                agent.pump(25)
+        recv = client.recv
+
+        def long_poll(after, wait):
+            self.clock += 1
+            return recv(after, 0)
+
+        def pump(*fleets, poll=False):
+            with patch.object(time, "time", side_effect=lambda: self.clock), \
+                    patch.object(time, "monotonic", side_effect=lambda: self.clock), self.at(self.a):
+                if poll:
+                    with patch.object(client, "recv", side_effect=long_poll):
+                        agent.pump(25)
+                else:
+                    agent.pump(25)
                 for fleet in fleets:
                     self.pump(fleet)
 
@@ -473,8 +484,7 @@ class TestOrdinaryStorageRecovery(FileBase):
             self.assertEqual(sorted(self.texts(self.b, "bob")), ["alpha text", "charlie text"])
             before, sends = sizes(), self.relay.sends
             for _ in range(40):
-                self.clock += 1
-                pump(self.b)
+                pump(self.b, poll=True)
             self.assertEqual(sizes(), before)
             self.assertEqual(self.relay.sends, sends)
             self.assertEqual(len(attempts), 5)

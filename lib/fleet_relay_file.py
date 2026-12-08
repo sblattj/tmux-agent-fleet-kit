@@ -511,7 +511,8 @@ def push(cfg, client, key, retries):
             except OSError as exc:
                 _retry_storage(retries, x, exc)
                 continue
-            retries.pop(x, None)
+            if pushed != before or meta["state"] != "sending":
+                retries.pop(x, None)
     return pushed
 
 
@@ -525,18 +526,18 @@ def _sender_tick(retries):
         with core._Lock("files-out"):
             try:
                 meta = _meta(x)
-                if meta:
-                    _tick_sender_transfer(meta, now)
+                if meta and _tick_sender_transfer(meta, now):
+                    retries.pop(x, None)
             except OSError as exc:
                 _retry_storage(retries, x, exc)
-                continue
-            retries.pop(x, None)
 
 
 def _tick_sender_transfer(meta, now):
+    """Return whether the timer successfully wrote transfer state."""
     x = meta["xfer"]
     if meta.get("state") in ("delivered", "failed"):
-        if meta.get("receipt_pending"):
+        pending_receipt = bool(meta.get("receipt_pending"))
+        if pending_receipt:
             _write_sender_receipt(meta)
         expiry = expire_s()
         if meta["state"] == "delivered" and meta["to_lane"] == LIVE_INTAKE:
@@ -546,20 +547,21 @@ def _tick_sender_transfer(meta, now):
             expiry = max(expiry, 86400 * days)
         if now - meta.get("finished", now) > expiry:
             shutil.rmtree(sending_dir(x), ignore_errors=True)
-        return
+        return pending_receipt
     stuck = meta.get("state") == "sending" and meta["manifest_sent"] and _sendable(meta) is None
     if not (meta.get("state") == "sent" or stuck) or now - meta.get("last", now) < retry_s():
-        return
+        return False
     if meta["rounds"] >= max_rounds():
         _finish_sender(meta, "failed", "no answer from fleet %s after %d resend rounds" % (
             meta["to"], meta["rounds"]))
-        return
+        return True
     meta["rounds"] += 1
     meta["manifest_sent"] = False
     meta["state"] = "sending"
     _write_json(sending_dir(x, "meta.json"), meta)
     mesh.log("relay: file transfer %s quiet for %ds: manifest again (round %d)" % (
         x, int(retry_s()), meta["rounds"]))
+    return True
 
 
 def on_nack(cfg, fleet, inner):
