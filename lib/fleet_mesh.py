@@ -159,9 +159,8 @@ def _atomic_write(path, text):
 def _read_lines(path, *, errors=None):
     """The non-blank lines of a jsonl store, read under a shared flock on the file itself (issue #307).
 
-    Every writer of a store holds LOCK_EX on that same file while it writes: _append_line for the append-only ones
-    (inbox, logs), _with_decisions and fleet_side/fleet_probe _flock_rw for the ones rewritten in place. A shared
-    lock therefore only ever sees whole lines and whole files. Unlocked, a read can land mid-write: an inbox cursor
+    Writers that append or overwrite in place hold LOCK_EX on the same file. Decisions also replaces the whole file
+    atomically while holding a separate writer lock. Readers see whole lines and whole files. Unlocked, an inbox cursor
     counts a half-written last line and skips it for good, and a rewritten store reads as empty, short, or with a
     stray fragment of a longer new row. No caller reads a store while it holds that store's LOCK_EX (that would
     block on itself); the writers' callbacks only touch the rows they are handed."""
@@ -2024,7 +2023,7 @@ def hold_reason(to, entry):
     return None
 
 
-def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, allow_native=True):
+def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
     A stable message_id suppresses a duplicate inbox append. The default keeps relay replay's damage
@@ -3236,9 +3235,15 @@ def update_decision(did, fn, *, desk_item=None):
         r = decision_store_row(rows, damaged, did, _decision_identities(desk_item or {}))
         if r is None:
             raise ValueError("no such decision: %s" % did)
+        prior = dict(r)
         fn(r)
-        return r
-    return _with_decisions(go, with_damage=True)
+        return r, _split_revised_call(rows, prior, r)
+    row, split = _with_decisions(go, with_damage=True)
+    if split:
+        text = "[decision %s split from %s] Prior question kept: %s" % (split["id"], row["id"], split["question"])
+        for lane in _uniq_keep([desk_name()] + decision_askers(split)):
+            deliver(row["revisions"][-1]["by"], lane, text)
+    return row
 
 
 def decision_askers(row):
@@ -3266,14 +3271,53 @@ def decision_equivalence(row):
     subject = row.get("subject") or {}
     source = row.get("source")
     return (row.get("question", "").strip(), row.get("options") or [],
-            {k: v for k, v in subject.items() if k not in ("pinnedAt", "kind")},
+            {k: v for k, v in subject.items() if k not in ("pinnedAt", "updatedAt", "kind")},
             row.get("claims") or [], row.get("verified") or [], row.get("allow"),
             row.get("watch"), row.get("external"), row.get("ttl"), row.get("recheckAfter"),
             source if source != row.get("from") else None)
 
 
+def _decision_identified(row):
+    st = _stale()
+    subject = row.get("subject") or {}
+    ref_pattern = (r"(?:[a-z0-9_.-]+/[a-z0-9_./-]+#\d+|[a-z][a-z0-9]+-\d+|[0-9a-f]{12,64}"
+                   r"|https?://\S+/(?:commit|releases/tag)/\S+)")
+    return bool(subject.get("ref") or any(re.fullmatch(ref_pattern, ref, re.I) for _, ref in st.claim_refs(row)))
+
+
+def decision_recheck(row, read=None):
+    """Re-read a pin before display and return freshness without writing or notifying."""
+    info = decision_upkeep(row)
+    info.update(subjectCheck="unpinned", subjectDetail="")
+    subj = row.get("subject") or {}
+    if info["state"] == "closed" or not subj.get("ref"):
+        return info
+    st = _stale()
+    try:
+        current = (read or st.read_subject)(subj["ref"], subj.get("host"))
+    except RuntimeError as e:
+        info.update(subjectCheck="unavailable", subjectDetail=str(e))
+        info["reasons"].append("subject-unavailable")
+    else:
+        moved = st.subject_moved(subj, current)
+        info.update(subjectCheck="changed" if moved else "unchanged", subjectDetail="; ".join(moved))
+        if moved and "facts-changed" not in info["reasons"]:
+            info["reasons"].append("facts-changed")
+    if info["reasons"]:
+        info["state"] = "stale"
+    return info
+
+
+def _joinable(rows, rec):
+    key = decision_equivalence(rec)
+    return [r for r in rows if r.get("status") == "open" and r.get("laneCall")
+            and decision_equivalence(r) == key and _revisions().current_rev(r) == _revisions().current_rev(rec)]
+
+
 def append_decision(rec, *, desk_item=None, join=False):
     """Append a row under the lock. Tabling may restore an existing desk item under its own id."""
+    identified = join and not rec.get("id") and _decision_identified(rec)
+
     def go(rows, damaged):
         want = rec.get("id")
         if want:
@@ -3289,15 +3333,19 @@ def append_decision(rec, *, desk_item=None, join=False):
             if (existing is not None or _find_row(occupied, want) is not None or
                     want in damaged_decision_ids(damaged) | damaged_decision_ids(damaged_log)):
                 raise ValueError("%s is already a decision id or appears in a damaged row" % want)
-        if join and not want:
-            key = decision_equivalence(rec)
-            # Only lane calls can join. Imported, proxied and desk-authored rows have their own routing.
-            candidates = (r for r in rows if r.get("status") == "open" and r.get("laneCall")
-                          and decision_equivalence(r) == key)
-            old = min(candidates, key=lambda r: _idnum(r["id"]), default=None)
-            if old is not None:
-                old["askers"] = _uniq_keep(decision_askers(old) + [rec["from"]])
+        if identified:
+            candidates = sorted(_joinable(rows, rec), key=lambda r: _idnum(r["id"]))
+            for old in candidates:
+                info = decision_upkeep(old)
+                if info["state"] == "stale":
+                    if old not in checked or _stale().facts_changed(dict(old, refreshedAt=checked_at), state_dir()):
+                        continue
+                    old.update(refreshedAt=checked_at, refreshedBy=rec["from"], subject=rec["subject"])
+                prior_askers = decision_askers(old)
+                if rec["from"] not in prior_askers:
+                    old["askers"] = prior_askers + [rec["from"]]
                 return old
+        if join and not want:
             rec["laneCall"] = True
         if not want:
             rec["id"] = next_decision_id(rows, damaged)
@@ -4027,15 +4075,13 @@ def pick_check(row, answer, kind="pick", read=None):
 
 
 def ask_refresh(row, why, frm=None):
-    """Tell the asker a pick was refused and the call needs a refresh (issue #140). Returns the delivery result."""
-    asker = (row or {}).get("from")
-    if not asker:
-        return "no asker"
-    return deliver(frm or os.environ.get("FLEET_NAME") or desk_name(), asker,
-                   "[refresh %s] %s. Re-check the subject: decision_refresh %s if the call still holds (no such "
-                   "tool yet? run `fleet decisions refresh-call %s --note ...`), decision_revise %s if anything "
-                   "moved; the human sees the updated call." % (
-                       row.get("id"), why, row.get("id"), row.get("id"), row.get("id")))
+    """Ask each lane to check the facts again (issue #140)."""
+    did = (row or {}).get("id")
+    text = ("[refresh %s] %s. Re-check the subject: decision_refresh %s if the call still holds (no such "
+            "tool yet? run `fleet decisions refresh-call %s --note ...`), decision_revise %s if anything "
+            "moved; the human sees the updated call." % (did, why, did, did, did))
+    sender = frm or os.environ.get("FLEET_NAME") or desk_name()
+    return "; ".join(deliver(sender, asker, text) for asker in decision_askers(row or {})) or "no asker"
 
 
 def t_decision_refresh(args):
@@ -4073,6 +4119,10 @@ def t_decision_refresh(args):
             raise closed_error(r)
         if any(r.get(k) != row.get(k) for k in ("question", "options", "claims", "subject", "refreshedAt")):
             raise ValueError("%s changed while it was being re-checked; retry the refresh" % r["id"])
+        if pin and len(decision_askers(r)) > 1:
+            prior = r.get("subject") or {}
+            if (pin.get("ref"), pin.get("host")) != (prior.get("ref"), prior.get("host")) or st.subject_moved(prior, pin):
+                raise Refused("%s has other askers on the prior subject; revise the call or open a new one" % r["id"])
         st.record_refresh(r, at, by, checked_claims=by in decision_askers(r))
         if pin:
             r["subject"] = pin
@@ -4101,7 +4151,7 @@ def t_decision_refresh(args):
 def t_decision_open(args):
     side_refuse("open")
     q = args.get("question")
-    if not q:
+    if not isinstance(q, str) or not q.strip():
         raise ValueError("`question` is required")
     asker = _sender(args)
     allow = args.get("allow")
@@ -4117,8 +4167,13 @@ def t_decision_open(args):
     if watch:
         rec["watch"] = watch
     saved = append_decision(rec, join=asker not in (desk_name(), "human") and "@" not in asker)
-    if not rec.get("id"):  # joined under the existing id; the desk already has the original ask
-        return "opened %s; joined existing call" % saved["id"]
+    if not rec.get("id"):
+        did = saved["id"]
+        if asker != saved.get("from"):
+            sent = deliver(asker, desk_name(), "[joined %s from %s] Asking lanes: %s" % (
+                did, asker, ", ".join(decision_askers(saved))), message_key="decision-join-%s-%s" % (did, asker))
+            return "opened %s; joined existing call; %s" % (did, sent)
+        return "opened %s; joined existing call" % did
     rec = saved
     tag = source_tag(rec)
     text = "[decision %s from %s%s] %s" % (rec["id"], asker, (" (" + tag + ")") if tag else "", q)
@@ -4221,6 +4276,32 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered",
             queue_decision_delivery(target, *answer_delivery, askers=askers,
                                     desk_relay=desk_relay, relayed_to=relayed_to)
     return update_decision(did, fn)
+
+
+def retry_decision_delivery(did):
+    """Deliver what is still owed. An inbox receipt survives interruption before the decision receipt."""
+    row = get_decision(did)
+    pending = (row or {}).get("answerDelivery")
+    if not isinstance(pending, dict):
+        return None
+    results = dict(pending["results"])
+    key = pending["key"]
+    for asker in pending["pending"]:
+        try:
+            result = deliver(pending["from"], asker, pending["text"], message_key="decision-answer-" + key)
+        except OSError as e:
+            results[asker] = "failed %s (answer still owed: %s)" % (asker, type(e).__name__)
+            continue
+
+        def receipt(current):
+            delivery = current.get("answerDelivery") or {}
+            if delivery.get("key") == key and asker in delivery["pending"]:
+                delivery["pending"].remove(asker)
+                delivery["results"][asker] = result
+
+        update_decision(row["id"], receipt)
+        results[asker] = result
+    return results
 
 
 class AlreadyAnswered(ValueError):
@@ -4567,6 +4648,29 @@ def retry_decision_delivery(did, *, retry_wakes=False, expected_key=None, locked
 
 
 def answer_fence(*, roster_fallback=False):
+def _check_desk_closed(row):
+    """Protect an open mesh row whose desk copy was already closed."""
+    if not row or row.get("status") != "open":
+        return
+    from fleet_decisions import goal_items
+
+    items = goal_items()
+    if not isinstance(items, list):
+        return
+    ids = {row["id"], *(alias for alias in row.get("aliases") or [] if isinstance(alias, str))}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status")
+        if status not in ("answered", "answered-elsewhere", OVERTAKEN, TABLED, TABLE_DROPPED):
+            continue
+        aliases = item.get("aliases")
+        desk_ids = [item.get("id")] + (aliases if isinstance(aliases, list) else [])
+        if any(isinstance(cid, str) and cid in ids for cid in desk_ids):
+            raise Refused("%s is already %s in the desk record" % (row["id"], status))
+
+
+def t_decision_answer(args):
     side_refuse("answer")
     if not human_caller(allow_decide=True, roster_fallback=roster_fallback):
         raise PermissionError("only DECIDE or the human can record a decision answer")
@@ -4623,6 +4727,30 @@ def _revisions():
     return fleet_revisions
 
 
+def _split_revised_call(rows, prior, current):
+    """Keep unchanged asks under a new ID when one lane revises the joined call."""
+    askers = decision_askers(prior)
+    revisions = current.get("revisions") or []
+    if len(askers) < 2 or not revisions or current.get("rev") == prior.get("rev"):
+        return None
+    by = revisions[-1]["by"]
+    actor = by if by in askers else prior["from"]
+    remaining = [lane for lane in askers if lane != actor]
+    split = dict(prior, id=next_decision_id(rows), askers=remaining)
+    split["from"] = remaining[0]
+    split.pop("aliases", None)
+    split["splitFrom"] = prior["id"]
+    split["factParents"] = (prior.get("factParents") or []) + [prior["id"]]
+    rows.append(split)
+    current.pop("askers", None)
+    current["from"] = actor
+    if current.get("source") == prior["from"]:
+        current["source"] = actor
+    if split.get("source") == prior["from"]:
+        split["source"] = remaining[0]
+    return split
+
+
 def t_decision_revise(args):
     """Issue #60: the asker revises an open call. Appends revisions[] {rev, at, by, why, source, old, new} and bumps
     rev in decisions.jsonl and the desk's copy (one path: fleet_decisions.revise), then tells the other side."""
@@ -4636,7 +4764,7 @@ def t_decision_revise(args):
     import fleet_decisions  # lazy: it imports this module
     by = _sender(args)
     row = decision_write_target(did)
-    if row is not None and by not in (row.get("from"), desk_name()):
+    if row is not None and by not in decision_askers(row) and by != desk_name():
         raise ValueError("%s is %s's call: only its asker or the desk revises it; send %s the correction"
                          % (row.get("id"), row.get("from"), row.get("from")))
     res = fleet_decisions.revise(did, question=args.get("question"), options=args.get("options"),

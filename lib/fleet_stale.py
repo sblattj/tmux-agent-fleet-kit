@@ -591,6 +591,8 @@ def append_jsonl(path, recs):
     with open(path, "a") as f:
         for r in recs:
             f.write(json.dumps(r, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def stale_key(h):
@@ -633,8 +635,9 @@ def facts_changed(call, state_dir):
         refs.add(("subject", pin))
     if not refs:
         return False
+    tracked_ids = [call.get("id")] + (call.get("factParents") or [])
     for hit in read_jsonl(ledger_paths(state_dir)["stale"]):
-        if hit.get("id") != call.get("id") or (hit.get("claim"), hit.get("ref")) not in refs:
+        if hit.get("id") not in tracked_ids or (hit.get("claim"), hit.get("ref")) not in refs:
             continue
         when = parse_iso(hit.get("eventAt")) or parse_iso(hit.get("at"))
         if when and (not opened or when >= opened) and (not refreshed or when > refreshed):
