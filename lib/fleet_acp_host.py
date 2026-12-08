@@ -496,14 +496,13 @@ class Host:
         self.logf = open(self.p["log"], "a")
 
     # ------------------------------------------------------------ logs and status
+    # neither log ever raises for a full disk (OSError) or a closed file (ValueError): the threads that run the lane write
+    # them, and a lost line must not end one
     def log(self, msg):
-        self.logf.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
-        self.logf.flush()
-
-    def log_lost(self, e):
         try:
-            self.log("frame not logged: %s" % e)
-        except OSError:  # the same full disk
+            self.logf.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
+            self.logf.flush()
+        except (OSError, ValueError):
             pass
 
     def frame(self, d, m, frm=None):
@@ -512,8 +511,11 @@ class Host:
             rec["from"] = frm  # issue #297: who queued this session/prompt (a mirror pane, the mesh, fleet acp ctl)
         line = json.dumps(rec)
         with self.lock:
-            self.framef.write(line + "\n")
-            self.framef.flush()
+            try:
+                self.framef.write(line + "\n")
+                self.framef.flush()
+            except (OSError, ValueError) as e:
+                self.log("frame not logged: %s" % e)
             dead = []
             for s in self.subs:
                 try:
@@ -571,8 +573,6 @@ class Host:
             # logged once the agent has taken it, and before the newline that lets it answer: the log keeps the order
             try:
                 self.frame(">", m, frm)
-            except OSError as e:  # a full disk: the agent still gets the frame whole, so it counts as sent
-                self.log_lost(e)
             finally:  # without the newline the next frame would end up on the same line, and both would be lost
                 self.agent.stdin.write("\n")
                 self.agent.stdin.flush()
