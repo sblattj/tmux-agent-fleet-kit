@@ -51,8 +51,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
 
   [cli]
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes
-  worker = "codex"       # optional override; --cli wins; --needs browser,monitor
-                         # forces claude (cdp-toolkit and the Monitor tool run on Claude Code only)
+  worker = "codex"       # optional override; --cli wins; --needs monitor forces Claude
+                         # --needs browser checks cdp-toolkit on the selected CLI
 
 Precedence: a CLI flag beats the file, the file beats the cost-mode preset (only while `fleet cost-mode` is on), the
 preset beats the kit default. No file and the mode off means today's behavior. A file that fails `check` is ignored

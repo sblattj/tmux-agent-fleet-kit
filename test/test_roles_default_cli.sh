@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Issue #316: roles.toml [cli] worker is the CLI a worker lane gets when fleet launch (or fleet pr-loop) has no --cli;
-# --cli still wins, --needs browser,monitor forces claude, other roles stay claude. Dry runs show the lane script
+# --cli still wins, --needs monitor forces claude, other roles stay claude. Dry runs show the lane script
 # (its CLI binary); one real launch checks the roster row. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -70,8 +70,8 @@ t "file kiro, --cli codex: the flag wins" uses codex
 dry D4 prompt "$T/prompt.txt" --role learn
 t "file kiro: a learn desk launch stays claude" uses claude
 dry D5 prompt "$T/prompt.txt" --needs browser
-echo "dry D5 (--needs browser): rc=$RC claude=$(uses claude && echo yes || echo no) err=$(printf '%s' "$ERR" | head -1)"
-t "file kiro, --needs browser: claude" uses claude
+t "file kiro, --needs browser: missing capability is refused" test "$RC" != 0
+t "file kiro, --needs browser: refusal names the selected CLI" has "$ERR" "--needs browser for kiro"
 dry D6 prompt "$T/prompt.txt" --needs monitor,browser
 t "file kiro, --needs monitor,browser: claude" uses claude
 dry D7 prompt "$T/prompt.txt" --needs monitor --cli kiro
@@ -103,7 +103,7 @@ echo "dry resume R1 (roster kiro, file codex): rc=$RC kiro=$(uses kiro && echo y
 t "a resume keeps its roster row's CLI over the file" uses kiro
 dry R1 resume sess_11111111-2222-4333-8444-555555555555 --needs browser
 t "--needs browser on a kiro resume is refused" test "$RC" != 0
-t "that refusal names the roster as the source" has "$ERR" "this lane's roster CLI is kiro"
+t "that refusal names the roster as the source" has "$ERR" "kiro (roster CLI"
 
 # ---- pr-loop reads the same default (claude when the default is a CLI pr-loop does not run)
 printf '[cli]\nworker = "codex"\n' > "$FILE"
@@ -324,10 +324,10 @@ t "roles check accepts per-role agy values" "$FLEET" roles check
 t "launch an agy worker using per-role values" start FPA
 t "agy worker stub receives its role's model" arg_is FPA --model big-medium
 t "agy worker stub receives its effort" arg_is FPA --effort medium
-dry D30 prompt "$T/prompt.txt" --needs browser
-t "--needs browser with an agy default runs claude" has "$OUT" "$T/stub-claude --dangerously-skip-permissions -n "
-t "--needs browser: claude gets its own model" has "$OUT" "--model opus"
-t "--needs browser: no agy model reaches claude" hasnt "$OUT" "big-medium"
+dry D30 prompt "$T/prompt.txt" --needs browser,monitor
+t "--needs browser,monitor with an agy default runs claude" has "$OUT" "$T/stub-claude --dangerously-skip-permissions -n "
+t "--needs browser,monitor: claude gets its own model" has "$OUT" "--model opus"
+t "--needs browser,monitor: no agy model reaches claude" hasnt "$OUT" "big-medium"
 dry D31 prompt "$T/prompt.txt" --model other-high
 t "a --model flag with its own effort launches" test "$RC" = 0
 t "a --model flag with its own effort drops the file effort" hasnt "$OUT" "--effort"

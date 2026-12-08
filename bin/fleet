@@ -146,8 +146,8 @@
 # launch opts:
 #   --cli claude|codex|opencode|kiro|agy  which CLI (agy = Antigravity CLI). Default: a resume keeps its roster row's CLI, a worker
 #                                 lane gets roles.toml [cli] worker, then [cli] desks, then claude
-#   --needs browser,monitor       the lane needs cdp-toolkit (browser) or the Monitor tool, which run on Claude Code only: no --cli
-#                                 means claude, and any other --cli is refused (repeatable)
+#   --needs browser,monitor       require cdp-toolkit in the selected CLI's launch profile (browser), the Claude-only
+#                                 Monitor tool (monitor), or both (repeatable)
 #   --model M                     override the model from roles.toml, the cost-mode preset or the kit default
 #   --effort E                    override the reasoning effort for the selected CLI (see fleet roles show)
 #   --yes                         launch past the cost-mode spend guard (cost_cap reached today); a resume, a fresh reopen from the
@@ -457,7 +457,8 @@ acp_opencode() { # issue #293: an opencode ACP lane's own config, so the shell's
   # in test/test_acp_opencode.sh. OPENCODE_CONFIG (a user's shell often exports it, merging another file into every
   # run) and OPENCODE_PERMISSION (it overrides the permission key) are unset; an --env line sets either on purpose,
   # since the script exports --env after the unset.
-  local occ='{}' direct
+  local direct
+  occ='{}'
   if [ -n "$mcpnames" ]; then
     direct=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli opencode "${mcpargs[@]}" 2>&1) || die "direct MCP: ${direct#FAIL }"
     [ -z "$direct" ] || occ=$direct
@@ -588,7 +589,7 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   # binary in the host's env, all in the config file the host reads on every start and reopen. requireMode makes the
   # host refuse a session/new|load that answers any mode but agent-full-access (a reopen without INITIAL_AGENT_MODE
   # silently comes back sandboxed with Guardian review, probe c7).
-  local ccfg rules=
+  local rules=
   if [ "$(rules_scope)" = lanes ] && [ -f "$FLEET_CONFIG_DIR/AGENTS.fleet.md" ]; then rules=$FLEET_CONFIG_DIR/AGENTS.fleet.md; fi
   ccfg=$(python3 "$ROOT/lib/fleet_acp_codex.py" config --role "$role" --name "$name" --state "$STATE" \
     --mesh "$ROOT/lib/fleet_mesh.py" ${rules:+--rules "$rules"}) || die "--transport acp --cli codex: no CODEX_CONFIG for role $role"
@@ -668,6 +669,54 @@ proof_acp() { # name: issue #299, the ACP twin of env_check and the claude/kiro 
   flog "$name acp danger proof ok: ${out#OK "$name" }"
 }
 
+launch_config_env() { # key: resolve the environment of the selected transport and wrapper
+  local key=$1 value=${!1:-} tmvalue i
+  if [ "$transport" = tmux ] && tm show-environment -g >/dev/null 2>&1; then
+    # An existing server supplies the pane's base environment, not the calling shell.
+    tmvalue=$(tm show-environment -t "=$SESSION" "$key" 2>/dev/null ||
+              tm show-environment -g "$key" 2>/dev/null || true)
+    value=
+    case $tmvalue in "$key="*) value=${tmvalue#*=} ;; esac
+  fi
+  [ "$key:$transport" != KIRO_HOME:tmux ] || value=${KIRO_HOME:-$value}
+  case " $strip " in *" $key "*) value= ;; esac
+  if [ "$key" = OPENCODE_CONFIG_CONTENT ] && [ -n "$occ" ]; then value=$occ; fi
+  for i in ${ENVK[@]+"${!ENVK[@]}"}; do
+    [ "${ENVK[$i]}" != "$key" ] || value=${ENVV[$i]}
+  done
+  printf '%s' "$value"
+}
+
+browser_preflight() { # cmd_launch locals: inspect the profile and overrides the lane actually receives
+  # The regular Claude lane gets the kit plugin on both transports. Probes have a separate tool allowlist.
+  [ "$role" != probe ] || die "--needs browser: role probe does not have the browser tools"
+  [ "$cli" != claude ] || return 0
+
+  local key direct= why source= kit_agent= config_home=$codex_home
+  local keys=(HOME) browser_env=()
+  case $cli in
+    kiro) keys+=(KIRO_HOME) ;;
+    opencode) keys+=(XDG_CONFIG_HOME OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT OPENCODE_DISABLE_PROJECT_CONFIG) ;;
+    codex) keys+=(CODEX_HOME) ;;
+  esac
+  for key in "${keys[@]}"; do browser_env+=("$key=$(launch_config_env "$key")"); done
+  if [ "$transport:$cli" = acp:kiro ]; then
+    source=${KIRO_HOME:-$HOME/.kiro}
+    kit_agent=$krole
+    browser_env+=("KIRO_HOME=$(jq -r '.kiroHome' <<< "$acpcfg")")
+  elif [ "$transport:$cli" = acp:codex ]; then
+    # The ACP host applies this config after the wrapper's --env.
+    browser_env+=("CODEX_CONFIG=$ccfg")
+    selected_profile= config_home=
+  fi
+  if [ "$cli" = codex ]; then
+    case ",$mcpnames," in *,cdp-toolkit,*) direct=1 ;; esac
+  fi
+  why=$(printf '%s\0' "${browser_env[@]}" | python3 "$ROOT/lib/fleet_browser_need.py" \
+    "$cli" "$dir" "$selected_profile" "$config_home" "$source" "$kit_agent" "$AGY_HOME" "$direct" 2>&1) \
+    || die "--needs browser for $cli ($clisrc CLI, $transport): ${why:-cdp-toolkit configuration could not be verified}"
+}
+
 cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
@@ -722,20 +771,24 @@ cmd_launch() {
   local name=$1 mode=$2 arg=${3:-}
   [ "$reuse_settings" = 0 ] || [ "$mode" = desk ] || die "--reuse-settings is for desk replacements"
   printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]+$' || die "name must match [A-Za-z0-9._-]+: $name"
-  # A resume keeps its roster CLI. Browser and Monitor work requires Claude.
-  local clirole=${role:-worker} need1 clisrc=flag
+  # Browser follows normal CLI selection. Monitor picks Claude for a fresh implicit launch.
+  local clirole=${role:-worker} need1 clisrc=flag browser_needed=0 monitor_needed=0
   [ "$mode" != desk ] || clirole=${role:-decide}
   for need1 in ${needs//,/ }; do
-    case $need1 in browser|monitor) ;; *) die "unknown --needs $need1 (browser, monitor)" ;; esac
+    case $need1 in
+      browser) browser_needed=1 ;;
+      monitor) monitor_needed=1 ;;
+      *) die "unknown --needs $need1 (browser, monitor)" ;;
+    esac
   done
   if [ -z "$cli" ]; then
     clisrc=kit
     if [ "$mode" = resume ]; then cli=$(roster_get "$name" cli); clisrc=roster; cli=${cli:-claude}  # a session id never changes CLI
-    elif [ -n "${needs//,/}" ]; then cli=claude
+    elif [ "$monitor_needed" = 1 ]; then cli=claude
     else
       cli=$(python3 "$ROOT/lib/fleet_roles.py" get cli "$clirole" 2>/dev/null) || cli=
       case $cli in
-        claude|codex|opencode|kiro|agy) ;;
+        claude|codex|opencode|kiro|agy) clisrc=role ;;
         *) printf 'fleet: could not resolve CLI for %s; using claude\n' "$clirole" >&2; cli=claude ;;
       esac
     fi
@@ -750,11 +803,8 @@ cmd_launch() {
         ;;
     esac
   fi
-  if [ -n "${needs//,/}" ] && [ "$cli" != claude ]; then
-    case $clisrc in
-      flag) die "--needs ${needs//,/ and } needs claude (cdp-toolkit and the Monitor tool run on Claude Code only), not --cli $cli; drop --cli $cli" ;;
-      *) die "--needs ${needs//,/ and } needs claude (cdp-toolkit and the Monitor tool run on Claude Code only), but this lane's $clisrc CLI is $cli" ;;
-    esac
+  if [ "$monitor_needed" = 1 ] && [ "$cli" != claude ]; then
+    die "--needs monitor needs claude (selected $clisrc CLI: $cli)"
   fi
   case $cli in claude|codex|opencode|kiro|agy) ;; *) die "unknown --cli $cli (claude|codex|opencode|kiro|agy)" ;; esac
   need jq
@@ -1122,13 +1172,6 @@ cmd_launch() {
     fi
   fi
 
-  # desks guard (issue #9): a lane reports to ROUTE and asks DECIDE, so it never starts in a fleet with neither.
-  # Desk launches (mode desk, desk roles) are exempt: fleet desks up launches them through here.
-  if [ "$nodesks" != 1 ] && [ "$mode" != desk ]; then
-    case $role in worker|probe) desks_guard "$dir" "$noproof" "$dry" ;; esac
-  fi
-  if [ "$cli" = claude ] && [ "$dry" = 0 ]; then probe_pretrust "$role" "$dir" "$name"; fi
-
   [ "$resume" = 1 ] || { [ "$cli" != claude ] || sid=$(new_uuid); }
   [ "$cli" != claude ] || [ -n "$sid" ] || sid=$(new_uuid)
 
@@ -1144,7 +1187,7 @@ cmd_launch() {
 
   local rdir=$ROOT/roles
   [ -f "$rdir/$role.md" ] || die "role file missing: $rdir/$role.md"
-  local first= cmd= extra= exports= rflags= pre= cenv=()
+  local first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile=
   case $cli in
     claude)
       [ -f "$rdir/$role.claude.json" ] || die "role file missing: $rdir/$role.claude.json"
@@ -1193,7 +1236,7 @@ cmd_launch() {
         rflags="$rflags --plugin-dir $(printf '%q' "$ROOT")"
       fi ;;
     codex)
-      if [ -f "$codex_home/fleet-$role.config.toml" ]; then rflags=" -p fleet-$role"
+      if [ -f "$codex_home/fleet-$role.config.toml" ]; then selected_profile=fleet-$role; rflags=" -p $selected_profile"
       elif [ "$role" = probe ]; then die "codex profile fleet-probe not installed (run install/codex.sh); a probe lane never launches without its allowlist"
       elif [ "$transport" != acp ]; then printf 'warn: codex profile fleet-%s not installed (%s/fleet-%s.config.toml); launching without role %s (run install/codex.sh)\n' "$role" "$codex_home" "$role" "$role" >&2; fi  # acp: lib/fleet_acp_codex.py falls back to the kit profile and warns
       if [ -n "$mcpnames" ]; then # issue #87: -c mcp_servers.<name>.* overrides, one per key
@@ -1201,10 +1244,22 @@ cmd_launch() {
         while IFS= read -r -d '' citem; do rflags="$rflags $(printf '%q' "$citem")"; done < <(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli codex "${mcpargs[@]}"; printf '\0')
       fi ;;
     opencode)
-      if jq -e --arg a "fleet-$role" '.agent[$a] != null' "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json" >/dev/null 2>&1; then rflags=" --agent fleet-$role"
+      local oc_home=${XDG_CONFIG_HOME:-$HOME/.config}
+      if [ "$browser_needed" = 1 ]; then
+        oc_home=$(launch_config_env XDG_CONFIG_HOME)
+        oc_home=${oc_home:-$(launch_config_env HOME)/.config}
+        [[ "$oc_home" = /* ]] || oc_home=$dir/$oc_home
+      fi
+      if jq -e --arg a "fleet-$role" '.agent[$a] != null' "$oc_home/opencode/opencode.json" >/dev/null 2>&1; then selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       elif [ "$role" = probe ]; then die "opencode agent fleet-probe not installed (run install/opencode.sh); a probe lane never launches without its allowlist"
-      else printf 'warn: opencode agent fleet-%s not installed (%s/opencode/opencode.json); launching without role %s (run install/opencode.sh)\n' "$role" "${XDG_CONFIG_HOME:-$HOME/.config}" "$role" >&2; fi ;;
+      else printf 'warn: opencode agent fleet-%s not installed (%s/opencode/opencode.json); launching without role %s (run install/opencode.sh)\n' "$role" "$oc_home" "$role" >&2; fi ;;
     kiro)
+      local khome=${KIRO_HOME:-$HOME/.kiro}
+      if [ "$browser_needed:$transport" = 1:tmux ]; then
+        khome=$(launch_config_env KIRO_HOME)
+        khome=${khome:-$(launch_config_env HOME)/.kiro}
+        [[ "$khome" = /* ]] || khome=$dir/$khome
+      fi
       if [ "$transport" = acp ]; then # issue #294: the lane's own KIRO_HOME gets every role agent from roles/ (acp_kiro_config)
         local krole=${FLEET_ROLES_DIR:-$rdir}/$role.kiro.json  # the file install/kiro-lane-home.sh builds the agent from
         [ -f "$krole" ] || die "role file missing: $krole"
@@ -1212,13 +1267,16 @@ cmd_launch() {
         if jq -e '(.hooks // {}) | length > 0' "$krole" >/dev/null 2>&1; then
           die "--transport acp: kiro role $role sets hooks, and kiro hooks do not fire over ACP; use --transport tmux"
         fi
-        rflags=" --agent fleet-$role"
-      elif [ -f "${KIRO_HOME:-$HOME/.kiro}/agents/fleet-$role.json" ]; then rflags=" --agent fleet-$role"
+        selected_profile=fleet-$role; rflags=" --agent $selected_profile"
+      elif [ -f "$khome/agents/fleet-$role.json" ]; then selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       elif [ "$role" = probe ]; then die "kiro agent fleet-probe not installed (run install/kiro.sh); a probe lane never launches without its allowlist"
-      else printf 'warn: kiro agent fleet-%s not installed (%s/agents/fleet-%s.json); launching without role %s (run install/kiro.sh)\n' "$role" "${KIRO_HOME:-$HOME/.kiro}" "$role" "$role" >&2; fi ;;
+      else printf 'warn: kiro agent fleet-%s not installed (%s/agents/fleet-%s.json); launching without role %s (run install/kiro.sh)\n' "$role" "$khome" "$role" "$role" >&2; fi ;;
     agy)
       [ -f "$rdir/$role.agy.json" ] || die "role file missing: $rdir/$role.agy.json"
-      if [ -f "$AGY_HOME/config/agents/fleet-$role.md" ]; then rflags=" --agent fleet-$role"
+      if [ "$browser_needed" = 1 ] && [[ "$AGY_HOME" != /* ]]; then
+        local AGY_HOME="$PWD/$AGY_HOME"
+      fi
+      if [ -f "$AGY_HOME/config/agents/fleet-$role.md" ]; then selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       elif [ "$role" = probe ]; then die "agy agent fleet-probe not installed (run install/agy.sh); a probe lane never launches without its allowlist"
       else printf 'warn: agy agent fleet-%s not installed (%s/config/agents/fleet-%s.md); launching without role %s context (deny rules still apply; run install/agy.sh)\n' "$role" "$AGY_HOME" "$role" "$role" >&2; fi ;;
   esac
@@ -1289,6 +1347,7 @@ cmd_launch() {
     agy)
       # per-lane --settings (never saved): trust the dir, no prompts, role deny rules; --log-file names the conversation
       cmd="$q_bin --dangerously-skip-permissions --settings $(printf '%q' "$agyset") --log-file $(printf '%q' "$agylog")$rflags"
+      [ "$browser_needed" = 0 ] || cmd="$cmd --gemini-dir $(printf '%q' "$AGY_HOME")"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
       cmd="$cmd$eflag"
       if [ "$resume" = 1 ]; then
@@ -1297,7 +1356,6 @@ cmd_launch() {
       elif [ -z "$agytype" ]; then cmd="$cmd -i \"\$(cat $q_txt)\""; fi ;;
   esac
   if [ "$cli" = opencode ] && [ -n "$mcpnames" ]; then # issue #87: opencode merges OPENCODE_CONFIG_CONTENT over its config
-    local occ
     occ=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli opencode "${mcpargs[@]}" 2>&1) || die "direct MCP: ${occ#FAIL }"
     exports="export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
   fi
@@ -1333,8 +1391,17 @@ agy_type &"
   # The wrapper exports the lane's goal path for both tmux and ACP.
   [ -z "$gpath" ] || extra="$extra FLEET_GOAL_FILE=$(printf '%q' "$gpath")"
 
-  local acpcfg=
+  local acpcfg= ccfg=
   [ "$transport" != acp ] || acp_config
+  [ "$browser_needed" = 0 ] || browser_preflight
+
+  # desks guard (issue #9): a lane reports to ROUTE and asks DECIDE, so it never starts in a fleet with neither.
+  # Desk launches (mode desk, desk roles) are exempt: fleet desks up launches them through here.
+  if [ "$nodesks" != 1 ] && [ "$mode" != desk ]; then
+    case $role in worker|probe) desks_guard "$dir" "$noproof" "$dry" ;; esac
+  fi
+  if [ "$cli" = claude ] && [ "$dry" = 0 ]; then probe_pretrust "$role" "$dir" "$name"; fi
+
 
   local userexp= i
   # issue #71: no lane but AUTH opens the human's browser for a sign-in; the guard (BROWSER and GH_BROWSER, since gh

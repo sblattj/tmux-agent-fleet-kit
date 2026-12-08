@@ -45,7 +45,7 @@ os.fchmod(_fd, 0o600)
 with os.fdopen(_fd, "w") as fh:
     fh.write("".join("%s=%s\n" % kv for kv in sorted(os.environ.items())))
 
-valued = {"--agent", "--model", "--conversation", "--log-file", "--settings", "-i", "--prompt-interactive", "--effort"}
+valued = {"--agent", "--model", "--conversation", "--log-file", "--settings", "-i", "--prompt-interactive", "--effort", "--gemini-dir"}
 opts, i = {}, 0
 while i < len(argv):
     a = argv[i]
