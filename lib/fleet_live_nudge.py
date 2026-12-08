@@ -50,9 +50,11 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import shlex
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -72,6 +74,7 @@ FRESH = 900
 POLL = 5
 GROW = 180
 RENUDGE = 600
+INTAKE_WAIT = 30
 ARM = ("[fleet] LISTEN session %s: arm the live-call watch now, before anything else. Follow the newest live transcript"
        " (your live-call Monitor, `whosaid live follow --agent --cursor-file <f> | fleet watch live-nudge tee`), and re-arm"
        " it whenever it ends (a Monitor stops after 30 to 60 minutes, and a resume does not bring it back). The kit's live-nudge watcher also"
@@ -236,7 +239,7 @@ def _heard_path(path):
 
 def _heard_here(path):
     """LISTEN already follows this call here, so it stays here."""
-    return path in load_seen() or _heard_path(path).exists()
+    return path in load_seen() or os.path.exists(str(_heard_path(path)))
 
 
 def route_call(path, header):
@@ -253,54 +256,128 @@ def route_call(path, header):
     return fleet
 
 
-def listen_may_hear(path):
-    """True once a call is settled as staying here, False when another fleet gets it, None before that."""
-    where = live_intake().settled(path)
+def route_wait():
+    return _secs("FLEET_LIVE_ROUTE_WAIT_SECS", 2 * routing.HOLD_SECONDS)
+
+
+_waits = {}  # what live-nudge/unsettled.json says, also when that file can't be written
+
+
+def _waits_path():
+    return os.path.join(_dir(), "unsettled.json")
+
+
+def load_waits():
+    """{path: when the watcher first saw the call unsettled, or "away" once another fleet got it}."""
+    try:
+        with open(_waits_path()) as f:
+            saved = json.load(f)
+        saved = {p: v for p, v in saved.items() if v == "away" or type(v) in (int, float)}
+    except (OSError, ValueError, AttributeError, RecursionError):
+        saved = {}
+    return {**saved, **_waits}
+
+
+def listen_may_hear(path, rejected=False):
+    """True once a call is settled as staying here, False when another fleet gets it, None before that or while it can't
+    be told. With `rejected`, a file intake rejects may be heard: it can't be routed."""
+    try:
+        where = live_intake().settled(path)
+    except Exception:  # the file or its record can't be read right now; intake reports it
+        where = "away" if load_waits().get(path) == "away" else None
     if where in ("here", "away"):
         return where == "here"
-    return True if _heard_here(path) else None
+    return True if _heard_here(path) or (rejected and where == "rejected") else None
 
 
-def stays_here(path, rejected=False):
-    """listen_may_hear for a list of calls: one whose file or record can't be read right now is left for the next
-    pass, so the others are still heard. With `rejected`, a file intake rejects counts too."""
+def hear_anyway(path):
+    """The wait is over and intake has not settled the call, so it is heard here and stays here: missing a live call is
+    worse. Returns listen_may_hear, never None."""
     try:
-        return bool(listen_may_hear(path) or (rejected and live_intake().settled(path) == "rejected"))
-    except Exception:  # intake reports the file
-        return False
+        with live_intake().locked(5):  # the scanner settles calls under this lock
+            may = listen_may_hear(path)
+            if may is not None:
+                return may
+            _mark_heard(path)
+    except Exception as exc:
+        routing._log("a call heard here could not be marked (%s)" % type(exc).__name__)
+    routing._log("a live call was not settled in time, so it is heard here and stays here")
+    return True
 
 
-def wait_settled(path):
-    """listen_may_hear, waiting while the call is unsettled. If intake never settles it, the call is heard here and
-    stays here: missing a live call is worse."""
-    limit = time.monotonic() + _secs("FLEET_LIVE_ROUTE_WAIT_SECS", 2 * routing.HOLD_SECONDS)
+def _mark_heard(path):
+    mark = _heard_path(path)
+    mark.parent.mkdir(mode=0o700, exist_ok=True)
+    for old in mark.parent.iterdir():
+        with contextlib.suppress(OSError):
+            if time.time() - old.stat().st_mtime > 14 * 86400:
+                old.unlink()
+    mark.touch()
+
+
+def wait_settled(path, end=None):
+    """listen_may_hear, waiting while the call is unsettled, until `end` (time.monotonic) at most."""
+    end = time.monotonic() + route_wait() if end is None else end
     while True:
         may = listen_may_hear(path)
         if may is not None:
             return may
-        if time.monotonic() >= limit:
-            break
+        if time.monotonic() >= end:
+            return hear_anyway(path)
         time.sleep(0.5)
-    with live_intake().locked():  # the scanner settles calls under this lock
-        may = listen_may_hear(path)
+
+
+def calls_to_hear(paths):
+    """Those LISTEN may hear of now. One that stays unsettled too long, or can't be read for that long, is one of them.
+    The times are saved, because a growing file never gets old and the watcher can be restarted."""
+    before, now = load_waits(), time.time()
+    waits = {p: v for p, v in before.items() if os.path.lexists(p)}
+    heard = set()
+    for p in paths:
+        may = listen_may_hear(p, rejected=True)
         if may is None:
-            mark = _heard_path(path)
-            mark.parent.mkdir(mode=0o700, exist_ok=True)
-            for old in mark.parent.iterdir():
-                with contextlib.suppress(OSError):
-                    if time.time() - old.stat().st_mtime > 14 * 86400:
-                        old.unlink()
-            mark.touch()
-            mesh.log("live-nudge: a call was not settled in time, so it is heard here")
-            may = True
-    return may
+            first = waits.get(p)
+            if type(first) not in (int, float) or first > now:
+                first = waits[p] = now
+            if now - first >= route_wait():
+                may = hear_anyway(p)
+        elif may:
+            waits.pop(p, None)
+        if may is False:
+            waits[p] = "away"
+        elif may:
+            heard.add(p)
+    _waits.clear()
+    _waits.update(waits)
+    if waits != before:
+        try:
+            mesh._atomic_write(_waits_path(), json.dumps(waits, indent=2, sort_keys=True) + "\n")
+        except OSError as exc:
+            routing._log("the times of unsettled calls can't be saved (%s)" % type(exc).__name__)
+    return heard
+
+
+def unsettled():
+    """For `fleet inbox routing status`: (calls intake has not settled, calls heard here for that reason)."""
+    def open_(path):
+        try:
+            return live_intake().settled(path) is None
+        except Exception:
+            return load_waits().get(path) != "away"
+    try:
+        marks = len(os.listdir(os.path.join(_dir(), "heard")))
+    except FileNotFoundError:
+        marks = 0
+    return sum(open_(p) for _, p in fresh_files()), marks
 
 
 class Gate:
-    """What `tee` passes on while calls are routed. It reads the call's name from each jsonl line."""
+    """What `tee` passes on while calls are routed. It reads the call's name from each jsonl line. Lines of a call that
+    isn't settled are kept until it is. Each call waits once, beside the others, and lines of other calls go on."""
 
     def __init__(self):
         self.known = {}
+        self.held = {}  # {session: (path, end of its wait, its lines)}
         self.logged = set()
 
     def note(self, text):
@@ -308,30 +385,91 @@ class Gate:
             self.logged.add(text)
             mesh.log("live-nudge: tee: " + text)
 
-    def passes(self, line):
+    def take(self, line):
+        """The lines to print now that this one has arrived."""
         try:
-            if not routing.enabled():
-                return True
-            try:
-                session = json.loads(line).get("session")
-            except (ValueError, AttributeError, RecursionError):
-                session = None
-            if not isinstance(session, str) or not session:
-                if line.strip() and calls_routed():
-                    self.note("lines without a call name pass unchecked; use --agent --format jsonl")
-                return True
-            if session not in self.known:
-                if not calls_routed():
-                    return True
-                paths = [p for p in glob.glob(live_glob()) if Path(p).stem == session]
-                if len(paths) != 1:
-                    self.note("no single transcript for a call, so its lines pass unchecked")
-                    return True
-                self.known[session] = wait_settled(paths[0])
-            return self.known[session]
+            if self._passes(line):
+                return [line]
         except Exception as exc:
             self.note("routing state can't be read, so lines pass unchecked (%s)" % type(exc).__name__)
+            return [line]
+        return []
+
+    def _passes(self, line):
+        if not self.held and not routing.enabled():
             return True
+        try:
+            session = json.loads(line).get("session")
+        except (ValueError, AttributeError, RecursionError):
+            session = None
+        if not isinstance(session, str) or not session:
+            if line.strip() and calls_routed():
+                self.note("lines without a call name pass unchecked; use --agent --format jsonl")
+            return True
+        if session in self.held:
+            self.held[session][2].append(line)
+            return False
+        if not calls_routed():
+            return True
+        if session not in self.known:
+            paths = [p for p in glob.glob(live_glob()) if Path(p).stem == session]
+            if len(paths) != 1:
+                self.note("no single transcript for a call, so its lines pass unchecked")
+                return True
+            may = listen_may_hear(paths[0])
+            if may is None:
+                self.held[session] = (paths[0], time.monotonic() + route_wait(), [line])
+                return False
+            self.known[session] = may
+        return self.known[session]
+
+    def look(self):
+        """The held lines that may be printed now."""
+        out = []
+        for session, (path, end, lines) in list(self.held.items()):
+            try:
+                may = listen_may_hear(path) if calls_routed() else True
+                if may is None and time.monotonic() >= end:
+                    may = hear_anyway(path)
+            except Exception as exc:
+                self.note("routing state can't be read, so lines pass unchecked (%s)" % type(exc).__name__)
+                may = True
+            if may is not None:
+                del self.held[session]
+                self.known[session] = may
+                out += lines if may else []
+        return out
+
+
+def tee():
+    """Copy stdin to stdout line by line, through the gate. No thread: one blocked on stdin can crash Python's exit."""
+    gate, rest, acked, looked, more = Gate(), b"", 0.0, 0.0, True
+
+    def put(lines):
+        if lines:
+            sys.stdout.buffer.write(b"".join(lines))
+            sys.stdout.buffer.flush()
+
+    while more or gate.held:
+        if not more:
+            time.sleep(0.2)
+        elif not gate.held or select.select([0], [], [], 0.5)[0]:
+            data = os.read(0, 65536)
+            more = bool(data)
+            *lines, rest = (rest + data).split(b"\n")
+            lines = [line + b"\n" for line in lines]
+            if rest and not more:
+                lines.append(rest)
+            for line in lines:
+                put(gate.take(line))
+            if lines and time.time() - acked >= 5:  # one touch per 5s is plenty for a 600s re-arm window
+                with contextlib.suppress(OSError):
+                    ack()
+                acked = time.time()
+        if gate.held and time.monotonic() - looked >= 0.5:
+            put(gate.look())
+            looked = time.monotonic()
+    return 0
 
 
 def auto_gate():
@@ -371,8 +509,9 @@ def scan(now=None):
     fresh = fresh_files(now)
     hint = ""
     if calls_routed():
-        # A file intake rejects can't be routed. It is announced as before and then stays here (route_call).
-        fresh = [(m, p) for m, p in fresh if stays_here(p, rejected=True)]
+        # A call announced here then stays here (route_call).
+        heard = calls_to_hear([p for _, p in fresh])
+        fresh = [(m, p) for m, p in fresh if p in heard]
         hint = JSONL_HINT
     new = [(m, p) for m, p in fresh if p not in seen]
     done = []
@@ -429,17 +568,25 @@ def run(once=False, poll=POLL):
     mesh._atomic_write(os.path.join(_dir(), "run.pid"), "%d\n" % os.getpid())
     print("live-nudge: watching %s for %s" % (live_glob(), target()))
     sys.stdout.flush()
+    intake = None
     while True:
         early = routing.enabled() and _cfg().get("inbox") is True
         if early:  # settle which fleet gets a call before LISTEN hears of it
-            run_intake()
+            if intake is None or not intake.is_alive():
+                intake = threading.Thread(target=run_intake, daemon=True)
+                intake.start()
+            intake.join(INTAKE_WAIT)  # a stuck one must not keep LISTEN from hearing of calls
         try:
             for p, res in scan():
                 print("%s %s: %s" % (mesh.now(), os.path.basename(p), res.split("\n")[0][:160]))
                 sys.stdout.flush()
         except Exception as e:  # a bad file or a roster race must not end the watcher
             mesh.log("live-nudge: scan failed: %s" % e)
-        if not early:
+        if intake and intake.is_alive():
+            routing._log("live intake is still busy, so calls may not be settled in time")
+            if once:
+                intake.join()
+        elif not early:
             run_intake()
         if once:
             return 0
@@ -545,7 +692,7 @@ def hook(stdin_text):
     try:
         files = fresh_files()
         if calls_routed():
-            files = [(m, p) for m, p in files if stays_here(p)]
+            files = [(m, p) for m, p in files if listen_may_hear(p)]
             text += JSONL_HINT
         if files:
             text += " Newest live transcript: %s." % files[-1][1]
@@ -617,19 +764,7 @@ def main(argv):
         print("live-nudge: heartbeat refreshed")
         return 0
     if a.cmd == "tee":
-        last = 0.0
-        gate = Gate()
-        for line in sys.stdin:
-            if gate.passes(line):
-                sys.stdout.write(line)
-                sys.stdout.flush()
-            if time.time() - last >= 5:  # one touch per 5s is plenty for a 600s re-arm window
-                try:
-                    ack()
-                except OSError:
-                    pass
-                last = time.time()
-        return 0
+        return tee()
     if a.cmd == "status":
         hb = heartbeat()
         print("glob %s\nto %s\nrunning %s (pid %s)\nheartbeat %s" % (

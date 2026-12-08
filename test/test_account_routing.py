@@ -823,20 +823,17 @@ class TestItems(RoutingBase):
         self.assertEqual(shown, ["m-1", "m-x\\ud800"])
         self.assertEqual((self.poll(self.a), self.poll(self.b), self.outgoing()), ([], [], []))
 
-    def test_an_item_that_fails_in_the_middle_is_held_and_shown_once(self):
+    def test_items_go_on_while_the_questions_cant_be_read(self):
         self.claim()
         self.export(self.a, "mail", self.mail(0, NOBODY))
         self.poll(self.a)
         questions = Path(self.a.state, "account-routing", "questions.json")
         self.unreadable(questions)
         self.export(self.a, "mail", self.mail(1, OURS), self.mail(2, NOBODY), self.mail(3, OURS), self.mail(4, THEIRS))
-        for shown in (["m-1", "m-3"], []):
-            rows = [json.loads(line) for line in self.inbox(self.a, "poll", "--json").stdout.splitlines()]
-            self.assertEqual([r["id"] for r in rows if "error" not in r], shown)
-            self.assertEqual(len([r for r in rows if "error" in r]), 1)
+        for shown in (["m-1", "m-2", "m-3"], []):  # an item nobody owns stays here without its question
+            self.assertEqual([r["id"] for r in self.poll(self.a)], shown)
         self.assertEqual(len(self.outgoing()), 1)
         questions.chmod(0o600)
-        self.assertEqual([r["id"] for r in self.poll(self.a)], ["m-2"])
         self.assertEqual((self.poll(self.a), len(self.questions())), ([], 1))
 
     def test_keep_here_takes_back_what_it_can_read(self):

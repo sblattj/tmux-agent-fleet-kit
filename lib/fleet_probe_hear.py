@@ -374,12 +374,13 @@ def call_proxied(now=None):
         import glob as _glob
         t = time.time() if now is None else now
         routed = ln.calls_routed()
+        end = time.monotonic() + ln.route_wait()  # one wait for all of them
         for p in _glob.glob(ln.live_glob()):
             try:
                 m = ln.meta(p)
                 if (os.path.isfile(p) and t - os.path.getmtime(p) <= ln.grow_secs() and not m.get("ended")
                         and (str(m.get("source") or "").startswith("remote:")
-                             or (routed and not ln.wait_settled(p)))):
+                             or (routed and not ln.wait_settled(p, end)))):
                     return True
             except OSError:
                 continue

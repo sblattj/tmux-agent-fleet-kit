@@ -216,10 +216,19 @@ class Intake:
         self.retention = retention_days * 86400
 
     @contextmanager
-    def locked(self):
+    def locked(self, limit=None):
+        """With a limit in seconds, TimeoutError instead of waiting longer than that."""
         self.root.mkdir(parents=True, mode=0o700, exist_ok=True)
         with (self.root / "lock").open("a") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            end = None if limit is None else time.monotonic() + limit
+            while True:
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | (0 if end is None else fcntl.LOCK_NB))
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        raise TimeoutError("live intake is busy")
+                    time.sleep(0.05)
             yield
 
     def _json(self, path, default):

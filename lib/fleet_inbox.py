@@ -902,7 +902,7 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                     if reader:
                         reader.save()
                     if received:
-                        received.finish(load_seen(n))
+                        received.finish(sys.modules[__name__], n)
                 except (OSError, ValueError) as e:
                     report_error(n, str(e), as_json, out)
     if mark:

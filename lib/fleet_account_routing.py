@@ -7,10 +7,15 @@ text. An item whose owner is not known stays here and DECIDE gets one question p
 State, all private, in $FLEET_STATE/account-routing/: questions.json (what DECIDE was asked), holds.json (items whose
 lookup is still incomplete), told.json (faults ROUTE has heard about), owners.json (what waits for which fleet), out/
 (mail and chat until the owner has it), in/FLEET/ (received, until `fleet inbox poll` takes it), kept/ (given back to
-this fleet with keep-here) and damaged/. One bad item, row or file never stops the others: what can't be read right
-now is held and tried again, and what is damaged goes to damaged/ with its bytes and ROUTE hears once. settle() only
-writes that state, so it is safe under another store's lock. tick() talks to the desks and runs after those locks are
-released. The relay agent calls send_waiting().
+this fleet with keep-here) and damaged/.
+
+One rule for faults: if routing can't work for any reason, this fleet's own items are handled as if it were off, and
+what is already saved for or from another fleet is held. So an item with a known owner needs none of the shared files.
+One bad item, row or file never stops the others: what can't be read right now is held and tried again, what is damaged
+or of the wrong type is set aside, and ROUTE hears once.
+
+settle() only writes that state, so it is safe under another store's lock. tick() talks to the desks, holds no routing
+lock while it does, and runs after those other locks are released. The relay agent calls send_waiting().
 """
 
 import contextlib
@@ -21,6 +26,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import sys
 import tempfile
 import time
@@ -36,10 +42,14 @@ HOLD_SECONDS = 90  # a claim can lapse for about a minute after a short outage
 HOLD_KEEP = 86400
 STATE_MAX_BYTES = 4 << 20
 OFF = "account routing is off"
+NOT_OURS = "this fleet does not list the account"
+LOCK_SECONDS, LOCK_PAUSE = 10, 30
 WAIT_SECONDS = 120  # before DECIDE hears that an owner is not taking its items
 RETRY_SECONDS, RETRY_MAX = 30, 3600
 IN_FLIGHT = 3  # per owner; a receiver takes files.MAX_PARTIALS transfers per peer, calls included
 RECEIVED_MAX = 1000  # per peer, waiting for this fleet's INBOX
+STORE_MAX_BYTES = 256 << 20  # of mail and chat in out/, and in in/ for each peer
+ID_MAX = 1024  # characters in an item id, which the seen lists keep
 KINDS = ("mail", "chat")
 FIELDS = ("id", "time", "from", "subject", "chat", "body", "thread", "link", "category", "for_operator", "automated",
           "auto_submitted", "precedence", "list_id", "list_unsubscribe", "via")
@@ -52,6 +62,7 @@ REASONS = (
     ("source is paused", "live calls are switched off"),
     ("backlog is full", "too much is already waiting there"),
     ("in flight", "too many transfers at once"),
+    (NOT_OURS, "it does not list the account (any more)"),
     ("no answer", "no answer"),
     ("still misses", "no answer"),
     ("no longer a peer", "it is not in relay.json any more"),
@@ -59,9 +70,11 @@ REASONS = (
     ("refused by the relay", "the relay refused it"),
 )
 NO_REASON = "not delivered yet"
+ASIDE = ".damaged"
 DAMAGE = (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError)
 TIME_MAX = 32503680000  # the year 3000
-DEPTH_MAX = 8  # nested values in an item
+DEPTH_MAX = 8  # nested values in a field of an item
+JSON_TOKEN = re.compile(r'\\.|["\[\]{}]', re.S)
 PROBLEMS = {
     "owner": "no fleet's account list names it, or not every fleet has answered yet",
     "conflict": "more than one fleet lists it",
@@ -110,12 +123,58 @@ def active():
         return os.path.lexists(relay.config_path())
 
 
+_lock_failed = [None]  # when this process last gave up on the lock
+
+
 @contextlib.contextmanager
 def locked():
+    """One process at a time changes the routing state. The lock is on the folder itself, so no lock file can break. It
+    gives up after a while, and then at once for some time, so that a stuck process never stops this fleet's items."""
     root().mkdir(parents=True, mode=0o700, exist_ok=True)
-    with (root() / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    fd = os.open(str(root()), os.O_RDONLY)
+    try:
+        end = time.monotonic() + LOCK_SECONDS
+        if _lock_failed[0] is not None and time.monotonic() - _lock_failed[0] < LOCK_PAUSE:
+            end = 0
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    if end:
+                        _lock_failed[0] = time.monotonic()
+                    raise TimeoutError("account routing is busy")
+                time.sleep(0.02)
+        _lock_failed[0] = None
         yield
+    finally:
+        os.close(fd)
+
+
+_logged = {}
+
+
+def _log(text):
+    """One line per text in ten minutes, however many items meet the same fault."""
+    if time.monotonic() - _logged.get(text, -600) >= 600:
+        _logged[text] = time.monotonic()
+        mesh.log("account-routing: " + text)
+
+
+def _bytes(path, limit):
+    """A stored file. Anything but a regular file counts as a directory."""
+    if not stat.S_ISREG(os.stat(str(path)).st_mode):
+        raise IsADirectoryError(str(path))
+    with open(str(path), "rb") as stream:
+        return stream.read(limit)
+
+
+def _there(path):
+    try:
+        return stat.S_ISREG(os.lstat(str(path)).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def write_private(path, text):
@@ -142,9 +201,11 @@ def _load(name):
     Needs locked()."""
     path = root() / name
     try:
-        with path.open("rb") as stream:
-            data = stream.read(STATE_MAX_BYTES + 1)
+        data = _bytes(path, STATE_MAX_BYTES + 1)
     except FileNotFoundError:
+        return {}
+    except IsADirectoryError:
+        _set_aside(path)
         return {}
     try:
         if len(data) > STATE_MAX_BYTES:
@@ -158,7 +219,7 @@ def _load(name):
     bad = [key for key, row in doc.items() if not _valid_row(name, key, row)]
     for key in bad:
         text = json.dumps({key: doc.pop(key)})
-        write_private(_damaged(name, text.encode("ascii")), text + "\n")
+        _aside(path, text.encode("ascii"), lambda kept: write_private(kept, text + "\n"))
     if bad:
         _save(name, doc)
     return doc
@@ -192,16 +253,52 @@ def _valid_row(name, key, row):
         return False
 
 
-def _damaged(name, data):
-    return root() / "damaged" / ("%s-%s.json" % (name.replace(".json", ""), hashlib.sha256(data).hexdigest()[:12]))
+def _aside(path, data, move):
+    """Run move() to a name in damaged/, or beside the file when damaged/ can't be used. _tick_faults finds both."""
+    name = path.name if path.parent == root() else "%s-%s" % (path.parent.name, path.name)
+    name = "%s-%s" % (name.replace(".json", ""), hashlib.sha256(data).hexdigest()[:12])
+    folder = root() / "damaged"
+    try:
+        folder.mkdir(mode=0o700, exist_ok=True)
+        move(folder / (name + ".json"))
+    except OSError:
+        move(path.with_name(name + ASIDE))
 
 
 def _set_aside(path):
-    """Move a damaged file to damaged/. _tick_faults tells ROUTE about what it finds there. Needs locked()."""
-    name = path.name if path.parent == root() else "%s-%s" % (path.parent.name, path.name)
-    kept = _damaged(name, path.read_bytes())
-    kept.parent.mkdir(mode=0o700, exist_ok=True)
-    os.replace(path, kept)
+    """Move a damaged file, or a thing of the wrong type, out of the way. Needs locked()."""
+    try:
+        data = _bytes(path, 2 * files.INBOX_MAX_BYTES + 1)
+        if len(data) > 2 * files.INBOX_MAX_BYTES:
+            data = secrets.token_bytes(8)
+    except OSError:
+        data = secrets.token_bytes(8)
+    _aside(path, data, lambda kept: os.replace(str(path), str(kept)))
+
+
+def _names(*where):
+    try:
+        return sorted(os.listdir(str(root().joinpath(*where))))
+    except FileNotFoundError:
+        return []
+
+
+def _paths(*where):
+    """The .json files of one folder. A folder that can't be listed raises, so it never looks empty."""
+    return [root().joinpath(*where, name) for name in _names(*where) if name.endswith(".json")]
+
+
+def _peers():
+    return [name for name in _names("in") if relay.FLEET_NAME.match(name)]
+
+
+def _incoming(failed=None):
+    """What was received from every peer. A peer's folder that can't be listed leaves the others alone."""
+    found = []
+    count = _each("peer folder(s)", _peers(), lambda name: found.extend(_paths("in", name)))
+    if failed is not None and count:
+        failed.append(count)
+    return found
 
 
 def _each(what, rows, act):
@@ -213,7 +310,7 @@ def _each(what, rows, act):
         except Exception as exc:
             failed.append(type(exc).__name__)
     if failed:
-        mesh.log("account-routing: %d %s will be tried again: %s" % (len(failed), what, ", ".join(sorted(set(failed)))))
+        _log("%d %s will be tried again: %s" % (len(failed), what, ", ".join(sorted(set(failed)))))
     return len(failed)
 
 
@@ -225,16 +322,52 @@ def _fault(key, text):
         if key not in told:
             told[key] = {"text": text, "sent": False}
             _save("told.json", told)
-    except OSError as exc:
-        mesh.log("account-routing: a fault could not be recorded: %s" % type(exc).__name__)
+    except Exception as exc:
+        _log("a fault could not be recorded: %s" % type(exc).__name__)
 
 
 def fault(key, text):
     try:
         with locked():
             _fault(key, text)
-    except OSError as exc:
-        mesh.log("account-routing: a fault could not be recorded: %s" % type(exc).__name__)
+    except Exception as exc:
+        _log("a fault could not be recorded: %s" % type(exc).__name__)
+
+
+def _troubles():
+    """{name: what is wrong} for each shared part that can't be used right now. Looks only, and needs no lock."""
+    found = {}
+
+    def look(name, folder=True):
+        path = root() / name if name else root()
+        label = "account-routing" + ("/" + name if name else "")
+        try:
+            mode = os.stat(str(path)).st_mode
+            if folder and not stat.S_ISDIR(mode):
+                found[name] = "%s is not a folder" % label
+            elif not folder and not stat.S_ISREG(mode):
+                found[name] = "%s is not a file" % label
+            elif not os.access(str(path), os.R_OK | os.W_OK | os.X_OK if folder else os.R_OK):
+                found[name] = "%s can't be %s" % (label, "read and written" if folder else "read")
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            found[name] = "%s can't be reached (%s)" % (label, type(exc).__name__)
+
+    look("")
+    if "" in found:
+        return found  # everything below it fails for the same reason
+    for name in ("questions.json", "holds.json", "told.json", "owners.json"):
+        look(name, folder=False)
+    for name in ("out", "in", "kept", "damaged"):
+        look(name)
+    if "in" not in found:
+        for name in _peers():
+            look("in/" + name)
+    if "out" not in found and _size(_paths("out")) >= STORE_MAX_BYTES:
+        found["full"] = ("account-routing/out is full (%d MiB), so new items for other fleets wait at their source"
+                         % (STORE_MAX_BYTES >> 20))
+    return found
 
 
 # --- who gets an item --------------------------------------------------------------------------------------------
@@ -250,46 +383,43 @@ def _question_key(source, account, result):
 def settle(source, account, item, started=None):
     """Who gets a new item: ("here", None), ("away", FLEET) or ("hold", None). The caller saves the result before
     anything acts on the item and never asks again for it. `item` names the item in the hold record only."""
-    result = accounts.lookup(account)
+    try:
+        result = accounts.lookup(account)
+        if result["status"] in ("local", "owner"):  # needs no shared file
+            return ("here", None) if result["status"] == "local" else ("away", result["owner"])
+        with locked():
+            return _settle_unsure(source, account, item, started, result)
+    except Exception as exc:
+        _log("the routing state can't be used, so items without a known owner stay here: %s" % type(exc).__name__)
+        return "here", None
+
+
+def _settle_unsure(source, account, item, started, result):
     now = time.time()
     hold_key = hashlib.sha256(item.encode("utf-8", "surrogatepass")).hexdigest()
-    if result["status"] in ("local", "owner"):
-        _forget_hold(hold_key)
-        return ("here", None) if result["status"] == "local" else ("away", result["owner"])
-    with locked():
-        questions = _load("questions.json")
-        key, candidate, problem = _question_key(source, account, result)
-        row = questions.get(key)
-        if result["status"] == "incomplete" and row is None:
-            holds = _load("holds.json")
-            first = holds.get(hold_key)
-            if type(first) not in (int, float) or not 0 <= now - first <= HOLD_KEEP:
-                first = now
-            if type(started) in (int, float) and started < first:
-                first = started
-            if now - first < HOLD_SECONDS:
-                if holds.get(hold_key) != first:
-                    holds = {k: v for k, v in holds.items() if type(v) in (int, float) and 0 <= now - v <= HOLD_KEEP}
-                    holds[hold_key] = first
-                    _save("holds.json", holds)
-                return "hold", None
-        if row is None:
-            row = questions[key] = {"ref": _reference(questions), "account": candidate, "source": source, "asks": []}
-        # A new question for a known account only when it turns out that two fleets list it.
-        if not row["asks"] or (problem == "conflict" and all(ask["problem"] != "conflict" for ask in row["asks"])):
-            row["asks"].append({"problem": problem, "state": "new", "at": mesh.now()})
-            _save("questions.json", questions)
-    _forget_hold(hold_key)
-    return "here", None
-
-
-def _forget_hold(hold_key):
-    """Only tidies up: a hold that stays behind runs out on its own."""
-    with contextlib.suppress(OSError):
-        with locked():
-            holds = _load("holds.json")
-            if holds.pop(hold_key, None) is not None:
+    questions = _load("questions.json")
+    key, candidate, problem = _question_key(source, account, result)
+    row = questions.get(key)
+    if result["status"] == "incomplete" and row is None:
+        holds = _load("holds.json")
+        first = holds.get(hold_key)
+        if type(first) not in (int, float) or not 0 <= now - first <= HOLD_KEEP:
+            first = now
+        if type(started) in (int, float) and started < first:
+            first = started
+        if now - first < HOLD_SECONDS:
+            if holds.get(hold_key) != first:
+                holds = {k: v for k, v in holds.items() if 0 <= now - v <= HOLD_KEEP}
+                holds[hold_key] = first
                 _save("holds.json", holds)
+            return "hold", None
+    if row is None:
+        row = questions[key] = {"ref": _reference(questions), "account": candidate, "source": source, "asks": []}
+    # A new question for a known account only when it turns out that two fleets list it.
+    if not row["asks"] or (problem == "conflict" and all(ask["problem"] != "conflict" for ask in row["asks"])):
+        row["asks"].append({"problem": problem, "state": "new", "at": mesh.now()})
+        _save("questions.json", questions)
+    return "here", None
 
 
 def _reference(questions):
@@ -368,23 +498,50 @@ def _tick_questions():
 def _tick_question(where):
     key, i = where
     with locked():
-        questions = _load("questions.json")
-        if key not in questions:
-            return
-        row, ask = questions[key], questions[key]["asks"][i]
-        if ask["state"] == "new":
-            ask["call"] = _ask(row, ask)
-            ask["state"] = "open"
-            _save("questions.json", questions)
-        if ask["state"] == "open" and _read_answer(ask):
-            _save("questions.json", questions)
-        if ask.get("choice") == "b" and not ask.get("routeTold"):
-            _tell_route("owner-%s-%d" % (row["ref"], i),
-                        "ACCOUNT-ROUTE owner %s: the human says another fleet owns this account. Its items move "
-                        "once that fleet adds the account to its own list (`fleet inbox routing status` here shows "
-                        "which account it is)." % row["ref"])
-            ask["routeTold"] = True
-            _save("questions.json", questions)
+        row = _load("questions.json").get(key)
+    if row is None or i >= len(row["asks"]):
+        return
+    ask = row["asks"][i]
+
+    def keep():
+        with locked():
+            questions = _load("questions.json")
+            if questions.get(key, {}).get("ref") == row["ref"]:
+                questions[key]["asks"][i] = ask  # settle() only adds asks, so this one is still ours
+                _save("questions.json", questions)
+
+    if ask["state"] == "new":
+        ask["call"] = _ask(row, ask)
+        ask["state"] = "open"
+        keep()
+    if ask["state"] == "open" and _read_answer(ask):
+        keep()
+    if ask.get("choice") == "b" and not ask.get("routeTold"):
+        _tell_route("owner-%s-%d" % (row["ref"], i),
+                    "ACCOUNT-ROUTE owner %s: the human says another fleet owns this account. Its items move once that "
+                    "fleet adds the account to its own list (`fleet inbox routing status` here shows which account it "
+                    "is)." % row["ref"])
+        ask["routeTold"] = True
+        keep()
+
+
+def _tidy():
+    """Set aside what stands where a folder should be. Needs locked()."""
+    def check(path):
+        if os.path.lexists(str(path)) and not os.path.isdir(str(path)):
+            _set_aside(path)
+
+    _each("folder(s)", [root() / name for name in ("damaged", "out", "in", "kept")], check)
+    _each("folder(s)", [root() / "in" / name for name in _peers()], check)
+
+
+def _set_aside_files():
+    """Everything in damaged/, and what had to stay beside its old place."""
+    found = [root() / "damaged" / name for name in _names("damaged") if not name.startswith(".tmp-")]
+    for where in [(), ("out",), ("in",), ("kept",)] + [("in", name) for name in _peers()]:
+        with contextlib.suppress(OSError):
+            found += [root().joinpath(*where, name) for name in _names(*where) if name.endswith(ASIDE)]
+    return found
 
 
 def _tick_faults():
@@ -394,31 +551,97 @@ def _tick_faults():
     if not root().is_dir():
         return
     with locked():
+        _tidy()
         told = _load("told.json")
-        for path in sorted((root() / "damaged").glob("*")):
-            if "damaged-" + path.name not in told and not path.name.startswith(".tmp-"):
-                told["damaged-" + path.name] = {"sent": False, "text": (
-                    "something stored for account routing can't be used and is kept as account-routing/damaged/%s; "
-                    "the rest goes on" % path.name)}
+        for path in _set_aside_files():
+            told.setdefault("damaged-" + path.name, {"sent": False, "text": (
+                "something stored for account routing can't be used and is kept as account-routing/%s; the rest goes on"
+                % path.relative_to(root()))})
 
-        def tell(key):
-            if not told[key]["sent"]:
-                _tell_route("fault-" + key, "ACCOUNT-ROUTE fault: %s" % told[key]["text"])
-                told[key]["sent"] = True
-                _save("told.json", told)
+    def tell(key):
+        _tell_route("fault-" + key, "ACCOUNT-ROUTE fault: %s" % told[key]["text"])
+        with locked():
+            now_told = _load("told.json")
+            now_told[key] = dict(told[key], sent=True)
+            _save("told.json", now_told)
 
-        _each("fault(s)", list(told), tell)
+    _each("fault(s)", [key for key in told if not told[key]["sent"]], tell)
+
+
+def _trouble_path():
+    return Path(mesh.state_dir()) / "account-routing-trouble.json"  # not in the folder that may be the broken part
+
+
+def _tick_troubles():
+    """ROUTE hears once each time a shared part breaks, also when nothing can be saved in the routing folder."""
+    found, now = _troubles(), time.time()
+    try:
+        before = json.loads(_bytes(_trouble_path(), STATE_MAX_BYTES))
+        before = {k: v for k, v in before.items() if _number(v)}
+    except (OSError, *DAMAGE):
+        before = {}
+    since = {key: before.get(key, now) for key in found}
+    saved = True
+    if since != before:
+        try:
+            write_private(_trouble_path(), json.dumps(since) + "\n")
+        except OSError as exc:
+            saved = False
+            _log("a fault could not be recorded: %s" % type(exc).__name__)
+
+    def tell(key):
+        _log(found[key])
+        # The same id on every pass, so ROUTE gets one row.
+        _tell_route("trouble-%s-%s" % (key, since[key] if saved else ""),
+                    "ACCOUNT-ROUTE fault: %s. This fleet's own items are handled here meanwhile, and what is saved for "
+                    "or from other fleets waits. `fleet inbox routing status` shows when it works again" % found[key])
+
+    _each("fault(s)", sorted(found), tell)
+
+
+@contextlib.contextmanager
+def _talking():
+    """True for the one process that may talk to the desks, so two never ask the same thing. The others don't wait:
+    their next pass finds what is left. The lock is on the state folder, which nothing else locks."""
+    fd = os.open(mesh.state_dir(), os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+_calls_looked = [None]
+
+
+def _forwarded_call_waits():
+    """For a fleet that never used routing: a call sent on with `ingest --to` waits too long. Looks once a minute."""
+    if not _calls_folder().is_dir():
+        return False
+    if _calls_looked[0] is not None and time.monotonic() - _calls_looked[0] < 60:
+        return False
+    _calls_looked[0] = time.monotonic()
+    return any(time.time() - since >= WAIT_SECONDS for _, _, since, _ in _intake().waiting())
 
 
 def tick():
-    """Everything that talks to a desk. Never raises: a fault here holds and is tried again on the next pass."""
+    """Everything that talks to a desk. Never raises: a fault here holds and is tried again on the next pass. No
+    routing lock is held while a desk is told something."""
     def steps():
         on, damage = _switch()
-        if not on and not damage and not root().is_dir():
+        if not on and not damage and not os.path.lexists(str(root())) and not _forwarded_call_waits():
             return
         # With the switch off again, what was already sent on can still be waiting, so that is still reported.
-        _each("step(s)", (_tick_faults, _tick_questions, _tick_waiting) if on else (_tick_faults, _tick_waiting),
-              lambda step: step())
+        todo = [_tick_troubles, _tick_faults, _tick_waiting]
+        if on:
+            todo.insert(2, _tick_questions)
+        with _talking() as mine:
+            if mine:
+                _each("step(s)", todo, lambda step: step())
     _each("pass(es)", (steps,), lambda step: step())
 
 
@@ -441,10 +664,41 @@ def shown_id(key, item_id, kept=False):
     return "%s~%s%s" % (item_id, key[:16], "~kept" if kept else "")
 
 
+def same_copy(shown, clean):
+    """The entry in a seen list that says: handled, with exactly these fields."""
+    text = json.dumps(clean, sort_keys=True)
+    return "%s=%s" % (shown, hashlib.sha256(text.encode("ascii")).hexdigest()[:32])
+
+
+def _short_int(text):
+    if len(text) > 20:
+        raise ValueError("number too long")
+    return int(text)
+
+
+def _parse(data):
+    """json.loads for an item, with limits that don't depend on the Python version."""
+    text = data.decode("utf-8")
+    depth, quoted = 0, False
+    for found in JSON_TOKEN.finditer(text):
+        token = found.group()
+        if token == '"':
+            quoted = not quoted
+        elif not quoted and token in "[{":
+            depth += 1
+            if depth > DEPTH_MAX + 2:  # the document and the item around a field
+                raise ValueError("nested too deep")
+        elif not quoted and token in "]}":
+            depth -= 1
+    return json.loads(text, parse_int=_short_int)
+
+
 def _clean(value, depth=0):
     """Text another program can always write: half a character (a lone surrogate) becomes its escape."""
     if isinstance(value, str):
         return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    if type(value) is int and abs(value) >= 10 ** 19:
+        raise ValueError("number too long")  # _parse would not read it back
     if depth >= DEPTH_MAX and isinstance(value, (dict, list)):
         raise ValueError("nested too deep")
     if isinstance(value, dict):
@@ -455,12 +709,15 @@ def _clean(value, depth=0):
 def clean_item(item):
     """The fields of a mail or chat item that routing handles. Every item passes here once when it comes in, from an
     exporter or from another fleet."""
-    return {k: _clean(item[k]) for k in FIELDS if k in item}
+    clean = {k: _clean(item[k]) for k in FIELDS if k in item}
+    if len(clean["id"]) > ID_MAX:
+        raise ValueError("id too long")
+    return clean
 
 
 def _valid_item(doc):
     if not (isinstance(doc, dict) and doc.get("kind") in KINDS and isinstance(doc.get("item"), dict)
-            and isinstance(doc["item"].get("id"), str) and doc["item"]["id"]
+            and isinstance(doc["item"].get("id"), str) and 0 < len(doc["item"]["id"]) <= ID_MAX
             and doc.get("account") is not None and accounts._normalize(doc["account"]) == doc["account"]):
         raise ValueError("invalid mail or chat item")
     return doc
@@ -470,11 +727,9 @@ def _read(path, check=_valid_item):
     """One stored item. None for one that can't be read right now, which stays for the next pass, and for a damaged
     one, which is set aside. Needs locked()."""
     try:
-        with path.open("rb") as stream:
-            data = stream.read(2 * files.INBOX_MAX_BYTES + 1)
         try:
-            return check(json.loads(data))
-        except DAMAGE:
+            return check(_parse(_bytes(path, 2 * files.INBOX_MAX_BYTES + 1)))
+        except (IsADirectoryError, *DAMAGE):
             _set_aside(path)
     except FileNotFoundError:
         pass
@@ -490,7 +745,7 @@ def _unreadable(paths):
     count = 0
     for path in paths:
         try:
-            path.open("rb").close()
+            _bytes(path, 0)
         except FileNotFoundError:
             pass
         except OSError:
@@ -498,8 +753,12 @@ def _unreadable(paths):
     return count
 
 
-def _paths(*where):
-    return sorted(root().joinpath(*where).glob("*.json"))
+def _size(paths):
+    total = 0
+    for path in paths:
+        with contextlib.suppress(FileNotFoundError):
+            total += path.stat().st_size
+    return total
 
 
 # --- mail and chat: the reading fleet ----------------------------------------------------------------------------
@@ -510,6 +769,7 @@ class Reader:
         self.inbox, self.source, self.kind, self.mark = inbox, source, kind, mark
         self.seen = {}
         self.new = {k: [] for k in KINDS}
+        self.stored = None  # bytes in out/
 
     def _handled(self, kind):
         if kind not in self.seen:
@@ -529,13 +789,28 @@ class Reader:
             kind, _, key, clean = self._enter(item)
             shown = key and shown_id(key, clean["id"])
             if shown and shown not in self._handled(kind):
-                self._handled(kind).add(shown)
-                self.new[kind].append(shown)
-        except (OSError, *DAMAGE):
-            pass
+                for entry in (shown, same_copy(shown, clean)):
+                    self._handled(kind).add(entry)
+                    self.new[kind].append(entry)
+        except Exception as exc:
+            if not isinstance(exc, DAMAGE):
+                _log("an item could not be noted as handled: %s" % type(exc).__name__)
+
+    def _before(self, kind, key, clean):
+        """The item was handled in an earlier poll. A copy from another fleet counts only if it was the same in every
+        field, so nobody can hide this fleet's own item by sending another one under its id."""
+        try:
+            if same_copy(shown_id(key, clean["id"]), clean) in self._handled(kind):
+                return True
+            # Saved just before a crash.
+            return self.mark and any(_there(root() / where / ("%s.json" % key)) for where in ("out", "kept"))
+        except Exception as exc:
+            _log("what was handled before can't be read, so items are handled again: %s" % type(exc).__name__)
+            return False
 
     def route(self, item):
-        """None: handle it here. "done": it is another fleet's, or already handled. "hold": look again next time."""
+        """None: handle it here. "done": it is another fleet's, or already handled. "hold": look again next time. An
+        error means that another fleet's item could not be saved, so only that item waits."""
         try:
             kind, account, key, clean = self._enter(item)
         except DAMAGE:
@@ -543,13 +818,10 @@ class Reader:
                 fault("item-" + self.source, "source %s has an item that can't be sent on, so it stays here; others "
                       "like it stay here too" % self.source)
             return None
-        if key and shown_id(key, clean["id"]) in self._handled(kind):
+        if key and self._before(kind, key, clean):
             return "done"
         if not self.mark:
             return "done" if accounts.lookup(item.get("account"))["status"] == "owner" else None
-        path = root() / "out" / ("%s.json" % key)
-        if key and (path.exists() or (root() / "kept" / path.name).exists()):
-            return "done"  # saved just before a crash
         where, owner = settle(self.source, item.get("account"), "%s:%s:%s" % (kind, self.source, clean["id"]))
         if where == "hold":
             return "hold"
@@ -559,7 +831,13 @@ class Reader:
         if len(json.dumps(doc)) > files.INBOX_MAX_BYTES:
             fault("big-" + key, "an item for %s is too big to send, so it stays here" % owner)
             return None
-        write_private(path, json.dumps(dict(doc, to=owner, at=time.time(), xfers=[])) + "\n")
+        if self.stored is None:
+            self.stored = _size(_paths("out"))
+        if self.stored >= STORE_MAX_BYTES:
+            return "hold"  # _troubles() says so
+        text = json.dumps(dict(doc, to=owner, at=time.time(), xfers=[])) + "\n"
+        write_private(root() / "out" / ("%s.json" % key), text)
+        self.stored += len(text)
         return "done"
 
     def save(self):
@@ -567,10 +845,15 @@ class Reader:
             self.inbox.mark_seen(source_name(kind), ids)
 
 
+# Refused for what the item itself is, so only that item waits longer.
+ALONE = (NO_REASON, dict(REASONS)[NOT_OURS])
+
+
 def _valid_out(doc):
     _valid_item(doc)
     if not (relay.FLEET_NAME.match(doc["to"]) and _number(doc["at"]) and isinstance(doc["xfers"], list)
             and _number(doc.get("next", 0)) and type(doc.get("tries", 0)) is int and _number(doc.get("tries", 0), 8)
+            and doc.get("reason") in (None, *ALONE)
             and all(isinstance(x, str) and files.XFER.fullmatch(x) for x in doc["xfers"])):
         raise ValueError("invalid outgoing item")
     return doc
@@ -607,7 +890,7 @@ def send_waiting():
             if doc is None:
                 return
             fleet = doc["to"]
-            if (root() / "kept" / path.name).exists():  # keep-here stopped before it removed this copy
+            if _there(root() / "kept" / path.name):  # keep-here stopped before it removed this copy
                 path.unlink()
                 return
             owner = owners.setdefault(fleet, {})
@@ -626,13 +909,14 @@ def send_waiting():
                 doc["failed"] = doc["xfers"][-1]
                 doc["maybe"] = bool(doc.get("maybe") or (last.get("wires") and not last.get("refused")))
                 reason = reason_text(last.get("detail"))
-                alone = last.get("refused") and reason == NO_REASON  # refused for what it is: the others don't wait
-                if alone:
+                doc.pop("reason", None)
+                if last.get("refused") and reason in ALONE:
+                    doc["reason"] = reason
                     _later(doc, "tries", now)
-                write_private(path, json.dumps(doc) + "\n")
-                owner["reason"] = reason
-                if not alone:
+                else:
+                    owner["reason"] = reason
                     failed.add(fleet)
+                write_private(path, json.dumps(doc) + "\n")
             if _due(doc, now):
                 ready.setdefault(fleet, []).append((len(doc["xfers"]), doc["at"], path, doc))
 
@@ -669,17 +953,27 @@ def _send(doc):
 # --- mail and chat: the owning fleet -----------------------------------------------------------------------------
 def store(fleet, xfer, path):
     """Keep one received item until the next poll. The receipt goes out only after this returns."""
-    folder = root() / "in" / fleet
-    target = folder / ("%s.json" % xfer)
+    target = root() / "in" / fleet / ("%s.json" % xfer)
+    with open(path, "rb") as stream:
+        data = stream.read(files.INBOX_MAX_BYTES + 1)
     try:
-        with open(path, "rb") as stream:
-            doc = _valid_item(json.loads(stream.read(files.INBOX_MAX_BYTES + 1)))
-        item = clean_item(doc["item"])
-    except DAMAGE as exc:
+        doc = _valid_item(_parse(data))
+        text = json.dumps({"kind": doc["kind"], "account": doc["account"], "item": clean_item(doc["item"])}) + "\n"
+    except MemoryError:
+        raise
+    except Exception as exc:  # whatever an item causes refuses that item; only a fault of this fleet's own holds it
         raise ValueError("invalid mail or chat item") from exc
-    if not target.exists() and len(_paths("in", fleet)) >= RECEIVED_MAX:
-        raise ValueError("the mail and chat backlog is full")
-    write_private(target, json.dumps({"kind": doc["kind"], "account": doc["account"], "item": item}) + "\n")
+    if not _there(target):
+        try:
+            ours = accounts._read_local() or ()
+        except (accounts.SettingsError, OSError):
+            ours = ()
+        if doc["account"] not in ours:
+            raise ValueError(NOT_OURS)
+        paths = _paths("in", fleet)
+        if len(paths) >= RECEIVED_MAX or _size(paths) >= STORE_MAX_BYTES:
+            raise ValueError("the mail and chat backlog is full")
+    write_private(target, text)
 
 
 def sources(cfg):
@@ -688,7 +982,10 @@ def sources(cfg):
     if not root().is_dir() and not enabled():
         return found
     import fleet_inbox as inbox
-    waiting = enabled() or any(root().glob("in/*/*.json")) or any(root().glob("kept/*.json"))
+    try:
+        waiting = enabled() or bool(_incoming() or _paths("kept"))
+    except OSError:
+        waiting = True  # something may be there; Received says what is wrong
     for kind in KINDS:
         name = source_name(kind)
         if name in cfg and waiting:
@@ -704,9 +1001,9 @@ class Received:
     """What waits for this fleet's INBOX as one kind. Files go away only after finish() knows the item is recorded."""
 
     def __init__(self, kind):
-        self.kind, self.items, self.files, self.closed = kind, [], [], []
+        self.kind, self.items, self.files, self.closed, self.copies = kind, [], [], [], {}
         with locked():
-            _each("received item(s)", sorted(root().glob("in/*/*.json")) + _paths("kept"), self._take)
+            _each("received item(s)", _incoming() + _paths("kept"), self._take)
 
     def _take(self, path):
         kept = path.parent == root() / "kept"
@@ -720,18 +1017,32 @@ class Received:
         item = dict(doc["item"], id=shown_id(key, doc["item"]["id"], kept))
         if kept and doc.get("maybe"):
             item["ownerMayHave"] = doc["to"]
+        if not kept:
+            self.copies[item["id"]] = same_copy(item["id"], doc["item"])
         self.items.append(item)
         self.files.append((item["id"], path))
 
-    def finish(self, recorded):
+    def finish(self, inbox, name):
+        recorded = inbox.load_seen(name)
+        # This fleet's own copy is left out later only if it is the same as the one shown here.
+        inbox.mark_seen(name, [copy for shown, copy in self.copies.items()
+                               if shown in recorded and copy not in recorded])
         _each("handled item(s)", self.closed + [path for shown, path in self.files if shown in recorded],
-              lambda path: path.unlink() if path.exists() else None)
+              lambda path: path.unlink() if _there(path) else None)
 
 
 # --- what waits for another fleet --------------------------------------------------------------------------------
-def _intake():
+def _nudge():
     import fleet_live_nudge  # here, not at the top: it imports this module
-    return fleet_live_nudge.live_intake()
+    return fleet_live_nudge
+
+
+def _intake():
+    return _nudge().live_intake()
+
+
+def _calls_folder():
+    return Path(mesh.state_dir()) / "live-intake" / "meta"
 
 
 def _out():
@@ -739,20 +1050,21 @@ def _out():
     found = []
     for path in _paths("out"):
         doc = _read(path, _valid_out)
-        if doc is None or (root() / "kept" / path.name).exists():
+        if doc is None:
             continue
         try:
-            if _delivered(doc):
+            if _there(root() / "kept" / path.name) or _delivered(doc):
                 continue
         except OSError:
-            pass  # its transfer record can't be read right now, so it still waits
+            pass  # one of these can't be read right now, so it still waits
         found.append((path, doc))
     return found
 
 
 def waiting(owners):
-    """{fleet: {"calls", "items", "since", "reason"}}. Needs locked()."""
-    found = {}
+    """({fleet: {"calls", "items", "since", "reason"}}, how much can't be read right now and may wait too). Needs
+    locked()."""
+    found, unsure = {}, []
 
     def add(fleet, what, since, reason):
         row = found.setdefault(fleet, {"calls": 0, "items": 0, "since": since, "reason": reason})
@@ -761,19 +1073,25 @@ def waiting(owners):
             row["since"] = since
         row["reason"] = row["reason"] or reason
 
-    def calls(folder):
-        if folder.is_dir():
+    def calls():
+        if _calls_folder().is_dir():
             for _, fleet, since, detail in _intake().waiting():
                 add(fleet, "calls", since, detail and reason_text(detail))
+            unsure.append(_unreadable(sorted(_calls_folder().glob("*.json"))))
 
-    _each("look(s) at waiting calls", [Path(mesh.state_dir()) / "live-intake" / "meta"], calls)
-    off = None if enabled() else "account routing is off here"
-    for _, doc in _out():
-        owner = owners.get(doc["to"], {})
-        add(doc["to"], "items", max(doc["at"], owner.get("progress", 0)), off or owner.get("reason"))
+    def items():
+        off = None if enabled() else "account routing is off here"
+        for _, doc in _out():
+            owner = owners.get(doc["to"], {})
+            # One that is refused for itself has waited since it was saved, whatever else has arrived meanwhile.
+            since = doc["at"] if doc.get("reason") else max(doc["at"], owner.get("progress", 0))
+            add(doc["to"], "items", since, off or doc.get("reason") or owner.get("reason"))
+        unsure.append(_unreadable(_paths("out")))
+
+    unsure.append(_each("look(s) at what waits", (calls, items), lambda look: look()))
     for row in found.values():
         row["reason"] = row["reason"] or "no answer yet"
-    return found
+    return found, sum(unsure)
 
 
 def _utc(at):
@@ -787,37 +1105,37 @@ def _tell_decide(key, text):
 
 def _tick_waiting():
     """One line to DECIDE when an owner takes nothing for a while, and one when it has everything."""
-    if not root().is_dir() and not (Path(mesh.state_dir()) / "live-intake" / "meta").is_dir():
-        return
     with locked():
         owners = _load("owners.json")
-        now_waiting = waiting(owners)
+        now_waiting, unsure = waiting(owners)
 
-        def tell(fleet):
-            owner, row = owners.setdefault(fleet, {}), now_waiting.get(fleet)
-            if row and not owner.get("told") and time.time() - row["since"] >= WAIT_SECONDS:
-                _tell_decide("waiting-%s-%s" % (fleet, row["since"]),
-                             "ACCOUNT-ROUTE waiting %s calls=%d items=%d since=%s reason=%s. They are kept and tried "
-                             "again. If that fleet is not coming back: fleet inbox routing keep-here %s" % (
-                                 fleet, row["calls"], row["items"], _utc(row["since"]), json.dumps(row["reason"]),
-                                 fleet))
-                owner["told"] = row["since"]
-                _save("owners.json", owners)
-            elif not row and owner.get("told") and not held:
-                _tell_decide("arrived-%s-%s" % (fleet, owner["told"]),
-                             "ACCOUNT-ROUTE arrived %s: everything that waited for it has arrived." % fleet)
-                owner["told"] = None
-                _save("owners.json", owners)
+    def keep(fleet, told):
+        with locked():
+            rows = _load("owners.json")  # send_waiting() may have changed the rest of the row
+            rows.setdefault(fleet, {})["told"] = told
+            _save("owners.json", rows)
 
-        held = _unreadable(_paths("out"))  # one of these may still wait for a fleet, so nothing is called complete meanwhile
-        _each("waiting line(s)", sorted({*owners, *now_waiting}), tell)
+    def tell(fleet):
+        told, row = owners.get(fleet, {}).get("told"), now_waiting.get(fleet)
+        if row and not told and time.time() - row["since"] >= WAIT_SECONDS:
+            _tell_decide("waiting-%s-%s" % (fleet, row["since"]),
+                         "ACCOUNT-ROUTE waiting %s calls=%d items=%d since=%s reason=%s. They are kept and tried "
+                         "again. If that fleet is not coming back: fleet inbox routing keep-here %s" % (
+                             fleet, row["calls"], row["items"], _utc(row["since"]), json.dumps(row["reason"]), fleet))
+            keep(fleet, row["since"])
+        elif not row and told and not unsure:  # what can't be read may still wait, so nothing is called complete
+            _tell_decide("arrived-%s-%s" % (fleet, told),
+                         "ACCOUNT-ROUTE arrived %s: everything that waited for it has arrived." % fleet)
+            keep(fleet, None)
+
+    _each("waiting line(s)", sorted({*owners, *now_waiting}), tell)
 
 
 def keep_here(fleet):
     """Give what waits for a fleet to this fleet's INBOX. Returns (calls, items, items the owner may already have, what
     could not be taken back now)."""
     calls, counts, held = [], {"items": 0, "maybe": 0}, 0
-    if (Path(mesh.state_dir()) / "live-intake" / "meta").is_dir():
+    if _calls_folder().is_dir():
         try:
             calls, held = _intake().keep_here(fleet)
         except Exception as exc:  # the items below are still taken back
@@ -837,35 +1155,45 @@ def keep_here(fleet):
         counts["items"] += 1
         counts["maybe"] += bool(doc.get("maybe"))
 
-    with locked():
-        held += _each("item(s)", [row for row in _out() if row[1]["to"] == fleet], keep) + _unreadable(_paths("out"))
-        with contextlib.suppress(OSError):  # only tidies up: what was taken back is already safe
-            owners = _load("owners.json")
-            if owners.pop(fleet, None) is not None:
-                _save("owners.json", owners)
+    try:
+        with locked():
+            held += _each("item(s)", [row for row in _out() if row[1]["to"] == fleet], keep)
+            held += _unreadable(_paths("out"))
+            with contextlib.suppress(OSError):  # only tidies up: what was taken back is already safe
+                owners = _load("owners.json")
+                if owners.pop(fleet, None) is not None:
+                    _save("owners.json", owners)
+    except OSError as exc:
+        _log("waiting items could not be taken back: %s" % type(exc).__name__)
+        held += 1
     return calls, counts["items"], counts["maybe"], held
 
 
 def status():
     """What can be shown. A part that can't be read is named in "problems" and leaves the others alone."""
     on, damage = _switch()
-    doc = {"enabled": on, "damaged": bool(damage), "accounts": [], "waiting": {}, "received": 0, "kept": 0,
-           "unreadable": 0, "problems": []}
+    doc = {"enabled": on, "damaged": bool(damage), "routed": {}, "accounts": [], "waiting": {}, "received": 0,
+           "kept": 0, "unreadable": 0, "unsettledCalls": 0, "heardUnsettled": 0, "problems": []}
 
-    def part(what, read):
+    def part(what, read, empty=()):
         try:
             return read()
         except Exception as exc:
             doc["problems"].append("%s can't be read right now (%s)" % (what, type(exc).__name__))
-            return {}
+            return empty
 
     def load(name):
         with locked():
             return _load(name)
 
-    def see_waiting(owners):
+    def see_waiting():
         with locked():
-            return waiting(owners)
+            return waiting(_load("owners.json"))[0]
+
+    def see_stored():
+        received, kept = _incoming(), _paths("kept")
+        doc.update(received=len(received), kept=len(kept))
+        doc["unreadable"] = _unreadable(_paths("out") + received + kept)
 
     def see_account(row):
         found = accounts.lookup(row["account"]) if row["account"] else {"status": "unreadable"}
@@ -875,21 +1203,29 @@ def status():
             "owner": found.get("owner"), "call": ask.get("call"), "question": ask["state"], "answer": ask.get("choice"),
             "settled": found["status"] in ("local", "owner") or ask.get("choice") == "a"})
 
-    if root().is_dir():
-        owners = part("owners.json", lambda: load("owners.json"))
-        doc["waiting"] = part("what waits for other fleets", lambda: see_waiting(owners))
-        doc["received"] = len(list(root().glob("in/*/*.json")))
-        doc["kept"] = len(_paths("kept"))
-        doc["unreadable"] = _unreadable(_paths("out") + sorted(root().glob("in/*/*.json")) + _paths("kept"))
-        for row in part("questions.json", lambda: load("questions.json")).values():
+    doc["routed"] = {"mail and chat": part("relay.json", active, False),
+                     "calls": part("the live settings", lambda: _nudge().calls_routed(), False)}
+    if doc["routed"]["calls"]:
+        doc["unsettledCalls"], doc["heardUnsettled"] = part("the live calls", lambda: _nudge().unsettled(), (0, 0))
+    if os.path.lexists(str(root())):
+        troubles = part("account-routing", _troubles, {})
+        doc["problems"] += troubles.values()
+        doc["waiting"] = part("what waits for other fleets", see_waiting, {})
+        part("what is stored", see_stored)
+        broken = "questions.json" in troubles or "" in troubles  # already named
+        for row in ({} if broken else part("questions.json", lambda: load("questions.json"), {})).values():
             part("account %s" % row["ref"], lambda: see_account(row))
     for row in doc["waiting"].values():
         row["since"] = _utc(row["since"])
     return doc
 
 
+NEEDS = {"mail and chat": "relay.json names no other fleet",
+         "calls": "needs another fleet in relay.json, \"inbox\": true in live-nudge.json without "
+                  "\"inboxLocal\": false, and the live switch on in inbox.toml"}
 USAGE = """fleet inbox routing status [--json]
-    Whether account routing is on, the accounts DECIDE was asked about, and what waits for which fleet. No bodies.
+    Whether account routing is on and what it really routes, the accounts DECIDE was asked about, and what waits for
+    which fleet. No bodies.
 fleet inbox routing keep-here FLEET
     Stop waiting for that fleet and give what waits to this fleet's INBOX. For the human's shell and DECIDE."""
 
@@ -902,12 +1238,21 @@ def main(argv):
             return 0
         print("account routing: %s" % ("on" if doc["enabled"] else "off (account-routing.json can't be read)"
                                        if doc["damaged"] else "off"))
+        for what, yes in doc["routed"].items():
+            print("%s: %s" % (what, "routed" if yes else "not routed, they stay here" + (" (%s)" % NEEDS[what]
+                                                                                        if doc["enabled"] else "")))
         for row in doc["accounts"]:
             print("%s %s source=%s lookup=%s%s question=%s%s%s %s" % (
                 row["ref"], row["account"] or "(no usable account)", row["source"], row["lookup"],
                 " owner=%s" % row["owner"] if row["owner"] else "", row["question"],
                 " call=%s" % row["call"] if row["call"] else "", " answer=%s" % row["answer"] if row["answer"] else "",
                 "settled" if row["settled"] else "UNSETTLED, its items stay here"))
+        if doc["unsettledCalls"]:
+            print("problem: %d live call(s) not settled yet; each is heard here after %d seconds" % (
+                doc["unsettledCalls"], _nudge().route_wait()))
+        if doc["heardUnsettled"]:
+            print("%d call(s) in the last 14 days were not settled in time, so they were heard here and stayed"
+                  % doc["heardUnsettled"])
         for text in doc["problems"]:
             print("problem: " + text)
         if doc["unreadable"]:
