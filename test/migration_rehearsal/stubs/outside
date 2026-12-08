@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Stands in for every program that could reach a person, a code host or the network. It logs the call and fails.
+log=$(dirname "$(cd "$(dirname "$0")" && pwd -P)")/log
+mkdir -p "$log"
+jq -cn --arg cmd "$(basename "$0")" --args '{cmd:$cmd,argv:$ARGS.positional}' -- "$@" >> "$log/outside.jsonl"
+echo "$(basename "$0"): no network in the rehearsal" >&2
+exit 1

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# One stub for every coding CLI; the name it is called by picks the CLI. It logs each call and each submitted line to
+# the log dir next to its own bin dir (never through an env var a lane could drop), keeps a session file where the real
+# CLI keeps one, and then behaves as an idle prompt until its pane closes.
+me=$(basename "$0")
+bin=$(cd "$(dirname "$0")" && pwd -P)
+log=$(dirname "$bin")/log
+mkdir -p "$log"
+jq -cn --arg cli "$me" --arg name "${FLEET_NAME:-}" --arg pid "$$" --args '{cli:$cli,name:$name,pid:($pid|tonumber),argv:$ARGS.positional}' -- "$@" >> "$log/cli.jsonl"
+case "$me ${1:-}" in
+  "claude plugin"|"claude mcp") exec "$bin/claude-plugin" "$@" ;;
+  *" --version"|*" -V"|*" version") echo "$me 99.0.0 (stub)"; exit 0 ;;
+  "codex queue"|"codex mcp"|"codex features"|"codex login"|"opencode mcp"|"kiro-cli mcp"|"kiro-cli settings"|"agy mcp"|"agy plugin") exit 0 ;;
+esac
+sid=
+prev=
+for a in "$@"; do
+  case $prev in --session-id|--resume|-r) sid=$a ;; esac
+  prev=$a
+done
+if [ "$me" = claude ] && [ -n "$sid" ]; then
+  d=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/rehearsal
+  mkdir -p "$d"
+  jq -cn --arg s "$sid" '{type:"user",sessionId:$s,message:{role:"user",content:"stub"}}' >> "$d/$sid.jsonl"
+fi
+printf '> '
+while IFS= read -r line; do
+  jq -cn --arg cli "$me" --arg name "${FLEET_NAME:-}" --arg line "$line" '{cli:$cli,name:$name,line:$line}' >> "$log/typed.jsonl"
+  printf '> '
+done

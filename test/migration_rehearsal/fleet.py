@@ -1,0 +1,255 @@
+"""A scratch fleet built from a real old release, with its own origin, HOME, XDG dirs, state, config and tmux server.
+
+Nothing here reads the calling lane's environment: every process starts from Fleet.env, and Fleet.run refuses to start
+when a path in it leaves the scratch dir. The release server is a bare repo in the scratch dir.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from unittest import mock
+import uuid
+
+from own_tmux import kill_own_tmux
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+OLD_TAGS = ("v0.70.1", "v0.71.0", "v0.73.0", "v0.73.1")
+BRIDGE_TAG, BRIDGE_COMMIT = "v0.74.0", "ae4dd94edf4931ee4379717cc2329f2fbfc04c9d"
+CANDIDATE_TAG = "v1.0.0"
+CLIS = ("claude", "codex", "opencode", "kiro-cli", "agy")
+OUTSIDE = ("gh", "glab", "curl", "wget", "osascript", "open", "xdg-open", "npm", "npx", "bun", "bunx", "ssh", "whosaid",
+           "launchctl", "systemctl")
+TOOLS = ("git", "jq", "tmux", "perl", "zsh", "bash")
+IDENT = {"GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+         "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+
+
+def real_tool(name):
+    """The tool itself, not the fleet's guard for it: a lane of the scratch fleet gets that fleet's own guard."""
+    for d in os.environ["PATH"].split(os.pathsep):
+        p = Path(d) / name
+        if os.access(p, os.X_OK) and p.is_file() and "pr-shim" not in str(p.resolve()):
+            return str(p)
+    raise AssertionError("MISSING tool: " + name)
+
+
+def snapshot(root, skip=()):
+    """path -> what is there (type, mode, content hash or link target), for a byte for byte comparison."""
+    out = {}
+    root = Path(root)
+    for base, dirs, files in os.walk(root):
+        for n in sorted(dirs + files):
+            p = Path(base) / n
+            rel = str(p.relative_to(root))
+            if any(rel == s or rel.startswith(s + "/") for s in skip):
+                continue
+            st = p.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("link", os.readlink(p))
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ("dir", stat.S_IMODE(st.st_mode))
+            elif stat.S_ISREG(st.st_mode):
+                out[rel] = ("file", stat.S_IMODE(st.st_mode), hashlib.sha256(p.read_bytes()).hexdigest())
+            else:
+                out[rel] = ("other", stat.S_IFMT(st.st_mode))
+    return out
+
+
+def diff(before, after):
+    """One line per path that differs, so a failure names the files."""
+    return ["%s %s" % ("added" if k not in before else "removed" if k not in after else "changed", k)
+            for k in sorted(set(before) | set(after)) if before.get(k) != after.get(k)]
+
+
+class Fleet:
+    def __init__(self, label, tag, python=None):
+        self.label, self.tag = label, tag
+        # short: a tmux socket path has about 100 characters
+        self.tmp = Path(tempfile.mkdtemp(prefix="fr%s-" % label.lower(), dir="/tmp")).resolve()
+        self.home, self.state, self.config = self.tmp / "home", self.tmp / "state", self.tmp / "config"
+        self.bin, self.log, self.kit = self.tmp / "bin", self.tmp / "log", self.tmp / "kit"
+        self.work, self.origin = self.tmp / "work", self.tmp / "origin.git"
+        for d in (self.home, self.state, self.config, self.bin, self.log, self.work, self.tmp / "t", self.tmp / "x"):
+            d.mkdir()
+        self.socket = "fr-" + uuid.uuid4().hex[:10]
+        self.python = python or sys.executable
+        self._tools()
+        x = self.tmp / "x"
+        self.env = {
+            "HOME": str(self.home), "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin, "SHELL": "/bin/bash",
+            "TERM": "xterm-256color", "LANG": "en_US.UTF-8", "USER": "fixture", "LOGNAME": "fixture",
+            "TMPDIR": str(self.tmp / "t"), "TMUX_TMPDIR": str(self.tmp / "t"),
+            "XDG_CONFIG_HOME": str(x / "config"), "XDG_STATE_HOME": str(x / "state"),
+            "XDG_DATA_HOME": str(x / "data"), "XDG_CACHE_HOME": str(x / "cache"),
+            "FLEET_STATE": str(self.state), "FLEET_CONFIG_DIR": str(self.config), "FLEET_PREFIX": str(self.tmp / "prefix"),
+            "FLEET_DIR": str(self.work), "FLEET_TMUX_SOCKET": self.socket, "FLEET_TMUX_SESSION": "fleet",
+            "FLEET_HUMAN": "Sam", "FLEET_RULES_SCOPE": "lanes", "FLEET_CDP_URL": "http://127.0.0.1:1",
+            "CDP_ARTIFACT_DIR": str(self.tmp / "cdp"), "FLEET_CDP_INSTALL": "0", "FLEET_SIDE_WATCH_SPAWN": "0",
+            "FLEET_STOP_WAIT": "0", "FLEET_BG_SESSION": "fleet-bg", "FLEET_UPDATE_TIMEOUT": "60",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PYTHONDONTWRITEBYTECODE": "1", **IDENT}
+
+    # ---- setup
+
+    def _tools(self):
+        def script(name, target):
+            p = self.bin / name
+            p.write_text("#!/bin/sh\nexec %s \"$@\"\n" % shlex.quote(target))
+            p.chmod(0o755)
+        for t in TOOLS:
+            script(t, real_tool(t))
+        script("python3", self.python)
+        for c in CLIS:
+            shutil.copy(HERE / "stubs/cli", self.bin / c)
+        shutil.copy(ROOT / "test/stubs/claude-plugin", self.bin / "claude-plugin")
+        for c in OUTSIDE:
+            shutil.copy(HERE / "stubs/outside", self.bin / c)
+
+    def inside(self):
+        for k in ("HOME", "TMPDIR", "TMUX_TMPDIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
+                  "XDG_CACHE_HOME", "FLEET_STATE", "FLEET_CONFIG_DIR", "FLEET_PREFIX", "FLEET_DIR"):
+            p = Path(self.env[k]).resolve()
+            if self.tmp not in p.parents:
+                raise AssertionError("REFUSED: %s=%s is outside the scratch dir" % (k, p))
+        if not self.socket.startswith("fr-") or self.env["FLEET_TMUX_SOCKET"] != self.socket:
+            raise AssertionError("REFUSED: not this fixture's tmux socket")
+
+    def run(self, *argv, code=0, timeout=180, env=None, cwd=None):
+        self.inside()
+        r = subprocess.run(list(map(str, argv)), env={**self.env, **(env or {})}, cwd=cwd or self.work, text=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+        if code is not None and r.returncode != code:
+            raise AssertionError("exit %d, expected %d: %s\n%s%s" % (
+                r.returncode, code, " ".join(map(str, argv)), r.stdout[-4000:], r.stderr[-4000:]))
+        return r
+
+    def start(self, *args):
+        """A fleet command in its own session, for a test that kills it."""
+        self.inside()
+        out = open(self.log / "started.txt", "a")
+        return subprocess.Popen([str(self.kit / "bin/fleet"), *args], env=self.env, cwd=self.work, text=True,
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+
+    def kill_updates(self, p):
+        """kill -9 the update and the migration worker it detached, nothing else of the fleet."""
+        self._reap(only=("fleet-update", "fleet_update_migration"))
+        try:
+            os.killpg(p.pid, 9)
+        except ProcessLookupError:
+            pass
+        p.wait()
+
+    def git(self, where, *args, **kw):
+        return self.run("git", "-C", where, *args, **kw).stdout.strip()
+
+    def fleet(self, *args, **kw):
+        return self.run(self.kit / "bin/fleet", *args, **kw)
+
+    def tmux(self, *args, **kw):
+        return self.run("tmux", "-L", self.socket, *args, **kw)
+
+    # ---- releases
+
+    def build_origin(self):
+        self.run("git", "clone", "-q", "--bare", "--shared", "--no-tags", ROOT, self.origin)
+        for ref in self.git(self.origin, "for-each-ref", "--format=%(refname)").splitlines():
+            self.git(self.origin, "update-ref", "-d", ref)
+        self.git(self.origin, "symbolic-ref", "HEAD", "refs/heads/main")
+        for t in OLD_TAGS:
+            if int(t.split(".")[1]) < int(self.tag.split(".")[1]) or t <= self.tag:
+                self.publish(t, t)
+
+    def publish(self, tag, commit):
+        sha = self.git(ROOT, "rev-parse", "--verify", commit + "^{commit}")
+        self.git(self.origin, "update-ref", "refs/tags/" + tag, sha)
+        self.git(self.origin, "update-ref", "refs/heads/main", sha)
+        return sha
+
+    def bridge(self):
+        for c in (BRIDGE_TAG, BRIDGE_COMMIT):
+            if self.run("git", "-C", ROOT, "cat-file", "-e", c + "^{commit}", code=None).returncode == 0:
+                return self.git(ROOT, "rev-parse", c + "^{commit}")
+        raise AssertionError("MISSING bridge: neither %s nor %s is in this clone" % (BRIDGE_TAG, BRIDGE_COMMIT))
+
+    def publish_bridge(self):
+        return self.publish(BRIDGE_TAG, self.bridge())
+
+    def publish_candidate(self):
+        """The tree under test with VERSION 1.0.0 on top of the bridge, made in the scratch origin only."""
+        want = os.environ.get("FLEET_REHEARSAL_CANDIDATE") or "HEAD"
+        src = self.git(ROOT, "rev-parse", "--verify", want + "^{commit}")
+        env = {"GIT_INDEX_FILE": str(self.tmp / "candidate.index")}
+        self.git(self.origin, "read-tree", src, env=env)
+        version = self.tmp / "VERSION"
+        version.write_text("1.0.0\n")
+        blob = self.git(self.origin, "hash-object", "-w", version)
+        self.git(self.origin, "update-index", "--cacheinfo", "100644,%s,VERSION" % blob, env=env)
+        tree = self.git(self.origin, "write-tree", env=env)
+        sha = self.git(self.origin, "commit-tree", tree, "-p", self.bridge(), "-m", "candidate")
+        self.git(self.origin, "update-ref", "refs/tags/" + CANDIDATE_TAG, sha)
+        self.git(self.origin, "update-ref", "refs/heads/main", sha)
+        self.candidate_source = src
+        return sha
+
+    def checkout(self, submodule=False):
+        if not submodule:
+            self.run("git", "clone", "-q", "file://%s" % self.origin, self.kit)
+            self.git(self.kit, "reset", "-q", "--hard", self.tag)
+            return
+        # inside somebody's dotfiles repo, on a detached HEAD, as `git submodule update` leaves it
+        top = self.tmp / "dotfiles"
+        self.run("git", "init", "-q", top)
+        self.git(top, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "file://%s" % self.origin, "kit")
+        self.kit = top / "kit"
+        self.git(self.kit, "-c", "advice.detachedHead=false", "checkout", "-q", "--detach", self.tag)
+        self.git(top, "add", "kit", ".gitmodules")
+        self.git(top, "commit", "-q", "-m", "kit at %s" % self.tag)
+
+    # ---- what is there now
+
+    def roster(self):
+        try:
+            return json.loads((self.state / "roster.json").read_text())
+        except FileNotFoundError:
+            return {}
+
+    def panes(self):
+        """pane id -> (pid, dead, window name) of the scratch server; empty when it isn't running."""
+        r = self.tmux("list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{window_name}", code=None)
+        return {p[0]: tuple(p[1:]) for p in (ln.split("\t") for ln in r.stdout.splitlines())}
+
+    def live(self):
+        panes = self.panes()
+        return {n for n, e in self.roster().items() if panes.get(e.get("pane"), ("", "1"))[1] == "0"}
+
+    def logged(self, name):
+        p = self.log / (name + ".jsonl")
+        return [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
+
+    # ---- end
+
+    def close(self):
+        try:
+            with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.env["TMUX_TMPDIR"]}):
+                kill_own_tmux(self.socket)
+        finally:
+            self._reap()
+            if not os.environ.get("FLEET_REHEARSAL_KEEP"):
+                shutil.rmtree(str(self.tmp), ignore_errors=True)
+
+    def _reap(self, only=("",)):
+        """End processes that still name this scratch dir (its random name makes that exact)."""
+        ps = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+        for ln in ps.splitlines():
+            pid, _, cmd = ln.strip().partition(" ")
+            if str(self.tmp) in cmd and any(o in cmd for o in only) and int(pid) != os.getpid():
+                try:
+                    os.kill(int(pid), 9)
+                except (ProcessLookupError, PermissionError):
+                    pass
