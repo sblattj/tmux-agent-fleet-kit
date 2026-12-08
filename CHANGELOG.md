@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.74.0 (2026-12-08)
+
 ### Added
 
 - `fleet update` can run a migration that comes with the release it installs. It previews the migration before the kit moves, applies it from the new kit, and a failed one is resumed by running `fleet update` again, even when the kit is already current. A dry run says whether the real update would refuse (exit 1) or only the preview was unavailable (exit 2). This release has no migration of its own (#468).
