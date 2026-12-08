@@ -440,17 +440,30 @@ class ReservationTest(unittest.TestCase):
         self.assertNotIn("new_page", [verb for verb, _ in self.toolkit_calls()])
         self.pages.write_text(saved)
         self.command("sweep", now=NOW + 61)
-        self.assertNotIn("missingSince", self.private_records()[key])
+        self.assertNotIn("missingOnSweepAt", self.private_records()[key])
         self.fleet("browse", "release", token)
         self.assertEqual(self.targets(), {"A"})
 
-    def claim_lease(self, target):
+    def test_reopen_listings_never_count_as_disappearance_sweeps(self):
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        self.tab("A")
+        self.fleet("tick", now=NOW + 60)
+        for elapsed in (62, 64):
+            self.assertIn("waiting for a second browser listing",
+                          self.command("reopen", key, now=NOW + elapsed, ok=False))
+            self.assertEqual(self.list_tabs()[key]["target"], "A")
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
+        self.fleet("tick", now=NOW + 65)
+        self.assertEqual(self.list_tabs()[key]["state"], "parked")
+
+    def claim_lease(self, target, *, lane=OWNER):
         nonce = "a" * 24
         token = f"chrome:{target}:{nonce}"
         (self.art / f"lease-chrome-{target}.json").write_text(json.dumps(dict(
-            backend="chrome", targetId=target, label=OWNER, pid=os.getpid(), nonce=nonce,
+            backend="chrome", targetId=target, label=lane, pid=os.getpid(), nonce=nonce,
             lastUsedAt=NOW * 1000, ttlMs=60_000)))
-        self.fleet("browse", "claim", token)
+        self.fleet("browse", "claim", token, lane=lane)
         return token
 
     def alternate_endpoint(self):
@@ -491,6 +504,20 @@ class ReservationTest(unittest.TestCase):
         self.assertIn("has a fleet reservation", self.fleet("browse", "reap", **self.alternate_endpoint()))
         self.assertEqual(self.targets(), {"A"})
 
+    def test_reap_alias_keeps_pending_reopen_and_continues_other_rows(self):
+        key = self.parked_tab()
+        (self.root / "lose-reopen-reply").touch()
+        self.command("reopen", key, ok=False)
+        self.assertEqual(self.list_tabs()[key]["state"], "opening")
+        queue = self.ledger_path().with_name("reap.jsonl")
+        queued = [dict(target="REOPENED", lane=OWNER), dict(target="UNRELATED-GONE", lane=OTHER)]
+        queue.write_text("".join(json.dumps(row) + "\n" for row in queued))
+        output = self.fleet("browse", "reap", "--dry-run", **self.alternate_endpoint())
+        self.assertIn("kept REOPENED", output)
+        self.assertIn("gone UNRELATED-GONE", output)
+        self.assertEqual(self.targets(), {"REOPENED"})
+        self.assertEqual(self.list_tabs()[key]["state"], "opening")
+
     def test_fleet_release_stamp_keeps_owned_tab_reusable(self):
         self.add_tab("A", "form has unsaved input")
         key = self.command("reserve", "A")
@@ -512,11 +539,11 @@ class ReservationTest(unittest.TestCase):
         self.command("reserve", "A", ok=False)
         self.assertEqual(self.targets(), {"A"})
 
-    def continuation_fixture(self, lane):
+    def continuation_fixture(self, lane, *, status="parked"):
         # Fake only the seat launcher and tmux; lifecycle, roster publication and handoff run normally.
         state = self.state
         row = dict(name=lane, role="browse" if lane == "BROWSE" else "worker", cli="claude", pane=None,
-                   dir=str(self.root), status="parked", session_id="old-session", goalFile="fixture.json")
+                   dir=str(self.root), status=status, session_id="old-session", goalFile="fixture.json")
         self.rows[lane] = row
         self.write_roster()
         (self.root / "panes").write_text(f"%2\t0\t1\t{NOW}\tbash {state}/launch/{OTHER}.sh\n")
@@ -524,7 +551,7 @@ class ReservationTest(unittest.TestCase):
         (state / "handoff" / f"{lane}.md").write_text("Fixture handoff\n")
         stub = self.root / "bin" / "fleet"
         stub.write_text("#!" + sys.executable + "\n" + r"""
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 state = Path(os.environ["FLEET_STATE"])
@@ -536,6 +563,14 @@ if args[0] == "move-stop":
     sys.exit(0)
 if os.environ.get("TAB_TEST_LAUNCH_FAIL"):
     sys.exit(11)
+fixture = Path(os.environ["TAB_TEST_FIXTURE"])
+if os.environ.get("TAB_TEST_WAIT_LAUNCH"):
+    (fixture / "launch-ready").touch()
+    deadline = time.monotonic() + 10
+    while not (fixture / "launch-go").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if not (fixture / "launch-go").exists():
+        sys.exit(10)
 lane = args[args.index("--only") + 1] if args[0] == "desks" else args[-3]
 stage = Path(os.environ.get("FLEET_MOVE_STAGE", state / "roster.json"))
 rows = json.loads(stage.read_text())
@@ -543,6 +578,8 @@ rows[lane].update(session_id="fresh-session", status="live", pane="%88")
 stage.write_text(json.dumps(rows))
 with (Path(os.environ["TAB_TEST_FIXTURE"]) / "panes").open("a") as handle:
     print(f"%88\t0\t1\t7\tbash {state}/launch/{lane}.sh", file=handle)
+if os.environ.get("TAB_TEST_FAIL_AFTER_PUBLISH"):
+    sys.exit(11)
 """)
         stub.chmod(0o700)
         for tool, response in (("fleet-goal", "fixture goal"), ("fleet-lifecycle", "active")):
@@ -550,6 +587,47 @@ with (Path(os.environ["TAB_TEST_FIXTURE"]) / "panes").open("a") as handle:
             script.write_text("#!/bin/sh\nprintf '%s\\n' " + shlex.quote(response) + "\n")
             script.chmod(0o700)
         return stub
+
+    def test_failed_fresh_launch_that_publishes_roster_keeps_reservation_on_tick(self):
+        stub = self.continuation_fixture(OWNER, status="live")
+        self.add_tab("A", "form has unsaved input")
+        key = self.command("reserve", "A")
+        result = subprocess.run(self.continuation_cmd("fresh"),
+                                env=dict(self.env, FLEET_BIN=str(stub), TAB_TEST_FAIL_AFTER_PUBLISH="1",
+                                         FLEET_REOPEN_NO_SPEND_GUARD="1"),
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 11, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.roster.read_text())[OWNER]["session_id"], "fresh-session")
+        self.assertEqual(self.private_records()[key]["session"], "old-session")
+        self.fleet("tick", now=NOW + 60)
+        row = self.private_records().get(key, {})
+        self.assertEqual((row.get("target"), row.get("url"), row.get("session")), ("A", ADDRESS, "old-session"))
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
+
+    def test_fresh_launch_leaves_browser_operations_available(self):
+        stub = self.continuation_fixture(OWNER, status="live")
+        self.add_tab("A", "form has unsaved input")
+        key = self.command("reserve", "A")
+        self.add_tab("U", label=OTHER)
+        token = self.claim_lease("U", lane=OTHER)
+        ready, go = self.root / "launch-ready", self.root / "launch-go"
+        env = dict(self.env, FLEET_BIN=str(stub), TAB_TEST_WAIT_LAUNCH="1", FLEET_REOPEN_NO_SPEND_GUARD="1")
+        with subprocess.Popen(self.continuation_cmd("fresh"), env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launch:
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists() and launch.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists(), "stub launcher did not reach its hold")
+                self.fleet("browse", "release", token, lane=OTHER)
+                self.assertEqual(self.targets(), {"A"})
+                self.fleet("tick", now=NOW + 60)
+                self.assertEqual(self.private_records()[key]["reason"], "form has unsaved input")
+            finally:
+                go.touch()
+                stdout, stderr = launch.communicate(timeout=10)
+            self.assertEqual(launch.returncode, 0, stdout + stderr)
+        self.assertEqual(self.private_records()[key]["session"], "fresh-session")
 
     def continuation_cmd(self, path):
         if path != "move":
@@ -592,6 +670,9 @@ with (Path(os.environ["TAB_TEST_FIXTURE"]) / "panes").open("a") as handle:
             if condition in ("damaged", "busy"):
                 self.assertIn("WARN browser tab reservations", result.stderr)
                 self.assertEqual(ledger.read_text(), "{" if condition == "damaged" else json.dumps(records))
+                if condition == "busy":
+                    self.fleet("tick")
+                    self.assertEqual(self.private_records(), records)
             else:
                 self.assertNotIn("browser tab reservations", diagnostics)
                 if condition == "absent":

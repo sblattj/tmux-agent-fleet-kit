@@ -127,12 +127,15 @@ enabled.
 
 A parked lane keeps its reservations. A fresh reopen or CLI move transfers the previous session's
 reservations to the verified new session. A new lane using the same name starts without those reservations.
-If the reservation handoff is busy or unreadable, the lane can still start and Fleet reports a warning.
-A confirmed stop yields the live target and keeps the saved address for reopen. A confirmed lane exit retires
-the reservation. Reap keeps the retired target's protection even when a listing omits it.
+Fleet writes the handoff after a successful launch. A busy or unreadable handoff warns and leaves the
+existing reservation in place. A session mismatch alone leaves the target protected under its previous
+session. A confirmed stop yields the live target and keeps the saved address for reopen. A confirmed lane
+exit retires the reservation. Reap keeps the retired target's protection even when a listing omits it.
+Reap also protects targets matching a pending reopen's marker when the browser address uses another spelling.
 
 Fleet keeps a target reserved after the first healthy listing that omits it. It makes the saved address
-available for reopen after a second healthy listing from the same browser instance, at least a second later,
-or after a verified browser restart. The private reservation ledger under `$FLEET_STATE/browse/` is mode
-`0600` and stores the full address, including query parameters and fragments. Fleet sends addresses to the
-pinned toolkit over stdio. The tab listing omits the address.
+available for reopen after a second tab sweep with a healthy listing from the same browser instance,
+or after a verified browser restart. Listings taken by the reopen command do not count as tab sweeps.
+The private reservation ledger under `$FLEET_STATE/browse/` is mode `0600` and stores the full address,
+including query parameters and fragments. Fleet sends addresses to the pinned toolkit over stdio.
+The tab listing omits the address.

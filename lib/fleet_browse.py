@@ -771,9 +771,14 @@ def reap_tabs(dry):
         if (lab in r or (o["backend"] == "chrome" and o["targetId"] in live)) and opener_gone(o, r):
             queued.append({"lane": lab, "target": o["targetId"], "why": "opener gone"})
     try:
-        reserved = {reservation_target(row, live) for row in tab_records().values()}
+        reservations = tab_records()
     except (OSError, ValueError, KeyError, RuntimeError) as e:
         die("could not verify tab reservations: %s" % e)
+    reserved = {row["target"] for row in reservations.values() if row["target"]}
+    pending_markers = {row["marker"] for row in reservations.values()
+                       if row["state"] == "opening" and row.get("createSent", True)}
+    # Protect every exact match, even on an endpoint alias or if multiple targets match.
+    reserved.update(target for target, tab in live.items() if tab.get("url") in pending_markers)
     protected = {q["target"] for q in queued if q.get("target") and q.get("releasedReservation")}
     seen, keep, ready, closed, kept, never = set(), [], [], 0, 0, 0
     for q in queued:
@@ -1252,49 +1257,37 @@ def owns_lane(row, entry):
     return bool(session and entry and entry.get("session_id") == session)
 
 
-@contextlib.contextmanager
 def continue_reservations(lane, previous_session):
-    """Transfer only the explicitly continued session. Handoff failure must leave launch available."""
+    """After a successful launch, transfer only the explicitly continued session."""
     if not previous_session or not os.path.exists(RESERVATIONS):
-        yield
         return
-    with contextlib.ExitStack() as lock:
-        try:
-            lock.enter_context(tab_lock("operations"))
+    try:
+        with tab_lock("operations"):
             rows = tab_records()
-        except (OSError, ValueError):
-            lock.close()
-            print("WARN browser tab reservations could not be read or are busy; continuing lane", file=sys.stderr)
-            yield
-            return
-        selected = [row for row in rows.values()
-                    if row["lane"] == lane and row["session"] == previous_session]
-        if not selected:
-            lock.close()
-        yield
-        if not selected:
-            return
-        entry = roster().get(lane)
-        session = entry.get("session_id") if isinstance(entry, dict) and entry.get("status") == "live" else None
-        if not isinstance(session, str) or not session:
-            print("WARN browser tab reservations need a verified destination session", file=sys.stderr)
-            return
-        if session != previous_session:
-            for row in selected:
-                row["session"] = session
-            try:
+            selected = [row for row in rows.values()
+                        if row["lane"] == lane and row["session"] == previous_session]
+            if not selected:
+                return
+            entry = roster().get(lane)
+            session = entry.get("session_id") if isinstance(entry, dict) and entry.get("status") == "live" else None
+            if not isinstance(session, str) or not session:
+                print("WARN browser tab reservations need a verified destination session", file=sys.stderr)
+                return
+            if session != previous_session:
+                for row in selected:
+                    row["session"] = session
                 save_tabs(rows)
-            except OSError:
-                print("WARN browser tab reservations could not be saved for the destination session", file=sys.stderr)
+    except (OSError, ValueError):
+        print("WARN browser tab reservations could not be handed over; continuing lane", file=sys.stderr)
 
 
 def continue_lane(a):
     lane, session, *command = a
-    with continue_reservations(lane, session):
-        # The launcher inherits the lifecycle lock descriptor from the shell.
-        result = subprocess.run(command, close_fds=False)
-        if result.returncode:
-            raise SystemExit(result.returncode)
+    # The launcher inherits the lifecycle lock descriptor from the shell.
+    result = subprocess.run(command, close_fds=False)
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    continue_reservations(lane, session)
 
 
 def prune_tabs(rows, only):
@@ -1316,14 +1309,13 @@ def prune_tabs(rows, only):
         entry = r.get(lane, {})
         if not isinstance(entry, dict):
             continue
-        session = entry.get("session_id")
-        row_session = row.get("session")
         if entry.get("status") == "parked" or os.path.exists(os.path.join(STATE, "parking", lane)):
             continue
         pane_id = entry.get("pane")
         pane = (snap or {}).get(pane_id)
-        ended = (lane not in r or entry.get("status") in ("done", "archived")
-                 or (session and row_session and session != row_session))
+        # A fresh continuation can publish a new session before handoff completes.
+        # Leave the old records held unless the roster confirms the lane ended.
+        ended = lane not in r or entry.get("status") in ("done", "archived")
         stopped = False
         if owns_lane(row, entry):
             if entry.get("transport") == "acp":
@@ -1502,18 +1494,16 @@ def targets_on_instance(instance):
     return live
 
 
-def target_disappeared(row, instance, live):
-    if row["instance"] != instance:
-        row.pop("missingSince", None)
-        return True
-    if row["target"] in live:
-        row.pop("missingSince", None)
-        return False
-    now = tab_clock()
-    missing = row.get("missingSince")
-    if isinstance(missing, (int, float)) and missing + 1 <= now:
-        return True
-    row["missingSince"] = now
+def target_disappeared(row, instance, live, *, sweeping=False):
+    if row["instance"] != instance or row["target"] in live:
+        row.pop("missingOnSweepAt", None)
+        return row["instance"] != instance
+    if sweeping:
+        now = tab_clock()
+        previous = row.get("missingOnSweepAt")
+        if isinstance(previous, (int, float)) and previous < now:
+            return True
+        row["missingOnSweepAt"] = now
     return False
 
 
@@ -1531,10 +1521,10 @@ def park_idle_tabs(rows, active):
         row["checkedAt"] = time.time()
         target = row["target"]
         reason = None
-        disappeared = target_disappeared(row, instance, live)
+        disappeared = target_disappeared(row, instance, live, sweeping=True)
         if not disappeared:
             if target not in live:
-                reason = "waiting for a second browser listing"
+                reason = "waiting for a second browser listing on a tab sweep"
             elif row["state"] == "loading":
                 continue  # Only reopen can reconcile a pending navigation.
             else:
@@ -1549,7 +1539,7 @@ def park_idle_tabs(rows, active):
             if disappeared and (row["instance"] == instance or target in live):
                 append_reap([released_target(row)])
             row.update(state="parked", target=None)
-            for field in ("reason", "missingSince", "releasedByFleet", "navigateSent", "createSent", "marker"):
+            for field in ("reason", "missingSince", "missingOnSweepAt", "releasedByFleet", "navigateSent", "createSent", "marker"):
                 row.pop(field, None)
             save_tabs(rows)
             lines.append("browse: parked tab reservation %s for %s" % (key, row["lane"]))
@@ -1613,7 +1603,7 @@ def reopen_tab(rows, row):
     live = targets_on_instance(instance)
     if row["target"] and not target_disappeared(row, instance, live):
         if row["target"] not in live:
-            row["reason"] = "waiting for a second browser listing"
+            row["reason"] = "waiting for a second browser listing on a tab sweep"
             save_tabs(rows)
             raise RuntimeError(row["reason"])
         if row["state"] == "open":
@@ -1629,7 +1619,7 @@ def reopen_tab(rows, row):
             append_reap([released_target(row)])
         row.update(state="opening", instance=instance, target=None,
                    marker="about:blank#fleet-" + uuid.uuid4().hex, createSent=False)
-        for field in ("used", "missingSince", "releasedByFleet", "navigateSent"):
+        for field in ("used", "missingSince", "missingOnSweepAt", "releasedByFleet", "navigateSent"):
             row.pop(field, None)
         save_tabs(rows)
     if row["state"] == "opening":
