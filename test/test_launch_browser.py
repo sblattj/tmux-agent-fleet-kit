@@ -196,6 +196,7 @@ exec {shlex.quote(sys.executable)} "$@"
         flags = ("--cli", "codex", "--needs", "browser")
         self.assert_uses(self.launch(*flags), "codex")
         self.assert_uses(self.launch(*flags, "--transport", "acp"), "codex")
+        self.assert_uses(self.launch("--cli", "codex", "--transport", "acp"), "codex")
         self.write("codex/fleet-worker.config.toml", '[mcp_servers.cdp-toolkit]\nenabled=false\n')
         self.assert_refused(self.launch(*flags), "codex")
 

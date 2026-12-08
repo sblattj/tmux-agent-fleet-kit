@@ -85,12 +85,25 @@ inst "$h" codex.sh >/dev/null 2>&1; eq "lanes: codex.sh exits 0" "$?" 0
 eq "lanes: codex home AGENTS.md has no fleet block" "$(cat "$h/.codex/AGENTS.md")" "my codex notes"
 for r in worker route decide; do
   check "lanes: codex fleet-$r profile parses and its developer_instructions carry the role text and the rules" python3 -c '
-import sys, tomllib
-d = tomllib.load(open(sys.argv[1], "rb")); o = tomllib.load(open(sys.argv[2], "rb"))
-v = d["developer_instructions"]
-assert v.startswith(o["developer_instructions"].rstrip("\n")) and sys.argv[3] in v
-assert {k: x for k, x in d.items() if k != "developer_instructions"} == {k: x for k, x in o.items() if k != "developer_instructions"}
-' "$h/.codex/fleet-$r.config.toml" "$ROOT/roles/$r.codex.toml" "$CANARY"
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from fleet_role_text import _toml_dev_instructions
+
+def read_profile(path):
+    text = Path(path).read_text(encoding="utf-8")
+    quotes = "\"\"\""
+    prefix, opening, rest = text.partition("developer_instructions = " + quotes)
+    _, closing, suffix = rest.rpartition(quotes)
+    assert opening and closing, path
+    return _toml_dev_instructions(text, path), (prefix, suffix)
+
+installed, installed_other = read_profile(sys.argv[2])
+original, original_other = read_profile(sys.argv[3])
+assert installed.startswith(original.rstrip("\n")) and sys.argv[4] in installed
+assert installed_other == original_other
+' "$ROOT/lib" "$h/.codex/fleet-$r.config.toml" "$ROOT/roles/$r.codex.toml" "$CANARY"
 done
 cks=$(cat "$h"/.codex/fleet-*.config.toml | cksum)
 inst "$h" codex.sh >/dev/null 2>&1

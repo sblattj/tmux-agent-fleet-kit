@@ -886,6 +886,15 @@ cmd_launch() {
     why=$(python3 "$ROOT/lib/fleet_probe.py" launch-check "$name" 2>&1) || die "role probe needs a registered probe: ${why#FAIL }"
   fi
 
+  local profile_python=python3
+  if [ "$cli" = codex ] && { [ "$browser_needed" = 1 ] || [ "$transport" = acp ]; }; then
+    if ! profile_python=$(codex_toml_python); then
+      [ "$browser_needed" != 1 ] \
+        || die "--needs browser for codex: Python 3.11+ is required to read cdp-toolkit TOML configuration"
+      die "--transport acp --cli codex: Python 3.11+ is required to read the Codex role profile"
+    fi
+  fi
+
   [ "$dry" = 1 ] || lock_lane_command "$name" "$SELF" launch "${original_argv[@]}"
   # issue #473: fleet desks up looks for node once for all its desks. Read after the line above (it runs this script
   # again) and dropped before any tmux server starts, so no lane inherits it.
@@ -1445,11 +1454,7 @@ agy_type &"
   # The wrapper exports the lane's goal path for both tmux and ACP.
   [ -z "$gpath" ] || extra="$extra FLEET_GOAL_FILE=$(printf '%q' "$gpath")"
 
-  local acpcfg= ccfg= profile_python=python3
-  if [ "$browser_needed:$cli" = 1:codex ]; then
-    profile_python=$(codex_toml_python) \
-      || die "--needs browser for codex: Python 3.11+ is required to read cdp-toolkit TOML configuration"
-  fi
+  local acpcfg= ccfg=
   [ "$transport" != acp ] || acp_config
   [ "$browser_needed" = 0 ] || browser_preflight
 
