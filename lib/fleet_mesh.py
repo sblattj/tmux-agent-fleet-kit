@@ -3078,6 +3078,9 @@ def _valid_recovery(row):
                for item in row.get("pendingNotices") or [])
 
 
+_warned_decision_ttls = set()
+
+
 def damaged_decision_ids(damaged):
     return {match.decode("ascii") for _, raw, _ in damaged for match in _RAW_DECISION_ID.findall(raw)}
 
@@ -3507,10 +3510,15 @@ def decision_recheck(row, read=None):
 
 def _joinable(rows, rec):
     key = decision_equivalence(rec)
-    words = [rec["question"]] + [option["text"] for option in option_list(rec)]
-    words += [str(claim.get("text") or "") for claim in _stale().claims_of(rec)]
-    lane_relative = any(re.search(r"\b(?:I|me|my|mine|myself|you|your|yours|yourself|"
-                                  r"this (?:branch|lane|session|worktree))\b", text, re.I) for text in words)
+    words = [rec["question"]]
+    for option in option_list(rec):
+        words.extend((option["text"], option.get("downside") or ""))
+    words.extend(claim.get("text") or "" for claim in _stale().claims_of(rec))
+    # Exact wording can still describe different work when it points to the asker's context.
+    lane_relative = any(re.search(
+        r"\b(?:I|me|my|mine|myself|we|us|our|ours|ourselves|you|your|yours|yourself|here|"
+        r"(?:this|current)\s+(?:branch|checkout|lane|session|worktree))\b",
+        str(text), re.I) for text in words)
     return [r for r in rows if r.get("status") == "open" and r.get("laneCall")
             and (not lane_relative or decision_askers(r) == [rec["from"]])
             and _decision_identified(r) and decision_equivalence(r) == key
@@ -4675,7 +4683,8 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
                     write_inbox()
                     entry["inbox"] = True
                     if "nativeAfter" in steps:
-                        entry.update(nativeAfter=steps["nativeAfter"], result="queued (native wake pending): %s" % lane)
+                        entry.update(nativeAfter=steps["nativeAfter"],
+                                     result="delivered (inbox written; native wake pending): %s" % lane)
                 return True
             return _with_decisions(commit)
 

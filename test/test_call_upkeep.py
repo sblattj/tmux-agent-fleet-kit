@@ -512,6 +512,16 @@ class CallUpkeep(TtlBase):
         self.assertEqual(self.rows()[old]["ttl"], "400d")
         self.assertEqual(self.rows()[malformed]["ttl"], "soon")
 
+    def test_stored_ttl_warns_once_across_repeated_reads(self):
+        cid = self.ask("Which icon fits?", "lane-a", "round,line")
+        self.set_row(cid, ttl="soon")
+        result = self.run_ok(
+            ["python3", "-c", "import fleet_mesh as m, sys; "
+             "assert all(m.get_decision(sys.argv[1])['ttl'] == 'soon' for _ in range(3))", cid],
+            env={"PYTHONPATH": os.path.join(TD.ROOT, "lib")},
+        )
+        self.assertEqual(result.stderr.count("malformed stored TTL"), 1, result.stderr)
+
     def test_join_requires_qualified_refs_and_lane_independent_wording(self):
         for ref in ("step-2", "pr-12", "abcdef123456", "acme/widget#12"):
             with self.subTest(ref=ref):
@@ -524,6 +534,21 @@ class CallUpkeep(TtlBase):
                 self.assertEqual(ids[0] == ids[1], ref == "acme/widget#12")
         question = "Should I push my fix to this branch?"
         self.assertNotEqual(self.pin_ask("lane-a", question), self.pin_ask("lane-b", question))
+
+    def test_join_keeps_lane_relative_questions_options_and_downsides_separate(self):
+        cases = [
+            ("Should we push the fix?", ["push", "hold"]),
+            ("Should the PR take our fix?", ["push", "hold"]),
+            ("Push the fix from the current branch?", ["push", "hold"]),
+            ("Push the fix from this checkout?", ["push", "hold"]),
+            ("Continue here?", ["push", "hold"]),
+            ("How should the fix be pushed?", ["push from the current branch", "hold"]),
+            ("Which icon fits?", [{"text": "round", "downside": "My checkout needs a rebuild"}, "line"]),
+        ]
+        for question, options in cases:
+            with self.subTest(question=question, options=options):
+                self.assertNotEqual(self.pin_ask("lane-a", question, options),
+                                    self.pin_ask("lane-b", question, options))
 
     def test_claude_answer_uses_native_route_with_one_receipt(self):
         cid = self.ask("Which icon fits?", "lane-a", "round,line")
@@ -540,6 +565,12 @@ class CallUpkeep(TtlBase):
         self.assertNotIn("Now call SendMessage", self.text(repeat))
         with patch.object(mesh, "wake") as wake:
             mesh.retry_pending_decision_deliveries()
+            wake.assert_not_called()
+        from fleet_decisions import called_list
+        card = next(card for card in called_list() if card["id"] == cid)
+        self.assertEqual((card["badge"], card["retry"]), ("relayed", False))
+        with patch.object(mesh, "wake") as wake:
+            mesh.retry_decision_delivery(cid, retry_wakes=True)
             wake.assert_not_called()
         receipt = self.rows()[cid]["answerDelivery"]
         self.assertFalse(receipt["lanes"]["lane-a"]["wake"])
