@@ -648,9 +648,20 @@ def facts_changed(call, state_dir):
     moved = parse_iso(call.get("subjectChangedAt"))
     if moved and (not refreshed or moved > refreshed):
         return True
-    ids = {call.get("id"), *(cid for cid in call.get("factParents") or [] if isinstance(cid, str))}
-    hits = stale_by_call(ledger_paths(state_dir)["stale"], ids)
-    return bool(current_fact_changes(call, [hit for group in hits.values() for hit in group]))
+    cid = call.get("id")
+    parents = {parent for parent in call.get("factParents") or [] if isinstance(parent, str)}
+    hits = stale_by_call(ledger_paths(state_dir)["stale"], {cid, *parents})
+    current = hits.get(cid, [])
+    if parents:
+        refs = set(claim_refs(call))
+        subject = call.get("subject")
+        pin = norm_ref(subject.get("ref")) if isinstance(subject, dict) else None
+        if pin:
+            refs.add(("subject", pin))
+        # Parent calls may now track different facts from the split call.
+        current += [hit for parent in parents - {cid} for hit in hits.get(parent, [])
+                    if (hit["claim"], hit["ref"]) in refs]
+    return bool(current_fact_changes(call, current))
 
 
 def recheck_unflagged(ledger_path, calls):

@@ -435,6 +435,11 @@ class CallUpkeep(TtlBase):
         self.assertIn("desk relay recorded", delivery["lane-b"])
         self.assertEqual(self.answers_in("lane-b"), [])
         self.assertEqual(self.answers_in("lane-c"), [])
+        self.run_ok([TD.DESK, "amend", cid, "and keep the footer"])
+        self.run_ok([TD.FLEET, "watch", "run", "--once", "--force", "--json"])
+        rows = [r for r in self.log_lines() if r["id"] == cid]
+        self.assertEqual([r.get("amend", False) for r in rows], [False, True])
+        self.assertTrue(rows[-1]["verbatim"].endswith(" | amended: and keep the footer"))
 
     def test_equal_ask_recovers_a_crashed_open_notice(self):
         self.assert_crashed(self.crash(
