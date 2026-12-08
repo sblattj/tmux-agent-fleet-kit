@@ -109,11 +109,7 @@ def refusal(m=None):
     where = target(m.get("threadId"))
     if not where:
         return "%s; add the draft with the exact --thread" % REASONS["target"]
-    try:
-        look(where[2])
-    except NotSent as e:
-        return REASONS[str(e)]
-    return None
+    return REASONS.get(seen(where[2])[1])
 
 
 def reason_of(out):
@@ -252,21 +248,36 @@ def new_rows(mark, since, chat):
 def look(ids):
     """(the one chat that has one of these ids, the newest message row). Read-only and starts no process."""
     mark = newest()
-    chats = query("SELECT DISTINCT guid FROM chat WHERE guid IN (%s)" % ",".join("?" * len(ids)), ids)
-    if mark is None or chats is None or new_rows(mark, time.time(), ids[0]) is None:
+    chats = None if mark is None else query(
+        "SELECT DISTINCT guid FROM chat WHERE guid IN (%s)" % ",".join("?" * len(ids)), ids)
+    if chats is None or new_rows(mark, time.time(), ids[0]) is None:
         raise NotSent("no-database")  # there could be no proof, so nothing may be pressed
     if len(chats) != 1:
         raise NotSent("several-chats" if chats else "no-chat")
     return chats[0][0], mark
 
 
+SEEN = {}
+
+
+def seen(ids):
+    """(the one chat, None) or (None, the code why not), looked up once per command. So the chat on a card and its way come
+    from the same answer, and a locked database is waited for once. The sender itself looks again right before the press."""
+    key = tuple(ids)
+    if key not in SEEN:
+        try:
+            if (None, "no-database") in SEEN.values():
+                raise NotSent("no-database")
+            SEEN[key] = look(ids)[0], None
+        except NotSent as e:
+            SEEN[key] = None, str(e)
+    return SEEN[key]
+
+
 def chat_of(thread):
     """The chat a send to this thread id goes to now, or None."""
     where = target(thread)
-    try:
-        return look(where[2])[0] if where else None
-    except NotSent:
-        return None
+    return seen(where[2])[0] if where else None
 
 
 def proof(mark, since, chat, text):

@@ -1248,7 +1248,7 @@ def send_payload(m, cfg, verb):
     binding = {
         "id": m["id"], "revision": m.get("sendRevision"), "hash": extra.get("adapterHash", digest),
         **content(app, chat, thread, digest, files), **extra,
-        **(living.bound_chat(cfg, app, m) if verb in ("preview", "approve", "send") else {}),
+        **(living.bound_chat(cfg, app, m) if verb != "copy" and not spent_view else {}),
     }
     encoded = json.dumps([binding, living.for_app(cfg, app)["send"], adapter["show"]], sort_keys=True, separators=(",", ":")).encode()
     return binding, text, files, hashlib.sha256(encoded).hexdigest()

@@ -132,6 +132,22 @@ if os.environ.get("NEW_CONFIG"):  # the settings change right after the outbox r
             os.replace(os.environ["NEW_CONFIG"], os.environ["FLEET_OUTBOX_CONFIG"])
         return read(self)
     pathlib.Path.read_bytes = read_bytes
+if os.environ.get("FIXTURE"):  # note each time the kit opens the Messages database; FAIL_CHATS: so many chat lookups fail
+    import sqlite3
+    connect, left = sqlite3.connect, [int(os.environ.get("FAIL_CHATS", 0))]
+    class Database(sqlite3.Connection):
+        def execute(self, sql, *a):
+            if "FROM chat WHERE" in sql and left[0]:
+                left[0] -= 1
+                raise sqlite3.OperationalError("disk I/O error")
+            return super().execute(sql, *a)
+    def opened(path, *a, **k):
+        if "chat.db?mode=ro" not in str(path):
+            return connect(path, *a, **k)
+        with open(os.path.join(os.environ["FIXTURE"], "opens"), "a") as f:
+            f.write("open\n")
+        return connect(path, *a, factory=Database, **k)
+    sqlite3.connect = opened
 '''
 
 
@@ -378,13 +394,21 @@ class Messages(Scratch):
             self.configure(send=send, switches={"messages": switch})
             if n == 3:
                 self.config.write_text(json.dumps({"switches": {"messages": True}}))
-            self.assertEqual(self.preview("m1")["delivery"]["way"], "copy")
+            card = self.preview("m1")
+            self.assertEqual(card["delivery"]["way"], "copy")
+            self.card("m1")
+            self.fleet("show", "m1", "--body", "--version", card["version"])
+            self.fleet("status")
+            self.fleet("switches")
             self.send("m1", rc=1)
+            self.assertEqual(self.lines("opens"), [])  # off doesn't read the database either
         self.configure()
         self.approve("m1")
+        before = self.lines("opens")
+        self.assertTrue(before)  # the control
         self.configure(switches={"messages": False})
         self.assertIn("switch is off", self.send("m1", rc=4))  # turned off after the approval
-        self.assertEqual(self.lines("argv"), [])
+        self.assertEqual((self.lines("argv"), self.lines("opens")), ([], before))
         self.configure()
         self.send("m1")
         self.assertEqual(len(self.presses()), 1)
@@ -556,6 +580,50 @@ class Messages(Scratch):
                 self.assertEqual(self.preview("m1")["delivery"], {"way": "copy", "reason": sender.REASONS["no-database"]})
                 self.fleet("copy", "m1")
                 self.assertEqual((self.root / "clipboard").read_text(), "Lunch at one?")
+
+    def test_a_failed_chat_lookup_is_a_copy_and_uses_up_no_approval(self):
+        self.ready("m1", thread=HANDLE)
+        out = self.fleet("preview", "m1", "--card", desk="decide", FAIL_CHATS="1")  # the same lookup would work a moment later
+        self.assertIn("Draft 1: copy", out)
+        self.assertIn("can't read the Messages database", out)
+        self.approve("m1")
+        self.assertIn("can't read the Messages database", self.send("m1", rc=4, FAIL_CHATS="1"))
+        self.chats(GROUP)
+        self.assertIn(sender.REASONS["no-chat"], self.send("m1", rc=4))
+        self.assertEqual((self.lines("argv"), self.state_of()), ([], "verified"))
+        self.chats(PERSON)
+        self.send("m1")  # the same approval is still good
+        self.assertEqual(self.presses(), [["Lunch at one?", PERSON]])
+
+    def test_an_unreadable_database_is_tried_once_per_command(self):
+        for mid, thread in (("m1", PERSON), ("m2", GROUP), ("m3", HANDLE)):
+            self.ready(mid, thread=thread)
+        self.db.chmod(0)
+        for args in (("status",), ("preview", "m1", "--card")):
+            before = len(self.lines("opens"))
+            self.fleet(*args, desk="decide")
+            self.assertEqual(len(self.lines("opens")) - before, 1, args)
+
+    def test_a_masked_draft_can_be_read_in_full(self):
+        self.two_apps()
+        text = "Lunch at one? password=Xk29vLq8Zt71Bn"
+        for mid, app, thread in (("m1", "messages", HANDLE), ("t1", "teams", "t-1"),
+                                 ("m2", "messages", PERSON), ("t2", "teams", "t-2")):
+            with self.subTest(mid):
+                self.ready(mid, text=text, app=app, thread=thread)
+                card, _ = self.approve(mid)
+                self.assertNotIn("Xk29vLq8Zt71Bn", card["text"])
+                show = shlex.split(card["fullTextCommand"])[2:]
+                self.assertEqual(self.fleet(*show), text)
+                if mid.endswith("2"):
+                    self.fleet("copy", mid)  # ends the old card for every app; the next one has its own command
+                    self.fleet(*show, rc=1)
+                    self.assertEqual(self.fleet(*shlex.split(self.preview(mid)["fullTextCommand"])[2:]), text)
+                    continue
+                self.send(mid)  # the approval from before the show still counts
+                self.assertEqual(self.state_of(mid), "sent")
+                self.assertEqual(self.fleet(*show), text)
+        self.assertEqual((self.presses(), [x["text"] for x in self.sent()]), ([[text, PERSON]], [text]))
 
     def test_a_database_that_goes_away_during_the_lookup_is_refused_before_the_press(self):
         self.mode(**{"break-database": True})
