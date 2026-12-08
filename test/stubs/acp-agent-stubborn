@@ -2,6 +2,8 @@
 """The stub ACP agent (test/stubs/acp-agent) made hard to end (issue #494). STUBBORN picks how:
   reads  the plain stub
   stuck  stops reading stdin once the session has started (after session/set_mode), so a large prompt blocks its writer
+  pause  stops reading like stuck until $STUB_ACP_STORE/go exists, then reads on and adds the method of each request
+         it gets from then on to $STUB_ACP_STORE/got
   late   ignores TERM and a closed stdin, and 1 s after stdin closes starts a child that ignores TERM too; the child
          writes its pid to $STUB_ACP_STORE/late.pid"""
 import json
@@ -20,7 +22,7 @@ time.sleep(120)"""
 with open(STUB) as f:
     src = f.read()
 
-if MODE == "stuck":
+if MODE in ("stuck", "pause"):
     exec(compile(src.split("for line in sys.stdin:")[0], STUB, "exec"))
     while True:
         line = b""
@@ -33,7 +35,20 @@ if MODE == "stuck":
         handle(m)  # noqa: F821 - defined by the stub
         if m.get("method") == "session/set_mode":
             break
-    time.sleep(120)
+    if MODE == "stuck":
+        time.sleep(120)
+    store = os.environ["STUB_ACP_STORE"]
+    while not os.path.exists(os.path.join(store, "go")):
+        time.sleep(0.05)
+    for line in os.fdopen(0):
+        m = json.loads(line)
+        if m.get("method"):
+            with open(os.path.join(store, "got"), "a") as f:
+                f.write(m["method"] + "\n")
+        if m.get("method") == "session/cancel":
+            time.sleep(0.5)  # the stub's prompt thread must have started, or it misses the cancel
+        handle(m)  # noqa: F821
+    child.terminate()  # noqa: F821
 elif MODE == "late":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     try:

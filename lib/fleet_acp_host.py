@@ -16,7 +16,8 @@ Files, all under $FLEET_STATE/acp/:
                      fails, issue #295),
                      sessionId (set: session/load it, else session/new), loadMethod, prompt (first prompt or null)
   NAME.sock          the control socket (a symlink to a short /tmp path when the real path is too long for AF_UNIX)
-  NAME.frames.jsonl  every JSON-RPC frame both ways: {"t", "dir": ">"|"<"|"<raw", "msg"}
+  NAME.frames.jsonl  every JSON-RPC frame both ways: {"t", "dir": ">"|"<"|"<raw", "msg"}; one the agent hasn't taken yet
+                     is not in it
   NAME.perm.jsonl    every session/request_permission and the answer the host gave
   NAME.status.json   hostPid, agentPid (hostStart, agentStart: when each started, see proc_table), sessionId, state, turn, queue, lastStop, startedAt, configErrors
   NAME.host.log      the host's own lines; NAME.stderr the agent's stderr
@@ -30,7 +31,8 @@ streams every frame record (same shape as the frame log) until the client hangs 
                         running turn first and puts TEXT at the head of the queue. JSON may add "from": a label
                         (a mirror pane, issue #297) the frame log records on that session/prompt frame
                         as "from"; one prompter sends the queue, so prompts from several writers never interleave
-  cancel                session/cancel for the running turn (the queue stays)
+  cancel                session/cancel for the running turn (the queue stays). "pending": true in the answer: the
+                        agent isn't reading, so the cancel goes out when it reads again, if that turn still runs
   stop                  cancel, close the agent's stdin, wait FLEET_ACP_STOP_WAIT s (5), then TERM and KILL its
                         process group; the host removes its socket and exits
   status                the status record (observedMode: the mode the agent reported, issue #296; permCanary:
@@ -398,6 +400,10 @@ def parse_words(line):
 
 # ---------------------------------------------------------------- host side
 
+class NotReading(OSError):
+    """The agent did not take a frame in time."""
+
+
 class Host:
     def __init__(self, name):
         self.name = name
@@ -411,9 +417,9 @@ class Host:
         self.queue = []  # (text, from) pairs waiting for the turn to end; one prompter, so turns never interleave
         self.qcond = threading.Condition(self.lock)
         # issue #494: held while a frame goes to the agent's stdin, which blocks for as long as the agent doesn't read.
-        # Never take self.lock under it: status and stop need that one
+        # Never wait for it while holding self.lock (status and stop need that one); the other way round is fine
         self.wlock = threading.Lock()
-        self.turn = None  # {"id", "text", "since"} while a session/prompt is out
+        self.turn = None  # while a session/prompt is out: {"text", "since", "from", "sent": Event, "cancel": see cancel()}
         self.wf = None  # kiro goal workflow (#294): {"id", "done": Event, "status"} from invoke to run_complete
         self.sid = None
         self.state = "starting"
@@ -489,30 +495,39 @@ class Host:
                 self.log("status not written: %s" % e)
 
     # ------------------------------------------------------------ JSON-RPC to the agent
-    def send(self, m, frm=None, timeout=None):
-        """timeout: give up with an OSError after that many seconds when the agent isn't reading (short frames only: a
-        pipe that select calls writable takes PIPE_BUF bytes, 512 or more, without blocking)."""
-        self.frame(">", m, frm)
+    def send(self, m, frm=None, timeout=None, turn=None):
+        """timeout: give up with NotReading after that many seconds when the agent isn't reading (short frames only: a
+        pipe that select calls writable takes PIPE_BUF bytes, 512 or more, without blocking). turn: send it only while
+        that turn runs, else return False. The next prompt needs wlock too, so the frame can't reach a later turn."""
         until = time.time() + (timeout or 0)
         if not self.wlock.acquire(timeout=-1 if timeout is None else timeout):
-            raise OSError("the agent is not reading its stdin")
+            raise NotReading("the agent is not reading its stdin")
         try:
             if not self.agent or self.agent.stdin.closed:
                 raise OSError("agent stdin closed")
+            if turn is not None and self.turn is not turn:
+                return False
             if timeout is not None and not select.select([], [self.agent.stdin], [], max(0, until - time.time()))[1]:
-                raise OSError("the agent is not reading its stdin")
-            self.agent.stdin.write(json.dumps(m) + "\n")
+                raise NotReading("the agent is not reading its stdin")
+            self.agent.stdin.write(json.dumps(m))
             self.agent.stdin.flush()
+            # logged once the agent has taken it, and before the newline that lets it answer: the log keeps the order
+            self.frame(">", m, frm)
+            self.agent.stdin.write("\n")
+            self.agent.stdin.flush()
+            return True
         finally:
             self.wlock.release()
 
-    def call(self, method, params, timeout=120.0, frm=None):
+    def call(self, method, params, timeout=120.0, frm=None, sent=None):
         with self.lock:
             self.nid += 1
             i = self.nid
             q = queue.Queue()
             self.pending[i] = q
         self.send({"jsonrpc": "2.0", "id": i, "method": method, "params": params}, frm)
+        if sent:
+            sent.set()
         try:
             return q.get(timeout=timeout) if timeout else q.get()
         except queue.Empty:
@@ -520,8 +535,34 @@ class Host:
                 self.pending.pop(i, None)
             return {"error": {"code": -32000, "message": "timeout after %ss" % timeout}}
 
-    def cancel(self):
-        self.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.sid}}, timeout=1.0)
+    def cancel_frame(self):
+        return {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.sid}}
+
+    def cancel(self, turn):
+        """Cancel this turn and no later one, also when the agent isn't reading now: a thread keeps the cancel until it
+        is written or the turn is over. Never blocks. -> {"done": Event, "sent", "error"}; requests meanwhile share it."""
+        with self.lock:
+            c = turn.get("cancel")
+            if c is None or c["done"].is_set():
+                c = turn["cancel"] = {"done": threading.Event(), "sent": False, "error": None}
+                threading.Thread(target=self.deliver_cancel, args=(turn, c), daemon=True).start()
+        return c
+
+    def deliver_cancel(self, turn, c):
+        try:
+            while self.turn is turn and not self.stopping:
+                if not turn["sent"].wait(0.2):  # its prompt goes first: before that there is nothing to cancel
+                    continue
+                try:
+                    c["sent"] = self.send(self.cancel_frame(), timeout=0.2, turn=turn)
+                    return
+                except NotReading:
+                    continue
+        except OSError as e:
+            c["error"] = "cancel not sent: %s" % e
+            self.log(c["error"])
+        finally:
+            c["done"].set()
 
     def answer_permission(self, m):
         """Issue #292: the role policy (lib/fleet_acp_perm.py) answers and logs to NAME.perm.jsonl; a decision that
@@ -721,17 +762,12 @@ class Host:
         with self.lock:
             if self.stopping:
                 return False
-            if now_:
-                self.queue.insert(0, (text, frm))
-                if self.turn:
-                    try:
-                        self.cancel()
-                    except OSError:
-                        pass
-            else:
-                self.queue.append((text, frm))
+            turn = self.turn if now_ else None
+            self.queue.insert(0 if now_ else len(self.queue), (text, frm))
             self.qcond.notify_all()
             n = len(self.queue)
+        if turn:
+            self.cancel(turn)
         self.write_status()
         return n
 
@@ -743,10 +779,13 @@ class Host:
                 if self.stopping:
                     return
                 text, frm = self.queue.pop(0)
+                sent = threading.Event()
                 if isinstance(text, dict):  # kiro's goal workflow (#294), queued by run()
                     self.turn = {"text": ("/goal " + text["goal"].get("prompt", ""))[:200], "since": now(), "from": frm}
+                    sent.set()  # no prompt frame to wait for
                 else:
                     self.turn = {"text": text[:200], "since": now(), "from": frm}
+                self.turn["sent"] = sent
                 self.prompts += 1
             self.write_status()
             if isinstance(text, dict):
@@ -757,7 +796,7 @@ class Host:
                 self.write_status()
                 continue
             r = self.call("session/prompt", {"sessionId": self.sid, "prompt": [{"type": "text", "text": text}]},
-                          timeout=None, frm=frm)
+                          timeout=None, frm=frm, sent=sent)
             with self.lock:
                 self.turn = None
                 self.last_stop = (r.get("result") or {}).get("stopReason") or ("error: %s" % json.dumps(r.get("error")))
@@ -832,11 +871,15 @@ class Host:
                     ans = {"ok": n is not False, "queued": n, "sessionId": self.sid} if n is not False else \
                         {"ok": False, "error": "host is stopping"}
             elif verb == "cancel":
-                with self.lock:
-                    busy = bool(self.turn)
-                if busy:
-                    self.cancel()
-                ans = {"ok": True, "cancelled": busy}
+                turn, ans = self.turn, {"ok": True, "cancelled": False}
+                if turn:
+                    c = self.cancel(turn)
+                    if not c["done"].wait(1.0):
+                        ans["pending"] = True
+                    elif c["error"]:
+                        raise OSError(c["error"])
+                    else:
+                        ans["cancelled"] = c["sent"]
             elif verb == "status":
                 ans = self.status()
             elif verb == "stop":
@@ -928,7 +971,7 @@ class Host:
         self.log("stopping: %s" % why)
         if busy and self.sid:
             try:
-                self.cancel()
+                self.send(self.cancel_frame(), timeout=1.0)
             except OSError:
                 pass
         self.kill_agent()
