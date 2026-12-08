@@ -202,8 +202,14 @@ class ForwardStopped(ValueError):
     pass
 
 
+class RouteHeld(Exception):
+    """The fleet that gets a new local call is not settled yet."""
+
+
 class Intake:
-    def __init__(self, target_live, renudge=600, retention_days=14):
+    def __init__(self, target_live, renudge=600, retention_days=14, route=None):
+        # route(path, header) names the fleet that gets a new local call, None for this one, or raises RouteHeld.
+        self.route = route
         self.root = Path(mesh.state_dir()) / "live-intake"
         self.target_live = target_live
         self.renudge = renudge
@@ -365,6 +371,7 @@ class Intake:
         header = raw[0].get("meta")
         if not isinstance(header, dict):
             raise ValueError("missing whosaid lifecycle metadata")
+        source = path
         path = path.resolve()
         identity = str(path) + ":" + stamp(header.get("started"))
         index = self.root / "source-ids" / hashlib.sha256(os.fsencode(identity)).hexdigest()
@@ -391,6 +398,12 @@ class Intake:
         rows = whosaid_rows(raw, call_id, previous, mtime)
         if retain_route and meta:
             destination = meta["destination"]
+        elif retain_route and self.route:
+            try:
+                destination = self.route(source, header)
+            except RouteHeld:
+                index.unlink(missing_ok=True)  # still unknown, so a copy of this file is compared again later
+                raise
         call_id = self._store(rows, "whosaid", destination)
         if mtime >= min(meta.get("source_mtime", 0), now):
             meta = self._meta(call_id)
@@ -401,6 +414,22 @@ class Intake:
             if isinstance(old_key, str) and old_key != index.name and relay_file.SHA.fullmatch(old_key):
                 (index.parent / old_key).unlink(missing_ok=True)
         return call_id
+
+    def settled(self, path):
+        """Where a local call goes: "here", "away", "rejected" for one intake can't read, None while unsettled."""
+        path = Path(path)
+        try:
+            started = read_snapshot(path)[0]["meta"]["started"]
+            identity = str(path.resolve()) + ":" + stamp(started)
+            index = self.root / "source-ids" / hashlib.sha256(os.fsencode(identity)).hexdigest()
+            call_id = self._json(index, None)
+            meta = self._meta(str(as_uuid(call_id))) if call_id is not None else {}
+            if meta:
+                return "away" if meta["destination"] else "here"
+        except CONTENT_ERRORS:
+            pass
+        marker = self.root / "rejected-local" / hashlib.sha256(os.fsencode(path)).hexdigest()
+        return "rejected" if marker.exists() else None
 
     def ingest(self, path, destination=None):
         with self.locked():
@@ -693,6 +722,9 @@ class Intake:
                     continue
                 self._local(path, retain_route=True)
                 marker.unlink(missing_ok=True)
+            except RouteHeld:
+                retries.setdefault(source, now)
+                continue
             except CONTENT_ERRORS as exc:
                 errors.append("local transcript rejected: %s" % type(exc).__name__)
                 self._write(marker, json.dumps(key))

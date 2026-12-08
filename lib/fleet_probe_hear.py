@@ -355,14 +355,16 @@ class ProbeAsks:
 
 
 SERVE_PATTERN = r"whosaid[^ ]* +live +serve"
-PROXIED_NOTE = "this call is proxied to another box (whosaid live serve or pull): no probe, whatever the config"
+PROXIED_NOTE = ("this call is proxied to another box (whosaid live serve or pull) or another fleet owns its account: "
+                "no probe, whatever the config")
 
 
 def call_proxied(now=None):
     """Issue #327: the call is proxied to another box, so no probe starts from it, whatever the config. Proxied: a
     live transcript ($FLEET_LIVE_GLOB) still growing, not ended, whose meta says "source": "remote:<url>" (this box
     mirrors another one's call with `whosaid live pull`), or a running `whosaid live serve` (this box serves its call
-    to another; $FLEET_LIVE_SERVE_PATTERN, a pgrep -f regex, overrides the match). Doubt (pgrep fails) is proxied."""
+    to another; $FLEET_LIVE_SERVE_PATTERN, a pgrep -f regex, overrides the match). Doubt (pgrep fails) is proxied. With account routing on (#495), so is a
+    growing call that went to another fleet; an unsettled one is waited for."""
     import subprocess
     try:
         import importlib.util
@@ -371,11 +373,13 @@ def call_proxied(now=None):
         spec.loader.exec_module(ln)
         import glob as _glob
         t = time.time() if now is None else now
+        routed = ln.calls_routed()
         for p in _glob.glob(ln.live_glob()):
             try:
                 m = ln.meta(p)
                 if (os.path.isfile(p) and t - os.path.getmtime(p) <= ln.grow_secs() and not m.get("ended")
-                        and str(m.get("source") or "").startswith("remote:")):
+                        and (str(m.get("source") or "").startswith("remote:")
+                             or (routed and not ln.wait_settled(p)))):
                     return True
             except OSError:
                 continue

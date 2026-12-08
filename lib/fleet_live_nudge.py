@@ -34,10 +34,16 @@ Opt in to versioned INBOX intake with "inbox": true in live-nudge.json, or run
 `fleet watch live-nudge intake` as a separate poller. "inboxLocal": false
 (or intake --relay-only) delegates local source selection to the account router.
 Use ingest for one whosaid snapshot and follow for one canonical call stream.
+
+Account routing (issue #495, off by default, lib/fleet_account_routing.py) also needs "inbox": true, local intake and
+the live switch. Intake then settles which fleet gets a call before LISTEN hears of it: the messages and the hook name
+only calls that stay here, and `tee` holds the lines of an unsettled call and drops those of one that went to another
+fleet. `tee` needs the call's name in each line for that, so LISTEN adds `--format jsonl` while routing is on.
 """
 import argparse
 import fcntl
 import glob
+import hashlib
 import importlib.util
 import json
 import math
@@ -56,7 +62,8 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_auto  # noqa: E402  (issue #142: the automation switch; LISTEN's since #208)
 from fleet_relay_file import inbox_enabled  # noqa: E402
-from listen_sources.live_intake import Intake  # noqa: E402
+import fleet_account_routing as routing  # noqa: E402  (issue #495: which fleet gets a call)
+from listen_sources.live_intake import Intake, RouteHeld  # noqa: E402
 
 FROM = "live-nudge"
 DEFAULT_GLOB = "~/Recordings/.live/*.jsonl"
@@ -211,6 +218,111 @@ def target_live(to):
     return not mesh.not_own_pane(to, e)
 
 
+# --- account routing (issue #495) ---
+JSONL_HINT = " Account routing is on: run `whosaid live follow` with `--agent --format jsonl`."
+
+
+def calls_routed():
+    """True while intake decides which fleet gets a local call. Off, LISTEN hears every call as before."""
+    cfg = _cfg()
+    return (cfg.get("inbox") is True and cfg.get("inboxLocal") is not False and routing.active()
+            and inbox_enabled())
+
+
+def _heard_path(path):
+    return Path(_dir(), "heard", hashlib.sha256(os.fsencode(os.path.abspath(path))).hexdigest())
+
+
+def _heard_here(path):
+    """LISTEN already follows this call here, so it stays here."""
+    return path in load_seen() or _heard_path(path).exists()
+
+
+def route_call(path, header):
+    """Intake's question for a new local call: the fleet that gets it, or None for this one."""
+    path = os.fspath(path)
+    if _heard_here(path):
+        return None
+    try:
+        where, fleet = routing.settle("live", header.get("account"), "live:" + path, header.get("started"))
+    except (ValueError, TypeError, KeyError) as exc:  # not the transcript's fault: try again, don't reject the file
+        raise RuntimeError("account routing failed: %s" % type(exc).__name__) from exc
+    if where == "hold":
+        raise RouteHeld()
+    return fleet
+
+
+def listen_may_hear(path):
+    """True once a call is settled as staying here, False when another fleet gets it, None before that."""
+    where = live_intake().settled(path)
+    if where in ("here", "away"):
+        return where == "here"
+    return True if _heard_here(path) else None
+
+
+def wait_settled(path):
+    """listen_may_hear, waiting while the call is unsettled. If intake never settles it, the call is heard here and
+    stays here: missing a live call is worse."""
+    limit = time.monotonic() + _secs("FLEET_LIVE_ROUTE_WAIT_SECS", 2 * routing.HOLD_SECONDS)
+    while True:
+        may = listen_may_hear(path)
+        if may is not None:
+            return may
+        if time.monotonic() >= limit:
+            break
+        time.sleep(0.5)
+    with live_intake().locked():  # the scanner settles calls under this lock
+        may = listen_may_hear(path)
+        if may is None:
+            mark = _heard_path(path)
+            mark.parent.mkdir(mode=0o700, exist_ok=True)
+            for old in mark.parent.iterdir():
+                if time.time() - old.stat().st_mtime > 14 * 86400:
+                    old.unlink()
+            mark.touch()
+            mesh.log("live-nudge: a call was not settled in time, so it is heard here")
+            may = True
+    return may
+
+
+class Gate:
+    """What `tee` passes on while calls are routed. It reads the call's name from each jsonl line."""
+
+    def __init__(self):
+        self.known = {}
+        self.logged = set()
+
+    def note(self, text):
+        if text not in self.logged:
+            self.logged.add(text)
+            mesh.log("live-nudge: tee: " + text)
+
+    def passes(self, line):
+        try:
+            if not routing.enabled():
+                return True
+            try:
+                session = json.loads(line).get("session")
+            except (ValueError, AttributeError, RecursionError):
+                session = None
+            if not isinstance(session, str) or not session:
+                if line.strip() and calls_routed():
+                    self.note("lines without a call name pass unchecked; use --agent --format jsonl")
+                return True
+            if session not in self.known:
+                if not calls_routed():
+                    return True
+                paths = [p for p in glob.glob(live_glob()) if Path(p).stem == session]
+                if len(paths) != 1:
+                    self.note("no single transcript for a call, so its lines pass unchecked")
+                    return True
+                self.known[session] = wait_settled(paths[0])
+            return self.known[session]
+        except Exception as exc:
+            self.note("routing state can't be read, so lines pass unchecked (%s)" % type(exc).__name__)
+            return True
+
+
 def auto_gate():
     """False while LISTEN auto is off (#142; `fleet auto off listen`, or WATCH's entry when LISTEN has none, #208): the timer-driven nudges (new call, re-arm) are not sent. The skip is
     logged once per off period (marker file holds the period's `since`). hook, ack, tee and status never call this."""
@@ -246,6 +358,11 @@ def scan(now=None):
         del nudged[p]
     t = time.time() if now is None else now
     fresh = fresh_files(now)
+    hint = ""
+    if calls_routed():
+        # A file intake rejects can't be routed. It is announced as before and then stays here (route_call).
+        fresh = [(m, p) for m, p in fresh if listen_may_hear(p) or live_intake().settled(p) == "rejected"]
+        hint = JSONL_HINT
     new = [(m, p) for m, p in fresh if p not in seen]
     done = []
     live = None
@@ -257,7 +374,7 @@ def scan(now=None):
     for m, p in new:
         msg = ("LIVE-CALL new live transcript: %s (%s). Arm the live-call watch on it now (your first standing duty):"
                " follow it with your live-call Monitor piped through `fleet watch live-nudge tee` until the call"
-               " ends." % (p, age_text(p, t)))
+               " ends.%s" % (p, age_text(p, t), hint))
         res = mesh.deliver(FROM, to, msg)
         seen[p] = mesh.now()
         nudged[p] = t
@@ -278,7 +395,7 @@ def scan(now=None):
                 msg = ("LIVE-CALL re-arm: %s is still growing (%s) and nothing has acked the live-call watch for %d"
                        " min. If your live-call Monitor ended (they stop after 30 to 60 minutes), re-arm it now, piped"
                        " through `fleet watch live-nudge tee`; or run `fleet watch live-nudge ack` if it is still"
-                       " running." % (p, age_text(p, t), int(quiet // 60)))
+                       " running.%s" % (p, age_text(p, t), int(quiet // 60), hint))
                 res = mesh.deliver(FROM, to, msg)
                 nudged[p] = t
                 renudged = True
@@ -302,36 +419,45 @@ def run(once=False, poll=POLL):
     print("live-nudge: watching %s for %s" % (live_glob(), target()))
     sys.stdout.flush()
     while True:
+        early = routing.enabled() and _cfg().get("inbox") is True
+        if early:  # settle which fleet gets a call before LISTEN hears of it
+            run_intake()
         try:
             for p, res in scan():
                 print("%s %s: %s" % (mesh.now(), os.path.basename(p), res.split("\n")[0][:160]))
                 sys.stdout.flush()
         except Exception as e:  # a bad file or a roster race must not end the watcher
             mesh.log("live-nudge: scan failed: %s" % e)
-        cfg = _cfg()
-        if cfg.get("inbox") is True:
-            try:
-                scan_intake(cfg.get("inboxLocal") is False)
-            except Exception as exc:
-                mesh.log("live-nudge: intake scan failed: %s" % type(exc).__name__)
+        if not early:
+            run_intake()
         if once:
             return 0
         time.sleep(poll)
 
 
-def live_intake():
+def run_intake():
+    cfg = _cfg()
+    if cfg.get("inbox") is True:
+        try:
+            scan_intake(cfg.get("inboxLocal") is False)
+        except Exception as exc:
+            mesh.log("live-nudge: intake scan failed: %s" % type(exc).__name__)
+
+
+def live_intake(route=None):
     days = _cfg().get("inboxRetentionDays", 14)
     if type(days) is not int or days < 1:
         raise ValueError("inboxRetentionDays must be a positive integer")
-    return Intake(target_live, renudge_secs(), days)
+    return Intake(target_live, renudge_secs(), days, route)
 
 
 def scan_intake(relay_only):
     try:
         local_files = None if relay_only else lambda now: fresh_files(now, bound_future=True)
-        errors = live_intake().scan(local_files, inbox_enabled())
+        errors = live_intake(route_call if calls_routed() else None).scan(local_files, inbox_enabled())
     except Exception as exc:
         errors = [str(exc)]
+    routing.tick()
     for error in errors:
         print("live-intake: %s" % error, file=sys.stderr, flush=True)
     if _cfg().get("inboxProbes") is True:  # #493: in its own process, so a slow repo read never delays intake
@@ -407,6 +533,9 @@ def hook(stdin_text):
     text = ARM % src
     try:
         files = fresh_files()
+        if calls_routed():
+            files = [(m, p) for m, p in files if listen_may_hear(p)]
+            text += JSONL_HINT
         if files:
             text += " Newest live transcript: %s." % files[-1][1]
         text += " (%s)" % ensure(retry=min(mesh.pane_retry(), HOOK_PANE_RETRY))
@@ -478,9 +607,11 @@ def main(argv):
         return 0
     if a.cmd == "tee":
         last = 0.0
+        gate = Gate()
         for line in sys.stdin:
-            sys.stdout.write(line)
-            sys.stdout.flush()
+            if gate.passes(line):
+                sys.stdout.write(line)
+                sys.stdout.flush()
             if time.time() - last >= 5:  # one touch per 5s is plenty for a 600s re-arm window
                 try:
                     ack()
