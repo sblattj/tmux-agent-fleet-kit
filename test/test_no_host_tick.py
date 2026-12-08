@@ -166,6 +166,7 @@ CALLS = {".py": re.compile(r"^\s+.*\bno_host_tick\(", re.M), ".sh": re.compile(r
 EXEMPT = {
     "test_acp_kiro_live.sh": "opt-in live run: the real CLI needs the real HOME; it pins the browser, transcripts and roles.toml itself",
     "test_acp_opencode.sh": "ticks only in its opt-in live section, with --json --no-hooks (no browser, no ledger)",
+    "test_call_probes.py": "runs `fleet probe call tick`, and call_probes_base.py calls the helper for every command",
 }
 
 
