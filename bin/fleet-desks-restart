@@ -68,7 +68,8 @@ pane_alive() { [ -n "${1:-}" ] && lane_alive "$desk" "$1" --no-dead; }  # pane -
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 run_mode=0
-if [ "${1:-}" = _run ]; then run_mode=1; shift; fi
+if [ "${1:-}" = _run ]; then run_mode=1; shift
+elif [ "${1:-}" = _idle ]; then run_mode=2; shift; fi  # the move to 1.0 asks before it closes a desk: one read, 0 when idle
 desk= timeout=900 poll=3 noproof=0 wait=0 dry=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -113,6 +114,8 @@ claude_status() { # session id -> busy|idle|... from Claude's sessions/*.json, o
 }
 idle_now() { # pane sid -> 0 when no turn is running (prints "background task running" when one is, #204); prints why not
   local st bg=
+  # a restart queued by `fleet update` from DESK's own pane: the stop would end the update too
+  if [ -n "${FLEET_RESTART_AFTER_PID:-}" ] && kill -0 "$FLEET_RESTART_AFTER_PID" 2>/dev/null; then echo "fleet update is still running"; return 1; fi
   st=$(claude_status "$2")
   # issue #204: Claude Code writes `shell` for an idle session with a background task still running (a standing
   # Monitor or a background shell; 2.1.334 derives it as idle + background, and its own idle test is idle||shell).
@@ -372,6 +375,7 @@ runner() {
   log "OK restarted $desk: pane $pane -> $newp, same session $sid, $(( $(date +%s) - start ))s"
 }
 if [ "$run_mode" = 1 ]; then runner; exit $?; fi
+if [ "$run_mode" = 2 ]; then idle_now "$(roster_get "$desk" pane)" "$(roster_get "$desk" session_id)"; exit $?; fi
 
 # ------------------------------------------------------------------ the front end (the caller's pane)
 me=${FLEET_NAME:-}; myrole=${FLEET_ROLE:-}

@@ -306,7 +306,10 @@ def release_token(token):
     if rec.get("nonce") != t[2]:
         return False, "the lease was reclaimed by '%s'; that holder keeps it" % rec.get("label", "?")
     args = ("release_page", "--lease", token)
-    if t[0].split("@", 1)[0] != "chrome":
+    if os.environ.get("FLEET_BROWSE_KEEP_TABS") == "1":  # the move to 1.0 closes desks, never a tab
+        args += ("--close", "false")
+        rc, out = run_cdp(*args)
+    elif t[0].split("@", 1)[0] != "chrome":
         rc, out = run_cdp(*args)
     else:
         reserved = any(row["target"] == t[1] for row in advisory_tab_records().values())

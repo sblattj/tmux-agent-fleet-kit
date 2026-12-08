@@ -1,0 +1,293 @@
+"""The desks in the move to 1.0 (part of issue #505). Python 3.9+.
+
+units(): the kept desks restart on the new code, each on its own session. late_units(): the four old desks are closed,
+the schedule (lib/fleet_schedule.py) starts, and last the desk whose pane the update was started in gets its restart.
+
+A closed desk keeps its roster row, its session and its files. What makes it retired is its entry in desks-off.json
+(lib/fleet_desks_retired.py), which also keeps the entry from before, so going back knows whether the human had already
+turned the desk off.
+"""
+import json
+import os
+import re
+import time
+from contextlib import suppress
+
+import fleet_desks_off
+import fleet_live_nudge
+import fleet_migration_save as save
+import fleet_pane_owner as owner
+import fleet_side
+import fleet_side_lifecycle
+import fleet_update_migration as core
+from fleet_desks_retired import RETIRED
+
+KEPT = ("DECIDE", "OUTBOX", "INBOX", "AUTH", "ROUTE")  # in this order
+AGAIN = "then run the update again"
+DOWN = ("parked", "archived", "done")
+
+
+def idle_limit():
+    """Seconds to wait for a desk that is in the middle of something. Tests shorten it."""
+    return float(os.environ.get("FLEET_MIGRATION_IDLE_WAIT") or 900)
+
+
+def row(ctx, desk):
+    found = ctx.roster().get(desk)
+    return found if isinstance(found, dict) else {}
+
+
+def pane_state(ctx, desk):
+    """own, other, gone or unknown: a recorded pane id alone proves nothing."""
+    pane = row(ctx, desk).get("pane")
+    return owner.state(desk, pane, owner.snapshot(), str(ctx.roots.state), no_dead=True) if pane else owner.GONE
+
+
+def off_entries(ctx):
+    return core.read_object(ctx.roots.target("state", "desks-off.json"))
+
+
+def put_entry(ctx, desk, entry):
+    """Set DESK's entry in desks-off.json, or remove it with None. The other desks' entries stay as they are."""
+    entries, image = off_entries(ctx)
+    if entries.get(desk) == entry:
+        return
+    entries.pop(desk, None)
+    if entry is not None:
+        entries[desk] = entry
+    core.atomic_file(ctx.roots.target("state", "desks-off.json"), core.json_bytes(entries), image["mode"] if image else 0o600)
+
+
+def side_run(ctx, desk):
+    """A running side run of DESK, which a stop would end. Not the relay agent: `fleet desks restart` starts it again."""
+    relay = core.read_object(ctx.roots.target("state", "relay/agent/side.json"))[0].get("id") if desk not in RETIRED else None
+    return any(run.get("status") in fleet_side_lifecycle.LIVE and fleet_side.whose(run) is not False and run.get("id") != relay
+               for run in fleet_side.rows(desk))
+
+
+def running_work(ctx, desk):
+    """Why DESK must not be stopped now although its prompt may be idle, or None."""
+    if side_run(ctx, desk):
+        return f"{desk} has a side run that is still running (fleet side ls); let it finish"
+    if desk == "BROWSE":
+        with suppress(FileNotFoundError):  # fleet_browse.Lock("fg")
+            held = re.search(r" pid (\d+) on ", (ctx.roots.state / "browse/fg.lock/owner").read_text())
+            if held and fleet_side.pid_alive(int(held.group(1))):
+                return "a foreground browser job is running; let it finish"
+    if desk == "LISTEN" and any(not fleet_live_nudge.meta(path).get("ended") for _, path in fleet_live_nudge.fresh_files()):
+        return (f"a call is live, or its transcript changed less than {fleet_live_nudge.fresh_secs() / 60:.0f} minutes ago; "
+                "wait until it is over")
+    return None
+
+
+def is_live(ctx, desk):
+    """True when DESK's pane is open and its own. Refuses when that can't be told."""
+    state = pane_state(ctx, desk)
+    if state == owner.UNKNOWN:
+        raise core.Refusal(f"can't tell whether {desk}'s pane is still its own; look at it with tmux, {AGAIN}")
+    return state == owner.OWN
+
+
+def restart(ctx, desk, *args, env=()):
+    """`fleet desks restart`: it waits until DESK is idle, stops it and checks that the same session is back. A desk that
+    is down is only started."""
+    proof = ["--no-proof"] if os.environ.get("FLEET_MIGRATION_NO_PROOF") == "1" else []  # stub CLIs in tests
+    limit = int(idle_limit())
+    code, out, err = ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", *env, ctx.install_root / "bin/fleet", "desks", "restart",
+                              desk, "--timeout", max(1, limit), *proof, *args], limit + 600)
+    return code, (err.strip() or out.strip()).split("\n")[-1]
+
+
+def same_session(ctx, desk, session):
+    return pane_state(ctx, desk) == owner.OWN and row(ctx, desk).get("session_id") == session
+
+
+class Restart(core.Unit):
+    """Restart one kept desk. Going back leaves it alone: it is already on the same session."""
+
+    def preflight(self):
+        desk, found = self.plan["desk"], row(self.ctx, self.plan["desk"])
+        core.require_tested_cli(desk, found.get("cli") or "claude", self.ctx.old)
+        if found.get("session_id") != self.plan["session"]:
+            raise core.Refusal(f"{desk} is on another session than when the update began; run fleet update --rollback, "
+                               "then the update again")
+        why = running_work(self.ctx, desk)
+        if why:
+            raise core.Refusal(f"{why}, {AGAIN}")
+
+    def apply(self):
+        code, why = restart(self.ctx, self.plan["desk"], "--wait")
+        if code:
+            raise core.Refusal(f"{self.plan['desk']} was not restarted: {why}; {AGAIN}")
+        self.remember(back=True)
+
+    def done(self):
+        return bool(self.record.get("back")) and same_session(self.ctx, self.plan["desk"], self.plan["session"])
+
+
+class RestartLater(Restart):
+    """The desk whose pane the update was started in. Stopping that pane ends the update, so the restart is queued and
+    begins once this process is gone and the desk is idle. The desk and ROUTE get its outcome as a message."""
+
+    def apply(self):
+        code, why = restart(self.ctx, self.plan["desk"], "--timeout", "3600", env=[f"FLEET_RESTART_AFTER_PID={os.getpid()}"])
+        if code and "already pending" not in why:
+            raise core.Refusal(f"the restart of {self.plan['desk']} could not be queued: {why}; {AGAIN}")
+        self.remember(back=True)
+
+
+class Close(core.Unit):
+    """Retire one old desk: the record first, so new messages go to its successor, then its pane."""
+
+    @property
+    def desk(self):
+        return self.plan["desk"]
+
+    def check(self):
+        """True when there is a pane to close. Refuses when it must not be closed now."""
+        desk = self.desk
+        if not is_live(self.ctx, desk):
+            return False
+        found = row(self.ctx, desk)
+        if found.get("status") in DOWN:
+            raise core.Refusal(f"{desk} is marked {found['status']} but its pane is still open; close that pane, {AGAIN}")
+        if self.ctx.pane and self.ctx.pane == found.get("pane"):
+            raise core.Refusal(f"the update closes {desk} and was started in its pane; start it in a plain shell")
+        why = running_work(self.ctx, desk)
+        if why:
+            raise core.Refusal(f"{why}, {AGAIN}")
+        return True
+
+    def preflight(self):
+        off_entries(self.ctx)
+        self.check()
+
+    def wait_idle(self):
+        """Two idle reads in a row, with the check `fleet desks restart` uses. Nothing is stopped while it is busy."""
+        end, idle = time.monotonic() + idle_limit(), 0
+        while True:
+            code, out, _ = self.ctx.run([self.ctx.install_root / "bin/fleet-desks-restart", "_idle", self.desk], 60)
+            idle = idle + 1 if code == 0 else 0
+            if idle == 2:
+                return
+            if time.monotonic() >= end:
+                raise core.Refusal(f"{self.desk} is still busy ({out.strip() or 'no reason given'}) and was not closed; "
+                                   f"let it finish, {AGAIN}")
+            time.sleep(min(3, idle_limit() / 10))
+
+    def mark(self):
+        """Record the desk as retired. An entry the human made, also one made since the last try, is kept in it."""
+        now = off_entries(self.ctx)[0].get(self.desk)
+        if not self.record.get("mark") or now != self.record["mark"]:
+            prior = now.get("prior") if isinstance(now, dict) and now.get("retired") is True else now
+            self.remember(mark={"since": fleet_desks_off.now_iso(), "by": "fleet update", "retired": True,
+                                "why": "retired by the move to 1.0", "prior": prior})
+        put_entry(self.ctx, self.desk, self.record["mark"])
+
+    def apply(self):
+        desk, live = self.desk, self.check()
+        if live:
+            self.wait_idle()
+            self.remember(live=True, session=row(self.ctx, desk).get("session_id"))
+        self.mark()
+        try:
+            save.check_desk(self.ctx, desk)
+            self.check()
+        except core.Refusal:
+            if live:  # it stays open, so it has to get its own messages again
+                put_entry(self.ctx, desk, self.record["mark"]["prior"])
+            raise
+        if self.record.get("live") and row(self.ctx, desk).get("status") not in DOWN:
+            # --force: its Monitors and background commands end with it, and its PR loops are in the save file
+            code, out, err = self.ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", self.ctx.install_root / "bin/fleet", "park", desk,
+                                           "--no-compact", "--force"], 180)
+            if code:
+                raise core.Refusal(f"{desk} could not be closed: {(err or out).strip()}; {AGAIN}")
+        save.check_desk(self.ctx, desk)  # what reached it just before the record did
+
+    def done(self):
+        found, mark = row(self.ctx, self.desk), self.record.get("mark")
+        return (bool(mark) and off_entries(self.ctx)[0].get(self.desk) == mark and not is_live(self.ctx, self.desk)
+                and (not self.record.get("live")
+                     or (found.get("status") == "parked" and found.get("session_id") == self.record["session"])))
+
+    def comes_back(self):
+        """Only a desk that the update closed, and not one the human had turned off."""
+        return bool(self.record.get("live") and self.record.get("mark") and self.record["mark"]["prior"] is None)
+
+    def preflight_undo(self):
+        off_entries(self.ctx)
+        if self.comes_back() and row(self.ctx, self.desk).get("session_id") != self.record["session"]:
+            raise core.Refusal(f"{self.desk}'s roster row has another session than the one the update closed; "
+                               f"correct it, then run the rollback again")
+
+    def undo(self):
+        mark = self.record.get("mark")
+        if mark and off_entries(self.ctx)[0].get(self.desk) == mark:
+            put_entry(self.ctx, self.desk, mark["prior"])
+        if self.comes_back() and not is_live(self.ctx, self.desk):
+            code, why = restart(self.ctx, self.desk, "--wait")
+            if code:
+                raise core.Refusal(f"{self.desk} did not come back: {why}; run the rollback again")
+
+    def undone(self):
+        mark = self.record.get("mark")
+        return ((not mark or off_entries(self.ctx)[0].get(self.desk) != mark)
+                and (not self.comes_back() or same_session(self.ctx, self.desk, self.record["session"])))
+
+
+class Schedule(core.Unit):
+    """Start the schedule. Without a tmux server the fleet is down, and its first `fleet tick` or `desks up` starts it."""
+
+    def up(self):
+        out = self.ctx.fleet("schedule", "status", "--json", reads=True)[1]
+        try:
+            return json.loads(out)["running"]
+        except (ValueError, KeyError) as exc:
+            raise core.Refusal(f"fleet schedule status gave no answer; {AGAIN}") from exc
+
+    def fleet_is_down(self):
+        return self.ctx.tmux("list-panes", "-a", "-F", "#{pane_id}") is None
+
+    def apply(self):
+        if self.fleet_is_down():
+            with suppress(FileNotFoundError):
+                (self.ctx.roots.state / "schedule/hold").unlink()  # left by an earlier rollback
+            return
+        code, out, err = self.ctx.fleet("schedule", "start")
+        if code:
+            raise core.Refusal(f"the schedule did not start: {(err or out).strip()}; {AGAIN}")
+
+    def done(self):
+        return self.fleet_is_down() or self.up()
+
+    def undo(self):
+        code, out, err = self.ctx.fleet("schedule", "stop", timeout=90)
+        if code:
+            raise core.Refusal(f"the schedule did not stop: {(err or out).strip()}; run the rollback again")
+
+    def undone(self):
+        return not self.up()
+
+
+def kept(ctx):
+    """[(desk, plan)] of the kept desks that are running. One that is off, parked or down stays as it is."""
+    roster = ctx.roster()
+    return [(desk, {"desk": desk, "session": row(ctx, desk).get("session_id")})
+            for desk in KEPT if desk in roster and is_live(ctx, desk)]
+
+
+def started_here(ctx, desk):
+    return bool(ctx.pane) and ctx.pane == row(ctx, desk).get("pane")
+
+
+def units(ctx):
+    return [Restart(ctx, f"restart-{desk}", f"restart {desk} on its own session", plan)
+            for desk, plan in kept(ctx) if not started_here(ctx, desk)]
+
+
+def late_units(ctx):
+    return ([Close(ctx, f"close-{desk}", f"close {desk}", {"desk": desk}) for desk in RETIRED]
+            + [Schedule(ctx, "schedule", "start the schedule")]
+            + [RestartLater(ctx, f"restart-{desk}", f"restart {desk} once this update has ended", plan)
+               for desk, plan in kept(ctx) if started_here(ctx, desk)])
