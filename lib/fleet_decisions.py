@@ -199,17 +199,8 @@ def build_options(raw):
 
 # ---------------------------------------------------------------- reading state
 
-GOAL_OPEN_KEYS = ("openCalls", "openForHuman")  # written name first, then legacy names still read
-
-
 def goal_items():
-    g = _read_json(goal_path(), {})
-    if not isinstance(g, dict):
-        return []
-    for k in GOAL_OPEN_KEYS:
-        if k in g:
-            return [item for item in g[k] if isinstance(item, dict)] if isinstance(g[k], list) else []
-    return []
+    return mesh.decision_desk_items(goal_path())
 
 
 def latest_log():
@@ -735,10 +726,7 @@ def snooze(cid, minutes=30):
 
 
 def _goal_item(cid):
-    for g in goal_items():
-        if cid in mesh._decision_identities(g):
-            return g
-    return None
+    return mesh.decision_desk_item(cid, goal_path())
 
 
 def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, source=None, by=None):
