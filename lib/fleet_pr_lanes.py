@@ -622,6 +622,21 @@ def call_subject(key, row):
     return '{ref: %s, headSha: "<the sha you reviewed>", host: %s}' % (json.dumps(key), json.dumps(call_host(row)))
 
 
+def grant_call(key, row):
+    """The arguments of the call that asks for a standing grant, or None: only a PR on GitHub can have one."""
+    import fleet_pr_grant as G
+    if call_host(row) != "github" or not G.PR.fullmatch(key):
+        return None
+    return "{question: %s, options: %s, subject: %s}" % (
+        json.dumps(G.call_question(key)), json.dumps([G.YES, "No, ask for each post"]), call_subject(key, row))
+
+
+GRANT_STEP = ("The human can allow all posts on one GitHub PR with one yes. When `fleet pr-grant status %s` shows no grant and "
+              "the human has not refused or stopped one for this PR, ask for it before you open a call for a single post: "
+              "decision_open with exactly %s. After the yes run `fleet pr-grant grant %s --call QN` and post only "
+              "with `fleet pr-grant run`. After a no or a stop, don't ask for it again. ")
+
+
 def rebind_goal(goal, key, row):
     """After `fleet pr-loop rebind`: bring this module's goal up to date. False when the goal is not one of ours."""
     if goal.get("prLanes"):
@@ -653,6 +668,9 @@ def dedicated_doc(key, row, lane):
     for p in doc["phases"]:
         if p["id"] == "P4-decide":
             p["title"] = re.sub(r"`subject: \{[^`]*\}`", lambda m: "`subject: %s`" % call_subject(key, row), p["title"])
+            ask = grant_call(key, row)
+            if ask:
+                p["title"] = GRANT_STEP % (key, "`%s`" % ask, key) + "Without a grant: " + p["title"]
     doc["mustNot"] = [WRITE_RULE, MERGE_RULE, DATA_RULE] + doc["mustNot"][1:]
     return doc
 
@@ -670,7 +688,9 @@ def shared_doc(role):
             {"id": "P2-pass", "title": "Per PR that needs you: `fleet pr-loop snapshot HOST KEY > SNAP.json`, `fleet "
              "pr-loop eval SNAP.json`, do the work, then `fleet pr-loop update KEY SNAP.json` (add `--call QN` for each "
              "call you opened). Keep the branch current and resolve a simple merge conflict yourself"},
-            {"id": "P3-calls", "title": "Without an active grant, open ONE DECIDE call per post with the draft attached "
+            {"id": "P3-calls", "title": GRANT_STEP % (
+                "KEY", "the `grant call` that `fleet pr-lanes brief` prints for that PR", "KEY") +
+             "Without an active grant, open ONE DECIDE call per post with the draft attached "
              "and `subject: {ref: KEY, headSha: SHA, host: HOST}`, as `fleet pr-lanes brief` prints it for "
              "that PR. Calls belong to the PR, not to openCalls in this file. Recheck an "
              "answered call against a fresh snapshot before you act, then run `fleet pr-lanes settle KEY QN`"},
@@ -1201,7 +1221,8 @@ def lines(f):
 
 def brief_lines(key, row, calls):
     out = lines(facts(key, row, calls))
-    return out[:1] + ["  subject for a call: " + call_subject(key, row)] + out[1:]
+    ask = grant_call(key, row)
+    return out[:1] + ["  subject for a call: " + call_subject(key, row)] + (["  grant call: " + ask] if ask else []) + out[1:]
 
 
 def brief_text(lane, key=None):

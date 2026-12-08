@@ -3,6 +3,8 @@
 from contextlib import closing, contextmanager
 from pathlib import Path
 import fcntl
+import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -207,6 +209,74 @@ class GrantAcrossLanes(Box, unittest.TestCase):
                          "active")
         self.post(own)
         self.assertEqual(len(self.mutations()), 1)
+
+    def rpc(self, tool, lane, error=False, **arguments):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+        p = subprocess.run([sys.executable, str(ROOT / "lib" / "fleet_mesh.py"), "serve"], text=True, timeout=30,
+                           env=self.as_lane(lane), input=json.dumps(request) + "\n", capture_output=True)
+        result = json.loads(p.stdout)["result"]
+        self.assertEqual(bool(result.get("isError")), error, result)
+        return result["content"][0]["text"]
+
+    def reader(self, head=HEAD):
+        """What the decisions store reads when it checks a call's subject."""
+        path = self.bin / "gh-reader"
+        path.write_text("#!/bin/sh\ncat <<'EOF'\n%s\nEOF\n" % json.dumps(
+            {"headRefOid": head, "state": "OPEN", "reviewDecision": "", "updatedAt": "2030-01-02T10:00:00Z"}))
+        path.chmod(0o700)
+        self.env["FLEET_GH_BIN"] = str(path)
+
+    def ask(self, lane, text):
+        """Open the grant call TEXT tells the lane to open. Returns its id."""
+        found = re.search(r'\{question: ("[^"]*"), options: (\[[^]]*\]), subject: \{ref: ("[^"]*"), headSha: "[^"]*", '
+                          r'host: ("[^"]*")\}\}', text)
+        self.assertTrue(found, text)
+        question, options, ref, host = map(json.loads, found.groups())
+        out = self.rpc("decision_open", lane, question=question, options=options,
+                       subject={"ref": ref, "headSha": HEAD, "host": host})
+        return re.search(r"\bQ\d+", out).group(0)
+
+    def pick(self, cid, letter):
+        """The human's pick on the call as it is shown."""
+        row = next(r for r in map(json.loads, self.lines("decisions.jsonl")) if r["id"] == cid)
+        self.run_fleet("decisions", "pick", cid, "--version", grants.mesh.decision_version(row), letter,
+                       env=dict(self.env, FLEET_NAME="DECIDE", FLEET_ROLE="decide"))
+
+    def test_the_call_the_lane_is_told_to_open_becomes_a_grant(self):
+        self.reader()
+        self.dedicate(PR)
+        own = self.owner(PR)
+        goal = {p["id"]: p["title"] for p in self.get("pr-loops/%s.goal.json" % own)["phases"]}["P4-decide"]
+        brief = self.lanes("brief", PR, lane=own).stdout
+        for text, letter in ((brief, "b"), (goal, "a")):
+            with self.subTest(letter=letter):
+                cid = self.ask(own, text)
+                env = dict(FLEET_NAME=own, FLEET_ROLE="worker")
+                self.cli("grant", PR, "--call", cid, env=env, error="no answered standing grant")
+                self.pick(cid, letter)
+                if letter == "b":
+                    self.cli("grant", PR, "--call", cid, env=env, error="explicit current grant")
+                    self.post(own, error="no active")
+                else:
+                    self.assertEqual(self.cli("grant", PR, "--call", cid, env=env)["state"], "active")
+                    self.post(own)
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_a_pr_registered_on_another_host_gets_no_grant(self):
+        self.reader()
+        brief = self.lanes("brief", PR, lane=AUTHORED).stdout
+        for n, (host, works) in enumerate((("bitbucket", False), ("gitlab", False), ("github.com", True)), 1):
+            with self.subTest(host=host):
+                cid = self.ask(AUTHORED, brief)
+                self.pick(cid, "a")
+                self.edit_row(PR, host=host)
+                self.assertEqual("grant call: " in self.lanes("brief", PR, lane=AUTHORED).stdout, works)
+                if works:
+                    self.assertEqual(self.cli("grant", PR, "--call", cid)["state"], "active")
+                else:
+                    self.cli("grant", PR, "--call", cid, error="registered on %s, not github.com" % host)
+                    self.assertIsNone(self.cli("status", PR))
+        self.assertEqual(self.mutations(), [])
 
     def test_the_grants_own_gh_calls_pass_the_shim_for_the_owner(self):
         self.grant()

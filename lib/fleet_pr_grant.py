@@ -97,6 +97,10 @@ def verify_pick_binding(call, row):
                       "with the displayed version to fleet decisions pick")
 
 
+def call_question(key):
+    return f"Authorize standing PR actions for {key.lower()} until stopped or closed?"
+
+
 def verify_subject_host(key, subject):
     name = None
     if subject is not None:
@@ -121,7 +125,7 @@ def verify_subject_host(key, subject):
         registry = Path(pr_loop.registry_path())
         if os.path.lexists(registry):
             registry.stat()  # The shared reader treats a missing target as an empty registry.
-        pr_loop.load_registry(strict=True)
+        loops = pr_loop.load_registry(strict=True)["loops"]
         accepted = Path(watch_repos.paths(pr_loop.state_dir())["accepted"])
         try:
             accepted_text = accepted.read_text(encoding="utf-8")
@@ -151,6 +155,14 @@ def verify_subject_host(key, subject):
     if kind != "github":
         raise Refused(f"grant call PR {key} resolves to {kind} and does not resolve to github.com; "
                       "open a fresh call for github.com")
+    # A subject that names github is believed without a look at the loop. "github" there is also the default of a loop
+    # started by hand and proves nothing; any other host contradicts the call.
+    for name, loop in loops.items():
+        if name.lower() == key:
+            host = loop.get("host") if isinstance(loop, dict) else "an unreadable row"
+            if host not in (None, "", "github", "github.com"):
+                raise Refused(f"the PR loop for {key} is registered on {host}, not github.com; correct it with "
+                              "fleet pr-loop rebind if that is wrong, then open a fresh call")
 
 
 def latest_answer(call):
@@ -204,8 +216,7 @@ def decision(key, cid):
     if len(matches) > 1:
         raise Refused("multiple records for the grant call; open a fresh call")
     call = matches[0] if matches else None
-    question = f"Authorize standing PR actions for {key} until stopped or closed?"
-    if not call or call.get("id") != cid or call.get("question") != question or call.get("status") != "answered":
+    if not call or call.get("id") != cid or call.get("question") != call_question(key) or call.get("status") != "answered":
         raise Refused("no answered standing grant call for this PR")
     if "earlierAnswers" in call:
         raise Refused("grant call was reopened after an answer; open a fresh call")
