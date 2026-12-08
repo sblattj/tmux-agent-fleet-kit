@@ -41,6 +41,7 @@ FORMATS = ("short", "choice", "recall", fl.OUTCOME, "source", "explain", "apply"
 ACTIONS = ("seen", "answer", "skip", "bad", "bad-similar")
 KINDS = ("lesson", "quiz")
 QUIZ_CONTEXT_MAX = 64
+_CONTEXT_URL = re.compile(r"\b([a-z][a-z0-9+.-]*://)([^\s/?#]+)([^\s?#]*)(?:[?#]\S*)?", re.IGNORECASE)
 Offer = namedtuple("Offer", "rank view card row state key topic_key facts studies lesson_retired has_alternate studied")
 
 
@@ -443,20 +444,25 @@ def _discloses_fact(text, fact):
     return any(words(protected) in normalized for protected in (fact.text, fact.row["quote"]))
 
 
+def _context_words(text):
+    # Count Han and kana characters individually in text without word spaces.
+    text = re.sub(r"([\u3040-\u30ff\u3400-\u9fff])", r" \1 ", text.casefold())
+    return {w for w in re.findall(r"[^\W_]+", text) if w not in fl._STOP and (len(w) > 1 or ord(w) > 127)}
+
+
 def _quiz_context(label, fact):
     """A brief display label that keeps most of the answer for the quiz."""
     if not isinstance(label, str):
         return ""
     label = " ".join(label.split())
-    if re.match(r"^[a-z][a-z0-9+.-]*://", label, re.IGNORECASE):
-        label = re.split(r"[?#]", label, maxsplit=1)[0]
-    if len(label) > QUIZ_CONTEXT_MAX:
+    label = _CONTEXT_URL.sub(lambda m: m[1] + m[2].rsplit("@", 1)[-1] + m[3], label)
+    if len(label) > QUIZ_CONTEXT_MAX and re.fullmatch(r"\S+/\S*", label):
         label = label.rstrip("/").rsplit("/", 1)[-1]
     if len(label) > QUIZ_CONTEXT_MAX:
         label = label[:QUIZ_CONTEXT_MAX - 3].rstrip() + "..."
-    context_words = fl._content_words(label)
+    context_words = _context_words(label)
     for text in (fact.text, fact.row["quote"]):
-        answer_words = fl._content_words(text)
+        answer_words = _context_words(text)
         if 2 * len(context_words & answer_words) > len(answer_words):
             return ""
     return "" if _discloses_fact(label, fact) else label
@@ -635,7 +641,7 @@ def act(token, action, *, answer=None, rating=None, grade=None, now=None):
         lesson_keys = [f.key for f in facts]
         outcome = c["format"] == fl.OUTCOME
         record = {"at": fl._iso(now), "cid": c["cid"], "lid": row["lid"], "ckey": fl.ckey(c, row),
-                  "practiceKey": key, "topic": view["topic"], "kind": kind, "action": action,
+                  "practiceKey": key, "topic": fl.topic_of(row), "kind": kind, "action": action,
                   "lessonKeys": lesson_keys}
         if action == "seen":
             if kind != "lesson":

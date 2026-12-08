@@ -1059,6 +1059,65 @@ fl._append(sys.argv[1], record)
                     self.assertNotIn("hidden=quartz", quiz[field])
                     self.assertNotIn("old-warehouse-records", quiz[field])
 
+    def test_quiz_action_preserves_ledger_topic_in_history(self):
+        cases = (
+            ("https://inventory.example.invalid/bins?lookup=west#record", "", "https://inventory.example.invalid/bins"),
+            ("bin inventory", "Copper trays", ""),
+        )
+        for source, topic, displayed in cases:
+            with self.subTest(source=source):
+                self.setUp()
+                args = ("--topic", topic) if topic else ()
+                self.run_ok("add", "--kind", "change", "--origin", "outside", "--teach",
+                            "--source", "manual:" + source, "--quote", "Copper trays in bin 4.", *args)
+                ledger_topic = self.library("""
+import fleet_learn as fl
+print(fl.topic_of(fl.item("L1")))
+""").strip()
+                self.assertEqual(ledger_topic, topic or source)
+                self.act(self.next(), "seen")
+                quiz = self.next(day=1)
+                self.assertEqual(quiz["topic"], displayed)
+                self.act(quiz, "answer", "--answer", "Copper trays in bin 4", "--grade", "pass", day=1)
+                event = self.practice("history", day=1)["practice"][-1]
+                self.assertEqual((event["action"], event["topic"]), ("answer", ledger_topic))
+
+    def test_quiz_context_hides_overlap_in_non_latin_scripts(self):
+        cases = (
+            ("Медные лотки лежат", "Медные лотки лежат в ящике."),
+            ("銅製のトレーを棚", "銅製のトレーを棚に置く。"),
+        )
+        for topic, answer in cases:
+            with self.subTest(topic=topic):
+                self.setUp()
+                self.run_ok("add", "--kind", "change", "--origin", "outside", "--teach",
+                            "--source", "manual:stock inventory", "--topic", topic, "--quote", answer)
+                self.act(self.next(), "seen")
+                quiz = self.next(day=1)
+                self.assertEqual(quiz["topic"], "")
+                self.assertIn("stock inventory", quiz["prompt"])
+                self.assertNotIn(topic, quiz["prompt"])
+
+    def test_quiz_cleans_embedded_urls_and_keeps_slashes_in_prose(self):
+        cases = (
+            ("See https://demo:fixture@inventory.example.invalid/p?lookup=west#record",
+             "See https://inventory.example.invalid/p"),
+            ("Warehouse plan for shipping and/or receiving in the north hall next month",
+             "Warehouse plan for shipping and/or receiving"),
+        )
+        for topic, label in cases:
+            with self.subTest(topic=topic):
+                self.setUp()
+                self.run_ok("add", "--kind", "change", "--origin", "outside", "--teach",
+                            "--source", "manual:inventory", "--topic", topic, "--quote", "Oak lids fit square crates.")
+                self.act(self.next(), "seen")
+                quiz = self.next(day=1)
+                for field in ("prompt", "topic"):
+                    self.assertIn(label, quiz[field])
+                    self.assertNotIn("demo:fixture@", quiz[field])
+                    self.assertNotIn("lookup=west", quiz[field])
+                    self.assertNotIn("#record", quiz[field])
+
     def test_row_quiz_prompts_identify_their_source(self):
         for fmt in ("recall", "short"):
             with self.subTest(format=fmt):
