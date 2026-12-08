@@ -160,6 +160,11 @@ def word_diff(a, b):
 
 # ---------------------------------------------------------------- applying a revision
 
+def closed_revision(row):
+    return Refused("%s is %s: revise only an open call; open a new call instead"
+                   % (row.get("id"), row.get("status") or "missing its status"))
+
+
 def apply_revision(row, changes, why, by, source=None, at=None):
     """Revise `row` in place. Returns the appended revisions[] entry. Raises Refused / TopicChanged."""
     why = (why or "").strip()
@@ -167,7 +172,7 @@ def apply_revision(row, changes, why, by, source=None, at=None):
         raise Refused("a revision needs a reason (why)")
     status = row.get("status") or "open"
     if status != "open":
-        raise Refused("%s is %s: revise only an open call; open a new call instead" % (row.get("id"), status))
+        raise closed_revision(row)
     bad = [k for k in changes if k not in REVISABLE]
     if bad:
         raise Refused("can't revise %s (revisable: %s)" % (", ".join(sorted(bad)), ", ".join(REVISABLE)))
