@@ -79,12 +79,15 @@ def norm_ts(value):
 
     Handles '2026-11-20T10:02:11.520Z', '2026-11-20T03:02:11-07:00' and the pre-19.0 GitLab webhook form
     '2026-11-20 10:02:11 UTC'. Second resolution makes a webhook and a poll of one change share an eid."""
-    m = _TS.match((value or "").strip())
+    m = _TS.match(value.strip()) if isinstance(value, str) else None
     if not m:
         return ""
     y, mo, d, h, mi, s = (int(m.group(i)) for i in range(1, 7))
     tz = m.group(8) or "Z"
-    epoch = calendar.timegm((y, mo, d, h, mi, s, 0, 0, 0))
+    try:
+        epoch = calendar.timegm((y, mo, d, h, mi, s, 0, 0, 0))
+    except (ValueError, OverflowError):
+        return ""
     if tz not in ("Z", "UTC"):
         sign = 1 if tz[0] == "+" else -1
         digits = tz[1:].replace(":", "")
@@ -223,14 +226,15 @@ class GitLabSource(Source):
                 items = items or []
                 older = False
                 for it in items:
-                    if norm_ts(it.get("updated_at")) < since:
+                    updated = norm_ts(it.get("updated_at"))
+                    if updated and updated < since:
                         older = True
                         break
                     out.append(it)
                 if older or len(items) < GITEA_LIMIT:
                     break
                 page += 1
-        out = [it for it in out if norm_ts(it.get("updated_at")) >= since]
+        out = [it for it in out if not norm_ts(it.get("updated_at")) or norm_ts(it.get("updated_at")) >= since]
         out.sort(key=lambda it: (norm_ts(it.get("updated_at")), self._num(it)))
         return out
 
@@ -295,7 +299,7 @@ class GitLabSource(Source):
                   "targetBranch": pr["target"], "sourceBranch": pr["source"], "sha": pr["sha"],
                   "draft": pr["draft"], "reviewers": pr["reviewers"]}
         fields.update(extra_fields or {})
-        at = at or pr["updatedAt"]
+        at = at or pr["updatedAt"] or _iso(self.clock())
         return Event(
             eid=make_eid(self.kind, self.instance, pr["ref"], at, change),
             source=self.cfg.get("name", ""), sourceKind=self.kind, at=at, type="pr." + change,
@@ -309,7 +313,12 @@ class GitLabSource(Source):
         evs = []
         new = prev is None and pr["createdAt"] >= since
         if new:
-            evs.append(self._event(pr, "opened", pr["createdAt"], pr["author"], pr["body"] or pr["title"]))
+            opened = self._event(pr, "opened", pr["createdAt"], pr["author"], pr["body"] or pr["title"])
+            if pr["updatedAt"] != pr["createdAt"]:
+                observed = pr["updatedAt"] if pr["updatedAt"] > pr["createdAt"] else ""
+                opened.fields["changeAt"] = observed
+                opened.eid = make_eid(self.kind, self.instance, pr["ref"], observed or opened.at, "first-observed")
+            evs.append(opened)
         was_merged = prev is not None and prev.get("state") == "merged"
         was_closed = prev is not None and prev.get("state") == "closed"
         if pr["merged"] and not was_merged and (prev is not None or pr["mergedAt"] >= since):
@@ -366,7 +375,7 @@ class GitLabSource(Source):
         ref = "%s@%s" % (repo, branch)
         at = _iso(self.clock())
         return sha, Event(
-            eid=make_eid(self.kind, self.instance, ref, prev_sha, "pushed:" + sha),
+            eid=make_eid(self.kind, self.instance, ref, at, "pushed:" + prev_sha + ":" + sha),
             source=self.cfg.get("name", ""), sourceKind=self.kind, at=at, type="branch.pushed", ref=ref,
             url=url, actor=actor, me=self._is_me(actor), title="%s %s" % (repo, branch),
             quote=cap_quote(_first_line(msg) or sha, self.quote_chars),
@@ -393,6 +402,9 @@ class GitLabSource(Source):
                 full = False
                 for it in self._list(repo, since):
                     pr = self._norm(repo, it)
+                    key = str(pr["number"])
+                    if not pr["updatedAt"] and key in known and self._remember(pr) == known[key]:
+                        continue
                     if pr["updatedAt"] == rc.get("updatedAt") and pr["number"] in done_ids:
                         continue
                     evs = self._changes(pr, known.get(str(pr["number"])), since)
@@ -400,10 +412,11 @@ class GitLabSource(Source):
                         full = True
                         break
                     events.extend(evs)
-                    known[str(pr["number"])] = self._remember(pr)
-                    if pr["updatedAt"] != last_at:
-                        last_at, last_ids = pr["updatedAt"], []
-                    last_ids.append(pr["number"])
+                    known[key] = self._remember(pr)
+                    if pr["updatedAt"]:
+                        if pr["updatedAt"] != last_at:
+                            last_at, last_ids = pr["updatedAt"], []
+                        last_ids.append(pr["number"])
                 if last_at:
                     rc["updatedAt"], rc["ids"] = last_at, sorted(set(last_ids))
                 else:

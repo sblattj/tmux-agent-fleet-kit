@@ -389,9 +389,14 @@ class GitHubSource(Source):
             r, o = p.get("review") or {}, p.get("pull_request") or {}
             state = (r.get("state") or "").lower()
             ref = "%s#%s" % (repo, o.get("number"))
-            return self._event(repo, ref, at, "pr.review.%s" % (state or action), actor, r.get("submitted_at") or at,
-                               "review.%s" % r.get("id"), url=r.get("html_url") or o.get("html_url") or "",
-                               title=o.get("title"), quote=r.get("body") or state, fields={"state": state})
+            dismissed = action == "dismissed" or state == "dismissed"
+            change = "review.%s" % r.get("id")
+            if dismissed:
+                change += ".dismissed"
+            return self._event(repo, ref, at, "pr.review.%s" % ("dismissed" if dismissed else state or action),
+                               actor, ONCE if dismissed else r.get("submitted_at") or at, change,
+                               url=r.get("html_url") or o.get("html_url") or "", title=o.get("title"),
+                               quote=r.get("body") or state, fields={"state": "dismissed" if dismissed else state})
 
         if t == "ReleaseEvent":
             r = p.get("release") or {}
@@ -408,7 +413,9 @@ class GitHubSource(Source):
             commits = p.get("commits") or []
             msg = (commits[-1].get("message") if commits else "") or ""
             commit_at = (p.get("head_commit") or {}).get("timestamp")
-            return self._event(repo, "%s@%s" % (repo, branch), at, "push", actor, head, "push:%s" % branch,
+            occurrence = p.get("push_id") or e.get("id") or p.get("before") or head
+            return self._event(repo, "%s@%s" % (repo, branch), at, "push", actor, occurrence,
+                               "push:%s:%s" % (branch, head),
                                url="%s/commit/%s" % (html, head) if head else html, title=branch,
                                quote=msg or "pushed %s to %s" % (head[:12], branch),
                                fields={"branch": branch, "head": head, "before": p.get("before"), "commitAt": commit_at})
@@ -471,12 +478,22 @@ class GitHubSource(Source):
         if t == "PushEvent":
             # Push hook commits have timestamps, but those date the commits, not the ref update.
             at = _iso(self.clock())
+        elif t == "PullRequestReviewEvent":
+            review = p.get("review") or {}
+            dismissed = p.get("action") == "dismissed" or (review.get("state") or "").lower() == "dismissed"
+            at = ((p.get("pull_request") or {}).get("updated_at") if dismissed else review.get("submitted_at"))
+            at = at or _iso(self.clock())
+        elif t in ("IssueCommentEvent", "PullRequestReviewCommentEvent"):
+            comment = p.get("comment") or {}
+            at = (comment.get("updated_at") if p.get("action") == "edited" else comment.get("created_at"))
+            at = at or _iso(self.clock())
         else:
             o = (p.get("pull_request") or p.get("issue") or p.get("comment") or p.get("review") or
                  p.get("release") or {})
             at = (o.get("submitted_at") or o.get("updated_at") or o.get("published_at") or
                   o.get("timestamp") or _iso(self.clock()))
         ev = self.map_event({"type": t, "payload": p, "repo": {"name": repo},
+                             "id": _h(headers, "x-github-delivery"),
                              "actor": {"login": (p.get("sender") or {}).get("login")}, "created_at": at})
         return [ev] if ev else []
 

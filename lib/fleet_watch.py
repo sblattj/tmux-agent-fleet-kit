@@ -861,8 +861,11 @@ class Engine:
     def _stale(self, pool, now, result):
         """#63: open calls whose claim refs match an event of this run, and calls past their recheckAfter, go to
         DECIDE as STALE / RECHECK lines, each once (ledgers in watch/). Exact ref or url match only."""
-        calls = [d for d in mesh.decisions() if stale.is_open(d)]
-        hits = stale.new_stale(os.path.join(self.p["dir"], "stale.jsonl"), stale.match(calls, pool, now), now)
+        def record_changes(rows):
+            calls = [row for row in rows if stale.is_open(row)]
+            ledger = os.path.join(self.p["dir"], "stale.jsonl")
+            return calls, stale.new_stale(ledger, stale.match(calls, pool, now), now)
+        calls, hits = mesh._with_decisions(record_changes, write=False)
         ledger = os.path.join(self.p["dir"], "recheck.jsonl")
         send, notes, refreshed = [], {}, 0
         for c in stale.recheck_unflagged(ledger, stale.recheck_due(calls, now)):
@@ -896,9 +899,11 @@ class Engine:
         def fn(r):
             subj = r.get("subject")
             if (r.get("status") != "open" or stale.due_iso(r) != was or not isinstance(subj, dict)
-                    or subj.get("ref") != ref):
+                    or subj.get("ref") != ref or mesh.decision_version(r) != mesh.decision_version(call)):
                 raise ValueError("changed")
-            r["refreshedAt"], r["refreshedBy"] = at, WATCH_NAME
+            if stale.current_fact_changes(r):
+                raise ValueError("claims changed")
+            stale.record_refresh(r, at, WATCH_NAME)
             r.pop("recheckAfter", None)
             subj["pinnedAt"] = at
         try:

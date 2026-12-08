@@ -222,11 +222,12 @@ import sys
 config, expected, root, home = sys.argv[1:]
 Path(expected).write_bytes(Path(config).read_bytes()
     .replace(b"/old-kit/lib/", (root + "/lib/").encode())
-    .replace(b"/old-state", (home + "/.local/state/fleet").encode()))
+    .replace(b"/old-state", (home + "/.local/state/fleet").encode())
+    .replace(b'["FLEET_NAME"]', b'["FLEET_NAME", "FLEET_ROLE", "FLEET_DECIDE"]'))
 PY
 inst "$h" codex.sh >/dev/null 2>&1
 eq "#421: upgrade of a legacy entry exits 0" "$?" 0
-check "#421: upgrade changes only the old mesh path and state in place" cmp -s "$cfg" "$tmp/codex-expected"
+check "#421: upgrade changes the mesh path, state and forwarded identity in place" cmp -s "$cfg" "$tmp/codex-expected"
 inst "$h" codex.sh --uninstall >/dev/null 2>&1
 eq "#421: removal of a legacy entry exits 0" "$?" 0
 check "#421: removal of a legacy entry keeps unrelated tables and multiline strings" cmp -s "$cfg" "$tmp/codex-original"
@@ -251,7 +252,7 @@ eq "codex: end marker once" "$(count 'fleet-rules:end' "$md")" 1
 check "codex: placeholder substituted" grep -q 'DESKX' "$md"
 check "codex: config points to the current fleet mesh server" grep -Fxq "args = [\"$ROOT/lib/fleet_mesh.py\", \"serve\"]" "$cfg"
 check "codex: config sets the default fleet state" grep -Fxq "FLEET_STATE = \"$h/.local/state/fleet\"" "$cfg"
-eq "codex: env_vars forwarded once" "$(count 'env_vars = ["FLEET_NAME", "FLEET_ROLE"]' "$cfg")" 1
+eq "codex: env_vars forwarded once" "$(count 'env_vars = ["FLEET_NAME", "FLEET_ROLE", "FLEET_DECIDE"]' "$cfg")" 1
 check "codex: env_vars sits under [mcp_servers.fleet]" bash -c "awk '/^\\[/{s=(\$0==\"[mcp_servers.fleet]\")} s&&/env_vars/{f=1} END{exit !f}' \"\$1\"" _ "$cfg"
 eq "codex: trust header once" "$(count "[projects.\"$projreal\"]" "$cfg")" 1
 check "codex: trust_level trusted written" grep -q 'trust_level = "trusted"' "$cfg"
@@ -282,7 +283,7 @@ eq "codex.sh second run exits 0" "$rc" 0
 eq "codex: second run leaves config.toml byte-identical" "$(cksum < "$cfg")" "$before"
 eq "codex: markers once after second run" "$(count 'fleet-rules:begin' "$md")" 1
 eq "codex: CLI did not rewrite config across two installs" "$(count 'codex mcp add' "$STUB_LOG")" 0
-eq "codex: env_vars still once after second run" "$(count 'env_vars = ["FLEET_NAME", "FLEET_ROLE"]' "$cfg")" 1
+eq "codex: env_vars still once after second run" "$(count 'env_vars = ["FLEET_NAME", "FLEET_ROLE", "FLEET_DECIDE"]' "$cfg")" 1
 eq "codex: trust header still once after second run" "$(count "[projects.\"$projreal\"]" "$cfg")" 1
 
 h=$(newhome codex-dry)

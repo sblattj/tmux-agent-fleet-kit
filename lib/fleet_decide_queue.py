@@ -373,7 +373,7 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True):
             return False
         if upkeep:
             return upkeep(rows[cid], now)["state"] == "fresh"
-        return not cards[cid]["stale"] and not decisions.current_fact_changes(rows[cid], stale_facts.get(cid, []))
+        return not cards[cid]["stale"] and not stale.current_fact_changes(rows[cid], stale_facts.get(cid, []))
 
     for cid, card in cards.items():
         card["stale"] = not fresh(cid)

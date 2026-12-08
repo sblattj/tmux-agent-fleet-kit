@@ -80,7 +80,10 @@ def parse_time(s):
             i += 1
         frac, tail = rest[:i], rest[i:]
         s = head + "." + (frac + "000000")[:6] + tail
-    d = _dt.datetime.fromisoformat(s)
+    try:
+        d = _dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
     if d.tzinfo is None:
         d = d.replace(tzinfo=_dt.timezone.utc)
     return d.astimezone(_dt.timezone.utc)
@@ -307,7 +310,9 @@ class BitbucketSource(Source):
             pages += 1
             for pr in data.get("values") or []:
                 upd = parse_time(pr.get("updated_on"))
-                if upd is None or upd < since_dt or (upd == since_dt and pr.get("id") in at_since):
+                if upd is None and str(pr.get("id")) in prs:
+                    continue
+                if upd is not None and (upd < since_dt or (upd == since_dt and pr.get("id") in at_since)):
                     continue  # the q filter is second-precision; this is the full-precision check
                 try:
                     evs = self._pr_events(repo, pr, prs, since_dt)
@@ -315,10 +320,11 @@ class BitbucketSource(Source):
                     done = True
                     break
                 events.extend(evs)
-                if pr.get("updated_on") == new_since or parse_time(new_since) == upd:
-                    new_ids.append(pr.get("id"))
-                else:
-                    new_since, new_ids = pr.get("updated_on"), [pr.get("id")]
+                if upd is not None:
+                    if parse_time(new_since) == upd:
+                        new_ids.append(pr.get("id"))
+                    elif upd > parse_time(new_since):
+                        new_since, new_ids = pr.get("updated_on"), [pr.get("id")]
                 if len(events) >= self.max_events:
                     done = True
                     break
@@ -333,7 +339,7 @@ class BitbucketSource(Source):
                     continue
                 old = branches.get(b)
                 if old and tgt.get("hash") and tgt.get("hash") != old:
-                    events.append(self._branch_event(repo, b, tgt))
+                    events.append(self._branch_event(repo, b, tgt, before=old, occurrence=self.now()))
                 branches[b] = tgt.get("hash")
         return {"since": new_since, "ids": sorted(set(new_ids), key=str), "prs": prs, "branches": branches}
 
@@ -432,7 +438,13 @@ class BitbucketSource(Source):
         evs = []
         created = parse_time(full.get("created_on"))
         if prev is None and created is not None and created >= since_dt:
-            evs.append(self._opened(repo, full))
+            opened = self._opened(repo, full)
+            updated = parse_time(full.get("updated_on"))
+            if updated != created:
+                observed = iso_utc(full.get("updated_on")) if updated and updated > created else ""
+                opened.fields["changeAt"] = observed
+                opened.eid = make_eid(KIND, self.instance, opened.ref, observed or opened.at, "first-observed")
+            evs.append(opened)
         reviewers = [self._uid(u) for u in (full.get("reviewers") or [])]
         me_reviewer = full.get("state") == "OPEN" and any(self._is_me(u) for u in (full.get("reviewers") or []))
         if me_reviewer and not (prev or {}).get("meReviewer"):
@@ -446,6 +458,10 @@ class BitbucketSource(Source):
         if not evs:
             evs.append(self._ev(repo, full, "pr.updated", full.get("updated_on"), "updated", full.get("updated_on"),
                                 full.get("author")))
+        if prev is None and not parse_time(full.get("updated_on")):
+            for ev in evs:
+                if not parse_time(ev.at):
+                    ev.at = self.now()
         evs.sort(key=lambda e: e.at)
         if full.get("state") == "OPEN":
             prs[key] = {"state": "OPEN", "head": head, "reviewers": reviewers, "meReviewer": bool(me_reviewer)}
@@ -457,18 +473,18 @@ class BitbucketSource(Source):
         data = self._get(self._repo_url(repo, "refs", "branches", branch))
         return data.get("target") or {}
 
-    def _branch_event(self, repo, branch, tgt, actor_user=None):
+    def _branch_event(self, repo, branch, tgt, actor_user=None, *, before=None, occurrence=None):
         ref = "%s@%s" % (repo, branch)
         author = tgt.get("author") or {}
         user = actor_user or author.get("user") or {}
         actor = self._actor(user) or (author.get("raw") or "")
         href = (((tgt.get("links") or {}).get("html") or {}).get("href")) or "%s/%s/commits/%s" % (self.web, repo, tgt.get("hash"))
         return Event(
-            eid=make_eid(KIND, self.instance, ref, tgt.get("hash") or "", "pushed"),
+            eid=make_eid(KIND, self.instance, ref, occurrence or before or "", "pushed:" + (tgt.get("hash") or "")),
             source=self.cfg.get("name") or KIND, sourceKind=KIND, at=self.now(), type="branch.pushed",
             ref=ref, url=href, actor=actor, me=self._is_me(user), title="%s %s" % (repo, branch),
             quote=cap_quote((tgt.get("message") or "").strip()),
-            fields={"repo": repo, "branch": branch, "to": tgt.get("hash") or "",
+            fields={"repo": repo, "branch": branch, "from": before, "to": tgt.get("hash") or "",
                     "commitAt": iso_utc(tgt.get("date"))},
             tags=[])
 
@@ -508,7 +524,9 @@ class BitbucketSource(Source):
             for ch in ((p.get("push") or {}).get("changes") or []):
                 new = ch.get("new") or {}
                 if new.get("type") == "branch" and new.get("name") in self.branches and new.get("target"):
-                    out.append(self._branch_event(repo, new["name"], new["target"], actor_user=p.get("actor")))
+                    old = ((ch.get("old") or {}).get("target") or {}).get("hash")
+                    out.append(self._branch_event(repo, new["name"], new["target"], actor_user=p.get("actor"),
+                                                  before=old, occurrence=h.get("x-request-uuid")))
             return out
         pr = p.get("pullrequest") or {}
         if not pr.get("id"):

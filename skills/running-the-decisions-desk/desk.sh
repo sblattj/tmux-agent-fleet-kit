@@ -148,6 +148,8 @@ case $cmd in
           fi
         elif [ "$cmd" = _record-answer ]; then
           exit 4
+        else
+          FLEET_DESK_GOAL=$f mesh check "$id" "$a" ${proof[@]+"${proof[@]}"} >/dev/null || exit $?
         fi
         apply --arg id "$id" --arg a "$a" --argjson rt "$rt" --arg chg "Recorded and relayed $id" --arg why "human typed answer" \
           "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered\"|.answer=\$a|.answeredAt=\$now) | .decisions += [{id:\"D\(.decisions|length+1)\",at:\$now,item:\$id,decision:\$a,answer:\$a,relayedTo:\$rt}] $log" || exit $?

@@ -208,6 +208,27 @@ class TestGitLabPoll(unittest.TestCase):
         with self.assertRaises(AssertionError):
             run(s, "gitlab_poll1.json", bad)
 
+    def test_first_observation_uses_updated_time_or_receipt(self):
+        import fleet_stale as stale
+        for updated in ("2026-11-20T10:45:00Z", None, "invalid", "2026-11-20T09:30:00Z"):
+            with self.subTest(updated=updated):
+                s = make()
+                s.clock = lambda: epoch("2026-11-20T11:00:00Z")
+                row = {"iid": 17, "state": "opened", "title": "First look", "sha": "a" * 40,
+                       "created_at": "2026-11-20T09:45:00Z", "updated_at": updated}
+                s._get = lambda path, query=None: (({}, {}) if "/branches/" in path else ([row], {}))
+                initial = {"repos": {"acme/widget": {"updatedAt": "2026-11-20T09:00:00Z"}}}
+                events, cursor, _ = s.poll(initial)
+                call = {"id": "Q1", "at": "2026-11-20T10:00:00Z",
+                        "claims": [{"id": "c1", "refs": ["acme/widget!17"]}]}
+                now = stale.parse_iso("2026-11-20T11:00:00Z")
+                if not updated or updated == "invalid" or updated.endswith("09:30:00Z"):
+                    expected = "2026-11-20T11:00:00Z"
+                else:
+                    expected = updated
+                self.assertEqual([hit["at"] for hit in stale.match([call], events, now)], [expected])
+                self.assertEqual(s.poll(cursor)[0], [])
+
     def test_max_events_per_poll_stops_cursor(self):
         s = make(maxEventsPerPoll=2)
         (events, cur, _n), rp = run(s, "gitlab_poll1.json", None)
@@ -259,6 +280,17 @@ class TestGiteaPoll(unittest.TestCase):
         self.assertEqual(sha, "b" * 40)
         self.assertEqual(event.at, "2026-11-20T11:00:00Z")
         self.assertEqual(event.fields["commitAt"], "2026-11-19T10:00:00Z")
+
+    def test_repeated_branch_transition_has_a_new_identity(self):
+        s = make(flavor="gitea")
+        head = "a" * 40
+        s._get = lambda path: ({"commit": {"id": head}}, {})
+        s.clock = lambda: epoch("2026-11-20T10:45:00Z")
+        _, first = s._branch("acme/widget", "main", "b" * 40)
+        s.clock = lambda: epoch("2026-11-20T11:00:00Z")
+        _, again = s._branch("acme/widget", "main", "b" * 40)
+        self.assertNotEqual(first.eid, again.eid)
+        self.assertIsNone(s._branch("acme/widget", "main", head)[1])
 
     def test_control_merged_flag_not_state(self):
         """Control: Gitea has no state 'merged'; with merged=false the same closed PR maps to pr.closed."""

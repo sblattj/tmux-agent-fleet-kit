@@ -147,7 +147,9 @@ def match(calls, events, now=None):
         if not is_open(call) or not call.get("id"):
             continue
         refs = claim_refs(call)
-        if not refs:
+        subject = call.get("subject")
+        pinned = norm_ref(subject.get("ref")) if isinstance(subject, dict) else None
+        if not refs and not pinned:
             continue
         opened = parse_iso(call.get("at"))
         for ev in events:
@@ -157,12 +159,18 @@ def match(calls, events, now=None):
             keys = event_keys(ev)
             if not keys:
                 continue
-            source_at = _get(ev, "at")
+            fields = _get(ev, "fields") or {}
+            source_at = fields.get("changeAt", _get(ev, "at")) if isinstance(fields, dict) else _get(ev, "at")
             event_time = parse_iso(source_at)
             at = event_time or received
             if opened and at < opened:
                 continue  # the call was asked after this change: its claims already saw it
-            for k, ref in refs:
+            event_type = str(_get(ev, "type") or "changed")
+            matched_refs = refs
+            if (pinned in keys and event_type.startswith(("pr.comment", "pr.review", "pr.approved", "pr.changes_requested"))
+                    and not any(ref == pinned for _, ref in refs)):
+                matched_refs = refs + [("subject", pinned)]
+            for k, ref in matched_refs:
                 if ref not in keys:
                     continue
                 key = (call["id"], k, ref)
@@ -171,7 +179,7 @@ def match(calls, events, now=None):
                 if previous_time and previous_time > at:
                     continue
                 hits[key] = {"id": call["id"], "from": call.get("from"), "claim": k, "ref": ref, "eid": eid,
-                             "type": _get(ev, "type") or "changed", "at": source_at if event_time else iso(received),
+                             "type": event_type, "at": source_at if event_time else iso(received),
                              "url": _get(ev, "url") or ""}
     return sorted(hits.values(), key=lambda h: (_idnum(h["id"]), _idnum(h["claim"]), h["claim"], h["ref"]))
 
@@ -665,6 +673,36 @@ def stale_by_call(ledger_path, open_ids=None):
         hits[key] = (event, {field: row.get(field) for field in fields if field in row or field != "eventAt"})
     return {cid: sorted((row for _, row in hits.values()), key=lambda row: (str(row["claim"] or ""), row["ref"] or ""))
             for cid, hits in out.items()}
+
+
+def facts_refreshed_at(row):
+    """A WATCH pin check does not verify the claims that support the call."""
+    if row.get("refreshedBy") == "WATCH":
+        return row.get("factsRefreshedAt")
+    return row.get("factsRefreshedAt", row.get("refreshedAt"))
+
+
+def record_refresh(row, at, by, *, checked_claims=False):
+    """Restart the TTL while retaining the facts baseline unless the asker rechecked it."""
+    if checked_claims:
+        row.pop("factsRefreshedAt", None)
+    else:
+        row["factsRefreshedAt"] = facts_refreshed_at(row)
+    row["refreshedAt"], row["refreshedBy"] = at, by
+
+
+def current_fact_changes(row, hits=None):
+    if hits is None:
+        cid = row.get("id")
+        hits = stale_by_call(ledger_paths(_mesh().state_dir())["stale"], {cid}).get(cid, [])
+    opened = parse_iso(row.get("at"))
+    refreshed = parse_iso(facts_refreshed_at(row))
+    current = []
+    for hit in hits:
+        when = parse_iso(hit.get("eventAt")) or parse_iso(hit.get("at"))
+        if when and (not opened or when >= opened) and (not refreshed or when > refreshed):
+            current.append(hit)
+    return current
 
 
 def candidates(ledger_path, open_ids):

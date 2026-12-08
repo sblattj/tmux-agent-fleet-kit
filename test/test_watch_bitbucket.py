@@ -413,8 +413,7 @@ class Webhook(unittest.TestCase):
         cases = [("pullrequest:fulfilled", "pullrequest-fulfilled.json", "pr.merged"),
                  ("pullrequest:approved", "pullrequest-approved.json", "pr.approved"),
                  ("pullrequest:comment_created", "pullrequest-comment_created.json", "pr.comment"),
-                 ("pullrequest:changes_request_created", "pullrequest-changes_request_created.json", "pr.changes_requested"),
-                 ("repo:push", "repo-push.json", "branch.pushed")]
+                 ("pullrequest:changes_request_created", "pullrequest-changes_request_created.json", "pr.changes_requested")]
         for key, name, type_ in cases:
             evs = self.hook(key, name)
             self.assertEqual([e.type for e in evs], [type_], key)
@@ -422,7 +421,49 @@ class Webhook(unittest.TestCase):
             self.assertEqual(W.validate_event(evs[0].to_dict()), [])
         created = self.hook("pullrequest:created", "pullrequest-created.json")
         self.assertEqual([e.type for e in created], ["pr.opened", "pr.review_requested"])
-        self.assertTrue(all(e.eid in self.poll_eids for e in created))
+        self.assertIn(created[1].eid, self.poll_eids)
+        observed = next(e for e in self.poll_eids.values() if e.type == "pr.opened")
+        self.assertNotEqual(created[0].eid, observed.eid)
+        self.assertEqual(created[0].at, observed.at)
+        self.assertEqual(observed.fields["changeAt"], "2026-11-20T10:15:00Z")
+
+    def test_first_observation_uses_updated_time_or_receipt(self):
+        import fleet_stale as stale
+        for updated in ("2026-11-20T10:45:00Z", None, "invalid"):
+            with self.subTest(updated=updated):
+                src = make_source()
+                pr = {"id": 18, "state": "OPEN", "title": "First look", "created_on": "2026-11-20T09:45:00Z",
+                      "updated_on": updated}
+                def get(url):
+                    if url.endswith("/activity"):
+                        return {"values": []}
+                    if url.endswith("/18"):
+                        return pr
+                    if url == BRANCH_URL:
+                        return {}
+                    return {"values": [pr]}
+                src._get = get
+                events = []
+                cursor = src._poll_repo("acme/widget", {"since": "2026-11-20T09:00:00Z"}, events)
+                call = {"id": "Q1", "at": "2026-11-20T10:00:00Z",
+                        "claims": [{"id": "c1", "refs": ["acme/widget#18"]}]}
+                now = stale.parse_iso("2026-11-20T11:00:00Z")
+                expected = updated if updated and updated != "invalid" else "2026-11-20T11:00:00Z"
+                self.assertEqual([hit["at"] for hit in stale.match([call], events, now)], [expected])
+                replay = []
+                src._poll_repo("acme/widget", cursor, replay)
+                self.assertEqual(replay, [])
+
+    def test_repeated_branch_destination_is_a_new_push(self):
+        src = make_source()
+        body = fx("webhook/repo-push.json")
+        def event(request):
+            headers = {"x-event-key": "repo:push", "x-request-uuid": request}
+            return src.accept_webhook(headers, body)[0]
+        first = event("earlier-push")
+        second = event("return-to-head")
+        self.assertNotEqual(first.eid, second.eid)
+        self.assertEqual(event("return-to-head").eid, second.eid)
 
     def test_unwatched_repo_and_unknown_key_make_nothing(self):
         body = json.loads(fx("webhook/pullrequest-fulfilled.json"))

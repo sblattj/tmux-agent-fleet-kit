@@ -1363,6 +1363,111 @@ class TestDecideQueue(Base):
                 self.assertIn("In OUTBOX, type send", denied.stderr)
                 self.assertEqual(self.log_lines(), [])
 
+    def test_changed_claim_refuses_every_answer_route(self):
+        stale = decisions.stale
+        ref = "example/widget#1"
+        row = self.opened("Q10", claims=[{"id": "c1", "text": "Relevant change", "refs": [ref]}])
+        ledger = Path(self.state, "watch", "stale.jsonl")
+        self.run_ok([GOAL, "new", self.goal, "--goal", "Run the decisions desk"])
+        goal = json.loads(Path(self.goal).read_text())
+        mesh_script = str(Path(ROOT, "lib/fleet_mesh.py"))
+        for route in ("mcp", "mark", "desk", "pick", "text", "queue"):
+            with self.subTest(route=route):
+                ledger.unlink(missing_ok=True)
+                self.store_rows()
+                Path(self.goal).write_text(json.dumps(dict(goal, openCalls=[row])))
+                previous_answers = self.answers_in("lane-a")
+                previous_log = self.log_lines()
+                receipt = self.receipt()
+                version = decisions.mesh.decision_version(row)
+                now = stale.utcnow()
+                event = {"ref": ref, "eid": "changed", "type": "pr.review", "at": stale.iso(now)}
+                self.assertEqual(len(stale.new_stale(str(ledger), stale.match([row], [event], now), now)), 1)
+                if route == "mcp":
+                    result = self.mcp("decision_answer", caller={}, id="Q10", answer="a", version=version)
+                    self.assertTrue(result["isError"], result)
+                    self.assertIn("changed facts", result["content"][0]["text"])
+                else:
+                    if route == "mark":
+                        result = self.sh([sys.executable, mesh_script, "decision", "mark", "Q10",
+                                          "a", "--version", version])
+                    elif route == "desk":
+                        result = self.fleet("desk", "answer", "Q10", "a", "--version", version)
+                    elif route == "queue":
+                        result = self.operator_input("Q10a", receipt)
+                    else:
+                        option = ("a",) if route == "pick" else ("--text", "keep it")
+                        result = self.fleet("pick", "Q10", "--version", version, *option)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("changed", result.stdout + result.stderr)
+                self.assertEqual(self.rows()["Q10"]["status"], "open")
+                self.assertEqual(self.answers_in("lane-a"), previous_answers)
+                self.assertEqual(self.log_lines(), previous_log)
+        result = self.sh([sys.executable, mesh_script, "decision", "mark", "Q10", "already handled",
+                          "answered-elsewhere"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.rows()["Q10"]["status"], "answered-elsewhere")
+        self.store_rows()
+        result = self.fleet("overtaken", "Q10", "--reason", "The premise changed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.rows()["Q10"]["status"], "overtaken")
+
+    def test_legacy_desk_only_answer_checks_changed_facts(self):
+        stale = decisions.stale
+        ref = "example/widget#1"
+        row = self.opened("Q10", claims=[{"id": "c1", "text": "Relevant change", "refs": [ref]}])
+        self.run_ok([GOAL, "new", self.goal, "--goal", "Run the decisions desk"])
+        goal = json.loads(Path(self.goal).read_text())
+        Path(self.goal).write_text(json.dumps(dict(goal, openCalls=[row])))
+        ledger = Path(self.state, "watch", "stale.jsonl")
+        now = stale.utcnow()
+        event = {"ref": ref, "eid": "changed", "type": "pr.review", "at": stale.iso(now)}
+        self.assertEqual(len(stale.new_stale(str(ledger), stale.match([row], [event], now), now)), 1)
+        result = self.fleet("desk", "answer", "Q10", "a")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("changed facts", result.stderr)
+        self.assertEqual(self.log_lines(), [])
+        ledger.unlink()
+        result = self.fleet("desk", "answer", "Q10", "a")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_outbox_ordinary_questions_use_explicit_false(self):
+        self.roster["OUTBOX"] = {"role": "outbox"}
+        self.write_roster()
+        outbox = Path(self.state, "outbox")
+        outbox.mkdir()
+        approvals = outbox / "approvals.jsonl"
+        approvals.write_text("")
+        for fields, allowed in (({"sendApproval": False}, True), ({}, False),
+                                ({"sendApproval": True}, False),
+                                ({"sendApproval": False, "outboxDraftId": "D12"}, False)):
+            with self.subTest(fields=fields):
+                opened = self.mcp("decision_open", caller={"FLEET_NAME": "OUTBOX", "FLEET_ROLE": "outbox"},
+                                  question="Which wording for D12?", options=["Short", "Detailed"], **fields)
+                self.assertFalse(opened["isError"], opened)
+                cid = re.search(r"opened (Q\d+)", opened["content"][0]["text"])[1]
+                row = self.rows()[cid]
+                if allowed:
+                    self.assertIs(row["sendApproval"], False)
+                picked = self.fleet("pick", cid, "a")
+                self.assertEqual(picked.returncode == 0, allowed, picked.stderr)
+        opened = self.fleet("ask", "Which recipient?", "--source", "OUTBOX", "--send-approval", "false",
+                            "--options", "Team,Owner")
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        cid = re.search(r"opened (Q\d+)", opened.stdout)[1]
+        self.assertIs(self.rows()[cid]["sendApproval"], False)
+        self.assertFalse(self.mcp("decision_answer", caller={}, id=cid, answer="a")["isError"])
+        self.assertEqual(list(outbox.iterdir()), [approvals])
+        self.assertEqual(approvals.read_text(), "")
+
+    def test_marked_send_can_be_declined_without_approving_a_draft(self):
+        self.opened("Q10", sendApproval=True, outboxDraftId="D12")
+        self.store_rows()
+        result = self.fleet("pick", "Q10", "--refuse", "Leave it staged")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.rows()["Q10"]["answerKind"], "refuse")
+        self.assertFalse(Path(self.state, "outbox").exists())
+
     def test_watch_delayed_events_use_source_time_through_pick(self):
         stale = decisions.stale
         ref = "example/widget#1"
