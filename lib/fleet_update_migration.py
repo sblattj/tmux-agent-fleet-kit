@@ -862,7 +862,7 @@ def way_back(roots, root, rolled_back=False):
     if not commands:
         return [f"{start} The earlier version was not found there; install it again to go back."]
     return [f"{start} To go back to the earlier version, run:", *(f"  {line}" for line in commands),
-            *(["  fleet rules refresh"] if rolled_back else ["Run fleet update again only after solving the reason above."])]
+            *(["  fleet rules refresh"] if rolled_back else ["Run the update again only after solving the reason above."])]
 
 
 def detached(argv):
@@ -916,6 +916,8 @@ def main(argv=None):
         if args.dry_run or args.check or args.worker:
             if args.worker:
                 def terminate(number, _frame):
+                    for sig in (signal.SIGTERM, signal.SIGINT):  # Ctrl-C arrives twice, from the terminal and the updater
+                        signal.signal(sig, signal.SIG_IGN)
                     raise Interrupted(number)
                 signal.signal(signal.SIGTERM, terminate)
                 signal.signal(signal.SIGINT, terminate)

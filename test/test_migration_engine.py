@@ -23,6 +23,7 @@ import fleet_browser_job  # noqa: E402
 import fleet_call_probes  # noqa: E402
 import fleet_inbox  # noqa: E402
 import fleet_live_nudge  # noqa: E402
+import fleet_migration_install  # noqa: E402
 import fleet_migration_settings as settings  # noqa: E402
 import fleet_pr_lanes  # noqa: E402
 import fleet_update_migration as core  # noqa: E402
@@ -341,6 +342,38 @@ class List(Case):
         self.assertNotIn("migration", self.ls(False))
         self.run_it()
         self.assertNotIn("migration", self.ls(True))
+
+
+class Refresh(Case):
+    modules = ("fleet_migration_install",)
+
+    def test_outdated_rules_are_seen_and_refreshed(self):
+        home = self.state.parent
+        kit = home / "kit"
+        shutil.copytree(ROOT, kit, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__", "test", "docs"))
+        rules = self.config / "AGENTS.fleet.md"
+        os.environ["FLEET_PREFIX"] = str(home / ".local")
+        (home / ".local/bin").mkdir(parents=True)
+        self.put("config/rules.env", "FLEET_HUMAN='A Person'\nFLEET_DECIDE='DECIDE'\nFLEET_ROUTE='ROUTE'\n")
+        rules.write_text("outdated\n")
+        unit, = fleet_migration_install.units(core.Ctx(core.Roots(), kit, "apply"))
+        unit.preflight()
+        self.assertFalse(unit.done())
+        self.assertEqual(rules.read_text(), "outdated\n")
+        unit.apply()
+        self.assertTrue(unit.done())
+        self.assertIn("A Person", rules.read_text())
+        rules.write_text("outdated\n")
+        self.assertFalse(unit.done())
+
+    def test_unreadable_name_refuses_before_any_change(self):
+        self.put("config/rules.env", "FLEET_HUMAN=$(touch ran)\n")
+        (self.config / "AGENTS.fleet.md").write_text("outdated\n")
+        before = self.files()
+        with self.assertRaisesRegex(core.Refusal, "rules.env"):
+            self.run_it()
+        self.assertEqual(self.files(), before)
+        self.assertFalse(self.path("state/migration-1.0/backup.json").exists())
 
 
 class LiveDesks(unittest.TestCase):

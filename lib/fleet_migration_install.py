@@ -13,7 +13,7 @@ class Refresh(core.Unit):
         if code:
             reason = (err or out).strip() or "no reason given"
             raise core.Refusal(f"the fleet rules cannot be refreshed: {reason}; correct it and run the update again")
-        return [line for line in out.splitlines() if line.startswith(("would write:", "would remove:"))]
+        return [line for line in out.splitlines() if line.startswith(("[dry-run] would write:", "[dry-run] would remove:"))]
 
     def preflight(self):
         self.left(self.ctx.tree)

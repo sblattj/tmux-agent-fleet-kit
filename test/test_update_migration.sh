@@ -63,7 +63,10 @@ if sys.argv[1:] == ["--fixture-writer"]:
     assert (state / "writer-proceed").exists(), "writer was not released"
     for fd in (1, 2):
         for _ in range(32):
-            os.write(fd, b"ongoing migration\n" * 200)
+            try:
+                os.write(fd, b"ongoing migration\n" * 200)
+            except OSError:  # a hook has to go on without its terminal; the updater doesn't read for it
+                pass
     (state / "migrated").write_text("complete\n")
     sys.exit(0)
 
@@ -115,7 +118,12 @@ if not args.dry_run:
         def stop(_signum, _frame):
             child.terminate()
         signal.signal(signal.SIGTERM, stop)
-        raise SystemExit(child.wait())
+        status = child.wait()
+        if status == 143:  # stopped: what it says last has to be there before the updater's own line
+            time.sleep(0.5)
+            print("last line of the hook", flush=True)
+            print("last error of the hook", file=sys.stderr, flush=True)
+        raise SystemExit(status)
     if (settings / "pause").exists():
         (state / "child-pid").write_text(str(os.getpid()) + "\n")
         time.sleep(30)
@@ -693,6 +701,8 @@ try:
         until(reaped, "interrupted updater did not exit")
         assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 130, (status, output)
         assert output.count(b"migration interrupted (exit 130)") == 1, output
+        order = [output.find(text) for text in (b"last line of the hook", b"last error of the hook", b"migration interrupted")]
+        assert -1 not in order and order == sorted(order), output
         assert not done.exists(), "migration completed after Ctrl-C"
     else:
         if mode == "pane-close":
