@@ -2983,13 +2983,17 @@ def next_decision_id(rows):
     return "Q%d" % (hi + 1)
 
 
-def _locked_rows(f):
+def _locked_rows(f, *, opaque=None):
     f.seek(0)
     rows = []
     for ln in f.read().split("\n"):
         if ln.strip():
             try:
-                rows.append(decode_json(ln))
+                rows.append(json.loads(ln))
+            except RecursionError:
+                if opaque is not None:
+                    # A different JSON decoder may still be able to read this row.
+                    opaque.setdefault(len(rows), []).append(ln + "\n")
             except ValueError:
                 pass
     return rows
@@ -2998,14 +3002,31 @@ def _locked_rows(f):
 def _with_decisions(fn, write=True):
     """Run fn(rows) under the decisions.jsonl lock; rewrite the file when write. Returns fn's result."""
     path = _decisions_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a+") as f:
+    if write:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        stream = open(path, "a+" if write else "r", newline="")
+    except FileNotFoundError:
+        if write:
+            raise
+        # Without a decision file there are no existing calls to match.
+        return fn([])
+    with stream as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
         try:
-            rows = _locked_rows(f)
+            opaque = {} if write else None
+            rows = _locked_rows(f, opaque=opaque)
             out = fn(rows)
             if write:
-                text = "".join(json.dumps(r) + "\n" for r in rows)  # before truncate: a row may fail to serialize (#472)
+                # Prepare the replacement before truncating. Keep unreadable rows
+                # at their original positions without passing them to the update.
+                parts = []
+                for index, row in enumerate(rows):
+                    parts.extend(opaque.pop(index, ()))
+                    parts.append(json.dumps(row) + "\n")
+                for lines in opaque.values():
+                    parts.extend(lines)
+                text = "".join(parts)
                 f.seek(0)
                 f.truncate()
                 f.write(text)

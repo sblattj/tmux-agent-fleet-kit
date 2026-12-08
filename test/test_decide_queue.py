@@ -503,7 +503,9 @@ class TestDecideQueue(Base):
         self.assertEqual(picked.returncode, 0, picked.stdout + picked.stderr)
         self.assertEqual(len(self.answers_in("lane-a")), 1)
         log = decisions.latest_log()["Q10"]
-        self.assertEqual(log["deliveryId"], self.rows()["Q10"]["answerDelivery"]["key"])
+        readable, opaque = self.store.read_text().splitlines(keepends=True)
+        self.assertEqual(opaque, nested)
+        self.assertEqual(log["deliveryId"], json.loads(readable)["answerDelivery"]["key"])
 
     def test_invalid_stored_ttl_uses_default_when_answering(self):
         self.opened("Q10", ttl="99999999999d")
