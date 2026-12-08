@@ -29,6 +29,8 @@ import time
 import unicodedata
 import uuid
 
+import fleet_messages_send as messages
+
 # The waiting times, all in seconds. Change them here only.
 FIRST_REMINDER = 4 * 3600     # a draft has waited this long: the first line to DECIDE
 REPEAT_REMINDER = 24 * 3600   # then one line this often until it is sent or dropped
@@ -617,6 +619,11 @@ def read_config(cfg, path):
     apps = send.get("apps", ["teams"])
     if not (isinstance(apps, list) and all(isinstance(x, str) for x in apps)):
         raise ob.Fail("outbox config %s: send.apps must be a list of app names" % path)
+    builtin = send.get("builtin") or []
+    if not (isinstance(builtin, list) and all(x == "messages" for x in builtin)):
+        raise ob.Fail("outbox config %s: send.builtin can only list messages" % path)
+    if set(builtin) & set(apps):
+        raise ob.Fail("outbox config %s: messages can't be in both send.apps and send.builtin" % path)
     codes = send.get("not_delivered_exit") or []
     if not (isinstance(codes, list) and all(type(x) is int and x > 0 for x in codes)):
         raise ob.Fail("outbox config %s: send.not_delivered_exit must be a list of exit codes > 0" % path)
@@ -624,7 +631,25 @@ def read_config(cfg, path):
         raise ob.Fail("outbox config %s: an exit code can't be both unconfirmed and not delivered" % path)
     # on only for a literal true, like send.enabled
     return {"switches": {app: switches.get(app) is True for app in SWITCHED_APPS}, "sendApps": apps,
+            "sendBuiltin": builtin,
             "notDeliveredExit": codes, "copy": {"command": copy.get("command")}}
+
+
+def for_app(cfg, app):
+    """The config a draft for this app is approved and sent with. Only an app in send.builtin has other settings."""
+    if app not in cfg["sendBuiltin"]:
+        return cfg
+    return {**cfg, "notDeliveredExit": [messages.NOT_SENT], "send": {
+        **cfg["send"], "snapshot": True, "command": [messages.BUILTIN, "{approval_file}"],
+        "unconfirmed_exit": [messages.UNCLEAR]}}
+
+
+def sender_argv(command):
+    return [sys.executable, messages.__file__] + command[1:] if command[0] == messages.BUILTIN else command
+
+
+def why_not_sent(command, out):
+    return (command[0] == messages.BUILTIN and messages.reason_of(out)) or "the adapter proved that nothing went out"
 
 
 def way(cfg, app, m=None):
@@ -632,12 +657,20 @@ def way(cfg, app, m=None):
     path = cfg["path"]
     if app not in SWITCHED_APPS:
         return "copy", "the fleet doesn't send %s" % (app or "a draft with no --app")
-    if app not in cfg["sendApps"]:
+    own = app in cfg["sendBuiltin"]
+    if not own and app not in cfg["sendApps"]:
         return "copy", "no send adapter for %s (send.apps in %s)" % (app, path)
     if not cfg["switches"][app]:
         return "copy", "the %s switch is off: set switches.%s to true in %s" % (app, app, path)
     if not cfg["send"]["enabled"]:
         return "copy", "sending is off: set send.enabled to true in %s" % path
+    if own:
+        why = messages.refusal(m)
+        if why:
+            return "copy", why
+        kind = messages.target(m["threadId"])[0] if m is not None else None
+        return "send", "the switch is on and the kit sends it through Messages%s" % (
+            {"person": ", to one person", "group": ", to a group", None: ""}[kind])
     if m is not None and cfg["adapter"]["format"] == "whosaid" and m.get("source") != "adapter":
         return "copy", "this draft isn't in whosaid, so its adapter can't send it"
     return "send", "the switch is on and the adapter is set"
@@ -649,7 +682,7 @@ def cmd_switches(a):
     for app in SWITCHED_APPS + ("email", "slack"):
         how, why = way(cfg, app)
         out.append({"app": app, "switch": cfg["switches"].get(app),
-                    "adapter": app in SWITCHED_APPS and app in cfg["sendApps"] and cfg["send"]["enabled"],
+                    "adapter": app in SWITCHED_APPS and app in cfg["sendApps"] + cfg["sendBuiltin"] and cfg["send"]["enabled"],
                     "way": how, "reason": why})
     if a.json:
         print(json.dumps(out, indent=1))
@@ -1122,9 +1155,10 @@ def ask_unclear(st, waiting, t):
         st["questions"].setdefault(this, {"id": waiting[this]["id"], "first": t, "asked": False})
         st["questions"][this]["first"] = min(st["questions"][this]["first"], t)
     save_state(st)
-    checked, seen, odd_rows, unknown = "no adapter can check the chat", True, set(), set()
+    checked, seen, odd_rows, unknown, own = "no adapter can check the chat", True, set(), set(), []
     try:
         cfg = ob.load_config()
+        own = cfg["sendBuiltin"]
         if cfg["adapter"]["list"]:
             changes, msgs = ob.sync_once(cfg, TICK_ADAPTER_TIMEOUT, TICK_LOCK_WAIT)
             for kind, mid, what in changes:
@@ -1144,7 +1178,8 @@ def ask_unclear(st, waiting, t):
         if not m:
             q["done"] = True  # the check found the message
             continue
-        known = seen and m["id"] not in odd_rows
+        unchecked = m.get("app") in own  # the adapter doesn't look at these chats, so there is nothing to wait for
+        known = unchecked or (seen and m["id"] not in odd_rows)
         if not known and t - q["first"] < CHECK_GRACE:
             continue  # it may work at the next tick
         try:
@@ -1155,6 +1190,7 @@ def ask_unclear(st, waiting, t):
                     "%s Did this message arrive? Draft %s for %s in %s was being sent and nothing confirms it; %s. It is "
                     "never sent again by itself. `not sent` sends nothing: the draft then needs a new preview and a new "
                     "send." % (marker(m["id"], this), m["id"], cell(m.get("chat"), 80) or "?", m.get("app") or "the chat app",
+                               "the fleet can't check this chat" if unchecked else
                                checked if known else "the chat couldn't be checked"))})
             q["asked"] = True
         except Exception as e:

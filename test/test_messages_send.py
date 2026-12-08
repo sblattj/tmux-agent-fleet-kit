@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""The outbox's own sender for the Messages app (issue #512).
+
+Everything runs through bin/fleet with scratch state. osascript is always a fake, first on PATH, and HOME is a scratch folder
+with a made-up Messages database, so neither the real app nor the real database can be reached. Names and numbers are made up.
+usage: test_messages_send.py [unittest args]
+"""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "lib")]
+import fleet_messages_send as sender  # noqa: E402
+import outbox_living_base as living  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
+
+PERSON, GROUP, HANDLE = "iMessage;-;+15555550100", "iMessage;+;chat5550101", "+15555550100"
+TRICKY = 'Say "hi" \\ it\'s $HOME `x`\n\nline two \U0001F44D\U0001F3FD é\n'
+
+# The fake app. mode.json steers it; finds and presses are logged, with argv and environment-free copies of what it was given.
+OSASCRIPT = r'''#!%s
+import json, os, signal, sqlite3, sys, time
+from pathlib import Path
+root = Path(os.environ["FIXTURE"])
+mode = json.loads((root / "mode.json").read_text())
+script = sys.stdin.buffer.read().decode("utf-8")
+pressing = "to send messageText" in script
+with (root / "argv").open("a") as f:
+    f.write(json.dumps(sys.argv) + "\n")
+def die(when):
+    if mode.get("killed") == when:
+        os.kill(os.getpid(), signal.SIGKILL)
+files = [Path(p).read_bytes().decode("utf-8") for p in sys.argv[2:]]
+with (root / ("presses" if pressing else "finds")).open("a") as f:
+    if pressing and mode.get("die") == "before":
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit(1)
+    f.write(json.dumps(files) + "\n")
+if not pressing:
+    die("find")
+    if mode.get("find-slow"):
+        time.sleep(60)
+    if mode.get("find-error"):
+        sys.stderr.write("execution error: private +15555550100 (%%s)\n" %% mode["find-error"])
+        sys.exit(1)
+    print("".join("1" if x in mode["chats"] else "0" for x in files[0].split("\n")))
+    sys.exit(0)
+text, chat = files
+die("press")
+if mode.get("unlock"):
+    (Path(os.environ["HOME"]) / "Library/Messages/chat.db").chmod(0o600)
+if mode.get("rows", 1):
+    db = sqlite3.connect(str(Path(os.environ["HOME"]) / "Library/Messages/chat.db"))
+    where = db.execute("SELECT ROWID FROM chat WHERE guid = ?", (mode.get("lands-in", chat),)).fetchone()[0]
+    body = mode.get("text", text)
+    raw = body.encode("utf-8")
+    size = bytes([len(raw)]) if len(raw) < 128 else b"\x81" + len(raw).to_bytes(2, "little")
+    blob = b"\x04\x0bstreamtyped\x81\xe8\x03\x84\x01@\x84\x84\x84\x12NSAttributedString\x00\x84\x84\x08NSObject\x00\x85" \
+        b"\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+" + size + raw + b"\x86\x84\x02iI\x01"
+    for n in range(mode.get("rows", 1)):
+        row = db.execute("INSERT INTO message (guid, text, attributedBody, is_from_me, is_sent, error, date) VALUES (?,?,?,?,?,?,?)",
+                         ("AAAA0000-NEW-%%d" %% n, None if mode.get("blob") else body, blob if mode.get("blob") else None,
+                          mode.get("from-me", 1), mode.get("is-sent", 1), mode.get("error", 0),
+                          int((time.time() - 978307200 - mode.get("age", 0)) * 10 ** 9))).lastrowid
+        db.execute("INSERT INTO chat_message_join VALUES (?, ?)", (where, row))
+    db.commit()
+    db.close()
+die("after the row")
+(root / "pressed").touch()
+while (root / "hold").exists():
+    time.sleep(.02)
+if mode.get("die") == "after":
+    os.kill(os.getppid(), signal.SIGKILL)
+if mode.get("press-error"):
+    sys.stderr.write("execution error: private +15555550100 (-1700)\n")
+    sys.exit(1)
+'''
+
+# KILL_AT=spawn kills the outbox right before it starts the sender. PLATFORM pretends to be another system.
+SITE = r'''
+import os, signal, subprocess, sys
+if os.environ.get("PLATFORM"):
+    sys.platform = os.environ["PLATFORM"]
+if os.environ.get("KILL_AT") == "spawn":
+    start = subprocess.Popen.__init__
+    def started(self, argv, *a, **k):
+        if any("fleet_messages_send" in str(x) for x in argv):
+            os.kill(os.getpid(), signal.SIGKILL)
+        start(self, argv, *a, **k)
+    subprocess.Popen.__init__ = started
+'''
+
+
+class Scratch(unittest.TestCase):
+    argv, fleet, ledger, row = living.LivingBase.argv, living.LivingBase.fleet, living.LivingBase.ledger, living.LivingBase.row
+    preview, approve, send = living.LivingBase.preview, living.LivingBase.approve, living.LivingBase.send
+    lines, sent, tick, questions = living.LivingBase.lines, living.LivingBase.sent, living.LivingBase.tick, living.LivingBase.questions
+    answer_with, card = living.LivingBase.answer_with, living.LivingBase.card
+    typed, inbox = living.LivingBase.typed, living.LivingBase.inbox
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="messages-send-")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.state, self.config, self.home = self.root / "state", self.root / "outbox.json", self.root / "home"
+        self.odir, self.db = self.state / "outbox", self.home / "Library" / "Messages" / "chat.db"
+        for d in (self.state, self.db.parent, self.root / "bin", self.root / "site", self.root / "tmux"):
+            d.mkdir(parents=True)
+        (self.root / "adapter.py").write_text(living.ADAPTER)
+        (self.root / "site" / "sitecustomize.py").write_text(SITE)
+        fake = self.root / "bin" / "osascript"
+        fake.write_text(OSASCRIPT % sys.executable)
+        fake.chmod(0o755)
+        self.env = no_host_tick({k: v for k, v in os.environ.items() if k not in (
+            "FLEET_ROLE", "FLEET_NAME", "FLEET_BIN", "FLEET_NOW", "FLEET_DECIDE", "FLEET_ROUTE", "TMUX", "TMUX_PANE")},
+            str(self.root))
+        self.env.update(FLEET_STATE=str(self.state), FLEET_OUTBOX_CONFIG=str(self.config), FLEET_OUTBOX_TIMEOUT="20",
+                        FIXTURE=str(self.root), HOME=str(self.home), TMUX_TMPDIR=str(self.root / "tmux"),
+                        FLEET_TMUX_SOCKET="messages-send-%d" % os.getpid(), PYTHONDONTWRITEBYTECODE="1",
+                        PYTHONPATH=str(self.root / "site"), FLEET_MESSAGES_PROOF_WAIT="1",
+                        PATH=str(self.root / "bin") + os.pathsep + self.env["PATH"])
+        # The public layout of the tables, only the columns the sender reads.
+        with sqlite3.connect(str(self.db)) as db:
+            db.executescript(
+                "CREATE TABLE message (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, attributedBody BLOB,"
+                " is_from_me INTEGER, is_sent INTEGER, error INTEGER, date INTEGER);"
+                "CREATE TABLE chat (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, style INTEGER, chat_identifier TEXT);"
+                "CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);")
+            for guid, style in ((PERSON, 45), (GROUP, 43), ("iMessage;-;+15555550199", 45)):
+                db.execute("INSERT INTO chat (guid, style, chat_identifier) VALUES (?,?,?)", (guid, style, guid.split(";")[2]))
+            # An older message with the same text: never proof.
+            db.execute("INSERT INTO message (guid, text, is_from_me, is_sent, error) VALUES ('OLD', 'Lunch at one?', 1, 1, 0)")
+            db.execute("INSERT INTO chat_message_join VALUES (1, 1)")
+        db.close()
+        self.answer_with('{"sent":true,"mid":"teams-mid"}')
+        (self.root / "list.json").write_text("[]")
+        self.mode()
+        self.configure()
+
+    def mode(self, **kw):
+        (self.root / "mode.json").write_text(json.dumps({"chats": [PERSON, GROUP, "iMessage;-;+15555550199"], **kw}))
+
+    def configure(self, send=None, **top):
+        run = [sys.executable, str(self.root / "adapter.py")]
+        cfg = {"switches": {"teams": True, "messages": True}, "copy": {"command": run + ["copy", "{body_file}"]},
+               "send": {"enabled": True, "apps": [], "builtin": ["messages"], **(send or {})}, **top}
+        self.config.write_text(json.dumps(cfg))
+
+    def two_apps(self, **top):
+        run = [sys.executable, str(self.root / "adapter.py")]
+        self.configure(adapter={"list": run + ["list"]}, send={
+            "apps": ["teams"], "snapshot": True, "command": run + ["send", "{id}", "{approval_file}"],
+            "unconfirmed_exit": [3]}, **top)
+
+    def ready(self, mid, text="Lunch at one?", thread=PERSON, app="messages", *extra):
+        self.fleet("add", mid, "--chat", "Pat", "--app", app, "--thread", thread, *extra, "--text-file", "-", text=text)
+        self.fleet("verify", mid)
+
+    def go(self, mid="m1", rc=0, **kw):
+        self.ready(mid, **kw)
+        self.approve(mid)
+        return self.send(mid, rc=rc)
+
+    def presses(self):
+        return [json.loads(x) for x in self.lines("presses")]
+
+    def state_of(self, mid="m1"):
+        return self.row(mid)["state"]
+
+    def assert_not_sent(self, out, code, mid="m1"):
+        self.assertIn(sender.REASONS[code], out)
+        self.assertNotIn("private", out)
+        self.assertEqual((self.presses(), self.state_of(mid)), ([], "verified"))
+        self.send(mid, rc=1)  # the approval is spent
+        self.assertEqual(self.presses(), [])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the sender only runs on a Mac; OtherSystem covers the refusal")
+class Messages(Scratch):
+    # ---- sent once
+
+    def test_an_approved_draft_goes_out_once(self):
+        out = self.go()
+        self.assertIn("OK sent m1 (message AAAA0000-NEW-0)", out)
+        self.assertEqual(self.presses(), [["Lunch at one?", PERSON]])
+        self.assertEqual((self.state_of(), self.row("m1")["messageId"]), ("sent", "AAAA0000-NEW-0"))
+        self.send("m1", rc=1)
+        self.assertEqual(len(self.presses()), 1)
+        self.assertEqual(list(self.odir.glob("send-*")), [])
+
+    def test_the_card_and_the_typed_send(self):
+        self.ready("m1", thread=GROUP)
+        card, number = self.card("m1")
+        self.assertIn("to a group", card)
+        self.typed("send %d" % number)
+        self.assertEqual(self.lines("argv"), [])  # the approval alone sends nothing
+        self.send("m1")
+        self.assertEqual(self.presses(), [["Lunch at one?", GROUP]])
+
+    def test_nothing_goes_out_without_the_approval_of_the_shown_version(self):
+        self.ready("m1")
+        self.send("m1", rc=1)
+        self.preview("m1")
+        self.send("m1", rc=1)
+        self.approve("m1")
+        self.ready("m1", text="Lunch at two?")
+        self.send("m1", rc=1)
+        self.assertEqual((self.lines("argv"), self.state_of()), ([], "verified"))
+        self.approve("m1")
+        self.send("m1")
+        self.assertEqual(self.presses(), [["Lunch at two?", PERSON]])
+
+    def test_tricky_text_goes_out_exactly_and_nothing_private_is_in_argv_or_output(self):
+        for blob in (False, True):
+            self.mode(blob=blob)
+            mid = "m%d" % blob
+            out = self.go(mid, text=TRICKY)
+            self.assertEqual(self.presses()[-1], [TRICKY, PERSON])
+            self.assertEqual(self.state_of(mid), "sent")
+            self.assertNotIn("555555", out)
+        log = self.fleet("log", "--json")
+        self.assertIn("send-start", log)
+        for private in ("5555550100", "line two"):
+            self.assertNotIn(private, "\n".join(self.lines("argv")))
+            self.assertNotIn(private, log)
+
+    def test_a_lone_surrogate_is_never_sent(self):
+        path = self.root / "bad.txt"
+        path.write_bytes(b"hi \xed\xa0\xbd there")
+        add = ("add", "m1", "--chat", "Pat", "--app", "messages", "--thread", PERSON, "--text-file", str(path))
+        self.assertIn("isn't UTF-8; nothing was written", self.fleet(*add, rc=1))
+        self.send("m1", rc=1)
+        self.assertEqual(self.lines("argv"), [])
+        path.write_bytes("hi \U0001F44D there".encode("utf-8"))
+        self.fleet(*add)  # the control: a whole emoji is fine
+
+    def test_a_control_character_is_refused_before_the_press(self):
+        self.assert_not_sent(self.go(text="hi \x07 there", rc=1), "text")
+
+    # ---- the recipient
+
+    def test_a_group_and_a_person_are_told_apart(self):
+        self.ready("m1", thread=GROUP)
+        self.assertIn("to a group", self.preview("m1")["delivery"]["reason"])
+        self.ready("m2")
+        self.assertIn("to one person", self.preview("m2")["delivery"]["reason"])
+        self.approve("m1")
+        self.send("m1")
+        self.assertEqual(self.presses(), [["Lunch at one?", GROUP]])
+
+    def test_a_handle_needs_exactly_one_chat(self):
+        self.go("m1", thread=HANDLE)
+        self.assertEqual(self.presses(), [["Lunch at one?", PERSON]])
+        self.mode(chats=[PERSON, "SMS;-;" + HANDLE])
+        out = self.go("m2", thread=HANDLE, rc=1)
+        self.assertIn(sender.REASONS["several-chats"], out)
+        self.assertEqual((len(self.presses()), self.state_of("m2")), (1, "verified"))
+
+    def test_a_missing_chat_sends_nothing(self):
+        self.mode(chats=[GROUP])
+        self.assert_not_sent(self.go(rc=1), "no-chat")
+        told = [x for x in json.dumps(self.inbox("DECIDE")).split("[outbox result") if "not sent" in x]
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("no chat with exactly that id", told[0])
+        self.assertNotIn("5555550100", told[0])
+
+    def test_a_name_is_no_recipient(self):
+        for n, thread in enumerate(("Pat Example", "iMessage;-;Pat", "iMessage;+;+15555550100", "chat5550101", PERSON + ";x")):
+            mid = "m%d" % n
+            self.ready(mid, thread=thread)
+            card = self.preview(mid)
+            self.assertEqual(card["delivery"]["way"], "copy", thread)
+            self.fleet("approve", mid, "--version", card["version"], "--words", "send %d" % card["number"], desk="decide", rc=1)
+        self.assertEqual(self.lines("argv"), [])
+
+    def test_an_attachment_is_refused_before_the_approval(self):
+        page = self.root / "page.txt"
+        page.write_text("made up")
+        self.ready("m1", "See the page", PERSON, "messages", "--attach", str(page))
+        card = self.preview("m1")
+        self.assertEqual((card["delivery"]["way"], card["attachments"]), ("copy", ["page.txt"]))
+        self.assertIn("attachments", card["delivery"]["reason"])
+        self.fleet("approve", "m1", "--version", card["version"], "--words", "send %d" % card["number"], desk="decide", rc=1)
+        self.fleet("copy", "m1")
+        self.assertEqual(self.lines("argv"), [])
+
+    # ---- switches and two apps
+
+    def test_off_by_default_and_off_starts_no_process(self):
+        self.ready("m1")
+        for n, (send, switch) in enumerate((({}, False), ({}, "true"), ({"enabled": False}, True), ({"builtin": []}, True))):
+            self.configure(send=send, switches={"messages": switch})
+            if n == 3:
+                self.config.write_text(json.dumps({"switches": {"messages": True}}))
+            self.assertEqual(self.preview("m1")["delivery"]["way"], "copy")
+            self.send("m1", rc=1)
+        self.configure()
+        self.approve("m1")
+        self.configure(switches={"messages": False})
+        self.send("m1", rc=1)  # turned off after the approval
+        self.assertEqual(self.lines("argv"), [])
+        self.configure()
+        self.send("m1")
+        self.assertEqual(len(self.presses()), 1)
+
+    def test_teams_and_messages_on_one_box(self):
+        self.two_apps()
+        self.ready("t1", text="For Teams", thread="t-1", app="teams")
+        self.ready("m1", text="For Messages")
+        self.approve("t1")
+        self.approve("m1")
+        self.send("m1")
+        self.assertEqual((self.presses(), self.sent()), ([["For Messages", PERSON]], []))
+        self.send("t1")
+        self.assertEqual((len(self.presses()), [x["text"] for x in self.sent()]), (1, ["For Teams"]))
+        self.assertEqual((self.row("t1")["messageId"], self.row("m1")["messageId"]), ("teams-mid", "AAAA0000-NEW-0"))
+
+    def test_a_messages_draft_goes_out_beside_a_whosaid_adapter(self):
+        run = [sys.executable, str(self.root / "adapter.py")]
+        self.configure(adapter={"format": "whosaid", "list": run + ["list"], "show": run + ["show", "{id}"]}, send={
+            "apps": ["teams"], "snapshot": True, "command": run + ["send", "{id}", "{approval_file}"]})
+        self.ready("t1", thread="t-1", app="teams")
+        self.assertEqual(self.preview("t1")["delivery"]["way"], "copy")  # a local Teams draft still can't go through whosaid
+        self.go()
+        self.assertEqual(self.state_of(), "sent")
+
+    def test_turning_messages_on_keeps_a_teams_approval(self):
+        self.two_apps()
+        with_it = json.loads(self.config.read_text())
+        without = json.loads(self.config.read_text())
+        del without["send"]["builtin"]
+        self.config.write_text(json.dumps(without))
+        self.ready("t1", text="For Teams", thread="t-1", app="teams")
+        self.approve("t1")
+        self.config.write_text(json.dumps(with_it))
+        self.send("t1")
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_an_old_config_still_sends_messages_with_its_own_command(self):
+        self.two_apps()
+        cfg = json.loads(self.config.read_text())
+        del cfg["send"]["builtin"]
+        cfg["send"]["apps"] = ["teams", "messages"]
+        self.config.write_text(json.dumps(cfg))
+        self.go()
+        self.assertEqual((len(self.sent()), self.lines("argv")), (1, []))
+
+    def test_a_config_that_names_two_senders_or_another_app_is_refused(self):
+        for send in ({"apps": ["messages"], "command": ["x"]}, {"builtin": ["teams"]}, {"builtin": "messages"}):
+            self.configure(send=send)
+            self.assertIn("send.", self.fleet("switches", rc=1))
+        self.configure(send={"apps": ["teams"]})
+        self.assertIn("send.command", self.fleet("switches", rc=1))  # Teams still needs its command
+
+    # ---- unclear and proof
+
+    def unclear(self, mid="m1", rc=0, **mode):
+        self.mode(**mode)
+        out = self.go(mid, rc=rc)
+        self.assertEqual((self.state_of(mid), len(self.presses())), ("delivery-unclear", 1), mode)
+        self.assertNotIn("private", out)
+        self.send(mid, rc=1)
+        self.assertEqual(len(self.presses()), 1)
+
+    def test_no_row_is_unclear_and_is_asked_once(self):
+        self.two_apps()
+        (self.root / "list-fails").touch()  # the Teams check is broken, which says nothing about Messages
+        self.unclear(rows=0)
+        self.tick()
+        self.tick()
+        q, = self.questions()
+        self.assertIn("the fleet can't check this chat", q["question"])
+        self.assertNotIn("the chat was checked", q["question"])
+        self.assertEqual(len(self.presses()), 1)
+
+    def test_a_row_that_proves_nothing_is_unclear(self):
+        other = "iMessage;-;+15555550199"
+        for mode in ({"is-sent": 0}, {"error": 22}, {"from-me": 0}, {"text": "Something else"}, {"lands-in": other},
+                     {"lands-in": GROUP}, {"rows": 2}, {"age": 3600}):
+            with self.subTest(mode):
+                self.setUp()
+                self.unclear(**mode)
+
+    def test_a_press_error_with_a_row_is_sent_and_without_one_is_unclear(self):
+        self.mode(**{"press-error": True})
+        self.go()
+        self.assertEqual(self.state_of(), "sent")
+        self.setUp()
+        self.unclear(**{"press-error": True, "rows": 0})
+
+    def test_a_killed_osascript_on_each_side_of_the_press(self):
+        self.mode(killed="find")
+        self.assert_not_sent(self.go(rc=1), "no-answer")
+        self.setUp()
+        self.unclear(killed="press")  # the press had started, so it counts as maybe sent even with no row
+        self.setUp()
+        self.mode(**{"killed": "after the row"})
+        self.go()
+        self.assertEqual((self.state_of(), len(self.presses())), ("sent", 1))  # the row is the proof
+
+    def test_a_lookup_that_hangs_is_not_sent_and_a_press_that_hangs_is_unclear(self):
+        folder = self.root / "snap"
+        folder.mkdir()
+        (folder / "body").write_text("hi")
+        real = sender.osascript
+        self.addCleanup(setattr, sender, "osascript", real)
+
+        def hangs(script, files, timeout):
+            raise subprocess.TimeoutExpired("osascript", timeout)
+        sender.osascript = hangs
+        with self.assertRaisesRegex(sender.NotSent, "no-answer"):
+            sender.find_chat(str(folder), [PERSON])
+        self.assertFalse((folder / "pressed").exists())
+        query, sender.query = sender.query, lambda *a: None  # never the real database in this process
+        self.addCleanup(setattr, sender, "query", query)
+        self.assertEqual(sender.press(str(folder), PERSON, "person", HANDLE, "hi"), sender.UNCLEAR)
+        self.assertTrue((folder / "pressed").exists())
+
+    def test_no_access_to_the_database_is_unclear(self):
+        # The fake app can still write its row, and that row would be proof if the sender had seen the database before it.
+        self.db.chmod(0)
+        self.unclear(unlock=True)
+        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+
+    # ---- permission, crashes, timeouts
+
+    def test_no_automation_permission_is_one_plain_line(self):
+        self.mode(**{"find-error": "-1743"})
+        out = self.go(rc=1)
+        self.assertEqual(len(out.strip().splitlines()), 1, out)
+        self.assert_not_sent(out, "no-automation")
+        self.fleet("copy", "m1")
+        self.assertEqual((self.root / "clipboard").read_text(), "Lunch at one?")
+
+    def test_another_error_while_looking_for_the_chat_sends_nothing(self):
+        self.mode(**{"find-error": "-600"})
+        self.assert_not_sent(self.go(rc=1), "no-answer")
+
+    def test_a_crash_before_the_sender_starts_is_unclear_and_sends_nothing(self):
+        self.ready("m1")
+        self.approve("m1")
+        self.send("m1", rc=None, KILL_AT="spawn")
+        self.assertEqual((self.state_of(), self.lines("argv")), ("delivery-unclear", []))
+        self.send("m1", rc=1)
+        self.assertEqual(self.lines("argv"), [])
+
+    def test_a_sender_that_dies_around_the_press_is_unclear(self):
+        for when, count in (("before", 0), ("after", 1)):
+            self.setUp()
+            self.mode(die=when)
+            self.go(rc=1)
+            self.assertEqual((self.state_of(), len(self.presses())), ("delivery-unclear", count))
+            self.mode()
+            self.send("m1", rc=1)
+            self.assertEqual(len(self.presses()), count)
+
+    def test_an_outbox_killed_during_the_press_never_presses_again(self):
+        self.ready("m1")
+        self.approve("m1")
+        (self.root / "hold").touch()
+        p = subprocess.Popen(self.argv("send", "m1", desk="outbox"), env=self.env, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            due = time.monotonic() + 20
+            while not (self.root / "pressed").exists() and time.monotonic() < due:
+                time.sleep(.02)
+            self.assertTrue((self.root / "pressed").exists())
+            os.killpg(p.pid, signal.SIGKILL)
+        finally:
+            (self.root / "hold").unlink()
+            p.wait(20)
+        self.assertEqual(self.state_of(), "delivery-unclear")
+        self.send("m1", rc=1)
+        self.assertEqual(len(self.presses()), 1)
+
+    def test_a_timeout_during_the_press_is_unclear_and_one_before_it_is_stopped(self):
+        self.env["FLEET_OUTBOX_TIMEOUT"] = "10"
+        (self.root / "hold").touch()
+        self.unclear(rc=1)
+        (self.root / "hold").unlink()
+        self.setUp()
+        self.env["FLEET_OUTBOX_TIMEOUT"] = "10"
+        self.mode(**{"find-slow": True})
+        self.go(rc=1)
+        self.assertEqual((self.state_of(), self.presses()), ("delivery-unclear", []))
+
+    # ---- no second path
+
+    def test_the_sender_run_by_hand_sends_nothing(self):
+        odir = self.root / "by-hand"
+        snap = odir / "send-abcdefgh"
+        snap.mkdir(parents=True)
+        ap = {"id": "m1", "approval": "ap-1", "fingerprint": "f", "app": "messages", "threadId": PERSON, "attachments": [],
+              "bodyHash": hashlib.sha256(b"hi").hexdigest(), "used": False}
+        (snap / "body").write_text("hi")
+        (snap / "approval.json").write_text(json.dumps(ap))
+        (snap / ".lease").touch()
+
+        def run(used, body=b"hi"):
+            ap["bodyHash"] = hashlib.sha256(body).hexdigest()
+            (snap / "approval.json").write_text(json.dumps(ap))
+            (odir / "approvals.jsonl").write_text(json.dumps(dict(ap, used=used)) + "\n")
+            p = subprocess.run([sys.executable, sender.__file__, str(snap / "approval.json")], env=self.env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=60)
+            return p.returncode, p.stdout
+
+        refused = (3, json.dumps({"ok": False, "sent": False, "reason": "not-approved"}) + "\n")
+        self.assertEqual(run(True), refused)  # nobody holds the lease
+        with (snap / ".lease").open("rb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            self.assertEqual(run(False), refused)  # not spent
+            (snap / "body").write_text("changed")
+            self.assertEqual(run(True), refused)
+            surrogate = b"hi \xed\xa0\xbd there"  # approved and unchanged, but not UTF-8
+            (snap / "body").write_bytes(surrogate)
+            self.assertEqual(run(True, surrogate), (3, refused[1].replace("not-approved", "text")))
+            self.assertEqual(self.lines("argv"), [])
+            (snap / "body").write_text("hi")
+            self.assertEqual(run(True)[0], 0)  # the control: all facts hold
+            self.assertEqual(run(True)[0], 4)  # the same snapshot never presses twice
+        self.assertEqual(len(self.presses()), 1)
+
+
+class OtherSystem(Scratch):
+    def test_not_a_mac_is_one_plain_line_and_the_copy_stays(self):
+        self.ready("m1")
+        for env in ({"PLATFORM": "linux"},) if sys.platform == "darwin" else ({},):
+            self.env.update(env)
+            card = self.preview("m1")
+            self.assertEqual(card["delivery"], {"way": "copy", "reason": "Messages can only send on a Mac"})
+            out = self.fleet("approve", "m1", "--version", card["version"], "--words", "send %d" % card["number"],
+                             desk="decide", rc=1)
+            self.assertEqual(len(out.strip().splitlines()), 1, out)
+            self.fleet("copy", "m1")
+        self.assertEqual(self.lines("argv"), [])
+
+
+class Text(unittest.TestCase):
+    def test_the_text_of_an_archived_string(self):
+        head = b"\x04\x0bstreamtyped\x81\xe8\x03NSString\x01\x94\x84\x01+"
+        for text in ("hi", "x" * 127, "é" * 100, "y" * 70000):
+            raw = text.encode("utf-8")
+            size = (bytes([len(raw)]) if len(raw) < 128 else b"\x81" + len(raw).to_bytes(2, "little") if len(raw) < 65536
+                    else b"\x82" + len(raw).to_bytes(4, "little"))
+            self.assertEqual(sender.blob_text(head + size + raw + b"\x86\x84"), text)
+        for bad in (None, b"", head, b"NSString", "text"):
+            self.assertFalse(sender.blob_text(bad))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

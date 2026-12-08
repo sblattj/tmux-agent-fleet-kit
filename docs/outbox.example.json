@@ -13,6 +13,7 @@
     "command": ["whosaid", "drafts", "send", "{id}", "--approval-file", "{approval_file}"],
     "unconfirmed_exit": [3],
     "apps": ["teams"],
+    "builtin": [],
     "not_delivered_exit": []
   },
   "switches": {

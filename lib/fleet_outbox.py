@@ -211,7 +211,8 @@ def load_config():
     # send is on only for a literal true: "true", 1 or "yes" leave it off
     enabled = sd.get("enabled") is True
     cmd = sd.get("command")
-    if enabled and not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
+    own_only = cmd is None and sd.get("builtin") and sd.get("apps") == []  # only the kit's own sender is used
+    if enabled and not own_only and not (isinstance(cmd, list) and cmd and all(isinstance(x, str) for x in cmd)):
         raise Fail("outbox config %s: send.enabled is true but send.command is not an argv list" % p)
     unc = sd.get("unconfirmed_exit") or []
     if not (isinstance(unc, list) and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in unc)):
@@ -1248,7 +1249,7 @@ def send_payload(m, cfg, verb):
         "id": m["id"], "revision": m.get("sendRevision"), "hash": extra.get("adapterHash", digest),
         **content(app, chat, thread, digest, files), **extra,
     }
-    encoded = json.dumps([binding, cfg["send"], adapter["show"]], sort_keys=True, separators=(",", ":")).encode()
+    encoded = json.dumps([binding, living.for_app(cfg, app)["send"], adapter["show"]], sort_keys=True, separators=(",", ":")).encode()
     return binding, text, files, hashlib.sha256(encoded).hexdigest()
 
 
@@ -1960,7 +1961,11 @@ def cmd_send(a):
     if not settings["enabled"]:
         raise Fail("send is off: set send.enabled to true in %s, or use fleet outbox copy %s and have the human send it "
                    "in the chat app" % (cfg["path"], a.id))
-    if not (settings["snapshot"] and any("{approval_file}" in arg for arg in settings["command"])):
+    if cfg["sendBuiltin"]:
+        with Locked():
+            cfg = living.for_app(cfg, get(load_ledger(), a.id).get("app"))
+        settings = cfg["send"]
+    if not (settings["snapshot"] and any("{approval_file}" in arg for arg in settings["command"] or [])):
         raise Fail("send adapter must accept the approved snapshot via {approval_file}")
     unconfirmed = tuple(settings["unconfirmed_exit"])
     timeout = adapter_timeout()
@@ -1973,7 +1978,7 @@ def cmd_send(a):
             if not shown:
                 raise Fail("send: show the current preview in DECIDE first")
             desk.require_way(current, binding["app"], m, shown, "send")  # first, so the refusal names the setting
-            if current != cfg:
+            if living.for_app(current, binding["app"]) != cfg:
                 raise Fail("send: %s changed just now; run it again" % cfg["path"])
             if shown["fingerprint"] != fingerprint:
                 raise Fail("send: draft changed; show a fresh preview in DECIDE")
@@ -1987,7 +1992,7 @@ def cmd_send(a):
             save_ledger(d)
             log("send-start", m, approval=ap["approval"], words=ap["words"])
         try:
-            rc, out, err = run_adapter("send", settings["command"], mid=a.id, approval=ap["approval"],
+            rc, out, err = run_adapter("send", living.sender_argv(settings["command"]), mid=a.id, approval=ap["approval"],
                                        approval_file=str(receipt), with_rc=True,
                                        ok=(0,) + unconfirmed + tuple(cfg["notDeliveredExit"]), pass_fds=(lease_fd,), timeout=timeout)
             mid = None
@@ -2011,10 +2016,9 @@ def cmd_send(a):
                        + (double and " " + double))
         if undelivered:
             if living.record_not_delivered(a.id, ap["approval"]):
-                desk.tell_decide(ap, "not sent",
-                                 "The adapter proved that nothing went out; it needs a new card and a new send")
-                raise Fail("%s wasn't sent: the adapter proved that nothing went out. It needs a new preview and a new send"
-                           % a.id)
+                why = living.why_not_sent(settings["command"], out)
+                desk.tell_decide(ap, "not sent", "%s; it needs a new card and a new send" % (why[0].upper() + why[1:]))
+                raise Fail("%s wasn't sent: %s. It needs a new preview and a new send" % (a.id, why))
             desk.tell_decide(ap, "not sent", "That is what the adapter says, but the draft was settled meanwhile")
             raise Fail("the adapter says %s wasn't sent, but it was settled meanwhile; see fleet outbox show %s"
                        % (a.id, a.id))
