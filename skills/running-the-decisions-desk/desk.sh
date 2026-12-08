@@ -138,6 +138,8 @@ case $cmd in
         if [ "$given" = "-" ]; then echo "$id"; else echo OK; fi ;;  # add - prints the id it got
   answer|_record-answer)
         mesh may-answer || exit $?
+        # The page and the TUI set FLEET_DECISION_EXTRA. Their answers aren't typed at a quiz (issue #502).
+        [ "$cmd" = _record-answer ] || [ -n "${FLEET_DECISION_EXTRA:-}" ] || mesh no-quiz || exit $?
         id=$(need_gid "$1") a=$2; shift 2; proof=()
         while [[ "${1:-}" == --rev || "${1:-}" == --version ]]; do
           proof+=("$1" "${2:?missing shown revision or version}"); shift 2

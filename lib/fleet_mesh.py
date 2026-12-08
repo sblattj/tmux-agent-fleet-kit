@@ -5062,6 +5062,23 @@ def answer_fence(*, roster_fallback=False):
         raise PermissionError("only DECIDE or the human can record a decision answer")
 
 
+def check_no_quiz():
+    """Refuse DECIDE's own answer commands while a quiz is on its screen (issue #502): a letter typed there is for the
+    quiz. The human's shell goes on, and so does everyone when the lessons state can't be read."""
+    if human_caller():
+        return
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import fleet_decide_lessons as lessons
+        quiz = lessons.quiz_is_up()
+    except Exception:
+        return
+    if quiz:
+        raise PermissionError(lessons.QUIZ_UP)
+
+
 def check_explicit_answer(row, answer, rev=None, version=None, kind="pick"):
     check_answer_version(row, rev, version)
     check_send_answer(row, kind)
@@ -5077,6 +5094,7 @@ def check_explicit_answer(row, answer, rev=None, version=None, kind="pick"):
 def t_decision_answer(args):
     # Older Codex MCP configs forward the lane name alone.
     answer_fence(roster_fallback=True)
+    check_no_quiz()
     did, answer = args.get("id"), args.get("answer")
     if not did or not answer:
         raise ValueError("`id` and `answer` are required")
@@ -5837,6 +5855,9 @@ def decision_cli(args):
             return 0
         if verb == "may-answer" and len(args) == 1:
             answer_fence()
+            return 0
+        if verb == "no-quiz" and len(args) == 1:
+            check_no_quiz()
             return 0
         if verb == "may-overtake" and len(args) == 1:
             try:

@@ -166,6 +166,10 @@ class Refused(Exception):
     pass
 
 
+class Busy(Refused):
+    """The learning lock stayed held for longer than the caller can wait."""
+
+
 class NotHuman(PermissionError):
     """A role tried a human-only verb (exit 4). A norm, not a security boundary (Q695): an agent can unset the role."""
 
@@ -299,10 +303,24 @@ def _read_json(name, default):
 
 
 class _Lock(object):
+    def __init__(self, wait=None):
+        self.wait = wait  # seconds; None waits for as long as it takes
+
     def __enter__(self):
         self.f = open(_guard(_p(".lock")), "a")
-        fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
-        return self
+        if self.wait is None:
+            fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+            return self
+        end = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    self.f.close()
+                    raise Busy("another command holds the learning lock") from None
+                time.sleep(0.05)
 
     def __exit__(self, *a):
         fcntl.flock(self.f.fileno(), fcntl.LOCK_UN)

@@ -31,6 +31,7 @@ from typing import Optional
 
 import fleet_learn as fl
 import fleet_learn_lesson as lessons
+import fleet_mesh as mesh
 
 
 DAY = datetime.timedelta(days=1)
@@ -624,6 +625,31 @@ def history():
 def act(token, action, *, answer=None, rating=None, grade=None, now=None):
     """Apply an action from the human's shell to a due offer. Each accepted action appends one transition."""
     fl.human_only("record a practice action")
+    return _act(token, action, answer, rating, grade, now)
+
+
+def _decide_only():
+    if not mesh.human_caller(allow_decide=True):
+        raise fl.NotHuman("only DECIDE or the human can use the card on DECIDE's screen")
+
+
+def offer_for_decide(token):
+    """The due offer with this token, its expected answer and its source, or None. DECIDE's lessons (issue #502) show
+    the last two only once the human's own answer is saved."""
+    _decide_only()
+    offer = next((o for o in _offers(fl._now(), _events()[0]) if o.view["token"] == token), None)
+    return offer and {"view": offer.view, "expected": offer.card["answer"], "quote": offer.row["quote"],
+                      "source": lessons._src(offer.row.get("source"))}
+
+
+def act_from_decide(token, action, *, answer=None, grade=None, lock_wait=None):
+    """The one path for DECIDE (issue #502): the human's words for the card on its screen. It has no command of its
+    own, and every other role is refused."""
+    _decide_only()
+    return _act(token, action, answer, None, grade, None, lock_wait)
+
+
+def _act(token, action, answer, rating, grade, now, lock_wait=None):
     now = fl._now(now)
     if action not in ACTIONS:
         raise fl.Refused("unknown practice action %r" % action)
@@ -631,7 +657,7 @@ def act(token, action, *, answer=None, rating=None, grade=None, now=None):
         raise fl.Refused("answer requires nonempty --answer text")
     if action != "answer" and any(v is not None for v in (answer, rating, grade)):
         raise fl.Refused("answer, rating and grade are for the answer action")
-    with fl._Lock():
+    with fl._Lock(lock_wait):
         events, _ = _events()
         offer = next((o for o in _offers(now, events) if o.view["token"] == token), None)
         if not offer:

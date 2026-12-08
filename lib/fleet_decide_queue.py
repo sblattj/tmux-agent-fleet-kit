@@ -16,6 +16,7 @@ from itertools import combinations
 
 import fleet_calls_table as table
 import fleet_decide_send
+import fleet_decide_lessons
 import fleet_decisions as decisions
 import fleet_mesh as mesh
 import fleet_stale as stale
@@ -408,6 +409,13 @@ def show(width=None, receipt=False):
             decisions.recover_answer_deliveries()
         except (OSError, ValueError) as exc:
             warnings.add("An earlier answer still needs delivery. Run fleet decisions retry: " + str(exc))
+    lesson = fleet_decide_lessons.draw(width) if receipt else None
+    if lesson and lesson["quiz"]:
+        try:
+            return show_quiz(lesson)
+        except (OSError, ValueError):  # the calls below report the same fault
+            fleet_decide_lessons.take_down()
+            lesson = None
     with queue_lock(warnings) as locked_path:
         path = locked_path
         if quiet_setting(warnings).get("quietQueue") is False:
@@ -463,11 +471,30 @@ def show(width=None, receipt=False):
                 warnings.add("Could not save queue slots.")
         if not receipt:
             screen = render_view(slots, cards, rows, legacy_open, warnings, width, hidden, height, now)
+        if lesson:
+            print("\n".join(lesson["lines"]))
+            if lesson["receipt"]:
+                print(fleet_decide_lessons.lesson_hint(sum(cid is not None for cid in slots)))
+            print()
         print(screen)
         if drafts:
             print(drafts)
         if receipt and any(slots):
             print("View receipt: " + receipt_for(slots, rows, cards, state))
+        if lesson and lesson["receipt"]:
+            print("Card receipt: " + lesson["receipt"])
+    return 0
+
+
+def show_quiz(quiz):
+    """Print a quiz alone. A new epoch ends every call receipt given out before it, and with no call on screen the
+    slots are free, so a call with a close deadline gets one when it replaces the quiz."""
+    with queue_lock() as path:
+        state = queue_state(path)
+        state.update(displayed={}, slots=[], epoch=uuid.uuid4().hex)
+        mesh._atomic_write(path, json.dumps(state) + "\n")
+    print("\n".join(quiz["lines"]))
+    print("Card receipt: " + quiz["receipt"])
     return 0
 
 
@@ -723,8 +750,11 @@ def call_showing(shown):
         return any(saved_slots(queue_state(path)))
 
 
-def route_input(words, context, shown, send_card=None):
+def route_input(words, context, shown, send_card=None, card=None):
     decisions.human_only("handle DECIDE input")
+    handled = fleet_decide_lessons.handle(words, card)
+    if handled is not None:
+        return handled
     text = words.strip()
     if context == "quiz":
         print(json.dumps({"route": "quiz", "text": words}))
@@ -773,9 +803,10 @@ def main(args):
         parser.add_argument("--shown")
         parser.add_argument("--send-card", nargs=3, metavar=("NUMBER", "ID", "VERSION"))
         parser.add_argument("--context", choices=("calls", "quiz"), default="calls")
+        parser.add_argument("--card", metavar="RECEIPT")
         parser.add_argument("words")
         options = parser.parse_args(args[1:])
-        return route_input(options.words, options.context, options.shown, options.send_card)
+        return route_input(options.words, options.context, options.shown, options.send_card, options.card)
     if args[:1] == ["mode"]:
         parser = argparse.ArgumentParser(prog="fleet decisions queue mode")
         parser.add_argument("value", choices=("quiet", "classic"), nargs="?")

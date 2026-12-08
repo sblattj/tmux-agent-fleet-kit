@@ -19,6 +19,9 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions queue [--width N] [--receipt]                    DECIDE pane: up to two stable call cards
   fleet decisions queue mode [quiet|classic]                      switch pane view (no argument toggles)
   fleet decisions queue input [--shown RECEIPT] -- "WORDS"         route the exact operator input
+      [--card RECEIPT]                                            the lesson or quiz on screen (#502)
+  fleet decisions lessons on|off|pause|next|status|list           lessons and quizzes in the quiet view (#502),
+                                                                  off by default
   fleet decisions ll [--json] [--width N]                         every open call, one block each, fit to the width:
                                                                   age (STALE, ttl, last refresh), rec, asker, the
                                                                   full question, options with their downsides (#141)
@@ -2464,6 +2467,7 @@ def main(argv):
             return tui_curses(one="--one" in rest)
         if cmd == "pick":
             human_only("answer calls")
+            mesh.check_no_quiz()
             if not rest:
                 raise ValueError("usage: pick <id> [--version TOKEN] <letter|--text T|--edit T|--refuse [why]>")
             cid, r = rest[0], rest[1:]
@@ -2512,6 +2516,9 @@ def main(argv):
         if cmd == "queue":
             import fleet_decide_queue
             return fleet_decide_queue.main(rest)
+        if cmd == "lessons":  # issue #502
+            import fleet_decide_lessons
+            return fleet_decide_lessons.main(rest)
         if cmd == "ll":  # issue #141/#283: every open call, one block each (read-only, any role)
             import fleet_calls_table
             return fleet_calls_table.main(rest)
