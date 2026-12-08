@@ -547,9 +547,11 @@ class TestSweepRunLine(SweepCase):
         self.assertRegex(lines[0], r" hosts=3 prs=1 pending=1 sent=1 tickets=0 errors=2 file=")
         self.assertEqual(lines[1], "fleet watch: pr-sweep host nope failed: auth (1 error)")
         self.assertRegex(lines[2], r"^fleet watch: pr-sweep host bb failed: [a-z0-9-]+ \(1 error\)$")
-        for leak in ("missing-example", "human-example", "ws/", "acme", "tok-example", "tok-from-account"):
-            self.assertNotIn(leak, text)
-            self.assertNotIn(leak, read(os.path.join(self.state, "watch", "watch.log")))
+        log = read(os.path.join(self.state, "watch", "watch.log"))
+        for out in (text, log):
+            out = out.replace(self.state, "STATE")  # file= holds the state dir, and its random name may end in "ws"
+            for leak in ("missing-example", "human-example", "ws/", "acme", "tok-example", "tok-from-account"):
+                self.assertNotIn(leak, out)
         decide = self.texts("DECIDE")
         for leak in ("missing-example", "ws/missing", "tok-example"):  # issue #281: no raw host text in DECIDE
             self.assertNotIn(leak, decide)
