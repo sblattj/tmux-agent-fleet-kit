@@ -1,6 +1,7 @@
 """Issue #476: an OpenCode lane gets the full text of a message as a prompt. The line counts as read once the session's
 own message log shows the text reached the model; an accepted POST proves nothing. The fake server keeps the log in the
 shape a real OpenCode 1.19.0 server returned (GET /session/<id>/message)."""
+import fcntl
 import http.server
 import json
 import os
@@ -10,6 +11,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loopback_httpd  # noqa: E402
@@ -32,12 +34,36 @@ class Session(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
         self.server.gets.append(self.path)
+        if self.server.slow:
+            return self.drip()
+        if url.path in self.server.extra:
+            return self.send(self.server.extra[url.path])
         if self.server.broken or url.path != "/session/ses_abc/message":
             self.send_response(500 if self.server.broken else 404)
             self.end_headers()
             return
         limit = int(urllib.parse.parse_qs(url.query).get("limit", ["0"])[0])
-        data = json.dumps(self.server.log[-limit:]).encode()
+        self.send(self.server.log[-limit:])
+
+    def drip(self):
+        """A whole, valid answer, so slowly that only a deadline on the whole read ends it: no recv waits 0.2 s."""
+        data = json.dumps(self.server.log).encode()
+        head = b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\nX-Pad: " % len(data)
+        if self.server.slow == "body":
+            self.wfile.write(head + b"\r\n\r\n")
+        else:
+            self.wfile.write(head)
+            data = b"x" * 1000
+        try:
+            for i in range(len(data)):
+                self.wfile.write(data[i:i + 1])
+                if self.server.gone.wait(0.1):
+                    return
+        except OSError:  # the reader hung up, as it should
+            pass
+
+    def send(self, doc):
+        data = json.dumps(doc).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -51,6 +77,7 @@ class Server(loopback_httpd.ThreadingServer):
     def __init__(self):
         loopback_httpd.ThreadingServer.__init__(self, ("127.0.0.1", 0), Session)
         self.log, self.gets, self.drop, self.broken = [], [], False, False
+        self.slow, self.extra, self.gone = None, {}, threading.Event()
 
     def add(self, role, parts, **info):
         mid = "msg_%04d" % (len(self.log) + 1)
@@ -71,6 +98,16 @@ class Server(loopback_httpd.ThreadingServer):
         parts = [{"type": "step-start"}, {"type": "text", "text": "noted"}] if parts is None else parts
         return self.add("assistant", parts, parentID=parent or self.last_user(), **info)
 
+    def shell(self):
+        """A `!` command typed by the human, as 1.18.18 and 1.19.0 log it: no request to the model, no step-start."""
+        self.add("user", [{"type": "text", "synthetic": True, "text": "The following tool was executed by the user"}])
+        self.reply(parts=[{"type": "tool", "tool": "bash", "state": {"status": "completed", "output": "hi"}}])
+
+    def subtask(self):
+        """A /command with `subtask: true` while its subagent runs; the session's own model is asked only after it."""
+        self.add("user", [{"type": "subtask", "agent": "general", "prompt": "look around"}])
+        self.reply(parts=[{"type": "tool", "tool": "task", "state": {"status": "running"}}], completed=False)
+
 
 TOOL = [{"type": "step-start"}, {"type": "tool", "tool": "fleet_peer_inbox"}]
 
@@ -82,6 +119,7 @@ class OpenCodeRead(MeshBase):
         threading.Thread(target=self.oc.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.addCleanup(self.oc.server_close)
         self.addCleanup(self.oc.shutdown)
+        self.addCleanup(self.oc.gone.set)
         self.roster["oc"].update(port=self.oc.server_address[1], role="decide", status="live")
         with open(os.path.join(self.state, "roster.json"), "w") as f:
             json.dump(self.roster, f)
@@ -120,6 +158,144 @@ class OpenCodeRead(MeshBase):
         self.oc.reply(parts=[], error={"name": "APIError"})
         self.assertEqual(self.texts(), ["body one"])
         self.assertEqual(self.texts(), [])
+
+    def failed(self, name="APIError"):
+        mesh.deliver("alpha", "oc", "body one")
+        self.oc.reply(parts=[], error={"name": name})
+
+    def test_a_shell_command_after_a_failed_or_aborted_turn_is_not_proof(self):
+        for name in ("APIError", "MessageAbortedError"):
+            self.failed(name)
+            self.oc.shell()
+            self.assertEqual(mesh.unread_count("oc"), 1, name)
+            self.assertIsNotNone(self.old(), name)
+            self.assertEqual(self.texts(), ["body one"], name)
+            self.oc.log.clear()
+
+    def test_a_subtask_is_not_proof_until_the_sessions_own_model_replies(self):
+        self.failed()
+        self.oc.subtask()
+        self.assertEqual(mesh.unread_count("oc"), 1, "the subagent runs; the session's model was not asked")
+        self.assertIsNotNone(self.old())
+        task = self.oc.log[-1]
+        task["info"]["time"]["completed"] = 1
+        task["parts"][0]["state"]["status"] = "completed"
+        self.assertEqual(mesh.unread_count("oc"), 1)
+        self.oc.add("user", [{"type": "text", "synthetic": True, "text": "Summarize the task tool output"}])
+        self.oc.reply()
+        self.assertEqual(mesh.unread_count("oc"), 0)
+
+    def test_shell_command_then_compaction_does_not_lose_the_message(self):
+        self.failed()
+        self.oc.shell()
+        mesh.unread_count("oc")  # a tick between the two would have written the read row
+        self.oc.add("user", [{"type": "compaction", "auto": False}])
+        self.oc.reply(summary=True)
+        self.oc.user("go on")
+        self.oc.reply()
+        self.assertEqual(self.texts(), ["body one"])
+
+    def test_the_alarm_asks_the_log_itself(self):
+        mesh.deliver("alpha", "oc", "body one")
+        self.assertIsNotNone(self.old(), "control")
+        self.oc.reply()
+        self.assertIsNone(self.old(), "nothing else read the log since the reply")
+
+    def test_reasoning_alone_is_model_output(self):
+        mesh.deliver("alpha", "oc", "body one")
+        self.oc.reply(parts=[{"type": "step-start"}, {"type": "reasoning", "text": ""}], completed=False)
+        self.assertEqual(mesh.unread_count("oc"), 1, "control: no output yet")
+        self.oc.log[-1]["parts"][1]["text"] = "let me see"
+        self.assertEqual(mesh.unread_count("oc"), 0)
+
+    def test_one_prompt_proves_one_of_two_equal_lines(self):
+        mesh.deliver("alpha", "oc", "again")
+        self.oc.drop = True
+        mesh.deliver("alpha", "oc", "again")
+        self.oc.log[-1]["info"]["time"]["created"] += 5000  # both lines are older than the one prompt
+        self.oc.reply()
+        self.assertEqual(mesh.unread_count("oc"), 1)
+
+    def test_a_queued_message_whose_own_turn_failed_is_shown(self):
+        self.oc.user("slow")
+        self.oc.reply(parts=TOOL, completed=False)
+        mesh.deliver("alpha", "oc", "queued")
+        self.assertEqual(self.texts(), [], "control: its prompt is still to come")
+        self.oc.reply(parts=[], error={"name": "APIError"})
+        self.assertEqual(self.texts(), ["queued"])
+
+    def test_a_turn_that_ended_in_an_error_holds_nothing_back(self):
+        self.oc.user("slow")
+        self.oc.reply(parts=TOOL, completed=False, error={"name": "APIError"})
+        mesh.deliver("alpha", "oc", "body one")
+        self.assertEqual(self.texts(), ["body one"])
+
+    def test_a_slow_server_ends_at_the_deadline_and_leaves_it_unread(self):
+        mesh.deliver("alpha", "oc", "body one")
+        self.oc.reply()
+        for slow in ("body", "headers"):
+            self.oc.slow = slow
+            at = time.monotonic()
+            self.assertEqual(mesh.unread_count("oc"), 1, slow)
+            self.assertLess(time.monotonic() - at, 10, slow)
+        self.oc.slow = None
+        self.assertEqual(mesh.unread_count("oc"), 0, "control: the same log, read in time")
+
+    def test_a_log_over_the_size_cap_leaves_it_unread(self):
+        mesh.deliver("alpha", "oc", "body one")
+        self.oc.reply(parts=[{"type": "step-start"}, {"type": "text", "text": "x" * 5000}])
+        with mock.patch.object(mesh, "OPENCODE_LOG_BYTES", 4000, create=True):
+            self.assertEqual(mesh.unread_count("oc"), 1)
+        self.assertEqual(mesh.unread_count("oc"), 0, "control: under the real cap")
+
+    def test_a_slower_reader_never_moves_the_cursor_back(self):
+        self.oc.user("slow")
+        self.oc.reply(parts=TOOL, completed=False)
+        mesh.deliver("alpha", "oc", "queued")
+        real, inner = mesh.opencode_confirm, []
+
+        def confirm(name):
+            held = real(name)
+            if not inner:  # the other reader runs to its end while this one still holds the old answer
+                inner.append(1)
+                self.assertEqual(held, {0}, "control")
+                self.oc.log[1]["info"]["time"]["completed"] = 1
+                self.oc.reply()
+                self.assertEqual(self.texts(), [])
+                self.assertEqual(mesh.read_cursor("oc"), 1, "control")
+            return held
+        with mock.patch.object(mesh, "opencode_confirm", confirm):
+            self.texts()
+        self.assertEqual(mesh.read_cursor("oc"), 1)
+
+    def test_the_cursor_check_waits_for_the_inbox_lock(self):
+        for body in ("one", "two"):
+            mesh.inbox_note("alpha", "oc", body)
+        with open(os.path.join(self.state, "inbox", "oc.jsonl")) as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            t = threading.Thread(target=mesh._move_cursor, args=("oc", 1))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive(), "it must wait for the lock")
+            mesh._atomic_write(mesh._cursor_path("oc"), "2\n")
+        t.join(10)
+        self.assertEqual(mesh.read_cursor("oc"), 2)
+
+    def test_a_cursor_past_the_end_of_a_replaced_inbox_is_corrected(self):
+        mesh.inbox_note("alpha", "oc", "one")
+        mesh._atomic_write(mesh._cursor_path("oc"), "50\n")
+        self.texts()
+        mesh.inbox_note("alpha", "oc", "two")
+        self.assertEqual(self.texts(), ["two"])
+
+    def test_an_acp_lane_is_never_asked(self):
+        mesh.deliver("alpha", "oc", "body one")
+        self.oc.reply()
+        self.roster["oc"]["transport"] = "acp"
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        self.assertEqual(mesh.unread_count("oc"), 1)
+        self.assertEqual(self.oc.gets, [])
 
     def test_one_reply_to_the_last_of_two_queued_messages_reads_both(self):
         self.oc.user("slow")
@@ -249,7 +425,23 @@ class OpenCodeRead(MeshBase):
         self.oc.reply()
         self.assertEqual(self.tick(), "0/0")
 
-    def tick(self):
+    def test_tick_does_not_park_a_finished_worker_in_the_middle_of_a_turn(self):
+        self.roster = {"oc": dict(self.roster["oc"], role="worker")}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        mesh.deliver("alpha", "oc", "one more thing")
+        self.oc.reply(parts=TOOL, completed=False)
+        self.oc.extra["/session/ses_abc"] = {"id": "ses_abc", "title": "\u2713 goal", "time": {"updated": time.time() * 1000}}
+        self.oc.extra["/session/status"] = {"ses_abc": {"type": "busy"}}
+        self.assertEqual((self.tick(), self.tick("ACTION")), ("0/0", "-"))
+        self.roster["oc"]["pane"] = ""
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        self.assertEqual(self.tick("ACTION"), "-", "its server says busy, whatever tmux shows")
+        self.oc.extra["/session/status"] = {}
+        self.assertEqual(self.tick("ACTION"), "park", "control: the turn is over")
+
+    def tick(self, col="UNREAD"):
         env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") or k in self.env}
         env = no_host_tick(env, self.tmp)
         env.update(FLEET_NAME="", FLEET_TICK_NO_MESH_SCAN="1", FLEET_NO_DESKS="1")
@@ -259,7 +451,7 @@ class OpenCodeRead(MeshBase):
         head = [r for r in rows if r[:1] == ["NAME"]]
         row = [r for r in rows if r[:1] == ["oc"]]
         self.assertTrue(head and row, p.stdout)
-        return row[0][head[0].index("UNREAD")]
+        return row[0][head[0].index(col)]
 
 
 del MeshBase  # its own tests run in test_mesh.py

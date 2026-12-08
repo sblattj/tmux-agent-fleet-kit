@@ -46,6 +46,8 @@ cfix claude-achieved "$(uid 2)"; addlane gone claude worker "$(uid 2)" %999; ses
 # ---- tick
 sess 1 idle
 eq "control: an achieved worker at an idle prompt is park" park "$(act w1)"
+sess 1 busy
+eq "the same worker in the middle of a turn is not park (#476)" - "$(act w1)"
 sess 1 shell
 eq "the same worker with a background shell is keep-shell" keep-shell "$(act w1)"
 eq "control: a dead pane's leftover shell file does not keep the lane" park "$(act gone)"

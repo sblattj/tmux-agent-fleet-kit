@@ -970,8 +970,10 @@ def facts(name, e, act):
     role = e.get("role") or "worker"
     gs, since = goal_state(e)
     launched = max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt")))
+    un, young = inbox(name, e)  # before the turn: a line read by now has its turn open, or done, by the next line
     own, turn = own_activity(name, e, launched)
     last = max(to_epoch(e.get("lastActive")), own)
+    midturn = turn if alive or e.get("cli") == "opencode" else False  # an OpenCode server answers for itself just now
     if not alive:
         turn = False
     else:
@@ -980,15 +982,14 @@ def facts(name, e, act):
             last = max(last, NOW)
         elif turn is None:                      # can't tell from its records: the window's time, which errs to active
             last = max(last, act[pane].activity if pane in (act or {}) else 0)
-    un, young = inbox(name, e)
     # issue #390: workers only. A desk's standing Monitor is status shell too, and a desk is parked with it on purpose
     shell = bool(alive and role == "worker" and e.get("cli") == "claude" and claude_bg_shell(e.get("session_id")))
     action = "-"
     if status == "live" and role == "worker":
         if gs == "none":
             action = "orchestrator-decides"
-        elif (gs == "achieved" or (gs == "stopped" and NOW - since > STOP_AFTER)) and young == 0:
-            action = "park"
+        elif (gs == "achieved" or (gs == "stopped" and NOW - since > STOP_AFTER)) and young == 0 and not midturn:
+            action = "park"                     # not in an open turn: a message it already got can be that turn (#476)
         if action == "park" and pr_loop_waiting(name) and not goal_wait(name):
             action = "keep-pr-loop"             # a loop lane is not parked while its PR waits on us (#115), unless
                                                 # its goal ended on GOAL WAIT: idle until an answer or a wake (#273)

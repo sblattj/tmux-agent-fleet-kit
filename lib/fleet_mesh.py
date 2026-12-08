@@ -10,12 +10,15 @@ import base64
 import datetime
 import hashlib
 import fcntl
+import http.client
 import json
 import os
 import re
 import select
+import socket
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import urllib.request
@@ -285,22 +288,55 @@ def _delivered(rec, done):
             or "read:%s" % rec.get("id") in done)
 
 
-def _opencode_log(entry, limit):
-    """The newest `limit` messages of the lane's OpenCode session, oldest first; None when they can't be read."""
-    url = "http://127.0.0.1:%s/session/%s/message?limit=%d" % (entry["port"], entry["session_id"], limit)
+OPENCODE_LOG_SECS = 3  # for one opencode_confirm in all, however slowly the server answers
+OPENCODE_LOG_BYTES = 64 << 20
+
+
+def _cut(sock):
     try:
-        with urllib.request.urlopen(url, timeout=3) as r:
-            doc = json.loads(r.read().decode("utf-8"))
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _opencode_log(entry, limit, end):
+    """The newest `limit` messages of the lane's OpenCode session, oldest first; None when they can't be read whole by
+    `end` (time.monotonic) or are over OPENCODE_LOG_BYTES. A socket timeout only bounds one recv, so a timer cuts the
+    connection at `end`: a cut body is never a whole JSON list."""
+    left = end - time.monotonic()
+    if left <= 0:
+        return None
+    conn, timer, data = http.client.HTTPConnection("127.0.0.1", int(entry["port"]), timeout=left), None, bytearray()
+    try:
+        conn.connect()
+        timer = threading.Timer(max(0, end - time.monotonic()), _cut, (conn.sock,))
+        timer.daemon = True
+        timer.start()
+        conn.request("GET", "/session/%s/message?limit=%d" % (entry["session_id"], limit))
+        r = conn.getresponse()
+        if r.status != 200:
+            return None
+        for chunk in iter(lambda: r.read(1 << 20), b""):
+            data += chunk
+            if len(data) > OPENCODE_LOG_BYTES:
+                return None
+        doc = json.loads(data.decode("utf-8"))
     except Exception:
         return None
+    finally:
+        if timer:
+            timer.cancel()
+        conn.close()
     ok = isinstance(doc, list) and all(isinstance(m, dict) and isinstance(m.get("info"), dict) for m in doc)
     return doc if ok else None
 
 
 def _opencode_prompts(log):
     """[{texts, at (epoch s), state}] per user message of an OpenCode log. state: `seen` = a reply to it or to a later
-    prompt holds model output, so a request with this text reached the model; `queued` = it waits behind a reply that
-    is still running, whose next request will carry it; else `unseen` (no reply, or only a failed one)."""
+    prompt holds model output, so a request with this text reached the model. A tool part alone is not model output:
+    OpenCode also writes one for a `!` shell command and a subtask command, with no request to this session's model;
+    only a model's reply has a `step-start` part. `queued` = it waits behind a reply that is still running, whose next
+    request will carry it; else `unseen` (no reply, or only a failed one)."""
     prompts, where, floor, running = [], {}, 0, False
     for m in log:
         info, parts = m["info"], [p for p in m.get("parts") or [] if isinstance(p, dict)]
@@ -315,8 +351,9 @@ def _opencode_prompts(log):
             continue
         running = not times.get("completed") and not info.get("error")
         last = where.get(info.get("parentID"))
-        if last is not None and any(p.get("type") == "tool" or (p.get("type") in ("text", "reasoning") and p.get("text"))
-                                    for p in parts):
+        if (last is not None and any(p.get("type") == "step-start" for p in parts)
+                and any(p.get("type") == "tool" or (p.get("type") in ("text", "reasoning") and p.get("text"))
+                        for p in parts)):
             for q in prompts[floor:last + 1]:
                 q["state"] = "seen"
     if not running:
@@ -354,8 +391,9 @@ def _opencode_confirm(name):
     if not waiting:
         return set()
     oldest = min(_parse_ts(r.get("at")) for r in waiting)
+    end = time.monotonic() + OPENCODE_LOG_SECS
     for limit in (100, 1000):  # the second read only when a long turn pushed the prompt out of the first
-        log_ = _opencode_log(entry, limit)
+        log_ = _opencode_log(entry, limit, end)
         if log_ is None:
             return set()
         prompts = _opencode_prompts(log_)
@@ -423,8 +461,27 @@ def read_inbox(name, all_msgs=False):
         if i > upto and isinstance(rec, dict) and rec.get("id"):  # shown now, but the cursor stops at a queued line
             _append_line(_native_path(name), "read:%s" % rec["id"])
     if not all_msgs:
-        _atomic_write(_cursor_path(name), "%d\n" % upto)
+        _move_cursor(name, upto)
     return msgs
+
+
+def _move_cursor(name, upto):
+    """Write the cursor, never below where another reader already put it (issue #476). The check and the write hold the
+    inbox file's lock. A cursor past the end belongs to an inbox that was since replaced, so that one is corrected."""
+    try:
+        f = open(_inbox_path(name))
+    except FileNotFoundError:
+        _atomic_write(_cursor_path(name), "%d\n" % upto)
+        return
+    with f:  # closing drops the flock
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        except OSError:  # a filesystem without flock, as in _read_lines
+            pass
+        cur = read_cursor(name)
+        if cur <= sum(1 for ln in f.read().split("\n") if ln.strip()):
+            upto = max(upto, cur)
+        _atomic_write(_cursor_path(name), "%d\n" % upto)
 
 
 # ---------------------------------------------------------------- delivery
