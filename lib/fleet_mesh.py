@@ -8,11 +8,9 @@ Python 3.9+ stdlib only. See INTERFACES.md for the contract.
 """
 import base64
 import datetime
-import errno
 import hashlib
 import fcntl
 import http.client
-import io
 import json
 import os
 import re
@@ -24,12 +22,6 @@ import threading
 import time
 import unicodedata
 import urllib.request
-
-# Some callers load this file by absolute path rather than as a package.
-_lib = os.path.dirname(os.path.abspath(__file__))
-if _lib not in sys.path:
-    sys.path.insert(0, _lib)
-import fleet_decision_store as decision_store
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL = "2025-06-18"
@@ -2957,7 +2949,7 @@ def _decisions_path():
 
 
 def decisions():
-    return _with_decisions(list, write=False)
+    return _parse_lines(_decisions_path())
 
 
 def _idnum(did):
@@ -2988,29 +2980,23 @@ def _locked_rows(f):
 
 
 def _with_decisions(fn, write=True):
-    """Run fn(rows) under the decisions inode lock shared with older servers."""
+    """Run fn(rows) under the decisions.jsonl lock; rewrite the file when write. Returns fn's result."""
     path = _decisions_path()
-    if write:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        stream = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o666), "r+b", buffering=0)
-    else:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a+") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
         try:
-            stream = open(path, "r+b", buffering=0)
-        except FileNotFoundError:
-            return fn([])
-        except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
-                raise
-            stream = open(path, "rb", buffering=0)
-    with stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-        original = decision_store.recover(stream, path, repair=stream.writable(), report=log, required=write)
-        rows = _locked_rows(io.StringIO(original.decode("utf-8")))
-        out = fn(rows)
-        if write:
-            data = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
-            decision_store.commit(stream, path, original, data, log)
-        return out
+            rows = _locked_rows(f)
+            out = fn(rows)
+            if write:
+                text = "".join(json.dumps(r) + "\n" for r in rows)  # before truncate: a row may fail to serialize (#472)
+                f.seek(0)
+                f.truncate()
+                f.write(text)
+                f.flush()
+            return out
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def _find_row(rows, did):
