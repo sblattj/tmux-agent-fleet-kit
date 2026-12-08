@@ -124,7 +124,7 @@ class Base(unittest.TestCase):
         (self.bin / "mode").write_text(name)
 
     def sending(self, on, **more):
-        (self.config / "outbox.json").write_text(json.dumps({"send": {
+        (self.config / "outbox.json").write_text(json.dumps({"switches": {"teams": True}, "send": {
             "enabled": on, "snapshot": True, "command": [str(self.bin / "fake-send"), "{id}", "{approval_file}"], **more}}))
 
     def argv(self, who, argv, **env):
@@ -488,7 +488,7 @@ class Desks(Base):
         self.sending(False)
         self.draft()
         number, version, card = self.card()
-        self.assertIn("It isn't sent from here: sending is off on this machine.", card)
+        self.assertIn("It isn't sent from here: sending is off: set send.enabled to true in ", card)
         self.approve(version, "send %d" % number, rc=1)  # a copy card can't be approved
         for who in ("worker", "route", "watch", "outbox"):
             for extra in ((), ("--version", version), ("--by", "human")):

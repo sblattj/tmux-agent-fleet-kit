@@ -91,7 +91,7 @@ class Living(LivingBase):
         self.fleet("verify", "d1")
         self.assertIn("draft changed", self.send("d1", rc=1))
         self.assertIn("preview", self.fleet("approve", "d1", "--version", card["version"], "--words",
-                                             "send %d" % card["number"], desk="decide", rc=1))
+                                             "send %d" % card["number"], desk="decide", rc=4))
         self.assertEqual(self.sent(), [])
         # control: the same steps without a merge in between do send
         self.ready("c1", thread="t-2", chat="Sam")
@@ -408,13 +408,17 @@ class Living(LivingBase):
                         args = ["--version", card["version"], "--words", "send %d" % card["number"]]
                     if ok and verb == "send":
                         self.approve("d1")
+                    rc = 0 if ok else 1
+                    if not ok and verb == "approve":  # its card was shown, so only the state is left to refuse it
+                        self.edit("d1", sendPreview=dict(self.row("d1").get("sendPreview") or {}, version="v"))
+                        rc = 4 if word in ("drafted", "stale") else 1  # 4: changed since the card, show a new one
                     before = self.tree()
-                    out = self.fleet(verb, "d1", *args, desk=desk, rc=0 if ok else 1, text="other text")
+                    out = self.fleet(verb, "d1", *args, desk=desk, rc=rc, text="other text")
                     if ok:
                         self.assertNotEqual(self.tree(), before)
                     else:
                         why = ("a previous attempt is spent" if verb == "send" and state in unclear else
-                               "aren't combined yet" if state == "drafted+" and verb != "answer" else word)
+                               "aren't combined yet" if state == "drafted+" and verb not in ("answer", "approve") else word)
                         self.assertIn(why, out)  # refused because of the state, not the desk or the usage
                         self.assertEqual(self.tree(), before)
             shutil.rmtree(str(kept))
