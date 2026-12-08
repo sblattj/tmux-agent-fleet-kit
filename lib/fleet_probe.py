@@ -21,7 +21,8 @@ Python 3.9+ stdlib only. Builds against lib/fleet_probe_contract.py (state paths
   fleet_probe.py nuke <target> [--call Q]   stop probing a target until resumed (the human's choice; log row)
   fleet_probe.py nuked [--json]             list nuked targets
   fleet_probe.py resume <target>            probe a nuked target again (log row)
-  fleet_probe.py stalled [--apply] [--json] probes with no output for 15 min; --apply (ROUTE) parks them
+  fleet_probe.py stalled [--apply] [--json] probes with no progress for 10 min; --apply (ROUTE) parks them
+  fleet_probe.py call tick|status|findings|open|start   probes from the live calls INBOX follows (fleet_call_probes)
   fleet_probe.py stats [--json]             running now, today, per hour, per day, per target, with tokens
   fleet_probe.py status                     one line for the DECIDE status bar
   fleet_probe.py tokens <id>                re-read a probe's token counts from its CLI session
@@ -165,22 +166,35 @@ def guard(allowed, verb):
         raise PermissionError("role %s can't %s" % (role(), verb))
 
 
+def good_row(line):
+    try:
+        r = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("status", "done") in C.PROBE_STATUS
+
+
 def _flock_rw(path, fn):
-    """Run fn(rows) -> rows under an exclusive lock on a jsonl file; rewrite it with the result."""
+    """Run fn(rows) -> rows under an exclusive lock on a jsonl file; rewrite it with the result. Lines that are no
+    probe row are kept in <path>.damaged (#493)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a+") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
         try:
             f.seek(0)
-            rows = []
+            rows, bad = [], []
             for ln in f.read().split("\n"):
                 if ln.strip():
-                    try:
+                    if good_row(ln):
                         rows.append(json.loads(ln))
-                    except ValueError:
-                        pass
+                    else:
+                        bad.append(ln)
             out, res = fn(rows)
             if out is not None:
+                if bad:
+                    fd = os.open(path + ".damaged", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    with os.fdopen(fd, "a", encoding="utf-8") as d:
+                        d.write("".join(ln + "\n" for ln in bad))
                 f.seek(0)
                 f.truncate()
                 f.write("".join(json.dumps(r) + "\n" for r in out))
@@ -727,6 +741,8 @@ def run_verb(verb, pid, args):
     except Exception as e:
         probe_log(pid, verb, args, False, 0, str(e))
         raise
+    finally:
+        update_row(pid, lambda x: x.update(lastSeenAt=iso()))  # the end of a call is progress too (#493)
     probe_log(pid, verb, args, True, len(out.encode("utf-8")))
     return out
 
@@ -980,7 +996,14 @@ def start_problem(candidates, statement, text, speaker="", clock="", cli="claude
         rs.append(r)
         holder["id"] = pid
         return rs, pid
-    _flock_rw(paths()["rows"], add)
+    if role() == "listen":  # #493: INBOX can have the same thing while inboxProbes is on
+        import fleet_call_probes
+        with fleet_call_probes.listening(None, heard["text"]) as covered:
+            if covered:
+                return None, covered
+            _flock_rw(paths()["rows"], add)
+    else:
+        _flock_rw(paths()["rows"], add)
     if "busy" in holder:
         return holder["busy"], "BUSY the same problem already has probe %s" % holder["busy"]
     pid = holder["id"]
@@ -1090,6 +1113,9 @@ def report(pid, found, summary="", quotes=None, url=None, solutions=None):
     quotes = [str(q)[:600] for q in (quotes or []) if str(q).strip()][:5]
     summary = (summary or "").strip()[:300]
     found = bool(found)
+    if r.get("liveCall"):  # #493: a finding of a live call is a line to DECIDE; `fleet probe call open` opens the call
+        import fleet_call_probes
+        return fleet_call_probes.report(pid, found, summary, quotes, url, solutions)
     tin, tout = lane_tokens(r["lane"])
     cid = None
     note = ""
@@ -1212,6 +1238,14 @@ def lane_activity():
     return {f.get("name"): f for f in data if isinstance(f, dict)}
 
 
+def idle_for(r, act, t):
+    """Seconds since a probe's last progress; None for a call probe ROUTE has not launched yet (#493)."""
+    f = act.get(r.get("lane")) or {}
+    if r.get("liveCall") and not f and not r.get("lastSeenAt"):
+        return None
+    return int(t - max(to_epoch(r.get("startedAt")), to_epoch(r.get("lastSeenAt")), float(f.get("lastActive") or 0)))
+
+
 def stalled(apply=False):
     if apply:
         guard(("", "route"), "park stalled probes")
@@ -1222,12 +1256,15 @@ def stalled(apply=False):
         if r.get("status") not in ("queued", "running"):
             continue
         f = act.get(r.get("lane")) or {}
-        last = max(to_epoch(r.get("startedAt")), to_epoch(r.get("lastSeenAt")), float(f.get("lastActive") or 0))
-        idle = int(t - last)
-        if idle <= C.STALL_SEC:
+        idle = idle_for(r, act, t)
+        if idle is None or idle <= C.STALL_SEC:
             continue
         item = {"id": r["id"], "lane": r["lane"], "target": r["target"], "idleSec": idle, "parked": None}
         if apply:
+            if r.get("liveCall"):  # keeps what it found and tells DECIDE
+                import fleet_call_probes
+                if not fleet_call_probes.stop(r["id"], r.get("lastSeenAt")):
+                    continue
             tin, tout = lane_tokens(r["lane"])
             et = iso()
 
@@ -1452,6 +1489,9 @@ def main(argv):
         if cmd == "hear":  # LISTEN: call lines on stdin -> PROBE-ASK lines to DECIDE (issue #86)
             import fleet_probe_hear
             return fleet_probe_hear.main(rest)
+        if cmd == "call":  # probes from the live calls INBOX follows (#493)
+            import fleet_call_probes
+            return fleet_call_probes.main(rest)
         if cmd == "launch-check":
             if len(rest) != 1:
                 return usage()
@@ -1466,7 +1506,7 @@ def main(argv):
                 pid, line = start_problem(pos, o["problem"], o.get("heard") or o["problem"], o.get("speaker") or "",
                                           o.get("clock") or "", cli=o.get("cli") or "claude")
                 print(line)
-                return 3 if line.startswith(("NUKED", "NOT ACCEPTED", "NO CALL", "NOT WORK", "PROXIED")) else 0
+                return 3 if line.startswith(("NUKED", "NOT ACCEPTED", "NO CALL", "NOT WORK", "PROXIED", "COVERED")) else 0
             if len(pos) != 1:
                 return usage()
             pid, line = start(pos[0], cli=o.get("cli") or "claude", what=o.get("what") or "", eid=o.get("eid"))

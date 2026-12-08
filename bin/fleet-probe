@@ -6,7 +6,7 @@
 #                                              --start starts none while `fleet auto off watch` (#142), `start` still works
 #   fleet probe nuked [--json]                 list nuked targets (no more probes or asks until resumed)
 #   fleet probe nuke <target> | resume <target>   stop / restart probing a target (each one a log row)
-#   fleet probe stalled [--apply]              probes with no output for 15 min; --apply (ROUTE) parks them
+#   fleet probe stalled [--apply]              probes with no progress for 10 min; --apply (ROUTE) parks them
 #   fleet probe stats [--json] | status        running now, today, per hour/day/target, with token counts
 #   fleet probe fyi <text> [--target T]        pass an fyi to ROUTE alone (logged decidedBy decide:probe)
 #   fleet probe report --id ID --found|--nothing [--summary S] [--quote Q]...   close a probe
@@ -16,6 +16,9 @@
 #                                              a problem line with no target sends ROUTE one problem PROBE-REQUEST (#144)
 #   fleet probe start <repo>... --problem TEXT [--heard L --speaker S --clock C]   WATCH/DECIDE: queue a problem probe
 #   fleet probe report ... --solutions JSON    up to 3 {fix, quotes, cost}: DECIDE's call shows fix 1..N, no, nuke
+#   fleet probe call tick | status [CALL_ID] [--json] | findings [CALL_ID] [--unopened] [--json]   probes INBOX starts
+#                                              from a live call (live-nudge.json "inboxProbes": true; #493)
+#   fleet probe call open FINDING_ID | start ITEM_ID   DECIDE: open a finding / start an item its call left unstarted
 #   fleet probe tokens <id> | snapshot | check | can-host <cli> | launch-check <id> | serve
 # ---
 set -euo pipefail

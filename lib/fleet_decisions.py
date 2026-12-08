@@ -1532,7 +1532,8 @@ def _intake_lines(text, out, desk, orch, probe_c):
             target, quote, who = m.groups()
             what = 'heard on the call%s: "%s"' % (" (%s)" % who if who else "", quote)
             try:
-                pid, res = fleet_probe.start(target, what=what)
+                import fleet_call_probes  # #493: INBOX can have the same thing while inboxProbes is on
+                pid, res = fleet_call_probes.start_heard(target, quote, what)
             except (ValueError, PermissionError) as e:
                 _skip(out, "PROBE-ASK %s (%s)" % (target, e), str(e))
                 continue

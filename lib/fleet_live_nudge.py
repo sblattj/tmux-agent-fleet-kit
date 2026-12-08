@@ -334,6 +334,9 @@ def scan_intake(relay_only):
         errors = [str(exc)]
     for error in errors:
         print("live-intake: %s" % error, file=sys.stderr, flush=True)
+    if _cfg().get("inboxProbes") is True:  # #493: in its own process, so a slow repo read never delays intake
+        import fleet_call_probes
+        fleet_call_probes.spawn_tick()
     return bool(errors)
 
 

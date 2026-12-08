@@ -260,7 +260,7 @@ class ProbeContract(unittest.TestCase):
         p = P.state_paths("/tmp/fs")
         self.assertEqual(p["targets"], "/tmp/fs/decide/probes.json")
         self.assertEqual(p["rows"], "/tmp/fs/decide/probes.jsonl")
-        self.assertEqual(P.STALL_SEC, 900)
+        self.assertEqual((P.STALL_SEC, P.TURN_SEC), (600, 1200))
         self.assertEqual(P.CHOICES, ("yes", "no", "nuke"))
 
 

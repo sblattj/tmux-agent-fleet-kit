@@ -532,12 +532,12 @@ class TestStall(Base):
         mesh._atomic_write(os.path.join(self.state, "tick.json"),
                            json.dumps([{"name": lane, "status": "live", "lastActive": last}]))
 
-    def test_stalled_after_15_minutes_and_parked(self):
+    def test_stalled_after_10_minutes_and_parked(self):
         pid, _ = P.start("acme/widget")
         self.tick(pid, T0)
-        self.at(14 * 60)  # control: 14 min of quiet is not a stall
+        self.at(9 * 60)  # control: 9 min of quiet is not a stall
         self.assertEqual(P.stalled(), [])
-        self.at(15 * 60 + 1)
+        self.at(10 * 60 + 1)
         s = P.stalled()
         self.assertEqual([x["id"] for x in s], [pid])
         self.as_role("decide")
@@ -553,10 +553,10 @@ class TestStall(Base):
 
     def test_recent_lane_output_or_verb_call_resets_the_clock(self):
         pid, _ = P.start("acme/widget")
-        self.tick(pid, T0 + 600)  # the pane printed at 10 min
-        self.at(15 * 60 + 1)
+        self.tick(pid, T0 + 300)  # the pane printed at 5 min
+        self.at(10 * 60 + 1)
         self.assertEqual(P.stalled(), [])
-        self.at(25 * 60 + 1)  # control: 15 min after that output it is stalled
+        self.at(15 * 60 + 1)  # control: 10 min after that output it is stalled
         self.assertEqual(len(P.stalled()), 1)
 
     def test_done_probe_never_stalls(self):

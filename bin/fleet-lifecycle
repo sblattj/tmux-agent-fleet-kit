@@ -184,7 +184,6 @@ AGY_HOME = os.environ.get("FLEET_AGY_HOME") or os.path.join(os.path.expanduser("
 NOW = float(os.environ.get("FLEET_NOW") or time.time())  # FLEET_NOW: a fixed clock for tests
 YOUNG = 3600
 STOP_AFTER = 600
-PROBE_STALL = 900  # Q105: a probe lane with no output for 15 min is parked (lib/fleet_probe_contract.py STALL_SEC)
 RETIRED_ROLES = ("orchestrator", "desk", "listener")  # renamed route, decide, watch in v0.2.0
 QUIET = int(os.environ.get("FLEET_QUIET_SECS", "7200"))
 STALE = int(os.environ.get("FLEET_STALE_SECS", "86400"))  # cleanup (7): a finished worker row this old is forgotten
@@ -972,6 +971,25 @@ def acp_alive(name):
         return False
 
 
+def probe_limits():
+    """(seconds without progress, seconds an open turn counts without output): lib/fleet_probe_contract.py (#493)."""
+    lib = os.environ.get("FLEET_KIT_LIB") or ""
+    if lib and lib not in sys.path:
+        sys.path.insert(0, lib)
+    import fleet_probe_contract
+    return fleet_probe_contract.STALL_SEC, fleet_probe_contract.TURN_SEC
+
+
+def probe_turn_last(e, own, launched):
+    """Issue #493: an open turn of a probe is progress now, until it has given no output for TURN_SEC; then the time of
+    that output. A claude turn's output is its transcript (statusUpdatedAt moves only when the status changes)."""
+    out = max(own, launched)
+    if e.get("cli") == "claude" and e.get("session_id"):
+        for f in glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", e["session_id"] + ".jsonl")):
+            out = max(out, mtime(f))
+    return NOW if NOW - out <= probe_limits()[1] else out
+
+
 def facts(name, e, act):
     pane = e.get("pane") or ""
     alive = acp_alive(name) if e.get("transport") == "acp" else pane_is_live(name, e, act)
@@ -989,7 +1007,7 @@ def facts(name, e, act):
     else:
         last = max(last, launched)              # a lane just reopened has old records, and is not idle since then
         if turn is True:
-            last = max(last, NOW)
+            last = max(last, probe_turn_last(e, own, launched) if role == "probe" else NOW)
         elif turn is None:                      # can't tell from its records: the window's time, which errs to active
             last = max(last, act[pane].activity if pane in (act or {}) else 0)
     # issue #390: workers only. A desk's standing Monitor is status shell too, and a desk is parked with it on purpose
@@ -1008,7 +1026,7 @@ def facts(name, e, act):
     elif status == "live" and alive and not turn and young == 0 and last and desk_idle_park_secs(role) \
             and NOW - last >= desk_idle_park_secs(role):
         action = "park"                         # issue #143: a desk idle past its roles.toml idle_park, nothing unread
-    elif status == "live" and role == "probe" and alive and last and NOW - last > PROBE_STALL:
+    elif status == "live" and role == "probe" and alive and last and NOW - last > probe_limits()[0]:
         action = "park-stalled"
     elif role in RETIRED_ROLES and not alive:  # the four desks replaced these; a live one is left alone, as
         action = "forget"                       # `fleet forget` without --force refuses a live pane
@@ -2422,7 +2440,7 @@ cmd_cleanup() {
   printf '%s' "$scan" | jq -r '.deadLanes[] | "  DEAD-LANE \(.name) pane=\(.pane)"'
   echo "(4) cli processes naming a roster lane that has no pane (argv, or a live Claude sessions/<pid>.json name):"
   printf '%s' "$scan" | jq -r '.orphanProcs[] | "  ORPHAN-PROC pid=\(.pid) lane=\(.lane) \(.args)"'
-  echo "(5) probe lanes with no output for 15 min (Q105):"
+  echo "(5) probe lanes with no progress for 10 min (Q105, #493):"
   printf '%s' "$scan" | jq -r '.stalledProbes[] | "  STALLED-PROBE \(.name) idle=\(.age)"'
   echo "(5b) standing desks idle past their idle_park (roles.toml or cost mode; issues #143, #147):"
   printf '%s' "$scan" | jq -r '.idleDesks[] | "  IDLE-DESK \(.name) idle=\(.age)"'

@@ -9,7 +9,8 @@ import re
 
 CONTRACT_VERSION = 1
 
-STALL_SEC = 15 * 60  # a probe lane with no output for 15 min is parked by ROUTE as stalled (Q105)
+STALL_SEC = 10 * 60  # a probe with no progress for 10 min is stopped as stalled (Q105, #493)
+TURN_SEC = 20 * 60  # an open turn counts as progress for this long without new output (#493)
 DECIDED_BY_PROBE = "decide:probe"
 CHOICES = ("yes", "no", "nuke")  # every "found X, start a lane?" call offers these three (Q106)
 
