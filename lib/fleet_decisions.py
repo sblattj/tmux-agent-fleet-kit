@@ -2346,9 +2346,6 @@ def main(argv):
                 i += 2
             host = args.pop("host", None)
             if host is not None:  # issue #471: re-read the pinned ref on this host and keep the host on the call
-                if not host.strip() or len(host) > 200 or "\n" in host:  # _clean_subject drops these: gh would be read
-                    raise ValueError("refresh-call: --host must be github, bitbucket, gitlab, ado or a prSweep host "
-                                     "name (one line, at most 200 characters); nothing was read")
                 subj = (mesh.get_decision(rest[0]) or {}).get("subject")
                 if not isinstance(subj, dict) or not subj.get("ref"):
                     raise ValueError("refresh-call --host: %s has no subject to read" % rest[0])

@@ -3362,7 +3362,8 @@ def _clean_subject(v, rec):
     """Issue #140: the outside thing a call is about, pinned when the call opens: {ref: "owner/repo#12", headSha,
     state, reviewDecision, updatedAt, host?}. Fields the asker leaves out are read now on the host it is on (#405;
     an issue, #313, has state only); a re-pin of the same ref keeps its host. A
-    subject that can't be pinned is refused, so a pick is never checked against nothing."""
+    subject that can't be pinned is refused, so a pick is never checked against nothing, and so is a host that is given
+    but unusable (#471): dropping it would read the ref on another host."""
     if v is None or v == "":
         return None
     st = _stale()
@@ -3370,6 +3371,10 @@ def _clean_subject(v, rec):
         v = {"ref": v}
     if not isinstance(v, dict) or not st.parse_pr_ref(v.get("ref")):
         raise ValueError("`subject` must be {ref: \"owner/repo#12\", headSha?, state?, reviewDecision?, host?}")
+    host = v.get("host")
+    if host is not None and (not isinstance(host, str) or not host.strip() or len(host) > 200 or "\n" in host):
+        raise ValueError("`subject.host` (--host in a shell) must be github, bitbucket, gitlab, ado or a prSweep host "
+                         "name (one line, at most 200 characters), or left out; nothing was read")
     old = rec.get("subject") if isinstance(rec, dict) else None
     if isinstance(old, dict) and old.get("host") and not v.get("host") and old.get("ref") == v["ref"].strip():
         v = dict(v, host=old["host"])

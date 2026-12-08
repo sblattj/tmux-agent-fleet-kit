@@ -284,11 +284,49 @@ class TestHostFromTheShellAndUnreadRevise(HostBase):
             with self.subTest(host=bad[:12]):
                 p = self.cli("refresh-call", cid, "--host", bad)
                 self.assertNotEqual(p.returncode, 0, p.stdout)
-                self.assertIn("--host must be", p.stderr)
+                self.assertIn("must be github, bitbucket", p.stderr)
                 self.assertEqual((self.gh_calls(), self.seen), ("", []))
                 self.assertEqual(self.rows()[cid], before)
         self.assertEqual(self.cli("refresh-call", cid).returncode, 0)  # control: no flag, and gh answers here
         self.assertIn("pr\nview\n39\n", self.gh_calls())
+
+    def test_the_tools_refuse_an_unusable_host_and_read_nothing(self):
+        cid = self.open_call(hours=5, headSha=H1, state="open", host="bitbucket")
+        before = self.rows()
+        for bad in ("", "  ", "b" * 201, "bitbucket\n", "bit\nbucket"):
+            for more in ({}, {"headSha": H2, "state": "open"}):
+                subj = dict({"ref": REF, "host": bad}, **more)
+                for name, args in (("decision_refresh", {"id": cid}),
+                                   ("decision_open", {"question": TT.PRQ + " Again?", "options": TT.PR_OPTS})):
+                    with self.subTest(tool=name, host=bad[:12], pinned=bool(more)):
+                        res = self.tool(name, dict(args, subject=subj))
+                        self.assertTrue(res["isError"], res)
+                        self.assertIn("must be github, bitbucket", self.text(res))
+                        self.assertEqual((self.gh_calls(), self.seen), ("", []))
+                        self.assertEqual(self.rows(), before)
+        res = self.tool("decision_refresh", {"id": cid, "subject": {"ref": REF}})  # control: no host given
+        self.assertFalse(res["isError"], res)
+        self.assertEqual((self.rows()[cid]["subject"]["host"], self.seen, self.gh_calls()), ("bitbucket", [BB], ""))
+
+    def test_a_stale_call_stays_off_the_queue_until_its_host_is_read(self):
+        def on_a_card():
+            self.run_ok([TD.FLEET, "decisions", "queue", "--width", "100"])
+            try:
+                with open(os.path.join(self.state, "decisions-queue.json")) as f:
+                    return cid in json.load(f)["slots"]
+            except OSError:
+                return False
+        for old in [i for i, r in self.rows().items() if r["status"] == "open"]:
+            self.set_row(old, status="answered")  # the fixture's own calls would fill both slots
+        cid = self.open_call(hours=5, headSha=H1, state="open", host="bitbucket")
+        self.assertFalse(on_a_card())
+        self.code = 401
+        self.assertIn("not re-read", self.revise(cid, " Two findings."))
+        self.assertFalse(on_a_card())
+        self.code = None
+        p = self.cli("refresh-call", cid, "--host", "bitbucket")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(on_a_card())
 
     def test_refresh_call_host_takes_an_entry_name(self):
         self.hosts(self.bitbucket(name="bb-a", api=self.url + "/wrong", repos=["acme/other"]),
