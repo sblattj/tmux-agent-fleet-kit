@@ -644,9 +644,10 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
 acp_start() { # write the script and config, start the host detached (no pane), wait for its session, write the roster
   local adir=$STATE/acp st= hpid wpid old= orc=0
   mkdir -p "$ldir" "$STATE/log" "$adir"
-  # issue #494: an agent can outlive its host. The files replaced below are what leads to it, so it is ended first
+  # issue #494: an agent can outlive its host. The files replaced below are what leads to it, so it is ended first,
+  # with the commands it left in their own process groups (issue #479). Nobody asked to end the lane's side runs: they stay
   if [ -e "$adir/$name.config.json" ] || [ -e "$adir/$name.status.json" ] || [ -e "$adir/$name.agent" ]; then
-    old=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" end "$name") || orc=$?
+    old=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" end "$name" --tree --keep-sides) || orc=$?
     case $orc in
       3) ;;
       0) flog "$name: the host or agent of its last start still ran and was ended${old:+ (pid $old)}" ;;

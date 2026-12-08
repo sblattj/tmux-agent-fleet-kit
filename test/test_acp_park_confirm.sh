@@ -227,6 +227,20 @@ out=$(lane park c3 --no-compact); rc=$?
 t "reopen, agent can't be confirmed: park still knows it" bash -c '[ "$1" != 0 ] && printf %s "$2" | grep -qF "agent pid $3"' _ "$rc" "$out" "$APID"
 kill -KILL -- "-$APID"; gone "$APID"
 APID=none; L=c3; again "reopen, once that agent is gone"
+# issue #479: what the old agent runs in its own process group goes with it, the lane's side run stays
+export FLEET_ACP_AGENT_CMD="python3 $T/agent-tool" TOOLS=side; tup c4 late; unset TOOLS; SIDE=$(pidof side); TOOLPIDS="$TOOLPIDS $SIDE"
+python3 "$HERE/../lib/fleet_side.py" start --parent c4 --host codex --pid "$SIDE" > /dev/null
+kill -KILL "$HPID"; gone "$HPID"; t "reopen with a command left: control, the agent outlived the host" runs "$APID"
+OLDTOOL=$TOOL OLDAGENT=$APID; rm -f "$STUB_ACP_STORE/tool.pid"
+out=$(lane reopen c4 --no-proof); rc=$?
+HPID=$(jq -r .hostPid "$A/c4.status.json"); APID=$(jq -r .agentPid "$A/c4.status.json"); PIDS="$PIDS $HPID $APID"
+TOOL=$(pidof tool); TOOLPIDS="$TOOLPIDS $TOOL"
+t "reopen with a command left: it works" [ "$rc:$(row c4)" = 0:live ]; t "reopen with a command left: the old agent is gone" gone "$OLDAGENT"
+t "reopen with a command left: that command is gone" gone "$OLDTOOL"; t "reopen with a command left: the side run still runs" runs "$SIDE"
+t "reopen with a command left: control, the new agent's command runs" runs "${TOOL:-0}"
+out=$(lane park c4 --no-compact --keep-sides); t "reopen with a command left: park says OK" has "$out" "OK parked c4"
+ended "reopen with a command left"; t "reopen with a command left: the new command is gone" gone "${TOOL:-0}"
+export FLEET_ACP_AGENT_CMD=$OLD_AGENT
 
 # a copied state directory: its record names the original's host and agent, which are not the copy's to end
 up d1 late 10; cp -R "$FLEET_STATE" "$T/copy" 2>/dev/null; rm -f "$T"/copy/acp/*.sock
