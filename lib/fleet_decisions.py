@@ -208,14 +208,14 @@ def goal_items():
         return []
     for k in GOAL_OPEN_KEYS:
         if k in g:
-            return g.get(k) or []
+            return [item for item in g[k] if isinstance(item, dict)] if isinstance(g[k], list) else []
     return []
 
 
 def latest_log():
     out = {}
-    for rec in mesh._parse_lines(mesh.decisions_log_path()):
-        if rec.get("id") and not rec.get("action"):  # DECIDE's alone/nuke rows (probe contract) are not answers
+    for rec in mesh.decision_log_rows():
+        if isinstance(rec.get("id"), str) and rec["id"] and not rec.get("action"):  # DECIDE's alone/nuke rows (probe contract) are not answers
             out[rec["id"]] = rec
     return out
 
@@ -481,6 +481,7 @@ def resolve_answer(card, option=None, text=None, kind=None, refuse=False):
 
 
 def find_open(cid):
+    mesh.decision_write_target(cid)
     cards, _ = open_cards(include_snoozed=True)
     for c in cards:
         if c["id"] == cid or cid in c["dupIds"]:
@@ -536,10 +537,12 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
     verbatim, kind = resolve_answer(pre, option, text, kind, refuse)
     if kind in ("pick", "own", "edit", "refuse") and kind not in pre["allow"]:
         raise ValueError("%s does not allow %s (allow: %s)" % (pre["id"], kind, ", ".join(pre["allow"])))
-    row = mesh.get_decision(pre["id"])
+    row = mesh.decision_write_target(pre["id"])
     if row is not None and pick_version(pre, row) != pre["pickVersion"]:
         raise PickChanged(find_open(cid))
-    proposition = row or dict(pre, id=pre["id"])
+    proposition = row or dict(_goal_item(pre["id"]) or {}, id=pre["id"])
+    if row is None:
+        mesh.check_legacy_desk_answer(proposition, verbatim, kind)
     irreversible = mesh.decision_irreversible(proposition, verbatim, kind)
     mesh.check_answer_version(proposition, rev, mesh.decision_version(proposition) if version else None,
                               irreversible=irreversible)
@@ -569,6 +572,8 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
             fields["subjectCheck"] = note
         marked = None
         if row is None:
+            if mesh.decision_write_target(card["id"]) is not None:
+                raise PickChanged(card)
             st = ui_state()
             st.setdefault("closed", {})[card["id"]] = verbatim
             _save_ui_state(st)
@@ -666,7 +671,7 @@ def rewake(frm, to, text):
 
 def recover_answer_deliveries():
     """Find answers interrupted between the store commit, inbox writes and shared log."""
-    logged = {line.get("deliveryId") for line in mesh._parse_lines(mesh.decisions_log_path()) if isinstance(line, dict)}
+    logged = {line.get("deliveryId") for line in mesh.decision_log_rows() if isinstance(line, dict)}
     with _lock():
         for row in mesh.decisions():
             receipt = row.get("answerDelivery")
@@ -689,7 +694,7 @@ def retry(cid):
     lk = _lock()
     try:
         ln = latest_log().get(cid)
-        row = mesh.get_decision(cid)
+        row = mesh.decision_write_target(cid)
         durable = retry_store_delivery(cid, retry_wakes=True)
         if durable is not None:
             return {"ok": True, "id": cid, "delivery": durable, "status": badge_of(durable)}
@@ -731,7 +736,7 @@ def snooze(cid, minutes=30):
 
 def _goal_item(cid):
     for g in goal_items():
-        if g.get("id") == cid or cid in (g.get("aliases") or []):
+        if cid in mesh._decision_identities(g):
             return g
     return None
 
@@ -752,28 +757,25 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
         changes["claims"] = mesh._clean_claims(claims, {}) or []
     by = by or sender()
     gi = _goal_item(cid)
-    if mesh.get_decision(cid) is not None:
-        got = {}
-        pin, unread = _repin(mesh.get_decision(cid))
+    current = mesh.decision_write_target(cid, gi, require_row=True)
+    if current.get("status") != "open":
+        raise mesh.closed_error(current)
+    got = {}
+    pin, unread = _repin(current)
 
-        def fn(r):
-            # Capture it before adding an audit entry that legacy rows could
-            # otherwise mistake for a completed check.
-            r["factsRefreshedAt"] = stale.facts_refreshed_at(r)
-            got.update(e=rv.apply_revision(r, changes, why, by, source))
-            if unread:  # issue #471: nobody saw the subject, so this is no refresh (decision_refresh refuses here)
-                return
-            stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in decision_askers(r))
-            r.pop("recheckAfter", None)
-            if pin:
-                r["subject"] = pin
-        row = mesh.update_decision(cid, fn)
-    elif gi is not None:  # a desk-only item from before #58's one store
-        row, unread = json.loads(json.dumps(gi)), ""
-        row["factsRefreshedAt"] = stale.facts_refreshed_at(row)
-        got = {"e": rv.apply_revision(row, changes, why, by, source)}
-    else:
-        raise NotFound("no such call: %s" % cid)
+    def fn(r):
+        if r.get("status") != "open":
+            raise mesh.closed_error(r)
+        r["factsRefreshedAt"] = stale.facts_refreshed_at(r)
+        got.update(e=rv.apply_revision(r, changes, why, by, source))
+        if unread:
+            return
+        stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in decision_askers(r))
+        r.pop("recheckAfter", None)
+        if pin:
+            r["subject"] = pin
+
+    row = mesh.update_decision(current["id"], fn, desk_item=gi)
     entry = got["e"]
     if gi is not None:
         fields = {k: row[k] for k in ("question", "options", "claims", "rev", "revisions", "factsRefreshedAt")
@@ -824,7 +826,7 @@ def overtaken(cid, reason):
         closed, notes, tell = [], [], {}
         for i in [card["id"]] + card["dupIds"]:
             try:
-                if mesh.get_decision(i) is not None:
+                if mesh.decision_write_target(i) is not None:
                     include_marked_askers(card, mesh.update_decision(i, fn))
             except AlreadyAnswered:
                 if i == card["id"]:
@@ -1054,7 +1056,7 @@ def refresh_all(cfg=None):
                                  "source": label}
     # exact repeats of a past answered call, grounded in the decisions log
     try:
-        with open(mesh.decisions_log_path()) as f:
+        with open(mesh.decisions_log_path(), encoding="utf-8", errors="replace") as f:
             lograw = f.read()
     except OSError:
         lograw = ""

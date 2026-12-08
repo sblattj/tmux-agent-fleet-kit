@@ -11,6 +11,7 @@ import http.server
 import importlib.util
 import json
 import os
+from pathlib import Path
 import sys
 import threading
 import unittest
@@ -441,6 +442,66 @@ class TestHostFromTheShellAndUnreadRevise(HostBase):
                 self.assertIsNone(row["factsRefreshedAt"])
                 self.assertEqual(self.rows()[cid]["status"], "open")
                 self.assertFalse(any(f"[answer {cid}]" in msg for msg in self.answers_in(ASKER)))
+
+    def test_desk_copy_cannot_replace_damaged_pinned_store_row(self):
+        desk = os.path.join(ROOT, "skills", "running-the-decisions-desk", "desk.sh")
+        goal = Path(self.state, "desk.goal.json")
+        store = Path(self.state, "decisions.jsonl")
+        cid = self.open_call(headSha=H1, state="open", host="bitbucket")
+        row = self.rows()[cid]
+        version = mesh.decision_version(row)
+        goal.write_text(json.dumps({"openCalls": [{k: row[k] for k in ("id", "from", "question", "options",
+                                                                        "status", "at")}]}))
+        intact = store.read_bytes()
+        env = dict(self.env, FLEET_DESK_GOAL=str(goal), FLEET_MESH_PY=TD.MESH,
+                   FLEET_GOAL_BIN=os.path.join(ROOT, "bin", "fleet-goal"))
+        before_goal = goal.read_bytes()
+        other_rows = b"".join(line for line in intact.splitlines(keepends=True) if json.loads(line)["id"] != cid)
+        row_bytes = next(line for line in intact.splitlines(keepends=True) if json.loads(line)["id"] == cid)
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "decision_answer", "arguments": {"id": cid, "answer": "a", "version": version}}}
+
+        for host in ("moved", "unreadable"):
+            self.bb(head=H2)
+            self.code = 502 if host == "unreadable" else None
+            for damage, raw in (("torn", other_rows + b'{"id":"' + cid.encode() + b'","subject":'),
+                                ("NUL", other_rows + b"\x00" + row_bytes), ("intact", intact)):
+                with self.subTest(host=host, damage=damage):
+                    store.write_bytes(raw)
+                    goal.write_bytes(before_goal)
+                    self.seen.clear()
+                    pick = self.fleet("pick", cid, "--version", version, "a", env=env)
+                    shell = self.sh(["bash", desk, "answer", cid, "a", "--version", version], env=env)
+                    rpc = self.sh(["python3", TD.MESH, "serve"], stdin=json.dumps(request) + "\n", env=env)
+                    reply = json.loads(rpc.stdout.splitlines()[-1])["result"]
+                    self.assertTrue(reply.get("isError"), reply)
+                    for result in (pick, shell):
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                    if damage != "intact":
+                        check = self.sh(["bash", desk, "check", cid, "a", "--version", version], env=env)
+                        amend = self.sh(["bash", desk, "amend", cid, "add details"], env=env)
+                        revise = self.fleet("revise", cid, "--question", TT.PRQ + " Advised.", "--why", "details",
+                                            env=env)
+                        for outcome in (pick.stderr, shell.stderr, check.stderr, amend.stderr, revise.stderr,
+                                        self.text(reply)):
+                            self.assertIn("the store row is damaged, repair it first", outcome)
+                        self.assertFalse(self.seen, "an untrusted desk mirror was sent to the provider")
+                    else:
+                        self.assertNotIn("store row is damaged", pick.stderr)
+                        self.assertTrue(self.seen, "the intact pinned row was not checked at the host")
+                    self.assertEqual(store.read_bytes(), raw)
+                    self.assertEqual(goal.read_bytes(), before_goal)
+                    self.assertFalse(self.answers_in(ASKER))
+                    self.assertFalse(self.log_lines())
+
+        self.bb()
+        self.code = None
+        store.write_bytes(intact)
+        goal.write_bytes(before_goal)
+        result = self.fleet("pick", cid, "--version", version, "a", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.rows()[cid]["status"], "answered")
+        self.assertEqual(len(self.answers_in(ASKER)), 1)
 
     def test_revise_unread_on_the_other_hosts(self):
         self.hosts(self.gitlab(), self.ado())

@@ -82,7 +82,6 @@ def scan(rows=None, goal=None, key=None, damaged=()):
     alias = {a: r.get("id") for r in rows for a in (r.get("aliases") or [])}
     find = {"ghost": [], "stale": [], "dropped": [], "twin": [], "unrowed": [], "dupid": [],
             "damaged": [detail for _, _, detail in damaged]}
-    reserved = mesh.damaged_decision_ids(damaged)
     seen, on_desk = {}, set()
     for it in items:
         iid = it.get("id")
@@ -98,10 +97,11 @@ def scan(rows=None, goal=None, key=None, damaged=()):
     claimed = set(alias.get(i, i) for i in seen)
     for iid, it in seen.items():
         rid = alias.get(iid, iid)
-        row = by_id.get(rid)
+        try:
+            row = mesh.decision_store_row(rows, damaged, rid, mesh._decision_identities(it))
+        except mesh.Refused:
+            continue  # preserve the opaque original for repair
         if row is None:
-            if iid in reserved:
-                continue  # do not replace a call whose raw row is still in the store
             m = _LABEL.search((it.get("short") or "") + " " + (it.get("question") or ""))
             tgt = by_id.get(m.group(1)) if m else None
             if tgt is not None and m.group(1) not in claimed and _same_asker(tgt.get("from"), it.get("from")):

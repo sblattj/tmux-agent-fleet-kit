@@ -329,18 +329,60 @@ class Store(unittest.TestCase):
                 else:
                     self.assertEqual(mid, line)
 
-    def test_invalid_utf8_refuses_updates_and_new_calls_before_changes(self):
-        path = self.damaged_store(b'{"id":"Q9","question":"\xff"}\n')
-        before = path.read_bytes()
-        for args, stdin in ((["mark", "Q1", "hold"], None),
-                            (["append"], '{"question":"Must not be added?"}')):
-            result = self.run_(["python3", MESH, "decision", *args], stdin=stdin)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("not valid UTF-8", result.stderr)
-            self.assertEqual(path.read_bytes(), before)
-        self.assertEqual(len(self.damage_notices()), 1)
-        self.assertEqual(json.loads(self.doctor("--json").stdout)["damaged"],
-                         [{"line": 2, "issue": "not valid UTF-8"}])
+    def test_non_utf8_and_idless_rows_survive_answers_and_new_calls(self):
+        for line, issue in ((b'{"id":"Q9","question":"\xff"}\n', "not valid UTF-8"),
+                            (b'{"question":"The former Q9"}\n', "missing or invalid decision ID")):
+            with self.subTest(issue=issue):
+                path = self.damaged_store(line)
+                notices_before = len(self.damage_notices())
+                pick = self.run_(["python3", DECISIONS, "pick", "Q1", "--text", "hold"])
+                self.assertEqual(pick.returncode, 0, pick.stdout + pick.stderr)
+                overtake = self.run_(["python3", DECISIONS, "overtaken", "Q2", "--reason", "now moot"])
+                self.assertEqual(overtake.returncode, 0, overtake.stdout + overtake.stderr)
+                self.assertEqual(self.open_call("Another call?"), "Q10")
+                self.assertEqual(path.read_bytes().split(b"\n")[1] + b"\n", line)
+                self.assertEqual(len(self.damage_notices()), notices_before + 1)
+                self.assertEqual(json.loads(self.doctor("--json").stdout)["damaged"],
+                                 [{"line": 2, "issue": issue}])
+
+    def test_damaged_log_does_not_block_picking_and_both_files_reserve_ids(self):
+        store = self.damaged_store(b'{"id":"Q8', last=True)
+        damaged_log = b'{"id":"Q70","verbatim":"\xff Q' + b"9" * 5000
+        log = Path(self.state, "decisions-log.jsonl")
+        log.write_bytes(damaged_log)
+        self.assertEqual(self.open_call("After the log ID?"), "Q71")
+        self.write_goal_items([{"id": "Q87", "status": "open", "question": "Still on the desk?"}])
+        pick = self.run_(["python3", DECISIONS, "pick", "Q1", "--text", "hold"])
+        self.assertEqual(pick.returncode, 0, pick.stdout + pick.stderr)
+        before, answer = log.read_bytes().splitlines()
+        self.assertEqual(before, damaged_log)
+        self.assertEqual((json.loads(answer)["id"], json.loads(answer)["verbatim"]), ("Q1", "hold"))
+        inbox = Path(self.state, "inbox", "lane-a.jsonl").read_text()
+        self.assertIn("[answer Q1]", inbox)
+        self.assertEqual(self.open_call("After the desk ID?"), "Q88")
+        self.assertIn(b'\n{"id":"Q8\n', store.read_bytes())
+
+    def test_notice_failure_does_not_fail_a_committed_write(self):
+        path = self.damaged_store(b'{"id":"Q9",\n')
+        code = ("import sys; sys.path.insert(0, %r); import fleet_mesh as m\n"
+                "def fail(*args, **kwargs): raise RuntimeError('doorbell failed')\n"
+                "m.deliver = m.log = fail\n"
+                "print(m.update_decision('Q1', lambda r: r.update(question='updated'))['id'])"
+                % os.path.dirname(MESH))
+        result = self.run_(["python3", "-c", code])
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "Q1"), result.stderr)
+        self.assertEqual(json.loads(path.read_bytes().splitlines()[0])["question"], "updated")
+
+    def test_legacy_desk_only_keeps_reversible_answers(self):
+        self.write_goal_items([{"id": "Q42", "status": "open", "from": "lane-a",
+                                "question": "Merge the PR? (a) merge (b) wait"}])
+        pick = self.run_(["python3", DECISIONS, "pick", "Q42", "a"])
+        self.assertNotEqual(pick.returncode, 0, pick.stdout)
+        self.assertIn("readable store row", pick.stderr)
+        self.assertEqual(self.desk("check", "Q42", "b: wait").returncode, 0)
+        answer = self.desk("answer", "Q42", "b: wait")
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        self.assertEqual(self.goal_items()[0]["status"], "answered")
 
     def test_readable_json_that_cannot_serialize_refuses_update_and_new_call(self):
         # The encoder and decoder can reach different depths depending on

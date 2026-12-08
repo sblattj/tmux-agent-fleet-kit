@@ -2972,7 +2972,7 @@ def decisions():
 
 
 def _idnum(did):
-    m = re.match(r"^Q([0-9]+)$", str(did or ""))
+    m = re.fullmatch(r"Q([0-9]{1,80})", str(did or ""))
     return int(m.group(1)) if m else 0
 
 
@@ -2985,19 +2985,74 @@ def _decision_numbers(rows):
                 yield from map(_idnum, aliases)
 
 
+_RAW_DECISION_ID = re.compile(rb"(?<![A-Za-z0-9_])Q[0-9]{1,18}(?![A-Za-z0-9_])")
+_RAW_PRIMARY_ID = re.compile(rb'"id"\s*:\s*"(Q[0-9]{1,18})"')
+
+
 def damaged_decision_ids(damaged):
-    return {match.decode("ascii") for _, raw, _ in damaged
-            for match in re.findall(rb"(?<![A-Za-z0-9_])Q[0-9]+(?![A-Za-z0-9_])", raw)}
+    return {match.decode("ascii") for _, raw, _ in damaged for match in _RAW_DECISION_ID.findall(raw)}
+
+
+def _decision_log():
+    try:
+        with open(decisions_log_path(), "rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            return _read_decision_rows(f, require_id=False)
+    except FileNotFoundError:
+        return [], []
+
+
+def decision_log_rows():
+    return _decision_log()[0]
 
 
 def next_decision_id(rows, damaged=()):
-    # Reserve old aliases, IDs in undecodable lines and IDs of calls known only
-    # to the append-only log. This runs under the decision store's writer lock.
-    logged = _parse_lines(decisions_log_path())
+    import fleet_decisions
+    logged, damaged_log = _decision_log()
+    reserved = damaged_decision_ids(damaged) | damaged_decision_ids(damaged_log)
     highest = max(max(_decision_numbers(rows), default=0),
-                  max(map(_idnum, damaged_decision_ids(damaged)), default=0),
-                  max(_decision_numbers(logged), default=0))
+                  max(map(_idnum, reserved), default=0),
+                  max(_decision_numbers(logged), default=0),
+                  max(_decision_numbers(fleet_decisions.goal_items()), default=0))
     return "Q%d" % (highest + 1)
+
+
+def decision_store_row(rows, damaged, did, aliases=(), require_row=False):
+    """Resolve a mutation target without treating an unreadable row as a legacy desk item."""
+    ids = {did, *aliases}
+    row = _find_row(rows, did)
+    if row is None:
+        row = next((r for r in reversed(rows) if r["id"] in ids), None)
+    if row is not None:
+        ids.update(_decision_identities(row))
+    for _, raw, _ in damaged:
+        primary = {match.decode("ascii") for match in _RAW_PRIMARY_ID.findall(raw)}
+        mentioned = {match.decode("ascii") for match in _RAW_DECISION_ID.findall(raw)}
+        if ids & primary or (not primary and ids & mentioned) or (row is None and (not primary or ids & mentioned)):
+            raise Refused("%s: the store row is damaged, repair it first (fleet decisions doctor)." % did)
+    if row is None and require_row:
+        raise Refused("%s requires a readable store row. Run fleet decisions doctor." % did)
+    return row
+
+
+def _decision_identities(row):
+    aliases = row.get("aliases")
+    return [value for value in [row.get("id"), *(aliases if isinstance(aliases, list) else [])]
+            if isinstance(value, str)]
+
+
+def decision_write_target(did, desk_item=None, *, require_row=False):
+    if desk_item is None:
+        import fleet_decisions
+        desk_item = fleet_decisions._goal_item(did)
+    aliases = _decision_identities(desk_item or {})
+    return _with_decisions(lambda rows, damaged: decision_store_row(rows, damaged, did, aliases, require_row),
+                           write=False, with_damage=True)
+
+
+def check_legacy_desk_answer(row, answer, kind):
+    if row.get("subject") or decision_irreversible(row, answer, kind):
+        raise Refused("%s requires a readable store row for this answer. Run fleet decisions doctor." % row["id"])
 
 
 def _locked_rows(f):
@@ -3012,7 +3067,7 @@ def _locked_rows(f):
     return rows
 
 
-def _read_decision_rows(stream):
+def _read_decision_rows(stream, *, require_id=True):
     rows, damaged = [], []
     stream.seek(0)
     for number, raw in enumerate(stream, 1):
@@ -3027,10 +3082,13 @@ def _read_decision_rows(stream):
         except ValueError:
             issue = "not valid JSON"
         else:
-            if isinstance(row, dict):
+            if not isinstance(row, dict):
+                issue = "not a JSON object"
+            elif require_id and not (isinstance(row.get("id"), str) and row["id"].strip()):
+                issue = "missing or invalid decision ID"
+            else:
                 rows.append(row)
                 continue
-            issue = "not a JSON object"
         damaged.append((len(rows), raw, {"line": number, "issue": issue}))
     return rows, damaged
 
@@ -3059,8 +3117,12 @@ def _notify_decision_damage(damaged):
         text = "decisions.jsonl line %d: %s. Inspect with fleet decisions doctor." % (detail["line"], detail["issue"])
         try:
             deliver("DECISIONS", orch_name(), text, record_only=True, message_id=key, wake_duplicate=False)
-        except (OSError, ValueError) as exc:
-            log("could not record decision-store notice: %s" % exc)
+        except Exception as exc:
+            # Delivery is advisory. A saved decision keeps its successful result.
+            try:
+                log("could not record decision-store notice: %s" % exc)
+            except Exception:
+                pass
 
 
 def _with_decisions(fn, write=True, *, with_damage=False):
@@ -3079,11 +3141,6 @@ def _with_decisions(fn, write=True, *, with_damage=False):
         with stream as f:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             rows, damaged = _read_decision_rows(f)
-            if write:
-                bad_utf8 = next((detail["line"] for _, _, detail in damaged if detail["issue"] == "not valid UTF-8"),
-                                None)
-                if bad_utf8 is not None:
-                    raise Refused("decisions.jsonl line %d is not valid UTF-8. Store left unchanged." % bad_utf8)
             out = fn(rows, damaged) if with_damage else fn(rows)
             if write:
                 try:
@@ -3125,7 +3182,7 @@ def _find_row(rows, did):
             hit = r
     if hit is None:
         for r in rows:
-            if did in (r.get("aliases") or []):
+            if did in _decision_identities(r):
                 hit = r
     return hit
 
@@ -3140,24 +3197,29 @@ def get_decision(did):
     return _find_row(decisions(), did)
 
 
-def update_decision(did, fn):
+def update_decision(did, fn, *, desk_item=None):
     """Run fn(row) under the decisions.jsonl lock and rewrite the file. fn mutates the row in place or raises
     ValueError to refuse. Alias-aware. Returns the updated row."""
-    def go(rows):
-        r = _find_row(rows, did)
+    def go(rows, damaged):
+        r = decision_store_row(rows, damaged, did, _decision_identities(desk_item or {}))
         if r is None:
             raise ValueError("no such decision: %s" % did)
         fn(r)
         return r
-    return _with_decisions(go)
+    return _with_decisions(go, with_damage=True)
 
 
 def append_decision(rec):
     """Append a new row under the lock with the next id (rec["id"] kept when given and unused). Returns the row."""
     def go(rows, damaged):
         want = rec.get("id")
-        if want and (_find_row(rows, want) is not None or want in damaged_decision_ids(damaged)):
-            raise ValueError("%s is already a decision id or appears in a damaged row" % want)
+        if want:
+            import fleet_decisions
+            logged, damaged_log = _decision_log()
+            occupied = rows + logged + fleet_decisions.goal_items()
+            if (_find_row(occupied, want) is not None or
+                    want in damaged_decision_ids(damaged) | damaged_decision_ids(damaged_log)):
+                raise ValueError("%s is already a decision id or appears in a damaged row" % want)
         if not want:
             rec["id"] = next_decision_id(rows, damaged)
         out = {"id": rec["id"]}
@@ -3885,7 +3947,7 @@ def t_decision_refresh(args):
     if not did:
         raise ValueError("`id` is required")
     by = _sender(args)
-    row = get_decision(did)
+    row = decision_write_target(did)
     if row is None:
         raise ValueError("no such decision: %s" % did)
     if by not in (row.get("from"), desk_name()):
@@ -4278,7 +4340,7 @@ def t_decision_answer(args):
     did, answer = args.get("id"), args.get("answer")
     if not did or not answer:
         raise ValueError("`id` and `answer` are required")
-    row = get_decision(did)
+    row = decision_write_target(did)
     if not row:
         raise ValueError("no such decision: %s" % did)
     if row.get("status") != "open":
@@ -4294,7 +4356,7 @@ def t_decision_answer(args):
         fields["subjectCheck"] = note
     frm = os.environ.get("FLEET_NAME") or desk_name()
     targets = [row.get("from"), *(row.get("askers") or [])]
-    target = mark_decision(did, answer, extra=fields, only_open=True, checked=row,
+    target = mark_decision(row["id"], answer, extra=fields, only_open=True, checked=row,
                            answer_delivery=(frm, note), askers=targets)
     delivery = retry_decision_delivery(target["id"]) or {}
     record_answer_delivery_log(target, delivery, {"by": frm})
@@ -4321,7 +4383,7 @@ def t_decision_revise(args):
         sys.path.insert(0, here)
     import fleet_decisions  # lazy: it imports this module
     by = _sender(args)
-    row = get_decision(did)
+    row = decision_write_target(did)
     if row is not None and by not in (row.get("from"), desk_name()):
         raise ValueError("%s is %s's call: only its asker or the desk revises it; send %s the correction"
                          % (row.get("id"), row.get("from"), row.get("from")))
@@ -4356,7 +4418,7 @@ def find_decisions(text):
     if not want:
         return []
     latest = {}
-    for rec in _parse_lines(decisions_log_path()):
+    for rec in decision_log_rows():
         if rec.get("id"):
             latest[rec["id"]] = rec
     hits = []
@@ -4873,6 +4935,25 @@ def decision_cli(args):
                 return 1
             a, b = _norm(r.get("question")), _norm(args[2])
             return 0 if a and b and (a == b or a in b or b in a) else 3
+        if verb in ("check-store", "check-amend") and len(args) == 2:
+            if verb == "check-amend":
+                answer_fence()
+            r = decision_write_target(args[1], require_row=verb == "check-amend")
+            if verb == "check-amend" and r.get("status") != "answered":
+                raise Refused("%s is %s: amend adds to an answer already given" % (args[1], r.get("status")))
+            return 0
+        if verb == "append-log" and len(args) == 1:
+            answer_fence()
+            rec = decode_json(sys.stdin.read())
+            if not isinstance(rec, dict) or not rec.get("id") or not isinstance(rec.get("verbatim"), str):
+                raise ValueError("append-log requires an answer record")
+            decision_write_target(rec["id"])
+            _append_line(decisions_log_path(), json.dumps(rec))
+            return 0
+        if verb == "latest-log" and len(args) == 2:
+            matches = [r for r in decision_log_rows() if r.get("id") == args[1] and not r.get("action")]
+            print(json.dumps(matches[-1] if matches else {}))
+            return 0
         if verb in ("mark", "check") and len(args) >= 3:
             answer_fence()
             did, answer = args[1:3]
@@ -4885,10 +4966,12 @@ def decision_cli(args):
             parser.add_argument("--rev", type=int)
             parser.add_argument("--version")
             parsed = parser.parse_args(args[3:])
-            row = get_decision(did)
-            if row is None and verb == "check":
-                import fleet_decisions  # lazy: the historical desk goal can hold a row with no store copy
-                row = fleet_decisions._goal_item(did)
+            import fleet_decisions
+            desk_item = fleet_decisions._goal_item(did)
+            row = decision_write_target(did, desk_item)
+            if row is None and verb == "check" and desk_item is not None:
+                row = desk_item
+                check_legacy_desk_answer(row, answer_with_text(row, answer), parsed.kind)
             if row is None:
                 raise ValueError("no such decision: %s" % did)
             if row.get("status") != "open":
@@ -4911,7 +4994,7 @@ def decision_cli(args):
                 if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
                     fields["subjectCheck"] = note
                 delivery = (os.environ.get("FLEET_NAME") or desk_name(), note)
-            marked = mark_decision(did, answer, extra=fields, only_open=True, status=parsed.status, checked=row,
+            marked = mark_decision(row["id"], answer, extra=fields, only_open=True, status=parsed.status, checked=row,
                                    answer_delivery=delivery, desk_relay=delivery is not None,
                                    relayed_to=previously_relayed if delivery is not None else (),
                                    askers=previously_relayed if delivery is not None else ())
