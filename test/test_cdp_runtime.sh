@@ -57,6 +57,23 @@ for want in v20.11.0 v20.19.0 'node >=22' "cdp-toolkit@$V"; do
 done
 if [ ! -e "$tmp/argv" ]; then pass "only node 20: nothing is run"; else fail "only node 20: nothing is run"; fi
 
+# 3b. no runtime anywhere: the same one line, not a silent exit (issue #473)
+world; run "$W" mcp >"$tmp/out" 2>"$tmp/err"; r=$?
+eq "no runtime at all: exit 1" "$r" 1
+eq "no runtime at all: exactly one line on stderr" "$(wc -l < "$tmp/err" | tr -d ' ')" 1
+case $(cat "$tmp/err") in "FAIL fleet-cdp-toolkit: "*"found none "*) pass "no runtime at all: the line says so" ;; *) fail "no runtime at all: the line says so (got: $(cat "$tmp/err"))" ;; esac
+# 3c. a node that can't run is passed over, and named when it is the only one
+world; printf '#!/bin/sh\nexit 126\n' > "$PB/node"; chmod +x "$PB/node"
+run "$W" mcp >"$tmp/out" 2>"$tmp/err"
+case $(cat "$tmp/err") in *"found node ? ($PB/node)"*) pass "only a broken node: the line names it" ;; *) fail "only a broken node: the line names it (got: $(cat "$tmp/err"))" ;; esac
+stub "$H/$FNM/v22.3.0/installation/bin/node" v22.3.0; run "$W" mcp 2>/dev/null
+eq "a broken node on PATH + fnm node 22: fnm node is picked" "$(picked)" "$H/$FNM/v22.3.0/installation/bin/node"
+# 3d. the pick runs by absolute path, so a colon in FNM_DIR or HOME is fine
+world; stub "$H/co:lon/node-versions/v22.3.0/installation/bin/node" v22.3.0; run FNM_DIR="$H/co:lon" "$W" mcp 2>/dev/null
+eq "the only node is under an FNM_DIR with a colon: picked" "$(picked)" "$H/co:lon/node-versions/v22.3.0/installation/bin/node"
+world; H=$H:x; stub "$H/$FNM/v22.3.0/installation/bin/node" v22.3.0; run "$W" mcp 2>/dev/null
+eq "the only node is under a HOME with a colon: picked" "$(picked)" "$H/$FNM/v22.3.0/installation/bin/node"
+
 # 4. bun present: bun is used, even with a node 22 around
 world; stub "$PB/bun" 1.2.4; stub "$PB/node" v22.3.0
 run "$W" mcp 2>"$tmp/err"

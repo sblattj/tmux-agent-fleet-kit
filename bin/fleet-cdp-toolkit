@@ -68,15 +68,16 @@ pick_runtime() {
   local want=${FLEET_CDP_RUNTIME:-} c v seen=$'\n' found=""
   case $want in bun|node|"") ;; *) echo "FAIL fleet-cdp-toolkit: FLEET_CDP_RUNTIME must be bun or node, not $want" >&2; exit 2 ;; esac
   if [ "$want" != node ] && c=$(command -v bun 2>/dev/null); then
-    v=$(probe "$c")
+    v=$(probe "$c" || true)  # one that can't run is reported as "?", not a silent exit under set -e
     if [ -n "$v" ] && ver_ge "$v" "$BUN_MIN"; then RT=$c RT_KIND=bun; export PATH="$(dirname "$c"):$PATH"; return 0; fi
     found="bun ${v:-?} ($c)"
   fi
   if [ "$want" != bun ]; then
     while IFS= read -r c; do
+      [ -n "$c" ] || continue  # no candidate at all: the list below is one empty line
       case $seen in *$'\n'"$c"$'\n'*) continue ;; esac
       seen="$seen$c"$'\n'
-      v=$(probe "$c")
+      v=$(probe "$c" || true)
       if [ -n "$v" ] && ver_ge "$v" "$NODE_MIN"; then RT=$c RT_KIND=node; export PATH="$(dirname "$c"):$PATH"; return 0; fi
       found="${found:+$found, }node ${v:-?} ($c)"
     done <<EOF

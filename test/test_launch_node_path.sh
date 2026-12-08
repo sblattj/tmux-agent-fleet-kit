@@ -188,11 +188,27 @@ eq "a SHELL that hangs: the account's shell still gets its turn" "$UN/node" "$(s
 probe_s() { # seconds the lookup takes
   SHELL=$SH FLEET_ACCOUNT_SHELL=$AC FLEET_NODE_PROBE_TIMEOUT=$LIMIT HOME=$H python3 - "$KIT/lib/fleet_login_node.py" <<'S'
 import subprocess, sys, time
-t = time.time(); subprocess.call([sys.executable, sys.argv[1]], stdout=subprocess.DEVNULL); print(int(time.time() - t))
+t = time.time(); p = subprocess.Popen([sys.executable, sys.argv[1]], stdout=subprocess.DEVNULL)
+try:
+    p.wait(timeout=20)
+except subprocess.TimeoutExpired:
+    p.terminate(); p.wait()
+print(int(time.time() - t))
 S
 }
 cp "$T/sh-hang" "$T/sh-hang2"; AC=$T/sh-hang2 LIMIT=4; s=$(probe_s)
 t "two shells that hang share one limit of 4 s (took $s)" test "$s" -ge 3 -a "$s" -lt 8
+LIMIT=inf; s=$(probe_s)
+t "a limit of inf is the default 5 s (took $s)" test "$s" -ge 4 -a "$s" -lt 15
+for v in nan 0 -1 -inf soon; do
+  got=$(env -i HOME="$H" SHELL=/bin/bash FLEET_ACCOUNT_SHELL=/bin/bash FLEET_NODE_PROBE_TIMEOUT="$v" PATH="$BASE" python3 "$KIT/lib/fleet_login_node.py")
+  eq "a limit of $v is the default" "$UN" "$got"
+done
+cp "$H/.bash_profile" "$T/bash_profile.keep"
+echo "trap 'echo \"\$BASH_EXECUTION_STRING\"' EXIT" >> "$H/.bash_profile"
+got=$(env -i HOME="$H" SHELL=/bin/bash FLEET_ACCOUNT_SHELL=/bin/bash PATH="$BASE" python3 "$KIT/lib/fleet_login_node.py")
+eq "an EXIT trap that prints the command text does not hide node" "$UN" "$got"
+mv "$T/bash_profile.keep" "$H/.bash_profile"
 ash=$(python3 -c 'import os,pwd; print(os.path.basename(pwd.getpwuid(os.getuid()).pw_shell))')
 case $ash in
   bash|zsh) cp "$H/.bash_profile" "$H/.zprofile"
@@ -207,8 +223,9 @@ mkdir -p "$T/dirnode/node" "$T/co:lon/fnm/node-versions/v22.0.0/installation/bin
 cp "$UN/node" "$T/co:lon/fnm/node-versions/v22.0.0/installation/bin/node"
 mv "$T/fnm.off" "$H/.local/share/fnm"
 got=$(env -i HOME="$H" PATH="$T/dirnode:$BASE" FNM_DIR="$T/co:lon/fnm" FLEET_CDP_BREW_PREFIXES="$T/brew" \
-  bash -c '. "$1/lib/fleet_node_candidates.sh"; node_candidates' _ "$KIT" | head -1)
-eq "the list skips a directory named node and a dir with a colon" "$FNM/node" "$got"
+  SHELL="$T/no-such-shell" FLEET_ACCOUNT_SHELL="$T/no-such-shell" \
+  bash -c '. "$1/lib/fleet_node_candidates.sh"; fleet_node_find "$1/lib"' _ "$KIT")
+eq "the list skips a directory named node and a dir with a colon" "list $FNM" "$got"
 
 # ---- (3) an explicit --env PATH wins
 out=$(start E1 --env "PATH=$T/sys:$BASE")

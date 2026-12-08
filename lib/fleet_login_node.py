@@ -5,6 +5,7 @@ terminal. $SHELL first, then the account's own shell when it is another one: cro
 both (FLEET_NODE_PROBE_TIMEOUT seconds, default 5). Only one validated directory comes back. Nothing is sourced into
 the caller and no other variable is read. FLEET_ACCOUNT_SHELL stands in for the account's shell (tests).
 """
+import math
 import os
 import pwd
 import signal
@@ -19,8 +20,9 @@ STOP = []  # the signal that asked this process to end
 
 def node_dir(text, mark):
     """The dir of the first line after the marker that is an absolute path to an executable named node. What startup
-    files print comes before the marker, with or without a newline at its end (a terminal title escape has none)."""
-    _, found, answer = text.rpartition(mark)
+    files print comes before the marker, with or without a newline at its end (a terminal title escape has none). The
+    marker ends its line: an EXIT trap that prints the command text itself has "; command" after it."""
+    _, found, answer = text.rpartition(mark + "\n")
     if not found:
         return None
     for line in answer.splitlines():
@@ -52,7 +54,8 @@ def ask(shell, me, until):
             time.sleep(0.02)
         done = p.returncode is not None
         # on every exit, not only a late one: a startup file's background job is in the group too. A child that called
-        # setsid itself (a real daemon, such as ssh-agent) has left the group and is out of reach.
+        # setsid itself (a real daemon, such as ssh-agent) has left the group and is out of reach, and so is a job started
+        # after `set -m` in a startup file: job control gives it a group of its own.
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except OSError:
@@ -87,6 +90,8 @@ def main():
     try:
         timeout = float(os.environ.get("FLEET_NODE_PROBE_TIMEOUT") or 5)
     except ValueError:
+        timeout = 0.0
+    if not (math.isfinite(timeout) and timeout > 0):  # text, nan, inf, zero or less: there is always a usable limit
         timeout = 5.0
     d = probe(timeout)
     if STOP:  # end by the same signal, so the calling shell sees an interrupt and not "no node"

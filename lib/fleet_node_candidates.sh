@@ -22,18 +22,18 @@ node_list() {
     IFS=' '
   done
 }
-# the same list without what can't be used: a directory named node, and a dir with a colon (PATH would split it)
+# the same list without directories named node
 node_candidates() {
   local c
   node_list | while IFS= read -r c; do
-    case $c in *:*) continue ;; esac
     [ ! -f "$c" ] || printf '%s\n' "$c"
   done
 }
-# fleet_node_find LIBDIR -> "login DIR" (the node the login shell finds), else "list DIR" (the first candidate), else "none"
+# fleet_node_find LIBDIR -> "login DIR" (the node the login shell finds), else "list DIR" (the first candidate), else "none".
+# DIR goes on a PATH, which would split it at a colon; fleet-cdp-toolkit runs its pick by absolute path and can use one
 fleet_node_find() {
   local d
   if d=$(python3 "$1/fleet_login_node.py" 2>/dev/null); then printf 'login %s\n' "$d"; return 0; fi
-  d=$(node_candidates | head -1 || true)
+  d=$(node_candidates | grep -v : | head -1 || true)
   if [ -n "$d" ]; then printf 'list %s\n' "${d%/node}"; else echo none; fi
 }
