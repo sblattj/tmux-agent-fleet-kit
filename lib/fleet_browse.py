@@ -290,8 +290,12 @@ def run_cdp(*args, env=None, timeout=120):
         return 1, str(e)
 
 
+RELEASE_BUSY = "not released: browse state is busy; retry the command"
+
+
 def release_token(token):
     """Give a lease back through cdp-toolkit's release_page, only while the record still holds this token's nonce.
+    A reserved tab waits for a running sweep: released without Fleet's note, its lane could never use it again.
     Returns (released, why)."""
     t = parse_token(token)
     if not t:
@@ -305,14 +309,17 @@ def release_token(token):
     if t[0].split("@", 1)[0] != "chrome":
         rc, out = run_cdp(*args)
     else:
+        reserved = any(row["target"] == t[1] for row in advisory_tab_records().values())
         try:
-            with tab_lock("operations"):
+            with tab_lock("operations", timeout=30 if reserved else 0.35):
                 protect = protected_target(t[1])
                 origin = tab_origin(t[1]) if protect else None
                 rc, out = run_cdp(*args, *(("--close", "false") if protect else ()))
                 if rc == 0 and origin:
                     record_kept_release(t[1], origin)
         except BlockingIOError:
+            if reserved:
+                return False, RELEASE_BUSY
             rc, out = run_cdp(*args, "--close", "false")
     if rc != 0:
         return False, "release_page failed: %s" % (out.splitlines()[-1] if out else "rc %d" % rc)
@@ -530,11 +537,22 @@ def cmd_release(a):
     else:
         led.pop(lane, None)
     save_ledger(led)
+    busy = False
     for x in drop:
         why = "no lease token on record"
         if x.get("lease"):
             _, why = release_token(x["lease"])
+        if why == RELEASE_BUSY:
+            busy = True
+            if x in rows:  # still held: put it back, in the ledger as it is now
+                led = load_json(LEDGER, {})
+                led.setdefault(lane, []).append(x)
+                save_ledger(led)
+            say("WARN %s %s" % (x.get("target"), why))
+            continue
         say("OK %s released %s (%s)" % (lane, x.get("target"), why))
+    if busy:
+        sys.exit(1)
 
 
 def lease_table(r=None):
@@ -758,11 +776,22 @@ def in_view(target):
         return True
 
 
-def knows_untouched_close(env, timeout=120):
-    """Does this cdp-toolkit's close_page take ifUntouched? Asked before any close: 3.13.0 ignores an argument it does not
-    know and closes the tab anyway. --help reads the tool's own schema and never reaches the browser."""
-    rc, out = run_cdp("close_page", "--help", env=env, timeout=timeout)
-    return rc == 0 and re.search(r"^\s*--ifUntouched\s", out, re.M) is not None
+SAFE_CLOSE = (3, 15, 0)
+
+
+def unsafe_close(env, timeout=120):
+    """Why this cdp-toolkit must not close a tab for Fleet, or None. Asked before any close: 3.13.0 ignores ifUntouched and
+    closes the tab anyway, and 3.15.0 is the first release that keeps a tab showing the result of a form."""
+    try:
+        info = private_cdp_json(env, None, timeout=timeout)
+    except RuntimeError as e:
+        return str(e)
+    version = info.get("version") if isinstance(info, dict) and info.get("name") == "cdp-toolkit" else None
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        return "cdp-toolkit did not say which release it is"
+    if tuple(map(int, version.split("."))) < SAFE_CLOSE:
+        return "cdp-toolkit %s can't close a tab safely; it takes %d.%d.%d or later" % ((version,) + SAFE_CLOSE)
+    return None
 
 
 def close_untouched(env, target, call=None, timeout=120):
@@ -773,7 +802,9 @@ def close_untouched(env, target, call=None, timeout=120):
         if not isinstance(doc, str) or not doc:
             return False, True, "its page could not be inspected"
         reply = call(env, "close_page", timeout=timeout, target=target, ifUntouched=doc)
-        return reply.get("success") is True, reply.get("status") == "kept", reply.get("reason") or "the browser did not close it"
+        why = reply.get("reason")
+        return (reply.get("success") is True, reply.get("status") == "kept",
+                why if isinstance(why, str) and why else "the browser did not close it")
     except (RuntimeError, AttributeError) as e:
         return False, False, str(e)
 
@@ -864,9 +895,9 @@ def reap_tabs(dry):
             keep.append(q)
             continue
         ready.append((q, t, org["group"]))
-    if ready and not knows_untouched_close(env):
-        die("refusing to reap: cdp-toolkit's close_page help does not show ifUntouched (too old, or it did not run), so a close "
-            "could lose unsaved input. nothing closed, queue kept")
+    unsafe = unsafe_close(env) if ready else None
+    if unsafe:
+        die("refusing to reap: %s. nothing closed, queue kept" % unsafe)
     # only with a candidate: list_tab_groups installs cdp-toolkit's helper extension in a browser that lacks it
     try:
         now_in = grouped_now(env) if ready else {}
@@ -973,7 +1004,7 @@ def creation_refused(message):
 
 
 def private_cdp_json(env, tool, *, timeout, before_send=None, **args):
-    """Keep tab addresses and page expressions in stdio, including on errors."""
+    """Keep tab addresses and page expressions in stdio, including on errors. tool=None only asks who the server is."""
     override = os.environ.get("FLEET_CDP_CLI")
     command = (shlex.split(override) if override else
                [os.path.join(HERE, "..", "bin", "fleet-cdp-toolkit"), "mcp"])
@@ -1015,8 +1046,11 @@ def private_cdp_json(env, tool, *, timeout, before_send=None, **args):
             try:
                 send("initialize", dict(protocolVersion="2024-11-05", capabilities={},
                                         clientInfo=dict(name="fleet-browse", version="1")), 1)
-                if not receive(1).get("protocolVersion"):
+                hello = receive(1)
+                if not hello.get("protocolVersion"):
                     raise ValueError
+                if tool is None:
+                    return hello.get("serverInfo")
                 send("notifications/initialized", {})
                 if tool == "new_page":
                     # Check connectivity inside the toolkit before dispatching a mutating call.
@@ -1045,9 +1079,13 @@ def private_cdp_json(env, tool, *, timeout, before_send=None, **args):
                         child.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:
                         child.kill()
-    except (EOFError, OSError, ValueError, KeyError, IndexError, TypeError):
+    except (EOFError, OSError, ValueError, KeyError, IndexError, TypeError) as e:
         error = RuntimeError if dispatched else ToolkitNotDispatched
-        raise error("toolkit %s could not be confirmed" % tool) from None
+        what = ("did not answer in time" if isinstance(e, TimeoutError) else
+                "could not be started" if isinstance(e, (FileNotFoundError, PermissionError)) else
+                "stopped before it answered" if isinstance(e, (EOFError, BrokenPipeError)) else
+                "could not be confirmed")
+        raise error("%s %s" % ("toolkit " + tool if tool else "cdp-toolkit", what)) from None
 
 
 def cmd_topics(a):
@@ -1379,8 +1417,9 @@ def park_tab(row, tab, idle, env):
     if now - row.get("triedAt", 0) < idle:
         return row.get("reason") or "kept at the last try"
     row["triedAt"] = now
-    if not knows_untouched_close(env, timeout=5):
-        return "this cdp-toolkit can't check a tab inside the close"
+    unsafe = unsafe_close(env, timeout=5)
+    if unsafe:
+        return unsafe
     done, _, why = close_untouched(env, row["target"], call=private_cdp_json, timeout=8)
     if not done:
         return why

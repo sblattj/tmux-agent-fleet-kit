@@ -37,6 +37,8 @@ rows = json.loads(fixture.read_text())
 def tool(verb, args):
     with (root / "calls.jsonl").open("a") as f:
         print(json.dumps([verb, args]), file=f)
+    if (root / ("slow-" + verb)).exists():
+        time.sleep(60)
     assert not any("PRIVATE-FIXTURE" in arg for arg in sys.argv)
     assert verb != "evaluate_script", "a script in the page counts as use"
     if verb in ("list_pages", "inspect_page_close_state"):
@@ -80,6 +82,8 @@ def tool(verb, args):
         mode = next(t for t in rows if t["id"] == args["target"]).get("fixtureMode", "a tool has run on the page")
         if mode != "unused":
             return dict(success=False, status="kept", reason=mode)
+        if (root / "odd-reason").exists():
+            return dict(success=False, status="kept", reason=dict(text="kept"))
         if args["target"] != "REFUSED":
             fixture.write_text(json.dumps([t for t in rows if t["id"] != args["target"]]))
         return dict(success=True)
@@ -92,9 +96,6 @@ def tool(verb, args):
         return dict(url=args["url"])
     raise AssertionError(verb)
 
-if sys.argv[1:] == ["close_page", "--help"]:
-    print("" if (root / "old-toolkit").exists() else "  --ifUntouched <string>")
-    sys.exit(0)
 if len(sys.argv) > 1:
     assert sys.argv[1] == "release_page"
     (root / "release-page").touch()
@@ -114,7 +115,12 @@ if len(sys.argv) > 1:
 for raw in sys.stdin:
     request = json.loads(raw)
     if request["method"] == "initialize":
-        response = dict(protocolVersion="2024-11-05")
+        if (root / "slow-start").exists():
+            (root / "started").touch()
+            time.sleep(60)
+        version = root / "toolkit-version"
+        response = dict(protocolVersion="2024-11-05", serverInfo=dict(
+            name="cdp-toolkit", version=json.loads(version.read_text()) if version.exists() else "3.15.0"))
     elif request["method"] == "tools/call":
         try:
             value = tool(request["params"]["name"], request["params"]["arguments"])
@@ -398,14 +404,132 @@ os.read(r, 1)
         self.command("sweep", now=NOW + 120)
         self.assertEqual(self.targets(), set())
 
-    def test_toolkit_without_the_checked_close_parks_nothing(self):
-        (self.root / "old-toolkit").touch()
+    def test_toolkit_that_could_lose_a_form_result_parks_nothing(self):
         self.add_tab("A", "unused")
         key = self.command("reserve", "A")
+        version = self.root / "toolkit-version"
+        for attempt, (value, reason) in enumerate((
+                ("3.13.0", "cdp-toolkit 3.13.0 can't close a tab safely; it takes 3.15.0 or later"),
+                ("3.14.0", "cdp-toolkit 3.14.0 can't close a tab safely; it takes 3.15.0 or later"),
+                ("3.15.0-rc.1", "cdp-toolkit did not say which release it is"),
+                (None, "cdp-toolkit did not say which release it is")), 1):
+            version.write_text(json.dumps(value))
+            self.command("sweep", now=NOW + 60 * attempt)
+            self.assertEqual(self.list_tabs()[key]["reason"], reason)
+        self.assertEqual(self.targets(), {"A"})
+        self.assertEqual(self.toolkit_calls(), [])
+        version.write_text(json.dumps("3.100.0"))
+        self.command("sweep", now=NOW + 300)
+        self.assertEqual(self.targets(), set())
+
+    def test_missing_failing_or_slow_toolkit_keeps_the_tab_and_says_which(self):
+        self.add_tab("A", "unused")
+        key = self.command("reserve", "A")
+
+        def reason_after(now, **settings):
+            began = time.monotonic()
+            self.command("sweep", now=NOW + now, **settings)
+            self.assertLess(time.monotonic() - began, 15)
+            self.assertEqual(self.targets(), {"A"})
+            return self.list_tabs()[key]["reason"]
+
+        self.assertEqual(reason_after(60, FLEET_CDP_CLI=str(self.root / "missing")), "cdp-toolkit could not be started")
+        self.assertEqual(reason_after(120, FLEET_CDP_CLI="false"), "cdp-toolkit stopped before it answered")
+        (self.root / "slow-start").touch()
+        self.assertEqual(reason_after(180), "cdp-toolkit did not answer in time")
+        (self.root / "slow-start").unlink()
+        (self.root / "slow-inspect_page_close_state").touch()
+        self.assertEqual(reason_after(240), "toolkit inspect_page_close_state did not answer in time")
+
+    def test_reason_that_is_not_text_keeps_the_reservation_listed(self):
+        self.add_tab("A", "unused")
+        key = self.command("reserve", "A")
+        (self.root / "odd-reason").touch()
         self.command("sweep", now=NOW + 60)
         self.assertEqual(self.targets(), {"A"})
-        self.assertIn("can't check a tab", self.list_tabs()[key]["reason"])
+        self.assertEqual(self.list_tabs()[key]["reason"], "the browser did not close it")
+
+    def test_live_lease_keeps_an_idle_tab(self):
+        self.add_tab("A", "unused")
+        key = self.command("reserve", "A")
+        lease = self.art / "lease-chrome-A.json"
+        # Unused for longer than the idle period, but its holder is alive and the lease has not expired.
+        row = dict(backend="chrome", targetId="A", label=OWNER, pid=os.getpid(), nonce="a" * 24,
+                   lastUsedAt=NOW * 1000, ttlMs=10 ** 15)
+        lease.write_text(json.dumps(row))
+        self.command("sweep", now=NOW + 60)
+        self.assertEqual(self.list_tabs()[key]["reason"], "toolkit lease is still live")
         self.assertEqual(self.toolkit_calls(), [])
+        lease.write_text(json.dumps(dict(row, lastUsedAt=1000, ttlMs=1)))
+        self.command("sweep", now=NOW + 60)
+        self.assertEqual(self.targets(), set())
+
+    def test_changed_origin_keeps_an_idle_tab(self):
+        self.add_tab("A", "unused")
+        key = self.command("reserve", "A")
+        path = self.art / "origin-chrome-A.json"
+        origin = json.loads(path.read_text())
+        for change in (dict(createdAt=2000), dict(label=OTHER), dict(kept=True, keptWhy="shown"), dict(openedBy="person")):
+            with self.subTest(change=change):
+                path.write_text(json.dumps(dict(origin, **change)))
+                self.command("sweep", now=NOW + 60)
+                self.assertEqual(self.list_tabs()[key]["reason"], "tab origin changed or unavailable")
+        self.assertEqual(self.toolkit_calls(), [])
+        path.write_text(json.dumps(origin))
+        self.command("sweep", now=NOW + 60)
+        self.assertEqual(self.targets(), set())
+
+    def test_reopened_tab_does_not_inherit_the_last_try(self):
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        self.command("sweep", now=NOW + 60)
+        self.assertIn("triedAt", self.private_records()[key])
+        self.instance = "browser-two"
+        self.tab("A")
+        self.assertEqual(self.command("reopen", key, now=NOW + 61), "REOPENED")
+        self.assertNotIn("triedAt", self.private_records()[key])
+
+    def test_lease_release_waits_for_a_sweep_and_the_tab_stays_usable(self):
+        self.add_tab("A", "form has unsaved input")
+        self.add_tab("B", "unused")
+        key = self.command("reserve", "A")
+        self.command("reserve", "B")
+        token = self.claim_lease("A")
+        (self.root / "slow-start").touch()
+        env = dict(self.env, FLEET_NAME=OWNER, FLEET_NOW=str(NOW + 60), FLEET_BROWSE_IDLE_SECS="60")
+        with self.child([str(ROOT / "bin" / "fleet"), "browse", "tabs", "sweep"], env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE) as sweep:
+            deadline = time.monotonic() + 10
+            while not (self.root / "started").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            # The sweep holds the lock until the slow toolkit times out.
+            self.assertIn("busy", self.command("reopen", key, ok=False))
+            self.assertIn("(released)", self.fleet("browse", "release", token))
+            sweep.communicate(timeout=10)
+        self.assertFalse((self.art / "lease-chrome-A.json").exists())
+        self.assertEqual(self.command("reopen", key), "A")
+        self.assertEqual(self.command("reserve", "A"), key)
+
+    def test_lease_release_that_stays_busy_keeps_the_lease_and_its_claim(self):
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        token = self.claim_lease("A")
+        # Only the wait is shortened; the command runs as it does for a lane.
+        run = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import fleet_browse as f; real = f.tab_lock\n"
+               "f.tab_lock = lambda kind='claim', timeout=0.35: real(kind, timeout and min(timeout, 0.1))\n"
+               "f.cmd_release(sys.argv[1:])")
+        with self.ledger_path().with_suffix(".json.operations.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.run_child([sys.executable, "-c", run, str(ROOT / "lib"), "A"], text=True, capture_output=True,
+                                    env=dict(self.env, FLEET_NAME=OWNER), timeout=20)
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        self.assertIn("not released: browse state is busy", result.stdout)
+        self.assertTrue((self.art / "lease-chrome-A.json").exists())
+        self.assertFalse((self.root / "release-page").exists())
+        self.assertIn("(released)", self.fleet("browse", "release", "A"))
+        self.assertFalse((self.art / "lease-chrome-A.json").exists())
+        self.assertEqual(self.command("reopen", key), "A")
 
     def test_unexpected_navigation_sticks_through_another_sweep(self):
         self.add_tab("B", "unused")

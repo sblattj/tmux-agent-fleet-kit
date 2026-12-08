@@ -80,6 +80,10 @@ cp "$HERE/loopback_httpd.py" "$T/"  # cdpsrv.py imports it from its own dir
 # Like cdp-toolkit it picks its own browser from CDP_ENDPOINTS_FILE, CDP_ENDPOINTS and CDP_BASE, never FLEET_CDP_URL (#379).
 cat > "$T/cdpcli" <<'SH'
 #!/usr/bin/env bash
+if [ $# = 0 ]; then  # the MCP server, asked only for its version
+  echo mcp >> "$CDP_STUB_LOG"; read -r _; v=3.15.0; [ "${STUB_TOOLKIT:-}" != old ] || v=3.13.0
+  printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"cdp-toolkit","version":"%s"}}}\n' "$v"; exit 0
+fi
 python3 - "$@" <<'PY'
 import json, os, re, sys, time
 a = sys.argv[1:]
@@ -87,9 +91,7 @@ if "--json" in a:  # --json and --key value mean the same to cdp-toolkit; log an
     i = a.index("--json"); a[i:i + 2] = [x for k, v in json.loads(a[i + 1]).items() for x in ("--" + k, str(v))] or a[i:i + 2]
 for f in (os.environ["CDP_STUB_LOG"] + ".all", os.environ["CDP_STUB_LOG"]):  # .all is never emptied (#392)
     with open(f, "a") as h: h.write(" ".join(a) + "\n")
-OLD = os.environ.get("STUB_TOOLKIT") == "old"  # 3.13.0: no ifUntouched in the help, and close_page ignores it and closes (#451)
-if a[0] == "close_page" and "--help" in a:
-    print("close_page\n\nArguments:\n  --target <string> (required)" + ("" if OLD else "\n  --ifUntouched <string> (optional)")); sys.exit(0)
+OLD = os.environ.get("STUB_TOOLKIT") == "old"  # 3.13.0: close_page ignores ifUntouched and closes (#451)
 d = os.environ["CDP_ARTIFACT_DIR"]; P = os.environ["CDP_STUB_PAGES"]
 def arg(k): return a[a.index(k) + 1] if k in a else None
 if a[0] == "inspect_page_close_state":  # VN: the page does not answer
@@ -298,8 +300,8 @@ pages TC TB TH VK VN VD; origin VK parked1; origin VN parked1; origin VD parked1
 for x in VK VN VD; do printf '{"lane":"parked1","target":"%s"}\n' "$x"; done > "$FLEET_STATE/browse/reap.jsonl"
 cp "$FLEET_STATE/browse/reap.jsonl" "$T/reap.before"; : > "$CDP_STUB_LOG"
 o=$(STUB_TOOLKIT=old "$FLEET" browse reap 2>&1); rc=$?
-t "#451 reap refuses a cdp-toolkit without ifUntouched and says why" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "refusing to reap: .*does not show ifUntouched"' _ "$rc" "$o"
-t "#451 the older toolkit was asked for help, never for a close" bash -c 'grep -qx "close_page --help" "$1" && ! grep -q "close_page --target" "$1"' _ "$CDP_STUB_LOG"
+t "#451 reap refuses an older cdp-toolkit and says why" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "refusing to reap: cdp-toolkit 3.13.0 can.t close a tab safely"' _ "$rc" "$o"
+t "#451 the older toolkit was asked for its version, never for a close" bash -c 'grep -qx mcp "$1" && ! grep -q "close_page --target" "$1"' _ "$CDP_STUB_LOG"
 t "#451 refused: every tab is open and the queue is unchanged" bash -c 'jq -e "map(.id)==[\"TC\",\"TB\",\"TH\",\"VK\",\"VN\",\"VD\"]" "$1" && cmp "$2" "$3"' _ "$T/srv/pages.json" "$FLEET_STATE/browse/reap.jsonl" "$T/reap.before"
 cp "$T/srv/pages.json" "$T/pages.before"
 t "#451 control: the older stub closes a tab even with a wrong document" bash -c 'STUB_TOOLKIT=old "$1" close_page --target VK --ifUntouched WRONG && jq -e "all(.id!=\"VK\")" "$2"' _ "$T/cdpcli" "$T/srv/pages.json"

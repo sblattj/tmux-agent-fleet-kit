@@ -51,8 +51,8 @@ cdp-toolkit put it in (`CDP_TAB_GROUPS=1`). Moving a tab out of its group is how
 when the label is a roster lane, because one shared server outlives its lanes; otherwise it is the recorded process. A tab on
 screen is kept too. Anything missing or unreadable means keep. The close itself is cdp-toolkit's `close_page` with
 `ifUntouched` (#451): it checks again inside the call and leaves the tab open when something in the page could be lost. Reap
-first asks the toolkit's own help whether it knows that argument and refuses when it doesn't, because 3.13.0 ignores it and
-closes the tab. So with grouping off reap closes nothing, and after a browser
+first asks the toolkit for its version and refuses anything before 3.15.0: 3.13.0 ignores that argument and closes the tab,
+and 3.15.0 is the first release that keeps a tab showing the result of a form. So with grouping off reap closes nothing, and after a browser
 restart the ids are new, so restored tabs stay.
 
 Another process's hidden tab (`CDP_HIDDEN_TABS=always`, or `1` before 3.12.0) is listed as type `other`, so reap
@@ -126,8 +126,12 @@ if it opened it in the background, no tool that may change a page has run on it,
 typed in it. The lane gets it back with `reopen`. Any other tab stays open, with the reason in `tabs list`,
 until the lane closes it, and Fleet asks again after another idle period. That includes a tab that was
 navigated or ran a script, a tab whose lease was released with `close:false`, and a reopened tab, because reopening
-navigates it. Fleet runs no script in the page, because that would count as use. With a toolkit that
-lacks `ifUntouched` nothing is parked.
+navigates it. A tab that shows the result of a form stays open too, because its address alone can't bring that
+back. Fleet runs no script in the page, because that would count as use. It parks only with cdp-toolkit 3.15.0 or
+later. If the toolkit is older, missing, failing or slow, the tab stays open and `tabs list` says which.
+
+A lease release for a reserved tab waits up to 30 seconds for a running sweep. If the browse state is still busy
+then, the lease is kept and the command fails, so the lane can run it again.
 
 Use that the toolkit doesn't see can't protect a tab: an older cdp-toolkit process, one with another
 `CDP_ARTIFACT_DIR`, another debugger client, or another tab of the same site that changes this one. An older
