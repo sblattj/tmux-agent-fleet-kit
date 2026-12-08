@@ -105,16 +105,16 @@ def put_entry(ctx, desk, entry):
     core.atomic_file(ctx.roots.target("state", "desks-off.json"), core.json_bytes(entries), image["mode"] if image else 0o600)
 
 
-def side_run(ctx, desk):
+def side_run(desk, state):
     """A running side run of DESK, which a stop would end. Not the relay agent: `fleet desks restart` starts it again."""
-    relay = core.read_object(ctx.roots.target("state", "relay/agent/side.json"))[0].get("id") if desk not in RETIRED else None
+    relay = core.read_object(state / "relay/agent/side.json")[0].get("id") if desk not in RETIRED else None
     return any(run.get("status") in fleet_side_lifecycle.LIVE and fleet_side.whose(run) is not False and run.get("id") != relay
                for run in fleet_side.rows(desk))
 
 
 def running_work(ctx, desk):
     """Why DESK must not be stopped now although its prompt may be idle, or None."""
-    if side_run(ctx, desk):
+    if side_run(desk, ctx.roots.state):
         return f"{desk} has a side run that is still running (fleet side ls); let it finish"
     if desk == "BROWSE":
         with suppress(FileNotFoundError):  # fleet_browse.Lock("fg")

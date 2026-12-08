@@ -67,9 +67,9 @@ roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[
 pane_alive() { [ -n "${1:-}" ] && lane_alive "$desk" "$1" --no-dead; }  # pane -> 0 when it is live and DESK's own
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-run_mode=0
+run_mode=0 sides=
 if [ "${1:-}" = _run ]; then run_mode=1; shift
-elif [ "${1:-}" = _idle ]; then run_mode=2; shift; fi  # the move to 1.0 asks before it closes a desk: one read, 0 when idle
+elif [ "${1:-}" = _idle ]; then run_mode=2 sides=1; shift; fi  # the move to 1.0 asks before it closes a desk: one read, 0 when idle
 desk= timeout=900 poll=3 noproof=0 wait=0 dry=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -127,8 +127,20 @@ except FileNotFoundError:
 sys.exit(1)
 PY
 }
+side_run() { # -> prints why the stop would end a side run of DESK, or that it can't tell; nothing when it would not
+  FLEET_STATE=$STATE python3 - "$ROOT/lib" "$desk" "$STATE" <<'PY' 2>/dev/null || echo "can't tell whether $desk has a side run"
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import fleet_migration_desks as desks
+if desks.side_run(sys.argv[2], Path(sys.argv[3])):
+    print("a side run is still running")
+PY
+}
 idle_now() { # pane sid -> 0 when no turn is running (prints "background task running" when one is, #204); prints why not
-  local st bg=
+  local st bg= side
+  # issue #505: the stop ends DESK's side runs. The move to 1.0 waits for them. First, so that the idle read is the last one
+  if [ -n "$sides" ]; then side=$(side_run); if [ -n "$side" ]; then echo "$side"; return 1; fi; fi
   # a restart queued by `fleet update` from DESK's own pane: the stop would end the update too, also one run again there
   if [ -n "${FLEET_RESTART_AFTER_PIDS:-}" ] && update_runs; then echo "fleet update is still running"; return 1; fi
   st=$(claude_status "$2")
@@ -255,7 +267,7 @@ print(fleet_desk_tabs.refusal(sys.argv[2], sys.argv[3]) or "")
 PY
 }
 runner() {
-  local tabs=${FLEET_RESTART_CHECK_TABS:-}; unset FLEET_RESTART_CHECK_TABS  # only `fleet update` sets it; not for the desk
+  local tabs; sides=${FLEET_RESTART_CHECK_TABS:-}; unset FLEET_RESTART_CHECK_TABS  # only `fleet update` sets it; not for the desk
   local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm= lh upwarn= rr= rpf= relay= relaynote= upok= dlg=
   trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
@@ -264,66 +276,72 @@ runner() {
   if pane_alive "$pane"; then
     log "waiting for $desk to go idle (no turn running, two reads ${poll}s apart)"
     while :; do
-      if why=$(idle_now "$pane" "$sid"); then ok=$((ok + 1)); else ok=0; fi
-      case $why in *"background task running"*) bgseen=1 ;; *) bgseen= ;; esac
-      if [ "$ok" -ge 2 ]; then
-        # issue #228: stop + desks up run under the fleet-wide layout lock, so a concurrent restart of another desk
-        # never stops a pane this desk's layout step is about to use. The idle wait stays outside the lock.
-        if [ "$(desks_lock_holder)" != $$ ]; then
-          [ -z "$(desks_lock_holder)" ] || log "waiting for the desks layout lock (held by pid $(desks_lock_holder): another desks up or desks restart)"
-          if ! lh=$(layout_lock "$dl"); then
-            log "FAIL the desks layout lock is still held by pid $lh after ${timeout}s: nothing stopped"
-            tell "desk restart of $desk FAILED: another desks up or desks restart (pid $lh) held the desks layout lock past ${timeout}s; nothing was stopped. Log: $LOG"
-            return 1
+      while :; do
+        if why=$(idle_now "$pane" "$sid"); then ok=$((ok + 1)); else ok=0; fi
+        case $why in *"background task running"*) bgseen=1 ;; *) bgseen= ;; esac
+        if [ "$ok" -ge 2 ]; then
+          # issue #228: stop + desks up run under the fleet-wide layout lock, so a concurrent restart of another desk
+          # never stops a pane this desk's layout step is about to use. The idle wait stays outside the lock.
+          if [ "$(desks_lock_holder)" != $$ ]; then
+            [ -z "$(desks_lock_holder)" ] || log "waiting for the desks layout lock (held by pid $(desks_lock_holder): another desks up or desks restart)"
+            if ! lh=$(layout_lock "$dl"); then
+              log "FAIL the desks layout lock is still held by pid $lh after ${timeout}s: nothing stopped"
+              tell "desk restart of $desk FAILED: another desks up or desks restart (pid $lh) held the desks layout lock past ${timeout}s; nothing was stopped. Log: $LOG"
+              return 1
+            fi
           fi
+          if why=$(idle_now "$pane" "$sid"); then break; fi
+          ok=0; desks_lock_drop $$  # busy again while it waited for the lock: back to waiting for idle
         fi
-        if why=$(idle_now "$pane" "$sid"); then break; fi
-        ok=0; desks_lock_drop $$  # busy again while it waited for the lock: back to waiting for idle
-      fi
-      if [ "$(date +%s)" -ge "$dl" ]; then
-        log "FAIL $desk still busy after ${timeout}s ($why): nothing stopped"
-        tell "desk restart of $desk FAILED: still busy after ${timeout}s ($why); nothing was stopped. Log: $LOG"
+        if [ "$(date +%s)" -ge "$dl" ]; then
+          log "FAIL $desk still busy after ${timeout}s ($why): nothing stopped"
+          tell "desk restart of $desk FAILED: still busy after ${timeout}s ($why); nothing was stopped. Log: $LOG"
+          return 1
+        fi
+        sleep "$poll"
+      done
+      # issue #180: the relaunch would FAIL "already live" while another process holds the name, leaving DESK down;
+      # find that out before stopping anything
+      held=$(foreign_holders "$pane")
+      if [ -n "$held" ]; then
+        log "FAIL the name $desk is held outside its pane by pid $(printf '%s' "$held" | tr '\t\n' ' ;'); nothing was stopped"
+        tell "desk restart of $desk FAILED: the name $desk is held by pid $(printf '%s' "$held" | head -1 | tr '\t' ' ') outside its pane, so a relaunch would fail; nothing was stopped. Stop that process, then restart again. Log: $LOG"
         return 1
       fi
-      sleep "$poll"
-    done
-    # issue #180: the relaunch would FAIL "already live" while another process holds the name, leaving DESK down;
-    # find that out before stopping anything
-    held=$(foreign_holders "$pane")
-    if [ -n "$held" ]; then
-      log "FAIL the name $desk is held outside its pane by pid $(printf '%s' "$held" | tr '\t\n' ' ;'); nothing was stopped"
-      tell "desk restart of $desk FAILED: the name $desk is held by pid $(printf '%s' "$held" | head -1 | tr '\t' ' ') outside its pane, so a relaunch would fail; nothing was stopped. Stop that process, then restart again. Log: $LOG"
-      return 1
-    fi
-    if [ -n "$tabs" ]; then
-      tabs=$(open_tabs "$pane")
-      if [ -n "$tabs" ]; then
-        tell "desk restart of $desk FAILED: $tabs; nothing was stopped. Then run fleet desks restart $desk. Log: $LOG"
-        log "FAIL $tabs; nothing was stopped"
-        return 1
+      if [ -n "$sides" ]; then
+        tabs=$(open_tabs "$pane")
+        if [ -n "$tabs" ]; then
+          tell "desk restart of $desk FAILED: $tabs; nothing was stopped. Then run fleet desks restart $desk. Log: $LOG"
+          log "FAIL $tabs; nothing was stopped"
+          return 1
+        fi
       fi
-    fi
-    if [ -n "$bgseen" ]; then
-      # issue #204: a background task (a standing Monitor, a background shell) dies with the stop; the stop reaps the
-      # pane's whole process tree, so nothing keeps running unread. The desk re-arms it once it is back.
-      local idle_s=$(( $(date +%s) - start ))
-      # issue #246: name what was running, from the transcript, and hand it to the resume as its first prompt
-      rm -f "$STATE/desks/$desk.rearm.json" "$STATE/desks/$desk.rearm-prompt.txt"
-      rr=$(rearm_record "$sid" 2>/dev/null || true)
-      case $rr in [0-9]*\|*) ;; *) rr= ;; esac
-      if [ -n "$rr" ] && [ -s "$STATE/desks/$desk.rearm-prompt.txt" ]; then
-        rpf=$STATE/desks/$desk.rearm-prompt.txt
-        log "re-arm: ${rr%%|*} background task(s) still running, recorded in $STATE/desks/$desk.rearm.json: ${rr#*|}"
-        rearm="; its resume prompt told it to re-arm first the ${rr%%|*} background task(s) that stopped with the old pane (${rr#*|}; $STATE/desks/$desk.rearm.json)"
+      rearm= rpf=
+      if [ -n "$bgseen" ]; then
+        # issue #204: a background task (a standing Monitor, a background shell) dies with the stop; the stop reaps the
+        # pane's whole process tree, so nothing keeps running unread. The desk re-arms it once it is back.
+        local idle_s=$(( $(date +%s) - start ))
+        # issue #246: name what was running, from the transcript, and hand it to the resume as its first prompt
+        rm -f "$STATE/desks/$desk.rearm.json" "$STATE/desks/$desk.rearm-prompt.txt"
+        rr=$(rearm_record "$sid" 2>/dev/null || true)
+        case $rr in [0-9]*\|*) ;; *) rr= ;; esac
+        if [ -n "$rr" ] && [ -s "$STATE/desks/$desk.rearm-prompt.txt" ]; then
+          rpf=$STATE/desks/$desk.rearm-prompt.txt
+          log "re-arm: ${rr%%|*} background task(s) still running, recorded in $STATE/desks/$desk.rearm.json: ${rr#*|}"
+          rearm="; its resume prompt told it to re-arm first the ${rr%%|*} background task(s) that stopped with the old pane (${rr#*|}; $STATE/desks/$desk.rearm.json)"
+        else
+          rearm="; its background task (a Monitor or background shell, Claude session status shell) stopped with the old pane: re-arm any standing Monitor or watch now"
+        fi
+        log "$desk is idle after ${idle_s}s (claude session status shell: a background task is running and stops with it); stopping pane $pane"
       else
-        rearm="; its background task (a Monitor or background shell, Claude session status shell) stopped with the old pane: re-arm any standing Monitor or watch now"
+        log "$desk is idle after $(( $(date +%s) - start ))s; stopping pane $pane"
       fi
-      log "$desk is idle after ${idle_s}s (claude session status shell: a background task is running and stops with it); stopping pane $pane"
-    else
-      log "$desk is idle after $(( $(date +%s) - start ))s; stopping pane $pane"
-    fi
-    relay=$(relay_side_of)
-    [ -z "$relay" ] || log "the relay agent (side ${relay%% *}) is a side run of $desk: it stops with the pane and starts again once $desk is back"
+      relay=$(relay_side_of)
+      [ -z "$relay" ] || log "the relay agent (side ${relay%% *}) is a side run of $desk: it stops with the pane and starts again once $desk is back"
+      if why=$(idle_now "$pane" "$sid"); then break; fi  # issue #505: all of the above takes seconds
+      log "$desk is busy again ($why); nothing stopped, waiting on"
+      ok=0; desks_lock_drop $$
+    done
     env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || { log "FAIL could not stop $desk"; tell "desk restart of $desk FAILED: stop failed. Log: $LOG"; return 1; }
   else
     log "$desk has no live pane: starting it"
