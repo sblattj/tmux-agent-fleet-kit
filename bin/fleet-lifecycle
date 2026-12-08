@@ -2203,6 +2203,12 @@ cmd_park() {
     panepid=$(live_pane_pid "$pane")  # none for a dead pane: its pid and the row's can be any process by now
     procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$panepid")")  # before the C-c: an orphan can't be traced back later
     if [ -n "$panepid" ] && [ -n "$pid" ] && [ "$pid" != "$panepid" ]; then clipid=$pid; fi
+    # issue #505: the move to 1.0 must not cut off a turn. Right before the C-c, because all of the above takes seconds
+    if [ "${FLEET_PARK_IF_IDLE:-}" = 1 ] && ! v=$("$HERE/fleet-desks-restart" _idle "$name"); then
+      rm -f "${STATE:?}/parking/${name:?}"
+      echo "FAIL $name is busy (${v:-no reason given}); not parked" >&2
+      exit 75
+    fi
     tm send-keys -t "$pane" C-c 2>/dev/null || true
     sleep "$PARK_CC_GAP"
     tm send-keys -t "$pane" C-c 2>/dev/null || true
@@ -2356,7 +2362,7 @@ goal_active() { # name -> 0 when the lane's goal is active now: the state park a
 
 cmd_reopen() {
   local original_argv=("$@")
-  local name= fresh=0 withgoal=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout natv=0
+  local name= fresh=0 withgoal=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout natv=0 v
   while [ $# -gt 0 ]; do
     case $1 in
       --fresh) fresh=1; shift ;;
@@ -2385,7 +2391,11 @@ cmd_reopen() {
   need jq
   has_lane "$name" || die "no lane named $name in the roster"
   [ "$natv" = 1 ] || lock_lane_command "$name" "$HERE/fleet-lifecycle" reopen "${original_argv[@]}"
-  ! desk_is_off "$name" || die "$name is off (fleet desks off): fleet desks on $name brings it back"  # issue #268
+  if desk_is_off "$name"; then
+    jq -e --arg d "$name" '.[$d].retired == true' "$STATE/desks-off.json" >/dev/null 2>&1 \
+      && v=$(FLEET_STATE="$STATE" python3 "$HERE/../lib/fleet_desks_retired.py" describe "$name") && die "$v"
+    die "$name is off (fleet desks off): fleet desks on $name brings it back"  # issue #268
+  fi
   status=$(roster_get "$name" status)
   # issue #129: fleet stop kills the pane but leaves the row live; a live row whose pane is gone is a stopped lane
   # (--native-script reopens nothing, so a live lane may print its script: the handoff checks the writer itself)

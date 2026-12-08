@@ -224,6 +224,8 @@ class Close(Case):
         self.assertEqual({d: (marks[d]["retired"], marks[d]["prior"]) for d in OLD},
                          {"WATCH": (True, None), "LEARN": (True, off["LEARN"]), "LISTEN": (True, None), "BROWSE": (True, None)})
         self.assertEqual(self.phase(), "complete")
+        code, out = self.fleet("reopen", "WATCH")
+        self.assertEqual((code != 0, "WATCH was retired by the move to 1.0" in out, "desks on" in out), (True, True, False), out)
 
         self.damaged_off_file_refuses("rollback")
         self.ok("rollback")
@@ -262,17 +264,76 @@ class Close(Case):
         self.save({"desk": "WATCH", "id": "w1", "kind": "message", "source": "inbox/WATCH.jsonl#late-1", "what": "late work",
                    "next": "do it", "to": "ROUTE"})
         (self.state / "browse/fg.lock").mkdir(parents=True)
-        (self.state / "browse/fg.lock/owner").write_text(f"w1 pid {os.getpid()} on here\n2026-12-08T00:00:00Z\n")
+        job = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", self.tmp / "fleet_browse.py", "fg"])
+        self.addCleanup(job.wait)
+        self.addCleanup(job.kill)
+        (self.state / "browse/fg.lock/owner").write_text(f"w1 pid {job.pid} on here\n2026-12-08T00:00:00Z\n")
         (self.tmp / "live").mkdir()
         (self.tmp / "live/one.jsonl").write_text("{}\n")
         self.refused("a foreground browser job is running")
         self.refused("a call is live")
         self.assertTrue(all(map(self.live, OLD)))
         shutil.rmtree(self.tmp / "live")
-        shutil.rmtree(self.state / "browse/fg.lock")
+        (self.state / "browse/fg.lock/owner").write_text(f"w1 pid {os.getpid()} on here\n2026-12-01T00:00:00Z\n")  # reused
+        roster = self.state / "roster.json"
+        good = roster.read_text()
+        for damage, says in (("gone", "WATCH's row in .* is damaged"), ({"session_id": "x"}, "can't tell whether WATCH")):
+            roster.write_text(json.dumps({**json.loads(good), "WATCH": damage}))
+            self.refused(says)
+            self.assertEqual((self.get("desks-off.json"), len(self.panes()) > 5), ({}, True))
+        roster.write_text(good)
         self.refused("started in its pane", TMUX=f"/x/{self.sock},1,0", TMUX_PANE=self.roster()["BROWSE"]["pane"])
         self.ok()  # the control: the same fleet with nothing in the way, and the message saved
         self.assertEqual([d for d in OLD if self.live(d)], [])
+
+
+class LateTurn(Case):
+    """WATCH gets to work after the update has seen it idle."""
+    desks = "route,decide,watch"
+
+    def starts_at(self, place):
+        job = (f"printf 'esc to interrupt\\n'; touch {self.tmp}/started; sleep 8; cp {self.state}/desks-off.json {self.tmp}/off; "
+               f"touch {self.tmp}/finished; printf '\\033[2J\\033[H> '")
+        return f"""
+import time
+seen = []
+def turn():
+    seen.append(1)
+    if len(seen) != {2 if "_idle" in place else 1}: return
+    Path({str(self.tmp / "cmd/WATCH")!r}).write_text({job + chr(10)!r})
+    while not os.path.exists({str(self.tmp / "started")!r}): time.sleep(0.1)
+    time.sleep(0.5)
+at({place!r}, turn, after={"_idle" in place})"""
+
+    def test_it_gets_to_its_end(self):
+        for place in ("_idle WATCH", " park WATCH"):  # after the second idle read, and when the park command starts
+            with self.subTest(place):
+                self.ok(hook=self.starts_at(place))
+                self.assertTrue((self.tmp / "finished").exists())
+                self.assertNotIn("WATCH", json.loads((self.tmp / "off").read_text()))  # its messages were its own again
+                self.assertEqual((self.live("WATCH"), self.roster()["WATCH"]["status"]), (False, "parked"))
+                self.ok("rollback")
+                (self.state / "inbox/WATCH.jsonl").unlink()  # the restart's own message, which the stub never reads
+                for name in ("started", "finished", "off"):
+                    (self.tmp / name).unlink()
+
+    def test_refused_when_it_takes_too_long(self):
+        self.refused("WATCH .*busy", hook=self.starts_at(" park WATCH"), FLEET_MIGRATION_IDLE_WAIT="2")
+        self.assertEqual((self.live("WATCH"), self.get("desks-off.json")), (True, {}))
+        self.assertFalse((self.state / "parking/WATCH").exists())
+
+    def test_a_message_it_took_just_before_the_end_has_to_be_saved(self):
+        row = {"id": "cut-1", "at": "2026-12-08T10:00:00Z", "from": "w1", "to": "WATCH", "text": "cut off", "via": "native"}
+        inbox = self.state / "inbox/WATCH.jsonl"
+        inbox.parent.mkdir(exist_ok=True)
+        inbox.write_text(json.dumps({**row, "id": "before-1"}) + "\n")  # the control: read while the desk still worked
+        took = f'at(" park WATCH", lambda: open({str(inbox)!r}, "a").write({json.dumps(row) + chr(10)!r}))'
+        self.refused("inbox/WATCH.jsonl#cut-1", hook=took)
+        self.assertFalse(self.live("WATCH"))
+        self.refused("inbox/WATCH.jsonl#cut-1")  # also on the next try, when the desk is down
+        self.save({"desk": "WATCH", "id": "w1", "kind": "message", "source": "inbox/WATCH.jsonl#cut-1", "what": "cut off",
+                   "next": "do it", "to": "ROUTE"})
+        self.ok()
 
 
 class KilledInThePark(Case):

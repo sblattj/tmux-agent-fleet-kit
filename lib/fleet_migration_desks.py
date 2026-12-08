@@ -66,14 +66,18 @@ def lane(desk, again=AGAIN):
 
 
 def row(ctx, desk):
-    found = ctx.roster().get(desk)
-    return found if isinstance(found, dict) else {}
+    found = ctx.roster().get(desk, {})
+    if not isinstance(found, dict):
+        raise core.Refusal(f"{desk}'s row in {ctx.roots.state / 'roster.json'} is damaged; correct it, {AGAIN}")
+    return found
 
 
 def pane_state(ctx, desk):
-    """own, other, gone or unknown: a recorded pane id alone proves nothing."""
-    pane = row(ctx, desk).get("pane")
-    return owner.state(desk, pane, owner.snapshot(), str(ctx.roots.state), no_dead=True) if pane else owner.GONE
+    """own, other, gone or unknown: a recorded pane id alone proves nothing, and neither does a row that lost it."""
+    found = row(ctx, desk)
+    if not found.get("pane"):
+        return owner.UNKNOWN if found and found.get("status") not in DOWN else owner.GONE
+    return owner.state(desk, found["pane"], owner.snapshot(), str(ctx.roots.state), no_dead=True)
 
 
 def off_entries(ctx):
@@ -105,7 +109,9 @@ def running_work(ctx, desk):
     if desk == "BROWSE":
         with suppress(FileNotFoundError):  # fleet_browse.Lock("fg")
             held = re.search(r" pid (\d+) on ", (ctx.roots.state / "browse/fg.lock/owner").read_text())
-            if held and fleet_side.pid_alive(int(held.group(1))):
+            job = held and subprocess.run(["ps", "-p", held.group(1), "-o", "command="], stdout=subprocess.PIPE, text=True,
+                                          errors="replace", timeout=20).stdout
+            if job and re.search(r"fleet_browse\S* fg\b", job):  # not another process that got the pid of an old lock
                 return "a foreground browser job is running; let it finish"
     if desk == "LISTEN" and any(not fleet_live_nudge.meta(path).get("ended") for _, path in fleet_live_nudge.fresh_files()):
         return (f"a call is live, or its transcript changed less than {fleet_live_nudge.fresh_secs() / 60:.0f} minutes ago; "
@@ -125,35 +131,50 @@ def no_proof():
     return ["--no-proof"] if os.environ.get("FLEET_MIGRATION_NO_PROOF") == "1" else []  # stub CLIs in tests
 
 
-def wait_idle(ctx, desk, again=AGAIN):
-    """Two idle reads in a row, with the check `fleet desks restart` uses. Nothing is stopped while it is busy. There is
-    nothing to wait for once its pane is closed."""
-    end, idle = time.monotonic() + idle_limit(), 0
-    while is_live(ctx, desk):
-        code, out, _ = ctx.run([ctx.install_root / "bin/fleet-desks-restart", "_idle", desk], 60)
-        idle = idle + 1 if code == 0 else 0
-        if idle == 2:
-            return
-        if time.monotonic() >= end:
-            raise core.Refusal(f"{desk} is still busy ({out.strip() or 'no reason given'}) and was not closed; "
-                               f"let it finish, {again}")
-        time.sleep(min(3, idle_limit() / 10))
+class Busy(core.Refusal):
+    """The desk is in the middle of something. It was left alone."""
+
+
+def read_idle(ctx, desk, again=AGAIN):
+    """One idle read, with the check `fleet desks restart` uses. Raises Busy."""
+    code, out, _ = ctx.run([ctx.install_root / "bin/fleet-desks-restart", "_idle", desk], 60)
+    if code:
+        raise Busy(f"{desk} is still busy ({out.strip() or 'no reason given'}) and was not closed; let it finish, {again}")
+
+
+def wait_idle(ctx, desk, again=AGAIN, end=None):
+    """Two idle reads in a row. Nothing is stopped while the desk is busy. There is nothing to wait for once its pane is
+    closed."""
+    end, idle = end or time.monotonic() + idle_limit(), 0
+    while idle < 2 and is_live(ctx, desk):
+        try:
+            read_idle(ctx, desk, again)
+            idle += 1
+        except Busy:
+            idle = 0
+            if time.monotonic() >= end:
+                raise
+        if idle < 2:
+            time.sleep(min(3, idle_limit() / 10))
 
 
 def end_pane(ctx, desk, fd, *command, again=AGAIN):
     """Run a park or stop under the lock from lane(). The command keeps the lock when the update is killed."""
-    code, out, err = ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", f"FLEET_LIFECYCLE_LOCK={desk}:{fd}",
+    code, out, err = ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", "FLEET_PARK_IF_IDLE=1", f"FLEET_LIFECYCLE_LOCK={desk}:{fd}",
                               ctx.install_root / "bin/fleet", *command], 180, fds=(fd,))
     if code:
-        raise core.Refusal(f"{desk} could not be closed: {(err or out).strip()}; {again}")
+        kind = Busy if code == 75 else core.Refusal
+        raise kind(f"{desk} could not be closed: {(err or out).strip()}; {again}")
 
 
 def restart(ctx, desk, *args, env=()):
     """`fleet desks restart`: it waits until DESK is idle, stops it and checks that the same session is back. A desk that
     is down is only started."""
     limit = int(idle_limit())
-    code, out, err = ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", *env, ctx.install_root / "bin/fleet", "desks", "restart",
-                              desk, "--timeout", max(1, limit), *no_proof(), *args], limit + 600)
+    # a restart that has to start the tmux server would leave these two in that server's environment
+    keep = [] if pane_state(ctx, desk) == owner.GONE else ["FLEET_BROWSE_KEEP_TABS=1"]
+    code, out, err = ctx.run(["env", "-u", "FLEET_UPDATE_MIGRATION_HANDLED", *keep, *env, ctx.install_root / "bin/fleet", "desks",
+                              "restart", desk, "--timeout", max(1, limit), *no_proof(), *args], limit + 600)
     return code, (err.strip() or out.strip()).split("\n")[-1]
 
 
@@ -290,22 +311,38 @@ class Close(core.Unit):
             self.close(fd)
 
     def close(self, fd):
-        desk, live = self.desk, self.check()
-        if live:
-            wait_idle(self.ctx, desk)
-            self.remember(live=True, session=row(self.ctx, desk).get("session_id"))
+        desk, end = self.desk, time.monotonic() + idle_limit()
+        while self.check():
+            wait_idle(self.ctx, desk, end=end)
+            # what the desk had read by now is done. A message it takes from here on may be cut off, so it counts as open
+            self.remember(live=True, session=row(self.ctx, desk).get("session_id"),
+                          since=save.snapshot(self.ctx.roots.state, desk))
+            self.mark()
+            try:
+                save.check_desk(self.ctx, desk)
+                self.check()
+                read_idle(self.ctx, desk)  # a turn may have started since
+                self.park(fd)
+            except core.Refusal as why:
+                self.stays_open()
+                if not isinstance(why, Busy) or time.monotonic() >= end:
+                    raise
         self.mark()
-        try:
-            save.check_desk(self.ctx, desk)
-            self.check()
-        except core.Refusal:
-            if live:  # it stays open, so it has to get its own messages again
-                put_entry(self.ctx, desk, self.record["mark"]["prior"])
-            raise
         if self.record.get("live") and row(self.ctx, desk).get("status") not in DOWN:
-            # --force: its Monitors and background commands end with it, and its PR loops are in the save file
-            end_pane(self.ctx, desk, fd, "park", desk, "--no-compact", "--force")
-        save.check_desk(self.ctx, desk)  # what reached it just before the record did
+            self.park(fd)  # its pane closed some other way
+        save.check_desk(self.ctx, desk, since=self.record.get("since"))
+
+    def park(self, fd):
+        # --force: its Monitors and background commands end with it, and its PR loops are in the save file
+        end_pane(self.ctx, self.desk, fd, "park", self.desk, "--no-compact", "--force")
+
+    def stays_open(self):
+        """The desk has to get its own messages again. If it's down on the next try, the update didn't close it."""
+        state = pane_state(self.ctx, self.desk)
+        if state in (owner.OWN, owner.UNKNOWN):
+            put_entry(self.ctx, self.desk, self.record["mark"]["prior"])
+        if state == owner.OWN:
+            self.remember(live=False, since=None)
 
     def done(self):
         found, mark = row(self.ctx, self.desk), self.record.get("mark")
