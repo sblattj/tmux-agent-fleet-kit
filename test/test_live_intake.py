@@ -56,7 +56,7 @@ class TestLiveIntake(FileBase):
         self.source_changed = None
         self.clock_path = Path(self.src, "sitecustomize.py")
         self.clock_path.write_text(
-            'import os, time\nif "LIVE_TEST_CLOCK" in os.environ:\n'
+            'import functools, os, time\nif "LIVE_TEST_CLOCK" in os.environ:\n'
             '    time.time = lambda: float(os.environ["LIVE_TEST_CLOCK"])\n'
             'if "LIVE_TEST_SOURCE_CTIME" in os.environ:\n'
             '    real_stat = os.stat\n'
@@ -72,7 +72,7 @@ class TestLiveIntake(FileBase):
             '        if not isinstance(path, int) and os.fspath(path) == os.environ["FLEET_LIVE_GLOB"]:\n'
             '            return SourceStat(original)\n'
             '        return original\n'
-            '    os.stat = stat\n',
+            '    os.stat = functools.partial(stat)\n',
             encoding="utf-8")
 
     def set_clock(self, offset=0):
@@ -305,6 +305,30 @@ class TestLiveIntake(FileBase):
         self.cli("intake", "--once")
         delta = self.following(cid, "--after", "1")
         self.assertIn("Arrived offline", [r.get("text") for r in delta])
+
+    def test_future_local_and_paused_cursors_recover_offline_line(self):
+        for filename in ("local-scan.json", "paused.json"):
+            with self.subTest(filename=filename):
+                self.tearDown()
+                self.setUp()
+                self.seed_replay_call()
+                cid = self.new_id()
+                self.set_clock(60)
+                self.write_source(turn(0, 3, "First synthetic line"),
+                                  turn(1, 63, "Arrived offline"), ended=True)
+                cursor = Path(self.a.state, "live-intake", filename)
+                cursor.write_text(json.dumps(self.clock + 86400), encoding="utf-8")
+                if filename == "paused.json":
+                    # Emulate an older version recording a scan past the offline line.
+                    cursor.with_name("local-scan.json").write_text(json.dumps(self.clock + 5), encoding="utf-8")
+                self.set_clock(7200)
+                result = self.run_cli("intake", "--once", want=1)
+                self.assertIn(filename + ": damaged scan state reset", result.stderr)
+                self.cli("intake", "--once")
+                delta = self.following(cid, "--after", "1")
+                self.assertEqual([row["event"] for row in delta], ["line", "end"])
+                self.assertEqual(delta[0]["text"], "Arrived offline")
+                self.assertEqual(len(self.starts()), 1)
 
     def test_paused_switch_preserves_calls_and_cursor_across_restart(self):
         self.switch = Path(self.a.bin, "inbox-switch")

@@ -639,16 +639,16 @@ class Intake:
                     checkpoint = min(checkpoint, max(now - self.retention, observed))
         return checkpoint
 
-    def _scan_time(self, path, default, errors):
+    def _scan_time(self, path, now, errors, recover=None):
         try:
-            value = self._json(path, default)
-            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+            value = self._json(path, None)
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or value > now):
                 raise ValueError("invalid time")
             return value
         except (ValueError, TypeError, OverflowError, RecursionError):
             errors.append("%s: damaged scan state reset" % path.name)
             path.unlink(missing_ok=True)
-            return default
+            return recover() if recover else None
 
     @staticmethod
     def _file_key(path):
@@ -726,13 +726,13 @@ class Intake:
         with self.locked():
             now = time.time()
             paused = self.root / "paused.json"
-            since = self._scan_time(paused, None, errors)
-            if not enabled and since is None:
-                self._write(paused, json.dumps(now) + "\n")
+            since = self._scan_time(paused, now, errors, recover=lambda: self._local_scan_checkpoint(now))
+            if not enabled and not paused.exists():
+                self._write(paused, json.dumps(now if since is None else since) + "\n")
             if enabled:
                 if local_files:
                     local_scan = self.root / "local-scan.json"
-                    previous = self._scan_time(local_scan, None, errors)
+                    previous = self._scan_time(local_scan, now, errors)
                     if previous is None:
                         previous = self._local_scan_checkpoint(now)
                     self._scan_local(local_files, min(previous, since) if since is not None else previous, errors)
