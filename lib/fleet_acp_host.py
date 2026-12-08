@@ -500,6 +500,12 @@ class Host:
         self.logf.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
         self.logf.flush()
 
+    def log_lost(self, e):
+        try:
+            self.log("frame not logged: %s" % e)
+        except OSError:  # the same full disk
+            pass
+
     def frame(self, d, m, frm=None):
         rec = {"t": now(), "dir": d, "msg": m}
         if frm:
@@ -563,9 +569,13 @@ class Host:
             self.agent.stdin.write(json.dumps(m))
             self.agent.stdin.flush()
             # logged once the agent has taken it, and before the newline that lets it answer: the log keeps the order
-            self.frame(">", m, frm)
-            self.agent.stdin.write("\n")
-            self.agent.stdin.flush()
+            try:
+                self.frame(">", m, frm)
+            except OSError as e:  # a full disk: the agent still gets the frame whole, so it counts as sent
+                self.log_lost(e)
+            finally:  # without the newline the next frame would end up on the same line, and both would be lost
+                self.agent.stdin.write("\n")
+                self.agent.stdin.flush()
             return True
         finally:
             self.wlock.release()
