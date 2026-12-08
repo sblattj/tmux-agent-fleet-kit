@@ -114,6 +114,7 @@ case_env() {
     FLEET_PREFIX="$case_dir/prefix" FLEET_STATE="$case_dir/state" FLEET_CONFIG_DIR="$case_dir/config" \
     FLEET_UPDATE_API="file://$case_dir/api" FLEET_UPDATE_TARBALLS="file://$tmp/tarballs" \
     FLEET_UPDATE_TIMEOUT="${case_timeout:-20}" LC_ALL=C \
+    ${case_allow_protocol:+GIT_ALLOW_PROTOCOL="$case_allow_protocol"} \
     FLEET_TEST_ORIGIN="$tmp/origin.git" FLEET_TEST_MOVED="${moved_tag:-}" \
     FLEET_TEST_REAL_GIT="$(command -v git)" "$@"
 }
@@ -131,6 +132,7 @@ setup_case() {
   kit="$case_dir/kit with spaces café"
   case_path=
   case_timeout=
+  case_allow_protocol=
   mkdir -p "$case_dir"/{api/releases,config,home,prefix/bin,state,tmp}
   if [ "$kind" = git ]; then
     # Keep origin's ref-race fixture from refreshing a hardlinked object's mtime in the checkout.
@@ -145,14 +147,19 @@ setup_case() {
   point_release v0.99.0
 }
 snapshot() {
-  python3 - "$case_dir" <<'PY'
+  python3 - "$case_dir" "${1:-all}" <<'PY'
 import hashlib
 from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
 for p in sorted(root.rglob("*")):
-    print(p.relative_to(root), end=" ")
+    relative = p.relative_to(root)
+    if relative.as_posix() == "state/git-operations":
+        continue
+    if sys.argv[2] == "kit-state" and ".git" in relative.parts:
+        continue
+    print(relative, end=" ")
     if p.is_symlink():
         print(p.readlink())
     elif p.is_file():
@@ -196,10 +203,16 @@ for tag in v0.72.0 v0.73.1; do
     assert "$label rejected preview names migration failure" has "$out" 'migration preview failed'
     assert "$label rejected preview leaves install and scratch unchanged" test "$(snapshot)" = "$before"
 
+    before=$(snapshot kit-state)
     update
     assert "$label real update refuses failed preflight" test "$rc" = 1
     assert "$label real update identifies preflight failure" has "$out" 'migration preview failed'
-    assert "$label failed preflight preserves original install byte for byte" test "$(snapshot)" = "$before"
+    assert "$label failed preflight preserves the kit, links and state byte for byte" test "$(snapshot kit-state)" = "$before"
+    if [ "$kind" = git ]; then
+      assert "$label failed preflight leaves HEAD and worktree unchanged" test "$(g rev-parse 'v0.99.0^{}')" = "$(isolated git -C "$kit" rev-parse HEAD)" -a -z "$(isolated git -C "$kit" status --porcelain)"
+      assert "$label real fetch left the correct tag" test "$(g rev-parse v1.0.0)" = "$(isolated git -C "$kit" rev-parse v1.0.0)"
+      assert "$label real fetch recorded release in FETCH_HEAD" grep -Fq "$(g rev-parse v1.0.0)" "$kit/.git/FETCH_HEAD"
+    fi
     rm "$case_dir/config/reject-preview"
     touch "$case_dir/config/reject"
     rm "$case_dir/prefix/bin/tafk"
@@ -434,12 +447,12 @@ missing_python() {
     ln -s "$(command -v "$program")" "$case_dir/path/$program"
   done
   case_path="$case_dir/path"
-  before=$(snapshot)
+  before=$(snapshot kit-state)
   rc=0
   out=$(case_env bash "$kit/bin/fleet-update" 2>&1) || rc=$?
   assert 'missing Python fails before Git update' test "$rc" = 1
   assert 'missing Python identifies the preflight failure' has "$out" 'migration preview failed'
-  assert 'missing Python leaves the checkout byte for byte unchanged' test "$(snapshot)" = "$before"
+  assert 'missing Python leaves the kit and state byte for byte unchanged' test "$(snapshot kit-state)" = "$before"
 }
 
 preview_timeout() {
@@ -572,8 +585,7 @@ older_git_no_hook() {
 for arg do
   [ "$arg" != --show-scope ] || exit 129
 done
-unset GIT_CONFIG_GLOBAL
-if [ "${3:-}" = fetch ] && [ "${5:-}" = origin ]; then
+if [ "${3:-}" = fetch ] && [ "${6:-}" = origin ]; then
   printf 'origin\n' > "$FLEET_STATE/normal-fetch"
 fi
 exec "$FLEET_TEST_REAL_GIT" "$@"
@@ -650,9 +662,188 @@ no_origin() {
   assert 'no origin returns failure' test "$rc" = 1
 }
 
+# Configure the real installer only after cloning over file://. Local path
+# clones can copy unpublished objects and mask missing blobs or tag downloads.
+real_git_setting() {
+  local setting=$1 release latest destination preview_rc preview_out
+  local -a clone_flags
+  isolated git --git-dir="$tmp/origin.git" config uploadpack.allowFilter true
+  isolated git --git-dir="$tmp/origin.git" config uploadpack.allowAnySHA1InWant true
+  g checkout -q -B ordinary 'v0.99.0^{}'
+  printf '0.99.1\n' > "$tmp/src/VERSION"
+  g commit -qam ordinary
+  g tag -fa v0.99.1 -m ordinary >/dev/null
+  g checkout -q fixture
+  for release in ordinary migration; do
+    latest=v0.99.1
+    [ "$release" = ordinary ] || latest=v1.0.0
+    if isolated git --git-dir="$tmp/origin.git" show-ref --verify --quiet refs/tags/v1.0.0; then
+      g push -q "$tmp/origin.git" :refs/tags/v1.0.0
+    fi
+    setup_case v0.73.1 tree "$setting-$release"
+    rm -rf "${case_dir:?}/${kit##*/}"
+    clone_flags=(--no-tags --single-branch -b fixture)
+    case $setting in
+      partial_clone) clone_flags+=(--filter=blob:none --no-checkout) ;;
+      shallow_clone) clone_flags+=(--depth=1) ;;
+    esac
+    isolated git clone -q "${clone_flags[@]}" "file://$tmp/origin.git" "$kit"
+    if [ "$setting" = partial_clone ]; then
+      assert "$release fixture starts with missing promisor blobs" sh -c '
+        git -C "$1" rev-list --objects --missing=print HEAD | grep "^?" >/dev/null' sh "$kit"
+      isolated git -C "$kit" checkout -q fixture
+    fi
+    destination=$(g rev-parse "$latest^{commit}")
+    assert "$setting $release fixture lacks the unpublished release commit"       sh -c '! GIT_NO_LAZY_FETCH=1 git -C "$1" cat-file -e "$2" 2>/dev/null' sh "$kit" "$destination"
+    mkdir "$case_dir/path"
+    cat > "$case_dir/ssh" <<'SSH'
+#!/usr/bin/env bash
+[ "$1" = fixture.invalid ] || exit 1
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+exec bash -c "$2"
+SSH
+    chmod +x "$case_dir/ssh"
+    isolated git -C "$kit" remote set-url origin "fixture.invalid:$tmp/origin.git"
+    isolated git -C "$kit" config core.sshCommand "$case_dir/ssh"
+    isolated git -C "$kit" config ssh.variant simple
+    case $setting in
+      partial_clone) isolated git -C "$kit" remote set-url origin "file://$tmp/origin.git" ;;
+      shallow_clone) printf '[clone]\n  rejectShallow = true\n' > "$case_dir/home/.gitconfig" ;;
+      safe_bare) printf '[safe]\n  bareRepository = explicit\n' > "$case_dir/home/.gitconfig" ;;
+      file_never) printf '[protocol "file"]\n  allow = never\n' > "$case_dir/home/.gitconfig" ;;
+      ssh_only) printf '[protocol]\n  allow = never\n[protocol "ssh"]\n  allow = always\n' > "$case_dir/home/.gitconfig" ;;
+      env_protocol) case_allow_protocol=https:ssh ;;
+      include_gitdir)
+        isolated git -C "$kit" config --unset core.sshCommand
+        printf '[core]\n  sshCommand = false\n[includeIf "gitdir:%s/.git"]\n  path = ../ssh-config\n' "$kit" > "$case_dir/home/.gitconfig"
+        printf '[core]\n  sshCommand = "%s"\n' "$case_dir/ssh" > "$case_dir/ssh-config"
+        ;;
+      filemode_false) isolated git -C "$kit" config core.filemode false ;;
+      unusual_order)
+        {
+          printf '[fetch]\n  prune = false\n'
+          cat "$kit/.git/config"
+        } > "$case_dir/reordered"
+        mv "$case_dir/reordered" "$kit/.git/config"
+        ;;
+    esac
+    case $setting in
+      include_gitdir|filemode_false|unusual_order) touch "$case_dir/config/old-git" ;;
+    esac
+    cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+if [ -e "$FLEET_CONFIG_DIR/old-git" ]; then
+  unset GIT_CONFIG_GLOBAL GIT_CONFIG_COUNT
+fi
+if [ "${1:-}" = clone ]; then
+  printf 'clone\n' >> "$FLEET_STATE/git-operations"
+elif [ "${3:-}" = fetch ] && [ "${6:-}" = origin ]; then
+  printf 'fetch origin\n' >> "$FLEET_STATE/git-operations"
+fi
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+    chmod +x "$case_dir/path/git"
+    case_path="$case_dir/path:$PATH"
+    g push -q "$tmp/origin.git" "$latest"
+    if [ "$release" = migration ]; then
+      before=$(snapshot)
+      update --dry-run
+      assert "$setting preview leaves kit, refs, FETCH_HEAD and state unchanged" test "$(snapshot)" = "$before"
+      preview_rc=$rc
+      preview_out=$out
+    fi
+    : > "$case_dir/state/git-operations"
+    update
+    assert "$setting $release release updates with the checkout's Git" has "$out" "updated: v0.99.0 -> $latest"
+    assert "$setting $release checkout reached the advertised commit" test "$(isolated git -C "$kit" rev-parse HEAD)" = "$destination"
+    if [ "$release" = migration ]; then
+      assert "$setting migration ran staged preflight and installed apply"         test -f "$case_dir/state/migrated" -a "${out#*'(staged)'}" != "$out"
+      if [ "$preview_rc" != 0 ]; then
+        out=$preview_out
+        assert "$setting unavailable preview reports the cause" has "$out" 'preview unavailable: '
+        assert "$setting preview distinguishes preview from the real update" has "$out" 'the real update may still work'
+      fi
+    fi
+    assert "$setting $release uses the checkout fetch without a scratch clone" test "$(cat "$case_dir/state/git-operations")" = 'fetch origin'
+    g push -q "$tmp/origin.git" ":refs/tags/$latest"
+  done
+}
+
+preview_git_paths() {
+  bridge_case git explicit-git-paths
+  before=$(snapshot)
+  rc=0
+  out=$(case_env env GIT_OBJECT_DIRECTORY="$kit/.git/objects" GIT_CONFIG="$kit/.git/config" \
+    "$case_dir/prefix/bin/fleet" update --dry-run 2>&1) || rc=$?
+  assert 'preview with explicit Git paths still uses scratch objects' test "$rc" = 0
+  assert 'explicit Git paths preview leaves the installed config and objects unchanged' test "$(snapshot)" = "$before"
+}
+
+preview_config_after_kill() {
+  bridge_case git preview-config-after-kill
+  local test_token=synthetic-preview-credential
+  isolated git -C "$kit" config --add http.extraHeader "Authorization: Basic $test_token"
+  mkdir "$case_dir/path"
+  cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+for arg do
+  case $arg in
+    --git-dir=*/repo)
+      printf '%s\n' "$$" > "$FLEET_STATE/scratch-fetch"
+      exec sleep 20
+      ;;
+  esac
+done
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+  chmod +x "$case_dir/path/git"
+  case_path="$case_dir/path:$PATH"
+  rc=0
+  out=$(case_env python3 - "$kit/bin/fleet-update" "$test_token" <<'PY_KILL'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+ready = Path(os.environ["FLEET_STATE"]) / "scratch-fetch"
+updater = subprocess.Popen([sys.argv[1], "--dry-run"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    for _ in range(200):
+        if ready.exists() and ready.read_text().strip():
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("scratch fetch did not start")
+    updater.kill()
+    updater.wait(timeout=5)
+    leftovers = list(Path(os.environ["TMPDIR"]).glob(".fleet-update.*/repo/config"))
+    assert len(leftovers) == 1, leftovers
+    for path in leftovers[0].parents[1].rglob("*"):
+        if path.is_file():
+            assert sys.argv[2].encode() not in path.read_bytes(), str(path)
+finally:
+    if updater.poll() is None:
+        updater.kill()
+        updater.wait(timeout=5)
+    if ready.exists() and ready.read_text().strip():
+        os.kill(int(ready.read_text()), signal.SIGTERM)
+PY_KILL
+  ) || rc=$?
+  assert 'killed preview leaves no resolved credential in scratch files' test "$rc" = 0
+}
+
 if [ "$#" = 0 ]; then
   set -- matrix git_settings global_gitdir global_onbranch older_git_no_hook tag_clash tag_movement shared_store \
     legacy_parent missing_ps missing_python preview_timeout timeout_ignores_signals migration_stdin \
-    retry_housekeeping offline_retry check_release signal_retry no_origin
+    retry_housekeeping offline_retry check_release signal_retry no_origin preview_config_after_kill preview_git_paths \
+    real_partial_clone real_shallow_clone real_safe_bare real_file_never real_ssh_only real_env_protocol \
+    real_include_gitdir real_filemode_false real_unusual_order
 fi
-for scenario in "$@"; do "$scenario"; done
+for scenario in "$@"; do
+  case $scenario in
+    real_*) real_git_setting "${scenario#real_}" ;;
+    *) "$scenario" ;;
+  esac
+done
