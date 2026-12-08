@@ -10,6 +10,7 @@ working copy under the same id. The doctor reads both and lists what breaks that
   twin       a desk item that copies a row under another id (its text says "mesh Q<n>", same asker)
   unrowed    a desk item with no decisions.jsonl row (a goal-only call from before the one store)
   dupid      one id used by two desk items
+  damaged    a store line that cannot be decoded as a call row
 
   fleet decisions doctor [--json]    read-only; exit 0 clean, 1 findings
   fleet decisions doctor --apply     back up both stores and the log to $FLEET_STATE/archive/doctor-<ts>/, then:
@@ -70,15 +71,18 @@ def _same_asker(a, b):
     return bool(a and b) and (a == b or a.startswith(b) or b.startswith(a))
 
 
-def scan(rows=None, goal=None, key=None):
+def scan(rows=None, goal=None, key=None, damaged=()):
     if rows is None:
-        rows = mesh.decisions()
+        return mesh._with_decisions(lambda live, skipped: scan(live, goal, key, skipped),
+                                    write=False, with_damage=True)
     if goal is None:
         goal, key = _load_goal()
     items = (goal or {}).get(key, []) if goal else []
     by_id = {r.get("id"): r for r in rows}
     alias = {a: r.get("id") for r in rows for a in (r.get("aliases") or [])}
-    find = {"ghost": [], "stale": [], "dropped": [], "twin": [], "unrowed": [], "dupid": []}
+    find = {"ghost": [], "stale": [], "dropped": [], "twin": [], "unrowed": [], "dupid": [],
+            "damaged": [detail for _, _, detail in damaged]}
+    reserved = mesh.damaged_decision_ids(damaged)
     seen, on_desk = {}, set()
     for it in items:
         iid = it.get("id")
@@ -96,6 +100,8 @@ def scan(rows=None, goal=None, key=None):
         rid = alias.get(iid, iid)
         row = by_id.get(rid)
         if row is None:
+            if iid in reserved:
+                continue  # do not replace a call whose raw row is still in the store
             m = _LABEL.search((it.get("short") or "") + " " + (it.get("question") or ""))
             tgt = by_id.get(m.group(1)) if m else None
             if tgt is not None and m.group(1) not in claimed and _same_asker(tgt.get("from"), it.get("from")):
@@ -160,8 +166,8 @@ def apply():
     actions = []
     goal, key = _load_goal()
 
-    def go(rows):
-        find = scan(rows, goal, key)
+    def go(rows, damaged):
+        find = scan(rows, goal, key, damaged)
         by_id = {r.get("id"): r for r in rows}
         items = goal.get(key, []) if goal else []
         idx = {it.get("id"): it for it in items}
@@ -189,7 +195,7 @@ def apply():
             rows.append(rec)
             by_id[rec["id"]] = rec
             actions.append("unrowed %s -> row (origin desk, %s)" % (rec["id"], rec["status"]))
-        refind = scan(rows, goal, key)
+        refind = scan(rows, goal, key, damaged)
         desk = {it.get("id"): it for it in items}  # after the twin renames
         for gh in refind["ghost"]:
             row = by_id[gh["id"]]
@@ -220,7 +226,7 @@ def apply():
                 actions.append("dropped %s taken onto the desk" % row["id"])
         return actions
 
-    mesh._with_decisions(go)
+    mesh._with_decisions(go, with_damage=True)
     out = ""
     if goal is not None:
         if actions:
@@ -240,7 +246,7 @@ def apply():
 
 def report(find):
     lines = []
-    for k in ("ghost", "stale", "dropped", "twin", "unrowed", "dupid"):
+    for k in ("ghost", "stale", "dropped", "twin", "unrowed", "dupid", "damaged"):
         for f in find[k]:
             lines.append("%-8s %s" % (k, " ".join("%s=%s" % (a, b) for a, b in f.items() if b is not None)))
     counts = " ".join("%s=%d" % (k, len(v)) for k, v in find.items())
