@@ -9,9 +9,10 @@
 # see `fleet inbox routing status`): the message then goes to the fleet that owns the account. Without it the message
 # stays here, with one question to DECIDE for the source.
 # Two fleets that read the same mailbox need the same id for the same message, or it shows on both.
-# Text messages need no account. A source with text, texts, sms or imessage in its name (texts, my-sms) always stays on
-# the fleet that reads it, with no question, even if its items have an account. Only the name counts, so give a source
-# of texts such a name. A source with kind = "mail" is mail, whatever its name.
+# Text messages need no account. A source with text, sms, imessage, rcs or message as a part of its name (texts, my-sms,
+# imessages2) always stays on the fleet that reads it, with no question, even if its items have an account. Only the
+# name counts, so give a source of texts such a name: one called phone is routed like a chat. So is message beside chat,
+# slack or teams (teams-messages). A source with kind = "mail" is mail, whatever its name.
 # Optional category: question, task, deadline, update, recruiter, newsletter or automated.
 # Exporters should label known recruiter outreach and newsletters with category. Mark machine-generated mail with
 # automated = true or the JSON auto_submitted field (boolean or the header value). A boolean for_operator can

@@ -46,11 +46,15 @@ def _routing():
 KNOWN = ("mail", "chat")
 KINDS = ("live", "mail", "chat")
 TEXT_NAMES = {"text", "texts", "sms", "imessage"}
+CHAT_NAMES = {"chat", "chats", "slack", "teams"}
 KIND_NAMES = {
     "live": {"live"},
     "mail": {"mail", "email", "gmail", "imap", "outlook"},
-    "chat": {"chat", "chats", "slack", "teams"} | TEXT_NAMES,
+    "chat": CHAT_NAMES | TEXT_NAMES,
 }
+# Wider than TEXT_NAMES, which also decides the kind: a near miss must not send texts to another fleet.
+_TEXTS = re.compile(r"(my)?(texts?|sms|imessages?|rcs)[0-9]*")
+_MESSAGES = re.compile(r"(my)?messages?[0-9]*")
 LABEL = {"mail": "subject", "chat": "chat"}
 DEFAULT_TIMEOUT = 60
 BODY_CUT = 200
@@ -185,8 +189,11 @@ def load_config(path):
 
 
 def is_texts(name, src):
-    """A source of text messages, by its name. They always stay on the fleet that reads them."""
-    return src["kind"] in (None, "chat") and bool(TEXT_NAMES & set(re.split(r"[-_]", name)))
+    """A source of text messages, by its name. They always stay on the fleet that reads them.
+    "messages" beside a chat name (teams-messages) is that chat."""
+    parts = set(re.split(r"[-_]", name))
+    return src["kind"] in (None, "chat") and (
+        any(map(_TEXTS.fullmatch, parts)) or not CHAT_NAMES & parts and any(map(_MESSAGES.fullmatch, parts)))
 
 
 def switch_status(src, switches):

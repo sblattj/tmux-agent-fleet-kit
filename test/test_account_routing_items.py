@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_live_intake as live  # noqa: E402
 from test_account_routing import BOTH, CRASH, NOBODY, OURS, RoutingBase, THEIRS  # noqa: E402
+import fleet_inbox as inbox  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_relay_file as relay_file  # noqa: E402
 
@@ -141,6 +142,26 @@ class TestItems(RoutingBase):
         # The same unlabeled item from a source that is not texts does ask.
         self.export(self.a, "chat", dict(chat, id="c-2"))
         self.assertEqual(([r["id"] for r in self.poll(self.a)], len(self.questions())), (["c-2"], 1))
+
+    def test_near_miss_names_of_texts_stay_and_other_chats_and_mail_do_not(self):
+        self.claim()
+        stay = ("imessages", "messages", "message", "sms2", "mytexts", "texts3", "rcs", "my-messages", "sms-teams")
+        go = ("teams", "teams-messages", "slack_message", "phone", "context", "outlook-messages", "messages-news")
+        self.config(self.a, extra="".join("[sources.%s]\ncmd = %s\n" % (
+            n, json.dumps(["cat", str(Path(self.a.root, n + ".jsonl"))])) for n in stay + go) + 'kind = "mail"\n')
+        for n in stay + go:
+            self.export(self.a, n, {"id": n, "from": "Person", "chat": "Widgets", "body": "Can you look?",
+                                    "account": THEIRS})
+        self.assertEqual(sorted(r["id"] for r in self.poll(self.a)), sorted(stay))
+        self.assertEqual(sorted(d["item"]["id"] for d in self.outgoing()), sorted(go))
+        self.assertEqual(self.questions(), [])
+
+    def test_the_wider_text_names_do_not_change_a_kind(self):
+        self.config(self.a, extra="".join('[sources.%s]\ncmd = ["true"]\n' % n for n in (
+            "texts", "messages", "sms2", "teams-messages", "outlook-messages")))
+        sources = inbox.load_config(str(Path(self.a.root, "inbox.toml")))[0]
+        self.assertEqual([sources[n]["kind"] for n in (
+            "texts", "messages", "sms2", "teams-messages", "outlook-messages")], ["chat", None, None, "chat", "mail"])
 
     def test_texts_with_routing_off_are_as_before(self):
         self.claim()

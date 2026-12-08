@@ -170,6 +170,19 @@ class WorkCallTest(unittest.TestCase):
         self.assertEqual((self.route(), self.desk(), self.briefs()), ([], [], []))
         self.assertIn("this call is proxied to another box", r.stdout)
 
+    def test_a_failed_pgrep_counts_as_a_serve(self):
+        self.accept({WORK: [WORK + "/platform"]})
+        fake = os.path.join(self.tmp, "bin", "pgrep")
+        os.mkdir(os.path.dirname(fake))
+        self.env["PATH"] = os.path.dirname(fake) + os.pathsep + self.env["PATH"]
+        for code, sent in ((2, 0), (3, 0), (1, 1)):  # 1: it ran and found no serve
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\nexit %d\n" % code)
+            os.chmod(fake, 0o755)
+            r = self.hear(self.OPEN, call(LINE, REF_LINE))
+            self.assertEqual((len(self.route()), len(self.desk()), len(self.briefs())), (sent,) * 3, (code, r.stdout))
+            self.assertEqual("this call is proxied to another box" in r.stdout, not sent, (code, r.stdout))
+
     def test_control_a_local_call_with_the_same_config_probes(self):
         self.accept({WORK: [WORK + "/platform"]})
         self.live_transcript({"started": 1770026400.0, "source": "local"})
