@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("replay_calls", str(ROOT / "test" / "test_replay_calls.py"))
 C = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(C)
+no_host_tick = C.no_host_tick
 
 ADAPTER = """#!%s
 import json, pathlib, sys
@@ -32,6 +33,7 @@ print('{"sent": true, "mid": "example-message"}')
 class Sends(C.Box):
     def setUp(self):
         super().setUp()
+        no_host_tick(self.box.env, str(self.box.root))  # these tests run ticks
         self.adapter = self.box.root / "adapter"
         self.adapter.write_text(ADAPTER)
         self.adapter.chmod(0o700)

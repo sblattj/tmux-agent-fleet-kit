@@ -14,6 +14,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from test.no_host_tick import no_host_tick  # noqa: E402
 
 
 def _load(name):
@@ -35,6 +36,7 @@ class ReplayTabs(unittest.TestCase):
         self.tabs.setUp()
         self.addCleanup(self.box.doCleanups)  # runs first: the supervisor uses the browser stand-in
         self.box.setUp()
+        no_host_tick(self.box.env, str(self.box.root))["FLEET_CONFIG_DIR"] = str(self.box.conf)
         self.box.env.update({k: self.tabs.env[k] for k in (
             "CDP_ARTIFACT_DIR", "CDP_BASE", "FLEET_CDP_URL", "FLEET_CDP_CLI", "TAB_TEST_FIXTURE")})
         rows = self.box.roster()

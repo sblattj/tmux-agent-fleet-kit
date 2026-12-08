@@ -13,6 +13,8 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "test"))
+from no_host_tick import no_host_tick  # noqa: E402
 
 
 def _load(name):
@@ -35,6 +37,7 @@ class Box(unittest.TestCase):
         self.box = G.GrantCLI("cli")
         self.box.setUp()
         self.addCleanup(self.box.doCleanups)
+        no_host_tick(self.box.env, str(self.box.root))
         self.state = self.box.state
         for name in ("tmux", "codex", "fleet", "notify"):
             stub = self.box.root / name
