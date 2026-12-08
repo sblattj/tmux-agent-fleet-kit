@@ -304,6 +304,96 @@ esac
         rows = {r["name"]: r["state"] for r in json.loads(self.view("--json").stdout)}
         self.assertEqual(rows, {"active": "working", "idle": "idle", "other": "unknown", "draft": "unknown"})
 
+    def test_captured_turns_and_unrecognized_busy_text(self):
+        # Scrubbed capture-pane screens from Claude 2.1.339 and Codex 0.174.0
+        # running the same harmless prompt on isolated tmux servers.
+        claude = """2 25 0
+
+ ▐▂███▂█   Claude Code v2.1.339
+▝▜██████▀  Opus 5.5
+     <scratch>
+
+  Fable 5.2 is here for your longest and toughest coding tasks. It draws down usage
+  faster than Opus 5.5. Switch with /model.
+
+❯ List 30 different names for fictional mountains, then stop.
+
+⏺ 1. Mount Veyrath
+  2. Stormcrown Peak
+  3. The Hollow Spire
+  4. Karag Dhun
+  5. Mount Elowen
+  6. Ashfang
+  7. The Widow's Tooth
+
+
+
+
+
+
+                                         Fast mode is now available · /fast to turn on
+────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← for agents
+"""
+        codex = """2 19 0
+
+  >_ OpenAI Codex (v0.174.0)
+     <scratch>
+
+  To get started, describe a task or try one of these commands:
+
+  /init - create an AGENTS.md file with instructions for Codex
+  /status - show current session configuration
+  /permissions - choose what Codex is allowed to do
+  /model - choose what model and reasoning effort to use
+  /review - review any changes and find issues
+
+
+› List 30 different names for fictional mountains, then stop.
+
+
+• Working (0s • esc to interrupt)
+
+
+› Ask Codex to do anything
+
+  GPT-6.2-Sol medium · Standard · Context 100% left · <scratch>
+  ← for agents · ? for shortcuts
+"""
+        empty = "2 0 0\n› \033[2mAsk Codex to do anything\033[0m\n"
+        screens = {
+            "claude": ("claude", claude, "working"),
+            "codex": ("codex", codex, "working"),
+            "older": ("codex", "2 12 0\n" + next(line for line in codex.splitlines() if "• Working" in line) + "\n"
+                      + "\n".join(f"line {i}" for i in range(11)) + "\n" + empty.split("\n", 1)[1], "working"),
+            "footer": ("codex", empty + "⏵⏵ bypass permissions on · esc to interrupt\n", "unknown"),
+            "quoted": ("codex", "2 2 0\n⏺ Fixed the esc to interrupt check\n\n"
+                       + empty.split("\n", 1)[1], "unknown"),
+            "goal": ("codex", "2 2 0\nPursuing goal\n\n" + empty.split("\n", 1)[1], "unknown"),
+            "idle": ("codex", empty, "idle"),
+        }
+        snapshot, roster, expected = [], {}, {}
+        for i, (name, (cli, screen, state)) in enumerate(screens.items(), 1):
+            (self.root / str(i)).write_text(screen)
+            snapshot.append(f"%{i}\t0\t1\t1\tbash {self.root}/launch/{name}.sh\n")
+            roster[name] = {"pane": f"%{i}", "cli": cli}
+            expected[name] = state
+        (self.root / "snapshot").write_text("".join(snapshot))
+        fake = self.root / "tmux"
+        fake.write_text("""#!/bin/sh
+case "$*" in
+    *list-panes*) cat "$FLEET_STATE/snapshot";;
+    *capture-pane*) for arg do :; done; cat "$FLEET_STATE/${arg#%}";;
+esac
+""")
+        fake.chmod(0o755)
+        self.env["PATH"] = f'{self.root}:{self.env["PATH"]}'
+        self.write("roster.json", roster)
+        self.assertEqual({row["name"]: row["state"] for row in json.loads(self.view("--json").stdout)},
+                         expected)
+
     def test_bad_wait_and_handoff_rows_are_isolated(self):
         self.acp_roster({"ROUTE": {}, "worker": {"goalFile": str(self.root / "work.json")}, "crash": {}})
         self.write("acp/worker.handoff.json", {"state": "tui", "pid": os.getpid()})
@@ -313,9 +403,8 @@ esac
             "lane": "worker", "goal": str(self.root / "work.json"), "goalMtime": 10**400,
         })
         rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
-        self.assertEqual(set(rows), {"ROUTE", "worker", "crash"})
-        for name in ("worker", "crash"):
-            self.assertEqual(rows[name]["reason"], "record unreadable")
+        self.assertEqual(set(rows), {"ROUTE", "worker"})
+        self.assertEqual(rows["worker"]["reason"], "record unreadable")
 
     def test_bad_side_rows_preserve_other_runs_and_never_read_a_fifo(self):
         self.acp_roster({"worker": {}})
@@ -381,40 +470,161 @@ esac
                 self.assertEqual(row["state"], "unknown")
                 self.assertFalse(row["attention"])
 
-    def test_acp_refusal_is_inconclusive_while_socket_still_exists(self):
-        self.acp_roster({"OUTBOX": {}})
+    def test_acp_refusal_distinguishes_a_crash_from_a_jammed_host(self):
+        self.acp_roster({"OUTBOX": {}, "worker": {}})
         with tempfile.TemporaryDirectory(dir="/tmp") as sockdir:
             address = Path(sockdir) / "status.sock"
-            (self.root / "acp" / "OUTBOX.sock").symlink_to(address)
+            for name in ("OUTBOX", "worker"):
+                (self.root / "acp" / (name + ".sock")).symlink_to(address)
+                self.write(f"acp/{name}.status.json", {"hostPid": os.getpid()})
             with socket.socket(socket.AF_UNIX) as server:
                 server.bind(str(address))
-            # An extant, refusing socket is also what a full listen queue can show.
-            row = json.loads(self.view("--json").stdout)[0]
-            self.assertEqual(row["state"], "unknown")
-            self.assertFalse(row["attention"])
-            address.unlink()
-            self.assertTrue(json.loads(self.view("--json").stdout)[0]["attention"])
+            rows = json.loads(self.view("--json").stdout)
+            self.assertEqual([row["state"] for row in rows], ["unknown", "unknown"])
+            self.assertFalse(rows[0]["attention"])
+
+            with subprocess.Popen(["sleep", "30"]) as gone:
+                gone.terminate()
+                gone.wait(timeout=2)
+                for name in ("OUTBOX", "worker"):
+                    self.write(f"acp/{name}.status.json", {"hostPid": gone.pid})
+            rows = json.loads(self.view("--json").stdout)
+            self.assertEqual([(row["name"], row["state"], row["attention"]) for row in rows],
+                             [("OUTBOX", "stuck", True)])
+
+    def test_dead_desks_keep_attention_with_unreadable_details(self):
+        route = self.pane("ROUTE")
+        worker = self.pane("worker")
+        self.tmux("kill-pane", "-t", route)
+        goal = self.root / "broken.json"
+        goal.write_text("{")
+        handoff = self.root / "acp/OUTBOX.handoff.json"
+        self.acp_roster({"OUTBOX": {}})
+        handoff.write_text("[")
+        roster = json.loads((self.root / "roster.json").read_text())
+        roster.update(ROUTE={"pane": route, "goalFile": str(goal)}, worker={"pane": worker})
+        self.write("roster.json", roster)
+        self.write("goal-wait/OUTBOX.json", {"lane": "OUTBOX", "goal": str(self.root / "deleted")})
+        rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
+        for name in ("ROUTE", "OUTBOX"):
+            self.assertTrue(rows[name]["attention"])
+            self.assertFalse(rows[name]["live"])
+            self.assertIn("record unreadable", rows[name]["reason"])
+        self.assertIs(rows["worker"]["live"], True)
+
+    def test_future_handoff_does_not_hide_attention(self):
+        self.acp_roster({"ROUTE": {}, "OUTBOX": {}})
+        for name in ("ROUTE", "OUTBOX"):
+            self.write(f"acp/{name}.handoff.json", {"state": "starting"})
+        path = self.root / "acp/OUTBOX.handoff.json"
+        future = time.time() + 86400
+        os.utime(path, (future, future))
+        rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
+        self.assertTrue(rows["OUTBOX"]["attention"])
+        self.assertEqual(rows["ROUTE"]["state"], "starting")
 
     def test_secret_forms_and_ordinary_text(self):
-        secrets = [
-            ("DB_PASSWORD=fixturepass", "fixturepass"), ("GITHUB_TOKEN=abc654fixture", "abc654fixture"),
-            ("client_secret=clientfixture", "clientfixture"), ('{"password": "json fixture!"}', "json fixture!"),
-            ("--password shellfixture", "shellfixture"), ("https://bob:urlfixture@host/x", "urlfixture"),
-            ("Authorization: Bearer bearerfixture", "bearerfixture"),
-            ("glpat-fixture-token-abcde", "glpat-fixture-token-abcde"),
+        cases = [
+            ("Use DB_PASSWORD=fixturepass now", "Use DB_PASSWORD=[redacted] now"),
+            ("GITHUB_TOKEN=abc654fixture", "GITHUB_TOKEN=[redacted]"),
+            ("client_secret=clientfixture", "client_secret=[redacted]"),
+            ('{"password": "fixture!"}', '{"password": "[redacted]"}'),
+            ("Run --password shellfixture1 now", "Run --password [redacted] now"),
+            ("--password shellfixture", "--password [redacted]"),
+            ("https://bob:urlfixture@host/x", "https://bob:[redacted]@host/x"),
+            ("redis://:urlfixture@host", "redis://:[redacted]@host"),
+            ("Authorization: Bearer bearerfixture", "Authorization: Bearer [redacted]"),
+            ("Authorization: Basic fixture", "Authorization: Basic [redacted]"),
+            ("Bearer xy1/fixture==", "Bearer [redacted]"),
+            ("glpat-fixture-token-abcde", "[redacted]"),
+            ("npm_" + "g" * 24, "[redacted]"),
+            ("sk_live_" + "g" * 24, "[redacted]"),
+            ("AWS_SECRET_ACCESS_KEY=fixture/++&.#%", "AWS_SECRET_ACCESS_KEY=[redacted]"),
+            ("SECRET_KEY=fixture", "SECRET_KEY=[redacted]"),
+            ("PRIVATE_KEY=fixture", "PRIVATE_KEY=[redacted]"),
+            ("PGPASSWORD=fixture", "PGPASSWORD=[redacted]"),
+            ("DB_PASS=fixture", "DB_PASS=[redacted]"),
+            ("DB_PASSWORD: canary99", "DB_PASSWORD: [redacted]"),
+            ("password: canaryword", "password: [redacted]"),
+            ('{"accessToken": "fixture"}', '{"accessToken": "[redacted]"}'),
+            ('{"secretKey": "fixture"}', '{"secretKey": "[redacted]"}'),
+            ("curl -u bob:pass https://host", "curl -u bob:[redacted] https://host"),
+            ("The password is fixture1! today", "The password is [redacted] today"),
+            ("api key fixture1& now", "api key [redacted] now"),
+            ("code 123456 expires", "code [redacted] expires"),
+            ("1234 PIN required", "[redacted] PIN required"),
+            ("OTP: 12345678", "OTP: [redacted]"),
         ]
-        ordinary = ["Fix token: refresh on 401", "Secret: rotation docs",
-                    "Reset password = link flow", "Document API key: where it lives"]
-        tasks = [task for task, _ in secrets] + ordinary
-        self.acp_roster({f"lane-{i}": {"goal": task} for i, task in enumerate(tasks)})
-        for i in range(len(tasks)):
-            self.write(f"acp/lane-{i}.handoff.json", {"state": "tui", "pid": os.getpid()})
-        for args in ([], ["--full"], ["--json"]):
-            result = self.view(*args).stdout
-            for _, secret in secrets:
-                self.assertNotIn(secret, result)
-            for task in ordinary:
-                self.assertIn(task, result)
+        ordinary = [
+            "Fix token: refresh on 401", "Secret: rotation docs", "Reset password = link flow",
+            "Document API key: where it lives", "Document the --password option",
+            "Add --token flag to the CLI", "Remove --api-key support",
+            "Fix Bearer authentication.", "Support next_token= paging", "Use --password",
+            "Use --password --verbose", "Document code 2026-12-07 parsing",
+            "The password is wrong", "reset the password yesterday?",
+            'a passphrase is "several plain words"', "Call 555-555-0142 on 2026-12-07 about $1234",
+        ]
+        cases.extend((task, task) for task in ordinary)
+        for i, (task, _) in enumerate(cases):
+            self.write(f"case-{i}.json", {"goal": task, "nextAction": task})
+        self.acp_roster({
+            f"case-{i}": {"goalFile": str(self.root / f"case-{i}.json")}
+            for i in range(len(cases))
+        })
+        for i in range(len(cases)):
+            self.write(f"acp/case-{i}.handoff.json", {"state": "tui", "pid": os.getpid()})
+        rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
+        human = [self.view(*args).stdout for args in (["--full"], ["--width", "180"])]
+        for i, (task, expected) in enumerate(cases):
+            with self.subTest(task=task):
+                self.assertEqual(rows[f"case-{i}"]["task"], expected)
+                self.assertEqual(rows[f"case-{i}"]["nextAction"], expected)
+                for rendered in human:
+                    self.assertIn(expected, rendered)
+                    if task != expected:
+                        self.assertNotIn(task, rendered)
+
+    def test_long_hyphenated_title_has_bounded_cost(self):
+        roster = {f"lane-{i}": {"goal": "Review title"} for i in range(24)}
+        self.acp_roster(roster)
+        for name in roster:
+            self.write(f"acp/{name}.handoff.json", {"state": "tui", "pid": os.getpid()})
+        start = time.monotonic()
+        self.view("--json")
+        control = time.monotonic() - start
+        roster["lane-0"]["goal"] = "Title " + "a-" * 30000
+        self.acp_roster(roster)
+        start = time.monotonic()
+        try:
+            rows = json.loads(self.view("--json").stdout)
+        except subprocess.TimeoutExpired:
+            self.fail("60 KB title exceeded the five-second command bound")
+        self.assertEqual(len(rows), 24)
+        self.assertLess(time.monotonic() - start, control + 1)
+
+    def test_ascii_terminal_uses_plain_arrow(self):
+        self.acp_roster({"worker": {"goalFile": str(self.root / "work.json")}})
+        self.write("acp/worker.handoff.json", {"state": "tui", "pid": os.getpid()})
+        self.write("work.json", {"goal": "Review", "nextAction": "publish"})
+        self.env["PYTHONIOENCODING"] = "ascii"
+        result = self.view(check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Review -> publish", result.stdout)
+
+    def test_hung_snapshot_has_a_short_deadline(self):
+        fake = self.root / "tmux"
+        fake.write_text('#!/bin/sh\ncase "$*" in *list-panes*) exec sleep 30;; esac\n')
+        fake.chmod(0o755)
+        self.env["PATH"] = f'{self.root}:{self.env["PATH"]}'
+        self.write("roster.json", {"ROUTE": {"pane": "%2"}})
+        started = time.monotonic()
+        try:
+            row = json.loads(self.view("--json").stdout)[0]
+        except subprocess.TimeoutExpired:
+            self.fail("list-panes exceeded the five-second command bound")
+        self.assertLess(time.monotonic() - started, 4.5)
+        self.assertEqual(row["state"], "unknown")
+        self.assertFalse(row["attention"])
 
     def test_prompt_fallback_is_bounded_masked_and_not_a_symlink(self):
         self.acp_roster({name: {"mode": "prompt"} for name in ("long", "split", "link")})
@@ -424,7 +634,7 @@ esac
         outside.write_text("Outside content")
         (self.root / "launch/link.txt").symlink_to(outside)
         (self.root / "launch/long.txt").write_text("Review " + "x" * 6000 + " tail\nAnother line")
-        (self.root / "launch/split.txt").write_text("x" * 8179 + " ghp_" + "X" * 40)
+        (self.root / "launch/split.txt").write_text("Review ghp_" + "X" * 40 + "x" * 8192)
         for args in (["--full"], ["--json"]):
             output = self.view(*args).stdout
             self.assertIn("Review", output)
