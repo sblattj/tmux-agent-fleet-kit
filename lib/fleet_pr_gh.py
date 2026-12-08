@@ -119,7 +119,7 @@ def flags_of(args, takes, bare):
             name, eq, rest = a.partition("=")
             if name in takes:
                 flags[name].append(value(rest if eq else None))
-            elif name in bare or name == "--help":
+            elif name in bare or a == "--help":  # gh runs the command for --help=false
                 flags[name].append(rest)
             else:
                 raise Unknown
@@ -166,7 +166,7 @@ def read_api(args):
     fields = [(f, v) for f in ("-f", "--raw-field", "-F", "--field") for v in flags[f]]
     data = flags["--input"]
     methods = flags["-X"] + flags["--method"]
-    if len(methods) > 1 or len(words) != 1:
+    if len(methods) > 1 or len(words) != 1 or any("override" in h.lower() for h in flags["-H"] + flags["--header"]):
         raise Unknown
     method = (methods or ["POST" if fields or data else "GET"])[0].upper()
     if method in ("GET", "HEAD"):

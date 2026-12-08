@@ -656,7 +656,9 @@ class Owners(Box, unittest.TestCase):
                 self.assertEqual(self.gh(*args, env=self.env, cwd=cwd), (0, 1), "a person")
                 if "2" not in args:
                     self.assertEqual(self.gh(*args, lane=self.own, cwd=cwd), (0, 1), "the owner")
-        for args in (("pr", "comment", "1", "--new-flag", *R), ("my-alias", "1"), ("extension", "exec", "x")):
+        for args in (("pr", "comment", "1", "--new-flag", *R), ("my-alias", "1"), ("extension", "exec", "x"),
+                     ("pr", "comment", "1", "--help=false", "-b", "x"), ("pr", "comment", "1", "-h=false", "-b", "x"),
+                     ("api", "-X", "GET", "-H", "X-HTTP-Method-Override: PUT", "repos/example/one/pulls/1/merge")):
             with self.subTest(unknown=args):
                 self.assertEqual(self.gh(*args, lane=AUTHORED), (3, 0))
                 self.assertEqual(self.gh(*args, lane="never-had-one"), (0, 1))
