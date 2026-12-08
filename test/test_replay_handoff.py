@@ -1,8 +1,8 @@
 """Replay a PR that moves to another lane while its grant call waits on DECIDE's quiet queue.
 
-PR lanes' own tests move a PR with a call written into the store. Here the first owner asks with the real command, the
-human answers on the screen drawn before the move, and the poller reports a new commit after it. The host, the launcher
-and the lanes are stubs. Run: python3 -m unittest test/test_replay_handoff.py
+PR lanes' own tests cover the move and the answer. Here the human answers on the screen drawn before the move, and the
+poller reports a new commit after it. The host, the launcher and the lanes are stubs.
+Run: python3 -m unittest test/test_replay_handoff.py
 """
 import importlib.util
 import json
