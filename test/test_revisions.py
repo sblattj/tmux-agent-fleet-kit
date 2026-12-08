@@ -371,6 +371,17 @@ class Wired(unittest.TestCase):
         self.run_ok([DESK, "amend", "Q1", "and tag it"])
         self.assertIn("amended: and tag it", self.goal_item()[0]["answer"])
 
+    def test_desk_amend_after_answer_elsewhere_logs_added_words(self):
+        self.run_ok([DESK, "elsewhere", "Q1", "a (typed in lane-b)"])
+        self.assertEqual(self.mesh.get_decision("Q1")["status"], "answered-elsewhere")
+        self.run_ok([DESK, "amend", "Q1", "also keep the footer"])
+        amended, = self.log_lines()
+        self.assertEqual(amended["id"], "Q1")
+        self.assertIs(amended["amend"], True)
+        self.assertEqual(amended["amended"], "also keep the footer")
+        self.assertEqual(amended["verbatim"], "a (typed in lane-b) | amended: also keep the footer")
+        self.assertEqual(self.mesh.get_decision("Q1")["status"], "answered-elsewhere")
+
     def test_desk_amend_logs_a_row_every_reader_parses(self):
         # issue #207: ROUTE reads only decisions-log.jsonl; an amend that stays in the goal file is invisible to it
         self.run_ok([DESK, "answer", "Q1", "a", "lane-a"])
