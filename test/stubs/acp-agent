@@ -42,6 +42,7 @@ with open(os.path.join(STORE, "pids.%d" % os.getpid()), "w") as f:
     f.write("%d %d\n" % (os.getpid(), child.pid))
 
 out_lock = threading.Lock()
+store_lock = threading.Lock()  # held from load to save: prompts run in their own threads, beside the request loop
 nid = [1000]
 pending = {}
 cancelled = {}
@@ -68,8 +69,12 @@ def load(sid):
 
 
 def save(sid, s):
-    with open(os.path.join(STORE, sid + ".json"), "w") as f:
+    """Replace the file whole: a test reads it, and a stop can end this process, in the middle of a write."""
+    p = os.path.join(STORE, sid + ".json")
+    tmp = "%s.%d.tmp" % (p, os.getpid())
+    with open(tmp, "w") as f:
         json.dump(s, f)
+    os.replace(tmp, p)
 
 
 def ask(method, params):
@@ -136,9 +141,8 @@ def agy_brain(sid, text):
 
 def prompt(mid, p):
     sid = p["sessionId"]
-    s = load(sid) or {"history": [], "config": {}}
-    text = "".join(b.get("text", "") for b in p.get("prompt", []) if b.get("type") == "text")
-    s["history"].append(text)
+    text = full = "".join(b.get("text", "") for b in p.get("prompt", []) if b.get("type") == "text")
+    nonce = None
     agy_brain(sid, text)
     if text.startswith("[fleet message from ") and "] " in text:  # a mesh wake: the command follows the prefix
         text = text.split("] ", 1)[1]
@@ -147,10 +151,10 @@ def prompt(mid, p):
     if words[:1] == ["reply"]:
         out = " ".join(words[1:])
     elif words[:1] == ["remember"] and len(words) > 1:
-        s["nonce"] = words[1]
+        nonce = words[1]
         out = "OK remembered"
     elif words[:1] == ["recall"]:
-        out = "NONCE %s" % s.get("nonce", "none")
+        out = "NONCE %s" % (load(sid) or {}).get("nonce", "none")
     elif words[:1] == ["sleep"] and len(words) > 1:
         cancelled[sid] = False
         end = time.time() + float(words[1])
@@ -168,7 +172,12 @@ def prompt(mid, p):
         out = agy_tool(sid, words[0], text.split(None, 1)[1])
     else:
         out = "ECHO: %s" % text
-    save(sid, s)
+    with store_lock:  # loaded here, not at the start: a turn can last seconds
+        s = load(sid) or {"history": [], "config": {}}
+        s["history"].append(full)
+        if nonce:
+            s["nonce"] = nonce
+        save(sid, s)
     say(sid, out)
     send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": stop}})
 
@@ -286,7 +295,8 @@ for line in sys.stdin:
     line = line.strip()
     if line:
         try:
-            handle(json.loads(line))
+            with store_lock:
+                handle(json.loads(line))
         except Exception as e:  # noqa: BLE001
             sys.stderr.write("stub-acp: %s\n" % e)
 # stdin closed: a well-behaved agent exits, and the child goes with it only if we end it (a test of the host's reap
