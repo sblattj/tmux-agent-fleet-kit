@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Run the kit's full test suite: every test/test_*.sh (bash) and test/test_*.py (python3 -m unittest), in parallel.
 
-    python3 test/run_all.py [-j N] [-t SECS] [-o DIR] [--serial] [--list] [--no-shard] [NAME ...]
+    python3 test/run_all.py [-j N] [-t SECS] [-o DIR] [--serial] [--list] [--no-shard] [--part I/N] [NAME ...]
 
 - -j N       files run at once (default: CPU count, at most 16).
 - -t SECS    per-file timeout (default 900). A file over it is stopped (TERM to its process group, then KILL) and
              counted as TIMEOUT. After every file, whatever is left of its group and every process whose argv or
              environment names its TMPDIR (scratch tmux servers and the CLIs in their panes) is stopped too.
 - -o DIR     where each file's output goes (DIR/<file>.log) plus results.tsv (file, status, rc, seconds). Default: a
-             new temp dir, printed at the start.
+             new temp dir, printed at the start. part.json in it says what was discovered, assigned and run.
 - NAME       run only these files (test_fleet.sh, test/test_fleet.sh or test_fleet all work).
+- --part I/N run only part I of N: a fixed split of all files by the times in test/ci_times.tsv (never the local cache),
+             the same on every machine for one commit. A file without a time there gets PART_DEFAULT_SECS and still
+             runs. CI runs one part per job and test/check_parts.py checks that every file ran exactly once.
 - --serial   same as -j 1.
 - --no-shard run each python file in one process (default: a python file whose last run took over 30 s is split
              into shards of whole test methods (about 15 s each, at most -j), each in its own process; the file passes only if every shard does).
@@ -27,9 +30,11 @@ finished (killed files show as STOPPED), and the runner exits 128+signal. A watc
 whatever happens (issue #251).
 """
 import argparse
+import json
 import math
 import re
 import os
+import platform
 import shutil
 import signal
 import subprocess
@@ -42,6 +47,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 SHARD_SECS = 15  # target seconds per shard of a split python file
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "tafk-tests", "timings.tsv")
+CI_TIMES = os.path.join(HERE, "ci_times.tsv")  # committed seconds per file, the only times --part uses
+PART_DEFAULT_SECS = 30.0  # a file with no committed time
 
 
 def discover():
@@ -63,10 +70,10 @@ def pick(names, wanted):
     return out
 
 
-def load_times():
+def load_times(path=None):
     t = {}
     try:
-        with open(CACHE) as f:
+        with open(path or CACHE) as f:
             for line in f:
                 p = line.rstrip("\n").split("\t")
                 if len(p) == 2:
@@ -74,6 +81,32 @@ def load_times():
     except (OSError, ValueError):
         pass
     return t
+
+
+def part_arg(text):
+    m = re.fullmatch(r"([0-9]+)/([0-9]+)", text)
+    if not m or not 1 <= int(m[1]) <= int(m[2]):
+        raise argparse.ArgumentTypeError(f"{text!r} is not I/N with 1 <= I <= N")
+    return int(m[1]), int(m[2])
+
+
+def split_parts(names, n, times):
+    """-> n sorted lists holding every name once: longest file first, each to the part with the least time so far.
+    Depends only on its arguments, so every machine with the same commit gets the same parts."""
+    parts, load = [[] for _ in range(n)], [0.0] * n
+    for name in sorted(names, key=lambda x: (-times.get(x, PART_DEFAULT_SECS), x)):
+        i = min(range(n), key=lambda k: (load[k], k))
+        parts[i].append(name)
+        load[i] += times.get(name, PART_DEFAULT_SECS)
+    return [sorted(p) for p in parts]
+
+
+def commit_id():
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
 
 
 def save_times(new):
@@ -289,21 +322,28 @@ def main():
     ap.add_argument("--serial", action="store_true")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--no-shard", action="store_true")
+    ap.add_argument("--part", type=part_arg, metavar="I/N")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
+    if a.part and a.names:
+        ap.error("--part splits the whole suite, so it takes no NAME")
     os.umask(0o077)  # issue #321: every log, results.tsv and file a test writes is private to this user
-    names = pick(discover(), a.names)
+    found = discover()
+    part, parts = a.part or (1, 1)
+    committed = load_times(CI_TIMES)
+    names = split_parts(found, parts, committed)[part - 1] if a.part else pick(found, a.names)
     if a.list:
         print("\n".join(names))
         return 0
     jobs = 1 if a.serial else max(1, a.j)
     outdir = a.o or tempfile.mkdtemp(prefix="tafk-tests.")
     os.makedirs(outdir, exist_ok=True)
-    times = load_times()
+    commit = commit_id()
+    times = dict(committed, **load_times())  # this machine's own last run wins; a fresh one still starts slowest first
     env = clean_env()
     queue = plan(names, times, jobs, not a.no_shard, env)
     split = len(queue) - len(names)
-    print(f"run_all: {len(names)} files" + (f" ({len(queue)} runs, slow python files split by test)" if split else "")
+    print("run_all: " + (f"part {part} of {parts}, " if a.part else "") + f"{len(names)} files" + (f" ({len(queue)} runs, slow python files split by test)" if split else "")
           + f", -j {jobs}, timeout {a.t:g}s, logs in {outdir}", flush=True)
 
     lock = threading.Lock()
@@ -326,6 +366,11 @@ def main():
         with open(os.path.join(outdir, "results.tsv"), "w") as f:
             for n in sorted(files):
                 f.write(f"{n}\t{files[n]['status']}\t{files[n]['rc']}\t{files[n]['secs']:.1f}\n")
+        with open(os.path.join(outdir, "part.json"), "w") as f:
+            json.dump({"system": platform.system(), "part": part, "parts": parts, "commit": commit,
+                       "discovered": found, "assigned": names,
+                       "results": [{"file": n, "status": files[n]["status"], "secs": round(files[n]["secs"], 1)}
+                                   for n in sorted(files)]}, f, indent=1)
         print("")
         for label, s, rc, secs, log in sorted(rows):
             if s != "PASS":
