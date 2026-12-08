@@ -4343,7 +4343,9 @@ def t_decision_refresh(args):
             raise ValueError("%s changed while it was being re-checked; retry the refresh" % r["id"])
         if pin and len(decision_askers(r)) > 1:
             prior = r.get("subject") or {}
-            if (pin.get("ref"), pin.get("host")) != (prior.get("ref"), prior.get("host")) or st.subject_moved(prior, pin):
+            # Older pins may lack a host. A refresh can fill it in without changing the ref.
+            host_changed = prior.get("host") and pin.get("host") != prior["host"]
+            if pin.get("ref") != prior.get("ref") or host_changed or st.subject_moved(prior, pin):
                 raise Refused("%s has other askers on the prior subject; revise the call or open a new one" % r["id"])
         st.record_refresh(r, at, by, checked_claims=by in decision_askers(r))
         if pin:

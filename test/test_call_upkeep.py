@@ -119,6 +119,36 @@ class CallUpkeep(TtlBase):
         self.assertEqual(self.pin_ask("lane-a"), cid)
         self.assertEqual(sum(row["text"].startswith(prefix) for row in self.inbox("DECISIONS")), 1)
 
+    def test_refresh_distinguishes_missing_host_from_a_known_host_change(self):
+        with open(os.path.join(self.state, "watch.json"), "w") as f:
+            json.dump({"prSweep": {"hosts": [{"kind": "bitbucket", "repos": ["acme/widget"]}]}}, f)
+
+        for asker_count in (1, 2):
+            for old_host in (None, "github"):
+                with self.subTest(askers=asker_count, old_host=old_host):
+                    question = f"Which icon fits call {asker_count} for {old_host or 'legacy pin'}?"
+                    old_pin = {"host": old_host} if old_host else {}
+                    cid = self.pin_ask("lane-a", question, **old_pin)
+                    if asker_count == 2:
+                        self.assertEqual(self.pin_ask("lane-b", question, **old_pin), cid)
+                    before = self.rows()[cid]
+                    result = self.rpc("decision_refresh", "lane-a", id=cid,
+                                      subject={"ref": "acme/widget#12", "host": "bitbucket",
+                                               "headSha": HEAD1, "state": "open"})
+                    after = self.rows()[cid]
+                    if asker_count == 2 and old_host:
+                        self.assertTrue(result["isError"], result)
+                        self.assertIn("has other askers on the prior subject", self.text(result))
+                        self.assertEqual(after, before)
+                    else:
+                        self.assertFalse(result["isError"], result)
+                        self.assertEqual(after["subject"]["host"], "bitbucket")
+                        self.assertEqual(after["refreshedBy"], "lane-a")
+                        self.assertEqual(mesh.decision_askers(after), mesh.decision_askers(before))
+                        if asker_count == 2:
+                            self.assertTrue(any(m["text"].startswith(f"[refreshed {cid} by lane-a]")
+                                                for m in self.inbox("lane-b")))
+
     def test_join_during_mark_is_included_in_answer(self):
         old = self.pin_ask("lane-a")
         mark = mesh.mark_decision
