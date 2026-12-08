@@ -119,7 +119,7 @@ class Close(Case):
         (self.state / "browse/fg.lock/owner").write_text(f"w1 pid {os.getpid()} on here\n2026-12-01T00:00:00Z\n")  # reused
         roster = self.state / "roster.json"
         good = roster.read_text()
-        for damage, says in (("gone", "WATCH's row in .* is damaged"), ({"session_id": "x"}, "can't tell whether WATCH")):
+        for damage, says in (("gone", "WATCH's row in .* is damaged"), ({"session_id": "x"}, "WATCH runs, but not in the pane")):
             roster.write_text(json.dumps({**json.loads(good), "WATCH": damage}))
             self.refused(says)
             self.assertEqual((self.get("desks-off.json"), len(self.panes()) > 5), ({}, True))
