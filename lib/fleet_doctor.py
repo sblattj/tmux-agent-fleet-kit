@@ -738,7 +738,8 @@ def read_calls():
         with open(p, "rb") as f:
             if not shared_lock(f):  # writers rewrite it in place under LOCK_EX (issue #307)
                 return [], BUSY, None
-            data = f.read()
+            from fleet_decision_store import recover
+            data = recover(f, p, repair=False, report=None)
     except PermissionError:
         fix, why = no_access(p)
         return [], why, fix

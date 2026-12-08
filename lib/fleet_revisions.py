@@ -335,8 +335,9 @@ def _state_dir():
 
 
 def _jsonl(path):
-    """jsonl rows read under a shared flock (issue #307: decisions.jsonl is rewritten in place under LOCK_EX, so an
-    unlocked read can see it empty or short)."""
+    """Read a complete decisions snapshot under the shared inode lock."""
+    from fleet_decision_store import recover
+
     out = []
     try:
         with open(path, "rb") as f:
@@ -344,13 +345,14 @@ def _jsonl(path):
                 fcntl.flock(f.fileno(), fcntl.LOCK_SH)
             except OSError:
                 pass
-            for line in f:
-                try:
-                    out.append(json.loads(line.decode("utf-8")))
-                except (ValueError, RecursionError):
-                    continue
+            snapshot = recover(f, os.fspath(path), repair=False, report=None)
     except OSError:
-        pass
+        return out
+    for line in snapshot.split(b"\n"):
+        try:
+            out.append(json.loads(line.decode("utf-8")))
+        except (ValueError, RecursionError):
+            continue
     return out
 
 

@@ -112,9 +112,12 @@ def read_goal(path, warnings):
 
 
 def decision_lines():
-    """Use the store's shared flock and isolate decoding failures to a single line."""
+    """Read the recovered snapshot, preserving each line for display diagnostics."""
+    from fleet_decision_store import recover
+
+    path = mesh._decisions_path()
     try:
-        source = open(mesh._decisions_path(), "rb")
+        source = open(path, "rb")
     except FileNotFoundError:
         return []
     with source:
@@ -122,7 +125,7 @@ def decision_lines():
             fcntl.flock(source, fcntl.LOCK_SH)
         except OSError:
             pass  # Match the store reader's fallback on filesystems without flock.
-        return source.readlines()
+        return recover(source, path, repair=False, report=None).split(b"\n")
 
 
 def display_rows(warnings, rows=None):

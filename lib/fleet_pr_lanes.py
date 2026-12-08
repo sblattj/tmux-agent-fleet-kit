@@ -28,6 +28,7 @@ import collections
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -466,13 +467,13 @@ def target_for(s, role, key, rows):
 
 # ---------------------------------------------------------------- calls
 
-def decision_rows():
+def decision_rows(rows=None):
     """The calls, each line on its own: one that can't be read is skipped, and a field of the wrong type is empty."""
-    try:
-        import fleet_mesh
-        rows = fleet_mesh.decisions(path=os.path.join(state_dir(), "decisions.jsonl"), repair=False)
-    except OSError as exc:
-        raise Held("the decisions store can't be read: %s" % exc) from exc
+    if rows is None:
+        try:
+            rows = _mesh().decisions(path=os.path.join(state_dir(), "decisions.jsonl"), repair=False)
+        except OSError as exc:
+            raise Held("the decisions store can't be read: %s" % exc) from exc
     out = []
     for r in rows:
         if isinstance(r, dict) and is_text(r.get("id")):
@@ -878,10 +879,12 @@ def receipts_after_decisions(key):
     mesh = _mesh()
     path = mesh._decisions_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a+") as f:
+    with open(path, "a+b") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
+        snapshot = mesh.decision_store.recover(f, path, repair=False, report=None)
+        rows, _ = mesh._read_decision_rows(io.BytesIO(snapshot), path=path)
         with receipts_quiet(key) as appeared:
-            yield decision_rows(), appeared
+            yield decision_rows(rows), appeared
 
 
 def mark_session(doc, lane, launched):

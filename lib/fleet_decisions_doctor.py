@@ -25,6 +25,7 @@ working copy under the same id. The doctor reads both and lists what breaks that
 Python 3.9+ stdlib only.
 """
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -148,9 +149,22 @@ def backup():
         except FileExistsError:
             n += 1
             dst = "%s-%d" % (base, n)
-    for p in (mesh._decisions_path(), goal_path(), mesh.decisions_log_path()):
-        if os.path.exists(p):
-            shutil.copy2(p, os.path.join(dst, os.path.basename(p)))
+    path = mesh._decisions_path()
+    try:
+        source = open(path, "rb")
+    except FileNotFoundError:
+        pass
+    else:
+        with source:
+            fcntl.flock(source, fcntl.LOCK_SH)
+            snapshot = mesh.decision_store.recover(source, path, repair=False, report=None)
+            target = os.path.join(dst, os.path.basename(path))
+            with open(target, "wb") as saved:
+                saved.write(snapshot)
+            shutil.copystat(path, target)
+    for path in (goal_path(), mesh.decisions_log_path()):
+        if os.path.exists(path):
+            shutil.copy2(path, os.path.join(dst, os.path.basename(path)))
     return dst
 
 

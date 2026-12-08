@@ -141,11 +141,13 @@ def unread(ctx, name):
 def _waiting_on(ctx):
     """Names that have an open call on DECIDE's list (the `from` of each open row of decisions.jsonl)."""
     out = set()
-    for ln in _lines(ctx.path("decisions.jsonl")):
-        try:
-            row = json.loads(ln)
-        except ValueError:
-            continue
+    from fleet_mesh import decisions
+
+    try:
+        rows = decisions(path=ctx.path("decisions.jsonl"), repair=False)
+    except (OSError, ValueError):
+        return out
+    for row in rows:
         if isinstance(row, dict) and row.get("status") == "open" and isinstance(row.get("from"), str):
             out.add(row["from"])
     return out

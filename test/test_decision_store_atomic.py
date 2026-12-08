@@ -155,6 +155,63 @@ print(json.dumps(mesh.decisions()))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.store.read_bytes(), torn)
 
+    def test_store_readers_see_recovered_snapshot(self):
+        self.store.write_bytes(
+            b'{"id":"Q1","from":"lane-a","status":"open"}\n'
+            b'{"id":"Q2","from":"lane-b","status":"open"}\n'
+        )
+        run = self.write("commit-kill")
+        self.assertEqual(run.returncode, -signal.SIGKILL, run.stderr)
+        torn = self.store.read_bytes()
+        pending = self.store.with_suffix(".jsonl.pending")
+        journal = pending.read_bytes()
+        probe = """
+import json, os, sys
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+from fleet_doctor import read_calls
+from fleet_revisions import all_rows
+from fleet_ui_lanes import _waiting_on
+from fleet_calls_table import display_rows
+from fleet_decisions_doctor import backup
+import fleet_pr_lanes
+from contextlib import nullcontext
+from pathlib import Path
+
+state = os.environ["FLEET_STATE"]
+ctx = SimpleNamespace(path=lambda name: os.path.join(state, name))
+reader = sys.argv[2]
+if reader == "doctor":
+    rows, why, fix = read_calls()
+    assert why is None, why
+    assert [row["id"] for row in rows] == ["Q1", "Q2"], rows
+elif reader == "revisions":
+    assert [row["id"] for row in all_rows(state=state)] == ["Q1", "Q2"]
+elif reader == "lanes":
+    assert _waiting_on(ctx) == {"lane-a", "lane-b"}
+elif reader == "calls":
+    warnings = set()
+    assert [row["id"] for row in display_rows(warnings)] == ["Q1", "Q2"], warnings
+    assert not warnings, warnings
+elif reader == "backup":
+    saved = Path(backup(), "decisions.jsonl")
+    assert [json.loads(line)["id"] for line in saved.read_bytes().splitlines()] == ["Q1", "Q2"]
+else:
+    fleet_pr_lanes.receipts_quiet = lambda key: nullcontext(False)
+    with fleet_pr_lanes.receipts_after_decisions("example/project#1") as (rows, appeared):
+        assert [row["id"] for row in rows] == ["Q1", "Q2"]
+        assert not appeared
+"""
+        for reader in ("doctor", "revisions", "lanes", "calls", "backup", "handoff"):
+            with self.subTest(reader=reader):
+                result = subprocess.run(
+                    [sys.executable, "-c", probe, str(LIB), reader],
+                    env=self.env, capture_output=True, text=True, timeout=3,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.store.read_bytes(), torn)
+                self.assertEqual(pending.read_bytes(), journal)
+
     def test_kill_during_rollback_after_truncate_recovers(self):
         run = self.write("rollback-kill")
         self.assertEqual(run.returncode, -signal.SIGKILL, run.stderr)
