@@ -29,11 +29,17 @@ echo "$n $*" >> "@TMP@/starts"
 printf '{"pid":%s,"sessionId":"%s"}' $$ "$s" > "@TMP@/claude/sessions/$$.json"
 sleep 601 &
 printf '> '
-while :; do
+# It ends without its directory, its test or its terminal, where read fails at once: after a killed run nobody else ends it.
+fast=0
+while [ -d "@TMP@" ] && kill -0 @TEST@ 2>/dev/null && [ $fast -lt 20 ]; do
   f="@TMP@/cmd/$n"
   if [ -f "$f" ]; then mv "$f" "$f.run"; bash "$f.run"; fi
-  if read -t 1 -r _; then printf '> '; fi  # a typed message is taken, like the real CLI does
+  now=$SECONDS
+  if read -t 1 -r _; then printf '> '; fast=0  # a typed message is taken, like the real CLI does
+  elif [ "$now" = "$last" ]; then fast=$((fast + 1)); else fast=0; fi
+  last=$now
 done
+kill $!
 '''
 
 # HOOK is Python run before the migration: it can stop the process or change the fleet at a chosen command.
@@ -114,7 +120,7 @@ class Case(unittest.TestCase):
         for name in ("state", "config", "work", "bin", "cmd", "claude/projects/slug", "claude/sessions"):
             (self.tmp / name).mkdir(parents=True)
         stub = self.tmp / "bin/claude"
-        stub.write_text(self.claude.replace("@TMP@", str(self.tmp)))
+        stub.write_text(self.claude.replace("@TMP@", str(self.tmp)).replace("@TEST@", str(os.getpid())))
         stub.chmod(0o755)
         self.sock = "mdesks-" + uuid.uuid4().hex[:8]
         self.env = no_host_tick({"PATH": os.environ["PATH"], "TMPDIR": str(self.tmp), "LC_ALL": "en_US.UTF-8"}, str(self.tmp))
@@ -430,7 +436,7 @@ at({place!r}, turn, after={"_idle" in place})"""
 class KilledInThePark(Case):
     """The update is killed and the park it started goes on. The next command comes at once and must wait for that park."""
     desks = "route,decide,watch"
-    claude = CLAUDE.replace("n=; prev=\n", "trap '' INT\nn=; prev=\n")  # so the park takes its whole FLEET_PARK_WAIT
+    claude = CLAUDE.replace("n=; s=; prev=\n", "trap '' INT\nn=; s=; prev=\n")  # so the park takes its whole FLEET_PARK_WAIT
 
     def killed(self):
         self.before = self.sessions()
