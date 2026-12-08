@@ -2286,6 +2286,12 @@ proof_agy() { # name pane mode resume-sid log
 }
 
 # ---------------------------------------------------------------- other commands
+migration_line() { # only for a person at a terminal: scripts and agents read `fleet ls` too
+  [ -t 1 ] && [ -t 2 ] || return 0
+  FLEET_STATE=$STATE python3 -B "$ROOT/lib/fleet_update_migration.py" --from legacy --to "$(cat "$ROOT/VERSION")" --install-root "$ROOT" \
+    --check 3>&2 2>/dev/null >&3 || true
+}
+
 cmd_ls() {
   [ -s "$ROSTER" ] || { echo "(no lanes)"; cost_ls_line; return 0; }
   local names n pane alive meshes mesh sides itags itag lanes
@@ -2499,7 +2505,7 @@ case $sub in
       || die "move-stop is internal to CLI move recovery"
     ROSTER=$FLEET_MOVE_STAGE
     stop_lane_pane "$1" "$2" ;;
-  ls) cmd_ls ;;
+  ls) migration_line; cmd_ls ;;
   lane-view) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_lane_view.py" "$@" ;;
   attach) cmd_attach ;;
   layout) cmd_layout ;;
@@ -2549,7 +2555,9 @@ case $sub in
   inbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_inbox.py" "$@" ;;  # INBOX sources (issue #346): poll|path, read-only toward mail and chat
   who-opened) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" who-opened "$@" ;;  # issue #213: PR -> lane session, read-only
   pr-grant) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_grant.py" "$@" ;;
+  saved-work) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_migration_save.py" "$@" ;;
   pr-lanes) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_lanes.py" "$@" ;;  # issue #496: it checks the caller itself
+  schedule) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_schedule.py" "$@" ;;
   pr-ledger) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" "$@" ;;  # issue #213: hook|record|backfill|tick|ls|path
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
   relay) exec python3 "$ROOT/lib/fleet_relay_agent.py" "$@" ;;  # fleet-to-fleet relay agent: NAME@FLEET over an outbound-only relay (issue #93)

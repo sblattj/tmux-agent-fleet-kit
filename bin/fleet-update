@@ -33,11 +33,12 @@ set -euo pipefail
 
 # The whole body is a function called on the last line: bash has parsed it before a tree swap moves this file.
 update_main() {
-  local check=0 dry=0 target=
+  local check=0 dry=0 refresh=0 target=
   while [ "$#" -gt 0 ]; do
     case $1 in
       --check) check=1 ;;
       --dry-run) dry=1 ;;
+      --refresh) refresh=1 ;;  # for the migration: only the links, rules and plugin entry of this tree
       --to)
         if [ -n "$target" ]; then
           echo "fleet update: --to may only be specified once" >&2; return 2
@@ -63,6 +64,12 @@ update_main() {
   REPO=${FLEET_UPDATE_REPO:-sblattj/tmux-agent-fleet-kit}
   PREFIX_BIN=${FLEET_PREFIX:-$HOME/.local}/bin
   export GIT_TERMINAL_PROMPT=0
+  if [ "$refresh" = 1 ]; then
+    relink 0
+    FLEET_UPDATE_MIGRATION_HANDLED=1 bash "$ROOT/install/rules.sh" refresh || return 1
+    refresh_plugin 0
+    return 0
+  fi
   local top
   top=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || true)
   if [ -n "$top" ] && [ "$(cd "$top" && pwd -P)" = "$ROOT" ]; then
@@ -194,7 +201,7 @@ relink() {
       echo "left alone: $link (not a symlink)"
     elif [ "$n" = tafk ] && [ -L "$PREFIX_BIN/fleet" ] && [ "$(link_target "$PREFIX_BIN/fleet")" = "$ROOT/bin/fleet" ]; then
       if [ "$dry" = 1 ]; then echo "would link: $link -> $ROOT/bin/tafk"
-      else ln -s "$ROOT/bin/tafk" "$link"; echo "linked: $link -> $ROOT/bin/tafk"; fi
+      else ln -sfn "$ROOT/bin/tafk" "$link"; echo "linked: $link -> $ROOT/bin/tafk"; fi
     fi
   done
   [ "$found" = 1 ] || echo "note: no symlink in $PREFIX_BIN points into $ROOT/bin; nothing relinked (run an installer to add them)"
@@ -221,11 +228,6 @@ print(s.get("path","") if s.get("source")=="directory" else (json.dumps(s) if s 
 
 # The destination release owns the migration. A same-version call lets it resume
 # an interrupted migration after the tree has already been moved into place.
-drain_migration_output() {
-  trap '' HUP INT TERM
-  # Keep reading if the original terminal closes while the writer is active.
-  cat 2>/dev/null || cat >/dev/null
-}
 
 run_migration() {
   local tree=$1 from=${2%%-rc.*} to=${3%%-rc.*}
@@ -244,11 +246,7 @@ run_migration() {
       ;;
     *)
       local apply=(python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT")
-      if [ -t 1 ] || [ -t 2 ]; then
-        "${apply[@]}" </dev/null 2> >(drain_migration_output >&2) > >(drain_migration_output) &
-      else
-        "${apply[@]}" </dev/null &
-      fi
+      "${apply[@]}" </dev/null &  # it goes on by itself when this terminal or a pipe closes
       MIGRATION_PID=$!
       # The destination may close the pane that started its detached writer.
       trap 'exit 129' HUP
@@ -335,10 +333,26 @@ check_tag() {
   [ "$actual" = "$expected" ] || refuse "tag $tag moved during the update; rerun fleet update"
 }
 
+refuse_diverged() {
+  local head=$1 sha=$2 tag=$3 label=$4 base count kit
+  shift 4
+  base=$(git "$@" merge-base "$head" "$sha^{commit}" 2>/dev/null) \
+    || refuse "$label has diverged from $tag, and the two share no history; fast-forward only, so move it yourself"
+  count=$(git "$@" rev-list --count "$sha^{commit}..$head" 2>/dev/null) || count=some
+  kit=$(printf '%q' "$ROOT")
+  refuse "$label has diverged from $tag: $ROOT has local commits that are not in it ($count).
+To keep them, run these one by one and stop if one fails:
+  git -C $kit branch my-fleet-changes
+  git -C $kit reset --keep $base
+  fleet update
+  git -C $kit cherry-pick $base..my-fleet-changes
+If the last one reports a conflict, your commits are still on my-fleet-changes"
+}
+
 check_ancestor() {
   local repo=$1 head=$2 sha=$3 tag=$4 label=$5
   git -C "$repo" merge-base --is-ancestor "$head" "$sha^{commit}" \
-    || refuse "$label has diverged from $tag (HEAD is not an ancestor of the tag); fast-forward only, so rebase or reset it yourself"
+    || refuse_diverged "$head" "$sha" "$tag" "$label" -C "$repo"
 }
 
 # Do not let caller-supplied Git paths redirect scratch writes into the install.
@@ -423,12 +437,12 @@ check_preview_ancestor() {
   shallow=$(git_value git --git-dir="$repo" rev-parse --is-shallow-repository) \
     || staging_error "can't inspect scratch history for $tag"
   if [ "$status" = 1 ] && [ "$shallow" = false ]; then
-    refuse "$label has diverged from $tag (HEAD is not an ancestor of the tag); fast-forward only, so rebase or reset it yourself"
+    refuse_diverged "$head" "$sha" "$tag" "$label" --git-dir="$repo"
   fi
   if [ "$shallow" = false ]; then
     commits=$(git_value git --git-dir="$repo" rev-list "$sha^{commit}") || staging_error "can't read release ancestry"
     if ! grep -Fxq "$head" <<< "$commits"; then
-      refuse "$label has diverged from $tag (HEAD is not an ancestor of the tag); fast-forward only, so rebase or reset it yourself"
+      refuse_diverged "$head" "$sha" "$tag" "$label" --git-dir="$repo"
     fi
     return 0
   fi

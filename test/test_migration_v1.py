@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Isolated release-update and crash recovery fixtures for the 1.0 migration."""
 
-import base64
 from contextlib import suppress
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -21,12 +21,25 @@ from own_tmux import kill_own_tmux
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "lib/fleet_update_migration.py"
+V0_74_0 = "ae4dd94edf4931ee4379717cc2329f2fbfc04c9d"
+TREE = ("bin", "bootstrap.sh", "install", "lib", "roles", "rules")
 BRIDGE = ("bin/fleet-update", "bootstrap.sh", "install/common.sh", "install/rules.sh")
 
 
 def write_json(path, doc):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+
+
+def copy_tree(target):
+    for name in TREE:
+        if (ROOT / name).is_file():
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / name, target / name)
+            continue
+        shutil.rmtree(target / name, ignore_errors=True)
+        shutil.copytree(ROOT / name, target / name, symlinks=True,
+                        ignore=shutil.ignore_patterns("__pycache__"))
 
 
 def snapshot(root):
@@ -83,11 +96,20 @@ class Migration(unittest.TestCase):
 
     def hook_tree(self, version="1.0.0", patch=""):
         root = self.tmp / version
-        (root / "lib").mkdir(parents=True)
+        copy_tree(root)
         (root / "VERSION").write_text(version + "\n")
         source = HOOK.read_text().replace('if __name__ == "__main__":', patch + '\nif __name__ == "__main__":')
         (root / "lib/fleet_update_migration.py").write_text(source)
         return root
+
+    def save_work(self):
+        """What the old desks' agents write before the update. Nothing is open in these fixtures."""
+        self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = self.work / "saved-work.json"
+        write_json(path, {"schema": 1, "savedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "desks": {desk: {"items": []} for desk in ("WATCH", "LEARN", "LISTEN", "BROWSE")},
+                          "settings": []})
+        path.chmod(0o600)
 
     def stop_tmux(self):
         # The socket is in the fixture's directory, which need not be the caller's.
@@ -121,21 +143,22 @@ class Migration(unittest.TestCase):
         (self.state / "goals").mkdir()
         write_json(self.state / "goals/worker-owned.json", {"goal": "keep running"})
 
-    def release(self, tag, *, off_tag=False, detached=False, hook=HOOK):
+    def release(self, tag, *, off_tag=False, detached=False, hook=HOOK, bridge=BRIDGE):
         source = self.tmp / "origin"
         self.command("git", "clone", "-q", "--shared", "--no-tags", "--no-checkout", ROOT, source)
         real = self.git(ROOT, "rev-parse", f"{tag}^{{commit}}")
         self.git(source, "checkout", "-q", "-B", "fixture", real)
-        self.git(source, "tag", tag)
-        for rel in BRIDGE:
-            shutil.copyfile(ROOT / rel, source / rel)
-        self.git(source, "add", *BRIDGE)
-        self.git(source, "commit", "-qm", "fixture bridge")
+        self.git(source, "tag", tag if tag.startswith("v") else "v" + (source / "VERSION").read_text().strip())
+        if bridge:
+            for rel in bridge:
+                shutil.copyfile(ROOT / rel, source / rel)
+            self.git(source, "add", *bridge)
+            self.git(source, "commit", "-qm", "fixture bridge")
         if off_tag:
             (source / "fixture-note").write_text("local customization\n")
             self.git(source, "add", "fixture-note")
             self.git(source, "commit", "-qm", "fixture customization")
-        else:
+        elif bridge:
             self.git(source, "tag", tag, "-f")
         if detached:
             top = self.tmp / "superproject"
@@ -150,8 +173,9 @@ class Migration(unittest.TestCase):
             install = self.tmp / "kit"
             self.command("git", "clone", "-q", "-b", "fixture", f"file://{source}", install)
         (source / "VERSION").write_text("1.0.0\n")
+        copy_tree(source)
         shutil.copyfile(hook, source / "lib/fleet_update_migration.py")
-        self.git(source, "add", "VERSION", "lib/fleet_update_migration.py")
+        self.git(source, "add", "VERSION", *TREE)
         self.git(source, "commit", "-qm", "fixture 1.0 destination")
         self.git(source, "tag", "v1.0.0")
         return install, self.git(source, "rev-parse", "HEAD")
@@ -203,13 +227,14 @@ class Migration(unittest.TestCase):
         install, target = self.release("v0.70.1", off_tag=True)
         self.state_fixture()
         self.start_tmux([("ROUTE", "claude"), ("WATCH", "claude"), ("worker-owned", "claude")])
+        self.save_work()
         before = self.git(install, "rev-parse", "HEAD")
         self.assertRegex(self.git(install, "describe", "--tags"), r"^v0\.70\.1-2-g")
         old_git = self.git_snapshot(install)
         old_state = snapshot(self.state)
         plan = self.update(install, "--dry-run").stdout
         self.assertIn(self.git(install, "rev-parse", "--short", "HEAD"), plan)
-        self.assertIn("prepare on-demand browser jobs", plan)
+        self.assertIn("turn browser jobs on", plan)
         self.assertEqual(self.git_snapshot(install), old_git)
         self.assertEqual(snapshot(self.state), old_state)
         self.update(install)
@@ -243,13 +268,14 @@ class Migration(unittest.TestCase):
             self.assertEqual(self.git(install, "status", "--porcelain"), "")
             self.assertEqual(snapshot(self.state), state)
 
-    def test_agy_detached_submodule_keeps_parked_worker_and_relay(self):
+    def test_detached_submodule_keeps_parked_worker_and_relay(self):
         install, target = self.release("v0.73.0", detached=True)
-        desks = self.start_tmux([(d, "agy") for d in ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "LISTEN", "BROWSE")])
+        desks = self.start_tmux([(d, "claude") for d in ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "LISTEN", "BROWSE")])
         desks["worker-parked"] = {"parked": True, "cli": "claude", "session_id": "saved-worker"}
         write_json(self.state / "roster.json", desks)
         self.state_fixture()
         write_json(self.state / "relay/outbound.json", {"cursor": "kept"})
+        self.save_work()
         old_state = snapshot(self.state)
         old_head = self.git(install, "rev-parse", "HEAD")
         relay = subprocess.Popen(["sleep", "600"], env=self.env)
@@ -260,11 +286,13 @@ class Migration(unittest.TestCase):
         self.assertEqual(self.git(install, "rev-parse", "HEAD"), target)
         self.assertEqual(self.command("git", "-C", install, "symbolic-ref", "-q", "HEAD", code=1).stdout, "")
         self.assertIn(old_head, self.git(install.parent, "ls-tree", "HEAD", "kit"))
+        new_state = snapshot(self.state)
         for path, image in old_state.items():
-            self.assertEqual(snapshot(self.state)[path], image, path)
+            if path.name not in ("watch.json", "pr-loops.json"):
+                self.assertEqual(new_state[path], image, path)
         self.assertIsNone(relay.poll())
 
-    def test_opencode_defaults_and_command_feed_refuse_before_writes(self):
+    def test_untested_desk_cli_refuses_before_writes(self):
         install, _ = self.release("v0.73.1")
         self.start_tmux([(d, "opencode") for d in ("AUTH", "BROWSE", "DECIDE", "LEARN", "ROUTE", "WATCH")])
         self.state_fixture()
@@ -285,7 +313,8 @@ class Migration(unittest.TestCase):
         baseline = snapshot(self.state)
         for args in [("--dry-run",), ()]:
             refusal = self.update(install, *args, code=1)
-            self.assertIn("WATCH command source 'fixture-feed'", refusal.stdout + refusal.stderr)
+            self.assertIn("desk ROUTE runs on opencode", refusal.stdout + refusal.stderr)
+            self.assertNotIn("files are installed", refusal.stdout + refusal.stderr)  # the old kit still is
             self.assertIn("nothing changed", refusal.stdout + refusal.stderr)
             self.assertEqual(self.git(install, "rev-parse", "HEAD"), before)
             self.assertEqual(snapshot(self.state), baseline)
@@ -294,40 +323,42 @@ class Migration(unittest.TestCase):
             self.assertEqual(snapshot(oc), old_oc)
             self.assertIsNone(relay.poll())
 
-    def test_mixed_live_workers_and_rollback_conflict(self):
+    def test_mixed_live_workers_and_rollback(self):
         install, _ = self.release("v0.73.1")
         self.state_fixture()
-        self.start_tmux([("ROUTE", "claude"), ("DECIDE", "kiro"), ("WATCH", "kiro"),
-                         ("worker-owned", "claude"), *[(f"worker-kiro-{i}", "kiro") for i in range(24)]])
+        rows = self.start_tmux([("ROUTE", "claude"), ("DECIDE", "claude"),
+                                ("worker-owned", "claude"), *[(f"worker-kiro-{i}", "kiro") for i in range(24)]])
+        rows["WATCH"] = {"role": "watch", "cli": "codex", "parked": True}
+        rows["LEARN"] = {"role": "learn", "cli": "codex", "pane": "%999"}
+        write_json(self.state / "roster.json", rows)
         self.config.mkdir()
-        (self.config / "roles.toml").write_text('[cli]\ndesks = "kiro"\n')
+        (self.config / "roles.toml").write_text('[cli]\nworker = "kiro"\n')
+        old = snapshot(self.state)
         self.command(*self.tmux, "set-option", "-t", "fixture", "@fleet-desk-layout", "1")
-        odm = self.update(install, "--dry-run", code=1)
-        self.assertIn("fleet desks layout disable", odm.stdout + odm.stderr)
+        refusal = self.update(install, "--dry-run", code=1)
+        self.assertIn("fleet desks layout disable", refusal.stdout + refusal.stderr)
         self.assertFalse(self.work.exists())
         self.command(*self.tmux, "set-option", "-t", "fixture", "@fleet-desk-layout", "0")
+
         def panes():
             return self.command(*self.tmux, "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}").stdout
         before = panes()
         self.update(install)
         self.assertEqual(panes(), before)
-        self.assertEqual((self.config / "roles.toml").read_text(), '[cli]\ndesks = "kiro"\n')
-        manifest = json.loads((self.work / "backup.json").read_text())
-        old_loops = next(s for s in manifest["steps"] if s["key"] == "pr-loops")
-        self.assertEqual(base64.b64decode(old_loops["before"]["data"]), (self.state / "pr-loops.json").read_bytes())
-        schedule = self.state / "pr-poller/schedule.json"
-        original = schedule.read_bytes()
-        schedule.write_text('{"intervalSec": 90}\n')
-        self.assertIn(str(schedule), self.run_hook(install, "--rollback", code=1).stderr)
-        self.assertTrue((self.config / "browser-jobs.json").exists())
-        schedule.write_bytes(original)
-        write_json(self.state / "pr-loops.json", {"loops": {"new/project#2": {"lane": "worker-new"}}})
-        live = (self.state / "pr-loops.json").read_bytes()
+        self.assertEqual((self.config / "roles.toml").read_text(), '[cli]\nworker = "kiro"\n')
+        loops = json.loads((self.state / "pr-loops.json").read_text())
+        loops["loops"]["new/project#2"] = {"lane": "worker-new"}
+        write_json(self.state / "pr-loops.json", loops)  # a lane goes on working after the update
         self.run_hook(install, "--rollback")
         self.assertEqual(panes(), before)
-        self.assertFalse(schedule.exists())
+        self.assertFalse((self.state / "pr-poller/schedule.json").exists())
         self.assertFalse((self.config / "browser-jobs.json").exists())
-        self.assertEqual((self.state / "pr-loops.json").read_bytes(), live)
+        del loops["lanesUsed"]
+        self.assertEqual(json.loads((self.state / "pr-loops.json").read_text()), loops)
+        now = snapshot(self.state)
+        for path in old:
+            if path.name != "pr-loops.json":
+                self.assertEqual(now[path], old[path], path)
         self.run_hook(install, "--rollback")
         self.assertEqual(self.run_hook(install, "--check").stdout, "migration pending: run fleet update\n")
         self.run_hook(install)
@@ -336,9 +367,14 @@ class Migration(unittest.TestCase):
     def waiting_hook(self):
         self.state_fixture()
         return self.hook_tree(patch="""
-real_put_image = put_image
+real_atomic_file, real_put_image = atomic_file, put_image
+def atomic_file(path, *rest):
+    real_atomic_file(path, *rest)
+    wait_at(path)
 def put_image(path, image):
     real_put_image(path, image)
+    wait_at(path)
+def wait_at(path):
     roots = Roots()
     if path.name == "browser-jobs.json" and (roots.state / "pause").exists():
         (roots.state / "writer-pid").write_text(str(os.getpid()))
@@ -400,6 +436,9 @@ def put_image(path, image):
         prefix_bin = self.tmp / "prefix/bin"
         prefix_bin.mkdir(parents=True)
         (prefix_bin / "fleet").symlink_to(tree / "bin/fleet")
+        rules = self.config / "AGENTS.fleet.md"
+        self.config.mkdir()
+        rules.write_text("the rules of the earlier release\n")
         self.start_tmux([("ROUTE", "claude")])
         pause = self.state / "pause"
         pause.touch()
@@ -409,6 +448,9 @@ def put_image(path, image):
                             "-t", "fixture:", f"exec env {variables} {args}").stdout.strip()
         pid = int(self.await_file(self.state / "writer-pid"))
         self.addCleanup(self.clean_writer, pid)
+        # The updater refreshes these after the migration, but this pane won't live to see that.
+        self.assertEqual((prefix_bin / "tafk").resolve(), tree / "bin/fleet")
+        self.assertNotIn("earlier release", rules.read_text())
         self.command(*self.tmux, "kill-pane", "-t", pane)
         self.assertIn("another migration is running", self.run_hook(tree, code=1).stderr)
         pause.unlink()
@@ -478,11 +520,13 @@ def put_image(path, image):
                 self.assertIn("migration pending", self.run_hook(tree, "--check").stdout)
                 for mode in (("--dry-run",), ()):
                     result = self.run_hook(tree, *mode, code=1)
-                    self.assertIn(f"'fixture-feed' in {self.state / named}", result.stderr)
+                    self.assertIn("not saved; add them to", result.stderr)
+                    self.assertIn("fixture-feed", result.stderr)
+                    self.assertIn(named, result.stderr)
                 self.assertFalse((self.work / "backup.json").exists())
                 self.assertFalse(self.config.exists())
         (self.state / "watch.json").unlink()
-        write_json(self.state / "sources.json", plain)
+        write_json(self.state / "sources.json", {"prSweep": {"everyMin": 15}})
         self.assertIn("migration pending", self.run_hook(tree, "--check").stdout)
         self.run_hook(tree)
         self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
@@ -524,27 +568,21 @@ def put_image(path, image):
     def test_backup_comes_first_and_a_retry_keeps_it(self):
         tree = self.killed_after_first_change()
         backup = (self.work / "backup.json").read_bytes()
-        steps = {row["key"]: row for row in json.loads(backup)["steps"]}
-        self.assertIsNone(steps["browser-jobs"]["before"])
-        self.assertEqual(base64.b64decode(steps["old-sweep"]["before"]["data"]),
-                         (self.state / "watch/pr-sweep.json").read_bytes())
+        self.assertIn("browser-jobs", [row["key"] for row in json.loads(backup)["units"]])
         self.run_hook(tree)
         self.assertEqual((self.work / "backup.json").read_bytes(), backup)
         self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
 
-    def test_retry_keeps_a_user_edit(self):
+    def test_retry_and_rollback_keep_a_user_edit(self):
         tree = self.killed_after_first_change()
         browser = self.config / "browser-jobs.json"
-        ours = browser.read_bytes()
         browser.write_text('{"enabled": false}\n')
-        for mode in (("--dry-run",), ()):
-            self.assertIn(f"{browser} changed outside migration", self.run_hook(tree, *mode, code=1).stderr)
+        for mode in (("--dry-run",), (), ("--rollback",)):
+            self.run_hook(tree, *mode)
             self.assertEqual(browser.read_text(), '{"enabled": false}\n')
-            self.assertFalse((self.state / "pr-poller/schedule.json").exists())
-        browser.write_bytes(ours)
-        self.run_hook(tree)
+        self.assertFalse((self.state / "pr-poller/schedule.json").exists())
 
-    def test_retry_checks_layout_and_feeds_again(self):
+    def test_retry_checks_the_layout_again(self):
         tree = self.killed_after_first_change()
         self.start_tmux([("ROUTE", "claude")])
         journal = (self.work / "journal.json").read_bytes()
@@ -552,12 +590,8 @@ def put_image(path, image):
         for mode in (("--dry-run",), ()):
             self.assertIn("adaptive desk layout is active", self.run_hook(tree, *mode, code=1).stderr)
         self.layout("@fleet-desk-layout")
-        write_json(self.state / "watch.json", {"sources": [{"kind": "command", "name": "late-feed"}]})
-        for mode in (("--dry-run",), ()):
-            self.assertIn("'late-feed'", self.run_hook(tree, *mode, code=1).stderr)
         self.assertEqual((self.work / "journal.json").read_bytes(), journal)
         self.assertFalse((self.state / "pr-poller/schedule.json").exists())
-        write_json(self.state / "watch.json", {"sources": []})
         self.run_hook(tree)
         self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
 
@@ -572,11 +606,12 @@ def put_image(path, image):
         tree = self.hook_tree()
         self.state_fixture()
         self.run_hook(tree)
-        browser = self.config / "browser-jobs.json"  # the last file a rollback gets to
-        browser.write_text('{"enabled": false}\n')
-        before = snapshot(self.state)
-        self.assertIn(str(browser), self.run_hook(tree, "--rollback", code=1).stderr)
-        self.assertEqual(snapshot(self.state), before)
+        loops = json.loads((self.state / "pr-loops.json").read_text())
+        loops["loops"]["org/project#1"]["lane"] = "prs-authored"
+        write_json(self.state / "pr-loops.json", loops)
+        before = snapshot(self.state), snapshot(self.config)
+        self.assertIn("fleet pr-lanes off", self.run_hook(tree, "--rollback", code=1).stderr)
+        self.assertEqual((snapshot(self.state), snapshot(self.config)), before)
 
     def test_rollback_retries_after_writer_kill(self):
         tree = self.waiting_hook()
@@ -591,8 +626,10 @@ def put_image(path, image):
         self.clean_writer(pid)
         self.assertNotEqual(result.wait(timeout=5), 0)
         pause.unlink()
-        self.assertIn("rollback is incomplete", self.run_hook(tree, code=1).stderr)
-        self.run_hook(tree, "--rollback")
+        refusal = self.run_hook(tree, code=1).stderr
+        self.assertIn("the rollback is not finished", refusal)
+        command = refusal.split("run it again first: ")[1].splitlines()[0]
+        self.command("sh", "-c", command)
         self.assertIn('"phase": "rolled-back"', (self.work / "journal.json").read_text())
         self.assertFalse((self.state / "pr-poller/schedule.json").exists())
 
@@ -609,6 +646,63 @@ def put_image(path, image):
         self.assertIn("migration pending", self.run_hook(tree, "--check").stdout)
         self.run_hook(tree)
         self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
+
+
+    def test_plain_0_74_0_install(self):
+        """With the updater that people really have, not the one from this tree."""
+        install, target = self.release(V0_74_0, bridge=())
+        self.state_fixture()
+        self.start_tmux([("ROUTE", "claude"), ("WATCH", "claude")])
+        refusal = self.update(install, code=1)
+        self.assertIn("saved-work.json does not exist", refusal.stdout + refusal.stderr)
+        self.save_work()
+        self.assertIn("turn PR lanes on", self.update(install, "--dry-run").stdout)
+        self.assertIn("migration: finished", self.update(install).stdout)
+        self.assertEqual(self.git(install, "rev-parse", "HEAD"), target)
+        self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
+
+    def test_reader_of_the_output_is_gone(self):
+        tree = self.waiting_hook()
+        pause = self.state / "pause"
+        pause.touch()
+        front = subprocess.Popen(self.hook_argv(tree), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.addCleanup(self.clean_child, front)
+        self.await_file(self.state / "writer-pid")
+        front.stdout.close()
+        pause.unlink()
+        self.assertEqual(front.wait(timeout=15), 0)
+        self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
+
+    def test_old_updater_refusal_prints_the_way_back(self):
+        """An updater before 0.74.0 has no preview, so the 1.0 files are in place when the migration refuses."""
+        self.state_fixture()
+        self.start_tmux([("ROUTE", "kiro")])
+        state = snapshot(self.state)
+        for detached in (False, True):
+            with self.subTest(detached=detached):
+                install, target = self.release("v0.73.1", detached=detached)
+                before = self.git(install, "rev-parse", "HEAD")
+                self.git(install, "fetch", "-q", "--tags", "origin")
+                self.git(install, *(("checkout", "-q", "--detach") if detached else ("merge", "-q", "--ff-only")), target)
+                refusal = self.run_hook(install, code=1).stderr
+                self.assertIn("desk ROUTE runs on kiro", refusal)
+                self.assertIn("the fleet's state is unchanged", refusal)
+                for line in refusal.splitlines():
+                    if line.startswith("  git "):
+                        self.command("sh", "-c", line)
+                self.assertEqual(self.git(install, "rev-parse", "HEAD"), before)
+                self.assertEqual(self.git(install, "status", "--porcelain"), "")
+                self.assertEqual({k: v for k, v in snapshot(self.state).items() if k.name != "lock"}, state)
+                for name in ("origin", "kit", "superproject"):
+                    shutil.rmtree(self.tmp / name, ignore_errors=True)
+        with self.subTest("copied tree"):
+            tree = self.hook_tree()
+            old = self.tmp / "1.0.0.prev-v0.73.1"
+            old.mkdir()
+            (old / "VERSION").write_text("0.73.1\n")
+            refusal = self.run_hook(tree, code=1).stderr
+            self.command("sh", "-c", next(line for line in refusal.splitlines() if line.startswith("  mv ")))
+            self.assertEqual((tree / "VERSION").read_text(), "0.73.1\n")
 
 
 if __name__ == "__main__":

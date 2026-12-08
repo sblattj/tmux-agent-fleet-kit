@@ -3,14 +3,17 @@
 import argparse
 import base64
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import fcntl
+import glob
 import hashlib
 import importlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -24,12 +27,19 @@ sys.modules.setdefault("fleet_update_migration", sys.modules[__name__])
 
 MODULE = Path(__file__).resolve()
 RETIRED_DESKS = {"WATCH", "LEARN", "LISTEN", "BROWSE"}
+DESKS = {"ROUTE", "DECIDE", "AUTH", "OUTBOX", "INBOX"} | RETIRED_DESKS
+LAST_0X = "v0.74.1"  # where a fleet that cannot move yet should stay
 PENDING = "migration pending: run fleet update"
-SCHEMA = 1
+SCHEMA = 2  # of backup and journal; 1 was never released, so there is no way up from it
+SPARE = 64 * 1024 * 1024  # bytes that must stay free next to the backup
 
 
 class Refusal(Exception):
     pass
+
+
+class Busy(Refusal):
+    """Another writer has the lock."""
 
 
 class Interrupted(Exception):
@@ -160,7 +170,8 @@ def check_workspace(roots):
     if roots.work.exists():
         info = roots.work.stat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise Refusal(f"migration workspace must be a private directory: {roots.work}")
+            raise Refusal(f"migration workspace must be a private directory: {roots.work}; "
+                          f"if it is yours, run chmod 700 {shlex.quote(str(roots.work))}")
 
 
 @contextmanager
@@ -175,7 +186,7 @@ def migration_lock(roots):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise Refusal("another migration is running; retry after it finishes") from exc
+            raise Busy("another migration is running; retry after it finishes") from exc
         yield
 
 
@@ -207,12 +218,16 @@ class Step:
                 put_image(path, wanted)
 
 
-# The unit contract. Each module in UNIT_MODULES exports units(ctx) and returns its units in order. Core runs them
-# in that order, and in reverse for a rollback. A module on the list that cannot be loaded refuses the migration.
-# The order, each name added with its module: fleet_migration_settings, fleet_migration_install (names, links, rules
-# and role texts), fleet_migration_feeds, fleet_migration_desks (carry work over, restart the kept desks, new services
-# on, retire the old desks with the invoking pane last).
-UNIT_MODULES = ()
+# The unit contract. An entry is MODULE or MODULE:FUNCTION; the function (default units) takes ctx and returns its units
+# in order. Core runs them in that order, and in reverse for a rollback. An entry that cannot be loaded refuses the
+# migration. The order, each name added with its module: fleet_migration_save, fleet_migration_install (links, rules and
+# role texts), fleet_migration_desks (restart the kept desks), fleet_migration_settings (some switches act at once, so
+# they come after the restarts), fleet_migration_desks:late_units (services on, old desks closed, the invoking pane
+# last), fleet_migration_readback.
+# The backup names the entries it was made from. An entry that a later release adds runs once on a fleet that already
+# finished, so a correction to a released unit is a new entry, for example fleet_migration_settings:second_units.
+UNIT_MODULES = ("fleet_migration_save", "fleet_migration_install", "fleet_migration_settings",
+                "fleet_migration_readback")
 
 # CLIs whose desks a passed migration rehearsal covers. Only such a rehearsal adds a name here.
 TESTED_DESK_CLIS = ("claude",)
@@ -221,11 +236,12 @@ TESTED_DESK_CLIS = ("claude",)
 LANE_IDENTITY = ("FLEET_ROLE", "FLEET_NAME", "FLEET_DESK", "FLEET_GOAL_FILE", "FLEET_MESH", "TMUX_PANE")
 
 
-def require_tested_cli(desk, cli):
-    """For the preflight of every unit that restarts or retires a running desk."""
+def require_tested_cli(desk, cli, old=None):
+    """For the preflight of every unit that starts or restarts a desk. Core checks the desks that are live."""
     if cli not in TESTED_DESK_CLIS:
+        newer = "; for a newer 0.x release run fleet update --to TAG" if old and (0, 74, 1) <= old < (1, 0, 0) else ""
         raise Refusal(f"desk {desk} runs on {cli}, and the move to 1.0 is not tested for {cli} desks yet; "
-                      "keep the installed version and run fleet update again after a later release")
+                      f"keep the installed version and run the update again after a later release{newer}")
 
 
 class Ctx:
@@ -245,7 +261,8 @@ class Ctx:
         same_server = server and (self.socket is None or self.socket == server)
         self.pane = env.get("TMUX_PANE") if same_server else None  # where the update was typed, if in this fleet
         self.env = {key: value for key, value in env.items() if key not in LANE_IDENTITY}
-        self.env.update(FLEET_STATE=str(roots.state), FLEET_CONFIG_DIR=str(roots.config), PYTHONDONTWRITEBYTECODE="1")
+        self.env.update(FLEET_STATE=str(roots.state), FLEET_CONFIG_DIR=str(roots.config), PYTHONDONTWRITEBYTECODE="1",
+                        FLEET_UPDATE_MIGRATION_HANDLED="1")  # an installer a unit runs must not start us again
 
     def private(self, unit):
         """A private directory for one unit's own before-images, kept with the backup."""
@@ -265,7 +282,7 @@ class Ctx:
         """The validated roles.toml settings ({} without a file), for fleet_roles.resolve(settings=...)."""
         settings, path, error = importlib.import_module("fleet_roles").load(warn=False)
         if error:
-            raise Refusal(f"{path}: {error}; correct it (fleet roles check) and run fleet update again")
+            raise Refusal(f"{path}: {error}; correct it (fleet roles check) and run the update again")
         return settings
 
     def run(self, argv, timeout):
@@ -282,7 +299,7 @@ class Ctx:
                 child.wait()
                 if isinstance(exc, subprocess.TimeoutExpired):
                     raise Refusal(f"{Path(argv[0]).name} {argv[1]} did not finish in {timeout} seconds; "
-                                  "run fleet update again") from exc
+                                  "run the update again") from exc
                 raise
             texts = []
             for file in (out, err):
@@ -417,13 +434,13 @@ class NoOp(Unit):
 def unit_module(name):
     if name == "fleet_update_migration":
         return sys.modules[name]
-    if name not in UNIT_MODULES:
+    if name not in {entry.partition(":")[0] for entry in UNIT_MODULES}:
         raise Refusal(f"migration backup names an unknown unit module {name}")
     try:
         return importlib.import_module(name)
     except Exception as exc:
         raise Refusal(f"cannot load {MODULE.parent / (name + '.py')} ({type(exc).__name__}); "
-                      "restore the released file and run fleet update again") from exc
+                      "restore the released file and run the update again") from exc
 
 
 def unit_call(unit, action):
@@ -433,23 +450,27 @@ def unit_call(unit, action):
     except (Refusal, Interrupted):
         raise
     except Exception as exc:
-        raise Refusal(f"{unit.key}: {action} failed ({type(exc).__name__}); run fleet update again") from exc
+        raise Refusal(f"{unit.key}: {action} failed ({type(exc).__name__}); run the update again") from exc
 
 
-def planned_units(ctx):
-    """All units of a fresh migration, in order."""
+def planned_units(ctx, entries=None):
+    """All units of a fresh migration, in order, or those of some entries."""
     result = []
-    for name in UNIT_MODULES:
+    for entry in UNIT_MODULES if entries is None else entries:
+        name, _, function = entry.partition(":")
         try:
-            result.extend(unit_module(name).units(ctx))
+            result.extend(getattr(unit_module(name), function or "units")(ctx))
         except (Refusal, Interrupted):
             raise
         except Exception as exc:
-            raise Refusal(f"cannot plan {name} ({type(exc).__name__}); run fleet update again") from exc
-    keys = [unit.key for unit in result]
+            raise Refusal(f"cannot plan {entry} ({type(exc).__name__}); run the update again") from exc
+    unique_keys([unit.key for unit in result])
+    return result
+
+
+def unique_keys(keys):
     if len(set(keys)) != len(keys):
         raise Refusal("two migration units have the same key")
-    return result
 
 
 def unit_row(unit):
@@ -473,7 +494,8 @@ def preflight_all(units, action="preflight"):
         try:
             unit_call(unit, action)
         except Refusal as exc:
-            reasons.append(str(exc))
+            if str(exc) not in reasons:
+                reasons.append(str(exc))
     if reasons:
         raise Refusal("\n".join(reasons))
 
@@ -496,14 +518,6 @@ def command_sources(cfg):
     return [repr(row.get("name") or "(unnamed)") for row in cfg.get("sources", []) if row.get("kind") == "command"]
 
 
-def refuse_command_sources(roots):
-    for path, cfg in watch_configs(roots):
-        commands = command_sources(cfg)
-        if commands:
-            raise Refusal(f"WATCH command source {', '.join(commands)} in {path} needs a verified INBOX adapter; "
-                          "leave the feed on WATCH and retry after arranging the handoff")
-
-
 def require_layout_off():
     if os.environ.get("FLEET_DESK_LAYOUT") == "1":
         raise Refusal("adaptive desk layout is enabled; run fleet desks layout disable and unset FLEET_DESK_LAYOUT")
@@ -518,7 +532,7 @@ def require_layout_off():
         except FileNotFoundError:
             return None
         except subprocess.TimeoutExpired as exc:
-            raise Refusal("cannot verify the existing desk layout: tmux did not answer; run fleet update again") from exc
+            raise Refusal("cannot verify the existing desk layout: tmux did not answer; run the update again") from exc
         if result.returncode == 0:
             return result.stdout.strip()
         if any(text in result.stderr for text in ("no server running", "No such file or directory", *absent)):
@@ -531,25 +545,6 @@ def require_layout_off():
     for option in ("@fleet-desk-layout", "@fleet-desk-layout-saved-status"):
         if read("show-options", "-qv", "-t", f"={session}:", option) not in (None, "", "0"):
             raise Refusal(f"adaptive desk layout is active in {session}; run fleet desks layout disable before updating")
-
-
-def browser_jobs(roots):
-    name = "browser-jobs.json"
-    cfg, before = read_object(roots.target("config", name))
-    if before is not None and "enabled" in cfg and not isinstance(cfg["enabled"], bool):
-        raise Refusal(f"invalid browser-jobs enabled value in {roots.config / name}")
-    label = "prepare on-demand browser jobs" if before is None else "preserve browser jobs settings"
-    return Step("browser-jobs", label, "config", name, before,
-                json_snapshot({"enabled": True}) if before is None else before)
-
-
-def pr_schedule(roots):
-    name = "pr-poller/schedule.json"
-    cfg, before = read_object(roots.target("state", name))
-    if before is not None and (type(cfg.get("intervalSec")) is not int or cfg["intervalSec"] <= 0):
-        raise Refusal(f"invalid PR poller interval in {roots.state / name}")
-    return Step("pr-schedule", "prepare the registered-PR poller schedule without starting it",
-                "state", name, before, json_snapshot({"intervalSec": 180}) if before is None else before)
 
 
 def legacy_state(roots):
@@ -566,167 +561,308 @@ def legacy_state(roots):
                 or any(map(command_sources, configs)))
 
 
-def preserve_file(roots, key, label, name):
-    path = roots.target("state", name)
-    _, before = read_object(path)
-    return Step(key, label, "state", name, before, preserve=True)
+def migration_needed(roots, old):
+    """For a fleet with no journal. A finished migration is known from its journal, whatever --from says."""
+    return legacy_state(roots) or bool(old and old[0] == 0 and read_object(roots.target("state", "roster.json"))[0])
 
 
-def validate_environment(roots):
-    refuse_command_sources(roots)
+def check_live_desks(ctx):
+    """A desk that is off or parked doesn't count. The desks module checks those it starts."""
+    rows = [(name, row) for name, row in ctx.roster().items()
+            if name in DESKS and isinstance(row, dict) and not row.get("parked")]
+    panes = (ctx.tmux("list-panes", "-a", "-F", "#{pane_id}") or "").split() if rows else []
+    reasons = []
+    for name, row in rows:
+        if row.get("pane") in panes or row.get("transport") == "acp":
+            try:
+                require_tested_cli(name, row.get("cli") or "claude", ctx.old)
+            except Refusal as exc:
+                reasons.append(str(exc))
+    if reasons:
+        raise Refusal("\n".join(reasons))
+
+
+def validate_environment(ctx):
+    check_live_desks(ctx)
     require_layout_off()
 
 
-def fresh_plan(roots):
-    if not legacy_state(roots):
-        return []
-    validate_environment(roots)
-    return [
-        Step("watch-command-source", "verify WATCH feeds can be carried forward without executing them"),
-        browser_jobs(roots),
-        pr_schedule(roots),
-        preserve_file(roots, "old-sweep", "back up the old sweep checkpoint and leave it in place",
-                      "watch/pr-sweep.json"),
-        preserve_file(roots, "pr-loops", "back up existing PR loops and preserve their owners and pending work",
-                      "pr-loops.json"),
-        Step("desk-layout", "leave the adaptive desk layout off"),
-    ]
+def require_space(roots, size):
+    place = roots.state
+    while not place.exists():
+        place = place.parent
+    needed, free = 3 * size + SPARE, shutil.disk_usage(place).free
+    if free < needed:
+        raise Refusal(f"the migration backup needs {needed // 2**20 + 1} MB free in {place}, and there are "
+                      f"{free // 2**20} MB; free some space and run the update again")
 
 
 class Journal:
+    """What was planned (backup.json, written once per plan) and how far it got (journal.json).
+
+    A unit's state is absent, started, finished or undone. Units before `settled` belong to a plan that was already
+    complete when a later release added more, so the last check leaves them alone.
+    """
+
     def __init__(self, roots):
         self.roots = roots
         self.backup_path = roots.work / "backup.json"
         self.path = roots.work / "journal.json"
-        self.steps = []
-        self.digest = None
-        self.phase = "applying"
-        self.done = []
+        self.entries, self.rows, self.units = [], [], {}
+        self.phase = self.digest = None
+        self.settled = 0
         check_workspace(roots)
         backup, image = read_object(self.backup_path)
         progress, progress_image = read_object(self.path)
-        if image is not None:
-            self.load_backup(backup, image)
-        if progress_image is not None:
-            self.load_progress(progress)
-
-    def load_backup(self, backup, image):
-        if backup.get("schema") != SCHEMA or backup.get("roots") != self.roots.binding():
-            raise Refusal("migration backup uses a different schema, state directory or config directory")
-        rows = backup.get("steps")
-        if not isinstance(rows, list) or not rows:
-            raise Refusal("migration backup has no steps")
-        self.steps = [Step(**row) for row in rows]
-        keys = [step.key for step in self.steps]
-        if len(set(keys)) != len(keys):
-            raise Refusal("migration backup contains duplicate steps")
-        for step in self.steps:
-            if step.name:
-                self.roots.target(step.root, step.name)
+        if image is None:
+            if progress_image is not None:
+                raise Refusal(f"{self.path} has no backup next to it; restore {self.backup_path}")
+            return
+        self.known_schema(self.backup_path, backup)
+        if backup.get("roots") != roots.binding():
+            raise Refusal(f"{self.backup_path} belongs to another state or config directory; "
+                          "run fleet update with the FLEET_STATE and FLEET_CONFIG_DIR it names")
+        self.entries, self.rows = backup["entries"], backup["units"]
         self.digest = hashlib.sha256(base64.b64decode(image["data"], validate=True)).hexdigest()
+        self.phase = "applying"
+        if progress_image is None:
+            return
+        self.known_schema(self.path, progress)
+        phase, digest = progress.get("phase"), progress.get("backupSha256")
+        if phase not in ("applying", "complete", "rolling-back", "rolled-back"):
+            raise Refusal(f"unknown phase in {self.path}; restore it")
+        if digest == self.digest:
+            self.phase = phase
+        elif digest != backup.get("previous") or phase not in ("complete", "rolled-back"):
+            raise Refusal(f"{self.path} does not match {self.backup_path}; restore the two files together")
+        elif phase == "rolled-back":
+            return  # killed after the new backup was written: nothing of the new plan has started
+        self.units, self.settled = progress["units"], progress["settled"]
 
-    def load_progress(self, progress):
-        if (not self.digest or progress.get("schema") != SCHEMA or
-                progress.get("backupSha256") != self.digest):
-            raise Refusal("migration journal does not match its backup")
-        phase, done = progress.get("phase"), progress.get("done")
-        if phase not in ("applying", "complete", "rolling-back", "rolled-back") or not isinstance(done, list):
-            raise Refusal("invalid migration journal progress")
-        ordered = [step.key for step in self.steps]
-        if phase in ("rolling-back", "rolled-back"):
-            ordered.reverse()
-        if done != ordered[:len(done)] or (phase in ("complete", "rolled-back") and done != ordered):
-            raise Refusal("invalid completed steps in migration journal")
-        self.phase, self.done = phase, done
+    @staticmethod
+    def known_schema(path, doc):
+        if doc.get("schema") != SCHEMA:
+            raise Refusal(f"{path} has schema {doc.get('schema')}, and this release reads only {SCHEMA}; "
+                          "use the release that wrote it")
 
-    def begin(self, steps):
-        data = json_bytes({"schema": SCHEMA, "roots": self.roots.binding(),
-                           "steps": [asdict(step) for step in steps]})
+    def missing(self):
+        """Entries of this release that the finished plan didn't have."""
+        return [entry for entry in UNIT_MODULES if entry not in self.entries]
+
+    def state(self, key):
+        return self.units.get(key, {}).get("state")
+
+    def begin(self, units, entries):
+        """Save a new plan. After a finished one the new units are added to it, otherwise it replaces the old plan."""
+        more = self.phase == "complete"
+        rows = [unit_row(unit) for unit in units]
+        try:
+            doc = {"schema": SCHEMA, "roots": self.roots.binding(), "previous": self.digest,
+                   "entries": self.entries + entries if more else entries, "units": self.rows + rows if more else rows}
+            data = json_bytes(doc)
+        except TypeError as exc:
+            raise Refusal("a migration unit has a plan that is not plain JSON") from exc
+        unique_keys([row["key"] for row in doc["units"]])
+        require_space(self.roots, len(data))
+        if self.phase == "rolled-back":
+            self.set_aside()
+        if not more:
+            self.units, self.settled = {}, 0
         atomic_file(self.backup_path, data, 0o600)
+        self.entries, self.rows = doc["entries"], json.loads(data)["units"]
         self.digest = hashlib.sha256(data).hexdigest()
-        self.steps = steps
+        self.phase = "applying"
+        self.write()
 
-    def record(self):
-        atomic_file(self.path, json_bytes({"schema": SCHEMA, "backupSha256": self.digest,
-                                           "phase": self.phase, "done": self.done}), 0o600)
+    def set_aside(self):
+        """Keep the files of a rolled-back plan."""
+        number = 1
+        while (self.roots.work / f"earlier-{number}").exists():
+            number += 1
+        place = self.roots.work / f"earlier-{number}"
+        mkdir_durable(place)
+        for path in (self.backup_path, self.path):
+            atomic_file(place / path.name, path.read_bytes(), 0o600)
+        with suppress(FileNotFoundError):
+            os.rename(self.roots.work / "units", place / "units")
+            fsync_dir(self.roots.work)
 
-    def validate_targets(self, rollback):
-        for step in self.steps:
-            if not step.changed():
-                continue
-            if rollback:
-                if self.phase == "rolling-back" and step.key in self.done:
-                    allowed = (step.before,)
-                elif self.phase == "complete":
-                    allowed = (step.after,)
-                else:
-                    allowed = (step.before, step.after)
-            elif self.phase == "rolled-back":
-                allowed = (step.before,)
-            elif step.key in self.done:
-                allowed = (step.after,)
-            else:
-                allowed = (step.before, step.after)
-            step.verify(self.roots, allowed)
+    def write(self):
+        atomic_file(self.path, json_bytes({"schema": SCHEMA, "backupSha256": self.digest, "phase": self.phase,
+                                           "settled": self.settled, "units": self.units}), 0o600)
 
-    def run(self, rollback):
-        if rollback and self.phase == "rolled-back":
-            return
-        if not rollback and self.phase == "complete":
-            return
-        if not rollback and self.phase == "rolling-back":
-            raise Refusal("rollback is incomplete; rerun the migration module with --rollback first")
-        self.validate_targets(rollback)
-        direction = "rolling-back" if rollback else "applying"
-        if self.phase != direction:
-            self.phase, self.done = direction, []
-        self.record()
-        for step in reversed(self.steps) if rollback else self.steps:
-            if step.key not in self.done:
-                step.apply(self.roots, rollback)
-                self.done.append(step.key)
-                self.record()
-        self.phase = "rolled-back" if rollback else "complete"
-        self.record()
+    def mark(self, unit, state):
+        self.units[unit.key] = {"state": state, "record": unit.record}
+        self.write()
+
+    def load_units(self, ctx):
+        """The planned units, made from their rows, also in the run that planned them."""
+        result = []
+        for row in self.rows:
+            unit = unit_from_row(ctx, row)
+            unit.record = self.units.get(unit.key, {}).get("record", {})
+            unit.started = self.state(unit.key) is not None
+            unit.save = lambda unit=unit: self.mark(unit, self.state(unit.key))
+            result.append(unit)
+        return result
+
+    def left(self, units):
+        return [unit for unit in units if self.state(unit.key) != "finished"]
+
+    def apply(self, ctx):
+        units = self.load_units(ctx)
+        preflight_all(self.left(units))
+        for unit in self.left(units):
+            unit.started = True
+            self.mark(unit, "started")
+            unit_call(unit, "apply")
+            if not unit_call(unit, "done"):
+                raise Refusal(f"{unit.key}: the result is not there after this step; run the update again")
+            self.mark(unit, "finished")
+        lost = [unit for unit in units[self.settled:] if not unit_call(unit, "done")]
+        for unit in lost:
+            self.mark(unit, "started")
+        if lost:
+            raise Refusal(f"{', '.join(unit.key for unit in lost)}: changed during the migration; run the update again")
+        self.phase, self.settled = "complete", len(units)
+        self.write()
+
+    def roll_back(self, ctx):
+        units = [unit for unit in reversed(self.load_units(ctx)) if self.state(unit.key) in ("started", "finished")]
+        preflight_all(units, "preflight_undo")
+        self.phase = "rolling-back"
+        self.write()
+        for unit in units:
+            unit_call(unit, "undo")
+            if not unit_call(unit, "undone"):
+                raise Refusal(f"{unit.key}: the earlier state is not back after this step; run the rollback again")
+            self.mark(unit, "undone")
+        self.phase = "rolled-back"
+        self.write()
+
+
+def say(text, stream=None):
+    """Print, and go on when nobody can read it: a detached writer outlives its terminal."""
+    stream = sys.stdout if stream is None else stream
+    try:
+        print(text, file=stream, flush=True)
+    except (OSError, ValueError):
+        with suppress(OSError, ValueError):  # or Python fails again in its own last flush
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
+def rollback_command(args):
+    return shlex.join(["python3", "-B", str(args.install_root.resolve() / "lib" / MODULE.name), "--from", args.source,
+                       "--to", args.to, "--install-root", str(args.install_root.resolve()), "--rollback"])
+
+
+def refuse_half_rollback(journal, args):
+    if journal.phase == "rolling-back":
+        raise Refusal(f"the rollback is not finished; run it again first: {rollback_command(args)}")
+
+
+def release_number(text):
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(map(int, match.groups())) if match else None
 
 
 def operate(roots, args):
+    old = release_number(args.source)
     journal = Journal(roots)
+    if journal.phase is None:
+        pending = migration_needed(roots, old)
+    else:
+        pending = journal.phase != "complete" or bool(journal.missing())
     if args.check:
-        if journal.phase != "complete" and (journal.steps or legacy_state(roots)):
-            print(PENDING)
+        if pending:
+            say(PENDING)
+        return
+    if args.rollback:
+        if journal.phase is None:
+            raise Refusal(f"no migration backup to roll back in {roots.work}")
+        if journal.phase != "rolled-back":
+            with migration_lock(roots):
+                Journal(roots).roll_back(Ctx(roots, args.install_root, "rollback", old))
+            say("migration: rolled back")
+        for line in way_back(roots, args.install_root.resolve(), rolled_back=True):
+            say(line)
+        return
+    refuse_half_rollback(journal, args)
+    if not pending:
         return
     if args.dry_run:
-        if journal.phase == "complete":
-            return
-        if journal.phase == "rolling-back":
-            raise Refusal("rollback is incomplete; rerun the migration module with --rollback first")
-        if journal.steps:
-            validate_environment(roots)
-            journal.validate_targets(False)
-        steps = journal.steps or fresh_plan(roots)
-        if steps:
-            print("migration: save a private backup before changing fleet settings or state")
-            for step in steps:
-                if journal.phase == "rolled-back" or step.key not in journal.done:
-                    print(f"migration: {step.label}")
-        return
-    if not args.rollback and journal.phase == "complete":
-        return
-    if args.rollback and not journal.steps:
-        raise Refusal("no migration backup to roll back")
-    if not args.rollback and not journal.steps and not legacy_state(roots):
+        preview(journal, Ctx(roots, args.install_root, "preview", old))
         return
     with migration_lock(roots):
         journal = Journal(roots)
-        if not journal.steps:
-            steps = fresh_plan(roots)
-            if not steps:
-                return
-            journal.begin(steps)
-        elif not args.rollback and journal.phase != "complete":
-            validate_environment(roots)
-        journal.run(args.rollback)
+        refuse_half_rollback(journal, args)
+        ctx = Ctx(roots, args.install_root, "apply", old)
+        if journal.phase == "applying":
+            validate_environment(ctx)
+            journal.apply(ctx)
+        entries = journal.missing() if journal.phase == "complete" else list(UNIT_MODULES)
+        if entries:
+            validate_environment(ctx)
+            units = planned_units(ctx, entries)
+            preflight_all(units)
+            journal.begin(units, entries)
+            journal.apply(ctx)
+    say(f"migration: finished, {len(journal.rows)} steps; the backup is in {roots.work}")
+
+
+def preview(journal, ctx):
+    validate_environment(ctx)
+    units = []
+    if journal.phase == "applying":
+        units = journal.left(journal.load_units(ctx))
+    entries = list(UNIT_MODULES) if journal.phase in (None, "rolled-back") else journal.missing()
+    fresh = planned_units(ctx, entries)
+    preflight_all([*units, *fresh])
+    require_space(ctx.roots, len(json_bytes([unit_row(unit) for unit in fresh])))
+    say("migration: save a private backup before changing fleet settings or state")
+    for unit in [*units, *fresh]:
+        say(f"migration: {unit.label}")
+
+
+def way_back(roots, root, rolled_back=False):
+    """How to go back to the earlier files. After a refusal only when the new ones are already installed, as updaters
+    before 0.74.0 do it, and nothing has been migrated."""
+    if not rolled_back and (version(root)[0] < 1 or (roots.work / "backup.json").exists()):
+        return []
+
+    def git(*argv):
+        result = subprocess.run(["git", "-C", str(root), *argv], capture_output=True, text=True, timeout=10, check=False,
+                                stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    commands = []
+    here = shlex.quote(str(root))
+    if (root / ".git").exists():
+        for number in range(1, 20):
+            commit = git("rev-parse", "--verify", "-q", f"HEAD@{{{number}}}")
+            if not commit:
+                break
+            if (release_number(git("show", f"{commit}:VERSION")) or (1,))[0] == 0:
+                # A commit of the user's own after the tag is kept: go back to exactly that one.
+                released = git("describe", "--tags", "--exact-match", "--match", "v0.*", commit)
+                if released and git("ls-remote", "--tags", "origin", f"refs/tags/{LAST_0X}"):
+                    commands.append(f"git -C {here} fetch --no-tags origin refs/tags/{LAST_0X}:refs/tags/{LAST_0X}")
+                    commit = LAST_0X
+                move = "reset --keep" if git("symbolic-ref", "-q", "HEAD") else "checkout --detach"
+                commands.append(f"git -C {here} {move} {commit}")
+                break
+    else:
+        old = [path for path in root.parent.glob(glob.escape(root.name) + ".prev-v0.*") if (path / "VERSION").is_file()]
+        if old:
+            last = max(old, key=lambda path: path.stat().st_ctime)
+            aside = shlex.quote(f"{root}.unused-{os.getpid()}")
+            commands = [f"mv {here} {aside} && mv {shlex.quote(str(last))} {here}"]
+    start = f"The {'.'.join(map(str, version(root)))} files are installed in {root}, but the fleet's state is " \
+            f"{'the earlier one again' if rolled_back else 'unchanged'}."
+    if not commands:
+        return [f"{start} The earlier version was not found there; install it again to go back."]
+    return [f"{start} To go back to the earlier version, run:", *(f"  {line}" for line in commands),
+            *(["  fleet rules refresh"] if rolled_back else ["Run fleet update again only after solving the reason above."])]
 
 
 def detached(argv):
@@ -772,7 +908,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         candidate = version(MODULE.parent.parent)
-        if candidate[0] != 1:
+        if candidate[0] < 1:
             return 0
         installed = version(args.install_root)
         if not args.dry_run and installed != candidate:
@@ -788,10 +924,15 @@ def main(argv=None):
         return detached(argv)
     except Interrupted as exc:
         return 128 + exc.args[0]
-    except (Refusal, OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
-        # A detached writer can outlive the pane and its inherited descriptors.
-        with suppress(OSError):
-            print(f"fleet migration: {exc}", file=sys.stderr)
+    except (Refusal, OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError, subprocess.SubprocessError) as exc:
+        say(f"fleet migration: {exc}", sys.stderr)
+        if args.check:  # a check reports, it doesn't refuse
+            say(PENDING)
+            return 0
+        if not args.rollback and not isinstance(exc, Busy):
+            with suppress(Refusal, OSError, subprocess.SubprocessError):
+                for line in way_back(Roots(), args.install_root.resolve()):
+                    say(line, sys.stderr)
         return 1
 
 

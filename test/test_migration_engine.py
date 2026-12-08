@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""The 1.0 migration's journal and settings, in this process. A stop at every single write has to be recoverable."""
+
+import io
+import json
+import os
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+import pty
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+sys.dont_write_bytecode = True
+import fleet_browser_job  # noqa: E402
+import fleet_call_probes  # noqa: E402
+import fleet_inbox  # noqa: E402
+import fleet_live_nudge  # noqa: E402
+import fleet_migration_settings as settings  # noqa: E402
+import fleet_pr_lanes  # noqa: E402
+import fleet_update_migration as core  # noqa: E402
+
+
+class Killed(BaseException):
+    pass
+
+
+def snapshot(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+class Case(unittest.TestCase):
+    modules = ("fleet_migration_settings",)
+
+    def setUp(self):
+        self.fresh()
+        patches = [mock.patch.object(core, "UNIT_MODULES", self.modules),
+                   mock.patch.object(core, "validate_environment", lambda ctx: None),
+                   mock.patch.object(core, "way_back", lambda *args, **kw: [])]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def fresh(self):
+        scratch = tempfile.TemporaryDirectory(prefix="fleet-engine-")
+        self.addCleanup(scratch.cleanup)
+        tmp = Path(scratch.name).resolve()
+        self.state, self.config = tmp / "state", tmp / "config"
+        self.state.mkdir()
+        self.config.mkdir()
+        env = mock.patch.dict(os.environ, {"HOME": str(tmp), "PATH": os.environ["PATH"], "FLEET_STATE": str(self.state),
+                                           "FLEET_CONFIG_DIR": str(self.config)}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.put("state/roster.json", {"ROUTE": {}, "LISTEN": {}, "INBOX": {}})
+
+    def path(self, name):
+        path = self.state.parent / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def put(self, name, value):
+        self.path(name).write_text(value if isinstance(value, str) else json.dumps(value, indent=2) + "\n")
+
+    def get(self, name):
+        return json.loads(self.path(name).read_text())
+
+    def run_it(self, source="v0.74.0", **mode):
+        args = SimpleNamespace(**{"source": source, "to": "v1.0.0", "install_root": ROOT, "check": False,
+                                  "dry_run": False, "rollback": False, **mode})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            core.operate(core.Roots(), args)
+        return out.getvalue()
+
+    def files(self):
+        """Everything but the migration's own directory, the lock file and the parent directories."""
+        return {k: v for k, v in {**snapshot(self.config), **snapshot(self.state)}.items()
+                if not k.startswith("migration-1.0/") and not k.endswith(".lock")}
+
+    def phase(self):
+        return self.get("state/migration-1.0/journal.json")["phase"]
+
+    def fixture_module(self, name, **functions):
+        module = ModuleType(name)
+        vars(module).update(functions)
+        patch = mock.patch.dict(sys.modules, {name: module})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return module
+
+
+class Stop(Case):
+    def old_fleet(self):
+        self.put("state/watch.json", '{\n  // my repos\n  "prSweep": {"everyMin": 15}\n}\n')
+        self.put("state/pr-loops.json", {"version": 1, "loops": {"org/project#1": {"lane": "worker"}}})
+        self.put("config/inbox.toml", "# mine\n[switches]\nmail = false\n")
+
+    def stopping(self, number, after):
+        """Stop at write `number`, just before it or just after it."""
+        count = [0]
+        real_file, real_image = core.atomic_file, core.put_image
+
+        def stop(write, *args):
+            count[0] += 1
+            if count[0] == number and not after:
+                raise Killed
+            write(*args)
+            if count[0] == number:
+                raise Killed
+
+        def image(path, value):  # with contents it goes through atomic_file
+            stop(real_image, path, value) if value is None else real_image(path, value)
+        return mock.patch.multiple(core, atomic_file=lambda *args: stop(real_file, *args), put_image=image)
+
+    def every_stop(self, prepare, action, check):
+        for after in (False, True):
+            number = 0
+            while True:
+                number += 1
+                with self.subTest(number=number, after=after):
+                    self.fresh()
+                    self.old_fleet()
+                    prepare()
+                    try:
+                        with self.stopping(number, after):
+                            action()
+                    except Killed:
+                        check()
+                        continue
+                    self.assertGreater(number, 10)  # or the loop has proved nothing
+                    break
+
+    def test_apply_resumes_and_rolls_back_from_every_write(self):
+        self.old_fleet()
+        before = self.files()
+        self.run_it()
+        wanted = self.files()
+        self.assertNotEqual(wanted, before)
+
+        def resumed():
+            journal = self.path("state/migration-1.0/journal.json")
+            finished = journal.exists() and self.phase() == "complete"  # stopped right after the last write
+            self.assertEqual(self.run_it(check=True), "" if finished else core.PENDING + "\n")
+            self.run_it(source="legacy" if self.path("state/migration-1.0/backup.json").exists() else "v0.74.0")
+            self.assertEqual((self.files(), self.phase()), (wanted, "complete"))
+
+        def undone():
+            if self.path("state/migration-1.0/backup.json").exists():
+                self.run_it(rollback=True)
+                self.assertEqual(self.phase(), "rolled-back")
+            self.assertEqual(self.files(), before)
+        self.every_stop(lambda: None, self.run_it, resumed)
+        self.every_stop(lambda: None, self.run_it, undone)
+
+    def test_rollback_resumes_from_every_write(self):
+        self.old_fleet()
+        before = self.files()
+
+        def resumed():
+            if self.phase() == "rolling-back":
+                with self.assertRaisesRegex(core.Refusal, "run it again first: python3 .* --rollback"):
+                    self.run_it()
+            self.run_it(rollback=True)
+            self.assertEqual((self.files(), self.phase()), (before, "rolled-back"))
+        self.every_stop(self.run_it, lambda: self.run_it(rollback=True), resumed)
+
+    def test_second_plan_after_a_rollback_stops_anywhere(self):
+        self.old_fleet()
+        self.run_it()
+        wanted = self.files()
+
+        def back():
+            self.run_it()
+            self.run_it(rollback=True)
+
+        def resumed():
+            self.run_it()
+            self.assertEqual((self.files(), self.phase()), (wanted, "complete"))
+            kept = list((self.state / "migration-1.0").glob("earlier-*/journal.json"))
+            self.assertTrue(kept)  # a stop can leave an earlier one that is not complete
+            self.assertEqual(json.loads(kept[-1].read_text())["phase"], "rolled-back")
+        self.every_stop(back, self.run_it, resumed)
+
+
+class Journal(Case):
+    def test_finished_on_a_release_candidate(self):
+        """The next release does nothing, whatever the updater says it comes from."""
+        self.run_it()
+        before = snapshot(self.state.parent)
+        for source in ("v0.74.1", "v1.0.0", "legacy"):
+            self.assertEqual(self.run_it(source, check=True), "")
+            self.assertEqual(self.run_it(source, dry_run=True), "")
+            self.assertEqual(self.run_it(source), "")
+        self.assertEqual(snapshot(self.state.parent), before)
+
+    def test_later_release_adds_a_unit(self):
+        self.run_it()
+        self.put("config/browser-jobs.json", {"enabled": False})  # a choice made since; not ours to check again
+        calls = []
+
+        def second(ctx):
+            calls.append(ctx.mode)
+            return [core.FileUnit.change(ctx, "second", "second", "state", "second.json", core.json_snapshot({}))]
+        self.fixture_module("fleet_migration_later", second_units=second)
+        with mock.patch.object(core, "UNIT_MODULES", (*self.modules, "fleet_migration_later:second_units")):
+            self.assertEqual(self.run_it("v0.74.1", check=True), core.PENDING + "\n")
+            self.assertEqual(self.run_it("v0.74.1", dry_run=True).count("\n"), 2)
+            self.assertFalse(self.path("state/second.json").exists())
+            self.run_it("v0.74.1")
+            self.assertTrue(self.path("state/second.json").exists())
+            self.assertEqual(self.run_it("v0.74.1", check=True), "")
+            self.run_it()
+            self.assertEqual(calls, ["preview", "apply"])
+            self.assertEqual(self.get("config/browser-jobs.json"), {"enabled": False})
+            self.run_it(rollback=True)
+            self.assertFalse(self.path("state/second.json").exists())
+            self.assertFalse(self.path("state/pr-poller/schedule.json").exists())
+
+    def test_every_preflight_comes_before_the_first_change(self):
+        class No(core.Unit):
+            def preflight(self):
+                raise core.Refusal("not like this")
+        self.fixture_module("fleet_migration_no", units=lambda ctx: [No(ctx, "no", "no")])
+        before = self.files()
+        with mock.patch.object(core, "UNIT_MODULES", (*self.modules, "fleet_migration_no")):
+            for mode in ({"dry_run": True}, {}):
+                with self.assertRaisesRegex(core.Refusal, "not like this"):
+                    self.run_it(**mode)
+        self.assertEqual(self.files(), before)
+        self.assertFalse(self.path("state/migration-1.0/backup.json").exists())
+
+    def test_unit_without_its_result_refuses_and_is_tried_again(self):
+        good = []
+        kind = type("Later", (core.Unit,), {"done": lambda unit: bool(good), "__module__": "fleet_migration_odd"})
+        self.fixture_module("fleet_migration_odd", Later=kind, units=lambda ctx: [kind(ctx, "odd", "odd")])
+        with mock.patch.object(core, "UNIT_MODULES", (*self.modules, "fleet_migration_odd")):
+            with self.assertRaisesRegex(core.Refusal, "odd: the result is not there"):
+                self.run_it()
+            self.assertEqual(self.phase(), "applying")
+            good.append(1)
+            self.run_it()
+            self.assertEqual(self.phase(), "complete")
+
+    def test_space(self):
+        with mock.patch.object(core.shutil, "disk_usage", return_value=SimpleNamespace(free=5 * 2**20)):
+            for mode in ({"dry_run": True}, {}):
+                with self.assertRaisesRegex(core.Refusal, r"needs 6\d MB free in .*, and there are 5 MB"):
+                    self.run_it(**mode)
+        self.assertFalse(self.path("state/migration-1.0/backup.json").exists())
+
+    def test_unknown_and_damaged_files_name_their_path(self):
+        self.run_it()
+        for name in ("backup.json", "journal.json"):
+            path = self.path("state/migration-1.0/" + name)
+            good = path.read_text()
+            for doc in ({"schema": 1}, {"schema": 3}, {}):
+                path.write_text(json.dumps(doc))
+                with self.assertRaisesRegex(core.Refusal, name):
+                    self.run_it()
+            path.write_text("{")
+            with self.assertRaisesRegex(core.Refusal, name):
+                self.run_it()
+            path.write_text(good)
+        self.path("state/migration-1.0/backup.json").unlink()
+        with self.assertRaisesRegex(core.Refusal, "has no backup next to it"):
+            self.run_it()
+
+    def test_which_fleets_need_it(self):
+        self.put("state/roster.json", {"ROUTE": {}})
+        self.assertEqual(self.run_it("legacy", check=True), "")
+        self.assertEqual(self.run_it("v1.0.0", check=True), "")
+        for source in ("v0.70.1", "v0.74.1"):
+            self.assertEqual(self.run_it(source, check=True), core.PENDING + "\n")
+        self.put("state/roster.json", {})
+        self.assertEqual(self.run_it("v0.74.0", check=True), "")  # a fresh install
+        self.put("state/roster.json", {"WATCH": {}})
+        self.assertEqual(self.run_it("legacy", check=True), core.PENDING + "\n")
+
+    def test_0_x_to_2_x_still_migrates(self):
+        real = core.version
+        with mock.patch.object(core, "version", lambda root: (2, 1, 0) if root == ROOT else real(root)):
+            self.assertIn("finished", self.run_it("v0.74.0"))
+
+    def test_check_never_fails(self):
+        self.put("state/roster.json", "{")
+        out, err = io.StringIO(), io.StringIO()
+        real = core.version
+        with mock.patch.object(core, "version", lambda root: (1, 0, 0) if root == ROOT else real(root)):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = core.main(["--from", "legacy", "--to", "v1.0.0", "--install-root", str(ROOT), "--check"])
+        self.assertEqual((code, out.getvalue()), (0, core.PENDING + "\n"))
+        self.assertIn(str(self.state / "roster.json"), err.getvalue())
+
+
+class List(Case):
+    """`fleet ls` says once that a migration is pending, and only to a person."""
+
+    def ls(self, terminal):
+        tree = self.state.parent / "tree"
+        if not tree.exists():
+            tree.mkdir()
+            for name in ("bin", "lib"):
+                shutil.copytree(ROOT / name, tree / name, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
+            (tree / "VERSION").write_text("1.0.0\n")
+            engine = tree / "lib/fleet_update_migration.py"  # with the same units as run_it
+            source, count = re.subn(r"(?ms)^UNIT_MODULES = \(.*?\)$", f"UNIT_MODULES = {self.modules!r}", engine.read_text())
+            self.assertEqual(count, 1)
+            engine.write_text(source)
+        command = [str(tree / "bin/fleet"), "ls"]
+        env = {**os.environ, "FLEET_TMUX_SOCKET": "none-" + self.state.parent.name, "TMUX_TMPDIR": str(self.state.parent)}
+        if not terminal:
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+            return result.stdout + result.stderr
+        ours, theirs = pty.openpty()
+        process = subprocess.Popen(command, env=env, stdin=theirs, stdout=theirs, stderr=theirs)
+        os.close(theirs)
+        data = b""
+        while True:
+            try:
+                piece = os.read(ours, 4096)
+            except OSError:  # Linux: the other end is closed
+                break
+            if not piece:
+                break
+            data += piece
+        os.close(ours)
+        process.wait(timeout=60)
+        return data.decode()
+
+    def test_line(self):
+        self.put("state/roster.json", {"WATCH": {"pane": "%1", "cli": "claude", "role": "watch"}})
+        self.assertEqual(self.ls(True).count(core.PENDING), 1)
+        self.assertNotIn("migration", self.ls(False))
+        self.run_it()
+        self.assertNotIn("migration", self.ls(True))
+
+
+class LiveDesks(unittest.TestCase):
+    def check(self, roster, old=None):
+        ctx = SimpleNamespace(roster=lambda: roster, tmux=lambda *args: "%1\n%2", old=old)
+        core.check_live_desks(ctx)
+
+    def test_only_live_desks_count(self):
+        self.check({"ROUTE": {"cli": "claude", "pane": "%1"}, "DECIDE": {"pane": "%2"},
+                    "WATCH": {"cli": "codex", "pane": "%1", "parked": True}, "LEARN": {"cli": "codex", "pane": "%9"},
+                    "worker": {"cli": "kiro", "pane": "%1"}})
+        with self.assertRaisesRegex(core.Refusal, "(?s)ROUTE runs on codex.*AUTH runs on kiro"):
+            self.check({"ROUTE": {"cli": "codex", "pane": "%1"}, "AUTH": {"cli": "kiro", "transport": "acp"}})
+
+    def test_names_the_newer_0_x_release_only_where_to_exists(self):
+        roster = {"ROUTE": {"cli": "codex", "pane": "%1"}}
+        for old, named in ((None, False), ((0, 74, 0), False), ((0, 74, 1), True), ((1, 0, 0), False)):
+            with self.assertRaises(core.Refusal) as caught:
+                self.check(roster, old)
+            self.assertEqual("fleet update --to TAG" in str(caught.exception), named, old)
+
+
+class Settings(Case):
+    def readers(self):
+        switches = fleet_inbox.load_config(str(self.config / "inbox.toml"))
+        live = switches["switches"]["live"] if isinstance(switches, dict) else switches[1]["live"]
+        return {"browser": fleet_browser_job.enabled(), "lanes": fleet_pr_lanes.setup().state, "live": live,
+                "intake": fleet_live_nudge._cfg().get("inbox") is True, "probes": fleet_call_probes.switched_on()}
+
+    def test_the_1_0_readers_see_them_on_and_off_again(self):
+        self.put("state/watch.json", {"prSweep": {"everyMin": 15}})
+        self.put("config/inbox.toml", "[switches]\nmail = false\n")
+        before = self.files()
+        off = {"browser": False, "lanes": "off", "live": False, "intake": False, "probes": False}
+        self.assertEqual(self.readers(), off)
+        self.run_it()
+        self.assertEqual(self.readers(), {"browser": True, "lanes": "on", "live": True, "intake": True, "probes": True})
+        self.assertEqual(self.get("state/pr-poller/schedule.json"), {"intervalSec": 180})
+        written = " ".join(self.files())
+        for never in ("outbox", "account", "lessons", "teams", "messages"):
+            self.assertNotIn(never, written)
+        self.run_it(rollback=True)
+        self.assertEqual((self.readers(), self.files()), (off, before))
+
+    def test_a_choice_is_kept(self):
+        self.put("state/watch.json", {"prSweep": {"lanes": {"state": "draining"}}})
+        self.put("config/browser-jobs.json", {"enabled": False, "idle": "5m"})
+        self.put("state/pr-poller/schedule.json", {"intervalSec": 600})
+        self.put("config/inbox.toml", "[switches]\nlive = false\n")
+        before = self.files()
+        self.run_it()
+        self.assertEqual(self.files(), before)
+
+    def test_live_calls_follow_what_the_human_had(self):
+        self.put("config/inbox.toml", "")
+        for name, value in (("state/roster.json", {"ROUTE": {}}), ("state/desks-off.json", {"LISTEN": {}}),
+                            ("state/desks-off.json", {"INBOX": {}}), ("state/auto.json", {"listen": {"on": False}}),
+                            ("state/live-nudge.json", {"inbox": False})):
+            with self.subTest(name=name, value=value):
+                self.fresh()
+                self.put(name, value)
+                keys = [unit.key for unit in settings.units(core.Ctx(core.Roots(), ROOT, "preview"))]
+                self.assertNotIn("inbox-live", keys)
+                self.assertNotIn("live-calls", keys)
+                self.assertIn("browser-jobs", keys)
+
+    def test_without_a_pr_sweep_nothing_is_turned_on(self):
+        for text in (None, '{"sources": []}', '{"prSweep": null}'):
+            with self.subTest(text=text):
+                self.fresh()
+                if text:
+                    self.put("state/watch.json", text)
+                self.run_it()
+                self.assertEqual(fleet_pr_lanes.setup().state, "off")
+                self.assertFalse(self.path("state/pr-loops.json").exists())
+
+    def test_comments_order_and_strings_stay(self):
+        text = ('{\n  // "prSweep": {"old": 1}\n  "note": "\\"prSweep\\": {",\n'
+                '  "prSweep": {\n    // often\n    "everyMin": 15\n  }\n}\n')
+        toml = "# top\n\n[ switches ] # mine\nchat = false"
+        self.put("state/watch.json", text)
+        self.put("config/inbox.toml", toml)
+        self.run_it()
+        new = self.path("state/watch.json").read_text()
+        for line in text.split("\n"):
+            self.assertIn(line.strip(), new)
+        self.assertEqual(fleet_pr_lanes.setup().state, "on")
+        self.assertIn("# top\n\n[ switches ] # mine\n", self.path("config/inbox.toml").read_text())
+        self.run_it(rollback=True)
+        self.assertEqual(self.path("state/watch.json").read_text(), text)
+        self.assertEqual(self.path("config/inbox.toml").read_text(), toml)
+
+    def test_rollback_keeps_what_came_later(self):
+        self.put("state/watch.json", {"prSweep": {"everyMin": 15}})
+        self.run_it()
+        nudge = self.get("state/live-nudge.json")
+        self.put("state/live-nudge.json", {**nudge, "glob": "~/calls/*"})
+        self.put("config/browser-jobs.json", {"enabled": False})
+        self.run_it(rollback=True)
+        self.assertEqual(self.get("state/live-nudge.json"), {"glob": "~/calls/*"})
+        self.assertEqual(self.get("config/browser-jobs.json"), {"enabled": False})
+
+    def test_unreadable_settings_refuse_with_their_path(self):
+        for name, text in (("config/browser-jobs.json", "{"), ("state/pr-poller/schedule.json", "[]"),
+                           ("state/watch.json", "{"), ("config/inbox.toml", "[switches\n"),
+                           ("state/live-nudge.json", "[]")):
+            with self.subTest(name=name):
+                self.fresh()
+                self.put(name, text)
+                before = self.files()
+                with self.assertRaisesRegex(core.Refusal, os.path.basename(name)):
+                    self.run_it()
+                self.assertEqual(self.files(), before)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

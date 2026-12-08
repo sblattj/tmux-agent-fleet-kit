@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -82,7 +83,7 @@ class Contract(unittest.TestCase):
                  Bad(self.ctx(), "c", "c")]
         with self.assertRaises(core.Refusal) as caught:
             core.preflight_all(units)
-        self.assertEqual(str(caught.exception), "first reason\nc: preflight failed (KeyError); run fleet update again")
+        self.assertEqual(str(caught.exception), "first reason\nc: preflight failed (KeyError); run the update again")
 
     def test_remember_is_saved_at_once(self):
         unit = core.NoOp(self.ctx(), "a", "a")
@@ -157,7 +158,8 @@ class Contract(unittest.TestCase):
         lib = self.tmp / "tree/lib"
         lib.mkdir(parents=True)
         source = (ROOT / "lib/fleet_update_migration.py").read_text()
-        source = source.replace("UNIT_MODULES = ()", 'UNIT_MODULES = ("fleet_migration_fixture",)')
+        source, count = re.subn(r"(?ms)^UNIT_MODULES = \(.*?\)$", 'UNIT_MODULES = ("fleet_migration_fixture",)', source)
+        self.assertEqual(count, 1)
         probe = "    operate = lambda roots, args: preflight_all(planned_units(Ctx(roots, args.install_root, 'preview')))\n"
         source = source.replace('if __name__ == "__main__":\n', 'if __name__ == "__main__":\n' + probe)
         (lib / "fleet_update_migration.py").write_text(source)
@@ -175,7 +177,8 @@ class Contract(unittest.TestCase):
                              "        raise core.Refusal('move /some/file first')\n"
                              "def units(ctx):\n"
                              "    return [Stop(ctx, 'stop', 'stop')]\n")
-        self.assertEqual((result.returncode, result.stderr), (1, "fleet migration: move /some/file first\n"))
+        self.assertEqual((result.returncode, result.stderr.splitlines()[0]), (1, "fleet migration: move /some/file first"))
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_missing_module_refuses(self):
         result = self.script(None)
