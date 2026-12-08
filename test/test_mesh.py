@@ -622,6 +622,15 @@ class TestReopen(MeshBase):
         self.assertEqual(self.inbox_lines("cx")[0]["text"], "stuck")
         self.assertFalse(os.path.exists(self.codex + ".argv"), "no wake after a failed reopen")
 
+    def test_failed_reopen_shows_the_fail_line_before_notices(self):
+        """Issue #473: a long WARN ahead of the FAIL line must not fill the 200 characters the reason is cut to."""
+        self._saved.setdefault("FAKE_FLEET_ERR", os.environ.get("FAKE_FLEET_ERR"))
+        os.environ["FAKE_FLEET_FAIL"] = "1"
+        os.environ["FAKE_FLEET_ERR"] = "WARN no node for cx: " + "x" * 190 + "\nFAIL tmux new-window failed: no space"
+        ok, detail = mesh.reopen("cx")
+        self.assertFalse(ok)
+        self.assertIn("exit 3: FAIL tmux new-window failed: no space", detail)
+
     def test_missing_fleet_bin_is_a_failed_reopen(self):
         os.environ["FLEET_BIN"] = os.path.join(self.bin, "nonexistent")
         res = mesh.deliver("alpha", "cx", "x")

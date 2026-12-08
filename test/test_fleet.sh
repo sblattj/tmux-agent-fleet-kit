@@ -18,7 +18,8 @@ export FLEET_DIR=$T
 export FLEET_NO_DESKS=1  # issue #9: lanes here launch into a scratch fleet with no desks on purpose; desks tests opt back in
 export FLEET_CONFIG_DIR=$T/config  # issue #87: never read the host's mcp.json (direct MCP servers per role)
 export FLEET_STOP_WAIT=0  # the stub CLIs never exit on their own, so any grace only runs out before the TERM (#290)
-mkdir -p "$FLEET_STATE"
+mkdir -p "$FLEET_STATE" "$T/nodebin"
+printf '#!/bin/sh\n' > "$T/nodebin/node"; chmod +x "$T/nodebin/node"; PATH=$PATH:$T/nodebin  # issue #473: no node lookup, on any host
 # issue #100: lane wrappers (launch/<name>.sh) outlive the server's SIGHUP since v0.23.0, and the stub CLI under
 # each sleeps 300 s; left running, they fail the next run's resume checks. The helper is shared since #110.
 . "$(dirname "$0")/reap_run_procs.sh"

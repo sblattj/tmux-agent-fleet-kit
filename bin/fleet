@@ -244,7 +244,7 @@ done
 BINDIR=$(cd "$(dirname "$SELF")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
 . "$ROOT/lib/fleet_cli_bin.sh"  # fleet_cli_bin: FLEET_<CLI>_BIN, PATH, then the standard install dirs (issue #125)
-. "$ROOT/lib/fleet_node_candidates.sh"  # node_candidates: PATH, fnm, nvm, Homebrew (issues #127, #473)
+. "$ROOT/lib/fleet_node_candidates.sh"  # fleet_node_find: the login shell's node, else fnm, nvm, Homebrew (#473)
 . "$ROOT/lib/fleet_tmux_pane.sh"  # tm_new_pane: a pane tmux fails to fork is retried for FLEET_PANE_RETRY s (#190)
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
@@ -887,6 +887,9 @@ cmd_launch() {
   fi
 
   [ "$dry" = 1 ] || lock_lane_command "$name" "$SELF" launch "${original_argv[@]}"
+  # issue #473: fleet desks up looks for node once for all its desks. Read after the line above (it runs this script
+  # again) and dropped before any tmux server starts, so no lane inherits it.
+  local node_found=${FLEET_NODE_FOUND:-}; unset FLEET_NODE_FOUND
   local move_stage= move_resume=
   if [ "${FLEET_MOVE_STAGE:-}" -ef "$STATE/moves/$name/roster.json" ] && lane_lock_inherited "$name"; then
     move_stage=$FLEET_MOVE_STAGE move_resume=${FLEET_MOVE_RESUME:-}
@@ -1517,16 +1520,19 @@ export FLEET_TMUX_GUARD=0"
   # issue #473: a pane gets the PATH of the process that ran fleet. When that has no node (ssh -T, a scheduled job), add
   # the dir of the node the login shell finds, else the first of node_candidates (an fnm or nvm set up only in .zshrc).
   # It goes last, so the shim dir stays first and nothing is shadowed. Looked up again at every launch, never stored.
-  local nodedir= pathset=0
+  local nodedir= nodemsg= pathset=0
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != PATH ] || pathset=1; done
   if [ "$pathset" = 0 ] && ! type -P node >/dev/null; then
-    if ! nodedir=$(python3 "$ROOT/lib/fleet_login_node.py" 2>/dev/null); then
-      nodedir=$(node_candidates | head -1 || true); nodedir=${nodedir%/node}
-      if [ -n "$nodedir" ]; then
-        printf 'node for %s: %s (from the list of fnm, nvm and Homebrew installs; the login shell gave none)\n' "$name" "$nodedir" >&2
-      else
-        printf 'WARN no node for %s: none on PATH, in the login shell, or in fnm, nvm or Homebrew; the lane starts without it (fix: add its dir to PATH in a login shell file, or pass --env PATH=...)\n' "$name" >&2
-      fi
+    [ -n "$node_found" ] || node_found=$(fleet_node_find "$ROOT/lib")
+    case $node_found in
+      "login "*) nodedir=${node_found#login } ;;
+      "list "*) nodedir=${node_found#list }
+        nodemsg="node for $name: $nodedir (from the list of fnm, nvm and Homebrew installs; the login shell gave none)" ;;
+      *) nodemsg="WARN no node for $name: none on PATH, in the login shell, or in fnm, nvm or Homebrew; the lane starts without it (fix: add its dir to PATH in a login shell file, or pass --env PATH=...)" ;;
+    esac
+    if [ -n "$nodemsg" ]; then
+      printf '%s\n' "$nodemsg" >&2
+      [ "$dry" = 1 ] || flog "$name $nodemsg"  # a reopen for a message shows its output to nobody
     fi
     [ -z "$nodedir" ] || prpath="$prpath
 command -v node >/dev/null 2>&1 || export PATH=\"\$PATH\":$(printf '%q' "$nodedir")"

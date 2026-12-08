@@ -1879,6 +1879,10 @@ def reopen(to):
     if p.returncode != 0:
         out = (p.stderr or p.stdout or "").strip()
         # issue #337: the launcher's "already live" refusal can sit past the 200-char cut, behind a WARN line
+        # issue #473: the same for any reason, so the FAIL line goes first and the notices before it last
+        lines = out.splitlines()
+        at = next((i for i, l in enumerate(lines) if l.startswith("FAIL ")), 0)
+        out = "\n".join(lines[at:] + lines[:at])
         tag = ALREADY_LIVE + ": " if (" is already live " in out or " is already live (" in out) else ""
         return False, "%sexit %d: %s" % (tag, p.returncode, out[:200])
     return True, "ok"

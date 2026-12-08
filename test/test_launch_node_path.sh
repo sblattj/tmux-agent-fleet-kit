@@ -19,6 +19,7 @@ mkdir -p "$UN" "$T/sys" "$T/tools" "$T/work" "$T/state" "$H/.config/fleet"
 cleanup() {
   local rc=$?
   kill_own_tmux "$SOCK" || rc=1
+  for p in $(pgrep -f "^sleep [789]$$\$"); do kill "$p" 2>/dev/null; done  # a failed "nothing is left running" check
   reap_run_procs "$T"; rm -rf "${T:?}"
   exit "$rc"
 }
@@ -39,19 +40,20 @@ S
 # the login shell is bash here (on every host), its profile adds the node dir, prints noise and sets a variable
 printf 'echo welcome\nexport LOGIN_ONLY=leak\nexport PATH="$HOME/user node/bin:$PATH"\n' > "$H/.bash_profile"
 printf '#!/bin/sh\necho ran >> %q\nexit 1\n' "$T/none.ran" > "$T/sh-none"
-printf '#!/bin/sh\nsleep 120\n' > "$T/sh-hang"
-printf '#!/bin/sh\necho /nonexistent/bin/node\necho node\n' > "$T/sh-bogus"
+printf '#!/bin/sh\necho ran >> %q\nsleep 7%s\n' "$T/hang.ran" "$$" > "$T/sh-hang"  # an argument no other process has
+printf '#!/bin/sh\necho ran >> %q\neval "${3%%%%;*}"\necho /nonexistent/bin/node\necho node\n' "$T/bogus.ran" > "$T/sh-bogus"
 chmod +x "$T"/tools/* "$UN/node" "$T/sys/node" "$T/cli" "$T"/sh-*
 
 BASE=$T/tools:/usr/bin:/bin:/usr/sbin:/sbin
-P=$BASE SH=/bin/bash
+P=$BASE SH=/bin/bash AC= LIMIT=2
 fleet() {
-  env -i HOME="$H" USER="$(id -un)" TERM=xterm-256color TMPDIR="$T" PATH="$P" SHELL="$SH" \
+  env -i HOME="$H" USER="$(id -un)" TERM=xterm-256color TMPDIR="$T" PATH="$P" SHELL="$SH" FLEET_ACCOUNT_SHELL="${AC:-$SH}" \
     FLEET_STATE="$T/state" FLEET_TMUX_SOCKET="$SOCK" FLEET_TMUX_SESSION=np FLEET_NO_DESKS=1 FLEET_STOP_WAIT=0 \
-    FLEET_SIDE_WATCH_SPAWN=0 FLEET_CDP_URL=http://127.0.0.1:1 FLEET_NODE_PROBE_TIMEOUT=2 FLEET_CDP_BREW_PREFIXES="$T/brew" \
+    FLEET_SIDE_WATCH_SPAWN=0 FLEET_CDP_URL=http://127.0.0.1:1 FLEET_NODE_PROBE_TIMEOUT="$LIMIT" FLEET_CDP_BREW_PREFIXES="$T/brew" \
     FLEET_CLAUDE_BIN="$T/cli" FLEET_CODEX_BIN="$T/cli" FLEET_OPENCODE_BIN="$T/cli" FLEET_KIRO_BIN="$T/cli" FLEET_AGY_BIN="$T/cli" \
-    "$FLEET" "$@" 2>&1
+    $VIA "$FLEET" "$@" 2>&1
 }
+VIA=  # a command in front of fleet (the interrupted launches)
 FAILS=0
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
 t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); fi; }
@@ -109,8 +111,8 @@ fi
 # not POSIX: fish takes -l -c and command -v; tcsh refuses -l with other flags
 cat > "$T/sh-fish" <<'S'
 #!/bin/sh
-[ "$1 $2 $3" = "-l -c command -v node" ] || { echo "fish: unsupported syntax: $*"; exit 127; }
-echo "$HOME/user node/bin/node"
+case "$1 $2 $3" in "-l -c echo fleet-node-"*"; command -v node") ;; *) echo "fish: unsupported syntax: $*"; exit 127 ;; esac
+eval "${3%%;*}"; echo "$HOME/user node/bin/node"
 S
 chmod +x "$T/sh-fish"
 SH=$T/sh-fish; out=$(start F1)
@@ -130,6 +132,83 @@ for s in hang tcsh; do
 done
 SH=/bin/bash; out=$(start L1)
 eq "the login shell's node comes before the list" "$UN/node" "$(seen L1 node)"
+
+# ---- (2c) startup text with no newline at its end, a profile's background job, an interrupted launch
+gone() { # sleep-argument -> 0 once no such sleep runs
+  local i; for i in $(seq 20); do pgrep -f "sleep $1\$" >/dev/null || return 0; sleep 0.1; done; return 1
+}
+mv "$H/.bash_profile" "$T/bash_profile.off"; mv "$H/.local/share/fnm" "$T/fnm.off"
+for s in bash zsh; do
+  [ -x "/bin/$s" ] || { echo "SKIP $s title escape: no /bin/$s"; continue; }
+  f=$H/.bash_profile; [ "$s" = bash ] || f=$H/.zprofile
+  printf 'printf "\\033]0;term\\007"\nsleep 8%s &\nexport PATH="$HOME/user node/bin:$PATH"\n' "$$" > "$f"
+  SH=/bin/$s; out=$(start "T$s")
+  eq "$s: a title escape with no newline does not hide node" "$UN/node" "$(seen "T$s" node)"
+  t "$s: a background job of the profile is stopped" gone "8$$"
+  rm -f "$f"
+done
+sleep "9$$" & ctl=$!
+if gone "9$$"; then echo "FAIL control: gone() misses a running sleep"; FAILS=$((FAILS+1)); else echo "PASS control: gone() sees a running sleep"; fi
+kill "$ctl"; wait "$ctl" 2>/dev/null
+# python starts it: a background job of this script would ignore SIGINT
+cat > "$T/interrupt.py" <<'S'
+import os, signal, subprocess, sys, time
+ran, sig = sys.argv[1], getattr(signal, sys.argv[2])
+p = subprocess.Popen(sys.argv[3:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+end = time.time() + 30
+while not os.path.exists(ran) and time.time() < end:
+    time.sleep(0.05)
+time.sleep(0.3)
+os.killpg(p.pid, sig)
+try:
+    p.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    sys.exit("still running 10 s after " + sys.argv[2])
+S
+VIA=; LIMIT=60 SH=$T/sh-hang
+for s in SIGINT SIGTERM SIGHUP; do
+  rm -f "$T/hang.ran"; VIA="python3 $T/interrupt.py $T/hang.ran $s"
+  out=$(start "I$s"); rc=$?
+  t "$s during the lookup: the launch ends" test "$rc" = 0
+  t "$s during the lookup: the login shell was running" test -e "$T/hang.ran"
+  t "$s during the lookup: nothing is left running" gone "7$$"
+  t "$s during the lookup: no lane was started" test ! -e "$T/state/I$s.seen"
+done
+VIA=; LIMIT=2
+
+# ---- (2d) cron sets SHELL=/bin/sh: the account's own shell is asked too, within one time limit
+mv "$T/bash_profile.off" "$H/.bash_profile"
+SH=/bin/sh AC=/bin/bash; out=$(start A1)
+eq "SHELL=/bin/sh: the account's shell is asked" "$UN/node" "$(seen A1 node)"
+SH=$T/no-such-shell; out=$(start A2)
+eq "a SHELL that does not exist: the account's shell is asked" "$UN/node" "$(seen A2 node)"
+SH=$T/sh-hang LIMIT=6; out=$(start A3)
+eq "a SHELL that hangs: the account's shell still gets its turn" "$UN/node" "$(seen A3 node)"
+probe_s() { # seconds the lookup takes
+  SHELL=$SH FLEET_ACCOUNT_SHELL=$AC FLEET_NODE_PROBE_TIMEOUT=$LIMIT HOME=$H python3 - "$KIT/lib/fleet_login_node.py" <<'S'
+import subprocess, sys, time
+t = time.time(); subprocess.call([sys.executable, sys.argv[1]], stdout=subprocess.DEVNULL); print(int(time.time() - t))
+S
+}
+cp "$T/sh-hang" "$T/sh-hang2"; AC=$T/sh-hang2 LIMIT=4; s=$(probe_s)
+t "two shells that hang share one limit of 4 s (took $s)" test "$s" -ge 3 -a "$s" -lt 8
+ash=$(python3 -c 'import os,pwd; print(os.path.basename(pwd.getpwuid(os.getuid()).pw_shell))')
+case $ash in
+  bash|zsh) cp "$H/.bash_profile" "$H/.zprofile"
+    got=$(env -i HOME="$H" SHELL=/bin/sh PATH="$BASE" python3 "$KIT/lib/fleet_login_node.py")
+    eq "the account's shell comes from the account ($ash)" "$UN" "$got"; rm -f "$H/.zprofile" ;;
+  *) echo "SKIP the account's own shell is $ash" ;;
+esac
+SH=/bin/bash AC= LIMIT=2
+
+# ---- (2e) the list skips what can't be used
+mkdir -p "$T/dirnode/node" "$T/co:lon/fnm/node-versions/v22.0.0/installation/bin"
+cp "$UN/node" "$T/co:lon/fnm/node-versions/v22.0.0/installation/bin/node"
+mv "$T/fnm.off" "$H/.local/share/fnm"
+got=$(env -i HOME="$H" PATH="$T/dirnode:$BASE" FNM_DIR="$T/co:lon/fnm" FLEET_CDP_BREW_PREFIXES="$T/brew" \
+  bash -c '. "$1/lib/fleet_node_candidates.sh"; node_candidates' _ "$KIT" | head -1)
+eq "the list skips a directory named node and a dir with a colon" "$FNM/node" "$got"
 
 # ---- (3) an explicit --env PATH wins
 out=$(start E1 --env "PATH=$T/sys:$BASE")
@@ -151,10 +230,14 @@ fleet stop R1 >/dev/null; rm -f "$T/state/R1.seen"
 mv "$H/.local/share/fnm" "$T/fnm.off"; SH=$T/sh-none
 out=$(fleet reopen R1 --no-proof)
 t "reopen with no node anywhere: the warning is shown" has "$out" "$WARN for R1"
+t "reopen with no node anywhere: the warning is in fleet.log" grep -q " R1 $WARN for R1" "$T/state/log/fleet.log"
 eq "reopen with no node anywhere: the lane still starts" "$KIT/lib/pr-shim" "$(seen R1 first)"
 out=$(fleet desks up --only DECIDE --no-proof)
 t "desk start with no node anywhere: the warning is shown" has "$out" "$WARN for DECIDE"
 eq "desk start with no node anywhere: the desk still starts" "$KIT/lib/pr-shim" "$(seen DECIDE first)"
+rm -f "$T/bogus.ran"; SH=$T/sh-bogus; out=$(fleet desks up --only WATCH,LEARN --no-proof)
+t "two desks in one run: both warn" bash -c 'case $1 in *"$2 for WATCH"*) case $1 in *"$2 for LEARN"*) exit 0 ;; esac ;; esac; exit 1' _ "$out" "$WARN"
+eq "two desks in one run: the login shell is asked once" 1 "$(grep -c ran "$T/bogus.ran")"
 mv "$T/fnm.off" "$H/.local/share/fnm"; SH=/bin/bash
 fleet desks up --only ROUTE --no-proof >/dev/null
 eq "desk start from a bare PATH finds the login shell's node" "$UN/node" "$(seen ROUTE node)"

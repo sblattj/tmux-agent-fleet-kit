@@ -107,6 +107,7 @@ usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 tm() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" "$@"; else tmux "$@"; fi; }
 . "$BINDIR/../lib/fleet_tmux_pane.sh"  # tm_new_pane: bounded retry of a pane tmux fails to fork (#190)
+. "$BINDIR/../lib/fleet_node_candidates.sh"  # fleet_node_find (issue #473)
 roster_get() { [ -s "$ROSTER" ] || return 0; jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$ROSTER" 2>/dev/null || true; }
 . "$BINDIR/../lib/fleet_pane_owner.sh"  # issue #388: lane_alive, never a pane id alone
 live() { lane_alive "$1" --no-dead; } # name -> 0 when its roster pane is live and still its own
@@ -326,6 +327,10 @@ resumable() { # desk -> its roster session id when it can be resumed (claude: th
   printf '%s' "$sid"
 }
 
+NODE_FOUND=
+find_node_once() { # issue #473: one look for every desk of this run; a login shell that hangs costs its bound once
+  [ "$dry" = 1 ] || [ -n "$NODE_FOUND" ] || type -P node >/dev/null || NODE_FOUND=$(fleet_node_find "$BINDIR/../lib")
+}
 launch_desk() { # desk [extra fleet launch args...]
   local d=$1 r b text hf sid dcli dmodel wk ws dm reuse= deff=; shift
   local cli_key=planned_cli_$d
@@ -346,7 +351,8 @@ launch_desk() { # desk [extra fleet launch args...]
       echo "$d resumes its own session $sid"
       # --no-desks: the desks are what this run brings up, so a resumed desk must not ask for them first
       local rp=; [ "$d" != "$reopen" ] || rp=$rprompt  # issue #246: the re-arm prompt reaches the reopened desk only
-      run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dmodel:+--model "$dmodel"} ${rp:+--resume-prompt "$rp"} --no-desks --role "$r" "$@" "$d" resume "$sid"
+      find_node_once
+      FLEET_NODE_FOUND=$NODE_FOUND run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dmodel:+--model "$dmodel"} ${rp:+--resume-prompt "$rp"} --no-desks --role "$r" "$@" "$d" resume "$sid"
       [ "$d" != WATCH ] || watch_launched=1
       case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|INBOX) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
       [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true
@@ -375,7 +381,8 @@ launch_desk() { # desk [extra fleet launch args...]
     echo "$d picks up handoff $hf"
   fi
   if [ "$dry" = 1 ] && [ -z "$effort$reuse" ]; then deff=$(role_val "$r" effort); fi
-  run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dm:+--model "$dm"} ${deff:+--effort "$deff"} ${reuse:+"$reuse"} --role "$r" "$@" "$d" desk "$text"
+  find_node_once
+  FLEET_NODE_FOUND=$NODE_FOUND run "$FLEET" launch --cli "$dcli" "${lopts[@]}" ${dm:+--model "$dm"} ${deff:+--effort "$deff"} ${reuse:+"$reuse"} --role "$r" "$@" "$d" desk "$text"
   [ "$d" != WATCH ] || watch_launched=1
   case $d in ROUTE|DECIDE|AUTH) deska_launched=1 ;; WATCH|LEARN|INBOX) deskb_launched=1 ;; LISTEN|BROWSE|OUTBOX) deskc_launched=1 ;; esac
   [ "$dry" = 1 ] || tsoft "$d tag" set-option -p -t "$(roster_get "$d" pane)" @fleet-desk "$r" || true

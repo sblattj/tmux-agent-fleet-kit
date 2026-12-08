@@ -35,6 +35,8 @@ PY=$(command -v python3) JQ=$(command -v jq)
 export HOME=$T/home FLEET_STATE=$T/state FLEET_DIR=$T FLEET_NO_DESKS=1 FLEET_TMUX_SOCKET=prshim-$$ FLEET_TMUX_SESSION=prshim
 export FLEET_AGY_HOME=$T/agy-home FLEET_BROWSER_GUARD=0 STUB_LOG=$T/log
 mkdir -p "$HOME" "$FLEET_STATE" "$T/realbin" "$T/userbin" "$T/clis" "$STUB_LOG" "$FLEET_AGY_HOME"
+mkdir -p "$T/nodebin"; printf '#!/bin/sh\n' > "$T/nodebin/node"; chmod +x "$T/nodebin/node"
+PATH=$PATH:$T/nodebin  # issue #473: the launcher looks for no node and adds no dir to the lane's PATH, on any host
 L=$FLEET_STATE/pr-ledger.jsonl
 printf 'Open the PR.\n' > "$T/prompt.txt"
 
