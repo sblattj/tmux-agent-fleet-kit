@@ -624,7 +624,8 @@ def _row(d):
 
 
 def _alive(r):
-    return bool(r) and r.get("status") == "running" and _side().pid_alive(r.get("pid"))
+    return (bool(r) and r.get("status") == "running" and _side().pid_alive(r.get("pid"))
+            and _side().whose(r) is not False)  # issue #494: the pid can be another process by now
 
 
 def cmd_start(argv):
@@ -727,6 +728,8 @@ def cmd_stop(argv):
     if not _alive(r):
         print("OK feed %s is not running" % a.name)
         return
+    if _side().whose(r) is not True:
+        raise FeedError("can't confirm that pid %s is still feed %s, so it was left alone; look at it with ps" % (r["pid"], a.name))
     try:
         os.killpg(int(r["pid"]), signal.SIGTERM)  # the child leads its own session (fleet side run)
     except OSError:

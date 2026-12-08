@@ -108,15 +108,13 @@ def _sig(path):
         return None
 
 
-def _tree(pid):
-    """pid and its live descendants (from one ps snapshot)."""
-    t = usage_mod._ps()
-    out, todo = [pid], [pid]
-    while todo and t:
-        for k in t["kids"].get(todo.pop(), ()):
-            if k not in out:
-                out.append(k)
-                todo.append(k)
+def _tree(pid, t):
+    """{pid: start} of pid and its live descendants in one fleet_acp_host.proc_table()."""
+    out, todo = {}, [pid]
+    while todo:
+        p = todo.pop()
+        out[p] = t[p][2]
+        todo += [c for c in t if t[c][0] == p and c not in out]
     return out
 
 
@@ -128,22 +126,41 @@ def _kill(pids, sig):
             pass
 
 
-def enforce_bound(pid, grace):
-    """SIGTERM the run's tree, wait up to `grace`, then SIGKILL whatever is left. Returns True when the root died."""
-    pids = _tree(pid)
+def running(row):
+    """The row's run is alive. False also when its pid is another process now (issue #494)."""
+    return alive(row.get("pid")) and _side().whose(row) is not False
+
+
+def enforce_bound(row, grace):
+    """SIGTERM the run's tree, wait up to `grace`, then SIGKILL whatever is left of it. Returns True when the root died,
+    False when it still runs, and None when the pid can't be confirmed as the run's: then nothing was signalled."""
+    import fleet_acp_host as host
+    errors, pid = (OSError, ValueError, subprocess.SubprocessError), row.get("pid")
+    try:
+        t = host.proc_table()
+    except errors:
+        return None
+    mine = _side().whose(row, t)
+    if mine is not True:
+        return None if mine is None else True
+    pids = _tree(pid, t)
     _kill(pids, signal.SIGTERM)
     end = time.time() + grace
     while time.time() < end:
         if not alive(pid):
             break
         time.sleep(0.1)
-    left = [p for p in pids if alive(p)]
+    try:
+        t = host.proc_table()
+    except errors:
+        return not running(row)
+    left = [p for p in pids if p in t and t[p][2] == pids[p]]
     if left:
         _kill(left, signal.SIGKILL)
         end = time.time() + 2
         while time.time() < end and alive(pid):
             time.sleep(0.05)
-    return not alive(pid)
+    return not running(row)
 
 
 def message(r):
@@ -152,10 +169,11 @@ def message(r):
     end = probe.to_epoch(r.get("endedAt")) or time.time()
     head = " ".join(str(x) for x in ("side", r.get("id"), r.get("host") or "?", r.get("model")) if x)
     helpers = max(0, int(r.get("children") or 0) - 1)
-    return "%s %s in %s (bound %s), %s tok in / %s out, %d helper proc%s; result %s; log %s" % (
+    note = "; pid %s was left alone and may still run" % r.get("pid") if r.get("status") == "orphan" else ""
+    return "%s %s in %s (bound %s), %s tok in / %s out, %d helper proc%s; result %s; log %s%s" % (
         head, r.get("status"), dur(end - start) if start else "?", dur(r.get("boundSec") or 0),
         usage_mod.human_tokens(r.get("tokensIn")), usage_mod.human_tokens(r.get("tokensOut")),
-        helpers, "" if helpers == 1 else "s", r.get("result") or "-", r.get("log") or "-")
+        helpers, "" if helpers == 1 else "s", r.get("result") or "-", r.get("log") or "-", note)
 
 
 def finish(id, status, max_children, ident=None):
@@ -262,7 +280,7 @@ def _loop(id, row):
         if ach_st:
             status = ach_st
             break
-        if not alive(pid) and not supervisor_records(row):
+        if not running(row) and not supervisor_records(row):
             status = "done" if row.get("source") != "ach" else "failed"  # ach died before writing a final status
             break
         # A stable result file ends a `fleet side start` row whose pid may linger after the result is written.
@@ -272,9 +290,10 @@ def _loop(id, row):
             status = "done"
             break
         if time.time() > start + bound:
-            ok = enforce_bound(pid, grace)
-            mesh.log("side watch %s: bound %ss passed; killed=%s" % (id, bound, ok))
-            status = "timeout"
+            ok = enforce_bound(row, grace)
+            mesh.log("side watch %s: bound %ss passed; %s" % (id, bound, "killed=%s" % ok if ok is not None else
+                     "can't confirm that pid %s is still this run, so it was left alone" % pid))
+            status = "timeout" if ok is not None else "orphan"
             break
         if time.time() > self_deadline:
             mesh.log("side watch %s: own bound passed; giving up" % id)

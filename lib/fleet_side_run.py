@@ -198,8 +198,10 @@ def supervise():
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, fwd)
 
+    start = side.proc_start(pid)
+
     def point(r):
-        r.update(pid=pid, supervisorPid=os.getpid())
+        r.update(pid=pid, pidStart=start, supervisorPid=os.getpid())
         return r
     side.update(sid, point)
     try:

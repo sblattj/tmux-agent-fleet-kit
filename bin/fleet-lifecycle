@@ -1999,7 +1999,20 @@ cmd_park() {
         ''|off) die "$name is a standing desk (role $(roster_get "$name" role)) and is never parked; to retire it: fleet handoff $name, then fleet stop $name (set idle_park in roles.toml to let it idle-park); fleet desks off $name turns it off until fleet desks on" ;;
       esac ;;
   esac; fi
-  case $(roster_get "$name" status) in parked|archived) echo "OK $name already $(roster_get "$name" status)"; return 0 ;; esac
+  case $(roster_get "$name" status) in parked|archived)
+    v=$(roster_get "$name" status)
+    if [ "$(roster_get "$name" transport)" = acp ]; then  # issue #494: a failed reopen can leave its host or agent running
+      local brc=0
+      res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name") || brc=$?
+      case $brc in
+        3) ;;
+        0) flog "$name was already $v, its host or agent still ran and was ended"
+           echo "OK $name already $v (its host or agent still ran and was ended)"; return 0 ;;
+        *) die "$name is marked $v, but its stop is not confirmed: $res" ;;
+      esac
+    fi
+    echo "OK $name already $v"; return 0 ;;
+  esac
   if [ "$force" = 0 ]; then  # issue #115: a loop lane is not parked while its PR waits on us
     prl=$(python3 "$HERE/../lib/fleet_pr_loop.py" lane-state "$name" 2>/dev/null || true)
     # issue #273: unless the lane's goal ended on GOAL WAIT (idle until an answer or a wake, which reopen it)
@@ -2045,6 +2058,12 @@ cmd_park() {
     cjson=$(jq -n --arg t "$(now)" '$t')
     flog "$name compacted (finished compactions: $after)"
     echo "OK compacted $name"
+  fi
+  if [ "$(roster_get "$name" transport)" = acp ] && [ -f "$STATE/acp/$name.handoff.json" ]; then
+    # issue #494: a lane that is in its native TUI is not parked, and that has to show before its side runs are stopped
+    local crc=0
+    res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name" --check) || crc=$?
+    case $crc in 0|3) ;; *) rm -f "${STATE:?}/parking/${name:?}"; die "$name not parked: $res" ;; esac
   fi
   # side runs follow the parent (issue #18); a failure here warns and never blocks the park
   python3 "$HERE/../lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2

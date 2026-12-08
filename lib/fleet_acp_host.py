@@ -21,6 +21,9 @@ Files, all under $FLEET_STATE/acp/:
   NAME.perm.jsonl    every session/request_permission and the answer the host gave
   NAME.status.json   hostPid, agentPid (hostStart, agentStart: when each started, see proc_table), sessionId, state, turn, queue, lastStop, startedAt, configErrors
   NAME.host.log      the host's own lines; NAME.stderr the agent's stderr
+  NAME.agent         the host holds it open with a shared lock and the agent inherits that at its start, so the agent can
+                     be found when its host died before it saved the agent's pid (issue #494). A launch removes the
+                     old file, so it only ever leads to the last start's agent
   <sid>.writer       the one-writer lock (design 2.4, #298): flock held by the host for as long as it owns the session,
                      or by a `fleet acp handoff` TUI; JSON {pid, kind: host|tui, name, sessionId, since}
 
@@ -85,7 +88,8 @@ def now():
 def paths(name):
     b = os.path.join(acp_dir(), name)
     return {"config": b + ".config.json", "sock": b + ".sock", "frames": b + ".frames.jsonl",
-            "perm": b + ".perm.jsonl", "status": b + ".status.json", "log": b + ".host.log", "stderr": b + ".stderr"}
+            "perm": b + ".perm.jsonl", "status": b + ".status.json", "log": b + ".host.log", "stderr": b + ".stderr",
+            "agent": b + ".agent", "handoff": b + ".handoff.json"}
 
 
 def short_sock(path):
@@ -288,6 +292,81 @@ def whose(t, pid, start, latest):
     return False if process_matches(pid, latest) is False else None
 
 
+def lock_held(path):
+    """Does a process still hold a lock on this file?"""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def holders(path):
+    """The pids that have this file open, [] when that can't be read."""
+    if os.path.exists("/proc/self/fd"):
+        out, want = [], os.stat(path)
+        for p in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                for fd in os.listdir("/proc/%s/fd" % p):
+                    try:
+                        s = os.stat("/proc/%s/fd/%s" % (p, fd))
+                    except OSError:
+                        continue
+                    if (s.st_dev, s.st_ino) == (want.st_dev, want.st_ino):
+                        out.append(int(p))
+                        break
+            except OSError:
+                continue  # it ended, or it is another user's
+        return out
+    for lsof in ("/usr/sbin/lsof", "lsof"):
+        try:
+            r = subprocess.run([lsof, "-t", "--", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=20)
+            return [int(p) for p in r.stdout.split()]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    return []
+
+
+def unsaved_agent(name, t):
+    """(agent pid, doubt) when the host is gone and never saved its agent's pid. The agent inherited the host's lock on
+    NAME.agent at its start, so whoever still holds that came from this lane's host."""
+    p = paths(name)["agent"]
+    if not lock_held(p):
+        return None, None
+    have = [x for x in holders(p) if x in t]
+    lead = [x for x in have if t[x][1] == x]
+    if len(lead) == 1 and all(t[x][1] == lead[0] for x in have):
+        return lead[0], None
+    return None, "pid %s, which has %s open," % (" ".join(map(str, have)), p) if have else "the process that has %s open" % p
+
+
+def handed_off(name, t):
+    """What says that NAME's session is in its native TUI (fleet acp handoff), or None. The writer lock is what counts: the
+    TUI inherits it. Before and after the TUI it is the handoff's own process, which opens the host again at the end."""
+    h = read_json(paths(name)["handoff"])
+    state, pid, at = h.get("state"), h.get("pid"), h.get("at")
+    sid = h.get("sessionId")
+    w = writer_info(sid) if sid else {}
+    # failed: the handoff saw its TUI exit, and only a process the TUI left behind has the lock
+    if w.get("held") and w.get("kind") == "tui" and w.get("name") == name and state != "failed":
+        return "pid %s" % (" ".join(str(x) for x in holders(writer_path(sid)) if x in t) or w.get("pid"))
+    if state == "starting" and pid is None:
+        from fleet_lane_view import RECORD_ERRORS
+        try:
+            return "just starting" if 0 <= time.time() - os.stat(paths(name)["handoff"]).st_mtime < 180 else None
+        except RECORD_ERRORS:
+            return None
+    if state in ("starting", "tui", "reopening") and whose(t, pid, h.get("pidStart"), at) is not False:
+        return "pid %s" % pid
+    return None
+
+
 def find_procs(name):
     """(table, status, host pid, agent pid, doubt). A pid is returned only when it is confirmed as this lane's: the host
     by its answer on the socket, the session's writer lock or its start; the agent as the host's child or by its start.
@@ -322,6 +401,9 @@ def find_procs(name):
         # a leader that is gone or a zombie leaves its group to the host, which still runs
         if saved and (saved not in t or t[saved][0] == host):
             agent = saved
+    elif not saved:
+        agent, doubt = unsaved_agent(name, t)
+        return t, st, None, agent, doubt
     else:
         mine = whose(t, saved, st.get("agentStart"), began + 60 if type(began) in (int, float) else row.get("at"))
         if mine is None and st.get("state") != "stopped":
@@ -341,6 +423,11 @@ def end(name, check=False, tree=False):
     if doubt:
         return 1, "can't confirm that %s still belongs to %s, so nothing was ended. Look at it with ps: a retry says the same while " \
                   "that process runs, so if it is %s's, end it yourself, then retry" % (doubt, name, name)
+    if not host:
+        tui = handed_off(name, t)
+        if tui:
+            return 1, "its session is handed off to the native TUI (%s), so nothing was ended. Exit the TUI and wait for the " \
+                      "handoff to finish, then retry" % tui
     if not host and not agent:
         return 3, ""
     if check:
@@ -1086,10 +1173,12 @@ class Host:
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         self.write_status()
         self.log("starting %s in %s" % (shlex.join(argv), self.cfg.get("cwd")))
+        afd = os.open(self.p["agent"], os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(afd, fcntl.LOCK_SH)  # shared: an agent an earlier host left behind doesn't block this one
         self.agent = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=open(self.p["stderr"], "a"), cwd=self.cfg.get("cwd") or None, env=env,
                                       encoding="utf-8", errors="replace",  # one bad byte must not end the reader
-                                      bufsize=1, start_new_session=True)
+                                      bufsize=1, start_new_session=True, pass_fds=(afd,))
         self.agent_start = proc_start(self.agent.pid)
         threading.Thread(target=self.reader, daemon=True).start()
         self.write_status()

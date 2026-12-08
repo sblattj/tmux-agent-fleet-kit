@@ -642,7 +642,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
   printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
   printf '%s\n' "$acpcfg" > "$adir/$name.config.json"
-  rm -f "$adir/$name.status.json"
+  rm -f "$adir/$name.status.json" "$adir/$name.agent"
   wpid=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" spawn "$name" "$sh") || die "could not start the ACP host for $name"
   poll 'st=$(jq -r ".state // empty" "$adir/$name.status.json" 2>/dev/null); case $st in ready|failed|stopped) true ;; *) false ;; esac' "${FLEET_ACP_START_T:-180}" || true
   if [ "$st" != ready ]; then

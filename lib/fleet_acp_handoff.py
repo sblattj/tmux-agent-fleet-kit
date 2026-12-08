@@ -14,7 +14,7 @@
                                             has a successor (0 = one branch); exit 1 on a fork
     fleet_acp_handoff.py writer SID         the writer lock record of a session, with held true|false
 
-State: $FLEET_STATE/acp/NAME.handoff.json {state: starting|tui|refused|reopening|done|failed, pid, sessionId, pane,
+State: $FLEET_STATE/acp/NAME.handoff.json {state: starting|tui|refused|reopening|done|failed, pid, pidStart, sessionId, pane,
 cli, since, tuiRc, forks, reopen}. A live handoff (state tui, pid alive) counts as the lane being alive.
 
 Why a lock: no CLI supports two live writers on one session. claude forks the transcript silently, kiro refuses the
@@ -259,7 +259,7 @@ def handoff(argv):
     with open(sh, "w") as f:
         f.write(script)
     os.chmod(sh, 0o700)
-    write_handoff(name, state="starting", sessionId=sid, cli=cli, pid=None, pane=None, tuiRc=None, forks=None,
+    write_handoff(name, state="starting", sessionId=sid, cli=cli, pid=None, pidStart=None, pane=None, tuiRc=None, forks=None,
                   reopen=None, since=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     run_argv = [sys.executable, os.path.abspath(__file__), "run", name, "--script", sh] + \
         (["--no-reopen"] if noreopen else []) + (["--no-proof"] if noproof else [])
@@ -325,7 +325,8 @@ def run(argv):
         die("session %s has another writer (%s pid %s); handoff refused" % (sid, w.get("kind"), w.get("pid")))
     tpath = claude_transcript(sid) if cli == "claude" else None
     base = len(forks(tpath)) if tpath else 0
-    write_handoff(name, state="tui", pid=os.getpid(), pane=os.environ.get("TMUX_PANE"), forksBefore=base)
+    write_handoff(name, state="tui", pid=os.getpid(), pidStart=H.proc_start(os.getpid()),
+                  pane=os.environ.get("TMUX_PANE"), forksBefore=base)
     # the TUI inherits the lock's fd: if this process dies first, the TUI still holds the session
     rc = subprocess.run(["bash", script], pass_fds=(fd,)).returncode
     os.close(fd)

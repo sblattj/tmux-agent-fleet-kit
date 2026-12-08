@@ -501,7 +501,8 @@ def _row(d):
 
 
 def _alive(r):
-    return bool(r) and r.get("status") == "running" and _side().pid_alive(r.get("pid"))
+    return (bool(r) and r.get("status") == "running" and _side().pid_alive(r.get("pid"))
+            and _side().whose(r) is not False)  # issue #494: the pid can be another process by now
 
 
 def _old_code(d, r):
@@ -656,6 +657,8 @@ def cmd_stop(argv):
         if not _alive(r):
             print("OK the relay agent is not running")
             return
+        if _side().whose(r) is not True:
+            raise AgentError("can't confirm that pid %s is still the relay agent, so it was left alone; look at it with ps" % r["pid"])
         try:
             os.killpg(int(r["pid"]), signal.SIGTERM)  # the child leads its own session (fleet side run)
         except OSError:
@@ -1170,8 +1173,13 @@ def _stop_old(d, r, now):
                        "running" % (type(e).__name__, str(e)[:200])]
     if kit_fingerprint() != disk:  # still being written (a pull in progress): the next tick looks again
         return False, []
+    mine = _side().whose(r)
+    if mine is None:
+        return False, ["WARN relay agent has old code, and pid %s can't be confirmed as the agent, so it was left alone; look at "
+                       "it with ps" % r["pid"]]
     try:
-        os.kill(int(r["pid"]), signal.SIGTERM)
+        if mine:
+            os.kill(int(r["pid"]), signal.SIGTERM)
     except ProcessLookupError:
         pass
     end = time.monotonic() + _stop_wait()

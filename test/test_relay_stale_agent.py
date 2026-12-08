@@ -210,6 +210,64 @@ class TestTick(StaleBase):
             self.assertEqual(hashlib.sha256(f.read()).hexdigest(), hashlib.sha256(data).hexdigest())
 
 
+class TestIdentity(StaleBase):
+    """Issue #494: pids get reused, so a saved pid alone never ends the agent."""
+
+    def edit_row(self, **kv):
+        """Change the agent's row in sides.jsonl (a None removes the key); returns the row as it was."""
+        with open(self.path(self.b, "side.json")) as f:
+            sid = json.load(f)["id"]
+        p = os.path.join(self.b.state, "sides.jsonl")
+        rows = ra._lines(p)
+        was = [dict(r) for r in rows if r["id"] == sid][0]
+        for r in rows:
+            if r["id"] == sid:
+                r.update(kv)
+                for k in [k for k in kv if kv[k] is None]:
+                    del r[k]
+        with open(p, "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+        return was
+
+    def other(self):
+        time.sleep(1.2)  # a start has 1 s resolution on macOS
+        p = subprocess.Popen(["sleep", "120"], start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def test_an_agent_from_before_the_start_was_saved_is_still_replaced_and_stopped(self):
+        self.started(self.b)
+        old = self.pid(self.b)
+        self.edit_row(pidStart=None)
+        self.update()
+        self.assertRegex(self.tick(self.b), RESTARTED)
+        self.assertNotEqual(self.pid(self.b), old)
+        self.edit_row(pidStart=None)
+        self.assertIn("OK stopped the relay agent", self.b.fleet("relay", "stop").stdout)
+        self.assertFalse(self.alive(self.b))
+
+    def test_stop_and_tick_leave_another_process_alone(self):
+        self.started(self.b)
+        other = self.other()
+        was = self.edit_row(pid=other.pid)
+        try:
+            self.assertIn("OK the relay agent is not running", self.b.fleet("relay", "stop").stdout)
+            self.assertIsNone(other.poll(), "the stop ended a process that is not the agent")
+            self.edit_row(pidStart=None, supervisorPid=None)
+            p = self.b.fleet("relay", "stop", check=False)
+            self.assertIsNone(other.poll(), "the stop ended a process by its saved pid alone")
+            self.assertEqual(p.returncode, 1, p.stdout)
+            self.assertIn("can't confirm that pid %d is still the relay agent" % other.pid, p.stderr)
+            os.unlink(self.path(self.b, "hold"))
+            self.update()
+            out = self.tick(self.b)
+            self.assertIsNone(other.poll(), "tick ended a process by its saved pid alone")
+            self.assertIn("WARN relay agent has old code, and pid %d can't be confirmed" % other.pid, out)
+        finally:
+            self.edit_row(**was)
+
+
 class TestNever(StaleBase):
     def test_a_hold_is_kept(self):
         self.started(self.b)

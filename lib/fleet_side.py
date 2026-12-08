@@ -14,12 +14,15 @@ Later side-run modules (fleet_side_watch.py, fleet_side_run.py, fleet_side_ach.p
 subcommand with one COMMANDS line.
 """
 import argparse
+import calendar
 import datetime
 import fcntl
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleet_mesh as mesh  # noqa: E402
@@ -99,6 +102,44 @@ def pid_alive(pid):
     return True
 
 
+def proc_start(pid):
+    """When this process started, or None. Saved with the pid: the two together name one process, also after the pid is
+    reused (issue #494)."""
+    import fleet_acp_host
+    return fleet_acp_host.proc_start(pid)
+
+
+def whose(row, t=None):
+    """Is the row's pid still its run? True, False (the run is gone, whatever has the pid now) or None (can't tell). Only
+    True may be signalled. t: a fleet_acp_host.proc_table(). A row without pidStart (from before #494) rules out a process
+    that started well after it; the minute is for `fleet side run`, whose command starts after the row. Such a command is
+    confirmed while it is still the child of its supervisor."""
+    import fleet_acp_host as host
+    try:
+        t = host.proc_table() if t is None else t
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    try:
+        latest = calendar.timegm(time.strptime(row.get("startedAt"), "%Y-%m-%dT%H:%M:%SZ")) + 60
+    except (TypeError, ValueError):
+        latest = None
+    mine = host.whose(t, row.get("pid"), row.get("pidStart"), latest)
+    return True if mine is None and _supervised(row, t) else mine
+
+
+def _supervised(row, t):
+    """The row's pid is the child of its saved supervisor, and that still is a `fleet side run` supervisor."""
+    sup = row.get("supervisorPid")
+    if type(sup) is not int or sup <= 1 or sup not in t or t[row["pid"]][0] != sup:
+        return False
+    try:
+        args = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(sup)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=10).stdout.split()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return args[-1:] == ["_supervise"] and "fleet_side_run.py" in " ".join(args)
+
+
 def _abs(p):
     return os.path.abspath(os.path.expanduser(p)) if p else None
 
@@ -131,7 +172,7 @@ def start(parent=None, host=None, model=None, pid=None, log=None, result=None, b
     if pid <= 0 or not pid_alive(pid):
         raise SideError("pid %s is not alive" % pid)
     bound_sec = parse_bound(DEFAULT_BOUND_SEC if bound is None else bound)
-    base = {"id": None, "parent": parent, "host": host, "model": model, "pid": pid, "log": _abs(log),
+    base = {"id": None, "parent": parent, "host": host, "model": model, "pid": pid, "pidStart": proc_start(pid), "log": _abs(log),
             "result": _abs(result), "boundSec": bound_sec, "startedAt": _now(), "status": "running",
             "endedAt": None, "exit": None, "tokensIn": None, "tokensOut": None, "children": 0,
             "notifiedAt": None, "source": source, "sessionId": sessionId or None,

@@ -127,6 +127,42 @@ t "cleanup --apply --kill-orphans killed the over-bound run" dead "$OPID"
 t "control: cleanup --apply --kill-orphans left the live parent's run alive" kill -0 "$PPID2"
 eq "control: that row stays running" running "$(srow S2 status)"
 kill "$SPID" "$PPID2" "$OPID" "$GOPID" 2>/dev/null
+# 7.4 a saved pid alone never ends a side run (issue #494: pids get reused). The saved start has 1 s resolution on macOS, so
+# the process that "got" the pid starts more than a second after the run
+sedit() { # id jq-filter [pid]: change one row of sides.jsonl, pid as $p
+  jq -c --arg id "$1" --argjson p "${3:-0}" "if .id == \$id then $2 else . end" "$FLEET_STATE/sides.jsonl" > "$T/sides.new" && cp "$T/sides.new" "$FLEET_STATE/sides.jsonl"
+}
+reset_state
+pane=$(mkwin L); addlane L claude worker "$(uid 81)" "$pane"
+sleep 300 & SPID=$!
+python3 "$SIDE" start --parent L --host codex --pid "$SPID" >/dev/null 2>&1
+kill "$SPID"; wait "$SPID" 2>/dev/null; sleep 1.2
+sleep 300 & OTHER=$!
+sedit S1 '.pid = $p' "$OTHER"
+sleep 300 & NOSTART=$!
+python3 "$SIDE" start --parent L --host codex --pid "$NOSTART" >/dev/null 2>&1
+sedit S2 'del(.pidStart)'
+python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("up", flush=True); time.sleep(300)' > "$T/deaf" & DEAF=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/deaf" ] && break; sleep 0.2; done
+python3 "$SIDE" start --parent L --host codex --pid "$DEAF" >/dev/null 2>&1
+out=$(FLEET_SIDE_KILL_GRACE=1 "$LC" park L --no-compact 2>&1); rc=$?
+eq "side pids: park exits 0" 0 "$rc"
+eq "side pids: the lane is parked" parked "$(jq -r .L.status "$FLEET_STATE/roster.json")"
+t "reused side pid: park left the other process alone" kill -0 "$OTHER"
+eq "reused side pid: the run counts as over" killed "$(srow S1 status)"
+t "side run without a saved start: park left it alone" kill -0 "$NOSTART"
+eq "side run without a saved start: its row is orphan, not killed" orphan "$(srow S2 status)"
+t "side run without a saved start: park says so" has "$out" "WARN side run S2 of L not stopped: can't confirm that pid $NOSTART is still this run"
+t "control: a confirmed side run that ignores TERM is ended" dead "$DEAF"
+eq "control: its row is killed" killed "$(srow S3 status)"
+# the same for cleanup --kill-orphans
+sedit S1 '.status = "orphan" | .endedAt = null'
+out=$("$LC" cleanup --apply --kill-orphans 2>&1)
+t "reused side pid: cleanup does not list it" hasnt "$out" "ORPHAN-SIDE S1 "
+t "reused side pid: cleanup left the other process alone" kill -0 "$OTHER"
+t "side run without a saved start: cleanup left it alone" kill -0 "$NOSTART"
+eq "side run without a saved start: cleanup keeps its row" orphan "$(srow S2 status)"
+kill "$OTHER" "$NOSTART" "$DEAF" 2>/dev/null
 # ================================================================ 8. side runs under the parent (issue #17)
 reset_state
 sp=$(mkwin L)

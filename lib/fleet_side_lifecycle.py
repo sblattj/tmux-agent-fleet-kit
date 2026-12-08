@@ -3,11 +3,16 @@
 
 stop_for_parent(name, keep=False) -> [rows]   park/stop: kill every running side run of NAME (status=killed), or with
                                               keep=True leave them alive and mark them status=orphan.
+                                              One that could not be ended is marked orphan too and its row gains "left",
+                                              which says why.
 orphans(dead=(), now=None)        -> [rows]   live side runs whose parent is parked, done or gone, or past their bound;
                                               each row gains "why" (parked|done|archived|gone|over-bound) and "ageSec".
-kill_orphans(dead=())             -> [rows]   kill what orphans() lists and mark it status=killed.
-kill_run(row, grace=None)         -> bool     SIGTERM the run's process group (the pid alone when it does not lead its
+kill_orphans(dead=())             -> [rows]   kill what orphans() lists and mark it status=killed; one that
+                                              could not be ended keeps its status and gains "left".
+kill_run(row, grace=None)         -> True|False|None   SIGTERM the run's process group (the pid alone when it does not lead its
                                               own group, or leads ours), SIGKILL after the grace period.
+                                              A pid is signalled only while it is confirmed as the run's (issue #494:
+                                              pids get reused), see fleet_side.whose.
 
 CLI (through `fleet side`, see COMMANDS in lib/fleet_side.py):
   fleet side stop-parent NAME [--keep-sides]   prints "OK stopped N side run(s) of NAME" or "OK kept N ..."
@@ -68,25 +73,25 @@ def _signal(pid, sig):
 
 
 def kill_run(row, grace=None):
-    """True when the pid is gone afterwards."""
-    try:
-        pid = int(row.get("pid"))
-    except (TypeError, ValueError):
-        return True
-    if pid <= 1 or not alive(pid):
-        return True
-    _signal(pid, signal.SIGTERM)
-    deadline = time.time() + (grace_sec() if grace is None else grace)
-    while time.time() < deadline:
-        if not alive(pid):
-            return True
-        time.sleep(0.1)
-    _signal(pid, signal.SIGKILL)
-    for _ in range(20):
-        if not alive(pid):
-            return True
-        time.sleep(0.1)
-    return not alive(pid)
+    """True: the run is gone. False: it still runs. None: can't confirm that the pid is still the run's, so it got no
+    (further) signal."""
+    for sig, wait in ((signal.SIGTERM, grace_sec() if grace is None else grace), (signal.SIGKILL, 2.0)):
+        mine = side.whose(row)
+        if mine is not True:
+            return None if mine is None else True
+        _signal(row["pid"], sig)
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if not alive(row["pid"]):
+                return True
+            time.sleep(0.1)
+    return side.whose(row) is False
+
+
+def left(row, res):
+    """What to say about a run that kill_run did not end (its answer: None or False)."""
+    return ("can't confirm that pid %s is still this run, so it was left alone; look at it with ps" if res is None
+            else "pid %s still runs after KILL") % row.get("pid")
 
 
 def _mark(id, status):
@@ -110,9 +115,9 @@ def stop_for_parent(name, keep=False):
             continue
         if keep:
             out.append(_mark(r["id"], "orphan"))
-        else:
-            kill_run(r)
-            out.append(_mark(r["id"], "killed"))
+            continue
+        res = kill_run(r)
+        out.append(_mark(r["id"], "killed") if res else dict(_mark(r["id"], "orphan"), left=left(r, res)))
     return out
 
 
@@ -131,7 +136,7 @@ def orphans(dead=(), now=None):
     dead = set(dead or ())
     out = []
     for r in side.rows():
-        if r.get("status") not in LIVE or not alive(r.get("pid")):
+        if r.get("status") not in LIVE or not alive(r.get("pid")) or side.whose(r) is False:
             continue
         p = r.get("parent")
         e = roster.get(p)
@@ -152,8 +157,8 @@ def orphans(dead=(), now=None):
 def kill_orphans(dead=()):
     out = []
     for r in orphans(dead):
-        kill_run(r)
-        out.append(dict(_mark(r["id"], "killed"), why=r["why"]))
+        res = kill_run(r)
+        out.append(dict(_mark(r["id"], "killed"), why=r["why"]) if res else dict(r, left=left(r, res)))
     return out
 
 
@@ -161,6 +166,12 @@ def line(r):
     return "ORPHAN-SIDE %s parent=%s pid=%s age=%dm bound=%dm why=%s" % (
         r.get("id"), r.get("parent"), r.get("pid"), int(r.get("ageSec", 0)) // 60,
         int(r.get("boundSec") or side.DEFAULT_BOUND_SEC) // 60, r.get("why"))
+
+
+def warn(rows):
+    for r in rows:
+        if r.get("left"):
+            print("WARN side run %s of %s not stopped: %s" % (r["id"], r.get("parent"), r["left"]), file=sys.stderr)
 
 
 # ---------------------------------------------------------------- CLI
@@ -171,6 +182,8 @@ def cmd_stop_parent(argv):
     ap.add_argument("--keep-sides", action="store_true")
     a = ap.parse_args(argv)
     rs = stop_for_parent(a.name, keep=a.keep_sides)
+    warn(rs)
+    rs = [r for r in rs if not r.get("left")]
     verb = "kept" if a.keep_sides else "stopped"
     print("OK %s %d side run%s of %s%s" % (verb, len(rs), "" if len(rs) == 1 else "s", a.name,
                                            (" (" + " ".join(r["id"] for r in rs) + ")") if rs else ""))
@@ -187,7 +200,8 @@ def cmd_orphans(argv):
     if a.json:
         print(json.dumps(rs))
         return
-    for r in rs:
+    warn(rs)
+    for r in (r for r in rs if not r.get("left")):
         print(("OK killed side %s pid=%s" % (r["id"], r["pid"])) if a.kill else "  " + line(r))
 
 

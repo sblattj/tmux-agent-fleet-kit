@@ -616,6 +616,42 @@ class CliTest(Base):
         self.assertEqual(notes[-1], "source: http-feed stopped", notes)
         self.assert_no_token_anywhere([self.log(d)])
 
+    def _edit_row(self, id, **kv):
+        """Change one row of sides.jsonl; a None removes the key."""
+        rows = self._side_rows()
+        for r in rows:
+            if r["id"] == id:
+                r.update(kv)
+                for k in [k for k in kv if kv[k] is None]:
+                    del r[k]
+        with open(os.path.join(self.state, "sides.jsonl"), "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+
+    def test_stop_never_goes_by_the_saved_pid_alone(self):
+        """Issue #494: pids get reused."""
+        s = self.stub(WhosaidStub)
+        r = self.fleet("feed", "start", s.url, "--token-file", self.tokfile, "--name", "call", "--poll", "0.2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = [x for x in self._side_rows() if x["host"] == "feed"][0]
+        time.sleep(1.2)  # a start has 1 s resolution on macOS
+        other = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self._edit_row(row["id"], pid=other.pid)
+        p = self.fleet("feed", "stop", "call")
+        self.assertIsNone(other.poll(), "the stop ended a process that is not the feed")
+        self.assertIn("OK feed call is not running", p.stdout)
+        self._edit_row(row["id"], pidStart=None, supervisorPid=None)
+        p = self.fleet("feed", "stop", "call")
+        self.assertIsNone(other.poll(), "the stop ended a process by its saved pid alone")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("can't confirm that pid %d is still feed call" % other.pid, p.stderr)
+        # a feed from before the start was saved is confirmed as its supervisor's child
+        self._edit_row(row["id"], pid=row["pid"], supervisorPid=row["supervisorPid"])
+        p = self.fleet("feed", "stop", "call")
+        self.assertIn("OK stopped feed call", p.stdout, p.stderr)
+        self.assertTrue(wait_for(lambda: self.status(self.fdir()) == "stopped"))
+
     def test_refuses_a_token_file_that_others_can_read(self):
         os.chmod(self.tokfile, 0o644)
         r = self.fleet("feed", "start", "http://127.0.0.1:9/", "--token-file", self.tokfile)

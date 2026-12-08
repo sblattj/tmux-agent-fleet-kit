@@ -240,6 +240,40 @@ class SideWatchTest(unittest.TestCase):
         a.kill()
         a.wait()
 
+    def bound_on_changed_row(self, change):
+        """A run past its bound whose row was changed before the watcher looked; returns (run, other process, finished row)."""
+        self.env["FLEET_SIDE_WATCH_SPAWN"] = "0"
+        run = self.child("sleep", "60")
+        sid = self.start(run.pid, "--bound", "1s")
+        time.sleep(1.2)  # a start has 1 s resolution on macOS
+        other = self.child("sleep", "60")
+        row = self.row(sid)
+        change(row, other.pid)
+        with open(os.path.join(self.state, "sides.jsonl"), "w") as f:
+            f.write(json.dumps(row) + "\n")
+        w = self.fleet("watch", sid)
+        self.assertEqual(w.returncode, 0, w.stderr)
+        return run, other, self.row(sid)
+
+    def test_a_bound_leaves_a_reused_pid_alone(self):
+        """Issue #494: the run ended and its pid is another process now."""
+        _, other, row = self.bound_on_changed_row(lambda r, pid: r.update(pid=pid))
+        self.assertIsNone(other.poll(), "the watcher ended a process that is not the run")
+        self.assertEqual(row["status"], "done")
+
+    def test_b_bound_leaves_an_unconfirmed_pid_alone_and_says_so(self):
+        run, _, row = self.bound_on_changed_row(lambda r, pid: r.pop("pidStart", None))
+        self.assertIsNone(run.poll(), "the watcher ended a run by its saved pid alone")
+        self.assertEqual(row["status"], "orphan")
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertIn("pid %d was left alone and may still run" % run.pid, self.inbox()[0]["text"])
+
+    def test_c_control_bound_ends_the_confirmed_run(self):
+        run, other, row = self.bound_on_changed_row(lambda r, pid: None)
+        self.assertIsNotNone(run.poll())
+        self.assertIsNone(other.poll())
+        self.assertEqual(row["status"], "timeout")
+
 
 if __name__ == "__main__":
     unittest.main()
