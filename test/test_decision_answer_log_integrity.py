@@ -186,13 +186,16 @@ class AnswerLogIntegrity(unittest.TestCase):
 
     def test_manual_amend_can_settle_a_held_call(self):
         self.seed(logs=record(id="Q1", verbatim=YES, at=ANSWERED) + b'{"id":"Q1","amend":true,')
-        item = json.loads(self.goal.read_text(encoding="utf-8"))["openCalls"][0]
         self.goal.unlink()
         subprocess.run([str(ROOT / "bin/fleet-goal"), "new", str(self.goal), "--goal", "Run the decisions desk"],
                        check=True, capture_output=True, timeout=15)
+        subprocess.run(
+            [str(ROOT / "skills/running-the-decisions-desk/desk.sh"), "take", "Q1"],
+            env={**os.environ, "FLEET_GOAL_BIN": str(ROOT / "bin/fleet-goal")}, check=True,
+            capture_output=True, timeout=15,
+        )
         goal = json.loads(self.goal.read_text(encoding="utf-8"))
-        goal["openCalls"] = [item]
-        self.goal.write_text(json.dumps(goal), encoding="utf-8")
+        self.assertNotIn("answer", goal["openCalls"][0])
         self.desk_amend(WITHDRAW)
         # Run the desk's normal separate relay of the human's addendum.
         subprocess.run([str(ROOT / "bin/fleet"), "send", "ASK", "[answer Q1] amended: " + WITHDRAW],

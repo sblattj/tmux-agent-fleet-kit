@@ -175,10 +175,16 @@ def latest_answer(call):
     answer_position = next((i for i in range(len(rows), 0, -1) if rows[i - 1].get("id") == cid), 0)
     for item in damaged:
         position, raw, detail = item
-        # Each damage position counts intact rows before the line.
-        if position < answer_position or detail["issue"] == "not a JSON object":
-            continue
+        # A decoded object with bad fields can name this call explicitly. Retain
+        # the grant rule that even an older explicit amendment blocks the grant.
         named = bool(mesh.damaged_decision_ids([item]) & identities)
+        field_damage = detail["issue"] in ("invalid answer log ID", "invalid amendment log fields",
+                                          "invalid logged answer identity")
+        if field_damage:
+            if not named:
+                continue
+        elif position < answer_position or detail["issue"] == "not a JSON object":
+            continue
         # The appenders put the primary ID first. A torn object with no
         # intact primary ID could have superseded this answer.
         primary = re.match(rb'\s*\{\s*"id"\s*:\s*"(Q[1-9][0-9]*)"', raw)

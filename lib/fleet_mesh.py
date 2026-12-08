@@ -3218,7 +3218,7 @@ def _locked_rows(f):
 
 
 def _answer_log_issue(row):
-    if "id" in row and not isinstance(row["id"], str):
+    if row.get("id") is not None and not isinstance(row["id"], str):
         return "invalid answer log ID"
     if "amend" not in row:
         return None
@@ -6187,12 +6187,21 @@ def decision_cli(args):
     else the next id; prints the id (exit 1 when the given id is taken)."""
     verb = args[0] if args else ""
     try:
-        if verb == "get" and len(args) == 2:
+        if verb == "get" and (len(args) == 2 or args[2:] == ["--desk-copy"]):
             r = get_decision(args[1])
             if r is None:
                 sys.stderr.write("no such decision: %s\n" % args[1])
                 return 1
-            print(json.dumps(effective_answer_row(r)))
+            try:
+                row = effective_answer_row(r)
+            except UnverifiedDecisionAnswer as exc:
+                if len(args) == 2:
+                    raise Refused(str(exc)) from exc
+                # A desk needs the card's metadata to take it and record a new amendment.
+                # Withhold the old answer and all of its delivery or grant fields.
+                row = dict(r, answer=None)
+                clear_decision_answer_fields(row)
+            print(json.dumps(row))
             return 0
         if verb == "same" and len(args) == 3:  # exit 0 when the row's question is this call (normalized match)
             r = get_decision(args[1])

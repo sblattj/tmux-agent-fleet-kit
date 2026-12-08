@@ -117,7 +117,7 @@ case $cmd in
         fi
         mesh check "$id" "$a" "$@" ;;
   take) id=$1; shift; rt=$(to_json "$@")
-        row=$(mesh get "$id") || { echo "refused: $id is not a decisions.jsonl call; a goal-only call uses  desk.sh add" >&2; exit 1; }
+        row=$(mesh get "$id" --desk-copy) || { echo "refused: $id is not a decisions.jsonl call; a goal-only call uses  desk.sh add" >&2; exit 1; }
         rid=$(jq -r .id <<<"$row")
         [ -z "$(gid "$rid")" ] || { echo "already on the desk: $rid" >&2; exit 1; }
         not_overtaken "$rid"; not_tabled "$rid"
