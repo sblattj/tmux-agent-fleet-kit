@@ -266,12 +266,13 @@ def parse_toml(text):
 
 
 def listens(ctx):
-    """Did LISTEN follow calls on this fleet, and is INBOX there to take them over?"""
+    """Did LISTEN follow calls on this fleet, and will INBOX run to take them over?"""
     off, _ = core.read_object(ctx.roots.target("state", "desks-off.json"))
     auto, _ = core.read_object(ctx.roots.target("state", "auto.json"))
     entry = auto.get("listen")
     paused = isinstance(entry, dict) and entry.get("on") is False and not entry.get("until")
-    return "LISTEN" in ctx.roster() and "LISTEN" not in off and "INBOX" not in off and not paused
+    inbox = importlib.import_module("fleet_desks_retired").inbox_runs(ctx.roles().get("desks"), off)
+    return inbox and "LISTEN" in ctx.roster() and "LISTEN" not in off and not paused
 
 
 def units(ctx):

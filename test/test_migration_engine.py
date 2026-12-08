@@ -647,6 +647,14 @@ class Settings(Case):
                 self.assertNotIn("live-calls", keys)
                 self.assertIn("browser-jobs", keys)
 
+    def test_live_calls_go_only_to_an_inbox_that_runs(self):
+        for more, runs in (("", False), (', "LISTEN"', True), (', "WATCH"', True), (', "INBOX"', True)):
+            with self.subTest(more=more):
+                self.fresh()
+                self.put("config/roles.toml", f'desks = ["ROUTE", "DECIDE", "AUTH"{more}]\n')
+                keys = [unit.key for unit in settings.units(core.Ctx(core.Roots(), ROOT, "preview"))]
+                self.assertEqual(("inbox-live" in keys, "live-calls" in keys), (runs, runs))
+
     def test_without_a_pr_sweep_nothing_is_turned_on(self):
         for text in (None, '{"sources": []}', '{"prSweep": null}'):
             with self.subTest(text=text):
