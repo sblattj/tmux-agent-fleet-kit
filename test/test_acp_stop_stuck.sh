@@ -26,7 +26,10 @@ cleanup() {
   local rc=$? p
   [ -z "$BYSTANDER" ] || kill "$BYSTANDER" 2>/dev/null
   # an agent whose host is gone names no path under $T: end this run's own pids, still the stub or the host
-  for p in $PIDS; do case $(ps -p "$p" -o args= 2>/dev/null) in *acp-agent-stubborn*|*fleet_acp_host.py*) kill -KILL "$p" 2>/dev/null ;; esac; done
+  for p in $PIDS; do case $(ps -p "$p" -o args= 2>/dev/null) in
+    *acp-agent-stubborn*) kill -KILL -- "-$p" 2>/dev/null ;;  # it leads its group
+    *fleet_acp_host.py*) kill -KILL "$p" 2>/dev/null ;;
+  esac; done
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
   reap_run_procs "$T"; rm -rf "${T:?}"
   exit "$rc"
@@ -131,6 +134,16 @@ jq '.sessionId = null' "$A/f2.status.json" > "$T/f2" && cp "$T/f2" "$A/f2.status
 jq 'del(.sessionId)' "$A/f2.config.json" > "$T/f2" && cp "$T/f2" "$A/f2.config.json"
 out=$(lane park f2 --no-compact); t "park, frozen host, agent ignores TERM: OK" has "$out" "OK parked f2"; ended "park, frozen host"
 
+# a child that keeps forking has another pid by the time a signal to its own pid goes out: the group is ended as one
+group_gone() { # pgid: no member in 5 looks in a row
+  local i; for i in 1 2 3 4 5; do
+    [ -z "$(ps -axo pgid=,stat= | awk -v g="$1" '$1 == g && $2 !~ /^Z/')" ] || return 1; sleep 0.1; done
+}
+up f3 forks 10; kill -STOP "$HPID"
+t "frozen host, forking child: its group runs" bash -c '[ "$(ps -axo pgid= | grep -cx " *$1")" -ge 2 ]' _ "$APID"
+out=$(lane park f3 --no-compact); t "park, frozen host, forking child: OK" has "$out" "OK parked f3"; ended "park, forking child"
+t "park, forking child: nothing of its group is left" group_gone "$APID"
+
 # ---- (4) a frozen host nothing confirms: no OK, and nothing is ended
 up u1 reads 10; kill -STOP "$HPID"
 cp "$A/u1.status.json" "$T/u1.status"; jq '.sessionId = null | .hostStart = null | .agentStart = null' "$T/u1.status" > "$A/u1.status.json"
@@ -148,7 +161,7 @@ up o1 late 10; kill -KILL "$HPID"; gone "$HPID"
 out=$(lane park o1 --no-compact); t "park, host dead, agent left: OK" has "$out" "OK parked o1"; ended "park, host dead"
 up o2 late 10; kill -KILL "$HPID"; gone "$HPID"; undate o2
 out=$(lane park o2 --no-compact); t "park, host dead, agent not confirmed: no OK" lacks "$out" "OK parked"
-t "park, host dead, agent not confirmed: it was not ended" runs "$APID"; kill -KILL "$APID"; gone "$APID"
+t "park, host dead, agent not confirmed: it was not ended" runs "$APID"; kill -KILL -- "-$APID"; gone "$APID"
 out=$(lane park o2 --no-compact); t "the same lane once that agent is gone: OK" has "$out" "OK parked o2"
 
 # ---- (6) saved pids that are another process now are left alone
@@ -177,5 +190,9 @@ late "stop, default waits" l1 stop l1; byself "stop, default waits" l1
 export FLEET_ACP_STOP_WAIT=2 FLEET_STOP_WAIT=1
 late "stop, waits 2 and 1" l2 stop l2; byself "stop, waits 2 and 1" l2
 late "park, waits 2 and 1" l3 park l3 --no-compact; byself "park, waits 2 and 1" l3
+
+# ---- (8) this test leaves nothing of its agents behind: an agent's pid is its group's id
+left() { local p; for p in $PIDS; do ps -axo pgid=,pid=,stat=,args= | awk -v g="$p" '$1 == g && $3 !~ /^Z/'; done; }
+out=$(left); t "no process of this run's agents is left" [ -z "$out" ] || echo "$out"
 
 echo "FAILS=$FAILS"; [ "$FAILS" = 0 ]

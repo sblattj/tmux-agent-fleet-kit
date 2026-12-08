@@ -4,6 +4,7 @@
   stuck  stops reading stdin once the session has started (after session/set_mode), so a large prompt blocks its writer
   pause  stops reading like stuck until $STUB_ACP_STORE/go exists, then reads on and adds the method of each request
          it gets from then on to $STUB_ACP_STORE/got
+  forks  ignores TERM and has a child that ignores it too and keeps replacing itself by a fork
   late   ignores TERM and a closed stdin, and 1 s after stdin closes starts a child that ignores TERM too; the child
          writes its pid to $STUB_ACP_STORE/late.pid"""
 import json
@@ -19,6 +20,14 @@ CHILD = """import os, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 open(sys.argv[1], "w").write(str(os.getpid()))
 time.sleep(120)"""
+FORKER = """import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+until = time.time() + 90
+while time.time() < until:
+    time.sleep(0.01)
+    if os.fork():
+        os._exit(0)"""
 with open(STUB) as f:
     src = f.read()
 
@@ -59,4 +68,7 @@ elif MODE == "late":
     subprocess.Popen([sys.executable, "-c", CHILD, os.path.join(os.environ["STUB_ACP_STORE"], "late.pid")])
     time.sleep(120)
 else:
+    if MODE == "forks":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        subprocess.Popen([sys.executable, "-c", FORKER])
     exec(compile(src, STUB, "exec"))
