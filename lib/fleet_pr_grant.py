@@ -543,22 +543,27 @@ class GitHub:
             # A matching base ref, or a closed PR, alone cannot identify who wrote it.
             return None
         marker = marked_body(None, receipt["marker"])
+        target = {}
         if action in ("review", "approve"):
             rows = self.api(f"{path}/reviews?per_page=100", pages=True)
-            expected = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED",
-                        "REQUEST_CHANGES": "CHANGES_REQUESTED"}[receipt["event"]]
-            rows = [row for row in rows if row.get("commit_id") == receipt["head"] and row.get("state") == expected]
+            state = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED",
+                     "REQUEST_CHANGES": "CHANGES_REQUESTED"}[receipt["event"]]
+            target = {"commit_id": receipt["head"], "state": state}
         elif action == "reply":
             rows = self.api(f"{path}/comments?per_page=100", pages=True)
-            rows = [row for row in rows if row.get("in_reply_to_id") == options.comment_id]
+            target = {"in_reply_to_id": options.comment_id}
         else:
             rows = self.api(f"repos/{repo}/issues/{number}/comments?per_page=100", pages=True)
-        ids = [row.get("id") for row in rows if marker in (row.get("body") or "")]
-        if not ids:
+        matches = [row for row in rows if marker in (row.get("body") or "")]
+        if not matches:
             return None
-        if len(ids) != 1 or type(ids[0]) is not int or ids[0] < 1:
+        if len(matches) != 1:
             raise HostError("GitHub returned an ambiguous match for the action marker")
-        return ids[0]
+        match = matches[0]
+        host_id = match.get("id")
+        if type(host_id) is not int or host_id < 1 or any(match.get(k) != v for k, v in target.items()):
+            raise HostError("no matching GitHub confirmation for the action marker")
+        return host_id
 
     def submit(self, key, action, head, base, options, marker):
         repo, number = key.split("#")
@@ -640,7 +645,9 @@ def resolve(db, key, options):
         raise Refused("resolve is for the operator or DECIDE")
     with write(db, busy_message=RECEIPTS_BUSY):
         row = db.execute("SELECT * FROM actions WHERE pr = ? AND id = ?", (key, options.receipt)).fetchone()
-        if row is None or row["outcome"] not in ("started", "unknown") or still_sending(row):
+        unresolved = row is not None and (row["outcome"] in ("started", "unknown")
+                                          or (row["outcome"] == "refused" and row["marker"]))
+        if not unresolved or still_sending(row):
             raise Refused("receipt does not have an unresolved outcome")
         outcome = "succeeded" if options.outcome == "posted" else "not-posted"
         at = now()
@@ -663,8 +670,8 @@ def run(db, authority, key, options, host):
             raise Refused("request ID was already used for different action inputs")
         if previous["outcome"] == "succeeded":
             return receipt_result(previous)
-        refused_comment = action == "comment" and previous["outcome"] == "refused"
-        if previous["outcome"] in ("started", "unknown") or refused_comment:
+        refused_post = action not in WRITES_BASE and previous["outcome"] == "refused"
+        if previous["outcome"] in ("started", "unknown") or refused_post:
             if action == "merge":
                 host_id, retry = host.merge_receipt(key, previous)
                 if host_id:
@@ -679,7 +686,7 @@ def run(db, authority, key, options, host):
                     raise Refused(f"action {previous['id']} {previous['outcome']}: {exc}") from exc
                 if host_id is not None:
                     return finish(db, previous["id"], host_id, action)
-                if not refused_comment or not previous["marker"]:
+                if not refused_post or not previous["marker"]:
                     raise Refused(f"action {previous['id']} {previous['outcome']}: no matching GitHub confirmation")
                 retry_marker = previous["marker"]
 
@@ -717,8 +724,8 @@ def run(db, authority, key, options, host):
     marker = (retry_marker or uuid4().hex) if action not in WRITES_BASE else None
     event = "APPROVE" if action == "approve" else options.event
     # Reopen under the receipt lock. A connection from before preflight can still write after chmod.
-    with (write(db, busy_message=RECEIPTS_BUSY), connect_authority() as current_authority,
-          write(current_authority, busy_message=AUTHORITY_BUSY)):
+    with write(db, busy_message=RECEIPTS_BUSY), connect_authority() as current_authority, \
+         write(current_authority, busy_message=AUTHORITY_BUSY):
         if active(db, current_authority, key)["call"] != original["call"]:
             raise Refused("PR grant changed during preflight")
         # SQLite can take the lock on a read-only file. Check that stops are writable.

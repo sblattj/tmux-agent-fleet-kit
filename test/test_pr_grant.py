@@ -1185,6 +1185,60 @@ class GrantCLI(unittest.TestCase):
                 if not posted:
                     self.assertEqual(self.mutations()[-1][2]["body"], body)
 
+    def test_refused_replies_reviews_and_approvals_check_the_marker(self):
+        self.grant()
+        replies = f"{self.pr_path}/comments"
+        reviews = f"{self.pr_path}/reviews"
+        cases = (
+            ("reply", ("--comment-id", "11", "--body-file", str(self.body)),
+             f"{replies}/11/replies", replies, {"in_reply_to_id": 11}),
+            ("review", ("--head", HEAD, "--event", "COMMENT", "--body-file", str(self.body)),
+             reviews, reviews, {"commit_id": HEAD, "state": "COMMENTED"}),
+            ("approve", ("--head", HEAD), reviews, reviews, {"commit_id": HEAD, "state": "APPROVED"}),
+        )
+        for action, flags, endpoint, listing, fields in cases:
+            with self.subTest(action=action):
+                args = ("run", PR, action, *flags, "--request-id", action)
+                submit = f"POST {endpoint}"
+                search = f"GET {listing}?per_page=100"
+                self.failures[submit] = 422
+                self.cli(*args, error="refused")
+                before = len(self.mutations())
+                body = self.mutations()[-1][2]["body"]
+                del self.failures[submit]
+                self.responses[submit] = {"id": 8, "commit_id": HEAD}
+                self.failures[search] = 502
+                with self.subTest("unreadable marker search"):
+                    self.cli(*args, error="HTTP 502")
+                    self.assertEqual(len(self.mutations()), before)
+                del self.failures[search]
+                mismatched = {"in_reply_to_id": 12} if action == "reply" else {"commit_id": NEXT}
+                self.responses[search] = [[{**fields, **mismatched, "id": 7, "body": body}]]
+                self.cli(*args, error="no matching GitHub confirmation")
+                self.assertEqual(len(self.mutations()), before)
+                self.responses[search] = [[dict(fields, id=7, body=body)]]
+                self.assertEqual(self.cli(*args)["host_id"], "7")
+                self.assertEqual(len(self.mutations()), before)
+
+    def test_operator_resolves_ambiguous_refused_comment_without_sending(self):
+        self.grant()
+        endpoint = f"{REPO}/issues/12/comments"
+        args = ("run", PR, "comment", "--body-file", str(self.body), "--request-id", "ambiguous")
+        self.failures[f"POST {endpoint}"] = 422
+        self.cli(*args, error="action 1 refused")
+        search = f"GET {endpoint}?per_page=100"
+        self.responses[search] = [[]]
+        self.cli(*args, error="action 2 refused")
+        self.responses[search] = [[{"id": n, "body": post[2]["body"]}
+                                   for n, post in enumerate(self.mutations(), 7)]]
+        self.cli(*args, error="action 2 refused: GitHub returned an ambiguous match")
+        requests = self.requests.read_bytes()
+        resolved = self.cli("resolve", PR, "2", "--outcome", "posted")
+        self.assertEqual(resolved["outcome"], "succeeded")
+        self.assertEqual(self.cli(*args), resolved)
+        self.assertEqual(self.requests.read_bytes(), requests)
+        self.assertEqual(len(self.mutations()), 2)
+
     def test_late_receipt_lock_reports_retry_in_resolve(self):
         self.grant()
         endpoint = f"{REPO}/issues/12/comments"
