@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the real fleet CLI against an isolated registry, snapshot fixtures and fake host/CLI."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 import json
 import os
@@ -350,7 +350,7 @@ class PollerCLI(unittest.TestCase):
     def test_closed_survives_kill(self):
         self.wake_flow("closed", "kill", "state=done")
 
-    def compatibility_host(self, kind, role, *, with_bot=False):
+    def compatibility_host(self, kind, role, *, with_bot=False, with_url=False):
         """Mutable source shared by the poller, direct snapshots, and discovery."""
         repo = "example/" + kind if kind != "ado" else "example/project/ado"
         key = repo + "#1"
@@ -410,6 +410,8 @@ class PollerCLI(unittest.TestCase):
                 routes[path] = (200, {"state": "OPEN", "source": {"commit": {"hash": "b" * 40 if phase == 2 else SHA}},
                                       "author": {"uuid": author}, "reviewers": [you], "participants": (
                                           [{"user": you, "approved": True}] if role == "reviewer" and not phase else [])})
+                if with_url:
+                    routes[path][1]["links"] = {"html": {"href": url + "/example/bitbucket/pull-requests/1"}}
                 routes[path + "/statuses"] = (200, {"values": [{"state": "FAILED" if phase else "SUCCESSFUL"}]})
 
         else:
@@ -1001,7 +1003,7 @@ class PollerCLI(unittest.TestCase):
         good = self.get(checkpoint)
 
         for bad_fields in ({"api": "http://bad.invalid:bad"}, {"api": "http://[bad"},
-                           {"api": 5}, {"api": 0}, {"web": 5}, {"web": "http://bad.invalid:bad"}):
+                           {"api": 5}, {"api": 0}):
             with self.subTest(bad_fields=bad_fields):
                 self.put(checkpoint, good)
                 cfg["prSweep"]["hosts"] = [dict({"kind": "gitlab", "repos": ["example/unrelated"]}, **bad_fields),
@@ -1019,6 +1021,8 @@ class PollerCLI(unittest.TestCase):
         for claim, checked in ((["example/lab"], 1), (None, 0)):
             with self.subTest(claim=claim):
                 old_hits = len(hits)
+                self.tracks(*[(item, {"host": "gitlab", "as": "author", "lane": "test-poll-a"})
+                              for item in (key, other)])
                 cfg["prSweep"]["hosts"][0]["repos"] = claim
                 self.put("watch.json", cfg)
                 report = self.fleet("once", rc=1)
@@ -1027,6 +1031,163 @@ class PollerCLI(unittest.TestCase):
                 if checked:
                     self.assertEqual(json.loads(self.loop("snapshot", "gitlab", other))["pr"]["url"],
                                      other_pr["web_url"])
+
+    def test_malformed_repo_hints_cannot_override_a_saved_server(self):
+        for kind in ("gitlab", "bitbucket", "ado"):
+            with self.subTest(kind=kind):
+                shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
+                key, publish = self.compatibility_host(kind, "author", with_url=True)
+                cfg = self.get("watch.json")
+                host = cfg["prSweep"]["hosts"][0]
+                host.pop("repos")
+                self.put("watch.json", cfg)
+                self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
+                publish(0)
+                self.assertEqual(self.fleet("once")["checked"], 1)
+                saved = self.get("pr-loops.json")
+                row = saved["loops"][key]
+                checkpoint = "pr-poller/checkpoints.json"
+                good = self.get(checkpoint)
+                field = "base" if kind == "ado" else "api"
+                bad = dict(host, **{field: "http://bad.invalid:bad"})
+                cfg["prSweep"]["hosts"] = [bad, host]
+                self.put("watch.json", cfg)
+                publish(1)
+                for binding in ("url", "serverKey and url", "third server"):
+                    with self.subTest(binding=binding):
+                        self.put(checkpoint, good)
+                        self.put("pr-loops.json", saved)
+                        current = self.get("pr-loops.json")
+                        entry = current["loops"][key]
+                        if binding == "url":
+                            entry.pop("serverKey")
+                        elif binding == "third server":
+                            entry["url"] = "http://third.example.invalid/pr/1"
+                        self.put("pr-loops.json", current)
+                        before = len(self.inbox("test-poll-a"))
+                        if binding == "third server":
+                            report = self.fleet("once", rc=1)
+                            self.assertEqual((report["checked"], report["sent"]), (0, 0))
+                            self.assertEqual(self.get("pr-loops.json")["loops"][key]["url"], entry["url"])
+                            self.loop("snapshot", kind, key, rc=1)
+                        else:
+                            report = self.fleet("once")
+                            self.assertEqual((report["checked"], report["sent"]), (1, 1))
+                            self.assertIn(key, self.inbox("test-poll-a")[before]["text"])
+                            self.assertEqual(json.loads(self.loop("snapshot", kind, key))["pr"]["url"], row["url"])
+                if kind == "ado":
+                    self.put(checkpoint, good)
+                    self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
+                    bad["project"] = "unrelated"
+                    self.put("watch.json", cfg)
+                    self.assertEqual(self.fleet("once")["checked"], 1)
+
+    def test_invalid_optional_web_keeps_api_reads_working(self):
+        key, _path, _api, _routes, _hits, pr = self.gitlab()
+        cfg = self.get("watch.json")
+        cfg["prSweep"]["hosts"] = [cfg["prSweep"]["hosts"][-1]]
+        for web in (5, False, "gitlab.example.invalid", "http://bad.invalid:invalid"):
+            with self.subTest(web=web):
+                cfg["prSweep"]["hosts"][0]["web"] = web
+                self.put("watch.json", cfg)
+                result = self.fleet("once")
+                self.assertEqual((result["checked"], result["errors"]), (1, 0))
+                self.assertEqual(self.fleet("status", "--json", rc=1)["hostConfigErrors"],
+                                 ["gitlab (prSweep.hosts entry 1)"])
+                self.assertEqual(json.loads(self.loop("snapshot", "gitlab", key))["pr"]["url"], pr["web_url"])
+
+    def test_invalid_repo_list_is_reported_as_host_configuration(self):
+        key, _path, _api, _routes, hits, _pr = self.gitlab()
+        cfg = self.get("watch.json")
+        cfg["prSweep"]["hosts"] = [cfg["prSweep"]["hosts"][-1]]
+        for invalid in (5, True):
+            with self.subTest(invalid=invalid):
+                cfg["prSweep"]["hosts"][0]["repos"] = invalid
+                self.put("watch.json", cfg)
+                result = self.fleet("once", rc=1)
+                self.assertEqual((result["checked"], result["errors"]), (0, 1))
+                self.assertEqual(hits, [])
+                self.assertEqual(self.fleet("status", "--json", rc=1)["hostConfigErrors"],
+                                 ["gitlab (prSweep.hosts entry 1)"])
+
+    def test_status_reports_bad_heartbeat_diagnostic_types_without_traceback(self):
+        self.once(snapshot(FIRST), snapshot(SECOND), snapshot(THIRD))
+        path = "pr-poller/heartbeat.json"
+        good = self.get(path)
+        for field in ("checkpointRepairs", "hostConfigErrors", "partialPRs"):
+            for value in (None, 5, "unstructured", [{}]):
+                with self.subTest(field=field, value=value):
+                    self.put(path, dict(good, **{field: value}))
+                    status = self.fleet("status", "--json", rc=1)
+                    self.assertEqual(status["status"], "degraded")
+                    self.assertIn(field, status["heartbeatError"])
+                    proc = self.parity_capture(FLEET, [], "poll", "status")
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertIn(field, proc.stdout)
+                    self.assertNotIn("Traceback", proc.stderr)
+
+    def test_impossible_attempt_values_do_not_block_reopen_reads(self):
+        key, path, _api, _routes, hits, pr = self.gitlab()
+        self.assertEqual(self.fleet("once")["checked"], 1)
+        pr["state"] = "closed"
+        self.assertEqual(self.fleet("once")["terminal"], 1)
+        checkpoint = "pr-poller/checkpoints.json"
+        good = self.get(checkpoint)
+        for order in (-10**9, 10**30):
+            with self.subTest(order=order):
+                self.put(checkpoint, good)
+                damaged = self.get(checkpoint)
+                damaged["attempted"][key]["at"] = "9999-12-31T23:59:59Z"
+                damaged["attemptOrder"] = order
+                self.put(checkpoint, damaged)
+                before = hits.count(path)
+                report = self.fleet("once")
+                self.assertEqual(report["checked"], 1)
+                self.assertEqual(hits.count(path), before + 1)
+                self.assertEqual(len(report["checkpointRepairs"]), 2)
+                self.assertEqual(self.get(checkpoint)["attemptOrder"], 1)
+                self.assertEqual(self.fleet("once")["checked"], 0)
+
+    def test_damaged_backoff_waits_then_expires_without_blocking_other_hosts(self):
+        key, path, _api, routes, hits, pr = self.gitlab()
+        self.tracks((key, {"host": "gitlab", "as": "author", "lane": "test-poll-a"}),
+                    (FIRST, {"host": "github", "as": "author", "lane": "test-poll-b"}))
+        self.put("api-mode", {})
+        self.assertEqual(self.fleet("once")["checked"], 2)
+        original = routes[path]
+        routes[path] = (429, {})
+        self.assertEqual(self.fleet("once")["limited"], 1)
+        checkpoint = "pr-poller/checkpoints.json"
+        good = self.get(checkpoint)
+        account, = good["backoff"]
+        routes[path] = original
+        pr["head_pipeline"] = {"status": "failed"}
+        for bad in (5, {"until": 5}, {"until": "9999-12-31T23:59:59Z"},
+                    dict(good["backoff"][account], streak="x"),
+                    dict(good["backoff"][account], until="2000-01-01T00:00:00Z", streak=10**30),
+                    {"until": "2000-01-01T00:00:00Z", "streak": "x"}):
+            with self.subTest(bad=bad):
+                self.put(checkpoint, dict(good, backoff={account: bad}))
+                before = len(hits)
+                health = self.fleet("status", "--json", rc=1)
+                report = self.fleet("once")
+                self.assertIn("backoff", health["checkpointRepairs"][0])
+                self.assertEqual((report["limited"], report["checked"], report["errors"]), (1, 1, 0))
+                self.assertEqual(len(hits), before)
+                repaired = self.get(checkpoint)
+                deadline = datetime.fromisoformat(repaired["backoff"][account]["until"].replace("Z", "+00:00"))
+                remaining = deadline - datetime.now(timezone.utc)
+                self.assertGreater(remaining, timedelta(0))
+                self.assertLessEqual(remaining, timedelta(hours=6))
+                if isinstance(bad, dict) and bad.get("streak") == "x" and bad.get("at"):
+                    self.assertEqual(repaired["backoff"][account]["until"], bad["until"])
+                self.assertEqual(self.fleet("once")["limited"], 1)
+                self.assertEqual(len(hits), before)
+                repaired["backoff"][account]["until"] = "2000-01-01T00:00:00Z"
+                self.put(checkpoint, repaired)
+                self.assertEqual(self.fleet("once")["checked"], 2)
+                self.assertGreater(len(hits), before)
+                self.assertEqual(self.get(checkpoint)["backoff"], {})
 
     def test_unnamed_host_move_explains_how_to_rebind(self):
         key, _path, api, _routes, _hits, pr = self.gitlab()
