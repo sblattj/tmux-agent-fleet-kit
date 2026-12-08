@@ -17,6 +17,11 @@
                                      it was put in, whose opener is gone, with no live lease or live lane, and not on
                                      screen (#391). Needs CDP_TAB_GROUPS=1 where the tabs are opened. Refuses when
                                      FLEET_CDP_URL and cdp-toolkit's settings name different browsers (#379)
+  fleet browse tabs reserve TARGET   reserve a toolkit-created tab for $FLEET_NAME; print its reservation id
+  fleet browse tabs list [--json]    list reservations for $FLEET_NAME
+  fleet browse tabs reopen ID        reopen an owned parked tab in the background, or return its existing target
+  fleet browse tabs release ID       release an owned reservation
+  fleet browse tabs sweep            reconcile idle reservations (also runs on the human-readable fleet tick)
   fleet browse relaunch [--ttl S] [--wait S]
         the debug port is down: one lane relaunches (FLEET_BROWSER_RELAUNCH, a shell command), every other lane
         that arrives meanwhile waits for the port instead of relaunching too. A lock older than --ttl is taken over
@@ -34,12 +39,15 @@
 Env: FLEET_STATE, FLEET_CDP_URL (default: cdp-toolkit's default endpoint from CDP_ENDPOINTS_FILE, CDP_ENDPOINTS or
 CDP_BASE, else http://127.0.0.1:9222), CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, cdp-toolkit's lease and
 origin records), FLEET_CDP_CLI (a command that stands in for `fleet-cdp-toolkit cli`; tests), FLEET_BROWSER_RELAUNCH,
-FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_FRONT_PROBE (probe only the first N tabs for the front one; default all), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET,
+FLEET_BROWSE_IDLE_SECS (1800 s), FLEET_BROWSE_LOCK_TTL (120 s), FLEET_BROWSE_WAIT (60 s), FLEET_BROWSE_FRONT_PROBE (probe only the first N tabs for the front one; default all), FLEET_NOW (a fixed clock for the sweep), FLEET_TMUX_SOCKET,
 FLEET_CONFIG_DIR (${XDG_CONFIG_HOME:-~/.config}/fleet, where tab-topics.json lives).
 """
 import base64
 import concurrent.futures
+import contextlib
+import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -47,9 +55,11 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.environ.get("FLEET_STATE") or os.path.join(
@@ -58,6 +68,7 @@ BDIR = os.path.join(STATE, "browse")
 LEDGER = os.path.join(BDIR, "leases.json")
 REAP = os.path.join(BDIR, "reap.jsonl")
 SWEPT = os.path.join(BDIR, "swept.json")  # lane:target:nonce of dead-holder leases already handed to the reap list
+RESERVATIONS = os.path.join(BDIR, "tab-reservations.json")
 TOKEN_RE = re.compile(r"^(chrome@[A-Za-z0-9_]+|chrome|firefox):(.+):([0-9a-f]{24})$")
 GONE_STATUS = ("parked", "done", "archived")
 
@@ -433,6 +444,19 @@ def cmd_claim(a):
     arg = a[0]
     t = parse_token(arg)
     backend, target, token = (t[0], t[1], arg) if t else ("chrome", arg, None)
+    try:
+        with tab_lock():
+            if backend == "chrome" and any(row["target"] == target and row["endpoint"] == cdp_url()
+                                           and row["lane"] != lane for row in tab_records().values()):
+                die("target is reserved by another lane")
+            record_claim(lane, backend, target, token, note)
+    except BlockingIOError:
+        die("tab reservations are busy; retry the command")
+    except (OSError, ValueError, KeyError) as e:
+        die(str(e))
+
+
+def record_claim(lane, backend, target, token, note):
     led = load_json(LEDGER, {})
     for other, rows in led.items():
         if other != lane and any(x.get("target") == target for x in rows):
@@ -442,7 +466,7 @@ def cmd_claim(a):
     led[lane] = rows
     save_ledger(led)
     rec = read_record("lease", backend, target)
-    if token and rec and rec.get("nonce") == t[2]:
+    if token and rec and rec.get("nonce") == parse_token(token)[2]:
         held = "cdp-toolkit lease held by '%s'" % rec.get("label", "?")
     elif token and rec:
         held = "WARN the cdp-toolkit lease now belongs to '%s', not this token" % rec.get("label", "?")
@@ -541,13 +565,14 @@ def append_reap(rows):
             f.write(json.dumps(x, sort_keys=True) + "\n")
 
 
-def sweep(only=None, quiet=False):
+def sweep_leases(only=None, quiet=False):
     """A parked, stopped or forgotten lane loses its leases: its fleet records move to the reap list and each
     cdp-toolkit lease it held (by token, or labelled with its name) is given back while its holder lives (a dead
     holder's lease is already stale, cdp-toolkit's dead-pid rule, so the record is left for cdp-toolkit to reclaim).
     `only`: sweep just this lane (fleet park NAME). Returns the lines it printed."""
     led = load_json(LEDGER, {})
     recs = cdp_leases()
+    reserved = {row["target"] for row in tab_records().values() if row["endpoint"] == cdp_url()}
     names = set(led) | set(rec.get("label") or "" for rec in recs)
     names.discard("")
     r = roster()
@@ -565,6 +590,8 @@ def sweep(only=None, quiet=False):
         n_rel = 0
         targets = []
         for x in led.pop(lane, []):
+            if x["target"] in reserved and x.get("backend", "chrome") == "chrome":
+                continue
             targets.append(x.get("target"))
             if x.get("lease"):
                 rec = read_record("lease", parse_token(x["lease"])[0], x.get("target")) if parse_token(x["lease"]) else None
@@ -573,7 +600,8 @@ def sweep(only=None, quiet=False):
                     n_rel += ok
         for rec in recs:  # a lease labelled with the lane: its holder died with the lane (dead-pid stale); reap its tab
             key = "%s:%s:%s" % (lane, rec.get("targetId"), rec.get("nonce"))
-            if rec.get("label") == lane and not pid_alive(rec.get("pid")) and key not in swept:
+            if (rec.get("label") == lane and not pid_alive(rec.get("pid")) and key not in swept
+                    and not (rec.get("backend") == "chrome" and rec.get("targetId") in reserved)):
                 targets.append(rec.get("targetId"))
                 swept.add(key)
         targets = sorted(set(t for t in targets if t))
@@ -596,12 +624,19 @@ def sweep(only=None, quiet=False):
     return lines
 
 
+def sweep(only=None, quiet=False):
+    lines = sweep_leases(only, quiet)
+    return lines + sweep_tabs(only=only, quiet=quiet)
+
+
 def cmd_sweep(a):
     only = None
     if "--lane" in a:
         i = a.index("--lane")
         only = a[i + 1] if i + 1 < len(a) else die("--lane needs a name", 2)
-    sweep(only=only, quiet="--quiet" in a)
+    sweep_leases(only=only, quiet="--quiet" in a)
+    if only:
+        sweep_tabs(only=only, quiet="--quiet" in a)
 
 
 def opener_gone(org, r):
@@ -672,12 +707,20 @@ def cmd_reap(a):
         lab = o.get("label")
         if (lab in r or (o["backend"] == "chrome" and o["targetId"] in live)) and opener_gone(o, r):
             queued.append({"lane": lab, "target": o["targetId"], "why": "opener gone"})
+    try:
+        reserved = {row["target"] for row in tab_records().values() if row["endpoint"] == cdp_url()}
+    except (OSError, ValueError, KeyError) as e:
+        die("could not verify tab reservations: %s" % e)
     seen, keep, ready, closed, kept, never = set(), [], [], 0, 0, 0
     for q in queued:
         t = q.get("target")
         if not t or t in seen:
             continue
         seen.add(t)
+        if t in reserved:
+            say("kept %s (%s): has a fleet reservation" % (t, q.get("lane")))
+            kept += 1
+            continue
         if t not in live:
             say("gone %s (%s): the tab is already closed" % (t, q.get("lane")))
             continue
@@ -775,11 +818,11 @@ def load_topics(p):
     return out
 
 
-def cdp_json(env, tool, **args):
+def cdp_json(env, tool, *, timeout=120, **args):
     """One cdp-toolkit call, its stdout parsed (notes go to stderr). RuntimeError when it fails or prints no JSON."""
     try:
         p = subprocess.run(cdp_cli() + [tool, "--json", json.dumps(args)], env=env, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as e:
         raise RuntimeError(str(e))
     if p.returncode != 0:
@@ -853,6 +896,361 @@ def cmd_topics(a):
     if failed:
         die("topics: grouped %d, left %d alone, %d not grouped; run it again" % (moved, stay, failed))
     say("OK topics: grouped %d, left %d alone, closed none" % (moved, stay))
+
+
+# ------------------------------------------------------------------ tab reservations
+@contextlib.contextmanager
+def tab_lock():
+    os.makedirs(BDIR, exist_ok=True)
+    with open(RESERVATIONS + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def tab_records():
+    try:
+        with open(RESERVATIONS) as f:
+            rows = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(rows, dict) or any(not isinstance(row, dict) for row in rows.values()):
+        raise ValueError("invalid tab reservation ledger")
+    return rows
+
+
+def save_tabs(rows):
+    # mkstemp gives the ledger mode 0600. Addresses can contain private data.
+    fd, tmp = tempfile.mkstemp(dir=BDIR)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(rows, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, RESERVATIONS)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def tab_clock():
+    return env_secs("FLEET_NOW", time.time())
+
+
+def browser_instance():
+    """The browser WebSocket's /devtools/browser/<id> path changes across restarts."""
+    try:
+        ws = json.loads(http("/json/version"))["webSocketDebuggerUrl"]
+        path = urllib.parse.urlsplit(ws).path
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        path = ""
+    if not path.startswith("/devtools/browser/") or not path[len("/devtools/browser/"):]:
+        raise RuntimeError("browser instance is unavailable")
+    return path
+
+
+def restorable_url(url):
+    if not isinstance(url, str):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    return url == "about:blank" or (parsed.scheme in ("https", "http") and bool(parsed.netloc))
+
+
+def tab_origin(target):
+    org = read_record("origin", "chrome", target)
+    if (org and org.get("backend") == "chrome" and org.get("targetId") == target
+            and org.get("openedBy") in ("cli", "server") and org.get("kept") is False
+            and isinstance(org.get("label"), str) and isinstance(org.get("createdAt"), (int, float))):
+        return org
+    return None
+
+
+def tab_lease(target):
+    # Unlike read_record, propagate malformed/unreadable files. They may be in use.
+    path = os.path.join(art_dir(), "lease-chrome-%s.json" % safe_id(target))
+    try:
+        with open(path) as f:
+            lease = json.load(f)
+    except FileNotFoundError:
+        return None
+    if (not isinstance(lease, dict) or not isinstance(lease.get("label"), str)
+            or not isinstance(lease.get("pid"), int)
+            or not all(isinstance(lease.get(k), (int, float)) and math.isfinite(lease[k])
+                       for k in ("lastUsedAt", "ttlMs"))):
+        raise ValueError("invalid tab lease record")
+    return lease
+
+
+def owns_lane(row, entry):
+    session = row.get("session")
+    return entry and (not session or entry.get("session_id") == session)
+
+
+def prune_tabs(rows, only):
+    # An unreadable roster cannot prove a lane gone.
+    with open(os.path.join(STATE, "roster.json")) as f:
+        r = json.load(f)
+    if not isinstance(r, dict):
+        raise ValueError("invalid roster")
+    names = {row["lane"] for row in rows.values() if only is None or row["lane"] == only}
+    gone = gone_lanes(sorted(names), r)
+    released = []
+    for key, row in list(rows.items()):
+        lane = row["lane"]
+        if lane not in names:
+            continue
+        entry = r.get(lane) or {}
+        if entry.get("transport") == "acp" and entry.get("status") not in GONE_STATUS:
+            from fleet_acp_host import alive
+            if alive(lane):
+                gone.pop(lane, None)
+        if not owns_lane(row, entry) or (lane in gone and gone[lane] != "parked"
+                                         and not os.path.exists(os.path.join(STATE, "parking", lane))):
+            del rows[key]
+            released.append("browse: released tab reservation %s from %s" % (key, lane))
+    if released:
+        save_tabs(rows)
+    return released
+
+
+# Check and request a normal browser close in the same page task. Unlike Target.closeTarget,
+# window.close honors the browser's unload handling. The target must actually disappear
+# before we report it parked. Embedded/custom editors are ambiguous and stay open.
+TAB_PARK = """(() => {
+    if (document.visibilityState !== "hidden" || document.hasFocus()) return "visible";
+    if (location.href !== %s || document.readyState !== "complete") return "unverified";
+    if (document.querySelector("iframe, frame, canvas, object, embed, [contenteditable], [role=textbox]"))
+        return "editable or embedded content";
+    if (Array.from(document.querySelectorAll("*")).some(e => e.shadowRoot || e.localName.includes("-")))
+        return "custom elements or shadow content";
+    for (const e of document.querySelectorAll("input, textarea, select")) {
+        if (e instanceof HTMLSelectElement) {
+            const options = Array.from(e.options);
+            const defaults = options.filter(o => o.defaultSelected);
+            if (e.multiple) {
+                if (options.some(o => o.selected !== o.defaultSelected)) return "dirty";
+            } else {
+                const initial = defaults.at(-1) || options.find(o => !o.disabled && !o.closest("optgroup[disabled]"));
+                if (e.selectedOptions[0] !== initial) return "dirty";
+            }
+        } else if (e.type === "file" ? e.files.length
+                   : e.type === "checkbox" || e.type === "radio" ? e.checked !== e.defaultChecked
+                   : e.value !== e.defaultValue) {
+            return "dirty";
+        }
+    }
+    if (window.onbeforeunload || document.scripts.length ||
+        performance.getEntriesByType("resource").some(entry => entry.initiatorType === "script"))
+        return "page scripts may hold unsaved state";
+    window.close();
+    return "requested";
+})()"""
+
+
+def park_tab(rows, row, tab, idle, env):
+    target = row["target"]
+    org = tab_origin(target)
+    if not org or org["createdAt"] != row["createdAt"] or org["label"] != row["label"]:
+        return "tab origin changed or unavailable"
+    lease = tab_lease(target)
+    if lease and lease.get("label") != row["lane"] and not lease_stale(lease):
+        return "another lane holds a toolkit lease"
+    if lease:
+        row["lastUsed"] = max(row["lastUsed"], lease["lastUsedAt"] / 1000)
+    url = tab.get("url")
+    if not restorable_url(url):
+        return "address cannot be restored"
+    if url != row["url"]:
+        row.update(url=url, lastUsed=tab_clock())
+    if tab_clock() - row["lastUsed"] < idle:
+        return "within idle timeout"
+    if lease and not lease_stale(lease):
+        return "toolkit lease is still live"
+    # The prior persisted address and provenance are available after an interrupted request.
+    save_tabs(rows)
+    result = cdp_json(env, "evaluate_script", timeout=3, target=target,
+                      expression=TAB_PARK % json.dumps(url))
+    if result == "visible":
+        row["lastUsed"] = tab_clock()
+        return "tab is in view"
+    if result == "dirty":
+        return "form has unsaved input"
+    if result in ("editable or embedded content", "custom elements or shadow content", "page scripts may hold unsaved state"):
+        return result
+    if result != "requested":
+        return "page safety check could not finish"
+    live = targets()
+    return None if live is not None and target not in live else "browser did not confirm close"
+
+
+def sweep_tabs(only=None, quiet=False):
+    if not os.path.exists(RESERVATIONS):
+        return []
+    try:
+        with tab_lock():
+            rows = tab_records()
+            if not rows:
+                return []
+            lines = prune_tabs(rows, only)
+            active = [(key, row) for key, row in rows.items() if row["state"] == "open"
+                      and row["endpoint"] == cdp_url()]
+            if active and only is None:
+                # An unavailable browser leaves its reservations intact.
+                try:
+                    lines.extend(park_idle_tabs(rows, active))
+                except (OSError, ValueError, RuntimeError) as e:
+                    lines.append("WARN browse tabs: %s" % e)
+    except BlockingIOError:
+        return []
+    except (OSError, ValueError, KeyError) as e:
+        lines = ["WARN browse tabs: %s" % e]
+    if not quiet:
+        for line in lines:
+            say(line)
+    return lines
+
+
+def park_idle_tabs(rows, active):
+    idle = env_secs("FLEET_BROWSE_IDLE_SECS", 1800)
+    if not math.isfinite(idle) or idle < 0:
+        raise ValueError("FLEET_BROWSE_IDLE_SECS must be a nonnegative number")
+    env = close_env()
+    instance = browser_instance()
+    live = targets()
+    if live is None:
+        return []
+    lines, deadline = [], time.monotonic() + 5
+    for key, row in sorted(active, key=lambda pair: pair[1].get("checkedAt", 0)):
+        if time.monotonic() >= deadline:
+            break
+        row["checkedAt"] = time.time()
+        target = row["target"]
+        reason = None
+        if row["instance"] == instance and target in live:
+            try:
+                reason = park_tab(rows, row, live[target], idle, env)
+            except (OSError, TypeError, ValueError, RuntimeError):
+                # The close result can be lost as the renderer exits. A later scan reconciles it.
+                reason = "browser or lease state could not be verified"
+        if reason:
+            row["reason"] = reason
+        else:
+            row.update(state="parked", target=None)
+            row.pop("reason", None)
+            lines.append("browse: parked tab reservation %s for %s" % (key, row["lane"]))
+    save_tabs(rows)
+    return lines
+
+
+def reserve_tab(rows, lane, entry, target):
+    close_env()
+    instance = browser_instance()
+    tab = (targets() or {}).get(target)
+    org = tab_origin(target)
+    lease = tab_lease(target)
+    if not tab or not org or not restorable_url(tab.get("url")):
+        raise ValueError("target is not a restorable, agent-created tab")
+    if lease and lease.get("label") != lane and not lease_stale(lease):
+        raise ValueError("target is leased by another lane")
+    for key, row in rows.items():
+        if row["endpoint"] == cdp_url() and row["instance"] == instance and row["target"] == target:
+            if row["lane"] != lane or not owns_lane(row, entry):
+                raise ValueError("target is reserved by another lane")
+            if org["createdAt"] != row["createdAt"] or org["label"] != row["label"]:
+                raise ValueError("the reserved target's origin could not be verified")
+            row.update(lastUsed=tab_clock(), reason="within idle timeout")
+            save_tabs(rows)
+            return key
+    if org["label"] != lane and (not lease or lease_stale(lease)):
+        raise ValueError("target does not belong to this lane")
+    key = uuid.uuid4().hex
+    rows[key] = dict(lane=lane, session=entry.get("session_id"), endpoint=cdp_url(), instance=instance,
+                     target=target, url=tab["url"], label=org["label"], createdAt=org["createdAt"],
+                     lastUsed=tab_clock(), state="open", reason="within idle timeout")
+    save_tabs(rows)
+    return key
+
+
+def reopen_tab(rows, row):
+    if row["endpoint"] != cdp_url():
+        raise ValueError("reservation is for a different browser endpoint")
+    env = close_env()
+    instance = browser_instance()
+    live = targets()
+    if live is None:
+        raise RuntimeError("browser targets are unavailable")
+    if row["state"] == "open" and row["instance"] == instance and row["target"] in live:
+        org = tab_origin(row["target"])
+        if not org or org["createdAt"] != row["createdAt"] or org["label"] != row["label"]:
+            raise RuntimeError("the open reservation's origin could not be verified")
+    else:
+        if row["state"] == "opening":
+            # A previous process could have opened the tab just before being interrupted.
+            # Keep the journal on an ambiguous result so a retry cannot create duplicates.
+            candidates = [t for t, tab in live.items() if tab.get("url") == row["url"]
+                          and t not in row["beforeOpen"]
+                          and (org := tab_origin(t)) and org["label"] == row["label"]
+                          and org["createdAt"] >= row["openingAt"]] if instance == row["instance"] else []
+            if len(candidates) != 1:
+                raise RuntimeError("previous reopen could not be confirmed; inspect the browser before release")
+            target = candidates[0]
+        else:
+            row.update(state="opening", instance=instance, target=None, openingAt=int(time.time() * 1000),
+                       beforeOpen=sorted(t for t in live if isinstance(t, str)))
+            save_tabs(rows)
+            opened = cdp_json(env, "new_page", timeout=15, label=row["label"], url=row["url"], focus=False)
+            target = opened.get("targetId") if isinstance(opened, dict) else None
+        org = tab_origin(target) if isinstance(target, str) else None
+        if not org or org["label"] != row["label"]:
+            raise RuntimeError("reopened tab provenance could not be confirmed")
+        row.update(state="open", instance=instance, target=target, createdAt=org["createdAt"])
+        row.pop("openingAt", None)
+        row.pop("beforeOpen", None)
+    row.update(lastUsed=tab_clock(), reason="within idle timeout")
+    save_tabs(rows)
+    return row["target"]
+
+
+def cmd_tabs(a):
+    usage = "usage: fleet browse tabs reserve TARGET | list [--json] | reopen ID | release ID | sweep"
+    if a in ([], ["--help"], ["-h"]):
+        say(usage)
+        return
+    if a == ["sweep"]:
+        sweep_tabs()
+        return
+    if a not in (["list"], ["list", "--json"]) and (len(a) != 2 or a[0] not in ("reserve", "reopen", "release")):
+        die(usage, 2)
+    lane = os.environ.get("FLEET_NAME")
+    entry = roster().get(lane)
+    if not lane or not entry or entry.get("status") in GONE_STATUS:
+        die("tab reservations require a roster lane in FLEET_NAME with live status")
+    try:
+        with tab_lock():
+            rows = tab_records()
+            if a[0] == "reserve":
+                say(reserve_tab(rows, lane, entry, a[1]))
+                return
+            owned = {key: row for key, row in rows.items() if row["lane"] == lane and owns_lane(row, entry)}
+            if a[0] == "list":
+                if a[1:] == ["--json"]:
+                    say(json.dumps(owned, sort_keys=True))
+                else:
+                    for key, row in owned.items():
+                        say("%s %s %s %s%s" % (key, row["state"], row["label"], row["target"] or "-",
+                                               " (" + row["reason"] + ")" if row.get("reason") else ""))
+                return
+            if a[1] not in owned:
+                die("no tab reservation owned by this lane with that id")
+            if a[0] == "reopen":
+                say(reopen_tab(rows, owned[a[1]]))
+            else:
+                del rows[a[1]]
+                save_tabs(rows)
+                say("OK released tab reservation %s" % a[1])
+    except BlockingIOError:
+        die("tab reservations are busy; retry the command")
+    except (OSError, ValueError, KeyError, RuntimeError) as e:
+        die(str(e))
 
 
 # ------------------------------------------------------------------ locks
@@ -1037,10 +1435,10 @@ def main(argv):
         return 0 if argv else 2
     cmds = {"claim": cmd_claim, "release": cmd_release, "leases": cmd_leases, "sweep": cmd_sweep,
             "reap": cmd_reap, "relaunch": cmd_relaunch, "fg": cmd_fg, "topics": cmd_topics,
-            "port": cmd_port}
+            "port": cmd_port, "tabs": cmd_tabs}
     f = cmds.get(argv[0])
     if not f:
-        die("unknown verb %s (claim|release|leases|sweep|reap|relaunch|fg|topics|port)" % argv[0], 2)
+        die("unknown verb %s (claim|release|leases|sweep|reap|relaunch|fg|topics|port|tabs)" % argv[0], 2)
     f(list(argv[1:]))
     return 0
 

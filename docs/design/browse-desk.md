@@ -86,3 +86,30 @@ front tab behind more agent tabs than that (#387). In list order the first visib
 visible one (the browser is not frontmost, or several windows), else the first page listed. Measured on a Chromium-based browser
 with 172 tabs: the front tab answered visible and focused, every background tab hidden. The tests prove the restore
 against a stub that lists a new background tab first.
+
+## Lane tab reservations
+
+A lane can opt an agent-created Chromium tab into idle parking with `fleet browse tabs reserve TARGET`. Use the
+printed ID with `fleet browse tabs reopen ID`. Reopen creates a background tab with the recorded address and
+toolkit label, or returns the target if the tab is still open. `fleet browse tabs list` shows the lane's
+reservations and the last reason an open tab was kept. `fleet browse tabs release ID` gives up the reservation
+and leaves the tab alone. These commands use `FLEET_NAME` and the fleet roster.
+
+A reservation outlasts a cdp-toolkit lease and prevents another lane from claiming the target through Fleet.
+Use cdp-toolkit's lease for concurrent browser operations. Its direct calls have their own lease policy, and
+the reservation adds no cross-tool enforcement after a toolkit lease expires. Use a background toolkit tab
+with the lane name as its origin label, or one for which the lane can prove a current lease. The reservation
+declines a human-opened tab or an agent tab that was explicitly shown or kept.
+
+The normal `fleet tick` table runs the same reconciliation as `fleet browse tabs sweep`. The idle timeout is
+`FLEET_BROWSE_IDLE_SECS` (1800 seconds by default). An owner can refresh it by reserving or reopening the
+open tab again. Toolkit lease activity and observed address changes also refresh the timer. A parked lane
+keeps its reservations. When its lane has gone, the sweep releases its reservations. The private ledger lives
+under `$FLEET_STATE/browse/`. A browser restart preserves that ledger and makes a missing target reopenable.
+It never matches restored browser tabs by URL. Reopening restores the address and label.
+
+A tab has to be backgrounded, responsive and safe to close. A live toolkit lease, an unknown origin, unsaved
+form values, embedded or custom editors, or page scripts that can hold additional state leave a tab open.
+The check and the browser's native script-close request run in the same page task. If the browser refuses
+that request, the reservation stays open with the reason in `tabs list`. Chromium can refuse script close
+after navigation adds another history entry.
