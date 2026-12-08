@@ -495,27 +495,34 @@ class Intake:
                 meta = self._meta(path.stem)
                 rows = self._rows(path.stem) if meta and meta["destination"] else None
                 if rows and self._owed(meta, rows):
-                    since = meta.get("owed_since", self._call_path(path.stem).stat().st_mtime)
+                    since = meta.get("owed_since")
+                    if type(since) not in (int, float) or not 0 <= since <= time.time():
+                        since = self._call_path(path.stem).stat().st_mtime
                     found.append((path.stem, meta["destination"], since, meta.get("forward_detail")))
             except (OSError, *CONTENT_ERRORS):
                 continue
         return found
 
     def keep_here(self, fleet):
-        """Stop waiting for a fleet. Its unconfirmed calls become this fleet's own. Returns their ids."""
+        """Stop waiting for a fleet. Its unconfirmed calls become this fleet's own. Returns (their ids, how many could
+        not be taken back now)."""
+        kept, failed = [], 0
         with self.locked():
-            kept = [call_id for call_id, owner, _, _ in self.waiting() if owner == fleet]
-            for call_id in kept:
-                meta = self._meta(call_id)
-                if meta.get("transfer"):
-                    relay_file.stop_transfer(meta["transfer"], "kept on this fleet")
-                self._clear_transfer(meta)
-                for field in ("queue_after", "retry_count", "forward_failed", "refused_capability", "owed_since",
-                              "forward_detail"):
-                    meta.pop(field, None)
-                meta.update(destination=None, kept_at=time.time())  # retention counts from here
-                self._save(call_id, meta)
-        return kept
+            for call_id in [call_id for call_id, owner, _, _ in self.waiting() if owner == fleet]:
+                try:
+                    meta = self._meta(call_id)
+                    if meta.get("transfer"):
+                        relay_file.stop_transfer(meta["transfer"], "kept on this fleet")
+                    self._clear_transfer(meta)
+                    for field in ("queue_after", "retry_count", "forward_failed", "refused_capability", "owed_since",
+                                  "forward_detail"):
+                        meta.pop(field, None)
+                    meta.update(destination=None, kept_at=time.time())  # retention counts from here
+                    self._save(call_id, meta)
+                    kept.append(call_id)
+                except (OSError, *CONTENT_ERRORS):
+                    failed += 1
+        return kept, failed
 
     @staticmethod
     def _owed(meta, rows):

@@ -41,6 +41,7 @@ only calls that stay here, and `tee` holds the lines of an unsettled call and dr
 fleet. `tee` needs the call's name in each line for that, so LISTEN adds `--format jsonl` while routing is on.
 """
 import argparse
+import contextlib
 import fcntl
 import glob
 import hashlib
@@ -245,7 +246,7 @@ def route_call(path, header):
         return None
     try:
         where, fleet = routing.settle("live", header.get("account"), "live:" + path, header.get("started"))
-    except (ValueError, TypeError, KeyError) as exc:  # not the transcript's fault: try again, don't reject the file
+    except Exception as exc:  # not the transcript's fault: try again, don't reject the file
         raise RuntimeError("account routing failed: %s" % type(exc).__name__) from exc
     if where == "hold":
         raise RouteHeld()
@@ -258,6 +259,15 @@ def listen_may_hear(path):
     if where in ("here", "away"):
         return where == "here"
     return True if _heard_here(path) else None
+
+
+def stays_here(path, rejected=False):
+    """listen_may_hear for a list of calls: one whose file or record can't be read right now is left for the next
+    pass, so the others are still heard. With `rejected`, a file intake rejects counts too."""
+    try:
+        return bool(listen_may_hear(path) or (rejected and live_intake().settled(path) == "rejected"))
+    except Exception:  # intake reports the file
+        return False
 
 
 def wait_settled(path):
@@ -277,8 +287,9 @@ def wait_settled(path):
             mark = _heard_path(path)
             mark.parent.mkdir(mode=0o700, exist_ok=True)
             for old in mark.parent.iterdir():
-                if time.time() - old.stat().st_mtime > 14 * 86400:
-                    old.unlink()
+                with contextlib.suppress(OSError):
+                    if time.time() - old.stat().st_mtime > 14 * 86400:
+                        old.unlink()
             mark.touch()
             mesh.log("live-nudge: a call was not settled in time, so it is heard here")
             may = True
@@ -361,7 +372,7 @@ def scan(now=None):
     hint = ""
     if calls_routed():
         # A file intake rejects can't be routed. It is announced as before and then stays here (route_call).
-        fresh = [(m, p) for m, p in fresh if listen_may_hear(p) or live_intake().settled(p) == "rejected"]
+        fresh = [(m, p) for m, p in fresh if stays_here(p, rejected=True)]
         hint = JSONL_HINT
     new = [(m, p) for m, p in fresh if p not in seen]
     done = []
@@ -534,7 +545,7 @@ def hook(stdin_text):
     try:
         files = fresh_files()
         if calls_routed():
-            files = [(m, p) for m, p in files if listen_may_hear(p)]
+            files = [(m, p) for m, p in files if stays_here(p)]
             text += JSONL_HINT
         if files:
             text += " Newest live transcript: %s." % files[-1][1]

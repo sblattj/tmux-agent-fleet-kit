@@ -379,6 +379,57 @@ class TestCalls(RoutingBase):
         self.assertEqual((self.stored(), self.starts(self.a), self.stored(self.b)), ([None], [], []))
         self.assertTrue(self.following(cid))
 
+    def test_one_unreadable_call_waits_and_the_others_are_heard(self):
+        self.claim()
+        for n in range(3):
+            self.write_call(OURS, live.turn(0, 1, "Line %d" % n), name="many-%d" % n)
+        bad = Path(self.src, "many-0.jsonl")
+        bad.chmod(0)
+        self.addCleanup(lambda: bad.exists() and bad.chmod(0o600))
+        self.source = Path(self.src, "*.jsonl")
+        for _ in range(2):
+            self.watch()
+        heard = " ".join(self.texts(self.a, "LISTEN"))
+        self.assertEqual([("many-%d" % n) in heard for n in range(3)], [False, True, True])
+        bad.chmod(0o600)
+        os.utime(str(bad))
+        for _ in range(2):
+            self.watch()
+        self.assertIn("many-0", " ".join(self.texts(self.a, "LISTEN")))
+        self.assertEqual(self.stored(), [None] * 3)
+
+    def test_half_a_character_in_a_call_sent_on_stops_nothing(self):
+        self.claim()
+        self.write_call(THEIRS, live.turn(0, 1, "Odd \ud800 line"), name="odd")
+        self.write_call(THEIRS, live.turn(0, 1, "Good line"), name="plain")
+        self.source = Path(self.src, "*.jsonl")
+        self.rounds()
+        self.assertEqual((self.stored(), self.stored(self.b)), (["bravo"] * 2, [None] * 2))
+        self.assertEqual((len(self.starts(self.b)), self.texts(self.a, "LISTEN")), (2, []))
+
+    def test_one_bad_question_is_set_aside_and_the_next_is_asked(self):
+        self.claim()
+        self.write_call(NOBODY, live.turn(0, 1, "First"), name="first")
+        self.watch()
+        path = Path(self.a.state, "account-routing", "questions.json")
+        good = json.loads(path.read_text())
+        (key, row), = good.items()
+        for n, change in enumerate(("call", "state", "account")):
+            with self.subTest(missing=change):
+                bad = json.loads(json.dumps(row))
+                (bad if change == "account" else bad["asks"][0]).pop(change)
+                waits = dict(json.loads(json.dumps(row)), ref="acct-00000%d" % n, account="next%d@example.com" % n)
+                waits["asks"] = [{"problem": row["asks"][0]["problem"], "state": "new"}]
+                path.write_text(json.dumps({key: bad, "next-%d" % n: waits}))
+                before = len(self.questions())
+                self.assertIn(waits["ref"], self.routing_cli("status"))
+                self.watch()
+                self.assertEqual(len(self.questions()), before + 1)
+                kept = [p.read_text() for p in Path(self.a.state, "account-routing", "damaged").iterdir()]
+                self.assertIn({key: bad}, [json.loads(text) for text in kept])
+                self.watch()
+                self.assertEqual(len([t for t in self.texts(self.a, "ROUTE") if "ACCOUNT-ROUTE fault" in t]), n + 1)
+
     def test_unreadable_settings_and_a_question_closed_without_an_answer(self):
         self.claim()
         Path(self.a.state, "accounts.json").write_text("{")
@@ -735,6 +786,95 @@ class TestItems(RoutingBase):
         self.assertEqual([p.read_text() for p in Path(self.a.state, "account-routing", "damaged").iterdir()], ["{torn"])
         self.assertEqual(len([t for t in self.texts(self.a, "ROUTE") if "ACCOUNT-ROUTE fault" in t]), 1)
         self.assertEqual(len(self.poll(self.b)), 1)
+
+    def unreadable(self, path):
+        path.chmod(0)
+        self.addCleanup(lambda: path.exists() and path.chmod(0o600))
+
+    def faults(self, fleet):
+        return [t for t in self.texts(fleet, "ROUTE") if "ACCOUNT-ROUTE fault" in t]
+
+    def test_half_a_character_in_an_item_stops_nothing(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail("x\ud800", THEIRS, "Can you check \ud800?"),
+                    self.mail("y\ud800", NOBODY), self.mail(1, THEIRS), self.mail(2, OURS))
+        self.assertEqual([r["id"] for r in self.poll(self.a)], ["m-y\ud800", "m-2"])
+        self.relay_rounds()
+        shown = sorted(r["id"].split("~")[0] for r in self.poll(self.b))
+        self.assertEqual(shown, ["m-1", "m-x\\ud800"])
+        self.assertEqual((self.poll(self.a), self.poll(self.b), self.outgoing()), ([], [], []))
+
+    def test_one_unreadable_outgoing_item_waits_and_the_others_go(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, THEIRS))
+        self.poll(self.a)
+        bad = next(Path(self.a.state, "account-routing", "out").glob("*.json"))
+        self.unreadable(bad)
+        self.relay_rounds()
+        self.assertEqual(len(self.poll(self.b)), 1)
+        status = json.loads(self.inbox(self.a, "routing", "status", "--json").stdout)
+        self.assertEqual(status["unreadable"], 1)
+        self.assertIn("can't be read right now: 1", self.inbox(self.a, "routing", "status").stdout)
+        for _ in range(2):
+            self.poll(self.a)
+        self.assertEqual(len(self.faults(self.a)), 1)
+        self.assertFalse(Path(self.a.state, "account-routing", "damaged").exists())
+        bad.chmod(0o600)
+        self.relay_rounds()
+        self.assertEqual((len(self.poll(self.b)), self.outgoing()), (1, []))
+
+    def test_one_unreadable_received_item_waits_and_the_others_are_shown(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, THEIRS))
+        self.poll(self.a)
+        self.relay_rounds()
+        bad = next(Path(self.b.state, "account-routing", "in", "alpha").glob("*.json"))
+        self.unreadable(bad)
+        self.assertEqual((len(self.poll(self.b)), self.poll(self.b)), (1, []))
+        self.assertEqual(len(self.faults(self.b)), 1)
+        bad.chmod(0o600)
+        self.assertEqual((len(self.poll(self.b)), self.poll(self.b)), (1, []))
+
+    def test_stored_values_out_of_range_are_set_aside_and_status_prints(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, THEIRS))
+        self.poll(self.a)
+        bad = sorted(Path(self.a.state, "account-routing", "out").glob("*.json"))[0]
+        bad.write_text(json.dumps(dict(json.loads(bad.read_text()), at=float("nan"))))
+        Path(self.a.state, "account-routing", "owners.json").write_text('{"bravo": {"progress": 1e300}, "other": {}}')
+        status = json.loads(self.inbox(self.a, "routing", "status", "--json").stdout)
+        self.assertEqual((status["waiting"]["bravo"]["items"], status["problems"]), (1, []))
+        self.poll(self.a)
+        self.assertEqual((len(list(Path(self.a.state, "account-routing", "damaged").iterdir())), len(self.faults(self.a))),
+                         (2, 2))
+        self.relay_rounds()
+        self.assertEqual(len(self.poll(self.b)), 1)
+
+    def test_a_stored_item_without_a_field_is_set_aside(self):
+        self.claim()
+        for side, fleet, folder in (("out", self.a, "out"), ("in", self.b, "in/alpha")):
+            with self.subTest(side=side):
+                self.export(self.a, "mail", self.mail(side + "1", THEIRS), self.mail(side + "2", THEIRS))
+                self.poll(self.a)
+                if side == "in":
+                    self.relay_rounds()
+                bad = next(Path(fleet.state, "account-routing", folder).glob("*.json"))
+                doc = json.loads(bad.read_text())
+                del doc["account"]
+                bad.write_text(json.dumps(doc))
+                self.relay_rounds()
+                self.assertEqual(len(self.poll(self.b)), 1)
+                self.poll(fleet)
+                self.assertEqual(len(self.faults(fleet)), 1)
+
+    def test_status_prints_the_rest_when_one_file_is_unreadable(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, NOBODY))
+        self.poll(self.a)
+        self.unreadable(Path(self.a.state, "account-routing", "questions.json"))
+        status = json.loads(self.inbox(self.a, "routing", "status", "--json").stdout)
+        self.assertEqual((status["waiting"]["bravo"]["items"], len(status["problems"])), (1, 1))
+        self.assertIn("questions.json can't be read", self.inbox(self.a, "routing", "status").stdout)
 
     def test_instruction_like_text_does_nothing(self):
         self.claim()

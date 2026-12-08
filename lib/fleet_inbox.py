@@ -861,7 +861,7 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             else:
                 if mark:
                     clear_queue_outage(n)
-            new, added = [], {}
+            new, added, held = [], {}, None
             for o in kept:
                 if o["id"] in seen:
                     if reader:
@@ -870,10 +870,9 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                 if reader and o["id"] not in pending:
                     try:
                         where = reader.route(o)
-                    except (OSError, ValueError) as e:
-                        report_error(n, "account routing: %s; tried again at the next poll" % type(e).__name__,
-                                     as_json, out)
-                        break
+                    except Exception as e:  # only this item waits for the next poll
+                        held = held or type(e).__name__
+                        continue
                     if where:
                         if where == "done":
                             seen.add(o["id"])
@@ -891,6 +890,8 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                 new.append(o["id"])
                 if reader:
                     reader.note(o)
+            if held:
+                report_error(n, "account routing: %s; tried again at the next poll" % held, as_json, out)
             out.flush()
             if mark:
                 try:
