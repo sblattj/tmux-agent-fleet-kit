@@ -158,11 +158,15 @@ def holding(name):
             before = json.loads(f.read() or "{}")
         except ValueError:
             before = {}
+        if not isinstance(before, dict):
+            before = {}
         pid = os.getpid()
         identity = {"pid": pid, "processBorn": born(pid)}
-        note(f, **identity)
+        # Keep the old child discoverable until the new keeper verifies and reaps it.
+        child_record = {k: before[k] for k in ("child", "born", "until") if k in before}
+        note(f, **identity, **child_record)
         try:
-            yield f, before if isinstance(before, dict) else {}, identity
+            yield f, before, identity
         finally:
             note(f)
     finally:
@@ -282,8 +286,15 @@ def _unconfigured_learn_source(error):
 
 
 def run_job(job):
-    """Run JOB once in this process: the lock, the time limit and the record. Exit code 0 unless it did not run."""
-    signal.signal(signal.SIGTERM, _stop_signal)
+    """Run JOB once with its own lock and time limit, or skip it while stopped."""
+    stopping = False
+
+    def request_stop(*_a):
+        nonlocal stopping
+        stopping = True
+
+    # A stop during lock or child adoption must not unwind and forget a live child.
+    signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)  # its time limit must outlive the supervisor's pane
     os.umask(0o077)
     with holding(job + ".lock") as held:
@@ -291,19 +302,20 @@ def run_job(job):
             print("schedule: %s is already running" % job)
             return 1
         f, before, identity = held
+        hold = path("hold")
         child = before.get("child")
-        if child and before.get("born") and born(child) == before["born"]:  # its `job` process was killed, it was not
-            note(f, **identity, child=child, born=before["born"], until=before.get("until", 0))
-            if time.time() < before.get("until", 0):
-                try:
-                    while born(child) == before["born"] and time.time() < before["until"]:
-                        time.sleep(0.5)
-                except Stopped:
-                    pass
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            if born(child) == before["born"]:
+        birth = before.get("born")
+        if child and birth and born(child) == birth:  # its `job` process died while the child was running
+            until = before.get("until", 0)
+            while not stopping and not os.path.exists(hold) and time.time() < until and born(child) == birth:
+                time.sleep(0.5)
+            if born(child) == birth:
                 end_group(child, scaled(GRACE))
             return 1
+        # A job interpreter can reach this point after stop already returned.
+        # Once we pass this check, stop must wait for our lock.
+        if stopping or os.path.exists(hold):
+            return 0
         rec = read(job + ".json")
         most, began = limit(job), time.time()
         rec.update(startedAt=began, endedAt=None)
@@ -311,10 +323,16 @@ def run_job(job):
         why, p = None, None
         with open(path(job + ".out"), "w+b") as out, open(path(job + ".err"), "wb") as err:
             try:
+                if stopping:
+                    raise Stopped()
                 p = subprocess.Popen(command(job), stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                      start_new_session=True)
                 note(f, **identity, child=p.pid, born=born(p.pid), until=began + most)
+                signal.signal(signal.SIGTERM, _stop_signal)
+                if stopping:
+                    raise Stopped()
                 rc = p.wait(timeout=most)
+                signal.signal(signal.SIGTERM, request_stop)
                 out.seek(0)
                 why = verdict(job, rc, out.read().decode("utf-8"))
             except UnicodeDecodeError:

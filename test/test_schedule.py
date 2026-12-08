@@ -366,6 +366,107 @@ sys.exit(s.main(["job", "decisions"]))
             except ProcessLookupError:
                 pass
 
+    def test_job_spawned_before_stop_cannot_start_after_it(self):
+        # Delay the job interpreter after supervisor spawn but before the keeper takes its lock.
+        script = Path(self.py)
+        script.rename(script.with_name("schedule_under_test.py"))
+        script.write_text('''import os
+import sys
+import time
+from pathlib import Path
+import schedule_under_test as schedule
+
+schedule.__file__ = __file__
+state = Path(schedule.mesh.state_dir())
+release = state / "release-decision-job"
+delayed = sys.argv[1:] == ["job", "decisions"] and not release.exists()
+if delayed:
+    (state / "decision-job-spawned").touch()
+    until = time.monotonic() + 40
+    while not release.exists() and time.monotonic() < until:
+        time.sleep(0.02)
+    if not release.exists():
+        sys.exit(2)
+rc = schedule.main(sys.argv[1:])
+if delayed:
+    (state / "decision-job-exit").write_text(str(rc))
+sys.exit(rc)
+''', encoding="utf-8")
+
+        state = Path(self.state)
+        (state / "schedule").mkdir()
+        original = {"startedAt": 1, "endedAt": 2, "result": "ok", "fails": 0}
+        self.put("schedule/decisions.json", original)
+        supervisor = self.run_it()
+        self.until("supervisor spawned the delayed job", (state / "decision-job-spawned").exists)
+        try:
+            self.assertEqual(self.fleet("stop"), (0, "OK schedule stopped"))
+            supervisor.wait(timeout=5)
+        finally:
+            (state / "release-decision-job").touch()
+
+        exit_file = state / "decision-job-exit"
+        self.until("delayed keeper exited", lambda: exit_file.exists() and exit_file.stat().st_size)
+        self.assertEqual(exit_file.read_text(), "0")
+        self.assertEqual(self.count("decisions"), 0, self.lines("calls"))
+        self.assertEqual(self.rec("decisions"), original, "a skipped job must leave its record alone")
+        self.assertEqual(self.fleet("start")[0], 0)
+        self.until("a decision job after explicit restart", lambda: self.count("decisions"))
+
+    def test_stop_during_orphan_adoption_waits_for_cleanup(self):
+        child = subprocess.Popen(["sleep", "90"], env=self.env, start_new_session=True)
+        self.procs.append(child)
+        state = Path(self.state)
+        (state / "schedule").mkdir()
+        birth = subprocess.check_output(["ps", "-p", str(child.pid), "-o", "lstart="], text=True,
+                                         env=dict(self.env, LC_ALL="C", TZ="UTC")).strip()
+        self.assertTrue(birth)
+        self.put("schedule/decisions.lock", {"child": child.pid, "born": birth, "until": time.time() + 60})
+        driver = '''import sys
+from pathlib import Path
+import fleet_schedule as s
+
+child = int(sys.argv[1])
+state = Path(s.mesh.state_dir())
+real_born, install = s.born, s.signal.signal
+checked = False
+
+def pause_verification(pid):
+    global checked
+    if pid == child and not checked:
+        checked = True
+        (state / "checking-orphan").touch()
+        deadline = s.time.monotonic() + 30
+        while not (state / "keeper-got-term").exists() and s.time.monotonic() < deadline:
+            s.time.sleep(0.02)
+    return real_born(pid)
+
+def watch_term(sig, handler):
+    if sig != s.signal.SIGTERM or not callable(handler):
+        return install(sig, handler)
+    def capture(*args):
+        (state / "keeper-got-term").touch()
+        return handler(*args)
+    return install(sig, capture)
+
+s.born, s.signal.signal = pause_verification, watch_term
+sys.exit(s.main(["job", "decisions"]))
+'''
+        keeper = subprocess.Popen([sys.executable, "-c", driver, str(child.pid)],
+                                  env=dict(self.env, PYTHONPATH=os.path.dirname(self.py)),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.procs.append(keeper)
+        self.until("keeper verifying the orphan", (state / "checking-orphan").exists)
+        with (state / "schedule" / "decisions.lock").open() as f:
+            during = json.load(f)
+        self.assertEqual(self.fleet("stop"), (0, "OK schedule is not running"))
+        _, err = keeper.communicate(timeout=5)
+        self.assertTrue((state / "keeper-got-term").exists())
+        self.assertFalse(alive(child.pid), "stop returned OK while the orphan was alive")
+        self.assertEqual(during.get("child"), child.pid, "adoption erased the child record")
+        self.assertEqual(keeper.returncode, 1, err)
+        self.assertEqual(self.count("decisions"), 0)
+
     def test_a_long_sync_only_gives_the_poll_a_short_wait(self):
         self.does("pr-lanes", "slow")  # 4 s; the head start is 0.6 s here
         self.run_it()
