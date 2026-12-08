@@ -862,7 +862,7 @@ class Engine:
         """#63: open calls whose claim refs match an event of this run, and calls past their recheckAfter, go to
         DECIDE as STALE / RECHECK lines, each once (ledgers in watch/). Exact ref or url match only."""
         calls = [d for d in mesh.decisions() if stale.is_open(d)]
-        hits = stale.new_stale(os.path.join(self.p["dir"], "stale.jsonl"), stale.match(calls, pool), now)
+        hits = stale.new_stale(os.path.join(self.p["dir"], "stale.jsonl"), stale.match(calls, pool, now), now)
         ledger = os.path.join(self.p["dir"], "recheck.jsonl")
         send, notes, refreshed = [], {}, 0
         for c in stale.recheck_unflagged(ledger, stale.recheck_due(calls, now)):

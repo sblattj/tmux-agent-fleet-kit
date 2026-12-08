@@ -3222,10 +3222,12 @@ def _open_fields(args, rec):
     send_approval = args.get("sendApproval")
     if send_approval is not None and not isinstance(send_approval, bool):
         raise ValueError("`sendApproval` must be true or false")
-    choices = [option["text"] for option in rec["options"] if not declines_send(option["text"])]
-    if (send_approval or send_request(rec.get("question")) or
-            choices and all(send_request(choice) for choice in choices) or
-            any(str(rec.get(key) or "").casefold() == "outbox" for key in ("from", "source"))):
+    draft_id = args.get("outboxDraftId")
+    if draft_id is not None:
+        if not isinstance(draft_id, str) or not _OUTBOX_DRAFT_ID.fullmatch(draft_id):
+            raise ValueError("`outboxDraftId` must be a valid OUTBOX draft ID")
+        rec["outboxDraftId"] = draft_id
+    if send_approval or is_send_call(rec):
         rec["sendApproval"] = True
     return rec
 
@@ -3720,48 +3722,16 @@ def check_answer_version(row, rev=None, version=None, *, irreversible=False):
                                    (row["id"], required))
 
 
-# Match communication requests, not mentions of communication in questions about code or PRs.
-_CHAT = r"(?:(?:the\s+)?(?:[\w-]+\s+){0,2}(?:chat|channel|slack|teams|discord)\b|#[\w-]+)"
-_PERSON = r"(?:(?-i:[A-Z][a-z]+)(?:\s+(?-i:[A-Z][a-z]+))?\b(?![/#-])|@[\w.-]+|[\w.+-]+@[\w.-]+\.[a-z]+)"
-_MESSAGE = r"(?:(?:the|this|a|our|your|staged)\s+){0,3}(?:message|draft|note|e-?mail|reply|update)\b"
-_SEND = re.compile(
-    r"\b(?:send(?:ing)?|deliver(?:ing)?)\s+" + _MESSAGE +
-    r"|\b(?:send(?:ing)?|post(?:ing)?)\s+(?:(?:it|" + _MESSAGE + r")\s+)?(?:to|in|on)\s+" + _CHAT +
-    r"|\b(?:send(?:ing)?|post(?:ing)?)\s+(?:it|this|" + _MESSAGE + r")\s+to\s+" + _PERSON +
-    r"|\b(?:reply(?:ing)?|respond(?:ing)?)\s+to\s+(?:" + _PERSON + "|" + _CHAT + ")" +
-    r"|\b(?:message|e-?mail)(?:\s+to)?\s+" + _PERSON,
-    re.I)
-_NO_SEND = re.compile(
-    r"\b(?:do not|don['’]t|never|cannot|can['’]t|decline(?: to)?|refuse(?: to)?|"
-    r"avoid|hold off(?: on)?)\s+(?P<verb>send(?:ing)?|message|e-?mail(?:ing)?|reply(?:ing)?|post(?:ing)?|respond(?:ing)?)\b",
-    re.I)
-_DECLINE = re.compile(r"^\s*(?:no\b|decline\b|refuse\b|hold\b|skip\b|cancel\b)", re.I)
+_OUTBOX_DRAFT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
 
 
-def send_request(text):
-    text = text if isinstance(text, str) else ""
-    negated = {match.start("verb") for match in _NO_SEND.finditer(text)}
-    if any(match.start() not in negated for match in _SEND.finditer(text)):
-        return True
-    return bool(re.search(r"\bdraft\b", text, re.I) and
-                any(match.start() not in negated for match in re.finditer(r"\bsend it\b", text, re.I)))
+def is_send_call(row):
+    return bool(row.get("sendApproval") or row.get("outboxDraftId") or
+                any(str(row.get(key) or "").casefold() == "outbox" for key in ("from", "source")))
 
 
-def declines_send(text):
-    return bool((_DECLINE.match(text) or _NO_SEND.search(text)) and not send_request(text))
-
-
-def check_send_answer(row, answer, kind, chosen=None):
-    if kind == "refuse":
-        return
-    option = _picked_option(row, answer)
-    if chosen is None:
-        chosen = option["text"] if option else answer
-    if declines_send(chosen):
-        return
-    if (row.get("sendApproval") or any(str(row.get(key) or "").casefold() == "outbox"
-                                       for key in ("from", "source")) or
-            send_request(row.get("question")) or send_request(chosen)):
+def check_send_answer(row):
+    if is_send_call(row):
         raise Refused("%s requires the explicit send path. In OUTBOX, type send for that draft. "
                       "If there is no staged draft, ask the lane to stage it first." %
                       (row.get("id") or "This call"))
@@ -4018,12 +3988,23 @@ def closed_error(row):
     return AlreadyAnswered("%s is already %s" % (row.get("id"), row.get("status")))
 
 
-def human_caller(allow_decide=False):
+def human_caller(allow_decide=False, *, roster_fallback=False):
     if os.environ.get("FLEET_SIDE"):
         return False
     name = os.environ.get("FLEET_NAME") or ""
     role = os.environ.get("FLEET_ROLE") or ""
-    return (not name and not role) or (allow_decide and role == "decide" and name == desk_name())
+    if not name:
+        return not role
+    if not allow_decide or name != desk_name():
+        return False
+    try:
+        entry = load_roster().get(name)
+    except (OSError, RecursionError):
+        return False
+    roster_role = entry.get("role") if isinstance(entry, dict) else None
+    if role and roster_role and role != roster_role:
+        return False
+    return (role or (roster_role if roster_fallback else "")) == "decide"
 
 
 def overtaken_fence(verb="close a call as overtaken"):
@@ -4164,15 +4145,15 @@ def retry_decision_delivery(did, *, retry_wakes=False):
         return results
 
 
-def answer_fence():
+def answer_fence(*, roster_fallback=False):
     side_refuse("answer")
-    if not human_caller(allow_decide=True):
+    if not human_caller(allow_decide=True, roster_fallback=roster_fallback):
         raise PermissionError("only DECIDE or the human can record a decision answer")
 
 
 def check_explicit_answer(row, answer, rev=None, version=None, kind="pick"):
     check_answer_version(row, rev, version)
-    check_send_answer(row, answer, kind)
+    check_send_answer(row)
     try:
         return pick_check(row, answer, kind)
     except Refused as exc:
@@ -4181,7 +4162,8 @@ def check_explicit_answer(row, answer, rev=None, version=None, kind="pick"):
 
 
 def t_decision_answer(args):
-    answer_fence()
+    # Older Codex MCP configs forward the lane name alone.
+    answer_fence(roster_fallback=True)
     did, answer = args.get("id"), args.get("answer")
     if not did or not answer:
         raise ValueError("`id` and `answer` are required")
@@ -4350,6 +4332,7 @@ TOOLS = [
                          "'from <source>' tag on every view: probe, listen, watch, human or a lane name. Default: "
                          "the asker"},
               "sendApproval": {"type": "boolean", "description": "this call concerns sending a message"},
+              "outboxDraftId": {"type": "string", "description": "OUTBOX draft this send call refers to"},
               "claims": CLAIMS_SCHEMA,
               "verified": {"type": "array", "description": "Your own refute pass over this call's claims, run before "
                            "opening (issue #62): claim is a claim id (c1) or its text, how the command or quote that "

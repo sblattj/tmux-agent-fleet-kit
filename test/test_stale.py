@@ -270,6 +270,65 @@ class Fleet(unittest.TestCase):
     def desk_lines(self):
         return [ln for m in _jsonl(self.p("inbox", "DECIDE.jsonl")) for ln in (m.get("text") or "").split("\n")]
 
+    def assert_watch_refuses_pick(self, cid):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("FLEET_")}
+        env["FLEET_STATE"] = self.state
+        row = self.mesh.get_decision(cid)
+        picked = subprocess.run([FLEET, "decisions", "pick", cid, "--version",
+                                 self.mesh.decision_version(row), "a"], env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(picked.returncode, 1, picked.stderr + picked.stdout)
+        self.assertIn("changed facts", picked.stderr.lower())
+        self.assertEqual(self.mesh.get_decision(cid)["status"], "open")
+
+    def test_old_commits_pushed_after_refresh_are_matched_by_real_watch(self):
+        from watch_sources.github import GitHubSource
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        source = GitHubSource({"name": "gh", "repos": ["acme/widget"]}, {}, {})
+        source.clock = lambda: now.timestamp()
+        for minutes in (0, 70, 200):
+            with self.subTest(commit_minutes_before_push=minutes):
+                branch = "branch-%s" % minutes
+                ref = "acme/widget@" + branch
+                cid = self.open_call(refs=(ref,), question="Accept changes for " + branch + "?",
+                                     ttl="24h")
+                self.mesh.update_decision(cid, lambda row: row.update(
+                    at=_iso(now - datetime.timedelta(minutes=120)),
+                    refreshedAt=_iso(now - datetime.timedelta(minutes=60))))
+                committed = _iso(now - datetime.timedelta(minutes=minutes))
+                payload = {"ref": "refs/heads/" + branch, "before": "a" * 40, "after": "b" * 40,
+                           "repository": {"full_name": "acme/widget"}, "sender": {"login": "bob"},
+                           "head_commit": {"timestamp": committed, "message": "Update"},
+                           "commits": [{"message": "Update"}]}
+                event, = source.accept_webhook({"x-github-event": "push"}, json.dumps(payload).encode())
+                result = self.watch_run([dict(event.to_dict(), eid="command:oss:push-" + branch)])
+                self.assert_watch_refuses_pick(cid)
+                self.assertEqual(result["stale"], 1)
+                hit, = [hit for hit in _jsonl(self.p("watch", "stale.jsonl")) if hit["id"] == cid]
+                self.assertEqual(hit["eventAt"], _iso(now))
+                self.assertEqual(event.at, _iso(now))
+                self.assertEqual(event.fields.get("commitAt"), committed)
+
+    def test_untimed_changes_win_over_older_timed_changes_in_real_watch(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for i, missing in enumerate(("", "yesterday")):
+            with self.subTest(missing_time=missing):
+                ref = "acme/widget#%s" % (400 + i)
+                cid = self.open_call(refs=(ref,), question="Accept changes on " + ref + "?", ttl="24h")
+                self.mesh.update_decision(cid, lambda row: row.update(
+                    at=_iso(now - datetime.timedelta(minutes=120)),
+                    refreshedAt=_iso(now - datetime.timedelta(minutes=60))))
+                older = dict(self.event(ref, "pr.updated"), eid="command:oss:older-" + ref,
+                             at=_iso(now - datetime.timedelta(minutes=70)))
+                untimed = dict(self.event(ref, "pr.merged"), eid="command:oss:untimed-" + ref, at=missing)
+                result = self.watch_run([older, untimed] if i == 0 else [untimed, older])
+                self.assert_watch_refuses_pick(cid)
+                self.assertEqual(result["stale"], 1)
+                hit, = [hit for hit in _jsonl(self.p("watch", "stale.jsonl")) if hit["id"] == cid]
+                self.assertEqual(hit["eid"], untimed["eid"])
+                self.assertGreaterEqual(hit["eventAt"], _iso(now))
+
     def test_recheck_after_is_stored_as_iso_and_junk_refused(self):
         cid = self.open_call(recheckAfter="4h")
         row = self.mesh.get_decision(cid)

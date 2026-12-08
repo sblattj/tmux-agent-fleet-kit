@@ -407,10 +407,11 @@ class GitHubSource(Source):
             head = p.get("head") or p.get("after") or ""
             commits = p.get("commits") or []
             msg = (commits[-1].get("message") if commits else "") or ""
+            commit_at = (p.get("head_commit") or {}).get("timestamp")
             return self._event(repo, "%s@%s" % (repo, branch), at, "push", actor, head, "push:%s" % branch,
                                url="%s/commit/%s" % (html, head) if head else html, title=branch,
                                quote=msg or "pushed %s to %s" % (head[:12], branch),
-                               fields={"branch": branch, "head": head, "before": p.get("before")})
+                               fields={"branch": branch, "head": head, "before": p.get("before"), "commitAt": commit_at})
 
         if t in ("CreateEvent", "DeleteEvent"):
             rt, name = p.get("ref_type") or "", p.get("ref") or ""
@@ -467,10 +468,14 @@ class GitHubSource(Source):
             p = dict(p, head=p.get("after"))
         if t == "ReleaseEvent" and p.get("action") != "published":
             return []  # created/released/edited fire too; /events reports published only
-        o = (p.get("pull_request") or p.get("issue") or p.get("comment") or p.get("review") or p.get("release") or
-             p.get("head_commit") or {})
-        at = (o.get("submitted_at") or o.get("updated_at") or o.get("published_at") or o.get("timestamp") or
-              _iso(self.clock()))
+        if t == "PushEvent":
+            # Push hook commits have timestamps, but those date the commits, not the ref update.
+            at = _iso(self.clock())
+        else:
+            o = (p.get("pull_request") or p.get("issue") or p.get("comment") or p.get("review") or
+                 p.get("release") or {})
+            at = (o.get("submitted_at") or o.get("updated_at") or o.get("published_at") or
+                  o.get("timestamp") or _iso(self.clock()))
         ev = self.map_event({"type": t, "payload": p, "repo": {"name": repo},
                              "actor": {"login": (p.get("sender") or {}).get("login")}, "created_at": at})
         return [ev] if ev else []

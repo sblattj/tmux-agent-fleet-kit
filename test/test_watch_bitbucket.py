@@ -206,7 +206,7 @@ class ChangeMapping(unittest.TestCase):
         self.assertNotEqual(W.validate_event(bad), [])  # control: the validator does reject a bad row
 
     def test_fields_and_quotes(self):
-        _, _, events, _, _ = poll1()
+        src, _, events, _, _ = poll1()
         by = {(e.type, e.ref): e for e in events}
         merged = by[("pr.merged", "acme/widget#10")]
         self.assertEqual(merged.fields["mergeCommit"], "5a5a5a5a5a5a")
@@ -221,6 +221,8 @@ class ChangeMapping(unittest.TestCase):
         push = by[("branch.pushed", "acme/widget@main")]
         self.assertEqual(push.fields["to"], "1b1b1b1b1b1b")
         self.assertEqual(push.quote, "Merge PROJ-1 retry fix")
+        self.assertEqual(push.at, src.now())
+        self.assertEqual(push.fields["commitAt"], "2026-11-20T10:30:00Z")
         cr = by[("pr.changes_requested", "acme/widget#12")]
         self.assertEqual(cr.fields["branchOwner"], "Human_Example")
         # control: the deleted comment and the comment older than the cursor make no event

@@ -542,8 +542,7 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
     irreversible = mesh.decision_irreversible(proposition, verbatim, kind)
     mesh.check_answer_version(proposition, rev, mesh.decision_version(proposition) if version else None,
                               irreversible=irreversible)
-    mesh.check_send_answer(dict(proposition, question=pre["question"]), verbatim, kind,
-                           chosen=next((item["text"] for item in pre["options"] if item["letter"] == option), None))
+    mesh.check_send_answer(proposition)
     note = ""
     if kind != "refuse" and pre.get("factsChanged"):
         why = "%s has changed facts. Review the card and ask for a revision." % pre["id"]
@@ -696,7 +695,10 @@ def retry(cid):
         durable = retry_store_delivery(cid, retry_wakes=True)
         if durable is not None:
             return {"ok": True, "id": cid, "delivery": durable, "status": badge_of(durable)}
-        if row and row.get("laneCall") or not (ln and ln.get("delivery")):
+        current = row if row is not None else _goal_item(cid)
+        if (not current or current.get("laneCall") or current.get("status") != "answered"
+                or not (ln and ln.get("delivery") and ln.get("verbatim"))
+                or current.get("answer") != ln["verbatim"]):
             raise NotFound("no UI relay recorded for %s" % cid)
         delivery = dict(ln["delivery"])
         frm = sender()

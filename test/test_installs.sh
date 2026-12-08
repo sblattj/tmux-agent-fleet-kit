@@ -251,7 +251,7 @@ eq "codex: end marker once" "$(count 'fleet-rules:end' "$md")" 1
 check "codex: placeholder substituted" grep -q 'DESKX' "$md"
 check "codex: config points to the current fleet mesh server" grep -Fxq "args = [\"$ROOT/lib/fleet_mesh.py\", \"serve\"]" "$cfg"
 check "codex: config sets the default fleet state" grep -Fxq "FLEET_STATE = \"$h/.local/state/fleet\"" "$cfg"
-eq "codex: env_vars forwarded once" "$(count 'env_vars = ["FLEET_NAME"]' "$cfg")" 1
+eq "codex: env_vars forwarded once" "$(count 'env_vars = ["FLEET_NAME", "FLEET_ROLE"]' "$cfg")" 1
 check "codex: env_vars sits under [mcp_servers.fleet]" bash -c "awk '/^\\[/{s=(\$0==\"[mcp_servers.fleet]\")} s&&/env_vars/{f=1} END{exit !f}' \"\$1\"" _ "$cfg"
 eq "codex: trust header once" "$(count "[projects.\"$projreal\"]" "$cfg")" 1
 check "codex: trust_level trusted written" grep -q 'trust_level = "trusted"' "$cfg"
@@ -282,7 +282,7 @@ eq "codex.sh second run exits 0" "$rc" 0
 eq "codex: second run leaves config.toml byte-identical" "$(cksum < "$cfg")" "$before"
 eq "codex: markers once after second run" "$(count 'fleet-rules:begin' "$md")" 1
 eq "codex: CLI did not rewrite config across two installs" "$(count 'codex mcp add' "$STUB_LOG")" 0
-eq "codex: env_vars still once after second run" "$(count 'env_vars = ["FLEET_NAME"]' "$cfg")" 1
+eq "codex: env_vars still once after second run" "$(count 'env_vars = ["FLEET_NAME", "FLEET_ROLE"]' "$cfg")" 1
 eq "codex: trust header still once after second run" "$(count "[projects.\"$projreal\"]" "$cfg")" 1
 
 h=$(newhome codex-dry)
