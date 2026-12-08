@@ -660,7 +660,7 @@ def opencode_turn(key):
 
 def read_opencode_turns(r):
     """Every OpenCode lane's turn, four at a time: one read takes over a second, so one after another would slow each tick.
-    Not more: each read scans OpenCode's whole log, and 16 at once on a 114 MB log all timed out, which reads as working."""
+    Not more: each read scans OpenCode's whole log, and one that takes too long reads as working."""
     keys = list({(e["port"], e["session_id"]) for e in r.values()
                  if isinstance(e, dict) and e.get("cli") == "opencode" and e.get("port") and e.get("session_id")})
     if keys:

@@ -19,6 +19,7 @@ MAX_REPLY = 8 * 1024 * 1024  # bytes of one reply, headers included
 NO_ANSWER, UNEXPECTED = "the OpenCode server did not answer", "unexpected answer from the OpenCode server"
 NOT_OURS = "the OpenCode server does not show this desk's session"
 NO_LOG = "can't tell which directories the OpenCode server has loaded (its log is missing, incomplete or above level INFO)"
+BLOCK = MAX_LINE = 1024 * 1024  # bytes of the log read at once, and kept of a line that is not whole yet
 SETTLE = 1.2  # seconds; OpenCode writes its log in batches, one a second
 _SGR = re.compile("\x1b\\[([0-9;:]*)m|\x1b\\[[0-9;:?]*[A-Za-z]")
 
@@ -93,16 +94,27 @@ def _logs():
     return [os.path.join(h, "opencode", "log", "opencode.log") for h in dict.fromkeys(homes) if h]
 
 
-def _lines(path, start, end, must=False):
-    """The log's whole lines from byte start on. must: a log that can't be read, or not to its end, is unknown, not empty."""
+def _lines(path, start, end, text, must=False):
+    """The log's whole lines with text in them, from byte start on. It searches blocks, not lines, since the log has no size
+    limit and several checks can read it at once. Of a line longer than MAX_LINE only its start and its last block are kept.
+    must: a log that can't be read, or not to its end, is unknown, not empty."""
     try:
         with open(path, "rb") as fh:
             fh.seek(start)
-            for i, ln in enumerate(fh):
-                if i % 5000 == 0 and time.monotonic() > end:
+            rest = b""  # the last line so far, not whole yet
+            while True:
+                block = fh.read(BLOCK)
+                if not block:
+                    return
+                if time.monotonic() > end:
                     raise ServerError("the OpenCode server's log is too long to read in time")
-                if ln.endswith(b"\n"):
-                    yield ln
+                block = rest[:MAX_LINE] + block
+                whole = block.rfind(b"\n") + 1
+                rest, at = block[whole:], block.find(text, 0, whole)
+                while at >= 0:
+                    stop = block.index(b"\n", at) + 1
+                    yield block[block.rfind(b"\n", 0, at) + 1:stop]
+                    at = block.find(text, stop, whole)
     except OSError:
         if must:
             raise ServerError(NO_LOG) from None
@@ -133,7 +145,7 @@ def _loaded(port, end):
         raise ServerError(NO_LOG)
     sent, want, found = time.monotonic(), re.compile(rb"timestamp=\S+ level=\S+ run=(\w+) message=%s\s" % mark.encode()), None
     while not found:
-        found = next(((p, m.group(1)) for p, start in logs for m in map(want.match, _lines(p, start, end)) if m), None)
+        found = next(((p, m.group(1)) for p, start in logs for m in map(want.match, _lines(p, start, end, mark.encode())) if m), None)
         if not found:
             if time.monotonic() > end:
                 raise ServerError(NO_LOG)
@@ -141,7 +153,7 @@ def _loaded(port, end):
     time.sleep(max(0, sent + SETTLE - time.monotonic()))  # one process can have two log writers, each with its own batch
     load = re.compile(rb'timestamp=\S+ level=\S+ run=%s message="(?:creating|reloading) instance" directory=(.+)' % found[1])
     dirs = {}
-    for m in map(load.match, _lines(found[0], 0, end, must=True)):
+    for m in map(load.match, _lines(found[0], 0, end, b' instance" directory=', must=True)):
         if m:
             try:
                 d = m.group(1).decode("utf-8")  # a JSON string when it has a space, =, " or \\, else bare

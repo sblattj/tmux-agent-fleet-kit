@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 import urllib.parse
 import uuid
@@ -328,16 +329,56 @@ class ServerTest(unittest.TestCase):
                 self.at = at
                 self.fh.seek(at)
 
-            def __iter__(self):
-                for ln in self.fh:
-                    if self.at == 0 and ln.endswith(b"directory=/late\n"):
-                        raise OSError("read error")
-                    yield ln
+            def read(self, n):
+                data = self.fh.read(n)
+                if self.at == 0 and b"directory=/late\n" in data:
+                    self.at = None
+                    return data[:data.index(b"directory=/late\n")]
+                if self.at is None:
+                    raise OSError("read error")
+                return data
         os.remove(LOG)  # so that only this server's lines are in it
         with FakeServer(r, loaded=[OWN, "/late"]) as port:
             self.assertEqual(oc.running_sessions(port, SID), TURN)  # control
             with mock.patch.object(oc, "open", lambda *a: Breaks(real(*a)), create=True):
                 self.assertEqual(oc.server_reason(port, SID), oc.NO_LOG)
+
+    def test_the_log_is_searched_in_blocks_of_any_size(self):
+        others = ["/elsewhere", "/a dir&x=1"]
+        r = dict(routes(SCREENS["1.19.0"]["idle"], others), **{"/session/status /elsewhere": TURN})
+        for size in (1, 7, 64, 1000):
+            srv = FakeServer(r)
+            log(srv.run, 'x message="creating instance" directory=/quoted')
+            with self.subTest(block=size), mock.patch.object(oc, "BLOCK", size), srv as port:
+                self.assertEqual(oc.running_sessions(port, SID, timeout=20), TURN)
+                self.assertEqual({k.partition(" ")[2] for k in srv.asked if k.startswith("/session/status")}, {OWN} | set(others))
+
+    def test_a_huge_line_does_not_fill_the_memory(self):
+        self.addCleanup(lambda: open(LOG, "w").close())
+        open(LOG, "w").close()
+        r = dict(routes(SCREENS["1.19.0"]["idle"]), **{"/session/status /after": TURN})
+        srv = FakeServer(r, loaded=[OWN])
+        with open(LOG, "ab") as fh:
+            for _ in range(64):
+                fh.write(b"x" * 1024 * 1024)
+            fh.write(b"\n")
+        log(srv.run, "creating instance", "/after")
+        with srv as port:
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+            self.assertEqual(oc.running_sessions(port, SID, timeout=20), TURN)
+            self.assertLess(tracemalloc.get_traced_memory()[1], 16 * 1024 * 1024)
+
+    def test_the_log_read_keeps_the_deadline_and_skips_a_half_written_line(self):
+        at = os.path.join(DATA, "part.log")
+        with open(at, "wb") as fh:
+            fh.write(b"a text\nb\nc text\nd text")
+        self.assertEqual(list(oc._lines(at, 0, time.monotonic() + 20, b"text")), [b"a text\n", b"c text\n"])
+        self.assertEqual(list(oc._lines(at, 7, time.monotonic() + 20, b"text")), [b"c text\n"])
+        now = time.monotonic()
+        with mock.patch.object(oc, "BLOCK", 4), mock.patch.object(oc.time, "monotonic", side_effect=[now, now, now + 9]):
+            with self.assertRaisesRegex(oc.ServerError, "too long to read in time"):
+                list(oc._lines(at, 0, now + 5, b"nowhere"))
 
     def test_the_server_must_know_the_desks_session(self):
         idle = routes(SCREENS["1.19.0"]["idle"])
