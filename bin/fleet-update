@@ -60,18 +60,42 @@ update_main() {
 
 refuse() {
   if [ "${dry:-0}" = 1 ]; then
-    printf 'fleet update: preview unavailable: %s; nothing changed; the real update may still work\n' "$*" >&2
+    printf 'fleet update: real update would refuse: %s; nothing changed\n' "$*" >&2
   else
     printf 'fleet update: %s; nothing changed%s\n' "$*" "${fetch_note:-}" >&2
   fi
   exit 1
 }
+preview_unavailable() {
+  printf 'fleet update: preview unavailable: %s; migration was not previewed; the real update may still work\n' "$*" >&2
+}
+
+staging_error() {
+  if [ "${dry:-0}" = 1 ]; then
+    preview_unavailable "$@"
+    exit 2
+  fi
+  refuse "$@"
+}
+
 bounded() { perl -e 'alarm shift; exec @ARGV or exit 127' "$T" "$@"; }  # macOS has no timeout(1)
 
 # Enforce a deadline even if the hook ignores TERM or starts other processes.
 bounded_migration() {
-  perl -MPOSIX=setpgid -e '
+  perl -MPOSIX=setpgid,setsid -e '
     my $limit = shift;
+    # Keep the deadline owner alive if the updater process group is killed.
+    my $supervisor = fork();
+    defined $supervisor or die "cannot start migration supervisor: $!";
+    if ($supervisor) {
+      for my $sig (qw(HUP INT TERM)) {
+        $SIG{$sig} = sub { kill $sig, $supervisor };
+      }
+      while (waitpid($supervisor, 0) == -1 && $!{EINTR}) {}
+      my $result = $?;
+      exit(($result & 127) ? 128 + ($result & 127) : $result >> 8);
+    }
+    setsid() != -1 or die "cannot isolate migration supervisor: $!";
     my $pid = fork();
     defined $pid or die "cannot start migration: $!";
     if (!$pid) {
@@ -176,10 +200,11 @@ run_migration() {
   [ -f "$hook" ] || return 0
   case ${1:-} in
     --check|--dry-run)
-      bounded_migration python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" "$@" </dev/null || status=$?
-      [ "$status" = 0 ] && return 0
       local operation=check
       [ "$1" = --check ] || operation=preview
+      command -v python3 >/dev/null || refuse "migration $operation failed ($from -> $to): python3 is required"
+      bounded_migration python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" "$@" </dev/null || status=$?
+      [ "$status" = 0 ] && return 0
       [ "$status" != 124 ] || refuse "migration $operation timed out after $T seconds ($from -> $to)"
       refuse "migration $operation failed ($from -> $to, exit $status)"
       ;;
@@ -235,7 +260,7 @@ update_offline() {
   [ -f "$ROOT/lib/fleet_update_migration.py" ] || refuse "$error"
   if [ "$check" = 1 ] || [ "$dry" = 1 ]; then
     if [ "$dry" = 1 ]; then
-      printf 'fleet update: preview unavailable: %s; nothing changed; the real update may still work\n' "$error" >&2
+      printf 'fleet update: %s; nothing changed\n' "$error" >&2
     else
       printf 'fleet update: %s\n' "$error" >&2
     fi
@@ -249,14 +274,16 @@ update_offline() {
 }
 
 new_stage() {
-  STAGE=$(mktemp -d "$1/.fleet-update.XXXXXX") || refuse "can't create staging directory in $1"
+  STAGE=$(mktemp -d "$1/.fleet-update.XXXXXX") || staging_error "can't create staging directory in $1"
   trap 'rm -rf "${STAGE:?}"' EXIT
 }
 
 check_tag() {
-  local repo=$1 tag=$2 expected=$3
+  local tag=$1 expected=$2
+  shift 2
   local actual
-  actual=$(git -C "$repo" rev-parse --verify "refs/tags/$tag" 2>/dev/null) || refuse "can't resolve fetched tag $tag"
+  actual=$(git "$@" rev-parse --verify "refs/tags/$tag" 2>&1) \
+    || staging_error "can't resolve fetched tag $tag: ${actual:-Git did not report a reason}"
   [ "$actual" = "$expected" ] || refuse "tag $tag moved during the update; rerun fleet update"
 }
 
@@ -277,15 +304,15 @@ with_scratch_git_env() (
 # Stream values from Git's own config resolver into the scratch fetch's
 # environment. Settings such as http.extraHeader must never be written to disk.
 preview_fetch() {
-  local tag=$1
+  local tag=$1 scratch=$2 modern=0
   if [ "$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 \
-    GIT_CONFIG_KEY_0=fleet-update.scratch GIT_CONFIG_VALUE_0=yes with_scratch_git_env git config --get fleet-update.scratch 2>/dev/null)" != yes ]; then
-    printf 'scratch fetch needs Git with environment-based configuration (Git 2.32 or newer)\n' >&2
-    return 1
+    GIT_CONFIG_KEY_0=fleet-update.scratch GIT_CONFIG_VALUE_0=yes with_scratch_git_env git config --get fleet-update.scratch 2>/dev/null)" = yes ]; then
+    modern=1
   fi
   # A config error must stop the fetch before the scratch process uses the stream.
   (unset GIT_CONFIG; git -C "$ROOT" config --null --includes --list && printf '\0') | with_scratch_git_env perl -0 -e '
-    my $count = 0;
+    my $modern = shift;
+    my @settings;
     my $complete;
     delete @ENV{qw(GIT_CONFIG GIT_CONFIG_PARAMETERS)};
     while (<STDIN>) {
@@ -293,43 +320,95 @@ preview_fetch() {
       if ($_ eq "") { $complete = 1; last }
       my ($key, $value) = split /\n/, $_, 2;
       next if $key =~ /^(?:include(?:if)?\.|extensions\.|core\.(?:bare|worktree|hookspath|repositoryformatversion|logallrefupdates)$)/;
-      $ENV{"GIT_CONFIG_KEY_$count"} = $key;
-      $ENV{"GIT_CONFIG_VALUE_$count"} = $value // "true";
-      ++$count;
+      push @settings, [$key, $value // "true"];
     }
     die "cannot read checkout Git configuration\n" unless $complete;
-    $ENV{GIT_CONFIG_COUNT} = $count;
+    push @settings, ["core.hooksPath", "/dev/null"];
+    if ($modern) {
+      my $count = 0;
+      for my $setting (@settings) {
+        ($ENV{"GIT_CONFIG_KEY_$count"}, $ENV{"GIT_CONFIG_VALUE_$count"}) = @$setting;
+        ++$count;
+      }
+      $ENV{GIT_CONFIG_COUNT} = $count;
+    } else {
+      # Git before 2.32 accepts the same settings via its shell-quoted
+      # parameter environment. Keep values out of argv and scratch files.
+      delete $ENV{GIT_CONFIG_COUNT};
+      my $quote = chr(39);
+      $ENV{GIT_CONFIG_PARAMETERS} = join " ", map {
+        my $setting = join "=", @$_;
+        $setting =~ s/$quote/$quote.chr(92).$quote.$quote/ge;
+        $quote.$setting.$quote;
+      } @settings;
+    }
     $ENV{GIT_CONFIG_GLOBAL} = "/dev/null";
     $ENV{GIT_CONFIG_NOSYSTEM} = 1;
     alarm shift;
     exec @ARGV or die "cannot start scratch fetch: $!";
-  ' "$T" git -C "$ROOT" --git-dir="$STAGE/repo" -c core.hooksPath=/dev/null \
+  ' "$modern" "$T" git -C "$ROOT" --git-dir="$scratch" \
     fetch --no-tags --no-auto-gc origin "refs/tags/$tag:refs/tags/$tag"
 }
 
 stage_git_preview() {
-  local tag=$1 out
+  local tag=$1 clone_error out
+  SCRATCH=$STAGE/repo
   # Fetch can refresh an existing object. Borrow neither hardlinks nor alternates.
-  if ! out=$(GIT_NO_LAZY_FETCH=1 with_scratch_git_env bounded git clone -q --bare --no-hardlinks --dissociate -- "$ROOT" "$STAGE/repo" 2>&1); then
-    refuse "can't prepare a scratch checkout for $tag: ${out:-Git did not report a reason}"
+  if ! clone_error=$(GIT_NO_LAZY_FETCH=1 with_scratch_git_env bounded git -c core.hooksPath=/dev/null clone -q --bare --no-hardlinks --dissociate -- "$ROOT" "$SCRATCH" 2>&1); then
+    # Local clone restrictions do not necessarily apply to a fetch from origin.
+    # A separate empty repo can still inspect the exact advertised release.
+    SCRATCH=$STAGE/fetch
+    if ! out=$(with_scratch_git_env git init -q --bare "$SCRATCH" 2>&1); then
+      staging_error "can't prepare a scratch checkout for $tag: ${clone_error:-Git clone failed}; ${out:-Git init failed}"
+    fi
   fi
-  with_scratch_git_env git config --file "$STAGE/repo/config" --remove-section remote.origin 2>/dev/null || true
-  if ! out=$(preview_fetch "$tag" 2>&1); then
-    refuse "scratch fetch of $tag from origin failed: ${out:-Git did not report a reason}"
+  with_scratch_git_env git config --file "$SCRATCH/config" --remove-section remote.origin 2>/dev/null || true
+  if ! out=$(preview_fetch "$tag" "$SCRATCH" 2>&1); then
+    staging_error "scratch fetch of $tag from origin failed: ${out:-Git did not report a reason}"
   fi
 }
 
+check_preview_ancestor() {
+  local repo=$1 head=$2 sha=$3 tag=$4 label=$5 out commits status=0
+  out=$(git --git-dir="$repo" merge-base --is-ancestor "$head" "$sha^{commit}" 2>&1) || status=$?
+  [ "$status" = 0 ] && return 0
+  if [ "$status" = 1 ] && [ "$(git --git-dir="$repo" rev-parse --is-shallow-repository)" = false ]; then
+    refuse "$label has diverged from $tag (HEAD is not an ancestor of the tag); fast-forward only, so rebase or reset it yourself"
+  fi
+  if [ "$(git --git-dir="$repo" rev-parse --is-shallow-repository)" = false ]; then
+    commits=$(git --git-dir="$repo" rev-list "$sha^{commit}" 2>&1) || staging_error "can't read release ancestry: $commits"
+    if ! grep -Fxq "$head" <<< "$commits"; then
+      refuse "$label has diverged from $tag (HEAD is not an ancestor of the tag); fast-forward only, so rebase or reset it yourself"
+    fi
+    return 0
+  fi
+  if [ "${6:-}" = ordinary ]; then
+    printf 'fleet update: fast-forward not verified: %s\n' "${out:-the scratch checkout has shallow history}" >&2
+    return 0
+  fi
+  staging_error "can't verify fast-forward ancestry for $tag: ${out:-the scratch checkout has shallow history}"
+}
+
 preview_git_migration() {
-  local repo=$1 cur=$2 latest=$3 sha=$4 hook_entry
+  local cur=$1 latest=$2 sha=$3 hook_entry out
   local hook=lib/fleet_update_migration.py
-  hook_entry=$(git -C "$repo" ls-tree "$sha^{commit}" -- "$hook") \
-    || refuse "can't inspect $latest for a migration hook"
+  shift 3
+  hook_entry=$(git "$@" ls-tree "$sha^{commit}" -- "$hook" 2>&1) \
+    || staging_error "can't inspect $latest for a migration hook: $hook_entry"
   [ -n "$hook_entry" ] || return 0
   [ -n "${STAGE:-}" ] || new_stage "${TMPDIR:-/tmp}"
-  mkdir "$STAGE/tree" || refuse "can't prepare a migration staging directory for $latest"
-  git -C "$repo" archive "$sha^{commit}" | tar -xf - -C "$STAGE/tree" \
-    || refuse "can't extract $latest for the migration preview"
-  [ -f "$STAGE/tree/$hook" ] || refuse "can't find the migration module in the staged $latest tree"
+  mkdir "$STAGE/tree" || staging_error "can't prepare a migration staging directory for $latest"
+  # Some tar readers stop at the end marker before Git writes all its padding.
+  if ! out=$(
+    {
+      git "$@" archive "$sha^{commit}" 2>&3 | {
+        tar -xf - -C "$STAGE/tree" 2>&3 && cat >/dev/null
+      }
+    } 3>&1
+  ); then
+    staging_error "can't extract $latest for the migration preview: ${out:-Git and tar did not report a reason}"
+  fi
+  [ -f "$STAGE/tree/$hook" ] || staging_error "can't find the migration module in the staged $latest tree"
   run_migration "$STAGE/tree" "$cur" "$latest" --dry-run
 }
 
@@ -372,26 +451,42 @@ update_git() {
     refuse "local tag $latest differs from origin (would clobber existing tag)"
   fi
   if [ "$dry" = 1 ]; then
-    new_stage "${TMPDIR:-/tmp}"
-    stage_git_preview "$latest"
-    with_scratch_git_env check_tag "$STAGE/repo" "$latest" "$sha"
-    with_scratch_git_env check_ancestor "$STAGE/repo" "$head" "$sha" "$latest" "${branch:-HEAD}"
-    with_scratch_git_env preview_git_migration "$STAGE/repo" "$cur" "$latest" "$sha"
+    local preview_status=0
+    (
+      new_stage "${TMPDIR:-/tmp}"
+      stage_git_preview "$latest"
+      with_scratch_git_env check_tag "$latest" "$sha" --git-dir="$SCRATCH" || exit $?
+      # Inspect the release tree before the ancestry check so an ordinary
+      # release can still show its base plan when scratch history is shallow.
+      local hook_entry
+      hook_entry=$(with_scratch_git_env git --git-dir="$SCRATCH" ls-tree "$sha^{commit}" -- lib/fleet_update_migration.py 2>&1) \
+        || staging_error "can't inspect $latest for a migration hook: $hook_entry"
+      if [ -z "$hook_entry" ]; then
+        with_scratch_git_env check_preview_ancestor "$SCRATCH" "$head" "$sha" "$latest" "${branch:-HEAD}" ordinary || exit $?
+      else
+        with_scratch_git_env check_preview_ancestor "$SCRATCH" "$head" "$sha" "$latest" "${branch:-HEAD}" || exit $?
+        with_scratch_git_env preview_git_migration "$cur" "$latest" "$sha" --git-dir="$SCRATCH"
+      fi
+    ) || preview_status=$?
+    [ "$preview_status" != 1 ] || return 1
+    if [ "$preview_status" != 0 ]; then
+      echo "update plan (if real preflight succeeds):"
+    fi
     echo "would fetch: tag $latest from origin ($sha)"
     echo "would fast-forward: ${branch:-detached HEAD} $(git -C "$ROOT" rev-parse --short "$head") -> $latest"
     relink 1
     refresh_rules 1
     refresh_plugin 1
     echo "dry run: $cur -> $latest, nothing changed"
-    return 0
+    return "$preview_status"
   fi
   if ! out=$(bounded git -C "$ROOT" fetch -q --no-tags origin "refs/tags/$latest:refs/tags/$latest" 2>&1); then
     refuse "fetch of $latest from origin failed: ${out:-Git did not report a reason}"
   fi
   fetch_note=' to the installed kit or fleet state (Git keeps fetched objects, the tag and FETCH_HEAD)'
-  check_tag "$ROOT" "$latest" "$sha"
+  check_tag "$latest" "$sha" -C "$ROOT"
   check_ancestor "$ROOT" "$head" "$sha" "$latest" "${branch:-HEAD}"
-  preview_git_migration "$ROOT" "$cur" "$latest" "$sha"
+  preview_git_migration "$cur" "$latest" "$sha" -C "$ROOT"
   if [ -n "$branch" ]; then
     git -C "$ROOT" merge -q --ff-only "$sha^{commit}" || refuse "git merge --ff-only $latest failed"
   else

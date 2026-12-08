@@ -84,6 +84,8 @@ if args.dry_run and (settings / "delay-preview").exists():
 if args.dry_run and (settings / "ignore-timeout").exists():
     signal.signal(signal.SIGALRM, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if (settings / "record-preview-pid").exists():
+        (state / "preview-pid").write_text(f"{os.getpid()}\n")
     time.sleep(10)
 if not args.dry_run:
     if (settings / "pause").exists():
@@ -140,7 +142,7 @@ setup_case() {
     isolated git -C "$kit" checkout -q --detach "refs/tags/$tag^{commit}"
     isolated git -C "$kit" remote set-url origin ../../origin.git
   else
-    git -C "$ROOT" archive --prefix="${kit##*/}/" "$tag" | tar -xf - -C "$case_dir"
+    git -C "$ROOT" archive --prefix="${kit##*/}/" "$tag" | { tar -xf - -C "$case_dir" && cat >/dev/null; }
   fi
   ln -s "$kit/bin/fleet" "$case_dir/prefix/bin/fleet"
   printf 'STALE\n' > "$case_dir/config/AGENTS.fleet.md"
@@ -443,7 +445,7 @@ missing_python() {
   bridge_case git missing-python
   mkdir "$case_dir/path"
   local program
-  for program in bash perl git dirname readlink awk grep sort tail head tr mktemp mkdir rm tar; do
+  for program in bash perl git dirname readlink awk grep sort tail head tr mktemp mkdir rm tar cat; do
     ln -s "$(command -v "$program")" "$case_dir/path/$program"
   done
   case_path="$case_dir/path"
@@ -735,7 +737,7 @@ SSH
 if [ -e "$FLEET_CONFIG_DIR/old-git" ]; then
   unset GIT_CONFIG_GLOBAL GIT_CONFIG_COUNT
 fi
-if [ "${1:-}" = clone ]; then
+if [ "${1:-}" = clone ] || { [ "${1:-}" = -c ] && [ "${3:-}" = clone ]; }; then
   printf 'clone\n' >> "$FLEET_STATE/git-operations"
 elif [ "${3:-}" = fetch ] && [ "${6:-}" = origin ]; then
   printf 'fetch origin\n' >> "$FLEET_STATE/git-operations"
@@ -745,13 +747,15 @@ GIT
     chmod +x "$case_dir/path/git"
     case_path="$case_dir/path:$PATH"
     g push -q "$tmp/origin.git" "$latest"
-    if [ "$release" = migration ]; then
-      before=$(snapshot)
-      update --dry-run
-      assert "$setting preview leaves kit, refs, FETCH_HEAD and state unchanged" test "$(snapshot)" = "$before"
-      preview_rc=$rc
-      preview_out=$out
+    before=$(snapshot)
+    update --dry-run
+    assert "$setting $release preview leaves kit, refs, FETCH_HEAD and state unchanged" test "$(snapshot)" = "$before"
+    if [ "$release" = ordinary ]; then
+      assert "$setting ordinary preview gives the base plan" test "$rc" = 0
+      assert "$setting ordinary preview shows the proposed move" has "$out" 'would fast-forward'
     fi
+    preview_rc=$rc
+    preview_out=$out
     : > "$case_dir/state/git-operations"
     update
     assert "$setting $release release updates with the checkout's Git" has "$out" "updated: v0.99.0 -> $latest"
@@ -834,12 +838,203 @@ PY_KILL
   assert 'killed preview leaves no resolved credential in scratch files' test "$rc" = 0
 }
 
+preview_refusal_messages() {
+  local failure reason
+  for failure in dirty diverged clash no-origin hook; do
+    bridge_case git "refusal-preview-$failure"
+    case $failure in
+      dirty) touch "$kit/dirty"; reason='uncommitted or untracked changes' ;;
+      diverged)
+        isolated git -C "$kit" commit -q --allow-empty -m 'local work'
+        reason='HEAD is not an ancestor of the tag' ;;
+      clash) git -C "$kit" tag v1.0.0 HEAD; reason='differs from origin' ;;
+      no-origin) git -C "$kit" remote remove origin; reason='has no origin remote' ;;
+      hook) touch "$case_dir/config/reject-preview"; reason='migration preview failed' ;;
+    esac
+    before=$(snapshot)
+    update --dry-run
+    assert "$failure preview refuses" test "$rc" = 1
+    assert "$failure preview explains the refusal" has "$out" 'real update would refuse:'
+    assert "$failure preview reports the reason" has "$out" "$reason"
+    assert "$failure preview omits the tentative plan" lacks "$out" 'would fast-forward'
+    assert "$failure preview preserves the checkout" test "$(snapshot)" = "$before"
+  done
+}
+
+scratch_failure_plan() {
+  local mode
+  for mode in rev-parse archive; do
+    bridge_case git "scratch-$mode-failure"
+    mkdir "$case_dir/path"
+    touch "$case_dir/config/$mode"
+    cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+case "${1:-}:${2:-}" in
+  --git-dir=*/repo:rev-parse)
+    if [ "${3:-}" = --verify ] && [ -e "$FLEET_CONFIG_DIR/rev-parse" ]; then
+      echo 'fatal: fixture exact tag could not be resolved' >&2
+      exit 128
+    fi ;;
+  --git-dir=*/repo:archive)
+    if [ -e "$FLEET_CONFIG_DIR/archive" ]; then
+      echo 'fatal: fixture blob is unavailable' >&2
+      exit 128
+    fi ;;
+esac
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+    chmod +x "$case_dir/path/git"
+    case_path="$case_dir/path:$PATH"
+    before=$(snapshot)
+    update --dry-run
+    assert "$mode scratch failure has its own status" test "$rc" = 2
+    assert "$mode scratch failure shows Git's reason" has "$out" 'fatal: fixture'
+    assert "$mode scratch failure still prints the plan" has "$out" 'would fast-forward'
+    assert "$mode scratch failure explains what was unverified" has "$out" 'migration was not previewed; the real update may still work'
+    assert "$mode scratch failure preserves the checkout" test "$(snapshot)" = "$before"
+  done
+}
+
+archive_padding() {
+  bridge_case git archive-padding
+  mkdir "$case_dir/path"
+  cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+if [ "${2:-}" = archive ] || [ "${3:-}" = archive ]; then
+  "$FLEET_TEST_REAL_GIT" "$@" || exit $?
+  # Tar can stop at the archive end before Git finishes writing record padding.
+  exec dd if=/dev/zero bs=65536 count=16 2>/dev/null
+fi
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+  chmod +x "$case_dir/path/git"
+  case_path="$case_dir/path:$PATH"
+  update --dry-run
+  assert 'scratch preview accepts a complete archive with trailing padding' test "$rc" = 0
+  assert 'scratch preview still runs the migration module' has "$out" '(staged)'
+  update
+  assert 'real preflight accepts a complete archive with trailing padding' test "$rc" = 0
+  assert 'real preflight still applies the migration module' has "$out" '(installed)'
+}
+
+empty_config_values() {
+  local kind
+  for kind in modern legacy; do
+    bridge_case git "empty-config-$kind"
+    printf "[http]\n\textraHeader = global\n" > "$case_dir/home/.gitconfig"
+    isolated git -C "$kit" config --add http.extraHeader ''
+    isolated git -C "$kit" config --add http.extraHeader "local's header"
+    mkdir "$case_dir/path"
+    [ "$kind" != legacy ] || touch "$case_dir/config/old-git"
+    cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+if [ -f "$FLEET_CONFIG_DIR/old-git" ]; then unset GIT_CONFIG_COUNT; fi
+case "${3:-}:${4:-}" in
+  --git-dir=*/repo:fetch)
+    actual=$("$FLEET_TEST_REAL_GIT" "${3}" config --get-all http.extraHeader) || exit 97
+    expected=$(printf "%s\n\n%s" global "local's header")
+    if [ "$actual" != "$expected" ]; then
+      echo 'empty or quoted config value was lost' >&2
+      exit 98
+    fi ;;
+esac
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+    chmod +x "$case_dir/path/git"
+    case_path="$case_dir/path:$PATH"
+    update --dry-run
+    assert "$kind replay preserves empty, quoted and repeated config values" test "$rc" = 0
+    assert "$kind replay actually previews migration" has "$out" '(staged)'
+  done
+}
+
+preview_disables_lazy_fetch() {
+  bridge_case git preview-disables-lazy-fetch
+  mkdir "$case_dir/path"
+  cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+if [ "${1:-}" = clone ] || { [ "${1:-}" = -c ] && [ "${3:-}" = clone ]; }; then
+  printf '%s\n' "${GIT_NO_LAZY_FETCH:-missing}" > "${FLEET_STATE%/state}/lazy-fetch-observed"
+fi
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+  chmod +x "$case_dir/path/git"
+  case_path="$case_dir/path:$PATH"
+  update --dry-run
+  assert 'scratch clone runs with lazy fetching disabled in the source' test "$(cat "$case_dir/lazy-fetch-observed")" = 1
+  assert 'scratch clone succeeds without a source lazy fetch' test "$rc" = 0
+}
+
+preview_skips_global_hooks() {
+  bridge_case git preview-skips-global-hooks
+  mkdir "$case_dir/home/hooks"
+  printf '[core]\n\thooksPath = %s\n' "$case_dir/home/hooks" > "$case_dir/home/.gitconfig"
+  cat > "$case_dir/home/hooks/reference-transaction" <<'HOOK'
+#!/bin/sh
+printf '%s\n' "$1" >> "$HOME/hook-ran"
+HOOK
+  chmod +x "$case_dir/home/hooks/reference-transaction"
+  before=$(snapshot)
+  update --dry-run
+  assert 'preview actually runs the staged migration with global hooks configured' has "$out" '(staged)'
+  assert 'preview clone and fetch skip global transaction hooks' test ! -e "$case_dir/home/hook-ran"
+  assert 'preview with global hooks preserves the checkout' test "$(snapshot)" = "$before"
+  update
+  assert 'real update still triggers the global hook' grep -q '^committed$' "$case_dir/home/hook-ran"
+}
+
+preview_deadline_after_group_kill() {
+  bridge_case tree group-kill
+  touch "$case_dir/config/record-preview-pid" "$case_dir/config/ignore-timeout"
+  case_timeout=2
+  rc=0
+  out=$(case_env python3 - "$kit" "$case_dir/state/preview-pid" 2>&1 <<'PY_GROUP'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+kit, ready = map(Path, sys.argv[1:])
+with subprocess.Popen(["bash", kit / "bin/fleet-update", "--dry-run"],
+                      start_new_session=True, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL) as updater:
+    deadline = time.monotonic() + 8
+    while not ready.exists() or not ready.stat().st_size:
+        if updater.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("preview did not start")
+        time.sleep(0.02)
+    pid = int(ready.read_text())
+    try:
+        os.killpg(updater.pid, signal.SIGKILL)
+        assert updater.wait(timeout=3) == -signal.SIGKILL
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                                  capture_output=True, text=True).stdout.strip()
+            if not stat or stat.startswith("Z"):
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("preview survived its configured deadline")
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+PY_GROUP
+  ) || rc=$?
+  assert 'preview deadline still kills the hook after updater group KILL' test "$rc" = 0
+}
+
 if [ "$#" = 0 ]; then
   set -- matrix git_settings global_gitdir global_onbranch older_git_no_hook tag_clash tag_movement shared_store \
     legacy_parent missing_ps missing_python preview_timeout timeout_ignores_signals migration_stdin \
     retry_housekeeping offline_retry check_release signal_retry no_origin preview_config_after_kill preview_git_paths \
     real_partial_clone real_shallow_clone real_safe_bare real_file_never real_ssh_only real_env_protocol \
-    real_include_gitdir real_filemode_false real_unusual_order
+    real_include_gitdir real_filemode_false real_unusual_order preview_refusal_messages scratch_failure_plan archive_padding \
+    empty_config_values preview_disables_lazy_fetch preview_skips_global_hooks preview_deadline_after_group_kill
 fi
 for scenario in "$@"; do
   case $scenario in
