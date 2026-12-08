@@ -5,6 +5,7 @@
 #   fleet desks up [--cli C] [--model M] [--effort E] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
 #   fleet desks layout show|hide AUTH|INBOX|OUTBOX   request or hide an optional desk pane
 #   fleet desks layout refresh   reconcile the opt-in layout (FLEET_DESK_LAYOUT=1 fleet desks up)
+#   fleet desks layout disable   restore the previous desk layout (also FLEET_DESK_LAYOUT=0 fleet desks up)
 #   fleet desks status   one line per desk: live or down (its roster pane; parked when it was idle-parked: `parked
 #                        (roles.toml idle_park|cost mode idle_park|idle-parked): a message reopens it`),
 #                        and WATCH/LEARN/LISTEN `auto: on|off (...)`
@@ -158,7 +159,28 @@ parked_by_design() { # desk idle_park-value -> 0 when the desk is parked on purp
 }
 
 if [ "${1:-}" = layout ]; then
-  case ${2:-} in show|hide|refresh) shift; desk_layout "$@"; exit ;; *) usage ;; esac
+  verb=${2:-}
+  role=${FLEET_ROLE:-}
+  if [ -z "$role" ] && [ -n "${FLEET_NAME:-}" ]; then role=worker; fi
+  case $verb:$role:${3:-} in
+    show::|hide::) usage ;;
+    show::*|hide::*|show:route:*|hide:route:*|show:decide:*|hide:decide:*|    show:auth:AUTH|hide:auth:AUTH|show:inbox:INBOX|hide:inbox:INBOX|show:outbox:OUTBOX|hide:outbox:OUTBOX|    refresh::*|refresh:route:*|disable::*|disable:route:*)
+      shift
+      if [ "$verb" = disable ]; then
+        [ "$#" -eq 1 ] || usage
+        active_desks=
+        for desk in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
+          if live "$desk"; then active_desks="${active_desks:+$active_desks,}$desk"; fi
+        done
+        if [ -n "$active_desks" ]; then
+          exec env FLEET_DESK_LAYOUT=0 bash "$0" up --only "$active_desks"
+        fi
+      fi
+      desk_layout "$@"
+      exit ;;
+    show:*|hide:*|refresh:*|disable:*) die "role $role can't desks layout $verb ${3:-}" ;;
+    *) usage ;;
+  esac
 fi
 case ${1:-} in off|on|off-list) exec env FLEET_STATE="$STATE" python3 "$DESKS_OFF_PY" "$@" ;; esac  # issue #268
 if [ "${1:-}" = restart ]; then  # issue #161; an off desk (#268) comes back only with fleet desks on
@@ -425,9 +447,19 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   elif [ -n "${4:-}" ] && live "$4"; then  # the above-left desk is live: keep the column, open under it
     launch_desk "$l" --split below --of "$4"; changed=1 lup=1
   elif live "$r"; then  # half-dead pair: open the left desk beside the live right one, then swap it to the left
-    launch_desk "$l" --split-right-of "$r"
+    if [ "${adaptive:-0}" = 1 ] && [ "$w" = deskA ]; then
+      if [ "$dry" = 1 ] || [ "$(tm display-message -p -t "$(roster_get "$r" pane)" '#{pane_height}')" -ge 3 ]; then
+        launch_desk "$l" --split above --of "$r" --size 1
+      else
+        launch_desk "$l"
+      fi
+    else
+      launch_desk "$l" --split-right-of "$r"
+    fi
     # issue #228: $r may be restarting right now (its pane just stopped); the tidy step puts the panes in order later
-    [ "$dry" = 1 ] || tsoft "window $w: $l to the left of $r" swap-pane -d -s "$(roster_get "$l" pane)" -t "$(roster_get "$r" pane)" || true
+    if [ "${adaptive:-0}:$w" != 1:deskA ]; then
+      [ "$dry" = 1 ] || tsoft "window $w: $l to the left of $r" swap-pane -d -s "$(roster_get "$l" pane)" -t "$(roster_get "$r" pane)" || true
+    fi
     [ "$l" != WATCH ] || watch_column
     changed=1 lup=1
   else launch_desk "$l"; changed=1 lup=1
@@ -436,6 +468,13 @@ pair() { # window left right [above-left]: one split window, left desk | right d
   elif idle_parked "$r"; then parked_msg "$r"
   elif ! wanted "$r"; then left_down "$r"
   elif [ "$lup" = 0 ]; then launch_desk "$r"; changed=1  # its left partner stays down (--only): its own window
+  elif [ "${adaptive:-0}" = 1 ] && [ "$w" = deskA ]; then
+    if [ "$dry" = 1 ] || [ "$(tm display-message -p -t "$(roster_get "$l" pane)" '#{pane_height}')" -ge 3 ]; then
+      launch_desk "$r" --split below --of "$l"
+    else
+      launch_desk "$r"
+    fi
+    changed=1
   else launch_desk "$r" --split-right-of "$l"; changed=1
   fi
   [ "$dry" = 0 ] && [ "$changed" = 1 ] || return 0
@@ -705,7 +744,7 @@ live_nudge() { # issue #134: the non-LLM watcher that sends LISTEN (#208; WATCH 
 
 slot() { # window index desk...: move the window of the first live desk named to that tmux window index (a window
   # whose left desk is down, --only, is found by its other desks); pane and window ids never change
-  local w=$1 idx=$2 d= x wid cur occ; shift 2
+  local w=$1 idx=$2 d= x wid cur occ src dst; shift 2
   if [ "$dry" = 1 ]; then echo "window $w: placed at index $idx"; return 0; fi
   for x in "$@"; do if live "$x"; then d=$x; break; fi; done
   [ -n "$d" ] || { echo "no live $*: window $w not placed"; return 0; }
@@ -714,8 +753,13 @@ slot() { # window index desk...: move the window of the first live desk named to
     || { echo "WARN window $w: $d's pane changed under this run; not placed"; return 0; }
   [ "$cur" != "$idx" ] || { echo "window $w already at index $idx"; return 0; }
   occ=$(tm list-windows -t "=$SESSION" -F '#{window_index} #{window_id}' 2>/dev/null | awk -v i="$idx" '$1==i {print $2; exit}' || true)
-  if [ -n "$occ" ]; then tsoft "window $w" swap-window -d -s "$wid" -t "$occ" || return 0  # the window that sat there takes the desk's old index
-  else tsoft "window $w" move-window -d -s "$wid" -t "=$SESSION:$idx" || return 0
+  src=$wid; dst=$occ
+  if [ "${adaptive:-0}" = 1 ] || [ "${layout_active:-0}" = 1 ]; then
+    # A window id may resolve through a mirror, which makes tmux refuse a cross-session move.
+    src="=$SESSION:$cur"; dst="=$SESSION:$idx"
+  fi
+  if [ -n "$occ" ]; then tsoft "window $w" swap-window -d -s "$src" -t "$dst" || return 0  # the window that sat there takes the desk's old index
+  else tsoft "window $w" move-window -d -s "$src" -t "=$SESSION:$idx" || return 0
   fi
   echo "OK window $w moved to index $idx"
 }
@@ -750,9 +794,15 @@ for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
 done
 
 adaptive=0
-if [ "${FLEET_DESK_LAYOUT:-0}" = 1 ] ||
-   { [ "$dry" = 0 ] && [ "$(tm show-options -qv -t "$SESSION" @fleet-desk-layout 2>/dev/null)" = 1 ]; }; then
+layout_active=
+[ "$dry" = 1 ] || layout_active=$(tm show-options -qv -t "$SESSION" @fleet-desk-layout 2>/dev/null || true)
+if [ "${FLEET_DESK_LAYOUT:-$layout_active}" = 1 ]; then
   adaptive=1
+elif [ "$layout_active" = 1 ]; then
+  desk_layout disable
+  deska_moved=1
+  deskb_moved=1
+  deskc_moved=1
 fi
 
 optional_desk() {
