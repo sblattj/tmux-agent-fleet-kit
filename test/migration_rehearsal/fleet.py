@@ -132,9 +132,14 @@ class Fleet:
     def start(self, *args):
         """A fleet command in its own session, for a test that kills it."""
         self.inside()
-        out = open(self.log / "started.txt", "a")
-        return subprocess.Popen([str(self.kit / "bin/fleet"), *args], env=self.env, cwd=self.work, text=True,
-                                stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        with open(self.log / "started.txt", "a") as out:
+            return subprocess.Popen([str(self.kit / "bin/fleet"), *args], env=self.env, cwd=self.work, text=True,
+                                    stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+
+    def updating(self):
+        """Command lines of this fleet's running updates and migration workers."""
+        ps = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True).stdout
+        return [c for c in ps.splitlines() if str(self.tmp) in c and ("fleet-update" in c or "fleet_update_migration" in c)]
 
     def kill_updates(self, p):
         """kill -9 the update and the migration worker it detached, nothing else of the fleet."""
@@ -221,7 +226,8 @@ class Fleet:
 
     def panes(self):
         """pane id -> (pid, dead, window name) of the scratch server; empty when it isn't running."""
-        r = self.tmux("list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{window_name}", code=None)
+        r = self.tmux("list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{window_name}", code=None,
+                      env={"LC_ALL": "en_US.UTF-8"})  # in the C locale tmux prints a tab as _
         return {p[0]: tuple(p[1:]) for p in (ln.split("\t") for ln in r.stdout.splitlines())}
 
     def live(self):

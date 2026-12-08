@@ -10,7 +10,15 @@ jq -cn --arg cli "$me" --arg name "${FLEET_NAME:-}" --arg pid "$$" --args '{cli:
 case "$me ${1:-}" in
   "claude plugin"|"claude mcp") exec "$bin/claude-plugin" "$@" ;;
   *" --version"|*" -V"|*" version") echo "$me 99.0.0 (stub)"; exit 0 ;;
-  "codex queue"|"codex mcp"|"codex features"|"codex login"|"opencode mcp"|"kiro-cli mcp"|"kiro-cli settings"|"agy mcp"|"agy plugin") exit 0 ;;
+  "agy mcp")
+    if [ "${2:-}" = add ]; then  # agy mcp add NAME COMMAND ARG...; the installer reads the file back
+      f=$HOME/.gemini/config/mcp_config.json
+      mkdir -p "$(dirname "$f")"
+      [ -s "$f" ] || echo '{}' > "$f"
+      jq --arg n "$3" --arg c "$4" --args '.mcpServers[$n] = {command:$c,args:$ARGS.positional}' -- "${@:5}" < "$f" > "$f.new" && mv "$f.new" "$f"
+    fi
+    exit ;;
+  "codex queue"|"codex mcp"|"codex features"|"codex login"|"opencode mcp"|"kiro-cli mcp"|"kiro-cli settings"|"agy plugin") exit 0 ;;
 esac
 sid=
 prev=

@@ -122,7 +122,13 @@ def answers(fleet, names):
     """A message from a lane reaches each desk: one inbox line, and its CLI gets the wake."""
     out = []
     for d in sorted(names):
-        mark, n = "ping-%s-%d" % (d, time.monotonic_ns()), len(fleet.logged("typed"))
+        mark = "ping-%s-%d" % (d, time.monotonic_ns())
+        n = len(fleet.logged("typed"))
+
+        def woken():
+            # Codex gets its wake from `codex queue` with the message, the others from a typed line
+            return any(t["name"] == d for t in fleet.logged("typed")[n:]) or any(
+                c["cli"] == "codex" and c["argv"][:1] == ["queue"] and mark in " ".join(c["argv"]) for c in fleet.logged("cli"))
         r = fleet.run("python3", fleet.kit / "lib/fleet_mesh.py", "send", "w-codex", d, mark, code=None)
         said = (r.stdout + r.stderr).strip()[:200]
         box = fleet.state / "inbox" / (d + ".jsonl")
@@ -132,8 +138,8 @@ def answers(fleet, names):
         if d == "DECIDE":
             continue  # never typed into; only a real CLI can show that it wakes
         end = time.monotonic() + 20
-        while time.monotonic() < end and not any(t["name"] == d for t in fleet.logged("typed")[n:]):
+        while time.monotonic() < end and not woken():
             time.sleep(0.2)
-        if not any(t["name"] == d for t in fleet.logged("typed")[n:]):
+        if not woken():
             out.append("%s got no wake (%s)" % (d, said))
     return out

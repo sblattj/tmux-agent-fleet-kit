@@ -4,6 +4,7 @@ held() is the work only the four old desks have: each entry puts it there, with 
 there is a command for it, and returns the source key the save file has to name. stays() is work that keeps its place.
 """
 import datetime
+import hashlib
 import json
 import os
 
@@ -49,10 +50,15 @@ def message(fleet, desk, text="seed-message"):
     return "inbox/%s.jsonl#%s" % (desk, jsonl(fleet.state / "inbox" / (desk + ".jsonl"))[-1]["id"])
 
 
+def line_key(path, number):
+    """The key of a line without an id: its number from 1 and the start of its digest."""
+    return "line:%d:%s" % (number, hashlib.sha256(path.read_bytes().split(b"\n")[number - 1]).hexdigest()[:12])
+
+
 def held_question(fleet):
     p = fleet.state / "watch/held.jsonl"
     append(p, {"question": "seed-held: which build goes out?", "watch": {}})
-    return "watch/held.jsonl#line:%d" % len(jsonl(p))
+    return "watch/held.jsonl#" + line_key(p, len(jsonl(p)))
 
 
 def wait(fleet, owner):
@@ -102,7 +108,8 @@ def held_by_stopped_desks(fleet):
     for desk, n in (("WATCH", 18), ("LEARN", 58)):
         keys = [message(fleet, desk, "seed-message %d" % i) for i in range(n)]
         if desk == "LEARN":
-            keys.append("inbox/LEARN.jsonl#line:%d" % damage(fleet, desk))
+            at = damage(fleet, desk)
+            keys.append("inbox/LEARN.jsonl#" + line_key(fleet.state / "inbox/LEARN.jsonl", at))
         add(out, desk, "message", keys, "ROUTE")
     damage(fleet, "w-codex")
     return out

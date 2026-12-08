@@ -88,16 +88,17 @@ class Rehearsal(unittest.TestCase):
         self.check(when + ": nothing was sent, no PR touched", checks.outside(f))
         self.check(when + ": the feed script didn't run", ["it ran"] if (f.log / "feed.txt").exists() else [])
 
-    def refused(self, f, why, *words):
+    def refused(self, f, why, *words, env=None):
         """The update says no, names the words and changes nothing. It has to fetch the new release before it can look,
         and says so: git objects, the new tag and FETCH_HEAD may change, the checkout and everything else may not."""
         before = checks.everything(f)
-        r = f.fleet("update", code=None, timeout=300)
+        r = f.fleet("update", code=None, timeout=300, env=env)
         said = r.stdout + r.stderr
         self.check(why + ": refused", [] if r.returncode else ["exit 0: " + said.strip()[-300:]])
         self.check(why + ": the line names it", ["no %r in: %s" % (w, said.strip()[-600:]) for w in words if w not in said])
         self.check(why + ": no message text in the line", ["it shows seeded text"] if "seed-" in said else [])
-        fetched = ("added kit/.git/objects/", "added kit/.git/refs/tags/", "added kit/.git/FETCH_HEAD", "changed kit/.git/FETCH_HEAD")
+        where = os.path.relpath(f.git(f.kit, "rev-parse", "--absolute-git-dir"), str(f.tmp))  # a submodule's is in its parent
+        fetched = tuple(w % where for w in ("added %s/objects/", "added %s/refs/tags/", "added %s/FETCH_HEAD", "changed %s/FETCH_HEAD"))
         self.check(why + ": nothing changed", [c for c in checks.untouched(before, f) if not c.startswith(fetched)])
         # an update that went through leaves nothing to refuse
         self.assertNotEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target, "\n".join(self.bad))
@@ -197,21 +198,84 @@ class Rehearsal(unittest.TestCase):
         self.to_bridge(f)
         seed.save(f, self.items)
         roster, panes, kills = f.roster(), f.panes(), []
-        for _ in range(6):
-            p = f.start("update")
-            wait = rng.uniform(0.5, 12)
+        journal = f.state / "migration-1.0/journal.json"
+        for n in range(6):
+            p, end = f.start("update"), time.monotonic() + 120
+            while n % 2 == 0 and time.monotonic() < end and p.poll() is None and not journal.exists():
+                time.sleep(0.01)  # every second kill counts from the first journal, the others from the start
+            wait = rng.uniform(0, 1.5) if n % 2 == 0 else rng.uniform(0.2, 4)
             try:
                 p.wait(wait)
                 break  # it got to its end before the kill
             except subprocess.TimeoutExpired:
-                kills.append("%.1fs, journal: %s" % (wait, seed.read_json(
-                    f.state / "migration-1.0/journal.json", {}).get("phase")))
+                kills.append("%.2fs, journal: %s" % (wait, seed.read_json(journal, {}).get("phase")))
                 f.kill_updates(p)
         print("seed %d, killed after: %s" % (rnd, "; ".join(kills) or "never"), flush=True)
         self.check("seed %d: at least one kill hit the migration itself" % rnd,
                    [] if any("applying" in k for k in kills) else ["no kill while the journal said applying: %s" % kills])
         f.fleet("update", timeout=600)
         self.after(f, roster, panes, "seed %d, resumed" % rnd)
+        self.verdict()
+
+    def test_a_no_space_and_no_release_server(self):
+        """Only the reading of the free space is faked; a disk that fills up during the update isn't tested here."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        fake = f.tmp / "fake"
+        fake.mkdir()
+        (fake / "sitecustomize.py").write_text(
+            "import shutil\nreal = shutil.disk_usage\n"
+            "shutil.disk_usage = lambda p: real(p)._replace(free=10 * 2**20)\n")
+        self.refused(f, "10 MB free", "MB free in", "there are 10 MB", env={"PYTHONPATH": str(fake)})
+        away = f.tmp / "away.git"
+        f.origin.rename(away)
+        self.refused(f, "no release server", "origin")
+        away.rename(f.origin)
+        roster, panes = f.roster(), f.panes()
+        f.fleet("update", timeout=600)  # the control: the same fleet goes through once both faults are gone
+        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target)
+        self.after(f, roster, panes, "after both refusals")
+        self.verdict()
+
+    def test_a_two_updates_at_once_in_the_c_locale(self):
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        f.env.update(LC_ALL="C", LANG="C")
+        roster, panes = f.roster(), f.panes()
+        codes = [p.wait(600) for p in [f.start("update"), f.start("update")]]
+        print("two updates at once: exit %s" % codes, flush=True)
+        self.check("at least one of two updates goes through", [] if 0 in codes else [
+            "exit %s: %s" % (codes, (f.log / "started.txt").read_text()[-900:])])
+        f.fleet("update", timeout=600)
+        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target)
+        self.after(f, roster, panes, "two updates, LC_ALL=C")
+        self.verdict()
+
+    def test_a_invoking_pane_closed(self):
+        """The human types the update in a pane of the fleet's own tmux server and that pane goes away half way."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        roster, panes, journal = f.roster(), f.panes(), f.state / "migration-1.0/journal.json"
+        pane = f.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-c", f.work,
+                      "env", *["%s=%s" % kv for kv in f.env.items()], f.kit / "bin/fleet", "update").stdout.strip()
+        end = time.monotonic() + 300
+        while time.monotonic() < end and not journal.exists() and pane in f.panes():
+            time.sleep(0.05)
+        phase = seed.read_json(journal, {}).get("phase")
+        self.check("the pane is closed during the migration", [] if pane in f.panes() and phase == "applying" else [
+            "pane open: %s, journal: %s" % (pane in f.panes(), phase)])
+        f.tmux("kill-pane", "-t", pane, code=None)
+        end = time.monotonic() + 300
+        while time.monotonic() < end and f.updating():
+            time.sleep(0.5)
+        self.check("the update ends by itself", ["still running: %s" % f.updating()] if f.updating() else [])
+        print("journal after the pane closed: %s" % seed.read_json(journal, {}).get("phase"), flush=True)
+        f.fleet("update", timeout=600)
+        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target)
+        self.after(f, roster, panes, "pane closed")
         self.verdict()
 
     def test_a_undo_and_forward_again(self):
@@ -246,6 +310,25 @@ class Rehearsal(unittest.TestCase):
         print("direct jump: exit %d\n%s" % (r.returncode, (r.stdout + r.stderr)[-3000:]), flush=True)
         self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target)
         self.after(f, roster, panes, "direct jump")
+        self.verdict()
+
+    def test_a_direct_jump_refused_then_saved(self):
+        """The refusal leaves its lock file. The way back and a later real update have to work with that file there."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.target = f.publish_candidate()
+        old, lock = f.git(f.kit, "rev-parse", "HEAD"), f.state / "migration-1.0/lock"
+        r = f.fleet("update", code=None, timeout=300)
+        said = r.stdout + r.stderr
+        self.check("no save file: the line names it", [] if str(seed.save_path(f)) in said else [said.strip()[-600:]])
+        self.go_back(f, said, old, "no save file")
+        self.check("the refusal left its lock file", [] if lock.exists() else ["it didn't, so this test proves nothing"])
+        self.unchanged(f, "way back")
+        seed.save(f, self.items)
+        roster, panes = f.roster(), f.panes()
+        r = f.fleet("update", code=None, timeout=600)
+        print("update with the old lock file: exit %d\n%s" % (r.returncode, (r.stdout + r.stderr)[-2000:]), flush=True)
+        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target)
+        self.after(f, roster, panes, "with the old lock file")
         self.verdict()
 
     def test_g_fresh_install(self):
@@ -301,11 +384,13 @@ class Rehearsal(unittest.TestCase):
         """The PRs of lanes that are there stay with them, and a goal lane without a PR row isn't touched."""
         roster, panes = f.roster(), f.panes()
         rows = checks.files(f, ("state/pr-ledger.jsonl",))["state/pr-ledger.jsonl"]
-        for args in (("on",), ("adopt",), ("adopt", "--apply")):
+        # this fleet has no watch.json, so there is no list of repos: PR lanes stay off and say why
+        for args in (("on",), ("on",), ("adopt",), ("adopt", "--apply")):
             r = f.fleet("pr-lanes", *args, code=None)
             said = (r.stdout + r.stderr).strip()
-            self.check("pr-lanes %s" % " ".join(args), ["exit %d: %s" % (r.returncode, said[-300:])] if r.returncode else
-                       ["it moves a PR: " + ln for ln in said.splitlines() if ln.startswith(("MOVE", "RESTART", "FINISH"))])
+            self.check("pr-lanes %s: refused, not broken" % " ".join(args),
+                       [] if r.returncode == 1 and "broken" not in said else ["exit %d: %s" % (r.returncode, said[-300:])])
+        self.check("pr-lanes: no watch.json appears", ["it's there"] if (f.state / "watch.json").exists() else [])
         self.check("pr-lanes: lanes go on", checks.lanes(roster, panes, f, [n for n, _ in WORKERS]))
         self.check("pr-lanes: no new lane", ["%s is new" % n for n in f.roster() if n not in roster])
         self.check("pr-lanes: calls, draft and lane PR stay in place", checks.in_place(f))
@@ -373,13 +458,13 @@ class Rehearsal(unittest.TestCase):
         said = r.stdout + r.stderr
         print("direct jump: exit %d\n%s" % (r.returncode, said[-3000:]), flush=True)
         self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target, "this updater didn't install the files first")
-        self.check("direct jump: it fails and names desk and CLI",
-                   [] if r.returncode and "runs on codex" in said else ["exit %d: %s" % (r.returncode, said.strip()[-600:])])
+        # v0.73.1 exits 0 here and prints "updated:" before the refusal; that release is out and can't be changed
+        self.check("direct jump: it names desk and CLI", [] if "desk ROUTE runs on codex" in said else [said.strip()[-600:]])
         self.check("direct jump: it says what is installed and that the state is unchanged",
                    ["no %r" % w for w in ("The 1.0.0 files are installed in", "state is unchanged") if w not in said])
         self.go_back(f, said, old, "way back")
         self.check("way back: files, state, config and panes are as before",
-                   [c for c in checks.untouched(before, f) if " kit/.git/" not in c])
+                   [c for c in checks.untouched(before, f) if " kit/.git/" not in c and c != "added state/migration-1.0/lock"])
         for args in (("ls",), ("doctor", "--help"), ("tick",)):
             r = f.fleet(*args, code=None)
             self.check("way back: fleet %s works" % " ".join(args),
