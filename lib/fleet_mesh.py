@@ -141,6 +141,18 @@ def _atomic_write(path, text):
     os.replace(tmp, path)
 
 
+def _locked_rows(f):
+    """Yield JSON object rows from an open inbox file with its lock held."""
+    f.seek(0)
+    for line in f:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
 def _read_lines(path):
     """The non-blank lines of a jsonl store, read under a shared flock on the file itself (issue #307).
 
@@ -1852,14 +1864,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False, message_key=None)
         _ensure_write_dir(path)
         with open(path, "a+") as f:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            f.seek(0)
-            for line in f:
-                try:
-                    previous = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(previous, dict) and previous.get("id") == msg_id:
-                    return "delivered %s -> %s (inbox already written)" % (frm, to)
+            if any(row.get("id") == msg_id for row in _locked_rows(f)):
+                return "delivered %s -> %s (inbox already written)" % (frm, to)
             f.write(json.dumps(rec) + "\n")
             f.flush()
             os.fsync(f.fileno())
