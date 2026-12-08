@@ -2987,7 +2987,9 @@ def flush_decision_notices(*, recover_answers=True, rows=None):
                     if any(isinstance(goal, dict) and goal.get("id") == item["relayTo"] for goal in goal_items()):
                         current = get_decision(item["relayTo"])
                         if current:
-                            ok, detail = _desk_sh(["relayto", current["id"], "set"] + decision_askers(current))
+                            fields = {"relayTo": decision_askers(current), "rev": current.get("rev"),
+                                      "revisions": current.get("revisions") or []}
+                            ok, detail = _desk_sh(["_revised", current["id"], json.dumps(fields)])
                             if not ok:
                                 raise OSError(detail)
                 result = deliver(item["from"], item["to"], item["text"],
