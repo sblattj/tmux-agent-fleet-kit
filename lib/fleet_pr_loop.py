@@ -1208,7 +1208,7 @@ def _bot_author(o):
     return isinstance(o, dict) and o.get("__typename") == "Bot"
 
 
-def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False, gh=None):
+def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False, gh=None, tracked=False):
     """One GitHub snapshot. Issue #258: with no explicit token, CFG (a prSweep block) maps the repo's owner to the
     account every read runs as (fleet_pr_hosts.github_auth_for_repo); `me` is the given one, else that entry's, else
     the viewer of the same graphql call, so identity and access always come from one account. Every login the
@@ -1220,7 +1220,7 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     owner, name = repo.split("/", 1)
     H = _hosts()
     pinned = bool(me) and pin_me
-    if token is None and cfg:
+    if token is None and cfg and not tracked:
         token, mapped_me = H.github_auth_for_repo(cfg, repo)
         me = me or mapped_me
     d = json.loads(run(["api", "graphql", "-f", "query=" + GQL, "-f", "owner=" + owner, "-f", "name=" + name,
@@ -1228,20 +1228,29 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     p = ((d.get("data") or {}).get("repository") or {}).get("pullRequest")
     if not p:
         raise RuntimeError("gh api graphql: no pull request %s" % key)
+    st = "merged" if p.get("merged") or p.get("state") == "MERGED" else (
+        "declined" if p.get("state") == "CLOSED" else "open")
+    if tracked:
+        if p.get("state") in ("CLOSED", "MERGED"):
+            return {"pr": {"key": key, "state": st, "headSha": p.get("headRefOid") or ""}}
+        if d.get("errors") or p.get("state") != "OPEN":
+            raise RuntimeError("gh api graphql: incomplete pull request response")
     if not me:
         me = _login((d.get("data") or {}).get("viewer")) or run(["api", "user", "--jq", ".login"],
                                                                  token=token).strip()
     me_ids = [me] + ([] if pinned else [x for x in H.github_logins(cfg) if x.casefold() != me.casefold()])
     ids = {x.casefold() for x in me_ids}
-    st = "merged" if p.get("merged") or p.get("state") == "MERGED" else (
-        "declined" if p.get("state") == "CLOSED" else "open")
     reviews = sorted((r for r in (p.get("reviews") or {}).get("nodes") or [] if r),
                      key=lambda r: r.get("submittedAt") or "")
-    latest = {}
+    latest, needs_work = {}, {}
     for r in reviews:
         who = _login(r.get("author"))
         if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
             latest[who] = r["state"]
+            if tracked:
+                needs_work.pop(who, None)
+                if r["state"] == "CHANGES_REQUESTED":
+                    needs_work[who] = [r.get("submittedAt"), (r.get("commit") or {}).get("oid")]
     states = set(latest.values())
     review_state = "needs-work" if "CHANGES_REQUESTED" in states else ("approved" if "APPROVED" in states
                                                                         else "pending")
@@ -1291,6 +1300,9 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
                    **({"checks": checks} if checks else {})},
             "me": {"ids": me_ids}, "threads": threads, "tasks": tasks,
             "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp}
+    if tracked:
+        snap["pr"]["reviewRevision"] = needs_work
+        return snap  # the tracked registry already knows ownership, so skip ticket lookup
     tid = ticket_id(snap, regex)
     if tid and tid.startswith("#"):
         try:
@@ -1818,8 +1830,10 @@ def main(argv):
     p.set_defaults(fn=cmd_lane_state)
     if argv[:1] == ["repos"]:  # issue #354: the allowlist and its suggestion (lib/fleet_pr_repos.py)
         return _repos().main(argv[1:])
+    import fleet_pr_poller
+    fleet_pr_poller.add_commands(sub.add_parser("poll", help="check tracked pull requests and wake their owners"))
     a = ap.parse_args(argv)
-    a.fn(a)
+    return a.fn(a)
 
 
 if __name__ == "__main__":

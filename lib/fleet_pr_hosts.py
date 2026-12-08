@@ -460,7 +460,7 @@ def _bb_user(u):
 class BitbucketHost:
     kind = "bitbucket"
     API = "https://api.bitbucket.org/2.0"
-    STATES = {"open": "open", "merged": "merged"}
+    STATES = {"open": "open", "merged": "merged", "declined": "declined", "superseded": "declined"}
 
     def __init__(self, cfg, env=None, state=None):
         self.cfg = cfg
@@ -490,7 +490,7 @@ class BitbucketHost:
         return {"headSha": ((p.get("source") or {}).get("commit") or {}).get("hash") or "",
                 "state": host_state(self.STATES, p.get("state")), "updatedAt": p.get("updated_on") or ""}
 
-    def snapshot(self, key, ids):
+    def snapshot(self, key, ids, tracked=False):
         prl = _prl()
         repo, n = prl.parse_key(key)
         base = "/repositories/%s/pullrequests/%d" % (repo, n)
@@ -498,6 +498,11 @@ class BitbucketHost:
         idset = {i.casefold() for i in ids}
         state = host_state(self.STATES, p.get("state") or "open")
         head = ((p.get("source") or {}).get("commit") or {}).get("hash") or ""
+        if tracked:
+            if str(p.get("state") or "").lower() not in self.STATES:
+                raise HostError("incomplete pull request state")
+            if state in ("merged", "declined"):
+                return {"pr": {"key": key, "host": self.kind, "state": state, "headSha": head}}
         author = _bb_user(p.get("author"))
         parts = [x for x in p.get("participants") or [] if isinstance(x, dict)]
         reviewers = []
@@ -561,7 +566,7 @@ _TASK_BOX = re.compile(r"^\s*[-*] \[( |x|X)\] (.*)$", re.M)
 class GitlabHost:
     kind = "gitlab"
     API = "https://gitlab.com/api/v4"
-    STATES = {"opened": "open", "merged": "merged"}
+    STATES = {"opened": "open", "merged": "merged", "closed": "declined"}
 
     def __init__(self, cfg, env=None, state=None):
         self.cfg = cfg
@@ -607,7 +612,7 @@ class GitlabHost:
         return {"headSha": p.get("sha") or "", "state": host_state(self.STATES, p.get("state")),
                 "updatedAt": p.get("updated_at") or ""}
 
-    def snapshot(self, key, ids):
+    def snapshot(self, key, ids, tracked=False):
         prl = _prl()
         repo, n = prl.parse_key(key)
         base = "/projects/%s/merge_requests/%d" % (urllib.parse.quote(repo, safe=""), n)
@@ -615,6 +620,11 @@ class GitlabHost:
         idset = {str(i).casefold() for i in ids}
         state = host_state(self.STATES, p.get("state") or "opened")
         head = p.get("sha") or ""
+        if tracked:
+            if str(p.get("state") or "").lower() not in self.STATES:
+                raise HostError("incomplete pull request state")
+            if state in ("merged", "declined"):
+                return {"pr": {"key": key, "host": self.kind, "state": state, "headSha": head}}
         author = (p.get("author") or {}).get("username") or ""
         reviewers = []
         for r in p.get("reviewers") or []:
@@ -623,7 +633,7 @@ class GitlabHost:
                 reviewers.append(who)
         try:
             ap = self.http.get(base + "/approvals") or {}
-        except HostRedirected:
+        except (HostLimited, HostRedirected):
             raise
         except HostError:
             ap = {}  # approvals can be off on a plan or project; the MR still evaluates
@@ -712,7 +722,7 @@ def ado_entry_for(hosts, repo):
 
 class AdoHost:
     kind = "ado"
-    STATES = {"active": "open", "completed": "merged"}
+    STATES = {"active": "open", "completed": "merged", "abandoned": "declined"}
 
     def __init__(self, cfg, env=None, state=None):
         self.cfg = cfg
@@ -815,7 +825,7 @@ class AdoHost:
         return {"headSha": (p.get("lastMergeSourceCommit") or {}).get("commitId") or "",
                 "state": host_state(self.STATES, p.get("status")), "updatedAt": ""}
 
-    def snapshot(self, key, ids):
+    def snapshot(self, key, ids, tracked=False):
         prl = _prl()
         repo_path, n = prl.parse_key(key)
         parts = repo_path.split("/")
@@ -827,6 +837,11 @@ class AdoHost:
         idset = {str(i).casefold() for i in ids}
         state = host_state(self.STATES, p.get("status") or "active")
         head = (p.get("lastMergeSourceCommit") or {}).get("commitId") or ""
+        if tracked:
+            if str(p.get("status") or "").lower() not in self.STATES:
+                raise HostError("incomplete pull request state")
+            if state in ("merged", "declined"):
+                return {"pr": {"key": key, "host": self.kind, "state": state, "headSha": head}}
         author = (p.get("createdBy") or {}).get("id") or ""
         reviewers, votes, my_stamp = [], [], None
         for r in p.get("reviewers") or []:
@@ -1268,3 +1283,95 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
     except OSError:
         pass
     return out
+
+
+def _active_limit(record):
+    until = _parse(record.get("until"))
+    return until is not None and until > _now()
+
+
+class TrackedSnapshots:
+    """Read known PRs directly, including terminal PRs omitted by the discovery sweep."""
+    def __init__(self, cfg, state, backoff, save_backoff):
+        self.cfg = cfg
+        self.state = state
+        self.backoff = backoff
+        self.save_backoff = save_backoff
+        self.clients = {}
+        self.default_token = None
+        self.default_token_read = False
+
+    def config_for(self, key, entry):
+        kind = entry.get("host") or "github"
+        repo, _ = _prl().parse_key(key)
+        hosts = [h for h in self.cfg.get("hosts") or [] if isinstance(h, dict) and h.get("kind") == kind]
+        if entry.get("hostName"):
+            matches = [h for h in hosts if host_name(h) == entry["hostName"]]
+            if not matches:
+                raise HostError("configured PR host is missing")
+            return matches[0]
+        if kind == "github":
+            return (None if github_env_token() else github_entry_for(self.cfg, repo)) or {"kind": kind}
+        if not hosts:
+            raise HostError("configured PR host is missing")
+        if kind == "ado":
+            return ado_entry_for(hosts, repo)
+        return next((h for h in hosts if repo in (h.get("repos") or [])), hosts[0])
+
+    def prior_limit(self, keys):
+        sweep_limits = _load(_paths(self.state)[1])
+        return max((limits.get(key) or {} for limits in (self.backoff, sweep_limits) for key in keys),
+                   key=lambda item: item.get("until") or "")
+
+    def snapshot(self, key, entry):
+        cfg = self.config_for(key, entry)
+        account = account_key(cfg)
+        known_token = _load(_ident_path(self.state)).get(account)
+        keys = [account] + ([known_token] if known_token else [])
+        prior = self.prior_limit(keys)
+        if _active_limit(prior):
+            return None
+        try:
+            config_id = json.dumps(cfg, sort_keys=True)
+            if config_id not in self.clients:
+                self.clients[config_id] = [host_for(cfg, state=self.state), None]
+            client = self.clients[config_id]
+            host, ids = client
+            if isinstance(host, GithubHost):
+                if not host.token and not github_env_token():
+                    if not self.default_token_read:
+                        self.default_token_read = True
+                        try:
+                            self.default_token = _gh(["auth", "token"]).strip() or None
+                        except HostError:
+                            pass
+                    host.token = self.default_token
+                token = host.token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+                if token:
+                    keys = list(dict.fromkeys(keys + [token_key(token)]))
+                prior = self.prior_limit(keys)
+                if _active_limit(prior):
+                    return None
+                # Using the direct producer gets the viewer from the same request if no identity is configured.
+                me = cfg.get("me") or cfg.get("account")
+                snap = _prl().snapshot_github(key, me, token=host.token, cfg=self.cfg, gh=host._gh_for_snapshot,
+                                               tracked=True)
+                snap["pr"]["host"] = "github"
+            else:
+                if ids is None:
+                    ids = client[1] = host.me()
+                snap = host.snapshot(key, ids, tracked=True)
+            expired = self.backoff.keys() & set(keys)
+            for k in expired:
+                del self.backoff[k]
+            if expired:
+                self.save_backoff()
+            return snap
+        except HostLimited as e:
+            now = _now()
+            record = {"until": _iso(backoff_until(e, prior, now)), "at": _iso(now),
+                      "streak": int(prior.get("streak") or 0) + 1, "kind": e.kind}
+            for k in keys:
+                self.backoff[k] = record
+            self.save_backoff()
+            return None
