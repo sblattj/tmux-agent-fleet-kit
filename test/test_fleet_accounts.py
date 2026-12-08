@@ -614,6 +614,48 @@ class AccountClaims(BoundedCase):
                     self.assertEqual(updated["retry_at"], now + 3600)
                     self.assertEqual(updated["delay"], 3600)
 
+    def test_undersized_stored_delays_rebuild_normal_backoff(self):
+        self.settings(self.a, LOCAL)
+        with patch.dict(os.environ, {"FLEET_STATE": self.a.state}):
+            cfg = fleet_relay.load_config()
+            key = fleet_relay.relay_key(cfg)
+            client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.a.token)
+            sender = fleet_accounts.Publisher()
+            now = int(time.time())
+            with patch("fleet_accounts.time.time", return_value=now):
+                sender.publish(cfg, client)
+                self.assertTrue(fleet_accounts.acknowledge(
+                    cfg, self.c.name, {"status": "refused", "of": self.queued_wire(self.c)["id"]}, key
+                ))
+
+            paths = {peer.name: self.cache(self.a, peer, "outgoing.json") for peer in (self.b, self.c)}
+            original = {name: json.loads(path.read_text()) for name, path in paths.items()}
+            for delay in (0, 0.001):
+                with self.subTest(delay=delay):
+                    for name, path in paths.items():
+                        path.write_text(json.dumps(dict(original[name], delay=delay, retry_at=now)))
+                    with patch("fleet_accounts.mesh.log") as log, patch.object(client, "send", wraps=client.send) as send:
+                        with patch("fleet_accounts.time.time", return_value=now):
+                            sender.publish(cfg, client)
+                        for name, path in paths.items():
+                            with self.subTest(delay=delay, peer=name):
+                                state = json.loads(path.read_text())
+                                self.assertEqual(state["retry_at"], now + 60)
+                                self.assertEqual(state["delay"], 120)
+                                log.assert_any_call(
+                                    f"relay: account claims for {name}: outgoing.json is damaged; rebuilding retry state"
+                                )
+                        self.assertEqual(send.call_count, 2)
+                        for elapsed in (1, 30, 59):
+                            with patch("fleet_accounts.time.time", return_value=now + elapsed):
+                                sender.publish(cfg, client)
+                        self.assertEqual(send.call_count, 2)
+                        with patch("fleet_accounts.time.time", return_value=now + 60):
+                            sender.publish(cfg, client)
+                        self.assertEqual(send.call_count, 4)
+                        for path in paths.values():
+                            self.assertEqual(json.loads(path.read_text())["retry_at"], now + 180)
+
     def test_clock_correction_after_skew_refusal_keeps_normal_backoff(self):
         self.settings(self.a, LOCAL)
         now = int(time.time())

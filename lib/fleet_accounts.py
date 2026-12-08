@@ -294,8 +294,9 @@ def _outgoing(path, fleet):
     try:
         state = _read(path) or {}
         for field in ("retry_at", "replace_at", "delay"):
-            number = state.get(field, 0)
-            if type(number) not in (int, float) or not math.isfinite(number) or number < 0:
+            minimum = RENEW_SECONDS if field == "delay" else 0
+            number = state.get(field, minimum)
+            if type(number) not in (int, float) or not math.isfinite(number) or number < minimum:
                 raise ValueError("invalid retry state")
         wire = state.get("wire")
         if wire is not None and (
