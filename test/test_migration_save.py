@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""The save file of the 1.0 migration: every refusal next to a control that passes, the kept copy, fleet saved-work."""
+
+import contextlib
+import datetime
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(ROOT / "test"))
+sys.dont_write_bytecode = True
+import fleet_migration_save as save  # noqa: E402
+import fleet_update_migration as core  # noqa: E402
+from own_tmux import kill_own_tmux  # noqa: E402
+
+SECRET = "SENTINEL-private-text"
+
+
+def stamp(**ago):
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(**ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="fleet-save-", dir="/tmp")
+        self.addCleanup(scratch.cleanup)
+        self.tmp = Path(scratch.name).resolve()
+        self.state = self.tmp / "state"
+        self.env = {"HOME": str(self.tmp), "PATH": os.environ["PATH"], "FLEET_STATE": str(self.state),
+                    "FLEET_CONFIG_DIR": str(self.tmp / "config"), "TMUX_TMPDIR": str(self.tmp),
+                    "FLEET_TMUX_SOCKET": "save-" + uuid.uuid4().hex[:10]}
+        patcher = mock.patch.dict(os.environ, self.env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        modules = mock.patch.object(core, "UNIT_MODULES", ("fleet_migration_save",))
+        modules.start()
+        self.addCleanup(modules.stop)
+        (self.tmp / "config").mkdir()
+        self.put("roster.json", {})
+        self.panes = ""
+
+    def put(self, name, value):
+        path = self.state / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
+        return path
+
+    def rows(self, name, *rows):
+        return self.put(name, b"".join((row if isinstance(row, bytes) else json.dumps(row).encode()) + b"\n" for row in rows))
+
+    def message(self, ident, **more):
+        return {"id": ident, "from": "lane", "text": SECRET, **more}
+
+    def item(self, ident, source, kind="message", to="ROUTE", **more):
+        return {"id": ident, "kind": kind, "source": source, "what": SECRET, "next": SECRET, "to": to, **more}
+
+    def document(self, *items, desk="WATCH", at=None):
+        desks = {name: {"items": []} for name in save.DESKS}
+        desks[desk]["items"] = list(items)
+        return {"schema": 1, "savedAt": at or stamp(), "desks": desks, "settings": []}
+
+    def saved(self, *items, **more):
+        return self.write(self.document(*items, **more))
+
+    def write(self, doc, mode=0o600):
+        (self.state / "migration-1.0").mkdir(mode=0o700, exist_ok=True)
+        path = self.put(save.SAVE, doc)
+        path.chmod(mode)
+        return path
+
+    def live(self, *desks):
+        self.put("roster.json", {desk: {"pane": f"%{n}"} for n, desk in enumerate(desks, 1)})
+        self.panes = "\n".join(f"%{n}" for n in range(1, len(desks) + 1))
+
+    def ctx(self, mode="apply"):
+        ctx = core.Ctx(core.Roots(), ROOT, mode)
+        ctx.tmux = lambda *args, **more: self.panes
+        return ctx
+
+    def unit(self, mode="apply"):
+        return save.units(self.ctx(mode))[0]
+
+    def accepted(self):
+        core.preflight_all([self.unit("preview")])
+
+    def refused(self, *parts, call=None):
+        with self.assertRaises(core.Refusal) as caught:
+            (call or self.accepted)()
+        text = str(caught.exception)
+        for part in parts:
+            self.assertIn(part, text)
+        self.assertNotIn(SECRET, text)
+        return text
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = save.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+
+class Sources(Case):
+    def covered(self, desk, key, kind, **more):
+        """Refused with the key and without an item, accepted with one under the right desk."""
+        self.saved()
+        self.refused(f"{desk}: 1 not saved", "\n  " + key)
+        other = next(name for name in save.DESKS if name != desk)
+        self.saved(self.item("a", key, kind, **more), desk=other)
+        self.refused(f"{desk}: 1 not saved")
+        self.saved(self.item("a", key, kind, **more), desk=desk)
+        self.accepted()
+
+    def test_nothing_open_needs_no_file(self):
+        self.accepted()
+        self.assertFalse((self.state / "migration-1.0").exists())
+
+    def test_unread_message(self):
+        self.rows("inbox/LEARN.jsonl", self.message("m1"), self.message("m2"))
+        self.put("inbox/LEARN.cursor", b"1")
+        self.covered("LEARN", "inbox/LEARN.jsonl#m2", "message")
+        self.put("inbox/LEARN.cursor", b"2\n")
+        self.saved()
+        self.accepted()
+
+    def test_messages_that_already_reached_the_desk(self):
+        self.rows("inbox/WATCH.jsonl", self.message("m1", via="native"), self.message("m2", native="pending"),
+                  self.message("m3"), self.message("m4", native="pending"), self.message("m5"))
+        self.put("inbox/WATCH.native", b"m2\nread:m3\nm5\n")
+        self.assertEqual(list(save.unread(self.state, "WATCH")), ["inbox/WATCH.jsonl#m4", "inbox/WATCH.jsonl#m5"])
+
+    def test_damaged_and_repeated_lines_have_keys(self):
+        self.rows("inbox/WATCH.jsonl", self.message("m1"), b'{"id": "m2\xff', b"  ", self.message("m1"), b"[]", {"text": "x"},
+                  self.message("line:1"), self.message("a\nb"))
+        self.assertEqual(list(save.unread(self.state, "WATCH")),
+                         ["inbox/WATCH.jsonl#m1"] + [f"inbox/WATCH.jsonl#line:{n}" for n in (2, 3, 4, 5, 6, 7)])
+        self.saved(self.item("a", list(save.unread(self.state, "WATCH"))))
+        self.accepted()
+
+    def test_count_matches_the_mesh(self):
+        import fleet_mesh as mesh
+        self.rows("inbox/WATCH.jsonl", self.message("m1"), b"{broken", b" ", self.message("m2", via="native"),
+                  self.message("m3", native="pending"), self.message("m4"))
+        self.put("inbox/WATCH.native", b"m3\n")
+        for cursor in range(6):
+            self.put("inbox/WATCH.cursor", str(cursor).encode())
+            self.assertEqual(len(list(save.unread(self.state, "WATCH"))), mesh.unread_count("WATCH"), cursor)
+
+    def test_held_questions(self):
+        for name in ("watch/held.jsonl", "watch/held.jsonl.releasing"):
+            with self.subTest(name):
+                path = self.rows(name, b"{broken")
+                self.covered("WATCH", name + "#line:1", "message")
+                path.unlink()
+
+    def test_saved_wait(self):
+        self.put("table/T2.json", {"state": "returned", "owner": "BROWSE"})
+        self.put("table/T3.json", {"state": "tabled", "owner": "worker"})
+        self.accepted()
+        self.put("table/T1.json", {"state": "tabled", "owner": "BROWSE", "title": SECRET})
+        self.covered("BROWSE", "table/T1.json", "wait")
+
+    def test_pr_loop(self):
+        self.put("pr-loops.json", {"loops": {"a/b#1": {"lane": "WATCH", "state": "done"}, "a/b#2": {"lane": "worker"}}})
+        self.accepted()
+        self.put("pr-loops.json", {"loops": {"a/b#3": {"lane": "WATCH", "state": "waiting"}}})
+        self.covered("WATCH", "pr-loops.json#a/b#3", "pr")
+
+    def test_sources_in_both_files_and_a_cursor_of_neither(self):
+        self.put("watch.json", b'// a comment\n{"sources": [{"name": "one", "kind": "command"}]}')
+        self.covered("WATCH", "watch.json#one", "feed", script="/bin/one", lastEvent="3")
+        self.put("sources.json", {"sources": [{"name": "two", "kind": "github"}]})
+        self.put("watch/cursors.json", {"one": "3", "two": "4", "three": "5"})
+        self.refused("2 not saved", "sources.json#two", "watch/cursors.json#three")
+
+    def test_call_feed(self):
+        self.put("feeds/call/config.json", {})
+        self.put("feeds/call/status", b"stopped\n")
+        self.accepted()
+        self.put("feeds/call/status", b"running\n")
+        self.covered("LISTEN", "feeds/call", "feed", script=None, lastEvent=None)
+
+    def test_probe(self):
+        self.rows("decide/probes.jsonl", {"id": "P1", "kind": "problem", "status": "done"},
+                  {"id": "P2", "kind": "verify", "status": "running"})
+        self.accepted()
+        self.rows("decide/probes.jsonl", {"id": "P3", "kind": "problem", "status": "queued"})
+        self.covered("LISTEN", "decide/probes.jsonl#P3", "probe")
+
+    def test_built_in_source_that_reports_through_a_filter(self):
+        item = self.item("a", "watch.json#hub", "feed", script=None, lastEvent=None)
+        self.saved(item)
+        source = {"name": "hub", "kind": "github"}
+        for filters in ([], [{"drop": True}], [{"when": {"source": "other"}, "kind": "fyi"}]):
+            self.put("watch.json", {"sources": [source], "filters": filters})
+            self.accepted()
+        for when in ({}, {"source": "hub"}, {"source": ["x", "hub"]}, {"type": "pr"}):
+            self.put("watch.json", {"sources": [source], "filters": [{"when": when, "kind": "ask"}]})
+            self.refused("watch.json#hub reports through a filter")
+        for kind in ("command", "call"):
+            self.put("watch.json", {"sources": [{"name": "hub", "kind": kind}], "filters": [{"kind": "ask"}]})
+            self.accepted()
+
+    def test_every_missing_key_is_listed(self):
+        self.rows("inbox/WATCH.jsonl", *(self.message(f"m{n}") for n in range(60)))
+        text = self.refused("WATCH: 60 not saved")
+        self.assertEqual(text.count("\n  inbox/WATCH.jsonl#m"), 60)
+
+    def test_unreadable_old_files_refuse_with_their_path(self):
+        for name, data in (("inbox/WATCH.cursor", b"x"), ("inbox/WATCH.cursor", b"-1"), ("table/T1.json", b"{"),
+                           ("pr-loops.json", b"[]"), ("pr-loops.json", b'{"loops": []}'), ("watch.json", b"{"),
+                           ("watch.json", b'{"sources": [1]}'), ("watch/cursors.json", b"\xff"),
+                           ("decide/probes.jsonl", b"{" + SECRET.encode())):
+            with self.subTest(name=name, data=data):
+                path = self.put(name, data)
+                self.refused(str(path))
+                path.unlink()
+                self.accepted()
+
+    def test_link_and_locked_file(self):
+        path = self.rows("inbox/WATCH.jsonl")
+        with path.open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            self.refused(f"{path} is being written")
+        self.accepted()
+        path.rename(self.tmp / "elsewhere")
+        path.symlink_to(self.tmp / "elsewhere")
+        self.refused(str(path))
+
+
+class SaveFile(Case):
+    def test_a_live_desk_needs_the_file(self):
+        self.live("BROWSE")
+        self.refused("BROWSE still running", "saved-work.json does not exist")
+        self.saved()
+        self.accepted()
+        (self.state / save.SAVE).unlink()
+        self.panes = "%9"  # the row still names a pane that is gone
+        self.accepted()
+
+    def test_age_counts_only_with_a_live_desk(self):
+        self.saved(at=stamp(hours=3))
+        self.accepted()
+        self.live("WATCH")
+        self.refused("more than 2 hours old")
+        self.saved(at=stamp(minutes=110))
+        self.accepted()
+        self.saved(at=stamp(minutes=-10))
+        self.refused("in the future")
+        self.saved(at=stamp(minutes=-3))
+        self.accepted()
+
+    def test_time_formats(self):
+        for text in ("2030-01-05T17:00:00Z", "2030-01-05T17:00:00.123456Z", "2030-01-05T17:00:00+02:00"):
+            self.assertIsNotNone(save.parse_time(text).tzinfo)
+        for text in ("2030-01-05T17:00:00", "2030-13-05T17:00:00Z", "", None, 5):
+            self.write(dict(self.document(), savedAt=text))
+            self.refused("savedAt must be a time with a zone")
+
+    def test_file_itself(self):
+        path = self.saved()
+        self.accepted()
+        path.chmod(0o644)
+        self.refused("must be private", str(path))
+        path.unlink()
+        path.symlink_to("/dev/null")
+        self.refused("must be a regular file")
+        path.unlink()
+        for data, reason in ((b"\xff", "not valid UTF-8 JSON"), (b"[]", "schema"), (b" " * (save.MAX_BYTES + 1), "4 MiB")):
+            self.write(data)
+            self.refused(reason, str(path))
+
+    def test_document_faults(self):
+        good = self.document()
+        for change, reason in (({"schema": 2}, "schema"), ({"schema": True}, "schema"), ({"settings": {}}, "settings"),
+                               ({"desks": {"WATCH": {"items": []}}}, "desks must have exactly"),
+                               ({"desks": dict(good["desks"], LEARN={})}, "LEARN needs a list")):
+            self.write({**good, **change})
+            self.refused(reason)
+        self.write({**good, "extra": 1})
+        self.accepted()
+
+    def test_item_faults_name_the_item_and_not_its_text(self):
+        good = self.item("a", "session", "task")
+        feed = self.item("f", "session", "feed", script=SECRET, lastEvent=None)
+        self.saved(good, feed)
+        self.accepted()
+        for change, reason in (({"id": "a b"}, "id"), ({"id": None}, "id"), ({"kind": SECRET}, "kind"), ({"to": "WATCH"}, "to"),
+                               ({"source": []}, "source"), ({"source": [1]}, "source"), ({"what": " "}, "what"),
+                               ({"next": "x" * 1001}, "next"), ({"id": "f"}, "repeats an id")):
+            with self.subTest(change):
+                self.saved(feed, {**good, **change})
+                self.refused("WATCH item 2 ", reason)
+        for field in ("script", "lastEvent"):
+            self.saved({key: value for key, value in feed.items() if key != field})
+            self.refused(f"WATCH item 1 needs {field}")
+
+    def test_all_reasons_come_together(self):
+        self.rows("inbox/WATCH.jsonl", self.message("m1"))
+        self.rows("inbox/LEARN.jsonl", self.message("m2"))
+        self.live("WATCH")
+        self.saved(at=stamp(hours=3))
+        self.refused("inbox/WATCH.jsonl#m1", "inbox/LEARN.jsonl#m2", "more than 2 hours old")
+
+    def test_real_tmux_decides_who_is_live(self):
+        ctx = core.Ctx(core.Roots(), ROOT, "preview")
+        self.put("roster.json", {"WATCH": {"pane": "%0"}, "LEARN": {"pane": "%77"}, "worker": {"pane": "%0"}})
+        self.assertEqual(save.live_desks(ctx), [])
+        self.addCleanup(kill_own_tmux, self.env["FLEET_TMUX_SOCKET"])
+        ctx.tmux("-f", "/dev/null", "new-session", "-d", "-s", "fixture", "sleep 60")
+        self.assertEqual(save.live_desks(ctx), ["WATCH"])
+
+
+class Keeping(Case):
+    def again(self, unit, started=True):
+        """The unit in a new process, with what core saved."""
+        new = core.unit_from_row(self.ctx(), json.loads(json.dumps(core.unit_row(unit))))
+        new.record, new.started = json.loads(json.dumps(unit.record)), started
+        return new
+
+    def kept(self):
+        self.rows("inbox/WATCH.jsonl", self.message("m1"))
+        path = self.saved(self.item("a", "inbox/WATCH.jsonl#m1"))
+        unit = self.unit()
+        self.assertFalse(unit.done())
+        core.unit_call(unit, "preflight")
+        core.unit_call(unit, "apply")
+        self.assertTrue(unit.done())
+        return path, unit
+
+    def test_preview_writes_nothing(self):
+        self.rows("inbox/WATCH.jsonl", self.message("m1"))
+        self.saved(self.item("a", "inbox/WATCH.jsonl#m1"))
+
+        def tree():
+            return {str(path): (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+                    for root in (self.state, self.tmp / "config") for path in [root, *root.rglob("*")]}
+        before = tree()
+        self.accepted()
+        self.assertEqual(self.cli("check")[0], 0)
+        self.assertEqual(tree(), before)
+
+    def test_done_looks_only_at_the_kept_copy(self):
+        path, unit = self.kept()
+        copy = save.kept_path(self.ctx())
+        self.assertEqual((copy.read_bytes(), copy.stat().st_mode & 0o777), (path.read_bytes(), 0o600))
+        self.saved(self.item("a", "inbox/WATCH.jsonl#m1"), self.item("b", "session", "task"), at=stamp(hours=5))
+        self.live("WATCH")
+        unit = self.again(unit)
+        self.assertTrue(unit.done())
+        unit.preflight()  # the age is not asked twice
+        self.refused("more than 2 hours old")  # a fresh migration does ask
+        copy.write_bytes(b"{}")
+        self.assertFalse(unit.done())
+        unit.apply()
+        self.assertTrue(unit.done())
+
+    def test_killed_before_the_digest_was_saved(self):
+        _, unit = self.kept()
+        unit.record = {}
+        unit = self.again(unit)
+        self.assertFalse(unit.done())
+        unit.preflight()
+        unit.apply()
+        self.assertTrue(unit.done())
+
+    def test_no_file_needed(self):
+        unit = self.unit()
+        unit.apply()
+        self.assertTrue(self.again(unit).done())
+        self.assertFalse(save.kept_path(self.ctx()).exists())
+
+    def test_undo_keeps_the_files_and_asks_again(self):
+        path, unit = self.kept()
+        unit.undo()
+        unit = self.again(unit)
+        self.assertTrue(unit.undone())
+        self.assertFalse(unit.done())
+        self.assertTrue(path.exists() and save.kept_path(self.ctx()).exists())
+        self.live("WATCH")
+        self.saved(self.item("a", "inbox/WATCH.jsonl#m1"), at=stamp(hours=3))
+        self.refused("more than 2 hours old", call=unit.preflight)
+        self.saved(self.item("a", "inbox/WATCH.jsonl#m1"))
+        unit.preflight()
+        unit.apply()
+        self.assertTrue(unit.done() and not unit.undone())
+
+    def test_check_desk_before_closing(self):
+        self.kept()
+        one, two = self.item("a", "inbox/WATCH.jsonl#m1"), self.item("b", "inbox/WATCH.jsonl#m2")
+        save.check_desk(self.ctx(), "WATCH")
+        self.rows("inbox/WATCH.jsonl", self.message("m1"), self.message("m2"))
+        self.refused("WATCH: 1 not saved", "inbox/WATCH.jsonl#m2", call=lambda: save.check_desk(self.ctx(), "WATCH"))
+        save.check_desk(self.ctx(), "LEARN")
+        self.saved(one, two, at=stamp(hours=9))
+        save.check_desk(self.ctx(), "WATCH")
+        for items in ([two], [dict(one, next="other"), two]):
+            self.saved(*items)
+            self.refused("lost or changed 1 saved items", call=lambda: save.check_desk(self.ctx(), "LEARN"))
+        (self.state / save.SAVE).unlink()
+        self.refused("lost or changed", call=lambda: save.check_desk(self.ctx(), "LEARN"))
+
+
+class Command(Case):
+    def test_check(self):
+        self.rows("inbox/WATCH.jsonl", self.message("m1"), b'{"broken \xff\x1b[31m')
+        self.put("table/T1.json", {"state": "tabled", "owner": "LEARN"})
+        code, out, err = self.cli("check")
+        self.assertEqual((code, out), (1, "WATCH message inbox/WATCH.jsonl#m1\nWATCH message inbox/WATCH.jsonl#line:2\n"
+                                          "LEARN wait table/T1.json\n"))
+        self.assertNotIn(SECRET, out + err)
+        code, out, _ = self.cli("check", "--raw", "--desk", "WATCH")
+        self.assertIn(SECRET, out)
+        self.assertIn('{"broken \\xff [31m', out)
+        self.assertNotIn("LEARN", out)
+        self.assertIn(f"see {self.state / 'table/T1.json'}", self.cli("check", "--raw")[1])
+        doc = self.document(self.item("a", ["inbox/WATCH.jsonl#m1", "inbox/WATCH.jsonl#line:2"]))
+        doc["desks"]["LEARN"]["items"] = [self.item("b", "table/T1.json", "wait")]
+        self.write(doc)
+        self.assertEqual(self.cli("check"), (0, "ok: the update would accept the saved work\n", ""))
+
+    def test_list_done_receipt(self):
+        path = self.saved(self.item("a", "session", "task"), self.item("b", "session", "task", to="DECIDE", what="x\x1b[2Jy"))
+        before = path.read_bytes()
+        code, out, _ = self.cli("list")
+        self.assertEqual(code, 0)
+        self.assertIn("x [2Jy", out)
+        self.assertEqual([row["id"] for row in json.loads(self.cli("list", "--to", "DECIDE", "--json")[1])], ["b"])
+        code, _, err = self.cli("done", "a", "nope")
+        self.assertEqual((code, (self.state / save.DONE).exists()), (1, False))
+        self.assertIn("nothing was marked", err)
+        for _ in range(2):
+            self.assertEqual(self.cli("done", "a")[0], 0)
+        self.assertEqual([row["id"] for row in json.loads(self.cli("list", "--open", "--json")[1])], ["b"])
+        counts = json.loads(self.cli("receipt", "--json")[1])
+        self.assertEqual((counts["saved"], counts["done"], counts["open"]), (2, 1, 1))
+        self.assertEqual(counts["kinds"], {"task": {"saved": 2, "done": 1, "open": 1}})
+        self.assertNotIn(SECRET, "".join(self.cli("receipt")[1:]) + json.dumps(counts))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_a_feed_is_done_only_after_inbox_read_it(self):
+        self.saved(self.item("f", "session", "feed", "INBOX", script="/x", lastEvent="1"),
+                   self.item("g", "session", "feed", "INBOX", script=None, lastEvent=None))
+        self.assertEqual(self.cli("done", "g")[0], 0)
+        self.assertIn("--polled", self.cli("done", "f")[2])
+        self.assertEqual(json.loads(self.cli("receipt", "--json")[1])["open"], 1)
+        self.assertEqual(self.cli("done", "f", "--polled")[0], 0)
+        self.assertEqual(json.loads(self.cli("receipt", "--json")[1])["open"], 0)
+
+    def test_without_a_file_and_with_damaged_marks(self):
+        self.assertIn("no saved work", self.cli("list")[2])
+        self.saved(self.item("a", "session", "task"))
+        self.put(save.DONE, b"{")
+        self.assertEqual(self.cli("done", "a")[0], 1)
+        self.assertEqual((self.state / save.DONE).read_bytes(), b"{")
+
+
+if __name__ == "__main__":
+    unittest.main()
