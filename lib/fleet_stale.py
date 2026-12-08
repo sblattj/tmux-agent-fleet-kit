@@ -372,13 +372,14 @@ def due_at(call):
     """When the call goes stale: its recheckAfter when set, else (refreshedAt or at) + ttl. None without a time."""
     if not isinstance(call, dict):
         return None
+    seconds = ttl_of(call)[0]
     t = parse_iso(call.get("recheckAfter"))
     if t:
         return t
     base = parse_iso(call.get("refreshedAt")) or parse_iso(call.get("at"))
     if not base:
         return None
-    return base + datetime.timedelta(seconds=ttl_of(call)[0])
+    return base + datetime.timedelta(seconds=seconds)
 
 def due_iso(call):
     t = due_at(call)
