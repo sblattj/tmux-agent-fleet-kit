@@ -371,17 +371,26 @@ class WayBack(Case):
         for tree, number in ((kit, "1.0.0"), (kit.with_name("kit.prev-v0.74.1"), "0.74.1")):
             tree.mkdir()
             (tree / "VERSION").write_text(number + "\n")
-        self.put("state/roster.json", {"ROUTE": {"pane": "%1"}, "AUTH": {"pane": "%2"}, "DECIDE": {"pane": "%3"}})
-        states = {"ROUTE": fleet_migration_panes.RUNNING, "AUTH": fleet_migration_panes.RUNNING, "DECIDE": "stopped"}
+        self.put("state/roster.json", {"ROUTE": {"pane": "%1"}, "AUTH": {"pane": "%2"}, "DECIDE": {"pane": "%3"},
+                                       "OUTBOX": {"pane": "%9"}, "INBOX": {}})
+        states = {**dict.fromkeys(("ROUTE", "AUTH", "OUTBOX", "INBOX"), fleet_migration_panes.RUNNING), "DECIDE": "stopped"}
+
+        def tmux(ctx, *argv):
+            if argv[3] not in ("%1", "%2"):
+                raise core.Refusal("tmux display-message failed: can't find pane")
+            return {"%1": "11", "%2": "22"}[argv[3]]
+
         with mock.patch.object(core, "Journal", lambda roots: SimpleNamespace(entries=["fleet_migration_desks"])), \
                 mock.patch.object(fleet_migration_panes, "desk_states", lambda ctx, rows: states), \
-                mock.patch.object(core.Ctx, "tmux", lambda ctx, *argv: {"%1": "11\n", "%2": "22\n"}[argv[3]]), \
-                mock.patch.object(fleet_desk_tabs, "refusal", lambda desk, pid: f"{desk} {pid} has a tab" if pid == "22" else None):
+                mock.patch.object(core.Ctx, "tmux", tmux), \
+                mock.patch.object(fleet_desk_tabs, "refusal", lambda desk, pid: {"11": None, "22": "AUTH has a tab"}.get(pid, "can't tell")):
             desks = core.restarted_desks(core.Roots(), SimpleNamespace(install_root=kit), (0, 74, 1))
         lines = WAY_BACK(core.Roots(), kit, True, desks)
-        self.assertEqual([line for line in lines if "tab" in line], ["Before you restart AUTH: AUTH 22 has a tab"])
-        self.assertEqual([line.split()[-1] for line in lines if " desks restart " in line], ["ROUTE", "AUTH"])
-        self.assertLess(lines.index("Before you restart AUTH: AUTH 22 has a tab"), min(
+        self.assertEqual([line for line in lines if "tab" in line], ["Before you restart AUTH: AUTH has a tab"])
+        self.assertEqual([line.split()[-1] for line in lines if " desks restart " in line], ["ROUTE", "AUTH", "OUTBOX", "INBOX"])
+        for name in ("OUTBOX", "INBOX"):  # the row's pane is wrong or missing
+            self.assertIn(f"Before you restart {name}: can't tell", lines)
+        self.assertLess(lines.index("Before you restart AUTH: AUTH has a tab"), min(
             i for i, line in enumerate(lines) if line.startswith("  ")))
 
 

@@ -893,8 +893,14 @@ def restarted_desks(roots, args, old):
     panes, tabs = map(importlib.import_module, ("fleet_migration_panes", "fleet_desk_tabs"))
     ctx = Ctx(roots, args.install_root, "rollback", old)
     rows = {name: row for name, row in ctx.roster().items() if isinstance(row, dict) and name in DESKS}
-    return {name: tabs.refusal(name, (ctx.tmux("display-message", "-p", "-t", rows[name]["pane"], "#{pane_pid}") or "").strip())
-            for name, state in panes.desk_states(ctx, rows).items() if state == panes.RUNNING}
+
+    def pid(name):
+        try:
+            return (ctx.tmux("display-message", "-p", "-t", str(rows[name].get("pane")), "#{pane_pid}") or "").strip()
+        except Refusal:
+            return ""  # a running desk can have a wrong pane in its row; refusal() then says that it can't tell
+
+    return {name: tabs.refusal(name, pid(name)) for name, state in panes.desk_states(ctx, rows).items() if state == panes.RUNNING}
 
 
 def way_back(roots, root, rolled_back=False, desks={}):
