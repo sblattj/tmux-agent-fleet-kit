@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 import types
 import unittest
 
@@ -527,6 +528,42 @@ class TestLogRows(Base):
         self.assertIsNone(n["id"])
 
 
+class TestDamagedRows(Base):
+    """#493: one damaged line in probes.jsonl never hides the other probes, and its bytes are kept."""
+
+    def test_damaged_lines_are_set_aside(self):
+        pid, _ = P.start("acme/widget")
+        path = P.paths()["rows"]
+        bad = [b'{"id":"probe-x","status":"done","what":"\xff\xfe"}', b'{"id":"probe-y"', b'[1]',
+               b'{"id":"probe-z","status":"done","startedAt":["x"]}', b'{"id":"probe-w","status":"done","heard":"x"}']
+        with open(path, "ab") as f:
+            f.write(b"".join(ln + b"\n" for ln in bad))
+        self.assertEqual([r["id"] for r in P.rows()], [pid])
+        second, _ = P.start("acme/gadget")
+        self.assertEqual([r["id"] for r in P.rows()], [pid, second])
+        with open(path + ".damaged", "rb") as f:
+            self.assertEqual(f.read().splitlines(), bad)
+
+
+class TestNukeCase(Base):
+    """#493: GitHub names are case-insensitive, so a nuke is too."""
+
+    def test_every_path_ignores_case(self):
+        pid, _ = P.start("Acme/Widget")
+        P.nuke("acme/widget")
+        self.assertEqual(P.nuke("ACME/widget"), "ACME/widget already nuked")
+        self.assertTrue(P.start("ACME/Widget")[1].startswith("NUKED "))
+        with open(P.paths()["targets"], "w") as f:
+            json.dump({"version": 1, "targets": [{"target": "acme/Widget", "what": "x"}, {"target": "acme/gadget", "what": "x"}]}, f)
+        self.assertEqual([x["target"] for x in P.due()], ["acme/gadget"])  # gadget: the control
+        self.as_role("probe", pid)
+        self.assertEqual(P.report(pid, True, "broken")[1], "target nuked: no call")
+        self.as_role("decide")
+        P.resume("Acme/Widget")
+        self.assertEqual(P.nuked(), {})
+        self.assertTrue(P.start("ACME/Widget")[1].startswith("PROBE-REQUEST "))
+
+
 class TestStall(Base):
     def tick(self, lane, last):
         mesh._atomic_write(os.path.join(self.state, "tick.json"),
@@ -716,6 +753,31 @@ class TestGhGet(Base):
         with self.assertRaises(RuntimeError):
             P.run_verb("gh-get", self.pid, {"path": "/repos/acme/widget"})
         self.assertEqual(_GH.seen, [])
+
+    def test_malformed_probe_token_never_shows(self):
+        """#493: http.client names the whole header in its error, and a timeout names the command."""
+        for ref in ("cmd:printf 'CANARY1\\nCANARY2\\n'", "cmd:printf 'CANARY1 CANARY2'", "cmd:printf 'CANARY1\\001x'",
+                    "cmd:printf 'CANARY1\\303\\251'", "cmd:printf 'CANARY1\\377'", "cmd:echo CANARY1 >&2; exit 3",
+                    "env:PROBE_READ_TOKEN"):
+            os.environ["PROBE_READ_TOKEN"] = "CANARY1\nCANARY2"
+            self.watch({"type": "bearer", "token": ref})
+            with self.assertRaises(RuntimeError, msg=ref) as e:
+                P.run_verb("gh-get", self.pid, {"path": "/repos/acme/widget"})
+            self.assertNotIn("CANARY", str(e.exception))
+        run, P.subprocess.run = P.subprocess.run, lambda cmd, **kw: run(cmd, **dict(kw, timeout=0.2))
+        try:
+            self.watch({"type": "bearer", "token": "cmd:: CANARY1; exec sleep 5"})
+            with self.assertRaisesRegex(RuntimeError, "no answer in 10 s") as e:
+                P.run_verb("gh-get", self.pid, {"path": "/repos/acme/widget"})
+        finally:
+            P.subprocess.run = run
+        self.assertNotIn("CANARY", "".join(traceback.format_exception(None, e.exception, e.exception.__traceback__)))
+        with open(os.path.join(self.state, "decide", "probe.log")) as f:
+            self.assertNotIn("CANARY", f.read())
+        self.assertEqual(_GH.seen, [])
+        self.watch({"type": "bearer", "token": "cmd:printf 'good-token\\n'"})  # control
+        P.run_verb("gh-get", self.pid, {"path": "/repos/acme/widget"})
+        self.assertEqual(_GH.seen[-1][2], "Bearer good-token")
 
     def test_unset_probe_token_fails_closed(self):
         os.environ["GH_TOKEN"] = "human-write-token"

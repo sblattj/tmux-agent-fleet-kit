@@ -166,38 +166,56 @@ def guard(allowed, verb):
         raise PermissionError("role %s can't %s" % (role(), verb))
 
 
-def good_row(line):
-    try:
-        r = json.loads(line)
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("status", "done") in C.PROBE_STATUS
+def _text(v):
+    return v is None or isinstance(v, str)
+
+
+def _texts(v):
+    return v is None or isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+# what the readers of a probe row rely on; a key may be missing
+ROW_KEYS = dict({k: _text for k in ("target", "lane", "cli", "what", "kind", "startedBy", "liveCall", "callItem",
+                                    "callThing", "summary", "callId", "eid")},
+                candidates=_texts, heard=lambda v: v is None or isinstance(v, dict) and all(map(_text, v.values())),
+                **{k: lambda v: v is None or isinstance(v, (str, int, float)) for k in ("startedAt", "endedAt",
+                                                                                      "lastSeenAt")})
+
+
+def parse_rows(data):
+    """(probe rows, damaged lines) in the bytes of probes.jsonl (#493)."""
+    good, bad = [], []
+    for ln in data.split(b"\n"):
+        if not ln.strip():
+            continue
+        try:
+            r = json.loads(ln.decode("utf-8"))
+        except (ValueError, RecursionError):
+            r = None
+        ok = (isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("status", "done") in C.PROBE_STATUS
+              and all(test(r.get(k)) for k, test in ROW_KEYS.items()))
+        (good if ok else bad).append(r if ok else ln)
+    return good, bad
 
 
 def _flock_rw(path, fn):
     """Run fn(rows) -> rows under an exclusive lock on a jsonl file; rewrite it with the result. Lines that are no
-    probe row are kept in <path>.damaged (#493)."""
+    probe row are kept, byte for byte, in <path>.damaged (#493)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a+") as f:
+    with open(path, "a+b") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
         try:
             f.seek(0)
-            rows, bad = [], []
-            for ln in f.read().split("\n"):
-                if ln.strip():
-                    if good_row(ln):
-                        rows.append(json.loads(ln))
-                    else:
-                        bad.append(ln)
+            rows, bad = parse_rows(f.read())
             out, res = fn(rows)
             if out is not None:
                 if bad:
                     fd = os.open(path + ".damaged", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                    with os.fdopen(fd, "a", encoding="utf-8") as d:
-                        d.write("".join(ln + "\n" for ln in bad))
+                    with os.fdopen(fd, "ab") as d:
+                        d.write(b"".join(ln + b"\n" for ln in bad))
                 f.seek(0)
                 f.truncate()
-                f.write("".join(json.dumps(r) + "\n" for r in out))
+                f.write("".join(json.dumps(r) + "\n" for r in out).encode("utf-8"))
                 f.flush()
             return res
         finally:
@@ -227,7 +245,16 @@ def _json_rw(path, fn):
 
 
 def rows():
-    return mesh._parse_lines_locked(paths()["rows"])  # _flock_rw rewrites in place; an unlocked read can see none
+    try:
+        f = open(paths()["rows"], "rb")
+    except FileNotFoundError:
+        return []
+    with f:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_SH)  # _flock_rw rewrites in place; an unlocked read can see none
+        except OSError:  # a filesystem without flock
+            pass
+        return parse_rows(f.read())[0]
 
 
 def row(pid):
@@ -254,6 +281,11 @@ def nuked():
         return d if isinstance(d, dict) else {}
     except (FileNotFoundError, ValueError):
         return {}
+
+
+def is_nuked(target, doc=None):
+    """GitHub names are case-insensitive, so Acme/Widget is nuked when acme/widget is."""
+    return target.lower() in {t.lower() for t in (nuked() if doc is None else doc)}
 
 
 def targets():
@@ -526,12 +558,15 @@ def resolve_ref(ref):
         if not v:
             raise RuntimeError("probe.auth env %s is not set" % arg)
         return v
-    if scheme == "keychain":
-        argv = ["security", "find-generic-password", "-s", arg, "-w"]
-        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=10)
-    else:
-        p = subprocess.run(arg, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-                           timeout=10)
+    # neither the command nor what it printed may reach an error: both can hold the credential
+    argv = ["security", "find-generic-password", "-s", arg, "-w"] if scheme == "keychain" else arg
+    try:
+        p = subprocess.run(argv, shell=scheme == "cmd", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("probe.auth %s reference gave no answer in 10 s" % scheme) from None
+    except (OSError, ValueError):
+        raise RuntimeError("probe.auth %s reference did not resolve" % scheme) from None
     v = (p.stdout or "").strip()
     if p.returncode != 0 or not v:
         raise RuntimeError("probe.auth %s reference did not resolve" % scheme)
@@ -555,7 +590,11 @@ def _auth_token(auth, where):
     ref = auth.get("token")
     if not ref:
         raise RuntimeError("%s has no token reference" % where)
-    return resolve_ref(ref)
+    tok = resolve_ref(ref)
+    if not re.fullmatch(r"[\x21-\x7e]+", tok):  # http.client would put the whole header in its error
+        raise RuntimeError("%s is not one token: it holds a space, a line break or another character no token has"
+                           % where)
+    return tok
 
 
 def probe_token(owner=None):
@@ -861,7 +900,7 @@ def start(target, cli="claude", what="", eid=None):
     ok, why = can_host(cli)
     if not ok:
         raise ValueError("cli %s can't host a probe lane: %s" % (cli, why))
-    if target in nuked():
+    if is_nuked(target):
         return None, "NUKED %s: not probed until `fleet probe resume %s`" % (target, target)
     t = iso()
     holder = {}
@@ -967,7 +1006,7 @@ def start_problem(candidates, statement, text, speaker="", clock="", cli="claude
         if not cands:
             return None, "NOT WORK %s: %s" % (", ".join(notw), H0.NO_WORK_NOTE)
     nk = nuked()
-    live = [c for c in cands if c not in nk]
+    live = [c for c in cands if not is_nuked(c, nk)]
     if not live:
         return None, "NUKED %s: not probed until `fleet probe resume`" % ", ".join(cands)
     ok, why = can_host(cli)
@@ -1030,7 +1069,7 @@ def due(start_them=False, cli="claude"):
     out = []
     for x in tg:
         name = x["target"]
-        if name in nk:
+        if is_nuked(name, nk):
             continue
         mine = [r for r in rs if r.get("target") == name]
         if any(r.get("status") in ("queued", "running") for r in mine):
@@ -1119,7 +1158,7 @@ def report(pid, found, summary="", quotes=None, url=None, solutions=None):
     tin, tout = lane_tokens(r["lane"])
     cid = None
     note = ""
-    if found and target in nuked():
+    if found and is_nuked(target):
         note = "target nuked: no call"
     elif found:
         sols = clean_solutions(solutions)
@@ -1189,7 +1228,7 @@ def nuke(target, call_id=None, verbatim="nuke", via_pick=False):
     t = iso()
 
     def put(doc):
-        if target in doc:
+        if is_nuked(target, doc):
             return None, False
         doc[target] = {"nukedAt": t, "callId": call_id}
         return doc, True
@@ -1204,10 +1243,9 @@ def resume(target):
     guard(("", "decide"), "resume probe targets")
 
     def drop(doc):
-        if target not in doc:
+        if not is_nuked(target, doc):
             return None, False
-        del doc[target]
-        return doc, True
+        return {t: v for t, v in doc.items() if t.lower() != target.lower()}, True
     if not _json_rw(paths()["nuked"], drop):
         raise ValueError("%s is not nuked" % target)
     log_decision("resume", target, verbatim="fleet probe resume %s" % target)

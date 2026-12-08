@@ -476,11 +476,11 @@ def problem_repos(doc, cfg, private, memo):
     lists = ([x["target"] for x in doc["items"] if x["kind"] == "target" and x["state"] != "dropped"],
              cfg["problemRepos"], H.accepted_repos(),
              [r for login in sorted(accounts) for r in A.repos_for(P.state(), login) or []])
-    nuked = {t.lower() for t in P.nuked()}
+    nuked = P.nuked()
     for repos in lists:
         out, held = {}, None
         for r in repos:
-            if not H.valid_target(r) or r.lower() in out or r.lower() in nuked or private(r):
+            if not H.valid_target(r) or r.lower() in out or P.is_nuked(r, nuked) or private(r):
                 continue
             try:
                 if readable(r, memo):
@@ -697,10 +697,9 @@ def begin(pass_, call_id, item_id, repos):
         if x["state"] not in ("waiting", "unreadable") or not (x.get("manual") or (v and v["open"])):
             return x
         twin = covered_by(doc, x, pass_.cfg)
-        nuked = {t.lower() for t in P.nuked()}
         if twin:
             x.update(state="covered", coveredBy=twin)
-        elif x["kind"] == "target" and x["target"].lower() in nuked:
+        elif x["kind"] == "target" and P.is_nuked(x["target"]):
             x["state"] = "nuked"
         elif not repos:
             x.update(state="unreadable", manual=False)
@@ -764,7 +763,7 @@ def settle(doc, x):
     if f["state"] == "stalled":
         send_once(doc, x, "line", mesh.desk_name(), "CALL-PROBE-STOPPED %s %s no progress for %d minutes partial=%s" % (
             f["id"], x["thing"], C.STALL_SEC // 60, "yes" if f["partial"] else "no"), "call-finding-" + x["id"])
-    elif f["found"] and x["candidates"][0] not in P.nuked():
+    elif f["found"] and not P.is_nuked(x["candidates"][0]):
         send_once(doc, x, "line", mesh.desk_name(), 'CALL-FINDING %s %s "%s"' % (
             f["id"], x["thing"], one_line(f["summary"], 300)), "call-finding-" + x["id"])
     send_once(doc, x, "done", mesh.orch_name(), "PROBE-DONE %s found=%s call=-" % (
@@ -828,7 +827,7 @@ def open_finding(finding_id):
             f["openedAt"] = P.iso()
             save(doc)
         target = x["candidates"][0]
-        if f["found"] and not f["decisionId"] and target not in P.nuked():
+        if f["found"] and not f["decisionId"] and not P.is_nuked(target):
             mark = "(finding %s)" % finding_id
             cid = next((d.get("id") for d in mesh.decisions() if mark in str(d.get("question"))), None)
             sols = f["solutions"]
@@ -1081,9 +1080,10 @@ class Pass:
         """probes.jsonl lines that don't parse are kept in probes.jsonl.damaged (_flock_rw); ROUTE hears of each once."""
         path = P.paths()["rows"]
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                if any(ln.strip() and not P.good_row(ln) for ln in f):
-                    P._flock_rw(path, lambda rs: (rs, None))
+            with open(path, "rb") as f:
+                bad = P.parse_rows(f.read())[1]
+            if bad:  # or half of a row that is being written: _flock_rw reads it again under the lock
+                P._flock_rw(path, lambda rs: (rs, None))
             with open(path + ".damaged", "rb") as f:
                 lines = [ln for ln in f.read().split(b"\n") if ln.strip()]
         except FileNotFoundError:
