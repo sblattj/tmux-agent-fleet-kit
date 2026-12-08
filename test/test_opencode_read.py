@@ -24,6 +24,9 @@ class Session(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        if self.path == "/log":  # the idle check's marker: OpenCode writes it to its own log file
+            self.server.oclog("message=" + body["message"])
+            return self.send(True)
         if self.server.drop:
             self.send_response(500)
         else:
@@ -78,6 +81,18 @@ class Server(loopback_httpd.ThreadingServer):
         loopback_httpd.ThreadingServer.__init__(self, ("127.0.0.1", 0), Session)
         self.log, self.gets, self.drop, self.broken = [], [], False, False
         self.slow, self.extra, self.gone = None, {}, threading.Event()
+
+    def serve_idle_check(self, home):
+        """What the idle check reads besides /session/status: the server's directory and its log, which names each directory
+        it has loaded. No /api/session/active here: a 404, as from a version without it."""
+        self.logfile = os.path.join(home, ".local", "share", "opencode", "log", "opencode.log")
+        os.makedirs(os.path.dirname(self.logfile))
+        self.extra["/path"] = {"directory": "/work"}
+        self.oclog('message="creating instance" directory=/work')
+
+    def oclog(self, rest):
+        with open(self.logfile, "a") as f:
+            f.write("timestamp=2026-01-01T00:00:00.000Z level=INFO run=abc12345 %s\n" % rest)
 
     def add(self, role, parts, **info):
         mid = "msg_%04d" % (len(self.log) + 1)
@@ -429,6 +444,7 @@ class OpenCodeRead(MeshBase):
         self.roster = {"oc": dict(self.roster["oc"], role="worker")}
         with open(os.path.join(self.state, "roster.json"), "w") as f:
             json.dump(self.roster, f)
+        self.oc.serve_idle_check(os.path.join(self.tmp, "nohost-home"))  # tick()'s HOME
         mesh.deliver("alpha", "oc", "one more thing")
         self.oc.reply(parts=TOOL, completed=False)
         self.oc.extra["/session/ses_abc"] = {"id": "ses_abc", "title": "\u2713 goal", "time": {"updated": time.time() * 1000}}
