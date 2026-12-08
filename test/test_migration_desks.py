@@ -23,9 +23,10 @@ from own_tmux import kill_own_tmux  # noqa: E402
 OLD = ("WATCH", "LEARN", "LISTEN", "BROWSE")
 
 CLAUDE = r'''#!/usr/bin/env bash
-n=; prev=
-for a in "$@"; do [ "$prev" = -n ] && n=$a; prev=$a; done
+n=; s=; prev=
+for a in "$@"; do case $prev in -n) n=$a ;; --session-id|--resume) s=$a ;; esac; prev=$a; done
 echo "$n $*" >> "@TMP@/starts"
+printf '{"pid":%s,"sessionId":"%s"}' $$ "$s" > "@TMP@/claude/sessions/$$.json"
 sleep 601 &
 printf '> '
 while :; do
@@ -185,6 +186,11 @@ class Case(unittest.TestCase):
         (self.tmp / "claude/sessions" / f"{desk}.json").write_text(
             json.dumps({"pid": 1, "sessionId": self.roster()[desk]["session_id"], "status": value}))
 
+    def session_file(self, desk):
+        """The file that DESK's stub wrote at its start."""
+        session = self.roster()[desk]["session_id"]
+        return [path for path in (self.tmp / "claude/sessions").glob("[0-9]*.json") if session in path.read_text()][-1]
+
     def sessions(self):
         """Without INBOX, which the update starts and the rollback removes: class Inbox."""
         return {desk: row["session_id"] for desk, row in self.roster().items() if desk != "INBOX"}
@@ -204,6 +210,36 @@ class Case(unittest.TestCase):
 
     def phase(self):
         return self.get("migration-1.0/journal.json").get("phase")
+
+
+class CantComeBack(Case):
+    """A desk that could not be resumed is not stopped: nothing has changed yet, and the message names the way out."""
+    modules = "fleet_migration_save fleet_migration_desks fleet_migration_desks:late_units"
+    desks = "route,watch"
+
+    def test_refused_before_anything_changed(self):
+        roster = self.state / "roster.json"
+        for desk in ("WATCH", "ROUTE"):
+            session, file = self.roster()[desk]["session_id"], self.session_file(desk)
+            transcript = self.tmp / f"claude/projects/slug/{session}.jsonl"
+            no_id = {**self.roster(), desk: {**self.roster()[desk], "session_id": None}}
+            swapped = json.dumps({**json.loads(file.read_text()), "sessionId": "another-one"})
+            for path, text, why in (
+                    (roster, json.dumps(no_id), f"{desk} has no session id .*fleet stop {desk} and fleet desks up --only {desk}"),
+                    (transcript, None, f"{desk}'s transcript {session}.jsonl is gone"),
+                    (file, swapped, f"{desk} runs session another-one, .*{session}; .*fleet desks restart {desk}"),
+                    (file, None, f"{desk} has no session file .*fleet desks restart {desk}")):
+                with self.subTest(desk=desk, why=why):
+                    good, panes = path.read_text(), self.panes()
+                    path.unlink() if text is None else path.write_text(text)
+                    self.refused(why, "dry_run")
+                    self.refused(why)
+                    self.assertEqual((self.panes(), self.get("desks-off.json")), (panes, {}))
+                    path.write_text(good)
+        self.ok()  # the control: the same desks with everything in place
+        self.assertEqual((self.live("WATCH"), self.live("ROUTE")), (False, True))
+        self.ok("rollback")
+        self.assertTrue(self.live("WATCH"))
 
 
 class Close(Case):

@@ -7,12 +7,14 @@ A closed desk keeps its roster row, its session and its files. What makes it ret
 (lib/fleet_desks_retired.py), which also keeps the entry from before, so going back knows whether the human had already
 turned the desk off.
 """
+import glob
 import json
 import os
 import re
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager, suppress
+from pathlib import Path
 
 import fleet_desks_off
 import fleet_live_nudge
@@ -182,17 +184,53 @@ def same_session(ctx, desk, session):
     return pane_state(ctx, desk) == owner.OWN and row(ctx, desk).get("session_id") == session
 
 
-def above():
-    """[(pid, command)] of the processes this one runs under, nearest first."""
+def processes():
+    """{pid: (parent, command)}"""
     out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], stdout=subprocess.PIPE, text=True, errors="replace", timeout=20,
                          check=True).stdout
-    table = {int(pid): (int(up), command) for pid, up, command in
-             ((ln.split(None, 2) + [""])[:3] for ln in out.splitlines() if ln.strip())}
+    return {int(pid): (int(up), command) for pid, up, command in
+            ((ln.split(None, 2) + [""])[:3] for ln in out.splitlines() if ln.strip())}
+
+
+def above():
+    """[(pid, command)] of the processes this one runs under, nearest first."""
+    table = processes()
     found, pid = [], table.get(os.getpid(), (0, ""))[0]
     while pid > 1 and pid in table:
         found.append((pid, table[pid][1]))
         pid = table[pid][0]
     return found
+
+
+def pane_sessions(ctx, desk, home):
+    """The session ids that Claude's own files name for the processes in DESK's pane."""
+    top = (ctx.tmux("display-message", "-p", "-t", row(ctx, desk)["pane"], "#{pane_pid}") or "").strip()
+    table, new, found = processes(), {int(top)} if top.isdigit() else set(), set()
+    while new:
+        for pid in new:
+            with suppress(OSError, ValueError, AttributeError):
+                found.add(json.loads((home / "sessions" / f"{pid}.json").read_text()).get("sessionId"))
+        new = {pid for pid, (up, _) in table.items() if up in new}
+    return found - {None}
+
+
+def check_session(ctx, desk):
+    """Refuse to stop a live DESK that could not come back on the session it runs now."""
+    found = row(ctx, desk)
+    session = found.get("session_id")
+    anew = f"run fleet stop {desk} and fleet desks up --only {desk}, which starts it on a new session, {AGAIN}"
+    if not session:
+        raise core.Refusal(f"{desk} has no session id in the roster, so it could not come back; {anew}")
+    if (found.get("cli") or "claude") != "claude":
+        return
+    home = Path(ctx.env.get("FLEET_CLAUDE_HOME") or ctx.env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    if not any(home.glob(f"projects/*/{glob.escape(session)}.jsonl")):
+        raise core.Refusal(f"{desk}'s transcript {session}.jsonl is gone, so it could not come back; {anew}")
+    runs = pane_sessions(ctx, desk, home)
+    if session not in runs:
+        what = f"runs session {', '.join(sorted(runs))}" if runs else "has no session file that shows what it runs"
+        raise core.Refusal(f"{desk} {what}, and the roster has {session}; let it write down what it still needs, run "
+                           f"fleet desks restart {desk}, which goes back to the roster's session, {AGAIN}")
 
 
 def started_here(ctx, desk):
@@ -220,6 +258,8 @@ class Restart(core.Unit):
         if found.get("session_id") != self.plan["session"]:
             raise core.Refusal(f"{desk} is on another session than when the update began; run fleet update --rollback, "
                                "then the update again")
+        if is_live(self.ctx, desk):
+            check_session(self.ctx, desk)
         why = running_work(self.ctx, desk)
         if why:
             raise core.Refusal(f"{why}, {AGAIN}")
@@ -236,6 +276,8 @@ class Restart(core.Unit):
 
 
 def restart_now(ctx, desk):
+    if is_live(ctx, desk):
+        check_session(ctx, desk)
     why = running_work(ctx, desk)
     if why:
         raise core.Refusal(f"{why}, {AGAIN}")
@@ -288,6 +330,7 @@ class Close(core.Unit):
             raise core.Refusal(f"{desk} is marked {found['status']} but its pane is still open; close that pane, {AGAIN}")
         if started_here(self.ctx, desk):
             raise core.Refusal(f"the update closes {desk} and was started in its pane; start it in a plain shell or in ROUTE")
+        check_session(self.ctx, desk)
         why = running_work(self.ctx, desk)
         if why:
             raise core.Refusal(f"{why}, {AGAIN}")
