@@ -6,6 +6,7 @@ One list, one state per message: drafted, verified, staged, sent, dropped, stale
 for that exact message: off by default, and a peer message or a stage request never counts.
 
   fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
+                                    [--app APP] [--attachment FILE ... | --clear-attachments]
         record a draft (state drafted). With text, the body is kept locally (mode 600) and only its sha256 goes in
         the ledger and log. Guard: a chat that already holds another open draft (drafted, verified or staged) is
         refused with an ASK line, exit 3, instead of overwriting it: --join OLD drops OLD into ID, --separate keeps
@@ -20,27 +21,22 @@ for that exact message: off by default, and a peer message or a stage request ne
   fleet outbox show ID [--json]
   fleet outbox sync [--json]        reconcile against the chat app through the adapter: states, sent message ids,
                                     duplicates in one chat, compose-box text no draft owns, replies since staging
-  fleet outbox approve ID --words "<the human's words>" [--by WHO] [--decision DID]
-                                    the human typed "send" for this message (OUTBOX or the human's shell only, read
-                                    from the process ancestry and roster, not FLEET_ROLE: see require_sender). A
-                                    single-use approval bound to the message's current hash; the words must contain
-                                    "send". Logged with the words: who, when, which message
-  fleet outbox send ID              refused unless outbox.json send.enabled is true, the caller is OUTBOX or the
-                                    human's shell, and an unused approval matches the message's current hash. Runs
-                                    send.command, marks the message sent with the message id it prints
+  fleet outbox preview ID             DECIDE prints the numbered, masked draft and opaque version (JSON)
+  fleet outbox approve ID --version V --words "<the human's words>" [--by WHO] [--decision DID]
+                                    DECIDE relays the human's exact "send NUMBER" for the displayed version
+  fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter
   fleet outbox log [--json]         the append-only log: ids and hashes, never bodies
   fleet outbox config               the resolved config (send on or off, adapter commands)
 
 Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/outbox.json:
   {"adapter": {"format": "fleet"|"whosaid", "list": [argv], "stage": [argv, "{id}"], "reconcile": [argv]},
-   "send": {"enabled": false, "command": [argv, "{id}", "{approval}", "{approval_file}"], "unconfirmed_exit": [3]}}
+   "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"], "unconfirmed_exit": [3]}}
   The send command's last stdout line may be JSON with messageId|message_id|mid. An exit code in unconfirmed_exit means
   it pressed send but could not confirm: the message is marked sent with flag send-unconfirmed (never retried).
-  {approval_file} is a JSON file {id, hash, words, by, decision_id, at, approval} written by approve.
+  {approval_file} points to the approved snapshot receipt, valid for the duration of the send command.
   No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json has a whosaid example.
 State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md).
-Env: FLEET_STATE, FLEET_ROLE (can refuse, never grants), FLEET_NAME, CODEX_THREAD_ID / CODEX_SESSION_ID (set: a codex
-session, so an empty FLEET_ROLE is not the human's shell; issue #175), FLEET_NOW (a fixed clock, tests),
+Env: FLEET_STATE, FLEET_ROLE (can refuse, never grants), FLEET_NAME, FLEET_NOW (a fixed clock, tests),
 FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
 """
 import argparse
@@ -53,6 +49,8 @@ import stat
 import subprocess
 import sys
 import time
+import tempfile
+from pathlib import Path
 import uuid
 
 STATE = os.environ.get("FLEET_STATE") or os.path.join(
@@ -67,12 +65,7 @@ LOCK = os.path.join(ODIR, ".lock")
 STATES = ("drafted", "verified", "staged", "sent", "dropped", "stale")
 OPEN = ("drafted", "verified", "staged", "stale")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
-SEND_WORD = re.compile(r"\bsend\b", re.I)
-# FLEET_ROLE values that don't refuse at once. The env alone never grants: require_sender() also checks the
-# process ancestry against the roster (issue #165)
-SENDER_ROLES = ("outbox", "")
-# env codex sets in every shell it spawns: an empty FLEET_ROLE with one of these is a codex agent, not the human
-CODEX_SESSION_VARS = ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
+SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox"}
 
 
 class Fail(Exception):
@@ -145,7 +138,8 @@ def load_config():
         raise Fail("outbox config %s: send.unconfirmed_exit must be a list of exit codes > 0" % p)
     return {"path": p, "exists": os.path.exists(p), "adapter": {"format": ad.get("format", "fleet"),
             "list": ad.get("list"), "stage": ad.get("stage"), "reconcile": ad.get("reconcile")},
-            "send": {"enabled": enabled, "command": cmd if enabled else None, "unconfirmed_exit": unc}}
+            "send": {"enabled": enabled, "snapshot": sd.get("snapshot") is True,
+                     "command": cmd if enabled else None, "unconfirmed_exit": unc}}
 
 
 # ---- storage ------------------------------------------------------------------------------------------------
@@ -186,10 +180,13 @@ def save_ledger(d):
     os.replace(tmp, LEDGER)
 
 
-def append(path, row):
+def append(path, row, *, durable=False):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "a") as f:
         f.write(json.dumps(row, sort_keys=True) + "\n")
+        if durable:
+            f.flush()
+            os.fsync(f.fileno())
 
 
 def read_jsonl(path):
@@ -259,7 +256,7 @@ def set_state(m, st):
 #      recorded pid (codex, opencode, kiro, agy) is named by its roster "pane": the tmux pane id of the chain's pane
 #      process, asked of the tmux server itself (/proc TMUX_PANE on Linux, lsof's socket + list-panes elsewhere; macOS
 #      ps -E can't read a /bin/sh pane's env), and that process must be the lane's own launch script (a pane id can be
-#      another lane's after a tmux restart, issue #388). Only a lane whose roster role is outbox may approve or send;
+#      another lane's after a tmux restart, issue #388). the roster role decides which send operation the lane may perform;
 #   3. every ancestor's launch env (ps -E): a FLEET_ROLE there is fleet evidence. It can only refuse, never grant, so
 #      `env -u FLEET_ROLE` (the parent lane still has it) and `FLEET_ROLE=outbox` (no outbox lane above) both fail;
 #   4. a pane of the fleet's tmux server (a server that also hosts a live roster lane) that is no lane is not the
@@ -277,15 +274,6 @@ PANE_ID = re.compile(r"^%\d+$")
 
 def caller_role():
     return os.environ.get("FLEET_ROLE", "")
-
-
-def codex_session():
-    """The codex session id when this process runs inside a codex tool call, else "". Codex (0.166.0, PROVEN) sets
-    CODEX_THREAD_ID and CODEX_SESSION_ID in every shell it spawns, bypass mode included."""
-    for k in CODEX_SESSION_VARS:
-        if os.environ.get(k):
-            return os.environ[k]
-    return ""
 
 
 def _ps(args):
@@ -339,11 +327,12 @@ def _launch_envs(pids):
             if procfs:  # it vanished while we traced it: fail closed like _chain
                 raise OSError("pid %d vanished while reading its environment" % pid)
             rest.append(pid)
-    if rest:
-        for ln in _ps(["-wwE", "-o", "pid=,command=", "-p", ",".join(str(p) for p in rest)]).splitlines():
-            f = ln.strip().split(None, 1)
-            if f and f[0].isdigit():
-                out[int(f[0])] = f[1] if len(f) > 1 else ""
+    # Darwin ps -E can stall on a multi-PID query even when each PID responds on its own.
+    for pid in rest:
+        line = _ps(["-wwE", "-o", "pid=,command=", "-p", str(pid)]).strip()
+        fields = line.split(None, 1)
+        if fields and fields[0] == str(pid):
+            out[pid] = fields[1] if len(fields) > 1 else ""
     return out
 
 
@@ -449,7 +438,7 @@ def _pane_lane(pane_pid, rows):
 
 
 def resolve_caller():
-    """(kind, detail): kind is "outbox" (the OUTBOX lane), "human" (no fleet evidence) or "lane" (anything else)."""
+    """Resolve a privileged desk from ancestry and the live roster."""
     table = _proc_table()
     chain = _chain(os.getpid(), table)
     by_pid, by_pane = _live_lanes(table)
@@ -477,17 +466,17 @@ def resolve_caller():
                     return "lane", "it runs in pane %s, which the roster gives to %s but which does not run its launch " \
                                    "script" % (pid_, ", ".join(sorted(w[0] for w in by_pane[pid_])))
     envs = _env_roles(chain[:chain.index(top) + 1] if top else chain)
-    seen = sorted({r.strip("'\";") for rs in envs.values() for r in rs}, key=lambda r: (r.lower() == "outbox", r))
+    seen = sorted({r.strip("'\";") for rs in envs.values() for r in rs}, key=str.lower)
     if who:
         name, role = who
-        if role != "outbox":
+        if role not in ("decide", "outbox"):
             return "lane", "it runs under lane %s (roster role %s, pid %d)" % (name, role or "none", top)
-        bad = [r for r in seen if r.lower() != "outbox"]
+        bad = [r for r in seen if r.lower() != role]
         if bad:
-            return "lane", "it runs under OUTBOX lane %s but a process in between was launched as %s" % (name, bad[0])
-        return "outbox", "OUTBOX lane %s (pid %d)" % (name, top)
+            return "lane", "it runs under %s but an ancestor was launched as %s" % (name, bad[0])
+        return role, "%s lane %s (pid %d)" % (role.upper(), name, top)
     if seen:
-        return "lane", "an ancestor process was launched with FLEET_ROLE=%s and no live OUTBOX lane is above it" % seen[0]
+        return "lane", "an ancestor process was launched with FLEET_ROLE=%s and no authorized desk is above it" % seen[0]
     if server and server in fleet_servers:
         return "lane", "it runs in a pane of the fleet's tmux server (pid %d, which hosts live lanes) that is no " \
                        "lane" % server
@@ -495,26 +484,16 @@ def resolve_caller():
 
 
 def require_sender(verb):
-    r = caller_role()
-    # issue #175: an empty role means the human's own shell, but not inside a codex session. A codex lane that drops
-    # FLEET_ROLE (`env -u FLEET_ROLE ...`) would otherwise pass as the human; codex profiles have no deny list of their
-    # own and the execpolicy rule only matches the plain command, so this check fails closed.
-    if r == "" and codex_session():
-        raise Fail("%s: FLEET_ROLE is empty inside a codex session (%s), so this is not the human's own shell; only "
-                   "OUTBOX or the human's own shell may %s. Hand the draft to OUTBOX with fleet outbox add and "
-                   "peer_send" % (verb, codex_session(), verb))
-    if r not in SENDER_ROLES:
-        raise Fail("%s: only OUTBOX or the human's own shell may %s (this lane's role is %s); hand the draft to "
-                   "OUTBOX with fleet outbox add and peer_send" % (verb, verb, r))
+    required = SEND_ROLES[verb]
+    role = caller_role()
+    if role and role != required:
+        raise Fail("%s: requires the live %s desk" % (verb, required.upper()))
     try:
         kind, why = resolve_caller()
-    except (OSError, subprocess.SubprocessError) as e:
-        raise Fail("%s: could not tell who is calling (%s), so no; run it from OUTBOX or the human's own shell"
-                   % (verb, e))
-    if kind == "lane" or (r == "outbox" and kind != "outbox"):
-        raise Fail("%s: only OUTBOX or the human's own shell may %s, and %s (FLEET_ROLE in the env is not trusted); "
-                   "hand the draft to OUTBOX with fleet outbox add and peer_send" % (verb, verb, why))
-    return kind
+    except (OSError, subprocess.SubprocessError):
+        raise Fail("%s: could not resolve the calling desk" % verb)
+    if kind != required:
+        raise Fail("%s: requires the live %s desk (%s)" % (verb, required.upper(), why))
 
 
 # ---- adapter ------------------------------------------------------------------------------------------------
@@ -589,6 +568,13 @@ def cmd_add(a):
     sha = hashlib.sha256(text.encode()).hexdigest() if text is not None else (a.sha or None)
     if a.sha and text is not None and a.sha != sha:
         raise Fail("--sha does not match the text's sha256")
+    metadata = {}
+    if a.app is not None:
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", a.app):
+            raise Fail("--app needs a lowercase app identifier")
+        metadata["app"] = a.app
+    if a.attachment is not None or a.clear_attachments:
+        metadata["attachments"] = [os.path.abspath(path) for path in (a.attachment or [])]
     with Locked():
         d = load_ledger()
         cur = d.get(a.id)
@@ -610,15 +596,18 @@ def cmd_add(a):
             with os.fdopen(fd, "w") as f:
                 f.write(text)
         if cur:
-            changed = sha and sha != cur.get("sha")
-            cur.update({"chat": a.chat, "topic": a.topic or cur.get("topic")})
+            changed = (bool(sha and sha != cur.get("sha")) or a.chat != cur.get("chat")
+                       or any(cur.get(key) != value for key, value in metadata.items()))
+            cur.update(chat=a.chat, topic=a.topic or cur.get("topic"), **metadata)
             if changed:
-                cur["sha"] = sha
+                if sha:
+                    cur["sha"] = sha
+                cur["sendRevision"] = uuid.uuid4().hex
                 set_state(cur, "stale" if cur["state"] in ("staged", "verified") else "drafted")
             m, ev = cur, "update"
         else:
             m = {"id": a.id, "chat": a.chat, "topic": a.topic, "sha": sha, "from": a.from_ or who(),
-                 "createdAt": iso(), "updatedAt": iso(), "state": "drafted"}
+                 "createdAt": iso(), "updatedAt": iso(), "state": "drafted", **metadata}
             d[a.id] = m
             ev = "add"
         if a.join:
@@ -754,6 +743,8 @@ def cmd_sync(a):
                 if r["state"] == "sent":
                     m.setdefault("sentAt", iso())
                     m.setdefault("sentBy", "reconciled")
+            if any(r.get(k) is not None and r[k] != m.get(k) for k in ("chat", "sha", "threadId")):
+                m["sendRevision"] = uuid.uuid4().hex
             for k in ("chat", "topic", "sha", "stagedSha", "stagedAt", "threadId", "line", "messageId", "from",
                       "replied", "flag"):
                 if r.get(k) is not None:
@@ -790,78 +781,156 @@ def cmd_sync(a):
     return 0
 
 
-def cmd_approve(a):
-    require_sender("approve")
-    words = (a.words or "").strip()
-    if not SEND_WORD.search(words):
-        raise Fail("approve: the human's words must say send (got %r); a stage request or a peer message never "
-                   "counts" % words)
+# Send adapters are trusted local programs. They receive the approved input in a
+# private, short-lived snapshot so edits to source files cannot change an in-flight send.
+def send_payload(m, cfg):
+    if m["state"] not in ("verified", "staged") or m.get("orphan"):
+        raise Fail("send requires a verified or staged draft")
+    if not (m.get("app") and m.get("chat")):
+        raise Fail("send requires an explicit app and destination")
+    try:
+        body = Path(body_path(m["id"])).read_bytes()
+        text = body.decode("utf-8")
+        files = [(Path(path).name, Path(path).read_bytes()) for path in m.get("attachments", [])]
+    except (OSError, UnicodeError):
+        raise Fail("cannot read the full draft and its attachments")
+    digest = hashlib.sha256(body).hexdigest()
+    if digest != m.get("sha"):
+        raise Fail("draft body differs from its ledger hash; refresh and verify it")
+    binding = {
+        "id": m["id"], "number": m["sendNumber"], "revision": m.get("sendRevision"),
+        "hash": digest, "app": m["app"], "destination": m["chat"], "threadId": m.get("threadId"),
+        "attachments": [{"name": name, "hash": hashlib.sha256(data).hexdigest()} for name, data in files],
+    }
+    encoded = json.dumps([binding, cfg["send"]], sort_keys=True, separators=(",", ":")).encode()
+    return binding, text, files, hashlib.sha256(encoded).hexdigest()
+
+
+def mask_preview(value):
+    value = re.sub(
+        r"(?im)(\b(?:password|passphrase|pin|(?:verification |security |one[- ]time |access )?code|otp)"
+        r"\b[ \t]*(?:is\b|[:=])[ \t]*)(?:[^\r\n]+|\r?\n[ \t]*[^\r\n]+)",
+        r"\1[masked]", value,
+    )
+    return re.sub(r"(?<!\d)\d{6,8}(?!\d)", "[masked]", value)
+
+
+def cmd_preview(a):
+    require_sender("preview")
+    cfg = load_config()
     with Locked():
-        d = load_ledger()
-        m = get(d, a.id)
-        if m["state"] not in ("verified", "staged"):
-            raise Fail("approve: %s is %s; only a verified or staged message can be approved" % (a.id, m["state"]))
-        if not m.get("sha"):
-            raise Fail("approve: %s has no content hash, so an approval could not be bound to its text" % a.id)
-        aid = "ap-" + uuid.uuid4().hex[:10]
-        row = {"approval": aid, "id": a.id, "sha": m["sha"], "words": words, "by": a.by or "human",
-               "decision": a.decision or aid, "recordedBy": who(), "at": iso(), "used": False}
-        append(APPROVALS, row)
-        # the approval file a send adapter reads ({approval_file}): whosaid's --approval-file field names
-        os.makedirs(os.path.join(ODIR, "approvals"), mode=0o700, exist_ok=True)
-        fd = os.open(approval_path(aid), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump({"id": a.id, "hash": m["sha"], "words": words, "by": row["by"], "decision_id": row["decision"],
-                       "at": row["at"], "approval": aid}, f, indent=1)
-        log("approve", m, approval=aid, words=words, approvedBy=row["by"])
-    print("OK approval %s for %s (sha %s): %s" % (aid, a.id, m["sha"][:12], words))
+        ledger = load_ledger()
+        m = get(ledger, a.id)
+        if "sendNumber" not in m:
+            m["sendNumber"] = 1 + max((row.get("sendNumber", 0) for row in ledger.values()), default=0)
+        binding, text, _, fingerprint = send_payload(m, cfg)
+        shown = m.get("sendPreview") or {}
+        if shown.get("fingerprint") != fingerprint:
+            shown = {"fingerprint": fingerprint, "version": uuid.uuid4().hex}
+            m["sendPreview"] = shown
+            save_ledger(ledger)
+        print(json.dumps({
+            "id": a.id, "number": binding["number"], "version": shown["version"],
+            "app": mask_preview(binding["app"]), "destination": mask_preview(binding["destination"]),
+            "threadId": mask_preview(binding["threadId"]) if binding["threadId"] else None,
+            "text": mask_preview(text),
+            "attachments": [mask_preview(item["name"]) for item in binding["attachments"]],
+        }))
     return 0
 
 
-def approval_path(aid):
-    return os.path.join(ODIR, "approvals", aid + ".json")
+def read_send_approvals():
+    try:
+        with open(APPROVALS) as f:
+            rows = []
+            for line in f:
+                row = json.loads(line)
+                if not line.endswith("\n") or not isinstance(row, dict):
+                    raise ValueError("invalid approval record")
+                rows.append(row)
+            return rows
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        raise Fail("cannot read the complete approval history; reconcile delivery before sending")
 
 
-def live_approval(mid, sha):
-    rows_ = read_jsonl(APPROVALS)
-    used = {r.get("approval") for r in rows_ if r.get("used")}
-    for r in reversed(rows_):
-        if r.get("id") == mid and not r.get("used") and r.get("approval") not in used:
-            return r if r.get("sha") == sha else {"stale": r}
-    return None
+def cmd_approve(a):
+    require_sender("approve")
+    cfg = load_config()
+    with Locked():
+        m = get(load_ledger(), a.id)
+        shown = m.get("sendPreview")
+        if not shown or shown["version"] != a.version:
+            raise Fail("approve: show the current preview in DECIDE first")
+        binding, _, _, fingerprint = send_payload(m, cfg)
+        if shown["fingerprint"] != fingerprint:
+            raise Fail("approve: draft changed; show a fresh preview in DECIDE")
+        words = "send %d" % binding["number"]
+        if a.words != words:
+            raise Fail("approve: expected %s from the human in DECIDE" % words)
+        if any(r.get("id") == a.id and r.get("version") == a.version for r in read_send_approvals()):
+            raise Fail("approve: this version already has an approval")
+        aid = "ap-" + uuid.uuid4().hex
+        row = {"approval": aid, **binding, "version": a.version, "fingerprint": fingerprint,
+               "words": words, "by": "human", "decision_id": a.decision or aid, "at": iso(), "used": False}
+        append(APPROVALS, row, durable=True)
+        log("approve", m, approval=aid, words=words, approvedBy=row["by"])
+    print("OK approval %s for %s: %s" % (aid, a.id, words))
+    return 0
+
+
+def live_approval(mid, shown, fingerprint):
+    rows = [r for r in read_send_approvals() if r.get("id") == mid and r.get("version")]
+    if any(r.get("used") for r in rows):
+        raise Fail("send: a previous attempt is spent; reconcile delivery before any further send")
+    for row in reversed(rows):
+        if row["version"] == shown["version"] and row["fingerprint"] == fingerprint:
+            return row
+    raise Fail("send: no current approval; show the current preview and obtain send in DECIDE")
 
 
 def cmd_send(a):
     require_sender("send")
     cfg = load_config()
     if not cfg["send"]["enabled"]:
-        raise Fail("send is off (%s send.enabled is not true): stage it and the human presses send in the chat app"
-                   % cfg["path"])
+        raise Fail("send is off: stage it and have the human send in the chat app")
+    if not (cfg["send"]["snapshot"] and any("{approval_file}" in arg for arg in cfg["send"]["command"])):
+        raise Fail("send adapter must accept the approved snapshot via {approval_file}")
     with Locked():
         d = load_ledger()
         m = get(d, a.id)
-        if m["state"] not in ("verified", "staged"):
-            raise Fail("send: %s is %s; only a verified or staged message is sent" % (a.id, m["state"]))
-        ap = live_approval(a.id, m.get("sha"))
-        if not ap:
-            raise Fail("send: no approval for %s; the human types send for this message in OUTBOX first "
-                       "(fleet outbox approve %s --words ...)" % (a.id, a.id))
-        if "stale" in ap:
-            raise Fail("send: the approval %s was for sha %s but %s is now %s; ask the human again"
-                       % (ap["stale"]["approval"], ap["stale"]["sha"][:12], a.id, (m.get("sha") or "-")[:12]))
-        # spend the approval before running the command, so a crash can never send twice on one approval
-        append(APPROVALS, {"approval": ap["approval"], "id": a.id, "sha": m["sha"], "used": True, "at": iso()})
-        log("send-start", m, approval=ap["approval"], words=ap["words"])
-    unconfirmed = tuple(cfg["send"].get("unconfirmed_exit") or ())
-    try:
-        rc, out = run_adapter(cfg["send"]["command"], mid=a.id, approval=ap["approval"],
-                              approval_file=approval_path(ap["approval"]), ok=(0,) + unconfirmed, with_rc=True)
-    except Fail as e:
-        # the approval stays spent: a failed send may still have reached the chat, so a retry needs a new "send"
-        with Locked():
-            log("send-failed", load_ledger().get(a.id, m), approval=ap["approval"])  # no adapter text: it may quote the body
-        raise Fail("%s; approval %s is spent, so a retry needs the human's send again (check the chat first)"
-                   % (e, ap["approval"]))
+        shown = m.get("sendPreview")
+        if not shown:
+            raise Fail("send: show the current preview in DECIDE first")
+        _, text, files, fingerprint = send_payload(m, cfg)
+        if shown["fingerprint"] != fingerprint:
+            raise Fail("send: draft changed; show a fresh preview in DECIDE")
+        ap = live_approval(a.id, shown, fingerprint)
+        unconfirmed = tuple(cfg["send"]["unconfirmed_exit"])
+        with tempfile.TemporaryDirectory(prefix="send-", dir=ODIR) as directory:
+            snapshot = Path(directory)
+            body = snapshot / "body"
+            body.write_bytes(text.encode("utf-8"))
+            attachments = []
+            for index, (name, data) in enumerate(files):
+                path = snapshot / ("attachment-%d" % index)
+                path.write_bytes(data)
+                attachments.append({**ap["attachments"][index], "path": str(path)})
+            receipt = snapshot / "approval.json"
+            receipt.write_text(json.dumps({**ap, "body_file": str(body), "attachments": attachments}))
+            append(APPROVALS, {**ap, "used": True}, durable=True)
+            log("send-start", m, approval=ap["approval"], words=ap["words"])
+            try:
+                rc, out = run_adapter(cfg["send"]["command"], mid=a.id, approval=ap["approval"],
+                                      approval_file=str(receipt), ok=(0,) + unconfirmed, with_rc=True)
+            except Fail:
+                log("send-failed", m, approval=ap["approval"])
+                raise Fail("send adapter failed; approval is spent. Check whether the message arrived.")
+        return record_send(d, m, ap, rc, out, unconfirmed)
+
+
+def record_send(d, m, ap, rc, out, unconfirmed):
     # the message id: the last stdout line as JSON (whosaid prints {..., "mid": ...} last), else a bare id-shaped line
     mid_ = None
     last = (out.strip().splitlines() or [""])[-1].strip()
@@ -873,17 +942,14 @@ def cmd_send(a):
         if re.fullmatch(r"[\w:@.#/-]{1,200}", last):
             mid_ = last
     unconf = rc in unconfirmed and rc != 0
-    with Locked():
-        d = load_ledger()
-        m = d[a.id]
-        set_state(m, "sent")
-        m.update({"messageId": mid_, "sentAt": iso(), "sentBy": "outbox", "approval": ap["approval"]})
-        if unconf:  # the command pressed send but could not confirm it landed: sent, never retried, check the chat
-            m["flag"] = "send-unconfirmed"
-        save_ledger(d)
-        log("sent", m, approval=ap["approval"], words=ap["words"], messageId=mid_, unconfirmed=unconf or None)
-    print("%s sent %s (message %s) on approval %s: %s" % ("WARN unconfirmed:" if unconf else "OK", a.id, mid_ or "?",
-                                                         ap["approval"], ap["words"]))
+    set_state(m, "sent")
+    m.update({"messageId": mid_, "sentAt": iso(), "sentBy": "outbox", "approval": ap["approval"]})
+    if unconf:
+        m["flag"] = "send-unconfirmed"
+    save_ledger(d)
+    log("sent", m, approval=ap["approval"], words=ap["words"], messageId=mid_, unconfirmed=unconf or None)
+    print("%s sent %s (message %s) on approval %s: %s" % ("WARN unconfirmed:" if unconf else "OK", m["id"],
+                                                         mid_ or "?", ap["approval"], ap["words"]))
     return 0
 
 
@@ -913,6 +979,10 @@ def main(argv=None):
     x.add_argument("--chat", required=True)
     x.add_argument("--topic")
     x.add_argument("--text-file")
+    x.add_argument("--app")
+    attachments = x.add_mutually_exclusive_group()
+    attachments.add_argument("--attachment", action="append")
+    attachments.add_argument("--clear-attachments", action="store_true")
     x.add_argument("--sha")
     x.add_argument("--from", dest="from_")
     g = x.add_mutually_exclusive_group()
@@ -934,11 +1004,12 @@ def main(argv=None):
     x.add_argument("id")
     x.add_argument("--json", action="store_true")
     sp.add_parser("sync").add_argument("--json", action="store_true")
+    sp.add_parser("preview").add_argument("id")
     x = sp.add_parser("approve")
     x.add_argument("id")
     x.add_argument("--words", required=True)
-    x.add_argument("--by")
-    x.add_argument("--decision", help="the DECIDE/OUTBOX call id the human answered (default: the approval id)")
+    x.add_argument("--version")
+    x.add_argument("--decision", help="optional local decision reference")
     sp.add_parser("send").add_argument("id")
     sp.add_parser("log").add_argument("--json", action="store_true")
     sp.add_parser("config")
@@ -947,7 +1018,7 @@ def main(argv=None):
         print(__doc__)
         return 2
     fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
-          "ll": cmd_ll, "show": cmd_show, "sync": cmd_sync, "approve": cmd_approve, "send": cmd_send,
+          "ll": cmd_ll, "show": cmd_show, "sync": cmd_sync, "preview": cmd_preview, "approve": cmd_approve, "send": cmd_send,
           "log": cmd_log, "config": cmd_config}[a.verb]
     try:
         return fn(a)

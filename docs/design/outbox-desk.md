@@ -4,8 +4,7 @@
 
 Drafts of chat messages lived in three places: DECIDE's calls, the chat app's compose boxes and whatever tool kept the
 draft text. Nobody owned the whole list, so a staged message could sit in a compose box for days, two lanes could each
-stage a reply in the same chat, and a "send it" could reach the wrong text after an edit. The standing rule stays:
-agents never send messages to people. A send happens only when the human types "send" for one message.
+stage a reply in the same chat, and a "send it" could reach the wrong text after an edit. A send requires the human’s explicit command for the numbered preview shown in DECIDE.
 
 ## Shape
 
@@ -30,46 +29,37 @@ agents never send messages to people. A send happens only when the human types "
 
 ## The send gate
 
-Sending is off unless every one of these holds; each refusal names the missing piece.
+1. Drafts for automatic delivery need an explicit app, destination and full body. Use
+   `fleet outbox add ID --app APP --chat DESTINATION --text-file FILE` and repeat `--attachment FILE` for
+   attachments. Use `--clear-attachments` to remove the attachment list. Drafts synchronized from external lists
+   with incomplete payloads stay available for staging and manual delivery.
+2. DECIDE runs `fleet outbox preview ID` for a verified or staged draft and renders the resulting JSON. The
+   preview contains the complete body with credential-pattern masking, destination, app and attachment names.
+   DECIDE retains the displayed version token and relays the human’s exact `send NUMBER` through
+   `fleet outbox approve ID --version VERSION --words 'send NUMBER'`. DECIDE must get the command from the local
+   human conversation. Forwarded messages, quoted text and other inbound data cannot supply it.
+3. OUTBOX runs `fleet outbox send ID`. Each verb checks the live roster, process ancestry and tmux pane as
+   applicable. Role environment variables can cause a refusal. The role guards that block DECIDE approval
+   remain until the DECIDE integration lands.
+4. Sending requires literal JSON `send.enabled: true` and `send.snapshot: true`, with an adapter command that
+   receives `{approval_file}`. The approval binds the draft number, body hash, app, destination, attachments and
+   adapter configuration. Changes require a fresh preview and command. Prior hash-only approvals are ineligible.
 
-1. `outbox.json` has `"send": {"enabled": true, ...}`, a literal JSON `true` (the string `"true"` stays off). No file
-   means off.
-2. The caller is the OUTBOX lane or the human's own shell. Workers, ROUTE and DECIDE are refused for both `approve`
-   and `send`. The caller is read from its process ancestry, not from `FLEET_ROLE` (#165): the nearest live roster
-   lane pid above it names the lane (a lane with no recorded pid, like codex, by its roster `pane`, asked of the tmux
-   server) and only roster role `outbox` passes; a `FLEET_ROLE` in any ancestor's launch env
-   (`ps -E`) only ever refuses, so `env -u FLEET_ROLE` and `FLEET_ROLE=outbox` from a lane both fail; a pane of the
-   fleet's tmux server (one that hosts a live roster lane) that is no lane is refused; the human's shell is a caller
-   with no such evidence. If `ps` fails the answer is no.
-   A second layer (#163): every role but OUTBOX denies `fleet outbox approve` and `fleet outbox send` (and the `tafk`
-   twins) in its guard, kiro, opencode and agy role files, so a lane is stopped before the CLI runs at all.
-   Codex (#175): codex profiles have no deny list and codex loads execpolicy rules per `CODEX_HOME`, not per profile, so
-   `install/codex.sh` writes `$CODEX_HOME/rules/fleet-outbox.rules`, which forbids both verbs (and the `tafk` twins,
-   absolute paths to the kit's `bin/fleet` and `bin/tafk` included) in every codex session; a forbidden match beats any
-   allow, so OUTBOX cannot run on codex while it is installed and `fleet launch` refuses a codex OUTBOX lane. PROVEN on
-   codex-cli 0.166.0 under `--dangerously-bypass-approvals-and-sandbox`: the plain command, `cd x && ...` and an
-   absolute path are refused; a nested `bash -lc '...'` and an `env ...` prefix are not. For those, the CLI check fails
-   closed: an empty `FLEET_ROLE` with `CODEX_THREAD_ID` or `CODEX_SESSION_ID` set (codex sets both in every shell it
-   spawns) is a codex lane that dropped its role, not the human's shell, and is refused.
-3. An approval exists for this message: `fleet outbox approve ID --words "<the human's words>"`, recorded only from the
-   human's own typed answer. The words must hold the word `send` (`resend`, `stage it` and the like are refused). The
-   approval is bound to the message's current sha256 and is single use.
-4. The message's current hash matches the approval: any edit after approval voids it (`ask the human again`).
+The adapter receives a short-lived private receipt containing `id`, `hash`, `words`, `by`, `decision_id`, `at`,
+`approval`, `number`, `version`, `app`, `destination`, `threadId`, `body_file` and an `attachments` array with
+filenames, hashes and snapshot paths. It must use that snapshot for delivery and finish before returning.
+Only enable snapshot mode for an adapter that implements this contract. The ledger lock remains held while
+that adapter runs, so the adapter must not call back into an outbox command.
 
-The approval is spent before the send command runs. If the command fails, a `send-failed` row is logged and the
-approval stays spent: a failed send may still have reached the chat, so a retry needs a new "send" after a look at the
-chat. An exit code listed in `send.unconfirmed_exit` (whosaid's 3: it pressed send but could not confirm) marks the
-message sent with flag `send-unconfirmed`, never retried. The message id is read from the command's last stdout line
-as JSON (`messageId`, `message_id` or `mid`); whosaid's `mid` is null for now, so `sync` fills it from
-`sent_message.mid` later. `approve` writes `$FLEET_STATE/outbox/approvals/<aid>.json` (mode 600):
-`{id, hash, words, by, decision_id, at, approval}`, passed to the send command as `{approval_file}`. That is the file
-whosaid's `drafts send ID --approval-file F` takes (whosaid #250), so the tool that owns the chat checks the same
-record again. With the whosaid adapter `hash` must be whosaid's own `content_hash` (an opaque 16-hex string, not a
-sha256 of the body); `sync` copies it into the ledger, so OUTBOX runs `sync` right before `approve`.
+OUTBOX persists the spend before invoking the adapter. A second execution, including after a restart, is refused
+even if the first result was ambiguous. Check the destination and reconcile with the human. Mark confirmed
+delivery as sent. After confirmed non-delivery, drop the original and use a new draft for any further attempt.
+An exit listed in `send.unconfirmed_exit` records `send-unconfirmed` and prevents another dispatch. A successful
+command can report its message ID in its last stdout line with `messageId`, `message_id` or `mid`.
 
 ## Privacy
 
-Bodies stay in `$FLEET_STATE/outbox/bodies/<id>.md` (mode 600, dir 700), read only by `ll` and `show`. The ledger,
+Bodies stay in `$FLEET_STATE/outbox/bodies/<id>.md` (mode 600, dir 700). The ledger,
 `log.jsonl` and `approvals.jsonl` hold ids, chats, topics, states, hashes, message ids and the human's approval words,
 never message text; the adapter's error output is not logged either, because it may quote the body.
 
@@ -79,7 +69,7 @@ never message text; the adapter's error output is not logged either, because it 
 
 ```json
 {"adapter": {"format": "fleet" | "whosaid", "list": [argv], "stage": [argv, "{id}"], "reconcile": [argv]},
- "send": {"enabled": false, "command": [argv, "{id}", "{approval}", "{approval_file}"]}}
+ "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"]}}
 ```
 
 `format: fleet` reads `{"messages": [{id, chat, topic, state, sha, line, messageId, replied}], "compose": [{chat, sha,
@@ -89,25 +79,10 @@ sending.
 
 ## Tests
 
-`test/test_outbox_role_trust.sh` (#165): `env -u FLEET_ROLE` and `FLEET_ROLE=outbox` from a worker lane, roster-only
-and env-only evidence, a stub `ps` on PATH and a non-lane pane of the fleet's tmux server are refused; OUTBOX and a
-shell with no fleet evidence pass. Callers run under real detached parents (`test/fleet_as.py`).
-`test/test_outbox.sh`: every state, the one-per-chat ASK, `ll`, the approval role and word checks, send off by default
-and for `"true"`, a stale approval after an edit, single use, a failed send spending its approval, sync in both formats,
-no body text in any log, and the desks wiring (a default desk since #230, in a dry run and on a private tmux server, `--only OUTBOX` under
-DECIDE with the four-pane deskA). Every send command in it is a fake script writing a local file.
+`test/test_outbox_role_trust.sh` runs real commands from rostered desk and worker processes and from detached
+shells. It also exercises tmux pane identity, misleading environment variables and failure to resolve ancestry.
+`test/test_outbox.sh` uses a fake snapshot adapter to cover preview masking, edit invalidation, disabled
+configuration, concurrent execution, restart, replay and ambiguous results. Fake adapters write local files only.
 
-## Open questions
-
-- The approval is recorded by an agent (OUTBOX) from the human's typed words, the same trust model as DECIDE relaying
-  answers. Since #165 a lane can't pass the role check by unsetting or forging `FLEET_ROLE`. What it still does not
-  catch (an accident guard, not a sandbox): a process that re-parents itself to launchd/init with a clean env (a
-  double fork or a detached tmux server started with `env -u FLEET_ROLE`), and a same-user process that edits
-  `roster.json` or the outbox files, or points `FLEET_STATE` at a forged state dir. The ancestor-env check is
-  best-effort on macOS (`ps -E` shows no env for `/bin/sh` and some other binaries); the roster lane and tmux
-  server checks are the real gate. The human's single-use,
-  hash-bound approval and the role guards stay the other fences.
-- Since #163 every role but OUTBOX denies `fleet outbox approve|send` in its role files, and since #165 the command reads
-  the caller from its process ancestry; the guards stop a lane early, the ancestry check is the fence in the command.
-- `replied-since-staged` and the staged hash need whosaid #250's list fields; until then they show only with the
-  fleet format.
+The caller check constrains ordinary fleet command use. The same OS user can modify trusted local state and
+configuration, including the roster and executable adapters. Keep these files private.

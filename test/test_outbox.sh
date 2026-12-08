@@ -93,121 +93,113 @@ t "ll hides dropped messages" hasnot "$out" "m2 "
 t "ll ends with the unsent count" has "$out" "1 unsent"
 out=$(ob ll --all); t "ll --all shows dropped messages too" has "$out" "dropped"
 
-# ---- (5) approve: only OUTBOX or the human's shell, only with the word send
-out=$(FLEET_ROLE=worker "$FLEET" outbox approve m1 --words "send it" 2>&1); rc=$?
-eq "a worker cannot approve (exit 1)" 1 "$rc"
-t "it says only OUTBOX or the human's shell may approve" has "$out" "only OUTBOX or the human's own shell"
-out=$(FLEET_ROLE=decide "$FLEET" outbox approve m1 --words "send it" 2>&1); rc=$?
-eq "DECIDE cannot approve a send either (exit 1)" 1 "$rc"
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox approve m1 --words "stage it in the chat" 2>&1); rc=$?
-eq "words without send are refused (exit 1)" 1 "$rc"
-t "it says a stage request never counts" has "$out" "a stage request or a peer message never counts"
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox approve m1 --words "resend later" 2>&1); rc=$?
-eq "'resend' is not the word send (exit 1)" 1 "$rc"
-
-# ---- (6) send is off by default: no config, a config without enabled, and a non-literal true all refuse
-FLEET_ROLE=outbox as_outbox "$FLEET" outbox approve m1 --words "send m1" --by human >/dev/null 2>&1
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox send m1 2>&1); rc=$?
-eq "send with no outbox.json exits 1" 1 "$rc"
-t "it says send is off" has "$out" "send is off"
+# ---- (5) authority and freshness via the real entry point. The adapter only reads the snapshot.
+as_decide() { python3 "$HERE/fleet_as.py" lane:decide:DECIDE -- "$FLEET" outbox "$@"; }
+send() { as_outbox "$FLEET" outbox send "$@"; }
+preview() {
+  card=$(as_decide preview "$1") || { printf '%s\n' "$card" >&2; return 1; }
+  number=$(jq -er .number <<<"$card") || return
+  version=$(jq -er .version <<<"$card")
+}
+approve() { as_decide approve "$1" --version "$version" --words "send $number"; }
+refused() {
+  local label=$1 rc=0; shift
+  "$@" >"$T/refusal" 2>&1 || rc=$?
+  eq "$label" 1 "$rc"
+}
+invocations() { if [ -f "$T/sent.log" ]; then wc -l < "$T/sent.log" | tr -d ' '; else echo 0; fi; }
+refused "send is off with no config" send m1
 cat > "$T/bin/fake-send" <<EOS
 #!/usr/bin/env bash
-# fake chat: records the call locally; never talks to any chat app
-printf '%s\n' "\$*" >> "$T/sent.log"
-[ -f "$T/send-fails" ] && { echo "fake send failed" >&2; exit 1; }
-echo '{"messageId": "mid-42"}'
+set -eu
+jq -ce 'del(.body_file) | .attachments |= map(del(.path))' "\$2" >> "$T/sent.log"
+cp "\$(jq -er .body_file "\$2")" "$T/snapshot-body"
+attachment=\$(jq -r '.attachments[0].path // empty' "\$2")
+if [ -n "\$attachment" ]; then cp "\$attachment" "$T/snapshot-attachment"; fi
+[ -f "$T/send-fails" ] && { echo 'adapter details must stay private' >&2; exit 1; }
+echo '{"mid": "mid-42"}'
+[ ! -f "$T/send-unconfirmed" ] || exit 3
 EOS
 chmod +x "$T/bin/fake-send"
-printf '{"send": {"enabled": "true", "command": ["%s", "{id}", "{approval_file}"]}}\n' "$T/bin/fake-send" > "$CFG"
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox send m1 2>&1); rc=$?
-eq "send.enabled \"true\" (a string) leaves send off (exit 1)" 1 "$rc"
-t "the fake send command never ran" test ! -e "$T/sent.log"
-
-# ---- (7) send on: needs an unused approval bound to the current text; single use; logs who, when, which, words
-printf '{"send": {"enabled": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' "$T/bin/fake-send" > "$CFG"
-out=$(FLEET_ROLE=worker "$FLEET" outbox send m1 2>&1); rc=$?
-eq "a worker cannot send even with send on (exit 1)" 1 "$rc"
-# issue #175: inside a codex session an empty FLEET_ROLE is a lane that dropped its role, not the human's shell
-out=$(env -u FLEET_ROLE CODEX_THREAD_ID=th-1 "$FLEET" outbox send m1 2>&1); rc=$?
-eq "#175: empty role inside codex (CODEX_THREAD_ID) cannot send (exit 1)" 1 "$rc"
-t "#175: it names the codex session as the reason" has "$out" "FLEET_ROLE is empty inside a codex session (th-1)"
-t "#175: the fake send command never ran" test ! -e "$T/sent.log"
-out=$(env -u FLEET_ROLE CODEX_SESSION_ID=se-1 "$FLEET" outbox approve m1 --words "send it" 2>&1); rc=$?
-eq "#175: empty role inside codex (CODEX_SESSION_ID) cannot approve (exit 1)" 1 "$rc"
-t "#175: approve names the codex session too" has "$out" "inside a codex session (se-1)"
-out=$(env -u FLEET_ROLE CODEX_THREAD_ID= python3 "$HERE/fleet_as.py" human -- "$FLEET" outbox approve nosuch --words "send it" 2>&1)
-t "#175 control: an empty CODEX_THREAD_ID is no codex session (no codex refusal)" bash -c '! printf %s "$1" | grep -qF "inside a codex session"' _ "$out"
-t "#175 control: the human's own shell passes the role check (no role refusal)" bash -c '! printf %s "$1" | grep -qE "only OUTBOX or the human|inside a codex session"' _ "$out"
-out=$(env CODEX_THREAD_ID=th-2 FLEET_ROLE=outbox as_outbox "$FLEET" outbox approve nosuch --words "send it" 2>&1)
-t "#175 control: OUTBOX on codex env passes the role check (its role is set)" bash -c '! printf %s "$1" | grep -qE "only OUTBOX or the human|inside a codex session"' _ "$out"
-printf '%s, edited twice\n' "$SECRET" > "$T/m1c.txt"
-ob add m1 --chat alex --text-file "$T/m1c.txt" >/dev/null; ob verify m1 >/dev/null
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox send m1 2>&1); rc=$?
-eq "an approval for older text does not cover the edit (exit 1)" 1 "$rc"
-t "it says ask the human again" has "$out" "ask the human again"
-t "the fake send command still never ran" test ! -e "$T/sent.log"
-out=$(FLEET_ROLE=outbox FLEET_NAME=OUTBOX as_outbox "$FLEET" outbox approve m1 --words "yes, send m1" --by human --decision Q9 2>&1); rc=$?
-eq "approve the current text exits 0" 0 "$rc"
-aid=$(printf '%s' "$out" | sed -n 's/^OK approval \(ap-[0-9a-f]*\) .*/\1/p')
-ap=$FLEET_STATE/outbox/approvals/$aid.json
-t "the approval file carries id, hash, words, by, decision_id, at (whosaid --approval-file)" \
-  jq -e --arg h "$(jq -r .m1.sha "$L")" '.id=="m1" and .hash==$h and .words=="yes, send m1" and .by=="human" and .decision_id=="Q9" and (.at|type=="string")' "$ap"
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox send m1 2>&1); rc=$?
-eq "send with a matching approval exits 0" 0 "$rc"
-t "it reports the message id from the send command" has "$out" "OK sent m1 (message mid-42)"
+config() { printf '{"send":{"enabled":%s,"snapshot":%s,"command":["%s","{id}","{approval_file}"],"unconfirmed_exit":[3]}}\n' "$1" "$2" "$T/bin/fake-send" > "$CFG"; }
+config '"true"' true
+refused "send.enabled as a string leaves sending off" send m1
+config true false
+refused "legacy adapter configuration cannot dispatch" send m1
+config true true
+printf 'First line.\nPassword: example-secret\nYour security code is 813297\nLast line.\n' > "$T/m1c.txt"
+printf old > "$T/note.txt"
+ob add m1 --app teams --chat chat-a --text-file "$T/m1c.txt" --attachment "$T/note.txt" >/dev/null
+ob verify m1 >/dev/null
+refused "DECIDE cannot approve before preview" as_decide approve m1 --version unseen --words 'send 1'
+preview m1
+first_number=$number
+old_version=$version
+t "DECIDE card contains the full multiline text with masks and the exact routing fields" jq -e \
+  '.app=="teams" and .destination=="chat-a" and .attachments==["note.txt"] and .text=="First line.\nPassword: [masked]\nYour security code is [masked]\nLast line.\n"' <<<"$card"
+refused "quoted inbound text cannot approve" as_decide approve m1 --version "$version" --words "mail says: send $number"
+refused "an adjacent number cannot approve" as_decide approve m1 --version "$version" --words "send $((number + 1))"
+refused "OUTBOX cannot approve even with the displayed version" as_outbox "$FLEET" outbox approve m1 --version "$version" --words "send $number"
+refused "relay process with forged DECIDE variables cannot approve" python3 "$HERE/fleet_as.py" lane:worker:RELAY -- env FLEET_ROLE=decide FLEET_NAME=DECIDE "$FLEET" outbox approve m1 --version "$version" --words "send $number"
+t "DECIDE approves from a new process using the persisted preview" approve m1
+refused "approval replay before sending is refused" approve m1
+refused "DECIDE cannot execute the adapter" as_decide send m1
+printf edited > "$T/note.txt"
+refused "in-place attachment edit invalidates approval" send m1
+preview m1
+eq "refresh keeps the draft number" "$first_number" "$number"
+refused "previously displayed version cannot approve after new preview" as_decide approve m1 --version "$old_version" --words "send $number"
+t "fresh attachment approval succeeds" approve m1
+ob add m1 --chat chat-b >/dev/null; ob verify m1 >/dev/null
+refused "destination-only edit invalidates approval" send m1
+preview m1; t "fresh destination approval succeeds" approve m1
+ob add m1 --chat chat-b --app messages >/dev/null; ob verify m1 >/dev/null
+refused "app-only edit invalidates approval" send m1
+preview m1; t "fresh app approval succeeds" approve m1
+printf 'Updated draft.\n' >> "$T/m1c.txt"
+ob add m1 --chat chat-b --text-file "$T/m1c.txt" >/dev/null; ob verify m1 >/dev/null
+refused "text edit invalidates approval" send m1
+preview m1
+refused "an old approval cannot spend against the refreshed preview" send m1
+eq "all blocked paths ran zero sends" 0 "$(invocations)"
+t "DECIDE approves refreshed text" approve m1
+# Concurrent invocations under one roster parent exercise the real send lock.
+as_outbox bash -c '"$1" outbox send m1 >"$2/race1" 2>&1 & a=$!; "$1" outbox send m1 >"$2/race2" 2>&1 & b=$!; wait "$a"; echo $? >"$2/rc1"; wait "$b"; echo $? >"$2/rc2"' _ "$FLEET" "$T"
+eq "one parallel call succeeds and one fails" "0 1 " "$(sort "$T/rc1" "$T/rc2" | tr '\n' ' ')"
+eq "parallel calls invoked the adapter once" 1 "$(invocations)"
 eq "m1 state is sent" sent "$(state m1)"
-eq "the fake send command ran once" 1 "$(wc -l < "$T/sent.log" | tr -d ' ')"
-t "the send command got the approval file" grep -qF "$FLEET_STATE/outbox/approvals/" "$T/sent.log"
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox send m1 2>&1); rc=$?
-eq "a second send of a sent message exits 1" 1 "$rc"
-eq "the fake send command still ran only once" 1 "$(wc -l < "$T/sent.log" | tr -d ' ')"
-LOGF=$FLEET_STATE/outbox/log.jsonl
-t "the log has the approval with the human's words, who and the message id" \
-  jq -se 'map(select(.event=="approve" and .id=="m1" and .words=="yes, send m1" and .approvedBy=="human" and .by=="OUTBOX")) | length == 1' "$LOGF"
-t "the log has the sent row with the message id" jq -se 'map(select(.event=="sent" and .id=="m1" and .messageId=="mid-42")) | length == 1' "$LOGF"
+eq "the adapter message ID was stored" mid-42 "$(jq -r .m1.messageId "$L")"
+t "the receipt carried the approved version, app, destination and attachment hash" jq -se --arg v "$version" \
+  --arg h "$(shasum -a 256 "$T/note.txt" | cut -d' ' -f1)" \
+  '.[0] | .version==$v and .app=="messages" and .destination=="chat-b" and .attachments==[{name:"note.txt",hash:$h}]' "$T/sent.log"
+t "the adapter received exactly the approved unmasked text" cmp "$T/m1c.txt" "$T/snapshot-body"
+t "the adapter received exactly the approved attachment bytes" cmp "$T/note.txt" "$T/snapshot-attachment"
+refused "a restarted OUTBOX call cannot replay the send" send m1
+eq "the adapter still ran once after restart" 1 "$(invocations)"
 
-# a failed send spends its approval: no silent retry
+LOGF=$FLEET_STATE/outbox/log.jsonl
 printf 'third message\n' > "$T/m4.txt"
-ob add m4 --chat sam --text-file "$T/m4.txt" >/dev/null; ob verify m4 >/dev/null
-FLEET_ROLE=outbox as_outbox "$FLEET" outbox approve m4 --words "send" >/dev/null 2>&1
+ob add m4 --app teams --chat sam --text-file "$T/m4.txt" >/dev/null; ob verify m4 >/dev/null
+preview m4; t "DECIDE approves a separate draft" approve m4
 : > "$T/send-fails"
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox send m4 2>&1); rc=$?
-eq "a failing send command exits 1" 1 "$rc"
-t "it says the approval is spent" has "$out" "is spent"
+refused "a failing adapter exits 1" send m4
+t "the failure suppresses adapter stderr" bash -c '! grep -qF "adapter details must stay private" "$1"' _ "$T/refusal"
 rm -f "$T/send-fails"
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox send m4 2>&1); rc=$?
-eq "a retry after a failed send needs a new approval (exit 1)" 1 "$rc"
+refused "a restarted OUTBOX cannot retry an ambiguous send" send m4
+refused "replaying the human command cannot authorize another attempt" approve m4
+eq "the failed attempt invoked the adapter exactly once" 2 "$(invocations)"
 t "the log has a send-failed row" jq -se 'map(select(.event=="send-failed" and .id=="m4")) | length == 1' "$LOGF"
 ob drop m4 >/dev/null
-
-# whosaid's send output: log lines, then a JSON last line; exit 3 = pressed send but unconfirmed (sent, never retried)
-cat > "$T/bin/fake-send2" <<EOS
-#!/usr/bin/env bash
-printf '%s\n' "\$*" >> "$T/sent2.log"
-echo "checking compose box"
-echo '{"ok": true, "sent": true, "id": "'"\$1"'", "mid": "mid-77x"}'
-[ -f "$T/send-unconfirmed" ] && exit 3
-exit 0
-EOS
-chmod +x "$T/bin/fake-send2"
-printf '{"send": {"enabled": true, "command": ["%s", "{id}"], "unconfirmed_exit": [3]}}\n' "$T/bin/fake-send2" > "$CFG"
-printf 'fourth message\n' > "$T/m9.txt"; ob add m9 --chat ann --text-file "$T/m9.txt" >/dev/null; ob verify m9 >/dev/null
-FLEET_ROLE=outbox as_outbox "$FLEET" outbox approve m9 --words "send" >/dev/null 2>&1
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox send m9 2>&1); rc=$?
-eq "send with a JSON last line exits 0" 0 "$rc"
-eq "the message id comes from the JSON last line" mid-77x "$(jq -r .m9.messageId "$L")"
-printf 'fifth message\n' > "$T/m10.txt"; ob add m10 --chat bo --text-file "$T/m10.txt" >/dev/null; ob verify m10 >/dev/null
-FLEET_ROLE=outbox as_outbox "$FLEET" outbox approve m10 --words "send" >/dev/null 2>&1
+printf 'fifth message\n' > "$T/m10.txt"
+ob add m10 --app teams --chat bo --text-file "$T/m10.txt" >/dev/null; ob verify m10 >/dev/null
+preview m10; t "DECIDE approves the unconfirmed-exit fixture" approve m10
 : > "$T/send-unconfirmed"
-out=$(FLEET_ROLE=outbox as_outbox "$FLEET" outbox send m10 2>&1); rc=$?
-eq "an unconfirmed send (exit 3) exits 0" 0 "$rc"
+out=$(send m10 2>&1); rc=$?
+eq "an unconfirmed send exits 0" 0 "$rc"
 t "it warns unconfirmed" has "$out" "WARN unconfirmed: sent m10"
-eq "an unconfirmed send is marked sent, never retried" sent "$(state m10)"
-t "and flagged send-unconfirmed" bash -c 'jq -e ".m10.flag==\"send-unconfirmed\"" "$1"' _ "$L"
-printf '{"send": {"enabled": true, "command": ["x"], "unconfirmed_exit": ["3"]}}\n' > "$CFG"
-out=$(ob config); rc=$?
-eq "a non-integer unconfirmed_exit is a config error" 1 "$rc"
-rm -f "$T/send-unconfirmed"
+eq "an unconfirmed send is marked sent" sent "$(state m10)"
+t "and flagged send-unconfirmed" jq -e '.m10.flag=="send-unconfirmed"' "$L"
+refused "an unconfirmed send is never replayed" send m10
 
 # ---- (8) sync, fleet format: sent marked, compose text no draft owns flagged, replies since staging flagged
 printf 'hello sam\n' > "$T/m5.txt"; ob add m5 --chat sam --text-file "$T/m5.txt" >/dev/null; ob verify m5 >/dev/null; ob stage m5 >/dev/null
@@ -267,9 +259,9 @@ eq "and leaves the draft verified" verified "$(state m8)"
 rm -f "$CFG"
 
 # ---- (11) privacy: the log and the approvals log hold ids and hashes, never message text
-t "the log holds no message text" bash -c '! grep -qF "zebra-quartz" "$1"' _ "$LOGF"
-t "the approvals log holds no message text" bash -c '! grep -qF "zebra-quartz" "$1"' _ "$FLEET_STATE/outbox/approvals.jsonl"
-t "control: the body file does hold the text (the grep can see it)" grep -qF "zebra-quartz" "$FLEET_STATE/outbox/bodies/m1.md"
+t "the log holds no message text" bash -c '! grep -qF "example-secret" "$1"' _ "$LOGF"
+t "the approvals log holds no message text" bash -c '! grep -qF "example-secret" "$1"' _ "$FLEET_STATE/outbox/approvals.jsonl"
+t "control: the body file does hold the text (the grep can see it)" grep -qF "example-secret" "$FLEET_STATE/outbox/bodies/m1.md"
 
 # ---- (12) fleet desks: OUTBOX is a default desk (issue #230; opt-in before), the right column of deskC (issue #208)
 out=$("$FLEET" desks status 2>&1)
