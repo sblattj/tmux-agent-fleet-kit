@@ -313,6 +313,8 @@ read_arg() { if [ -f "$1" ]; then cat "$1"; else printf '%s' "$1"; fi; }
 # issue #498: Linux takes at most 131072 bytes in one argument, end byte included, so text of any length never goes to a
 # program as one argument. Over ACP the prompt is in the host's config file. A CLI in a pane takes its first prompt only
 # as an argument: above ARG_TEXT_MAX bytes it gets a short one that names a private file with the whole text.
+# opencode asks before it reads a file outside its project, so its lane still gets the text itself where the system
+# takes it (long_text_try): macOS has no limit per argument, and a question would stop a launch that works there.
 ARG_TEXT_MAX=120000
 long_text() { # text -> true when it is too long for one argument (bytes, not characters)
   [ "$(printf '%s' "$1" | wc -c)" -gt "$ARG_TEXT_MAX" ]
@@ -327,6 +329,11 @@ long_text_write() { # file text: mode 600 in a 700 directory, complete or not th
 }
 long_text_prompt() { # file goal-note -> the short first prompt
   printf '%s' "${2:+$2$'\n\n'}This prompt is too long for the command line. Its whole text is in the file $1. Read that file now, from its first to its last line, in parts if your read tool returns only part of it. Then follow it as if it were written here."
+}
+long_text_try() { # file short-prompt command -> script lines that set $fleet_prompt, which the command uses: the whole text
+  # when this system runs a program with that command line in the lane's own environment, else the short prompt. The 4096
+  # bytes more are for a CLI that is a script: its #! line and a wrapper add arguments of their own
+  printf 'fleet_prompt=$(cat %q) && env true "$(printf %%04096d 0)" %s 2>/dev/null || fleet_prompt=%q' "$1" "$3" "$2"
 }
 record_items() { # name items-json: issue #152, the items and bundle reason in the roster and the routing log, over stdin (#498)
   roster_update --arg n "$1" --slurpfile i /dev/stdin '.[$n] = ((.[$n] // {}) + ($i[0] | {items, bundleReason}))' <<< "$2"
@@ -1372,13 +1379,15 @@ cmd_launch() {
       else printf 'warn: agy agent fleet-%s not installed (%s/config/agents/fleet-%s.md); launching without role %s context (deny rules still apply; run install/agy.sh)\n' "$role" "$AGY_HOME" "$role" "$role" >&2; fi ;;
   esac
   if [ "$resume" = 0 ]; then first=" \"\$(cat $q_txt)\""; fi
-  local longfile= longtext=  # issue #498
+  local longfile= longtext= longshort=  # issue #498
   if [ "$transport" != acp ]; then
     if [ "$resume" = 1 ]; then longtext=$resume_text; elif [ "$mode" != goal ]; then longtext=$text; fi  # a goal has at most 4000 characters
     if long_text "$longtext"; then
       longfile=$(long_text_file "$name" "$longtext")
-      if [ "$resume" = 1 ]; then resume_text=$(long_text_prompt "$longfile" "$goal_note")
-      else first=" $(printf '%q' "$(long_text_prompt "$longfile" "$goal_note")")"; fi
+      longshort=$(long_text_prompt "$longfile" "$goal_note")
+      if [ "$resume" = 1 ]; then resume_text=$longshort  # claude only: no other CLI gets a long text with a resume
+      elif [ "$cli" = opencode ]; then first=' "$fleet_prompt"'  # long_text_try sets it in the lane's script
+      else first=" $(printf '%q' "$longshort")"; fi
     fi
   fi
   local deny=AskUserQuestion blocked= kept=
@@ -1454,6 +1463,7 @@ cmd_launch() {
         [ -z "$resume_arg" ] || cmd="$cmd -i$resume_arg"
       elif [ -z "$agytype" ]; then cmd="$cmd -i$first"; fi ;;
   esac
+  if [ "$cli" = opencode ] && [ -n "$longfile" ]; then pre=$(long_text_try "$longfile" "$longshort" "$cmd"); fi
   if [ "$cli" = opencode ] && [ -n "$mcpnames" ]; then # issue #87: opencode merges OPENCODE_CONFIG_CONTENT over its config
     occ=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli opencode "${mcpargs[@]}" 2>&1) || die "direct MCP: ${occ#FAIL }"
     exports="export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
@@ -1623,7 +1633,8 @@ EOF
     printf '## script %s\n%s\n' "$sh" "$body"
     [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" "$acpcfg"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
-    [ -z "$longfile" ] || printf '## long prompt %s (the lane gets a short prompt that names this file)\n' "$longfile"
+    [ -z "$longfile" ] || printf '## long prompt %s (the lane gets a short prompt that names this file%s)\n' "$longfile" \
+      "$([ "$cli" != opencode ] || echo ', unless the system takes the whole text as an argument')"
     [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$resume_text"
     if [ "$cli" = agy ] && [ "$transport" != acp ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir"; fi
     printf '## tmux %s\n' "$tmcmd"
