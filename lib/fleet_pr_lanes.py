@@ -677,6 +677,14 @@ def tell_route(mid, text):
         log("could not tell ROUTE: %s" % e)
 
 
+def still_on(to):
+    """Called under the registry lock, where `off` removes the setting: no move starts after it, and none to a shared
+    lane once `off` has begun."""
+    state = setup().state
+    if state == "off" or (to in SHARED.values() and state != "on"):
+        raise Held("pr-lanes was turned off meanwhile, so nothing goes to %s; run the sweep again" % to)
+
+
 def begin(key, to, why, expect, code=None, check=None):
     """Write 1. Returns the registry key. An unfinished handoff to the same lane is continued."""
     def f(doc):
@@ -694,6 +702,7 @@ def begin(key, to, why, expect, code=None, check=None):
             raise Refused("%s already belongs to %s" % (k, to))
         if check:
             check(k, row)
+        still_on(to)
         row["handoff"] = {"id": "prh-" + uuid.uuid4().hex[:20], "from": expect, "to": to, "step": "begun",
                           "at": now_iso(), "by": caller()[0] or "operator", "why": why, "tries": 0}
         if code:
@@ -937,6 +946,10 @@ def register(entry, launched):
             raise Refused("%s already belongs to %s" % (k, cur["lane"]))
         row = dict(cur or {}, **entry)
         row["key"] = k or key
+        if entry["lane"] not in SHARED.values() and setup().state == "off":  # its lane runs, so it stays as a loop lane
+            doc["loops"][k or key] = dict(row, updated=at)
+            return k or key, False
+        still_on(entry["lane"])
         past = dict(row.get("pastLanes") or {})
         if cur and cur["lane"] != entry["lane"]:
             past[cur["lane"]] = at
@@ -950,8 +963,9 @@ def register(entry, launched):
         doc["loops"][k or key] = row
         doc["lanesUsed"] = True
         mark_session(doc, entry["lane"], launched)
-        return k or key
-    return finish(edit(f))
+        return k or key, True
+    k, unfinished = edit(f)
+    return finish(k) if unfinished else entry["lane"]
 
 
 # ---------------------------------------------------------------- sleep and context rebuild
@@ -1328,6 +1342,7 @@ def revive(key, **launch):
     def f(doc):
         k, row = sound(doc, key)
         if not row.get("handoff"):
+            still_on(row["lane"])
             row["handoff"] = {"id": "prh-" + uuid.uuid4().hex[:20], "from": None, "to": row["lane"], "step": "moved",
                               "at": now_iso(), "by": caller()[0] or "operator", "why": "restart", "tries": 0}
             row.setdefault("lanesSince", (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
@@ -1338,6 +1353,12 @@ def revive(key, **launch):
 def cmd_off(_a):
     boss_only("off")
     s = setup()
+
+    def waits(r):
+        return "handoff" in r or (r.get("lane") in list(SHARED.values()) and r.get("state") != "done")
+    if s.state == "off" and any(waits(r) for r in registry()["loops"].values()):
+        write_setting(lambda ps: ps.update(lanes=dict(DEFAULTS, state="draining")))  # an earlier `off` left PRs behind
+        s = setup()
     if s.state == "off":
         edit(lambda doc: [doc.pop(x, None) for x in ("lanesUsed", "lanesSession")])
         print("OK pr-lanes is off")
@@ -1364,16 +1385,19 @@ def cmd_off(_a):
         to = L.DESK if babysits else dedicated_name(k, doc["loops"])
         code = code_facts(k, row, [lane_entry(row["lane"]).get("dir")])
         return move(k, to, "pr-lanes off", row["lane"], code)
-    code = each([k for k, r in sorted(rows.items()) if (
-        r.get("handoff") or (r["lane"] in SHARED.values() and r.get("state") != "done"))], go)
-    rows = registry()["loops"]
-    left = [label(k) for k, r in sorted(rows.all().items()) if isinstance(r, dict) and (
-        "handoff" in r or (r.get("lane") in SHARED.values() and r.get("state") != "done"))]
+    code = each([k for k, r in sorted(rows.items()) if waits(r)], go)
+
+    def close(doc):  # in one step under the lock, so that no PR gets in between the last look and the end
+        left = [label(k) for k, r in sorted(doc["loops"].all().items()) if isinstance(r, dict) and waits(r)]
+        if not left and not code:
+            write_setting(lambda ps: ps.pop("lanes", None))
+            for x in ("lanesUsed", "lanesSession"):
+                doc.pop(x, None)
+        return left
+    left = edit(close)
     if left or code:
         print("DRAINING: %s left; run `fleet pr-lanes off` again" % (", ".join(left) or "nothing"))
         return code or 1
-    write_setting(lambda ps: ps.pop("lanes", None))
-    edit(lambda doc: [doc.pop(x, None) for x in ("lanesUsed", "lanesSession")])
     for lane in sorted(set(SHARED.values()) & set(roster())):
         print("RETIRE %s: it owns no PR; ROUTE may park or forget it" % lane)
     print("OK pr-lanes is off")

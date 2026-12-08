@@ -878,6 +878,46 @@ class Cutover(Box, unittest.TestCase):
         self.assertNotIn("lanesUsed", self.get("pr-loops.json"))
         self.lanes("off")  # a rerun is fine
 
+    def start_during_off(self, key, role, **pr):
+        (self.state / "launch-wait").touch()
+        self.put("snap.json", snapshot(key, **pr))
+        job = self.spawn("pr-loop", "start", key, self.state / "snap.json", "--as", role, "--cli", "codex", "--dir", self.work)
+        self.wait_for(self.state / "launch-ready")
+        self.lanes("off")
+        (self.state / "launch-wait").unlink()
+        out, err = job.communicate(timeout=30)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("lanesUsed", self.get("pr-loops.json"))
+        return job.returncode, out + err
+
+    def test_off_during_the_first_launch_of_the_shared_lane(self):
+        self.on()
+        rc, text = self.start_during_off(ONE, "author")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("turned off meanwhile", text)
+        self.assertEqual(self.get("pr-loops.json")["loops"], {})
+
+    def test_off_during_the_launch_of_a_dedicated_lane_leaves_a_loop_lane(self):
+        self.on()
+        rc, text = self.start_during_off(THREE, "reviewer", author="someone")
+        self.assertEqual(rc, 0, text)
+        row = self.row(THREE)
+        self.assertIn(row["lane"], self.get("roster.json"))
+        self.assertEqual(set(row) & {"handoff", "pastLanes", "lanesSince"}, set())
+
+    def test_a_second_off_moves_what_an_earlier_one_left(self):
+        self.on()
+        self.start(ONE)
+        left = self.row()
+        self.lanes("off")
+        doc = self.get("pr-loops.json")
+        doc["loops"][ONE] = left
+        self.put("pr-loops.json", doc)
+        self.lanes("off")
+        self.assertEqual(self.owner(), "WATCH")
+        self.assertNotIn("lanes", self.get("watch.json")["prSweep"])
+        self.assertNotIn("lanesUsed", self.get("pr-loops.json"))
+
     def test_off_without_a_babysitting_watch_gives_each_pr_its_own_lane(self):
         cfg = self.get("watch.json")
         cfg["prSweep"]["watchBabysits"] = False
