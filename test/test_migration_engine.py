@@ -128,6 +128,48 @@ class Run(Case):
 
         self.assertEqual((held_after(True), held_after(False)), (True, False))
 
+    def test_a_stop_while_the_command_starts_leaves_nothing_running(self):
+        """The time limit of fleet ls can come between the start of a command and the code that would kill it."""
+        real, started = subprocess.Popen, []
+
+        def popen(*args, **kw):
+            started.append(real(*args, **kw))
+            os.kill(os.getpid(), signal.SIGALRM)  # the alarm, just as the command has started
+            return started[-1]
+
+        def expired(number, _frame):
+            raise core.Interrupted(number)
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expired))
+        self.addCleanup(lambda: started and started[0].poll() is None and started[0].kill())
+        with mock.patch.object(core.subprocess, "Popen", popen), self.assertRaises(core.Interrupted):
+            core.Ctx(core.Roots(), ROOT, "apply").run(["sleep", "30"], 10)
+        self.assertEqual(started[0].poll(), -signal.SIGKILL)
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []) & core.STOPS, set())
+        code, _, _ = core.Ctx(core.Roots(), ROOT, "apply").run(["sh", "-c", "kill -TERM $$; echo alive"], 10)
+        self.assertEqual(code, -signal.SIGTERM)  # the command gets the signals again
+
+    def test_a_check_stopped_by_the_updater_leaves_nothing_running(self):
+        """The updater ends a check or preview that takes too long with TERM; the command it runs must end too."""
+        mark = f"31.{os.getpid()}"
+        driver = f"""
+import os, sys
+sys.path.insert(0, {str(ROOT / 'lib')!r})
+import fleet_update_migration as core
+core.version = lambda root: (1, 0, 0)
+def operate(roots, args):
+    core.Ctx(roots, args.install_root, "preview").run(["sh", "-c", "kill -TERM %d; exec sleep {mark}" % os.getpid()], 60)
+core.operate = operate
+for mode in sys.argv[1:]:
+    sys.exit(core.main(["--from", "v1.0.0", "--to", "v1.0.0", "--install-root", {str(ROOT)!r}, mode]))
+"""
+        self.addCleanup(subprocess.run, ["pkill", "-f", f"sleep {mark}"], check=False)
+        for mode in ("--check", "--dry-run"):
+            with self.subTest(mode=mode):
+                result = subprocess.run([sys.executable, "-B", "-c", driver, mode], capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+                left = subprocess.run(["pgrep", "-f", f"sleep {mark}"], capture_output=True, text=True).stdout
+                self.assertEqual(left, "")
+
 
 class Stop(Case):
     def old_fleet(self):

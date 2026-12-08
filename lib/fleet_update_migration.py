@@ -48,6 +48,9 @@ class Interrupted(Exception):
     pass
 
 
+STOPS = {signal.SIGALRM, signal.SIGTERM, signal.SIGINT, signal.SIGHUP}  # what ends a run that has a command going
+
+
 def version(root):
     text = (root / "VERSION").read_text(encoding="utf-8").strip()
     match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", text)
@@ -305,9 +308,18 @@ class Ctx:
         them stays held until the command ends, also when this process is killed."""
         # Files, not pipes: a service the command leaves running would hold a pipe open.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            child = subprocess.Popen(list(map(str, argv)), env=self.env, stdin=subprocess.DEVNULL,
-                                     stdout=out, stderr=err, start_new_session=True, pass_fds=fds)
+            # A stop that comes while the command starts waits until it is ours to kill. The command itself gets
+            # the signals again before it runs.
+            signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
             try:
+                child = subprocess.Popen(list(map(str, argv)), env=self.env, stdin=subprocess.DEVNULL, stdout=out,
+                                         stderr=err, start_new_session=True, pass_fds=fds,
+                                         preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPS))
+            except BaseException:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPS)
+                raise
+            try:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPS)
                 code = child.wait(timeout)
             except BaseException as exc:
                 with suppress(ProcessLookupError, PermissionError):
@@ -1140,13 +1152,12 @@ def main(argv=None):
         if not args.dry_run and installed != candidate:
             raise Refusal("migration module does not match the installed VERSION")
         if args.dry_run or args.check or args.worker:
-            if args.worker:
-                def terminate(number, _frame):
-                    for sig in (signal.SIGTERM, signal.SIGINT):  # Ctrl-C arrives twice, from the terminal and the updater
-                        signal.signal(sig, signal.SIG_IGN)
-                    raise Interrupted(number)
-                signal.signal(signal.SIGTERM, terminate)
-                signal.signal(signal.SIGINT, terminate)
+            def terminate(number, _frame):  # also a check or preview: the updater's limit stops it with TERM
+                for sig in (signal.SIGTERM, signal.SIGINT):  # Ctrl-C arrives twice, from the terminal and the updater
+                    signal.signal(sig, signal.SIG_IGN)
+                raise Interrupted(number)
+            signal.signal(signal.SIGTERM, terminate)
+            signal.signal(signal.SIGINT, terminate)
             operate(Roots(), args)
             return 0
         return detached(argv)
