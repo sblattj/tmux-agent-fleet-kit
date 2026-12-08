@@ -38,6 +38,7 @@ trap cleanup EXIT
 tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
 # keep the private server up: with LEARN as its only pane, the stop would end it and pane ids would start over
 tm new-session -d -s keep "sleep 100000"
+tm set-option -g default-size 180x50  # room for the opencode stub's 80x24 screen
 
 FAILS=0
 t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi; }
@@ -53,6 +54,8 @@ for c in codex kiro-cli agy opencode; do
   printf '#!/usr/bin/env bash\n[ "${1:-}" != queue ] || exit 0\nprintf "> "\nwhile IFS= read -r _; do clear; printf "> "; done\nwhile :; do sleep 1; done\n' > "$T/bin/$c"
   chmod +x "$T/bin/$c"
 done
+# opencode's idle check (#477) reads its server and its own input box, so its stub draws and serves the real thing
+printf '#!/usr/bin/env bash\nexport FLEET_STATE=%q\nexec python3 %q "$@"\n' "$FLEET_STATE" "$HERE/stubs/opencode-desk" > "$T/bin/opencode"
 export FLEET_CODEX_BIN=$T/bin/codex FLEET_KIRO_BIN=$T/bin/kiro-cli FLEET_AGY_BIN=$T/bin/agy FLEET_OPENCODE_BIN=$T/bin/opencode
 R=$FLEET_STATE/roster.json
 pane() { jq -r --arg n "$1" '.[$n].pane // ""' "$R" 2>/dev/null; }

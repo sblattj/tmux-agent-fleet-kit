@@ -1095,10 +1095,19 @@ def restart_reason(screen, cx, cy):
     return None if state == "empty" else why
 
 
-def restart_idle(pane):
+def restart_idle(pane, name=None):
     """issue #171 (fleet desks restart): (idle, why). Not idle while the human is at the pane: keys from an attached
     client in the last FLEET_WAKE_QUIET seconds, copy mode, or unsent text in the input box. Fails closed: a pane
-    tmux can't read, a dialog, a menu or any screen that is not an empty prompt (issue #179) is not idle. The box's text is never read out, only the reason."""
+    tmux can't read, a dialog, a menu or any screen that is not an empty prompt (issue #179) is not idle. The box's text is never read out, only the reason.
+    name: the desk. An OpenCode desk (issue #477) is judged by lib/fleet_opencode_idle.py: its server, then its screen."""
+    entry = load_roster().get(name) if name else None
+    oc = None
+    if isinstance(entry, dict) and entry.get("cli") == "opencode":
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import fleet_opencode_idle as oc
+        why = oc.server_reason(entry.get("port"), entry.get("session_id"))
+        if why:
+            return False, why
     if human_active(pane):
         return False, "keys from an attached client in the last %ss" % os.environ.get("FLEET_WAKE_QUIET", "3")
     got = _read_screen(pane)
@@ -1107,7 +1116,7 @@ def restart_idle(pane):
     screen, cx, cy, in_mode = got
     if in_mode:
         return False, "pane is in copy mode"
-    why = restart_reason(screen, cx, cy)
+    why = oc.box_reason([screen_cells(ln) for ln in screen.split("\n")], cx, cy) if oc else restart_reason(screen, cx, cy)
     return (False, why) if why else (True, "empty prompt")
 
 
@@ -4656,8 +4665,8 @@ def main(argv):
         ok, why = agy_ready(argv[2])
         print("%s %s" % ("ready" if ok else "wait", why))
         return 0 if ok else 1
-    if cmd == "restart-idle" and len(argv) == 3:  # issue #171: "idle <why>" (exit 0) or "busy <why>" (exit 1)
-        ok, why = restart_idle(argv[2])
+    if cmd == "restart-idle" and len(argv) in (3, 4):  # issue #171: PANE [NAME]: "idle <why>" (exit 0) or "busy <why>" (1)
+        ok, why = restart_idle(*argv[2:])
         print("%s %s" % ("idle" if ok else "busy", why))
         return 0 if ok else 1
     if cmd == "restart-idle-screen" and len(argv) in (2, 4):  # the same check on a screen from stdin; cursor CX CY,

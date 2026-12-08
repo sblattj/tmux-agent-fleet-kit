@@ -123,7 +123,7 @@ idle_now() { # pane sid -> 0 when no turn is running (prints "background task ru
   # issue #171: the human's unsent text in the input box (or keys from them a moment ago) is not idle; a restart would
   # drop it. issue #179: nor is a dialog or any screen that is not an empty prompt (fail closed). Only the reason is printed, never the text.
   local box
-  box=$(python3 "$ROOT/lib/fleet_mesh.py" restart-idle "$1" 2>/dev/null) && { [ -z "$bg" ] || echo "background task running"; return 0; }
+  box=$(python3 "$ROOT/lib/fleet_mesh.py" restart-idle "$1" "$desk" 2>/dev/null) && { [ -z "$bg" ] || echo "background task running"; return 0; }
   case $box in busy\ *) echo "${box#busy }" ;; *) echo "input box unreadable" ;; esac
   return 1
 }
@@ -196,7 +196,7 @@ account_dialog_on() { # new pane, desks up output -> prints the dialog when the 
   # a resume without the launch proof (--no-proof) may not have drawn yet. The launcher's own FAIL line counts too.
   local end=$(( $(date +%s) + ${FLEET_RESTART_SETTLE:-5} )) st
   while :; do
-    st=$(python3 "$ROOT/lib/fleet_mesh.py" restart-idle "$1" 2>/dev/null || true)
+    st=$(python3 "$ROOT/lib/fleet_mesh.py" restart-idle "$1" "$desk" 2>/dev/null || true)
     case $st in *"belongs to another account"*) echo "$ACCT_DIALOG"; return 0 ;; idle\ *) break ;; esac
     [ "$(date +%s)" -lt "$end" ] || break
     sleep 0.3
