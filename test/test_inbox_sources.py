@@ -253,19 +253,18 @@ class FilterTest(Base):
         ])
         self.assertEqual(self.records(self.poll("--json", "--no-mark")), [
             ("mail", "question", "attention"), ("mail", "task", "attention"), ("mail", "deadline", "attention"),
-            ("mail", "quoted", "attention"),
+            ("mail", "quoted", "attention"), ("mail", "automated", "task"),
             ("chat", "chat1", "task"), ("live", "live1", "task"),
         ])
         self.assertEqual(self.digest(), [], "preview never queues or consumes")
-        self.assertEqual(len(self.records(self.poll("--json"))), 6)
+        self.assertEqual(len(self.records(self.poll("--json"))), 7)
         self.assertEqual(self.records(self.poll("--json")), [])
         pending = os.path.join(self.lists, "deferred-mail.json")
         self.assertEqual(stat.S_IMODE(os.stat(pending).st_mode), 0o600)
         with open(os.path.join(self.lists, "seen-mail.jsonl")) as f:
             self.assertTrue(all(set(json.loads(line)) == {"at", "id"} for line in f))
         os.unlink(self.src("mail.jsonl"))  # next process must use the persisted queue without calling the exporter
-        updates = [("mail", "automated", "automated")]
-        updates += [("mail", key, "update") for key in ("instruction", "regular")]
+        updates = [("mail", key, "update") for key in ("instruction", "regular")]
         self.assertEqual(self.digest("--no-mark"), updates)
         r = self.fleet("what-changed", "--json")
         self.assertEqual(self.records(r), updates)
@@ -368,15 +367,14 @@ class FilterTest(Base):
         ])
         r = self.poll("--json", FLEET_HUMAN="Taylor Example")
         self.assertEqual([i for _, i, _ in self.records(r)],
-                         ["draft", "list", "feedback", "boolean", "malformed", "named", "explicit-other", "operator"])
+                         ["domain", "draft", "list", "feedback", "boolean", "malformed", "named", "explicit-other", "operator"])
         digest = self.fleet("what-changed", "--json", "--no-mark")
-        self.assertEqual(self.records(digest)[:2], [("mail", "card", "automated"), ("mail", "domain", "automated")])
-        self.assertEqual([json.loads(line)["summary"]["suppressed"] for line in digest.stdout.splitlines()
-                          if "summary" in json.loads(line)], [1])
+        self.assertEqual(self.records(digest)[:2], [("mail", "card", "update"), ("mail", "ordinary", "update")])
+        self.assertIn(("mail", "ordinary-auto", "automated"), self.records(digest))
         plain = self.fleet("what-changed", "--no-mark")
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertIn("Update \ufffd here", plain.stdout)
-        self.assertIn("[automated]", plain.stdout.splitlines()[0])
+        self.assertIn("[automated]", plain.stdout)
         self.assertIn(("mail", "ordinary-auto", "automated"), self.digest("--include-suppressed"))
         self.assertEqual(self.digest("--include-suppressed"), [])
 
@@ -433,11 +431,13 @@ class FilterTest(Base):
         with open(mail) as f:
             saved = f.read()
         self.assertNotIn("FULL-BODY-TAIL", saved)
-        self.assertNotIn("example.com/private", saved)
+        self.assertIn("https://example.com/private", saved)
         backlog = json.loads(saved)
         backlog["items"]["old"]["queued"] = 0
         with open(mail, "w") as f:
             json.dump(backlog, f)
+        self.poll_at(40 * 86400, 86400)
+        self.poll_at(41 * 86400, 2 * 86400)
         aged = self.fleet("what-changed", "--json")
         self.assertEqual(json.loads(aged.stdout)["summary"]["expired"], 1)
         self.assertEqual(self.digest(), [])
@@ -528,8 +528,9 @@ class FilterTest(Base):
         self.jsonl("mail.jsonl", urgent + [{"id": str(i), "category": "newsletter"} for i in range(1000)])
         self.assertEqual(self.records(self.poll("--json")), [])
         r = self.fleet("what-changed", "--json")
-        self.assertEqual([i for _, i, _ in self.records(r)], ["date", "due", "newsletter", "verify", "forward", "header"])
-        self.assertEqual(json.loads(r.stdout.splitlines()[-1])["summary"], {"suppressed": 994, "expired": 6})
+        self.assertEqual([i for _, i, _ in self.records(r)], ["date", "due", "verify", "header"])
+        self.assertEqual(json.loads(r.stdout.splitlines()[-1])["summary"], {"suppressed": 996, "expired": 6})
+        self.assertEqual([i for _, i, _ in self.digest("--include-suppressed")[:2]], ["newsletter", "forward"])
 
     def test_corrupt_backlog_does_not_block_dropping_one_conversation(self):
         self.refresh()
@@ -567,8 +568,8 @@ class FilterTest(Base):
             self.jsonl(src + ".jsonl", [{"id": "held", "category": "update"}])
         self.poll()
         path = os.path.join(self.lists, "seen-mail.jsonl")
-        with open(path, "wb") as f:
-            f.write(b'\xff')
+        os.unlink(path)
+        os.mkdir(path)  # the path cannot be read as a file, unlike a single damaged record
         self.jsonl("chat.jsonl", [{"id": "attention", "category": "task"}])
         for verb, expected in (("poll", [("chat", "attention", "task")]),
                                ("what-changed", [("chat", "held", "update")]), ("what-changed", [])):
@@ -591,10 +592,97 @@ class FilterTest(Base):
         self.config(texts=False, plain=["mail", "off-chat"])
         self.switches(chat=False)
         os.unlink(self.src("mail.jsonl"))
-        self.poll()
+        self.poll_at(40 * 86400, 86400)
+        self.poll_at(41 * 86400, 2 * 86400)
         for src in ("mail", "chat", "off-chat"):
             with self.subTest(src=src), open(os.path.join(self.lists, "deferred-" + src + ".json")) as f:
                 self.assertEqual(json.load(f), {"items": {}, "expired": 1})
+
+    def test_torn_seen_append_warns_once_and_keeps_polling(self):
+        self.config(texts=False, plain=["mail"])
+        self.poll()
+        p = os.path.join(self.lists, "seen-mail.jsonl")
+        with open(p, "ab") as f:
+            f.write(b'{"id": "torn')
+        self.jsonl("mail.jsonl", [{"id": "mail1"}, {"id": "fresh"}])
+        r = self.poll("--json")
+        self.assertEqual(self.records(r), [("mail", "fresh", "attention")])
+        self.assertEqual(r.stderr.count("invalid seen record"), 1)
+        self.assertIn(p, r.stderr)
+        with open(p) as f:
+            self.assertEqual(json.loads(f.readlines()[-1])["id"], "fresh")
+        self.assertEqual(self.records(self.poll("--json")), [])
+
+    def test_sender_evidence_never_hides_unlabelled_items_from_digest(self):
+        self.config(texts=False, plain=["mail"])
+        sender = "no-reply@example.com"
+        headers = {"list_id": "team.example.com", "list_unsubscribe": "<mailto:team@example.com>"}
+        self.jsonl("mail.jsonl", [
+            {"id": "explicit", "from": sender, "category": "deadline"},
+            {"id": "unlabelled", "from": sender, "body": "Renew within 24 hours"},
+            {"id": "foreign", "from": sender, "body": "Votre paiement est attendu."},
+            {"id": "labelled", "from": sender, "category": "automated", "body": "Pay by Friday"},
+            {"id": "person", "from": "Alex Example <alex@example.com>", "body": "Can you sign?", **headers},
+            {"id": "addressed", "for_operator": True, "body": "I need your signature", **headers},
+            {"id": "list", "from": "Team <team@example.com>", "body": "Can you sign?", **headers},
+            {"id": "unknown", "body": "Monthly bulletin", **headers},
+        ])
+        self.assertEqual([i for _, i, _ in self.records(self.poll("--json"))], ["explicit", "person", "addressed"])
+        self.assertEqual({i for _, i, _ in self.digest()}, {"unlabelled", "foreign", "list", "unknown"})
+        self.assertEqual([i for _, i, _ in self.digest("--include-suppressed")], ["labelled"])
+
+    def test_cut_digest_excerpt_marks_cut_and_keeps_reference(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "long", "category": "update", "body": "x" * 450 + " Pay by Friday",
+                                  "link": "https://example.com/message/long"}])
+        self.poll()
+        row = json.loads(self.fleet("what-changed", "--json", "--no-mark").stdout)
+        self.assertTrue(row["truncated"])
+        self.assertEqual(row["link"], "https://example.com/message/long")
+        self.assertLessEqual(len(row["body"]), 200)
+
+    def poll_at(self, wall, elapsed):
+        code = ("import sys; sys.path.insert(0,sys.argv[1]); import fleet_inbox as I; "
+                "I.time.time=lambda:float(sys.argv[2]); I.expiry_tick=lambda:int(sys.argv[3]); "
+                "sys.exit(I.main(['poll','--json']))")
+        p = subprocess.run([sys.executable, "-c", code, LIB, str(wall), str(elapsed)],
+                           env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_one_clock_jump_does_not_expire_previews(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "held", "category": "update"}])
+        day = 86400
+        self.poll_at(100 * day, day)
+        self.poll_at(131 * day, day + 60)
+        self.assertEqual(self.digest("--no-mark"), [("mail", "held", "update")])
+        self.poll_at(132 * day, day + 60)
+        self.assertEqual(self.digest("--no-mark"), [("mail", "held", "update")])
+        self.poll_at(133 * day, 2 * day + 60)
+        self.assertEqual(self.digest("--no-mark"), [])
+
+    def test_poll_cleans_stale_preview_temp_files(self):
+        self.config(texts=False, plain=["mail"])
+        self.poll()
+        stale = os.path.join(self.lists, "deferred-mail.json.tmp.123")
+        with open(stale, "w") as f:
+            f.write("Interrupted preview")
+        self.poll()
+        self.assertFalse(os.path.exists(stale))
+
+    def test_drop_salvages_complete_previews_from_a_torn_queue(self):
+        self.refresh()
+        self.ok("accept", "texts", "t-a", "t-b")
+        self.msgs([msg("a-keep", "t-b", category="update"), msg("b-drop", "t-a", category="update"),
+                   msg("z-torn", "t-a", category="update")])
+        self.poll()
+        p = os.path.join(self.lists, "deferred-texts.json")
+        with open(p) as f:
+            text = f.read()
+        with open(p, "w") as f:
+            f.write(text[:text.index('"z-torn":') + 12])
+        self.ok("drop", "texts", "t-a")
+        self.assertEqual(self.digest(), [("texts", "a-keep", "update")])
 
     def test_invalid_switch_is_an_error_in_both_parsers(self):
         self.switches(mail=1)

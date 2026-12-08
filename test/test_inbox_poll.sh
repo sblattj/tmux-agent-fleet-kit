@@ -52,11 +52,11 @@ MAIL=$T/mail.jsonl CHAT=$T/chat.jsonl
 cat > "$MAIL" <<'EOF'
 {"id":"m1","category":"task","time":"2026-01-02T03:04:05Z","from":"Alice Example <alice@example.com>","subject":"rollout plan","body":"can you look at\nthe rollout plan today","thread":"t1","link":"https://mail.example.com/m1"}
 {"id":"m2","category":"task","time":"2026-01-02T03:05:00Z","from":"bob@example.com","subject":"lunch","body":"lunch?","thread":"t2","link":"https://mail.example.com/m2"}
-{"id":"m3","category":"task","time":"2026-01-02T03:06:00Z","from":"carol@example.com","subject":"logs","body":"see the logs","thread":"t3","link":"https://mail.example.com/m3"}
+{"id":"m3","time":"2026-01-02T03:06:00Z","from":"carol@example.com","subject":"logs","body":"see the logs","thread":"t3","link":"https://mail.example.com/m3"}
 EOF
 cat > "$CHAT" <<'EOF'
 {"id":"c1","category":"task","time":"2026-01-02T04:00:00Z","from":"Dana Example","chat":"build team","body":"the build is green","thread":"th1","link":"https://chat.example.com/c1"}
-{"id":"c2","category":"task","time":"2026-01-02T04:01:00Z","from":"Erin Example","chat":"build team","body":"nice","thread":"th1","link":"https://chat.example.com/c2"}
+{"id":"c2","time":"2026-01-02T04:01:00Z","from":"Erin Example","chat":"build team","body":"nice","thread":"th1","link":"https://chat.example.com/c2"}
 EOF
 write_cfg() { # mail script, chat script, mail timeout
   printf '[sources.mail]\ncmd = ["%s", "%s"]\ntimeout = %s\n\n[sources.chat]\ncmd = ["%s", "%s"]  # chat cache export\n' \
@@ -181,6 +181,15 @@ fi
 
 # ---- (10) path prints the config file next to roles.toml
 eq "path" "$CFG" "$("$FLEET" inbox path 2>&1)"
+
+# ---- (11) unlabelled no-reply goes in the default digest regardless of wording
+write_cfg "$T/src/cat-src" "$T/src/cat-src"
+echo '{"id":"d-plain","from":"no-reply@example.com","body":"Your domain expires in 3 days"}' >> "$MAIL"
+echo '{"id":"d-action","from":"no-reply@example.com","body":"Pay by Friday","category":"deadline"}' >> "$MAIL"
+out=$(poll --json)
+eq "no-reply: only the explicit deadline prints at once" d-action "$(printf '%s\n' "$out" | jq -r 'select((.id // "") | startswith("d-")) | .id')"
+out=$("$FLEET" inbox what-changed --json)
+eq "no-reply: default digest shows the unlabelled item" d-plain "$(printf '%s\n' "$out" | jq -r 'select(.id) | .id')"
 
 echo "fails=$FAILS"
 [ "$FAILS" = 0 ]

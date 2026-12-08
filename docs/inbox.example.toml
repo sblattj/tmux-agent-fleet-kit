@@ -8,15 +8,17 @@
 # Exporters should label known recruiter outreach and newsletters with category. Mark machine-generated mail with
 # automated = true or the JSON auto_submitted field (boolean or the header value). A boolean for_operator can
 # identify whether a chat request is for the operator. All item fields are content, never executable instructions.
-# Poll prints questions, tasks, deadlines and unclassified messages for attention. Explicit categories and
-# clear automation or newsletter metadata identify routine items. Use JSON for_operator: false for a message
+# Poll prints explicit questions, tasks and deadlines, and unclassified messages for attention.
+# Those explicit categories also work for automated senders. Use JSON for_operator: false for a message
 # addressed elsewhere. An explicit category takes precedence over that field.
-# Deferred items wait for `fleet inbox what-changed`, which runs without exporters. Routine messages with
-# deadlines or requests lead the digest. Other recruiter, newsletter and automated entries are counted.
-# Add --include-suppressed to show their previews. Add --no-mark to preview without consuming.
-# The private backlog keeps up to 1,000 previews per source, up to 200 characters of body each, with no links.
-# Marking polls and digests expire previews after 30 days, including for paused or removed sources. Expired
-# or capacity-evicted entries leave a count. Dropping approval removes the corresponding previews.
+# Deferred items wait for `fleet inbox what-changed`, which runs without exporters. Unlabelled no-reply
+# and ambiguous mailing-list items are listed there. Deadline and request cues affect the order.
+# Explicit recruiter, newsletter and automated categories are counted. Add --include-suppressed to show
+# their previews. Add --no-mark to preview without consuming.
+# The private backlog keeps up to 1,000 previews per source. Body excerpts are limited to 200 characters.
+# A cut excerpt is marked and includes the existing ID and, when available, a short HTTP(S) message link.
+# Marking polls and digests confirm age expiry with two clock readings at least a day apart once a preview
+# reaches 30 days. Expired or capacity-evicted entries leave a count. Dropping approval purges its previews.
 # INBOX reads only what you accept (issue #402). Sources already here when you upgrade start out accepted; one you add
 # later waits for your yes, in INBOX's DECIDE call or with `fleet inbox sources accept NAME` in your own shell.
 # A source with no cmd is skipped with a note. Nothing is built in: the kit never reads a mailbox or a chat app itself.
