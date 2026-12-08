@@ -1859,6 +1859,8 @@ def cmd_restoreplan(args):
                 action, why = "skip", "desk off (fleet desks off); fleet desks on %s brings it back" % name
             elif desk_parked_by_design(e):  # issue #143: desks up leaves it parked too
                 action, why = "skip", "desk parked (%s); a message reopens it" % idle_park_label(role)
+            elif name == "BROWSER-JOBS":  # issue #483: desks up doesn't start it
+                action, why = "skip", "not a standing desk; fleet tick looks after its jobs and starts it when one needs it"
             else:
                 action, why = "desk", "desk pane dead"
         elif alive:

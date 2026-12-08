@@ -62,8 +62,9 @@ def snapshot():
     """Every pane of the fleet's tmux server in one call: {} when there is no server, None when tmux can't answer."""
     sock = os.environ.get("FLEET_TMUX_SOCKET")
     argv = ["tmux"] + (["-L", sock] if sock else []) + ["list-panes", "-a", "-F", FORMAT]
-    try:
-        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    try:  # outside tmux and without a UTF-8 locale, tmux prints "_" for each tab, and every pane would read as gone
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+                           env=dict(os.environ, LC_ALL="C.UTF-8"))
     except (OSError, subprocess.SubprocessError):
         return None
     if p.returncode != 0:

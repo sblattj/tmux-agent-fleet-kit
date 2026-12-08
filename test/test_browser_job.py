@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -195,6 +196,23 @@ class BrowserJobTests(unittest.TestCase):
     def saved(self):
         return json.loads((self.state / "browser-jobs/jobs.json").read_text())
 
+    def put(self, change):
+        """Write the store from outside: change(old text) gives the new one. Under jobs.lock: a supervisor
+        that comes up late may be in the middle of a save, and that save would undo a write without the lock."""
+        with open(self.state / "browser-jobs/jobs.lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            p = self.state / "browser-jobs/jobs.json"
+            new = change(p.read_text())
+            p.write_bytes(new if isinstance(new, bytes) else new.encode())
+        return new
+
+    def put_doc(self, change):
+        def edit(old):
+            doc = json.loads(old)
+            change(doc)
+            return json.dumps(doc)
+        self.put(edit)
+
     def kept(self):
         return sorted((self.state / "browser-jobs").glob("jobs.damaged-*"))
 
@@ -262,7 +280,9 @@ class BrowserJobTests(unittest.TestCase):
 
     def test_request_during_the_stop_is_not_lost(self):
         # tmux kill-pane waits for the test, so the request lands inside the stop
-        real = subprocess.run(["sh", "-c", "command -v tmux"], env=self.env, capture_output=True, text=True).stdout.strip()
+        # never the kit's guard, which is on PATH in a lane: it and the shim would call each other forever
+        path = os.pathsep.join(d for d in self.env["PATH"].split(os.pathsep) if Path(d).name != "pr-shim")
+        real = shutil.which("tmux", path=path)
         bindir = self.root / "bin"
         bindir.mkdir()
         shim = bindir / "tmux"
@@ -343,7 +363,7 @@ class BrowserJobTests(unittest.TestCase):
                 a = self.request("was running")
                 self.assertIn("JOB " + a, self.ok(self.session("next")))
                 self.end_supervisors()
-                (self.state / "browser-jobs/jobs.json").write_bytes(raw)
+                self.put(lambda old: raw)
                 if n % 2:  # a request or a tick finds it first
                     r = self.fleet("tick", lane="ROUTE", role="route")
                     self.assertEqual((r.returncode, "WARN browser" in r.stdout), (0, False), r.stdout + r.stderr)
@@ -375,9 +395,7 @@ class BrowserJobTests(unittest.TestCase):
         for n, rows in enumerate([[b] for b in bad] + [[good, run]]):  # last: one id twice, and one of them was running
             with self.subTest(rows=rows):
                 self.end_supervisors()
-                doc = json.loads(p.read_text())
-                doc["jobs"][:0] = rows
-                p.write_text(json.dumps(doc))
+                self.put_doc(lambda doc: doc["jobs"].__setitem__(slice(0, 0), rows))
                 self.assertIn("JOB " + a, self.ok(self.session("next")))
                 self.ok(self.session("done", a, "--result", "ok"))
                 self.until("report", lambda: self.show(a).get("reportedAt"))
@@ -388,9 +406,7 @@ class BrowserJobTests(unittest.TestCase):
                 self.assertNotIn("bj-bad", [j["id"] for j in self.jobs()])
         self.assertEqual(len(self.inbox("ROUTE")), len(bad) + 1)
         self.end_supervisors()
-        doc = json.loads(p.read_text())
-        doc["session"].update(starts="x", lastWake=[], state={})  # the session's own fields
-        p.write_text(json.dumps(doc))
+        self.put_doc(lambda doc: doc["session"].update(starts="x", lastWake=[], state={}))  # the session's own fields
         self.assertIn("JOB " + a, self.ok(self.session("next")))
         self.until("line to ROUTE", lambda: len(self.inbox("ROUTE")) == len(bad) + 2)
         self.assertEqual(self.kept(), [])
@@ -580,6 +596,87 @@ class BrowserJobTests(unittest.TestCase):
         self.assertIn(a + " is still running", r.stderr)
         self.assertEqual(self.show(b)["state"], "queued")
 
+    def test_a_cli_that_outlived_its_pane_gets_no_work(self):
+        a = self.request("one")
+        self.assertIn("JOB " + a, self.ok(self.session("next")))  # control: the pane is there
+        b, c = self.request("two"), self.request("three")
+        self.settled(4)
+        self.end_supervisors()
+        mine = self.roster()[NAME]["pane"]
+        with open(self.state / "browser-jobs/supervise.lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)  # nobody parks the row
+            self.ok(self.session("wait", a, "--on", "auth", "--why", "x"))
+            self.assertIn("JOB " + b, self.ok(self.session("next")))
+            self.kill_pane()
+            self.until("pane gone", self.pane_gone)
+            self.assertEqual(self.roster()[NAME]["status"], "live")
+            self.ok(self.job("done", b, "--result", "what it did", lane=NAME, role="browse", TMUX_PANE=mine))  # no result is lost
+            for argv in (("next",), ("resume", a)):
+                r = self.job(*argv, lane=NAME, role="browse", TMUX_PANE=mine)
+                self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertEqual([self.show(x)["state"] for x in (a, b, c)], ["waiting", "done", "queued"])
+
+    def test_the_lane_of_a_damaged_row_is_told_once(self):
+        self.hurt = True
+        a = self.request("good one", lane="other")
+        self.settled(1)
+        self.end_supervisors()
+        row = {"id": "bj-lost", "from": "asker", "text": 5, "state": "queued", "at": "x", "t": 1.0}
+        rows = [row, dict(row, text="x"), dict(row, id="bj-reported", state="done", notice=None),
+                dict(row, id="bj-far", **{"from": "asker@elsewhere"}), dict(row, id=None), dict(row, id="bj-x", **{"from": "../x"})]
+        self.put_doc(lambda doc: doc["jobs"].__setitem__(slice(0, 0), rows))
+        self.ok(self.fleet("tick", lane="ROUTE", role="route"))
+        self.until("line to ROUTE", lambda: self.inbox("ROUTE"))
+        self.until("line to the lane", lambda: self.inbox("asker"))
+        self.assertIn("JOB " + a, self.ok(self.session("next")))
+        self.ok(self.session("done", a, "--result", "ok"))
+        self.until("report", lambda: self.show(a).get("reportedAt"))
+        self.assertEqual(self.saved()["tells"], [])
+        self.assertEqual([t.split(":")[0] for t in self.inbox("asker")], ["BROWSER-JOB bj-lost lost"])
+        self.assertIn("hand the job over again", self.inbox("asker")[0])
+        self.assertIn("asker about bj-lost. ", self.inbox("ROUTE")[0])
+        self.assertEqual((len(self.inbox("ROUTE")), len(self.inbox("other"))), (1, 1))
+
+    def test_the_line_about_damage_is_tried_until_it_arrives(self):
+        self.hurt = True
+        self.config(idle="1s")
+        self.env["FLEET_BROWSER_JOBS_POLL"] = "0.1"
+        box = self.state / "inbox/ROUTE.jsonl"
+        box.mkdir(parents=True)
+        a = self.request()
+        self.assertIn("JOB " + a, self.ok(self.session("next")))
+        self.settled(2)
+        self.end_supervisors()
+        self.put(lambda old: "{half")
+        self.ok(self.fleet("tick", lane="ROUTE", role="route"))
+
+        def tries():
+            return sum("WARN send to ROUTE failed" in x for x in self.lines("browser-jobs/supervise.log"))
+        self.until("more tries than a report gets", lambda: tries() > bj.MAX_SENDS + 5)
+        self.until("idle stop", lambda: self.pane_gone() and self.roster()[NAME]["status"] == "parked")  # it needs no session
+        box.rmdir()
+        self.until("line", lambda: box.is_file() and self.inbox("ROUTE"))
+        self.until("supervisor exit", lambda: not self.supervisors())
+        self.assertEqual((len(self.inbox("ROUTE")), self.saved()["tells"]), (1, []))
+
+    def test_a_value_nested_too_deeply_is_damage_of_the_whole_file(self):
+        self.hurt = True
+        a = self.request()
+        self.settled(1)
+        for n, depth in enumerate((150, 1100, 200000)):  # json gives up at another depth on each Python
+            with self.subTest(depth=depth):
+                self.end_supervisors()
+                odd = '"odd": %s%s' % ("[" * depth, "]" * depth)
+                raw = self.put(lambda old: json.dumps(dict(json.loads(old), odd=0)).replace('"odd": 0', odd))
+                b = self.request("after the damage")
+                self.until("line to ROUTE", lambda: len(self.inbox("ROUTE")) == n + 1)
+                self.assertIn(raw, [p.read_text() for p in self.kept()])
+                self.assertEqual([j["id"] for j in self.jobs()], [b])
+                self.assertIn("JOB " + b, self.ok(self.session("next")))
+                self.ok(self.session("done", b, "--result", "ok"))
+                self.until("report", lambda: self.show(b).get("reportedAt"))
+        self.assertNotEqual(a, b)
+
     def test_request_with_a_held_lock_or_broken_text_saves_nothing(self):
         (self.state / "browser-jobs").mkdir()
         with open(self.state / "browser-jobs/jobs.lock", "a") as lk:
@@ -653,7 +750,7 @@ class BrowserJobTests(unittest.TestCase):
         with mock.patch.object(bj.os, "link", side_effect=OSError("no links")):
             with mock.patch.object(bj.shutil, "copyfile", part), self.assertRaises(OSError):
                 bj._load()
-            self.assertEqual(p.read_text(), "{half")
+            self.assertEqual((p.read_text(), [x for x in self.kept() if x.suffix == ".json"]), ("{half", []))
             bj._load()
         self.assertEqual([x.read_text() for x in self.kept() if x.suffix == ".json"], ["{half"])
         self.assertEqual(len(self.saved()["tells"]), 1)
@@ -713,6 +810,25 @@ class BrowserJobTests(unittest.TestCase):
             self.assertEqual(bj.supervise(), 0)
         self.assertEqual(held, [True, True])
 
+    def test_a_failure_after_the_lock_is_given_up_ends_the_supervisor(self):
+        self.in_process()
+        self.roster({NAME: {"name": NAME, "status": "live", "pane": "%1"}})
+        with mock.patch.object(bj.fleet_roster, "update", side_effect=OSError("disk full")) as park, mock.patch.object(bj, "say"):
+            self.assertEqual(bj.supervise(), 1)
+        self.assertEqual(park.call_count, 1)  # a second round would run without supervise.lock
+
+    def test_a_session_reopened_between_two_looks_is_shown_again(self):
+        self.in_process()
+        r = {"status": "live", "pane": "%1", "session_id": "s", "at": "x"}
+        j = {"id": "bj-1", "from": "asker", "text": "x", "state": "waiting", "at": "x", "t": 1.0, "waitOn": "human", "why": "x",
+             "run": bj.token(r), "session": "s"}
+        doc = dict(bj._new(), jobs=[j])
+        self.assertEqual(bj.plan(doc, r, "own", 1000), "show")
+        j["paned"] = True
+        doc["session"].update(shown="yes", paneVerb="show", paneAt=1000)
+        self.assertIsNone(bj.plan(doc, r, "own", 1001))  # control: the same pane
+        self.assertEqual(bj.plan(doc, dict(r, pane="%2", resumedAt="y"), "own", 1002), "show")
+
     def test_the_tick_does_not_wait_for_tmux(self):
         self.in_process()
         bj.os.makedirs(bj.base())
@@ -747,13 +863,24 @@ class BrowserJobTests(unittest.TestCase):
         self.end_supervisors()
         kill_own_tmux(self.sock)
 
-        def plan():
-            out = self.ok(self.fleet("restore", "--dry-run", lane="ROUTE", role="route"))
-            return [x for x in out.splitlines() if x.startswith(NAME + "  ")][0]
-        self.assertIn("desk pane dead", plan())  # control: what a restore would see without the tick
+        rows = self.roster()
+
+        def plan(*argv):
+            out = self.ok(self.fleet("restore", *argv, lane="ROUTE", role="route"))
+            return out, [x.split("  ")[1] for x in out.splitlines() if x.startswith(NAME + "  ")]
+        self.roster(dict(rows, BROWSE=dict(rows[NAME], name="BROWSE")))
+        out, mine = plan("--dry-run")
+        self.assertEqual(mine, ["skip"])
+        self.assertIn("\nBROWSE  desk  desk pane dead", out)  # control: the standing desk with the same row
+        self.assertIn("handoff BROWSE\n", out)
+        self.assertNotIn("handoff " + NAME, out)
+        self.roster(rows)
+        out, mine = plan()  # before the first tick after a reboot
+        self.assertEqual((mine, "plain brief" in out, (self.state / "handoff" / (NAME + ".md")).exists()), (["skip"], False, False))
+        self.assertEqual(self.roster()[NAME]["status"], "live")
         self.ok(self.fleet("tick", lane="ROUTE", role="route"))
         self.until("parked row", lambda: self.roster()[NAME]["status"] == "parked")
-        self.assertIn("skip", plan())
+        self.assertEqual(plan("--dry-run")[1], ["skip"])
         r = self.job("next", lane=NAME, role="browse", TMUX_PANE=self.roster()[NAME]["pane"])
         self.assertEqual(r.returncode, 1, r.stdout)  # a new session with the old pane id, before its own row is there
         self.assertEqual(len(self.lines("starts")), 1)

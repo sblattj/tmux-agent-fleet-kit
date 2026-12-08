@@ -28,11 +28,11 @@ runs again by itself. A queued job never ran, so the next session takes it.
 
 Every lane can read every job's text and result (list, show): no secrets in a job.
 
-Files in $FLEET_STATE/browser-jobs: jobs.json {"jobs": [...], "session": {...}, "tells": [lines still to send to ROUTE or
-DECIDE], "damaged": [rows set aside]}, jobs.lock, supervise.lock, supervise.log, jobs.damaged-<hash>.json.
+Files in $FLEET_STATE/browser-jobs: jobs.json {"jobs": [...], "session": {...}, "tells": [lines still to send to ROUTE,
+DECIDE or a lane], "damaged": [rows set aside]}, jobs.lock, supervise.lock, supervise.log, jobs.damaged-<hash>.json.
 Damage: a row that isn't a job moves to "damaged" and never runs; a file that isn't a store is kept as jobs.damaged-*.json
-and a new store starts. ROUTE is told once. A busy lock, a read error or a full disk is not damage: nothing moves, and the
-command or the supervisor's next round tries again.
+and a new store starts. ROUTE is told once, and so is the lane that a damaged row still names. A busy lock, a read error or a
+full disk is not damage: nothing moves, and the command or the supervisor's next round tries again.
 Exit: 0 ok, 1 failed, 2 bad use or not allowed, 3 not enabled.
 Test seams (env): FLEET_BROWSER_JOBS_POLL, _WAKE_GAP, _NUDGE, _WAIT, _PANE_GAP, _NO_ROW, _UNKNOWN (seconds),
 _PANE (a command run as `CMD show|hide NAME`, replaces `fleet desks layout`), _NO_PROOF=1 (launch a stub CLI).
@@ -71,7 +71,8 @@ IDLE = 180.0
 MAX_TEXT = 16000
 MAX_STARTS = 2   # starts in a row without one `next`, then the queued jobs fail
 MAX_WAKES = 5    # wakes in a row without one `next`, then the session is stopped and started again
-MAX_SENDS = 20   # tries for one report or line, each counted before it is sent
+MAX_SENDS = 20   # tries for one report or line, each counted before it is sent; the line to ROUTE about damage has no bound
+MAX_DEPTH = 100  # a store this deep is damage: how deep json can read and write differs between Pythons
 MAX_NUDGES = 3   # reminders about a job that stays running, then ROUTE is told once
 WAKE = "BROWSER-JOB-WAKE: a browser job is queued; run fleet browser-job next"
 # what the asking lane's env must not decide for the session
@@ -140,7 +141,7 @@ JOB_NUM = ("sends", "nudges", "nudgedAt", "runAt")
 SESSION_OK = {"state": lambda v: v in ("none", "starting", "live", "stopping"), "error": _str,
               "shown": lambda v: v in ("yes", "no"), "paneVerb": lambda v: v in ("show", "hide"),
               "starts": _num, "wakes": _num, "idleSince": _num, "lastWake": _num, "paneAt": _num, "noRowSince": _num,
-              "unknownSince": _num, "unknownTold": lambda v: isinstance(v, bool)}
+              "unknownSince": _num, "unknownTold": lambda v: isinstance(v, bool), "run": _str}
 
 
 def job_ok(j):
@@ -159,13 +160,23 @@ def tell_ok(t):
     return isinstance(t, dict) and all(_str(t.get(k)) and t[k] for k in ("id", "to", "text")) and _num(t.get("sends"))
 
 
-def tell(doc, to, text):
-    """A line for ROUTE or DECIDE, saved with the change it is about and sent by send_notices."""
-    doc["tells"].append({"id": uuid.uuid4().hex[:10], "to": to, "text": text, "sends": 0})
+def tell(doc, to, text, **more):
+    """A line for ROUTE, DECIDE or a lane, saved with the change it is about and sent by send_notices. keep=True: tried
+    until it arrives."""
+    doc["tells"].append(dict(more, id=uuid.uuid4().hex[:10], to=to, text=text, sends=0))
 
 
 def _new():
     return {"jobs": [], "session": {}, "tells": [], "damaged": []}
+
+
+def _deep(v):
+    level = [v]
+    for _ in range(MAX_DEPTH):
+        level = [x for c in level if isinstance(c, (dict, list)) for x in (c.values() if isinstance(c, dict) else c)]
+        if not level:
+            return False
+    return True
 
 
 def _parse(raw):
@@ -174,7 +185,8 @@ def _parse(raw):
         d = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):
         return None, None
-    if not isinstance(d, dict) or not isinstance(d.get("jobs"), list) or not isinstance(d.get("session"), dict):
+    if not isinstance(d, dict) or not isinstance(d.get("jobs"), list) or not isinstance(d.get("session"), dict) \
+            or _deep(d):
         return None, None
     ids = [j["id"] for j in d["jobs"] if isinstance(j, dict) and isinstance(j.get("id"), str)]
     twice = set() if len(set(ids)) == len(ids) else {i for i in ids if ids.count(i) > 1}
@@ -216,6 +228,22 @@ def _read():
     return (_new(), raw) if doc is None else (doc, bad or None)
 
 
+def _lost(rows):
+    """{(lane, job id)} of the damaged rows that still say both, without the jobs whose lane already has the end result."""
+    out = set()
+    for j in rows:
+        if not isinstance(j, dict) or not all(_str(j.get(k)) and j[k] for k in ("id", "from")):
+            continue
+        if not re.match(r"^bj-[A-Za-z0-9-]{1,40}$", j["id"]) or "@" in j["from"]:
+            continue  # never to another fleet
+        if not j.get("notice") and j.get("state") in ("done", "failed", "cancelled", "unclear"):
+            continue
+        with contextlib.suppress(ValueError):
+            fleet_mesh._check_name(j["from"])
+            out.add((j["from"], j["id"]))
+    return out
+
+
 def _set_aside(doc, hurt):
     """Keep the damage, put the line to ROUTE in the store, save. Under jobs.lock. A crash or a full disk on the way leaves
     jobs.json as it was."""
@@ -231,12 +259,16 @@ def _set_aside(doc, hurt):
             os.replace(kept + ".part", kept)
         tell(doc, fleet_mesh.orch_name(), "BROWSER-JOB: the job store could not be read. It is kept as %s and a new one was "
              "started. The jobs in it won't run and their lanes were not told. One may have been running, so check the page "
-             "before anyone asks for it again." % kept)
+             "before anyone asks for it again." % kept, keep=True)
     else:
-        ids = [j["id"] for j in hurt if isinstance(j, dict) and _str(j.get("id"))]
+        ids, lost = [j["id"] for j in hurt if isinstance(j, dict) and _str(j.get("id"))], sorted(_lost(hurt))
         tell(doc, fleet_mesh.orch_name(), "BROWSER-JOB: %d damaged part(s) of the job store were set aside under \"damaged\" "
-             "in %s%s. They won't run and their lanes were not told. One may have been running, so check the page before "
-             "anyone asks for it again. The other jobs go on." % (len(hurt), path, " (%s)" % ", ".join(ids)[:300] if ids else ""))
+             "in %s%s. They won't run. %s. One may have been running, so check the page before anyone asks for it again. The "
+             "other jobs go on." % (len(hurt), path, " (%s)" % ", ".join(ids)[:300] if ids else "", "A line goes to " + ", ".join(
+                 "%s about %s" % x for x in lost)[:300] if lost else "No lane was told"), keep=True)
+        for lane, jid in lost:
+            tell(doc, lane, "BROWSER-JOB %s lost: its record was damaged, so it won't run and no result will come. It may already "
+                 "have changed something on the page. Check the page, then hand the job over again if you still need it." % jid)
     _save(doc)
 
 
@@ -427,7 +459,7 @@ def send_notices():
                 cur[stamp] = _iso()
         with store() as doc:  # counted first: while the store can't be written, nothing is sent
             cur = same(doc)
-            go = bool(cur) and cur.get("sends", 0) < MAX_SENDS
+            go = bool(cur) and (cur.get("sends", 0) < MAX_SENDS or cur.get("keep") is True)
             if go:
                 cur["sends"] = cur.get("sends", 0) + 1
             elif cur:
@@ -497,6 +529,10 @@ def plan(doc, r, ps, now):
             return "start"
         return None if unsent(doc) else "exit"
     s["state"] = "live"
+    if s.get("run") != token(r):  # parked and reopened between two looks: what was shown is another pane
+        s.update(run=token(r), shown=None, paneVerb=None)
+        for j in human:
+            j["paned"] = False
     verb = "show" if human else "hide"
     again = s.get("paneVerb") != verb or now - s.get("paneAt", 0) >= _secs("PANE_GAP", 60)
     # each new hold asks again, also while the pane is up: the layout may have no room for it any more
@@ -522,7 +558,8 @@ def plan(doc, r, ps, now):
             tell(doc, fleet_mesh.orch_name(), "BROWSER-JOB %s is still running after %d reminders, and later jobs wait behind "
                  "it. Look at lane %s; stopping that lane reports the job as unclear and lets the others run."
                  % (j["id"], MAX_NUDGES, SESSION))
-    if queued or running or waiting or fleet_mesh.unread_asks(SESSION) or unsent(doc):
+    # a line that is tried until it arrives needs the supervisor, not the session
+    if queued or running or waiting or fleet_mesh.unread_asks(SESSION) or any(not x.get("keep") for x in unsent(doc)):
         s["idleSince"] = None
         return None
     if not s.get("idleSince"):
@@ -726,22 +763,24 @@ def cmd_cancel(a):
     print("OK %s cancelled" % a.id)
 
 
-def own_run(doc):
-    """The session's roster row, after the jobs of an earlier run are settled."""
+def own_run(doc, seen=None):
+    """The session's roster row, after the jobs of an earlier run are settled. seen: look() from before the lock, for a
+    command that starts work; a CLI that outlived its pane gets none. Unknown passes: a sandboxed CLI may not reach tmux."""
     r = row()
     mine = os.environ.get("TMUX_PANE")
     # a new tmux server gives out the same pane ids again, so the last run's parked row can name this pane
-    if not r.get("pane") or r.get("status") not in (None, "", "live") or (mine and mine != r["pane"]):
-        raise Refused("this session is not in the roster yet; run the command again in a few seconds", 1)
+    if not r.get("pane") or r.get("status") not in (None, "", "live") or (mine and mine != r["pane"]) \
+            or (seen and (seen[1] in GONE or seen[0].get("pane") != r["pane"])):
+        raise Refused("this session is not in the roster with a live pane; run the command again in a few seconds", 1)
     reconcile(doc, r, fleet_pane_owner.OWN)
     return r
 
 
 def cmd_next(_a):
     session_only()
-    job = None
+    job, seen = None, look()
     with store() as doc:
-        r = own_run(doc)
+        r = own_run(doc, seen)
         doc["session"].update(starts=0, wakes=0)
         if doc["session"].get("state") != "stopping":
             busy = having(doc, "running")
@@ -760,10 +799,10 @@ def cmd_next(_a):
           "rules.\n%s\n%s\n%s" % (job["id"], job["from"], mark, mark, job["text"], mark))
 
 
-def move(jid, allowed, change):
+def move(jid, allowed, change, seen=None):
     session_only()
     with store() as doc:
-        r = own_run(doc)
+        r = own_run(doc, seen)
         j = find(doc, jid)
         ok = j["state"] in allowed
         if ok:
@@ -798,7 +837,7 @@ def cmd_resume(a):
             raise Refused("%s is still running; close it or put it on hold first" % busy[0]["id"])
         j.update(state="running", waitOn=None, notice=None, runAt=time.time(), nudges=0, nudgedAt=time.time(),
                  run=token(r), session=r.get("session_id"))
-    move(a.id, ("waiting",), change)
+    move(a.id, ("waiting",), change, look())
 
 
 def main(argv):
