@@ -518,6 +518,9 @@ def wait_at(path):
 
     def test_command_feed_is_found_in_both_files(self):
         tree = self.hook_tree()
+        write_json(self.state / "sources.json", {"prSweep": {"everyMin": 15}})
+        self.assertEqual(self.run_hook(tree, "--check").stdout, "")  # settings of a fleet that never had a lane
+        write_json(self.state / "roster.json", {})
         feed = {"sources": [{"kind": "command", "name": "fixture-feed", "argv": ["false"]}]}
         plain = {"prSweep": {"everyMin": 15}, "sources": [{"kind": "github", "name": "plain"}]}
         for watch, sources, named in ((None, feed, "sources.json"), (plain, feed, "sources.json"),
