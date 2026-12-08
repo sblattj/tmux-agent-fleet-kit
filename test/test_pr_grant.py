@@ -271,7 +271,7 @@ class GrantCLI(unittest.TestCase):
         subject = {"ref": PR, "headSha": HEAD, "state": "open"}
         call = {"id": "Q1", "question": question, "options": [YES], "subject": subject,
                 "status": "answered", "answeredAt": THEN, "answer": f"a: {YES}", "answeredRev": 1,
-                "shownVersion": HEAD + "b" * 24, "answerKind": "pick"}
+                "shownVersion": "b" * 32, "answerKind": "pick"}
         neighbor = {"id": "Q2", "question": question, "at": THEN, "status": "open"}
         pick = {"id": "Q1", "via": "ui", "frontend": "cli", "kind": "pick",
                 "verbatim": call["answer"], "answeredRev": 1, "shownVersion": call["shownVersion"],
@@ -279,7 +279,7 @@ class GrantCLI(unittest.TestCase):
         path = self.state / "decisions.jsonl"
         path.write_text(json.dumps(call) + "\n" + json.dumps(neighbor) + "\n")
         log = self.state / "decisions-log.jsonl"
-        for changes in ({"shownVersion": None}, {"shownVersion": "c" * 64}, {"answeredRev": 2}, {"kind": "own"}):
+        for changes in ({"shownVersion": None}, {"shownVersion": "c" * 32}, {"answeredRev": 2}, {"kind": "own"}):
             with self.subTest(changes=changes):
                 log.write_text(json.dumps(dict(pick, **changes)) + "\n")
                 self.cli("grant", PR, "--call", "Q1", error="missing a matching shown version")
@@ -290,6 +290,36 @@ class GrantCLI(unittest.TestCase):
         self.assertIn("web or terminal UI", err)
         log.write_text(json.dumps(pick) + "\n")
         self.cli("grant", PR, "--call", "Q1")
+
+    def test_persisted_named_desk_quiet_pick_requires_the_matching_token(self):
+        # A pinned pick recorded by the quiet queue names the trusted desk in its rich log.
+        subject = {"ref": PR, "headSha": HEAD, "state": "OPEN"}
+        question = f"Authorize standing PR actions for {PR} until stopped or closed?"
+        token = "a82786fbc5c868c2d14c659f096f94b6"
+        call = {"id": "Q1", "question": question, "options": [YES], "subject": subject,
+                "status": "answered", "answeredAt": THEN, "answer": f"a: {YES}", "answeredRev": 1,
+                "shownVersion": token, "answerKind": "pick", "via": "quiet-queue", "answerFrontend": "cli",
+                "answerDelivery": {"key": "delivered"}}
+        pick = {"id": "Q1", "via": "quiet-queue", "frontend": "cli", "kind": "pick", "by": "DECIDE",
+                "verbatim": call["answer"], "answeredRev": 1, "shownVersion": token, "deliveryId": "delivered",
+                "subjectCheck": f"subject {PR} @ {HEAD[:7]} (OPEN) re-checked: unchanged"}
+        path = self.state / "decisions.jsonl"
+        log = self.state / "decisions-log.jsonl"
+        for field, changes, error in (
+            ("log", {"shownVersion": None}, "missing a matching shown version"),
+            ("log", {"shownVersion": "b" * 32}, "missing a matching shown version"),
+            ("call", {"shownVersion": None}, "missing a matching shown version"),
+            ("log", {"frontend": "web"}, "missing an explicit current grant answer"),
+            ("log", {"kind": "own"}, "missing an explicit current grant answer"),
+        ):
+            with self.subTest(field=field, changes=changes):
+                path.write_text(json.dumps(dict(call, **changes) if field == "call" else call) + "\n")
+                log.write_text(json.dumps(dict(pick, **changes) if field == "log" else pick) + "\n")
+                self.cli("grant", PR, "--call", "Q1", error=error)
+        path.write_text(json.dumps(call) + "\n")
+        log.write_text(json.dumps(pick) + "\n")
+        self.cli("grant", PR, "--call", "Q1")
+        self.assertEqual(self.cli("status", PR)["words"], "a")
 
     def test_real_pick_never_grants_the_other_pr_from_an_inline_desk_call(self):
         question = f"Authorize standing PR actions for {PR} until stopped or closed?"
