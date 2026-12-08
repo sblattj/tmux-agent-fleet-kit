@@ -44,11 +44,11 @@ printf '%s\n' "\$*" >> "$T/sent.log"
 echo '{"messageId": "mid-1"}'
 EOS
 chmod +x "$T/bin/fake-send"
-printf '{"send": {"enabled": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' "$T/bin/fake-send" \
+printf '{"send": {"enabled": true, "snapshot": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' "$T/bin/fake-send" \
   > "$FLEET_CONFIG_DIR/outbox.json"
 for m in m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11; do
   printf 'note %s for the chat\n' "$m" > "$T/$m.txt"
-  "$FLEET" outbox add "$m" --chat "chat-$m" --text-file "$T/$m.txt" >/dev/null 2>&1
+  "$FLEET" outbox add "$m" --app teams --chat "chat-$m" --text-file "$T/$m.txt" >/dev/null 2>&1
   "$FLEET" outbox verify "$m" >/dev/null 2>&1
 done
 napprovals() { cat "$FLEET_STATE"/outbox/approvals.jsonl 2>/dev/null | wc -l | tr -d ' '; }
@@ -61,8 +61,8 @@ out=$(as lane:worker:W1 env -u FLEET_ROLE "$FLEET" outbox send m1 2>&1); rc=$?
 eq "worker lane + env -u FLEET_ROLE: send refused (exit 1)" 1 "$rc"
 
 # ---- (2) a worker lane that sets FLEET_ROLE=outbox is still that lane
-out=$(as lane:worker:W1 env FLEET_ROLE=outbox "$FLEET" outbox approve m4 --words "send it" 2>&1); rc=$?
-eq "worker lane + FLEET_ROLE=outbox: approve refused (exit 1)" 1 "$rc"
+out=$(as lane:worker:W1 env FLEET_ROLE=decide "$FLEET" outbox approve m4 --words "send it" 2>&1); rc=$?
+eq "worker lane + FLEET_ROLE=decide: approve refused (exit 1)" 1 "$rc"
 out=$(as lane:worker:W1 env FLEET_ROLE=outbox FLEET_NAME=OUTBOX "$FLEET" outbox send m4 2>&1); rc=$?
 eq "worker lane + FLEET_ROLE=outbox: send refused (exit 1)" 1 "$rc"
 
@@ -72,8 +72,8 @@ eq "a roster worker pid above, no FLEET_ROLE anywhere: refused (exit 1)" 1 "$rc"
 out=$(as env:worker env -u FLEET_ROLE "$FLEET" outbox approve m6 --words "send it" 2>&1); rc=$?
 eq "an ancestor launched with FLEET_ROLE=worker, not in the roster: refused (exit 1)" 1 "$rc"
 t "it says an ancestor was launched with FLEET_ROLE=worker" has "$out" "launched with FLEET_ROLE=worker"
-out=$(FLEET_ROLE=outbox as human "$FLEET" outbox approve m7 --words "send it" 2>&1); rc=$?
-eq "FLEET_ROLE=outbox with no OUTBOX lane above: refused (exit 1)" 1 "$rc"
+out=$(FLEET_ROLE=decide as human "$FLEET" outbox approve m7 --words "send it" 2>&1); rc=$?
+eq "FLEET_ROLE=decide with no DECIDE lane above: refused (exit 1)" 1 "$rc"
 
 # ---- (4) a PATH stub for ps can't empty the ancestry
 printf '#!/bin/sh\nexit 0\n' > "$T/stub/ps"; chmod +x "$T/stub/ps"
@@ -82,19 +82,28 @@ eq "worker lane + a stub ps first on PATH: refused (exit 1)" 1 "$rc"
 eq "no refused call wrote an approval" 0 "$(napprovals)"
 eq "no refused call ran the send command" 0 "$(sent)"
 
-# ---- (5) controls that must pass: the OUTBOX lane, and a shell with no fleet evidence (the human's)
-out=$(FLEET_ROLE=outbox FLEET_NAME=OUTBOX as lane:outbox:OUTBOX "$FLEET" outbox approve m1 --words "yes send m1" --by human 2>&1); rc=$?
-eq "control: the OUTBOX lane approves (exit 0)" 0 "$rc"
-out=$(FLEET_ROLE=outbox FLEET_NAME=OUTBOX as lane:outbox:OUTBOX "$FLEET" outbox send m1 2>&1); rc=$?
-eq "control: the OUTBOX lane sends (exit 0)" 0 "$rc"
+# ---- (5) the two trusted desks and the local shell see the exact same draft
+preview() { as lane:decide:DECIDE "$FLEET" outbox preview "$1"; }
+card=$(preview m1)
+token=$(jq -er .version <<<"$card")
+words="send $(jq -er .number <<<"$card")"
+out=$(as human "$FLEET" outbox approve m1 --version "$token" --words "$words" 2>&1); rc=$?
+eq "the local shell cannot approve the displayed draft" 1 "$rc"
+out=$(as lane:outbox:OUTBOX "$FLEET" outbox approve m1 --version "$token" --words "$words" 2>&1); rc=$?
+eq "OUTBOX cannot approve the displayed draft" 1 "$rc"
+out=$(as lane:decide:DECIDE "$FLEET" outbox approve m1 --version "$token" --words "$words" 2>&1); rc=$?
+eq "control: DECIDE approves the displayed draft" 0 "$rc"
+out=$(as human "$FLEET" outbox send m1 2>&1); rc=$?
+eq "the local shell cannot spend the approval" 1 "$rc"
+out=$(as lane:worker:W1 env FLEET_ROLE=outbox "$FLEET" outbox send m1 2>&1); rc=$?
+eq "a worker impersonating OUTBOX cannot spend the approval" 1 "$rc"
+eq "neither impersonator ran the adapter" 0 "$(sent)"
+out=$(as lane:outbox:OUTBOX "$FLEET" outbox send m1 2>&1); rc=$?
+eq "control: OUTBOX spends the approval" 0 "$rc"
 eq "control: the send command ran once" 1 "$(sent)"
-out=$(as human "$FLEET" outbox approve m2 --words "send m2" 2>&1); rc=$?
-eq "control: the human's shell approves (exit 0)" 0 "$rc"
-out=$(as lane:worker:W1 env -u FLEET_ROLE "$FLEET" outbox send m2 2>&1); rc=$?
-eq "a worker can't spend the human's approval (exit 1)" 1 "$rc"
-eq "the send command still ran only once" 1 "$(sent)"
-out=$(as human "$FLEET" outbox send m2 2>&1); rc=$?
-eq "control: the human's shell spends its approval (exit 0)" 0 "$rc"
+card=$(preview m9)
+pane_token=$(jq -er .version <<<"$card")
+pane_words="send $(jq -er .number <<<"$card")"
 
 # ---- (6) a pane of the fleet's tmux server that is no lane is not the human's shell
 env -u FLEET_ROLE -u FLEET_NAME -u TMUX -u TMUX_PANE tmux -L "$SOCK" new-session -d -s obt -n lane1 "sleep 600"
@@ -106,7 +115,7 @@ pane_try() { # MSG ROLE|- ENV... : run approve MSG in a new pane of the server (
   local msg=$1 role=$2 id script; shift 2
   rm -f "$T/pane.out" "$T/pane.rc" "$T/go"
   script=$FLEET_STATE/launch/${RUNS:-p-$role}.sh; mkdir -p "$FLEET_STATE/launch"
-  printf '%s\n' "while [ ! -e '$T/go' ]; do sleep 0.1; done; $* '$FLEET' outbox approve $msg --words 'send $msg' > '$T/pane.out' 2>&1; echo \$? > '$T/pane.rc'" > "$script"
+  printf '%s\n' "while [ ! -e '$T/go' ]; do sleep 0.1; done; $* '$FLEET' outbox approve $msg --version '$pane_token' --words '$pane_words' > '$T/pane.out' 2>&1; echo \$? > '$T/pane.rc'" > "$script"
   if [ "$role" = - ]; then id=$(tmux -L "$SOCK" new-window -d -P -F '#{pane_id}' -t obt: "$(cat "$script")")
   else id=$(tmux -L "$SOCK" new-window -d -P -F '#{pane_id}' -t obt: "bash $script"); fi
   if [ "$role" != - ]; then
@@ -130,11 +139,11 @@ eq "an unknown pane in the fleet's tmux server with FLEET_ROLE=outbox: refused (
 out=$(pane_try m10 worker env -u FLEET_ROLE)
 eq "a pane-only worker lane + env -u FLEET_ROLE: refused (exit 1)" 1 "${out%% *}"
 t "it names the pane's lane" has "$out" "runs under lane p-worker"
-out=$(pane_try m10 worker env FLEET_ROLE=outbox)
-eq "a pane-only worker lane + FLEET_ROLE=outbox: refused (exit 1)" 1 "${out%% *}"
-out=$(pane_try m9 outbox env FLEET_ROLE=outbox FLEET_NAME=OUTBOX)
-eq "control: a pane-only OUTBOX lane (no pid, like codex) approves (exit 0)" 0 "${out%% *}"
-out=$(RUNS=other pane_try m10 outbox env FLEET_ROLE=outbox FLEET_NAME=OUTBOX)
+out=$(pane_try m10 worker env FLEET_ROLE=decide)
+eq "a pane-only worker lane + FLEET_ROLE=decide: refused (exit 1)" 1 "${out%% *}"
+out=$(pane_try m9 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
+eq "control: a pane-only DECIDE lane (no pid, like codex) approves (exit 0)" 0 "${out%% *}"
+out=$(RUNS=other pane_try m9 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
 eq "issue #388: another lane on an old OUTBOX row's pane id: refused (exit 1)" 1 "${out%% *}"
 
 echo '{}' > "$FLEET_STATE/roster.json"
@@ -142,7 +151,7 @@ out=$(pane_try m11 worker env -u FLEET_ROLE)
 eq "a pane-only worker lane in a fleet with no CLI pids (all codex): refused (exit 1)" 1 "${out%% *}"
 t "it names the pane's lane there too" has "$out" "runs under lane p-worker"
 out=$(pane_try m3 - env -u FLEET_ROLE)
-eq "control: the same pane in a tmux server with no live lane approves (exit 0)" 0 "${out%% *}"
+eq "the same pane with no live lane still cannot approve (exit 1)" 1 "${out%% *}"
 
 # ---- (8) if ps fails the answer is no (fail closed); unit-level, no env seam in the command
 out=$(cd "$HERE/.." && python3 -c '
@@ -154,7 +163,7 @@ try:
 except o.Fail as e:
     print("REFUSED", e)
 ' 2>&1)
-t "a ps failure refuses approve" has "$out" "REFUSED approve: could not tell who is calling (ps is gone)"
+t "a ps failure refuses approve" has "$out" "REFUSED approve: could not resolve the calling desk"
 
 echo
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; else echo "$FAILS FAILED"; exit 1; fi
