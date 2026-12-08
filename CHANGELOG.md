@@ -2,8 +2,43 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet update` can run a migration that comes with the release it installs. It previews the migration before the kit moves, applies it from the new kit, and a failed one is resumed by running `fleet update` again, even when the kit is already current. A dry run says whether the real update would refuse (exit 1) or only the preview was unavailable (exit 2). This release has no migration of its own (#468).
+- The DECIDE pane shows up to two open calls that keep their places, and a count of the rest. This quiet view is the default; `fleet decisions queue mode classic` brings back one call at a time (#453).
+- `fleet learn practice` is a spaced practice queue over what LEARN has recorded, with short quiz context that does not give the answer away (#454).
+- `fleet lane-view` shows each live lane's task, next action and state, read from its pane or ACP host. It is read-only; `--full` and `--json` give more (#430).
+- Fleets on a relay can tell each other which accounts they own, and `fleet relay account-owner` looks one up. It is off until you write `accounts.json` or set `self.account_claims`, and no message routing reads it yet (#448).
+- `fleet browse tabs` reserves a browser tab for a lane, so no other lane claims it through `fleet browse`, and reopens it at the saved address when it is gone. The kit does not close idle tabs: a reserved tab stays open until you or the lane closes it. The cdp-toolkit pin is now 3.14.0 (#451).
+- A poller for registered pull requests, `fleet pr-loop poll once|run|status`, wakes a PR's lane on a first comment, a new commit after an approval, needs work, red checks, ready or closed. **It ships switched off:** nothing in the kit starts it, and the WATCH sweep works as before. `fleet pr-loop rebind` moves a registered PR to another configured server (#450).
+- An adaptive desk layout that keeps ROUTE and DECIDE together and shows the other desks on request. **It ships switched off:** `FLEET_DESK_LAYOUT=1 fleet desks up` turns it on and `fleet desks layout disable` turns it off (#446).
+- The code that takes a live call's transcript in for INBOX, from this machine or over the relay. **It is off, and this release can't switch it on,** because the INBOX setting it asks for does not exist yet (#447).
+- `fleet browser-job` hands a browser job to one session that starts on demand, reports to the lane that asked and stops when there is no more work. **It ships switched off:** `{"enabled": true}` in `browser-jobs.json` in the fleet config dir turns it on (#483).
+- `fleet decisions refresh-call` takes `--host` (bitbucket, gitlab, ado, github or a prSweep host name), so a call whose host the kit can't work out can be fixed from the shell (#471).
+
+### Changed
+
+- The minimum Python is 3.9. Bootstrap, the installers and `fleet update` check `python3` on PATH first and change nothing when it is older or does not run. Codex with `--transport acp` or `--needs browser` needs Python 3.11 or newer (#487).
+- `--needs browser` no longer forces Claude. It checks that the selected CLI's own profile has a cdp-toolkit server or an HTTP gateway that offers it. `--needs monitor` still selects Claude (#442).
+
 ### Fixed
 
+- `fleet update` no longer stops a detached migration when the pane or terminal it was started from closes. Ctrl-C and TERM still stop the migration hook, which has to stop its own detached writer. The updater in v0.73.1 and older does not have this fix, so run the first update to v0.74.0 in a terminal outside the fleet's tmux that stays open until it ends (#505).
+- `fleet update` keeps its dry run read-only and limits how long a Git checkout takes to unpack a release for the migration preview (#468).
+- Requests that carry a credential stay on the configured host. A redirect to another host is refused, and GitHub paging always uses the configured API address. A sign-in or token revoke counts only when the host itself answers (#489).
+- `fleet desks restart` restarts an idle OpenCode desk and resumes its session. It used to wait out its timeout and stop nothing. A running turn, unsent text, an open permission prompt or question, or a server that doesn't answer still refuses the restart (#477).
+- OpenCode lanes: a message the model already answered no longer counts as unread or shows up again in `peer_inbox` (#476).
+- A lane started from a bare PATH (a non-interactive ssh, a scheduled job) now finds the node your login shell finds, or the launcher says there is none (#473).
+- A long first prompt no longer stops a lane from starting. On Linux a prompt of 128 KiB or more failed, or the launch said OK with no CLI running. Over 120000 bytes the CLI now gets a short prompt that names a private file with the whole text. An OpenCode lane that has to read that file can stop at a permission question (#498).
+- `fleet launch --no-proof` fails when the CLI is already known not to have started (#498).
+- `fleet-cdp-toolkit` prints its FAIL line when no bun or node is found, or the only one can't run, instead of ending silently (#473).
+- `fleet doctor install` no longer reports a desk goal file nothing needs, and reports a damaged or unreadable one, or one that lacks an open desk call (#472).
+- A `decision_revise` whose subject can't be read says so and no longer counts as a refresh. An empty or unusable `subject.host` is refused instead of dropped (#471).
+- LEARN keeps a lane's achieved goal when the lane is parked or gets a new goal, and a rebuild keeps those goals and the items you dropped (#451).
+- `fleet decisions desk check` refuses a call that is already closed (#453).
+- The relay agent retries with a back-off when its local state can't be read or written, and `fleet relay status` says so (#447).
+- Commands run outside tmux without a UTF-8 locale can read the fleet's panes (#483).
+- The relay honors its TLS trust overrides on a macOS Python built with LibreSSL (#487).
 - agy lanes launch and resume when agy has a custom `statusLine`. The launcher waited for agy's own footer, which a custom status line replaces, so `/goal` was never typed and `fleet desks restart` failed after 60 s. It now also accepts an empty input box (`fleet_mesh.py agy-ready`). Goal mode also waits 3 s before typing, because agy sends a `/goal` typed the moment its box shows as plain text. (#439)
 
 ## v0.73.1 (2026-12-07)

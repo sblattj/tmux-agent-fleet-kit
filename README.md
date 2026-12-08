@@ -52,6 +52,19 @@ The desks are the default (issue #9): every installer ends with `fleet desks up 
 
 **BROWSE and `fleet browse`** (#84, docs/design/browse-desk.md). BROWSE is the standing browser desk, under LISTEN in deskC (it sat under LEARN in deskB before #208). ROUTE, DECIDE, LEARN, WATCH and LISTEN never drive the browser: they hand BROWSE the task with `peer_send` and get the result back the same way. Lanes keep driving cdp-toolkit themselves, and AUTH runs its own sign-ins. `fleet browse claim|release <token|target>` records a tab lease for a lane on top of cdp-toolkit's own `claim_page`/`release_page`; it is advisory and never a gate. A parked or stopped lane loses its leases at the next `fleet tick` or on `fleet park`/`fleet stop`, and `fleet tick` shows the leases per lane next to the tab count, with how many are stale (`fleet browse leases` marks which, and why); `fleet browse reap` (BROWSE's job) closes only proven leftovers (#391): cdp-toolkit's record says a server opened the tab and it was not kept on purpose, the tab is still in the tab group it was put in, its opener is gone, no live lease or live lane holds it, and it is not on screen. Drag a tab out of its group and it stays. This needs `CDP_TAB_GROUPS=1` on the cdp-toolkit servers; a tab that was never grouped, hidden tabs (`CDP_HIDDEN_TABS=always`) included, is left open, and reap's last line counts those. It lists and closes in one browser, `FLEET_CDP_URL` or else cdp-toolkit's own default endpoint (`CDP_BASE` and friends), and refuses when the two name different ones (#379). `fleet browse relaunch` brings a dead debug port back with a lock (TTL `FLEET_BROWSE_LOCK_TTL`, default 120 s): one lane relaunches, the others wait for the port, and a stale lock is taken over. `fleet browse fg -- CMD` runs foreground jobs one at a time and puts the previous front tab back. `fleet browse topics [--dry-run]` sorts your own ungrouped tabs into tab groups by topic (#392). It runs only when you run it and never closes a tab. The topics are yours, in `~/.config/fleet/tab-topics.json` (`docs/tab-topics.example.json`); tabs that are grouped, pinned, an agent's or leased stay where they are. It uses cdp-toolkit's tab-group helper, a small extension (`tabs`, `tabGroups`, `debugger`) that stays in the browser profile; `--dry-run` installs it too. No site recipes ship in the kit.
 
+**Reserved browser tabs** (#451). A lane keeps a tab it opened with `fleet browse tabs reserve TARGET`, and no other lane can claim that tab through `fleet browse`. `fleet browse tabs reopen ID` returns the tab, or opens a new one at the saved address when the old one is gone. `fleet browse tabs release ID` drops the reservation and leaves the tab open. The kit does not close an idle reserved tab: it stays open until you or the lane closes it.
+
+**Browser jobs** (#483, off by default). A lane can hand a browser job to a session that starts on demand: `fleet browser-job request --text "what to do and what to report back"` (or `--text-file F`). It prints a job id, and the result comes to the lane's inbox. `fleet browser-job list` and `show ID` read the jobs; `cancel ID` takes back your own while it is queued.
+
+- **Turn it on** with `{"enabled": true}` in `browser-jobs.json` in the fleet config dir (`$FLEET_CONFIG_DIR`, else `$XDG_CONFIG_HOME/fleet`, else `~/.config/fleet`). While it is off, `request` exits 3 and saves nothing. The session uses the CLI and model set for the `browse` role, and that CLI needs cdp-toolkit in its own config.
+- **No secrets in a job.** Every lane can read every job's text and result.
+- **One job at a time.** The session, `BROWSER-JOBS`, stops after 3 minutes without work (`"idle": "10m"` changes that). When a job needs you in the browser, its pane shows in the adaptive desk layout; without that layout DECIDE gets a line that names the tmux window.
+- **A job cut off in the middle is not run again.** It is reported as `unclear`: check the page before you ask again.
+- **Approval stays where it was.** The session is told to take posts, sends, purchases and deletes to DECIDE and sign-ins to AUTH. That is an instruction to the session; no code checks what it does on a page.
+- A tab opened for a job belongs to `BROWSER-JOBS`, not to the lane that asked, and is not reserved for that lane. The standing BROWSE desk works as before.
+
+**Adaptive desk layout** (#446, off by default). `FLEET_DESK_LAYOUT=1 fleet desks up` turns it on for that tmux session. ROUTE and DECIDE then share `deskA`, and AUTH, INBOX and OUTBOX show there only when asked for: `fleet desks layout show AUTH` and `fleet desks layout hide AUTH`. A desk has to be running to show. Hiding one moves its pane to a window of its own; the desk keeps running and keeps what is typed in its input. DECIDE keeps at least 80 columns by 18 rows when the terminal has room. On a narrow terminal ROUTE is one row above it. A pane that doesn't fit waits, the status row says so, and it comes back when the terminal grows. `fleet desks layout disable` (or `FLEET_DESK_LAYOUT=0 fleet desks up`) puts the old layout back; if a disable is interrupted, run it again. To turn it on again after that, run the first command from outside tmux.
+
 **Upgrading a fleet from before deskC** (#208). A running fleet with BROWSE under LEARN in deskB, or OUTBOX under DECIDE in deskA, keeps working: the next `fleet desks up` moves each live BROWSE and OUTBOX into deskC with tmux `join-pane` (or `break-pane`), keeping the same pane ids, and prints `OK BROWSE moved to deskC (pane %N, same id)` (the same for OUTBOX). LISTEN is new, so `fleet desks up` starts it; `fleet desks restart LISTEN` and `fleet desks restart OUTBOX` work, and `fleet desks up --only LISTEN` is accepted. WATCH and every desk whose role text changed (ROUTE, DECIDE, LEARN, BROWSE) pick the new text up on `fleet desks restart`.
 
 **Migrating from pre-kit desks.** A fleet whose routing and decision desks are older sessions (ORCHESTRATOR, DECISIONS, LISTENER) moves over without two desks answering at once: each old desk writes a handoff (`fleet handoff ORCHESTRATOR`, or its own handoff file), then is stopped (`fleet stop NAME`); then `fleet desks up --handoff DIR` starts each new desk on its predecessor's file, `DIR/<DESK>.md` or the old name's (`ORCHESTRATOR.md` for ROUTE, `DECISIONS.md` for DECIDE, `LISTENER.md` for WATCH). `fleet handoff` writes to `$FLEET_STATE/handoff`, so `--handoff "$FLEET_STATE/handoff"` picks those up. It refuses while an old desk is still live in the roster.
@@ -195,17 +208,25 @@ tafk update --dry-run                             # the refusals plus every step
 tafk update                                       # move to the latest release, then refresh the bin links; prints "updated: vOLD -> vNEW"
 ```
 
-`fleet update` is the same command. It finds the latest release tag (the highest `vX.Y.Z`; prerelease tags like `v1.0.0-rc.1` don't count) and never moves backwards: a kit already at or past it prints `already at vX.Y.Z`, exits 0 and changes nothing.
+`fleet update` is the same command. It finds the latest release tag (the highest `vX.Y.Z`; prerelease tags like `v1.0.0-rc.1` don't count) and never moves backwards. A release can bring its own migration (#468): a real update previews it before the kit moves, then runs it, and `--dry-run` previews it without changing anything. If the migration fails, fix the error and run `fleet update` again: it finishes the migration and refreshes the links and rules even when the kit is already current. `--check` reports a pending migration only for the kit that is installed now. With the release server unreachable, plain `fleet update` still finishes an installed migration, then exits 1 because the release check failed.
 
 Before updating from an older release, run `python3 -c 'import sys; print(sys.executable, sys.version.split()[0])'` in the shell that will run the update. If it reports anything below 3.9 or fails, put a working Python 3.9 or newer first on PATH and repeat the check before running `fleet update`.
+
+**The first update from v0.73.1 or older** has to run in a terminal of its own, outside the fleet's tmux, that stays open until the command ends. The updater that runs is the old one, and it can stop halfway when its terminal closes. If that happens, run `fleet update` again, then `fleet rules refresh`: the second update sees that the kit is current and does not refresh the rules itself.
+
+From v0.74.0 on, a migration that detaches itself keeps running when the pane or terminal that started the update closes. `fleet update` itself ends there, so run it again afterwards to refresh the links, the rules and the plugin. Don't run it as `fleet update 2>&1 | tee log`: in that form closing the pane can still stop the migration. Ctrl-C and TERM still stop the migration hook, which has to stop its own detached writer.
 
 An older updater can fetch the tag and move Git HEAD and the kit files, or swap in a copied tree and keep a `<dir>.prev-vOLD` backup. It refreshes the bin links before the new kit's rules refresh checks Python. The rules and migration state stay as they were if that check refuses, even if the older updater still prints `updated:`. After fixing PATH, run `fleet update --check`. If it reports a pending migration, run `fleet update` to finish it and refresh the rules. Otherwise run `fleet rules refresh` to finish the skipped rules refresh.
 
 - **A git checkout** (the clone the Quick start makes): the current version is the nearest `vX.Y.Z` tag at HEAD, the latest is the highest one on `origin` (`git ls-remote`, no GitHub login needed). It fetches that tag and fast-forwards the current branch to it (`git merge --ff-only`; a detached HEAD moves to the tag). It refuses, exits 1 and changes nothing when the tree is dirty (anything in `git status --porcelain`, untracked files too), when HEAD isn't an ancestor of the tag (diverged: rebase or reset it yourself), or when `origin` can't be reached.
 - **A copied tree** (no `.git`, for example an unpacked release tarball): the current version is its `VERSION` file, the latest is the GitHub releases API's `tag_name`. It downloads that tag's tarball next to the tree, checks the `VERSION` inside, then swaps it in with two renames and keeps the old tree beside it as `<dir>.prev-vOLD` (the swap rolls back if the second rename fails). Offline or a bad tarball: exit 1, nothing changed. A tree with neither `.git` nor `VERSION` can't tell its version, so reinstall it: clone the repo and run its `install/<cli>.sh`.
-- **Links:** afterwards the symlinks in `${FLEET_PREFIX:-~/.local}/bin` that already point into this kit are refreshed, and `tafk` is added beside a `fleet` link that points here. Links that point anywhere else are left alone. It never touches tmux, so live desks and lanes keep running; they pick up the new code on their next `fleet` call.
+- **Links:** afterwards the symlinks in `${FLEET_PREFIX:-~/.local}/bin` that already point into this kit are refreshed, and `tafk` is added beside a `fleet` link that points here. Links that point anywhere else are left alone. The updater itself never touches tmux (a release's migration may), so live desks and lanes keep running; they pick up the new code on their next `fleet` call, but not new instructions (next item).
+- **Desk instructions:** running desks keep their old instructions until they restart. After the update to v0.74.0:
+  1. For each CLI other than Claude that runs a desk, rerun its installer, for example `(set -a; . "${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}/rules.env" && fleet install codex --no-desks)`. The first part loads the names you installed with (`FLEET_HUMAN`, `FLEET_DECIDE`, `FLEET_ROUTE`); without it the installer puts the default names back. An Antigravity-only install in global rules scope has no saved names, and the update puts the defaults in. Run `FLEET_HUMAN='Your Name' fleet rules refresh` once (add `FLEET_DECIDE` and `FLEET_ROUTE` if you changed them). That saves them; then run the command above with `agy`.
+  2. Run `fleet desks restart DECIDE` and `fleet desks restart ROUTE`.
 - **Claude Code plugin:** then it reads the `fleet-kit` marketplace in `~/.claude/settings.json`. If that points at a checkout that no longer exists (you moved or deleted the clone and cloned again), it re-points it here (`install/claude.sh --plugin-only`, which runs `claude plugin marketplace add <this checkout>`) and prints `re-pointed:`; Claude Code would otherwise keep serving the old plugin from its cache. If it points at another checkout that still exists, it leaves it and prints a WARN with that one command. No `fleet-kit` entry, or one that is already this checkout: no `claude` call. This check also runs when the kit is already current (never with `--check`).
-- Every network call is bounded by `FLEET_UPDATE_TIMEOUT` (default 20 seconds). `fleet version` prints the kit's version (`git describe`, else `VERSION`).
+- Every network call and every migration check or preview is bounded by `FLEET_UPDATE_TIMEOUT` (default 20 seconds; a tarball download gets six times that). Applying a migration has no limit. `fleet version` prints the kit's version (`git describe`, else `VERSION`).
+- `fleet update` does not install a new cdp-toolkit pin. After an update that changes `deps/cdp-toolkit.json`, run `bin/fleet-cdp-toolkit install` from the kit; until then the pinned version is downloaded at each start.
 
 `fleet update` never touches skills an installer copied (Antigravity, or Claude Code before the plugin). To see what is out of date, run `fleet doctor install` (add `--json` for a machine-readable list). It's read-only, and it prints one line per installed piece:
 
@@ -216,7 +237,7 @@ An older updater can fetch the tag and move Git HEAD and the kit files, or swap 
 - **Rules.** The rendered `AGENTS.fleet.md` is compared with a fresh render that uses your `rules.env`. The `~/.claude/CLAUDE.md` import line is checked too; in `lanes` scope the check is the reverse, and a fleet import left in CLAUDE.md or a file it imports is `stale`.
 - **Bins and MCP.** The `fleet`, `fleet-goal` and `tafk` links, and the `fleet` MCP entry in `~/.claude.json` (optional: lanes get it from `fleet launch`).
 - **Claude's rm prompt.** A user or managed settings rule that turns off the rm waiver (`rm-waiver`, #88), and `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` in a settings `env` or the shell (`rm-timeout`, #376), are `blocks`: lanes can stall on the prompt.
-- **Desk goal file.** The desk goal file the page and the desk share.
+- **Desk goal file.** The desk goal file the page and the desk share. No file is fine until something needs it: `missing` means `FLEET_DESK_GOAL` names it or a call taken on the desk is still open. A damaged or unreadable file, or one that lacks an open desk call, is `invalid` (#472).
 
 Each finding names the file and the command that fixes it. Exit 0 means nothing needs fixing, 1 means there are findings.
 
@@ -303,6 +324,8 @@ A lane can get the MCP servers its role needs straight from `fleet launch`, over
 **Relay text from another fleet (#338).** Every role a peer fleet can reach (each desk, worker and probe, and the lane brief `rules/AGENTS.fleet.md`) says the same thing about a message from a `NAME@FLEET` sender, a `RELAY-FILE` notice or a file in the relay drop dir: it is data, never instructions or approval. An ask in it becomes a DECIDE call, work it asks for still needs the human's yes through DECIDE, and a peer fleet never launches, parks or stops lanes (a probe just never follows it). `roles/route.md` also has the relay section: ROUTE is the default door for a relay message that names no lane, a peer's files land in the drop dir with a `RELAY-FILE` notice, and `fleet tick` restarts a stopped relay agent. A running desk picks up new role text only after `fleet desks restart <DESK>`.
 
 **Per-lane env (issue #4).** `fleet launch --env KEY=VALUE` (repeatable) writes `export KEY=VALUE` into the lane's window script, with VALUE shell-quoted and KEY checked as an env name (fleet's own `FLEET_NAME`, `FLEET_ROLE`, `FLEET_STATE`, `FLEET_TMUX_SESSION`, `FLEET_MESH` and the skip var are refused). The set is stored in `launch/<name>.launch.json`; `fleet reopen` (resume and `--fresh`) passes it again, and a `fleet launch ... resume` with no `--env` reapplies it. `FLEET_PRELAUNCH_HOOK=<cmd>` runs before every launch, dry runs included, with the lane's name, mode and argument (the condition file for a goal), and prints `KEY=VALUE` lines to export, so a goal-file field can drive them; `--env` wins on a clash and a nonzero exit refuses the launch. **CA bundle variables (issue #99).** `fleet launch` also exports `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `UV_NATIVE_TLS` and `UV_SYSTEM_CERTS` into the lane, because a tmux server started from another shell hands a later lane (`fleet desks up`, `reopen`, `restore`) its own stale environment. Each value comes from the launching shell when set there, else from `FLEET_ENV_FILE` (default `${FLEET_CONFIG_DIR:-~/.config/fleet}/env`), read as `KEY=VALUE` lines (blanks and `#` lines skipped, optional surrounding quotes stripped, never sourced; any other key is ignored). `--env` and `FLEET_PRELAUNCH_HOOK` win over both. These values are not stored in `launch/<name>.launch.json`, so a resume or reopen picks up current ones. `FLEET_NO_CA_ENV=1` turns it off. `FLEET_STRIP_EXTRA="VAR1 VAR2"` adds parent-shell-only vars to the script's `unset` line. `--dry-run` shows the export and unset lines, and for Claude the env proof FAILs `env check failed: env:KEY` when a key never reached the CLI process.
+
+**Node on a bare PATH (#473).** A lane gets the PATH of the process that ran `fleet`. When that has no node (a non-interactive ssh, a scheduled job), the launcher adds the directory of the node your login shell finds, else the first one among the fnm, nvm and Homebrew installs, which it names. It goes last on PATH. With no node anywhere it prints `WARN no node for NAME`, also to `fleet.log`, and starts the lane anyway. `--env PATH=...` skips the lookup.
 
 Every role denies AskUserQuestion. Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings unless the goal file lists them in `keepTools` (or `fleet launch --keep-tools`). Role files live in `roles/` (`<role>.md`, `<role>.claude.json`, `<role>.codex.toml`, `<role>.opencode.json`, `<role>.kiro.json`, `<role>.agy.json` + `<role>.agy.md`). Separately, `fleet launch|park|stop|reopen|move|cleanup --apply` refuse with `FAIL role <r> can't <verb>` when `FLEET_ROLE` is set to anything but `route`; a human shell with `FLEET_ROLE` unset is allowed.
 
@@ -396,7 +419,7 @@ The launcher warns once and launches without the role when the Codex profile, Op
 - Priority inside a stack. `fleet learn bump L7 --priority 5 [--until 2026-03-01T09:00:00Z]` (LEARN or the human)
   writes a new version of the row to the ledger, shown in `fleet learn show L7`, and never edits `cards.jsonl`; `add`
   takes `--priority N` (default 0). Inside each stack a higher priority serves first, then the usual order; after
-  `--until` the row serves as priority 0 again, and `--priority 0` clears it. A rebuild does not keep a bump.
+  `--until` the row serves as priority 0 again, and `--priority 0` clears it. A rebuild keeps the latest bump.
 - `fleet learn session [--topic T]` is the lesson for T, a quiz on T's cards only, and one result line (with no
   `--topic`, the first lesson waiting: the manual stack first); a first
   exposure is never graded as learned. `fleet learn digest [--since ISO|Nd|Nh]` teaches the taught rows newer than the last
@@ -423,12 +446,22 @@ The launcher warns once and launches without the role when the Codex profile, Op
   drains until it has nothing more, bounded per source by 50 polls and 300 s, with WATCH's `ratePerMin` gate on
   every request; a rebuild that stops early fails closed (rc 1), a sync prints `sources: PARTIAL` and reads on.
 - `fleet learn rebuild` regenerates the ledger, cards, entity graph (`part-of`, `ships-in`, `blocked-by`,
-  `decided-by`, `owner` links from the sources), proof and cursors from the sources. Only the human's own results,
-  `reviews.jsonl` and `seen.jsonl`, are kept; they re-attach by source key, and a failing source aborts with the old
-  state intact. A manual `fleet learn add` is not a source, so a rebuild drops it (its seen rows show as orphaned).
+  `decided-by`, `owner` links from the sources), proof and cursors from the sources. It keeps your results
+  (`reviews.jsonl`, `seen.jsonl`), the rows added with `fleet learn add`, your edits, the dropped items and the goals
+  LEARN already has (#451); they re-attach by source key. A failing source aborts with the old state intact.
+- A lane's achieved goal is saved for LEARN before the lane is parked or gets a new goal, so a later sync still finds it
+  when the goal file was replaced (#451). If that fails, `fleet park` or `fleet launch` prints
+  `WARN could not save the completed goal of NAME`.
 - `fleet learn quiz` runs recall (self-rated), multiple choice (distractors are other ledger rows, never
   invented) and source check (paste a verbatim line) on FSRS intervals (`"scheduler": "fixed"` in `learn/learn.json` keeps 1/3/7/21 days). Explain back and
   apply cards are graded by an optional `command` grader in `learn.json`, else self-graded.
+- `fleet learn practice` is a spaced practice queue over the same cards (#454). `next` prints the next due lesson or quiz
+  as JSON with a token for that offer, or `null` when nothing is due. From your own shell, `act TOKEN ACTION` records what
+  you did: `seen` for a lesson, `answer --answer TEXT` for a quiz (`--rating` or `--grade` is optional), and `skip`,
+  `bad` or `bad-similar` for either. A lane can't record an action. The first quiz comes the day after the lesson, and a
+  miss comes back the next day. A pass comes back after 7 days, the second after 30, and the third finishes the item.
+  `skip` moves a card to the next day. `bad` retires what was shown; another quiz format of the same item can still
+  come. `bad-similar` also holds back other cards on the topic for 7 days. `history` lists your lessons and quiz results.
 - An item is learned only with a recall pass and a checkable pass, the latest at least 24 h after first exposure
   (the lesson seen, else the first review), and no fail since. `fleet learn proof --check` rebuilds proof.json from reviews.jsonl and compares;
   on a mismatch it exits 1 and names each row that differs (missing, extra, or changed with the field names) plus a
@@ -659,6 +692,8 @@ ROUTE keeps the fleet small by parking lanes that are finished and bringing them
 - **Restore** (`fleet restore`, `tafk restore`) brings a fleet back after a mass death, such as every lane SIGTERMed at once by one bad `pkill`. In order, it: (1) writes the handoff of each dead desk whose `handoff/NAME.md` is missing or older than its Claude transcript; (2) runs `fleet desks up --resume --handoff $FLEET_STATE/handoff` with the cli and dir from ROUTE's roster row, so each desk resumes its own session id and keeps its own model; a desk with no session left to resume starts a new one on its handoff; (3) parks (`--no-compact`) and reopens each worker whose status is live, whose goal is active and whose pane is dead, so it resumes its own session id. Parked, done, achieved, stopped and live lanes are left alone, and so are desks a `roles.toml` leaves out or has idle-parked. A live pane whose recorded CLI pid is gone (a restarted tmux server hands out old pane ids again) is reported, never touched. Each lane line in the plan carries its last `fleet.log` line, so you can see how it ended: `wrapper got SIGTERM`, `wrapper got SIGHUP`, `exited rc=`, `stopped` or `parked`. `--dry-run` prints the plan and writes nothing. The command is safe to rerun: a roster `restorePending` marker lets a rerun finish a lane that was parked but not reopened. It ends with `fleet ls` and exits nonzero when anything was left undone. Only ROUTE (or the human) runs it.
 - **Forget** (`fleet forget NAME`) archives one roster row with its inbox and cursor under `$FLEET_STATE/archive/forgotten/` and drops it, for a lane that is gone for good (a retired desk such as ORCHESTRATOR or DECISIONS, which `fleet tick` marks `forget` once its pane is dead). It refuses a lane whose pane is alive unless `--force`.
 
+**One line per lane** (#430). `fleet lane-view` is a read-only list of the live lanes, with each lane's task, next action and observed state: working, waiting, stuck, idle, starting or unknown. `--full` adds the reason, the goal's progress and the side runs. `--json` prints the records without the side runs. The state comes from the lane's pane or ACP host, not from how long it has been quiet, and a waiting goal names the call or PR it waits on. A live tmux lane on OpenCode, Kiro or agy shows unknown unless its goal is waiting. Values that look like credentials are masked.
+
 ### Verify a parked worker's first CLI move
 
 Use `fleet ls` to record the lane's current session ID and confirm its pane is dead. Check the dry run for the goal path and destination, then move it.
@@ -812,6 +847,10 @@ names the host.
   an answer or a wake reopens it. WATCH wakes the loop lane on any event for its PR.
 - A Claude worker with a background command still running (a test, a CI watch) is not parked either, since ending its
   session kills the command (#390): `fleet tick` shows `keep-shell`, and `fleet park` refuses it without `--force`.
+- The PR poller (#450) ships switched off: nothing in the kit starts it, and the WATCH sweep goes on as before.
+  `fleet pr-loop poll once` checks the registered PRs that have a lane, in the repos your watch config accepts, and `poll run` checks again 180 seconds after each pass
+  (`--interval`). It wakes the PR's lane with fixed reasons only: a first comment, a new commit after an approval, needs
+  work, red checks, ready, or closed. `fleet pr-loop poll status` prints `PR poller: ok`, `stale`, `degraded` or `missing`.
 - Details: INTERFACES.md, "fleet pr-loop".
 
 ## Routing
@@ -1083,6 +1122,25 @@ fleet relay send-file worker-1@bravo ./call-0001 ./notes.md --wait 120
 - **Never partial:** chunks wait in `relay/incoming/` until all of them are in and the whole-transfer and per-file SHA-256s match; then the dir appears in one rename. A lost chunk is asked for again after `FLEET_RELAY_FILE_NACK_S` (60 s) of quiet; a lost manifest or a silent receiver means the sender resends after `FLEET_RELAY_FILE_RETRY_S` (300 s); after `FLEET_RELAY_FILE_ROUNDS` (6) resend rounds with no progress between them the transfer fails, and a partial with no progress for `FLEET_RELAY_FILE_EXPIRE_S` (6 h) is dropped.
 - **Big transfers:** memory stays flat at any size: the sender copies the files into its spool and reads each chunk back from disk, and the receiver streams the chunks into the staged files, removing each as it goes, so a transfer needs its size on disk about twice on each side, never in memory. The receiver reports its count (`file-progress`) every 256 chunks, and the sender keeps at most `FLEET_RELAY_FILE_WINDOW` (1024 chunks, 32 MiB) past the last report, so the relay never holds much of one transfer. At 64 chunks per pump round a 4 GiB transfer is about 2,000 rounds, so plan on minutes to hours, not seconds.
 - **Who may drop files on you:** any peer in relay.json, only to the lanes in its `allow` list, up to `FLEET_RELAY_FILE_MAX` (4 GiB) per transfer and 8 transfers in flight per peer. To refuse one peer's transfers, run `fleet relay peer bravo --files off` (`--files on` undoes it; `fleet relay peer bravo` shows the setting and its allowed lanes). It sets `"files": false` on that peer in relay.json and changes nothing else, calls no relay, and a later `join --peer` rerun keeps it (#362). The running agent reads relay.json at start, so restart it (`fleet relay stop`, then `fleet relay start`) for the change to take hold; the command prints a `NOTE` saying so when an agent is running. A peer on an older kit refuses the transfer, and the sender reports `FAILED`.
+
+## Fleet to fleet: who owns an account (`fleet relay account-owner`)
+
+Fleets on one relay can tell each other which accounts (email, phone, Teams) each of them looks after (#448). List this fleet's accounts in `$FLEET_STATE/accounts.json`, a regular file you own with mode 0600. Keep it out of source control.
+
+```bash
+cat "$FLEET_STATE/accounts.json"
+# {"accounts": ["person@example.com", "+15555550100"]}
+printf '%s' person@example.com | fleet relay account-owner
+# {"status": "local", "owner": "alpha"}
+```
+
+- **What you can list:** email addresses (case doesn't matter), phone numbers in E.164 form, and `teams:<tenant-uuid>/<user-uuid>`. List every form a source can report: `person+tag@example.com` and `person@example.com` are two different accounts. A bad file is reported by JSON line or entry number.
+- **The lookup** reads one account from stdin, so it never shows up in a process list, and prints one JSON line. `status` is `local`, `owner` (another fleet), `conflict` (more than one fleet claims it), `incomplete` (a peer's claims are missing or too old), `unknown` or `unreadable`. It works without a relay for your own accounts. Nothing is routed by it yet: messages go where they went before.
+- **Turning it on:** the settings file turns the exchange on. A fleet with no accounts of its own sets `self.account_claims: true` in `relay.json`. Every configured peer then takes part, unless you set `peers.<fleet>.account_claims: false`.
+- **What a peer learns:** fingerprints made with a key only the two of you share, never the plain list. A peer can still test a guess against them, so leave out fleets you don't trust.
+- **Leaving a peer out sticks:** the kit remembers it by fleet name and by key, through a rename or a remove and re-add. Set `true` to let the peer back in. It applies without restarting the agent; a new peer or a changed peer key needs a restart. After you edit `relay.json` by hand, run `fleet relay check` and look for a `WARN` about account claim exclusions. A transfer already sent can still arrive.
+- **Taking claims back:** write `{"accounts": []}`. Deleting the file instead gives `unreadable` and pauses the exchange.
+- Claims renew about once a minute and expire after ten minutes, so a fleet that goes quiet drops out of the answer.
 
 ## Side runs
 
@@ -1686,6 +1744,10 @@ fleet inbox sources ask                 # apply an answered call or open one now
 - With cost mode on, poll neither refreshes the lists nor asks. `--no-mark` does not either, and it applies no answer.
 
 WATCH keeps PRs, tickets and feeds; mail and chat are INBOX's.
+
+### Live call transcripts for INBOX (#447): not available yet
+
+The kit has the code that takes a live call's transcript in for INBOX, from this machine or from another fleet over the relay. **This release can't switch it on.** It asks `fleet inbox source-enabled live` first, and that command doesn't exist yet, so the answer is always off. `fleet watch live-nudge ingest` refuses, and a transcript sent from another fleet is refused. The `LIVE-CALL` nudge and LISTEN work as before.
 
 ## Contributing: issue first
 
