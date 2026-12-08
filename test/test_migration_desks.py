@@ -123,7 +123,8 @@ class Case(unittest.TestCase):
         self.env.update(FLEET_STATE=str(self.state), FLEET_CONFIG_DIR=str(self.tmp / "config"), FLEET_TMUX_SOCKET=self.sock,
                         FLEET_TMUX_SESSION="md", FLEET_BG_SESSION="md-restarts", FLEET_CLAUDE_HOME=str(self.tmp / "claude"),
                         FLEET_CLAUDE_BIN=str(stub), FLEET_SIDE_WATCH_SPAWN="0", FLEET_STOP_WAIT="0", FLEET_RESTART_SETTLE="1",
-                        FLEET_MIGRATION_IDLE_WAIT="30", FLEET_MIGRATION_NO_PROOF="1", FLEET_LIVE_GLOB=str(self.tmp / "live/*.jsonl"))
+                        FLEET_MIGRATION_IDLE_WAIT="30", FLEET_MIGRATION_NO_PROOF="1",
+                         FLEET_LIVE_GLOB=str(self.tmp / "live/*.jsonl"))
         self.addCleanup(kill_own_tmux, self.sock)
         self.addCleanup(self.fleet, "schedule", "stop")
         if self.desks:
@@ -283,6 +284,20 @@ class Close(Case):
         self.ok("rollback")
         self.assertEqual(([d for d in OLD if self.live(d)], self.get("desks-off.json"), self.sessions()), (list(OLD), {}, before))
 
+    def test_turned_off_after_a_rollback_that_could_not_bring_it_back(self):
+        before = self.sessions()
+        self.ok()
+        transcript = self.tmp / f"claude/projects/slug/{before['WATCH']}.jsonl"
+        text = transcript.read_text()
+        transcript.unlink()
+        self.refused("WATCH did not come back", "rollback")
+        transcript.write_text(text)
+        code, out = self.fleet("desks", "off", "WATCH", "--why", "mine", "--no-compact")
+        self.assertEqual(code, 0, out)
+        self.ok("rollback")
+        self.assertEqual(([d for d in OLD if self.live(d)], self.phase()), (["LEARN", "LISTEN", "BROWSE"], "rolled-back"))
+        self.assertEqual({d: e["why"] for d, e in self.get("desks-off.json").items()}, {"WATCH": "mine"})
+
     def test_refusals_leave_the_desk_open(self):
         self.damaged_off_file_refuses("dry_run")
         self.damaged_off_file_refuses()
@@ -406,7 +421,8 @@ at("WATCH --no-compact", lambda: threading.Thread(target=kill).start())""")
 
     def test_gives_up_after_its_limit(self):
         self.killed()
-        self.refused("another fleet command is still closing, starting or moving WATCH", "rollback", FLEET_MIGRATION_LANE_WAIT="1")
+        self.refused("another fleet command is still closing, starting or moving WATCH", "rollback",
+                     FLEET_MIGRATION_LANE_WAIT="1")
 
 
 class Restart(Case):

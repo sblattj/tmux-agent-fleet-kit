@@ -429,8 +429,10 @@ class Close(core.Unit):
                      or (found.get("status") == "parked" and found.get("session_id") == self.record["session"])))
 
     def comes_back(self):
-        """Only a desk that the update closed, and not one the human had turned off."""
-        return bool(self.record.get("live") and self.record.get("mark") and self.record["mark"]["prior"] is None)
+        """Only a desk that the update closed, and not one the human had turned off or has turned off since."""
+        mark = self.record.get("mark")
+        return bool(self.record.get("live") and mark and mark["prior"] is None
+                    and off_entries(self.ctx)[0].get(self.desk) in (None, mark))
 
     def preflight_undo(self):
         off_entries(self.ctx)
