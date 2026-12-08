@@ -111,16 +111,29 @@ env -u FLEET_ROLE -u FLEET_NAME -u TMUX -u TMUX_PANE tmux -L "$SOCK" new-session
 lane_pid=$(tmux -L "$SOCK" display-message -p -t obt:lane1 '#{pane_pid}')
 jq -n --argjson p "$lane_pid" '{lane1: {name: "lane1", role: "worker", pid: $p, cli: "test"}}' > "$FLEET_STATE/roster.json"
 pane_try() { # MSG ROLE|- ENV... : run approve MSG in a new pane of the server (ENV words go before it); with a ROLE,
-  # the new pane is first registered in the roster by pane id only (no pid, like a codex lane), and runs that lane's
+  # the new pane is first registered with tmux pane identity, optionally plus its live PID, and runs that lane's
   # launch script, or the one of lane $RUNS (issue #388). Prints "rc output"
-  local msg=$1 role=$2 id script; shift 2
-  rm -f "$T/pane.out" "$T/pane.rc" "$T/go"
+  local msg=$1 role=$2 id script pid=0; shift 2
+  rm -f "$T/pane.out" "$T/pane.rc" "$T/go" "$T/cli.pid"
   script=$FLEET_STATE/launch/${RUNS:-p-$role}.sh; mkdir -p "$FLEET_STATE/launch"
-  printf '%s\n' "while [ ! -e '$T/go' ]; do sleep 0.1; done; $* '$FLEET' outbox approve $msg --version '$pane_token' --words '$pane_words' > '$T/pane.out' 2>&1; echo \$? > '$T/pane.rc'" > "$script"
+  local run="while [ ! -e '$T/go' ]; do sleep 0.1; done; $* '$FLEET' outbox approve $msg --version '$pane_token' --words '$pane_words' > '$T/pane.out' 2>&1; echo \$? > '$T/pane.rc'"
+  if [ -n "${PANE_AT:-}" ]; then
+    printf '%s\n' "echo \$\$ > '$T/cli.pid'" "$run" > "$script.child"
+    printf '%s\n' "bash '$script.child'; exit \$?" > "$script"
+  else
+    printf '%s\n' "$run" > "$script"
+  fi
   if [ "$role" = - ]; then id=$(tmux -L "$SOCK" new-window -d -P -F '#{pane_id}' -t obt: "$(cat "$script")")
   else id=$(tmux -L "$SOCK" new-window -d -P -F '#{pane_id}' -t obt: "bash $script"); fi
   if [ "$role" != - ]; then
-    jq --arg id "$id" --arg r "$role" '. + {("p-" + $r): {name: ("p-" + $r), role: $r, pane: $id, cli: "codex"}}' \
+    if [ -n "${PANE_AT:-}" ]; then
+      for _ in $(seq 1 30); do [ -s "$T/cli.pid" ] && break; sleep 0.1; done
+      pid=$(cat "$T/cli.pid") || return 1
+      if [ "$PANE_AT" = now ]; then PANE_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ); fi
+    fi
+    jq --arg id "$id" --arg r "$role" --arg at "${PANE_AT:-}" --argjson pid "$pid" '
+      . + {("p-" + $r): ({name: ("p-" + $r), role: $r, pane: $id, cli: "codex"} +
+        if $pid > 0 then {pid:$pid, at:$at, cli:"claude"} else {} end)}' \
       "$FLEET_STATE/roster.json" > "$T/r.json" && mv "$T/r.json" "$FLEET_STATE/roster.json"
   fi
   touch "$T/go"
@@ -146,6 +159,17 @@ out=$(pane_try m9 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
 eq "control: a pane-only DECIDE lane (no pid, like codex) approves (exit 0)" 0 "${out%% *}"
 out=$(RUNS=other pane_try m9 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
 eq "issue #388: another lane on an old OUTBOX row's pane id: refused (exit 1)" 1 "${out%% *}"
+
+card=$(preview m10)
+pane_token=$(jq -er .version <<<"$card")
+pane_words="send $(jq -er .number <<<"$card")"
+out=$(PANE_AT=2020-01-01T00:00:00Z pane_try m10 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
+eq "a desk with both pane and a recycled pid is refused" 1 "${out%% *}"
+card=$(preview m11)
+pane_token=$(jq -er .version <<<"$card")
+pane_words="send $(jq -er .number <<<"$card")"
+out=$(PANE_AT=now pane_try m11 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
+eq "control: a desk with both pane and a live registered pid approves" 0 "${out%% *}"
 
 echo '{}' > "$FLEET_STATE/roster.json"
 out=$(pane_try m11 worker env -u FLEET_ROLE)
